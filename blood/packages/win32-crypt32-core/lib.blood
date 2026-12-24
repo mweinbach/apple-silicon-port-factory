@@ -1,0 +1,1164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs and submodules.
+// Based on Wine 12.0-rc2 dlls/crypt32/ and include/{wincrypt.h,wintrust.h}
+// (LGPL-2.1-or-later). Copyright 2002 Mike McCormack for CodeWeavers,
+// 2004-2009 Juan Lang, 2006 Juan Lang for CodeWeavers, 2018 Dmitry Timoshkov,
+// and the Wine project authors.
+
+/// Shared constants, `Win64Args`, `Crypt32CoreHost` service (default fail-closed
+/// `.Unavailable`), caller-owned `Crypt32CoreState` with idempotent `.destroy()`,
+/// lazy `GuestHeap` scratch helpers, and overflow-checked unaligned-safe
+/// (`align 1`) guest memory helpers for `win32_crypt32_core`.
+namespace win32_crypt32_core
+
+/// Package ABI contract version for `win32_crypt32_core`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name owned by this package.
+pub const DLL_CRYPT32: str = "crypt32.dll"
+
+/// Default synthetic dispatch base (`16 MiB` reserved Wave W2 slot `0x13`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_1400_0000u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Number of exported `.DataPtr` symbols (none for `win32_crypt32_core`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+// Shared Win32 booleans and error / NTSTATUS / HRESULT codes.
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+pub const STATUS_ACCESS_VIOLATION_U32: u32 = 0xC000_0005u32
+pub const STATUS_NOT_FOUND_U32: u32 = 0xC000_0225u32
+pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFFu32
+
+pub const NTE_BAD_DATA: u32 = 0x8009_0005u32
+pub const NTE_BAD_SIGNATURE: u32 = 0x8009_0006u32
+pub const NTE_BAD_ALGID: u32 = 0x8009_0008u32
+pub const CRYPT_E_UNKNOWN_ALGO: u32 = 0x8009_1002u32
+pub const CRYPT_E_UNEXPECTED_ENCODING: u32 = 0x8009_1005u32
+pub const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004u32
+pub const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_200Au32
+pub const CRYPT_E_NO_DECRYPT_CERT: u32 = 0x8009_200Cu32
+pub const CRYPT_E_REVOKED: u32 = 0x8009_2010u32
+pub const CRYPT_E_NO_REVOCATION_DLL: u32 = 0x8009_2011u32
+pub const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012u32
+pub const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x8009_2013u32
+pub const CRYPT_E_INVALID_IA5_STRING: u32 = 0x8009_2022u32
+pub const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102u32
+pub const CRYPT_E_ASN1_CORRUPT: u32 = 0x8009_3103u32
+pub const CRYPT_E_ASN1_LARGE: u32 = 0x8009_3104u32
+pub const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310Bu32
+
+// CryptoAPI encoding & structure constants.
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001u32
+pub const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000u32
+
+priv const MAX_BLOB_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+
+// CAPI algorithm IDs (`wincrypt.h`).
+priv const CALG_MD2: u32 = 0x0000_8001u32
+priv const CALG_MD4: u32 = 0x0000_8002u32
+priv const CALG_MD5: u32 = 0x0000_8003u32
+priv const CALG_SHA1: u32 = 0x0000_8004u32
+priv const CALG_SHA_256: u32 = 0x0000_800Cu32
+priv const CALG_SHA_384: u32 = 0x0000_800Du32
+priv const CALG_SHA_512: u32 = 0x0000_800Eu32
+priv const CALG_DES: u32 = 0x0000_6601u32
+priv const CALG_RC2: u32 = 0x0000_6602u32
+priv const CALG_3DES: u32 = 0x0000_6603u32
+priv const CALG_3DES_112: u32 = 0x0000_6609u32
+priv const CALG_AES_128: u32 = 0x0000_660Eu32
+priv const CALG_AES_192: u32 = 0x0000_660Fu32
+priv const CALG_AES_256: u32 = 0x0000_6610u32
+priv const CALG_AES: u32 = 0x0000_6611u32
+priv const CALG_RC4: u32 = 0x0000_6801u32
+priv const CALG_RSA_SIGN: u32 = 0x0000_2400u32
+priv const CALG_RSA_KEYX: u32 = 0x0000_A400u32
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (always empty for `win32_crypt32_core`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Exported `.Forward` descriptor returned by `forward_exports`.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 integer/pointer arguments passed from `x86_interp.InterpStop.HostCall`.
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Cryptographic digest algorithm selector bridged to `win32_bcrypt` by the host.
+@derive(Copy, Eq, Show)
+pub enum DigestAlg {
+    Md2
+    Md4
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Return the digest output length in bytes.
+pub fn DigestAlg.byte_len(alg: DigestAlg) -> u32 {
+    match alg {
+        .Md2 => 16u32
+        .Md4 => 16u32
+        .Md5 => 16u32
+        .Sha1 => 20u32
+        .Sha256 => 32u32
+        .Sha384 => 48u32
+        .Sha512 => 64u32
+    }
+}
+
+/// Return the corresponding CAPI `CALG_*` identifier.
+pub fn DigestAlg.calg_id(alg: DigestAlg) -> u32 {
+    match alg {
+        .Md2 => CALG_MD2
+        .Md4 => CALG_MD4
+        .Md5 => CALG_MD5
+        .Sha1 => CALG_SHA1
+        .Sha256 => CALG_SHA_256
+        .Sha384 => CALG_SHA_384
+        .Sha512 => CALG_SHA_512
+    }
+}
+
+/// Return the uppercase CNG algorithm name.
+pub fn DigestAlg.cng_name(alg: DigestAlg) -> str {
+    match alg {
+        .Md2 => "MD2"
+        .Md4 => "MD4"
+        .Md5 => "MD5"
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha384 => "SHA384"
+        .Sha512 => "SHA512"
+    }
+}
+
+/// Symmetric CBC cipher algorithm selector bridged to CommonCrypto / `win32_bcrypt`.
+@derive(Copy, Eq, Show)
+pub enum CbcCipher {
+    Aes128
+    Aes192
+    Aes256
+    TripleDes
+}
+
+/// Public key family returned by `Crypt32CoreHost.provider_key_kind`.
+@derive(Copy, Eq, Show)
+pub enum PublicKeyKind {
+    Rsa
+    Ecdsa
+}
+
+/// Result of a host-delegated Win32 call that sets `LastError` on failure.
+@derive(Copy, Eq, Show)
+pub enum HostBool {
+    /// Host handled the call and succeeded (`TRUE`).
+    Ok
+    /// Host handled the call and failed (`FALSE`) with explicit Win32 error code.
+    Err(u32)
+}
+
+/// Parameter bundle for `Crypt32CoreHost.oid_format`.
+@derive(Copy, Default, Eq, Show)
+pub struct OidFormatCall {
+    pub encoding: u32 = 0u32
+    pub format_type: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub parameters: u64 = 0u64
+    pub struct_type: u64 = 0u64
+    pub encoded: u64 = 0u64
+    pub encoded_len: u32 = 0u32
+    pub output: u64 = 0u64
+    pub size_ptr: u64 = 0u64
+}
+
+/// Parameter bundle for `Crypt32CoreHost.oid_encode`.
+@derive(Copy, Default, Eq, Show)
+pub struct OidEncodeCall {
+    pub encoding: u32 = 0u32
+    pub struct_type: u64 = 0u64
+    pub struct_info: u64 = 0u64
+    pub output: u64 = 0u64
+    pub size_ptr: u64 = 0u64
+}
+
+/// Parameter bundle for `Crypt32CoreHost.verify_signature`.
+pub struct VerifySigRequest {
+    pub spki_alg_inner: Vec<u8>
+    pub spki_key_bits: Vec<u8>
+    pub sig_alg_inner: Vec<u8>
+    pub tbs_raw: Vec<u8>
+    pub signature: Vec<u8>
+    /// `true` allows legacy RSA PKCS#1 v1.5 fallback (used by
+    /// `CertVerifySubjectCertificateContext`); `false` enforces the strict
+    /// TLS/revocation verifier (used by `CertVerifyRevocation`).
+    pub allow_legacy_rsa: bool
+}
+
+/// Parameter bundle for `Crypt32CoreHost.sign_message_cms` (for `CryptSignAndEncryptMessage`).
+@derive(Copy, Default, Eq, Show)
+pub struct SignMsgCall {
+    pub sign_para: u64 = 0u64
+    pub detached: i32 = 0
+    pub to_be_signed_count: u32 = 0u32
+    pub to_be_signed_ptrs: u64 = 0u64
+    pub to_be_signed_sizes: u64 = 0u64
+    pub out_blob: u64 = 0u64
+    pub out_size_ptr: u64 = 0u64
+}
+
+/// Parameter bundle for `Crypt32CoreHost.encrypt_message_cms` (for `CryptSignAndEncryptMessage`).
+@derive(Copy, Default, Eq, Show)
+pub struct EncryptMsgCall {
+    pub encrypt_para: u64 = 0u64
+    pub recipient_count: u32 = 0u32
+    pub recipient_certs: u64 = 0u64
+    pub plain_ptr: u64 = 0u64
+    pub plain_len: u32 = 0u32
+    pub out_blob: u64 = 0u64
+    pub out_size_ptr: u64 = 0u64
+}
+
+/// Parameter bundle for `Crypt32CoreHost.verify_message_signature` (for
+/// `CryptDecryptAndVerifyMessageSignature`).
+@derive(Copy, Default, Eq, Show)
+pub struct VerifyMsgCall {
+    pub verify_para: u64 = 0u64
+    pub signer_index: u32 = 0u32
+    pub signed_blob: u64 = 0u64
+    pub signed_len: u32 = 0u32
+    pub decoded_ptr: u64 = 0u64
+    pub decoded_size_ptr: u64 = 0u64
+    pub signer_cert_out: u64 = 0u64
+}
+
+/// Parameter bundle for `Crypt32CoreHost.get_certificate_chain`.
+@derive(Copy, Default, Eq, Show)
+pub struct GetChainCall {
+    pub engine: u64 = 0u64
+    pub leaf_cert: u64 = 0u64
+    pub extra_store: u64 = 0u64
+    pub flags: u32 = 0u32
+}
+
+/// Optional host service decoupling `win32_crypt32_core` from `port-runner`,
+/// `win32_bcrypt`, `win32_crypt32`, `win32_crypt_extra`, `win32_crypt32_b`,
+/// `win32_crypt32_c`, `win32_user_gdi_advapi`, `win32_kernel32`, `win32_registry`,
+/// and guest callback dispatch.
+///
+/// Defaults to `Crypt32CoreHost.Unavailable`, which fails closed honestly.
+pub service Crypt32CoreHost default Crypt32CoreHost.Unavailable {
+    // Guest memory probing & callback invocation.
+    fn is_readable(addr: u64, len: u64) -> bool
+    fn is_writable(addr: u64, len: u64) -> bool
+    fn is_valid_callback(va: u64) -> bool
+    fn call_guest(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Clock (`FILETIME` 100ns ticks since 1601-01-01 UTC; 0 when unavailable).
+    fn now_filetime() -> u64
+
+    // Optional ANSI code-page encoding (`ACP`) for `CertRDNValueToStrA`.
+    // Returns `.None` to use the built-in Windows-1252 encoder.
+    fn encode_acp(units: [u16]) -> Option<Vec<u8>>
+
+    // Process heap bridge for `CryptMem{Alloc,Realloc,Free}`.
+    // Returning `.None` means no shared heap is wired (falls back to the
+    // caller-owned `Crypt32CoreState` heap so unit tests work standalone).
+    // Once wired, return `.Some(ptr)` (including `.Some(0)` on OOM) so all
+    // allocations share one process heap.
+    fn process_heap_alloc(size: u64) -> Option<u64>
+    fn process_heap_realloc(ptr: u64, new_size: u64) -> Option<u64>
+    fn process_heap_free(ptr: u64) -> bool
+
+    // Guest kernel32 TLS slot namespace bridge for `I_Crypt*Tls` (zero new
+    // `port_guest_mem` slots).
+    fn tls_alloc() -> u32
+    fn tls_get(index: u32) -> u64
+    fn tls_set(index: u32, value: u64) -> bool
+    fn tls_free(index: u32) -> bool
+
+    // Cryptographic digest & symmetric decryption primitives (`win32_bcrypt`).
+    fn hash_bytes(alg: DigestAlg, data: [u8]) -> Result<Vec<u8>, u32>
+    fn capi_hash_with_provider(provider: u64, alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32>
+    fn capi_hash_default(alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32>
+    fn decrypt_cbc_pkcs7(cipher: CbcCipher, key: [u8], iv: [u8], ciphertext: [u8]) -> Result<Vec<u8>, u32>
+
+    // Asymmetric signature verification & signing (`win32_crypt32` / `win32_bcrypt` / `ncrypt`).
+    // Returns `.Ok(())` iff valid, `.Err(NTE_BAD_SIGNATURE | CRYPT_E_UNKNOWN_ALGO | ...)` otherwise.
+    fn verify_signature(req: VerifySigRequest) -> Result<(), u32>
+    fn provider_key_kind(h_prov_or_key: u64, key_spec: u32) -> Result<PublicKeyKind, u32>
+    fn provider_sign_wire(
+        h_prov_or_key: u64,
+        key_spec: u32,
+        is_rsa: bool,
+        digest: DigestAlg,
+        data: [u8],
+    ) -> Result<Vec<u8>, u32>
+
+    // CAPI / CNG provider & RSA key helpers for `Crypt{Export,Import}PKCS8`,
+    // `CryptDecryptMessage`, and `I_CryptGetDefaultCryptProv`.
+    fn acquire_default_rsa_aes_context() -> Result<u64, u32>
+    fn release_crypt_context(h_prov: u64)
+    fn export_capi_private_key_blob(h_prov: u64, key_spec: u32) -> Result<Vec<u8>, u32>
+    fn validate_capi_rsa_private_blob(blob: [u8]) -> bool
+    fn import_capi_private_key(h_prov: u64, blob: [u8], flags: u32) -> Result<(), u32>
+    fn decrypt_cek_with_cert(cert_ctx: u64, wrapped_be: [u8]) -> Result<Vec<u8>, u32>
+
+    // DPAPI same-process memory protection (`win32_crypt_extra`).
+    fn dpapi_protect_memory(data_va: u64, len: u32, flags: u32) -> HostBool
+    fn dpapi_unprotect_memory(data_va: u64, len: u32, flags: u32) -> HostBool
+
+    // Registry & named store metadata (`win32_registry` / `win32_user_gdi_advapi` / `win32_crypt32_b`).
+    fn registry_hklm_dword(subkey: str, value_name: str) -> Result<Option<u32>, u32>
+    fn system_certificate_store_names(machine: bool) -> Result<Vec<str>, u32>
+    fn named_store_extra_names(location: u32) -> Vec<str>
+    fn named_store_enumerate_physical(
+        system: str,
+        input_va: u64,
+        location: u32,
+        argument: u64,
+        callback: u64,
+    ) -> Option<i32>
+
+    // OID function-set & OID-table overrides (`win32_crypt32_c`).
+    fn oid_encode(call: OidEncodeCall) -> Option<i32>
+    fn oid_format(call: OidFormatCall) -> Option<i32>
+    fn oid_label_override(group: u32, oid: str) -> Option<str>
+    fn lookup_spki_raw_der(struct_va: u64) -> Option<Vec<u8>>
+
+    // Certificate / CRL / CTL / Chain / Message hooks (`win32_crypt32` / `win32_crypt32_b` / `win32_crypt32_c`).
+    fn create_cert_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32>
+    fn create_crl_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32>
+    fn create_ctl_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32>
+    fn enum_certs_in_store(store_h: u64, prev_cert: u64) -> u64
+    fn dup_cert_context(cert_ctx: u64) -> u64
+    fn free_cert_context(cert_ctx: u64)
+    fn cert_eku_property_oids(cert_ctx: u64) -> Option<Vec<Vec<u8>>>
+    fn cert_matches_key_for_chain(cert_ctx: u64, key_spec: u32, acquire_flags: Option<u32>) -> bool
+    fn store_crl_bytes(crl_store: u64) -> Result<Vec<Vec<u8>>, u32>
+    fn store_certs_der(store_h: u64) -> Vec<Vec<u8>>
+    fn open_pkcs7_store(encoding: u32, provider: u64, flags: u32, input: u64, len: u32) -> Result<u64, u32>
+    fn get_message_signer_count(encoding: u32, input: u64, len: u32) -> Result<i32, u32>
+    fn get_certificate_chain(call: GetChainCall) -> Result<u64, u32>
+    fn duplicate_certificate_chain(chain_h: u64) -> Option<u64>
+    fn free_certificate_chain(chain_h: u64)
+    fn chain_element_certs_der(chain_h: u64) -> Option<Vec<Vec<u8>>>
+    fn sign_message_cms(call: SignMsgCall) -> HostBool
+    fn encrypt_message_cms(call: EncryptMsgCall) -> HostBool
+    fn verify_message_signature(call: VerifyMsgCall) -> HostBool
+}
+
+/// Fail-closed default `Crypt32CoreHost` implementation.
+pub layer Crypt32CoreHost.Unavailable: Crypt32CoreHost {
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest(
+        _fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn encode_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn process_heap_alloc(_size: u64) -> Option<u64> { .None }
+    fn process_heap_realloc(_ptr: u64, _new_size: u64) -> Option<u64> { .None }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn tls_alloc() -> u32 { TLS_OUT_OF_INDEXES }
+    fn tls_get(_index: u32) -> u64 { 0u64 }
+    fn tls_set(_index: u32, _value: u64) -> bool { false }
+    fn tls_free(_index: u32) -> bool { false }
+    fn hash_bytes(_alg: DigestAlg, _data: [u8]) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn capi_hash_with_provider(_provider: u64, _alg_id: u32, _data: [u8]) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn capi_hash_default(_alg_id: u32, _data: [u8]) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn decrypt_cbc_pkcs7(_cipher: CbcCipher, _key: [u8], _iv: [u8], _ciphertext: [u8]) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn verify_signature(_req: VerifySigRequest) -> Result<(), u32> { .Err(CRYPT_E_UNKNOWN_ALGO) }
+    fn provider_key_kind(_h_prov_or_key: u64, _key_spec: u32) -> Result<PublicKeyKind, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn provider_sign_wire(
+        _h_prov_or_key: u64,
+        _key_spec: u32,
+        _is_rsa: bool,
+        _digest: DigestAlg,
+        _data: [u8],
+    ) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn acquire_default_rsa_aes_context() -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn release_crypt_context(_h_prov: u64) {}
+    fn export_capi_private_key_blob(_h_prov: u64, _key_spec: u32) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn validate_capi_rsa_private_blob(_blob: [u8]) -> bool { false }
+    fn import_capi_private_key(_h_prov: u64, _blob: [u8], _flags: u32) -> Result<(), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn decrypt_cek_with_cert(_cert_ctx: u64, _wrapped_be: [u8]) -> Result<Vec<u8>, u32> { .Err(CRYPT_E_NO_DECRYPT_CERT) }
+    fn dpapi_protect_memory(_data_va: u64, _len: u32, _flags: u32) -> HostBool { .Err(ERROR_NOT_SUPPORTED) }
+    fn dpapi_unprotect_memory(_data_va: u64, _len: u32, _flags: u32) -> HostBool { .Err(ERROR_NOT_SUPPORTED) }
+    fn registry_hklm_dword(_subkey: str, _value_name: str) -> Result<Option<u32>, u32> { .Ok(.None) }
+    fn system_certificate_store_names(_machine: bool) -> Result<Vec<str>, u32> { .Ok([]) }
+    fn named_store_extra_names(_location: u32) -> Vec<str> { [] }
+    fn named_store_enumerate_physical(
+        _system: str,
+        _input_va: u64,
+        _location: u32,
+        _argument: u64,
+        _callback: u64,
+    ) -> Option<i32> { .None }
+    fn oid_encode(_call: OidEncodeCall) -> Option<i32> { .None }
+    fn oid_format(_call: OidFormatCall) -> Option<i32> { .None }
+    fn oid_label_override(_group: u32, _oid: str) -> Option<str> { .None }
+    fn lookup_spki_raw_der(_struct_va: u64) -> Option<Vec<u8>> { .None }
+    fn create_cert_context(_encoding: u32, _encoded: u64, _len: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn create_crl_context(_encoding: u32, _encoded: u64, _len: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn create_ctl_context(_encoding: u32, _encoded: u64, _len: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn enum_certs_in_store(_store_h: u64, _prev_cert: u64) -> u64 { 0u64 }
+    fn dup_cert_context(_cert_ctx: u64) -> u64 { 0u64 }
+    fn free_cert_context(_cert_ctx: u64) {}
+    fn cert_eku_property_oids(_cert_ctx: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn cert_matches_key_for_chain(_cert_ctx: u64, _key_spec: u32, _acquire_flags: Option<u32>) -> bool { false }
+    fn store_crl_bytes(_crl_store: u64) -> Result<Vec<Vec<u8>>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn store_certs_der(_store_h: u64) -> Vec<Vec<u8>> { [] }
+    fn open_pkcs7_store(_encoding: u32, _provider: u64, _flags: u32, _input: u64, _len: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn get_message_signer_count(_encoding: u32, _input: u64, _len: u32) -> Result<i32, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn get_certificate_chain(_call: GetChainCall) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn duplicate_certificate_chain(_chain_h: u64) -> Option<u64> { .None }
+    fn free_certificate_chain(_chain_h: u64) {}
+    fn chain_element_certs_der(_chain_h: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn sign_message_cms(_call: SignMsgCall) -> HostBool { .Err(ERROR_NOT_SUPPORTED) }
+    fn encrypt_message_cms(_call: EncryptMsgCall) -> HostBool { .Err(ERROR_NOT_SUPPORTED) }
+    fn verify_message_signature(_call: VerifyMsgCall) -> HostBool { .Err(ERROR_NOT_SUPPORTED) }
+}
+
+/// Stored `(store_handle, leaf_cert_handle)` cursor for `CertFindChainInStore`.
+@derive(Copy, Default, Eq, Show)
+priv struct ChainFindCursor {
+    pub store_h: u64 = 0u64
+    pub leaf_h: u64 = 0u64
+}
+
+/// Caller-owned runtime state for `win32_crypt32_core`.
+///
+/// Lazy & infallible to construct; owns at most one `GuestHeap` (for callback
+/// scratch staging, cached `CryptFindLocalizedName` UTF-16Z labels, and the
+/// standalone `CryptMem*` fallback when no shared host heap is wired) plus
+/// `CertFindChainInStore` iteration cursors keyed by chain handle.
+pub struct Crypt32CoreState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv localized_name_vas: [u64; 6]
+    priv chain_find_cursors: Map<u64, ChainFindCursor>
+    priv destroyed: bool
+}
+
+/// Create a fresh, empty `Crypt32CoreState` (infallible, zero allocations).
+pub fn Crypt32CoreState.new() -> Crypt32CoreState {
+    Crypt32CoreState {
+        heaps: []
+        localized_name_vas: [0u64; 6]
+        chain_find_cursors: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `.destroy()` has completed.
+pub fn Crypt32CoreState.is_destroyed(state: Crypt32CoreState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all cached state. Idempotent.
+pub fn Crypt32CoreState.destroy(mut state: Crypt32CoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.localized_name_vas = [0u64; 6]
+    state.chain_find_cursors.clear()
+    if state.heaps.try_pop() is .Some(heap) {
+        match try heap.destroy() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Notify `Crypt32CoreState` that a chain handle was released externally so any
+/// recorded `CertFindChainInStore` cursor is purged immediately.
+pub fn Crypt32CoreState.forget_chain_cursor(mut state: Crypt32CoreState, chain_h: u64) {
+    let _ = state.chain_find_cursors.remove(chain_h)
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, LastError, scalar conversion, and wipe helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+priv fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    checked_add64(base, len - 1u64).is_some()
+}
+
+priv fn default_va_accessible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_read_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    Crypt32CoreHost.is_readable(addr, len)
+}
+
+priv fn can_write_guest(addr: u64, len: u64) -> bool needs { Crypt32CoreHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    Crypt32CoreHost.is_writable(addr, len)
+}
+
+priv fn is_valid_callback(va: u64) -> bool needs { Crypt32CoreHost } {
+    va != 0u64 && can_read_guest(va, 1u64) && Crypt32CoreHost.is_valid_callback(va)
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn bool_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn status_to_rax(v: i32) -> u64 { v.to_i64().cast_unsigned() }
+priv fn bool_to_win32(b: bool) -> i32 { if b { WIN32_TRUE } else { WIN32_FALSE } }
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn crypt_error(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+priv fn wipe_vec(mut buf: Vec<u8>) {
+    let n = buf.len()
+    if n > 0u64 {
+        let sl = buf.view_of_mut()
+        std.mem.volatile_zero(mut sl)
+        buf.clear()
+    }
+}
+
+priv fn zero_guest_bytes(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && len > 0u64 {
+        match try port_guest_mem.zero(va, len) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn wipe_and_free_guest(
+    mut state: Crypt32CoreState,
+    va: u64,
+    len: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    zero_guest_bytes(va, len)
+    scratch_free(mut state, va)
+}
+
+// ---------------------------------------------------------------------------
+// Scratch `GuestHeap` helpers (strictly owned by `Crypt32CoreState`)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_heap(mut state: Crypt32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.heaps.is_empty() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64) else {
+            return false
+        }
+        state.heaps.push(move h)
+    }
+    true
+}
+
+priv fn scratch_alloc(mut state: Crypt32CoreState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_heap(mut state) { return 0u64 }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heaps[0].alloc(flags, req)).ok() ?? 0u64
+}
+
+priv fn scratch_realloc(mut state: Crypt32CoreState, ptr: u64, new_size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return scratch_alloc(mut state, new_size, false) }
+    if state.destroyed || state.heaps.is_empty() { return 0u64 }
+    let req = if new_size == 0u64 { 1u64 } else { new_size }
+    (try state.heaps[0].realloc(0u32, ptr, req)).ok() ?? 0u64
+}
+
+priv fn scratch_free(mut state: Crypt32CoreState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.is_empty() { return }
+    match try state.heaps[0].free(ptr) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn scratch_alloc_bytes(mut state: Crypt32CoreState, src: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    let va = scratch_alloc(mut state, n, n == 0u64)
+    if va != 0u64 && n > 0u64 {
+        write_guest_bytes(va, src)
+    }
+    va
+}
+
+priv fn scratch_alloc_cstr(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = text.len()
+    let va = scratch_alloc(mut state, n + 1u64, true)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        wr_u8(va + i, text.byte(i))
+    }
+    wr_u8(va + n, 0u8)
+    va
+}
+
+priv fn scratch_alloc_wstr_z(mut state: Crypt32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    scratch_alloc_bytes(mut state, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe (`align 1`) guest memory accessors
+// ---------------------------------------------------------------------------
+
+priv fn rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(va)).ok() ?? 0u8
+}
+
+priv fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(va)).ok() ?? 0u16
+}
+
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(va)).ok() ?? 0u32
+}
+
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+}
+
+priv fn wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    match try port_guest_mem.wr_u8(va, v) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn wr_u16(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    match try port_guest_mem.wr_u16(va, v) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    match try port_guest_mem.wr_u32(va, v) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    match try port_guest_mem.wr_u64(va, v) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn read_guest_bytes(va: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        match try port_guest_mem.read_into(va, mut out.view_of_mut()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    move out
+}
+
+priv fn write_guest_bytes(va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if !src.is_empty() {
+        match try port_guest_mem.write_from(va, src) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Read stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn read_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if rsp == 0u64 { return .None }
+    let .Some(slot_off) = checked_mul64(k, 8u64) else { return .None }
+    let .Some(total) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
+    let .Some(addr) = checked_add64(rsp, total) else { return .None }
+    if !can_read_guest(addr, 8u64) { return .None }
+    .Some(rd_u64(addr))
+}
+
+/// Read 0-based Win64 argument `index` (`0..=3` GPR, `4 + k` stack slot).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => read_stack_arg(a.rsp, index - 4u64)
+    }
+}
+
+/// Read a bounded guest input buffer (`len == 0` succeeds with empty `Vec<u8>`).
+priv fn read_input_bounded(ptr: u64, len: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let n = len.to_u64()
+    if n == 0u64 { return .Ok([]) }
+    if n > MAX_BLOB_LIMIT || !can_read_guest(ptr, n) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(read_guest_bytes(ptr, n))
+}
+
+/// Read a `CRYPT_DATA_BLOB` (`cbData` at +0, `pbData` at +8) and its bytes.
+priv fn read_blob_bytes(blob_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(blob_va, 16u64) { return .None }
+    let cb = rd_u32(blob_va).to_u64()
+    if cb == 0u64 { return .Some([]) }
+    let pb = rd_u64(blob_va + 8u64)
+    if !can_read_guest(pb, cb) { return .None }
+    .Some(read_guest_bytes(pb, cb))
+}
+
+/// Write `value` using the standard CryptoAPI `(output, *pcbSize)` protocol.
+priv fn write_out_bytes(
+    value: [u8],
+    output: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_write_guest(size_ptr, 4u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if value.len() > std.u32.MAX.to_u64() {
+        return crypt_error(ERROR_OUTOFMEMORY)
+    }
+    let needed = value.len().to_u32()
+    if output != 0u64 {
+        if !can_read_guest(size_ptr, 4u64) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let cap = rd_u32(size_ptr)
+        if cap < needed {
+            wr_u32(size_ptr, needed)
+            return crypt_error(ERROR_MORE_DATA)
+        }
+        if !can_write_guest(output, value.len()) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        write_guest_bytes(output, value)
+    }
+    wr_u32(size_ptr, needed)
+    WIN32_TRUE
+}
+
+/// Write a `CRYPT_DATA_BLOB` (16 bytes) at `dst_va` (zeroing padding at +4).
+priv fn wr_blob(dst_va: u64, cb: u32, pb: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(dst_va, cb)
+    wr_u32(dst_va + 4u64, 0u32)
+    wr_u64(dst_va + 8u64, pb)
+}
+
+/// Write a `CRYPT_ALGORITHM_IDENTIFIER` (24 bytes) at `dst_va`.
+priv fn wr_alg_id(dst_va: u64, oid_va: u64, param_cb: u32, param_pb: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(dst_va, oid_va)
+    wr_blob(dst_va + 8u64, param_cb, param_pb)
+}
+
+// ---------------------------------------------------------------------------
+// String & byte-slice helpers
+// ---------------------------------------------------------------------------
+
+/// Read a NUL-terminated ASCII/ANSI string up to `limit` bytes (excluding NUL).
+/// Returns `.Err(ERROR_INVALID_PARAMETER)` if null, unreadable, or unterminated.
+priv fn read_cstr_bounded(ptr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < limit {
+        let .Some(cur) = checked_add64(ptr, i) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !can_read_guest(cur, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let b = rd_u8(cur)
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+        i += 1u64
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Read a NUL-terminated OID/name string and ASCII-lowercase it (`oid::text_bounded`).
+priv fn oid_text_bounded(ptr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let raw = match read_cstr_bounded(ptr, limit) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(std.text.ascii_lower(raw[i]))
+    }
+    match try std.bytes.Bytes.into_str(move out) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+/// Read a NUL-terminated UTF-16LE string strictly (rejecting lone surrogates).
+priv fn read_wide_strict_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let raw = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < limit_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(cur) = checked_add64(ptr, off) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !can_read_guest(cur, 2u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let u = rd_u16(cur)
+        if u == 0u16 {
+            let bytes = std.bytes.Bytes.into_vec(move raw)
+            return match try win32_rt_base.utf16le_to_utf8(bytes.view_of()) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+            }
+        }
+        raw.push_u16_le(u)
+        i += 1u64
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Read a NUL-terminated UTF-16LE string lossily up to `limit_units`.
+priv fn read_wide_lossy_bounded(ptr: u64, limit_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let raw = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < limit_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(cur) = checked_add64(ptr, off) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !can_read_guest(cur, 2u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let u = rd_u16(cur)
+        if u == 0u16 {
+            let bytes = std.bytes.Bytes.into_vec(move raw)
+            return match try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of()) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Ok("")
+            }
+        }
+        raw.push_u16_le(u)
+        i += 1u64
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Return `true` iff two strings are equal ignoring ASCII case.
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compare two byte slices for exact equality.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Lexicographically compare two byte slices (`-1`, `0`, `1`).
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+/// Return `true` iff `haystack` contains a byte vector equal to `needle`.
+priv fn vecs_contain(haystack: [Vec<u8>], needle: [u8]) -> bool {
+    for i in 0u64..haystack.len() {
+        if bytes_eq(haystack[i].view_of(), needle) { return true }
+    }
+    false
+}
+
+/// In-place lexicographic insertion sort (DER `SET OF` canonical order).
+priv fn sort_byte_vecs(mut items: Vec<Vec<u8>>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && bytes_cmp(items[j].view_of(), items[j - 1u64].view_of()) < 0 {
+            let a = std.mem.take(mut items[j - 1u64])
+            let b = std.mem.take(mut items[j])
+            items[j - 1u64] = move b
+            items[j] = move a
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Reverse a byte slice into a newly allocated `Vec<u8>`.
+priv fn rev_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push(src[i])
+    }
+    move out
+}
+
+/// Append all bytes of `src` to `dst`.
+priv fn push_all(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+/// Map a UTF-16 code unit sequence to Windows-1252 bytes (`'?'` for unmapped).
+priv fn encode_cp1252(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len())
+    let i = 0u64
+    while i < units.len() {
+        let u = units[i]
+        // Consume surrogate pairs as a single unmapped replacement byte.
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                out.push(0x3Fu8)
+                i += 2u64
+                continue
+            }
+        }
+        let b: u8 = if u <= 0x007Fu16 || (u >= 0x00A0u16 && u <= 0x00FFu16) {
+            u.to_u8()
+        } else {
+            match u {
+                0x20ACu16 => 0x80u8
+                0x201Au16 => 0x82u8
+                0x0192u16 => 0x83u8
+                0x201Eu16 => 0x84u8
+                0x2026u16 => 0x85u8
+                0x2020u16 => 0x86u8
+                0x2021u16 => 0x87u8
+                0x02C6u16 => 0x88u8
+                0x2030u16 => 0x89u8
+                0x0160u16 => 0x8Au8
+                0x2039u16 => 0x8Bu8
+                0x0152u16 => 0x8Cu8
+                0x017Du16 => 0x8Eu8
+                0x2018u16 => 0x91u8
+                0x2019u16 => 0x92u8
+                0x201Cu16 => 0x93u8
+                0x201Du16 => 0x94u8
+                0x2022u16 => 0x95u8
+                0x2013u16 => 0x96u8
+                0x2014u16 => 0x97u8
+                0x02DCu16 => 0x98u8
+                0x2122u16 => 0x99u8
+                0x0161u16 => 0x9Au8
+                0x203Au16 => 0x9Bu8
+                0x0153u16 => 0x9Cu8
+                0x017Eu16 => 0x9Eu8
+                0x0178u16 => 0x9Fu8
+                _ => 0x3Fu8
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    move out
+}
+
+/// Convert `str` to UTF-8, returning `.Err(code)` if invalid.
+priv fn bytes_to_str(data: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(data)).ok()
+}
+
+/// Return `true` iff `alg` is a valid algorithm for the default RSA/AES CSP.
+priv fn default_provider_supports(alg: u32) -> bool {
+    match alg {
+        CALG_MD2 => true
+        CALG_MD4 => true
+        CALG_MD5 => true
+        CALG_SHA1 => true
+        CALG_SHA_256 => true
+        CALG_SHA_384 => true
+        CALG_SHA_512 => true
+        CALG_AES_128 => true
+        CALG_AES_192 => true
+        CALG_AES_256 => true
+        CALG_AES => true
+        CALG_3DES => true
+        CALG_3DES_112 => true
+        CALG_DES => true
+        CALG_RC2 => true
+        CALG_RC4 => true
+        CALG_RSA_KEYX => true
+        CALG_RSA_SIGN => true
+        _ => false
+    }
+}
+
+/// Parse a CNG digest algorithm name (ASCII case-insensitive).
+priv fn digest_from_cng_name(name: str) -> Option<DigestAlg> {
+    if eq_ignore_ascii_case(name, "MD2") { return .Some(.Md2) }
+    if eq_ignore_ascii_case(name, "MD4") { return .Some(.Md4) }
+    if eq_ignore_ascii_case(name, "MD5") { return .Some(.Md5) }
+    if eq_ignore_ascii_case(name, "SHA1") { return .Some(.Sha1) }
+    if eq_ignore_ascii_case(name, "SHA256") { return .Some(.Sha256) }
+    if eq_ignore_ascii_case(name, "SHA384") { return .Some(.Sha384) }
+    if eq_ignore_ascii_case(name, "SHA512") { return .Some(.Sha512) }
+    .None
+}
+
+/// Return `true` iff byte slice `s` contains only ASCII bytes (`0x00..=0x7F`).
+priv fn is_all_ascii(s: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] >= 0x80u8 { return false }
+    }
+    true
+}
+
+/// Return `true` iff byte slice `s` contains byte `needle`.
+priv fn bytes_contains_byte(s: [u8], needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] == needle { return true }
+    }
+    false
+}
+
+/// Return `true` iff `s` contains only ASCII decimal digits.
+priv fn is_all_ascii_digits(s: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] < 48u8 || s[i] > 57u8 { return false }
+    }
+    true
+}
+
+/// Parse two ASCII decimal digits at `s[off..off+2]`.
+priv fn parse_2digits(s: [u8], off: u64) -> Option<i64> {
+    if off + 2u64 > s.len() { return .None }
+    let a = s[off]
+    let b = s[off + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return .None }
+    .Some(((a - 48u8).to_i64() * 10) + (b - 48u8).to_i64())
+}
+
+/// Euclidean floor division by strictly positive `d`.
+priv fn div_euclid_i64(a: i64, d: i64) -> i64 {
+    let q = a / d
+    let r = a % d
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Euclidean remainder by strictly positive `d`.
+priv fn rem_euclid_i64(a: i64, d: i64) -> i64 {
+    let r = a % d
+    if r < 0 { r + d } else { r }
+}

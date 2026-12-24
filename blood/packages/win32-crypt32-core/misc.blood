@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs, headers.rs, and provider.rs.
+// Adapted from Wine 12.0-rc2 dlls/crypt32/{cert,decode,main,message,oid,store,
+// collectionstore}.c and crypt32.rc (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2018 Dmitry Timoshkov, and the Wine project authors.
+
+/// `PFXIsPFXBlob`, `CertEnumSystemStore`, `CertEnumPhysicalStore`,
+/// `I_CryptGetDefaultCryptProv`, `I_CryptReadTrustedPublisherDWORDValueFromRegistry`,
+/// `CryptFindLocalizedName`, `CertCreateContext`, `CryptGetMessageCertificates`,
+/// `CryptGetMessageSignerCount`, `CryptHashCertificate{,2}`,
+/// `CryptHashPublicKeyInfo`, `CryptHashToBeSigned`, `CryptMem{Alloc,Realloc,Free}`,
+/// `I_Crypt{Alloc,Get,Set,Detach,Free}Tls`, and `Crypt{Protect,Unprotect}Memory`.
+namespace win32_crypt32_core
+
+priv const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000u32
+priv const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000u32
+priv const CERT_SYSTEM_STORE_LOCATION_MASK: u32 = 0x00FF_0000u32
+priv const CERT_PHYSICAL_STORE_PREDEFINED_FLAG: u32 = 1u32
+priv const CERT_PHYSICAL_STORE_REMOTE_OPEN_DISABLE_FLAG: u32 = 4u32
+priv const CERT_STORE_READONLY_FLAG: u32 = 0x8000u32
+
+priv const TRUSTED_PUBLISHER_SAFER_KEY: str = "Software\\Policies\\Microsoft\\SystemCertificates\\TrustedPublisher\\Safer"
+
+// ---------------------------------------------------------------------------
+// `PFXIsPFXBlob`
+// ---------------------------------------------------------------------------
+
+/// `PFXIsPFXBlob(blob) -> BOOL`.
+priv fn op_pfx_is_pfx_blob(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let blob_va = a.rcx
+    if !can_read_guest(blob_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let size = rd_u32(blob_va).to_u64()
+    if size < 7u64 { return WIN32_FALSE }
+    if !can_read_guest(blob_va, 16u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let data = rd_u64(blob_va + 8u64)
+    if !can_read_guest(data, size) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let b0 = rd_u8(data)
+    let b1 = rd_u8(data + 1u64)
+    if b0 != 0x30u8 { return WIN32_FALSE }
+    let header = 2u64
+    let length = 0u64
+    if b1 <= 127u8 {
+        length = b1.to_u64()
+    } else if b1 == 0x80u8 {
+        if rd_u8(data + size - 2u64) != 0u8 || rd_u8(data + size - 1u64) != 0u8 {
+            return crypt_error(CRYPT_E_ASN1_EOD)
+        }
+        length = size - 4u64
+    } else {
+        let n = (b1 & 0x7Fu8).to_u64()
+        if n > 4u64 { return crypt_error(CRYPT_E_ASN1_LARGE) }
+        let v = 0u64
+        for i in 0u64..n {
+            v = (v << 8u64) | rd_u8(data + 2u64 + i).to_u64()
+        }
+        header = 2u64 + n
+        length = v
+    }
+    if length > size - header { return crypt_error(CRYPT_E_ASN1_EOD) }
+    if length < 5u64 { return crypt_error(CRYPT_E_ASN1_CORRUPT) }
+    let is_v3 = rd_u8(data + header) == 2u8
+        && rd_u8(data + header + 1u64) == 1u8
+        && rd_u8(data + header + 2u64) == 3u8
+    bool_to_win32(is_v3)
+}
+
+// ---------------------------------------------------------------------------
+// `CertEnumSystemStore` & `CertEnumPhysicalStore`
+// ---------------------------------------------------------------------------
+
+priv fn push_unique_ci(mut list: Vec<str>, name: str) {
+    for i in 0u64..list.len() {
+        if eq_ignore_ascii_case(list[i], name) { return }
+    }
+    list.push(name.clone())
+}
+
+priv fn system_store_names(location: u32) -> Result<Vec<str>, u32> needs { Crypt32CoreHost } {
+    let machine = if location == CERT_SYSTEM_STORE_CURRENT_USER {
+        false
+    } else if location == CERT_SYSTEM_STORE_LOCAL_MACHINE {
+        true
+    } else {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    let out = match Crypt32CoreHost.system_certificate_store_names(machine) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let extras = Crypt32CoreHost.named_store_extra_names(location)
+    for i in 0u64..extras.len() {
+        push_unique_ci(mut out, extras[i].clone())
+    }
+    push_unique_ci(mut out, "MY")
+    push_unique_ci(mut out, "Root")
+    push_unique_ci(mut out, "Trust")
+    push_unique_ci(mut out, "CA")
+    if !machine {
+        push_unique_ci(mut out, "UserDS")
+    }
+    .Ok(move out)
+}
+
+/// `CertEnumSystemStore(flags, location, argument, callback) -> BOOL`.
+priv fn op_cert_enum_system_store(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let flags = low_u32(a.rcx)
+    let location = a.rdx
+    let argument = a.r8
+    let callback = a.r9
+    if location != 0u64 || (flags & CERT_SYSTEM_STORE_LOCATION_MASK) != flags {
+        return crypt_error(ERROR_NOT_SUPPORTED)
+    }
+    if flags != CERT_SYSTEM_STORE_CURRENT_USER && flags != CERT_SYSTEM_STORE_LOCAL_MACHINE {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    if !is_valid_callback(callback) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let logical = match system_store_names(flags) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let info_va = scratch_alloc(mut state, 4u64, true)
+    if info_va == 0u64 { return crypt_error(ERROR_OUTOFMEMORY) }
+    for i in 0u64..logical.len() {
+        let name_va = scratch_alloc_wstr_z(mut state, logical[i])
+        if name_va == 0u64 {
+            scratch_free(mut state, info_va)
+            return crypt_error(ERROR_OUTOFMEMORY)
+        }
+        wr_u32(info_va, 4u32)
+        let res = Crypt32CoreHost.call_guest(callback, name_va, flags.to_u64(), info_va, 0u64, argument, 0u64, 0u64, 0u64) ?? 0u64
+        scratch_free(mut state, name_va)
+        if low_i32(res) == WIN32_FALSE {
+            scratch_free(mut state, info_va)
+            return WIN32_FALSE
+        }
+    }
+    scratch_free(mut state, info_va)
+    WIN32_TRUE
+}
+
+priv fn has_default_physical_store(system: str, location: u32) -> Result<(), u32> needs { Crypt32CoreHost } {
+    if system.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    if system.contains("/") || system.contains("\\") || system.trim() != system
+        || eq_ignore_ascii_case(system, "NTAuth")
+        || (location == CERT_SYSTEM_STORE_CURRENT_USER && eq_ignore_ascii_case(system, "UserDS"))
+    {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let names = match system_store_names(location) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..names.len() {
+        if eq_ignore_ascii_case(names[i], system) { return .Ok(()) }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+/// `CertEnumPhysicalStore(name, flags, argument, callback) -> BOOL`.
+priv fn op_cert_enum_physical_store(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let input = a.rcx
+    let flags = low_u32(a.rdx)
+    let argument = a.r8
+    let callback = a.r9
+    let allowed = CERT_SYSTEM_STORE_LOCATION_MASK | CERT_PHYSICAL_STORE_PREDEFINED_FLAG
+    if (flags & allowed) != flags { return crypt_error(ERROR_NOT_SUPPORTED) }
+    if !is_valid_callback(callback) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let location = flags & CERT_SYSTEM_STORE_LOCATION_MASK
+    let system = match read_wide_strict_bounded(input, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => move s
+        .Err(e) => return crypt_error(e)
+    }
+    if has_default_physical_store(system, location) is .Err(e) {
+        return crypt_error(e)
+    }
+    if Crypt32CoreHost.named_store_enumerate_physical(system, input, location, argument, callback) is .Some(res) {
+        return res
+    }
+    let name_va = scratch_alloc_wstr_z(mut state, ".Default")
+    let param_bytes = win32_rt_base.utf8_to_utf16le_z(system)
+    let param_va = scratch_alloc_bytes(mut state, param_bytes.view_of())
+    let prov_va = scratch_alloc_cstr(mut state, "SystemRegistry")
+    let info_va = scratch_alloc(mut state, 48u64, true)
+    if name_va == 0u64 || param_va == 0u64 || prov_va == 0u64 || info_va == 0u64 {
+        scratch_free(mut state, name_va)
+        scratch_free(mut state, param_va)
+        scratch_free(mut state, prov_va)
+        scratch_free(mut state, info_va)
+        return crypt_error(ERROR_OUTOFMEMORY)
+    }
+    // `CERT_PHYSICAL_STORE_INFO` (48 bytes on Win64).
+    wr_u32(info_va, 48u32)
+    wr_u64(info_va + 8u64, prov_va)
+    wr_u32(info_va + 16u64, 0u32)
+    wr_u32(info_va + 20u64, location | CERT_STORE_READONLY_FLAG)
+    wr_blob(info_va + 24u64, param_bytes.len().to_u32(), param_va)
+    wr_u32(info_va + 40u64, CERT_PHYSICAL_STORE_REMOTE_OPEN_DISABLE_FLAG)
+    wr_u32(info_va + 44u64, 0u32)
+    let out_flags = (location | CERT_PHYSICAL_STORE_PREDEFINED_FLAG).to_u64()
+    let res = Crypt32CoreHost.call_guest(callback, input, out_flags, name_va, info_va, 0u64, argument, 0u64, 0u64) ?? 0u64
+    scratch_free(mut state, name_va)
+    scratch_free(mut state, param_va)
+    scratch_free(mut state, prov_va)
+    scratch_free(mut state, info_va)
+    bool_to_win32(low_i32(res) != WIN32_FALSE)
+}
+
+// ---------------------------------------------------------------------------
+// `I_CryptGetDefaultCryptProv` & `I_CryptReadTrustedPublisherDWORDValueFromRegistry`
+// ---------------------------------------------------------------------------
+
+/// `I_CryptGetDefaultCryptProv(alg) -> HCRYPTPROV`.
+priv fn op_i_crypt_get_default_crypt_prov(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let alg = low_u32(a.rcx)
+    if alg != 0u32 && !default_provider_supports(alg) {
+        set_last_error(E_INVALIDARG_U32)
+        return 0u64
+    }
+    match Crypt32CoreHost.acquire_default_rsa_aes_context() {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e)
+            0u64
+        }
+    }
+}
+
+/// `I_CryptReadTrustedPublisherDWORDValueFromRegistry(name, out_value) -> BOOL`.
+priv fn op_i_crypt_read_trusted_publisher_dword(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let name_ptr = a.rcx
+    let out_ptr = a.rdx
+    if !can_write_guest(out_ptr, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let name: str = if name_ptr == 0u64 {
+        ""
+    } else {
+        match read_wide_strict_bounded(name_ptr, 16384u64) {
+            .Ok(s) => move s
+            .Err(e) => {
+                wr_u32(out_ptr, 0u32)
+                return crypt_error(e)
+            }
+        }
+    }
+    if win32_rt_base.utf16_code_unit_len(name) > 16383u64 {
+        wr_u32(out_ptr, 0u32)
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    match Crypt32CoreHost.registry_hklm_dword(TRUSTED_PUBLISHER_SAFER_KEY, name) {
+        .Ok(.Some(v)) => {
+            wr_u32(out_ptr, v)
+            WIN32_TRUE
+        }
+        .Ok(.None) => {
+            wr_u32(out_ptr, 0u32)
+            WIN32_FALSE
+        }
+        .Err(e) => {
+            wr_u32(out_ptr, 0u32)
+            crypt_error(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `CryptFindLocalizedName`
+// ---------------------------------------------------------------------------
+
+priv const LOCALIZED_KEYS: [str; 6] = [
+    "ROOT"
+    "MY"
+    "CA"
+    "ADDRESSBOOK"
+    "TrustedPublisher"
+    "Disallowed"
+]
+
+priv const LOCALIZED_LABELS: [str; 6] = [
+    "Trusted Root Certification Authorities"
+    "Personal"
+    "Intermediate Certification Authorities"
+    "Other People"
+    "Trusted Publishers"
+    "Untrusted Certificates"
+]
+
+priv fn wide_matches_ascii_ci(ptr: u64, key: str) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if ptr == 0u64 { return false }
+    let n = key.len()
+    let .Some(bytes) = checked_mul64(n + 1u64, 2u64) else { return false }
+    if !can_read_guest(ptr, bytes) { return false }
+    for i in 0u64..n {
+        let u = rd_u16(ptr + i * 2u64)
+        if u > 0x7Fu16 { return false }
+        if std.text.ascii_lower(u.to_u8()) != std.text.ascii_lower(key.byte(i)) {
+            return false
+        }
+    }
+    rd_u16(ptr + n * 2u64) == 0u16
+}
+
+/// `CryptFindLocalizedName(name) -> LPCWSTR` (cached in `Crypt32CoreState`).
+priv fn op_crypt_find_localized_name(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let name_ptr = a.rcx
+    if name_ptr == 0u64 { return 0u64 }
+    for i in 0u64..6u64 {
+        if wide_matches_ascii_ci(name_ptr, LOCALIZED_KEYS[i]) {
+            if state.localized_name_vas[i] == 0u64 {
+                state.localized_name_vas[i] = scratch_alloc_wstr_z(mut state, LOCALIZED_LABELS[i])
+            }
+            return state.localized_name_vas[i]
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// `CertCreateContext`, `CryptGetMessageCertificates`, `CryptGetMessageSignerCount`
+// ---------------------------------------------------------------------------
+
+/// `CertCreateContext(kind, encoding, encoded, len, flags, params) -> pointer`.
+priv fn op_cert_create_context(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let kind = low_u32(a.rcx)
+    let encoding = low_u32(a.rdx)
+    let encoded = a.r8
+    let len = low_u32(a.r9)
+    let flags = low_u32(a.arg(4u64) ?? 0u64)
+    let params = a.arg(5u64) ?? 0u64
+    if flags != 0u32 || params != 0u64 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if !can_read_guest(encoded, len.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let res: Result<u64, u32> = match kind {
+        1u32 => Crypt32CoreHost.create_cert_context(encoding, encoded, len)
+        2u32 => Crypt32CoreHost.create_crl_context(encoding, encoded, len)
+        3u32 => Crypt32CoreHost.create_ctl_context(encoding, encoded, len)
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+    match res {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e)
+            0u64
+        }
+    }
+}
+
+/// `CryptGetMessageCertificates(encoding, provider, flags, input, len) -> HCERTSTORE`.
+priv fn op_crypt_get_message_certificates(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let encoding = low_u32(a.rcx)
+    let provider = a.rdx
+    let flags = low_u32(a.r8)
+    let input = a.r9
+    let len = low_u32(a.arg(4u64) ?? 0u64)
+    if !can_read_guest(input, len.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match Crypt32CoreHost.open_pkcs7_store(encoding, provider, flags, input, len) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e)
+            0u64
+        }
+    }
+}
+
+/// `CryptGetMessageSignerCount(encoding, input, len) -> LONG`.
+priv fn op_crypt_get_message_signer_count(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let encoding = low_u32(a.rcx)
+    let input = a.rdx
+    let len = low_u32(a.r8)
+    if !can_read_guest(input, len.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1
+    }
+    match Crypt32CoreHost.get_message_signer_count(encoding, input, len) {
+        .Ok(c) => c
+        .Err(e) => {
+            set_last_error(e)
+            -1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `CryptHashCertificate`, `CryptHashCertificate2`, `CryptHashPublicKeyInfo`,
+// `CryptHashToBeSigned`
+// ---------------------------------------------------------------------------
+
+priv fn hash_capi_bytes(
+    provider: u64,
+    algorithm: u32,
+    data: [u8],
+    output: u64,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let alg = if algorithm == 0u32 { CALG_SHA1 } else { algorithm }
+    let digest_res: Result<Vec<u8>, u32> = if provider != 0u64 {
+        Crypt32CoreHost.capi_hash_with_provider(provider, alg, data)
+    } else {
+        Crypt32CoreHost.capi_hash_default(alg, data)
+    }
+    let digest = match digest_res {
+        .Ok(d) => move d
+        .Err(e) => return crypt_error(e)
+    }
+    write_out_bytes(digest.view_of(), output, size_ptr)
+}
+
+/// `CryptHashCertificate(provider, alg, flags, input, len, output, size) -> BOOL`.
+priv fn op_crypt_hash_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let provider = a.rcx
+    let alg = low_u32(a.rdx)
+    let flags = low_u32(a.r8)
+    let input = a.r9
+    let len = low_u32(a.arg(4u64) ?? 0u64).to_u64()
+    let output = a.arg(5u64) ?? 0u64
+    let size_ptr = a.arg(6u64) ?? 0u64
+    if flags != 0u32 || !can_write_guest(size_ptr, 4u64) || !can_read_guest(input, len) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let data = if len == 0u64 { [] } else { read_guest_bytes(input, len) }
+    hash_capi_bytes(provider, alg, data.view_of(), output, size_ptr)
+}
+
+/// `CryptHashCertificate2(alg_w, flags, reserved, input, len, output, size) -> BOOL`.
+priv fn op_crypt_hash_certificate2(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let alg_ptr = a.rcx
+    let flags = low_u32(a.rdx)
+    let reserved = a.r8
+    let input = a.r9
+    let len = low_u32(a.arg(4u64) ?? 0u64).to_u64()
+    let output = a.arg(5u64) ?? 0u64
+    let size_ptr = a.arg(6u64) ?? 0u64
+    if alg_ptr == 0u64 || flags != 0u32 || reserved != 0u64 || !can_write_guest(size_ptr, 4u64) || (len != 0u64 && input == 0u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let alg_name = match read_wide_lossy_bounded(alg_ptr, 256u64) {
+        .Ok(s) => move s
+        .Err(_) => return crypt_error(STATUS_NOT_FOUND_U32)
+    }
+    let .Some(digest) = digest_from_cng_name(alg_name) else {
+        return crypt_error(STATUS_NOT_FOUND_U32)
+    }
+    let required = digest.byte_len()
+    if output != 0u64 {
+        if !can_read_guest(size_ptr, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+        if rd_u32(size_ptr) < required {
+            return crypt_error(ERROR_MORE_DATA)
+        }
+        if !can_read_guest(input, len) || !can_write_guest(output, required.to_u64()) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let data = if len == 0u64 { [] } else { read_guest_bytes(input, len) }
+        let hash = match Crypt32CoreHost.hash_bytes(digest, data.view_of()) {
+            .Ok(h) => move h
+            .Err(e) => return crypt_error(e)
+        }
+        if hash.len() != required.to_u64() {
+            return crypt_error(ERROR_INVALID_DATA)
+        }
+        write_guest_bytes(output, hash.view_of())
+    }
+    wr_u32(size_ptr, required)
+    WIN32_TRUE
+}
+
+/// `CryptHashPublicKeyInfo(provider, alg, flags, encoding, info, output, size) -> BOOL`.
+priv fn op_crypt_hash_public_key_info(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let provider = a.rcx
+    let alg = low_u32(a.rdx)
+    let flags = low_u32(a.r8)
+    let encoding = low_u32(a.r9)
+    let info = a.arg(4u64) ?? 0u64
+    let output = a.arg(5u64) ?? 0u64
+    let size_ptr = a.arg(6u64) ?? 0u64
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    if info == 0u64 || size_ptr == 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(spki) = encode_spki_for_hash(info) else {
+        return crypt_error(ERROR_INVALID_DATA)
+    }
+    if flags != 0u32 || !can_write_guest(size_ptr, 4u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let use_alg = if alg == 0u32 { CALG_MD5 } else { alg }
+    hash_capi_bytes(provider, use_alg, spki.view_of(), output, size_ptr)
+}
+
+/// `CryptHashToBeSigned(provider, encoding, input, len, output, size) -> BOOL`.
+priv fn op_crypt_hash_to_be_signed(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let provider = a.rcx
+    let encoding = low_u32(a.rdx)
+    let input = a.r8
+    let len = low_u32(a.r9).to_u64()
+    let output = a.arg(4u64) ?? 0u64
+    let size_ptr = a.arg(5u64) ?? 0u64
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    if len == 0u64 { return crypt_error(CRYPT_E_ASN1_EOD) }
+    if len > MAX_BLOB_LIMIT || !can_read_guest(input, len) || !can_write_guest(size_ptr, 4u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let der = read_guest_bytes(input, len)
+    let dv = der.view_of()
+    let .Some((outer, rem)) = parse_der_item(dv) else { return crypt_error(CRYPT_E_ASN1_CORRUPT) }
+    if rem != dv.len() { return crypt_error(CRYPT_E_ASN1_CORRUPT) }
+    if outer.tag_byte != 0x30u8 { return crypt_error(CRYPT_E_ASN1_BADTAG) }
+    let .Some(parts) = der_children_bounded(dv, outer.val_start, outer.val_end, 3u64) else {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    if parts.len() != 3u64 || parts[1].tag_byte != 0x30u8 || parts[2].tag_byte != 0x03u8
+        || parts[2].val_start >= parts[2].val_end || dv[parts[2].val_start] > 7u8
+    {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    let .Some(digest) = cert_signature_hash_digest(dv[parts[1].val_start..parts[1].val_end]) else {
+        return crypt_error(NTE_BAD_ALGID)
+    }
+    hash_capi_bytes(provider, digest.calg_id(), dv[parts[0].raw_start..parts[0].raw_end], output, size_ptr)
+}
+
+// ---------------------------------------------------------------------------
+// `CryptMemAlloc`, `CryptMemRealloc`, `CryptMemFree`
+// ---------------------------------------------------------------------------
+
+/// `CryptMemAlloc(cb) -> LPVOID`.
+priv fn op_crypt_mem_alloc(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let cb = low_u32(a.rcx).to_u64()
+    if Crypt32CoreHost.process_heap_alloc(cb) is .Some(va) {
+        return va
+    }
+    scratch_alloc(mut state, cb, false)
+}
+
+/// `CryptMemRealloc(p, cb) -> LPVOID`.
+priv fn op_crypt_mem_realloc(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let ptr = a.rcx
+    let cb = low_u32(a.rdx).to_u64()
+    if ptr == 0u64 {
+        return op_crypt_mem_alloc(mut state, Win64Args { rcx: cb })
+    }
+    if Crypt32CoreHost.process_heap_realloc(ptr, cb) is .Some(va) {
+        return va
+    }
+    scratch_realloc(mut state, ptr, cb)
+}
+
+/// `CryptMemFree(p)`.
+priv fn op_crypt_mem_free(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let ptr = a.rcx
+    if ptr == 0u64 { return }
+    if Crypt32CoreHost.process_heap_free(ptr) { return }
+    scratch_free(mut state, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// `I_CryptAllocTls`, `I_CryptGetTls`, `I_CryptSetTls`, `I_CryptDetachTls`, `I_CryptFreeTls`
+// ---------------------------------------------------------------------------
+
+priv fn op_i_crypt_alloc_tls() -> u32 needs { Crypt32CoreHost } {
+    Crypt32CoreHost.tls_alloc()
+}
+
+priv fn op_i_crypt_get_tls(a: Win64Args) -> u64 needs { Crypt32CoreHost } {
+    Crypt32CoreHost.tls_get(low_u32(a.rcx))
+}
+
+priv fn op_i_crypt_set_tls(a: Win64Args) -> i32 needs { Crypt32CoreHost } {
+    bool_to_win32(Crypt32CoreHost.tls_set(low_u32(a.rcx), a.rdx))
+}
+
+priv fn op_i_crypt_detach_tls(a: Win64Args) -> u64 needs { Crypt32CoreHost } {
+    let idx = low_u32(a.rcx)
+    let val = Crypt32CoreHost.tls_get(idx)
+    let _ = Crypt32CoreHost.tls_set(idx, 0u64)
+    val
+}
+
+priv fn op_i_crypt_free_tls(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !Crypt32CoreHost.tls_free(low_u32(a.rcx)) {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `CryptProtectMemory` & `CryptUnprotectMemory`
+// ---------------------------------------------------------------------------
+
+priv fn valid_protected_memory(
+    data: u64,
+    len: u32,
+    flags: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let n = len.to_u64()
+    if data == 0u64 || len == 0u32 || (len % 16u32) != 0u32 || flags > 2u32
+        || !can_read_guest(data, n) || !can_write_guest(data, n)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if flags != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return false
+    }
+    true
+}
+
+/// `CryptProtectMemory(data, len, flags) -> BOOL`.
+priv fn op_crypt_protect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let data = a.rcx
+    let len = low_u32(a.rdx)
+    let flags = low_u32(a.r8)
+    if !valid_protected_memory(data, len, flags) { return WIN32_FALSE }
+    match Crypt32CoreHost.dpapi_protect_memory(data, len, flags) {
+        .Ok => WIN32_TRUE
+        .Err(e) => crypt_error(e)
+    }
+}
+
+/// `CryptUnprotectMemory(data, len, flags) -> BOOL`.
+priv fn op_crypt_unprotect_memory(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let data = a.rcx
+    let len = low_u32(a.rdx)
+    let flags = low_u32(a.r8)
+    if !valid_protected_memory(data, len, flags) { return WIN32_FALSE }
+    match Crypt32CoreHost.dpapi_unprotect_memory(data, len, flags) {
+        .Ok => WIN32_TRUE
+        .Err(e) => crypt_error(e)
+    }
+}

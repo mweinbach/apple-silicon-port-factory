@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs, asn1.rs, and
+// distribution/encode.rs (`X509_ALTERNATE_NAME`).
+// Based on Wine 12.0-rc2 dlls/crypt32/{cert.c,encode.c,str.c}
+// (LGPL-2.1-or-later). Copyright 2004-2008 Juan Lang, 2006 Juan Lang for
+// CodeWeavers, and the Wine project authors.
+
+/// `CryptEncodeObject`, `CertCompareCertificate`, `CertCompareCertificateName`,
+/// `CertFindAttribute`, `CertFindRDNAttr`, `CertGetIntendedKeyUsage`, and
+/// `CertRDNValueToStr{A,W}`.
+namespace win32_crypt32_core
+
+priv const X509_CERT: u64 = 1u64
+priv const X509_CERT_TO_BE_SIGNED: u64 = 2u64
+priv const X509_EXTENSIONS: u64 = 5u64
+priv const X509_ANY_STRING: u64 = 6u64
+priv const X509_NAME: u64 = 7u64
+priv const X509_PUBLIC_KEY_INFO: u64 = 8u64
+priv const X509_ALTERNATE_NAME: u64 = 12u64
+priv const X509_KEY_USAGE: u64 = 14u64
+priv const X509_BASIC_CONSTRAINTS2: u64 = 15u64
+priv const PKCS_UTC_TIME: u64 = 17u64
+priv const RSA_CSP_PUBLICKEYBLOB: u64 = 19u64
+priv const X509_UNICODE_NAME: u64 = 20u64
+priv const PKCS_ATTRIBUTE: u64 = 22u64
+priv const X509_UNICODE_ANY_STRING: u64 = 24u64
+priv const X509_OCTET_STRING: u64 = 25u64
+priv const X509_BITS: u64 = 26u64
+priv const X509_INTEGER: u64 = 27u64
+priv const X509_MULTI_BYTE_INTEGER: u64 = 28u64
+priv const X509_ENUMERATED: u64 = 29u64
+priv const X509_CHOICE_OF_TIME: u64 = 30u64
+priv const X509_AUTHORITY_KEY_ID2: u64 = 31u64
+priv const X509_AUTHORITY_INFO_ACCESS: u64 = 32u64
+priv const PKCS_CONTENT_INFO: u64 = 33u64
+priv const X509_SEQUENCE_OF_ANY: u64 = 34u64
+priv const X509_CRL_DIST_POINTS: u64 = 35u64
+priv const X509_ENHANCED_KEY_USAGE: u64 = 36u64
+priv const X509_MULTI_BYTE_UINT: u64 = 38u64
+priv const X509_ECC_SIGNATURE: u64 = 47u64
+priv const PKCS_ATTRIBUTES: u64 = 48u64
+priv const CNG_RSA_PUBLIC_KEY_BLOB: u64 = 72u64
+priv const X509_OBJECT_IDENTIFIER: u64 = 73u64
+priv const X509_ALGORITHM_IDENTIFIER: u64 = 74u64
+
+priv const MAX_ALT_EXTENSION: u64 = 1024u64 * 1024u64
+priv const MAX_ALT_NAMES: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// SPKI / AlgorithmIdentifier / BitBlob encoders
+// ---------------------------------------------------------------------------
+
+/// Encode `CERT_PUBLIC_KEY_INFO` verbatim (used by `CryptHashPublicKeyInfo`).
+priv fn encode_spki_for_hash(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(info_va, 48u64) { return .None }
+    encode_spki_value(info_va, true)
+}
+
+priv fn encode_spki_from_struct(info_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if Crypt32CoreHost.lookup_spki_raw_der(info_va) is .Some(raw) {
+        return .Some(move raw)
+    }
+    if !can_read_guest(info_va, 48u64) { return .None }
+    encode_spki_value(info_va, false)
+}
+
+priv fn encode_spki_value(
+    info_va: u64,
+    allow_null_oid: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let oid_ptr = rd_u64(info_va)
+    if oid_ptr == 0u64 && !allow_null_oid { return .None }
+    let .Some(params) = read_blob_bytes(info_va + 8u64) else { return .None }
+    let pk_cb = rd_u32(info_va + 24u64).to_u64()
+    let pk_pb = rd_u64(info_va + 32u64)
+    let unused = rd_u32(info_va + 40u64)
+    if unused > 7u32 || (pk_cb == 0u64 && unused != 0u32) { return .None }
+    if pk_cb > 0u64 && !can_read_guest(pk_pb, pk_cb) { return .None }
+    let oid_val: Vec<u8> = if oid_ptr == 0u64 {
+        []
+    } else {
+        let .Ok(oid_bytes) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+        let .Some(oid_s) = bytes_to_str(oid_bytes.view_of()) else { return .None }
+        let .Some(enc) = encode_oid_str(oid_s) else { return .None }
+        move enc
+    }
+    let alg_inner = encode_der_tlv(0x06u8, oid_val.view_of())
+    if !params.is_empty() {
+        push_all(mut alg_inner, params.view_of())
+    }
+    let alg_seq = encode_der_tlv(0x30u8, alg_inner.view_of())
+    let bit_val = Vec.with_capacity<u8>(1u64 + pk_cb)
+    bit_val.push(unused.to_u8())
+    if pk_cb > 0u64 {
+        let kb = read_guest_bytes(pk_pb, pk_cb)
+        push_all(mut bit_val, kb.view_of())
+    }
+    let bit_str = encode_der_tlv(0x03u8, bit_val.view_of())
+    let spki_inner = Vec.with_capacity<u8>(alg_seq.len() + bit_str.len())
+    push_all(mut spki_inner, alg_seq.view_of())
+    push_all(mut spki_inner, bit_str.view_of())
+    .Some(encode_der_tlv(0x30u8, spki_inner.view_of()))
+}
+
+priv fn encode_alg_id(alg_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(alg_va, 24u64) { return .None }
+    let oid_ptr = rd_u64(alg_va)
+    if oid_ptr == 0u64 { return .None }
+    let .Ok(oid_bytes) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+    let .Some(oid_s) = bytes_to_str(oid_bytes.view_of()) else { return .None }
+    let .Some(oid_val) = encode_oid_str(oid_s) else { return .None }
+    let inner = encode_der_tlv(0x06u8, oid_val.view_of())
+    let .Some(params) = read_blob_bytes(alg_va + 8u64) else { return .None }
+    if !params.is_empty() {
+        push_all(mut inner, params.view_of())
+    }
+    .Some(encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+priv fn encode_bit_blob(bb_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(bb_va, 24u64) { return .None }
+    let cb = rd_u32(bb_va).to_u64()
+    let pb = rd_u64(bb_va + 8u64)
+    let unused = (rd_u32(bb_va + 16u64) & 0x07u32).to_u8()
+    let bit_val = Vec.with_capacity<u8>(1u64 + cb)
+    bit_val.push(unused)
+    if pb != 0u64 && cb > 0u64 {
+        if cb > MAX_BLOB_LIMIT || !can_read_guest(pb, cb) { return .None }
+        let kb = read_guest_bytes(pb, cb)
+        push_all(mut bit_val, kb.view_of())
+    }
+    .Some(encode_der_tlv(0x03u8, bit_val.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// RDN & X509_NAME / X509_EXTENSIONS / X509_ALTERNATE_NAME encoders
+// ---------------------------------------------------------------------------
+
+priv fn encode_rdn_value(
+    dw_value_type: u32,
+    blob_va: u64,
+    unicode: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(blob_va, 16u64) { return .None }
+    let cb = rd_u32(blob_va).to_u64()
+    let pb = rd_u64(blob_va + 8u64)
+    let raw_ty = dw_value_type & 0x0000_FFFFu32
+    if raw_ty == 1u32 { // CERT_RDN_ENCODED_BLOB
+        if pb == 0u64 || cb > MAX_BLOB_LIMIT || !can_read_guest(pb, cb) { return .None }
+        return .Some(read_guest_bytes(pb, cb))
+    }
+    if raw_ty == 2u32 { // CERT_RDN_OCTET_STRING
+        if pb == 0u64 || cb == 0u64 {
+            let empty: [u8; 0] = []
+            return .Some(encode_der_tlv(0x04u8, empty))
+        }
+        if cb > MAX_BLOB_LIMIT || !can_read_guest(pb, cb) { return .None }
+        let data = read_guest_bytes(pb, cb)
+        return .Some(encode_der_tlv(0x04u8, data.view_of()))
+    }
+    let is_utf16 = unicode || raw_ty == 12u32 || raw_ty == 13u32
+    if !is_utf16 {
+        let raw_bytes: Vec<u8> = if pb == 0u64 {
+            []
+        } else if cb == 0u64 {
+            let .Ok(v) = read_cstr_bounded(pb, DEFAULT_MAX_STR_LEN) else { return .None }
+            move v
+        } else {
+            if cb > MAX_BLOB_LIMIT || !can_read_guest(pb, cb) { return .None }
+            read_guest_bytes(pb, cb)
+        }
+        let tb: u8 = match raw_ty {
+            3u32 => 0x12u8
+            4u32 => 0x13u8
+            5u32 => 0x14u8
+            7u32 => 0x16u8
+            9u32 => 0x1Au8
+            _ => 0x0Cu8
+        }
+        return .Some(encode_der_tlv(tb, raw_bytes.view_of()))
+    }
+    let text: str = if pb == 0u64 {
+        ""
+    } else if cb == 0u64 {
+        let .Ok(s) = read_wide_lossy_bounded(pb, DEFAULT_MAX_STR_LEN) else { return .None }
+        move s
+    } else {
+        let byte_len = (cb / 2u64) * 2u64
+        if byte_len > MAX_BLOB_LIMIT || !can_read_guest(pb, byte_len) { return .None }
+        let raw = read_guest_bytes(pb, byte_len)
+        (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+    }
+    if raw_ty == 12u32 { // BMPString (UTF-16BE)
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        let be = Vec.with_capacity<u8>(units.len() * 2u64)
+        for i in 0u64..units.len() {
+            be.push((units[i] >> 8u16).to_u8())
+            be.push((units[i] & 0xFFu16).to_u8())
+        }
+        return .Some(encode_der_tlv(0x1Eu8, be.view_of()))
+    }
+    let utf8 = std.bytes.of_str(text)
+    let tb: u8 = match raw_ty {
+        3u32 => 0x12u8
+        4u32 => 0x13u8
+        5u32 => 0x14u8
+        7u32 => 0x16u8
+        9u32 => 0x1Au8
+        _ => 0x0Cu8
+    }
+    .Some(encode_der_tlv(tb, utf8.view_of()))
+}
+
+priv fn encode_cert_name_info(
+    info_va: u64,
+    unicode: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(info_va, 16u64) { return .None }
+    let c_rdn = rd_u32(info_va).to_u64()
+    let rg_rdn = rd_u64(info_va + 8u64)
+    if c_rdn > 0u64 {
+        let .Some(bytes) = checked_mul64(c_rdn, 16u64) else { return .None }
+        if !can_read_guest(rg_rdn, bytes) { return .None }
+    }
+    let seq_inner: Vec<u8> = []
+    for i in 0u64..c_rdn {
+        let rdn_va = rg_rdn + i * 16u64
+        let c_attr = rd_u32(rdn_va).to_u64()
+        let rg_attr = rd_u64(rdn_va + 8u64)
+        if c_attr > 0u64 {
+            let .Some(abytes) = checked_mul64(c_attr, 32u64) else { return .None }
+            if !can_read_guest(rg_attr, abytes) { return .None }
+        }
+        let set_inner: Vec<u8> = []
+        for j in 0u64..c_attr {
+            let attr_va = rg_attr + j * 32u64
+            let oid_ptr = rd_u64(attr_va)
+            if oid_ptr == 0u64 { return .None }
+            let val_type = rd_u32(attr_va + 8u64)
+            let .Ok(oid_bytes) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+            let .Some(oid_s) = bytes_to_str(oid_bytes.view_of()) else { return .None }
+            let .Some(oid_enc) = encode_oid_str(oid_s) else { return .None }
+            let .Some(val_der) = encode_rdn_value(val_type, attr_va + 16u64, unicode) else { return .None }
+            let atv = encode_der_tlv(0x06u8, oid_enc.view_of())
+            push_all(mut atv, val_der.view_of())
+            let atv_seq = encode_der_tlv(0x30u8, atv.view_of())
+            push_all(mut set_inner, atv_seq.view_of())
+        }
+        let rdn_set = encode_der_tlv(0x31u8, set_inner.view_of())
+        push_all(mut seq_inner, rdn_set.view_of())
+    }
+    .Some(encode_der_tlv(0x30u8, seq_inner.view_of()))
+}
+
+priv fn encode_extensions_list(
+    c_ext: u32,
+    rg_ext: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let n = c_ext.to_u64()
+    if n > 0u64 {
+        let .Some(bytes) = checked_mul64(n, 32u64) else { return .None }
+        if !can_read_guest(rg_ext, bytes) { return .None }
+    }
+    let inner: Vec<u8> = []
+    for i in 0u64..n {
+        let ext_va = rg_ext + i * 32u64
+        let oid_ptr = rd_u64(ext_va)
+        if oid_ptr == 0u64 { return .None }
+        let crit = rd_u32(ext_va + 8u64)
+        let .Ok(oid_bytes) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+        let .Some(oid_s) = bytes_to_str(oid_bytes.view_of()) else { return .None }
+        let .Some(oid_enc) = encode_oid_str(oid_s) else { return .None }
+        let e = encode_der_tlv(0x06u8, oid_enc.view_of())
+        if crit != 0u32 {
+            let ff: [u8; 1] = [0xFFu8]
+            let b = encode_der_tlv(0x01u8, ff)
+            push_all(mut e, b.view_of())
+        }
+        let .Some(val) = read_blob_bytes(ext_va + 16u64) else { return .None }
+        let oct = encode_der_tlv(0x04u8, val.view_of())
+        push_all(mut e, oct.view_of())
+        let seq = encode_der_tlv(0x30u8, e.view_of())
+        push_all(mut inner, seq.view_of())
+    }
+    .Some(encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+priv fn append_bounded_tlv(mut out: Vec<u8>, tag_byte: u8, data: [u8]) -> Result<(), u32> {
+    if data.len() > MAX_ALT_EXTENSION || out.len() + data.len() > MAX_ALT_EXTENSION {
+        return .Err(CRYPT_E_ASN1_LARGE)
+    }
+    let item = encode_der_tlv(tag_byte, data)
+    if out.len() + item.len() > MAX_ALT_EXTENSION {
+        return .Err(CRYPT_E_ASN1_LARGE)
+    }
+    push_all(mut out, item.view_of())
+    .Ok(())
+}
+
+priv fn read_alt_ia5(ptr: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if ptr == 0u64 { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i <= 0xFFFFu64 {
+        let .Some(cur) = checked_add64(ptr, i * 2u64) else { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+        if !can_read_guest(cur, 2u64) { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+        let u = rd_u16(cur)
+        if u == 0u16 { return .Ok(move out) }
+        if u >= 1u16 && u <= 127u16 {
+            out.push(u.to_u8())
+        } else {
+            return .Err(CRYPT_E_INVALID_IA5_STRING)
+        }
+        i += 1u64
+    }
+    .Err(CRYPT_E_ASN1_LARGE)
+}
+
+priv fn encode_alt_name_info(info_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(info_va, 16u64) { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+    let count = rd_u32(info_va).to_u64()
+    if count > MAX_ALT_NAMES { return .Err(CRYPT_E_ASN1_LARGE) }
+    let inner: Vec<u8> = []
+    if count > 0u64 {
+        let entries = rd_u64(info_va + 8u64)
+        let .Some(bytes) = checked_mul64(count, 24u64) else { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+        if !can_read_guest(entries, bytes) { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+        for i in 0u64..count {
+            let item = entries + i * 24u64
+            let choice = rd_u32(item)
+            let payload = item + 8u64
+            if choice == 2u32 || choice == 3u32 || choice == 7u32 {
+                let ptr = rd_u64(payload)
+                let data = match read_alt_ia5(ptr) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                let tb = (0x80u32 | (choice - 1u32)).to_u8()
+                match append_bounded_tlv(mut inner, tb, data.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            } else if choice == 5u32 || choice == 8u32 {
+                if rd_u32(payload).to_u64() > MAX_ALT_EXTENSION { return .Err(CRYPT_E_ASN1_LARGE) }
+                let .Some(data) = read_blob_bytes(payload) else { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+                if data.is_empty() { return .Err(ERROR_INVALID_DATA) }
+                let tb: u8 = if choice == 5u32 { 0xA4u8 } else { 0x87u8 }
+                match append_bounded_tlv(mut inner, tb, data.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            } else if choice == 9u32 {
+                let ptr = rd_u64(payload)
+                let oid_s = match oid_text_bounded(ptr, 1024u64) {
+                    .Ok(s) => move s
+                    .Err(e) => return .Err(e)
+                }
+                let .Some(oid_val) = encode_oid_str(oid_s) else { return .Err(ERROR_INVALID_DATA) }
+                match append_bounded_tlv(mut inner, 0x88u8, oid_val.view_of()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                return .Err(ERROR_INVALID_DATA)
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    match append_bounded_tlv(mut out, 0x30u8, inner.view_of()) {
+        .Ok(_) => .Ok(move out)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `encode_x509_object` & `CryptEncodeObject`
+// ---------------------------------------------------------------------------
+
+priv fn encode_pkcs_attribute(attr_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(attr_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+    let oid_ptr = rd_u64(attr_va)
+    let c_val = rd_u32(attr_va + 8u64).to_u64()
+    let rg_val = rd_u64(attr_va + 16u64)
+    if oid_ptr == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(oid_bytes) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(oid_s) = bytes_to_str(oid_bytes.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(oid_val) = encode_oid_str(oid_s) else { return .Err(ERROR_INVALID_DATA) }
+    let vals: Vec<Vec<u8>> = []
+    if c_val > 0u64 {
+        let .Some(bytes) = checked_mul64(c_val, 16u64) else { return .Err(ERROR_INVALID_DATA) }
+        if !can_read_guest(rg_val, bytes) { return .Err(ERROR_INVALID_DATA) }
+        for i in 0u64..c_val {
+            let .Some(b) = read_blob_bytes(rg_val + i * 16u64) else { return .Err(ERROR_INVALID_DATA) }
+            if !b.is_empty() { vals.push(move b) }
+        }
+    }
+    sort_byte_vecs(mut vals)
+    let set_inner: Vec<u8> = []
+    for i in 0u64..vals.len() {
+        push_all(mut set_inner, vals[i].view_of())
+    }
+    let inner = encode_der_tlv(0x06u8, oid_val.view_of())
+    let set_tlv = encode_der_tlv(0x31u8, set_inner.view_of())
+    push_all(mut inner, set_tlv.view_of())
+    .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+}
+
+priv fn encode_cert_tbs(ci_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(ci_va, 208u64) { return .Err(ERROR_INVALID_DATA) }
+    let dw_version = rd_u32(ci_va)
+    let tbs: Vec<u8> = []
+    if dw_version > 0u32 {
+        let v = encode_der_u32(dw_version)
+        let tv = encode_der_tlv(0xA0u8, v.view_of())
+        push_all(mut tbs, tv.view_of())
+    }
+    let .Some(ser_le) = read_blob_bytes(ci_va + 8u64) else { return .Err(ERROR_INVALID_DATA) }
+    let ser_tlv = if ser_le.is_empty() {
+        let one: [u8; 1] = [1u8]
+        encode_der_uint_be(one)
+    } else {
+        let ser_be = rev_bytes(ser_le.view_of())
+        encode_der_uint_be(ser_be.view_of())
+    }
+    push_all(mut tbs, ser_tlv.view_of())
+    let .Some(alg) = encode_alg_id(ci_va + 24u64) else { return .Err(ERROR_INVALID_DATA) }
+    push_all(mut tbs, alg.view_of())
+    let iss_pb = rd_u64(ci_va + 56u64)
+    let sub_pb = rd_u64(ci_va + 88u64)
+    if iss_pb == 0u64 || sub_pb == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let .Some(iss) = read_blob_bytes(ci_va + 48u64) else { return .Err(ERROR_INVALID_DATA) }
+    push_all(mut tbs, iss.view_of())
+    let .Some(nb) = encode_der_filetime(rd_u64(ci_va + 64u64)) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(na) = encode_der_filetime(rd_u64(ci_va + 72u64)) else { return .Err(ERROR_INVALID_DATA) }
+    let val_inner = Vec.with_capacity<u8>(nb.len() + na.len())
+    push_all(mut val_inner, nb.view_of())
+    push_all(mut val_inner, na.view_of())
+    let val_seq = encode_der_tlv(0x30u8, val_inner.view_of())
+    push_all(mut tbs, val_seq.view_of())
+    let .Some(sub) = read_blob_bytes(ci_va + 80u64) else { return .Err(ERROR_INVALID_DATA) }
+    push_all(mut tbs, sub.view_of())
+    let .Some(spki_der) = encode_spki_from_struct(ci_va + 96u64) else { return .Err(ERROR_INVALID_DATA) }
+    push_all(mut tbs, spki_der.view_of())
+    let c_ext = rd_u32(ci_va + 192u64)
+    let rg_ext = rd_u64(ci_va + 200u64)
+    if c_ext > 0u32 && rg_ext != 0u64 {
+        let .Some(exts) = encode_extensions_list(c_ext, rg_ext) else { return .Err(ERROR_INVALID_DATA) }
+        let wrap = encode_der_tlv(0xA3u8, exts.view_of())
+        push_all(mut tbs, wrap.view_of())
+    }
+    .Ok(encode_der_tlv(0x30u8, tbs.view_of()))
+}
+
+priv fn resolve_encode_stype(raw: u64) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if raw <= 0xFFFFu64 { return raw }
+    let .Ok(s) = oid_text_bounded(raw, DEFAULT_MAX_STR_LEN) else { return 0u64 }
+    if s == "2.5.29.14" { return X509_OCTET_STRING }
+    if s == "2.5.29.15" { return X509_KEY_USAGE }
+    if s == "2.5.29.17" || s == "2.5.29.18" { return X509_ALTERNATE_NAME }
+    if s == "2.5.29.19" { return X509_BASIC_CONSTRAINTS2 }
+    if s == "2.5.29.35" { return X509_AUTHORITY_KEY_ID2 }
+    if s == "2.5.29.37" { return X509_ENHANCED_KEY_USAGE }
+    0u64
+}
+
+priv fn encode_x509_object(
+    raw_stype: u64,
+    info_va: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let stype = resolve_encode_stype(raw_stype)
+    match stype {
+        X509_PUBLIC_KEY_INFO => {
+            let .Some(d) = encode_spki_from_struct(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_BASIC_CONSTRAINTS2 => {
+            if !can_read_guest(info_va, 12u64) { return .Err(ERROR_INVALID_DATA) }
+            let inner: Vec<u8> = []
+            if rd_u32(info_va) != 0u32 {
+                let ff: [u8; 1] = [0xFFu8]
+                let b = encode_der_tlv(0x01u8, ff)
+                push_all(mut inner, b.view_of())
+            }
+            if rd_u32(info_va + 4u64) != 0u32 {
+                let p = encode_der_u32(rd_u32(info_va + 8u64))
+                push_all(mut inner, p.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        X509_ENHANCED_KEY_USAGE => {
+            if !can_read_guest(info_va, 16u64) { return .Err(ERROR_INVALID_DATA) }
+            let count = rd_u32(info_va).to_u64()
+            let ptrs = rd_u64(info_va + 8u64)
+            let inner: Vec<u8> = []
+            if count > 0u64 {
+                let .Some(bytes) = checked_mul64(count, 8u64) else { return .Err(ERROR_INVALID_DATA) }
+                if !can_read_guest(ptrs, bytes) { return .Err(ERROR_INVALID_DATA) }
+                for i in 0u64..count {
+                    let p = rd_u64(ptrs + i * 8u64)
+                    if p == 0u64 { return .Err(ERROR_INVALID_DATA) }
+                    let .Ok(ob) = read_cstr_bounded(p, DEFAULT_MAX_STR_LEN) else { return .Err(ERROR_INVALID_DATA) }
+                    let .Some(os) = bytes_to_str(ob.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+                    let .Some(ov) = encode_oid_str(os) else { return .Err(ERROR_INVALID_DATA) }
+                    let tlv = encode_der_tlv(0x06u8, ov.view_of())
+                    push_all(mut inner, tlv.view_of())
+                }
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        X509_ALTERNATE_NAME => encode_alt_name_info(info_va)
+        X509_NAME => {
+            let .Some(d) = encode_cert_name_info(info_va, false) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_UNICODE_NAME => {
+            let .Some(d) = encode_cert_name_info(info_va, true) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_ANY_STRING => {
+            if !can_read_guest(info_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(d) = encode_rdn_value(rd_u32(info_va), info_va + 8u64, false) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_UNICODE_ANY_STRING => {
+            if !can_read_guest(info_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(d) = encode_rdn_value(rd_u32(info_va), info_va + 8u64, true) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_EXTENSIONS => {
+            if !can_read_guest(info_va, 16u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(d) = encode_extensions_list(rd_u32(info_va), rd_u64(info_va + 8u64)) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_OCTET_STRING => {
+            let .Some(data) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(encode_der_tlv(0x04u8, data.view_of()))
+        }
+        X509_BITS => {
+            let .Some(d) = encode_bit_blob(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_KEY_USAGE => {
+            let .Some(d) = encode_bit_blob(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_INTEGER => {
+            if !can_read_guest(info_va, 4u64) { return .Err(ERROR_INVALID_DATA) }
+            .Ok(encode_der_i32(rd_u32(info_va).cast_signed()))
+        }
+        X509_MULTI_BYTE_INTEGER => {
+            let .Some(le) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            if le.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let be = rev_bytes(le.view_of())
+            .Ok(encode_der_signed_int_be(be.view_of()))
+        }
+        X509_MULTI_BYTE_UINT => {
+            let .Some(le) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            if le.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let be = rev_bytes(le.view_of())
+            .Ok(encode_der_uint_be(be.view_of()))
+        }
+        X509_CHOICE_OF_TIME => {
+            if !can_read_guest(info_va, 8u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(d) = encode_der_filetime(rd_u64(info_va)) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        PKCS_UTC_TIME => {
+            if !can_read_guest(info_va, 8u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(d) = encode_der_filetime(rd_u64(info_va)) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        X509_SEQUENCE_OF_ANY => {
+            if !can_read_guest(info_va, 16u64) { return .Err(ERROR_INVALID_DATA) }
+            let count = rd_u32(info_va).to_u64()
+            let ptr = rd_u64(info_va + 8u64)
+            let inner: Vec<u8> = []
+            if count > 0u64 {
+                let .Some(bytes) = checked_mul64(count, 16u64) else { return .Err(ERROR_INVALID_DATA) }
+                if !can_read_guest(ptr, bytes) { return .Err(ERROR_INVALID_DATA) }
+                for i in 0u64..count {
+                    let .Some(b) = read_blob_bytes(ptr + i * 16u64) else { return .Err(ERROR_INVALID_DATA) }
+                    push_all(mut inner, b.view_of())
+                }
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        X509_OBJECT_IDENTIFIER => {
+            if !can_read_guest(info_va, 8u64) { return .Err(ERROR_INVALID_DATA) }
+            let p = rd_u64(info_va)
+            if p == 0u64 { return .Err(ERROR_INVALID_DATA) }
+            let .Ok(ob) = read_cstr_bounded(p, DEFAULT_MAX_STR_LEN) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(os) = bytes_to_str(ob.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(ov) = encode_oid_str(os) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(encode_der_tlv(0x06u8, ov.view_of()))
+        }
+        X509_ECC_SIGNATURE => {
+            let .Some(r_le) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(s_le) = read_blob_bytes(info_va + 16u64) else { return .Err(ERROR_INVALID_DATA) }
+            if r_le.is_empty() || s_le.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let r_be = rev_bytes(r_le.view_of())
+            let s_be = rev_bytes(s_le.view_of())
+            let inner = encode_der_uint_be(r_be.view_of())
+            let st = encode_der_uint_be(s_be.view_of())
+            push_all(mut inner, st.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        RSA_CSP_PUBLICKEYBLOB => {
+            if !can_read_guest(info_va, 20u64) { return .Err(ERROR_INVALID_DATA) }
+            let magic = rd_u32(info_va + 8u64)
+            let bitlen = rd_u32(info_va + 12u64).to_u64()
+            let pubexp = rd_u32(info_va + 16u64)
+            if magic != 0x3141_5352u32 || bitlen == 0u64 || (bitlen % 8u64) != 0u64 {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let k = bitlen / 8u64
+            if k > MAX_BLOB_LIMIT || !can_read_guest(info_va + 20u64, k) {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let mod_le = read_guest_bytes(info_va + 20u64, k)
+            let mod_be = rev_bytes(mod_le.view_of())
+            let inner = encode_der_uint_be(mod_be.view_of())
+            let ev = encode_der_u32(pubexp)
+            push_all(mut inner, ev.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        X509_CERT => {
+            if !can_read_guest(info_va, 64u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(tbs) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            if tbs.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let .Some(alg) = encode_alg_id(info_va + 16u64) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(sig) = encode_bit_blob(info_va + 40u64) else { return .Err(ERROR_INVALID_DATA) }
+            let inner = Vec.with_capacity<u8>(tbs.len() + alg.len() + sig.len())
+            push_all(mut inner, tbs.view_of())
+            push_all(mut inner, alg.view_of())
+            push_all(mut inner, sig.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        X509_CERT_TO_BE_SIGNED => encode_cert_tbs(info_va)
+        X509_ENUMERATED => {
+            if !can_read_guest(info_va, 4u64) { return .Err(ERROR_INVALID_DATA) }
+            let der = encode_der_i32(rd_u32(info_va).cast_signed())
+            der[0] = 0x0Au8
+            .Ok(move der)
+        }
+        X509_ALGORITHM_IDENTIFIER => {
+            let .Some(d) = encode_alg_id(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            .Ok(move d)
+        }
+        PKCS_CONTENT_INFO => {
+            if !can_read_guest(info_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+            let oid_ptr = rd_u64(info_va)
+            if oid_ptr == 0u64 { return .Err(ERROR_INVALID_DATA) }
+            let .Ok(ob) = read_cstr_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(os) = bytes_to_str(ob.view_of()) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(ov) = encode_oid_str(os) else { return .Err(ERROR_INVALID_DATA) }
+            let inner = encode_der_tlv(0x06u8, ov.view_of())
+            let .Some(content) = read_blob_bytes(info_va + 8u64) else { return .Err(ERROR_INVALID_DATA) }
+            if !content.is_empty() {
+                let wrap = encode_der_tlv(0xA0u8, content.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        PKCS_ATTRIBUTE => encode_pkcs_attribute(info_va)
+        PKCS_ATTRIBUTES => {
+            if !can_read_guest(info_va, 16u64) { return .Err(ERROR_INVALID_DATA) }
+            let c_attr = rd_u32(info_va).to_u64()
+            let rg_attr = rd_u64(info_va + 8u64)
+            let encoded: Vec<Vec<u8>> = []
+            if c_attr > 0u64 {
+                let .Some(bytes) = checked_mul64(c_attr, 24u64) else { return .Err(ERROR_INVALID_DATA) }
+                if !can_read_guest(rg_attr, bytes) { return .Err(ERROR_INVALID_DATA) }
+                for i in 0u64..c_attr {
+                    let enc = match encode_pkcs_attribute(rg_attr + i * 24u64) {
+                        .Ok(v) => move v
+                        .Err(e) => return .Err(e)
+                    }
+                    encoded.push(move enc)
+                }
+            }
+            sort_byte_vecs(mut encoded)
+            let inner: Vec<u8> = []
+            for i in 0u64..encoded.len() {
+                push_all(mut inner, encoded[i].view_of())
+            }
+            .Ok(encode_der_tlv(0x31u8, inner.view_of()))
+        }
+        X509_AUTHORITY_KEY_ID2 => {
+            if !can_read_guest(info_va, 48u64) { return .Err(ERROR_INVALID_DATA) }
+            let inner: Vec<u8> = []
+            let .Some(kid) = read_blob_bytes(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            if !kid.is_empty() {
+                let t = encode_der_tlv(0x80u8, kid.view_of())
+                push_all(mut inner, t.view_of())
+            }
+            if rd_u32(info_va + 16u64) > 0u32 && rd_u64(info_va + 24u64) != 0u64 {
+                let san = match encode_alt_name_info(info_va + 16u64) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                if parse_der_item(san.view_of()) is .Some((seq, _)) {
+                    let t = encode_der_tlv(0xA1u8, san.view_of()[seq.val_start..seq.val_end])
+                    push_all(mut inner, t.view_of())
+                }
+            }
+            let .Some(ser_le) = read_blob_bytes(info_va + 32u64) else { return .Err(ERROR_INVALID_DATA) }
+            if !ser_le.is_empty() {
+                let ser_be = rev_bytes(ser_le.view_of())
+                let t = encode_der_tlv(0x82u8, ser_be.view_of())
+                push_all(mut inner, t.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        CNG_RSA_PUBLIC_KEY_BLOB => {
+            if !can_read_guest(info_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+            let magic = rd_u32(info_va)
+            let cb_exp = rd_u32(info_va + 8u64).to_u64()
+            let cb_mod = rd_u32(info_va + 12u64).to_u64()
+            if (magic != 0x3141_5352u32 && magic != 0x3241_5352u32) || cb_exp == 0u64 || cb_mod == 0u64 {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let .Some(tot) = checked_add64(cb_exp, cb_mod) else { return .Err(ERROR_INVALID_DATA) }
+            if tot > MAX_BLOB_LIMIT || !can_read_guest(info_va + 24u64, tot) {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let exp_be = read_guest_bytes(info_va + 24u64, cb_exp)
+            let mod_be = read_guest_bytes(info_va + 24u64 + cb_exp, cb_mod)
+            let inner = encode_der_uint_be(mod_be.view_of())
+            let ev = encode_der_uint_be(exp_be.view_of())
+            push_all(mut inner, ev.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        _ => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+/// `CryptEncodeObject(encoding, struct_type, info, output, size) -> BOOL`.
+priv fn op_crypt_encode_object(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let encoding = low_u32(a.rcx)
+    let struct_type = a.rdx
+    let info = a.r8
+    let output = a.r9
+    let size_ptr = a.arg(4u64) ?? 0u64
+    if Crypt32CoreHost.oid_encode(OidEncodeCall {
+        encoding
+        struct_type
+        struct_info: info
+        output
+        size_ptr
+    }) is .Some(res) {
+        return res
+    }
+    if (encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32
+        || info == 0u64
+        || size_ptr == 0u64
+        || !can_write_guest(size_ptr, 4u64)
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let der = match encode_x509_object(struct_type, info) {
+        .Ok(d) => move d
+        .Err(code) => return crypt_error(code)
+    }
+    write_out_bytes(der.view_of(), output, size_ptr)
+}
+
+// ---------------------------------------------------------------------------
+// OID-entry lookup, comparisons, key usage, and RDN value-to-string
+// ---------------------------------------------------------------------------
+
+/// `find_oid_entry(oid, count, entries, stride) -> pointer` (returns guest VA or 0).
+priv fn find_oid_entry_va(
+    oid_va: u64,
+    count: u32,
+    entries_va: u64,
+    stride: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if count == 0u32 { return 0u64 }
+    let n = count.to_u64()
+    if oid_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(total) = checked_mul64(n, stride) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !can_read_guest(entries_va, total) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Ok(want) = read_cstr_bounded(oid_va, DEFAULT_MAX_STR_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    for i in 0u64..n {
+        let entry = entries_va + i * stride
+        let ptr = rd_u64(entry)
+        if ptr != 0u64 {
+            if read_cstr_bounded(ptr, DEFAULT_MAX_STR_LEN) is .Ok(cand) {
+                if bytes_eq(cand.view_of(), want.view_of()) {
+                    return entry
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// Find the first entry whose `pszObjId` equals literal ASCII string `want`.
+priv fn find_oid_entry_lit(
+    want: str,
+    count: u32,
+    entries_va: u64,
+    stride: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if count == 0u32 { return 0u64 }
+    let n = count.to_u64()
+    let .Some(total) = checked_mul64(n, stride) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !can_read_guest(entries_va, total) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let want_bytes = std.bytes.of_str(want)
+    for i in 0u64..n {
+        let entry = entries_va + i * stride
+        let ptr = rd_u64(entry)
+        if ptr != 0u64 {
+            if read_cstr_bounded(ptr, DEFAULT_MAX_STR_LEN) is .Ok(cand) {
+                if bytes_eq(cand.view_of(), want_bytes.view_of()) {
+                    return entry
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// `CertCompareCertificateName(encoding, name1, name2) -> BOOL`.
+priv fn op_cert_compare_certificate_name(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let .Some(b1) = read_blob_bytes(a.rdx) else { return WIN32_FALSE }
+    let .Some(b2) = read_blob_bytes(a.r8) else { return WIN32_FALSE }
+    bool_to_win32(bytes_eq(b1.view_of(), b2.view_of()))
+}
+
+/// `CertCompareCertificate(encoding, first, second) -> BOOL`.
+priv fn op_cert_compare_certificate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let first = a.rdx
+    let second = a.r8
+    if first == 0u64 || second == 0u64 || !can_read_guest(first, 64u64) || !can_read_guest(second, 64u64) {
+        return WIN32_FALSE
+    }
+    // `CERT_INFO.Issuer` is at +48; `CERT_INFO.SerialNumber` is at +8.
+    let .Some(i1) = read_blob_bytes(first + 48u64) else { return WIN32_FALSE }
+    let .Some(i2) = read_blob_bytes(second + 48u64) else { return WIN32_FALSE }
+    if !bytes_eq(i1.view_of(), i2.view_of()) { return WIN32_FALSE }
+    let .Some(s1) = read_blob_bytes(first + 8u64) else { return WIN32_FALSE }
+    let .Some(s2) = read_blob_bytes(second + 8u64) else { return WIN32_FALSE }
+    bool_to_win32(compare_integer_blobs(s1.view_of(), s2.view_of()))
+}
+
+/// `CertFindAttribute(oid, count, attributes) -> PCRYPT_ATTRIBUTE`.
+priv fn op_cert_find_attribute(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    // Win64 `CRYPT_ATTRIBUTE` is 24 bytes.
+    find_oid_entry_va(a.rcx, low_u32(a.rdx), a.r8, 24u64)
+}
+
+/// `CertFindRDNAttr(oid, name) -> PCERT_RDN_ATTR`.
+priv fn op_cert_find_rdn_attr(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let oid = a.rcx
+    let name_va = a.rdx
+    if oid == 0u64 || !can_read_guest(name_va, 16u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let c_rdn = rd_u32(name_va).to_u64()
+    let rg_rdn = rd_u64(name_va + 8u64)
+    let .Some(total) = checked_mul64(c_rdn, 16u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !can_read_guest(rg_rdn, total) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if rg_rdn != 0u64 {
+        for i in 0u64..c_rdn {
+            let rdn_va = rg_rdn + i * 16u64
+            let c_attr = rd_u32(rdn_va)
+            let rg_attr = rd_u64(rdn_va + 8u64)
+            let entry = find_oid_entry_va(oid, c_attr, rg_attr, 32u64)
+            if entry != 0u64 { return entry }
+        }
+    }
+    0u64
+}
+
+/// `CertGetIntendedKeyUsage(encoding, cert_info, usage, capacity) -> BOOL`.
+priv fn op_cert_get_intended_key_usage(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let encoding = low_u32(a.rcx)
+    let info_va = a.rdx
+    let usage_va = a.r8
+    let capacity = low_u32(a.r9).to_u64()
+    if !can_read_guest(info_va, 208u64) || !can_write_guest(usage_va, capacity) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let count = rd_u32(info_va + 192u64)
+    let entries = rd_u64(info_va + 200u64)
+    if count != 0u32 && entries == 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let ext = find_oid_entry_lit("2.5.29.15", count, entries, 32u64)
+    if ext == 0u64 {
+        return crypt_error(ERROR_SUCCESS)
+    }
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    let .Some(raw) = read_blob_bytes(ext + 16u64) else {
+        return crypt_error(ERROR_INVALID_DATA)
+    }
+    let .Some((item, rem)) = parse_der_item(raw.view_of()) else {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    if rem != raw.len() {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    if item.tag_byte != 0x03u8 {
+        return crypt_error(CRYPT_E_ASN1_BADTAG)
+    }
+    if item.val_start >= item.val_end {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    let unused = raw[item.val_start]
+    let payload_len = (item.val_end - item.val_start) - 1u64
+    if unused > 7u8 {
+        return crypt_error(CRYPT_E_ASN1_CORRUPT)
+    }
+    if unused != 0u8 {
+        let mask = ((1u32 << unused.to_u32()) - 1u32).to_u8()
+        if payload_len == 0u64 || (raw[item.val_end - 1u64] & mask) != 0u8 {
+            return crypt_error(CRYPT_E_ASN1_CORRUPT)
+        }
+    }
+    if payload_len > capacity {
+        return crypt_error(ERROR_MORE_DATA)
+    }
+    if capacity != 0u64 {
+        write_guest_bytes(usage_va, raw.view_of()[(item.val_start + 1u64)..item.val_end])
+        let pad_len = capacity - payload_len
+        if pad_len > 0u64 {
+            zero_guest_bytes(usage_va + payload_len, pad_len)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn rdn_value_units(kind: u32, blob_va: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let .Some(bytes) = read_blob_bytes(blob_va) else { return [] }
+    if kind >= 3u32 && kind <= 10u32 {
+        let out = Vec.with_capacity<u16>(bytes.len())
+        for i in 0u64..bytes.len() {
+            out.push(bytes[i].to_u16())
+        }
+        return move out
+    }
+    if kind == 12u32 || kind == 13u32 {
+        let pairs = bytes.len() / 2u64
+        let out = Vec.with_capacity<u16>(pairs)
+        for i in 0u64..pairs {
+            let lo = bytes[i * 2u64].to_u16()
+            let hi = bytes[i * 2u64 + 1u64].to_u16()
+            out.push(lo | (hi << 8u16))
+        }
+        return move out
+    }
+    []
+}
+
+/// `CertRDNValueToStrW(value_type, value, output, capacity) -> DWORD`.
+priv fn op_cert_rdn_value_to_str_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let units = rdn_value_units(low_u32(a.rcx), a.rdx)
+    let output = a.r8
+    let cap = low_u32(a.r9).to_u64()
+    if output == 0u64 || cap == 0u64 {
+        return units.len().to_u32() + 1u32
+    }
+    if units.len() >= cap {
+        if can_write_guest(output, 2u64) { wr_u16(output, 0u16) }
+        return 1u32
+    }
+    let byte_len = (units.len() + 1u64) * 2u64
+    if !can_write_guest(output, byte_len) { return 0u32 }
+    for i in 0u64..units.len() {
+        wr_u16(output + i * 2u64, units[i])
+    }
+    wr_u16(output + units.len() * 2u64, 0u16)
+    units.len().to_u32() + 1u32
+}
+
+/// `CertRDNValueToStrA(value_type, value, output, capacity) -> DWORD`.
+priv fn op_cert_rdn_value_to_str_a(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let units = rdn_value_units(low_u32(a.rcx), a.rdx)
+    let bytes = match Crypt32CoreHost.encode_acp(units.view_of()) {
+        .Some(b) => move b
+        .None => encode_cp1252(units.view_of())
+    }
+    let output = a.r8
+    let cap = low_u32(a.r9).to_u64()
+    if output == 0u64 || cap == 0u64 {
+        return bytes.len().to_u32() + 1u32
+    }
+    if bytes.len() >= cap {
+        if can_write_guest(output, 1u64) { wr_u8(output, 0u8) }
+        return 1u32
+    }
+    if !can_write_guest(output, bytes.len() + 1u64) { return 0u32 }
+    write_guest_bytes(output, bytes.view_of())
+    wr_u8(output + bytes.len(), 0u8)
+    bytes.len().to_u32() + 1u32
+}

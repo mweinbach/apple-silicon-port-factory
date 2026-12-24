@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_crypt32_core (derived from Wine 12.0-rc2 dlls/crypt32/
+// and crates/win32-rt/src/misc/crypt32/ tests, LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2006 Juan Lang for CodeWeavers, 2018 Dmitry Timoshkov, and the Wine project authors.
+
+/// Comprehensive unit tests for `win32_crypt32_core`.
+namespace win32_crypt32_core
+
+priv const MOCK_CB_ENUM_SYS: u64 = 0x7100_0001u64
+priv const MOCK_CB_ENUM_PHYS: u64 = 0x7100_0002u64
+priv const MOCK_CB_DECRYPT_PK8: u64 = 0x7100_0003u64
+priv const MOCK_CB_RESOLVE_PK8: u64 = 0x7100_0004u64
+priv const MOCK_CB_FIND_CHAIN: u64 = 0x7100_0005u64
+priv const MOCK_PROV_DEFAULT: u64 = 0x0000_0000_000A_0001u64
+priv const MOCK_PROV_RESOLVED: u64 = 0x0000_0000_000A_0002u64
+priv const MOCK_CERT_CTX_1: u64 = 0x0000_0000_000B_0001u64
+priv const MOCK_CRL_CTX_1: u64 = 0x0000_0000_000B_0002u64
+priv const MOCK_CTL_CTX_1: u64 = 0x0000_0000_000B_0003u64
+priv const MOCK_CHAIN_1: u64 = 0x0000_0000_000C_0001u64
+
+priv struct MockState {
+    pub now_ft: u64 = 0u64
+    pub next_tls: u32 = 1u32
+    pub tls: Map<u32, u64>
+    pub enum_sys_names: Vec<str>
+    pub enum_phys_names: Vec<str>
+    pub enum_phys_flags: Vec<u32>
+    pub enum_phys_provider: str = ""
+    pub reg_dwords: Map<str, u32>
+    pub sig_valid: bool = false
+    pub crl_bytes: Vec<Vec<u8>>
+    pub store_certs: Vec<Vec<u8>>
+    pub store_cert_ctx_va: u64 = 0u64
+    pub chain_certs: Vec<Vec<u8>>
+    pub exported_capi_blob: Vec<u8>
+    pub imported_capi_blob: Vec<u8>
+    pub accept_capi_rsa: bool = true
+    pub decrypt_pk8_plain: Vec<u8>
+    pub fake_cek: Vec<u8>
+    pub fake_plain: Vec<u8>
+    pub released_provs: u32 = 0u32
+    pub freed_chains: u32 = 0u32
+    pub freed_certs: u32 = 0u32
+    pub dup_chain_calls: u32 = 0u32
+    pub dpapi_xor: u8 = 0x5Au8
+}
+
+priv fn MockState.new() -> MockState {
+    MockState {
+        tls: Map.new()
+        enum_sys_names: []
+        enum_phys_names: []
+        enum_phys_flags: []
+        reg_dwords: Map.new()
+        crl_bytes: []
+        store_certs: []
+        chain_certs: []
+        exported_capi_blob: []
+        imported_capi_blob: []
+        decrypt_pk8_plain: []
+        fake_cek: []
+        fake_plain: []
+    }
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+/// Deterministic mock host layer for unit-testing host-delegated paths without
+/// touching Apple frameworks or unaudited crypto libraries.
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Crypt32CoreHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_valid_callback(va: u64) -> bool {
+        va == MOCK_CB_ENUM_SYS
+            || va == MOCK_CB_ENUM_PHYS
+            || va == MOCK_CB_DECRYPT_PK8
+            || va == MOCK_CB_RESOLVE_PK8
+            || va == MOCK_CB_FIND_CHAIN
+    }
+    fn call_guest(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MOCK_CB_ENUM_SYS {
+            let raw = read_wide_z_test(a0)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.enum_sys_names.push(raw.clone())
+            }
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_ENUM_PHYS {
+            let pname = read_wide_z_test(a2)
+            let prov_ptr = rd_u64(a3 + 8u64)
+            let prov = read_cstr_test(prov_ptr)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.enum_phys_names.push(pname.clone())
+                m.enum_phys_flags.push(low_u32(a1))
+                m.enum_phys_provider = prov.clone()
+            }
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_DECRYPT_PK8 {
+            let plain = std.sync.Shared.with_mutex(sh) { mut m => m.decrypt_pk8_plain.clone() }
+            if a2 == 0u64 {
+                wr_u32(a3, plain.len().to_u32())
+                return .Some(1u64)
+            }
+            write_guest_bytes(a2, plain.view_of())
+            wr_u32(a3, plain.len().to_u32())
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_RESOLVE_PK8 {
+            wr_u64(a1, MOCK_PROV_RESOLVED)
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_FIND_CHAIN {
+            return .Some(1u64)
+        }
+        .None
+    }
+    fn now_filetime() -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.now_ft }
+    }
+    fn encode_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn process_heap_alloc(_size: u64) -> Option<u64> { .None }
+    fn process_heap_realloc(_ptr: u64, _new_size: u64) -> Option<u64> { .None }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn tls_alloc() -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let idx = m.next_tls
+            m.next_tls += 1u32
+            m.tls.insert(idx, 0u64)
+            idx
+        }
+    }
+    fn tls_get(index: u32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.tls.lookup(index) ?? 0u64 }
+    }
+    fn tls_set(index: u32, value: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.tls.contains(index) { return false }
+            m.tls.insert(index, value)
+            true
+        }
+    }
+    fn tls_free(index: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.tls.remove(index).is_some() }
+    }
+    fn hash_bytes(alg: DigestAlg, data: [u8]) -> Result<Vec<u8>, u32> {
+        // Test-only length-accurate tag (never used in production).
+        let n = alg.byte_len().to_u64()
+        let out = Vec.with_capacity<u8>(n)
+        let seed = (data.len() & 0xFFu64).to_u8()
+        for i in 0u64..n {
+            out.push((i.to_u8() ^ seed) ^ 0xA5u8)
+        }
+        .Ok(move out)
+    }
+    fn capi_hash_with_provider(provider: u64, alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32> {
+        if provider != MOCK_PROV_DEFAULT { return .Err(ERROR_INVALID_HANDLE) }
+        capi_mock_digest(alg_id, data)
+    }
+    fn capi_hash_default(alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32> {
+        capi_mock_digest(alg_id, data)
+    }
+    fn decrypt_cbc_pkcs7(_cipher: CbcCipher, _key: [u8], _iv: [u8], _ciphertext: [u8]) -> Result<Vec<u8>, u32> {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.fake_plain.clone() }
+        .Ok(move p)
+    }
+    fn verify_signature(_req: VerifySigRequest) -> Result<(), u32> {
+        let ok = std.sync.Shared.with_mutex(sh) { mut m => m.sig_valid }
+        if ok { .Ok(()) } else { .Err(NTE_BAD_SIGNATURE) }
+    }
+    fn provider_key_kind(h_prov_or_key: u64, _key_spec: u32) -> Result<PublicKeyKind, u32> {
+        if h_prov_or_key == MOCK_PROV_DEFAULT { .Ok(.Rsa) } else { .Err(ERROR_INVALID_HANDLE) }
+    }
+    fn provider_sign_wire(
+        h_prov_or_key: u64,
+        _key_spec: u32,
+        _is_rsa: bool,
+        _digest: DigestAlg,
+        data: [u8],
+    ) -> Result<Vec<u8>, u32> {
+        if h_prov_or_key != MOCK_PROV_DEFAULT { return .Err(ERROR_INVALID_HANDLE) }
+        .Ok([0xDEu8, 0xADu8, (data.len() & 0xFFu64).to_u8(), 0xEFu8])
+    }
+    fn acquire_default_rsa_aes_context() -> Result<u64, u32> { .Ok(MOCK_PROV_DEFAULT) }
+    fn release_crypt_context(_h_prov: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.released_provs += 1u32 }
+    }
+    fn export_capi_private_key_blob(_h_prov: u64, _key_spec: u32) -> Result<Vec<u8>, u32> {
+        .Ok(std.sync.Shared.with_mutex(sh) { mut m => m.exported_capi_blob.clone() })
+    }
+    fn validate_capi_rsa_private_blob(_blob: [u8]) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.accept_capi_rsa }
+    }
+    fn import_capi_private_key(_h_prov: u64, blob: [u8], _flags: u32) -> Result<(), u32> {
+        let copy = Vec.with_capacity<u8>(blob.len())
+        push_all(mut copy, blob)
+        std.sync.Shared.with_mutex(sh) { mut m => m.imported_capi_blob = copy.clone() }
+        .Ok(())
+    }
+    fn decrypt_cek_with_cert(_cert_ctx: u64, _wrapped_be: [u8]) -> Result<Vec<u8>, u32> {
+        .Ok(std.sync.Shared.with_mutex(sh) { mut m => m.fake_cek.clone() })
+    }
+    fn dpapi_protect_memory(data_va: u64, len: u32, _flags: u32) -> HostBool {
+        let mask = std.sync.Shared.with_mutex(sh) { mut m => m.dpapi_xor }
+        for i in 0u64..len.to_u64() {
+            wr_u8(data_va + i, rd_u8(data_va + i) ^ mask)
+        }
+        .Ok
+    }
+    fn dpapi_unprotect_memory(data_va: u64, len: u32, _flags: u32) -> HostBool {
+        let mask = std.sync.Shared.with_mutex(sh) { mut m => m.dpapi_xor }
+        for i in 0u64..len.to_u64() {
+            wr_u8(data_va + i, rd_u8(data_va + i) ^ mask)
+        }
+        .Ok
+    }
+    fn registry_hklm_dword(_subkey: str, value_name: str) -> Result<Option<u32>, u32> {
+        let v = std.sync.Shared.with_mutex(sh) { mut m => m.reg_dwords.lookup(value_name) }
+        .Ok(v)
+    }
+    fn system_certificate_store_names(_machine: bool) -> Result<Vec<str>, u32> { .Ok(["CustomReg"]) }
+    fn named_store_extra_names(_location: u32) -> Vec<str> { ["CustomReg", "ExtraNamed"] }
+    fn named_store_enumerate_physical(
+        _system: str,
+        _input_va: u64,
+        _location: u32,
+        _argument: u64,
+        _callback: u64,
+    ) -> Option<i32> { .None }
+    fn oid_encode(_call: OidEncodeCall) -> Option<i32> { .None }
+    fn oid_format(_call: OidFormatCall) -> Option<i32> { .None }
+    fn oid_label_override(_group: u32, _oid: str) -> Option<str> { .None }
+    fn lookup_spki_raw_der(_struct_va: u64) -> Option<Vec<u8>> { .None }
+    fn create_cert_context(_enc: u32, _p: u64, _l: u32) -> Result<u64, u32> { .Ok(MOCK_CERT_CTX_1) }
+    fn create_crl_context(_enc: u32, _p: u64, _l: u32) -> Result<u64, u32> { .Ok(MOCK_CRL_CTX_1) }
+    fn create_ctl_context(_enc: u32, _p: u64, _l: u32) -> Result<u64, u32> { .Ok(MOCK_CTL_CTX_1) }
+    fn enum_certs_in_store(_store_h: u64, prev_cert: u64) -> u64 {
+        if prev_cert != 0u64 { return 0u64 }
+        std.sync.Shared.with_mutex(sh) { mut m => m.store_cert_ctx_va }
+    }
+    fn dup_cert_context(cert_ctx: u64) -> u64 { cert_ctx }
+    fn free_cert_context(_cert_ctx: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.freed_certs += 1u32 }
+    }
+    fn cert_eku_property_oids(_cert_ctx: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn cert_matches_key_for_chain(_cert_ctx: u64, _key_spec: u32, _acq: Option<u32>) -> bool { true }
+    fn store_crl_bytes(_crl_store: u64) -> Result<Vec<Vec<u8>>, u32> {
+        .Ok(std.sync.Shared.with_mutex(sh) { mut m => m.crl_bytes.clone() })
+    }
+    fn store_certs_der(_store_h: u64) -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.store_certs.clone() }
+    }
+    fn open_pkcs7_store(_enc: u32, _prov: u64, _flags: u32, _in: u64, _len: u32) -> Result<u64, u32> {
+        .Ok(0x0000_0000_000D_0001u64)
+    }
+    fn get_message_signer_count(_enc: u32, _in: u64, _len: u32) -> Result<i32, u32> { .Ok(2) }
+    fn get_certificate_chain(_call: GetChainCall) -> Result<u64, u32> { .Ok(MOCK_CHAIN_1) }
+    fn duplicate_certificate_chain(chain_h: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.dup_chain_calls += 1u32 }
+        .Some(chain_h)
+    }
+    fn free_certificate_chain(_chain_h: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.freed_chains += 1u32 }
+    }
+    fn chain_element_certs_der(_chain_h: u64) -> Option<Vec<Vec<u8>>> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m => m.chain_certs.clone() })
+    }
+    fn sign_message_cms(call: SignMsgCall) -> HostBool {
+        let msg: [u8; 4] = [0x30u8, 0x02u8, 0x05u8, 0x00u8]
+        if call.out_blob == 0u64 {
+            wr_u32(call.out_size_ptr, 4u32)
+            return .Ok
+        }
+        write_guest_bytes(call.out_blob, msg)
+        wr_u32(call.out_size_ptr, 4u32)
+        .Ok
+    }
+    fn encrypt_message_cms(call: EncryptMsgCall) -> HostBool {
+        let out: [u8; 3] = [0xEEu8, call.plain_len.to_u8(), 0xFFu8]
+        if call.out_blob == 0u64 {
+            wr_u32(call.out_size_ptr, 3u32)
+            return .Ok
+        }
+        write_guest_bytes(call.out_blob, out)
+        wr_u32(call.out_size_ptr, 3u32)
+        .Ok
+    }
+    fn verify_message_signature(call: VerifyMsgCall) -> HostBool {
+        let payload = read_guest_bytes(call.signed_blob, call.signed_len.to_u64())
+        if call.decoded_size_ptr != 0u64 {
+            if call.decoded_ptr == 0u64 {
+                wr_u32(call.decoded_size_ptr, payload.len().to_u32())
+            } else {
+                write_guest_bytes(call.decoded_ptr, payload.view_of())
+                wr_u32(call.decoded_size_ptr, payload.len().to_u32())
+            }
+        }
+        if call.signer_cert_out != 0u64 { wr_u64(call.signer_cert_out, MOCK_CERT_CTX_1) }
+        .Ok
+    }
+}
+
+priv fn capi_mock_digest(alg_id: u32, data: [u8]) -> Result<Vec<u8>, u32> {
+    let n: u64 = match alg_id {
+        CALG_MD5 => 16u64
+        CALG_SHA1 => 20u64
+        CALG_SHA_256 => 32u64
+        CALG_SHA_384 => 48u64
+        CALG_SHA_512 => 64u64
+        _ => return .Err(NTE_BAD_ALGID)
+    }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(((alg_id & 0xFFu32).to_u8() ^ i.to_u8()) ^ (data.len() & 0xFFu64).to_u8())
+    }
+    .Ok(move out)
+}
+
+priv fn read_wide_z_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 1024u64 {
+        let u = rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        raw.push_u16_le(u)
+        i += 1u64
+    }
+    let v = std.bytes.Bytes.into_vec(move raw)
+    (try win32_rt_base.utf16le_to_utf8_lossy(v.view_of())).ok() ?? ""
+}
+
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 1024u64 {
+        let b = rd_u8(va + i)
+        if b == 0u8 { break }
+        raw.push_byte(b)
+        i += 1u64
+    }
+    (try std.bytes.Bytes.into_str(move raw)).ok() ?? ""
+}
+
+priv fn make_stack(mut st: Crypt32CoreState, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sp = scratch_alloc(mut st, 0x20u64 + args.len() * 8u64, true)
+    for i in 0u64..args.len() {
+        wr_u64(sp + 0x20u64 + i * 8u64, args[i])
+    }
+    sp
+}
+
+priv fn make_minimal_cert_der(serial: u32, cn: str, exts_der: [u8]) -> Vec<u8> {
+    let cn_oid = encode_oid_str("2.5.4.3") ?? []
+    let cn_utf8 = std.bytes.of_str(cn)
+    let atv: Vec<Vec<u8>> = [encode_der_tlv(0x06u8, cn_oid.view_of()), encode_der_tlv(0x13u8, cn_utf8.view_of())]
+    let atv_seq = der_concat_seq(atv.view_of())
+    let rdn = encode_der_tlv(0x31u8, atv_seq.view_of())
+    let name = encode_der_tlv(0x30u8, rdn.view_of())
+    let nb = encode_der_filetime(parse_asn1_time_filetime(0x17u8, std.bytes.of_str("240101000000Z").view_of())) ?? []
+    let na = encode_der_filetime(parse_asn1_time_filetime(0x17u8, std.bytes.of_str("260101000000Z").view_of())) ?? []
+    let val_parts: Vec<Vec<u8>> = [move nb, move na]
+    let validity = der_concat_seq(val_parts.view_of())
+    let sha256_rsa = encode_oid_str("1.2.840.113549.1.1.11") ?? []
+    let sig_alg_inner = encode_der_tlv(0x06u8, sha256_rsa.view_of())
+    sig_alg_inner.push(0x05u8)
+    sig_alg_inner.push(0x00u8)
+    let sig_alg = encode_der_tlv(0x30u8, sig_alg_inner.view_of())
+    let pk_bits: [u8; 5] = [0x00u8, 0x30u8, 0x02u8, 0x01u8, 0x01u8]
+    let spki_parts: Vec<Vec<u8>> = [der_rsa_alg_id(), encode_der_tlv(0x03u8, pk_bits)]
+    let spki = der_concat_seq(spki_parts.view_of())
+    let ver = encode_der_u32(2u32)
+    let tbs_parts: Vec<Vec<u8>> = [
+        encode_der_tlv(0xA0u8, ver.view_of())
+        encode_der_u32(serial)
+        sig_alg.clone()
+        name.clone()
+        move validity
+        move name
+        move spki
+    ]
+    if !exts_der.is_empty() {
+        tbs_parts.push(encode_der_tlv(0xA3u8, exts_der))
+    }
+    let tbs = der_concat_seq(tbs_parts.view_of())
+    let sig: [u8; 5] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let cert_parts: Vec<Vec<u8>> = [move tbs, move sig_alg, encode_der_tlv(0x03u8, sig)]
+    der_concat_seq(cert_parts.view_of())
+}
+
+priv fn make_test_capi_rsa_blob() -> Vec<u8> {
+    // 64-bit RSA (k = 8, half = 4) synthetic structural fixture for PKCS#8 round-trip.
+    let blob = Vec.with_capacity<u8>(56u64)
+    blob.push(PRIVATEKEYBLOB_BYTE)
+    blob.push(CUR_BLOB_VERSION_BYTE)
+    blob.push(0u8)
+    blob.push(0u8)
+    push_u32_le(mut blob, CALG_RSA_KEYX)
+    push_u32_le(mut blob, BCRYPT_RSAPRIVATE_MAGIC)
+    push_u32_le(mut blob, 64u32)
+    push_u32_le(mut blob, 65537u32)
+    // n (8B LE, MSB non-zero so length stays 8)
+    let n: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x99u8]
+    let p: [u8; 4] = [0x11u8, 0x12u8, 0x13u8, 0x81u8]
+    let q: [u8; 4] = [0x21u8, 0x22u8, 0x23u8, 0x82u8]
+    let dp: [u8; 4] = [0x31u8, 0x32u8, 0x33u8, 0x04u8]
+    let dq: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x05u8]
+    let qi: [u8; 4] = [0x51u8, 0x52u8, 0x53u8, 0x06u8]
+    let d: [u8; 8] = [0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x77u8]
+    push_all(mut blob, n)
+    push_all(mut blob, p)
+    push_all(mut blob, q)
+    push_all(mut blob, dp)
+    push_all(mut blob, dq)
+    push_all(mut blob, qi)
+    push_all(mut blob, d)
+    move blob
+}
+
+test "registration, band bounds, zero overlap with win32-crypt32, and destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_1300_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 47u64
+    assert FORWARD_COUNT == 6u64
+    assert TOTAL_REGISTRY_ENTRIES == 53u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 47u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert forward_exports().len() == 6u64
+    assert export_name_by_id(0u32) == .Some("CertCompareCertificate")
+    assert export_name_by_id(46u32) == .Some("PFXIsPFXBlob")
+    assert export_name_by_id(47u32) == .None
+    assert ordinal_for_id(0u32) == .None
+
+    // Verify strictly ASCII-sorted and round-trip ID/VA helpers.
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(name) == .Some(id)
+        let .Some(va) = export_token(id) else { assert false; return }
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert !is_export_va(va + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        if i + 1u64 < EXPORT_COUNT {
+            assert LOCAL_EXPORT_NAMES[i] < LOCAL_EXPORT_NAMES[i + 1u64]
+        }
+    }
+
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    // Pre-seed one concrete entry and one WineStub; concrete must stay, stub must upgrade.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(DLL_CRYPT32, .Name("PFXIsPFXBlob"), .FnPtr(0xDEAD_BEEFu64))
+    reg.register_export(DLL_CRYPT32, .Name("CryptMemAlloc"), .WineStub { module: DLL_CRYPT32, key: .Name("CryptMemAlloc"), syscall: false })
+    reg.register_export(DLL_CRYPT32, .Name("CertCompareIntegerBlob"), .FnPtr(0xCAFE_0001u64))
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 46u64
+    assert stats.fwd_added == 6u64
+    assert stats.skipped_existing == 1u64
+    assert reg.resolve_name(DLL_CRYPT32, "PFXIsPFXBlob")? == .FnPtr(0xDEAD_BEEFu64)
+    assert reg.resolve_name(DLL_CRYPT32, "CertCompareIntegerBlob")? == .FnPtr(0xCAFE_0001u64)
+    let .Some(alloc_id) = export_id_by_name("CryptMemAlloc") else { assert false; return }
+    assert reg.resolve_name(DLL_CRYPT32, "CryptMemAlloc")? == .FnPtr(DISPATCH_BASE + alloc_id.to_u64() * 16u64)
+    reg.register_export("kernel32.dll", .Name("CreateFileW"), .FnPtr(0x1000_0001u64))
+    reg.register_export("advapi32.dll", .Name("CryptAcquireContextW"), .FnPtr(0x1000_0002u64))
+    reg.register_export("wintrust.dll", .Name("CryptSIPCreateIndirectData"), .FnPtr(0x1000_0003u64))
+    reg.register_export("wintrust.dll", .Name("CryptSIPPutSignedDataMsg"), .FnPtr(0x1000_0004u64))
+    reg.register_export("wintrust.dll", .Name("CryptSIPRemoveSignedDataMsg"), .FnPtr(0x1000_0005u64))
+    reg.register_export("wintrust.dll", .Name("CryptSIPVerifyIndirectData"), .FnPtr(0x1000_0006u64))
+    assert reg.resolve_name(DLL_CRYPT32, "CreateFileU")? == .FnPtr(0x1000_0001u64)
+    assert reg.resolve_name(DLL_CRYPT32, "CryptAcquireContextU")? == .FnPtr(0x1000_0002u64)
+    assert reg.resolve_name(DLL_CRYPT32, "CryptSIPCreateIndirectData")? == .FnPtr(0x1000_0003u64)
+    assert reg.resolve_name(DLL_CRYPT32, "CryptSIPPutSignedDataMsg")? == .FnPtr(0x1000_0004u64)
+    assert reg.resolve_name(DLL_CRYPT32, "CryptSIPRemoveSignedDataMsg")? == .FnPtr(0x1000_0005u64)
+    assert reg.resolve_name(DLL_CRYPT32, "CryptSIPVerifyIndirectData")? == .FnPtr(0x1000_0006u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Crypt32CoreState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy() // idempotent
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_token(mut st, DISPATCH_BASE, 0u64, 0u64, 0u64, 0u64, 0u64).is_none()
+    }
+}
+
+test "OID, FILETIME, and ASN.1 DER/BER helpers" {
+    let .Some(rsa_enc) = encode_oid_str("1.2.840.113549.1.1.1") else { assert false; return }
+    assert bytes_eq(rsa_enc.view_of(), OID_RSA_ENC)
+    assert try_decode_oid_str(rsa_enc.view_of()) == .Some("1.2.840.113549.1.1.1")
+    // Large UUID-style OID (arc 2, >64-bit subidentifier).
+    let uuid_oid = "2.25.329800735698586629295641978511506172918"
+    let .Some(uenc) = encode_oid_str(uuid_oid) else { assert false; return }
+    assert try_decode_oid_str(uenc.view_of()) == .Some(uuid_oid)
+    assert encode_oid_str("1.40").is_none()
+    assert encode_oid_str("3.1").is_none()
+
+    let utc = std.bytes.of_str("250615123045Z")
+    let ft = parse_asn1_time_filetime(0x17u8, utc.view_of())
+    let .Some(rt) = encode_der_filetime(ft) else { assert false; return }
+    assert bytes_eq(rt.view_of(), encode_der_tlv(0x17u8, utc.view_of()).view_of())
+
+    let gen = std.bytes.of_str("20991231235959Z")
+    let ft2 = parse_asn1_time_filetime(0x18u8, gen.view_of())
+    let .Some(rt2) = encode_der_filetime(ft2) else { assert false; return }
+    assert bytes_eq(rt2.view_of(), encode_der_tlv(0x18u8, gen.view_of()).view_of())
+
+    assert compare_integer_blobs([0x01u8], [0x01u8, 0x00u8, 0x00u8])
+    assert compare_integer_blobs([0xFFu8], [0xFFu8, 0xFFu8])
+    assert !compare_integer_blobs([0x01u8], [0xFFu8])
+}
+
+test "standalone comparisons, attributes, key usage, RDN, PFX, localized names, and heap" {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+        let st = Crypt32CoreState.new()
+        let base = scratch_alloc(mut st, 4096u64, true)
+        assert base != 0u64
+
+        // CertCompareCertificateName on unaligned odd offset +1.
+        let b1 = base + 1u64
+        let b2 = base + 33u64
+        let data1 = base + 100u64
+        let data2 = base + 120u64
+        wr_u32(data1, 0x1122_3344u32)
+        wr_u32(data2, 0x1122_3344u32)
+        wr_blob(b1, 4u32, data1)
+        wr_blob(b2, 4u32, data2)
+        let id_cmp_name = export_id_by_name("CertCompareCertificateName") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_cmp_name, Win64Args { rcx: 1u64, rdx: b1, r8: b2 }) == .Some(1u64)
+
+        // CertCompareCertificate (issuer + serial with trailing 0x00 sign-padding).
+        let ci1 = base + 200u64
+        let ci2 = base + 440u64
+        let s1 = base + 700u64
+        let s2 = base + 710u64
+        wr_u8(s1, 0x07u8)
+        wr_u8(s2, 0x07u8)
+        wr_u8(s2 + 1u64, 0x00u8)
+        wr_blob(ci1 + 8u64, 1u32, s1)
+        wr_blob(ci2 + 8u64, 2u32, s2)
+        wr_blob(ci1 + 48u64, 4u32, data1)
+        wr_blob(ci2 + 48u64, 4u32, data2)
+        let id_cmp_cert = export_id_by_name("CertCompareCertificate") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_cmp_cert, Win64Args { rcx: 1u64, rdx: ci1, r8: ci2 }) == .Some(1u64)
+
+        // CertVerifyValidityNesting & CertVerifyTimeValidity.
+        wr_u64(ci1 + 64u64, 100u64)
+        wr_u64(ci1 + 72u64, 200u64)
+        wr_u64(ci2 + 64u64, 50u64)
+        wr_u64(ci2 + 72u64, 250u64)
+        let id_nest = export_id_by_name("CertVerifyValidityNesting") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_nest, Win64Args { rcx: ci1, rdx: ci2 }) == .Some(1u64)
+        assert dispatch_by_id_with_host(mut st, id_nest, Win64Args { rcx: ci2, rdx: ci1 }) == .Some(0u64)
+        let tptr = base + 720u64
+        wr_u64(tptr, 150u64)
+        let id_tv = export_id_by_name("CertVerifyTimeValidity") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_tv, Win64Args { rcx: tptr, rdx: ci1 }) == .Some(0u64)
+        wr_u64(tptr, 10u64)
+        assert dispatch_by_id_with_host(mut st, id_tv, Win64Args { rcx: tptr, rdx: ci1 }) == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+
+        // CertFindAttribute & CertGetIntendedKeyUsage.
+        let oid_ku = scratch_alloc_cstr(mut st, "2.5.29.15")
+        let ku_der = scratch_alloc_bytes(mut st, [0x03u8, 0x02u8, 0x05u8, 0xA0u8])
+        let ext_va = base + 800u64
+        wr_u64(ext_va, oid_ku)
+        wr_u32(ext_va + 8u32.to_u64(), 1u32)
+        wr_blob(ext_va + 16u64, 4u32, ku_der)
+        wr_u32(ci1 + 192u64, 1u32)
+        wr_u64(ci1 + 200u64, ext_va)
+        let out_ku = base + 850u64
+        let id_ku = export_id_by_name("CertGetIntendedKeyUsage") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_ku, Win64Args { rcx: 1u64, rdx: ci1, r8: out_ku, r9: 2u64 }) == .Some(1u64)
+        assert rd_u8(out_ku) == 0xA0u8
+        assert rd_u8(out_ku + 1u64) == 0u8
+        let id_fa = export_id_by_name("CertFindAttribute") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_fa, Win64Args { rcx: oid_ku, rdx: 1u64, r8: ext_va }) == .Some(ext_va)
+
+        // CertRDNValueToStrW / A (including Windows-1252 Euro sign U+20AC -> 0x80).
+        let rdn_data = scratch_alloc_bytes(mut st, [0xACu8, 0x20u8, 0x41u8, 0x00u8])
+        let rdn_blob = base + 860u64
+        wr_blob(rdn_blob, 4u32, rdn_data)
+        let out_a = base + 900u64
+        let id_ra = export_id_by_name("CertRDNValueToStrA") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_ra, Win64Args { rcx: 12u64, rdx: rdn_blob, r8: out_a, r9: 8u64 }) == .Some(3u64)
+        assert rd_u8(out_a) == 0x80u8
+        assert rd_u8(out_a + 1u64) == 0x41u8
+        assert rd_u8(out_a + 2u64) == 0u8
+        let out_w = base + 908u64
+        let id_rw = export_id_by_name("CertRDNValueToStrW") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_rw, Win64Args { rcx: 12u64, rdx: rdn_blob, r8: out_w, r9: 4u64 }) == .Some(3u64)
+        assert rd_u16(out_w) == 0x20ACu16
+        assert rd_u16(out_w + 2u64) == 0x0041u16
+
+        // CertFindRDNAttr (nested CERT_NAME_INFO -> CERT_RDN -> CERT_RDN_ATTR).
+        let rdn_attr = base + 1000u64
+        let oid_cn = scratch_alloc_cstr(mut st, "2.5.4.3")
+        wr_u64(rdn_attr, oid_cn)
+        wr_u32(rdn_attr + 8u64, 4u32)
+        wr_blob(rdn_attr + 16u64, 0u32, 0u64)
+        let rdn_ent = base + 1040u64
+        wr_u32(rdn_ent, 1u32)
+        wr_u64(rdn_ent + 8u64, rdn_attr)
+        let name_info = base + 1064u64
+        wr_u32(name_info, 1u32)
+        wr_u64(name_info + 8u64, rdn_ent)
+        let id_fr = export_id_by_name("CertFindRDNAttr") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_fr, Win64Args { rcx: oid_cn, rdx: name_info }) == .Some(rdn_attr)
+
+        // CertVerifyCRLTimeValidity & CertVerifyCRLRevocation.
+        let crl_entry = base + 1100u64
+        wr_blob(crl_entry, 1u32, s1)
+        let crl_info = base + 1160u64
+        wr_u64(crl_info + 48u64, 100u64)
+        wr_u64(crl_info + 56u64, 200u64)
+        wr_u32(crl_info + 64u64, 1u32)
+        wr_u64(crl_info + 72u64, crl_entry)
+        let id_ctv = export_id_by_name("CertVerifyCRLTimeValidity") ?? 99u32
+        wr_u64(tptr, 150u64)
+        assert dispatch_by_id_with_host(mut st, id_ctv, Win64Args { rcx: tptr, rdx: crl_info }) == .Some(0u64)
+        let crl_arr = base + 1264u64
+        wr_u64(crl_arr, crl_info)
+        let id_cr = export_id_by_name("CertVerifyCRLRevocation") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_cr, Win64Args { rcx: 1u64, rdx: ci1, r8: 1u64, r9: crl_arr }) == .Some(0u64)
+
+        // PFXIsPFXBlob (definite and indefinite BER v3).
+        let pfx_bytes = scratch_alloc_bytes(mut st, [0x30u8, 0x05u8, 0x02u8, 0x01u8, 0x03u8, 0x30u8, 0x00u8])
+        let pfx_blob = base + 920u64
+        wr_blob(pfx_blob, 7u32, pfx_bytes)
+        let id_pfx = export_id_by_name("PFXIsPFXBlob") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_pfx, Win64Args { rcx: pfx_blob }) == .Some(1u64)
+
+        // CryptFindLocalizedName (case-insensitive + pointer caching + unknown).
+        let w_root = scratch_alloc_wstr_z(mut st, "root")
+        let w_nope = scratch_alloc_wstr_z(mut st, "NoSuch")
+        let id_loc = export_id_by_name("CryptFindLocalizedName") ?? 99u32
+        let .Some(lbl1) = dispatch_by_id_with_host(mut st, id_loc, Win64Args { rcx: w_root }) else { assert false; return }
+        let .Some(lbl2) = dispatch_by_id_with_host(mut st, id_loc, Win64Args { rcx: w_root }) else { assert false; return }
+        assert lbl1 != 0u64 && lbl1 == lbl2
+        assert read_wide_z_test(lbl1) == "Trusted Root Certification Authorities"
+        assert dispatch_by_id_with_host(mut st, id_loc, Win64Args { rcx: w_nope }) == .Some(0u64)
+
+        // CryptMemAlloc / Realloc / Free (standalone owned-heap fallback).
+        let id_ma = export_id_by_name("CryptMemAlloc") ?? 99u32
+        let id_mr = export_id_by_name("CryptMemRealloc") ?? 99u32
+        let id_mf = export_id_by_name("CryptMemFree") ?? 99u32
+        let .Some(p) = dispatch_by_id_with_host(mut st, id_ma, Win64Args { rcx: 16u64 }) else { assert false; return }
+        assert p != 0u64
+        wr_u32(p, 0x1234_5678u32)
+        let .Some(p2) = dispatch_by_id_with_host(mut st, id_mr, Win64Args { rcx: p, rdx: 64u64 }) else { assert false; return }
+        assert p2 != 0u64 && rd_u32(p2) == 0x1234_5678u32
+        assert dispatch_by_id_with_host(mut st, id_mf, Win64Args { rcx: p2 }) == .Some(0u64)
+
+        // Fail-closed TLS when unavailable.
+        let id_ta = export_id_by_name("I_CryptAllocTls") ?? 99u32
+        assert dispatch_by_id_with_host(mut st, id_ta, Win64Args {}) == .Some(TLS_OUT_OF_INDEXES.to_u64())
+
+        st.destroy()
+    }
+}
+
+test "CryptEncodeObject and CryptFormatObject (incl. basic constraints, SAN IPv6, binary)" {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+        let st = Crypt32CoreState.new()
+        let id_enc = export_id_by_name("CryptEncodeObject") ?? 99u32
+        let id_fmt = export_id_by_name("CryptFormatObject") ?? 99u32
+
+        // Encode X509_BASIC_CONSTRAINTS2 (CA=TRUE, pathLen=2).
+        let bc = scratch_alloc(mut st, 16u64, true)
+        wr_u32(bc, 1u32)
+        wr_u32(bc + 4u64, 1u32)
+        wr_u32(bc + 8u64, 2u32)
+        let out = scratch_alloc(mut st, 256u64, true)
+        let sz = scratch_alloc(mut st, 4u64, true)
+        wr_u32(sz, 256u32)
+        let sp = make_stack(mut st, [sz])
+        assert dispatch_by_id_with_host(mut st, id_enc, Win64Args { rcx: 1u64, rdx: X509_BASIC_CONSTRAINTS2, r8: bc, r9: out, rsp: sp }) == .Some(1u64)
+        let enc_len = rd_u32(sz)
+        assert enc_len == 8u32
+        assert bytes_eq(read_guest_bytes(out, 8u64).view_of(), [0x30u8, 0x06u8, 0x01u8, 0x01u8, 0xFFu8, 0x02u8, 0x01u8, 0x02u8])
+
+        // Format that DER Basic Constraints extension.
+        let txt = scratch_alloc(mut st, 512u64, true)
+        let tsz = scratch_alloc(mut st, 4u64, true)
+        wr_u32(tsz, 512u32)
+        let fsp = make_stack(mut st, [X509_BASIC_CONSTRAINTS2, out, enc_len.to_u64(), txt, tsz])
+        assert dispatch_by_id_with_host(mut st, id_fmt, Win64Args { rcx: 1u64, rdx: 0u64, r8: 0u64, r9: 0u64, rsp: fsp }) == .Some(1u64)
+        assert read_wide_z_test(txt) == "Subject Type=CA, Path Length Constraint=2"
+
+        // Format default binary hex + NO_HEX rejection.
+        let raw = scratch_alloc_bytes(mut st, [0xABu8, 0x0Cu8])
+        wr_u32(tsz, 512u32)
+        let bsp = make_stack(mut st, [0u64, raw, 2u64, txt, tsz])
+        assert dispatch_by_id_with_host(mut st, id_fmt, Win64Args { rcx: 1u64, rdx: 0u64, r8: 0u64, r9: 0u64, rsp: bsp }) == .Some(1u64)
+        assert read_wide_z_test(txt) == "ab 0c"
+        assert dispatch_by_id_with_host(mut st, id_fmt, Win64Args { rcx: 1u64, rdx: 0u64, r8: CRYPT_FORMAT_STR_NO_HEX.to_u64(), r9: 0u64, rsp: bsp }) == .Some(0u64)
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // IPv6 canonical formatting.
+        assert fmt_ipv6([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]) == "::1"
+        assert fmt_ipv6([0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]) == "2001:db8::1"
+        assert fmt_ipv6([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 127u8, 0u8, 0u8, 1u8]) == "::ffff:127.0.0.1"
+
+        st.destroy()
+    }
+}
+
+test "mock host: store enum, provider, registry, TLS, DPAPI, hashing, context, chain, revocation, PKCS#8, CMS" {
+    provide { port_guest_mem.GuestMemSys } {
+        let m = MockState.new()
+        m.now_ft = parse_asn1_time_filetime(0x17u8, std.bytes.of_str("250101000000Z").view_of())
+        m.reg_dwords.insert("AuthenticodeFlags", 42u32)
+        m.sig_valid = true
+        let capi_blob = make_test_capi_rsa_blob()
+        m.exported_capi_blob = capi_blob.clone()
+        m.fake_cek = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        m.fake_plain = std.bytes.of_str("hello-cms")
+        let sh = std.sync.Shared.new_mutex(move m)
+        let sh_obs = std.sync.Shared.share(sh)
+        defer release_mock(move sh_obs)
+
+        provide { MockHost(move sh) } {
+            let st = Crypt32CoreState.new()
+
+            // CertEnumSystemStore & CertEnumPhysicalStore.
+            let id_es = export_id_by_name("CertEnumSystemStore") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_es, Win64Args { rcx: CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), r9: MOCK_CB_ENUM_SYS }) == .Some(1u64)
+            let sys_count = std.sync.Shared.with_mutex(sh_obs) { mut ms => ms.enum_sys_names.len() }
+            assert sys_count == 7u64 // CustomReg, ExtraNamed, MY, Root, Trust, CA, UserDS
+
+            let w_my = scratch_alloc_wstr_z(mut st, "MY")
+            let id_ep = export_id_by_name("CertEnumPhysicalStore") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_ep, Win64Args { rcx: w_my, rdx: CERT_SYSTEM_STORE_CURRENT_USER.to_u64(), r9: MOCK_CB_ENUM_PHYS }) == .Some(1u64)
+            let phys_prov = std.sync.Shared.with_mutex(sh_obs) { mut ms => ms.enum_phys_provider.clone() }
+            assert phys_prov == "SystemRegistry"
+
+            // I_CryptGetDefaultCryptProv & I_CryptReadTrustedPublisherDWORDValueFromRegistry.
+            let id_gp = export_id_by_name("I_CryptGetDefaultCryptProv") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_gp, Win64Args { rcx: CALG_SHA_256.to_u64() }) == .Some(MOCK_PROV_DEFAULT)
+            assert dispatch_by_id_with_host(mut st, id_gp, Win64Args { rcx: 1u64 }) == .Some(0u64)
+            assert get_last_error() == E_INVALIDARG_U32
+
+            let w_val = scratch_alloc_wstr_z(mut st, "AuthenticodeFlags")
+            let out_dw = scratch_alloc(mut st, 4u64, true)
+            let id_rp = export_id_by_name("I_CryptReadTrustedPublisherDWORDValueFromRegistry") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_rp, Win64Args { rcx: w_val, rdx: out_dw }) == .Some(1u64)
+            assert rd_u32(out_dw) == 42u32
+            let w_miss = scratch_alloc_wstr_z(mut st, "Missing")
+            assert dispatch_by_id_with_host(mut st, id_rp, Win64Args { rcx: w_miss, rdx: out_dw }) == .Some(0u64)
+            assert rd_u32(out_dw) == 0u32
+
+            // I_Crypt*Tls round-trip.
+            let id_ta = export_id_by_name("I_CryptAllocTls") ?? 99u32
+            let id_ts = export_id_by_name("I_CryptSetTls") ?? 99u32
+            let id_tg = export_id_by_name("I_CryptGetTls") ?? 99u32
+            let id_td = export_id_by_name("I_CryptDetachTls") ?? 99u32
+            let id_tf = export_id_by_name("I_CryptFreeTls") ?? 99u32
+            let slot = dispatch_by_id_with_host(mut st, id_ta, Win64Args {}) ?? 0u64
+            assert dispatch_by_id_with_host(mut st, id_ts, Win64Args { rcx: slot, rdx: 0x1337u64 }) == .Some(1u64)
+            assert dispatch_by_id_with_host(mut st, id_tg, Win64Args { rcx: slot }) == .Some(0x1337u64)
+            assert dispatch_by_id_with_host(mut st, id_td, Win64Args { rcx: slot }) == .Some(0x1337u64)
+            assert dispatch_by_id_with_host(mut st, id_tg, Win64Args { rcx: slot }) == .Some(0u64)
+            assert dispatch_by_id_with_host(mut st, id_tf, Win64Args { rcx: slot }) == .Some(1u64)
+            assert dispatch_by_id_with_host(mut st, id_tf, Win64Args { rcx: slot }) == .Some(0u64)
+            assert get_last_error() == E_INVALIDARG_U32
+
+            // CryptProtectMemory / CryptUnprotectMemory guard & round-trip.
+            let mem = scratch_alloc(mut st, 16u64, true)
+            wr_u64(mem, 0x0102_0304_0506_0708u64)
+            let id_pm = export_id_by_name("CryptProtectMemory") ?? 99u32
+            let id_um = export_id_by_name("CryptUnprotectMemory") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_pm, Win64Args { rcx: mem, rdx: 15u64, r8: 0u64 }) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert dispatch_by_id_with_host(mut st, id_pm, Win64Args { rcx: mem, rdx: 16u64, r8: 1u64 }) == .Some(0u64)
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert dispatch_by_id_with_host(mut st, id_pm, Win64Args { rcx: mem, rdx: 16u64, r8: 0u64 }) == .Some(1u64)
+            assert rd_u64(mem) != 0x0102_0304_0506_0708u64
+            assert dispatch_by_id_with_host(mut st, id_um, Win64Args { rcx: mem, rdx: 16u64, r8: 0u64 }) == .Some(1u64)
+            assert rd_u64(mem) == 0x0102_0304_0506_0708u64
+
+            // CryptHashCertificate2 + CertCreateContext + CryptGetMessage*.
+            let w_sha = scratch_alloc_wstr_z(mut st, "sha256")
+            let hbuf = scratch_alloc(mut st, 32u64, true)
+            let hsz = scratch_alloc(mut st, 4u64, true)
+            wr_u32(hsz, 32u32)
+            let hsp = make_stack(mut st, [3u64, hbuf, hsz])
+            let msg = scratch_alloc_bytes(mut st, [1u8, 2u8, 3u8])
+            let id_h2 = export_id_by_name("CryptHashCertificate2") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_h2, Win64Args { rcx: w_sha, r9: msg, rsp: hsp }) == .Some(1u64)
+            assert rd_u32(hsz) == 32u32
+
+            let id_cc = export_id_by_name("CertCreateContext") ?? 99u32
+            let csp = make_stack(mut st, [0u64, 0u64])
+            assert dispatch_by_id_with_host(mut st, id_cc, Win64Args { rcx: 1u64, rdx: 1u64, r8: msg, r9: 3u64, rsp: csp }) == .Some(MOCK_CERT_CTX_1)
+            assert dispatch_by_id_with_host(mut st, id_cc, Win64Args { rcx: 2u64, rdx: 1u64, r8: msg, r9: 3u64, rsp: csp }) == .Some(MOCK_CRL_CTX_1)
+            assert dispatch_by_id_with_host(mut st, id_cc, Win64Args { rcx: 3u64, rdx: 1u64, r8: msg, r9: 3u64, rsp: csp }) == .Some(MOCK_CTL_CTX_1)
+
+            let id_gmc = export_id_by_name("CryptGetMessageCertificates") ?? 99u32
+            let gsp = make_stack(mut st, [3u64])
+            assert dispatch_by_id_with_host(mut st, id_gmc, Win64Args { rcx: 1u64, r9: msg, rsp: gsp }) == .Some(0x0000_0000_000D_0001u64)
+            let id_gms = export_id_by_name("CryptGetMessageSignerCount") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_gms, Win64Args { rcx: 1u64, rdx: msg, r8: 3u64 }) == .Some(2u64)
+
+            // CryptHashToBeSigned & CertVerifyRevocation (no CRL -> NO_REVOCATION_CHECK) & CertDuplicateCertificateChain.
+            let empty_ext: [u8; 0] = []
+            let cert_der = make_minimal_cert_der(7u32, "Test", empty_ext)
+            let cert_va = scratch_alloc_bytes(mut st, cert_der.view_of())
+            let tbssp = make_stack(mut st, [hbuf, hsz])
+            wr_u32(hsz, 32u32)
+            let id_htbs = export_id_by_name("CryptHashToBeSigned") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_htbs, Win64Args { rdx: 1u64, r8: cert_va, r9: cert_der.len(), rsp: tbssp }) == .Some(1u64)
+
+            let cc_va = scratch_alloc(mut st, 40u64, true)
+            wr_u32(cc_va, 1u32)
+            wr_u64(cc_va + 8u64, cert_va)
+            wr_u32(cc_va + 16u64, cert_der.len().to_u32())
+            let ctx_arr = scratch_alloc(mut st, 8u64, true)
+            wr_u64(ctx_arr, cc_va)
+            let rev_st = scratch_alloc(mut st, 24u64, true)
+            wr_u32(rev_st, 24u32)
+            let rsp_rev = make_stack(mut st, [0u64, 0u64, rev_st])
+            let id_rv = export_id_by_name("CertVerifyRevocation") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_rv, Win64Args { rcx: 1u64, rdx: 1u64, r8: 1u64, r9: ctx_arr, rsp: rsp_rev }) == .Some(0u64)
+            assert rd_u32(rev_st + 8u64) == CRYPT_E_NO_REVOCATION_CHECK
+
+            // CryptExportPKCS8 -> CryptImportPKCS8 exact byte-for-byte round-trip (incl. callbacks).
+            let oid_rsa = scratch_alloc_cstr(mut st, "1.2.840.113549.1.1.1")
+            let pk8_out = scratch_alloc(mut st, 512u64, true)
+            let pk8_sz = scratch_alloc(mut st, 4u64, true)
+            wr_u32(pk8_sz, 512u32)
+            let esp = make_stack(mut st, [0u64, pk8_out, pk8_sz])
+            let id_ep8 = export_id_by_name("CryptExportPKCS8") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_ep8, Win64Args { rcx: MOCK_PROV_DEFAULT, rdx: 1u64, r8: oid_rsa, rsp: esp }) == .Some(1u64)
+            let pk8_len = rd_u32(pk8_sz)
+            let pk8_bytes = read_guest_bytes(pk8_out, pk8_len.to_u64())
+
+            // Wrap in EncryptedPrivateKeyInfo to exercise decrypt + resolve callbacks.
+            std.sync.Shared.with_mutex(sh_obs) { mut ms => ms.decrypt_pk8_plain = pk8_bytes.clone() }
+            let epki_parts: Vec<Vec<u8>> = [der_rsa_alg_id(), encode_der_tlv(0x04u8, [0x99u8, 0x88u8])]
+            let epki = der_concat_seq(epki_parts.view_of())
+            let epki_va = scratch_alloc_bytes(mut st, epki.view_of())
+            let imp_para = scratch_alloc(mut st, 48u64, true)
+            wr_blob(imp_para, epki.len().to_u32(), epki_va)
+            wr_u64(imp_para + 16u64, MOCK_CB_RESOLVE_PK8)
+            wr_u64(imp_para + 32u64, MOCK_CB_DECRYPT_PK8)
+            let out_prov = scratch_alloc(mut st, 8u64, true)
+            let id_ip8 = export_id_by_name("CryptImportPKCS8") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_ip8, Win64Args { rcx: imp_para, rdx: CRYPT_EXPORTABLE.to_u64(), r8: out_prov }) == .Some(1u64)
+            assert rd_u64(out_prov) == MOCK_PROV_RESOLVED
+            let imported = std.sync.Shared.with_mutex(sh_obs) { mut ms => ms.imported_capi_blob.clone() }
+            assert bytes_eq(imported.view_of(), capi_blob.view_of())
+
+            // CryptSignMessageWithKey & CryptSignAndEncryptMessage & CertFindChainInStore.
+            let oid_sha256 = scratch_alloc_cstr(mut st, "2.16.840.1.101.3.4.2.1")
+            let spara = scratch_alloc(mut st, 56u64, true)
+            wr_u32(spara, 56u32)
+            wr_u32(spara + 4u64, PKCS_7_ASN_ENCODING)
+            wr_u64(spara + 8u64, MOCK_PROV_DEFAULT)
+            wr_u32(spara + 16u64, 1u32)
+            wr_alg_id(spara + 24u64, oid_sha256, 0u32, 0u64)
+            let sm_out = scratch_alloc(mut st, 512u64, true)
+            let sm_sz = scratch_alloc(mut st, 4u64, true)
+            wr_u32(sm_sz, 512u32)
+            let smsp = make_stack(mut st, [sm_sz])
+            let id_smwk = export_id_by_name("CryptSignMessageWithKey") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_smwk, Win64Args { rcx: spara, rdx: msg, r8: 3u64, r9: sm_out, rsp: smsp }) == .Some(1u64)
+            assert rd_u32(sm_sz) > 20u32
+
+            wr_u32(sm_sz, 512u32)
+            let saesp = make_stack(mut st, [msg, 3u64, sm_out, sm_sz])
+            let id_sae = export_id_by_name("CryptSignAndEncryptMessage") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_sae, Win64Args { rsp: saesp }) == .Some(1u64)
+            assert rd_u32(sm_sz) == 3u32
+
+            // CertFindChainInStore + CertDuplicateCertificateChain.
+            std.sync.Shared.with_mutex(sh_obs) { mut ms =>
+                ms.store_cert_ctx_va = cc_va
+                ms.chain_certs = [cert_der.clone()]
+            }
+            let fpara = scratch_alloc(mut st, 56u64, true)
+            wr_u32(fpara, 56u32)
+            wr_u64(fpara + 40u64, MOCK_CB_FIND_CHAIN)
+            let fcsp = make_stack(mut st, [fpara, 0u64])
+            let id_fc = export_id_by_name("CertFindChainInStore") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_fc, Win64Args { rcx: 0x9001u64, rdx: 1u64, r9: 1u64, rsp: fcsp }) == .Some(MOCK_CHAIN_1)
+            let fcsp2 = make_stack(mut st, [fpara, MOCK_CHAIN_1])
+            assert dispatch_by_id_with_host(mut st, id_fc, Win64Args { rcx: 0x9001u64, rdx: 1u64, r9: 1u64, rsp: fcsp2 }) == .Some(0u64)
+            assert get_last_error() == CRYPT_E_NOT_FOUND
+            let id_dc = export_id_by_name("CertDuplicateCertificateChain") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_dc, Win64Args { rcx: MOCK_CHAIN_1 }) == .Some(MOCK_CHAIN_1)
+
+            // CertVerifySubjectCertificateContext (valid sig + valid time + revocation missing).
+            let ci_va = scratch_alloc(mut st, 208u64, true)
+            wr_u64(ci_va + 64u64, parse_asn1_time_filetime(0x17u8, std.bytes.of_str("240101000000Z").view_of()))
+            wr_u64(ci_va + 72u64, parse_asn1_time_filetime(0x17u8, std.bytes.of_str("260101000000Z").view_of()))
+            wr_u64(cc_va + 24u64, ci_va)
+            let vflags = scratch_alloc(mut st, 4u64, true)
+            wr_u32(vflags, CERT_STORE_SIGNATURE_FLAG | CERT_STORE_TIME_VALIDITY_FLAG | CERT_STORE_REVOCATION_FLAG)
+            let id_vscc = export_id_by_name("CertVerifySubjectCertificateContext") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_vscc, Win64Args { rcx: cc_va, rdx: cc_va, r8: vflags }) == .Some(1u64)
+            assert rd_u32(vflags) == (CERT_STORE_REVOCATION_FLAG | CERT_STORE_NO_CRL_FLAG)
+
+            // CryptHashCertificate (default provider SHA1 + invalid explicit provider) & CryptHashPublicKeyInfo.
+            wr_u32(hsz, 32u32)
+            let hc_sp = make_stack(mut st, [3u64, hbuf, hsz])
+            let id_hc = export_id_by_name("CryptHashCertificate") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_hc, Win64Args { rcx: 0u64, rdx: 0u64, r8: 0u64, r9: msg, rsp: hc_sp }) == .Some(1u64)
+            assert rd_u32(hsz) == 20u32
+            assert dispatch_by_id_with_host(mut st, id_hc, Win64Args { rcx: 0xBADu64, rdx: 0u64, r8: 0u64, r9: msg, rsp: hc_sp }) == .Some(0u64)
+            let spki_va = scratch_alloc(mut st, 48u64, true)
+            wr_alg_id(spki_va, oid_rsa, 0u32, 0u64)
+            let pk_va = scratch_alloc_bytes(mut st, [0x01u8, 0x02u8])
+            wr_u32(spki_va + 24u64, 2u32)
+            wr_u64(spki_va + 32u64, pk_va)
+            wr_u32(spki_va + 40u64, 0u32)
+            wr_u32(hsz, 32u32)
+            let hpki_sp = make_stack(mut st, [spki_va, hbuf, hsz])
+            let id_hpki = export_id_by_name("CryptHashPublicKeyInfo") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_hpki, Win64Args { rcx: 0u64, rdx: 0u64, r8: 0u64, r9: 1u64, rsp: hpki_sp }) == .Some(1u64)
+            assert rd_u32(hsz) == 16u32 // default CALG_MD5
+
+            // CryptDecryptMessage & CryptDecryptAndVerifyMessageSignature (EnvelopedData with IssuerAndSerial).
+            let cparts = parse_cert_der_parts(cert_der.view_of())
+            let .Some(cp) = cparts else { assert false; return }
+            let iss_tlv = encode_der_tlv(0x30u8, cert_der.view_of()[cp.issuer_start..cp.issuer_end])
+            let ias_parts: Vec<Vec<u8>> = [move iss_tlv, encode_der_u32(7u32)]
+            let ias = der_concat_seq(ias_parts.view_of())
+            let ri_parts: Vec<Vec<u8>> = [encode_der_u32(0u32), move ias, der_rsa_alg_id(), encode_der_tlv(0x04u8, [0xAAu8, 0xBBu8])]
+            let ri = der_concat_seq(ri_parts.view_of())
+            let iv16: [u8; 16] = [1u8; 16]
+            let ce_parts: Vec<Vec<u8>> = [encode_der_tlv(0x06u8, OID_AES_128_CBC), encode_der_tlv(0x04u8, iv16)]
+            let ce = der_concat_seq(ce_parts.view_of())
+            let ct16: [u8; 16] = [2u8; 16]
+            let eci_parts: Vec<Vec<u8>> = [encode_der_tlv(0x06u8, OID_CMS_DATA), move ce, encode_der_tlv(0x80u8, ct16)]
+            let eci = der_concat_seq(eci_parts.view_of())
+            let env_parts: Vec<Vec<u8>> = [encode_der_u32(0u32), encode_der_tlv(0x31u8, ri.view_of()), move eci]
+            let env = der_concat_seq(env_parts.view_of())
+            let ci_env_parts: Vec<Vec<u8>> = [encode_der_tlv(0x06u8, OID_CMS_ENVELOPED_DATA), encode_der_tlv(0xA0u8, env.view_of())]
+            let ci_env = der_concat_seq(ci_env_parts.view_of())
+            let ci_env_va = scratch_alloc_bytes(mut st, ci_env.view_of())
+            let st_arr = scratch_alloc(mut st, 8u64, true)
+            wr_u64(st_arr, 0x9001u64)
+            let dpara = scratch_alloc(mut st, 24u64, true)
+            wr_u32(dpara, 24u32)
+            wr_u32(dpara + 4u64, PKCS_7_ASN_ENCODING)
+            wr_u32(dpara + 8u64, 1u32)
+            wr_u64(dpara + 16u64, st_arr)
+            let dec_out = scratch_alloc(mut st, 64u64, true)
+            let dec_sz = scratch_alloc(mut st, 4u64, true)
+            let xchg_out = scratch_alloc(mut st, 8u64, true)
+            wr_u32(dec_sz, 64u32)
+            let dsp = make_stack(mut st, [dec_sz, xchg_out])
+            let id_dm = export_id_by_name("CryptDecryptMessage") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_dm, Win64Args { rcx: dpara, rdx: ci_env_va, r8: ci_env.len(), r9: dec_out, rsp: dsp }) == .Some(1u64)
+            assert rd_u32(dec_sz) == 9u32
+            assert rd_u64(xchg_out) == cc_va
+            assert bytes_eq(read_guest_bytes(dec_out, 9u64).view_of(), std.bytes.of_str("hello-cms").view_of())
+
+            let sgn_out = scratch_alloc(mut st, 8u64, true)
+            wr_u32(dec_sz, 64u32)
+            let dvsp = make_stack(mut st, [ci_env.len(), dec_out, dec_sz, xchg_out, sgn_out])
+            let id_dv = export_id_by_name("CryptDecryptAndVerifyMessageSignature") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_dv, Win64Args { rcx: dpara, rdx: 0u64, r8: 0u64, r9: ci_env_va, rsp: dvsp }) == .Some(1u64)
+            assert rd_u64(sgn_out) == MOCK_CERT_CTX_1
+
+            // CryptMsgCountersignEncoded.
+            let iss_va = scratch_alloc_bytes(mut st, encode_der_tlv(0x30u8, cert_der.view_of()[cp.issuer_start..cp.issuer_end]).view_of())
+            let iss_raw = encode_der_tlv(0x30u8, cert_der.view_of()[cp.issuer_start..cp.issuer_end])
+            let ser_va = scratch_alloc_bytes(mut st, [7u8])
+            wr_blob(ci_va + 8u64, 1u32, ser_va)
+            wr_blob(ci_va + 48u64, iss_raw.len().to_u32(), iss_va)
+            let cs_si_parts: Vec<Vec<u8>> = [encode_der_u32(1u32), encode_der_tlv(0x80u8, [1u8, 2u8]), der_rsa_alg_id(), der_rsa_alg_id(), encode_der_tlv(0x04u8, [9u8, 8u8, 7u8])]
+            let cs_si = der_concat_seq(cs_si_parts.view_of())
+            let cs_si_va = scratch_alloc_bytes(mut st, cs_si.view_of())
+            let sei = scratch_alloc(mut st, 96u64, true)
+            wr_u32(sei, 96u32)
+            wr_u64(sei + 8u64, ci_va)
+            wr_u64(sei + 16u64, MOCK_PROV_DEFAULT)
+            wr_u32(sei + 24u64, 1u32)
+            wr_alg_id(sei + 32u64, oid_sha256, 0u32, 0u64)
+            let cs_out = scratch_alloc(mut st, 256u64, true)
+            let cs_sz = scratch_alloc(mut st, 4u64, true)
+            wr_u32(cs_sz, 256u32)
+            let cssp = make_stack(mut st, [sei, cs_out, cs_sz])
+            let id_cs = export_id_by_name("CryptMsgCountersignEncoded") ?? 99u32
+            assert dispatch_by_id_with_host(mut st, id_cs, Win64Args { rcx: PKCS_7_ASN_ENCODING.to_u64(), rdx: cs_si_va, r8: cs_si.len(), r9: 1u64, rsp: cssp }) == .Some(1u64)
+            assert rd_u32(cs_sz) > 10u32
+
+            st.destroy()
+        }
+    }
+}

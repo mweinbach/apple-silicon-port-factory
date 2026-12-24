@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs (`EXTRA_EXPORTS` and export
+// dispatch table), cross-checked against db/win32_apis.tsv.
+// Based on Wine 12.0-rc2 dlls/crypt32/crypt32.spec (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2006 Juan Lang for CodeWeavers, 2018 Dmitry Timoshkov, and the Wine project authors.
+
+/// Export catalog, `DllRegistry` registration (`47` local `.FnPtr` + `6` `.Forward`
+/// = `53` missing `crypt32.dll` `impl` exports; `0` ordinals; `0` `.DataPtr`),
+/// VA/token helpers, and Win64 ABI dispatch for `win32_crypt32_core`.
+namespace win32_crypt32_core
+
+/// Number of locally dispatched `.FnPtr` exports (`0..47`).
+pub const EXPORT_COUNT: u64 = 47u64
+/// Number of `.Forward` entries (`CreateFileU`, `CryptAcquireContextU`, `CryptSIP*`).
+pub const FORWARD_COUNT: u64 = 6u64
+/// Total `crypt32.dll` entries owned by this slice (`47 + 6 = 53`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact ASCII-sorted names of the `47` locally dispatched `crypt32.dll` exports.
+pub const LOCAL_EXPORT_NAMES: [str; 47] = [
+    "CertCompareCertificate"
+    "CertCompareCertificateName"
+    "CertCreateContext"
+    "CertDuplicateCertificateChain"
+    "CertEnumPhysicalStore"
+    "CertEnumSystemStore"
+    "CertFindAttribute"
+    "CertFindChainInStore"
+    "CertFindRDNAttr"
+    "CertGetIntendedKeyUsage"
+    "CertRDNValueToStrA"
+    "CertRDNValueToStrW"
+    "CertVerifyCRLRevocation"
+    "CertVerifyCRLTimeValidity"
+    "CertVerifyRevocation"
+    "CertVerifySubjectCertificateContext"
+    "CertVerifyTimeValidity"
+    "CertVerifyValidityNesting"
+    "CryptDecryptAndVerifyMessageSignature"
+    "CryptDecryptMessage"
+    "CryptEncodeObject"
+    "CryptExportPKCS8"
+    "CryptFindLocalizedName"
+    "CryptFormatObject"
+    "CryptGetMessageCertificates"
+    "CryptGetMessageSignerCount"
+    "CryptHashCertificate"
+    "CryptHashCertificate2"
+    "CryptHashPublicKeyInfo"
+    "CryptHashToBeSigned"
+    "CryptImportPKCS8"
+    "CryptMemAlloc"
+    "CryptMemFree"
+    "CryptMemRealloc"
+    "CryptMsgCountersignEncoded"
+    "CryptProtectMemory"
+    "CryptSignAndEncryptMessage"
+    "CryptSignMessageWithKey"
+    "CryptUnprotectMemory"
+    "I_CryptAllocTls"
+    "I_CryptDetachTls"
+    "I_CryptFreeTls"
+    "I_CryptGetDefaultCryptProv"
+    "I_CryptGetTls"
+    "I_CryptReadTrustedPublisherDWORDValueFromRegistry"
+    "I_CryptSetTls"
+    "PFXIsPFXBlob"
+]
+
+priv const FORWARD_NAMES: [str; 6] = [
+    "CreateFileU"
+    "CryptAcquireContextU"
+    "CryptSIPCreateIndirectData"
+    "CryptSIPPutSignedDataMsg"
+    "CryptSIPRemoveSignedDataMsg"
+    "CryptSIPVerifyIndirectData"
+]
+
+priv const FORWARD_TARGET_DLLS: [str; 6] = [
+    "kernel32.dll"
+    "advapi32.dll"
+    "wintrust.dll"
+    "wintrust.dll"
+    "wintrust.dll"
+    "wintrust.dll"
+]
+
+priv const FORWARD_TARGET_NAMES: [str; 6] = [
+    "CreateFileW"
+    "CryptAcquireContextW"
+    "CryptSIPCreateIndirectData"
+    "CryptSIPPutSignedDataMsg"
+    "CryptSIPRemoveSignedDataMsg"
+    "CryptSIPVerifyIndirectData"
+]
+
+/// Return the exact symbol name for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(LOCAL_EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local slot `id` (`0..EXPORT_COUNT`) for `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if LOCAL_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for slot `id` (`crypt32.dll` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` back into its slot `id`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a default-band aligned public export token.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff `va` is a default-band aligned dispatch token owned by this package.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va)
+}
+
+/// Return all `6` `.Forward` entries emitted by `register_exports`.
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        out.push(ForwardExport {
+            dll: DLL_CRYPT32
+            name: FORWARD_NAMES[i].clone()
+            target_dll: FORWARD_TARGET_DLLS[i].clone()
+            target_name: FORWARD_TARGET_NAMES[i].clone()
+        })
+    }
+    move out
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: Crypt32CoreState) -> Vec<DataExport> {
+    []
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(DLL_CRYPT32, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(DLL_CRYPT32, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(DLL_CRYPT32, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(DLL_CRYPT32, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Validate `(base, stride)` and register all `47` local `.FnPtr` exports and
+/// `6` `.Forward` entries on `crypt32.dll`, preserving any existing direct
+/// concrete (or non-stub for forwards) registration while upgrading `.WineStub`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = LOCAL_EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(DLL_CRYPT32, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let name = FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(
+                DLL_CRYPT32,
+                .Name(name.clone()),
+                FORWARD_TARGET_DLLS[i],
+                .Name(FORWARD_TARGET_NAMES[i].clone()),
+            )
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `53` `crypt32.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Dispatch local export slot `id` (`0..47`) using `Crypt32CoreHost`.
+/// Returns `.None` if `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: Crypt32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if state.destroyed { return .None }
+    match id {
+        0u32 => .Some(bool_to_rax(op_cert_compare_certificate(a)))
+        1u32 => .Some(bool_to_rax(op_cert_compare_certificate_name(a)))
+        2u32 => .Some(op_cert_create_context(a))
+        3u32 => .Some(op_cert_duplicate_certificate_chain(a))
+        4u32 => .Some(bool_to_rax(op_cert_enum_physical_store(mut state, a)))
+        5u32 => .Some(bool_to_rax(op_cert_enum_system_store(mut state, a)))
+        6u32 => .Some(op_cert_find_attribute(a))
+        7u32 => .Some(op_cert_find_chain_in_store(mut state, a))
+        8u32 => .Some(op_cert_find_rdn_attr(a))
+        9u32 => .Some(bool_to_rax(op_cert_get_intended_key_usage(a)))
+        10u32 => .Some(op_cert_rdn_value_to_str_a(a).to_u64())
+        11u32 => .Some(op_cert_rdn_value_to_str_w(a).to_u64())
+        12u32 => .Some(bool_to_rax(op_cert_verify_crl_revocation(a)))
+        13u32 => .Some(status_to_rax(op_cert_verify_crl_time_validity(a)))
+        14u32 => .Some(bool_to_rax(op_cert_verify_revocation(a)))
+        15u32 => .Some(bool_to_rax(op_cert_verify_subject_certificate_context(a)))
+        16u32 => .Some(status_to_rax(op_cert_verify_time_validity(a)))
+        17u32 => .Some(bool_to_rax(op_cert_verify_validity_nesting(a)))
+        18u32 => .Some(bool_to_rax(op_crypt_decrypt_and_verify(mut state, a)))
+        19u32 => .Some(bool_to_rax(op_crypt_decrypt_message(a)))
+        20u32 => .Some(bool_to_rax(op_crypt_encode_object(a)))
+        21u32 => .Some(bool_to_rax(op_crypt_export_pkcs8(a)))
+        22u32 => .Some(op_crypt_find_localized_name(mut state, a))
+        23u32 => .Some(bool_to_rax(op_crypt_format_object(a)))
+        24u32 => .Some(op_crypt_get_message_certificates(a))
+        25u32 => .Some(status_to_rax(op_crypt_get_message_signer_count(a)))
+        26u32 => .Some(bool_to_rax(op_crypt_hash_certificate(a)))
+        27u32 => .Some(bool_to_rax(op_crypt_hash_certificate2(a)))
+        28u32 => .Some(bool_to_rax(op_crypt_hash_public_key_info(a)))
+        29u32 => .Some(bool_to_rax(op_crypt_hash_to_be_signed(a)))
+        30u32 => .Some(bool_to_rax(op_crypt_import_pkcs8(mut state, a)))
+        31u32 => .Some(op_crypt_mem_alloc(mut state, a))
+        32u32 => {
+            op_crypt_mem_free(mut state, a)
+            .Some(0u64)
+        }
+        33u32 => .Some(op_crypt_mem_realloc(mut state, a))
+        34u32 => .Some(bool_to_rax(op_crypt_msg_countersign_encoded(a)))
+        35u32 => .Some(bool_to_rax(op_crypt_protect_memory(a)))
+        36u32 => .Some(bool_to_rax(op_crypt_sign_and_encrypt_message(mut state, a)))
+        37u32 => .Some(bool_to_rax(op_crypt_sign_message_with_key(a)))
+        38u32 => .Some(bool_to_rax(op_crypt_unprotect_memory(a)))
+        39u32 => .Some(op_i_crypt_alloc_tls().to_u64())
+        40u32 => .Some(op_i_crypt_detach_tls(a))
+        41u32 => .Some(bool_to_rax(op_i_crypt_free_tls(a)))
+        42u32 => .Some(op_i_crypt_get_default_crypt_prov(a))
+        43u32 => .Some(op_i_crypt_get_tls(a))
+        44u32 => .Some(bool_to_rax(op_i_crypt_read_trusted_publisher_dword(a)))
+        45u32 => .Some(bool_to_rax(op_i_crypt_set_tls(a)))
+        46u32 => .Some(bool_to_rax(op_pfx_is_pfx_blob(a)))
+        _ => .None
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32CoreHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Crypt32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32CoreHost`.
+pub fn dispatch_va_with_host(
+    mut state: Crypt32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using fail-closed
+/// `Crypt32CoreHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: Crypt32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Crypt32CoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using fail-closed `Crypt32CoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Crypt32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with `Crypt32CoreHost`.
+pub fn dispatch_token_with_host(
+    mut state: Crypt32CoreState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with fail-closed `Crypt32CoreHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Crypt32CoreState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

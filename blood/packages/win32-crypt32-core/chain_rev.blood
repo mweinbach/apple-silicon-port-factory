@@ -1,0 +1,891 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32.rs, chain.rs, chain/find.rs,
+// revocation.rs, and store/lists.rs (`certificate_entry`).
+// Based on Wine 12.0-rc2 dlls/crypt32/{cert.c,crl.c} (LGPL-2.1-or-later).
+// Copyright 2004-2006 Juan Lang and the Wine project authors.
+
+/// `CertDuplicateCertificateChain`, `CertVerifyTimeValidity`,
+/// `CertVerifyCRLTimeValidity`, `CertVerifyValidityNesting`,
+/// `CertVerifySubjectCertificateContext`, `CertFindChainInStore`,
+/// `CertVerifyCRLRevocation`, and `CertVerifyRevocation`.
+namespace win32_crypt32_core
+
+priv const CERT_STORE_SIGNATURE_FLAG: u32 = 0x0000_0001u32
+priv const CERT_STORE_TIME_VALIDITY_FLAG: u32 = 0x0000_0002u32
+priv const CERT_STORE_REVOCATION_FLAG: u32 = 0x0000_0004u32
+priv const CERT_STORE_NO_CRL_FLAG: u32 = 0x0001_0000u32
+
+priv const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004u32
+priv const CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG: u32 = 0x0000_0001u32
+priv const CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG: u32 = 0x0000_0008u32
+priv const CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG: u32 = 0x0000_4000u32
+priv const CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG: u32 = 0x0000_8000u32
+
+priv const CERT_VERIFY_REV_CHAIN_FLAG: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Chain duplication & time validity
+// ---------------------------------------------------------------------------
+
+/// `CertDuplicateCertificateChain(chain) -> PCCERT_CHAIN_CONTEXT`.
+priv fn op_cert_duplicate_certificate_chain(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let chain = a.rcx
+    if chain == 0u64 { return 0u64 }
+    match Crypt32CoreHost.duplicate_certificate_chain(chain) {
+        .Some(h) => h
+        .None => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            0u64
+        }
+    }
+}
+
+priv fn validity_at(time_va: u64, bounds_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(bounds_va, 16u64) { return -1 }
+    let t = if time_va == 0u64 {
+        Crypt32CoreHost.now_filetime()
+    } else if can_read_guest(time_va, 8u64) {
+        rd_u64(time_va)
+    } else {
+        return -1
+    }
+    let not_before = rd_u64(bounds_va)
+    let not_after = rd_u64(bounds_va + 8u64)
+    if t < not_before {
+        -1
+    } else if t > not_after {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn cert_verify_time_validity(time_va: u64, cert_info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if cert_info_va == 0u64 { return 0 }
+    // `CERT_INFO.NotBefore` at +64, `NotAfter` at +72.
+    let .Some(bounds) = checked_add64(cert_info_va, 64u64) else { return -1 }
+    validity_at(time_va, bounds)
+}
+
+/// `CertVerifyTimeValidity(time, cert_info) -> LONG`.
+priv fn op_cert_verify_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    cert_verify_time_validity(a.rcx, a.rdx)
+}
+
+/// `CertVerifyCRLTimeValidity(time, crl_info) -> LONG`.
+priv fn op_cert_verify_crl_time_validity(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let crl = a.rdx
+    if crl == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1
+    }
+    // `CRL_INFO.ThisUpdate` at +48, `NextUpdate` at +56.
+    let .Some(bounds) = checked_add64(crl, 48u64) else { return -1 }
+    validity_at(a.rcx, bounds)
+}
+
+/// `CertVerifyValidityNesting(subject_info, issuer_info) -> BOOL`.
+priv fn op_cert_verify_validity_nesting(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let subject = a.rcx
+    let issuer = a.rdx
+    if subject == 0u64 || issuer == 0u64 { return WIN32_FALSE }
+    let .Some(nb) = checked_add64(subject, 64u64) else { return WIN32_FALSE }
+    let .Some(na) = checked_add64(subject, 72u64) else { return WIN32_FALSE }
+    let ok = cert_verify_time_validity(nb, issuer) == 0
+        && cert_verify_time_validity(na, issuer) == 0
+    bool_to_win32(ok)
+}
+
+/// `CertVerifySubjectCertificateContext(subject, issuer, pdw_flags) -> BOOL`.
+priv fn op_cert_verify_subject_certificate_context(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let subject = a.rcx
+    let issuer = a.rdx
+    let flags_ptr = a.r8
+    if subject == 0u64 || flags_ptr == 0u64 || !can_read_guest(subject, 40u64) || !can_read_guest(flags_ptr, 4u64) || !can_write_guest(flags_ptr, 4u64) {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    let req = rd_u32(flags_ptr)
+    let subj_pb = rd_u64(subject + 8u64)
+    let subj_cb = rd_u32(subject + 16u64).to_u64()
+    let subj_info = rd_u64(subject + 24u64)
+    let out_flags = 0u32
+
+    if (req & CERT_STORE_SIGNATURE_FLAG) != 0u32 {
+        let sig_ok = false
+        if issuer != 0u64 && can_read_guest(issuer, 40u64) {
+            let iss_pb = rd_u64(issuer + 8u64)
+            let iss_cb = rd_u32(issuer + 16u64).to_u64()
+            if subj_pb != 0u64 && subj_cb > 0u64 && subj_cb <= MAX_BLOB_LIMIT
+                && iss_pb != 0u64 && iss_cb > 0u64 && iss_cb <= MAX_BLOB_LIMIT
+                && can_read_guest(subj_pb, subj_cb) && can_read_guest(iss_pb, iss_cb)
+            {
+                let s_der = read_guest_bytes(subj_pb, subj_cb)
+                let i_der = read_guest_bytes(iss_pb, iss_cb)
+                if parse_cert_der_parts(s_der.view_of()) is .Some(sp) {
+                    if parse_cert_der_parts(i_der.view_of()) is .Some(ip) {
+                        let vreq = VerifySigRequest {
+                            spki_alg_inner: i_der.slice(ip.spki_alg_start, ip.spki_alg_end)
+                            spki_key_bits: i_der.slice(ip.spki_key_start, ip.spki_key_end)
+                            sig_alg_inner: s_der.slice(sp.sig_alg_start, sp.sig_alg_end)
+                            tbs_raw: s_der.slice(sp.tbs_start, sp.tbs_end)
+                            signature: s_der.slice(sp.sig_bits_start, sp.sig_bits_end)
+                            allow_legacy_rsa: true
+                        }
+                        sig_ok = Crypt32CoreHost.verify_signature(vreq).is_ok()
+                    }
+                }
+            }
+        }
+        if !sig_ok {
+            out_flags = out_flags | CERT_STORE_SIGNATURE_FLAG
+        }
+    }
+
+    if (req & CERT_STORE_TIME_VALIDITY_FLAG) != 0u32 {
+        if subj_info == 0u64 || cert_verify_time_validity(0u64, subj_info) != 0 {
+            out_flags = out_flags | CERT_STORE_TIME_VALIDITY_FLAG
+        }
+    }
+
+    if (req & CERT_STORE_REVOCATION_FLAG) != 0u32 {
+        out_flags = out_flags | CERT_STORE_REVOCATION_FLAG | CERT_STORE_NO_CRL_FLAG
+    }
+
+    wr_u32(flags_ptr, out_flags)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `CertFindChainInStore`
+// ---------------------------------------------------------------------------
+
+priv struct ChainFindFilter {
+    pub flags: u32
+    pub spec: u32
+    pub acquire: u32
+    pub callback: u64
+    pub argument: u64
+    pub usage_oid: Option<Vec<u8>>
+    pub issuers: Vec<Vec<u8>>
+    pub idx_chain_ptr: u64
+    pub idx_elem_ptr: u64
+}
+
+priv fn read_chain_find_filter(
+    input_va: u64,
+    flags: u32,
+) -> Result<ChainFindFilter, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(input_va, 56u64)
+        || (flags & 0xFFFF_3FF0u32) != 0u32
+        || (flags & (CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG | CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG))
+            == (CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG | CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let sz = rd_u32(input_va)
+    let usage_ptr = rd_u64(input_va + 8u64)
+    let spec = rd_u32(input_va + 16u64)
+    let acquire = rd_u32(input_va + 20u64)
+    let count = rd_u32(input_va + 24u64).to_u64()
+    let issuers_ptr = rd_u64(input_va + 32u64)
+    let callback = rd_u64(input_va + 40u64)
+    let argument = rd_u64(input_va + 48u64)
+    let .Some(iss_bytes) = checked_mul64(count, 16u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let acq_hi = acquire & 0x70000u32
+    let acq_hi_multi = acq_hi != 0u32 && (acq_hi & (acq_hi - 1u32)) != 0u32
+    if (sz != 56u32 && sz != 72u32)
+        || count > 4096u64
+        || !can_read_guest(issuers_ptr, iss_bytes)
+        || spec > 2u32
+        || (callback != 0u64 && !is_valid_callback(callback))
+        || ((flags & CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG) != 0u32
+            && ((acquire & 0xFFF8_FFB0u32) != 0u32 || acq_hi_multi))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let usage_oid: Option<Vec<u8>> = if usage_ptr == 0u64 {
+        .None
+    } else {
+        let s = match oid_text_bounded(usage_ptr, 256u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let .Some(enc) = encode_oid_str(s) else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Some(move enc)
+    }
+    let issuers: Vec<Vec<u8>> = []
+    let remaining = MAX_BLOB_LIMIT
+    for i in 0u64..count {
+        let blob_va = issuers_ptr + i * 16u64
+        let cb = rd_u32(blob_va)
+        let pb = rd_u64(blob_va + 8u64)
+        if cb.to_u64() > remaining { return .Err(ERROR_INVALID_PARAMETER) }
+        remaining -= cb.to_u64()
+        let data = match read_input_bounded(pb, cb) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        issuers.push(move data)
+    }
+    let idx_chain_ptr = 0u64
+    let idx_elem_ptr = 0u64
+    if sz == 72u32 && count != 0u64 {
+        if !can_read_guest(input_va + 56u64, 16u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        idx_chain_ptr = rd_u64(input_va + 56u64)
+        idx_elem_ptr = rd_u64(input_va + 64u64)
+        if (idx_chain_ptr != 0u64 && !can_write_guest(idx_chain_ptr, 4u64))
+            || (idx_elem_ptr != 0u64 && !can_write_guest(idx_elem_ptr, 4u64))
+        {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Ok(ChainFindFilter {
+        flags
+        spec
+        acquire
+        callback
+        argument
+        usage_oid: move usage_oid
+        issuers: move issuers
+        idx_chain_ptr
+        idx_elem_ptr
+    })
+}
+
+priv fn read_cert_context_der(ctx_va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(ctx_va, 40u64) { return .Err(E_INVALIDARG_U32) }
+    let pb = rd_u64(ctx_va + 8u64)
+    let cb = rd_u32(ctx_va + 16u64).to_u64()
+    if cb == 0u64 { return .Err(CRYPT_E_ASN1_EOD) }
+    if cb > MAX_BLOB_LIMIT { return .Err(CRYPT_E_ASN1_LARGE) }
+    if !can_read_guest(pb, cb) { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+    .Ok(read_guest_bytes(pb, cb))
+}
+
+priv fn chain_find_consider(
+    filter: ChainFindFilter,
+    leaf: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if filter.usage_oid is .Some(want) {
+        let .Ok(der) = read_cert_context_der(leaf) else { return false }
+        let prop = Crypt32CoreHost.cert_eku_property_oids(leaf)
+        if effective_cert_eku_oids(der.view_of(), move prop) is .Some(oids) {
+            let oid_any: [u8; 4] = [0x55u8, 0x1Du8, 0x25u8, 0x00u8]
+            if !vecs_contain(oids.view_of(), want.view_of()) && !vecs_contain(oids.view_of(), oid_any) {
+                return false
+            }
+        }
+    }
+    if ((filter.flags & CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG) == 0u32 || filter.spec != 0u32)
+        && !Crypt32CoreHost.cert_matches_key_for_chain(leaf, filter.spec, .None)
+    {
+        return false
+    }
+    if filter.callback == 0u64 { return true }
+    let .Some(res) = Crypt32CoreHost.call_guest(filter.callback, leaf, filter.argument, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return false
+    }
+    low_i32(res) != WIN32_FALSE
+}
+
+priv fn chain_find_match_issuer(
+    filter: ChainFindFilter,
+    chain_h: u64,
+) -> Option<u32> needs { Crypt32CoreHost } {
+    if filter.issuers.is_empty() { return .Some(0u32) }
+    let .Some(certs) = Crypt32CoreHost.chain_element_certs_der(chain_h) else { return .None }
+    for i in 0u64..certs.len() {
+        let der = certs[i].view_of()
+        let .Some(parts) = parse_cert_der_parts(der) else { continue }
+        let issuer = encode_der_tlv(0x30u8, der[parts.issuer_start..parts.issuer_end])
+        if vecs_contain(filter.issuers.view_of(), issuer.view_of()) {
+            return .Some(i.to_u32() + 1u32)
+        }
+    }
+    .None
+}
+
+/// `CertFindChainInStore(store, encoding, flags, kind, params, prev) -> PCCERT_CHAIN_CONTEXT`.
+priv fn op_cert_find_chain_in_store(
+    mut state: Crypt32CoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let store_h = a.rcx
+    let encoding = low_u32(a.rdx)
+    let flags = low_u32(a.r8)
+    let kind = low_u32(a.r9)
+    let params = a.arg(4u64) ?? 0u64
+    let previous = a.arg(5u64) ?? 0u64
+
+    // `pPrevChainContext` transfers one reference even on bad arguments.
+    let skip_leaf: Option<u64> = if previous == 0u64 {
+        .None
+    } else {
+        let cursor = state.chain_find_cursors.remove(previous)
+        Crypt32CoreHost.free_certificate_chain(previous)
+        let .Some(c) = cursor else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        if c.store_h != store_h {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        .Some(c.leaf_h)
+    }
+
+    if store_h == 0u64 || (encoding & 0xFFFFu32) != 1u32 || kind != 1u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let filter = match read_chain_find_filter(params, flags) {
+        .Ok(f) => move f
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let leaf = 0u64
+    while true {
+        leaf = Crypt32CoreHost.enum_certs_in_store(store_h, leaf)
+        if leaf == 0u64 {
+            set_last_error(CRYPT_E_NOT_FOUND)
+            return 0u64
+        }
+        if skip_leaf is .Some(id) {
+            if id == leaf { skip_leaf = .None }
+            continue
+        }
+        if !chain_find_consider(filter, leaf) { continue }
+        let engine: u64 = if (filter.flags & CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG) != 0u32 { 1u64 } else { 0u64 }
+        let extra: u64 = if (filter.flags & CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG) != 0u32 { 0u64 } else { store_h }
+        let .Ok(chain_h) = Crypt32CoreHost.get_certificate_chain(GetChainCall {
+            engine
+            leaf_cert: leaf
+            extra_store: extra
+            flags: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+        }) else {
+            continue
+        }
+        if chain_h == 0u64 { continue }
+        if chain_find_match_issuer(filter, chain_h) is .Some(element) {
+            let key_ok = (filter.flags & CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG) == 0u32
+                || Crypt32CoreHost.cert_matches_key_for_chain(leaf, filter.spec, .Some(filter.acquire))
+            if key_ok {
+                state.chain_find_cursors.insert(chain_h, ChainFindCursor { store_h, leaf_h: leaf })
+                if filter.idx_chain_ptr != 0u64 { wr_u32(filter.idx_chain_ptr, 0u32) }
+                if filter.idx_elem_ptr != 0u64 { wr_u32(filter.idx_elem_ptr, element) }
+                Crypt32CoreHost.free_cert_context(leaf)
+                return chain_h
+            }
+        }
+        Crypt32CoreHost.free_certificate_chain(chain_h)
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// `CertVerifyCRLRevocation` & `CertVerifyRevocation`
+// ---------------------------------------------------------------------------
+
+priv fn crl_info_find_serial(
+    cert_info_va: u64,
+    crl_info_va: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    if !can_read_guest(cert_info_va, 208u64) || !can_read_guest(crl_info_va, 96u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let count = rd_u32(crl_info_va + 64u64).to_u64()
+    let entries = rd_u64(crl_info_va + 72u64)
+    if count > 1_000_000u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(bytes) = checked_mul64(count, 40u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if !can_read_guest(entries, bytes) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(serial) = read_blob_bytes(cert_info_va + 8u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..count {
+        let entry = entries + i * 40u64
+        let .Some(number) = read_blob_bytes(entry) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if compare_integer_blobs(serial.view_of(), number.view_of()) {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+/// `CertVerifyCRLRevocation(encoding, cert_info, count, crl_infos) -> BOOL`.
+priv fn op_cert_verify_crl_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let cert_info = a.rdx
+    let count = low_u32(a.r8).to_u64()
+    let crls = a.r9
+    let .Some(bytes) = checked_mul64(count, 8u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if count > 65536u64 || !can_read_guest(crls, bytes) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..count {
+        let crl_va = rd_u64(crls + i * 8u64)
+        match crl_info_find_serial(cert_info, crl_va) {
+            .Ok(found) => {
+                if found { return WIN32_FALSE }
+            }
+            .Err(e) => return crypt_error(e)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn rev_strict_time(buf: [u8], item: DerItem) -> Option<u64> {
+    let val = buf[item.val_start..item.val_end]
+    let ok_shape = (item.tag_byte == 0x17u8 && val.len() == 13u64)
+        || (item.tag_byte == 0x18u8 && val.len() == 15u64)
+    if !ok_shape || val[val.len() - 1u64] != 90u8 { return .None }
+    if !is_all_ascii_digits(val[0u64..(val.len() - 1u64)]) { return .None }
+    let value = parse_asn1_time_filetime(item.tag_byte, val)
+    let .Some(rt) = encode_der_filetime(value) else { return .None }
+    if bytes_eq(rt.view_of(), buf[item.raw_start..item.raw_end]) {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+priv fn rev_positive_serial(buf: [u8], item: DerItem) -> Option<(u64, u64)> {
+    let len = item.val_end - item.val_start
+    if item.tag_byte != 0x02u8 || len == 0u64 || len > 21u64 { return .None }
+    let b0 = buf[item.val_start]
+    if (b0 & 0x80u8) != 0u8 { return .None }
+    if b0 == 0u8 && (len == 1u64 || (buf[item.val_start + 1u64] & 0x80u8) == 0u8) {
+        return .None
+    }
+    .Some((item.val_start, item.val_end))
+}
+
+priv fn rev_check_entry_exts(buf: [u8], seq: DerItem) -> Option<u32> {
+    if seq.tag_byte != 0x30u8 || seq.val_start >= seq.val_end { return .None }
+    let .Some(exts) = strict_der_children(buf, seq.val_start, seq.val_end, 128u64) else { return .None }
+    let seen: Vec<Vec<u8>> = []
+    let oid_indirect: [u8; 3] = [0x55u8, 0x1Du8, 29u8]
+    let oid_reason: [u8; 3] = [0x55u8, 0x1Du8, 21u8]
+    let reason = 0u32
+    for i in 0u64..exts.len() {
+        let ext = exts[i]
+        if ext.tag_byte != 0x30u8 { return .None }
+        let .Some(fields) = strict_der_children(buf, ext.val_start, ext.val_end, 3u64) else { return .None }
+        // No critical extension is accepted on this local full-CRL path.
+        if fields.len() != 2u64 { return .None }
+        let oid = fields[0]
+        let val = fields[1]
+        if !valid_der_oid(buf, oid) || val.tag_byte != 0x04u8 { return .None }
+        let ov = buf[oid.val_start..oid.val_end]
+        if vecs_contain(seen.view_of(), ov) { return .None }
+        let ov_copy = Vec.with_capacity<u8>(ov.len())
+        push_all(mut ov_copy, ov)
+        seen.push(move ov_copy)
+        if bytes_eq(ov, oid_indirect) { return .None }
+        if bytes_eq(ov, oid_reason) {
+            let vv = buf[val.val_start..val.val_end]
+            if vv.len() != 3u64 || vv[0] != 0x0Au8 || vv[1] != 1u8 { return .None }
+            let code = vv[2]
+            if !(code <= 6u8 || code == 9u8 || code == 10u8) { return .None }
+            reason = code.to_u32()
+        }
+    }
+    .Some(reason)
+}
+
+priv fn rev_check_crl_exts(
+    buf: [u8],
+    wrapper: DerItem,
+    issuer_der: [u8],
+    issuer: CertDerParts,
+) -> bool {
+    if wrapper.tag_byte != 0xA0u8 { return false }
+    let .Some((seq, rem)) = parse_der_at(buf, wrapper.val_start, wrapper.val_end) else { return false }
+    if rem != wrapper.val_end || seq.tag_byte != 0x30u8 || seq.val_start >= seq.val_end { return false }
+    let .Some(exts) = strict_der_children(buf, seq.val_start, seq.val_end, 128u64) else { return false }
+    let seen: Vec<Vec<u8>> = []
+    let oid_delta: [u8; 3] = [0x55u8, 0x1Du8, 27u8]
+    let oid_idp: [u8; 3] = [0x55u8, 0x1Du8, 28u8]
+    let oid_freshest: [u8; 3] = [0x55u8, 0x1Du8, 46u8]
+    let oid_akid: [u8; 3] = [0x55u8, 0x1Du8, 35u8]
+    let oid_ski: [u8; 3] = [0x55u8, 0x1Du8, 14u8]
+    for i in 0u64..exts.len() {
+        let ext = exts[i]
+        if ext.tag_byte != 0x30u8 { return false }
+        let .Some(fields) = strict_der_children(buf, ext.val_start, ext.val_end, 3u64) else { return false }
+        if fields.len() != 2u64 { return false }
+        let oid = fields[0]
+        let val = fields[1]
+        if !valid_der_oid(buf, oid) || val.tag_byte != 0x04u8 { return false }
+        let ov = buf[oid.val_start..oid.val_end]
+        if vecs_contain(seen.view_of(), ov) { return false }
+        let ov_copy = Vec.with_capacity<u8>(ov.len())
+        push_all(mut ov_copy, ov)
+        seen.push(move ov_copy)
+        if bytes_eq(ov, oid_delta) || bytes_eq(ov, oid_idp) || bytes_eq(ov, oid_freshest) {
+            return false
+        }
+        if bytes_eq(ov, oid_akid) {
+            let .Some((id_it, irem)) = parse_der_at(buf, val.val_start, val.val_end) else { return false }
+            if irem != val.val_end || id_it.tag_byte != 0x30u8 { return false }
+            let .Some(items) = strict_der_children(buf, id_it.val_start, id_it.val_end, 1u64) else { return false }
+            if items.len() != 1u64 || items[0].tag_byte != 0x80u8 || items[0].val_start >= items[0].val_end {
+                return false
+            }
+            let key_bytes = buf[items[0].val_start..items[0].val_end]
+            let found_ski = for ei in 0u64..issuer.extensions.len() {
+                let ie = issuer.extensions[ei]
+                if bytes_eq(issuer_der[ie.oid_start..ie.oid_end], oid_ski) {
+                    let .Some((ski_it, srem)) = parse_der_at(issuer_der, ie.val_start, ie.val_end) else { return false }
+                    if srem != ie.val_end || ski_it.tag_byte != 0x04u8 { return false }
+                    if !bytes_eq(issuer_der[ski_it.val_start..ski_it.val_end], key_bytes) { return false }
+                    break true
+                }
+            } else { false }
+            if !found_ski { return false }
+        }
+    }
+    true
+}
+
+priv fn issuer_authorized_for_crl(issuer_der: [u8], issuer: CertDerParts) -> bool {
+    let oid_ku: [u8; 3] = [0x55u8, 0x1Du8, 15u8]
+    for i in 0u64..issuer.extensions.len() {
+        let e = issuer.extensions[i]
+        if bytes_eq(issuer_der[e.oid_start..e.oid_end], oid_ku) {
+            let .Some((bits, rem)) = parse_der_at(issuer_der, e.val_start, e.val_end) else { return false }
+            let vlen = bits.val_end - bits.val_start
+            if rem != e.val_end || bits.tag_byte != 0x03u8 || vlen < 2u64 { return false }
+            if issuer_der[bits.val_start] > 7u8 || (issuer_der[bits.val_start + 1u64] & 0x02u8) == 0u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parse a strict signed DER wrapper `(tbs_raw, alg_inner, sig_bits)`.
+priv fn parse_signed_wrapper(der: [u8]) -> Result<(DerItem, DerItem, DerItem), u32> {
+    let .Some((outer, rem)) = parse_der_item(der) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if rem != der.len() || !minimal_der_length(outer) { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if outer.tag_byte != 0x30u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let .Some(fields) = strict_der_children(der, outer.val_start, outer.val_end, 3u64) else {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    if fields.len() != 3u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if fields[1].tag_byte != 0x30u8 || fields[2].tag_byte != 0x03u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let slen = fields[2].val_end - fields[2].val_start
+    if slen < 2u64 || der[fields[2].val_start] != 0u8 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(af) = strict_der_children(der, fields[1].val_start, fields[1].val_end, 2u64) else {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    if af.is_empty() || !valid_der_oid(der, af[0]) { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    .Ok((fields[0], fields[1], fields[2]))
+}
+
+priv fn verify_signed_against_spki(
+    der: [u8],
+    tbs: DerItem,
+    sig_alg: DerItem,
+    sig: DerItem,
+    issuer_der: [u8],
+    issuer: CertDerParts,
+) -> bool needs { Crypt32CoreHost } {
+    let vreq = VerifySigRequest {
+        spki_alg_inner: Vec.with_capacity<u8>(issuer.spki_alg_end - issuer.spki_alg_start)
+        spki_key_bits: Vec.with_capacity<u8>(issuer.spki_key_end - issuer.spki_key_start)
+        sig_alg_inner: Vec.with_capacity<u8>(sig_alg.val_end - sig_alg.val_start)
+        tbs_raw: Vec.with_capacity<u8>(tbs.raw_end - tbs.raw_start)
+        signature: Vec.with_capacity<u8>((sig.val_end - sig.val_start) - 1u64)
+        allow_legacy_rsa: false
+    }
+    push_all(mut vreq.spki_alg_inner, issuer_der[issuer.spki_alg_start..issuer.spki_alg_end])
+    push_all(mut vreq.spki_key_bits, issuer_der[issuer.spki_key_start..issuer.spki_key_end])
+    push_all(mut vreq.sig_alg_inner, der[sig_alg.val_start..sig_alg.val_end])
+    push_all(mut vreq.tbs_raw, der[tbs.raw_start..tbs.raw_end])
+    push_all(mut vreq.signature, der[(sig.val_start + 1u64)..sig.val_end])
+    Crypt32CoreHost.verify_signature(vreq).is_ok()
+}
+
+/// Outcome of checking one full CRL against `(issuer, serial, when)`.
+@derive(Copy, Eq, Show)
+priv enum CrlCheckOutcome {
+    Unusable
+    Good
+    Revoked(u32)
+}
+
+priv fn rev_check_crl(
+    der: [u8],
+    issuer_der: [u8],
+    issuer: CertDerParts,
+    serial: [u8],
+    when: u64,
+) -> CrlCheckOutcome needs { Crypt32CoreHost } {
+    let .Ok((tbs, sig_alg, sig)) = parse_signed_wrapper(der) else { return .Unusable }
+    if !verify_signed_against_spki(der, tbs, sig_alg, sig, issuer_der, issuer) {
+        return .Unusable
+    }
+    if tbs.tag_byte != 0x30u8 { return .Unusable }
+    let .Some(fields) = strict_der_children(der, tbs.val_start, tbs.val_end, 7u64) else {
+        return .Unusable
+    }
+    let idx = 0u64
+    if idx >= fields.len() { return .Unusable }
+    let versioned = fields[idx].tag_byte == 0x02u8
+    if versioned {
+        let vf = fields[idx]
+        if (vf.val_end - vf.val_start) != 1u64 || der[vf.val_start] != 1u8 {
+            return .Unusable
+        }
+        idx += 1u64
+    }
+    if idx + 4u64 > fields.len() { return .Unusable }
+    let alg = fields[idx]
+    let name = fields[idx + 1u64]
+    if alg.tag_byte != 0x30u8
+        || !bytes_eq(der[alg.val_start..alg.val_end], der[sig_alg.val_start..sig_alg.val_end])
+        || name.tag_byte != 0x30u8
+        || !bytes_eq(der[name.val_start..name.val_end], issuer_der[issuer.subject_start..issuer.subject_end])
+    {
+        return .Unusable
+    }
+    let .Some(updated) = rev_strict_time(der, fields[idx + 2u64]) else { return .Unusable }
+    let .Some(expires) = rev_strict_time(der, fields[idx + 3u64]) else { return .Unusable }
+    if when < updated || when >= expires || expires <= updated { return .Unusable }
+    idx += 4u64
+    let matched: Option<u32> = .None
+    if idx < fields.len() && fields[idx].tag_byte == 0x30u8 {
+        let ent_seq = fields[idx]
+        let .Some(entries) = strict_der_children(der, ent_seq.val_start, ent_seq.val_end, 65536u64) else {
+            return .Unusable
+        }
+        for i in 0u64..entries.len() {
+            let entry = entries[i]
+            if entry.tag_byte != 0x30u8 { return .Unusable }
+            let .Some(ef) = strict_der_children(der, entry.val_start, entry.val_end, 3u64) else {
+                return .Unusable
+            }
+            if ef.len() < 2u64 { return .Unusable }
+            let .Some((ns, ne)) = rev_positive_serial(der, ef[0]) else { return .Unusable }
+            let .Some(date) = rev_strict_time(der, ef[1]) else { return .Unusable }
+            let reason = 0u32
+            if ef.len() == 3u64 {
+                if !versioned { return .Unusable }
+                let .Some(r) = rev_check_entry_exts(der, ef[2]) else { return .Unusable }
+                reason = r
+            }
+            if bytes_eq(der[ns..ne], serial) && date <= when {
+                matched = .Some(reason)
+            }
+        }
+        idx += 1u64
+    }
+    if idx < fields.len() {
+        if !versioned || !rev_check_crl_exts(der, fields[idx], issuer_der, issuer) {
+            return .Unusable
+        }
+        idx += 1u64
+    }
+    if idx != fields.len() { return .Unusable }
+    match matched {
+        .Some(r) => .Revoked(r)
+        .None => .Good
+    }
+}
+
+priv struct RevParams {
+    pub issuer: u64
+    pub additional: Vec<Vec<u8>>
+    pub crls: Vec<Vec<u8>>
+    pub when: u64
+}
+
+priv fn read_rev_params(ptr: u64) -> Result<RevParams, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let out = RevParams {
+        issuer: 0u64
+        additional: []
+        crls: []
+        when: Crypt32CoreHost.now_filetime()
+    }
+    if ptr == 0u64 { return .Ok(move out) }
+    if !can_read_guest(ptr, 48u64) { return .Err(E_INVALIDARG_U32) }
+    let sz = rd_u32(ptr).to_u64()
+    if sz < 48u64 || sz > 96u64 || !can_read_guest(ptr, sz) {
+        return .Err(E_INVALIDARG_U32)
+    }
+    out.issuer = rd_u64(ptr + 8u64)
+    let count = rd_u32(ptr + 16u64).to_u64()
+    let stores = rd_u64(ptr + 24u64)
+    let crl_store = rd_u64(ptr + 32u64)
+    let time_ptr = rd_u64(ptr + 40u64)
+    if time_ptr != 0u64 {
+        if !can_read_guest(time_ptr, 8u64) { return .Err(E_INVALIDARG_U32) }
+        out.when = rd_u64(time_ptr)
+    }
+    if (sz >= 56u64 && rd_u32(ptr + 52u64) != 0u32) || (sz >= 80u64 && rd_u64(ptr + 72u64) != 0u64) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(sbytes) = checked_mul64(count, 8u64) else { return .Err(E_INVALIDARG_U32) }
+    if count > 64u64 || !can_read_guest(stores, sbytes) { return .Err(E_INVALIDARG_U32) }
+    if crl_store != 0u64 {
+        let crls = match Crypt32CoreHost.store_crl_bytes(crl_store) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        out.crls = move crls
+        let total = 0u64
+        for i in 0u64..count {
+            let sh = rd_u64(stores + i * 8u64)
+            let ders = Crypt32CoreHost.store_certs_der(sh)
+            for j in 0u64..ders.len() {
+                let dlen = ders[j].len()
+                total = checked_add64(total, dlen) ?? std.u64.MAX
+                if total > 32u64 * 1024u64 * 1024u64 || out.additional.len() >= 4096u64 {
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                out.additional.push(ders[j].clone())
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn rev_verify_one(
+    params: RevParams,
+    target: u64,
+    chain_parent: u64,
+) -> Result<(), (u32, u32)> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let der = match read_cert_context_der(target) {
+        .Ok(v) => move v
+        .Err(e) => return .Err((e, 0u32))
+    }
+    let .Some(subject) = parse_cert_der_parts(der.view_of()) else { return .Err((E_INVALIDARG_U32, 0u32)) }
+    let .Some((tbs, trem)) = parse_der_at(der.view_of(), subject.tbs_start, subject.tbs_end) else {
+        return .Err((E_INVALIDARG_U32, 0u32))
+    }
+    if trem != subject.tbs_end { return .Err((E_INVALIDARG_U32, 0u32)) }
+    let .Some(fields) = strict_der_children(der.view_of(), tbs.val_start, tbs.val_end, 16u64) else {
+        return .Err((E_INVALIDARG_U32, 0u32))
+    }
+    let off: u64 = if !fields.is_empty() && fields[0].tag_byte == 0xA0u8 { 1u64 } else { 0u64 }
+    if off >= fields.len() { return .Err((E_INVALIDARG_U32, 0u32)) }
+    let .Some((ss, se)) = rev_positive_serial(der.view_of(), fields[off]) else {
+        return .Err((E_INVALIDARG_U32, 0u32))
+    }
+    let serial = der.view_of()[ss..se]
+    if params.crls.is_empty() {
+        let oid_cdp: [u8; 3] = [0x55u8, 0x1Du8, 31u8]
+        let has_cdp = for i in 0u64..subject.extensions.len() {
+            let e = subject.extensions[i]
+            if bytes_eq(der.view_of()[e.oid_start..e.oid_end], oid_cdp) {
+                break true
+            }
+        } else { false }
+        return .Err((if has_cdp { CRYPT_E_REVOCATION_OFFLINE } else { CRYPT_E_NO_REVOCATION_CHECK }, 0u32))
+    }
+    let parent = if chain_parent != 0u64 { chain_parent } else { params.issuer }
+    let explicit: Option<Vec<u8>> = if parent == 0u64 {
+        .None
+    } else {
+        match read_cert_context_der(parent) {
+            .Ok(v) => .Some(move v)
+            .Err(e) => return .Err((e, 0u32))
+        }
+    }
+    let (stbs, salg, ssig) = match parse_signed_wrapper(der.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err((e, 0u32))
+    }
+    let verified = false
+    let total_cands = (if explicit.is_some() { 1u64 } else { 0u64 }) + params.additional.len()
+    for ci in 0u64..total_cands {
+        let iss_der = if explicit is .Some(exp) {
+            if ci == 0u64 { exp.view_of() } else { params.additional[ci - 1u64].view_of() }
+        } else {
+            params.additional[ci].view_of()
+        }
+        let .Some(issuer) = parse_cert_der_parts(iss_der) else { continue }
+        if !bytes_eq(der.view_of()[subject.issuer_start..subject.issuer_end], iss_der[issuer.subject_start..issuer.subject_end])
+            || !issuer_authorized_for_crl(iss_der, issuer)
+            || !verify_signed_against_spki(der.view_of(), stbs, salg, ssig, iss_der, issuer)
+        {
+            continue
+        }
+        for ri in 0u64..params.crls.len() {
+            match rev_check_crl(params.crls[ri].view_of(), iss_der, issuer, serial, params.when) {
+                .Revoked(reason) => return .Err((CRYPT_E_REVOKED, reason))
+                .Good => { verified = true }
+                .Unusable => {}
+            }
+        }
+    }
+    if verified { .Ok(()) } else { .Err((CRYPT_E_REVOCATION_OFFLINE, 0u32)) }
+}
+
+priv fn rev_report(
+    status_va: u64,
+    sz: u32,
+    index: u32,
+    err_code: u32,
+    reason: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wr_u32(status_va + 4u64, index)
+    wr_u32(status_va + 8u64, err_code)
+    wr_u32(status_va + 12u64, reason)
+    if sz == 24u32 {
+        wr_u32(status_va + 16u64, 0u32)
+        wr_u32(status_va + 20u64, 0u32)
+    }
+    if err_code == 0u32 { WIN32_TRUE } else { crypt_error(err_code) }
+}
+
+/// `CertVerifyRevocation(encoding, kind, count, contexts, flags, params, status) -> BOOL`.
+priv fn op_cert_verify_revocation(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    let encoding = low_u32(a.rcx)
+    let kind = low_u32(a.rdx)
+    let count = low_u32(a.r8).to_u64()
+    let contexts = a.r9
+    let flags = low_u32(a.arg(4u64) ?? 0u64)
+    let parameters = a.arg(5u64) ?? 0u64
+    let status = a.arg(6u64) ?? 0u64
+
+    if !can_read_guest(status, 4u64) { return crypt_error(E_INVALIDARG_U32) }
+    let sz = rd_u32(status)
+    if (sz != 16u32 && sz != 24u32) || !can_write_guest(status, sz.to_u64()) {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    if count == 0u64 { return WIN32_TRUE }
+    if (encoding & X509_ASN_ENCODING) == 0u32 || kind != 1u32 {
+        return crypt_error(CRYPT_E_NO_REVOCATION_DLL)
+    }
+    let .Some(cbytes) = checked_mul64(count, 8u64) else { return crypt_error(E_INVALIDARG_U32) }
+    if count > 1024u64 || !can_read_guest(contexts, cbytes) {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    if (flags & 0xFFFF_FFF8u32) != 0u32 {
+        return rev_report(status, sz, 0u32, CRYPT_E_NO_REVOCATION_CHECK, 0u32)
+    }
+    let params = match read_rev_params(parameters) {
+        .Ok(p) => move p
+        .Err(e) => return rev_report(status, sz, 0u32, e, 0u32)
+    }
+    for i in 0u64..count {
+        let subject = rd_u64(contexts + i * 8u64)
+        let issuer = if (flags & CERT_VERIFY_REV_CHAIN_FLAG) != 0u32 && i + 1u64 < count {
+            rd_u64(contexts + (i + 1u64) * 8u64)
+        } else {
+            0u64
+        }
+        if rev_verify_one(params, subject, issuer) is .Err((err_code, reason)) {
+            return rev_report(status, sz, i.to_u32(), err_code, reason)
+        }
+    }
+    rev_report(status, sz, 0u32, 0u32, 0u32)
+}
