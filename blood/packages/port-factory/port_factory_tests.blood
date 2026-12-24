@@ -175,10 +175,10 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
 }
 
 test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
-        let cmds: [str; 8] = [
-            "steam-port", "steam-download", "steam-setup", "pc-map",
-            "optimize-assets", "accounts", "launcher", "bench",
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        let cmds: [str; 7] = [
+            "aot", "aot-crate", "cubin-audit", "launcher",
+            "launcher-app", "scaffold-op", "scaffold-dll",
         ]
         for c in cmds {
             let out = run_args([c.clone(), "--json"])
@@ -192,29 +192,29 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
             assert env.error is .Some(msg) && msg.contains("not implemented")
         }
         // Unimplemented command with --help and flags must still exit non-zero.
-        let out_help = run_args(["steam-port", "--dry-run", "--help"])
+        let out_help = run_args(["launcher", "--help"])
         assert out_help.exit_code == factory_json.exit_codes.USAGE_ERROR
         assert out_help.stderr.contains("not implemented")
 
         // Specific backend reasons are surfaced.
-        let out_pcmap = run_args(["pc-map"])
-        assert out_pcmap.exit_code == factory_json.exit_codes.USAGE_ERROR && out_pcmap.stderr.contains("pcmap")
+        let out_cubin = run_args(["cubin-audit"])
+        assert out_cubin.exit_code == factory_json.exit_codes.USAGE_ERROR && out_cubin.stderr.contains("PTX")
         let out_launcher = run_args(["launcher"])
         assert out_launcher.exit_code == factory_json.exit_codes.USAGE_ERROR && out_launcher.stderr.contains("HTTP")
-        let out_opt = run_args(["optimize-assets"])
-        assert out_opt.exit_code == factory_json.exit_codes.USAGE_ERROR && out_opt.stderr.contains("HEVC")
+        let out_aot = run_args(["aot"])
+        assert out_aot.exit_code == factory_json.exit_codes.USAGE_ERROR && out_aot.stderr.contains("Rust")
 
-        // Partially wired commands honestly reject unimplemented modes.
+        // Partially wired commands honestly reject unimplemented modes or missing prereqs/args.
         assert run_args(["ios-bundle", "/app", "--out", "/out.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["boot-triage", "--pe", "/app.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["store", "list-owned"]).exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert run_args(["store", "accounts"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["store", "accounts"]).exit_code == 0
         assert run_args(["store", "login", "--store", "steam"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["isa-coverage", "--sync"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["scan", "--record", "/a.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert run_args(["bundle-verify", "--full", "/a.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["bundle-verify", "--full", "/a.app"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
         assert run_args(["estimate-storage", "/d", "--device", "id1"]).exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert run_args(["estimate-storage", "/d", "--out", "/o.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert (try parse_args(["estimate-storage", "/d", "--out", "/o.app"])).is_ok()
         assert run_args(["steam-scan", "--html", "/out.html"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["shader-formats", "--sync", "--check"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["shader-formats", "--tsv", "/x.tsv"]).exit_code == factory_json.exit_codes.USAGE_ERROR
@@ -223,7 +223,7 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
 }
 
 test "cli repo discovery fails honestly when no repo exists in MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let out = run_args(["stats", "--json"])
         assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
         let env = factory_json.parse_error_envelope(out.stdout)?
@@ -243,7 +243,7 @@ test "cli repo discovery fails honestly when no repo exists in MemFs" {
 // ---------------------------------------------------------------------------
 
 test "doctor fix repairs clean drift and refuses when blocking error exists" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
 
@@ -281,7 +281,7 @@ test "doctor fix repairs clean drift and refuses when blocking error exists" {
 }
 
 test "win32 audit and audit game on synthetic PE report resolved vs unresolved honestly" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
@@ -332,7 +332,7 @@ test "win32 audit and audit game on synthetic PE report resolved vs unresolved h
 }
 
 test "report diff compares two synthetic boot reports in text and json" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let old_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":100,\"frames_presented\":1,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[\"foo.dll!Bar\"]}"
         let new_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":80,\"frames_presented\":5,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[]}"
         write_txt("/reports/old.json", old_json)?
@@ -353,7 +353,7 @@ test "report diff compares two synthetic boot reports in text and json" {
 }
 
 test "knobs outputs valid json envelope and filters case insensitively" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let r_all = run_args(["knobs", "--json"])
         assert r_all.exit_code == 0
         let env = factory_json.parse_envelope(r_all.stdout)?
@@ -374,7 +374,7 @@ test "knobs outputs valid json envelope and filters case insensitively" {
 // ---------------------------------------------------------------------------
 
 test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let out = run_args(["doctor", "--json", "--repo", ".."])
         std.r#test.assert_msg(out.exit_code == 0, "live doctor failed: ${out.stdout}\n${out.stderr}")
         let env = factory_json.parse_envelope(out.stdout)?
@@ -386,7 +386,7 @@ test "live repo doctor passes with 10 ok 1 skipped and 0 failed" {
 }
 
 test "live repo compatibility stats status and check commands succeed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         // compatibility --json (catalog summary) round-trips via parse_compatibility_envelope.
         let c_out = run_args(["compatibility", "--json", "--repo", ".."])
         assert c_out.exit_code == 0
@@ -448,7 +448,7 @@ test "live repo compatibility stats status and check commands succeed" {
 }
 
 test "sync check commands detect drift and reject new stubs without writing" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let ws = "/ws"
         seed_minimal_repo(ws)?
         assert run_args(["doctor", "--fix", "--repo", ws.clone()]).exit_code == 0
@@ -549,7 +549,7 @@ priv fn make_minimal_arm64_exec(platform_id: u32) -> Vec<u8> {
 }
 
 test "x86-audit wired commands scan readiness runtime app isa and aot coverage" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let ws = "/repo"
         write_txt("$ws/Cargo.toml", "[workspace]\n")?
         let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\nd3d12.dll\tD3D12CreateDevice\t-\tGRAPHICS\treal\twin32_rt::d3d12::D3D12CreateDevice\tcrates/win32-rt/src/d3d12/mod.rs\n"
@@ -619,7 +619,7 @@ test "x86-audit wired commands scan readiness runtime app isa and aot coverage" 
 }
 
 test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bundles" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         // aot-static-obj emits a valid ARM64 Mach-O .aot.o and rejects non-.aot input
         let aot_bytes = make_test_aot("sample.exe", 0x1_4000_0000u64)?
         write_bin("/work/sample.aot", move aot_bytes)?
@@ -672,7 +672,7 @@ test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bun
         std.sys.Fs.make_dir_all("/apps/Sample.app/Contents/Frameworks")?
         std.sys.Fs.make_dir_all("/apps/Sample.app/Contents/Resources")?
 
-        let bv = run_args(["bundle-verify", "/apps/Sample.app", "--json"])
+        let bv = run_args(["bundle-verify", "/apps/Sample.app", "--no-codesign", "--json"])
         std.r#test.assert_msg(bv.exit_code == 0, "bundle-verify failed: ${bv.stdout}")
         let bv_env = factory_json.parse_bundle_verify_envelope(bv.stdout)?
         assert bv_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0 && d.bundles[0].warn_count >= 1
@@ -708,7 +708,7 @@ test "factory-bundle wired commands aot-static-obj macho-inspect plan verify bun
 }
 
 test "factory-store wired commands steam-scan store list-installed status info vdf-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"name\"\t\t\"Sample\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"Sample\"\n\t\"SizeOnDisk\"\t\t\"1024\"\n\t\"buildid\"\t\t\"7\"\n}\n"
         write_txt("/steam/steamapps/appmanifest_42.acf", acf)?
@@ -769,7 +769,7 @@ test "factory-store wired commands steam-scan store list-installed status info v
 }
 
 test "factory-report wired commands frame-report boot-triage gpu-audit estimate-storage" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         write_txt("/logs/base.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=11.0\n")?
         write_txt("/logs/cand.log", "frame=1 dt_ms=10.0\nframe=2 dt_ms=25.0\n")?
         let fr = run_args(["frame-report", "/logs/cand.log", "--baseline", "/logs/base.log", "--json"])
@@ -811,7 +811,7 @@ test "factory-report wired commands frame-report boot-triage gpu-audit estimate-
 }
 
 test "shader-cache wired commands shader-formats and shader-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         // shader-formats list needs no repo
         let sf = run_args(["shader-formats", "--json"])
         assert sf.exit_code == 0
@@ -949,7 +949,7 @@ priv fn sample_mobileprovision_bytes() -> Vec<u8> {
 }
 
 test "command registry status and help stay aligned with ported and unimplemented tables" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let seen: Set<str> = Set.new()
         for c in PORTED_COMMANDS {
             assert seen.insert(c.clone())
@@ -976,13 +976,13 @@ test "command registry status and help stay aligned with ported and unimplemente
         assert env.data.get("cli") is .Some(cli)
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 65
-        assert UNIMPLEMENTED_COMMANDS.len() == 25
+        assert PORTED_COMMANDS.len() == 83
+        assert UNIMPLEMENTED_COMMANDS.len() == 7
     }
 }
 
 test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-diff game-profiles" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("USER", "tester")
 
@@ -1084,7 +1084,7 @@ test "catalog and vfs wired commands vfs-resolve list explain win32-stats stub-d
 }
 
 test "aot-prewarm and verify-x86 wired commands" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         // `mov eax, 42; ret`
         let pe = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
         write_bin("/bin/mini.exe", move pe)?
@@ -1150,18 +1150,16 @@ test "aot-prewarm and verify-x86 wired commands" {
         assert vp_env.data.get("blocks_sampled") is .Some(bs) && (bs.as_u64() ?? 0) >= 1
         assert run_args(["verify-x86", "/bin/mini.exe", "--tier", "2"]).exit_code == factory_json.exit_codes.USAGE_ERROR
 
-        // verify-x86 --oracle honestly rejected with exit 2 naming Rosetta 2.
+        // verify-x86 --oracle parses and forwards to tools/debug/x86_oracle.py (fails cleanly when no repo/script exists in MemFs).
+        assert parse_args(["verify-x86", "--oracle", "--oracle-dir", "/tmp"])?.command is .VerifyX86 { args: va, .. }
+            && va.oracle && va.oracle_dir == .Some("/tmp")
         let vo = run_args(["verify-x86", "--oracle"])
-        assert vo.exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert vo.stderr.contains("Rosetta 2")
-        let vo_j = run_args(["verify-x86", "--oracle-dir", "/tmp", "--json"])
-        assert vo_j.exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert factory_json.parse_error_envelope(vo_j.stdout)?.error is .Some(msg) && msg.contains("Rosetta 2")
+        assert vo.exit_code != 0
     }
 }
 
 test "shader-convert precompile-shaders and pspc-inspect wired commands" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         std.sys.Env.Test.set("PORT_METAL_BIN", "/missing/metal")
         std.sys.Env.Test.set("PORT_METALLIB_BIN", "/missing/metallib")
 
@@ -1241,7 +1239,7 @@ test "shader-convert precompile-shaders and pspc-inspect wired commands" {
 }
 
 test "ios-bundle plan upgrade pso-prewarm plan and provisioning-inspect" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         write_bin("/p/dev.mobileprovision", sample_mobileprovision_bytes())?
         write_txt("/game/data.bin", "payload")?
 
@@ -1311,7 +1309,7 @@ test "ios-bundle plan upgrade pso-prewarm plan and provisioning-inspect" {
 }
 
 test "live repo catalog commands win32-stats list explain game-profiles and stub-diff" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let w32 = run_args(["win32-stats", "--repo", "..", "--json"])
         assert w32.exit_code == 0
         assert factory_json.parse_envelope(w32.stdout)?.data.get("total_apis") is .Some(v) && (v.as_u64() ?? 0) > 100
@@ -1491,7 +1489,7 @@ priv fn make_large_test_aot(name: str, image_base: u64) -> Vec<u8> fails { aot_f
 }
 
 test "aot-static-obj v7 descriptor chain_entry_offset and aot-to-o alias" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let cg: u64 = 0x1122_3344_5566_7788u64
         let raw = make_linked_test_aot("linked.dll", 0x1_4000_0000u64, cg)?
         write_bin("/w/linked.aot", move raw)?
@@ -1574,7 +1572,7 @@ test "aot-static-obj pinned abi chain_entry_offset_override and codegen_hash_hi"
     let p_alias_0 = parse_args(["aot-to-o", "/w/p.aot", "/w/p.o", "--chain-entry-offset", "0"])?
     assert p_alias_0.command is .AotStaticObj { chain_entry_offset_override: ov_a0, .. } && ov_a0 == .Some(0u32)
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let pinned_knobs = (1u64 << aot_format.KNOB_BIT_XMM_PIN)
             | (1u64 << aot_format.KNOB_BIT_RAS)
             | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
@@ -1638,7 +1636,7 @@ test "aot-static-obj pinned abi chain_entry_offset_override and codegen_hash_hi"
 }
 
 test "aot-prewarm uses runner jit opts lowercase name store limits and mapped-base" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         assert x86_aot_cache.DEFAULT_MAX_AOT_BYTES == 2048u64 << 20
         assert x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES == 1024u64 << 20
 
@@ -1723,7 +1721,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
     assert link_args.contains("-Wl,-U,_port_static_aot_register_desc")
     assert link_args.contains("-Wl,-U,_port_static_aot_host_xfer")
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let tmp = std.r#test.TempDir.with_prefix("port_factory_saot_link_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1771,7 +1769,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
         write_bin(std.path.join(app_root, "Contents/PkgInfo"), [b"APPL????"[0], b"APPL????"[1], b"APPL????"[2], b"APPL????"[3], b"APPL????"[4], b"APPL????"[5], b"APPL????"[6], b"APPL????"[7]])?
         write_bin(std.path.join(app_root, "Contents/MacOS/Sample"), make_minimal_arm64_exec(factory_bundle.PLATFORM_MACOS))?
 
-        let bv = run_args(["bundle-verify", app_root.clone(), "--json"])
+        let bv = run_args(["bundle-verify", app_root.clone(), "--no-codesign", "--json"])
         std.r#test.assert_msg(bv.exit_code == 0, "bundle-verify failed: ${bv.stdout}\n${bv.stderr}")
         let bv_env = factory_json.parse_bundle_verify_envelope(bv.stdout)?
         assert bv_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0
@@ -1805,7 +1803,7 @@ test "bundle-app prewarm defaults and macos static-aot v7 dylib link verify clea
         }
         let marked3 = factory_bundle.mark_plist_static_aot(base_plist, 3u64)?
         write_txt(std.path.join(app_root, "Contents/Info.plist"), marked3)?
-        let bv3 = run_args(["bundle-verify", app_root, "--json"])
+        let bv3 = run_args(["bundle-verify", app_root, "--no-codesign", "--json"])
         std.r#test.assert_msg(bv3.exit_code == 0, "bundle-verify 3 dylibs failed: ${bv3.stdout}\n${bv3.stderr}")
         let bv3_env = factory_json.parse_bundle_verify_envelope(bv3.stdout)?
         assert bv3_env.data is .Some(d) && d.passed_bundles == 1 && d.failed_bundles == 0
@@ -1858,7 +1856,7 @@ priv fn make_reloc_pe_for_base_test(
 }
 
 test "aot-threads env default clamping parallel prewarm and bundle-app forwarding" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         // Default thread resolution when unset, via env, explicit CLI, zero (auto), and clamping.
         assert resolve_env_aot_threads()?.is_none()
         assert resolve_prewarm_aot_threads(.None, .None) == 1u32
@@ -1978,7 +1976,7 @@ test "bundle-app static-exe-base flag and preferred_macos_exe_base_for_pe wiring
 }
 
 test "aot-coverage reports profile RVA and weighted-hit residuals" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         write_bin("/bin/cov.exe", make_test_pe_with_sections(b"\xB8\x01\x00\x00\x00\xC3", b"")?)?
         write_bin("/aot/cov.aot", make_test_aot("cov.exe", 0x1_4000_0000u64)?)?
         // 0x1000 is covered (70 hits); 0x2000 (25 hits) and 0x3000 (5 hits) are missing.
@@ -2029,7 +2027,7 @@ test "aot-coverage reports profile RVA and weighted-hit residuals" {
 }
 
 test "aot-sweep evicts expired and over-cap files while preserving active temps" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let day: i64 = 24i64 * 3600i64
         let sec_ns: i64 = 1_000_000_000i64
         let now_s: i64 = 100i64 * day
@@ -2155,7 +2153,7 @@ test "aot-opt and aot-lse2 CLI parsing env defaults help and forwarding" {
     let args_both = build_bundle_prewarm_args("/m.toml", "/g", "/s", true, .None, .None, .None, x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true })
     assert args_both.contains("--aot-opt") && args_both.contains("--aot-lse2")
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let none = x86_aot_cache.RunnerAotFlags {}
         assert resolve_runner_aot_flags(none) == none
         std.sys.Env.Test.set("PORT_AOT_OPT", "1")
@@ -2385,8 +2383,9 @@ test "cli parsing and help for newly wired G2 commands" {
     assert format_help(.Some("bisect-runtime")).contains("tools/debug/bisect_runtime.py")
     assert format_help(.Some("live-probe")).contains("tools/debug/live_probe.py")
 
-    // verify-x86 --oracle cites the corrected tools/debug/x86_oracle.py path.
-    assert (try parse_args(["verify-x86", "--oracle"])) is .Err(ve) && ve.message.contains("tools/debug/x86_oracle.py")
+    // verify-x86 --oracle parses into VerifyX86Args with oracle=true (help references tools/debug/x86_oracle.py).
+    assert parse_args(["verify-x86", "--oracle"])?.command is .VerifyX86 { args: vo_args, .. } && vo_args.oracle
+    assert format_help(.Some("verify-x86")).contains("tools/debug/x86_oracle.py")
 
     // bundle-export & alias export-bundle
     assert parse_args(["bundle-export", "/a.app", "/dst"])?.command == .BundleExport { app_path: "/a.app", dest_path: "/dst", force: false }
@@ -2463,7 +2462,7 @@ test "cli parsing and help for newly wired G2 commands" {
 }
 
 test "bundle-app prunes invalid symlinks and junk sets LSSupportsGameMode and bundle-export succeeds" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let tmp = std.r#test.TempDir.with_prefix("port_factory_g2_bundle_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -2556,7 +2555,7 @@ test "bundle-app prunes invalid symlinks and junk sets LSSupportsGameMode and bu
 }
 
 test "debug python wrappers and nan-trace forward args env and exit codes" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         let tmp = std.r#test.TempDir.with_prefix("port_factory_g2_diag_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -2629,7 +2628,7 @@ priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.s
 }
 
 test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and steam-postinstall" {
-    provide { std.sys.MemFs, std.sys.Env.Test, MockFactoryProcess, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, MockFactoryProcess, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("PATH", "/usr/bin:/fakebin")
         write_txt("/usr/bin/xcrun", "x")?

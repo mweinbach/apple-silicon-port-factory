@@ -1,0 +1,181 @@
+/// Unit tests for `frame_audit`, `shader_pso_audit`, and `rewrite_dds_mip_cap`.
+namespace factory_report
+
+priv fn make_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out = Vec.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+    }
+    out
+}
+
+priv fn make_varied_rgb(w: u32, h: u32) -> Vec<u8> {
+    let out = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            out.push(((x * 7u32 + 64u32) % 200u32 + 40u32).to_u8())
+            out.push(((y * 9u32 + 80u32) % 180u32 + 50u32).to_u8())
+            out.push((((x + y) * 5u32 + 90u32) % 170u32 + 60u32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn paint_rect(mut rgb: Vec<u8>, w: u32, x0: u32, y0: u32, rw: u32, rh: u32, r: u8, g: u8, b: u8) {
+    for dy in 0u32..rh {
+        for dx in 0u32..rw {
+            let o = ((y0 + dy).to_u64() * w.to_u64() + (x0 + dx).to_u64()) * 3u64
+            rgb[o] = r
+            rgb[o + 1u64] = g
+            rgb[o + 2u64] = b
+        }
+    }
+}
+
+test "png codec roundtrip and crc validation" {
+    let rgb = make_varied_rgb(16u32, 16u32)
+    let png = encode_png_rgb8(16u32, 16u32, rgb.view_of())?
+    let dec = decode_png(png.view_of())?
+    assert dec.width == 16u32
+    assert dec.height == 16u32
+    assert dec.rgb == rgb
+
+    // Corrupt a CRC byte -> rejected.
+    let bad = png.clone()
+    let last = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0x01u8
+    assert (try decode_png(bad.view_of())).is_err()
+}
+
+test "frame audit detects blank flicker neon black outlier and ref diff" {
+    let opts = FrameAuditOptions { tile_size: 8u32, flicker_thresh: 0.08, diff_thresh: 0.08, max_samples: 8u64 }
+
+    // 1. All-black -> blank_or_stuck_frame
+    let blk = RgbImage { width: 16u32, height: 16u32, rgb: make_solid_rgb(16u32, 16u32, 0u8, 0u8, 0u8) }
+    let r_blk = audit_frame_images([("blk.png", blk)], [], opts)
+    assert r_blk.blank_frames == 1u64
+    assert r_blk.findings.len() == 1u64 && r_blk.findings[0u64].id == "blank_or_stuck_frame"
+
+    // 2. Identical varied pair with --ref -> zero findings, identical=true
+    let base = make_varied_rgb(24u32, 24u32)
+    let img_a = RgbImage { width: 24u32, height: 24u32, rgb: base.clone() }
+    let img_b = RgbImage { width: 24u32, height: 24u32, rgb: base.clone() }
+    let r_id = audit_frame_images([("a.png", img_a.clone()), ("b.png", move img_b)], [("ref.png", img_a.clone())], opts)
+    assert r_id.findings.is_empty()
+    assert r_id.diffs.len() == 2u64 && r_id.diffs[0u64].identical && r_id.diffs[0u64].psnr_db.is_none()
+
+    // 3. Center black tile (8x8) in 24x24 bright varied frame -> black_tile_outlier + flicker vs base + ref diff
+    let mutated = base.clone()
+    paint_rect(mut mutated, 24u32, 8u32, 8u32, 8u32, 8u32, 0u8, 0u8, 0u8)
+    let img_m = RgbImage { width: 24u32, height: 24u32, rgb: mutated }
+    let r_fl = audit_frame_images([("f0.png", img_a.clone()), ("f1.png", img_m)], [("f0.png", img_a)], opts)
+    assert r_fl.black_outlier_tiles == 1u64
+    assert r_fl.flickering_tiles == 1u64
+    assert r_fl.diffs.len() == 2u64 && !r_fl.diffs[1u64].identical && r_fl.diffs[1u64].diff_tiles == 1u64
+
+    // 4. Magenta tile -> neon_nan_block
+    let mag = base.clone()
+    paint_rect(mut mag, 24u32, 0u32, 0u32, 8u32, 8u32, 255u8, 0u8, 255u8)
+    let r_mag = audit_frame_images([("m.png", RgbImage { width: 24u32, height: 24u32, rgb: mag })], [], opts)
+    assert r_mag.neon_nan_tiles == 1u64
+    let js = format_frame_audit_json(r_mag)?
+    assert js.contains("neon_nan_block")
+}
+
+test "rewrite_dds_mip_cap strips top mip and updates header" {
+    // Minimal 16x16 uncompressed RGBA8 (32-bit) DDS with 3 mips (16x16=1024, 8x8=256, 4x4=64).
+    let buf = std.bytes.Bytes.zeroed(128u64 + 1024u64 + 256u64 + 64u64)
+    let s = buf.slice_mut(0u64, buf.len())
+    port_bytes.write_bytes(mut s, 0u64, b"DDS ")?
+    port_bytes.write_u32_le(mut s, 4u64, 124u32)?
+    port_bytes.write_u32_le(mut s, 12u64, 16u32)?
+    port_bytes.write_u32_le(mut s, 16u64, 16u32)?
+    port_bytes.write_u32_le(mut s, 20u64, 64u32)?
+    port_bytes.write_u32_le(mut s, 28u64, 3u32)?
+    port_bytes.write_u32_le(mut s, 80u64, 0x41u32)?
+    port_bytes.write_u32_le(mut s, 88u64, 32u32)?
+    s[128u64 + 1024u64] = 0xABu8
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let .Some((out, plan)) = rewrite_dds_mip_cap(raw.view_of(), 8u32) else {
+        std.r#test.assert_msg(false, "expected rewrite_dds_mip_cap to drop 16x16 mip")
+        return
+    }
+    assert plan.mips_dropped == 1u32 && plan.new_width == 8u32 && plan.new_height == 8u32 && plan.new_mips == 2u32
+    assert out.len() == 128u64 + 256u64 + 64u64
+    assert out[128u64] == 0xABu8
+    assert port_bytes.read_u32_le(out.view_of(), 16u64)? == 8u32
+    assert port_bytes.read_u32_le(out.view_of(), 28u64)? == 2u32
+}
+
+test "shader and pso audit detect SFI0 doubles integer RT blend and DXR collision" {
+    // Build a synthetic DXBC container with SFI0 bit 0 (Doubles) and bit 14 (WaveOps).
+    let cb = dxbc_core.ContainerBuilder.new()
+    let sfi = std.bytes.Bytes.new()
+    sfi.push_u64_le((1u64 << 0u64) | (1u64 << 14u64))
+    cb.push(dxbc_core.FOURCC_SFI0, sfi.view_of())?
+    let dxbc = cb.finish()?
+
+    let st = ShaderAuditStats {}
+    let findings: Vec<AuditFinding> = []
+    assert audit_shader_container_into("test.dxil", dxbc.view_of(), 8u64, mut st, mut findings)
+    assert st.parsed == 1u64 && st.wave_shaders == 1u64
+    let saw_doubles = for f in findings { if f.id == "sfi0_doubles" { break true } } else { false }
+    assert saw_doubles
+
+    // Build synthetic records.p2m on MemFs with integer-RT blend + DXR hit-stage collision.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pso")?
+        let blend = pso_manifest.PortableBlendDesc.default()
+        blend.render_target[0u64].blend_enable = 1i32
+        let gfx = pso_manifest.PsoRecipe.Graphics {
+            rs_hash: shader_types.Hash128.zero()
+            vs_hash: shader_types.Hash128.zero()
+            ps_hash: .None
+            blend
+            sample_mask: 0xFFFF_FFFFu32
+            input_layout: []
+            strip_cut: 0u32
+            topology_type: 3u32
+            rtv_formats: [42u32] // R32_UINT
+            dsv_format: 0u32
+            sample_count: 1u32
+            lazy_icb: false
+            with_icb: false
+            immut_opt: false
+            pso_opt_v2: false
+        }
+        let rt_state = pso_manifest.RayStateRecipe.empty()
+        rt_state.ty = 3u32
+        rt_state.exports.push(pso_manifest.RayExportEntry {
+            name: "ChsMain"
+            export: pso_manifest.RayExport { target_name: "ChsMain", kind: .ClosestHit, dxil_hash: shader_types.Hash128.zero() }
+        })
+        rt_state.exports.push(pso_manifest.RayExportEntry {
+            name: "chsmain"
+            export: pso_manifest.RayExport { target_name: "chsmain", kind: .AnyHit, dxil_hash: shader_types.Hash128.zero() }
+        })
+        rt_state.hit_groups.push(pso_manifest.RayHitGroupEntry {
+            name: "HG0"
+            group: pso_manifest.RayHitGroupDesc {
+                export: "HG0"
+                hit_group_type: 0u32
+                any_hit: .Some("chsmain") // case-insensitive collision with ChsMain!
+                closest_hit: .Some("ChsMain")
+                intersection: .None
+            }
+        })
+        let idx = pso_manifest.ManifestIndex.new()
+        let _ = idx.insert_recipe(move gfx)
+        let _ = idx.insert_recipe(.Raytracing { state: Box.new(move rt_state) })
+        std.sys.Fs.write("/pso/records.p2m", idx.encode_records())?
+
+        let rep = audit_pso_manifest_dir("/pso", PsoAuditOptions { verify_blobs: false, check_native: false, max_samples: 8u64 })?
+        assert rep.scanned_count == 2u64
+        let saw_int = for f in rep.findings { if f.id == "pso_integer_rt_blend" { break true } } else { false }
+        let saw_dxr = for f in rep.findings { if f.id == "dxr_hit_stage_collision" { break true } } else { false }
+        assert saw_int && saw_dxr
+    }
+}

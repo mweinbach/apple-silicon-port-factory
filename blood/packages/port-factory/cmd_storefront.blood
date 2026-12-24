@@ -1,0 +1,1201 @@
+/// Storefront, account, update, Runtime SDK install, and optional Apple MSC
+/// installer commands (`steam-setup`, `steam-download`, `steam-update`,
+/// `steam-port`, `accounts`, `check-updates`, `sdk-install-update`, `install-msc`,
+/// plus extended `store` operation helpers).
+namespace port_factory
+
+priv const DEPOT_DL_REPO: str = "SteamRE/DepotDownloader"
+priv const DEPOT_DL_VERSION: str = "DepotDownloader_3.4.0"
+priv const DEPOT_DL_ASSET: str = "DepotDownloader-macos-arm64.zip"
+priv const DEPOT_DL_SHA256: str = "60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5"
+
+priv const LEGENDARY_REPO: str = "legendary-gl/legendary"
+priv const LEGENDARY_VERSION: str = "0.21.1"
+priv const LEGENDARY_ASSET: str = "legendary_macOS_arm64"
+priv const LEGENDARY_SHA256: str = "d87978321dba9cb731fab40c72f0a30bed55baca8b5341ab21024c5733cd837e"
+
+priv const MAX_SDK_TARBALL_BYTES: u64 = 1024u64 << 20
+priv const MAX_UPDATE_MANIFEST_BYTES: u64 = 1u64 << 20
+priv const MAX_LOGINUSERS_BYTES: u64 = 16u64 << 20
+
+priv fn find_in_path_env(names: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = env_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        for n in names {
+            let cand = std.path.join(dir, n)
+            if is_executable_file(cand) {
+                return .Some(resolve_or_norm(cand))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_depot_downloader() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if env_non_empty("PORT_DEPOT_DOWNLOADER") is .Some(p) {
+        let rp = resolve_cli_read_path(p)
+        if port_manifest.is_directory(rp) {
+            for n in ["DepotDownloader", "depotdownloader"] {
+                let c = std.path.join(rp, n)
+                if is_executable_file(c) { return .Some(resolve_or_norm(c)) }
+            }
+        } else if is_executable_file(rp) {
+            return .Some(resolve_or_norm(rp))
+        }
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let cands: [str; 3] = [
+            std.path.join(home, ".local/opt/depotdownloader/DepotDownloader"),
+            std.path.join(home, ".local/bin/DepotDownloader"),
+            std.path.join(home, ".local/bin/depotdownloader"),
+        ]
+        for c in cands {
+            if is_executable_file(c) { return .Some(resolve_or_norm(c)) }
+        }
+    }
+    find_in_path_env(["DepotDownloader", "depotdownloader"])
+}
+
+priv fn find_legendary() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if env_non_empty("PORT_LEGENDARY") is .Some(p) {
+        let rp = resolve_cli_read_path(p)
+        if is_executable_file(rp) { return .Some(resolve_or_norm(rp)) }
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let cands: [str; 2] = [
+            std.path.join(home, ".local/opt/legendary/legendary"),
+            std.path.join(home, ".local/bin/legendary"),
+        ]
+        for c in cands {
+            if is_executable_file(c) { return .Some(resolve_or_norm(c)) }
+        }
+    }
+    find_in_path_env(["legendary"])
+}
+
+priv fn default_steam_user_env() -> Option<str> needs { std.sys.Env } {
+    if env_non_empty("PORT_STEAM_USER") is .Some(u) { return .Some(u) }
+    env_non_empty("STEAM_USER")
+}
+
+priv fn is_safe_tool_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = factory_report.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn default_steam_downloads_dir() -> str needs { std.sys.Env } {
+    let home = env_non_empty("HOME") ?? "."
+    std.path.join(home, "Library/Application Support/PortFactory/downloads/steam")
+}
+
+priv fn store_profile_base(store: str) -> str needs { std.sys.Env } {
+    let home = env_non_empty("HOME") ?? "."
+    std.path.join(home, "Library/Application Support/PortFactory/store/$store")
+}
+
+priv fn read_active_store_account(store: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = std.path.join(store_profile_base(store), "active")
+    if (try factory_doctor.read_text_file(p)) is .Ok(raw) {
+        let t = raw.trim()
+        if !t.is_empty() && is_safe_tool_ident(t) { return t }
+    }
+    "default"
+}
+
+// ---------------------------------------------------------------------------
+// steam-setup (and shared storefront tool installer)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct SteamSetupArgs {
+    check_only: bool = false
+    dir: Option<str> = .None
+    force: bool = false
+    archive: Option<str> = .None
+    sha256: Option<str> = .None
+    version: Option<str> = .None
+}
+
+priv fn install_store_tool_impl(
+    tool_id: str,
+    dir_opt: Option<str>,
+    archive_opt: Option<str>,
+    sha256_opt: Option<str>,
+    version_opt: Option<str>,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let (repo, def_ver, asset, def_hash, sub_dir, bin_name): (str, str, str, str, str, str) = match tool_id {
+        "depot-downloader" | "depotdownloader" => (
+            DEPOT_DL_REPO, DEPOT_DL_VERSION, DEPOT_DL_ASSET, DEPOT_DL_SHA256, "depotdownloader", "DepotDownloader"
+        )
+        "legendary" => (
+            LEGENDARY_REPO, LEGENDARY_VERSION, LEGENDARY_ASSET, LEGENDARY_SHA256, "legendary", "legendary"
+        )
+        _ => fail usage_error("unsupported tool '$tool_id' (expected depot-downloader or legendary)")
+    }
+    let home = env_non_empty("HOME") ?? fail runtime_error("HOME is unset")
+    let local_dir = std.path.join(home, ".local")
+    let dest = match dir_opt {
+        .Some(d) => resolve_or_norm(resolve_cli_read_path(d))
+        .None => std.path.join(std.path.join(local_dir, "opt"), sub_dir)
+    }
+    let ver = (version_opt ?? def_ver).clone()
+    if !is_safe_tool_ident(ver) {
+        fail usage_error("invalid --version '$ver'")
+    }
+    let expected: str = if archive_opt.is_some() || version_opt.is_some() {
+        match sha256_opt {
+            .Some(h) => h.clone()
+            .None => fail usage_error("--sha256 is required when specifying --archive or custom --version")
+        }
+    } else {
+        if sha256_opt.is_some() {
+            fail usage_error("specify --version or --archive when overriding --sha256")
+        }
+        def_hash
+    }
+    if !is_ascii_hex_str(expected, .Some(64u64)) {
+        fail usage_error("invalid --sha256 '$expected' (expected 64 hex digits)")
+    }
+
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(std.sys.temp_dir(), "pf-tool-$sub_dir-$pid")
+    remove_tree_best_effort(tmp)
+    try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        e => fail runtime_error("mkdir '$tmp' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(tmp)
+        fs_remove_tree_quiet(tmp)
+    }
+
+    let archive = std.path.join(tmp, "asset")
+    match archive_opt {
+        .Some(src) => {
+            let rs = resolve_cli_read_path(src)
+            if !port_manifest.is_regular_file(rs) {
+                fail usage_error("archive not found: '$src'")
+            }
+            copy_file_cow(rs, archive, "copy tool archive")?
+        }
+        .None => {
+            let url = "https://github.com/$repo/releases/download/$ver/$asset"
+            let _ = run_tool_checked(
+                "/usr/bin/curl",
+                ["-q", "--proto", "=https", "-fsSL", "--max-time", "180", "-o", archive.clone(), url],
+                "download $bin_name",
+            )?
+        }
+    }
+
+    let (_, actual) = sha256_file_hex_and_size(archive)?
+    if !std.text.eq_ignore_ascii_case(actual, expected) {
+        fail verify_error("$bin_name SHA-256 mismatch (expected $expected, got $actual)")
+    }
+
+    let binary = if asset.ends_with(".zip") {
+        let _ = run_tool_checked("/usr/bin/unzip", ["-q", archive.clone(), bin_name.clone(), "-d", tmp.clone()], "unzip $bin_name")?
+        std.path.join(tmp, bin_name)
+    } else {
+        archive.clone()
+    }
+    if !(factory_doctor.lstat_kind(binary) is .Some(.File)) {
+        fail verify_error("extracted tool binary missing or not a regular file: $bin_name")
+    }
+
+    try { std.sys.Fs.make_dir_all(dest)? } catch {
+        e => fail runtime_error("mkdir '$dest' failed: ${e.kind}")
+    }
+    let final_bin = std.path.join(dest, bin_name)
+    let staged_bin = "$final_bin.tmp-$pid"
+    copy_file_cow(binary, staged_bin, "stage $bin_name")?
+    let _ = run_tool_checked("/bin/chmod", ["0755", staged_bin.clone()], "chmod $bin_name")?
+    let _ = run_tool_checked("/bin/mv", ["-f", staged_bin, final_bin.clone()], "install $bin_name")?
+
+    let link_dir = std.path.join(local_dir, "bin")
+    let link_path = std.path.join(link_dir, bin_name)
+    if dir_opt.is_none() && link_path != final_bin {
+        try { std.sys.Fs.make_dir_all(link_dir)? } catch {
+            e => fail runtime_error("mkdir '$link_dir' failed: ${e.kind}")
+        }
+        match factory_doctor.lstat_kind(link_path) {
+            .None | .Some(.Symlink) => {
+                let tmp_link = "$link_path.tmp-$pid"
+                let _ = (try std.sys.Fs.remove(tmp_link)).is_ok()
+                let _ = run_tool_checked("/bin/ln", ["-s", final_bin.clone(), tmp_link.clone()], "symlink $bin_name")?
+                let _ = run_tool_checked("/bin/mv", ["-f", tmp_link, link_path], "publish symlink $bin_name")?
+            }
+            .Some(_) => {}
+        }
+    }
+    (final_bin, ver, actual)
+}
+
+priv fn cmd_steam_setup(
+    opts: GlobalOptions,
+    a: SteamSetupArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let existing = find_depot_downloader()
+    if a.check_only {
+        let installed = existing.is_some()
+        let code = if installed { factory_json.exit_codes.OK } else { factory_json.exit_codes.VERIFICATION_FAILED }
+        let err_msg: Option<str> = if installed { .None } else { .Some("DepotDownloader is not installed (run `port-factory steam-setup` to install)") }
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(5)
+            d.bool("installed", installed)
+            d.bool("check_only", true)
+            d.opt_str("path", existing)
+            d.str("pinned_version", DEPOT_DL_VERSION)
+            d.str("pinned_sha256", DEPOT_DL_SHA256)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("steam-setup", code, d.build(), err_msg), opts.pretty)
+        }
+        if existing is .Some(p) {
+            return CliOutput.ok_text("DepotDownloader is installed: $p\n")
+        }
+        return CliOutput.text(code, "", "DepotDownloader is not installed (run `port-factory steam-setup`).\n")
+    }
+    if !a.force && a.archive.is_none() && a.version.is_none() {
+        if existing is .Some(p) {
+            if opts.json {
+                let d = factory_json.JsonObj.with_capacity(4)
+                d.bool("installed", true)
+                d.bool("already_present", true)
+                d.str("path", p)
+                d.str("pinned_version", DEPOT_DL_VERSION)
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("steam-setup", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text("DepotDownloader is already installed: $p\n(Pass --force to reinstall the pinned native macOS release.)\n")
+        }
+    }
+    let (bin, ver, sha) = install_store_tool_impl("depot-downloader", a.dir, a.archive, a.sha256, a.version)?
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(4)
+        d.bool("installed", true)
+        d.str("path", bin)
+        d.str("version", ver)
+        d.str("sha256", sha)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("steam-setup", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text("Installed DepotDownloader ($ver, sha256=$sha) -> $bin\n")
+}
+
+// ---------------------------------------------------------------------------
+// steam-download & steam-update
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct SteamDownloadArgs {
+    command_name: str
+    target: str
+    dir: Option<str> = .None
+    user: Option<str> = .None
+    branch: str = "public"
+    qr: bool = false
+    validate: bool = false
+    check_only: bool = false
+    dry_run: bool = false
+    steam_roots: Vec<str> = []
+}
+
+priv fn resolve_steam_target(
+    target: str,
+    steam_roots: [str],
+) -> (u32, str, Option<str>, u64) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let rep = discover_steam(steam_roots)
+    if factory_store.parse_u32_strict(target.trim()) is .Some(id) && id > 0u32 {
+        for app in rep.apps {
+            if app.manifest.app_id == id {
+                let p: Option<str> = if app.install_dir_exists { .Some(app.install_path.clone()) } else { .None }
+                return (id, app.manifest.name.clone(), p, app.manifest.build_id)
+            }
+        }
+        return (id, "AppID-$id", .None, 0u64)
+    }
+    let needle = port_manifest.to_ascii_lower(target.trim())
+    for app in rep.apps {
+        if port_manifest.to_ascii_lower(app.manifest.name).contains(needle) {
+            let p: Option<str> = if app.install_dir_exists { .Some(app.install_path.clone()) } else { .None }
+            return (app.manifest.app_id, app.manifest.name.clone(), p, app.manifest.build_id)
+        }
+    }
+    fail usage_error("could not resolve Steam game '$target' (pass a numeric AppID or install the game in a discovered Steam library)")
+}
+
+priv fn build_depot_downloader_args(
+    app_id: u32,
+    out_dir: str,
+    branch: str,
+    user: Option<str>,
+    qr: bool,
+    validate: bool,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "-app", "$app_id",
+        "-os", "windows",
+        "-osarch", "64",
+        "-branch", branch.clone(),
+        "-dir", out_dir.clone(),
+        "-remember-password",
+    ]
+    if qr {
+        args.push("-qr")
+    } else if user is .Some(u) {
+        args.push("-username")
+        args.push(u.clone())
+    }
+    if validate {
+        args.push("-validate")
+    }
+    args
+}
+
+priv fn run_steam_download_core(
+    opts: GlobalOptions,
+    a: SteamDownloadArgs,
+    run_postinstall: bool,
+) -> (u32, str, str, bool, Option<str>, Vec<str>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let (app_id, title, existing_dir, build_id) = resolve_steam_target(a.target, a.steam_roots.view_of())?
+    let clean_title = factory_bundle.sanitize_app_name(title)
+    let out_dir: str = match a.dir {
+        .Some(d) => resolve_or_norm(resolve_cli_read_path(d))
+        .None => match existing_dir {
+            .Some(ed) if a.validate || a.check_only => ed
+            _ => std.path.join(default_steam_downloads_dir(), clean_title)
+        }
+    }
+    let user: Option<str> = if a.qr { .None } else { match a.user { .Some(u) => .Some(u.clone()), .None => default_steam_user_env() } }
+    let dd_args = build_depot_downloader_args(app_id, out_dir, a.branch, user, a.qr, a.validate)
+    let dd_bin = find_depot_downloader()
+    if a.check_only || a.dry_run {
+        return (app_id, title, out_dir, false, dd_bin, dd_args, build_id)
+    }
+    let .Some(bin) = dd_bin else {
+        fail usage_error("${a.command_name}: DepotDownloader not found; run `port-factory steam-setup` or set PORT_DEPOT_DOWNLOADER")
+    }
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+        e => fail runtime_error("${a.command_name}: mkdir '$out_dir' failed: ${e.kind}")
+    }
+    let _ = run_tool_checked(bin, dd_args.view_of(), a.command_name)?
+    if run_postinstall {
+        let _ = cmd_steam_postinstall(opts, out_dir, "$app_id", .Some(out_dir.clone()))?
+    }
+    (app_id, title, out_dir, true, .Some(bin), dd_args, build_id)
+}
+
+priv fn cmd_steam_download(
+    opts: GlobalOptions,
+    a: SteamDownloadArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let cname = a.command_name.clone()
+    let (app_id, title, out_dir, executed, dd_bin, dd_args, build_id) = run_steam_download_core(opts, a, true)?
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(9)
+        d.u64("app_id", app_id.to_u64())
+        d.str("title", title)
+        d.str("dir", out_dir)
+        d.str("branch", a.branch)
+        d.bool("validate", a.validate)
+        d.bool("executed", executed)
+        d.u64("local_build_id", build_id)
+        d.opt_str("depot_downloader", dd_bin)
+        d.str_array("args", dd_args)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cname, d.build()), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    if !executed {
+        b.push_line("=== $cname (${if a.check_only { "check-only" } else { "dry-run" }}) ===")
+        b.push_line("  Game            : $title (AppID $app_id, local_build=$build_id)")
+        b.push_line("  Target dir      : $out_dir")
+        b.push_line("  DepotDownloader : ${dd_bin ?? "(not installed; run steam-setup)"}")
+        b.push_line("  Planned args    : ${std.text.join(dd_args, " ")}")
+    } else {
+        b.push_line("$cname completed: $title (AppID $app_id) -> $out_dir")
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// steam-port (alias port)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct SteamPortArgs {
+    target: str
+    dir: Option<str> = .None
+    out_app: Option<str> = .None
+    copy_to: Option<str> = .None
+    user: Option<str> = .None
+    branch: str = "public"
+    qr: bool = false
+    validate: bool = false
+    manifest: Option<str> = .None
+    runner: Option<str> = .None
+    skip_download: bool = false
+    static_aot: bool = true
+    prewarm_aot: bool = true
+    dry_run: bool = false
+    force: bool = false
+}
+
+priv fn cmd_steam_port(
+    opts: GlobalOptions,
+    a: SteamPortArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (app_id, title, existing_dir, _) = resolve_steam_target(a.target, [])?
+    let clean_title = factory_bundle.sanitize_app_name(title)
+    let game_dir: str = match a.dir {
+        .Some(d) => resolve_or_norm(resolve_cli_read_path(d))
+        .None => match existing_dir {
+            .Some(ed) => ed
+            .None => std.path.join(default_steam_downloads_dir(), clean_title)
+        }
+    }
+    let out_app: str = match a.out_app {
+        .Some(o) => std.path.normalize(o)
+        .None => {
+            let root = match (try find_repo_root(opts.repo)) {
+                .Ok(.Some(r)) => r
+                _ => "."
+            }
+            std.path.join(root, "out/apps/$clean_title.app")
+        }
+    }
+    if a.dry_run {
+        let steps: Vec<str> = []
+        if !a.skip_download {
+            steps.push("steam-download $app_id --dir $game_dir --branch ${a.branch}")
+        }
+        steps.push("bundle-app $game_dir --out $out_app${if a.static_aot { " --static-aot" } else { "" }}")
+        steps.push("bundle-verify $out_app")
+        if a.copy_to is .Some(dest) {
+            steps.push("bundle-export $out_app $dest")
+        }
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(8)
+            d.bool("executed", false)
+            d.u64("app_id", app_id.to_u64())
+            d.str("title", title)
+            d.str("game_dir", game_dir)
+            d.str("app_bundle", out_app)
+            d.opt_str("copy_to", a.copy_to)
+            d.bool("static_aot", a.static_aot)
+            d.str_array("steps", steps)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("steam-port", d.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("=== Port Factory Steam Port Plan (dry-run) ===")
+        b.push_line("  Game          : $title (AppID $app_id)")
+        b.push_line("  Game Dir      : $game_dir")
+        b.push_line("  Output Bundle : $out_app")
+        for s in steps { b.push_line("  -> $s") }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if !a.skip_download {
+        let _ = run_steam_download_core(opts, SteamDownloadArgs {
+            command_name: "steam-port"
+            target: "$app_id"
+            dir: .Some(game_dir.clone())
+            user: a.user.clone()
+            branch: a.branch.clone()
+            qr: a.qr
+            validate: a.validate
+            check_only: false
+            dry_run: false
+            steam_roots: []
+        }, true)?
+    }
+
+    let ba_args = BundleAppArgs {
+        command_name: "steam-port"
+        source: game_dir.clone()
+        out_path: out_app.clone()
+        manifest_path: a.manifest.clone()
+        runner_path: a.runner.clone()
+        display_name: .Some(clean_title)
+        exe_name: .None
+        bundle_id: .None
+        min_os: ""
+        sign_identity: .None
+        no_sign: false
+        prewarm_aot: a.prewarm_aot
+        static_aot: a.static_aot
+        aot_max_blocks: .None
+        aot_threads: .None
+        aot_opt: false
+        aot_lse2: false
+        static_exe_base: .None
+        precompiled_shaders: .None
+        symlink_game: false
+        verify: true
+        codesign_verify: true
+        force: a.force
+        game_mode: true
+    }
+    let _ = cmd_bundle_app(opts, ba_args)?
+    let bv = cmd_bundle_verify(GlobalOptions { json: false, pretty: false, repo: opts.repo.clone(), runtime_sdk: opts.runtime_sdk.clone() }, [out_app.clone()], true, true, false, true)
+    if bv.exit_code != factory_json.exit_codes.OK {
+        fail verify_error("steam-port: bundle-verify failed for $out_app:\n${bv.stdout}${bv.stderr}")
+    }
+    let exported: Option<str> = match a.copy_to {
+        .Some(dest) => {
+            let _ = cmd_bundle_export(opts, out_app, dest, a.force)?
+            .Some(dest.clone())
+        }
+        .None => .None
+    }
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(6)
+        d.bool("executed", true)
+        d.u64("app_id", app_id.to_u64())
+        d.str("title", title)
+        d.str("game_dir", game_dir)
+        d.str("app_bundle", out_app)
+        d.opt_str("exported_path", exported)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("steam-port", d.build()), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    b.push_line("Port complete: $title (AppID $app_id)")
+    b.push_line("  App Bundle : $out_app")
+    if exported is .Some(ep) { b.push_line("  Exported   : $ep") }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// accounts (and `store accounts` via `factory_store.vdf_text`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_loginusers_vdf_text(raw: str) -> Vec<factory_json.LocalSteamUser> {
+    let users: Vec<factory_json.LocalSteamUser> = []
+    let vopts = factory_store.vdf_text.VdfOptions { allow_unknown_escapes: true }
+    let .Ok(doc) = try factory_store.vdf_text.parse_with(raw, vopts) else { return users }
+    let .Some(roots) = doc.as_map() else { return users }
+    for re in roots {
+        if !std.text.eq_ignore_ascii_case(re.key, "users") { continue }
+        let .Some(entries) = re.value.as_map() else { continue }
+        for ue in entries {
+            let sid = ue.key.trim()
+            if !factory_json.is_numeric_steam_app_id(sid) { continue }
+            let acct = match ue.value.get_str("AccountName") {
+                .Some(s) => s.to_owned()
+                .None => match ue.value.get_str("accountname") {
+                    .Some(s) => s.to_owned()
+                    .None => ""
+                }
+            }
+            let mr_raw = match ue.value.get_str("MostRecent") {
+                .Some(s) => s.to_owned()
+                .None => match ue.value.get_str("mostrecent") {
+                    .Some(s) => s.to_owned()
+                    .None => "0"
+                }
+            }
+            let most_recent = mr_raw.trim() == "1"
+            users.push(factory_json.LocalSteamUser {
+                username: acct
+                steam_id64: sid
+                most_recent
+            })
+        }
+    }
+    users
+}
+
+priv fn list_saved_store_profiles(store: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let base = store_profile_base(store)
+    if port_manifest.is_directory(base) {
+        if (try std.sys.Fs.list(base)) is .Ok(entries) {
+            for e in entries {
+                if e.kind is .Dir && !e.name.starts_with(".") {
+                    out.push(e.name.clone())
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("default")
+    } else {
+        out.sort()
+    }
+    out
+}
+
+priv fn collect_accounts_report(
+    loginusers_opt: Option<str>,
+    steam_roots: [str],
+) -> factory_json.StoreAccountsReport needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let vdf_paths: Vec<str> = []
+    match loginusers_opt {
+        .Some(p) => {
+            let rp = resolve_cli_read_path(p)
+            if !port_manifest.is_regular_file(rp) {
+                fail usage_error("accounts: loginusers.vdf not found at '$p'")
+            }
+            vdf_paths.push(rp)
+        }
+        .None => {
+            for r in steam_roots {
+                let c = std.path.join(resolve_cli_read_path(r), "config/loginusers.vdf")
+                if port_manifest.is_regular_file(c) { push_unique_str(mut vdf_paths, c) }
+            }
+            if vdf_paths.is_empty() {
+                if env_non_empty("HOME") is .Some(home) {
+                    let def_p = std.path.join(home, "Library/Application Support/Steam/config/loginusers.vdf")
+                    if port_manifest.is_regular_file(def_p) { vdf_paths.push(def_p) }
+                }
+            }
+        }
+    }
+    let local_users: Vec<factory_json.LocalSteamUser> = []
+    let seen_ids: Set<str> = Set.new()
+    for vp in vdf_paths {
+        if (try factory_report.read_text_bounded_nofollow(vp, MAX_LOGINUSERS_BYTES)) is .Ok(raw) {
+            for u in parse_loginusers_vdf_text(raw) {
+                if seen_ids.insert(u.steam_id64.clone()) {
+                    local_users.push(u.clone())
+                }
+            }
+        }
+    }
+    let steam_profiles = list_saved_store_profiles("steam")
+    let epic_profiles = list_saved_store_profiles("epic")
+    factory_json.StoreAccountsReport {
+        stores: [
+            factory_json.StoreAccountsEntry {
+                store: "steam"
+                active: read_active_store_account("steam")
+                accounts: steam_profiles
+                local_users: .Present { value: local_users }
+            },
+            factory_json.StoreAccountsEntry {
+                store: "epic"
+                active: read_active_store_account("epic")
+                accounts: epic_profiles
+                local_users: .Absent
+            },
+        ]
+    }
+}
+
+priv fn cmd_accounts(
+    cmd_name: str,
+    opts: GlobalOptions,
+    store_filter: Option<str>,
+    loginusers_opt: Option<str>,
+    steam_roots: [str],
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let rep = collect_accounts_report(loginusers_opt, steam_roots)?
+    let st = port_manifest.to_ascii_lower(store_filter ?? "all")
+    if st != "all" && st != "steam" && st != "epic" {
+        fail usage_error("$cmd_name: invalid --store '$st' (expected steam, epic, or all)")
+    }
+    if opts.json {
+        let val = parse_report_json_val(rep.to_json())?
+        if st != "all" {
+            let idx: u64 = if st == "steam" { 0u64 } else { 1u64 }
+            if val.get("stores") is .Some(arr) && arr.as_array() is .Some(items) && idx < items.len() {
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cmd_name, items[idx].clone()), opts.pretty)
+            }
+        }
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cmd_name, move val), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    b.push_line("=== Storefront Accounts ===")
+    for s in rep.stores {
+        if st != "all" && s.store != st { continue }
+        b.push_line("  [${s.store}] active=${s.active} profiles=[${std.text.join(s.accounts, ", ")}]")
+        if s.local_users is .Present { value: users } {
+            for u in users {
+                let tag = if u.most_recent { " (most recent)" } else { "" }
+                b.push_line("    - local user: ${u.username} (${u.steam_id64})$tag")
+            }
+        }
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// check-updates & sdk-install-update
+// ---------------------------------------------------------------------------
+
+priv struct ParsedSemVer {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Vec<str>
+}
+
+priv fn is_semver_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !factory_report.is_ascii_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn parse_semver_strict(raw: str) -> ParsedSemVer fails { CmdError } {
+    if !is_valid_semver(raw) {
+        fail usage_error("invalid semver '$raw'")
+    }
+    let core_pre = match port_manifest.split_once_opt(raw, "+") {
+        .Some((a, build)) => {
+            if build.is_empty() { fail usage_error("invalid semver build metadata: '$raw'") }
+            for seg in build.to_owned().split(".") {
+                if !is_semver_ident(seg) { fail usage_error("invalid semver build metadata: '$raw'") }
+            }
+            a.to_owned()
+        }
+        .None => raw.clone()
+    }
+    let (core, pre_raw): (str, Option<str>) = match port_manifest.split_once_opt(core_pre, "-") {
+        .Some((a, p)) => (a.to_owned(), .Some(p.to_owned()))
+        .None => (core_pre, .None)
+    }
+    let parts = core.split(".")
+    let .Some(major) = port_manifest.parse_u64_strict(parts[0u64]) else { fail usage_error("semver overflow: '$raw'") }
+    let .Some(minor) = port_manifest.parse_u64_strict(parts[1u64]) else { fail usage_error("semver overflow: '$raw'") }
+    let .Some(patch) = port_manifest.parse_u64_strict(parts[2u64]) else { fail usage_error("semver overflow: '$raw'") }
+    let pre: Vec<str> = []
+    if pre_raw is .Some(pr) {
+        for id in pr.split(".") {
+            if !is_semver_ident(id) { fail usage_error("invalid semver pre-release: '$raw'") }
+            pre.push(id.clone())
+        }
+    }
+    ParsedSemVer { major, minor, patch, pre }
+}
+
+priv fn cmp_semver(a: ParsedSemVer, b: ParsedSemVer) -> Ordering {
+    let c = factory_report.cmp_u64_asc(a.major, b.major)
+        .then(factory_report.cmp_u64_asc(a.minor, b.minor))
+        .then(factory_report.cmp_u64_asc(a.patch, b.patch))
+    if c != .Equal { return c }
+    if a.pre.is_empty() && b.pre.is_empty() { return .Equal }
+    if a.pre.is_empty() { return .Greater }
+    if b.pre.is_empty() { return .Less }
+    let n = if a.pre.len() < b.pre.len() { a.pre.len() } else { b.pre.len() }
+    for i in 0u64..n {
+        let pa = a.pre[i]
+        let pb = b.pre[i]
+        let na = port_manifest.is_ascii_digits(pa)
+        let nb = port_manifest.is_ascii_digits(pb)
+        let ord: Ordering = if na && nb {
+            factory_report.cmp_u64_asc(pa.len(), pb.len()).then(std.text.cmp(pa, pb))
+        } else if na {
+            .Less
+        } else if nb {
+            .Greater
+        } else {
+            std.text.cmp(pa, pb)
+        }
+        if ord != .Equal { return ord }
+    }
+    factory_report.cmp_u64_asc(a.pre.len(), b.pre.len())
+}
+
+priv fn semver_is_newer(latest: str, current: str) -> bool fails { CmdError } {
+    let l = parse_semver_strict(latest)?
+    let c = parse_semver_strict(current)?
+    cmp_semver(l, c) == .Greater
+}
+
+priv fn parse_update_release(val: factory_json.JsonValue) -> factory_json.UpdateRelease fails { CmdError } {
+    let .Some(sv) = val.get("schema_version") else { fail usage_error("release manifest missing schema_version") }
+    if sv.as_u64() != .Some(1u64) {
+        fail usage_error("unsupported release schema_version (expected 1)")
+    }
+    let .Some(vv) = val.get("version") else { fail usage_error("release manifest missing version") }
+    let .Some(ver_s) = vv.as_str() else { fail usage_error("release manifest version must be a string") }
+    let release_url = match val.get("release_url") {
+        .Some(u) => if u.as_str() is .Some(s) { s.to_owned() } else { "" }
+        .None => ""
+    }
+    let signed = match val.get("signed") {
+        .Some(b) => b.as_bool() ?? false
+        .None => false
+    }
+    let notarized = match val.get("notarized") {
+        .Some(b) => b.as_bool() ?? false
+        .None => false
+    }
+    let runtime_sdk: factory_json.OptionalField<factory_json.UpdateRuntimeSdk> = match val.get("runtime_sdk") {
+        .None => .Absent
+        .Some(rv) if rv.is_null() => .Null
+        .Some(rv) => {
+            let .Some(sdk_v) = rv.get("sdk_version") else { fail usage_error("release runtime_sdk missing sdk_version") }
+            let .Some(sdk_vs) = sdk_v.as_str() else { fail usage_error("release runtime_sdk.sdk_version must be a string") }
+            let sha_s = match rv.get("sha256") {
+                .Some(sh) => if sh.as_str() is .Some(s) { s.to_owned() } else { "" }
+                .None => ""
+            }
+            let url_f: factory_json.OptionalField<str> = match rv.get("url") {
+                .None => .Absent
+                .Some(u) if u.is_null() => .Null
+                .Some(u) => if u.as_str() is .Some(s) { .Present { value: s.to_owned() } } else { .Absent }
+            }
+            let sz_f: factory_json.OptionalField<u64> = match rv.get("size_bytes") {
+                .None => .Absent
+                .Some(u) if u.is_null() => .Null
+                .Some(u) => if u.as_u64() is .Some(n) { .Present { value: n } } else { .Absent }
+            }
+            .Present {
+                value: factory_json.UpdateRuntimeSdk {
+                    sdk_version: sdk_vs.to_owned()
+                    sha256: sha_s
+                    url: url_f
+                    size_bytes: sz_f
+                }
+            }
+        }
+    }
+    factory_json.UpdateRelease {
+        schema_version: 1u32
+        version: ver_s.to_owned()
+        release_url
+        signed
+        notarized
+        runtime_sdk
+    }
+}
+
+priv fn cmd_check_updates(
+    opts: GlobalOptions,
+    app_version: str,
+    manifest_url: Option<str>,
+    manifest_file: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = parse_semver_strict(app_version)?
+    if manifest_url.is_some() && manifest_file.is_some() {
+        fail usage_error("check-updates: choose either --manifest-file or --url/--manifest-url, not both")
+    }
+    let sdk_info: Option<(str, str)> = match (try resolve_sdk_or_workspace_root(opts)) {
+        .Ok(.Some(r)) => {
+            if is_sdk_dir(r) {
+                match (try read_sdk_manifest(r)) {
+                    .Ok(m) => .Some((m.sdk_version, m.shader_namespace))
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let current = factory_json.UpdateCurrent {
+        app_version: app_version.clone()
+        sdk_version: match sdk_info { .Some((v, _)) => .Some(v.clone()), .None => .None }
+        shader_namespace: match sdk_info { .Some((_, ns)) => .Some(ns.clone()), .None => .None }
+    }
+
+    let raw_json: Option<str> = match manifest_file {
+        .Some(fp) => {
+            let text = try {
+                factory_report.read_text_bounded_nofollow(resolve_cli_read_path(fp), MAX_UPDATE_MANIFEST_BYTES)?
+            } catch {
+                e => fail map_report(e)
+            }
+            .Some(text)
+        }
+        .None => {
+            let url_opt: Option<str> = match manifest_url {
+                .Some(u) => .Some(u.clone())
+                .None => env_non_empty("PORT_UPDATE_URL")
+            }
+            match url_opt {
+                .Some(url) => {
+                    if !url.starts_with("https://") {
+                        fail usage_error("check-updates: release manifest URL requires https://")
+                    }
+                    match (try run_tool_status("/usr/bin/curl", [
+                        "-q", "--silent", "--fail", "--location", "--proto", "=https",
+                        "--max-time", "20", "--max-filesize", "1048576", "--url", url,
+                    ])) {
+                        .Ok(out) if output_exit_code(out) == 0i32 => .Some(out.stdout)
+                        _ => {
+                            let rep = factory_json.CheckUpdatesReport { status: .Unavailable, current, latest: .None }
+                            if opts.json {
+                                let v = parse_report_json_val(rep.to_json())?
+                                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("check-updates", move v), opts.pretty)
+                            }
+                            return CliOutput.ok_text("status: unavailable (app=$app_version)\n")
+                        }
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+
+    let rep: factory_json.CheckUpdatesReport = match raw_json {
+        .None => factory_json.CheckUpdatesReport { status: .NotConfigured, current, latest: .None }
+        .Some(text) => {
+            let parsed_v = parse_report_json_val(text)?
+            let rel = parse_update_release(parsed_v)?
+            let app_upd = semver_is_newer(rel.version, app_version)?
+            let sdk_upd = match rel.runtime_sdk {
+                .Present { value: rsdk } => {
+                    let _ = parse_semver_strict(rsdk.sdk_version)?
+                    match current.sdk_version {
+                        .Some(cv) => semver_is_newer(rsdk.sdk_version, cv)?
+                        .None => true
+                    }
+                }
+                _ => false
+            }
+            let status: factory_json.UpdateStatus = if app_upd && sdk_upd {
+                .BothUpdatesAvailable
+            } else if app_upd {
+                .AppUpdateAvailable
+            } else if sdk_upd {
+                .RuntimeUpdateAvailable
+            } else {
+                .UpToDate
+            }
+            factory_json.CheckUpdatesReport { status, current, latest: .Some(rel) }
+        }
+    }
+
+    if opts.json {
+        let v = parse_report_json_val(rep.to_json())?
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("check-updates", move v), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    b.push_line("status: ${rep.status.as_str()} (current app=${rep.current.app_version}, sdk=${rep.current.sdk_version ?? "none"})")
+    if rep.latest is .Some(rel) {
+        b.push_line("latest: app=${rel.version} signed=${rel.signed} notarized=${rel.notarized}")
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+priv fn cmd_sdk_install_update(
+    opts: GlobalOptions,
+    archive_raw: str,
+    expected_sha: str,
+    dest_opt: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    if !is_ascii_hex_str(expected_sha, .Some(64u64)) {
+        fail usage_error("sdk-install-update: expected 64 hex SHA-256 digits")
+    }
+    let archive_p = resolve_cli_read_path(archive_raw)
+    if !(factory_doctor.lstat_kind(archive_p) is .Some(.File)) {
+        fail usage_error("sdk-install-update: archive not found or not a regular file: '$archive_raw'")
+    }
+    let raw = try {
+        shader_cache.read_regular_bytes(archive_p, MAX_SDK_TARBALL_BYTES)?
+    } catch {
+        e => fail runtime_error("sdk-install-update: reading '$archive_raw': ${e.message()}")
+    }
+    let actual_sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+    if !std.text.eq_ignore_ascii_case(actual_sha, expected_sha) {
+        fail verify_error("sdk-install-update: archive SHA-256 mismatch (expected $expected_sha, got $actual_sha)")
+    }
+
+    // Decompress gzip if magic matches `1f 8b`; otherwise treat as plain ustar tar.
+    let tar_bytes: Vec<u8> = if raw.len() >= 2u64 && raw[0u64] == 0x1Fu8 && raw[1u64] == 0x8Bu8 {
+        try { std.compress.gzip.decompress(raw.view_of(), MAX_SDK_TARBALL_BYTES)? } catch {
+            e => fail verify_error("sdk-install-update: gzip decompression failed: $e")
+        }
+    } else {
+        raw
+    }
+
+    let base_dir: str = match dest_opt {
+        .Some(d) => parent_dir_of(resolve_or_norm(d))
+        .None => {
+            let home = env_non_empty("HOME") ?? fail runtime_error("sdk-install-update: HOME is unset")
+            std.path.join(home, "Library/Application Support/PortFactory/Runtime")
+        }
+    }
+    try { std.sys.Fs.make_dir_all(base_dir)? } catch {
+        e => fail runtime_error("sdk-install-update: mkdir '$base_dir' failed: ${e.kind}")
+    }
+    let pid = std.sys.Process.pid()
+    let stage = std.path.join(base_dir, ".port-update-stage-$pid")
+    remove_tree_best_effort(stage)
+    fs_remove_tree_quiet(stage)
+    try { std.sys.Fs.make_dir_all(stage)? } catch {
+        e => fail runtime_error("sdk-install-update: mkdir '$stage' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(stage)
+        fs_remove_tree_quiet(stage)
+    }
+
+    let _ = try { factory_doctor.ustar.extract_runtime(tar_bytes.view_of(), stage)? } catch {
+        e => fail verify_error("sdk-install-update: invalid tar archive: ${e.to_string()}")
+    }
+    let runtime_stage = std.path.join(stage, "Runtime")
+    let (_, manifest) = validate_sdk_dir(runtime_stage, false)?
+    let out_dir = match dest_opt {
+        .Some(d) => resolve_or_norm(d)
+        .None => std.path.join(base_dir, manifest.sdk_version)
+    }
+    let current_link = std.path.join(base_dir, "current")
+    if out_dir == current_link {
+        fail usage_error("sdk-install-update: destination must not be 'current'")
+    }
+    if factory_doctor.lstat_kind(out_dir).is_some() {
+        fail usage_error("sdk-install-update: destination already exists: '$out_dir'")
+    }
+    if factory_doctor.lstat_kind(current_link) is .Some(ck) && !(ck is .Symlink) {
+        fail verify_error("sdk-install-update: expected '$current_link' to be a symlink")
+    }
+    let _ = run_tool_checked("/bin/mv", [runtime_stage, out_dir.clone()], "publish Runtime SDK")?
+    if dest_opt.is_none() {
+        let tmp_link = "$current_link.tmp-$pid"
+        let _ = (try std.sys.Fs.remove(tmp_link)).is_ok()
+        let _ = run_tool_checked("/bin/ln", ["-s", out_dir.clone(), tmp_link.clone()], "symlink current SDK")?
+        let _ = run_tool_checked("/bin/mv", ["-f", tmp_link, current_link.clone()], "swap current SDK symlink")?
+    }
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(5)
+        d.str("path", out_dir)
+        d.str("sdk_version", manifest.sdk_version)
+        d.str("shader_namespace", manifest.shader_namespace)
+        d.str("sha256", actual_sha)
+        d.bool("verified", true)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("sdk-install-update", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text("Installed Runtime SDK ${manifest.sdk_version} -> $out_dir (sha256=$actual_sha)\n")
+}
+
+// ---------------------------------------------------------------------------
+// install-msc <FILE.pkg> [--dest DIR]
+// ---------------------------------------------------------------------------
+
+priv fn find_msc_payload_dir(expanded: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(expanded, "Payload/usr/local")
+    if port_manifest.is_regular_file(std.path.join(direct, "lib/libmetalirconverter.dylib")) {
+        return .Some(direct)
+    }
+    let stack: Vec<str> = [expanded.clone()]
+    while !stack.is_empty() {
+        let dir = try { stack.pop()? } catch { NotFound { .. } => break }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for e in entries {
+            let full = std.path.join(dir, e.name)
+            if factory_doctor.lstat_kind(full) is .Some(.Dir) {
+                let cand = std.path.join(full, "usr/local")
+                if port_manifest.is_regular_file(std.path.join(cand, "lib/libmetalirconverter.dylib")) {
+                    return .Some(cand)
+                }
+                stack.push(move full)
+            }
+        }
+    }
+    .None
+}
+
+priv fn verify_msc_sample_mask_symbol(dylib_path: str) needs { std.sys.Process } fails { CmdError } {
+    let out = run_tool_checked("/usr/bin/nm", ["-arch", "arm64", "-gjU", dylib_path.clone()], "nm libmetalirconverter.dylib")?
+    let ok = false
+    port_manifest.for_each_line(out.stdout) { line =>
+        if line.trim() == "_IRCompilerSetSampleMask" { ok = true }
+    }
+    if !ok {
+        fail verify_error("install-msc: incompatible libmetalirconverter.dylib (missing _IRCompilerSetSampleMask)")
+    }
+}
+
+priv fn cmd_install_msc(
+    opts: GlobalOptions,
+    pkg_raw: str,
+    dest_opt: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let pkg = resolve_cli_read_path(pkg_raw)
+    if !(factory_doctor.lstat_kind(pkg) is .Some(.File)) {
+        fail usage_error("install-msc: package not found: '$pkg_raw'")
+    }
+    let sig_out = run_tool_status("/usr/sbin/pkgutil", ["--check-signature", pkg.clone()])?
+    if output_exit_code(sig_out) != 0i32 {
+        fail verify_error("install-msc: pkgutil rejected package (must be signed by Apple): ${format_tool_failure(sig_out)}")
+    }
+    let is_apple_signed = false
+    port_manifest.for_each_line(sig_out.stdout) { line =>
+        if line.trim() == "Status: signed Apple Software" { is_apple_signed = true }
+    }
+    if !is_apple_signed {
+        fail verify_error("install-msc: expected 'Status: signed Apple Software' from pkgutil --check-signature")
+    }
+
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(std.sys.temp_dir(), "pf-msc-expand-$pid")
+    remove_tree_best_effort(tmp)
+    try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        e => fail runtime_error("install-msc: mkdir '$tmp' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(tmp)
+        fs_remove_tree_quiet(tmp)
+    }
+    let expanded = std.path.join(tmp, "expanded")
+    let _ = run_tool_checked("/usr/sbin/pkgutil", ["--expand-full", pkg, expanded.clone()], "pkgutil --expand-full")?
+    let .Some(src) = find_msc_payload_dir(expanded) else {
+        fail verify_error("install-msc: missing Payload/usr/local/lib/libmetalirconverter.dylib in .pkg")
+    }
+    verify_msc_sample_mask_symbol(std.path.join(src, "lib/libmetalirconverter.dylib"))?
+
+    let ver_out = run_tool_checked(std.path.join(src, "bin/metal-shaderconverter"), ["--version"], "metal-shaderconverter --version")?
+    let ver = "unknown"
+    port_manifest.for_each_line(ver_out.stdout) { line =>
+        if ver == "unknown" && line.contains("version") {
+            let toks = factory_report.split_ascii_ws(line)
+            if !toks.is_empty() {
+                ver = toks[toks.len() - 1u64].clone()
+            }
+        }
+    }
+    let dst = match dest_opt {
+        .Some(d) => resolve_or_norm(resolve_cli_read_path(d))
+        .None => {
+            let home = env_non_empty("HOME") ?? fail runtime_error("install-msc: HOME is unset; specify --dest")
+            std.path.join(home, ".local/opt/metal-shaderconverter-$ver")
+        }
+    }
+    let link = std.path.join(parent_dir_of(dst), "metal-shaderconverter")
+    if factory_doctor.lstat_kind(dst) is .Some(.Dir) && !port_manifest.is_regular_file(std.path.join(dst, "lib/libmetalirconverter.dylib")) {
+        fail usage_error("install-msc: refusing to overwrite unrelated destination '$dst'")
+    }
+    let stage = "$dst.tmp-$pid"
+    remove_tree_best_effort(stage)
+    try { std.sys.Fs.make_dir_all(stage)? } catch {
+        e => fail runtime_error("install-msc: mkdir '$stage' failed: ${e.kind}")
+    }
+    defer remove_tree_best_effort(stage)
+    for sub in ["bin", "include", "lib", "share"] {
+        let sdir = std.path.join(src, sub)
+        if port_manifest.is_directory(sdir) {
+            let _ = run_tool_checked("/bin/cp", ["-R", sdir, stage.clone()], "copy MSC $sub")?
+        }
+    }
+    remove_tree_best_effort(dst)
+    let _ = run_tool_checked("/bin/mv", [stage.clone(), dst.clone()], "publish MSC")?
+    if link != dst {
+        match factory_doctor.lstat_kind(link) {
+            .None | .Some(.Symlink) => {
+                let tl = "$link.tmp-$pid"
+                let _ = (try std.sys.Fs.remove(tl)).is_ok()
+                let _ = run_tool_checked("/bin/ln", ["-s", dst.clone(), tl.clone()], "symlink MSC")?
+                let _ = run_tool_checked("/bin/mv", ["-f", tl, link.clone()], "publish MSC symlink")?
+            }
+            _ => {}
+        }
+    }
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(5)
+        d.str("path", dst)
+        d.str("version", ver)
+        d.str("link", link)
+        d.str("verified_symbol", "IRCompilerSetSampleMask")
+        d.bool("verified", true)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("install-msc", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text("Installed Metal Shader Converter $ver -> $dst (symlink: $link)\n")
+}

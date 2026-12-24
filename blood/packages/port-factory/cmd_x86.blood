@@ -115,10 +115,15 @@ priv fn write_output_file_nofollow(dest: str, bytes: [u8]) needs { std.sys.Fs } 
 
 @derive(Eq, Show)
 priv struct AotPrewarmArgs {
-    pe_path: str
+    pe_path: Option<str>
+    manifest: Option<str> = .None
+    game_dir: Option<str> = .None
     out_path: Option<str>
     aot_dir: Option<str>
     dry_run: bool
+    aot_pcmap: bool = false
+    verify: bool = false
+    max_funcs: Option<u64> = .None
     max_blocks: Option<u64>
     max_depth: Option<u32>
     module_name: Option<str>
@@ -130,31 +135,124 @@ priv struct AotPrewarmArgs {
     no_schedule: bool
 }
 
-priv fn cmd_aot_prewarm(
+priv fn discover_manifest_prewarm_targets(
     opts: GlobalOptions,
-    a: AotPrewarmArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
-    let env_threads = resolve_env_aot_threads()?
-    let threads = resolve_prewarm_aot_threads(a.aot_threads, env_threads)
-    let aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
-        lse2_tso: a.aot_lse2
-        opt_region: a.aot_opt
-    })
+    manifest_opt: Option<str>,
+    game_dir_opt: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { CmdError } {
+    let gm_opt: Option<port_manifest.manifest.GameManifest> = match manifest_opt {
+        .Some(mp) => {
+            let rp = resolve_cli_read_path(mp)
+            let loaded = try { port_manifest.manifest.GameManifest.load_file(rp)? } catch {
+                std.sys.IoError { kind, .. } => fail usage_error("failed to read manifest '$mp': $kind")
+                std.Malformed { .. } => fail usage_error("malformed UTF-8 in manifest '$mp'")
+            }
+            .Some(loaded)
+        }
+        .None => .None
+    }
+    let gdir: str = match game_dir_opt {
+        .Some(gd) => resolve_or_norm(resolve_cli_read_path(gd))
+        .None => match manifest_opt {
+            .Some(mp) => {
+                let p = parent_dir_of(resolve_or_norm(resolve_cli_read_path(mp)))
+                let res_game = std.path.join(p, "Game")
+                if port_manifest.is_directory(res_game) { res_game } else { p }
+            }
+            .None => fail usage_error("missing --game-dir")
+        }
+    }
+    if !port_manifest.is_directory(gdir) {
+        fail usage_error("game directory not found: '$gdir'")
+    }
+    let routing = port_manifest.dll_map.DllRoutingTable.new()
+    let primary_exe: Option<str> = match gm_opt {
+        .Some(gm) => match gm.exe {
+            .Some(e) if !e.trim().is_empty() => {
+                let cand = std.path.join(gdir, e.trim().replace("\\", "/"))
+                if port_manifest.is_regular_file(cand) { .Some(cand) } else { .None }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let targets: Vec<str> = []
+    if primary_exe is .Some(pe) {
+        push_unique_str(mut targets, pe)
+        // Walk static PE imports inside `gdir`.
+        let queue: Vec<str> = [pe.clone()]
+        let visited_lower: Set<str> = Set.new()
+        let _ = visited_lower.insert(port_manifest.to_ascii_lower(base_file_name(pe)))
+        let dir_files: Map<str, str> = Map.new()
+        if (try std.sys.Fs.list(parent_dir_of(pe))) is .Ok(ents) {
+            for ent in ents {
+                let full = std.path.join(parent_dir_of(pe), ent.name)
+                if port_manifest.is_regular_file(full) {
+                    dir_files.insert(port_manifest.to_ascii_lower(ent.name), full)
+                }
+            }
+        }
+        while !queue.is_empty() {
+            let cur = try { queue.pop()? } catch { NotFound { .. } => break }
+            let .Ok(raw) = try shader_cache.read_regular_bytes(cur, MAX_X86_PE_BYTES) else { continue }
+            let .Ok(parsed) = try pe_image.Pe.parse(raw.view_of()) else { continue }
+            let .Ok(imps) = try parsed.imports() else { continue }
+            for imp in imps {
+                let dll_l = port_manifest.to_ascii_lower(imp.dll)
+                if !visited_lower.insert(dll_l.clone()) { continue }
+                if routing.is_builtin_override(dll_l) || routing.is_disabled(dll_l) { continue }
+                if dir_files.get_cloned(dll_l) is .Some(dp) {
+                    push_unique_str(mut targets, dp)
+                    queue.push(dp)
+                }
+            }
+        }
+    }
+    let p_dirs: Vec<str> = match gm_opt { .Some(gm) => gm.plugin_dirs.clone(), .None => [] }
+    let b_plugs: Vec<str> = match gm_opt { .Some(gm) => gm.bundled_plugins.clone(), .None => [] }
+    let plugins = port_manifest.plugins.discover_bundled_plugins(
+        gdir,
+        .Some(routing),
+        { _ => false },
+        p_dirs.view_of(),
+        b_plugs.view_of(),
+        primary_exe,
+    )
+    for pl in plugins {
+        push_unique_str(mut targets, pl)
+    }
+    if targets.is_empty() {
+        let pes = collect_pe_files_checked([gdir.clone()], false)?
+        for f in pes { push_unique_str(mut targets, f) }
+    }
+    if targets.is_empty() {
+        let _ = opts
+        fail usage_error("no x86-64 PE32+ modules discovered under '$gdir'")
+    }
+    targets
+}
 
-    let resolved_pe = resolve_cli_read_path(a.pe_path)
+priv fn prewarm_single_pe_file(
+    pe_path: str,
+    a: AotPrewarmArgs,
+    threads: u32,
+    aot_flags: x86_aot_cache.RunnerAotFlags,
+    allow_out_file: bool,
+) -> (x86_aot_cache.PrewarmResult, Option<str>, Option<str>, bool, u64) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
+    let resolved_pe = resolve_cli_read_path(pe_path)
     match factory_doctor.lstat_kind(resolved_pe) {
-        .None => fail usage_error("aot-prewarm: PE file not found: ${a.pe_path}")
-        .Some(.Symlink) => fail usage_error("aot-prewarm: refusing to follow symlink: ${a.pe_path}")
+        .None => fail usage_error("aot-prewarm: PE file not found: $pe_path")
+        .Some(.Symlink) => fail usage_error("aot-prewarm: refusing to follow symlink: $pe_path")
         .Some(.File) => {}
-        .Some(_) => fail usage_error("aot-prewarm: expected regular PE file: ${a.pe_path}")
+        .Some(_) => fail usage_error("aot-prewarm: expected regular PE file: $pe_path")
     }
     let pe_bytes = try {
         shader_cache.read_regular_bytes(resolved_pe, MAX_X86_PE_BYTES)?
     } catch {
-        e => fail runtime_error("reading ${a.pe_path}: ${e.message()}")
+        e => fail runtime_error("reading $pe_path: ${e.message()}")
     }
 
-    let raw_name = a.module_name.clone() ?? base_file_name(a.pe_path)
+    let raw_name = if allow_out_file { a.module_name.clone() ?? base_file_name(pe_path) } else { base_file_name(pe_path) }
     let mod_name = x86_aot_cache.normalize_module_name(raw_name)
     let pre_opts = x86_aot_cache.PrewarmOptions.default()
     pre_opts.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
@@ -163,7 +261,11 @@ priv fn cmd_aot_prewarm(
         aot_format.MAX_CODE,
     )
     pre_opts.threads = threads
-    if a.max_blocks is .Some(mb) { pre_opts.max_blocks = mb }
+    if a.max_blocks is .Some(mb) {
+        pre_opts.max_blocks = mb
+    } else if a.max_funcs is .Some(mf) && mf > 0u64 {
+        pre_opts.max_blocks = mf
+    }
     if a.max_depth is .Some(md) { pre_opts.max_closure_depth = md }
     if a.no_schedule { pre_opts.schedule_layout = false }
 
@@ -205,10 +307,11 @@ priv fn cmd_aot_prewarm(
     }
 
     let output_path: Option<str> = .None
+    let pcmap_path: Option<str> = .None
     let written = false
     if !a.dry_run {
-        match a.out_path {
-            .Some(dest) => {
+        match (allow_out_file, a.out_path) {
+            (true, .Some(dest)) => {
                 if res.bytes.len() > x86_aot_cache.DEFAULT_MAX_AOT_BYTES {
                     fail runtime_error(
                         "aot-prewarm: encoded .aot size ${res.bytes.len()} exceeds limit ${x86_aot_cache.DEFAULT_MAX_AOT_BYTES}",
@@ -217,8 +320,14 @@ priv fn cmd_aot_prewarm(
                 write_output_file_nofollow(dest, res.bytes.view_of())?
                 output_path = .Some(dest.clone())
                 written = true
+                if a.aot_pcmap {
+                    let pm = try { x86_aot_cache.emit_pcmap_for_image(res.name, res.key, res.image)? } catch { e => fail map_aot_cache(e) }
+                    let pmd = "$dest.pcmap"
+                    try { x86_aot_cache.save_pcmap_atomic(pmd, pm)? } catch { e => fail map_aot_cache(e) }
+                    pcmap_path = .Some(move pmd)
+                }
             }
-            .None => {
+            _ => {
                 let store_dir = match a.aot_dir {
                     .Some(dir) => dir.clone()
                     .None => try { x86_aot_cache.resolve_cache_dir()? } catch { e => fail map_aot_cache(e) }
@@ -231,17 +340,95 @@ priv fn cmd_aot_prewarm(
                 let saved = try { store.save_prewarmed(res)? } catch { e => fail map_aot_cache(e) }
                 output_path = .Some(move saved)
                 written = true
+                if a.aot_pcmap {
+                    let pm = try { x86_aot_cache.emit_pcmap_for_image(res.name, res.key, res.image)? } catch { e => fail map_aot_cache(e) }
+                    let pmd = try { x86_aot_cache.pcmap_path_for(store_dir, res.name, res.key)? } catch { e => fail map_aot_cache(e) }
+                    ensure_parent_dir(pmd)?
+                    try { x86_aot_cache.save_pcmap_atomic(pmd, pm)? } catch { e => fail map_aot_cache(e) }
+                    pcmap_path = .Some(move pmd)
+                }
             }
         }
     }
+
+    if a.verify {
+        let decoded = try { aot_format.decode(res.bytes.view_of())? } catch {
+            e => fail verify_error("aot-prewarm --verify failed for ${res.name}: ${format_aot_error(e)}")
+        }
+        try { decoded.image.validate()? } catch {
+            e => fail verify_error("aot-prewarm --verify image invalid for ${res.name}: ${format_aot_error(e)}")
+        }
+        if decoded.key != res.key {
+            fail verify_error("aot-prewarm --verify key mismatch for ${res.name}")
+        }
+        if pcmap_path is .Some(pmd) {
+            let _ = try { x86_aot_cache.load_pcmap(pmd, .Some(res.key))? } catch {
+                e => fail verify_error("aot-prewarm --verify pcmap failed for ${res.name}: ${e.message()}")
+            }
+        }
+    }
+    (res, output_path, pcmap_path, written, profile_entries)
+}
+
+priv fn cmd_aot_prewarm(
+    opts: GlobalOptions,
+    a: AotPrewarmArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
+    let env_threads = resolve_env_aot_threads()?
+    let threads = resolve_prewarm_aot_threads(a.aot_threads, env_threads)
+    let aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
+        lse2_tso: a.aot_lse2
+        opt_region: a.aot_opt
+    })
+
+    if a.pe_path.is_none() {
+        let targets = discover_manifest_prewarm_targets(opts, a.manifest, a.game_dir)?
+        let items_json: Vec<factory_json.JsonValue> = []
+        let text = std.text.Builder.with_capacity(512u64)
+        let total_compiled: u64 = 0u64
+        for tp in targets {
+            let (res, out_p, pm_p, written, _) = prewarm_single_pe_file(tp, a, threads, aot_flags, false)?
+            total_compiled += res.stats.blocks_compiled
+            let key_id = x86_aot_cache.key_id_hex(res.key)
+            if opts.json {
+                let mo = factory_json.JsonObj.with_capacity(8)
+                mo.str("pe_path", tp)
+                mo.str("module_name", res.name)
+                mo.str("key_id", key_id)
+                mo.bool("written", written)
+                mo.opt_str("output_path", out_p)
+                mo.opt_str("pcmap_path", pm_p)
+                mo.u64("blocks_compiled", res.stats.blocks_compiled)
+                mo.u64("aot_bytes", res.bytes.len())
+                items_json.push(mo.build())
+            } else {
+                text.push_line("  - ${res.name} (key=$key_id): blocks=${res.stats.blocks_compiled}, bytes=${res.bytes.len()}, out=${out_p ?? "(dry-run)"}${if pm_p is .Some(p) { ", pcmap=$p" } else { "" }}")
+            }
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(5)
+            o.u64("modules_count", items_json.len())
+            o.u64("total_blocks_compiled", total_compiled)
+            o.bool("aot_pcmap", a.aot_pcmap)
+            o.bool("verified", a.verify)
+            o.val("modules", .Array { items: items_json })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("aot-prewarm", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("=== AOT Prewarm (${targets.len()} module(s), total_blocks=$total_compiled, verified=${a.verify}) ===\n${text.finish()}")
+    }
+
+    let pe_path = a.pe_path ?? ""
+    let (res, output_path, pcmap_path, written, profile_entries) = prewarm_single_pe_file(pe_path, a, threads, aot_flags, true)?
 
     let st = res.stats
     let key_id = x86_aot_cache.key_id_hex(res.key)
     let base_hex = factory_json.fmt_hex_prefixed(res.key.image_base, 16)
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(35)
-        o.str("pe_path", a.pe_path)
+        let o = factory_json.JsonObj.with_capacity(37)
+        o.str("pe_path", pe_path)
         o.str("module_name", res.name)
+        o.opt_str("pcmap_path", pcmap_path)
+        o.bool("verified", a.verify)
         o.str("key_id", key_id)
         o.str("image_base", base_hex)
         o.u64("threads", threads.to_u64())
@@ -363,6 +550,9 @@ priv struct VerifyX86Args {
     pe_path: Option<str>
     max_blocks: u64
     strict: bool
+    oracle: bool = false
+    oracle_dir: Option<str> = .None
+    oracle_sample: Option<str> = .None
 }
 
 priv fn run_verify_pe_mode(
@@ -463,7 +653,18 @@ priv fn run_verify_pe_mode(
 priv fn cmd_verify_x86(
     opts: GlobalOptions,
     a: VerifyX86Args,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if a.oracle || a.oracle_dir.is_some() || a.oracle_sample.is_some() {
+        let oargs: Vec<str> = []
+        if a.oracle_dir is .Some(d) {
+            oargs.push("--dir")
+            oargs.push(d.clone())
+        }
+        if a.oracle_sample is .Some(s) {
+            oargs.push(s.clone())
+        }
+        return cmd_debug_script(opts, "x86_oracle.py", oargs.view_of())?
+    }
     if a.pe_path is .Some(pe_path) {
         return run_verify_pe_mode(opts, a, pe_path)?
     }
@@ -603,4 +804,174 @@ priv fn cmd_verify_x86(
     }
     b.push_line("Summary (mode=$mode, tier=$tier_str): total=$total passed=$passed diverged=$diverged skipped_unsupported=$skipped_unsupported skipped_no_jit=$skipped_no_jit errors=$errors")
     CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// pc-map (alias pcmap): resolve native AOT offsets or `--sample` text via `.pcmap`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PcMapArgs {
+    target: str
+    offsets: Vec<u64>
+    sample_file: Option<str>
+    module_filter: Option<str>
+}
+
+priv fn load_pcmaps_from_target(
+    target_raw: str,
+    module_filter: Option<str>,
+) -> Vec<(str, x86_aot_cache.PcMap)> needs { std.sys.Fs } fails { CmdError } {
+    let resolved = resolve_cli_read_path(target_raw)
+    let filter_l: Option<str> = match module_filter {
+        .Some(f) => .Some(port_manifest.to_ascii_lower(f))
+        .None => .None
+    }
+    let out: Vec<(str, x86_aot_cache.PcMap)> = []
+    match factory_doctor.lstat_kind(resolved) {
+        .None => fail usage_error("pc-map: path not found: '$target_raw'")
+        .Some(.Symlink) => fail usage_error("pc-map: refusing to follow symlink: '$target_raw'")
+        .Some(.File) => {
+            if port_manifest.to_ascii_lower(resolved).ends_with(".aot") {
+                let raw = try { shader_cache.read_regular_bytes(resolved, x86_aot_cache.DEFAULT_MAX_AOT_BYTES)? } catch {
+                    e => fail runtime_error("reading '$target_raw': ${e.message()}")
+                }
+                let dec = try { aot_format.decode(raw.view_of())? } catch { e => fail runtime_error(format_aot_error(e)) }
+                let pm = try { x86_aot_cache.emit_pcmap_for_image(dec.name, dec.key, dec.image)? } catch { e => fail map_aot_cache(e) }
+                out.push((resolved, move pm))
+            } else {
+                let pm = try { x86_aot_cache.load_pcmap(resolved, .None)? } catch { e => fail map_aot_cache(e) }
+                out.push((resolved, move pm))
+            }
+        }
+        .Some(.Dir) => {
+            let dirs: Vec<str> = [resolved.clone()]
+            let sub = std.path.join(resolved, x86_aot_cache.PCMAP_SUBDIR)
+            if port_manifest.is_directory(sub) { dirs.push(sub) }
+            let files: Vec<str> = []
+            for d in dirs {
+                let .Ok(ents) = try std.sys.Fs.list(d) else { continue }
+                for ent in ents {
+                    if !port_manifest.to_ascii_lower(ent.name).ends_with(".pcmap") { continue }
+                    if filter_l is .Some(fl) && !port_manifest.to_ascii_lower(ent.name).contains(fl) { continue }
+                    files.push(std.path.join(d, ent.name))
+                }
+            }
+            files.sort()
+            factory_doctor.dedup_sorted_strs(mut files)
+            for fp in files {
+                let pm = try { x86_aot_cache.load_pcmap(fp, .None)? } catch { e => fail map_aot_cache(e) }
+                if filter_l is .Some(fl) && !port_manifest.to_ascii_lower(pm.module).contains(fl) {
+                    continue
+                }
+                out.push((fp.clone(), move pm))
+            }
+            if out.is_empty() {
+                fail usage_error("pc-map: no .pcmap files found in '$target_raw'")
+            }
+        }
+        .Some(_) => fail usage_error("pc-map: unsupported target '$target_raw'")
+    }
+    out
+}
+
+priv fn cmd_pc_map(opts: GlobalOptions, a: PcMapArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let loaded = load_pcmaps_from_target(a.target, a.module_filter)?
+
+    if a.sample_file is .Some(sp) {
+        let resolved_s = resolve_cli_read_path(sp)
+        let text = try {
+            factory_report.read_text_bounded_nofollow(resolved_s, factory_report.MAX_LOG_BYTES)?
+        } catch {
+            e => fail map_report(e)
+        }
+        let annotated = text
+        for pair in loaded {
+            annotated = x86_aot_cache.resolve_sample_text(pair.1, annotated)
+        }
+        if opts.json {
+            let mods: Vec<str> = []
+            for pair in loaded { mods.push(pair.1.module.clone()) }
+            let d = factory_json.JsonObj.with_capacity(4)
+            d.str("target", a.target)
+            d.str("sample_file", sp)
+            d.str_array("modules", mods)
+            d.str("annotated", annotated)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("pc-map", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text(annotated)
+    }
+
+    let results_json: Vec<factory_json.JsonValue> = []
+    let text = std.text.Builder.with_capacity(256u64)
+    if a.offsets.is_empty() {
+        for pair in loaded {
+            let pm = pair.1
+            if opts.json {
+                let mo = factory_json.JsonObj.with_capacity(5)
+                mo.str("path", pair.0)
+                mo.str("module", pm.module)
+                mo.str("image_base", factory_json.fmt_hex_prefixed(pm.key.image_base, 16u64))
+                mo.u64("banks", pm.banks.len())
+                mo.u64("records", pm.record_count())
+                results_json.push(mo.build())
+            } else {
+                text.push_line("${pm.module}: ${pm.banks.len()} bank(s), ${pm.record_count()} record(s), base=${factory_json.fmt_hex_prefixed(pm.key.image_base, 16u64)} (${pair.0})")
+            }
+        }
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(2)
+            d.str("target", a.target)
+            d.val("pcmaps", .Array { items: results_json })
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("pc-map", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text(text.finish())
+    }
+
+    for off in a.offsets {
+        let hit: Option<(str, u64, u64, u8)> = .None
+        for pair in loaded {
+            let pm = pair.1
+            if x86_aot_cache.lookup_guest_rva(pm, off) is .Some((rva, ilen)) {
+                hit = .Some((pm.module.clone(), pm.key.image_base, rva, ilen))
+                break
+            }
+        }
+        let off_hex = factory_json.fmt_hex_prefixed(off, 1u64)
+        match hit {
+            .Some((mod_name, base, rva, ilen)) => {
+                let rva_hex = factory_json.fmt_hex_prefixed(rva, 1u64)
+                let va_hex = factory_json.fmt_hex_prefixed(std.u64.wrapping_add(base, rva), 16u64)
+                if opts.json {
+                    let ro = factory_json.JsonObj.with_capacity(6)
+                    ro.str("offset", off_hex)
+                    ro.bool("resolved", true)
+                    ro.str("module", mod_name)
+                    ro.str("guest_rva", rva_hex)
+                    ro.str("guest_va", va_hex)
+                    ro.u64("insn_len", ilen.to_u64())
+                    results_json.push(ro.build())
+                } else {
+                    text.push_line("$off_hex -> $mod_name+$rva_hex (va=$va_hex, len=$ilen)")
+                }
+            }
+            .None => {
+                if opts.json {
+                    let ro = factory_json.JsonObj.with_capacity(2)
+                    ro.str("offset", off_hex)
+                    ro.bool("resolved", false)
+                    results_json.push(ro.build())
+                } else {
+                    text.push_line("$off_hex -> (unmapped)")
+                }
+            }
+        }
+    }
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(2)
+        d.str("target", a.target)
+        d.val("lookups", .Array { items: results_json })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("pc-map", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text(text.finish())
 }

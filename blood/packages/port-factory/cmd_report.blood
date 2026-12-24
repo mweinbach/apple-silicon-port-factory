@@ -343,9 +343,10 @@ priv struct EstimateStorageArgs {
     no_duplicates: bool
     max_candidates: Option<u64>
     bink_savings_pct: Option<u8>
+    out_path: Option<str> = .None
 }
 
-priv fn cmd_estimate_storage(opts: GlobalOptions, a: EstimateStorageArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+priv fn cmd_estimate_storage(opts: GlobalOptions, a: EstimateStorageArgs) -> CliOutput needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
     let .Some(profile) = factory_report.StorageOptProfile.parse(a.profile_raw) else {
         fail usage_error("estimate-storage: invalid --profile '${a.profile_raw}' (expected none, lossless, high, compact, full, or balanced)")
     }
@@ -369,17 +370,45 @@ priv fn cmd_estimate_storage(opts: GlobalOptions, a: EstimateStorageArgs) -> Cli
         e => fail map_report(e)
     }
 
+    let space_opt: Option<(u64, u64)> = match a.out_path {
+        .Some(op) => query_fs_space_df(op)
+        .None => .None
+    }
+    let opt_size = if est.total_bytes >= est.estimated_savings_bytes {
+        est.total_bytes - est.estimated_savings_bytes
+    } else {
+        0u64
+    }
+
     if opts.json {
         let base = parse_report_json_val(factory_report.format_storage_estimate_json(est))?
-        let data = append_object_fields(base, [
+        let extra: Vec<factory_json.JsonMember> = [
             member("profile", .Str { value: profile.as_str() }),
-            member("destination_free_bytes_checked", .Bool { value: false }),
-        ])
+            member("destination_free_bytes_checked", .Bool { value: space_opt.is_some() }),
+            member("destination_path", match a.out_path { .Some(op) => .Str { value: op.clone() }, .None => .Null }),
+        ]
+        if space_opt is .Some((free_b, total_b)) {
+            extra.push(member("destination_free_bytes", .UInt { value: free_b }))
+            extra.push(member("destination_total_bytes", .UInt { value: total_b }))
+            extra.push(member("fits_on_destination", .Bool { value: free_b >= est.total_bytes }))
+            extra.push(member("fits_after_optimization", .Bool { value: free_b >= opt_size }))
+        }
+        let data = append_object_fields(base, move extra)
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("estimate-storage", move data), opts.pretty)
     }
 
     let b = std.text.Builder.with_capacity(512)
     b.push_str(factory_report.format_storage_estimate_text(est))
-    b.push_line("Note: read-only local payload estimate (destination free space / APFS clone check not performed).")
+    match (a.out_path, space_opt) {
+        (.Some(op), .Some((free_b, total_b))) => {
+            b.push_line("Destination ($op): ${factory_report.fmt_bytes_human(free_b)} free / ${factory_report.fmt_bytes_human(total_b)} total (fits=${free_b >= est.total_bytes}, fits_optimized=${free_b >= opt_size})")
+        }
+        (.Some(op), .None) => {
+            b.push_line("Note: could not query free space for destination '$op' via df -kP.")
+        }
+        _ => {
+            b.push_line("Note: read-only local payload estimate (pass --out <PATH> to check destination free space).")
+        }
+    }
     CliOutput.ok_text(b.finish())
 }

@@ -93,7 +93,7 @@ priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.
 
 /// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
 /// complete `CliOutput` with canonical exit code, stdout, and stderr.
-pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys } {
+pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
     let parsed = match (try parse_args(args)) {
         .Ok(p) => p
         .Err(e) => {
@@ -115,7 +115,7 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.s
 }
 
 /// Dispatch an already-parsed CLI invocation.
-pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys } {
+pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
     let opts = parsed.opts
     match parsed.command {
         .Help { topic } => {
@@ -153,7 +153,9 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .OpsDb { sync, check, stats, tsv_path } => finish_cmd("ops-db", opts, try cmd_ops_db(opts, sync, check, stats, tsv_path))
         .Stats { search } => finish_cmd("stats", opts, try cmd_stats(opts, search))
         .Compatibility { app_id, store, target } => finish_cmd("compatibility", opts, try cmd_compatibility(opts, app_id, store, target))
-        .AuditGame { path, exe } => finish_cmd("audit-game", opts, try cmd_audit_game(opts, path, exe))
+        .AuditGame { path, exe, init_manifest, manifest_out, force, game_id, game_name } => {
+            finish_cmd("audit-game", opts, try cmd_audit_game(opts, path, exe, init_manifest, manifest_out, force, game_id, game_name))
+        }
         .AnticheatAudit { paths } => finish_cmd("anticheat-audit", opts, try cmd_anticheat_audit(opts, paths))
         .DotnetAudit { paths, strip_r2r } => finish_cmd("dotnet-audit", opts, try cmd_dotnet_audit(opts, paths, strip_r2r))
         .ReportDiff { old_path, new_path } => finish_cmd("report-diff", opts, try cmd_report_diff(opts, old_path, new_path))
@@ -168,8 +170,8 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
             finish_cmd("aot-coverage", opts, try cmd_aot_coverage(opts, pe_path, aot_path, aot_dir, profile_path, max_residuals, strict, as_tsv))
         }
         .MachoInspect { paths, symbols, static_aot } => finish_cmd("macho-inspect", opts, try cmd_macho_inspect(opts, paths, symbols, static_aot))
-        .AotStaticObj { input, out_path, platform, minos, chain_entry_offset_override } => {
-            finish_cmd("aot-static-obj", opts, try cmd_aot_static_obj(opts, input, out_path, platform, minos, chain_entry_offset_override))
+        .AotStaticObj { input, manifest, game_dir, max_funcs, out_path, platform, minos, chain_entry_offset_override } => {
+            finish_cmd("aot-static-obj", opts, try cmd_aot_static_obj(opts, input, manifest, game_dir, max_funcs, out_path, platform, minos, chain_entry_offset_override))
         }
         .BundlePlan { args } => finish_cmd("bundle-plan", opts, try run_bundle_plan(opts, args, .None, .None))
         .BundleApp { args } => {
@@ -178,8 +180,11 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         }
         .IosBundlePlan { args } => finish_cmd("ios-bundle", opts, try cmd_ios_bundle_plan(opts, args))
         .PsoPrewarmPlan { args } => finish_cmd("pso-prewarm", opts, try cmd_pso_prewarm_plan(opts, args))
+        .PsoPrewarmLive { args } => finish_cmd("pso-prewarm", opts, try cmd_pso_prewarm_live(opts, args))
         .ProvisioningInspect { path, bundle_id, udid } => finish_cmd("provisioning-inspect", opts, try cmd_provisioning_inspect(opts, path, bundle_id, udid))
-        .BundleVerify { paths, check_privacy_keys, check_symlinks } => cmd_bundle_verify(opts, paths, check_privacy_keys, check_symlinks)
+        .BundleVerify { paths, check_privacy_keys, check_symlinks, full_hash, run_codesign } => {
+            cmd_bundle_verify(opts, paths, check_privacy_keys, check_symlinks, full_hash, run_codesign)
+        }
         .IosVerify { path, platform, allow_adhoc, check_symlinks } => finish_cmd("ios-verify", opts, try cmd_ios_verify(opts, path, platform, allow_adhoc, check_symlinks))
         .Bundles { dirs } => finish_cmd("bundles", opts, try cmd_bundles(opts, dirs))
         .SteamScan { roots } => finish_cmd("steam-scan", opts, try cmd_steam_scan(opts, roots))
@@ -217,6 +222,38 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .SdkVerify { dir } => finish_cmd("sdk-verify", opts, try cmd_sdk_verify(opts, dir))
         .SdkRefreshManifest { dir } => finish_cmd("sdk-refresh-manifest", opts, try cmd_sdk_refresh_manifest(opts, dir))
         .SteamPostinstall { game_dir, app_id, out_dir } => finish_cmd("steam-postinstall", opts, try cmd_steam_postinstall(opts, game_dir, app_id, out_dir))
+        .PcMap { args } => finish_cmd("pc-map", opts, try cmd_pc_map(opts, args))
+        .ShaderAudit { args } => finish_cmd("shader-audit", opts, try cmd_shader_audit(opts, args))
+        .PsoAudit { args } => finish_cmd("pso-audit", opts, try cmd_pso_audit(opts, args))
+        .FrameAudit { args } => finish_cmd("frame-audit", opts, try cmd_frame_audit(opts, args))
+        .GraphicsAudit { args } => finish_cmd("graphics-audit", opts, try cmd_graphics_audit(opts, args))
+        .ShaderCaptureInspect { source, shader_dirs, pso_dirs, verify_blobs } => {
+            finish_cmd("shader-capture-inspect", opts, try run_capture_inspect_impl("shader-capture-inspect", opts, source, shader_dirs.view_of(), pso_dirs.view_of(), verify_blobs))
+        }
+        .CaptureShaders { source, out_dir, runner, game_dir } => {
+            finish_cmd("capture-shaders", opts, try cmd_capture_shaders(opts, source, out_dir, runner, game_dir))
+        }
+        .ShaderMerge { shader_dirs, pso_dirs, out_dir } => {
+            finish_cmd("shader-merge", opts, try cmd_shader_merge(opts, shader_dirs.view_of(), pso_dirs.view_of(), out_dir))
+        }
+        .SteamSetup { args } => finish_cmd("steam-setup", opts, try cmd_steam_setup(opts, args))
+        .SteamDownload { args } => {
+            let cname = args.command_name.clone()
+            finish_cmd(cname, opts, try cmd_steam_download(opts, args))
+        }
+        .SteamPort { args } => finish_cmd("steam-port", opts, try cmd_steam_port(opts, args))
+        .Accounts { store, loginusers, steam_roots } => {
+            finish_cmd("accounts", opts, try cmd_accounts("accounts", opts, store, loginusers, steam_roots.view_of()))
+        }
+        .CheckUpdates { app_version, manifest_url, manifest_file } => {
+            finish_cmd("check-updates", opts, try cmd_check_updates(opts, app_version, manifest_url, manifest_file))
+        }
+        .SdkInstallUpdate { archive, sha256, dest } => {
+            finish_cmd("sdk-install-update", opts, try cmd_sdk_install_update(opts, archive, sha256, dest))
+        }
+        .InstallMsc { pkg, dest } => finish_cmd("install-msc", opts, try cmd_install_msc(opts, pkg, dest))
+        .OptimizeAssets { args } => finish_cmd("optimize-assets", opts, try cmd_optimize_assets(opts, args))
+        .Bench { args } => finish_cmd("bench", opts, try cmd_bench(opts, args))
     }
 }
 
@@ -1717,10 +1754,144 @@ priv fn select_main_exe(files: [str], exe_hint: Option<str>) -> Option<str> {
     if !files.is_empty() { .Some(files[0].clone()) } else { .None }
 }
 
+priv fn slugify_game_id(raw: str) -> str {
+    let b = std.text.Builder.with_capacity(raw.len())
+    let prev_dash = true
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+            prev_dash = false
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            b.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            b.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = b.finish()
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 { "my-game" } else { s[0..end].clone() }
+}
+
+priv fn escape_toml_basic(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for ch in s.chars() {
+        if ch == 92u32 {
+            b.push_str("\\\\")
+        } else if ch == 34u32 {
+            b.push_str("\\\"")
+        } else if ch == 10u32 {
+            b.push_str("\\n")
+        } else if ch == 13u32 {
+            b.push_str("\\r")
+        } else if ch == 9u32 {
+            b.push_str("\\t")
+        } else {
+            b.push_char(ch)
+        }
+    }
+    b.finish()
+}
+
+priv fn write_starter_game_manifest(
+    root: str,
+    target_path: str,
+    is_dir: bool,
+    main_exe: Option<str>,
+    exe_hint: Option<str>,
+    manifest_out: Option<str>,
+    force: bool,
+    game_id_opt: Option<str>,
+    game_name_opt: Option<str>,
+) -> str needs { std.sys.Fs } fails { CmdError } {
+    let exe_rel: str = match main_exe {
+        .Some(m) => {
+            if is_dir {
+                let nr = std.path.normalize(target_path)
+                let nm = std.path.normalize(m)
+                if port_manifest.strip_prefix_view(nm, "$nr/") is .Some(r) && !r.is_empty() {
+                    r.to_owned()
+                } else {
+                    base_file_name(m)
+                }
+            } else {
+                base_file_name(m)
+            }
+        }
+        .None => match exe_hint { .Some(eh) => eh.clone(), .None => "Game.exe" }
+    }
+    let exe_base = base_file_name(exe_rel)
+    let exe_stem: str = if exe_base.len() > 4u64 && std.text.eq_ignore_ascii_case(exe_base[exe_base.len() - 4u64..exe_base.len()], ".exe") {
+        exe_base[0..exe_base.len() - 4u64].clone()
+    } else {
+        exe_base.clone()
+    }
+    let raw_stem = if is_dir { base_file_name(target_path) } else { exe_stem.clone() }
+    let display_name = match game_name_opt {
+        .Some(n) if !n.trim().is_empty() => n.trim()
+        _ => if !raw_stem.is_empty() && raw_stem != "." { raw_stem.clone() } else { "My Game" }
+    }
+    let game_id = match game_id_opt {
+        .Some(gid) => {
+            let trimmed = gid.trim()
+            if trimmed.is_empty() || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+                fail usage_error("audit-game --id: invalid game identifier '$gid'")
+            }
+            slugify_game_id(trimmed)
+        }
+        .None => slugify_game_id(display_name)
+    }
+    let dest: str = match manifest_out {
+        .Some(mo) => mo.clone()
+        .None => std.path.join(root, "games/$game_id/game.toml")
+    }
+    if path_exists_any(dest) && !force {
+        fail usage_error("audit-game --init-manifest: '$dest' already exists (pass --force to overwrite)")
+    }
+    let safe_dir = factory_bundle.sanitize_app_name(display_name)
+    let folder_name = if safe_dir.is_empty() { game_id.clone() } else { safe_dir }
+    let log_name = "${if exe_stem.is_empty() { game_id.clone() } else { exe_stem }}.log"
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("# Starter target manifest generated by `port-factory audit-game --init-manifest`.")
+    b.push_line("")
+    b.push_line("[app]")
+    b.push_line("id = \"${escape_toml_basic(game_id)}\"")
+    b.push_line("name = \"${escape_toml_basic(display_name)}\"")
+    b.push_line("exe = \"${escape_toml_basic(exe_rel)}\"")
+    b.push_line("win_dir = \"C:\\\\Games\\\\${escape_toml_basic(folder_name)}\"")
+    b.push_line("log_name = \"${escape_toml_basic(log_name)}\"")
+    b.push_line("computer_name = \"WIN64PORT\"")
+    b.push_line("")
+    b.push_line("[runtime]")
+    b.push_line("preferred_base_retry = false")
+    b.push_line("v8_jitless = false")
+    b.push_line("legacy_remedy_migration = false")
+    let content = b.finish()
+    if std.path.parent_view(dest) is .Some(p) && !p.is_empty() {
+        try { std.sys.Fs.make_dir_all(p.to_owned())? } catch {
+            e => fail runtime_error("audit-game --init-manifest: mkdir '$p' failed: ${e.kind}")
+        }
+    }
+    try { shader_cache.write_atomic(dest, std.bytes.of_str(content).view_of())? } catch {
+        e => fail runtime_error("audit-game --init-manifest: write '$dest' failed: ${e.message()}")
+    }
+    dest
+}
+
 priv fn cmd_audit_game(
     opts: GlobalOptions,
     path: str,
     exe_hint: Option<str>,
+    init_manifest: bool,
+    manifest_out: Option<str>,
+    force: bool,
+    game_id_opt: Option<str>,
+    game_name_opt: Option<str>,
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     if !path_exists_any(path) {
         fail usage_error("path not found: $path")
@@ -1881,6 +2052,12 @@ priv fn cmd_audit_game(
         _ => .None
     }
 
+    let manifest_written: Option<str> = if init_manifest {
+        .Some(write_starter_game_manifest(root, path, is_dir, main_exe, exe_hint, manifest_out, force, game_id_opt, game_name_opt)?)
+    } else {
+        .None
+    }
+
     if opts.json {
         let rd_obj = factory_json.JsonObj.with_capacity(4)
         rd_obj.bool("cpu_scan_performed", readiness_rep.cpu_scan_performed)
@@ -1909,9 +2086,10 @@ priv fn cmd_audit_game(
             .None => .Null
         }
 
-        let o = factory_json.JsonObj.with_capacity(19)
+        let o = factory_json.JsonObj.with_capacity(20)
         o.str("path", path)
         o.opt_str("main_exe", main_exe)
+        o.opt_str("manifest_written", manifest_written)
         o.u64("binaries_scanned", files.len())
         o.str("readiness", readiness_label)
         o.bool("instruction_scan_performed", scanned_cpu)
@@ -1948,6 +2126,9 @@ priv fn cmd_audit_game(
     b.push_line("  .NET binaries inspected    : ${dotnet_summary.binaries.len()}")
     b.push_line("  x86-64 decoded insns       : $total_decoded_insns (undecoded_bytes=$total_undecoded_bytes, backend=${x86_audit.decode_backend_name()})")
     b.push_line("  shader_scan_performed      : false")
+    if manifest_written is .Some(mw) {
+        b.push_line("  Manifest written           : $mw")
+    }
     for bl in blockers {
         b.push_line("  [BLOCKER] $bl")
     }

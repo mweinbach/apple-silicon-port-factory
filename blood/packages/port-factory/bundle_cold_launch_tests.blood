@@ -1,0 +1,403 @@
+/// End-to-end integration tests covering cold-launch `.app` verification (read-only
+/// bundle + `/usr/bin/env -i` execution, `Contents/Resources/Game` symlink guard,
+/// `--full` hash check, `--bundle-shader-cache` -> `bundle-export` round-trip),
+/// `pc-map` lookup + `--sample`, `frame-audit` on synthetic 8-bit PNGs,
+/// `shader-audit` / `pso-audit` / `graphics-audit` / `shader-capture-inspect` /
+/// `shader-merge`, `accounts` / `store accounts`, `check-updates`, `sdk-install-update`,
+/// `install-msc`, `audit-game --init-manifest`, `estimate-storage --out`,
+/// `optimize-assets`, `steam-*`, and `bench`.
+namespace port_factory
+
+priv fn bcl_chmod_writable_recursive(dir: str) needs { std.sys.Process } {
+    let _ = (try run_tool_status("/bin/chmod", ["-R", "u+w", dir.clone()])).is_ok()
+}
+
+priv fn bcl_make_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bcl_make_dxbc_with_sfi0(flags: u64) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let cb = dxbc_core.ContainerBuilder.new()
+    let sfi = std.bytes.Bytes.new()
+    sfi.push_u64_le(flags)
+    cb.push(dxbc_core.FOURCC_SFI0, sfi.view_of())?
+    cb.finish()?
+}
+
+priv fn bcl_make_dds_16x16_3mips() -> Vec<u8> {
+    let buf = std.bytes.Bytes.zeroed(128u64 + 1024u64 + 256u64 + 64u64)
+    buf.put_u32_le(0u64, 0x2053_4444u32) // "DDS "
+    buf.put_u32_le(4u64, 124u32)
+    buf.put_u32_le(12u64, 16u32)
+    buf.put_u32_le(16u64, 16u32)
+    buf.put_u32_le(20u64, 64u32)
+    buf.put_u32_le(28u64, 3u32)
+    buf.put_u32_le(80u64, 0x41u32)
+    buf.put_u32_le(88u64, 32u32)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    v[128u64 + 1024u64] = 0x5Au8
+    v
+}
+
+priv fn bcl_build_tiny_runner(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, CmdError } {
+    let src_c = std.path.join(root, "bcl_runner.c")
+    let bin = std.path.join(root, "port-runner")
+    write_txt(src_c, "int main(void) { return 0; }\n")?
+    let cc = run_tool_status("xcrun", ["clang", "-arch", "arm64", "-mmacosx-version-min=14.0", src_c, "-o", bin.clone()])?
+    std.r#test.assert_msg(output_exit_code(cc) == 0i32, "clang runner failed: ${cc.stderr}")
+    bin
+}
+
+priv fn bcl_resolve_bundle_exe(app_path: str) -> str needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, factory_doctor.DoctorError } {
+    let xml = std.sys.Fs.read_text(std.path.join(app_path, "Contents/Info.plist"))?
+    let pl = factory_doctor.plist_xml.parse_xml(xml)?
+    let exe_name: str = if pl.as_dict() is .Some(d) && d.get("CFBundleExecutable") is .Some(v) && v.as_str() is .Some(s) {
+        s.to_owned()
+    } else {
+        ""
+    }
+    std.r#test.assert_msg(!exe_name.is_empty(), "missing CFBundleExecutable in $app_path")
+    std.path.join(app_path, "Contents/MacOS/$exe_name")
+}
+
+test "bundle_cold_launch verifies shader cache export read-only env_clear and rejects symlinked game" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        let tmp = std.r#test.TempDir.with_prefix("port_factory_bcl_")?
+        let root = tmp.path().clone()
+        defer {
+            bcl_chmod_writable_recursive(root)
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+
+        let runner = bcl_build_tiny_runner(root)?
+        let game_dir = std.path.join(root, "game")
+        write_bin(std.path.join(game_dir, "demo.exe"), make_test_pe_with_sections(b"\xC3", b"")?)?
+        write_txt(std.path.join(game_dir, "data.bin"), "payload-ok")?
+
+        let sc_src = std.path.join(root, "shader_cache_src")
+        write_bin(std.path.join(sc_src, "test.metallib"), b"MTLB\x00\x00\x00\x00")?
+        write_txt(std.path.join(sc_src, "sub/entry.aw2s"), "dummy")?
+
+        let app_out = std.path.join(root, "ColdDemo.app")
+        let ba = run_args([
+            "bundle-app", game_dir.clone(), "--out", app_out.clone(),
+            "--runner", runner, "--no-prewarm-aot",
+            "--bundle-shader-cache", sc_src, "--json",
+        ])
+        std.r#test.assert_msg(ba.exit_code == 0, "bundle-app failed: ${ba.stdout}\n${ba.stderr}")
+        let ba_env = factory_json.parse_envelope(ba.stdout)?
+        assert ba_env.data.get("game_mode") is .Some(gm) && gm.as_bool() == .Some(true)
+        assert ba_env.data.get("bundled_shader_cache_files") is .Some(bc) && bc.as_u64() == .Some(2u64)
+        assert std.sys.Fs.exists(std.path.join(app_out, "Contents/Resources/ShaderCache/test.metallib"))?
+        assert std.sys.Fs.exists(std.path.join(app_out, "Contents/Resources/ShaderCache/sub/entry.aw2s"))?
+        assert std.sys.Fs.exists(std.path.join(app_out, "Contents/Resources/game.toml"))?
+        assert std.sys.Fs.exists(std.path.join(app_out, "Contents/Info.plist"))?
+
+        // (c) bundle-app -> bundle-export -> bundle-verify --full round-trip.
+        let export_dir = std.path.join(root, "exported")
+        let ex = run_args(["bundle-export", app_out.clone(), export_dir.clone(), "--json"])
+        std.r#test.assert_msg(ex.exit_code == 0, "bundle-export failed: ${ex.stdout}\n${ex.stderr}")
+        let exported_app = std.path.join(export_dir, "ColdDemo.app")
+        let bv_full = run_args(["bundle-verify", exported_app.clone(), "--full", "--json"])
+        std.r#test.assert_msg(bv_full.exit_code == 0, "bundle-verify --full failed: ${bv_full.stdout}\n${bv_full.stderr}")
+
+        // (b) Make exported bundle read-only (chmod -R a-w) and verify + launch under /usr/bin/env -i.
+        let ch = run_tool_checked("/bin/chmod", ["-R", "a-w", exported_app.clone()], "chmod a-w")?
+        let _ = ch
+        let bv_ro = run_args(["bundle-verify", exported_app.clone(), "--full"])
+        std.r#test.assert_msg(bv_ro.exit_code == 0, "read-only bundle-verify failed: ${bv_ro.stdout}\n${bv_ro.stderr}")
+        let exe_path = bcl_resolve_bundle_exe(exported_app)?
+        let cold = run_tool_checked("/usr/bin/env", ["-i", exe_path], "env -i cold launch")?
+        assert output_exit_code(cold) == 0i32
+
+        // Restore write permission, tamper a sealed resource, and confirm --full / codesign catches it.
+        bcl_chmod_writable_recursive(exported_app)
+        write_txt(std.path.join(exported_app, "Contents/Resources/Game/data.bin"), "tampered!!")?
+        let bv_tamper = run_args(["bundle-verify", exported_app.clone(), "--full"])
+        assert bv_tamper.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        // (a) Replace Contents/Resources/Game with both an interior and an escaping symlink -> exit 4.
+        let real_copy = std.path.join(app_out, "Contents/Resources/GameReal")
+        let game_slot = std.path.join(app_out, "Contents/Resources/Game")
+        let _ = run_tool_checked("/bin/mv", [game_slot.clone(), real_copy], "mv Game")?
+        std.sys.Fs.symlink("GameReal", game_slot)?
+        let bv_sym_in = run_args(["bundle-verify", app_out.clone(), "--no-codesign", "--json"])
+        std.r#test.assert_msg(bv_sym_in.exit_code == factory_json.exit_codes.VERIFICATION_FAILED, "expected interior Game symlink to fail: ${bv_sym_in.stdout}")
+
+        std.sys.Fs.remove(game_slot)?
+        std.sys.Fs.symlink(game_dir, game_slot)?
+        let bv_sym_out = run_args(["bundle-verify", app_out, "--no-codesign", "--json"])
+        std.r#test.assert_msg(bv_sym_out.exit_code == factory_json.exit_codes.VERIFICATION_FAILED, "expected escaping Game symlink to fail: ${bv_sym_out.stdout}")
+    }
+}
+
+test "bundle_cold_launch pc-map aot-prewarm aot-pcmap verify and aot-static-obj raw pe" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        write_bin("/bin/mini.exe", make_test_pe_with_sections(b"\x90\xC3", b"")?)?
+        let ap = run_args(["aot-prewarm", "/bin/mini.exe", "--out", "/out/mini.aot", "--aot-pcmap", "--verify", "--json"])
+        std.r#test.assert_msg(ap.exit_code == 0, "aot-prewarm --aot-pcmap failed: ${ap.stdout}\n${ap.stderr}")
+        let ap_env = factory_json.parse_envelope(ap.stdout)?
+        assert ap_env.data.get("pcmap_path") is .Some(pv) && pv.as_str() == .Some("/out/mini.aot.pcmap")
+        assert std.sys.Fs.exists("/out/mini.aot.pcmap")?
+
+        let pm_hex = run_args(["pc-map", "/out/mini.aot.pcmap", "0x0", "0", "--json"])
+        std.r#test.assert_msg(pm_hex.exit_code == 0, "pc-map hex failed: ${pm_hex.stdout}\n${pm_hex.stderr}")
+        let pm_env = factory_json.parse_envelope(pm_hex.stdout)?
+        assert pm_env.data.get("lookups") is .Some(arr) && arr.as_array() is .Some(items) && items.len() == 2u64
+
+        write_txt("/out/sample.txt", "    10 ???  (in libaot_mini.dylib)  [0x0]\n")?
+        let pm_smp = run_args(["pcmap", "/out", "--sample", "/out/sample.txt"])
+        std.r#test.assert_msg(pm_smp.exit_code == 0, "pc-map --sample failed: ${pm_smp.stdout}\n${pm_smp.stderr}")
+
+        // aot-static-obj directly on a raw PE32+ image.
+        let so = run_args(["aot-static-obj", "/bin/mini.exe", "--out", "/out/mini.aot.o", "--platform", "macos", "--json"])
+        std.r#test.assert_msg(so.exit_code == 0, "aot-static-obj raw PE failed: ${so.stdout}\n${so.stderr}")
+        assert std.sys.Fs.exists("/out/mini.aot.o")?
+    }
+}
+
+test "bundle_cold_launch frame shader pso graphics audits capture inspect and merge" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        // (e) Synthetic 8-bit PNGs: identical vs flickering tile vs all-black.
+        let black_rgb = bcl_make_solid_rgb(16u32, 16u32, 0u8, 0u8, 0u8)
+        write_bin("/frames_black/f0.png", factory_report.encode_png_rgb8(16u32, 16u32, black_rgb.view_of())?)?
+        let fa_blk = run_args(["frame-audit", "/frames_black", "--tile-size", "8", "--json"])
+        std.r#test.assert_msg(fa_blk.exit_code == 0, "frame-audit black failed: ${fa_blk.stdout}\n${fa_blk.stderr}")
+        assert fa_blk.stdout.contains("blank_or_stuck_frame")
+
+        let f1 = bcl_make_solid_rgb(16u32, 16u32, 100u8, 120u8, 140u8)
+        let f2 = f1.clone()
+        // Add varied per-channel spatial pattern so neither frame is uniform, then toggle top-left 8x8 tile.
+        for y in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let idx = (y * 16u64 + x) * 3u64
+                let rv = ((x * 11u64 + 60u64) % 180u64 + 30u64).to_u8()
+                let gv = ((y * 13u64 + 70u64) % 170u64 + 40u64).to_u8()
+                let bv = (((x + y) * 9u64 + 80u64) % 160u64 + 50u64).to_u8()
+                f1[idx] = rv
+                f1[idx + 1u64] = gv
+                f1[idx + 2u64] = bv
+                f2[idx] = rv
+                f2[idx + 1u64] = gv
+                f2[idx + 2u64] = bv
+                if x < 8u64 && y < 8u64 {
+                    f2[idx] = 240u8
+                    f2[idx + 1u64] = 240u8
+                    f2[idx + 2u64] = 240u8
+                }
+            }
+        }
+        let p1 = factory_report.encode_png_rgb8(16u32, 16u32, f1.view_of())?
+        let p2 = factory_report.encode_png_rgb8(16u32, 16u32, f2.view_of())?
+        write_bin("/frames_ok/0001.png", p1.clone())?
+        write_bin("/frames_ref/0001.png", p1.clone())?
+        let fa_id = run_args(["frame-audit", "/frames_ok", "--ref", "/frames_ref", "--tile-size", "8", "--fail-on", "warn", "--json"])
+        std.r#test.assert_msg(fa_id.exit_code == 0, "frame-audit identical failed: ${fa_id.stdout}\n${fa_id.stderr}")
+
+        write_bin("/frames_flk/0001.png", p1)?
+        write_bin("/frames_flk/0002.png", p2)?
+        let fa_flk = run_args(["frame-audit", "/frames_flk", "--tile-size", "8", "--flicker-thresh", "0.05", "--json"])
+        std.r#test.assert_msg(fa_flk.exit_code == 0, "frame-audit flicker failed: ${fa_flk.stdout}\n${fa_flk.stderr}")
+        assert fa_flk.stdout.contains("flickering_tile")
+
+        // (f) Synthetic DXBC + records.aw2m + records.p2m -> audit, inspect, merge (dedup + blob verify).
+        let dxbc1 = bcl_make_dxbc_with_sfi0(1u64 << 0u64)?
+        let dxbc2 = bcl_make_dxbc_with_sfi0(1u64 << 14u64)?
+        let h1 = shader_types.hash128(dxbc1.view_of())
+        let h2 = shader_types.hash128(dxbc2.view_of())
+        write_bin("/cap1/shader1.dxil", dxbc1.clone())?
+        let sa = run_args(["shader-audit", "/cap1/shader1.dxil", "--json"])
+        std.r#test.assert_msg(sa.exit_code == 0, "shader-audit failed: ${sa.stdout}\n${sa.stderr}")
+        assert sa.stdout.contains("sfi0_doubles")
+
+        let se1 = pso_manifest.ShaderManifestEntry {
+            kind: .Direct3D
+            key: h1
+            dxil_hash: h1
+            root_signature: .None
+            local_root_signature: .None
+            entry_point: .None
+            expected_stage: .Some(.Compute)
+            options: shader_types.CompileOptions.default()
+        }
+        let se2 = pso_manifest.ShaderManifestEntry {
+            kind: .Direct3D
+            key: h2
+            dxil_hash: h2
+            root_signature: .None
+            local_root_signature: .None
+            entry_point: .None
+            expected_stage: .Some(.Fragment)
+            options: shader_types.CompileOptions.default()
+        }
+        let rec_s1 = pso_manifest.encode_framed_shader_entry(se1)
+        let rec_s2_bytes = std.bytes.Bytes.new()
+        rec_s2_bytes.push_bytes(pso_manifest.encode_framed_shader_entry(se1).view_of())
+        rec_s2_bytes.push_bytes(pso_manifest.encode_framed_shader_entry(se2).view_of())
+        write_bin("/sdir1/records.aw2m", rec_s1)?
+        write_bin("/sdir1/${pso_manifest.dxil_rel_path(h1)}", dxbc1.clone())?
+        write_bin("/sdir2/records.aw2m", std.bytes.Bytes.into_vec(move rec_s2_bytes))?
+        write_bin("/sdir2/${pso_manifest.dxil_rel_path(h1)}", dxbc1.clone())?
+        write_bin("/sdir2/${pso_manifest.dxil_rel_path(h2)}", dxbc2.clone())?
+
+        let pidx1 = pso_manifest.ManifestIndex.new()
+        let _ = pidx1.insert_recipe(.Compute { rs_hash: shader_types.Hash128.zero(), cs_hash: h1, pin_tg: false, immut_opt: false })
+        write_bin("/pdir1/records.p2m", pidx1.encode_records())?
+        write_bin("/pdir1/${pso_manifest.blob_rel_path(h1)}", dxbc1.clone())?
+
+        let pidx2 = pso_manifest.ManifestIndex.new()
+        let _ = pidx2.insert_recipe(.Compute { rs_hash: shader_types.Hash128.zero(), cs_hash: h1, pin_tg: false, immut_opt: false })
+        let _ = pidx2.insert_recipe(.Compute { rs_hash: shader_types.Hash128.zero(), cs_hash: h2, pin_tg: false, immut_opt: false })
+        write_bin("/pdir2/records.p2m", pidx2.encode_records())?
+        write_bin("/pdir2/${pso_manifest.blob_rel_path(h1)}", dxbc1)?
+        write_bin("/pdir2/${pso_manifest.blob_rel_path(h2)}", dxbc2)?
+
+        let pa = run_args(["pso-audit", "/pdir1", "--verify-blobs", "--json"])
+        std.r#test.assert_msg(pa.exit_code == 0, "pso-audit failed: ${pa.stdout}\n${pa.stderr}")
+
+        let sci = run_args(["shader-capture-inspect", "--shader-dir", "/sdir1", "--pso-dir", "/pdir1", "--verify-blobs", "--json"])
+        std.r#test.assert_msg(sci.exit_code == 0, "shader-capture-inspect failed: ${sci.stdout}\n${sci.stderr}")
+
+        let sm = run_args(["shader-merge", "--shader-dir", "/sdir1", "--shader-dir", "/sdir2", "--pso-dir", "/pdir1", "--pso-dir", "/pdir2", "--out", "/merged", "--json"])
+        std.r#test.assert_msg(sm.exit_code == 0, "shader-merge failed: ${sm.stdout}\n${sm.stderr}")
+        let sm_env = factory_json.parse_envelope(sm.stdout)?
+        assert sm_env.data.get("streams") is .Some(st) && st.as_array() is .Some(sa_items) && sa_items.len() == 2u64
+        // Verify dedup: 3 supplied -> 2 unique in both streams.
+        let m_srec = pso_manifest.parse_shader_records(std.sys.Fs.read("/merged/shaders/records.aw2m")?.view_of())
+        assert m_srec.clean_tail && m_srec.entries.len() == 2u64
+        let m_prec = pso_manifest.parse_records(std.sys.Fs.read("/merged/pso/records.p2m")?.view_of())
+        assert m_prec.entries.len() == 2u64
+
+        write_txt("/boot.log", "UNIMPLEMENTED foo.dll!Bar\n")?
+        let ga = run_args(["graphics-audit", "/cap1", "/pdir1", "/frames_ok", "--report", "/boot.log", "--json"])
+        std.r#test.assert_msg(ga.exit_code == 0, "graphics-audit failed: ${ga.stdout}\n${ga.stderr}")
+        assert ga.stdout.contains("sfi0_doubles")
+    }
+}
+
+test "bundle_cold_launch accounts check-updates sdk install-msc audit-game init-manifest and steam" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert PORTED_COMMANDS.len() == 83u64
+        assert UNIMPLEMENTED_COMMANDS.len() == 7u64
+
+        // (g) accounts & store accounts on temp loginusers.vdf (using allowlisted test Steam64 ID).
+        let vdf = "\"users\"\n{\n  \"76561198000000001\"\n  {\n    \"AccountName\" \"alice_test\"\n    \"MostRecent\" \"1\"\n  }\n}\n"
+        write_txt("/steam/config/loginusers.vdf", vdf)?
+        let acc = run_args(["accounts", "--loginusers", "/steam/config/loginusers.vdf", "--json"])
+        std.r#test.assert_msg(acc.exit_code == 0, "accounts failed: ${acc.stdout}\n${acc.stderr}")
+        assert acc.stdout.contains("alice_test") && acc.stdout.contains("76561198000000001")
+        let sacc = run_args(["store", "accounts", "--store", "steam", "--loginusers", "/steam/config/loginusers.vdf", "--json"])
+        std.r#test.assert_msg(sacc.exit_code == 0, "store accounts failed: ${sacc.stdout}\n${sacc.stderr}")
+        assert sacc.stdout.contains("alice_test")
+
+        // store switch-account & logout round-trip.
+        assert run_args(["store", "switch-account", "alt_profile", "--store", "steam", "--json"]).exit_code == 0
+        assert read_active_store_account("steam") == "alt_profile"
+        assert run_args(["store", "logout", "--store", "steam", "--json"]).exit_code == 0
+        assert read_active_store_account("steam") == "default"
+
+        // check-updates --manifest-file (app_update_available vs up_to_date vs not_configured).
+        let rel_json = "{\"schema_version\":1,\"version\":\"1.2.0\",\"release_url\":\"https://example.invalid/r\",\"signed\":true,\"notarized\":true}"
+        write_txt("/rel.json", rel_json)?
+        let cu_old = run_args(["check-updates", "--app-version", "0.1.0", "--manifest-file", "/rel.json", "--json"])
+        std.r#test.assert_msg(cu_old.exit_code == 0, "check-updates old failed: ${cu_old.stdout}\n${cu_old.stderr}")
+        assert cu_old.stdout.contains("app_update_available")
+        let cu_cur = run_args(["check-updates", "--app-version", "1.2.0", "--manifest-file", "/rel.json", "--json"])
+        std.r#test.assert_msg(cu_cur.exit_code == 0, "check-updates cur failed: ${cu_cur.stdout}\n${cu_cur.stderr}")
+        assert cu_cur.stdout.contains("up_to_date")
+        let cu_nc = run_args(["check-updates", "--json"])
+        assert cu_nc.exit_code == 0 && cu_nc.stdout.contains("not_configured")
+
+        // sdk-install-update SHA-256 mismatch -> exit 4; install-msc missing -> exit 2.
+        write_bin("/sdk.tar.gz", b"not-a-valid-tar-gz")?
+        let siu = run_args(["sdk-install-update", "/sdk.tar.gz", "--sha256", "0000000000000000000000000000000000000000000000000000000000000000", "--dest", "/sdk_out"])
+        assert siu.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let imsc = run_args(["install-msc", "/missing/MetalShaderConverter.pkg"])
+        assert imsc.exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // audit-game --init-manifest generates valid starter game.toml and refuses overwrite without --force.
+        let ws = "/ws"
+        write_txt("$ws/Cargo.toml", "[workspace]\n")?
+        write_txt("$ws/db/win32_apis.tsv", "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n")?
+        write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
+        write_bin("/mygame/Hero.exe", make_test_pe_with_sections(b"\xC3", b"")?)?
+        let ag = run_args(["audit-game", "/mygame", "--repo", ws.clone(), "--init-manifest", "/out/hero.toml", "--id", "HeroGame", "--name", "Hero Game", "--json"])
+        std.r#test.assert_msg(ag.exit_code == 0, "audit-game --init-manifest failed: ${ag.stdout}\n${ag.stderr}")
+        let toml = std.sys.Fs.read_text("/out/hero.toml")?
+        assert toml.contains("id = \"herogame\"") && toml.contains("name = \"Hero Game\"") && toml.contains("exe = \"Hero.exe\"")
+        assert run_args(["audit-game", "/mygame", "--repo", ws.clone(), "--init-manifest", "/out/hero.toml"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["audit-game", "/mygame", "--repo", ws, "--init-manifest", "/out/hero.toml", "--force"]).exit_code == 0
+
+        // steam-setup --check-only (not installed -> exit 4), steam-download --dry-run, steam-port --dry-run.
+        let ss = run_args(["steam-setup", "--check-only", "--json"])
+        assert ss.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let sd = run_args(["steam-download", "42", "--dry-run", "--json"])
+        std.r#test.assert_msg(sd.exit_code == 0, "steam-download --dry-run failed: ${sd.stdout}\n${sd.stderr}")
+        assert sd.stdout.contains("\"executed\":false")
+        let sp = run_args(["steam-port", "42", "--dry-run", "--json"])
+        std.r#test.assert_msg(sp.exit_code == 0, "steam-port --dry-run failed: ${sp.stdout}\n${sp.stderr}")
+        assert sp.stdout.contains("\"executed\":false")
+    }
+}
+
+test "bundle_cold_launch estimate-storage out optimize-assets and bench with stub runner" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+        let tmp = std.r#test.TempDir.with_prefix("port_factory_optb_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let src = std.path.join(root, "payload")
+        write_bin(std.path.join(src, "tex.dds"), bcl_make_dds_16x16_3mips())?
+        write_txt(std.path.join(src, "voice_fr.pak"), "french-audio-data")?
+        write_txt(std.path.join(src, "keep_en.pak"), "english-audio-data")?
+        write_txt(std.path.join(src, "vc_redist.x64.exe"), "redist")?
+
+        let es = run_args(["estimate-storage", src.clone(), "--out", root.clone(), "--json"])
+        std.r#test.assert_msg(es.exit_code == 0, "estimate-storage --out failed: ${es.stdout}\n${es.stderr}")
+
+        let oa_dry = run_args(["optimize-assets", src.clone(), "--max-tex-dim", "8", "--keep-lang", "en", "--json"])
+        std.r#test.assert_msg(oa_dry.exit_code == 0, "optimize-assets --dry-run failed: ${oa_dry.stdout}\n${oa_dry.stderr}")
+        // Default dry-run does not mutate source.
+        assert std.sys.Fs.read(std.path.join(src, "tex.dds"))?.len() == 128u64 + 1024u64 + 256u64 + 64u64
+
+        let opt_out = std.path.join(root, "optimized")
+        let oa_app = run_args([
+            "optimize-assets", src, "--apply", "--out", opt_out.clone(),
+            "--max-tex-dim", "8", "--keep-lang", "en", "--no-hevc-videos", "--json",
+        ])
+        std.r#test.assert_msg(oa_app.exit_code == 0, "optimize-assets --apply failed: ${oa_app.stdout}\n${oa_app.stderr}")
+        let oa_env = factory_json.parse_envelope(oa_app.stdout)?
+        assert oa_env.data.get("dds_rewritten") is .Some(dr) && dr.as_u64() == .Some(1u64)
+        assert std.sys.Fs.read(std.path.join(opt_out, "tex.dds"))?.len() == 128u64 + 256u64 + 64u64
+
+        // bench --pe with stub runner script emitting BENCH_RESULT (no-compare, baseline pass, baseline fail).
+        let pe = std.path.join(root, "dummy.exe")
+        write_bin(pe, make_test_pe_with_sections(b"\xC3", b"")?)?
+        let stub_runner = std.path.join(root, "stub_runner.sh")
+        write_txt(stub_runner, "#!/bin/sh\necho 'BENCH_RESULT name=dummy median_ms=10.0 min_ms=9.5 max_ms=10.5 iters=1 unit=MiB/s throughput=100.0 checksum=deadbeef'\n")?
+        let _ = run_tool_checked("/bin/chmod", ["+x", stub_runner.clone()], "chmod stub runner")?
+
+        let b_nc = run_args(["bench", "--pe", pe.clone(), "--runner", stub_runner.clone(), "--iters", "1", "--no-compare", "--no-out", "--json"])
+        std.r#test.assert_msg(b_nc.exit_code == 0, "bench --no-compare failed: ${b_nc.stdout}\n${b_nc.stderr}")
+        let chip = detect_host_chip()
+        let base_ok = std.path.join(root, "base_ok.json")
+        write_txt(base_ok, "{\"schema_version\":1,\"chips\":{\"$chip\":{\"aot\":{\"dummy\":10.0}}}}")?
+        let b_ok = run_args(["bench", "--pe", pe.clone(), "--runner", stub_runner.clone(), "--iters", "1", "--baseline", base_ok, "--tolerance", "0.10", "--no-out", "--json"])
+        std.r#test.assert_msg(b_ok.exit_code == 0, "bench baseline pass failed: ${b_ok.stdout}\n${b_ok.stderr}")
+        assert b_ok.stdout.contains("\"overall_pass\":true")
+
+        let base_bad = std.path.join(root, "base_bad.json")
+        write_txt(base_bad, "{\"schema_version\":1,\"chips\":{\"$chip\":{\"aot\":{\"dummy\":2.0}}}}")?
+        let b_bad = run_args(["bench", "--pe", pe, "--runner", stub_runner, "--iters", "1", "--baseline", base_bad, "--tolerance", "0.10", "--no-out", "--json"])
+        assert b_bad.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert b_bad.stdout.contains("\"overall_pass\":false")
+    }
+}

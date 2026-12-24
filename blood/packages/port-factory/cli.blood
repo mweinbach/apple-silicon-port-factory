@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 65] = [
+pub const PORTED_COMMANDS: [str; 83] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -37,6 +37,7 @@ pub const PORTED_COMMANDS: [str; 65] = [
     "aot-coverage",
     "aot-prewarm",
     "aot-sweep",
+    "pc-map",
     "verify-x86",
     "oracle",
     "bisect-runtime",
@@ -58,13 +59,26 @@ pub const PORTED_COMMANDS: [str; 65] = [
     "ios-verify",
     "bundles",
     "steam-scan",
+    "steam-setup",
+    "steam-download",
+    "steam-update",
+    "steam-port",
     "steam-postinstall",
+    "accounts",
     "store",
     "vdf-inspect",
     "frame-report",
     "boot-triage",
     "gpu-audit",
+    "graphics-audit",
+    "shader-audit",
+    "pso-audit",
+    "frame-audit",
+    "shader-capture-inspect",
+    "capture-shaders",
+    "shader-merge",
     "estimate-storage",
+    "optimize-assets",
     "shader-formats",
     "shader-inspect",
     "shader-convert",
@@ -75,46 +89,31 @@ pub const PORTED_COMMANDS: [str; 65] = [
     "sdk-info",
     "sdk-verify",
     "sdk-refresh-manifest",
+    "sdk-install-update",
+    "check-updates",
+    "install-msc",
+    "bench",
     "knobs",
     "status",
 ]
 
 /// Ported canonical commands whose live/mutating/device modes remain honestly gated (exit 2).
-pub const PARTIAL_MODE_COMMANDS: [str; 4] = [
+pub const PARTIAL_MODE_COMMANDS: [str; 3] = [
     "ios-bundle (--plan)",
-    "pso-prewarm (--plan)",
-    "store (list-installed/status/info)",
+    "store (local/offline + DepotDownloader/legendary)",
     "boot-triage (--log-file)",
 ]
 
 /// Canonical recognized subcommands still unimplemented in standalone Blood
 /// `port-factory` (each exits `2` with an explicit reason from `unimplemented_reason`).
-pub const UNIMPLEMENTED_COMMANDS: [str; 25] = [
-    "steam-port",
-    "steam-setup",
-    "steam-update",
-    "steam-download",
+pub const UNIMPLEMENTED_COMMANDS: [str; 7] = [
     "aot",
     "aot-crate",
-    "pc-map",
-    "graphics-audit",
-    "shader-audit",
-    "pso-audit",
     "cubin-audit",
-    "frame-audit",
-    "optimize-assets",
-    "accounts",
     "launcher",
     "launcher-app",
-    "shader-capture-inspect",
-    "capture-shaders",
-    "shader-merge",
     "scaffold-op",
     "scaffold-dll",
-    "check-updates",
-    "sdk-install-update",
-    "install-msc",
-    "bench",
 ]
 
 /// Global options accepted before or after any subcommand.
@@ -139,7 +138,15 @@ pub enum Command {
     OpsDb { sync: bool, check: bool, stats: bool, tsv_path: Option<str> }
     Stats { search: Option<str> }
     Compatibility { app_id: Option<str>, store: Option<str>, target: Option<str> }
-    AuditGame { path: str, exe: Option<str> }
+    AuditGame {
+        path: str
+        exe: Option<str>
+        init_manifest: bool = false
+        manifest_out: Option<str> = .None
+        force: bool = false
+        game_id: Option<str> = .None
+        game_name: Option<str> = .None
+    }
     AnticheatAudit { paths: Vec<str> }
     DotnetAudit { paths: Vec<str>, strip_r2r: Option<str> }
     ReportDiff { old_path: str, new_path: str }
@@ -161,7 +168,10 @@ pub enum Command {
     }
     MachoInspect { paths: Vec<str>, symbols: bool, static_aot: bool }
     AotStaticObj {
-        input: str
+        input: Option<str>
+        manifest: Option<str> = .None
+        game_dir: Option<str> = .None
+        max_funcs: Option<u64> = .None
         out_path: Option<str>
         platform: str
         minos: Option<str>
@@ -171,8 +181,9 @@ pub enum Command {
     BundleApp { args: BundleAppArgs }
     IosBundlePlan { args: IosBundlePlanArgs }
     PsoPrewarmPlan { args: PsoPrewarmPlanArgs }
+    PsoPrewarmLive { args: PsoPrewarmLiveArgs }
     ProvisioningInspect { path: str, bundle_id: Option<str>, udid: Option<str> }
-    BundleVerify { paths: Vec<str>, check_privacy_keys: bool, check_symlinks: bool }
+    BundleVerify { paths: Vec<str>, check_privacy_keys: bool, check_symlinks: bool, full_hash: bool = false, run_codesign: bool = true }
     IosVerify { path: str, platform: str, allow_adhoc: bool, check_symlinks: bool }
     Bundles { dirs: Vec<str> }
     SteamScan { roots: Vec<str> }
@@ -213,6 +224,23 @@ pub enum Command {
     SdkVerify { dir: str }
     SdkRefreshManifest { dir: str }
     SteamPostinstall { game_dir: str, app_id: str, out_dir: Option<str> }
+    PcMap { args: PcMapArgs }
+    ShaderAudit { args: ShaderAuditArgs }
+    PsoAudit { args: PsoAuditArgs }
+    FrameAudit { args: FrameAuditArgs }
+    GraphicsAudit { args: GraphicsAuditArgs }
+    ShaderCaptureInspect { source: Option<str>, shader_dirs: Vec<str>, pso_dirs: Vec<str>, verify_blobs: bool }
+    CaptureShaders { source: str, out_dir: Option<str>, runner: Option<str>, game_dir: Option<str> }
+    ShaderMerge { shader_dirs: Vec<str>, pso_dirs: Vec<str>, out_dir: str }
+    SteamSetup { args: SteamSetupArgs }
+    SteamDownload { args: SteamDownloadArgs }
+    SteamPort { args: SteamPortArgs }
+    Accounts { store: Option<str>, loginusers: Option<str>, steam_roots: Vec<str> }
+    CheckUpdates { app_version: str, manifest_url: Option<str>, manifest_file: Option<str> }
+    SdkInstallUpdate { archive: str, sha256: str, dest: Option<str> }
+    InstallMsc { pkg: str, dest: Option<str> }
+    OptimizeAssets { args: OptimizeAssetsArgs }
+    Bench { args: BenchArgs }
     Unimplemented { command: str, reason: str }
 }
 
@@ -320,31 +348,13 @@ pub fn canonical_command_name(cmd: str) -> str {
 /// implemented in standalone Blood `port-factory`.
 pub fn unimplemented_reason(canonical: str) -> Option<str> {
     match canonical {
-        "steam-port" => .Some("requires DepotDownloader, port-runner build/linkage, codesign, and bundle export orchestration")
-        "steam-setup" => .Some("requires HTTPS download and installation of DepotDownloader")
-        "steam-update" => .Some("requires network access and DepotDownloader subprocesses")
-        "steam-download" => .Some("requires network access and DepotDownloader subprocesses")
         "aot" => .Some("requires prototype x86-64-to-Rust static AOT compiler (not ported to Blood)")
         "aot-crate" => .Some("requires embeddable Rust AOT crate generator (not ported to Blood)")
-        "pc-map" => .Some("requires .pcmap sidecar decoder and ARM64 AOT re-translator")
-        "graphics-audit" => .Some("requires unified DXIL/DXBC, PSO, CUDA cubin, and PNG frame scanner (use gpu-audit for offline shader-cache/precompile-index/selection/trace audits)")
-        "shader-audit" => .Some("requires DXIL/DXBC SFI0/wave/UAV hazard scanner and optional MSL compiler (use gpu-audit for .aw2s/.aw2e cache audits)")
-        "pso-audit" => .Some("requires records.p2m DXR/blend/mesh preflight auditor")
         "cubin-audit" => .Some("requires CUDA fatbin parser and PTX-to-MSL translator")
-        "frame-audit" => .Some("requires 8-bit PNG decoder and tile flicker/NaN/PSNR analyzer")
-        "optimize-assets" => .Some("requires VideoToolbox HEVC transcoding, DDS mip rewriting, and archive repacking (use estimate-storage for read-only estimation)")
-        "accounts" => .Some("requires session/profile storage and loginusers.vdf parsing")
         "launcher" => .Some("requires interactive HTTP server and launcher web UI")
         "launcher-app" => .Some("requires building and signing ASPF.app via Cargo/Xcode")
-        "shader-capture-inspect" => .Some("requires records.aw2m and records.p2m capture scanner and blob-hash aggregator")
-        "capture-shaders" => .Some("requires launching port-runner or a macOS .app bundle to record live shaders")
-        "shader-merge" => .Some("requires records.aw2m/records.p2m manifest merger and blob verifier")
         "scaffold-op" => .Some("requires Rust OpRecord and AOT lowering codegen templates")
         "scaffold-dll" => .Some("requires Rust Win32 DLL builtin codegen templates")
-        "check-updates" => .Some("requires HTTPS release manifest fetch and Runtime SDK update checker")
-        "sdk-install-update" => .Some("requires Runtime SDK archive extraction and SHA-256 install workflow")
-        "install-msc" => .Some("requires Apple Metal Shader Converter .pkg installer workflow")
-        "bench" => .Some("requires compiling and running Windows x64 guest benchmarks via port-runner")
         _ => .None
     }
 }
@@ -367,7 +377,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "ops-db" => "usage: port-factory ops-db [--sync | --check] [--stats] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nFormat, sync, check, or inspect db/ops_x86_to_arm64.tsv and catalog_stats.\nAlias: sync (equivalent to ops-db --sync).\n"
             "stats" => "usage: port-factory stats [--search QUERY] [--repo DIR] [--json [--pretty]]\n\nPrint repository catalog totals (ops, win32, stubs, compatibility, game profiles).\n  --search QUERY  Case-insensitive substring filter across catalog entries\n"
             "compatibility" => "usage: port-factory compatibility [--app-id ID] [--store steam|epic|local] [--repo DIR] [--json [--pretty]]\n\nRead and validate db/compatibility.tsv and print a table or schema_version 1 envelope.\n  --app-id ID     Query a specific application identifier\n  --store NAME    Restrict/select storefront (steam, epic, or local)\n"
-            "audit-game" => "usage: port-factory audit-game <PATH> [--exe EXE] [--repo DIR] [--json [--pretty]]\n\nRun combined static import, x86-64 scan (x86-decode-ext), runtime-hazard, .NET/CLR, anti-cheat, middleware, and game-profile audit.\nAlias: game-audit.\n"
+            "audit-game" => "usage: port-factory audit-game <PATH> [--exe EXE] [--init-manifest [OUT.toml]] [--id ID] [--name NAME] [--force] [--repo DIR] [--json [--pretty]]\n\nRun combined static import, x86-64 scan (x86-decode-ext), runtime-hazard, .NET/CLR, anti-cheat, middleware, and game-profile audit.\nPass --init-manifest to write a starter game.toml manifest. Alias: game-audit.\n"
             "anticheat-audit" => "usage: port-factory anticheat-audit <PATH...> [--json [--pretty]]\n\nStatic PE-import, section-entropy, instruction-scan (x86-decode-ext), and directory-signature anti-cheat audit.\nExits 5 when a Ring-0 kernel driver blocker is detected.\n"
             "dotnet-audit" => "usage: port-factory dotnet-audit <PATH...> [--strip-r2r OUT_FILE] [--json [--pretty]]\n\nInspect .NET CLR / CoreCLR / ReadyToRun / Unity Mono / IL2CPP binaries.\nAlias: clr-audit.\n"
             "report-diff" => "usage: port-factory report-diff <OLD.json> <NEW.json> [--json [--pretty]]\n\nDiff two port-runner JSON boot reports.\n"
@@ -380,7 +390,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "isa-coverage" => "usage: port-factory isa-coverage <PATH...> [--max-bytes N] [--tsv] [--json [--pretty]]\n\nCompute per-binary static ISA coverage via x86-decode-ext (exhaustive db/isa_coverage.tsv --sync requires iced-x86 + ARM64 lowerer).\n"
             "aot-coverage" => "usage: port-factory aot-coverage <PE> (--aot <FILE.aot> | --aot-dir <DIR>) [--profile <PATH.tsv>] [--max-residuals N] [--strict] [--tsv] [--json [--pretty]]\n\nMeasure .pdata function coverage (and optional profile/*.tsv RVA and weighted-hit coverage) of a PE32+ image by a v5-v9 .aot cache image.\n"
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
-            "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot). When --chain-entry-offset is omitted, uses 0 for pinned .aot images and 16 for unpinned images. Aliases: static-aot-obj, aot-to-o.\n"
+            "aot-static-obj" => "usage: port-factory aot-static-obj (<FILE.aot|FILE.exe|FILE.dll> | --manifest <game.toml>) [--game-dir <DIR>] [--max-funcs <N>] [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot|PE> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file, a raw PE32+ binary, or a game.toml manifest (prewarming automatically when given a PE or manifest). When --chain-entry-offset is omitted, uses 0 for pinned .aot images and 16 for unpinned images. Aliases: static-aot-obj, aot-to-o.\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
             "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--game-mode | --no-game-mode] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--aot-opt] [--aot-lse2] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, pruning dangling/escaping/cyclic symlinks, .DepotDownloader, .DS_Store, and skipped Windows redistributable installers via factory-bundle before signing and bundle-verify, setting LSSupportsGameMode = true by default (--no-game-mode to omit), offline AOT prewarming (default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; --aot-opt enables opt-in optimizing region/loop AOT translation [or PORT_AOT_OPT=1, default off, forwarded to port-runner]; --aot-lse2 enables opt-in LSE2 TSO AOT codegen [or PORT_AOT_LSE2=1, default off, forwarded to port-runner]; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs), codesign, and bundle verification.\n"
             "bundle-export" => "usage: port-factory bundle-export <PATH.app> <DEST_DIR_OR_SSD> [--force] [--json [--pretty]]\n\nVerify a macOS or unpacked iOS .app bundle, stage-copy it (with COPYFILE_DISABLE=1) to the destination folder or external volume, run codesign --verify --deep --strict for macOS bundles, and publish it cleanly. Alias: export-bundle.\n"
@@ -397,18 +407,18 @@ pub fn format_help(topic: Option<str>) -> str {
             "sdk-refresh-manifest" => "usage: port-factory sdk-refresh-manifest <DIR> [--json [--pretty]]\n\nValidate a Runtime SDK directory and atomically rewrite sdk-manifest.json with recomputed file sizes and SHA-256 digests.\n"
             "steam-postinstall" => "usage: port-factory steam-postinstall <GAME_DIR> [--appid <ID>] [--out <DIR> | -o <DIR>] [--json [--pretty]]\n\nScan <GAME_DIR> for *install*.vdf and redistributables, write optional steam_appid.txt (for non-zero numeric AppIDs), and emit steam_registry.tsv.\n"
             "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
-            "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [--platform macos|ios|ios-simulator] [--min-os <VER>] [--namespace <NS>] [--verify-files] [--verify-hashes] [--allow-torn-tail] [--allow-geometry] [--allow-tessellation] [--allow-emulation] [--no-exact-min-os] [--json [--pretty]]\n\nOffline PSO prewarm planner (--plan) via factory-ios-sign (always reports archive_compiled: false). Live Metal 4 MTL4Archive compilation without --plan exits 2.\n"
+            "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [opts]\n       port-factory pso-prewarm [--manifest <DIR|records.p2m>] [--shader-cache <DIR>] [--pso-cache <DIR>] [--game-dir <DIR>] [--verify] [--verify-only] [--verify-blobs] [--inspect] [--allow-torn-tail] [--json [--pretty]]\n\nWith --plan: offline PSO prewarm planner via factory-ios-sign (archive_compiled: false).\nWithout --plan: live Metal 4 MTL4Archive compilation over records.p2m + ShaderCache (reports archive_compiled and skipped unsupported entries honestly).\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
-            "bundle-verify" => "usage: port-factory bundle-verify <PATH.app...> [--no-privacy-keys] [--no-symlinks] [--json [--pretty]]\n\nOffline structural verification of macOS .app bundles (exit 4 on failure; codesign --verify and notarization are not run).\n"
+            "bundle-verify" => "usage: port-factory bundle-verify <PATH.app...> [--full] [--no-codesign] [--no-privacy-keys] [--no-symlinks] [--json [--pretty]]\n\nVerify macOS .app bundle structure, Contents/Resources/Game symlink integrity, optional full CodeResources SHA-256 hashes (--full), and codesign --verify --deep --strict (unless --no-codesign). Exits 4 on failure.\n"
             "ios-verify" => "usage: port-factory ios-verify <PATH.app> [--platform ios|ios-sim] [--allow-adhoc] [--no-symlinks] [--json [--pretty]]\n\nOffline structural verification of unpacked iOS .app bundles (exit 4 on failure; .ipa ZIP and codesign --verify are not run).\n"
-            "bundles" => "usage: port-factory bundles [--dir <DIR>...] [--repo DIR] [--json [--pretty]]\n\nList packaged .app/.ipa bundles from --dir (or <repo>/out/{apps,ios}). External /Volumes capacity is not scanned.\n"
+            "bundles" => "usage: port-factory bundles [--dir <DIR>...] [--repo DIR] [--json [--pretty]]\n\nList packaged .app/.ipa bundles from --dir, or <repo>/out/{apps,ios} plus mounted external volumes under /Volumes.\n"
             "steam-scan" => "usage: port-factory steam-scan [--root <DIR>...] [--repo DIR] [--json [--pretty]]\n\nRead-only discovery of local Steam libraryfolders.vdf and appmanifest_*.acf files.\n"
-            "store" => "usage: port-factory store <list-installed|status|info> [APP_ID] [--store steam|epic|all] [--steam-root <DIR>...] [--epic-dir <DIR>] [--appinfo <FILE>] [--limit N] [--offset N] [--offline] [--json [--pretty]]\n\nRead-only local Steam/Epic storefront discovery and status. Authenticated/network/mutating operations exit non-zero.\n"
+            "store" => "usage: port-factory store <OP> [ID] [--store steam|epic|all] [--steam-root <DIR>...] [--epic-dir <DIR>] [--loginusers <FILE>] [--appinfo <FILE>] [--user <U>] [--branch <B>] [--dir <D>] [--qr] [--validate] [--check-only] [--dry-run] [--force] [--limit N] [--offset N] [--json [--pretty]]\n\nManage local Steam/Epic storefront manifests, accounts, and DepotDownloader/legendary workflows.\nOperations: list-installed, list-owned, status, info, accounts, login, logout, switch-account, download, verify, update, uninstall, launch-args, dlc, install-tool.\n"
             "vdf-inspect" => "usage: port-factory vdf-inspect <FILE> [--format auto|vdf|acf|libraryfolders|binary|appinfo|epic-item] [--app-id <ID>...] [--json [--pretty]]\n\nRead-only parser for Valve text/binary VDF, Steam .acf, libraryfolders.vdf, appinfo.vdf, and Epic .item manifests.\n"
             "frame-report" => "usage: port-factory frame-report <FILE> [--baseline <FILE>] [--hitch-ms F] [--regression-pct F] [--top N] [--json [--pretty]]\n\nSummarize (and optionally diff against --baseline) a frame breakdown JSON or plain-text frame timing log.\n"
             "boot-triage" => "usage: port-factory boot-triage --log-file <FILE> [--exit-code N] [--summary-only] [--json-out <FILE>] [--repo DIR] [--json [--pretty]]\n\nOffline boot log classification (live headless port-runner execution is not implemented here).\n"
             "gpu-audit" => "usage: port-factory gpu-audit [TARGET...] [--cache <DIR>...] [--selection <FILE>...] [--precompile-index <DIR>...] [--trace <FILE>...] [--verify-files] [--platform macos|ios|ios-simulator] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nOffline audit of Tier-1 shader caches, selection files, sealed precompiled.tsv indices, and D3D12 binary traces.\n"
-            "estimate-storage" => "usage: port-factory estimate-storage <DIR> [--profile none|lossless|high|compact|full|balanced] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--no-duplicates] [--max-candidates N] [--bink-savings-pct N] [--json [--pretty]]\n\nRead-only local payload size and savings estimator (does not query destination free space or devicectl).\n"
+            "estimate-storage" => "usage: port-factory estimate-storage <DIR> [--out <DIR>] [--profile none|lossless|high|compact|full|balanced] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--no-duplicates] [--max-candidates N] [--bink-savings-pct N] [--json [--pretty]]\n\nRead-only local payload size and savings estimator with optional destination free-space check via --out (df -kP).\n"
             "shader-formats" => "usage: port-factory shader-formats [--sync | --check] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nList, verify (--check, exit 4 on drift), or sync (--sync) the canonical 15-format db/shader_formats.tsv catalog.\n"
             "shader-inspect" => "usage: port-factory shader-inspect <FILE_OR_DIR...> [--json [--pretty]]\n\nDetect shader container formats and verify .aw2s cache checksums/metadata (no deep DXIL/DXBC/SPIR-V bytecode reflection).\n"
             "shader-convert" => "usage: port-factory shader-convert <FILE> [--format auto|sm13|dxbc|dxil|spirv|msl|mtlb] [--profile strict|compat|debug-faults] [--entry <NAME>] [--sdk macos|ios|ios-sim] [--std metal3.1|metal3.2|metal4.0|metal4.1] [--metallib | --msl-only] [--out <PATH>] [--json [--pretty]]\n\nTranslate shader bytecode to MSL via shader-hub, or compile to .metallib with --metallib (fails honestly with ToolchainUnavailable when xcrun metal is absent).\n"
@@ -420,9 +430,27 @@ pub fn format_help(topic: Option<str>) -> str {
             "win32-stats" => "usage: port-factory win32-stats [--search <Q>] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nPrint per-category and per-DLL breakdown of db/win32_apis.tsv via factory-catalogs.win32_db.\n"
             "stub-diff" => "usage: port-factory stub-diff [BEFORE [AFTER]] [--check] [--repo DIR] [--json [--pretty]]\n\nDiff db/stub_inventory.tsv against live scanned workspace stubs, compare two static .tsv inventories, or compare two runtime stub JSON snapshots via factory-catalogs.stub_inventory.\n"
             "game-profiles" => "usage: port-factory game-profiles [PE_OR_DIR...] [--sync | --check] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nAudit canonical engine profiles against db/win32_apis.tsv via factory-catalogs.game_profiles and inspect repository games/*/game.toml manifests. Alias: games-audit.\n"
-            "aot-prewarm" => "usage: port-factory aot-prewarm <PE_FILE> [--out <FILE.aot> | --aot-dir <DIR> | --dry-run] [--max-blocks <N>] [--max-depth <N>] [--name <NAME>] [--mapped-base <HEX>] [--aot-threads <N>] [--aot-opt] [--aot-lse2] [--profile <PATH.tsv>] [--no-schedule] [--json [--pretty]]\n\nOffline-prewarm a PE32+ image into a v9 .aot ARM64 cache file via x86-aot-cache (--aot-threads defaults from PORT_AOT_THREADS; 0 = available parallelism). Opt-in flags (both default off for portable output): --aot-opt enables Phase 3 optimizing region/loop translation (or PORT_AOT_OPT=1); --aot-lse2 enables LSE2 TSO atomics (or PORT_AOT_LSE2=1; requires host LSE2/LRCPC2 and SIGBUS alignment fixup handler). Alias: prewarm-aot.\n"
+            "aot-prewarm" => "usage: port-factory aot-prewarm (<PE_FILE> | --manifest <game.toml> | --game-dir <DIR>) [--out <FILE.aot> | --aot-dir <DIR> | --dry-run] [--aot-pcmap] [--verify] [--max-funcs <N>] [--max-blocks <N>] [--max-depth <N>] [--name <NAME>] [--mapped-base <HEX>] [--aot-threads <N>] [--aot-opt] [--aot-lse2] [--profile <PATH.tsv>] [--no-schedule] [--json [--pretty]]\n\nOffline-prewarm a PE32+ image (or manifest/game-dir exe + static imports + bundled plugins) into a v9 .aot ARM64 cache file via x86-aot-cache (--aot-threads defaults from PORT_AOT_THREADS; 0 = available parallelism). Opt-in flags (both default off for portable output): --aot-opt enables Phase 3 optimizing region/loop translation (or PORT_AOT_OPT=1); --aot-lse2 enables LSE2 TSO atomics (or PORT_AOT_LSE2=1; requires host LSE2/LRCPC2 and SIGBUS alignment fixup handler). Pass --aot-pcmap to emit a .pcmap sidecar and --verify to decode-check emitted .aot files. Alias: prewarm-aot.\n"
             "aot-sweep" => "usage: port-factory aot-sweep [--aot-dir <DIR> | <DIR>] [--max-gb <N>] [--max-days <N>] [--json [--pretty]]\n\nEvict expired and least-recently-used .aot cache files (and profile/*.tsv) via x86-aot-cache. Defaults: --max-gb 4 (4 GiB), --max-days 30 (30 days), directory from --aot-dir / PORT_AOT_DIR / ~/Library/Caches/port-factory/aot. Active *.tmp-* staging files younger than 1 hour are preserved. Alias: sweep-aot.\n"
-            "verify-x86" => "usage: port-factory verify-x86 [--corpus] [--fuzz <N>] [--seed <U64>] [--tier 1|2|3|4|all] [--no-chaining] [--json [--pretty]]\n       port-factory verify-x86 <PE_FILE> [--max-blocks <N>] [--strict] [--json [--pretty]]\n\nRun the 4-tier x86-64 differential verifier via x86-verify (exit 0 iff diverged == 0 && errors == 0, else exit 4). Passing a PE file runs a non-executing decode + JIT compile-eligibility audit. --oracle (Rosetta 2) is not implemented (exit 2). Alias: x86-verify.\n"
+            "verify-x86" => "usage: port-factory verify-x86 [--corpus] [--fuzz <N>] [--seed <U64>] [--tier 1|2|3|4|all] [--no-chaining] [--json [--pretty]]\n       port-factory verify-x86 <PE_FILE> [--max-blocks <N>] [--strict] [--json [--pretty]]\n       port-factory verify-x86 --oracle [--oracle-dir <DIR>] [--oracle-sample <FILE>]\n\nRun the 4-tier x86-64 differential verifier via x86-verify (exit 0 iff diverged == 0 && errors == 0, else exit 4). Passing a PE file runs a non-executing decode + JIT compile-eligibility audit. Passing --oracle forwards to tools/debug/x86_oracle.py via python3. Alias: x86-verify.\n"
+            "pc-map" => "usage: port-factory pc-map <PCMAP_OR_DIR> (<HEX_OFFSET...> | --sample <SAMPLE.txt>) [--module <NAME>] [--json [--pretty]]\n\nResolve ARM64 AOT code offsets or macOS sample(1) stacks against .pcmap sidecar files. Alias: pcmap.\n"
+            "shader-audit" => "usage: port-factory shader-audit <TARGET...> [--deep] [--embedded] [--compile-msl] [--profile strict|compat|debug-faults] [--jobs N] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nScan DXIL/DXBC files, records.aw2m manifests, and optional embedded PE shaders for SFI0/wave/UAV/Inf-NaN hazards and native translation gaps.\n"
+            "pso-audit" => "usage: port-factory pso-audit <TARGET...> [--verify-blobs] [--check-native] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nAudit records.p2m PSO manifests for blob integrity, DXR hit-stage collisions, blend/format/mesh readiness, and native coverage.\n"
+            "frame-audit" => "usage: port-factory frame-audit <PNG_OR_DIR...> [--ref <PNG_OR_DIR>] [--tile-size N] [--flicker-thresh F] [--diff-thresh F] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nDecode 8-bit PNG frames and detect blank/stuck frames, black tile outliers, neon NaN blocks, temporal flicker, and A/B reference PSNR/MAE diffs.\n"
+            "graphics-audit" => "usage: port-factory graphics-audit <TARGET...> [--deep] [--embedded] [--compile-msl] [--verify-blobs] [--ref <PNG_OR_DIR>] [--report <FILE>...] [--profile <P>] [--jobs N] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nUnified aggregator running shader-audit, pso-audit, frame-audit, and optional boot-triage report classification. Alias: dx12-audit.\n"
+            "shader-capture-inspect" => "usage: port-factory shader-capture-inspect [<DIR>] [--shader-dir <DIR>...] [--pso-dir <DIR>...] [--verify-blobs] [--json [--pretty]]\n\nInspect captured records.aw2m and records.p2m directories and aggregate stage, format, and hash counts.\n"
+            "capture-shaders" => "usage: port-factory capture-shaders <PE_TOML_OR_APP> [--out <DIR>] [--runner <BIN>] [--game-dir <DIR>] [--json [--pretty]]\n\nLaunch port-runner or a macOS .app bundle with PORT_SHADER_MANIFEST and PORT_PSO_MANIFEST pointed into --out.\n"
+            "shader-merge" => "usage: port-factory shader-merge --out <DIR> [--shader-dir <DIR>...] [--pso-dir <DIR>...] [--json [--pretty]]\n\nMerge and deduplicate multiple records.aw2m and/or records.p2m capture manifests while verifying blob hashes.\n"
+            "steam-setup" => "usage: port-factory steam-setup [--check-only] [--dir <DIR>] [--force] [--archive <ZIP>] [--sha256 <HEX>] [--version <TAG>] [--json [--pretty]]\n\nProbe or install the pinned native Apple Silicon DepotDownloader binary with SHA-256 verification.\n"
+            "steam-download" => "usage: port-factory steam-download <APPID_OR_NAME> [--appid <ID>] [--dir <DIR>] [--user <USER>] [--qr] [--branch <BRANCH>] [--validate] [--check-only] [--dry-run] [--steam-root <DIR>...] [--json [--pretty]]\n\nDownload a Windows x64 Steam depot via DepotDownloader and run steam-postinstall.\n"
+            "steam-update" => "usage: port-factory steam-update <APPID_OR_NAME> [--appid <ID>] [--dir <DIR>] [--user <USER>] [--qr] [--branch <BRANCH>] [--check-only] [--dry-run] [--steam-root <DIR>...] [--json [--pretty]]\n\nUpdate and validate an installed Steam depot via DepotDownloader and run steam-postinstall.\n"
+            "steam-port" => "usage: port-factory steam-port <APPID_OR_NAME> [--appid <ID>] [--dir <DIR>] [--out <APP.app>] [--copy-to <DIR>] [--user <USER>] [--qr] [--branch <BRANCH>] [--validate] [--manifest <TOML>] [--runner <BIN>] [--skip-download] [--static-aot | --no-static-aot] [--no-prewarm-aot] [--dry-run] [--force] [--json [--pretty]]\n\nEnd-to-end Steam port orchestrator: steam-download -> bundle-app -> bundle-verify -> optional bundle-export. Alias: port.\n"
+            "accounts" => "usage: port-factory accounts [--store steam|epic|all] [--loginusers <FILE>] [--steam-root <DIR>...] [--json [--pretty]]\n\nList saved local storefront account profiles and parsed Steam loginusers.vdf entries.\n"
+            "check-updates" => "usage: port-factory check-updates [--app-version <VER>] (--manifest-file <FILE> | --url <URL>) [--runtime-sdk <DIR>] [--json [--pretty]]\n\nCompare current CLI/Runtime SDK versions against a local or HTTPS release manifest JSON file.\n"
+            "sdk-install-update" => "usage: port-factory sdk-install-update <ARCHIVE.tar.gz> --sha256 <HEX> [--dest <DIR>] [--json [--pretty]]\n\nVerify SHA-256 of a Runtime SDK .tar.gz archive, extract safely via ustar, stage atomically, and swap into place.\n"
+            "install-msc" => "usage: port-factory install-msc <PKG> [--dest <DIR>] [--json [--pretty]]\n\nVerify Apple signature and extract an optional Apple Metal Shader Converter .pkg via pkgutil.\n"
+            "optimize-assets" => "usage: port-factory optimize-assets <SRC_DIR> [--dry-run | --apply] [--out <DIR> | --in-place] [--manifest <TOML>] [--profile high|compact|lossless|balanced|full] [--hevc-videos | --no-hevc-videos] [--video-max-height N] [--video-bitrate-kbps N] [--max-tex-dim N] [--strip-unused-dlls | --no-strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--force] [--json [--pretty]]\n\nOptimize game payload storage (VideoToolbox KB2v Bink2 transcoding, DDS mip-cap rewriting, unused DLL/locale/DLC pruning). Defaults to safe --dry-run preview. Aliases: storage-opt, opt-assets.\n"
+            "bench" => "usage: port-factory bench [--mode aot|jit|interp] [--pe <FILE.exe>] [--runner <BIN>] [--only <NAME>...] [--iters N] [--tolerance F] [--baseline <FILE>] [--out <FILE> | --no-out] [--update-baseline] [--no-compare] [--json [--pretty]]\n\nBuild/run Windows x64 guest benchmark workloads via port-runner and compare against a baseline JSON. Alias: benchmark.\n"
             _ => "port-factory: no help available for '$raw'\n\n${format_help(.None)}"
         }
     }
@@ -463,9 +491,10 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  app-audit <path...>                   Inspect PE subsystem, IPC/UI/net/GPU imports & x86-audit summary")
     b.push_line("  isa-coverage <path...> [--tsv]        Per-binary static ISA coverage (x86-decode-ext)")
     b.push_line("  aot-coverage <pe> --aot <file.aot>    Measure .pdata function coverage against a v5-v9 .aot cache")
-    b.push_line("  aot-prewarm <pe> [--out|--aot-dir]    Offline-prewarm a PE32+ image into a v9 .aot cache")
+    b.push_line("  aot-prewarm <pe|--manifest M> [..]    Offline-prewarm PE32+/manifest into v9 .aot (+ --aot-pcmap/--verify)")
     b.push_line("  aot-sweep [--aot-dir D] [--max-gb N]  Evict stale/LRU .aot cache files (defaults: 4 GiB, 30 days)")
-    b.push_line("  verify-x86 [--corpus|--fuzz N|<pe>]   Run 4-tier x86-64 differential verifier (exit 4 on mismatch)")
+    b.push_line("  pc-map <pcmap|dir> <hex...|--sample>  Resolve ARM64 AOT offsets or sample(1) stacks via .pcmap")
+    b.push_line("  verify-x86 [--corpus|--fuzz|--oracle] Run 4-tier x86-64 differential verifier or Rosetta 2 oracle")
     b.push_line("  oracle [args...]                      Replay snapshots on Rosetta 2 (tools/debug/x86_oracle.py)")
     b.push_line("  bisect-runtime [args...]              Run knob matrix / skip bisect (tools/debug/bisect_runtime.py)")
     b.push_line("  live-probe [args...]                  Run PORT_CONTROL_DIR probe (tools/debug/live_probe.py)")
@@ -481,19 +510,32 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  ios-devices                           List connected iOS devices via xcrun devicectl")
     b.push_line("  ios-identities                        List macOS Keychain code-signing identities")
     b.push_line("  ios-install <app> --device <id>       Validate, install, and optionally --launch an iOS .app bundle")
-    b.push_line("  pso-prewarm --plan --manifest M ...   Offline PSO prewarm planner (archive_compiled: false)")
+    b.push_line("  pso-prewarm [--plan] --manifest M ..  Plan or compile Metal 4 MTL4Archive PSOs from records.p2m")
     b.push_line("  provisioning-inspect <file>           Inspect .mobileprovision plist (cms_signature_verified: false)")
-    b.push_line("  bundle-verify <path.app...>           Offline macOS .app structural verification (exit 4 on fail)")
+    b.push_line("  bundle-verify <path.app...> [--full]  Verify macOS .app structure, symlinks, hashes & codesign (exit 4)")
     b.push_line("  ios-verify <path.app>                 Offline iOS .app structural verification (exit 4 on fail)")
-    b.push_line("  bundles [--dir <dir>...]              List packaged .app/.ipa bundles")
+    b.push_line("  bundles [--dir <dir>...]              List packaged .app/.ipa bundles (+ mounted /Volumes)")
     b.push_line("  steam-scan [--root <dir>...]          Read-only local Steam library/ACF discovery")
+    b.push_line("  steam-setup [--check-only]            Probe or install pinned native Apple Silicon DepotDownloader")
+    b.push_line("  steam-download <id> [opts]            Download a Steam depot via DepotDownloader + postinstall")
+    b.push_line("  steam-update <id> [opts]              Update and validate a Steam depot via DepotDownloader")
+    b.push_line("  steam-port <id> [opts]                End-to-end Steam download -> bundle-app -> verify -> export")
     b.push_line("  steam-postinstall <dir> [--appid ID]  Parse installscript.vdf and write steam_registry.tsv")
-    b.push_line("  store <list-installed|status|info>    Read-only local Steam/Epic discovery & status")
+    b.push_line("  accounts [--loginusers <file>]        List saved storefront profiles & Steam loginusers.vdf")
+    b.push_line("  store <op> [id] [--store S]           Manage local Steam/Epic discovery, accounts & tools")
     b.push_line("  vdf-inspect <file> [--format FMT]     Read-only VDF/ACF/libraryfolders/appinfo/Epic .item parser")
     b.push_line("  frame-report <file> [--baseline F]    Summarize or diff frame breakdown JSON / timing logs")
     b.push_line("  boot-triage --log-file <file>         Classify an offline boot log file")
     b.push_line("  gpu-audit [target...]                 Offline shader-cache, selection, precompile-index & trace audit")
-    b.push_line("  estimate-storage <dir> [--profile P]  Read-only local payload size & savings estimate")
+    b.push_line("  graphics-audit <target...>            Unified shader, PSO, frame & optional boot-triage audit")
+    b.push_line("  shader-audit <target...>              Scan DXIL/DXBC/records.aw2m for hazards & translation gaps")
+    b.push_line("  pso-audit <target...>                 Audit records.p2m manifests for integrity & readiness")
+    b.push_line("  frame-audit <png_or_dir...>           Detect PNG blank/black/NaN/flicker & A-B PSNR diffs")
+    b.push_line("  shader-capture-inspect [<dir>]        Inspect records.aw2m + records.p2m stage/format/hash counts")
+    b.push_line("  capture-shaders <src> [--out <dir>]   Launch port-runner/.app with shader & PSO capture env vars")
+    b.push_line("  shader-merge --out <dir> [opts]       Deduplicate & merge records.aw2m/records.p2m manifests")
+    b.push_line("  estimate-storage <dir> [--out <dir>]  Estimate payload size/savings (+ optional df free-space check)")
+    b.push_line("  optimize-assets <dir> [--apply]       Optimize Bink2 (KB2v), DDS mips & prune unused files")
     b.push_line("  shader-formats [--sync|--check]       List, check, or sync db/shader_formats.tsv")
     b.push_line("  shader-inspect <file_or_dir...>       Detect shader formats & verify .aw2s cache records")
     b.push_line("  shader-convert <file> [--metallib]    Translate shader to MSL (or compile .metallib) via shader-hub")
@@ -504,6 +546,10 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  sdk-info                              Inspect resolved Runtime SDK or workspace metadata")
     b.push_line("  sdk-verify <dir>                      Verify Runtime SDK sdk-manifest.json and SHA-256 checksums")
     b.push_line("  sdk-refresh-manifest <dir>            Recompute file sizes and SHA-256 digests in sdk-manifest.json")
+    b.push_line("  sdk-install-update <tgz> --sha256 H   Verify & atomically install a Runtime SDK .tar.gz update")
+    b.push_line("  check-updates --manifest-file <f>     Compare CLI/Runtime SDK semver against a release manifest")
+    b.push_line("  install-msc <pkg> [--dest <dir>]      Verify Apple signature & extract Metal Shader Converter .pkg")
+    b.push_line("  bench [--mode aot|jit|interp] [opts]  Run guest x64 benchmark via port-runner & compare baseline")
     b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
     b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
     b.push_line("")
@@ -814,6 +860,24 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "sdk-verify" => parse_sdk_dir_cmd("sdk-verify", rest, eoo, false, cmd_hints)?
         "sdk-refresh-manifest" => parse_sdk_dir_cmd("sdk-refresh-manifest", rest, eoo, true, cmd_hints)?
         "steam-postinstall" => parse_steam_postinstall(rest, eoo, cmd_hints)?
+        "pc-map" => parse_pc_map(rest, eoo, cmd_hints)?
+        "shader-audit" => parse_shader_audit(rest, eoo, cmd_hints)?
+        "pso-audit" => parse_pso_audit(rest, eoo, cmd_hints)?
+        "frame-audit" => parse_frame_audit(rest, eoo, cmd_hints)?
+        "graphics-audit" => parse_graphics_audit(rest, eoo, cmd_hints)?
+        "shader-capture-inspect" => parse_shader_capture_inspect(rest, eoo, cmd_hints)?
+        "capture-shaders" => parse_capture_shaders(rest, eoo, cmd_hints)?
+        "shader-merge" => parse_shader_merge(rest, eoo, cmd_hints)?
+        "steam-setup" => parse_steam_setup(rest, eoo, cmd_hints)?
+        "steam-download" => parse_steam_download(rest, eoo, "steam-download", false, cmd_hints)?
+        "steam-update" => parse_steam_download(rest, eoo, "steam-update", true, cmd_hints)?
+        "steam-port" => parse_steam_port(rest, eoo, cmd_hints)?
+        "accounts" => parse_accounts(rest, eoo, cmd_hints)?
+        "check-updates" => parse_check_updates(rest, eoo, cmd_hints)?
+        "sdk-install-update" => parse_sdk_install_update(rest, eoo, cmd_hints)?
+        "install-msc" => parse_install_msc(rest, eoo, cmd_hints)?
+        "optimize-assets" => parse_optimize_assets(rest, eoo, cmd_hints)?
+        "bench" => parse_bench(rest, eoo, cmd_hints)?
         _ => {
             fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
         }
@@ -1052,17 +1116,42 @@ priv fn parse_compatibility(rest: [str], eoo: Option<u64>, hints: ScanHints) -> 
 priv fn parse_audit_game(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
     let path: Option<str> = .None
     let exe: Option<str> = .None
+    let init_manifest = false
+    let manifest_out: Option<str> = .None
+    let force = false
+    let game_id: Option<str> = .None
+    let game_name: Option<str> = .None
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
-            if tok == "--exe" {
+            if tok == "--init-manifest" {
+                init_manifest = true
+                if i + 1 < rest.len() && !is_flag_pos(i + 1, eoo, rest[i + 1]) {
+                    let next = rest[i + 1]
+                    let next_is_toml = port_manifest.to_ascii_lower(next).ends_with(".toml")
+                    let has_more_pos = i + 2 < rest.len() && !is_flag_pos(i + 2, eoo, rest[i + 2])
+                    if path.is_some() || next_is_toml || has_more_pos {
+                        set_once_opt(mut manifest_out, "--init-manifest", next.clone(), hints)?
+                        i += 1
+                    }
+                }
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--init-manifest", meta: "<path>" }, hints)? is .Some(val) {
+                init_manifest = true
+                set_once_opt(mut manifest_out, "--init-manifest", move val, hints)?
+            } else if tok == "--force" {
+                force = true
+            } else if tok == "--exe" {
                 let val = take_flag_value(rest, mut i, "--exe", "<exe>", hints)?
                 set_once_opt(mut exe, "--exe", move val, hints)?
             } else if strip_eq_flag(tok, FlagSpec { flag: "--exe", meta: "<exe>" }, hints)? is .Some(val) {
                 set_once_opt(mut exe, "--exe", move val, hints)?
+            } else if take_opt_val(rest, mut i, "--id", "<id>", hints)? is .Some(val) {
+                set_once_opt(mut game_id, "--id", move val, hints)?
+            } else if take_opt_val(rest, mut i, "--name", "<name>", hints)? is .Some(val) {
+                set_once_opt(mut game_name, "--name", move val, hints)?
             } else {
-                fail make_parse_err(hints, "unknown flag '$tok' for audit-game (expected --exe)")
+                fail make_parse_err(hints, "unknown flag '$tok' for audit-game (expected --exe, --init-manifest, --id, --name, or --force)")
             }
         } else if path.is_none() {
             path = .Some(tok.clone())
@@ -1072,9 +1161,9 @@ priv fn parse_audit_game(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
         i += 1
     }
     let .Some(target) = path else {
-        fail make_parse_err(hints, "usage: port-factory audit-game <path> [--exe <exe>]")
+        fail make_parse_err(hints, "usage: port-factory audit-game <path> [--exe <exe>] [--init-manifest [out.toml]] [--id <id>] [--name <name>] [--force]")
     }
-    .AuditGame { path: move target, exe }
+    .AuditGame { path: move target, exe, init_manifest, manifest_out, force, game_id, game_name }
 }
 
 priv fn parse_dotnet_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
@@ -1180,6 +1269,43 @@ priv fn parse_f64_flag(raw: str, flag: str, hints: ScanHints) -> f64 fails { Par
         .Some(v) if v > 0.0 => v
         _ => fail make_parse_err(hints, "invalid $flag value '$raw' (expected positive finite number)")
     }
+}
+
+priv fn parse_f64_nonneg_flag(raw: str, flag: str, hints: ScanHints) -> f64 fails { ParseError } {
+    match factory_report.parse_f64_finite(raw) {
+        .Some(v) if v >= 0.0 => v
+        _ => fail make_parse_err(hints, "invalid $flag value '$raw' (expected non-negative finite number)")
+    }
+}
+
+priv fn parse_u64_hex_always(raw: str, flag: str, hints: ScanHints) -> u64 fails { ParseError } {
+    let trimmed = raw.trim()
+    let digits: view str = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2..trimmed.len()]
+    } else {
+        trimmed[0..trimmed.len()]
+    }
+    if digits.is_empty() {
+        fail make_parse_err(hints, "invalid $flag value '$raw' (expected hexadecimal u64)")
+    }
+    let acc: u64 = 0u64
+    let saw_digit = false
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if b == '_' { continue }
+        let .Some(nib) = std.enc.hex_nibble(b) else {
+            fail make_parse_err(hints, "invalid $flag value '$raw' (expected hexadecimal u64)")
+        }
+        if acc > (std.u64.MAX >> 4) {
+            fail make_parse_err(hints, "invalid $flag value '$raw' (overflows u64)")
+        }
+        acc = (acc << 4) | nib.to_u64()
+        saw_digit = true
+    }
+    if !saw_digit {
+        fail make_parse_err(hints, "invalid $flag value '$raw' (expected hexadecimal u64)")
+    }
+    acc
 }
 
 priv fn parse_scan(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
@@ -1363,6 +1489,9 @@ priv fn parse_aot_static_obj(
 ) -> Command fails { ParseError } {
     let label = if allow_positional_out { "aot-to-o" } else { "aot-static-obj" }
     let input: Option<str> = .None
+    let manifest: Option<str> = .None
+    let game_dir: Option<str> = .None
+    let max_funcs: Option<u64> = .None
     let out_path: Option<str> = .None
     let platform = "ios"
     let minos: Option<str> = .None
@@ -1371,8 +1500,16 @@ priv fn parse_aot_static_obj(
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
-            if tok == "--manifest" || tok == "--game-dir" || tok == "--max-funcs" || tok == "--aot-max-funcs" {
-                fail make_parse_err(hints, "$label $tok is not implemented (run `aot-prewarm` first to compile a PE32+ image to .aot); pass a v5-v9 .aot file")
+            if take_opt_val(rest, mut i, "--manifest", "<game.toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-m", "<game.toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--max-funcs", "<n>", hints)? is .Some(v) {
+                max_funcs = .Some(parse_u64_flag(v, "--max-funcs", hints)?)
+            } else if take_opt_val(rest, mut i, "--aot-max-funcs", "<n>", hints)? is .Some(v) {
+                max_funcs = .Some(parse_u64_flag(v, "--aot-max-funcs", hints)?)
             } else if take_opt_val(rest, mut i, "--out", "<path>", hints)? is .Some(v) {
                 set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "-o", "<path>", hints)? is .Some(v) {
@@ -1400,13 +1537,13 @@ priv fn parse_aot_static_obj(
         }
         i += 1
     }
-    let .Some(inp) = input else {
+    if input.is_none() && manifest.is_none() && game_dir.is_none() {
         if allow_positional_out {
-            fail make_parse_err(hints, "usage: port-factory aot-to-o <in.aot> [<out.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
+            fail make_parse_err(hints, "usage: port-factory aot-to-o <in.aot|pe> [<out.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
         }
-        fail make_parse_err(hints, "usage: port-factory aot-static-obj <file.aot> [--out <file.aot.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
+        fail make_parse_err(hints, "usage: port-factory aot-static-obj (<file.aot|pe> | --manifest <game.toml>) [--game-dir <dir>] [--max-funcs <n>] [--out <file.aot.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
     }
-    .AotStaticObj { input: move inp, out_path, platform, minos, chain_entry_offset_override: chain_entry_opt }
+    .AotStaticObj { input, manifest, game_dir, max_funcs, out_path, platform, minos, chain_entry_offset_override: chain_entry_opt }
 }
 
 priv fn take_sign_identity(rest: [str], mut i: u64, flag: str, hints: ScanHints) -> Option<str> fails { ParseError } {
@@ -1464,6 +1601,7 @@ priv fn parse_bundle_app(
     let aot_opt = false
     let aot_lse2 = false
     let static_exe_base: Option<str> = .None
+    let precompiled_shaders: Option<str> = .None
     let symlink_game = false
     let verify = true
     let codesign_verify = true
@@ -1482,6 +1620,8 @@ priv fn parse_bundle_app(
             } else if tok == "--static-aot" {
                 static_aot = true
                 prewarm_aot = true
+            } else if tok == "--no-static-aot" {
+                static_aot = false
             } else if tok == "--aot-opt" {
                 aot_opt = true
             } else if tok == "--aot-lse2" {
@@ -1532,6 +1672,10 @@ priv fn parse_bundle_app(
             } else if take_opt_val(rest, mut i, "--static-exe-base", "<hex>", hints)? is .Some(v) {
                 let norm = parse_static_exe_base_flag(v, hints)?
                 set_once_opt(mut static_exe_base, "--static-exe-base", move norm, hints)?
+            } else if take_opt_val(rest, mut i, "--precompiled-shaders", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut precompiled_shaders, "--precompiled-shaders", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--bundle-shader-cache", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut precompiled_shaders, "--bundle-shader-cache", move v, hints)?
             } else if take_opt_val(rest, mut i, "--format", "<fmt>", hints)? is .Some(v) {
                 if port_manifest.to_ascii_lower(v) != "app" {
                     fail make_parse_err(hints, "$cmd_name: --format '$v' is not implemented (only 'app' is supported)")
@@ -1572,6 +1716,7 @@ priv fn parse_bundle_app(
             aot_opt
             aot_lse2
             static_exe_base
+            precompiled_shaders
             symlink_game
             verify
             codesign_verify
@@ -1798,11 +1943,15 @@ priv fn parse_bundle_verify(rest: [str], eoo: Option<u64>, hints: ScanHints) -> 
     let paths: Vec<str> = []
     let check_privacy = true
     let check_symlinks = true
+    let full_hash = false
+    let run_codesign = true
     for i in 0..rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--full" || tok == "--full-hash" || tok == "--rehash" {
-                fail make_parse_err(hints, "bundle-verify $tok is not implemented (CodeResources SHA-256 re-hashing is absent in offline factory-bundle verifier)")
+                full_hash = true
+            } else if tok == "--no-codesign" {
+                run_codesign = false
             } else if tok == "--no-privacy-keys" {
                 check_privacy = false
             } else if tok == "--no-symlinks" {
@@ -1815,9 +1964,9 @@ priv fn parse_bundle_verify(rest: [str], eoo: Option<u64>, hints: ScanHints) -> 
         }
     }
     if paths.is_empty() {
-        fail make_parse_err(hints, "usage: port-factory bundle-verify <path.app...> [--no-privacy-keys] [--no-symlinks]")
+        fail make_parse_err(hints, "usage: port-factory bundle-verify <path.app...> [--full] [--no-codesign] [--no-privacy-keys] [--no-symlinks]")
     }
-    .BundleVerify { paths, check_privacy_keys: check_privacy, check_symlinks }
+    .BundleVerify { paths, check_privacy_keys: check_privacy, check_symlinks, full_hash, run_codesign }
 }
 
 priv fn parse_ios_verify(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
@@ -1895,14 +2044,11 @@ priv fn parse_steam_scan(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
 
 priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
     if rest.is_empty() {
-        fail make_parse_err(hints, "usage: port-factory store <list-installed|status|info> [app-id] [--store steam|epic|all]")
+        fail make_parse_err(hints, "usage: port-factory store <op> [app-id] [--store steam|epic|all]")
     }
     let op = rest[0]
     if is_flag_pos(0, eoo, op) {
         fail make_parse_err(hints, "store: missing operation before '$op'")
-    }
-    if store_op_unimplemented_reason(op) is .Some(reason) {
-        fail make_parse_err(hints, reason)
     }
     let id: Option<str> = .None
     let store: Option<str> = .None
@@ -1911,12 +2057,34 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
     let appinfo: Option<str> = .None
     let limit: Option<u64> = .None
     let offset: u64 = 0
+    let loginusers: Option<str> = .None
+    let user: Option<str> = .None
+    let branch = "public"
+    let dir: Option<str> = .None
+    let qr = false
+    let validate = false
+    let check_only = false
+    let dry_run = false
+    let force = false
+    let archive: Option<str> = .None
+    let sha256: Option<str> = .None
+    let version: Option<str> = .None
     let i: u64 = 1
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--offline" {
-                // always offline in standalone port-factory
+                check_only = true
+            } else if tok == "--qr" {
+                qr = true
+            } else if tok == "--validate" || tok == "--repair" {
+                validate = true
+            } else if tok == "--check-only" {
+                check_only = true
+            } else if tok == "--dry-run" {
+                dry_run = true
+            } else if tok == "--force" || tok == "--yes" || tok == "-y" {
+                force = true
             } else if tok == "--progress-json" {
                 fail make_parse_err(hints, "store --progress-json streaming events are not implemented")
             } else if take_opt_val(rest, mut i, "--store", "<steam|epic|all>", hints)? is .Some(v) {
@@ -1927,6 +2095,30 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
                 set_once_opt(mut epic_dir, "--epic-dir", move v, hints)?
             } else if take_opt_val(rest, mut i, "--appinfo", "<file>", hints)? is .Some(v) {
                 set_once_opt(mut appinfo, "--appinfo", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--loginusers", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut loginusers, "--loginusers", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--user", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-u", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--branch", "<branch>", hints)? is .Some(v) {
+                branch = move v
+            } else if take_opt_val(rest, mut i, "-b", "<branch>", hints)? is .Some(v) {
+                branch = move v
+            } else if take_opt_val(rest, mut i, "--dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--archive", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut archive, "--archive", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--sha256", "<hex>", hints)? is .Some(v) {
+                set_once_opt(mut sha256, "--sha256", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--tool-version", "<tag>", hints)? is .Some(v) {
+                set_once_opt(mut version, "--tool-version", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--tag", "<tag>", hints)? is .Some(v) {
+                set_once_opt(mut version, "--tag", move v, hints)?
             } else if take_opt_val(rest, mut i, "--limit", "<n>", hints)? is .Some(v) {
                 limit = .Some(parse_u64_flag(v, "--limit", hints)?)
             } else if take_opt_val(rest, mut i, "--offset", "<n>", hints)? is .Some(v) {
@@ -1942,7 +2134,11 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
         i += 1
     }
     .Store {
-        args: StoreArgs { op: op.clone(), id, store, steam_roots, epic_dir, appinfo, limit, offset }
+        args: StoreArgs {
+            op: op.clone(), id, store, steam_roots, epic_dir, appinfo, limit, offset,
+            loginusers, user, branch, dir, qr, validate, check_only, dry_run, force,
+            archive, sha256, version,
+        }
     }
 }
 
@@ -2139,18 +2335,21 @@ priv fn parse_estimate_storage(rest: [str], eoo: Option<u64>, hints: ScanHints) 
     let no_dups = false
     let max_candidates: Option<u64> = .None
     let bink_pct: Option<u8> = .None
+    let out_path: Option<str> = .None
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--device" {
                 fail make_parse_err(hints, "estimate-storage --device is not implemented (requires xcrun devicectl)")
-            } else if tok == "--out" || tok == "-o" {
-                fail make_parse_err(hints, "estimate-storage --out is not implemented (destination free-space/APFS-clone statvfs check is absent)")
             } else if tok == "--strip-unused-dlls" {
                 strip_unused = true
             } else if tok == "--no-duplicates" {
                 no_dups = true
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "--profile", "<profile>", hints)? is .Some(v) {
                 profile = move v
             } else if take_opt_val(rest, mut i, "--max-tex-dim", "<n>", hints)? is .Some(v) {
@@ -2172,7 +2371,7 @@ priv fn parse_estimate_storage(rest: [str], eoo: Option<u64>, hints: ScanHints) 
         i += 1
     }
     let .Some(d) = dir else {
-        fail make_parse_err(hints, "usage: port-factory estimate-storage <dir> [--profile none|lossless|high|compact|full|balanced]")
+        fail make_parse_err(hints, "usage: port-factory estimate-storage <dir> [--out <dir>] [--profile none|lossless|high|compact|full|balanced]")
     }
     .EstimateStorage {
         args: EstimateStorageArgs {
@@ -2184,6 +2383,7 @@ priv fn parse_estimate_storage(rest: [str], eoo: Option<u64>, hints: ScanHints) 
             no_duplicates: no_dups
             max_candidates
             bink_savings_pct: bink_pct
+            out_path
         }
     }
 }
@@ -2440,9 +2640,14 @@ priv fn parse_game_profiles(rest: [str], eoo: Option<u64>, hints: ScanHints) -> 
 
 priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
     let pe_path: Option<str> = .None
+    let manifest: Option<str> = .None
+    let game_dir: Option<str> = .None
     let out_path: Option<str> = .None
     let aot_dir: Option<str> = .None
     let dry_run = false
+    let aot_pcmap = false
+    let verify = false
+    let max_funcs: Option<u64> = .None
     let max_blocks: Option<u64> = .None
     let max_depth: Option<u32> = .None
     let module_name: Option<str> = .None
@@ -2457,15 +2662,18 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--live"
-                || tok == "--aot-pcmap" || tok == "--with-pso-prewarm" || tok == "--prewarm-shaders"
+                || tok == "--with-pso-prewarm" || tok == "--prewarm-shaders"
                 || tok == "--pso-prewarm" || tok == "--pso-manifest" || tok == "--shader-manifest"
-                || tok == "--shader-cache" || tok == "--pso-cache" || tok == "--verify"
-                || tok == "--manifest" || tok == "--game-dir" || tok == "--max-funcs"
-                || tok == "--aot-max-funcs" || tok == "--jobs" || tok == "-j" || tok == "--runner"
+                || tok == "--shader-cache" || tok == "--pso-cache"
+                || tok == "--jobs" || tok == "-j" || tok == "--runner"
             {
-                fail make_parse_err(hints, "aot-prewarm $tok is not implemented in standalone offline prewarm (live/PSO/manifest orchestration is absent); pass a PE32+ file with --out, --aot-dir, or --dry-run")
+                fail make_parse_err(hints, "aot-prewarm $tok is not implemented in standalone offline prewarm (use `pso-prewarm` separately for PSO compilation)")
             } else if tok == "--dry-run" {
                 dry_run = true
+            } else if tok == "--aot-pcmap" {
+                aot_pcmap = true
+            } else if tok == "--verify" {
+                verify = true
             } else if tok == "--no-schedule" {
                 no_schedule = true
             } else if tok == "--aot-opt" {
@@ -2474,12 +2682,22 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
                 aot_lse2 = true
             } else if take_opt_val(rest, mut i, "--pe", "<pe>", hints)? is .Some(v) {
                 set_once_opt(mut pe_path, "--pe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<game.toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-m", "<game.toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
             } else if take_opt_val(rest, mut i, "--out", "<file.aot>", hints)? is .Some(v) {
                 set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "-o", "<file.aot>", hints)? is .Some(v) {
                 set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "--aot-dir", "<dir>", hints)? is .Some(v) {
                 set_once_opt(mut aot_dir, "--aot-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--max-funcs", "<n>", hints)? is .Some(v) {
+                max_funcs = .Some(parse_u64_flag(v, "--max-funcs", hints)?)
+            } else if take_opt_val(rest, mut i, "--aot-max-funcs", "<n>", hints)? is .Some(v) {
+                max_funcs = .Some(parse_u64_flag(v, "--aot-max-funcs", hints)?)
             } else if take_opt_val(rest, mut i, "--max-blocks", "<n>", hints)? is .Some(v) {
                 max_blocks = .Some(parse_u64_flag(v, "--max-blocks", hints)?)
             } else if take_opt_val(rest, mut i, "--max-depth", "<n>", hints)? is .Some(v) {
@@ -2515,15 +2733,23 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
     if out_path.is_some() && aot_dir.is_some() {
         fail make_parse_err(hints, "aot-prewarm: pass either --out or --aot-dir, not both")
     }
-    let .Some(pe) = pe_path else {
-        fail make_parse_err(hints, "usage: port-factory aot-prewarm <pe-file> [--out <file.aot> | --aot-dir <dir> | --dry-run] [--max-blocks N] [--aot-threads N] [--aot-opt] [--aot-lse2] [--profile <path.tsv>]")
+    if out_path.is_some() && (manifest.is_some() || game_dir.is_some()) {
+        fail make_parse_err(hints, "aot-prewarm: --out is only valid for single-PE mode (use --aot-dir with --manifest/--game-dir)")
+    }
+    if pe_path.is_none() && manifest.is_none() && game_dir.is_none() {
+        fail make_parse_err(hints, "usage: port-factory aot-prewarm (<pe-file> | --manifest <game.toml> | --game-dir <dir>) [--out <file.aot> | --aot-dir <dir> | --dry-run] [--aot-pcmap] [--verify] [--max-funcs N] [--max-blocks N] [--aot-threads N] [--aot-opt] [--aot-lse2] [--profile <path.tsv>]")
     }
     .AotPrewarm {
         args: AotPrewarmArgs {
-            pe_path: move pe
+            pe_path
+            manifest
+            game_dir
             out_path
             aot_dir
             dry_run
+            aot_pcmap
+            verify
+            max_funcs
             max_blocks
             max_depth
             module_name
@@ -2701,15 +2927,8 @@ priv fn parse_precompile_shaders(rest: [str], eoo: Option<u64>, hints: ScanHints
 priv fn parse_verify_x86(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
     for i in 0..rest.len() {
         let tok = rest[i]
-        if is_flag_pos(i, eoo, tok) {
-            if tok == "--oracle" || tok == "--oracle-dir" || tok.starts_with("--oracle-dir=")
-                || tok == "--oracle-sample" || tok.starts_with("--oracle-sample=")
-            {
-                fail make_parse_err(hints, "verify-x86 $tok is not implemented in standalone Blood port-factory (missing Rosetta 2 x86-64 hardware replay harness tools/debug/x86_oracle.py)")
-            }
-            if tok == "--rebuild" {
-                fail make_parse_err(hints, "verify-x86 --rebuild is not applicable (x86-verify is linked directly into standalone Blood port-factory)")
-            }
+        if is_flag_pos(i, eoo, tok) && tok == "--rebuild" {
+            fail make_parse_err(hints, "verify-x86 --rebuild is not applicable (x86-verify is linked directly into standalone Blood port-factory)")
         }
     }
     let corpus = false
@@ -2720,6 +2939,9 @@ priv fn parse_verify_x86(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
     let pe_path: Option<str> = .None
     let max_blocks: u64 = DEFAULT_VERIFY_PE_MAX_BLOCKS
     let strict = false
+    let oracle = false
+    let oracle_dir: Option<str> = .None
+    let oracle_sample: Option<str> = .None
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
@@ -2730,6 +2952,14 @@ priv fn parse_verify_x86(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
                 no_chaining = true
             } else if tok == "--strict" {
                 strict = true
+            } else if tok == "--oracle" {
+                oracle = true
+            } else if take_opt_val(rest, mut i, "--oracle-dir", "<dir>", hints)? is .Some(v) {
+                oracle = true
+                set_once_opt(mut oracle_dir, "--oracle-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--oracle-sample", "<file>", hints)? is .Some(v) {
+                oracle = true
+                set_once_opt(mut oracle_sample, "--oracle-sample", move v, hints)?
             } else if take_opt_val(rest, mut i, "--fuzz", "<n>", hints)? is .Some(v) {
                 fuzz_count = .Some(parse_u64_flag(v, "--fuzz", hints)?)
             } else if take_opt_val(rest, mut i, "--seed", "<u64>", hints)? is .Some(v) {
@@ -2752,7 +2982,7 @@ priv fn parse_verify_x86(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
         fail make_parse_err(hints, "verify-x86: pass either a <pe-path> or --corpus/--fuzz, not both")
     }
     .VerifyX86 {
-        args: VerifyX86Args { corpus, fuzz_count, seed, tier, no_chaining, pe_path, max_blocks, strict }
+        args: VerifyX86Args { corpus, fuzz_count, seed, tier, no_chaining, pe_path, max_blocks, strict, oracle, oracle_dir, oracle_sample }
     }
 }
 
@@ -2764,7 +2994,70 @@ priv fn parse_pso_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
         }
     }
     if !saw_plan {
-        fail make_parse_err(hints, "pso-prewarm: live Metal 4 MTL4Archive PSO compilation is not implemented in standalone Blood port-factory (requires Metal 4 device); pass --plan for offline PSO prewarm planning")
+        if rest.is_empty() {
+            fail make_parse_err(hints, "pso-prewarm: requires --manifest <dir|records.p2m> (or --shader-cache / <game-dir>) for live Metal 4 MTL4Archive compilation, or pass --plan for offline planning")
+        }
+        let manifest: Option<str> = .None
+        let shader_cache: Option<str> = .None
+        let pso_cache: Option<str> = .None
+        let game_dir: Option<str> = .None
+        let verify = false
+        let verify_only = false
+        let verify_blobs = false
+        let inspect_only = false
+        let allow_torn_tail = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let tok = rest[i]
+            if is_flag_pos(i, eoo, tok) {
+                if tok == "--verify" {
+                    verify = true
+                } else if tok == "--verify-only" {
+                    verify_only = true
+                } else if tok == "--verify-blobs" {
+                    verify_blobs = true
+                } else if tok == "--inspect" {
+                    inspect_only = true
+                } else if tok == "--allow-torn-tail" {
+                    allow_torn_tail = true
+                } else if take_opt_val(rest, mut i, "--manifest", "<path>", hints)? is .Some(v) {
+                    set_once_opt(mut manifest, "--manifest", move v, hints)?
+                } else if take_opt_val(rest, mut i, "-m", "<path>", hints)? is .Some(v) {
+                    set_once_opt(mut manifest, "--manifest", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--pso-manifest", "<path>", hints)? is .Some(v) {
+                    set_once_opt(mut manifest, "--pso-manifest", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--shader-cache", "<dir>", hints)? is .Some(v) {
+                    set_once_opt(mut shader_cache, "--shader-cache", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--cache-dir", "<dir>", hints)? is .Some(v) {
+                    set_once_opt(mut shader_cache, "--shader-cache", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--pso-cache", "<dir>", hints)? is .Some(v) {
+                    set_once_opt(mut pso_cache, "--pso-cache", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                    set_once_opt(mut pso_cache, "--pso-cache", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                    set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+                } else if take_opt_val(rest, mut i, "--jobs", "<n>", hints)? is .Some(v) {
+                    let _ = parse_u64_flag(v, "--jobs", hints)?
+                } else if take_opt_val(rest, mut i, "-j", "<n>", hints)? is .Some(v) {
+                    let _ = parse_u64_flag(v, "-j", hints)?
+                } else {
+                    fail make_parse_err(hints, "unknown flag '$tok' for pso-prewarm")
+                }
+            } else if port_manifest.to_ascii_lower(tok).ends_with(".p2m") && manifest.is_none() {
+                manifest = .Some(tok.clone())
+            } else if game_dir.is_none() {
+                game_dir = .Some(tok.clone())
+            } else {
+                fail make_parse_err(hints, "unexpected argument '$tok' for pso-prewarm")
+            }
+            i += 1
+        }
+        if manifest.is_none() && shader_cache.is_none() && game_dir.is_none() {
+            fail make_parse_err(hints, "pso-prewarm: requires --manifest <dir|records.p2m> (or --shader-cache / <game-dir>) for live Metal 4 MTL4Archive compilation, or pass --plan for offline planning")
+        }
+        return .PsoPrewarmLive {
+            args: PsoPrewarmLiveArgs { manifest, shader_cache, pso_cache, game_dir, verify, verify_only, verify_blobs, inspect_only, allow_torn_tail }
+        }
     }
     let manifest: Option<str> = .None
     let index: Option<str> = .None
@@ -3155,4 +3448,764 @@ priv fn parse_steam_postinstall(
         fail make_parse_err(hints, "steam-postinstall requires <GAME_DIR> [--appid ID] [--out DIR]")
     }
     .SteamPostinstall { game_dir: move gd, app_id: app_id ?? "0", out_dir }
+}
+
+priv fn parse_fail_on_opt(raw: str, cmd: str, hints: ScanHints) -> str fails { ParseError } {
+    let low = port_manifest.to_ascii_lower(raw)
+    if low != "warn" && low != "warning" && low != "error" && low != "critical" {
+        fail make_parse_err(hints, "$cmd: invalid --fail-on '$low' (expected warn or error)")
+    }
+    low
+}
+
+priv fn parse_pc_map(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let target: Option<str> = .None
+    let offsets: Vec<u64> = []
+    let sample_file: Option<str> = .None
+    let module_filter: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--sample", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut sample_file, "--sample", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--module", "<name>", hints)? is .Some(v) {
+                set_once_opt(mut module_filter, "--module", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for pc-map")
+            }
+        } else if target.is_none() {
+            target = .Some(tok.clone())
+        } else {
+            offsets.push(parse_u64_hex_always(tok, "offset", hints)?)
+        }
+        i += 1
+    }
+    let .Some(t) = target else {
+        fail make_parse_err(hints, "usage: port-factory pc-map <pcmap-or-dir> (<hex-offset...> | --sample <sample.txt>) [--module <name>]")
+    }
+    if offsets.is_empty() && sample_file.is_none() {
+        fail make_parse_err(hints, "pc-map: pass at least one <hex-offset> or --sample <sample.txt>")
+    }
+    .PcMap { args: PcMapArgs { target: move t, offsets, sample_file, module_filter } }
+}
+
+priv fn parse_shader_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let targets: Vec<str> = []
+    let deep = false
+    let profile = "strict"
+    let compile_msl = false
+    let embedded = false
+    let jobs: u64 = 0u64
+    let max_samples: u64 = factory_report.DEFAULT_AUDIT_MAX_SAMPLES
+    let fail_on: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--deep" {
+                deep = true
+            } else if tok == "--compile-msl" {
+                compile_msl = true
+            } else if tok == "--embedded" {
+                embedded = true
+            } else if take_opt_val(rest, mut i, "--profile", "<profile>", hints)? is .Some(v) {
+                profile = move v
+            } else if take_opt_val(rest, mut i, "--jobs", "<n>", hints)? is .Some(v) {
+                jobs = parse_u64_flag(v, "--jobs", hints)?
+            } else if take_opt_val(rest, mut i, "-j", "<n>", hints)? is .Some(v) {
+                jobs = parse_u64_flag(v, "-j", hints)?
+            } else if take_opt_val(rest, mut i, "--max-samples", "<n>", hints)? is .Some(v) {
+                max_samples = parse_u64_flag(v, "--max-samples", hints)?
+            } else if take_opt_val(rest, mut i, "--fail-on", "<warn|error>", hints)? is .Some(v) {
+                set_once_opt(mut fail_on, "--fail-on", parse_fail_on_opt(v, "shader-audit", hints)?, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for shader-audit")
+            }
+        } else {
+            targets.push(tok.clone())
+        }
+        i += 1
+    }
+    if targets.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory shader-audit <target...> [--deep] [--embedded] [--compile-msl] [--fail-on warn|error]")
+    }
+    .ShaderAudit { args: ShaderAuditArgs { targets, deep, profile, compile_msl, embedded, jobs, max_samples, fail_on } }
+}
+
+priv fn parse_pso_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let targets: Vec<str> = []
+    let verify_blobs = false
+    let check_native = false
+    let max_samples: u64 = factory_report.DEFAULT_AUDIT_MAX_SAMPLES
+    let fail_on: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--verify-blobs" || tok == "--verify-files" {
+                verify_blobs = true
+            } else if tok == "--check-native" {
+                check_native = true
+            } else if take_opt_val(rest, mut i, "--max-samples", "<n>", hints)? is .Some(v) {
+                max_samples = parse_u64_flag(v, "--max-samples", hints)?
+            } else if take_opt_val(rest, mut i, "--fail-on", "<warn|error>", hints)? is .Some(v) {
+                set_once_opt(mut fail_on, "--fail-on", parse_fail_on_opt(v, "pso-audit", hints)?, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for pso-audit")
+            }
+        } else {
+            targets.push(tok.clone())
+        }
+        i += 1
+    }
+    if targets.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory pso-audit <target...> [--verify-blobs] [--check-native] [--fail-on warn|error]")
+    }
+    .PsoAudit { args: PsoAuditArgs { targets, verify_blobs, check_native, max_samples, fail_on } }
+}
+
+priv fn parse_frame_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let targets: Vec<str> = []
+    let reference: Option<str> = .None
+    let tile_size: u32 = 64u32
+    let flicker_thresh: f64 = 0.08
+    let diff_thresh: f64 = 0.08
+    let max_samples: u64 = factory_report.DEFAULT_AUDIT_MAX_SAMPLES
+    let fail_on: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--ref", "<path>", hints)? is .Some(v) {
+                set_once_opt(mut reference, "--ref", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--reference", "<path>", hints)? is .Some(v) {
+                set_once_opt(mut reference, "--reference", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--tile-size", "<n>", hints)? is .Some(v) {
+                tile_size = parse_u32_flag(v, "--tile-size", hints)?
+                if tile_size == 0u32 {
+                    fail make_parse_err(hints, "frame-audit: --tile-size must be >= 1")
+                }
+            } else if take_opt_val(rest, mut i, "--flicker-thresh", "<f>", hints)? is .Some(v) {
+                flicker_thresh = parse_f64_nonneg_flag(v, "--flicker-thresh", hints)?
+            } else if take_opt_val(rest, mut i, "--diff-thresh", "<f>", hints)? is .Some(v) {
+                diff_thresh = parse_f64_nonneg_flag(v, "--diff-thresh", hints)?
+            } else if take_opt_val(rest, mut i, "--max-samples", "<n>", hints)? is .Some(v) {
+                max_samples = parse_u64_flag(v, "--max-samples", hints)?
+            } else if take_opt_val(rest, mut i, "--fail-on", "<warn|error>", hints)? is .Some(v) {
+                set_once_opt(mut fail_on, "--fail-on", parse_fail_on_opt(v, "frame-audit", hints)?, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for frame-audit")
+            }
+        } else {
+            targets.push(tok.clone())
+        }
+        i += 1
+    }
+    if targets.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory frame-audit <png-or-dir...> [--ref <png-or-dir>] [--tile-size N] [--flicker-thresh F] [--diff-thresh F] [--fail-on warn|error]")
+    }
+    .FrameAudit { args: FrameAuditArgs { targets, reference, tile_size, flicker_thresh, diff_thresh, max_samples, fail_on } }
+}
+
+priv fn parse_graphics_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let targets: Vec<str> = []
+    let deep = false
+    let profile = "strict"
+    let compile_msl = false
+    let embedded = false
+    let verify_blobs = false
+    let reference: Option<str> = .None
+    let reports: Vec<str> = []
+    let jobs: u64 = 0u64
+    let max_samples: u64 = factory_report.DEFAULT_AUDIT_MAX_SAMPLES
+    let fail_on: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--deep" {
+                deep = true
+            } else if tok == "--compile-msl" {
+                compile_msl = true
+            } else if tok == "--embedded" {
+                embedded = true
+            } else if tok == "--verify-blobs" || tok == "--verify-files" {
+                verify_blobs = true
+            } else if take_opt_val(rest, mut i, "--profile", "<profile>", hints)? is .Some(v) {
+                profile = move v
+            } else if take_opt_val(rest, mut i, "--ref", "<path>", hints)? is .Some(v) {
+                set_once_opt(mut reference, "--ref", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--report", "<file>", hints)? is .Some(v) {
+                reports.push(move v)
+            } else if take_opt_val(rest, mut i, "--log-file", "<file>", hints)? is .Some(v) {
+                reports.push(move v)
+            } else if take_opt_val(rest, mut i, "--jobs", "<n>", hints)? is .Some(v) {
+                jobs = parse_u64_flag(v, "--jobs", hints)?
+            } else if take_opt_val(rest, mut i, "-j", "<n>", hints)? is .Some(v) {
+                jobs = parse_u64_flag(v, "-j", hints)?
+            } else if take_opt_val(rest, mut i, "--max-samples", "<n>", hints)? is .Some(v) {
+                max_samples = parse_u64_flag(v, "--max-samples", hints)?
+            } else if take_opt_val(rest, mut i, "--fail-on", "<warn|error>", hints)? is .Some(v) {
+                set_once_opt(mut fail_on, "--fail-on", parse_fail_on_opt(v, "graphics-audit", hints)?, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for graphics-audit")
+            }
+        } else {
+            targets.push(tok.clone())
+        }
+        i += 1
+    }
+    if targets.is_empty() && reports.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory graphics-audit <target...> [--deep] [--embedded] [--compile-msl] [--verify-blobs] [--ref <path>] [--report <file>...] [--fail-on warn|error]")
+    }
+    .GraphicsAudit { args: GraphicsAuditArgs { targets, deep, profile, compile_msl, embedded, verify_blobs, reference, reports, jobs, max_samples, fail_on } }
+}
+
+priv fn parse_shader_capture_inspect(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let source: Option<str> = .None
+    let shader_dirs: Vec<str> = []
+    let pso_dirs: Vec<str> = []
+    let verify_blobs = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--verify-blobs" || tok == "--verify" {
+                verify_blobs = true
+            } else if take_opt_val(rest, mut i, "--shader-dir", "<dir>", hints)? is .Some(v) {
+                shader_dirs.push(move v)
+            } else if take_opt_val(rest, mut i, "--pso-dir", "<dir>", hints)? is .Some(v) {
+                pso_dirs.push(move v)
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for shader-capture-inspect")
+            }
+        } else if source.is_none() {
+            source = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for shader-capture-inspect")
+        }
+        i += 1
+    }
+    if source.is_none() && shader_dirs.is_empty() && pso_dirs.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory shader-capture-inspect [<dir>] [--shader-dir <dir>...] [--pso-dir <dir>...] [--verify-blobs]")
+    }
+    .ShaderCaptureInspect { source, shader_dirs, pso_dirs, verify_blobs }
+}
+
+priv fn parse_capture_shaders(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let source: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let runner: Option<str> = .None
+    let game_dir: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for capture-shaders")
+            }
+        } else if source.is_none() {
+            source = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for capture-shaders")
+        }
+        i += 1
+    }
+    let .Some(src) = source else {
+        fail make_parse_err(hints, "usage: port-factory capture-shaders <pe-toml-or-app> [--out <dir>] [--runner <bin>] [--game-dir <dir>]")
+    }
+    .CaptureShaders { source: move src, out_dir, runner, game_dir }
+}
+
+priv fn parse_shader_merge(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let shader_dirs: Vec<str> = []
+    let pso_dirs: Vec<str> = []
+    let out_dir: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--shader-dir", "<dir>", hints)? is .Some(v) {
+                shader_dirs.push(move v)
+            } else if take_opt_val(rest, mut i, "--shader", "<dir>", hints)? is .Some(v) {
+                shader_dirs.push(move v)
+            } else if take_opt_val(rest, mut i, "--pso-dir", "<dir>", hints)? is .Some(v) {
+                pso_dirs.push(move v)
+            } else if take_opt_val(rest, mut i, "--pso", "<dir>", hints)? is .Some(v) {
+                pso_dirs.push(move v)
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for shader-merge")
+            }
+        } else {
+            shader_dirs.push(tok.clone())
+        }
+        i += 1
+    }
+    let .Some(od) = out_dir else {
+        fail make_parse_err(hints, "shader-merge requires --out <dir>")
+    }
+    if shader_dirs.is_empty() && pso_dirs.is_empty() {
+        fail make_parse_err(hints, "shader-merge requires at least one --shader-dir or --pso-dir")
+    }
+    .ShaderMerge { shader_dirs, pso_dirs, out_dir: move od }
+}
+
+priv fn parse_steam_setup(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let check_only = false
+    let dir: Option<str> = .None
+    let force = false
+    let archive: Option<str> = .None
+    let sha256: Option<str> = .None
+    let version: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--check-only" || tok == "--check" {
+                check_only = true
+            } else if tok == "--force" {
+                force = true
+            } else if take_opt_val(rest, mut i, "--dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--archive", "<zip>", hints)? is .Some(v) {
+                set_once_opt(mut archive, "--archive", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--sha256", "<hex>", hints)? is .Some(v) {
+                set_once_opt(mut sha256, "--sha256", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--tag", "<tag>", hints)? is .Some(v) {
+                set_once_opt(mut version, "--tag", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--tool-version", "<tag>", hints)? is .Some(v) {
+                set_once_opt(mut version, "--tool-version", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for steam-setup")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for steam-setup")
+        }
+        i += 1
+    }
+    .SteamSetup { args: SteamSetupArgs { check_only, dir, force, archive, sha256, version } }
+}
+
+priv fn parse_steam_download(
+    rest: [str],
+    eoo: Option<u64>,
+    cmd_name: str,
+    default_validate: bool,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let target: Option<str> = .None
+    let dir: Option<str> = .None
+    let user: Option<str> = .None
+    let branch = "public"
+    let qr = false
+    let validate = default_validate
+    let check_only = false
+    let dry_run = false
+    let steam_roots: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--qr" {
+                qr = true
+            } else if tok == "--validate" {
+                validate = true
+            } else if tok == "--check-only" {
+                check_only = true
+            } else if tok == "--dry-run" {
+                dry_run = true
+            } else if take_opt_val(rest, mut i, "--appid", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut target, "--appid", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--app", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut target, "--app", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--user", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-u", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--branch", "<branch>", hints)? is .Some(v) {
+                branch = move v
+            } else if take_opt_val(rest, mut i, "-b", "<branch>", hints)? is .Some(v) {
+                branch = move v
+            } else if take_opt_val(rest, mut i, "--steam-root", "<dir>", hints)? is .Some(v) {
+                steam_roots.push(move v)
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for $cmd_name")
+            }
+        } else if target.is_none() {
+            target = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for $cmd_name")
+        }
+        i += 1
+    }
+    let .Some(t) = target else {
+        fail make_parse_err(hints, "usage: port-factory $cmd_name <appid-or-name> [--appid <id>] [--dir <dir>] [--user <user> | --qr] [--branch <branch>] [--validate] [--check-only] [--dry-run]")
+    }
+    .SteamDownload {
+        args: SteamDownloadArgs {
+            command_name: cmd_name.clone()
+            target: move t
+            dir, user, branch, qr, validate, check_only, dry_run, steam_roots
+        }
+    }
+}
+
+priv fn parse_steam_port(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let target: Option<str> = .None
+    let dir: Option<str> = .None
+    let out_app: Option<str> = .None
+    let copy_to: Option<str> = .None
+    let user: Option<str> = .None
+    let branch = "public"
+    let qr = false
+    let validate = false
+    let manifest: Option<str> = .None
+    let runner: Option<str> = .None
+    let skip_download = false
+    let static_aot = true
+    let prewarm_aot = true
+    let dry_run = false
+    let force = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--qr" {
+                qr = true
+            } else if tok == "--validate" {
+                validate = true
+            } else if tok == "--skip-download" {
+                skip_download = true
+            } else if tok == "--static-aot" {
+                static_aot = true
+                prewarm_aot = true
+            } else if tok == "--no-static-aot" {
+                static_aot = false
+            } else if tok == "--prewarm-aot" {
+                prewarm_aot = true
+            } else if tok == "--no-prewarm-aot" {
+                prewarm_aot = false
+                static_aot = false
+            } else if tok == "--dry-run" {
+                dry_run = true
+            } else if tok == "--force" {
+                force = true
+            } else if take_opt_val(rest, mut i, "--appid", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut target, "--appid", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dir, "--dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<App.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_app, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<App.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_app, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--copy-to", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut copy_to, "--copy-to", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--export", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut copy_to, "--export", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--user", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-u", "<user>", hints)? is .Some(v) {
+                set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--branch", "<branch>", hints)? is .Some(v) {
+                branch = move v
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner, "--runner", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for steam-port")
+            }
+        } else if target.is_none() {
+            target = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for steam-port")
+        }
+        i += 1
+    }
+    let .Some(t) = target else {
+        fail make_parse_err(hints, "usage: port-factory steam-port <appid-or-name> [--out <App.app>] [--copy-to <dir>] [--dry-run]")
+    }
+    .SteamPort {
+        args: SteamPortArgs {
+            target: move t, dir, out_app, copy_to, user, branch, qr, validate,
+            manifest, runner, skip_download, static_aot, prewarm_aot, dry_run, force,
+        }
+    }
+}
+
+priv fn parse_accounts(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let store: Option<str> = .None
+    let loginusers: Option<str> = .None
+    let steam_roots: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--store", "<steam|epic|all>", hints)? is .Some(v) {
+                set_once_opt(mut store, "--store", port_manifest.to_ascii_lower(v), hints)?
+            } else if take_opt_val(rest, mut i, "--loginusers", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut loginusers, "--loginusers", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--steam-root", "<dir>", hints)? is .Some(v) {
+                steam_roots.push(move v)
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for accounts")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for accounts")
+        }
+        i += 1
+    }
+    .Accounts { store, loginusers, steam_roots }
+}
+
+priv fn parse_check_updates(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let app_version = CLI_VERSION.clone()
+    let manifest_url: Option<str> = .None
+    let manifest_file: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--app-version", "<ver>", hints)? is .Some(v) {
+                app_version = move v
+            } else if take_opt_val(rest, mut i, "--current", "<ver>", hints)? is .Some(v) {
+                app_version = move v
+            } else if take_opt_val(rest, mut i, "--url", "<url>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_url, "--url", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest-url", "<url>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_url, "--manifest-url", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest-file", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_file, "--manifest-file", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for check-updates")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for check-updates")
+        }
+        i += 1
+    }
+    if manifest_file.is_some() && manifest_url.is_some() {
+        fail make_parse_err(hints, "check-updates: pass either --manifest-file or --url, not both")
+    }
+    .CheckUpdates { app_version, manifest_url, manifest_file }
+}
+
+priv fn parse_sdk_install_update(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let archive: Option<str> = .None
+    let sha256: Option<str> = .None
+    let dest: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--sha256", "<hex>", hints)? is .Some(v) {
+                set_once_opt(mut sha256, "--sha256", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--dest", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for sdk-install-update")
+            }
+        } else if archive.is_none() {
+            archive = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for sdk-install-update")
+        }
+        i += 1
+    }
+    let .Some(arc) = archive else {
+        fail make_parse_err(hints, "usage: port-factory sdk-install-update <archive.tar.gz> --sha256 <hex> [--dest <dir>]")
+    }
+    let .Some(sha) = sha256 else {
+        fail make_parse_err(hints, "sdk-install-update requires --sha256 <hex>")
+    }
+    .SdkInstallUpdate { archive: move arc, sha256: move sha, dest }
+}
+
+priv fn parse_install_msc(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let pkg: Option<str> = .None
+    let dest: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--dest", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dest, "--dest", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for install-msc")
+            }
+        } else if pkg.is_none() {
+            pkg = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for install-msc")
+        }
+        i += 1
+    }
+    let .Some(p) = pkg else {
+        fail make_parse_err(hints, "usage: port-factory install-msc <MetalShaderConverter.pkg> [--dest <dir>]")
+    }
+    .InstallMsc { pkg: move p, dest }
+}
+
+priv fn parse_optimize_assets(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let src_dir: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let manifest: Option<str> = .None
+    let profile = "high"
+    let hevc_videos = false
+    let no_hevc_videos = false
+    let video_max_height: u32 = 1080u32
+    let video_bitrate_kbps: u32 = 5000u32
+    let max_tex_dim: Option<u32> = .None
+    let strip_unused_dlls = false
+    let no_strip_unused_dlls = false
+    let keep_lang: Option<str> = .None
+    let strip_dlc = false
+    let saw_dry_run = false
+    let saw_apply = false
+    let in_place = false
+    let force = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--dry-run" {
+                saw_dry_run = true
+            } else if tok == "--apply" {
+                saw_apply = true
+            } else if tok == "--hevc-videos" {
+                hevc_videos = true
+            } else if tok == "--no-hevc-videos" {
+                no_hevc_videos = true
+            } else if tok == "--strip-unused-dlls" {
+                strip_unused_dlls = true
+            } else if tok == "--no-strip-unused-dlls" {
+                no_strip_unused_dlls = true
+            } else if tok == "--strip-dlc" {
+                strip_dlc = true
+            } else if tok == "--in-place" {
+                in_place = true
+            } else if tok == "--force" {
+                force = true
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--profile", "<profile>", hints)? is .Some(v) {
+                profile = move v
+            } else if take_opt_val(rest, mut i, "--video-max-height", "<n>", hints)? is .Some(v) {
+                video_max_height = parse_u32_flag(v, "--video-max-height", hints)?
+            } else if take_opt_val(rest, mut i, "--video-bitrate-kbps", "<n>", hints)? is .Some(v) {
+                video_bitrate_kbps = parse_u32_flag(v, "--video-bitrate-kbps", hints)?
+            } else if take_opt_val(rest, mut i, "--max-tex-dim", "<n>", hints)? is .Some(v) {
+                max_tex_dim = .Some(parse_u32_flag(v, "--max-tex-dim", hints)?)
+            } else if take_opt_val(rest, mut i, "--keep-lang", "<code>", hints)? is .Some(v) {
+                set_once_opt(mut keep_lang, "--keep-lang", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for optimize-assets")
+            }
+        } else if src_dir.is_none() {
+            src_dir = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for optimize-assets")
+        }
+        i += 1
+    }
+    if saw_dry_run && saw_apply {
+        fail make_parse_err(hints, "optimize-assets: --dry-run and --apply cannot be combined")
+    }
+    let .Some(src) = src_dir else {
+        fail make_parse_err(hints, "usage: port-factory optimize-assets <src-dir> [--dry-run | --apply] [--out <dir> | --in-place] [--profile <profile>]")
+    }
+    .OptimizeAssets {
+        args: OptimizeAssetsArgs {
+            src_dir: move src, out_dir, manifest, profile, hevc_videos, no_hevc_videos,
+            video_max_height, video_bitrate_kbps, max_tex_dim, strip_unused_dlls,
+            no_strip_unused_dlls, keep_lang, strip_dlc, dry_run: !saw_apply, in_place, force,
+        }
+    }
+}
+
+priv fn parse_bench(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let mode = "aot"
+    let only: Vec<str> = []
+    let tolerance: f64 = DEFAULT_BENCH_TOLERANCE
+    let baseline: Option<str> = .None
+    let out: Option<str> = .None
+    let no_out = false
+    let runner: Option<str> = .None
+    let pe: Option<str> = .None
+    let iters: u32 = 3u32
+    let update_baseline = false
+    let no_compare = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--no-out" {
+                no_out = true
+            } else if tok == "--update-baseline" {
+                update_baseline = true
+            } else if tok == "--no-compare" {
+                no_compare = true
+            } else if take_opt_val(rest, mut i, "--mode", "<aot|jit|interp>", hints)? is .Some(v) {
+                mode = port_manifest.to_ascii_lower(v)
+            } else if take_opt_val(rest, mut i, "--only", "<name>", hints)? is .Some(v) {
+                only.push(move v)
+            } else if take_opt_val(rest, mut i, "--tolerance", "<f>", hints)? is .Some(v) {
+                tolerance = parse_f64_nonneg_flag(v, "--tolerance", hints)?
+            } else if take_opt_val(rest, mut i, "--baseline", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut baseline, "--baseline", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut out, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut out, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--pe", "<file.exe>", hints)? is .Some(v) {
+                set_once_opt(mut pe, "--pe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--iters", "<n>", hints)? is .Some(v) {
+                iters = parse_u32_flag(v, "--iters", hints)?
+                if iters == 0u32 {
+                    fail make_parse_err(hints, "bench: --iters must be >= 1")
+                }
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for bench")
+            }
+        } else {
+            only.push(tok.clone())
+        }
+        i += 1
+    }
+    .Bench {
+        args: BenchArgs { mode, only, tolerance, baseline, out, no_out, runner, pe, iters, update_baseline, no_compare }
+    }
 }

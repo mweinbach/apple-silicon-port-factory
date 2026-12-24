@@ -1,0 +1,1150 @@
+/// Shared hazard-audit report types and pure-Blood, zero-FFI static DXBC/DXIL
+/// shader auditor and portable PSO manifest (`records.p2m`) auditor (`factory_report`).
+///
+/// Reuses `dxbc_core`, `dxil_parse`, `pso_manifest`, `shader_types`, and
+/// `factory_json` directly with `caps: []` and zero FFI.
+namespace factory_report
+
+/// Maximum single PSO or shader manifest file read size (256 MiB).
+pub const MAX_MANIFEST_BYTES: u64 = 256u64 << 20
+
+/// Maximum single referenced blob read during integrity checks (64 MiB).
+pub const MAX_SHADER_BLOB_BYTES: u64 = 64u64 << 20
+
+/// One aggregated diagnostic finding emitted by `shader-audit`, `pso-audit`,
+/// `frame-audit`, or `graphics-audit`.
+@derive(Eq, Show)
+pub struct AuditFinding {
+    pub id: str
+    pub severity: Severity
+    pub category: str
+    pub title: str
+    pub count: u64
+    pub mitigated: bool
+    pub detail: str
+    pub samples: Vec<str>
+    pub hint: Option<str>
+}
+
+/// Per-scanner section summary inside `HazardAuditReport`.
+@derive(Eq, Show)
+pub struct AuditSection {
+    pub name: str
+    pub scanned: u64
+    pub errors: u64
+    pub warnings: u64
+    pub info: u64
+}
+
+/// Unified report returned by `shader-audit`, `pso-audit`, and `graphics-audit`.
+@derive(Eq, Show)
+pub struct HazardAuditReport {
+    pub sections: Vec<AuditSection>
+    pub findings: Vec<AuditFinding>
+    pub notes: Vec<str>
+    pub scanned_count: u64
+    pub decode_errors: u64
+}
+
+/// Construct an empty `HazardAuditReport`.
+pub fn HazardAuditReport.empty() -> HazardAuditReport {
+    HazardAuditReport {
+        sections: []
+        findings: []
+        notes: []
+        scanned_count: 0u64
+        decode_errors: 0u64
+    }
+}
+
+/// Record (or increment) a finding by `id`, deduplicating up to `max_samples` sample labels.
+/// Structured descriptor passed to `record_audit_finding`.
+@derive(Show)
+pub struct AuditFindingSpec {
+    pub id: str
+    pub severity: Severity
+    pub category: str
+    pub title: str
+    pub detail: str
+    pub sample: str
+    pub hint: Option<str> = .None
+}
+
+pub fn record_audit_finding(
+    mut findings: Vec<AuditFinding>,
+    spec: AuditFindingSpec,
+    max_samples: u64,
+) {
+    let id = spec.id
+    let severity = spec.severity
+    let category = spec.category
+    let title = spec.title
+    let detail = spec.detail
+    let sample = spec.sample
+    let hint = spec.hint
+    for i in 0u64..findings.len() {
+        if findings[i].id == id && findings[i].category == category {
+            findings[i].count += 1u64
+            if findings[i].severity.rank() < severity.rank() {
+                findings[i].severity = severity
+            }
+            if max_samples > 0u64 && findings[i].samples.len() < max_samples && !sample.is_empty() {
+                if !findings[i].samples.contains(sample) {
+                    findings[i].samples.push(sample.clone())
+                }
+            }
+            return
+        }
+    }
+    let samples: Vec<str> = []
+    if max_samples > 0u64 && !sample.is_empty() {
+        samples.push(sample.clone())
+    }
+    findings.push(AuditFinding {
+        id: id.clone()
+        severity
+        category: category.clone()
+        title: title.clone()
+        count: 1u64
+        mitigated: false
+        detail: detail.clone()
+        samples
+        hint: hint.clone()
+    })
+}
+
+/// Sort findings deterministically (descending severity, descending count, ascending id).
+pub fn sort_audit_findings(mut findings: Vec<AuditFinding>) {
+    findings.sort_by { a, b =>
+        Severity.cmp_desc(a.severity, b.severity)
+            .then(cmp_u64_desc(a.count, b.count))
+            .then(std.text.cmp(a.category, b.category))
+            .then(std.text.cmp(a.id, b.id))
+    }
+}
+
+/// Merge `other` into `dst`.
+pub fn HazardAuditReport.merge(mut dst: HazardAuditReport, other: HazardAuditReport, max_samples: u64) {
+    for s in other.sections {
+        let merged = for i in 0u64..dst.sections.len() {
+            if dst.sections[i].name == s.name {
+                dst.sections[i].scanned = factory_json.sat_add_u64(dst.sections[i].scanned, s.scanned)
+                dst.sections[i].errors = factory_json.sat_add_u64(dst.sections[i].errors, s.errors)
+                dst.sections[i].warnings = factory_json.sat_add_u64(dst.sections[i].warnings, s.warnings)
+                dst.sections[i].info = factory_json.sat_add_u64(dst.sections[i].info, s.info)
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            dst.sections.push(s.clone())
+        }
+    }
+    for f in other.findings {
+        let merged = for i in 0u64..dst.findings.len() {
+            if dst.findings[i].id == f.id && dst.findings[i].category == f.category {
+                dst.findings[i].count = factory_json.sat_add_u64(dst.findings[i].count, f.count)
+                if dst.findings[i].severity.rank() < f.severity.rank() {
+                    dst.findings[i].severity = f.severity
+                }
+                for sm in f.samples {
+                    if max_samples > 0u64 && dst.findings[i].samples.len() >= max_samples {
+                        break
+                    }
+                    if !dst.findings[i].samples.contains(sm) {
+                        dst.findings[i].samples.push(sm.clone())
+                    }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            dst.findings.push(f.clone())
+        }
+    }
+    for n in other.notes {
+        dst.notes.push(n.clone())
+    }
+    dst.scanned_count = factory_json.sat_add_u64(dst.scanned_count, other.scanned_count)
+    dst.decode_errors = factory_json.sat_add_u64(dst.decode_errors, other.decode_errors)
+    sort_audit_findings(mut dst.findings)
+}
+
+/// True when any unmitigated finding meets or exceeds `threshold`.
+pub fn HazardAuditReport.fails_threshold(r: HazardAuditReport, threshold: Option<Severity>) -> bool {
+    let .Some(th) = threshold else { return false }
+    let min_rank = th.rank()
+    for f in r.findings {
+        if !f.mitigated && f.severity.rank() >= min_rank {
+            return true
+        }
+    }
+    false
+}
+
+/// Write a `"findings": [...]` member to `w`.
+pub fn write_audit_findings_json(mut w: std.json.Writer, findings: [AuditFinding]) {
+    w.key("findings")
+    w.begin_array()
+    for f in findings {
+        w.begin_object()
+        w.field_str("id", f.id)
+        w.field_str("severity", f.severity.as_str())
+        w.field_str("category", f.category)
+        w.field_str("title", f.title)
+        w.field_u64("count", f.count)
+        w.field_bool("mitigated", f.mitigated)
+        w.field_str("detail", f.detail)
+        w.key("samples")
+        w.begin_array()
+        for s in f.samples {
+            w.str(s)
+        }
+        w.end_array()
+        match f.hint {
+            .Some(h) => w.field_str("hint", h)
+            .None => w.field_null("hint")
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Format `r` as a strict RFC 8259 JSON object string.
+pub fn HazardAuditReport.to_json(r: HazardAuditReport) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("scanned_count", r.scanned_count)
+    w.field_u64("decode_errors", r.decode_errors)
+    let err_total: u64 = 0u64
+    let warn_total: u64 = 0u64
+    let info_total: u64 = 0u64
+    for f in r.findings {
+        match f.severity {
+            .Error | .Critical => err_total += 1u64
+            .Warning => warn_total += 1u64
+            .Info => info_total += 1u64
+        }
+    }
+    w.field_u64("error_findings", err_total)
+    w.field_u64("warning_findings", warn_total)
+    w.field_u64("info_findings", info_total)
+    w.key("sections")
+    w.begin_array()
+    for s in r.sections {
+        w.begin_object()
+        w.field_str("name", s.name)
+        w.field_u64("scanned", s.scanned)
+        w.field_u64("errors", s.errors)
+        w.field_u64("warnings", s.warnings)
+        w.field_u64("info", s.info)
+        w.end_object()
+    }
+    w.end_array()
+    write_audit_findings_json(mut w, r.findings)
+    w.key("notes")
+    w.begin_array()
+    for n in r.notes {
+        w.str(n)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Format `r` as a concise human-readable multi-line report.
+pub fn HazardAuditReport.format_text(r: HazardAuditReport, title: str) -> str {
+    let out = std.text.Builder.with_capacity(512u64)
+    out.push_line("=== $title ===")
+    out.push_line("Scanned : ${r.scanned_count} item(s) (decode_errors=${r.decode_errors}, findings=${r.findings.len()})")
+    for s in r.sections {
+        out.push_line("  [${s.name}] scanned=${s.scanned} errors=${s.errors} warnings=${s.warnings} info=${s.info}")
+    }
+    for f in r.findings {
+        out.push_line("  [${f.severity.tag()}] ${f.id} (${f.category}, x${f.count}): ${f.title}")
+        out.push_line("         ${f.detail}")
+        for sm in f.samples {
+            out.push_line("         - $sm")
+        }
+        if f.hint is .Some(h) {
+            out.push_line("         hint: $h")
+        }
+    }
+    for n in r.notes {
+        out.push_line("note: $n")
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Static DXBC / DXIL shader container auditor
+// ---------------------------------------------------------------------------
+
+/// Summary counts returned alongside findings by `audit_shader_container_into`.
+@derive(Copy, Eq, Show)
+pub struct ShaderAuditStats {
+    pub parsed: u64 = 0u64
+    pub dxil: u64 = 0u64
+    pub dxbc_sm45: u64 = 0u64
+    pub uav_shaders: u64 = 0u64
+    pub wave_shaders: u64 = 0u64
+    pub decode_errors: u64 = 0u64
+}
+
+priv fn sfi0_hazard_severity(bit: u64) -> Option<(Severity, str)> {
+    match bit {
+        0u64 => .Some((.Warning, "Metal lacks native 64-bit floating-point arithmetic"))
+        2u64 => .Some((.Warning, "UAVs accessed across non-compute/pixel stages require extra Metal residency/binding"))
+        3u64 => .Some((.Info, "Shader requests up to 64 UAV slots"))
+        5u64 => .Some((.Warning, "D3D11.1 double-precision extensions have no native Metal equivalent"))
+        8u64 => .Some((.Warning, "Tiled/sparse resources require Metal sparse textures"))
+        10u64 => .Some((.Warning, "Conservative raster inner coverage requires careful Metal mapping"))
+        11u64 => .Some((.Info, "Typed UAV load additional formats required"))
+        12u64 => .Some((.Info, "Rasterizer-ordered views (ROVs) map to Metal raster_order_group"))
+        14u64 => .Some((.Info, "Wave intrinsics map to Metal 32-wide SIMD-group ops"))
+        15u64 => .Some((.Info, "64-bit integer operations required"))
+        16u64 => .Some((.Info, "SV_ViewID / view instancing required"))
+        19u64 => .Some((.Warning, "Variable-rate shading (VRS) maps to Metal rasterization rate maps"))
+        21u64 => .Some((.Warning, "Sampler feedback requires Metal emulation"))
+        22u64 => .Some((.Warning, "64-bit atomics on typed resources require Apple GPU atomic/emulation support"))
+        23u64 => .Some((.Warning, "64-bit atomics on groupshared memory require emulation on older Apple GPUs"))
+        24u64 => .Some((.Warning, "Derivatives in mesh/amplification shaders require quad-group support"))
+        27u64 => .Some((.Warning, "WaveMMA requires cooperative matrix / simdgroup_matrix support"))
+        28u64 => .Some((.Warning, "64-bit atomics on descriptor-heap resources require Apple9+ support"))
+        30u64 => .Some((.Warning, "Writeable MSAA textures are not natively supported on Metal"))
+        _ => .None
+    }
+}
+
+/// Inspect a single DXBC/DXIL shader blob for SFI0 feature flags, wave lane-count
+/// mismatches, unsupported shader stages/models, UAV hazards, and DXIL bitstream validity.
+pub fn audit_shader_container_into(
+    label: str,
+    bytes: [u8],
+    max_samples: u64,
+    mut stats: ShaderAuditStats,
+    mut findings: Vec<AuditFinding>,
+) -> bool {
+    let c = match (try dxbc_core.Container.parse(bytes)) {
+        .Ok(v) => v
+        .Err(e) => {
+            stats.decode_errors += 1u64
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "shader_container_invalid"
+                    severity: .Error
+                    category: "shaders"
+                    title: "Invalid DXBC/DXIL container"
+                    detail: "Failed to parse DXBC container header or parts"
+                    sample: "$label: ${e.message()}"
+                    hint: .None
+                },
+                max_samples,
+            )
+            return false
+        }
+    }
+    stats.parsed += 1u64
+    let is_dxil = c.dxil().is_some()
+    if is_dxil {
+        stats.dxil += 1u64
+    } else if c.is_sm4_bytecode() {
+        stats.dxbc_sm45 += 1u64
+    }
+
+    if (try c.validate_strict()) is .Err(e) {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "shader_checksum_invalid"
+                severity: .Warning
+                category: "shaders"
+                title: "DXBC strict validation warning"
+                detail: "Container checksum or part bounds failed strict validation"
+                sample: "$label: ${e.message()}"
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+
+    let profile_tag = match c.program() {
+        .Some(info) => {
+            let prof = info.profile()
+            match info.kind {
+                .Geometry => record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_stage_geometry"
+                        severity: .Warning
+                        category: "shaders"
+                        title: "Geometry shader stage"
+                        detail: "Metal has no native geometry shader stage (requires compute/mesh emulation)"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+                .Hull | .Domain => record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_stage_tessellation"
+                        severity: .Warning
+                        category: "shaders"
+                        title: "Tessellation shader stage"
+                        detail: "Hull/domain shaders require Metal post-tessellation vertex translation"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+                .Mesh | .Amplification => record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_stage_mesh"
+                        severity: .Info
+                        category: "shaders"
+                        title: "Mesh/amplification shader stage"
+                        detail: "Requires Metal 3+ object/mesh stage lowering"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+                .Library | .RayGeneration | .Intersection | .AnyHit | .ClosestHit | .Miss | .Callable => record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_stage_raytracing"
+                        severity: .Info
+                        category: "shaders"
+                        title: "DXR / library shader stage"
+                        detail: "Requires Metal raytracing visible/intersection function table lowering"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+                .Node => record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_stage_workgraph"
+                        severity: .Warning
+                        category: "shaders"
+                        title: "Work-graph node shader"
+                        detail: "D3D12 work-graph node shaders are not yet supported by native_dxil"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+                _ => {}
+            }
+            if info.major > 6u8 || (info.major == 6u8 && info.minor >= 7u8) {
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "shader_sm67_plus"
+                        severity: .Warning
+                        category: "shaders"
+                        title: "Shader Model 6.7+ target"
+                        detail: "native_dxil primarily targets SM 6.0-6.6; newer SM features may require fallback or lowering work"
+                        sample: "$label ($prof)"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+            }
+            prof
+        }
+        .None => "unknown"
+    }
+
+    let flags = c.feature_flags()
+    if (flags & (1u64 << 14u64)) != 0u64 {
+        stats.wave_shaders += 1u64
+    }
+    for bit in 0u64..dxbc_core.FEATURE_NAMES.len() {
+        if ((flags >> bit) & 1u64) == 0u64 { continue }
+        if sfi0_hazard_severity(bit) is .Some((sev, desc)) {
+            let fname = dxbc_core.FEATURE_NAMES[bit]
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "sfi0_${port_manifest.to_ascii_lower(fname)}"
+                    severity: sev
+                    category: "shaders"
+                    title: "SFI0 feature: $fname"
+                    detail: desc
+                    sample: "$label ($profile_tag)"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+    }
+
+    if c.expected_wave_lane_count() is .Some((min_l, max_l)) {
+        if (min_l != 0u32 && min_l != 32u32) || (max_l != 0u32 && max_l != 32u32) {
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "shader_wave_size_mismatch"
+                    severity: .Warning
+                    category: "shaders"
+                    title: "Non-32 wave lane count expectation"
+                    detail: "Apple Silicon SIMD-group width is fixed at 32 lanes"
+                    sample: "$label ($profile_tag, lanes=$min_l..$max_l)"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+    }
+
+    if c.declared_resources() is .Some(res_list) {
+        let uav_count: u64 = 0u64
+        let has_rw_tex3d = false
+        for r in res_list {
+            if r.res_type >= 6u32 && r.res_type <= 9u32 {
+                uav_count += 1u64
+                // DXIL::ResourceKind::Texture3D == 4
+                if r.kind == 4u32 {
+                    has_rw_tex3d = true
+                }
+            }
+        }
+        if uav_count > 0u64 {
+            stats.uav_shaders += 1u64
+        }
+        if has_rw_tex3d {
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "shader_uav_texture3d"
+                    severity: .Info
+                    category: "shaders"
+                    title: "RWTexture3D UAV binding"
+                    detail: "3D texture UAV writes require careful coordinate/bounds and barrier handling on Metal"
+                    sample: "$label ($profile_tag, uavs=$uav_count)"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+        if uav_count >= 8u64 {
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "shader_many_uavs"
+                    severity: .Info
+                    category: "shaders"
+                    title: "High UAV binding count (>= 8)"
+                    detail: "Verify explicit UAV barriers and Metal resource residency"
+                    sample: "$label ($profile_tag, uavs=$uav_count)"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+    }
+
+    if is_dxil {
+        if (try dxil_parse.parse_container(bytes)) is .Err(de) {
+            let id = if de.is_unsupported() { "dxil_parse_unsupported" } else { "dxil_parse_error" }
+            let sev: Severity = if de.is_unsupported() { .Warning } else { .Error }
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: id
+                    severity: sev
+                    category: "shaders"
+                    title: "DXIL bitstream parse/check gap"
+                    detail: "dxil_parse reported an issue decoding the embedded LLVM 3.7 bitcode"
+                    sample: "$label ($profile_tag): ${normalize_shader_error(de.message())}"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+    }
+    true
+}
+
+/// Scan translated MSL source text for common Inf/NaN, RWTexture3D, and UAV hazards.
+pub fn audit_msl_source_into(
+    label: str,
+    msl: str,
+    max_samples: u64,
+    mut findings: Vec<AuditFinding>,
+) {
+    if msl.contains("NAN") || msl.contains("INFINITY") || msl.contains("fast::") {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "msl_inf_nan_or_fastmath"
+                severity: .Info
+                category: "shaders"
+                title: "MSL contains NAN/INFINITY or fast:: math calls"
+                detail: "Check preserve-NaN/Inf math mode if rendering exhibits black/magenta tiles"
+                sample: label.clone()
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    if msl.contains("texture3d<") && msl.contains("access::read_write") {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "msl_rw_texture3d"
+                severity: .Info
+                category: "shaders"
+                title: "MSL declares read_write texture3d"
+                detail: "Verify device read_write texture tier and UAV barrier insertion"
+                sample: label.clone()
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    if msl.contains("atomic_fetch_") && !msl.contains("threadgroup_barrier") && !msl.contains("mem_flags::") {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "msl_atomic_no_barrier"
+                severity: .Info
+                category: "shaders"
+                title: "MSL uses atomics without explicit threadgroup/memory barrier"
+                detail: "Confirm inter-dispatch UAV barriers or relaxed atomic semantics are intended"
+                sample: label.clone()
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable PSO manifest (`records.p2m`) auditor
+// ---------------------------------------------------------------------------
+
+/// Options governing `audit_pso_manifest_dir`.
+@derive(Copy, Eq, Show)
+pub struct PsoAuditOptions {
+    pub verify_blobs: bool = false
+    pub check_native: bool = false
+    pub max_samples: u64 = 8u64
+}
+
+priv fn is_dual_source_blend(b: u32) -> bool {
+    b >= 16u32 && b <= 19u32
+}
+
+priv fn is_integer_dxgi_format(fmt: u32) -> bool {
+    fmt == 3u32 || fmt == 4u32 || fmt == 7u32 || fmt == 8u32
+        || fmt == 12u32 || fmt == 14u32 || fmt == 17u32 || fmt == 18u32
+        || fmt == 25u32 || fmt == 30u32 || fmt == 32u32
+        || fmt == 36u32 || fmt == 38u32 || fmt == 42u32 || fmt == 43u32
+        || fmt == 50u32 || fmt == 52u32 || fmt == 57u32 || fmt == 59u32
+        || fmt == 62u32 || fmt == 64u32
+}
+
+priv fn narrow_float_dxgi_name(fmt: u32) -> Option<str> {
+    match fmt {
+        10u32 => .Some("R16G16B16A16_FLOAT")
+        26u32 => .Some("R11G11B10_FLOAT")
+        34u32 => .Some("R16G16_FLOAT")
+        54u32 => .Some("R16_FLOAT")
+        _ => .None
+    }
+}
+
+priv fn inspect_pso_raster_state(
+    key_hex: str,
+    kind: str,
+    blend: pso_manifest.PortableBlendDesc,
+    sample_mask: u32,
+    sample_count: u32,
+    rtv_formats: [u32],
+    dsv_format: u32,
+    max_samples: u64,
+    mut findings: Vec<AuditFinding>,
+) {
+    let label = "$kind:${safe_truncate_bytes(key_hex, 16u64)}"
+    if rtv_formats.is_empty() && dsv_format == 0u32 {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "pso_attachmentless"
+                severity: .Info
+                category: "pso"
+                title: "Attachment-less raster pipeline"
+                detail: "Pipeline binds zero RTVs and no DSV (rasterizationEnabled must match vertex output)"
+                sample: "$label samples=$sample_count"
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    let sc = if sample_count == 0u32 { 1u32 } else { sample_count }
+    let full = if sc >= 32u32 { std.u32.MAX } else { (1u32 << sc) - 1u32 }
+    if sc > 1u32 && (sample_mask & full) != full {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "pso_msaa_partial_sample_mask"
+                severity: .Info
+                category: "pso"
+                title: "MSAA pipeline with partial sample mask"
+                detail: "Sample mask omits one or more MSAA samples"
+                sample: "$label samples=$sc mask=${factory_json.fmt_hex_prefixed(sample_mask.to_u64(), 1u64)}"
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    if blend.alpha_to_coverage_enable != 0i32 {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "pso_alpha_to_coverage"
+                severity: .Info
+                category: "pso"
+                title: "Alpha-to-coverage enabled"
+                detail: "Pipeline enables alpha-to-coverage blending"
+                sample: label.clone()
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    let limit = if rtv_formats.len() < 8u64 { rtv_formats.len() } else { 8u64 }
+    let logged_int = false
+    let logged_dual = false
+    let logged_logic = false
+    let logged_narrow = false
+    for i in 0u64..limit {
+        let fmt = rtv_formats[i]
+        let rt_idx = if blend.independent_blend_enable != 0i32 { i } else { 0u64 }
+        let rt = blend.render_target[rt_idx]
+        if rt.blend_enable != 0i32 && is_integer_dxgi_format(fmt) && !logged_int {
+            logged_int = true
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "pso_integer_rt_blend"
+                    severity: .Warning
+                    category: "pso"
+                    title: "Blend enabled on integer RTV"
+                    detail: "D3D12 ignores blending on integer formats; Metal requires blend disabled on integer attachments"
+                    sample: "$label RT$i fmt=$fmt"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+        if rt.blend_enable != 0i32 && !logged_dual
+            && (is_dual_source_blend(rt.src_blend)
+                || is_dual_source_blend(rt.dest_blend)
+                || is_dual_source_blend(rt.src_blend_alpha)
+                || is_dual_source_blend(rt.dest_blend_alpha))
+        {
+            logged_dual = true
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "pso_dual_source_blend"
+                    severity: .Warning
+                    category: "pso"
+                    title: "Dual-source blending"
+                    detail: "Pipeline uses SRC1 dual-source blend factors"
+                    sample: "$label RT$i"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+        if rt.logic_op_enable != 0i32 && !logged_logic {
+            logged_logic = true
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "pso_logic_op"
+                    severity: .Warning
+                    category: "pso"
+                    title: "LogicOp blend enabled"
+                    detail: "Metal render pipeline descriptors do not support D3D12 integer logic ops natively"
+                    sample: "$label RT$i op=${rt.logic_op}"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+        if !logged_narrow {
+            if narrow_float_dxgi_name(fmt) is .Some(nname) {
+                logged_narrow = true
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "pso_narrow_float_rtv"
+                        severity: .Info
+                        category: "pso"
+                        title: "Narrow floating-point RTV"
+                        detail: "Narrow float render targets are sensitive to negative/NaN/overflow clamping"
+                        sample: "$label RT$i $nname"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+            }
+        }
+    }
+}
+
+priv fn inspect_dxr_recipe(
+    key_hex: str,
+    state: pso_manifest.RayStateRecipe,
+    max_samples: u64,
+    mut findings: Vec<AuditFinding>,
+) {
+    let short_k = safe_truncate_bytes(key_hex, 16u64)
+    if (try state.validate()) is .Err(e) {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "dxr_recipe_invalid"
+                severity: .Error
+                category: "pso"
+                title: "Invalid DXR state object recipe"
+                detail: "DXR recipe failed structural validation"
+                sample: "rt:$short_k: ${e.message()}"
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    if state.hit_groups.len() >= 256u64 {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "dxr_large_hit_group_table"
+                severity: .Warning
+                category: "pso"
+                title: "Large DXR hit-group table (>= 256)"
+                detail: "Large hit-group tables increase Metal intersection function table compilation time"
+                sample: "rt:$short_k hit_groups=${state.hit_groups.len()} exports=${state.exports.len()}"
+                hint: .None
+            },
+            max_samples,
+        )
+    }
+    let export_kinds: Map<str, shader_types.ProgramKind> = Map.new()
+    for ee in state.exports {
+        let lower = port_manifest.to_ascii_lower(ee.name)
+        match export_kinds.get_cloned(lower) {
+            .Some(prev) if prev != ee.export.kind => {
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "dxr_hit_stage_collision"
+                        severity: .Error
+                        category: "pso"
+                        title: "DXR export / hit-stage kind collision"
+                        detail: "Same DXR export name maps to conflicting shader stage kinds"
+                        sample: "rt:$short_k export=${ee.name}"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+            }
+            _ => export_kinds.insert(move lower, ee.export.kind)
+        }
+    }
+    let seen_hg: Set<str> = Set.new()
+    let seen_role: Map<str, str> = Map.new()
+    for hge in state.hit_groups {
+        let hg = hge.group
+        let hg_lower = port_manifest.to_ascii_lower(hg.export)
+        if !seen_hg.insert(move hg_lower) {
+            record_audit_finding(
+                mut findings,
+                AuditFindingSpec {
+                    id: "dxr_hit_stage_collision"
+                    severity: .Error
+                    category: "pso"
+                    title: "Duplicate DXR hit-group export"
+                    detail: "Multiple DXR hit groups share the same export symbol"
+                    sample: "rt:$short_k hit_group=${hg.export}"
+                    hint: .None
+                },
+                max_samples,
+            )
+        }
+        let roles: [(str, Option<str>, shader_types.ProgramKind); 3] = [
+            ("any_hit", hg.any_hit.clone(), .AnyHit),
+            ("closest_hit", hg.closest_hit.clone(), .ClosestHit),
+            ("intersection", hg.intersection.clone(), .Intersection),
+        ]
+        for pair in roles {
+            let .Some(sym) = pair.1 else { continue }
+            let sl = port_manifest.to_ascii_lower(sym)
+            if export_kinds.get_cloned(sl) is .Some(ek) && ek != pair.2 {
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "dxr_hit_stage_collision"
+                        severity: .Error
+                        category: "pso"
+                        title: "DXR hit-stage kind mismatch"
+                        detail: "Hit-group slot references an export compiled with a different stage kind"
+                        sample: "rt:$short_k ${hg.export}.${pair.0}=$sym"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+            }
+            match seen_role.get_cloned(sl) {
+                .Some(prev_role) if prev_role != pair.0 => {
+                    record_audit_finding(
+                        mut findings,
+                        AuditFindingSpec {
+                            id: "dxr_hit_stage_collision"
+                            severity: .Error
+                            category: "pso"
+                            title: "DXR hit-stage slot collision"
+                            detail: "Same shader export bound to multiple distinct hit-group stage roles"
+                            sample: "rt:$short_k $sym ($prev_role vs ${pair.0})"
+                            hint: .None
+                        },
+                        max_samples,
+                    )
+                }
+                _ => seen_role.insert(move sl, pair.0.clone())
+            }
+        }
+    }
+}
+
+/// Audit a single portable PSO manifest directory (containing `records.p2m` and `blobs/`).
+pub fn audit_pso_manifest_dir(
+    manifest_dir: str,
+    opts: PsoAuditOptions,
+) -> HazardAuditReport needs { std.sys.Fs } fails { ReportError } {
+    let clean = sanitize_read_path(manifest_dir)?
+    let st = match lstat_nofollow(clean) {
+        .Some(s) => s
+        .None => fail .NotFound { path: clean }
+    }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: clean }
+    }
+    let (base_dir, rec_path) = if st.kind is .File {
+        let parent = match rfind_byte_str(clean, '/') {
+            .Some(sl) => if sl == 0u64 { "/" } else { safe_slice_str(clean, 0u64, sl) }
+            .None => "."
+        }
+        (parent, clean.clone())
+    } else {
+        (clean.clone(), shader_types.join_path(clean, pso_manifest.RECORDS_FILE))
+    }
+    let bytes = read_bytes_bounded_nofollow(rec_path, MAX_MANIFEST_BYTES)?
+    let parsed = pso_manifest.parse_records(bytes.view_of())
+
+    let findings: Vec<AuditFinding> = []
+    let notes: Vec<str> = []
+    if !parsed.clean_tail {
+        record_audit_finding(
+            mut findings,
+            AuditFindingSpec {
+                id: "pso_torn_tail"
+                severity: .Warning
+                category: "pso"
+                title: "Torn or corrupt trailing PSO manifest record"
+                detail: "records.p2m ended with an incomplete or checksum-mismatched frame"
+                sample: rec_path.clone()
+                hint: .None
+            },
+            opts.max_samples,
+        )
+    }
+
+    let seen_keys: Set<shader_types.Hash128> = Set.new()
+    let checked_blobs: Map<shader_types.Hash128, u8> = Map.new() // 1=ok, 2=missing, 3=corrupt
+    let unique: u64 = 0u64
+    let dups: u64 = 0u64
+
+    for entry in parsed.entries {
+        if !seen_keys.insert(entry.key) {
+            dups += 1u64
+            continue
+        }
+        unique += 1u64
+        let key_hex = entry.key.to_hex()
+        let kind = entry.recipe.kind_name()
+
+        if opts.verify_blobs {
+            let hashes = entry.recipe.blob_hashes()
+            for h in hashes {
+                if h == shader_types.Hash128.zero() { continue }
+                let status = match checked_blobs.get_cloned(h) {
+                    .Some(s) => s
+                    .None => {
+                        let bp = pso_manifest.blob_path(base_dir, h)
+                        let s: u8 = match lstat_nofollow(bp) {
+                            .None => 2u8
+                            .Some(bst) if !(bst.kind is .File) => 2u8
+                            .Some(_) => match (try read_bytes_bounded_nofollow(bp, MAX_SHADER_BLOB_BYTES)) {
+                                .Ok(raw) => if shader_types.hash128(raw.view_of()) == h { 1u8 } else { 3u8 }
+                                .Err(_) => 3u8
+                            }
+                        }
+                        checked_blobs.insert(h, s)
+                        s
+                    }
+                }
+                if status == 2u8 {
+                    record_audit_finding(
+                        mut findings,
+                        AuditFindingSpec {
+                            id: "pso_missing_blob"
+                            severity: .Error
+                            category: "pso"
+                            title: "Missing PSO shader/root-signature blob"
+                            detail: "Referenced XXH128 blob is absent under blobs/"
+                            sample: "$kind:${safe_truncate_bytes(key_hex, 16u64)} -> ${h.to_hex()}"
+                            hint: .None
+                        },
+                        opts.max_samples,
+                    )
+                } else if status == 3u8 {
+                    record_audit_finding(
+                        mut findings,
+                        AuditFindingSpec {
+                            id: "pso_corrupt_blob"
+                            severity: .Error
+                            category: "pso"
+                            title: "Corrupt PSO shader/root-signature blob"
+                            detail: "Referenced blob bytes do not match their XXH128 key"
+                            sample: "$kind:${safe_truncate_bytes(key_hex, 16u64)} -> ${h.to_hex()}"
+                            hint: .None
+                        },
+                        opts.max_samples,
+                    )
+                }
+            }
+        }
+
+        match entry.recipe {
+            .Graphics { blend, sample_mask, sample_count, rtv_formats, dsv_format, .. } => {
+                inspect_pso_raster_state(key_hex, kind, blend, sample_mask, sample_count, rtv_formats.view_of(), dsv_format, opts.max_samples, mut findings)
+            }
+            .Mesh { as_hash, ms_hash, blend, sample_mask, sample_count, rtv_formats, dsv_format, .. } => {
+                inspect_pso_raster_state(key_hex, kind, blend, sample_mask, sample_count, rtv_formats.view_of(), dsv_format, opts.max_samples, mut findings)
+                if opts.check_native {
+                    let ms_ok = lstat_nofollow(pso_manifest.blob_path(base_dir, ms_hash)) is .Some(ms_st) && (ms_st.kind is .File)
+                    let as_ok = match as_hash {
+                        .Some(ah) => lstat_nofollow(pso_manifest.blob_path(base_dir, ah)) is .Some(as_st) && (as_st.kind is .File)
+                        .None => true
+                    }
+                    if !ms_ok || !as_ok {
+                        record_audit_finding(
+                            mut findings,
+                            AuditFindingSpec {
+                                id: "pso_mesh_missing_stage"
+                                severity: .Warning
+                                category: "pso"
+                                title: "Mesh pipeline missing AS/MS shader blob"
+                                detail: "Native mesh preflight requires present mesh (and optional amplification) blobs"
+                                sample: "mesh:${safe_truncate_bytes(key_hex, 16u64)}"
+                                hint: .None
+                            },
+                            opts.max_samples,
+                        )
+                    } else {
+                        record_audit_finding(
+                            mut findings,
+                            AuditFindingSpec {
+                                id: "pso_mesh_native_unported"
+                                severity: .Info
+                                category: "pso"
+                                title: "Mesh pipeline present (native d3d12-pipeline mesh creation unported)"
+                                detail: "d3d12-pipeline currently supports VS/PS graphics and CS compute pipelines; mesh shaders are skipped in live prewarm"
+                                sample: "mesh:${safe_truncate_bytes(key_hex, 16u64)}"
+                                hint: .None
+                            },
+                            opts.max_samples,
+                        )
+                    }
+                }
+            }
+            .Geometry { blend, sample_mask, sample_count, rtv_formats, dsv_format, .. } => {
+                inspect_pso_raster_state(key_hex, kind, blend, sample_mask, sample_count, rtv_formats.view_of(), dsv_format, opts.max_samples, mut findings)
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "pso_geometry_stage"
+                        severity: .Warning
+                        category: "pso"
+                        title: "Geometry shader pipeline"
+                        detail: "Metal lacks native geometry shaders; requires compute/mesh emulation"
+                        sample: "geometry:${safe_truncate_bytes(key_hex, 16u64)}"
+                        hint: .None
+                    },
+                    opts.max_samples,
+                )
+            }
+            .Tessellation { blend, sample_mask, sample_count, rtv_formats, dsv_format, .. } => {
+                inspect_pso_raster_state(key_hex, kind, blend, sample_mask, sample_count, rtv_formats.view_of(), dsv_format, opts.max_samples, mut findings)
+                record_audit_finding(
+                    mut findings,
+                    AuditFindingSpec {
+                        id: "pso_tessellation_stage"
+                        severity: .Warning
+                        category: "pso"
+                        title: "Tessellation pipeline"
+                        detail: "Hull/domain tessellation requires post-tessellation vertex translation"
+                        sample: "tessellation:${safe_truncate_bytes(key_hex, 16u64)}"
+                        hint: .None
+                    },
+                    opts.max_samples,
+                )
+            }
+            .Raytracing { state } => {
+                inspect_dxr_recipe(key_hex, state.view(), opts.max_samples, mut findings)
+            }
+            .Compute { .. } | .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. } => {}
+        }
+    }
+
+    sort_audit_findings(mut findings)
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    let infos: u64 = 0u64
+    for f in findings {
+        match f.severity {
+            .Error | .Critical => errs += 1u64
+            .Warning => warns += 1u64
+            .Info => infos += 1u64
+        }
+    }
+    if dups > 0u64 {
+        notes.push("$rec_path: $unique unique recipes ($dups duplicate records skipped)")
+    }
+    HazardAuditReport {
+        sections: [AuditSection {
+            name: "pso"
+            scanned: unique
+            errors: errs
+            warnings: warns
+            info: infos
+        }]
+        findings
+        notes
+        scanned_count: unique
+        decode_errors: if parsed.clean_tail { 0u64 } else { 1u64 }
+    }
+}

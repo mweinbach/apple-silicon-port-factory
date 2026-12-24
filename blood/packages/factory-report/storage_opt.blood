@@ -287,6 +287,29 @@ priv fn is_protected_compressor_dll(lower_name: str) -> bool {
         && (lower_name.starts_with("oo2core_") || lower_name.contains("zstd") || lower_name.contains("lz4"))
 }
 
+/// True when `lower_name` is a shipping compression DLL that must never be stripped.
+pub fn is_protected_compressor_dll_name(lower_name: str) -> bool {
+    is_protected_compressor_dll(lower_name)
+}
+
+/// True when `rel_path` / `ext` is a locale file outside `keep_lang`.
+pub fn is_unused_locale_file(rel_path: str, ext: str, keep_lang: str) -> bool {
+    is_pruned_locale_file(rel_path, ext, keep_lang)
+}
+
+/// True when `rel_path` resides under an explicit `dlc` or `dlc_*` directory segment.
+pub fn is_dlc_asset_path(rel_path: str) -> bool {
+    let parts = split_byte_str(rel_path, '/')
+    if parts.len() < 2 { return false }
+    for i in 0u64..(parts.len() - 1) {
+        let seg = port_manifest.to_ascii_lower(parts[i])
+        if seg == "dlc" || seg.starts_with("dlc_") || seg.starts_with("dlc-") || seg == "dlcs" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn dds_format_metrics(bytes: [u8]) -> Option<(u64, bool, u64)> {
     if bytes.len() < 128 || !shader_types.slice_eq(bytes[0..4], b"DDS ") {
         return .None
@@ -419,6 +442,35 @@ pub fn plan_dds_mip_cap(header: [u8], file_len: u64, max_dim: u32) -> Option<Dds
         mips_dropped
         bytes_dropped
     })
+}
+
+/// Rewrite a standard single-slice 2D DDS image in memory by dropping top mip
+/// levels so `max(width, height) <= max_dim`, returning `(rewritten_bytes, plan)`.
+/// Returns `.None` when the DDS is unsupported, already within `max_dim`, or truncated.
+pub fn rewrite_dds_mip_cap(bytes: [u8], max_dim: u32) -> Option<(Vec<u8>, DdsMipPlan)> {
+    let .Some(plan) = plan_dds_mip_cap(bytes, bytes.len(), max_dim) else { return .None }
+    let .Some((hdr_len, is_bc, bpe)) = dds_format_metrics(bytes) else { return .None }
+    let .Ok(skip_end) = try port_bytes.checked_add_u64(hdr_len, plan.bytes_dropped) else { return .None }
+    if skip_end > bytes.len() { return .None }
+    let rem_len = bytes.len() - skip_end
+    let out = std.bytes.Bytes.with_capacity(hdr_len + rem_len)
+    out.push_bytes(bytes[0..hdr_len])
+    let hdr_mut = out.slice_mut(0, hdr_len)
+    if (try port_bytes.write_u32_le(mut hdr_mut, 12, plan.new_height)).is_err() { return .None }
+    if (try port_bytes.write_u32_le(mut hdr_mut, 16, plan.new_width)).is_err() { return .None }
+    let pitch_or_linear: u32 = if is_bc {
+        let .Some(sz) = checked_mip_bytes(plan.new_width, plan.new_height, true, bpe) else { return .None }
+        if sz > std.u32.MAX.to_u64() { return .None }
+        sz.to_u32()
+    } else {
+        let .Ok(row) = try port_bytes.checked_mul_u64(plan.new_width.to_u64(), bpe) else { return .None }
+        if row > std.u32.MAX.to_u64() { return .None }
+        row.to_u32()
+    }
+    if (try port_bytes.write_u32_le(mut hdr_mut, 20, pitch_or_linear)).is_err() { return .None }
+    if (try port_bytes.write_u32_le(mut hdr_mut, 28, plan.new_mips)).is_err() { return .None }
+    out.push_bytes(bytes[skip_end..bytes.len()])
+    .Some((std.bytes.Bytes.into_vec(move out), plan))
 }
 
 // ---------------------------------------------------------------------------

@@ -148,18 +148,33 @@ priv struct StoreArgs {
     appinfo: Option<str>
     limit: Option<u64>
     offset: u64
+    loginusers: Option<str> = .None
+    user: Option<str> = .None
+    branch: str = "public"
+    dir: Option<str> = .None
+    qr: bool = false
+    validate: bool = false
+    check_only: bool = false
+    dry_run: bool = false
+    force: bool = false
+    archive: Option<str> = .None
+    sha256: Option<str> = .None
+    version: Option<str> = .None
 }
 
-priv fn store_op_unimplemented_reason(op: str) -> Option<str> {
-    match op {
-        "list-owned" => .Some("store list-owned requires authenticated network/account access (DepotDownloader / legendary) and loginusers.vdf parsing, which are not implemented in standalone port-factory; use `store list-installed` for local manifests")
-        "accounts" => .Some("store accounts requires session/profile storage and loginusers.vdf parsing, which are not implemented in standalone port-factory")
-        "login" | "logout" | "switch-account" => .Some("store $op requires credential/session management and DepotDownloader/legendary subprocesses, which are not implemented in standalone port-factory")
-        "download" | "verify" | "update" => .Some("store $op requires network access and DepotDownloader/legendary subprocesses, which are not implemented in standalone port-factory")
-        "uninstall" => .Some("store uninstall requires mutating storefront installation management, which is not implemented in standalone port-factory")
-        "launch-args" | "dlc" => .Some("store $op requires online catalog/auth metadata or DepotDownloader/legendary, which are not implemented in standalone port-factory")
-        "install-tool" => .Some("store install-tool requires downloading external storefront binaries over HTTPS, which is not implemented in standalone port-factory")
-        _ => .None
+priv fn write_active_store_account(store: str, account: str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if !is_safe_tool_ident(account) {
+        fail usage_error("store: invalid account name '$account'")
+    }
+    let base = store_profile_base(store)
+    let prof_dir = std.path.join(base, account)
+    try { std.sys.Fs.make_dir_all(prof_dir)? } catch {
+        e => fail runtime_error("store: mkdir '$prof_dir' failed: ${e.kind}")
+    }
+    let active_path = std.path.join(base, "active")
+    let payload = "$account\n"
+    try { shader_cache.write_atomic(active_path, std.bytes.of_str(payload).view_of())? } catch {
+        e => fail runtime_error("store: write '$active_path' failed: ${e.message()}")
     }
 }
 
@@ -268,17 +283,21 @@ priv fn build_epic_catalog_entry(
     }
 }
 
-priv fn build_offline_store_status_report() -> factory_json.StoreStatusReport {
-    let warn = "read-only local manifest discovery only; login, sync, and DepotDownloader/legendary subprocesses are not implemented"
+priv fn build_offline_store_status_report() -> factory_json.StoreStatusReport needs { std.sys.Fs, std.sys.Env } {
+    let steam_tool = find_depot_downloader().is_some()
+    let epic_tool = find_legendary().is_some()
+    let steam_acct = read_active_store_account("steam")
+    let epic_acct = read_active_store_account("epic")
+    let warn = "offline local status probe; run `store accounts`, `steam-setup`, or `store install-tool` to manage local tools and profiles"
     factory_json.StoreStatusReport {
         stores: [
             factory_json.StoreStatusEntry {
                 store: "steam"
-                account: "default"
+                account: move steam_acct
                 logged_in: false
                 state: "offline"
                 offline: true
-                tool_installed: false
+                tool_installed: steam_tool
                 username: .Null
                 steam_id64: .Null
                 local_client_remembered: .Present { value: false }
@@ -286,11 +305,11 @@ priv fn build_offline_store_status_report() -> factory_json.StoreStatusReport {
             },
             factory_json.StoreStatusEntry {
                 store: "epic"
-                account: "default"
+                account: move epic_acct
                 logged_in: false
                 state: "offline"
                 offline: true
-                tool_installed: false
+                tool_installed: epic_tool
                 display_name: .Null
                 warning: .Present { value: move warn }
             },
@@ -418,9 +437,354 @@ priv fn cmd_store_info(opts: GlobalOptions, a: StoreArgs, store: str) -> CliOutp
     fail usage_error("store info requires --store steam or --store epic")
 }
 
-priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
-    if store_op_unimplemented_reason(a.op) is .Some(reason) {
-        fail usage_error(reason)
+priv fn require_single_store(op: str, store_opt: Option<str>, default_store: Option<str>) -> str fails { CmdError } {
+    let chosen = match store_opt {
+        .Some(s) => port_manifest.to_ascii_lower(s)
+        .None => match default_store {
+            .Some(d) => d.clone()
+            .None => fail usage_error("store $op requires --store steam or --store epic")
+        }
+    }
+    if chosen != "steam" && chosen != "epic" {
+        fail usage_error("store $op: invalid --store '$chosen' (expected steam or epic)")
+    }
+    chosen
+}
+
+priv fn cmd_store_epic_transfer(opts: GlobalOptions, a: StoreArgs, app_id: str) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let verb = if a.op == "download" { "install" } else { a.op.clone() }
+    let largs: Vec<str> = [verb.clone(), app_id.clone(), "-y"]
+    if a.op == "download" {
+        if a.dir is .Some(d) {
+            largs.push("--base-path")
+            largs.push(resolve_or_norm(resolve_cli_read_path(d)))
+        }
+    }
+    let bin_opt = find_legendary()
+    if a.dry_run || a.check_only {
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(6)
+            d.str("store", "epic")
+            d.str("op", a.op)
+            d.str("app_id", app_id)
+            d.bool("executed", false)
+            d.opt_str("legendary", bin_opt)
+            d.str_array("args", largs)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("store ${a.op} (epic, dry-run): ${bin_opt ?? "legendary"} ${std.text.join(largs, " ")}\n")
+    }
+    let .Some(bin) = bin_opt else {
+        fail usage_error("store ${a.op} --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
+    }
+    let _ = run_tool_checked(bin, largs.view_of(), "store ${a.op}")?
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(5)
+        d.str("store", "epic")
+        d.str("op", a.op)
+        d.str("app_id", app_id)
+        d.bool("executed", true)
+        d.str("legendary", bin)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text("store ${a.op} (epic) completed for $app_id\n")
+}
+
+priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    if a.op == "accounts" {
+        return cmd_accounts("store", opts, a.store, a.loginusers, a.steam_roots.view_of())?
+    }
+
+    if a.op == "install-tool" {
+        let tool = match a.id {
+            .Some(t) => port_manifest.to_ascii_lower(t)
+            .None => if a.store == .Some("epic") { "legendary" } else { "depot-downloader" }
+        }
+        let (bin, ver, sha) = install_store_tool_impl(tool, a.dir, a.archive, a.sha256, a.version)?
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(5)
+            d.str("op", "install-tool")
+            d.str("tool", tool)
+            d.str("path", bin)
+            d.str("version", ver)
+            d.str("sha256", sha)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Installed $tool ($ver, sha256=$sha) -> $bin\n")
+    }
+
+    if a.op == "switch-account" {
+        let store = require_single_store("switch-account", a.store, .None)?
+        let acct_opt: Option<str> = match a.id { .Some(v) => .Some(v.clone()), .None => a.user.clone() }
+        let .Some(acct) = acct_opt else {
+            fail usage_error("store switch-account requires <account> --store steam|epic")
+        }
+        write_active_store_account(store, acct)?
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(3)
+            d.str("store", store)
+            d.str("active", acct)
+            d.str("op", "switch-account")
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Active $store account profile switched to '$acct'.\n")
+    }
+
+    if a.op == "logout" {
+        let store = require_single_store("logout", a.store, .None)?
+        let prev = read_active_store_account(store)
+        let base = store_profile_base(store)
+        if prev != "default" {
+            fs_remove_tree_quiet(std.path.join(base, prev))
+        }
+        let active_p = std.path.join(base, "active")
+        let _ = (try std.sys.Fs.remove(active_p)).is_ok()
+        let tool_invoked = false
+        if store == "epic" {
+            if find_legendary() is .Some(bin) {
+                let _ = (try run_tool_status(bin, ["auth", "--delete"])).is_ok()
+                tool_invoked = true
+            }
+        }
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(4)
+            d.str("store", store)
+            d.str("previous_account", prev)
+            d.str("active", "default")
+            d.bool("tool_invoked", tool_invoked)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Cleared active $store profile '$prev' (reset to 'default').\n")
+    }
+
+    if a.op == "login" {
+        let store = require_single_store("login", a.store, .None)?
+        if store == "steam" {
+            if find_depot_downloader().is_none() {
+                fail usage_error("store login --store steam: DepotDownloader not found; run `port-factory steam-setup` or set PORT_DEPOT_DOWNLOADER")
+            }
+            fail usage_error("store login --store steam: DepotDownloader authenticates per invocation (no standalone login verb); pass --qr or --user <name> to `port-factory steam-download` / `steam-update`")
+        }
+        let .Some(bin) = find_legendary() else {
+            fail usage_error("store login --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
+        }
+        let .Some(code) = a.id else {
+            fail usage_error("store login --store epic: pass an Epic authorization code (`store login --store epic <auth-code>`) or run `legendary auth` interactively in a terminal")
+        }
+        let _ = run_tool_checked(bin, ["auth", "--code", code.clone()], "store login")?
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(3)
+            d.str("store", "epic")
+            d.bool("logged_in", true)
+            d.str("legendary", bin)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Authenticated Epic account via legendary.\n")
+    }
+
+    if a.op == "list-owned" {
+        let store = port_manifest.to_ascii_lower(a.store ?? "all")
+        if store == "epic" {
+            let .Some(bin) = find_legendary() else {
+                fail usage_error("store list-owned --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
+            }
+            let out = run_tool_checked(bin, ["list", "--json"], "store list-owned")?
+            let raw = out.stdout
+            if opts.json {
+                let val = parse_report_json_val(raw)?
+                let d = factory_json.JsonObj.with_capacity(3)
+                d.str("store", "epic")
+                d.str("source", "legendary")
+                d.val("games", move val)
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text(raw)
+        }
+        fail usage_error("store list-owned --store $store: requires an authenticated Steam session/API key (not exposed offline); use `store list-installed` or `steam-scan` for local manifests")
+    }
+
+    if a.op == "download" || a.op == "verify" || a.op == "update" {
+        let store = require_single_store(a.op, a.store, .Some("steam"))?
+        let .Some(app_id) = a.id else {
+            fail usage_error("store ${a.op} requires <app-id>")
+        }
+        if store == "steam" {
+            let sd = SteamDownloadArgs {
+                command_name: "store"
+                target: app_id.clone()
+                dir: a.dir.clone()
+                user: a.user.clone()
+                branch: a.branch.clone()
+                qr: a.qr
+                validate: a.validate || a.op == "verify" || a.op == "update"
+                check_only: a.check_only
+                dry_run: a.dry_run
+                steam_roots: a.steam_roots.clone()
+            }
+            return cmd_steam_download(opts, sd)?
+        }
+        return cmd_store_epic_transfer(opts, a, app_id)?
+    }
+
+    if a.op == "uninstall" {
+        let store = require_single_store("uninstall", a.store, .None)?
+        let .Some(app_id) = a.id else {
+            fail usage_error("store uninstall requires <app-id> --store steam|epic")
+        }
+        if store == "steam" {
+            let .Some(want_id) = factory_store.parse_u32_strict(app_id) else {
+                fail usage_error("store uninstall --store steam: invalid numeric AppID '$app_id'")
+            }
+            let rep = discover_steam(a.steam_roots)
+            let found_idx: Option<u64> = for i in 0u64..rep.apps.len() {
+                if rep.apps[i].manifest.app_id == want_id { break .Some(i) }
+            } else { .None }
+            let .Some(idx) = found_idx else {
+                fail runtime_error("Steam AppID $app_id not found in local steamapps manifests")
+            }
+            let app = rep.apps[idx]
+            if a.dry_run || !a.force {
+                let msg = "store uninstall (dry-run; pass --force to delete): ${app.install_path} and ${app.manifest_path}"
+                if opts.json {
+                    let d = factory_json.JsonObj.with_capacity(5)
+                    d.str("store", "steam")
+                    d.str("app_id", app_id)
+                    d.bool("removed", false)
+                    d.str("install_path", app.install_path)
+                    d.str("manifest_path", app.manifest_path)
+                    return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+                }
+                return CliOutput.ok_text("$msg\n")
+            }
+            if app.install_dir_exists { fs_remove_tree_quiet(app.install_path) }
+            let _ = (try std.sys.Fs.remove(app.manifest_path)).is_ok()
+            if opts.json {
+                let d = factory_json.JsonObj.with_capacity(4)
+                d.str("store", "steam")
+                d.str("app_id", app_id)
+                d.bool("removed", true)
+                d.str("install_path", app.install_path)
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text("Removed Steam AppID $app_id (${app.install_path}).\n")
+        }
+        if a.dry_run || !a.force {
+            if opts.json {
+                let d = factory_json.JsonObj.with_capacity(3)
+                d.str("store", "epic")
+                d.str("app_id", app_id)
+                d.bool("removed", false)
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text("store uninstall (epic, dry-run; pass --force to invoke legendary uninstall): $app_id\n")
+        }
+        let .Some(bin) = find_legendary() else {
+            fail usage_error("store uninstall --store epic: legendary not found; run `port-factory store install-tool legendary`")
+        }
+        let _ = run_tool_checked(bin, ["uninstall", app_id.clone(), "-y"], "store uninstall")?
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(3)
+            d.str("store", "epic")
+            d.str("app_id", app_id)
+            d.bool("removed", true)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("Uninstalled Epic app $app_id via legendary.\n")
+    }
+
+    if a.op == "launch-args" {
+        let store = require_single_store("launch-args", a.store, .None)?
+        let .Some(app_id) = a.id else {
+            fail usage_error("store launch-args requires <app-id> --store steam|epic")
+        }
+        if store == "steam" {
+            let .Some(want_id) = factory_store.parse_u32_strict(app_id) else {
+                fail usage_error("store launch-args --store steam: invalid numeric AppID '$app_id'")
+            }
+            let rep = discover_steam(a.steam_roots)
+            let cands: Vec<str> = []
+            for app in rep.apps {
+                if app.manifest.app_id == want_id && app.install_dir_exists {
+                    cands = factory_store.steam.detect_launch_candidates(app.install_path)
+                    break
+                }
+            }
+            if opts.json {
+                let d = factory_json.JsonObj.with_capacity(4)
+                d.str("store", "steam")
+                d.str("app_id", app_id)
+                d.str_array("launch_candidates", cands)
+                d.str("args", "")
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text("Steam AppID $app_id launch candidates: ${std.text.join(cands, ", ")}\n")
+        }
+        let rep = discover_epic(a.epic_dir)
+        for app in rep.apps {
+            if app.manifest.app_name == app_id || std.text.eq_ignore_ascii_case(app.manifest.display_name, app_id) {
+                let exe = app.manifest.normalized_launch_executable()
+                if opts.json {
+                    let d = factory_json.JsonObj.with_capacity(4)
+                    d.str("store", "epic")
+                    d.str("app_id", app.manifest.app_name)
+                    d.str("executable", exe)
+                    d.str("args", "")
+                    d.str("note", "local .item manifest provides LaunchExecutable; online auth launch args require legendary")
+                    return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+                }
+                return CliOutput.ok_text("Epic ${app.manifest.app_name}: exe=$exe (no extra launch args stored in parsed .item)\n")
+            }
+        }
+        fail runtime_error("Epic app '$app_id' not found in local .item manifests")
+    }
+
+    if a.op == "dlc" {
+        let store = require_single_store("dlc", a.store, .None)?
+        let .Some(app_id) = a.id else {
+            fail usage_error("store dlc requires <app-id> --store steam|epic")
+        }
+        if store == "steam" {
+            let .Some(want_id) = factory_store.parse_u32_strict(app_id) else {
+                fail usage_error("store dlc --store steam: invalid numeric AppID '$app_id'")
+            }
+            let rep = discover_steam(a.steam_roots)
+            for app in rep.apps {
+                if app.manifest.app_id == want_id {
+                    let depots: Vec<factory_json.JsonValue> = []
+                    for dep in app.manifest.installed_depots {
+                        let o = factory_json.JsonObj.with_capacity(3)
+                        o.u64("depot_id", dep.depot_id.to_u64())
+                        o.u64("manifest", dep.manifest)
+                        o.u64("size", dep.size)
+                        depots.push(o.build())
+                    }
+                    if opts.json {
+                        let d = factory_json.JsonObj.with_capacity(4)
+                        d.str("store", "steam")
+                        d.str("app_id", app_id)
+                        d.val("installed_depots", .Array { items: depots })
+                        d.str("note", "local installed depots only; online unowned DLC catalog requires Steam Web API")
+                        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+                    }
+                    return CliOutput.ok_text("Steam AppID $app_id: ${app.manifest.installed_depots.len()} installed depot(s) (local .acf only)\n")
+                }
+            }
+            fail runtime_error("Steam AppID $app_id not found in local steamapps manifests")
+        }
+        if find_legendary() is .Some(bin) && !a.check_only {
+            let out = run_tool_checked(bin, ["info", app_id.clone(), "--json"], "store dlc")?
+            let raw = out.stdout
+            if opts.json {
+                let val = parse_report_json_val(raw)?
+                let d = factory_json.JsonObj.with_capacity(3)
+                d.str("store", "epic")
+                d.str("app_id", app_id)
+                d.val("info", move val)
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+            }
+            return CliOutput.ok_text(raw)
+        }
+        fail usage_error("store dlc --store epic: legendary not found; run `port-factory store install-tool legendary`")
     }
 
     if a.op == "list-installed" {
@@ -520,7 +884,7 @@ priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sy
         return cmd_store_info(opts, a, store)?
     }
 
-    fail usage_error("unknown store operation '${a.op}' (supported offline: list-installed, status, info)")
+    fail usage_error("unknown store operation '${a.op}' (supported: list-installed, list-owned, status, info, accounts, login, logout, switch-account, download, verify, update, uninstall, launch-args, dlc, install-tool)")
 }
 
 // ---------------------------------------------------------------------------

@@ -648,8 +648,24 @@ pub fn verify_bundle_with_options(
         }
     }
 
-    // 6. Symlink containment audit.
+    // 6. Symlink containment audit (including explicit rejection of symlinked Game payload).
     if opts.check_symlinks {
+        let game_dir = std.path.join(resources_dir, "Game")
+        let game_label = if platform.is_ios_family() { "Game" } else { "Contents/Resources/Game" }
+        match factory_doctor.lstat_kind(game_dir) {
+            .Some(.Symlink) => {
+                push_check(
+                    mut checks,
+                    "game_payload",
+                    .Error,
+                    "$game_label must not be a symlink (all game EXEs, DLLs, and assets must be bundled inside the .app)",
+                )
+            }
+            .Some(.Dir) => {
+                push_check(mut checks, "game_payload", .Ok, "$game_label is a self-contained directory")
+            }
+            _ => {}
+        }
         verify_symlinks(app_norm, app_canon, mut checks)
     }
 

@@ -1,0 +1,615 @@
+/// Asset optimization (`optimize-assets` / `storage-opt` / `opt-assets`) and
+/// guest benchmark runner (`bench` / `benchmark`) for `port-factory`.
+namespace port_factory
+
+priv const MAX_OPT_ASSET_BYTES: u64 = 1024u64 << 20
+priv const DEFAULT_BENCH_TOLERANCE: f64 = 0.25
+priv const DEFAULT_BENCH_BASELINE: str = "db/bench_baselines.json"
+priv const DEFAULT_BENCH_OUT: str = "out/bench_results.json"
+
+// ---------------------------------------------------------------------------
+// optimize-assets (default-safe --dry-run; mutates only with --apply)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct OptimizeAssetsArgs {
+    src_dir: str
+    out_dir: Option<str> = .None
+    manifest: Option<str> = .None
+    profile: str = "high"
+    hevc_videos: bool = false
+    no_hevc_videos: bool = false
+    video_max_height: u32 = 1080u32
+    video_bitrate_kbps: u32 = 5000u32
+    max_tex_dim: Option<u32> = .None
+    strip_unused_dlls: bool = false
+    no_strip_unused_dlls: bool = false
+    keep_lang: Option<str> = .None
+    strip_dlc: bool = false
+    dry_run: bool = true
+    in_place: bool = false
+    force: bool = false
+}
+
+priv fn cmd_optimize_assets(
+    opts: GlobalOptions,
+    a: OptimizeAssetsArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Process, bink2_vt.VideoToolbox } fails { CmdError } {
+    let src = resolve_cli_read_path(a.src_dir)
+    if !port_manifest.is_directory(src) {
+        fail usage_error("optimize-assets: source directory not found: '${a.src_dir}'")
+    }
+    let .Some(profile) = factory_report.StorageOptProfile.parse(a.profile) else {
+        fail usage_error("optimize-assets: invalid --profile '${a.profile}' (expected none, lossless, high, or compact)")
+    }
+    let est_opts = factory_report.StorageEstimateOptions.from_profile(profile)
+    est_opts.max_candidates = 0u64
+    if a.max_tex_dim is .Some(d) { est_opts.max_tex_dim = d }
+    if a.strip_unused_dlls { est_opts.strip_unused_dlls = true }
+    if a.no_strip_unused_dlls { est_opts.strip_unused_dlls = false }
+    if a.keep_lang is .Some(kl) { est_opts.keep_lang = .Some(kl.clone()) }
+    let do_hevc = if a.no_hevc_videos {
+        false
+    } else if a.hevc_videos {
+        true
+    } else {
+        profile is .High | .Compact
+    }
+
+    let routing = port_manifest.dll_map.DllRoutingTable.new()
+    let keep_dlls: Set<str> = Set.new()
+    let manifest_p: Option<str> = match a.manifest {
+        .Some(mp) => .Some(resolve_cli_read_path(mp))
+        .None => {
+            let sib = std.path.join(src, "game.toml")
+            if port_manifest.is_regular_file(sib) { .Some(sib) } else { .None }
+        }
+    }
+    if manifest_p is .Some(mp) {
+        let gm_opt: Option<port_manifest.manifest.GameManifest> = try port_manifest.manifest.GameManifest.load_file(mp)
+        if gm_opt is .Some(gm) {
+            for bp in gm.bundled_plugins {
+                let _ = keep_dlls.insert(port_manifest.to_ascii_lower(base_file_name(bp)))
+            }
+        }
+    }
+
+    let est = try {
+        factory_report.estimate_storage_with_routing(src, est_opts, routing, keep_dlls)?
+    } catch {
+        e => fail map_report(e)
+    }
+
+    let dlc_files: Vec<(str, u64)> = []
+    if a.strip_dlc {
+        let stack: Vec<(str, str)> = [(src.clone(), "")]
+        while !stack.is_empty() {
+            let (cur, rel_p) = try { stack.pop()? } catch { NotFound { .. } => break }
+            let .Ok(entries) = try std.sys.Fs.list(cur) else { continue }
+            for e in entries {
+                let full = std.path.join(cur, e.name)
+                let rel = factory_report.join_rel_path(rel_p, e.name)
+                match factory_doctor.lstat_kind(full) {
+                    .Some(.Dir) => stack.push((move full, move rel))
+                    .Some(.File) => {
+                        if factory_report.is_dlc_asset_path(rel) {
+                            let sz = match (try std.sys.Fs.lstat(full)) { .Ok(s) => s.len, .Err(_) => 0u64 }
+                            dlc_files.push((rel, sz))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if a.dry_run {
+        let dlc_bytes: u64 = 0u64
+        for df in dlc_files { dlc_bytes += df.1 }
+        let base = parse_report_json_val(factory_report.format_storage_estimate_json(est))?
+        if opts.json {
+            let data = append_object_fields(base, [
+                member("dry_run", .Bool { value: true }),
+                member("applied", .Bool { value: false }),
+                member("profile", .Str { value: profile.as_str() }),
+                member("hevc_videos", .Bool { value: do_hevc }),
+                member("strip_dlc", .Bool { value: a.strip_dlc }),
+                member("dlc_files_matched", .UInt { value: dlc_files.len() }),
+                member("dlc_bytes_matched", .UInt { value: dlc_bytes }),
+                member("out_dir", match a.out_dir { .Some(o) => .Str { value: o.clone() }, .None => .Null }),
+            ])
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("optimize-assets", move data), opts.pretty)
+        }
+        let b = std.text.Builder.with_capacity(512u64)
+        b.push_line("=== Optimize Assets Preview (--dry-run; pass --apply to mutate) ===")
+        b.push_str(factory_report.format_storage_estimate_text(est))
+        if a.strip_dlc {
+            b.push_line("DLC strip preview: ${dlc_files.len()} file(s) ($dlc_bytes B)")
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    let target_dir: str = match a.out_dir {
+        .Some(o) => {
+            let od = resolve_or_norm(resolve_cli_read_path(o))
+            let src_canon = resolve_or_norm(src)
+            if od != src_canon {
+                if path_is_same_or_under(src_canon, od) || path_is_same_or_under(od, src_canon) {
+                    fail usage_error("optimize-assets: --out '$od' must not overlap source '$src_canon'")
+                }
+                if factory_doctor.lstat_kind(od).is_some() {
+                    if !a.force {
+                        fail usage_error("optimize-assets: --out '$od' already exists (pass --force to overwrite)")
+                    }
+                    remove_tree_best_effort(od)
+                    fs_remove_tree_quiet(od)
+                }
+                try { std.sys.Fs.make_dir_all(od)? } catch {
+                    e => fail runtime_error("optimize-assets: mkdir '$od' failed: ${e.kind}")
+                }
+                let _ = copy_dir_cow(src_canon, od)?
+            }
+            od
+        }
+        .None => {
+            if !a.in_place {
+                fail usage_error("optimize-assets: --apply requires --out <DST_DIR> (or pass --in-place to mutate <SRC_DIR>)")
+            }
+            resolve_or_norm(src)
+        }
+    }
+
+    let bink_transcoded: u64 = 0u64
+    let bink_skipped: u64 = 0u64
+    let dds_rewritten: u64 = 0u64
+    let files_removed: u64 = 0u64
+    let bytes_saved: u64 = 0u64
+    let notes: Vec<str> = []
+
+    let vt_opts = bink2_codec.HevcTranscodeOptions {
+        max_height: a.video_max_height
+        bitrate_kbps: a.video_bitrate_kbps
+        gop_size: 60u32
+        min_input_bytes: 512u64 * 1024u64
+    }
+
+    for cand in est.candidates {
+        let fp = std.path.join(target_dir, cand.rel_path)
+        if !(factory_doctor.lstat_kind(fp) is .Some(.File)) { continue }
+        match cand.kind {
+            .BinkVideo => {
+                if !do_hevc {
+                    bink_skipped += 1u64
+                    continue
+                }
+                let .Ok(raw) = try factory_report.read_bytes_bounded_nofollow(fp, MAX_OPT_ASSET_BYTES) else {
+                    bink_skipped += 1u64
+                    continue
+                }
+                if factory_report.is_bink2_hevc_header(raw.view_of()) {
+                    bink_skipped += 1u64
+                    continue
+                }
+                {
+                    if !bink2_vt.is_available() {
+                        bink_skipped += 1u64
+                        notes.push("skipped ${cand.rel_path}: VideoToolbox HEVC unavailable")
+                        continue
+                    }
+                    match (try bink2_vt.transcode_bink2_to_kb2v(raw.view_of(), vt_opts)) {
+                        .Ok(.Transcoded { bytes: kb2v, .. }) => {
+                            let saved = if raw.len() > kb2v.len() { raw.len() - kb2v.len() } else { 0u64 }
+                            write_output_file_nofollow(fp, kb2v.view_of())?
+                            bink_transcoded += 1u64
+                            bytes_saved += saved
+                        }
+                        .Ok(.Skipped { reason }) => {
+                            bink_skipped += 1u64
+                            if notes.len() < 32u64 { notes.push("skipped ${cand.rel_path}: $reason") }
+                        }
+                        .Err(e) => {
+                            bink_skipped += 1u64
+                            if notes.len() < 32u64 { notes.push("failed transcode ${cand.rel_path}: $e") }
+                        }
+                    }
+                }
+            }
+            .DdsMipCap => {
+                if est_opts.max_tex_dim == 0u32 { continue }
+                let .Ok(raw) = try factory_report.read_bytes_bounded_nofollow(fp, MAX_OPT_ASSET_BYTES) else { continue }
+                if factory_report.rewrite_dds_mip_cap(raw.view_of(), est_opts.max_tex_dim) is .Some((rewritten, plan)) {
+                    write_output_file_nofollow(fp, rewritten.view_of())?
+                    dds_rewritten += 1u64
+                    bytes_saved += plan.bytes_dropped
+                }
+            }
+            .UnusedDll | .RedistInstaller | .UnusedLocale => {
+                if cand.kind is .UnusedDll {
+                    let lower = port_manifest.to_ascii_lower(base_file_name(fp))
+                    if factory_report.is_protected_compressor_dll_name(lower) { continue }
+                }
+                if (try std.sys.Fs.remove(fp)).is_ok() {
+                    files_removed += 1u64
+                    bytes_saved += cand.size_bytes
+                }
+            }
+            .CacheFile | .DuplicateAsset | .OpaqueArchive => {}
+        }
+    }
+
+    for df in dlc_files {
+        let fp = std.path.join(target_dir, df.0)
+        if factory_doctor.lstat_kind(fp) is .Some(.File) {
+            if (try std.sys.Fs.remove(fp)).is_ok() {
+                files_removed += 1u64
+                bytes_saved += df.1
+            }
+        }
+    }
+
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(11)
+        d.bool("dry_run", false)
+        d.bool("applied", true)
+        d.str("source", src)
+        d.str("target", target_dir)
+        d.str("profile", profile.as_str())
+        d.u64("orig_bytes", est.total_bytes)
+        d.u64("bytes_saved", bytes_saved)
+        d.u64("bink_transcoded", bink_transcoded)
+        d.u64("bink_skipped", bink_skipped)
+        d.u64("dds_rewritten", dds_rewritten)
+        d.u64("files_removed", files_removed)
+        d.str_array("notes", notes)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("optimize-assets", d.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.new()
+    b.push_line("=== Optimize Assets Applied: $target_dir ===")
+    b.push_line("  Profile          : ${profile.as_str()} (orig=${factory_report.fmt_bytes_human(est.total_bytes)}, saved=${factory_report.fmt_bytes_human(bytes_saved)})")
+    b.push_line("  Bink2 -> KB2v    : transcoded=$bink_transcoded skipped=$bink_skipped")
+    b.push_line("  DDS mip-capped   : $dds_rewritten")
+    b.push_line("  Files removed    : $files_removed")
+    for n in notes { b.push_line("  note: $n") }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// bench (alias benchmark)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct BenchArgs {
+    mode: str = "aot"
+    only: Vec<str> = []
+    tolerance: f64 = DEFAULT_BENCH_TOLERANCE
+    baseline: Option<str> = .None
+    out: Option<str> = .None
+    no_out: bool = false
+    runner: Option<str> = .None
+    pe: Option<str> = .None
+    iters: u32 = 3u32
+    update_baseline: bool = false
+    no_compare: bool = false
+}
+
+priv struct BenchRow {
+    id: str
+    median_ms: f64
+    min_ms: f64
+    max_ms: f64
+    throughput: f64
+    unit: str
+    checksum: str
+    baseline_ms: Option<f64>
+    status: str
+}
+
+priv const BENCH_COMPRESSION_C: str = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <windows.h>\nint main(void) {\n  const int N = 262144;\n  uint8_t *buf = (uint8_t*)malloc(N);\n  for (int i = 0; i < N; i++) buf[i] = (uint8_t)((i * 31 + (i >> 5)) & 0xff);\n  LARGE_INTEGER freq, t0, t1; QueryPerformanceFrequency(&freq);\n  double best = 1e9, worst = 0, sum = 0;\n  uint64_t chk = 0;\n  for (int it = 0; it < 5; it++) {\n    QueryPerformanceCounter(&t0);\n    uint32_t h = 2166136261u;\n    for (int i = 0; i < N; i++) { h ^= buf[i]; h *= 16777619u; }\n    chk ^= h;\n    QueryPerformanceCounter(&t1);\n    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;\n    if (ms < best) best = ms; if (ms > worst) worst = ms; sum += ms;\n  }\n  double med = sum / 5.0;\n  printf(\"BENCH_RESULT name=compression_loop median_ms=%.3f min_ms=%.3f max_ms=%.3f iters=5 unit=MiB/s throughput=%.3f checksum=%016llx\\n\", med, best, worst, (med > 0 ? 0.25 / (med / 1000.0) : 0.0), (unsigned long long)chk);\n  free(buf); return 0;\n}\n"
+
+priv const BENCH_SIMD_C: str = "#include <stdint.h>\n#include <stdio.h>\n#include <windows.h>\nint main(void) {\n  static float a[64][64], b[64][64], c[64][64];\n  for (int i = 0; i < 64; i++) for (int j = 0; j < 64; j++) { a[i][j] = (float)(i + 1) * 0.01f; b[i][j] = (float)(j + 1) * 0.02f; }\n  LARGE_INTEGER freq, t0, t1; QueryPerformanceFrequency(&freq);\n  double best = 1e9, worst = 0, sum = 0; float acc = 0.0f;\n  for (int it = 0; it < 5; it++) {\n    QueryPerformanceCounter(&t0);\n    for (int i = 0; i < 64; i++) for (int k = 0; k < 64; k++) { float av = a[i][k]; for (int j = 0; j < 64; j++) c[i][j] += av * b[k][j]; }\n    acc += c[it][it];\n    QueryPerformanceCounter(&t1);\n    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;\n    if (ms < best) best = ms; if (ms > worst) worst = ms; sum += ms;\n  }\n  double med = sum / 5.0;\n  printf(\"BENCH_RESULT name=simd_kernel median_ms=%.3f min_ms=%.3f max_ms=%.3f iters=5 unit=GFLOP/s throughput=%.3f checksum=%08x\\n\", med, best, worst, (med > 0 ? (2.0 * 64 * 64 * 64) / (med * 1e6) : 0.0), (unsigned)acc);\n  return 0;\n}\n"
+
+priv fn detect_host_chip() -> str needs { std.sys.Process } {
+    if (try run_tool_status("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"])) is .Ok(out) {
+        if output_exit_code(out) == 0i32 {
+            let s = out.stdout.trim()
+            if !s.is_empty() { return s }
+        }
+    }
+    "unknown"
+}
+
+priv fn parse_bench_result_line(text: str) -> Option<(f64, f64, f64, f64, str, str)> {
+    let found: Option<(f64, f64, f64, f64, str, str)> = .None
+    port_manifest.for_each_line(text) { line =>
+        if found.is_some() { return }
+        let t = line.trim()
+        let .Some(rest) = factory_report.strip_prefix_str(t, "BENCH_RESULT ") else { return }
+        let med: Option<f64> = .None
+        let mn: Option<f64> = .None
+        let mx: Option<f64> = .None
+        let tp: f64 = 0.0
+        let unit = "ops/s"
+        let chk = "0"
+        for tok in factory_report.split_ascii_ws(rest) {
+            let .Some((k, v)) = factory_report.split_once_str(tok, "=") else { continue }
+            match k {
+                "median_ms" => med = factory_report.parse_f64_finite(v)
+                "min_ms" => mn = factory_report.parse_f64_finite(v)
+                "max_ms" => mx = factory_report.parse_f64_finite(v)
+                "throughput" => tp = factory_report.parse_f64_finite(v) ?? 0.0
+                "unit" => unit = v.clone()
+                "checksum" => chk = v.clone()
+                _ => {}
+            }
+        }
+        if med is .Some(mv) {
+            found = .Some((mv, mn ?? mv, mx ?? mv, tp, unit, chk))
+        }
+    }
+    found
+}
+
+priv fn run_one_bench_pe(
+    runner: str,
+    pe_path: str,
+    mode: str,
+    iters: u32,
+    aot_dir: str,
+) -> (f64, f64, f64, f64, str, str) needs { std.sys.Process, std.sys.Clock } fails { CmdError } {
+    let env_pairs: Vec<(str, str)> = [
+        ("PORT_HEADLESS", "1"),
+        ("PORT_AOT_DIR", aot_dir.clone()),
+        ("PORT_AOT", if mode == "aot" { "1" } else { "0" }),
+    ]
+    let run_argv: Vec<str> = ["--pe", pe_path.clone()]
+    if mode == "jit" {
+        run_argv.push("--no-aot")
+    }
+    let samples: Vec<f64> = []
+    let count = if iters == 0u32 { 1u32 } else { iters }
+    let parsed_last: Option<(f64, f64, f64, f64, str, str)> = .None
+    for _ in 0u32..count {
+        let t0 = std.sys.Clock.wall().ns
+        let out = run_tool_with_env_status(runner, run_argv.view_of(), env_pairs.view_of())?
+        let t1 = std.sys.Clock.wall().ns
+        let rc = output_exit_code(out)
+        if rc != 0i32 {
+            fail runtime_error("bench: runner exited $rc on '$pe_path': ${format_tool_failure(out)}")
+        }
+        if parse_bench_result_line(out.stdout) is .Some(pr) {
+            parsed_last = .Some(pr)
+        }
+        let dt_ns: i64 = if t1 >= t0 { t1 - t0 } else { 0i64 }
+        samples.push(dt_ns.to_f64() / 1_000_000.0)
+    }
+    if parsed_last is .Some(pr) {
+        return pr
+    }
+    let st = factory_report.compute_stats(samples.view_of())
+    let tp = if st.p50 > 0.0 { 1000.0 / st.p50 } else { 0.0 }
+    (st.p50, st.min, st.max, tp, "runs/s", "wall")
+}
+
+priv fn load_bench_baseline_map(
+    path: str,
+    chip: str,
+    mode: str,
+) -> Map<str, f64> needs { std.sys.Fs } {
+    let out: Map<str, f64> = Map.new()
+    let .Ok(text) = try factory_report.read_text_bounded_nofollow(path, MAX_UPDATE_MANIFEST_BYTES) else { return out }
+    let .Ok(val) = try factory_json.parse_json(text) else { return out }
+    let .Some(chips) = val.get("chips") else { return out }
+    let .Some(cv) = chips.get(chip) else { return out }
+    let .Some(mv) = cv.get(mode) else { return out }
+    let .Some(entries) = mv.as_object() else { return out }
+    for m in entries {
+        if m.value.as_f64() is .Some(f) && std.f64.is_finite(f) {
+            out.insert(m.key.clone(), f)
+        }
+    }
+    out
+}
+
+priv fn cmd_bench(
+    opts: GlobalOptions,
+    a: BenchArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let mode = port_manifest.to_ascii_lower(a.mode.trim())
+    if mode != "aot" && mode != "jit" {
+        fail usage_error("bench: invalid --mode '${a.mode}' (expected aot or jit)")
+    }
+    if !std.f64.is_finite(a.tolerance) || a.tolerance < 0.0 {
+        fail usage_error("bench: --tolerance must be a finite non-negative number")
+    }
+    let root_opt: Option<str> = match (try find_repo_root(opts.repo)) {
+        .Ok(r) => r
+        .Err(_) => .None
+    }
+    let runner = resolve_any_runner_binary(a.runner, root_opt)?
+    let chip = detect_host_chip()
+    let baseline_path: Option<str> = match a.baseline {
+        .Some(b) => .Some(resolve_cli_read_path(b))
+        .None => match root_opt {
+            .Some(r) => {
+                let p = std.path.join(r, DEFAULT_BENCH_BASELINE)
+                if port_manifest.is_regular_file(p) { .Some(p) } else { .None }
+            }
+            .None => .None
+        }
+    }
+    let baselines: Map<str, f64> = match baseline_path {
+        .Some(bp) => load_bench_baseline_map(bp, chip, mode)
+        .None => Map.new()
+    }
+
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(std.sys.temp_dir(), "pf-bench-$pid")
+    remove_tree_best_effort(tmp)
+    try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        e => fail runtime_error("bench: mkdir '$tmp' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(tmp)
+        fs_remove_tree_quiet(tmp)
+    }
+    let aot_dir = std.path.join(tmp, "aot")
+    try { std.sys.Fs.make_dir_all(aot_dir)? } catch {
+        e => fail runtime_error("bench: mkdir '$aot_dir' failed: ${e.kind}")
+    }
+
+    let targets: Vec<(str, str)> = []
+    match a.pe {
+        .Some(pe_raw) => {
+            let pe_p = resolve_cli_read_path(pe_raw)
+            if !port_manifest.is_regular_file(pe_p) {
+                fail usage_error("bench: --pe file not found: '$pe_raw'")
+            }
+            targets.push((strip_exe_suffix(base_file_name(pe_p)), pe_p))
+        }
+        .None => {
+            let .Some(zig) = find_in_path_env(["zig"]) else {
+                fail runtime_error("bench: 'zig' compiler not found on PATH (install zig to build C workloads, or pass --pe <workload.exe>)")
+            }
+            let specs: [(str, str); 2] = [
+                ("compression_loop", BENCH_COMPRESSION_C),
+                ("simd_kernel", BENCH_SIMD_C),
+            ]
+            for sp in specs {
+                if !a.only.is_empty() && !a.only.contains(sp.0) { continue }
+                let c_path = std.path.join(tmp, "${sp.0}.c")
+                let exe_path = std.path.join(tmp, "${sp.0}.exe")
+                try { std.sys.write_text(c_path, sp.1)? } catch {
+                    e => fail runtime_error("bench: write $c_path failed: ${e.kind}")
+                }
+                let _ = run_tool_checked(zig, [
+                    "cc", "-target", "x86_64-windows-gnu", "-O2",
+                    c_path, "-o", exe_path.clone(), "-lkernel32",
+                ], "zig cc ${sp.0}")?
+                targets.push((sp.0.clone(), exe_path))
+            }
+            if targets.is_empty() {
+                fail usage_error("bench: no workloads matched --only filter (available: compression_loop, simd_kernel; or pass --pe)")
+            }
+        }
+    }
+
+    let rows: Vec<BenchRow> = []
+    let overall_pass = true
+    for t in targets {
+        let (med, mn, mx, tp, unit, chk) = run_one_bench_pe(runner, t.1, mode, a.iters, aot_dir)?
+        let b_opt = baselines.get_cloned(t.0)
+        let status = match b_opt {
+            .Some(bms) => {
+                if med <= bms * (1.0 + a.tolerance) {
+                    "pass"
+                } else {
+                    overall_pass = false
+                    "fail"
+                }
+            }
+            .None => {
+                if a.baseline.is_some() && !a.no_compare && !a.update_baseline {
+                    overall_pass = false
+                }
+                "no_baseline"
+            }
+        }
+        rows.push(BenchRow {
+            id: t.0.clone()
+            median_ms: med
+            min_ms: mn
+            max_ms: mx
+            throughput: tp
+            unit
+            checksum: chk
+            baseline_ms: b_opt
+            status
+        })
+    }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("schema_version", 1u64)
+    w.field_str("chip", chip)
+    w.field_str("mode", mode)
+    w.field_f64("tolerance", factory_report.sanitize_finite(a.tolerance))
+    w.field_bool("overall_pass", overall_pass)
+    w.key("workloads")
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("id", r.id)
+        w.field_f64("median_ms", factory_report.sanitize_finite(r.median_ms))
+        w.field_f64("min_ms", factory_report.sanitize_finite(r.min_ms))
+        w.field_f64("max_ms", factory_report.sanitize_finite(r.max_ms))
+        w.field_f64("throughput", factory_report.sanitize_finite(r.throughput))
+        w.field_str("unit", r.unit)
+        w.field_str("checksum", r.checksum)
+        match r.baseline_ms {
+            .Some(bv) => w.field_f64("baseline_ms", factory_report.sanitize_finite(bv))
+            .None => w.field_null("baseline_ms")
+        }
+        w.field_str("status", r.status)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let rep_json = w.finish()
+
+    if !a.no_out {
+        let out_p: Option<str> = match a.out {
+            .Some(o) => .Some(resolve_or_norm(resolve_cli_read_path(o)))
+            .None => match root_opt {
+                .Some(r) => .Some(std.path.join(r, DEFAULT_BENCH_OUT))
+                .None => .None
+            }
+        }
+        if out_p is .Some(op) {
+            let pretty_b = parse_report_json_val(rep_json)?.to_json_pretty()
+            let bytes: [u8] = "$pretty_b\n"
+            write_output_file_nofollow(op, bytes)?
+        }
+    }
+
+    if a.update_baseline {
+        if baseline_path is .Some(bp) {
+            let bw = std.json.Writer.with_capacity(256u64)
+            bw.begin_object()
+            bw.field_u64("schema_version", 1u64)
+            bw.key("chips")
+            bw.begin_object()
+            bw.key(chip)
+            bw.begin_object()
+            bw.key(mode)
+            bw.begin_object()
+            for r in rows {
+                bw.field_f64(r.id, factory_report.sanitize_finite(r.median_ms))
+            }
+            bw.end_object()
+            bw.end_object()
+            bw.end_object()
+            bw.end_object()
+            let bs = bw.finish()
+            let bbytes: [u8] = bs
+            write_output_file_nofollow(bp, bbytes)?
+        }
+    }
+
+    let code = if overall_pass { factory_json.exit_codes.OK } else { factory_json.exit_codes.VERIFICATION_FAILED }
+    let err_msg: Option<str> = if overall_pass { .None } else { .Some("bench baseline regression detected for chip '$chip' (mode=$mode)") }
+    if opts.json {
+        let val = parse_report_json_val(rep_json)?
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("bench", code, move val, err_msg), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    b.push_line("=== Port Factory Benchmark ($chip, mode=$mode, tolerance=${factory_report.fmt_f64(a.tolerance * 100.0, 0u8)}%) ===")
+    for r in rows {
+        let bs = match r.baseline_ms {
+            .Some(v) => " baseline=${factory_report.fmt_f64(v, 3u8)}ms"
+            .None => ""
+        }
+        b.push_line("  [${r.status}] ${r.id}: median=${factory_report.fmt_f64(r.median_ms, 3u8)}ms (min=${factory_report.fmt_f64(r.min_ms, 3u8)}, max=${factory_report.fmt_f64(r.max_ms, 3u8)}) ${factory_report.fmt_f64(r.throughput, 2u8)} ${r.unit}$bs")
+    }
+    CliOutput.text(code, b.finish(), "")
+}

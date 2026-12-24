@@ -1,0 +1,524 @@
+/// Live Metal 4 `MTL4Archive` PSO prewarming (`pso-prewarm` without `--plan`),
+/// `df -kP` free-space helper, and `bundle-verify --full` hash verification helpers.
+namespace port_factory
+
+/// Query `(free_bytes, total_bytes)` for the filesystem hosting `path` using `/bin/df -kP`.
+/// Returns `.None` if `path` has no existing ancestor, `df` cannot be spawned, or output cannot be parsed.
+priv fn query_fs_space_df(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Process } {
+    let cur = std.path.normalize(path)
+    while !cur.is_empty() && !path_exists_any(cur) {
+        let .Some(pv) = std.path.parent_view(cur) else { break }
+        if pv.is_empty() || pv == cur { break }
+        cur = pv.to_owned()
+    }
+    if cur.is_empty() || !path_exists_any(cur) {
+        return .None
+    }
+    let .Ok(out) = try run_tool_status("/bin/df", ["-kP", cur]) else { return .None }
+    if output_exit_code(out) != 0i32 { return .None }
+    let lines = factory_report.split_lines_safe(out.stdout)
+    if lines.len() < 2u64 { return .None }
+    let cols = factory_report.split_ascii_ws(lines[1u64])
+    // POSIX `df -kP`: Filesystem 1024-blocks Used Available Capacity Mounted_on
+    // (Filesystem may contain spaces on some mounts, so parse from the right: cols[n-5]=total, cols[n-3]=avail.)
+    if cols.len() < 6u64 { return .None }
+    let n = cols.len()
+    // Find the column ending with '%' (Capacity); total is 3 before it, avail is 1 before it.
+    let cap_idx: Option<u64> = for i in 3u64..n {
+        if cols[i].ends_with("%") { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = cap_idx else { return .None }
+    let .Some(total_kb) = factory_report.parse_u64_strict(cols[ci - 3u64]) else { return .None }
+    let .Some(avail_kb) = factory_report.parse_u64_strict(cols[ci - 1u64]) else { return .None }
+    let total_b = (try port_bytes.checked_mul_u64(total_kb, 1024u64)).ok() ?? std.u64.MAX
+    let free_b = (try port_bytes.checked_mul_u64(avail_kb, 1024u64)).ok() ?? std.u64.MAX
+    .Some((free_b, total_b))
+}
+
+/// Inspect mounted external volumes under `"/Volumes"` (excluding symlinks to `"/"`).
+priv fn list_external_volumes_df() -> Vec<factory_json.ExternalVolumeInfo> needs { std.sys.Fs, std.sys.Process } {
+    let vols: Vec<factory_json.ExternalVolumeInfo> = []
+    let vol_root = "/Volumes"
+    if !port_manifest.is_directory(vol_root) {
+        return vols
+    }
+    let .Ok(entries) = try std.sys.Fs.list(vol_root) else { return vols }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        if name.is_empty() || name.starts_with(".") { continue }
+        let vpath = std.path.join(vol_root, name)
+        if factory_doctor.lstat_kind(vpath) is .Some(.Symlink) {
+            if (try std.sys.Fs.resolve(vpath)) is .Ok(r) && r == "/" {
+                continue
+            }
+        }
+        if !port_manifest.is_directory(vpath) { continue }
+        let (free_b, total_b) = query_fs_space_df(vpath) ?? (0u64, 0u64)
+        if total_b == 0u64 { continue }
+        vols.push(factory_json.ExternalVolumeInfo {
+            name: name.clone()
+            path: vpath
+            free_bytes: free_b
+            total_bytes: total_b
+        })
+    }
+    vols
+}
+
+/// Verify recorded SHA-256 digests in `Contents/_CodeSignature/CodeResources`,
+/// `Contents/Resources/ShaderCache/precompiled.tsv`, `pso_manifest/records.p2m`,
+/// and `Contents/Resources/AotCache/*.aot` checksums for `bundle-verify --full`.
+priv fn verify_bundle_full_hashes(app_root: str) -> factory_json.BundleCheck needs { std.sys.Fs } {
+    let contents = std.path.join(app_root, "Contents")
+    let res_dir = std.path.join(contents, "Resources")
+    let verified_items: u64 = 0u64
+    let issues: Vec<str> = []
+
+    // 1. `CodeResources` plist `<files2>` SHA-256 (`hash2`) digests.
+    let cr_path = std.path.join(contents, "_CodeSignature/CodeResources")
+    if port_manifest.is_regular_file(cr_path) {
+        match (try factory_doctor.read_text_file(cr_path)) {
+            .Ok(xml) => match (try factory_doctor.plist_xml.parse_xml(xml)) {
+                .Ok(val) => if val.as_dict() is .Some(root_d) {
+                    if root_d.get("files2") is .Some(f2v) && f2v.as_dict() is .Some(f2d) {
+                        for (rel_v, ev) in f2d.entries {
+                            let rel = rel_v.clone()
+                            if !factory_bundle.is_safe_relative_path(rel) {
+                                issues.push("CodeResources unsafe path '$rel'")
+                                continue
+                            }
+                            let is_optional = false
+                            let want_sha256: Option<Vec<u8>> = match ev {
+                                .Dictionary(ed) => {
+                                    if ed.get("optional") is .Some(.Boolean(b)) { is_optional = b }
+                                    match ed.get("hash2") {
+                                        .Some(.Data(d)) if d.len() == 32u64 => .Some(d.clone())
+                                        _ => .None
+                                    }
+                                }
+                                _ => .None
+                            }
+                            let .Some(expected) = want_sha256 else { continue }
+                            let target = std.path.join(contents, rel)
+                            if !path_exists_any(target) {
+                                if !is_optional {
+                                    issues.push("missing sealed resource '$rel'")
+                                }
+                                continue
+                            }
+                            match (try shader_cache.read_regular_bytes(target, MAX_X86_PE_BYTES)) {
+                                .Ok(raw) => {
+                                    let actual = std.crypto.sha256(raw.view_of())
+                                    if !std.bytes.eq(actual, expected.view_of()) {
+                                        issues.push("SHA-256 mismatch in sealed resource '$rel'")
+                                    } else {
+                                        verified_items += 1u64
+                                    }
+                                }
+                                .Err(e) => issues.push("reading sealed resource '$rel': ${e.message()}")
+                            }
+                        }
+                    }
+                }
+                .Err(e) => issues.push("parsing CodeResources plist: ${e.to_string()}")
+            }
+            .Err(e) => issues.push("reading CodeResources: ${e.to_string()}")
+        }
+    }
+
+    // 2. Sealed `ShaderCache/precompiled.tsv` index.
+    let sc_dir = std.path.join(res_dir, "ShaderCache")
+    if port_manifest.is_regular_file(std.path.join(sc_dir, pso_manifest.PRECOMPILED_INDEX)) {
+        match (try shader_cache.PrecompileIndex.load(sc_dir)) {
+            .Ok(idx) => match (try idx.verify_files(.None)) {
+                .Ok(v) => verified_items += v.verified_files
+                .Err(e) => issues.push("ShaderCache precompiled.tsv verification failed: ${e.message()}")
+            }
+            .Err(e) => issues.push("ShaderCache precompiled.tsv load failed: ${e.message()}")
+        }
+    }
+
+    // 3. Bundled `ShaderCache/pso/pso_manifest/records.p2m` blobs.
+    let pm_dir = std.path.join(sc_dir, "pso/pso_manifest")
+    if port_manifest.is_regular_file(std.path.join(pm_dir, pso_manifest.RECORDS_FILE)) {
+        let popts = factory_report.PsoAuditOptions { verify_blobs: true, check_native: false, max_samples: 4u64 }
+        match (try factory_report.audit_pso_manifest_dir(pm_dir, popts)) {
+            .Ok(rep) => {
+                verified_items += rep.scanned_count
+                for f in rep.findings {
+                    if f.id == "pso_missing_blob" || f.id == "pso_corrupt_blob" {
+                        issues.push("${f.id} (${f.count})")
+                    }
+                }
+            }
+            .Err(e) => issues.push("bundled pso_manifest verification failed: ${e.to_string()}")
+        }
+    }
+
+    // 4. Bundled `AotCache/*.aot` header/checksum validation.
+    let aot_dir = std.path.join(res_dir, "AotCache")
+    if port_manifest.is_directory(aot_dir) {
+        if (try std.sys.Fs.list(aot_dir)) is .Ok(ents) {
+            for ent in ents {
+                if !ent.name.ends_with(".aot") { continue }
+                let fp = std.path.join(aot_dir, ent.name)
+                if !(factory_doctor.lstat_kind(fp) is .Some(.File)) { continue }
+                match (try shader_cache.read_regular_bytes(fp, x86_aot_cache.DEFAULT_MAX_AOT_BYTES)) {
+                    .Ok(raw) => match (try aot_format.decode(raw.view_of())) {
+                        .Ok(_) => verified_items += 1u64
+                        .Err(e) => issues.push("AotCache/${ent.name}: ${format_aot_error(e)}")
+                    }
+                    .Err(e) => issues.push("reading AotCache/${ent.name}: ${e.message()}")
+                }
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        let cap = if issues.len() < 8u64 { issues.len() } else { 8u64 }
+        let shown: Vec<str> = []
+        for i in 0u64..cap { shown.push(issues[i].clone()) }
+        let suffix = if issues.len() > cap { " (+${issues.len() - cap} more)" } else { "" }
+        return factory_json.BundleCheck {
+            name: "full_hash"
+            status: .Fail
+            detail: "${issues.len()} integrity failure(s): ${std.text.join(shown, "; ")}$suffix"
+        }
+    }
+    factory_json.BundleCheck {
+        name: "full_hash"
+        status: .Pass
+        detail: "verified $verified_items recorded digest/archive entry/entries"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Metal 4 `pso-prewarm` (without `--plan`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PsoPrewarmLiveArgs {
+    manifest: Option<str>
+    shader_cache: Option<str>
+    pso_cache: Option<str>
+    game_dir: Option<str>
+    verify: bool
+    verify_only: bool
+    verify_blobs: bool
+    inspect_only: bool
+    allow_torn_tail: bool
+}
+
+priv fn convert_portable_blend(b: pso_manifest.PortableBlendDesc) -> d3d12_pipeline.BlendDesc {
+    let rts: [d3d12_pipeline.RenderTargetBlendDesc; 8] = [d3d12_pipeline.RenderTargetBlendDesc {}; 8]
+    for i in 0u64..8u64 {
+        let s = b.render_target[i]
+        rts[i] = d3d12_pipeline.RenderTargetBlendDesc {
+            blend_enable: s.blend_enable
+            logic_op_enable: s.logic_op_enable
+            src_blend: s.src_blend
+            dest_blend: s.dest_blend
+            blend_op: s.blend_op
+            src_blend_alpha: s.src_blend_alpha
+            dest_blend_alpha: s.dest_blend_alpha
+            blend_op_alpha: s.blend_op_alpha
+            logic_op: s.logic_op
+            render_target_write_mask: s.render_target_write_mask
+        }
+    }
+    d3d12_pipeline.BlendDesc {
+        alpha_to_coverage_enable: b.alpha_to_coverage_enable
+        independent_blend_enable: b.independent_blend_enable
+        render_target: rts
+    }
+}
+
+priv fn classify_shader_source(move bytes: Vec<u8>) -> d3d12_pipeline.ShaderSource {
+    if bytes.len() >= 4u64 && std.bytes.eq(bytes[0u64..4u64], b"MTLB") {
+        return .Metallib { bytes: move bytes, entry: "main" }
+    }
+    if (try dxbc_core.Container.parse(bytes.view_of())) is .Ok(c) && c.dxil().is_some() {
+        return .Dxil { bytes: move bytes }
+    }
+    .Dxbc { bytes: move bytes }
+}
+
+priv fn load_pso_blob_any(
+    manifest_dir: str,
+    shader_cache: Option<str>,
+    hash: shader_types.Hash128,
+    verify: bool,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if hash == shader_types.Hash128.zero() { return .None }
+    let cands: Vec<str> = [pso_manifest.blob_path(manifest_dir, hash)]
+    if shader_cache is .Some(sc) {
+        cands.push(pso_manifest.blob_path(sc, hash))
+        cands.push(std.path.join(sc, pso_manifest.dxil_rel_path(hash)))
+        cands.push(std.path.join(sc, pso_manifest.rs_rel_path(hash)))
+    }
+    for c in cands {
+        if (try factory_report.read_bytes_bounded_nofollow(c, factory_report.MAX_SHADER_BLOB_BYTES)) is .Ok(raw) {
+            if !verify || shader_types.hash128(raw.view_of()) == hash {
+                return .Some(move raw)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn cmd_pso_prewarm_live(
+    opts: GlobalOptions,
+    a: PsoPrewarmLiveArgs,
+) -> CliOutput needs { std.sys.Fs, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } fails { CmdError } {
+    let manifest_raw: str = match a.manifest {
+        .Some(m) => m.clone()
+        .None => match a.shader_cache {
+            .Some(sc) => std.path.join(sc, "pso/pso_manifest")
+            .None => match a.game_dir {
+                .Some(gd) => {
+                    if port_manifest.to_ascii_lower(gd).ends_with(".app") {
+                        std.path.join(gd, "Contents/Resources/ShaderCache/pso/pso_manifest")
+                    } else {
+                        std.path.join(gd, "ShaderCache/pso/pso_manifest")
+                    }
+                }
+                .None => fail usage_error("pso-prewarm: requires --manifest/--pso-manifest <dir|records.p2m> (or pass --plan for offline planning)")
+            }
+        }
+    }
+    let resolved_m = resolve_cli_read_path(manifest_raw)
+    let (manifest_dir, rec_path) = if factory_doctor.lstat_kind(resolved_m) is .Some(.File) {
+        (parent_dir_of(resolved_m), resolved_m.clone())
+    } else {
+        (resolved_m.clone(), std.path.join(resolved_m, pso_manifest.RECORDS_FILE))
+    }
+    if !port_manifest.is_regular_file(rec_path) {
+        fail usage_error("pso-prewarm: records.p2m not found at '$rec_path'")
+    }
+    let raw = try {
+        factory_report.read_bytes_bounded_nofollow(rec_path, factory_report.MAX_MANIFEST_BYTES)?
+    } catch {
+        e => fail map_report(e)
+    }
+    let parsed = pso_manifest.parse_records(raw.view_of())
+    if !parsed.clean_tail && !a.allow_torn_tail {
+        fail verify_error("pso-prewarm: '$rec_path' has a torn tail (pass --allow-torn-tail to ignore)")
+    }
+
+    let shader_cache_opt: Option<str> = match a.shader_cache {
+        .Some(sc) => .Some(resolve_cli_read_path(sc))
+        .None => .None
+    }
+    let pso_out_dir: str = match a.pso_cache {
+        .Some(pc) => resolve_cli_read_path(pc)
+        .None => match shader_cache_opt {
+            .Some(sc) => std.path.join(sc, "pso")
+            .None => std.path.join(parent_dir_of(manifest_dir), "pso_cache")
+        }
+    }
+
+    let unique: Vec<pso_manifest.PsoManifestEntry> = []
+    let seen: Set<shader_types.Hash128> = Set.new()
+    for e in parsed.entries {
+        if seen.insert(e.key) { unique.push(e.clone()) }
+    }
+
+    let compiled: u64 = 0u64
+    let skipped_unsupported: u64 = 0u64
+    let skipped_missing: u64 = 0u64
+    let failed_count: u64 = 0u64
+    let unsupported_kinds: Vec<str> = []
+    let sample_errors: Vec<str> = []
+    let archive_path: Option<str> = .None
+    let device_name = ""
+
+    if !a.inspect_only && !a.verify_only {
+        try { std.sys.Fs.make_dir_all(pso_out_dir)? } catch {
+            e => fail runtime_error("pso-prewarm: mkdir '$pso_out_dir' failed: ${e.kind}")
+        }
+        {
+            let dev = try { metal_core.device.Device.open_default()? } catch {
+                e => fail runtime_error("pso-prewarm: failed to open Metal 4 device: ${e.message()}")
+            }
+            defer metal_core.device.Device.close(move dev)
+            if !dev.metal4 {
+                fail runtime_error("pso-prewarm: default Metal device '${dev.name}' does not support Metal 4 MTL4Archive compilation")
+            }
+            device_name = dev.name.clone()
+            let cfg = pso_manifest.PipelineCacheConfig {
+                dir: .Some(pso_out_dir.clone())
+                max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+                flush_on_drop: false
+            }
+            let cache = try { metal_core.pipeline.PipelineCache.open(dev.dev, cfg)? } catch {
+                e => fail runtime_error("pso-prewarm: failed to open PipelineCache at '$pso_out_dir': ${e.message()}")
+            }
+            let sc_inner = d3d12_pipeline.StageCache.new()
+            sc_inner.set_stage_cache_dirs(shader_cache_opt, shader_cache_opt)
+            let stage_cache = std.sync.Shared.new_mutex(move sc_inner)
+            defer {
+                std.sync.Shared.with_mutex(stage_cache) { mut c => c.close() }
+                std.sync.Shared.release_mutex(move stage_cache)
+                metal_core.pipeline.PipelineCache.close(move cache)
+            }
+
+            for entry in unique {
+                match entry.recipe {
+                    .Compute { rs_hash, cs_hash, pin_tg, .. } => {
+                        let .Some(cs_bytes) = load_pso_blob_any(manifest_dir, shader_cache_opt, cs_hash, a.verify_blobs) else {
+                            skipped_missing += 1u64
+                            continue
+                        }
+                        let rs_desc: Option<dxbc_core.RootSignatureDesc> = match load_pso_blob_any(manifest_dir, shader_cache_opt, rs_hash, a.verify_blobs) {
+                            .Some(rb) => (try dxbc_core.RootSignatureDesc.from_rts0(rb.view_of())).ok()
+                            .None => .None
+                        }
+                        let desc = d3d12_pipeline.ComputePipelineDesc {
+                            shader: classify_shader_source(move cs_bytes)
+                            root_signature: move rs_desc
+                            root_sig_hash: rs_hash
+                            pin_threadgroup_size: pin_tg
+                            label: "prewarm-cs-${entry.key.to_hex()}"
+                        }
+                        match (try d3d12_pipeline.ComputePipeline.create_with_disk_cache(dev.dev, cache, stage_cache, desc)) {
+                            .Ok((pso, _)) => {
+                                d3d12_pipeline.ComputePipeline.close(move pso)
+                                compiled += 1u64
+                            }
+                            .Err(e) => {
+                                if e is .Unsupported { .. } | .NotImplemented { .. } {
+                                    skipped_unsupported += 1u64
+                                    push_unique_str(mut unsupported_kinds, "compute")
+                                } else {
+                                    failed_count += 1u64
+                                    if sample_errors.len() < 8u64 {
+                                        sample_errors.push("compute ${entry.key.to_hex()}: ${e.message()}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Graphics { rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout, strip_cut, topology_type, rtv_formats, dsv_format, sample_count, with_icb, pso_opt_v2, .. } => {
+                        let .Some(vs_bytes) = load_pso_blob_any(manifest_dir, shader_cache_opt, vs_hash, a.verify_blobs) else {
+                            skipped_missing += 1u64
+                            continue
+                        }
+                        let ps_src: Option<d3d12_pipeline.ShaderSource> = match ps_hash {
+                            .Some(ph) => match load_pso_blob_any(manifest_dir, shader_cache_opt, ph, a.verify_blobs) {
+                                .Some(pb) => .Some(classify_shader_source(move pb))
+                                .None => {
+                                    skipped_missing += 1u64
+                                    continue
+                                }
+                            }
+                            .None => .None
+                        }
+                        let rs_desc: Option<dxbc_core.RootSignatureDesc> = match load_pso_blob_any(manifest_dir, shader_cache_opt, rs_hash, a.verify_blobs) {
+                            .Some(rb) => (try dxbc_core.RootSignatureDesc.from_rts0(rb.view_of())).ok()
+                            .None => .None
+                        }
+                        let desc = d3d12_pipeline.GraphicsPipelineDesc {
+                            vs: classify_shader_source(move vs_bytes)
+                            ps: move ps_src
+                            root_signature: move rs_desc
+                            root_sig_hash: rs_hash
+                            blend: convert_portable_blend(blend)
+                            sample_mask
+                            input_elements: input_layout.clone()
+                            rtv_formats: rtv_formats.clone()
+                            dsv_format
+                            topology_type
+                            strip_cut_value: strip_cut
+                            sample_count
+                            support_icb: with_icb
+                            pso_opt_v2
+                            label: "prewarm-gfx-${entry.key.to_hex()}"
+                        }
+                        match (try d3d12_pipeline.GraphicsPipeline.create_with_disk_cache(dev.dev, cache, stage_cache, .None, desc)) {
+                            .Ok((pso, _)) => {
+                                d3d12_pipeline.GraphicsPipeline.close(move pso)
+                                compiled += 1u64
+                            }
+                            .Err(e) => {
+                                if e is .Unsupported { .. } | .NotImplemented { .. } {
+                                    skipped_unsupported += 1u64
+                                    push_unique_str(mut unsupported_kinds, "graphics")
+                                } else {
+                                    failed_count += 1u64
+                                    if sample_errors.len() < 8u64 {
+                                        sample_errors.push("graphics ${entry.key.to_hex()}: ${e.message()}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        skipped_unsupported += 1u64
+                        push_unique_str(mut unsupported_kinds, other.kind_name())
+                    }
+                }
+            }
+            if compiled > 0u64 {
+                let digest = pso_manifest.compute_entries_digest(unique.view_of())
+                let _ = (try cache.mark_manifest_prewarmed(digest)).is_ok()
+                archive_path = try { cache.flush()? } catch {
+                    e => fail runtime_error("pso-prewarm: failed flushing MTL4Archive: ${e.message()}")
+                }
+            }
+        }
+    }
+
+    let archive_compiled = !a.inspect_only && !a.verify_only && (archive_path.is_some() || compiled > 0u64)
+    let code = if failed_count > 0u64 && a.verify {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if code != factory_json.exit_codes.OK {
+        .Some("pso-prewarm: $failed_count pipeline(s) failed to compile")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(15)
+        d.str("mode", if a.inspect_only { "inspect" } else if a.verify_only { "verify-only" } else { "live" })
+        d.bool("archive_compiled", archive_compiled)
+        d.str("manifest_dir", manifest_dir)
+        d.str("pso_cache_dir", pso_out_dir)
+        d.str("device", device_name)
+        d.opt_str("archive_path", archive_path)
+        d.u64("total_records", parsed.entries.len())
+        d.u64("unique_records", unique.len())
+        d.bool("clean_tail", parsed.clean_tail)
+        d.u64("compiled", compiled)
+        d.u64("skipped_unsupported", skipped_unsupported)
+        d.u64("skipped_missing", skipped_missing)
+        d.u64("failed", failed_count)
+        d.str_array("unsupported_kinds", unsupported_kinds)
+        d.str_array("sample_errors", sample_errors)
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("pso-prewarm", code, d.build(), err_msg),
+            opts.pretty,
+        )
+    }
+
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("=== PSO Prewarm (${if a.inspect_only { "inspect" } else if a.verify_only { "verify-only" } else { "live Metal 4" }}) ===")
+    if !device_name.is_empty() { b.push_line("  Device              : $device_name") }
+    b.push_line("  Manifest            : $manifest_dir (${unique.len()} unique / ${parsed.entries.len()} records, clean_tail=${parsed.clean_tail})")
+    b.push_line("  Archive compiled    : $archive_compiled (${archive_path ?? "(none)"})")
+    b.push_line("  Compiled / Skipped  : compiled=$compiled skipped_unsupported=$skipped_unsupported skipped_missing=$skipped_missing failed=$failed_count")
+    if !unsupported_kinds.is_empty() {
+        b.push_line("  Unsupported kinds   : ${std.text.join(unsupported_kinds, ", ")}")
+    }
+    for se in sample_errors {
+        b.push_line("  [ERR] $se")
+    }
+    CliOutput.text(code, b.finish(), "")
+}

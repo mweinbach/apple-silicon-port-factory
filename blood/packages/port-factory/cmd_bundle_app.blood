@@ -30,6 +30,7 @@ priv struct BundleAppArgs {
     aot_opt: bool
     aot_lse2: bool
     static_exe_base: Option<str>
+    precompiled_shaders: Option<str> = .None
     symlink_game: bool
     verify: bool
     codesign_verify: bool
@@ -754,6 +755,34 @@ priv fn cmd_bundle_app(
         }
     }
 
+    // Copy optional precompiled shader cache (e.g. `.metallib` / Tier-1 cache / `precompiled.tsv`)
+    // into `Contents/Resources/ShaderCache` so `StageCache` `fallback_dir` finds it on cold launch.
+    let bundled_shader_cache_files: u64 = 0u64
+    if a.precompiled_shaders is .Some(sc_raw) {
+        let sc_src = resolve_cli_read_path(sc_raw)
+        if !port_manifest.is_directory(sc_src) {
+            fail usage_error("$cmd_label: --precompiled-shaders/--bundle-shader-cache directory not found: '$sc_raw'")
+        }
+        let sc_canon = resolve_or_norm(sc_src)
+        if path_is_same_or_under(sc_canon, out_norm) || path_is_same_or_under(out_norm, sc_canon) {
+            fail usage_error("$cmd_label: shader cache '$sc_canon' and --out '$out_norm' must not overlap")
+        }
+        let _ = copy_dir_cow(sc_canon, shader_dst)?
+        let stack: Vec<str> = [shader_dst.clone()]
+        while !stack.is_empty() {
+            let cur = try { stack.pop()? } catch { NotFound { .. } => break }
+            let .Ok(ents) = try std.sys.Fs.list(cur) else { continue }
+            for ent in ents {
+                let full = std.path.join(cur, ent.name)
+                match factory_doctor.lstat_kind(full) {
+                    .Some(.Dir) => stack.push(move full)
+                    .Some(.File) => bundled_shader_cache_files += 1u64
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // Invariant: never ship host-specific `*.mtl4a` GPU archives inside the `.app`.
     if find_mtl4a_under(contents) is .Some(bad_mtl4a) {
         fail verify_error("$cmd_label: forbidden host-specific .mtl4a file found inside bundle: $bad_mtl4a")
@@ -821,7 +850,7 @@ priv fn cmd_bundle_app(
     let total_pruned = entries_pruned + symlinks_pruned
 
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(27)
+        let d = factory_json.JsonObj.with_capacity(28)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
@@ -839,6 +868,7 @@ priv fn cmd_bundle_app(
         d.bool("allow_jit_entitlement", !a.static_aot)
         d.u64("aot_files", aot_files_count)
         d.u64("static_aot_dylibs", static_dylib_count)
+        d.u64("bundled_shader_cache_files", bundled_shader_cache_files)
         d.bool("cow_cloned", used_cow)
         d.bool("payload_pruned", payload_pruned)
         d.u64("entries_skipped", entries_pruned)

@@ -1,0 +1,853 @@
+/// Clean-room, pure-Blood 8-bit PNG codec and frame-capture defect auditor
+/// (`factory_report`).
+///
+/// Uses `std.compress.deflate.{inflate_zlib, deflate_zlib}` and `std.hash.crc32`
+/// so `factory_report` remains strictly `caps: []` and zero-FFI.
+/// Detects:
+/// - Uniform / blank / single-channel-stuck frames (`blank_or_stuck_frame`)
+/// - Isolated black tiles surrounded by bright neighbors (`black_tile_outlier`)
+/// - Saturated magenta/cyan tiles (`neon_nan_block`)
+/// - Temporal tile flicker across `>= 2` frames (`flickering_tile`)
+/// - Optional A/B MAE / PSNR / per-tile diff against reference PNGs (`ref_frame_diff`)
+namespace factory_report
+
+priv const PNG_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// Maximum total pixel count accepted by `decode_png` (64 megapixels).
+pub const MAX_PNG_PIXELS: u64 = 64u64 << 20
+
+/// Maximum compressed PNG file byte size read by `audit_frame_files` (128 MiB).
+pub const MAX_PNG_FILE_BYTES: u64 = 128u64 << 20
+
+/// Decoded 8-bit RGB image (`rgb.len() == width * height * 3`).
+@derive(Eq)
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<u8>
+}
+
+/// Options governing `audit_frame_images` and `audit_frame_files`.
+@derive(Copy, Show)
+pub struct FrameAuditOptions {
+    pub tile_size: u32 = 64u32
+    pub flicker_thresh: f64 = 0.08
+    pub diff_thresh: f64 = 0.08
+    pub max_samples: u64 = 8u64
+}
+
+/// One A/B reference comparison result.
+@derive(Show)
+pub struct FrameDiffEntry {
+    pub label: str
+    pub ref_label: str
+    pub width: u32
+    pub height: u32
+    pub identical: bool
+    pub mae: f64
+    /// Finite PSNR in dB when `identical == false`; `.None` represents infinite PSNR.
+    pub psnr_db: Option<f64>
+    pub diff_tiles: u64
+    pub total_tiles: u64
+    pub max_tile_delta: f64
+}
+
+/// Complete `frame-audit` result.
+@derive(Show)
+pub struct FrameAuditReport {
+    pub frames_scanned: u64
+    pub frames_decoded: u64
+    pub decode_errors: u64
+    pub tile_size: u32
+    pub blank_frames: u64
+    pub black_outlier_tiles: u64
+    pub neon_nan_tiles: u64
+    pub flickering_tiles: u64
+    pub diffs: Vec<FrameDiffEntry>
+    pub findings: Vec<AuditFinding>
+    pub notes: Vec<str>
+}
+
+@overflow(wrap)
+priv fn add_u8_wrap(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    ((bytes[off].to_u32()) << 24u32)
+        | ((bytes[off + 1u64].to_u32()) << 16u32)
+        | ((bytes[off + 2u64].to_u32()) << 8u32)
+        | (bytes[off + 3u64].to_u32())
+}
+
+/// Decode a non-interlaced 8-bit Gray/RGB/GrayA/RGBA PNG into tightly packed RGB8.
+pub fn decode_png(bytes: [u8]) -> RgbImage fails { ReportError } {
+    if bytes.len() < 8u64 || !bytes_match_at(bytes, 0u64, PNG_SIGNATURE) {
+        fail .InvalidInput { message: "not a PNG file (missing signature)" }
+    }
+    let pos: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let color_type: u8 = 0u8
+    let saw_ihdr = false
+    let saw_iend = false
+    let idat = std.bytes.Bytes.new()
+
+    while pos + 12u64 <= bytes.len() {
+        let len = read_u32_be(bytes, pos).to_u64()
+        let ty = bytes[(pos + 4u64)..(pos + 8u64)]
+        let start = pos + 8u64
+        if len > bytes.len() || start > bytes.len() - len || bytes.len() - (start + len) < 4u64 {
+            fail .InvalidInput { message: "truncated PNG chunk" }
+        }
+        let end = start + len
+        let data = bytes[start..end]
+        let stored_crc = read_u32_be(bytes, end)
+        let calc_crc = std.hash.crc32(bytes[(pos + 4u64)..end])
+        if stored_crc != calc_crc {
+            fail .InvalidInput { message: "PNG chunk CRC-32 mismatch" }
+        }
+        if bytes_match_at(ty, 0u64, b"IHDR") {
+            if len != 13u64 {
+                fail .InvalidInput { message: "invalid PNG IHDR length $len" }
+            }
+            width = read_u32_be(data, 0u64)
+            height = read_u32_be(data, 4u64)
+            let bit_depth = data[8u64]
+            color_type = data[9u64]
+            let compression = data[10u64]
+            let filter_method = data[11u64]
+            let interlace = data[12u64]
+            if width == 0u32 || height == 0u32 {
+                fail .InvalidInput { message: "PNG has zero width or height" }
+            }
+            if compression != 0u8 || filter_method != 0u8 {
+                fail .InvalidInput { message: "unsupported PNG compression/filter method" }
+            }
+            if bit_depth != 8u8 || interlace != 0u8 {
+                fail .InvalidInput { message: "unsupported PNG (bit_depth=$bit_depth, interlace=$interlace; expected 8-bit non-interlaced)" }
+            }
+            if color_type != 0u8 && color_type != 2u8 && color_type != 4u8 && color_type != 6u8 {
+                fail .InvalidInput { message: "unsupported PNG color_type=$color_type" }
+            }
+            saw_ihdr = true
+        } else if bytes_match_at(ty, 0u64, b"IDAT") {
+            if !saw_ihdr {
+                fail .InvalidInput { message: "PNG IDAT before IHDR" }
+            }
+            idat.push_bytes(data)
+        } else if bytes_match_at(ty, 0u64, b"IEND") {
+            saw_iend = true
+            break
+        }
+        pos = end + 4u64
+    }
+
+    if !saw_ihdr {
+        fail .InvalidInput { message: "PNG missing IHDR chunk" }
+    }
+    if !saw_iend {
+        fail .InvalidInput { message: "PNG missing IEND chunk" }
+    }
+    let bpp: u64 = match color_type {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail .InvalidInput { message: "unsupported PNG color_type=$color_type" }
+    }
+    let pixels = try { port_bytes.checked_mul_u64(width.to_u64(), height.to_u64())? } catch {
+        _ => fail .InvalidInput { message: "PNG dimensions overflow" }
+    }
+    if pixels > MAX_PNG_PIXELS {
+        fail .LimitExceeded { context: "PNG pixels", actual: pixels, limit: MAX_PNG_PIXELS }
+    }
+    let row_bytes = width.to_u64() * bpp
+    let stride = row_bytes + 1u64
+    let expected_raw = try { port_bytes.checked_mul_u64(stride, height.to_u64())? } catch {
+        _ => fail .InvalidInput { message: "PNG raw scanline size overflow" }
+    }
+    let inf_opts = std.compress.deflate.Options.default()
+    inf_opts.max_out = expected_raw
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), inf_opts)?
+    } catch {
+        e => fail .InvalidInput { message: "PNG zlib inflate failed: $e" }
+    }
+    if raw.len() != expected_raw {
+        fail .InvalidInput { message: "PNG inflated byte count mismatch (got ${raw.len()}, expected $expected_raw)" }
+    }
+
+    let prev = Vec.zeroed_u8(row_bytes)
+    let cur = Vec.zeroed_u8(row_bytes)
+    let rgb = Vec.with_capacity(pixels * 3u64)
+    let h_u = height.to_u64()
+    let w_u = width.to_u64()
+
+    for y in 0u64..h_u {
+        let row_off = y * stride
+        let ftype = raw[row_off]
+        let src_off = row_off + 1u64
+        for x in 0u64..row_bytes {
+            let filt = raw[src_off + x]
+            let left: u8 = if x >= bpp { cur[x - bpp] } else { 0u8 }
+            let up: u8 = prev[x]
+            let up_left: u8 = if x >= bpp { prev[x - bpp] } else { 0u8 }
+            let recon: u8 = match ftype {
+                0u8 => filt
+                1u8 => add_u8_wrap(filt, left)
+                2u8 => add_u8_wrap(filt, up)
+                3u8 => add_u8_wrap(filt, ((left.to_u16() + up.to_u16()) >> 1u16).to_u8())
+                4u8 => add_u8_wrap(filt, paeth_predictor(left, up, up_left))
+                _ => fail .InvalidInput { message: "invalid PNG scanline filter $ftype at row $y" }
+            }
+            cur[x] = recon
+        }
+        for px in 0u64..w_u {
+            let o = px * bpp
+            match color_type {
+                0u8 => {
+                    let g = cur[o]
+                    rgb.push(g)
+                    rgb.push(g)
+                    rgb.push(g)
+                }
+                4u8 => {
+                    let g = cur[o]
+                    rgb.push(g)
+                    rgb.push(g)
+                    rgb.push(g)
+                }
+                2u8 => {
+                    rgb.push(cur[o])
+                    rgb.push(cur[o + 1u64])
+                    rgb.push(cur[o + 2u64])
+                }
+                _ => {
+                    rgb.push(cur[o])
+                    rgb.push(cur[o + 1u64])
+                    rgb.push(cur[o + 2u64])
+                }
+            }
+        }
+        for x in 0u64..row_bytes {
+            prev[x] = cur[x]
+        }
+    }
+
+    RgbImage { width, height, rgb }
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encode tightly packed 8-bit RGB bytes (`width * height * 3`) into a valid
+/// non-interlaced PNG using filter type 0 and `std.compress.deflate.deflate_zlib`.
+pub fn encode_png_rgb8(width: u32, height: u32, rgb: [u8]) -> Vec<u8> fails { ReportError } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidInput { message: "encode_png_rgb8: width and height must be non-zero" }
+    }
+    let pixels = try { port_bytes.checked_mul_u64(width.to_u64(), height.to_u64())? } catch {
+        _ => fail .InvalidInput { message: "encode_png_rgb8: dimensions overflow" }
+    }
+    let expected = pixels * 3u64
+    if rgb.len() != expected {
+        fail .InvalidInput { message: "encode_png_rgb8: expected $expected RGB bytes, got ${rgb.len()}" }
+    }
+    let row_bytes = width.to_u64() * 3u64
+    let raw = std.bytes.Bytes.with_capacity((row_bytes + 1u64) * height.to_u64())
+    for y in 0u64..height.to_u64() {
+        raw.push_byte(0u8)
+        let off = y * row_bytes
+        raw.push_bytes(rgb[off..(off + row_bytes)])
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 64u64)
+    out.push_bytes(PNG_SIGNATURE)
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    push_png_chunk(mut out, b"IDAT", compressed.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, b"IEND", empty)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Show)
+priv struct TileStats {
+    tx: u32
+    ty: u32
+    mean_luma: f64
+    neon_frac: f64
+    max_ch: u8
+}
+
+priv struct LoadedFrame {
+    label: str
+    img: RgbImage
+    cols: u32
+    rows: u32
+    tiles: Vec<TileStats>
+}
+
+priv fn compute_tiles(img: RgbImage, tile_in: u32) -> (u32, u32, Vec<TileStats>) {
+    let tile = if tile_in < 8u32 { 8u32 } else { tile_in }
+    let cols = img.width / tile
+    let rows = img.height / tile
+    let out: Vec<TileStats> = Vec.with_capacity((cols.to_u64()) * (rows.to_u64()))
+    let w_u = img.width.to_u64()
+    let t_u = tile.to_u64()
+    let n = (t_u * t_u).to_f64()
+    for ty in 0u32..rows {
+        for tx in 0u32..cols {
+            let y0 = ty.to_u64() * t_u
+            let x0 = tx.to_u64() * t_u
+            let luma_sum: f64 = 0.0
+            let neon: u64 = 0u64
+            let max_ch: u8 = 0u8
+            for dy in 0u64..t_u {
+                let row = (y0 + dy) * w_u
+                for dx in 0u64..t_u {
+                    let o = (row + x0 + dx) * 3u64
+                    let r = img.rgb[o]
+                    let g = img.rgb[o + 1u64]
+                    let b = img.rgb[o + 2u64]
+                    if r > max_ch { max_ch = r }
+                    if g > max_ch { max_ch = g }
+                    if b > max_ch { max_ch = b }
+                    let luma = (0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()) / 255.0
+                    luma_sum += luma
+                    let is_mag = r >= 250u8 && g <= 5u8 && b >= 250u8
+                    let is_cya = r <= 5u8 && g >= 250u8 && b >= 250u8
+                    if is_mag || is_cya {
+                        neon += 1u64
+                    }
+                }
+            }
+            out.push(TileStats {
+                tx
+                ty
+                mean_luma: safe_div_f64(luma_sum, n)
+                neon_frac: safe_div_f64(neon.to_f64(), n)
+                max_ch
+            })
+        }
+    }
+    (cols, rows, out)
+}
+
+priv fn compare_rgb_pair(
+    label: str,
+    ref_label: str,
+    a: RgbImage,
+    b: RgbImage,
+    tile: u32,
+    diff_thresh: f64,
+) -> Option<FrameDiffEntry> {
+    if a.width != b.width || a.height != b.height {
+        return .None
+    }
+    let total_ch = a.rgb.len()
+    if total_ch == 0u64 || total_ch != b.rgb.len() {
+        return .None
+    }
+    let abs_sum: u64 = 0u64
+    let sq_sum: u64 = 0u64
+    for i in 0u64..total_ch {
+        let av = a.rgb[i].to_i32()
+        let bv = b.rgb[i].to_i32()
+        let d = (if av >= bv { av - bv } else { bv - av }).to_u64()
+        abs_sum += d
+        sq_sum += d * d
+    }
+    let identical = sq_sum == 0u64
+    let mae = safe_div_f64(abs_sum.to_f64(), total_ch.to_f64() * 255.0)
+    let psnr_db: Option<f64> = if identical {
+        .None
+    } else {
+        let mse = safe_div_f64(sq_sum.to_f64(), total_ch.to_f64())
+        if mse <= 0.0 {
+            .None
+        } else {
+            let ratio = safe_div_f64(255.0 * 255.0, mse)
+            if ratio > 0.0 {
+                .Some(sanitize_finite(10.0 * std.f64.log10(ratio)))
+            } else {
+                .Some(0.0)
+            }
+        }
+    }
+    let cols = a.width / tile
+    let rows = a.height / tile
+    let w_u = a.width.to_u64()
+    let t_u = tile.to_u64()
+    let tile_ch = (t_u * t_u * 3u64).to_f64()
+    let diff_tiles: u64 = 0u64
+    let max_tile_delta: f64 = 0.0
+    for ty in 0u32..rows {
+        for tx in 0u32..cols {
+            let y0 = ty.to_u64() * t_u
+            let x0 = tx.to_u64() * t_u
+            let t_abs: u64 = 0u64
+            for dy in 0u64..t_u {
+                let row = (y0 + dy) * w_u
+                for dx in 0u64..t_u {
+                    let o = (row + x0 + dx) * 3u64
+                    for c in 0u64..3u64 {
+                        let av = a.rgb[o + c].to_i32()
+                        let bv = b.rgb[o + c].to_i32()
+                        t_abs += (if av >= bv { av - bv } else { bv - av }).to_u64()
+                    }
+                }
+            }
+            let delta = safe_div_f64(t_abs.to_f64(), tile_ch * 255.0)
+            if delta > max_tile_delta {
+                max_tile_delta = delta
+            }
+            if delta >= diff_thresh {
+                diff_tiles += 1u64
+            }
+        }
+    }
+    .Some(FrameDiffEntry {
+        label: label.clone()
+        ref_label: ref_label.clone()
+        width: a.width
+        height: a.height
+        identical
+        mae
+        psnr_db
+        diff_tiles
+        total_tiles: cols.to_u64() * rows.to_u64()
+        max_tile_delta
+    })
+}
+
+/// Audit decoded RGB8 frames (plus optional reference frames) for blank/stuck
+/// frames, isolated black tiles, saturated magenta/cyan tiles, temporal flicker,
+/// and A/B reference diffs.
+pub fn audit_frame_images(
+    frames: [(str, RgbImage)],
+    refs: [(str, RgbImage)],
+    opts: FrameAuditOptions,
+) -> FrameAuditReport {
+    let tile = if opts.tile_size < 8u32 { 8u32 } else { opts.tile_size }
+    let loaded: Vec<LoadedFrame> = Vec.with_capacity(frames.len())
+    for i in 0u64..frames.len() {
+        let (lbl, img) = frames[i]
+        let (cols, rows, tiles) = compute_tiles(img, tile)
+        loaded.push(LoadedFrame {
+            label: lbl.clone()
+            img: img.clone()
+            cols
+            rows
+            tiles
+        })
+    }
+
+    let findings: Vec<AuditFinding> = []
+    let notes: Vec<str> = []
+    let blank_samples: Vec<str> = []
+    let black_samples: Vec<str> = []
+    let neon_samples: Vec<str> = []
+    let blank_count: u64 = 0u64
+    let black_count: u64 = 0u64
+    let neon_count: u64 = 0u64
+
+    for fi in 0u64..loaded.len() {
+        let lf = loaded[fi]
+        let min_r: u8 = 255u8
+        let min_g: u8 = 255u8
+        let min_b: u8 = 255u8
+        let max_r: u8 = 0u8
+        let max_g: u8 = 0u8
+        let max_b: u8 = 0u8
+        let npx = lf.img.rgb.len() / 3u64
+        for p in 0u64..npx {
+            let o = p * 3u64
+            let r = lf.img.rgb[o]
+            let g = lf.img.rgb[o + 1u64]
+            let b = lf.img.rgb[o + 2u64]
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            if g < min_g { min_g = g }
+            if g > max_g { max_g = g }
+            if b < min_b { min_b = b }
+            if b > max_b { max_b = b }
+        }
+        if min_r == max_r && min_g == max_g && min_b == max_b {
+            blank_count += 1u64
+            if blank_samples.len() < opts.max_samples {
+                blank_samples.push("${lf.label}: uniform RGB($min_r,$min_g,$min_b)")
+            }
+        } else if min_r == max_r || min_g == max_g || min_b == max_b {
+            blank_count += 1u64
+            if blank_samples.len() < opts.max_samples {
+                blank_samples.push("${lf.label}: constant channel(s) min=($min_r,$min_g,$min_b) max=($max_r,$max_g,$max_b)")
+            }
+        }
+
+        let cols_u = lf.cols.to_u64()
+        let rows_u = lf.rows.to_u64()
+        for idx in 0u64..lf.tiles.len() {
+            let t = lf.tiles[idx]
+            if t.neon_frac >= 0.5 {
+                neon_count += 1u64
+                if neon_samples.len() < opts.max_samples {
+                    let px = t.tx * tile
+                    let py = t.ty * tile
+                    neon_samples.push("${lf.label} tile($px,$py) ${fmt_f64(t.neon_frac * 100.0, 0u8)}% magenta/cyan")
+                }
+            }
+            if t.mean_luma < 0.015 && t.max_ch < 12u8 && cols_u >= 3u64 && rows_u >= 3u64 {
+                let x = idx % cols_u
+                let y = idx / cols_u
+                if x > 0u64 && x + 1u64 < cols_u && y > 0u64 && y + 1u64 < rows_u {
+                    let up = lf.tiles[(y - 1u64) * cols_u + x].mean_luma
+                    let dn = lf.tiles[(y + 1u64) * cols_u + x].mean_luma
+                    let lt = lf.tiles[y * cols_u + (x - 1u64)].mean_luma
+                    let rt = lf.tiles[y * cols_u + (x + 1u64)].mean_luma
+                    if up > 0.15 && dn > 0.15 && lt > 0.15 && rt > 0.15 {
+                        black_count += 1u64
+                        if black_samples.len() < opts.max_samples {
+                            let nb_min = std.f64.min(std.f64.min(up, dn), std.f64.min(lt, rt))
+                            let px = t.tx * tile
+                            let py = t.ty * tile
+                            black_samples.push("${lf.label} tile($px,$py) luma=${fmt_f64(t.mean_luma, 4u8)} neighbors_min=${fmt_f64(nb_min, 3u8)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if blank_count > 0u64 {
+        findings.push(AuditFinding {
+            id: "blank_or_stuck_frame"
+            severity: .Error
+            category: "frames"
+            title: "Uniform or stuck-channel frame"
+            count: blank_count
+            mitigated: false
+            detail: "Frame is completely solid or has at least one constant color channel"
+            samples: blank_samples
+            hint: .None
+        })
+    }
+    if black_count > 0u64 {
+        findings.push(AuditFinding {
+            id: "black_tile_outlier"
+            severity: .Warning
+            category: "frames"
+            title: "Isolated black tile surrounded by bright neighbors"
+            count: black_count
+            mitigated: false
+            detail: "${tile}x${tile} tile(s) with near-zero luma (<0.015) enclosed by bright (>0.15) neighbors"
+            samples: black_samples
+            hint: .Some("Check for concurrent compute UAV races with PORT_DIAG_HAZARD_AUDIT=<frame>.")
+        })
+    }
+    if neon_count > 0u64 {
+        findings.push(AuditFinding {
+            id: "neon_nan_block"
+            severity: .Warning
+            category: "frames"
+            title: "Saturated magenta/cyan tile"
+            count: neon_count
+            mitigated: false
+            detail: "${tile}x${tile} tile(s) >= 50% pure magenta/cyan (common NaN/uninitialized HDR artifact)"
+            samples: neon_samples
+            hint: .None
+        })
+    }
+
+    // Temporal flicker across matching-resolution frames.
+    let flicker_count: u64 = 0u64
+    if loaded.len() >= 2u64 {
+        let dim_keys: Vec<(u32, u32)> = []
+        let dim_groups: Vec<Vec<u64>> = []
+        for i in 0u64..loaded.len() {
+            let key = (loaded[i].img.width, loaded[i].img.height)
+            let slot: Option<u64> = for k in 0u64..dim_keys.len() {
+                if dim_keys[k].0 == key.0 && dim_keys[k].1 == key.1 {
+                    break .Some(k)
+                }
+            } else {
+                .None
+            }
+            match slot {
+                .Some(s) => dim_groups[s].push(i)
+                .None => {
+                    dim_keys.push(key)
+                    dim_groups.push([i])
+                }
+            }
+        }
+        let flicker_hits: Vec<(f64, str)> = []
+        for g in 0u64..dim_keys.len() {
+            let idxs = dim_groups[g]
+            if idxs.len() < 2u64 { continue }
+            let w = dim_keys[g].0
+            let h = dim_keys[g].1
+            let ntiles = loaded[idxs[0u64]].tiles.len()
+            for ti in 0u64..ntiles {
+                let first_l = loaded[idxs[0u64]].tiles[ti].mean_luma
+                let min_l = first_l
+                let max_l = first_l
+                let min_f = idxs[0u64]
+                let max_f = idxs[0u64]
+                for ii in 1u64..idxs.len() {
+                    let fi = idxs[ii]
+                    let l = loaded[fi].tiles[ti].mean_luma
+                    if l < min_l {
+                        min_l = l
+                        min_f = fi
+                    }
+                    if l > max_l {
+                        max_l = l
+                        max_f = fi
+                    }
+                }
+                let span = max_l - min_l
+                let rel = if max_l > 0.000001 { span / max_l } else { 0.0 }
+                if span >= opts.flicker_thresh && rel >= 0.25 {
+                    let t = loaded[idxs[0u64]].tiles[ti]
+                    let px = t.tx * tile
+                    let py = t.ty * tile
+                    let msg = "${w}x${h} tile($px,$py) luma ${fmt_f64(min_l, 3u8)} (${loaded[min_f].label}) -> ${fmt_f64(max_l, 3u8)} (${loaded[max_f].label}) delta=${fmt_f64(span, 3u8)}"
+                    flicker_hits.push((span, move msg))
+                }
+            }
+        }
+        flicker_hits.sort_by { a, b => cmp_f64_desc(a.0, b.0) }
+        flicker_count = flicker_hits.len()
+        if flicker_count > 0u64 {
+            let samples: Vec<str> = []
+            let cap = if flicker_hits.len() < opts.max_samples { flicker_hits.len() } else { opts.max_samples }
+            for si in 0u64..cap {
+                samples.push(flicker_hits[si].1.clone())
+            }
+            findings.push(AuditFinding {
+                id: "flickering_tile"
+                severity: .Warning
+                category: "frames"
+                title: "Temporally flickering tile(s) across captures"
+                count: flicker_count
+                mitigated: false
+                detail: "$flicker_count ${tile}x${tile} tile(s) swung by >= ${fmt_f64(opts.flicker_thresh, 3u8)} luma (>=25% relative) across frames"
+                samples
+                hint: .Some("If captured from a static camera, test with PORT_DIAG_HAZARD_AUDIT=<frame>.")
+            })
+        }
+    }
+
+    // Optional A/B diff against reference images (matched by index when counts match, else basename).
+    let diffs: Vec<FrameDiffEntry> = []
+    if !refs.is_empty() {
+        let diff_samples: Vec<str> = []
+        let total_diff_tiles: u64 = 0u64
+        for fi in 0u64..loaded.len() {
+            let lf = loaded[fi]
+            let ref_idx: Option<u64> = if refs.len() == 1u64 {
+                .Some(0u64)
+            } else {
+                let by_name: Option<u64> = for ri in 0u64..refs.len() {
+                    if refs[ri].0 == lf.label { break .Some(ri) }
+                } else {
+                    .None
+                }
+                match by_name {
+                    .Some(ri) => .Some(ri)
+                    .None => if fi < refs.len() { .Some(fi) } else { .None }
+                }
+            }
+            let .Some(ri) = ref_idx else { continue }
+            match compare_rgb_pair(lf.label, refs[ri].0, lf.img, refs[ri].1, tile, opts.diff_thresh) {
+                .Some(de) => {
+                    if de.diff_tiles > 0u64 {
+                        total_diff_tiles += de.diff_tiles
+                        if diff_samples.len() < opts.max_samples {
+                            let psnr_s = match de.psnr_db {
+                                .Some(v) => "${fmt_f64(v, 2u8)} dB"
+                                .None => "inf dB"
+                            }
+                            diff_samples.push("${de.label} vs ${de.ref_label}: ${de.diff_tiles}/${de.total_tiles} tiles >= ${fmt_f64(opts.diff_thresh, 3u8)} (MAE=${fmt_f64(de.mae, 4u8)}, PSNR=$psnr_s)")
+                        }
+                    }
+                    diffs.push(move de)
+                }
+                .None => {
+                    notes.push("skipped --ref diff for ${lf.label}: dimension mismatch vs ${refs[ri].0}")
+                }
+            }
+        }
+        if total_diff_tiles > 0u64 {
+            findings.push(AuditFinding {
+                id: "ref_frame_diff"
+                severity: .Warning
+                category: "frames"
+                title: "A/B reference frame tile differences"
+                count: total_diff_tiles
+                mitigated: false
+                detail: "$total_diff_tiles tile(s) exceeded mean channel delta ${fmt_f64(opts.diff_thresh, 3u8)} against --ref"
+                samples: diff_samples
+                hint: .None
+            })
+        }
+    }
+
+    FrameAuditReport {
+        frames_scanned: frames.len()
+        frames_decoded: frames.len()
+        decode_errors: 0u64
+        tile_size: tile
+        blank_frames: blank_count
+        black_outlier_tiles: black_count
+        neon_nan_tiles: neon_count
+        flickering_tiles: flicker_count
+        diffs
+        findings
+        notes
+    }
+}
+
+/// Read and audit PNG files on disk (without following symlinks).
+pub fn audit_frame_files(
+    paths: [str],
+    ref_paths: [str],
+    opts: FrameAuditOptions,
+) -> FrameAuditReport needs { std.sys.Fs } fails { ReportError } {
+    let decoded: Vec<(str, RgbImage)> = []
+    let notes: Vec<str> = []
+    let decode_errors: u64 = 0u64
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        let lbl = path_basename(p)
+        let bytes = read_bytes_bounded_nofollow(p, MAX_PNG_FILE_BYTES)?
+        match (try decode_png(bytes.view_of())) {
+            .Ok(img) => decoded.push((lbl, move img))
+            .Err(e) => {
+                decode_errors += 1u64
+                notes.push("skipped $lbl: ${e.to_string()}")
+            }
+        }
+    }
+    let refs: Vec<(str, RgbImage)> = []
+    for i in 0u64..ref_paths.len() {
+        let p = ref_paths[i]
+        let lbl = path_basename(p)
+        let bytes = read_bytes_bounded_nofollow(p, MAX_PNG_FILE_BYTES)?
+        match (try decode_png(bytes.view_of())) {
+            .Ok(img) => refs.push((lbl, move img))
+            .Err(e) => {
+                notes.push("skipped ref $lbl: ${e.to_string()}")
+            }
+        }
+    }
+    let rep = audit_frame_images(decoded.view_of(), refs.view_of(), opts)
+    rep.frames_scanned = paths.len()
+    rep.frames_decoded = decoded.len()
+    rep.decode_errors = decode_errors
+    for n in notes {
+        rep.notes.push(n.clone())
+    }
+    rep
+}
+
+/// Convert `r` into a unified `HazardAuditReport` for `graphics-audit`.
+pub fn FrameAuditReport.to_hazard_report(r: FrameAuditReport) -> HazardAuditReport {
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    let infos: u64 = 0u64
+    for f in r.findings {
+        match f.severity {
+            .Error | .Critical => errs += 1u64
+            .Warning => warns += 1u64
+            .Info => infos += 1u64
+        }
+    }
+    HazardAuditReport {
+        sections: [AuditSection {
+            name: "frames"
+            scanned: r.frames_scanned
+            errors: errs
+            warnings: warns
+            info: infos
+        }]
+        findings: r.findings.clone()
+        notes: r.notes.clone()
+        scanned_count: r.frames_scanned
+        decode_errors: r.decode_errors
+    }
+}
+
+/// Format `r` as a strict RFC 8259 JSON object string.
+pub fn format_frame_audit_json(r: FrameAuditReport) -> str fails { ReportError } {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("frames_scanned", r.frames_scanned)
+    w.field_u64("frames_decoded", r.frames_decoded)
+    w.field_u64("decode_errors", r.decode_errors)
+    w.field_u64("tile_size", r.tile_size.to_u64())
+    w.field_u64("blank_frames", r.blank_frames)
+    w.field_u64("black_outlier_tiles", r.black_outlier_tiles)
+    w.field_u64("neon_nan_tiles", r.neon_nan_tiles)
+    w.field_u64("flickering_tiles", r.flickering_tiles)
+    w.key("diffs")
+    w.begin_array()
+    for d in r.diffs {
+        w.begin_object()
+        w.field_str("label", d.label)
+        w.field_str("ref_label", d.ref_label)
+        w.field_u64("width", d.width.to_u64())
+        w.field_u64("height", d.height.to_u64())
+        w.field_bool("identical", d.identical)
+        write_field_f64_strict(mut w, "mae", d.mae)?
+        write_field_opt_f64_strict(mut w, "psnr_db", d.psnr_db)?
+        w.field_u64("diff_tiles", d.diff_tiles)
+        w.field_u64("total_tiles", d.total_tiles)
+        write_field_f64_strict(mut w, "max_tile_delta", d.max_tile_delta)?
+        w.end_object()
+    }
+    w.end_array()
+    write_audit_findings_json(mut w, r.findings)
+    w.key("notes")
+    w.begin_array()
+    for n in r.notes {
+        w.str(n)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

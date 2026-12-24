@@ -1,0 +1,1122 @@
+/// GPU, shader, PSO, frame, capture, and manifest-merge CLI commands:
+/// `shader-audit`, `pso-audit`, `frame-audit`, `graphics-audit` (`dx12-audit`),
+/// `shader-capture-inspect`, `capture-shaders`, and `shader-merge`.
+namespace port_factory
+
+priv fn parse_audit_fail_on(raw: str) -> factory_report.Severity fails { CmdError } {
+    match factory_report.Severity.parse(raw) {
+        .Some(s) => s
+        .None => fail usage_error("invalid --fail-on '$raw' (expected error|warn|info)")
+    }
+}
+
+priv fn finish_hazard_report(
+    cmd: str,
+    opts: GlobalOptions,
+    title: str,
+    report: factory_report.HazardAuditReport,
+    fail_on: Option<str>,
+    move extra: Vec<factory_json.JsonMember>,
+) -> CliOutput fails { CmdError } {
+    let th: Option<factory_report.Severity> = match fail_on {
+        .Some(raw) => .Some(parse_audit_fail_on(raw)?)
+        .None => .None
+    }
+    let failed = report.fails_threshold(th)
+    let code = if failed {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if failed {
+        .Some("$cmd findings met --fail-on ${fail_on ?? "error"} threshold")
+    } else {
+        .None
+    }
+    if opts.json {
+        let base = parse_report_json_val(report.to_json())?
+        let data = if extra.is_empty() { move base } else { append_object_fields(base, move extra) }
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status(cmd, code, move data, err_msg),
+            opts.pretty,
+        )
+    }
+    CliOutput.text(code, report.format_text(title), "")
+}
+
+priv fn count_finding_severities(findings: [factory_report.AuditFinding]) -> (u64, u64, u64) {
+    let e: u64 = 0u64
+    let w: u64 = 0u64
+    let inf: u64 = 0u64
+    for f in findings {
+        match f.severity {
+            .Error | .Critical => e += 1u64
+            .Warning => w += 1u64
+            .Info => inf += 1u64
+        }
+    }
+    (e, w, inf)
+}
+
+priv fn collect_files_by_predicate(
+    roots: [str],
+    want: (str, str) -> bool,
+) -> Vec<str> needs { std.sys.Fs } fails { CmdError } {
+    let out: Vec<str> = []
+    for raw in roots {
+        let p = resolve_cli_read_path(raw)
+        match factory_doctor.lstat_kind(p) {
+            .None => fail usage_error("path not found: $raw")
+            .Some(.Symlink) => fail usage_error("refusing to follow symlink: $raw")
+            .Some(.File) => {
+                let base = base_file_name(p)
+                let ext = factory_report.path_extension_lower(base)
+                if want(base, ext) {
+                    out.push(p)
+                }
+            }
+            .Some(.Dir) => {
+                let stack: Vec<str> = [p]
+                let visited: u64 = 0u64
+                while !stack.is_empty() && visited < 200_000u64 {
+                    let dir = try { stack.pop()? } catch { NotFound { .. } => break }
+                    let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+                    let names: Vec<str> = Vec.with_capacity(entries.len())
+                    for e in entries { names.push(e.name.clone()) }
+                    names.sort()
+                    for n in names {
+                        visited += 1u64
+                        let full = std.path.join(dir, n)
+                        match factory_doctor.lstat_kind(full) {
+                            .Some(.Dir) => {
+                                if !n.starts_with(".") {
+                                    stack.push(move full)
+                                }
+                            }
+                            .Some(.File) => {
+                                let ext = factory_report.path_extension_lower(n)
+                                if want(n, ext) {
+                                    out.push(move full)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Some(_) => {}
+        }
+    }
+    out.sort()
+    factory_doctor.dedup_sorted_strs(mut out)
+    out
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(pv) if !pv.is_empty() => pv.to_owned()
+        _ => "."
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shader-audit
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ShaderAuditArgs {
+    targets: Vec<str>
+    deep: bool
+    profile: str
+    compile_msl: bool
+    embedded: bool
+    jobs: u64
+    max_samples: u64
+    fail_on: Option<str>
+}
+
+priv fn run_shader_deep_check(
+    label: str,
+    bytes: [u8],
+    profiles: [shader_types.Profile],
+    compile_msl: bool,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    max_samples: u64,
+    mut findings: Vec<factory_report.AuditFinding>,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let translated: u64 = 0u64
+    let compiled: u64 = 0u64
+    for prof in profiles {
+        let req = shader_hub.ShaderRequest.new(bytes)
+        req.label = label.clone()
+        req.profile = prof
+        let fmt = shader_hub.detect_format(bytes)
+        if !fmt.can_translate() {
+            continue
+        }
+        match (try shader_hub.translate(req)) {
+            .Ok(tr) => {
+                translated += 1u64
+                factory_report.audit_msl_source_into(label, tr.msl, max_samples, mut findings)
+                if compile_msl {
+                    match toolchain {
+                        .Some(tc) => {
+                            let creq = shader_hub.ShaderRequest.msl(tr.msl, .Some(tr.entry_point.clone()))
+                            creq.label = label.clone()
+                            match (try shader_hub.compile_to_metallib_uncached(creq, tc)) {
+                                .Ok(_) => compiled += 1u64
+                                .Err(ce) => {
+                                    factory_report.record_audit_finding(
+                                        mut findings,
+                                        factory_report.AuditFindingSpec {
+                                            id: "shader_msl_compile_error"
+                                            severity: .Error
+                                            category: "shaders"
+                                            title: "Metal compiler rejected translated MSL"
+                                            detail: "xcrun metal failed to compile lowered MSL to AIR/metallib"
+                                            sample: "$label: ${factory_report.normalize_shader_error(ce.message())}"
+                                            hint: .None
+                                        },
+                                        max_samples,
+                                    )
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .Err(he) => {
+                let id = if he.is_unsupported() { "shader_native_gap" } else { "shader_translate_error" }
+                let sev: factory_report.Severity = if he.is_unsupported() { .Warning } else { .Error }
+                factory_report.record_audit_finding(
+                    mut findings,
+                    factory_report.AuditFindingSpec {
+                        id: id
+                        severity: sev
+                        category: "shaders"
+                        title: "Native shader translation gap/error"
+                        detail: "shader_hub.translate could not lower this shader"
+                        sample: "$label: ${factory_report.normalize_shader_error(he.message())}"
+                        hint: .None
+                    },
+                    max_samples,
+                )
+            }
+        }
+    }
+    (translated, compiled)
+}
+
+priv fn run_shader_audit_core(
+    a: ShaderAuditArgs,
+) -> (factory_report.HazardAuditReport, factory_report.ShaderAuditStats, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let prof_l = port_manifest.to_ascii_lower(a.profile.trim())
+    let profiles: Vec<shader_types.Profile> = match prof_l {
+        "strict" => [.Strict]
+        "compat" => [.Compat]
+        "both" => [.Strict, .Compat]
+        _ => fail usage_error("shader-audit: invalid --profile '${a.profile}' (expected strict, compat, or both)")
+    }
+    let notes: Vec<str> = []
+    let toolchain: Option<shader_tools.MetalToolchain> = if a.compile_msl {
+        match (try shader_hub.discover_toolchain_for(.MacOs)) {
+            .Ok(tc) => .Some(move tc)
+            .Err(e) => {
+                notes.push("compile-msl skipped: Metal toolchain unavailable (${e.message()})")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    let want_embedded = a.embedded
+    let files = collect_files_by_predicate(a.targets.view_of()) { base, ext =>
+        if base == pso_manifest.SHADER_MANIFEST_RECORDS_FILE {
+            true
+        } else if ext == "dxil" || ext == "dxbc" || ext == "cso" {
+            true
+        } else if want_embedded && (ext == "exe" || ext == "dll") {
+            true
+        } else {
+            false
+        }
+    }?
+
+    let stats = factory_report.ShaderAuditStats {}
+    let findings: Vec<factory_report.AuditFinding> = []
+    let total_translated: u64 = 0u64
+    let total_compiled: u64 = 0u64
+    let seen_hashes: Set<shader_types.Hash128> = Set.new()
+
+    for f in files {
+        let base = base_file_name(f)
+        let ext = factory_report.path_extension_lower(base)
+        if base == pso_manifest.SHADER_MANIFEST_RECORDS_FILE {
+            let mdir = parent_dir_of(f)
+            let raw = match (try factory_report.read_bytes_bounded_nofollow(f, factory_report.MAX_MANIFEST_BYTES)) {
+                .Ok(b) => b
+                .Err(e) => {
+                    stats.decode_errors += 1u64
+                    notes.push("skipped $f: ${e.to_string()}")
+                    continue
+                }
+            }
+            let scan = pso_manifest.scan_shader_frames(raw.view_of())
+            for fr in scan.frames {
+                if fr.error is .Some(em) {
+                    factory_report.record_audit_finding(
+                        mut findings,
+                        factory_report.AuditFindingSpec {
+                            id: "shader_manifest_corrupt_frame"
+                            severity: .Warning
+                            category: "shaders"
+                            title: "Corrupt or truncated records.aw2m frame"
+                            detail: "Shader manifest contained a frame failing checksum or decode"
+                            sample: "$f@${fr.offset}: $em"
+                            hint: .None
+                        },
+                        a.max_samples,
+                    )
+                }
+            }
+            for ent in scan.entries {
+                if !seen_hashes.insert(ent.dxil_hash) { continue }
+                let rel = ent.input_path()
+                let bp = std.path.join(mdir, rel)
+                match (try factory_report.read_bytes_bounded_nofollow(bp, factory_report.MAX_SHADER_BLOB_BYTES)) {
+                    .Ok(blob) => {
+                        let lbl = "$base:${ent.dxil_hash.to_hex()}"
+                        if dxbc_core.Container.is_container(blob.view_of()) {
+                            let _ = factory_report.audit_shader_container_into(lbl, blob.view_of(), a.max_samples, mut stats, mut findings)
+                        } else {
+                            stats.parsed += 1u64
+                        }
+                        if a.deep || a.compile_msl {
+                            let (t, c) = run_shader_deep_check(lbl, blob.view_of(), profiles.view_of(), a.compile_msl, toolchain, a.max_samples, mut findings)
+                            total_translated += t
+                            total_compiled += c
+                        }
+                    }
+                    .Err(_) => {
+                        factory_report.record_audit_finding(
+                            mut findings,
+                            factory_report.AuditFindingSpec {
+                                id: "shader_manifest_missing_blob"
+                                severity: .Error
+                                category: "shaders"
+                                title: "Missing shader input blob referenced by records.aw2m"
+                                detail: "Referenced DXIL/input blob file could not be read"
+                                sample: "$f -> $rel"
+                                hint: .None
+                            },
+                            a.max_samples,
+                        )
+                    }
+                }
+            }
+        } else if ext == "exe" || ext == "dll" {
+            let pe_bytes = match (try factory_report.read_bytes_bounded_nofollow(f, vulkan_shader_hub.DEFAULT_MAX_PE_IMAGE_BYTES)) {
+                .Ok(b) => b
+                .Err(e) => {
+                    notes.push("skipped $f: ${e.to_string()}")
+                    continue
+                }
+            }
+            let scan_opts = vulkan_shader_hub.PeScanOptions.default()
+            let rep = match (try vulkan_shader_hub.scan_pe_shaders_with_options(pe_bytes.view_of(), scan_opts)) {
+                .Ok(r) => r
+                .Err(e) => {
+                    notes.push("skipped PE $f: ${e.message()}")
+                    continue
+                }
+            }
+            for hit in rep.hits {
+                if !seen_hashes.insert(hit.hash) { continue }
+                let .Ok(slice) = try hit.slice(pe_bytes.view_of()) else { continue }
+                if !dxbc_core.Container.is_container(slice) { continue }
+                let lbl = "$base@${factory_json.fmt_hex_prefixed(hit.file_offset, 1u64)}"
+                let _ = factory_report.audit_shader_container_into(lbl, slice, a.max_samples, mut stats, mut findings)
+                if a.deep || a.compile_msl {
+                    let (t, c) = run_shader_deep_check(lbl, slice, profiles.view_of(), a.compile_msl, toolchain, a.max_samples, mut findings)
+                    total_translated += t
+                    total_compiled += c
+                }
+            }
+        } else {
+            let blob = match (try factory_report.read_bytes_bounded_nofollow(f, factory_report.MAX_SHADER_BLOB_BYTES)) {
+                .Ok(b) => b
+                .Err(e) => {
+                    stats.decode_errors += 1u64
+                    notes.push("skipped $f: ${e.to_string()}")
+                    continue
+                }
+            }
+            let h = shader_types.hash128(blob.view_of())
+            if !seen_hashes.insert(h) { continue }
+            let _ = factory_report.audit_shader_container_into(base, blob.view_of(), a.max_samples, mut stats, mut findings)
+            if a.deep || a.compile_msl {
+                let (t, c) = run_shader_deep_check(base, blob.view_of(), profiles.view_of(), a.compile_msl, toolchain, a.max_samples, mut findings)
+                total_translated += t
+                total_compiled += c
+            }
+        }
+    }
+
+    factory_report.sort_audit_findings(mut findings)
+    let (errs, warns, infos) = count_finding_severities(findings.view_of())
+    let report = factory_report.HazardAuditReport {
+        sections: [factory_report.AuditSection {
+            name: "shaders"
+            scanned: stats.parsed + stats.decode_errors
+            errors: errs
+            warnings: warns
+            info: infos
+        }]
+        findings
+        notes
+        scanned_count: stats.parsed + stats.decode_errors
+        decode_errors: stats.decode_errors
+    }
+    (report, stats, total_translated, total_compiled)
+}
+
+priv fn cmd_shader_audit(
+    opts: GlobalOptions,
+    a: ShaderAuditArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let (report, stats, translated, compiled) = run_shader_audit_core(a)?
+    let extra: Vec<factory_json.JsonMember> = [
+        member("parsed_shaders", .UInt { value: stats.parsed }),
+        member("dxil_shaders", .UInt { value: stats.dxil }),
+        member("dxbc_sm45_shaders", .UInt { value: stats.dxbc_sm45 }),
+        member("uav_shaders", .UInt { value: stats.uav_shaders }),
+        member("wave_shaders", .UInt { value: stats.wave_shaders }),
+        member("deep", .Bool { value: a.deep || a.compile_msl }),
+        member("compile_msl", .Bool { value: a.compile_msl }),
+        member("translated_ok", .UInt { value: translated }),
+        member("compiled_ok", .UInt { value: compiled }),
+    ]
+    finish_hazard_report("shader-audit", opts, "Shader Hazard Audit", report, a.fail_on, move extra)?
+}
+
+// ---------------------------------------------------------------------------
+// pso-audit
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PsoAuditArgs {
+    targets: Vec<str>
+    verify_blobs: bool
+    check_native: bool
+    max_samples: u64
+    fail_on: Option<str>
+}
+
+priv fn run_pso_audit_core(a: PsoAuditArgs) -> factory_report.HazardAuditReport needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_files_by_predicate(a.targets.view_of()) { base, _ =>
+        base == pso_manifest.RECORDS_FILE
+    }?
+    let combined = factory_report.HazardAuditReport.empty()
+    let popts = factory_report.PsoAuditOptions {
+        verify_blobs: a.verify_blobs
+        check_native: a.check_native
+        max_samples: a.max_samples
+    }
+    for f in files {
+        let sub = try {
+            factory_report.audit_pso_manifest_dir(f, popts)?
+        } catch {
+            e => fail map_report(e)
+        }
+        combined.merge(sub, a.max_samples)
+    }
+    if files.is_empty() {
+        combined.notes.push("no records.p2m manifests found in target path(s)")
+    }
+    combined
+}
+
+priv fn cmd_pso_audit(opts: GlobalOptions, a: PsoAuditArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let report = run_pso_audit_core(a)?
+    finish_hazard_report("pso-audit", opts, "PSO Manifest Audit", report, a.fail_on, [])?
+}
+
+// ---------------------------------------------------------------------------
+// frame-audit
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct FrameAuditArgs {
+    targets: Vec<str>
+    reference: Option<str>
+    tile_size: u32
+    flicker_thresh: f64
+    diff_thresh: f64
+    max_samples: u64
+    fail_on: Option<str>
+}
+
+priv fn run_frame_audit_core(a: FrameAuditArgs) -> factory_report.FrameAuditReport needs { std.sys.Fs } fails { CmdError } {
+    let paths = collect_files_by_predicate(a.targets.view_of()) { _, ext => ext == "png" }?
+    let ref_paths: Vec<str> = match a.reference {
+        .Some(r) => collect_files_by_predicate([r.clone()]) { _, ext => ext == "png" }?
+        .None => []
+    }
+    let fopts = factory_report.FrameAuditOptions {
+        tile_size: a.tile_size
+        flicker_thresh: a.flicker_thresh
+        diff_thresh: a.diff_thresh
+        max_samples: a.max_samples
+    }
+    try {
+        factory_report.audit_frame_files(paths.view_of(), ref_paths.view_of(), fopts)?
+    } catch {
+        e => fail map_report(e)
+    }
+}
+
+priv fn cmd_frame_audit(opts: GlobalOptions, a: FrameAuditArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let rep = run_frame_audit_core(a)?
+    let haz = rep.to_hazard_report()
+    let th: Option<factory_report.Severity> = match a.fail_on {
+        .Some(raw) => .Some(parse_audit_fail_on(raw)?)
+        .None => .None
+    }
+    let failed = haz.fails_threshold(th)
+    let code = if failed {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if failed {
+        .Some("frame-audit findings met --fail-on ${a.fail_on ?? "error"} threshold")
+    } else {
+        .None
+    }
+    if opts.json {
+        let raw_s = try { factory_report.format_frame_audit_json(rep)? } catch { e => fail map_report(e) }
+        let val = parse_report_json_val(raw_s)?
+        return CliOutput.from_envelope(
+            factory_json.JsonEnvelope.with_status("frame-audit", code, move val, err_msg),
+            opts.pretty,
+        )
+    }
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_str(haz.format_text("Frame Capture Audit"))
+    if !rep.diffs.is_empty() {
+        b.push_line("Reference diffs (${rep.diffs.len()}):")
+        for d in rep.diffs {
+            let psnr_s = match d.psnr_db {
+                .Some(v) => "${factory_report.fmt_f64(v, 2u8)} dB"
+                .None => "inf dB"
+            }
+            b.push_line("  ${d.label} vs ${d.ref_label}: identical=${d.identical} MAE=${factory_report.fmt_f64(d.mae, 4u8)} PSNR=$psnr_s diff_tiles=${d.diff_tiles}/${d.total_tiles}")
+        }
+    }
+    CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// graphics-audit (alias dx12-audit)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct GraphicsAuditArgs {
+    targets: Vec<str>
+    deep: bool
+    profile: str
+    compile_msl: bool
+    embedded: bool
+    verify_blobs: bool
+    reference: Option<str>
+    reports: Vec<str>
+    jobs: u64
+    max_samples: u64
+    fail_on: Option<str>
+}
+
+priv fn cmd_graphics_audit(
+    opts: GlobalOptions,
+    a: GraphicsAuditArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let combined = factory_report.HazardAuditReport.empty()
+    if !a.targets.is_empty() {
+        let (srep, _, _, _) = run_shader_audit_core(ShaderAuditArgs {
+            targets: a.targets.clone()
+            deep: a.deep
+            profile: a.profile.clone()
+            compile_msl: a.compile_msl
+            embedded: a.embedded
+            jobs: a.jobs
+            max_samples: a.max_samples
+            fail_on: .None
+        })?
+        if srep.scanned_count > 0u64 || !srep.findings.is_empty() {
+            combined.merge(srep, a.max_samples)
+        }
+
+        let prep = run_pso_audit_core(PsoAuditArgs {
+            targets: a.targets.clone()
+            verify_blobs: a.verify_blobs
+            check_native: a.deep
+            max_samples: a.max_samples
+            fail_on: .None
+        })?
+        if prep.scanned_count > 0u64 || !prep.findings.is_empty() {
+            combined.merge(prep, a.max_samples)
+        }
+
+        let frep = run_frame_audit_core(FrameAuditArgs {
+            targets: a.targets.clone()
+            reference: a.reference.clone()
+            tile_size: 64u32
+            flicker_thresh: 0.08
+            diff_thresh: 0.08
+            max_samples: a.max_samples
+            fail_on: .None
+        })?
+        if frep.frames_scanned > 0u64 || !frep.findings.is_empty() {
+            combined.merge(frep.to_hazard_report(), a.max_samples)
+        }
+
+        let cubins = collect_files_by_predicate(a.targets.view_of()) { _, ext =>
+            ext == "cubin" || ext == "fatbin"
+        }?
+        if !cubins.is_empty() {
+            combined.notes.push("skipped ${cubins.len()} CUDA cubin/fatbin file(s): PTX-to-MSL cubin-audit is not implemented in standalone Blood port-factory")
+        }
+    }
+
+    for rpath in a.reports {
+        let resolved = resolve_cli_read_path(rpath)
+        let text = try {
+            factory_report.read_text_bounded_nofollow(resolved, factory_report.MAX_LOG_BYTES)?
+        } catch {
+            e => fail map_report(e)
+        }
+        let tri = factory_report.triage_boot_log(text, .None)
+        let bfindings: Vec<factory_report.AuditFinding> = []
+        for bl in tri.blockers {
+            factory_report.record_audit_finding(
+                mut bfindings,
+                factory_report.AuditFindingSpec {
+                    id: "boot_${bl.kind.as_str()}"
+                    severity: bl.severity
+                    category: "boot"
+                    title: "Boot log blocker: ${bl.key}"
+                    detail: bl.sample.clone()
+                    sample: "$rpath: ${bl.key}"
+                    hint: .None
+                },
+                a.max_samples,
+            )
+        }
+        let (be, bw, bi) = count_finding_severities(bfindings.view_of())
+        let brep = factory_report.HazardAuditReport {
+            sections: [factory_report.AuditSection {
+                name: "boot"
+                scanned: 1u64
+                errors: be
+                warnings: bw
+                info: bi
+            }]
+            findings: bfindings
+            notes: []
+            scanned_count: 1u64
+            decode_errors: 0u64
+        }
+        combined.merge(brep, a.max_samples)
+    }
+
+    finish_hazard_report("graphics-audit", opts, "Unified Graphics Audit", combined, a.fail_on, [])?
+}
+
+// ---------------------------------------------------------------------------
+// shader-capture-inspect & capture-shaders
+// ---------------------------------------------------------------------------
+
+priv fn discover_capture_manifest_dirs(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let shaders: Vec<str> = []
+    let psos: Vec<str> = []
+    let s_cands: [str; 3] = [
+        root.clone(),
+        std.path.join(root, "manifest"),
+        std.path.join(root, "shaders"),
+    ]
+    for c in s_cands {
+        if port_manifest.is_regular_file(std.path.join(c, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)) {
+            push_unique_str(mut shaders, c)
+        }
+    }
+    let p_cands: [str; 3] = [
+        root.clone(),
+        std.path.join(root, "pso/pso_manifest"),
+        std.path.join(root, "pso"),
+    ]
+    for c in p_cands {
+        if port_manifest.is_regular_file(std.path.join(c, pso_manifest.RECORDS_FILE)) {
+            push_unique_str(mut psos, c)
+        }
+    }
+    if shaders.is_empty() && psos.is_empty() && port_manifest.is_directory(root) {
+        if (try collect_files_by_predicate([root.clone()], { base, _ => base == pso_manifest.SHADER_MANIFEST_RECORDS_FILE })) is .Ok(sf) {
+            for f in sf { push_unique_str(mut shaders, parent_dir_of(f)) }
+        }
+        if (try collect_files_by_predicate([root.clone()], { base, _ => base == pso_manifest.RECORDS_FILE })) is .Ok(pf) {
+            for f in pf { push_unique_str(mut psos, parent_dir_of(f)) }
+        }
+    }
+    (shaders, psos)
+}
+
+priv fn shader_kind_tag(k: pso_manifest.ShaderManifestKind) -> str {
+    match k {
+        .Direct3D => "direct3d"
+        .Sm13 { .. } => "sm13"
+        .OpenGl { .. } => "opengl"
+        .Vulkan { .. } => "vulkan"
+    }
+}
+
+priv fn inc_count_map(mut m: Map<str, u64>, key: str) {
+    let cur = m.get_cloned(key) ?? 0u64
+    m.insert(key.clone(), cur + 1u64)
+}
+
+priv fn map_str_u64_to_json(m: Map<str, u64>) -> factory_json.JsonValue {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let o = factory_json.JsonObj.with_capacity(keys.len())
+    for k in keys {
+        o.u64(k, m.get_cloned(k) ?? 0u64)
+    }
+    o.build()
+}
+
+priv fn run_capture_inspect_impl(
+    cmd: str,
+    opts: GlobalOptions,
+    source: Option<str>,
+    shader_dirs_in: [str],
+    pso_dirs_in: [str],
+    verify_blobs: bool,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let shader_dirs: Vec<str> = []
+    let pso_dirs: Vec<str> = []
+    if source is .Some(src_raw) {
+        if !shader_dirs_in.is_empty() || !pso_dirs_in.is_empty() {
+            fail usage_error("$cmd: choose either a capture path or explicit --shader-manifest/--pso-manifest")
+        }
+        let src = resolve_cli_read_path(src_raw)
+        if !path_exists_any(src) {
+            fail usage_error("$cmd: path not found: $src_raw")
+        }
+        if factory_doctor.lstat_kind(src) is .Some(.File) {
+            let base = base_file_name(src)
+            if base == pso_manifest.SHADER_MANIFEST_RECORDS_FILE {
+                shader_dirs.push(parent_dir_of(src))
+            } else if base == pso_manifest.RECORDS_FILE {
+                pso_dirs.push(parent_dir_of(src))
+            } else {
+                fail usage_error("$cmd: expected directory, records.aw2m, or records.p2m: $src_raw")
+            }
+        } else {
+            let (sd, pd) = discover_capture_manifest_dirs(src)
+            shader_dirs = move sd
+            pso_dirs = move pd
+        }
+    } else {
+        for d in shader_dirs_in { shader_dirs.push(resolve_cli_read_path(d)) }
+        for d in pso_dirs_in { pso_dirs.push(resolve_cli_read_path(d)) }
+    }
+
+    let shader_records: u64 = 0u64
+    let shader_keys: Set<shader_types.Hash128> = Set.new()
+    let shader_blobs: Set<shader_types.Hash128> = Set.new()
+    let shader_stages: Map<str, u64> = Map.new()
+    let shader_formats: Map<str, u64> = Map.new()
+    let shader_corrupt_frames: u64 = 0u64
+    let shader_missing_blobs: u64 = 0u64
+    let shader_corrupt_blobs: u64 = 0u64
+
+    for dir in shader_dirs {
+        let rec_path = std.path.join(dir, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
+        let raw = try {
+            factory_report.read_bytes_bounded_nofollow(rec_path, factory_report.MAX_MANIFEST_BYTES)?
+        } catch {
+            e => fail map_report(e)
+        }
+        let scan = pso_manifest.scan_shader_frames(raw.view_of())
+        for fr in scan.frames {
+            if fr.error.is_some() { shader_corrupt_frames += 1u64 }
+        }
+        for ent in scan.entries {
+            shader_records += 1u64
+            let _ = shader_keys.insert(ent.key)
+            let is_new_blob = shader_blobs.insert(ent.dxil_hash)
+            inc_count_map(mut shader_formats, shader_kind_tag(ent.kind))
+            let st_label = match ent.expected_stage {
+                .Some(st) => st.as_str()
+                .None => "unknown"
+            }
+            inc_count_map(mut shader_stages, st_label)
+            if is_new_blob {
+                let bp = std.path.join(dir, ent.input_path())
+                if !port_manifest.is_regular_file(bp) {
+                    shader_missing_blobs += 1u64
+                } else if verify_blobs {
+                    match (try factory_report.read_bytes_bounded_nofollow(bp, factory_report.MAX_SHADER_BLOB_BYTES)) {
+                        .Ok(b) => {
+                            if shader_types.hash128(b.view_of()) != ent.dxil_hash {
+                                shader_corrupt_blobs += 1u64
+                            }
+                        }
+                        _ => shader_corrupt_blobs += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let pso_records: u64 = 0u64
+    let pso_keys: Set<shader_types.Hash128> = Set.new()
+    let pso_blobs: Set<shader_types.Hash128> = Set.new()
+    let pso_kinds: Map<str, u64> = Map.new()
+    let pso_clean_tails = true
+    let pso_missing_blobs: u64 = 0u64
+    let pso_corrupt_blobs: u64 = 0u64
+
+    for dir in pso_dirs {
+        let rec_path = std.path.join(dir, pso_manifest.RECORDS_FILE)
+        let raw = try {
+            factory_report.read_bytes_bounded_nofollow(rec_path, factory_report.MAX_MANIFEST_BYTES)?
+        } catch {
+            e => fail map_report(e)
+        }
+        let parsed = pso_manifest.parse_records(raw.view_of())
+        if !parsed.clean_tail { pso_clean_tails = false }
+        for ent in parsed.entries {
+            pso_records += 1u64
+            let _ = pso_keys.insert(ent.key)
+            inc_count_map(mut pso_kinds, ent.recipe.kind_name())
+            for h in ent.recipe.blob_hashes() {
+                if h == shader_types.Hash128.zero() { continue }
+                if !pso_blobs.insert(h) { continue }
+                let bp = pso_manifest.blob_path(dir, h)
+                if !port_manifest.is_regular_file(bp) {
+                    pso_missing_blobs += 1u64
+                } else if verify_blobs {
+                    match (try factory_report.read_bytes_bounded_nofollow(bp, factory_report.MAX_SHADER_BLOB_BYTES)) {
+                        .Ok(b) => {
+                            if shader_types.hash128(b.view_of()) != h {
+                                pso_corrupt_blobs += 1u64
+                            }
+                        }
+                        _ => pso_corrupt_blobs += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.json {
+        let so = factory_json.JsonObj.with_capacity(8)
+        so.str_array("dirs", shader_dirs)
+        so.u64("records", shader_records)
+        so.u64("unique_keys", shader_keys.len())
+        so.u64("unique_blobs", shader_blobs.len())
+        so.u64("corrupt_frames", shader_corrupt_frames)
+        so.u64("missing_blobs", shader_missing_blobs)
+        so.u64("corrupt_blobs", shader_corrupt_blobs)
+        so.val("by_stage", map_str_u64_to_json(shader_stages))
+        so.val("by_format", map_str_u64_to_json(shader_formats))
+
+        let po = factory_json.JsonObj.with_capacity(8)
+        po.str_array("dirs", pso_dirs)
+        po.u64("records", pso_records)
+        po.u64("unique_keys", pso_keys.len())
+        po.u64("unique_blobs", pso_blobs.len())
+        po.bool("clean_tails", pso_clean_tails)
+        po.u64("missing_blobs", pso_missing_blobs)
+        po.u64("corrupt_blobs", pso_corrupt_blobs)
+        po.val("by_kind", map_str_u64_to_json(pso_kinds))
+
+        let d = factory_json.JsonObj.with_capacity(2)
+        d.val("shaders", so.build())
+        d.val("pso", po.build())
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok(cmd, d.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("=== Shader Capture Inspection ===")
+    b.push_line("  Shader manifests (${shader_dirs.len()}): records=$shader_records unique_keys=${shader_keys.len()} unique_blobs=${shader_blobs.len()} corrupt_frames=$shader_corrupt_frames missing_blobs=$shader_missing_blobs corrupt_blobs=$shader_corrupt_blobs")
+    b.push_line("  PSO manifests    (${pso_dirs.len()}): records=$pso_records unique_keys=${pso_keys.len()} unique_blobs=${pso_blobs.len()} clean_tails=$pso_clean_tails missing_blobs=$pso_missing_blobs corrupt_blobs=$pso_corrupt_blobs")
+    CliOutput.ok_text(b.finish())
+}
+
+priv fn cmd_capture_shaders(
+    opts: GlobalOptions,
+    source: str,
+    out_opt: Option<str>,
+    runner_opt: Option<str>,
+    game_dir_opt: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let src = resolve_cli_read_path(source)
+    if !path_exists_any(src) {
+        fail usage_error("capture-shaders: source not found: $source")
+    }
+    let src_canon = resolve_or_norm(src)
+    let is_app = port_manifest.to_ascii_lower(src_canon).ends_with(".app") && port_manifest.is_directory(src_canon)
+    let dst_raw = out_opt ?? "ShaderCache"
+    let dst = resolve_or_norm(dst_raw)
+    if is_app && path_is_same_or_under(src_canon, dst) {
+        fail usage_error("capture-shaders: --out '$dst' must be outside the .app bundle")
+    }
+    if port_manifest.is_regular_file(std.path.join(dst, pso_manifest.PRECOMPILED_INDEX)) {
+        fail usage_error("capture-shaders: refusing to write into sealed precompiled shader directory '$dst'")
+    }
+    try { std.sys.Fs.make_dir_all(dst)? } catch {
+        e => fail runtime_error("capture-shaders: mkdir '$dst' failed: ${e.kind}")
+    }
+
+    let shader_manifest_dir = std.path.join(dst, "manifest")
+    let pso_cache_dir = std.path.join(dst, "pso")
+    let pso_manifest_dir = std.path.join(pso_cache_dir, "pso_manifest")
+    let env_pairs: Vec<(str, str)> = [
+        ("PORT_SHADER_CACHE", dst.clone()),
+        ("PORT_PSO_CACHE", pso_cache_dir),
+        ("PORT_SHADER_MANIFEST", shader_manifest_dir),
+        ("PORT_PSO_MANIFEST", pso_manifest_dir),
+        ("PORT_SHADER_CACHE_FALLBACK", "0"),
+        ("PORT_SHADER_MANIFEST_FALLBACK", "0"),
+        ("PORT_PSO_MANIFEST_FALLBACK", "0"),
+    ]
+
+    let (program, run_argv): (str, Vec<str>) = if is_app {
+        let plist_p = std.path.join(src_canon, "Contents/Info.plist")
+        let .Some(exe_name) = read_plist_str(plist_p, "CFBundleExecutable") else {
+            fail usage_error("capture-shaders: missing CFBundleExecutable in '$plist_p'")
+        }
+        let exe_path = std.path.join(src_canon, "Contents/MacOS/$exe_name")
+        if !port_manifest.is_regular_file(exe_path) {
+            fail usage_error("capture-shaders: bundle executable not found: '$exe_path'")
+        }
+        (exe_path, [])
+    } else {
+        let root_opt: Option<str> = match (try find_repo_root(opts.repo)) {
+            .Ok(r) => r
+            .Err(_) => .None
+        }
+        let runner = resolve_any_runner_binary(runner_opt, root_opt)?
+        let argv: Vec<str> = if port_manifest.to_ascii_lower(src_canon).ends_with(".toml") {
+            ["--manifest", src_canon.clone()]
+        } else {
+            ["--pe", src_canon.clone()]
+        }
+        if game_dir_opt is .Some(gd) {
+            argv.push("--game-dir")
+            argv.push(resolve_cli_read_path(gd))
+        }
+        (runner, argv)
+    }
+
+    let out = run_tool_with_env_status(program, run_argv.view_of(), env_pairs.view_of())?
+    let rc = output_exit_code(out)
+    if rc != 0i32 {
+        let detail = format_tool_failure(out)
+        fail runtime_error("capture-shaders: process exited $rc (inspect partial output with `shader-capture-inspect $dst`): $detail")
+    }
+    run_capture_inspect_impl("capture-shaders", opts, .Some(dst), [], [], false)?
+}
+
+// ---------------------------------------------------------------------------
+// shader-merge
+// ---------------------------------------------------------------------------
+
+priv struct MergeStreamInfo {
+    file: str
+    sha256: str
+    records: u64
+}
+
+priv fn merge_stream_to_json(s: MergeStreamInfo) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(3)
+    o.str("file", s.file)
+    o.str("sha256", s.sha256)
+    o.u64("records", s.records)
+    o.build()
+}
+
+priv fn find_verified_blob(
+    dirs: [str],
+    rel: str,
+    expected: shader_types.Hash128,
+) -> Vec<u8> needs { std.sys.Fs } fails { CmdError } {
+    for d in dirs {
+        let cand = std.path.join(d, rel)
+        let .Ok(raw) = try factory_report.read_bytes_bounded_nofollow(cand, factory_report.MAX_SHADER_BLOB_BYTES) else {
+            continue
+        }
+        if shader_types.hash128(raw.view_of()) == expected {
+            return raw
+        }
+        fail verify_error("shader-merge: blob hash mismatch for $cand (expected ${expected.to_hex()})")
+    }
+    fail verify_error("shader-merge: missing verified blob $rel (${expected.to_hex()})")
+}
+
+priv fn cmd_shader_merge(
+    opts: GlobalOptions,
+    shader_dirs_in: [str],
+    pso_dirs_in: [str],
+    out_raw: str,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let out_dir = resolve_cli_read_path(out_raw)
+    if factory_doctor.lstat_kind(out_dir).is_some() {
+        fail usage_error("shader-merge: --out '$out_raw' already exists (must be a new directory)")
+    }
+    let shader_dirs: Vec<str> = []
+    for d in shader_dirs_in { shader_dirs.push(resolve_cli_read_path(d)) }
+    let pso_dirs: Vec<str> = []
+    for d in pso_dirs_in { pso_dirs.push(resolve_cli_read_path(d)) }
+
+    let streams_json: Vec<factory_json.JsonValue> = []
+    let text = std.text.Builder.with_capacity(512u64)
+
+    if !shader_dirs.is_empty() {
+        let inputs_info: Vec<MergeStreamInfo> = []
+        let seen: Set<shader_types.Hash128> = Set.new()
+        let merged_entries: Vec<pso_manifest.ShaderManifestEntry> = []
+        let copied_blobs: Set<shader_types.Hash128> = Set.new()
+        let copied_rs: Set<shader_types.Hash128> = Set.new()
+        let total_supplied: u64 = 0u64
+
+        for d in shader_dirs {
+            let rec_path = std.path.join(d, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
+            let raw = try {
+                factory_report.read_bytes_bounded_nofollow(rec_path, factory_report.MAX_MANIFEST_BYTES)?
+            } catch {
+                e => fail map_report(e)
+            }
+            let sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+            let entries = try {
+                pso_manifest.parse_shader_records_strict(raw.view_of())?
+            } catch {
+                e => fail verify_error("shader-merge: $rec_path: ${e.message()}")
+            }
+            total_supplied += entries.len()
+            inputs_info.push(MergeStreamInfo { file: rec_path, sha256: sha, records: entries.len() })
+            for ent in entries {
+                if seen.insert(ent.key) {
+                    merged_entries.push(ent.clone())
+                }
+            }
+        }
+
+        let out_shaders = std.path.join(out_dir, "shaders")
+        try { std.sys.Fs.make_dir_all(out_shaders)? } catch {
+            e => fail runtime_error("shader-merge: mkdir '$out_shaders' failed: ${e.kind}")
+        }
+        let blob_count: u64 = 0u64
+        let framed = std.bytes.Bytes.new()
+        for ent in merged_entries {
+            if copied_blobs.insert(ent.dxil_hash) {
+                let rel = ent.input_path()
+                let data = find_verified_blob(shader_dirs.view_of(), rel, ent.dxil_hash)?
+                write_output_file_nofollow(std.path.join(out_shaders, rel), data.view_of())?
+                blob_count += 1u64
+            }
+            for rs_opt in [ent.root_signature, ent.local_root_signature] {
+                let .Some(rh) = rs_opt else { continue }
+                if copied_rs.insert(rh) {
+                    let rel = pso_manifest.rs_rel_path(rh)
+                    let data = find_verified_blob(shader_dirs.view_of(), rel, rh)?
+                    write_output_file_nofollow(std.path.join(out_shaders, rel), data.view_of())?
+                    blob_count += 1u64
+                }
+            }
+            let one = pso_manifest.encode_framed_shader_entry(ent)
+            framed.push_bytes(one.view_of())
+        }
+        let out_rec = std.path.join(out_shaders, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
+        let framed_bytes = std.bytes.Bytes.into_vec(move framed)
+        let out_sha = bytes_to_hex(std.crypto.sha256(framed_bytes.view_of()), false)
+        write_output_file_nofollow(out_rec, framed_bytes.view_of())?
+
+        text.push_line("$out_rec  ${merged_entries.len()} records from $total_supplied supplied, $blob_count blobs, SHA-256 $out_sha")
+        let in_arr: Vec<factory_json.JsonValue> = []
+        for ii in inputs_info { in_arr.push(merge_stream_to_json(ii)) }
+        let so = factory_json.JsonObj.with_capacity(4)
+        so.str("kind", "shaders")
+        so.val("inputs", .Array { items: in_arr })
+        so.val("output", merge_stream_to_json(MergeStreamInfo { file: out_rec, sha256: out_sha, records: merged_entries.len() }))
+        so.u64("blobs", blob_count)
+        streams_json.push(so.build())
+    }
+
+    if !pso_dirs.is_empty() {
+        let inputs_info: Vec<MergeStreamInfo> = []
+        let index = pso_manifest.ManifestIndex.new()
+        let total_supplied: u64 = 0u64
+
+        for d in pso_dirs {
+            let rec_path = std.path.join(d, pso_manifest.RECORDS_FILE)
+            let raw = try {
+                factory_report.read_bytes_bounded_nofollow(rec_path, factory_report.MAX_MANIFEST_BYTES)?
+            } catch {
+                e => fail map_report(e)
+            }
+            let sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+            let parsed = pso_manifest.parse_records(raw.view_of())
+            if !parsed.clean_tail {
+                fail verify_error("shader-merge: $rec_path has a torn or corrupt tail")
+            }
+            total_supplied += parsed.entries.len()
+            inputs_info.push(MergeStreamInfo { file: rec_path, sha256: sha, records: parsed.entries.len() })
+            for ent in parsed.entries {
+                let _ = index.insert_entry(ent.clone())
+            }
+        }
+
+        let out_pso = std.path.join(out_dir, "pso")
+        try { std.sys.Fs.make_dir_all(out_pso)? } catch {
+            e => fail runtime_error("shader-merge: mkdir '$out_pso' failed: ${e.kind}")
+        }
+        let copied_blobs: Set<shader_types.Hash128> = Set.new()
+        let blob_count: u64 = 0u64
+        for ent in index.entries_view() {
+            for h in ent.recipe.blob_hashes() {
+                if h == shader_types.Hash128.zero() { continue }
+                if !copied_blobs.insert(h) { continue }
+                let rel = pso_manifest.blob_rel_path(h)
+                let data = find_verified_blob(pso_dirs.view_of(), rel, h)?
+                write_output_file_nofollow(std.path.join(out_pso, rel), data.view_of())?
+                blob_count += 1u64
+            }
+        }
+        let encoded = index.encode_records()
+        let out_sha = bytes_to_hex(std.crypto.sha256(encoded.view_of()), false)
+        let out_rec = std.path.join(out_pso, pso_manifest.RECORDS_FILE)
+        write_output_file_nofollow(out_rec, encoded.view_of())?
+
+        text.push_line("$out_rec  ${index.len()} records from $total_supplied supplied, $blob_count blobs, SHA-256 $out_sha")
+        let in_arr: Vec<factory_json.JsonValue> = []
+        for ii in inputs_info { in_arr.push(merge_stream_to_json(ii)) }
+        let po = factory_json.JsonObj.with_capacity(4)
+        po.str("kind", "pso")
+        po.val("inputs", .Array { items: in_arr })
+        po.val("output", merge_stream_to_json(MergeStreamInfo { file: out_rec, sha256: out_sha, records: index.len() }))
+        po.u64("blobs", blob_count)
+        streams_json.push(po.build())
+    }
+
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(1)
+        d.val("streams", .Array { items: streams_json })
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("shader-merge", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text(text.finish())
+}

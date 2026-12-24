@@ -943,6 +943,13 @@ test "verify bundle accepts valid macos and ios bundles and catches defects" {
         std.sys.Fs.symlink(std.path.join(root, "outside.txt"), std.path.join(app, "Contents/Resources/leak"))?
         assert has_check(verify_bundle(app, .MacOs), "external_symlinks", .Error)
 
+        // Interior symlink at Contents/Resources/Game -> fails game_payload when check_symlinks=true
+        let _ = (try std.sys.Fs.remove_tree(std.path.join(app, "Contents/Resources/Game"))).is_ok()
+        write_text_mkdir(std.path.join(app, "Contents/Resources/RealGame/data.bin"), "ok")?
+        std.sys.Fs.symlink("RealGame", std.path.join(app, "Contents/Resources/Game"))?
+        assert has_check(verify_bundle(app, .MacOs), "game_payload", .Error)
+        assert !has_check(verify_bundle_with_options(app, .MacOs, VerifyOptions { check_privacy_keys: false, check_symlinks: false }), "game_payload", .Error)
+
         // Non-bundle-relative LC_RPATH & missing @executable_path dylib -> fails
         let bad_rp_cmds: Vec<Vec<u8>> = [
             make_rpath_cmd("/opt/homebrew/lib"),
