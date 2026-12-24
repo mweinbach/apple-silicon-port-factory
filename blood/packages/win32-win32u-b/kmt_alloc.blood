@@ -1,0 +1,963 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/{allocation,dx_bitmap344}.rs,
+// Wine 12.0-rc2 include/ddk/d3dkmthk.h, and dlls/win32u/{d3dkmt,tests/d3dkmt}.c.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// KMT `EXISTINGHEAP` allocations, shared resources, lock/unlock, residency,
+/// priority, escapes, and cache invalidation (`kmt/allocation.rs`, 22 exports),
+/// plus DX/GDI surface bitmap interop (`kmt/dx_bitmap344.rs`, 4 exports).
+namespace win32_win32u_b
+
+priv const ALLOC_CREATE_RESOURCE: u32 = 1u32
+priv const ALLOC_CREATE_SHARED: u32 = 2u32
+priv const ALLOC_EXISTING_SYS_MEM: u32 = 0x20u32
+priv const ALLOC_NT_SHARING: u32 = 0x40u32
+priv const ALLOC_READ_ONLY: u32 = 0x80u32
+priv const ALLOC_STANDARD: u32 = 0x10000u32
+priv const ALLOC_NORMAL_PRIORITY: u32 = 0x7800_0000u32
+priv const ALLOC_MAX_CAPTURE: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Default, Eq)
+priv struct KmtBacking {
+    pub address: u64 = 0u64
+    pub len: u64 = 0u64
+    pub read_only: bool = false
+    pub has_primary: bool = false
+    pub primary: KmtPrimaryLayout = KmtPrimaryLayout { id: 0u32, width: 0i32, height: 0i32 }
+    pub has_vm: bool = false
+    pub vm_base: u64 = 0u64
+    pub vm_gen: u64 = 0u64
+    pub priority: u32 = 0x7800_0000u32
+    pub refs: u32 = 0u32
+}
+
+priv fn kmt_backing_mapped(b: KmtBacking, write: bool) -> bool needs { Win32uBHost } {
+    if b.has_vm {
+        if b.address < b.vm_base { return false }
+        return Win32uBHost.reservation_writable(b.vm_base, b.vm_gen, b.address - b.vm_base, b.len)
+    }
+    guest_valid(b.address, b.len, write)
+}
+
+priv fn kmt_backing_retain(mut state: Win32uBState, id: u64) {
+    let .Some(b) = state.kmt.backings.lookup(id) else { return }
+    b.refs = sat_add_u32(b.refs, 1u32)
+    state.kmt.backings.insert(id, b)
+}
+
+priv fn kmt_backing_release(mut state: Win32uBState, id: u64) {
+    let .Some(b) = state.kmt.backings.lookup(id) else { return }
+    if b.refs <= 1u32 {
+        let _ = state.kmt.backings.remove(id)
+    } else {
+        b.refs -= 1u32
+        state.kmt.backings.insert(id, b)
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtDxBacking {
+    pub backing_id: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtAllocation {
+    pub device: u32 = 0u32
+    pub parent: u32 = 0u32
+    pub backing_id: u64 = 0u64
+    pub locks: u32 = 0u32
+    pub resident: u32 = 0u32
+    pub offered: bool = false
+    pub discarded: bool = false
+    pub preferred_segment: u32 = 0u32
+    pub unmoveable: bool = false
+    pub opened: bool = false
+}
+
+priv fn kmt_alloc_can_page(state: Win32uBState, a: KmtAllocation) -> i32 needs { Win32uBHost } {
+    let .Some(b) = state.kmt.backings.lookup(a.backing_id) else { return ST_CANT_LOCK_MEMORY }
+    if a.locks != 0u32 || b.has_primary { return ST_ALLOCATION_BUSY }
+    if !kmt_backing_mapped(b, false) { return ST_CANT_LOCK_MEMORY }
+    ST_SUCCESS
+}
+
+priv struct KmtSharedResource {
+    pub luid: u64
+    pub owner: u32
+    pub allow_local_open: bool
+    pub backing_id: u64
+    pub global: u32
+    pub nt: bool
+    pub runtime: Vec<u8>
+    pub driver: Vec<u8>
+    pub refs: u32
+}
+
+priv fn kmt_shared_res_retain(mut state: Win32uBState, id: u64) {
+    let .Some(r) = state.kmt.shared_res.remove(id) else { return }
+    r.refs = sat_add_u32(r.refs, 1u32)
+    state.kmt.shared_res.insert(id, move r)
+}
+
+priv fn kmt_shared_res_release(mut state: Win32uBState, id: u64) {
+    let .Some(r) = state.kmt.shared_res.remove(id) else { return }
+    if r.refs <= 1u32 {
+        kmt_backing_release(mut state, r.backing_id)
+    } else {
+        r.refs -= 1u32
+        state.kmt.shared_res.insert(id, move r)
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtLocalResource {
+    pub device: u32 = 0u32
+    pub res_id: u64 = 0u64
+}
+
+priv fn kmt_capture_bytes(
+    data_va: u64, size: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if size == 0u32 { return .Ok([]) }
+    let sz = size.to_u64()
+    if sz > ALLOC_MAX_CAPTURE { return .Err(ST_NO_MEMORY) }
+    if kmt_packet(data_va, sz, false) is .Err(e) { return .Err(e) }
+    let .Some(buf) = rd_bytes(data_va, sz) else { return .Err(ST_INVALID_PARAMETER) }
+    .Ok(move buf)
+}
+
+priv fn kmt_find_global_res(state: Win32uBState, token: u32) -> Result<u64, i32> {
+    if (token & 63u32) != 2u32 { return .Err(ST_INVALID_PARAMETER) }
+    let rkeys = state.kmt.resources.keys_view()
+    for i in 0u64..rkeys.len() {
+        let .Some(lr) = state.kmt.resources.lookup(rkeys[i]) else { continue }
+        let .Some(sr) = state.kmt.shared_res.get_view(lr.res_id) else { continue }
+        if sr.global == token {
+            if !sr.allow_local_open { return .Err(ST_ACCESS_DENIED) }
+            return .Ok(lr.res_id)
+        }
+    }
+    .Err(ST_INVALID_PARAMETER)
+}
+
+priv fn kmt_local_res_share(state: Win32uBState, token: u32) -> Result<(u32, u64), i32> {
+    let .Some(lr) = state.kmt.resources.lookup(token) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(sr) = state.kmt.shared_res.get_view(lr.res_id) else { return .Err(ST_INVALID_PARAMETER) }
+    if !sr.nt { return .Err(ST_INVALID_PARAMETER) }
+    if !sr.allow_local_open { return .Err(ST_ACCESS_DENIED) }
+    .Ok((lr.device, lr.res_id))
+}
+
+priv fn kmt_remove_allocation(mut state: Win32uBState, token: u32) {
+    let .Some(local) = state.kmt.allocations.remove(token) else { return }
+    if local.offered {
+        state.kmt.offer_uniqueness = wrap_add_u64(state.kmt.offer_uniqueness, 1u64)
+    }
+    let pkeys = clone_u32_vec(state.kmt.primaries.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if state.kmt.primaries.lookup(k) is .Some(pr) {
+            if pr.token == token { let _ = state.kmt.primaries.remove(k) }
+        }
+    }
+    kmt_va_unmap_allocation(mut state, token)
+    let blen = if state.kmt.backings.lookup(local.backing_id) is .Some(b) { b.len } else { 0u64 }
+    let idx: u64 = if local.opened { 3u64 } else { 1u64 }
+    state.kmt.stats[idx] = kmt_count_add(state.kmt.stats[idx], blen)
+    kmt_backing_release(mut state, local.backing_id)
+}
+
+priv fn kmt_remove_allocations(mut state: Win32uBState, device: u32) {
+    let rkeys = clone_u32_vec(state.kmt.resources.keys_view())
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        if state.kmt.resources.lookup(k) is .Some(lr) {
+            if lr.device == device {
+                let _ = state.kmt.resources.remove(k)
+                kmt_shared_res_release(mut state, lr.res_id)
+            }
+        }
+    }
+    let akeys = clone_u32_vec(state.kmt.allocations.keys_view())
+    let offered_removed = false
+    for i in 0u64..akeys.len() {
+        let tok = akeys[i]
+        if state.kmt.allocations.lookup(tok) is .Some(a) {
+            if a.device == device {
+                if a.offered { offered_removed = true }
+                let _ = state.kmt.allocations.remove(tok)
+                let blen = if state.kmt.backings.lookup(a.backing_id) is .Some(b) { b.len } else { 0u64 }
+                let idx: u64 = if a.opened { 3u64 } else { 1u64 }
+                state.kmt.stats[idx] = kmt_count_add(state.kmt.stats[idx], blen)
+                kmt_va_unmap_allocation(mut state, tok)
+                kmt_backing_release(mut state, a.backing_id)
+            }
+        }
+    }
+    if offered_removed {
+        state.kmt.offer_uniqueness = wrap_add_u64(state.kmt.offer_uniqueness, 1u64)
+    }
+}
+
+priv fn kmt_primary_allocation(
+    state: Win32uBState, device: u32, token: u32,
+) -> Result<(KmtPrimaryLayout, u32), i32> needs { Win32uBHost } {
+    let .Some(a) = state.kmt.allocations.lookup(token) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(b) = state.kmt.backings.lookup(a.backing_id) else { return .Err(ST_INVALID_PARAMETER) }
+    if !b.has_primary || a.device != device || !kmt_backing_mapped(b, true) {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    if a.locks != 0u32 { return .Err(ST_ALLOCATION_BUSY) }
+    let .Some(lr) = state.kmt.resources.lookup(a.parent) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(sr) = state.kmt.shared_res.get_view(lr.res_id) else { return .Err(ST_INVALID_PARAMETER) }
+    .Ok((b.primary, sr.global))
+}
+
+priv fn kmt_select_allocs(
+    state: Win32uBState, device: u32, resource: u32, list_va: u64, count: u64,
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if resource != 0u32 {
+        let .Some(parent) = state.kmt.resources.lookup(resource) else { return .Err(ST_INVALID_PARAMETER) }
+        if parent.device != device || count != 0u64 { return .Err(ST_INVALID_PARAMETER) }
+        let out: Vec<u32> = []
+        let akeys = state.kmt.allocations.keys_view()
+        for i in 0u64..akeys.len() {
+            let tok = akeys[i]
+            if state.kmt.allocations.lookup(tok) is .Some(a) {
+                if a.parent == resource { out.push(tok) }
+            }
+        }
+        return .Ok(move out)
+    }
+    if count == 0u64 { return .Ok([]) }
+    if count > state.kmt.allocations.len() { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(bytes) = checked_mul64(count, 4u64) else { return .Err(ST_INVALID_PARAMETER) }
+    if kmt_packet(list_va, bytes, false) is .Err(e) { return .Err(e) }
+    let seen = Set.new<u32>()
+    let tokens = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let .Some(tok) = rd_u32(list_va + (i * 4u64)) else { return .Err(ST_INVALID_PARAMETER) }
+        if !seen.insert(tok) { return .Err(ST_INVALID_PARAMETER) }
+        let .Some(a) = state.kmt.allocations.lookup(tok) else { return .Err(ST_INVALID_PARAMETER) }
+        if a.device != device { return .Err(ST_INVALID_PARAMETER) }
+        tokens.push(tok)
+    }
+    .Ok(move tokens)
+}
+
+// ---------------------------------------------------------------------------
+// allocation.rs exports (22)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_ddi_get_runtime_data(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, false) is .Err(e) { return e }
+    let .Some(adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(global) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let luid = match Win32uBHost.adapter_current_luid(adapter) { .Ok(v) => v, .Err(e) => { return e } }
+    let res_id = match kmt_find_global_res(state, global) { .Ok(v) => v, .Err(e) => { return e } }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return ST_INVALID_PARAMETER }
+    if sr.luid != luid { return ST_INVALID_PARAMETER }
+    let .Some(out_va) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(sz) = rd_u32(p + 16u64) else { return ST_INVALID_PARAMETER }
+    if sz.to_u64() != sr.runtime.len() { return ST_INVALID_PARAMETER }
+    if !sr.runtime.is_empty() {
+        if !guest_valid(out_va, sr.runtime.len(), true) || !wr_bytes(out_va, sr.runtime.view_of()) {
+            return ST_INVALID_PARAMETER
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_get_shared_resource_adapter_luid(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, true) is .Err(e) { return e }
+    let .Some(global) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(nt_h) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let res_id = if global == 0u32 && nt_h != 0u64 {
+        let sh_id = match kmt_share_lookup(state, nt_h) { .Ok(v) => v, .Err(e) => { return e } }
+        match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return e } }
+    } else if global != 0u32 && nt_h == 0u64 {
+        match kmt_find_global_res(state, global) { .Ok(v) => v, .Err(e) => { return e } }
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return ST_INVALID_PARAMETER }
+    if sr.luid != Win32uBHost.dxgi_adapter_luid() { return ST_DEVICE_REMOVED }
+    let _ = wr_u64(p + 16u64, sr.luid)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_check_shared_resource_access(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 8u64, false) is .Err(e) { return e }
+    let .Some(token) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(pid) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(lr) = state.kmt.resources.lookup(token) else { return ST_INVALID_PARAMETER }
+    let .Some(sr) = state.kmt.shared_res.get_view(lr.res_id) else { return ST_INVALID_PARAMETER }
+    if sr.global == 0u32 && !sr.nt { return ST_INVALID_PARAMETER }
+    if pid != Win32uBHost.current_pid() { return ST_ACCESS_DENIED }
+    if kmt_check_device(state, lr.device) is .Err(e) { return e }
+    if sr.allow_local_open { ST_SUCCESS } else { ST_ACCESS_DENIED }
+}
+
+priv fn fn_nt_gdi_ddi_configure_shared_resource(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(token) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(is_dwm) = rd_u8(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(proc_h) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    let .Some(allow) = rd_u8(p + 24u64) else { return ST_INVALID_PARAMETER }
+    if is_dwm != 0u8 { return ST_ACCESS_DENIED }
+    if proc_h == 0u64 { return ST_INVALID_PARAMETER }
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    let .Some(lr) = state.kmt.resources.lookup(token) else { return ST_INVALID_PARAMETER }
+    if lr.device != device { return ST_INVALID_PARAMETER }
+    let .Some(sr) = state.kmt.shared_res.remove(lr.res_id) else { return ST_INVALID_PARAMETER }
+    if sr.owner != device || (sr.global == 0u32 && !sr.nt) {
+        state.kmt.shared_res.insert(lr.res_id, move sr)
+        return ST_INVALID_PARAMETER
+    }
+    sr.allow_local_open = allow != 0u8
+    state.kmt.shared_res.insert(lr.res_id, move sr)
+    ST_SUCCESS
+}
+
+priv fn kmt_create_alloc_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 72u64, true) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(previous) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p + 56u64) else { return ST_INVALID_PARAMETER }
+    let create_res = (flags & ALLOC_CREATE_RESOURCE) != 0u32
+    let shared = (flags & ALLOC_CREATE_SHARED) != 0u32
+    let nt = (flags & ALLOC_NT_SHARING) != 0u32
+    let .Some(f40) = rd_u32(p + 40u64) else { return ST_INVALID_PARAMETER }
+    let .Some(f44) = rd_u32(p + 44u64) else { return ST_INVALID_PARAMETER }
+    let req = ALLOC_STANDARD | ALLOC_EXISTING_SYS_MEM
+    if (flags & req) != req || (shared && !create_res) || (nt && !shared) || f40 != 0u32 || f44 != 1u32 {
+        return ST_INVALID_PARAMETER
+    }
+    let known = ALLOC_CREATE_RESOURCE | ALLOC_CREATE_SHARED | ALLOC_EXISTING_SYS_MEM
+        | ALLOC_NT_SHARING | ALLOC_READ_ONLY | ALLOC_STANDARD
+    if (flags & ~known) != 0u32 { return ST_NOT_SUPPORTED }
+    let .Some(std_va) = rd_u64(p + 32u64) else { return ST_INVALID_PARAMETER }
+    let .Some(info_va) = rd_u64(p + 48u64) else { return ST_INVALID_PARAMETER }
+    let info_size: u64 = if v2 { 96u64 } else { 40u64 }
+    if kmt_packet(std_va, 24u64, false) is .Err(e) { return e }
+    if kmt_packet(info_va, info_size, true) is .Err(e) { return e }
+    if overlaps(p, 72u64, info_va, info_size)
+        || (rd_u32(std_va) ?? 0u32) != 1u32
+        || (rd_u32(std_va + 16u64) ?? 1u32) != 0u32
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(len) = rd_u64(std_va + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(address) = rd_u64(info_va + 8u64) else { return ST_INVALID_PARAMETER }
+    let read_only = (flags & ALLOC_READ_ONLY) != 0u32
+    if len == 0u64
+        || (len & 4095u64) != 0u64
+        || !guest_valid(address, len, false)
+        || (!read_only && !guest_valid(address, len, true))
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(options) = rd_u32(info_va + 32u64) else { return ST_INVALID_PARAMETER }
+    let has_primary = (options & 1u32) != 0u32
+    let primary = KmtPrimaryLayout { id: 0u32, width: 0i32, height: 0i32 }
+    if has_primary {
+        if !shared || nt || read_only || (rd_u32(info_va + 24u64) ?? 1u32) != 0u32 {
+            return ST_NOT_SUPPORTED
+        }
+        let .Some(src) = rd_u32(info_va + 28u64) else { return ST_INVALID_PARAMETER }
+        match kmt_primary_layout_new(src, len) {
+            .Ok(lay) => { primary = lay }
+            .Err(e) => { return e }
+        }
+    }
+    let other_opts = options & ~1u32
+    let priority: u32 = if other_opts == 0u32 {
+        ALLOC_NORMAL_PRIORITY
+    } else if other_opts == 4u32 && v2 {
+        rd_u32(info_va + 48u64) ?? 0u32
+    } else {
+        return ST_NOT_SUPPORTED
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    if previous != 0u32 {
+        return if state.kmt.resources.contains(previous) { ST_INVALID_PARAMETER } else { ST_INVALID_HANDLE }
+    }
+    let rt_va = rd_u64(p + 16u64) ?? 0u64
+    let rt_sz = rd_u32(p + 24u64) ?? 0u32
+    let drv_va = rd_u64(info_va + 16u64) ?? 0u64
+    let drv_sz = rd_u32(info_va + 24u64) ?? 0u32
+    let runtime = match kmt_capture_bytes(rt_va, rt_sz) { .Ok(v) => v, .Err(e) => { return e } }
+    let driver = match kmt_capture_bytes(drv_va, drv_sz) { .Ok(v) => v, .Err(e) => { return e } }
+    let needed: u32 = if create_res { 2u32 } else { 1u32 }
+    if state.kmt.next_token.to_u64() + needed.to_u64() > (1u64 << 24u64) { return ST_NO_MEMORY }
+    let resource: u32 = if create_res {
+        match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    } else {
+        0u32
+    }
+    let token = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    let has_vm = false
+    let vm_base = 0u64
+    let vm_gen = 0u64
+    if has_primary {
+        if Win32uBHost.borrow_heap_reservation(address, len) is .Some((b, g)) {
+            has_vm = true
+            vm_base = b
+            vm_gen = g
+        }
+    }
+    let backing_id = alloc_obj_id(mut state)
+    state.kmt.backings.insert(backing_id, KmtBacking {
+        address, len, read_only, has_primary, primary,
+        has_vm, vm_base, vm_gen, priority,
+        refs: if create_res { 2u32 } else { 1u32 },
+    })
+    let global: u32 = if shared && !nt { resource | 2u32 } else { 0u32 }
+    if create_res {
+        let res_id = alloc_obj_id(mut state)
+        state.kmt.shared_res.insert(res_id, KmtSharedResource {
+            luid: dev.luid, owner: device, allow_local_open: true,
+            backing_id, global, nt, runtime: move runtime, driver: move driver, refs: 1u32,
+        })
+        state.kmt.resources.insert(resource, KmtLocalResource { device, res_id })
+    }
+    state.kmt.allocations.insert(token, KmtAllocation {
+        device, parent: resource, backing_id, locks: 0u32, resident: 1u32,
+        offered: false, discarded: false, preferred_segment: 0u32, unmoveable: false, opened: false,
+    })
+    state.kmt.stats[0u64] = kmt_count_add(state.kmt.stats[0u64], len)
+    let _ = wr_u32(p + 4u64, resource)
+    let _ = wr_u32(p + 8u64, global)
+    let _ = wr_u32(info_va, token)
+    if v2 { let _ = wr_u64(info_va + 40u64, 0u64) }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_create_allocation(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_create_alloc_impl(mut state, p, false)
+}
+
+priv fn fn_nt_gdi_ddi_create_allocation2(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_create_alloc_impl(mut state, p, true)
+}
+
+priv fn kmt_destroy_alloc_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(resource) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(list_va) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(count) = rd_u32(p + 16u64) else { return ST_INVALID_PARAMETER }
+    if v2 && ((rd_u32(p + 20u64) ?? 0u32) & ~3u32) != 0u32 { return ST_INVALID_PARAMETER }
+    if !state.kmt.devices.contains(device) { return ST_INVALID_PARAMETER }
+    let tokens = match kmt_select_allocs(state, device, resource, list_va, count.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    for i in 0u64..tokens.len() {
+        if state.kmt.allocations.lookup(tokens[i]) is .Some(a) {
+            if a.locks > 0u32 { return ST_ALLOCATION_BUSY }
+        }
+    }
+    for i in 0u64..tokens.len() {
+        kmt_remove_allocation(mut state, tokens[i])
+    }
+    if resource != 0u32 {
+        if state.kmt.resources.remove(resource) is .Some(lr) {
+            kmt_shared_res_release(mut state, lr.res_id)
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_destroy_allocation(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_destroy_alloc_impl(mut state, p, false)
+}
+
+priv fn fn_nt_gdi_ddi_destroy_allocation2(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_destroy_alloc_impl(mut state, p, true)
+}
+
+priv fn kmt_query_res_info_impl(
+    state: Win32uBState, p: u64, nt: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sz: u64 = if nt { 40u64 } else { 32u64 }
+    if kmt_packet(p, sz, true) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    let res_id = if nt {
+        let .Some(h) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+        let sh_id = match kmt_share_lookup(state, h) { .Ok(v) => v, .Err(e) => { return e } }
+        match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return e } }
+    } else {
+        let .Some(g) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+        match kmt_find_global_res(state, g) { .Ok(v) => v, .Err(e) => { return e } }
+    }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return ST_INVALID_PARAMETER }
+    if sr.luid != dev.luid { return ST_INVALID_PARAMETER }
+    let off: u64 = if nt { 24u64 } else { 16u64 }
+    let _ = wr_u32(p + off, sr.runtime.len().to_u32())
+    let _ = wr_u32(p + off + 4u64, sr.driver.len().to_u32())
+    let _ = wr_u32(p + off + 8u64, 0u32)
+    let _ = wr_u32(p + off + 12u64, 1u32)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_query_resource_info(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_query_res_info_impl(state, p, false)
+}
+
+priv fn fn_nt_gdi_ddi_query_resource_info_nt(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_query_res_info_impl(state, p, true)
+}
+
+priv fn kmt_open_res_impl(
+    mut state: Win32uBState, p: u64, v2: bool, nt: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let plen: u64 = if nt { 104u64 } else { 72u64 }
+    if kmt_packet(p, plen, true) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    let sh_id = 0u64
+    let res_id = if nt {
+        let .Some(h) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+        sh_id = match kmt_share_lookup(state, h) { .Ok(v) => v, .Err(e) => { return e } }
+        match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return e } }
+    } else {
+        let .Some(g) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+        match kmt_find_global_res(state, g) { .Ok(v) => v, .Err(e) => { return e } }
+    }
+    let .Some(sr_view) = state.kmt.shared_res.get_view(res_id) else { return ST_INVALID_PARAMETER }
+    let sr_luid = sr_view.luid
+    let backing_id = sr_view.backing_id
+    let rt_len = sr_view.runtime.len()
+    let drv_len = sr_view.driver.len()
+    let .Some(backing) = state.kmt.backings.lookup(backing_id) else { return ST_INVALID_PARAMETER }
+    let num_alloc = rd_u32(p + (if nt { 16u64 } else { 8u64 })) ?? 0u32
+    let pdd_len = rd_u32(p + 48u64) ?? 1u32
+    if sr_luid != dev.luid || num_alloc != 1u32 || pdd_len != 0u32 || !kmt_backing_mapped(backing, false) {
+        return ST_INVALID_PARAMETER
+    }
+    let info_va = rd_u64(p + (if nt { 24u64 } else { 16u64 })) ?? 0u64
+    let info_len: u64 = if v2 { 80u64 } else { 24u64 }
+    let rt_out = rd_u64(p + (if nt { 40u64 } else { 24u64 })) ?? 0u64
+    let drv_out = rd_u64(p + (if nt { 72u64 } else { 56u64 })) ?? 0u64
+    let mutex_out = if nt { rd_u64(p + 88u64) ?? 0u64 } else { 0u64 }
+    let mutex_len = if nt { (rd_u32(p + 96u64) ?? 0u32).to_u64() } else { 0u64 }
+    let sh_sync_id = 0u64
+    let sh_mutex_id = 0u64
+    if sh_id != 0u64 {
+        if state.kmt.shared_nt.get_view(sh_id) is .Some(sh) {
+            sh_sync_id = sh.sync_obj_id
+            sh_mutex_id = sh.mutex_share_id
+        }
+    }
+    if (rd_u32(p + 32u64) ?? 0u32).to_u64() != rt_len
+        || (rd_u32(p + 64u64) ?? 0u32).to_u64() < drv_len
+        || (mutex_len != 0u64 && sh_mutex_id == 0u64)
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let outs: [(u64, u64); 4] = [(info_va, info_len), (rt_out, rt_len), (drv_out, drv_len), (mutex_out, mutex_len)]
+    for i in 0u64..4u64 {
+        let (oa, ol) = outs[i]
+        if ol != 0u64 {
+            if !guest_valid(oa, ol, true) || overlaps(p, plen, oa, ol) { return ST_INVALID_PARAMETER }
+            for j in 0u64..i {
+                if overlaps(outs[j].0, outs[j].1, oa, ol) { return ST_INVALID_PARAMETER }
+            }
+        }
+    }
+    let needed: u64 = 2u64 + (if sh_sync_id != 0u64 { 1u64 } else { 0u64 })
+    if state.kmt.next_token.to_u64() + needed > (1u64 << 24u64) { return ST_NO_MEMORY }
+    let resource = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    let token = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    let sync_token: u32 = if sh_sync_id != 0u64 {
+        match kmt_sync_alias(mut state, .Some(device), sh_sync_id, true, 0u32) {
+            .Ok(t) => t
+            .Err(e) => { return e }
+        }
+    } else {
+        0u32
+    }
+    let mutex_token: u32 = if sh_mutex_id != 0u64 {
+        match Win32uBHost.km_open(sh_mutex_id, mutex_out, mutex_len) {
+            .Ok(t) => t
+            .Err(e) => {
+                if sync_token != 0u32 { let _ = kmt_sync_close_local(mut state, sync_token) }
+                return e
+            }
+        }
+    } else {
+        0u32
+    }
+    kmt_shared_res_retain(mut state, res_id)
+    kmt_backing_retain(mut state, backing_id)
+    state.kmt.resources.insert(resource, KmtLocalResource { device, res_id })
+    state.kmt.allocations.insert(token, KmtAllocation {
+        device, parent: resource, backing_id, locks: 0u32, resident: 1u32,
+        offered: false, discarded: false, preferred_segment: 0u32, unmoveable: false, opened: true,
+    })
+    state.kmt.stats[2u64] = kmt_count_add(state.kmt.stats[2u64], backing.len)
+    if state.kmt.shared_res.get_view(res_id) is .Some(sr2) {
+        if !sr2.runtime.is_empty() { let _ = wr_bytes(rt_out, sr2.runtime.view_of()) }
+        if !sr2.driver.is_empty() { let _ = wr_bytes(drv_out, sr2.driver.view_of()) }
+    }
+    let _ = wr_u32(info_va, token)
+    let _ = wr_u64(info_va + 8u64, if drv_len == 0u64 { 0u64 } else { drv_out })
+    let _ = wr_u32(info_va + 16u64, drv_len.to_u32())
+    if v2 { let _ = wr_u64(info_va + 24u64, 0u64) }
+    let _ = wr_u32(p + 64u64, drv_len.to_u32())
+    if nt {
+        let _ = wr_u32(p + 80u64, resource)
+        let _ = wr_u32(p + 84u64, mutex_token)
+        let _ = wr_u32(p + 100u64, sync_token)
+    } else {
+        let _ = wr_u32(p + 68u64, resource)
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_open_resource(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_open_res_impl(mut state, p, false, false)
+}
+
+priv fn fn_nt_gdi_ddi_open_resource2(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_open_res_impl(mut state, p, true, false)
+}
+
+priv fn fn_nt_gdi_ddi_open_resource_nt(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_open_res_impl(mut state, p, true, true)
+}
+
+priv fn fn_nt_gdi_ddi_escape(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let .Some(adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(device) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(kind) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p + 12u64) else { return ST_INVALID_PARAMETER }
+    let .Some(data_va) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    let .Some(size) = rd_u32(p + 24u64) else { return ST_INVALID_PARAMETER }
+    let .Some(token) = rd_u32(p + 28u64) else { return ST_INVALID_PARAMETER }
+    if kind == 0x8000_0000u32 {
+        let .Some(lr) = state.kmt.resources.lookup(token) else { return ST_INVALID_PARAMETER }
+        if device != 0u32 && lr.device != device { return ST_INVALID_PARAMETER }
+        let repl = match kmt_capture_bytes(data_va, size) { .Ok(v) => v, .Err(e) => { return e } }
+        let .Some(sr) = state.kmt.shared_res.remove(lr.res_id) else { return ST_INVALID_PARAMETER }
+        sr.runtime = move repl
+        state.kmt.shared_res.insert(lr.res_id, move sr)
+        return ST_SUCCESS
+    }
+    if kind == 0x8000_0002u32 {
+        if !state.kmt.resources.contains(token)
+            && !state.kmt.allocations.contains(token)
+            && !state.kmt.sync_local.contains(token)
+            && !state.kmt.devices.contains(token)
+        {
+            return ST_INVALID_PARAMETER
+        }
+        let len = min_u64(size.to_u64(), 32u64)
+        if len == 0u64 || !guest_valid(data_va, len, true) { return ST_INVALID_PARAMETER }
+        let _ = (try port_guest_mem.zero(data_va, len)).is_ok()
+        return ST_SUCCESS
+    }
+    if kind == 0x8000_0003u32 || kind == 0x8000_0004u32 { return ST_INVALID_PARAMETER }
+    if adapter == 0u32 || (flags & ~1u32) != 0u32 || size == 0u32 { return ST_INVALID_PARAMETER }
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    if device != 0u32 {
+        if kmt_check_device(state, device) is .Err(e) { return e }
+    }
+    if kmt_packet(data_va, size.to_u64(), false) is .Err(e) { return e }
+    ST_NOT_SUPPORTED
+}
+
+priv fn kmt_lock_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, if v2 { 24u64 } else { 48u64 }, true) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(token) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p + (if v2 { 8u64 } else { 32u64 })) else { return ST_INVALID_PARAMETER }
+    if v2 {
+        if flags != 0u32 { return ST_INVALID_PARAMETER }
+    } else {
+        if (flags & 3u32) == 3u32 || (flags & ~0x1Fu32) != 0u32 || (rd_u32(p + 8u64) ?? 1u32) != 0u32 {
+            return ST_INVALID_PARAMETER
+        }
+        if (rd_u32(p + 12u64) ?? 0u32) != 0u32 { return ST_NOT_SUPPORTED }
+    }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    let .Some(local) = state.kmt.allocations.lookup(token) else { return ST_INVALID_PARAMETER }
+    if local.device != device { return ST_INVALID_PARAMETER }
+    let .Some(b) = state.kmt.backings.lookup(local.backing_id) else { return ST_INVALID_PARAMETER }
+    let write_access = (flags & 1u32) == 0u32
+    if local.offered { return ST_ALLOCATION_BUSY }
+    if write_access && b.read_only { return ST_ACCESS_DENIED }
+    if !kmt_backing_mapped(b, write_access) { return ST_CANT_LOCK_MEMORY }
+    let .Some(nl) = checked_add_u32(local.locks, 1u32) else { return ST_ALLOCATION_BUSY }
+    local.locks = nl
+    state.kmt.allocations.insert(token, local)
+    let _ = wr_u64(p + (if v2 { 16u64 } else { 24u64 }), b.address)
+    if !v2 { let _ = wr_u64(p + 40u64, 0u64) }
+    ST_SUCCESS
+}
+
+priv fn kmt_unlock_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, if v2 { 8u64 } else { 16u64 }, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    if !state.kmt.devices.contains(device) { return ST_INVALID_PARAMETER }
+    let tokens = if v2 {
+        match kmt_select_allocs(state, device, 0u32, p + 4u64, 1u64) { .Ok(v) => v, .Err(e) => { return e } }
+    } else {
+        let cnt = (rd_u32(p + 4u64) ?? 0u32).to_u64()
+        let lst = rd_u64(p + 8u64) ?? 0u64
+        match kmt_select_allocs(state, device, 0u32, lst, cnt) { .Ok(v) => v, .Err(e) => { return e } }
+    }
+    if tokens.is_empty() { return ST_INVALID_PARAMETER }
+    for i in 0u64..tokens.len() {
+        let .Some(a) = state.kmt.allocations.lookup(tokens[i]) else { return ST_INVALID_PARAMETER }
+        if a.locks == 0u32 { return ST_INVALID_PARAMETER }
+    }
+    for i in 0u64..tokens.len() {
+        let .Some(a) = state.kmt.allocations.lookup(tokens[i]) else { continue }
+        a.locks -= 1u32
+        state.kmt.allocations.insert(tokens[i], a)
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_lock(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_lock_impl(mut state, p, false)
+}
+priv fn fn_nt_gdi_ddi_lock2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_lock_impl(mut state, p, true)
+}
+priv fn fn_nt_gdi_ddi_unlock(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_unlock_impl(mut state, p, false)
+}
+priv fn fn_nt_gdi_ddi_unlock2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_unlock_impl(mut state, p, true)
+}
+
+priv fn kmt_alloc_prop_impl(
+    mut state: Win32uBState, p: u64, op: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(resource) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(list_va) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(count) = rd_u32(p + 16u64) else { return ST_INVALID_PARAMETER }
+    let .Some(values_va) = rd_u64(p + 24u64) else { return ST_INVALID_PARAMETER }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    let tokens = match kmt_select_allocs(state, device, resource, list_va, count.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    if tokens.is_empty() { return ST_INVALID_PARAMETER }
+    let .Some(vbytes) = checked_mul64(tokens.len(), 4u64) else { return ST_INVALID_PARAMETER }
+    if !guest_valid(values_va, vbytes, op != 2u32) { return ST_INVALID_PARAMETER }
+    for i in 0u64..tokens.len() {
+        let .Some(a) = state.kmt.allocations.lookup(tokens[i]) else { return ST_INVALID_PARAMETER }
+        let .Some(b) = state.kmt.backings.lookup(a.backing_id) else { return ST_INVALID_PARAMETER }
+        let slot = values_va + (i * 4u64)
+        if op == 0u32 {
+            let _ = wr_u32(slot, if a.resident != 0u32 && kmt_backing_mapped(b, false) { 2u32 } else { 3u32 })
+        } else if op == 1u32 {
+            let _ = wr_u32(slot, b.priority)
+        } else {
+            let .Some(nv) = rd_u32(slot) else { return ST_INVALID_PARAMETER }
+            b.priority = nv
+            state.kmt.backings.insert(a.backing_id, b)
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_query_alloc_residency(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_alloc_prop_impl(mut state, p, 0u32)
+}
+priv fn fn_nt_gdi_ddi_get_alloc_priority(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_alloc_prop_impl(mut state, p, 1u32)
+}
+priv fn fn_nt_gdi_ddi_set_alloc_priority(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_alloc_prop_impl(mut state, p, 2u32)
+}
+
+priv fn fn_nt_gdi_ddi_invalidate_cache(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(token) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(offset) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(length) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    let .Some(a) = state.kmt.allocations.lookup(token) else { return ST_INVALID_PARAMETER }
+    if a.device != device { return ST_INVALID_PARAMETER }
+    let .Some(b) = state.kmt.backings.lookup(a.backing_id) else { return ST_INVALID_PARAMETER }
+    if a.offered { return ST_ALLOCATION_BUSY }
+    if !kmt_backing_mapped(b, false) { return ST_CANT_LOCK_MEMORY }
+    let .Some(end) = checked_add64(offset, length) else { return ST_INVALID_PARAMETER }
+    if end > b.len { return ST_INVALID_PARAMETER }
+    port_guest_mem.fence(.SeqCst)
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// dx_bitmap344.rs (4 exports + DxBacking cross-package hooks)
+// ---------------------------------------------------------------------------
+
+pub fn kmt_dx_backing_valid(state: Win32uBState, dx_id: u64) -> bool needs { Win32uBHost } {
+    let .Some(dx) = state.kmt.dx_backings.lookup(dx_id) else { return false }
+    let .Some(b) = state.kmt.backings.lookup(dx.backing_id) else { return false }
+    if !b.has_vm || b.address < b.vm_base { return false }
+    if !b.has_primary || !kmt_primary_current_size(b.primary, dx.width, dx.height) { return false }
+    let live = false
+    let akeys = state.kmt.allocations.keys_view()
+    for i in 0u64..akeys.len() {
+        let .Some(a) = state.kmt.allocations.lookup(akeys[i]) else { continue }
+        let .Some(ab) = state.kmt.backings.lookup(a.backing_id) else { continue }
+        if a.locks != 0u32 && overlaps(b.address, b.len, ab.address, ab.len) { return false }
+        if a.backing_id == dx.backing_id && !a.offered && !a.discarded && kmt_check_device(state, a.device).is_ok() {
+            live = true
+        }
+    }
+    live && Win32uBHost.reservation_writable(b.vm_base, b.vm_gen, b.address - b.vm_base, b.len)
+}
+
+pub fn kmt_dx_backing_address(state: Win32uBState, dx_id: u64) -> Option<(u64, u64)> {
+    let dx = state.kmt.dx_backings.lookup(dx_id)?
+    let b = state.kmt.backings.lookup(dx.backing_id)?
+    .Some((b.address, b.len))
+}
+
+pub fn kmt_dx_backing_release(mut state: Win32uBState, dx_id: u64) {
+    if state.kmt.dx_backings.remove(dx_id) is .Some(dx) {
+        kmt_backing_release(mut state, dx.backing_id)
+    }
+}
+
+priv fn kmt_dx_backing_open(
+    mut state: Win32uBState, global: u32, width: u32, height: u32,
+) -> Option<u64> needs { Win32uBHost } {
+    let .Ok(res_id) = kmt_find_global_res(state, global) else { return .None }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return .None }
+    if sr.nt || !sr.driver.is_empty() || sr.luid != Win32uBHost.dxgi_adapter_luid() { return .None }
+    let backing_id = sr.backing_id
+    let .Some(b) = state.kmt.backings.lookup(backing_id) else { return .None }
+    if !b.has_primary || !kmt_primary_current_size(b.primary, width, height) { return .None }
+    let dx_id = alloc_obj_id(mut state)
+    kmt_backing_retain(mut state, backing_id)
+    state.kmt.dx_backings.insert(dx_id, KmtDxBacking { backing_id, width, height })
+    if !kmt_dx_backing_valid(state, dx_id) {
+        kmt_dx_backing_release(mut state, dx_id)
+        return .None
+    }
+    .Some(dx_id)
+}
+
+priv fn create_bitmap_from_dx_impl(
+    mut state: Win32uBState, hdc: u64, width: u32, height: u32, format: u32,
+    subresource: u32, is_nt: i32, shared_surface: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let fmt_ok = format == 87u32 || format == 88u32 || format == 91u32 || format == 93u32
+    if hdc == 0u64 || width == 0u32 || height == 0u32
+        || (width.to_u64() * height.to_u64()) > 0xFFFF_FFFFu64
+        || subresource != 0u32 || !fmt_ok
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if is_nt != WIN_FALSE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if shared_surface > 0xFFFF_FFFFu64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dx_id) = kmt_dx_backing_open(mut state, shared_surface.to_u32(), width, height) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let hbm = Win32uBHost.gdi_create_dx_bitmap(hdc, width, height, dx_id)
+    if hbm == 0u64 {
+        kmt_dx_backing_release(mut state, dx_id)
+        set_last_error(ERR_INVALID_PARAMETER)
+    }
+    hbm
+}
+
+priv fn fn_nt_gdi_create_bitmap_from_dx_surface(
+    mut state: Win32uBState, hdc: u64, w: u32, h: u32, fmt: u32, surf: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    create_bitmap_from_dx_impl(mut state, hdc, w, h, fmt, 0u32, WIN_FALSE, surf)
+}
+
+priv fn fn_nt_gdi_create_bitmap_from_dx_surface2(
+    mut state: Win32uBState, hdc: u64, w: u32, h: u32, fmt: u32, sub: u32, nt: i32, surf: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    create_bitmap_from_dx_impl(mut state, hdc, w, h, fmt, sub, nt, surf)
+}
+
+priv fn fn_nt_gdi_begin_gdi_rendering(hbm: u64, discard: i32, device: u64) -> i32 needs { Win32uBHost } {
+    if hbm == 0u64 || discard != WIN_FALSE || device != 0u64 { return WIN_FALSE }
+    ret_bool(Win32uBHost.call_gdi(.BeginDxRendering, hbm, 0u64, 0u64, 0u64, 0u64) != 0u64)
+}
+
+priv fn fn_nt_gdi_end_gdi_rendering(
+    hbm: u64, discard: i32, reset_va: u64, device: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if reset_va != 0u64 && !guest_valid(reset_va, 4u64, true) { return WIN_FALSE }
+    let ok = hbm != 0u64 && discard == WIN_FALSE && device == 0u64
+        && Win32uBHost.call_gdi(.EndDxRendering, hbm, 0u64, 0u64, 0u64, 0u64) != 0u64
+    if reset_va != 0u64 {
+        if !guest_valid(reset_va, 4u64, true) || !wr_u32(reset_va, 0u32) { return WIN_FALSE }
+    }
+    ret_bool(ok)
+}

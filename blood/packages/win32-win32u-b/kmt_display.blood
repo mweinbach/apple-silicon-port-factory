@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/display.rs,
+// kmt/display/gamma272.rs, kmt/display/transform275.rs, and Wine 12.0-rc2
+// dlls/win32u/win32u.spec and include/{d3dukmdt,ddk/d3dkmthk}.h.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// KMT display queries, guest gamma/primary state, ColorFill presentation,
+/// shared-primary lock notifications (`kmt/display.rs`, 9 exports), fullscreen
+/// gamma adjustment (`gamma272.rs`, 1 export), and separable 3x4 monitor color
+/// space transform (`transform275.rs`, 1 export).
+namespace win32_win32u_b
+
+priv const D3DDDIFMT_ARGB: u32 = 21u32
+priv const D3DDDIFMT_RGB: u32 = 22u32
+priv const RAMP_CHANNEL_LEN: u64 = 256u64
+priv const RAMP_ENTRIES: u64 = 768u64
+
+priv const GAMMARAMP_DEFAULT: u32 = 1u32
+priv const GAMMARAMP_RGB256X3X16: u32 = 2u32
+priv const GAMMARAMP_DXGI_1: u32 = 3u32
+priv const GAMMARAMP_MATRIX_3X4: u32 = 4u32
+priv const GAMMARAMP_MATRIX_V2: u32 = 5u32
+priv const TRANSFORM_LUT_LEN: u64 = 4096u64
+priv const TRANSFORM_LUT_OFF: u64 = 52u64
+priv const TRANSFORM_3X4_SIZE: u64 = 49204u64
+
+priv struct KmtRamp {
+    pub owner: u32
+    pub has_base: bool
+    pub base: Vec<u16>
+    pub curve: Vec<u16>
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtPrimaryLayout {
+    pub id: u32 = 0u32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtPrimary {
+    pub owner: u32 = 0u32
+    pub token: u32 = 0u32
+    pub global: u32 = 0u32
+    pub layout: KmtPrimaryLayout = KmtPrimaryLayout { id: 0u32, width: 0i32, height: 0i32 }
+}
+
+priv fn kmt_primary_matches(lay: KmtPrimaryLayout, m: MonitorInfo) -> bool {
+    m.id == lay.id && m.rect.width() == lay.width && m.rect.height() == lay.height
+}
+
+priv fn kmt_primary_current_size(
+    lay: KmtPrimaryLayout, width: u32, height: u32,
+) -> bool needs { Win32uBHost } {
+    if lay.width <= 0i32 || lay.height <= 0i32 { return false }
+    if lay.width.cast_unsigned() != width || lay.height.cast_unsigned() != height { return false }
+    let mons = Win32uBHost.monitors()
+    for i in 0u64..mons.len() {
+        if kmt_primary_matches(lay, mons[i]) { return true }
+    }
+    false
+}
+
+priv fn kmt_primary_layout_new(
+    source: u32, len: u64,
+) -> Result<KmtPrimaryLayout, i32> needs { Win32uBHost } {
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return .Err(ST_INVALID_SOURCE) }
+    let m = mons[source.to_u64()]
+    let w = m.rect.width()
+    let h = m.rect.height()
+    if w <= 0i32 || h <= 0i32 { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(px) = checked_mul64(w.cast_unsigned().to_u64(), h.cast_unsigned().to_u64()) else {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    let .Some(raw) = checked_mul64(px, 4u64) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(padded) = checked_add64(raw, 4095u64) else { return .Err(ST_INVALID_PARAMETER) }
+    let rounded = padded & ~4095u64
+    if rounded != len { return .Err(ST_INVALID_PARAMETER) }
+    .Ok(KmtPrimaryLayout { id: m.id, width: w, height: h })
+}
+
+/// Active KMT exclusive fullscreen gamma ramp for a guest display source
+/// (consumed by `gdi32!GetDeviceGammaRamp` / `display_more`).
+pub fn kmt_gamma_for_dc(
+    state: Win32uBState, source: u32,
+) -> Option<Vec<u16>> needs { Win32uBHost } {
+    if state.destroyed { return .None }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return .None }
+    let id = mons[source.to_u64()].id
+    let .Some(ramp) = state.kmt.ramps.get_view(id) else { return .None }
+    if kmt_check_device(state, ramp.owner).is_err() { return .None }
+    .Some(clone_u16_vec(ramp.curve.view_of()))
+}
+
+priv fn kmt_publish_u32_rows(
+    p: u64, packet_size: u64, list_offset: u64, rows: [u8], needed: u32, short_st: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let out_va = rd_u64(p + list_offset) ?? 0u64
+    let count = rd_u32(p + list_offset + 8u64) ?? 0u32
+    if out_va == 0u64 {
+        if count != 0u32 { return ST_INVALID_PARAMETER }
+    } else if count < needed {
+        let _ = wr_u32(p + list_offset + 8u64, needed)
+        return short_st
+    } else if needed != 0u32 {
+        let bytes = rows.len()
+        if !guest_valid(out_va, bytes, true) || overlaps(out_va, bytes, p, packet_size) {
+            return ST_INVALID_PARAMETER
+        }
+        if !wr_bytes(out_va, rows) { return ST_INVALID_PARAMETER }
+    }
+    let _ = wr_u32(p + list_offset + 8u64, needed)
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kmt/display.rs exports (9)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_ddi_get_display_mode_list(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, true) is .Err(e) { return e }
+    let adapter = rd_u32(p) ?? 0u32
+    let source = rd_u32(p + 4u64) ?? 0u32
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_TARGET }
+    let modes = Win32uBHost.monitor_effective_modes(mons[source.to_u64()].id, Win32uBHost.single_surface_mode())
+    if modes.len() > 0xFFFF_FFFFu64 { return ST_NO_MEMORY }
+    let buf = std.bytes.Bytes.with_capacity(modes.len() * 44u64)
+    for i in 0u64..modes.len() {
+        let m = modes[i]
+        buf.push_u32_le(m.width)
+        buf.push_u32_le(m.height)
+        buf.push_u32_le(D3DDDIFMT_RGB)
+        buf.push_u32_le(m.refresh_hz_rounded)
+        buf.push_u32_le(m.refresh_num)
+        buf.push_u32_le(m.refresh_den)
+        buf.push_u32_le(1u32)
+        buf.push_u32_le(1u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+    }
+    kmt_publish_u32_rows(p, 24u64, 8u64, buf.view_of(), modes.len().to_u32(), ST_BUFFER_TOO_SMALL)
+}
+
+priv fn fn_nt_gdi_ddi_get_multisample_method_list(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 40u64, true) is .Err(e) { return e }
+    let adapter = rd_u32(p) ?? 0u32
+    let source = rd_u32(p + 4u64) ?? 0u32
+    let width = rd_u32(p + 8u64) ?? 0u32
+    let height = rd_u32(p + 12u64) ?? 0u32
+    let fmt = rd_u32(p + 16u64) ?? 0u32
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    if source.to_u64() >= Win32uBHost.monitors().len() || width == 0u32 || height == 0u32 {
+        return ST_INVALID_PARAMETER
+    }
+    if fmt != D3DDDIFMT_RGB && fmt != D3DDDIFMT_ARGB { return ST_NOT_SUPPORTED }
+    let counts: [u32; 4] = [2u32, 4u32, 8u32, 16u32]
+    let buf = std.bytes.Bytes.with_capacity(48u64)
+    let n = 0u32
+    for i in 0u64..4u64 {
+        let s = counts[i]
+        let .Some(ok) = Win32uBHost.dxgi_supports_sample_count(s) else { return ST_DEVICE_REMOVED }
+        if ok {
+            buf.push_u32_le(s)
+            buf.push_u32_le(1u32)
+            buf.push_u32_le(0u32)
+            n += 1u32
+        }
+    }
+    kmt_publish_u32_rows(p, 40u64, 24u64, buf.view_of(), n, ST_INVALID_PARAMETER)
+}
+
+priv fn fn_nt_gdi_ddi_set_gamma_ramp(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let device = rd_u32(p) ?? 0u32
+    let source = rd_u32(p + 4u64) ?? 0u32
+    let kind = rd_u32(p + 8u64) ?? 0u32
+    let rgb_va = rd_u64(p + 16u64) ?? 0u64
+    let size = rd_u32(p + 24u64) ?? 0u32
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let id = mons[source.to_u64()].id
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    if !Win32uBHost.dxgi_kmt_exclusive_owner(id, device) { return ST_ACCESS_DENIED }
+    if kind == 1u32 && size == 0u32 && rgb_va == 0u64 {
+        let _ = state.kmt.ramps.remove(id)
+        return ST_SUCCESS
+    }
+    if kind == 2u32 && size == 1536u32 {
+        if kmt_packet(rgb_va, 1536u64, false) is .Err(e) { return e }
+        let .Some(raw) = rd_bytes(rgb_va, 1536u64) else { return ST_INVALID_PARAMETER }
+        let rv = raw.view_of()
+        let curve = Vec.with_capacity<u16>(RAMP_ENTRIES)
+        for i in 0u64..RAMP_ENTRIES {
+            curve.push(le_u16(rv, i * 2u64))
+        }
+        for ch in 0u64..3u64 {
+            let base = ch * RAMP_CHANNEL_LEN
+            for i in 1u64..RAMP_CHANNEL_LEN {
+                if curve[base + i - 1u64] > curve[base + i] {
+                    return ST_INVALID_PARAMETER
+                }
+            }
+        }
+        state.kmt.ramps.insert(id, KmtRamp { owner: device, has_base: false, base: [], curve: move curve })
+        return ST_SUCCESS
+    }
+    if kind >= 3u32 && kind <= 5u32 { return ST_NOT_SUPPORTED }
+    ST_INVALID_PARAMETER
+}
+
+priv fn fn_nt_gdi_ddi_set_display_mode(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, false) is .Err(e) { return e }
+    let device = rd_u32(p) ?? 0u32
+    let token = rd_u32(p + 4u64) ?? 0u32
+    let scan = rd_u32(p + 8u64) ?? 0u32
+    let rotation = rd_u32(p + 12u64) ?? 0u32
+    let flags_b = rd_u8(p + 20u64) ?? 0u8
+    if flags_b > 1u8 || scan > 1u32 || rotation > 1u32 { return ST_INVALID_PARAMETER }
+    let mons = Win32uBHost.monitors()
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    let (layout, global) = match kmt_primary_allocation(state, device, token) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let found = false
+    for i in 0u64..mons.len() {
+        if kmt_primary_matches(layout, mons[i]) { found = true; break }
+    }
+    if !found { return ST_ALLOCATION_INVALID }
+    if !Win32uBHost.dxgi_kmt_exclusive_owner(layout.id, device) { return ST_NOT_EXCLUSIVE_OWNER }
+    if state.kmt.primary_locks.contains(layout.id) { return ST_ALLOCATION_BUSY }
+    state.kmt.primaries.insert(layout.id, KmtPrimary { owner: device, token, global, layout })
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_get_shared_primary_handle(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 12u64, true) is .Err(e) { return e }
+    let adapter = rd_u32(p) ?? 0u32
+    let source = rd_u32(p + 4u64) ?? 0u32
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let m = mons[source.to_u64()]
+    if state.kmt.primaries.lookup(m.id) is .Some(pr) {
+        if !kmt_primary_matches(pr.layout, m) {
+            let _ = state.kmt.primaries.remove(m.id)
+        }
+    }
+    let handle = if state.kmt.primaries.lookup(m.id) is .Some(pr) { pr.global } else { 0u32 }
+    let _ = wr_u32(p + 8u64, handle)
+    ST_SUCCESS
+}
+
+priv fn kmt_present_fill(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 360u64, false) is .Err(e) { return e }
+    let hwnd = rd_u64(p + 8u64) ?? 0u64
+    let source = rd_u32(p + 20u64) ?? 0u32
+    let dest = rd_u32(p + 24u64) ?? 0u32
+    let color = rd_u32(p + 28u64) ?? 0u32
+    let n = (rd_u32(p + 64u64) ?? 0u32).to_u64()
+    let rects_va = rd_u64(p + 72u64) ?? 0u64
+    let flags = rd_u32(p + 88u64) ?? 0u32
+    let low = flags & 7u32
+    if (low != 1u32 && low != 2u32 && low != 4u32)
+        || ((flags & 3u32) != 0u32 && (n == 0u64 || rects_va == 0u64 || hwnd == 0u64))
+        || ((flags & 2u32) != 0u32 && (source != 0u32 || dest != 0u32 || (flags & 0x3BCu32) != 0u32))
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let bcast = rd_u32(p + 92u64) ?? 0u32
+    let limit_sem = rd_u64(p + 352u64) ?? 0u64
+    if (flags & 2u32) == 0u32 || (flags & ~0x42u32) != 0u32 || bcast != 0u32 || limit_sem != 0u64 {
+        return ST_NOT_SUPPORTED
+    }
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else { return ST_INVALID_PARAMETER }
+    if w.message_only || w.destroying || w.minimized { return ST_INVALID_PARAMETER }
+    if w.native { return ST_NOT_SUPPORTED }
+    let cw = w.client.width()
+    let ch = w.client.height()
+    if cw <= 0i32 || ch <= 0i32 || n > 65536u64 { return ST_INVALID_PARAMETER }
+    if kmt_packet(rects_va, n * 16u64, false) is .Err(e) { return e }
+    let bounds = Rect.new(0i32, 0i32, cw, ch)
+    let dst = if (flags & 0x40u32) != 0u32 {
+        Rect.new(
+            (rd_u32(p + 32u64) ?? 0u32).cast_signed(),
+            (rd_u32(p + 36u64) ?? 0u32).cast_signed(),
+            (rd_u32(p + 40u64) ?? 0u32).cast_signed(),
+            (rd_u32(p + 44u64) ?? 0u32).cast_signed(),
+        )
+    } else {
+        bounds
+    }
+    if dst.left >= dst.right || dst.top >= dst.bottom { return ST_INVALID_PARAMETER }
+    let visible = Vec.with_capacity<Rect>(n)
+    for i in 0u64..n {
+        let base = rects_va + (i * 16u64)
+        let r = Rect.new(
+            (rd_u32(base) ?? 0u32).cast_signed(),
+            (rd_u32(base + 4u64) ?? 0u32).cast_signed(),
+            (rd_u32(base + 8u64) ?? 0u32).cast_signed(),
+            (rd_u32(base + 12u64) ?? 0u32).cast_signed(),
+        )
+        if r.left >= r.right || r.top >= r.bottom { return ST_INVALID_PARAMETER }
+        if r.intersect(dst) is .Some(c1) {
+            if c1.intersect(bounds) is .Some(c2) {
+                visible.push(c2)
+            }
+        }
+    }
+    let rgb = (swap_bytes_u32(color) >> 8u32) & 0x00FF_FFFFu32
+    let dc = Win32uBHost.call_user(.GetDC, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if dc == 0u64 { return ST_INVALID_PARAMETER }
+    let brush = Win32uBHost.call_gdi(.CreateSolidBrush, rgb.to_u64(), 0u64, 0u64, 0u64, 0u64)
+    let ok = brush != 0u64
+    if ok && !visible.is_empty() {
+        let rva = scratch_alloc(mut state, 16u64, false)
+        if rva == 0u64 {
+            ok = false
+        } else {
+            for i in 0u64..visible.len() {
+                let r = visible[i]
+                let _ = wr_u32(rva, r.left.cast_unsigned())
+                let _ = wr_u32(rva + 4u64, r.top.cast_unsigned())
+                let _ = wr_u32(rva + 8u64, r.right.cast_unsigned())
+                let _ = wr_u32(rva + 12u64, r.bottom.cast_unsigned())
+                if Win32uBHost.call_user(.FillRect, dc, rva, brush, 0u64, 0u64, 0u64) == 0u64 {
+                    ok = false
+                    break
+                }
+            }
+            scratch_free(mut state, rva)
+        }
+    }
+    if brush != 0u64 {
+        let _ = Win32uBHost.call_gdi(.DeleteObject, brush, 0u64, 0u64, 0u64, 0u64)
+    }
+    let _ = Win32uBHost.call_user(.ReleaseDC, hwnd, dc, 0u64, 0u64, 0u64, 0u64)
+    if ok { ST_SUCCESS } else { ST_NO_MEMORY }
+}
+
+priv fn fn_nt_gdi_ddi_present(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 360u64, false) is .Err(e) { return e }
+    let h = rd_u32(p) ?? 0u32
+    if kmt_present_device(state, h) is .Err(e) { return e }
+    kmt_present_fill(mut state, p)
+}
+
+priv fn fn_nt_gdi_ddi_query_vidpn_exclusive_ownership(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, true) is .Err(e) { return e }
+    let proc_h = rd_u64(p) ?? 0u64
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    let hwnd = rd_u64(p + 8u64) ?? 0u64
+    let luid = Win32uBHost.dxgi_adapter_luid()
+    if luid == 0u64 { return ST_DEVICE_REMOVED }
+    let mons = Win32uBHost.monitors()
+    let source = 0u64
+    if hwnd == 0u64 {
+        for i in 0u64..mons.len() {
+            let ot = Win32uBHost.dxgi_vidpn_owner_type(mons[i].id)
+            if ot == 2u32 || ot == 4u32 { source = i; break }
+        }
+    } else {
+        if !Win32uBHost.window_exists(hwnd) { return ST_INVALID_PARAMETER }
+        let hm = Win32uBHost.call_user(.MonitorFromWindow, hwnd, 2u64, 0u64, 0u64, 0u64, 0u64)
+        let matched = false
+        for i in 0u64..mons.len() {
+            if Win32uBHost.monitor_hmonitor_for_id(mons[i].id) == hm {
+                source = i
+                matched = true
+                break
+            }
+        }
+        if !matched { return ST_INVALID_SOURCE }
+    }
+    if source >= mons.len() { return ST_INVALID_TARGET }
+    let mid = mons[source].id
+    let _ = wr_u32(p + 16u64, source.to_u32())
+    let _ = wr_u64(p + 20u64, luid)
+    let _ = wr_u32(p + 28u64, Win32uBHost.dxgi_vidpn_owner_type(mid))
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_shared_primary_lock_notification(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 28u64, false) is .Err(e) { return e }
+    let luid = rd_u64(p) ?? 0u64
+    let source = rd_u32(p + 8u64) ?? 0u32
+    let left = (rd_u32(p + 12u64) ?? 0u32).cast_signed()
+    let top = (rd_u32(p + 16u64) ?? 0u32).cast_signed()
+    let right = (rd_u32(p + 20u64) ?? 0u32).cast_signed()
+    let bottom = (rd_u32(p + 24u64) ?? 0u32).cast_signed()
+    if luid == 0u64 || luid != Win32uBHost.dxgi_adapter_luid() { return ST_INVALID_PARAMETER }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let m = mons[source.to_u64()]
+    let w = m.rect.width()
+    let h = m.rect.height()
+    let all_zero = left == 0i32 && top == 0i32 && right == 0i32 && bottom == 0i32
+    if !all_zero
+        && (left < 0i32 || top < 0i32 || left >= right || top >= bottom || right > w || bottom > h)
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let cur = state.kmt.primary_locks.lookup(m.id) ?? 0u32
+    let .Some(next) = checked_add_u32(cur, 1u32) else { return ST_ALLOCATION_BUSY }
+    state.kmt.primary_locks.insert(m.id, next)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_shared_primary_unlock_notification(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 12u64, false) is .Err(e) { return e }
+    let luid = rd_u64(p) ?? 0u64
+    let source = rd_u32(p + 8u64) ?? 0u32
+    if luid == 0u64 || luid != Win32uBHost.dxgi_adapter_luid() { return ST_INVALID_PARAMETER }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let mid = mons[source.to_u64()].id
+    let .Some(cur) = state.kmt.primary_locks.lookup(mid) else { return ST_INVALID_PARAMETER }
+    if cur <= 1u32 {
+        let _ = state.kmt.primary_locks.remove(mid)
+    } else {
+        state.kmt.primary_locks.insert(mid, cur - 1u32)
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kmt/display/gamma272.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn clamp_01_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn identity_ramp_vec() -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(RAMP_ENTRIES)
+    for i in 0u64..RAMP_ENTRIES {
+        out.push(((i & 0xFFu64).to_u16()) << 8u16)
+    }
+    move out
+}
+
+priv fn apply_gamma_scale_offset(base: [u16], scale: [f32; 3], offset: [f32; 3]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(RAMP_ENTRIES)
+    for ch in 0u64..3u64 {
+        let s = scale[ch].to_f64()
+        let o = offset[ch].to_f64()
+        let start = ch * RAMP_CHANNEL_LEN
+        for i in 0u64..RAMP_CHANNEL_LEN {
+            let norm = base[start + i].to_f64() / 65535.0
+            let adj = clamp_01_f64((norm * s) + o)
+            let v = std.f64.round(adj * 65535.0)
+            out.push(v.to_u16())
+        }
+    }
+    move out
+}
+
+priv fn fn_nt_gdi_ddi_adjust_fullscreen_gamma(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let h_adapter = rd_u32(p) ?? 0u32
+    let source = rd_u32(p + 4u64) ?? 0u32
+    let scale: [f32; 3] = [
+        std.f32.from_bits(rd_u32(p + 8u64) ?? 0u32),
+        std.f32.from_bits(rd_u32(p + 12u64) ?? 0u32),
+        std.f32.from_bits(rd_u32(p + 16u64) ?? 0u32),
+    ]
+    let offset: [f32; 3] = [
+        std.f32.from_bits(rd_u32(p + 20u64) ?? 0u32),
+        std.f32.from_bits(rd_u32(p + 24u64) ?? 0u32),
+        std.f32.from_bits(rd_u32(p + 28u64) ?? 0u32),
+    ]
+    let luid = match Win32uBHost.adapter_current_luid(h_adapter) { .Ok(v) => v, .Err(e) => { return e } }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let id = mons[source.to_u64()].id
+    for i in 0u64..3u64 {
+        let sv = scale[i]
+        let ov = offset[i]
+        if !std.f32.is_finite(sv) || sv < 0.0f32 || !std.f32.is_finite(ov) {
+            return ST_INVALID_PARAMETER
+        }
+    }
+    let owner_opt: Option<u32> = .None
+    let dkeys = state.kmt.devices.keys_view()
+    for i in 0u64..dkeys.len() {
+        let h = dkeys[i]
+        if state.kmt.devices.lookup(h) is .Some(dev) {
+            if !dev.stopped && dev.luid == luid && Win32uBHost.dxgi_kmt_exclusive_owner(id, h) {
+                owner_opt = .Some(h)
+                break
+            }
+        }
+    }
+    let .Some(owner) = owner_opt else { return ST_ACCESS_DENIED }
+    let base = if state.kmt.ramps.get_view(id) is .Some(r) {
+        if r.owner == owner {
+            if r.has_base { clone_u16_vec(r.base.view_of()) } else { clone_u16_vec(r.curve.view_of()) }
+        } else {
+            identity_ramp_vec()
+        }
+    } else {
+        identity_ramp_vec()
+    }
+    let curve = apply_gamma_scale_offset(base.view_of(), scale, offset)
+    state.kmt.ramps.insert(id, KmtRamp { owner, has_base: true, base: move base, curve: move curve })
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kmt/display/transform275.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_ddi_set_monitor_color_space_transform(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let luid = rd_u64(p) ?? 0u64
+    let target_id = rd_u32(p + 8u64) ?? 0u32
+    let kind = rd_u32(p + 12u64) ?? 0u32
+    let size = rd_u32(p + 16u64) ?? 0u32
+    let payload_va = rd_u64(p + 24u64) ?? 0u64
+    let current_luid = Win32uBHost.dxgi_adapter_luid()
+    if luid == 0u64 || current_luid == 0u64 || luid != current_luid {
+        return ST_INVALID_PARAMETER
+    }
+    if target_id.to_u64() >= Win32uBHost.monitors().len() { return ST_INVALID_TARGET }
+    let has_ramp = false
+    let ramp: Vec<u16> = []
+    if kind == GAMMARAMP_DEFAULT {
+        if size != 0u32 || payload_va != 0u64 { return ST_INVALID_PARAMETER }
+    } else if kind == GAMMARAMP_MATRIX_3X4 {
+        if size.to_u64() != TRANSFORM_3X4_SIZE || payload_va == 0u64 {
+            return ST_INVALID_PARAMETER
+        }
+        if kmt_packet(payload_va, TRANSFORM_3X4_SIZE, false) is .Err(e) { return e }
+        let .Some(raw) = rd_bytes(payload_va, TRANSFORM_3X4_SIZE) else { return ST_INVALID_PARAMETER }
+        let rv = raw.view_of()
+        let matrix = Vec.with_capacity<f32>(12u64)
+        for i in 0u64..12u64 {
+            let v = le_f32(rv, i * 4u64)
+            if !std.f32.is_finite(v) { return ST_INVALID_PARAMETER }
+            matrix.push(v)
+        }
+        let scalar = le_f32(rv, 48u64)
+        if !std.f32.is_finite(scalar) { return ST_INVALID_PARAMETER }
+        let lut_r = Vec.with_capacity<f32>(TRANSFORM_LUT_LEN)
+        let lut_g = Vec.with_capacity<f32>(TRANSFORM_LUT_LEN)
+        let lut_b = Vec.with_capacity<f32>(TRANSFORM_LUT_LEN)
+        for i in 0u64..TRANSFORM_LUT_LEN {
+            let off = TRANSFORM_LUT_OFF + (i * 12u64)
+            let r = le_f32(rv, off)
+            let g = le_f32(rv, off + 4u64)
+            let b = le_f32(rv, off + 8u64)
+            if !std.f32.is_finite(r) || !std.f32.is_finite(g) || !std.f32.is_finite(b) {
+                return ST_INVALID_PARAMETER
+            }
+            lut_r.push(r)
+            lut_g.push(g)
+            lut_b.push(b)
+        }
+        let s = scalar.to_f64()
+        for row in 0u64..3u64 {
+            for col in 0u64..3u64 {
+                if row != col && (s * matrix[(row * 4u64) + col].to_f64()) != 0.0 {
+                    return ST_NOT_SUPPORTED
+                }
+            }
+        }
+        let out = Vec.with_capacity<u16>(RAMP_ENTRIES)
+        let max_idx = (TRANSFORM_LUT_LEN - 1u64).to_f64()
+        for ch in 0u64..3u64 {
+            let diag = s * matrix[(ch * 4u64) + ch].to_f64()
+            let bias = s * matrix[(ch * 4u64) + 3u64].to_f64()
+            for i in 0u64..RAMP_CHANNEL_LEN {
+                let x = i.to_f64() / 255.0
+                let u = clamp_01_f64((diag * x) + bias)
+                let pos = u * max_idx
+                let lo = min_u64(pos.to_u64(), TRANSFORM_LUT_LEN - 1u64)
+                let hi = min_u64(lo + 1u64, TRANSFORM_LUT_LEN - 1u64)
+                let frac = pos - lo.to_f64()
+                let vlo = if ch == 0u64 { lut_r[lo] } else if ch == 1u64 { lut_g[lo] } else { lut_b[lo] }
+                let vhi = if ch == 0u64 { lut_r[hi] } else if ch == 1u64 { lut_g[hi] } else { lut_b[hi] }
+                let y = (vlo.to_f64() * (1.0 - frac)) + (vhi.to_f64() * frac)
+                let c = clamp_01_f64(y)
+                out.push(((c * 65535.0) + 0.5).to_u16())
+            }
+        }
+        has_ramp = true
+        ramp = move out
+    } else if kind == GAMMARAMP_RGB256X3X16 || kind == GAMMARAMP_DXGI_1 || kind == GAMMARAMP_MATRIX_V2 {
+        return ST_NOT_SUPPORTED
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    let err = Win32uBHost.gdi_set_display_calibration_gamma(target_id, has_ramp, ramp.view_of())
+    if err == ERR_SUCCESS { return ST_SUCCESS }
+    if err == ERR_ACCESS_DENIED { return ST_ACCESS_DENIED }
+    if err == ERR_NOT_ENOUGH_MEMORY { return ST_NO_MEMORY }
+    ST_INVALID_TARGET
+}

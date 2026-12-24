@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/{children485,vblank675}.rs
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright 2021-2025 Jacek Caban for CodeWeavers, Remi Bernon for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDDM display enumeration and display-child polling (`kmt/children485.rs`,
+/// 2 exports), plus DWM vertical-blank events and sync-refresh wait targets
+/// (`kmt/vblank675.rs`, 2 exports).
+namespace win32_win32u_b
+
+priv const DDISPLAY_ENUM_SIZE: u64 = 0x20u64
+priv const DDISPLAY_ADAPTER_INFO_SIZE: u64 = 0x238u64
+priv const DDISPLAY_TARGET_INFO_SIZE: u64 = 0x440u64
+priv const POLL_DISPLAY_CHILDREN_SIZE: u64 = 0x08u64
+priv const DDISPLAY_MAX_PATH: u64 = 260u64
+priv const MAX_TRACKED_TARGETS: u64 = 64u64
+priv const MAX_TRACKED_ADAPTERS: u64 = 16u64
+priv const KMT_DRIVERVERSION_WDDM_3_2: u32 = 3200u32
+priv const DDISPLAY_ADAPTER_FLAGS_DEFAULT: u32 = 0x0Fu32
+priv const DDISPLAY_TARGET_CONNECTED: u32 = 1u32 << 0u32
+priv const DDISPLAY_TARGET_VIRTUAL_MODE_MASK: u32 = (1u32 << 1u32) | (1u32 << 2u32)
+priv const POLL_NON_DESTRUCTIVE_ONLY: u32 = 1u32 << 0u32
+priv const POLL_ALL_ADAPTERS: u32 = 1u32 << 3u32
+priv const POLL_INTERRUPTIBLE: u32 = 1u32 << 4u32
+priv const POLL_THROTTLE_NS: u64 = 1_000_000_000u64
+
+priv const GET_VBLANK_EVENT_SIZE: u64 = 24u64
+priv const SET_WAIT_TARGET_SIZE: u64 = 16u64
+priv const VBLANK_EVENT_ACCESS: u32 = EVENT_SYNCHRONIZE | EVENT_MODIFY_STATE
+
+@derive(Copy, Default, Eq)
+priv struct KmtPollWatermark {
+    pub last_level: i32 = 0i32
+    pub last_poll_ns: u64 = 0u64
+}
+
+priv struct KmtChildrenState {
+    pub next_connection_id: u32
+    pub last_monitors: Vec<MonitorInfo>
+    pub connection_ids: Map<u32, u32>
+    pub poll_watermarks: Map<u64, KmtPollWatermark>
+}
+
+priv fn kmt_children_new() -> KmtChildrenState {
+    KmtChildrenState {
+        next_connection_id: 1u32,
+        last_monitors: [],
+        connection_ids: Map.new(),
+        poll_watermarks: Map.new(),
+    }
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtSourceVBlank {
+    pub event_id: u64 = 0u64
+    pub target: u32 = 0u32
+    pub last_count: u32 = 0u32
+    pub refresh_hz: u32 = 60u32
+    pub armed: bool = false
+    pub armed_at_seq: u64 = 0u64
+}
+
+priv struct KmtVBlankState {
+    pub generation: u64
+    pub arm_seq: u64
+    pub worker_running: bool
+    pub sources: Map<u32, KmtSourceVBlank>
+}
+
+priv fn kmt_vblank_new() -> KmtVBlankState {
+    KmtVBlankState {
+        generation: 0u64,
+        arm_seq: 0u64,
+        worker_running: false,
+        sources: Map.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kmt/children485.rs helpers & exports (2)
+// ---------------------------------------------------------------------------
+
+priv fn children_alloc_conn_id(mut state: Win32uBState) -> u32 {
+    let id = max_u32(state.kmt.children.next_connection_id, 1u32)
+    state.kmt.children.next_connection_id = max_u32(wrap_add_u32(id, 1u32), 1u32)
+    id
+}
+
+priv fn children_reconcile(
+    mut state: Win32uBState, live: [MonitorInfo], bump_on_change: bool,
+) -> Vec<u32> {
+    let n = min_u64(live.len(), MAX_TRACKED_TARGETS)
+    let bounded = Vec.with_capacity<MonitorInfo>(n)
+    for i in 0u64..n { bounded.push(live[i]) }
+    let changed = !state.kmt.children.last_monitors.is_empty()
+        && monitor_topology_changed(state.kmt.children.last_monitors.view_of(), bounded.view_of())
+    let ckeys = clone_u32_vec(state.kmt.children.connection_ids.keys_view())
+    for i in 0u64..ckeys.len() {
+        let mid = ckeys[i]
+        let present = false
+        for j in 0u64..n {
+            if bounded[j].id == mid { present = true; break }
+        }
+        if !present { let _ = state.kmt.children.connection_ids.remove(mid) }
+    }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let mid = bounded[i].id
+        let cid = if state.kmt.children.connection_ids.lookup(mid) is .Some(existing) {
+            if bump_on_change && changed {
+                let bumped = children_alloc_conn_id(mut state)
+                state.kmt.children.connection_ids.insert(mid, bumped)
+                bumped
+            } else {
+                existing
+            }
+        } else {
+            let fresh = children_alloc_conn_id(mut state)
+            state.kmt.children.connection_ids.insert(mid, fresh)
+            fresh
+        }
+        out.push(cid)
+    }
+    state.kmt.children.last_monitors = move bounded
+    move out
+}
+
+priv fn children_poll_adapter(
+    mut state: Win32uBState, luid: u64, poll_level: i32, now_ns: u64, live: [MonitorInfo],
+) -> i32 {
+    if state.kmt.children.poll_watermarks.lookup(luid) is .Some(mark) {
+        if mark.last_level >= poll_level && sat_sub_u64(now_ns, mark.last_poll_ns) < POLL_THROTTLE_NS {
+            return ST_POLLING_TOO_FREQUENTLY
+        }
+    }
+    let _ = children_reconcile(mut state, live, true)
+    if state.kmt.children.poll_watermarks.len() >= MAX_TRACKED_ADAPTERS
+        && !state.kmt.children.poll_watermarks.contains(luid)
+    {
+        let wkeys = clone_u64_vec(state.kmt.children.poll_watermarks.keys_view())
+        for i in 0u64..wkeys.len() {
+            if wkeys[i] != luid { let _ = state.kmt.children.poll_watermarks.remove(wkeys[i]) }
+        }
+    }
+    state.kmt.children.poll_watermarks.insert(luid, KmtPollWatermark {
+        last_level: poll_level, last_poll_ns: now_ns,
+    })
+    ST_SUCCESS
+}
+
+priv fn probe_user_array_write(
+    ptr: u64, count: u32, elem_size: u64,
+) -> Result<(), i32> needs { Win32uBHost } {
+    if count == 0u32 { return .Ok(()) }
+    if ptr == 0u64 || (ptr & 3u64) != 0u64 { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(bytes) = checked_mul64(count.to_u64(), elem_size) else {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    if !guest_valid(ptr, bytes, true) { return .Err(ST_INVALID_PARAMETER) }
+    .Ok(())
+}
+
+priv fn build_ddisplay_adapter_rec(luid: u64, num_sources: u32) -> Vec<u8> needs { Win32uBHost } {
+    let rec = Vec.zeroed_u8(DDISPLAY_ADAPTER_INFO_SIZE)
+    let info = Win32uBHost.primary_display_adapter()
+    let sub_vendor = (info.subsys_id >> 16u32) & 0xFFFFu32
+    let sub_sys = info.subsys_id & 0xFFFFu32
+    put_le_u64(mut rec.view_of_mut(), 0x000u64, luid)
+    put_le_u64(mut rec.view_of_mut(), 0x008u64, 0u64)
+    write_wide_field(mut rec.view_of_mut(), 0x010u64, DDISPLAY_MAX_PATH, info.interface_path)
+    put_le_u32(mut rec.view_of_mut(), 0x218u64, KMT_DRIVERVERSION_WDDM_3_2)
+    put_le_u32(mut rec.view_of_mut(), 0x21Cu64, num_sources)
+    put_le_u32(mut rec.view_of_mut(), 0x220u64, info.vendor_id)
+    put_le_u32(mut rec.view_of_mut(), 0x224u64, info.device_id)
+    put_le_u32(mut rec.view_of_mut(), 0x228u64, sub_vendor)
+    put_le_u32(mut rec.view_of_mut(), 0x22Cu64, sub_sys)
+    put_le_u32(mut rec.view_of_mut(), 0x230u64, REVISION_APPLE)
+    put_le_u32(mut rec.view_of_mut(), 0x234u64, DDISPLAY_ADAPTER_FLAGS_DEFAULT)
+    move rec
+}
+
+priv fn build_ddisplay_target_rec(
+    luid: u64, target_id: u32, conn_id: u32,
+) -> Vec<u8> needs { Win32uBHost } {
+    let rec = Vec.zeroed_u8(DDISPLAY_TARGET_INFO_SIZE)
+    let ccd_id: str = "APP0001_UID"
+    push_u32_decimal(mut ccd_id, target_id + 1u32)
+    let dev_path = Win32uBHost.monitor_interface_name(target_id.to_u64())
+    let vm_disabled = Win32uBHost.monitor_virtual_resolution_disabled(target_id.to_u64())
+    let flags = DDISPLAY_TARGET_CONNECTED | (if !vm_disabled { DDISPLAY_TARGET_VIRTUAL_MODE_MASK } else { 0u32 })
+    put_le_u64(mut rec.view_of_mut(), 0x000u64, luid)
+    put_le_u32(mut rec.view_of_mut(), 0x008u64, target_id)
+    write_wide_field(mut rec.view_of_mut(), 0x00Cu64, DDISPLAY_MAX_PATH, ccd_id)
+    write_wide_field(mut rec.view_of_mut(), 0x214u64, DDISPLAY_MAX_PATH, dev_path)
+    put_le_u32(mut rec.view_of_mut(), 0x41Cu64, 0u32)
+    put_le_u32(mut rec.view_of_mut(), 0x420u64, 1u32)
+    put_le_u32(mut rec.view_of_mut(), 0x424u64, 0xFFFF_FFFFu32)
+    put_le_u32(mut rec.view_of_mut(), 0x428u64, 0xFFFF_FFFFu32)
+    put_le_u32(mut rec.view_of_mut(), 0x42Cu64, conn_id)
+    put_le_u32(mut rec.view_of_mut(), 0x430u64, 1u32)
+    put_le_u32(mut rec.view_of_mut(), 0x434u64, 1u32)
+    put_le_u32(mut rec.view_of_mut(), 0x438u64, 1u32)
+    put_le_u32(mut rec.view_of_mut(), 0x43Cu64, flags)
+    move rec
+}
+
+priv fn fn_nt_gdi_ddi_ddisplay_enum(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, DDISPLAY_ENUM_SIZE, true) is .Err(e) { return e }
+    let .Some(hdr) = kguest_read(p, DDISPLAY_ENUM_SIZE) else { return ST_INVALID_PARAMETER }
+    let hv = hdr.view_of()
+    let num_adapters_in = le_u32(hv, 0x04u64)
+    let p_adapters = le_u64(hv, 0x08u64)
+    let num_targets_in = le_u32(hv, 0x14u64)
+    let p_targets = le_u64(hv, 0x18u64)
+    if probe_user_array_write(p_adapters, num_adapters_in, DDISPLAY_ADAPTER_INFO_SIZE) is .Err(e) {
+        return e
+    }
+    if probe_user_array_write(p_targets, num_targets_in, DDISPLAY_TARGET_INFO_SIZE) is .Err(e) {
+        return e
+    }
+    let luid = Win32uBHost.dxgi_adapter_luid()
+    let live = Win32uBHost.guest_monitors(false)
+    let n = min_u64(live.len(), MAX_TRACKED_TARGETS)
+    let num_adapters_out = 0u32
+    let num_targets_out = 0u32
+    let conn_ids: Vec<u32> = []
+    if luid != 0u64 && n != 0u64 {
+        conn_ids = children_reconcile(mut state, live.view_of(), false)
+        num_adapters_out = 1u32
+        num_targets_out = n.to_u32()
+    }
+    put_le_u32(mut hdr.view_of_mut(), 0x00u64, num_adapters_out)
+    put_le_u32(mut hdr.view_of_mut(), 0x10u64, num_targets_out)
+    if !guest_io_ok(p, DDISPLAY_ENUM_SIZE, true) || !wr_bytes(p, hdr.view_of()) {
+        return ST_INVALID_PARAMETER
+    }
+    if num_adapters_in < num_adapters_out || num_targets_in < num_targets_out {
+        return ST_BUFFER_TOO_SMALL
+    }
+    if num_adapters_out != 0u32 && p_adapters != 0u64 {
+        let rec = build_ddisplay_adapter_rec(luid, num_targets_out)
+        if !guest_io_ok(p_adapters, rec.len(), true) || !wr_bytes(p_adapters, rec.view_of()) {
+            return ST_INVALID_PARAMETER
+        }
+    }
+    if num_targets_out != 0u32 && p_targets != 0u64 {
+        for i in 0u64..conn_ids.len() {
+            let rec = build_ddisplay_target_rec(luid, i.to_u32(), conn_ids[i])
+            let dst = p_targets + (i * DDISPLAY_TARGET_INFO_SIZE)
+            if !guest_io_ok(dst, rec.len(), true) || !wr_bytes(dst, rec.view_of()) {
+                return ST_INVALID_PARAMETER
+            }
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_poll_display_children(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, POLL_DISPLAY_CHILDREN_SIZE, false) is .Err(e) { return e }
+    let .Some(raw) = kguest_read(p, POLL_DISPLAY_CHILDREN_SIZE) else { return ST_INVALID_PARAMETER }
+    let rv = raw.view_of()
+    let h_adapter = le_u32(rv, 0x00u64)
+    let raw_flags = le_u32(rv, 0x04u64)
+    let flags = if raw_flags >= 0x20u32 { raw_flags & POLL_NON_DESTRUCTIVE_ONLY } else { raw_flags }
+    let non_dest = (flags & POLL_NON_DESTRUCTIVE_ONLY) != 0u32
+    let interruptible = (flags & POLL_INTERRUPTIBLE) != 0u32
+    let dpi_flags = (if non_dest { 1u32 } else { 4u32 }) | (if interruptible { 2u32 } else { 0u32 })
+    let masked = (dpi_flags & ~1u32).cast_signed()
+    let poll_level = if non_dest { masked - 1i32 } else { masked }
+    let now_ns = Win32uBHost.monotonic_ns()
+    if (flags & POLL_ALL_ADAPTERS) != 0u32 {
+        if h_adapter != 0u32 { return ST_INVALID_PARAMETER }
+        let luid = Win32uBHost.dxgi_adapter_luid()
+        let live = Win32uBHost.guest_monitors(false)
+        if luid == 0u64 || live.is_empty() { return ST_SUCCESS }
+        let st = children_poll_adapter(mut state, luid, poll_level, now_ns, live.view_of())
+        return if st < 0i32 { st } else { ST_SUCCESS }
+    }
+    let luid = match Win32uBHost.adapter_current_luid(h_adapter) { .Ok(v) => v, .Err(e) => { return e } }
+    let live = Win32uBHost.guest_monitors(false)
+    if live.is_empty() { return ST_SUCCESS }
+    children_poll_adapter(mut state, luid, poll_level, now_ns, live.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// kmt/vblank675.rs helpers, hooks & exports (2)
+// ---------------------------------------------------------------------------
+
+priv fn vblank_ensure_source(
+    mut state: Win32uBState, monitor_id: u32, refresh_hz: u32,
+) -> Result<KmtSourceVBlank, i32> needs { Win32uBHost } {
+    if state.kmt.vblank.sources.lookup(monitor_id) is .Some(src) {
+        return .Ok(src)
+    }
+    let .Some(eid) = Win32uBHost.event_create(true, false) else { return .Err(ST_NO_MEMORY) }
+    let src = KmtSourceVBlank {
+        event_id: eid, target: 0u32, last_count: 0u32, refresh_hz, armed: false, armed_at_seq: 0u64,
+    }
+    state.kmt.vblank.sources.insert(monitor_id, src)
+    .Ok(src)
+}
+
+priv fn vblank_resolve_target(
+    state: Win32uBState, h_adapter: u32, h_device: u32, source: u32,
+) -> Result<(u64, u32, u32), i32> needs { Win32uBHost } {
+    let luid = match Win32uBHost.adapter_current_luid(h_adapter) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let gen = state.kmt.vblank.generation
+    let live = Win32uBHost.monitors()
+    if source.to_u64() >= live.len() { return .Err(ST_INVALID_PARAMETER) }
+    let m = live[source.to_u64()]
+    if h_device != 0u32 {
+        let dev = match kmt_check_device(state, h_device) { .Ok(d) => d, .Err(e) => { return .Err(e) } }
+        if dev.luid != luid { return .Err(ST_INVALID_PARAMETER) }
+    }
+    .Ok((gen, m.id, max_u32(m.refresh_hz, 1u32)))
+}
+
+/// Revoke the active compositor peer generation and disarm all VBlank waits.
+pub fn vblank_disconnect(mut state: Win32uBState) {
+    if state.destroyed { return }
+    state.kmt.vblank.generation = wrap_add_u64(state.kmt.vblank.generation, 1u64)
+    let keys = clone_u32_vec(state.kmt.vblank.sources.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(src) = state.kmt.vblank.sources.lookup(k) else { continue }
+        src.armed = false
+        state.kmt.vblank.sources.insert(k, src)
+    }
+}
+
+/// Drop per-source VBlank objects on display topology reset.
+pub fn vblank_topology_changed(mut state: Win32uBState) needs { Win32uBHost } {
+    if state.destroyed { return }
+    state.kmt.vblank.generation = wrap_add_u64(state.kmt.vblank.generation, 1u64)
+    let keys = clone_u32_vec(state.kmt.vblank.sources.keys_view())
+    for i in 0u64..keys.len() {
+        if state.kmt.vblank.sources.remove(keys[i]) is .Some(src) {
+            if src.event_id != 0u64 { Win32uBHost.event_release(src.event_id) }
+        }
+    }
+}
+
+/// Return the highest-refresh armed VBlank target `(monitor_id, hz, gen, arm_seq)`
+/// for the host's `kmt-vblank` worker loop, or `.None` when nothing is armed.
+pub fn vblank_next_armed(mut state: Win32uBState) -> Option<(u32, u32, u64, u64)> {
+    if state.destroyed { return .None }
+    let found = false
+    let best_id = 0u32
+    let best_hz = 0u32
+    let keys = state.kmt.vblank.sources.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.kmt.vblank.sources.lookup(k) is .Some(src) {
+            if src.armed && (!found || src.refresh_hz > best_hz) {
+                found = true
+                best_id = k
+                best_hz = src.refresh_hz
+            }
+        }
+    }
+    if !found {
+        state.kmt.vblank.worker_running = false
+        return .None
+    }
+    .Some((best_id, best_hz, state.kmt.vblank.generation, state.kmt.vblank.arm_seq))
+}
+
+/// Advance armed VBlank targets after a host `dxgi_wait_vblank` wakeup.
+pub fn vblank_on_tick(
+    mut state: Win32uBState, generation: u64, tick_seq: u64,
+) needs { Win32uBHost } {
+    if state.destroyed || state.kmt.vblank.generation != generation { return }
+    let keys = clone_u32_vec(state.kmt.vblank.sources.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(src) = state.kmt.vblank.sources.lookup(k) else { continue }
+        if !src.armed || src.armed_at_seq > tick_seq { continue }
+        let count = refresh_count_from_100ns(Win32uBHost.interrupt_time_100ns(), src.refresh_hz)
+        if count == src.last_count { continue }
+        src.last_count = count
+        if src.target <= src.last_count {
+            src.armed = false
+            if src.event_id != 0u64 { Win32uBHost.event_set(src.event_id) }
+        }
+        state.kmt.vblank.sources.insert(k, src)
+    }
+}
+
+priv fn fn_nt_gdi_ddi_get_dwm_vblank_event(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(raw) = kguest_read(p, GET_VBLANK_EVENT_SIZE) else { return ST_INVALID_PARAMETER }
+    let rv = raw.view_of()
+    let h_adapter = le_u32(rv, 0u64)
+    let h_device = le_u32(rv, 4u64)
+    let source = le_u32(rv, 8u64)
+    let ph_event = le_u64(rv, 16u64)
+    let .Some(peer_gen) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+    let (gen, monitor_id, refresh_hz) = match vblank_resolve_target(state, h_adapter, h_device, source) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    if !guest_io_ok(ph_event, 8u64, true) { return ST_INVALID_PARAMETER }
+    let .Some(cur_peer) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+    if cur_peer != peer_gen { return ST_ACCESS_DENIED }
+    if gen != state.kmt.vblank.generation { return ST_INVALID_PARAMETER }
+    let src = match vblank_ensure_source(mut state, monitor_id, refresh_hz) {
+        .Ok(s) => s
+        .Err(e) => { return e }
+    }
+    let handle = Win32uBHost.event_insert_handle(src.event_id, VBLANK_EVENT_ACCESS)
+    if handle == 0u64 { return ST_NO_MEMORY }
+    let .Some(cur_peer2) = Win32uBHost.dconn_session_gen() else {
+        let _ = Win32uBHost.nt_close_handle(handle)
+        return ST_ACCESS_DENIED
+    }
+    if cur_peer2 != peer_gen {
+        let _ = Win32uBHost.nt_close_handle(handle)
+        return ST_ACCESS_DENIED
+    }
+    let live = if state.kmt.vblank.sources.lookup(monitor_id) is .Some(s) {
+        s.event_id == src.event_id
+    } else { false }
+    if !live || !guest_io_ok(ph_event, 8u64, true) || !wr_u64(ph_event, handle) {
+        let _ = Win32uBHost.nt_close_handle(handle)
+        return ST_INVALID_PARAMETER
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_set_sync_refresh_count_wait_target(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(raw) = kguest_read(p, SET_WAIT_TARGET_SIZE) else { return ST_INVALID_PARAMETER }
+    let rv = raw.view_of()
+    let h_adapter = le_u32(rv, 0u64)
+    let h_device = le_u32(rv, 4u64)
+    let source = le_u32(rv, 8u64)
+    let target = le_u32(rv, 12u64)
+    let .Some(peer_gen) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+    let (gen, monitor_id, refresh_hz) = match vblank_resolve_target(state, h_adapter, h_device, source) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let .Some(cur_peer) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+    if cur_peer != peer_gen { return ST_ACCESS_DENIED }
+    if gen != state.kmt.vblank.generation { return ST_INVALID_PARAMETER }
+    let now_count = refresh_count_from_100ns(Win32uBHost.interrupt_time_100ns(), refresh_hz)
+    let arm = target == 0u32 || target > now_count
+    let src = match vblank_ensure_source(mut state, monitor_id, refresh_hz) {
+        .Ok(s) => s
+        .Err(e) => { return e }
+    }
+    if arm && !state.kmt.vblank.worker_running {
+        if !Win32uBHost.vblank_ensure_worker() { return ST_NO_MEMORY }
+        state.kmt.vblank.worker_running = true
+    }
+    src.refresh_hz = refresh_hz
+    src.last_count = now_count
+    if src.event_id != 0u64 { Win32uBHost.event_reset(src.event_id) }
+    src.target = target
+    src.armed = arm
+    if !arm {
+        if src.event_id != 0u64 { Win32uBHost.event_set(src.event_id) }
+    } else {
+        let next_seq = wrap_add_u64(state.kmt.vblank.arm_seq, 1u64)
+        src.armed_at_seq = next_seq
+        state.kmt.vblank.arm_seq = next_seq
+    }
+    state.kmt.vblank.sources.insert(monitor_id, src)
+    ST_SUCCESS
+}

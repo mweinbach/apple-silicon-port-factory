@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/sink68.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local `CompositionInputSink` syscalls (`sink68.rs`, 11 exports) and
+/// NT object duplication/identity/basic-info helpers.
+namespace win32_win32u_b
+
+priv const SINK_V1_SIZE: u64 = 0xE8u64
+priv const SINK_V2_SIZE: u64 = 0x120u64
+priv const SINK_V3_SIZE: u64 = 0x128u64
+priv const SINK_QUEUE_SIZE: u64 = 0x38u64
+priv const SINK_QUEUE_PAYLOAD_LEN: u64 = 0x28u64
+priv const SINK_QUEUE_SLOTS: u64 = 5u64
+priv const SINK_QUERY_V1_SIZE: u64 = 0x14u64
+priv const SINK_QUERY_V2_SIZE: u64 = 0x18u64
+priv const COMP_TRANSFORM_SIZE: u64 = 0x40u64
+priv const SINK_FLAG_IMPLICIT: u32 = 0x1u32
+
+priv const CIQ_NONE: u32 = 0u32
+priv const CIQ_MESSAGE: u32 = 1u32
+priv const CIQ_WINDOW: u32 = 2u32
+priv const CIQ_COREMESSAGING: u32 = 3u32
+
+priv const COMP_OBJ_READ: u32 = 0x0001u32
+priv const COMP_OBJ_WRITE: u32 = 0x0002u32
+priv const COMP_OBJ_ALL: u32 = 0x0003u32
+pub const SINK_GENERIC_MAPPING: [u32; 4] = [0x20001u32, 0x20002u32, 0x20000u32, 0xF0003u32]
+
+@derive(Copy, Default)
+priv struct Mat4x4 {
+    pub m0: f32 = 1.0f32
+    pub m1: f32 = 0.0f32
+    pub m2: f32 = 0.0f32
+    pub m3: f32 = 0.0f32
+    pub m4: f32 = 0.0f32
+    pub m5: f32 = 1.0f32
+    pub m6: f32 = 0.0f32
+    pub m7: f32 = 0.0f32
+    pub m8: f32 = 0.0f32
+    pub m9: f32 = 0.0f32
+    pub m10: f32 = 1.0f32
+    pub m11: f32 = 0.0f32
+    pub m12: f32 = 0.0f32
+    pub m13: f32 = 0.0f32
+    pub m14: f32 = 0.0f32
+    pub m15: f32 = 1.0f32
+}
+
+priv fn mat4_identity() -> Mat4x4 {
+    Mat4x4 {
+        m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: 1.0f32, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: 1.0f32, m11: 0.0f32,
+        m12: 0.0f32, m13: 0.0f32, m14: 0.0f32, m15: 1.0f32,
+    }
+}
+
+priv fn mat4_encode(m: Mat4x4) -> Vec<u8> {
+    let out = Vec.zeroed_u8(COMP_TRANSFORM_SIZE)
+    put_le_f32(mut out.view_of_mut(), 0u64, m.m0)
+    put_le_f32(mut out.view_of_mut(), 4u64, m.m1)
+    put_le_f32(mut out.view_of_mut(), 8u64, m.m2)
+    put_le_f32(mut out.view_of_mut(), 12u64, m.m3)
+    put_le_f32(mut out.view_of_mut(), 16u64, m.m4)
+    put_le_f32(mut out.view_of_mut(), 20u64, m.m5)
+    put_le_f32(mut out.view_of_mut(), 24u64, m.m6)
+    put_le_f32(mut out.view_of_mut(), 28u64, m.m7)
+    put_le_f32(mut out.view_of_mut(), 32u64, m.m8)
+    put_le_f32(mut out.view_of_mut(), 36u64, m.m9)
+    put_le_f32(mut out.view_of_mut(), 40u64, m.m10)
+    put_le_f32(mut out.view_of_mut(), 44u64, m.m11)
+    put_le_f32(mut out.view_of_mut(), 48u64, m.m12)
+    put_le_f32(mut out.view_of_mut(), 52u64, m.m13)
+    put_le_f32(mut out.view_of_mut(), 56u64, m.m14)
+    put_le_f32(mut out.view_of_mut(), 60u64, m.m15)
+    move out
+}
+
+priv fn mat4_decode(b: [u8], off: u64) -> Mat4x4 {
+    Mat4x4 {
+        m0: le_f32(b, off + 0u64), m1: le_f32(b, off + 4u64),
+        m2: le_f32(b, off + 8u64), m3: le_f32(b, off + 12u64),
+        m4: le_f32(b, off + 16u64), m5: le_f32(b, off + 20u64),
+        m6: le_f32(b, off + 24u64), m7: le_f32(b, off + 28u64),
+        m8: le_f32(b, off + 32u64), m9: le_f32(b, off + 36u64),
+        m10: le_f32(b, off + 40u64), m11: le_f32(b, off + 44u64),
+        m12: le_f32(b, off + 48u64), m13: le_f32(b, off + 52u64),
+        m14: le_f32(b, off + 56u64), m15: le_f32(b, off + 60u64),
+    }
+}
+
+priv struct SinkQueue {
+    pub kind: u32
+    pub hwnd: u64
+    pub win_gen: u64
+    pub payload: Vec<u8>
+}
+
+priv fn sink_queue_none() -> SinkQueue {
+    SinkQueue { kind: CIQ_NONE, hwnd: 0u64, win_gen: 0u64, payload: [] }
+}
+
+priv fn sink_queue_clone(q: SinkQueue) -> SinkQueue {
+    SinkQueue { kind: q.kind, hwnd: q.hwnd, win_gen: q.win_gen, payload: clone_u8_vec(q.payload.view_of()) }
+}
+
+priv fn sink_queue_encode(q: SinkQueue) -> Vec<u8> {
+    let out = Vec.zeroed_u8(SINK_QUEUE_SIZE)
+    if q.kind == CIQ_MESSAGE {
+        put_le_u32(mut out.view_of_mut(), 0u64, CIQ_MESSAGE)
+    } else if q.kind == CIQ_WINDOW || q.kind == CIQ_COREMESSAGING {
+        put_le_u32(mut out.view_of_mut(), 0u64, q.kind)
+        put_le_u64(mut out.view_of_mut(), 8u64, q.hwnd)
+        let n = min_u64(q.payload.len(), SINK_QUEUE_PAYLOAD_LEN)
+        for i in 0u64..n {
+            out[0x10u64 + i] = q.payload[i]
+        }
+    }
+    move out
+}
+
+priv struct SinkObject {
+    pub luid: u64
+    pub view_id: u32
+    pub flags: u32
+    pub handles: u32
+    pub extra_refs: u32
+    pub queues: Vec<SinkQueue>
+    pub transform: Mat4x4
+}
+
+priv fn sink_retain_extra(mut state: Win32uBState, sink_id: u64) {
+    let .Some(obj) = state.sinks.remove(sink_id) else { return }
+    obj.extra_refs = sat_add_u32(obj.extra_refs, 1u32)
+    state.sinks.insert(sink_id, move obj)
+}
+
+priv fn sink_release_extra(mut state: Win32uBState, sink_id: u64) {
+    let .Some(obj) = state.sinks.remove(sink_id) else { return }
+    obj.extra_refs = sat_sub_u32(obj.extra_refs, 1u32)
+    if obj.handles != 0u32 || obj.extra_refs != 0u32 {
+        state.sinks.insert(sink_id, move obj)
+    }
+}
+
+priv fn sink_on_handle_open(mut state: Win32uBState, sink_id: u64) {
+    let .Some(obj) = state.sinks.remove(sink_id) else { return }
+    obj.handles = sat_add_u32(obj.handles, 1u32)
+    state.sinks.insert(sink_id, move obj)
+}
+
+priv fn sink_on_handle_close(mut state: Win32uBState, sink_id: u64) {
+    let .Some(obj) = state.sinks.remove(sink_id) else { return }
+    obj.handles = sat_sub_u32(obj.handles, 1u32)
+    if obj.handles != 0u32 || obj.extra_refs != 0u32 {
+        state.sinks.insert(sink_id, move obj)
+    }
+}
+
+priv fn sink_snapshot_live_queues(
+    state: Win32uBState, sink_id: u64,
+) -> Option<(Vec<SinkQueue>, Mat4x4)> needs { Win32uBHost } {
+    let .Some(obj) = state.sinks.get_view(sink_id) else { return .None }
+    let xf = obj.transform
+    let qs = Vec.with_capacity<SinkQueue>(obj.queues.len())
+    for i in 0u64..obj.queues.len() {
+        let q = sink_queue_clone(obj.queues[i])
+        if q.kind == CIQ_WINDOW || q.kind == CIQ_COREMESSAGING {
+            let alive = if Win32uBHost.window_snap(q.hwnd) is .Some(w) {
+                w.generation == q.win_gen && !w.destroying
+            } else {
+                false
+            }
+            if !alive {
+                qs.push(sink_queue_none())
+            } else {
+                qs.push(move q)
+            }
+        } else {
+            qs.push(move q)
+        }
+    }
+    .Some((move qs, xf))
+}
+
+priv fn sink_resolve_grant(
+    state: Win32uBState, handle: u64, required: u32,
+) -> Result<(u64, u32), i32> needs { Win32uBHost } {
+    if handle == 0u64 || handle == CURRENT_PROCESS || handle == CURRENT_THREAD {
+        return .Err(ST_INVALID_HANDLE)
+    }
+    let .Some(r) = Win32uBHost.nt_lookup_object(handle) else {
+        return .Err(ST_INVALID_HANDLE)
+    }
+    if !(r.kind is .CompositionInputSink) || !state.sinks.contains(r.obj_id) {
+        return .Err(ST_OBJECT_TYPE_MISMATCH)
+    }
+    if (required & ~r.access) != 0u32 {
+        return .Err(ST_ACCESS_DENIED)
+    }
+    .Ok((r.obj_id, r.access))
+}
+
+priv fn sink_resolve_read(state: Win32uBState, handle: u64) -> Result<u64, i32> needs { Win32uBHost } {
+    match sink_resolve_grant(state, handle, COMP_OBJ_READ) {
+        .Ok((id, _)) => .Ok(id)
+        .Err(st) => .Err(st)
+    }
+}
+
+priv fn parse_queue_slot(raw: [u8], base: u64) -> Result<SinkQueue, i32> needs { Win32uBHost } {
+    let qtype = le_u32(raw, base)
+    if qtype == CIQ_NONE { return .Ok(sink_queue_none()) }
+    if qtype == CIQ_MESSAGE {
+        return .Ok(SinkQueue { kind: CIQ_MESSAGE, hwnd: 0u64, win_gen: 0u64, payload: [] })
+    }
+    if qtype == CIQ_WINDOW || qtype == CIQ_COREMESSAGING {
+        let hwnd = le_u64(raw, base + 0x08u64)
+        if (to_u32(hwnd) & 0x8000_0000u32) != 0u32 {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        let .Some(w) = Win32uBHost.window_snap(hwnd) else {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        if w.destroying { return .Err(ST_INVALID_PARAMETER) }
+        let payload = Vec.with_capacity<u8>(SINK_QUEUE_PAYLOAD_LEN)
+        for i in 0u64..SINK_QUEUE_PAYLOAD_LEN {
+            payload.push(raw[base + 0x10u64 + i])
+        }
+        if qtype == CIQ_COREMESSAGING {
+            let expected_pid = le_u32(payload.view_of(), 0u64)
+            let owner_pid = Win32uBHost.current_pid()
+            if expected_pid == 0u32 || expected_pid != owner_pid {
+                return .Err(ST_INVALID_PARAMETER)
+            }
+        }
+        return .Ok(SinkQueue { kind: qtype, hwnd, win_gen: w.generation, payload: move payload })
+    }
+    .Err(ST_INVALID_PARAMETER)
+}
+
+priv fn sink_publish(
+    mut state: Win32uBState, sink_id: u64, access: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let h = Win32uBHost.nt_insert_object(.CompositionInputSink, sink_id, access, true, 0u32)
+    if h == 0u64 { return ST_NO_MEMORY }
+    sink_on_handle_open(mut state, sink_id)
+    if !guest_io_ok(out_va, 8u64, true) || !wr_u64(out_va, h) {
+        let _ = Win32uBHost.nt_close_handle(h)
+        sink_on_handle_close(mut state, sink_id)
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+priv fn create_sink_impl(
+    mut state: Win32uBState, params_va: u64, out_va: u64, implicit: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if params_va == 0u64 || out_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !guest_io_ok(params_va, 4u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(cb_u32) = rd_u32(params_va) else { return ST_ACCESS_VIOLATION }
+    let cb_size = cb_u32.to_u64()
+    let (slot_count, has_flags) = if cb_size == SINK_V1_SIZE {
+        (4u64, false)
+    } else if cb_size == SINK_V2_SIZE {
+        (5u64, false)
+    } else if cb_size == SINK_V3_SIZE {
+        (5u64, true)
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    if !guest_io_ok(params_va, cb_size, false) { return ST_ACCESS_VIOLATION }
+    let .Some(raw) = rd_bytes(params_va, cb_size) else { return ST_ACCESS_VIOLATION }
+    if !guest_io_ok(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    let rv = raw.view_of()
+    let queues = Vec.with_capacity<SinkQueue>(SINK_QUEUE_SLOTS)
+    for i in 0u64..SINK_QUEUE_SLOTS {
+        if i < slot_count {
+            match parse_queue_slot(rv, 0x08u64 + (i * SINK_QUEUE_SIZE)) {
+                .Ok(q) => queues.push(move q)
+                .Err(st) => { return st }
+            }
+        } else {
+            queues.push(sink_queue_none())
+        }
+    }
+    let view_id = le_u32(rv, 0x04u64)
+    let flags = if has_flags { le_u32(rv, 0x120u64) } else { 0u32 }
+    if implicit { flags = flags | SINK_FLAG_IMPLICIT }
+    let .Some(luid) = Win32uBHost.allocate_luid() else { return ST_UNSUCCESSFUL }
+    let access = if Win32uBHost.dconn_is_connected() {
+        COMP_OBJ_ALL
+    } else {
+        SINK_GENERIC_MAPPING[0u64] | SINK_GENERIC_MAPPING[1u64]
+    }
+    let sink_id = alloc_obj_id(mut state)
+    state.sinks.insert(sink_id, SinkObject {
+        luid, view_id, flags, handles: 0u32, extra_refs: 0u32,
+        queues: move queues, transform: mat4_identity(),
+    })
+    let st = sink_publish(mut state, sink_id, access, out_va)
+    if st != ST_SUCCESS {
+        let _ = state.sinks.remove(sink_id)
+    }
+    st
+}
+
+priv fn fn_nt_create_composition_input_sink(
+    mut state: Win32uBState, params_va: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    create_sink_impl(mut state, params_va, out_va, false)
+}
+
+priv fn fn_nt_create_implicit_composition_input_sink(
+    mut state: Win32uBState, params_va: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    create_sink_impl(mut state, params_va, out_va, true)
+}
+
+priv fn fn_nt_close_composition_input_sink(
+    mut state: Win32uBState, handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if handle == 0u64 || handle == CURRENT_PROCESS || handle == CURRENT_THREAD {
+        return ST_INVALID_HANDLE
+    }
+    let prev = Win32uBHost.nt_lookup_object(handle)
+    let st = Win32uBHost.nt_close_handle(handle)
+    if st == ST_SUCCESS {
+        if prev is .Some(r) {
+            on_nt_handle_closed(mut state, r.kind, r.obj_id, r.is_grant)
+        }
+    }
+    st
+}
+
+priv fn fn_nt_duplicate_composition_input_sink(
+    mut state: Win32uBState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let (sink_id, access) = match sink_resolve_grant(state, handle, COMP_OBJ_READ) {
+        .Ok(v) => v
+        .Err(st) => { return st }
+    }
+    if out_va == 0u64 || !guest_io_ok(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    sink_publish(mut state, sink_id, access, out_va)
+}
+
+priv fn fn_nt_composition_set_drop_target(
+    mut state: Win32uBState, handle: u64, queue_va: u64, out_luid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if queue_va == 0u64 { return ST_INVALID_PARAMETER }
+    if !guest_io_ok(queue_va, SINK_QUEUE_SIZE, false) { return ST_ACCESS_VIOLATION }
+    let .Some(raw) = rd_bytes(queue_va, SINK_QUEUE_SIZE) else { return ST_ACCESS_VIOLATION }
+    let (sink_id, _) = match sink_resolve_grant(state, handle, COMP_OBJ_WRITE) {
+        .Ok(v) => v
+        .Err(st) => { return st }
+    }
+    let (err_st, replacement): (Option<i32>, SinkQueue) = match parse_queue_slot(raw.view_of(), 0u64) {
+        .Ok(q) => (.None, move q)
+        .Err(st) => (.Some(st), sink_queue_none())
+    }
+    let .Some(obj) = state.sinks.remove(sink_id) else { return ST_INVALID_HANDLE }
+    let luid = obj.luid
+    if obj.queues.len() >= 5u64 {
+        let next_qs = Vec.with_capacity<SinkQueue>(5u64)
+        for i in 0u64..4u64 { next_qs.push(sink_queue_clone(obj.queues[i])) }
+        next_qs.push(move replacement)
+        obj.queues = move next_qs
+    }
+    state.sinks.insert(sink_id, move obj)
+    if err_st is .Some(st) { return st }
+    if out_luid_va != 0u64 {
+        if !guest_io_ok(out_luid_va, 8u64, true) || !wr_u64(out_luid_va, luid) {
+            return ST_ACCESS_VIOLATION
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_query_composition_input_is_implicit(
+    state: Win32uBState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
+    let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
+    if out_va == 0u64 || !guest_io_ok(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
+    if !wr_u32(out_va, obj.flags & SINK_FLAG_IMPLICIT) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_query_composition_input_sink_luid(
+    state: Win32uBState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
+    let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
+    if out_va == 0u64 || !guest_io_ok(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
+    if !wr_u64(out_va, obj.luid) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_query_composition_input_sink_view_id(
+    state: Win32uBState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
+    let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
+    if out_va == 0u64 || !guest_io_ok(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
+    if !wr_u32(out_va, obj.view_id) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_query_composition_input_sink(
+    state: Win32uBState, handle: u64, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if out_va == 0u64 || !guest_io_ok(out_va, 4u64, false) { return ST_ACCESS_VIOLATION }
+    let .Some(cb_u32) = rd_u32(out_va) else { return ST_ACCESS_VIOLATION }
+    let cb = cb_u32.to_u64()
+    if cb != SINK_QUERY_V1_SIZE && cb != SINK_QUERY_V2_SIZE { return ST_INVALID_PARAMETER }
+    if !guest_io_ok(out_va, cb, true) { return ST_ACCESS_VIOLATION }
+    let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
+    let .Some((qs, _)) = sink_snapshot_live_queues(state, sink_id) else { return ST_INVALID_HANDLE }
+    let resp = Vec.zeroed_u8(cb)
+    put_le_u32(mut resp.view_of_mut(), 0u64, SINK_QUERY_V1_SIZE.to_u32())
+    let n = if cb == SINK_QUERY_V1_SIZE { 4u64 } else { 5u64 }
+    for i in 0u64..min_u64(n, qs.len()) {
+        put_le_u32(mut resp.view_of_mut(), 4u64 + (i * 4u64), qs[i].kind)
+    }
+    if !wr_bytes(out_va, resp.view_of()) { return ST_ACCESS_VIOLATION }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_query_composition_input_queue_and_transform(
+    state: Win32uBState, handle: u64, input_type: u32, out_q_va: u64, out_xf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
+    if out_q_va == 0u64 || out_xf_va == 0u64
+        || !guest_io_ok(out_q_va, SINK_QUEUE_SIZE, true)
+        || !guest_io_ok(out_xf_va, COMP_TRANSFORM_SIZE, true)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    let .Some((qs, xf)) = sink_snapshot_live_queues(state, sink_id) else { return ST_INVALID_HANDLE }
+    let q_bytes = if input_type >= 1u32 && input_type <= 5u32 {
+        sink_queue_encode(qs[(input_type - 1u32).to_u64()])
+    } else {
+        Vec.zeroed_u8(SINK_QUEUE_SIZE)
+    }
+    let xf_bytes = mat4_encode(xf)
+    if !wr_bytes(out_q_va, q_bytes.view_of()) || !wr_bytes(out_xf_va, xf_bytes.view_of()) {
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_update_input_sink_transforms(
+    mut state: Win32uBState, entries_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(peer_gen) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+    for i in 0u64..count.to_u64() {
+        let .Some(addr) = checked_add64(entries_va, i * 0x48u64) else { return ST_ACCESS_VIOLATION }
+        let .Some(rec) = kguest_read(addr, 0x48u64) else { return ST_ACCESS_VIOLATION }
+        let rv = rec.view_of()
+        let h = le_u64(rv, 0u64)
+        let (sink_id, _) = match sink_resolve_grant(state, h, COMP_OBJ_WRITE) {
+            .Ok(v) => v
+            .Err(st) => { return st }
+        }
+        let xf = mat4_decode(rv, 8u64)
+        let .Some(cur_gen) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
+        if cur_gen != peer_gen { return ST_ACCESS_DENIED }
+        let .Some(obj) = state.sinks.remove(sink_id) else { return ST_INVALID_HANDLE }
+        obj.transform = xf
+        state.sinks.insert(sink_id, move obj)
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Cross-package NT handle duplication / query hooks for `CompositionInputSink`
+// ---------------------------------------------------------------------------
+
+pub fn duplicate_sink_grant(obj_id: u64, cur_access: u32, desired: u32) -> Option<DupGrant> {
+    let max_allowed = 0x0200_0000u32
+    let mapped = desired & ~(0xF000_0000u32 | max_allowed)
+    for i in 0u64..4u64 {
+        if (desired & (0x8000_0000u32 >> i.to_u32())) != 0u32 {
+            mapped = mapped | SINK_GENERIC_MAPPING[i]
+        }
+    }
+    if (mapped & ~cur_access) != 0u32 { return .None }
+    let eff = if (desired & max_allowed) != 0u32 || mapped == cur_access { cur_access } else { mapped }
+    .Some(DupGrant { kind: .CompositionInputSink, obj_id, access: eff, is_grant: true })
+}
+
+pub fn sink_basic_info(state: Win32uBState, obj_id: u64, access: u32) -> Option<ObjBasicInfo> {
+    let .Some(obj) = state.sinks.get_view(obj_id) else { return .None }
+    let total = sat_add_u32(obj.handles, obj.extra_refs)
+    let ptrs = sat_add_u32(max_u32(obj.handles, total), 1u32)
+    .Some(ObjBasicInfo { access, handles: obj.handles, pointers: ptrs })
+}
+
+/// Unified NT handle-open callback for `port-runner` (covers `CompositionInputSink`,
+/// `DxgkShared`, `DxgkBundle`, and `DxgkDisplayManager`).
+pub fn on_nt_handle_opened(mut state: Win32uBState, kind: NtObjKind, obj_id: u64, is_grant: bool) {
+    if state.destroyed { return }
+    match kind {
+        .CompositionInputSink => sink_on_handle_open(mut state, obj_id)
+        .DxgkShared => kmt_shared_on_open(mut state, obj_id, is_grant)
+        .DxgkBundle => kmt_bundle_on_open(mut state, obj_id)
+        .DxgkDisplayManager => dispmgr_on_open(mut state, obj_id)
+        _ => {}
+    }
+}
+
+/// Unified NT handle-close callback for `port-runner`.
+pub fn on_nt_handle_closed(
+    mut state: Win32uBState, kind: NtObjKind, obj_id: u64, is_grant: bool,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return }
+    match kind {
+        .CompositionInputSink => sink_on_handle_close(mut state, obj_id)
+        .DxgkShared => kmt_shared_on_close(mut state, obj_id, is_grant)
+        .DxgkBundle => kmt_bundle_on_close(mut state, obj_id)
+        .DxgkDisplayManager => dispmgr_on_close(mut state, obj_id)
+        _ => {}
+    }
+}

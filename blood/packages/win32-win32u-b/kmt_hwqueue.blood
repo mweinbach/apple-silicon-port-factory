@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/{hwqueue,schedule269}.rs
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec and include/{d3dukmdt,ddk/d3dkmthk}.h.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDDM 2.x hardware contexts, hardware queues (`kmt/hwqueue.rs`, 6 exports),
+/// and hardware-queue present submission (`kmt/schedule269.rs`, 2 exports).
+namespace win32_win32u_b
+
+priv const HWQ_DISABLE_GPU_TIMEOUT: u32 = 1u32 << 0u32
+priv const HWQ_NO_BROADCAST_SIGNAL: u32 = 1u32 << 1u32
+priv const HWQ_USER_MODE_SUBMISSION: u32 = 1u32 << 4u32
+priv const HWQ_NATIVE_PROGRESS_FENCE: u32 = 1u32 << 5u32
+priv const HWQ_TEST_QUEUE: u32 = 1u32 << 6u32
+priv const HWQ_KNOWN_FLAGS: u32 = 0x7Fu32
+priv const HWQ_UNSUPPORTED_FLAGS: u32 =
+    HWQ_DISABLE_GPU_TIMEOUT | HWQ_USER_MODE_SUBMISSION | HWQ_NATIVE_PROGRESS_FENCE | HWQ_TEST_QUEUE
+
+priv const HWQ_MAX_BROADCAST: u64 = 64u64
+priv const PRESENT_PREFIX_SIZE: u64 = 360u64
+priv const SUBMIT_PRESENT_BLT_SIZE: u64 = 16u64 + PRESENT_PREFIX_SIZE
+priv const SUBMIT_PRESENT_HQ_SIZE: u64 = 8u64 + PRESENT_PREFIX_SIZE
+
+@derive(Copy, Default, Eq)
+priv struct KmtHwContext {
+    pub device: u32 = 0u32
+}
+
+priv struct KmtHwQueue {
+    pub device: u32
+    pub hw_context: u32
+    pub progress_fence: u32
+    pub no_broadcast_signal: bool
+    pub queue: Vec<u64>
+}
+
+priv fn kmt_remove_hw_contexts(
+    mut state: Win32uBState, device: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let ckeys = clone_u32_vec(state.kmt.hw_contexts.keys_view())
+    for i in 0u64..ckeys.len() {
+        let tok = ckeys[i]
+        if state.kmt.hw_contexts.lookup(tok) is .Some(hc) {
+            if hc.device == device { let _ = state.kmt.hw_contexts.remove(tok) }
+        }
+    }
+    let qkeys = clone_u32_vec(state.kmt.hw_queues.keys_view())
+    for i in 0u64..qkeys.len() {
+        let tok = qkeys[i]
+        let hit = if state.kmt.hw_queues.get_view(tok) is .Some(q) { q.device == device } else { false }
+        if hit {
+            if state.kmt.hw_queues.remove(tok) is .Some(q) {
+                for j in 0u64..q.queue.len() {
+                    kmt_cmd_release(mut state, q.queue[j])
+                }
+            }
+        }
+    }
+}
+
+priv fn kmt_next_hw_command(
+    state: Win32uBState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let has_best = false
+    let best_tok = 0u32
+    let best_cmd = 0u64
+    let keys = state.kmt.hw_queues.keys_view()
+    for i in 0u64..keys.len() {
+        let tok = keys[i]
+        let .Some(q) = state.kmt.hw_queues.get_view(tok) else { continue }
+        if q.queue.is_empty() { continue }
+        let cmd_id = q.queue[0u64]
+        let .Some(cmd) = state.kmt.commands.get_view(cmd_id) else { continue }
+        if cmd.targets.is_empty() || cmd.targets[0u64] != tok { continue }
+        if !kmt_op_ready(state, cmd.kind, cmd.operands.view_of()) { continue }
+        let all_head = true
+        for j in 0u64..cmd.targets.len() {
+            let th = cmd.targets[j]
+            let is_head = if state.kmt.hw_queues.get_view(th) is .Some(oq) {
+                !oq.queue.is_empty() && oq.queue[0u64] == cmd_id
+            } else { false }
+            if !is_head { all_head = false; break }
+        }
+        if !all_head { continue }
+        if !has_best || tok < best_tok {
+            has_best = true
+            best_tok = tok
+            best_cmd = cmd_id
+        }
+    }
+    if has_best { .Some(best_cmd) } else { .None }
+}
+
+priv fn kmt_enqueue_hw(
+    mut state: Win32uBState,
+    kind: KmtOpKind,
+    rewind: bool,
+    move operands: Vec<KmtOperand>,
+    move queues: Vec<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    for i in 0u64..queues.len() {
+        if !state.kmt.hw_queues.contains(queues[i]) { return ST_INVALID_PARAMETER }
+    }
+    let refs = queues.len().to_u32()
+    let targets = clone_u32_vec(queues.view_of())
+    let cmd_id = kmt_cmd_create(mut state, kind, rewind, 0u64, move operands, move queues, true, refs)
+    for i in 0u64..targets.len() {
+        let h = targets[i]
+        if state.kmt.hw_queues.remove(h) is .Some(q) {
+            q.queue.push(cmd_id)
+            state.kmt.hw_queues.insert(h, move q)
+        }
+    }
+    kmt_advance(mut state)
+    ST_SUCCESS
+}
+
+/// Public helper for sibling `kmt_hwq` (`NtGdiDdDDISubmitCommandToHwQueue`).
+pub fn kmt_enqueue_hw_barrier(
+    mut state: Win32uBState, move queues: Vec<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return ST_INVALID_PARAMETER }
+    kmt_enqueue_hw(mut state, .Barrier, false, [], move queues)
+}
+
+// ---------------------------------------------------------------------------
+// kmt/hwqueue.rs exports (6)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_ddi_create_hw_context(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 40u64, true) is .Err(e) { return e }
+    let device = rd_u32(p) ?? 0u32
+    let node = rd_u32(p + 4u64) ?? 0u32
+    let engine = rd_u32(p + 8u64) ?? 0u32
+    let flags = rd_u32(p + 12u64) ?? 0u32
+    let priv_size = rd_u32(p + 16u64) ?? 0u32
+    if node != 0u32 || engine > 1u32 || flags != 0u32 { return ST_INVALID_PARAMETER }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    if priv_size != 0u32 { return ST_NOT_SUPPORTED }
+    let token = match kmt_alloc_token(mut state) { .Ok(t) => t, .Err(e) => { return e } }
+    state.kmt.hw_contexts.insert(token, KmtHwContext { device })
+    let _ = wr_u32(p + 32u64, token)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_destroy_hw_context(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 4u64, false) is .Err(e) { return e }
+    let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    if state.kmt.hw_contexts.remove(handle).is_none() { return ST_INVALID_PARAMETER }
+    let removed: Vec<u32> = []
+    let qkeys = state.kmt.hw_queues.keys_view()
+    for i in 0u64..qkeys.len() {
+        let tok = qkeys[i]
+        if state.kmt.hw_queues.get_view(tok) is .Some(q) {
+            if q.hw_context == handle { removed.push(tok) }
+        }
+    }
+    for i in 0u64..removed.len() {
+        if state.kmt.hw_queues.remove(removed[i]) is .Some(q) {
+            for j in 0u64..q.queue.len() { kmt_cmd_release(mut state, q.queue[j]) }
+            let _ = kmt_sync_close_local(mut state, q.progress_fence)
+        }
+    }
+    if !removed.is_empty() {
+        let rem_keys = clone_u32_vec(state.kmt.hw_queues.keys_view())
+        for i in 0u64..rem_keys.len() {
+            let tok = rem_keys[i]
+            let .Some(q) = state.kmt.hw_queues.remove(tok) else { continue }
+            let keep = Vec.with_capacity<u64>(q.queue.len())
+            let drop_ids: Vec<u64> = []
+            for j in 0u64..q.queue.len() {
+                let cid = q.queue[j]
+                if kmt_cmd_contains_any_target(state, cid, removed.view_of()) {
+                    drop_ids.push(cid)
+                } else {
+                    keep.push(cid)
+                }
+            }
+            q.queue = move keep
+            state.kmt.hw_queues.insert(tok, move q)
+            for j in 0u64..drop_ids.len() { kmt_cmd_release(mut state, drop_ids[j]) }
+        }
+    }
+    kmt_advance(mut state)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_create_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 48u64, true) is .Err(e) { return e }
+    let hw_ctx = rd_u32(p) ?? 0u32
+    let flags = rd_u32(p + 4u64) ?? 0u32
+    let priv_size = rd_u32(p + 8u64) ?? 0u32
+    if (flags & ~HWQ_KNOWN_FLAGS) != 0u32 { return ST_INVALID_PARAMETER }
+    let .Some(hc) = state.kmt.hw_contexts.lookup(hw_ctx) else { return ST_INVALID_PARAMETER }
+    if kmt_check_device(state, hc.device) is .Err(e) { return e }
+    if priv_size != 0u32 || (flags & HWQ_UNSUPPORTED_FLAGS) != 0u32 { return ST_NOT_SUPPORTED }
+    let token = match kmt_alloc_token(mut state) { .Ok(t) => t, .Err(e) => { return e } }
+    let (progress_fence, cpu_va) = match kmt_create_paging_fence(mut state, hc.device) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    state.kmt.hw_queues.insert(token, KmtHwQueue {
+        device: hc.device,
+        hw_context: hw_ctx,
+        progress_fence,
+        no_broadcast_signal: (flags & HWQ_NO_BROADCAST_SIGNAL) != 0u32,
+        queue: [],
+    })
+    let _ = wr_u32(p + 24u64, token)
+    let _ = wr_u32(p + 28u64, progress_fence)
+    let _ = wr_u64(p + 32u64, cpu_va)
+    let _ = wr_u64(p + 40u64, 0u64)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_destroy_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 4u64, false) is .Err(e) { return e }
+    let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(removed) = state.kmt.hw_queues.remove(handle) else { return ST_INVALID_PARAMETER }
+    for j in 0u64..removed.queue.len() { kmt_cmd_release(mut state, removed.queue[j]) }
+    let _ = kmt_sync_close_local(mut state, removed.progress_fence)
+    let keys = clone_u32_vec(state.kmt.hw_queues.keys_view())
+    for i in 0u64..keys.len() {
+        let tok = keys[i]
+        let .Some(q) = state.kmt.hw_queues.remove(tok) else { continue }
+        let keep = Vec.with_capacity<u64>(q.queue.len())
+        let drop_ids: Vec<u64> = []
+        for j in 0u64..q.queue.len() {
+            let cid = q.queue[j]
+            if kmt_cmd_contains_target(state, cid, handle) {
+                drop_ids.push(cid)
+            } else {
+                keep.push(cid)
+            }
+        }
+        q.queue = move keep
+        state.kmt.hw_queues.insert(tok, move q)
+        for j in 0u64..drop_ids.len() { kmt_cmd_release(mut state, drop_ids[j]) }
+    }
+    kmt_advance(mut state)
+    ST_SUCCESS
+}
+
+priv fn kmt_collect_monitored(
+    state: Win32uBState,
+    device: u32,
+    luid: u64,
+    count: u64,
+    tokens_va: u64,
+    values_va: u64,
+    signal: bool,
+    rewind: bool,
+) -> Result<Vec<KmtOperand>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if count == 0u64 || count > state.kmt.sync_local.len() { return .Err(ST_INVALID_PARAMETER) }
+    if kmt_packet(tokens_va, count * 4u64, false) is .Err(e) { return .Err(e) }
+    if kmt_packet(values_va, count * 8u64, false) is .Err(e) { return .Err(e) }
+    let list = Vec.with_capacity<KmtOperand>(count)
+    let seen = Set.new<u64>()
+    for i in 0u64..count {
+        let tok = rd_u32(tokens_va + (i * 4u64)) ?? 0u32
+        let .Some(local) = state.kmt.sync_local.lookup(tok) else { return .Err(ST_INVALID_PARAMETER) }
+        let ust = kmt_sync_usable(state, local, device, luid, signal, true)
+        if ust != ST_SUCCESS { return .Err(ust) }
+        let .Some(obj) = state.kmt.sync_objs.lookup(local.obj_id) else { return .Err(ST_INVALID_PARAMETER) }
+        if !(obj.kind is .Monitored) || !seen.insert(local.obj_id) {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        let val = rd_u64(values_va + (i * 8u64)) ?? 0u64
+        if signal && !rewind && val < kmt_sync_load_value(state, local.obj_id) {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        list.push(KmtOperand { obj_id: local.obj_id, value: val })
+    }
+    .Ok(move list)
+}
+
+priv fn fn_nt_gdi_ddi_submit_wait_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, false) is .Err(e) { return e }
+    let handle = rd_u32(p) ?? 0u32
+    let count = (rd_u32(p + 4u64) ?? 0u32).to_u64()
+    let tokens_va = rd_u64(p + 8u64) ?? 0u64
+    let values_va = rd_u64(p + 16u64) ?? 0u64
+    let device = if state.kmt.hw_queues.get_view(handle) is .Some(q) {
+        q.device
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    let list = match kmt_collect_monitored(state, device, dev.luid, count, tokens_va, values_va, false, false) {
+        .Ok(v) => move v
+        .Err(e) => { return e }
+    }
+    let qs: Vec<u32> = [handle]
+    kmt_enqueue_hw(mut state, .Wait, false, move list, move qs)
+}
+
+priv fn fn_nt_gdi_ddi_submit_signal_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 40u64, false) is .Err(e) { return e }
+    let flags = rd_u32(p) ?? 0u32
+    let q_count = (rd_u32(p + 4u64) ?? 0u32).to_u64()
+    let q_handles_va = rd_u64(p + 8u64) ?? 0u64
+    let obj_count = (rd_u32(p + 16u64) ?? 0u32).to_u64()
+    let obj_handles_va = rd_u64(p + 24u64) ?? 0u64
+    let fence_values_va = rd_u64(p + 32u64) ?? 0u64
+    if q_count == 0u64 || q_count > HWQ_MAX_BROADCAST || (flags & ~(KMT_SUBMIT_AT_SUBMISSION | KMT_SUBMIT_REWIND)) != 0u32 {
+        return ST_INVALID_PARAMETER
+    }
+    if kmt_packet(q_handles_va, q_count * 4u64, false) is .Err(e) { return e }
+    let queues = Vec.with_capacity<u32>(q_count)
+    for i in 0u64..q_count {
+        let tok = rd_u32(q_handles_va + (i * 4u64)) ?? 0u32
+        if vec_contains_u32(queues.view_of(), tok) { return ST_INVALID_PARAMETER }
+        queues.push(tok)
+    }
+    let device = if state.kmt.hw_queues.get_view(queues[0u64]) is .Some(q) {
+        q.device
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    for i in 0u64..queues.len() {
+        let ok = if state.kmt.hw_queues.get_view(queues[i]) is .Some(q) {
+            q.device == device && (q_count == 1u64 || !q.no_broadcast_signal)
+        } else { false }
+        if !ok { return ST_INVALID_PARAMETER }
+    }
+    let rewind = (flags & KMT_SUBMIT_REWIND) != 0u32
+    let list = match kmt_collect_monitored(state, device, dev.luid, obj_count, obj_handles_va, fence_values_va, true, rewind) {
+        .Ok(v) => move v
+        .Err(e) => { return e }
+    }
+    kmt_enqueue_hw(mut state, .Signal, rewind, move list, move queues)
+}
+
+// ---------------------------------------------------------------------------
+// kmt/schedule269.rs exports (2)
+// ---------------------------------------------------------------------------
+
+priv fn kmt_present_on_queue(
+    mut state: Win32uBState, handle: u32, owner: u32, progress: Option<u64>, present_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let (device, hw_ctx, pf_tok, empty) = if state.kmt.hw_queues.get_view(handle) is .Some(q) {
+        (q.device, q.hw_context, q.progress_fence, q.queue.is_empty())
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    if owner != 0u32 && owner != device && owner != hw_ctx { return ST_INVALID_PARAMETER }
+    if !empty { return ST_ALLOCATION_BUSY }
+    let has_sig = false
+    let sig_obj_id = 0u64
+    let sig_val = 0u64
+    if progress is .Some(val) {
+        let .Some(local) = state.kmt.sync_local.lookup(pf_tok) else { return ST_INVALID_PARAMETER }
+        if val < kmt_sync_load_value(state, local.obj_id) { return ST_INVALID_PARAMETER }
+        has_sig = true
+        sig_obj_id = local.obj_id
+        sig_val = val
+        kmt_sync_obj_retain(mut state, sig_obj_id)
+    }
+    let targets: Vec<u32> = [handle]
+    let pending_id = kmt_cmd_create(mut state, .PresentPending, false, 0u64, [], move targets, true, 1u32)
+    if state.kmt.hw_queues.remove(handle) is .Some(q) {
+        q.queue.push(pending_id)
+        state.kmt.hw_queues.insert(handle, move q)
+    }
+    let painted = kmt_present_fill(mut state, present_va)
+    let popped = false
+    if state.kmt.hw_queues.remove(handle) is .Some(q) {
+        if !q.queue.is_empty() && q.queue[0u64] == pending_id {
+            q.queue = kmt_queue_pop_front(q.queue.view_of())
+            popped = true
+        }
+        state.kmt.hw_queues.insert(handle, move q)
+    }
+    if popped {
+        kmt_cmd_release(mut state, pending_id)
+    } else {
+        if has_sig { kmt_sync_obj_release(mut state, sig_obj_id) }
+        return ST_INVALID_PARAMETER
+    }
+    if painted == ST_SUCCESS && has_sig {
+        let ops: [KmtOperand; 1] = [KmtOperand { obj_id: sig_obj_id, value: sig_val }]
+        kmt_op_execute(mut state, .Signal, false, 0u64, ops)
+    }
+    if has_sig { kmt_sync_obj_release(mut state, sig_obj_id) }
+    kmt_advance(mut state)
+    painted
+}
+
+priv fn fn_nt_dxgk_submit_present_blt_to_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, SUBMIT_PRESENT_BLT_SIZE, false) is .Err(e) { return e }
+    let present = p + 16u64
+    if (rd_u32(present + 92u64) ?? 0u32).to_u64() > HWQ_MAX_BROADCAST {
+        return ST_INVALID_PARAMETER
+    }
+    let hq = rd_u32(p) ?? 0u32
+    let owner = rd_u32(present) ?? 0u32
+    let pf = rd_u64(p + 8u64) ?? 0u64
+    kmt_present_on_queue(mut state, hq, owner, .Some(pf), present)
+}
+
+priv fn fn_nt_dxgk_submit_present_to_hw_queue(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, SUBMIT_PRESENT_HQ_SIZE, false) is .Err(e) { return e }
+    let queues_va = rd_u64(p) ?? 0u64
+    let present = p + 8u64
+    let present_owner = rd_u32(present) ?? 0u32
+    let broadcast_count = (rd_u32(present + 92u64) ?? 0u32).to_u64()
+    if broadcast_count > HWQ_MAX_BROADCAST || queues_va == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    let q_count = broadcast_count + 1u64
+    if kmt_packet(queues_va, q_count * 4u64, false) is .Err(e) { return e }
+    let queues = Vec.with_capacity<u32>(q_count)
+    for i in 0u64..q_count {
+        let tok = rd_u32(queues_va + (i * 4u64)) ?? 0u32
+        if vec_contains_u32(queues.view_of(), tok) { return ST_INVALID_PARAMETER }
+        queues.push(tok)
+    }
+    let (device, first_ctx) = if state.kmt.hw_queues.get_view(queues[0u64]) is .Some(q) {
+        (q.device, q.hw_context)
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    if kmt_check_device(state, device) is .Err(e) { return e }
+    if present_owner != 0u32 && present_owner != device && present_owner != first_ctx {
+        return ST_INVALID_PARAMETER
+    }
+    for i in 0u64..queues.len() {
+        let .Some(q) = state.kmt.hw_queues.get_view(queues[i]) else { return ST_INVALID_PARAMETER }
+        if q.device != device { return ST_INVALID_PARAMETER }
+        if !q.queue.is_empty() { return ST_ALLOCATION_BUSY }
+    }
+    if broadcast_count != 0u64 { return ST_NOT_SUPPORTED }
+    kmt_present_on_queue(mut state, queues[0u64], present_owner, .None, present)
+}

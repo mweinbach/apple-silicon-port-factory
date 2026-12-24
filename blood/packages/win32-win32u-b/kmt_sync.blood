@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/{sync,redirect472}.rs,
+// Wine 12.0-rc2 dlls/win32u/{d3dkmt,tests/d3dkmt}.c, and include/d3dukmdt.h.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// KMT synchronization objects, monitored fences with stable guest RW CPU
+/// virtual addresses, CPU waits/signals (`kmt/sync.rs`, 8 exports), and
+/// FlipManager redirected waits (`kmt/redirect472.rs`, 1 export).
+namespace win32_win32u_b
+
+pub const SYNC_SHARED: u32 = 1u32
+pub const SYNC_NT_ONLY: u32 = 2u32
+pub const SYNC_NO_SIGNAL: u32 = 16u32
+pub const SYNC_NO_WAIT: u32 = 32u32
+pub const SYNC_NO_GPU_ACCESS: u32 = 128u32
+priv const SYNC_REWIND: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub enum KmtSyncKind {
+    Mutex
+    Semaphore
+    Fence
+    Notification
+    Monitored
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtSyncObject {
+    pub luid: u64 = 0u64
+    pub global: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub kind: KmtSyncKind = .Fence
+    pub max_sem: u32 = 0u32
+    pub event_id: u64 = 0u64
+    pub value: u64 = 0u64
+    pub fence_va: u64 = 0u64
+    pub refs: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtSyncLocal {
+    pub has_device: bool = false
+    pub device: u32 = 0u32
+    pub obj_id: u64 = 0u64
+    pub reshare: bool = false
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+priv struct KmtThreshold {
+    pub token: u32
+    pub obj_id: u64
+    pub value: u64
+}
+
+priv struct KmtSyncWait {
+    pub wait_id: u64
+    pub device: u32
+    pub values: Vec<KmtThreshold>
+    pub any: bool
+    pub is_async: bool
+    pub event_id: u64
+}
+
+@derive(Copy, Eq)
+priv struct KmtPendingRedirected {
+    pub device: u32
+    pub sync_token: u32
+    pub fence_obj_id: u64
+    pub waited: u64
+    pub flip_id: u64
+}
+
+priv fn kmt_sync_obj_retain(mut state: Win32uBState, id: u64) {
+    let .Some(o) = state.kmt.sync_objs.lookup(id) else { return }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    state.kmt.sync_objs.insert(id, o)
+}
+
+priv fn kmt_sync_obj_release(
+    mut state: Win32uBState, id: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(o) = state.kmt.sync_objs.lookup(id) else { return }
+    if o.refs <= 1u32 {
+        let _ = state.kmt.sync_objs.remove(id)
+        if o.fence_va != 0u64 {
+            scratch_free(mut state, o.fence_va)
+        }
+        if o.event_id != 0u64 {
+            Win32uBHost.event_release(o.event_id)
+        }
+    } else {
+        o.refs -= 1u32
+        state.kmt.sync_objs.insert(id, o)
+    }
+}
+
+priv fn kmt_sync_load_value(
+    state: Win32uBState, id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = state.kmt.sync_objs.lookup(id) else { return 0u64 }
+    if o.fence_va != 0u64 {
+        return (try port_guest_mem.rd_acq_u64(o.fence_va)).ok() ?? o.value
+    }
+    o.value
+}
+
+priv fn kmt_sync_store_value(
+    mut state: Win32uBState, id: u64, val: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = state.kmt.sync_objs.lookup(id) else { return }
+    o.value = val
+    state.kmt.sync_objs.insert(id, o)
+    if o.fence_va != 0u64 {
+        let _ = (try port_guest_mem.wr_rel_u64(o.fence_va, val)).is_ok()
+    }
+}
+
+priv fn kmt_sync_fetch_max_value(
+    mut state: Win32uBState, id: u64, val: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let cur = kmt_sync_load_value(state, id)
+    if val > cur {
+        kmt_sync_store_value(mut state, id, val)
+    }
+}
+
+priv fn kmt_sync_usable(
+    state: Win32uBState, local: KmtSyncLocal, device: u32, luid: u64, signal: bool, gpu: bool,
+) -> i32 {
+    if gpu && (local.flags & SYNC_NO_GPU_ACCESS) != 0u32 { return ST_ACCESS_DENIED }
+    let .Some(obj) = state.kmt.sync_objs.lookup(local.obj_id) else { return ST_INVALID_PARAMETER }
+    if (local.has_device && local.device != device) || obj.luid != luid {
+        return ST_INVALID_PARAMETER
+    }
+    let forbid = if signal { SYNC_NO_SIGNAL } else { SYNC_NO_WAIT }
+    if (local.flags & forbid) != 0u32 { return ST_ACCESS_DENIED }
+    ST_SUCCESS
+}
+
+priv fn kmt_sync_share_obj(state: Win32uBState, token: u32) -> Result<(Option<u32>, u64), i32> {
+    let .Some(local) = state.kmt.sync_local.lookup(token) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(obj) = state.kmt.sync_objs.lookup(local.obj_id) else { return .Err(ST_INVALID_PARAMETER) }
+    if !local.reshare || (obj.flags & SYNC_NT_ONLY) == 0u32 { return .Err(ST_INVALID_PARAMETER) }
+    let dev: Option<u32> = if local.has_device { .Some(local.device) } else { .None }
+    .Ok((dev, local.obj_id))
+}
+
+priv fn kmt_sync_publish_fence(
+    state: Win32uBState, obj_id: u64, p: u64, offset: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.kmt.sync_objs.lookup(obj_id) is .Some(o) {
+        if o.kind is .Monitored {
+            let _ = wr_u64(p + offset, o.fence_va)
+            let _ = wr_u64(p + offset + 8u64, 0u64)
+        }
+    }
+}
+
+priv fn kmt_sync_wait_ready(
+    state: Win32uBState, vals: [KmtThreshold], any: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        let reached = kmt_sync_load_value(state, vals[i].obj_id) >= vals[i].value
+        if any && reached { return true }
+        if !any && !reached { return false }
+    }
+    !any
+}
+
+priv fn kmt_sync_complete_wait(
+    mut state: Win32uBState, w: KmtSyncWait, result: i32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if w.is_async {
+        if w.event_id != 0u64 {
+            if result == ST_SUCCESS {
+                Win32uBHost.event_set(w.event_id)
+            }
+            Win32uBHost.event_release(w.event_id)
+        }
+    } else {
+        Win32uBHost.kmt_notify_sync_cpu(w.wait_id, result)
+    }
+    for i in 0u64..w.values.len() {
+        kmt_sync_obj_release(mut state, w.values[i].obj_id)
+    }
+}
+
+priv fn kmt_sync_wait_clone(w: KmtSyncWait) -> KmtSyncWait {
+    let vals = Vec.with_capacity<KmtThreshold>(w.values.len())
+    for i in 0u64..w.values.len() { vals.push(w.values[i]) }
+    KmtSyncWait {
+        wait_id: w.wait_id, device: w.device, values: move vals,
+        any: w.any, is_async: w.is_async, event_id: w.event_id,
+    }
+}
+
+priv fn kmt_sync_close_local(
+    mut state: Win32uBState, token: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(local) = state.kmt.sync_local.remove(token) else { return ST_INVALID_PARAMETER }
+    kmt_sync_obj_release(mut state, local.obj_id)
+    let old = std.mem.take(mut state.kmt.sync_waits)
+    let keep: Vec<KmtSyncWait> = []
+    for i in 0u64..old.len() {
+        let hit = false
+        for j in 0u64..old[i].values.len() {
+            if old[i].values[j].token == token { hit = true; break }
+        }
+        if hit { kmt_sync_complete_wait(mut state, old[i], ST_INVALID_PARAMETER) } else { keep.push(kmt_sync_wait_clone(old[i])) }
+    }
+    state.kmt.sync_waits = move keep
+    kmt_redirect_revoke_sync(mut state, token)
+    ST_SUCCESS
+}
+
+priv fn kmt_sync_remove_device(
+    mut state: Win32uBState, device: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let keys = clone_u32_vec(state.kmt.sync_local.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.kmt.sync_local.lookup(k) is .Some(l) {
+            if l.has_device && l.device == device {
+                let _ = state.kmt.sync_local.remove(k)
+                kmt_sync_obj_release(mut state, l.obj_id)
+            }
+        }
+    }
+    let old = std.mem.take(mut state.kmt.sync_waits)
+    let keep: Vec<KmtSyncWait> = []
+    for i in 0u64..old.len() {
+        if old[i].device == device {
+            kmt_sync_complete_wait(mut state, old[i], ST_DEVICE_REMOVED)
+        } else {
+            keep.push(kmt_sync_wait_clone(old[i]))
+        }
+    }
+    state.kmt.sync_waits = move keep
+    kmt_redirect_revoke_device(mut state, device)
+}
+
+priv fn kmt_sync_notify(
+    mut state: Win32uBState,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.sync_waits)
+    let keep: Vec<KmtSyncWait> = []
+    for i in 0u64..old.len() {
+        if kmt_sync_wait_ready(state, old[i].values.view_of(), old[i].any) {
+            kmt_sync_complete_wait(mut state, old[i], ST_SUCCESS)
+        } else {
+            keep.push(kmt_sync_wait_clone(old[i]))
+        }
+    }
+    state.kmt.sync_waits = move keep
+    kmt_redirect_notify_ready(mut state)
+}
+
+priv fn kmt_sync_create_obj(
+    mut state: Win32uBState, luid: u64, global: u32, flags: u32,
+    kind: KmtSyncKind, max_sem: u32, event_id: u64, initial: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let fence_va = 0u64
+    if kind is .Monitored {
+        fence_va = scratch_alloc(mut state, 8u64, true)
+        if fence_va == 0u64 { return .Err(ST_NO_MEMORY) }
+        let _ = (try port_guest_mem.wr_rel_u64(fence_va, initial)).is_ok()
+    }
+    let id = alloc_obj_id(mut state)
+    state.kmt.sync_objs.insert(id, KmtSyncObject {
+        luid, global, flags, kind, max_sem, event_id, value: initial, fence_va, refs: 0u32,
+    })
+    .Ok(id)
+}
+
+priv fn kmt_sync_alias(
+    mut state: Win32uBState, device: Option<u32>, obj_id: u64, reshare: bool, flags: u32,
+) -> Result<u32, i32> needs { Win32uBHost } {
+    let .Some(obj) = state.kmt.sync_objs.lookup(obj_id) else { return .Err(ST_INVALID_PARAMETER) }
+    if device is .Some(d) {
+        let dev = match kmt_check_device(state, d) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        if dev.luid != obj.luid { return .Err(ST_INVALID_PARAMETER) }
+    }
+    let token = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    kmt_sync_obj_retain(mut state, obj_id)
+    let (hd, dv) = match device { .Some(d) => (true, d), .None => (false, 0u32) }
+    state.kmt.sync_local.insert(token, KmtSyncLocal { has_device: hd, device: dv, obj_id, reshare, flags })
+    .Ok(token)
+}
+
+priv fn kmt_create_paging_fence(
+    mut state: Win32uBState, device: u32,
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let dev = match kmt_check_device(state, device) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let obj_id = match kmt_sync_create_obj(mut state, dev.luid, 0u32, SYNC_NO_SIGNAL, .Monitored, 0u32, 0u64, 0u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let va = if state.kmt.sync_objs.lookup(obj_id) is .Some(o) { o.fence_va } else { 0u64 }
+    let token = match kmt_sync_alias(mut state, .Some(device), obj_id, false, SYNC_NO_SIGNAL) {
+        .Ok(t) => t
+        .Err(e) => {
+            kmt_sync_obj_release(mut state, obj_id)
+            return .Err(e)
+        }
+    }
+    .Ok((token, va))
+}
+
+priv fn kmt_sync_create_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, if v2 { 96u64 } else { 76u64 }, true) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(ty) = rd_u32(p + (if v2 { 8u64 } else { 4u64 })) else { return ST_INVALID_PARAMETER }
+    let flags = if v2 { rd_u32(p + 12u64) ?? 0u32 } else { 0u32 }
+    let input: u64 = if v2 { 16u64 } else { 8u64 }
+    if (!v2 && ty > 2u32)
+        || (flags & (SYNC_SHARED | SYNC_NT_ONLY)) == SYNC_NT_ONLY
+        || (flags & (SYNC_NO_WAIT | SYNC_NO_SIGNAL)) == (SYNC_NO_WAIT | SYNC_NO_SIGNAL)
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let known = SYNC_SHARED | SYNC_NT_ONLY | SYNC_NO_WAIT | SYNC_NO_SIGNAL | SYNC_NO_GPU_ACCESS
+    if (flags & ~known) != 0u32 { return ST_NOT_SUPPORTED }
+    let dev = match kmt_check_device(state, device) { .Ok(v) => v, .Err(e) => { return e } }
+    let kind: KmtSyncKind = .Fence
+    let max_sem = 0u32
+    let event_id = 0u64
+    let initial = 0u64
+    if ty == 1u32 {
+        kind = .Mutex
+        initial = if (rd_u32(p + input) ?? 0u32) != 0u32 { 1u64 } else { 0u64 }
+    } else if ty == 2u32 {
+        let mx = rd_u32(p + input) ?? 0u32
+        let cur = rd_u32(p + input + 4u64) ?? 0u32
+        if mx == 0u32 || cur > mx { return ST_INVALID_PARAMETER }
+        kind = .Semaphore
+        max_sem = mx
+        initial = cur.to_u64()
+    } else if ty == 3u32 {
+        kind = .Fence
+        initial = rd_u64(p + input) ?? 0u64
+    } else if ty == 4u32 {
+        let eh = rd_u64(p + input) ?? 0u64
+        let .Some(eid) = Win32uBHost.event_from_handle(eh) else { return ST_INVALID_HANDLE }
+        kind = .Notification
+        event_id = eid
+    } else if ty == 5u32 {
+        kind = .Monitored
+        initial = rd_u64(p + input) ?? 0u64
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    if state.kmt.next_token >= (1u32 << 24u32) {
+        if event_id != 0u64 { Win32uBHost.event_release(event_id) }
+        return ST_NO_MEMORY
+    }
+    let token = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    let global = if (flags & (SYNC_SHARED | SYNC_NT_ONLY)) == SYNC_SHARED { token | 2u32 } else { 0u32 }
+    let obj_id = match kmt_sync_create_obj(mut state, dev.luid, global, flags, kind, max_sem, event_id, initial) {
+        .Ok(v) => v
+        .Err(e) => {
+            if event_id != 0u64 { Win32uBHost.event_release(event_id) }
+            return e
+        }
+    }
+    kmt_sync_obj_retain(mut state, obj_id)
+    kmt_sync_publish_fence(state, obj_id, p, 24u64)
+    if (flags & SYNC_SHARED) != 0u32 { let _ = wr_u32(p + 80u64, global) }
+    state.kmt.sync_local.insert(token, KmtSyncLocal {
+        has_device: true, device, obj_id, reshare: true, flags,
+    })
+    let _ = wr_u32(p + (if v2 { 88u64 } else { 72u64 }), token)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_create_sync(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_sync_create_impl(mut state, p, false)
+}
+priv fn fn_nt_gdi_ddi_create_sync2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_sync_create_impl(mut state, p, true)
+}
+
+priv fn fn_nt_gdi_ddi_destroy_sync(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 4u64, false) is .Err(e) { return e }
+    let .Some(token) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let pkeys = state.kmt.paging.keys_view()
+    for i in 0u64..pkeys.len() {
+        if state.kmt.paging.lookup(pkeys[i]) is .Some(q) {
+            if q.fence == token { return ST_INVALID_PARAMETER }
+        }
+    }
+    let hkeys = state.kmt.hw_queues.keys_view()
+    for i in 0u64..hkeys.len() {
+        if state.kmt.hw_queues.get_view(hkeys[i]) is .Some(q) {
+            if q.progress_fence == token { return ST_INVALID_PARAMETER }
+        }
+    }
+    kmt_sync_close_local(mut state, token)
+}
+
+priv fn fn_nt_gdi_ddi_open_sync(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 72u64, true) is .Err(e) { return e }
+    let .Some(global) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    if (global & 63u32) != 2u32 { return ST_INVALID_PARAMETER }
+    let found = 0u64
+    let keys = state.kmt.sync_local.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(l) = state.kmt.sync_local.lookup(keys[i]) else { continue }
+        let .Some(o) = state.kmt.sync_objs.lookup(l.obj_id) else { continue }
+        if o.global == global { found = l.obj_id; break }
+    }
+    if found == 0u64 { return ST_INVALID_PARAMETER }
+    match kmt_sync_alias(mut state, .None, found, false, 0u32) {
+        .Ok(tok) => {
+            let _ = wr_u32(p + 4u64, tok)
+            ST_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn kmt_sync_open_nt_impl(
+    mut state: Win32uBState, p: u64, v2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, if v2 { 88u64 } else { 16u64 }, true) is .Err(e) { return e }
+    let device: Option<u32> = if v2 { .Some(rd_u32(p + 8u64) ?? 0u32) } else { .None }
+    let flags = if v2 { rd_u32(p + 12u64) ?? 0u32 } else { 0u32 }
+    let known = SYNC_SHARED | SYNC_NT_ONLY | SYNC_NO_WAIT | SYNC_NO_SIGNAL | SYNC_NO_GPU_ACCESS
+    if (flags & ~known) != 0u32 || (flags & (SYNC_NO_WAIT | SYNC_NO_SIGNAL)) == (SYNC_NO_WAIT | SYNC_NO_SIGNAL) {
+        return ST_INVALID_PARAMETER
+    }
+    if device is .Some(d) {
+        if kmt_check_device(state, d) is .Err(e) { return e }
+    }
+    let .Some(h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
+    let sh_id = match kmt_share_lookup(state, h) { .Ok(v) => v, .Err(e) => { return e } }
+    let obj_id = match kmt_share_sync_only_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return e } }
+    let tok = match kmt_sync_alias(mut state, device, obj_id, v2, flags) { .Ok(t) => t, .Err(e) => { return e } }
+    if v2 { kmt_sync_publish_fence(state, obj_id, p, 24u64) }
+    let _ = wr_u32(p + (if v2 { 16u64 } else { 8u64 }), tok)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_open_sync_nt(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_sync_open_nt_impl(mut state, p, false)
+}
+priv fn fn_nt_gdi_ddi_open_sync_nt2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_sync_open_nt_impl(mut state, p, true)
+}
+
+priv fn kmt_sync_thresholds(
+    state: Win32uBState, p: u64, signal: bool,
+) -> Result<(u32, Vec<KmtThreshold>), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(device) = rd_u32(p) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(count_u32) = rd_u32(p + 4u64) else { return .Err(ST_INVALID_PARAMETER) }
+    let dev = match kmt_check_device(state, device) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let count = count_u32.to_u64()
+    let .Some(tokens_va) = rd_u64(p + 8u64) else { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(values_va) = rd_u64(p + 16u64) else { return .Err(ST_INVALID_PARAMETER) }
+    if count == 0u64 || count > state.kmt.sync_local.len() { return .Err(ST_INVALID_PARAMETER) }
+    if kmt_packet(tokens_va, count * 4u64, false) is .Err(e) { return .Err(e) }
+    if kmt_packet(values_va, count * 8u64, false) is .Err(e) { return .Err(e) }
+    let seen = Set.new<u64>()
+    let targets = Vec.with_capacity<KmtThreshold>(count)
+    for i in 0u64..count {
+        let .Some(tok) = rd_u32(tokens_va + (i * 4u64)) else { return .Err(ST_INVALID_PARAMETER) }
+        let .Some(local) = state.kmt.sync_local.lookup(tok) else { return .Err(ST_INVALID_PARAMETER) }
+        let ust = kmt_sync_usable(state, local, device, dev.luid, signal, false)
+        if ust != ST_SUCCESS { return .Err(ust) }
+        let .Some(obj) = state.kmt.sync_objs.lookup(local.obj_id) else { return .Err(ST_INVALID_PARAMETER) }
+        if !(obj.kind is .Monitored) || !seen.insert(local.obj_id) { return .Err(ST_INVALID_PARAMETER) }
+        let .Some(val) = rd_u64(values_va + (i * 8u64)) else { return .Err(ST_INVALID_PARAMETER) }
+        targets.push(KmtThreshold { token: tok, obj_id: local.obj_id, value: val })
+    }
+    .Ok((device, move targets))
+}
+
+priv fn fn_nt_gdi_ddi_signal_sync_cpu(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let .Some(flags) = rd_u32(p + 24u64) else { return ST_INVALID_PARAMETER }
+    if (flags & ~SYNC_REWIND) != 0u32 { return ST_INVALID_PARAMETER }
+    let (_, values) = match kmt_sync_thresholds(state, p, true) { .Ok(v) => v, .Err(e) => { return e } }
+    if (flags & SYNC_REWIND) == 0u32 {
+        for i in 0u64..values.len() {
+            if values[i].value < kmt_sync_load_value(state, values[i].obj_id) {
+                return ST_INVALID_PARAMETER
+            }
+        }
+    }
+    for i in 0u64..values.len() {
+        kmt_sync_store_value(mut state, values[i].obj_id, values[i].value)
+    }
+    kmt_advance(mut state)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_wait_sync_cpu(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 40u64, false) is .Err(e) { return e }
+    let .Some(flags) = rd_u32(p + 32u64) else { return ST_INVALID_PARAMETER }
+    if flags > 1u32 { return ST_INVALID_PARAMETER }
+    let (device, values) = match kmt_sync_thresholds(state, p, false) { .Ok(v) => v, .Err(e) => { return e } }
+    let .Some(event_h) = rd_u64(p + 24u64) else { return ST_INVALID_PARAMETER }
+    let any = flags != 0u32
+    let is_async = event_h != 0u64
+    let event_id = 0u64
+    if is_async {
+        let .Some(eid) = Win32uBHost.event_from_handle(event_h) else { return ST_INVALID_HANDLE }
+        event_id = eid
+    }
+    if kmt_sync_wait_ready(state, values.view_of(), any) {
+        if is_async && event_id != 0u64 {
+            Win32uBHost.event_set(event_id)
+            Win32uBHost.event_release(event_id)
+        }
+        return ST_SUCCESS
+    }
+    let wait_id = state.kmt.next_wait_id
+    state.kmt.next_wait_id = wrap_add_u64(wait_id, 1u64)
+    for i in 0u64..values.len() {
+        kmt_sync_obj_retain(mut state, values[i].obj_id)
+    }
+    state.kmt.sync_waits.push(KmtSyncWait { wait_id, device, values: move values, any, is_async, event_id })
+    if is_async { return ST_SUCCESS }
+    let st = Win32uBHost.kmt_wait_sync_cpu(wait_id)
+    if st == ST_NOT_SUPPORTED {
+        // Remove unserviced synchronous wait so it does not leak.
+        let old = std.mem.take(mut state.kmt.sync_waits)
+        let keep: Vec<KmtSyncWait> = []
+        for i in 0u64..old.len() {
+            if old[i].wait_id == wait_id {
+                for j in 0u64..old[i].values.len() { kmt_sync_obj_release(mut state, old[i].values[j].obj_id) }
+            } else {
+                keep.push(kmt_sync_wait_clone(old[i]))
+            }
+        }
+        state.kmt.sync_waits = move keep
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// redirect472.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv const PRESENT_REDIRECTED_SIZE: u64 = 0x460u64
+priv const MODEL_REDIRECTED_FLIPMANAGER: u32 = 9u32
+priv const FLIP_FLAG_USER_UNSUPPORTED: u32 = 3u32
+priv const MAX_PENDING_REDIRECTED: u64 = 1024u64
+
+priv fn kmt_redirect_notify_ready(
+    mut state: Win32uBState,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.redirected)
+    let keep: Vec<KmtPendingRedirected> = []
+    for i in 0u64..old.len() {
+        let w = old[i]
+        if Win32uBHost.flip_is_retired(w.flip_id) {
+            kmt_sync_obj_release(mut state, w.fence_obj_id)
+        } else if kmt_sync_load_value(state, w.fence_obj_id) >= w.waited {
+            Win32uBHost.flip_complete(w.flip_id)
+            kmt_sync_obj_release(mut state, w.fence_obj_id)
+        } else {
+            keep.push(w)
+        }
+    }
+    state.kmt.redirected = move keep
+}
+
+priv fn kmt_redirect_revoke_sync(
+    mut state: Win32uBState, token: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.redirected)
+    let keep: Vec<KmtPendingRedirected> = []
+    for i in 0u64..old.len() {
+        let w = old[i]
+        if w.sync_token == token || Win32uBHost.flip_is_retired(w.flip_id) {
+            kmt_sync_obj_release(mut state, w.fence_obj_id)
+        } else {
+            keep.push(w)
+        }
+    }
+    state.kmt.redirected = move keep
+}
+
+priv fn kmt_redirect_revoke_device(
+    mut state: Win32uBState, device: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.redirected)
+    let keep: Vec<KmtPendingRedirected> = []
+    for i in 0u64..old.len() {
+        let w = old[i]
+        if w.device == device || Win32uBHost.flip_is_retired(w.flip_id) {
+            kmt_sync_obj_release(mut state, w.fence_obj_id)
+        } else {
+            keep.push(w)
+        }
+    }
+    state.kmt.redirected = move keep
+}
+
+priv fn fn_nt_gdi_ddi_present_redirected(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, PRESENT_REDIRECTED_SIZE, false) is .Err(e) { return e }
+    let h_sync = rd_u32(p) ?? 0u32
+    let h_device = rd_u32(p + 4u64) ?? 0u32
+    let waited = rd_u64(p + 8u64) ?? 0u64
+    let model = rd_u32(p + 0x10u64) ?? 0u32
+    let token = rd_u64(p + 0x20u64) ?? 0u64
+    let present_at = rd_u64(p + 0x28u64) ?? 0u64
+    let flip_flags = rd_u32(p + 0x30u64) ?? 0u32
+    let flags = rd_u32(p + 0x448u64) ?? 0u32
+    let h_source = rd_u32(p + 0x44Cu64) ?? 0u32
+    let priv_sz = rd_u32(p + 0x450u64) ?? 0u32
+    if flags != 0u32 { return ST_INVALID_PARAMETER }
+    if model != MODEL_REDIRECTED_FLIPMANAGER {
+        return if model >= 1u32 && model <= 8u32 { ST_NOT_SUPPORTED } else { ST_INVALID_PARAMETER }
+    }
+    if (flip_flags & ~FLIP_FLAG_USER_UNSUPPORTED) != 0u32 { return ST_INVALID_PARAMETER }
+    if (flip_flags & FLIP_FLAG_USER_UNSUPPORTED) != 0u32 { return ST_NOT_SUPPORTED }
+    if present_at != 0u64 { return ST_INVALID_PARAMETER }
+    if h_source != 0u32 || priv_sz != 0u32 { return ST_NOT_SUPPORTED }
+    let dev = match kmt_check_device(state, h_device) { .Ok(d) => d, .Err(e) => { return e } }
+    let .Some(local) = state.kmt.sync_local.lookup(h_sync) else { return ST_INVALID_PARAMETER }
+    let ust = kmt_sync_usable(state, local, h_device, dev.luid, false, true)
+    if ust != ST_SUCCESS { return ust }
+    let .Some(obj) = state.kmt.sync_objs.lookup(local.obj_id) else { return ST_INVALID_PARAMETER }
+    if !(obj.kind is .Monitored) { return ST_INVALID_PARAMETER }
+    if token == 0u64 { return ST_INVALID_PARAMETER }
+    let ready_now = kmt_sync_load_value(state, local.obj_id) >= waited
+    if !ready_now {
+        kmt_redirect_revoke_sync(mut state, 0xFFFF_FFFFu32)
+        if state.kmt.redirected.len() >= MAX_PENDING_REDIRECTED { return ST_NO_MEMORY }
+    }
+    let flip_id = match Win32uBHost.flip_mark_pending(token, dev.luid) {
+        .Ok(id) => id
+        .Err(e) => { return e }
+    }
+    if ready_now || kmt_sync_load_value(state, local.obj_id) >= waited {
+        Win32uBHost.flip_complete(flip_id)
+        return ST_SUCCESS
+    }
+    kmt_sync_obj_retain(mut state, local.obj_id)
+    state.kmt.redirected.push(KmtPendingRedirected {
+        device: h_device, sync_token: h_sync, fence_obj_id: local.obj_id, waited, flip_id,
+    })
+    ST_SUCCESS
+}

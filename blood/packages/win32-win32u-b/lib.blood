@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (36 production modules
+// assigned to Wave W4 slice 0x51) and Wine 12.0-rc2 dlls/win32u/,
+// include/ntgdi.h, include/ntuser.h, include/d3dukmdt.h, and
+// include/ddk/d3dkmthk.h.
+// Copyright 1993-1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998 Patrik Stridvall, 1999 Huw D M Davies, 2002-2007 Aric Stewart /
+// CodeWeavers, 2008 Michael Jung, 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2021-2022 Jacek Caban for CodeWeavers, 2024-2025 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core dispatch constants, Win32/NTSTATUS codes, shared ABI structs,
+/// `Win64Args`, and owned `Win32uBState` for `win32_win32u_b` (`win32u.dll`
+/// slot `0x51`, `266` exports = `225` `.FnPtr` + `41` `.Forward`).
+namespace win32_win32u_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+/// Canonical lowercase forward target DLL for `verified.rs` re-exports.
+pub const USER32_DLL: str = "user32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`0xFFFF_4000_5100_0000..0xFFFF_4000_5200_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5100_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total direct `win32u.dll` `.FnPtr` export slots (`0..225`).
+pub const EXPORT_COUNT: u64 = 225u64
+/// Number of cycle-free `.Forward` exports targeting `user32.dll` (`41`).
+pub const FORWARD_EXPORT_COUNT: u64 = 41u64
+/// Total `win32u.dll` TSV symbols covered (`225 + 41 = 266`).
+pub const TOTAL_EXPORT_COUNT: u64 = 266u64
+/// Number of fixed PE32+ ordinals owned by this package (`0`).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Offset from `RSP` to argument 4 at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to argument 4 at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Well-known desktop and pseudo-handles matching `crates/win32-rt`.
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+pub const HWND_BOTTOM: u64 = 1u64
+pub const CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const FAKE_MOUSE_DEVICE: u64 = 0x0001_0001u64
+pub const FAKE_KEYBOARD_DEVICE: u64 = 0x0001_0002u64
+pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
+pub const EVENT_SYNCHRONIZE: u32 = 0x0010_0000u32
+pub const EVENT_MODIFY_STATE: u32 = 0x0000_0002u32
+pub const REVISION_APPLE: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Win32 booleans and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+pub const WIN_INFINITE: u32 = win32_abi_core.INFINITE
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_CANTWRITE: u32 = 0x03F5u32
+pub const ERR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+pub const ERR_INVALID_MONITOR_HANDLE: u32 = 1461u32
+pub const ERR_MR_MID_NOT_FOUND: u32 = win32_abi_core.ERROR_MR_MID_NOT_FOUND
+
+// ---------------------------------------------------------------------------
+// NTSTATUS / HRESULT codes (exact two's-complement i32 values)
+// ---------------------------------------------------------------------------
+
+pub const ST_SUCCESS: i32 = 0i32 // 0x00000000
+pub const ST_OBJECT_NAME_EXISTS: i32 = 1073741824i32 // 0x40000000
+pub const ST_POLLING_TOO_FREQUENTLY: i32 = 1075708985i32 // 0x401E0439
+pub const ST_ALREADY_DISCONNECTED: i32 = -2147483611i32 // 0x80000025
+pub const ST_UNSUCCESSFUL: i32 = -1073741823i32 // 0xC0000001
+pub const ST_NOT_IMPLEMENTED: i32 = -1073741822i32 // 0xC0000002
+pub const ST_ACCESS_VIOLATION: i32 = -1073741819i32 // 0xC0000005
+pub const ST_INVALID_HANDLE: i32 = -1073741816i32 // 0xC0000008
+pub const ST_INVALID_PARAMETER: i32 = -1073741811i32 // 0xC000000D
+pub const ST_NO_MEMORY: i32 = -1073741801i32 // 0xC0000017
+pub const ST_ACCESS_DENIED: i32 = -1073741790i32 // 0xC0000022
+pub const ST_BUFFER_TOO_SMALL: i32 = -1073741789i32 // 0xC0000023
+pub const ST_OBJECT_TYPE_MISMATCH: i32 = -1073741788i32 // 0xC0000024
+pub const ST_OBJECT_NAME_INVALID: i32 = -1073741773i32 // 0xC0000033
+pub const ST_OBJECT_NAME_NOT_FOUND: i32 = -1073741772i32 // 0xC0000034
+pub const ST_OBJECT_NAME_COLLISION: i32 = -1073741771i32 // 0xC0000035
+pub const ST_OBJECT_PATH_INVALID: i32 = -1073741767i32 // 0xC0000039
+pub const ST_OBJECT_PATH_NOT_FOUND: i32 = -1073741766i32 // 0xC000003A
+pub const ST_OBJECT_PATH_SYNTAX_BAD: i32 = -1073741765i32 // 0xC000003B
+pub const ST_INSTANCE_NOT_AVAILABLE: i32 = -1073741653i32 // 0xC00000AB
+pub const ST_NOT_SUPPORTED: i32 = -1073741637i32 // 0xC00000BB
+pub const ST_INVALID_BUFFER_SIZE: i32 = -1073741306i32 // 0xC0000206
+pub const ST_NOT_FOUND: i32 = -1073741275i32 // 0xC0000225
+pub const ST_DEVICE_REMOVED: i32 = -1073741130i32 // 0xC00002B6
+pub const ST_ALREADY_INITIALIZED: i32 = -1073740528i32 // 0xC0000510
+pub const ST_ALREADY_REGISTERED: i32 = -1073740008i32 // 0xC0000718
+pub const ST_NOT_EXCLUSIVE_OWNER: i32 = -1071775744i32 // 0xC01E0000
+pub const ST_CANT_LOCK_MEMORY: i32 = -1071775487i32 // 0xC01E0101
+pub const ST_ALLOCATION_BUSY: i32 = -1071775486i32 // 0xC01E0102
+pub const ST_ALLOCATION_INVALID: i32 = -1071775482i32 // 0xC01E0106
+pub const ST_INVALID_SOURCE: i32 = -1071774972i32 // 0xC01E0304
+pub const ST_INVALID_TARGET: i32 = -1071774925i32 // 0xC01E0333
+pub const ST_SOURCE_IN_USE: i32 = -1071774910i32 // 0xC01E0342
+pub const ST_CANT_ACCESS_VIDPN: i32 = -1071774909i32 // 0xC01E0343
+pub const HR_DXGI_INVALID_CALL: i32 = -2005270527i32 // 0x887A0001
+pub const HR_DXGI_ALREADY_EXISTS: i32 = -2005270474i32 // 0x887A0036
+
+// ---------------------------------------------------------------------------
+// Public ABI geometry / descriptor types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    sat_sub_i32(r.right, r.left)
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    sat_sub_i32(r.bottom, r.top)
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let l = max_i32(a.left, b.left)
+    let t = max_i32(a.top, b.top)
+    let r = min_i32(a.right, b.right)
+    let bt = min_i32(a.bottom, b.bottom)
+    if l < r && t < bt { .Some(Rect.new(l, t, r, bt)) } else { .None }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct XForm {
+    pub m11_bits: u32 = 0x3F80_0000u32
+    pub m12_bits: u32 = 0u32
+    pub m21_bits: u32 = 0u32
+    pub m22_bits: u32 = 0x3F80_0000u32
+    pub dx_bits: u32 = 0u32
+    pub dy_bits: u32 = 0u32
+}
+
+pub struct RegionData {
+    pub extents: Rect
+    pub rects: Vec<Rect>
+}
+
+/// Snapshot of a live Win32 window for `win32u` checks.
+pub struct WindowSnap {
+    pub hwnd: u64
+    /// Monotonic identity token distinguishing destroyed/reused `HWND`s.
+    pub generation: u64
+    pub tid: u32
+    pub owner: u64
+    pub parent: u64
+    pub style: u32
+    pub message_only: bool
+    pub destroying: bool
+    pub minimized: bool
+    pub native: bool
+    pub topmost: bool
+    pub visible: bool
+    pub rect: Rect
+    pub client: Rect
+    pub class_name: str
+}
+
+/// Display mode reported by a guest monitor (`D3DKMT_DISPLAYMODE`).
+@derive(Copy, Default, Eq, Show)
+pub struct DisplayMode {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub refresh_hz_rounded: u32 = 60u32
+    pub refresh_num: u32 = 60u32
+    pub refresh_den: u32 = 1u32
+}
+
+/// Live guest virtual monitor snapshot.
+@derive(Copy, Default, Eq, Show)
+pub struct MonitorInfo {
+    pub id: u32 = 0u32
+    pub primary: bool = false
+    pub rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub scale_factor_bits: u64 = 0x3FF0_0000_0000_0000u64
+    pub refresh_hz: u32 = 60u32
+    pub refresh_num: u32 = 60u32
+    pub refresh_den: u32 = 1u32
+    /// Digest/count distinguishing native mode list changes for topology checks.
+    pub native_modes_hash: u64 = 0u64
+}
+
+/// Primary guest display adapter metadata from `setupapi`.
+pub struct AdapterInfo {
+    pub vendor_id: u32
+    pub device_id: u32
+    pub subsys_id: u32
+    pub interface_path: str
+}
+
+/// Resolved raw input device returned by `Win32uBHost.input_resolve_raw_device`.
+@derive(Copy, Eq, Show)
+pub enum RawDeviceKind {
+    Mouse
+    Keyboard
+    Hid
+}
+
+pub struct RawInputDevice {
+    pub kind: RawDeviceKind
+    pub path: str
+    pub vendor_id: u16
+    pub product_id: u16
+    pub version: u16
+}
+
+/// Validated D3D11 shared-keyed-mutex surface for `CreateOutputDupl`.
+@derive(Copy, Default, Eq, Show)
+pub struct DuplSurfaceInfo {
+    pub core_id: u64 = 0u64
+    pub share_id: u64 = 0u64
+    pub device_removed: bool = false
+    pub is_texture2d: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub mip_levels: u32 = 0u32
+    pub array_size: u32 = 0u32
+    pub sample_count: u32 = 0u32
+    pub usage: u32 = 0u32
+    pub misc_flags: u32 = 0u32
+    pub format: u32 = 0u32
+}
+
+/// Initial color cursor image for `CreateOutputDupl`.
+pub struct CursorImage {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub hot_x: i32
+    pub hot_y: i32
+    pub bgra: Vec<u8>
+}
+
+/// NT kernel object classification exchanged with `Win32uBHost`.
+@derive(Copy, Eq, Show)
+pub enum NtObjKind {
+    Other
+    Event
+    CompositionInputSink
+    DxgkShared
+    DxgkBundle
+    DxgkDisplayManager
+}
+
+/// Resolved NT handle target metadata.
+@derive(Copy, Default, Eq, Show)
+pub struct NtObjRef {
+    pub kind: NtObjKind = .Other
+    pub obj_id: u64 = 0u64
+    pub access: u32 = 0u32
+    /// True when the handle is backed by a restricted `ResourceGrant` wrapper.
+    pub is_grant: bool = false
+}
+
+/// Resolved named NT directory entry.
+@derive(Copy, Default, Eq, Show)
+pub struct NtNamedRef {
+    pub kind: NtObjKind = .Other
+    pub obj_id: u64 = 0u64
+    pub has_open_handles: bool = false
+}
+
+/// Duplicate-handle result for cross-package `ntdll`/`kernel32` wiring.
+@derive(Copy, Eq, Show)
+pub struct DupGrant {
+    pub kind: NtObjKind
+    pub obj_id: u64
+    pub access: u32
+    pub is_grant: bool
+}
+
+/// Object basic info `(granted_access, handle_count, pointer_count)`.
+@derive(Copy, Default, Eq, Show)
+pub struct ObjBasicInfo {
+    pub access: u32 = 0u32
+    pub handles: u32 = 0u32
+    pub pointers: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Registration errors & Win64 ABI argument reader
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sv = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sv }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sv = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sv }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Internal map keys & tracked guest VM allocations
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct U64Pair {
+    pub a: u64
+    pub b: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct U64U32Key {
+    pub a: u64
+    pub b: u32
+}
+
+@derive(Copy, Eq)
+priv struct VmAlloc {
+    pub va: u64
+    pub len: u64
+}
+
+// ---------------------------------------------------------------------------
+// Owned package state (`Win32uBState`)
+// ---------------------------------------------------------------------------
+
+/// Owned process-local state for all `win32_win32u_b` syscalls.
+/// Zero new TLS or process-global slots; teardown via idempotent `.destroy()`
+/// or `.destroy_with_host()`.
+pub struct Win32uBState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vm_allocs: Vec<VmAlloc>
+    priv next_obj_id: u64
+    // material544
+    priv materials: Map<U64Pair, u64>
+    // font73 (16 DPI plateau HFONT slots: 120..=480 step 24)
+    priv plateau_fonts: Vec<u64>
+    // gesture86
+    priv active_inertia: Option<ActiveInertia>
+    // tsf295
+    priv tsf_states: Map<u32, u32>
+    priv tsf_notify_depth: u32
+    // sink68 & visual86
+    priv sinks: Map<u64, SinkObject>
+    priv next_visual_seq: u64
+    priv visuals: Map<u64, VisualEntry>
+    // kmt & all 22 kmt/* submodules
+    priv kmt: KmtRegistry
+}
+
+/// Top-level constructor matching uniform package contract.
+pub fn new() -> Win32uBState {
+    Win32uBState.new()
+}
+
+/// Construct a fresh, empty `Win32uBState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uBState.new() -> Win32uBState {
+    Win32uBState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `Win32uBState` bound to an explicit `(base, stride)`.
+pub fn Win32uBState.with_dispatch(base: u64, stride: u64) -> Win32uBState {
+    let fonts = Vec.with_capacity<u64>(16u64)
+    for _ in 0u64..16u64 {
+        fonts.push(0u64)
+    }
+    Win32uBState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        vm_allocs: []
+        next_obj_id: 1u64
+        materials: Map.new()
+        plateau_fonts: move fonts
+        active_inertia: .None
+        tsf_states: Map.new()
+        tsf_notify_depth: 0u32
+        sinks: Map.new()
+        next_visual_seq: 0u64
+        visuals: Map.new()
+        kmt: kmt_registry_new()
+    }
+}
+
+/// Return `true` iff `.destroy()` or `.destroy_with_host()` has run.
+pub fn Win32uBState.is_destroyed(state: Win32uBState) -> bool {
+    state.destroyed
+}
+
+/// Return exported `DataPtr` symbols (empty for `win32_win32u_b`).
+pub fn data_exports(_state: Win32uBState) -> Vec<(str, u64)> {
+    []
+}
+
+/// Release all internal tables, host-retained objects, OutputDupl surfaces,
+/// and guest RW scratch/VM allocations (idempotent).
+pub fn Win32uBState.destroy_with_host(
+    mut state: Win32uBState,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed {
+        return
+    }
+    // Release material shared-resource pins.
+    let mkeys = state.materials.keys_view()
+    let mids = Vec.with_capacity<u64>(mkeys.len())
+    for i in 0u64..mkeys.len() {
+        if state.materials.lookup(mkeys[i]) is .Some(oid) {
+            mids.push(oid)
+        }
+    }
+    state.materials = Map.new()
+    for i in 0u64..mids.len() {
+        Win32uBHost.share_release_material(mids[i])
+    }
+    // Abandon active OutputDupl contexts, release keyed-mutex shares, events,
+    // and unregister named NT objects.
+    dupl_teardown_all(mut state)
+    kmt_destroy_host_refs(mut state)
+    // Now mark destroyed and release guest RW memory.
+    state.destroyed = true
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    for i in 0u64..state.vm_allocs.len() {
+        let a = state.vm_allocs[i]
+        let _ = (try port_guest_mem.vm_free(a.va, a.len)).is_ok()
+    }
+    state.vm_allocs = []
+    state.plateau_fonts = []
+    state.active_inertia = .None
+    state.tsf_states = Map.new()
+    state.tsf_notify_depth = 0u32
+    state.sinks = Map.new()
+    state.visuals = Map.new()
+    state.kmt = kmt_registry_new()
+}
+
+/// Release all internal tables and guest RW allocations under
+/// `Win32uBHost.Unavailable` (idempotent).
+pub fn Win32uBState.destroy(mut state: Win32uBState) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32uBHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+priv fn alloc_obj_id(mut state: Win32uBState) -> u64 {
+    let id = state.next_obj_id
+    state.next_obj_id = wrap_add_u64(id, 1u64)
+    if state.next_obj_id == 0u64 {
+        state.next_obj_id = 1u64
+    }
+    id
+}

@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/va.rs and Wine 12.0-rc2
+// include/{d3dukmdt,ddk/d3dkmthk}.h.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local GPU virtual address space and monitored-fence-gated
+/// `UpdateGpuVirtualAddress` queue (`kmt/va.rs`, helper module; 0 direct
+/// exports). Uses sorted interval vectors for deterministic `O(log n)` lookup
+/// and exposes `pub fn` helpers so sibling `kmt_va` (`0x50`) can share it via
+/// `port-runner`.
+namespace win32_win32u_b
+
+pub const KMT_VA_PAGE_SIZE: u64 = 4096u64
+pub const KMT_VA_RESERVE_GRANULARITY: u64 = 65536u64
+pub const KMT_VA_MIN: u64 = 0x0000_0000_0001_0000u64
+pub const KMT_VA_MAX: u64 = 0x0000_0100_0000_0000u64
+pub const KMT_VA_PROT_WRITE: u64 = 1u64 << 0u64
+pub const KMT_VA_PROT_EXECUTE: u64 = 1u64 << 1u64
+pub const KMT_VA_PROT_ZERO: u64 = 1u64 << 2u64
+pub const KMT_VA_PROT_NO_ACCESS: u64 = 1u64 << 3u64
+priv const KMT_VA_MAX_PENDING_UPDATES: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum VaUnmappedState {
+    NoAccess
+    Zero
+}
+
+@derive(Copy, Eq)
+pub struct VaRangeEntry {
+    pub base: u64
+    pub luid: u64
+    pub end: u64
+    pub is_reserved: bool
+    pub reservation_id: u64
+    pub default_state: VaUnmappedState
+    pub owner_allocation: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum VaTargetKind {
+    NoAccess
+    Zero
+    Allocation
+}
+
+@derive(Copy, Eq)
+pub struct VaMapEntry {
+    pub base: u64
+    pub luid: u64
+    pub end: u64
+    pub kind: VaTargetKind
+    pub device: u32
+    pub token: u32
+    pub alloc_offset: u64
+    pub protection: u64
+    pub driver_protection: u64
+}
+
+@derive(Copy, Eq)
+pub enum VaOp {
+    Map {
+        base: u64
+        size: u64
+        device: u32
+        allocation: u32
+        alloc_offset: u64
+        alloc_size: u64
+        protection: u64
+        driver_protection: u64
+    }
+    SetSpecial {
+        base: u64
+        size: u64
+        state: VaUnmappedState
+        protection: u64
+        driver_protection: u64
+    }
+    Copy {
+        src: u64
+        dst: u64
+        size: u64
+    }
+}
+
+priv struct PendingVaUpdate {
+    pub device: u32
+    pub context: u32
+    pub luid: u64
+    pub fence_obj_id: u64
+    pub wait_value: u64
+    pub ops: Vec<VaOp>
+}
+
+priv struct KmtVaSpace {
+    pub next_reservation_id: u64
+    pub ranges: Vec<VaRangeEntry>
+    pub mappings: Vec<VaMapEntry>
+    pub pending: Vec<PendingVaUpdate>
+}
+
+priv fn kmt_va_space_new() -> KmtVaSpace {
+    KmtVaSpace { next_reservation_id: 0u64, ranges: [], mappings: [], pending: [] }
+}
+
+priv fn va_align_up(value: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return .None }
+    let rem = value % align
+    if rem == 0u64 { .Some(value) } else { checked_add64(value, align - rem) }
+}
+
+priv fn va_unmapped_kind(s: VaUnmappedState) -> VaTargetKind {
+    match s {
+        .NoAccess => .NoAccess
+        .Zero => .Zero
+    }
+}
+
+priv fn va_unmapped_prot(s: VaUnmappedState) -> u64 {
+    match s {
+        .NoAccess => KMT_VA_PROT_NO_ACCESS
+        .Zero => KMT_VA_PROT_ZERO
+    }
+}
+
+priv fn va_lower_bound_ranges(rs: [VaRangeEntry], key: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = rs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if rs[mid].base < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn va_lower_bound_maps(ms: [VaMapEntry], key: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = ms.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if ms[mid].base < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn va_insert_range_sorted(mut rs: Vec<VaRangeEntry>, entry: VaRangeEntry) {
+    let pos = va_lower_bound_ranges(rs.view_of(), entry.base)
+    if pos < rs.len() && rs[pos].base == entry.base {
+        rs[pos] = entry
+        return
+    }
+    rs.push(entry)
+    let i = rs.len() - 1u64
+    while i > pos {
+        rs[i] = rs[i - 1u64]
+        i -= 1u64
+    }
+    rs[pos] = entry
+}
+
+priv fn va_insert_map_sorted(mut ms: Vec<VaMapEntry>, entry: VaMapEntry) {
+    let pos = va_lower_bound_maps(ms.view_of(), entry.base)
+    if pos < ms.len() && ms[pos].base == entry.base {
+        ms[pos] = entry
+        return
+    }
+    ms.push(entry)
+    let i = ms.len() - 1u64
+    while i > pos {
+        ms[i] = ms[i - 1u64]
+        i -= 1u64
+    }
+    ms[pos] = entry
+}
+
+pub fn kmt_va_alloc_reservation_id(mut state: Win32uBState) -> u64 {
+    let id = wrap_add_u64(state.kmt.va.next_reservation_id, 1u64)
+    if id == 0u64 { id = 1u64 }
+    state.kmt.va.next_reservation_id = id
+    id
+}
+
+pub fn kmt_va_intersects_any(state: Win32uBState, luid: u64, start: u64, end: u64) -> bool {
+    let rs = state.kmt.va.ranges.view_of()
+    let pos = va_lower_bound_ranges(rs, start)
+    if pos > 0u64 {
+        let prev = rs[pos - 1u64]
+        if prev.luid == luid && prev.end > start { return true }
+    }
+    let i = pos
+    while i < rs.len() && rs[i].base < end {
+        if rs[i].luid == luid { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn kmt_va_containing_range(
+    state: Win32uBState, luid: u64, start: u64, end: u64,
+) -> Option<VaRangeEntry> {
+    let rs = state.kmt.va.ranges.view_of()
+    let pos = va_lower_bound_ranges(rs, sat_add_u64(start, 1u64))
+    if pos == 0u64 { return .None }
+    let r = rs[pos - 1u64]
+    if r.luid == luid && r.base <= start && end <= r.end { .Some(r) } else { .None }
+}
+
+pub fn kmt_va_containing_reserved_id(
+    state: Win32uBState, luid: u64, start: u64, end: u64,
+) -> Option<u64> {
+    let r = kmt_va_containing_range(state, luid, start, end)?
+    if r.is_reserved { .Some(r.reservation_id) } else { .None }
+}
+
+pub fn kmt_va_find_free(
+    state: Win32uBState, luid: u64, min_addr: u64, max_addr: u64, size: u64, align: u64,
+) -> Result<u64, i32> {
+    let .Some(eff_min) = va_align_up(max_u64(min_addr, KMT_VA_MIN), align) else {
+        return .Err(ST_NO_MEMORY)
+    }
+    let eff_max = if max_addr == 0u64 { KMT_VA_MAX } else { min_u64(max_addr, KMT_VA_MAX) }
+    if eff_min >= eff_max || size > eff_max - eff_min { return .Err(ST_NO_MEMORY) }
+    let cursor = eff_min
+    let rs = state.kmt.va.ranges.view_of()
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        if r.luid != luid || r.end <= cursor { continue }
+        if r.base >= cursor {
+            let gap = r.base - cursor
+            if gap >= size {
+                if checked_add64(cursor, size) is .Some(e) {
+                    if e <= eff_max { return .Ok(cursor) }
+                }
+            }
+        }
+        let .Some(next) = va_align_up(max_u64(r.end, cursor), align) else {
+            return .Err(ST_NO_MEMORY)
+        }
+        cursor = next
+        if cursor >= eff_max || size > eff_max - cursor { return .Err(ST_NO_MEMORY) }
+    }
+    if checked_add64(cursor, size) is .Some(e) {
+        if e <= eff_max { return .Ok(cursor) }
+    }
+    .Err(ST_NO_MEMORY)
+}
+
+pub fn kmt_va_insert_range(mut state: Win32uBState, entry: VaRangeEntry) {
+    va_insert_range_sorted(mut state.kmt.va.ranges, entry)
+}
+
+priv fn va_clear_mappings_inner(mut state: Win32uBState, luid: u64, start: u64, end: u64) {
+    let old = std.mem.take(mut state.kmt.va.mappings)
+    let out = Vec.with_capacity<VaMapEntry>(old.len() + 2u64)
+    for i in 0u64..old.len() {
+        let m = old[i]
+        if m.luid != luid || m.end <= start || m.base >= end {
+            out.push(m)
+            continue
+        }
+        if m.base < start {
+            out.push(VaMapEntry {
+                base: m.base, luid: m.luid, end: start, kind: m.kind,
+                device: m.device, token: m.token, alloc_offset: m.alloc_offset,
+                protection: m.protection, driver_protection: m.driver_protection,
+            })
+        }
+        if m.end > end {
+            let delta = end - m.base
+            let off = if m.kind is .Allocation { sat_add_u64(m.alloc_offset, delta) } else { m.alloc_offset }
+            out.push(VaMapEntry {
+                base: end, luid: m.luid, end: m.end, kind: m.kind,
+                device: m.device, token: m.token, alloc_offset: off,
+                protection: m.protection, driver_protection: m.driver_protection,
+            })
+        }
+    }
+    state.kmt.va.mappings = move out
+}
+
+pub fn kmt_va_set_mapping(mut state: Win32uBState, entry: VaMapEntry) {
+    va_clear_mappings_inner(mut state, entry.luid, entry.base, entry.end)
+    va_insert_map_sorted(mut state.kmt.va.mappings, entry)
+}
+
+pub fn kmt_va_copy_mappings(mut state: Win32uBState, luid: u64, src: u64, dst: u64, size: u64) {
+    if src == dst || size == 0u64 { return }
+    let src_end = src + size
+    let snap: Vec<VaMapEntry> = []
+    let ms = state.kmt.va.mappings.view_of()
+    for i in 0u64..ms.len() {
+        let m = ms[i]
+        if m.luid != luid || m.end <= src || m.base >= src_end { continue }
+        let s0 = max_u64(m.base, src)
+        let s1 = min_u64(m.end, src_end)
+        let delta = s0 - m.base
+        let off = if m.kind is .Allocation { sat_add_u64(m.alloc_offset, delta) } else { m.alloc_offset }
+        snap.push(VaMapEntry {
+            base: dst + (s0 - src), luid, end: dst + (s1 - src), kind: m.kind,
+            device: m.device, token: m.token, alloc_offset: off,
+            protection: m.protection, driver_protection: m.driver_protection,
+        })
+    }
+    va_clear_mappings_inner(mut state, luid, dst, dst + size)
+    for i in 0u64..snap.len() {
+        va_insert_map_sorted(mut state.kmt.va.mappings, snap[i])
+    }
+}
+
+pub fn kmt_va_free_range(mut state: Win32uBState, luid: u64, start: u64, end: u64) -> i32 {
+    let cursor = start
+    let rs = state.kmt.va.ranges.view_of()
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        if r.luid != luid || r.end <= cursor { continue }
+        if r.base >= end { break }
+        if r.base > cursor { return ST_INVALID_PARAMETER }
+        cursor = min_u64(r.end, end)
+        if cursor >= end { break }
+    }
+    if cursor < end { return ST_INVALID_PARAMETER }
+    let old = std.mem.take(mut state.kmt.va.ranges)
+    let out = Vec.with_capacity<VaRangeEntry>(old.len() + 2u64)
+    for i in 0u64..old.len() {
+        let r = old[i]
+        if r.luid != luid || r.end <= start || r.base >= end {
+            out.push(r)
+            continue
+        }
+        if r.base < start {
+            out.push(VaRangeEntry {
+                base: r.base, luid: r.luid, end: start, is_reserved: r.is_reserved,
+                reservation_id: r.reservation_id, default_state: r.default_state,
+                owner_allocation: r.owner_allocation,
+            })
+        }
+        if r.end > end {
+            out.push(VaRangeEntry {
+                base: end, luid: r.luid, end: r.end, is_reserved: r.is_reserved,
+                reservation_id: r.reservation_id, default_state: r.default_state,
+                owner_allocation: r.owner_allocation,
+            })
+        }
+    }
+    state.kmt.va.ranges = move out
+    va_clear_mappings_inner(mut state, luid, start, end)
+    ST_SUCCESS
+}
+
+priv fn kmt_va_unmap_allocation(mut state: Win32uBState, token: u32) {
+    let old_r = std.mem.take(mut state.kmt.va.ranges)
+    let kept_r = Vec.with_capacity<VaRangeEntry>(old_r.len())
+    let cleared: Vec<(u64, u64, u64)> = []
+    for i in 0u64..old_r.len() {
+        let r = old_r[i]
+        if !r.is_reserved && r.owner_allocation == token && token != 0u32 {
+            cleared.push((r.luid, r.base, r.end))
+        } else {
+            kept_r.push(r)
+        }
+    }
+    state.kmt.va.ranges = move kept_r
+    for i in 0u64..cleared.len() {
+        let (l, b, e) = cleared[i]
+        va_clear_mappings_inner(mut state, l, b, e)
+    }
+    let stale: Vec<(u64, u64, u64)> = []
+    let ms = state.kmt.va.mappings.view_of()
+    for i in 0u64..ms.len() {
+        let m = ms[i]
+        if (m.kind is .Allocation) && m.token == token {
+            stale.push((m.luid, m.base, m.end))
+        }
+    }
+    for i in 0u64..stale.len() {
+        let (l, b, e) = stale[i]
+        let def_st: VaUnmappedState = if kmt_va_containing_range(state, l, b, e) is .Some(r) {
+            if r.is_reserved { r.default_state } else { .NoAccess }
+        } else {
+            .NoAccess
+        }
+        kmt_va_set_mapping(mut state, VaMapEntry {
+            base: b, luid: l, end: e, kind: va_unmapped_kind(def_st),
+            device: 0u32, token: 0u32, alloc_offset: 0u64,
+            protection: va_unmapped_prot(def_st), driver_protection: 0u64,
+        })
+    }
+}
+
+priv fn kmt_va_clone_pending(u: PendingVaUpdate) -> PendingVaUpdate {
+    let ops = Vec.with_capacity<VaOp>(u.ops.len())
+    for i in 0u64..u.ops.len() { ops.push(u.ops[i]) }
+    PendingVaUpdate {
+        device: u.device, context: u.context, luid: u.luid,
+        fence_obj_id: u.fence_obj_id, wait_value: u.wait_value, ops: move ops,
+    }
+}
+
+priv fn kmt_va_remove_context(
+    mut state: Win32uBState, context: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.va.pending)
+    let keep: Vec<PendingVaUpdate> = []
+    for i in 0u64..old.len() {
+        if old[i].context == context {
+            kmt_sync_obj_release(mut state, old[i].fence_obj_id)
+        } else {
+            keep.push(kmt_va_clone_pending(old[i]))
+        }
+    }
+    state.kmt.va.pending = move keep
+}
+
+priv fn kmt_va_remove_device(
+    mut state: Win32uBState, device: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let old = std.mem.take(mut state.kmt.va.pending)
+    let keep: Vec<PendingVaUpdate> = []
+    for i in 0u64..old.len() {
+        if old[i].device == device {
+            kmt_sync_obj_release(mut state, old[i].fence_obj_id)
+        } else {
+            keep.push(kmt_va_clone_pending(old[i]))
+        }
+    }
+    state.kmt.va.pending = move keep
+}
+
+pub fn kmt_va_push_pending_update(
+    mut state: Win32uBState, device: u32, context: u32, luid: u64,
+    fence_obj_id: u64, wait_value: u64, move ops: Vec<VaOp>,
+) -> i32 {
+    if state.kmt.va.pending.len() >= KMT_VA_MAX_PENDING_UPDATES { return ST_NO_MEMORY }
+    kmt_sync_obj_retain(mut state, fence_obj_id)
+    state.kmt.va.pending.push(PendingVaUpdate {
+        device, context, luid, fence_obj_id, wait_value, ops: move ops,
+    })
+    ST_SUCCESS
+}
+
+pub fn kmt_va_apply_ops(mut state: Win32uBState, luid: u64, ops: [VaOp]) {
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Map { base, size, device, allocation, alloc_offset, alloc_size, protection, driver_protection } => {
+                if kmt_va_containing_reserved_id(state, luid, base, base + size).is_none() { continue }
+                let .Some(alloc) = state.kmt.allocations.lookup(allocation) else { continue }
+                let .Some(backing) = state.kmt.backings.lookup(alloc.backing_id) else { continue }
+                if alloc.device != device || alloc_size == 0u64 { continue }
+                let .Some(end_off) = checked_add64(alloc_offset, alloc_size) else { continue }
+                if end_off > backing.len { continue }
+                let off: u64 = 0u64
+                while off < size {
+                    let sb = base + off
+                    kmt_va_set_mapping(mut state, VaMapEntry {
+                        base: sb, luid, end: sb + alloc_size, kind: .Allocation,
+                        device, token: allocation, alloc_offset, protection, driver_protection,
+                    })
+                    off += alloc_size
+                }
+            }
+            .SetSpecial { base, size, state: ust, protection, driver_protection } => {
+                if kmt_va_containing_reserved_id(state, luid, base, base + size).is_none() { continue }
+                kmt_va_set_mapping(mut state, VaMapEntry {
+                    base, luid, end: base + size, kind: va_unmapped_kind(ust),
+                    device: 0u32, token: 0u32, alloc_offset: 0u64, protection, driver_protection,
+                })
+            }
+            .Copy { src, dst, size } => {
+                if kmt_va_containing_reserved_id(state, luid, src, src + size).is_none()
+                    || kmt_va_containing_reserved_id(state, luid, dst, dst + size).is_none()
+                {
+                    continue
+                }
+                kmt_va_copy_mappings(mut state, luid, src, dst, size)
+            }
+        }
+    }
+}
+
+pub fn kmt_va_is_mapped_backed(
+    state: Win32uBState, luid: u64, addr: u64, len: u64,
+) -> bool needs { Win32uBHost } {
+    if addr == 0u64 || len == 0u64 { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    let cursor = addr
+    let ms = state.kmt.va.mappings.view_of()
+    while cursor < end {
+        let pos = va_lower_bound_maps(ms, sat_add_u64(cursor, 1u64))
+        if pos == 0u64 { return false }
+        let m = ms[pos - 1u64]
+        if m.luid != luid || m.end <= cursor { return false }
+        if (m.protection & (KMT_VA_PROT_ZERO | KMT_VA_PROT_NO_ACCESS)) != 0u64 { return false }
+        if !(m.kind is .Allocation) { return false }
+        let .Some(alloc) = state.kmt.allocations.lookup(m.token) else { return false }
+        let .Some(backing) = state.kmt.backings.lookup(alloc.backing_id) else { return false }
+        if alloc.offered || !kmt_backing_mapped(backing, false) { return false }
+        let slice_end = min_u64(m.end, end)
+        let rel_end = slice_end - m.base
+        let .Some(ae) = checked_add64(m.alloc_offset, rel_end) else { return false }
+        if ae > backing.len { return false }
+        cursor = slice_end
+    }
+    true
+}
+
+priv fn kmt_drain_ready_va_updates(
+    mut state: Win32uBState,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let found: Option<u64> = .None
+    for i in 0u64..state.kmt.va.pending.len() {
+        let fid = state.kmt.va.pending[i].fence_obj_id
+        let wv = state.kmt.va.pending[i].wait_value
+        if kmt_sync_load_value(state, fid) >= wv {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return false }
+    let old = std.mem.take(mut state.kmt.va.pending)
+    let keep: Vec<PendingVaUpdate> = []
+    let taken: Option<PendingVaUpdate> = .None
+    for i in 0u64..old.len() {
+        if i == idx { taken = .Some(kmt_va_clone_pending(old[i])) } else { keep.push(kmt_va_clone_pending(old[i])) }
+    }
+    state.kmt.va.pending = move keep
+    if taken is .Some(u) {
+        kmt_va_apply_ops(mut state, u.luid, u.ops.view_of())
+        let next_v = sat_add_u64(u.wait_value, 1u64)
+        kmt_sync_fetch_max_value(mut state, u.fence_obj_id, next_v)
+        kmt_sync_obj_release(mut state, u.fence_obj_id)
+    }
+    true
+}

@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/{feature272,properties320}.rs
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright 2021-2025 Jacek Caban for CodeWeavers, Remi Bernon for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDDM 3.2 feature-enablement query (`kmt/feature272.rs`, 1 export) and
+/// per-process WDDM properties (`kmt/properties320.rs`, 2 exports).
+namespace win32_win32u_b
+
+priv const FEAT_FLAG_ENABLED: u16 = 1u16 << 0u16
+priv const FEAT_FLAG_KNOWN: u16 = 1u16 << 1u16
+priv const FEAT_FLAG_SUPPORTED_CONFIG: u16 = 1u16 << 3u16
+
+priv const FEAT_SCOPE_ADAPTER_REQUIRED: u8 = 0u8
+priv const FEAT_SCOPE_GLOBAL_ONLY: u8 = 1u8
+priv const FEAT_SCOPE_OS_EITHER: u8 = 2u8
+
+@derive(Copy, Eq)
+priv struct FeatureEntry {
+    pub scope: u8
+    pub version: u16
+    pub flags: u16
+}
+
+priv fn feat_disabled_driver() -> FeatureEntry {
+    FeatureEntry { scope: FEAT_SCOPE_ADAPTER_REQUIRED, version: 0u16, flags: FEAT_FLAG_KNOWN }
+}
+
+priv fn feat_disabled_global() -> FeatureEntry {
+    FeatureEntry { scope: FEAT_SCOPE_GLOBAL_ONLY, version: 0u16, flags: FEAT_FLAG_KNOWN }
+}
+
+priv fn feat_enabled_os(version: u16) -> FeatureEntry {
+    FeatureEntry {
+        scope: FEAT_SCOPE_OS_EITHER,
+        version,
+        flags: FEAT_FLAG_ENABLED | FEAT_FLAG_KNOWN | FEAT_FLAG_SUPPORTED_CONFIG,
+    }
+}
+
+priv fn feat_disabled_os() -> FeatureEntry {
+    FeatureEntry { scope: FEAT_SCOPE_OS_EITHER, version: 0u16, flags: FEAT_FLAG_KNOWN }
+}
+
+priv fn lookup_dxgk_feature(feature_id: u32) -> Option<FeatureEntry> {
+    let cat = feature_id >> 28u32
+    let sub = feature_id & 0x0FFF_FFFFu32
+    if cat == 0u32 {
+        if sub == 34u32 {
+            // DXGK_FEATURE_64K_PT_DEMOTION_FIX (backed by kmt_va splitting).
+            return .Some(feat_enabled_os(1u16))
+        }
+        if sub == 36u32 {
+            // DXGK_FEATURE_GPUVAIOMMU (global, requires hAdapter == 0).
+            return .Some(feat_disabled_global())
+        }
+        if sub == 35u32 {
+            // DXGK_FEATURE_GPUPV_PRESENT_HWQUEUE (legacy category-0 OS fix).
+            return .Some(feat_disabled_os())
+        }
+        if sub <= 5u32 || sub == 31u32 || sub == 32u32 || sub == 33u32
+            || (sub >= 37u32 && sub <= 43u32)
+            || (sub >= 45u32 && sub <= 49u32)
+            || (sub >= 51u32 && sub <= 53u32)
+        {
+            return .Some(feat_disabled_driver())
+        }
+        return .None
+    }
+    if cat == 1u32 {
+        if sub == 6u32 {
+            // DXGK_FEATURE_READONLY_EXISTINGSYSMEM.
+            return .Some(feat_enabled_os(1u16))
+        }
+        if sub <= 5u32 || (sub >= 7u32 && sub <= 9u32) || sub == 11u32 {
+            return .Some(feat_disabled_os())
+        }
+    }
+    .None
+}
+
+priv fn fn_nt_dxgk_is_feature_enabled(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 12u64, true) is .Err(e) { return e }
+    let h_adapter = rd_u32(p) ?? 0u32
+    let feature_id = rd_u32(p + 4u64) ?? 0u32
+    if h_adapter != 0u32 {
+        if Win32uBHost.adapter_current_luid(h_adapter) is .Err(e) { return e }
+    }
+    let version = 0u16
+    let flags = 0u16
+    if lookup_dxgk_feature(feature_id) is .Some(entry) {
+        if entry.scope == FEAT_SCOPE_ADAPTER_REQUIRED && h_adapter == 0u32 {
+            return ST_INVALID_PARAMETER
+        }
+        if entry.scope == FEAT_SCOPE_GLOBAL_ONLY && h_adapter != 0u32 {
+            return ST_INVALID_PARAMETER
+        }
+        version = entry.version
+        flags = entry.flags
+    }
+    let out: [u8; 4] = [
+        (version & 0xFFu16).to_u8(),
+        (version >> 8u16).to_u8(),
+        (flags & 0xFFu16).to_u8(),
+        (flags >> 8u16).to_u8(),
+    ]
+    let _ = wr_bytes(p + 8u64, out)
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kmt/properties320.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv const PROPS_PACKET_SIZE: u64 = 0x28u64
+priv const PROP_SIZE_16: u64 = 0x10u64
+priv const PROP_SIZE_PRESENT_DURATION: u64 = 0x20u64
+priv const PROP_SIZE_PRESENT_STATS_DWM2: u64 = 0x58u64
+priv const PROP_STATS_MIN_CBSIZE: u32 = 0x50u32
+priv const PROP_LATCH_OFFSET: u64 = 0x0Cu64
+
+priv struct KmtProcessProps {
+    pub type0_flag: bool
+    pub type1: Vec<u8>
+    pub type2: Vec<u8>
+    pub boost_vsync_eligible: bool
+}
+
+priv fn kmt_props_new() -> KmtProcessProps {
+    KmtProcessProps {
+        type0_flag: false,
+        type1: Vec.zeroed_u8(PROP_SIZE_16),
+        type2: Vec.zeroed_u8(PROP_SIZE_16),
+        boost_vsync_eligible: false,
+    }
+}
+
+priv fn prop_required_size(prop_type: u32, is_get: bool) -> Result<u64, i32> {
+    if prop_type <= 2u32 || prop_type == 5u32 { return .Ok(PROP_SIZE_16) }
+    if prop_type == 3u32 { return .Ok(PROP_SIZE_PRESENT_DURATION) }
+    if is_get && prop_type == 4u32 { return .Ok(PROP_SIZE_PRESENT_STATS_DWM2) }
+    .Err(ST_INVALID_PARAMETER)
+}
+
+priv fn fn_nt_dxgk_set_properties(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, PROPS_PACKET_SIZE, false) is .Err(e) { return e }
+    let prop_type = rd_u32(p) ?? 0u32
+    let prop_size = (rd_u32(p + 4u64) ?? 0u32).to_u64()
+    let flags = rd_u64(p + 8u64) ?? 0u64
+    let data_va = rd_u64(p + 16u64) ?? 0u64
+    if data_va == 0u64 || prop_size == 0u64 || flags != 0u64 { return ST_INVALID_PARAMETER }
+    let required = match prop_required_size(prop_type, false) { .Ok(v) => v, .Err(e) => { return e } }
+    if prop_size < required { return ST_INVALID_PARAMETER }
+    if kmt_packet(data_va, required, false) is .Err(e) { return e }
+    if prop_type == 0u32 {
+        let val = (rd_u8(data_va) ?? 0u8) != 0u8
+        if state.kmt.props.type0_flag { return ST_ALREADY_INITIALIZED }
+        state.kmt.props.type0_flag = val
+        return ST_SUCCESS
+    }
+    if prop_type == 1u32 {
+        let .Some(payload) = rd_bytes(data_va, PROP_SIZE_16) else { return ST_INVALID_PARAMETER }
+        if state.kmt.props.type1[PROP_LATCH_OFFSET] != 0u8 { return ST_ALREADY_INITIALIZED }
+        payload[PROP_LATCH_OFFSET] = 1u8
+        state.kmt.props.type1 = move payload
+        return ST_SUCCESS
+    }
+    if prop_type == 2u32 {
+        let .Some(payload) = rd_bytes(data_va, PROP_SIZE_16) else { return ST_INVALID_PARAMETER }
+        if state.kmt.props.type2[PROP_LATCH_OFFSET] != 0u8 { return ST_ALREADY_INITIALIZED }
+        payload[PROP_LATCH_OFFSET] = 1u8
+        state.kmt.props.type2 = move payload
+        return ST_SUCCESS
+    }
+    if prop_type == 3u32 {
+        // Requires DWM (0x4) or DRT (0x1000) process bit.
+        return ST_ACCESS_DENIED
+    }
+    if prop_type == 5u32 {
+        if (rd_u8(data_va) ?? 0u8) == 0u8 { return ST_INVALID_PARAMETER }
+        state.kmt.props.boost_vsync_eligible = true
+        return ST_SUCCESS
+    }
+    ST_INVALID_PARAMETER
+}
+
+priv fn fn_nt_dxgk_get_properties(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, PROPS_PACKET_SIZE, false) is .Err(e) { return e }
+    let prop_type = rd_u32(p) ?? 0u32
+    let prop_size = (rd_u32(p + 4u64) ?? 0u32).to_u64()
+    // 32-bit Flags check at +0x08 (+0x0c..+0x10 is padding).
+    let flags = rd_u32(p + 8u64) ?? 0u32
+    let data_va = rd_u64(p + 16u64) ?? 0u64
+    if data_va == 0u64 || prop_size == 0u64 || flags != 0u32 { return ST_INVALID_PARAMETER }
+    let required = match prop_required_size(prop_type, true) { .Ok(v) => v, .Err(e) => { return e } }
+    if prop_size < required { return ST_INVALID_PARAMETER }
+    if kmt_packet(data_va, required, false) is .Err(e) { return e }
+    if prop_type == 4u32 {
+        if (rd_u32(data_va + 8u64) ?? 0u32) < PROP_STATS_MIN_CBSIZE {
+            return ST_INVALID_PARAMETER
+        }
+        if kmt_packet(data_va, required, true) is .Err(e) { return e }
+        return ST_NOT_SUPPORTED
+    }
+    if kmt_packet(data_va, required, true) is .Err(e) { return e }
+    if prop_type == 0u32 {
+        let _ = wr_u8(data_va, if state.kmt.props.type0_flag { 1u8 } else { 0u8 })
+        return ST_SUCCESS
+    }
+    if prop_type == 1u32 {
+        let _ = wr_bytes(data_va, state.kmt.props.type1.view_of())
+        return ST_SUCCESS
+    }
+    if prop_type == 2u32 {
+        let _ = wr_bytes(data_va, state.kmt.props.type2.view_of())
+        return ST_SUCCESS
+    }
+    if prop_type == 3u32 {
+        return ST_ACCESS_DENIED
+    }
+    if prop_type == 5u32 {
+        let _ = wr_u8(data_va, if state.kmt.props.boost_vsync_eligible { 1u8 } else { 0u8 })
+        return ST_SUCCESS
+    }
+    ST_INVALID_PARAMETER
+}

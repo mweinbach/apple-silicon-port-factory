@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{display74,display_more,font73}.rs
+// and Wine 12.0-rc2 include/wingdi.h, include/ntuser.h, and dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Adapter process enumeration & single-plane MPO (`display74.rs`, 3),
+/// CCD display configuration / DDC-CI / GDI DPI scaling (`display_more.rs`, 9),
+/// and DPI-dependent default GUI font plateau, device gamma ramps, and metafile
+/// rectangle conversion (`font73.rs`, 5).
+namespace win32_win32u_b
+
+// ---------------------------------------------------------------------------
+// display74.rs (3 exports)
+// ---------------------------------------------------------------------------
+
+priv const D74_ENUM_PROCESSES_SIZE: u64 = 24u64
+priv const D74_GET_PROCESS_LIST_SIZE: u64 = 24u64
+priv const D74_CHECK_SINGLE_MPO_SIZE: u64 = 48u64
+priv const D74_MPO_PLANE3_SIZE: u64 = 32u64
+priv const D74_MPO_ATTRS3_SIZE: u64 = 88u64
+priv const D74_MAX_ENUM_PROCESSES: u64 = 0x3FFF_FFFFu64
+priv const PROCESS_QUERY_INFORMATION: u32 = 0x0400u32
+priv const MPO_SINGLE_PLANE_FLAG: u32 = 0x4u32
+
+priv fn d74_read(
+    va: u64, n: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !guest_valid(va, n, false) { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(b) = rd_bytes(va, n) else { return .Err(ST_INVALID_PARAMETER) }
+    .Ok(move b)
+}
+
+priv fn d74_write(
+    va: u64, bytes: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !guest_valid(va, bytes.len(), true) { return .Err(ST_INVALID_PARAMETER) }
+    if !wr_bytes(va, bytes) { return .Err(ST_INVALID_PARAMETER) }
+    .Ok(())
+}
+
+priv fn d74_validate_active_luid(luid: u64) -> Result<(), i32> needs { Win32uBHost } {
+    let cur = Win32uBHost.dxgi_adapter_luid()
+    if luid == 0u64 || cur == 0u64 || luid != cur {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn fn_nt_dxgk_enum_processes(
+    state: Win32uBState, desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    finish_status(d74_enum_processes(state, desc))
+}
+
+priv fn d74_enum_processes(
+    state: Win32uBState, desc: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let raw = match d74_read(desc, D74_ENUM_PROCESSES_SIZE) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let rv = raw.view_of()
+    let luid = le_u64(rv, 0u64)
+    let out_pids = le_u64(rv, 8u64)
+    let capacity = le_u64(rv, 16u64)
+    if d74_validate_active_luid(luid) is .Err(e) { return .Err(e) }
+    if capacity > D74_MAX_ENUM_PROCESSES { return .Err(ST_INVALID_PARAMETER) }
+    let attached = Win32uBHost.adapter_has_open_luid(luid) || kmt_has_device_for_luid(state, luid)
+    let total: u64 = if attached { 1u64 } else { 0u64 }
+    let tb = Vec.zeroed_u8(8u64)
+    put_le_u64(mut tb.view_of_mut(), 0u64, total)
+    if out_pids == 0u64 || capacity < total {
+        if d74_write(desc + 16u64, tb.view_of()) is .Err(e) { return .Err(e) }
+        return .Err(ST_BUFFER_TOO_SMALL)
+    }
+    if attached {
+        let pb = Vec.zeroed_u8(4u64)
+        put_le_u32(mut pb.view_of_mut(), 0u64, Win32uBHost.current_pid())
+        if d74_write(out_pids, pb.view_of()) is .Err(e) { return .Err(e) }
+    }
+    d74_write(desc + 16u64, tb.view_of())
+}
+
+priv fn fn_nt_dxgk_get_process_list(
+    state: Win32uBState, desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    finish_status(d74_get_process_list(state, desc))
+}
+
+priv fn d74_get_process_list(
+    state: Win32uBState, desc: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let raw = match d74_read(desc, D74_GET_PROCESS_LIST_SIZE) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let rv = raw.view_of()
+    let luid = le_u64(rv, 0u64)
+    let desired = le_u32(rv, 8u64)
+    let capacity = le_u32(rv, 12u64)
+    let out_handles = le_u64(rv, 16u64)
+    if desired != PROCESS_QUERY_INFORMATION { return .Err(ST_INVALID_PARAMETER) }
+    if d74_validate_active_luid(luid) is .Err(e) { return .Err(e) }
+    let render_ready = kmt_has_device_for_luid(state, luid)
+    let attached = render_ready || Win32uBHost.adapter_has_open_luid(luid)
+    let total: u32 = if attached { 1u32 } else { 0u32 }
+    if out_handles == 0u64 || capacity < total {
+        let tb = Vec.zeroed_u8(4u64)
+        put_le_u32(mut tb.view_of_mut(), 0u64, total)
+        if d74_write(desc + 12u64, tb.view_of()) is .Err(e) { return .Err(e) }
+        return .Err(ST_BUFFER_TOO_SMALL)
+    }
+    if !render_ready {
+        let zb = Vec.zeroed_u8(4u64)
+        return d74_write(desc + 12u64, zb.view_of())
+    }
+    if (out_handles < desc + D74_GET_PROCESS_LIST_SIZE && sat_add_u64(out_handles, 8u64) > desc)
+        || !guest_valid(desc + 12u64, 4u64, true)
+        || !guest_valid(out_handles, 8u64, true)
+    {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    let saved = get_last_error()
+    let handle = Win32uBHost.open_process(PROCESS_QUERY_INFORMATION, WIN_FALSE, Win32uBHost.current_pid())
+    set_last_error(saved)
+    if handle == 0u64 { return .Err(ST_NO_MEMORY) }
+    let hb = Vec.zeroed_u8(8u64)
+    put_le_u64(mut hb.view_of_mut(), 0u64, handle)
+    let ob = Vec.zeroed_u8(4u64)
+    put_le_u32(mut ob.view_of_mut(), 0u64, 1u32)
+    if d74_write(out_handles, hb.view_of()).is_err() || d74_write(desc + 12u64, ob.view_of()).is_err() {
+        let _ = Win32uBHost.close_handle(handle)
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn fn_nt_dxgk_check_single_plane_mpo(
+    state: Win32uBState, desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    finish_status(d74_check_single_mpo(state, desc))
+}
+
+priv fn d74_check_single_mpo(
+    state: Win32uBState, desc: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let raw = match d74_read(desc, D74_CHECK_SINGLE_MPO_SIZE) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let rv = raw.view_of()
+    let h_device = le_u32(rv, 4u64)
+    let plane_count = le_u32(rv, 8u64)
+    let pp_planes = le_u64(rv, 16u64)
+    let post_comp = le_u32(rv, 24u64)
+    if plane_count != 1u32 || post_comp != 0u32 { return .Err(ST_INVALID_PARAMETER) }
+    let pp = match d74_read(pp_planes, 8u64) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let plane_ptr = le_u64(pp.view_of(), 0u64)
+    let plane = match d74_read(plane_ptr, D74_MPO_PLANE3_SIZE) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let attrs_ptr = le_u64(plane.view_of(), 24u64)
+    let attrs = match d74_read(attrs_ptr, D74_MPO_ATTRS3_SIZE) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if (le_u32(attrs.view_of(), 0u64) & MPO_SINGLE_PLANE_FLAG) == 0u32 {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    if kmt_check_device(state, h_device) is .Err(e) { return .Err(e) }
+    let zeros = Vec.zeroed_u8(8u64)
+    d74_write(desc + 40u64, zeros.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// display_more.rs (9 exports)
+// ---------------------------------------------------------------------------
+
+priv const OBJ_DC: u32 = 3u32
+priv const OBJ_FONT: u32 = 6u32
+priv const OBJ_MEMDC: u32 = 10u32
+priv const DPI_GDI_SCALED: u32 = 0x4000_0000u32
+priv const MAX_SCALE_VALUES: u64 = 0x10_0000u64
+
+priv fn fn_nt_user_set_monitor_work_area(
+    hmon: u64, work_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let shell_h = Win32uBHost.call_user(.GetShellWindow, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let .Some(shell) = Win32uBHost.window_snap(shell_h) else { return ST_ACCESS_DENIED }
+    if shell.tid != Win32uBHost.current_tid() || shell.destroying {
+        return ST_ACCESS_DENIED
+    }
+    let .Some(bytes) = kguest_read(work_va, 16u64) else { return ST_ACCESS_VIOLATION }
+    let bv = bytes.view_of()
+    let rect = Rect.new(le_i32(bv, 0u64), le_i32(bv, 4u64), le_i32(bv, 8u64), le_i32(bv, 12u64))
+    if rect.left >= rect.right || rect.top >= rect.bottom {
+        return ST_INVALID_PARAMETER
+    }
+    match Win32uBHost.monitor_set_work_area(hmon, rect) {
+        .Some(true) => ST_SUCCESS
+        .Some(false) => ST_INVALID_PARAMETER
+        .None => ST_INVALID_HANDLE
+    }
+}
+
+priv fn fn_nt_user_get_owner_transformed_monitor_rect(
+    hwnd: u64, hmon: u64, flags: i32, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else { return 0u32 }
+    let .Some(rect) = Win32uBHost.monitor_bounds(hmon) else { return 0u32 }
+    if w.destroying || flags != 0i32 { return 0u32 }
+    let handles: [u64; 2] = [hwnd, w.owner]
+    for i in 0u64..2u64 {
+        let h = handles[i]
+        if h != 0u64 {
+            let ctx = Win32uBHost.call_user(.GetWindowDpiAwarenessContext, h, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let aw = to_i32(Win32uBHost.call_user(.GetAwarenessFromDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64))
+            if aw != 2i32 { return 0u32 }
+        }
+    }
+    if !guest_io_ok(out_va, 16u64, true) { return 0u32 }
+    let out = Vec.zeroed_u8(16u64)
+    put_le_i32(mut out.view_of_mut(), 0u64, rect.left)
+    put_le_i32(mut out.view_of_mut(), 4u64, rect.top)
+    put_le_i32(mut out.view_of_mut(), 8u64, rect.right)
+    put_le_i32(mut out.view_of_mut(), 12u64, rect.bottom)
+    if wr_bytes(out_va, out.view_of()) { 1u32 } else { 0u32 }
+}
+
+priv fn dpi_to_gdi_scale(dpi: u32) -> i32 {
+    let d = max_u32(dpi, 96u32).to_u64()
+    ((d + 95u64) / 96u64).to_i32()
+}
+
+priv fn dc_dpi_scale(hdc: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hdc == 0u64 { return .None }
+    let saved = get_last_error()
+    let ty = to_u32(Win32uBHost.call_gdi(.GetObjectType, hdc, 0u64, 0u64, 0u64, 0u64))
+    set_last_error(saved)
+    if ty != OBJ_DC && ty != OBJ_MEMDC { return .None }
+    let hwnd = Win32uBHost.call_gdi(.DcWindowHandle, hdc, 0u64, 0u64, 0u64, 0u64)
+    if hwnd != 0u64 && hwnd != DESKTOP_HWND {
+        let saved_ctx = get_last_error()
+        let ctx = to_u32(Win32uBHost.call_user(.GetWindowDpiAwarenessContext, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+        set_last_error(saved_ctx)
+        if (ctx & DPI_GDI_SCALED) != 0u32 {
+            return .Some(dpi_to_gdi_scale(Win32uBHost.monitor_dpi_for_window(hwnd)))
+        }
+        return .Some(1i32)
+    }
+    let tctx = to_u32(Win32uBHost.call_user(.GetThreadDpiAwarenessContext, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    if (tctx & DPI_GDI_SCALED) != 0u32 {
+        let dpi = if Win32uBHost.gdi_display_dc_source(hdc) is .Some(src) {
+            Win32uBHost.monitor_dpi_for_source(src.to_u64()) ?? Win32uBHost.monitor_primary_dpi()
+        } else {
+            Win32uBHost.monitor_primary_dpi()
+        }
+        return .Some(dpi_to_gdi_scale(dpi))
+    }
+    .Some(1i32)
+}
+
+priv fn fn_nt_user_set_display_config(
+    num_paths: u32, paths_va: u64, num_modes: u32, modes_va: u64, flags: u32,
+) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(
+        .SetDisplayConfig, num_paths.to_u64(), paths_va, num_modes.to_u64(), modes_va, flags.to_u64(), 0u64,
+    ))
+}
+
+priv fn fn_nt_user_display_config_set_device_info(packet_va: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.NtDisplayConfigSetDeviceInfo, packet_va, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_gdi_ddcci_save_current_settings(
+    hmonitor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved = get_last_error()
+    let ok = Win32uBHost.dxva2_save_current_monitor_settings(hmonitor)
+    let err_code = get_last_error()
+    set_last_error(saved)
+    if ok != WIN_FALSE {
+        ST_SUCCESS
+    } else if err_code == ERR_INVALID_HANDLE {
+        ST_INVALID_HANDLE
+    } else {
+        ST_INVALID_PARAMETER
+    }
+}
+
+priv fn fn_nt_gdi_get_dc_dpi_scale_value(
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    dc_dpi_scale(hdc) ?? 0i32
+}
+
+priv fn fn_nt_gdi_get_bitmap_dpi_scale_value(
+    hbm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hbm == 0u64 { return 1i32 }
+    let hdc = Win32uBHost.call_gdi(.DcForBitmap, hbm, 0u64, 0u64, 0u64, 0u64)
+    if hdc == 0u64 { return 1i32 }
+    dc_dpi_scale(hdc) ?? 1i32
+}
+
+priv fn fn_nt_gdi_scale_rgn(
+    hdc: u64, hrgn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(scale) = dc_dpi_scale(hdc) else { return WIN_FALSE }
+    let .Some(rgn) = Win32uBHost.gdi_snapshot_region(hrgn) else { return WIN_FALSE }
+    if scale <= 1i32 || rgn.rects.is_empty() { return WIN_TRUE }
+    let ext_l = std.i32.MAX
+    let ext_t = std.i32.MAX
+    let ext_r = std.i32.MIN
+    let ext_b = std.i32.MIN
+    let scaled = Vec.with_capacity<Rect>(rgn.rects.len())
+    for i in 0u64..rgn.rects.len() {
+        let rc = rgn.rects[i]
+        let .Some(l) = checked_mul_i32(rc.left, scale) else { return WIN_FALSE }
+        let .Some(t) = checked_mul_i32(rc.top, scale) else { return WIN_FALSE }
+        let .Some(r) = checked_mul_i32(rc.right, scale) else { return WIN_FALSE }
+        let .Some(b) = checked_mul_i32(rc.bottom, scale) else { return WIN_FALSE }
+        scaled.push(Rect.new(l, t, r, b))
+        ext_l = min_i32(ext_l, l)
+        ext_t = min_i32(ext_t, t)
+        ext_r = max_i32(ext_r, r)
+        ext_b = max_i32(ext_b, b)
+    }
+    let next = RegionData { extents: Rect.new(ext_l, ext_t, ext_r, ext_b), rects: move scaled }
+    ret_bool(Win32uBHost.gdi_replace_region(hrgn, next) != 0i32)
+}
+
+priv fn fn_nt_gdi_scale_values(
+    hdc: u64, values_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(scale) = dc_dpi_scale(hdc) else { return WIN_FALSE }
+    let n = count.to_u64()
+    if n == 0u64 { return WIN_TRUE }
+    let .Some(bytes) = checked_mul64(n, 4u64) else { return WIN_FALSE }
+    if n > MAX_SCALE_VALUES || !guest_valid(values_va, bytes, false) || !guest_valid(values_va, bytes, true) {
+        return WIN_FALSE
+    }
+    let tmp = Vec.with_capacity<i32>(n)
+    for i in 0u64..n {
+        let .Some(raw) = rd_u32(values_va + (i * 4u64)) else { return WIN_FALSE }
+        let .Some(sv) = checked_mul_i32(raw.cast_signed(), scale) else { return WIN_FALSE }
+        tmp.push(sv)
+    }
+    if scale > 1i32 {
+        for i in 0u64..n {
+            if !wr_u32(values_va + (i * 4u64), tmp[i].cast_unsigned()) { return WIN_FALSE }
+        }
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// font73.rs (5 exports + `default_gui_font_for_current_thread` pub helper)
+// ---------------------------------------------------------------------------
+
+priv const PLATEAU_MIN_DPI: i32 = 120i32
+priv const PLATEAU_MAX_DPI: i32 = 480i32
+priv const PLATEAU_STEP: i32 = 24i32
+priv const TECHNOLOGY_CAP: u64 = 2u64
+priv const DT_RASDISPLAY: i32 = 1i32
+priv const GAMMA_RAMP_ENTRIES: u64 = 768u64
+priv const GAMMA_RAMP_BYTES: u64 = 1536u64
+priv const GAMMA_RANGE_DELTA: i32 = 0x8000i32
+priv const XFORM_WORLD_TO_DEVICE: u32 = 0x204u32
+priv const XFORM_DEVICE_TO_WORLD: u32 = 0x402u32
+priv const FIX_ONE_PIXEL: i32 = 16i32
+priv const LOGFONTW_BYTES: u64 = 92u64
+
+priv fn plateau_slot(dpi: i32) -> Option<u64> {
+    if dpi == 96i32 || dpi < PLATEAU_MIN_DPI || dpi > PLATEAU_MAX_DPI || (dpi % PLATEAU_STEP) != 0i32 {
+        return .None
+    }
+    .Some(((dpi - PLATEAU_MIN_DPI) / PLATEAU_STEP).to_u64())
+}
+
+priv fn encode_default_gui_logfontw(dpi: i32) -> Vec<u8> {
+    let lf = Vec.zeroed_u8(LOGFONTW_BYTES)
+    let h = 0i32 - ((8i32 * dpi + 36i32) / 72i32)
+    put_le_i32(mut lf.view_of_mut(), 0u64, h)
+    put_le_i32(mut lf.view_of_mut(), 16u64, 400i32)
+    lf[27u64] = 2u8
+    write_wide_field(mut lf.view_of_mut(), 28u64, 32u64, "Segoe UI")
+    move lf
+}
+
+priv fn is_live_font(hfont: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hfont == 0u64 { return false }
+    let saved = get_last_error()
+    let ok = to_u32(Win32uBHost.call_gdi(.GetObjectType, hfont, 0u64, 0u64, 0u64, 0u64)) == OBJ_FONT
+    set_last_error(saved)
+    ok
+}
+
+priv fn ensure_dpi_dep_default_gui_font(
+    mut state: Win32uBState, dpi: i32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let slot = plateau_slot(dpi)?
+    if slot >= state.plateau_fonts.len() { return .None }
+    let existing = state.plateau_fonts[slot]
+    if is_live_font(existing) { return .Some(existing) }
+    let saved = get_last_error()
+    let lf = encode_default_gui_logfontw(dpi)
+    let lf_va = scratch_bytes(mut state, lf.view_of())
+    if lf_va == 0u64 {
+        set_last_error(saved)
+        return .None
+    }
+    let hfont = Win32uBHost.call_gdi(.CreateFontIndirectW, lf_va, 0u64, 0u64, 0u64, 0u64)
+    scratch_free(mut state, lf_va)
+    set_last_error(saved)
+    if hfont != 0u64 {
+        let _ = Win32uBHost.call_gdi(.SetSystemObject, hfont, 1u64, 0u64, 0u64, 0u64)
+        state.plateau_fonts[slot] = hfont
+        .Some(hfont)
+    } else {
+        .None
+    }
+}
+
+/// Cross-package hook for `gdi32::GetStockObject(DEFAULT_GUI_FONT)`.
+pub fn default_gui_font_for_current_thread(
+    mut state: Win32uBState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return .None }
+    let saved = get_last_error()
+    let ctx = Win32uBHost.call_user(.GetThreadDpiAwarenessContext, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let awareness = to_i32(Win32uBHost.call_user(.GetAwarenessFromDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64))
+    let res: Option<u64> = if awareness <= 0i32 {
+        .None
+    } else {
+        let ctx_dpi = to_u32(Win32uBHost.call_user(.GetDpiFromDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let dpi = if ctx_dpi != 0u32 { ctx_dpi } else { Win32uBHost.window_dpi() }
+        ensure_dpi_dep_default_gui_font(mut state, dpi.cast_signed())
+    }
+    set_last_error(saved)
+    res
+}
+
+priv fn fn_nt_gdi_ensure_dpi_dep_default_gui_font_for_plateau(
+    mut state: Win32uBState, dpi: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let _ = ensure_dpi_dep_default_gui_font(mut state, dpi)
+    0i32
+}
+
+priv fn is_direct_display_dc(hdc: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hdc == 0u64 { return false }
+    let saved = get_last_error()
+    let ty = to_u32(Win32uBHost.call_gdi(.GetObjectType, hdc, 0u64, 0u64, 0u64, 0u64))
+    let ok = ty == OBJ_DC
+        && to_i32(Win32uBHost.call_gdi(.GetDeviceCaps, hdc, TECHNOLOGY_CAP, 0u64, 0u64, 0u64)) == DT_RASDISPLAY
+    set_last_error(saved)
+    ok
+}
+
+priv fn is_identity_gamma_ramp(ramp: [u16]) -> bool {
+    for ch in 0u64..3u64 {
+        let base = ch * 256u64
+        for i in 0u64..256u64 {
+            if ramp[base + i] != (i.to_u16() << 8u16) { return false }
+        }
+    }
+    true
+}
+
+priv fn gamma_ramp_in_range(ramp: [u16]) -> bool {
+    for ch in 0u64..3u64 {
+        let base = ch * 256u64
+        for i in 0u64..256u64 {
+            let ideal = i.to_i32() << 8i32
+            let val = ramp[base + i].to_i32()
+            if val < ideal - GAMMA_RANGE_DELTA || val > ideal + GAMMA_RANGE_DELTA {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn fn_nt_gdi_get_gamma_ramp_capability(
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    ret_bool(is_direct_display_dc(hdc))
+}
+
+priv fn fn_nt_gdi_set_private_device_gamma_ramp(
+    hdc: u64, ramp_va: u64, check_range: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if ramp_va == 0u64 || !guest_valid(ramp_va, GAMMA_RAMP_BYTES, false) { return WIN_FALSE }
+    let .Some(raw) = rd_bytes(ramp_va, GAMMA_RAMP_BYTES) else { return WIN_FALSE }
+    if !is_direct_display_dc(hdc) { return WIN_FALSE }
+    let table = Vec.with_capacity<u16>(GAMMA_RAMP_ENTRIES)
+    let rv = raw.view_of()
+    for i in 0u64..GAMMA_RAMP_ENTRIES {
+        table.push(le_u16(rv, i * 2u64))
+    }
+    if check_range != WIN_FALSE && !gamma_ramp_in_range(table.view_of()) {
+        return WIN_FALSE
+    }
+    if is_identity_gamma_ramp(table.view_of()) {
+        Win32uBHost.gdi_set_private_gamma_ramp(hdc, false, [])
+    } else {
+        Win32uBHost.gdi_set_private_gamma_ramp(hdc, true, table.view_of())
+    }
+}
+
+priv fn fn_nt_gdi_get_applied_device_gamma_ramp(
+    hdc: u64, ramp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if ramp_va == 0u64 || !is_direct_display_dc(hdc) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some((pub_r, priv_opt)) = Win32uBHost.gdi_gamma_ramps(hdc) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if pub_r.len() != GAMMA_RAMP_ENTRIES {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let raw = Vec.zeroed_u8(GAMMA_RAMP_BYTES)
+    if priv_opt is .Some(pr) {
+        if pr.len() != GAMMA_RAMP_ENTRIES {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        for ch in 0u64..3u64 {
+            let base = ch * 256u64
+            for i in 0u64..256u64 {
+                let idx = (pub_r[base + i] >> 8u16).to_u64()
+                put_le_u16(mut raw.view_of_mut(), (base + i) * 2u64, pr[base + idx])
+            }
+        }
+    } else {
+        for i in 0u64..GAMMA_RAMP_ENTRIES {
+            put_le_u16(mut raw.view_of_mut(), i * 2u64, pub_r[i])
+        }
+    }
+    if !guest_valid(ramp_va, GAMMA_RAMP_BYTES, true) || !wr_bytes(ramp_va, raw.view_of()) {
+        return fail_bool(ERR_CANTWRITE)
+    }
+    WIN_TRUE
+}
+
+priv fn f64_to_checked_i32(v: f64) -> Option<i32> {
+    if !std.f64.is_finite(v) || v < -2147483648.0 || v > 2147483647.0 {
+        return .None
+    }
+    .Some(v.to_i64().to_i32())
+}
+
+priv fn xform_to_pointfix(xf: XForm, x: i32, y: i32) -> Option<(i32, i32)> {
+    let m11 = std.f32.from_bits(xf.m11_bits).to_f64()
+    let m12 = std.f32.from_bits(xf.m12_bits).to_f64()
+    let m21 = std.f32.from_bits(xf.m21_bits).to_f64()
+    let m22 = std.f32.from_bits(xf.m22_bits).to_f64()
+    let dx0 = std.f32.from_bits(xf.dx_bits).to_f64()
+    let dy0 = std.f32.from_bits(xf.dy_bits).to_f64()
+    let dx = (x.to_f64() * m11) + (y.to_f64() * m21) + dx0
+    let dy = (x.to_f64() * m12) + (y.to_f64() * m22) + dy0
+    let fx = f64_to_checked_i32(std.f64.floor(dx * 16.0 + 0.5))?
+    let fy = f64_to_checked_i32(std.f64.floor(dy * 16.0 + 0.5))?
+    .Some((fx, fy))
+}
+
+priv fn pointfix_to_pointl(xf: XForm, fx: i32, fy: i32) -> Option<(i32, i32)> {
+    let m11 = std.f32.from_bits(xf.m11_bits).to_f64()
+    let m12 = std.f32.from_bits(xf.m12_bits).to_f64()
+    let m21 = std.f32.from_bits(xf.m21_bits).to_f64()
+    let m22 = std.f32.from_bits(xf.m22_bits).to_f64()
+    let dx0 = std.f32.from_bits(xf.dx_bits).to_f64()
+    let dy0 = std.f32.from_bits(xf.dy_bits).to_f64()
+    let dx = fx.to_f64() / 16.0
+    let dy = fy.to_f64() / 16.0
+    let lx = f64_to_checked_i32(std.f64.floor((dx * m11) + (dy * m21) + dx0 + 0.5))?
+    let ly = f64_to_checked_i32(std.f64.floor((dx * m12) + (dy * m22) + dy0 + 0.5))?
+    .Some((lx, ly))
+}
+
+priv fn fn_nt_gdi_convert_metafile_rect(
+    hdc: u64, prect: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if prect == 0u64 || !guest_valid(prect, 16u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(raw) = rd_bytes(prect, 16u64) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let rv = raw.view_of()
+    let left = le_i32(rv, 0u64)
+    let top = le_i32(rv, 4u64)
+    let right = le_i32(rv, 8u64)
+    let bottom = le_i32(rv, 12u64)
+    let saved = get_last_error()
+    let fwd_opt = Win32uBHost.gdi_get_transform(hdc, XFORM_WORLD_TO_DEVICE)
+    let inv_opt: Option<XForm> = if fwd_opt.is_some() {
+        Win32uBHost.gdi_get_transform(hdc, XFORM_DEVICE_TO_WORLD)
+    } else {
+        .None
+    }
+    set_last_error(saved)
+    let .Some(xf_fwd) = fwd_opt else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(xf_inv) = inv_opt else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some((x0a, y0a)) = xform_to_pointfix(xf_fwd, left, top) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some((x1a, y1a)) = xform_to_pointfix(xf_fwd, right, bottom) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let x0 = min_i32(x0a, x1a)
+    let x1_raw = max_i32(x0a, x1a)
+    let y0 = min_i32(y0a, y1a)
+    let y1_raw = max_i32(y0a, y1a)
+    let .Some(x1) = checked_sub_i32(x1_raw, FIX_ONE_PIXEL) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(y1) = checked_sub_i32(y1_raw, FIX_ONE_PIXEL) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let status = if x1 < x0 || y1 < y0 { 1i32 } else { 2i32 }
+    let .Some((ol, ot)) = pointfix_to_pointl(xf_inv, x0, y0) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some((or_x, ob)) = pointfix_to_pointl(xf_inv, x1, y1) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let out = Vec.zeroed_u8(16u64)
+    put_le_i32(mut out.view_of_mut(), 0u64, ol)
+    put_le_i32(mut out.view_of_mut(), 4u64, ot)
+    put_le_i32(mut out.view_of_mut(), 8u64, or_x)
+    put_le_i32(mut out.view_of_mut(), 12u64, ob)
+    if !guest_valid(prect, 16u64, true) || !wr_bytes(prect, out.view_of()) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    status
+}

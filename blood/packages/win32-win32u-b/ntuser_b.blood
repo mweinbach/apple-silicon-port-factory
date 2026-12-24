@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntuser_b.rs and Wine 12.0-rc2
+// dlls/user32/user32.spec and dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `ntuser_b` partition (`50` `NtUser*` syscalls covering window hierarchy/DPI,
+/// redraw/region/activation/properties, scrollbar/menu/ghost/IME, input
+/// injection/touch/hooks, and message queue/wait/thread/shutdown/desktop).
+namespace win32_win32u_b
+
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const SWP_NOSIZE: u32 = 0x0001u32
+priv const SWP_NOMOVE: u32 = 0x0002u32
+priv const SWP_NOZORDER: u32 = 0x0004u32
+priv const SWP_NOREDRAW: u32 = 0x0008u32
+priv const SWP_NOACTIVATE: u32 = 0x0010u32
+priv const SWP_FRAMECHANGED: u32 = 0x0020u32
+priv const SW_RESTORE: i32 = 9i32
+priv const RDW_INVALIDATE: u64 = 0x0001u64
+priv const RDW_ALLCHILDREN: u64 = 0x0080u64
+priv const RDW_UPDATENOW: u64 = 0x0100u64
+priv const RDW_FRAME: u64 = 0x0400u64
+priv const DC_NOSENDMSG: u32 = 0x2000u32
+priv const SV_SET: u32 = 0x0001u32
+priv const SV_ALL: u32 = 0x001Fu32
+priv const RST_DONTATTACHQUEUE: u32 = 0x0001u32
+priv const THREAD_QUEUE_MERGE_DISABLE: u32 = 0x0001u32
+priv const SM_MOUSEPRESENT: u64 = 19u64
+priv const GA_ROOT: u64 = 2u64
+priv const MF_BYCOMMAND: u64 = 0x0000u64
+priv const SC_SIZE: u64 = 0xF000u64
+priv const SC_MINIMIZE: u64 = 0xF020u64
+priv const SC_MAXIMIZE: u64 = 0xF030u64
+priv const SC_RESTORE: u64 = 0xF120u64
+priv const UOI_NAME: u64 = 2u64
+priv const DESKTOP_READ_WRITE_OBJECTS: u32 = 0x0081u32
+priv const MWMO_INPUTAVAILABLE: u64 = 0x0004u64
+priv const WAIT_OBJECT_0: u32 = 0u32
+priv const WAIT_TIMEOUT_CODE: u32 = 258u32
+priv const MAX_INJECT_COUNT: u32 = 256u32
+priv const INPUT_STRIDE: u64 = 40u64
+priv const KEYBDINPUT_SIZE: u64 = 24u64
+priv const MOUSEINPUT_SIZE: u64 = 32u64
+priv const MAX_PROP_CHARS: u64 = 255u64
+priv const MAX_REASON_CHARS: u64 = 32768u64
+
+priv fn mul_div_round_u32(value: i32, num: u32, den: u32) -> Option<i32> {
+    if num == 0u32 || den == 0u32 { return .None }
+    let prod = value.to_i64() * num.to_i64()
+    let half = (den / 2u32).to_i64()
+    let rounded = if prod < 0i64 { prod - half } else { prod + half }
+    let q = rounded / den.to_i64()
+    if q < -2147483648i64 || q > 2147483647i64 { return .None }
+    .Some(q.to_i32())
+}
+
+priv fn resolve_context_dpi(ctx: u64, mon_dpi: Option<u32>) -> Option<u32> needs { Win32uBHost } {
+    if to_i32(Win32uBHost.call_user(.IsValidDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE {
+        return .None
+    }
+    let aw = to_i32(Win32uBHost.call_user(.GetAwarenessFromDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64))
+    match aw {
+        0i32 => .Some(96u32)
+        1i32 => {
+            let d = to_u32(Win32uBHost.call_user(.GetDpiFromDpiAwarenessContext, ctx, 0u64, 0u64, 0u64, 0u64, 0u64))
+            .Some(if d != 0u32 { d } else { Win32uBHost.window_dpi() })
+        }
+        2i32 => .Some(mon_dpi ?? Win32uBHost.window_dpi())
+        _ => .None
+    }
+}
+
+priv fn resolve_transform_dpis(
+    from_ctx: u64, to_ctx: u64, hmon: u64,
+) -> Result<(u32, u32), u32> needs { Win32uBHost } {
+    let mon_dpi: Option<u32> = if hmon != 0u64 {
+        let .Some(d) = Win32uBHost.monitor_dpi_for_monitor(hmon) else {
+            return .Err(ERR_INVALID_MONITOR_HANDLE)
+        }
+        .Some(d)
+    } else {
+        .None
+    }
+    let .Some(fd) = resolve_context_dpi(from_ctx, mon_dpi) else { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(td) = resolve_context_dpi(to_ctx, mon_dpi) else { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok((fd, td))
+}
+
+// Group 1: Window Hierarchy, DPI & Coordinate Transforms (9)
+
+priv fn fn_nt_user_is_top_level_window(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hwnd == DESKTOP_HWND { return WIN_FALSE }
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    ret_bool(!w.message_only && w.parent == 0u64 && (w.style & WS_CHILD) == 0u32)
+}
+
+priv fn fn_nt_user_is_nc_dpi_scaling_enabled(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.IsNonClientDpiScalingEnabled, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_is_window_broadcasting_dpi_to_children(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.IsWindowBroadcastingDpiToChildren, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_is_window_gdi_scaled_dpi_msg_enabled(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.IsWindowGDIScaledDpiMessageEnabled, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_logical_to_physical_dpi_point(hwnd: u64, pt_va: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.LogicalToPhysicalDpiPointForWindow, hwnd, pt_va, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_physical_to_logical_dpi_point(hwnd: u64, pt_va: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.PhysicalToLogicalDpiPointForWindow, hwnd, pt_va, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_transform_point(
+    pt_va: u64, from_ctx: u64, to_ctx: u64, hmon: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if pt_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(pt_va, 8u64, false) || !guest_valid(pt_va, 8u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let (fd, td) = match resolve_transform_dpis(from_ctx, to_ctx, hmon) {
+        .Ok(p) => p
+        .Err(code) => { return fail_bool(code) }
+    }
+    let .Some(rx) = rd_u32(pt_va) else { return fail_bool(ERR_NOACCESS) }
+    let .Some(ry) = rd_u32(pt_va + 4u64) else { return fail_bool(ERR_NOACCESS) }
+    if fd == td { return WIN_TRUE }
+    let .Some(nx) = mul_div_round_u32(rx.cast_signed(), td, fd) else {
+        return fail_bool(ERR_ARITHMETIC_OVERFLOW)
+    }
+    let .Some(ny) = mul_div_round_u32(ry.cast_signed(), td, fd) else {
+        return fail_bool(ERR_ARITHMETIC_OVERFLOW)
+    }
+    if !wr_u32(pt_va, nx.cast_unsigned()) || !wr_u32(pt_va + 4u64, ny.cast_unsigned()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_transform_rect(
+    rc_va: u64, from_ctx: u64, to_ctx: u64, hmon: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if rc_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(rc_va, 16u64, false) || !guest_valid(rc_va, 16u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let (fd, td) = match resolve_transform_dpis(from_ctx, to_ctx, hmon) {
+        .Ok(p) => p
+        .Err(code) => { return fail_bool(code) }
+    }
+    let .Some(raw) = rd_bytes(rc_va, 16u64) else { return fail_bool(ERR_NOACCESS) }
+    if fd == td { return WIN_TRUE }
+    let rv = raw.view_of()
+    let .Some(l) = mul_div_round_u32(le_i32(rv, 0u64), td, fd) else { return fail_bool(ERR_ARITHMETIC_OVERFLOW) }
+    let .Some(t) = mul_div_round_u32(le_i32(rv, 4u64), td, fd) else { return fail_bool(ERR_ARITHMETIC_OVERFLOW) }
+    let .Some(r) = mul_div_round_u32(le_i32(rv, 8u64), td, fd) else { return fail_bool(ERR_ARITHMETIC_OVERFLOW) }
+    let .Some(b) = mul_div_round_u32(le_i32(rv, 12u64), td, fd) else { return fail_bool(ERR_ARITHMETIC_OVERFLOW) }
+    let out = Vec.zeroed_u8(16u64)
+    put_le_i32(mut out.view_of_mut(), 0u64, l)
+    put_le_i32(mut out.view_of_mut(), 4u64, t)
+    put_le_i32(mut out.view_of_mut(), 8u64, r)
+    put_le_i32(mut out.view_of_mut(), 12u64, b)
+    if !wr_bytes(rc_va, out.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_inherit_window_monitor(hwnd: u64, inherit: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.InheritWindowMonitor, hwnd, inherit, 0u64, 0u64, 0u64, 0u64))
+}
+
+// Group 2: Window State, Redraw, Region, Activation, Properties (12)
+
+priv fn fn_nt_user_set_window_rgn_ex(
+    hwnd: u64, hrgn: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if (flags & ~1u32) != 0u32 { return fail_bool(ERR_NOT_SUPPORTED) }
+    let redraw: u64 = if (flags & 1u32) != 0u32 { 1u64 } else { 0u64 }
+    to_i32(Win32uBHost.call_user(.SetWindowRgn, hwnd, hrgn, redraw, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_redraw_frame(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    Win32uBHost.user_set_window_pos(
+        hwnd, 0u64, 0i32, 0i32, 0i32, 0i32,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+}
+
+priv fn fn_nt_user_redraw_title(
+    hwnd: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    Win32uBHost.window_invalidate_frame(hwnd)
+    if (flags & DC_NOSENDMSG) == 0u32 {
+        let _ = Win32uBHost.call_user(.RedrawWindow, hwnd, 0u64, 0u64, RDW_FRAME | RDW_INVALIDATE, 0u64, 0u64)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_update_client_rect(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    Win32uBHost.user_set_window_pos(
+        hwnd, 0u64, 0i32, 0i32, 0i32, 0i32,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
+    )
+}
+
+priv fn fn_nt_user_update_windows(
+    hwnd: u64, hrgn: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hwnd != 0u64 && hwnd != DESKTOP_HWND && !Win32uBHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    to_i32(Win32uBHost.call_user(.RedrawWindow, hwnd, 0u64, hrgn, RDW_UPDATENOW | RDW_ALLCHILDREN, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_switch_to_this_window(
+    hwnd: u64, alt_tab: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if alt_tab == WIN_FALSE {
+        let fg = Win32uBHost.call_user(.GetForegroundWindow, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if fg != 0u64 && fg != hwnd {
+            if Win32uBHost.window_snap(fg) is .Some(w) {
+                if !w.topmost {
+                    let _ = Win32uBHost.user_set_window_pos(
+                        fg, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                }
+            }
+        }
+        let _ = Win32uBHost.call_user(.SetActiveWindow, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = Win32uBHost.call_user(.SetForegroundWindow, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+    } else {
+        let _ = Win32uBHost.call_user(.SetForegroundWindow, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = Win32uBHost.call_user(.BringWindowToTop, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if to_i32(Win32uBHost.call_user(.IsIconic, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)) != WIN_FALSE {
+            let _ = Win32uBHost.call_user(.ShowWindow, hwnd, SW_RESTORE.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_visible(
+    hwnd: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if (flags & ~SV_ALL) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    Win32uBHost.window_set_visible(hwnd, (flags & SV_SET) != 0u32)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_child_window_no_activate(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.SetChildWindowNoActivate, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_set_prop2(
+    mut state: Win32uBState, hwnd: u64, prop_va: u64, data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if prop_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(prop_va, 16u64, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(us) = rd_bytes(prop_va, 16u64) else { return fail_bool(ERR_NOACCESS) }
+    let uv = us.view_of()
+    let len = le_u16(uv, 0u64)
+    let max_len = le_u16(uv, 2u64)
+    let buf_va = le_u64(uv, 8u64)
+    let byte_len = len.to_u64()
+    if byte_len == 0u64 || (byte_len & 1u64) != 0u64 || len > max_len || (byte_len / 2u64) > MAX_PROP_CHARS || buf_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(buf_va, byte_len, false) { return fail_bool(ERR_NOACCESS) }
+    let count = byte_len / 2u64
+    let wide = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let .Some(ch) = rd_u16(buf_va + (i * 2u64)) else { return fail_bool(ERR_NOACCESS) }
+        if ch == 0u16 { break }
+        wide.push(ch)
+    }
+    if wide.is_empty() { return fail_bool(ERR_INVALID_PARAMETER) }
+    let s_va = scratch_wide_z(mut state, wide.view_of())
+    if s_va == 0u64 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+    let rc = to_i32(Win32uBHost.call_user(.SetPropW, hwnd, s_va, data, 0u64, 0u64, 0u64))
+    scratch_free(mut state, s_va)
+    rc
+}
+
+priv fn fn_nt_user_suppress_window_display_change(hwnd: u64, suppress: i32) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.SuppressDisplayChange, hwnd, suppress.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_is_window_display_change_suppressed(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.IsDisplayChangeSuppressed, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+// Group 3: Scrollbar, Menu, Ghost & IME (8)
+
+priv fn fn_nt_user_sb_get_parms(
+    hwnd: u64, bar: i32, sb_data_va: u64, si_va: u64,
+) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.SBGetParms, hwnd, bar.cast_unsigned().to_u64(), sb_data_va, si_va, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_paint_menu_bar(
+    mut state: Win32uBState, hwnd: u64, hdc: u64, left: i32, right: i32, top: i32, _flags: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    if hdc == 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let menu = Win32uBHost.call_user(.GetMenu, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if menu == 0u64 { return 0u32 }
+    let width = w.rect.width()
+    let r_right = sat_sub_i32(width, right)
+    if r_right <= left { return 0u32 }
+    let rc_va = scratch_alloc(mut state, 16u64, true)
+    if rc_va == 0u64 { return 0u32 }
+    let _ = wr_u32(rc_va, left.cast_unsigned())
+    let _ = wr_u32(rc_va + 4u64, top.cast_unsigned())
+    let _ = wr_u32(rc_va + 8u64, r_right.cast_unsigned())
+    let _ = wr_u32(rc_va + 12u64, 0u32)
+    let h = to_u32(Win32uBHost.call_user(.DrawMenuBarTemp, hwnd, hdc, rc_va, menu, 0u64, 0u64))
+    scratch_free(mut state, rc_va)
+    h
+}
+
+priv fn fn_nt_user_set_sys_menu(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    ret_bool(Win32uBHost.call_user(.GetSystemMenu, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64)
+}
+
+priv fn fn_nt_user_set_dialog_system_menu(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !Win32uBHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let menu = Win32uBHost.call_user(.GetSystemMenu, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if menu == 0u64 { return WIN_FALSE }
+    let cmds: [u64; 4] = [SC_SIZE, SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE]
+    for i in 0u64..4u64 {
+        let _ = Win32uBHost.call_user(.DeleteMenu, menu, cmds[i], MF_BYCOMMAND, 0u64, 0u64, 0u64)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_menu_flag_rtol(hmenu: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.SetMenuFlagRtl, hmenu, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_register_ghost_window(ghost: u64, hung: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.RegisterGhostWindow, ghost, hung, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_hung_window_from_ghost_window(hwnd: u64) -> u64 needs { Win32uBHost } {
+    Win32uBHost.call_user(.HungWindowFromGhost, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_nt_user_set_ime_owner_window(
+    ime_hwnd: u64, focus_hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(ime_w) = Win32uBHost.window_snap(ime_hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !require_imm() { return WIN_FALSE }
+    let def_ime = Win32uBHost.call_user(.ImmGetDefaultIMEWnd, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if !ascii_eq_ignore_case(ime_w.class_name, "IME") && ime_hwnd != def_ime {
+        return WIN_FALSE
+    }
+    if focus_hwnd == 0u64 {
+        Win32uBHost.window_set_owner(ime_hwnd, 0u64)
+        return WIN_TRUE
+    }
+    let .Some(focus_w) = Win32uBHost.window_snap(focus_hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if ascii_eq_ignore_case(focus_w.class_name, "IME") { return WIN_FALSE }
+    let root = Win32uBHost.call_user(.GetAncestor, focus_hwnd, GA_ROOT, 0u64, 0u64, 0u64, 0u64)
+    let target = if root == 0u64 { focus_hwnd } else { root }
+    let cur = target
+    for _ in 0u64..64u64 {
+        let .Some(node) = Win32uBHost.window_snap(cur) else { break }
+        if ascii_eq_ignore_case(node.class_name, "IME") || cur == ime_hwnd {
+            target = 0u64
+            break
+        }
+        if node.owner == 0u64 { break }
+        cur = node.owner
+    }
+    Win32uBHost.window_set_owner(ime_hwnd, target)
+    WIN_TRUE
+}
+
+// Group 4: Input Injection, Pointer, Touch, Mouse & Hooks (7)
+
+priv fn inject_packed_input(
+    mut state: Win32uBState, inputs_va: u64, count: u32, input_type: u32, elem_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if count == 0u32 || count > MAX_INJECT_COUNT || inputs_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let n = count.to_u64()
+    let bytes = n * elem_size
+    if !guest_valid(inputs_va, bytes, false) { return fail_bool(ERR_NOACCESS) }
+    let .Some(src) = rd_bytes(inputs_va, bytes) else { return fail_bool(ERR_NOACCESS) }
+    let packed = Vec.zeroed_u8(n * INPUT_STRIDE)
+    for i in 0u64..n {
+        let dst_off = i * INPUT_STRIDE
+        let src_off = i * elem_size
+        put_le_u32(mut packed.view_of_mut(), dst_off, input_type)
+        for j in 0u64..elem_size {
+            packed[dst_off + 8u64 + j] = src[src_off + j]
+        }
+    }
+    let p_va = scratch_bytes(mut state, packed.view_of())
+    if p_va == 0u64 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+    let sent = to_u32(Win32uBHost.call_user(.SendInput, n, p_va, INPUT_STRIDE, 0u64, 0u64, 0u64))
+    scratch_free(mut state, p_va)
+    ret_bool(sent == count)
+}
+
+priv fn fn_nt_user_inject_keyboard_input(
+    mut state: Win32uBState, inputs_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    inject_packed_input(mut state, inputs_va, count, 1u32, KEYBDINPUT_SIZE)
+}
+
+priv fn fn_nt_user_inject_mouse_input(
+    mut state: Win32uBState, inputs_va: u64, count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    inject_packed_input(mut state, inputs_va, count, 0u32, MOUSEINPUT_SIZE)
+}
+
+priv fn fn_nt_user_inject_pointer_input(device: u64, info_va: u64, count: u32) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.InjectSyntheticPointerInput, device, info_va, count.to_u64(), 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_remove_injection_device(
+    device: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved = get_last_error()
+    set_last_error(0u32)
+    let _ = Win32uBHost.call_user(.DestroySyntheticPointerDevice, device, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if get_last_error() == ERR_INVALID_HANDLE { return WIN_FALSE }
+    set_last_error(saved)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_modify_window_touch_capability(hwnd: u64, flags: u32, enable: i32) -> i32 needs { Win32uBHost } {
+    if enable != WIN_FALSE {
+        to_i32(Win32uBHost.call_user(.RegisterTouchWindow, hwnd, flags.to_u64(), 0u64, 0u64, 0u64, 0u64))
+    } else {
+        to_i32(Win32uBHost.call_user(.UnregisterTouchWindow, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+    }
+}
+
+priv fn fn_nt_user_is_mouse_input_enabled() -> i32 needs { Win32uBHost } {
+    let present = to_i32(Win32uBHost.call_user(.GetSystemMetrics, SM_MOUSEPRESENT, 0u64, 0u64, 0u64, 0u64, 0u64))
+    ret_bool(present != 0i32 && Win32uBHost.input_is_mouse_enabled_override())
+}
+
+priv fn fn_nt_user_set_windows_hook_aw(hook_id: i32, proc_va: u64, ansi: i32) -> u64 needs { Win32uBHost } {
+    let op: UserOp = if ansi != WIN_FALSE { .SetWindowsHookA } else { .SetWindowsHookW }
+    Win32uBHost.call_user(op, hook_id.cast_unsigned().to_u64(), proc_va, 0u64, 0u64, 0u64, 0u64)
+}
+
+// Group 5: Message Queue, Wait, Thread, Shutdown, Desktop & Tooltip (14)
+
+priv fn fn_nt_user_real_internal_get_message(
+    msg_va: u64, hwnd: u64, min_m: u32, max_m: u32, flags: u32, is_get: i32,
+) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(
+        .RealInternalGetMessage, msg_va, hwnd, min_m.to_u64(), max_m.to_u64(), flags.to_u64(),
+        is_get.cast_unsigned().to_u64(),
+    ))
+}
+
+priv fn fn_nt_user_real_wait_message_ex(
+    wake_mask: u32, timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let r = to_u32(Win32uBHost.call_user(
+        .MsgWaitForMultipleObjectsEx, 0u64, 0u64, timeout.to_u64(), wake_mask.to_u64(), 0u64, 0u64,
+    ))
+    if r == WAIT_OBJECT_0 { return WIN_TRUE }
+    if r == WAIT_TIMEOUT_CODE { return fail_bool(ERR_TIMEOUT) }
+    WIN_FALSE
+}
+
+priv fn fn_nt_user_wait_available_message_ex(
+    wake_mask: u32, timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let eff = if timeout == 0u32 { WIN_INFINITE } else { timeout }
+    let r = to_u32(Win32uBHost.call_user(
+        .MsgWaitForMultipleObjectsEx, 0u64, 0u64, eff.to_u64(), wake_mask.to_u64(), MWMO_INPUTAVAILABLE, 0u64,
+    ))
+    if r == WAIT_OBJECT_0 { return WIN_TRUE }
+    if r == WAIT_TIMEOUT_CODE { return fail_bool(ERR_TIMEOUT) }
+    WIN_FALSE
+}
+
+priv fn fn_nt_user_yield_task() -> u32 needs { Win32uBHost } {
+    Win32uBHost.yield_now()
+    1u32
+}
+
+priv fn fn_nt_user_zap_active_and_focus() -> i32 needs { Win32uBHost } {
+    let _ = Win32uBHost.call_user(.ZapActiveAndFocus, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_shutdown_block_reason_create(
+    mut state: Win32uBState, hwnd: u64, reason_va: u64, reason_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.tid != Win32uBHost.current_tid() { return fail_bool(ERR_ACCESS_DENIED) }
+    let count = reason_len.to_u64()
+    if reason_va == 0u64 || count > MAX_REASON_CHARS { return fail_bool(ERR_INVALID_PARAMETER) }
+    if count != 0u64 && !guest_valid(reason_va, count * 2u64, false) { return fail_bool(ERR_NOACCESS) }
+    let wide = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let .Some(ch) = rd_u16(reason_va + (i * 2u64)) else { return fail_bool(ERR_NOACCESS) }
+        if ch == 0u16 { break }
+        wide.push(ch)
+    }
+    let s_va = scratch_wide_z(mut state, wide.view_of())
+    if s_va == 0u64 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+    let rc = to_i32(Win32uBHost.call_user(.ShutdownBlockReasonCreate, hwnd, s_va, 0u64, 0u64, 0u64, 0u64))
+    scratch_free(mut state, s_va)
+    rc
+}
+
+priv fn fn_nt_user_shutdown_reason_destroy(hwnd: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.ShutdownBlockReasonDestroy, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_open_thread_desktop(
+    mut state: Win32uBState, tid: u32, flags: u32, inherit: i32, desired: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let hdesk = Win32uBHost.call_user(.GetThreadDesktop, tid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    if hdesk == 0u64 { return 0u64 }
+    let buf_va = scratch_alloc(mut state, 524u64, true)
+    if buf_va == 0u64 { return 0u64 }
+    let needed_va = buf_va + 520u64
+    let ok = to_i32(Win32uBHost.call_user(.GetUserObjectInformationW, hdesk, UOI_NAME, buf_va, 520u64, needed_va, 0u64))
+    if ok == WIN_FALSE {
+        scratch_free(mut state, buf_va)
+        return 0u64
+    }
+    let out = Win32uBHost.call_user(
+        .OpenDesktopW, buf_va, flags.to_u64(), inherit.cast_unsigned().to_u64(),
+        (desired | DESKTOP_READ_WRITE_OBJECTS).to_u64(), 0u64, 0u64,
+    )
+    scratch_free(mut state, buf_va)
+    out
+}
+
+priv fn fn_nt_user_register_system_thread(flags: u32) -> i32 needs { Win32uBHost } {
+    if (flags & RST_DONTATTACHQUEUE) != 0u32 {
+        let tid = Win32uBHost.current_tid()
+        let _ = Win32uBHost.call_user(.RegisterSystemThreadNoMerge, tid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_thread_queue_merge_setting(
+    tid: u32, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if (flags & ~THREAD_QUEUE_MERGE_DISABLE) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let cur = Win32uBHost.current_tid()
+    let target = if tid == 0u32 { cur } else { tid }
+    if target != cur && Win32uBHost.call_user(.GetThreadDesktop, target.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let disable: u64 = if (flags & THREAD_QUEUE_MERGE_DISABLE) != 0u32 { 1u64 } else { 0u64 }
+    let _ = Win32uBHost.call_user(.SetThreadQueueMerge, target.to_u64(), disable, 0u64, 0u64, 0u64, 0u64)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_register_for_tooltip_dismiss(hwnd: u64, td_flags: u32) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.RegisterTooltipDismiss, hwnd, td_flags.to_u64(), 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_remote_connect_state() -> u32 {
+    0u32 // CTX_W32_CONNECT_STATE_CONSOLE
+}
+
+priv fn fn_nt_user_thread_message_queue_attached(tid: u32) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.IsThreadMessageQueueAttached, tid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_query_send_message(out_va: u64) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(.QuerySendMessage, out_va, 0u64, 0u64, 0u64, 0u64, 0u64))
+}

@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (36 production modules
+// assigned to Wave W4 slice 0x51) and Wine 12.0-rc2 dlls/win32u/.
+// Copyright 1993-2026 Alexandre Julliard, Henri Verbeet, Zhiyi Zhang,
+// Jacek Caban for CodeWeavers, Remi Bernon for CodeWeavers, and the Wine
+// project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Win32uBHost`) routing cross-package
+/// memory, NT handle/object, event, process/thread/clock, GDI, User32, monitor,
+/// IMM32, MSCTF, DXVA2, DXGI/adapter/display, D3D11, DWM, keyed-mutex, and
+/// FlipManager operations out of the strict-leaf `win32_win32u_b` package.
+/// The default `Win32uBHost.Unavailable` layer fails closed without faking success.
+namespace win32_win32u_b
+
+/// Scalar `gdi32` selector for `Win32uBHost.call_gdi`.
+@derive(Copy, Eq, Show)
+pub enum GdiOp {
+    GetObjectType
+    GetDeviceCaps
+    DcWindowHandle
+    DcForBitmap
+    CreateFontIndirectW
+    SetSystemObject
+    CreateSolidBrush
+    DeleteObject
+    CreateDxBitmap
+    BeginDxRendering
+    EndDxRendering
+}
+
+/// Scalar `user32` / `monitor` / `input` / `imm32` selector for `Win32uBHost.call_user`.
+@derive(Copy, Eq, Show)
+pub enum UserOp {
+    SetDisplayConfig
+    NtDisplayConfigSetDeviceInfo
+    GetAltTabInfoA
+    GetAltTabInfoW
+    IsTouchWindow
+    RegisterTasklist
+    GetWindowDpiAwarenessContext
+    GetThreadDpiAwarenessContext
+    IsValidDpiAwarenessContext
+    GetAwarenessFromDpiAwarenessContext
+    GetDpiFromDpiAwarenessContext
+    IsNonClientDpiScalingEnabled
+    IsWindowBroadcastingDpiToChildren
+    IsWindowGDIScaledDpiMessageEnabled
+    LogicalToPhysicalDpiPointForWindow
+    PhysicalToLogicalDpiPointForWindow
+    InheritWindowMonitor
+    SetWindowRgn
+    RedrawWindow
+    GetForegroundWindow
+    SetActiveWindow
+    SetForegroundWindow
+    BringWindowToTop
+    IsIconic
+    ShowWindow
+    SetChildWindowNoActivate
+    SetPropW
+    SuppressDisplayChange
+    IsDisplayChangeSuppressed
+    SBGetParms
+    GetMenu
+    DrawMenuBarTemp
+    GetSystemMenu
+    DeleteMenu
+    SetMenuFlagRtl
+    RegisterGhostWindow
+    HungWindowFromGhost
+    GetAncestor
+    SendInput
+    InjectSyntheticPointerInput
+    DestroySyntheticPointerDevice
+    RegisterTouchWindow
+    UnregisterTouchWindow
+    GetSystemMetrics
+    SetWindowsHookA
+    SetWindowsHookW
+    RealInternalGetMessage
+    MsgWaitForMultipleObjectsEx
+    ZapActiveAndFocus
+    ShutdownBlockReasonCreate
+    ShutdownBlockReasonDestroy
+    GetThreadDesktop
+    GetUserObjectInformationW
+    OpenDesktopW
+    RegisterSystemThreadNoMerge
+    SetThreadQueueMerge
+    RegisterTooltipDismiss
+    IsThreadMessageQueueAttached
+    QuerySendMessage
+    GetShellWindow
+    GetDesktopWindow
+    GetFocus
+    GetDC
+    ReleaseDC
+    FillRect
+    MonitorFromWindow
+    SetImeHotKey
+    CreateInputContext
+    DestroyInputContext
+    WindowInputContext
+    ImmNotifyIME
+    ImmGetDefaultIMEWnd
+}
+
+/// Host contract provided by `port-runner` (or unit-test layers) when
+/// dispatching `win32_win32u_b` exports.
+pub service Win32uBHost default Win32uBHost.Unavailable {
+    // Guest memory & VM-reservation generation checks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn on_current_stack(addr: u64, len: u64) -> bool
+    fn borrow_heap_reservation(addr: u64, len: u64) -> Option<(u64, u64)>
+    fn reservation_writable(base: u64, generation: u64, offset: u64, len: u64) -> bool
+
+    // Process, thread, clock
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn thread_exists(tid: u32) -> bool
+    fn has_message_queue(tid: u32) -> bool
+    fn is_self_process_handle(h: u64) -> bool
+    fn is_child_process_handle(h: u64) -> bool
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64
+    fn close_handle(h: u64) -> i32
+    fn tick_ms() -> u32
+    fn monotonic_ns() -> u64
+    fn interrupt_time_100ns() -> u64
+    fn yield_now()
+
+    // NT kernel handles, named directory, events, security, LPC, dconn, share286
+    fn allocate_luid() -> Option<u64>
+    fn nt_insert_object(kind: NtObjKind, obj_id: u64, access: u32, is_grant: bool, flags: u32) -> u64
+    fn nt_lookup_object(h: u64) -> Option<NtObjRef>
+    fn nt_close_handle(h: u64) -> i32
+    fn nt_find_named(name: str, case_insensitive: bool) -> Option<NtNamedRef>
+    fn nt_register_named(name: str, kind: NtObjKind, obj_id: u64) -> bool
+    fn nt_unregister_named(name: str, kind: NtObjKind, obj_id: u64)
+    fn nt_validate_base_root(root: u64) -> i32
+    fn event_create(manual_reset: bool, initial: bool) -> Option<u64>
+    fn event_set(event_id: u64)
+    fn event_reset(event_id: u64)
+    fn event_release(event_id: u64)
+    fn event_insert_handle(event_id: u64, access: u32) -> u64
+    fn event_from_handle(h: u64) -> Option<u64>
+    fn capability_check(name: str) -> bool
+    fn lpc_validate_full_port(h: u64) -> i32
+    fn dconn_is_connected() -> bool
+    fn dconn_session_gen() -> Option<u64>
+    fn share_resolve_material(h: u64) -> Result<u64, i32>
+    fn share_release_material(obj_id: u64)
+    fn share_open_material_reader(obj_id: u64) -> u64
+
+    // Sibling win32u::keyed_mutex & win32u::flip110
+    fn km_retain(token: u32) -> Result<u64, i32>
+    fn km_release(share_id: u64)
+    fn km_abandon(share_id: u64)
+    fn km_open(share_id: u64, out_va: u64, len: u64) -> Result<u32, i32>
+    fn km_open_local(share_id: u64) -> Result<u64, i32>
+    fn km_close_local(local_id: u64)
+    fn km_acquire(local_id: u64, key: u64, timeout_ms: u32) -> i32
+    fn km_release_key(local_id: u64, key: u64) -> i32
+    fn flip_mark_pending(token_handle: u64, luid: u64) -> Result<u64, i32>
+    fn flip_is_retired(flip_id: u64) -> bool
+    fn flip_complete(flip_id: u64)
+
+    // DXGI, KMT adapter, display, D3D11, DWM, capture, WNF, DXVA2, waits
+    fn dxgi_adapter_luid() -> u64
+    fn adapter_has_open_luid(luid: u64) -> bool
+    fn adapter_current_luid(h_adapter: u32) -> Result<u64, i32>
+    fn dxgi_update_kmt_owners(device: u32, updates: [(u32, u32)]) -> i32
+    fn dxgi_kmt_exclusive_owner(monitor_id: u32, device: u32) -> bool
+    fn dxgi_vidpn_owner_type(monitor_id: u32) -> u32
+    fn dxgi_vram_budget() -> (u64, u64)
+    fn dxgi_video_memory_reservation() -> u64
+    fn dxgi_change_video_memory_reservation(node: u32, segment: u32, reservation: u64) -> bool
+    fn dxgi_wait_vblank(monitor_id: u32, refresh_hz: u32)
+    fn dxgi_supports_sample_count(samples: u32) -> Option<bool>
+    fn wnf_set_stereo(enabled: bool)
+    fn monitors() -> Vec<MonitorInfo>
+    fn guest_monitors(include_inactive: bool) -> Vec<MonitorInfo>
+    fn single_surface_mode() -> bool
+    fn monitor_effective_modes(monitor_id: u32, single_surface: bool) -> Vec<DisplayMode>
+    fn primary_display_adapter() -> AdapterInfo
+    fn d3d11_duplication_target(h: u64) -> Option<DuplSurfaceInfo>
+    fn d3d11_is_shared_resource_handle(h: u64) -> bool
+    fn d3d11_release_surface(core_id: u64)
+    fn d3d11_upload_duplication_bgra(core_id: u64, bgra: [u8]) -> i32
+    fn dwm_is_composition_enabled() -> bool
+    fn cap_check_desktop_capture_rights() -> i32
+    fn cap_composite_guest_desktop_bgra(
+        left: i32, top: i32, w: u32, h: u32, sw_cursor: bool,
+    ) -> Option<Vec<u8>>
+    fn duplication_cursor() -> Option<CursorImage>
+    fn vblank_ensure_worker() -> bool
+    fn kmt_wait_device_idle(device: u32) -> i32
+    fn kmt_wait_sync_cpu(wait_id: u64) -> i32
+    fn kmt_notify_sync_cpu(wait_id: u64, status: i32)
+    fn dxva2_destroy_physical_monitor(hmon: u64) -> i32
+    fn dxva2_save_current_monitor_settings(hmon: u64) -> i32
+
+    // GDI32
+    fn call_gdi(op: GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+    fn gdi_angle_arc(hdc: u64, x: i32, y: i32, radius: u32, start_bits: u32, sweep_bits: u32) -> i32
+    fn gdi_arc(
+        kind: u32, hdc: u64, l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
+    ) -> i32
+    fn gdi_mask_blt(
+        hdc: u64, x: i32, y: i32, w: i32, h: i32,
+        src: u64, sx: i32, sy: i32, mask: u64, mx: i32, my: i32, rop4: u32,
+    ) -> i32
+    fn gdi_plg_blt(
+        hdc: u64, pts_va: u64, src: u64, sx: i32, sy: i32, w: i32, h: i32,
+        mask: u64, mx: i32, my: i32,
+    ) -> i32
+    fn gdi_ext_create_pen(
+        style: u32, width: u32, brush_style: u32, color: u32,
+        client_hatch: u64, hatch: u64, count: u32, dashes_va: u64, dib_size: u32,
+    ) -> u64
+    fn gdi_snapshot_region(hrgn: u64) -> Option<RegionData>
+    fn gdi_replace_region(hrgn: u64, rgn: RegionData) -> i32
+    fn gdi_set_private_gamma_ramp(hdc: u64, has_ramp: bool, ramp: [u16]) -> i32
+    fn gdi_gamma_ramps(hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)>
+    fn gdi_set_display_calibration_gamma(target_id: u32, has_ramp: bool, ramp: [u16]) -> u32
+    fn gdi_get_transform(hdc: u64, mode: u32) -> Option<XForm>
+    fn gdi_display_dc_source(hdc: u64) -> Option<u32>
+    fn gdi_create_dx_bitmap(hdc: u64, width: u32, height: u32, backing_id: u64) -> u64
+
+    // User32 / Monitor / Input / IMM32 / MSCTF
+    fn call_user(op: UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
+    fn user_set_window_pos(
+        hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32,
+    ) -> i32
+    fn window_snap(hwnd: u64) -> Option<WindowSnap>
+    fn window_exists(hwnd: u64) -> bool
+    fn window_rect_screen(hwnd: u64) -> Option<Rect>
+    fn window_from_point(x: i32, y: i32) -> u64
+    fn window_set_visible(hwnd: u64, visible: bool)
+    fn window_set_owner(hwnd: u64, owner: u64)
+    fn window_invalidate_frame(hwnd: u64)
+    fn window_dpi() -> u32
+    fn input_desktop_id() -> Option<u64>
+    fn on_interactive_station() -> bool
+    fn monitor_bounds(hmon: u64) -> Option<Rect>
+    fn monitor_set_work_area(hmon: u64, rect: Rect) -> Option<bool>
+    fn monitor_dpi_for_window(hwnd: u64) -> u32
+    fn monitor_dpi_for_source(src: u64) -> Option<u32>
+    fn monitor_dpi_for_monitor(hmon: u64) -> Option<u32>
+    fn monitor_primary_dpi() -> u32
+    fn monitor_hmonitor_for_id(id: u32) -> u64
+    fn monitor_interface_name(target_id: u64) -> str
+    fn monitor_virtual_resolution_disabled(target_id: u64) -> bool
+    fn input_get_last_input_time() -> Option<u32>
+    fn input_inject_gesture(hwnd: u64, tid: u32, info: [u8], extra: [u8]) -> Result<(), u32>
+    fn input_resolve_raw_device(h: u64) -> Option<RawInputDevice>
+    fn input_raw_device_info_w(h: u64, cmd: u32, buf_va: u64, size_va: u64) -> u32
+    fn input_is_mouse_enabled_override() -> bool
+    fn imm_is_enabled() -> bool
+    fn imm_is_cicero_enabled() -> bool
+    fn imm_replace_context_client(handle: u64, value: u64) -> Result<(), u32>
+    fn imm_context_owner(handle: u64) -> Option<u32>
+    fn imm_associate_context(hwnd: u64, handle: u64, flags: u32) -> Option<(u64, u64)>
+    fn imm_init_window_context()
+    fn imm_context_handles(tid: u32) -> Vec<u64>
+    fn msctf_apply_focus_event(hwnd: u64, received: bool)
+}
+
+/// Fail-closed default `Win32uBHost` layer used when no runtime host is wired.
+pub layer Win32uBHost.Unavailable: Win32uBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn on_current_stack(_addr: u64, _len: u64) -> bool { false }
+    fn borrow_heap_reservation(_addr: u64, _len: u64) -> Option<(u64, u64)> { .None }
+    fn reservation_writable(_base: u64, _generation: u64, _offset: u64, _len: u64) -> bool { false }
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn thread_exists(_tid: u32) -> bool { false }
+    fn has_message_queue(_tid: u32) -> bool { false }
+    fn is_self_process_handle(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn open_process(_access: u32, _inherit: i32, _pid: u32) -> u64 { 0u64 }
+    fn close_handle(_h: u64) -> i32 { WIN_FALSE }
+    fn tick_ms() -> u32 { 0u32 }
+    fn monotonic_ns() -> u64 { 0u64 }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn yield_now() {}
+
+    fn allocate_luid() -> Option<u64> { .None }
+    fn nt_insert_object(_k: NtObjKind, _id: u64, _acc: u32, _g: bool, _f: u32) -> u64 { 0u64 }
+    fn nt_lookup_object(_h: u64) -> Option<NtObjRef> { .None }
+    fn nt_close_handle(_h: u64) -> i32 { ST_INVALID_HANDLE }
+    fn nt_find_named(_name: str, _ci: bool) -> Option<NtNamedRef> { .None }
+    fn nt_register_named(_name: str, _k: NtObjKind, _id: u64) -> bool { false }
+    fn nt_unregister_named(_name: str, _k: NtObjKind, _id: u64) {}
+    fn nt_validate_base_root(_root: u64) -> i32 { ST_INVALID_HANDLE }
+    fn event_create(_manual_reset: bool, _initial: bool) -> Option<u64> { .None }
+    fn event_set(_event_id: u64) {}
+    fn event_reset(_event_id: u64) {}
+    fn event_release(_event_id: u64) {}
+    fn event_insert_handle(_event_id: u64, _access: u32) -> u64 { 0u64 }
+    fn event_from_handle(_h: u64) -> Option<u64> { .None }
+    fn capability_check(_name: str) -> bool { false }
+    fn lpc_validate_full_port(_h: u64) -> i32 { ST_INVALID_HANDLE }
+    fn dconn_is_connected() -> bool { false }
+    fn dconn_session_gen() -> Option<u64> { .None }
+    fn share_resolve_material(_h: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn share_release_material(_obj_id: u64) {}
+    fn share_open_material_reader(_obj_id: u64) -> u64 { 0u64 }
+
+    fn km_retain(_token: u32) -> Result<u64, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn km_release(_share_id: u64) {}
+    fn km_abandon(_share_id: u64) {}
+    fn km_open(_share_id: u64, _out_va: u64, _len: u64) -> Result<u32, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn km_open_local(_share_id: u64) -> Result<u64, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn km_close_local(_local_id: u64) {}
+    fn km_acquire(_local_id: u64, _key: u64, _timeout_ms: u32) -> i32 { ST_INVALID_PARAMETER }
+    fn km_release_key(_local_id: u64, _key: u64) -> i32 { ST_INVALID_PARAMETER }
+    fn flip_mark_pending(_token_handle: u64, _luid: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn flip_is_retired(_flip_id: u64) -> bool { true }
+    fn flip_complete(_flip_id: u64) {}
+
+    fn dxgi_adapter_luid() -> u64 { 0u64 }
+    fn adapter_has_open_luid(_luid: u64) -> bool { false }
+    fn adapter_current_luid(_h_adapter: u32) -> Result<u64, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn dxgi_update_kmt_owners(_device: u32, _updates: [(u32, u32)]) -> i32 { ST_NOT_SUPPORTED }
+    fn dxgi_kmt_exclusive_owner(_monitor_id: u32, _device: u32) -> bool { false }
+    fn dxgi_vidpn_owner_type(_monitor_id: u32) -> u32 { 0u32 }
+    fn dxgi_vram_budget() -> (u64, u64) { (0u64, 0u64) }
+    fn dxgi_video_memory_reservation() -> u64 { 0u64 }
+    fn dxgi_change_video_memory_reservation(_node: u32, _seg: u32, _res: u64) -> bool { false }
+    fn dxgi_wait_vblank(_monitor_id: u32, _refresh_hz: u32) {}
+    fn dxgi_supports_sample_count(_samples: u32) -> Option<bool> { .None }
+    fn wnf_set_stereo(_enabled: bool) {}
+    fn monitors() -> Vec<MonitorInfo> { [] }
+    fn guest_monitors(_include_inactive: bool) -> Vec<MonitorInfo> { [] }
+    fn single_surface_mode() -> bool { false }
+    fn monitor_effective_modes(_monitor_id: u32, _single_surface: bool) -> Vec<DisplayMode> { [] }
+    fn primary_display_adapter() -> AdapterInfo {
+        AdapterInfo { vendor_id: 0u32, device_id: 0u32, subsys_id: 0u32, interface_path: "" }
+    }
+    fn d3d11_duplication_target(_h: u64) -> Option<DuplSurfaceInfo> { .None }
+    fn d3d11_is_shared_resource_handle(_h: u64) -> bool { false }
+    fn d3d11_release_surface(_core_id: u64) {}
+    fn d3d11_upload_duplication_bgra(_core_id: u64, _bgra: [u8]) -> i32 { ST_NOT_SUPPORTED }
+    fn dwm_is_composition_enabled() -> bool { false }
+    fn cap_check_desktop_capture_rights() -> i32 { ST_ACCESS_DENIED }
+    fn cap_composite_guest_desktop_bgra(
+        _l: i32, _t: i32, _w: u32, _h: u32, _sw: bool,
+    ) -> Option<Vec<u8>> { .None }
+    fn duplication_cursor() -> Option<CursorImage> { .None }
+    fn vblank_ensure_worker() -> bool { false }
+    fn kmt_wait_device_idle(_device: u32) -> i32 { ST_NOT_SUPPORTED }
+    fn kmt_wait_sync_cpu(_wait_id: u64) -> i32 { ST_NOT_SUPPORTED }
+    fn kmt_notify_sync_cpu(_wait_id: u64, _status: i32) {}
+    fn dxva2_destroy_physical_monitor(_hmon: u64) -> i32 { WIN_FALSE }
+    fn dxva2_save_current_monitor_settings(_hmon: u64) -> i32 { WIN_FALSE }
+
+    fn call_gdi(_op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 { 0u64 }
+    fn gdi_angle_arc(_hdc: u64, _x: i32, _y: i32, _r: u32, _s: u32, _sw: u32) -> i32 { WIN_FALSE }
+    fn gdi_arc(
+        _k: u32, _hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32,
+        _sx: i32, _sy: i32, _ex: i32, _ey: i32,
+    ) -> i32 { WIN_FALSE }
+    fn gdi_mask_blt(
+        _hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32,
+        _src: u64, _sx: i32, _sy: i32, _mask: u64, _mx: i32, _my: i32, _rop4: u32,
+    ) -> i32 { WIN_FALSE }
+    fn gdi_plg_blt(
+        _hdc: u64, _pts: u64, _src: u64, _sx: i32, _sy: i32, _w: i32, _h: i32,
+        _mask: u64, _mx: i32, _my: i32,
+    ) -> i32 { WIN_FALSE }
+    fn gdi_ext_create_pen(
+        _st: u32, _w: u32, _bs: u32, _c: u32,
+        _ch: u64, _h: u64, _cnt: u32, _d: u64, _ds: u32,
+    ) -> u64 { 0u64 }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
+    fn gdi_replace_region(_hrgn: u64, _region: RegionData) -> i32 { 0i32 }
+    fn gdi_set_private_gamma_ramp(_hdc: u64, _has_ramp: bool, _ramp: [u16]) -> i32 { WIN_FALSE }
+    fn gdi_gamma_ramps(_hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> { .None }
+    fn gdi_set_display_calibration_gamma(_tid: u32, _has_ramp: bool, _ramp: [u16]) -> u32 {
+        ERR_NOT_SUPPORTED
+    }
+    fn gdi_get_transform(_hdc: u64, _mode: u32) -> Option<XForm> { .None }
+    fn gdi_display_dc_source(_hdc: u64) -> Option<u32> { .None }
+    fn gdi_create_dx_bitmap(_hdc: u64, _w: u32, _h: u32, _backing_id: u64) -> u64 { 0u64 }
+
+    fn call_user(op: UserOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .SetDisplayConfig => ERR_NOT_SUPPORTED.to_u64()
+            .NtDisplayConfigSetDeviceInfo => ST_NOT_SUPPORTED.cast_unsigned().to_u64()
+            .MsgWaitForMultipleObjectsEx => win32_abi_core.WAIT_FAILED.to_u64()
+            .GetAwarenessFromDpiAwarenessContext => 0xFFFF_FFFFu64
+            _ => 0u64
+        }
+    }
+    fn user_set_window_pos(
+        _hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32,
+    ) -> i32 { WIN_FALSE }
+    fn window_snap(_hwnd: u64) -> Option<WindowSnap> { .None }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn window_set_visible(_hwnd: u64, _visible: bool) {}
+    fn window_set_owner(_hwnd: u64, _owner: u64) {}
+    fn window_invalidate_frame(_hwnd: u64) {}
+    fn window_dpi() -> u32 { 96u32 }
+    fn input_desktop_id() -> Option<u64> { .None }
+    fn on_interactive_station() -> bool { false }
+    fn monitor_bounds(_hmon: u64) -> Option<Rect> { .None }
+    fn monitor_set_work_area(_hmon: u64, _rect: Rect) -> Option<bool> { .None }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn monitor_dpi_for_source(_src: u64) -> Option<u32> { .None }
+    fn monitor_dpi_for_monitor(_hmon: u64) -> Option<u32> { .None }
+    fn monitor_primary_dpi() -> u32 { 96u32 }
+    fn monitor_hmonitor_for_id(_id: u32) -> u64 { 0u64 }
+    fn monitor_interface_name(_target_id: u64) -> str { "" }
+    fn monitor_virtual_resolution_disabled(_target_id: u64) -> bool { false }
+    fn input_get_last_input_time() -> Option<u32> { .None }
+    fn input_inject_gesture(_h: u64, _t: u32, _i: [u8], _e: [u8]) -> Result<(), u32> {
+        .Err(ERR_NOT_SUPPORTED)
+    }
+    fn input_resolve_raw_device(_h: u64) -> Option<RawInputDevice> { .None }
+    fn input_raw_device_info_w(_h: u64, _cmd: u32, _buf: u64, _sz: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn input_is_mouse_enabled_override() -> bool { false }
+    fn imm_is_enabled() -> bool { false }
+    fn imm_is_cicero_enabled() -> bool { false }
+    fn imm_replace_context_client(_h: u64, _v: u64) -> Result<(), u32> { .Err(ERR_INVALID_HANDLE) }
+    fn imm_context_owner(_h: u64) -> Option<u32> { .None }
+    fn imm_associate_context(_hwnd: u64, _h: u64, _f: u32) -> Option<(u64, u64)> { .None }
+    fn imm_init_window_context() {}
+    fn imm_context_handles(_tid: u32) -> Vec<u64> { [] }
+    fn msctf_apply_focus_event(_hwnd: u64, _received: bool) {}
+}

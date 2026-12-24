@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/share.rs, Wine 12.0-rc2
+// dlls/win32u/{d3dkmt,tests/d3dkmt}.c, and server/d3dkmt.c.
+// Copyright 2019 Zhiyi Zhang, 2024-2025 Remi Bernon for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local KMT NT shared object handles (`kmt/share.rs`, 4 exports) and
+/// cross-package NT object grant/identity/basic-info/realization helpers.
+namespace win32_win32u_b
+
+priv const MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const READ_CONTROL: u32 = 0x0002_0000u32
+priv const STANDARD_RIGHTS_ALL: u32 = 0x001F_0000u32
+pub const KMT_RESOURCE_TYPE_NAME: str = "DxgkSharedResource"
+pub const KMT_RESOURCE_VALID_ACCESS: u32 = 0x000F_0001u32
+pub const KMT_RESOURCE_MAPPING: [u32; 4] = [0x20000u32, 0x20001u32, 0x20000u32, 0x000F_0001u32]
+
+priv struct KmtSharedNt {
+    pub res_id: u64
+    pub sync_obj_id: u64
+    pub mutex_share_id: u64
+    pub name: Option<str>
+    pub open: u32
+    pub grants: u32
+    pub extra_refs: u32
+    pub access: u32
+}
+
+priv fn normalize_resource_access(desired: u32) -> Option<u32> {
+    let access = desired & 0x0FFF_FFFFu32
+    for i in 0u64..4u64 {
+        if (desired & (0x8000_0000u32 >> i.to_u32())) != 0u32 {
+            access = access | KMT_RESOURCE_MAPPING[i]
+        }
+    }
+    if (access & ~KMT_RESOURCE_VALID_ACCESS) == 0u32 { .Some(access) } else { .None }
+}
+
+priv fn kmt_handle_flags(attributes: u32) -> u32 {
+    if (attributes & 2u32) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+}
+
+priv fn kmt_shared_on_open(mut state: Win32uBState, id: u64, is_grant: bool) {
+    let .Some(sh) = state.kmt.shared_nt.remove(id) else { return }
+    sh.open = sat_add_u32(sh.open, 1u32)
+    if is_grant { sh.grants = sat_add_u32(sh.grants, 1u32) }
+    state.kmt.shared_nt.insert(id, move sh)
+}
+
+priv fn kmt_shared_on_close(
+    mut state: Win32uBState, id: u64, is_grant: bool,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(sh) = state.kmt.shared_nt.remove(id) else { return }
+    if is_grant { sh.grants = sat_sub_u32(sh.grants, 1u32) }
+    let prev = sh.open
+    sh.open = sat_sub_u32(sh.open, 1u32)
+    if prev == 1u32 {
+        if sh.name is .Some(n) {
+            Win32uBHost.nt_unregister_named(n.clone(), .DxgkShared, id)
+        }
+    }
+    if sh.open == 0u32 && sh.grants == 0u32 && sh.extra_refs == 0u32 {
+        if sh.res_id != 0u64 { kmt_shared_res_release(mut state, sh.res_id) }
+        if sh.sync_obj_id != 0u64 { kmt_sync_obj_release(mut state, sh.sync_obj_id) }
+        if sh.mutex_share_id != 0u64 { Win32uBHost.km_release(sh.mutex_share_id) }
+    } else {
+        state.kmt.shared_nt.insert(id, move sh)
+    }
+}
+
+priv fn kmt_shared_bundle_member(
+    mut state: Win32uBState, token: u32, move name: Option<str>, access: u32,
+) -> Result<u64, i32> needs { Win32uBHost } {
+    let res_id = 0u64
+    let sync_id = 0u64
+    if state.kmt.resources.contains(token) {
+        let (dev, rid) = match kmt_local_res_share(state, token) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        if kmt_check_device(state, dev) is .Err(e) { return .Err(e) }
+        res_id = rid
+    } else {
+        let (dev_opt, sid) = match kmt_sync_share_obj(state, token) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        if dev_opt is .Some(d) {
+            if kmt_check_device(state, d) is .Err(e) { return .Err(e) }
+        }
+        sync_id = sid
+    }
+    if res_id != 0u64 { kmt_shared_res_retain(mut state, res_id) }
+    if sync_id != 0u64 { kmt_sync_obj_retain(mut state, sync_id) }
+    let id = alloc_obj_id(mut state)
+    state.kmt.shared_nt.insert(id, KmtSharedNt {
+        res_id, sync_obj_id: sync_id, mutex_share_id: 0u64,
+        name: move name, open: 1u32, grants: 0u32, extra_refs: 0u32,
+        access: access | STANDARD_RIGHTS_ALL,
+    })
+    .Ok(id)
+}
+
+priv fn kmt_share_lookup_grant(
+    state: Win32uBState, handle: u64,
+) -> Result<(u64, u32, bool), i32> needs { Win32uBHost } {
+    if handle == 0u64 || handle == CURRENT_PROCESS || handle == CURRENT_THREAD {
+        return .Err(ST_INVALID_HANDLE)
+    }
+    let .Some(r) = Win32uBHost.nt_lookup_object(handle) else { return .Err(ST_INVALID_HANDLE) }
+    if !(r.kind is .DxgkShared) { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    let .Some(sh) = state.kmt.shared_nt.get_view(r.obj_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    let eff = if r.is_grant { r.access } else { sh.access }
+    .Ok((r.obj_id, eff, r.is_grant))
+}
+
+priv fn kmt_share_lookup(state: Win32uBState, handle: u64) -> Result<u64, i32> needs { Win32uBHost } {
+    let (id, access, _) = match kmt_share_lookup_grant(state, handle) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if (access & READ_CONTROL) == 0u32 { return .Err(ST_ACCESS_DENIED) }
+    .Ok(id)
+}
+
+priv fn kmt_share_resource_id(state: Win32uBState, sh_id: u64) -> Result<u64, i32> {
+    let .Some(sh) = state.kmt.shared_nt.get_view(sh_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    if sh.res_id == 0u64 { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    let .Some(sr) = state.kmt.shared_res.get_view(sh.res_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    if !sr.allow_local_open { return .Err(ST_ACCESS_DENIED) }
+    .Ok(sh.res_id)
+}
+
+priv fn kmt_share_sync_only_id(state: Win32uBState, sh_id: u64) -> Result<u64, i32> {
+    let .Some(sh) = state.kmt.shared_nt.get_view(sh_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    if sh.res_id != 0u64 || sh.sync_obj_id == 0u64 { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    .Ok(sh.sync_obj_id)
+}
+
+priv fn fn_nt_gdi_ddi_share_objects(
+    mut state: Win32uBState, count: u32, entries_va: u64, attrs_va: u64, access: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if (count != 1u32 && count != 3u32) || !guest_valid(out_va, 8u64, true) {
+        return ST_INVALID_PARAMETER
+    }
+    if kmt_packet(entries_va, count.to_u64() * 4u64, false) is .Err(e) { return e }
+    let .Some(first) = rd_u32(entries_va) else { return ST_INVALID_PARAMETER }
+    let res_id = 0u64
+    let res_device = 0u32
+    if state.kmt.resources.contains(first) {
+        let (d, rid) = match kmt_local_res_share(state, first) { .Ok(v) => v, .Err(e) => { return e } }
+        res_device = d
+        res_id = rid
+    }
+    let sync_id = 0u64
+    let mutex_share_id = 0u64
+    if count == 3u32 {
+        if res_id == 0u64 { return ST_INVALID_PARAMETER }
+        let .Some(km_tok) = rd_u32(entries_va + 4u64) else { return ST_INVALID_PARAMETER }
+        let .Some(sync_tok) = rd_u32(entries_va + 8u64) else { return ST_INVALID_PARAMETER }
+        let (sdev, sid) = match kmt_sync_share_obj(state, sync_tok) { .Ok(v) => v, .Err(e) => { return e } }
+        let matches_owner = if sdev is .Some(d) { d == res_device } else { false }
+        if !matches_owner { return ST_INVALID_PARAMETER }
+        let msid = match Win32uBHost.km_retain(km_tok) { .Ok(v) => v, .Err(e) => { return e } }
+        sync_id = sid
+        mutex_share_id = msid
+    } else if res_id == 0u64 {
+        let (_, sid) = match kmt_sync_share_obj(state, first) { .Ok(v) => v, .Err(e) => { return e } }
+        sync_id = sid
+    }
+    let (flags, name_opt) = match parse_kmt_attributes(attrs_va) {
+        .Ok(v) => v
+        .Err(e) => {
+            if mutex_share_id != 0u64 { Win32uBHost.km_release(mutex_share_id) }
+            return e
+        }
+    }
+    if (flags & ~0x42u32) != 0u32 {
+        if mutex_share_id != 0u64 { Win32uBHost.km_release(mutex_share_id) }
+        return ST_NOT_SUPPORTED
+    }
+    if access == 0u32 {
+        if mutex_share_id != 0u64 { Win32uBHost.km_release(mutex_share_id) }
+        return ST_ACCESS_DENIED
+    }
+    if name_opt is .Some(n) {
+        if Win32uBHost.nt_find_named(n, true) is .Some(existing) {
+            if existing.has_open_handles {
+                if mutex_share_id != 0u64 { Win32uBHost.km_release(mutex_share_id) }
+                return ST_OBJECT_NAME_COLLISION
+            }
+        }
+    }
+    if res_id != 0u64 { kmt_shared_res_retain(mut state, res_id) }
+    if sync_id != 0u64 { kmt_sync_obj_retain(mut state, sync_id) }
+    let sh_id = alloc_obj_id(mut state)
+    let eff_access = access | STANDARD_RIGHTS_ALL
+    state.kmt.shared_nt.insert(sh_id, KmtSharedNt {
+        res_id, sync_obj_id: sync_id, mutex_share_id,
+        name: clone_opt_str(name_opt), open: 0u32, grants: 0u32, extra_refs: 0u32, access: eff_access,
+    })
+    let h = Win32uBHost.nt_insert_object(.DxgkShared, sh_id, eff_access, false, kmt_handle_flags(flags))
+    if h == 0u64 {
+        kmt_shared_on_close(mut state, sh_id, false)
+        return ST_NO_MEMORY
+    }
+    kmt_shared_on_open(mut state, sh_id, false)
+    if name_opt is .Some(n) {
+        if !Win32uBHost.nt_register_named(n, .DxgkShared, sh_id) {
+            let _ = Win32uBHost.nt_close_handle(h)
+            kmt_shared_on_close(mut state, sh_id, false)
+            return ST_OBJECT_NAME_COLLISION
+        }
+    }
+    let _ = wr_u64(out_va, h)
+    ST_SUCCESS
+}
+
+priv fn kmt_open_name_impl(
+    mut state: Win32uBState, p: u64, resource: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, true) is .Err(e) { return e }
+    let .Some(access) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(attrs_va) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    if attrs_va == 0u64 { return ST_INVALID_PARAMETER }
+    let (flags, name_opt) = match parse_kmt_attributes(attrs_va) { .Ok(v) => v, .Err(e) => { return e } }
+    let .Some(name) = name_opt else { return ST_INVALID_PARAMETER }
+    let .Some(existing) = Win32uBHost.nt_find_named(name, true) else { return ST_OBJECT_NAME_NOT_FOUND }
+    if !existing.has_open_handles { return ST_OBJECT_NAME_NOT_FOUND }
+    if !(existing.kind is .DxgkShared) { return ST_OBJECT_TYPE_MISMATCH }
+    let .Some(sh) = state.kmt.shared_nt.get_view(existing.obj_id) else { return ST_OBJECT_TYPE_MISMATCH }
+    if resource != (sh.res_id != 0u64) { return ST_OBJECT_TYPE_MISMATCH }
+    let sh_access = sh.access
+    if resource {
+        if kmt_share_resource_id(state, existing.obj_id) is .Err(e) { return e }
+    }
+    if access == 0u32 || (access & ~(sh_access | MAXIMUM_ALLOWED)) != 0u32 {
+        return ST_ACCESS_DENIED
+    }
+    let h = Win32uBHost.nt_insert_object(.DxgkShared, existing.obj_id, sh_access, false, kmt_handle_flags(flags))
+    if h == 0u64 { return ST_NO_MEMORY }
+    kmt_shared_on_open(mut state, existing.obj_id, false)
+    let _ = wr_u64(p + 16u64, h)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_open_nt_handle_from_name(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_open_name_impl(mut state, p, true)
+}
+
+priv fn fn_nt_gdi_ddi_open_sync_nt_handle_from_name(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_open_name_impl(mut state, p, false)
+}
+
+priv fn fn_nt_gdi_ddi_open_keyed_mutex_from_nt_handle(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, true) is .Err(e) { return e }
+    let .Some(h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
+    let sh_id = match kmt_share_lookup(state, h) { .Ok(v) => v, .Err(e) => { return e } }
+    if kmt_share_resource_id(state, sh_id) is .Err(e) { return e }
+    let .Some(sh) = state.kmt.shared_nt.get_view(sh_id) else { return ST_OBJECT_TYPE_MISMATCH }
+    if sh.mutex_share_id == 0u64 { return ST_OBJECT_TYPE_MISMATCH }
+    let data_va = rd_u64(p + 16u64) ?? 0u64
+    let size = (rd_u32(p + 24u64) ?? 0u32).to_u64()
+    if overlaps(p, 32u64, data_va, size) { return ST_INVALID_PARAMETER }
+    let local = match Win32uBHost.km_open(sh.mutex_share_id, data_va, size) {
+        .Ok(t) => t
+        .Err(e) => { return e }
+    }
+    let _ = wr_u32(p + 8u64, local)
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Cross-package NT object hooks (`ntdll`, `kernel32`, `bind309`, `flip110`)
+// ---------------------------------------------------------------------------
+
+pub fn kmt_nt_name(state: Win32uBState, sh_id: u64) -> Option<str> {
+    let sh = state.kmt.shared_nt.get_view(sh_id)?
+    let n = clone_opt_str(sh.name)?
+    let out: str = "\\BaseNamedObjects\\"
+    out.push(n)
+    .Some(move out)
+}
+
+pub fn kmt_resource_identity(state: Win32uBState, sh_id: u64) -> Option<u64> {
+    let sh = state.kmt.shared_nt.get_view(sh_id)?
+    if sh.res_id == 0u64 { .None } else { .Some(sh.res_id) }
+}
+
+pub fn kmt_resource_basic_info(state: Win32uBState, sh_id: u64, access: u32, is_grant: bool) -> Option<ObjBasicInfo> {
+    if !is_grant { return .None }
+    let sh = state.kmt.shared_nt.get_view(sh_id)?
+    let refs = sat_add_u32(sat_sub_u32(sh.open, sh.grants), sh.extra_refs)
+    .Some(ObjBasicInfo { access, handles: sh.open, pointers: sat_add_u32(sat_add_u32(refs, sh.open), 1u32) })
+}
+
+pub fn kmt_duplicate_resource_grant(
+    sh_id: u64, cur_access: u32, is_grant: bool, desired: u32,
+) -> Option<DupGrant> {
+    if !is_grant {
+        return .Some(DupGrant { kind: .DxgkShared, obj_id: sh_id, access: cur_access, is_grant: false })
+    }
+    let explicit = desired & ~MAXIMUM_ALLOWED
+    let mapped = normalize_resource_access(explicit)?
+    if (mapped & ~cur_access) != 0u32 { return .None }
+    let eff = if (desired & MAXIMUM_ALLOWED) != 0u32 { cur_access } else { mapped }
+    .Some(DupGrant { kind: .DxgkShared, obj_id: sh_id, access: eff, is_grant: true })
+}
+
+pub fn kmt_composition_resource(
+    state: Win32uBState, handle: u64,
+) -> Result<u64, i32> needs { Win32uBHost } {
+    let (sh_id, access, _) = match kmt_share_lookup_grant(state, handle) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if kmt_share_resource_id(state, sh_id) is .Err(e) { return .Err(e) }
+    if (access & 0x000F_0000u32) != 0x000F_0000u32 { return .Err(ST_ACCESS_DENIED) }
+    .Ok(sh_id)
+}
+
+pub fn kmt_check_flip_resource(state: Win32uBState, sh_id: u64, access: u32, luid: u64) -> i32 {
+    if (access & 0x000F_0000u32) != 0x000F_0000u32 { return ST_ACCESS_DENIED }
+    let res_id = match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return e } }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return ST_OBJECT_TYPE_MISMATCH }
+    if sr.luid != luid { return ST_ACCESS_DENIED }
+    ST_SUCCESS
+}
+
+pub fn kmt_realization_grant(
+    mut state: Win32uBState, sh_id: u64, access: u32,
+) -> Result<u64, i32> {
+    if (access & 0x000F_0000u32) != 0x000F_0000u32 { return .Err(ST_ACCESS_DENIED) }
+    let res_id = match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    kmt_shared_res_retain(mut state, res_id)
+    let new_id = alloc_obj_id(mut state)
+    state.kmt.shared_nt.insert(new_id, KmtSharedNt {
+        res_id, sync_obj_id: 0u64, mutex_share_id: 0u64,
+        name: .None, open: 0u32, grants: 0u32, extra_refs: 0u32,
+        access: KMT_RESOURCE_VALID_ACCESS,
+    })
+    .Ok(new_id)
+}

@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{drawing,ime,verified,material544}.rs
+// and Wine 12.0-rc2 include/ntgdi.h, include/ntuser.h, and
+// dlls/win32u/{painting,bitblt,pen,imm}.c.
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998 Patrik Stridvall, 1999 Huw D M Davies, 2002, 2003, 2007 CodeWeavers,
+// Aric Stewart, 2008 Michael Jung, 2021-2022 Jacek Caban for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// GDI drawing selectors (`drawing.rs`, 5), IMM32 input-context syscalls
+/// (`ime.rs`, 8), verified non-alias syscalls (`verified.rs`, 4; the 41 direct
+/// `user32` re-exports live as `.Forward` entries in `tables.blood`), and
+/// desktop material properties (`material544.rs`, 2).
+namespace win32_win32u_b
+
+// ---------------------------------------------------------------------------
+// drawing.rs (5 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_angle_arc(
+    hdc: u64, x: i32, y: i32, radius: u32, start: u32, sweep: u32,
+) -> i32 needs { Win32uBHost } {
+    Win32uBHost.gdi_angle_arc(hdc, x, y, radius, start, sweep)
+}
+
+priv fn fn_nt_gdi_arc_internal(
+    kind: u32, hdc: u64, left: i32, top: i32, right: i32, bottom: i32,
+    sx: i32, sy: i32, ex: i32, ey: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kind <= 2u32 {
+        return Win32uBHost.gdi_arc(kind, hdc, left, top, right, bottom, sx, sy, ex, ey)
+    }
+    if kind == 3u32 {
+        // Filled pie selector is unavailable.
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    set_last_error(ERR_INVALID_PARAMETER)
+    WIN_FALSE
+}
+
+priv fn fn_nt_gdi_mask_blt(
+    hdc: u64, x: i32, y: i32, width: i32, height: i32,
+    source: u64, sx: i32, sy: i32, mask: u64, mx: i32, my: i32,
+    rop4: u32, background: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if background != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    Win32uBHost.gdi_mask_blt(hdc, x, y, width, height, source, sx, sy, mask, mx, my, rop4)
+}
+
+priv fn fn_nt_gdi_plg_blt(
+    hdc: u64, points_va: u64, source: u64, sx: i32, sy: i32, width: i32, height: i32,
+    mask: u64, mx: i32, my: i32, background: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if background != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    Win32uBHost.gdi_plg_blt(hdc, points_va, source, sx, sy, width, height, mask, mx, my)
+}
+
+priv fn fn_nt_gdi_ext_create_pen(
+    style: u32, width: u32, brush_style: u32, color: u32,
+    client_hatch: u64, hatch: u64, count: u32, dashes_va: u64,
+    dib_size: u32, old_style: i32, brush: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if old_style != WIN_FALSE || brush != 0u64 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    Win32uBHost.gdi_ext_create_pen(
+        style, width, brush_style, color, client_hatch, hatch, count, dashes_va, dib_size,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ime.rs (8 exports)
+// ---------------------------------------------------------------------------
+
+priv fn require_imm() -> bool needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if Win32uBHost.imm_is_enabled() {
+        return true
+    }
+    set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+    false
+}
+
+priv fn fn_nt_user_set_ime_hot_key(
+    id: u32, modifiers: u32, key: u32, layout: u64, action: u32,
+) -> i32 needs { Win32uBHost } {
+    to_i32(Win32uBHost.call_user(
+        .SetImeHotKey, id.to_u64(), modifiers.to_u64(), key.to_u64(), layout, action.to_u64(), 0u64,
+    ))
+}
+
+priv fn fn_nt_user_create_input_context(
+    client: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !require_imm() { return 0u64 }
+    if client == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let last = get_last_error()
+    let handle = Win32uBHost.call_user(.CreateInputContext, client, 0u64, 0u64, 0u64, 0u64, 0u64)
+    set_last_error(if handle == 0u64 { ERR_NOT_ENOUGH_MEMORY } else { last })
+    handle
+}
+
+priv fn fn_nt_user_destroy_input_context(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !require_imm() { return WIN_FALSE }
+    to_i32(Win32uBHost.call_user(.DestroyInputContext, handle, 1u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn fn_nt_user_update_input_context(
+    handle: u64, attribute: u32, value: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !require_imm() { return WIN_FALSE }
+    if attribute != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    match Win32uBHost.imm_replace_context_client(handle, value) {
+        .Ok(()) => WIN_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn fn_nt_user_notify_ime_status(
+    hwnd: u64, status_val: u32,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else { return }
+    if w.tid != Win32uBHost.current_tid() || !require_imm() || status_val != 0u32 {
+        return
+    }
+    let saved = get_last_error()
+    let ctx = Win32uBHost.call_user(.WindowInputContext, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if ctx != 0u64 {
+        // NI_COMPOSITIONSTR = 0x15, CPS_CANCEL = 4
+        let _ = Win32uBHost.call_user(.ImmNotifyIME, ctx, 0x15u64, 4u64, 0u64, 0u64, 0u64)
+    }
+    set_last_error(saved)
+}
+
+priv fn fn_nt_user_query_input_context(
+    handle: u64, attribute: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !require_imm() { return 0u64 }
+    let .Some(owner) = Win32uBHost.imm_context_owner(handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    match attribute {
+        0u32 => Win32uBHost.current_pid().to_u64()
+        1u32 => owner.to_u64()
+        2u32 => 0u64
+        3u32 => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            0u64
+        }
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            0u64
+        }
+    }
+}
+
+priv fn fn_nt_user_associate_input_context(
+    hwnd: u64, handle: u64, flags: u32,
+) -> u32 needs { Win32uBHost } {
+    let .Some((old_h, new_h)) = Win32uBHost.imm_associate_context(hwnd, handle, flags) else {
+        return 2u32 // AICR_FAILED
+    }
+    let focus = Win32uBHost.call_user(.GetFocus, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if old_h != new_h && focus == hwnd { 1u32 } else { 0u32 } // AICR_FOCUS_CHANGED / AICR_OK
+}
+
+priv fn fn_nt_user_build_himc_list(
+    thread: u32, count: u32, out_va: u64, size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !require_imm() || out_va == 0u64 {
+        return ST_UNSUCCESSFUL
+    }
+    if !guest_valid(size_va, 4u64, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    let current = Win32uBHost.current_tid()
+    let tid = if thread == 0u32 { current } else { thread }
+    if tid == current || tid == std.u32.MAX {
+        Win32uBHost.imm_init_window_context()
+    }
+    let contexts = Win32uBHost.imm_context_handles(tid)
+    if contexts.is_empty()
+        && tid != current
+        && tid != std.u32.MAX
+        && !Win32uBHost.thread_exists(tid)
+        && !Win32uBHost.has_message_queue(tid)
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let n = min_u64(contexts.len(), count.to_u64())
+    let .Some(bytes) = checked_mul64(n, 8u64) else { return ST_ACCESS_VIOLATION }
+    if !guest_valid(out_va, bytes, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    for i in 0u64..n {
+        if !wr_u64(out_va + (i * 8u64), contexts[i]) {
+            return ST_ACCESS_VIOLATION
+        }
+    }
+    if !wr_u32(size_va, n.to_u32()) {
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// verified.rs (4 direct exports; 41 re-exports are forwards in tables.blood)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_destroy_physical_monitor(
+    hmonitor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved = get_last_error()
+    let ok = Win32uBHost.dxva2_destroy_physical_monitor(hmonitor)
+    set_last_error(saved)
+    if ok != WIN_FALSE { ST_SUCCESS } else { ST_INVALID_HANDLE }
+}
+
+priv fn fn_nt_user_get_alt_tab_info(
+    hwnd: u64, item: i32, info_va: u64, text_va: u64, capacity: u32, ansi: i32,
+) -> i32 needs { Win32uBHost } {
+    let op: UserOp = if ansi != WIN_FALSE { .GetAltTabInfoA } else { .GetAltTabInfoW }
+    to_i32(Win32uBHost.call_user(
+        op, hwnd, item.cast_unsigned().to_u64(), info_va, text_va, capacity.to_u64(), 0u64,
+    ))
+}
+
+priv fn fn_nt_user_is_touch_window(
+    mut state: Win32uBState, hwnd: u64, flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let tmp = scratch_alloc(mut state, 4u64, true)
+    if tmp == 0u64 {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let reg = to_i32(Win32uBHost.call_user(.IsTouchWindow, hwnd, tmp, 0u64, 0u64, 0u64, 0u64))
+    let out_val = rd_u32(tmp) ?? 0u32
+    scratch_free(mut state, tmp)
+    if reg == WIN_FALSE {
+        return WIN_FALSE
+    }
+    if flags_va != 0u64 {
+        if !guest_valid(flags_va, 4u64, true) || !wr_u32(flags_va, out_val) {
+            return fail_bool(ERR_NOACCESS)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_register_tasklist(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hwnd > 0xFFFF_FFFFu64 {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    to_i32(Win32uBHost.call_user(.RegisterTasklist, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// material544.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv const MAX_MATERIAL_PROPERTIES: u64 = 256u64
+
+priv fn fn_nt_dcomp_set_material_property(
+    mut state: Win32uBState, desktop: u64, property: u64, resource: u64,
+) -> i32 needs { Win32uBHost } {
+    if !Win32uBHost.capability_check("shellExperienceComposer") {
+        return ST_ACCESS_DENIED
+    }
+    let .Some(cur_desk) = Win32uBHost.input_desktop_id() else {
+        return ST_NOT_SUPPORTED
+    }
+    if cur_desk != desktop {
+        return ST_NOT_SUPPORTED
+    }
+    let key = U64Pair { a: desktop, b: property }
+    if resource == 0u64 {
+        if state.materials.remove(key) is .Some(old_id) {
+            Win32uBHost.share_release_material(old_id)
+        }
+        return ST_SUCCESS
+    }
+    let obj_id = match Win32uBHost.share_resolve_material(resource) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    if !state.materials.contains(key) && state.materials.len() >= MAX_MATERIAL_PROPERTIES {
+        Win32uBHost.share_release_material(obj_id)
+        return ST_NO_MEMORY
+    }
+    if state.materials.remove(key) is .Some(old_id) {
+        Win32uBHost.share_release_material(old_id)
+    }
+    state.materials.insert(key, obj_id)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_dcomp_get_material_property(
+    state: Win32uBState, property: u64, output_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(desktop) = Win32uBHost.input_desktop_id() else {
+        return ST_NOT_SUPPORTED
+    }
+    let key = U64Pair { a: desktop, b: property }
+    let .Some(obj_id) = state.materials.lookup(key) else {
+        return ST_NOT_FOUND
+    }
+    if output_va == 0u64 || !guest_io_ok(output_va, 8u64, true) {
+        return ST_ACCESS_VIOLATION
+    }
+    let handle = Win32uBHost.share_open_material_reader(obj_id)
+    if handle == 0u64 {
+        return ST_NO_MEMORY
+    }
+    if !wr_u64(output_va, handle) {
+        let _ = Win32uBHost.close_handle(handle)
+        return ST_ACCESS_VIOLATION
+    }
+    ST_SUCCESS
+}

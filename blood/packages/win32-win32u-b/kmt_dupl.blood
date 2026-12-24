@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt/dupl384.rs,
+// kmt/dupl384/hwcursor.rs, and Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright 2021-2025 Jacek Caban for CodeWeavers, Remi Bernon for CodeWeavers,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDDM Desktop Output Duplication (`kmt/dupl384.rs`, 6 exports) and hardware
+/// cursor pointer updates (`kmt/dupl384/hwcursor.rs`, 1 export).
+namespace win32_win32u_b
+
+priv const DUPL_CREATE_SIZE: u64 = 0x30u64
+priv const DUPL_DESTROY_SIZE: u64 = 0x0Cu64
+priv const DUPL_FRAME_INFO_SIZE: u64 = 0x38u64
+priv const DUPL_META_DATA_SIZE: u64 = 0x20u64
+priv const DUPL_RELEASE_FRAME_SIZE: u64 = 0x0Cu64
+priv const DUPL_POINTER_SHAPE_SIZE: u64 = 0x38u64
+priv const DUPL_MAX_KEYED_MUTEXES: u32 = 3u32
+priv const DUPL_MAX_ACTIVE_CONTEXTS: u64 = 4u64
+priv const DUPL_META_DIRTY_RECTS: i32 = 0i32
+priv const DUPL_META_MOVE_RECTS: i32 = 1i32
+priv const DUPL_DIRTY_RECT_BYTES: u32 = 16u32
+priv const DXGI_FMT_B8G8R8A8_UNORM: u32 = 87u32
+priv const D3D11_USAGE_DEFAULT: u32 = 0u32
+priv const D3D11_MISC_SHARED_KEYEDMUTEX: u32 = 0x100u32
+priv const D3D11_MISC_SHARED_NTHANDLE: u32 = 0x800u32
+
+priv const HWCURSOR_POS_SIZE: u64 = 0x18u64
+priv const HWCURSOR_SHAPE_SIZE: u64 = 0x18u64
+priv const HWCURSOR_TYPE_COLOR: u32 = 1u32
+priv const HWCURSOR_TYPE_MASKED_COLOR: u32 = 2u32
+priv const HWCURSOR_MAX_HEIGHT: u32 = 0x400u32
+priv const HWCURSOR_MAX_PITCH: u32 = 0x1000u32
+priv const POINTER_SHAPE_TYPE_COLOR: u32 = 2u32
+priv const POINTER_SHAPE_TYPE_MASKED_COLOR: u32 = 4u32
+
+@derive(Copy, Default, Eq)
+priv struct DuplSurfaceId {
+    pub core_id: u64 = 0u64
+    pub share_id: u64 = 0u64
+}
+
+priv fn dupl_surf_conflicts(a: DuplSurfaceId, b: DuplSurfaceId) -> bool {
+    a.core_id == b.core_id || a.share_id == b.share_id
+}
+
+@derive(Copy, Default, Eq)
+priv struct DuplSurfaceSlot {
+    pub core_id: u64 = 0u64
+    pub share_id: u64 = 0u64
+    pub local_id: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct DuplPointerPos {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub visible: bool = false
+}
+
+priv struct DuplPointerShape {
+    pub shape_type: u32
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub hot_x: i32
+    pub hot_y: i32
+    pub pixels: Vec<u8>
+}
+
+priv fn dupl_shape_clone(s: DuplPointerShape) -> DuplPointerShape {
+    DuplPointerShape {
+        shape_type: s.shape_type,
+        width: s.width,
+        height: s.height,
+        pitch: s.pitch,
+        hot_x: s.hot_x,
+        hot_y: s.hot_y,
+        pixels: clone_u8_vec(s.pixels.view_of()),
+    }
+}
+
+priv fn dupl_opt_shape_clone(s: Option<DuplPointerShape>) -> Option<DuplPointerShape> {
+    match s {
+        .Some(v) => .Some(dupl_shape_clone(v))
+        .None => .None
+    }
+}
+
+priv struct DuplFrameSlot {
+    pub has_desktop_frame: bool
+    pub last_present_time: i64
+    pub accumulated_frames: u32
+    pub dirty_rect: Rect
+    pub last_mouse_update_time: i64
+    pub pointer_pos: Option<DuplPointerPos>
+    pub pointer_shape: Option<DuplPointerShape>
+}
+
+priv fn dupl_frame_empty() -> DuplFrameSlot {
+    DuplFrameSlot {
+        has_desktop_frame: false,
+        last_present_time: 0i64,
+        accumulated_frames: 0u32,
+        dirty_rect: Rect.new(0i32, 0i32, 0i32, 0i32),
+        last_mouse_update_time: 0i64,
+        pointer_pos: .None,
+        pointer_shape: .None,
+    }
+}
+
+priv fn dupl_frame_is_empty(f: DuplFrameSlot) -> bool {
+    !f.has_desktop_frame && f.pointer_pos.is_none() && f.pointer_shape.is_none()
+}
+
+priv struct DuplContext {
+    pub width: u32
+    pub height: u32
+    pub surfaces: Vec<DuplSurfaceSlot>
+    pub current_km_idx: u32
+    pub frame_info_read: bool
+    pub last_mouse_timestamp: i64
+    pub current: DuplFrameSlot
+    pub accumulated: DuplFrameSlot
+}
+
+priv struct DuplEntry {
+    pub is_active: bool
+    pub pending_id: u64
+    pub pending_surfaces: Vec<DuplSurfaceId>
+    pub active: Option<DuplContext>
+}
+
+priv struct KmtDuplState {
+    pub software_cursor: bool
+    pub next_reservation_id: u64
+    pub entries: Map<U64U32Key, DuplEntry>
+}
+
+priv fn kmt_dupl_new() -> KmtDuplState {
+    KmtDuplState {
+        software_cursor: false,
+        next_reservation_id: 0u64,
+        entries: Map.new(),
+    }
+}
+
+priv fn dupl_release_slots(slots: [DuplSurfaceSlot], abandon: bool) needs { Win32uBHost } {
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        if abandon && s.share_id != 0u64 { Win32uBHost.km_abandon(s.share_id) }
+        if s.local_id != 0u64 { Win32uBHost.km_close_local(s.local_id) }
+        if s.share_id != 0u64 { Win32uBHost.km_release(s.share_id) }
+        if s.core_id != 0u64 { Win32uBHost.d3d11_release_surface(s.core_id) }
+    }
+}
+
+priv fn dupl_remove_and_abandon_keys(
+    mut state: Win32uBState, keys: [U64U32Key],
+) needs { Win32uBHost } {
+    for i in 0u64..keys.len() {
+        if state.kmt.dupl.entries.remove(keys[i]) is .Some(entry) {
+            if entry.active is .Some(ctx) {
+                dupl_release_slots(ctx.surfaces.view_of(), true)
+            }
+        }
+    }
+}
+
+priv fn dupl_teardown_stale_luids(mut state: Win32uBState, live_luid: u64) needs { Win32uBHost } {
+    let all = state.kmt.dupl.entries.keys_view()
+    let drop_keys: Vec<U64U32Key> = []
+    for i in 0u64..all.len() {
+        if all[i].a != live_luid { drop_keys.push(all[i]) }
+    }
+    dupl_remove_and_abandon_keys(mut state, drop_keys.view_of())
+}
+
+/// Tear down and abandon all OutputDupl contexts for `monitor_id`.
+pub fn dupl_teardown_monitor(mut state: Win32uBState, monitor_id: u32) needs { Win32uBHost } {
+    if state.destroyed { return }
+    let all = state.kmt.dupl.entries.keys_view()
+    let drop_keys: Vec<U64U32Key> = []
+    for i in 0u64..all.len() {
+        if all[i].b == monitor_id { drop_keys.push(all[i]) }
+    }
+    dupl_remove_and_abandon_keys(mut state, drop_keys.view_of())
+}
+
+/// Tear down and abandon all OutputDupl contexts process-wide.
+pub fn dupl_teardown_all(mut state: Win32uBState) needs { Win32uBHost } {
+    let all = state.kmt.dupl.entries.keys_view()
+    let drop_keys = Vec.with_capacity<U64U32Key>(all.len())
+    for i in 0u64..all.len() { drop_keys.push(all[i]) }
+    dupl_remove_and_abandon_keys(mut state, drop_keys.view_of())
+}
+
+/// Tear down all OutputDupl contexts associated with a closed adapter `luid`.
+pub fn dupl_close_adapter(mut state: Win32uBState, luid: u64) needs { Win32uBHost } {
+    if state.destroyed { return }
+    let all = state.kmt.dupl.entries.keys_view()
+    let drop_keys: Vec<U64U32Key> = []
+    for i in 0u64..all.len() {
+        if all[i].a == luid { drop_keys.push(all[i]) }
+    }
+    dupl_remove_and_abandon_keys(mut state, drop_keys.view_of())
+}
+
+/// Toggle software-cursor duplication mode (called by `dconn` session hooks).
+pub fn dupl_set_software_cursor(mut state: Win32uBState, enabled: bool) {
+    if state.destroyed { return }
+    state.kmt.dupl.software_cursor = enabled
+    if !enabled { return }
+    let all = state.kmt.dupl.entries.keys_view()
+    let keys = Vec.with_capacity<U64U32Key>(all.len())
+    for i in 0u64..all.len() { keys.push(all[i]) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(entry) = state.kmt.dupl.entries.remove(k) else { continue }
+        if std.mem.take(mut entry.active) is .Some(raw_ctx) {
+            let ctx = move raw_ctx
+            ctx.accumulated = dupl_frame_empty()
+            if !ctx.frame_info_read {
+                ctx.current.pointer_pos = .None
+                ctx.current.pointer_shape = .None
+                ctx.current.last_mouse_update_time = 0i64
+            }
+            entry.active = .Some(move ctx)
+        }
+        state.kmt.dupl.entries.insert(k, move entry)
+    }
+}
+
+priv fn dupl_next_timestamp(last: i64) -> i64 needs { Win32uBHost } {
+    let raw = Win32uBHost.interrupt_time_100ns().cast_signed()
+    let now = if raw < 1i64 { 1i64 } else { raw }
+    if now > last { now } else { sat_add_i64(last, 1i64) }
+}
+
+priv fn dupl_deliver_hw_cursor(
+    mut state: Win32uBState,
+    luid: u64,
+    monitor_id: u32,
+    mon_w: u32,
+    mon_h: u32,
+    pos: DuplPointerPos,
+    move shape: Option<DuplPointerShape>,
+) needs { Win32uBHost } {
+    if state.kmt.dupl.software_cursor { return }
+    dupl_teardown_stale_luids(mut state, luid)
+    let key = U64U32Key { a: luid, b: monitor_id }
+    let .Some(entry) = state.kmt.dupl.entries.remove(key) else { return }
+    if !entry.is_active {
+        state.kmt.dupl.entries.insert(key, move entry)
+        return
+    }
+    let .Some(ctx) = entry.active else { return }
+    if ctx.width != mon_w || ctx.height != mon_h {
+        dupl_release_slots(ctx.surfaces.view_of(), true)
+        return
+    }
+    let ts = dupl_next_timestamp(ctx.last_mouse_timestamp)
+    ctx.last_mouse_timestamp = ts
+    let signal_local = 0u64
+    if ctx.frame_info_read {
+        ctx.accumulated.last_mouse_update_time = ts
+        ctx.accumulated.pointer_pos = .Some(pos)
+        if shape is .Some(sh) { ctx.accumulated.pointer_shape = .Some(move sh) }
+    } else {
+        ctx.current.last_mouse_update_time = ts
+        ctx.current.pointer_pos = .Some(pos)
+        if shape is .Some(sh) { ctx.current.pointer_shape = .Some(move sh) }
+        signal_local = ctx.surfaces[ctx.current_km_idx.to_u64()].local_id
+    }
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+    })
+    if signal_local != 0u64 {
+        if Win32uBHost.km_acquire(signal_local, 0u64, 0u32) == ST_SUCCESS {
+            let _ = Win32uBHost.km_release_key(signal_local, 1u64)
+        }
+    }
+}
+
+priv fn dupl_monitor_dims(m: MonitorInfo) -> Result<(u32, u32), i32> {
+    let w = m.rect.width()
+    let h = m.rect.height()
+    if w <= 0i32 || h <= 0i32 { return .Err(ST_NOT_SUPPORTED) }
+    .Ok((w.cast_unsigned(), h.cast_unsigned()))
+}
+
+priv fn dupl_resolve_monitor(source_id: u32) -> Result<MonitorInfo, i32> needs { Win32uBHost } {
+    let mons = Win32uBHost.monitors()
+    if mons.is_empty() { return .Err(ST_NOT_SUPPORTED) }
+    if source_id.to_u64() >= mons.len() { return .Err(ST_INVALID_SOURCE) }
+    .Ok(mons[source_id.to_u64()])
+}
+
+priv fn dupl_resolve_target(
+    mut state: Win32uBState, h_adapter: u32, source_id: u32, is_create: bool,
+) -> Result<(u64, MonitorInfo, u32, u32), i32> needs { Win32uBHost } {
+    let luid = match Win32uBHost.adapter_current_luid(h_adapter) {
+        .Ok(v) => v
+        .Err(st) => {
+            if st == ST_DEVICE_REMOVED {
+                dupl_teardown_stale_luids(mut state, Win32uBHost.dxgi_adapter_luid())
+                return .Err(ST_DEVICE_REMOVED)
+            }
+            if !is_create && st == ST_INVALID_PARAMETER { return .Err(ST_NOT_FOUND) }
+            return .Err(st)
+        }
+    }
+    let m = match dupl_resolve_monitor(source_id) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let (w, h) = match dupl_monitor_dims(m) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    .Ok((luid, m, w, h))
+}
+
+priv fn dupl_required_km_count(
+    monitor_id: u32, composition_ui_only: bool,
+) -> Result<u32, i32> needs { Win32uBHost } {
+    let owner_type = Win32uBHost.dxgi_vidpn_owner_type(monitor_id)
+    let composited = Win32uBHost.dwm_is_composition_enabled()
+    let shared_owner = owner_type == 1u32 || (owner_type == 0u32 && composited)
+    if shared_owner { return .Ok(1u32) }
+    if composition_ui_only { return .Err(ST_CANT_ACCESS_VIDPN) }
+    .Ok(DUPL_MAX_KEYED_MUTEXES)
+}
+
+priv fn dupl_validate_surface(info: DuplSurfaceInfo, mon_w: u32, mon_h: u32) -> i32 {
+    if info.device_removed { return ST_DEVICE_REMOVED }
+    let req_misc = D3D11_MISC_SHARED_NTHANDLE | D3D11_MISC_SHARED_KEYEDMUTEX
+    if !info.is_texture2d
+        || info.width != mon_w
+        || info.height != mon_h
+        || info.mip_levels != 1u32
+        || info.array_size != 1u32
+        || info.sample_count > 1u32
+        || info.usage != D3D11_USAGE_DEFAULT
+        || (info.misc_flags & req_misc) != req_misc
+        || info.format != DXGI_FMT_B8G8R8A8_UNORM
+    {
+        return ST_INVALID_PARAMETER
+    }
+    ST_SUCCESS
+}
+
+priv fn dupl_resolve_surface_handle(
+    state: Win32uBState, h: u64, mon_w: u32, mon_h: u32,
+) -> Result<DuplSurfaceId, i32> needs { Win32uBHost } {
+    if h == 0u64 || h == CURRENT_PROCESS || h == CURRENT_THREAD {
+        return .Err(ST_INVALID_HANDLE)
+    }
+    if Win32uBHost.d3d11_duplication_target(h) is .Some(info) {
+        let vst = dupl_validate_surface(info, mon_w, mon_h)
+        if vst != ST_SUCCESS {
+            if info.share_id != 0u64 { Win32uBHost.km_release(info.share_id) }
+            if info.core_id != 0u64 { Win32uBHost.d3d11_release_surface(info.core_id) }
+            return .Err(vst)
+        }
+        return .Ok(DuplSurfaceId { core_id: info.core_id, share_id: info.share_id })
+    }
+    let .Some(obj) = Win32uBHost.nt_lookup_object(h) else { return .Err(ST_INVALID_HANDLE) }
+    if Win32uBHost.d3d11_is_shared_resource_handle(h) { return .Err(ST_INVALID_PARAMETER) }
+    if obj.kind is .DxgkShared {
+        let .Some(sh) = state.kmt.shared_nt.get_view(obj.obj_id) else {
+            return .Err(ST_OBJECT_TYPE_MISMATCH)
+        }
+        if sh.res_id == 0u64 { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+        if sh.mutex_share_id == 0u64 || sh.sync_obj_id == 0u64 { return .Err(ST_INVALID_PARAMETER) }
+        return .Err(ST_NOT_SUPPORTED)
+    }
+    .Err(ST_OBJECT_TYPE_MISMATCH)
+}
+
+priv fn dupl_entry_aliases(state: Win32uBState, key: U64U32Key, cands: [DuplSurfaceId]) -> bool {
+    let .Some(e) = state.kmt.dupl.entries.get_view(key) else { return false }
+    if !e.is_active {
+        for i in 0u64..e.pending_surfaces.len() {
+            for j in 0u64..cands.len() {
+                if dupl_surf_conflicts(e.pending_surfaces[i], cands[j]) { return true }
+            }
+        }
+        return false
+    }
+    if e.active is .Some(ctx) {
+        for i in 0u64..ctx.surfaces.len() {
+            let sid = DuplSurfaceId { core_id: ctx.surfaces[i].core_id, share_id: ctx.surfaces[i].share_id }
+            for j in 0u64..cands.len() {
+                if dupl_surf_conflicts(sid, cands[j]) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn dupl_cancel_pending(mut state: Win32uBState, key: U64U32Key, res_id: u64) {
+    let is_mine = if state.kmt.dupl.entries.get_view(key) is .Some(e) {
+        !e.is_active && e.pending_id == res_id
+    } else { false }
+    if is_mine { let _ = state.kmt.dupl.entries.remove(key) }
+}
+
+priv fn dupl_create_inner(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, DUPL_CREATE_SIZE, false) is .Err(e) { return e }
+    let h_adapter = rd_u32(p) ?? 0u32
+    let source_id = rd_u32(p + 0x04u64) ?? 0u32
+    let km_count = rd_u32(p + 0x08u64) ?? 0u32
+    let orig_required = rd_u32(p + 0x0Cu64) ?? 0u32
+    let handles_in: [u64; 3] = [
+        rd_u64(p + 0x10u64) ?? 0u64,
+        rd_u64(p + 0x18u64) ?? 0u64,
+        rd_u64(p + 0x20u64) ?? 0u64,
+    ]
+    let flags = rd_u32(p + 0x28u64) ?? 0u32
+    let composition_ui_only = (flags & 1u32) != 0u32
+    if km_count > DUPL_MAX_KEYED_MUTEXES { return ST_INVALID_PARAMETER }
+    let cap_st = Win32uBHost.cap_check_desktop_capture_rights()
+    if cap_st != ST_SUCCESS { return cap_st }
+    let (luid, monitor, mon_w, mon_h) = match dupl_resolve_target(mut state, h_adapter, source_id, true) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let required = match dupl_required_km_count(monitor.id, composition_ui_only) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    if km_count == 0u32 {
+        dupl_teardown_stale_luids(mut state, luid)
+        if state.kmt.dupl.entries.contains(key) { return ST_ALREADY_REGISTERED }
+        if state.kmt.dupl.entries.len() >= DUPL_MAX_ACTIVE_CONTEXTS {
+            return ST_INSTANCE_NOT_AVAILABLE
+        }
+        if kmt_packet(p + 0x0Cu64, 4u64, true) is .Err(e) { return e }
+        if !guest_io_ok(p + 0x0Cu64, 4u64, true) || !wr_u32(p + 0x0Cu64, required) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_SUCCESS
+    }
+    if km_count < required { return ST_INVALID_PARAMETER }
+    let surfaces = Vec.with_capacity<DuplSurfaceSlot>(km_count.to_u64())
+    let surface_ids = Vec.with_capacity<DuplSurfaceId>(km_count.to_u64())
+    for i in 0u64..km_count.to_u64() {
+        let sid = match dupl_resolve_surface_handle(state, handles_in[i], mon_w, mon_h) {
+            .Ok(v) => v
+            .Err(e) => {
+                dupl_release_slots(surfaces.view_of(), false)
+                return e
+            }
+        }
+        let dup = false
+        for j in 0u64..surface_ids.len() {
+            if dupl_surf_conflicts(sid, surface_ids[j]) { dup = true; break }
+        }
+        if dup {
+            Win32uBHost.km_release(sid.share_id)
+            Win32uBHost.d3d11_release_surface(sid.core_id)
+            dupl_release_slots(surfaces.view_of(), false)
+            return ST_INVALID_PARAMETER
+        }
+        let local_id = match Win32uBHost.km_open_local(sid.share_id) {
+            .Ok(v) => v
+            .Err(e) => {
+                Win32uBHost.km_release(sid.share_id)
+                Win32uBHost.d3d11_release_surface(sid.core_id)
+                dupl_release_slots(surfaces.view_of(), false)
+                return e
+            }
+        }
+        surface_ids.push(sid)
+        surfaces.push(DuplSurfaceSlot { core_id: sid.core_id, share_id: sid.share_id, local_id })
+    }
+    if surfaces.is_empty() || !guest_valid(p + 0x0Cu64, 4u64, true) {
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_INVALID_PARAMETER
+    }
+    dupl_teardown_stale_luids(mut state, luid)
+    if state.kmt.dupl.entries.contains(key) {
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_REGISTERED
+    }
+    if state.kmt.dupl.entries.len() >= DUPL_MAX_ACTIVE_CONTEXTS {
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_INSTANCE_NOT_AVAILABLE
+    }
+    let ekeys = state.kmt.dupl.entries.keys_view()
+    for i in 0u64..ekeys.len() {
+        if dupl_entry_aliases(state, ekeys[i], surface_ids.view_of()) {
+            dupl_release_slots(surfaces.view_of(), false)
+            return ST_INVALID_PARAMETER
+        }
+    }
+    let res_id = state.kmt.dupl.next_reservation_id
+    state.kmt.dupl.next_reservation_id = wrap_add_u64(res_id, 1u64)
+    let sw_cursor = state.kmt.dupl.software_cursor
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: false, pending_id: res_id, pending_surfaces: move surface_ids, active: .None,
+    })
+    let expected_opt: Option<u64> = match checked_mul64(mon_w.to_u64(), mon_h.to_u64()) {
+        .Some(px) => checked_mul64(px, 4u64)
+        .None => .None
+    }
+    let .Some(expected_len) = expected_opt else {
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_NO_MEMORY
+    }
+    let .Some(bgra) = Win32uBHost.cap_composite_guest_desktop_bgra(
+        monitor.rect.left, monitor.rect.top, mon_w, mon_h, sw_cursor,
+    ) else {
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_NO_MEMORY
+    }
+    let init_pos: Option<DuplPointerPos> = .None
+    let init_shape: Option<DuplPointerShape> = .None
+    if !sw_cursor {
+        if Win32uBHost.duplication_cursor() is .Some(c) {
+            if checked_sub_i32(c.x, monitor.rect.left) is .Some(cx) {
+                if checked_sub_i32(c.y, monitor.rect.top) is .Some(cy) {
+                    let in_bounds = cx.to_i64() < mon_w.to_i64()
+                        && cy.to_i64() < mon_h.to_i64()
+                        && (cx.to_i64() + c.width.to_i64()) > 0i64
+                        && (cy.to_i64() + c.height.to_i64()) > 0i64
+                    if in_bounds {
+                        init_pos = .Some(DuplPointerPos { x: cx, y: cy, visible: true })
+                        init_shape = .Some(DuplPointerShape {
+                            shape_type: POINTER_SHAPE_TYPE_COLOR,
+                            width: c.width,
+                            height: c.height,
+                            pitch: wrap_mul_u64(c.width.to_u64(), 4u64).to_u32(),
+                            hot_x: c.hot_x,
+                            hot_y: c.hot_y,
+                            pixels: move c.bgra,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if bgra.len() != expected_len {
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_UNSUCCESSFUL
+    }
+    let slot0_local = surfaces[0u64].local_id
+    let acq = Win32uBHost.km_acquire(slot0_local, 0u64, 0u32)
+    if acq != ST_SUCCESS {
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return if acq < 0i32 { acq } else { ST_INVALID_PARAMETER }
+    }
+    let up_st = Win32uBHost.d3d11_upload_duplication_bgra(surfaces[0u64].core_id, bgra.view_of())
+    if up_st != ST_SUCCESS {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return up_st
+    }
+    let cur_luid = match Win32uBHost.adapter_current_luid(h_adapter) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+            dupl_cancel_pending(mut state, key, res_id)
+            dupl_release_slots(surfaces.view_of(), false)
+            return e
+        }
+    }
+    if cur_luid != luid {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_DEVICE_REMOVED
+    }
+    let .Ok(cur_mon) = dupl_resolve_monitor(source_id) else {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    let .Ok((cur_w, cur_h)) = dupl_monitor_dims(cur_mon) else {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    if cur_mon.id != monitor.id || cur_mon.rect != monitor.rect || cur_w != mon_w || cur_h != mon_h {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    let still_pending = if state.kmt.dupl.entries.get_view(key) is .Some(e) {
+        !e.is_active && e.pending_id == res_id
+    } else { false }
+    if !still_pending || sw_cursor != state.kmt.dupl.software_cursor {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    let req2 = match dupl_required_km_count(monitor.id, composition_ui_only) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+            dupl_cancel_pending(mut state, key, res_id)
+            dupl_release_slots(surfaces.view_of(), false)
+            return e
+        }
+    }
+    if req2 != required {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    if mon_w > 0x7FFF_FFFFu32 || mon_h > 0x7FFF_FFFFu32
+        || !guest_valid(p + 0x0Cu64, 4u64, true)
+        || !wr_u32(p + 0x0Cu64, orig_required)
+    {
+        let _ = Win32uBHost.km_release_key(slot0_local, 0u64)
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_INVALID_PARAMETER
+    }
+    if Win32uBHost.km_release_key(slot0_local, 1u64) != ST_SUCCESS {
+        dupl_cancel_pending(mut state, key, res_id)
+        dupl_release_slots(surfaces.view_of(), false)
+        return ST_ALREADY_DISCONNECTED
+    }
+    let raw_t = Win32uBHost.interrupt_time_100ns().cast_signed()
+    let present_time = if raw_t < 1i64 { 1i64 } else { raw_t }
+    let mouse_ts = if init_pos.is_some() { present_time } else { 0i64 }
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true,
+        pending_id: 0u64,
+        pending_surfaces: [],
+        active: .Some(DuplContext {
+            width: mon_w,
+            height: mon_h,
+            surfaces: move surfaces,
+            current_km_idx: 0u32,
+            frame_info_read: false,
+            last_mouse_timestamp: mouse_ts,
+            current: DuplFrameSlot {
+                has_desktop_frame: true,
+                last_present_time: present_time,
+                accumulated_frames: 1u32,
+                dirty_rect: Rect.new(0i32, 0i32, mon_w.cast_signed(), mon_h.cast_signed()),
+                last_mouse_update_time: mouse_ts,
+                pointer_pos: init_pos,
+                pointer_shape: move init_shape,
+            },
+            accumulated: dupl_frame_empty(),
+        }),
+    })
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_create_output_dupl(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved = get_last_error()
+    let st = dupl_create_inner(mut state, p)
+    set_last_error(saved)
+    st
+}
+
+priv fn fn_nt_gdi_ddi_destroy_output_dupl(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, DUPL_DESTROY_SIZE, false) is .Err(e) { return e }
+    let h_adapter = rd_u32(p) ?? 0u32
+    let source_id = rd_u32(p + 0x04u64) ?? 0u32
+    let (luid, monitor, _, _) = match dupl_resolve_target(mut state, h_adapter, source_id, false) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    if state.kmt.dupl.entries.remove(key) is .Some(entry) {
+        if entry.active is .Some(ctx) {
+            dupl_release_slots(ctx.surfaces.view_of(), true)
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_output_dupl_get_frame_info(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let writable = guest_valid(p, DUPL_FRAME_INFO_SIZE, true)
+    let .Some(input) = kguest_read(p, DUPL_FRAME_INFO_SIZE) else { return ST_INVALID_PARAMETER }
+    let h_adapter = le_u32(input.view_of(), 0u64)
+    let source_id = le_u32(input.view_of(), 4u64)
+    let (luid, monitor, mon_w, mon_h) = match dupl_resolve_target(mut state, h_adapter, source_id, false) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    let .Some(entry) = state.kmt.dupl.entries.remove(key) else { return ST_NOT_FOUND }
+    if !entry.is_active {
+        state.kmt.dupl.entries.insert(key, move entry)
+        return ST_NOT_FOUND
+    }
+    let .Some(ctx) = entry.active else { return ST_NOT_FOUND }
+    if ctx.width != mon_w || ctx.height != mon_h {
+        dupl_release_slots(ctx.surfaces.view_of(), true)
+        return ST_NOT_FOUND
+    }
+    let out = Vec.zeroed_u8(DUPL_FRAME_INFO_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0x00u64, h_adapter)
+    put_le_u32(mut out.view_of_mut(), 0x04u64, source_id)
+    if ctx.current.has_desktop_frame {
+        put_le_i64(mut out.view_of_mut(), 0x08u64, ctx.current.last_present_time)
+        put_le_u32(mut out.view_of_mut(), 0x18u64, ctx.current.accumulated_frames)
+        put_le_u32(mut out.view_of_mut(), 0x30u64, DUPL_DIRTY_RECT_BYTES)
+    }
+    if ctx.current.pointer_pos is .Some(pos) {
+        put_le_i64(mut out.view_of_mut(), 0x10u64, ctx.current.last_mouse_update_time)
+        put_le_i32(mut out.view_of_mut(), 0x24u64, pos.x)
+        put_le_i32(mut out.view_of_mut(), 0x28u64, pos.y)
+        put_le_u32(mut out.view_of_mut(), 0x2Cu64, if pos.visible { 1u32 } else { 0u32 })
+    }
+    if ctx.current.pointer_shape is .Some(sh) {
+        put_le_u32(mut out.view_of_mut(), 0x34u64, sh.pixels.len().to_u32())
+    }
+    if !writable || !guest_valid(p, DUPL_FRAME_INFO_SIZE, true) || !wr_bytes(p, out.view_of()) {
+        state.kmt.dupl.entries.insert(key, DuplEntry {
+            is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+        })
+        return ST_INVALID_PARAMETER
+    }
+    if !dupl_frame_is_empty(ctx.current) {
+        ctx.frame_info_read = true
+    }
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+    })
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_output_dupl_get_pointer_shape_data(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let writable = guest_valid(p, DUPL_POINTER_SHAPE_SIZE, true)
+    let .Some(out) = kguest_read(p, DUPL_POINTER_SHAPE_SIZE) else { return ST_INVALID_PARAMETER }
+    let ov = out.view_of()
+    let adapter = le_u32(ov, 0u64)
+    let source = le_u32(ov, 4u64)
+    let supplied = le_u32(ov, 8u64)
+    let buffer_va = le_u64(ov, 16u64)
+    let (luid, monitor, mon_w, mon_h) = match dupl_resolve_target(mut state, adapter, source, false) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    let .Some(entry) = state.kmt.dupl.entries.remove(key) else { return ST_NOT_FOUND }
+    if !entry.is_active {
+        state.kmt.dupl.entries.insert(key, move entry)
+        return ST_NOT_FOUND
+    }
+    let .Some(ctx) = entry.active else { return ST_NOT_FOUND }
+    if ctx.width != mon_w || ctx.height != mon_h {
+        dupl_release_slots(ctx.surfaces.view_of(), true)
+        return ST_NOT_FOUND
+    }
+    let shape_opt = dupl_opt_shape_clone(ctx.current.pointer_shape)
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+    })
+    if !writable { return ST_INVALID_PARAMETER }
+    let required = if shape_opt is .Some(s) { s.pixels.len().to_u32() } else { 0u32 }
+    put_le_u32(mut out.view_of_mut(), 24u64, required)
+    if supplied < required {
+        if !wr_bytes(p, out.view_of()) { return ST_INVALID_PARAMETER }
+        return ST_BUFFER_TOO_SMALL
+    }
+    if shape_opt is .Some(s) {
+        let plen = s.pixels.len()
+        if (plen != 0u64 && !guest_valid(buffer_va, plen, true))
+            || overlaps(p, DUPL_POINTER_SHAPE_SIZE, buffer_va, plen)
+        {
+            return ST_INVALID_PARAMETER
+        }
+        put_le_u32(mut out.view_of_mut(), 28u64, s.shape_type)
+        put_le_u32(mut out.view_of_mut(), 32u64, s.width)
+        put_le_u32(mut out.view_of_mut(), 36u64, s.height)
+        put_le_u32(mut out.view_of_mut(), 40u64, s.pitch)
+        put_le_i32(mut out.view_of_mut(), 44u64, s.hot_x)
+        put_le_i32(mut out.view_of_mut(), 48u64, s.hot_y)
+        if !wr_bytes(p, out.view_of()) || (plen != 0u64 && !wr_bytes(buffer_va, s.pixels.view_of())) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_SUCCESS
+    }
+    if !wr_bytes(p, out.view_of()) { return ST_INVALID_PARAMETER }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_output_dupl_get_meta_data(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let writable = guest_valid(p, DUPL_META_DATA_SIZE, true)
+    let .Some(input) = kguest_read(p, DUPL_META_DATA_SIZE) else { return ST_INVALID_PARAMETER }
+    let iv = input.view_of()
+    let h_adapter = le_u32(iv, 0x00u64)
+    let source_id = le_u32(iv, 0x04u64)
+    let meta_type = le_i32(iv, 0x08u64)
+    let supplied = le_u32(iv, 0x0Cu64)
+    let buf_va = le_u64(iv, 0x10u64)
+    let (luid, monitor, mon_w, mon_h) = match dupl_resolve_target(mut state, h_adapter, source_id, false) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    let .Some(entry) = state.kmt.dupl.entries.remove(key) else { return ST_NOT_FOUND }
+    if !entry.is_active {
+        state.kmt.dupl.entries.insert(key, move entry)
+        return ST_NOT_FOUND
+    }
+    let .Some(ctx) = entry.active else { return ST_NOT_FOUND }
+    if ctx.width != mon_w || ctx.height != mon_h {
+        dupl_release_slots(ctx.surfaces.view_of(), true)
+        return ST_NOT_FOUND
+    }
+    let has_dirty = false
+    let dirty = Rect.new(0i32, 0i32, 0i32, 0i32)
+    let bad_type = false
+    if meta_type == DUPL_META_DIRTY_RECTS {
+        has_dirty = ctx.current.has_desktop_frame
+        dirty = ctx.current.dirty_rect
+    } else if meta_type == DUPL_META_MOVE_RECTS {
+        has_dirty = false
+    } else {
+        bad_type = true
+    }
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+    })
+    if bad_type { return ST_INVALID_PARAMETER }
+    if !writable { return ST_INVALID_PARAMETER }
+    let required = if has_dirty { DUPL_DIRTY_RECT_BYTES } else { 0u32 }
+    let out = Vec.zeroed_u8(DUPL_META_DATA_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0x00u64, h_adapter)
+    put_le_u32(mut out.view_of_mut(), 0x04u64, source_id)
+    put_le_i32(mut out.view_of_mut(), 0x08u64, meta_type)
+    put_le_u32(mut out.view_of_mut(), 0x0Cu64, supplied)
+    put_le_u64(mut out.view_of_mut(), 0x10u64, buf_va)
+    put_le_u32(mut out.view_of_mut(), 0x18u64, required)
+    if required == 0u32 || supplied < required {
+        if !wr_bytes(p, out.view_of()) { return ST_INVALID_PARAMETER }
+        return if required == 0u32 { ST_SUCCESS } else { ST_BUFFER_TOO_SMALL }
+    }
+    let req_len = required.to_u64()
+    if !guest_valid(buf_va, req_len, true) || overlaps(p, DUPL_META_DATA_SIZE, buf_va, req_len) {
+        return ST_INVALID_PARAMETER
+    }
+    let rb = Vec.zeroed_u8(req_len)
+    put_le_i32(mut rb.view_of_mut(), 0u64, dirty.left)
+    put_le_i32(mut rb.view_of_mut(), 4u64, dirty.top)
+    put_le_i32(mut rb.view_of_mut(), 8u64, dirty.right)
+    put_le_i32(mut rb.view_of_mut(), 12u64, dirty.bottom)
+    if !wr_bytes(p, out.view_of()) || !wr_bytes(buf_va, rb.view_of()) {
+        return ST_INVALID_PARAMETER
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_output_dupl_release_frame(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let out_va = wrap_add_u64(p, 8u64)
+    let writable = guest_valid(out_va, 4u64, true)
+    let .Some(input) = kguest_read(p, DUPL_RELEASE_FRAME_SIZE) else { return ST_INVALID_PARAMETER }
+    let h_adapter = le_u32(input.view_of(), 0u64)
+    let source_id = le_u32(input.view_of(), 4u64)
+    let (luid, monitor, mon_w, mon_h) = match dupl_resolve_target(mut state, h_adapter, source_id, false) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let key = U64U32Key { a: luid, b: monitor.id }
+    let .Some(entry) = state.kmt.dupl.entries.remove(key) else { return ST_NOT_FOUND }
+    if !entry.is_active {
+        state.kmt.dupl.entries.insert(key, move entry)
+        return ST_NOT_FOUND
+    }
+    let .Some(ctx) = entry.active else { return ST_NOT_FOUND }
+    if ctx.width != mon_w || ctx.height != mon_h {
+        dupl_release_slots(ctx.surfaces.view_of(), true)
+        return ST_NOT_FOUND
+    }
+    let next_idx = if ctx.current.has_desktop_frame {
+        (ctx.current_km_idx + 1u32) % ctx.surfaces.len().to_u32()
+    } else {
+        ctx.current_km_idx
+    }
+    if !writable || !guest_valid(out_va, 4u64, true) || !wr_u32(out_va, next_idx) {
+        state.kmt.dupl.entries.insert(key, DuplEntry {
+            is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+        })
+        return ST_INVALID_PARAMETER
+    }
+    ctx.current_km_idx = next_idx
+    ctx.frame_info_read = false
+    let next_frame = std.mem.replace(mut ctx.accumulated, dupl_frame_empty())
+    ctx.current = move next_frame
+    let signal_local = if !dupl_frame_is_empty(ctx.current) {
+        ctx.surfaces[ctx.current_km_idx.to_u64()].local_id
+    } else { 0u64 }
+    state.kmt.dupl.entries.insert(key, DuplEntry {
+        is_active: true, pending_id: 0u64, pending_surfaces: [], active: .Some(move ctx),
+    })
+    if signal_local != 0u64 {
+        if Win32uBHost.km_acquire(signal_local, 0u64, 0u32) == ST_SUCCESS {
+            let _ = Win32uBHost.km_release_key(signal_local, 1u64)
+        }
+    }
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kmt/dupl384/hwcursor.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_hw_cursor_update_pointer(
+    mut state: Win32uBState, pos_va: u64, shape_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if pos_va == 0u64 { return ST_INVALID_PARAMETER }
+    let .Some(pb) = kguest_read(pos_va, HWCURSOR_POS_SIZE) else { return ST_INVALID_PARAMETER }
+    let pv = pb.view_of()
+    let luid = le_u64(pv, 0x00u64)
+    let source_id = le_u32(pv, 0x08u64)
+    let x = le_i32(pv, 0x0Cu64)
+    let y = le_i32(pv, 0x10u64)
+    let visible = (le_u32(pv, 0x14u64) & 1u32) != 0u32
+    let parsed_shape: Option<DuplPointerShape> = .None
+    if shape_va != 0u64 {
+        let .Some(sb) = kguest_read(shape_va, HWCURSOR_SHAPE_SIZE) else {
+            return ST_INVALID_PARAMETER
+        }
+        let sv = sb.view_of()
+        let raw_type = le_u32(sv, 0x00u64)
+        let shape_type = if raw_type == HWCURSOR_TYPE_COLOR {
+            POINTER_SHAPE_TYPE_COLOR
+        } else if raw_type == HWCURSOR_TYPE_MASKED_COLOR {
+            POINTER_SHAPE_TYPE_MASKED_COLOR
+        } else {
+            return ST_INVALID_PARAMETER
+        }
+        let width = le_u32(sv, 0x04u64)
+        let height = le_u32(sv, 0x08u64)
+        let pitch = le_u32(sv, 0x0Cu64)
+        let pixels_va = le_u64(sv, 0x10u64)
+        if pixels_va == 0u64
+            || pitch > HWCURSOR_MAX_PITCH
+            || width > (pitch >> 2u32)
+            || height > HWCURSOR_MAX_HEIGHT
+        {
+            return ST_INVALID_PARAMETER
+        }
+        let .Some(packed_pitch) = checked_mul_u32(width, 4u32) else { return ST_INVALID_PARAMETER }
+        let .Some(total) = checked_mul64(packed_pitch.to_u64(), height.to_u64()) else {
+            return ST_UNSUCCESSFUL
+        }
+        if total == 0u64 { return ST_UNSUCCESSFUL }
+        let pp = packed_pitch.to_u64()
+        let sp = pitch.to_u64()
+        if !guest_io_ok(pixels_va, pp, false) { return ST_INVALID_PARAMETER }
+        let dst = Vec.with_capacity<u8>(total)
+        if sp == pp {
+            let .Some(chunk) = kguest_read(pixels_va, total) else { return ST_INVALID_PARAMETER }
+            dst = move chunk
+        } else {
+            for row in 0u64..height.to_u64() {
+                let .Some(row_addr) = checked_add64(pixels_va, row * sp) else {
+                    return ST_INVALID_PARAMETER
+                }
+                let .Some(chunk) = kguest_read(row_addr, pp) else { return ST_INVALID_PARAMETER }
+                for j in 0u64..pp { dst.push(chunk[j]) }
+            }
+        }
+        parsed_shape = .Some(DuplPointerShape {
+            shape_type, width, height, pitch: packed_pitch, hot_x: 0i32, hot_y: 0i32, pixels: move dst,
+        })
+    }
+    let live_luid = Win32uBHost.dxgi_adapter_luid()
+    if luid == 0u64 || live_luid == 0u64 || luid != live_luid { return ST_UNSUCCESSFUL }
+    let .Ok(monitor) = dupl_resolve_monitor(source_id) else { return ST_UNSUCCESSFUL }
+    let .Ok((mon_w, mon_h)) = dupl_monitor_dims(monitor) else { return ST_UNSUCCESSFUL }
+    if parsed_shape.is_some() && !visible { return ST_UNSUCCESSFUL }
+    dupl_deliver_hw_cursor(
+        mut state, luid, monitor.id, mon_w, mon_h,
+        DuplPointerPos { x, y, visible }, move parsed_shape,
+    )
+    ST_SUCCESS
+}

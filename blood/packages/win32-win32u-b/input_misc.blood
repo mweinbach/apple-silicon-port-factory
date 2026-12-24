@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{gesture86,rim71,tsf295}.rs
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Gesture injection & inertia reporting (`gesture86.rs`, 2), lock-free RIM
+/// device property queries (`rim71.rs`, 1), and TSF event-state mask &
+/// focus-event notify hook (`tsf295.rs`, 1; `ctf_imm_notify` exposed for
+/// cross-DLL `imm32.dll` wiring, not registered on `win32u.dll`).
+namespace win32_win32u_b
+
+// ---------------------------------------------------------------------------
+// gesture86.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv const GESTURE_INFO_SIZE: u64 = 0x38u64
+priv const MAX_GESTURE_EXTRA_ARGS: u64 = 0x400u64
+priv const INERTIA_INFO_SIZE: u64 = 0x0Cu64
+priv const INERTIA_MODIFIER_SIZE: u64 = 0x28u64
+priv const INERTIA_FLAG_START: u32 = 0x1u32
+priv const INERTIA_FLAG_END: u32 = 0x2u32
+priv const INERTIA_FLAG_DWM_GLOBAL: u32 = 0x4u32
+priv const INERTIA_ALLOWED_FLAGS: u32 = 0x7u32
+priv const INERTIA_SOURCE_BITMASK: u32 = 0x116u32
+priv const INERTIA_INPUT_WINDOW_MS: u32 = 2000u32
+priv const INERTIA_ARBITRATION_NS: u64 = 100_000_000u64
+
+@derive(Copy, Default)
+priv struct ActiveInertia {
+    pub id: u64 = 0u64
+    pub speed: f64 = 0.0
+    pub started_ns: u64 = 0u64
+}
+
+priv fn fn_nt_user_inject_gesture(
+    hwnd: u64, flags: u32, reserved: u64, info_va: u64, extra_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if reserved != 0u64 || info_va == 0u64 || flags != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if w.destroying {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let target_tid = w.tid
+    if !Win32uBHost.on_interactive_station() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !guest_valid(info_va, GESTURE_INFO_SIZE, false) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let .Some(raw_info) = rd_bytes(info_va, GESTURE_INFO_SIZE) else {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let iv = raw_info.view_of()
+    let cb_extra = le_u32(iv, 0x30u64)
+    if (cb_extra == 0u32) != (extra_va == 0u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let extra: Vec<u8> = if extra_va != 0u64 {
+        let elen = cb_extra.to_u64()
+        if (extra_va & 3u64) != 0u64
+            || checked_add64(extra_va, elen).is_none()
+            || !guest_valid(extra_va, elen, false)
+        {
+            return fail_bool(ERR_INVALID_ADDRESS)
+        }
+        if elen > MAX_GESTURE_EXTRA_ARGS {
+            if rd_u8(extra_va).is_none() || rd_u8(extra_va + elen - 1u64).is_none() {
+                return fail_bool(ERR_INVALID_ADDRESS)
+            }
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let .Some(buf) = rd_bytes(extra_va, elen) else {
+            return fail_bool(ERR_INVALID_ADDRESS)
+        }
+        move buf
+    } else {
+        []
+    }
+    let cb_size = le_u32(iv, 0x00u64)
+    let instance_id = le_u32(iv, 0x1Cu64)
+    if cb_size != GESTURE_INFO_SIZE.to_u32()
+        || instance_id == 0u32
+        || cb_extra.to_u64() > MAX_GESTURE_EXTRA_ARGS
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    match Win32uBHost.input_inject_gesture(hwnd, target_tid, iv, extra.view_of()) {
+        .Ok(()) => WIN_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn fn_nt_user_report_inertia(
+    mut state: Win32uBState,
+    inertia_id: u64, flags: u32, hwnd: u64,
+    sink_info_va: u64, info_va: u64, mod_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if inertia_id == 0u64 || (flags & ~INERTIA_ALLOWED_FLAGS) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let is_start = (flags & INERTIA_FLAG_START) != 0u32
+    let is_end = (flags & INERTIA_FLAG_END) != 0u32
+    if is_start == is_end {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (flags & INERTIA_FLAG_DWM_GLOBAL) != 0u32 {
+        if hwnd != 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if is_end {
+        if state.active_inertia is .Some(entry) {
+            if entry.id == inertia_id {
+                state.active_inertia = .None
+            }
+        }
+        return WIN_TRUE
+    }
+    if info_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if sink_info_va != 0u64 || hwnd == 0u64 || hwnd == DESKTOP_HWND {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.destroying {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.tid != Win32uBHost.current_tid() {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(last_ms) = Win32uBHost.input_get_last_input_time() else {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if wrap_sub_u32(Win32uBHost.tick_ms(), last_ms) > INERTIA_INPUT_WINDOW_MS {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if !guest_valid(info_va, INERTIA_INFO_SIZE, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(raw_info) = rd_bytes(info_va, INERTIA_INFO_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let has_mod = mod_va != 0u64
+    let raw_mod: Vec<u8> = if has_mod {
+        if !guest_valid(mod_va, INERTIA_MODIFIER_SIZE, false) {
+            return fail_bool(ERR_NOACCESS)
+        }
+        let .Some(mb) = rd_bytes(mod_va, INERTIA_MODIFIER_SIZE) else {
+            return fail_bool(ERR_NOACCESS)
+        }
+        move mb
+    } else {
+        []
+    }
+    let iv = raw_info.view_of()
+    let vx = le_f32(iv, 0x00u64).to_f64()
+    let vy = le_f32(iv, 0x04u64).to_f64()
+    let source = le_u32(iv, 0x08u64)
+    if source > 8u32 || ((INERTIA_SOURCE_BITMASK >> source) & 1u32) == 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let speed = std.f64.sqrt((vx * vx) + (vy * vy))
+    if !std.f64.is_finite(speed) || speed <= 0.0 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let effective_speed: f64 = if has_mod {
+        let mv = raw_mod.view_of()
+        let m00 = le_f32(mv, 0x10u64)
+        let m01 = le_f32(mv, 0x14u64)
+        let m10 = le_f32(mv, 0x18u64)
+        let m11 = le_f32(mv, 0x1Cu64)
+        let m30 = le_f32(mv, 0x20u64)
+        let m31 = le_f32(mv, 0x24u64)
+        if !(std.f32.is_finite(m00)
+            && std.f32.is_finite(m01)
+            && std.f32.is_finite(m10)
+            && std.f32.is_finite(m11)
+            && std.f32.is_finite(m30)
+            && std.f32.is_finite(m31))
+        {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let raw_det = (m00 * m11) - (m01 * m10)
+        let det = std.f64.abs(raw_det.to_f64()).to_f32()
+        if !std.f32.is_finite(det) || det == 0.0f32 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let inv_det = 1.0f32 / det
+        if !std.f32.is_finite(inv_det) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        speed
+    } else {
+        0.0
+    }
+    let now = Win32uBHost.monotonic_ns()
+    if state.active_inertia is .Some(prev) {
+        if sat_sub_u64(now, prev.started_ns) <= INERTIA_ARBITRATION_NS && effective_speed <= prev.speed {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+    }
+    state.active_inertia = .Some(ActiveInertia { id: inertia_id, speed: effective_speed, started_ns: now })
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// rim71.rs (1 export)
+// ---------------------------------------------------------------------------
+
+priv const RIM_PROPS_SIZE: u64 = 0x28u64
+priv const RIM_PROP_KEYBOARD: u32 = 1u32
+priv const RIM_PROP_MOUSE: u32 = 2u32
+priv const RIM_PROP_HID: u32 = 3u32
+priv const RIM_PROP_DEVICE_NAME: u32 = 4u32
+priv const RIM_PROP_MONITOR_HANDLE: u32 = 5u32
+priv const RIM_PROP_IS_INJECTED: u32 = 6u32
+priv const RIDI_DEVICENAME: u32 = 0x2000_0007u32
+priv const RIDI_DEVICEINFO: u32 = 0x2000_000Bu32
+priv const RID_DEVICE_INFO_SIZE: u64 = 32u64
+priv const KBD_ATTRS_SIZE: u64 = 0x1Cu64
+priv const MOUSE_ATTRS_SIZE: u64 = 0x0Cu64
+
+priv fn rim_can_rw(addr: u64, len: u64, write: bool) -> bool needs { Win32uBHost } {
+    addr > 0xFFFFu64 && guest_io_ok(addr, len, write)
+}
+
+priv fn rim_query_path_units(
+    mut state: Win32uBState, dev: RawInputDevice,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let units: Vec<u16> = match dev.kind {
+        .Mouse | .Keyboard => {
+            let h_dev = if dev.kind is .Mouse { FAKE_MOUSE_DEVICE } else { FAKE_KEYBOARD_DEVICE }
+            let sz_va = scratch_alloc(mut state, 4u64, true)
+            if sz_va == 0u64 { return .None }
+            let rc1 = Win32uBHost.input_raw_device_info_w(h_dev, RIDI_DEVICENAME, 0u64, sz_va)
+            let need = rd_u32(sz_va) ?? 0u32
+            if rc1 != 0u32 || need <= 2u32 || need > 65536u32 {
+                scratch_free(mut state, sz_va)
+                return .None
+            }
+            let buf_bytes = need.to_u64() * 2u64
+            let buf_va = scratch_alloc(mut state, buf_bytes, true)
+            if buf_va == 0u64 {
+                scratch_free(mut state, sz_va)
+                return .None
+            }
+            let got = Win32uBHost.input_raw_device_info_w(h_dev, RIDI_DEVICENAME, buf_va, sz_va)
+            let raw_opt = rd_bytes(buf_va, buf_bytes)
+            scratch_free(mut state, buf_va)
+            scratch_free(mut state, sz_va)
+            if got != need { return .None }
+            let .Some(raw) = raw_opt else { return .None }
+            let out = Vec.with_capacity<u16>(need.to_u64())
+            for i in 0u64..need.to_u64() {
+                out.push(le_u16(raw.view_of(), i * 2u64))
+            }
+            if out.is_empty() || out[out.len() - 1u64] != 0u16 { return .None }
+            move out
+        }
+        .Hid => {
+            let out = win32_rt_base.utf8_to_utf16_units(dev.path)
+            out.push(0u16)
+            move out
+        }
+    }
+    if units.len() <= 2u64 { return .None }
+    if units.len() >= 4u64
+        && units[0u64] == 92u16
+        && units[1u64] == 63u16
+        && units[2u64] == 63u16
+        && units[3u64] == 92u16
+    {
+        units[1u64] = 92u16
+    }
+    .Some(move units)
+}
+
+priv fn rim_query_rid_info(
+    mut state: Win32uBState, h_dev: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let va = scratch_alloc(mut state, RID_DEVICE_INFO_SIZE + 4u64, true)
+    if va == 0u64 { return .None }
+    let sz_va = va + RID_DEVICE_INFO_SIZE
+    let _ = wr_u32(va, RID_DEVICE_INFO_SIZE.to_u32())
+    let _ = wr_u32(sz_va, RID_DEVICE_INFO_SIZE.to_u32())
+    let got = Win32uBHost.input_raw_device_info_w(h_dev, RIDI_DEVICEINFO, va, sz_va)
+    let raw: Option<Vec<u8>> = if got == RID_DEVICE_INFO_SIZE.to_u32() { rd_bytes(va, RID_DEVICE_INFO_SIZE) } else { .None }
+    scratch_free(mut state, va)
+    move raw
+}
+
+priv fn fn_nt_rim_get_device_properties_lockfree(
+    mut state: Win32uBState, h_rim_dev: u64, props_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(dev) = Win32uBHost.input_resolve_raw_device(h_rim_dev) else {
+        return ST_INVALID_HANDLE
+    }
+    if !rim_can_rw(props_va, RIM_PROPS_SIZE, false) {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(in_buf) = rd_bytes(props_va, RIM_PROPS_SIZE) else {
+        return ST_INVALID_PARAMETER
+    }
+    let iv = in_buf.view_of()
+    let selector = le_u32(iv, 0u64)
+    if selector == RIM_PROP_DEVICE_NAME {
+        let .Some(units) = rim_query_path_units(mut state, dev) else {
+            return ST_INVALID_PARAMETER
+        }
+        let needed = units.len().to_u32()
+        let supplied = le_u32(iv, 8u64)
+        let out_va = le_u64(iv, 16u64)
+        if out_va == 0u64 {
+            if !rim_can_rw(props_va + 8u64, 4u64, true) || !wr_u32(props_va + 8u64, needed) {
+                return ST_INVALID_PARAMETER
+            }
+            return ST_SUCCESS
+        }
+        if supplied < needed || needed <= 2u32 { return ST_INVALID_PARAMETER }
+        let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+        for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+        if !rim_can_rw(out_va, raw.len(), true) || !wr_bytes(out_va, raw.view_of()) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_SUCCESS
+    }
+    if selector == RIM_PROP_MONITOR_HANDLE {
+        return ST_INVALID_PARAMETER
+    }
+    if selector == RIM_PROP_IS_INJECTED {
+        if !rim_can_rw(props_va + 8u64, 1u64, true) || !wr_u8(props_va + 8u64, 0u8) {
+            return ST_INVALID_PARAMETER
+        }
+        return ST_SUCCESS
+    }
+    match dev.kind {
+        .Keyboard => {
+            let .Some(info) = rim_query_rid_info(mut state, FAKE_KEYBOARD_DEVICE) else {
+                return ST_INVALID_PARAMETER
+            }
+            let inf = info.view_of()
+            let attrs = Vec.zeroed_u8(KBD_ATTRS_SIZE)
+            attrs[0u64] = (le_u32(inf, 8u64) & 0xFFu32).to_u8()
+            attrs[1u64] = (le_u32(inf, 12u64) & 0xFFu32).to_u8()
+            put_le_u16(mut attrs.view_of_mut(), 2u64, (le_u32(inf, 16u64) & 0xFFFFu32).to_u16())
+            put_le_u16(mut attrs.view_of_mut(), 4u64, (le_u32(inf, 20u64) & 0xFFFFu32).to_u16())
+            put_le_u16(mut attrs.view_of_mut(), 6u64, (le_u32(inf, 24u64) & 0xFFFFu32).to_u16())
+            put_le_u16(mut attrs.view_of_mut(), 8u64, (le_u32(inf, 28u64) & 0xFFFFu32).to_u16())
+            if !rim_can_rw(props_va, 4u64, true)
+                || !rim_can_rw(props_va + 8u64, KBD_ATTRS_SIZE, true)
+                || !wr_u32(props_va, RIM_PROP_KEYBOARD)
+                || !wr_bytes(props_va + 8u64, attrs.view_of())
+            {
+                return ST_INVALID_PARAMETER
+            }
+            ST_SUCCESS
+        }
+        .Mouse => {
+            let .Some(info) = rim_query_rid_info(mut state, FAKE_MOUSE_DEVICE) else {
+                return ST_INVALID_PARAMETER
+            }
+            let inf = info.view_of()
+            let dw_id = le_u32(inf, 8u64)
+            let dw_btn = le_u32(inf, 12u64)
+            let dw_rate = le_u32(inf, 16u64)
+            let has_hw = le_u32(inf, 20u64) != 0u32
+            let mid = ((dw_id & 0x7FFFu32).to_u16()) | (if has_hw { 0x8000u16 } else { 0u16 })
+            let attrs = Vec.zeroed_u8(MOUSE_ATTRS_SIZE)
+            put_le_u16(mut attrs.view_of_mut(), 0u64, mid)
+            put_le_u16(mut attrs.view_of_mut(), 2u64, (dw_btn & 0xFFFFu32).to_u16())
+            put_le_u16(mut attrs.view_of_mut(), 4u64, (dw_rate & 0xFFFFu32).to_u16())
+            if !rim_can_rw(props_va, 4u64, true)
+                || !rim_can_rw(props_va + 8u64, MOUSE_ATTRS_SIZE, true)
+                || !wr_u32(props_va, RIM_PROP_MOUSE)
+                || !wr_bytes(props_va + 8u64, attrs.view_of())
+            {
+                return ST_INVALID_PARAMETER
+            }
+            ST_SUCCESS
+        }
+        .Hid => {
+            let ids = Vec.zeroed_u8(6u64)
+            put_le_u16(mut ids.view_of_mut(), 0u64, dev.vendor_id)
+            put_le_u16(mut ids.view_of_mut(), 2u64, dev.product_id)
+            put_le_u16(mut ids.view_of_mut(), 4u64, dev.version)
+            let zeros = Vec.zeroed_u8(12u64)
+            if !rim_can_rw(props_va, 4u64, true)
+                || !rim_can_rw(props_va + 8u64, 6u64, true)
+                || !rim_can_rw(props_va + 16u64, 12u64, true)
+                || !wr_u32(props_va, RIM_PROP_HID)
+                || !wr_bytes(props_va + 8u64, ids.view_of())
+                || !wr_bytes(props_va + 16u64, zeros.view_of())
+            {
+                return ST_INVALID_PARAMETER
+            }
+            ST_SUCCESS
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tsf295.rs (1 win32u export + cross-DLL helpers)
+// ---------------------------------------------------------------------------
+
+priv const TSF_RANGE_GLOBAL_0: u32 = 0x0001u32
+priv const TSF_RANGE_GLOBAL_1: u32 = 0x0002u32
+priv const TSF_RANGE_LOCAL_0: u32 = 0x0100u32
+priv const TSF_RANGE_LOCAL_FOCUS: u32 = 0x0200u32
+priv const TSF_RANGE_LOCAL_2: u32 = 0x0400u32
+priv const TSF_RANGE_LOCAL_MODAL: u32 = 0x1000u32
+priv const TSF_LOCAL_MASK: u32 = 0x1700u32
+priv const TSF_VALID_MASK: u32 = 0x1703u32
+priv const TSF_INVALID_MASK: u32 = 0xFFFF_E8FCu32
+pub const TSF_THREAD_MGR_ACTIVE_MASK: u32 = 0x1200u32
+priv const EVENT_TSF_FOCUS_RECEIVED: u32 = 0x8000_0002u32
+priv const EVENT_TSF_FOCUS_LOST: u32 = 0x8000_0003u32
+priv const TSF_NOTIFY_MIN_LEN: u64 = 0x24u64
+priv const MAX_TSF_NOTIFY_DEPTH: u32 = 8u32
+
+priv fn tsf_range_from_event(event: u32, global: bool) -> u32 {
+    if !global {
+        if event == 0x7FFF_FF00u32 || event == 0x7FFF_FF01u32 { return TSF_RANGE_LOCAL_2 }
+        if event == 0x8000_0000u32 || event == 0x8000_0001u32 { return TSF_RANGE_LOCAL_0 }
+        if event == 0x8000_0002u32 || event == 0x8000_0003u32 { return TSF_RANGE_LOCAL_FOCUS }
+        if event == 0x8000_0004u32 || event == 0x8000_0005u32 { return TSF_RANGE_LOCAL_MODAL }
+        0u32
+    } else {
+        if event == 0x7FFF_FF10u32 { return TSF_RANGE_GLOBAL_0 }
+        if event == 0x7FFF_FF11u32 || event == 0x7FFF_FF12u32 { return TSF_RANGE_GLOBAL_1 }
+        0u32
+    }
+}
+
+priv fn is_thread_tsf_event_aware(state: Win32uBState, event: u32) -> bool needs { Win32uBHost } {
+    let tid = Win32uBHost.current_tid()
+    let st = state.tsf_states.lookup(tid) ?? 0u32
+    if st == 0u32 || (st & TSF_INVALID_MASK) != 0u32 { return false }
+    let range = tsf_range_from_event(event, false) | tsf_range_from_event(event, true)
+    (st & range & TSF_VALID_MASK) != 0u32
+}
+
+/// Exported helper for `msctf` / `user32` `MakeThreadTSFEventAware`.
+pub fn make_thread_tsf_event_aware(mut state: Win32uBState, bits: u32) needs { Win32uBHost } {
+    if state.destroyed || bits == 0u32 || (bits & TSF_INVALID_MASK) != 0u32 { return }
+    let tid = Win32uBHost.current_tid()
+    let cur = state.tsf_states.lookup(tid) ?? 0u32
+    let next = if cur == 0u32 || (cur & TSF_INVALID_MASK) != 0u32 {
+        bits
+    } else {
+        let merged = cur | bits
+        if merged == cur { return }
+        merged
+    }
+    state.tsf_states.insert(tid, next)
+}
+
+/// Exported helper for `msctf` deactivation.
+pub fn remove_thread_tsf_event_awareness_for(mut state: Win32uBState, tid: u32, bits: u32) {
+    if state.destroyed || bits == 0u32 || (bits & TSF_INVALID_MASK) != 0u32 { return }
+    let cur = state.tsf_states.lookup(tid) ?? 0u32
+    let rem = cur & ~bits
+    if rem == 0u32 || (rem & TSF_INVALID_MASK) != 0u32 {
+        let _ = state.tsf_states.remove(tid)
+    } else {
+        state.tsf_states.insert(tid, rem)
+    }
+}
+
+/// Exported helper for thread-queue retirement.
+pub fn retire_tsf_thread(mut state: Win32uBState, tid: u32) {
+    if state.destroyed { return }
+    let _ = state.tsf_states.remove(tid)
+}
+
+/// Read the calling thread's raw stored TSF event state (for tests/wiring).
+pub fn tsf_event_state_for(state: Win32uBState, tid: u32) -> u32 {
+    state.tsf_states.lookup(tid) ?? 0u32
+}
+
+priv fn fn_nt_user_set_tsf_event_state(
+    mut state: Win32uBState, dw_flags: u32,
+) -> i32 needs { Win32uBHost } {
+    let tid = Win32uBHost.current_tid()
+    if dw_flags == 0u32 {
+        let _ = state.tsf_states.remove(tid)
+    } else {
+        state.tsf_states.insert(tid, dw_flags)
+    }
+    WIN_TRUE
+}
+
+priv fn dispatch_tsf_focus_inner(
+    mut state: Win32uBState, msg: u32, hwnd: u64, id_thread: u32,
+) -> i32 needs { Win32uBHost } {
+    let hi = msg >> 16u32
+    if hi == 2u32 || hi == 3u32 || hi == 5u32 || hi == 7u32 || hi == 0x000Fu32 {
+        return WIN_FALSE
+    }
+    if !is_thread_tsf_event_aware(state, msg) { return WIN_FALSE }
+    let tid = Win32uBHost.current_tid()
+    if id_thread != 0u32 && id_thread != tid { return WIN_FALSE }
+    if state.tsf_notify_depth >= MAX_TSF_NOTIFY_DEPTH { return WIN_FALSE }
+    state.tsf_notify_depth += 1u32
+    if msg == EVENT_TSF_FOCUS_RECEIVED {
+        if hwnd != 0u64 {
+            if Win32uBHost.window_snap(hwnd) is .Some(w) {
+                if w.tid == tid && is_thread_tsf_event_aware(state, msg) {
+                    Win32uBHost.msctf_apply_focus_event(hwnd, true)
+                }
+            }
+        }
+    } else if msg == EVENT_TSF_FOCUS_LOST {
+        let foreign = if hwnd != 0u64 {
+            if Win32uBHost.window_snap(hwnd) is .Some(w) { w.tid != tid } else { false }
+        } else {
+            false
+        }
+        if !foreign && is_thread_tsf_event_aware(state, msg) {
+            Win32uBHost.msctf_apply_focus_event(hwnd, false)
+        }
+    }
+    state.tsf_notify_depth = sat_sub_u32(state.tsf_notify_depth, 1u32)
+    WIN_FALSE
+}
+
+/// Cross-DLL helper for `imm32!CtfImmNotify` (not registered on `win32u.dll`).
+pub fn ctf_imm_notify(
+    mut state: Win32uBState, msg: u32, _wparam: u64, lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return WIN_FALSE }
+    let hi = msg >> 16u32
+    if hi == 2u32 || hi == 3u32 || hi == 5u32 || hi == 7u32 || hi == 0x000Fu32 {
+        return WIN_FALSE
+    }
+    if !is_thread_tsf_event_aware(state, msg) { return WIN_FALSE }
+    if lparam == 0u64 || !guest_valid(lparam, TSF_NOTIFY_MIN_LEN, false) { return WIN_FALSE }
+    let .Some(hwnd) = rd_u64(lparam) else { return WIN_FALSE }
+    let .Some(id_thread) = rd_u32(lparam + 8u64) else { return WIN_FALSE }
+    dispatch_tsf_focus_inner(mut state, msg, hwnd, id_thread)
+}
+
+/// Exported focus-transition hook for `user32::input::set_focus`.
+pub fn tsf_on_focus_changed(
+    mut state: Win32uBState, old_hwnd: u64, new_hwnd: u64,
+) needs { Win32uBHost } {
+    if state.destroyed { return }
+    let focus = Win32uBHost.call_user(.GetFocus, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if focus != new_hwnd || !Win32uBHost.imm_is_cicero_enabled() { return }
+    let tid = Win32uBHost.current_tid()
+    let st = state.tsf_states.lookup(tid) ?? 0u32
+    if st == 0u32 || (st & TSF_INVALID_MASK) != 0u32 { return }
+    if new_hwnd != 0u64 {
+        let .Some(w) = Win32uBHost.window_snap(new_hwnd) else { return }
+        if w.tid != tid { return }
+        if (st & tsf_range_from_event(EVENT_TSF_FOCUS_RECEIVED, false) & TSF_LOCAL_MASK) != 0u32 {
+            let _ = dispatch_tsf_focus_inner(mut state, EVENT_TSF_FOCUS_RECEIVED, new_hwnd, tid)
+        }
+    } else if old_hwnd != 0u64 {
+        if Win32uBHost.window_snap(old_hwnd) is .Some(w) {
+            if w.tid != tid { return }
+        }
+        if (st & tsf_range_from_event(EVENT_TSF_FOCUS_LOST, false) & TSF_LOCAL_MASK) != 0u32 {
+            let _ = dispatch_tsf_focus_inner(mut state, EVENT_TSF_FOCUS_LOST, old_hwnd, tid)
+        }
+    }
+}

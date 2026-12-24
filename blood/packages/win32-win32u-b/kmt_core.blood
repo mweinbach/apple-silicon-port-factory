@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{kmt.rs,kmt/removal272.rs},
+// Wine 12.0-rc2 include/{d3dukmdt,ddk/d3dkmthk}.h, and
+// dlls/win32u/{d3dkmt,tests/d3dkmt}.c.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang, 2024 Remi Bernon for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core WDDM KMT `KmtRegistry` state, device lifecycle & statistics syscalls
+/// (`kmt.rs`, 14 exports), and process device-removal support (`removal272.rs`,
+/// 1 export).
+namespace win32_win32u_b
+
+priv const KMT_DEFAULT_LIMIT: u32 = 3u32
+
+@derive(Copy, Default, Eq)
+priv struct KmtDevice {
+    pub luid: u64 = 0u64
+    pub present_limit: u32 = 3u32
+    pub stopped: bool = false
+}
+
+@derive(Copy, Default, Eq)
+priv struct KmtCount {
+    pub count: u32 = 0u32
+    pub bytes: u64 = 0u64
+}
+
+priv fn kmt_count_add(c: KmtCount, length: u64) -> KmtCount {
+    KmtCount {
+        count: sat_add_u32(c.count, 1u32),
+        bytes: sat_add_u64(c.bytes, length),
+    }
+}
+
+priv fn kmt_count_publish(c: KmtCount, mut dst: [u8], off: u64) {
+    put_le_u32(mut dst, off, c.count)
+    put_le_u64(mut dst, off + 8u64, c.bytes)
+}
+
+/// Process-wide WDDM device-removal opt-in state (`DXGPROCESS+0x230`).
+@derive(Copy, Eq, Show)
+pub enum DeviceRemovalSupport {
+    Unset
+    Enabled
+    Disabled
+}
+
+priv struct KmtRegistry {
+    pub next_token: u32
+    pub devices: Map<u32, KmtDevice>
+    pub contexts: Map<u32, KmtContext>
+    pub hw_contexts: Map<u32, KmtHwContext>
+    pub hw_queues: Map<u32, KmtHwQueue>
+    pub commands: Map<u64, KmtCommand>
+    pub ramps: Map<u32, KmtRamp>
+    pub primaries: Map<u32, KmtPrimary>
+    pub primary_locks: Map<u32, u32>
+    pub process_priority: Option<u32>
+    // Arena-backed shared objects (replace Arc<Mutex<T>>)
+    pub backings: Map<u64, KmtBacking>
+    pub shared_res: Map<u64, KmtSharedResource>
+    pub resources: Map<u32, KmtLocalResource>
+    pub allocations: Map<u32, KmtAllocation>
+    pub dx_backings: Map<u64, KmtDxBacking>
+    pub offer_uniqueness: u64
+    // stats: 0=created, 1=destroyed, 2=opened, 3=closed
+    pub stats: [KmtCount; 4]
+    // Sync, pending CPU waits, redirected FlipManager waits
+    pub sync_objs: Map<u64, KmtSyncObject>
+    pub sync_local: Map<u32, KmtSyncLocal>
+    pub sync_waits: Vec<KmtSyncWait>
+    pub next_wait_id: u64
+    pub redirected: Vec<KmtPendingRedirected>
+    // Paging queues & GPU VA space
+    pub paging: Map<u32, KmtPagingQueue>
+    pub va: KmtVaSpace
+    // Shared NT handles, bundles, display managers
+    pub shared_nt: Map<u64, KmtSharedNt>
+    pub bundles: Map<u64, KmtBundle>
+    pub dispmgrs: Map<u64, KmtDispMgr>
+    // Device removal, FSE blocks, process properties
+    pub removal_support: DeviceRemovalSupport
+    pub created_device: bool
+    pub fse_blocks: Set<U64U32Key>
+    pub props: KmtProcessProps
+    // Children / DDisplayEnum & VBlank & OutputDupl
+    pub children: KmtChildrenState
+    pub vblank: KmtVBlankState
+    pub dupl: KmtDuplState
+}
+
+priv fn kmt_registry_new() -> KmtRegistry {
+    KmtRegistry {
+        next_token: 0u32
+        devices: Map.new()
+        contexts: Map.new()
+        hw_contexts: Map.new()
+        hw_queues: Map.new()
+        commands: Map.new()
+        ramps: Map.new()
+        primaries: Map.new()
+        primary_locks: Map.new()
+        process_priority: .None
+        backings: Map.new()
+        shared_res: Map.new()
+        resources: Map.new()
+        allocations: Map.new()
+        dx_backings: Map.new()
+        offer_uniqueness: 0u64
+        stats: [
+            KmtCount { count: 0u32, bytes: 0u64 },
+            KmtCount { count: 0u32, bytes: 0u64 },
+            KmtCount { count: 0u32, bytes: 0u64 },
+            KmtCount { count: 0u32, bytes: 0u64 },
+        ]
+        sync_objs: Map.new()
+        sync_local: Map.new()
+        sync_waits: []
+        next_wait_id: 1u64
+        redirected: []
+        paging: Map.new()
+        va: kmt_va_space_new()
+        shared_nt: Map.new()
+        bundles: Map.new()
+        dispmgrs: Map.new()
+        removal_support: .Unset
+        created_device: false
+        fse_blocks: Set.new()
+        props: kmt_props_new()
+        children: kmt_children_new()
+        vblank: kmt_vblank_new()
+        dupl: kmt_dupl_new()
+    }
+}
+
+priv fn kmt_destroy_host_refs(mut state: Win32uBState) needs { Win32uBHost } {
+    // Release keyed-mutex shares and unregister named NT objects on KmtSharedNt.
+    let skeys = clone_u64_vec(state.kmt.shared_nt.keys_view())
+    for i in 0u64..skeys.len() {
+        let id = skeys[i]
+        if state.kmt.shared_nt.remove(id) is .Some(sh) {
+            if sh.mutex_share_id != 0u64 {
+                Win32uBHost.km_release(sh.mutex_share_id)
+            }
+            if sh.name is .Some(n) {
+                Win32uBHost.nt_unregister_named(n, .DxgkShared, id)
+            }
+        }
+    }
+    let bkeys = clone_u64_vec(state.kmt.bundles.keys_view())
+    for i in 0u64..bkeys.len() {
+        let id = bkeys[i]
+        if state.kmt.bundles.remove(id) is .Some(b) {
+            if b.name is .Some(n) {
+                Win32uBHost.nt_unregister_named(n, .DxgkBundle, id)
+            }
+        }
+    }
+    let dkeys = clone_u64_vec(state.kmt.dispmgrs.keys_view())
+    for i in 0u64..dkeys.len() {
+        let id = dkeys[i]
+        if state.kmt.dispmgrs.remove(id) is .Some(dm) {
+            if dm.name is .Some(n) {
+                Win32uBHost.nt_unregister_named(n, .DxgkDisplayManager, id)
+            }
+        }
+    }
+    let vkeys = clone_u32_vec(state.kmt.vblank.sources.keys_view())
+    for i in 0u64..vkeys.len() {
+        if state.kmt.vblank.sources.remove(vkeys[i]) is .Some(src) {
+            if src.event_id != 0u64 {
+                Win32uBHost.event_release(src.event_id)
+            }
+        }
+    }
+    let sokeys = clone_u64_vec(state.kmt.sync_objs.keys_view())
+    for i in 0u64..sokeys.len() {
+        if state.kmt.sync_objs.remove(sokeys[i]) is .Some(so) {
+            if so.event_id != 0u64 {
+                Win32uBHost.event_release(so.event_id)
+            }
+        }
+    }
+    for i in 0u64..state.kmt.sync_waits.len() {
+        if state.kmt.sync_waits[i].is_async && state.kmt.sync_waits[i].event_id != 0u64 {
+            Win32uBHost.event_release(state.kmt.sync_waits[i].event_id)
+        }
+    }
+    state.kmt.sync_waits = []
+    let ckeys = clone_u64_vec(state.kmt.commands.keys_view())
+    for i in 0u64..ckeys.len() {
+        if state.kmt.commands.remove(ckeys[i]) is .Some(cmd) {
+            if cmd.event_id != 0u64 {
+                Win32uBHost.event_release(cmd.event_id)
+            }
+        }
+    }
+}
+
+priv fn kmt_alloc_token(mut state: Win32uBState) -> Result<u32, i32> {
+    if state.kmt.next_token >= (1u32 << 24u32) {
+        return .Err(ST_NO_MEMORY)
+    }
+    // 32-bit D3DKMT_HANDLE (tags 01 and 10 reserved by adapter/keyed mutex).
+    let tok = 0xC000_0000u32 | (state.kmt.next_token << 6u32)
+    state.kmt.next_token += 1u32
+    .Ok(tok)
+}
+
+priv fn kmt_check_device(state: Win32uBState, handle: u32) -> Result<KmtDevice, i32> needs { Win32uBHost } {
+    let .Some(dev) = state.kmt.devices.lookup(handle) else { return .Err(ST_INVALID_PARAMETER) }
+    if dev.stopped || dev.luid != Win32uBHost.dxgi_adapter_luid() {
+        return .Err(ST_DEVICE_REMOVED)
+    }
+    .Ok(dev)
+}
+
+/// Public helper for `display74` / sibling `win32u` modules.
+pub fn kmt_has_device_for_luid(state: Win32uBState, luid: u64) -> bool {
+    let keys = state.kmt.devices.keys_view()
+    for i in 0u64..keys.len() {
+        if state.kmt.devices.lookup(keys[i]) is .Some(d) {
+            if d.luid == luid { return true }
+        }
+    }
+    false
+}
+
+priv fn kmt_current_process(handle: u64) -> Result<(), i32> needs { Win32uBHost } {
+    if handle == 0u64 || handle == CURRENT_PROCESS { return .Ok(()) }
+    if Win32uBHost.is_self_process_handle(handle) || Win32uBHost.is_child_process_handle(handle) {
+        return .Err(ST_ACCESS_DENIED)
+    }
+    .Err(ST_INVALID_HANDLE)
+}
+
+priv fn kmt_release_outputs(mut state: Win32uBState, owner: u32) {
+    let rkeys = clone_u32_vec(state.kmt.ramps.keys_view())
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        let drop_it = if state.kmt.ramps.get_view(k) is .Some(r) { r.owner == owner } else { false }
+        if drop_it { let _ = state.kmt.ramps.remove(k) }
+    }
+    let pkeys = clone_u32_vec(state.kmt.primaries.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if state.kmt.primaries.lookup(k) is .Some(p) {
+            if p.owner == owner { let _ = state.kmt.primaries.remove(k) }
+        }
+    }
+}
+
+priv fn kmt_remove_paging_for_device(mut state: Win32uBState, device: u32) {
+    let keys = clone_u32_vec(state.kmt.paging.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.kmt.paging.lookup(k) is .Some(q) {
+            if q.device == device { let _ = state.kmt.paging.remove(k) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kmt.rs exports (14)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_ddi_create_device(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 64u64, true) is .Err(e) { return e }
+    let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let luid = match Win32uBHost.adapter_current_luid(h_adapter) {
+        .Ok(v) => v
+        .Err(e) => { return e }
+    }
+    let .Some(flags) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    if (flags & ~7u32) != 0u32 { return ST_INVALID_PARAMETER }
+    if flags != 0u32 { return ST_NOT_SUPPORTED }
+    let handle = match kmt_alloc_token(mut state) { .Ok(v) => v, .Err(e) => { return e } }
+    state.kmt.created_device = true
+    state.kmt.devices.insert(handle, KmtDevice { luid, present_limit: KMT_DEFAULT_LIMIT, stopped: false })
+    let _ = wr_u32(p + 12u64, handle)
+    let offs: [u64; 3] = [16u64, 32u64, 48u64]
+    for i in 0u64..3u64 {
+        let o = offs[i]
+        let _ = wr_u64(p + o, 0u64)
+        let _ = wr_u32(p + o + 8u64, 0u32)
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_destroy_device(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 4u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    if state.kmt.devices.remove(device).is_none() { return ST_INVALID_PARAMETER }
+    kmt_sync_remove_device(mut state, device)
+    kmt_va_remove_device(mut state, device)
+    kmt_remove_paging_for_device(mut state, device)
+    kmt_remove_contexts(mut state, device)
+    kmt_remove_hw_contexts(mut state, device)
+    kmt_remove_allocations(mut state, device)
+    kmt_release_outputs(mut state, device)
+    Win32uBHost.dxgi_update_kmt_owners(device, [])
+}
+
+priv fn fn_nt_gdi_ddi_set_vidpn_source_owner(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(bytes) = kguest_read(p, 32u64) else { return ST_INVALID_PARAMETER }
+    let bv = bytes.view_of()
+    let device = le_u32(bv, 0u64)
+    let modes_va = le_u64(bv, 8u64)
+    let sources_va = le_u64(bv, 16u64)
+    let count = le_u32(bv, 24u64).to_u64()
+    let mons = Win32uBHost.monitors()
+    if count == 0u64 {
+        if modes_va != 0u64 || sources_va != 0u64 { return ST_INVALID_PARAMETER }
+    } else if count > mons.len() || modes_va == 0u64 || sources_va == 0u64 {
+        return ST_INVALID_PARAMETER
+    }
+    let updates = Vec.with_capacity<(u32, u32)>(count)
+    for i in 0u64..count {
+        let s_addr = wrap_add_u64(sources_va, i * 4u64)
+        let m_addr = wrap_add_u64(modes_va, i * 4u64)
+        let .Some(sb) = kguest_read(s_addr, 4u64) else { return ST_INVALID_PARAMETER }
+        let .Some(mb) = kguest_read(m_addr, 4u64) else { return ST_INVALID_PARAMETER }
+        let src = le_u32(sb.view_of(), 0u64).to_u64()
+        if src >= mons.len() { return ST_INVALID_SOURCE }
+        let mid = mons[src].id
+        for j in 0u64..updates.len() {
+            if updates[j].0 == mid { return ST_INVALID_PARAMETER }
+        }
+        updates.push((mid, le_u32(mb.view_of(), 0u64)))
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    let st = kmt_fse_update_owners(state, dev.luid, device, updates.view_of())
+    if st != ST_SUCCESS { return st }
+    let rkeys = clone_u32_vec(state.kmt.ramps.keys_view())
+    for i in 0u64..rkeys.len() {
+        let id = rkeys[i]
+        let keep = if state.kmt.ramps.get_view(id) is .Some(r) {
+            Win32uBHost.dxgi_kmt_exclusive_owner(id, r.owner)
+        } else { false }
+        if !keep { let _ = state.kmt.ramps.remove(id) }
+    }
+    let pkeys = clone_u32_vec(state.kmt.primaries.keys_view())
+    for i in 0u64..pkeys.len() {
+        let id = pkeys[i]
+        let keep = if state.kmt.primaries.lookup(id) is .Some(pr) {
+            Win32uBHost.dxgi_kmt_exclusive_owner(id, pr.owner)
+        } else { false }
+        if !keep { let _ = state.kmt.primaries.remove(id) }
+    }
+    for i in 0u64..updates.len() {
+        if updates[i].1 == 2u32 {
+            dupl_teardown_monitor(mut state, updates[i].0)
+        }
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_set_stereo_enabled(enable: i32) -> i32 needs { Win32uBHost } {
+    Win32uBHost.wnf_set_stereo(enable != 0i32)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_set_queued_limit(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 12u64, false) is .Err(e) { return e }
+    let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(kind) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    if kind == 1u32 {
+        let .Some(limit) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+        dev.present_limit = if limit == 0u32 { KMT_DEFAULT_LIMIT } else { limit }
+        state.kmt.devices.insert(device, dev)
+        return ST_SUCCESS
+    }
+    if kind == 2u32 && guest_valid(p, 12u64, true) {
+        if !wr_u32(p + 8u64, dev.present_limit) { return ST_INVALID_PARAMETER }
+        return ST_SUCCESS
+    }
+    ST_INVALID_PARAMETER
+}
+
+priv fn fn_nt_gdi_ddi_get_device_state(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 12u64, true) is .Err(e) { return e }
+    let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(kind) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(dev) = state.kmt.devices.lookup(handle) else { return ST_INVALID_PARAMETER }
+    let removed = dev.luid != Win32uBHost.dxgi_adapter_luid()
+    if kind == 1u32 {
+        let _ = wr_u32(p + 8u64, if removed || dev.stopped { 4u32 } else { 1u32 })
+        return ST_SUCCESS
+    }
+    if kind >= 2u32 && kind <= 6u32 { return ST_NOT_SUPPORTED }
+    ST_INVALID_PARAMETER
+}
+
+priv fn fn_nt_gdi_ddi_mark_device_as_error(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 8u64, false) is .Err(e) { return e }
+    let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(reason) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if reason != 0x8000_0000u32 && reason != 0x8000_0006u32 { return ST_INVALID_PARAMETER }
+    let .Some(dev) = state.kmt.devices.lookup(handle) else { return ST_INVALID_PARAMETER }
+    dev.stopped = true
+    state.kmt.devices.insert(handle, dev)
+    kmt_sync_remove_device(mut state, handle)
+    kmt_va_remove_device(mut state, handle)
+    kmt_remove_paging_for_device(mut state, handle)
+    kmt_remove_contexts(mut state, handle)
+    kmt_remove_hw_contexts(mut state, handle)
+    kmt_release_outputs(mut state, handle)
+    Win32uBHost.dxgi_update_kmt_owners(handle, [])
+}
+
+priv fn kmt_wait_vblank(
+    state: Win32uBState, p: u64, extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let sz: u64 = if extended { 16u64 } else { 12u64 }
+    if kmt_packet(p, sz, false) is .Err(e) { return e }
+    let .Some(adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(device) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let luid = match Win32uBHost.adapter_current_luid(adapter) { .Ok(v) => v, .Err(e) => { return e } }
+    if device != 0u32 {
+        let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+        if dev.luid != luid { return ST_INVALID_PARAMETER }
+    }
+    if extended {
+        let .Some(cnt) = rd_u32(p + 12u64) else { return ST_INVALID_PARAMETER }
+        if cnt >= 1u32 && cnt <= 8u32 { return ST_NOT_SUPPORTED }
+        if cnt != 0u32 { return ST_INVALID_PARAMETER }
+    }
+    let mons = Win32uBHost.monitors()
+    if source.to_u64() >= mons.len() { return ST_INVALID_SOURCE }
+    let m = mons[source.to_u64()]
+    Win32uBHost.dxgi_wait_vblank(m.id, max_u32(m.refresh_hz, 1u32))
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_wait_vblank(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_wait_vblank(state, p, false)
+}
+
+priv fn fn_nt_gdi_ddi_wait_vblank2(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    kmt_wait_vblank(state, p, true)
+}
+
+priv fn fn_nt_gdi_ddi_query_video_memory_info(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 56u64, true) is .Err(e) { return e }
+    let .Some(proc_h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
+    let .Some(adapter) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(segment) = rd_u32(p + 12u64) else { return ST_INVALID_PARAMETER }
+    let .Some(idx) = rd_u32(p + 48u64) else { return ST_INVALID_PARAMETER }
+    if segment > 1u32 || idx != 0u32 { return ST_INVALID_PARAMETER }
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    let (budget, usage) = if segment == 0u32 { Win32uBHost.dxgi_vram_budget() } else { (0u64, 0u64) }
+    let reservation = if segment == 0u32 { Win32uBHost.dxgi_video_memory_reservation() } else { 0u64 }
+    let _ = wr_u64(p + 16u64, budget)
+    let _ = wr_u64(p + 24u64, min_u64(usage, budget))
+    let _ = wr_u64(p + 32u64, reservation)
+    let _ = wr_u64(p + 40u64, budget / 2u64)
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_change_video_memory_reservation(
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 32u64, false) is .Err(e) { return e }
+    let .Some(proc_h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
+    let .Some(adapter) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
+    let .Some(segment) = rd_u32(p + 12u64) else { return ST_INVALID_PARAMETER }
+    let .Some(reservation) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    let .Some(node) = rd_u32(p + 24u64) else { return ST_INVALID_PARAMETER }
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    if Win32uBHost.adapter_current_luid(adapter) is .Err(e) { return e }
+    if !Win32uBHost.dxgi_change_video_memory_reservation(node, segment, reservation) {
+        return ST_INVALID_PARAMETER
+    }
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_release_process_vidpn_source_owners(
+    mut state: Win32uBState, proc_h: u64,
+) -> i32 needs { Win32uBHost } {
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    let dkeys = clone_u32_vec(state.kmt.devices.keys_view())
+    for i in 0u64..dkeys.len() {
+        let st = Win32uBHost.dxgi_update_kmt_owners(dkeys[i], [])
+        if st != ST_SUCCESS { return st }
+    }
+    state.kmt.ramps = Map.new()
+    state.kmt.primaries = Map.new()
+    state.kmt.primary_locks = Map.new()
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_get_process_device_removal_support(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 24u64, true) is .Err(e) { return e }
+    let .Some(proc_h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    let .Some(luid) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
+    if luid == 0u64 || luid != Win32uBHost.dxgi_adapter_luid() { return ST_INVALID_PARAMETER }
+    let sup = kmt_supports_device_removal(state, luid)
+    let _ = wr_u8(p + 16u64, if sup { 1u8 } else { 0u8 })
+    ST_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddi_query_statistics(
+    state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if kmt_packet(p, 0x328u64, true) is .Err(e) { return e }
+    let .Some(kind) = rd_u32(p) else { return ST_INVALID_PARAMETER }
+    let .Some(luid) = rd_u64(p + 4u64) else { return ST_INVALID_PARAMETER }
+    if luid == 0u64 || luid != Win32uBHost.dxgi_adapter_luid() { return ST_INVALID_PARAMETER }
+    let .Some(proc_h) = rd_u64(p + 16u64) else { return ST_INVALID_PARAMETER }
+    if kmt_current_process(proc_h) is .Err(e) { return e }
+    let result = Vec.zeroed_u8(776u64)
+    if kind == 0u32 {
+        let sources = Win32uBHost.monitors().len().to_u32()
+        put_le_u32(mut result.view_of_mut(), 0u64, 1u32)
+        put_le_u32(mut result.view_of_mut(), 4u64, 1u32)
+        put_le_u32(mut result.view_of_mut(), 8u64, sources)
+        for i in 0u64..4u64 {
+            kmt_count_publish(state.kmt.stats[i], mut result.view_of_mut(), 536u64 + (16u64 * i))
+        }
+    } else if kind == 4u32 {
+        let .Some(seg_id) = rd_u32(p + 800u64) else { return ST_INVALID_PARAMETER }
+        if seg_id != 0u32 { return ST_INVALID_PARAMETER }
+        let (budget, usage) = Win32uBHost.dxgi_vram_budget()
+        put_le_u64(mut result.view_of_mut(), 0u64, usage)
+        put_le_u64(mut result.view_of_mut(), 8u64, budget)
+        put_le_u64(mut result.view_of_mut(), 16u64, 0u64)
+    } else {
+        return ST_NOT_SUPPORTED
+    }
+    let _ = wr_bytes(p + 24u64, result.view_of())
+    ST_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// removal272.rs (1 export + `kmt_declare_removal_support` pub helper)
+// ---------------------------------------------------------------------------
+
+priv fn kmt_commit_removal_support(mut state: Win32uBState, desired: DeviceRemovalSupport) -> i32 {
+    if state.kmt.created_device { return ST_UNSUCCESSFUL }
+    if !(state.kmt.removal_support is .Unset) { return ST_ALREADY_INITIALIZED }
+    state.kmt.removal_support = desired
+    ST_SUCCESS
+}
+
+/// Shared one-shot opt-in backing `dxgi!DXGIDeclareAdapterRemovalSupport`.
+pub fn kmt_declare_removal_support(mut state: Win32uBState) -> i32 {
+    if state.destroyed { return HR_DXGI_INVALID_CALL }
+    let st = kmt_commit_removal_support(mut state, .Enabled)
+    if st == ST_SUCCESS { return 0i32 }
+    if st == ST_ALREADY_INITIALIZED { return HR_DXGI_ALREADY_EXISTS }
+    if st == ST_UNSUCCESSFUL { return HR_DXGI_INVALID_CALL }
+    st
+}
+
+priv fn kmt_supports_device_removal(state: Win32uBState, luid: u64) -> bool {
+    if state.kmt.removal_support is .Enabled { return true }
+    !kmt_has_device_for_luid(state, luid)
+}
+
+priv fn fn_nt_gdi_ddi_set_process_device_removal_support(
+    mut state: Win32uBState, p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.kmt.created_device { return ST_UNSUCCESSFUL }
+    if kmt_packet(p, 1u64, false) is .Err(e) { return e }
+    let .Some(b) = rd_u8(p) else { return ST_INVALID_PARAMETER }
+    let desired: DeviceRemovalSupport = if b != 0u8 { .Enabled } else { .Disabled }
+    kmt_commit_removal_support(mut state, desired)
+}

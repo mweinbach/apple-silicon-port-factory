@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ unit tests (Wave W4 slice
+// 0x51) and Wine 12.0-rc2 dlls/win32u/tests/.
+// Copyright 1993-2026 Alexandre Julliard, Henri Verbeet, Zhiyi Zhang,
+// Remi Bernon for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_win32u_b` (`win32u.dll` slot `0x51`, `225` direct
+/// `.FnPtr` + `41` `.Forward` = `266` exports).
+namespace win32_win32u_b
+
+// ---------------------------------------------------------------------------
+// MockHost scratch-memory state layout (4096 bytes allocated via GuestHeap)
+// ---------------------------------------------------------------------------
+
+priv const SC_NEXT_LUID: u64 = 0x00u64
+priv const SC_NEXT_HANDLE: u64 = 0x08u64
+priv const SC_NEXT_EVENT: u64 = 0x10u64
+priv const SC_TICK_MS: u64 = 0x18u64
+priv const SC_MONO_NS: u64 = 0x20u64
+priv const SC_INT_100NS: u64 = 0x28u64
+priv const SC_EXCL_OWNER: u64 = 0x30u64
+priv const SC_DCONN_GEN: u64 = 0x38u64 // 0 = disconnected
+priv const SC_DWM_ENABLED: u64 = 0x40u64
+priv const SC_CAP_OK: u64 = 0x48u64
+priv const SC_FILL_COUNT: u64 = 0x50u64
+priv const SC_CALIB_COUNT: u64 = 0x58u64
+priv const SC_EVENT_SET_MASK: u64 = 0x60u64
+priv const SC_EVENT_REL_COUNT: u64 = 0x68u64
+priv const SC_KM_KEY: u64 = 0x70u64
+priv const SC_KM_ABANDONED: u64 = 0x78u64
+priv const SC_UPLOAD_COUNT: u64 = 0x80u64
+priv const SC_STEREO: u64 = 0x88u64
+priv const SC_FOCUS_COUNT: u64 = 0x90u64
+priv const SC_VBLANK_WORKER_OK: u64 = 0x98u64
+priv const SC_RO_ADDR: u64 = 0xA0u64 // address treated as read-only by mock
+priv const SC_NAMEREG_KIND: u64 = 0xA8u64
+priv const SC_NAMEREG_ID: u64 = 0xB0u64
+// 32 NT handle slots at 0x100, each 32 bytes: [handle, kind_tag, obj_id, access_and_grant]
+priv const SC_HTBL_BASE: u64 = 0x100u64
+priv const SC_HTBL_SLOTS: u64 = 32u64
+
+priv const MOCK_ADAPTER_HANDLE: u32 = 0xC000_0001u32
+priv const MOCK_ADAPTER_LUID: u64 = 0x0000_0001_0000_1234u64
+priv const MOCK_MONITOR_ID: u32 = 77u32
+priv const MOCK_HMONITOR: u64 = 0x0002_0077u64
+priv const MOCK_HWND: u64 = 0x0003_0001u64
+priv const MOCK_HWND_GEN: u64 = 9u64
+priv const MOCK_PORT_HANDLE: u64 = 0x0004_0001u64
+priv const MOCK_D3D11_SURF_HANDLE: u64 = 0x0005_0001u64
+priv const MOCK_EVENT_HANDLE: u64 = 0x0006_0001u64
+priv const MOCK_DC: u64 = 0x0007_0001u64
+priv const MOCK_BRUSH: u64 = 0x0008_0001u64
+priv const MOCK_TID: u32 = 42u32
+priv const MOCK_PID: u32 = 1000u32
+
+priv fn sc_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rd_u64(sc + off) ?? 0u64
+}
+
+priv fn sc_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u64(sc + off, v)
+}
+
+priv fn sc_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = sc_rd(sc, off) + 1u64
+    sc_wr(sc, off, v)
+    v
+}
+
+priv fn kind_to_u64(k: NtObjKind) -> u64 {
+    match k {
+        .Other => 0u64
+        .Event => 1u64
+        .CompositionInputSink => 2u64
+        .DxgkShared => 3u64
+        .DxgkBundle => 4u64
+        .DxgkDisplayManager => 5u64
+    }
+}
+
+priv fn u64_to_kind(v: u64) -> NtObjKind {
+    match v {
+        1u64 => .Event
+        2u64 => .CompositionInputSink
+        3u64 => .DxgkShared
+        4u64 => .DxgkBundle
+        5u64 => .DxgkDisplayManager
+        _ => .Other
+    }
+}
+
+priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr <= 0xFFFFu64 { return false }
+        if checked_add64(addr, len).is_none() { return false }
+        let ro = sc_rd(sc, SC_RO_ADDR)
+        if write && ro != 0u64 && overlaps(addr, len, ro, 4096u64) { return false }
+        true
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn on_current_stack(_addr: u64, _len: u64) -> bool { false }
+    fn borrow_heap_reservation(_addr: u64, _len: u64) -> Option<(u64, u64)> { .None }
+    fn reservation_writable(_b: u64, _g: u64, _o: u64, _l: u64) -> bool { true }
+
+    fn current_pid() -> u32 { MOCK_PID }
+    fn current_tid() -> u32 { MOCK_TID }
+    fn thread_exists(tid: u32) -> bool { tid == MOCK_TID }
+    fn has_message_queue(tid: u32) -> bool { tid == MOCK_TID }
+    fn is_self_process_handle(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn open_process(_a: u32, _i: i32, _p: u32) -> u64 { 0u64 }
+    fn close_handle(_h: u64) -> i32 { WIN_TRUE }
+    fn tick_ms() -> u32 { sc_rd(sc, SC_TICK_MS).to_u32() }
+    fn monotonic_ns() -> u64 { sc_rd(sc, SC_MONO_NS) }
+    fn interrupt_time_100ns() -> u64 { sc_rd(sc, SC_INT_100NS) }
+    fn yield_now() {}
+
+    fn allocate_luid() -> Option<u64> { .Some(0x1000u64 + sc_inc(sc, SC_NEXT_LUID)) }
+    fn nt_insert_object(kind: NtObjKind, obj_id: u64, access: u32, is_grant: bool, _flags: u32) -> u64 {
+        let h = 0x0010_0000u64 + (sc_inc(sc, SC_NEXT_HANDLE) * 4u64)
+        for i in 0u64..SC_HTBL_SLOTS {
+            let off = SC_HTBL_BASE + (i * 32u64)
+            if sc_rd(sc, off) == 0u64 {
+                sc_wr(sc, off, h)
+                sc_wr(sc, off + 8u64, kind_to_u64(kind))
+                sc_wr(sc, off + 16u64, obj_id)
+                let packed = access.to_u64() | (if is_grant { 1u64 << 32u64 } else { 0u64 })
+                sc_wr(sc, off + 24u64, packed)
+                return h
+            }
+        }
+        0u64
+    }
+    fn nt_lookup_object(h: u64) -> Option<NtObjRef> {
+        if h == 0u64 { return .None }
+        for i in 0u64..SC_HTBL_SLOTS {
+            let off = SC_HTBL_BASE + (i * 32u64)
+            if sc_rd(sc, off) == h {
+                let packed = sc_rd(sc, off + 24u64)
+                return .Some(NtObjRef {
+                    kind: u64_to_kind(sc_rd(sc, off + 8u64)),
+                    obj_id: sc_rd(sc, off + 16u64),
+                    access: (packed & 0xFFFF_FFFFu64).to_u32(),
+                    is_grant: (packed >> 32u64) != 0u64,
+                })
+            }
+        }
+        .None
+    }
+    fn nt_close_handle(h: u64) -> i32 {
+        for i in 0u64..SC_HTBL_SLOTS {
+            let off = SC_HTBL_BASE + (i * 32u64)
+            if sc_rd(sc, off) == h {
+                sc_wr(sc, off, 0u64)
+                return ST_SUCCESS
+            }
+        }
+        ST_INVALID_HANDLE
+    }
+    fn nt_find_named(name: str, _ci: bool) -> Option<NtNamedRef> {
+        if name == "SharedObj" && sc_rd(sc, SC_NAMEREG_ID) != 0u64 {
+            return .Some(NtNamedRef {
+                kind: u64_to_kind(sc_rd(sc, SC_NAMEREG_KIND)),
+                obj_id: sc_rd(sc, SC_NAMEREG_ID),
+                has_open_handles: true,
+            })
+        }
+        .None
+    }
+    fn nt_register_named(name: str, kind: NtObjKind, obj_id: u64) -> bool {
+        if name == "SharedObj" {
+            sc_wr(sc, SC_NAMEREG_KIND, kind_to_u64(kind))
+            sc_wr(sc, SC_NAMEREG_ID, obj_id)
+            return true
+        }
+        false
+    }
+    fn nt_unregister_named(name: str, _kind: NtObjKind, obj_id: u64) {
+        if name == "SharedObj" && sc_rd(sc, SC_NAMEREG_ID) == obj_id {
+            sc_wr(sc, SC_NAMEREG_ID, 0u64)
+        }
+    }
+    fn nt_validate_base_root(_root: u64) -> i32 { ST_INVALID_HANDLE }
+    fn event_create(_mr: bool, initial: bool) -> Option<u64> {
+        let id = sc_inc(sc, SC_NEXT_EVENT)
+        if initial && id < 64u64 {
+            sc_wr(sc, SC_EVENT_SET_MASK, sc_rd(sc, SC_EVENT_SET_MASK) | (1u64 << id))
+        }
+        .Some(id)
+    }
+    fn event_set(event_id: u64) {
+        if event_id < 64u64 {
+            sc_wr(sc, SC_EVENT_SET_MASK, sc_rd(sc, SC_EVENT_SET_MASK) | (1u64 << event_id))
+        }
+    }
+    fn event_reset(event_id: u64) {
+        if event_id < 64u64 {
+            sc_wr(sc, SC_EVENT_SET_MASK, sc_rd(sc, SC_EVENT_SET_MASK) & ~(1u64 << event_id))
+        }
+    }
+    fn event_release(_event_id: u64) { let _ = sc_inc(sc, SC_EVENT_REL_COUNT) }
+    fn event_insert_handle(event_id: u64, _access: u32) -> u64 { 0x0009_0000u64 + event_id }
+    fn event_from_handle(h: u64) -> Option<u64> {
+        if h == MOCK_EVENT_HANDLE { .Some(1u64) } else { .None }
+    }
+    fn capability_check(_name: str) -> bool { false }
+    fn lpc_validate_full_port(h: u64) -> i32 {
+        if h == MOCK_PORT_HANDLE { ST_SUCCESS } else { ST_INVALID_HANDLE }
+    }
+    fn dconn_is_connected() -> bool { sc_rd(sc, SC_DCONN_GEN) != 0u64 }
+    fn dconn_session_gen() -> Option<u64> {
+        let g = sc_rd(sc, SC_DCONN_GEN)
+        if g == 0u64 { .None } else { .Some(g) }
+    }
+    fn share_resolve_material(_h: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn share_release_material(_obj_id: u64) {}
+    fn share_open_material_reader(_obj_id: u64) -> u64 { 0u64 }
+
+    fn km_retain(_token: u32) -> Result<u64, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn km_release(_share_id: u64) {}
+    fn km_abandon(_share_id: u64) { sc_wr(sc, SC_KM_ABANDONED, 1u64) }
+    fn km_open(_share_id: u64, _out_va: u64, _len: u64) -> Result<u32, i32> { .Err(ST_INVALID_PARAMETER) }
+    fn km_open_local(share_id: u64) -> Result<u64, i32> { .Ok(share_id + 100u64) }
+    fn km_close_local(_local_id: u64) {}
+    fn km_acquire(_local_id: u64, key: u64, _timeout_ms: u32) -> i32 {
+        if sc_rd(sc, SC_KM_KEY) == key { ST_SUCCESS } else { 0x0000_0102i32 }
+    }
+    fn km_release_key(_local_id: u64, key: u64) -> i32 {
+        sc_wr(sc, SC_KM_KEY, key)
+        ST_SUCCESS
+    }
+    fn flip_mark_pending(_token_handle: u64, _luid: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn flip_is_retired(_flip_id: u64) -> bool { true }
+    fn flip_complete(_flip_id: u64) {}
+
+    fn dxgi_adapter_luid() -> u64 { MOCK_ADAPTER_LUID }
+    fn adapter_has_open_luid(luid: u64) -> bool { luid == MOCK_ADAPTER_LUID }
+    fn adapter_current_luid(h_adapter: u32) -> Result<u64, i32> {
+        if h_adapter == MOCK_ADAPTER_HANDLE { .Ok(MOCK_ADAPTER_LUID) } else { .Err(ST_INVALID_PARAMETER) }
+    }
+    fn dxgi_update_kmt_owners(device: u32, updates: [(u32, u32)]) -> i32 {
+        if updates.is_empty() {
+            if sc_rd(sc, SC_EXCL_OWNER).to_u32() == device { sc_wr(sc, SC_EXCL_OWNER, 0u64) }
+            return ST_SUCCESS
+        }
+        for i in 0u64..updates.len() {
+            if updates[i].1 == 2u32 || updates[i].1 == 4u32 {
+                sc_wr(sc, SC_EXCL_OWNER, device.to_u64())
+            }
+        }
+        ST_SUCCESS
+    }
+    fn dxgi_kmt_exclusive_owner(monitor_id: u32, device: u32) -> bool {
+        monitor_id == MOCK_MONITOR_ID && sc_rd(sc, SC_EXCL_OWNER).to_u32() == device
+    }
+    fn dxgi_vidpn_owner_type(monitor_id: u32) -> u32 {
+        if monitor_id == MOCK_MONITOR_ID && sc_rd(sc, SC_EXCL_OWNER) != 0u64 { 2u32 } else { 0u32 }
+    }
+    fn dxgi_vram_budget() -> (u64, u64) { (4u64 * 1024u64 * 1024u64 * 1024u64, 512u64 * 1024u64 * 1024u64) }
+    fn dxgi_video_memory_reservation() -> u64 { 0u64 }
+    fn dxgi_change_video_memory_reservation(_n: u32, _s: u32, _r: u64) -> bool { true }
+    fn dxgi_wait_vblank(_monitor_id: u32, _refresh_hz: u32) {}
+    fn dxgi_supports_sample_count(samples: u32) -> Option<bool> {
+        .Some(samples == 2u32 || samples == 4u32)
+    }
+    fn wnf_set_stereo(enabled: bool) { sc_wr(sc, SC_STEREO, if enabled { 1u64 } else { 0u64 }) }
+    fn monitors() -> Vec<MonitorInfo> {
+        [MonitorInfo {
+            id: MOCK_MONITOR_ID,
+            primary: true,
+            rect: Rect.new(0i32, 0i32, 64i32, 64i32),
+            scale_factor_bits: 0x3FF0_0000_0000_0000u64,
+            refresh_hz: 60u32,
+            refresh_num: 60u32,
+            refresh_den: 1u32,
+            native_modes_hash: 1u64,
+        }]
+    }
+    fn guest_monitors(_include_inactive: bool) -> Vec<MonitorInfo> {
+        [MonitorInfo {
+            id: MOCK_MONITOR_ID,
+            primary: true,
+            rect: Rect.new(0i32, 0i32, 64i32, 64i32),
+            scale_factor_bits: 0x3FF0_0000_0000_0000u64,
+            refresh_hz: 60u32,
+            refresh_num: 60u32,
+            refresh_den: 1u32,
+            native_modes_hash: 1u64,
+        }]
+    }
+    fn single_surface_mode() -> bool { false }
+    fn monitor_effective_modes(_mid: u32, _ss: bool) -> Vec<DisplayMode> {
+        [DisplayMode { width: 64u32, height: 64u32, refresh_hz_rounded: 60u32, refresh_num: 60u32, refresh_den: 1u32 }]
+    }
+    fn primary_display_adapter() -> AdapterInfo {
+        AdapterInfo {
+            vendor_id: 0x106Bu32,
+            device_id: 0x0001u32,
+            subsys_id: 0x106B_0001u32,
+            interface_path: "\\\\?\\PCI#VEN_106B#0",
+        }
+    }
+    fn d3d11_duplication_target(h: u64) -> Option<DuplSurfaceInfo> {
+        if h != MOCK_D3D11_SURF_HANDLE { return .None }
+        .Some(DuplSurfaceInfo {
+            core_id: 501u64,
+            share_id: 601u64,
+            device_removed: false,
+            is_texture2d: true,
+            width: 64u32,
+            height: 64u32,
+            mip_levels: 1u32,
+            array_size: 1u32,
+            sample_count: 1u32,
+            usage: 0u32,
+            misc_flags: 0x900u32,
+            format: 87u32,
+        })
+    }
+    fn d3d11_is_shared_resource_handle(_h: u64) -> bool { false }
+    fn d3d11_release_surface(_core_id: u64) {}
+    fn d3d11_upload_duplication_bgra(_core_id: u64, _bgra: [u8]) -> i32 {
+        let _ = sc_inc(sc, SC_UPLOAD_COUNT)
+        ST_SUCCESS
+    }
+    fn dwm_is_composition_enabled() -> bool { sc_rd(sc, SC_DWM_ENABLED) != 0u64 }
+    fn cap_check_desktop_capture_rights() -> i32 {
+        if sc_rd(sc, SC_CAP_OK) != 0u64 { ST_SUCCESS } else { ST_ACCESS_DENIED }
+    }
+    fn cap_composite_guest_desktop_bgra(
+        _l: i32, _t: i32, w: u32, h: u32, _sw: bool,
+    ) -> Option<Vec<u8>> {
+        let len = w.to_u64() * h.to_u64() * 4u64
+        let buf = Vec.zeroed_u8(len)
+        .Some(move buf)
+    }
+    fn duplication_cursor() -> Option<CursorImage> { .None }
+    fn vblank_ensure_worker() -> bool { sc_rd(sc, SC_VBLANK_WORKER_OK) != 0u64 }
+    fn kmt_wait_device_idle(_device: u32) -> i32 { ST_NOT_SUPPORTED }
+    fn kmt_wait_sync_cpu(_wait_id: u64) -> i32 { ST_NOT_SUPPORTED }
+    fn kmt_notify_sync_cpu(_wait_id: u64, _status: i32) {}
+    fn dxva2_destroy_physical_monitor(_hmon: u64) -> i32 { WIN_FALSE }
+    fn dxva2_save_current_monitor_settings(_hmon: u64) -> i32 { WIN_FALSE }
+
+    fn call_gdi(op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+        match op {
+            .CreateSolidBrush => MOCK_BRUSH
+            .DeleteObject => 1u64
+            .CreateFontIndirectW => 0x000A_0001u64
+            .SetSystemObject => 1u64
+            .GetObjectType => 3u64
+            .GetDeviceCaps => 96u64
+            _ => 0u64
+        }
+    }
+    fn gdi_angle_arc(_h: u64, _x: i32, _y: i32, _r: u32, _s: u32, _sw: u32) -> i32 { WIN_TRUE }
+    fn gdi_arc(
+        _k: u32, _h: u64, _l: i32, _t: i32, _r: i32, _b: i32,
+        _sx: i32, _sy: i32, _ex: i32, _ey: i32,
+    ) -> i32 { WIN_TRUE }
+    fn gdi_mask_blt(
+        _h: u64, _x: i32, _y: i32, _w: i32, _h2: i32,
+        _s: u64, _sx: i32, _sy: i32, _m: u64, _mx: i32, _my: i32, _r: u32,
+    ) -> i32 { WIN_TRUE }
+    fn gdi_plg_blt(
+        _h: u64, _p: u64, _s: u64, _sx: i32, _sy: i32, _w: i32, _h2: i32,
+        _m: u64, _mx: i32, _my: i32,
+    ) -> i32 { WIN_TRUE }
+    fn gdi_ext_create_pen(
+        _st: u32, _w: u32, _bs: u32, _c: u32, _ch: u64, _h: u64, _cnt: u32, _d: u64, _ds: u32,
+    ) -> u64 { 0x000B_0001u64 }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
+    fn gdi_replace_region(_hrgn: u64, _rgn: RegionData) -> i32 { 0i32 }
+    fn gdi_set_private_gamma_ramp(_hdc: u64, _has_ramp: bool, _ramp: [u16]) -> i32 { WIN_TRUE }
+    fn gdi_gamma_ramps(_hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> { .None }
+    fn gdi_set_display_calibration_gamma(_tid: u32, _has_ramp: bool, _ramp: [u16]) -> u32 {
+        let _ = sc_inc(sc, SC_CALIB_COUNT)
+        ERR_SUCCESS
+    }
+    fn gdi_get_transform(_hdc: u64, _mode: u32) -> Option<XForm> {
+        .Some(XForm {
+            m11_bits: 0x3F80_0000u32, m12_bits: 0u32,
+            m21_bits: 0u32, m22_bits: 0x3F80_0000u32,
+            dx_bits: 0u32, dy_bits: 0u32,
+        })
+    }
+    fn gdi_display_dc_source(hdc: u64) -> Option<u32> {
+        if hdc == MOCK_DC { .Some(0u32) } else { .None }
+    }
+    fn gdi_create_dx_bitmap(_hdc: u64, _w: u32, _h: u32, _backing_id: u64) -> u64 { 0u64 }
+
+    fn call_user(op: UserOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
+        match op {
+            .GetDC => MOCK_DC
+            .ReleaseDC => 1u64
+            .FillRect => {
+                let _ = sc_inc(sc, SC_FILL_COUNT)
+                1u64
+            }
+            .MonitorFromWindow => MOCK_HMONITOR
+            .RedrawWindow => 1u64
+            .SetPropW => 1u64
+            .GetFocus => MOCK_HWND
+            _ => 0u64
+        }
+    }
+    fn user_set_window_pos(
+        _h: u64, _a: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _f: u32,
+    ) -> i32 { WIN_TRUE }
+    fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        if hwnd != MOCK_HWND { return .None }
+        .Some(WindowSnap {
+            hwnd: MOCK_HWND, generation: MOCK_HWND_GEN, tid: MOCK_TID,
+            owner: 0u64, parent: 0u64, style: 0x1000_0000u32,
+            message_only: false, destroying: false, minimized: false, native: false,
+            topmost: false, visible: true,
+            rect: Rect.new(0i32, 0i32, 100i32, 100i32),
+            client: Rect.new(0i32, 0i32, 100i32, 100i32),
+            class_name: "TestWnd",
+        })
+    }
+    fn window_exists(hwnd: u64) -> bool { hwnd == MOCK_HWND }
+    fn window_rect_screen(hwnd: u64) -> Option<Rect> {
+        if hwnd == MOCK_HWND { .Some(Rect.new(0i32, 0i32, 100i32, 100i32)) } else { .None }
+    }
+    fn window_from_point(_x: i32, _y: i32) -> u64 { MOCK_HWND }
+    fn window_set_visible(_h: u64, _v: bool) {}
+    fn window_set_owner(_h: u64, _o: u64) {}
+    fn window_invalidate_frame(_h: u64) {}
+    fn window_dpi() -> u32 { 96u32 }
+    fn input_desktop_id() -> Option<u64> { .Some(1u64) }
+    fn on_interactive_station() -> bool { true }
+    fn monitor_bounds(_hmon: u64) -> Option<Rect> { .Some(Rect.new(0i32, 0i32, 64i32, 64i32)) }
+    fn monitor_set_work_area(_hmon: u64, _rect: Rect) -> Option<bool> { .Some(true) }
+    fn monitor_dpi_for_window(_h: u64) -> u32 { 96u32 }
+    fn monitor_dpi_for_source(_s: u64) -> Option<u32> { .Some(96u32) }
+    fn monitor_dpi_for_monitor(_m: u64) -> Option<u32> { .Some(96u32) }
+    fn monitor_primary_dpi() -> u32 { 96u32 }
+    fn monitor_hmonitor_for_id(id: u32) -> u64 { if id == MOCK_MONITOR_ID { MOCK_HMONITOR } else { 0u64 } }
+    fn monitor_interface_name(_tid: u64) -> str { "\\\\?\\DISPLAY#APP0001#0" }
+    fn monitor_virtual_resolution_disabled(_tid: u64) -> bool { false }
+    fn input_get_last_input_time() -> Option<u32> { .Some(100u32) }
+    fn input_inject_gesture(_h: u64, _t: u32, _i: [u8], _e: [u8]) -> Result<(), u32> { .Ok(()) }
+    fn input_resolve_raw_device(_h: u64) -> Option<RawInputDevice> { .None }
+    fn input_raw_device_info_w(_h: u64, _c: u32, _b: u64, _s: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn input_is_mouse_enabled_override() -> bool { false }
+    fn imm_is_enabled() -> bool { true }
+    fn imm_is_cicero_enabled() -> bool { true }
+    fn imm_replace_context_client(_h: u64, _v: u64) -> Result<(), u32> { .Ok(()) }
+    fn imm_context_owner(_h: u64) -> Option<u32> { .Some(MOCK_TID) }
+    fn imm_associate_context(_hw: u64, _h: u64, _f: u32) -> Option<(u64, u64)> { .Some((0u64, 0u64)) }
+    fn imm_init_window_context() {}
+    fn imm_context_handles(_tid: u32) -> Vec<u64> { [] }
+    fn msctf_apply_focus_event(_hwnd: u64, _received: bool) { let _ = sc_inc(sc, SC_FOCUS_COUNT) }
+}
+
+priv fn call_host(
+    mut state: Win32uBState, name: str, a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return 0u64 }
+    let .Some(tok) = export_token(id) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_host_i32(
+    mut state: Win32uBState, name: str, a0: u64, a1: u64, a2: u64, a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    to_i32(call_host(mut state, name, a0, a1, a2, a3))
+}
+
+priv fn make_device(mut state: Win32uBState) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let pkt = scratch_alloc(mut state, 64u64, true)
+    assert pkt != 0u64
+    assert wr_u32(pkt, MOCK_ADAPTER_HANDLE)
+    assert call_host_i32(mut state, "NtGdiDdDDICreateDevice", pkt, 0u64, 0u64, 0u64) == ST_SUCCESS
+    let dev = rd_u32(pkt + 12u64) ?? 0u32
+    scratch_free(mut state, pkt)
+    assert dev != 0u32
+    dev
+}
+
+priv fn make_oa_named(mut state: Win32uBState, name: str, attrs: u32) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16le(name)
+    let buf = scratch_bytes(mut state, units.view_of())
+    let us = scratch_alloc(mut state, 16u64, true)
+    let _ = (try port_guest_mem.wr_u16(us, units.len().to_u16())).is_ok()
+    let _ = (try port_guest_mem.wr_u16(us + 2u64, units.len().to_u16())).is_ok()
+    let _ = wr_u64(us + 8u64, buf)
+    let oa = scratch_alloc(mut state, 48u64, true)
+    let _ = wr_u32(oa, 48u32)
+    let _ = wr_u64(oa + 16u64, us)
+    let _ = wr_u32(oa + 24u64, attrs)
+    (oa, us, buf)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, tables, registry registration & fail-closed lifecycle
+// ---------------------------------------------------------------------------
+
+test "contract_tables_and_registry" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_5100_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 225u64
+        assert FORWARD_EXPORT_COUNT == 41u64
+        assert TOTAL_EXPORT_COUNT == 266u64
+        assert FIXED_ORDINAL_COUNT == 0u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + (225u64 * 16u64)
+        assert DISPATCH_END <= BAND_END
+
+        // Strict ASCII sorted uniqueness of direct exports and forward names.
+        for i in 1u64..EXPORT_COUNT {
+            assert WIN32U_B_EXPORT_NAMES[i - 1u64] < WIN32U_B_EXPORT_NAMES[i]
+        }
+        for i in 1u64..FORWARD_EXPORT_COUNT {
+            assert WIN32U_B_FORWARD_NAMES[i - 1u64] < WIN32U_B_FORWARD_NAMES[i]
+            assert export_id_by_name(WIN32U_B_FORWARD_NAMES[i]).is_none()
+        }
+        assert export_id_by_name(WIN32U_B_FORWARD_NAMES[0u64]).is_none()
+        // CtfImmNotify is a helper only, never a win32u.dll export.
+        assert export_id_by_name("CtfImmNotify").is_none()
+
+        assert export_name_by_id(225u32).is_none()
+        assert export_token(225u32).is_none()
+        assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+        assert !is_dispatch_va(DISPATCH_END)
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        register_exports(mut reg)
+        assert reg.dll_count() == 1u64
+        assert reg.builtin_count() == 266u64
+
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(nm) = export_name_by_id(id) else { assert false; return }
+            let .Some(tok) = export_token(id) else { assert false; return }
+            assert is_dispatch_va(tok)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+            assert export_id_by_name(nm) == .Some(id)
+            assert reg.contains_direct(WIN32U_DLL, .Name(nm.clone()))
+            let resolved = try reg.resolve_name(WIN32U_DLL, nm)
+            assert resolved is .Ok(.FnPtr(_))
+        }
+
+        // Attach synthetic user32 targets and verify all 41 forwards resolve cleanly.
+        for i in 0u64..FORWARD_EXPORT_COUNT {
+            let tgt = WIN32U_B_FORWARD_TARGETS[i]
+            reg.register_export(USER32_DLL, .Name(tgt.clone()), .FnPtr(0x1000_0000u64 + (i * 16u64)))
+        }
+        for i in 0u64..FORWARD_EXPORT_COUNT {
+            let nm = WIN32U_B_FORWARD_NAMES[i]
+            assert reg.contains_direct(WIN32U_DLL, .Name(nm.clone()))
+            let resolved = try reg.resolve_name(WIN32U_DLL, nm)
+            assert resolved is .Ok(.FnPtr(_))
+        }
+
+        let state = new()
+        assert !state.is_destroyed()
+        assert data_exports(state).is_empty()
+        // All 225 slots survive zeroed-arg dispatch under Unavailable without trapping.
+        let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+        for i in 0u64..EXPORT_COUNT {
+            let r = dispatch_va(mut state, DISPATCH_BASE + (i * DISPATCH_STRIDE), z)
+            assert r.is_some()
+        }
+        assert dispatch_va(mut state, DISPATCH_END, z).is_none()
+        // Idempotent destroy and post-destroy .None.
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        assert dispatch_va(mut state, DISPATCH_BASE, z).is_none()
+        assert dispatch_by_id(mut state, 0u32, z).is_none()
+        assert dispatch_by_name(mut state, "NtUserYieldTask", z).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Non-KMT modules: drawing, ntuser_b, gesture86, tsf295, sink68, visual86
+// ---------------------------------------------------------------------------
+
+test "non_kmt_sink_tsf_and_ntuser" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        assert sc != 0u64
+        provide { MockHost(sc) } {
+            assert call_host_i32(mut state, "NtGdiAngleArc", MOCK_DC, 1u64, 2u64, 3u64) == WIN_TRUE
+            assert call_host_i32(mut state, "NtUserRedrawFrame", MOCK_HWND, 0u64, 0u64, 0u64) == WIN_TRUE
+            assert call_host_i32(mut state, "NtUserRedrawFrameAndHook", MOCK_HWND, 0u64, 0u64, 0u64) == WIN_TRUE
+            assert call_host_i32(mut state, "NtUserRemoteConnectState", 0u64, 0u64, 0u64, 0u64) == 0i32
+            assert call_host_i32(mut state, "NtUserSetThreadQueueMergeSetting", 0u64, 1u64, 0u64, 0u64) == WIN_TRUE
+            assert call_host_i32(mut state, "NtUserSetThreadQueueMergeSetting", 0u64, 0xFFu64, 0u64, 0u64) == WIN_FALSE
+
+            // TSF295 mask & focus notification.
+            make_thread_tsf_event_aware(mut state, TSF_THREAD_MGR_ACTIVE_MASK)
+            assert tsf_event_state_for(state, MOCK_TID) == TSF_THREAD_MGR_ACTIVE_MASK
+            tsf_on_focus_changed(mut state, 0u64, MOCK_HWND)
+            assert sc_rd(sc, SC_FOCUS_COUNT) == 1u64
+            remove_thread_tsf_event_awareness_for(mut state, MOCK_TID, 0x0200u32)
+            assert tsf_event_state_for(state, MOCK_TID) == 0x1000u32
+            retire_tsf_thread(mut state, MOCK_TID)
+            assert tsf_event_state_for(state, MOCK_TID) == 0u32
+
+            // Sink68 V3 create, query, duplicate, grant restriction, close.
+            let params = scratch_alloc(mut state, SINK_V3_SIZE, true)
+            let out_h = scratch_alloc(mut state, 8u64, true)
+            let _ = wr_u32(params, SINK_V3_SIZE.to_u32())
+            let _ = wr_u32(params + 4u64, 55u32)
+            assert call_host_i32(mut state, "NtCreateImplicitCompositionInputSink", params, out_h, 0u64, 0u64) == ST_SUCCESS
+            let sh = rd_u64(out_h) ?? 0u64
+            assert sh != 0u64
+            let out_u32 = scratch_alloc(mut state, 4u64, true)
+            assert call_host_i32(mut state, "NtQueryCompositionInputIsImplicit", sh, out_u32, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(out_u32) ?? 0u32) != 0u32
+            assert call_host_i32(mut state, "NtQueryCompositionInputSinkViewId", sh, out_u32, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(out_u32) ?? 0u32) == 55u32
+            let out_luid = scratch_alloc(mut state, 8u64, true)
+            assert call_host_i32(mut state, "NtQueryCompositionInputSinkLuid", sh, out_luid, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(out_luid) ?? 0u64) > 0x1000u64
+            // Grant duplication forbids privilege elevation.
+            assert duplicate_sink_grant(1u64, 0x0001u32, 0x0002u32).is_none()
+            assert duplicate_sink_grant(1u64, 0x0003u32, 0x0001u32).is_some()
+            assert call_host_i32(mut state, "NtCloseCompositionInputSink", sh, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // Gesture86 inertia start/end.
+            sc_wr(sc, SC_TICK_MS, 100u64)
+            let iinfo = scratch_alloc(mut state, 12u64, true)
+            let _ = wr_u32(iinfo, 0x4120_0000u32) // vx = 10.0f32
+            let _ = wr_u32(iinfo + 8u64, 1u32) // source bit 1 (in 0x116)
+            let istk = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u64(istk, iinfo)
+            let .Some(ir0) = dispatch_by_name_with_host(
+                mut state, "NtUserReportInertia",
+                Win64Args.from_regs(99u64, 1u64, MOCK_HWND, 0u64, istk),
+            ) else { assert false; return }
+            assert to_i32(ir0) == WIN_TRUE
+            let .Some(ir1) = dispatch_by_name_with_host(
+                mut state, "NtUserReportInertia",
+                Win64Args.from_regs(100u64, 1u64, MOCK_HWND, 0u64, istk),
+            ) else { assert false; return }
+            assert to_i32(ir1) == WIN_FALSE
+            assert call_host_i32(mut state, "NtUserReportInertia", 99u64, 2u64, MOCK_HWND, 0u64) == WIN_TRUE
+
+            // Display/metafile identity rect conversion.
+            let mrc = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(mrc, 1u32)
+            let _ = wr_u32(mrc + 4u64, 2u32)
+            let _ = wr_u32(mrc + 8u64, 10u32)
+            let _ = wr_u32(mrc + 12u64, 20u32)
+            assert call_host_i32(mut state, "NtGdiConvertMetafileRect", MOCK_DC, mrc, 0u64, 0u64) == 2i32
+            assert (rd_u32(mrc + 8u64) ?? 0u32) == 9u32
+
+            // Font73 plateau helper.
+            assert default_gui_font_for_current_thread(mut state).is_none()
+        }
+        state.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. KMT device, removal support, allocations, paging, GPU VA, sync, context
+// ---------------------------------------------------------------------------
+
+test "kmt_device_alloc_paging_sync_and_context" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            // One-shot removal support before first device creation.
+            let rb = scratch_alloc(mut state, 1u64, false)
+            let _ = wr_u8(rb, 1u8)
+            assert call_host_i32(mut state, "NtGdiDdDDISetProcessDeviceRemovalSupport", rb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert call_host_i32(mut state, "NtGdiDdDDISetProcessDeviceRemovalSupport", rb, 0u64, 0u64, 0u64) == ST_ALREADY_INITIALIZED
+            assert kmt_declare_removal_support(mut state) == HR_DXGI_ALREADY_EXISTS
+
+            let dev = make_device(mut state)
+
+            // Queued limit set/get.
+            let ql = scratch_alloc(mut state, 12u64, true)
+            let _ = wr_u32(ql, dev)
+            let _ = wr_u32(ql + 4u64, 1u32)
+            let _ = wr_u32(ql + 8u64, 5u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetQueuedLimit", ql, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let _ = wr_u32(ql + 4u64, 2u32)
+            let _ = wr_u32(ql + 8u64, 0u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetQueuedLimit", ql, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(ql + 8u64) ?? 0u32) == 5u32
+
+            // Device state active (1).
+            let ds = scratch_alloc(mut state, 12u64, true)
+            let _ = wr_u32(ds, dev)
+            let _ = wr_u32(ds + 4u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIGetDeviceState", ds, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(ds + 8u64) ?? 0u32) == 1u32
+
+            // CreateAllocation2 (EXISTING_SYS_MEM | STANDARD | CREATE_RESOURCE | SHARED | NT_SHARING).
+            let page = scratch_alloc(mut state, 8192u64, true)
+            let std_a = scratch_alloc(mut state, 24u64, true)
+            let _ = wr_u32(std_a, 1u32)
+            let _ = wr_u64(std_a + 8u64, 8192u64)
+            let info = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u64(info + 8u64, page)
+            let ca = scratch_alloc(mut state, 72u64, true)
+            let _ = wr_u32(ca, dev)
+            let _ = wr_u64(ca + 32u64, std_a)
+            let _ = wr_u32(ca + 44u64, 1u32)
+            let _ = wr_u64(ca + 48u64, info)
+            let _ = wr_u32(ca + 56u64, ALLOC_STANDARD | ALLOC_EXISTING_SYS_MEM | ALLOC_CREATE_RESOURCE | ALLOC_CREATE_SHARED | ALLOC_NT_SHARING)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateAllocation2", ca, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let res_tok = rd_u32(ca + 4u64) ?? 0u32
+            let alloc_tok = rd_u32(info) ?? 0u32
+            assert res_tok != 0u32 && alloc_tok != 0u32
+
+            // Present private driver data returns size 0.
+            let ppdd = scratch_alloc(mut state, 16u64, true)
+            let pbuf = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(ppdd, res_tok)
+            let _ = wr_u32(ppdd + 4u64, 16u32)
+            let _ = wr_u64(ppdd + 8u64, pbuf)
+            assert call_host_i32(mut state, "NtGdiDdDDIGetResourcePresentPrivateDriverData", ppdd, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(ppdd + 4u64) ?? 9u32) == 0u32
+
+            // Paging queue + MakeResident + Offer + QueryProcessOfferInfo + Reclaim2.
+            let pq = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(pq, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreatePagingQueue", pq, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let pq_tok = rd_u32(pq + 8u64) ?? 0u32
+            let pq_va = rd_u64(pq + 16u64) ?? 0u64
+            assert pq_tok != 0u32 && pq_va != 0u64
+
+            let alist = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(alist, alloc_tok)
+            let mr = scratch_alloc(mut state, 48u64, true)
+            let _ = wr_u32(mr, pq_tok)
+            let _ = wr_u32(mr + 4u64, 1u32)
+            let _ = wr_u64(mr + 8u64, alist)
+            assert call_host_i32(mut state, "NtGdiDdDDIMakeResident", mr, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(pq_va) ?? 0u64) == 1u64
+
+            let off_p = scratch_alloc(mut state, 40u64, true)
+            let _ = wr_u32(off_p, dev)
+            let _ = wr_u64(off_p + 16u64, alist)
+            let _ = wr_u32(off_p + 24u64, 1u32)
+            let _ = wr_u32(off_p + 28u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIOfferAllocations", off_p, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            let qoi = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(qoi, 32u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIQueryProcessOfferInfo", qoi, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(qoi + 24u64) ?? 0u64) == 8192u64
+
+            let rec2 = scratch_alloc(mut state, 40u64, true)
+            let disc = scratch_alloc(mut state, 4u64, true)
+            let _ = wr_u32(rec2, pq_tok)
+            let _ = wr_u32(rec2 + 4u64, 1u32)
+            let _ = wr_u64(rec2 + 16u64, alist)
+            let _ = wr_u64(rec2 + 24u64, disc)
+            assert call_host_i32(mut state, "NtGdiDdDDIReclaimAllocations2", rec2, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(disc) ?? 9u32) == 0u32
+            assert (rd_u64(pq_va) ?? 0u64) == 2u64
+
+            // GPU VA reserve + map + partial 4K demotion + copy + free.
+            let rid = kmt_va_alloc_reservation_id(mut state)
+            kmt_va_insert_range(mut state, VaRangeEntry {
+                base: 0x0001_0000u64, luid: MOCK_ADAPTER_LUID, end: 0x0002_0000u64,
+                is_reserved: true, reservation_id: rid, default_state: .NoAccess, owner_allocation: 0u32,
+            })
+            kmt_va_apply_ops(mut state, MOCK_ADAPTER_LUID, [VaOp.Map {
+                base: 0x0001_0000u64, size: 8192u64, device: dev, allocation: alloc_tok,
+                alloc_offset: 0u64, alloc_size: 8192u64, protection: KMT_VA_PROT_WRITE, driver_protection: 0u64,
+            }])
+            assert kmt_va_is_mapped_backed(state, MOCK_ADAPTER_LUID, 0x0001_0000u64, 8192u64)
+            kmt_va_copy_mappings(mut state, MOCK_ADAPTER_LUID, 0x0001_0000u64, 0x0001_4000u64, 4096u64)
+            assert kmt_va_is_mapped_backed(state, MOCK_ADAPTER_LUID, 0x0001_4000u64, 4096u64)
+            assert kmt_va_free_range(mut state, MOCK_ADAPTER_LUID, 0x0001_0000u64, 0x0002_0000u64) == ST_SUCCESS
+
+            // Monitored fence + async CPU wait + CPU signal + rewind check.
+            let cs = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u32(cs, dev)
+            let _ = wr_u32(cs + 8u64, 5u32)
+            let _ = wr_u64(cs + 16u64, 10u64)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateSynchronizationObject2", cs, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let fence_tok = rd_u32(cs + 88u64) ?? 0u32
+            let fence_va = rd_u64(cs + 24u64) ?? 0u64
+            assert fence_tok != 0u32 && fence_va != 0u64
+            assert (rd_u64(fence_va) ?? 0u64) == 10u64
+
+            let flist = scratch_alloc(mut state, 4u64, false)
+            let fvals = scratch_alloc(mut state, 8u64, false)
+            let _ = wr_u32(flist, fence_tok)
+            let _ = wr_u64(fvals, 20u64)
+            let wc = scratch_alloc(mut state, 40u64, true)
+            let _ = wr_u32(wc, dev)
+            let _ = wr_u32(wc + 4u64, 1u32)
+            let _ = wr_u64(wc + 8u64, flist)
+            let _ = wr_u64(wc + 16u64, fvals)
+            let _ = wr_u64(wc + 24u64, MOCK_EVENT_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIWaitForSynchronizationObjectFromCpu", wc, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (sc_rd(sc, SC_EVENT_SET_MASK) & 2u64) == 0u64
+
+            // Rewind without flag fails.
+            let _ = wr_u64(fvals, 5u64)
+            let sig = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(sig, dev)
+            let _ = wr_u32(sig + 4u64, 1u32)
+            let _ = wr_u64(sig + 8u64, flist)
+            let _ = wr_u64(sig + 16u64, fvals)
+            assert call_host_i32(mut state, "NtGdiDdDDISignalSynchronizationObjectFromCpu", sig, 0u64, 0u64, 0u64) == ST_INVALID_PARAMETER
+            let _ = wr_u64(fvals, 25u64)
+            assert call_host_i32(mut state, "NtGdiDdDDISignalSynchronizationObjectFromCpu", sig, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(fence_va) ?? 0u64) == 25u64
+            assert (sc_rd(sc, SC_EVENT_SET_MASK) & 2u64) != 0u64
+            assert sc_rd(sc, SC_EVENT_REL_COUNT) == 1u64
+
+            // Context create + priority + idle check + destroy.
+            let cc = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u32(cc, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateContext", cc, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let ctx = rd_u32(cc + 32u64) ?? 0u32
+            assert ctx != 0u32 && (rd_u64(cc + 40u64) ?? 0u64) != 0u64
+            let cp = scratch_alloc(mut state, 8u64, true)
+            let _ = wr_u32(cp, ctx)
+            let _ = wr_u32(cp + 4u64, 0x4000_0001u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetContextSchedulingPriority", cp, 0u64, 0u64, 0u64) == ST_ACCESS_DENIED
+            let _ = wr_u32(cp + 4u64, 3u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetContextSchedulingPriority", cp, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let dev_p = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(dev_p, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDIWaitForIdle", dev_p, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // HwContext + HwQueue + SubmitPresentBltToHwQueue ColorFill advances progress fence.
+            let hc = scratch_alloc(mut state, 40u64, true)
+            let _ = wr_u32(hc, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateHwContext", hc, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let hc_tok = rd_u32(hc + 32u64) ?? 0u32
+            let hq = scratch_alloc(mut state, 48u64, true)
+            let _ = wr_u32(hq, hc_tok)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateHwQueue", hq, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let hq_tok = rd_u32(hq + 24u64) ?? 0u32
+            let hq_pf_va = rd_u64(hq + 32u64) ?? 0u64
+            let rect = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(rect + 8u64, 16u32)
+            let _ = wr_u32(rect + 12u64, 16u32)
+            let pb = scratch_alloc(mut state, 376u64, true)
+            let _ = wr_u32(pb, hq_tok)
+            let _ = wr_u64(pb + 8u64, 7u64)
+            let pres = pb + 16u64
+            let _ = wr_u64(pres + 8u64, MOCK_HWND)
+            let _ = wr_u32(pres + 64u64, 1u32)
+            let _ = wr_u64(pres + 72u64, rect)
+            let _ = wr_u32(pres + 88u64, 2u32) // ColorFill
+            assert call_host_i32(mut state, "NtDxgkSubmitPresentBltToHwQueue", pb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(hq_pf_va) ?? 0u64) == 7u64
+            assert sc_rd(sc, SC_FILL_COUNT) == 1u64
+
+            // ShareObjects + Bundle create/extract.
+            let entries = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(entries, res_tok)
+            let out_nt = scratch_alloc(mut state, 8u64, true)
+            let (oa, _, _) = make_oa_named(mut state, "\\BaseNamedObjects\\SharedObj", OA_CASE_INSENSITIVE)
+            let sp = scratch_alloc(mut state, 8u64, false)
+            let _ = wr_u64(sp, out_nt)
+            let .Some(sh_st) = dispatch_by_name_with_host(
+                mut state, "NtGdiDdDDIShareObjects",
+                Win64Args.from_regs(1u64, entries, oa, 0x1000_0000u64, sp),
+            ) else { assert false; return }
+            assert to_i32(sh_st) == ST_SUCCESS
+            assert (rd_u64(out_nt) ?? 0u64) != 0u64
+
+            let cb = scratch_alloc(mut state, 48u64, true)
+            let _ = wr_u32(cb, 1u32)
+            let _ = wr_u64(cb + 8u64, entries)
+            let _ = wr_u32(cb + 32u64, 0x001F_0000u32)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateBundleObject", cb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let bh = rd_u64(cb + 40u64) ?? 0u64
+            let acc = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(acc, 0x0002_0000u32)
+            let ext_out = scratch_alloc(mut state, 8u64, true)
+            let eb = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u64(eb, bh)
+            let _ = wr_u32(eb + 8u64, 1u32)
+            let _ = wr_u64(eb + 16u64, acc)
+            let _ = wr_u64(eb + 24u64, ext_out)
+            assert call_host_i32(mut state, "NtGdiDdDDIExtractBundleObject", eb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let eh = rd_u64(ext_out) ?? 0u64
+            assert eh != 0u64
+            let _ = Win32uBHost.nt_close_handle(bh)
+            on_nt_handle_closed(mut state, .DxgkBundle, 0u64, false)
+
+            assert call_host_i32(mut state, "NtGdiDdDDIDestroyDevice", dev_p, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert state.kmt.devices.len() == 0u64
+        }
+        state.destroy_with_host_via_mock(sc)
+    }
+}
+
+priv fn Win32uBState.destroy_with_host_via_mock(
+    mut state: Win32uBState, sc: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { MockHost(sc) } {
+        state.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. KMT display, FSE, dispmgr, features, properties, children, vblank, dupl
+// ---------------------------------------------------------------------------
+
+test "kmt_display_features_props_children_vblank_dupl" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            let dev = make_device(mut state)
+
+            // FSE block blocks exclusive VidPN ownership.
+            let fse = scratch_alloc(mut state, 20u64, true)
+            let _ = wr_u32(fse + 8u64, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u32(fse + 16u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetFSEBlock", fse, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let _ = wr_u32(fse + 16u64, 0u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIQueryFSEBlock", fse, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(fse + 16u64) ?? 0u32) == 1u32
+
+            let modes = scratch_alloc(mut state, 4u64, false)
+            let srcs = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(modes, 2u32)
+            let _ = wr_u32(srcs, 0u32)
+            let svo = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(svo, dev)
+            let _ = wr_u64(svo + 8u64, modes)
+            let _ = wr_u64(svo + 16u64, srcs)
+            let _ = wr_u32(svo + 24u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetVidPnSourceOwner", svo, 0u64, 0u64, 0u64) == ST_SOURCE_IN_USE
+            let _ = wr_u32(fse + 16u64, 0u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetFSEBlock", fse, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert call_host_i32(mut state, "NtGdiDdDDISetVidPnSourceOwner", svo, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // Fullscreen gamma adjustment preserves base across fade-to-black & restore.
+            let afg = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(afg, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIAdjustFullscreenGamma", afg, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let .Some(g0) = kmt_gamma_for_dc(state, 0u32) else { assert false; return }
+            assert g0[255u64] == 0u16
+            let _ = wr_u32(afg + 8u64, 0x3F80_0000u32)
+            let _ = wr_u32(afg + 12u64, 0x3F80_0000u32)
+            let _ = wr_u32(afg + 16u64, 0x3F80_0000u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIAdjustFullscreenGamma", afg, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let .Some(g1) = kmt_gamma_for_dc(state, 0u32) else { assert false; return }
+            assert g1[255u64] == 0xFF00u16
+
+            // Monitor color space transform default reset calls calibration hook.
+            let cst = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u64(cst, MOCK_ADAPTER_LUID)
+            let _ = wr_u32(cst + 12u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetMonitorColorSpaceTransform", cst, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert sc_rd(sc, SC_CALIB_COUNT) == 1u64
+
+            // Release exclusive owner so OutputDupl can run in composited mode.
+            assert call_host_i32(mut state, "NtGdiDdDDIReleaseProcessVidPnSourceOwners", 0u64, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // DispMgrCreate + Operation.
+            let dm = scratch_alloc(mut state, 24u64, true)
+            let _ = wr_u32(dm + 8u64, 0x1000_0000u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIDispMgrCreate", dm, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let dmh = rd_u64(dm + 16u64) ?? 0u64
+            let dmo = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(dmo, 1u32)
+            let _ = wr_u64(dmo + 8u64, dmh)
+            let _ = wr_u64(dmo + 16u64, MOCK_PORT_HANDLE)
+            assert call_host_i32(mut state, "NtDxgkDispMgrOperation", dmo, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let _ = wr_u32(dmo + 24u64, 1u32)
+            assert call_host_i32(mut state, "NtDxgkDispMgrOperation", dmo, 0u64, 0u64, 0u64) == ST_ACCESS_DENIED
+
+            // Feature enablement query.
+            let fe = scratch_alloc(mut state, 12u64, true)
+            let _ = wr_u32(fe + 4u64, 34u32) // 64K_PT_DEMOTION_FIX
+            assert call_host_i32(mut state, "NtDxgkIsFeatureEnabled", fe, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(fe + 8u64) ?? 0u32) == (1u32 | ((1u32 | 2u32 | 8u32) << 16u32))
+            let _ = wr_u32(fe, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u32(fe + 4u64, 36u32) // GPUVAIOMMU global-only
+            assert call_host_i32(mut state, "NtDxgkIsFeatureEnabled", fe, 0u64, 0u64, 0u64) == ST_INVALID_PARAMETER
+
+            // Properties320 latch and DWM gate.
+            let pr = scratch_alloc(mut state, 0x28u64, true)
+            let pd = scratch_alloc(mut state, 0x20u64, true)
+            let _ = wr_u32(pr, 0u32)
+            let _ = wr_u32(pr + 4u64, 0x10u32)
+            let _ = wr_u64(pr + 16u64, pd)
+            let _ = wr_u8(pd, 1u8)
+            assert call_host_i32(mut state, "NtDxgkSetProperties", pr, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert call_host_i32(mut state, "NtDxgkSetProperties", pr, 0u64, 0u64, 0u64) == ST_ALREADY_INITIALIZED
+            let _ = wr_u8(pd, 0u8)
+            assert call_host_i32(mut state, "NtDxgkGetProperties", pr, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u8(pd) ?? 0u8) == 1u8
+            let _ = wr_u32(pr, 3u32)
+            let _ = wr_u32(pr + 4u64, 0x20u32)
+            assert call_host_i32(mut state, "NtDxgkSetProperties", pr, 0u64, 0u64, 0u64) == ST_ACCESS_DENIED
+
+            // Children485 DDisplayEnum size probe + PollDisplayChildren throttle.
+            let de = scratch_alloc(mut state, 0x20u64, true)
+            assert call_host_i32(mut state, "NtGdiDdDDIDDisplayEnum", de, 0u64, 0u64, 0u64) == ST_BUFFER_TOO_SMALL
+            assert (rd_u32(de) ?? 0u32) == 1u32
+            assert (rd_u32(de + 0x10u64) ?? 0u32) == 1u32
+            sc_wr(sc, SC_MONO_NS, 10_000_000_000u64)
+            let pol = scratch_alloc(mut state, 8u64, true)
+            let _ = wr_u32(pol, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIPollDisplayChildren", pol, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert call_host_i32(mut state, "NtGdiDdDDIPollDisplayChildren", pol, 0u64, 0u64, 0u64) == ST_POLLING_TOO_FREQUENTLY
+            // PollAllAdapters suppresses positive informational throttling status.
+            let _ = wr_u32(pol, 0u32)
+            let _ = wr_u32(pol + 4u64, 8u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIPollDisplayChildren", pol, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // VBlank675 DWM gate, event open, arm & tick.
+            let vb_out = scratch_alloc(mut state, 8u64, true)
+            let vb = scratch_alloc(mut state, 24u64, true)
+            let _ = wr_u32(vb, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u64(vb + 16u64, vb_out)
+            assert call_host_i32(mut state, "NtGdiDdDDIGetDWMVerticalBlankEvent", vb, 0u64, 0u64, 0u64) == ST_ACCESS_DENIED
+            sc_wr(sc, SC_DCONN_GEN, 1u64)
+            sc_wr(sc, SC_VBLANK_WORKER_OK, 1u64)
+            sc_wr(sc, SC_INT_100NS, 10_000_000u64) // 60 ticks @ 60 Hz
+            assert call_host_i32(mut state, "NtGdiDdDDIGetDWMVerticalBlankEvent", vb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u64(vb_out) ?? 0u64) != 0u64
+            let wt = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(wt, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u32(wt + 12u64, 65u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetSyncRefreshCountWaitTarget", wt, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let .Some((_, _, gen, seq)) = vblank_next_armed(mut state) else { assert false; return }
+            sc_wr(sc, SC_INT_100NS, 20_000_000u64) // 120 ticks
+            vblank_on_tick(mut state, gen, seq)
+            assert vblank_next_armed(mut state).is_none()
+
+            // OutputDupl probe, create, frame info, meta data, hwcursor, release, pointer shape, destroy.
+            sc_wr(sc, SC_DWM_ENABLED, 1u64)
+            sc_wr(sc, SC_CAP_OK, 1u64)
+            let od = scratch_alloc(mut state, 0x30u64, true)
+            let _ = wr_u32(od, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateOutputDupl", od, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(od + 0x0Cu64) ?? 0u32) == 1u32
+            let _ = wr_u32(od + 0x08u64, 1u32)
+            let _ = wr_u64(od + 0x10u64, MOCK_D3D11_SURF_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateOutputDupl", od, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert sc_rd(sc, SC_KM_KEY) == 1u64
+            assert sc_rd(sc, SC_UPLOAD_COUNT) == 1u64
+
+            let fi = scratch_alloc(mut state, 0x38u64, true)
+            let _ = wr_u32(fi, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIOutputDuplGetFrameInfo", fi, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(fi + 0x18u64) ?? 0u32) == 1u32
+            assert (rd_u32(fi + 0x30u64) ?? 0u32) == 16u32
+
+            let md = scratch_alloc(mut state, 0x20u64, true)
+            let rbuf = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(md, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u32(md + 0x0Cu64, 16u32)
+            let _ = wr_u64(md + 0x10u64, rbuf)
+            assert call_host_i32(mut state, "NtGdiDdDDIOutputDuplGetMetaData", md, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(rbuf + 8u64) ?? 0u32) == 64u32
+
+            // HW cursor update accumulates while frame_info_read == true.
+            let cpos = scratch_alloc(mut state, 0x18u64, true)
+            let cshp = scratch_alloc(mut state, 0x18u64, true)
+            let cpix = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(cpix, 0xFF11_2233u32)
+            let _ = wr_u64(cpos, MOCK_ADAPTER_LUID)
+            let _ = wr_u32(cpos + 0x0Cu64, 12u32)
+            let _ = wr_u32(cpos + 0x10u64, 34u32)
+            let _ = wr_u32(cpos + 0x14u64, 1u32)
+            let _ = wr_u32(cshp, 1u32)
+            let _ = wr_u32(cshp + 4u64, 2u32)
+            let _ = wr_u32(cshp + 8u64, 2u32)
+            let _ = wr_u32(cshp + 12u64, 8u32)
+            let _ = wr_u64(cshp + 16u64, cpix)
+            assert call_host_i32(mut state, "NtHWCursorUpdatePointer", cpos, cshp, 0u64, 0u64) == ST_SUCCESS
+
+            // ReleaseFrame promotes accumulated pointer update.
+            let rf = scratch_alloc(mut state, 0x0Cu64, true)
+            let _ = wr_u32(rf, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIOutputDuplReleaseFrame", rf, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            let ps = scratch_alloc(mut state, 0x38u64, true)
+            let pout = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u32(ps, MOCK_ADAPTER_HANDLE)
+            let _ = wr_u32(ps + 8u64, 16u32)
+            let _ = wr_u64(ps + 16u64, pout)
+            assert call_host_i32(mut state, "NtGdiDdDDIOutputDuplGetPointerShapeData", ps, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert (rd_u32(ps + 24u64) ?? 0u32) == 16u32
+            assert (rd_u32(pout) ?? 0u32) == 0xFF11_2233u32
+
+            let dod = scratch_alloc(mut state, 0x0Cu64, true)
+            let _ = wr_u32(dod, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIDestroyOutputDupl", dod, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert sc_rd(sc, SC_KM_ABANDONED) == 1u64
+            // Idempotent second destroy.
+            assert call_host_i32(mut state, "NtGdiDdDDIDestroyOutputDupl", dod, 0u64, 0u64, 0u64) == ST_SUCCESS
+        }
+        state.destroy_with_host_via_mock(sc)
+    }
+}
