@@ -261,8 +261,12 @@ priv fn portsig_handler(
         let pc = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_PC)
         let lr = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_LR)
 
-        // Step A: Guarded probe load fixup.
-        if should_probe_fixup(sig, pc, probe_begin, probe_end) {
+        // Step A: Guarded probe load fixup (primary cached bounds plus any extra
+        // async-signal-safe probe ranges registered by staticlib shards).
+        if should_probe_fixup(sig, pc, probe_begin, probe_end)
+            || ((sig == SIGSEGV || sig == SIGBUS)
+                && port_guest_mem.GuestMemSys.sig_is_probe_pc(pc) != 0i32)
+        {
             port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_X0, 1u64)
             port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_PC, lr)
             return
@@ -763,6 +767,14 @@ pub fn cached_probe_bounds() -> Option<port_guest_mem.ProbeBounds> needs { port_
         begin: port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_BEGIN)
         end: port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_END)
     })
+}
+
+/// Register an extra guarded-probe code range `[begin, end)` (e.g. from a
+/// `--emit staticlib --rt-prefix` shard's `<pfx>_probe_bounds`) with the host's
+/// async-signal-safe probe table. Deduplicates exact ranges; returns `true` on
+/// success or `false` if invalid or the 16-slot table is full.
+pub fn register_extra_probe_bounds(begin: u64, end: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.sig_register_probe_range(begin, end)
 }
 
 /// Return the calling thread's active `GuardTrap` head VA (`0` = none).

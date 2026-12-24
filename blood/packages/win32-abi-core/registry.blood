@@ -614,6 +614,37 @@ pub fn DllRegistry.contains_direct(reg: DllRegistry, dll: str, key: ExportKey) -
     table_contains(reg.overrides, canon, key) || table_contains(reg.builtins, canon, key)
 }
 
+/// Look up `(dll, key)` directly in `overrides` or `builtins` without following forwards.
+pub fn DllRegistry.lookup_direct(reg: DllRegistry, dll: str, key: ExportKey) -> Option<ExportTarget> {
+    let canon = reg.canonical_dll(dll)
+    if table_lookup(reg.overrides, canon, key) is .Some(t) {
+        return .Some(move t)
+    }
+    table_lookup(reg.builtins, canon, key)
+}
+
+/// Visit every `(canonical_dll, key, target)` entry currently stored in the
+/// builtin table (names first, then ordinals, per DLL). Read-only.
+pub fn DllRegistry.for_each_builtin(
+    reg: DllRegistry,
+    visit: (str, ExportKey, ExportTarget) -> () fails E,
+) fails E {
+    for dll in reg.builtins.keys_view() {
+        if reg.builtins.get_view_str(dll) is .Some(exports) {
+            for name in exports.names.keys_view() {
+                if exports.names.get_cloned_str(name) is .Some(target) {
+                    visit(dll, .Name(name.clone()), target)?
+                }
+            }
+            for ord in exports.ordinals.keys_view() {
+                if exports.ordinals.get_cloned(ord) is .Some(target) {
+                    visit(dll, .Ordinal(ord), target)?
+                }
+            }
+        }
+    }
+}
+
 /// Total number of `(dll, key)` entries registered in the builtin table.
 pub fn DllRegistry.builtin_count(reg: DllRegistry) -> u64 {
     table_total_entries(reg.builtins)

@@ -176,6 +176,38 @@ priv fn dispatch_w1_ucrt_io(
     }
 }
 
+priv fn read_ucrt_handler(
+    h: RunnerHandle,
+    is_terminate: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready(ri_h.ext.w1.ucrt_sys) }) else {
+        return 0u64
+    }
+    let fn_va = if is_terminate {
+        win32_ucrt_sys.ucrt_get_terminate(st)
+    } else {
+        win32_ucrt_sys.ucrt_get_unexpected(st)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+    fn_va
+}
+
+priv fn run_ucrt_terminate(
+    h: RunnerHandle,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let fn_va = read_ucrt_handler(h, true)
+    if fn_va != 0u64 {
+        let _ = invoke_guest_callback(h, fn_va, 0u64, 0u64, 0u64, 0u64)
+        let ps = meta_get_pending(h)
+        if !(ps is .None) {
+            meta_clear_pending(h)
+            return .Stop(move ps)
+        }
+    }
+    mark_process_exiting(h)
+    .Stop(.Exit { code: win32_crt.CRT_ABORT_EXIT_CODE, reason: "ucrt_terminate" })
+}
+
 priv fn dispatch_w1_ucrt_sys(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -185,10 +217,34 @@ priv fn dispatch_w1_ucrt_sys(
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     if band_slot(va, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.EXPORT_COUNT) is .Some(slot) {
-        if win32_ucrt_sys.export_name_by_id(slot) == .Some("__CxxFrameHandler4") {
+        let name_opt = win32_ucrt_sys.export_name_by_id(slot)
+        if name_opt == .Some("__CxxFrameHandler4") {
             return provide { RunnerGuestDispatch(h) } {
                 runner_cxx_frame_handler(h, cpu, true, rcx, rdx, r8, r9)
             }
+        }
+        if name_opt == .Some("__FrameUnwindFilter") {
+            let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-sys!__FrameUnwindFilter while CrtState busy" })
+            }
+            let should_term = win32_ucrt_sys.ucrt_frame_unwind_filter_should_terminate(mut crt, rcx)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            if should_term {
+                return run_ucrt_terminate(h)
+            }
+            return .Continue { rax: 0u64 }
+        }
+        if name_opt == .Some("unexpected") {
+            let fn_va = read_ucrt_handler(h, false)
+            if fn_va != 0u64 {
+                let _ = invoke_guest_callback(h, fn_va, 0u64, 0u64, 0u64, 0u64)
+                let ps = meta_get_pending(h)
+                if !(ps is .None) {
+                    meta_clear_pending(h)
+                    return .Stop(move ps)
+                }
+            }
+            return run_ucrt_terminate(h)
         }
     }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_sys) }) {

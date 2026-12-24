@@ -40,9 +40,10 @@ enum {
 };
 
 enum {
-    ASPF_TLS_FAST_SLOTS   = 32,
-    ASPF_GLOBAL_SLOTS     = 64,
-    ASPF_LSE2_MAX_REGIONS = 4096
+    ASPF_TLS_FAST_SLOTS     = 32,
+    ASPF_GLOBAL_SLOTS       = 64,
+    ASPF_LSE2_MAX_REGIONS   = 4096,
+    ASPF_EXTRA_PROBE_RANGES = 16
 };
 
 enum {
@@ -359,6 +360,8 @@ int32_t aspf_sig_install(aspf_sig_handler_fn handler); // SIGSEGV/BUS/ILL/FPE/TR
 int32_t aspf_sig_install_one(int32_t sig, aspf_sig_handler_fn handler); // single signal; NULL restores saved
 int32_t aspf_sig_restore_one(int32_t sig);
 void    aspf_sig_restore_async(int32_t sig); // async-signal-safe restore for unhandled faults
+int32_t aspf_sig_register_probe_range(uint64_t begin, uint64_t end); // 0 ok (or dup), -1 invalid/full
+int32_t aspf_sig_is_probe_pc(uint64_t pc); // async-signal-safe: 1 if pc is in primary or extra probe range
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs); // async-signal-safe: returns 1 if pc was in probe range
 // Async-signal-safe FEAT_LSE2 alignment-fault emulation (Data Abort DFSC == 0x21)
 // for 16/32/64-bit LDAPR/STLR/LDAPUR/STLUR. Guards memory accesses via probe_ld/st,

@@ -741,3 +741,30 @@ test "runtime hooks bundle wires default and fixed layers" {
         assert RuntimeClock.frozen_filetime() == .Some(EPOCH_DIFF_100NS)
     }
 }
+
+test "DllRegistry lookup_direct and for_each_builtin inspect entries without forwarding" {
+    let reg = DllRegistry.new()
+    reg.register_export("alpha.dll", .Name("FnA"), .FnPtr(0x1111u64))
+    reg.register_export("alpha.dll", .Ordinal(7u16), .FnPtr(0x1111u64))
+    reg.register_export("alpha.dll", .Name("DataA"), .DataPtr(0x2222u64))
+    reg.register_forward("alpha.dll", .Name("FwdMissing"), "ghost.dll", .Name("Nope"))
+    reg.register_export("beta.dll", .Name("StubB"), .WineStub { module: "beta", key: .Name("StubB"), syscall: false })
+    reg.register_override("alpha.dll", .Name("FnA"), .FnPtr(0x9999u64))
+
+    assert reg.lookup_direct("ALPHA.DLL", .Name("FnA")) == .Some(.FnPtr(0x9999u64))
+    assert reg.lookup_direct("alpha.dll", .Ordinal(7u16)) == .Some(.FnPtr(0x1111u64))
+    assert reg.lookup_direct("alpha.dll", .Name("DataA")) == .Some(.DataPtr(0x2222u64))
+    assert reg.lookup_direct("alpha.dll", .Name("FwdMissing")) == .Some(.Forward { dll: "ghost.dll", key: .Name("Nope") })
+    assert reg.lookup_direct("alpha.dll", .Name("Absent")).is_none()
+
+    let seen: Vec<(str, ExportKey, ExportTarget)> = []
+    reg.for_each_builtin { dll, key, target =>
+        seen.push((dll.clone(), key.clone(), target.clone()))
+    }
+    assert seen.len() == 5u64
+    assert seen.contains(("alpha.dll", .Name("FnA"), .FnPtr(0x1111u64)))
+    assert seen.contains(("alpha.dll", .Ordinal(7u16), .FnPtr(0x1111u64)))
+    assert seen.contains(("alpha.dll", .Name("DataA"), .DataPtr(0x2222u64)))
+    assert seen.contains(("alpha.dll", .Name("FwdMissing"), .Forward { dll: "ghost.dll", key: .Name("Nope") }))
+    assert seen.contains(("beta.dll", .Name("StubB"), .WineStub { module: "beta", key: .Name("StubB"), syscall: false }))
+}

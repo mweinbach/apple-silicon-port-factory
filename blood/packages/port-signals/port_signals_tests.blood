@@ -1386,6 +1386,39 @@ test "live signal install probes traps consecutive nested and altstack recovery"
             check_live_lse2_self_patch(ps, rw_page)?
         }
 
+        // 11h. Extra async-signal-safe probe bounds for staticlib shards:
+        //      Step A fixes up SIGSEGV/SIGBUS (including PAC-tagged PCs) while
+        //      keeping `should_probe_fixup` / `cached_probe_bounds` untouched.
+        let extra_lo: u64 = 0x0000_2222_0000_1000u64
+        let extra_hi: u64 = 0x0000_2222_0000_1100u64
+        assert !register_extra_probe_bounds(0u64, extra_hi)
+        assert !register_extra_probe_bounds(extra_hi, extra_lo)
+        assert register_extra_probe_bounds(extra_lo, extra_hi)
+        assert register_extra_probe_bounds(extra_lo, extra_hi)
+        assert port_guest_mem.sig_is_probe_pc((extra_lo + 8u64) | 0xCAFE_0000_0000_0000u64)
+        assert !port_guest_mem.sig_is_probe_pc(extra_hi)
+        assert cached_probe_bounds() is .Some(cb) && cb.begin != extra_lo
+        assert !should_probe_fixup(SIGSEGV, extra_lo + 8u64, 0u64, 0u64)
+        let ss_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(ss_page, ps)).is_ok() }
+        let fake_lr: u64 = 0x0000_2222_0000_9000u64
+        let h_fn = SignalSyms.handler().raw()
+        for probe_sig in [SIGSEGV, SIGBUS] {
+            port_guest_mem.GuestMemSys.wr_u64(ss_page + 0u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(ss_page + 30u64 * 8u64, fake_lr)
+            port_guest_mem.GuestMemSys.wr_u64(ss_page + 32u64 * 8u64, (extra_lo + 16u64) | 0x1234_0000_0000_0000u64)
+            let cf = port_guest_mem.CallFrame.zero()
+            cf.gpr[0] = probe_sig.cast_unsigned().to_u64()
+            cf.gpr[1] = 0x1000u64
+            cf.gpr[2] = 0x9200_0006u64
+            cf.gpr[3] = ss_page
+            cf.gpr[4] = ss_page + 0x200u64
+            cf.gpr[5] = ss_page + 0x400u64
+            port_guest_mem.call_plain(h_fn, mut cf, false)?
+            assert port_guest_mem.GuestMemSys.rd_u64(ss_page + 0u64) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ss_page + 32u64 * 8u64) == fake_lr
+        }
+
         restore()?
         assert !is_installed()
         restore()?

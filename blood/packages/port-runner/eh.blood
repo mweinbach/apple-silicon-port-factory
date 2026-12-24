@@ -670,7 +670,47 @@ priv fn dispatch_guest_exception_at(
         }
         si += 1u64
     }
-    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "RaiseException($code_hex)" })
+    let filter_va: u64 = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let fv = k32.unhandled_exception_filter
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        fv
+    } else {
+        0u64
+    }
+    if filter_va != 0u64 {
+        let os_tid = port_guest_mem.thr_self_id()
+        let entered = with_meta(h) { mut m => m.eh_unhandled_active.insert(os_tid) }
+        if entered {
+            defer {
+                with_meta(h) { mut m => let _ = m.eh_unhandled_active.remove(os_tid) }
+            }
+            let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+            let _ = (try x86_eh.write_context_raw(orig_ctx_va, orig_ctx)).is_ok()
+            port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va, exc_va)
+            port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va + 8u64, orig_ctx_va)
+            match invoke_guest_callback_eh(h, filter_va, exc_ptrs_va, 0u64, 0u64, 0u64) {
+                .Unwind { target } => return .Stop(.Unwind { target })
+                .Stopped { stop } => return .Stop(stop)
+                .Returned { rax } => {
+                    if (rax & 0xFFFF_FFFFu64).to_u32() == win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned()
+                        && !orig_noncontinuable
+                        && (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) == 0u32
+                    {
+                        run_vch_handlers(h, exc_ptrs_va)
+                        if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(resumed) {
+                            apply_context_to_cpu(mut cpu, resumed)
+                        } else {
+                            apply_context_to_cpu(mut cpu, orig_ctx)
+                        }
+                        return .ContinueCpu
+                    }
+                }
+            }
+        }
+    }
+    let low = (code & 0xFFu32).to_u8()
+    let exit_code = if low == 0u8 { EXIT_ERROR } else { low }
+    .Stop(.Fault { exit_code, reason: "RaiseException($code_hex)" })
 }
 
 /// Re-entrancy-safe `RtlUnwindEx` / `RtlUnwind` supporting callback-boundary

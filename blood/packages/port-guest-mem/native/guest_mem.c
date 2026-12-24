@@ -2394,15 +2394,73 @@ void aspf_sig_restore_async(int32_t sig) {
     errno = saved_errno;
 }
 
+static uint64_t        g_extra_probe_begin[ASPF_EXTRA_PROBE_RANGES];
+static uint64_t        g_extra_probe_end[ASPF_EXTRA_PROBE_RANGES];
+static _Atomic uint32_t g_extra_probe_count = 0u;
+
+int32_t aspf_sig_register_probe_range(uint64_t begin, uint64_t end) {
+    uint64_t b = begin & 0x0000FFFFFFFFFFFFull;
+    uint64_t e = end & 0x0000FFFFFFFFFFFFull;
+    if (b == 0u || e <= b) {
+        return -1;
+    }
+    uint64_t p_begin = 0;
+    uint64_t p_end = 0;
+    aspf_asm_probe_bounds(&p_begin, &p_end);
+    p_begin &= 0x0000FFFFFFFFFFFFull;
+    p_end &= 0x0000FFFFFFFFFFFFull;
+    if (p_begin != 0u && b == p_begin && e == p_end) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_sig_mu);
+    uint32_t n = atomic_load_explicit(&g_extra_probe_count, memory_order_relaxed);
+    if (n > (uint32_t)ASPF_EXTRA_PROBE_RANGES) {
+        n = (uint32_t)ASPF_EXTRA_PROBE_RANGES;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (g_extra_probe_begin[i] == b && g_extra_probe_end[i] == e) {
+            pthread_mutex_unlock(&g_sig_mu);
+            return 0;
+        }
+    }
+    if (n >= (uint32_t)ASPF_EXTRA_PROBE_RANGES) {
+        pthread_mutex_unlock(&g_sig_mu);
+        return -1;
+    }
+    g_extra_probe_begin[n] = b;
+    g_extra_probe_end[n] = e;
+    atomic_store_explicit(&g_extra_probe_count, n + 1u, memory_order_release);
+    pthread_mutex_unlock(&g_sig_mu);
+    return 0;
+}
+
+int32_t aspf_sig_is_probe_pc(uint64_t pc) {
+    uint64_t clean_pc = pc & 0x0000FFFFFFFFFFFFull;
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    aspf_asm_probe_bounds(&begin, &end);
+    begin &= 0x0000FFFFFFFFFFFFull;
+    end &= 0x0000FFFFFFFFFFFFull;
+    if (begin != 0u && clean_pc >= begin && clean_pc < end) {
+        return 1;
+    }
+    uint32_t n = atomic_load_explicit(&g_extra_probe_count, memory_order_acquire);
+    if (n > (uint32_t)ASPF_EXTRA_PROBE_RANGES) {
+        n = (uint32_t)ASPF_EXTRA_PROBE_RANGES;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (clean_pc >= g_extra_probe_begin[i] && clean_pc < g_extra_probe_end[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs) {
     if (ss_regs == NULL) {
         return 0;
     }
-    uint64_t pc = ss_regs[32] & 0x0000FFFFFFFFFFFFull;
-    uint64_t begin = 0;
-    uint64_t end = 0;
-    aspf_asm_probe_bounds(&begin, &end);
-    if (pc >= begin && pc < end) {
+    if (aspf_sig_is_probe_pc(ss_regs[32]) != 0) {
         ss_regs[0] = 1u;
         ss_regs[32] = ss_regs[30];
         return 1;

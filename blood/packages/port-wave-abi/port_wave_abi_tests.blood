@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace port_wave_abi
+
+test "wire structs are zero-padding with exact C sizes and offsets" {
+    assert std.mem.size_of<WaveExportRec>() == WAVE_EXPORT_REC_SIZE
+    assert std.mem.size_of<WaveCallReq>() == WAVE_CALL_REQ_SIZE
+    assert std.mem.size_of<WaveCallReply>() == WAVE_CALL_REPLY_SIZE
+
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        // Test unaligned write/read round-trips (+1 byte offset).
+        let rec = WaveExportRec {
+            va: 0x1122_3344_5566_7788u64
+            data_size: 64u64
+            dll_off: 1u32
+            dll_len: 2u32
+            name_off: 3u32
+            name_len: 4u32
+            target_dll_off: 5u32
+            target_dll_len: 6u32
+            target_name_off: 7u32
+            target_name_len: 8u32
+            ordinal: 42u16
+            target_ordinal: 99u16
+            kind: WAVE_EXPORT_KIND_FORWARD
+            has_name: 1u8
+            flags: WAVE_EXPORT_FLAG_TARGET_ORDINAL
+        }
+        assert !write_export_rec(0u64, rec)
+        assert read_export_rec(0u64).is_none()
+        assert write_export_rec(page + 1u64, rec)
+        assert read_export_rec(page + 1u64) == .Some(rec)
+        assert port_guest_mem.GuestMemSys.rd_u16(page + 1u64 + 0x36u64) == WAVE_EXPORT_FLAG_TARGET_ORDINAL
+        assert port_guest_mem.GuestMemSys.rd_u8(page + 1u64 + 0x34u64) == WAVE_EXPORT_KIND_FORWARD
+        assert port_guest_mem.GuestMemSys.rd_u8(page + 1u64 + 0x35u64) == 1u8
+
+        let req = WaveCallReq {
+            va: 0xFFFF_4000_5000_0000u64
+            rcx: 1u64
+            rdx: 2u64
+            r8: 3u64
+            r9: 4u64
+            rsp: page + 0x103u64
+            xmm0_lo: std.f64.to_bits(3.5)
+            xmm0_hi: 0xAAAAu64
+            xmm1_lo: std.f32.to_bits(1.25f32).to_u64()
+            xmm1_hi: 0xBBBBu64
+            xmm2_lo: 0xCCCCu64
+            xmm2_hi: 0xDDDDu64
+            xmm3_lo: 0xEEEEu64
+            xmm3_hi: 0xFFFFu64
+            tls0: 0x10u64
+            tls1: 0x20u64
+            tls2: 0x30u64
+            tls3: 0x40u64
+        }
+        assert !write_call_req(0u64, req)
+        assert read_call_req(0u64).is_none()
+        assert write_call_req(page + 0x41u64, req)
+        assert read_call_req(page + 0x41u64) == .Some(req)
+        assert port_guest_mem.GuestMemSys.rd_u64(page + 0x41u64 + 0x88u64) == 0x40u64
+
+        let rep = WaveCallReply.raise_exception(0x6F7u32, 1u32, 9u32, 10u64, 20u64, 30u64, 40u64)
+        assert rep.exc_nargs == 4u32
+        assert rep.status == WAVE_STATUS_RAISE_EXCEPTION
+        assert !write_call_reply(0u64, rep)
+        assert read_call_reply(0u64).is_none()
+        assert write_call_reply(page + 0x203u64, rep)
+        assert read_call_reply(page + 0x203u64) == .Some(rep)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x203u64 + 0x60u64) == WAVE_STATUS_RAISE_EXCEPTION
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x203u64 + 0x68u64) == 0x6F7u32
+
+        let b_va = page + 0x300u64
+        let e_va = page + 0x308u64
+        write_probe_bounds(b_va, e_va)
+        let pb = port_guest_mem.probe_bounds()
+        assert port_guest_mem.GuestMemSys.rd_u64(b_va) == pb.begin
+        assert port_guest_mem.GuestMemSys.rd_u64(e_va) == pb.end
+    }
+}
+
+test "FlatExportTable flattens sorts coalesces serializes and merges with precedence" {
+    provide { port_guest_mem.GuestMemSys } {
+        let src = win32_abi_core.DllRegistry.new()
+        src.register_export("beta.dll", .Name("Bfn"), .FnPtr(0x2000u64))
+        src.register_export("alpha.dll", .Name("Afn"), .FnPtr(0x1000u64))
+        src.register_export("alpha.dll", .Ordinal(12u16), .FnPtr(0x1000u64))
+        src.register_export("alpha.dll", .Ordinal(55u16), .FnPtr(0x1000u64)) // second alias ordinal
+        src.register_export("alpha.dll", .Ordinal(77u16), .FnPtr(0x1010u64)) // ordinal-only
+        src.register_export("alpha.dll", .Name("AData"), .DataPtr(0x3000u64))
+        src.register_forward("alpha.dll", .Name("AFwdName"), "other.dll", .Name("TargetFn"))
+        src.register_forward("alpha.dll", .Name("AFwdOrd"), "other.dll", .Ordinal(9u16))
+        src.register_export("alpha.dll", .Name("AStub"), .WineStub { module: "alpha", key: .Name("AStub"), syscall: false })
+
+        let tbl = FlatExportTable.from_registry(src)
+        // AStub skipped; Afn@12 coalesced; 55 and 77 are separate ordinal-only records.
+        assert tbl.len() == 7u32
+        assert tbl.set_data_size("alpha.dll", "AData", 0x3000u64, 128u64)
+        assert !tbl.set_data_size("alpha.dll", "Missing", 0x3000u64, 128u64)
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let rec_va = page
+        let str_va = page + 0x100u64
+        assert tbl.write_rec(99u32, rec_va, str_va, 256u32) == -1i32
+        assert tbl.write_rec(0u32, 0u64, str_va, 256u32) == -1i32
+
+        let dst = win32_abi_core.DllRegistry.new()
+        // Pre-populate precedence test entries.
+        dst.register_export("beta.dll", .Name("Bfn"), .FnPtr(0x9999u64)) // preserved
+        dst.register_forward("alpha.dll", .Name("Afn"), "old.dll", .Name("Old")) // upgraded to FnPtr
+        dst.register_export("alpha.dll", .Name("AData"), .WineStub { module: "alpha", key: .Name("AData"), syscall: false }) // upgraded
+        dst.register_forward("alpha.dll", .Name("AFwdName"), "keep.dll", .Name("Keep")) // preserved against Forward
+        dst.register_export("alpha.dll", .Name("AFwdOrd"), .WineStub { module: "alpha", key: .Name("AFwdOrd"), syscall: false }) // upgraded to Forward
+
+        let saw_data_size = false
+        let saw_ord_only = false
+        for idx in 0u32..tbl.len() {
+            let probe_rc = tbl.write_rec(idx, rec_va, str_va, 0u32)
+            assert probe_rc <= -2i32
+            let need = (0i32 - probe_rc).to_u32()
+            assert tbl.write_rec(idx, rec_va, str_va, need - 1u32) == probe_rc
+            assert tbl.write_rec(idx, rec_va, 0u64, need) == -1i32
+            assert tbl.write_rec(idx, rec_va, str_va, need) == 0i32
+
+            let .Some(rec) = read_export_rec(rec_va) else { assert false; return }
+            let buf: Vec<u8> = Vec.with_capacity(need.to_u64())
+            for _ in 0u32..need { buf.push(0u8) }
+            port_guest_mem.read_into(str_va, mut buf)?
+            let .Some(dec) = decode_export_rec(rec, buf.view_of()) else { assert false; return }
+            let .Some(names) = read_export_names(rec, buf.view_of()) else { assert false; return }
+            assert names.dll == dec.dll
+            assert names.name == dec.name
+            if dec.name == .Some("AData") && dec.data_size == 128u64 { saw_data_size = true }
+            if dec.name.is_none() && dec.ordinal == .Some(77u16) { saw_ord_only = true }
+            let _ = apply_export_rec(mut dst, rec, buf.view_of())
+        }
+        assert saw_data_size
+        assert saw_ord_only
+        assert dst.lookup_direct("beta.dll", .Name("Bfn")) == .Some(.FnPtr(0x9999u64))
+        assert dst.lookup_direct("alpha.dll", .Name("Afn")) == .Some(.FnPtr(0x1000u64))
+        assert dst.lookup_direct("alpha.dll", .Ordinal(12u16)) == .Some(.FnPtr(0x1000u64))
+        assert dst.lookup_direct("alpha.dll", .Ordinal(55u16)) == .Some(.FnPtr(0x1000u64))
+        assert dst.lookup_direct("alpha.dll", .Ordinal(77u16)) == .Some(.FnPtr(0x1010u64))
+        assert dst.lookup_direct("alpha.dll", .Name("AData")) == .Some(.DataPtr(0x3000u64))
+        assert dst.lookup_direct("alpha.dll", .Name("AFwdName")) == .Some(.Forward { dll: "keep.dll", key: .Name("Keep") })
+        assert dst.lookup_direct("alpha.dll", .Name("AFwdOrd")) == .Some(.Forward { dll: "other.dll", key: .Ordinal(9u16) })
+        assert dst.lookup_direct("alpha.dll", .Name("AStub")).is_none()
+    }
+}
+
+@derive(Copy)
+priv struct DemoState {
+    counter: u64
+}
+
+test "TLS mirroring Win64 args and std.hot handle helpers round-trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let orig = SavedTls {
+            tls0: port_guest_mem.GuestMemSys.tls_get(0u32)
+            tls1: port_guest_mem.GuestMemSys.tls_get(1u32)
+            tls2: port_guest_mem.GuestMemSys.tls_get(2u32)
+            tls3: port_guest_mem.GuestMemSys.tls_get(3u32)
+        }
+        defer restore_tls(orig)
+
+        port_guest_mem.GuestMemSys.tls_set(0u32, 0x1001u64)
+        port_guest_mem.GuestMemSys.tls_set(1u32, 0x1002u64)
+        port_guest_mem.GuestMemSys.tls_set(2u32, 0x1003u64)
+        port_guest_mem.GuestMemSys.tls_set(3u32, 87u64)
+
+        let req = WaveCallReq.zero()
+        fill_req_tls(mut req)
+        assert req.tls0 == 0x1001u64 && req.tls3 == 87u64
+
+        port_guest_mem.GuestMemSys.tls_set(3u32, 0u64)
+        let saved = mirror_tls_in(req)
+        assert port_guest_mem.GuestMemSys.tls_get(3u32) == 87u64
+        port_guest_mem.GuestMemSys.tls_set(3u32, 998u64)
+        let rep = WaveCallReply.continue_rax(42u64)
+        mirror_tls_out(mut rep)
+        restore_tls(saved)
+        assert port_guest_mem.GuestMemSys.tls_get(3u32) == 0u64
+        apply_reply_tls(rep)
+        assert port_guest_mem.GuestMemSys.tls_get(3u32) == 998u64
+
+        // Stack + XMM args (`HostCall` [rsp + 0x20]).
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        let rsp = page + 0x80u64
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, 0x5555_6666_7777_8888u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, 0xFFFF_FFFF_FFFF_FFFEu64)
+        let areq = WaveCallReq {
+            va: 0xDEADu64
+            rcx: 11u64
+            rdx: 22u64
+            r8: 33u64
+            r9: 44u64
+            rsp
+            xmm0_lo: std.f64.to_bits(6.25)
+            xmm0_hi: 0x1234u64
+            xmm1_lo: std.f32.to_bits(-2.5f32).to_u64()
+        }
+        let hc = req_to_host_call(areq)
+        assert hc.target_va == 0xDEADu64 && hc.stack_args_va == rsp + 0x20u64
+        let wa = req_to_win64_args(areq)
+        assert wa.arg_u64(0u64) == 11u64
+        assert wa.arg_u64(3u64) == 44u64
+        assert wa.arg_u64(4u64) == 0x5555_6666_7777_8888u64
+        assert wa.arg_u32(4u64) == 0x7777_8888u32
+        assert wa.arg_i32(5u64) == -2i32
+        assert wa.xmm_f64(0u32) == 6.25
+        assert wa.xmm_u128(0u32).hi == 0x1234u64
+        assert wa.xmm_f32(1u32) == -2.5f32
+
+        // Handle lifecycle.
+        assert handle_take<DemoState>(0u64).is_none()
+        let h = handle_create<DemoState>(DemoState { counter: 5u64 })
+        assert h != 0u64
+        assert handle_with<DemoState, u64>(h) { s => s.counter } == .Ok(5u64)
+        assert handle_with_mut<DemoState, u64>(h) { mut s =>
+            s.counter += 7u64
+            s.counter
+        } == .Ok(12u64)
+        let saw_busy = false
+        match handle_lease<DemoState>(h) {
+            .Claimed { value } => {
+                let (lease, st) = value
+                saw_busy = handle_with<DemoState, u64>(h) { s => s.counter } == .Busy
+                handle_restore<DemoState>(move lease, move st)
+            }
+            .Invalid | .Busy => {}
+        }
+        assert saw_busy
+        let .Some(taken) = handle_take<DemoState>(h) else { assert false; return }
+        assert taken.counter == 12u64
+        assert handle_with<DemoState, u64>(h) { s => s.counter } == .Invalid
+    }
+}

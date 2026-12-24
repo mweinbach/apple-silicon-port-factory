@@ -18,6 +18,9 @@ pub const GLOBAL_SLOTS: u32 = 64
 /// Maximum number of simultaneously registered `MAP_JIT` LSE2 patch regions.
 pub const LSE2_MAX_REGIONS: u64 = 4096
 
+/// Maximum number of extra async-signal-safe guarded probe ranges (for staticlib shards).
+pub const EXTRA_PROBE_RANGES: u32 = 16
+
 /// VM protection flags (bitmask).
 pub const PROT_NONE: u32 = 0
 pub const PROT_READ: u32 = 1
@@ -388,6 +391,8 @@ pub shareable extern service GuestMemSys {
     fn sig_install_one(sig: i32, handler: Option<std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>>) -> i32 = "aspf_sig_install_one"
     fn sig_restore_one(sig: i32) -> i32 = "aspf_sig_restore_one"
     fn sig_restore_async(sig: i32) = "aspf_sig_restore_async"
+    fn sig_register_probe_range(begin: u64, end: u64) -> i32 = "aspf_sig_register_probe_range"
+    fn sig_is_probe_pc(pc: u64) -> i32 = "aspf_sig_is_probe_pc"
     fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> i32 = "aspf_sig_probe_fixup"
     fn sig_emulate_lse2_align(ss_regs: std.ffi.MutPtr<u64>, esr: u32) -> i32 = "aspf_sig_emulate_lse2_align"
     fn sig_with_trap_frame(
@@ -1364,8 +1369,23 @@ pub fn sig_restore_async(sig: i32) needs { GuestMemSys } {
     GuestMemSys.sig_restore_async(sig)
 }
 
+/// Register an extra guarded-probe code range `[begin, end)` (top 16 PAC/TBI bits
+/// stripped) for async-signal-safe fixup (e.g. a `--emit staticlib --rt-prefix` shard).
+/// Deduplicates exact `(begin, end)` and primary bounds; returns `true` on success or
+/// `false` if invalid or the 16-slot table is full.
+pub fn sig_register_probe_range(begin: u64, end: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.sig_register_probe_range(begin, end) == 0i32
+}
+
+/// Async-signal-safe check returning `true` iff `pc` (top 16 PAC/TBI bits stripped)
+/// falls inside the primary `probe_bounds()` or any registered extra probe range.
+pub fn sig_is_probe_pc(pc: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.sig_is_probe_pc(pc) != 0i32
+}
+
 /// Async-signal-safe helper for guarded probe loads: returns `true` if `pc` was
-/// inside `probe_bounds()` and rewrote `x0 = 1, pc = lr`.
+/// inside `probe_bounds()` or any registered extra probe range and rewrote
+/// `x0 = 1, pc = lr`.
 pub fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> bool needs { GuestMemSys } {
     if ss_regs.is_null() { return false }
     GuestMemSys.sig_probe_fixup(ss_regs) != 0

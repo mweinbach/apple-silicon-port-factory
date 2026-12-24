@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Deterministic `DllRegistry` flattening (`FlatExportTable`), bounded wire
+/// serialization (`write_rec`), UTF-8 decoding (`decode_export_rec` /
+/// `read_export_names`), and precedence-preserving host merge (`apply_export_rec`)
+/// for Stage 2 Win32 wave shards.
+namespace port_wave_abi
+
+/// Owned record stored inside a shard's `FlatExportTable`.
+@derive(Eq, Show)
+pub struct FlatExportEntry {
+    pub dll: str
+    pub name: Option<str>
+    pub ordinal: u16
+    pub kind: u8
+    pub va: u64
+    pub data_size: u64
+    pub target_dll: str
+    pub target_name: str
+    pub target_ordinal: u16
+    pub flags: u16
+}
+
+/// Flattened, deterministically sorted export table emitted by a wave shard.
+pub struct FlatExportTable {
+    priv entries: Vec<FlatExportEntry>
+}
+
+/// Construct an empty `FlatExportTable`.
+pub fn FlatExportTable.new() -> FlatExportTable {
+    FlatExportTable { entries: [] }
+}
+
+/// Return the number of export records in `t`.
+pub fn FlatExportTable.len(t: FlatExportTable) -> u32 {
+    let n = t.entries.len()
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+priv struct RawBuiltinRow {
+    dll: str
+    is_name: bool
+    name: str
+    ordinal: u16
+    target: win32_abi_core.ExportTarget
+}
+
+priv fn cmp_raw_row(a: RawBuiltinRow, b: RawBuiltinRow) -> Ordering {
+    let cd = std.text.cmp(a.dll, b.dll)
+    if cd != .Equal { return cd }
+    // Names before ordinals so ordinals can coalesce onto their named entry.
+    if a.is_name && !b.is_name { return .Less }
+    if !a.is_name && b.is_name { return .Greater }
+    if a.is_name {
+        return std.text.cmp(a.name, b.name)
+    }
+    if a.ordinal < b.ordinal { return .Less }
+    if a.ordinal > b.ordinal { return .Greater }
+    .Equal
+}
+
+priv fn entry_matches_target(e: FlatExportEntry, target: win32_abi_core.ExportTarget) -> bool {
+    match target {
+        .FnPtr(va) => e.kind == WAVE_EXPORT_KIND_FN_PTR && e.va == va
+        .DataPtr(va) => e.kind == WAVE_EXPORT_KIND_DATA_PTR && e.va == va
+        .Forward { dll, key } => {
+            if e.kind != WAVE_EXPORT_KIND_FORWARD || e.target_dll != dll {
+                return false
+            }
+            match key {
+                .Name(tn) => (e.flags & WAVE_EXPORT_FLAG_TARGET_ORDINAL) == 0u16 && e.target_name == tn
+                .Ordinal(to) => (e.flags & WAVE_EXPORT_FLAG_TARGET_ORDINAL) != 0u16 && e.target_ordinal == to
+            }
+        }
+        .WineStub { .. } => false
+    }
+}
+
+priv fn make_flat_entry(
+    move dll: str,
+    move name: Option<str>,
+    ordinal: u16,
+    target: win32_abi_core.ExportTarget,
+) -> Option<FlatExportEntry> {
+    match target {
+        .FnPtr(va) => .Some(FlatExportEntry {
+            dll: move dll
+            name: move name
+            ordinal
+            kind: WAVE_EXPORT_KIND_FN_PTR
+            va
+            data_size: 0u64
+            target_dll: ""
+            target_name: ""
+            target_ordinal: 0u16
+            flags: 0u16
+        })
+        .DataPtr(va) => .Some(FlatExportEntry {
+            dll: move dll
+            name: move name
+            ordinal
+            kind: WAVE_EXPORT_KIND_DATA_PTR
+            va
+            data_size: 0u64
+            target_dll: ""
+            target_name: ""
+            target_ordinal: 0u16
+            flags: 0u16
+        })
+        .Forward { dll: td, key } => {
+            match key {
+                .Name(tn) => .Some(FlatExportEntry {
+                    dll: move dll
+                    name: move name
+                    ordinal
+                    kind: WAVE_EXPORT_KIND_FORWARD
+                    va: 0u64
+                    data_size: 0u64
+                    target_dll: td.clone()
+                    target_name: tn.clone()
+                    target_ordinal: 0u16
+                    flags: 0u16
+                })
+                .Ordinal(to) => .Some(FlatExportEntry {
+                    dll: move dll
+                    name: move name
+                    ordinal
+                    kind: WAVE_EXPORT_KIND_FORWARD
+                    va: 0u64
+                    data_size: 0u64
+                    target_dll: td.clone()
+                    target_name: ""
+                    target_ordinal: to
+                    flags: WAVE_EXPORT_FLAG_TARGET_ORDINAL
+                })
+            }
+        }
+        .WineStub { .. } => .None
+    }
+}
+
+/// Flatten every non-stub builtin entry (`.FnPtr`, `.DataPtr`, `.Forward`) from
+/// `reg` in deterministic sorted order (DLL, then name, then ordinal).
+///
+/// When a DLL registers both `.Name(s)` and `.Ordinal(o)` pointing to the exact
+/// same target, the first `.Ordinal(o)` attaches to that named record so synthetic
+/// PE EAT generation preserves the fixed ordinal without allocating an extra
+/// synthetic ordinal. Additional alias ordinals and ordinal-only exports remain
+/// standalone records with `has_name = 0` (`name: .None`).
+pub fn FlatExportTable.from_registry(reg: win32_abi_core.DllRegistry) -> FlatExportTable {
+    let rows: Vec<RawBuiltinRow> = []
+    reg.for_each_builtin { dll, key, target =>
+        if !(target is .WineStub { .. }) {
+            match key {
+                .Name(n) => rows.push(RawBuiltinRow {
+                    dll: dll.clone()
+                    is_name: true
+                    name: n.clone()
+                    ordinal: 0u16
+                    target: target.clone()
+                })
+                .Ordinal(ord) => {
+                    if ord != 0u16 {
+                        rows.push(RawBuiltinRow {
+                            dll: dll.clone()
+                            is_name: false
+                            name: ""
+                            ordinal: ord
+                            target: target.clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+    rows.sort_by { a, b => cmp_raw_row(a, b) }
+
+    let entries: Vec<FlatExportEntry> = Vec.with_capacity(rows.len())
+    let dll_start: u64 = 0u64
+    let cur_dll: str = ""
+    for row in move rows {
+        if row.dll != cur_dll {
+            cur_dll = row.dll.clone()
+            dll_start = entries.len()
+        }
+        if row.is_name {
+            if make_flat_entry(row.dll.clone(), .Some(row.name.clone()), 0u16, row.target) is .Some(e) {
+                entries.push(move e)
+            }
+            continue
+        }
+        let attached = false
+        let j = dll_start
+        while j < entries.len() {
+            if entries[j].name.is_some()
+                && entries[j].ordinal == 0u16
+                && entry_matches_target(entries[j], row.target)
+            {
+                entries[j].ordinal = row.ordinal
+                attached = true
+                break
+            }
+            j += 1u64
+        }
+        if !attached {
+            if make_flat_entry(row.dll.clone(), .None, row.ordinal, row.target) is .Some(e) {
+                entries.push(move e)
+            }
+        }
+    }
+    FlatExportTable { entries: move entries }
+}
+
+/// Annotate `data_size` on matching `.DataPtr` entries for `(dll, name, va)`
+/// (canonicalized lowercase DLL match when already registered in `DllRegistry`).
+/// Returns `true` if at least one entry was updated.
+pub fn FlatExportTable.set_data_size(
+    mut t: FlatExportTable,
+    dll: str,
+    name: str,
+    va: u64,
+    size: u64,
+) -> bool {
+    let updated = false
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        if e.kind == WAVE_EXPORT_KIND_DATA_PTR && e.va == va && e.dll == dll {
+            if e.name == .Some(name.clone()) || e.name.is_none() {
+                t.entries[i].data_size = size
+                updated = true
+            }
+        }
+    }
+    updated
+}
+
+/// Append a `FlatExportEntry` directly (e.g. for custom data or smoke tables).
+pub fn FlatExportTable.push(mut t: FlatExportTable, move entry: FlatExportEntry) {
+    t.entries.push(move entry)
+}
+
+/// Serialize record `idx` into `out_rec_ptr` and copy its UTF-8 strings into
+/// `str_buf_ptr[0..str_cap]`.
+///
+/// Return values:
+/// - `0`: success (`out_rec_ptr` and `str_buf_ptr` populated).
+/// - `-1`: `idx` out of bounds, `out_rec_ptr == 0`, or invalid buffer arguments.
+/// - `<= -2`: `str_cap` is smaller than required; returns `-needed_len`
+///   (clamped to `-2` when `needed_len == 1` so `-1` stays strictly OOB/invalid).
+pub fn FlatExportTable.write_rec(
+    t: FlatExportTable,
+    idx: u32,
+    out_rec_ptr: u64,
+    str_buf_ptr: u64,
+    str_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let i = idx.to_u64()
+    if out_rec_ptr == 0u64 || i >= t.entries.len() {
+        return -1i32
+    }
+    let e = t.entries[i]
+    let dll_b: [u8] = e.dll
+    let name_str: str = match e.name {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+    let has_name: u8 = if e.name.is_some() { 1u8 } else { 0u8 }
+    let name_b: [u8] = name_str
+    let td_b: [u8] = e.target_dll
+    let tn_b: [u8] = e.target_name
+
+    let max_i32 = std.i32.MAX.to_u64()
+    let .Ok(s1) = try port_bytes.checked_add_u64(dll_b.len(), name_b.len()) else { return -1i32 }
+    let .Ok(s2) = try port_bytes.checked_add_u64(s1, td_b.len()) else { return -1i32 }
+    let .Ok(needed) = try port_bytes.checked_add_u64(s2, tn_b.len()) else { return -1i32 }
+    if needed > max_i32 {
+        return -1i32
+    }
+    if needed > str_cap.to_u64() {
+        let report = if needed == 1u64 { 2i32 } else { needed.to_i32() }
+        return 0i32 - report
+    }
+    if needed > 0u64 && str_buf_ptr == 0u64 {
+        return -1i32
+    }
+
+    let off: u64 = 0u64
+    let dll_off = off.to_u32()
+    if !dll_b.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(str_buf_ptr + off, dll_b, dll_b.len())
+        off += dll_b.len()
+    }
+    let name_off = off.to_u32()
+    if has_name != 0u8 && !name_b.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(str_buf_ptr + off, name_b, name_b.len())
+        off += name_b.len()
+    }
+    let target_dll_off = off.to_u32()
+    if !td_b.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(str_buf_ptr + off, td_b, td_b.len())
+        off += td_b.len()
+    }
+    let target_name_off = off.to_u32()
+    if !tn_b.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(str_buf_ptr + off, tn_b, tn_b.len())
+    }
+
+    let rec = WaveExportRec {
+        va: e.va
+        data_size: e.data_size
+        dll_off
+        dll_len: dll_b.len().to_u32()
+        name_off
+        name_len: if has_name != 0u8 { name_b.len().to_u32() } else { 0u32 }
+        target_dll_off
+        target_dll_len: td_b.len().to_u32()
+        target_name_off
+        target_name_len: tn_b.len().to_u32()
+        ordinal: e.ordinal
+        target_ordinal: e.target_ordinal
+        kind: e.kind
+        has_name
+        flags: e.flags
+    }
+    if write_export_rec(out_rec_ptr, rec) { 0i32 } else { -1i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side decoding, EAT name extraction, and `DllRegistry` merge
+// ---------------------------------------------------------------------------
+
+/// Decoded UTF-8 strings from a `WaveExportRec` + companion string buffer,
+/// suitable for synthetic PE EAT synthesis (exact parity with `w2_eat`/`w3_eat`:
+/// ordinal-only entries always carry `name: .None`).
+@derive(Eq, Show)
+pub struct ExportNames {
+    pub dll: str
+    pub name: Option<str>
+    pub target_dll: str
+    pub target_name: Option<str>
+}
+
+/// Fully decoded export record paired with its `win32_abi_core.ExportKey` forward target.
+@derive(Eq, Show)
+pub struct DecodedExport {
+    pub dll: str
+    pub name: Option<str>
+    pub ordinal: Option<u16>
+    pub kind: u8
+    pub va: u64
+    pub data_size: u64
+    pub target_dll: str
+    pub target_key: Option<win32_abi_core.ExportKey>
+    pub flags: u16
+}
+
+priv fn slice_utf8(str_bytes: [u8], off: u32, len: u32) -> Option<str> {
+    if len == 0u32 {
+        return .Some("")
+    }
+    let .Ok((lo, hi)) = try port_bytes.checked_range(off.to_u64(), len.to_u64(), str_bytes.len()) else {
+        return .None
+    }
+    (try std.text.from_utf8_slice(str_bytes[lo..hi])).ok()
+}
+
+/// Extract and UTF-8-validate the DLL, symbol, and forward target names referenced
+/// by `rec` inside `str_bytes`. Returns `.None` on out-of-bounds spans, empty `dll`,
+/// or invalid UTF-8.
+pub fn read_export_names(rec: WaveExportRec, str_bytes: [u8]) -> Option<ExportNames> {
+    let .Some(dll) = slice_utf8(str_bytes, rec.dll_off, rec.dll_len) else { return .None }
+    if dll.is_empty() { return .None }
+    let name: Option<str> = if rec.has_name != 0u8 {
+        let .Some(n) = slice_utf8(str_bytes, rec.name_off, rec.name_len) else { return .None }
+        if n.is_empty() { return .None }
+        .Some(move n)
+    } else {
+        .None
+    }
+    let .Some(target_dll) = slice_utf8(str_bytes, rec.target_dll_off, rec.target_dll_len) else {
+        return .None
+    }
+    let target_is_ord = (rec.flags & WAVE_EXPORT_FLAG_TARGET_ORDINAL) != 0u16 || rec.target_ordinal != 0u16
+    let target_name: Option<str> = if rec.kind == WAVE_EXPORT_KIND_FORWARD && !target_is_ord {
+        let .Some(tn) = slice_utf8(str_bytes, rec.target_name_off, rec.target_name_len) else {
+            return .None
+        }
+        if tn.is_empty() { return .None }
+        .Some(move tn)
+    } else {
+        .None
+    }
+    .Some(ExportNames { dll: move dll, name: move name, target_dll: move target_dll, target_name: move target_name })
+}
+
+/// Decode `rec` + `str_bytes` into a validated `DecodedExport`.
+pub fn decode_export_rec(rec: WaveExportRec, str_bytes: [u8]) -> Option<DecodedExport> {
+    if rec.kind > WAVE_EXPORT_KIND_FORWARD { return .None }
+    let .Some(names) = read_export_names(rec, str_bytes) else { return .None }
+    let ordinal: Option<u16> = if rec.ordinal != 0u16 { .Some(rec.ordinal) } else { .None }
+    if names.name.is_none() && ordinal.is_none() { return .None }
+    let target_key: Option<win32_abi_core.ExportKey> = if rec.kind == WAVE_EXPORT_KIND_FORWARD {
+        if names.target_dll.is_empty() { return .None }
+        let target_is_ord = (rec.flags & WAVE_EXPORT_FLAG_TARGET_ORDINAL) != 0u16 || rec.target_ordinal != 0u16
+        if target_is_ord {
+            if rec.target_ordinal == 0u16 { return .None }
+            .Some(.Ordinal(rec.target_ordinal))
+        } else {
+            let .Some(tn) = names.target_name else { return .None }
+            .Some(.Name(move tn))
+        }
+    } else {
+        .None
+    }
+    .Some(DecodedExport {
+        dll: move names.dll
+        name: move names.name
+        ordinal
+        kind: rec.kind
+        va: rec.va
+        data_size: rec.data_size
+        target_dll: move names.target_dll
+        target_key: move target_key
+        flags: rec.flags
+    })
+}
+
+priv fn should_replace_slot(
+    existing: Option<win32_abi_core.ExportTarget>,
+    is_forward: bool,
+) -> bool {
+    match existing {
+        .None => true
+        .Some(.WineStub { .. }) => true
+        .Some(.Forward { .. }) => !is_forward
+        .Some(.FnPtr(_)) | .Some(.DataPtr(_)) => false
+    }
+}
+
+/// Merge a decoded `(rec, str_bytes)` export into `reg` using strict precedence:
+/// - `.FnPtr` / `.DataPtr` preserve existing direct `.FnPtr` / `.DataPtr` and
+///   insert or upgrade `.WineStub` / `.Forward`.
+/// - `.Forward` preserves existing direct `.FnPtr` / `.DataPtr` / `.Forward`
+///   and inserts or upgrades `.WineStub`.
+///
+/// Applies independently to `.Name` (when `has_name != 0`) and `.Ordinal` (when
+/// `ordinal != 0`). Returns `true` if at least one slot was inserted or upgraded.
+pub fn apply_export_rec(
+    mut reg: win32_abi_core.DllRegistry,
+    rec: WaveExportRec,
+    str_bytes: [u8],
+) -> bool {
+    let .Some(dec) = decode_export_rec(rec, str_bytes) else { return false }
+    let is_forward = dec.kind == WAVE_EXPORT_KIND_FORWARD
+    let changed = false
+    let keys: Vec<win32_abi_core.ExportKey> = []
+    if dec.name is .Some(n) {
+        keys.push(.Name(n.clone()))
+    }
+    if dec.ordinal is .Some(ord) {
+        keys.push(.Ordinal(ord))
+    }
+    for key in move keys {
+        if !should_replace_slot(reg.lookup_direct(dec.dll, key), is_forward) {
+            continue
+        }
+        if dec.kind == WAVE_EXPORT_KIND_FN_PTR {
+            reg.register_export(dec.dll, move key, .FnPtr(dec.va))
+            changed = true
+        } else if dec.kind == WAVE_EXPORT_KIND_DATA_PTR {
+            reg.register_export(dec.dll, move key, .DataPtr(dec.va))
+            changed = true
+        } else if dec.target_key is .Some(tk) {
+            reg.register_forward(dec.dll, move key, dec.target_dll, tk.clone())
+            changed = true
+        }
+    }
+    changed
+}

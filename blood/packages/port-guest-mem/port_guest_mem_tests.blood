@@ -1230,3 +1230,62 @@ test "write_stderr accepts empty slice cleanly" {
         assert GuestMemSys.last_errno() == prev_errno
     }
 }
+
+test "sig_register_probe_range validates dedupes handles PAC and caps at 16" {
+    provide { std.Unsafe } {
+        provide { GuestMemSys } {
+            let pb = probe_bounds()
+            assert pb.begin != 0u64 && pb.end > pb.begin
+            assert sig_is_probe_pc(pb.begin)
+            assert sig_is_probe_pc(pb.begin | 0xABCD_0000_0000_0000u64)
+            assert !sig_is_probe_pc(pb.end)
+
+            // Invalid ranges are rejected.
+            assert !sig_register_probe_range(0u64, 0u64)
+            assert !sig_register_probe_range(0u64, 0x1000u64)
+            assert !sig_register_probe_range(0x1000u64, 0x1000u64)
+            assert !sig_register_probe_range(0x2000u64, 0x1000u64)
+            assert !sig_register_probe_range(0xF000_0000_0000_0000u64, 0x1000u64)
+
+            // Primary bounds dedupe without consuming an extra slot.
+            assert sig_register_probe_range(pb.begin, pb.end)
+            assert sig_register_probe_range(pb.begin | 0x1234_0000_0000_0000u64, pb.end)
+
+            // Fill all 16 extra slots and verify dedup + lookup + fixup.
+            let base: u64 = 0x0000_3333_0000_1000u64
+            assert !sig_is_probe_pc(base + 4u64)
+            for i in 0u64..EXTRA_PROBE_RANGES.to_u64() {
+                let lo = base + i * 0x1000u64
+                let hi = lo + 0x100u64
+                assert sig_register_probe_range(lo, hi)
+                assert sig_register_probe_range(lo | 0x5A00_0000_0000_0000u64, hi)
+                assert sig_is_probe_pc(lo)
+                assert sig_is_probe_pc((lo + 0xFCu64) | 0xBEEF_0000_0000_0000u64)
+                assert !sig_is_probe_pc(hi)
+            }
+            // 17th distinct range fails, while exact dupes still succeed.
+            assert !sig_register_probe_range(base + 0x2_0000u64, base + 0x2_0100u64)
+            assert sig_register_probe_range(base, base + 0x100u64)
+            assert !sig_is_probe_pc(base + 0x2_0004u64)
+
+            // `sig_probe_fixup` rewrites x0 = 1 and pc = lr for extra ranges (with PAC bits).
+            let ps = page_size()
+            let page = vm_alloc(0u64, ps, PROT_RW, false)?
+            defer { let _ = (try vm_free(page, ps)).is_ok() }
+            let regs_ptr = std.ffi.MutPtr.from_raw<u64>(page)
+            GuestMemSys.wr_u64(page + 0u64, 99u64)
+            GuestMemSys.wr_u64(page + 30u64 * 8u64, 0x0000_4444_0000_8000u64)
+            GuestMemSys.wr_u64(page + 32u64 * 8u64, (base + 0x1020u64) | 0xA5A5_0000_0000_0000u64)
+            assert sig_probe_fixup(regs_ptr)
+            assert GuestMemSys.rd_u64(page + 0u64) == 1u64
+            assert GuestMemSys.rd_u64(page + 32u64 * 8u64) == 0x0000_4444_0000_8000u64
+
+            // Non-probe PC is left untouched.
+            GuestMemSys.wr_u64(page + 0u64, 77u64)
+            GuestMemSys.wr_u64(page + 32u64 * 8u64, base + 0x2_0004u64)
+            assert !sig_probe_fixup(regs_ptr)
+            assert GuestMemSys.rd_u64(page + 0u64) == 77u64
+            assert GuestMemSys.rd_u64(page + 32u64 * 8u64) == base + 0x2_0004u64
+        }
+    }
+}
