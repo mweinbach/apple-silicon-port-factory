@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/{advise,columns}.rs.
+// ABI from Wine 12.0-rc2 include/{mapiutil,mapidefs,mapiguid}.h and
+// dlls/{mapi32,mapistub}/*.spec (LGPL-2.1-or-later). Copyright 1998 Justin
+// Bradford, 2004 Jon Griffiths, 2009 Owen Rudge for CodeWeavers.
+
+/// `HrAllocAdviseSink` (4-slot `IMAPIAdviseSink`), `HrAddColumns`, and
+/// `HrAddColumnsEx`.
+namespace win32_mapi32_core
+
+@derive(Copy)
+priv struct AdviseSinkObj {
+    va: u64
+    refs: u32
+    callback: u64
+    context: u64
+}
+
+pub fn hr_alloc_advise_sink(
+    mut state: Mapi32CoreState,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(out_va, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u64(out_va, 0u64)
+    if !is_valid_code_ptr(state, callback) { return MAPI_E_INVALID_PARAMETER }
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_ADVISE, id, VT_ADVISE_BASE) else {
+        return MAPI_E_NOT_ENOUGH_MEMORY
+    }
+    state.object_count += 1i64
+    state.advises.insert(id, AdviseSinkObj { va, refs: 1u32, callback, context })
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn dispatch_advise_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    this: u64, a0: u64, a1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(E_POINTER) }
+    if face.kind != KIND_ADVISE { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            // QueryInterface
+            if !writable_ptr(a1, 8u64) || !readable_ptr(a0, 16u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a1, 0u64)
+            let .Some(iid) = guest_read_guid(a0) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMAPIADVISESINK {
+                let .Some(obj) = state.advises.remove(id) else { return hr_ret(E_POINTER) }
+                obj.refs += 1u32
+                state.advises.insert(id, move obj)
+                guest_wr_u64(a1, this)
+                return hr_ret(S_OK)
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(obj) = state.advises.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.advises.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.advises.remove(id) else { return 0u64 }
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let r = obj.refs
+                state.advises.insert(id, move obj)
+                return r.to_u64()
+            }
+            free_com_obj(mut state, obj.va)
+            state.object_count -= 1i64
+            0u64
+        }
+        3u64 => {
+            // OnNotify(cNotif, lpNotifications)
+            let count = low_u32(a0).to_u64()
+            let .Some(span) = checked_mul64(count, NOTIFICATION_RECORD_SIZE) else {
+                return hr_ret(MAPI_E_INVALID_PARAMETER)
+            }
+            if !readable_span(a1, span) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let (cb, ctx) = {
+                let .Some(obj) = state.advises.get_view(id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                (obj.callback, obj.context)
+            }
+            if !is_valid_code_ptr(state, cb) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(rv) = invoke_fn8(mut state, cb, ctx, count, a1, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                return hr_ret(MAPI_E_INVALID_PARAMETER)
+            }
+            low_u32(rv).to_u64()
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HrAddColumns / HrAddColumnsEx
+// ---------------------------------------------------------------------------
+
+priv fn col_array_bytes(n: u64) -> Option<u32> {
+    if n > 0xFFFF_FFFFu64 { return .None }
+    let n1 = checked_add32(n.to_u32(), 1u32) ?? 0u32
+    if n1 == 0u32 { return .None }
+    checked_mul32(n1, 4u32)
+}
+
+priv fn col_count(arr_va: u64, limit: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !readable_ptr(arr_va, 4u64) { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let n = guest_rd_u32(arr_va).to_u64()
+    if n > limit { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let .Some(bytes) = col_array_bytes(n) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if !readable_ptr(arr_va, bytes.to_u64()) { return .Err(MAPI_E_INVALID_PARAMETER) }
+    .Ok(n)
+}
+
+priv fn col_append(
+    mut tags: Vec<u32>,
+    arr_va: u64,
+    n: u64,
+    exclude: Set<u32>,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..n {
+        let ptag = guest_rd_u32(arr_va + (i + 1u64) * 4u64)
+        let .Some(base) = tag_type(ptag) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        if base == PT_ERROR { return .Err(MAPI_E_INVALID_PARAMETER) }
+        if !exclude.contains(ptag) {
+            tags.push(ptag)
+        }
+    }
+    .Ok(())
+}
+
+priv fn col_release_buf(
+    mut state: Mapi32CoreState,
+    free_va: u64,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if data_va != 0u64 && is_valid_code_ptr(state, free_va) {
+        let _ = call_free_buf_cb(mut state, free_va, data_va)
+    }
+}
+
+pub fn hr_add_columns_ex(
+    mut state: Mapi32CoreState,
+    table_va: u64,
+    requested_va: u64,
+    alloc_va: u64,
+    free_va: u64,
+    filter_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !is_valid_code_ptr(state, alloc_va) || !is_valid_code_ptr(state, free_va) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    if filter_va != 0u64 && !is_valid_code_ptr(state, filter_va) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let n = match col_count(requested_va, 0xFFFF_FFFF_FFFF_FFFFu64) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let tags: Vec<u32> = []
+    let empty_set: Set<u32> = Set.new()
+    if col_append(mut tags, requested_va, n, empty_set) is .Err(e) { return e }
+    let moved: Set<u32> = Set.new()
+    for i in 0u64..tags.len() { let _ = moved.insert(tags[i]) }
+
+    let query_m = match com_method_checked(state, table_va, 8u64) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    let data_out = scratch_alloc(mut state, 8u64)
+    if data_out == 0u64 { return MAPI_E_NOT_ENOUGH_MEMORY }
+    guest_wr_u64(data_out, 0u64)
+    let qraw = invoke_fn8(mut state, query_m, table_va, 0u64, data_out, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let prev_va = guest_rd_u64(data_out) ?? 0u64
+    scratch_free(mut state, data_out)
+    let .Some(qrv) = qraw else { return MAPI_E_CALL_FAILED }
+    let qhr = u32_to_hr(qrv)
+    if qhr < 0i32 { return qhr }
+
+    let capacity = match col_count(prev_va, 0xFFFF_FFFF_FFFF_FFFFu64) {
+        .Ok(v) => v
+        .Err(e) => {
+            col_release_buf(mut state, free_va, prev_va)
+            return e
+        }
+    }
+    let original = if filter_va == 0u64 {
+        capacity
+    } else {
+        let .Some(cbytes) = col_array_bytes(capacity) else {
+            col_release_buf(mut state, free_va, prev_va)
+            return MAPI_E_INVALID_PARAMETER
+        }
+        if !writable_ptr(prev_va, cbytes.to_u64()) || !is_valid_code_ptr(state, filter_va) {
+            col_release_buf(mut state, free_va, prev_va)
+            return MAPI_E_INVALID_PARAMETER
+        }
+        let _ = invoke_fn8(mut state, filter_va, prev_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        match col_count(prev_va, capacity) {
+            .Ok(v) => v
+            .Err(e) => {
+                col_release_buf(mut state, free_va, prev_va)
+                return e
+            }
+        }
+    }
+    if col_append(mut tags, prev_va, original, moved) is .Err(e) {
+        col_release_buf(mut state, free_va, prev_va)
+        return e
+    }
+    if tags.is_empty() {
+        col_release_buf(mut state, free_va, prev_va)
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let .Some(bytes) = col_array_bytes(tags.len()) else {
+        col_release_buf(mut state, free_va, prev_va)
+        return MAPI_E_INVALID_PARAMETER
+    }
+    if !is_valid_code_ptr(state, alloc_va) {
+        col_release_buf(mut state, free_va, prev_va)
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let res_va = match call_alloc_buf_cb(mut state, alloc_va, bytes) {
+        .Ok(p) => p
+        .Err(e) => {
+            col_release_buf(mut state, free_va, prev_va)
+            return e
+        }
+    }
+    if res_va == 0u64 {
+        col_release_buf(mut state, free_va, prev_va)
+        return MAPI_E_NOT_ENOUGH_MEMORY
+    }
+    if res_va == prev_va || !writable_ptr(res_va, bytes.to_u64()) {
+        if res_va != prev_va { col_release_buf(mut state, free_va, res_va) }
+        col_release_buf(mut state, free_va, prev_va)
+        return MAPI_E_INVALID_PARAMETER
+    }
+    guest_wr_u32(res_va, low_u32(tags.len()))
+    for i in 0u64..tags.len() {
+        guest_wr_u32(res_va + (i + 1u64) * 4u64, tags[i])
+    }
+    let set_hr = match com_method_checked(state, table_va, 7u64) {
+        .Ok(set_m) => {
+            match invoke_fn8(mut state, set_m, table_va, res_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                .Some(rv) => u32_to_hr(rv)
+                .None => MAPI_E_CALL_FAILED
+            }
+        }
+        .Err(e) => e
+    }
+    col_release_buf(mut state, free_va, res_va)
+    col_release_buf(mut state, free_va, prev_va)
+    set_hr
+}

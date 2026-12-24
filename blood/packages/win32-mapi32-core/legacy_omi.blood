@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/{legacy65,omi196}.rs (Wine
+// 12.0-rc2 dlls/{mapi32,mapistub}/*.spec, LGPL-2.1-or-later). Copyright
+// 2001, 2009 CodeWeavers Inc., 2004 Jon Griffiths, 2009 Owen Rudge for
+// CodeWeavers.
+
+/// `FixMAPI` / `FixMAPI@0` (`legacy65.rs`) and Extended MAPI provider dispatch
+/// (`omi196.rs`: `#8`, `PRProviderInit`, `LAUNCHWIZARD`, `LaunchWizard@20`,
+/// `InstallFilterHook@4`, `HrGetOmiProvidersFlags`, `HrGetOmiProvidersFlags@8`,
+/// `HrSetOmiProvidersFlagsInvalid`, `HrSetOmiProvidersFlagsInvalid@4`).
+namespace win32_mapi32_core
+
+priv const MAX_PE_INSPECT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_PE_SECTIONS: u64 = 96u64
+priv const MAX_PE_EXPORTS: u32 = 65_536u32
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const MAX_OMI_PATH_BYTES: u64 = 260u64
+priv const MAX_MSMAPI_VALUES: u32 = 256u32
+priv const KEY_CLIENTS_MAIL: str = "Software\\Clients\\Mail"
+priv const KEY_MSMAPI_APPS: str = "SOFTWARE\\Microsoft\\Windows Messaging Subsystem\\MSMapiApps"
+
+// ---------------------------------------------------------------------------
+// FixMAPI (legacy65.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum MapiDllKind {
+    Stub
+    Client
+}
+
+priv fn pe_read_export_name(bytes: [u8], pe: pe_image.Pe, rva: u32) -> Option<str> {
+    let .Some(off) = pe.rva_to_offset(rva) else { return .None }
+    if off >= bytes.len() { return .None }
+    let max_scan = std.num.min(256u64, bytes.len() - off)
+    let len: i64 = -1i64
+    for i in 0u64..max_scan {
+        if bytes[off + i] == 0u8 {
+            len = i.to_i64()
+            break
+        }
+    }
+    if len < 0i64 { return .None }
+    let ulen = len.to_u64()
+    if !pe_export_span_ok(pe, rva, (ulen + 1u64).to_u32()) { return .None }
+    bytes_to_str_strict(bytes_slice(bytes, off, off + ulen))
+}
+
+priv fn classify_mapi_dll(bytes: [u8]) -> Option<MapiDllKind> {
+    let .Ok(pe) = (try pe_image.Pe.parse(bytes)) else { return .None }
+    let dir = pe.headers.dir(0u64)
+    if !pe.headers.is_dll() || pe.sections.is_empty() || pe.sections.len() > MAX_PE_SECTIONS
+        || dir.size < 40u32 {
+        return .None
+    }
+    let .Some(dir_end) = checked_add32(dir.rva, dir.size) else { return .None }
+    if dir_end > pe.headers.size_of_image || !pe_export_span_ok(pe, dir.rva, dir.size) {
+        return .None
+    }
+    let .Ok(n_funcs) = (try pe.u32_at(dir.rva + 20u32)) else { return .None }
+    let .Ok(n_names) = (try pe.u32_at(dir.rva + 24u32)) else { return .None }
+    if n_funcs == 0u32 || n_funcs > MAX_PE_EXPORTS || n_names == 0u32 || n_names > MAX_PE_EXPORTS {
+        return .None
+    }
+    let .Ok(functions) = (try pe.u32_at(dir.rva + 28u32)) else { return .None }
+    let .Ok(strings) = (try pe.u32_at(dir.rva + 32u32)) else { return .None }
+    let .Ok(indices) = (try pe.u32_at(dir.rva + 36u32)) else { return .None }
+    if !pe_export_span_ok(pe, functions, n_funcs * 4u32)
+        || !pe_export_span_ok(pe, strings, n_names * 4u32)
+        || !pe_export_span_ok(pe, indices, n_names * 2u32) {
+        return .None
+    }
+    let has_ver = false
+    let has_fix = false
+    let has_logon = false
+    for i in 0u32..n_names {
+        let .Ok(idx16) = (try pe.u16_at(indices + i * 2u32)) else { return .None }
+        let idx = idx16.to_u32()
+        if idx >= n_funcs { return .None }
+        let .Ok(target) = (try pe.u32_at(functions + idx * 4u32)) else { return .None }
+        if !pe_export_span_ok(pe, target, 1u32) { return .None }
+        let .Ok(name_rva) = (try pe.u32_at(strings + i * 4u32)) else { return .None }
+        let .Some(name) = pe_read_export_name(bytes, pe, name_rva) else { return .None }
+        if name == "IsEudoraMapiDLL" || name == "MAPIGetNetscapeVersion" { return .None }
+        if name == "GetOutlookVersion" || name == "FixMAPI" || name == "MAPILogon" || name == "MAPILogonEx" {
+            let .Some(sec) = pe.section_for_rva(target) else { return .None }
+            if !sec.is_exec() || (target >= dir.rva && target < dir_end) { return .None }
+            if name == "GetOutlookVersion" { has_ver = true }
+            else if name == "FixMAPI" { has_fix = true }
+            else { has_logon = true }
+        }
+    }
+    if has_ver && has_fix { return .Some(.Stub) }
+    if !has_ver && !has_fix && has_logon { return .Some(.Client) }
+    .None
+}
+
+priv fn fixmapi_read_pe(win_path: str) -> Result<Vec<u8>, u32> needs { Mapi32CoreHost } {
+    match Mapi32CoreHost.vfs_read_file(win_path, MAX_PE_INSPECT_BYTES + 1u64) {
+        .Ok(b) => {
+            if b.is_empty() || b.len() > MAX_PE_INSPECT_BYTES { return .Err(ERROR_BAD_EXE_FORMAT) }
+            .Ok(move b)
+        }
+        .Err(code) => .Err(if code == ERROR_SUCCESS { ERROR_GEN_FAILURE } else { code })
+    }
+}
+
+pub fn fix_mapi() -> u32 needs { Mapi32CoreHost } {
+    let sys_dir = match Mapi32CoreHost.get_system_directory() {
+        .Ok(s) => {
+            if s.is_empty() { return ERROR_GEN_FAILURE }
+            if s.len() >= MAX_OMI_PATH_BYTES { return ERROR_INSUFFICIENT_BUFFER }
+            move s
+        }
+        .Err(code) => return if code == ERROR_SUCCESS { ERROR_GEN_FAILURE } else { code }
+    }
+    match Mapi32CoreHost.reg_value_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Exchange\\Setup", "Services") {
+        .Ok(true) => return ERROR_SUCCESS
+        .Ok(false) => {}
+        .Err(code) => return code
+    }
+    let src_path = "${sys_dir}\\mapistub.dll"
+    let src = match fixmapi_read_pe(src_path) { .Ok(b) => move b, .Err(c) => return c }
+    let .Some(sk) = classify_mapi_dll(src) else { return ERROR_BAD_EXE_FORMAT }
+    if sk != .Stub { return ERROR_BAD_EXE_FORMAT }
+
+    let dest_path = "${sys_dir}\\mapi32.dll"
+    let backup_path = "${sys_dir}\\mapi32x.dll"
+    let preserve = match fixmapi_read_pe(dest_path) {
+        .Ok(old) => {
+            if bytes_eq(old, src) { return ERROR_SUCCESS }
+            if classify_mapi_dll(old) is .Some(ck) {
+                if ck != .Client { return ERROR_NOT_SUPPORTED }
+                true
+            } else {
+                return ERROR_NOT_SUPPORTED
+            }
+        }
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND { false } else { return code }
+        }
+    }
+    let stage_path = "${sys_dir}\\fixmapi.tmp"
+    if Mapi32CoreHost.vfs_write_new_file(stage_path, src) is .Err(code) {
+        Mapi32CoreHost.vfs_delete_file(stage_path)
+        return code
+    }
+    if preserve {
+        if Mapi32CoreHost.vfs_move_file_no_replace(dest_path, backup_path) is .Err(code) {
+            Mapi32CoreHost.vfs_delete_file(stage_path)
+            return code
+        }
+    }
+    if Mapi32CoreHost.vfs_move_file_no_replace(stage_path, dest_path) is .Err(code) {
+        Mapi32CoreHost.vfs_delete_file(stage_path)
+        if preserve {
+            if Mapi32CoreHost.vfs_move_file_no_replace(backup_path, dest_path) is .Err(rerr) {
+                return rerr
+            }
+        }
+        return code
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Extended MAPI provider dispatch (omi196.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum ProviderTargetKind {
+    OutlookLoaded
+    RegistryPath
+    LegacyBackup
+}
+
+@derive(Eq)
+priv struct ProviderTarget {
+    kind: ProviderTargetKind
+    path: str
+}
+
+priv struct LoadedProvider {
+    hmod: u64
+    target: ProviderTarget
+    in_flight: u32
+}
+
+priv fn path_basename(p: str) -> str {
+    let last: i64 = -1i64
+    for i in 0u64..p.len() {
+        let c = p.byte(i)
+        if c == 92u8 || c == 47u8 { last = i.to_i64() }
+    }
+    if last < 0i64 { p.clone() } else { p[(last.to_u64() + 1u64)..p.len()].clone() }
+}
+
+priv fn is_forbidden_provider_path(p: str) -> bool {
+    let t = p.trim()
+    if t.is_empty() || t.len() > MAX_OMI_PATH_BYTES { return true }
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        if c == 0u8 || c < 0x20u8 { return true }
+    }
+    if t.starts_with("\\\\") || t.starts_with("//") { return true }
+    let base = path_basename(t)
+    base.is_empty() || str_eq_ci(base, "mapi32.dll") || str_eq_ci(base, "mapistub.dll")
+}
+
+priv fn is_safe_subkey_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_OMI_PATH_BYTES { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c == 0u8 || c < 0x20u8 || c == 92u8 || c == 47u8 { return false }
+    }
+    true
+}
+
+priv fn omi_reg_query_str(root: u64, subkey: str, val_name: Option<str>, allow_expand: bool) -> Option<str> needs { Mapi32CoreHost } {
+    let .Some(rv) = Mapi32CoreHost.reg_query_string(root, subkey, val_name, allow_expand) else { return .None }
+    if rv.reg_type != REG_SZ && !(allow_expand && rv.reg_type == REG_EXPAND_SZ) { return .None }
+    let raw = rv.text.trim()
+    if raw.is_empty() { return .None }
+    if rv.reg_type == REG_EXPAND_SZ {
+        if raw.len() > MAX_OMI_PATH_BYTES { return .None }
+        let .Some(exp) = Mapi32CoreHost.expand_env_strings(raw) else { return .None }
+        let et = exp.trim()
+        if et.is_empty() || et.len() > MAX_OMI_PATH_BYTES { return .None }
+        return .Some(move et)
+    }
+    if raw.len() > MAX_OMI_PATH_BYTES { return .None }
+    .Some(move raw)
+}
+
+priv fn omi_find_guest_file(file_name: str) -> Option<str> needs { Mapi32CoreHost } {
+    if file_name.contains("\\") || file_name.contains("/") {
+        return if Mapi32CoreHost.vfs_file_exists_regular(file_name) { .Some(file_name.clone()) } else { .None }
+    }
+    if Mapi32CoreHost.get_system_directory() is .Ok(sys) {
+        if !sys.is_empty() && sys.len() < MAX_OMI_PATH_BYTES {
+            let cand = "${sys}\\${file_name}"
+            if Mapi32CoreHost.vfs_file_exists_regular(cand) { return .Some(move cand) }
+        }
+    }
+    if Mapi32CoreHost.get_windows_directory() is .Ok(win) {
+        if !win.is_empty() && win.len() < MAX_OMI_PATH_BYTES {
+            let cand = "${win}\\${file_name}"
+            if Mapi32CoreHost.vfs_file_exists_regular(cand) { return .Some(move cand) }
+        }
+    }
+    if Mapi32CoreHost.vfs_file_exists_regular(file_name) { .Some(file_name.clone()) } else { .None }
+}
+
+priv fn omi_always_needs_msmapi() -> Option<str> needs { Mapi32CoreHost } {
+    let entries = Mapi32CoreHost.reg_enum_values(HKEY_LOCAL_MACHINE, KEY_MSMAPI_APPS, MAX_MSMAPI_VALUES)
+    for i in 0u64..entries.len() {
+        let mname = entries[i].name.clone()
+        if mname.is_empty() || Mapi32CoreHost.get_loaded_module(mname).is_none() { continue }
+        let client = if entries[i].reg_type == REG_SZ { entries[i].text.trim() } else { "" }
+        return .Some(move client)
+    }
+    .None
+}
+
+priv fn omi_f_get_mapi_dll(root: u64, forced: Option<str>) -> Option<str> needs { Mapi32CoreHost } {
+    let client_name = match forced {
+        .Some(f) => {
+            if f.is_empty() { return .None }
+            f.clone()
+        }
+        .None => match omi_reg_query_str(root, KEY_CLIENTS_MAIL, .None, false) {
+            .Some(n) => move n
+            .None => return .None
+        }
+    }
+    if !is_safe_subkey_name(client_name) { return .None }
+    let sub = "${KEY_CLIENTS_MAIL}\\${client_name}"
+    if omi_reg_query_str(root, sub, .Some("DLLPathEx"), true) is .Some(p) {
+        return .Some(move p)
+    }
+    if root == HKEY_CURRENT_USER {
+        return omi_reg_query_str(HKEY_LOCAL_MACHINE, sub, .Some("DLLPathEx"), true)
+    }
+    .None
+}
+
+priv fn omi_resolve_target() -> Option<ProviderTarget> needs { Mapi32CoreHost } {
+    if Mapi32CoreHost.get_main_module_path() is .Some(mp) {
+        if !mp.is_empty() && mp.len() <= MAX_OMI_PATH_BYTES && str_eq_ci(path_basename(mp), "OUTLOOK.EXE") {
+            let names: [str; 3] = ["omi9.dll", "omint.dll", "msmapi32.dll"]
+            for i in 0u64..3u64 {
+                if Mapi32CoreHost.get_loaded_module(names[i]).is_some() {
+                    return .Some(ProviderTarget { kind: .OutlookLoaded, path: names[i].clone() })
+                }
+            }
+        }
+    }
+    let forced = omi_always_needs_msmapi()
+    if forced.is_none() {
+        if omi_reg_query_str(HKEY_LOCAL_MACHINE, KEY_CLIENTS_MAIL, .Some("DLLPathEx"), true) is .Some(direct) {
+            if !is_forbidden_provider_path(direct) && omi_find_guest_file(direct).is_some() {
+                return .Some(ProviderTarget { kind: .RegistryPath, path: move direct })
+            }
+        }
+    }
+    if omi_f_get_mapi_dll(HKEY_CURRENT_USER, forced) is .Some(p) {
+        if !is_forbidden_provider_path(p) {
+            return .Some(ProviderTarget { kind: .RegistryPath, path: move p })
+        }
+        return .None
+    }
+    if omi_f_get_mapi_dll(HKEY_LOCAL_MACHINE, forced) is .Some(p) {
+        if !is_forbidden_provider_path(p) {
+            return .Some(ProviderTarget { kind: .RegistryPath, path: move p })
+        }
+        return .None
+    }
+    if forced.is_some() || omi_find_guest_file("mapisvc.inf").is_some() {
+        if omi_find_guest_file("mapi32x.dll") is .Some(bp) {
+            return .Some(ProviderTarget { kind: .LegacyBackup, path: move bp })
+        }
+    }
+    .None
+}
+
+priv fn verify_provider_pe_bytes(bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_PE_INSPECT_BYTES { return false }
+    let .Ok(pe) = (try pe_image.Pe.parse(bytes)) else { return false }
+    let dir = pe.headers.dir(0u64)
+    if pe.headers.machine != IMAGE_FILE_MACHINE_AMD64
+        || pe.sections.is_empty() || pe.sections.len() > MAX_PE_SECTIONS
+        || dir.size < 40u32 {
+        return false
+    }
+    let .Some(dir_end) = checked_add32(dir.rva, dir.size) else { return false }
+    if dir_end > pe.headers.size_of_image || !pe_export_span_ok(pe, dir.rva, dir.size) { return false }
+    let .Ok(n_funcs) = (try pe.u32_at(dir.rva + 20u32)) else { return false }
+    let .Ok(n_names) = (try pe.u32_at(dir.rva + 24u32)) else { return false }
+    if n_funcs == 0u32 || n_funcs > MAX_PE_EXPORTS || n_names > MAX_PE_EXPORTS { return false }
+    let .Ok(functions) = (try pe.u32_at(dir.rva + 28u32)) else { return false }
+    let .Ok(names) = (try pe.u32_at(dir.rva + 32u32)) else { return false }
+    let .Ok(ordinals) = (try pe.u32_at(dir.rva + 36u32)) else { return false }
+    if !pe_export_span_ok(pe, functions, sat_mul32(n_funcs, 4u32)) { return false }
+    if n_names != 0u32 {
+        if !pe_export_span_ok(pe, names, n_names * 4u32)
+            || !pe_export_span_ok(pe, ordinals, n_names * 2u32) {
+            return false
+        }
+    }
+    let has_exec = for i in 0u32..n_funcs {
+        if (try pe.u32_at(functions + i * 4u32)) is .Ok(rva) {
+            if rva != 0u32 && !(rva >= dir.rva && rva < dir_end) && pe_export_span_ok(pe, rva, 1u32) {
+                if pe.section_for_rva(rva) is .Some(sec) {
+                    if sec.is_exec() { break true }
+                }
+            }
+        }
+    } else { false }
+    let has_fix = false
+    let has_outlook = false
+    for i in 0u32..n_names {
+        let .Ok(ord16) = (try pe.u16_at(ordinals + i * 2u32)) else { return false }
+        if ord16.to_u32() >= n_funcs { return false }
+        let .Ok(name_rva) = (try pe.u32_at(names + i * 4u32)) else { return false }
+        let .Some(name) = pe_read_export_name(bytes, pe, name_rva) else { return false }
+        if name == "FixMAPI" { has_fix = true }
+        else if name == "GetOutlookVersion" { has_outlook = true }
+    }
+    has_exec && !(has_fix && has_outlook)
+}
+
+priv fn omi_acquire_provider(mut state: Mapi32CoreState) -> Option<u64> needs { Mapi32CoreHost } {
+    let target_opt = omi_resolve_target()
+    let stale_hmod: u64 = 0u64
+    if state.omi_provider.clone() is .Some(ex) {
+        if ex.in_flight > 0u32 {
+            if !Mapi32CoreHost.is_provider_module_live(ex.hmod) { return .None }
+            let hmod = ex.hmod
+            state.omi_provider = .Some(LoadedProvider { hmod, target: ex.target, in_flight: ex.in_flight + 1u32 })
+            return .Some(hmod)
+        }
+        if target_opt.clone() is .Some(t) {
+            if t == ex.target && Mapi32CoreHost.is_provider_module_live(ex.hmod) {
+                let hmod = ex.hmod
+                state.omi_provider = .Some(LoadedProvider { hmod, target: ex.target, in_flight: 1u32 })
+                return .Some(hmod)
+            }
+        }
+        stale_hmod = ex.hmod
+        state.omi_provider = .None
+    }
+    if stale_hmod != 0u64 { Mapi32CoreHost.free_provider_module(stale_hmod) }
+    let .Some(target) = target_opt else { return .None }
+    let load_path: str = ""
+    let sys32_fb = false
+    let pin_token: u64 = 0u64
+    match target.kind {
+        .OutlookLoaded => {
+            if Mapi32CoreHost.get_loaded_module(target.path).is_none() { return .None }
+            load_path = target.path.clone()
+        }
+        .RegistryPath => {
+            if is_forbidden_provider_path(target.path) { return .None }
+            let .Some(dp) = omi_find_guest_file(target.path) else { return .None }
+            let .Some(pin) = Mapi32CoreHost.pin_and_read_provider(dp, MAX_PE_INSPECT_BYTES) else { return .None }
+            let ok = verify_provider_pe_bytes(pin.bytes)
+            if !ok {
+                Mapi32CoreHost.unpin_provider(pin.token)
+                return .None
+            }
+            load_path = move dp
+            pin_token = pin.token
+        }
+        .LegacyBackup => {
+            if is_forbidden_provider_path(target.path) { return .None }
+            let .Some(pin) = Mapi32CoreHost.pin_and_read_provider(target.path, MAX_PE_INSPECT_BYTES) else { return .None }
+            let ok = verify_provider_pe_bytes(pin.bytes)
+            if !ok {
+                Mapi32CoreHost.unpin_provider(pin.token)
+                return .None
+            }
+            load_path = target.path.clone()
+            sys32_fb = true
+            pin_token = pin.token
+        }
+    }
+    let hmod_opt = Mapi32CoreHost.load_provider_module(load_path, sys32_fb, pin_token)
+    if pin_token != 0u64 { Mapi32CoreHost.unpin_provider(pin_token) }
+    let .Some(hmod) = hmod_opt else { return .None }
+    if hmod == 0u64 { return .None }
+    if state.omi_provider.clone() is .Some(ex) {
+        if (ex.in_flight > 0u32 || ex.target == target) && Mapi32CoreHost.is_provider_module_live(ex.hmod) {
+            Mapi32CoreHost.free_provider_module(hmod)
+            let eh = ex.hmod
+            state.omi_provider = .Some(LoadedProvider { hmod: eh, target: ex.target, in_flight: ex.in_flight + 1u32 })
+            return .Some(eh)
+        }
+        Mapi32CoreHost.free_provider_module(ex.hmod)
+    }
+    state.omi_provider = .Some(LoadedProvider { hmod, target: move target, in_flight: 1u32 })
+    .Some(hmod)
+}
+
+priv fn omi_release_in_flight(mut state: Mapi32CoreState, hmod: u64) needs { Mapi32CoreHost } {
+    if state.omi_provider.clone() is .Some(ex) {
+        if ex.hmod == hmod && ex.in_flight > 0u32 {
+            state.omi_provider = .Some(LoadedProvider { hmod: ex.hmod, target: ex.target, in_flight: ex.in_flight - 1u32 })
+            return
+        }
+    }
+    // Cached provider changed while in flight; drop extra handle if needed.
+    if hmod != 0u64 {
+        let still_cached = if state.omi_provider is .Some(c) { c.hmod == hmod } else { false }
+        if !still_cached { Mapi32CoreHost.free_provider_module(hmod) }
+    }
+}
+
+priv fn omi_resolve_proc(
+    mut state: Mapi32CoreState,
+    name: Option<str>,
+    ord: u16,
+) -> Option<(u64, u64)> needs { Mapi32CoreHost } {
+    let .Some(hmod) = omi_acquire_provider(mut state) else { return .None }
+    let .Some(proc) = Mapi32CoreHost.get_provider_proc(hmod, name, ord) else {
+        omi_release_in_flight(mut state, hmod)
+        return .None
+    }
+    if !Mapi32CoreHost.is_valid_provider_proc(hmod, proc) {
+        omi_release_in_flight(mut state, hmod)
+        return .None
+    }
+    .Some((hmod, proc))
+}
+
+pub fn omi_forward5(
+    mut state: Mapi32CoreState,
+    name: Option<str>,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(pair) = omi_resolve_proc(mut state, name, ord) else { return E_FAIL }
+    let rv = invoke_fn8(mut state, pair.1, a0, a1, a2, a3, a4, 0u64, 0u64, 0u64)
+    omi_release_in_flight(mut state, pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+pub fn hr_get_omi_providers_flags(
+    mut state: Mapi32CoreState,
+    dw_flags: u64,
+    lpdw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(pair) = omi_resolve_proc(mut state, .Some("HrGetOmiProvidersFlags"), 0u16) else { return E_FAIL }
+    if lpdw_flags != 0u64 && !writable_ptr(lpdw_flags, 4u64) {
+        omi_release_in_flight(mut state, pair.0)
+        return E_INVALIDARG
+    }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight(mut state, pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn8(mut state, pair.1, dw_flags, lpdw_flags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    omi_release_in_flight(mut state, pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+pub fn hr_set_omi_providers_flags_invalid(
+    mut state: Mapi32CoreState,
+    dw_flags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(pair) = omi_resolve_proc(mut state, .Some("HrSetOmiProvidersFlagsInvalid"), 0u16) else { return E_FAIL }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight(mut state, pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn8(mut state, pair.1, dw_flags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    omi_release_in_flight(mut state, pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}
+
+pub fn pr_provider_init(
+    mut state: Mapi32CoreState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(pair) = omi_resolve_proc(mut state, .Some("PRProviderInit"), 0u16) else { return E_FAIL }
+    let lpul_ver = a.arg(7u64)
+    let lpp_prov = a.arg(8u64)
+    if (lpul_ver != 0u64 && !writable_ptr(lpul_ver, 4u64))
+        || (lpp_prov != 0u64 && !writable_ptr(lpp_prov, 8u64)) {
+        omi_release_in_flight(mut state, pair.0)
+        return E_INVALIDARG
+    }
+    if !Mapi32CoreHost.is_valid_provider_proc(pair.0, pair.1) {
+        omi_release_in_flight(mut state, pair.0)
+        return E_FAIL
+    }
+    let rv = invoke_fn9(
+        mut state, pair.1,
+        a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+        a.arg(4u64), a.u32(5u64).to_u64(), a.u32(6u64).to_u64(),
+        lpul_ver, lpp_prov,
+    )
+    omi_release_in_flight(mut state, pair.0)
+    match rv { .Some(v) => u32_to_hr(v), .None => E_FAIL }
+}

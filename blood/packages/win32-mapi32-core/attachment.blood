@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/fill/attachment.rs, fill.rs,
+// fill/asynchronous.rs, and ole_storage/ole_stream.rs (Wine 12.0-rc2
+// mapi32.spec ord 194, include/objidl.idl, dlls/ole32/storage32.c,
+// LGPL-2.1-or-later). Copyright 1999 Francis Beaudet, Sylvain St-Germain,
+// Thuy Nguyen, Paul Quinn, 2002 Ove Kaaven, 2003 Alexandre Julliard,
+// 2005 Mike McCormack, 2005 Robert Shearman.
+
+/// `HrIStorageFromStream@16` (ordinal 194): strict MS-CFB v3/v4 preflight
+/// validation, offset-translating `Window` `ILockBytes` (10 slots), and
+/// read-only attachment `IStorage` (18 slots) / `IStream` (14 slots) views.
+namespace win32_mapi32_core
+
+priv const STGSTRM_CURRENT: u32 = 0x1000_0000u32
+priv const STGSTRM_MODIFY: u32 = 0x2u32
+priv const STGSTRM_CREATE: u32 = 0x1000u32
+priv const STATSTG_SIZE: u64 = 80u64
+priv const STGTY_LOCKBYTES: u32 = 3u32
+priv const STATFLAG_NONAME: u32 = 1u32
+
+priv const CFB_SECTOR: u64 = 512u64
+priv const CFB_V4_SECTOR: u64 = 4096u64
+priv const MAX_CFB: u64 = (109u64 * 128u64 + 1u64) * CFB_SECTOR
+priv const MAX_CFB_V4: u64 = 109u64 * 127u64 * CFB_SECTOR
+priv const CFB_END: u32 = 0xFFFF_FFFEu32
+priv const CFB_FREE: u32 = 0xFFFF_FFFFu32
+priv const CFB_FAT_SECT: u32 = 0xFFFF_FFFDu32
+priv const CFB_MAX_DEPTH: u64 = 128u64
+priv const I64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy)
+priv struct AttOwnerObj {
+    refs: u32
+    owner_va: u64
+}
+
+priv struct AttWindowObj {
+    va: u64
+    refs: u32
+    is_stream: bool
+    backing_va: u64
+    base: u64
+    initial: Option<Vec<u8>>
+    busy: bool
+}
+
+@derive(Copy)
+priv struct AttViewObj {
+    va: u64
+    refs: u32
+    is_storage: bool
+    owner_id: u32
+    mode: u32
+    delegate_va: u64
+}
+
+// ---------------------------------------------------------------------------
+// Strict MS-CFB v3/v4 preflight validator
+// ---------------------------------------------------------------------------
+
+priv fn cfb_validate_chain(next: [u32], mut used: Vec<bool>, start: u32) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = []
+    let cur = start
+    while cur != CFB_END {
+        let id = cur.to_u64()
+        if id >= used.len() || id >= next.len() || used[id] { return .None }
+        used[id] = true
+        ids.push(id)
+        cur = next[id]
+    }
+    .Some(move ids)
+}
+
+priv fn cfb_check_stream_chain(next: [u32], mut used: Vec<bool>, start: u32, size: u64, stride: u64) -> bool {
+    if size == 0u64 && (start == CFB_END || start == CFB_FREE) { return true }
+    let .Some(ids) = cfb_validate_chain(next, mut used, start) else { return false }
+    let want = (size + stride - 1u64) / stride
+    ids.len() == want
+}
+
+priv fn validate_compound_cfb(bytes: [u8]) -> bool {
+    if bytes.len() < CFB_SECTOR { return false }
+    let magic: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0u64..8u64 { if bytes[i] != magic[i] { return false } }
+    for i in 8u64..0x18u64 { if bytes[i] != 0u8 { return false } }
+    let dir_cnt = rd_u32_le(bytes, 0x28u64).to_u64()
+    let major = rd_u16_le(bytes, 0x1Au64)
+    if rd_u16_le(bytes, 0x1Cu64) != 0xFFFEu16 || rd_u16_le(bytes, 0x20u64) != 6u16 { return false }
+    let sshift = rd_u16_le(bytes, 0x1Eu64)
+    let ssz: u64 = if major == 3u16 && sshift == 9u16 && dir_cnt == 0u64 && bytes.len() <= MAX_CFB {
+        CFB_SECTOR
+    } else if major == 4u16 && sshift == 12u16 && dir_cnt > 0u64 && bytes.len() <= MAX_CFB_V4 {
+        CFB_V4_SECTOR
+    } else {
+        return false
+    }
+    for i in 0x22u64..0x28u64 { if bytes[i] != 0u8 { return false } }
+    let difat_first = rd_u32_le(bytes, 0x44u64)
+    if rd_u32_le(bytes, 0x38u64) != 4096u32
+        || (difat_first != CFB_END && difat_first != CFB_FREE)
+        || rd_u32_le(bytes, 0x48u64) != 0u32 {
+        return false
+    }
+    if bytes.len() < ssz || (bytes.len() % ssz) != 0u64 { return false }
+    for i in CFB_SECTOR..ssz { if bytes[i] != 0u8 { return false } }
+    let count = bytes.len() / ssz - 1u64
+    let entries = ssz / 4u64
+    let fat_cnt = rd_u32_le(bytes, 0x2Cu64).to_u64()
+    if fat_cnt == 0u64 || fat_cnt > 109u64 || fat_cnt * entries < count { return false }
+    let fat_used: Vec<bool> = []
+    for _ in 0u64..count { fat_used.push(false) }
+    let fat_next: Vec<u32> = Vec.with_capacity(fat_cnt * entries)
+    for i in 0u64..fat_cnt {
+        let sid = rd_u32_le(bytes, 0x4Cu64 + i * 4u64).to_u64()
+        if sid >= count || fat_used[sid] { return false }
+        fat_used[sid] = true
+        let base = (sid + 1u64) * ssz
+        for j in 0u64..entries { fat_next.push(rd_u32_le(bytes, base + j * 4u64)) }
+    }
+    for i in 0u64..count {
+        if fat_used[i] && fat_next[i] != CFB_FAT_SECT { return false }
+    }
+    let .Some(dirs) = cfb_validate_chain(fat_next, mut fat_used, rd_u32_le(bytes, 0x30u64)) else { return false }
+    if (dir_cnt != 0u64 && dir_cnt != dirs.len()) || dirs.is_empty() { return false }
+    let per_sec = ssz / 128u64
+    let total_dirs = dirs.len() * per_sec
+    let root_off = (dirs[0u64] + 1u64) * ssz
+    if bytes[root_off + 0x42u64] != 5u8 || bytes[root_off + 0x43u64] > 1u8 { return false }
+    if rd_u16_le(bytes, root_off + 0x40u64) != 22u16 { return false }
+    let rlabel = "Root Entry"
+    for i in 0u64..10u64 {
+        if rd_u16_le(bytes, root_off + i * 2u64) != rlabel.byte(i).to_u16() { return false }
+    }
+    if rd_u16_le(bytes, root_off + 20u64) != 0u16 { return false }
+    if rd_u32_le(bytes, root_off + 0x44u64) != CFB_FREE || rd_u32_le(bytes, root_off + 0x48u64) != CFB_FREE { return false }
+    let mini_sz = if ssz == CFB_SECTOR { rd_u32_le(bytes, root_off + 0x78u64).to_u64() } else { rd_u64_le(bytes, root_off + 0x78u64) }
+    if mini_sz > MAX_CFB || (mini_sz % 64u64) != 0u64 { return false }
+    if !cfb_check_stream_chain(fat_next, mut fat_used, rd_u32_le(bytes, root_off + 0x74u64), mini_sz, ssz) { return false }
+    let .Some(mini_ids) = cfb_validate_chain(fat_next, mut fat_used, rd_u32_le(bytes, 0x3Cu64)) else { return false }
+    if mini_ids.len() != rd_u32_le(bytes, 0x40u64).to_u64() || mini_sz > mini_ids.len() * entries * 64u64 { return false }
+    let mini_next: Vec<u32> = Vec.with_capacity(mini_ids.len() * entries)
+    for i in 0u64..mini_ids.len() {
+        let base = (mini_ids[i] + 1u64) * ssz
+        for j in 0u64..entries { mini_next.push(rd_u32_le(bytes, base + j * 4u64)) }
+    }
+    let mini_used: Vec<bool> = []
+    for _ in 0u64..(mini_sz / 64u64) { mini_used.push(false) }
+    let seen: Vec<bool> = []
+    for _ in 0u64..total_dirs { seen.push(false) }
+    seen[0u64] = true
+    let st_idx: Vec<u32> = [rd_u32_le(bytes, root_off + 0x4Cu64)]
+    let st_par: Vec<u64> = [0u64]
+    let st_dep: Vec<u64> = [1u64]
+    let names_seen: Set<str> = Set.new()
+    while !st_idx.is_empty() {
+        let .Ok(idx32) = (try st_idx.pop()) else { break }
+        let .Ok(par) = (try st_par.pop()) else { break }
+        let .Ok(dep) = (try st_dep.pop()) else { break }
+        if idx32 == CFB_FREE { continue }
+        let idx = idx32.to_u64()
+        if dep > CFB_MAX_DEPTH || idx >= total_dirs || seen[idx] { return false }
+        seen[idx] = true
+        let eoff = (dirs[idx / per_sec] + 1u64) * ssz + (idx % per_sec) * 128u64
+        if bytes[eoff + 0x43u64] > 1u8 { return false }
+        let nlen = rd_u16_le(bytes, eoff + 0x40u64).to_u64()
+        if nlen < 4u64 || nlen > 64u64 || (nlen % 2u64) != 0u64 { return false }
+        if bytes[eoff + nlen - 2u64] != 0u8 || bytes[eoff + nlen - 1u64] != 0u8 { return false }
+        let .Some(nu) = le_bytes_to_u16_units(bytes_slice(bytes, eoff, eoff + nlen - 2u64)) else { return false }
+        let .Some(ns) = utf16_units_to_str_strict(nu) else { return false }
+        for k in 0u64..ns.len() {
+            let ch = ns.byte(k)
+            if ch == 0u8 || ch == 47u8 || ch == 92u8 || ch == 58u8 || ch == 33u8 { return false }
+        }
+        let uniq = "${par}/${str_to_ascii_upper(ns)}"
+        if !names_seen.insert(move uniq) { return false }
+        st_idx.push(rd_u32_le(bytes, eoff + 0x44u64))
+        st_par.push(par)
+        st_dep.push(dep + 1u64)
+        st_idx.push(rd_u32_le(bytes, eoff + 0x48u64))
+        st_par.push(par)
+        st_dep.push(dep + 1u64)
+        let ety = bytes[eoff + 0x42u64]
+        if ety == 1u8 {
+            for k in 0x74u64..0x80u64 { if bytes[eoff + k] != 0u8 { return false } }
+            st_idx.push(rd_u32_le(bytes, eoff + 0x4Cu64))
+            st_par.push(idx)
+            st_dep.push(dep + 1u64)
+        } else if ety == 2u8 {
+            if rd_u32_le(bytes, eoff + 0x4Cu64) != CFB_FREE { return false }
+            for k in 0x50u64..0x60u64 { if bytes[eoff + k] != 0u8 { return false } }
+            let st_sz = if ssz == CFB_SECTOR { rd_u32_le(bytes, eoff + 0x78u64).to_u64() } else { rd_u64_le(bytes, eoff + 0x78u64) }
+            if st_sz > MAX_CFB { return false }
+            let st_start = rd_u32_le(bytes, eoff + 0x74u64)
+            if st_sz < 4096u64 {
+                if !cfb_check_stream_chain(mini_next, mut mini_used, st_start, st_sz, 64u64) { return false }
+            } else {
+                if !cfb_check_stream_chain(fat_next, mut fat_used, st_start, st_sz, ssz) { return false }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Backing helpers & Window ILockBytes
+// ---------------------------------------------------------------------------
+
+priv fn att_count_clear(out_va: u64, val: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if out_va != 0u64 {
+        if !writable_ptr(out_va, 4u64) { return .Err(STG_E_INVALIDPOINTER) }
+        guest_wr_u32(out_va, val)
+    }
+    .Ok(())
+}
+
+priv fn att_backing_stat_size(
+    mut state: Mapi32CoreState,
+    is_stream: bool,
+    backing_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let sc = scratch_alloc(mut state, STATSTG_SIZE)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let slot = if is_stream { 12u64 } else { 9u64 }
+    let res = val_call(mut state, backing_va, slot, sc, STATFLAG_NONAME.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    let sz = guest_rd_u64(sc + 16u64) ?? 0u64
+    scratch_free(mut state, sc)
+    if res is .Err(hr) { return .Err(hr) }
+    .Ok(sz)
+}
+
+priv fn att_backing_transfer(
+    mut state: Mapi32CoreState,
+    is_stream: bool,
+    backing_va: u64,
+    write: bool,
+    offset: u64,
+    data_va: u64,
+    size: u32,
+) -> Result<(i32, u32), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let done_va = scratch_alloc(mut state, 8u64)
+    if done_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_wr_u32(done_va, 0u32)
+    let slot = if write { 4u64 } else { 3u64 }
+    let res = if !is_stream {
+        val_call(mut state, backing_va, slot, offset, data_va, size.to_u64(), done_va, 0u64, 0u64, 0u64)
+    } else {
+        if offset > I64_MAX_U64 {
+            scratch_free(mut state, done_va)
+            return .Err(E_INVALIDARG)
+        }
+        if val_call(mut state, backing_va, 5u64, offset, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) is .Err(hr) {
+            scratch_free(mut state, done_va)
+            return .Err(hr)
+        }
+        val_call(mut state, backing_va, slot, data_va, size.to_u64(), done_va, 0u64, 0u64, 0u64, 0u64)
+    }
+    let done = guest_rd_u32(done_va)
+    scratch_free(mut state, done_va)
+    let hr = match res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if done > size { return .Err(E_UNEXPECTED) }
+    .Ok((hr, done))
+}
+
+priv fn att_win_add_ref(mut state: Mapi32CoreState, id: u32) -> u32 {
+    let .Some(w) = state.att_wins.remove(id) else { return 0u32 }
+    w.refs += 1u32
+    let r = w.refs
+    state.att_wins.insert(id, move w)
+    r
+}
+
+priv fn att_win_release(mut state: Mapi32CoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(w) = state.att_wins.remove(id) else { return 0u32 }
+    if w.refs > 1u32 {
+        w.refs -= 1u32
+        let r = w.refs
+        state.att_wins.insert(id, move w)
+        return r
+    }
+    free_com_obj(mut state, w.va)
+    let _ = com_call_release(mut state, w.backing_va)
+    0u32
+}
+
+priv fn att_owner_release(mut state: Mapi32CoreState, owner_id: u32) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(ow) = state.att_owners.remove(owner_id) else { return }
+    if ow.refs > 1u32 {
+        ow.refs -= 1u32
+        state.att_owners.insert(owner_id, move ow)
+        return
+    }
+    let _ = com_call_release(mut state, ow.owner_va)
+}
+
+priv fn att_view_create(
+    mut state: Mapi32CoreState,
+    is_storage: bool,
+    owner_id: u32,
+    mode: u32,
+    delegate_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ow) = state.att_owners.remove(owner_id) else { return .None }
+    let id = alloc_id(mut state)
+    let kind = if is_storage { KIND_ATT_STG } else { KIND_ATT_STM }
+    let vt = if is_storage { VT_ATT_STG_BASE } else { VT_ATT_STM_BASE }
+    let .Some(va) = alloc_com_obj(mut state, kind, id, vt) else {
+        state.att_owners.insert(owner_id, move ow)
+        return .None
+    }
+    ow.refs += 1u32
+    state.att_owners.insert(owner_id, move ow)
+    state.att_views.insert(id, AttViewObj { va, refs: 1u32, is_storage, owner_id, mode, delegate_va })
+    .Some(va)
+}
+
+priv fn att_make_attachment(
+    mut state: Mapi32CoreState,
+    owner_va: u64,
+    actual_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let oid = alloc_id(mut state)
+    state.att_owners.insert(oid, AttOwnerObj { refs: 0u32, owner_va })
+    let .Some(va) = att_view_create(mut state, true, oid, 0x10u32, actual_va) else {
+        let _ = state.att_owners.remove(oid)
+        let _ = com_call_release(mut state, actual_va)
+        let _ = com_call_release(mut state, owner_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    .Ok(va)
+}
+
+priv fn att_read_image(
+    mut state: Mapi32CoreState,
+    is_stream: bool,
+    backing_va: u64,
+    base: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let total = match att_backing_stat_size(mut state, is_stream, backing_va) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let .Some(length) = checked_sub64(total, base) else { return .Err(STG_E_SEEKERROR) }
+    if length < CFB_SECTOR || length > MAX_CFB { return .Err(STG_E_INVALIDHEADER) }
+    let buf_va = scratch_alloc(mut state, length)
+    if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let rres = att_backing_transfer(mut state, is_stream, backing_va, false, base, buf_va, low_u32(length))
+    if is_stream {
+        let restore = val_call(mut state, backing_va, 5u64, base, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if rres.is_ok() {
+            if restore is .Err(hr) {
+                scratch_free(mut state, buf_va)
+                return .Err(hr)
+            }
+        }
+    }
+    let pair = match rres {
+        .Ok(v) => v
+        .Err(hr) => {
+            scratch_free(mut state, buf_va)
+            return .Err(hr)
+        }
+    }
+    if pair.1.to_u64() != length {
+        scratch_free(mut state, buf_va)
+        return .Err(STG_E_READFAULT)
+    }
+    let bytes = guest_read_vec(buf_va, length)
+    scratch_free(mut state, buf_va)
+    .Ok(move bytes)
+}
+
+pub fn hr_istorage_from_stream(
+    mut state: Mapi32CoreState,
+    input: u64,
+    iid_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let allowed = STGSTRM_CURRENT | STGSTRM_MODIFY | STGSTRM_CREATE
+    if input == 0u64 || (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return E_INVALIDARG }
+    let iid = if iid_va == 0u64 {
+        IID_ISTREAM
+    } else if readable_ptr(iid_va, 16u64) {
+        let .Some(g) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+        g
+    } else {
+        return E_INVALIDARG
+    }
+    if iid != IID_ISTREAM && iid != IID_ILOCKBYTES { return E_NOINTERFACE }
+    let is_stream = iid == IID_ISTREAM
+    if !is_stream && (flags & STGSTRM_CURRENT) != 0u32 { return MAPI_E_NO_SUPPORT }
+    if com_method_checked(state, input, 0u64) is .Err(hr) { return hr }
+    let sc = scratch_alloc(mut state, 32u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid(sc, iid)
+    guest_wr_u64(sc + 16u64, 0u64)
+    guest_wr_u64(sc + 24u64, 0u64)
+    let qres = val_call(mut state, input, 0u64, sc, sc + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let raw = guest_rd_u64(sc + 16u64) ?? 0u64
+    if qres is .Err(hr) {
+        scratch_free(mut state, sc)
+        return hr
+    }
+    if raw == 0u64 {
+        scratch_free(mut state, sc)
+        return E_UNEXPECTED
+    }
+    let base: u64 = 0u64
+    if is_stream {
+        let origin: u64 = if (flags & STGSTRM_CURRENT) != 0u32 { 1u64 } else { 0u64 }
+        let sres = val_call(mut state, raw, 5u64, 0u64, origin, sc + 24u64, 0u64, 0u64, 0u64, 0u64)
+        base = guest_rd_u64(sc + 24u64) ?? 0u64
+        scratch_free(mut state, sc)
+        if sres is .Err(hr) {
+            let _ = com_call_release(mut state, raw)
+            return hr
+        }
+        if base > I64_MAX_U64 || (origin == 0u64 && base != 0u64) {
+            let _ = com_call_release(mut state, raw)
+            return STG_E_SEEKERROR
+        }
+    } else {
+        scratch_free(mut state, sc)
+    }
+
+    if (flags & (STGSTRM_MODIFY | STGSTRM_CREATE)) != 0u32 {
+        let flush_slot = if is_stream { 8u64 } else { 5u64 }
+        if com_method_checked(state, raw, 4u64) is .Err(hr) {
+            let _ = com_call_release(mut state, raw)
+            return hr
+        }
+        if com_method_checked(state, raw, 6u64) is .Err(hr) {
+            let _ = com_call_release(mut state, raw)
+            return hr
+        }
+        if com_method_checked(state, raw, flush_slot) is .Err(hr) {
+            let _ = com_call_release(mut state, raw)
+            return hr
+        }
+        let initial: Option<Vec<u8>> = if (flags & STGSTRM_CREATE) != 0u32 {
+            .None
+        } else {
+            let bytes = match att_read_image(mut state, is_stream, raw, base) {
+                .Ok(b) => move b
+                .Err(hr) => {
+                    let _ = com_call_release(mut state, raw)
+                    return hr
+                }
+            }
+            if !validate_compound_cfb(bytes) {
+                let _ = com_call_release(mut state, raw)
+                return STG_E_INVALIDHEADER
+            }
+            .Some(move bytes)
+        }
+        let wid = alloc_id(mut state)
+        let .Some(wva) = alloc_com_obj(mut state, KIND_ATT_WIN, wid, VT_ATT_WIN_BASE) else {
+            let _ = com_call_release(mut state, raw)
+            return E_OUTOFMEMORY
+        }
+        state.att_wins.insert(wid, AttWindowObj {
+            va: wva, refs: 1u32, is_stream, backing_va: raw, base, initial: move initial, busy: false,
+        })
+        let sres = if (flags & STGSTRM_CREATE) != 0u32 {
+            Mapi32CoreHost.stg_create_docfile_on_ilockbytes(wva, 0x1012u32)
+        } else {
+            Mapi32CoreHost.stg_open_storage_on_ilockbytes(wva, 0x12u32)
+        }
+        if sres.hr < 0i32 || sres.ptr == 0u64 {
+            let _ = att_win_release(mut state, wid)
+            return if sres.hr < 0i32 { sres.hr } else { E_UNEXPECTED }
+        }
+        if state.att_wins.remove(wid) is .Some(w) {
+            w.initial = .None
+            state.att_wins.insert(wid, move w)
+        }
+        let storage_va = if (flags & STGSTRM_MODIFY) != 0u32 {
+            let _ = att_win_release(mut state, wid)
+            sres.ptr
+        } else {
+            match att_make_attachment(mut state, wva, sres.ptr) {
+                .Ok(v) => v
+                .Err(hr) => return hr
+            }
+        }
+        if !writable_ptr(out_va, 8u64) {
+            let _ = com_call_release(mut state, storage_va)
+            return E_POINTER
+        }
+        guest_wr_u64(out_va, storage_va)
+        return S_OK
+    }
+
+    let bytes = match att_read_image(mut state, is_stream, raw, base) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            let _ = com_call_release(mut state, raw)
+            return hr
+        }
+    }
+    if !validate_compound_cfb(bytes) {
+        let _ = com_call_release(mut state, raw)
+        return STG_E_INVALIDHEADER
+    }
+    let dres = Mapi32CoreHost.stg_deserialize_compound(bytes)
+    if dres.hr < 0i32 || dres.ptr == 0u64 {
+        let _ = com_call_release(mut state, raw)
+        if dres.hr == CONVERT10_E_STG_FMT { return STG_E_INVALIDHEADER }
+        return if dres.hr < 0i32 { dres.hr } else { E_UNEXPECTED }
+    }
+    let storage_va = match att_make_attachment(mut state, raw, dres.ptr) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !writable_ptr(out_va, 8u64) {
+        let _ = com_call_release(mut state, storage_va)
+        return E_POINTER
+    }
+    guest_wr_u64(out_va, storage_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Window ILockBytes vtable dispatch (10 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_att_win_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let this = a.arg(0u64)
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(E_INVALIDARG) }
+    if face.kind != KIND_ATT_WIN { return hr_ret(E_INVALIDARG) }
+    let id = face.id
+    if slot == 0u64 {
+        let iid_va = a.arg(1u64)
+        let out_va = a.arg(2u64)
+        if !writable_ptr(out_va, 8u64) { return hr_ret(E_POINTER) }
+        write_null_out(out_va)
+        if !readable_ptr(iid_va, 16u64) { return hr_ret(E_POINTER) }
+        let .Some(g) = guest_read_guid(iid_va) else { return hr_ret(E_POINTER) }
+        if g == IID_IUNKNOWN || g == IID_ILOCKBYTES {
+            let _ = att_win_add_ref(mut state, id)
+            guest_wr_u64(out_va, this)
+            return hr_ret(S_OK)
+        }
+        return hr_ret(E_NOINTERFACE)
+    }
+    if slot == 1u64 { return att_win_add_ref(mut state, id).to_u64() }
+    if slot == 2u64 { return att_win_release(mut state, id).to_u64() }
+    if slot == 7u64 || slot == 8u64 { return hr_ret(STG_E_INVALIDFUNCTION) }
+    let .Some(w) = state.att_wins.remove(id) else { return hr_ret(E_UNEXPECTED) }
+    if w.busy {
+        state.att_wins.insert(id, move w)
+        return hr_ret(STG_E_INUSE)
+    }
+    let is_stream = w.is_stream
+    let backing_va = w.backing_va
+    let base = w.base
+    let initial = w.initial.clone()
+    w.busy = true
+    w.refs += 1u32
+    state.att_wins.insert(id, move w)
+
+    let hr: i32 = if slot == 3u64 {
+        // ReadAt
+        let offset = a.arg(1u64)
+        let data_va = a.arg(2u64)
+        let size = a.u32(3u64)
+        let done_va = a.arg(4u64)
+        if att_count_clear(done_va, 0u32) is .Err(e) {
+            e
+        } else if size != 0u32 && !writable_ptr(data_va, size.to_u64()) {
+            STG_E_INVALIDPOINTER
+        } else if initial is .Some(bytes) {
+            let start = std.num.min(offset, bytes.len())
+            let n = std.num.min(size.to_u64(), bytes.len() - start)
+            if n > 0u64 { guest_write_slice(data_va, bytes_slice(bytes, start, start + n)) }
+            match att_count_clear(done_va, low_u32(n)) {
+                .Ok(()) => if n == size.to_u64() { S_OK } else { S_FALSE }
+                .Err(e) => e
+            }
+        } else {
+            match checked_add64(offset, base) {
+                .Some(abs) => match att_backing_transfer(mut state, is_stream, backing_va, false, abs, data_va, size) {
+                    .Ok(p) => match att_count_clear(done_va, p.1) { .Ok(()) => p.0, .Err(e) => e }
+                    .Err(e) => e
+                }
+                .None => STG_E_SEEKERROR
+            }
+        }
+    } else if slot == 4u64 {
+        // WriteAt
+        let offset = a.arg(1u64)
+        let data_va = a.arg(2u64)
+        let size = a.u32(3u64)
+        let done_va = a.arg(4u64)
+        if att_count_clear(done_va, 0u32) is .Err(e) {
+            e
+        } else if size != 0u32 && !readable_ptr(data_va, size.to_u64()) {
+            STG_E_INVALIDPOINTER
+        } else {
+            match checked_add64(offset, size.to_u64()) {
+                .Some(end) => {
+                    if end > MAX_CFB || checked_add64(base, end).is_none() {
+                        STG_E_MEDIUMFULL
+                    } else {
+                        match att_backing_transfer(mut state, is_stream, backing_va, true, base + offset, data_va, size) {
+                            .Ok(p) => match att_count_clear(done_va, p.1) { .Ok(()) => p.0, .Err(e) => e }
+                            .Err(e) => e
+                        }
+                    }
+                }
+                .None => STG_E_MEDIUMFULL
+            }
+        }
+    } else if slot == 5u64 {
+        let fslot = if is_stream { 8u64 } else { 5u64 }
+        match val_call(mut state, backing_va, fslot, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Ok(v) => v
+            .Err(e) => e
+        }
+    } else if slot == 6u64 {
+        let size = a.arg(1u64)
+        if size > MAX_CFB {
+            STG_E_MEDIUMFULL
+        } else {
+            match checked_add64(base, size) {
+                .Some(tot) => match val_call(mut state, backing_va, 6u64, tot, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                    .Ok(v) => v
+                    .Err(e) => e
+                }
+                .None => STG_E_MEDIUMFULL
+            }
+        }
+    } else if slot == 9u64 {
+        let out_va = a.arg(1u64)
+        if !writable_ptr(out_va, STATSTG_SIZE) {
+            STG_E_INVALIDPOINTER
+        } else {
+            let sz_res: Result<u64, i32> = if initial is .Some(bytes) {
+                .Ok(bytes.len())
+            } else {
+                match att_backing_stat_size(mut state, is_stream, backing_va) {
+                    .Ok(tot) => match checked_sub64(tot, base) { .Some(v) => .Ok(v), .None => .Err(STG_E_SEEKERROR) }
+                    .Err(e) => .Err(e)
+                }
+            }
+            match sz_res {
+                .Ok(sz) => {
+                    if !writable_ptr(out_va, STATSTG_SIZE) {
+                        STG_E_INVALIDPOINTER
+                    } else {
+                        guest_zero(out_va, STATSTG_SIZE)
+                        guest_wr_u32(out_va + 8u64, STGTY_LOCKBYTES)
+                        guest_wr_u64(out_va + 16u64, sz)
+                        S_OK
+                    }
+                }
+                .Err(e) => e
+            }
+        }
+    } else {
+        STG_E_INVALIDFUNCTION
+    }
+
+    if state.att_wins.remove(id) is .Some(w2) {
+        w2.busy = false
+        state.att_wins.insert(id, move w2)
+    }
+    let _ = att_win_release(mut state, id)
+    hr_ret(hr)
+}
+
+// ---------------------------------------------------------------------------
+// Read-only Attachment IStorage / IStream view dispatch
+// ---------------------------------------------------------------------------
+
+priv fn att_read_mode(mode: u32) -> Result<(), i32> {
+    if (mode & 3u32) != 0u32 { return .Err(STG_E_ACCESSDENIED) }
+    if mode != 0u32 && mode != 0x10u32 && mode != 0x20u32 && mode != 0x30u32 && mode != 0x40u32 {
+        return .Err(STG_E_INVALIDFLAG)
+    }
+    .Ok(())
+}
+
+priv fn att_open_child(
+    mut state: Mapi32CoreState,
+    v: AttViewObj,
+    child_is_stg: bool,
+    name_va: u64,
+    mode: u32,
+    reserved: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if reserved != 0u32 { return STG_E_INVALIDPARAMETER }
+    if att_read_mode(mode) is .Err(hr) { return hr }
+    let .Some(raw) = read_terminated_u16_bytes(name_va, 32u64) else { return STG_E_INVALIDPOINTER }
+    let sc = scratch_alloc(mut state, 72u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_slice(sc, raw)
+    let child_out = sc + 64u64
+    guest_wr_u64(child_out, 0u64)
+    let res = if child_is_stg {
+        val_call(mut state, v.delegate_va, 6u64, sc, 0u64, mode.to_u64(), 0u64, 0u64, child_out, 0u64)
+    } else {
+        val_call(mut state, v.delegate_va, 4u64, sc, 0u64, mode.to_u64(), 0u64, child_out, 0u64, 0u64)
+    }
+    let child_del = guest_rd_u64(child_out) ?? 0u64
+    scratch_free(mut state, sc)
+    if res is .Err(hr) { return hr }
+    if child_del == 0u64 || com_method_checked(state, child_del, 2u64).is_err() { return E_UNEXPECTED }
+    if !writable_ptr(out_va, 8u64) {
+        let _ = com_call_release(mut state, child_del)
+        return E_POINTER
+    }
+    let .Some(cva) = att_view_create(mut state, child_is_stg, v.owner_id, mode, child_del) else {
+        let _ = com_call_release(mut state, child_del)
+        return E_OUTOFMEMORY
+    }
+    guest_wr_u64(out_va, cva)
+    S_OK
+}
+
+priv fn att_view_release(mut state: Mapi32CoreState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(v) = state.att_views.remove(id) else { return 0u32 }
+    if v.refs > 1u32 {
+        v.refs -= 1u32
+        let r = v.refs
+        state.att_views.insert(id, move v)
+        return r
+    }
+    free_com_obj(mut state, v.va)
+    let _ = com_call_release(mut state, v.delegate_va)
+    att_owner_release(mut state, v.owner_id)
+    0u32
+}
+
+priv fn dispatch_att_view_slot(
+    mut state: Mapi32CoreState,
+    is_storage: bool,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let this = a.arg(0u64)
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(E_INVALIDARG) }
+    let want_kind = if is_storage { KIND_ATT_STG } else { KIND_ATT_STM }
+    if face.kind != want_kind { return hr_ret(E_INVALIDARG) }
+    let id = face.id
+    if slot == 0u64 {
+        let iid_va = a.arg(1u64)
+        let out_va = a.arg(2u64)
+        if !writable_ptr(out_va, 8u64) { return hr_ret(E_POINTER) }
+        write_null_out(out_va)
+        if !readable_ptr(iid_va, 16u64) { return hr_ret(E_POINTER) }
+        let .Some(g) = guest_read_guid(iid_va) else { return hr_ret(E_POINTER) }
+        let ok = g == IID_IUNKNOWN
+            || (is_storage && g == IID_ISTORAGE)
+            || (!is_storage && (g == IID_ISTREAM || g == IID_ISEQUENTIALSTREAM))
+        if !ok { return hr_ret(E_NOINTERFACE) }
+        let .Some(v) = state.att_views.remove(id) else { return hr_ret(E_UNEXPECTED) }
+        v.refs += 1u32
+        state.att_views.insert(id, move v)
+        guest_wr_u64(out_va, this)
+        return hr_ret(S_OK)
+    }
+    if slot == 1u64 {
+        let .Some(v) = state.att_views.remove(id) else { return 0u64 }
+        v.refs += 1u32
+        let r = v.refs
+        state.att_views.insert(id, move v)
+        return r.to_u64()
+    }
+    if slot == 2u64 { return att_view_release(mut state, id).to_u64() }
+    let .Some(vp) = state.att_views.remove(id) else { return hr_ret(E_UNEXPECTED) }
+    let v = vp
+    vp.refs += 1u32
+    state.att_views.insert(id, move vp)
+    let rv = dispatch_att_view_body(mut state, is_storage, slot, v, a)
+    let _ = att_view_release(mut state, id)
+    rv
+}
+
+priv fn dispatch_att_view_body(
+    mut state: Mapi32CoreState,
+    is_storage: bool,
+    slot: u64,
+    v: AttViewObj,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if is_storage {
+        match slot {
+            3u64 | 5u64 => {
+                let out_va = a.arg(5u64)
+                if !writable_ptr(out_va, 8u64) { return hr_ret(E_POINTER) }
+                write_null_out(out_va)
+                hr_ret(STG_E_ACCESSDENIED)
+            }
+            4u64 => hr_ret(att_open_child(mut state, v, false, a.arg(1u64), a.u32(3u64), a.u32(4u64) | (if a.arg(2u64) != 0u64 { 1u32 } else { 0u32 }), a.arg(5u64)))
+            6u64 => {
+                if a.arg(2u64) != 0u64 || a.arg(4u64) != 0u64 {
+                    if !writable_ptr(a.arg(6u64), 8u64) { return hr_ret(E_POINTER) }
+                    write_null_out(a.arg(6u64))
+                    return hr_ret(STG_E_INVALIDPARAMETER)
+                }
+                hr_ret(att_open_child(mut state, v, true, a.arg(1u64), a.u32(3u64), a.u32(5u64), a.arg(6u64)))
+            }
+            7u64 => {
+                // CopyTo
+                if a.u32(1u64) != 0u32 || a.arg(2u64) != 0u64 || a.arg(3u64) != 0u64 { return hr_ret(STG_E_INVALIDPARAMETER) }
+                let dst = a.arg(4u64)
+                if dst == 0u64 { return hr_ret(STG_E_INVALIDPOINTER) }
+                match val_call(mut state, v.delegate_va, 7u64, 0u64, 0u64, 0u64, dst, 0u64, 0u64, 0u64) {
+                    .Ok(hr) => hr_ret(hr)
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            8u64 | 9u64 | 12u64 | 13u64 | 14u64 | 15u64 | 16u64 => hr_ret(STG_E_ACCESSDENIED)
+            10u64 => hr_ret(STG_E_INVALIDFUNCTION)
+            11u64 => {
+                // EnumElements
+                let out_va = a.arg(4u64)
+                if !writable_ptr(out_va, 8u64) { return hr_ret(E_POINTER) }
+                write_null_out(out_va)
+                if a.u32(1u64) != 0u32 || a.arg(2u64) != 0u64 || a.u32(3u64) != 0u32 { return hr_ret(STG_E_INVALIDPARAMETER) }
+                match val_call(mut state, v.delegate_va, 11u64, 0u64, 0u64, 0u64, out_va, 0u64, 0u64, 0u64) {
+                    .Ok(hr) => hr_ret(hr)
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            17u64 => hr_ret(att_view_stat(mut state, v, a.arg(1u64), a.u32(2u64)))
+            _ => hr_ret(STG_E_INVALIDFUNCTION)
+        }
+    } else {
+        match slot {
+            3u64 => {
+                let data_va = a.arg(1u64)
+                let size = a.u32(2u64)
+                let done_va = a.arg(3u64)
+                if att_count_clear(done_va, 0u32) is .Err(e) { return hr_ret(e) }
+                if size != 0u32 && !writable_ptr(data_va, size.to_u64()) { return hr_ret(STG_E_INVALIDPOINTER) }
+                match val_call(mut state, v.delegate_va, 3u64, data_va, size.to_u64(), done_va, 0u64, 0u64, 0u64, 0u64) {
+                    .Ok(hr) => hr_ret(hr)
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            4u64 => {
+                if att_count_clear(a.arg(3u64), 0u32) is .Err(e) { return hr_ret(e) }
+                hr_ret(STG_E_ACCESSDENIED)
+            }
+            5u64 => {
+                let pos_va = a.arg(3u64)
+                if pos_va != 0u64 && !writable_ptr(pos_va, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                match val_call(mut state, v.delegate_va, 5u64, a.arg(1u64), a.u32(2u64).to_u64(), pos_va, 0u64, 0u64, 0u64, 0u64) {
+                    .Ok(hr) => hr_ret(hr)
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            6u64 | 8u64 => hr_ret(STG_E_ACCESSDENIED)
+            7u64 => {
+                let dst = a.arg(1u64)
+                let cb = a.arg(2u64)
+                let rd_va = a.arg(3u64)
+                let wr_va = a.arg(4u64)
+                if rd_va != 0u64 {
+                    if !writable_ptr(rd_va, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                    guest_wr_u64(rd_va, 0u64)
+                }
+                if wr_va != 0u64 {
+                    if !writable_ptr(wr_va, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                    guest_wr_u64(wr_va, 0u64)
+                }
+                if dst == 0u64 { return hr_ret(STG_E_INVALIDPOINTER) }
+                match val_call(mut state, v.delegate_va, 7u64, dst, cb, rd_va, wr_va, 0u64, 0u64, 0u64) {
+                    .Ok(hr) => hr_ret(hr)
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            9u64 | 10u64 | 11u64 => hr_ret(STG_E_INVALIDFUNCTION)
+            12u64 => hr_ret(att_view_stat(mut state, v, a.arg(1u64), a.u32(2u64)))
+            13u64 => {
+                let out_va = a.arg(1u64)
+                if !writable_ptr(out_va, 8u64) { return hr_ret(E_POINTER) }
+                write_null_out(out_va)
+                let sc = scratch_alloc(mut state, 8u64)
+                if sc == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+                let res = val_call(mut state, v.delegate_va, 13u64, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                let clone_del = guest_rd_u64(sc) ?? 0u64
+                scratch_free(mut state, sc)
+                if res is .Err(hr) { return hr_ret(hr) }
+                if clone_del == 0u64 { return hr_ret(E_UNEXPECTED) }
+                let .Some(cva) = att_view_create(mut state, false, v.owner_id, v.mode, clone_del) else {
+                    let _ = com_call_release(mut state, clone_del)
+                    return hr_ret(E_OUTOFMEMORY)
+                }
+                guest_wr_u64(out_va, cva)
+                hr_ret(S_OK)
+            }
+            _ => hr_ret(STG_E_INVALIDFUNCTION)
+        }
+    }
+}
+
+priv fn att_view_stat(
+    mut state: Mapi32CoreState,
+    v: AttViewObj,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(out_va, STATSTG_SIZE) { return STG_E_INVALIDPOINTER }
+    if flags > STATFLAG_NONAME { return STG_E_INVALIDFLAG }
+    let sc = scratch_alloc(mut state, STATSTG_SIZE)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let slot = if v.is_storage { 17u64 } else { 12u64 }
+    let res = val_call(mut state, v.delegate_va, slot, sc, flags.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    if res is .Err(hr) {
+        scratch_free(mut state, sc)
+        return hr
+    }
+    if !writable_ptr(out_va, STATSTG_SIZE) {
+        let name_va = guest_rd_u64(sc) ?? 0u64
+        scratch_free(mut state, sc)
+        if name_va != 0u64 { Mapi32CoreHost.task_mem_free(name_va) }
+        return STG_E_INVALIDPOINTER
+    }
+    guest_wr_u32(sc + 48u64, v.mode)
+    guest_copy(out_va, sc, STATSTG_SIZE)
+    scratch_free(mut state, sc)
+    S_OK
+}

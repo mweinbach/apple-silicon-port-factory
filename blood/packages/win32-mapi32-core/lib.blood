@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs (Wine 11.23 / 12.0-rc2
+// dlls/mapi32/, LGPL-2.1-or-later). Copyright 1998 Justin Bradford,
+// 2001, 2009 CodeWeavers Inc., 2004 Jon Griffiths, 2005 Hans Leidekker,
+// 2009 Owen Rudge for CodeWeavers.
+
+/// Owned `Mapi32CoreState` container, sealed `PROT_READ` synthetic COM vtable
+/// page, linked MAPI allocator (`MAPIAllocateBuffer` / `MAPIAllocateMore` /
+/// `MAPIFreeBuffer`), default `IMalloc` singleton, Simple MAPI session store,
+/// public cross-slice interop helpers (for `win32-mapi32-ext` `0x7B`), and
+/// idempotent `.destroy()` / `.destroy_with_host()` lifecycle.
+///
+/// Zero process globals, zero new `port_guest_mem` TLS or global slots, and
+/// zero `*_TAG: u64` top-byte constants.
+namespace win32_mapi32_core
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+}
+
+/// Owned, global-free state backing all `191` `mapi32.dll` exports and synthetic
+/// COM objects in `win32_mapi32_core`. Call `.destroy()` or `.destroy_with_host()`
+/// when finished; both are idempotent.
+pub struct Mapi32CoreState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_id: u32
+    priv call_depth: u32
+    priv objects: Map<u64, ComFace>
+    // Linked MAPI allocator chains (head -> children) and child -> head index.
+    priv alloc_chains: Map<u64, Vec<u64>>
+    priv alloc_child_to_head: Map<u64, u64>
+    priv cmc_roots: Set<u64>
+    // Pointers backed by `state.heap` instead of host `heap_alloc`/`local_alloc`.
+    priv heap_fallback_ptrs: Set<u64>
+    priv local_fallback_ptrs: Set<u64>
+    // Refcounts & init counters.
+    priv object_count: i64
+    priv init_count: u32
+    priv util_init_count: u32
+    // Simple MAPI / CMC shared draft store.
+    priv next_session_id: u64
+    priv next_msg_seq: u64
+    priv sessions: Map<u64, Vec<StoredSimpleMail>>
+    // Per-thread re-entrancy set for BMAPIDetails (zero new TLS slots).
+    priv in_details_tids: Set<u32>
+    // Cached Extended MAPI provider for omi196.
+    priv omi_provider: Option<LoadedProvider>
+    // Form registries (`HFRMREG_LOCAL` and `HFRMREG_PERSONAL`).
+    priv forms_local: Map<str, FormRecord>
+    priv forms_personal: Map<str, FormRecord>
+    // COM object stores keyed by dense non-zero `u32` ID.
+    priv iprops: Map<u32, PropDataObj>
+    priv advises: Map<u32, AdviseSinkObj>
+    priv tnefs: Map<u32, TnefObj>
+    priv form_infos: Map<u32, FormInfoObj>
+    priv form_conts: Map<u32, FormContObj>
+    priv form_mgrs: Map<u32, FormMgrObj>
+    priv att_owners: Map<u32, AttOwnerObj>
+    priv att_wins: Map<u32, AttWindowObj>
+    priv att_views: Map<u32, AttViewObj>
+    priv destroyed: bool
+}
+
+/// Construct a `Mapi32CoreState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Mapi32CoreState.new() -> Mapi32CoreState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Mapi32CoreState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `Mapi32CoreState` whose sealed COM vtables embed dispatch tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Mapi32CoreState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Mapi32CoreState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() { fail .DispatchOverflow }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+        // Immutable IMalloc singleton object (lpVtbl -> VT_MALLOC_BASE).
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_MALLOC_OBJ, page_va + VT_MALLOC_BASE * 8u64)?
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    let objects: Map<u64, ComFace> = Map.new()
+    objects.insert(page_va + STATIC_OFF_MALLOC_OBJ, ComFace { kind: KIND_MALLOC, id: 1u32 })
+
+    Mapi32CoreState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        next_id: 2u32
+        call_depth: 0u32
+        objects: move objects
+        alloc_chains: Map.new()
+        alloc_child_to_head: Map.new()
+        cmc_roots: Set.new()
+        heap_fallback_ptrs: Set.new()
+        local_fallback_ptrs: Set.new()
+        object_count: 0i64
+        init_count: 0u32
+        util_init_count: 0u32
+        next_session_id: 1u64
+        next_msg_seq: 0u64
+        sessions: Map.new()
+        in_details_tids: Set.new()
+        omi_provider: .None
+        forms_local: Map.new()
+        forms_personal: Map.new()
+        iprops: Map.new()
+        advises: Map.new()
+        tnefs: Map.new()
+        form_infos: Map.new()
+        form_conts: Map.new()
+        form_mgrs: Map.new()
+        att_owners: Map.new()
+        att_wins: Map.new()
+        att_views: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn Mapi32CoreState.is_destroyed(state: Mapi32CoreState) -> bool {
+    state.destroyed
+}
+
+/// Release retained external COM pointers, cached Extended MAPI provider module,
+/// and live `IPropData` custom-allocated property blocks via `Mapi32CoreHost`,
+/// then release the sealed static vtable page and owned `GuestHeap`. Idempotent.
+pub fn Mapi32CoreState.destroy_with_host(
+    mut state: Mapi32CoreState,
+) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if state.destroyed { return }
+    let rel_ptrs: Vec<u64> = []
+    let prop_frees: Vec<(u64, u64)> = []
+    for ip in state.iprops.values_view() {
+        for i in 0u64..ip.items.len() {
+            prop_frees.push((ip.lp_free, ip.items[i].value_va))
+        }
+    }
+    for tn in state.tnefs.values_view() {
+        if tn.stream_va != 0u64 { rel_ptrs.push(tn.stream_va) }
+        if tn.message_va != 0u64 { rel_ptrs.push(tn.message_va) }
+        if tn.support_va != 0u64 { rel_ptrs.push(tn.support_va) }
+        if tn.address_book_va != 0u64 { rel_ptrs.push(tn.address_book_va) }
+    }
+    for fm in state.form_mgrs.values_view() {
+        if fm.session_va != 0u64 { rel_ptrs.push(fm.session_va) }
+    }
+    for ow in state.att_owners.values_view() {
+        if ow.owner_va != 0u64 { rel_ptrs.push(ow.owner_va) }
+    }
+    for aw in state.att_wins.values_view() {
+        if aw.backing_va != 0u64 { rel_ptrs.push(aw.backing_va) }
+    }
+    for av in state.att_views.values_view() {
+        if av.delegate_va != 0u64 { rel_ptrs.push(av.delegate_va) }
+    }
+    let omi_hmod: u64 = if state.omi_provider is .Some(p) { p.hmod } else { 0u64 }
+
+    state.objects.clear()
+    state.iprops.clear()
+    state.advises.clear()
+    state.tnefs.clear()
+    state.form_infos.clear()
+    state.form_conts.clear()
+    state.form_mgrs.clear()
+    state.att_owners.clear()
+    state.att_wins.clear()
+    state.att_views.clear()
+    state.omi_provider = .None
+
+    for i in 0u64..prop_frees.len() {
+        let (free_va, val_va) = prop_frees[i]
+        if is_valid_code_ptr(state, free_va) {
+            let _ = call_free_buf_cb(mut state, free_va, val_va)
+        }
+    }
+    for i in 0u64..rel_ptrs.len() {
+        let _ = com_call_release(mut state, rel_ptrs[i])
+    }
+    if omi_hmod != 0u64 {
+        Mapi32CoreHost.free_provider_module(omi_hmod)
+    }
+    state.destroy()
+}
+
+/// Unmap the sealed static vtable page and destroy the owned `GuestHeap` without
+/// invoking external callbacks. Idempotent.
+pub fn Mapi32CoreState.destroy(mut state: Mapi32CoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.objects.clear()
+    state.alloc_chains.clear()
+    state.alloc_child_to_head.clear()
+    state.cmc_roots.clear()
+    state.heap_fallback_ptrs.clear()
+    state.local_fallback_ptrs.clear()
+    state.sessions.clear()
+    state.in_details_tids.clear()
+    state.omi_provider = .None
+    state.forms_local.clear()
+    state.forms_personal.clear()
+    state.iprops.clear()
+    state.advises.clear()
+    state.tnefs.clear()
+    state.form_infos.clear()
+    state.form_conts.clear()
+    state.form_mgrs.clear()
+    state.att_owners.clear()
+    state.att_wins.clear()
+    state.att_views.clear()
+    state.object_count = 0i64
+    state.init_count = 0u32
+    state.util_init_count = 0u32
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Internal ID / scratch / COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_id(mut state: Mapi32CoreState) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 2u32 } else { id + 1u32 }
+    id
+}
+
+priv fn scratch_alloc(mut state: Mapi32CoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let len = if bytes == 0u64 { 8u64 } else { bytes }
+    (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, len)).ok() ?? 0u64
+}
+
+priv fn scratch_free(mut state: Mapi32CoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr_va != 0u64 && !state.destroyed {
+        let _ = (try state.heap.free(ptr_va)).is_ok()
+    }
+}
+
+priv fn alloc_com_obj(mut state: Mapi32CoreState, kind: u32, id: u32, vt_base: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = scratch_alloc(mut state, 8u64)
+    if va == 0u64 { return .None }
+    guest_wr_u64(va, state.static_page_va + vt_base * 8u64)
+    state.objects.insert(va, ComFace { kind, id })
+    .Some(va)
+}
+
+priv fn free_com_obj(mut state: Mapi32CoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = state.objects.remove(va)
+        scratch_free(mut state, va)
+    }
+}
+
+priv fn lookup_com_face(state: Mapi32CoreState, va: u64) -> Option<ComFace> {
+    if va == 0u64 { return .None }
+    if state.objects.get_view(va) is .Some(f) {
+        return .Some(ComFace { kind: f.kind, id: f.id })
+    }
+    .None
+}
+
+priv fn malloc_singleton_va(state: Mapi32CoreState) -> u64 {
+    state.static_page_va + STATIC_OFF_MALLOC_OBJ
+}
+
+priv fn raw_heap_alloc(mut state: Mapi32CoreState, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if Mapi32CoreHost.heap_alloc(len) is .Some(p) {
+        return p
+    }
+    let p = (try state.heap.alloc(0u32, len)).ok() ?? 0u64
+    if p != 0u64 {
+        let _ = state.heap_fallback_ptrs.insert(p)
+    }
+    p
+}
+
+priv fn raw_heap_free(mut state: Mapi32CoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if ptr_va == 0u64 { return }
+    if state.heap_fallback_ptrs.remove(ptr_va) {
+        scratch_free(mut state, ptr_va)
+        return
+    }
+    let _ = Mapi32CoreHost.heap_free(ptr_va)
+}
+
+/// Free a pointer if it came from `Mapi32CoreState.heap` fallback (`heap_alloc`
+/// or `local_alloc` returning `.None`). Returns `true` if owned and freed.
+pub fn try_free_alloc(mut state: Mapi32CoreState, ptr_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr_va == 0u64 { return false }
+    if state.heap_fallback_ptrs.remove(ptr_va) || state.local_fallback_ptrs.remove(ptr_va) {
+        scratch_free(mut state, ptr_va)
+        return true
+    }
+    false
+}
+
+/// Allocate a temporary guest block on `Mapi32CoreState.heap` (test/interop helper).
+pub fn test_heap_alloc(mut state: Mapi32CoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    scratch_alloc(mut state, bytes)
+}
+
+/// Free a temporary guest block returned by `test_heap_alloc`.
+pub fn test_heap_free(mut state: Mapi32CoreState, ptr_va: u64) needs { port_guest_mem.GuestMemSys } {
+    scratch_free(mut state, ptr_va)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Linked MAPI allocator & default IMalloc
+// ---------------------------------------------------------------------------
+
+priv fn mapi_alloc_buf_inner(
+    mut state: Mapi32CoreState,
+    cb_size: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let alloc_len = if cb_size == 0u32 { 1u64 } else { cb_size.to_u64() }
+    let p = raw_heap_alloc(mut state, alloc_len)
+    if p == 0u64 { return .Err(MAPI_E_NOT_ENOUGH_MEMORY) }
+    state.alloc_chains.insert(p, [])
+    .Ok(p)
+}
+
+priv fn mapi_alloc_more_inner(
+    mut state: Mapi32CoreState,
+    cb_size: u32,
+    lp_orig: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_orig == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let head_key: u64 = if state.alloc_chains.contains(lp_orig) {
+        lp_orig
+    } else if state.alloc_child_to_head.lookup(lp_orig) is .Some(h) {
+        h
+    } else {
+        return .Err(MAPI_E_INVALID_PARAMETER)
+    }
+    let alloc_len = if cb_size == 0u32 { 1u64 } else { cb_size.to_u64() }
+    let p = raw_heap_alloc(mut state, alloc_len)
+    if p == 0u64 { return .Err(MAPI_E_NOT_ENOUGH_MEMORY) }
+    if state.alloc_chains.remove(head_key) is .Some(children) {
+        children.push(p)
+        state.alloc_chains.insert(head_key, move children)
+        state.alloc_child_to_head.insert(p, head_key)
+        .Ok(p)
+    } else {
+        raw_heap_free(mut state, p)
+        .Err(MAPI_E_INVALID_PARAMETER)
+    }
+}
+
+priv fn mapi_free_buf_inner(
+    mut state: Mapi32CoreState,
+    lp_buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_buffer == 0u64 { return 0u32 }
+    if state.alloc_chains.remove(lp_buffer) is .Some(children) {
+        let _ = state.cmc_roots.remove(lp_buffer)
+        for i in 0u64..children.len() {
+            let _ = state.alloc_child_to_head.remove(children[i])
+        }
+        for i in 0u64..children.len() {
+            raw_heap_free(mut state, children[i])
+        }
+        raw_heap_free(mut state, lp_buffer)
+    }
+    0u32
+}
+
+pub fn mapi_allocate_buffer(
+    mut state: Mapi32CoreState,
+    cb_size: u32,
+    lpp_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lpp_buffer == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    match mapi_alloc_buf_inner(mut state, cb_size) {
+        .Ok(p) => {
+            guest_wr_u64(lpp_buffer, p)
+            S_OK
+        }
+        .Err(sc) => {
+            write_null_out(lpp_buffer)
+            sc
+        }
+    }
+}
+
+pub fn mapi_allocate_more(
+    mut state: Mapi32CoreState,
+    cb_size: u32,
+    lp_orig: u64,
+    lpp_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lpp_buffer == 0u64 || lp_orig == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    match mapi_alloc_more_inner(mut state, cb_size, lp_orig) {
+        .Ok(p) => {
+            guest_wr_u64(lpp_buffer, p)
+            S_OK
+        }
+        .Err(sc) => {
+            write_null_out(lpp_buffer)
+            sc
+        }
+    }
+}
+
+pub fn mapi_free_buffer(
+    mut state: Mapi32CoreState,
+    lp_buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    mapi_free_buf_inner(mut state, lp_buffer)
+}
+
+pub fn mapi_get_default_malloc(mut state: Mapi32CoreState) -> u64 {
+    state.object_count += 1i64
+    malloc_singleton_va(state)
+}
+
+priv fn dispatch_malloc_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    this: u64, a0: u64, a1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    match slot {
+        0u64 => {
+            // QueryInterface
+            if a1 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a1)
+            let .Some(iid) = guest_read_guid(a0) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMALLOC {
+                guest_wr_u64(a1, this)
+                return hr_ret(S_OK)
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u64 => {
+            state.object_count += 1i64
+            1u64
+        }
+        2u64 => {
+            state.object_count -= 1i64
+            1u64
+        }
+        3u64 => {
+            // Alloc
+            if Mapi32CoreHost.local_alloc(LMEM_FIXED, a0) is .Some(p) { return p }
+            let sz = if a0 == 0u64 { 1u64 } else { a0 }
+            let p = (try state.heap.alloc(0u32, sz)).ok() ?? 0u64
+            if p != 0u64 { let _ = state.local_fallback_ptrs.insert(p) }
+            p
+        }
+        4u64 => {
+            // Realloc
+            if a0 == 0u64 {
+                if Mapi32CoreHost.local_alloc(LMEM_FIXED, a1) is .Some(p) { return p }
+                let sz = if a1 == 0u64 { 1u64 } else { a1 }
+                let p = (try state.heap.alloc(0u32, sz)).ok() ?? 0u64
+                if p != 0u64 { let _ = state.local_fallback_ptrs.insert(p) }
+                return p
+            }
+            if a1 == 0u64 {
+                if state.local_fallback_ptrs.remove(a0) {
+                    scratch_free(mut state, a0)
+                } else {
+                    let _ = Mapi32CoreHost.local_free(a0)
+                }
+                return 0u64
+            }
+            if state.local_fallback_ptrs.contains(a0) {
+                let .Ok(np) = (try state.heap.realloc(0u32, a0, a1)) else { return 0u64 }
+                let _ = state.local_fallback_ptrs.remove(a0)
+                let _ = state.local_fallback_ptrs.insert(np)
+                return np
+            }
+            Mapi32CoreHost.local_realloc(a0, a1, LMEM_MOVEABLE) ?? 0u64
+        }
+        5u64 => {
+            // Free
+            if a0 != 0u64 {
+                if state.local_fallback_ptrs.remove(a0) {
+                    scratch_free(mut state, a0)
+                } else {
+                    let _ = Mapi32CoreHost.local_free(a0)
+                }
+            }
+            0u64
+        }
+        6u64 => {
+            // GetSize
+            if a0 == 0u64 { return 0u64 }
+            if state.local_fallback_ptrs.contains(a0) {
+                return (try state.heap.size(a0)).ok() ?? 0u64
+            }
+            Mapi32CoreHost.local_size(a0) ?? 0u64
+        }
+        7u64 => (-1i32).cast_unsigned().to_u64() // DidAlloc
+        8u64 => 0u64 // HeapMinimize
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-slice interop helpers (for `win32-mapi32-ext` `0x7B` / runner)
+// ---------------------------------------------------------------------------
+
+/// Adjust the shared COM object count used by `DllCanUnloadNow`.
+pub fn Mapi32CoreState.add_object_ref(mut state: Mapi32CoreState, delta: i64) {
+    state.object_count += delta
+}
+
+/// Read the current COM object count used by `DllCanUnloadNow`.
+pub fn Mapi32CoreState.object_count_value(state: Mapi32CoreState) -> i64 {
+    state.object_count
+}
+
+/// Return `true` iff `session` is currently registered in the Simple MAPI store.
+pub fn Mapi32CoreState.session_exists(state: Mapi32CoreState, session: u64) -> bool {
+    session != 0u64 && state.sessions.contains(session)
+}
+
+/// Clone all stored messages for `session`, or `.None` if `session` is invalid.
+pub fn Mapi32CoreState.session_messages_clone(
+    state: Mapi32CoreState,
+    session: u64,
+) -> Option<Vec<StoredSimpleMail>> {
+    if session == 0u64 { return .None }
+    if state.sessions.get_view(session) is .Some(msgs) {
+        let out: Vec<StoredSimpleMail> = Vec.with_capacity(msgs.len())
+        for i in 0u64..msgs.len() { out.push(msgs[i].clone()) }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Replace all stored messages for an existing `session`. Returns `false` if invalid.
+pub fn Mapi32CoreState.session_messages_set(
+    mut state: Mapi32CoreState,
+    session: u64,
+    move msgs: Vec<StoredSimpleMail>,
+) -> bool {
+    if session == 0u64 || !state.sessions.contains(session) { return false }
+    state.sessions.insert(session, move msgs)
+    true
+}
+
+/// Allocate the next formatted `MAPI-XXXXXXXX` message identifier.
+pub fn Mapi32CoreState.next_message_id(mut state: Mapi32CoreState) -> Vec<u8> {
+    state.next_msg_seq = wrap_add_u64(state.next_msg_seq, 1u64)
+    let b = std.bytes.Bytes.with_capacity(13u64)
+    b.push_str("MAPI-")
+    push_hex_u32(mut b, low_u32(state.next_msg_seq))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Return `true` iff `ptr_va` is a live `MAPIAllocateBuffer` head block.
+pub fn Mapi32CoreState.is_alloc_head(state: Mapi32CoreState, ptr_va: u64) -> bool {
+    state.alloc_chains.contains(ptr_va)
+}
+
+/// Return the number of live `MAPIAllocateBuffer` root chains.
+pub fn Mapi32CoreState.live_alloc_chain_count(state: Mapi32CoreState) -> u64 {
+    state.alloc_chains.len()
+}

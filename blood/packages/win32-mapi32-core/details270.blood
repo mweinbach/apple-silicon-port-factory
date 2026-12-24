@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/details270.rs (Win64 Basic MAPI
+// `BMAPIDetails`, ordinal 227; Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec,
+// LGPL-2.1-or-later). Copyright 2001, 2009 CodeWeavers Inc., 2004 Jon
+// Griffiths, 2009 Owen Rudge for CodeWeavers.
+
+/// `BMAPIDetails` (ordinal 227): resolves a standalone `0x28`-byte `VB_Recip`
+/// against `Mapi32CoreState.sessions` or an explicit SMTP recipient and
+/// presents a modal Win32 dialog via `Mapi32CoreHost.present_modal_dialog`.
+namespace win32_mapi32_core
+
+priv const VB_RECIP_SIZE: u64 = 40u64
+priv const DET_MAPI_LOGON_UI: u32 = 0x0001u32
+priv const DET_MAPI_NEW_SESSION: u32 = 0x0002u32
+priv const DET_MAPI_DIALOG: u32 = 0x0008u32
+priv const DET_MAPI_AB_NOMODIFY: u32 = 0x0400u32
+priv const DET_SUPPORTED_FLAGS: u32 = DET_MAPI_LOGON_UI | DET_MAPI_NEW_SESSION | DET_MAPI_DIALOG | DET_MAPI_AB_NOMODIFY
+priv const DET_MB_OKCANCEL_INFO: u32 = 0x0041u32
+priv const DET_IDOK: i32 = 1i32
+priv const DET_IDCANCEL: i32 = 2i32
+priv const DET_MAX_BSTR_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DET_MAX_EID_BYTES: u64 = 1024u64 * 1024u64
+priv const DET_MAX_DISPLAY_FIELD: u64 = 512u64
+priv const DET_MAX_DISPLAY_EID: u64 = 64u64
+
+priv struct MailboxIdentity {
+    name: Vec<u8>
+    address: Vec<u8>
+    entry_id: Vec<u8>
+}
+
+priv struct ResolvedDetails {
+    recip_class: u32
+    name: Vec<u8>
+    address: Vec<u8>
+    entry_id: Vec<u8>
+}
+
+priv fn det_span_readable(addr: u64, len: u64) -> bool needs { Mapi32CoreHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() || !readable_span(addr, len) { return false }
+    if Mapi32CoreHost.heap_block_size(addr) is .Some(sz) {
+        if len > sz { return false }
+    }
+    true
+}
+
+priv fn det_read_bstr_ansi(
+    bstr: u64,
+    used: u64,
+) -> Result<(Option<Vec<u8>>, u64), u32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if bstr == 0u64 { return .Ok((.None, used)) }
+    let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_INVALID_RECIPS) }
+    if !det_span_readable(base, 6u64) { return .Err(MAPI_E_INVALID_RECIPS) }
+    let byte_len = guest_rd_u32(base).to_u64()
+    let .Some(needed) = checked_add64(4u64, byte_len) else { return .Err(MAPI_E_INVALID_RECIPS) }
+    if Mapi32CoreHost.heap_block_size(base) is .Some(asz) {
+        if needed > asz { return .Err(MAPI_E_INVALID_RECIPS) }
+    }
+    if byte_len == 0u64 { return .Ok((.None, used)) }
+    if checked_add64(bstr, byte_len).is_none() { return .Err(MAPI_E_INVALID_RECIPS) }
+    let probe_len = std.num.min(byte_len, DET_MAX_BSTR_BYTES + 1u64)
+    if !readable_span(bstr, probe_len) { return .Err(MAPI_E_INVALID_RECIPS) }
+    if byte_len > DET_MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let alloc_len = byte_len + 1u64
+    let .Some(next_used) = checked_add64(used, alloc_len) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if next_used > DET_MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let out = guest_read_vec(bstr, byte_len)
+    out.push(0u8)
+    .Ok((.Some(move out), next_used))
+}
+
+priv fn det_cstr_part(v: [u8]) -> Vec<u8> {
+    let end = v.len()
+    for i in 0u64..v.len() {
+        if v[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    bytes_slice(v, 0u64, end)
+}
+
+priv fn det_strip_smtp(b: [u8]) -> Vec<u8> {
+    let t = bytes_trim_ascii(b)
+    if bytes_starts_with_str_ci(t, "SMTP:") { bytes_slice(t, 5u64, t.len()) } else { move t }
+}
+
+priv fn det_normalize_smtp(raw: [u8]) -> Option<Vec<u8>> {
+    let addr = det_strip_smtp(raw)
+    if addr.is_empty() { return .None }
+    let at_pos: i64 = -1i64
+    for i in 0u64..addr.len() {
+        let c = addr[i]
+        if is_ascii_ws(c) || c < 0x20u8 || c == 0x7Fu8 { return .None }
+        if c == 64u8 {
+            if at_pos >= 0i64 { return .None }
+            at_pos = i.to_i64()
+        }
+    }
+    if at_pos <= 0i64 || at_pos.to_u64() + 1u64 >= addr.len() { return .None }
+    let out = str_to_bytes("SMTP:")
+    push_slice(mut out, addr)
+    .Some(move out)
+}
+
+priv fn det_addr_eq_ci(a: [u8], b: [u8]) -> bool {
+    let sa = det_strip_smtp(a)
+    let sb = det_strip_smtp(b)
+    !sa.is_empty() && bytes_eq_ci(sa, sb)
+}
+
+priv fn det_merge_identity(mut list: Vec<MailboxIdentity>, rec: MailRecipient) {
+    let name = bytes_trim_ascii(rec.name)
+    let address = bytes_trim_ascii(rec.address)
+    let eid = rec.entry_id.clone()
+    if name.is_empty() && address.is_empty() && eid.is_empty() { return }
+    for i in 0u64..list.len() {
+        let same = if !eid.is_empty() && !list[i].entry_id.is_empty() {
+            bytes_eq(list[i].entry_id, eid)
+        } else if !address.is_empty() && !list[i].address.is_empty() {
+            det_addr_eq_ci(list[i].address, address) && (eid.is_empty() || list[i].entry_id.is_empty())
+        } else if eid.is_empty() && list[i].entry_id.is_empty() && address.is_empty() && list[i].address.is_empty() {
+            !name.is_empty() && bytes_eq_ci(bytes_trim_ascii(list[i].name), name)
+        } else {
+            false
+        }
+        if same {
+            if list[i].name.is_empty() && !name.is_empty() { list[i].name = move name }
+            if list[i].address.is_empty() && !address.is_empty() { list[i].address = move address }
+            if list[i].entry_id.is_empty() && !eid.is_empty() { list[i].entry_id = move eid }
+            return
+        }
+    }
+    list.push(MailboxIdentity { name: move name, address: move address, entry_id: move eid })
+}
+
+priv fn det_non_empty_or(primary: [u8], fallback: [u8]) -> Vec<u8> {
+    if !primary.is_empty() { bytes_slice(primary, 0u64, primary.len()) } else { bytes_slice(fallback, 0u64, fallback.len()) }
+}
+
+priv fn det_resolve_recipient(
+    state: Mapi32CoreState,
+    session: u64,
+    recip_class: u32,
+    in_name: [u8],
+    in_addr: [u8],
+    in_eid: [u8],
+) -> Result<ResolvedDetails, u32> {
+    let ids: Vec<MailboxIdentity> = []
+    if session != 0u64 {
+        let .Some(msgs) = state.session_messages_clone(session) else { return .Err(MAPI_E_INVALID_SESSION) }
+        for i in 0u64..msgs.len() {
+            if msgs[i].originator is .Some(o) { det_merge_identity(mut ids, o) }
+            for j in 0u64..msgs[i].recipients.len() { det_merge_identity(mut ids, msgs[i].recipients[j].clone()) }
+        }
+    }
+    let name_t = bytes_trim_ascii(in_name)
+    let addr_t = bytes_trim_ascii(in_addr)
+    if !in_eid.is_empty() {
+        let found: Vec<u64> = []
+        for i in 0u64..ids.len() {
+            if bytes_eq(ids[i].entry_id, in_eid) { found.push(i) }
+        }
+        if found.is_empty() { return .Err(MAPI_E_UNKNOWN_RECIPIENT) }
+        if found.len() > 1u64 { return .Err(MAPI_E_AMBIGUOUS_RECIPIENT) }
+        let only = ids[found[0u64]].clone()
+        return .Ok(ResolvedDetails {
+            recip_class,
+            name: det_non_empty_or(only.name, name_t),
+            address: det_non_empty_or(only.address, addr_t),
+            entry_id: only.entry_id,
+        })
+    }
+    if !addr_t.is_empty() {
+        let found: Vec<u64> = []
+        for i in 0u64..ids.len() {
+            if !ids[i].address.is_empty() && det_addr_eq_ci(ids[i].address, addr_t) { found.push(i) }
+        }
+        if found.len() > 1u64 { return .Err(MAPI_E_AMBIGUOUS_RECIPIENT) }
+        if found.len() == 1u64 {
+            let only = ids[found[0u64]].clone()
+            return .Ok(ResolvedDetails {
+                recip_class,
+                name: det_non_empty_or(only.name, name_t),
+                address: only.address,
+                entry_id: only.entry_id,
+            })
+        }
+        let .Some(smtp) = det_normalize_smtp(addr_t) else { return .Err(MAPI_E_UNKNOWN_RECIPIENT) }
+        let disp = if !name_t.is_empty() { move name_t } else { det_strip_smtp(smtp) }
+        return .Ok(ResolvedDetails { recip_class, name: move disp, address: move smtp, entry_id: [] })
+    }
+    if !name_t.is_empty() {
+        let found: Vec<u64> = []
+        for i in 0u64..ids.len() {
+            if bytes_eq_ci(bytes_trim_ascii(ids[i].name), name_t)
+                || (!ids[i].address.is_empty() && det_addr_eq_ci(ids[i].address, name_t)) {
+                found.push(i)
+            }
+        }
+        if found.len() > 1u64 { return .Err(MAPI_E_AMBIGUOUS_RECIPIENT) }
+        if found.len() == 1u64 {
+            let only = ids[found[0u64]].clone()
+            return .Ok(ResolvedDetails {
+                recip_class,
+                name: det_non_empty_or(only.name, name_t),
+                address: only.address,
+                entry_id: only.entry_id,
+            })
+        }
+        let .Some(smtp) = det_normalize_smtp(name_t) else { return .Err(MAPI_E_UNKNOWN_RECIPIENT) }
+        return .Ok(ResolvedDetails { recip_class, name: move name_t, address: move smtp, entry_id: [] })
+    }
+    .Err(MAPI_E_UNKNOWN_RECIPIENT)
+}
+
+priv fn det_ansi_display(
+    mut state: Mapi32CoreState,
+    bytes: [u8],
+) -> str needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if bytes.is_empty() { return "(none)" }
+    let truncated = bytes.len() > DET_MAX_DISPLAY_FIELD
+    let slice = if truncated { bytes_slice(bytes, 0u64, DET_MAX_DISPLAY_FIELD) } else { bytes_slice(bytes, 0u64, bytes.len()) }
+    let raw_s: str = ""
+    let src_va = scratch_alloc(mut state, slice.len())
+    if src_va != 0u64 {
+        guest_write_slice(src_va, slice)
+        let needed = Mapi32CoreHost.multi_byte_to_wide_char(0u32, 0u32, src_va, low_u32(slice.len()).cast_signed(), 0u64, 0i32)
+        if needed > 0i32 {
+            let nu = needed.to_u64()
+            let dst_va = scratch_alloc(mut state, nu * 2u64)
+            if dst_va != 0u64 {
+                let wr = Mapi32CoreHost.multi_byte_to_wide_char(0u32, 0u32, src_va, low_u32(slice.len()).cast_signed(), dst_va, needed)
+                if wr > 0i32 {
+                    let take = std.num.min(wr.to_u64(), nu)
+                    let units: Vec<u16> = Vec.with_capacity(take)
+                    for i in 0u64..take { units.push(guest_rd_u16(dst_va + i * 2u64)) }
+                    raw_s = utf16_units_to_str_lossy(units)
+                }
+                scratch_free(mut state, dst_va)
+            }
+        }
+        scratch_free(mut state, src_va)
+    }
+    if raw_s.is_empty() {
+        raw_s = bytes_to_str_lossy(slice)
+    }
+    let out = std.bytes.Bytes.new()
+    for cp in raw_s.chars() {
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) {
+            out.push_byte(32u8)
+        } else {
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    if truncated { out.push_str("...") }
+    (try out.to_str()).ok() ?? "(none)"
+}
+
+priv fn det_format_eid(eid: [u8]) -> str {
+    if eid.is_empty() { return "(none)" }
+    let show = std.num.min(eid.len(), DET_MAX_DISPLAY_EID)
+    let out = std.bytes.Bytes.with_capacity(show * 2u64 + 24u64)
+    for i in 0u64..show { push_hex_u8(mut out, eid[i]) }
+    if eid.len() > show { out.push_str("... (${eid.len()} bytes)") }
+    (try out.to_str()).ok() ?? "(none)"
+}
+
+pub fn bmapi_details(
+    mut state: Mapi32CoreState,
+    session: u64,
+    ui_param: u32,
+    vb_recip: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let tid = Mapi32CoreHost.current_thread_id()
+    if state.in_details_tids.contains(tid) { return MAPI_E_FAILURE }
+    let _ = state.in_details_tids.insert(tid)
+    let rc = bmapi_details_inner(mut state, session, ui_param, vb_recip, flags, reserved)
+    let _ = state.in_details_tids.remove(tid)
+    rc
+}
+
+priv fn bmapi_details_inner(
+    mut state: Mapi32CoreState,
+    session: u64,
+    ui_param: u32,
+    vb_recip: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if reserved != 0u32 { return MAPI_E_FAILURE }
+    if (flags & (0xFFFF_FFFFu32 ^ DET_SUPPORTED_FLAGS)) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if vb_recip == 0u64 || !det_span_readable(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }
+    let ul_res = guest_rd_u32(vb_recip)
+    let rclass = guest_rd_u32(vb_recip + 4u64)
+    let name_bstr = guest_rd_u64(vb_recip + 8u64) ?? 0u64
+    let addr_bstr = guest_rd_u64(vb_recip + 16u64) ?? 0u64
+    let eid_size = guest_rd_u32(vb_recip + 24u64)
+    let eid_bstr = guest_rd_u64(vb_recip + 32u64) ?? 0u64
+    if ul_res != 0u32 || rclass > 3u32 { return MAPI_E_INVALID_RECIPS }
+    let used: u64 = 0u64
+    let in_name_vec: Vec<u8> = match det_read_bstr_ansi(name_bstr, used) {
+        .Ok(p) => {
+            used = p.1
+            p.0 ?? []
+        }
+        .Err(e) => return e
+    }
+    let in_addr_vec: Vec<u8> = match det_read_bstr_ansi(addr_bstr, used) {
+        .Ok(p) => {
+            used = p.1
+            p.0 ?? []
+        }
+        .Err(e) => return e
+    }
+    let in_eid: Vec<u8> = if eid_size > 0u32 {
+        if eid_bstr == 0u64 { return MAPI_E_INVALID_RECIPS }
+        let enc_vec: Vec<u8> = match det_read_bstr_ansi(eid_bstr, used) {
+            .Ok(p) => {
+                used = p.1
+                let .Some(v) = p.0 else { return MAPI_E_INVALID_RECIPS }
+                move v
+            }
+            .Err(e) => return e
+        }
+        let enc_text = det_cstr_part(enc_vec)
+        if enc_text.is_empty() { return MAPI_E_INVALID_RECIPS }
+        let .Some(cap) = checked_mul64((enc_text.len() / 4u64) + 1u64, 3u64) else {
+            return MAPI_E_INVALID_RECIPS
+        }
+        if cap > DET_MAX_EID_BYTES { return MAPI_E_INVALID_RECIPS }
+        let alloc_cap = if cap < 4u64 { 4u64 } else { cap }
+        let .Some(chk) = checked_add64(used, alloc_cap) else { return MAPI_E_INSUFFICIENT_MEMORY }
+        if chk > DET_MAX_BSTR_BYTES { return MAPI_E_INSUFFICIENT_MEMORY }
+        let .Some(dec) = Mapi32CoreHost.fdecode_id(enc_text) else { return MAPI_E_INVALID_RECIPS }
+        if dec.is_empty() || dec.len() > alloc_cap { return MAPI_E_INVALID_RECIPS }
+        move dec
+    } else {
+        []
+    }
+    let owner = ui_param.to_u64()
+    if owner != 0u64 {
+        if Mapi32CoreHost.validate_owner_window(owner) is .Err(code) {
+            win32_rt_base.tls_set_last_error(code)
+            return MAPI_E_FAILURE
+        }
+    }
+    let resolved = match det_resolve_recipient(
+        state, session, rclass, det_cstr_part(in_name_vec), det_cstr_part(in_addr_vec), in_eid,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let read_only = (flags & DET_MAPI_AB_NOMODIFY) != 0u32
+    let caption = if read_only { "Recipient Details (Read-Only)" } else { "Recipient Details" }
+    let access = if read_only { "Read-only" } else { "Standard" }
+    let clabel = match resolved.recip_class {
+        0u32 => "Originator"
+        1u32 => "To"
+        2u32 => "Cc"
+        3u32 => "Bcc"
+        _ => "Unknown"
+    }
+    let d_name = det_ansi_display(mut state, resolved.name)
+    let d_addr = det_ansi_display(mut state, resolved.address)
+    let d_eid = det_format_eid(resolved.entry_id)
+    let body = "Name: ${d_name}\nAddress: ${d_addr}\nClass: ${clabel}\nEntry ID: ${d_eid}\nAccess: ${access}"
+
+    win32_rt_base.tls_set_last_error(0u32)
+    let choice = Mapi32CoreHost.present_modal_dialog(owner, caption, body, DET_MB_OKCANCEL_INFO)
+    if choice == DET_IDOK {
+        if session != 0u64 && !state.session_exists(session) { return MAPI_E_INVALID_SESSION }
+        return SUCCESS_SUCCESS
+    }
+    if choice == DET_IDCANCEL { return MAPI_USER_ABORT }
+    if choice == -1i32 {
+        // Default `.Unavailable` sentinel (headless, no UI hook driver).
+        win32_rt_base.tls_set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return MAPI_E_NOT_SUPPORTED
+    }
+    if choice == 0i32 {
+        let le = win32_rt_base.tls_get_last_error()
+        if le == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION || le == ERROR_NOT_SUPPORTED {
+            return MAPI_E_NOT_SUPPORTED
+        }
+        return MAPI_E_FAILURE
+    }
+    MAPI_E_FAILURE
+}

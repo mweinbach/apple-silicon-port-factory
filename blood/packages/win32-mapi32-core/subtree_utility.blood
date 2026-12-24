@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/{subtree,utility}.rs (ABI from
+// MinGW-w64 public-domain mapiutil.h/mapitags.h/mapidefs.h and Wine 12.0-rc2
+// dlls/mapi32/mapi32.spec, LGPL-2.1-or-later). Copyright 2001, 2009 CodeWeavers
+// Inc., 2004 Jon Griffiths, 2009 Owen Rudge for CodeWeavers.
+
+/// `HrValidateIPMSubtree`, `ScUNCFromLocalPath`, `ScLocalPathFromUNC`,
+/// `HrComposeEID`, `HrSzFromEntryID`, `HrEntryIDFromSz`, `HrDecomposeEID`,
+/// `HrComposeMsgID`, and `HrDecomposeMsgID`.
+namespace win32_mapi32_core
+
+// ---------------------------------------------------------------------------
+// HrValidateIPMSubtree
+// ---------------------------------------------------------------------------
+
+priv const MAPI_FORCE_CREATE: u32 = 1u32
+priv const MAPI_FULL_IPM_TREE: u32 = 2u32
+priv const MAPI_MODIFY: u32 = 1u32
+priv const OPEN_IF_EXISTS: u32 = 0x0200u32
+priv const FOLDER_GENERIC: u32 = 1u32
+priv const FOLDER_SEARCH: u32 = 2u32
+
+priv const PR_ENTRYID: u32 = 0x0FFF_0102u32
+priv const PR_VALID_FOLDER_MASK: u32 = 0x35DF_0003u32
+priv const PR_IPM_SUBTREE_ENTRYID: u32 = 0x35E0_0102u32
+priv const PR_IPM_OUTBOX_ENTRYID: u32 = 0x35E2_0102u32
+priv const PR_IPM_WASTEBASKET_ENTRYID: u32 = 0x35E3_0102u32
+priv const PR_IPM_SENTMAIL_ENTRYID: u32 = 0x35E4_0102u32
+priv const PR_VIEWS_ENTRYID: u32 = 0x35E5_0102u32
+priv const PR_COMMON_VIEWS_ENTRYID: u32 = 0x35E6_0102u32
+priv const PR_FINDER_ENTRYID: u32 = 0x35E7_0102u32
+
+priv const SUBTREE_TAGS: [u32; 7] = [
+    PR_IPM_SUBTREE_ENTRYID, PR_FINDER_ENTRYID, PR_VIEWS_ENTRYID,
+    PR_COMMON_VIEWS_ENTRYID, PR_IPM_WASTEBASKET_ENTRYID,
+    PR_IPM_OUTBOX_ENTRYID, PR_IPM_SENTMAIL_ENTRYID,
+]
+priv const SUBTREE_MASKS: [u32; 7] = [
+    0x01u32, 0x80u32, 0x20u32, 0x40u32, 0x08u32, 0x04u32, 0x10u32,
+]
+priv const SUBTREE_UNDER_IPM: [bool; 7] = [
+    false, false, false, false, true, true, true,
+]
+priv const SUBTREE_FTYPES: [u32; 7] = [
+    FOLDER_GENERIC, FOLDER_SEARCH, FOLDER_GENERIC,
+    FOLDER_GENERIC, FOLDER_GENERIC, FOLDER_GENERIC, FOLDER_GENERIC,
+]
+priv const SUBTREE_FULL_ONLY: [bool; 7] = [
+    false, false, true, true, false, true, true,
+]
+priv const SUBTREE_NAMES: [str; 7] = [
+    "Top of Information Store", "Finder", "Views",
+    "Common Views", "Deleted Items", "Outbox", "Sent Items",
+]
+
+priv fn subtree_open_entry(
+    mut state: Mapi32CoreState,
+    mdb: u64,
+    eid: [u8],
+    flags: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let sc = scratch_alloc(mut state, 16u64 + eid.len())
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let obj_ty_va = sc
+    let folder_va = sc + 8u64
+    let eid_va = if eid.is_empty() { 0u64 } else { sc + 16u64 }
+    guest_wr_u32(obj_ty_va, 0u32)
+    guest_wr_u64(folder_va, 0u64)
+    if eid_va != 0u64 { guest_write_slice(eid_va, eid) }
+    let res = val_call(mut state, mdb, 17u64, eid.len(), eid_va, 0u64, flags.to_u64(), obj_ty_va, folder_va, 0u64)
+    let folder = guest_rd_u64(folder_va) ?? 0u64
+    scratch_free(mut state, sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if folder == 0u64 { return .Err(MAPI_E_NOT_FOUND) }
+    .Ok(folder)
+}
+
+priv fn subtree_get_entry_id(
+    mut state: Mapi32CoreState,
+    folder: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let sc = scratch_alloc(mut state, 24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_wr_u32(sc, 1u32)
+    guest_wr_u32(sc + 4u64, PR_ENTRYID)
+    guest_wr_u32(sc + 8u64, 0u32)
+    guest_wr_u64(sc + 16u64, 0u64)
+    let res = val_call(mut state, folder, 5u64, sc, 0u64, sc + 8u64, sc + 16u64, 0u64, 0u64, 0u64)
+    let cnt = guest_rd_u32(sc + 8u64)
+    let props_va = guest_rd_u64(sc + 16u64) ?? 0u64
+    scratch_free(mut state, sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if props_va == 0u64 || cnt == 0u32 { return .Err(MAPI_E_NOT_FOUND) }
+    let rp = rd_raw_prop(props_va)
+    let out: Result<Vec<u8>, i32> = if rp.tag == PR_ENTRYID && rp_bin_cb(rp) > 0u32
+        && rp_bin_ptr(rp) != 0u64 && readable_ptr(rp_bin_ptr(rp), rp_bin_cb(rp).to_u64()) {
+        .Ok(guest_read_vec(rp_bin_ptr(rp), rp_bin_cb(rp).to_u64()))
+    } else {
+        .Err(MAPI_E_NOT_FOUND)
+    }
+    let _ = mapi_free_buf_inner(mut state, props_va)
+    out
+}
+
+priv fn subtree_create_subfolder(
+    mut state: Mapi32CoreState,
+    parent: u64,
+    ftype: u32,
+    name: str,
+) -> Result<(u64, Vec<u8>), i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let nb = str_to_bytes(name)
+    let sc = scratch_alloc(mut state, 8u64 + nb.len() + 1u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let name_va = sc + 8u64
+    guest_wr_u64(sc, 0u64)
+    guest_write_slice(name_va, nb)
+    guest_wr_u8(name_va + nb.len(), 0u8)
+    let res = val_call(mut state, parent, 22u64, ftype.to_u64(), name_va, 0u64, 0u64, OPEN_IF_EXISTS.to_u64(), sc, 0u64)
+    let folder = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut state, sc)
+    if res is .Err(hr) { return .Err(hr) }
+    if folder == 0u64 { return .Err(MAPI_E_CALL_FAILED) }
+    match subtree_get_entry_id(mut state, folder) {
+        .Ok(eid) => .Ok((folder, move eid))
+        .Err(hr) => {
+            let _ = com_call_release(mut state, folder)
+            .Err(hr)
+        }
+    }
+}
+
+pub fn hr_validate_ipm_subtree(
+    mut state: Mapi32CoreState,
+    lp_mdb: u64,
+    ul_flags: u32,
+    lpc_values: u64,
+    lpp_values: u64,
+    lpp_err: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lpp_err != 0u64 {
+        if !writable_ptr(lpp_err, 8u64) { return E_INVALIDARG }
+        write_null_out(lpp_err)
+    }
+    if lpc_values != 0u64 {
+        if !writable_ptr(lpc_values, 4u64) { return E_INVALIDARG }
+        guest_wr_u32(lpc_values, 0u32)
+    }
+    if lpp_values != 0u64 {
+        if !writable_ptr(lpp_values, 8u64) { return E_INVALIDARG }
+        write_null_out(lpp_values)
+    }
+    let known = MAPI_FORCE_CREATE | MAPI_FULL_IPM_TREE | MAPI_UNICODE
+    if lp_mdb == 0u64 || (ul_flags & (0xFFFF_FFFFu32 ^ known)) != 0u32 { return E_INVALIDARG }
+    let force_create = (ul_flags & MAPI_FORCE_CREATE) != 0u32
+    let full_tree = (ul_flags & MAPI_FULL_IPM_TREE) != 0u32
+
+    let sc = scratch_alloc(mut state, 56u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u32(sc, 8u32)
+    guest_wr_u32(sc + 4u64, PR_VALID_FOLDER_MASK)
+    for i in 0u64..7u64 { guest_wr_u32(sc + 8u64 + i * 4u64, SUBTREE_TAGS[i]) }
+    let cnt_va = sc + 40u64
+    let props_out = sc + 48u64
+    guest_wr_u32(cnt_va, 0u32)
+    guest_wr_u64(props_out, 0u64)
+    let qres = val_call(mut state, lp_mdb, 5u64, sc, 0u64, cnt_va, props_out, 0u64, 0u64, 0u64)
+    let got_count = guest_rd_u32(cnt_va).to_u64()
+    let got_props = guest_rd_u64(props_out) ?? 0u64
+    scratch_free(mut state, sc)
+    if qres is .Err(hr) { return hr }
+
+    let ex_tags: Vec<u32> = []
+    let ex_eids: Vec<Vec<u8>> = []
+    let valid_mask: u32 = 0u32
+    if got_props != 0u64 && got_count > 0u64 {
+        for i in 0u64..got_count {
+            let p = rd_raw_prop(got_props + i * SPROPVALUE_SIZE)
+            if p.tag == PR_VALID_FOLDER_MASK {
+                valid_mask = rp_u32(p)
+            } else if prop_type(p.tag) == PT_BINARY {
+                let cb = rp_bin_cb(p).to_u64()
+                let lpb = rp_bin_ptr(p)
+                if cb > 0u64 && lpb != 0u64 && readable_ptr(lpb, cb) {
+                    ex_tags.push(p.tag)
+                    ex_eids.push(guest_read_vec(lpb, cb))
+                }
+            }
+        }
+        let _ = mapi_free_buf_inner(mut state, got_props)
+    }
+
+    let root_folder: u64 = 0u64
+    let ipm_folder: u64 = 0u64
+    let new_mask = valid_mask
+    let upd_tags: Vec<u32> = []
+    let upd_eids: Vec<Vec<u8>> = []
+    let res_tags: Vec<u32> = []
+    let res_eids: Vec<Vec<u8>> = []
+    let err_hr: i32 = S_OK
+
+    for i in 0u64..7u64 {
+        if SUBTREE_FULL_ONLY[i] && !full_tree { continue }
+        let stag = SUBTREE_TAGS[i]
+        let smask = SUBTREE_MASKS[i]
+        let opened_folder: u64 = 0u64
+        let opened_eid: Vec<u8> = []
+        for j in 0u64..ex_tags.len() {
+            if ex_tags[j] == stag {
+                if subtree_open_entry(mut state, lp_mdb, ex_eids[j], 0u32) is .Ok(f) {
+                    opened_folder = f
+                    opened_eid = ex_eids[j].clone()
+                }
+                break
+            }
+        }
+        if opened_folder != 0u64 {
+            new_mask |= smask
+            res_tags.push(stag)
+            res_eids.push(move opened_eid)
+            if stag == PR_IPM_SUBTREE_ENTRYID { ipm_folder = opened_folder } else { let _ = com_call_release(mut state, opened_folder) }
+            continue
+        }
+        if !force_create {
+            new_mask &= 0xFFFF_FFFFu32 ^ smask
+            continue
+        }
+        let parent: u64 = if SUBTREE_UNDER_IPM[i] {
+            if ipm_folder == 0u64 {
+                err_hr = MAPI_E_NOT_FOUND
+                break
+            }
+            ipm_folder
+        } else {
+            if root_folder == 0u64 {
+                let empty_eid: Vec<u8> = []
+                match subtree_open_entry(mut state, lp_mdb, empty_eid, MAPI_MODIFY) {
+                    .Ok(f) => { root_folder = f }
+                    .Err(hr) => {
+                        err_hr = hr
+                        break
+                    }
+                }
+            }
+            root_folder
+        }
+        match subtree_create_subfolder(mut state, parent, SUBTREE_FTYPES[i], SUBTREE_NAMES[i]) {
+            .Ok(pair) => {
+                new_mask |= smask
+                upd_tags.push(stag)
+                upd_eids.push(pair.1.clone())
+                res_tags.push(stag)
+                res_eids.push(move pair.1)
+                if stag == PR_IPM_SUBTREE_ENTRYID { ipm_folder = pair.0 } else { let _ = com_call_release(mut state, pair.0) }
+            }
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+    }
+    if ipm_folder != 0u64 { let _ = com_call_release(mut state, ipm_folder) }
+    if root_folder != 0u64 { let _ = com_call_release(mut state, root_folder) }
+    if err_hr < 0i32 { return err_hr }
+
+    if !upd_tags.is_empty() || new_mask != valid_mask {
+        let total = upd_tags.len() + 1u64
+        let extra: u64 = 0u64
+        for i in 0u64..upd_eids.len() { extra += upd_eids[i].len() }
+        let buf = scratch_alloc(mut state, total * SPROPVALUE_SIZE + extra)
+        if buf == 0u64 { return E_OUTOFMEMORY }
+        wr_raw_prop(buf, rp_set_ptr0(raw_prop_zero(PR_VALID_FOLDER_MASK), new_mask.to_u64()))
+        let cur = buf + total * SPROPVALUE_SIZE
+        for i in 0u64..upd_tags.len() {
+            guest_write_slice(cur, upd_eids[i])
+            wr_raw_prop(buf + (i + 1u64) * SPROPVALUE_SIZE, rp_set_bin(raw_prop_zero(upd_tags[i]), low_u32(upd_eids[i].len()), cur))
+            cur += upd_eids[i].len()
+        }
+        let sres = val_call(mut state, lp_mdb, 8u64, total, buf, 0u64, 0u64, 0u64, 0u64, 0u64)
+        scratch_free(mut state, buf)
+        if sres is .Err(hr) { return hr }
+    }
+
+    if lpc_values != 0u64 && lpp_values != 0u64 {
+        let total = res_tags.len() + 1u64
+        let .Some(root) = mbuf_new_zeroed(mut state, total * SPROPVALUE_SIZE) else { return E_OUTOFMEMORY }
+        wr_raw_prop(root, rp_set_ptr0(raw_prop_zero(PR_VALID_FOLDER_MASK), new_mask.to_u64()))
+        for i in 0u64..res_tags.len() {
+            let .Some(dst) = mbuf_more_bytes(mut state, root, res_eids[i]) else {
+                let _ = mapi_free_buf_inner(mut state, root)
+                return E_OUTOFMEMORY
+            }
+            wr_raw_prop(root + (i + 1u64) * SPROPVALUE_SIZE, rp_set_bin(raw_prop_zero(res_tags[i]), low_u32(res_eids[i].len()), dst))
+        }
+        guest_wr_u32(lpc_values, low_u32(total))
+        guest_wr_u64(lpp_values, root)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Path & EntryID utility helpers (utility.rs)
+// ---------------------------------------------------------------------------
+
+priv fn translate_unc_path(
+    move input: Vec<u8>,
+    to_local: bool,
+) -> Result<Vec<u8>, i32> needs { Mapi32CoreHost } {
+    for i in 0u64..input.len() {
+        if input[i] == 47u8 { input[i] = 92u8 }
+    }
+    let unc = input.len() >= 2u64 && input[0u64] == 92u8 && input[1u64] == 92u8
+        && !bytes_starts_with_str(input, "\\\\?\\")
+        && !bytes_starts_with_str(input, "\\\\.\\")
+    if unc != to_local { return .Err(S_FALSE) }
+    if !to_local {
+        if input.len() < 2u64 || !is_ascii_alpha(input[0u64]) || input[1u64] != 58u8
+            || (input.len() >= 3u64 && input[2u64] != 92u8) {
+            return .Err(MAPI_E_NOT_FOUND)
+        }
+        let .Some(name) = Mapi32CoreHost.wnet_get_connection(ascii_upper_byte(input[0u64])) else {
+            return .Err(MAPI_E_NOT_FOUND)
+        }
+        while !name.is_empty() && name[name.len() - 1u64] == 92u8 { let _ = (try name.pop()).is_ok() }
+        if name.is_empty() { return .Err(MAPI_E_NOT_FOUND) }
+        for i in 2u64..input.len() { name.push(input[i]) }
+        return .Ok(move name)
+    }
+    let best_len: u64 = 0u64
+    let best_letter: u8 = 0u8
+    let found = false
+    for letter in 65u8..=90u8 {
+        let .Some(root) = Mapi32CoreHost.wnet_get_connection(letter) else { continue }
+        while !root.is_empty() && root[root.len() - 1u64] == 92u8 { let _ = (try root.pop()).is_ok() }
+        if root.is_empty() { continue }
+        let n = root.len()
+        if input.len() >= n && bytes_eq_ci(bytes_slice(input, 0u64, n), root)
+            && (input.len() == n || input[n] == 92u8)
+            && (!found || n > best_len) {
+            best_len = n
+            best_letter = letter
+            found = true
+        }
+    }
+    if !found { return .Err(MAPI_E_NOT_FOUND) }
+    let out: Vec<u8> = [best_letter, 58u8]
+    if best_len == input.len() { out.push(92u8) }
+    for i in best_len..input.len() { out.push(input[i]) }
+    .Ok(move out)
+}
+
+pub fn sc_convert_unc_path(
+    source: u64,
+    dest: u64,
+    capacity: u32,
+    to_local: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if source == 0u64 || dest == 0u64 { return E_INVALIDARG }
+    let .Some(raw) = read_terminated_u8(source, 32768u64) else { return E_INVALIDARG }
+    if raw.is_empty() { return E_INVALIDARG }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let res = translate_unc_path(move raw, to_local)
+    win32_rt_base.tls_set_last_error(saved_err)
+    let name = match res { .Ok(v) => move v, .Err(e) => return e }
+    if name.len() >= capacity.to_u64() { return MAPI_E_STRING_TOO_LONG }
+    if !writable_ptr(dest, name.len() + 1u64) { return E_INVALIDARG }
+    guest_write_slice(dest, name)
+    guest_wr_u8(dest + name.len(), 0u8)
+    S_OK
+}
+
+pub fn hr_compose_eid(
+    mut state: Mapi32CoreState,
+    store_len: u32,
+    store: u64,
+    msg_len: u32,
+    message: u64,
+    length_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(length_va, 4u64) || !writable_ptr(result_va, 8u64) || message == 0u64
+        || !readable_span(message, msg_len.to_u64()) || !readable_span(store, store_len.to_u64()) {
+        return E_INVALIDARG
+    }
+    if msg_len == 0u32 { return MAPI_E_INVALID_ENTRYID }
+    if store_len != 0u32 { return MAPI_E_NO_SUPPORT }
+    let .Some(root) = mbuf_new_zeroed(mut state, msg_len.to_u64()) else { return E_OUTOFMEMORY }
+    guest_copy(root, message, msg_len.to_u64())
+    guest_wr_u32(length_va, msg_len)
+    guest_wr_u64(result_va, root)
+    S_OK
+}
+
+pub fn hr_sz_from_entry_id(
+    mut state: Mapi32CoreState,
+    cb: u32,
+    pentry: u64,
+    psz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(psz_va, 8u64) { return E_INVALIDARG }
+    write_null_out(psz_va)
+    if cb == 0u32 || pentry == 0u64 || !readable_span(pentry, cb.to_u64()) { return E_INVALIDARG }
+    let out_len = cb.to_u64() * 2u64 + 1u64
+    if out_len > MAPI_VAL_LIMIT { return E_OUTOFMEMORY }
+    let .Some(root) = mbuf_new_zeroed(mut state, out_len) else { return E_OUTOFMEMORY }
+    for i in 0u64..cb.to_u64() {
+        let b = guest_rd_u8(pentry + i)
+        guest_wr_u8(root + i * 2u64, HEX_UPPER[(b >> 4u8).to_u64()])
+        guest_wr_u8(root + i * 2u64 + 1u64, HEX_UPPER[(b & 0x0Fu8).to_u64()])
+    }
+    guest_wr_u8(root + cb.to_u64() * 2u64, 0u8)
+    guest_wr_u64(psz_va, root)
+    S_OK
+}
+
+pub fn hr_entry_id_from_sz(
+    mut state: Mapi32CoreState,
+    sz: u64,
+    pcb_va: u64,
+    ppentry_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pcb_va, 4u64) || !writable_ptr(ppentry_va, 8u64) || sz == 0u64 { return E_INVALIDARG }
+    guest_wr_u32(pcb_va, 0u32)
+    write_null_out(ppentry_va)
+    let .Some(raw) = read_terminated_u8(sz, MAX_FIELD_BYTES) else { return E_INVALIDARG }
+    if raw.is_empty() || (raw.len() % 2u64) != 0u64 { return MAPI_E_INVALID_ENTRYID }
+    let out_len = raw.len() / 2u64
+    let .Some(root) = mbuf_new_zeroed(mut state, out_len) else { return E_OUTOFMEMORY }
+    for i in 0u64..out_len {
+        let .Some(hi) = hex_nibble(raw[i * 2u64]) else {
+            let _ = mapi_free_buf_inner(mut state, root)
+            return MAPI_E_INVALID_ENTRYID
+        }
+        let .Some(lo) = hex_nibble(raw[i * 2u64 + 1u64]) else {
+            let _ = mapi_free_buf_inner(mut state, root)
+            return MAPI_E_INVALID_ENTRYID
+        }
+        guest_wr_u8(root + i, (hi << 4u8) | lo)
+    }
+    guest_wr_u32(pcb_va, low_u32(out_len))
+    guest_wr_u64(ppentry_va, root)
+    S_OK
+}
+
+pub fn hr_decompose_eid(
+    mut state: Mapi32CoreState,
+    cb_eid: u32,
+    p_eid: u64,
+    pcb_store: u64,
+    pp_store: u64,
+    pcb_msg: u64,
+    pp_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pcb_store, 4u64) || !writable_ptr(pp_store, 8u64)
+        || !writable_ptr(pcb_msg, 4u64) || !writable_ptr(pp_msg, 8u64)
+        || p_eid == 0u64 || !readable_span(p_eid, cb_eid.to_u64()) {
+        return E_INVALIDARG
+    }
+    guest_wr_u32(pcb_store, 0u32)
+    write_null_out(pp_store)
+    guest_wr_u32(pcb_msg, 0u32)
+    write_null_out(pp_msg)
+    if cb_eid == 0u32 { return MAPI_E_INVALID_ENTRYID }
+    let .Some(root) = mbuf_new_zeroed(mut state, cb_eid.to_u64()) else { return E_OUTOFMEMORY }
+    guest_copy(root, p_eid, cb_eid.to_u64())
+    guest_wr_u32(pcb_msg, cb_eid)
+    guest_wr_u64(pp_msg, root)
+    S_OK
+}
+
+pub fn hr_compose_msg_id(
+    mut state: Mapi32CoreState,
+    cb_store: u32,
+    p_store: u64,
+    cb_msg: u32,
+    p_msg: u64,
+    psz_msg_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(psz_msg_id, 8u64) { return E_INVALIDARG }
+    write_null_out(psz_msg_id)
+    let sc = scratch_alloc(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = hr_compose_eid(mut state, cb_store, p_store, cb_msg, p_msg, sc, sc + 8u64)
+    let cb = guest_rd_u32(sc)
+    let eid = guest_rd_u64(sc + 8u64) ?? 0u64
+    scratch_free(mut state, sc)
+    if hr != S_OK { return hr }
+    let res = hr_sz_from_entry_id(mut state, cb, eid, psz_msg_id)
+    let _ = mapi_free_buf_inner(mut state, eid)
+    res
+}
+
+pub fn hr_decompose_msg_id(
+    mut state: Mapi32CoreState,
+    sz_msg_id: u64,
+    pcb_store: u64,
+    pp_store: u64,
+    pcb_msg: u64,
+    pp_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pcb_store, 4u64) || !writable_ptr(pp_store, 8u64)
+        || !writable_ptr(pcb_msg, 4u64) || !writable_ptr(pp_msg, 8u64)
+        || sz_msg_id == 0u64 {
+        return E_INVALIDARG
+    }
+    guest_wr_u32(pcb_store, 0u32)
+    write_null_out(pp_store)
+    guest_wr_u32(pcb_msg, 0u32)
+    write_null_out(pp_msg)
+    let sc = scratch_alloc(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = hr_entry_id_from_sz(mut state, sz_msg_id, sc, sc + 8u64)
+    let cb = guest_rd_u32(sc)
+    let eid = guest_rd_u64(sc + 8u64) ?? 0u64
+    scratch_free(mut state, sc)
+    if hr != S_OK { return hr }
+    let res = hr_decompose_eid(mut state, cb, eid, pcb_store, pp_store, pcb_msg, pp_msg)
+    let _ = mapi_free_buf_inner(mut state, eid)
+    res
+}

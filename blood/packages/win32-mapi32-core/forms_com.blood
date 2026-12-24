@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/forms.rs (ABI from MinGW-w64
+// public-domain mapiform.h/mapiguid.h/mapicode.h and Wine 12.0-rc2
+// dlls/mapi32/mapi32.spec, LGPL-2.1-or-later). Copyright 2001, 2009 CodeWeavers
+// Inc., 2004 Jon Griffiths, 2009 Owen Rudge for CodeWeavers.
+
+/// `IMAPIFormInfo` (19 slots), `IMAPIFormContainer` (10 slots),
+/// `IMAPIFormMgr` (15 slots), `MAPIOpenFormMgr`, and
+/// `MAPIOpenLocalFormContainer`.
+namespace win32_mapi32_core
+
+priv fn create_form_info(
+    mut state: Mapi32CoreState,
+    move record: FormRecord,
+    bucket: FormBucket,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_FORM_INFO, id, VT_FORM_INFO_BASE) else { return .None }
+    state.object_count += 1i64
+    state.form_infos.insert(id, FormInfoObj { va, refs: 1u32, record: move record, bucket })
+    .Some(va)
+}
+
+priv fn create_form_container(
+    mut state: Mapi32CoreState,
+    bucket: FormBucket,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_FORM_CONT, id, VT_FORM_CONT_BASE) else { return .None }
+    state.object_count += 1i64
+    state.form_conts.insert(id, FormContObj { va, refs: 1u32, bucket })
+    .Some(va)
+}
+
+pub fn mapi_open_form_mgr(
+    mut state: Mapi32CoreState,
+    p_session: u64,
+    pp_mgr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pp_mgr, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(pp_mgr)
+    let session_va: u64 = if p_session == 0u64 {
+        0u64
+    } else {
+        match val_retain(mut state, p_session) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_FORM_MGR, id, VT_FORM_MGR_BASE) else {
+        if session_va != 0u64 { let _ = com_call_release(mut state, session_va) }
+        return E_OUTOFMEMORY
+    }
+    state.object_count += 1i64
+    state.form_mgrs.insert(id, FormMgrObj { va, refs: 1u32, session_va })
+    guest_wr_u64(pp_mgr, va)
+    S_OK
+}
+
+pub fn mapi_open_local_form_container(
+    mut state: Mapi32CoreState,
+    lpp_fcnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpp_fcnt == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lpp_fcnt)
+    let .Some(va) = create_form_container(mut state, .Local) else { return E_OUTOFMEMORY }
+    guest_wr_u64(lpp_fcnt, va)
+    S_OK
+}
+
+priv fn clear_opt_out(va: u64) needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if va != 0u64 && writable_ptr(va, 8u64) {
+        guest_wr_u64(va, 0u64)
+    }
+}
+
+priv fn form_get_last_error(ul_flags: u32, lpp_err: u64) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(lpp_err, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lpp_err)
+    if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    S_OK
+}
+
+priv fn resolve_multiple_classes(
+    mut state: Mapi32CoreState,
+    msg_classes: u64,
+    ul_flags: u32,
+    pp_array: u64,
+    single_bucket: Option<FormBucket>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pp_array, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(pp_array)
+    if (ul_flags & (0xFFFF_FFFFu32 ^ MAPIFORM_EXACTMATCH)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    if msg_classes == 0u64 || !readable_ptr(msg_classes, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    let count = guest_rd_u32(msg_classes).to_u64()
+    if count > MAX_FORM_ITEMS || !readable_ptr(msg_classes, 8u64 + count * 8u64) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let names: Vec<str> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p = guest_rd_u64(msg_classes + 8u64 + i * 8u64) ?? 0u64
+        let .Ok(s) = form_read_ansi(p) else { return MAPI_E_INVALID_PARAMETER }
+        if s.is_empty() || s.byte(s.len() - 1u64) == 46u8 { return MAPI_E_INVALID_PARAMETER }
+        names.push(move s)
+    }
+    let .Some(root) = mbuf_new_zeroed(mut state, 8u64 + count * 8u64) else { return E_OUTOFMEMORY }
+    guest_wr_u32(root, low_u32(count))
+    guest_wr_u32(root + 4u64, 0u32)
+    let exact = (ul_flags & MAPIFORM_EXACTMATCH) != 0u32
+    let any_missing = false
+    for i in 0u64..count {
+        let hit: Option<(FormRecord, FormBucket)> = if single_bucket is .Some(b) {
+            match resolve_in_bucket(state, b, names[i].clone(), exact) {
+                .Some(r) => .Some((move r, b))
+                .None => .None
+            }
+        } else {
+            resolve_across_registries(state, names[i].clone(), exact)
+        }
+        if hit is .Some(pair) {
+            if create_form_info(mut state, move pair.0, pair.1) is .Some(fva) {
+                guest_wr_u64(root + 8u64 + i * 8u64, fva)
+            } else {
+                guest_wr_u64(root + 8u64 + i * 8u64, 0u64)
+                any_missing = true
+            }
+        } else {
+            guest_wr_u64(root + 8u64 + i * 8u64, 0u64)
+            any_missing = true
+        }
+    }
+    guest_wr_u64(pp_array, root)
+    if any_missing { MAPI_W_ERRORS_RETURNED } else { S_OK }
+}
+
+// ---------------------------------------------------------------------------
+// IMAPIFormInfo dispatch (19 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_form_info_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let this = a.arg(0u64)
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    if face.kind != KIND_FORM_INFO { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            let riid = a.arg(1u64)
+            let ppv = a.arg(2u64)
+            if !writable_ptr(ppv, 8u64) { return hr_ret(E_POINTER) }
+            write_null_out(ppv)
+            if !readable_ptr(riid, 16u64) { return hr_ret(E_INVALIDARG) }
+            let .Some(g) = guest_read_guid(riid) else { return hr_ret(E_INVALIDARG) }
+            if g == IID_IUNKNOWN || g == IID_IMAPIPROP || g == IID_IMAPIFORMINFO {
+                let .Some(obj) = state.form_infos.remove(id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                obj.refs += 1u32
+                state.form_infos.insert(id, move obj)
+                guest_wr_u64(ppv, this)
+                return hr_ret(S_OK)
+            }
+            hr_ret(MAPI_E_INTERFACE_NOT_SUPPORTED)
+        }
+        1u64 => {
+            let .Some(obj) = state.form_infos.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.form_infos.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.form_infos.remove(id) else { return 0u64 }
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let r = obj.refs
+                state.form_infos.insert(id, move obj)
+                return r.to_u64()
+            }
+            free_com_obj(mut state, obj.va)
+            state.object_count -= 1i64
+            0u64
+        }
+        3u64 => hr_ret(form_get_last_error(a.u32(2u64), a.arg(3u64)))
+        4u64 => hr_ret(MAPI_E_NO_ACCESS)
+        5u64 => hr_ret(form_info_get_props(mut state, id, a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64)))
+        6u64 => hr_ret(form_info_get_prop_list(mut state, id, a.u32(1u64), a.arg(2u64)))
+        7u64 => {
+            clear_opt_out(a.arg(5u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        8u64 => {
+            clear_opt_out(a.arg(3u64))
+            hr_ret(MAPI_E_NO_ACCESS)
+        }
+        9u64 => {
+            clear_opt_out(a.arg(2u64))
+            hr_ret(MAPI_E_NO_ACCESS)
+        }
+        10u64 => {
+            clear_opt_out(a.arg(9u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        11u64 => {
+            clear_opt_out(a.arg(7u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        12u64 => {
+            let lpc = a.arg(4u64)
+            if lpc != 0u64 && writable_ptr(lpc, 4u64) { guest_wr_u32(lpc, 0u32) }
+            clear_opt_out(a.arg(5u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        13u64 => {
+            clear_opt_out(a.arg(4u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        14u64 => {
+            // CalcFormPropSet
+            let ul_flags = a.u32(1u64)
+            let pp_props = a.arg(2u64)
+            if !writable_ptr(pp_props, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_props)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Some(props) = form_info_clone_props(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            match alloc_form_prop_array(mut state, props, (ul_flags & MAPI_UNICODE) != 0u32) {
+                .Ok(p) => {
+                    guest_wr_u64(pp_props, p)
+                    hr_ret(S_OK)
+                }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        15u64 => {
+            // CalcVerbSet
+            let ul_flags = a.u32(1u64)
+            let pp_verbs = a.arg(2u64)
+            if !writable_ptr(pp_verbs, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_verbs)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Some(verbs) = form_info_clone_verbs(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            match alloc_form_verb_array(mut state, verbs, (ul_flags & MAPI_UNICODE) != 0u32) {
+                .Ok(p) => {
+                    guest_wr_u64(pp_verbs, p)
+                    hr_ret(S_OK)
+                }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        16u64 => {
+            clear_opt_out(a.arg(2u64))
+            hr_ret(MAPI_E_NOT_FOUND)
+        }
+        17u64 => {
+            // SaveForm
+            let .Ok(win_path) = form_read_ansi(a.arg(1u64)) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if win_path.is_empty() { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(rec) = form_info_clone_record(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let content = str_to_bytes(serialize_cfg(rec))
+            match Mapi32CoreHost.vfs_write_file(win_path, content) {
+                .Ok(()) => hr_ret(S_OK)
+                .Err(code) => hr_ret(if code == ERROR_NOT_SUPPORTED { MAPI_E_NO_ACCESS } else { MAPI_E_CALL_FAILED })
+            }
+        }
+        18u64 => {
+            // OpenFormContainer
+            let pp_fcnt = a.arg(1u64)
+            if !writable_ptr(pp_fcnt, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_fcnt)
+            let bucket = {
+                let .Some(obj) = state.form_infos.get_view(id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                obj.bucket
+            }
+            let .Some(cva) = create_form_container(mut state, bucket) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(pp_fcnt, cva)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(MAPI_E_NO_SUPPORT)
+    }
+}
+
+priv fn form_info_clone_record(state: Mapi32CoreState, id: u32) -> Option<FormRecord> {
+    if state.form_infos.get_view(id) is .Some(obj) { return .Some(obj.record.clone()) }
+    .None
+}
+
+priv fn form_info_clone_props(state: Mapi32CoreState, id: u32) -> Option<Vec<FormPropDef>> {
+    if state.form_infos.get_view(id) is .Some(obj) {
+        let out: Vec<FormPropDef> = []
+        for i in 0u64..obj.record.props.len() { out.push(obj.record.props[i].clone()) }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn form_info_clone_verbs(state: Mapi32CoreState, id: u32) -> Option<Vec<FormVerbDef>> {
+    if state.form_infos.get_view(id) is .Some(obj) {
+        let out: Vec<FormVerbDef> = []
+        for i in 0u64..obj.record.verbs.len() { out.push(obj.record.verbs[i].clone()) }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn form_info_get_props(
+    mut state: Mapi32CoreState,
+    id: u32,
+    lp_tags: u64,
+    ul_flags: u32,
+    lpc_values: u64,
+    lpp_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(lpc_values, 4u64) || !writable_ptr(lpp_props, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u32(lpc_values, 0u32)
+    write_null_out(lpp_props)
+    if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let unicode = (ul_flags & MAPI_UNICODE) != 0u32
+    let .Some(rec) = form_info_clone_record(state, id) else { return MAPI_E_INVALID_PARAMETER }
+    let requested = if lp_tags == 0u64 {
+        form_record_all_tags(rec, unicode)
+    } else {
+        match val_tags(lp_tags) { .Ok(t) => move t, .Err(hr) => return hr }
+    }
+    if requested.is_empty() { return S_OK }
+    let .Some(root) = mbuf_new_zeroed(mut state, requested.len() * SPROPVALUE_SIZE) else { return E_OUTOFMEMORY }
+    let hr = S_OK
+    for i in 0u64..requested.len() {
+        let ptag = requested[i]
+        match form_record_fill_prop(mut state, rec, ptag, unicode, root) {
+            .Ok(.Some(rp)) => wr_raw_prop(root + i * SPROPVALUE_SIZE, rp)
+            .Ok(.None) => {
+                hr = MAPI_W_ERRORS_RETURNED
+                wr_raw_prop(root + i * SPROPVALUE_SIZE, rp_error(ptag, MAPI_E_NOT_FOUND))
+            }
+            .Err(e) => {
+                let _ = mapi_free_buf_inner(mut state, root)
+                return e
+            }
+        }
+    }
+    guest_wr_u32(lpc_values, low_u32(requested.len()))
+    guest_wr_u64(lpp_props, root)
+    hr
+}
+
+priv fn form_info_get_prop_list(
+    mut state: Mapi32CoreState,
+    id: u32,
+    ul_flags: u32,
+    lpp_tags: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(lpp_tags, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lpp_tags)
+    if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let .Some(rec) = form_info_clone_record(state, id) else { return MAPI_E_INVALID_PARAMETER }
+    let tags = form_record_all_tags(rec, (ul_flags & MAPI_UNICODE) != 0u32)
+    let .Some(root) = mbuf_new_zeroed(mut state, (1u64 + tags.len()) * 4u64) else { return E_OUTOFMEMORY }
+    guest_wr_u32(root, low_u32(tags.len()))
+    for i in 0u64..tags.len() { guest_wr_u32(root + (1u64 + i) * 4u64, tags[i]) }
+    guest_wr_u64(lpp_tags, root)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IMAPIFormContainer dispatch (10 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_form_cont_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let this = a.arg(0u64)
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    if face.kind != KIND_FORM_CONT { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            let riid = a.arg(1u64)
+            let ppv = a.arg(2u64)
+            if !writable_ptr(ppv, 8u64) { return hr_ret(E_POINTER) }
+            write_null_out(ppv)
+            if !readable_ptr(riid, 16u64) { return hr_ret(E_INVALIDARG) }
+            let .Some(g) = guest_read_guid(riid) else { return hr_ret(E_INVALIDARG) }
+            if g == IID_IUNKNOWN || g == IID_IMAPIFORMCONTAINER {
+                let .Some(obj) = state.form_conts.remove(id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                obj.refs += 1u32
+                state.form_conts.insert(id, move obj)
+                guest_wr_u64(ppv, this)
+                return hr_ret(S_OK)
+            }
+            hr_ret(MAPI_E_INTERFACE_NOT_SUPPORTED)
+        }
+        1u64 => {
+            let .Some(obj) = state.form_conts.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.form_conts.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.form_conts.remove(id) else { return 0u64 }
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let r = obj.refs
+                state.form_conts.insert(id, move obj)
+                return r.to_u64()
+            }
+            free_com_obj(mut state, obj.va)
+            state.object_count -= 1i64
+            0u64
+        }
+        3u64 => hr_ret(form_get_last_error(a.u32(2u64), a.arg(3u64)))
+        4u64 => {
+            // InstallForm
+            let ul_flags = a.u32(2u64)
+            let sz_path = a.arg(3u64)
+            let known = MAPI_UNICODE | MAPIFORM_INSTALL_DIALOG | MAPIFORM_INSTALL_OVERWRITEONCONFLICT
+            if (ul_flags & (0xFFFF_FFFFu32 ^ known)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            if (ul_flags & MAPIFORM_INSTALL_DIALOG) != 0u32 && sz_path == 0u64 { return hr_ret(MAPI_E_NO_SUPPORT) }
+            let .Ok(win_path) = form_read_tstr(sz_path, (ul_flags & MAPI_UNICODE) != 0u32) else {
+                return hr_ret(MAPI_E_INVALID_PARAMETER)
+            }
+            if win_path.is_empty() { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let bytes = match Mapi32CoreHost.vfs_read_file(win_path, MAX_CFG_BYTES + 1u64) {
+                .Ok(b) => {
+                    if b.len() > MAX_CFG_BYTES { return hr_ret(E_OUTOFMEMORY) }
+                    move b
+                }
+                .Err(code) => return hr_ret(if code == ERROR_BAD_EXE_FORMAT { E_OUTOFMEMORY } else { MAPI_E_NOT_FOUND })
+            }
+            let record = match parse_cfg(bytes_to_str_lossy(bytes)) {
+                .Ok(r) => move r
+                .Err(hr) => return hr_ret(hr)
+            }
+            let key = str_to_ascii_lower(record.message_class)
+            let overwrite = (ul_flags & MAPIFORM_INSTALL_OVERWRITEONCONFLICT) != 0u32
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            match bucket {
+                .Local => {
+                    if state.forms_local.contains(key.clone()) && !overwrite { return hr_ret(MAPI_E_COLLISION) }
+                    state.forms_local.insert(move key, move record)
+                }
+                .Personal => {
+                    if state.forms_personal.contains(key.clone()) && !overwrite { return hr_ret(MAPI_E_COLLISION) }
+                    state.forms_personal.insert(move key, move record)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // RemoveForm
+            let .Ok(cname) = form_read_ansi(a.arg(1u64)) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if cname.is_empty() { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let key = str_to_ascii_lower(cname)
+            let ok = match bucket {
+                .Local => state.forms_local.remove(key).is_some()
+                .Personal => state.forms_personal.remove(key).is_some()
+            }
+            hr_ret(if ok { S_OK } else { MAPI_E_NOT_FOUND })
+        }
+        6u64 => {
+            // ResolveMessageClass
+            let pp_info = a.arg(3u64)
+            let ul_flags = a.u32(2u64)
+            if !writable_ptr(pp_info, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_info)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPIFORM_EXACTMATCH)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Ok(cname) = form_read_ansi(a.arg(1u64)) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if cname.is_empty() || cname.byte(cname.len() - 1u64) == 46u8 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(rec) = resolve_in_bucket(state, bucket, cname, (ul_flags & MAPIFORM_EXACTMATCH) != 0u32) else {
+                return hr_ret(MAPI_E_NOT_FOUND)
+            }
+            let .Some(fva) = create_form_info(mut state, move rec, bucket) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(pp_info, fva)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            hr_ret(resolve_multiple_classes(mut state, a.arg(1u64), a.u32(2u64), a.arg(3u64), .Some(bucket)))
+        }
+        8u64 => {
+            // CalcFormPropSet
+            let ul_flags = a.u32(1u64)
+            let pp_res = a.arg(2u64)
+            if !writable_ptr(pp_res, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_res)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let combined = form_bucket_union_props(state, bucket)
+            match alloc_form_prop_array(mut state, combined, (ul_flags & MAPI_UNICODE) != 0u32) {
+                .Ok(p) => {
+                    guest_wr_u64(pp_res, p)
+                    hr_ret(S_OK)
+                }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        9u64 => {
+            // GetDisplay
+            let ul_flags = a.u32(1u64)
+            let psz = a.arg(2u64)
+            if !writable_ptr(psz, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(psz)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Some(bucket) = form_cont_bucket(state, id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let label = match bucket { .Local => "Local Forms", .Personal => "Personal Forms" }
+            if (ul_flags & MAPI_UNICODE) != 0u32 {
+                let units = str_to_utf16_le_z(label)
+                let .Some(root) = mbuf_new_zeroed(mut state, units.len() * 2u64) else { return hr_ret(E_OUTOFMEMORY) }
+                for i in 0u64..units.len() { guest_wr_u16(root + i * 2u64, units[i]) }
+                guest_wr_u64(psz, root)
+            } else {
+                let b = str_to_bytes(label)
+                let .Some(root) = mbuf_new_zeroed(mut state, b.len() + 1u64) else { return hr_ret(E_OUTOFMEMORY) }
+                guest_write_slice(root, b)
+                guest_wr_u64(psz, root)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(MAPI_E_NO_SUPPORT)
+    }
+}
+
+priv fn form_cont_bucket(state: Mapi32CoreState, id: u32) -> Option<FormBucket> {
+    if state.form_conts.get_view(id) is .Some(obj) { return .Some(obj.bucket) }
+    .None
+}
+
+priv fn form_bucket_union_props(state: Mapi32CoreState, bucket: FormBucket) -> Vec<FormPropDef> {
+    let keys: Vec<str> = []
+    match bucket {
+        .Local => {
+            for k in state.forms_local.keys_view() { keys.push(k.clone()) }
+        }
+        .Personal => {
+            for k in state.forms_personal.keys_view() { keys.push(k.clone()) }
+        }
+    }
+    keys.sort()
+    let combined: Vec<FormPropDef> = []
+    for i in 0u64..keys.len() {
+        if form_bucket_get(state, bucket, keys[i].clone()) is .Some(rec) {
+            for j in 0u64..rec.props.len() {
+                let p = rec.props[j].clone()
+                let exists = for k in 0u64..combined.len() {
+                    if form_prop_same_id(combined[k].clone(), p) { break true }
+                } else { false }
+                if !exists { combined.push(move p) }
+            }
+        }
+    }
+    combined
+}
+
+// ---------------------------------------------------------------------------
+// IMAPIFormMgr dispatch (15 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_form_mgr_slot(
+    mut state: Mapi32CoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let this = a.arg(0u64)
+    let .Some(face) = lookup_com_face(state, this) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    if face.kind != KIND_FORM_MGR { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            let riid = a.arg(1u64)
+            let ppv = a.arg(2u64)
+            if !writable_ptr(ppv, 8u64) { return hr_ret(E_POINTER) }
+            write_null_out(ppv)
+            if !readable_ptr(riid, 16u64) { return hr_ret(E_INVALIDARG) }
+            let .Some(g) = guest_read_guid(riid) else { return hr_ret(E_INVALIDARG) }
+            if g == IID_IUNKNOWN || g == IID_IMAPIFORMMGR {
+                let .Some(obj) = state.form_mgrs.remove(id) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                obj.refs += 1u32
+                state.form_mgrs.insert(id, move obj)
+                guest_wr_u64(ppv, this)
+                return hr_ret(S_OK)
+            }
+            hr_ret(MAPI_E_INTERFACE_NOT_SUPPORTED)
+        }
+        1u64 => {
+            let .Some(obj) = state.form_mgrs.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.form_mgrs.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.form_mgrs.remove(id) else { return 0u64 }
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let r = obj.refs
+                state.form_mgrs.insert(id, move obj)
+                return r.to_u64()
+            }
+            free_com_obj(mut state, obj.va)
+            if obj.session_va != 0u64 { let _ = com_call_release(mut state, obj.session_va) }
+            state.object_count -= 1i64
+            0u64
+        }
+        3u64 => hr_ret(form_get_last_error(a.u32(2u64), a.arg(3u64)))
+        4u64 => {
+            // LoadForm (11 args after this -> index 11)
+            clear_opt_out(a.arg(11u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        5u64 => {
+            // ResolveMessageClass
+            let ul_flags = a.u32(2u64)
+            let pp_res = a.arg(4u64)
+            if !writable_ptr(pp_res, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(pp_res)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPIFORM_EXACTMATCH)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let .Ok(cname) = form_read_ansi(a.arg(1u64)) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if cname.is_empty() || cname.byte(cname.len() - 1u64) == 46u8 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(pair) = resolve_across_registries(state, cname, (ul_flags & MAPIFORM_EXACTMATCH) != 0u32) else {
+                return hr_ret(MAPI_E_NOT_FOUND)
+            }
+            let .Some(fva) = create_form_info(mut state, move pair.0, pair.1) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(pp_res, fva)
+            hr_ret(S_OK)
+        }
+        6u64 => hr_ret(resolve_multiple_classes(mut state, a.arg(1u64), a.u32(2u64), a.arg(4u64), .None))
+        7u64 => hr_ret(mgr_calc_form_prop_set(mut state, a.arg(1u64), a.u32(2u64), a.arg(3u64)))
+        8u64 => {
+            clear_opt_out(a.arg(5u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        9u64 => {
+            clear_opt_out(a.arg(5u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        10u64 => {
+            clear_opt_out(a.arg(6u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        11u64 => {
+            clear_opt_out(a.arg(3u64))
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        12u64 => {
+            // OpenFormContainer
+            let hfrmreg = a.u32(1u64)
+            let lpunk = a.arg(2u64)
+            let lpp_fcnt = a.arg(3u64)
+            if !writable_ptr(lpp_fcnt, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(lpp_fcnt)
+            if hfrmreg == HFRMREG_DEFAULT || hfrmreg == HFRMREG_LOCAL {
+                let .Some(cva) = create_form_container(mut state, .Local) else { return hr_ret(E_OUTOFMEMORY) }
+                guest_wr_u64(lpp_fcnt, cva)
+                return hr_ret(S_OK)
+            }
+            if hfrmreg == HFRMREG_PERSONAL {
+                let .Some(cva) = create_form_container(mut state, .Personal) else { return hr_ret(E_OUTOFMEMORY) }
+                guest_wr_u64(lpp_fcnt, cva)
+                return hr_ret(S_OK)
+            }
+            if hfrmreg == HFRMREG_FOLDER {
+                return hr_ret(if lpunk == 0u64 { MAPI_E_INVALID_PARAMETER } else { MAPI_E_NO_SUPPORT })
+            }
+            hr_ret(MAPI_E_INVALID_PARAMETER)
+        }
+        13u64 => {
+            // PrepareForm
+            let ul_flags = a.u32(2u64)
+            let p_info = a.arg(3u64)
+            if p_info == 0u64 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if ul_flags != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            if !readable_ptr(p_info, 8u64) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            // IsInConflict
+            let msg_status = a.u32(2u64)
+            let .Ok(cname) = form_read_ansi(a.arg(3u64)) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if cname.is_empty() || cname.byte(cname.len() - 1u64) == 46u8 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            if (msg_status & MSGSTATUS_IN_CONFLICT) == 0u32 { return hr_ret(S_FALSE) }
+            if resolve_across_registries(state, cname, false) is .Some(pair) {
+                if pair.0.handles_conflict { return hr_ret(S_FALSE) }
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(MAPI_E_NO_SUPPORT)
+    }
+}
+
+priv fn mgr_calc_form_prop_set(
+    mut state: Mapi32CoreState,
+    p_arr: u64,
+    ul_flags: u32,
+    pp_res: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if !writable_ptr(pp_res, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(pp_res)
+    let mode = ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)
+    if mode != FORMPROPSET_UNION && mode != FORMPROPSET_INTERSECTION { return MAPI_E_UNKNOWN_FLAGS }
+    if p_arr == 0u64 || !readable_ptr(p_arr, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    let count = guest_rd_u32(p_arr).to_u64()
+    if count > MAX_FORM_ITEMS || !readable_ptr(p_arr, 8u64 + count * 8u64) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let per_form: Vec<Vec<FormPropDef>> = []
+    let out_tmp = scratch_alloc(mut state, 8u64)
+    if out_tmp == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..count {
+        let form = guest_rd_u64(p_arr + 8u64 + i * 8u64) ?? 0u64
+        if form == 0u64 { continue }
+        guest_wr_u64(out_tmp, 0u64)
+        let call_res = val_call(mut state, form, 14u64, (ul_flags & MAPI_UNICODE).to_u64(), out_tmp, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let raw_arr = guest_rd_u64(out_tmp) ?? 0u64
+        if call_res is .Err(hr) {
+            scratch_free(mut state, out_tmp)
+            return hr
+        }
+        let parsed = capture_form_props_from_array(raw_arr)
+        let _ = mapi_free_buf_inner(mut state, raw_arr)
+        match parsed {
+            .Ok(v) => per_form.push(move v)
+            .Err(hr) => {
+                scratch_free(mut state, out_tmp)
+                return hr
+            }
+        }
+    }
+    scratch_free(mut state, out_tmp)
+    let result: Vec<FormPropDef> = []
+    if mode == FORMPROPSET_UNION {
+        for i in 0u64..per_form.len() {
+            for j in 0u64..per_form[i].len() {
+                let p = per_form[i][j].clone()
+                let dup = for k in 0u64..result.len() {
+                    if form_prop_same_id(result[k].clone(), p) { break true }
+                } else { false }
+                if !dup { result.push(move p) }
+            }
+        }
+    } else if !per_form.is_empty() {
+        for j in 0u64..per_form[0u64].len() {
+            let p = per_form[0u64][j].clone()
+            let dup = for k in 0u64..result.len() {
+                if form_prop_same_id(result[k].clone(), p) { break true }
+            } else { false }
+            if dup { continue }
+            let in_all = for o in 1u64..per_form.len() {
+                let has = for q in 0u64..per_form[o].len() {
+                    if form_prop_same_id(per_form[o][q].clone(), p) { break true }
+                } else { false }
+                if !has { break false }
+            } else { true }
+            if in_all { result.push(move p) }
+        }
+    }
+    match alloc_form_prop_array(mut state, result, (ul_flags & MAPI_UNICODE) != 0u32) {
+        .Ok(p) => {
+            guest_wr_u64(pp_res, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}

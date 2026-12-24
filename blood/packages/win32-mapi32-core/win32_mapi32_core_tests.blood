@@ -1,0 +1,1050 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_mapi32_core` (Wave W5 slot `0x7A`).
+// Ported test contracts from crates/win32-rt/src/misc/mapi32.rs and
+// crates/win32-rt/src/misc/mapi32/{cmc,forms,tnef,rtf,subtree,utility,
+// legacy65,omi196,details270,advise,columns}.rs plus ole32/fill/attachment.rs.
+// Copyright 1998 Justin Bradford, 2001, 2009 CodeWeavers Inc.,
+// 2004 Jon Griffiths, 2005 Hans Leidekker, 2009 Owen Rudge for CodeWeavers.
+namespace win32_mapi32_core
+
+// Synthetic mock function-pointer addresses (all have 0x00 top byte).
+priv const MFN_ADVISE: u64 = 0x0000_2000_0000_0010u64
+priv const MFN_FILTER: u64 = 0x0000_2000_0000_0020u64
+priv const MFN_TBL_QCOLS: u64 = 0x0000_2000_0000_0030u64
+priv const MFN_TBL_SCOLS: u64 = 0x0000_2000_0000_0040u64
+priv const MFN_TBL_REL: u64 = 0x0000_2000_0000_0050u64
+priv const MFN_OMI_FLAGS: u64 = 0x0000_2000_0000_0100u64
+priv const MFN_OMI_INIT: u64 = 0x0000_2000_0000_0110u64
+priv const MFN_OMI_ORD8: u64 = 0x0000_2000_0000_0120u64
+priv const MFN_OMI_WIZ: u64 = 0x0000_2000_0000_0130u64
+priv const MFN_OMI_HOOK: u64 = 0x0000_2000_0000_0140u64
+priv const MFN_STM_QI: u64 = 0x0000_2000_0000_0200u64
+priv const MFN_STM_AR: u64 = 0x0000_2000_0000_0210u64
+priv const MFN_STM_REL: u64 = 0x0000_2000_0000_0220u64
+priv const MFN_STM_RD: u64 = 0x0000_2000_0000_0230u64
+priv const MFN_STM_WR: u64 = 0x0000_2000_0000_0240u64
+priv const MFN_STM_SEEK: u64 = 0x0000_2000_0000_0250u64
+priv const MFN_STM_SETSZ: u64 = 0x0000_2000_0000_0260u64
+priv const MFN_STM_COMMIT: u64 = 0x0000_2000_0000_0270u64
+priv const MFN_STM_STAT: u64 = 0x0000_2000_0000_0280u64
+priv const MFN_DEL_REL: u64 = 0x0000_2000_0000_0300u64
+priv const MFN_DEL_STAT: u64 = 0x0000_2000_0000_0310u64
+priv const MFN_DEL_OPEN_STM: u64 = 0x0000_2000_0000_0320u64
+priv const MFN_DEL_STM_RD: u64 = 0x0000_2000_0000_0330u64
+priv const MFN_ST_BASE: u64 = 0x0000_2000_0000_0400u64
+priv const MFN_NOOP_OK: u64 = 0x0000_2000_0000_0500u64
+
+priv struct MockHostState {
+    bad_ptr: u64
+    code_ptrs: Set<u64>
+    uninit_last_calls: u64
+    advise_calls: u64
+    advise_ctx: u64
+    advise_cnt: u64
+    tbl_prev_va: u64
+    tbl_set_tags: Vec<u32>
+    tbl_set_calls: u64
+    tid: u32
+    dialog_ret: i32
+    dialog_calls: u64
+    dialog_caption: str
+    dialog_body: str
+    valid_hwnd: u64
+    drives: Map<u8, Vec<u8>>
+    sys_dir: str
+    win_dir: str
+    main_exe: Option<str>
+    loaded_mods: Map<str, u64>
+    files: Map<str, Vec<u8>>
+    reg_vals: Map<str, RegStringValue>
+    reg_enums: Map<str, Vec<RegEnumEntry>>
+    env_map: Map<str, str>
+    next_pin: u64
+    pins_active: Set<u64>
+    next_hmod: u64
+    live_hmods: Set<u64>
+    provider_hmod: u64
+    provider_calls: Vec<u64>
+    last_init_a8: u64
+    stm_buf: Vec<u8>
+    stm_pos: u64
+    stm_refs: u32
+    stm_obj_va: u64
+    del_stg_va: u64
+    del_stm_va: u64
+    del_rels: u64
+    last_win_ilb: u64
+    store_obj_va: u64
+    store_root_va: u64
+    store_created: Vec<str>
+    store_set_mask: u32
+}
+
+priv fn t_mock_state() -> MockHostState {
+    let codes: Set<u64> = Set.new()
+    let list = [
+        MFN_ADVISE, MFN_FILTER, MFN_TBL_QCOLS, MFN_TBL_SCOLS, MFN_TBL_REL,
+        MFN_OMI_FLAGS, MFN_OMI_INIT, MFN_OMI_ORD8, MFN_OMI_WIZ, MFN_OMI_HOOK,
+        MFN_STM_QI, MFN_STM_AR, MFN_STM_REL, MFN_STM_RD, MFN_STM_WR, MFN_STM_SEEK,
+        MFN_STM_SETSZ, MFN_STM_COMMIT, MFN_STM_STAT, MFN_DEL_REL, MFN_DEL_STAT,
+        MFN_DEL_OPEN_STM, MFN_DEL_STM_RD, MFN_NOOP_OK,
+    ]
+    for i in 0u64..list.len() { let _ = codes.insert(list[i]) }
+    for i in 0u64..16u64 { let _ = codes.insert(MFN_ST_BASE + i * 16u64) }
+    MockHostState {
+        bad_ptr: 0x0000_0000_BAD0_0000u64
+        code_ptrs: move codes
+        uninit_last_calls: 0u64
+        advise_calls: 0u64
+        advise_ctx: 0u64
+        advise_cnt: 0u64
+        tbl_prev_va: 0u64
+        tbl_set_tags: []
+        tbl_set_calls: 0u64
+        tid: 42u32
+        dialog_ret: 1i32
+        dialog_calls: 0u64
+        dialog_caption: ""
+        dialog_body: ""
+        valid_hwnd: 0x1001u64
+        drives: Map.new()
+        sys_dir: "C:\\Windows\\System32"
+        win_dir: "C:\\Windows"
+        main_exe: .None
+        loaded_mods: Map.new()
+        files: Map.new()
+        reg_vals: Map.new()
+        reg_enums: Map.new()
+        env_map: Map.new()
+        next_pin: 1u64
+        pins_active: Set.new()
+        next_hmod: 0x0000_3000_0000_0000u64
+        live_hmods: Set.new()
+        provider_hmod: 0u64
+        provider_calls: []
+        last_init_a8: 0u64
+        stm_buf: []
+        stm_pos: 0u64
+        stm_refs: 1u32
+        stm_obj_va: 0u64
+        del_stg_va: 0u64
+        del_stm_va: 0u64
+        del_rels: 0u64
+        last_win_ilb: 0u64
+        store_obj_va: 0u64
+        store_root_va: 0u64
+        store_created: []
+        store_set_mask: 0u32
+    }
+}
+
+priv fn t_reg_key(root: u64, subkey: str, val: Option<str>) -> str {
+    let vn = if val is .Some(s) { s } else { "" }
+    "${root}|${str_to_ascii_lower(subkey)}|${str_to_ascii_lower(vn)}"
+}
+
+priv fn t_release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn t_mock_dispatch_call(
+    mut m: MockHostState,
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a8: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if fn_va == MFN_NOOP_OK { return .Some(0u64) }
+    if fn_va == MFN_ADVISE {
+        m.advise_calls += 1u64
+        m.advise_ctx = a0
+        m.advise_cnt = a1
+        return .Some(0u64)
+    }
+    if fn_va == MFN_FILTER {
+        let cnt = guest_rd_u32(a0).to_u64()
+        let kept: Vec<u32> = []
+        for i in 0u64..cnt {
+            let tg = guest_rd_u32(a0 + 4u64 + i * 4u64)
+            if tg != 0xDEAD_0003u32 { kept.push(tg) }
+        }
+        guest_wr_u32(a0, low_u32(kept.len()))
+        for i in 0u64..kept.len() { guest_wr_u32(a0 + 4u64 + i * 4u64, kept[i]) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_TBL_QCOLS {
+        guest_wr_u64(a2, m.tbl_prev_va)
+        return .Some(0u64)
+    }
+    if fn_va == MFN_TBL_SCOLS {
+        m.tbl_set_calls += 1u64
+        m.tbl_set_tags.clear()
+        let cnt = guest_rd_u32(a1).to_u64()
+        for i in 0u64..cnt { m.tbl_set_tags.push(guest_rd_u32(a1 + 4u64 + i * 4u64)) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_TBL_REL { return .Some(0u64) }
+    if fn_va == MFN_OMI_FLAGS {
+        m.provider_calls.push(fn_va)
+        if a1 != 0u64 { guest_wr_u32(a1, 0x1357_2468u32) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_OMI_INIT {
+        m.provider_calls.push(fn_va)
+        m.last_init_a8 = a8
+        return .Some(0u64)
+    }
+    if fn_va == MFN_OMI_ORD8 || fn_va == MFN_OMI_WIZ || fn_va == MFN_OMI_HOOK {
+        m.provider_calls.push(fn_va)
+        return .Some(0u64)
+    }
+    if fn_va == MFN_STM_QI {
+        if m.stm_obj_va != 0u64 {
+            let .Some(g) = guest_read_guid(a1) else { return .Some(hr_ret(E_POINTER)) }
+            if g == IID_ISTREAM || g == IID_IUNKNOWN || g == IID_ILOCKBYTES {
+                m.stm_refs += 1u32
+                guest_wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+        }
+        return .Some(hr_ret(E_NOINTERFACE))
+    }
+    if fn_va == MFN_STM_AR {
+        m.stm_refs += 1u32
+        return .Some(m.stm_refs.to_u64())
+    }
+    if fn_va == MFN_STM_REL {
+        if m.stm_refs > 0u32 { m.stm_refs -= 1u32 }
+        return .Some(m.stm_refs.to_u64())
+    }
+    if fn_va == MFN_STM_RD {
+        let want = low_u32(a2).to_u64()
+        let avail = if m.stm_pos < m.stm_buf.len() { m.stm_buf.len() - m.stm_pos } else { 0u64 }
+        let n = std.num.min(want, avail)
+        if n > 0u64 { guest_write_slice(a1, bytes_slice(m.stm_buf, m.stm_pos, m.stm_pos + n)) }
+        m.stm_pos += n
+        if a3 != 0u64 { guest_wr_u32(a3, low_u32(n)) }
+        return .Some(if n == want { 0u64 } else { 1u64 })
+    }
+    if fn_va == MFN_STM_WR {
+        let n = low_u32(a2).to_u64()
+        let data = guest_read_vec(a1, n)
+        let end = m.stm_pos + n
+        while m.stm_buf.len() < end { m.stm_buf.push(0u8) }
+        for i in 0u64..n { m.stm_buf[m.stm_pos + i] = data[i] }
+        m.stm_pos = end
+        if a3 != 0u64 { guest_wr_u32(a3, low_u32(n)) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_STM_SEEK {
+        let delta = a1.cast_signed()
+        let base_p: i64 = match low_u32(a2) {
+            0u32 => 0i64
+            1u32 => m.stm_pos.cast_signed()
+            2u32 => m.stm_buf.len().cast_signed()
+            _ => return .Some(hr_ret(STG_E_INVALIDFUNCTION))
+        }
+        let next = base_p + delta
+        if next < 0i64 { return .Some(hr_ret(STG_E_SEEKERROR)) }
+        m.stm_pos = next.cast_unsigned()
+        if a3 != 0u64 { guest_wr_u64(a3, m.stm_pos) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_STM_SETSZ {
+        while m.stm_buf.len() < a1 { m.stm_buf.push(0u8) }
+        if m.stm_buf.len() > a1 { m.stm_buf = bytes_slice(m.stm_buf, 0u64, a1) }
+        return .Some(0u64)
+    }
+    if fn_va == MFN_STM_COMMIT { return .Some(0u64) }
+    if fn_va == MFN_STM_STAT {
+        guest_zero(a1, STATSTG_SIZE)
+        guest_wr_u32(a1 + 8u64, 2u32)
+        guest_wr_u64(a1 + 16u64, m.stm_buf.len())
+        return .Some(0u64)
+    }
+    if fn_va == MFN_DEL_REL {
+        m.del_rels += 1u64
+        return .Some(0u64)
+    }
+    if fn_va == MFN_DEL_STAT {
+        guest_zero(a1, STATSTG_SIZE)
+        guest_wr_u32(a1 + 8u64, if a0 == m.del_stg_va { 1u32 } else { 2u32 })
+        guest_wr_u32(a1 + 48u64, 0xFFu32) // AttView must overwrite grfMode with v.mode
+        return .Some(0u64)
+    }
+    if fn_va == MFN_DEL_OPEN_STM {
+        guest_wr_u64(a5, m.del_stm_va)
+        return .Some(0u64)
+    }
+    if fn_va == MFN_DEL_STM_RD {
+        if a3 != 0u64 { guest_wr_u32(a3, 0u32) }
+        return .Some(0u64)
+    }
+    // Store/folder mock slots (MFN_ST_BASE + k*16)
+    if fn_va >= MFN_ST_BASE && fn_va < MFN_ST_BASE + 256u64 {
+        let k = (fn_va - MFN_ST_BASE) / 16u64
+        if k == 2u64 { return .Some(0u64) } // Release
+        if k == 5u64 {
+            // GetProps -> return MAPI_E_NOT_FOUND so HrValidateIPMSubtree creates folders
+            if a3 != 0u64 { guest_wr_u32(a3, 0u32) }
+            if a4 != 0u64 { guest_wr_u64(a4, 0u64) }
+            return .Some(hr_ret(MAPI_E_NOT_FOUND))
+        }
+        if k == 8u64 {
+            // SetProps -> capture PR_VALID_FOLDER_MASK
+            let cnt = low_u32(a1).to_u64()
+            for i in 0u64..cnt {
+                let rp = rd_raw_prop(a2 + i * 24u64)
+                if rp.tag == PR_VALID_FOLDER_MASK { m.store_set_mask = rp_u32(rp) }
+            }
+            if a3 != 0u64 { guest_wr_u64(a3, 0u64) }
+            return .Some(0u64)
+        }
+        if k == 11u64 {
+            // OpenEntry (store slot 17 mapped to k=11) -> return MAPI_E_NOT_FOUND or root
+            if a1 == 0u64 && m.store_root_va != 0u64 {
+                return .Some(hr_ret(MAPI_E_NOT_FOUND))
+            }
+            return .Some(hr_ret(MAPI_E_NOT_FOUND))
+        }
+        if k == 12u64 {
+            // CreateFolder (folder slot 20 mapped to k=12)
+            m.store_created.push(bytes_to_str_lossy(read_ansi_raw(a2)))
+            return .Some(hr_ret(MAPI_E_NO_SUPPORT))
+        }
+        return .Some(hr_ret(MAPI_E_NO_SUPPORT))
+    }
+    .None
+}
+
+priv layer MockMapiHost(
+    move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): Mapi32CoreHost needs { port_guest_mem.GuestMemSys } {
+    defer t_release_mock(move sh)
+
+    fn probe_memory(addr: u64, _len: u64, _write: bool) -> Option<bool> {
+        std.sync.Shared.with_mutex(sh) { mut m => .Some(addr != 0u64 && addr != m.bad_ptr) }
+    }
+    fn heap_block_size(_p: u64) -> Option<u64> { .None }
+    fn is_code_ptr(addr: u64) -> Option<bool> {
+        std.sync.Shared.with_mutex(sh) { mut m => .Some(m.code_ptrs.contains(addr)) }
+    }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => t_mock_dispatch_call(mut m, fn_va, a0, a1, a2, a3, a4, a5, 0u64) }
+    }
+    fn call_guest9(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, _a6: u64, _a7: u64, a8: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => t_mock_dispatch_call(mut m, fn_va, a0, a1, a2, a3, a4, a5, a8) }
+    }
+    fn heap_alloc(_b: u64) -> Option<u64> { .None }
+    fn heap_free(_p: u64) -> bool { false }
+    fn local_alloc(_f: u32, _b: u64) -> Option<u64> { .None }
+    fn local_realloc(_p: u64, _b: u64, _f: u32) -> Option<u64> { .None }
+    fn local_free(_p: u64) -> bool { false }
+    fn local_size(_p: u64) -> Option<u64> { .None }
+    fn task_mem_free(_p: u64) {}
+    fn new_guid() -> Option<port_bytes.Guid> { .None }
+    fn compare_string_w(_l: u32, _f: u32, _s1: u64, _c1: i32, _s2: u64, _c2: i32) -> i32 { 2i32 }
+    fn multi_byte_to_wide_char(_cp: u32, _f: u32, _s: u64, _cb: i32, _d: u64, _cch: i32) -> i32 { 0i32 }
+    fn wide_char_to_multi_byte(
+        _cp: u32, _f: u32, _s: u64, _cch: i32, _d: u64, _cb: i32, _def: u64, _u: u64,
+    ) -> i32 { 0i32 }
+    fn current_thread_id() -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.tid }
+    }
+    fn validate_owner_window(hwnd: u64) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if hwnd == m.valid_hwnd { .Ok(()) } else { .Err(ERROR_INVALID_WINDOW_HANDLE) }
+        }
+    }
+    fn present_modal_dialog(_o: u64, caption: str, body: str, _f: u32) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.dialog_calls += 1u64
+            m.dialog_caption = caption.clone()
+            m.dialog_body = body.clone()
+            m.dialog_ret
+        }
+    }
+    fn on_mapi_uninitialize_last() {
+        std.sync.Shared.with_mutex(sh) { mut m => m.uninit_last_calls += 1u64 }
+    }
+    fn fdecode_id(ascii: [u8]) -> Option<Vec<u8>> {
+        if bytes_eq_str_ci(ascii, "ENC123") { return .Some([0xAAu8, 0xBBu8]) }
+        .None
+    }
+    fn wnet_get_connection(d: u8) -> Option<Vec<u8>> {
+        let up = ascii_upper_byte(d)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.drives.get_view(up) is .Some(v) { .Some(bytes_slice(v.view_of(), 0u64, v.len())) } else { .None }
+        }
+    }
+    fn create_stream_on_hglobal(_h: u64, _d: i32) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.stm_obj_va != 0u64 { HostPtrResult { hr: S_OK, ptr: m.stm_obj_va } }
+            else { HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 } }
+        }
+    }
+    fn stg_create_docfile_on_ilockbytes(plkbyt: u64, _gm: u32) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_win_ilb = plkbyt
+            HostPtrResult { hr: S_OK, ptr: m.del_stg_va }
+        }
+    }
+    fn stg_open_storage_on_ilockbytes(plkbyt: u64, _gm: u32) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_win_ilb = plkbyt
+            HostPtrResult { hr: S_OK, ptr: m.del_stg_va }
+        }
+    }
+    fn stg_deserialize_compound(_b: [u8]) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.del_stg_va != 0u64 { HostPtrResult { hr: S_OK, ptr: m.del_stg_va } }
+            else { HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 } }
+        }
+    }
+    fn get_system_directory() -> Result<str, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m => .Ok(m.sys_dir.clone()) }
+    }
+    fn get_windows_directory() -> Result<str, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m => .Ok(m.win_dir.clone()) }
+    }
+    fn vfs_file_exists_regular(wp: str) -> bool {
+        let k = str_to_ascii_lower(wp)
+        std.sync.Shared.with_mutex(sh) { mut m => m.files.contains(k) }
+    }
+    fn vfs_read_file(wp: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        let k = str_to_ascii_lower(wp)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.get_view(k) is .Some(v) {
+                let n = std.num.min(v.len(), max_bytes)
+                .Ok(bytes_slice(v.view_of(), 0u64, n))
+            } else {
+                .Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn vfs_write_file(wp: str, data: [u8]) -> Result<(), u32> {
+        let k = str_to_ascii_lower(wp)
+        let cp = bytes_slice(data, 0u64, data.len())
+        std.sync.Shared.with_mutex(sh) { mut m => m.files.insert(move k, move cp) }
+        .Ok(())
+    }
+    fn vfs_write_new_file(wp: str, data: [u8]) -> Result<(), u32> {
+        let k = str_to_ascii_lower(wp)
+        let cp = bytes_slice(data, 0u64, data.len())
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.contains(k) { return .Err(ERROR_ALREADY_EXISTS) }
+            m.files.insert(move k, move cp)
+            .Ok(())
+        }
+    }
+    fn vfs_move_file_no_replace(src: str, dst: str) -> Result<(), u32> {
+        let sk = str_to_ascii_lower(src)
+        let dk = str_to_ascii_lower(dst)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.contains(dk) { return .Err(ERROR_ALREADY_EXISTS) }
+            let .Some(v) = m.files.remove(sk) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            m.files.insert(move dk, move v)
+            .Ok(())
+        }
+    }
+    fn vfs_delete_file(wp: str) {
+        let k = str_to_ascii_lower(wp)
+        std.sync.Shared.with_mutex(sh) { mut m => { let _ = m.files.remove(k) } }
+    }
+    fn reg_value_exists(root: u64, sub: str, vn: str) -> Result<bool, u32> {
+        let k = t_reg_key(root, sub, .Some(vn.clone()))
+        std.sync.Shared.with_mutex(sh) { mut m => .Ok(m.reg_vals.contains(k)) }
+    }
+    fn reg_query_string(root: u64, sub: str, vn: Option<str>, _ex: bool) -> Option<RegStringValue> {
+        let k = t_reg_key(root, sub, vn)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.reg_vals.get_view(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        }
+    }
+    fn reg_enum_values(root: u64, sub: str, _max: u32) -> Vec<RegEnumEntry> {
+        let k = t_reg_key(root, sub, .None)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.reg_enums.get_view(k) is .Some(vs) { vs.to_owned() } else { [] }
+        }
+    }
+    fn expand_env_strings(raw: str) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.env_map.get_view(raw) is .Some(v) { .Some(v.to_owned()) } else { .Some(raw.clone()) }
+        }
+    }
+    fn get_main_module_path() -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.main_exe.clone() }
+    }
+    fn get_loaded_module(name: str) -> Option<u64> {
+        let k = str_to_ascii_lower(name)
+        std.sync.Shared.with_mutex(sh) { mut m => m.loaded_mods.lookup(k) }
+    }
+    fn pin_and_read_provider(wp: str, max_b: u64) -> Option<PinnedProvider> {
+        let k = str_to_ascii_lower(wp)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(v) = m.files.get_view(k) else { return .None }
+            let tok = m.next_pin
+            m.next_pin += 1u64
+            let _ = m.pins_active.insert(tok)
+            let n = std.num.min(v.len(), max_b)
+            .Some(PinnedProvider { token: tok, bytes: bytes_slice(v.view_of(), 0u64, n) })
+        }
+    }
+    fn unpin_provider(tok: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { let _ = m.pins_active.remove(tok) } }
+    }
+    fn load_provider_module(_wp: str, _fb: bool, _tok: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_hmod
+            m.next_hmod += 0x10000u64
+            let _ = m.live_hmods.insert(h)
+            m.provider_hmod = h
+            .Some(h)
+        }
+    }
+    fn free_provider_module(hmod: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { let _ = m.live_hmods.remove(hmod) } }
+    }
+    fn is_provider_module_live(hmod: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.live_hmods.contains(hmod) }
+    }
+    fn get_provider_proc(_hmod: u64, name: Option<str>, ord: u16) -> Option<u64> {
+        if ord == 8u16 { return .Some(MFN_OMI_ORD8) }
+        if name is .Some(n) {
+            if n == "HrGetOmiProvidersFlags" || n == "HrSetOmiProvidersFlagsInvalid" { return .Some(MFN_OMI_FLAGS) }
+            if n == "PRProviderInit" { return .Some(MFN_OMI_INIT) }
+            if n == "LaunchWizard" { return .Some(MFN_OMI_WIZ) }
+            if n == "InstallFilterHook" { return .Some(MFN_OMI_HOOK) }
+        }
+        .None
+    }
+    fn is_valid_provider_proc(_hmod: u64, addr: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.code_ptrs.contains(addr) }
+    }
+}
+
+priv fn t_va(name: str) -> u64 {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < EXPORT_COUNT.to_u32()
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn t_call(mut st: Mapi32CoreState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(rv) = dispatch_va_with_host(mut st, t_va(name), a) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_hr(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn t_com(mut st: Mapi32CoreState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, stack: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let vt = guest_rd_u64(obj) ?? 0u64
+    assert vt != 0u64
+    let mva = guest_rd_u64(vt + slot * 8u64) ?? 0u64
+    assert mva != 0u64
+    let sbuf: u64 = if stack.is_empty() {
+        0u64
+    } else {
+        let b = test_heap_alloc(mut st, stack.len() * 8u64)
+        for i in 0u64..stack.len() { guest_wr_u64(b + i * 8u64, stack[i]) }
+        b
+    }
+    let rv = dispatch_va_with_host(mut st, mva, Win64Args { rcx: obj, rdx: a1, r8: a2, r9: a3, stack_args_va: sbuf })
+    if sbuf != 0u64 { test_heap_free(mut st, sbuf) }
+    rv ?? 0xDEADu64
+}
+
+priv fn t_stack(mut st: Mapi32CoreState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = test_heap_alloc(mut st, vals.len() * 8u64)
+    for i in 0u64..vals.len() { guest_wr_u64(b + i * 8u64, vals[i]) }
+    b
+}
+
+priv fn t_cstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = test_heap_alloc(mut st, s.len() + 2u64) + 1u64 // intentionally odd-aligned
+    for i in 0u64..s.len() { guest_wr_u8(b + i, s.byte(i)) }
+    guest_wr_u8(b + s.len(), 0u8)
+    b
+}
+
+priv fn t_wstr(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let us = str_to_utf16_le_z(s)
+    let b = test_heap_alloc(mut st, us.len() * 2u64 + 1u64) + 1u64
+    for i in 0u64..us.len() { guest_wr_u16(b + i * 2u64, us[i]) }
+    b
+}
+
+priv fn t_bstr_ansi(mut st: Mapi32CoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = test_heap_alloc(mut st, 4u64 + s.len() + 2u64)
+    guest_wr_u32(b, low_u32(s.len()))
+    for i in 0u64..s.len() { guest_wr_u8(b + 4u64 + i, s.byte(i)) }
+    guest_wr_u16(b + 4u64 + s.len(), 0u16)
+    b + 4u64
+}
+
+priv fn t_make_vtable_obj(mut st: Mapi32CoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = test_heap_alloc(mut st, slots.len() * 8u64)
+    for i in 0u64..slots.len() { guest_wr_u64(vt + i * 8u64, slots[i]) }
+    let obj = test_heap_alloc(mut st, 8u64)
+    guest_wr_u64(obj, vt)
+    obj
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, ordinals, registration, and destroy idempotency
+// ---------------------------------------------------------------------------
+
+test "mapi32_core contract, ordinals, registration, and destroy" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_7A00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_7B00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert NAMED_EXPORT_COUNT == 190u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 1u64
+    assert EXPORT_COUNT == 191u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert EXPORT_DISPATCH_END == 0xFFFF_4000_7A00_0BF0u64
+    assert VTABLE_BASE == 0xFFFF_4000_7A00_1000u64
+    assert VTABLE_SLOT_COUNT == 127u64
+    assert DISPATCH_END == 0xFFFF_4000_7A00_17F0u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert NEW_BUILTIN_DLL_NAMES.len() == 1u64 && NEW_BUILTIN_DLL_NAMES[0u64] == "mapi32.dll"
+
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        let nm = export_name_by_id(i.to_u32()) ?? ""
+        assert !nm.is_empty()
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        if i > 0u64 {
+            let prev = export_name_by_id((i - 1u64).to_u32()) ?? ""
+            assert prev < nm
+        }
+    }
+    assert export_name_by_id(ID_ORDINAL_8).is_none()
+    assert export_name_by_id(191u32).is_none()
+    assert export_id_by_name("#8").is_none()
+    assert export_id_by_name("MAPISaveMail").is_none() // owned by 0x7B
+    assert export_id_by_name("MAPISendMail").is_none() // failing stub
+
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        if ordinal_for_id(i.to_u32()) is .Some(ord) {
+            assert ord != 0u16 && ord <= 256u16
+            assert seen_ords.insert(ord)
+        }
+    }
+    assert seen_ords.len() == 132u64
+    assert ordinal_for_id(ID_ORDINAL_8) == .Some(8u16)
+    assert ordinal_for_id(export_id_by_name("HrIStorageFromStream@16") ?? 999u32) == .Some(194u16)
+    assert ordinal_for_id(export_id_by_name("BMAPIDetails") ?? 999u32) == .Some(227u16)
+
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(EXPORT_DISPATCH_END - 16u64)
+    assert !is_dispatch_va(EXPORT_DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert is_dispatch_va(VTABLE_BASE)
+    assert is_dispatch_va(DISPATCH_END - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+    reg.register_export(MAPI32_DLL, .Name("DllCanUnloadNow"), .FnPtr(0x0000_0000_00BB_0000u64))
+    reg.register_export(MAPI32_DLL, .Ordinal(8u16), .WineStub { module: MAPI32_DLL, key: .Ordinal(8u16), syscall: false })
+    reg.register_export(MAPI32_DLL, .Name("FixMAPI"), .Forward { dll: "mapistub.dll", key: .Name("FixMAPI") })
+    let stats = register_exports_with_stats(mut reg)
+    assert stats.named_inserted == 189u64
+    assert stats.ordinal_inserted == 132u64
+    assert stats.skipped == 1u64
+    assert reg.resolve_name(MAPI32_DLL, "DllCanUnloadNow")? == .FnPtr(0x0000_0000_00BB_0000u64)
+    assert reg.resolve_ordinal(MAPI32_DLL, 8u16)? == .FnPtr(DISPATCH_BASE + 190u64 * 16u64)
+    assert (try reg.resolve_name(MAPI32_DLL, "#8")).is_err()
+    assert reg.resolve_name(MAPI32_DLL, "FixMAPI")? == .FnPtr(t_va("FixMAPI"))
+
+    let clean = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut clean) == 322u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try Mapi32CoreState.with_dispatch_base(0u64, 16u64)).is_err()
+        assert (try Mapi32CoreState.with_dispatch_base(0x1000u64, 0u64)).is_err()
+        let st = Mapi32CoreState.new()?
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + 190u64 * 16u64, Win64Args {}).is_some()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        provide { Mapi32CoreHost.Unavailable } { st.destroy_with_host() }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed Unavailable surface
+// ---------------------------------------------------------------------------
+
+test "mapi32_core fail-closed Unavailable surface" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Mapi32CoreState.new()?
+        let out_va = test_heap_alloc(mut st, 16u64) + 3u64
+        let path_va = t_cstr(mut st, "C:\\missing.bin")
+        let s1 = t_stack(mut st, [0u64, out_va])
+        assert t_hr(dispatch_by_name(mut st, "OpenStreamOnFile", Win64Args { r9: path_va, stack_args_va: s1 }) ?? 0u64) == E_NOTIMPL
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+        assert (dispatch_by_name(mut st, "FixMAPI", Win64Args {}) ?? 0u64) == ERROR_CALL_NOT_IMPLEMENTED.to_u64()
+        assert t_hr(dispatch_by_name(mut st, "HrGetOmiProvidersFlags", Win64Args { rdx: out_va }) ?? 0u64) == E_FAIL
+        assert t_hr(dispatch_by_name(mut st, "HrSetOmiProvidersFlagsInvalid", Win64Args {}) ?? 0u64) == E_FAIL
+        assert t_hr(dispatch_by_name(mut st, "PRProviderInit", Win64Args {}) ?? 0u64) == E_FAIL
+        assert t_hr(dispatch_by_name(mut st, "LAUNCHWIZARD", Win64Args {}) ?? 0u64) == E_FAIL
+        assert t_hr(dispatch_by_name(mut st, "LaunchWizard@20", Win64Args {}) ?? 0u64) == E_FAIL
+        assert (dispatch_by_name(mut st, "InstallFilterHook@4", Win64Args {}) ?? 9u64) == 0u64
+        assert t_hr(dispatch_va(mut st, DISPATCH_BASE + 190u64 * 16u64, Win64Args {}) ?? 0u64) == E_FAIL
+
+        // BMAPIDetails under Unavailable returns MAPI_E_NOT_SUPPORTED + ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION.
+        let vbr = test_heap_alloc(mut st, VB_RECIP_SIZE)
+        let addr_b = t_bstr_ansi(mut st, "SMTP:alice@example.com")
+        guest_wr_u32(vbr + 4u64, 1u32)
+        guest_wr_u64(vbr + 16u64, addr_b)
+        let bs = t_stack(mut st, [0u64])
+        let brc = dispatch_by_name(mut st, "BMAPIDetails", Win64Args { r8: vbr, stack_args_va: bs }) ?? 0u64
+        assert brc == MAPI_E_NOT_SUPPORTED.to_u64()
+        assert win32_rt_base.tls_get_last_error() == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+
+        // HrAllocAdviseSink rejects data pointer under Unavailable.
+        assert t_hr(dispatch_by_name(mut st, "HrAllocAdviseSink@12", Win64Args { rcx: out_va, r8: out_va }) ?? 0u64) == E_INVALIDARG
+        assert t_hr(dispatch_by_name(mut st, "HrIStorageFromStream@16", Win64Args { rcx: 0u64, r9: out_va }) ?? 0u64) == E_INVALIDARG
+        let unc_in = t_cstr(mut st, "Z:\\a.txt")
+        let unc_out = test_heap_alloc(mut st, 64u64)
+        assert t_hr(dispatch_by_name(mut st, "ScUNCFromLocalPath@12", Win64Args { rcx: unc_in, rdx: unc_out, r8: 64u64 }) ?? 0u64) == MAPI_E_NOT_FOUND
+        let already_unc = t_cstr(mut st, "\\\\srv\\share\\a.txt")
+        assert t_hr(dispatch_by_name(mut st, "ScUNCFromLocalPath@12", Win64Args { rcx: already_unc, rdx: unc_out, r8: 64u64 }) ?? 0u64) == S_FALSE
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Init, MUID, allocator chains, IMalloc, and Simple MAPI
+// ---------------------------------------------------------------------------
+
+test "mapi32_core init, muid, allocator chains, IMalloc, and simple mapi" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            assert t_hr(t_call(mut st, "DllCanUnloadNow", Win64Args {})) == S_OK
+            let out_va = test_heap_alloc(mut st, 24u64) + 1u64
+            assert t_hr(t_call(mut st, "DllGetClassObject", Win64Args { r8: out_va })) == CLASS_E_CLASSNOTAVAILABLE
+            assert t_hr(t_call(mut st, "MAPIInitialize", Win64Args {})) == S_OK
+            assert t_hr(t_call(mut st, "MAPIInitialize@4", Win64Args {})) == S_OK
+            let _ = t_call(mut st, "MAPIUninitialize", Win64Args {})
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.uninit_last_calls } == 0u64
+            let _ = t_call(mut st, "MAPIUninitialize@0", Win64Args {})
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.uninit_last_calls } == 1u64
+
+            assert t_hr(t_call(mut st, "ScInitMapiUtil", Win64Args {})) == S_OK
+            let _ = t_call(mut st, "DeinitMapiUtil", Win64Args {})
+
+            let g_va = test_heap_alloc(mut st, 20u64) + 3u64
+            assert t_hr(t_call(mut st, "ScGenerateMuid", Win64Args { rcx: g_va })) == S_OK
+            let .Some(g) = guest_read_guid(g_va) else { assert false; return }
+            assert (g.data3 & 0xF000u16) == 0x4000u16
+            assert (g.data4[0u64] & 0xC0u8) == 0x80u8
+
+            // Linked allocator chains (head + child of head + child of child).
+            assert t_hr(t_call(mut st, "MAPIAllocateBuffer", Win64Args { rcx: 32u64, rdx: out_va })) == S_OK
+            let head = guest_rd_u64(out_va) ?? 0u64
+            assert head != 0u64 && st.is_alloc_head(head) && st.live_alloc_chain_count() == 1u64
+            assert t_hr(t_call(mut st, "MAPIAllocateMore", Win64Args { rcx: 16u64, rdx: head, r8: out_va + 8u64 })) == S_OK
+            let c1 = guest_rd_u64(out_va + 8u64) ?? 0u64
+            assert t_hr(t_call(mut st, "MAPIAllocateMore@12", Win64Args { rcx: 8u64, rdx: c1, r8: out_va + 8u64 })) == S_OK
+            assert t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: head }) == 0u64
+            assert st.live_alloc_chain_count() == 0u64
+            assert !st.is_alloc_head(head)
+
+            // IMalloc singleton.
+            let mal = t_call(mut st, "MAPIGetDefaultMalloc", Win64Args {})
+            assert mal != 0u64
+            let iid_va = test_heap_alloc(mut st, 16u64)
+            guest_write_guid(iid_va, IID_IMALLOC)
+            assert t_hr(t_com(mut st, mal, 0u64, iid_va, out_va, 0u64, [])) == S_OK
+            assert (guest_rd_u64(out_va) ?? 0u64) == mal
+            assert t_com(mut st, mal, 1u64, 0u64, 0u64, 0u64, []) >= 1u64
+            let mp = t_com(mut st, mal, 3u64, 64u64, 0u64, 0u64, [])
+            assert mp != 0u64
+            assert t_com(mut st, mal, 6u64, mp, 0u64, 0u64, []) >= 64u64
+            let mp2 = t_com(mut st, mal, 4u64, mp, 128u64, 0u64, [])
+            assert mp2 != 0u64
+            let _ = t_com(mut st, mal, 5u64, mp2, 0u64, 0u64, [])
+            assert t_hr(t_com(mut st, mal, 7u64, 0u64, 0u64, 0u64, [])) == -1i32
+
+            // Simple MAPI session + cross-slice helpers + ResolveName + DeleteMail.
+            let ls = t_stack(mut st, [0u64, out_va])
+            assert t_call(mut st, "MAPILogon", Win64Args { stack_args_va: ls }) == 0u64
+            let sess = guest_rd_u64(out_va) ?? 0u64
+            assert st.session_exists(sess)
+            let mid = st.next_message_id()
+            assert !mid.is_empty()
+            let msg = StoredSimpleMail {
+                id: mid.clone(), subject: str_to_bytes("Hi"), note_text: str_to_bytes("Body"),
+                msg_type: str_to_bytes("IPM.Note"), date_received: str_to_bytes("2026/01/02 03:04"),
+                conversation_id: [], flags: MAPI_UNREAD,
+                originator: .Some(MailRecipient { class: 0u32, name: str_to_bytes("Alice"), address: str_to_bytes("SMTP:alice@example.com"), entry_id: [] }),
+                recipients: [],
+            }
+            assert st.session_messages_set(sess, [move msg])
+            let cloned = st.session_messages_clone(sess) ?? []
+            assert cloned.len() == 1u64
+            let qn = t_cstr(mut st, "bob@example.com")
+            let rs = t_stack(mut st, [0u64, out_va + 8u64])
+            assert t_call(mut st, "MAPIResolveName", Win64Args { r8: qn, stack_args_va: rs }) == 0u64
+            let rptr = guest_rd_u64(out_va + 8u64) ?? 0u64
+            assert rptr != 0u64
+            assert t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: rptr }) == 0u64
+            let mid_c = t_cstr(mut st, bytes_to_str_lossy(mid))
+            assert t_call(mut st, "MAPIDeleteMail", Win64Args { rcx: sess, r8: mid_c }) == 0u64
+            assert (st.session_messages_clone(sess) ?? []).is_empty()
+            assert t_call(mut st, "MAPILogoff", Win64Args { rcx: sess }) == 0u64
+            assert !st.session_exists(sess)
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hex, swap, FILETIME, string, and NLS helpers
+// ---------------------------------------------------------------------------
+
+test "mapi32_core hex, swap, filetime, string, and nls helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let hx = t_cstr(mut st, "DeAdBeEf")
+            let bin = test_heap_alloc(mut st, 16u64) + 1u64
+            assert t_hr(t_call(mut st, "FBinFromHex", Win64Args { rcx: hx, rdx: bin })) == TRUE
+            assert guest_rd_u8(bin) == 0xDEu8 && guest_rd_u8(bin + 3u64) == 0xEFu8
+            assert t_hr(t_call(mut st, "ScBinFromHexBounded", Win64Args { rcx: hx, rdx: bin, r8: 2u64 })) == MAPI_E_INVALID_PARAMETER
+            assert t_hr(t_call(mut st, "ScBinFromHexBounded@12", Win64Args { rcx: hx, rdx: bin, r8: 4u64 })) == S_OK
+            let h_out = test_heap_alloc(mut st, 16u64) + 1u64
+            let _ = t_call(mut st, "HexFromBin", Win64Args { rcx: bin, rdx: 4u64, r8: h_out })
+            assert bytes_to_str_lossy(read_ansi_raw(h_out)) == "DEADBEEF"
+
+            let sw = test_heap_alloc(mut st, 16u64) + 1u64
+            guest_wr_u32(sw, 0x1122_3344u32)
+            let _ = t_call(mut st, "SwapPlong", Win64Args { rcx: sw, rdx: 1u64 })
+            assert guest_rd_u32(sw) == 0x4433_2211u32
+            let _ = t_call(mut st, "SwapPword", Win64Args { rcx: sw, rdx: 2u64 })
+            assert guest_rd_u32(sw) == 0x3344_1122u32
+
+            assert t_call(mut st, "FtAddFt", Win64Args { rcx: 10u64, rdx: 25u64 }) == 35u64
+            let carry = test_heap_alloc(mut st, 4u64) + 1u64
+            guest_wr_u16(carry, 1u16)
+            assert t_call(mut st, "FtAdcFt", Win64Args { rcx: std.u64.MAX, rdx: 0u64, r8: carry }) == 0u64
+            assert guest_rd_u16(carry) == 1u16
+            assert t_call(mut st, "FtSubFt", Win64Args { rcx: 100u64, rdx: 42u64 }) == 58u64
+            assert t_call(mut st, "FtMulDw", Win64Args { rcx: 7u64, rdx: 6u64 }) == 42u64
+            assert t_call(mut st, "FtMulDwDw", Win64Args { rcx: 0x1_0000u64, rdx: 0x1_0000u64 }) == 0x1_0000_0000u64
+            assert t_call(mut st, "FtNegFt", Win64Args { rcx: 5u64 }) == (-5i64).cast_unsigned()
+
+            let hay = t_cstr(mut st, "ababa")
+            let ndl = t_cstr(mut st, "ba")
+            assert t_call(mut st, "SzFindCh", Win64Args { rcx: hay, rdx: 98u64 }) == hay + 1u64
+            assert t_call(mut st, "SzFindLastCh", Win64Args { rcx: hay, rdx: 98u64 }) == hay + 3u64
+            assert t_call(mut st, "SzFindSz", Win64Args { rcx: hay, rdx: ndl }) == hay + 1u64
+            assert t_call(mut st, "UFromSz", Win64Args { rcx: t_cstr(mut st, "1234xyz") }) == 1234u64
+            assert t_call(mut st, "UlFromSzHex", Win64Args { rcx: t_cstr(mut st, "1aFz") }) == 0x1AFu64
+            assert t_call(mut st, "CbOfEncoded", Win64Args { rcx: t_cstr(mut st, "ABCD") }) == 6u64
+            assert t_hr(t_call(mut st, "IsBadBoundedStringPtr", Win64Args { rcx: hay, rdx: 3u64 })) == TRUE
+            assert t_hr(t_call(mut st, "IsBadBoundedStringPtr@8", Win64Args { rcx: hay, rdx: 6u64 })) == FALSE
+
+            let ws = t_wstr(mut st, "hello")
+            let wd = test_heap_alloc(mut st, 32u64) + 1u64
+            assert t_call(mut st, "MNLS_lstrlenW", Win64Args { rcx: ws }) == 5u64
+            assert t_call(mut st, "MNLS_lstrcpyW", Win64Args { rcx: wd, rdx: ws }) != 0u64
+            assert t_hr(t_call(mut st, "MNLS_lstrcmpW", Win64Args { rcx: ws, rdx: wd })) == 0i32
+            assert t_hr(t_call(mut st, "MNLS_IsBadStringPtrW", Win64Args { rcx: ws, rdx: 6u64 })) == FALSE
+            assert t_hr(t_call(mut st, "MNLS_CompareStringW", Win64Args {})) == 2i32
+
+            let gv = test_heap_alloc(mut st, 16u64)
+            guest_write_guid(gv, PS_PUBLIC_STRINGS)
+            let n1 = test_heap_alloc(mut st, 24u64)
+            let n2 = test_heap_alloc(mut st, 24u64)
+            guest_wr_u64(n1, gv)
+            guest_wr_u32(n1 + 8u64, MNID_ID)
+            guest_wr_u64(n1 + 16u64, 77u64)
+            guest_wr_u64(n2, gv)
+            guest_wr_u32(n2 + 8u64, MNID_ID)
+            guest_wr_u64(n2 + 16u64, 77u64)
+            assert t_hr(t_call(mut st, "FEqualNames", Win64Args { rcx: n1, rdx: n2 })) == TRUE
+            guest_wr_u64(n2 + 16u64, 78u64)
+            assert t_hr(t_call(mut st, "FEqualNames", Win64Args { rcx: n1, rdx: n2 })) == FALSE
+            assert t_hr(t_call(mut st, "WrapProgress", Win64Args {})) == MAPI_E_NO_SUPPORT
+            assert t_hr(t_call(mut st, "WrapCompressedRTFStream", Win64Args { r8: wd })) == MAPI_E_NO_SUPPORT
+            assert t_hr(t_call(mut st, "FGetComponentPath", Win64Args { r8: wd, r9: 16u64 })) == FALSE
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Property helpers & IPropData lifecycle
+// ---------------------------------------------------------------------------
+
+test "mapi32_core property helpers and IPropData lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            assert t_call(mut st, "FBadPropTag", Win64Args { rcx: PR_SUBJECT_A.to_u64() }) == 0u64
+            assert t_call(mut st, "FBadPropTag", Win64Args { rcx: 0x0001_0099u64 }) != 0u64
+
+            let p1 = test_heap_alloc(mut st, 24u64) + 1u64
+            let p2 = test_heap_alloc(mut st, 24u64) + 3u64
+            wr_raw_prop(p1, RawProp { tag: (0x3000u32 << 16u32) | PT_LONG, pad: 0u32, val_lo: 10u64, val_hi: 0u64 })
+            wr_raw_prop(p2, RawProp { tag: (0x3000u32 << 16u32) | PT_LONG, pad: 0u32, val_lo: 20u64, val_hi: 0u64 })
+            assert t_call(mut st, "UlPropSize", Win64Args { rcx: p1 }) == 4u64
+            assert t_hr(t_call(mut st, "LPropCompareProp", Win64Args { rcx: p1, rdx: p2 })) < 0i32
+            assert t_hr(t_call(mut st, "FPropCompareProp", Win64Args { rcx: p1, rdx: RELOP_LT.to_u64(), r8: p2 })) == TRUE
+
+            let s1 = t_cstr(mut st, "Hello World")
+            let s2 = t_cstr(mut st, "WORLD")
+            wr_raw_prop(p1, RawProp { tag: PR_SUBJECT_A, pad: 0u32, val_lo: s1, val_hi: 0u64 })
+            wr_raw_prop(p2, RawProp { tag: PR_SUBJECT_A, pad: 0u32, val_lo: s2, val_hi: 0u64 })
+            assert t_hr(t_call(mut st, "FPropContainsProp", Win64Args { rcx: p1, rdx: p2, r8: (FL_SUBSTRING | FL_IGNORECASE).to_u64() })) == TRUE
+
+            // ScCountProps / ScDupPropset / ScCopyProps / ScRelocProps / PpropFindProp
+            let arr = test_heap_alloc(mut st, 48u64)
+            wr_raw_prop(arr, RawProp { tag: PR_SUBJECT_A, pad: 0u32, val_lo: s1, val_hi: 0u64 })
+            wr_raw_prop(arr + 24u64, RawProp { tag: (0x3000u32 << 16u32) | PT_LONG, pad: 0u32, val_lo: 99u64, val_hi: 0u64 })
+            let cb_va = test_heap_alloc(mut st, 8u64) + 1u64
+            assert t_hr(t_call(mut st, "ScCountProps", Win64Args { rcx: 2u64, rdx: arr, r8: cb_va })) == S_OK
+            let cb = guest_rd_u32(cb_va)
+            assert cb > 48u32
+            let dup_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_call(mut st, "ScDupPropset", Win64Args { rcx: 2u64, rdx: arr, r8: t_va("MAPIAllocateBuffer"), r9: dup_out })) == S_OK
+            let dup = guest_rd_u64(dup_out) ?? 0u64
+            assert dup != 0u64
+            assert t_call(mut st, "PpropFindProp", Win64Args { rcx: dup, rdx: 2u64, r8: ((0x3000u32 << 16u32) | PT_LONG).to_u64() }) == dup + 24u64
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: dup })
+
+            // CreateIProp + HrSetOneProp / HrGetOneProp / FPropExists / SetObjAccess / DeleteProps
+            let ip_out = test_heap_alloc(mut st, 8u64) + 2u64
+            let cs = t_stack(mut st, [0u64, ip_out])
+            assert t_hr(t_call(mut st, "CreateIProp", Win64Args {
+                rcx: 0u64, rdx: t_va("MAPIAllocateBuffer"), r8: t_va("MAPIAllocateMore"), r9: t_va("MAPIFreeBuffer"), stack_args_va: cs,
+            })) == S_OK
+            let ip = guest_rd_u64(ip_out) ?? 0u64
+            assert ip != 0u64 && st.object_count_value() == 1i64
+            assert t_hr(t_call(mut st, "HrSetOneProp", Win64Args { rcx: ip, rdx: arr })) == S_OK
+            assert t_hr(t_call(mut st, "FPropExists", Win64Args { rcx: ip, rdx: PR_SUBJECT_A.to_u64() })) == TRUE
+            let got_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_call(mut st, "HrGetOneProp", Win64Args { rcx: ip, rdx: PR_SUBJECT_A.to_u64(), r8: got_out })) == S_OK
+            let got = guest_rd_u64(got_out) ?? 0u64
+            assert bytes_to_str_lossy(read_ansi_raw(rd_raw_prop(got).val_lo)) == "Hello World"
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: got })
+
+            let del_tags = test_heap_alloc(mut st, 8u64)
+            guest_wr_u32(del_tags, 1u32)
+            guest_wr_u32(del_tags + 4u64, PR_SUBJECT_A)
+            assert t_hr(t_com(mut st, ip, 14u64, IPROP_READONLY.to_u64(), 0u64, 0u64, [])) == S_OK
+            assert t_hr(t_com(mut st, ip, 9u64, del_tags, 0u64, 0u64, [])) == MAPI_E_NO_ACCESS
+            assert t_hr(t_com(mut st, ip, 14u64, IPROP_READWRITE.to_u64(), 0u64, 0u64, [])) == S_OK
+            assert t_hr(t_com(mut st, ip, 9u64, del_tags, 0u64, 0u64, [])) == S_OK
+            assert t_hr(t_call(mut st, "FPropExists", Win64Args { rcx: ip, rdx: PR_SUBJECT_A.to_u64() })) == FALSE
+            assert t_com(mut st, ip, 2u64, 0u64, 0u64, 0u64, []) == 0u64
+            assert st.object_count_value() == 0i64
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. CMC config, logon, mailbox, lookup, and send
+// ---------------------------------------------------------------------------
+
+test "mapi32_core cmc config, logon, mailbox, lookup, and send" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let out_u16 = test_heap_alloc(mut st, 8u64) + 1u64
+            assert t_call(mut st, "cmc_query_configuration", Win64Args { rdx: 11u64, r8: out_u16 }) == 0u64
+            assert guest_rd_u16(out_u16) == CMC_VERSION
+            let out_ptr = test_heap_alloc(mut st, 16u64) + 3u64
+            assert t_call(mut st, "cmc_query_configuration", Win64Args { rdx: 1u64, r8: out_ptr }) == 0u64
+            let cs_arr = guest_rd_u64(out_ptr) ?? 0u64
+            assert bytes_to_str_lossy(read_ansi_raw(guest_rd_u64(cs_arr) ?? 0u64)) == CMC_CP1252
+            assert t_call(mut st, "cmc_free", Win64Args { rcx: cs_arr }) == 0u64
+            assert t_call(mut st, "cmc_query_configuration", Win64Args { rdx: 99u64, r8: out_ptr }) == CMC_E_INVALID_ENUM.to_u64()
+
+            let sess_out = test_heap_alloc(mut st, 8u64)
+            let ls = t_stack(mut st, [0u64, 100u64, 0u64, sess_out, 0u64])
+            assert t_call(mut st, "cmc_logon", Win64Args { stack_args_va: ls }) == 0u64
+            let sess = guest_rd_u32(sess_out)
+            assert sess != 0u32 && st.session_exists(sess.to_u64())
+
+            // Unsupported version rejected.
+            let bad_ls = t_stack(mut st, [0u64, 200u64, 0u64, sess_out, 0u64])
+            assert t_call(mut st, "cmc_logon", Win64Args { stack_args_va: bad_ls }) == CMC_E_UNSUPPORTED_VERSION.to_u64()
+
+            let mid = st.next_message_id()
+            assert st.session_messages_set(sess.to_u64(), [StoredSimpleMail {
+                id: mid, subject: str_to_bytes("Subj"), note_text: str_to_bytes("Hello"),
+                msg_type: str_to_bytes("IPM.Note"), date_received: str_to_bytes("2026/03/04 12:30"),
+                conversation_id: [], flags: MAPI_UNREAD,
+                originator: .Some(MailRecipient { class: 0u32, name: str_to_bytes("Carol"), address: str_to_bytes("SMTP:carol@example.com"), entry_id: [] }),
+                recipients: [],
+            }])
+
+            let cnt_va = test_heap_alloc(mut st, 8u64)
+            guest_wr_u32(cnt_va, 0u32)
+            let sum_out = test_heap_alloc(mut st, 8u64)
+            let lists = t_stack(mut st, [cnt_va, 0u64, sum_out, 0u64])
+            assert t_call(mut st, "cmc_list", Win64Args { rcx: sess.to_u64(), stack_args_va: lists }) == 0u64
+            assert guest_rd_u32(cnt_va) == 1u32
+            let sum_va = guest_rd_u64(sum_out) ?? 0u64
+            let mref = guest_rd_u64(sum_va) ?? 0u64
+            assert bytes_to_str_lossy(read_ansi_raw(guest_rd_u64(sum_va + 16u64) ?? 0u64)) == "Subj"
+
+            let msg_out = test_heap_alloc(mut st, 8u64)
+            let rds = t_stack(mut st, [0u64, 0u64])
+            assert t_call(mut st, "cmc_read", Win64Args { rcx: sess.to_u64(), rdx: mref, r9: msg_out, stack_args_va: rds }) == 0u64
+            let msg_va = guest_rd_u64(msg_out) ?? 0u64
+            assert bytes_to_str_lossy(read_ansi_raw(guest_rd_u64(msg_va + 40u64) ?? 0u64)) == "Hello"
+            assert t_call(mut st, "cmc_free", Win64Args { rcx: msg_va }) == 0u64
+
+            // cmc_act_on: 0 = unsupported, 2 = invalid enum, 1 = delete (CMC_ACT_ON_DELETE)
+            let acts = t_stack(mut st, [0u64, 0u64])
+            assert t_call(mut st, "cmc_act_on", Win64Args { rcx: sess.to_u64(), rdx: mref, r8: 0u64, stack_args_va: acts }) == CMC_E_UNSUPPORTED_ACTION.to_u64()
+            assert t_call(mut st, "cmc_act_on", Win64Args { rcx: sess.to_u64(), rdx: mref, r8: 2u64, stack_args_va: acts }) == CMC_E_INVALID_ENUM.to_u64()
+            assert t_call(mut st, "cmc_act_on", Win64Args { rcx: sess.to_u64(), rdx: mref, r8: 1u64, stack_args_va: acts }) == 0u64
+            assert t_call(mut st, "cmc_free", Win64Args { rcx: sum_va }) == 0u64
+            assert (st.session_messages_clone(sess.to_u64()) ?? []).is_empty()
+
+            // cmc_send / cmc_send_documents fail closed with service unavailable / not supported.
+            let ss = t_stack(mut st, [0u64])
+            assert t_call(mut st, "cmc_send", Win64Args { rcx: sess.to_u64(), stack_args_va: ss }) != 0u64
+            let sds_null = t_stack(mut st, [0u64, 0u64, 0u64, 0u64])
+            assert t_call(mut st, "cmc_send_documents", Win64Args { stack_args_va: sds_null }) == CMC_E_INVALID_PARAMETER.to_u64()
+            let delim = t_cstr(mut st, ",")
+            let sds = t_stack(mut st, [0u64, 0u64, delim, 0u64])
+            assert t_call(mut st, "cmc_send_documents", Win64Args { stack_args_va: sds }) == CMC_E_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "cmc_send_documents", Win64Args { rcx: t_cstr(mut st, "a@b.com"), stack_args_va: sds }) == CMC_E_SERVICE_UNAVAILABLE.to_u64()
+            assert t_call(mut st, "cmc_logoff", Win64Args { rcx: sess.to_u64() }) == 0u64
+            st.destroy_with_host()
+        }
+    }
+}

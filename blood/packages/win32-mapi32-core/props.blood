@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs (Wine 11.23 / 12.0-rc2
+// dlls/mapi32/prop.c, LGPL-2.1-or-later). Copyright 2004 Jon Griffiths,
+// 2009 Owen Rudge for CodeWeavers.
+
+/// Property validation, sizing, deep-copy, relocation, comparison, lookup,
+/// `FreeProws`/`FreePadrlist`, and `IMAPIProp`/`IMAPITable` COM helpers
+/// (`HrGetOneProp`, `HrSetOneProp`, `FPropExists`, `HrQueryAllRows`).
+namespace win32_mapi32_core
+
+pub fn f_bad_rglpsz_a(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ul_count == 0u32 { return FALSE }
+    if lppsz == 0u64 { return TRUE }
+    for i in 0u64..ul_count.to_u64() {
+        let s = guest_rd_u64(lppsz + i * 8u64) ?? 0u64
+        if s == 0u64 { return TRUE }
+    }
+    FALSE
+}
+
+pub fn f_bad_rglpsz_w(lppsz: u64, ul_count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    f_bad_rglpsz_a(lppsz, ul_count)
+}
+
+pub fn f_bad_entry_list(lp_entry_list: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_entry_list == 0u64 { return TRUE }
+    let c_values = guest_rd_u32(lp_entry_list)
+    let lpbin = guest_rd_u64(lp_entry_list + 8u64) ?? 0u64
+    f_bad_entry_list_parts(c_values, lpbin)
+}
+
+priv fn f_bad_entry_list_parts(c_values: u32, lpbin: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_values > 0u32 && lpbin == 0u64 { return TRUE }
+    for i in 0u64..c_values.to_u64() {
+        let cb = guest_rd_u32(lpbin + i * SBINARY_SIZE)
+        let lpb = guest_rd_u64(lpbin + i * SBINARY_SIZE + 8u64) ?? 0u64
+        if cb > 0u32 && lpb == 0u64 { return TRUE }
+    }
+    FALSE
+}
+
+pub fn f_bad_prop(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_prop == 0u64 { return 1u32 }
+    let prop = rd_raw_prop(lp_prop)
+    if f_bad_prop_tag_val(prop.tag) != 0u32 { return 1u32 }
+    let ty = prop_type(prop.tag)
+    match ty {
+        PT_STRING8 | PT_UNICODE | PT_CLSID => {
+            if prop.val_lo == 0u64 { return 1u32 }
+        }
+        PT_BINARY => {
+            if rp_bin_cb(prop) > 0u32 && rp_bin_ptr(prop) == 0u64 { return 1u32 }
+        }
+        PT_MV_I2 | PT_MV_LONG | PT_MV_I8 | PT_MV_R4 | PT_MV_SYSTIME | PT_MV_APPTIME
+        | PT_MV_DOUBLE | PT_MV_CURRENCY | PT_MV_CLSID => {
+            if rp_bin_cb(prop) > 0u32 && rp_bin_ptr(prop) == 0u64 { return 1u32 }
+        }
+        PT_MV_STRING8 => { return f_bad_rglpsz_a(rp_bin_ptr(prop), rp_bin_cb(prop)).cast_unsigned() }
+        PT_MV_UNICODE => { return f_bad_rglpsz_w(rp_bin_ptr(prop), rp_bin_cb(prop)).cast_unsigned() }
+        PT_MV_BINARY => { return f_bad_entry_list_parts(rp_bin_cb(prop), rp_bin_ptr(prop)).cast_unsigned() }
+        _ => {}
+    }
+    0u32
+}
+
+pub fn f_bad_row(lp_row: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_row == 0u64 { return 1u32 }
+    let c_values = guest_rd_u32(lp_row + 4u64)
+    let lp_props = guest_rd_u64(lp_row + 8u64) ?? 0u64
+    if lp_props == 0u64 { return 1u32 }
+    for i in 0u64..c_values.to_u64() {
+        if f_bad_prop(lp_props + i * SPROPVALUE_SIZE) != 0u32 { return 1u32 }
+    }
+    0u32
+}
+
+pub fn f_bad_row_set(lp_row_set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_row_set == 0u64 { return TRUE }
+    let c_rows = guest_rd_u32(lp_row_set)
+    let rows_base = lp_row_set + 8u64
+    for i in 0u64..c_rows.to_u64() {
+        if f_bad_row(rows_base + i * SROW_SIZE) != 0u32 { return TRUE }
+    }
+    FALSE
+}
+
+pub fn f_bad_column_set(lp_cols: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_cols == 0u64 { return 1u32 }
+    let c_values = guest_rd_u32(lp_cols)
+    let tags = lp_cols + 4u64
+    for i in 0u64..c_values.to_u64() {
+        let ptag = guest_rd_u32(tags + i * 4u64)
+        if prop_type(ptag) == PT_ERROR || f_bad_prop_tag_val(ptag) != 0u32 { return 1u32 }
+    }
+    0u32
+}
+
+priv fn ul_prop_size_raw(prop: RawProp) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let ty = prop_type(prop.tag)
+    let cnt = rp_bin_cb(prop)
+    let mvp = rp_bin_ptr(prop)
+    match ty {
+        PT_BOOLEAN | PT_I2 => 2u32
+        PT_MV_I2 => sat_mul32(cnt, 2u32)
+        PT_ERROR | PT_LONG | PT_R4 => 4u32
+        PT_MV_LONG | PT_MV_R4 => sat_mul32(cnt, 4u32)
+        PT_I8 | PT_DOUBLE | PT_APPTIME | PT_CURRENCY | PT_SYSTIME => 8u32
+        PT_MV_I8 | PT_MV_DOUBLE | PT_MV_APPTIME | PT_MV_CURRENCY | PT_MV_SYSTIME => sat_mul32(cnt, 8u32)
+        PT_CLSID => 16u32
+        PT_MV_CLSID => sat_mul32(cnt, 16u32)
+        PT_STRING8 => {
+            if prop.val_lo == 0u64 { 0u32 } else { low_u32(cstr_len_raw(prop.val_lo) + 1u64) }
+        }
+        PT_MV_STRING8 => {
+            if mvp == 0u64 { return 0u32 }
+            let total: u32 = 0u32
+            for i in 0u64..cnt.to_u64() {
+                let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                if s != 0u64 { total = sat_add32(total, low_u32(cstr_len_raw(s) + 1u64)) }
+            }
+            total
+        }
+        PT_UNICODE => {
+            if prop.val_lo == 0u64 { 0u32 } else { low_u32((wstr_len_raw(prop.val_lo) + 1u64) * 2u64) }
+        }
+        PT_MV_UNICODE => {
+            if mvp == 0u64 { return 0u32 }
+            let total: u32 = 0u32
+            for i in 0u64..cnt.to_u64() {
+                let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                if s != 0u64 { total = sat_add32(total, low_u32((wstr_len_raw(s) + 1u64) * 2u64)) }
+            }
+            total
+        }
+        PT_BINARY => cnt
+        PT_MV_BINARY => {
+            if mvp == 0u64 { return 0u32 }
+            let total: u32 = 0u32
+            for i in 0u64..cnt.to_u64() {
+                total = sat_add32(total, guest_rd_u32(mvp + i * SBINARY_SIZE))
+            }
+            total
+        }
+        _ => 0u32
+    }
+}
+
+pub fn ul_prop_size(lp_prop: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_prop == 0u64 { return 0u32 }
+    ul_prop_size_raw(rd_raw_prop(lp_prop))
+}
+
+pub fn prop_copy_more(
+    mut state: Mapi32CoreState,
+    lp_dest: u64,
+    lp_src: u64,
+    lp_more: u64,
+    lp_orig: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_dest == 0u64 || f_bad_prop(lp_src) != 0u32 || lp_more == 0u64 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let src = rd_raw_prop(lp_src)
+    let dst = src
+    let ty = prop_type(src.tag)
+    let sc: i32 = S_OK
+    if ty == PT_CLSID {
+        match call_alloc_more_cb(mut state, lp_more, 16u32, lp_orig) {
+            .Ok(buf) => {
+                if buf != 0u64 {
+                    guest_copy(buf, src.val_lo, 16u64)
+                    dst = rp_set_ptr0(dst, buf)
+                }
+            }
+            .Err(e) => { sc = e }
+        }
+    } else if ty == PT_STRING8 {
+        let len = cstr_len_raw(src.val_lo) + 1u64
+        match call_alloc_more_cb(mut state, lp_more, low_u32(len), lp_orig) {
+            .Ok(buf) => {
+                if buf != 0u64 {
+                    guest_copy(buf, src.val_lo, len)
+                    dst = rp_set_ptr0(dst, buf)
+                }
+            }
+            .Err(e) => { sc = e }
+        }
+    } else if ty == PT_UNICODE {
+        let len = (wstr_len_raw(src.val_lo) + 1u64) * 2u64
+        match call_alloc_more_cb(mut state, lp_more, low_u32(len), lp_orig) {
+            .Ok(buf) => {
+                if buf != 0u64 {
+                    guest_copy(buf, src.val_lo, len)
+                    dst = rp_set_ptr0(dst, buf)
+                }
+            }
+            .Err(e) => { sc = e }
+        }
+    } else if ty == PT_BINARY {
+        let cb = rp_bin_cb(src)
+        match call_alloc_more_cb(mut state, lp_more, cb, lp_orig) {
+            .Ok(buf) => {
+                if buf != 0u64 {
+                    guest_copy(buf, rp_bin_ptr(src), cb.to_u64())
+                    dst = rp_set_bin(dst, cb, buf)
+                }
+            }
+            .Err(e) => { sc = e }
+        }
+    } else if (src.tag & MV_FLAG) != 0u32 {
+        let cnt = rp_bin_cb(src)
+        let mvp = rp_bin_ptr(src)
+        let data_len = ul_prop_size_raw(src).to_u64()
+        let ptr_tbl_len: u64 = if ty == PT_MV_STRING8 || ty == PT_MV_UNICODE {
+            cnt.to_u64() * 8u64
+        } else if ty == PT_MV_BINARY {
+            cnt.to_u64() * SBINARY_SIZE
+        } else {
+            0u64
+        }
+        let total = data_len + ptr_tbl_len
+        match call_alloc_more_cb(mut state, lp_more, low_u32(total), lp_orig) {
+            .Ok(buf) => {
+                if buf != 0u64 {
+                    dst = rp_set_bin(dst, cnt, buf)
+                    let cur = buf + ptr_tbl_len
+                    if ty == PT_MV_STRING8 {
+                        for i in 0u64..cnt.to_u64() {
+                            let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                            let slen = cstr_len_raw(s) + 1u64
+                            guest_wr_u64(buf + i * 8u64, cur)
+                            guest_copy(cur, s, slen)
+                            cur += slen
+                        }
+                    } else if ty == PT_MV_UNICODE {
+                        for i in 0u64..cnt.to_u64() {
+                            let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                            let slen = (wstr_len_raw(s) + 1u64) * 2u64
+                            guest_wr_u64(buf + i * 8u64, cur)
+                            guest_copy(cur, s, slen)
+                            cur += slen
+                        }
+                    } else if ty == PT_MV_BINARY {
+                        for i in 0u64..cnt.to_u64() {
+                            let sb_cb = guest_rd_u32(mvp + i * SBINARY_SIZE)
+                            let sb_lpb = guest_rd_u64(mvp + i * SBINARY_SIZE + 8u64) ?? 0u64
+                            guest_wr_u32(buf + i * SBINARY_SIZE, sb_cb)
+                            guest_wr_u32(buf + i * SBINARY_SIZE + 4u64, 0u32)
+                            guest_wr_u64(buf + i * SBINARY_SIZE + 8u64, cur)
+                            guest_copy(cur, sb_lpb, sb_cb.to_u64())
+                            cur += sb_cb.to_u64()
+                        }
+                    } else {
+                        guest_copy(buf, mvp, data_len)
+                    }
+                }
+            }
+            .Err(e) => { sc = e }
+        }
+    }
+    wr_raw_prop(lp_dest, dst)
+    sc
+}
+
+pub fn l_prop_compare_prop(lp_left: u64, lp_right: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_left == 0u64 || lp_right == 0u64 {
+        if lp_left < lp_right { return -1i32 }
+        if lp_left > lp_right { return 1i32 }
+        return 0i32
+    }
+    let l = rd_raw_prop(lp_left)
+    let r = rd_raw_prop(lp_right)
+    let lt = prop_type(l.tag)
+    let rt = prop_type(r.tag)
+    if lt != rt {
+        return lt.cast_signed() - rt.cast_signed()
+    }
+    match lt {
+        PT_UNSPECIFIED | PT_NULL => 0i32
+        PT_I2 => rp_i16(l).to_i32() - rp_i16(r).to_i32()
+        PT_LONG => wrap_sub_i32(rp_i32(l), rp_i32(r))
+        PT_I8 | PT_CURRENCY => {
+            let a = l.val_lo.cast_signed()
+            let b = r.val_lo.cast_signed()
+            if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+        }
+        PT_R4 => {
+            let a = std.f32.from_bits(rp_u32(l))
+            let b = std.f32.from_bits(rp_u32(r))
+            if a > b { 1i32 } else if a == b { 0i32 } else { -1i32 }
+        }
+        PT_APPTIME | PT_DOUBLE => {
+            let a = std.f64.from_bits(l.val_lo)
+            let b = std.f64.from_bits(r.val_lo)
+            if a > b { 1i32 } else if a == b { 0i32 } else { -1i32 }
+        }
+        PT_SYSTIME => {
+            if l.val_lo < r.val_lo { -1i32 } else if l.val_lo > r.val_lo { 1i32 } else { 0i32 }
+        }
+        PT_BOOLEAN => {
+            let lb: i32 = if rp_u16(l) != 0u16 { 1i32 } else { 0i32 }
+            let rb: i32 = if rp_u16(r) != 0u16 { 1i32 } else { 0i32 }
+            lb - rb
+        }
+        PT_BINARY => {
+            let lcb = rp_bin_cb(l)
+            let rcb = rp_bin_cb(r)
+            let lp = rp_bin_ptr(l)
+            let rp = rp_bin_ptr(r)
+            let min_len = std.num.min(lcb, rcb).to_u64()
+            for i in 0u64..min_len {
+                let a = guest_rd_u8(lp + i)
+                let b = guest_rd_u8(rp + i)
+                if a != b { return a.to_i32() - b.to_i32() }
+            }
+            wrap_sub_i32(lcb.cast_signed(), rcb.cast_signed())
+        }
+        PT_STRING8 => cmp_ansi_raw(l.val_lo, r.val_lo)
+        PT_UNICODE => cmp_wide_raw(l.val_lo, r.val_lo)
+        PT_ERROR => {
+            let a = rp_u32(l)
+            let b = rp_u32(r)
+            if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+        }
+        PT_CLSID => {
+            for i in 0u64..16u64 {
+                let a = guest_rd_u8(l.val_lo + i)
+                let b = guest_rd_u8(r.val_lo + i)
+                if a != b { return a.to_i32() - b.to_i32() }
+            }
+            0i32
+        }
+        _ => 0i32
+    }
+}
+
+pub fn f_prop_compare_prop(
+    lp_left: u64,
+    ul_op: u32,
+    lp_right: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ul_op > RELOP_RE || f_bad_prop(lp_left) != 0u32 || f_bad_prop(lp_right) != 0u32 {
+        return FALSE
+    }
+    if ul_op == RELOP_RE { return FALSE }
+    let cmp = l_prop_compare_prop(lp_left, lp_right)
+    let ok = match ul_op {
+        RELOP_LT => cmp < 0i32
+        RELOP_LE => cmp <= 0i32
+        RELOP_GT => cmp > 0i32
+        RELOP_GE => cmp >= 0i32
+        RELOP_EQ => cmp == 0i32
+        RELOP_NE => cmp != 0i32
+        _ => false
+    }
+    if ok { TRUE } else { FALSE }
+}
+
+priv fn normalize_fuzzy_str(s: str, ignore_case: bool, ignore_ws: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if ignore_ws && is_ascii_ws(b) { continue }
+        out.push_byte(if ignore_case { ascii_lower_byte(b) } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn f_prop_contains_prop(
+    lp_hay: u64,
+    lp_needle: u64,
+    ul_fuzzy: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if f_bad_prop(lp_hay) != 0u32 || f_bad_prop(lp_needle) != 0u32 { return FALSE }
+    let hay = rd_raw_prop(lp_hay)
+    let needle = rd_raw_prop(lp_needle)
+    let ty = prop_type(hay.tag)
+    if ty != prop_type(needle.tag) { return FALSE }
+    let mode = ul_fuzzy & (FL_SUBSTRING | FL_PREFIX)
+    let ignore_case = (ul_fuzzy & (FL_IGNORECASE | FL_LOOSE)) != 0u32
+    let ignore_ws = (ul_fuzzy & (FL_IGNORENONSPACE | FL_LOOSE)) != 0u32
+    if ty == PT_STRING8 || ty == PT_UNICODE {
+        let hs = if ty == PT_STRING8 {
+            bytes_to_str_lossy(read_ansi_raw(hay.val_lo))
+        } else {
+            utf16_units_to_str_lossy(read_wide_units_raw(hay.val_lo))
+        }
+        let ns = if ty == PT_STRING8 {
+            bytes_to_str_lossy(read_ansi_raw(needle.val_lo))
+        } else {
+            utf16_units_to_str_lossy(read_wide_units_raw(needle.val_lo))
+        }
+        let h = normalize_fuzzy_str(hs, ignore_case, ignore_ws)
+        let n = normalize_fuzzy_str(ns, ignore_case, ignore_ws)
+        let matched = if mode == FL_PREFIX {
+            h.starts_with(n)
+        } else if mode == FL_SUBSTRING {
+            h.contains(n)
+        } else {
+            h == n
+        }
+        return if matched { TRUE } else { FALSE }
+    }
+    if ty == PT_BINARY {
+        let hs = guest_read_vec(rp_bin_ptr(hay), rp_bin_cb(hay).to_u64())
+        let ns = guest_read_vec(rp_bin_ptr(needle), rp_bin_cb(needle).to_u64())
+        let matched = if mode == FL_PREFIX {
+            hs.len() >= ns.len() && bytes_eq(bytes_slice(hs, 0u64, ns.len()), ns)
+        } else if mode == FL_SUBSTRING {
+            if ns.is_empty() {
+                true
+            } else if ns.len() > hs.len() {
+                false
+            } else {
+                let lim = hs.len() - ns.len() + 1u64
+                for pos in 0u64..lim {
+                    let ok = for j in 0u64..ns.len() {
+                        if hs[pos + j] != ns[j] { break false }
+                    } else { true }
+                    if ok { break true }
+                } else { false }
+            }
+        } else {
+            bytes_eq(hs, ns)
+        }
+        return if matched { TRUE } else { FALSE }
+    }
+    FALSE
+}
+
+pub fn pprop_find_prop(lp_props: u64, c_values: u32, ul_prop_tag: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_props == 0u64 || c_values == 0u32 { return 0u64 }
+    let want_unspec = prop_type(ul_prop_tag) == PT_UNSPECIFIED
+    let want_id = prop_id(ul_prop_tag)
+    for i in 0u64..c_values.to_u64() {
+        let p = lp_props + i * SPROPVALUE_SIZE
+        let ptag = guest_rd_u32(p)
+        if f_bad_prop_tag_val(ptag) == 0u32
+            && (ptag == ul_prop_tag || (want_unspec && prop_id(ptag) == want_id)) {
+            return p
+        }
+    }
+    0u64
+}
+
+pub fn lp_val_find_prop(ul_prop_tag: u32, c_values: u32, lp_props: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_props == 0u64 || c_values == 0u32 { return 0u64 }
+    let want_id = prop_id(ul_prop_tag)
+    for i in 0u64..c_values.to_u64() {
+        let p = lp_props + i * SPROPVALUE_SIZE
+        if prop_id(guest_rd_u32(p)) == want_id { return p }
+    }
+    0u64
+}
+
+pub fn free_prows(
+    mut state: Mapi32CoreState,
+    lp_row_set: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_row_set == 0u64 { return 0u64 }
+    let c_rows = guest_rd_u32(lp_row_set)
+    let rows_base = lp_row_set + 8u64
+    for i in 0u64..c_rows.to_u64() {
+        let lp_props = guest_rd_u64(rows_base + i * SROW_SIZE + 8u64) ?? 0u64
+        if lp_props != 0u64 {
+            let _ = mapi_free_buf_inner(mut state, lp_props)
+        }
+    }
+    let _ = mapi_free_buf_inner(mut state, lp_row_set)
+    0u64
+}
+
+pub fn sc_count_props(
+    i_count: i32,
+    lp_props: u64,
+    pc_bytes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if i_count <= 0i32 || lp_props == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    let prop_sz: u32 = 24u32
+    let total: u32 = 0u32
+    for i in 0u64..i_count.to_u64() {
+        let p_ptr = lp_props + i * SPROPVALUE_SIZE
+        if f_bad_prop(p_ptr) != 0u32 { return MAPI_E_INVALID_PARAMETER }
+        let prop = rd_raw_prop(p_ptr)
+        if prop.tag == PROP_ID_NULL || prop.tag == PROP_ID_INVALID {
+            return MAPI_E_INVALID_PARAMETER
+        }
+        let ty = prop_type(prop.tag)
+        let sz: u32 = 0u32
+        if ty != PT_OBJECT {
+            sz = ul_prop_size_raw(prop)
+            if sz == 0u32 && ty != PT_BINARY && ty != PT_MV_BINARY && (prop.tag & MV_FLAG) == 0u32 {
+                return MAPI_E_INVALID_PARAMETER
+            }
+        }
+        let item_bytes = match ty {
+            PT_STRING8 | PT_UNICODE | PT_CLSID | PT_BINARY | PT_MV_I2 | PT_MV_LONG | PT_MV_I8
+            | PT_MV_R4 | PT_MV_DOUBLE | PT_MV_CURRENCY | PT_MV_SYSTIME | PT_MV_APPTIME
+            | PT_MV_CLSID => sat_add32(sz, prop_sz)
+            PT_MV_STRING8 | PT_MV_UNICODE => sat_add32(sat_add32(sz, sat_mul32(rp_bin_cb(prop), 8u32)), prop_sz)
+            PT_MV_BINARY => sat_add32(sat_add32(sz, sat_mul32(rp_bin_cb(prop), 16u32)), prop_sz)
+            _ => prop_sz
+        }
+        total = sat_add32(total, item_bytes)
+    }
+    if pc_bytes != 0u64 {
+        guest_wr_u32(pc_bytes, total)
+    }
+    S_OK
+}
+
+pub fn sc_copy_props(
+    c_values: i32,
+    lp_props: u64,
+    lp_dst: u64,
+    lp_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_props == 0u64 || c_values < 0i32 || lp_dst == 0u64 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let count = c_values.to_u64()
+    let cur = lp_dst + count * SPROPVALUE_SIZE
+    for idx in 0u64..count {
+        let src = rd_raw_prop(lp_props + idx * SPROPVALUE_SIZE)
+        let dst = src
+        let ty = prop_type(src.tag)
+        if ty == PT_CLSID {
+            dst = rp_set_ptr0(dst, cur)
+            guest_copy(cur, src.val_lo, 16u64)
+            cur += 16u64
+        } else if ty == PT_STRING8 {
+            let slen = cstr_len_raw(src.val_lo) + 1u64
+            dst = rp_set_ptr0(dst, cur)
+            guest_copy(cur, src.val_lo, slen)
+            cur += slen
+        } else if ty == PT_UNICODE {
+            let slen = (wstr_len_raw(src.val_lo) + 1u64) * 2u64
+            dst = rp_set_ptr0(dst, cur)
+            guest_copy(cur, src.val_lo, slen)
+            cur += slen
+        } else if ty == PT_BINARY {
+            let cb = rp_bin_cb(src)
+            dst = rp_set_bin(dst, cb, cur)
+            guest_copy(cur, rp_bin_ptr(src), cb.to_u64())
+            cur += cb.to_u64()
+        } else if (src.tag & MV_FLAG) != 0u32 {
+            let cnt = rp_bin_cb(src)
+            let mvp = rp_bin_ptr(src)
+            dst = rp_set_bin(dst, cnt, cur)
+            if ty == PT_MV_STRING8 {
+                let dst_arr = cur
+                cur += cnt.to_u64() * 8u64
+                for i in 0u64..cnt.to_u64() {
+                    let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                    let slen = cstr_len_raw(s) + 1u64
+                    guest_wr_u64(dst_arr + i * 8u64, cur)
+                    guest_copy(cur, s, slen)
+                    cur += slen
+                }
+            } else if ty == PT_MV_UNICODE {
+                let dst_arr = cur
+                cur += cnt.to_u64() * 8u64
+                for i in 0u64..cnt.to_u64() {
+                    let s = guest_rd_u64(mvp + i * 8u64) ?? 0u64
+                    let slen = (wstr_len_raw(s) + 1u64) * 2u64
+                    guest_wr_u64(dst_arr + i * 8u64, cur)
+                    guest_copy(cur, s, slen)
+                    cur += slen
+                }
+            } else if ty == PT_MV_BINARY {
+                let dst_arr = cur
+                cur += cnt.to_u64() * SBINARY_SIZE
+                for i in 0u64..cnt.to_u64() {
+                    let sb_cb = guest_rd_u32(mvp + i * SBINARY_SIZE)
+                    let sb_lpb = guest_rd_u64(mvp + i * SBINARY_SIZE + 8u64) ?? 0u64
+                    guest_wr_u32(dst_arr + i * SBINARY_SIZE, sb_cb)
+                    guest_wr_u32(dst_arr + i * SBINARY_SIZE + 4u64, 0u32)
+                    guest_wr_u64(dst_arr + i * SBINARY_SIZE + 8u64, cur)
+                    guest_copy(cur, sb_lpb, sb_cb.to_u64())
+                    cur += sb_cb.to_u64()
+                }
+            } else {
+                let dlen = ul_prop_size_raw(src).to_u64()
+                guest_copy(cur, mvp, dlen)
+                cur += dlen
+            }
+        }
+        wr_raw_prop(lp_dst + idx * SPROPVALUE_SIZE, dst)
+    }
+    if lp_count != 0u64 {
+        guest_wr_u32(lp_count, low_u32(sat_sub64(cur, lp_dst)))
+    }
+    S_OK
+}
+
+pub fn sc_reloc_props(
+    c_values: i32,
+    lp_props: u64,
+    lp_old: u64,
+    lp_new: u64,
+    lp_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_props == 0u64 || c_values < 0i32 || lp_old == 0u64 || lp_new == 0u64 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let delta = wrap_sub_u64(lp_new, lp_old)
+    let count = c_values.to_u64()
+    let total = low_u32(count * SPROPVALUE_SIZE)
+    for idx in 0u64..count {
+        let p_ptr = lp_props + idx * SPROPVALUE_SIZE
+        let prop = rd_raw_prop(p_ptr)
+        let ty = prop_type(prop.tag)
+        if ty == PT_CLSID {
+            prop = rp_set_ptr0(prop, wrap_add_u64(prop.val_lo, delta))
+            total = sat_add32(total, 16u32)
+        } else if ty == PT_STRING8 {
+            let np = wrap_add_u64(prop.val_lo, delta)
+            prop = rp_set_ptr0(prop, np)
+            total = sat_add32(total, low_u32(cstr_len_raw(np) + 1u64))
+        } else if ty == PT_UNICODE {
+            let np = wrap_add_u64(prop.val_lo, delta)
+            prop = rp_set_ptr0(prop, np)
+            total = sat_add32(total, low_u32((wstr_len_raw(np) + 1u64) * 2u64))
+        } else if ty == PT_BINARY {
+            let cb = rp_bin_cb(prop)
+            let np = wrap_add_u64(rp_bin_ptr(prop), delta)
+            prop = rp_set_bin(prop, cb, np)
+            total = sat_add32(total, cb)
+        } else if (prop.tag & MV_FLAG) != 0u32 {
+            let cnt = rp_bin_cb(prop)
+            let new_arr = wrap_add_u64(rp_bin_ptr(prop), delta)
+            prop = rp_set_bin(prop, cnt, new_arr)
+            if ty == PT_MV_STRING8 {
+                total = sat_add32(total, sat_mul32(cnt, 8u32))
+                for i in 0u64..cnt.to_u64() {
+                    let s = wrap_add_u64(guest_rd_u64(new_arr + i * 8u64) ?? 0u64, delta)
+                    guest_wr_u64(new_arr + i * 8u64, s)
+                    total = sat_add32(total, low_u32(cstr_len_raw(s) + 1u64))
+                }
+            } else if ty == PT_MV_UNICODE {
+                total = sat_add32(total, sat_mul32(cnt, 8u32))
+                for i in 0u64..cnt.to_u64() {
+                    let s = wrap_add_u64(guest_rd_u64(new_arr + i * 8u64) ?? 0u64, delta)
+                    guest_wr_u64(new_arr + i * 8u64, s)
+                    total = sat_add32(total, low_u32((wstr_len_raw(s) + 1u64) * 2u64))
+                }
+            } else if ty == PT_MV_BINARY {
+                total = sat_add32(total, sat_mul32(cnt, 16u32))
+                for i in 0u64..cnt.to_u64() {
+                    let sb_cb = guest_rd_u32(new_arr + i * SBINARY_SIZE)
+                    let sb_lpb = wrap_add_u64(guest_rd_u64(new_arr + i * SBINARY_SIZE + 8u64) ?? 0u64, delta)
+                    guest_wr_u64(new_arr + i * SBINARY_SIZE + 8u64, sb_lpb)
+                    total = sat_add32(total, sb_cb)
+                }
+            } else {
+                wr_raw_prop(p_ptr, prop)
+                total = sat_add32(total, ul_prop_size_raw(prop))
+                continue
+            }
+        }
+        wr_raw_prop(p_ptr, prop)
+    }
+    if lp_count != 0u64 {
+        guest_wr_u32(lp_count, total)
+    }
+    S_OK
+}
+
+pub fn sc_dup_propset(
+    mut state: Mapi32CoreState,
+    c_values: i32,
+    lp_props: u64,
+    lp_alloc: u64,
+    lp_new_prop: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_alloc == 0u64 || lp_new_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lp_new_prop)
+    let cb_va = scratch_alloc(mut state, 8u64)
+    if cb_va == 0u64 { return MAPI_E_NOT_ENOUGH_MEMORY }
+    guest_wr_u32(cb_va, 0u32)
+    let sc = sc_count_props(c_values, lp_props, cb_va)
+    let cb = guest_rd_u32(cb_va)
+    if sc < 0i32 {
+        scratch_free(mut state, cb_va)
+        return sc
+    }
+    let buf = match call_alloc_buf_cb(mut state, lp_alloc, cb) {
+        .Ok(p) => p
+        .Err(e) => {
+            scratch_free(mut state, cb_va)
+            return e
+        }
+    }
+    let sc2 = sc_copy_props(c_values, lp_props, buf, cb_va)
+    scratch_free(mut state, cb_va)
+    if sc2 < 0i32 { return sc2 }
+    guest_wr_u64(lp_new_prop, buf)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 5. IMAPIProp / IMAPITable COM helpers
+// ---------------------------------------------------------------------------
+
+pub fn hr_get_one_prop(
+    mut state: Mapi32CoreState,
+    lp_iprop: u64,
+    ul_prop_tag: u32,
+    lpp_prop: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_iprop == 0u64 || lpp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lpp_prop)
+    let sc = scratch_alloc(mut state, 16u64)
+    if sc == 0u64 { return MAPI_E_NOT_ENOUGH_MEMORY }
+    guest_wr_u32(sc, 1u32)
+    guest_wr_u32(sc + 4u64, ul_prop_tag)
+    guest_wr_u32(sc + 8u64, 0u32)
+    let raw = com_call_slot(mut state, lp_iprop, 5u64, sc, 0u64, sc + 8u64, lpp_prop, 0u64, 0u64, 0u64)
+    scratch_free(mut state, sc)
+    let .Some(rv) = raw else { return MAPI_E_INVALID_PARAMETER }
+    let hr = u32_to_hr(rv)
+    if hr == MAPI_W_ERRORS_RETURNED {
+        let p = guest_rd_u64(lpp_prop) ?? 0u64
+        let _ = mapi_free_buf_inner(mut state, p)
+        write_null_out(lpp_prop)
+        return MAPI_E_NOT_FOUND
+    }
+    hr
+}
+
+pub fn hr_set_one_prop(
+    mut state: Mapi32CoreState,
+    lp_iprop: u64,
+    lp_prop: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_iprop == 0u64 || lp_prop == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    let .Some(rv) = com_call_slot(mut state, lp_iprop, 8u64, 1u64, lp_prop, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    u32_to_hr(rv)
+}
+
+pub fn f_prop_exists(
+    mut state: Mapi32CoreState,
+    lp_iprop: u64,
+    ul_prop_tag: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_iprop == 0u64 { return FALSE }
+    let out_va = scratch_alloc(mut state, 8u64)
+    if out_va == 0u64 { return FALSE }
+    guest_wr_u64(out_va, 0u64)
+    let raw = com_call_slot(mut state, lp_iprop, 6u64, 0u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let lp_tags = guest_rd_u64(out_va) ?? 0u64
+    scratch_free(mut state, out_va)
+    let .Some(rv) = raw else { return FALSE }
+    if u32_to_hr(rv) < 0i32 || lp_tags == 0u64 { return FALSE }
+    let c_values = guest_rd_u32(lp_tags)
+    let want_unspec = prop_type(ul_prop_tag) == PT_UNSPECIFIED
+    let want_id = prop_id(ul_prop_tag)
+    let found = FALSE
+    for i in 0u64..c_values.to_u64() {
+        let t = guest_rd_u32(lp_tags + 4u64 + i * 4u64)
+        if f_bad_prop_tag_val(t) == 0u32 && (t == ul_prop_tag || (want_unspec && prop_id(t) == want_id)) {
+            found = TRUE
+            break
+        }
+    }
+    let _ = mapi_free_buf_inner(mut state, lp_tags)
+    found
+}
+
+@derive(Copy)
+priv struct RawRow {
+    pad: u32
+    c_values: u32
+    lp_props: u64
+}
+
+pub fn hr_query_all_rows(
+    mut state: Mapi32CoreState,
+    lp_table: u64,
+    lp_prop_tags: u64,
+    lp_restriction: u64,
+    lp_sort_order: u64,
+    crows_max: i32,
+    lpp_rows: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lpp_rows == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(lpp_rows)
+    if lp_table == 0u64 || crows_max < 0i32 { return MAPI_E_INVALID_PARAMETER }
+    if lp_prop_tags != 0u64 {
+        let .Some(rv) = com_call_slot(mut state, lp_table, 7u64, lp_prop_tags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            return MAPI_E_CALL_FAILED
+        }
+        if u32_to_hr(rv) < 0i32 { return u32_to_hr(rv) }
+    }
+    if lp_restriction != 0u64 {
+        let .Some(rv) = com_call_slot(mut state, lp_table, 14u64, lp_restriction, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            return MAPI_E_CALL_FAILED
+        }
+        if u32_to_hr(rv) < 0i32 { return u32_to_hr(rv) }
+    }
+    if lp_sort_order != 0u64 {
+        let .Some(rv) = com_call_slot(mut state, lp_table, 17u64, lp_sort_order, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            return MAPI_E_CALL_FAILED
+        }
+        if u32_to_hr(rv) < 0i32 { return u32_to_hr(rv) }
+    }
+    let limit: u64 = if crows_max == 0i32 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { crows_max.to_u64() }
+    let batch: u32 = if crows_max > 0i32 && crows_max < 64i32 { crows_max.cast_unsigned() } else { 64u32 }
+    let collected: Vec<RawRow> = []
+    let chunk_out = scratch_alloc(mut state, 8u64)
+    if chunk_out == 0u64 { return MAPI_E_NOT_ENOUGH_MEMORY }
+    loop {
+        guest_wr_u64(chunk_out, 0u64)
+        let raw = com_call_slot(mut state, lp_table, 19u64, batch.to_u64(), 0u64, chunk_out, 0u64, 0u64, 0u64, 0u64)
+        let chunk = guest_rd_u64(chunk_out) ?? 0u64
+        let .Some(rv) = raw else {
+            scratch_free(mut state, chunk_out)
+            for i in 0u64..collected.len() { let _ = mapi_free_buf_inner(mut state, collected[i].lp_props) }
+            return MAPI_E_CALL_FAILED
+        }
+        let hr = u32_to_hr(rv)
+        if hr < 0i32 {
+            if chunk != 0u64 { let _ = free_prows(mut state, chunk) }
+            scratch_free(mut state, chunk_out)
+            for i in 0u64..collected.len() { let _ = mapi_free_buf_inner(mut state, collected[i].lp_props) }
+            return hr
+        }
+        if chunk == 0u64 { break }
+        let n = guest_rd_u32(chunk).to_u64()
+        if n == 0u64 {
+            let _ = mapi_free_buf_inner(mut state, chunk)
+            break
+        }
+        if sat_add64(collected.len(), n) > limit {
+            let _ = free_prows(mut state, chunk)
+            scratch_free(mut state, chunk_out)
+            for i in 0u64..collected.len() { let _ = mapi_free_buf_inner(mut state, collected[i].lp_props) }
+            return MAPI_E_TABLE_TOO_BIG
+        }
+        let rows_base = chunk + 8u64
+        for i in 0u64..n {
+            let rva = rows_base + i * SROW_SIZE
+            collected.push(RawRow {
+                pad: guest_rd_u32(rva)
+                c_values: guest_rd_u32(rva + 4u64)
+                lp_props: guest_rd_u64(rva + 8u64) ?? 0u64
+            })
+        }
+        let _ = mapi_free_buf_inner(mut state, chunk)
+        if n < batch.to_u64() { break }
+    }
+    scratch_free(mut state, chunk_out)
+    let total_bytes = 8u64 + collected.len() * SROW_SIZE
+    let out_buf = match mapi_alloc_buf_inner(mut state, low_u32(total_bytes)) {
+        .Ok(p) => p
+        .Err(sc) => {
+            for i in 0u64..collected.len() { let _ = mapi_free_buf_inner(mut state, collected[i].lp_props) }
+            return sc
+        }
+    }
+    guest_wr_u32(out_buf, low_u32(collected.len()))
+    guest_wr_u32(out_buf + 4u64, 0u32)
+    for i in 0u64..collected.len() {
+        let dst = out_buf + 8u64 + i * SROW_SIZE
+        guest_wr_u32(dst, collected[i].pad)
+        guest_wr_u32(dst + 4u64, collected[i].c_values)
+        guest_wr_u64(dst + 8u64, collected[i].lp_props)
+    }
+    guest_wr_u64(lpp_rows, out_buf)
+    S_OK
+}

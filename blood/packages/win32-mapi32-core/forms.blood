@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/forms.rs (ABI from MinGW-w64
+// public-domain mapiform.h/mapiguid.h/mapitags.h/mapicode.h and Wine 12.0-rc2
+// dlls/mapi32/mapi32.spec, LGPL-2.1-or-later). Copyright 2001, 2009 CodeWeavers
+// Inc., 2004 Jon Griffiths, 2009 Owen Rudge for CodeWeavers.
+
+/// Extended MAPI Form Manager records, `.cfg` INI parser & serializer,
+/// `SMAPIFormPropArray` / `SMAPIVerbArray` marshaling, and registry resolution.
+namespace win32_mapi32_core
+
+priv const HFRMREG_DEFAULT: u32 = 0u32
+priv const HFRMREG_LOCAL: u32 = 1u32
+priv const HFRMREG_PERSONAL: u32 = 2u32
+priv const HFRMREG_FOLDER: u32 = 3u32
+
+priv const FORMPROPSET_UNION: u32 = 0u32
+priv const FORMPROPSET_INTERSECTION: u32 = 1u32
+
+priv const MAPIFORM_EXACTMATCH: u32 = 0x0020u32
+priv const MAPIFORM_INSTALL_DIALOG: u32 = 0x0008u32
+priv const MAPIFORM_INSTALL_OVERWRITEONCONFLICT: u32 = 0x0010u32
+
+priv const FPST_VANILLA: u32 = 0u32
+priv const MSGSTATUS_IN_CONFLICT: u32 = 0x0000_0800u32
+
+priv const PR_MESSAGE_CLASS_A: u32 = (0x001Au32 << 16u32) | PT_STRING8
+priv const PR_MESSAGE_CLASS_W: u32 = (0x001Au32 << 16u32) | PT_UNICODE
+priv const PR_DISPLAY_NAME_A: u32 = (0x3001u32 << 16u32) | PT_STRING8
+priv const PR_DISPLAY_NAME_W: u32 = (0x3001u32 << 16u32) | PT_UNICODE
+priv const PR_COMMENT_A: u32 = (0x3004u32 << 16u32) | PT_STRING8
+priv const PR_COMMENT_W: u32 = (0x3004u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_VERSION_A: u32 = (0x3301u32 << 16u32) | PT_STRING8
+priv const PR_FORM_VERSION_W: u32 = (0x3301u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_CLSID: u32 = (0x3302u32 << 16u32) | PT_CLSID
+priv const PR_FORM_CONTACT_NAME_A: u32 = (0x3303u32 << 16u32) | PT_STRING8
+priv const PR_FORM_CONTACT_NAME_W: u32 = (0x3303u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_CATEGORY_A: u32 = (0x3304u32 << 16u32) | PT_STRING8
+priv const PR_FORM_CATEGORY_W: u32 = (0x3304u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_CATEGORY_SUB_A: u32 = (0x3305u32 << 16u32) | PT_STRING8
+priv const PR_FORM_CATEGORY_SUB_W: u32 = (0x3305u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_HIDDEN: u32 = (0x3307u32 << 16u32) | PT_BOOLEAN
+priv const PR_FORM_DESIGNER_NAME_A: u32 = (0x3308u32 << 16u32) | PT_STRING8
+priv const PR_FORM_DESIGNER_NAME_W: u32 = (0x3308u32 << 16u32) | PT_UNICODE
+priv const PR_FORM_MESSAGE_BEHAVIOR: u32 = (0x330Au32 << 16u32) | PT_LONG
+
+priv const MAX_CFG_BYTES: u64 = 512u64 * 1024u64
+priv const MAX_FORM_ITEMS: u64 = 1024u64
+priv const SMAPIFORMPROP_SIZE: u64 = 88u64
+priv const SMAPIVERB_SIZE: u64 = 32u64
+
+@derive(Copy, Eq)
+priv enum FormBucket {
+    Local
+    Personal
+}
+
+@derive(Eq)
+priv struct FormPropDef {
+    flags: u32
+    prop_type: u32
+    propset: port_bytes.Guid
+    is_named: bool
+    nmid_id: u32
+    nmid_name: str
+    display_name: str
+    special_type: u32
+}
+
+priv fn form_prop_same_id(a: FormPropDef, b: FormPropDef) -> bool {
+    if a.propset != b.propset || a.prop_type != b.prop_type || a.is_named != b.is_named {
+        return false
+    }
+    if a.is_named { a.nmid_name == b.nmid_name } else { a.nmid_id == b.nmid_id }
+}
+
+@derive(Eq)
+priv struct FormVerbDef {
+    code: i32
+    name: str
+    fu_flags: u32
+    grf_attribs: u32
+    ul_flags: u32
+}
+
+priv struct FormRecord {
+    message_class: str
+    display_name: str
+    comment: str
+    category: str
+    subcategory: str
+    version: str
+    contact_name: str
+    designer_name: str
+    clsid: port_bytes.Guid
+    hidden: bool
+    message_behavior: u32
+    handles_conflict: bool
+    verbs: Vec<FormVerbDef>
+    props: Vec<FormPropDef>
+}
+
+priv struct FormInfoObj {
+    va: u64
+    refs: u32
+    record: FormRecord
+    bucket: FormBucket
+}
+
+@derive(Copy)
+priv struct FormContObj {
+    va: u64
+    refs: u32
+    bucket: FormBucket
+}
+
+@derive(Copy)
+priv struct FormMgrObj {
+    va: u64
+    refs: u32
+    session_va: u64
+}
+
+priv fn forms_kv_find(kvs: [(str, str)], name: str) -> Option<str> {
+    for i in 0u64..kvs.len() {
+        if str_eq_ci(kvs[i].0, name) { return .Some(kvs[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn split_once_eq(line: str) -> Option<(str, str)> {
+    for i in 0u64..line.len() {
+        if line.byte(i) == 61u8 {
+            return .Some((line[0u64..i].trim(), line[(i + 1u64)..line.len()].trim()))
+        }
+    }
+    .None
+}
+
+priv fn parse_cfg(text: str) -> Result<FormRecord, i32> {
+    let sections: Map<str, Vec<(str, str)>> = Map.new()
+    let current: str = ""
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.byte(0u64) == 59u8 || line.byte(0u64) == 35u8 { continue }
+        if line.len() >= 2u64 && line.byte(0u64) == 91u8 && line.byte(line.len() - 1u64) == 93u8 {
+            current = str_to_ascii_lower(line[1u64..(line.len() - 1u64)].trim())
+            continue
+        }
+        if split_once_eq(line) is .Some(kv) {
+            let list: Vec<(str, str)> = if sections.remove(current.clone()) is .Some(ex) { move ex } else { [] }
+            list.push((kv.0, kv.1))
+            sections.insert(current.clone(), move list)
+        }
+    }
+    let .Some(desc_v) = sections.get_view("description") else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let desc: Vec<(str, str)> = []
+    for i in 0u64..desc_v.len() { desc.push((desc_v[i].0.clone(), desc_v[i].1.clone())) }
+    let message_class = forms_kv_find(desc, "MessageClass") ?? ""
+    if message_class.is_empty()
+        || message_class.byte(0u64) == 46u8
+        || message_class.byte(message_class.len() - 1u64) == 46u8 {
+        return .Err(MAPI_E_INVALID_PARAMETER)
+    }
+    let display_name = forms_kv_find(desc, "DisplayName") ?? message_class.clone()
+    let comment = forms_kv_find(desc, "Comment") ?? ""
+    let category = forms_kv_find(desc, "Category") ?? ""
+    let subcategory = forms_kv_find(desc, "Subcategory") ?? ""
+    let version = forms_kv_find(desc, "Version") ?? ""
+    let contact_name = match forms_kv_find(desc, "Contact") {
+        .Some(c) => move c
+        .None => forms_kv_find(desc, "ContactName") ?? ""
+    }
+    let designer_name = forms_kv_find(desc, "DesignerName") ?? ""
+    let clsid = match forms_kv_find(desc, "Clsid") {
+        .Some(s) => parse_guid_braced(s) ?? port_bytes.Guid.nil()
+        .None => port_bytes.Guid.nil()
+    }
+    let hidden = match forms_kv_find(desc, "Hidden") {
+        .Some(s) => (parse_u32_auto(s) ?? 0u32) != 0u32
+        .None => false
+    }
+    let message_behavior: u32 = match forms_kv_find(desc, "ComposeInFolder") {
+        .Some(s) => if (parse_u32_auto(s) ?? 0u32) != 0u32 { 1u32 } else { 0u32 }
+        .None => 0u32
+    }
+    let handles_conflict = match forms_kv_find(desc, "ResolveConflict") {
+        .Some(s) => (parse_u32_auto(s) ?? 0u32) != 0u32
+        .None => false
+    }
+    let verbs: Vec<FormVerbDef> = []
+    if sections.get_view("verbs") is .Some(vlist) {
+        for i in 0u64..vlist.len() {
+            let vkey = vlist[i].1.clone()
+            let sec_name = "verb.${str_to_ascii_lower(vkey)}"
+            if sections.get_view(sec_name) is .Some(kvs_v) {
+                let kvs: Vec<(str, str)> = []
+                for k in 0u64..kvs_v.len() { kvs.push((kvs_v[k].0.clone(), kvs_v[k].1.clone())) }
+                let vname = forms_kv_find(kvs, "DisplayName") ?? vkey
+                let code = match forms_kv_find(kvs, "Code") { .Some(s) => parse_i32_auto(s) ?? 0i32, .None => 0i32 }
+                let fu = match forms_kv_find(kvs, "Flags") { .Some(s) => parse_u32_auto(s) ?? 0u32, .None => 0u32 }
+                let att = match forms_kv_find(kvs, "Attribs") { .Some(s) => parse_u32_auto(s) ?? 0u32, .None => 0u32 }
+                verbs.push(FormVerbDef { code, name: move vname, fu_flags: fu, grf_attribs: att, ul_flags: 0u32 })
+            }
+        }
+    }
+    let props: Vec<FormPropDef> = []
+    if sections.get_view("properties") is .Some(plist) {
+        for i in 0u64..plist.len() {
+            let pkey = plist[i].1.clone()
+            let sec_name = "property.${str_to_ascii_lower(pkey)}"
+            if sections.get_view(sec_name) is .Some(kvs_v) {
+                let kvs: Vec<(str, str)> = []
+                for k in 0u64..kvs_v.len() { kvs.push((kvs_v[k].0.clone(), kvs_v[k].1.clone())) }
+                let pty = match forms_kv_find(kvs, "Type") { .Some(s) => parse_u32_auto(s) ?? PT_STRING8, .None => PT_STRING8 }
+                let pset = match forms_kv_find(kvs, "NmidPropset") {
+                    .Some(s) => parse_guid_braced(s) ?? PS_PUBLIC_STRINGS
+                    .None => PS_PUBLIC_STRINGS
+                }
+                let is_named = false
+                let nmid_id: u32 = 0u32
+                let nmid_name: str = ""
+                if forms_kv_find(kvs, "NmidString") is .Some(ns) {
+                    is_named = true
+                    nmid_name = move ns
+                } else {
+                    nmid_id = match forms_kv_find(kvs, "NmidInteger") {
+                        .Some(s) => parse_u32_auto(s) ?? 0u32
+                        .None => match forms_kv_find(kvs, "Tag") {
+                            .Some(s) => parse_u32_auto(s) ?? 0u32
+                            .None => 0u32
+                        }
+                    }
+                }
+                let dname = forms_kv_find(kvs, "DisplayName") ?? pkey
+                let spec_ty = match forms_kv_find(kvs, "SpecialType") { .Some(s) => parse_u32_auto(s) ?? FPST_VANILLA, .None => FPST_VANILLA }
+                let pflags = match forms_kv_find(kvs, "Flags") { .Some(s) => parse_u32_auto(s) ?? 0u32, .None => 0u32 }
+                props.push(FormPropDef {
+                    flags: pflags, prop_type: pty, propset: pset,
+                    is_named, nmid_id, nmid_name: move nmid_name,
+                    display_name: move dname, special_type: spec_ty,
+                })
+            }
+        }
+    }
+    .Ok(FormRecord {
+        message_class: move message_class, display_name: move display_name,
+        comment: move comment, category: move category, subcategory: move subcategory,
+        version: move version, contact_name: move contact_name, designer_name: move designer_name,
+        clsid, hidden, message_behavior, handles_conflict,
+        verbs: move verbs, props: move props,
+    })
+}
+
+priv fn serialize_cfg(rec: FormRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[Description]\r\n")
+    out.push_str("MessageClass=${rec.message_class}\r\n")
+    out.push_str("DisplayName=${rec.display_name}\r\n")
+    if rec.clsid != port_bytes.Guid.nil() {
+        out.push_str("Clsid=${format_guid_braced(rec.clsid)}\r\n")
+    }
+    if !rec.comment.is_empty() { out.push_str("Comment=${rec.comment}\r\n") }
+    if !rec.category.is_empty() { out.push_str("Category=${rec.category}\r\n") }
+    if !rec.subcategory.is_empty() { out.push_str("Subcategory=${rec.subcategory}\r\n") }
+    if !rec.version.is_empty() { out.push_str("Version=${rec.version}\r\n") }
+    if !rec.contact_name.is_empty() { out.push_str("Contact=${rec.contact_name}\r\n") }
+    if !rec.designer_name.is_empty() { out.push_str("DesignerName=${rec.designer_name}\r\n") }
+    if rec.hidden { out.push_str("Hidden=1\r\n") }
+    if rec.message_behavior != 0u32 { out.push_str("ComposeInFolder=1\r\n") }
+    if rec.handles_conflict { out.push_str("ResolveConflict=1\r\n") }
+    if !rec.verbs.is_empty() {
+        out.push_str("\r\n[Verbs]\r\n")
+        for i in 0u64..rec.verbs.len() {
+            out.push_str("Verb${i + 1u64}=${i + 1u64}\r\n")
+        }
+        for i in 0u64..rec.verbs.len() {
+            out.push_str("\r\n[Verb.${i + 1u64}]\r\n")
+            out.push_str("DisplayName=${rec.verbs[i].name}\r\n")
+            out.push_str("Code=${rec.verbs[i].code}\r\n")
+            out.push_str("Flags=${rec.verbs[i].fu_flags}\r\n")
+            out.push_str("Attribs=${rec.verbs[i].grf_attribs}\r\n")
+        }
+    }
+    if !rec.props.is_empty() {
+        out.push_str("\r\n[Properties]\r\n")
+        for i in 0u64..rec.props.len() {
+            out.push_str("Property${i + 1u64}=P${i + 1u64}\r\n")
+        }
+        for i in 0u64..rec.props.len() {
+            out.push_str("\r\n[Property.P${i + 1u64}]\r\n")
+            out.push_str("Type=${rec.props[i].prop_type}\r\n")
+            out.push_str("NmidPropset=${format_guid_braced(rec.props[i].propset)}\r\n")
+            if rec.props[i].is_named {
+                out.push_str("NmidString=${rec.props[i].nmid_name}\r\n")
+            } else {
+                out.push_str("NmidInteger=${rec.props[i].nmid_id}\r\n")
+            }
+            out.push_str("DisplayName=${rec.props[i].display_name}\r\n")
+            out.push_str("SpecialType=${rec.props[i].special_type}\r\n")
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn form_bucket_get(state: Mapi32CoreState, bucket: FormBucket, key: str) -> Option<FormRecord> {
+    let hit = match bucket {
+        .Local => state.forms_local.get_view(key)
+        .Personal => state.forms_personal.get_view(key)
+    }
+    if hit is .Some(r) { return .Some(r.to_owned()) }
+    .None
+}
+
+priv fn resolve_in_bucket(
+    state: Mapi32CoreState,
+    bucket: FormBucket,
+    msg_class: str,
+    exact: bool,
+) -> Option<FormRecord> {
+    let cur = str_to_ascii_lower(msg_class)
+    loop {
+        if form_bucket_get(state, bucket, cur) is .Some(r) { return .Some(move r) }
+        if exact { return .None }
+        let dot: i64 = -1i64
+        for i in 0u64..cur.len() {
+            if cur.byte(i) == 46u8 { dot = i.to_i64() }
+        }
+        if dot <= 0i64 { return .None }
+        cur = cur[0u64..dot.to_u64()].clone()
+    }
+}
+
+priv fn resolve_across_registries(
+    state: Mapi32CoreState,
+    msg_class: str,
+    exact: bool,
+) -> Option<(FormRecord, FormBucket)> {
+    if resolve_in_bucket(state, .Personal, msg_class, exact) is .Some(r) {
+        return .Some((move r, .Personal))
+    }
+    if resolve_in_bucket(state, .Local, msg_class, exact) is .Some(r) {
+        return .Some((move r, .Local))
+    }
+    .None
+}
+
+priv fn form_read_ansi(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if p == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let .Some(b) = read_terminated_u8(p, 4096u64) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    .Ok(bytes_to_str_lossy(b))
+}
+
+priv fn form_read_tstr(p: u64, unicode: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if p == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if unicode {
+        let .Some(b) = read_terminated_u16_bytes(p, 8192u64) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        let .Some(units) = le_bytes_to_u16_units(b) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        .Ok(utf16_units_to_str_lossy(units))
+    } else {
+        form_read_ansi(p)
+    }
+}
+
+priv fn alloc_form_prop_array(
+    mut state: Mapi32CoreState,
+    props: [FormPropDef],
+    unicode: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(arr_sz) = checked_mul64(props.len(), SMAPIFORMPROP_SIZE) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(total) = checked_add64(8u64, arr_sz) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(root) = mbuf_new_zeroed(mut state, total) else { return .Err(E_OUTOFMEMORY) }
+    guest_wr_u32(root, low_u32(props.len()))
+    guest_wr_u32(root + 4u64, 0u32)
+    for i in 0u64..props.len() {
+        let .Some(gptr) = mbuf_more_zeroed(mut state, root, 16u64) else {
+            let _ = mapi_free_buf_inner(mut state, root)
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_write_guid(gptr, props[i].propset)
+        let ul_kind: u32 = if props[i].is_named { MNID_STRING } else { MNID_ID }
+        let kind_raw: u64 = if props[i].is_named {
+            let .Some(wp) = mbuf_more_wstr(mut state, root, props[i].nmid_name) else {
+                let _ = mapi_free_buf_inner(mut state, root)
+                return .Err(E_OUTOFMEMORY)
+            }
+            wp
+        } else {
+            props[i].nmid_id.to_u64()
+        }
+        let .Some(disp) = mbuf_more_tstr(mut state, root, props[i].display_name, unicode) else {
+            let _ = mapi_free_buf_inner(mut state, root)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let dst = root + 8u64 + i * SMAPIFORMPROP_SIZE
+        let pflags = if unicode { props[i].flags | MAPI_UNICODE } else { props[i].flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE) }
+        guest_wr_u32(dst, pflags)
+        guest_wr_u32(dst + 4u64, props[i].prop_type)
+        guest_wr_u64(dst + 8u64, gptr)
+        guest_wr_u32(dst + 16u64, ul_kind)
+        guest_wr_u64(dst + 24u64, kind_raw)
+        guest_wr_u64(dst + 32u64, disp)
+        guest_wr_u32(dst + 40u64, props[i].special_type)
+    }
+    .Ok(root)
+}
+
+priv fn alloc_form_verb_array(
+    mut state: Mapi32CoreState,
+    verbs: [FormVerbDef],
+    unicode: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let .Some(arr_sz) = checked_mul64(verbs.len(), SMAPIVERB_SIZE) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(total) = checked_add64(8u64, arr_sz) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(root) = mbuf_new_zeroed(mut state, total) else { return .Err(E_OUTOFMEMORY) }
+    guest_wr_u32(root, low_u32(verbs.len()))
+    guest_wr_u32(root + 4u64, 0u32)
+    for i in 0u64..verbs.len() {
+        let .Some(np) = mbuf_more_tstr(mut state, root, verbs[i].name, unicode) else {
+            let _ = mapi_free_buf_inner(mut state, root)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let dst = root + 8u64 + i * SMAPIVERB_SIZE
+        let vflags = if unicode { verbs[i].ul_flags | MAPI_UNICODE } else { verbs[i].ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE) }
+        guest_wr_u32(dst, verbs[i].code.cast_unsigned())
+        guest_wr_u64(dst + 8u64, np)
+        guest_wr_u32(dst + 16u64, verbs[i].fu_flags)
+        guest_wr_u32(dst + 20u64, verbs[i].grf_attribs)
+        guest_wr_u32(dst + 24u64, vflags)
+    }
+    .Ok(root)
+}
+
+priv fn capture_form_props_from_array(raw: u64) -> Result<Vec<FormPropDef>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if raw == 0u64 || !readable_ptr(raw, 8u64) { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let count = guest_rd_u32(raw).to_u64()
+    if count > MAX_FORM_ITEMS { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let total = 8u64 + count * SMAPIFORMPROP_SIZE
+    if !readable_ptr(raw, total) { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let out: Vec<FormPropDef> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p = raw + 8u64 + i * SMAPIFORMPROP_SIZE
+        let ul_flags = guest_rd_u32(p)
+        let pty = guest_rd_u32(p + 4u64)
+        let g_va = guest_rd_u64(p + 8u64) ?? 0u64
+        let ul_kind = guest_rd_u32(p + 16u64)
+        let kind_raw = guest_rd_u64(p + 24u64) ?? 0u64
+        let disp_va = guest_rd_u64(p + 32u64) ?? 0u64
+        let spec_ty = guest_rd_u32(p + 40u64)
+        let propset = if g_va != 0u64 && readable_ptr(g_va, 16u64) {
+            guest_read_guid(g_va) ?? PS_PUBLIC_STRINGS
+        } else {
+            PS_PUBLIC_STRINGS
+        }
+        let is_named = ul_kind == MNID_STRING
+        let nmid_id = if ul_kind == MNID_ID { low_u32(kind_raw) } else { 0u32 }
+        let nmid_name = if is_named { form_read_tstr(kind_raw, true).ok() ?? "" } else { "" }
+        let unicode = (ul_flags & MAPI_UNICODE) != 0u32
+        let display_name = if disp_va == 0u64 { "" } else { form_read_tstr(disp_va, unicode).ok() ?? "" }
+        out.push(FormPropDef {
+            flags: ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE), prop_type: pty,
+            propset, is_named, nmid_id, nmid_name: move nmid_name,
+            display_name: move display_name, special_type: spec_ty,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn form_record_all_tags(rec: FormRecord, unicode: bool) -> Vec<u32> {
+    let tags: Vec<u32> = [
+        if unicode { PR_MESSAGE_CLASS_W } else { PR_MESSAGE_CLASS_A },
+        if unicode { PR_DISPLAY_NAME_W } else { PR_DISPLAY_NAME_A },
+        PR_FORM_CLSID,
+        PR_FORM_HIDDEN,
+        PR_FORM_MESSAGE_BEHAVIOR,
+    ]
+    if !rec.comment.is_empty() { tags.push(if unicode { PR_COMMENT_W } else { PR_COMMENT_A }) }
+    if !rec.version.is_empty() { tags.push(if unicode { PR_FORM_VERSION_W } else { PR_FORM_VERSION_A }) }
+    if !rec.contact_name.is_empty() { tags.push(if unicode { PR_FORM_CONTACT_NAME_W } else { PR_FORM_CONTACT_NAME_A }) }
+    if !rec.category.is_empty() { tags.push(if unicode { PR_FORM_CATEGORY_W } else { PR_FORM_CATEGORY_A }) }
+    if !rec.subcategory.is_empty() { tags.push(if unicode { PR_FORM_CATEGORY_SUB_W } else { PR_FORM_CATEGORY_SUB_A }) }
+    if !rec.designer_name.is_empty() { tags.push(if unicode { PR_FORM_DESIGNER_NAME_W } else { PR_FORM_DESIGNER_NAME_A }) }
+    tags
+}
+
+priv fn form_fill_str_prop(
+    mut state: Mapi32CoreState,
+    base_id: u32,
+    req_ty: u32,
+    unicode: bool,
+    text: str,
+    root: u64,
+) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if req_ty != PT_UNSPECIFIED && req_ty != PT_STRING8 && req_ty != PT_UNICODE { return .Ok(.None) }
+    let want_wide = req_ty == PT_UNICODE || (req_ty == PT_UNSPECIFIED && unicode)
+    let ptag = (base_id << 16u32) | (if want_wide { PT_UNICODE } else { PT_STRING8 })
+    let .Some(p) = mbuf_more_tstr(mut state, root, text, want_wide) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(.Some(rp_set_ptr0(raw_prop_zero(ptag), p)))
+}
+
+priv fn form_record_fill_prop(
+    mut state: Mapi32CoreState,
+    rec: FormRecord,
+    req_tag: u32,
+    unicode: bool,
+    root: u64,
+) -> Result<Option<RawProp>, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let pid = prop_id(req_tag)
+    let rty = prop_type(req_tag)
+    match pid {
+        0x001Au32 => form_fill_str_prop(mut state, 0x001Au32, rty, unicode, rec.message_class, root)
+        0x3001u32 => form_fill_str_prop(mut state, 0x3001u32, rty, unicode, rec.display_name, root)
+        0x3004u32 if !rec.comment.is_empty() => form_fill_str_prop(mut state, 0x3004u32, rty, unicode, rec.comment, root)
+        0x3301u32 if !rec.version.is_empty() => form_fill_str_prop(mut state, 0x3301u32, rty, unicode, rec.version, root)
+        0x3303u32 if !rec.contact_name.is_empty() => form_fill_str_prop(mut state, 0x3303u32, rty, unicode, rec.contact_name, root)
+        0x3304u32 if !rec.category.is_empty() => form_fill_str_prop(mut state, 0x3304u32, rty, unicode, rec.category, root)
+        0x3305u32 if !rec.subcategory.is_empty() => form_fill_str_prop(mut state, 0x3305u32, rty, unicode, rec.subcategory, root)
+        0x3308u32 if !rec.designer_name.is_empty() => form_fill_str_prop(mut state, 0x3308u32, rty, unicode, rec.designer_name, root)
+        0x3302u32 if rty == PT_UNSPECIFIED || rty == PT_CLSID => {
+            let .Some(gp) = mbuf_more_zeroed(mut state, root, 16u64) else { return .Err(E_OUTOFMEMORY) }
+            guest_write_guid(gp, rec.clsid)
+            .Ok(.Some(rp_set_ptr0(raw_prop_zero(PR_FORM_CLSID), gp)))
+        }
+        0x3307u32 if rty == PT_UNSPECIFIED || rty == PT_BOOLEAN => {
+            let bv: u64 = if rec.hidden { 1u64 } else { 0u64 }
+            .Ok(.Some(rp_set_ptr0(raw_prop_zero(PR_FORM_HIDDEN), bv)))
+        }
+        0x330Au32 if rty == PT_UNSPECIFIED || rty == PT_LONG => {
+            .Ok(.Some(rp_set_ptr0(raw_prop_zero(PR_FORM_MESSAGE_BEHAVIOR), rec.message_behavior.to_u64())))
+        }
+        _ => .Ok(.None)
+    }
+}

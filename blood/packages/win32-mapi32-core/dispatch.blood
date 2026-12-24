@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs (EXTRA_EXPORTS / ORDINALS)
+// and Wine 12.0-rc2 dlls/mapi32/mapi32.spec (LGPL-2.1-or-later).
+// Copyright 1998 Justin Bradford, 2001, 2009 CodeWeavers Inc.,
+// 2004 Jon Griffiths, 2005 Hans Leidekker, 2009 Owen Rudge for CodeWeavers.
+
+/// Export registration and Win64 ABI dispatch for all `191` `mapi32.dll`
+/// exports (`190` named + `1` ordinal-only `#8` bound strictly via
+/// `.Ordinal(8u16)`) and `127` synthetic COM vtable slots in
+/// `win32_mapi32_core` (Wave W5 slot `0x7A`).
+///
+/// Every `match` has `<= 49` arms. All exports and vtable slots use integer
+/// or pointer arguments and returns only (max 12 args; zero XMM).
+namespace win32_mapi32_core
+
+priv fn omi_install_filter_hook(mut state: Mapi32CoreState, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let _ = omi_forward5(mut state, .Some("InstallFilterHook"), 0u16, flags.to_u64(), 0u64, 0u64, 0u64, 0u64)
+    0u64
+}
+
+priv fn dispatch_export_chunk0(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let rv: u64 = match id {
+        0u32 => bmapi_details(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.u32(4u64)).to_u64() // BMAPIDetails
+        1u32 => cb_of_encoded(a.arg(0u64)).to_u64() // CbOfEncoded
+        2u32 => cb_of_encoded(a.arg(0u64)).to_u64() // CbOfEncoded@4
+        3u32 => hr_ret(create_iprop(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp
+        4u32 => hr_ret(create_iprop(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // CreateIProp@24
+        5u32 => deinit_mapi_util(mut state) // DeinitMapiUtil
+        6u32 => deinit_mapi_util(mut state) // DeinitMapiUtil@0
+        7u32 => hr_ret(dll_can_unload_now(state)) // DllCanUnloadNow
+        8u32 => hr_ret(dll_get_class_object(a.arg(0u64), a.arg(1u64), a.arg(2u64))) // DllGetClassObject
+        9u32 => f_bad_column_set(a.arg(0u64)).to_u64() // FBadColumnSet
+        10u32 => f_bad_column_set(a.arg(0u64)).to_u64() // FBadColumnSet@4
+        11u32 => hr_ret(f_bad_entry_list(a.arg(0u64))) // FBadEntryList
+        12u32 => hr_ret(f_bad_entry_list(a.arg(0u64))) // FBadEntryList@4
+        13u32 => f_bad_prop(a.arg(0u64)).to_u64() // FBadProp
+        14u32 => f_bad_prop(a.arg(0u64)).to_u64() // FBadProp@4
+        15u32 => f_bad_prop_tag_val(a.u32(0u64)).to_u64() // FBadPropTag
+        16u32 => f_bad_prop_tag_val(a.u32(0u64)).to_u64() // FBadPropTag@4
+        17u32 => hr_ret(f_bad_rglpsz_a(a.arg(0u64), a.u32(1u64))) // FBadRglpszA
+        18u32 => hr_ret(f_bad_rglpsz_a(a.arg(0u64), a.u32(1u64))) // FBadRglpszA@8
+        19u32 => hr_ret(f_bad_rglpsz_w(a.arg(0u64), a.u32(1u64))) // FBadRglpszW
+        20u32 => hr_ret(f_bad_rglpsz_w(a.arg(0u64), a.u32(1u64))) // FBadRglpszW@8
+        21u32 => f_bad_row(a.arg(0u64)).to_u64() // FBadRow
+        22u32 => f_bad_row(a.arg(0u64)).to_u64() // FBadRow@4
+        23u32 => hr_ret(f_bad_row_set(a.arg(0u64))) // FBadRowSet
+        24u32 => hr_ret(f_bad_row_set(a.arg(0u64))) // FBadRowSet@4
+        25u32 => hr_ret(f_bin_from_hex(a.arg(0u64), a.arg(1u64))) // FBinFromHex
+        26u32 => hr_ret(f_bin_from_hex(a.arg(0u64), a.arg(1u64))) // FBinFromHex@8
+        27u32 => hr_ret(f_equal_names(a.arg(0u64), a.arg(1u64))) // FEqualNames
+        28u32 => hr_ret(f_equal_names(a.arg(0u64), a.arg(1u64))) // FEqualNames@8
+        29u32 => hr_ret(f_get_component_path(a.arg(2u64), a.u32(3u64))) // FGetComponentPath
+        30u32 => hr_ret(f_get_component_path(a.arg(2u64), a.u32(3u64))) // FGetComponentPath@20
+        31u32 => hr_ret(f_prop_compare_prop(a.arg(0u64), a.u32(1u64), a.arg(2u64))) // FPropCompareProp
+        32u32 => hr_ret(f_prop_compare_prop(a.arg(0u64), a.u32(1u64), a.arg(2u64))) // FPropCompareProp@12
+        33u32 => hr_ret(f_prop_contains_prop(a.arg(0u64), a.arg(1u64), a.u32(2u64))) // FPropContainsProp
+        34u32 => hr_ret(f_prop_contains_prop(a.arg(0u64), a.arg(1u64), a.u32(2u64))) // FPropContainsProp@12
+        35u32 => hr_ret(f_prop_exists(mut state, a.arg(0u64), a.u32(1u64))) // FPropExists
+        36u32 => hr_ret(f_prop_exists(mut state, a.arg(0u64), a.u32(1u64))) // FPropExists@8
+        37u32 => fix_mapi().to_u64() // FixMAPI
+        38u32 => fix_mapi().to_u64() // FixMAPI@0
+        39u32 => free_prows(mut state, a.arg(0u64)) // FreePadrlist
+        40u32 => free_prows(mut state, a.arg(0u64)) // FreePadrlist@4
+        41u32 => free_prows(mut state, a.arg(0u64)) // FreeProws
+        42u32 => free_prows(mut state, a.arg(0u64)) // FreeProws@4
+        43u32 => ft_adc_ft(a.arg(0u64), a.arg(1u64), a.arg(2u64)) // FtAdcFt
+        44u32 => ft_adc_ft(a.arg(0u64), a.arg(1u64), a.arg(2u64)) // FtAdcFt@20
+        45u32 => ft_add_ft(a.arg(0u64), a.arg(1u64)) // FtAddFt
+        46u32 => ft_add_ft(a.arg(0u64), a.arg(1u64)) // FtAddFt@16
+        47u32 => ft_mul_dw(a.u32(0u64), a.arg(1u64)) // FtMulDw
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+priv fn dispatch_export_chunk1(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let rv: u64 = match id {
+        48u32 => ft_mul_dw(a.u32(0u64), a.arg(1u64)) // FtMulDw@12
+        49u32 => ft_mul_dw_dw(a.u32(0u64), a.u32(1u64)) // FtMulDwDw
+        50u32 => ft_mul_dw_dw(a.u32(0u64), a.u32(1u64)) // FtMulDwDw@8
+        51u32 => ft_neg_ft(a.arg(0u64)) // FtNegFt
+        52u32 => ft_neg_ft(a.arg(0u64)) // FtNegFt@8
+        53u32 => ft_sub_ft(a.arg(0u64), a.arg(1u64)) // FtSubFt
+        54u32 => ft_sub_ft(a.arg(0u64), a.arg(1u64)) // FtSubFt@16
+        55u32 => hr_ret(get_tnef_stream_codepage(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))) // GetTnefStreamCodepage
+        56u32 => hr_ret(get_tnef_stream_codepage(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))) // GetTnefStreamCodepage@12
+        57u32 => hex_from_bin(a.arg(0u64), a.i32(1u64), a.arg(2u64)) // HexFromBin
+        58u32 => hex_from_bin(a.arg(0u64), a.i32(1u64), a.arg(2u64)) // HexFromBin@12
+        59u32 => hr_ret(hr_add_columns_ex(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64)) // HrAddColumns@16
+        60u32 => hr_ret(hr_add_columns_ex(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))) // HrAddColumnsEx@20
+        61u32 => hr_ret(hr_alloc_advise_sink(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))) // HrAllocAdviseSink@12
+        62u32 => hr_ret(hr_compose_eid(mut state, a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))) // HrComposeEID@28
+        63u32 => hr_ret(hr_compose_msg_id(mut state, a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))) // HrComposeMsgID@24
+        64u32 => hr_ret(hr_decompose_eid(mut state, a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))) // HrDecomposeEID@28
+        65u32 => hr_ret(hr_decompose_msg_id(mut state, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))) // HrDecomposeMsgID@24
+        66u32 => hr_ret(hr_entry_id_from_sz(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))) // HrEntryIDFromSz@12
+        67u32 => hr_ret(hr_get_omi_providers_flags(mut state, a.arg(0u64), a.arg(1u64))) // HrGetOmiProvidersFlags
+        68u32 => hr_ret(hr_get_omi_providers_flags(mut state, a.arg(0u64), a.arg(1u64))) // HrGetOmiProvidersFlags@8
+        69u32 => hr_ret(hr_get_one_prop(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))) // HrGetOneProp
+        70u32 => hr_ret(hr_get_one_prop(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))) // HrGetOneProp@12
+        71u32 => hr_ret(hr_istorage_from_stream(mut state, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64))) // HrIStorageFromStream@16
+        72u32 => hr_ret(hr_query_all_rows(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.i32(4u64), a.arg(5u64))) // HrQueryAllRows
+        73u32 => hr_ret(hr_query_all_rows(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.i32(4u64), a.arg(5u64))) // HrQueryAllRows@24
+        74u32 => hr_ret(hr_set_omi_providers_flags_invalid(mut state, a.arg(0u64))) // HrSetOmiProvidersFlagsInvalid
+        75u32 => hr_ret(hr_set_omi_providers_flags_invalid(mut state, a.arg(0u64))) // HrSetOmiProvidersFlagsInvalid@4
+        76u32 => hr_ret(hr_set_one_prop(mut state, a.arg(0u64), a.arg(1u64))) // HrSetOneProp
+        77u32 => hr_ret(hr_set_one_prop(mut state, a.arg(0u64), a.arg(1u64))) // HrSetOneProp@8
+        78u32 => hr_ret(hr_sz_from_entry_id(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // HrSzFromEntryID@12
+        79u32 => hr_ret(hr_validate_ipm_subtree(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))) // HrValidateIPMSubtree@20
+        80u32 => omi_install_filter_hook(mut state, a.u32(0u64)) // InstallFilterHook@4
+        81u32 => hr_ret(is_bad_bounded_string_ptr(a.arg(0u64), a.u32(1u64))) // IsBadBoundedStringPtr
+        82u32 => hr_ret(is_bad_bounded_string_ptr(a.arg(0u64), a.u32(1u64))) // IsBadBoundedStringPtr@8
+        83u32 => hr_ret(omi_forward5(mut state, .Some("LaunchWizard"), 0u16, a.arg(0u64), a.u32(1u64).to_u64(), a.arg(2u64), a.u32(3u64).to_u64(), a.arg(4u64))) // LAUNCHWIZARD
+        84u32 => hr_ret(l_prop_compare_prop(a.arg(0u64), a.arg(1u64))) // LPropCompareProp
+        85u32 => hr_ret(l_prop_compare_prop(a.arg(0u64), a.arg(1u64))) // LPropCompareProp@8
+        86u32 => hr_ret(omi_forward5(mut state, .Some("LaunchWizard"), 0u16, a.arg(0u64), a.u32(1u64).to_u64(), a.arg(2u64), a.u32(3u64).to_u64(), a.arg(4u64))) // LaunchWizard@20
+        87u32 => lp_val_find_prop(a.u32(0u64), a.u32(1u64), a.arg(2u64)) // LpValFindProp
+        88u32 => lp_val_find_prop(a.u32(0u64), a.u32(1u64), a.arg(2u64)) // LpValFindProp@12
+        89u32 => hr_ret(mapi_admin_profiles(a.arg(1u64))) // MAPIAdminProfiles
+        90u32 => hr_ret(mapi_admin_profiles(a.arg(1u64))) // MAPIAdminProfiles@8
+        91u32 => hr_ret(mapi_allocate_buffer(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer
+        92u32 => hr_ret(mapi_allocate_buffer(mut state, a.u32(0u64), a.arg(1u64))) // MAPIAllocateBuffer@8
+        93u32 => hr_ret(mapi_allocate_more(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore
+        94u32 => hr_ret(mapi_allocate_more(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))) // MAPIAllocateMore@12
+        95u32 => mapi_delete_mail(mut state, a.arg(0u64), a.arg(2u64)).to_u64() // MAPIDeleteMail
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+priv fn dispatch_export_chunk2(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let rv: u64 = match id {
+        96u32 => mapi_free_buffer(mut state, a.arg(0u64)).to_u64() // MAPIFreeBuffer
+        97u32 => mapi_free_buffer(mut state, a.arg(0u64)).to_u64() // MAPIFreeBuffer@4
+        98u32 => mapi_get_default_malloc(mut state) // MAPIGetDefaultMalloc
+        99u32 => mapi_get_default_malloc(mut state) // MAPIGetDefaultMalloc@0
+        100u32 => hr_ret(mapi_initialize(mut state, a.arg(0u64))) // MAPIInitialize
+        101u32 => hr_ret(mapi_initialize(mut state, a.arg(0u64))) // MAPIInitialize@4
+        102u32 => mapi_logoff(mut state, a.arg(0u64)).to_u64() // MAPILogoff
+        103u32 => mapi_logon(mut state, a.arg(5u64)).to_u64() // MAPILogon
+        104u32 => hr_ret(mapi_logon_ex(a.arg(4u64))) // MAPILogonEx
+        105u32 => hr_ret(mapi_logon_ex(a.arg(4u64))) // MAPILogonEx@20
+        106u32 => hr_ret(mapi_open_form_mgr(mut state, a.arg(0u64), a.arg(1u64))) // MAPIOpenFormMgr
+        107u32 => hr_ret(mapi_open_form_mgr(mut state, a.arg(0u64), a.arg(1u64))) // MAPIOpenFormMgr@8
+        108u32 => hr_ret(mapi_open_local_form_container(mut state, a.arg(0u64))) // MAPIOpenLocalFormContainer
+        109u32 => hr_ret(mapi_open_local_form_container(mut state, a.arg(0u64))) // MAPIOpenLocalFormContainer@4
+        110u32 => mapi_resolve_name(mut state, a.arg(2u64), a.arg(5u64)).to_u64() // MAPIResolveName
+        111u32 => mapi_uninitialize(mut state) // MAPIUninitialize
+        112u32 => mapi_uninitialize(mut state) // MAPIUninitialize@0
+        113u32 => hr_ret(Mapi32CoreHost.compare_string_w(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64))) // MNLS_CompareStringW
+        114u32 => hr_ret(Mapi32CoreHost.compare_string_w(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64))) // MNLS_CompareStringW@24
+        115u32 => hr_ret(mnls_is_bad_string_ptr_w(a.arg(0u64), a.arg(1u64))) // MNLS_IsBadStringPtrW
+        116u32 => hr_ret(mnls_is_bad_string_ptr_w(a.arg(0u64), a.arg(1u64))) // MNLS_IsBadStringPtrW@8
+        117u32 => hr_ret(Mapi32CoreHost.multi_byte_to_wide_char(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64))) // MNLS_MultiByteToWideChar
+        118u32 => hr_ret(Mapi32CoreHost.multi_byte_to_wide_char(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64))) // MNLS_MultiByteToWideChar@24
+        119u32 => hr_ret(Mapi32CoreHost.wide_char_to_multi_byte(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64), a.arg(6u64), a.arg(7u64))) // MNLS_WideCharToMultiByte
+        120u32 => hr_ret(Mapi32CoreHost.wide_char_to_multi_byte(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64), a.arg(6u64), a.arg(7u64))) // MNLS_WideCharToMultiByte@32
+        121u32 => hr_ret(mnls_lstrcmp_w(a.arg(0u64), a.arg(1u64))) // MNLS_lstrcmpW
+        122u32 => hr_ret(mnls_lstrcmp_w(a.arg(0u64), a.arg(1u64))) // MNLS_lstrcmpW@8
+        123u32 => mnls_lstrcpy_w(a.arg(0u64), a.arg(1u64)).to_u64() // MNLS_lstrcpyW
+        124u32 => mnls_lstrcpy_w(a.arg(0u64), a.arg(1u64)).to_u64() // MNLS_lstrcpyW@8
+        125u32 => mnls_lstrlen_w(a.arg(0u64)).to_u64() // MNLS_lstrlenW
+        126u32 => mnls_lstrlen_w(a.arg(0u64)).to_u64() // MNLS_lstrlenW@4
+        127u32 => hr_ret(open_stream_on_file(mut state, a.u32(2u64), a.arg(3u64), a.arg(5u64))) // OpenStreamOnFile
+        128u32 => hr_ret(open_stream_on_file(mut state, a.u32(2u64), a.arg(3u64), a.arg(5u64))) // OpenStreamOnFile@24
+        129u32 => hr_ret(open_tnef_stream(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64))) // OpenTnefStream
+        130u32 => hr_ret(open_tnef_stream(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64))) // OpenTnefStream@28
+        131u32 => hr_ret(open_tnef_stream_ex(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64))) // OpenTnefStreamEx
+        132u32 => hr_ret(open_tnef_stream_ex(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64))) // OpenTnefStreamEx@32
+        133u32 => hr_ret(pr_provider_init(mut state, a)) // PRProviderInit
+        134u32 => pprop_find_prop(a.arg(0u64), a.u32(1u64), a.u32(2u64)) // PpropFindProp
+        135u32 => pprop_find_prop(a.arg(0u64), a.u32(1u64), a.u32(2u64)) // PpropFindProp@12
+        136u32 => hr_ret(prop_copy_more(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // PropCopyMore
+        137u32 => hr_ret(prop_copy_more(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // PropCopyMore@16
+        138u32 => hr_ret(rtf_sync(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))) // RTFSync
+        139u32 => hr_ret(rtf_sync(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))) // RTFSync@12
+        140u32 => hr_ret(sc_bin_from_hex_bounded(a.arg(0u64), a.arg(1u64), a.u32(2u64))) // ScBinFromHexBounded
+        141u32 => hr_ret(sc_bin_from_hex_bounded(a.arg(0u64), a.arg(1u64), a.u32(2u64))) // ScBinFromHexBounded@12
+        142u32 => hr_ret(sc_copy_props(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // ScCopyProps
+        143u32 => hr_ret(sc_copy_props(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // ScCopyProps@16
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+priv fn dispatch_export_chunk3(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let rv: u64 = match id {
+        144u32 => hr_ret(sc_count_props(a.i32(0u64), a.arg(1u64), a.arg(2u64))) // ScCountProps
+        145u32 => hr_ret(sc_count_props(a.i32(0u64), a.arg(1u64), a.arg(2u64))) // ScCountProps@12
+        146u32 => hr_ret(sc_dup_propset(mut state, a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // ScDupPropset
+        147u32 => hr_ret(sc_dup_propset(mut state, a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))) // ScDupPropset@16
+        148u32 => hr_ret(sc_generate_muid(a.arg(0u64))) // ScGenerateMuid
+        149u32 => hr_ret(sc_generate_muid(a.arg(0u64))) // ScGenerateMuid@4
+        150u32 => hr_ret(sc_init_mapi_util(mut state, a.u32(0u64))) // ScInitMapiUtil
+        151u32 => hr_ret(sc_init_mapi_util(mut state, a.u32(0u64))) // ScInitMapiUtil@4
+        152u32 => hr_ret(sc_convert_unc_path(a.arg(0u64), a.arg(1u64), a.u32(2u64), true)) // ScLocalPathFromUNC@12
+        153u32 => hr_ret(sc_reloc_props(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))) // ScRelocProps
+        154u32 => hr_ret(sc_reloc_props(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))) // ScRelocProps@20
+        155u32 => hr_ret(sc_convert_unc_path(a.arg(0u64), a.arg(1u64), a.u32(2u64), false)) // ScUNCFromLocalPath@12
+        156u32 => swap_plong(a.arg(0u64), a.u32(1u64)) // SwapPlong
+        157u32 => swap_plong(a.arg(0u64), a.u32(1u64)) // SwapPlong@8
+        158u32 => swap_pword(a.arg(0u64), a.u32(1u64)) // SwapPword
+        159u32 => swap_pword(a.arg(0u64), a.u32(1u64)) // SwapPword@8
+        160u32 => sz_find_ch(a.arg(0u64), a.u16(1u64)) // SzFindCh
+        161u32 => sz_find_ch(a.arg(0u64), a.u16(1u64)) // SzFindCh@8
+        162u32 => sz_find_last_ch(a.arg(0u64), a.u16(1u64)) // SzFindLastCh
+        163u32 => sz_find_last_ch(a.arg(0u64), a.u16(1u64)) // SzFindLastCh@8
+        164u32 => sz_find_sz(a.arg(0u64), a.arg(1u64)) // SzFindSz
+        165u32 => sz_find_sz(a.arg(0u64), a.arg(1u64)) // SzFindSz@8
+        166u32 => u_from_sz(a.arg(0u64)).to_u64() // UFromSz
+        167u32 => u_from_sz(a.arg(0u64)).to_u64() // UFromSz@4
+        168u32 => ul_add_ref(mut state, a.arg(0u64)).to_u64() // UlAddRef
+        169u32 => ul_add_ref(mut state, a.arg(0u64)).to_u64() // UlAddRef@4
+        170u32 => ul_from_sz_hex(a.arg(0u64)).to_u64() // UlFromSzHex
+        171u32 => ul_from_sz_hex(a.arg(0u64)).to_u64() // UlFromSzHex@4
+        172u32 => ul_prop_size(a.arg(0u64)).to_u64() // UlPropSize
+        173u32 => ul_prop_size(a.arg(0u64)).to_u64() // UlPropSize@4
+        174u32 => ul_release(mut state, a.arg(0u64)).to_u64() // UlRelease
+        175u32 => ul_release(mut state, a.arg(0u64)).to_u64() // UlRelease@4
+        176u32 => hr_ret(wrap_compressed_rtf_stream(a.arg(2u64))) // WrapCompressedRTFStream
+        177u32 => hr_ret(wrap_compressed_rtf_stream(a.arg(2u64))) // WrapCompressedRTFStream@12
+        178u32 => hr_ret(MAPI_E_NO_SUPPORT) // WrapProgress
+        179u32 => hr_ret(MAPI_E_NO_SUPPORT) // WrapProgress@20
+        180u32 => cmc_act_on(mut state, a.u32(0u64), a.arg(1u64), a.i32(2u64), a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64() // cmc_act_on
+        181u32 => cmc_free(mut state, a.arg(0u64)).to_u64() // cmc_free
+        182u32 => cmc_list(mut state, a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64)).to_u64() // cmc_list
+        183u32 => cmc_logoff(mut state, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64)).to_u64() // cmc_logoff
+        184u32 => cmc_logon(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.u32(4u64), a.u16(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64)).to_u64() // cmc_logon
+        185u32 => cmc_look_up(mut state, a.u32(0u64), a.arg(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64() // cmc_look_up
+        186u32 => cmc_query_configuration(mut state, a.u32(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64)).to_u64() // cmc_query_configuration
+        187u32 => cmc_read(mut state, a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64)).to_u64() // cmc_read
+        188u32 => cmc_send(state, a.u32(0u64), a.arg(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64)).to_u64() // cmc_send
+        189u32 => cmc_send_documents(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64)).to_u64() // cmc_send_documents
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+/// Dispatch primary export slot ID `0..EXPORT_COUNT` with active `Mapi32CoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Mapi32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if state.destroyed { return .None }
+    if id < 48u32 { return dispatch_export_chunk0(mut state, id, a) }
+    if id < 96u32 { return dispatch_export_chunk1(mut state, id, a) }
+    if id < 144u32 { return dispatch_export_chunk2(mut state, id, a) }
+    if id < 190u32 { return dispatch_export_chunk3(mut state, id, a) }
+    if id == ID_ORDINAL_8 {
+        return .Some(hr_ret(omi_forward5(mut state, .None, 8u16, a.arg(0u64), a.arg(1u64), a.u32(2u64).to_u64(), a.arg(3u64), 0u64)))
+    }
+    .None
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: Mapi32CoreState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    let s = slot.to_u64()
+    if s < VT_IPROP_BASE { return .Some(dispatch_malloc_slot(mut state, s - VT_MALLOC_BASE, a.arg(0u64), a.arg(1u64), a.arg(2u64))) }
+    if s < VT_ADVISE_BASE { return .Some(dispatch_iprop_slot(mut state, s - VT_IPROP_BASE, a)) }
+    if s < VT_TNEF_BASE { return .Some(dispatch_advise_slot(mut state, s - VT_ADVISE_BASE, a.arg(0u64), a.arg(1u64), a.arg(2u64))) }
+    if s < VT_FORM_INFO_BASE { return .Some(dispatch_tnef_slot(mut state, s - VT_TNEF_BASE, a)) }
+    if s < VT_FORM_CONT_BASE { return .Some(dispatch_form_info_slot(mut state, s - VT_FORM_INFO_BASE, a)) }
+    if s < VT_FORM_MGR_BASE { return .Some(dispatch_form_cont_slot(mut state, s - VT_FORM_CONT_BASE, a)) }
+    if s < VT_ATT_WIN_BASE { return .Some(dispatch_form_mgr_slot(mut state, s - VT_FORM_MGR_BASE, a)) }
+    if s < VT_ATT_STG_BASE { return .Some(dispatch_att_win_slot(mut state, s - VT_ATT_WIN_BASE, a)) }
+    if s < VT_ATT_STM_BASE { return .Some(dispatch_att_view_slot(mut state, true, s - VT_ATT_STG_BASE, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_att_view_slot(mut state, false, s - VT_ATT_STM_BASE, a)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// VA decoding & registration
+// ---------------------------------------------------------------------------
+
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+pub fn is_vtable_va(va: u64) -> bool {
+    vtable_slot_from_va(va).is_some()
+}
+
+pub fn is_dispatch_va_at(base: u64, stride: u64, va: u64) -> bool {
+    export_id_from_va_at(base, stride, va).is_some() || vtable_slot_from_va_at(base, stride, va).is_some()
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_dispatch_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    let .Ok(res) = (try reg.resolve_detailed(MAPI32_DLL, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) | .DataPtr(_) => true
+        _ => false
+    }
+}
+
+/// Register all `191` `mapi32.dll` exports at `(base, stride)` (`190` `.Name`
+/// + `132` `.Ordinal` = `322` registry keys on a clean registry; ordinal-only
+/// `#8` is bound strictly via `.Ordinal(8u16)`, never `.Name("#8")`).
+/// Preserves existing 0-hop `.FnPtr`/`.DataPtr` entries while upgrading
+/// `.WineStub`/`.Forward`.
+pub fn register_exports_at_with_stats(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let va = base + i * stride
+        if export_name_by_id(id) is .Some(name) {
+            if !has_direct_concrete(reg, .Name(name.clone())) {
+                reg.register_export(MAPI32_DLL, .Name(name), .FnPtr(va))
+                stats.named_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            if !has_direct_concrete(reg, .Ordinal(ord)) {
+                reg.register_export(MAPI32_DLL, .Ordinal(ord), .FnPtr(va))
+                stats.ordinal_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+    }
+    stats
+}
+
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    let st = register_exports_at_with_stats(mut reg, base, stride)?
+    st.named_inserted + st.ordinal_inserted
+}
+
+pub fn register_exports_with_stats(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at_with_stats(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Uniform VA dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut state: Mapi32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot(mut state, vslot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot(mut state, vslot, a)
+        }
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut state: Mapi32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Mapi32CoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut state: Mapi32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut state: Mapi32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Mapi32CoreHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+pub fn dispatch_token(
+    mut state: Mapi32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+pub fn dispatch_token_with_host(
+    mut state: Mapi32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+pub fn dispatch_context(
+    mut state: Mapi32CoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_context_with_host(
+    mut state: Mapi32CoreState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_by_name(
+    mut state: Mapi32CoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    dispatch_va(mut state, va, a)
+}

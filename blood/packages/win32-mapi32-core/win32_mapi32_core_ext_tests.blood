@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Extended unit and integration tests for `win32_mapi32_core` (slot `0x7A`):
+// advise/columns, forms, TNEF/RTFSync, subtree/utility, FixMAPI/omi196,
+// BMAPIDetails, and HrIStorageFromStream@16.
+// Copyright 1998 Justin Bradford, 2001, 2009 CodeWeavers Inc.,
+// 2004 Jon Griffiths, 2005 Hans Leidekker, 2009 Owen Rudge for CodeWeavers.
+namespace win32_mapi32_core
+
+priv fn t_set_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn t_set_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn t_set_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    t_set_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    t_set_u32(mut b, off + 4u64, (v >> 32u64).to_u32())
+}
+
+/// Build a minimal valid PE32+ DLL (`.text` RVA 0x1000, `.rdata` RVA 0x2000)
+/// with the given sorted export names (or ordinal-only if `names` is empty).
+priv fn t_build_pe32_plus(names: [str], num_funcs: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0u64..0x600u64 { b.push(0u8) }
+    // DOS header
+    b[0u64] = 77u8
+    b[1u64] = 90u8
+    t_set_u32(mut b, 0x3Cu64, 0x80u32)
+    // PE signature + COFF header (at 0x80)
+    b[0x80u64] = 80u8
+    b[0x81u64] = 69u8
+    t_set_u16(mut b, 0x84u64, IMAGE_FILE_MACHINE_AMD64)
+    t_set_u16(mut b, 0x86u64, 2u16) // NumberOfSections
+    t_set_u16(mut b, 0x94u64, 0xF0u16) // SizeOfOptionalHeader
+    t_set_u16(mut b, 0x96u64, 0x2022u16) // DLL | EXECUTABLE | LARGE_ADDRESS_AWARE
+    // Optional header PE32+ (at 0x98)
+    t_set_u16(mut b, 0x98u64, 0x020Bu16)
+    t_set_u32(mut b, 0xA8u64, 0x1000u32) // AddressOfEntryPoint
+    t_set_u64(mut b, 0xB0u64, 0x0000_0001_8000_0000u64) // ImageBase
+    t_set_u32(mut b, 0xB8u64, 0x1000u32) // SectionAlignment
+    t_set_u32(mut b, 0xBCu64, 0x200u32) // FileAlignment
+    t_set_u16(mut b, 0xC0u64, 6u16) // MajorOSVersion
+    t_set_u16(mut b, 0xC8u64, 6u16) // MajorSubsystemVersion
+    t_set_u32(mut b, 0xD0u64, 0x3000u32) // SizeOfImage
+    t_set_u32(mut b, 0xD4u64, 0x200u32) // SizeOfHeaders
+    t_set_u16(mut b, 0xDCu64, 3u16) // Subsystem CUI
+    t_set_u32(mut b, 0x104u64, 16u32) // NumberOfRvaAndSizes
+    // Export directory entry (index 0 at 0x108)
+    t_set_u32(mut b, 0x108u64, 0x2000u32)
+    t_set_u32(mut b, 0x10Cu64, 0x180u32)
+    // Section 0: .text (at 0x188)
+    let tn = ".text"
+    for i in 0u64..tn.len() { b[0x188u64 + i] = tn.byte(i) }
+    t_set_u32(mut b, 0x190u64, 0x200u32) // VirtualSize
+    t_set_u32(mut b, 0x194u64, 0x1000u32) // VirtualAddress
+    t_set_u32(mut b, 0x198u64, 0x200u32) // SizeOfRawData
+    t_set_u32(mut b, 0x19Cu64, 0x200u32) // PointerToRawData
+    t_set_u32(mut b, 0x1ACu64, 0x6000_0020u32) // CODE | EXEC | READ
+    // Section 1: .rdata (at 0x1B0)
+    let rn = ".rdata"
+    for i in 0u64..rn.len() { b[0x1B0u64 + i] = rn.byte(i) }
+    t_set_u32(mut b, 0x1B8u64, 0x200u32)
+    t_set_u32(mut b, 0x1BCu64, 0x2000u32)
+    t_set_u32(mut b, 0x1C0u64, 0x200u32)
+    t_set_u32(mut b, 0x1C4u64, 0x400u32)
+    t_set_u32(mut b, 0x1D4u64, 0x4000_0040u32) // INITIALIZED | READ
+    // Export directory at raw 0x400 (RVA 0x2000)
+    let nf = if num_funcs < names.len().to_u32() { names.len().to_u32() } else { num_funcs }
+    t_set_u32(mut b, 0x410u64, 1u32) // Base
+    t_set_u32(mut b, 0x414u64, nf)
+    t_set_u32(mut b, 0x418u64, names.len().to_u32())
+    t_set_u32(mut b, 0x41Cu64, 0x2040u32) // AddressOfFunctions
+    t_set_u32(mut b, 0x420u64, 0x2080u32) // AddressOfNames
+    t_set_u32(mut b, 0x424u64, 0x20C0u32) // AddressOfNameOrdinals
+    for i in 0u32..nf {
+        t_set_u32(mut b, 0x440u64 + i.to_u64() * 4u64, 0x1000u32 + i * 4u32)
+    }
+    let str_cur: u64 = 0xE0u64
+    for i in 0u64..names.len() {
+        t_set_u32(mut b, 0x480u64 + i * 4u64, 0x2000u32 + str_cur.to_u32())
+        t_set_u16(mut b, 0x4C0u64 + i * 2u64, i.to_u16())
+        let nm = names[i].clone()
+        for k in 0u64..nm.len() { b[0x400u64 + str_cur + k] = nm.byte(k) }
+        str_cur += nm.len() + 1u64
+    }
+    b
+}
+
+/// Build a minimal valid 3-sector (1536-byte) MS-CFB v3 compound file.
+priv fn t_build_min_cfb_v3() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0u64..1536u64 { b.push(0u8) }
+    let magic: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0u64..8u64 { b[i] = magic[i] }
+    t_set_u16(mut b, 0x18u64, 0x003Eu16)
+    t_set_u16(mut b, 0x1Au64, 3u16)
+    t_set_u16(mut b, 0x1Cu64, 0xFFFEu16)
+    t_set_u16(mut b, 0x1Eu64, 9u16)
+    t_set_u16(mut b, 0x20u64, 6u16)
+    t_set_u32(mut b, 0x2Cu64, 1u32) // fat_cnt
+    t_set_u32(mut b, 0x30u64, 1u32) // dir_start
+    t_set_u32(mut b, 0x38u64, 4096u32)
+    t_set_u32(mut b, 0x3Cu64, CFB_END)
+    t_set_u32(mut b, 0x44u64, CFB_END)
+    t_set_u32(mut b, 0x4Cu64, 0u32)
+    for i in 1u64..109u64 { t_set_u32(mut b, 0x4Cu64 + i * 4u64, CFB_FREE) }
+    // FAT sector 0 (offset 512)
+    t_set_u32(mut b, 512u64, CFB_FAT_SECT)
+    t_set_u32(mut b, 516u64, CFB_END)
+    for i in 2u64..128u64 { t_set_u32(mut b, 512u64 + i * 4u64, CFB_FREE) }
+    // Dir sector 1 (offset 1024): "Root Entry"
+    let rn = "Root Entry"
+    for i in 0u64..rn.len() { t_set_u16(mut b, 1024u64 + i * 2u64, rn.byte(i).to_u16()) }
+    t_set_u16(mut b, 1024u64 + 0x40u64, 22u16)
+    b[1024u64 + 0x42u64] = 5u8
+    b[1024u64 + 0x43u64] = 1u8
+    t_set_u32(mut b, 1024u64 + 0x44u64, CFB_FREE)
+    t_set_u32(mut b, 1024u64 + 0x48u64, CFB_FREE)
+    t_set_u32(mut b, 1024u64 + 0x4Cu64, CFB_FREE)
+    t_set_u32(mut b, 1024u64 + 0x74u64, CFB_END)
+    b
+}
+
+// ---------------------------------------------------------------------------
+// 7. HrAllocAdviseSink and HrAddColumnsEx
+// ---------------------------------------------------------------------------
+
+test "mapi32_core HrAllocAdviseSink and HrAddColumnsEx" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let out_va = test_heap_alloc(mut st, 16u64) + 1u64
+            assert t_hr(t_call(mut st, "HrAllocAdviseSink@12", Win64Args { rcx: MFN_ADVISE, rdx: 0x1234u64, r8: out_va })) == S_OK
+            let sink = guest_rd_u64(out_va) ?? 0u64
+            let iid_va = test_heap_alloc(mut st, 16u64)
+            guest_write_guid(iid_va, IID_IMAPIADVISESINK)
+            assert t_hr(t_com(mut st, sink, 0u64, iid_va, out_va + 8u64, 0u64, [])) == S_OK
+            assert (guest_rd_u64(out_va + 8u64) ?? 0u64) == sink
+            let notif = test_heap_alloc(mut st, NOTIFICATION_RECORD_SIZE)
+            let _ = t_com(mut st, sink, 3u64, 1u64, notif, 0u64, [])
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.advise_calls == 1u64 && m.advise_ctx == 0x1234u64 && m.advise_cnt == 1u64 }
+            assert t_com(mut st, sink, 2u64, 0u64, 0u64, 0u64, []) == 1u64
+            assert t_com(mut st, sink, 2u64, 0u64, 0u64, 0u64, []) == 0u64
+
+            // HrAddColumnsEx with mock IMAPITable and filter callback.
+            let prev_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_call(mut st, "MAPIAllocateBuffer", Win64Args { rcx: 16u64, rdx: prev_out })) == S_OK
+            let prev = guest_rd_u64(prev_out) ?? 0u64
+            guest_wr_u32(prev, 3u32)
+            guest_wr_u32(prev + 4u64, 0x0001_0003u32)
+            guest_wr_u32(prev + 8u64, 0xDEAD_0003u32)
+            guest_wr_u32(prev + 12u64, 0x0002_0003u32)
+            std.sync.Shared.with_mutex(sh) { mut m => { m.tbl_prev_va = prev } }
+            let tbl = t_make_vtable_obj(mut st, [
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_TBL_REL, MFN_NOOP_OK, MFN_NOOP_OK,
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_TBL_SCOLS, MFN_TBL_QCOLS,
+            ])
+            let req = test_heap_alloc(mut st, 12u64)
+            guest_wr_u32(req, 1u32)
+            guest_wr_u32(req + 4u64, 0x0002_0003u32)
+            let cs = t_stack(mut st, [MFN_FILTER])
+            assert t_hr(t_call(mut st, "HrAddColumnsEx@20", Win64Args {
+                rcx: tbl, rdx: req, r8: t_va("MAPIAllocateBuffer"), r9: t_va("MAPIFreeBuffer"), stack_args_va: cs,
+            })) == S_OK
+            let got = std.sync.Shared.with_mutex(sh) { mut m => m.tbl_set_tags.clone() }
+            assert got.len() == 2u64 && got[0u64] == 0x0002_0003u32 && got[1u64] == 0x0001_0003u32
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Forms .cfg parser, container, and Form Manager
+// ---------------------------------------------------------------------------
+
+test "mapi32_core forms cfg, container, and form manager" {
+    let cfg = "[Description]\r\nMessageClass=IPM.Note.Custom\r\nDisplayName=Custom Note\r\nVersion=1.0\r\nResolveConflict=1\r\n[Verbs]\r\nVerb0=Open\r\n[Verb.Open]\r\nDisplayName=Open\r\nCode=0\r\n[Properties]\r\nProp0=P1\r\n[Property.P1]\r\nType=30\r\nNmidInteger=100\r\nDisplayName=Tag1\r\n"
+    let .Ok(rec) = parse_cfg(cfg) else { assert false; return }
+    assert rec.message_class == "IPM.Note.Custom"
+    assert rec.handles_conflict
+    assert rec.verbs.len() == 1u64 && rec.props.len() == 1u64
+    let ser = serialize_cfg(rec)
+    let .Ok(rec2) = parse_cfg(ser) else { assert false; return }
+    assert rec2.message_class == "IPM.Note.Custom" && rec2.props.len() == 1u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.files.insert("c:\\forms\\custom.cfg", str_to_bytes(cfg))
+            let base_cfg = "[Description]\r\nMessageClass=IPM.Note\r\nDisplayName=Note\r\n[Properties]\r\nProp0=P1\r\nProp1=P2\r\n[Property.P1]\r\nType=30\r\nNmidInteger=100\r\n[Property.P2]\r\nType=3\r\nNmidInteger=200\r\n"
+            m.files.insert("c:\\forms\\base.cfg", str_to_bytes(base_cfg))
+        } }
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let out = test_heap_alloc(mut st, 32u64) + 1u64
+            assert t_hr(t_call(mut st, "MAPIOpenFormMgr", Win64Args { rdx: out })) == S_OK
+            let mgr = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call(mut st, "MAPIOpenLocalFormContainer", Win64Args { rcx: out + 8u64 })) == S_OK
+            let cont = guest_rd_u64(out + 8u64) ?? 0u64
+
+            let p1 = t_cstr(mut st, "C:\\forms\\base.cfg")
+            let p2 = t_cstr(mut st, "C:\\forms\\custom.cfg")
+            assert t_hr(t_com(mut st, cont, 4u64, 0u64, 0u64, p1, [])) == S_OK
+            assert t_hr(t_com(mut st, cont, 4u64, 0u64, 0u64, p1, [])) == MAPI_E_COLLISION
+            assert t_hr(t_com(mut st, cont, 4u64, 0u64, MAPIFORM_INSTALL_OVERWRITEONCONFLICT.to_u64(), p1, [])) == S_OK
+            assert t_hr(t_com(mut st, cont, 4u64, 0u64, 0u64, p2, [])) == S_OK
+
+            // Exact & prefix fallback resolution via FormMgr.
+            let c_sub = t_cstr(mut st, "IPM.Note.Custom.Child")
+            assert t_hr(t_com(mut st, mgr, 5u64, c_sub, MAPIFORM_EXACTMATCH.to_u64(), 0u64, [out + 16u64])) == MAPI_E_NOT_FOUND
+            assert t_hr(t_com(mut st, mgr, 5u64, c_sub, 0u64, 0u64, [out + 16u64])) == S_OK
+            let fi = guest_rd_u64(out + 16u64) ?? 0u64
+            assert fi != 0u64
+            assert t_hr(t_com(mut st, mgr, 14u64, 0u64, MSGSTATUS_IN_CONFLICT.to_u64(), c_sub, [])) == S_FALSE
+
+            // ResolveMultipleMessageClasses + CalcFormPropSet (union vs intersection).
+            let mca = test_heap_alloc(mut st, 24u64)
+            guest_wr_u32(mca, 2u32)
+            guest_wr_u64(mca + 8u64, t_cstr(mut st, "IPM.Note"))
+            guest_wr_u64(mca + 16u64, t_cstr(mut st, "IPM.Note.Custom"))
+            let fia_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_com(mut st, mgr, 6u64, mca, 0u64, 0u64, [fia_out])) == S_OK
+            let fia = guest_rd_u64(fia_out) ?? 0u64
+            assert guest_rd_u32(fia) == 2u32
+            let pa_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_com(mut st, mgr, 7u64, fia, FORMPROPSET_UNION.to_u64(), pa_out, [])) == S_OK
+            let pa_u = guest_rd_u64(pa_out) ?? 0u64
+            assert guest_rd_u32(pa_u) == 2u32
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: pa_u })
+            assert t_hr(t_com(mut st, mgr, 7u64, fia, FORMPROPSET_INTERSECTION.to_u64(), pa_out, [])) == S_OK
+            let pa_i = guest_rd_u64(pa_out) ?? 0u64
+            assert guest_rd_u32(pa_i) == 1u32
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: pa_i })
+
+            // RemoveForm
+            assert t_hr(t_com(mut st, cont, 5u64, t_cstr(mut st, "IPM.Note.Custom"), 0u64, 0u64, [])) == S_OK
+            assert t_hr(t_com(mut st, cont, 5u64, t_cstr(mut st, "IPM.Note.Custom"), 0u64, 0u64, [])) == MAPI_E_NOT_FOUND
+            let _ = t_com(mut st, fi, 2u64, 0u64, 0u64, 0u64, [])
+            let _ = t_com(mut st, cont, 2u64, 0u64, 0u64, 0u64, [])
+            let _ = t_com(mut st, mgr, 2u64, 0u64, 0u64, 0u64, [])
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. TNEF and RTFSync roundtrips
+// ---------------------------------------------------------------------------
+
+test "mapi32_core tnef and rtf sync roundtrips" {
+    let sb = str_to_bytes("TnefSubj")
+    sb.push(0u8)
+    let bb = str_to_bytes("TnefBody")
+    bb.push(0u8)
+    let .Ok(p_subj) = val_prop_new(PR_SUBJECT_A, move sb) else { assert false; return }
+    let .Ok(p_body) = val_prop_new(PR_BODY_A, move bb) else { assert false; return }
+    let .Ok(enc) = tnef_encode([p_subj, p_body], 0x42u16, true) else { assert false; return }
+    let .Ok(cp) = tnef_codepage(enc) else { assert false; return }
+    assert cp.0 == 1252u32
+    let .Ok(dec) = tnef_decode(enc, true) else { assert false; return }
+    assert dec.1 == 0x42u16 && dec.0.len() == 2u64
+    let bad = bytes_slice(enc, 0u64, enc.len())
+    bad[enc.len() - 1u64] = bad[enc.len() - 1u64] ^ 0xFFu8
+    assert tnef_decode(bad, true).is_err()
+
+    // RTFSync MELA encode + decompress + plain parse + live IPropData sync.
+    let units = str_to_utf16_le_z("Hello\r\nWorld")
+    let trimmed: Vec<u16> = []
+    for i in 0u64..(units.len() - 1u64) { trimmed.push(units[i]) }
+    let .Ok(packed) = rtf_encode_mela(trimmed) else { assert false; return }
+    let .Ok(raw_rtf) = rtf_decompress(packed) else { assert false; return }
+    let .Ok(parsed) = rtf_plain(raw_rtf) else { assert false; return }
+    assert !parsed.1 && units_eq(parsed.0, trimmed)
+
+    // Minimal LZFu block: CRC mismatch must fail with MAPI_E_CORRUPT_DATA.
+    let lz: Vec<u8> = []
+    push_u32_le(mut lz, 12u32)
+    push_u32_le(mut lz, 0u32)
+    push_u32_le(mut lz, 0x7546_5A4Cu32)
+    push_u32_le(mut lz, 0x1234_5678u32)
+    assert rtf_decompress(lz) == .Err(MAPI_E_CORRUPT_DATA)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let stm = t_make_vtable_obj(mut st, [
+                MFN_STM_QI, MFN_STM_AR, MFN_STM_REL, MFN_STM_RD, MFN_STM_WR, MFN_STM_SEEK,
+                MFN_STM_SETSZ, MFN_NOOP_OK, MFN_STM_COMMIT, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_STM_STAT,
+            ])
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.stm_obj_va = stm
+                m.stm_buf = bytes_slice(enc, 0u64, enc.len())
+                m.stm_pos = 0u64
+            } }
+            let cp_out = test_heap_alloc(mut st, 8u64) + 1u64
+            assert t_hr(t_call(mut st, "GetTnefStreamCodepage", Win64Args { rcx: stm, rdx: cp_out, r8: cp_out + 4u64 })) == S_OK
+            assert guest_rd_u32(cp_out) == 1252u32
+
+            let ip_out = test_heap_alloc(mut st, 8u64)
+            let cs = t_stack(mut st, [0u64, ip_out])
+            assert t_hr(t_call(mut st, "CreateIProp", Win64Args {
+                rdx: t_va("MAPIAllocateBuffer"), r8: t_va("MAPIAllocateMore"), r9: t_va("MAPIFreeBuffer"), stack_args_va: cs,
+            })) == S_OK
+            let ip = guest_rd_u64(ip_out) ?? 0u64
+            let bprop = test_heap_alloc(mut st, 24u64)
+            wr_raw_prop(bprop, RawProp { tag: PR_BODY_A, pad: 0u32, val_lo: t_cstr(mut st, "SyncMe"), val_hi: 0u64 })
+            assert t_hr(t_call(mut st, "HrSetOneProp", Win64Args { rcx: ip, rdx: bprop })) == S_OK
+            let upd = test_heap_alloc(mut st, 4u64) + 1u64
+            assert t_hr(t_call(mut st, "RTFSync", Win64Args { rcx: ip, rdx: RTF_SYNC_BODY_CHANGED.to_u64(), r8: upd })) == S_OK
+            assert guest_rd_u32(upd) == 1u32
+            assert t_hr(t_call(mut st, "FPropExists", Win64Args { rcx: ip, rdx: PR_RTF_COMPRESSED.to_u64() })) == TRUE
+            let _ = t_com(mut st, ip, 2u64, 0u64, 0u64, 0u64, [])
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Subtree validation, UNC paths, and Entry IDs
+// ---------------------------------------------------------------------------
+
+test "mapi32_core subtree validation, unc paths, and entry ids" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.drives.insert(90u8, str_to_bytes("\\\\srv\\share"))
+        } }
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let out = test_heap_alloc(mut st, 128u64) + 1u64
+            assert t_hr(t_call(mut st, "ScUNCFromLocalPath@12", Win64Args {
+                rcx: t_cstr(mut st, "z:\\dir\\file.txt"), rdx: out, r8: 128u64,
+            })) == S_OK
+            assert bytes_to_str_lossy(read_ansi_raw(out)) == "\\\\srv\\share\\dir\\file.txt"
+            let loc = test_heap_alloc(mut st, 128u64) + 1u64
+            assert t_hr(t_call(mut st, "ScLocalPathFromUNC@12", Win64Args {
+                rcx: t_cstr(mut st, "\\\\SRV\\SHARE\\dir\\file.txt"), rdx: loc, r8: 128u64,
+            })) == S_OK
+            assert bytes_to_str_lossy(read_ansi_raw(loc)) == "Z:\\dir\\file.txt"
+            // Partial share-name prefix must NOT match (MAPI_E_NOT_FOUND); local input -> S_FALSE.
+            assert t_hr(t_call(mut st, "ScLocalPathFromUNC@12", Win64Args {
+                rcx: t_cstr(mut st, "\\\\srv\\share2\\x"), rdx: loc, r8: 128u64,
+            })) == MAPI_E_NOT_FOUND
+            assert t_hr(t_call(mut st, "ScLocalPathFromUNC@12", Win64Args {
+                rcx: t_cstr(mut st, "C:\\local\\x"), rdx: loc, r8: 128u64,
+            })) == S_FALSE
+
+            // HrComposeEID / HrSzFromEntryID / HrEntryIDFromSz / HrDecomposeEID / MsgID
+            let srec = test_heap_alloc(mut st, 8u64)
+            let mrec = test_heap_alloc(mut st, 8u64)
+            guest_wr_u32(srec, 0x1122_3344u32)
+            guest_wr_u32(mrec, 0xAABB_CCDDu32)
+            let cb_va = test_heap_alloc(mut st, 4u64) + 1u64
+            let ptr_va = test_heap_alloc(mut st, 8u64) + 3u64
+            let cs = t_stack(mut st, [mrec, cb_va, ptr_va])
+            assert t_hr(t_call(mut st, "HrComposeEID@28", Win64Args { rdx: 4u64, r8: srec, r9: 4u64, stack_args_va: cs })) == MAPI_E_NO_SUPPORT
+            assert t_hr(t_call(mut st, "HrComposeEID@28", Win64Args { rdx: 0u64, r8: 0u64, r9: 4u64, stack_args_va: cs })) == S_OK
+            let cbe = guest_rd_u32(cb_va)
+            let peid = guest_rd_u64(ptr_va) ?? 0u64
+            let sz_va = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_call(mut st, "HrSzFromEntryID@12", Win64Args { rcx: cbe.to_u64(), rdx: peid, r8: sz_va })) == S_OK
+            let sz = guest_rd_u64(sz_va) ?? 0u64
+            let cb2 = test_heap_alloc(mut st, 4u64)
+            let peid2_out = test_heap_alloc(mut st, 8u64)
+            assert t_hr(t_call(mut st, "HrEntryIDFromSz@12", Win64Args { rcx: sz, rdx: cb2, r8: peid2_out })) == S_OK
+            let peid2 = guest_rd_u64(peid2_out) ?? 0u64
+            assert guest_rd_u32(cb2) == cbe
+            let dcb1 = test_heap_alloc(mut st, 4u64)
+            let dp1 = test_heap_alloc(mut st, 8u64)
+            let dcb2 = test_heap_alloc(mut st, 4u64)
+            let dp2 = test_heap_alloc(mut st, 8u64)
+            let ds = t_stack(mut st, [dp1, dcb2, dp2])
+            assert t_hr(t_call(mut st, "HrDecomposeEID@28", Win64Args { rdx: cbe.to_u64(), r8: peid2, r9: dcb1, stack_args_va: ds })) == S_OK
+            assert guest_rd_u32(dcb1) == 0u32 && (guest_rd_u64(dp1) ?? 1u64) == 0u64
+            assert guest_rd_u32(dcb2) == 4u32 && guest_rd_u32(guest_rd_u64(dp2) ?? 0u64) == 0xAABB_CCDDu32
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: peid })
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: sz })
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: peid2 })
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: guest_rd_u64(dp2) ?? 0u64 })
+
+            let ms_out = test_heap_alloc(mut st, 8u64)
+            let cms = t_stack(mut st, [mrec, ms_out])
+            assert t_hr(t_call(mut st, "HrComposeMsgID@24", Win64Args { rdx: 0u64, r8: 0u64, r9: 4u64, stack_args_va: cms })) == S_OK
+            let mid_sz = guest_rd_u64(ms_out) ?? 0u64
+            let dms = t_stack(mut st, [dcb2, dp2])
+            assert t_hr(t_call(mut st, "HrDecomposeMsgID@24", Win64Args { rdx: mid_sz, r8: dcb1, r9: dp1, stack_args_va: dms })) == S_OK
+            assert guest_rd_u32(dcb1) == 0u32 && guest_rd_u32(dcb2) == 4u32
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: mid_sz })
+            let _ = t_call(mut st, "MAPIFreeBuffer", Win64Args { rcx: guest_rd_u64(dp2) ?? 0u64 })
+
+            // HrValidateIPMSubtree rejects null store and invalid flags.
+            let ss = t_stack(mut st, [0u64])
+            assert t_hr(t_call(mut st, "HrValidateIPMSubtree@20", Win64Args { stack_args_va: ss })) == MAPI_E_INVALID_PARAMETER
+            assert t_hr(t_call(mut st, "HrValidateIPMSubtree@20", Win64Args { rcx: out, rdx: 0x100u64, stack_args_va: ss })) == E_INVALIDARG
+            st.destroy_with_host()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. FixMAPI PE classification and omi196 dispatch
+// ---------------------------------------------------------------------------
+
+test "mapi32_core FixMAPI PE classification and omi196 dispatch" {
+    let stub_pe = t_build_pe32_plus(["FixMAPI", "GetOutlookVersion"], 2u32)
+    let client_pe = t_build_pe32_plus(["MAPILogon"], 1u32)
+    let ord_pe = t_build_pe32_plus([], 1u32)
+    let bad_pe = [0x4Du8, 0x5Au8, 0u8]
+    assert classify_mapi_dll(stub_pe) == .Some(.Stub)
+    assert classify_mapi_dll(client_pe) == .Some(.Client)
+    assert classify_mapi_dll(bad_pe).is_none()
+    assert verify_provider_pe_bytes(client_pe)
+    assert verify_provider_pe_bytes(ord_pe)
+    assert !verify_provider_pe_bytes(stub_pe)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.files.insert("c:\\windows\\system32\\mapistub.dll", bytes_slice(stub_pe, 0u64, stub_pe.len()))
+            m.files.insert("c:\\windows\\system32\\mapi32.dll", bytes_slice(client_pe, 0u64, client_pe.len()))
+            m.files.insert("c:\\mail\\provider.dll", bytes_slice(client_pe, 0u64, client_pe.len()))
+            m.reg_vals.insert(t_reg_key(HKEY_CURRENT_USER, KEY_CLIENTS_MAIL, .None), RegStringValue { reg_type: REG_SZ, text: "TestClient" })
+            m.reg_vals.insert(t_reg_key(HKEY_CURRENT_USER, "${KEY_CLIENTS_MAIL}\\TestClient", .Some("DLLPathEx")), RegStringValue { reg_type: REG_SZ, text: "C:\\mail\\provider.dll" })
+        } }
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            assert t_call(mut st, "FixMAPI", Win64Args {}) == ERROR_SUCCESS.to_u64()
+            let backed_up = std.sync.Shared.with_mutex(sh) { mut m => m.files.contains("c:\\windows\\system32\\mapi32x.dll") }
+            assert backed_up
+            // Second FixMAPI sees identical bytes and succeeds idempotently.
+            assert t_call(mut st, "FixMAPI@0", Win64Args {}) == ERROR_SUCCESS.to_u64()
+
+            let f_out = test_heap_alloc(mut st, 4u64) + 1u64
+            assert t_hr(t_call(mut st, "HrGetOmiProvidersFlags", Win64Args { rdx: f_out })) == S_OK
+            assert guest_rd_u32(f_out) == 0x1357_2468u32
+            assert t_hr(t_call(mut st, "HrSetOmiProvidersFlagsInvalid", Win64Args {})) == S_OK
+            let is = t_stack(mut st, [1u64, 2u64, 3u64, 4u64, 0xCAFEu64])
+            assert t_hr(t_call(mut st, "PRProviderInit", Win64Args { stack_args_va: is })) == S_OK
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_init_a8 } == 0xCAFEu64
+            assert t_hr(dispatch_va_with_host(mut st, DISPATCH_BASE + 190u64 * 16u64, Win64Args {}) ?? 1u64) == S_OK
+            let ws = t_stack(mut st, [0u64])
+            assert t_hr(t_call(mut st, "LaunchWizard@20", Win64Args { stack_args_va: ws })) == S_OK
+            assert t_call(mut st, "InstallFilterHook@4", Win64Args { rcx: 1u64 }) == 0u64
+            let calls = std.sync.Shared.with_mutex(sh) { mut m => m.provider_calls.len() }
+            assert calls == 6u64
+            let pins = std.sync.Shared.with_mutex(sh) { mut m => m.pins_active.len() }
+            assert pins == 0u64
+            st.destroy_with_host()
+            let live = std.sync.Shared.with_mutex(sh) { mut m => m.live_hmods.len() }
+            assert live == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. BMAPIDetails and HrIStorageFromStream@16
+// ---------------------------------------------------------------------------
+
+test "mapi32_core BMAPIDetails and HrIStorageFromStream" {
+    let cfb = t_build_min_cfb_v3()
+    assert validate_compound_cfb(cfb)
+    assert !validate_compound_cfb([0xD0u8, 0xCFu8])
+    let bad_cfb = bytes_slice(cfb, 0u64, cfb.len())
+    bad_cfb[0x1Cu64] = 0u8
+    assert !validate_compound_cfb(bad_cfb)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let st = Mapi32CoreState.new()?
+        provide { MockMapiHost(sh.share()) } {
+            let ls_out = test_heap_alloc(mut st, 8u64)
+            let ls = t_stack(mut st, [0u64, ls_out])
+            assert t_call(mut st, "MAPILogon", Win64Args { stack_args_va: ls }) == 0u64
+            let sess = guest_rd_u64(ls_out) ?? 0u64
+            assert st.session_messages_set(sess, [StoredSimpleMail {
+                id: str_to_bytes("M1"), subject: [], note_text: [], msg_type: str_to_bytes("IPM.Note"),
+                date_received: [], conversation_id: [], flags: 0u32,
+                originator: .Some(MailRecipient { class: 0u32, name: str_to_bytes("Dana"), address: str_to_bytes("SMTP:dana@example.com"), entry_id: [0xAAu8, 0xBBu8] }),
+                recipients: [],
+            }])
+            let vbr = test_heap_alloc(mut st, VB_RECIP_SIZE) + 1u64
+            guest_zero(vbr, VB_RECIP_SIZE)
+            guest_wr_u32(vbr + 4u64, 1u32)
+            guest_wr_u32(vbr + 24u64, 2u32)
+            guest_wr_u64(vbr + 32u64, t_bstr_ansi(mut st, "ENC123"))
+            let bs = t_stack(mut st, [0u64])
+            // Entry ID without session -> MAPI_E_UNKNOWN_RECIPIENT; with session -> resolves via fdecode_id.
+            assert t_call(mut st, "BMAPIDetails", Win64Args { rdx: 0x1001u64, r8: vbr, stack_args_va: bs }) == MAPI_E_UNKNOWN_RECIPIENT.to_u64()
+            assert t_call(mut st, "BMAPIDetails", Win64Args { rcx: sess, rdx: 0x1001u64, r8: vbr, r9: DET_MAPI_AB_NOMODIFY.to_u64(), stack_args_va: bs }) == SUCCESS_SUCCESS.to_u64()
+            let cap = std.sync.Shared.with_mutex(sh) { mut m => m.dialog_caption.clone() }
+            assert cap == "Recipient Details (Read-Only)"
+            std.sync.Shared.with_mutex(sh) { mut m => { m.dialog_ret = 2i32 } }
+            assert t_call(mut st, "BMAPIDetails", Win64Args { rcx: sess, rdx: 0x1001u64, r8: vbr, stack_args_va: bs }) == MAPI_USER_ABORT.to_u64()
+            // Re-entrancy guard & invalid reserved/owner
+            assert t_call(mut st, "BMAPIDetails", Win64Args { rdx: 0x9999u64, r8: vbr, stack_args_va: bs }) == MAPI_E_FAILURE.to_u64()
+            let bad_res = t_stack(mut st, [1u64])
+            assert t_call(mut st, "BMAPIDetails", Win64Args { r8: vbr, stack_args_va: bad_res }) == MAPI_E_FAILURE.to_u64()
+            let _ = st.in_details_tids.insert(42u32)
+            assert t_call(mut st, "BMAPIDetails", Win64Args { r8: vbr, stack_args_va: bs }) == MAPI_E_FAILURE.to_u64()
+            let _ = st.in_details_tids.remove(42u32)
+
+            // HrIStorageFromStream@16: read-only attachment view + validation.
+            let stm = t_make_vtable_obj(mut st, [
+                MFN_STM_QI, MFN_STM_AR, MFN_STM_REL, MFN_STM_RD, MFN_STM_WR, MFN_STM_SEEK,
+                MFN_STM_SETSZ, MFN_NOOP_OK, MFN_STM_COMMIT, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_STM_STAT,
+            ])
+            let del_stm = t_make_vtable_obj(mut st, [
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_DEL_REL, MFN_DEL_STM_RD, MFN_NOOP_OK, MFN_NOOP_OK,
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_DEL_STAT,
+            ])
+            let del_stg = t_make_vtable_obj(mut st, [
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_DEL_REL, MFN_NOOP_OK, MFN_DEL_OPEN_STM, MFN_NOOP_OK,
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK,
+                MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_NOOP_OK, MFN_DEL_STAT,
+            ])
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.stm_obj_va = stm
+                m.stm_buf = bytes_slice(cfb, 0u64, cfb.len())
+                m.stm_pos = 0u64
+                m.del_stg_va = del_stg
+                m.del_stm_va = del_stm
+            } }
+            let out_va = test_heap_alloc(mut st, 16u64) + 3u64
+            let iid_va = test_heap_alloc(mut st, 16u64)
+            guest_write_guid(iid_va, IID_ILOCKBYTES)
+            assert t_hr(t_call(mut st, "HrIStorageFromStream@16", Win64Args {
+                rcx: stm, rdx: iid_va, r8: STGSTRM_CURRENT.to_u64(), r9: out_va,
+            })) == MAPI_E_NO_SUPPORT
+            assert t_hr(t_call(mut st, "HrIStorageFromStream@16", Win64Args {
+                rcx: stm, rdx: 0u64, r8: 0xDEADu64, r9: out_va,
+            })) == E_INVALIDARG
+            assert t_hr(t_call(mut st, "HrIStorageFromStream@16", Win64Args {
+                rcx: stm, rdx: 0u64, r8: 0u64, r9: out_va,
+            })) == S_OK
+            let stg = guest_rd_u64(out_va) ?? 0u64
+            assert stg != 0u64
+            // CreateStream (slot 3) must fail with STG_E_ACCESSDENIED.
+            assert t_hr(t_com(mut st, stg, 3u64, 0u64, 0u64, 0u64, [0u64, out_va + 8u64])) == STG_E_ACCESSDENIED
+            // Stat (slot 17) masks grfMode to view mode (0x10).
+            let stat_va = test_heap_alloc(mut st, STATSTG_SIZE) + 1u64
+            assert t_hr(t_com(mut st, stg, 17u64, stat_va, STATFLAG_NONAME.to_u64(), 0u64, [])) == S_OK
+            assert guest_rd_u32(stat_va + 48u64) == 0x10u32
+            // QI for unknown IID returns E_NOINTERFACE.
+            guest_write_guid(iid_va, IID_ITNEF)
+            assert t_hr(t_com(mut st, stg, 0u64, iid_va, out_va + 8u64, 0u64, [])) == E_NOINTERFACE
+            assert t_com(mut st, stg, 2u64, 0u64, 0u64, 0u64, []) == 0u64
+
+            // STGSTRM_CREATE | STGSTRM_MODIFY returns delegate storage directly.
+            assert t_hr(t_call(mut st, "HrIStorageFromStream@16", Win64Args {
+                rcx: stm, rdx: 0u64, r8: (STGSTRM_CREATE | STGSTRM_MODIFY).to_u64(), r9: out_va,
+            })) == S_OK
+            assert (guest_rd_u64(out_va) ?? 0u64) == del_stg
+            st.destroy_with_host()
+        }
+    }
+}

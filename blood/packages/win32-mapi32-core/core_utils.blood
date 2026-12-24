@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs (Wine 11.23 / 12.0-rc2
+// dlls/mapi32/, LGPL-2.1-or-later). Copyright 1998 Justin Bradford,
+// 2001, 2009 CodeWeavers Inc., 2004 Jon Griffiths, 2005 Hans Leidekker,
+// 2009 Owen Rudge for CodeWeavers.
+
+/// Core `mapi32.dll` exports: COM DLL hooks, initialization/MUID, Simple and
+/// Extended MAPI session entry points (`MAPILogon`, `MAPILogoff`,
+/// `MAPIDeleteMail`, `MAPIResolveName`, `MAPILogonEx`, `MAPIAdminProfiles`),
+/// hex/swap/FILETIME math, COM refcount helpers, `MNLS_*`, `SzFind*`,
+/// `UFromSz`, `UlFromSzHex`, `CbOfEncoded`, `IsBadBoundedStringPtr`,
+/// `FEqualNames`, `OpenStreamOnFile`, `WrapCompressedRTFStream`,
+/// `WrapProgress`, and `FGetComponentPath`.
+namespace win32_mapi32_core
+
+// ---------------------------------------------------------------------------
+// 2. Initialization, COM DLL hooks & Simple/Extended MAPI sessions
+// ---------------------------------------------------------------------------
+
+pub fn dll_get_class_object(
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn dll_can_unload_now(state: Mapi32CoreState) -> i32 {
+    if state.object_count <= 0i64 { S_OK } else { S_FALSE }
+}
+
+pub fn mapi_initialize(
+    mut state: Mapi32CoreState,
+    lp_init: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_init != 0u64 {
+        let version = guest_rd_u32(lp_init)
+        if version != 0u32 { return MAPI_E_INVALID_PARAMETER }
+    }
+    state.init_count = sat_add32(state.init_count, 1u32)
+    S_OK
+}
+
+pub fn mapi_uninitialize(
+    mut state: Mapi32CoreState,
+) -> u64 needs { Mapi32CoreHost } {
+    let old = state.init_count
+    if old > 0u32 {
+        state.init_count = old - 1u32
+    }
+    if old == 1u32 {
+        Mapi32CoreHost.on_mapi_uninitialize_last()
+    }
+    0u64
+}
+
+pub fn sc_init_mapi_util(mut state: Mapi32CoreState, ul_reserved: u32) -> i32 {
+    if ul_reserved != 0u32 { return MAPI_E_INVALID_PARAMETER }
+    state.util_init_count = sat_add32(state.util_init_count, 1u32)
+    S_OK
+}
+
+pub fn deinit_mapi_util(mut state: Mapi32CoreState) -> u64 {
+    if state.util_init_count > 0u32 {
+        state.util_init_count -= 1u32
+    }
+    0u64
+}
+
+pub fn sc_generate_muid(
+    lp_muid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_muid == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    let g = if Mapi32CoreHost.new_guid() is .Some(host_g) {
+        host_g
+    } else {
+        let lo = port_guest_mem.random_u64()
+        let hi = port_guest_mem.random_u64()
+        let raw: [u8; 16] = [0u8; 16]
+        for i in 0u64..8u64 {
+            raw[i] = ((lo >> (i * 8u64)) & 0xFFu64).to_u8()
+            raw[8u64 + i] = ((hi >> (i * 8u64)) & 0xFFu64).to_u8()
+        }
+        // RFC 4122 version 4, variant 1.
+        raw[7u64] = (raw[7u64] & 0x0Fu8) | 0x40u8
+        raw[8u64] = (raw[8u64] & 0x3Fu8) | 0x80u8
+        port_bytes.Guid.from_le_bytes(raw)
+    }
+    guest_write_guid(lp_muid, g)
+    S_OK
+}
+
+pub fn mapi_logon_inner(mut state: Mapi32CoreState) -> u64 {
+    let id = state.next_session_id
+    state.next_session_id = wrap_add_u64(id, 1u64)
+    if state.next_session_id == 0u64 {
+        state.next_session_id = 1u64
+    }
+    state.sessions.insert(id, [])
+    id
+}
+
+pub fn mapi_logon(
+    mut state: Mapi32CoreState,
+    session_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if session_out == 0u64 { return MAPI_E_FAILURE }
+    let id = mapi_logon_inner(mut state)
+    guest_wr_u64(session_out, id)
+    SUCCESS_SUCCESS
+}
+
+pub fn mapi_logoff(mut state: Mapi32CoreState, session: u64) -> u32 {
+    if session != 0u64 {
+        let _ = state.sessions.remove(session)
+    }
+    SUCCESS_SUCCESS
+}
+
+pub fn mapi_logon_ex(session_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(session_out)
+    MAPI_E_LOGON_FAILED
+}
+
+pub fn mapi_admin_profiles(lpp_prof_admin: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(lpp_prof_admin)
+    MAPI_E_NO_SUPPORT
+}
+
+pub fn mapi_delete_mail(
+    mut state: Mapi32CoreState,
+    session: u64,
+    msg_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if msg_id_va == 0u64 { return MAPI_E_INVALID_MESSAGE }
+    let .Some(id) = read_ansi_opt(msg_id_va) else { return MAPI_E_INVALID_MESSAGE }
+    let .Some(msgs) = state.sessions.remove(session) else { return MAPI_E_INVALID_SESSION }
+    let found: i64 = -1i64
+    for i in 0u64..msgs.len() {
+        if bytes_eq(msgs[i].id, id) {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0i64 {
+        state.sessions.insert(session, move msgs)
+        return MAPI_E_INVALID_MESSAGE
+    }
+    let next: Vec<StoredSimpleMail> = Vec.with_capacity(msgs.len() - 1u64)
+    let skip = found.to_u64()
+    for i in 0u64..msgs.len() {
+        if i != skip { next.push(msgs[i].clone()) }
+    }
+    state.sessions.insert(session, move next)
+    SUCCESS_SUCCESS
+}
+
+pub fn mapi_resolve_name(
+    mut state: Mapi32CoreState,
+    name_va: u64,
+    lpp_recip: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lpp_recip == 0u64 { return MAPI_E_FAILURE }
+    write_null_out(lpp_recip)
+    if name_va == 0u64 { return MAPI_E_UNKNOWN_RECIPIENT }
+    let raw = read_ansi_raw(name_va)
+    let raw_s = bytes_to_str_lossy(raw)
+    let trimmed = raw_s.trim()
+    if trimmed.is_empty() || !trimmed.contains("@") {
+        return MAPI_E_UNKNOWN_RECIPIENT
+    }
+    let addr = if str_to_ascii_upper(trimmed).starts_with("SMTP:") {
+        trimmed.clone()
+    } else {
+        "SMTP:${trimmed}"
+    }
+    let .Some(base) = mbuf_new_zeroed(mut state, MAPIRECIPDESC_SIZE) else {
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    let .Some(name_buf) = mbuf_more_str(mut state, base, trimmed) else {
+        let _ = mapi_free_buf_inner(mut state, base)
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    let .Some(addr_buf) = mbuf_more_str(mut state, base, addr) else {
+        let _ = mapi_free_buf_inner(mut state, base)
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    guest_wr_u32(base, 0u32)        // ulReserved
+    guest_wr_u32(base + 4u64, 1u32) // MAPI_TO
+    guest_wr_u64(base + 8u64, name_buf)
+    guest_wr_u64(base + 16u64, addr_buf)
+    guest_wr_u32(base + 24u64, 0u32)
+    guest_wr_u32(base + 28u64, 0u32)
+    guest_wr_u64(base + 32u64, 0u64)
+    guest_wr_u64(lpp_recip, base)
+    SUCCESS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hex, Swap, FILETIME math, Strings, NLS, Stream
+// ---------------------------------------------------------------------------
+
+pub fn f_bin_from_hex(lpsz_hex: u64, lp_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_hex == 0u64 || lp_out == 0u64 { return FALSE }
+    let src = lpsz_hex
+    let dst = lp_out
+    loop {
+        let b0 = guest_rd_u8(src)
+        if b0 == 0u8 { break }
+        let b1 = guest_rd_u8(src + 1u64)
+        let .Some(hi) = hex_nibble(b0) else { return FALSE }
+        let .Some(lo) = hex_nibble(b1) else { return FALSE }
+        guest_wr_u8(dst, (hi << 4u8) | lo)
+        dst += 1u64
+        src += 2u64
+    }
+    TRUE
+}
+
+pub fn sc_bin_from_hex_bounded(
+    lpsz_hex: u64,
+    lp_out: u64,
+    cb_max: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_hex == 0u64 || lp_out == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    let src = lpsz_hex
+    let written: u32 = 0u32
+    loop {
+        let b0 = guest_rd_u8(src)
+        if b0 == 0u8 { break }
+        if written >= cb_max { return MAPI_E_INVALID_PARAMETER }
+        let b1 = guest_rd_u8(src + 1u64)
+        let .Some(hi) = hex_nibble(b0) else { return MAPI_E_INVALID_PARAMETER }
+        let .Some(lo) = hex_nibble(b1) else { return MAPI_E_INVALID_PARAMETER }
+        guest_wr_u8(lp_out + written.to_u64(), (hi << 4u8) | lo)
+        written += 1u32
+        src += 2u64
+    }
+    S_OK
+}
+
+pub fn hex_from_bin(
+    lp_hex: u64,
+    i_count: i32,
+    lpsz_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_out == 0u64 { return 0u64 }
+    let dst = lpsz_out
+    if lp_hex != 0u64 && i_count > 0i32 {
+        let n = i_count.to_u64()
+        for i in 0u64..n {
+            let b = guest_rd_u8(lp_hex + i)
+            guest_wr_u8(dst, HEX_UPPER[(b >> 4u8).to_u64()])
+            guest_wr_u8(dst + 1u64, HEX_UPPER[(b & 0x0Fu8).to_u64()])
+            dst += 2u64
+        }
+    }
+    guest_wr_u8(dst, 0u8)
+    0u64
+}
+
+pub fn swap_plong(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_data == 0u64 { return 0u64 }
+    let n = ul_len.to_u64()
+    for i in 0u64..n {
+        let p = lp_data + i * 4u64
+        guest_wr_u32(p, bswap32(guest_rd_u32(p)))
+    }
+    0u64
+}
+
+pub fn swap_pword(lp_data: u64, ul_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_data == 0u64 { return 0u64 }
+    let n = ul_len.to_u64()
+    for i in 0u64..n {
+        let p = lp_data + i * 2u64
+        guest_wr_u16(p, bswap16(guest_rd_u16(p)))
+    }
+    0u64
+}
+
+pub fn ft_add_ft(left: u64, right: u64) -> u64 {
+    wrap_add_u64(left, right)
+}
+
+pub fn ft_adc_ft(
+    left: u64,
+    right: u64,
+    pw_carry: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let carry_in: u64 = if pw_carry == 0u64 { 0u64 } else { guest_rd_u16(pw_carry).to_u64() }
+    let s1 = wrap_add_u64(left, right)
+    let c1 = s1 < left
+    let s2 = wrap_add_u64(s1, carry_in)
+    let c2 = s2 < s1
+    if pw_carry != 0u64 {
+        guest_wr_u16(pw_carry, if c1 || c2 { 1u16 } else { 0u16 })
+    }
+    s2
+}
+
+pub fn ft_sub_ft(left: u64, right: u64) -> u64 {
+    wrap_sub_u64(left, right)
+}
+
+pub fn ft_mul_dw(dw_left: u32, ft_right: u64) -> u64 {
+    wrap_mul_i64(dw_left.to_u64().cast_signed(), ft_right.cast_signed()).cast_unsigned()
+}
+
+pub fn ft_mul_dw_dw(dw_left: u32, dw_right: u32) -> u64 {
+    wrap_mul_u64(dw_left.to_u64(), dw_right.to_u64())
+}
+
+pub fn ft_neg_ft(ft: u64) -> u64 {
+    wrap_neg_i64(ft.cast_signed()).cast_unsigned()
+}
+
+pub fn ul_add_ref(
+    mut state: Mapi32CoreState,
+    lp_unk: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_unk == 0u64 { return 0u32 }
+    com_call_add_ref(mut state, lp_unk)
+}
+
+pub fn ul_release(
+    mut state: Mapi32CoreState,
+    lp_unk: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if lp_unk == 0u64 { return 0u32 }
+    com_call_release(mut state, lp_unk)
+}
+
+pub fn mnls_lstrlen_w(lpsz: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(wstr_len_raw(lpsz))
+}
+
+pub fn mnls_lstrcmp_w(left: u64, right: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cmp_wide_raw(left, right)
+}
+
+pub fn mnls_lstrcpy_w(dest: u64, src: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dest == 0u64 || src == 0u64 { return 0u32 }
+    let len_bytes = (wstr_len_raw(src) + 1u64) * 2u64
+    guest_copy(dest, src, len_bytes)
+    low_u32(len_bytes)
+}
+
+pub fn mnls_is_bad_string_ptr_w(lpsz: u64, ucch_max: u64) -> i32 {
+    if lpsz == 0u64 || ucch_max == 0u64 { TRUE } else { FALSE }
+}
+
+pub fn sz_find_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lpsz == 0u64 { return 0u64 }
+    let target = (ch & 0xFFu16).to_u8()
+    let i: u64 = 0u64
+    loop {
+        let c = guest_rd_u8(lpsz + i)
+        if c == target { return lpsz + i }
+        if c == 0u8 { return 0u64 }
+        i += 1u64
+    }
+}
+
+pub fn sz_find_last_ch(lpsz: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lpsz == 0u64 { return 0u64 }
+    let target = (ch & 0xFFu16).to_u8()
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        let c = guest_rd_u8(lpsz + i)
+        if c == target { found = lpsz + i }
+        if c == 0u8 { return found }
+        i += 1u64
+    }
+}
+
+pub fn sz_find_sz(lpsz: u64, lpsz_key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lpsz == 0u64 || lpsz_key == 0u64 { return 0u64 }
+    let h_len = cstr_len_raw(lpsz)
+    let n_len = cstr_len_raw(lpsz_key)
+    if n_len == 0u64 { return lpsz }
+    if n_len > h_len { return 0u64 }
+    let limit = h_len - n_len + 1u64
+    for pos in 0u64..limit {
+        let ok = for j in 0u64..n_len {
+            if guest_rd_u8(lpsz + pos + j) != guest_rd_u8(lpsz_key + j) { break false }
+        } else { true }
+        if ok { return lpsz + pos }
+    }
+    0u64
+}
+
+pub fn u_from_sz(lpsz_str: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_str == 0u64 { return 0u32 }
+    let ret: u32 = 0u32
+    let i: u64 = 0u64
+    loop {
+        let c = guest_rd_u8(lpsz_str + i)
+        if !is_ascii_digit(c) { break }
+        ret = wrap_add_u32(wrap_mul_u32(ret, 10u32), (c - 48u8).to_u32())
+        i += 1u64
+    }
+    ret
+}
+
+pub fn ul_from_sz_hex(lpsz_hex: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_hex == 0u64 { return 0u32 }
+    let src = lpsz_hex
+    let ret: u32 = 0u32
+    loop {
+        let b = guest_rd_u8(src)
+        let .Some(nibble) = hex_nibble(b) else { break }
+        ret = wrap_add_u32(wrap_mul_u32(ret, 16u32), nibble.to_u32())
+        src += 1u64
+    }
+    ret
+}
+
+pub fn cb_of_encoded(lpsz_enc: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_enc == 0u64 { return 0u32 }
+    let len = low_u32(cstr_len_raw(lpsz_enc))
+    wrap_mul_u32(wrap_add_u32((len | 3u32) >> 2u32, 1u32), 3u32)
+}
+
+pub fn is_bad_bounded_string_ptr(lpsz_str: u64, ul_len: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_str == 0u64 || ul_len == 0u32 { return TRUE }
+    let n = ul_len.to_u64()
+    for i in 0u64..n {
+        if guest_rd_u8(lpsz_str + i) == 0u8 { return FALSE }
+    }
+    TRUE
+}
+
+pub fn f_equal_names(lp_name1: u64, lp_name2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_name1 == 0u64 || lp_name2 == 0u64 { return FALSE }
+    let g1_va = guest_rd_u64(lp_name1) ?? 0u64
+    let g2_va = guest_rd_u64(lp_name2) ?? 0u64
+    if g1_va == 0u64 || g2_va == 0u64 { return FALSE }
+    let .Some(g1) = guest_read_guid(g1_va) else { return FALSE }
+    let .Some(g2) = guest_read_guid(g2_va) else { return FALSE }
+    let kind1 = guest_rd_u32(lp_name1 + 8u64)
+    let kind2 = guest_rd_u32(lp_name2 + 8u64)
+    if g1 != g2 || kind1 != kind2 { return FALSE }
+    let raw1 = guest_rd_u64(lp_name1 + 16u64) ?? 0u64
+    let raw2 = guest_rd_u64(lp_name2 + 16u64) ?? 0u64
+    if kind1 == MNID_STRING {
+        if raw1 == 0u64 || raw2 == 0u64 {
+            return if raw1 == raw2 { TRUE } else { FALSE }
+        }
+        return if cmp_wide_raw(raw1, raw2) == 0i32 { TRUE } else { FALSE }
+    }
+    if low_u32(raw1) == low_u32(raw2) { TRUE } else { FALSE }
+}
+
+pub fn open_stream_on_file(
+    mut state: Mapi32CoreState,
+    ul_flags: u32,
+    lpsz_path: u64,
+    lpp_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    write_null_out(lpp_stream)
+    if (ul_flags & SOF_UNIQUEFILENAME) != 0u32 || lpsz_path == 0u64 || lpp_stream == 0u64 {
+        return E_INVALIDARG
+    }
+    let win_path = if (ul_flags & MAPI_UNICODE) != 0u32 {
+        utf16_units_to_str_lossy(read_wide_units_raw(lpsz_path))
+    } else {
+        bytes_to_str_lossy(read_ansi_raw(lpsz_path))
+    }
+    let data: Vec<u8> = match Mapi32CoreHost.vfs_read_file(win_path, MAPI_VAL_LIMIT) {
+        .Ok(b) => move b
+        .Err(_) => []
+    }
+    let res = Mapi32CoreHost.create_stream_on_hglobal(0u64, TRUE)
+    if res.hr != S_OK || res.ptr == 0u64 {
+        return if res.hr < 0i32 { res.hr } else { E_OUTOFMEMORY }
+    }
+    guest_wr_u64(lpp_stream, res.ptr)
+    if !data.is_empty() {
+        let buf_va = scratch_alloc(mut state, data.len() + 8u64)
+        if buf_va != 0u64 {
+            let written_va = buf_va + data.len()
+            guest_write_slice(buf_va, data)
+            guest_wr_u32(written_va, 0u32)
+            let _ = com_call_slot(mut state, res.ptr, 4u64, buf_va, data.len(), written_va, 0u64, 0u64, 0u64, 0u64)
+            let _ = com_call_slot(mut state, res.ptr, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            scratch_free(mut state, buf_va)
+        }
+    }
+    S_OK
+}
+
+pub fn wrap_compressed_rtf_stream(uncompressed: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(uncompressed)
+    MAPI_E_NO_SUPPORT
+}
+
+pub fn f_get_component_path(dll_path: u64, dll_path_length: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dll_path != 0u64 && dll_path_length > 0u32 {
+        guest_wr_u8(dll_path, 0u8)
+    }
+    FALSE
+}
