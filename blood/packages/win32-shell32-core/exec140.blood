@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/exec140.rs and
+// crates/win32-rt/src/misc/shell32/wine_runas.rs.
+// Historical Win64 ABI corroborated against Windows NT 4.0-2003 shellp.h,
+// Windows SDK SHCREATEPROCESSINFOW, and ReactOS shell32 (LGPL-2.1-or-later).
+
+/// `RealShellExecute{A,W}`, `RealShellExecuteEx{A,W}` (strict guest-local
+/// PE32+ `.exe` launch via `Shell32CoreHost.verify_and_pin_pe64` +
+/// `create_process_w`), and `SHCreateProcessAsUserW` (88-byte
+/// `SHCREATEPROCESSINFOW` validation; fails closed with
+/// `ERROR_PRIVILEGE_NOT_HELD`).
+namespace win32_shell32_core
+
+pub const EXEC_SEPARATE_VDM: u32 = 0x0000_0001u32
+pub const EXEC_NO_CONSOLE: u32 = 0x0000_0002u32
+pub const EXEC_VALID_FLAGS: u32 = EXEC_SEPARATE_VDM | EXEC_NO_CONSOLE
+pub const SE_SUCCESS_HINSTANCE: u64 = 42u64
+
+pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010u32
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000u32
+pub const SW_HIDE: u16 = 0u16
+
+pub const MAX_VERB_CHARS: u64 = 256u64
+pub const MAX_PATH_INPUT_CHARS: u64 = 4096u64
+pub const MAX_PATH_SEARCH_DIRS: u64 = 64u64
+
+pub const RUNAS_ENV_SUBST: u32 = 0x200u32
+pub const RUNAS_VALID_MASKS: u32 = 3u32 | 0x40u32 | 0x80u32 | 0x100u32 | 0x200u32 | 0x400u32 | 0x4000u32 | 0x8000u32 | 0x0020_0000u32
+
+pub fn map_win32_to_se_err(code: u32) -> u64 {
+    match code {
+        ERROR_FILE_NOT_FOUND => SE_ERR_FNF
+        ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME | ERROR_FILENAME_EXCED_RANGE => SE_ERR_PNF
+        ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY => SE_ERR_OOM
+        ERROR_BAD_FORMAT | ERROR_BAD_EXE_FORMAT => SE_ERR_BAD_FORMAT
+        ERROR_SHARING_VIOLATION => SE_ERR_SHARE
+        ERROR_NO_ASSOCIATION => SE_ERR_NOASSOC
+        ERROR_DLL_NOT_FOUND => SE_ERR_DLLNOTFOUND
+        _ => SE_ERR_ACCESSDENIED
+    }
+}
+
+pub fn exec_fail_out(out_proc: u64, code: u32) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_proc != 0u64 && writable(out_proc, 8u64) {
+        let _ = wr_u64(out_proc, 0u64)
+    }
+    set_last_error(code)
+    map_win32_to_se_err(code)
+}
+
+pub fn strip_outer_quotes_exec(raw: str) -> (str, u32) {
+    let t = trim_ws_ascii(raw)
+    let inner = if t.len() >= 2u64 && t.byte(0) == 0x22u8 && t.byte(t.len() - 1u64) == 0x22u8 {
+        trim_ws_ascii(t[1u64..(t.len() - 1u64)].clone())
+    } else {
+        t
+    }
+    if find_byte(inner, 0x22u8).is_some() { ("", ERROR_INVALID_NAME) } else { (inner, ERROR_SUCCESS) }
+}
+
+pub fn validate_exec_verb(verb: Option<str>) -> u32 {
+    let .Some(v) = verb else { return ERROR_SUCCESS }
+    let t = trim_ws_ascii(v)
+    if t.is_empty() || ascii_eq_ci(t, "open") {
+        ERROR_SUCCESS
+    } else if ascii_eq_ci(t, "runas") {
+        ERROR_ACCESS_DENIED
+    } else {
+        ERROR_NO_ASSOCIATION
+    }
+}
+
+pub fn validate_exec_path_syntax(s: str, allow_uri_noassoc: bool) -> u32 {
+    if s.len() >= 2u64 {
+        let b0 = s.byte(0)
+        let b1 = s.byte(1)
+        if (b0 == 0x5Cu8 || b0 == 0x2Fu8) && (b1 == 0x5Cu8 || b1 == 0x2Fu8) {
+            return ERROR_ACCESS_DENIED
+        }
+    }
+    if s.len() >= 4u64 && s.byte(0) == 0x5Cu8 && s.byte(1) == 0x3Fu8 && s.byte(2) == 0x3Fu8 && s.byte(3) == 0x5Cu8 {
+        return ERROR_ACCESS_DENIED
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x2Au8 || b == 0x3Fu8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x7Cu8 {
+            return ERROR_INVALID_NAME
+        }
+    }
+    if s.starts_with("::") || s.contains("://") {
+        return if allow_uri_noassoc { ERROR_NO_ASSOCIATION } else { ERROR_INVALID_NAME }
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0x3Au8 {
+            let is_drive = i == 1u64 && is_ascii_alpha(s.byte(0))
+            if !is_drive {
+                if allow_uri_noassoc && i > 1u64 {
+                    let ok_scheme = for k in 0u64..i {
+                        let c = s.byte(k)
+                        if c == 0x5Cu8 || c == 0x2Fu8 || !(is_ascii_alnum(c) || c == 0x2Bu8 || c == 0x2Du8 || c == 0x2Eu8) {
+                            break false
+                        }
+                    } else { true }
+                    if ok_scheme { return ERROR_NO_ASSOCIATION }
+                }
+                return ERROR_INVALID_NAME
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn join_win_dir_exec(dir: str, tail: str) -> str {
+    let base = trim_end_slashes(dir)
+    let sub = trim_start_slashes(tail)
+    if base.is_empty() {
+        "\\$sub"
+    } else if sub.is_empty() {
+        "$base\\"
+    } else {
+        "$base\\$sub"
+    }
+}
+
+pub fn win_parent_dir_exec(p: str) -> Option<str> {
+    let norm = normalize_win_path_lex(p)
+    let .Some(idx) = rfind_byte(norm, 0x5Cu8) else { return .None }
+    if idx == 0u64 { return .None }
+    let parent = norm[0u64..idx].clone()
+    if parent.len() == 2u64 && parent.byte(1) == 0x3Au8 { .Some("$parent\\") } else { .Some(parent) }
+}
+
+pub fn validate_guest_local_dir_exec(abs_win: str) -> u32 needs { Shell32CoreHost } {
+    if !is_local_drive_path(abs_win) || !valid_mutation_path(abs_win) {
+        return ERROR_INVALID_NAME
+    }
+    let mc = Shell32CoreHost.check_local_mount(abs_win, false)
+    if !mc.ok { return if mc.win32_error != 0u32 { mc.win32_error } else { ERROR_PATH_NOT_FOUND } }
+    let st = Shell32CoreHost.stat_path(abs_win)
+    if !st.exists { return ERROR_DIRECTORY }
+    if st.is_symlink { return ERROR_ACCESS_DENIED }
+    if !st.is_dir { return ERROR_DIRECTORY }
+    ERROR_SUCCESS
+}
+
+pub fn is_local_drive_path(s: str) -> bool {
+    s.len() >= 3u64 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 0x3Au8 && s.byte(2) == 0x5Cu8
+}
+
+pub fn resolve_exec_cwd(dir_opt: Option<str>) -> (str, u32) needs { Shell32CoreHost } {
+    if dir_opt is .Some(raw_dir) {
+        let (clean, qc) = strip_outer_quotes_exec(raw_dir)
+        if qc != ERROR_SUCCESS { return ("", qc) }
+        if !clean.is_empty() {
+            let sc = validate_exec_path_syntax(clean, false)
+            if sc != ERROR_SUCCESS { return ("", sc) }
+            let abs = absolute_win_path(clean)
+            let dc = validate_guest_local_dir_exec(abs)
+            if dc != ERROR_SUCCESS {
+                let mapped = if dc == ERROR_PATH_NOT_FOUND || dc == ERROR_FILE_NOT_FOUND { ERROR_DIRECTORY } else { dc }
+                return ("", mapped)
+            }
+            return (abs, ERROR_SUCCESS)
+        }
+    }
+    let cwd = Shell32CoreHost.cwd_win()
+    let dc = validate_guest_local_dir_exec(cwd)
+    if dc != ERROR_SUCCESS { ("", dc) } else { (cwd, ERROR_SUCCESS) }
+}
+
+pub fn validate_guest_exe_candidate(abs_win: str) -> (bool, u32, u64) needs { Shell32CoreHost } {
+    if !is_local_drive_path(abs_win) || !valid_mutation_path(abs_win) {
+        return (false, ERROR_INVALID_NAME, 0u64)
+    }
+    let mc = Shell32CoreHost.check_local_mount(abs_win, false)
+    if !mc.ok { return (false, if mc.win32_error != 0u32 { mc.win32_error } else { ERROR_PATH_NOT_FOUND }, 0u64) }
+    let st = Shell32CoreHost.stat_path(abs_win)
+    if !st.exists { return (false, ERROR_FILE_NOT_FOUND, 0u64) }
+    if st.is_symlink || st.is_dir || !st.is_file { return (false, ERROR_ACCESS_DENIED, 0u64) }
+    let leaf = match rfind_byte(abs_win, 0x5Cu8) {
+        .Some(i) => abs_win[(i + 1u64)..abs_win.len()].clone()
+        .None => abs_win.clone()
+    }
+    if !(leaf.len() > 4u64 && ascii_ends_with_ci(leaf, ".exe")) {
+        return (false, ERROR_NO_ASSOCIATION, 0u64)
+    }
+    Shell32CoreHost.verify_and_pin_pe64(abs_win)
+}
+
+pub fn push_unique_dir_exec(mut dirs: Vec<str>, cand: str) {
+    if dirs.len() >= MAX_PATH_SEARCH_DIRS { return }
+    for i in 0u64..dirs.len() {
+        if ascii_eq_ci(dirs[i], cand) { return }
+    }
+    dirs.push(cand.clone())
+}
+
+pub fn resolve_explicit_exec(raw_file: str, eff_dir: str) -> (str, u32, u64) needs { Shell32CoreHost } {
+    let bases: Vec<str> = []
+    if raw_file.len() >= 3u64 && is_ascii_alpha(raw_file.byte(0)) && raw_file.byte(1) == 0x3Au8
+        && (raw_file.byte(2) == 0x5Cu8 || raw_file.byte(2) == 0x2Fu8)
+    {
+        bases.push(normalize_win_path_lex(raw_file))
+    } else if raw_file.len() == 2u64 && is_ascii_alpha(raw_file.byte(0)) && raw_file.byte(1) == 0x3Au8 {
+        return ("", ERROR_ACCESS_DENIED, 0u64)
+    } else if raw_file.len() > 2u64 && is_ascii_alpha(raw_file.byte(0)) && raw_file.byte(1) == 0x3Au8 {
+        bases.push(absolute_win_path(raw_file))
+    } else if !raw_file.is_empty() && (raw_file.byte(0) == 0x5Cu8 || raw_file.byte(0) == 0x2Fu8) {
+        if eff_dir.len() < 2u64 { return ("", ERROR_INVALID_NAME, 0u64) }
+        let drv = eff_dir[0u64..2u64].clone()
+        bases.push(normalize_win_path_lex("$drv$raw_file"))
+    } else {
+        bases.push(normalize_win_path_lex(join_win_dir_exec(eff_dir, raw_file)))
+        let cwd = Shell32CoreHost.cwd_win()
+        if !ascii_eq_ci(cwd, eff_dir) {
+            bases.push(normalize_win_path_lex(join_win_dir_exec(cwd, raw_file)))
+        }
+    }
+    let first_err: u32 = 0u32
+    for cand in bases {
+        let leaf = match rfind_byte(cand, 0x5Cu8) {
+            .Some(i) => cand[(i + 1u64)..cand.len()].clone()
+            .None => cand.clone()
+        }
+        if leaf.is_empty() { return ("", ERROR_ACCESS_DENIED, 0u64) }
+        if find_byte(leaf, 0x2Eu8).is_none() {
+            let with_exe = "$cand.exe"
+            let (ok, code, pin) = validate_guest_exe_candidate(with_exe)
+            if ok { return (with_exe, ERROR_SUCCESS, pin) }
+            if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
+                return ("", code, 0u64)
+            }
+        }
+        let (ok, code, pin) = validate_guest_exe_candidate(cand)
+        if ok { return (cand.clone(), ERROR_SUCCESS, pin) }
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            if first_err == 0u32 { first_err = code }
+        } else {
+            return ("", code, 0u64)
+        }
+    }
+    ("", if first_err != 0u32 { first_err } else { ERROR_FILE_NOT_FOUND }, 0u64)
+}
+
+pub fn trim_quotes_and_ws(s: str) -> str {
+    let t = s.trim()
+    let start: u64 = 0u64
+    let end = t.len()
+    while start < end && t.byte(start) == 0x22u8 { start += 1u64 }
+    while end > start && t.byte(end - 1u64) == 0x22u8 { end -= 1u64 }
+    t[start..end].trim()
+}
+
+pub fn resolve_bare_exec(bare: str, eff_dir: str) -> (str, u32, u64) needs { Shell32CoreHost } {
+    if !local_component(bare) { return ("", ERROR_INVALID_NAME, 0u64) }
+    let dirs: Vec<str> = []
+    push_unique_dir_exec(mut dirs, eff_dir)
+    push_unique_dir_exec(mut dirs, Shell32CoreHost.cwd_win())
+    if Shell32CoreHost.exe_win_path() is .Some(ep) {
+        if win_parent_dir_exec(ep) is .Some(pd) { push_unique_dir_exec(mut dirs, pd) }
+    }
+    push_unique_dir_exec(mut dirs, SYSTEM_DIR.clone())
+    push_unique_dir_exec(mut dirs, WINDOWS_DIR.clone())
+    if Shell32CoreHost.get_env("Path") is .Some(pe) {
+        for raw in pe.split(";") {
+            let cleaned = trim_quotes_and_ws(raw)
+            if cleaned.is_empty() || validate_exec_path_syntax(cleaned, false) != ERROR_SUCCESS {
+                continue
+            }
+            let abs = absolute_win_path(cleaned)
+            if validate_guest_local_dir_exec(abs) == ERROR_SUCCESS {
+                push_unique_dir_exec(mut dirs, abs)
+            }
+        }
+    }
+    let names: Vec<str> = []
+    if find_byte(bare, 0x2Eu8).is_some() {
+        names.push(bare.clone())
+    } else {
+        names.push("$bare.exe")
+        names.push(bare.clone())
+    }
+    for d in dirs {
+        if validate_guest_local_dir_exec(d) != ERROR_SUCCESS { continue }
+        for nm in names {
+            let cand = normalize_win_path_lex(join_win_dir_exec(d, nm))
+            let (ok, code, pin) = validate_guest_exe_candidate(cand)
+            if ok { return (cand.clone(), ERROR_SUCCESS, pin) }
+            if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
+                return ("", code, 0u64)
+            }
+        }
+    }
+    ("", ERROR_FILE_NOT_FOUND, 0u64)
+}
+
+pub fn shell_real_execute_impl(
+    hwnd: u64,
+    op_va: u64,
+    file_va: u64,
+    params_va: u64,
+    dir_va: u64,
+    title_va: u64,
+    wide: bool,
+    show: i32,
+    out_proc: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_proc != 0u64 && !writable(out_proc, 8u64) {
+        set_last_error(ERROR_NOACCESS)
+        return SE_ERR_ACCESSDENIED
+    }
+    if !valid_shell_owner(hwnd) {
+        return exec_fail_out(out_proc, ERROR_INVALID_WINDOW_HANDLE)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ EXEC_VALID_FLAGS)) != 0u32 {
+        return exec_fail_out(out_proc, ERROR_INVALID_FLAGS)
+    }
+    let (op_s, e0) = read_optional_text(op_va, wide, MAX_VERB_CHARS)
+    if e0 != ERROR_SUCCESS { return exec_fail_out(out_proc, e0) }
+    let (file_s, e1) = read_optional_text(file_va, wide, MAX_PATH_INPUT_CHARS)
+    if e1 != ERROR_SUCCESS { return exec_fail_out(out_proc, e1) }
+    let (params_s, e2) = read_optional_text(params_va, wide, COMMAND_LIMIT)
+    if e2 != ERROR_SUCCESS { return exec_fail_out(out_proc, e2) }
+    let (dir_s, e3) = read_optional_text(dir_va, wide, MAX_PATH_INPUT_CHARS)
+    if e3 != ERROR_SUCCESS { return exec_fail_out(out_proc, e3) }
+    let (title_s, e4) = read_optional_text(title_va, wide, COMMAND_LIMIT)
+    if e4 != ERROR_SUCCESS { return exec_fail_out(out_proc, e4) }
+
+    let vc = validate_exec_verb(op_s)
+    if vc != ERROR_SUCCESS { return exec_fail_out(out_proc, vc) }
+    let .Some(raw_file) = file_s else { return exec_fail_out(out_proc, ERROR_FILE_NOT_FOUND) }
+    let (win_cwd, dc) = resolve_exec_cwd(dir_s)
+    if dc != ERROR_SUCCESS { return exec_fail_out(out_proc, dc) }
+
+    let (clean, qc) = strip_outer_quotes_exec(raw_file)
+    if qc != ERROR_SUCCESS { return exec_fail_out(out_proc, qc) }
+    if clean.is_empty() { return exec_fail_out(out_proc, ERROR_FILE_NOT_FOUND) }
+    let sc = validate_exec_path_syntax(clean, true)
+    if sc != ERROR_SUCCESS { return exec_fail_out(out_proc, sc) }
+    let has_sep = find_byte(clean, 0x5Cu8).is_some()
+        || find_byte(clean, 0x2Fu8).is_some()
+        || find_byte(clean, 0x3Au8).is_some()
+    let (win_exe, ec, pin) = if has_sep {
+        resolve_explicit_exec(clean, win_cwd)
+    } else {
+        resolve_bare_exec(clean, win_cwd)
+    }
+    if ec != ERROR_SUCCESS { return exec_fail_out(out_proc, ec) }
+
+    let cmdline = if params_s is .Some(p) {
+        if p.is_empty() { "\"$win_exe\"" } else { "\"$win_exe\" $p" }
+    } else {
+        "\"$win_exe\""
+    }
+    if win32_rt_base.utf16_code_unit_len(cmdline) >= COMMAND_LIMIT {
+        Shell32CoreHost.release_pe64_pin(pin)
+        return exec_fail_out(out_proc, ERROR_FILENAME_EXCED_RANGE)
+    }
+    let show_word = low_u16(show.cast_unsigned().to_u64())
+    let cflags = if show_word == SW_HIDE {
+        CREATE_NO_WINDOW
+    } else if (flags & EXEC_NO_CONSOLE) != 0u32 {
+        0u32
+    } else {
+        CREATE_NEW_CONSOLE
+    }
+    let clean_title: Option<str> = if title_s is .Some(t) {
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+    let launched = Shell32CoreHost.create_process_w(win_exe, cmdline, win_cwd, clean_title, show_word, cflags)
+    Shell32CoreHost.release_pe64_pin(pin)
+    if !launched.ok {
+        return exec_fail_out(out_proc, if launched.win32_error != 0u32 { launched.win32_error } else { ERROR_ACCESS_DENIED })
+    }
+    if launched.thread != 0u64 && launched.thread != INVALID_HANDLE_VALUE {
+        Shell32CoreHost.close_handle(launched.thread)
+    }
+    if out_proc != 0u64 {
+        if !writable(out_proc, 8u64) {
+            if launched.process != 0u64 && launched.process != INVALID_HANDLE_VALUE {
+                Shell32CoreHost.close_handle(launched.process)
+            }
+            set_last_error(ERROR_NOACCESS)
+            return SE_ERR_ACCESSDENIED
+        }
+        let _ = wr_u64(out_proc, launched.process)
+    } else if launched.process != 0u64 && launched.process != INVALID_HANDLE_VALUE {
+        Shell32CoreHost.close_handle(launched.process)
+    }
+    set_last_error(ERROR_SUCCESS)
+    SE_SUCCESS_HINSTANCE
+}
+
+// ---------------------------------------------------------------------------
+// SHCreateProcessAsUserW (88-byte SHCREATEPROCESSINFOW)
+// ---------------------------------------------------------------------------
+
+pub fn expand_if_requested(s: str, do_expand: bool) -> str needs { Shell32CoreHost } {
+    if !do_expand { return s.clone() }
+    let r = Shell32CoreHost.expand_env(s)
+    if r.ok { r.text } else { s }
+}
+
+pub fn shell_create_process_as_user_w(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !readable(info_va, 4u64) { return fail_bool(ERROR_NOACCESS) }
+    if (rd_u32(info_va) ?? 0u32) != 88u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !readable(info_va, 88u64) { return fail_bool(ERROR_NOACCESS) }
+
+    let mask = rd_u32(info_va + 4u64) ?? 0u32
+    let owner = rd_u64(info_va + 8u64) ?? 0u64
+    let file_va = rd_u64(info_va + 16u64) ?? 0u64
+    let params_va = rd_u64(info_va + 24u64) ?? 0u64
+    let cwd_va = rd_u64(info_va + 32u64) ?? 0u64
+    let token = rd_u64(info_va + 40u64) ?? 0u64
+    let proc_sec = rd_u64(info_va + 48u64) ?? 0u64
+    let thr_sec = rd_u64(info_va + 56u64) ?? 0u64
+    let flags = rd_u32(info_va + 68u64) ?? 0u32
+    let startup = rd_u64(info_va + 72u64) ?? 0u64
+    let information = rd_u64(info_va + 80u64) ?? 0u64
+
+    if information != 0u64 && !writable(information, 24u64) { return fail_bool(ERROR_NOACCESS) }
+    if proc_sec != 0u64 {
+        if !readable(proc_sec, 24u64) { return fail_bool(ERROR_NOACCESS) }
+        if (rd_u32(proc_sec) ?? 0u32) != 24u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if thr_sec != 0u64 {
+        if !readable(thr_sec, 24u64) { return fail_bool(ERROR_NOACCESS) }
+        if (rd_u32(thr_sec) ?? 0u32) != 24u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if startup != 0u64 {
+        let req = if (flags & 0x8_0000u32) == 0u32 { 104u64 } else { 112u64 }
+        if !readable(startup, req) { return fail_bool(ERROR_NOACCESS) }
+        if (rd_u32(startup) ?? 0u32).to_u64() < req { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if (mask & (0xFFFF_FFFFu32 ^ RUNAS_VALID_MASKS)) != 0u32 || (mask & 3u32) == 2u32 {
+        return fail_bool(ERROR_INVALID_FLAGS)
+    }
+    if !valid_shell_owner(owner) { return fail_bool(ERROR_INVALID_WINDOW_HANDLE) }
+    if file_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+
+    let do_exp = (mask & RUNAS_ENV_SUBST) != 0u32
+    let (raw_file, fc) = read_text(file_va, true, COMMAND_LIMIT)
+    if fc != ERROR_SUCCESS { return fail_bool(fc) }
+    let file = expand_if_requested(raw_file, do_exp)
+    if file.is_empty() { return fail_bool(ERROR_INVALID_NAME) }
+
+    let (params_opt, pc) = read_optional_text(params_va, true, COMMAND_LIMIT)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    let plen = if params_opt is .Some(ps) { win32_rt_base.utf16_code_unit_len(ps) } else { 0u64 }
+    if win32_rt_base.utf16_code_unit_len(file) + plen + 3u64 >= COMMAND_LIMIT {
+        return fail_bool(ERROR_FILENAME_EXCED_RANGE)
+    }
+    let (cwd_opt, cc) = read_optional_text(cwd_va, true, COMMAND_LIMIT)
+    if cc != ERROR_SUCCESS { return fail_bool(cc) }
+    if cwd_opt is .Some(cw) {
+        if !cw.is_empty() {
+            let folder = read_shell_file_info(expand_if_requested(cw, do_exp))
+            if folder.code != ERROR_SUCCESS { return fail_bool(folder.code) }
+            if !folder.is_dir { return fail_bool(ERROR_DIRECTORY) }
+            if find_byte(file, 0x3Au8).is_none() && file.byte(0) != 0x5Cu8 && file.byte(0) != 0x2Fu8 {
+                let base = trim_end_byte(folder.name, 0x5Cu8)
+                file = "$base\\$file"
+            }
+        }
+    }
+    let target = read_shell_file_info(file)
+    if target.code != ERROR_SUCCESS { return fail_bool(target.code) }
+    if target.is_dir { return fail_bool(ERROR_ACCESS_DENIED) }
+    let leaf = match rfind_byte(target.name, 0x5Cu8) {
+        .Some(i) => target.name[(i + 1u64)..target.name.len()].clone()
+        .None => target.name.clone()
+    }
+    let .Some(dot) = rfind_byte(leaf, 0x2Eu8) else { return fail_bool(ERROR_NO_ASSOCIATION) }
+    let suffix = leaf[dot..leaf.len()].clone()
+    if !ascii_eq_ci(suffix, ".exe") {
+        let .Some(cmd) = Shell32CoreHost.assoc_query_open_command(suffix, "runas") else {
+            return fail_bool(ERROR_NO_ASSOCIATION)
+        }
+        if cmd.is_empty() { return fail_bool(ERROR_NO_ASSOCIATION) }
+    }
+    if token == 0u64 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let (tok_ok, tok_kind, tok_err) = Shell32CoreHost.get_token_type(token)
+    if !tok_ok { return fail_bool(if tok_err != 0u32 { tok_err } else { ERROR_INVALID_HANDLE }) }
+    if tok_kind != 1u32 { return fail_bool(ERROR_BAD_TOKEN_TYPE) }
+    fail_bool(ERROR_PRIVILEGE_NOT_HELD)
+}

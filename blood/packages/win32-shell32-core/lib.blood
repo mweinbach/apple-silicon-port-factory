@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs and owned submodules
+// (adapted from Wine 12.0-rc2 dlls/shell32/{shellitem,dataobject,appbar,
+// shellole,shlfileop,shlmenu}.c, LGPL-2.1-or-later).
+// Copyright 1997 Marcus Meissner, 1998-2002 Juergen Schmied,
+// 2008 Vincent Povirk and 2010 Piotr Caban for CodeWeavers,
+// and the Wine project authors.
+
+/// Owned `Shell32CoreState`, lazy `GuestHeap` backing (for vtables, COM object
+/// headers, and `CoTaskMem` fallback when `Shell32CoreHost.cotask_alloc` is
+/// unwired), COM object tables, appbar desktop state, name-mapping ownership,
+/// active shell dialog sessions, internal COM self-dispatch, and idempotent
+/// `.destroy()` / `.destroy_with_host()`.
+namespace win32_shell32_core
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable slot indices (relative to `COM_VTABLE_BASE`)
+// ---------------------------------------------------------------------------
+
+// IShellItem2 primary vtable (21 slots: 0..21)
+pub const VT_ITEM_BASE: u32 = 0u32
+pub const VT_ITEM_COUNT: u32 = 21u32
+// IPersistIDList secondary vtable (6 slots: 21..27)
+pub const VT_PERSIST_BASE: u32 = 21u32
+pub const VT_PERSIST_COUNT: u32 = 6u32
+// IDataObject vtable (12 slots: 27..39)
+pub const VT_DATA_BASE: u32 = 27u32
+pub const VT_DATA_COUNT: u32 = 12u32
+// IEnumFORMATETC vtable (7 slots: 39..46)
+pub const VT_ENUM_BASE: u32 = 39u32
+pub const VT_ENUM_COUNT: u32 = 7u32
+// IPropertyStore vtable (8 slots: 46..54)
+pub const VT_STORE_BASE: u32 = 46u32
+pub const VT_STORE_COUNT: u32 = 8u32
+// IPropertyStoreFactory / IDelayedPropertyStoreFactory vtable (6 slots: 54..60)
+pub const VT_FACTORY_BASE: u32 = 54u32
+pub const VT_FACTORY_COUNT: u32 = 6u32
+// IContextMenu vtable (6 slots: 60..66)
+pub const VT_MENU_BASE: u32 = 60u32
+pub const VT_MENU_COUNT: u32 = 6u32
+// DialogProc thunk (1 slot: 66)
+pub const VT_DIALOG_PROC: u32 = 66u32
+
+// ---------------------------------------------------------------------------
+// State records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct AppBarPosition {
+    pub monitor: u64 = 0u64
+    pub edge: u32 = 0u32
+    pub rect: ShellRect = ShellRect {}
+}
+
+@derive(Copy)
+pub struct AppBarEntry {
+    pub hwnd: u64
+    pub callback: u32
+    pub position: Option<AppBarPosition>
+}
+
+@derive(Copy)
+pub struct AutoHideEntry {
+    pub monitor: u64
+    pub edge: u32
+    pub hwnd: u64
+}
+
+pub struct ShellItemRecord {
+    pub refcount: u32
+    pub pidl: Vec<u8>
+    pub win_path: str
+    /// Lazily created `IPropertyStore` interface VA for `GPS_TEMPORARY` (`0` = none).
+    pub temp_store_va: u64
+}
+
+pub struct DataFormatEntry {
+    pub cf: u16
+    pub data: Vec<u8>
+}
+
+pub struct DataObjectRecord {
+    pub refcount: u32
+    pub formats: Vec<DataFormatEntry>
+    pub inner_va: u64
+}
+
+pub struct FormatEnumRecord {
+    pub refcount: u32
+    pub shell: bool
+    pub entries: Vec<[u8; 32]>
+    pub position: u64
+}
+
+@derive(Copy)
+pub enum PropContent {
+    Stored([u8; 24])
+    Deferred { item_va: u64, best_effort: bool }
+}
+
+@derive(Copy)
+pub struct PropEntry {
+    pub key: [u8; 20]
+    pub content: PropContent
+}
+
+pub struct PropVersionField {
+    pub key: [u8; 20]
+    pub name: str
+}
+
+pub struct PropVersionValue {
+    pub key: [u8; 20]
+    pub text: str
+}
+
+pub struct PropStoreData {
+    pub alive: bool
+    pub writable: bool
+    pub entries: Vec<PropEntry>
+    pub has_versions: bool
+    pub version_path: str
+    pub version_fields: Vec<PropVersionField>
+    pub version_loaded: bool
+    pub version_values: Vec<PropVersionValue>
+    pub iface_refs: u32
+    pub pinned_by_window: bool
+}
+
+@derive(Copy, Default, Eq)
+pub struct PropStoreIface {
+    pub store_id: u32 = 0u32
+    pub refcount: u32 = 0u32
+}
+
+pub struct DelayedFactoryRecord {
+    pub refcount: u32
+    pub item_va: u64
+    pub creator_va: u64
+    pub name: str
+    pub clsid: [u8; 16]
+    pub keys: Vec<[u8; 20]>
+}
+
+@derive(Copy, Default, Eq)
+pub struct SearchMenuRecord {
+    pub refcount: u32 = 0u32
+    pub owner: u64 = 0u64
+}
+
+pub struct BrowseSelection {
+    pub path: str
+    pub pidl: Vec<u8>
+    pub attrs: u32
+}
+
+pub struct BrowseSession {
+    pub root: Option<str>
+    pub flags: u32
+    pub callback: u64
+    pub parameter: u64
+    pub wide: bool
+    pub entries: Vec<(str, str)>
+    pub first: u64
+    pub selection: Option<BrowseSelection>
+    pub enabled: bool
+    pub closed: bool
+    pub notifying: bool
+    pub result: Option<BrowseSelection>
+}
+
+pub struct SearchSession {
+    pub paths: Vec<str>
+    pub limited: bool
+    pub start: u64
+    pub busy: bool
+    pub shown: bool
+}
+
+pub fn empty_browse_session() -> BrowseSession {
+    BrowseSession {
+        root: .None
+        flags: 0u32
+        callback: 0u64
+        parameter: 0u64
+        wide: true
+        entries: []
+        first: 0u64
+        selection: .None
+        enabled: true
+        closed: false
+        notifying: false
+        result: .None
+    }
+}
+
+pub fn empty_search_session() -> SearchSession {
+    SearchSession {
+        paths: []
+        limited: false
+        start: 0u64
+        busy: false
+        shown: false
+    }
+}
+
+pub struct DialogSession {
+    pub token: i64
+    pub hwnd: u64
+    pub is_browse: bool
+    pub browse: BrowseSession
+    pub search: SearchSession
+}
+
+pub struct NameMappingOwner {
+    pub string_vas: Vec<u64>
+    pub host_dsa: bool
+}
+
+/// Caller-owned, global-free state for `win32_shell32_core`.
+pub struct Shell32CoreState {
+    pub destroyed: bool
+    pub com_base: u64
+    pub com_stride: u64
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub heap_allocs: Vec<u64>
+    pub vtbl_page_va: u64
+    pub vtbl_item_va: u64
+    pub vtbl_persist_va: u64
+    pub vtbl_data_va: u64
+    pub vtbl_enum_va: u64
+    pub vtbl_store_va: u64
+    pub vtbl_factory_va: u64
+    pub vtbl_menu_va: u64
+    pub shell_items: Map<u64, ShellItemRecord>
+    pub data_objects: Map<u64, DataObjectRecord>
+    pub format_enums: Map<u64, FormatEnumRecord>
+    pub prop_stores: Map<u32, PropStoreData>
+    pub prop_store_ifaces: Map<u64, PropStoreIface>
+    pub window_stores: Map<u64, u32>
+    pub next_store_id: u32
+    pub factories: Map<u64, DelayedFactoryRecord>
+    pub search_menus: Map<u64, SearchMenuRecord>
+    pub appbars: Vec<AppBarEntry>
+    pub autohides: Vec<AutoHideEntry>
+    pub active_appbar: Option<u64>
+    pub name_mappings: Map<u64, NameMappingOwner>
+    pub dialogs: Vec<DialogSession>
+    pub next_dialog_token: i64
+    pub find_computer_depth: u32
+}
+
+/// Construct a fresh, empty `Shell32CoreState` bound to the default slot `0x19` band.
+/// Infallible and zero-mmap until the first guest allocation or COM object is created.
+pub fn Shell32CoreState.new() -> Shell32CoreState {
+    Shell32CoreState.with_band(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a `Shell32CoreState` bound to a custom dispatch `(base, stride)` band.
+pub fn Shell32CoreState.with_band(base: u64, stride: u64) -> Shell32CoreState {
+    Shell32CoreState {
+        destroyed: false
+        com_base: base + COM_VTABLE_OFFSET
+        com_stride: if stride == 0u64 { DISPATCH_STRIDE } else { stride }
+        heap: .None
+        heap_allocs: []
+        vtbl_page_va: 0u64
+        vtbl_item_va: 0u64
+        vtbl_persist_va: 0u64
+        vtbl_data_va: 0u64
+        vtbl_enum_va: 0u64
+        vtbl_store_va: 0u64
+        vtbl_factory_va: 0u64
+        vtbl_menu_va: 0u64
+        shell_items: Map.new()
+        data_objects: Map.new()
+        format_enums: Map.new()
+        prop_stores: Map.new()
+        prop_store_ifaces: Map.new()
+        window_stores: Map.new()
+        next_store_id: 1u32
+        factories: Map.new()
+        search_menus: Map.new()
+        appbars: []
+        autohides: []
+        active_appbar: .None
+        name_mappings: Map.new()
+        dialogs: []
+        next_dialog_token: 1i64
+        find_computer_depth: 0u32
+    }
+}
+
+/// Release any host-owned COM references, DSA handles, and internal heap memory.
+/// Strictly idempotent; all dispatch calls return `.None` afterward.
+pub fn Shell32CoreState.destroy_with_host(mut state: Shell32CoreState) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if state.destroyed { return }
+    // Collect host DSA handles to destroy without borrowing `state`.
+    let dsa_keys: Vec<u64> = []
+    let keys_view = state.name_mappings.keys_view()
+    for i in 0u64..keys_view.len() {
+        dsa_keys.push(keys_view[i])
+    }
+    for k in dsa_keys {
+        if state.name_mappings.remove(k) is .Some(owner) {
+            if owner.host_dsa {
+                let _ = Shell32CoreHost.dsa_destroy(k)
+            }
+        }
+    }
+    // Release external inner IDataObject refs & delayed factory creator refs.
+    let do_keys: Vec<u64> = []
+    let dv = state.data_objects.keys_view()
+    for i in 0u64..dv.len() { do_keys.push(dv[i]) }
+    let to_release: Vec<u64> = []
+    for k in do_keys {
+        if state.data_objects.remove(k) is .Some(rec) {
+            if rec.inner_va != 0u64 && !is_owned_com_object(state, rec.inner_va) {
+                to_release.push(rec.inner_va)
+            }
+        }
+    }
+    let f_keys: Vec<u64> = []
+    let fv = state.factories.keys_view()
+    for i in 0u64..fv.len() { f_keys.push(fv[i]) }
+    for k in f_keys {
+        if state.factories.remove(k) is .Some(rec) {
+            if rec.creator_va != 0u64 && !is_owned_com_object(state, rec.creator_va) {
+                to_release.push(rec.creator_va)
+            }
+        }
+    }
+    for ext in to_release {
+        let _ = Shell32CoreHost.call_com_slot(ext, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    // Clear remaining maps and destroy the lazy GuestHeap.
+    state.shell_items = Map.new()
+    state.format_enums = Map.new()
+    state.prop_stores = Map.new()
+    state.prop_store_ifaces = Map.new()
+    state.window_stores = Map.new()
+    state.search_menus = Map.new()
+    state.appbars.clear()
+    state.autohides.clear()
+    state.active_appbar = .None
+    state.dialogs.clear()
+    state.heap_allocs.clear()
+    if state.vtbl_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtbl_page_va, 4096u64)).is_ok()
+        state.vtbl_page_va = 0u64
+    }
+    state.vtbl_item_va = 0u64
+    state.vtbl_persist_va = 0u64
+    state.vtbl_data_va = 0u64
+    state.vtbl_enum_va = 0u64
+    state.vtbl_store_va = 0u64
+    state.vtbl_factory_va = 0u64
+    state.vtbl_menu_va = 0u64
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.destroyed = true
+}
+
+/// Idempotent destructor using `Shell32CoreHost.Unavailable`.
+pub fn Shell32CoreState.destroy(mut state: Shell32CoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { Shell32CoreHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Returns `true` iff `va` belongs to `state`'s internal fallback `GuestHeap`.
+pub fn Shell32CoreState.owns_heap_ptr(state: Shell32CoreState, va: u64) -> bool {
+    for i in 0u64..state.heap_allocs.len() {
+        if state.heap_allocs[i] == va { return true }
+    }
+    false
+}
+
+/// Returns `true` iff `iface_va` is a live COM object header owned by `state`.
+pub fn is_owned_com_object(state: Shell32CoreState, iface_va: u64) -> bool {
+    if iface_va == 0u64 { return false }
+    if state.shell_items.contains(iface_va) { return true }
+    if iface_va >= 8u64 && state.shell_items.contains(iface_va - 8u64) { return true }
+    if state.data_objects.contains(iface_va) { return true }
+    if state.format_enums.contains(iface_va) { return true }
+    if state.prop_store_ifaces.contains(iface_va) { return true }
+    if state.factories.contains(iface_va) { return true }
+    state.search_menus.contains(iface_va)
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy GuestHeap & allocator bridge
+// ---------------------------------------------------------------------------
+
+pub fn alloc_internal(mut state: Shell32CoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let h = match cur {
+        .Some(existing) => move existing
+        .None => {
+            match try win32_rt_base.GuestHeap.create(win32_rt_base.HEAP_ZERO_MEMORY, 0u64, 0u64) {
+                .Ok(fresh) => move fresh
+                .Err(_) => return 0u64
+            }
+        }
+    }
+    let ptr = match try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, bytes) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    state.heap = .Some(move h)
+    if ptr != 0u64 { state.heap_allocs.push(ptr) }
+    ptr
+}
+
+pub fn free_internal(mut state: Shell32CoreState, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || state.destroyed { return false }
+    let found = std.u64.MAX
+    for i in 0u64..state.heap_allocs.len() {
+        if state.heap_allocs[i] == va {
+            found = i
+            break
+        }
+    }
+    if found == std.u64.MAX { return false }
+    let _ = (try state.heap_allocs.remove(found)).is_ok()
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let _ = (try h.free(va)).is_ok()
+        state.heap = .Some(move h)
+    }
+    true
+}
+
+pub fn internal_heap_size(state: Shell32CoreState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !state.owns_heap_ptr(va) { return .None }
+    if state.heap is .Some(h) {
+        return (try h.size(va)).ok()
+    }
+    .None
+}
+
+pub fn cotask_alloc(mut state: Shell32CoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let p = Shell32CoreHost.cotask_alloc(bytes)
+    if p != 0u64 { return p }
+    alloc_internal(mut state, bytes)
+}
+
+pub fn cotask_free(mut state: Shell32CoreState, va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if va == 0u64 { return }
+    if free_internal(mut state, va) { return }
+    let _ = Shell32CoreHost.cotask_free(va)
+}
+
+pub fn cotask_alloc_bytes(mut state: Shell32CoreState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let p = cotask_alloc(mut state, data.len())
+    if p == 0u64 { return 0u64 }
+    if !data.is_empty() && !wr_bytes(p, data) {
+        cotask_free(mut state, p)
+        return 0u64
+    }
+    p
+}
+
+pub fn cotask_alloc_wide(mut state: Shell32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+    cotask_alloc_bytes(mut state, bytes)
+}
+
+pub fn ensure_vtables(mut state: Shell32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtbl_page_va != 0u64 { return true }
+    let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    for s in 0u64..COM_VTABLE_SLOT_COUNT {
+        let va = state.com_base + s * state.com_stride
+        if !wr_u64(page + s * 8u64, va) {
+            let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+            return false
+        }
+    }
+    state.vtbl_page_va = page
+    state.vtbl_item_va = page + VT_ITEM_BASE.to_u64() * 8u64
+    state.vtbl_persist_va = page + VT_PERSIST_BASE.to_u64() * 8u64
+    state.vtbl_data_va = page + VT_DATA_BASE.to_u64() * 8u64
+    state.vtbl_enum_va = page + VT_ENUM_BASE.to_u64() * 8u64
+    state.vtbl_store_va = page + VT_STORE_BASE.to_u64() * 8u64
+    state.vtbl_factory_va = page + VT_FACTORY_BASE.to_u64() * 8u64
+    state.vtbl_menu_va = page + VT_MENU_BASE.to_u64() * 8u64
+    true
+}
+
+pub fn alloc_com_header(mut state: Shell32CoreState, vtbl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_internal(mut state, 16u64)
+    if obj == 0u64 { return 0u64 }
+    if !wr_u64(obj, vtbl_va) {
+        let _ = free_internal(mut state, obj)
+        return 0u64
+    }
+    obj
+}
+
+pub fn alloc_dual_com_header(mut state: Shell32CoreState, vtbl0: u64, vtbl1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_internal(mut state, 16u64)
+    if obj == 0u64 { return 0u64 }
+    if !wr_u64(obj, vtbl0) || !wr_u64(obj + 8u64, vtbl1) {
+        let _ = free_internal(mut state, obj)
+        return 0u64
+    }
+    obj
+}
+
+/// Dispatch a COM vtable slot on `iface_va`, handling `state`-owned objects
+/// directly (no host round-trip) and delegating external objects to `Shell32CoreHost`.
+pub fn com_call(
+    mut state: Shell32CoreState,
+    iface_va: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface_va == 0u64 { return .None }
+    if is_owned_com_object(state, iface_va) {
+        let .Some(vtbl) = rd_u64(iface_va) else { return .None }
+        let .Some(fn_va) = rd_u64(vtbl + slot.to_u64() * 8u64) else { return .None }
+        if fn_va >= state.com_base {
+            let off = fn_va - state.com_base
+            if (off % state.com_stride) == 0u64 {
+                let com_slot = off / state.com_stride
+                if com_slot < COM_VTABLE_SLOT_COUNT {
+                    return dispatch_com_slot_direct(mut state, low_u32(com_slot), iface_va, a0, a1, a2, a3, a4)
+                }
+            }
+        }
+        return .None
+    }
+    let res = Shell32CoreHost.call_com_slot(iface_va, slot, a0, a1, a2, a3, a4)
+    if res.ok { .Some(res.value) } else { .None }
+}
+
+pub fn com_call_hr(
+    mut state: Shell32CoreState,
+    iface_va: u64,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    match com_call(mut state, iface_va, slot, a0, a1, a2, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+}
+
+pub fn com_call_add_ref(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface_va != 0u64 {
+        let _ = com_call(mut state, iface_va, 1u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+pub fn com_call_release(mut state: Shell32CoreState, iface_va: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface_va != 0u64 {
+        let _ = com_call(mut state, iface_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+/// Shared `wine_storage::interface` helper exposed for `win32-shell32-{b,c}` wiring.
+pub fn wine_storage_interface(ptr_va: u64, slots: u64) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    readable_interface(ptr_va, slots)
+}
+
+/// Scratch-buffer `QI` helper writing `iid` and receiving the output interface VA.
+pub fn com_call_qi_guid(
+    mut state: Shell32CoreState,
+    iface_va: u64,
+    iid: port_bytes.Guid,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let scratch = alloc_internal(mut state, 24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let hr = com_call_hr(mut state, iface_va, 0u32, scratch, scratch + 16u64, 0u64)
+    let out = rd_u64(scratch + 16u64) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    (hr, out)
+}
+
+/// PropVariant copy with built-in scalar/LPWSTR/LPSTR support when host is `.Unavailable`.
+pub fn pv_copy_or_host(
+    mut state: Shell32CoreState,
+    dst_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let hr = Shell32CoreHost.propvariant_copy(dst_va, src_va)
+    if hr != E_NOTIMPL { return hr }
+    let .Some(raw) = rd_arr24(src_va) else { return E_POINTER }
+    let vt = std.bytes.load_u16_le(raw, 0u64)
+    let _ = zero_mem(dst_va, 24u64)
+    if vt == 0u16 || vt == 1u16 || vt == 2u16 || vt == 3u16 || vt == 4u16 || vt == 5u16
+        || vt == 11u16 || vt == 16u16 || vt == 17u16 || vt == 18u16 || vt == 19u16
+        || vt == 20u16 || vt == 21u16 || vt == 22u16 || vt == 23u16 || vt == 64u16
+    {
+        if wr_bytes(dst_va, raw) { S_OK } else { E_POINTER }
+    } else if vt == 31u16 {
+        let p = std.bytes.load_u64_le(raw, 8u64)
+        let _ = wr_u16(dst_va, 31u16)
+        if p == 0u64 { return S_OK }
+        let units = read_u16_z_bounded(p, DEFAULT_MAX_STR_LEN)
+        let s = utf16_units_to_str_lossy(units)
+        let copy = cotask_alloc_wide(mut state, s)
+        if copy == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u64(dst_va + 8u64, copy)
+        S_OK
+    } else if vt == 30u16 {
+        let p = std.bytes.load_u64_le(raw, 8u64)
+        let _ = wr_u16(dst_va, 30u16)
+        if p == 0u64 { return S_OK }
+        let bytes = read_u8_z_bounded(p, DEFAULT_MAX_STR_LEN)
+        bytes.push(0u8)
+        let copy = cotask_alloc_bytes(mut state, bytes)
+        if copy == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u64(dst_va + 8u64, copy)
+        S_OK
+    } else {
+        E_NOTIMPL
+    }
+}
+
+pub fn pv_clear_or_host(
+    mut state: Shell32CoreState,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if pv_va == 0u64 { return S_OK }
+    let .Some(raw) = rd_arr24(pv_va) else { return E_POINTER }
+    let vt = std.bytes.load_u16_le(raw, 0u64)
+    let p = std.bytes.load_u64_le(raw, 8u64)
+    if (vt == 30u16 || vt == 31u16) && p != 0u64 && state.owns_heap_ptr(p) {
+        cotask_free(mut state, p)
+        let _ = zero_mem(pv_va, 24u64)
+        return S_OK
+    }
+    let hr = Shell32CoreHost.propvariant_clear(pv_va)
+    if hr != E_NOTIMPL { return hr }
+    if (vt == 30u16 || vt == 31u16) && p != 0u64 {
+        cotask_free(mut state, p)
+    }
+    let _ = zero_mem(pv_va, 24u64)
+    S_OK
+}

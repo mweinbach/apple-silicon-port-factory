@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs (adapted from Wine 12.0-rc2
+// dlls/kernelbase/{path,string,locale}.c, LGPL-2.1-or-later).
+// Copyright 2018 Nikolay Sivov and Zhiyi Zhang, 2021-2023 Zebediah Figura,
+// and the Wine project authors.
+
+/// Lexical `Path*` helpers, `StrStrI{A,W}`, and `StrCmpLogicalW` exported
+/// directly by `shell32.dll` (and referenced by unsuffixed ordinal aliases).
+namespace win32_shell32_core
+
+pub fn is_drive_spec_u16(s: [u16]) -> bool {
+    s.len() >= 2u64 && s[0] < 0x80u16 && is_ascii_alpha(s[0].to_u8()) && s[1] == 0x3Au16
+}
+
+pub fn is_unc_u16(s: [u16]) -> bool {
+    s.len() >= 2u64 && s[0] == 0x5Cu16 && s[1] == 0x5Cu16 && (s.len() < 3u64 || s[2] != 0x3Fu16)
+}
+
+pub fn is_unc_server_share_u16(s: [u16]) -> bool {
+    if s.len() < 2u64 || s[0] != 0x5Cu16 || s[1] != 0x5Cu16 { return false }
+    let seen = false
+    for i in 2u64..s.len() {
+        if s[i] == 0x5Cu16 {
+            if seen { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
+pub fn is_relative_u16(s: [u16]) -> bool {
+    if s.is_empty() { return true }
+    !(s[0] == 0x5Cu16 || (s.len() >= 2u64 && s[1] == 0x3Au16))
+}
+
+priv fn path_root_prefix_len(s: str) -> u64 {
+    if s.len() >= 2u64 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 0x3Au8 {
+        if s.len() >= 3u64 && s.byte(2) == 0x5Cu8 { 3u64 } else { 2u64 }
+    } else if s.starts_with("\\\\") {
+        2u64
+    } else if s.starts_with("\\") {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+priv fn path_remove_file_spec_str(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let root_len = path_root_prefix_len(s)
+    if s.len() <= root_len { return .None }
+    let rest = s[root_len..s.len()].clone()
+    let new_len = if rfind_byte(rest, 0x5Cu8) is .Some(rel_bs) {
+        let cut = root_len + rel_bs
+        if cut > root_len && cut < s.len() - 1u64 && s.byte(cut - 1u64) == 0x5Cu8 {
+            cut -= 1u64
+        }
+        if cut < root_len { root_len } else { cut }
+    } else {
+        root_len
+    }
+    if new_len < s.len() { .Some(new_len) } else { .None }
+}
+
+priv fn truncate_u16(mut v: Vec<u16>, n: u64) {
+    while v.len() > n { let _ = (try v.pop()).is_ok() }
+}
+
+pub fn canonicalize_u16(src: [u16]) -> Option<Vec<u16>> {
+    if src.len() >= MAX_PATH_CHARS { return .None }
+    if src.is_empty() { return .Some([0x5Cu16]) }
+    let dst: Vec<u16> = Vec.with_capacity(src.len() + 2u64)
+    let i: u64 = 0u64
+    if src[0] == 0x5Cu16 {
+        dst.push(0x5Cu16)
+        i = 1u64
+    } else if src.len() >= 2u64 && src[1] == 0x3Au16 {
+        dst.push(src[0])
+        dst.push(src[1])
+        i = 2u64
+        if i < src.len() && src[i] == 0x5Cu16 {
+            dst.push(0x5Cu16)
+            i += 1u64
+        }
+    }
+    while i < src.len() {
+        if src[i] == 0x2Eu16 {
+            if i + 1u64 < src.len() && src[i + 1u64] == 0x5Cu16
+                && (i == 0u64 || src[i - 1u64] == 0x5Cu16 || src[i - 1u64] == 0x3Au16)
+            {
+                i += 2u64
+                continue
+            }
+            if i + 1u64 < src.len() && src[i + 1u64] == 0x2Eu16
+                && !dst.is_empty() && dst[dst.len() - 1u64] == 0x5Cu16
+            {
+                let d = dst.len()
+                if d > 1u64 && dst[d - 1u64] == 0x5Cu16 && (dst[d - 2u64] != 0x5Cu16 || d > 2u64) {
+                    if dst[d - 2u64] == 0x3Au16 && (d > 3u64 || dst[d - 3u64] == 0x3Au16) {
+                        d -= 2u64
+                        while d > 0u64 && dst[d] != 0x5Cu16 { d -= 1u64 }
+                        if dst[d] == 0x5Cu16 { d += 1u64 } else { d = 0u64 }
+                    } else if dst[d - 2u64] != 0x3Au16 && !is_unc_server_share_u16(dst) {
+                        d -= 2u64
+                    }
+                }
+                while d > 0u64 && (d == dst.len() || dst[d] != 0x5Cu16) { d -= 1u64 }
+                truncate_u16(mut dst, d)
+                if d == 0u64 {
+                    dst.push(0x5Cu16)
+                    i += 1u64
+                }
+                i += 2u64
+                continue
+            }
+        }
+        dst.push(src[i])
+        i += 1u64
+    }
+    if dst.len() == 2u64 && dst[1] == 0x3Au16 { dst.push(0x5Cu16) }
+    if dst.len() >= MAX_PATH_CHARS { return .None }
+    .Some(move dst)
+}
+
+pub fn strip_to_root_u16(mut s: Vec<u16>) -> bool {
+    if s.is_empty() { return false }
+    if is_drive_spec_u16(s) {
+        if s.len() >= 3u64 && s[2] == 0x5Cu16 {
+            truncate_u16(mut s, 3u64)
+            return true
+        }
+        return false
+    }
+    if is_unc_u16(s) {
+        let idx: u64 = 2u64
+        while idx < s.len() && s[idx] != 0x5Cu16 { idx += 1u64 }
+        if idx >= s.len() || idx == 2u64 { return false }
+        idx += 1u64
+        let share_start = idx
+        while idx < s.len() && s[idx] != 0x5Cu16 { idx += 1u64 }
+        if idx == share_start { return false }
+        truncate_u16(mut s, idx)
+        return true
+    }
+    if s[0] == 0x5Cu16 {
+        truncate_u16(mut s, 1u64)
+        return true
+    }
+    false
+}
+
+priv fn push_all_u16(mut dst: Vec<u16>, src: [u16]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn combine_u16(has_dir: bool, dir: [u16], has_file: bool, file: [u16]) -> Option<Vec<u16>> {
+    if !has_dir && !has_file { return .None }
+    if has_dir && dir.len() >= MAX_PATH_CHARS { return .None }
+    if has_file && file.len() >= MAX_PATH_CHARS { return .None }
+    let dir_empty = !has_dir || dir.is_empty()
+    let file_empty = !has_file || file.is_empty()
+    let tmp: Vec<u16> = []
+    if file_empty && has_dir {
+        push_all_u16(mut tmp, dir)
+    } else if dir_empty || !is_relative_u16(file) {
+        if dir_empty || file[0] != 0x5Cu16 || is_unc_u16(file) {
+            push_all_u16(mut tmp, file)
+        } else {
+            push_all_u16(mut tmp, dir)
+            let _ = strip_to_root_u16(mut tmp)
+            if !tmp.is_empty() && tmp[tmp.len() - 1u64] != 0x5Cu16 { tmp.push(0x5Cu16) }
+            let rest = file[1u64..file.len()]
+            if tmp.len() + rest.len() >= MAX_PATH_CHARS { return .None }
+            push_all_u16(mut tmp, rest)
+        }
+    } else {
+        push_all_u16(mut tmp, dir)
+        if !tmp.is_empty() && tmp[tmp.len() - 1u64] != 0x5Cu16 { tmp.push(0x5Cu16) }
+        if tmp.len() + file.len() >= MAX_PATH_CHARS { return .None }
+        push_all_u16(mut tmp, file)
+    }
+    canonicalize_u16(tmp)
+}
+
+pub fn combine_win_paths(dir: str, file: str) -> Option<str> {
+    let dw = win32_rt_base.utf8_to_utf16_units(dir)
+    let fw = win32_rt_base.utf8_to_utf16_units(file)
+    let .Some(out) = combine_u16(true, dw, true, fw) else { return .None }
+    .Some(utf16_units_to_str_lossy(out))
+}
+
+pub fn common_prefix_len_u16(a: [u16], b: [u16]) -> u64 {
+    let a_unc = is_unc_u16(a)
+    let b_unc = is_unc_u16(b)
+    if a_unc != b_unc { return 0u64 }
+    let i: u64 = if a_unc { 2u64 } else { 0u64 }
+    let len: u64 = 0u64
+    loop {
+        let ca = if i < a.len() { a[i] } else { 0u16 }
+        let cb = if i < b.len() { b[i] } else { 0u16 }
+        if (ca == 0u16 || ca == 0x5Cu16) && (cb == 0u16 || cb == 0x5Cu16) { len = i }
+        if ca == 0u16 || cb == 0u16 { break }
+        if ascii_upper_u16(ca) != ascii_upper_u16(cb) { break }
+        i += 1u64
+    }
+    if len == 2u64 && a.len() >= 3u64 && a[2] == 0x5Cu16 { len = 3u64 }
+    len
+}
+
+pub fn relative_path_to_u16(from_raw: [u16], attr_from: u32, to_raw: [u16], attr_to: u32) -> Option<Vec<u16>> {
+    let fl = if from_raw.len() < MAX_PATH_CHARS - 1u64 { from_raw.len() } else { MAX_PATH_CHARS - 1u64 }
+    let tl = if to_raw.len() < MAX_PATH_CHARS - 1u64 { to_raw.len() } else { MAX_PATH_CHARS - 1u64 }
+    let from_s = utf16_units_to_str_lossy(from_raw[0u64..fl])
+    let to_s = utf16_units_to_str_lossy(to_raw[0u64..tl])
+    if (attr_from & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        if path_remove_file_spec_str(from_s) is .Some(n) { from_s = from_s[0u64..n].clone() }
+    }
+    if (attr_to & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        if path_remove_file_spec_str(to_s) is .Some(n) { to_s = to_s[0u64..n].clone() }
+    }
+    let from_w = win32_rt_base.utf8_to_utf16_units(from_s)
+    let to_w = win32_rt_base.utf8_to_utf16_units(to_s)
+    let prefix_len = common_prefix_len_u16(from_w, to_w)
+    if prefix_len == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let f_idx = prefix_len
+    if f_idx >= from_w.len() {
+        out.push(0x2Eu16)
+    } else {
+        if from_w[f_idx] == 0x5Cu16 { f_idx += 1u64 }
+        let first = true
+        while f_idx < from_w.len() {
+            while f_idx < from_w.len() && from_w[f_idx] != 0x5Cu16 { f_idx += 1u64 }
+            if f_idx < from_w.len() && from_w[f_idx] == 0x5Cu16 { f_idx += 1u64 }
+            if !first { out.push(0x5Cu16) }
+            first = false
+            out.push(0x2Eu16)
+            out.push(0x2Eu16)
+        }
+        if first { out.push(0x2Eu16) }
+    }
+    let t_idx = prefix_len
+    if t_idx < to_raw.len() {
+        if to_raw[t_idx] != 0x5Cu16 && t_idx > 0u64 && to_raw[t_idx - 1u64] == 0x5Cu16 {
+            t_idx -= 1u64
+        } else if to_raw[t_idx] != 0x5Cu16 && (out.is_empty() || out[out.len() - 1u64] != 0x5Cu16) {
+            out.push(0x5Cu16)
+        }
+        let tail = to_raw[t_idx..to_raw.len()]
+        if out.len() + tail.len() >= MAX_PATH_CHARS { return .None }
+        push_all_u16(mut out, tail)
+    }
+    if out.len() >= MAX_PATH_CHARS { return .None }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported Path* functions
+// ---------------------------------------------------------------------------
+
+pub fn shell_path_canonicalize_w(dst_va: u64, src_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 { let _ = wr_u16(dst_va, 0u16) }
+    if dst_va == 0u64 || src_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let units = read_u16_z_bounded(src_va, MAX_PATH_CHARS + 1u64)
+    let .Some(canon) = canonicalize_u16(units) else { return fail_bool(ERROR_FILENAME_EXCED_RANGE) }
+    let _ = write_u16_z(dst_va, canon, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_canonicalize_a(dst_va: u64, src_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 { let _ = wr_u8(dst_va, 0u8) }
+    if dst_va == 0u64 || src_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let raw = read_u8_z_bounded(src_va, MAX_PATH_CHARS * 4u64)
+    let units = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(raw)).ok() ?? "")
+    let .Some(canon) = canonicalize_u16(units) else { return fail_bool(ERROR_FILENAME_EXCED_RANGE) }
+    let out = utf16_units_to_str_lossy(canon)
+    if out.len() >= MAX_PATH_CHARS { return fail_bool(ERROR_FILENAME_EXCED_RANGE) }
+    let _ = write_str_a_trunc(dst_va, out, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_combine_w(dest_va: u64, dir_va: u64, file_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return 0u64 }
+    let d: Vec<u16> = if dir_va == 0u64 { [] } else { read_u16_z_bounded(dir_va, MAX_PATH_CHARS + 1u64) }
+    let f: Vec<u16> = if file_va == 0u64 { [] } else { read_u16_z_bounded(file_va, MAX_PATH_CHARS + 1u64) }
+    let .Some(combined) = combine_u16(dir_va != 0u64, d, file_va != 0u64, f) else {
+        let _ = wr_u16(dest_va, 0u16)
+        return 0u64
+    }
+    let _ = write_u16_z(dest_va, combined, MAX_PATH_CHARS)
+    dest_va
+}
+
+pub fn shell_path_combine_a(dest_va: u64, dir_va: u64, file_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return 0u64 }
+    let d: Vec<u16> = if dir_va == 0u64 { [] } else {
+        let b = read_u8_z_bounded(dir_va, MAX_PATH_CHARS * 4u64)
+        win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b)).ok() ?? "")
+    }
+    let f: Vec<u16> = if file_va == 0u64 { [] } else {
+        let b = read_u8_z_bounded(file_va, MAX_PATH_CHARS * 4u64)
+        win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b)).ok() ?? "")
+    }
+    let .Some(combined) = combine_u16(dir_va != 0u64, d, file_va != 0u64, f) else {
+        let _ = wr_u8(dest_va, 0u8)
+        return 0u64
+    }
+    let out = utf16_units_to_str_lossy(combined)
+    if out.len() >= MAX_PATH_CHARS {
+        let _ = wr_u8(dest_va, 0u8)
+        return 0u64
+    }
+    let _ = write_str_a_trunc(dest_va, out, MAX_PATH_CHARS)
+    dest_va
+}
+
+pub fn shell_path_append_w(path_va: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 || more_va == 0u64 { return FALSE_I32 }
+    let cur = read_u16_z_bounded(path_va, MAX_PATH_CHARS + 1u64)
+    let add = read_u16_z_bounded(more_va, MAX_PATH_CHARS + 1u64)
+    let start: u64 = 0u64
+    if !is_unc_u16(add) {
+        while start < add.len() && add[start] == 0x5Cu16 { start += 1u64 }
+    }
+    let .Some(combined) = combine_u16(true, cur, true, add[start..add.len()]) else {
+        let _ = wr_u16(path_va, 0u16)
+        return FALSE_I32
+    }
+    let _ = write_u16_z(path_va, combined, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_append_a(path_va: u64, more_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 || more_va == 0u64 { return FALSE_I32 }
+    let cb = read_u8_z_bounded(path_va, MAX_PATH_CHARS * 4u64)
+    let ab = read_u8_z_bounded(more_va, MAX_PATH_CHARS * 4u64)
+    let cur = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(cb)).ok() ?? "")
+    let add = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(ab)).ok() ?? "")
+    let start: u64 = 0u64
+    if !is_unc_u16(add) {
+        while start < add.len() && add[start] == 0x5Cu16 { start += 1u64 }
+    }
+    let .Some(combined) = combine_u16(true, cur, true, add[start..add.len()]) else {
+        let _ = wr_u8(path_va, 0u8)
+        return FALSE_I32
+    }
+    let out = utf16_units_to_str_lossy(combined)
+    if out.len() >= MAX_PATH_CHARS {
+        let _ = wr_u8(path_va, 0u8)
+        return FALSE_I32
+    }
+    let _ = write_str_a_trunc(path_va, out, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_find_file_name_w(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let last = path_va
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let ch = rd_u16(p) ?? 0u16
+        if ch == 0u16 { break }
+        let nxt = rd_u16(p + 2u64) ?? 0u16
+        if (ch == 0x5Cu16 || ch == 0x2Fu16 || ch == 0x3Au16)
+            && nxt != 0u16 && nxt != 0x5Cu16 && nxt != 0x2Fu16
+        {
+            last = p + 2u64
+        }
+        p += 2u64
+    }
+    last
+}
+
+pub fn shell_path_find_file_name_a(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let last = path_va
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let ch = rd_u8(p) ?? 0u8
+        if ch == 0u8 { break }
+        let nxt = rd_u8(p + 1u64) ?? 0u8
+        if (ch == 0x5Cu8 || ch == 0x2Fu8 || ch == 0x3Au8)
+            && nxt != 0u8 && nxt != 0x5Cu8 && nxt != 0x2Fu8
+        {
+            last = p + 1u64
+        }
+        p += 1u64
+    }
+    last
+}
+
+pub fn shell_path_find_extension_w(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let dot: u64 = 0u64
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let ch = rd_u16(p) ?? 0u16
+        if ch == 0u16 { break }
+        if ch == 0x2Eu16 { dot = p }
+        else if ch == 0x5Cu16 || ch == 0x2Fu16 || ch == 0x20u16 { dot = 0u64 }
+        p += 2u64
+    }
+    if dot == 0u64 { p } else { dot }
+}
+
+pub fn shell_path_find_extension_a(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let dot: u64 = 0u64
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let ch = rd_u8(p) ?? 0u8
+        if ch == 0u8 { break }
+        if ch == 0x2Eu8 { dot = p }
+        else if ch == 0x5Cu8 || ch == 0x2Fu8 || ch == 0x20u8 { dot = 0u64 }
+        p += 1u64
+    }
+    if dot == 0u64 { p } else { dot }
+}
+
+pub fn path_find_extension_idx_u16(units: [u16]) -> u64 {
+    let dot = units.len()
+    for i in 0u64..units.len() {
+        let ch = units[i]
+        if ch == 0x2Eu16 { dot = i }
+        else if ch == 0x5Cu16 || ch == 0x2Fu16 || ch == 0x20u16 { dot = units.len() }
+    }
+    dot
+}
+
+pub fn shell_path_remove_extension_w(path_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return }
+    let ext = shell_path_find_extension_w(path_va)
+    if ext != 0u64 { let _ = wr_u16(ext, 0u16) }
+}
+
+pub fn shell_path_remove_extension_a(path_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return }
+    let ext = shell_path_find_extension_a(path_va)
+    if ext != 0u64 { let _ = wr_u8(ext, 0u8) }
+}
+
+pub fn shell_path_strip_path_w(path_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return }
+    let fname = shell_path_find_file_name_w(path_va)
+    if fname == 0u64 || fname == path_va { return }
+    let units = read_u16_z_bounded(fname, DEFAULT_MAX_STR_LEN)
+    let _ = write_u16_z(path_va, units, units.len() + 1u64)
+}
+
+pub fn shell_path_strip_path_a(path_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return }
+    let fname = shell_path_find_file_name_a(path_va)
+    if fname == 0u64 || fname == path_va { return }
+    let bytes = read_u8_z_bounded(fname, DEFAULT_MAX_STR_LEN)
+    let _ = write_u8_z(path_va, bytes, bytes.len() + 1u64)
+}
+
+pub fn shell_path_remove_file_spec_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let s = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
+    let .Some(nb) = path_remove_file_spec_str(s) else { return FALSE_I32 }
+    let nu = win32_rt_base.utf16_code_unit_len(s[0u64..nb].clone())
+    let _ = wr_u16(path_va + nu * 2u64, 0u16)
+    TRUE_I32
+}
+
+pub fn shell_path_remove_file_spec_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let bytes = read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
+    let s = (try std.text.from_utf8(bytes)).ok() ?? ""
+    let .Some(nb) = path_remove_file_spec_str(s) else { return FALSE_I32 }
+    let _ = wr_u8(path_va + nb, 0u8)
+    TRUE_I32
+}
+
+pub fn shell_path_file_exists_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let s = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
+    let (a, _e) = Shell32CoreHost.get_file_attributes(s)
+    bool_to_i32(a != INVALID_FILE_ATTRIBUTES)
+}
+
+pub fn shell_path_file_exists_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
+    let (a, _e) = Shell32CoreHost.get_file_attributes((try std.text.from_utf8(b)).ok() ?? "")
+    bool_to_i32(a != INVALID_FILE_ATTRIBUTES)
+}
+
+pub fn shell_path_is_directory_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let s = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
+    let (a, _e) = Shell32CoreHost.get_file_attributes(s)
+    bool_to_i32(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0u32)
+}
+
+pub fn shell_path_is_directory_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
+    let (a, _e) = Shell32CoreHost.get_file_attributes((try std.text.from_utf8(b)).ok() ?? "")
+    bool_to_i32(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0u32)
+}
+
+pub fn shell_path_is_relative_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return TRUE_I32 }
+    let c0 = rd_u16(path_va) ?? 0u16
+    if c0 == 0u16 { return TRUE_I32 }
+    let c1 = rd_u16(path_va + 2u64) ?? 0u16
+    bool_to_i32(!(c0 == 0x5Cu16 || c1 == 0x3Au16))
+}
+
+pub fn shell_path_is_relative_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return TRUE_I32 }
+    let c0 = rd_u8(path_va) ?? 0u8
+    if c0 == 0u8 { return TRUE_I32 }
+    let c1 = rd_u8(path_va + 1u64) ?? 0u8
+    bool_to_i32(!(c0 == 0x5Cu8 || c1 == 0x3Au8))
+}
+
+pub fn shell_path_is_unc_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    bool_to_i32(is_unc_u16(read_u16_z_bounded(path_va, 4u64)))
+}
+
+pub fn shell_path_is_unc_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, 4u64)
+    bool_to_i32(b.len() >= 2u64 && b[0] == 0x5Cu8 && b[1] == 0x5Cu8 && (b.len() < 3u64 || b[2] != 0x3Fu8))
+}
+
+pub fn shell_path_is_unc_server_share_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    bool_to_i32(is_unc_server_share_u16(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN)))
+}
+
+pub fn shell_path_is_unc_server_share_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
+    let u = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b)).ok() ?? "")
+    bool_to_i32(is_unc_server_share_u16(u))
+}
+
+priv fn is_root_u16(s: [u16]) -> bool {
+    if s.len() == 1u64 && s[0] == 0x5Cu16 { return true }
+    if s.len() == 3u64 && is_drive_spec_u16(s) && s[2] == 0x5Cu16 { return true }
+    if is_unc_u16(s) {
+        let slashes: u64 = 0u64
+        for i in 2u64..s.len() { if s[i] == 0x5Cu16 { slashes += 1u64 } }
+        return slashes == 0u64 || (slashes == 1u64 && s[s.len() - 1u64] != 0x5Cu16)
+    }
+    false
+}
+
+pub fn shell_path_is_root_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    bool_to_i32(is_root_u16(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN)))
+}
+
+pub fn shell_path_is_root_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, DEFAULT_MAX_STR_LEN)
+    let u = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b)).ok() ?? "")
+    bool_to_i32(is_root_u16(u))
+}
+
+pub fn shell_path_strip_to_root_w(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let s = read_u16_z_bounded(path_va, MAX_PATH_CHARS)
+    if !strip_to_root_u16(mut s) { return FALSE_I32 }
+    let _ = write_u16_z(path_va, s, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_strip_to_root_a(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return FALSE_I32 }
+    let b = read_u8_z_bounded(path_va, MAX_PATH_CHARS * 4u64)
+    let s = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b)).ok() ?? "")
+    if !strip_to_root_u16(mut s) { return FALSE_I32 }
+    let _ = write_str_a_trunc(path_va, utf16_units_to_str_lossy(s), MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_common_prefix_w(f1_va: u64, f2_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 { let _ = wr_u16(out_va, 0u16) }
+    if f1_va == 0u64 || f2_va == 0u64 { return 0i32 }
+    let a = read_u16_z_bounded(f1_va, DEFAULT_MAX_STR_LEN)
+    let b = read_u16_z_bounded(f2_va, DEFAULT_MAX_STR_LEN)
+    let len = common_prefix_len_u16(a, b)
+    if len > 0u64 && out_va != 0u64 {
+        let _ = write_u16_z(out_va, a[0u64..len], MAX_PATH_CHARS)
+    }
+    low_u32(len).cast_signed()
+}
+
+pub fn shell_path_common_prefix_a(f1_va: u64, f2_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 { let _ = wr_u8(out_va, 0u8) }
+    if f1_va == 0u64 || f2_va == 0u64 { return 0i32 }
+    let b1 = read_u8_z_bounded(f1_va, DEFAULT_MAX_STR_LEN)
+    let b2 = read_u8_z_bounded(f2_va, DEFAULT_MAX_STR_LEN)
+    let a = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b1)).ok() ?? "")
+    let b = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(b2)).ok() ?? "")
+    let len = common_prefix_len_u16(a, b)
+    if len > 0u64 && out_va != 0u64 {
+        let _ = write_str_a_trunc(out_va, utf16_units_to_str_lossy(a[0u64..len]), MAX_PATH_CHARS)
+    }
+    low_u32(len).cast_signed()
+}
+
+pub fn shell_path_find_next_component_w(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 || (rd_u16(path_va) ?? 0u16) == 0u16 { return 0u64 }
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let c = rd_u16(p) ?? 0u16
+        if c == 0u16 || c == 0x5Cu16 { break }
+        p += 2u64
+    }
+    if (rd_u16(p) ?? 0u16) == 0x5Cu16 {
+        p += if (rd_u16(p + 2u64) ?? 0u16) == 0x5Cu16 { 4u64 } else { 2u64 }
+    }
+    p
+}
+
+pub fn shell_path_find_next_component_a(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 || (rd_u8(path_va) ?? 0u8) == 0u8 { return 0u64 }
+    let p = path_va
+    for _ in 0u64..DEFAULT_MAX_STR_LEN {
+        let c = rd_u8(p) ?? 0u8
+        if c == 0u8 || c == 0x5Cu8 { break }
+        p += 1u64
+    }
+    if (rd_u8(p) ?? 0u8) == 0x5Cu8 {
+        p += if (rd_u8(p + 1u64) ?? 0u8) == 0x5Cu8 { 2u64 } else { 1u64 }
+    }
+    p
+}
+
+pub fn shell_path_relative_path_to_w(out_va: u64, from_va: u64, af: u32, to_va: u64, at: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || from_va == 0u64 || to_va == 0u64 { return FALSE_I32 }
+    let _ = wr_u16(out_va, 0u16)
+    let fw = read_u16_z_bounded(from_va, MAX_PATH_CHARS)
+    let tw = read_u16_z_bounded(to_va, MAX_PATH_CHARS)
+    let .Some(rel) = relative_path_to_u16(fw, af, tw, at) else { return FALSE_I32 }
+    let _ = write_u16_z(out_va, rel, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_relative_path_to_a(out_va: u64, from_va: u64, af: u32, to_va: u64, at: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || from_va == 0u64 || to_va == 0u64 { return FALSE_I32 }
+    let _ = wr_u8(out_va, 0u8)
+    let fb = read_u8_z_bounded(from_va, MAX_PATH_CHARS * 4u64)
+    let tb = read_u8_z_bounded(to_va, MAX_PATH_CHARS * 4u64)
+    let fw = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(fb)).ok() ?? "")
+    let tw = win32_rt_base.utf8_to_utf16_units((try std.text.from_utf8(tb)).ok() ?? "")
+    let .Some(rel) = relative_path_to_u16(fw, af, tw, at) else { return FALSE_I32 }
+    let s = utf16_units_to_str_lossy(rel)
+    if s.len() >= MAX_PATH_CHARS { return FALSE_I32 }
+    let _ = write_str_a_trunc(out_va, s, MAX_PATH_CHARS)
+    TRUE_I32
+}
+
+pub fn shell_path_add_backslash_w(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while (rd_u16(path_va + len * 2u64) ?? 0u16) != 0u16 {
+        len += 1u64
+        if len >= MAX_PATH_CHARS { return 0u64 }
+    }
+    let p = path_va + len * 2u64
+    if len > 0u64 && (rd_u16(p - 2u64) ?? 0u16) != 0x5Cu16 {
+        if len + 1u64 >= MAX_PATH_CHARS { return 0u64 }
+        let _ = wr_u16(p, 0x5Cu16)
+        let _ = wr_u16(p + 2u64, 0u16)
+        p += 2u64
+    }
+    p
+}
+
+pub fn shell_path_add_backslash_a(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while (rd_u8(path_va + len) ?? 0u8) != 0u8 {
+        len += 1u64
+        if len >= MAX_PATH_CHARS { return 0u64 }
+    }
+    let p = path_va + len
+    if len > 0u64 && (rd_u8(p - 1u64) ?? 0u8) != 0x5Cu8 {
+        if len + 1u64 >= MAX_PATH_CHARS { return 0u64 }
+        let _ = wr_u8(p, 0x5Cu8)
+        let _ = wr_u8(p + 1u64, 0u8)
+        p += 1u64
+    }
+    p
+}
+
+pub fn shell_path_remove_backslash_w(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while len < DEFAULT_MAX_STR_LEN && (rd_u16(path_va + len * 2u64) ?? 0u16) != 0u16 { len += 1u64 }
+    if len == 0u64 { return path_va }
+    let last = path_va + (len - 1u64) * 2u64
+    let c0 = rd_u16(path_va) ?? 0u16
+    let is_root = (len == 1u64 && c0 == 0x5Cu16)
+        || (len == 3u64 && c0 < 0x80u16 && is_ascii_alpha(c0.to_u8())
+            && (rd_u16(path_va + 2u64) ?? 0u16) == 0x3Au16
+            && (rd_u16(path_va + 4u64) ?? 0u16) == 0x5Cu16)
+    if !is_root && (rd_u16(last) ?? 0u16) == 0x5Cu16 { let _ = wr_u16(last, 0u16) }
+    last
+}
+
+pub fn shell_path_remove_backslash_a(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while len < DEFAULT_MAX_STR_LEN && (rd_u8(path_va + len) ?? 0u8) != 0u8 { len += 1u64 }
+    if len == 0u64 { return path_va }
+    let last = path_va + len - 1u64
+    let c0 = rd_u8(path_va) ?? 0u8
+    let is_root = (len == 1u64 && c0 == 0x5Cu8)
+        || (len == 3u64 && is_ascii_alpha(c0)
+            && (rd_u8(path_va + 1u64) ?? 0u8) == 0x3Au8
+            && (rd_u8(path_va + 2u64) ?? 0u8) == 0x5Cu8)
+    if !is_root && (rd_u8(last) ?? 0u8) == 0x5Cu8 { let _ = wr_u8(last, 0u8) }
+    last
+}
+
+priv fn match_spec_str(file: str, spec: str) -> bool {
+    if spec == "*.*" { return true }
+    let parts = spec.split(";")
+    for pat in parts {
+        if wildcard_match(pat.trim(), file) { return true }
+    }
+    false
+}
+
+pub fn shell_path_match_spec_w(file_va: u64, spec_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if file_va == 0u64 || spec_va == 0u64 { return FALSE_I32 }
+    let f = utf16_units_to_str_lossy(read_u16_z_bounded(file_va, DEFAULT_MAX_STR_LEN))
+    let sp = utf16_units_to_str_lossy(read_u16_z_bounded(spec_va, DEFAULT_MAX_STR_LEN))
+    bool_to_i32(match_spec_str(f, sp))
+}
+
+pub fn shell_path_match_spec_a(file_va: u64, spec_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if file_va == 0u64 || spec_va == 0u64 { return FALSE_I32 }
+    let fb = read_u8_z_bounded(file_va, DEFAULT_MAX_STR_LEN)
+    let sb = read_u8_z_bounded(spec_va, DEFAULT_MAX_STR_LEN)
+    let f = (try std.text.from_utf8(fb)).ok() ?? ""
+    let sp = (try std.text.from_utf8(sb)).ok() ?? ""
+    bool_to_i32(match_spec_str(f, sp))
+}
+
+pub fn shell_str_str_iw(first_va: u64, srch_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if first_va == 0u64 || srch_va == 0u64 { return 0u64 }
+    let hay = read_u16_z_bounded(first_va, DEFAULT_MAX_STR_LEN)
+    let ndl = read_u16_z_bounded(srch_va, DEFAULT_MAX_STR_LEN)
+    if ndl.is_empty() || ndl.len() > hay.len() { return 0u64 }
+    let limit = hay.len() - ndl.len()
+    for i in 0u64..=limit {
+        let ok = for j in 0u64..ndl.len() {
+            if ascii_lower_u16(hay[i + j]) != ascii_lower_u16(ndl[j]) {
+                break false
+            }
+        } else { true }
+        if ok { return first_va + i * 2u64 }
+    }
+    0u64
+}
+
+pub fn shell_str_str_ia(first_va: u64, srch_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if first_va == 0u64 || srch_va == 0u64 { return 0u64 }
+    let hay = read_u8_z_bounded(first_va, DEFAULT_MAX_STR_LEN)
+    let ndl = read_u8_z_bounded(srch_va, DEFAULT_MAX_STR_LEN)
+    if ndl.is_empty() || ndl.len() > hay.len() { return 0u64 }
+    let limit = hay.len() - ndl.len()
+    for i in 0u64..=limit {
+        let ok = for j in 0u64..ndl.len() {
+            if ascii_lower_byte(hay[i + j]) != ascii_lower_byte(ndl[j]) {
+                break false
+            }
+        } else { true }
+        if ok { return first_va + i }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// `StrCmpLogicalW` (Wine `SORT_DIGITSASNUMBERS`, 19-digit groups)
+// ---------------------------------------------------------------------------
+
+priv const DIGIT_ZEROES: [u16; 28] = [
+    0x0030u16, 0x0660u16, 0x06F0u16, 0x0966u16, 0x09E6u16, 0x0A66u16, 0x0AE6u16,
+    0x0B66u16, 0x0BE6u16, 0x0C66u16, 0x0CE6u16, 0x0D66u16, 0x0E50u16, 0x0ED0u16,
+    0x0F20u16, 0x1040u16, 0x1090u16, 0x17E0u16, 0x1810u16, 0x1946u16, 0x1BB0u16,
+    0x1C40u16, 0x1C50u16, 0xA620u16, 0xA8D0u16, 0xA900u16, 0xAA50u16, 0xFF10u16,
+]
+
+priv fn get_digit_zero_char(ch: u16) -> u16 {
+    let lo: i64 = 0i64
+    let hi: i64 = 27i64
+    while lo <= hi {
+        let mid = (lo + hi) / 2i64
+        let z = DIGIT_ZEROES[mid.cast_unsigned()]
+        if ch >= z && ch <= z + 9u16 { return z }
+        if z < ch { lo = mid + 1i64 } else { hi = mid - 1i64 }
+    }
+    0u16
+}
+
+priv fn is_bmp_alpha(u: u16) -> bool {
+    if u < 0x80u16 { return is_ascii_alpha(u.to_u8()) }
+    if (u >= 0x00C0u16 && u <= 0x00D6u16) || (u >= 0x00D8u16 && u <= 0x00F6u16)
+        || (u >= 0x00F8u16 && u <= 0x024Fu16)
+        || (u >= 0x0370u16 && u <= 0x052Fu16)
+        || (u >= 0xFF21u16 && u <= 0xFF3Au16)
+        || (u >= 0xFF41u16 && u <= 0xFF5Au16)
+        || (u >= 0x4E00u16 && u <= 0x9FFFu16)
+        || (u >= 0x3041u16 && u <= 0x30FAu16)
+        || (u >= 0xAC00u16 && u <= 0xD7A3u16)
+    {
+        return true
+    }
+    false
+}
+
+priv fn build_logical_sortkey(units: [u16]) -> (Vec<u32>, Vec<u16>) {
+    let primary: Vec<u32> = Vec.with_capacity(units.len() * 2u64)
+    let secondary: Vec<u16> = Vec.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        let zero = get_digit_zero_char(u)
+        if zero != 0u16 {
+            let vals: [u8; 19] = [0u8; 19]
+            vals[0] = (u - zero).to_u8()
+            let len: u64 = 1u64
+            while len < 19u64 && i + len < units.len() {
+                let c = units[i + len]
+                if c < zero || c > zero + 9u16 { break }
+                vals[len] = (c - zero).to_u8()
+                len += 1u64
+            }
+            let lzero: u64 = 0u64
+            while lzero < len && vals[lzero] == 0u8 { lzero += 1u64 }
+            primary.push(0x0002_0002u32)
+            primary.push(0x0002_0002u32 + low_u32(len - lzero))
+            let carry: u8 = 2u8
+            for k in lzero..len {
+                if ((len - k) % 2u64) == 1u64 {
+                    primary.push(0x0002_0000u32 | ((carry.to_u32() << 4) + vals[k].to_u32() + 2u32))
+                } else {
+                    carry = vals[k] + 2u8
+                }
+            }
+            primary.push(0x0002_00FEu32 - low_u32(lzero))
+            secondary.push(if zero == 0x0030u16 { 0u16 } else { zero })
+            i += len
+            continue
+        }
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len()
+            && units[i + 1u64] >= 0xDC00u16 && units[i + 1u64] <= 0xDFFFu16
+        {
+            let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10) | (units[i + 1u64] - 0xDC00u16).to_u32())
+            primary.push(0x0004_0000u32 | (cp & 0x001F_FFFFu32))
+            secondary.push(0u16)
+            i += 2u64
+            continue
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            primary.push(0x0004_0000u32 | u.to_u32())
+            secondary.push(0u16)
+        } else if is_bmp_alpha(u) {
+            let (base_cp, width_w) = if u >= 0xFF21u16 && u <= 0xFF3Au16 {
+                ((u - 0xFF21u16 + 0x61u16).to_u32(), 1u16)
+            } else if u >= 0xFF41u16 && u <= 0xFF5Au16 {
+                ((u - 0xFF41u16 + 0x61u16).to_u32(), 1u16)
+            } else if u >= 0x41u16 && u <= 0x5Au16 {
+                ((u + 32u16).to_u32(), 0u16)
+            } else if (u >= 0x00C0u16 && u <= 0x00D6u16) || (u >= 0x00D8u16 && u <= 0x00DEu16) {
+                ((u + 32u16).to_u32(), 0u16)
+            } else {
+                (u.to_u32(), 0u16)
+            }
+            primary.push(0x0003_0000u32 | base_cp)
+            secondary.push(width_w)
+        } else {
+            primary.push(0x0001_0000u32 | u.to_u32())
+            secondary.push(0u16)
+        }
+        i += 1u64
+    }
+    (move primary, move secondary)
+}
+
+pub fn cmp_logical_u16(a: [u16], b: [u16]) -> i32 {
+    let (pa, sa) = build_logical_sortkey(a)
+    let (pb, sb) = build_logical_sortkey(b)
+    let pn = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..pn {
+        if pa[i] < pb[i] { return -1i32 }
+        if pa[i] > pb[i] { return 1i32 }
+    }
+    if pa.len() < pb.len() { return -1i32 }
+    if pa.len() > pb.len() { return 1i32 }
+    let sn = if sa.len() < sb.len() { sa.len() } else { sb.len() }
+    for i in 0u64..sn {
+        if sa[i] < sb[i] { return -1i32 }
+        if sa[i] > sb[i] { return 1i32 }
+    }
+    if sa.len() < sb.len() { -1i32 } else if sa.len() > sb.len() { 1i32 } else { 0i32 }
+}
+
+pub fn shell_str_cmp_logical_w(s1_va: u64, s2_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1_va == 0u64 || s2_va == 0u64 { return -2i32 }
+    let a = read_u16_z_bounded(s1_va, DEFAULT_MAX_STR_LEN)
+    let b = read_u16_z_bounded(s2_va, DEFAULT_MAX_STR_LEN)
+    cmp_logical_u16(a, b)
+}

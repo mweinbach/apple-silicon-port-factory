@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_legacy,wine_appbar,
+// wine_edit,wine_mappings}.rs, crates/win32-rt/src/misc/comdlg32/wine_file.rs,
+// and crates/win32-rt/src/misc/shlwapi/menu.rs (adapted from Wine 12.0-rc2
+// dlls/shell32/{shellord,shellreg,pidl,shell32_main,appbar,shlfileop,shlmenu}.c,
+// programs/explorer/appbar.c, dlls/shlwapi/ordinal.c, include/shellapi.h,
+// include/shlobj.h, and include/shobjidl.idl, LGPL-2.1-or-later).
+// Copyright 1997-1998 Marcus Meissner, 1998-2000 Juergen Schmied,
+// 2001-2003 Jon Griffiths, 2002 Andriy Palamarchuk, 2004 Dietrich Teickner
+// (from Odin) and Rolf Kalbermatter, 2008 Vincent Povirk for CodeWeavers,
+// 2011 Jay Yang, and the Wine project.
+
+/// Legacy shell ordinals, appbar arbitration, edit input-limit enforcement,
+/// name-mapping ownership, `GetFileNameFromBrowse@63`, and `Shell_MergeMenus@67`.
+namespace win32_shell32_core
+
+pub const ABM_NEW: u32 = 0u32
+pub const ABM_REMOVE: u32 = 1u32
+pub const ABM_QUERYPOS: u32 = 2u32
+pub const ABM_SETPOS: u32 = 3u32
+pub const ABM_GETSTATE: u32 = 4u32
+pub const ABM_GETTASKBARPOS: u32 = 5u32
+pub const ABM_ACTIVATE: u32 = 6u32
+pub const ABM_GETAUTOHIDEBAR: u32 = 7u32
+pub const ABM_SETAUTOHIDEBAR: u32 = 8u32
+pub const ABM_WINDOWPOSCHANGED: u32 = 9u32
+pub const ABM_SETSTATE: u32 = 10u32
+pub const ABM_GETAUTOHIDEBAREX: u32 = 11u32
+pub const ABM_SETAUTOHIDEBAREX: u32 = 12u32
+pub const ABN_STATECHANGE: u64 = 0u64
+pub const ABN_POSCHANGED: u64 = 1u64
+pub const WS_EX_TOPMOST: u32 = 8u32
+pub const APPBARDATA_SIZE: u64 = 48u64
+
+pub const MF_BYPOSITION: u32 = 0x400u32
+pub const MF_SEPARATOR: u32 = 0x800u32
+pub const MIIM_ID: u32 = 2u32
+pub const MIIM_TYPE: u32 = 0x10u32
+pub const MM_ADDSEPARATOR: u32 = 1u32
+pub const MM_SUBMENUSHAVEIDS: u32 = 2u32
+
+pub const OFN_BROWSE_FLAGS: u32 = 0x0008_1004u32
+pub const DE_PATHTOODEEP: u32 = 0x79u32
+
+// ---------------------------------------------------------------------------
+// Legacy shell ordinals (`wine_legacy.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn shell_flush_sf_cache() {}
+
+pub fn shell_local_alloc(flags: u32, bytes: u64) -> u64 needs { Shell32CoreHost } {
+    Shell32CoreHost.local_alloc(flags, bytes)
+}
+
+pub fn shell_local_free(hmem: u64) -> u64 needs { Shell32CoreHost } {
+    Shell32CoreHost.local_free(hmem)
+}
+
+pub fn shell_local_realloc(hmem: u64, bytes: u64, flags: u32) -> u64 needs { Shell32CoreHost } {
+    Shell32CoreHost.local_realloc(hmem, bytes, flags)
+}
+
+pub fn shell_invalidate_drive_type(index: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index < -1i32 || index >= 26i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+    }
+    0i32
+}
+
+pub fn shell_reg_delete_key_w(root: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let (units, code) = checked_units_u16(name_va, COMMAND_LIMIT)
+    if code != ERROR_SUCCESS || units.is_empty() || units.len() >= COMMAND_LIMIT {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let name = utf16_units_to_str_lossy(units)
+    Shell32CoreHost.reg_delete_key(root, name).cast_signed()
+}
+
+pub fn find_pidl_child_offset(parent: [u8], child: [u8]) -> Option<u64> {
+    if parent.len() < 2u64 || child.len() < 2u64 { return .None }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < parent.len() - 2u64 {
+        if i + 2u64 > parent.len() || j + 2u64 > child.len() { return .None }
+        let a = bytes_u16_le(parent, i).to_u64()
+        let b = bytes_u16_le(child, j).to_u64()
+        if a < 2u64 || b == 0u64 || i + a > parent.len() || j + b > child.len() { return .None }
+        if !same_shell_id(copy_sub_vec(parent, i, a), copy_sub_vec(child, j, b)) { return .None }
+        i += a
+        j += b
+    }
+    .Some(j)
+}
+
+pub fn try_log_il_alias(
+    mut state: Shell32CoreState,
+    source: [u8],
+    csidl: i32,
+    id: port_bytes.Guid,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(p) = current_folder(csidl) else { return .None }
+    let .Some(parent) = build_pidl_bytes_for_path(p, true, 0u32, 0x10u16) else { return .None }
+    let .Some(off) = find_pidl_child_offset(parent, source) else { return .None }
+    let logical: Vec<u8> = Vec.with_capacity(20u64 + (source.len() - off))
+    append_pidl_guid_item(mut logical, id.to_le_bytes())
+    for k in off..source.len() { logical.push(source[k]) }
+    let ptr = cotask_alloc_bytes(mut state, logical)
+    if ptr == 0u64 { .None } else { .Some(ptr) }
+}
+
+pub fn shell_log_il_from_fsil(mut state: Shell32CoreState, pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(source) = read_pidl_bytes(state, pidl_va) else { return 0u64 }
+    let g_desktop = port_bytes.Guid {
+        data1: 0xB4BF_CC3Au32, data2: 0xDB2Cu16, data3: 0x424Cu16,
+        data4: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8],
+    }
+    let g_pub_desktop = port_bytes.Guid {
+        data1: 0xC4AA_340Du32, data2: 0xF20Fu16, data3: 0x4863u16,
+        data4: [0xAFu8, 0xEFu8, 0xF8u8, 0x7Eu8, 0xF2u8, 0xE6u8, 0xBAu8, 0x25u8],
+    }
+    let g_docs = port_bytes.Guid {
+        data1: 0xFDD3_9AD0u32, data2: 0x238Fu16, data3: 0x46AFu16,
+        data4: [0xADu8, 0xB4u8, 0x6Cu8, 0x85u8, 0x48u8, 0x03u8, 0x69u8, 0xC7u8],
+    }
+    let g_pub_docs = port_bytes.Guid {
+        data1: 0xED48_24AFu32, data2: 0xDCE4u16, data3: 0x45A8u16,
+        data4: [0x81u8, 0xE2u8, 0xFCu8, 0x79u8, 0x65u8, 0x08u8, 0x36u8, 0x34u8],
+    }
+    if try_log_il_alias(mut state, source, 0x10i32, g_desktop) is .Some(p0) { return p0 }
+    if try_log_il_alias(mut state, source, 0x19i32, g_pub_desktop) is .Some(p1) { return p1 }
+    if try_log_il_alias(mut state, source, 0x05i32, g_docs) is .Some(p2) { return p2 }
+    if try_log_il_alias(mut state, source, 0x2Ei32, g_pub_docs) is .Some(p3) { return p3 }
+    0u64
+}
+
+pub fn path_is_under_ci(root: str, target_lower: str) -> bool needs { Shell32CoreHost } {
+    let norm = ascii_lower_str(absolute_win_path(root))
+    let prefix = trim_end_byte(norm, 0x5Cu8)
+    if !target_lower.starts_with(prefix) { return false }
+    let rest = target_lower[prefix.len()..target_lower.len()].clone()
+    rest.is_empty() || rest.byte(0) == 0x5Cu8
+}
+
+pub fn shell_path_is_temporary_w(input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let saved = last_error()
+    let (name, code) = path_w(input_va)
+    if code != ERROR_SUCCESS || name.is_empty() { return FALSE_I32 }
+    let target = ascii_lower_str(absolute_win_path(name))
+    let temp = Shell32CoreHost.get_env("TMP") ?? (Shell32CoreHost.get_env("TEMP") ?? "C:\\Windows\\Temp")
+    let (attrs, _) = Shell32CoreHost.get_file_attributes(name)
+    let is_tmp = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_TEMPORARY) != 0u32)
+        || (!temp.is_empty() && path_is_under_ci(temp, target))
+    if !is_tmp {
+        if current_folder(0x20i32) is .Some(r0) {
+            if path_is_under_ci(r0, target) { is_tmp = true }
+        }
+    }
+    if !is_tmp {
+        if current_folder(0x3Bi32) is .Some(r1) {
+            if path_is_under_ci(r1, target) { is_tmp = true }
+        }
+    }
+    set_last_error(saved)
+    bool_to_i32(is_tmp)
+}
+
+pub fn shell_load_ole(mut state: Shell32CoreState, _param: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let scratch = alloc_internal(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(scratch, 0u64)
+    let hr = shell_get_malloc(scratch)
+    let alloc = rd_u64(scratch) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if alloc != 0u64 { com_call_release(mut state, alloc) }
+    hr
+}
+
+pub fn shell_load_in_proc(mut state: Shell32CoreState, clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !readable(clsid_va, 16u64) { return E_INVALIDARG }
+    let scratch = alloc_internal(mut state, 24u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_guid(scratch, IID_IUNKNOWN)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let hr = Shell32CoreHost.co_create_instance(clsid_va, 0u64, 1u32, scratch, scratch + 16u64)
+    let obj = rd_u64(scratch + 16u64) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if obj == 0u64 { return DISP_E_MEMBERNOTFOUND }
+    com_call_release(mut state, obj)
+    if hr < 0i32 { DISP_E_MEMBERNOTFOUND } else { S_OK }
+}
+
+pub fn shell_abort_invoke_command() -> i32 { S_FALSE }
+pub fn shell32_243(_a: u32, _b: u32) -> i32 { FALSE_I32 }
+
+pub fn shell_register_shell_hook(hwnd: u64, kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if kind > 3u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if hwnd == 0u64 || !Shell32CoreHost.is_window(hwnd) { return fail_bool(ERROR_INVALID_WINDOW_HANDLE) }
+    if kind == 0u32 {
+        let removed = Shell32CoreHost.deregister_shell_hook_window(hwnd)
+        if Shell32CoreHost.get_progman_window() == hwnd {
+            let _ = Shell32CoreHost.set_progman_window(0u64)
+            removed = true
+        }
+        if Shell32CoreHost.get_taskman_window() == hwnd {
+            let _ = Shell32CoreHost.set_taskman_window(0u64)
+            removed = true
+        }
+        return bool_to_i32(removed)
+    }
+    if kind == 2u32 && Shell32CoreHost.set_progman_window(hwnd) != hwnd { return FALSE_I32 }
+    if kind == 3u32 && Shell32CoreHost.set_taskman_window(hwnd) != hwnd { return FALSE_I32 }
+    if !Shell32CoreHost.register_shell_hook_window(hwnd) {
+        if kind == 2u32 && Shell32CoreHost.get_progman_window() == hwnd {
+            let _ = Shell32CoreHost.set_progman_window(0u64)
+        }
+        if kind == 3u32 && Shell32CoreHost.get_taskman_window() == hwnd {
+            let _ = Shell32CoreHost.set_taskman_window(0u64)
+        }
+        return FALSE_I32
+    }
+    TRUE_I32
+}
+
+pub fn shell_arrange_windows(
+    parent: u64,
+    reserved: u32,
+    bounds_va: u64,
+    count: u16,
+    children_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if reserved != 0u32 || (count != 0u16 && children_va == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    Shell32CoreHost.tile_windows(parent, bounds_va, count.to_u32(), children_va)
+}
+
+// ---------------------------------------------------------------------------
+// SHAppBarMessage & forget_appbar (`wine_appbar.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn appbar_callbacks(state: Shell32CoreState, except: u64) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for i in 0u64..state.appbars.len() {
+        let b_hwnd = state.appbars[i].hwnd
+        let b_cb = state.appbars[i].callback
+        if b_hwnd != except && b_cb != 0u32 { out.push((b_hwnd, b_cb)) }
+    }
+    move out
+}
+
+pub fn appbar_post(recips: [(u64, u32)], event: u64) needs { Shell32CoreHost } {
+    for i in 0u64..recips.len() {
+        Shell32CoreHost.post_message_w(recips[i].0, recips[i].1, event, 0u64)
+    }
+}
+
+pub fn appbar_get_auto(state: Shell32CoreState, mon: u64, edge: u32) -> u64 {
+    for i in 0u64..state.autohides.len() {
+        if state.autohides[i].monitor == mon && state.autohides[i].edge == edge {
+            return state.autohides[i].hwnd
+        }
+    }
+    0u64
+}
+
+pub fn appbar_set_auto(mut state: Shell32CoreState, hwnd: u64, mon: u64, edge: u32, register: bool) -> bool {
+    for i in 0u64..state.autohides.len() {
+        if state.autohides[i].monitor == mon && state.autohides[i].edge == edge {
+            if state.autohides[i].hwnd == hwnd {
+                if !register { let _ = (try state.autohides.remove(i)).is_ok() }
+                return true
+            }
+            return false
+        }
+    }
+    if register {
+        state.autohides.push(AutoHideEntry { monitor: mon, edge, hwnd })
+        return true
+    }
+    false
+}
+
+pub fn appbar_clip(state: Shell32CoreState, hwnd: u64, mon: u64, input: ShellRect) -> ShellRect {
+    let r = input
+    for i in 0u64..state.appbars.len() {
+        if state.appbars[i].hwnd == hwnd { break }
+        if state.appbars[i].position is .Some(pos) {
+            if pos.monitor == mon {
+                match pos.edge {
+                    0u32 => if pos.rect.right > r.left { r.left = pos.rect.right }
+                    1u32 => if pos.rect.bottom > r.top { r.top = pos.rect.bottom }
+                    2u32 => if pos.rect.left < r.right { r.right = pos.rect.left }
+                    3u32 => if pos.rect.top < r.bottom { r.bottom = pos.rect.top }
+                    _ => {}
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Remove an appbar and notify peers when `hwnd` is destroyed.
+pub fn forget_appbar(mut state: Shell32CoreState, hwnd: u64) needs { Shell32CoreHost } {
+    if state.active_appbar is .Some(a) {
+        if a == hwnd { state.active_appbar = .None }
+    }
+    let kept_auto: Vec<AutoHideEntry> = []
+    for e in move std.mem.replace(mut state.autohides, []) {
+        if e.hwnd != hwnd { kept_auto.push(e) }
+    }
+    state.autohides = move kept_auto
+    let old_len = state.appbars.len()
+    let kept_bars: Vec<AppBarEntry> = []
+    for b in move std.mem.replace(mut state.appbars, []) {
+        if b.hwnd != hwnd { kept_bars.push(move b) }
+    }
+    state.appbars = move kept_bars
+    if state.appbars.len() == old_len { return }
+    let cbs = appbar_callbacks(state, hwnd)
+    appbar_post(cbs, ABN_POSCHANGED)
+}
+
+pub fn appbar_taskbar() -> Option<(u64, u32, ShellRect)> needs { Shell32CoreHost } {
+    let hwnd = Shell32CoreHost.find_window_w("Shell_TrayWnd")
+    if hwnd == 0u64 { return .None }
+    let .Some(rect) = Shell32CoreHost.get_window_rect(hwnd) else { return .None }
+    if rect.right <= rect.left || rect.bottom <= rect.top { return .None }
+    let screen = Shell32CoreHost.monitor_rect_for_window(hwnd)
+    let edge = if abs_diff_i32(rect.right, rect.left) >= abs_diff_i32(rect.bottom, rect.top) {
+        if abs_diff_i32(rect.top, screen.top) < abs_diff_i32(rect.bottom, screen.bottom) { 1u32 } else { 3u32 }
+    } else if abs_diff_i32(rect.left, screen.left) < abs_diff_i32(rect.right, screen.right) {
+        0u32
+    } else {
+        2u32
+    }
+    .Some((hwnd, edge, rect))
+}
+
+pub fn appbar_taskbar_message(
+    mut state: Shell32CoreState,
+    msg: u32,
+    data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some((hwnd, edge, rect)) = appbar_taskbar() else { return 0u64 }
+    if msg == ABM_GETTASKBARPOS {
+        if !writable(data_va + 20u64, 20u64) { return 0u64 }
+        let _ = wr_u32(data_va + 20u64, edge)
+        let _ = wr_rect(data_va + 24u64, rect)
+        return 1u64
+    }
+    let mon = Shell32CoreHost.monitor_from_rect(rect, 2u32)
+    let top = (Shell32CoreHost.get_window_ex_style(hwnd) & WS_EX_TOPMOST) != 0u32
+    let hide = appbar_get_auto(state, mon, edge) == hwnd
+    if msg == ABM_GETSTATE {
+        let h_bit: u64 = if hide { 1u64 } else { 0u64 }
+        let t_bit: u64 = if top { 2u64 } else { 0u64 }
+        return h_bit | t_bit
+    }
+    let flags = rd_u64(data_va + 40u64) ?? 0u64
+    if (flags & (std.u64.MAX ^ 3u64)) != 0u64 { return 0u64 }
+    let new_hide = (flags & 1u64) != 0u64
+    let new_top = (flags & 2u64) != 0u64
+    if hide != new_hide && !appbar_set_auto(mut state, hwnd, mon, edge, new_hide) { return 0u64 }
+    if top != new_top && !Shell32CoreHost.set_window_topmost(hwnd, new_top) {
+        if new_hide != hide { let _ = appbar_set_auto(mut state, hwnd, mon, edge, hide) }
+        return 0u64
+    }
+    if hide != new_hide || top != new_top {
+        let cbs = appbar_callbacks(state, 0u64)
+        appbar_post(cbs, ABN_STATECHANGE)
+    }
+    1u64
+}
+
+pub fn shell_app_bar_message(
+    mut state: Shell32CoreState,
+    msg: u32,
+    data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !readable(data_va, APPBARDATA_SIZE) || (rd_u32(data_va) ?? 0u32).to_u64() < APPBARDATA_SIZE {
+        return 0u64
+    }
+    if msg == ABM_GETTASKBARPOS || msg == ABM_GETSTATE || msg == ABM_SETSTATE {
+        return appbar_taskbar_message(mut state, msg, data_va)
+    }
+    if msg > ABM_SETAUTOHIDEBAREX { return 0u64 }
+    let is_get_auto = msg == ABM_GETAUTOHIDEBAR || msg == ABM_GETAUTOHIDEBAREX
+    let hwnd = if is_get_auto { 0u64 } else { rd_u64(data_va + 8u64) ?? 0u64 }
+    if msg == ABM_REMOVE {
+        forget_appbar(mut state, hwnd)
+        return 1u64
+    }
+    if !is_get_auto && msg != ABM_QUERYPOS && !Shell32CoreHost.is_window(hwnd) { return 0u64 }
+    if msg == ABM_NEW {
+        for i in 0u64..state.appbars.len() {
+            if state.appbars[i].hwnd == hwnd { return 0u64 }
+        }
+        let cb = rd_u32(data_va + 16u64) ?? 0u32
+        state.appbars.push(AppBarEntry { hwnd, callback: cb, position: .None })
+        return 1u64
+    }
+    if msg == ABM_ACTIVATE || msg == ABM_WINDOWPOSCHANGED {
+        let exists = for i in 0u64..state.appbars.len() {
+            if state.appbars[i].hwnd == hwnd {
+                break true
+            }
+        } else { false }
+        if !exists { return 0u64 }
+        if msg == ABM_ACTIVATE {
+            let active = (rd_u64(data_va + 40u64) ?? 0u64) != 0u64
+            if active {
+                state.active_appbar = .Some(hwnd)
+            } else if state.active_appbar is .Some(a) {
+                if a == hwnd { state.active_appbar = .None }
+            }
+        }
+        return 1u64
+    }
+    let edge = rd_u32(data_va + 20u64) ?? 0xFFFFu32
+    if edge > 3u32 { return 0u64 }
+    if is_get_auto || msg == ABM_SETAUTOHIDEBAR || msg == ABM_SETAUTOHIDEBAREX {
+        let mon = if msg == ABM_GETAUTOHIDEBAREX || msg == ABM_SETAUTOHIDEBAREX {
+            let .Some(rc) = rd_rect(data_va + 24u64) else { return 0u64 }
+            Shell32CoreHost.monitor_from_rect(rc, 0u32)
+        } else {
+            Shell32CoreHost.monitor_from_rect(Shell32CoreHost.monitor_primary_rect(), 1u32)
+        }
+        if mon == 0u64 { return 0u64 }
+        if is_get_auto { return appbar_get_auto(state, mon, edge) }
+        let reg = (rd_u64(data_va + 40u64) ?? 0u64) != 0u64
+        return if appbar_set_auto(mut state, hwnd, mon, edge, reg) { 1u64 } else { 0u64 }
+    }
+    if !writable(data_va + 24u64, 16u64) { return 0u64 }
+    let .Some(input) = rd_rect(data_va + 24u64) else { return 0u64 }
+    let mon = Shell32CoreHost.monitor_from_rect(input, 2u32)
+    let rect = appbar_clip(state, hwnd, mon, input)
+    let cbs: Vec<(u64, u32)> = []
+    if msg == ABM_SETPOS {
+        let found = std.u64.MAX
+        for i in 0u64..state.appbars.len() {
+            if state.appbars[i].hwnd == hwnd {
+                found = i
+                break
+            }
+        }
+        if found == std.u64.MAX { return 0u64 }
+        let pos = AppBarPosition { monitor: mon, edge, rect }
+        let changed = match state.appbars[found].position {
+            .Some(prev) => prev != pos
+            .None => true
+        }
+        state.appbars[found].position = .Some(pos)
+        if changed { cbs = appbar_callbacks(state, hwnd) }
+    }
+    let _ = wr_rect(data_va + 24u64, rect)
+    appbar_post(cbs, ABN_POSCHANGED)
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// SHLimitInputEdit@747 (`wine_edit.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn read_cotask_limit_chars(
+    mut state: Shell32CoreState,
+    ptr: u64,
+) -> (i32, Option<Vec<u16>>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ptr == 0u64 { return (S_OK, .None) }
+    let sz_opt: Option<u64> = if Shell32CoreHost.guest_heap_size(ptr) is .Some(gs) {
+        .Some(gs)
+    } else {
+        internal_heap_size(state, ptr)
+    }
+    let .Some(bytes) = sz_opt else { return (E_INVALIDARG, .None) }
+    let half = bytes / 2u64
+    let limit = if half < DEFAULT_MAX_STR_LEN { half } else { DEFAULT_MAX_STR_LEN }
+    let (chars, code) = checked_units_u16(ptr, limit)
+    cotask_free(mut state, ptr)
+    if code != ERROR_SUCCESS || chars.len() >= limit { return (E_INVALIDARG, .None) }
+    (S_OK, .Some(move chars))
+}
+
+pub fn shell_limit_input_edit(
+    mut state: Shell32CoreState,
+    hwnd: u64,
+    folder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let ctrl = Shell32CoreHost.get_edit_window(hwnd)
+    if !ctrl.exists || !ctrl.is_edit_class || ctrl.thread_id != Shell32CoreHost.current_thread_id() {
+        return E_FAIL
+    }
+    let gen = ctrl.generation
+    if !readable_interface(folder, 3u64) { return E_INVALIDARG }
+    let (qhr, raw) = com_call_qi_guid(mut state, folder, IID_ITEM_NAME_LIMITS)
+    if qhr < 0i32 { return qhr }
+    if raw == 0u64 || !readable_interface(raw, 3u64) { return E_NOINTERFACE }
+    if !readable_interface(raw, 5u64) {
+        com_call_release(mut state, raw)
+        return E_NOINTERFACE
+    }
+    let cur_units = move ctrl.text_units
+    let name_buf = alloc_internal(mut state, (cur_units.len() + 1u64) * 2u64)
+    let scratch = alloc_internal(mut state, 24u64)
+    if name_buf == 0u64 || scratch == 0u64 {
+        if name_buf != 0u64 { let _ = free_internal(mut state, name_buf) }
+        if scratch != 0u64 { let _ = free_internal(mut state, scratch) }
+        com_call_release(mut state, raw)
+        return E_OUTOFMEMORY
+    }
+    let _ = write_u16_z(name_buf, cur_units, cur_units.len() + 1u64)
+    let _ = wr_u64(scratch, 0u64)
+    let _ = wr_u64(scratch + 8u64, 0u64)
+    let vhr = match com_call(mut state, raw, 3u32, scratch, scratch + 8u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    if vhr < 0i32 {
+        let _ = free_internal(mut state, name_buf)
+        let _ = free_internal(mut state, scratch)
+        com_call_release(mut state, raw)
+        return vhr
+    }
+    let valid_va = rd_u64(scratch) ?? 0u64
+    let invalid_va = rd_u64(scratch + 8u64) ?? 0u64
+    let (ahr, allowed) = read_cotask_limit_chars(mut state, valid_va)
+    if valid_va == invalid_va && valid_va != 0u64 {
+        let _ = free_internal(mut state, name_buf)
+        let _ = free_internal(mut state, scratch)
+        com_call_release(mut state, raw)
+        return E_INVALIDARG
+    }
+    let (dhr, denied) = read_cotask_limit_chars(mut state, invalid_va)
+    if ahr < 0i32 || dhr < 0i32 || (allowed.is_some() && denied.is_some()) {
+        let _ = free_internal(mut state, name_buf)
+        let _ = free_internal(mut state, scratch)
+        com_call_release(mut state, raw)
+        return if ahr < 0i32 { ahr } else if dhr < 0i32 { dhr } else { E_INVALIDARG }
+    }
+    let _ = wr_i32(scratch + 16u64, 0i32)
+    let mhr = match com_call(mut state, raw, 4u32, name_buf, scratch + 16u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let maximum = rd_i32(scratch + 16u64) ?? 0i32
+    let _ = free_internal(mut state, name_buf)
+    let _ = free_internal(mut state, scratch)
+    com_call_release(mut state, raw)
+    if mhr < 0i32 { return mhr }
+    if maximum <= 0i32 { return E_INVALIDARG }
+
+    let c1 = Shell32CoreHost.get_edit_window(hwnd)
+    if !c1.exists || c1.generation != gen { return E_FAIL }
+    let prev = Shell32CoreHost.send_message_w(hwnd, EM_GETLIMITTEXT, 0u64, 0u64)
+    let c2 = Shell32CoreHost.get_edit_window(hwnd)
+    if !c2.exists || c2.generation != gen { return E_FAIL }
+    let max_u64 = maximum.cast_unsigned().to_u64()
+    let _ = Shell32CoreHost.send_message_w(hwnd, EM_LIMITTEXT, max_u64, 0u64)
+    let c3 = Shell32CoreHost.get_edit_window(hwnd)
+    let applied = c3.exists && c3.generation == gen
+        && Shell32CoreHost.send_message_w(hwnd, EM_GETLIMITTEXT, 0u64, 0u64) == maximum.to_i64()
+    let c4 = Shell32CoreHost.get_edit_window(hwnd)
+    let has_a = allowed.is_some()
+    let has_d = denied.is_some()
+    let a_vec: Vec<u16> = allowed ?? []
+    let d_vec: Vec<u16> = denied ?? []
+    if !applied || !c4.exists || c4.generation != gen
+        || !Shell32CoreHost.set_edit_input_filter(hwnd, has_a, a_vec, has_d, d_vec)
+    {
+        let c5 = Shell32CoreHost.get_edit_window(hwnd)
+        if c5.exists && c5.generation == gen && prev > 0i64 {
+            let _ = Shell32CoreHost.send_message_w(hwnd, EM_LIMITTEXT, prev.cast_unsigned(), 0u64)
+        }
+        return E_FAIL
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// SHFreeNameMappings & paths multistring (`wine_mappings.rs`)
+// ---------------------------------------------------------------------------
+
+/// Register ownership of an `SHFileOperation` name-mapping DSA handle.
+pub fn register_name_mapping(mut state: Shell32CoreState, handle: u64, move string_vas: Vec<u64>, host_dsa: bool) {
+    if handle == 0u64 { return }
+    state.name_mappings.insert(handle, NameMappingOwner { string_vas: move string_vas, host_dsa })
+}
+
+pub fn shell_free_name_mappings(mut state: Shell32CoreState, handle: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if handle == 0u64 { return }
+    let .Some(owner) = state.name_mappings.remove(handle) else { return }
+    for va in owner.string_vas {
+        let _ = free_internal(mut state, va)
+    }
+    if owner.host_dsa {
+        let _ = Shell32CoreHost.dsa_destroy(handle)
+    }
+}
+
+/// Read a double-NUL-terminated A/W multistring (`SHFileOperation` `pFrom`/`pTo`).
+pub fn paths_multistring(input_va: u64, wide: bool) -> (Vec<str>, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let result: Vec<str> = []
+    if input_va == 0u64 { return (move result, ERROR_SUCCESS) }
+    let at: u64 = 0u64
+    let end = COMMAND_LIMIT
+    let unit_bytes: u64 = if wide { 2u64 } else { 1u64 }
+    while at < end {
+        let rem = end - at
+        let cap = if rem < MAX_PATH_CHARS { rem } else { MAX_PATH_CHARS }
+        let .Some(off) = checked_mul64(at, unit_bytes) else { return ([], ERROR_NOACCESS) }
+        let .Some(ptr) = checked_add64(input_va, off) else { return ([], ERROR_NOACCESS) }
+        let text = ""
+        let len: u64 = 0u64
+        if wide {
+            let (units, code) = checked_units_u16(ptr, cap)
+            if code != ERROR_SUCCESS { return ([], code) }
+            len = units.len()
+            let .Ok(s) = (try utf16_units_to_str_strict(units)) else { return ([], ERROR_NO_UNICODE_TRANSLATION) }
+            text = s
+        } else {
+            let (bytes, code) = checked_units_u8(ptr, cap)
+            if code != ERROR_SUCCESS { return ([], code) }
+            len = bytes.len()
+            let .Ok(s) = (try std.text.from_utf8(bytes)) else { return ([], ERROR_NO_UNICODE_TRANSLATION) }
+            text = s
+        }
+        if at == 0u64 {
+            if Shell32CoreHost.guest_heap_size(input_va) is .Some(hsz) {
+                let hu = hsz / unit_bytes
+                if hu < end { end = hu }
+            }
+        }
+        if len == 0u64 { return (move result, ERROR_SUCCESS) }
+        if len == MAX_PATH_CHARS { return ([], DE_PATHTOODEEP) }
+        if len == cap { break }
+        result.push(text)
+        at += len + 1u64
+    }
+    ([], if end < COMMAND_LIMIT { ERROR_NOACCESS } else { DE_PATHTOODEEP })
+}
+
+// ---------------------------------------------------------------------------
+// GetFileNameFromBrowse@63 (`comdlg32/wine_file.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn shell_get_file_name_from_browse(
+    mut state: Shell32CoreState,
+    owner: u64,
+    file_va: u64,
+    capacity: u32,
+    initial_va: u64,
+    def_ext_va: u64,
+    filter_va: u64,
+    caption_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let ofn = alloc_internal(mut state, 152u64)
+    if ofn == 0u64 { return FALSE_I32 }
+    let _ = wr_u32(ofn, 152u32)
+    let _ = wr_u64(ofn + 8u64, owner)
+    let _ = wr_u64(ofn + 24u64, filter_va)
+    let _ = wr_u64(ofn + 48u64, file_va)
+    let _ = wr_u32(ofn + 56u64, capacity)
+    let _ = wr_u64(ofn + 80u64, initial_va)
+    let _ = wr_u64(ofn + 88u64, caption_va)
+    let _ = wr_u32(ofn + 96u64, OFN_BROWSE_FLAGS)
+    let _ = wr_u64(ofn + 104u64, def_ext_va)
+    let res = Shell32CoreHost.get_open_file_name_w(ofn)
+    let _ = free_internal(mut state, ofn)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Shell_MergeMenus@67 (`shlwapi/menu.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn menu_is_separator(mii_va: u64, hmenu: u64, pos: u32) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let _ = zero_mem(mii_va, 80u64)
+    let _ = wr_u32(mii_va, 80u32)
+    let _ = wr_u32(mii_va + 4u64, MIIM_TYPE)
+    if !Shell32CoreHost.get_menu_item_info_w(hmenu, pos, true, mii_va) { return false }
+    ((rd_u32(mii_va + 8u64) ?? 0u32) & MF_SEPARATOR) != 0u32
+}
+
+pub fn merge_menus_rec(
+    mii_va: u64,
+    text_va: u64,
+    dst: u64,
+    src: u64,
+    req_insert: u32,
+    adjust: u32,
+    limit: u32,
+    flags: u32,
+    depth: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let next = adjust
+    if src == 0u64 || dst == 0u64 || src == dst || depth >= 30u32 { return next }
+    let dst_count = Shell32CoreHost.get_menu_item_count(dst)
+    let src_count = Shell32CoreHost.get_menu_item_count(src)
+    if dst_count < 0i32 || src_count <= 0i32 { return next }
+    let dc = dst_count.cast_unsigned()
+    let insert = if req_insert < dc { req_insert } else { dc }
+    let separated = insert == dc || menu_is_separator(mii_va, dst, insert)
+    if (flags & MM_ADDSEPARATOR) != 0u32 && !separated {
+        separated = Shell32CoreHost.insert_menu_w(dst, insert, MF_BYPOSITION | MF_SEPARATOR, 0u64, .None)
+    }
+    let pos = src_count
+    while pos > 0i32 {
+        pos -= 1i32
+        let _ = zero_mem(mii_va, 80u64)
+        let _ = zero_mem(text_va, 512u64)
+        let _ = wr_u32(mii_va, 80u32)
+        let _ = wr_u32(mii_va + 4u64, 0x3Fu32)
+        let _ = wr_u64(mii_va + 56u64, text_va)
+        let _ = wr_u32(mii_va + 64u64, 256u32)
+        if !Shell32CoreHost.get_menu_item_info_w(src, pos.cast_unsigned(), true, mii_va) { continue }
+        let kind = rd_u32(mii_va + 8u64) ?? 0u32
+        let is_sep = (kind & MF_SEPARATOR) != 0u32
+        if is_sep && separated { continue }
+        let submenu = rd_u64(mii_va + 24u64) ?? 0u64
+        if !is_sep {
+            if submenu == 0u64 || (flags & MM_SUBMENUSHAVEIDS) != 0u32 {
+                let raw_id = rd_u32(mii_va + 16u64) ?? 0u32
+                let .Some(id) = checked_add32(raw_id, adjust) else { continue }
+                if id > limit { continue }
+                let _ = wr_u32(mii_va + 16u64, id)
+                let cand_next = if id == std.u32.MAX { id } else { id + 1u32 }
+                if cand_next > next { next = cand_next }
+            } else {
+                let mask = rd_u32(mii_va + 4u64) ?? 0u32
+                let _ = wr_u32(mii_va + 4u64, mask & (0xFFFF_FFFFu32 ^ MIIM_ID))
+            }
+        }
+        // Snapshot the populated MENUITEMINFOW + text buffer before recursing.
+        let saved_mii = rd_bytes(mii_va, 80u64) ?? []
+        let saved_txt = rd_bytes(text_va, 512u64) ?? []
+        let cloned_sub: u64 = 0u64
+        if submenu != 0u64 {
+            cloned_sub = Shell32CoreHost.create_popup_menu()
+            if cloned_sub == 0u64 { return next }
+            let sub_next = merge_menus_rec(mii_va, text_va, cloned_sub, submenu, 0u32, adjust, limit, flags & MM_SUBMENUSHAVEIDS, depth + 1u32)
+            if sub_next > next { next = sub_next }
+            let _ = wr_bytes(mii_va, saved_mii)
+            let _ = wr_bytes(text_va, saved_txt)
+            let _ = wr_u64(mii_va + 24u64, cloned_sub)
+        }
+        if !Shell32CoreHost.insert_menu_item_w(dst, insert, true, mii_va) {
+            if cloned_sub != 0u64 { let _ = Shell32CoreHost.destroy_menu(cloned_sub) }
+            return next
+        }
+        separated = is_sep
+    }
+    if insert == 0u32 || menu_is_separator(mii_va, dst, insert - 1u32) {
+        if separated && menu_is_separator(mii_va, dst, insert) {
+            let _ = Shell32CoreHost.delete_menu(dst, insert, MF_BYPOSITION)
+        }
+    } else if (flags & MM_ADDSEPARATOR) != 0u32 && !separated {
+        let _ = Shell32CoreHost.insert_menu_w(dst, insert, MF_BYPOSITION | MF_SEPARATOR, 0u64, .None)
+    }
+    next
+}
+
+pub fn shell_merge_menus(
+    mut state: Shell32CoreState,
+    dst: u64,
+    src: u64,
+    insert: u32,
+    adjust: u32,
+    limit: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let scratch = alloc_internal(mut state, 80u64 + 512u64)
+    if scratch == 0u64 { return adjust }
+    let res = merge_menus_rec(scratch, scratch + 80u64, dst, src, insert, adjust, limit, flags, 0u32)
+    let _ = free_internal(mut state, scratch)
+    res
+}

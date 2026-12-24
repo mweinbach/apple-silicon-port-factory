@@ -1,0 +1,959 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs and owned submodules
+// (adapted from Wine 12.0-rc2 dlls/shell32/tests/, LGPL-2.1-or-later).
+// Copyright 1997-2023 the Wine project authors.
+
+/// Unit tests for `win32_shell32_core` (slot `0x19`).
+namespace win32_shell32_core
+
+priv fn test_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    let _ = (try port_guest_mem.zero(va, bytes)).is_ok()
+    va
+}
+
+priv fn test_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok() }
+}
+
+priv fn wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..units.len() { let _ = wr_u16(va + i * 2u64, units[i]) }
+    let _ = wr_u16(va + units.len() * 2u64, 0u16)
+}
+
+priv fn wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { let _ = wr_u8(va + i, s.byte(i)) }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    utf16_units_to_str_lossy(read_u16_z_bounded(va, 4096u64))
+}
+
+priv fn rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    utf8_lossy_bytes(read_u8_z_bounded(va, 4096u64))
+}
+
+/// Guest-memory-backed mock host (`log_va` holds counters, fake HGLOBAL slot,
+/// fake stream buffer, captured link bytes, and OFN snapshot).
+/// Layout of 16 KiB `page` at `cfg.page`:
+/// - `0x000`: post_msg_count (u64), `0x008`: last_post_hwnd, `0x010`: last_post_msg, `0x018`: last_post_wp
+/// - `0x020`: dsa_destroy_count (u64), `0x028`: create_proc_count (u64), `0x030`: close_handle_count (u64)
+/// - `0x038`: pin_released (u64), `0x040`: edit_limit (i64), `0x048`: edit_filter_set (u64)
+/// - `0x050`: ofn_size (u32), `0x054`: ofn_flags (u32), `0x058`: ofn_owner (u64)
+/// - `0x060`: link_len (u64), `0x100..0x900`: link_data
+/// - `0x900`: stream_len (u64), `0x908`: stream_pos (u64), `0x910..0x1100`: stream_data
+/// - `0x1100`: global_next_off (u64), `0x1200..0x3000`: global heap arena (16B size header + payload)
+/// - `0x3000`: menu_count (i32), `0x3008`: menu_first_id (u32), `0x3010`: link_created (u64)
+/// - `0x3018`: com_obj_releases (u64), `0x3020`: valid_chars_va (u64), `0x3028`: notice_shown (u64)
+@derive(Copy)
+priv struct MockCfg {
+    pub page: u64
+    pub token_kind: u32
+    pub allow_dialog: bool
+    pub dialog_status: i64
+    pub interactive: bool
+    pub tray_hwnd: u64
+    pub win_a_alive: bool
+    pub edit_gen: u64
+    pub menu_item_id: u32
+}
+
+priv fn default_mock(page: u64) -> MockCfg {
+    MockCfg {
+        page
+        token_kind: 1u32
+        allow_dialog: false
+        dialog_status: 0i64
+        interactive: false
+        tray_hwnd: 0u64
+        win_a_alive: true
+        edit_gen: 7u64
+        menu_item_id: 5u32
+    }
+}
+
+priv layer MockHost(cfg: MockCfg): Shell32CoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_inaccessible(va: u64, bytes: u64, _write: bool) -> bool {
+        if bytes == 0u64 { return false }
+        va < 0x1000u64 || checked_add64(va, bytes).is_none()
+    }
+    fn guest_heap_size(va: u64) -> Option<u64> {
+        let vc = rd_u64(cfg.page + 0x3020u64) ?? 0u64
+        if vc != 0u64 && va == vc { return .Some(32u64) }
+        .None
+    }
+    fn is_valid_guest_callback(fn_va: u64) -> bool { fn_va >= 0x1_0000u64 }
+    fn call_guest(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> Option<u64> { .Some(0u64) }
+
+    fn cotask_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn cotask_free(_va: u64) -> bool { true }
+    fn co_get_malloc(_mem_ctx: u32, out_va: u64) -> i32 {
+        if out_va == 0u64 { return E_POINTER }
+        let _ = wr_u64(out_va, 0x9000_0000u64)
+        S_OK
+    }
+    fn local_alloc(_flags: u32, bytes: u64) -> u64 { 0x8000_0000u64 + bytes }
+    fn local_free(_hmem: u64) -> u64 { 0u64 }
+    fn local_realloc(_hmem: u64, bytes: u64, _flags: u32) -> u64 { 0x8100_0000u64 + bytes }
+    fn global_alloc(_flags: u32, bytes: u64) -> u64 {
+        let off = rd_u64(cfg.page + 0x1100u64) ?? 0u64
+        let aligned = (bytes + 15u64) & (std.u64.MAX ^ 15u64)
+        if off + 16u64 + aligned > 0x1E00u64 { return 0u64 }
+        let h = cfg.page + 0x1200u64 + off
+        let _ = wr_u64(h, bytes)
+        let _ = wr_u64(h + 8u64, 0u64)
+        let _ = zero_mem(h + 16u64, bytes)
+        let _ = wr_u64(cfg.page + 0x1100u64, off + 16u64 + aligned)
+        h
+    }
+    fn global_free(_hmem: u64) -> u64 { 0u64 }
+    fn global_lock_span(hmem: u64) -> Option<HostGlobalSpan> {
+        if hmem < cfg.page + 0x1200u64 || hmem >= cfg.page + 0x3000u64 { return .None }
+        let sz = rd_u64(hmem) ?? 0u64
+        .Some(HostGlobalSpan { va: hmem + 16u64, size: sz })
+    }
+    fn global_unlock(_hmem: u64) {}
+
+    fn user_name() -> str { "tester" }
+    fn current_process_id() -> u32 { 100u32 }
+    fn current_thread_id() -> u32 { 42u32 }
+    fn process_id_to_session_id(pid: u32) -> Option<u32> { if pid == 100u32 { .Some(1u32) } else { .None } }
+    fn exe_win_path() -> Option<str> { .Some("C:\\Work\\host.exe") }
+    fn get_env(name: str) -> Option<str> {
+        if ascii_eq_ci(name, "TMP") { .Some("C:\\Temp") } else { .None }
+    }
+    fn expand_env(input: str) -> HostExpandResult {
+        HostExpandResult { ok: true, text: input.replace("%TMP%", "C:\\Temp") }
+    }
+    fn get_profile_string(_s: str, key: str, def: str) -> Option<str> {
+        if key == "programs" { .Some("exe com bat") } else { .Some(def.clone()) }
+    }
+    fn get_token_type(token: u64) -> (bool, u32, u32) {
+        if token == 0x5555u64 { (true, cfg.token_kind, 0u32) } else { (false, 0u32, ERROR_INVALID_HANDLE) }
+    }
+    fn create_process_w(_e: str, _c: str, _d: str, _t: Option<str>, _s: u16, _f: u32) -> HostProcessHandles {
+        let n = rd_u64(cfg.page + 0x028u64) ?? 0u64
+        let _ = wr_u64(cfg.page + 0x028u64, n + 1u64)
+        HostProcessHandles { ok: true, process: 0x101u64, thread: 0x102u64 }
+    }
+    fn close_handle(_handle: u64) {
+        let n = rd_u64(cfg.page + 0x030u64) ?? 0u64
+        let _ = wr_u64(cfg.page + 0x030u64, n + 1u64)
+    }
+
+    fn cwd_win() -> str { "C:\\Work" }
+    fn set_current_directory(win_path: str) -> u32 {
+        if ascii_eq_ci(win_path, "C:\\Work") || ascii_eq_ci(win_path, "C:\\Work\\Sub") { ERROR_SUCCESS } else { ERROR_PATH_NOT_FOUND }
+    }
+    fn drive_cwd(letter: u8) -> str {
+        if ascii_upper_byte(letter) == 0x43u8 { "C:\\Work" } else { "D:\\" }
+    }
+    fn logical_drives() -> u32 { (1u32 << 2) | (1u32 << 3) | (1u32 << 13) }
+    fn drive_type(root_win: str) -> u32 {
+        if ascii_starts_with_ci(root_win, "C:") { 3u32 } else if ascii_starts_with_ci(root_win, "D:") { 5u32 } else { 1u32 }
+    }
+    fn drive_for_volume(vol: str) -> Option<str> {
+        if ascii_contains_ci(vol, "11111111-1111-1111-1111-111111111111") { .Some("C:\\") } else { .None }
+    }
+    fn volume_first_mount_path(vol: str) -> HostStringResult {
+        if vol.starts_with("\\\\?\\Volume{") {
+            HostStringResult { ok: true, value: "C:\\Work" }
+        } else {
+            HostStringResult { ok: false, win32_error: ERROR_PATH_NOT_FOUND }
+        }
+    }
+    fn volume_max_component_len(_root: Option<str>) -> Option<u32> { .Some(255u32) }
+    fn wnet_get_connection(local: str) -> (u32, str) {
+        if ascii_eq_ci(local, "N:") { (WN_SUCCESS, "\\\\srv\\share") } else { (WN_NOT_CONNECTED, "") }
+    }
+    fn list_mounts() -> Vec<(str, str)> { [("C:", "/mnt/c"), ("N:", "/mnt/share")] }
+    fn check_local_mount(win_path: str, _for_output: bool) -> HostMountCheck {
+        if ascii_starts_with_ci(win_path, "C:") || ascii_starts_with_ci(win_path, "N:") || ascii_starts_with_ci(win_path, "\\\\srv\\share") {
+            let hp = if ascii_starts_with_ci(win_path, "N:") || ascii_starts_with_ci(win_path, "\\\\srv\\share") {
+                "/mnt/share/item"
+            } else {
+                "/mnt/c/item"
+            }
+            HostMountCheck { ok: true, mount_prefix: "C:", host_path: hp }
+        } else {
+            HostMountCheck { ok: false, win32_error: ERROR_PATH_NOT_FOUND }
+        }
+    }
+    fn stat_path(win_path: str) -> HostFileStat {
+        let p = trim_end_byte(win_path, 0x5Cu8)
+        if ascii_eq_ci(p, "C:") || ascii_eq_ci(p, "C:\\Work") || ascii_eq_ci(p, "C:\\Work\\Sub") || ascii_eq_ci(p, "C:\\Work\\Links") || ascii_eq_ci(p, "C:\\Windows") || ascii_eq_ci(p, "C:\\Windows\\System32") {
+            return HostFileStat { exists: true, is_dir: true, attributes: FILE_ATTRIBUTE_DIRECTORY, has_subfolder: ascii_eq_ci(p, "C:\\Work") }
+        }
+        if ascii_eq_ci(p, "C:\\Work\\app.exe") || ascii_eq_ci(p, "C:\\Windows\\System32\\tool.exe") {
+            return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE, size: 1024u64, write_ft: 42u64 }
+        }
+        if ascii_eq_ci(p, "C:\\Work\\note.txt") {
+            return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY, size: 5u64, write_ft: 99u64 }
+        }
+        if ascii_eq_ci(p, "C:\\Work\\docs.library-ms") {
+            return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE, size: 10u64 }
+        }
+        if ascii_eq_ci(p, "C:\\Work\\sym.exe") {
+            return HostFileStat { exists: true, is_file: true, is_symlink: true, attributes: FILE_ATTRIBUTE_REPARSE_POINT }
+        }
+        if ascii_eq_ci(p, "C:\\Work\\Links\\note.lnk") && (rd_u64(cfg.page + 0x3010u64) ?? 0u64) > 0u64 {
+            return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE, size: 120u64 }
+        }
+        HostFileStat { win32_error: ERROR_FILE_NOT_FOUND }
+    }
+    fn get_file_attributes(win_path: str) -> (u32, u32) {
+        if ascii_eq_ci(win_path, "\\\\srv\\share\\f.txt") { return (FILE_ATTRIBUTE_ARCHIVE, 0u32) }
+        if ascii_eq_ci(win_path, "C:\\Work\\Links\\note.lnk") && (rd_u64(cfg.page + 0x3010u64) ?? 0u64) > 0u64 {
+            return (FILE_ATTRIBUTE_ARCHIVE, 0u32)
+        }
+        let st = stat_mock(win_path)
+        if st.exists { (st.attributes, 0u32) } else { (INVALID_FILE_ATTRIBUTES, st.win32_error) }
+    }
+    fn get_short_path_name(win_path: str) -> Option<str> {
+        if ascii_eq_ci(win_path, "C:\\Work\\note.txt") { .Some("C:\\WORK\\NOTE~1.TXT") } else { .None }
+    }
+    fn get_disk_free_space(_dir: Option<str>) -> HostDiskSpace {
+        HostDiskSpace { ok: true, available: 1000u64, total: 2000u64, free: 1500u64 }
+    }
+    fn read_file_bytes(_wp: str, _max: u64, _sl: bool) -> HostFileRead {
+        HostFileRead { ok: true, data: [0x48u8, 0x69u8] }
+    }
+    fn list_directory(win_path: str) -> Vec<HostDirEntry> {
+        if ascii_eq_ci(trim_end_byte(win_path, 0x5Cu8), "C:\\Work") {
+            [
+                HostDirEntry { name: "Sub", attributes: FILE_ATTRIBUTE_DIRECTORY }
+                HostDirEntry { name: "note.txt", attributes: FILE_ATTRIBUTE_ARCHIVE }
+                HostDirEntry { name: "hidden.txt", attributes: FILE_ATTRIBUTE_HIDDEN }
+                HostDirEntry { name: "sym.exe", attributes: FILE_ATTRIBUTE_REPARSE_POINT }
+            ]
+        } else {
+            []
+        }
+    }
+    fn create_directory_all(_wp: str) -> u32 { ERROR_SUCCESS }
+    fn create_directory_one(_wp: str) -> u32 { ERROR_SUCCESS }
+    fn remove_directory_one(_wp: str) -> u32 { ERROR_SUCCESS }
+    fn delete_file_one(_wp: str) -> u32 { ERROR_SUCCESS }
+    fn write_new_file_excl(_folder: str, _full: str, data: [u8]) -> u32 {
+        let _ = wr_u64(cfg.page + 0x060u64, data.len())
+        if data.len() <= 0x800u64 { let _ = wr_bytes(cfg.page + 0x100u64, data) }
+        let _ = wr_u64(cfg.page + 0x3010u64, 1u64)
+        ERROR_SUCCESS
+    }
+    fn copy_file_excl(_s: str, _d: str) -> u32 { ERROR_SUCCESS }
+    fn verify_and_pin_pe64(abs_win: str) -> (bool, u32, u64) {
+        if ascii_eq_ci(abs_win, "C:\\Work\\app.exe") { (true, 0u32, 77u64) } else { (false, ERROR_BAD_EXE_FORMAT, 0u64) }
+    }
+    fn release_pe64_pin(pin_id: u64) {
+        if pin_id == 77u64 { let _ = wr_u64(cfg.page + 0x038u64, 1u64) }
+    }
+    fn is_notify_suspended() -> bool { false }
+    fn shell_change_notify_path(_ev: i32, _wp: str) {}
+    fn shell_notify_created(_wp: str, _is_dir: bool) {}
+
+    fn reg_create_key_volatile(_root: u64, _sub: str, _acc: u32) -> (u32, u64) { (ERROR_SUCCESS, 0x7777u64) }
+    fn reg_delete_key(_root: u64, sub: str) -> u32 {
+        if sub == "missing" { ERROR_FILE_NOT_FOUND } else { ERROR_SUCCESS }
+    }
+    fn reg_get_string(_root: u64, _sub: str, _val: Option<str>) -> Option<str> { .None }
+
+    fn mb_to_wide(codepage: u32, _flags: u32, bytes: [u8]) -> HostWideResult {
+        if codepage == 0u32 || codepage == 1252u32 || codepage == 65001u32 {
+            let s = utf8_lossy_bytes(bytes)
+            HostWideResult { ok: true, units: win32_rt_base.utf8_to_utf16_units(s) }
+        } else {
+            HostWideResult { ok: false, win32_error: ERROR_INVALID_PARAMETER }
+        }
+    }
+    fn wide_to_mb(codepage: u32, _flags: u32, units: [u16]) -> HostAnsiResult {
+        if codepage == 0u32 || codepage == 1252u32 || codepage == 65001u32 {
+            let s = utf16_units_to_str_lossy(units)
+            HostAnsiResult { ok: true, bytes: std.bytes.of_str(s) }
+        } else {
+            HostAnsiResult { ok: false, win32_error: ERROR_INVALID_PARAMETER }
+        }
+    }
+
+    fn call_com_slot(iface_va: u64, slot: u32, a0: u64, a1: u64, a2: u64, _a3: u64, _a4: u64) -> HostComCallResult {
+        // Fake IStream at 0x9100_0000
+        if iface_va == 0x9100_0000u64 {
+            if slot == 1u32 || slot == 2u32 { return HostComCallResult { ok: true, value: 1u64 } }
+            if slot == 4u32 {
+                // Write(pv, cb, pcbWritten)
+                let len = rd_u64(cfg.page + 0x900u64) ?? 0u64
+                if len + a1 > 0x7F0u64 { return HostComCallResult { ok: true, value: i32_to_u64(E_FAIL) } }
+                let _ = copy_mem(cfg.page + 0x910u64 + len, a0, a1)
+                let _ = wr_u64(cfg.page + 0x900u64, len + a1)
+                if a2 != 0u64 { let _ = wr_u32(a2, low_u32(a1)) }
+                return HostComCallResult { ok: true, value: 0u64 }
+            }
+            if slot == 3u32 {
+                // Read(pv, cb, pcbRead)
+                let len = rd_u64(cfg.page + 0x900u64) ?? 0u64
+                let pos = rd_u64(cfg.page + 0x908u64) ?? 0u64
+                let rem = sat_sub64(len, pos)
+                let take = if rem < a1 { rem } else { a1 }
+                if take > 0u64 { let _ = copy_mem(a0, cfg.page + 0x910u64 + pos, take) }
+                let _ = wr_u64(cfg.page + 0x908u64, pos + take)
+                if a2 != 0u64 { let _ = wr_u32(a2, low_u32(take)) }
+                return HostComCallResult { ok: true, value: if take == a1 { 0u64 } else { 1u64 } }
+            }
+        }
+        // Fake IItemNameLimits provider at cfg.page + 0x3100
+        if iface_va == cfg.page + 0x3100u64 {
+            if slot == 0u32 {
+                let _ = wr_u64(a1, iface_va)
+                return HostComCallResult { ok: true, value: 0u64 }
+            }
+            if slot == 1u32 { return HostComCallResult { ok: true, value: 2u64 } }
+            if slot == 2u32 {
+                let n = rd_u64(cfg.page + 0x3018u64) ?? 0u64
+                let _ = wr_u64(cfg.page + 0x3018u64, n + 1u64)
+                return HostComCallResult { ok: true, value: 1u64 }
+            }
+            if slot == 3u32 {
+                let vc = rd_u64(cfg.page + 0x3020u64) ?? 0u64
+                let _ = wr_u64(a0, vc)
+                let _ = wr_u64(a1, 0u64)
+                return HostComCallResult { ok: true, value: 0u64 }
+            }
+            if slot == 4u32 {
+                let _ = wr_i32(a1, 16i32)
+                return HostComCallResult { ok: true, value: 0u64 }
+            }
+        }
+        if slot == 2u32 {
+            let n = rd_u64(cfg.page + 0x3018u64) ?? 0u64
+            let _ = wr_u64(cfg.page + 0x3018u64, n + 1u64)
+            return HostComCallResult { ok: true, value: 0u64 }
+        }
+        HostComCallResult {}
+    }
+    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _i: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn ole_initialize() -> i32 { S_OK }
+    fn ole_uninitialize() {}
+    fn create_stream_on_hglobal(_h: u64, _d: bool) -> (i32, u64) { (S_OK, 0x9100_0000u64) }
+    fn release_stg_medium(_m: u64) {}
+    fn propvariant_clear(_pv: u64) -> i32 { E_NOTIMPL }
+    fn propvariant_copy(_dst: u64, _src: u64) -> i32 { E_NOTIMPL }
+    fn free_propvariant_array(_c: u32, _a: u64) -> i32 { S_OK }
+    fn init_propvariant_from_string(_t: str, _o: u64) -> i32 { E_NOTIMPL }
+    fn register_clipboard_format(name: str) -> u16 {
+        if name == "Shell IDList Array" { 0xC001u16 }
+        else if name == "FileName" { 0xC002u16 }
+        else if name == "FileNameW" { 0xC003u16 }
+        else { 0u16 }
+    }
+    fn drag_query_file_count(_hdrop: u64) -> u32 { 1u32 }
+    fn drag_query_file_path(_hdrop: u64, index: u32) -> Option<str> {
+        if index == 0u32 { .Some("C:\\Work\\note.txt") } else { .None }
+    }
+    fn sh_create_item_with_parent(_p: u64, _f: u64, _c: u64, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn sh_create_shell_item_array(_p: u64, _f: u64, _n: u32, _c: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn sh_get_file_sys_icon_index(_w: str, _a: u32) -> i32 { 3i32 }
+    fn assoc_query_open_command(ext: str, verb: str) -> Option<str> {
+        if ascii_eq_ci(ext, ".txt") && ascii_eq_ci(verb, "open") {
+            .Some("tool.exe \"%1\"")
+        } else {
+            .None
+        }
+    }
+    fn path_find_on_path_ex(name: str, _d: [str], _m: u32) -> Option<str> {
+        if ascii_eq_ci(name, "tool") || ascii_eq_ci(name, "tool.exe") {
+            .Some("C:\\Windows\\System32\\tool.exe")
+        } else {
+            .None
+        }
+    }
+    fn path_file_exists_def_ext(p: str, _m: u32) -> Option<str> {
+        if ascii_eq_ci(p, "C:\\Work\\app") { .Some("C:\\Work\\app.exe") } else { .None }
+    }
+    fn version_query_string(wp: str, field: str) -> Option<str> {
+        if ascii_eq_ci(wp, "C:\\Work\\app.exe") && field == "FileDescription" { .Some("Mock App") } else { .None }
+    }
+    fn property_handler_clsid(_w: str) -> (i32, [u8; 16]) { (NO_PROPERTY_HANDLER, [0u8; 16]) }
+    fn open_property_handler(_i: u64, _w: str, _c: [u8; 16], _rw: bool, _cr: u64, _iid: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_multiplex_store(_s: u64, _n: u32, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_delayed_multiplex_store(_f: u32, _fa: u64, _s: u64, _n: u32, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn property_list_reg_name(_fmtid: [u8; 16], _pid: u32) -> Option<str> { .None }
+    fn ps_get_property_desc_list_from_string(_t: str, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn is_library_file(w: str) -> bool { ascii_ends_with_ci(w, ".library-ms") }
+    fn localized_display_name(_w: str) -> Option<str> { .None }
+    fn redirect_csidl(_c: i32, _t: u64, _f: u32, _s: str) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_create_default(b: str, s: str, _c: u32) -> HostRedirectResult {
+        let t = trim_start_slashes(s).replace("/", "\\")
+        HostRedirectResult { hr: S_OK, path: .Some("$b\\$t") }
+    }
+    fn redirect_known(_g: str, _t: u64, _f: u32) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_named(_n: str) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_prepare_directory(_d: str) -> i32 { S_OK }
+    fn dsa_destroy(_hdsa: u64) -> bool {
+        let n = rd_u64(cfg.page + 0x020u64) ?? 0u64
+        let _ = wr_u64(cfg.page + 0x020u64, n + 1u64)
+        true
+    }
+    fn get_open_file_name_w(ofn_va: u64) -> i32 {
+        let _ = wr_u32(cfg.page + 0x050u64, rd_u32(ofn_va) ?? 0u32)
+        let _ = wr_u32(cfg.page + 0x054u64, rd_u32(ofn_va + 96u64) ?? 0u32)
+        let _ = wr_u64(cfg.page + 0x058u64, rd_u64(ofn_va + 8u64) ?? 0u64)
+        1i32
+    }
+    fn query_printer_status(name: str) -> HostPrinterStatus {
+        if name == "MockPDF" { HostPrinterStatus { ok: true, status: 0x10u32 } } else { HostPrinterStatus { ok: false, win32_error: ERROR_INVALID_PRINTER_NAME } }
+    }
+
+    fn is_window(hwnd: u64) -> bool {
+        (hwnd == 0x2001u64 && cfg.win_a_alive) || hwnd == 0x2002u64 || (cfg.tray_hwnd != 0u64 && hwnd == cfg.tray_hwnd)
+    }
+    fn desktop_hwnd() -> u64 { 0x1_0000u64 }
+    fn find_window_w(cls: str) -> u64 { if cls == "Shell_TrayWnd" { cfg.tray_hwnd } else { 0u64 } }
+    fn get_window_rect(hwnd: u64) -> Option<ShellRect> {
+        if cfg.tray_hwnd != 0u64 && hwnd == cfg.tray_hwnd {
+            .Some(ShellRect { left: 0i32, top: 680i32, right: 1280i32, bottom: 720i32 })
+        } else {
+            .None
+        }
+    }
+    fn get_window_ex_style(_h: u64) -> u32 { 8u32 }
+    fn set_window_topmost(_h: u64, _t: bool) -> bool { true }
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, _lp: u64) {
+        let n = rd_u64(cfg.page) ?? 0u64
+        let _ = wr_u64(cfg.page, n + 1u64)
+        let _ = wr_u64(cfg.page + 8u64, hwnd)
+        let _ = wr_u64(cfg.page + 16u64, msg.to_u64())
+        let _ = wr_u64(cfg.page + 24u64, wp)
+    }
+    fn send_message_w(_hwnd: u64, msg: u32, wp: u64, _lp: u64) -> i64 {
+        if msg == EM_LIMITTEXT {
+            let _ = wr_u64(cfg.page + 0x040u64, wp)
+            return 0i64
+        }
+        if msg == EM_GETLIMITTEXT {
+            return (rd_u64(cfg.page + 0x040u64) ?? 0u64).cast_signed()
+        }
+        0i64
+    }
+    fn monitor_primary_rect() -> ShellRect { ShellRect { right: 1280i32, bottom: 720i32 } }
+    fn monitor_rect_for_window(_h: u64) -> ShellRect { ShellRect { right: 1280i32, bottom: 720i32 } }
+    fn monitor_from_rect(_r: ShellRect, _f: u32) -> u64 { 0xA001u64 }
+    fn register_shell_hook_window(_h: u64) -> bool { true }
+    fn deregister_shell_hook_window(_h: u64) -> bool { true }
+    fn get_progman_window() -> u64 { 0u64 }
+    fn set_progman_window(h: u64) -> u64 { h }
+    fn get_taskman_window() -> u64 { 0u64 }
+    fn set_taskman_window(h: u64) -> u64 { h }
+    fn tile_windows(_p: u64, _b: u64, count: u32, _ch: u64) -> u16 { low_u16(count.to_u64()) }
+    fn get_edit_window(hwnd: u64) -> HostEditWindow {
+        if hwnd == 0x2001u64 && cfg.win_a_alive {
+            HostEditWindow { exists: true, generation: cfg.edit_gen, is_edit_class: true, thread_id: 42u32, text_units: [0x61u16, 0x62u16] }
+        } else {
+            HostEditWindow {}
+        }
+    }
+    fn set_edit_input_filter(_h: u64, has_a: bool, _a: [u16], _hd: bool, _d: [u16]) -> bool {
+        if has_a { let _ = wr_u64(cfg.page + 0x048u64, 1u64) }
+        true
+    }
+    fn get_menu_item_count(_hmenu: u64) -> i32 { rd_i32(cfg.page + 0x3000u64) ?? 0i32 }
+    fn get_menu_item_id(_hmenu: u64, _pos: i32) -> u32 { cfg.menu_item_id }
+    fn get_menu_item_info_w(_hmenu: u64, _item: u32, _by_pos: bool, mii_va: u64) -> bool {
+        let _ = wr_u32(mii_va + 8u64, 0u32)
+        let _ = wr_u32(mii_va + 16u64, 1u32)
+        let _ = wr_u64(mii_va + 24u64, 0u64)
+        true
+    }
+    fn insert_menu_w(_hmenu: u64, _pos: u32, _flags: u32, id: u64, _text: Option<str>) -> bool {
+        let c = rd_i32(cfg.page + 0x3000u64) ?? 0i32
+        let _ = wr_i32(cfg.page + 0x3000u64, c + 1i32)
+        let _ = wr_u32(cfg.page + 0x3008u64, low_u32(id))
+        true
+    }
+    fn insert_menu_item_w(_hmenu: u64, _pos: u32, _by_pos: bool, _mii_va: u64) -> bool { true }
+    fn delete_menu(_hmenu: u64, _pos: u32, _flags: u32) -> bool { true }
+    fn create_popup_menu() -> u64 { 0x6001u64 }
+    fn destroy_menu(_hmenu: u64) -> bool { true }
+    fn is_interactive() -> bool { cfg.interactive }
+    fn show_notice(_owner: u64, _title: str, _text: str, _flags: u32) -> bool {
+        if cfg.interactive {
+            let _ = wr_u64(cfg.page + 0x3028u64, 1u64)
+            true
+        } else {
+            false
+        }
+    }
+    fn run_shell_dialog(_o: u64, _t: u64, _p: u64, _tok: i64, _cb: bool) -> (bool, u32, i64) {
+        if cfg.allow_dialog { (true, 0u32, cfg.dialog_status) } else { (false, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION, -1i64) }
+    }
+    fn end_dialog(_h: u64, _r: i64) {}
+    fn get_dlg_item(_h: u64, id: i32) -> u64 { 0x4000u64 + id.cast_unsigned().to_u64() }
+    fn is_window_enabled(_h: u64) -> bool { true }
+    fn enable_window(_h: u64, _e: bool) {}
+    fn set_dlg_item_text(_h: u64, _id: i32, _t: str) {}
+    fn get_dlg_item_text(_h: u64, id: i32, _limit: u64) -> Option<str> {
+        if id == 100i32 { .Some("C:\\Work\\Sub") } else { .Some("*.txt") }
+    }
+}
+
+priv fn ascii_contains_ci(hay: str, needle: str) -> bool {
+    ascii_lower_str(hay).contains(ascii_lower_str(needle))
+}
+
+priv fn stat_mock(win_path: str) -> HostFileStat {
+    let p = trim_end_byte(win_path, 0x5Cu8)
+    if ascii_eq_ci(p, "C:") || ascii_eq_ci(p, "C:\\Work") || ascii_eq_ci(p, "C:\\Work\\Sub") || ascii_eq_ci(p, "C:\\Work\\Links") || ascii_eq_ci(p, "C:\\Windows") || ascii_eq_ci(p, "C:\\Windows\\System32") {
+        return HostFileStat { exists: true, is_dir: true, attributes: FILE_ATTRIBUTE_DIRECTORY }
+    }
+    if ascii_eq_ci(p, "C:\\Work\\app.exe") || ascii_eq_ci(p, "C:\\Windows\\System32\\tool.exe") {
+        return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE, size: 1024u64 }
+    }
+    if ascii_eq_ci(p, "C:\\Work\\note.txt") {
+        return HostFileStat { exists: true, is_file: true, attributes: FILE_ATTRIBUTE_ARCHIVE, size: 5u64 }
+    }
+    HostFileStat { win32_error: ERROR_FILE_NOT_FOUND }
+}
+
+test "shell32 core registration counts ordinals forwards and no clobber" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        let n = register_exports(mut reg)?
+        assert n == 363u64
+        assert ordinal_exports().len() == 120u64
+        assert forward_exports().len() == 69u64
+        let st = Shell32CoreState.new()
+        assert data_exports(st).is_empty()
+        for i in 0u32..194u32 { assert !export_uses_xmm(i) }
+
+        // Ordinal-only entries MUST NOT be registered as `.Name("#N")`.
+        let ord_only_list: [u16; 20] = [
+            58u16, 65u16, 93u16, 94u16, 95u16, 121u16, 123u16, 151u16, 172u16, 181u16,
+            184u16, 198u16, 243u16, 520u16, 521u16, 522u16, 523u16, 653u16, 704u16, 714u16
+        ]
+        for o in ord_only_list {
+            assert reg.contains_direct(SHELL32_DLL, .Ordinal(o))
+            assert !reg.contains_direct(SHELL32_DLL, .Name("#$o"))
+        }
+
+        // Dual named@ord points to same FnPtr VA.
+        let id_alloc = export_id_by_name("SHAlloc") ?? 999u32
+        assert id_alloc < 180u32
+        assert ordinal_for_id(id_alloc) == .Some(196u16)
+        assert export_id_by_ordinal(196u16) == .Some(id_alloc)
+        assert reg.resolve_name(SHELL32_DLL, "SHAlloc")? == reg.resolve_ordinal(SHELL32_DLL, 196u16)?
+
+        // Forward target sanity (#520 -> shlwapi.dll!SHAllocShared, ILGlobalFree@156 -> shell32.dll!ILFree).
+        assert reg.contains_direct(SHELL32_DLL, .Name("ILGlobalFree"))
+        assert reg.contains_direct(SHELL32_DLL, .Ordinal(156u16))
+        assert reg.contains_direct(SHELL32_DLL, .Name("GetFileNameFromBrowse"))
+        assert reg.contains_direct(SHELL32_DLL, .Name("Shell_MergeMenus"))
+
+        // Zero overlap with win32-com-shell & siblings; no-clobber sentinel.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        let sentinel = 0xFFFF_4000_0000_1230u64
+        reg2.register_export(SHELL32_DLL, .Ordinal(155u16), .FnPtr(sentinel))
+        reg2.register_export(SHELL32_DLL, .Name("ILFree"), .FnPtr(sentinel))
+        reg2.register_export(SHELL32_DLL, .Name("SHAlloc"), .FnPtr(sentinel))
+        let n2 = register_exports(mut reg2)?
+        assert n2 == 362u64
+        assert reg2.resolve_name(SHELL32_DLL, "SHAlloc")? == .FnPtr(sentinel)
+        assert reg2.resolve_ordinal(SHELL32_DLL, 155u16)? == .FnPtr(sentinel)
+        assert !reg.contains_direct(SHELL32_DLL, .Name("DragQueryPoint"))
+        assert !reg.contains_direct(SHELL32_DLL, .Name("ExtractIconEx"))
+        assert !reg.contains_direct(SHELL32_DLL, .Name("CommandLineToArgvW"))
+
+        // Error checks.
+        let r3 = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut r3, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut r3, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_exports_at(mut r3, std.u64.MAX - 8u64, 16u64)).is_err()
+
+        // Idempotent destroy.
+        st.destroy()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+test "shell32 core version guid paths urls and logical compare" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = test_alloc(8192u64)
+        let st = Shell32CoreState.new()
+        assert is_export_va(DISPATCH_BASE)
+        assert !is_export_va(DISPATCH_END)
+        assert !is_export_va(DISPATCH_BASE + 1u64)
+        assert is_com_va(COM_VTABLE_BASE)
+        assert !is_com_va(COM_VTABLE_END)
+
+        // DllGetVersion (unaligned 32-byte)
+        let dv = buf + 1u64
+        let _ = wr_u32(dv, 32u32)
+        let r = dispatch_by_name(mut st, "DllGetVersion", Win64Args { rcx: dv }) ?? 99u64
+        assert r == 0u64
+        assert (rd_u32(dv + 4u64) ?? 0u32) == 6u32
+        assert (rd_u32(dv + 12u64) ?? 0u32) == 2900u32
+        assert (rd_u32(dv + 16u64) ?? 0u32) == 2u32
+        let _ = wr_u32(dv, 12u32)
+        assert (dispatch_by_name(mut st, "DllGetVersion", Win64Args { rcx: dv }) ?? 0u64) == i32_to_u64(E_INVALIDARG)
+
+        // SHELL32.#704
+        let gstr = buf + 0x100u64
+        let gout = buf + 0x201u64
+        wr_w(gstr, "{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+        let id704 = export_id_by_ordinal(704u16) ?? 999u32
+        let va704 = export_va_by_id(id704) ?? 0u64
+        assert (dispatch_va(mut st, va704, Win64Args { rcx: gstr, rdx: gout }) ?? 0u64) == 1u64
+        assert rd_guid(gout) == .Some(IID_ISHELL_ITEM)
+        wr_w(gstr, "43826D1E-E718-42EE-BC55-A1E261C37BFE")
+        assert (dispatch_va(mut st, va704, Win64Args { rcx: gstr, rdx: gout }) ?? 1u64) == 0u64
+
+        // IsUserAnAdmin & SHQueryUserNotificationState
+        assert (dispatch_by_name(mut st, "IsUserAnAdmin", Win64Args.default()) ?? 0u64) == 1u64
+        assert (dispatch_by_name(mut st, "SHQueryUserNotificationState", Win64Args { rcx: buf + 0x300u64 }) ?? 1u64) == 0u64
+        assert (rd_u32(buf + 0x300u64) ?? 0u32) == 5u32
+
+        // PathCanonicalizeW / PathCombineW / PathMatchSpecW / PathIsExe / StrCmpLogicalW / StrStrIW
+        let p_in = buf + 0x400u64
+        let p_out = buf + 0x600u64
+        wr_w(p_in, "C:\\a\\b\\..\\c\\file.EXE")
+        assert shell_path_canonicalize_w(p_out, p_in) == TRUE_I32
+        assert rd_w(p_out) == "C:\\a\\c\\file.EXE"
+        assert shell_path_is_exe(p_out) == TRUE_I32
+        let spec = buf + 0x800u64
+        wr_w(spec, "*.txt;*.exe")
+        assert shell_path_match_spec_w(p_out, spec) == TRUE_I32
+        let s1 = buf + 0x900u64
+        let s2 = buf + 0xA00u64
+        wr_w(s1, "item2")
+        wr_w(s2, "item10")
+        assert shell_str_cmp_logical_w(s1, s2) < 0i32
+        wr_w(s1, "Hello World")
+        wr_w(s2, "world")
+        assert shell_str_str_iw(s1, s2) == s1 + 12u64
+
+        // ParseURLW / PathCreateFromUrlW / UrlEscapeW / UrlUnescapeW
+        let u_in = buf + 0xB00u64
+        let u_out = buf + 0xD00u64
+        let u_len = buf + 0xF00u64
+        wr_w(u_in, "file:///C:/Work/My%20File.txt")
+        let _ = wr_u32(u_len, 260u32)
+        assert shell_path_create_from_url_w(u_in, u_out, u_len, 0u32) == S_OK
+        assert rd_w(u_out) == "C:\\Work\\My File.txt"
+        wr_w(u_in, "https://example.com/a b")
+        let _ = wr_u32(u_len, 260u32)
+        assert shell_url_escape_w(u_in, u_out, u_len, 0u32) == S_OK
+        assert rd_w(u_out) == "https://example.com/a%20b"
+        let _ = wr_u32(u_len, 260u32)
+        assert shell_url_unescape_w(u_out, p_out, u_len, 0u32) == S_OK
+        assert rd_w(p_out) == "https://example.com/a b"
+
+        st.destroy()
+        test_free(buf, 8192u64)
+    }
+}
+
+test "shell32 core pidl stream shell item properties and dataobject" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = test_alloc(16384u64)
+        let buf = test_alloc(8192u64)
+        let cfg = default_mock(page)
+        provide { MockHost(cfg) } {
+            let st = Shell32CoreState.new()
+            let pw = buf + 0x000u64
+            let outw = buf + 0x200u64
+            wr_w(pw, "C:\\Work\\note.txt")
+            let pidl = shell_simple_id_list_from_path(mut st, pw)
+            assert pidl != 0u64
+            assert shell_il_get_size(st, pidl) > 40u32
+            assert shell_get_path_from_id_list_w(st, pidl, outw) == TRUE_I32
+            assert rd_w(outw) == "C:\\Work\\note.txt"
+            let clone = shell_il_clone(mut st, pidl)
+            assert shell_il_is_equal(st, pidl, clone) == TRUE_I32
+            assert shell_il_remove_last_id(clone) == TRUE_I32
+            assert shell_il_is_parent(st, clone, pidl, TRUE_I32) == TRUE_I32
+            let child = shell_il_find_child(st, clone, pidl)
+            assert child != 0u64
+
+            // ILSaveToStream / ILLoadFromStream
+            let loaded_ptr = buf + 0x400u64
+            assert shell_il_save_to_stream(mut st, 0x9100_0000u64, pidl) == S_OK
+            assert shell_il_load_from_stream(mut st, 0x9100_0000u64, loaded_ptr) == S_OK
+            let loaded = rd_u64(loaded_ptr) ?? 0u64
+            assert shell_il_is_equal(st, pidl, loaded) == TRUE_I32
+
+            // SHGetNameFromIDList
+            let name_ptr = buf + 0x410u64
+            assert shell_get_name_from_id_list(mut st, pidl, SIGDN_NORMALDISPLAY, name_ptr) == S_OK
+            assert rd_w(rd_u64(name_ptr) ?? 0u64) == "note.txt"
+
+            // SHLogILFromFSIL (#95)
+            wr_w(pw, "C:\\users\\tester\\Documents\\sub.txt")
+            let doc_pidl = shell_simple_id_list_from_path(mut st, pw)
+            let log_pidl = shell_log_il_from_fsil(mut st, doc_pidl)
+            assert log_pidl != 0u64
+            assert shell_get_path_from_id_list_w(st, log_pidl, outw) == TRUE_I32
+            assert rd_w(outw) == "C:\\users\\tester\\Documents\\sub.txt"
+
+            // IShellItem / IShellItem2 / IPersistIDList + temporary property + CLSID library
+            let iid_va = buf + 0x500u64
+            let obj_va = buf + 0x520u64
+            let _ = wr_guid(iid_va, IID_ISHELL_ITEM2)
+            assert shell_create_item_from_id_list(mut st, pidl, iid_va, obj_va) == S_OK
+            let item = rd_u64(obj_va) ?? 0u64
+            assert item != 0u64
+            let key_va = buf + 0x540u64
+            let pv_va = buf + 0x560u64
+            let _ = wr_bytes(key_va, raw_prop_key(FMTID_STORAGE, 12u32))
+            assert shell_item2_get_property(mut st, item, key_va, pv_va) == S_OK
+            assert (rd_u16(pv_va) ?? 0u16) == 21u16
+            assert (rd_u64(pv_va + 8u64) ?? 0u64) == 5u64
+            let _ = wr_u16(pv_va, 19u16)
+            let _ = wr_u32(pv_va + 8u64, 1234u32)
+            assert shell_set_temporary_property_for_item(mut st, item, key_va, pv_va) == S_OK
+            let pv_out = buf + 0x580u64
+            assert get_temporary_property_for_item(mut st, item, key_va, pv_out) == S_OK
+            assert (rd_u32(pv_out + 8u64) ?? 0u32) == 1234u32
+            // SHGetIDListFromObject
+            assert shell_get_id_list_from_object(mut st, item, loaded_ptr) == S_OK
+            assert shell_il_is_equal(st, pidl, rd_u64(loaded_ptr) ?? 0u64) == TRUE_I32
+            // Library file GetCLSID
+            wr_w(pw, "C:\\Work\\docs.library-ms")
+            assert shell_create_item_from_parsing_name(mut st, pw, 0u64, iid_va, obj_va) == S_OK
+            let lib_item = rd_u64(obj_va) ?? 0u64
+            let _ = wr_bytes(key_va, raw_prop_key(FMTID_PARSING_NAME, 6u32))
+            assert shell_item2_get_clsid(st, lib_item, key_va, buf + 0x5A0u64) == S_OK
+            assert rd_guid(buf + 0x5A0u64) == .Some(CLSID_LIBRARY_FOLDER)
+            // CLSID_ShellItem aggregation check
+            assert shell_item_create_instance(mut st, CLSID_SHELL_ITEM, IID_ISHELL_ITEM, 1u64, obj_va) == .Some(CLASS_E_NOAGGREGATION)
+            assert shell_item_create_instance(mut st, CLSID_SHELL_ITEM, IID_ISHELL_ITEM, 0u64, obj_va) == .Some(S_OK)
+
+            // Window property store + forget_window_properties
+            let _ = wr_guid(iid_va, IID_IPROPERTY_STORE)
+            assert shell_get_property_store_for_window(mut st, 0x2001u64, iid_va, obj_va) == S_OK
+            let ws = rd_u64(obj_va) ?? 0u64
+            assert store_set_value(mut st, ws, key_va, pv_va) == S_OK
+            assert store_get_count(mut st, ws, buf + 0x5C0u64) == S_OK
+            assert (rd_u32(buf + 0x5C0u64) ?? 0u32) == 1u32
+            forget_window_properties(mut st, 0x2001u64)
+            assert store_get_count(mut st, ws, buf + 0x5C0u64) == hresult_from_win32(ERROR_INVALID_WINDOW_HANDLE)
+            let _ = store_release(mut st, ws)
+
+            // SHCreateStdEnumFmtEtc (shell=true Skip)
+            let fmts = buf + 0x600u64
+            let _ = wr_bytes(fmts, make_formatetc_hglobal(1u16))
+            let _ = wr_bytes(fmts + 32u64, make_formatetc_hglobal(15u16))
+            assert shell_create_std_enum_fmt_etc(mut st, 2u32, fmts, obj_va) == S_OK
+            let en = rd_u64(obj_va) ?? 0u64
+            assert format_enum_skip(mut st, en, 2u32) == S_FALSE
+            assert format_enum_skip(mut st, en, 1u32) == S_OK
+            assert format_enum_reset(mut st, en) == S_OK
+            let _ = format_enum_release(mut st, en)
+
+            // SHCreateDataObject & SHGetItemFromDataObject & SHCreateLinks (#172)
+            let arr = buf + 0x680u64
+            let _ = wr_u64(arr, child)
+            let _ = wr_guid(iid_va, IID_IDATA_OBJECT)
+            assert shell_create_data_object(mut st, clone, 1u32, arr, 0u64, iid_va, obj_va) == S_OK
+            let dobj = rd_u64(obj_va) ?? 0u64
+            let _ = wr_guid(iid_va, IID_ISHELL_ITEM)
+            let item2_va = buf + 0x690u64
+            assert shell_get_item_from_data_object(mut st, dobj, DOGIF_ONLY_IF_ONE, iid_va, item2_va) == S_OK
+            assert shell_get_id_list_from_object(mut st, rd_u64(item2_va) ?? 0u64, loaded_ptr) == S_OK
+            assert shell_il_is_equal(st, pidl, rd_u64(loaded_ptr) ?? 0u64) == TRUE_I32
+            let dest_a = buf + 0x6A0u64
+            wr_a(dest_a, "C:\\Work\\Links")
+            let link_out = buf + 0x700u64
+            assert shell_create_links(mut st, 0u64, dest_a, dobj, 0u32, link_out) == S_OK
+            let lbytes = rd_u64(page + 0x060u64) ?? 0u64
+            assert lbytes > 0x52u64
+            assert (rd_u32(page + 0x100u64) ?? 0u32) == 0x4Cu32
+            let _ = data_obj_release(mut st, dobj)
+            st.destroy_with_host()
+        }
+        test_free(buf, 8192u64)
+        test_free(page, 16384u64)
+    }
+}
+
+test "shell32 core wine paths exec140 runas appbar edit mappings menu ui" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = test_alloc(16384u64)
+        let buf = test_alloc(8192u64)
+        let cfg = default_mock(page)
+        provide { MockHost(cfg) } {
+            let st = Shell32CoreState.new()
+            assert !local_component("CON")
+            assert !local_component("PRN.txt")
+            assert !local_component("COM\u{00B9}")
+            assert !local_component("LPT\u{00B3}")
+            assert local_component("ok.txt")
+
+            // CheckEscapesW
+            let ew = buf + 0x001u64
+            wr_w(ew, "a b")
+            assert shell_check_escapes_w(ew, 5u32) == 3u32
+            assert shell_check_escapes_w(ew, 6u32) == 5u32
+            assert rd_w(ew) == "\"a b\""
+
+            // ParseField (#58)
+            let pf = buf + 0x100u64
+            let po = buf + 0x200u64
+            wr_w(pf, "key = one , two")
+            assert shell_parse_field(pf, 0u32, po, 32u32) == 1u32
+            assert rd_w(po) == "key"
+            assert shell_parse_field(pf, 2u32, po, 32u32) == 1u32
+            assert rd_w(po) == "two"
+
+            // DriveType / IsNetDrive / SheGetDirW / SHValidateUNC
+            assert shell_drive_type(2i32) == 3i32
+            assert shell_is_net_drive(13i32) == 1i32
+            assert shell_drive_type(99i32) == DRIVE_NO_ROOT_DIR
+            assert she_get_dir_impl(0u32, po, true) == ERROR_SUCCESS
+            assert rd_w(po) == "C:\\Work"
+            wr_w(po, "\\\\srv\\share\\f.txt")
+            assert shell_validate_unc(0u64, po, VALIDATEUNC_CONNECT) == TRUE_I32
+            assert rd_w(po) == "N:\\f.txt"
+
+            // SHEvaluateSystemCommandTemplate / PathProcessCommand / FindExecutableW
+            wr_w(pf, "tool.exe /q %1")
+            assert shell_evaluate_system_command_template(mut st, pf, buf + 0x300u64, buf + 0x308u64, buf + 0x310u64) == S_OK
+            assert rd_w(rd_u64(buf + 0x300u64) ?? 0u64) == "C:\\Windows\\System32\\tool.exe"
+            assert rd_w(rd_u64(buf + 0x310u64) ?? 0u64) == "/q %1"
+            wr_w(pf, "C:\\Work\\note.txt")
+            assert shell_find_executable_impl(pf, 0u64, po, true) == 33u64
+            assert rd_w(po) == "C:\\Windows\\System32\\tool.exe"
+
+            // RealShellExecuteExW (stack args + lpReturn untouched)
+            let f_va = buf + 0x400u64
+            let d_va = buf + 0x480u64
+            let ret_va = buf + 0x500u64
+            let h_va = buf + 0x520u64
+            wr_w(f_va, "app.exe")
+            wr_w(d_va, "C:\\Work")
+            let _ = wr_u64(ret_va, 0xCAFE_BABEu64)
+            let stack = buf + 0x600u64
+            // rsp + 0x20 = arg 4 (dir), 5 (return), 6 (title), 7 (reserved), 8 (show), 9 (lphProcess), 10 (flags)
+            let _ = wr_u64(stack + 0x20u64, d_va)
+            let _ = wr_u64(stack + 0x28u64, ret_va)
+            let _ = wr_u64(stack + 0x30u64, 0u64)
+            let _ = wr_u64(stack + 0x38u64, 0u64)
+            let _ = wr_u64(stack + 0x40u64, 1u64)
+            let _ = wr_u64(stack + 0x48u64, h_va)
+            let _ = wr_u64(stack + 0x50u64, EXEC_NO_CONSOLE.to_u64())
+            let args = Win64Args.from_host_call(0u64, 0u64, f_va, 0u64, stack)
+            assert (dispatch_by_name_with_host(mut st, "RealShellExecuteExW", args) ?? 0u64) == SE_SUCCESS_HINSTANCE
+            assert (rd_u64(h_va) ?? 0u64) == 0x101u64
+            assert (rd_u64(ret_va) ?? 0u64) == 0xCAFE_BABEu64
+            assert (rd_u64(page + 0x038u64) ?? 0u64) == 1u64
+            // Unknown flags fail
+            let _ = wr_u64(stack + 0x50u64, 0x80u64)
+            assert (dispatch_by_name_with_host(mut st, "RealShellExecuteExW", args) ?? 99u64) == SE_ERR_ACCESSDENIED
+            // Symlink rejected
+            let _ = wr_u64(stack + 0x50u64, 0u64)
+            wr_w(f_va, "sym.exe")
+            assert (dispatch_by_name_with_host(mut st, "RealShellExecuteExW", args) ?? 99u64) == SE_ERR_ACCESSDENIED
+
+            // SHCreateProcessAsUserW
+            let pi = buf + 0x700u64
+            let _ = wr_u32(pi, 88u32)
+            wr_w(f_va, "C:\\Work\\app.exe")
+            let _ = wr_u64(pi + 16u64, f_va)
+            let _ = wr_u64(pi + 40u64, 0x5555u64)
+            assert shell_create_process_as_user_w(pi) == FALSE_I32
+            assert last_error() == ERROR_PRIVILEGE_NOT_HELD
+
+            // SHAppBarMessage + forget_appbar
+            let abd = buf + 0x801u64
+            let _ = wr_u32(abd, 48u32)
+            let _ = wr_u64(abd + 8u64, 0x2001u64)
+            let _ = wr_u32(abd + 16u64, 0x8100u32)
+            let _ = wr_u32(abd + 20u64, 3u32)
+            assert shell_app_bar_message(mut st, ABM_NEW, abd) == 1u64
+            assert shell_app_bar_message(mut st, ABM_NEW, abd) == 0u64
+            let _ = wr_u64(abd + 8u64, 0x2002u64)
+            assert shell_app_bar_message(mut st, ABM_NEW, abd) == 1u64
+            let _ = wr_u64(abd + 8u64, 0x2001u64)
+            let _ = wr_rect(abd + 24u64, ShellRect { left: 0i32, top: 580i32, right: 800i32, bottom: 600i32 })
+            assert shell_app_bar_message(mut st, ABM_SETPOS, abd) == 1u64
+            assert (rd_u64(page) ?? 0u64) == 1u64
+            let _ = wr_u64(abd + 8u64, 0x2002u64)
+            let _ = wr_rect(abd + 24u64, ShellRect { left: 0i32, top: 550i32, right: 800i32, bottom: 600i32 })
+            assert shell_app_bar_message(mut st, ABM_QUERYPOS, abd) == 1u64
+            assert (rd_rect(abd + 24u64) ?? ShellRect {}).bottom == 580i32
+            forget_appbar(mut st, 0x2001u64)
+            let _ = wr_rect(abd + 24u64, ShellRect { left: 0i32, top: 550i32, right: 800i32, bottom: 600i32 })
+            assert shell_app_bar_message(mut st, ABM_QUERYPOS, abd) == 1u64
+            assert (rd_rect(abd + 24u64) ?? ShellRect {}).bottom == 600i32
+
+            // SHLimitInputEdit@747
+            let vtbl = page + 0x3200u64
+            for s in 0u64..5u64 { let _ = wr_u64(vtbl + s * 8u64, 0x1_0000u64) }
+            let prov = page + 0x3100u64
+            let _ = wr_u64(prov, vtbl)
+            let vc_va = page + 0x3300u64
+            wr_w(vc_va, "0123456789")
+            let _ = wr_u64(page + 0x3020u64, vc_va)
+            assert shell_limit_input_edit(mut st, 0x2001u64, prov) == S_OK
+            assert (rd_u64(page + 0x040u64) ?? 0u64) == 16u64
+            assert (rd_u64(page + 0x048u64) ?? 0u64) == 1u64
+
+            // SHFreeNameMappings + paths_multistring
+            let s_va = alloc_internal(mut st, 8u64)
+            register_name_mapping(mut st, 0xBEEFu64, [s_va], true)
+            shell_free_name_mappings(mut st, 0xBEEFu64)
+            assert (rd_u64(page + 0x020u64) ?? 0u64) == 1u64
+            shell_free_name_mappings(mut st, 0xBEEFu64)
+            assert (rd_u64(page + 0x020u64) ?? 0u64) == 1u64
+            wr_a(buf + 0x900u64, "a")
+            wr_a(buf + 0x902u64, "b")
+            let _ = wr_u8(buf + 0x904u64, 0u8)
+            let (ms, mc) = paths_multistring(buf + 0x900u64, false)
+            assert mc == ERROR_SUCCESS && ms.len() == 2u64 && ms[0] == "a" && ms[1] == "b"
+
+            // GetFileNameFromBrowse@63 & Shell_MergeMenus@67
+            assert shell_get_file_name_from_browse(mut st, 0x2001u64, buf + 0xA00u64, 260u32, 0u64, 0u64, 0u64, 0u64) == 1i32
+            assert (rd_u32(page + 0x050u64) ?? 0u32) == 152u32
+            assert (rd_u32(page + 0x054u64) ?? 0u32) == OFN_BROWSE_FLAGS
+            let _ = wr_i32(page + 0x3000u64, 1i32)
+            assert shell_merge_menus(mut st, 0x10u64, 0x20u64, 0u32, 200u32, 250u32, MM_ADDSEPARATOR) == 202u32
+
+            // SHFind_InitMenuPopup@149 & IContextMenu
+            let _ = wr_i32(page + 0x3000u64, 0i32)
+            let cm = shell_find_init_menu_popup(mut st, 0x30u64, 0u64, 0x200u32, 0x210u32)
+            assert cm != 0u64
+            assert search_menu_get_cmd_str(0u64, 4u32, 0u64, po, 8u32) == S_OK
+            assert rd_w(po) == "find"
+            assert search_menu_get_cmd_str(1u64, 6u32, 0u64, 0u64, 0u32) == S_FALSE
+            let _ = search_menu_release(mut st, cm)
+
+            // SHFindComputer / SHFindFiles / SHBrowseForFolder fail-closed
+            assert shell_find_computer(mut st, 0u64, 0u64) == FALSE_I32
+            assert shell_find_files(mut st, 0u64, buf) == FALSE_I32
+            assert last_error() == ERROR_NOT_SUPPORTED
+            assert shell_browse_for_folder_impl(mut st, 0u64, true) == 0u64
+
+            // Misc legacy exports
+            shell_flush_sf_cache()
+            assert shell_local_alloc(0x40u32, 16u64) == 0x8000_0010u64
+            assert shell_local_free(0x8000_0010u64) == 0u64
+            assert shell_local_realloc(0x8000_0010u64, 32u64, 0u32) == 0x8100_0020u64
+            assert shell_invalidate_drive_type(99i32) == 0i32 && last_error() == ERROR_INVALID_PARAMETER
+            assert shell_abort_invoke_command() == S_FALSE
+            assert shell32_243(0u32, 0u32) == FALSE_I32
+            assert shell_load_ole(mut st, 0u64) == S_OK
+            assert shell_register_shell_hook(0x2001u64, 1u32) == TRUE_I32
+            assert shell_arrange_windows(0u64, 0u32, 0u64, 0u16, 0u64) == 0u16
+            assert shell_create_session_key(0x20019u32, buf + 0xB00u64) == S_OK
+            wr_w(po, "%TMP%\\x")
+            assert shell_do_environment_subst_w(po, 64u32) == (0x1_0000u32 | 10u32)
+            assert rd_w(po) == "C:\\Temp\\x"
+            assert shell_is_lfn_drive_w(0u64) == TRUE_I32
+            assert shell_path_is_temporary_w(po) == TRUE_I32
+
+            st.destroy_with_host()
+        }
+        test_free(buf, 8192u64)
+        test_free(page, 16384u64)
+    }
+}

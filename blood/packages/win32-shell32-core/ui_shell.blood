@@ -1,0 +1,1191 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_browse,wine_inspect,
+// wine_link,wine_search,wine_dialog}.rs (adapted from Wine 12.0-rc2
+// dlls/shell32/{brsfolder,shlfolder,shellord,shlmenu}.c and include/shlobj.h,
+// LGPL-2.1-or-later).
+// Copyright 1998-2000 Juergen Schmied, and the Wine project authors.
+
+/// Shell inspection, shortcut creation, folder browser, file/computer search,
+/// search context menu (`IContextMenu`, 6 slots at `VT_MENU_BASE`), and
+/// in-memory `DLGTEMPLATE` + `DialogProc` (`VT_DIALOG_PROC = 66`):
+/// `SHObjectProperties@178`, `SHMultiFileProperties@716`, `SHCreateLinks`
+/// (`#172`), `SHBrowseForFolder{A,W}`, `SHFindFiles@90`, `SHFindComputer@91`,
+/// and `SHFind_InitMenuPopup@149`.
+namespace win32_shell32_core
+
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const EM_LIMITTEXT: u32 = 0x00C5u32
+pub const EM_GETLIMITTEXT: u32 = 0x00D5u32
+
+pub const BIF_RETURNONLYFSDIRS: u32 = 0x0001u32
+pub const BIF_VALIDATE: u32 = 0x0020u32
+pub const BIF_BROWSEINCLUDEFILES: u32 = 0x4000u32
+pub const BFFM_INITIALIZED: u32 = 1u32
+pub const BFFM_SELCHANGED: u32 = 2u32
+pub const BFFM_SETSTATUSTEXTA: u32 = 0x0464u32
+pub const BFFM_ENABLEOK: u32 = 0x0465u32
+pub const BFFM_SETSELECTIONA: u32 = 0x0466u32
+pub const BFFM_SETSELECTIONW: u32 = 0x0467u32
+pub const BFFM_SETSTATUSTEXTW: u32 = 0x0468u32
+pub const BFFM_SETOKTEXT: u32 = 0x0469u32
+
+pub const SHCL_PREFIX: u32 = 1u32
+pub const SHCL_DESKTOP: u32 = 2u32
+
+pub const SEARCH_MAX_ENTRIES: u64 = 4096u64
+pub const SEARCH_MAX_DIRS: u64 = 256u64
+pub const SEARCH_MAX_RESULTS: u64 = 512u64
+
+pub fn valid_shell_owner(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if hwnd != 0u64 && !Shell32CoreHost.is_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// FileInfo (`wine_inspect.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct ShellFileInfo {
+    pub code: u32 = ERROR_SUCCESS
+    pub name: str = ""
+    pub attributes: u32 = 0u32
+    pub is_dir: bool = false
+    pub size: u64 = 0u64
+    pub creation_ft: u64 = 0u64
+    pub access_ft: u64 = 0u64
+    pub write_ft: u64 = 0u64
+}
+
+pub fn read_shell_file_info(raw: str) -> ShellFileInfo needs { Shell32CoreHost } {
+    if raw.is_empty() || find_byte(raw, 0x25u8).is_some() || is_unc_path(raw)
+        || win32_rt_base.utf16_code_unit_len(raw) >= MAX_PATH_CHARS
+    {
+        return ShellFileInfo { code: ERROR_INVALID_NAME }
+    }
+    let name = absolute_win_path(raw)
+    if !valid_mutation_path(name) || win32_rt_base.utf16_code_unit_len(name) >= MAX_PATH_CHARS {
+        return ShellFileInfo { code: ERROR_INVALID_NAME }
+    }
+    let mc = Shell32CoreHost.check_local_mount(name, false)
+    if !mc.ok {
+        return ShellFileInfo { code: if mc.win32_error != 0u32 { mc.win32_error } else { ERROR_PATH_NOT_FOUND } }
+    }
+    let st = Shell32CoreHost.stat_path(name)
+    if !st.exists {
+        return ShellFileInfo { code: if st.win32_error != 0u32 { st.win32_error } else { ERROR_FILE_NOT_FOUND } }
+    }
+    if st.is_symlink || (!st.is_dir && !st.is_file) || (st.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        return ShellFileInfo { code: ERROR_ACCESS_DENIED }
+    }
+    let attrs = if st.attributes != 0u32 {
+        st.attributes
+    } else if st.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE
+    }
+    ShellFileInfo {
+        code: ERROR_SUCCESS
+        name
+        attributes: attrs
+        is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        size: st.size
+        creation_ft: st.creation_ft
+        access_ft: st.access_ft
+        write_ft: st.write_ft
+    }
+}
+
+pub fn describe_shell_file_info(info: ShellFileInfo) -> str {
+    let lines: Vec<str> = []
+    let kind = if info.is_dir { "Folder" } else { "File" }
+    lines.push("$kind    ${info.name}")
+    if !info.is_dir {
+        lines.push("Size    ${info.size} bytes")
+    }
+    if (info.attributes & FILE_ATTRIBUTE_READONLY) != 0u32 { lines.push("Read-only") }
+    if (info.attributes & FILE_ATTRIBUTE_HIDDEN) != 0u32 { lines.push("Hidden") }
+    if (info.attributes & FILE_ATTRIBUTE_SYSTEM) != 0u32 { lines.push("System") }
+    if (info.attributes & FILE_ATTRIBUTE_ARCHIVE) != 0u32 { lines.push("Archive") }
+    std.text.join(lines, "\r\n")
+}
+
+pub fn format_hex_u32_08(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    b.push_str("0x")
+    let shift: u32 = 28u32
+    for _ in 0u64..8u64 {
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        b.push_byte(digits.byte(nib))
+        if shift >= 4u32 { shift -= 4u32 }
+    }
+    (try b.to_str()).ok() ?? "0x00000000"
+}
+
+pub fn shell_object_properties(
+    owner: u64,
+    kind: u32,
+    obj_va: u64,
+    page_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !valid_shell_owner(owner) { return FALSE_I32 }
+    if kind != 1u32 && kind != 2u32 && kind != 4u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let (name, nc) = read_text(obj_va, true, MAX_PATH_CHARS)
+    if nc != ERROR_SUCCESS { return fail_bool(nc) }
+    let (page_opt, pc) = read_optional_text(page_va, true, COMMAND_LIMIT)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    if page_opt is .Some(p) {
+        if !p.is_empty() && !ascii_eq_ci(p, "General") {
+            return fail_bool(ERROR_NOT_SUPPORTED)
+        }
+    }
+    let text = if kind == 1u32 {
+        if name.is_empty() || str_contains_any_byte(name, 0x2Cu8, 0x5Cu8) {
+            return fail_bool(ERROR_INVALID_PRINTER_NAME)
+        }
+        let ps = Shell32CoreHost.query_printer_status(name)
+        if !ps.ok { return fail_bool(if ps.win32_error != 0u32 { ps.win32_error } else { ERROR_INVALID_PRINTER_NAME }) }
+        let hex = format_hex_u32_08(ps.status)
+        "Printer    $name\r\nStatus    $hex"
+    } else if kind == 2u32 {
+        let info = read_shell_file_info(name)
+        if info.code != ERROR_SUCCESS { return fail_bool(info.code) }
+        describe_shell_file_info(info)
+    } else {
+        let vr = Shell32CoreHost.volume_first_mount_path(name)
+        if !vr.ok { return fail_bool(if vr.win32_error != 0u32 { vr.win32_error } else { ERROR_PATH_NOT_FOUND }) }
+        let first = vr.value
+        if first.is_empty() { return fail_bool(ERROR_PATH_NOT_FOUND) }
+        let fi = read_shell_file_info(first)
+        if fi.code != ERROR_SUCCESS || !fi.is_dir { return fail_bool(if fi.code != ERROR_SUCCESS { fi.code } else { ERROR_PATH_NOT_FOUND }) }
+        let ds = Shell32CoreHost.get_disk_free_space(.Some(first.clone()))
+        if !ds.ok { return fail_bool(ERROR_PATH_NOT_FOUND) }
+        "Volume    $first\r\nCapacity    ${ds.total} bytes\r\nFree space    ${ds.free} bytes"
+    }
+    bool_to_i32(Shell32CoreHost.show_notice(owner, "Properties", text, 0u32))
+}
+
+pub fn shell_multi_file_properties(
+    mut state: Shell32CoreState,
+    object: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if flags != 0u32 { return E_INVALIDARG }
+    let (hr, names) = selected_paths_from_data_object(mut state, object, 4096u64)
+    if hr < 0i32 { return hr }
+    if names.is_empty() { return E_INVALIDARG }
+    let total_size: u64 = 0u64
+    let files: u64 = 0u64
+    let folders: u64 = 0u64
+    for p in names {
+        let info = read_shell_file_info(p)
+        if info.code != ERROR_SUCCESS { return hresult_from_win32(info.code) }
+        if info.is_dir {
+            folders += 1u64
+        } else {
+            files += 1u64
+            let .Some(s) = checked_add64(total_size, info.size) else {
+                return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW)
+            }
+            total_size = s
+        }
+    }
+    let text = "Files    $files\r\nFolders    $folders\r\nSelected file size    $total_size bytes"
+    if Shell32CoreHost.show_notice(0u64, "Properties", text, 0u32) {
+        S_OK
+    } else if !Shell32CoreHost.is_interactive() {
+        hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    } else {
+        E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHCreateLinks (#172)
+// ---------------------------------------------------------------------------
+
+pub fn encode_shllink_bytes(info: ShellFileInfo) -> (i32, Vec<u8>) {
+    let .Some(target) = build_pidl_bytes_for_path(
+        info.name,
+        info.is_dir,
+        low_u32(info.size),
+        low_u16(info.attributes.to_u64()),
+    ) else {
+        return (E_INVALIDARG, [])
+    }
+    if target.len() > std.u16.MAX.to_u64() { return (E_INVALIDARG, []) }
+    let link: Vec<u8> = Vec.with_capacity(0x4Cu64 + 2u64 + target.len() + 4u64)
+    push_u32_le_vec(mut link, 0x4Cu32)
+    let cb = CLSID_SHELL_LINK.to_le_bytes()
+    for i in 0u64..16u64 { link.push(cb[i]) }
+    push_u32_le_vec(mut link, 0x81u32)
+    push_u32_le_vec(mut link, info.attributes)
+    push_u32_le_vec(mut link, low_u32(info.creation_ft))
+    push_u32_le_vec(mut link, low_u32(info.creation_ft >> 32))
+    push_u32_le_vec(mut link, low_u32(info.access_ft))
+    push_u32_le_vec(mut link, low_u32(info.access_ft >> 32))
+    push_u32_le_vec(mut link, low_u32(info.write_ft))
+    push_u32_le_vec(mut link, low_u32(info.write_ft >> 32))
+    push_u32_le_vec(mut link, low_u32(info.size))
+    push_u32_le_vec(mut link, 0u32)
+    push_u32_le_vec(mut link, 1u32)
+    for _ in 0u64..12u64 { link.push(0u8) }
+    push_u16_le_vec(mut link, low_u16(target.len()))
+    push_slice_vec(mut link, target)
+    push_u32_le_vec(mut link, 0u32)
+    (S_OK, move link)
+}
+
+pub fn shell_create_links(
+    mut state: Shell32CoreState,
+    owner: u64,
+    dir_va: u64,
+    object: u64,
+    flags: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !valid_shell_owner(owner) { return hresult_from_win32(last_error()) }
+    if (flags & (0xFFFF_FFFFu32 ^ (SHCL_PREFIX | SHCL_DESKTOP))) != 0u32 { return E_INVALIDARG }
+    if result_va != 0u64 && !writable(result_va, 8u64) { return E_POINTER }
+    let folder = if (flags & SHCL_DESKTOP) != 0u32 {
+        let .Some(p) = current_folder(0x10i32) else { return hresult_from_win32(ERROR_PATH_NOT_FOUND) }
+        p
+    } else {
+        let (s, c) = read_text(dir_va, false, MAX_PATH_CHARS)
+        if c != ERROR_SUCCESS || s.is_empty() { return E_INVALIDARG }
+        s
+    }
+    let (phr, paths) = selected_paths_from_data_object(mut state, object, 1u64)
+    if phr < 0i32 { return phr }
+    if paths.len() != 1u64 { return E_INVALIDARG }
+    let dir_info = read_shell_file_info(folder)
+    if dir_info.code != ERROR_SUCCESS { return hresult_from_win32(dir_info.code) }
+    if !dir_info.is_dir { return hresult_from_win32(ERROR_DIRECTORY) }
+    let input = read_shell_file_info(paths[0].clone())
+    if input.code != ERROR_SUCCESS { return hresult_from_win32(input.code) }
+    let nli_flags = if (flags & SHCL_PREFIX) != 0u32 { SHGNLI_PREFIXNAME } else { 0u32 }
+    let (link_path, must_copy, nc) = compute_new_link_name(state, false, input.name, 0u64, dir_info.name, nli_flags)
+    if nc != ERROR_SUCCESS { return hresult_from_win32(nc) }
+    if must_copy { return E_NOTIMPL }
+    let (ehr, data) = encode_shllink_bytes(input)
+    if ehr < 0i32 { return ehr }
+    let id_va: u64 = 0u64
+    if result_va != 0u64 {
+        if !writable(result_va, 8u64) { return E_POINTER }
+        let .Some(bytes) = build_pidl_bytes_for_path(link_path, false, low_u32(data.len()), 0x20u16) else {
+            return E_INVALIDARG
+        }
+        id_va = cotask_alloc_bytes(mut state, bytes)
+        if id_va == 0u64 { return E_OUTOFMEMORY }
+    }
+    let wc = Shell32CoreHost.write_new_file_excl(dir_info.name, link_path, data)
+    if wc != ERROR_SUCCESS {
+        shell_il_free_inner(mut state, id_va)
+        return hresult_from_win32(wc)
+    }
+    if result_va != 0u64 { let _ = wr_u64(result_va, id_va) }
+    Shell32CoreHost.shell_notify_created(link_path, false)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Dialog template builder (`DLGTEMPLATE` / `DLGITEMTEMPLATE`)
+// ---------------------------------------------------------------------------
+
+pub struct DialogLayout {
+    pub data: Vec<u8>
+    pub count: u16
+}
+
+pub fn dialog_layout_new(title: str, width: u16, height: u16) -> DialogLayout {
+    let data: Vec<u8> = Vec.with_capacity(256u64)
+    let style: u32 = 0x8000_0000u32 | 0x00C0_0000u32 | 0x0008_0000u32 | 0x80u32
+    push_u32_le_vec(mut data, style)
+    push_u32_le_vec(mut data, 0u32)
+    push_u16_le_vec(mut data, 0u16)
+    push_u16_le_vec(mut data, 32u16)
+    push_u16_le_vec(mut data, 28u16)
+    push_u16_le_vec(mut data, width)
+    push_u16_le_vec(mut data, height)
+    push_u16_le_vec(mut data, 0u16)
+    push_u16_le_vec(mut data, 0u16)
+    let tw = win32_rt_base.utf8_to_utf16_units(title)
+    for i in 0u64..tw.len() { push_u16_le_vec(mut data, tw[i]) }
+    push_u16_le_vec(mut data, 0u16)
+    DialogLayout { data: move data, count: 0u16 }
+}
+
+pub fn dialog_layout_ctrl(
+    mut layout: DialogLayout,
+    cls: u16,
+    id: i32,
+    style: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    text: str,
+) {
+    while (layout.data.len() % 4u64) != 0u64 { layout.data.push(0u8) }
+    push_u32_le_vec(mut layout.data, 0x4000_0000u32 | 0x1000_0000u32 | style)
+    push_u32_le_vec(mut layout.data, 0u32)
+    push_u16_le_vec(mut layout.data, x)
+    push_u16_le_vec(mut layout.data, y)
+    push_u16_le_vec(mut layout.data, w)
+    push_u16_le_vec(mut layout.data, h)
+    push_u16_le_vec(mut layout.data, low_u16(id.cast_unsigned().to_u64()))
+    push_u16_le_vec(mut layout.data, 0xFFFFu16)
+    push_u16_le_vec(mut layout.data, cls)
+    let tw = win32_rt_base.utf8_to_utf16_units(text)
+    for i in 0u64..tw.len() { push_u16_le_vec(mut layout.data, tw[i]) }
+    push_u16_le_vec(mut layout.data, 0u16)
+    push_u16_le_vec(mut layout.data, 0u16)
+    layout.count += 1u16
+    layout.data[8] = (layout.count & 0xFFu16).to_u8()
+    layout.data[9] = ((layout.count >> 8) & 0xFFu16).to_u8()
+}
+
+pub fn dlg_enable(hwnd: u64, id: i32, enabled: bool) needs { Shell32CoreHost } {
+    let child = Shell32CoreHost.get_dlg_item(hwnd, id)
+    if child != 0u64 { Shell32CoreHost.enable_window(child, enabled) }
+}
+
+// ---------------------------------------------------------------------------
+// SHBrowseForFolder{A,W}
+// ---------------------------------------------------------------------------
+
+pub fn within_browse_root(p: str, root: str) -> bool {
+    let lp = ascii_lower_str(p)
+    let lr = ascii_lower_str(trim_end_byte(root, 0x5Cu8))
+    if !lp.starts_with(lr) { return false }
+    let rest = lp[lr.len()..lp.len()].clone()
+    rest.is_empty() || rest.byte(0) == 0x5Cu8
+}
+
+pub fn browse_load_selection(input: str, root_opt: Option<str>, flags: u32) -> Option<BrowseSelection> needs { Shell32CoreHost } {
+    if input.is_empty() || find_byte(input, 0x25u8).is_some() || is_unc_path(input) {
+        return .None
+    }
+    let p = absolute_win_path(input)
+    if win32_rt_base.utf16_code_unit_len(p) >= MAX_PATH_CHARS || !valid_mutation_path(p) {
+        return .None
+    }
+    if root_opt is .Some(r) {
+        if !within_browse_root(p, r) { return .None }
+    }
+    let mc = Shell32CoreHost.check_local_mount(p, false)
+    if !mc.ok { return .None }
+    let st = Shell32CoreHost.stat_path(p)
+    if !st.exists || st.is_symlink { return .None }
+    let attrs = if st.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else if st.is_file && (flags & (BIF_BROWSEINCLUDEFILES | BIF_RETURNONLYFSDIRS)) == BIF_BROWSEINCLUDEFILES {
+        FILE_ATTRIBUTE_ARCHIVE
+    } else {
+        return .None
+    }
+    let sz = if st.size > std.u32.MAX.to_u64() { std.u32.MAX } else { low_u32(st.size) }
+    let .Some(pidl) = build_pidl_bytes_for_path(p, st.is_dir, sz, low_u16(attrs.to_u64())) else {
+        return .None
+    }
+    .Some(BrowseSelection { path: p, pidl: move pidl, attrs })
+}
+
+pub fn browse_list_dir(path_opt: Option<str>, files: bool) -> Vec<(str, str)> needs { Shell32CoreHost } {
+    let out: Vec<(str, str)> = []
+    let .Some(dir) = path_opt else {
+        for idx in 0u32..26u32 {
+            let drv = drive_letter_str(low_u8(0x41u64 + idx.to_u64()), true)
+            if browse_load_selection(drv, .None, 0u32) is .Some(sel) {
+                out.push((drv, sel.path))
+            }
+        }
+        return move out
+    }
+    let base = trim_end_byte(dir, 0x5Cu8)
+    let entries = Shell32CoreHost.list_directory(base)
+    for e in entries {
+        if out.len() >= 4096u64 { break }
+        if (e.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32 { continue }
+        if !files && (e.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u32 { continue }
+        if !local_component(e.name) || find_byte(e.name, 0x25u8).is_some() { continue }
+        let full = "$base\\${e.name}"
+        if win32_rt_base.utf16_code_unit_len(full) < MAX_PATH_CHARS {
+            out.push((e.name.clone(), full))
+        }
+    }
+    move out
+}
+
+pub fn find_dialog_idx_by_hwnd(state: Shell32CoreState, hwnd: u64) -> Option<u64> {
+    let i = state.dialogs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.dialogs[i].hwnd == hwnd { return .Some(i) }
+    }
+    .None
+}
+
+pub fn browse_update_page(mut state: Shell32CoreState, idx: u64, hwnd: u64, req_start: u64) needs { Shell32CoreHost } {
+    let labels: Vec<str> = []
+    let present: Vec<bool> = []
+    let start: u64 = 0u64
+    let len: u64 = 0u64
+    if idx < state.dialogs.len() && state.dialogs[idx].is_browse {
+        len = state.dialogs[idx].browse.entries.len()
+        let max_s = (sat_sub64(len, 1u64) / 6u64) * 6u64
+        start = if req_start < max_s { req_start } else { max_s }
+        state.dialogs[idx].browse.first = start
+        for i in 0u64..6u64 {
+            if start + i < len {
+                present.push(true)
+                labels.push(state.dialogs[idx].browse.entries[start + i].0.replace("&", "&&"))
+            } else {
+                present.push(false)
+                labels.push("")
+            }
+        }
+    }
+    for i in 0u64..present.len() {
+        let cid = 110i32 + low_u32(i).cast_signed()
+        dlg_enable(hwnd, cid, present[i])
+        Shell32CoreHost.set_dlg_item_text(hwnd, cid, labels[i].clone())
+    }
+    dlg_enable(hwnd, 102i32, start != 0u64)
+    dlg_enable(hwnd, 103i32, start + 6u64 < len)
+}
+
+pub fn browse_invoke_cb(cb: u64, param: u64, closed: bool, hwnd: u64, msg: u32, val: u64) -> i32 needs { Shell32CoreHost } {
+    if cb == 0u64 || closed || !Shell32CoreHost.is_valid_guest_callback(cb) || !Shell32CoreHost.is_window(hwnd) {
+        return 0i32
+    }
+    match Shell32CoreHost.call_guest(cb, hwnd, msg.to_u64(), val, param, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => 0i32
+    }
+}
+
+pub fn browse_show(mut state: Shell32CoreState, token: i64, hwnd: u64, move sel_opt: Option<BrowseSelection>, notify: bool) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let idx = std.u64.MAX
+    for i in 0u64..state.dialogs.len() {
+        if state.dialogs[i].token == token {
+            idx = i
+            break
+        }
+    }
+    if idx == std.u64.MAX { return }
+    if !state.dialogs[idx].is_browse { return }
+    let flags = state.dialogs[idx].browse.flags
+    let root_opt: Option<str> = if state.dialogs[idx].browse.root is .Some(r) { .Some(r.clone()) } else { .None }
+    let name_opt: Option<str> = .None
+    let is_dir = true
+    let pidl_copy: Vec<u8> = []
+    if sel_opt is .Some(s) {
+        name_opt = .Some(s.path.clone())
+        is_dir = (s.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        pidl_copy = copy_sub_vec(s.pidl, 0u64, s.pidl.len())
+    }
+    if is_dir {
+        let files = (flags & (BIF_BROWSEINCLUDEFILES | BIF_RETURNONLYFSDIRS)) == BIF_BROWSEINCLUDEFILES
+        let entries = browse_list_dir(if name_opt is .Some(n) { .Some(n.clone()) } else { .None }, files)
+        state.dialogs[idx].browse.entries = move entries
+        browse_update_page(mut state, idx, hwnd, 0u64)
+    }
+    let can_up = if name_opt is .Some(n) {
+        if root_opt is .Some(r) { !ascii_eq_ci(n, r) } else { true }
+    } else {
+        false
+    }
+    dlg_enable(hwnd, 101i32, can_up)
+    Shell32CoreHost.set_dlg_item_text(hwnd, 100i32, if name_opt is .Some(n) { n } else { "" })
+    Shell32CoreHost.set_dlg_item_text(hwnd, 104i32, "")
+    let cb: u64 = 0u64
+    let param: u64 = 0u64
+    let should_notify = false
+    for i in 0u64..state.dialogs.len() {
+        if state.dialogs[i].token == token && state.dialogs[i].is_browse {
+            state.dialogs[i].browse.selection = move sel_opt
+            if notify && !state.dialogs[i].browse.notifying && !state.dialogs[i].browse.closed && !pidl_copy.is_empty() {
+                state.dialogs[i].browse.notifying = true
+                cb = state.dialogs[i].browse.callback
+                param = state.dialogs[i].browse.parameter
+                should_notify = true
+            }
+            break
+        }
+    }
+    if should_notify {
+        let buf = alloc_internal(mut state, pidl_copy.len())
+        if buf != 0u64 {
+            let _ = wr_bytes(buf, pidl_copy)
+            let _ = browse_invoke_cb(cb, param, false, hwnd, BFFM_SELCHANGED, buf)
+            let _ = free_internal(mut state, buf)
+        }
+        for i in 0u64..state.dialogs.len() {
+            if state.dialogs[i].token == token && state.dialogs[i].is_browse {
+                state.dialogs[i].browse.notifying = false
+                break
+            }
+        }
+    }
+}
+
+pub fn search_update_page(mut state: Shell32CoreState, idx: u64, hwnd: u64, req_start: u64) needs { Shell32CoreHost } {
+    let labels: Vec<str> = []
+    let present: Vec<bool> = []
+    let start: u64 = 0u64
+    let n: u64 = 0u64
+    if idx < state.dialogs.len() && !state.dialogs[idx].is_browse {
+        n = state.dialogs[idx].search.paths.len()
+        let max_s = (sat_sub64(n, 1u64) / 6u64) * 6u64
+        start = if req_start < max_s { req_start } else { max_s }
+        state.dialogs[idx].search.start = start
+        for i in 0u64..6u64 {
+            if start + i < n {
+                present.push(true)
+                labels.push(state.dialogs[idx].search.paths[start + i].replace("&", "&&"))
+            } else {
+                present.push(false)
+                labels.push("")
+            }
+        }
+    }
+    dlg_enable(hwnd, 103i32, start > 0u64)
+    dlg_enable(hwnd, 104i32, start + 6u64 < n)
+    for i in 0u64..present.len() {
+        let cid = 110i32 + low_u32(i).cast_signed()
+        dlg_enable(hwnd, cid, present[i])
+        Shell32CoreHost.set_dlg_item_text(hwnd, cid, labels[i].clone())
+    }
+}
+
+pub fn run_file_search_bfs(dir: str, mask: str) -> (u32, Vec<str>, bool) needs { Shell32CoreHost } {
+    if mask.is_empty() { return (ERROR_INVALID_NAME, [], false) }
+    for i in 0u64..mask.len() {
+        let b = mask.byte(i)
+        if b < 0x20u8 || b == 0x5Cu8 || b == 0x2Fu8 || b == 0x3Au8
+            || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x7Cu8
+        {
+            return (ERROR_INVALID_NAME, [], false)
+        }
+    }
+    let folder = read_shell_file_info(dir)
+    if folder.code != ERROR_SUCCESS { return (folder.code, [], false) }
+    if !folder.is_dir { return (ERROR_DIRECTORY, [], false) }
+    let out: Vec<str> = []
+    let queue: Vec<str> = []
+    queue.push(folder.name)
+    let qhead: u64 = 0u64
+    let files: u64 = 0u64
+    let dirs: u64 = 0u64
+    let limited = false
+    while qhead < queue.len() {
+        let cur = queue[qhead].clone()
+        qhead += 1u64
+        if dirs >= SEARCH_MAX_DIRS || files >= SEARCH_MAX_ENTRIES {
+            limited = true
+            break
+        }
+        dirs += 1u64
+        let dinfo = read_shell_file_info(cur)
+        if dinfo.code != ERROR_SUCCESS || !dinfo.is_dir { continue }
+        for pair in browse_list_dir(.Some(cur), true) {
+            if files >= SEARCH_MAX_ENTRIES || out.len() >= SEARCH_MAX_RESULTS {
+                limited = true
+                break
+            }
+            files += 1u64
+            let einfo = read_shell_file_info(pair.1)
+            if einfo.code != ERROR_SUCCESS { continue }
+            if wildcard_match(mask, pair.0) { out.push(pair.1.clone()) }
+            if einfo.is_dir { queue.push(einfo.name) }
+        }
+        if limited { break }
+    }
+    if files >= SEARCH_MAX_ENTRIES { limited = true }
+    (ERROR_SUCCESS, move out, limited)
+}
+
+pub fn shell_dialog_proc(
+    mut state: Shell32CoreState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let idx = std.u64.MAX
+    if msg == WM_INITDIALOG {
+        let tok = lp.cast_signed()
+        if tok <= 0i64 || state.dialogs.is_empty() { return 0i64 }
+        let last = state.dialogs.len() - 1u64
+        if state.dialogs[last].token != tok || state.dialogs[last].hwnd != 0u64 { return 0i64 }
+        state.dialogs[last].hwnd = hwnd
+        idx = last
+    } else if find_dialog_idx_by_hwnd(state, hwnd) is .Some(found) {
+        idx = found
+    } else {
+        return 0i64
+    }
+    let token = state.dialogs[idx].token
+    if state.dialogs[idx].is_browse {
+        let closed = state.dialogs[idx].browse.closed
+        let flags = state.dialogs[idx].browse.flags
+        let cb = state.dialogs[idx].browse.callback
+        let param = state.dialogs[idx].browse.parameter
+        let wide = state.dialogs[idx].browse.wide
+        let root_opt: Option<str> = if state.dialogs[idx].browse.root is .Some(r) { .Some(r.clone()) } else { .None }
+        if closed { return 0i64 }
+        if msg == WM_INITDIALOG {
+            let field = Shell32CoreHost.get_dlg_item(hwnd, 100i32)
+            let _ = Shell32CoreHost.send_message_w(field, EM_LIMITTEXT, MAX_PATH_CHARS - 1u64, 0u64)
+            let start: Option<BrowseSelection> = if root_opt is .Some(r) { browse_load_selection(r, .None, 0u32) } else { .None }
+            browse_show(mut state, token, hwnd, move start, false)
+            let _ = browse_invoke_cb(cb, param, false, hwnd, BFFM_INITIALIZED, 0u64)
+            return 1i64
+        }
+        if msg == WM_CLOSE {
+            state.dialogs[idx].browse.closed = true
+            Shell32CoreHost.end_dialog(hwnd, 0i64)
+            return 1i64
+        }
+        if msg == WM_COMMAND && (wp >> 16) == 0u64 {
+            let id = low_u32(wp & 0xFFFFu64).cast_signed()
+            if id == IDCANCEL {
+                state.dialogs[idx].browse.closed = true
+                Shell32CoreHost.end_dialog(hwnd, 0i64)
+                return 1i64
+            }
+            if id == IDOK {
+                let enabled = state.dialogs[idx].browse.enabled
+                let ok_h = Shell32CoreHost.get_dlg_item(hwnd, IDOK)
+                if !enabled || !Shell32CoreHost.is_window_enabled(ok_h) { return 1i64 }
+                let name = Shell32CoreHost.get_dlg_item_text(hwnd, 100i32, MAX_PATH_CHARS) ?? ""
+                if browse_load_selection(name, root_opt, flags) is .Some(choice) {
+                    let already = false
+                    for i in 0u64..state.dialogs.len() {
+                        if state.dialogs[i].token == token && state.dialogs[i].is_browse {
+                            already = state.dialogs[i].browse.closed
+                            if !already {
+                                state.dialogs[i].browse.closed = true
+                                state.dialogs[i].browse.result = .Some(move choice)
+                            }
+                            break
+                        }
+                    }
+                    if !already { Shell32CoreHost.end_dialog(hwnd, 1i64) }
+                } else if (flags & BIF_VALIDATE) != 0u32 && cb != 0u64 {
+                    let can_notify = !state.dialogs[idx].browse.notifying
+                    if can_notify { state.dialogs[idx].browse.notifying = true }
+                    if can_notify {
+                        let raw: Vec<u8> = if wide {
+                            win32_rt_base.utf8_to_utf16le_z(name)
+                        } else {
+                            let v: Vec<u8> = []
+                            push_slice_vec(mut v, name)
+                            v.push(0u8)
+                            move v
+                        }
+                        let buf = alloc_internal(mut state, raw.len())
+                        let r = 1i32
+                        if buf != 0u64 {
+                            let _ = wr_bytes(buf, raw)
+                            r = browse_invoke_cb(cb, param, false, hwnd, if wide { 4u32 } else { 3u32 }, buf)
+                            let _ = free_internal(mut state, buf)
+                        }
+                        let should_cancel = false
+                        for i in 0u64..state.dialogs.len() {
+                            if state.dialogs[i].token == token && state.dialogs[i].is_browse {
+                                state.dialogs[i].browse.notifying = false
+                                if r == 0i32 && !state.dialogs[i].browse.closed {
+                                    state.dialogs[i].browse.closed = true
+                                    should_cancel = true
+                                }
+                                break
+                            }
+                        }
+                        if should_cancel { Shell32CoreHost.end_dialog(hwnd, 0i64) }
+                    }
+                } else {
+                    Shell32CoreHost.set_dlg_item_text(hwnd, 104i32, "Select an existing location inside the requested folder.")
+                }
+                return 1i64
+            }
+            if id == 102i32 || id == 103i32 {
+                let first = state.dialogs[idx].browse.first
+                let next_s = if id == 102i32 { sat_sub64(first, 6u64) } else { first + 6u64 }
+                browse_update_page(mut state, idx, hwnd, next_s)
+                return 1i64
+            }
+            if id == 101i32 {
+                let cur_opt: Option<str> = if state.dialogs[idx].browse.selection is .Some(s) { .Some(s.path.clone()) } else { .None }
+                if cur_opt is .Some(n) {
+                    if n.len() <= 3u64 && root_opt.is_none() {
+                        browse_show(mut state, token, hwnd, .None, false)
+                    } else if browse_load_selection("$n\\..", root_opt, flags) is .Some(sel) {
+                        browse_show(mut state, token, hwnd, .Some(move sel), true)
+                    }
+                }
+                return 1i64
+            }
+            if id >= 110i32 && id < 116i32 {
+                let pos = state.dialogs[idx].browse.first + (id - 110i32).cast_unsigned().to_u64()
+                let pick_opt: Option<str> = if pos < state.dialogs[idx].browse.entries.len() {
+                    .Some(state.dialogs[idx].browse.entries[pos].1.clone())
+                } else {
+                    .None
+                }
+                if pick_opt is .Some(nm) {
+                    if browse_load_selection(nm, root_opt, flags) is .Some(sel) {
+                        browse_show(mut state, token, hwnd, .Some(move sel), true)
+                    }
+                }
+                return 1i64
+            }
+            return 0i64
+        }
+        if msg == BFFM_SETSTATUSTEXTA || msg == BFFM_SETSTATUSTEXTW || msg == BFFM_SETOKTEXT {
+            let (t, c) = read_text(lp, msg != BFFM_SETSTATUSTEXTA, COMMAND_LIMIT)
+            if c == ERROR_SUCCESS {
+                Shell32CoreHost.set_dlg_item_text(hwnd, if msg == BFFM_SETOKTEXT { IDOK } else { 104i32 }, t)
+            }
+            return 1i64
+        }
+        if msg == BFFM_ENABLEOK {
+            let en = lp != 0u64
+            state.dialogs[idx].browse.enabled = en
+            dlg_enable(hwnd, IDOK, en)
+            return 1i64
+        }
+        if msg == BFFM_SETSELECTIONA || msg == BFFM_SETSELECTIONW {
+            let p_opt: Option<str> = if wp == 0u64 {
+                if read_pidl_bytes(state, lp) is .Some(bytes) { decode_pidl_bytes_to_path(bytes) } else { .None }
+            } else {
+                let (t, c) = read_text(lp, msg == BFFM_SETSELECTIONW, MAX_PATH_CHARS)
+                if c == ERROR_SUCCESS { .Some(t) } else { .None }
+            }
+            if p_opt is .Some(p) {
+                if browse_load_selection(p, root_opt, flags) is .Some(sel) {
+                    browse_show(mut state, token, hwnd, .Some(move sel), true)
+                }
+            }
+            return 1i64
+        }
+        return 0i64
+    }
+    // Search dialog
+    if msg == WM_INITDIALOG {
+        state.dialogs[idx].search.shown = true
+        search_update_page(mut state, idx, hwnd, 0u64)
+        return 1i64
+    }
+    if msg == WM_CLOSE || (msg == WM_COMMAND && wp == IDCANCEL.cast_unsigned().to_u64()) {
+        Shell32CoreHost.end_dialog(hwnd, IDCANCEL.to_i64())
+        return 1i64
+    }
+    if msg != WM_COMMAND || (wp >> 16) != 0u64 { return 0i64 }
+    if state.dialogs[idx].search.busy { return 0i64 }
+    state.dialogs[idx].search.busy = true
+    let id = low_u32(wp).cast_signed()
+    let handled = true
+    if id == IDOK {
+        let folder = Shell32CoreHost.get_dlg_item_text(hwnd, 100i32, MAX_PATH_CHARS) ?? ""
+        let mask = Shell32CoreHost.get_dlg_item_text(hwnd, 101i32, MAX_PATH_CHARS) ?? ""
+        let (rc, paths, limited) = run_file_search_bfs(folder, mask)
+        let n = paths.len()
+        let status_text = if rc != ERROR_SUCCESS {
+            "Enter an existing local folder and a file name or wildcard."
+        } else if limited {
+            "$n results. Search limit reached. Try a narrower folder."
+        } else {
+            "$n results. Choose a result to see its properties."
+        }
+        state.dialogs[idx].search.paths = move paths
+        state.dialogs[idx].search.limited = limited
+        search_update_page(mut state, idx, hwnd, 0u64)
+        Shell32CoreHost.set_dlg_item_text(hwnd, 102i32, status_text)
+    } else if id == 103i32 || id == 104i32 {
+        let st = state.dialogs[idx].search.start
+        let ns = if id == 103i32 { sat_sub64(st, 6u64) } else { st + 6u64 }
+        search_update_page(mut state, idx, hwnd, ns)
+    } else if id >= 110i32 && id < 116i32 {
+        let pos = state.dialogs[idx].search.start + (id - 110i32).cast_unsigned().to_u64()
+        let pick_opt: Option<str> = if pos < state.dialogs[idx].search.paths.len() {
+            .Some(state.dialogs[idx].search.paths[pos].clone())
+        } else {
+            .None
+        }
+        if pick_opt is .Some(nm) {
+            let w_va = cotask_alloc_wide(mut state, nm)
+            if w_va != 0u64 {
+                let _ = shell_object_properties(hwnd, 2u32, w_va, 0u64)
+                cotask_free(mut state, w_va)
+            }
+        }
+    } else {
+        handled = false
+    }
+    for i in 0u64..state.dialogs.len() {
+        if state.dialogs[i].token == token && !state.dialogs[i].is_browse {
+            state.dialogs[i].search.busy = false
+            break
+        }
+    }
+    if handled { 1i64 } else { 0i64 }
+}
+
+pub fn remove_dialog_session(mut state: Shell32CoreState, token: i64) -> Option<DialogSession> {
+    for i in 0u64..state.dialogs.len() {
+        if state.dialogs[i].token == token {
+            return (try state.dialogs.remove(i)).ok()
+        }
+    }
+    .None
+}
+
+pub fn shell_browse_for_folder_impl(
+    mut state: Shell32CoreState,
+    info_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let field_56 = checked_add64(info_va, 56u64) ?? 0u64
+    if !readable(info_va, 64u64) || !writable(field_56, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let owner = rd_u64(info_va) ?? 0u64
+    let pidl = rd_u64(info_va + 8u64) ?? 0u64
+    let display = rd_u64(info_va + 16u64) ?? 0u64
+    let title_va = rd_u64(info_va + 24u64) ?? 0u64
+    let flags = rd_u32(info_va + 32u64) ?? 0u32
+    let callback = rd_u64(info_va + 40u64) ?? 0u64
+    let parameter = rd_u64(info_va + 48u64) ?? 0u64
+    if !valid_shell_owner(owner) { return 0u64 }
+    if callback != 0u64 && !Shell32CoreHost.is_valid_guest_callback(callback) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ 0x477Fu32)) != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let root_opt: Option<str> = if pidl == 0u64 || (pidl >= 0x10000u64 && readable(pidl, 2u64) && (rd_u16(pidl) ?? 1u16) == 0u16) {
+        .None
+    } else {
+        let p_opt: Option<str> = if pidl < 0x10000u64 && (flags & 0x40u32) == 0u32 {
+            current_folder(low_u32(pidl).cast_signed())
+        } else if read_pidl_bytes(state, pidl) is .Some(b) {
+            decode_pidl_bytes_to_path(b)
+        } else {
+            .None
+        }
+        let .Some(ps) = p_opt else {
+            set_last_error(ERROR_PATH_NOT_FOUND)
+            return 0u64
+        }
+        let .Some(sel) = browse_load_selection(ps, .None, 0u32) else {
+            set_last_error(ERROR_PATH_NOT_FOUND)
+            return 0u64
+        }
+        .Some(sel.path)
+    }
+    let title = if title_va == 0u64 {
+        "Choose a folder"
+    } else {
+        let (t, tc) = read_text(title_va, wide, 4096u64)
+        if tc != ERROR_SUCCESS {
+            set_last_error(tc)
+            return 0u64
+        }
+        t
+    }
+    let layout = dialog_layout_new("Browse for Folder", 320u16, 232u16)
+    dialog_layout_ctrl(mut layout, 0x82u16, 105i32, 0u32, 10u16, 8u16, 300u16, 21u16, title)
+    dialog_layout_ctrl(mut layout, 0x81u16, 100i32, 0x0081_0080u32, 10u16, 32u16, 252u16, 17u16, "")
+    dialog_layout_ctrl(mut layout, 0x80u16, 101i32, 0x0001_0000u32, 266u16, 32u16, 44u16, 17u16, "&Up")
+    for i in 0u16..6u16 {
+        dialog_layout_ctrl(mut layout, 0x80u16, 110i32 + i.to_u32().cast_signed(), 0x0001_0000u32, 10u16, 55u16 + i * 19u16, 300u16, 17u16, "")
+    }
+    dialog_layout_ctrl(mut layout, 0x82u16, 104i32, 0u32, 10u16, 171u16, 300u16, 25u16, "")
+    dialog_layout_ctrl(mut layout, 0x80u16, 102i32, 0x0001_0000u32, 10u16, 203u16, 56u16, 18u16, "&Previous")
+    dialog_layout_ctrl(mut layout, 0x80u16, 103i32, 0x0001_0000u32, 70u16, 203u16, 56u16, 18u16, "&Next")
+    dialog_layout_ctrl(mut layout, 0x80u16, IDOK, 0x0001_0001u32, 202u16, 203u16, 52u16, 18u16, "OK")
+    dialog_layout_ctrl(mut layout, 0x80u16, IDCANCEL, 0x0001_0000u32, 258u16, 203u16, 52u16, 18u16, "Cancel")
+
+    let tpl_va = alloc_internal(mut state, layout.data.len())
+    if tpl_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = wr_bytes(tpl_va, layout.data)
+    let token = state.next_dialog_token
+    state.next_dialog_token += 1i64
+    state.dialogs.push(DialogSession {
+        token
+        hwnd: 0u64
+        is_browse: true
+        browse: BrowseSession {
+            root: move root_opt
+            flags
+            callback
+            parameter
+            wide
+            entries: []
+            first: 0u64
+            selection: .None
+            enabled: true
+            closed: false
+            notifying: false
+            result: .None
+        }
+        search: empty_search_session()
+    })
+    let proc_va = state.com_base + VT_DIALOG_PROC.to_u64() * state.com_stride
+    let ole_hr = Shell32CoreHost.ole_initialize()
+    let (ran, rerr, status) = Shell32CoreHost.run_shell_dialog(owner, tpl_va, proc_va, token, callback != 0u64)
+    if ole_hr >= 0i32 { Shell32CoreHost.ole_uninitialize() }
+    let _ = free_internal(mut state, tpl_va)
+    let sess_opt = remove_dialog_session(mut state, token)
+    if !ran || status < 0i64 {
+        if rerr != 0u32 { set_last_error(rerr) }
+        return 0u64
+    }
+    let .Some(sess) = sess_opt else { return 0u64 }
+    let .Some(sel) = move sess.browse.result else { return 0u64 }
+    let image = Shell32CoreHost.sh_get_file_sys_icon_index(sel.path, sel.attrs)
+    let label: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le_z(sel.path)
+    } else {
+        let v: Vec<u8> = []
+        push_slice_vec(mut v, sel.path)
+        v.push(0u8)
+        move v
+    }
+    let max_bytes = MAX_PATH_CHARS * (if wide { 2u64 } else { 1u64 })
+    let overlap = display != 0u64 && sat_add64(display, label.len()) > info_va && display < sat_add64(info_va, 64u64)
+    if !writable(field_56, 4u64) || (display != 0u64 && (label.len() > max_bytes || !writable(display, label.len()) || overlap)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let out_pidl = cotask_alloc_bytes(mut state, sel.pidl)
+    if out_pidl == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if display != 0u64 { let _ = wr_bytes(display, label) }
+    let _ = wr_i32(field_56, image)
+    out_pidl
+}
+
+// ---------------------------------------------------------------------------
+// SHFindFiles@90, SHFindComputer@91, SHFind_InitMenuPopup@149 & IContextMenu
+// ---------------------------------------------------------------------------
+
+pub fn open_search_dialog(mut state: Shell32CoreState, owner: u64, dir: str) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !valid_shell_owner(owner) { return FALSE_I32 }
+    let layout = dialog_layout_new("Find Files", 328u16, 236u16)
+    dialog_layout_ctrl(mut layout, 0x82u16, 90i32, 0u32, 10u16, 11u16, 46u16, 15u16, "Folder")
+    dialog_layout_ctrl(mut layout, 0x81u16, 100i32, 0x0081_0080u32, 58u16, 8u16, 260u16, 17u16, dir)
+    dialog_layout_ctrl(mut layout, 0x82u16, 91i32, 0u32, 10u16, 33u16, 46u16, 15u16, "Name")
+    dialog_layout_ctrl(mut layout, 0x81u16, 101i32, 0x0081_0080u32, 58u16, 30u16, 188u16, 17u16, "*")
+    dialog_layout_ctrl(mut layout, 0x80u16, IDOK, 0x0001_0001u32, 250u16, 30u16, 68u16, 17u16, "Find")
+    dialog_layout_ctrl(mut layout, 0x82u16, 102i32, 0u32, 10u16, 50u16, 308u16, 20u16, "Search this folder and its subfolders.")
+    for i in 0u16..6u16 {
+        dialog_layout_ctrl(mut layout, 0x80u16, 110i32 + i.to_u32().cast_signed(), 0x0001_0000u32, 10u16, 73u16 + 21u16 * i, 308u16, 18u16, "")
+    }
+    dialog_layout_ctrl(mut layout, 0x80u16, 103i32, 0x0001_0000u32, 10u16, 208u16, 64u16, 18u16, "&Previous")
+    dialog_layout_ctrl(mut layout, 0x80u16, 104i32, 0x0001_0000u32, 78u16, 208u16, 64u16, 18u16, "&Next")
+    dialog_layout_ctrl(mut layout, 0x80u16, IDCANCEL, 0x0001_0000u32, 250u16, 208u16, 68u16, 18u16, "Close")
+
+    let tpl_va = alloc_internal(mut state, layout.data.len())
+    if tpl_va == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = wr_bytes(tpl_va, layout.data)
+    let token = state.next_dialog_token
+    state.next_dialog_token += 1i64
+    state.dialogs.push(DialogSession {
+        token
+        hwnd: 0u64
+        is_browse: false
+        browse: empty_browse_session()
+        search: empty_search_session()
+    })
+    let proc_va = state.com_base + VT_DIALOG_PROC.to_u64() * state.com_stride
+    let (ran, rerr, status) = Shell32CoreHost.run_shell_dialog(owner, tpl_va, proc_va, token, false)
+    let _ = free_internal(mut state, tpl_va)
+    let sess_opt = remove_dialog_session(mut state, token)
+    if !ran || status < 0i64 {
+        if rerr != 0u32 { set_last_error(rerr) }
+        return FALSE_I32
+    }
+    let shown = if sess_opt is .Some(sess) { sess.search.shown } else { false }
+    bool_to_i32(shown)
+}
+
+pub fn shell_find_files(mut state: Shell32CoreState, folder_va: u64, saved_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if saved_va != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let dir = if folder_va == 0u64 {
+        Shell32CoreHost.cwd_win()
+    } else {
+        let .Some(pidl) = read_pidl_bytes(state, folder_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        if pidl.len() == 2u64 && pidl[0] == 0u8 && pidl[1] == 0u8 {
+            current_folder(0x10i32) ?? Shell32CoreHost.cwd_win()
+        } else {
+            let .Some(name) = decode_pidl_bytes_to_path(pidl) else { return fail_bool(ERROR_NOT_SUPPORTED) }
+            let info = read_shell_file_info(name)
+            if info.code != ERROR_SUCCESS || !info.is_dir { return fail_bool(ERROR_PATH_NOT_FOUND) }
+            info.name
+        }
+    }
+    open_search_dialog(mut state, 0u64, dir)
+}
+
+pub fn shell_find_computer(mut state: Shell32CoreState, _folder: u64, _saved: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if state.find_computer_depth >= 8u32 { return FALSE_I32 }
+    state.find_computer_depth += 1u32
+    let params_str = "{996E1EB1-B524-11D1-9120-00A0C98BA67D}"
+    let args = alloc_internal(mut state, 40u64)
+    let cmd = alloc_internal(mut state, 56u64 + params_str.len() + 1u64)
+    let ok = false
+    if args != 0u64 && cmd != 0u64 {
+        let _ = wr_guid(args, CLSID_SHELL_SEARCH_EXT)
+        let _ = wr_guid(args + 16u64, IID_ICONTEXT_MENU)
+        let _ = wr_u64(args + 32u64, 0u64)
+        let hr = Shell32CoreHost.co_create_instance(args, 0u64, 1u32, args + 16u64, args + 32u64)
+        if hr >= 0i32 && readable(args + 32u64, 8u64) {
+            let menu = rd_u64(args + 32u64) ?? 0u64
+            if menu != 0u64 && readable_interface(menu, 3u64) {
+                let res = E_NOINTERFACE
+                if readable_interface(menu, 5u64) {
+                    let _ = wr_u32(cmd, 56u32)
+                    let p_va = cmd + 56u64
+                    let _ = wr_bytes(p_va, params_str)
+                    let _ = wr_u8(p_va + params_str.len(), 0u8)
+                    let _ = wr_u64(cmd + 24u64, p_va)
+                    let _ = wr_i32(cmd + 40u64, 1i32)
+                    res = com_call_hr(mut state, menu, 4u32, cmd, 0u64, 0u64)
+                }
+                com_call_release(mut state, menu)
+                ok = res >= 0i32
+            }
+        }
+    }
+    if cmd != 0u64 { let _ = free_internal(mut state, cmd) }
+    if args != 0u64 { let _ = free_internal(mut state, args) }
+    state.find_computer_depth -= 1u32
+    bool_to_i32(ok)
+}
+
+pub fn search_menu_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !writable(ppv_va, 8u64) || !readable(riid_va, 16u64) { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICONTEXT_MENU { return E_NOINTERFACE }
+    let .Some(rec) = state.search_menus.remove(iface) else { return E_INVALIDARG }
+    rec.refcount += 1u32
+    state.search_menus.insert(iface, rec)
+    let _ = wr_u64(ppv_va, iface)
+    S_OK
+}
+
+pub fn search_menu_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
+    let .Some(rec) = state.search_menus.remove(iface) else { return 0u32 }
+    rec.refcount += 1u32
+    let rc = rec.refcount
+    state.search_menus.insert(iface, rec)
+    rc
+}
+
+pub fn search_menu_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = state.search_menus.remove(iface) else { return 0u32 }
+    if rec.refcount > 1u32 {
+        rec.refcount -= 1u32
+        let rc = rec.refcount
+        state.search_menus.insert(iface, rec)
+        return rc
+    }
+    let _ = free_internal(mut state, iface)
+    0u32
+}
+
+pub fn search_menu_query_ctx(hmenu: u64, index: u32, first: u32, last: u32, flags: u32) -> i32 needs { Shell32CoreHost } {
+    let count = Shell32CoreHost.get_menu_item_count(hmenu)
+    if count < 0i32 || index > count.cast_unsigned() || first > last || first > 0xFFFFu32 {
+        return E_INVALIDARG
+    }
+    if (flags & (1u32 | 8u32)) != 0u32 { return S_OK }
+    for i in 0i32..count {
+        if Shell32CoreHost.get_menu_item_id(hmenu, i) == first { return E_INVALIDARG }
+    }
+    if !Shell32CoreHost.insert_menu_w(hmenu, index, 0x400u32, first.to_u64(), .Some("&Files or Folders...")) {
+        return E_FAIL
+    }
+    1i32
+}
+
+pub fn search_menu_invoke(mut state: Shell32CoreState, iface: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !readable(info_va, 4u64) { return E_INVALIDARG }
+    let size = (rd_u32(info_va) ?? 0u32).to_u64()
+    let check = if size < 104u64 { size } else { 104u64 }
+    if size < 56u64 || !readable(info_va, check) { return E_INVALIDARG }
+    let mask = rd_u32(info_va + 4u64) ?? 0u32
+    let wide = size >= 104u64 && (mask & 0x4000u32) != 0u32
+    let verb_va = rd_u64(info_va + (if wide { 64u64 } else { 16u64 })) ?? 0u64
+    if verb_va != 0u64 {
+        if verb_va <= 0xFFFFu64 { return E_INVALIDARG }
+        let (vs, vc) = read_text(verb_va, wide, 32u64)
+        if vc != ERROR_SUCCESS || !ascii_eq_ci(vs, "find") { return E_INVALIDARG }
+    }
+    let owner = rd_u64(info_va + 8u64) ?? 0u64
+    if owner == 0u64 {
+        if state.search_menus.get_view(iface) is .Some(v) { owner = v.owner }
+    }
+    let cwd = Shell32CoreHost.cwd_win()
+    if open_search_dialog(mut state, owner, cwd) != FALSE_I32 {
+        S_OK
+    } else {
+        let e = last_error()
+        if e == 0u32 { E_FAIL } else { hresult_from_win32(e) }
+    }
+}
+
+pub fn search_menu_get_cmd_str(id: u64, flags: u32, _res: u64, out_va: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if flags == 2u32 || flags == 6u32 {
+        return if id == 0u64 { S_OK } else { S_FALSE }
+    }
+    if id != 0u64 || !(flags == 0u32 || flags == 1u32 || flags == 4u32 || flags == 5u32) || cap == 0u32 {
+        return E_INVALIDARG
+    }
+    let wide = (flags & 4u32) != 0u32
+    let text = if (flags & 1u32) != 0u32 { "Find files and folders." } else { "find" }
+    let c = cap.to_u64()
+    let need = if c < text.len() + 1u64 { c } else { text.len() + 1u64 }
+    if !writable(out_va, need * (if wide { 2u64 } else { 1u64 })) { return E_POINTER }
+    if wide { let _ = write_str_w_trunc(out_va, text, c) } else { let _ = write_str_a_trunc(out_va, text, c) }
+    S_OK
+}
+
+pub fn shell_find_init_menu_popup(
+    mut state: Shell32CoreState,
+    hmenu: u64,
+    owner: u64,
+    first: u32,
+    last: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !valid_shell_owner(owner) { return 0u64 }
+    let count = Shell32CoreHost.get_menu_item_count(hmenu)
+    if count < 0i32 || search_menu_query_ctx(hmenu, count.cast_unsigned(), first, last, 0u32) != 1i32 {
+        return 0u64
+    }
+    if !ensure_vtables(mut state) { return 0u64 }
+    let obj = alloc_com_header(mut state, state.vtbl_menu_va)
+    if obj == 0u64 { return 0u64 }
+    state.search_menus.insert(obj, SearchMenuRecord { refcount: 1u32, owner })
+    obj
+}

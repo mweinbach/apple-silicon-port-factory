@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs and owned submodules
+// (adapted from Wine 12.0-rc2 dlls/shell32/, LGPL-2.1-or-later).
+// Copyright 1997-2023 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Shell32CoreHost`) bridging
+/// `win32_shell32_core` to kernel32, advapi32, user32, ole32, propsys,
+/// comctl32, comdlg32, shlwapi, shcore, mpr, version, winspool, VFS,
+/// sibling `win32-shell32-{b,c}`, and guest callback execution.
+///
+/// The default `Shell32CoreHost.Unavailable` layer is strictly fail-closed and
+/// never fabricates success for unimplemented cross-package operations.
+namespace win32_shell32_core
+
+/// Win32 `RECT` (16 bytes, `left, top, right, bottom`).
+@derive(Copy, Default, Eq, Show)
+pub struct ShellRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Snapshot metadata for a guest filesystem entry returned by `Shell32CoreHost`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileStat {
+    pub exists: bool = false
+    pub is_dir: bool = false
+    pub is_file: bool = false
+    pub is_symlink: bool = false
+    pub has_subfolder: bool = false
+    pub attributes: u32 = 0u32
+    pub size: u64 = 0u64
+    pub creation_ft: u64 = 0u64
+    pub access_ft: u64 = 0u64
+    pub write_ft: u64 = 0u64
+    pub win32_error: u32 = 0u32
+}
+
+/// Result of a host-checked single-link/mount-confined guest file read.
+@derive(Eq, Show)
+pub struct HostFileRead {
+    pub ok: bool = false
+    pub not_found: bool = false
+    pub win32_error: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Result of a `GetDiskFreeSpaceExW` query.
+@derive(Copy, Default, Eq, Show)
+pub struct HostDiskSpace {
+    pub ok: bool = false
+    pub available: u64 = 0u64
+    pub total: u64 = 0u64
+    pub free: u64 = 0u64
+}
+
+/// Locked `HGLOBAL` span `(data_va, byte_size)`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostGlobalSpan {
+    pub va: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+/// Result of a `Vfs` mount-confined preflight check.
+@derive(Eq, Show)
+pub struct HostMountCheck {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub mount_prefix: str = ""
+    pub host_path: str = ""
+}
+
+/// Result of launching a validated PE32+ executable via `CreateProcessW`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostProcessHandles {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub process: u64 = 0u64
+    pub thread: u64 = 0u64
+}
+
+/// Result of a `wine_redirect` known-folder/CSIDL query (`hr < 0` on error).
+@derive(Eq, Show)
+pub struct HostRedirectResult {
+    pub hr: i32 = 0i32
+    pub path: Option<str> = .None
+}
+
+/// Snapshot metadata for an `Edit` control window (`SHLimitInputEdit`).
+@derive(Eq, Show)
+pub struct HostEditWindow {
+    pub exists: bool = false
+    pub generation: u64 = 0u64
+    pub is_edit_class: bool = false
+    pub thread_id: u32 = 0u32
+    pub text_units: Vec<u16> = []
+}
+
+/// Result of an `ExpandEnvironmentStrings{A,W}` query.
+@derive(Eq, Show)
+pub struct HostExpandResult {
+    pub ok: bool = false
+    pub text: str = ""
+}
+
+/// Result of a guest `CreateWindow`/`DialogBox` or `SHBrowseForFolder` directory listing entry.
+@derive(Eq, Show)
+pub struct HostDirEntry {
+    pub name: str = ""
+    pub attributes: u32 = 0u32
+}
+
+/// Result of a `MultiByteToWideChar` or `WideCharToMultiByte` conversion.
+@derive(Eq, Show)
+pub struct HostWideResult {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub units: Vec<u16> = []
+}
+
+@derive(Eq, Show)
+pub struct HostAnsiResult {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub replaced: bool = false
+    pub bytes: Vec<u8> = []
+}
+
+/// Result of a `SHPropStg` / `GetPrinterW` query.
+@derive(Copy, Default, Eq, Show)
+pub struct HostPrinterStatus {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub status: u32 = 0u32
+}
+
+/// Result of `OpenPrinterW` / `GetVolumePathNamesForVolumeNameW` / `SHCreateDirectoryExW` etc.
+@derive(Eq, Show)
+pub struct HostStringResult {
+    pub ok: bool = false
+    pub win32_error: u32 = 0u32
+    pub value: str = ""
+}
+
+/// Result of `SHGetFileInfo` or `PropVariant` or `IPropertyStore` external COM calls.
+@derive(Copy, Default, Eq, Show)
+pub struct HostComCallResult {
+    pub ok: bool = false
+    pub value: u64 = 0u64
+}
+
+/// Decoupled host service for `win32_shell32_core`.
+pub service Shell32CoreHost default Shell32CoreHost.Unavailable {
+    // --- Guest memory probe & heap metadata ---
+    fn is_inaccessible(va: u64, bytes: u64, write: bool) -> bool
+    fn guest_heap_size(va: u64) -> Option<u64>
+    fn is_valid_guest_callback(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64>
+
+    // --- Allocators (CoTaskMem / Local / Global) ---
+    /// Return `0` to fall back to `Shell32CoreState`'s internal lazy `GuestHeap`.
+    fn cotask_alloc(bytes: u64) -> u64
+    fn cotask_free(va: u64) -> bool
+    fn co_get_malloc(mem_ctx: u32, out_va: u64) -> i32
+    fn local_alloc(flags: u32, bytes: u64) -> u64
+    fn local_free(hmem: u64) -> u64
+    fn local_realloc(hmem: u64, bytes: u64, flags: u32) -> u64
+    fn global_alloc(flags: u32, bytes: u64) -> u64
+    fn global_free(hmem: u64) -> u64
+    fn global_lock_span(hmem: u64) -> Option<HostGlobalSpan>
+    fn global_unlock(hmem: u64)
+
+    // --- Process, thread, environment & identity ---
+    fn user_name() -> str
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u32
+    fn process_id_to_session_id(pid: u32) -> Option<u32>
+    fn exe_win_path() -> Option<str>
+    fn get_env(name: str) -> Option<str>
+    fn expand_env(input: str) -> HostExpandResult
+    fn get_profile_string(section: str, key: str, default_val: str) -> Option<str>
+    /// Return token type (`1` = TokenPrimary) or `.None` on failure (Win32 code via tuple).
+    fn get_token_type(token: u64) -> (bool, u32, u32)
+    /// Launch a validated PE32+ executable (`RealShellExecute*`).
+    fn create_process_w(
+        exe_win: str,
+        cmdline: str,
+        cwd_win: str,
+        title: Option<str>,
+        show: u16,
+        creation_flags: u32,
+    ) -> HostProcessHandles
+    fn close_handle(handle: u64)
+
+    // --- VFS, paths, drives, WNet & filesystem ---
+    fn cwd_win() -> str
+    fn set_current_directory(win_path: str) -> u32
+    fn drive_cwd(letter: u8) -> str
+    fn logical_drives() -> u32
+    fn drive_type(root_win: str) -> u32
+    fn drive_for_volume(volume_root: str) -> Option<str>
+    fn volume_first_mount_path(volume_name: str) -> HostStringResult
+    fn volume_max_component_len(root_win: Option<str>) -> Option<u32>
+    fn wnet_get_connection(local_name: str) -> (u32, str)
+    fn list_mounts() -> Vec<(str, str)>
+    fn check_local_mount(win_path: str, for_output: bool) -> HostMountCheck
+    fn stat_path(win_path: str) -> HostFileStat
+    fn get_file_attributes(win_path: str) -> (u32, u32)
+    fn get_short_path_name(win_path: str) -> Option<str>
+    fn get_disk_free_space(win_dir: Option<str>) -> HostDiskSpace
+    fn read_file_bytes(win_path: str, max_bytes: u64, single_link_only: bool) -> HostFileRead
+    fn list_directory(win_path: str) -> Vec<HostDirEntry>
+    fn create_directory_all(win_path: str) -> u32
+    fn create_directory_one(win_path: str) -> u32
+    fn remove_directory_one(win_path: str) -> u32
+    fn delete_file_one(win_path: str) -> u32
+    fn write_new_file_excl(folder_win: str, full_win: str, data: [u8]) -> u32
+    fn copy_file_excl(src_win: str, dst_win: str) -> u32
+    fn verify_and_pin_pe64(abs_win: str) -> (bool, u32, u64)
+    fn release_pe64_pin(pin_id: u64)
+    fn is_notify_suspended() -> bool
+    fn shell_change_notify_path(event: i32, win_path: str)
+    fn shell_notify_created(win_path: str, is_dir: bool)
+
+    // --- Registry ---
+    fn reg_create_key_volatile(root: u64, subkey: str, access: u32) -> (u32, u64)
+    fn reg_delete_key(root: u64, subkey: str) -> u32
+    fn reg_get_string(root: u64, subkey: str, value_name: Option<str>) -> Option<str>
+
+    // --- NLS codepage conversion ---
+    fn mb_to_wide(codepage: u32, flags: u32, bytes: [u8]) -> HostWideResult
+    fn wide_to_mb(codepage: u32, flags: u32, units: [u16]) -> HostAnsiResult
+
+    // --- COM / OLE / Propsys / Version / Shlwapi / Comctl32 / Comdlg32 / Winspool ---
+    fn call_com_slot(iface_va: u64, slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> HostComCallResult
+    fn co_create_instance(clsid_va: u64, outer_va: u64, clsctx: u32, iid_va: u64, out_va: u64) -> i32
+    fn ole_initialize() -> i32
+    fn ole_uninitialize()
+    fn create_stream_on_hglobal(hglobal: u64, delete_on_release: bool) -> (i32, u64)
+    fn release_stg_medium(medium_va: u64)
+    fn propvariant_clear(pv_va: u64) -> i32
+    fn propvariant_copy(dst_va: u64, src_va: u64) -> i32
+    fn free_propvariant_array(count: u32, arr_va: u64) -> i32
+    fn init_propvariant_from_string(text: str, out_va: u64) -> i32
+    fn register_clipboard_format(name: str) -> u16
+    fn drag_query_file_count(hdrop: u64) -> u32
+    fn drag_query_file_path(hdrop: u64, index: u32) -> Option<str>
+    fn sh_create_item_with_parent(parent_va: u64, folder_va: u64, child_va: u64, iid_va: u64, out_va: u64) -> i32
+    fn sh_create_shell_item_array(parent_va: u64, folder_va: u64, count: u32, children_va: u64, out_va: u64) -> i32
+    fn sh_get_file_sys_icon_index(win_path: str, attrs: u32) -> i32
+    fn assoc_query_open_command(ext_or_class: str, verb: str) -> Option<str>
+    fn path_find_on_path_ex(name: str, extra_dirs: [str], ext_mask: u32) -> Option<str>
+    fn path_file_exists_def_ext(path: str, ext_mask: u32) -> Option<str>
+    fn version_query_string(win_path: str, field: str) -> Option<str>
+    fn property_handler_clsid(win_path: str) -> (i32, [u8; 16])
+    fn open_property_handler(
+        item_va: u64,
+        win_path: str,
+        clsid: [u8; 16],
+        readwrite: bool,
+        creator_va: u64,
+        iid_va: u64,
+        out_va: u64,
+    ) -> i32
+    fn ps_create_multiplex_store(stores_va: u64, count: u32, iid_va: u64, out_va: u64) -> i32
+    fn ps_create_delayed_multiplex_store(flags: u32, factory_va: u64, sources_va: u64, count: u32, iid_va: u64, out_va: u64) -> i32
+    fn property_list_reg_name(fmtid: [u8; 16], pid: u32) -> Option<str>
+    fn ps_get_property_desc_list_from_string(list_text: str, iid_va: u64, out_va: u64) -> i32
+    fn is_library_file(win_path: str) -> bool
+    fn localized_display_name(win_path: str) -> Option<str>
+    fn redirect_csidl(csidl: i32, token: u64, flags: u32, sub_path: str) -> HostRedirectResult
+    fn redirect_create_default(base: str, sub_path: str, csidl: u32) -> HostRedirectResult
+    fn redirect_known(guid_braced: str, token: u64, flags: u32) -> HostRedirectResult
+    fn redirect_named(name: str) -> HostRedirectResult
+    fn redirect_prepare_directory(dir_win: str) -> i32
+    fn dsa_destroy(hdsa: u64) -> bool
+    fn get_open_file_name_w(ofn_va: u64) -> i32
+    fn query_printer_status(name: str) -> HostPrinterStatus
+
+    // --- User32 windows, monitors, menus, dialogs ---
+    fn is_window(hwnd: u64) -> bool
+    fn desktop_hwnd() -> u64
+    fn find_window_w(class_name: str) -> u64
+    fn get_window_rect(hwnd: u64) -> Option<ShellRect>
+    fn get_window_ex_style(hwnd: u64) -> u32
+    fn set_window_topmost(hwnd: u64, topmost: bool) -> bool
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64)
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64
+    fn monitor_primary_rect() -> ShellRect
+    fn monitor_rect_for_window(hwnd: u64) -> ShellRect
+    fn monitor_from_rect(rect: ShellRect, flags: u32) -> u64
+    fn register_shell_hook_window(hwnd: u64) -> bool
+    fn deregister_shell_hook_window(hwnd: u64) -> bool
+    fn get_progman_window() -> u64
+    fn set_progman_window(hwnd: u64) -> u64
+    fn get_taskman_window() -> u64
+    fn set_taskman_window(hwnd: u64) -> u64
+    fn tile_windows(parent: u64, bounds_va: u64, count: u32, children_va: u64) -> u16
+    fn get_edit_window(hwnd: u64) -> HostEditWindow
+    fn set_edit_input_filter(hwnd: u64, has_allowed: bool, allowed: [u16], has_denied: bool, denied: [u16]) -> bool
+    fn get_menu_item_count(hmenu: u64) -> i32
+    fn get_menu_item_id(hmenu: u64, pos: i32) -> u32
+    fn get_menu_item_info_w(hmenu: u64, item: u32, by_pos: bool, mii_va: u64) -> bool
+    fn insert_menu_w(hmenu: u64, pos: u32, flags: u32, id: u64, text: Option<str>) -> bool
+    fn insert_menu_item_w(hmenu: u64, pos: u32, by_pos: bool, mii_va: u64) -> bool
+    fn delete_menu(hmenu: u64, pos: u32, flags: u32) -> bool
+    fn create_popup_menu() -> u64
+    fn destroy_menu(hmenu: u64) -> bool
+    fn is_interactive() -> bool
+    fn show_notice(owner: u64, title: str, text: str, flags: u32) -> bool
+    fn run_shell_dialog(owner: u64, template_va: u64, proc_va: u64, token: i64, callback_driven: bool) -> (bool, u32, i64)
+    fn end_dialog(hwnd: u64, result: i64)
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn enable_window(hwnd: u64, enabled: bool)
+    fn set_dlg_item_text(hwnd: u64, id: i32, text: str)
+    fn get_dlg_item_text(hwnd: u64, id: i32, limit: u64) -> Option<str>
+}
+
+/// Strictly fail-closed default `Shell32CoreHost` when no host layer is wired.
+pub layer Shell32CoreHost.Unavailable: Shell32CoreHost {
+    fn is_inaccessible(va: u64, bytes: u64, _write: bool) -> bool {
+        if bytes == 0u64 { return false }
+        va == 0u64 || va < 0x1000u64 || checked_add64(va, bytes).is_none()
+    }
+    fn guest_heap_size(_va: u64) -> Option<u64> { .None }
+    fn is_valid_guest_callback(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> Option<u64> { .None }
+
+    fn cotask_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn cotask_free(_va: u64) -> bool { false }
+    fn co_get_malloc(_mem_ctx: u32, out_va: u64) -> i32 {
+        if out_va != 0u64 { let _ = out_va }
+        E_NOTIMPL
+    }
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn local_free(hmem: u64) -> u64 { hmem }
+    fn local_realloc(_hmem: u64, _bytes: u64, _flags: u32) -> u64 { 0u64 }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_free(hmem: u64) -> u64 { hmem }
+    fn global_lock_span(_hmem: u64) -> Option<HostGlobalSpan> { .None }
+    fn global_unlock(_hmem: u64) {}
+
+    fn user_name() -> str { "user" }
+    fn current_process_id() -> u32 { 0u32 }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn process_id_to_session_id(_pid: u32) -> Option<u32> { .None }
+    fn exe_win_path() -> Option<str> { .None }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env(_input: str) -> HostExpandResult { HostExpandResult {} }
+    fn get_profile_string(_section: str, _key: str, _default_val: str) -> Option<str> { .None }
+    fn get_token_type(_token: u64) -> (bool, u32, u32) { (false, 0u32, ERROR_INVALID_HANDLE) }
+    fn create_process_w(_e: str, _c: str, _d: str, _t: Option<str>, _s: u16, _f: u32) -> HostProcessHandles {
+        HostProcessHandles { ok: false, win32_error: ERROR_NOT_SUPPORTED }
+    }
+    fn close_handle(_handle: u64) {}
+
+    fn cwd_win() -> str { "C:\\" }
+    fn set_current_directory(_win_path: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn drive_cwd(letter: u8) -> str {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ascii_upper_byte(letter))
+        b.push_str(":\\")
+        (try b.to_str()).ok() ?? "C:\\"
+    }
+    fn logical_drives() -> u32 { 0u32 }
+    fn drive_type(_root_win: str) -> u32 { 1u32 }
+    fn drive_for_volume(_volume_root: str) -> Option<str> { .None }
+    fn volume_first_mount_path(_volume_name: str) -> HostStringResult {
+        HostStringResult { ok: false, win32_error: ERROR_PATH_NOT_FOUND }
+    }
+    fn volume_max_component_len(_root_win: Option<str>) -> Option<u32> { .None }
+    fn wnet_get_connection(_local_name: str) -> (u32, str) { (WN_NOT_CONNECTED, "") }
+    fn list_mounts() -> Vec<(str, str)> { [] }
+    fn check_local_mount(_win_path: str, _for_output: bool) -> HostMountCheck {
+        HostMountCheck { ok: false, win32_error: ERROR_PATH_NOT_FOUND }
+    }
+    fn stat_path(_win_path: str) -> HostFileStat {
+        HostFileStat { win32_error: ERROR_FILE_NOT_FOUND }
+    }
+    fn get_file_attributes(_win_path: str) -> (u32, u32) { (INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND) }
+    fn get_short_path_name(_win_path: str) -> Option<str> { .None }
+    fn get_disk_free_space(_win_dir: Option<str>) -> HostDiskSpace { HostDiskSpace {} }
+    fn read_file_bytes(_win_path: str, _max_bytes: u64, _single_link_only: bool) -> HostFileRead {
+        HostFileRead { ok: false, not_found: true, win32_error: ERROR_FILE_NOT_FOUND }
+    }
+    fn list_directory(_win_path: str) -> Vec<HostDirEntry> { [] }
+    fn create_directory_all(_win_path: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn create_directory_one(_win_path: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn remove_directory_one(_win_path: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn delete_file_one(_win_path: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn write_new_file_excl(_folder_win: str, _full_win: str, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn copy_file_excl(_src_win: str, _dst_win: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn verify_and_pin_pe64(_abs_win: str) -> (bool, u32, u64) { (false, ERROR_FILE_NOT_FOUND, 0u64) }
+    fn release_pe64_pin(_pin_id: u64) {}
+    fn is_notify_suspended() -> bool { false }
+    fn shell_change_notify_path(_event: i32, _win_path: str) {}
+    fn shell_notify_created(_win_path: str, _is_dir: bool) {}
+
+    fn reg_create_key_volatile(_root: u64, _subkey: str, _access: u32) -> (u32, u64) { (ERROR_ACCESS_DENIED, 0u64) }
+    fn reg_delete_key(_root: u64, _subkey: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_get_string(_root: u64, _subkey: str, _value_name: Option<str>) -> Option<str> { .None }
+
+    fn mb_to_wide(codepage: u32, _flags: u32, bytes: [u8]) -> HostWideResult {
+        if codepage == 0u32 || codepage == 65001u32 {
+            match try std.text.from_utf8_slice(bytes) {
+                .Ok(s) => HostWideResult { ok: true, units: win32_rt_base.utf8_to_utf16_units(s) }
+                .Err(_) => HostWideResult { ok: false, win32_error: ERROR_NO_UNICODE_TRANSLATION }
+            }
+        } else {
+            HostWideResult { ok: false, win32_error: ERROR_INVALID_PARAMETER }
+        }
+    }
+    fn wide_to_mb(codepage: u32, _flags: u32, units: [u16]) -> HostAnsiResult {
+        if codepage == 0u32 || codepage == 65001u32 {
+            match try utf16_units_to_str_strict(units) {
+                .Ok(s) => HostAnsiResult { ok: true, bytes: std.bytes.of_str(s) }
+                .Err(_) => HostAnsiResult { ok: false, win32_error: ERROR_NO_UNICODE_TRANSLATION }
+            }
+        } else {
+            HostAnsiResult { ok: false, win32_error: ERROR_INVALID_PARAMETER }
+        }
+    }
+
+    fn call_com_slot(_i: u64, _s: u32, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> HostComCallResult {
+        HostComCallResult {}
+    }
+    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _i: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn ole_initialize() -> i32 { S_OK }
+    fn ole_uninitialize() {}
+    fn create_stream_on_hglobal(_h: u64, _d: bool) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn release_stg_medium(_m: u64) {}
+    fn propvariant_clear(_pv: u64) -> i32 { E_NOTIMPL }
+    fn propvariant_copy(_dst: u64, _src: u64) -> i32 { E_NOTIMPL }
+    fn free_propvariant_array(_c: u32, _a: u64) -> i32 { E_NOTIMPL }
+    fn init_propvariant_from_string(_t: str, _o: u64) -> i32 { E_NOTIMPL }
+    fn register_clipboard_format(_name: str) -> u16 { 0u16 }
+    fn drag_query_file_count(_hdrop: u64) -> u32 { 0u32 }
+    fn drag_query_file_path(_hdrop: u64, _index: u32) -> Option<str> { .None }
+    fn sh_create_item_with_parent(_p: u64, _f: u64, _c: u64, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn sh_create_shell_item_array(_p: u64, _f: u64, _n: u32, _c: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn sh_get_file_sys_icon_index(_w: str, _a: u32) -> i32 { -1i32 }
+    fn assoc_query_open_command(_e: str, _v: str) -> Option<str> { .None }
+    fn path_find_on_path_ex(_n: str, _d: [str], _m: u32) -> Option<str> { .None }
+    fn path_file_exists_def_ext(_p: str, _m: u32) -> Option<str> { .None }
+    fn version_query_string(_w: str, _f: str) -> Option<str> { .None }
+    fn property_handler_clsid(_w: str) -> (i32, [u8; 16]) { (NO_PROPERTY_HANDLER, [0u8; 16]) }
+    fn open_property_handler(_i: u64, _w: str, _c: [u8; 16], _rw: bool, _cr: u64, _iid: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_multiplex_store(_s: u64, _n: u32, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_delayed_multiplex_store(_f: u32, _fa: u64, _s: u64, _n: u32, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn property_list_reg_name(_fmtid: [u8; 16], _pid: u32) -> Option<str> { .None }
+    fn ps_get_property_desc_list_from_string(_t: str, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn is_library_file(_w: str) -> bool { false }
+    fn localized_display_name(_w: str) -> Option<str> { .None }
+    fn redirect_csidl(_c: i32, _t: u64, _f: u32, _s: str) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_create_default(_b: str, _s: str, _c: u32) -> HostRedirectResult { HostRedirectResult { hr: E_NOTIMPL } }
+    fn redirect_known(_g: str, _t: u64, _f: u32) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_named(_n: str) -> HostRedirectResult { HostRedirectResult {} }
+    fn redirect_prepare_directory(_d: str) -> i32 { E_NOTIMPL }
+    fn dsa_destroy(_hdsa: u64) -> bool { false }
+    fn get_open_file_name_w(_ofn_va: u64) -> i32 { 0i32 }
+    fn query_printer_status(_name: str) -> HostPrinterStatus {
+        HostPrinterStatus { ok: false, win32_error: ERROR_NOT_SUPPORTED }
+    }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn desktop_hwnd() -> u64 { 0x1_0000u64 }
+    fn find_window_w(_class_name: str) -> u64 { 0u64 }
+    fn get_window_rect(_hwnd: u64) -> Option<ShellRect> { .None }
+    fn get_window_ex_style(_hwnd: u64) -> u32 { 0u32 }
+    fn set_window_topmost(_hwnd: u64, _topmost: bool) -> bool { false }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) {}
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn monitor_primary_rect() -> ShellRect { ShellRect { right: 1280i32, bottom: 720i32 } }
+    fn monitor_rect_for_window(_hwnd: u64) -> ShellRect { ShellRect { right: 1280i32, bottom: 720i32 } }
+    fn monitor_from_rect(_rect: ShellRect, _flags: u32) -> u64 { 0u64 }
+    fn register_shell_hook_window(_hwnd: u64) -> bool { false }
+    fn deregister_shell_hook_window(_hwnd: u64) -> bool { false }
+    fn get_progman_window() -> u64 { 0u64 }
+    fn set_progman_window(_hwnd: u64) -> u64 { 0u64 }
+    fn get_taskman_window() -> u64 { 0u64 }
+    fn set_taskman_window(_hwnd: u64) -> u64 { 0u64 }
+    fn tile_windows(_p: u64, _b: u64, _c: u32, _ch: u64) -> u16 { 0u16 }
+    fn get_edit_window(_hwnd: u64) -> HostEditWindow { HostEditWindow {} }
+    fn set_edit_input_filter(_h: u64, _ha: bool, _a: [u16], _hd: bool, _d: [u16]) -> bool { false }
+    fn get_menu_item_count(_hmenu: u64) -> i32 { -1i32 }
+    fn get_menu_item_id(_hmenu: u64, _pos: i32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_menu_item_info_w(_hmenu: u64, _item: u32, _by_pos: bool, _mii_va: u64) -> bool { false }
+    fn insert_menu_w(_hmenu: u64, _pos: u32, _flags: u32, _id: u64, _text: Option<str>) -> bool { false }
+    fn insert_menu_item_w(_hmenu: u64, _pos: u32, _by_pos: bool, _mii_va: u64) -> bool { false }
+    fn delete_menu(_hmenu: u64, _pos: u32, _flags: u32) -> bool { false }
+    fn create_popup_menu() -> u64 { 0u64 }
+    fn destroy_menu(_hmenu: u64) -> bool { false }
+    fn is_interactive() -> bool { false }
+    fn show_notice(_owner: u64, _title: str, _text: str, _flags: u32) -> bool { false }
+    fn run_shell_dialog(_o: u64, _t: u64, _p: u64, _tok: i64, _cb: bool) -> (bool, u32, i64) {
+        (false, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION, -1i64)
+    }
+    fn end_dialog(_hwnd: u64, _result: i64) {}
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn enable_window(_hwnd: u64, _enabled: bool) {}
+    fn set_dlg_item_text(_hwnd: u64, _id: i32, _text: str) {}
+    fn get_dlg_item_text(_hwnd: u64, _id: i32, _limit: u64) -> Option<str> { .None }
+}

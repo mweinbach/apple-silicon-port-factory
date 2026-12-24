@@ -1,0 +1,1308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_properties.rs
+// (adapted from Wine 12.0-rc2 dlls/shell32/{shellole.c,shell32_main.c,
+// shellitem.c} and shell32.spec, LGPL-2.1-or-later).
+// Copyright 1997-1998 Marcus Meissner, 1998 Juergen Schmied,
+// 2008 Vincent Povirk and 2010 Piotr Caban for CodeWeavers.
+// FileDescription translation lookup follows Wine 12.0-rc2
+// dlls/shell32/assoc.c (Copyright 2002 Jon Griffiths).
+// IPropertyStoreFactory and IDelayedPropertyStoreFactory ABI from
+// Wine 12.0-rc2 include/propsys.idl, Copyright 2009 Maarten Lankhorst.
+
+/// `SHPropStgCreate`, `SHPropStgReadMultiple`, `SHPropStgWriteMultiple`,
+/// `SHGetPropertyStoreForWindow`, `forget_window_properties`,
+/// `SHSetTemporaryPropertyForItem`, `get_temporary_property_for_item`,
+/// `SHGetPropertyStoreFromParsingName`, `IPropertyStore` (8 slots),
+/// `IPropertyStoreFactory` / `IDelayedPropertyStoreFactory` (6 slots),
+/// and `IShellItem2::GetPropertyStore*` / `GetPropertyDescriptionList`.
+namespace win32_shell32_core
+
+pub const GPS_HANDLERPROPERTIESONLY: u32 = 1u32
+pub const GPS_READWRITE: u32 = 2u32
+pub const GPS_TEMPORARY: u32 = 4u32
+pub const GPS_FASTPROPERTIESONLY: u32 = 8u32
+pub const GPS_OPENSLOWITEM: u32 = 0x10u32
+pub const GPS_DELAYCREATION: u32 = 0x20u32
+pub const GPS_BESTEFFORT: u32 = 0x40u32
+pub const GPS_EXTRINSICPROPERTIES: u32 = 0x200u32
+pub const GPS_EXTRINSICPROPERTIESONLY: u32 = 0x400u32
+pub const GPS_VOLATILEPROPERTIES: u32 = 0x800u32
+pub const GPS_VOLATILEPROPERTIESONLY: u32 = 0x1000u32
+
+pub const LPSTR_TYPE: u16 = 30u16
+pub const LPWSTR_TYPE: u16 = 31u16
+
+pub const FMTID_SUMMARY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF29F_85E0u32, data2: 0x4FF9u16, data3: 0x1068u16,
+    data4: [0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8],
+}
+pub const FMTID_DOC_SUMMARY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD5CD_D502u32, data2: 0x2E9Cu16, data3: 0x101Bu16,
+    data4: [0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8],
+}
+pub const FMTID_VERSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0CEF_7D53u32, data2: 0xFA64u16, data3: 0x11D1u16,
+    data4: [0xA2u8, 0x03u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Fu8, 0xEDu8, 0xEEu8],
+}
+pub const FMTID_MEDIA_SUMMARY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6444_0492u32, data2: 0x4C8Bu16, data3: 0x11D1u16,
+    data4: [0x8Bu8, 0x70u8, 0x08u8, 0x00u8, 0x36u8, 0xB1u8, 0x1Au8, 0x03u8],
+}
+
+pub fn version_field(fmt: port_bytes.Guid, pid: u32) -> Option<str> {
+    if fmt == FMTID_VERSION {
+        match pid {
+            3u32 => .Some("FileDescription")
+            4u32 => .Some("FileVersion")
+            5u32 => .Some("InternalName")
+            6u32 => .Some("OriginalFilename")
+            7u32 => .Some("ProductName")
+            9u32 => .Some("LegalTrademarks")
+            _ => .None
+        }
+    } else if fmt == FMTID_DOC_SUMMARY && pid == 15u32 {
+        .Some("CompanyName")
+    } else if fmt == FMTID_MEDIA_SUMMARY && pid == 11u32 {
+        .Some("LegalCopyright")
+    } else {
+        .None
+    }
+}
+
+pub fn raw_prop_key(fmt: port_bytes.Guid, pid: u32) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let gb = fmt.to_le_bytes()
+    for i in 0u64..16u64 { out[i] = gb[i] }
+    out[16] = (pid & 0xFFu32).to_u8()
+    out[17] = ((pid >> 8) & 0xFFu32).to_u8()
+    out[18] = ((pid >> 16) & 0xFFu32).to_u8()
+    out[19] = ((pid >> 24) & 0xFFu32).to_u8()
+    out
+}
+
+pub fn prop_key_eq(a: [u8; 20], b: [u8; 20]) -> bool {
+    slice_eq_u8(a, 0u64, b, 0u64, 20u64)
+}
+
+pub fn clear_pv_array(mut state: Shell32CoreState, raw: [u8; 24]) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let scratch = alloc_internal(mut state, 24u64)
+    if scratch == 0u64 { return }
+    let _ = wr_bytes(scratch, raw)
+    let _ = pv_clear_or_host(mut state, scratch)
+    let _ = free_internal(mut state, scratch)
+}
+
+pub fn clear_prop_content(mut state: Shell32CoreState, c: PropContent) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    match c {
+        .Stored(raw) => clear_pv_array(mut state, raw)
+        .Deferred { item_va, .. } => com_call_release(mut state, item_va)
+    }
+}
+
+pub fn clear_prop_entries(mut state: Shell32CoreState, move entries: Vec<PropEntry>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    for e in move entries {
+        clear_prop_content(mut state, e.content)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHPropStgCreate / SHPropStgReadMultiple / SHPropStgWriteMultiple
+// ---------------------------------------------------------------------------
+
+pub fn property_codepage(mut state: Shell32CoreState, storage: u64) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let scratch = alloc_internal(mut state, 40u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u32) }
+    // PROPSPEC: PRSPEC_PROPID (1), PID_CODEPAGE (1).
+    let _ = wr_u64(scratch, 1u64)
+    let _ = wr_u64(scratch + 8u64, 1u64)
+    let _ = zero_mem(scratch + 16u64, 24u64)
+    let hr = com_call_hr(mut state, storage, 3u32, 1u64, scratch, scratch + 16u64)
+    if hr < 0i32 {
+        let _ = free_internal(mut state, scratch)
+        return (hr, 0u32)
+    }
+    let vt = rd_u16(scratch + 16u64) ?? 0u16
+    let val = rd_u16(scratch + 24u64) ?? 0u16
+    let _ = pv_clear_or_host(mut state, scratch + 16u64)
+    let _ = free_internal(mut state, scratch)
+    if vt == 2u16 { (S_OK, val.to_u32()) } else { (E_FAIL, 0u32) }
+}
+
+pub fn shell_prop_stg_create(
+    mut state: Shell32CoreState,
+    sets: u64,
+    fmt_va: u64,
+    clsid_va: u64,
+    flags: u32,
+    mode: u32,
+    disposition: u32,
+    out_va: u64,
+    page_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if sets == 0u64 || fmt_va == 0u64 { return E_POINTER }
+    if disposition < 1u32 || disposition > 4u32 { return E_INVALIDARG }
+    let scratch = alloc_internal(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(scratch, 0u64)
+    let hr = com_call_hr(mut state, sets, 4u32, fmt_va, mode.to_u64(), scratch)
+    let storage = rd_u64(scratch) ?? 0u64
+    if hr >= 0i32 && storage == 0u64 {
+        let _ = free_internal(mut state, scratch)
+        return E_FAIL
+    }
+    if hr >= 0i32 && disposition == 2u32 {
+        com_call_release(mut state, storage)
+        storage = 0u64
+        hr = com_call_hr(mut state, sets, 5u32, fmt_va, 0u64, 0u64)
+        if hr < 0i32 {
+            let _ = free_internal(mut state, scratch)
+            return hr
+        }
+        hr = E_FAIL
+    }
+    if hr < 0i32 && disposition != 3u32 {
+        let _ = wr_u64(scratch, 0u64)
+        match com_call(mut state, sets, 3u32, fmt_va, clsid_va, flags.to_u64(), mode.to_u64(), scratch) {
+            .Some(v) => hr = low_u32(v).cast_signed()
+            .None => hr = E_NOTIMPL
+        }
+        storage = rd_u64(scratch) ?? 0u64
+    }
+    let _ = free_internal(mut state, scratch)
+    if hr < 0i32 { return hr }
+    if storage == 0u64 { return E_FAIL }
+    if page_va != 0u64 {
+        let (chr, cp) = property_codepage(mut state, storage)
+        let _ = wr_u32(page_va, if chr >= 0i32 { cp } else { 0u32 })
+    }
+    let _ = wr_u64(out_va, storage)
+    S_OK
+}
+
+pub fn storage_stat_legacy(mut state: Shell32CoreState, storage: u64) -> (i32, Option<port_bytes.Guid>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let scratch = alloc_internal(mut state, 64u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, .None) }
+    let hr = com_call_hr(mut state, storage, 14u32, scratch, 0u64, 0u64)
+    if hr < 0i32 {
+        let _ = free_internal(mut state, scratch)
+        return (hr, .None)
+    }
+    let fmt = rd_guid(scratch) ?? IID_IUNKNOWN
+    let grf = rd_u64(scratch + 32u64) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if (grf & 2u64) != 0u64 && (fmt == FMTID_SUMMARY || fmt == FMTID_DOC_SUMMARY) {
+        (S_OK, .Some(fmt))
+    } else {
+        (S_OK, .None)
+    }
+}
+
+pub fn convert_prop_string(
+    mut state: Shell32CoreState,
+    src_va: u64,
+    page: u32,
+    to_wide: bool,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if src_va == 0u64 { return (S_OK, 0u64) }
+    let out = if to_wide {
+        let flags = if page == 65000u32 { 0u32 } else { 8u32 }
+        let bytes = read_u8_z_bounded(src_va, DEFAULT_MAX_STR_LEN * 4u64)
+        let res = Shell32CoreHost.mb_to_wide(page, flags, bytes)
+        if !res.ok { return (hresult_from_win32(res.win32_error), 0u64) }
+        let units = move res.units
+        units.push(0u16)
+        let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+        for i in 0u64..units.len() { push_u16_le_vec(mut raw, units[i]) }
+        cotask_alloc_bytes(mut state, raw)
+    } else {
+        let flags = if page == 65000u32 {
+            0u32
+        } else if page == 65001u32 {
+            0x80u32
+        } else {
+            0x400u32
+        }
+        let units = read_u16_z_bounded(src_va, DEFAULT_MAX_STR_LEN * 4u64)
+        let res = Shell32CoreHost.wide_to_mb(page, flags, units)
+        if !res.ok { return (hresult_from_win32(res.win32_error), 0u64) }
+        if res.replaced { return (hresult_from_win32(ERROR_NO_UNICODE_TRANSLATION), 0u64) }
+        let bytes = move res.bytes
+        bytes.push(0u8)
+        cotask_alloc_bytes(mut state, bytes)
+    }
+    if out == 0u64 { (E_OUTOFMEMORY, 0u64) } else { (S_OK, out) }
+}
+
+pub fn convert_heading_pairs(
+    mut state: Shell32CoreState,
+    pv_va: u64,
+    page: u32,
+    to_wide: bool,
+) -> (i32, [u8; 24]) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let empty: [u8; 24] = [0u8; 24]
+    let n = rd_u32(pv_va + 8u64) ?? 0u32
+    let input = rd_u64(pv_va + 16u64) ?? 0u64
+    if (n % 2u32) != 0u32 || (n != 0u32 && input == 0u64) { return (E_INVALIDARG, empty) }
+    let dst = alloc_internal(mut state, 24u64)
+    if dst == 0u64 { return (E_OUTOFMEMORY, empty) }
+    let _ = wr_u16(dst, 0x100Cu16)
+    if n == 0u32 {
+        let out = rd_arr24(dst) ?? empty
+        let _ = free_internal(mut state, dst)
+        return (S_OK, out)
+    }
+    let .Some(sz) = checked_mul32(n, 24u32) else {
+        let _ = free_internal(mut state, dst)
+        return (E_INVALIDARG, empty)
+    }
+    let pairs = cotask_alloc(mut state, sz.to_u64())
+    if pairs == 0u64 {
+        let _ = free_internal(mut state, dst)
+        return (E_OUTOFMEMORY, empty)
+    }
+    let _ = wr_u64(dst + 16u64, pairs)
+    let target = if to_wide { LPWSTR_TYPE } else { LPSTR_TYPE }
+    for i in 0u32..n {
+        let src = input + i.to_u64() * 24u64
+        let out_el = pairs + i.to_u64() * 24u64
+        let vt = rd_u16(src) ?? 0u16
+        let is_even = (i % 2u32) == 0u32
+        if (is_even && vt != LPSTR_TYPE && vt != LPWSTR_TYPE) || (!is_even && vt != 3u16) {
+            let _ = pv_clear_or_host(mut state, dst)
+            let _ = free_internal(mut state, dst)
+            return (E_INVALIDARG, empty)
+        }
+        let _ = zero_mem(out_el, 24u64)
+        if is_even && vt != target {
+            let p = rd_u64(src + 8u64) ?? 0u64
+            let (chr, text) = convert_prop_string(mut state, p, page, to_wide)
+            if chr < 0i32 {
+                let _ = pv_clear_or_host(mut state, dst)
+                let _ = free_internal(mut state, dst)
+                return (chr, empty)
+            }
+            let _ = wr_u16(out_el, target)
+            let _ = wr_u64(out_el + 8u64, text)
+        } else {
+            let cphr = pv_copy_or_host(mut state, out_el, src)
+            if cphr < 0i32 {
+                let _ = pv_clear_or_host(mut state, dst)
+                let _ = free_internal(mut state, dst)
+                return (cphr, empty)
+            }
+        }
+        let _ = wr_u32(dst + 8u64, i + 1u32)
+    }
+    let out = rd_arr24(dst) ?? empty
+    let _ = free_internal(mut state, dst)
+    (S_OK, out)
+}
+
+@derive(Copy)
+pub struct ConvertedProp {
+    pub index: u64
+    pub raw: [u8; 24]
+}
+
+pub fn clear_converted_list(mut state: Shell32CoreState, move list: Vec<ConvertedProp>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    for item in move list {
+        clear_pv_array(mut state, item.raw)
+    }
+}
+
+pub fn convert_summary_props(
+    mut state: Shell32CoreState,
+    fmt_opt: Option<port_bytes.Guid>,
+    page: u32,
+    count: u32,
+    specs_va: u64,
+    values_va: u64,
+    to_wide: bool,
+) -> (i32, Vec<ConvertedProp>) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let changed: Vec<ConvertedProp> = []
+    let .Some(fmt) = fmt_opt else { return (S_OK, move changed) }
+    if page == 0u32 || page == 1200u32 { return (S_OK, move changed) }
+    let from = if to_wide { LPSTR_TYPE } else { LPWSTR_TYPE }
+    let to = if to_wide { LPWSTR_TYPE } else { LPSTR_TYPE }
+    for i in 0u64..count.to_u64() {
+        let spec = specs_va + i * 16u64
+        if (rd_u32(spec) ?? 0u32) != 1u32 { continue }
+        let id = rd_u32(spec + 8u64) ?? 0u32
+        let pv = values_va + i * 24u64
+        let vt = rd_u16(pv) ?? 0u16
+        let is_sum_str = fmt == FMTID_SUMMARY && ((id >= 2u32 && id <= 9u32) || id == 18u32)
+        let is_doc_str = fmt == FMTID_DOC_SUMMARY && (id == 2u32 || id == 3u32 || id == 14u32 || id == 15u32)
+        if (is_sum_str || is_doc_str) && vt == from {
+            let p = rd_u64(pv + 8u64) ?? 0u64
+            let (chr, conv) = convert_prop_string(mut state, p, page, to_wide)
+            if chr < 0i32 {
+                clear_converted_list(mut state, move changed)
+                return (chr, [])
+            }
+            let dst = alloc_internal(mut state, 24u64)
+            if dst == 0u64 {
+                cotask_free(mut state, conv)
+                clear_converted_list(mut state, move changed)
+                return (E_OUTOFMEMORY, [])
+            }
+            let _ = wr_u16(dst, to)
+            let _ = wr_u64(dst + 8u64, conv)
+            let raw = rd_arr24(dst) ?? [0u8; 24]
+            let _ = free_internal(mut state, dst)
+            changed.push(ConvertedProp { index: i, raw })
+        } else if fmt == FMTID_DOC_SUMMARY && id == 12u32 && vt == 0x100Cu16 {
+            let (hhr, raw) = convert_heading_pairs(mut state, pv, page, to_wide)
+            if hhr < 0i32 {
+                clear_converted_list(mut state, move changed)
+                return (hhr, [])
+            }
+            changed.push(ConvertedProp { index: i, raw })
+        } else if fmt == FMTID_DOC_SUMMARY && id == 13u32 && vt == (0x1000u16 | from) {
+            let n = rd_u32(pv + 8u64) ?? 0u32
+            let input = rd_u64(pv + 16u64) ?? 0u64
+            if n > 0u32 && input == 0u64 {
+                clear_converted_list(mut state, move changed)
+                return (E_INVALIDARG, [])
+            }
+            let dst = alloc_internal(mut state, 24u64)
+            if dst == 0u64 {
+                clear_converted_list(mut state, move changed)
+                return (E_OUTOFMEMORY, [])
+            }
+            let _ = wr_u16(dst, 0x1000u16 | to)
+            if n > 0u32 {
+                let .Some(bytes) = checked_mul32(n, 8u32) else {
+                    let _ = free_internal(mut state, dst)
+                    clear_converted_list(mut state, move changed)
+                    return (E_INVALIDARG, [])
+                }
+                let ptrs = cotask_alloc(mut state, bytes.to_u64())
+                if ptrs == 0u64 {
+                    let _ = free_internal(mut state, dst)
+                    clear_converted_list(mut state, move changed)
+                    return (E_OUTOFMEMORY, [])
+                }
+                let _ = wr_u64(dst + 16u64, ptrs)
+                for j in 0u32..n {
+                    let p = rd_u64(input + j.to_u64() * 8u64) ?? 0u64
+                    let (chr, conv) = convert_prop_string(mut state, p, page, to_wide)
+                    if chr < 0i32 {
+                        let _ = pv_clear_or_host(mut state, dst)
+                        let _ = free_internal(mut state, dst)
+                        clear_converted_list(mut state, move changed)
+                        return (chr, [])
+                    }
+                    let _ = wr_u64(ptrs + j.to_u64() * 8u64, conv)
+                    let _ = wr_u32(dst + 8u64, j + 1u32)
+                }
+            }
+            let raw = rd_arr24(dst) ?? [0u8; 24]
+            let _ = free_internal(mut state, dst)
+            changed.push(ConvertedProp { index: i, raw })
+        }
+    }
+    (S_OK, move changed)
+}
+
+pub fn shell_prop_stg_read_multiple(
+    mut state: Shell32CoreState,
+    storage: u64,
+    page: u32,
+    count: u32,
+    specs_va: u64,
+    values_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if storage == 0u64 || (count != 0u32 && (specs_va == 0u64 || values_va == 0u64)) {
+        return E_POINTER
+    }
+    if count != 0u32 {
+        let .Some(len) = checked_mul32(count, 24u32) else { return E_INVALIDARG }
+        let _ = zero_mem(values_va, len.to_u64())
+    }
+    let hr = com_call_hr(mut state, storage, 3u32, count.to_u64(), specs_va, values_va)
+    if hr < 0i32 { return hr }
+    let cp = if page == 0u32 {
+        let (chr, c) = property_codepage(mut state, storage)
+        if chr < 0i32 { return S_OK }
+        c
+    } else {
+        page
+    }
+    let (shr, fmt) = storage_stat_legacy(mut state, storage)
+    if shr < 0i32 { return S_OK }
+    let (thr, changed) = convert_summary_props(mut state, fmt, cp, count, specs_va, values_va, true)
+    if thr < 0i32 {
+        let _ = Shell32CoreHost.free_propvariant_array(count, values_va)
+        return thr
+    }
+    for item in move changed {
+        let slot = values_va + item.index * 24u64
+        let old = rd_arr24(slot) ?? [0u8; 24]
+        let _ = wr_bytes(slot, item.raw)
+        clear_pv_array(mut state, old)
+    }
+    S_OK
+}
+
+pub fn shell_prop_stg_write_multiple(
+    mut state: Shell32CoreState,
+    storage: u64,
+    page_va: u64,
+    count: u32,
+    specs_va: u64,
+    values_va: u64,
+    first_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if storage == 0u64 || (count != 0u32 && (specs_va == 0u64 || values_va == 0u64)) {
+        return E_POINTER
+    }
+    let .Some(total_bytes) = checked_mul32(count, 24u32) else { return E_INVALIDARG }
+    let (shr, fmt) = storage_stat_legacy(mut state, storage)
+    if shr < 0i32 { return shr }
+    let caller_cp = if page_va == 0u64 { 0u32 } else { rd_u32(page_va) ?? 0u32 }
+    let cp = if caller_cp == 0u32 {
+        let (chr, c) = property_codepage(mut state, storage)
+        if chr < 0i32 { return chr }
+        if c == 0u32 { return E_FAIL }
+        if page_va != 0u64 { let _ = wr_u32(page_va, c) }
+        c
+    } else {
+        caller_cp
+    }
+    let (thr, changed) = convert_summary_props(mut state, fmt, cp, count, specs_va, values_va, false)
+    if thr < 0i32 { return thr }
+    let batch_va: u64 = 0u64
+    let input_va = if changed.is_empty() {
+        values_va
+    } else {
+        batch_va = alloc_internal(mut state, total_bytes.to_u64())
+        if batch_va == 0u64 {
+            clear_converted_list(mut state, move changed)
+            return E_OUTOFMEMORY
+        }
+        let _ = copy_mem(batch_va, values_va, total_bytes.to_u64())
+        for i in 0u64..changed.len() {
+            let _ = wr_bytes(batch_va + changed[i].index * 24u64, changed[i].raw)
+        }
+        batch_va
+    }
+    let res = match com_call(mut state, storage, 4u32, count.to_u64(), specs_va, input_va, first_id.to_u64(), 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+    if batch_va != 0u64 { let _ = free_internal(mut state, batch_va) }
+    clear_converted_list(mut state, move changed)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyStore (8 vtable slots at `VT_STORE_BASE`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_prop_store_data(
+    mut state: Shell32CoreState,
+    move entries: Vec<PropEntry>,
+    writable: bool,
+    has_versions: bool,
+    move version_path: str,
+    move version_fields: Vec<PropVersionField>,
+    pinned_by_window: bool,
+) -> u32 {
+    let id = state.next_store_id
+    state.next_store_id += 1u32
+    let data = PropStoreData {
+        alive: true
+        writable
+        entries: move entries
+        has_versions
+        version_path: move version_path
+        version_fields: move version_fields
+        version_loaded: false
+        version_values: []
+        iface_refs: 0u32
+        pinned_by_window
+    }
+    state.prop_stores.insert(id, move data)
+    id
+}
+
+pub fn ensure_store_versions_loaded(mut state: Shell32CoreState, store_id: u32) needs { Shell32CoreHost } {
+    let .Some(v) = state.prop_stores.get_view(store_id) else { return }
+    if !v.has_versions || v.version_loaded { return }
+    let vpath = v.version_path.clone()
+    let fields: Vec<PropVersionField> = []
+    for i in 0u64..v.version_fields.len() {
+        fields.push(PropVersionField { key: v.version_fields[i].key, name: v.version_fields[i].name.clone() })
+    }
+    let loaded: Vec<PropVersionValue> = []
+    for f in fields {
+        if Shell32CoreHost.version_query_string(vpath, f.name) is .Some(text) {
+            if !text.is_empty() {
+                loaded.push(PropVersionValue { key: f.key, text })
+            }
+        }
+    }
+    if state.prop_stores.remove(store_id) is .Some(d) {
+        if !d.version_loaded {
+            d.version_values = move loaded
+            d.version_loaded = true
+        }
+        state.prop_stores.insert(store_id, move d)
+    }
+}
+
+pub fn new_prop_store_iface(mut state: Shell32CoreState, store_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let obj = alloc_com_header(mut state, state.vtbl_store_va)
+    if obj == 0u64 { return 0u64 }
+    if state.prop_stores.remove(store_id) is .Some(d) {
+        d.iface_refs += 1u32
+        state.prop_stores.insert(store_id, move d)
+    }
+    state.prop_store_ifaces.insert(obj, PropStoreIface { store_id, refcount: 1u32 })
+    obj
+}
+
+pub fn store_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_STORE { return E_NOINTERFACE }
+    let .Some(rec) = state.prop_store_ifaces.remove(iface) else { return E_INVALIDARG }
+    rec.refcount += 1u32
+    state.prop_store_ifaces.insert(iface, rec)
+    let _ = wr_u64(ppv_va, iface)
+    S_OK
+}
+
+pub fn store_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
+    let .Some(rec) = state.prop_store_ifaces.remove(iface) else { return 0u32 }
+    rec.refcount += 1u32
+    let rc = rec.refcount
+    state.prop_store_ifaces.insert(iface, rec)
+    rc
+}
+
+pub fn store_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(rec) = state.prop_store_ifaces.remove(iface) else { return 0u32 }
+    if rec.refcount > 1u32 {
+        rec.refcount -= 1u32
+        let rc = rec.refcount
+        state.prop_store_ifaces.insert(iface, rec)
+        return rc
+    }
+    let sid = rec.store_id
+    let _ = free_internal(mut state, iface)
+    if state.prop_stores.remove(sid) is .Some(d) {
+        if d.iface_refs > 0u32 { d.iface_refs -= 1u32 }
+        if d.iface_refs == 0u32 && !d.pinned_by_window {
+            clear_prop_entries(mut state, move d.entries)
+        } else {
+            state.prop_stores.insert(sid, move d)
+        }
+    }
+    0u32
+}
+
+pub fn return_store_iface(
+    mut state: Shell32CoreState,
+    store_id: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let obj = new_prop_store_iface(mut state, store_id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = store_qi(mut state, obj, riid_va, out_va)
+    let _ = store_release(mut state, obj)
+    hr
+}
+
+pub fn invalid_window_hr() -> i32 { hresult_from_win32(ERROR_INVALID_WINDOW_HANDLE) }
+
+pub fn store_get_count(mut state: Shell32CoreState, iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(ir) = state.prop_store_ifaces.get_view(iface) else { return E_INVALIDARG }
+    let sid = ir.store_id
+    ensure_store_versions_loaded(mut state, sid)
+    let .Some(d) = state.prop_stores.get_view(sid) else { return invalid_window_hr() }
+    if !d.alive { return invalid_window_hr() }
+    let total = d.entries.len() + d.version_values.len()
+    let _ = wr_u32(out_va, low_u32(total))
+    S_OK
+}
+
+pub fn store_get_at(mut state: Shell32CoreState, iface: u64, index: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(ir) = state.prop_store_ifaces.get_view(iface) else { return E_INVALIDARG }
+    let sid = ir.store_id
+    let idx = index.to_u64()
+    let .Some(d) = state.prop_stores.get_view(sid) else { return invalid_window_hr() }
+    if !d.alive { return invalid_window_hr() }
+    if idx < d.entries.len() {
+        let _ = wr_bytes(out_va, d.entries[idx].key)
+        return S_OK
+    }
+    let off = idx - d.entries.len()
+    ensure_store_versions_loaded(mut state, sid)
+    let .Some(d2) = state.prop_stores.get_view(sid) else { return invalid_window_hr() }
+    if off >= d2.version_values.len() { return E_INVALIDARG }
+    let _ = wr_bytes(out_va, d2.version_values[off].key)
+    S_OK
+}
+
+pub fn store_get_value(mut state: Shell32CoreState, iface: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if key_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    let .Some(key) = rd_arr20(key_va) else { return E_POINTER }
+    let _ = zero_mem(out_va, 24u64)
+    let .Some(ir) = state.prop_store_ifaces.get_view(iface) else { return E_INVALIDARG }
+    let sid = ir.store_id
+    let found_kind: u8 = 0u8
+    let found_raw: [u8; 24] = [0u8; 24]
+    let found_item: u64 = 0u64
+    let found_best = false
+    let has_ver_key = false
+    let .Some(d) = state.prop_stores.get_view(sid) else { return invalid_window_hr() }
+    if !d.alive { return invalid_window_hr() }
+    for i in 0u64..d.entries.len() {
+        if prop_key_eq(d.entries[i].key, key) {
+            match d.entries[i].content {
+                .Stored(r) => {
+                    found_kind = 1u8
+                    found_raw = r
+                }
+                .Deferred { item_va, best_effort } => {
+                    found_kind = 2u8
+                    found_item = item_va
+                    found_best = best_effort
+                }
+            }
+            break
+        }
+    }
+    if found_kind == 0u8 && d.has_versions {
+        for i in 0u64..d.version_fields.len() {
+            if prop_key_eq(d.version_fields[i].key, key) {
+                has_ver_key = true
+                break
+            }
+        }
+    }
+    if found_kind == 1u8 {
+        let scratch = alloc_internal(mut state, 24u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_bytes(scratch, found_raw)
+        let hr = pv_copy_or_host(mut state, out_va, scratch)
+        let _ = free_internal(mut state, scratch)
+        return hr
+    }
+    if found_kind == 2u8 {
+        com_call_add_ref(mut state, found_item)
+        let hr = shell_item2_get_property(mut state, found_item, key_va, out_va)
+        com_call_release(mut state, found_item)
+        if hr < 0i32 && found_best {
+            let _ = pv_clear_or_host(mut state, out_va)
+            return S_OK
+        }
+        return hr
+    }
+    if !has_ver_key { return S_OK }
+    ensure_store_versions_loaded(mut state, sid)
+    let text_opt: Option<str> = .None
+    if state.prop_stores.get_view(sid) is .Some(d2) {
+        for i in 0u64..d2.version_values.len() {
+            if prop_key_eq(d2.version_values[i].key, key) {
+                text_opt = .Some(d2.version_values[i].text.clone())
+                break
+            }
+        }
+    }
+    let .Some(text) = text_opt else { return S_OK }
+    let hr = Shell32CoreHost.init_propvariant_from_string(text, out_va)
+    if hr != E_NOTIMPL { return hr }
+    let ptr = cotask_alloc_wide(mut state, text)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u16(out_va, LPWSTR_TYPE)
+    let _ = wr_u64(out_va + 8u64, ptr)
+    S_OK
+}
+
+pub fn store_set_value(mut state: Shell32CoreState, iface: u64, key_va: u64, val_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if key_va == 0u64 || val_va == 0u64 { return E_POINTER }
+    let .Some(key) = rd_arr20(key_va) else { return E_POINTER }
+    let .Some(vt) = rd_u16(val_va) else { return E_POINTER }
+    let .Some(ir) = state.prop_store_ifaces.get_view(iface) else { return E_INVALIDARG }
+    let sid = ir.store_id
+    let .Some(dv) = state.prop_stores.get_view(sid) else { return invalid_window_hr() }
+    if !dv.writable { return STG_E_ACCESSDENIED }
+    let new_opt: Option<[u8; 24]> = if vt == 0u16 {
+        .None
+    } else if (vt & 0x4000u16) != 0u16 {
+        return E_INVALIDARG
+    } else {
+        let scratch = alloc_internal(mut state, 24u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = pv_copy_or_host(mut state, scratch, val_va)
+        let copied = rd_arr24(scratch) ?? [0u8; 24]
+        let _ = free_internal(mut state, scratch)
+        if hr < 0i32 { return hr }
+        .Some(copied)
+    }
+    let .Some(d) = state.prop_stores.remove(sid) else {
+        if new_opt is .Some(r) { clear_pv_array(mut state, r) }
+        return invalid_window_hr()
+    }
+    if !d.alive {
+        state.prop_stores.insert(sid, move d)
+        if new_opt is .Some(r) { clear_pv_array(mut state, r) }
+        return invalid_window_hr()
+    }
+    let pos = std.u64.MAX
+    for i in 0u64..d.entries.len() {
+        if prop_key_eq(d.entries[i].key, key) {
+            pos = i
+            break
+        }
+    }
+    let old_opt: Option<PropContent> = .None
+    if pos != std.u64.MAX {
+        if new_opt is .Some(r) {
+            old_opt = .Some(std.mem.replace(mut d.entries[pos].content, .Stored(r)))
+        } else if (try d.entries.remove(pos)) is .Ok(rem) {
+            old_opt = .Some(move rem.content)
+        }
+    } else if new_opt is .Some(r) {
+        d.entries.push(PropEntry { key, content: .Stored(r) })
+    }
+    state.prop_stores.insert(sid, move d)
+    if old_opt is .Some(old) { clear_prop_content(mut state, old) }
+    S_OK
+}
+
+pub fn store_commit(state: Shell32CoreState, iface: u64) -> i32 {
+    let .Some(ir) = state.prop_store_ifaces.get_view(iface) else { return E_INVALIDARG }
+    let .Some(d) = state.prop_stores.get_view(ir.store_id) else { return invalid_window_hr() }
+    if !d.writable { STG_E_ACCESSDENIED } else if !d.alive { invalid_window_hr() } else { S_OK }
+}
+
+/// Remove and release the property store owned by `hwnd` on window destruction.
+pub fn forget_window_properties(mut state: Shell32CoreState, hwnd: u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(sid) = state.window_stores.remove(hwnd) else { return }
+    let .Some(d) = state.prop_stores.remove(sid) else { return }
+    let old = std.mem.replace(mut d.entries, [])
+    d.alive = false
+    d.pinned_by_window = false
+    if d.iface_refs > 0u32 {
+        state.prop_stores.insert(sid, move d)
+    }
+    clear_prop_entries(mut state, move old)
+}
+
+pub fn shell_get_property_store_for_window(
+    mut state: Shell32CoreState,
+    hwnd: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let sid = if state.window_stores.lookup(hwnd) is .Some(existing) {
+        if hwnd != Shell32CoreHost.desktop_hwnd() && !Shell32CoreHost.is_window(hwnd) {
+            return invalid_window_hr()
+        }
+        existing
+    } else {
+        if hwnd != Shell32CoreHost.desktop_hwnd() && !Shell32CoreHost.is_window(hwnd) {
+            return invalid_window_hr()
+        }
+        let fresh = alloc_prop_store_data(mut state, [], true, false, "", [], true)
+        state.window_stores.insert(hwnd, fresh)
+        fresh
+    }
+    return_store_iface(mut state, sid, riid_va, out_va)
+}
+
+pub fn temporary_item_store(mut state: Shell32CoreState, item: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if item == 0u64 { return (E_POINTER, 0u64) }
+    let (qhr, item2) = com_call_qi_guid(mut state, item, IID_ISHELL_ITEM2)
+    if qhr < 0i32 || item2 == 0u64 { return (if qhr < 0i32 { qhr } else { E_NOINTERFACE }, 0u64) }
+    let scratch = alloc_internal(mut state, 24u64)
+    if scratch == 0u64 {
+        com_call_release(mut state, item2)
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    let _ = wr_guid(scratch, IID_IPROPERTY_STORE)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let hr = com_call_hr(mut state, item2, 8u32, GPS_TEMPORARY.to_u64(), scratch, scratch + 16u64)
+    let store = rd_u64(scratch + 16u64) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    com_call_release(mut state, item2)
+    if hr < 0i32 { return (hr, 0u64) }
+    if store == 0u64 { (E_FAIL, 0u64) } else { (S_OK, store) }
+}
+
+pub fn shell_set_temporary_property_for_item(
+    mut state: Shell32CoreState,
+    item: u64,
+    key_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if key_va == 0u64 || val_va == 0u64 { return E_POINTER }
+    let (hr, store) = temporary_item_store(mut state, item)
+    if hr < 0i32 { return hr }
+    let res = com_call_hr(mut state, store, 6u32, key_va, val_va, 0u64)
+    com_call_release(mut state, store)
+    res
+}
+
+/// Shared helper for `SHGetTemporaryPropertyForItem` in sibling slices.
+pub fn get_temporary_property_for_item(
+    mut state: Shell32CoreState,
+    item: u64,
+    key_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if key_va == 0u64 || val_va == 0u64 { return E_POINTER }
+    let _ = zero_mem(val_va, 24u64)
+    let (hr, store) = temporary_item_store(mut state, item)
+    if hr < 0i32 { return hr }
+    let res = com_call_hr(mut state, store, 5u32, key_va, val_va, 0u64)
+    com_call_release(mut state, store)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// GPS validation, filesystem store, delayed factory, IShellItem2 slots 8..=11
+// ---------------------------------------------------------------------------
+
+pub fn validate_gps_flags(flags: u32) -> i32 {
+    let handler = (flags & (GPS_HANDLERPROPERTIESONLY | GPS_READWRITE)) != 0u32
+    let unknown = (flags & (0xFFFF_FFFFu32 ^ 0x1FFFu32)) != 0u32
+    if unknown
+        || ((flags & GPS_TEMPORARY) != 0u32 && flags != GPS_TEMPORARY)
+        || (handler && (flags & (GPS_FASTPROPERTIESONLY | GPS_BESTEFFORT)) != 0u32)
+        || ((flags & GPS_FASTPROPERTIESONLY) != 0u32 && (flags & (GPS_DELAYCREATION | GPS_OPENSLOWITEM)) != 0u32)
+        || ((flags & GPS_READWRITE) != 0u32 && (flags & GPS_DELAYCREATION) != 0u32)
+    {
+        return E_INVALIDARG
+    }
+    let only = flags & (GPS_EXTRINSICPROPERTIESONLY | GPS_VOLATILEPROPERTIESONLY)
+    let include = flags & (GPS_EXTRINSICPROPERTIES | GPS_VOLATILEPROPERTIES)
+    if only != 0u32 || (include != 0u32 && (flags & GPS_BESTEFFORT) == 0u32) {
+        return E_NOTIMPL
+    }
+    S_OK
+}
+
+pub fn default_item_keys() -> Vec<[u8; 20]> {
+    let out: Vec<[u8; 20]> = Vec.with_capacity(18u64)
+    out.push(raw_prop_key(FMTID_STORAGE, 10u32))
+    out.push(raw_prop_key(FMTID_STORAGE, 12u32))
+    out.push(raw_prop_key(FMTID_STORAGE, 13u32))
+    out.push(raw_prop_key(FMTID_STORAGE, 14u32))
+    out.push(raw_prop_key(FMTID_STORAGE, 15u32))
+    out.push(raw_prop_key(FMTID_STORAGE, 16u32))
+    out.push(raw_prop_key(FMTID_FILE_NAME, 100u32))
+    out.push(raw_prop_key(FMTID_ITEM_PATH_DISPLAY, 7u32))
+    out.push(raw_prop_key(FMTID_PARSING_NAME, 24u32))
+    out.push(raw_prop_key(FMTID_FILE_EXTENSION, 100u32))
+    out.push(raw_prop_key(FMTID_VERSION, 3u32))
+    out.push(raw_prop_key(FMTID_VERSION, 4u32))
+    out.push(raw_prop_key(FMTID_VERSION, 5u32))
+    out.push(raw_prop_key(FMTID_VERSION, 6u32))
+    out.push(raw_prop_key(FMTID_VERSION, 7u32))
+    out.push(raw_prop_key(FMTID_VERSION, 9u32))
+    out.push(raw_prop_key(FMTID_DOC_SUMMARY, 15u32))
+    out.push(raw_prop_key(FMTID_MEDIA_SUMMARY, 11u32))
+    move out
+}
+
+pub fn has_entry_key(entries: [PropEntry], key: [u8; 20]) -> bool {
+    for i in 0u64..entries.len() {
+        if prop_key_eq(entries[i].key, key) { return true }
+    }
+    false
+}
+
+pub fn has_vf_key(fields: [PropVersionField], key: [u8; 20]) -> bool {
+    for i in 0u64..fields.len() {
+        if prop_key_eq(fields[i].key, key) { return true }
+    }
+    false
+}
+
+pub fn filesystem_store(
+    mut state: Shell32CoreState,
+    obj: u64,
+    keys: [[u8; 20]],
+    flags: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let entries: Vec<PropEntry> = []
+    let fields: Vec<PropVersionField> = []
+    let best_effort = (flags & GPS_BESTEFFORT) != 0u32
+    let scratch = alloc_internal(mut state, 44u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Some(prop) = match_property_key_raw(key) else { continue }
+        if prop is .Version(vf) {
+            if (flags & GPS_FASTPROPERTIESONLY) == 0u32 && !has_vf_key(fields, key) {
+                fields.push(PropVersionField { key, name: vf.clone() })
+            }
+            continue
+        }
+        if has_entry_key(entries, key) { continue }
+        let reads_file = match prop {
+            .Size | .FileAttributes | .DateAccessed | .DateCreated | .DateModified => true
+            _ => false
+        }
+        if reads_file && (flags & GPS_FASTPROPERTIESONLY) != 0u32 { continue }
+        if reads_file && (flags & GPS_DELAYCREATION) != 0u32 {
+            com_call_add_ref(mut state, obj)
+            entries.push(PropEntry { key, content: .Deferred { item_va: obj, best_effort } })
+            continue
+        }
+        let _ = wr_bytes(scratch, key)
+        let _ = zero_mem(scratch + 20u64, 24u64)
+        let hr = shell_item2_get_property(mut state, obj, scratch, scratch + 20u64)
+        if hr < 0i32 {
+            if best_effort { continue }
+            let _ = free_internal(mut state, scratch)
+            clear_prop_entries(mut state, move entries)
+            return hr
+        }
+        let vt = rd_u16(scratch + 20u64) ?? 0u16
+        if vt != 0u16 {
+            let raw = rd_arr24(scratch + 20u64) ?? [0u8; 24]
+            entries.push(PropEntry { key, content: .Stored(raw) })
+        }
+    }
+    let _ = free_internal(mut state, scratch)
+    let has_ver = !fields.is_empty()
+    let vpath: str = ""
+    if has_ver {
+        let .Some(wp) = shell_item_snapshot_path(state, obj) else {
+            clear_prop_entries(mut state, move entries)
+            return E_FAIL
+        }
+        vpath = wp
+    }
+    let sid = alloc_prop_store_data(mut state, move entries, false, has_ver, move vpath, move fields, false)
+    if has_ver && (flags & GPS_DELAYCREATION) == 0u32 {
+        ensure_store_versions_loaded(mut state, sid)
+    }
+    return_store_iface(mut state, sid, riid_va, out_va)
+}
+
+pub fn factory_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_STORE_FACTORY && iid != IID_IDELAYED_PROPERTY_STORE_FACTORY {
+        return E_NOINTERFACE
+    }
+    let .Some(rec) = state.factories.remove(iface) else { return E_INVALIDARG }
+    rec.refcount += 1u32
+    state.factories.insert(iface, move rec)
+    let _ = wr_u64(ppv_va, iface)
+    S_OK
+}
+
+pub fn factory_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
+    let .Some(rec) = state.factories.remove(iface) else { return 0u32 }
+    rec.refcount += 1u32
+    let rc = rec.refcount
+    state.factories.insert(iface, move rec)
+    rc
+}
+
+pub fn factory_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(rec) = state.factories.remove(iface) else { return 0u32 }
+    if rec.refcount > 1u32 {
+        rec.refcount -= 1u32
+        let rc = rec.refcount
+        state.factories.insert(iface, move rec)
+        return rc
+    }
+    let item = rec.item_va
+    let creator = rec.creator_va
+    let _ = free_internal(mut state, iface)
+    com_call_release(mut state, item)
+    if creator != 0u64 { com_call_release(mut state, creator) }
+    0u32
+}
+
+pub fn factory_get_store(
+    mut state: Shell32CoreState,
+    iface: u64,
+    flags: u32,
+    creator: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(v) = state.factories.get_view(iface) else { return E_INVALIDARG }
+    let item = v.item_va
+    item_properties(mut state, item, .None, flags, creator, riid_va, out_va)
+}
+
+pub fn factory_get_store_for_keys(
+    mut state: Shell32CoreState,
+    iface: u64,
+    keys_va: u64,
+    count: u32,
+    flags: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let .Some(v) = state.factories.get_view(iface) else { return E_INVALIDARG }
+    let item = v.item_va
+    shell_item2_get_property_store_for_keys(mut state, item, keys_va, count, flags, riid_va, out_va)
+}
+
+pub fn factory_get_delayed_store(
+    mut state: Shell32CoreState,
+    iface: u64,
+    flags: u32,
+    source: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    wr_null_ptr(out_va)
+    if riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    let .Some(v) = state.factories.get_view(iface) else { return E_INVALIDARG }
+    let item = v.item_va
+    let creator = v.creator_va
+    let name = v.name.clone()
+    let clsid = v.clsid
+    let keys: Vec<[u8; 20]> = []
+    for i in 0u64..v.keys.len() { keys.push(v.keys[i]) }
+    match source {
+        0u32 => filesystem_store(mut state, item, keys, flags, riid_va, out_va)
+        1u32 => Shell32CoreHost.open_property_handler(item, name, clsid, false, creator, riid_va, out_va)
+        _ => E_INVALIDARG
+    }
+}
+
+pub fn item_properties(
+    mut state: Shell32CoreState,
+    obj: u64,
+    keys_opt: Option<Vec<[u8; 20]>>,
+    flags: u32,
+    creator: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if obj == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let vhr = validate_gps_flags(flags)
+    if vhr < 0i32 { return vhr }
+    if flags == GPS_TEMPORARY {
+        let .Some(v) = state.shell_items.get_view(obj) else { return E_INVALIDARG }
+        let ts = v.temp_store_va
+        if ts == 0u64 {
+            let sid = alloc_prop_store_data(mut state, [], true, false, "", [], false)
+            ts = new_prop_store_iface(mut state, sid)
+            if ts == 0u64 {
+                let _ = state.prop_stores.remove(sid)
+                return E_OUTOFMEMORY
+            }
+            if state.shell_items.remove(obj) is .Some(rec) {
+                rec.temp_store_va = ts
+                state.shell_items.insert(obj, move rec)
+            }
+        }
+        return store_qi(mut state, ts, riid_va, out_va)
+    }
+    let requested: Vec<[u8; 20]> = if keys_opt is .Some(k) {
+        let copy: Vec<[u8; 20]> = Vec.with_capacity(k.len())
+        for i in 0u64..k.len() { copy.push(k[i]) }
+        move copy
+    } else {
+        default_item_keys()
+    }
+    if (flags & GPS_FASTPROPERTIESONLY) != 0u32 {
+        return filesystem_store(mut state, obj, requested, flags, riid_va, out_va)
+    }
+    let handler_only = (flags & (GPS_HANDLERPROPERTIESONLY | GPS_READWRITE)) != 0u32
+    let .Some(name) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let (hhr, clsid) = Shell32CoreHost.property_handler_clsid(name)
+    if hhr < 0i32 {
+        if !handler_only && (hhr == NO_PROPERTY_HANDLER || (flags & GPS_BESTEFFORT) != 0u32) {
+            return filesystem_store(mut state, obj, requested, flags, riid_va, out_va)
+        }
+        return hhr
+    }
+    if (flags & GPS_DELAYCREATION) != 0u32 {
+        if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+        let fac = alloc_com_header(mut state, state.vtbl_factory_va)
+        if fac == 0u64 { return E_OUTOFMEMORY }
+        com_call_add_ref(mut state, obj)
+        if creator != 0u64 { com_call_add_ref(mut state, creator) }
+        state.factories.insert(fac, DelayedFactoryRecord {
+            refcount: 1u32
+            item_va: obj
+            creator_va: creator
+            name: move name
+            clsid
+            keys: move requested
+        })
+        let scratch = alloc_internal(mut state, 8u64)
+        if scratch == 0u64 {
+            let _ = factory_release(mut state, fac)
+            return E_OUTOFMEMORY
+        }
+        let _ = wr_u32(scratch, 0u32)
+        let _ = wr_u32(scratch + 4u64, 1u32)
+        let (src_ptr, src_cnt) = if (flags & GPS_HANDLERPROPERTIESONLY) != 0u32 {
+            (scratch + 4u64, 1u32)
+        } else {
+            (scratch, 2u32)
+        }
+        let hr = Shell32CoreHost.ps_create_delayed_multiplex_store(flags, fac, src_ptr, src_cnt, riid_va, out_va)
+        let _ = free_internal(mut state, scratch)
+        let _ = factory_release(mut state, fac)
+        return hr
+    }
+    if handler_only {
+        return Shell32CoreHost.open_property_handler(
+            obj,
+            name,
+            clsid,
+            (flags & GPS_READWRITE) != 0u32,
+            creator,
+            riid_va,
+            out_va,
+        )
+    }
+    let scratch = alloc_internal(mut state, 32u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_guid(scratch, IID_IPROPERTY_STORE)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let _ = wr_u64(scratch + 24u64, 0u64)
+    let bhr = filesystem_store(mut state, obj, requested, flags, scratch, scratch + 16u64)
+    let base = rd_u64(scratch + 16u64) ?? 0u64
+    if bhr < 0i32 || base == 0u64 {
+        let _ = free_internal(mut state, scratch)
+        return if bhr < 0i32 { bhr } else { E_FAIL }
+    }
+    let ohr = Shell32CoreHost.open_property_handler(obj, name, clsid, false, creator, scratch, scratch + 24u64)
+    let handler = rd_u64(scratch + 24u64) ?? 0u64
+    if ohr < 0i32 || handler == 0u64 {
+        let _ = free_internal(mut state, scratch)
+        let res = if ohr < 0i32 && (flags & GPS_BESTEFFORT) != 0u32 {
+            com_call_hr(mut state, base, 0u32, riid_va, out_va, 0u64)
+        } else if ohr < 0i32 {
+            ohr
+        } else {
+            E_FAIL
+        }
+        com_call_release(mut state, base)
+        return res
+    }
+    let mhr = Shell32CoreHost.ps_create_multiplex_store(scratch + 16u64, 2u32, riid_va, out_va)
+    let _ = free_internal(mut state, scratch)
+    com_call_release(mut state, handler)
+    com_call_release(mut state, base)
+    mhr
+}
+
+pub fn shell_item2_get_property_store(mut state: Shell32CoreState, obj: u64, flags: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    item_properties(mut state, obj, .None, flags, 0u64, riid_va, out_va)
+}
+
+pub fn shell_item2_get_property_store_with_create_object(mut state: Shell32CoreState, obj: u64, flags: u32, creator: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    item_properties(mut state, obj, .None, flags, creator, riid_va, out_va)
+}
+
+pub fn shell_item2_get_property_store_for_keys(
+    mut state: Shell32CoreState,
+    obj: u64,
+    keys_va: u64,
+    count: u32,
+    flags: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    wr_null_ptr(out_va)
+    if keys_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    if count == 0u32 || checked_mul32(count, 20u32).is_none() { return E_INVALIDARG }
+    let list: Vec<[u8; 20]> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let .Some(k) = rd_arr20(keys_va + i * 20u64) else { return E_POINTER }
+        list.push(k)
+    }
+    item_properties(mut state, obj, .Some(move list), flags, 0u64, riid_va, out_va)
+}
+
+pub fn registered_property_list(win_path: str, fmtid: [u8; 16], pid: u32) -> Option<str> needs { Shell32CoreHost } {
+    let .Some(vname) = Shell32CoreHost.property_list_reg_name(fmtid, pid) else { return .None }
+    let leaf = shell_item_leaf_name(win_path)
+    if rfind_byte(leaf, 0x2Eu8) is .Some(pos) {
+        let ext = leaf[pos..leaf.len()].clone()
+        if Shell32CoreHost.reg_get_string(HKCR, ext, .None) is .Some(cls) {
+            if !cls.is_empty() {
+                if Shell32CoreHost.reg_get_string(HKCR, cls, .Some(vname.clone())) is .Some(s) {
+                    return .Some(s)
+                }
+            }
+        }
+        if Shell32CoreHost.reg_get_string(HKCR, "SystemFileAssociations\\$ext", .Some(vname.clone())) is .Some(s2) {
+            return .Some(s2)
+        }
+        if Shell32CoreHost.reg_get_string(HKCR, ext, .Some("PerceivedType")) is .Some(pt) {
+            if Shell32CoreHost.reg_get_string(HKCR, "SystemFileAssociations\\$pt", .Some(vname.clone())) is .Some(s3) {
+                return .Some(s3)
+            }
+        }
+    }
+    if Shell32CoreHost.reg_get_string(HKCR, "*", .Some(vname.clone())) is .Some(s4) {
+        return .Some(s4)
+    }
+    Shell32CoreHost.reg_get_string(HKCR, "AllFilesystemObjects", .Some(vname))
+}
+
+pub fn shell_item2_get_property_description_list(
+    state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    wr_null_ptr(out_va)
+    if obj == 0u64 || key_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(raw) = rd_arr20(key_va) else { return E_POINTER }
+    let .Some(text) = registered_property_list(win_path, copy_arr16(raw, 0u64), bytes_u32_le(raw, 16u64)) else {
+        return TYPE_E_ELEMENTNOTFOUND
+    }
+    Shell32CoreHost.ps_get_property_desc_list_from_string(text, riid_va, out_va)
+}
+
+pub fn shell_get_property_store_from_parsing_name(
+    mut state: Shell32CoreState,
+    name_va: u64,
+    pbc: u64,
+    flags: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    wr_null_ptr(out_va)
+    if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let vhr = validate_gps_flags(flags)
+    if vhr < 0i32 { return vhr }
+    let scratch = alloc_internal(mut state, 24u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_guid(scratch, IID_ISHELL_ITEM2)
+    let _ = wr_u64(scratch + 16u64, 0u64)
+    let hr = shell_create_item_from_parsing_name(mut state, name_va, pbc, scratch, scratch + 16u64)
+    let item = rd_u64(scratch + 16u64) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if hr < 0i32 { return hr }
+    let res = com_call_hr(mut state, item, 8u32, flags.to_u64(), riid_va, out_va)
+    com_call_release(mut state, item)
+    res
+}

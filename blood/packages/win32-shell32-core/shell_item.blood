@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/shell32/shellitem.c and include/propkey.h, LGPL-2.1-or-later).
+// Copyright 2008 Vincent Povirk for CodeWeavers, and the Wine project authors.
+
+/// `IShellItem`, `IShellItem2` (21 vtable slots at `VT_ITEM_BASE`),
+/// `IPersist` / `IPersistIDList` (6 secondary vtable slots at `VT_PERSIST_BASE`,
+/// interface pointer at `obj_va + 8`), `shell_item_create_instance` for
+/// `CLSID_ShellItem`, and `SHCreateItemFromParsingName` /
+/// `SHCreateItemFromIDList` / `SHGetKnownFolderItem` / `SHGetItemFromObject` /
+/// `SHCreateShellItem` / `SHCreateItemFromRelativeName` /
+/// `SHCreateItemInKnownFolder`.
+namespace win32_shell32_core
+
+pub const SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL: u32 = 0x2000_0000u32
+
+pub const FMTID_STORAGE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB725_F130u32, data2: 0x47EFu16, data3: 0x101Au16,
+    data4: [0xA5u8, 0xF1u8, 0x02u8, 0x60u8, 0x8Cu8, 0x9Eu8, 0xEBu8, 0xACu8],
+}
+pub const FMTID_FILE_NAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x41CF_5AE0u32, data2: 0xF75Au16, data3: 0x4806u16,
+    data4: [0xBDu8, 0x87u8, 0x59u8, 0xC7u8, 0xD9u8, 0x24u8, 0x8Eu8, 0xB9u8],
+}
+pub const FMTID_ITEM_PATH_DISPLAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE3E0_584Cu32, data2: 0xB788u16, data3: 0x4A5Au16,
+    data4: [0xBBu8, 0x20u8, 0x7Fu8, 0x5Au8, 0x44u8, 0xC9u8, 0xACu8, 0xDDu8],
+}
+pub const FMTID_PARSING_NAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2863_6AA6u32, data2: 0x953Du16, data3: 0x11D2u16,
+    data4: [0xB5u8, 0xD6u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x18u8, 0xD0u8],
+}
+pub const FMTID_FILE_EXTENSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE4F1_0A3Cu32, data2: 0x49E6u16, data3: 0x405Du16,
+    data4: [0x82u8, 0x88u8, 0xA2u8, 0x3Bu8, 0xD4u8, 0xEEu8, 0xAAu8, 0x6Cu8],
+}
+
+@derive(Eq)
+pub enum KnownProperty {
+    ItemNameDisplay
+    Size
+    FileAttributes
+    DateModified
+    DateCreated
+    DateAccessed
+    FileName
+    ItemPathDisplay
+    ParsingName
+    FileExtension
+    Version(str)
+}
+
+pub fn match_property_key_raw(raw: [u8; 20]) -> Option<KnownProperty> {
+    let g = port_bytes.Guid.from_le_bytes(copy_arr16(raw, 0u64))
+    let pid = bytes_u32_le(raw, 16u64)
+    if g == FMTID_STORAGE {
+        match pid {
+            10u32 => .Some(.ItemNameDisplay)
+            12u32 => .Some(.Size)
+            13u32 => .Some(.FileAttributes)
+            14u32 => .Some(.DateModified)
+            15u32 => .Some(.DateCreated)
+            16u32 => .Some(.DateAccessed)
+            _ => .None
+        }
+    } else if g == FMTID_FILE_NAME && pid == 100u32 {
+        .Some(.FileName)
+    } else if g == FMTID_ITEM_PATH_DISPLAY && pid == 7u32 {
+        .Some(.ItemPathDisplay)
+    } else if g == FMTID_PARSING_NAME && pid == 24u32 {
+        .Some(.ParsingName)
+    } else if g == FMTID_FILE_EXTENSION && pid == 100u32 {
+        .Some(.FileExtension)
+    } else if version_field(g, pid) is .Some(vf) {
+        .Some(.Version(vf))
+    } else {
+        .None
+    }
+}
+
+pub fn match_property_key(key_va: u64) -> Option<KnownProperty> needs { port_guest_mem.GuestMemSys } {
+    if key_va == 0u64 { return .None }
+    let .Some(raw) = rd_arr20(key_va) else { return .None }
+    match_property_key_raw(raw)
+}
+
+pub fn query_item_string_prop(win_path: str, prop: KnownProperty) -> Option<str> needs { Shell32CoreHost } {
+    match prop {
+        .ItemNameDisplay | .FileName => .Some(shell_item_leaf_name(win_path))
+        .ItemPathDisplay | .ParsingName => .Some(win_path.clone())
+        .Version(field) => Shell32CoreHost.version_query_string(win_path, field)
+        .FileExtension => {
+            let leaf = shell_item_leaf_name(win_path)
+            if rfind_byte(leaf, 0x2Eu8) is .Some(pos) {
+                if pos > 0u64 {
+                    return .Some(leaf[pos..leaf.len()].clone())
+                }
+            }
+            .Some("")
+        }
+        _ => .None
+    }
+}
+
+pub fn shell_item_new_raw(
+    mut state: Shell32CoreState,
+    move pidl: Vec<u8>,
+    move win_path: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let obj = alloc_dual_com_header(mut state, state.vtbl_item_va, state.vtbl_persist_va)
+    if obj == 0u64 { return 0u64 }
+    let rec = ShellItemRecord {
+        refcount: 1u32
+        pidl: move pidl
+        win_path: move win_path
+        temp_store_va: 0u64
+    }
+    state.shell_items.insert(obj, move rec)
+    obj
+}
+
+pub fn shell_item_snapshot_path(state: Shell32CoreState, obj: u64) -> Option<str> {
+    let .Some(v) = state.shell_items.get_view(obj) else { return .None }
+    if v.win_path.is_empty() { .None } else { .Some(v.win_path.clone()) }
+}
+
+pub fn shell_item_qi_impl(
+    mut state: Shell32CoreState,
+    obj: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if obj == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    let .Some(rec) = state.shell_items.remove(obj) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_ISHELL_ITEM || iid == IID_ISHELL_ITEM2 {
+        rec.refcount += 1u32
+        state.shell_items.insert(obj, move rec)
+        let _ = wr_u64(ppv_va, obj)
+        S_OK
+    } else if iid == IID_IPERSIST || iid == IID_IPERSIST_IDLIST {
+        rec.refcount += 1u32
+        state.shell_items.insert(obj, move rec)
+        let _ = wr_u64(ppv_va, obj + 8u64)
+        S_OK
+    } else {
+        state.shell_items.insert(obj, move rec)
+        E_NOINTERFACE
+    }
+}
+
+pub fn shell_item_add_ref_impl(mut state: Shell32CoreState, obj: u64) -> u32 {
+    if obj == 0u64 { return 0u32 }
+    let .Some(rec) = state.shell_items.remove(obj) else { return 0u32 }
+    rec.refcount += 1u32
+    let rc = rec.refcount
+    state.shell_items.insert(obj, move rec)
+    rc
+}
+
+pub fn shell_item_release_impl(
+    mut state: Shell32CoreState,
+    obj: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if obj == 0u64 { return 0u32 }
+    let .Some(rec) = state.shell_items.remove(obj) else { return 0u32 }
+    if rec.refcount <= 1u32 {
+        let ts = rec.temp_store_va
+        let _ = free_internal(mut state, obj)
+        if ts != 0u64 { com_call_release(mut state, ts) }
+        0u32
+    } else {
+        rec.refcount -= 1u32
+        let rc = rec.refcount
+        state.shell_items.insert(obj, move rec)
+        rc
+    }
+}
+
+pub fn shell_item_bind_to_handler(
+    state: Shell32CoreState,
+    obj: u64,
+    _pbc: u64,
+    bhid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if obj == 0u64 { return E_INVALIDARG }
+    let .Some(req_bhid) = rd_guid(bhid_va) else { return E_POINTER }
+    let .Some(req_iid) = rd_guid(riid_va) else { return E_POINTER }
+    if req_bhid == BHID_STREAM
+        && (req_iid == IID_ISTREAM || req_iid == IID_ISEQUENTIAL_STREAM || req_iid == IID_IUNKNOWN)
+    {
+        let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+        let rd = Shell32CoreHost.read_file_bytes(win_path, MAX_SELECTION_BYTES, false)
+        if !rd.ok {
+            let code = if rd.win32_error != 0u32 {
+                rd.win32_error
+            } else if rd.not_found {
+                ERROR_FILE_NOT_FOUND
+            } else {
+                ERROR_ACCESS_DENIED
+            }
+            return hresult_from_win32(code)
+        }
+        let hglobal = Shell32CoreHost.global_alloc(0x0042u32, rd.data.len())
+        if hglobal == 0u64 { return E_OUTOFMEMORY }
+        if !rd.data.is_empty() {
+            let .Some(span) = Shell32CoreHost.global_lock_span(hglobal) else {
+                let _ = Shell32CoreHost.global_free(hglobal)
+                return E_OUTOFMEMORY
+            }
+            if span.va == 0u64 || span.size < rd.data.len() || !wr_bytes(span.va, rd.data) {
+                Shell32CoreHost.global_unlock(hglobal)
+                let _ = Shell32CoreHost.global_free(hglobal)
+                return E_OUTOFMEMORY
+            }
+            Shell32CoreHost.global_unlock(hglobal)
+        }
+        let (hr, stream) = Shell32CoreHost.create_stream_on_hglobal(hglobal, true)
+        if hr < 0i32 {
+            let _ = Shell32CoreHost.global_free(hglobal)
+            return hr
+        }
+        let _ = wr_u64(ppv_va, stream)
+        return hr
+    }
+    E_NOINTERFACE
+}
+
+pub fn shell_item_get_parent(
+    mut state: Shell32CoreState,
+    obj: u64,
+    ppsi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppsi_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppsi_va, 0u64)
+    if obj == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(parent_win) = shell_item_parent_win_path(win_path) else { return E_NOTIMPL }
+    let st = Shell32CoreHost.stat_path(parent_win)
+    if !st.exists { return hresult_from_win32(ERROR_PATH_NOT_FOUND) }
+    let parent_pidl = build_pidl_bytes_for_path(
+        parent_win,
+        true,
+        0u32,
+        low_u16(FILE_ATTRIBUTE_DIRECTORY.to_u64()),
+    ) ?? []
+    let parent = shell_item_new_raw(mut state, move parent_pidl, move parent_win)
+    if parent == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(ppsi_va, parent)
+    S_OK
+}
+
+pub fn shell_item_get_display_name(
+    mut state: Shell32CoreState,
+    obj: u64,
+    sigdn_name: u32,
+    ppsz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppsz_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppsz_va, 0u64)
+    if obj == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(text) = format_sigdn_name(win_path, sigdn_name) else { return E_INVALIDARG }
+    let ptr = cotask_alloc_wide(mut state, text)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(ppsz_va, ptr)
+    S_OK
+}
+
+pub fn shell_item_get_attributes(
+    state: Shell32CoreState,
+    obj: u64,
+    mask: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u32(out_va, 0u32)
+    if obj == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(sfgao) = query_sfgao(win_path, 0u32, SHGFI_ATTRIBUTES, 0u32) else {
+        return hresult_from_win32(ERROR_FILE_NOT_FOUND)
+    }
+    let matched = sfgao & mask
+    let _ = wr_u32(out_va, matched)
+    if matched == mask { S_OK } else { S_FALSE }
+}
+
+pub fn cmp_str_bytes(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+pub fn shell_item_compare(
+    mut state: Shell32CoreState,
+    obj: u64,
+    psi: u64,
+    hint: u32,
+    pi_order_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if pi_order_va == 0u64 { return E_POINTER }
+    let _ = wr_i32(pi_order_va, 0i32)
+    if obj == 0u64 || psi == 0u64 { return E_INVALIDARG }
+    if psi == obj { return S_OK }
+    let .Some(my_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let other_path = if state.shell_items.contains(psi) {
+        let .Some(p) = shell_item_snapshot_path(state, psi) else { return E_FAIL }
+        p
+    } else {
+        let scratch = alloc_internal(mut state, 8u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u64(scratch, 0u64)
+        let sigdn = if (hint & SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL) != 0u32 {
+            SIGDN_FILESYSPATH
+        } else {
+            SIGDN_DESKTOPABSOLUTEEDITING
+        }
+        let hr = com_call_hr(mut state, psi, 5u32, sigdn.to_u64(), scratch, 0u64)
+        let name_ptr = rd_u64(scratch) ?? 0u64
+        if (hr < 0i32 || name_ptr == 0u64) && sigdn != SIGDN_FILESYSPATH {
+            let _ = wr_u64(scratch, 0u64)
+            hr = com_call_hr(mut state, psi, 5u32, SIGDN_FILESYSPATH.to_u64(), scratch, 0u64)
+            name_ptr = rd_u64(scratch) ?? 0u64
+        }
+        let _ = free_internal(mut state, scratch)
+        if hr < 0i32 || name_ptr == 0u64 {
+            return if hr < 0i32 { hr } else { E_FAIL }
+        }
+        let s = normalize_win_path_lex(utf16_units_to_str_lossy(read_u16_z_bounded(name_ptr, DEFAULT_MAX_STR_LEN)))
+        cotask_free(mut state, name_ptr)
+        s
+    }
+    let ord = cmp_str_bytes(ascii_lower_str(my_path), ascii_lower_str(other_path))
+    let _ = wr_i32(pi_order_va, ord)
+    if ord == 0i32 { S_OK } else { S_FALSE }
+}
+
+pub fn query_item_stat(win_path: str) -> (i32, HostFileStat) needs { Shell32CoreHost } {
+    let st = Shell32CoreHost.stat_path(win_path)
+    if !st.exists {
+        let code = if st.win32_error != 0u32 { st.win32_error } else { ERROR_FILE_NOT_FOUND }
+        return (hresult_from_win32(code), st)
+    }
+    (S_OK, st)
+}
+
+pub fn shell_item2_update(obj: u64, _pbc: u64) -> i32 {
+    if obj == 0u64 { E_INVALIDARG } else { S_OK }
+}
+
+pub fn shell_item2_get_property(
+    mut state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if pv_va == 0u64 { return E_POINTER }
+    let _ = zero_mem(pv_va, 24u64)
+    if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(prop) = match_property_key(key_va) else { return TYPE_E_ELEMENTNOTFOUND }
+    match prop {
+        .Size => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return hr }
+            let _ = wr_u16(pv_va, 21u16)
+            let _ = wr_u64(pv_va + 8u64, st.size)
+            S_OK
+        }
+        .FileAttributes => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return hr }
+            let attrs = if st.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_ARCHIVE }
+            let _ = wr_u16(pv_va, 19u16)
+            let _ = wr_u32(pv_va + 8u64, attrs)
+            S_OK
+        }
+        .DateModified => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return hr }
+            let _ = wr_u16(pv_va, 64u16)
+            let _ = wr_u64(pv_va + 8u64, st.write_ft)
+            S_OK
+        }
+        .DateCreated => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return hr }
+            let _ = wr_u16(pv_va, 64u16)
+            let _ = wr_u64(pv_va + 8u64, if st.creation_ft != 0u64 { st.creation_ft } else { st.write_ft })
+            S_OK
+        }
+        .DateAccessed => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return hr }
+            let _ = wr_u16(pv_va, 64u16)
+            let _ = wr_u64(pv_va + 8u64, if st.access_ft != 0u64 { st.access_ft } else { st.write_ft })
+            S_OK
+        }
+        _ => {
+            let .Some(text) = query_item_string_prop(win_path, prop) else { return TYPE_E_ELEMENTNOTFOUND }
+            let ptr = cotask_alloc_wide(mut state, text)
+            if ptr == 0u64 { return E_OUTOFMEMORY }
+            let _ = wr_u16(pv_va, 31u16)
+            let _ = wr_u64(pv_va + 8u64, ptr)
+            S_OK
+        }
+    }
+}
+
+pub fn shell_item2_get_clsid(
+    state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+    pclsid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if !writable(pclsid_va, 16u64) { return E_POINTER }
+    let value: [u8; 16] = [0u8; 16]
+    let status = if obj == 0u64 || key_va == 0u64 {
+        E_INVALIDARG
+    } else if !readable(key_va, 20u64) {
+        E_POINTER
+    } else {
+        let .Some(raw) = rd_arr20(key_va) else { return E_POINTER }
+        let g = port_bytes.Guid.from_le_bytes(copy_arr16(raw, 0u64))
+        let pid = bytes_u32_le(raw, 16u64)
+        if pid == 6u32 && g == FMTID_PARSING_NAME {
+            if shell_item_snapshot_path(state, obj) is .Some(wp) {
+                if Shell32CoreHost.is_library_file(wp) {
+                    value = CLSID_LIBRARY_FOLDER.to_le_bytes()
+                    S_OK
+                } else {
+                    TYPE_E_ELEMENTNOTFOUND
+                }
+            } else {
+                TYPE_E_ELEMENTNOTFOUND
+            }
+        } else {
+            TYPE_E_ELEMENTNOTFOUND
+        }
+    }
+    if !wr_bytes(pclsid_va, value) { return E_POINTER }
+    status
+}
+
+pub fn shell_item2_get_file_time(
+    state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+    pft_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if pft_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(pft_va, 0u64)
+    if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(prop) = match_property_key(key_va) else { return TYPE_E_ELEMENTNOTFOUND }
+    match prop {
+        .DateModified | .DateCreated | .DateAccessed => {}
+        _ => return TYPE_E_ELEMENTNOTFOUND
+    }
+    let (hr, st) = query_item_stat(win_path)
+    if hr < 0i32 { return hr }
+    let ft = match prop {
+        .DateModified => st.write_ft
+        .DateCreated => if st.creation_ft != 0u64 { st.creation_ft } else { st.write_ft }
+        _ => if st.access_ft != 0u64 { st.access_ft } else { st.write_ft }
+    }
+    let _ = wr_u64(pft_va, ft)
+    S_OK
+}
+
+pub fn shell_item2_get_uint64_val(
+    state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if obj == 0u64 || key_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return (E_FAIL, 0u64) }
+    match match_property_key(key_va) {
+        .Some(.Size) => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { (hr, 0u64) } else { (S_OK, st.size) }
+        }
+        .Some(.FileAttributes) => {
+            let (hr, st) = query_item_stat(win_path)
+            if hr < 0i32 { return (hr, 0u64) }
+            let attrs = if st.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_ARCHIVE }
+            (S_OK, attrs.to_u64())
+        }
+        _ => (TYPE_E_ELEMENTNOTFOUND, 0u64)
+    }
+}
+
+pub fn shell_item2_get_uint64(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
+    if hr >= 0i32 { let _ = wr_u64(out_va, v) }
+    hr
+}
+
+pub fn shell_item2_get_uint32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u32(out_va, 0u32)
+    let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
+    if hr < 0i32 { return hr }
+    if v > std.u32.MAX.to_u64() { return DISP_E_OVERFLOW }
+    let _ = wr_u32(out_va, low_u32(v))
+    S_OK
+}
+
+pub fn shell_item2_get_int32(state: Shell32CoreState, obj: u64, key_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_i32(out_va, 0i32)
+    let (hr, v) = shell_item2_get_uint64_val(state, obj, key_va)
+    if hr < 0i32 { return hr }
+    if v > std.i32.MAX.to_u64() { return DISP_E_OVERFLOW }
+    let _ = wr_i32(out_va, low_u32(v).cast_signed())
+    S_OK
+}
+
+pub fn shell_item2_get_string(
+    mut state: Shell32CoreState,
+    obj: u64,
+    key_va: u64,
+    ppsz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppsz_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppsz_va, 0u64)
+    if obj == 0u64 || key_va == 0u64 { return E_INVALIDARG }
+    let .Some(win_path) = shell_item_snapshot_path(state, obj) else { return E_FAIL }
+    let .Some(prop) = match_property_key(key_va) else { return TYPE_E_ELEMENTNOTFOUND }
+    let .Some(text) = query_item_string_prop(win_path, prop) else { return TYPE_E_ELEMENTNOTFOUND }
+    let ptr = cotask_alloc_wide(mut state, text)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(ppsz_va, ptr)
+    S_OK
+}
+
+pub fn shell_item2_get_bool(obj: u64, key_va: u64, pf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf_va == 0u64 { return E_POINTER }
+    let _ = wr_i32(pf_va, FALSE_I32)
+    if obj == 0u64 || key_va == 0u64 { E_INVALIDARG } else { TYPE_E_ELEMENTNOTFOUND }
+}
+
+// --- IPersistIDList (secondary interface at `obj + 8`) ---
+
+pub fn persist_idlist_qi(mut state: Shell32CoreState, iface: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iface < 8u64 {
+        wr_null_ptr(ppv_va)
+        return E_INVALIDARG
+    }
+    shell_item_qi_impl(mut state, iface - 8u64, riid_va, ppv_va)
+}
+
+pub fn persist_idlist_add_ref(mut state: Shell32CoreState, iface: u64) -> u32 {
+    if iface < 8u64 { 0u32 } else { shell_item_add_ref_impl(mut state, iface - 8u64) }
+}
+
+pub fn persist_idlist_release(mut state: Shell32CoreState, iface: u64) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface < 8u64 { 0u32 } else { shell_item_release_impl(mut state, iface - 8u64) }
+}
+
+pub fn persist_idlist_get_class_id(iface: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    if iface < 8u64 { return E_INVALIDARG }
+    if wr_guid(out_va, CLSID_SHELL_ITEM) { S_OK } else { E_POINTER }
+}
+
+pub fn persist_idlist_set_id_list(
+    mut state: Shell32CoreState,
+    iface: u64,
+    pidl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if iface < 8u64 || pidl_va == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = read_pidl_bytes(state, pidl_va) else { return E_INVALIDARG }
+    let .Some(win_path) = decode_pidl_bytes_to_path(bytes) else { return E_INVALIDARG }
+    let obj = iface - 8u64
+    let .Some(rec) = state.shell_items.remove(obj) else { return E_INVALIDARG }
+    rec.pidl = move bytes
+    rec.win_path = move win_path
+    state.shell_items.insert(obj, move rec)
+    S_OK
+}
+
+pub fn persist_idlist_get_id_list(
+    mut state: Shell32CoreState,
+    iface: u64,
+    ppidl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppidl_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppidl_va, 0u64)
+    if iface < 8u64 { return E_INVALIDARG }
+    let obj = iface - 8u64
+    let .Some(v) = state.shell_items.get_view(obj) else { return E_INVALIDARG }
+    if v.pidl.is_empty() { return E_FAIL }
+    let bytes = copy_sub_vec(v.pidl, 0u64, v.pidl.len())
+    let ptr = cotask_alloc_bytes(mut state, bytes)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(ppidl_va, ptr)
+    S_OK
+}
+
+pub fn create_shell_item_for_pidl(
+    mut state: Shell32CoreState,
+    move pidl: Vec<u8>,
+    move win_path: str,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let obj = shell_item_new_raw(mut state, move pidl, move win_path)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = shell_item_qi_impl(mut state, obj, riid_va, ppv_va)
+    let _ = shell_item_release_impl(mut state, obj)
+    hr
+}
+
+/// COM class factory entrypoint for `CLSID_ShellItem`. Returns `.None` for other CLSIDs.
+pub fn shell_item_create_instance(
+    mut state: Shell32CoreState,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if clsid != CLSID_SHELL_ITEM { return .None }
+    if outer != 0u64 {
+        wr_null_ptr(out_va)
+        return .Some(CLASS_E_NOAGGREGATION)
+    }
+    let scratch = alloc_internal(mut state, 16u64)
+    if scratch == 0u64 { return .Some(E_OUTOFMEMORY) }
+    let _ = wr_guid(scratch, iid)
+    let hr = create_shell_item_for_pidl(mut state, [], "", scratch, out_va)
+    let _ = free_internal(mut state, scratch)
+    .Some(hr)
+}
+
+// ---------------------------------------------------------------------------
+// Exported functions
+// ---------------------------------------------------------------------------
+
+pub fn shell_create_item_from_parsing_name(
+    mut state: Shell32CoreState,
+    path_va: u64,
+    _pbc: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if path_va == 0u64 { return E_INVALIDARG }
+    if rd_guid(riid_va).is_none() { return E_POINTER }
+    let raw = utf16_units_to_str_lossy(read_u16_z_bounded(path_va, DEFAULT_MAX_STR_LEN))
+    let (hr, win_path, pidl_bytes, _sf) = parse_display_name_str(raw, true)
+    if hr < 0i32 { return hr }
+    create_shell_item_for_pidl(mut state, move pidl_bytes, move win_path, riid_va, ppv_va)
+}
+
+pub fn shell_create_item_from_id_list(
+    mut state: Shell32CoreState,
+    pidl_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if pidl_va == 0u64 { return E_INVALIDARG }
+    if rd_guid(riid_va).is_none() { return E_POINTER }
+    let .Some(bytes) = read_pidl_bytes(state, pidl_va) else { return E_INVALIDARG }
+    let .Some(win_path) = decode_pidl_bytes_to_path(bytes) else { return E_INVALIDARG }
+    create_shell_item_for_pidl(mut state, move bytes, move win_path, riid_va, ppv_va)
+}
+
+pub fn shell_get_known_folder_item(
+    mut state: Shell32CoreState,
+    folder_va: u64,
+    flags: u32,
+    tok: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let scratch = alloc_internal(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr = shell_get_known_folder_id_list(mut state, folder_va, flags, tok, scratch)
+    let pidl = rd_u64(scratch) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if hr < 0i32 { return hr }
+    let res = shell_create_item_from_id_list(mut state, pidl, iid_va, out_va)
+    shell_il_free_inner(mut state, pidl)
+    res
+}
+
+pub fn shell_get_item_from_object(
+    mut state: Shell32CoreState,
+    obj: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let scratch = alloc_internal(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr = shell_get_id_list_from_object(mut state, obj, scratch)
+    let pidl = rd_u64(scratch) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if hr < 0i32 { return hr }
+    let res = shell_create_item_from_id_list(mut state, pidl, iid_va, out_va)
+    shell_il_free_inner(mut state, pidl)
+    res
+}
+
+pub fn shell_create_shell_item(
+    mut state: Shell32CoreState,
+    pidl_parent: u64,
+    psf_parent: u64,
+    pidl: u64,
+    ppsi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppsi_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppsi_va, 0u64)
+    if pidl == 0u64 { return E_INVALIDARG }
+    let full = if pidl_parent != 0u64 {
+        shell_il_combine(mut state, pidl_parent, pidl)
+    } else if psf_parent != 0u64 {
+        let scratch = alloc_internal(mut state, 8u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u64(scratch, 0u64)
+        let phr = get_persisted_pidl(mut state, psf_parent, IID_IPERSIST_FOLDER2, scratch)
+        let pp = rd_u64(scratch) ?? 0u64
+        let _ = free_internal(mut state, scratch)
+        if phr < 0i32 || pp == 0u64 { return E_NOINTERFACE }
+        let combined = shell_il_combine(mut state, pp, pidl)
+        shell_il_free_inner(mut state, pp)
+        combined
+    } else {
+        shell_il_clone(mut state, pidl)
+    }
+    if full == 0u64 { return E_OUTOFMEMORY }
+    let iid_buf = alloc_internal(mut state, 16u64)
+    if iid_buf == 0u64 {
+        shell_il_free_inner(mut state, full)
+        return E_OUTOFMEMORY
+    }
+    let _ = wr_guid(iid_buf, IID_ISHELL_ITEM)
+    let hr = shell_create_item_from_id_list(mut state, full, iid_buf, ppsi_va)
+    let _ = free_internal(mut state, iid_buf)
+    shell_il_free_inner(mut state, full)
+    hr
+}
+
+pub fn shell_create_item_from_relative_name(
+    mut state: Shell32CoreState,
+    psi_parent: u64,
+    name_va: u64,
+    pbc: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if psi_parent == 0u64 || name_va == 0u64 { return E_INVALIDARG }
+    let scratch = alloc_internal(mut state, 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(scratch, 0u64)
+    let hr = com_call_hr(mut state, psi_parent, 5u32, SIGDN_FILESYSPATH.to_u64(), scratch, 0u64)
+    let pname = rd_u64(scratch) ?? 0u64
+    let _ = free_internal(mut state, scratch)
+    if hr < 0i32 || pname == 0u64 {
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let parent_str = utf16_units_to_str_lossy(read_u16_z_bounded(pname, DEFAULT_MAX_STR_LEN))
+    cotask_free(mut state, pname)
+    let rel = utf16_units_to_str_lossy(read_u16_z_bounded(name_va, DEFAULT_MAX_STR_LEN))
+    if rel.is_empty() { return E_INVALIDARG }
+    let base = trim_end_byte(parent_str, 0x5Cu8)
+    let tail = trim_start_slashes(rel)
+    let combined = "$base\\$tail"
+    let w_va = cotask_alloc_wide(mut state, combined)
+    if w_va == 0u64 { return E_OUTOFMEMORY }
+    let res = shell_create_item_from_parsing_name(mut state, w_va, pbc, riid_va, ppv_va)
+    cotask_free(mut state, w_va)
+    res
+}
+
+pub fn shell_create_item_in_known_folder(
+    mut state: Shell32CoreState,
+    kfid_va: u64,
+    flags: u32,
+    item_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if kfid_va == 0u64 { return E_INVALIDARG }
+    let (hr, base) = shell_get_known_folder_path_str(kfid_va, flags, 0u64)
+    if hr < 0i32 { return hr }
+    let full = if item_va == 0u64 {
+        base
+    } else {
+        let sub = utf16_units_to_str_lossy(read_u16_z_bounded(item_va, DEFAULT_MAX_STR_LEN))
+        if sub.is_empty() {
+            base
+        } else {
+            let b = trim_end_byte(base, 0x5Cu8)
+            let t = trim_start_slashes(sub)
+            "$b\\$t"
+        }
+    }
+    let w_va = cotask_alloc_wide(mut state, full)
+    if w_va == 0u64 { return E_OUTOFMEMORY }
+    let res = shell_create_item_from_parsing_name(mut state, w_va, 0u64, riid_va, ppv_va)
+    cotask_free(mut state, w_va)
+    res
+}
