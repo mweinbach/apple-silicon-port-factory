@@ -1,0 +1,574 @@
+/// Clean-room `[MS-CAB]` / `[MS-PATCH]` LZX decompressor for `BSCD` 1.1 shader
+/// archives (window sizes `2^15`..`2^21`, verbatim/aligned-offset/uncompressed
+/// blocks, delta-coded canonical Huffman pretrees, and Intel E8 call-target
+/// restoration).
+///
+/// Implemented strictly from Microsoft's public `[MS-CAB]` 2.2.4 / `[MS-PATCH]`
+/// LZXD bitstream specification. Operates purely on borrowed `[u8]` chunks with
+/// zero capabilities, zero FFI, and strict bounds checking on every code length,
+/// match offset, frame boundary, and output budget.
+namespace shader_tools
+
+priv const LZX_MIN_WINDOW_BITS: u32 = 15u32
+priv const LZX_MAX_WINDOW_BITS: u32 = 21u32
+priv const LZX_MIN_MATCH: u64 = 2u64
+priv const LZX_NUM_CHARS: u64 = 256u64
+priv const LZX_NUM_PRIMARY_LENGTHS: u64 = 7u64
+priv const LZX_NUM_SECONDARY_LENGTHS: u64 = 249u64
+priv const LZX_PRETREE_SIZE: u64 = 20u64
+priv const LZX_ALIGNED_SIZE: u64 = 8u64
+priv const LZX_MAX_BITS: u64 = 16u64
+priv const LZX_MAX_E8_FRAMES: u64 = 32_768u64
+priv const LZX_E8_TAIL_SKIP: u64 = 10u64
+
+priv const LZX_BLOCK_INVALID: u8 = 0u8
+priv const LZX_BLOCK_VERBATIM: u8 = 1u8
+priv const LZX_BLOCK_ALIGNED: u8 = 2u8
+priv const LZX_BLOCK_UNCOMPRESSED: u8 = 3u8
+
+priv const LZX_EXTRA_BITS: [u8; 51] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8,
+    4u8, 4u8, 5u8, 5u8, 6u8, 6u8, 7u8, 7u8, 8u8, 8u8,
+    9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8, 12u8, 13u8, 13u8,
+    14u8, 14u8, 15u8, 15u8, 16u8, 16u8, 17u8, 17u8, 17u8, 17u8,
+    17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8,
+    17u8,
+]
+
+priv const LZX_POSITION_BASE: [u32; 51] = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 6u32, 8u32, 12u32, 16u32, 24u32,
+    32u32, 48u32, 64u32, 96u32, 128u32, 192u32, 256u32, 384u32, 512u32, 768u32,
+    1024u32, 1536u32, 2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32, 24576u32,
+    32768u32, 49152u32, 65536u32, 98304u32, 131072u32, 196608u32, 262144u32, 393216u32, 524288u32, 655360u32,
+    786432u32, 917504u32, 1048576u32, 1179648u32, 1310720u32, 1441792u32, 1572864u32, 1703936u32, 1835008u32, 1966080u32,
+    2097152u32,
+]
+
+priv fn lzx_num_position_slots(window_bits: u32) -> u64 {
+    match window_bits {
+        15u32 => 30u64
+        16u32 => 32u64
+        17u32 => 34u64
+        18u32 => 36u64
+        19u32 => 38u64
+        20u32 => 42u64
+        21u32 => 50u64
+        _ => 0u64
+    }
+}
+
+/// MSB-first bit reader fed by 16-bit little-endian words per `[MS-PATCH]` 2.1.1.
+@derive(Copy)
+priv struct LzxBitReader {
+    pos: u64
+    buf: u32
+    bits_left: u32
+}
+
+priv fn lzx_bits_new() -> LzxBitReader {
+    LzxBitReader { pos: 0u64, buf: 0u32, bits_left: 0u32 }
+}
+
+priv fn lzx_ensure_bits(mut br: LzxBitReader, data: [u8], count: u32) fails { ToolError } {
+    while br.bits_left < count {
+        if br.pos >= data.len() {
+            fail .Compression { message: "LZX bitstream truncated" }
+        }
+        let lo = data[br.pos].to_u32()
+        let word: u32 = if br.pos + 1u64 < data.len() {
+            let hi = data[br.pos + 1u64].to_u32()
+            br.pos += 2u64
+            lo | (hi << 8)
+        } else {
+            // Odd trailing byte at chunk end: pad high byte with zero.
+            br.pos += 1u64
+            lo
+        }
+        br.buf |= word << (16u32 - br.bits_left)
+        br.bits_left += 16u32
+    }
+}
+
+priv fn lzx_peek_bits(mut br: LzxBitReader, data: [u8], count: u32) -> u32 fails { ToolError } {
+    if count == 0u32 {
+        return 0u32
+    }
+    lzx_ensure_bits(mut br, data, count)?
+    br.buf >> (32u32 - count)
+}
+
+priv fn lzx_drop_bits(mut br: LzxBitReader, count: u32) {
+    if count == 0u32 {
+        return
+    }
+    br.buf <<= count
+    br.bits_left -= count
+}
+
+priv fn lzx_read_bits(mut br: LzxBitReader, data: [u8], count: u32) -> u32 fails { ToolError } {
+    if count == 0u32 {
+        return 0u32
+    }
+    if count <= 16u32 {
+        let v = lzx_peek_bits(mut br, data, count)?
+        lzx_drop_bits(mut br, count)
+        return v
+    }
+    let hi_bits = count - 16u32
+    let hi = lzx_peek_bits(mut br, data, hi_bits)?
+    lzx_drop_bits(mut br, hi_bits)
+    let lo = lzx_peek_bits(mut br, data, 16u32)?
+    lzx_drop_bits(mut br, 16u32)
+    (hi << 16) | lo
+}
+
+/// Align the bitstream before an uncompressed block per `[MS-PATCH]` 2.2.3.1:
+/// discards `1..=16` bits to reach the next 16-bit word boundary (so an already
+/// 16-bit-aligned stream consumes the mandatory 16-bit zero padding word), then
+/// rewinds any extra prefetched 16-bit word back into `br.pos`.
+priv fn lzx_align_uncompressed(mut br: LzxBitReader, data: [u8]) fails { ToolError } {
+    lzx_ensure_bits(mut br, data, 16u32)?
+    let rem = br.bits_left & 15u32
+    let pad = if rem == 0u32 { 16u32 } else { rem }
+    lzx_drop_bits(mut br, pad)
+    while br.bits_left >= 16u32 {
+        if br.pos < 2u64 {
+            fail .Compression { message: "LZX uncompressed alignment rewind underflow" }
+        }
+        br.pos -= 2u64
+        br.bits_left -= 16u32
+    }
+    br.buf = 0u32
+    br.bits_left = 0u32
+}
+
+priv fn lzx_read_raw_u32_le(mut br: LzxBitReader, data: [u8]) -> u32 fails { ToolError } {
+    if br.bits_left != 0u32 || br.pos + 4u64 > data.len() {
+        fail .Compression { message: "LZX uncompressed block truncated reading repeat offset" }
+    }
+    let v = std.bytes.load_u32_le(data, br.pos)
+    br.pos += 4u64
+    v
+}
+
+/// Compact canonical Huffman table supporting bit lengths `1..=16`.
+priv struct LzxHuffman {
+    empty: bool
+    count: [u16; 17]
+    first_code: [u32; 17]
+    first_sym: [u16; 17]
+    syms: Vec<u16>
+}
+
+priv fn lzx_huffman_empty() -> LzxHuffman {
+    LzxHuffman {
+        empty: true
+        count: [0u16; 17]
+        first_code: [0u32; 17]
+        first_sym: [0u16; 17]
+        syms: []
+    }
+}
+
+priv fn lzx_huffman_build(lens: [u8]) -> LzxHuffman fails { ToolError } {
+    let count: [u16; 17] = [0u16; 17]
+    let total_active: u64 = 0u64
+    for i in 0u64..lens.len() {
+        let l = lens[i].to_u64()
+        if l > LZX_MAX_BITS {
+            fail .Compression { message: "LZX Huffman code length $l exceeds 16" }
+        }
+        if l > 0u64 {
+            count[l] += 1u16
+            total_active += 1u64
+        }
+    }
+    if total_active == 0u64 {
+        return lzx_huffman_empty()
+    }
+    let first_code: [u32; 17] = [0u32; 17]
+    let first_sym: [u16; 17] = [0u16; 17]
+    let next_sym: [u16; 17] = [0u16; 17]
+    let code: u32 = 0u32
+    let sym_off: u64 = 0u64
+    for bits in 1u64..=LZX_MAX_BITS {
+        code <<= 1
+        let cnt = count[bits].to_u32()
+        first_code[bits] = code
+        first_sym[bits] = sym_off.to_u16()
+        next_sym[bits] = sym_off.to_u16()
+        code += cnt
+        let limit = 1u32 << bits.to_u32()
+        if code > limit {
+            fail .Compression { message: "LZX Huffman table is oversubscribed" }
+        }
+        sym_off += cnt.to_u64()
+    }
+    // Reject incomplete tables except the degenerate single-symbol length-1 case.
+    if code != (1u32 << 16) && !(total_active == 1u64 && count[1] == 1u16) {
+        fail .Compression { message: "LZX Huffman table is incomplete" }
+    }
+    let syms: Vec<u16> = Vec.with_capacity(total_active)
+    for _ in 0u64..total_active {
+        syms.push(0u16)
+    }
+    for s in 0u64..lens.len() {
+        let l = lens[s].to_u64()
+        if l > 0u64 {
+            let slot = next_sym[l].to_u64()
+            syms[slot] = s.to_u16()
+            next_sym[l] += 1u16
+        }
+    }
+    LzxHuffman { empty: false, count, first_code, first_sym, syms }
+}
+
+priv fn lzx_huffman_decode(
+    tree: LzxHuffman,
+    mut br: LzxBitReader,
+    data: [u8],
+) -> u32 fails { ToolError } {
+    if tree.empty {
+        fail .Compression { message: "LZX attempted to decode from empty Huffman table" }
+    }
+    let code: u32 = 0u32
+    for bits in 1u64..=LZX_MAX_BITS {
+        let bit = lzx_read_bits(mut br, data, 1u32)?
+        code = (code << 1) | bit
+        let fc = tree.first_code[bits]
+        let cnt = tree.count[bits].to_u32()
+        if cnt > 0u32 && code >= fc {
+            let delta = code - fc
+            if delta < cnt {
+                let idx = tree.first_sym[bits].to_u64() + delta.to_u64()
+                return tree.syms[idx].to_u32()
+            }
+        }
+    }
+    fail .Compression { message: "LZX invalid Huffman code" }
+}
+
+priv fn lzx_read_lens(
+    mut br: LzxBitReader,
+    data: [u8],
+    mut lens: [u8],
+    first: u64,
+    last: u64,
+) fails { ToolError } {
+    let pre_lens: [u8; 20] = [0u8; 20]
+    for i in 0u64..LZX_PRETREE_SIZE {
+        pre_lens[i] = lzx_read_bits(mut br, data, 4u32)?.to_u8()
+    }
+    let pre = lzx_huffman_build(pre_lens)?
+    let z = first
+    while z < last {
+        let sym = lzx_huffman_decode(pre, mut br, data)?
+        if sym == 17u32 {
+            let run = lzx_read_bits(mut br, data, 4u32)?.to_u64() + 4u64
+            if run > last - z {
+                fail .Compression { message: "LZX pretree zero-run (17) overflows symbol range" }
+            }
+            for _ in 0u64..run {
+                lens[z] = 0u8
+                z += 1u64
+            }
+        } else if sym == 18u32 {
+            let run = lzx_read_bits(mut br, data, 5u32)?.to_u64() + 20u64
+            if run > last - z {
+                fail .Compression { message: "LZX pretree zero-run (18) overflows symbol range" }
+            }
+            for _ in 0u64..run {
+                lens[z] = 0u8
+                z += 1u64
+            }
+        } else if sym == 19u32 {
+            let run = lzx_read_bits(mut br, data, 1u32)?.to_u64() + 4u64
+            let sym2 = lzx_huffman_decode(pre, mut br, data)?
+            if sym2 > 16u32 {
+                fail .Compression { message: "LZX pretree repeat-run (19) references invalid symbol $sym2" }
+            }
+            if run > last - z {
+                fail .Compression { message: "LZX pretree repeat-run (19) overflows symbol range" }
+            }
+            let val = ((lens[z].to_u32() + 17u32 - sym2) % 17u32).to_u8()
+            for _ in 0u64..run {
+                lens[z] = val
+                z += 1u64
+            }
+        } else if sym <= 16u32 {
+            let val = ((lens[z].to_u32() + 17u32 - sym) % 17u32).to_u8()
+            lens[z] = val
+            z += 1u64
+        } else {
+            fail .Compression { message: "LZX pretree decoded out-of-range symbol $sym" }
+        }
+    }
+}
+
+/// Stateful folder-level LZX decoder persisting sliding window, LRU repeat
+/// offsets, delta-coded Huffman lengths, block state, and Intel E8 cursor across
+/// consecutive `[MS-CAB]` `CFDATA` chunks (up to 32 KiB each).
+pub struct LzxDecoder {
+    priv window_mask: u64
+    priv window_size: u64
+    priv window: Vec<u8>
+    priv win_pos: u64
+    priv total_emitted: u64
+    priv main_tree_size: u64
+    priv r0: u32
+    priv r1: u32
+    priv r2: u32
+    priv header_read: bool
+    priv intel_filesize: i32
+    priv frames_read: u64
+    priv frame_byte_pos: u64
+    priv block_type: u8
+    priv block_remaining: u64
+    priv block_odd: bool
+    priv main_lens: Vec<u8>
+    priv length_lens: Vec<u8>
+    priv main_tree: LzxHuffman
+    priv length_tree: LzxHuffman
+    priv aligned_tree: LzxHuffman
+}
+
+/// Create a new LZX decoder for `window_bits` in `15..=21` (32 KiB .. 2 MiB).
+pub fn LzxDecoder.new(window_bits: u32) -> LzxDecoder fails { ToolError } {
+    if window_bits < LZX_MIN_WINDOW_BITS || window_bits > LZX_MAX_WINDOW_BITS {
+        fail .InvalidInput { message: "LZX window_bits $window_bits out of valid range 15..=21" }
+    }
+    let window_size = 1u64 << window_bits
+    let slots = lzx_num_position_slots(window_bits)
+    let main_tree_size = LZX_NUM_CHARS + slots * (LZX_NUM_PRIMARY_LENGTHS + 1u64)
+    LzxDecoder {
+        window_mask: window_size - 1u64
+        window_size
+        window: Vec.zeroed_u8(window_size)
+        win_pos: 0u64
+        total_emitted: 0u64
+        main_tree_size
+        r0: 1u32
+        r1: 1u32
+        r2: 1u32
+        header_read: false
+        intel_filesize: 0i32
+        frames_read: 0u64
+        frame_byte_pos: 0u64
+        block_type: LZX_BLOCK_INVALID
+        block_remaining: 0u64
+        block_odd: false
+        main_lens: Vec.zeroed_u8(main_tree_size)
+        length_lens: Vec.zeroed_u8(LZX_NUM_SECONDARY_LENGTHS)
+        main_tree: lzx_huffman_empty()
+        length_tree: lzx_huffman_empty()
+        aligned_tree: lzx_huffman_empty()
+    }
+}
+
+priv fn lzx_start_block(
+    mut dec: LzxDecoder,
+    mut br: LzxBitReader,
+    packed: [u8],
+) fails { ToolError } {
+    let btype = lzx_read_bits(mut br, packed, 3u32)?.to_u8()
+    let bsize = lzx_read_bits(mut br, packed, 24u32)?.to_u64()
+    if bsize == 0u64 {
+        fail .Compression { message: "LZX block has zero length" }
+    }
+    dec.block_type = btype
+    dec.block_remaining = bsize
+    dec.block_odd = (bsize & 1u64) != 0u64
+    if btype == LZX_BLOCK_VERBATIM {
+        dec.aligned_tree = lzx_huffman_empty()
+        lzx_read_lens(mut br, packed, mut dec.main_lens, 0u64, LZX_NUM_CHARS)?
+        lzx_read_lens(mut br, packed, mut dec.main_lens, LZX_NUM_CHARS, dec.main_tree_size)?
+        dec.main_tree = lzx_huffman_build(dec.main_lens.view_of())?
+        lzx_read_lens(mut br, packed, mut dec.length_lens, 0u64, LZX_NUM_SECONDARY_LENGTHS)?
+        dec.length_tree = lzx_huffman_build(dec.length_lens.view_of())?
+    } else if btype == LZX_BLOCK_ALIGNED {
+        let aligned_lens: [u8; 8] = [0u8; 8]
+        for i in 0u64..LZX_ALIGNED_SIZE {
+            aligned_lens[i] = lzx_read_bits(mut br, packed, 3u32)?.to_u8()
+        }
+        dec.aligned_tree = lzx_huffman_build(aligned_lens)?
+        lzx_read_lens(mut br, packed, mut dec.main_lens, 0u64, LZX_NUM_CHARS)?
+        lzx_read_lens(mut br, packed, mut dec.main_lens, LZX_NUM_CHARS, dec.main_tree_size)?
+        dec.main_tree = lzx_huffman_build(dec.main_lens.view_of())?
+        lzx_read_lens(mut br, packed, mut dec.length_lens, 0u64, LZX_NUM_SECONDARY_LENGTHS)?
+        dec.length_tree = lzx_huffman_build(dec.length_lens.view_of())?
+    } else if btype == LZX_BLOCK_UNCOMPRESSED {
+        lzx_align_uncompressed(mut br, packed)?
+        dec.r0 = lzx_read_raw_u32_le(mut br, packed)?
+        dec.r1 = lzx_read_raw_u32_le(mut br, packed)?
+        dec.r2 = lzx_read_raw_u32_le(mut br, packed)?
+    } else {
+        fail .Compression { message: "LZX invalid block type $btype" }
+    }
+}
+
+priv fn lzx_undo_e8(mut frame: [u8], base_pos: u64, filesize: i32) {
+    if filesize <= 0i32 || frame.len() <= LZX_E8_TAIL_SKIP {
+        return
+    }
+    let limit = frame.len() - LZX_E8_TAIL_SKIP
+    let fs = filesize.to_i64()
+    let i: u64 = 0u64
+    while i < limit {
+        if frame[i] != 0xE8u8 {
+            i += 1u64
+            continue
+        }
+        let cur_pos = (base_pos + i).to_i64()
+        let abs_off = std.bytes.load_u32_le(frame, i + 1u64).cast_signed().to_i64()
+        if abs_off >= -cur_pos && abs_off < fs {
+            let rel_off = if abs_off >= 0i64 { abs_off - cur_pos } else { abs_off + fs }
+            std.bytes.store_u32_le_slice(mut frame, i + 1u64, rel_off.to_i32().cast_unsigned())
+        }
+        i += 5u64
+    }
+}
+
+/// Decompress one `[MS-CAB]` `CFDATA` LZX frame (`expected` bytes, `1..=32768`).
+pub fn LzxDecoder.decode_frame(
+    mut dec: LzxDecoder,
+    packed: [u8],
+    expected: u64,
+) -> Vec<u8> fails { ToolError } {
+    if expected == 0u64 || expected > CAB_MAX_CHUNK {
+        fail .InvalidInput { message: "LZX frame size $expected out of range 1..=$CAB_MAX_CHUNK" }
+    }
+    let br = lzx_bits_new()
+    if !dec.header_read {
+        let has_e8 = lzx_read_bits(mut br, packed, 1u32)?
+        if has_e8 != 0u32 {
+            let fs_u32 = lzx_read_bits(mut br, packed, 32u32)?
+            dec.intel_filesize = fs_u32.cast_signed()
+        }
+        dec.header_read = true
+    }
+
+    let out = Vec.zeroed_u8(expected)
+    let out_pos: u64 = 0u64
+    while out_pos < expected {
+        if dec.block_remaining == 0u64 {
+            lzx_start_block(mut dec, mut br, packed)?
+        }
+        let frame_rem = expected - out_pos
+        let run = std.num.min(dec.block_remaining, frame_rem)
+        if dec.block_type == LZX_BLOCK_UNCOMPRESSED {
+            if br.bits_left != 0u32 || br.pos + run > packed.len() {
+                fail .Compression { message: "LZX uncompressed block payload truncated" }
+            }
+            for _ in 0u64..run {
+                let b = packed[br.pos]
+                br.pos += 1u64
+                dec.window[dec.win_pos] = b
+                dec.win_pos = (dec.win_pos + 1u64) & dec.window_mask
+                out[out_pos] = b
+                out_pos += 1u64
+            }
+            dec.total_emitted += run
+            dec.block_remaining -= run
+            if dec.block_remaining == 0u64 && dec.block_odd {
+                if br.pos < packed.len() {
+                    br.pos += 1u64
+                } else if out_pos < expected {
+                    fail .Compression { message: "LZX uncompressed block missing odd-length pad byte" }
+                }
+            }
+        } else {
+            let aligned = dec.block_type == LZX_BLOCK_ALIGNED
+            let done_in_run: u64 = 0u64
+            while done_in_run < run {
+                let sym = lzx_huffman_decode(dec.main_tree, mut br, packed)?
+                if sym < LZX_NUM_CHARS.to_u32() {
+                    let b = sym.to_u8()
+                    dec.window[dec.win_pos] = b
+                    dec.win_pos = (dec.win_pos + 1u64) & dec.window_mask
+                    out[out_pos] = b
+                    out_pos += 1u64
+                    done_in_run += 1u64
+                    dec.total_emitted += 1u64
+                } else {
+                    let el = sym - LZX_NUM_CHARS.to_u32()
+                    let len_hdr = (el & 7u32).to_u64()
+                    let match_len = len_hdr + LZX_MIN_MATCH
+                    if len_hdr == LZX_NUM_PRIMARY_LENGTHS {
+                        let extra_len = lzx_huffman_decode(dec.length_tree, mut br, packed)?.to_u64()
+                        match_len += extra_len
+                    }
+                    let slot = (el >> 3).to_u64()
+                    let match_off: u32 = if slot > 2u64 {
+                        let eb = LZX_EXTRA_BITS[slot].to_u32()
+                        let base = LZX_POSITION_BASE[slot]
+                        let off = if aligned && eb >= 3u32 {
+                            let vb = lzx_read_bits(mut br, packed, eb - 3u32)? << 3
+                            let ab = lzx_huffman_decode(dec.aligned_tree, mut br, packed)?
+                            base + vb + ab - 2u32
+                        } else if eb > 0u32 {
+                            let vb = lzx_read_bits(mut br, packed, eb)?
+                            base + vb - 2u32
+                        } else {
+                            base - 2u32
+                        }
+                        dec.r2 = dec.r1
+                        dec.r1 = dec.r0
+                        dec.r0 = off
+                        off
+                    } else if slot == 0u64 {
+                        dec.r0
+                    } else if slot == 1u64 {
+                        let off = dec.r1
+                        dec.r1 = dec.r0
+                        dec.r0 = off
+                        off
+                    } else {
+                        let off = dec.r2
+                        dec.r2 = dec.r0
+                        dec.r0 = off
+                        off
+                    }
+                    let off_u64 = match_off.to_u64()
+                    if off_u64 == 0u64 || off_u64 > dec.window_size || off_u64 > dec.total_emitted {
+                        fail .Compression { message: "LZX match offset $off_u64 out of range" }
+                    }
+                    if match_len > run - done_in_run {
+                        fail .Compression { message: "LZX match crosses block or frame boundary" }
+                    }
+                    let src_pos = (dec.win_pos + dec.window_size - off_u64) & dec.window_mask
+                    for _ in 0u64..match_len {
+                        let b = dec.window[src_pos]
+                        src_pos = (src_pos + 1u64) & dec.window_mask
+                        dec.window[dec.win_pos] = b
+                        dec.win_pos = (dec.win_pos + 1u64) & dec.window_mask
+                        out[out_pos] = b
+                        out_pos += 1u64
+                    }
+                    done_in_run += match_len
+                    dec.total_emitted += match_len
+                }
+            }
+            dec.block_remaining -= run
+        }
+    }
+
+    if dec.intel_filesize > 0i32 && dec.frames_read < LZX_MAX_E8_FRAMES {
+        lzx_undo_e8(mut out.view_of_mut(), dec.frame_byte_pos, dec.intel_filesize)
+    }
+    dec.frames_read += 1u64
+    dec.frame_byte_pos += expected
+    out
+}
+
+/// Extract and validate the LZX window size (`15..=21`) from a `[MS-CAB]`
+/// `CFFOLDER.typeCompress` field whose low nibble is `TCOMP_TYPE_LZX` (`3`).
+priv fn lzx_window_bits_from_tcomp(ctype: u16) -> u32 fails { ToolError } {
+    if (ctype & 0xE0F0u16) != 0u16 {
+        fail .InvalidInput { message: "unexpected reserved bits in CAB LZX typeCompress $ctype" }
+    }
+    let w = ((ctype >> 8) & 0x1Fu16).to_u32()
+    if w < LZX_MIN_WINDOW_BITS || w > LZX_MAX_WINDOW_BITS {
+        fail .InvalidInput { message: "CAB LZX window level $w out of valid range 15..=21" }
+    }
+    w
+}

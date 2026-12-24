@@ -12,13 +12,17 @@ namespace win32_d3dcompiler
 /// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
 
-/// Number of `d3dcompiler_47.dll` exports registered by this package.
-pub const D3DCOMPILER_EXPORT_COUNT: u64 = 22
+/// Number of `d3dcompiler_47.dll` exports registered by this package (28/28).
+pub const D3DCOMPILER_EXPORT_COUNT: u64 = 28
 
-/// Exclusive upper bound of the default DLL export token range (`DISPATCH_BASE + 22 * 16`).
+/// Number of versioned `d3dcompiler_33..46.dll` reflection aliases registered
+/// directly alongside `d3dcompiler_47.dll` (`D3DReflectCode` x7 + `D3DReflect` x5).
+pub const D3DCOMPILER_VERSIONED_REFLECT_COUNT: u64 = 12
+
+/// Exclusive upper bound of the default DLL export token range (`DISPATCH_BASE + 28 * 16`).
 pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + D3DCOMPILER_EXPORT_COUNT * DISPATCH_STRIDE
 
-/// Dense zero-based export IDs (`0..22`).
+/// Dense zero-based export IDs (`0..28`).
 pub const EXP_D3D_CREATE_BLOB: u32 = 0
 pub const EXP_D3D_GET_BLOB_PART: u32 = 1
 pub const EXP_D3D_SET_BLOB_PART: u32 = 2
@@ -41,10 +45,16 @@ pub const EXP_D3D_READ_FILE_TO_BLOB: u32 = 18
 pub const EXP_D3D_WRITE_BLOB_TO_FILE: u32 = 19
 pub const EXP_D3D_LOAD_MODULE: u32 = 20
 pub const EXP_D3D_CREATE_LINKER: u32 = 21
+pub const EXP_DEBUG_SET_MUTE: u32 = 22
+pub const EXP_D3D_RETURN_FAILURE1: u32 = 23
+pub const EXP_D3D_GET_TRACE_INSTRUCTION_OFFSETS: u32 = 24
+pub const EXP_D3D_DISASSEMBLE_11_TRACE: u32 = 25
+pub const EXP_D3D_DISASSEMBLE_10_EFFECT: u32 = 26
+pub const EXP_D3D_CREATE_FUNCTION_LINKING_GRAPH: u32 = 27
 
-/// Exact Win32 PE32+ export names registered on `d3dcompiler_47.dll`, in dense ID order.
+/// Exact Win32 PE32+ export names registered on `d3dcompiler_47.dll` (28/28), in dense ID order.
 /// Versioned `d3dcompiler_33.dll`..`d3dcompiler_46.dll` forward here via `versioned_forwards.tsv`.
-pub const D3DCOMPILER_EXPORT_NAMES: [str; 22] = [
+pub const D3DCOMPILER_EXPORT_NAMES: [str; 28] = [
     "D3DCreateBlob"
     "D3DGetBlobPart"
     "D3DSetBlobPart"
@@ -67,6 +77,30 @@ pub const D3DCOMPILER_EXPORT_NAMES: [str; 22] = [
     "D3DWriteBlobToFile"
     "D3DLoadModule"
     "D3DCreateLinker"
+    "DebugSetMute"
+    "D3DReturnFailure1"
+    "D3DGetTraceInstructionOffsets"
+    "D3DDisassemble11Trace"
+    "D3DDisassemble10Effect"
+    "D3DCreateFunctionLinkingGraph"
+]
+
+priv const VERSIONED_REFLECT_CODE_DLLS: [str; 7] = [
+    "d3dcompiler_33.dll"
+    "d3dcompiler_34.dll"
+    "d3dcompiler_35.dll"
+    "d3dcompiler_36.dll"
+    "d3dcompiler_37.dll"
+    "d3dcompiler_38.dll"
+    "d3dcompiler_39.dll"
+]
+
+priv const VERSIONED_REFLECT_DLLS: [str; 5] = [
+    "d3dcompiler_40.dll"
+    "d3dcompiler_41.dll"
+    "d3dcompiler_42.dll"
+    "d3dcompiler_43.dll"
+    "d3dcompiler_46.dll"
 ]
 
 /// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
@@ -147,12 +181,31 @@ pub fn export_token(id: u32) -> Option<u64> {
     .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
 }
 
-/// Register all 22 `d3dcompiler_47.dll` exports on `reg` at `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+/// Register all 12 versioned reflection exports (`d3dcompiler_33..39.dll!D3DReflectCode`
+/// and `d3dcompiler_40..43,46.dll!D3DReflect`) pointing directly to `reflect_va`.
+/// These are omitted from `blood/data/versioned_forwards.tsv` (whose generator only
+/// extracts pure re-exports), so registering them here restores all 148/148 versioned
+/// exports while keeping `versioned_forwards.tsv` and generator checks untouched.
+pub fn register_versioned_reflect_exports_at(mut reg: win32_abi_core.DllRegistry, reflect_va: u64) {
+    for dll in VERSIONED_REFLECT_CODE_DLLS {
+        reg.register_export(dll, .Name("D3DReflectCode"), .FnPtr(reflect_va))
+    }
+    for dll in VERSIONED_REFLECT_DLLS {
+        reg.register_export(dll, .Name("D3DReflect"), .FnPtr(reflect_va))
+    }
+}
+
+/// Register all 28 `d3dcompiler_47.dll` exports at `DISPATCH_BASE + id * DISPATCH_STRIDE`,
+/// plus the 12 versioned `d3dcompiler_33..46.dll` `D3DReflectCode`/`D3DReflect` aliases.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..D3DCOMPILER_EXPORT_COUNT {
         let name = D3DCOMPILER_EXPORT_NAMES[i].clone()
         reg.register_export(D3DCOMPILER_DLL, .Name(move name), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
     }
+    register_versioned_reflect_exports_at(
+        mut reg,
+        DISPATCH_BASE + EXP_D3D_REFLECT.to_u64() * DISPATCH_STRIDE,
+    )
 }
 
 /// Register all 22 `d3dcompiler_47.dll` exports on `reg` at `base + id * stride`.
@@ -180,7 +233,56 @@ pub fn register_exports_at(
     }
 }
 
-/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..22`).
+/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..28`) with active
+/// `FileIoHook` and `IncludeHook` services.
+pub fn dispatch_by_id_with_hooks(
+    mut state: D3DCompilerState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook } {
+    let bad = hresult_to_rax(E_INVALIDARG)
+    match id {
+        EXP_D3D_PREPROCESS => {
+            let pp_code = a.try_arg(5) ?? 0
+            let pp_err = a.try_arg(6) ?? 0
+            let .Some(inc_va) = a.try_arg(4) else {
+                zero_opt_out_ptr(pp_code)
+                zero_opt_out_ptr(pp_err)
+                return .Some(bad)
+            }
+            .Some(hresult_to_rax(d3d_preprocess_with_hooks(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, pp_code, pp_err,
+            )))
+        }
+        EXP_D3D_READ_FILE_TO_BLOB => .Some(hresult_to_rax(d3d_read_file_to_blob_ex(
+            mut state, a.rcx, a.rdx,
+        )))
+        EXP_D3D_WRITE_BLOB_TO_FILE => .Some(hresult_to_rax(d3d_write_blob_to_file_ex(
+            state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(),
+        )))
+        _ => dispatch_by_id(mut state, id, a)
+    }
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..28`) using `std.sys.Fs`
+/// and `state`'s attached `Vfs` for `D3DReadFileToBlob` / `D3DWriteBlobToFile`.
+pub fn dispatch_by_id_fs(
+    mut state: D3DCompilerState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs } {
+    match id {
+        EXP_D3D_READ_FILE_TO_BLOB => .Some(hresult_to_rax(d3d_read_file_to_blob_fs(
+            mut state, a.rcx, a.rdx,
+        )))
+        EXP_D3D_WRITE_BLOB_TO_FILE => .Some(hresult_to_rax(d3d_write_blob_to_file_fs(
+            mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(),
+        )))
+        _ => dispatch_by_id(mut state, id, a)
+    }
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..28`).
 pub fn dispatch_by_id(
     mut state: D3DCompilerState,
     id: u32,
@@ -234,8 +336,8 @@ pub fn dispatch_by_id(
         EXP_D3D_REFLECT => .Some(hresult_to_rax(d3d_reflect(
             mut state, a.rcx, a.rdx, a.r8, a.r9,
         )))
-        EXP_D3D_REFLECT_LIBRARY => .Some(hresult_to_rax(d3d_reflect_library(
-            a.rcx, a.rdx, a.r8, a.r9,
+        EXP_D3D_REFLECT_LIBRARY => .Some(hresult_to_rax(d3d_reflect_library_ex(
+            mut state, a.rcx, a.rdx, a.r8, a.r9,
         )))
         EXP_D3D_COMPILE => .Some(hresult_to_rax(d3d_compile(
             a.try_arg(9) ?? 0, a.try_arg(10) ?? 0,
@@ -246,17 +348,56 @@ pub fn dispatch_by_id(
         EXP_D3D_COMPILE_FROM_FILE => .Some(hresult_to_rax(d3d_compile_from_file(
             a.try_arg(7) ?? 0, a.try_arg(8) ?? 0,
         )))
-        EXP_D3D_PREPROCESS => .Some(hresult_to_rax(d3d_preprocess(
-            a.try_arg(5) ?? 0, a.try_arg(6) ?? 0,
-        )))
-        EXP_D3D_DISASSEMBLE => .Some(hresult_to_rax(d3d_disassemble(a.try_arg(4) ?? 0)))
-        EXP_D3D_DISASSEMBLE_REGION => .Some(hresult_to_rax(d3d_disassemble_region(
-            a.try_arg(6) ?? 0, a.try_arg(7) ?? 0,
-        )))
+        EXP_D3D_PREPROCESS => {
+            let pp_code = a.try_arg(5) ?? 0
+            let pp_err = a.try_arg(6) ?? 0
+            let .Some(inc_va) = a.try_arg(4) else {
+                zero_opt_out_ptr(pp_code)
+                zero_opt_out_ptr(pp_err)
+                return .Some(bad)
+            }
+            .Some(hresult_to_rax(d3d_preprocess_ex(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, pp_code, pp_err,
+            )))
+        }
+        EXP_D3D_DISASSEMBLE => {
+            let .Some(pp_dis) = a.try_arg(4) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_disassemble_ex(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, pp_dis,
+            )))
+        }
+        EXP_D3D_DISASSEMBLE_REGION => {
+            let .Some(start_off) = a.try_arg(4) else { return .Some(bad) }
+            let .Some(num_insts) = a.try_arg(5) else { return .Some(bad) }
+            let .Some(p_finish) = a.try_arg(6) else { return .Some(bad) }
+            let .Some(pp_dis) = a.try_arg(7) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_disassemble_region_ex(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, start_off, num_insts, p_finish, pp_dis,
+            )))
+        }
         EXP_D3D_READ_FILE_TO_BLOB => .Some(hresult_to_rax(d3d_read_file_to_blob(a.rdx)))
         EXP_D3D_WRITE_BLOB_TO_FILE => .Some(hresult_to_rax(d3d_write_blob_to_file()))
         EXP_D3D_LOAD_MODULE => .Some(hresult_to_rax(d3d_load_module(a.r8)))
         EXP_D3D_CREATE_LINKER => .Some(hresult_to_rax(d3d_create_linker(a.rcx)))
+        EXP_DEBUG_SET_MUTE => .Some(debug_set_mute().to_u64())
+        EXP_D3D_RETURN_FAILURE1 => .Some(hresult_to_rax(d3d_return_failure1(
+            a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(),
+        )))
+        EXP_D3D_GET_TRACE_INSTRUCTION_OFFSETS => {
+            let .Some(num_insts) = a.try_arg(4) else { return .Some(bad) }
+            let .Some(p_offsets) = a.try_arg(5) else { return .Some(bad) }
+            let .Some(p_total) = a.try_arg(6) else { return .Some(bad) }
+            .Some(hresult_to_rax(d3d_get_trace_instruction_offsets(
+                state, a.rcx, a.rdx, low_u32(a.r8), a.r9, num_insts, p_offsets, p_total,
+            )))
+        }
+        EXP_D3D_DISASSEMBLE_11_TRACE => .Some(hresult_to_rax(d3d_disassemble_11_trace(
+            a.try_arg(6) ?? 0,
+        )))
+        EXP_D3D_DISASSEMBLE_10_EFFECT => .Some(hresult_to_rax(d3d_disassemble_10_effect(a.r8)))
+        EXP_D3D_CREATE_FUNCTION_LINKING_GRAPH => .Some(hresult_to_rax(
+            d3d_create_function_linking_graph(a.rdx),
+        ))
         _ => .None
     }
 }
@@ -288,7 +429,7 @@ pub fn dispatch_com_method(
             BLOB_SLOT_GET_BUFFER_SIZE => .Some(blob_get_buffer_size(state, a.rcx))
             _ => .None
         }
-        .ShaderReflection => match slot {
+        .ShaderReflection | .ShaderReflection12 => match slot {
             REFL_SLOT_QUERY_INTERFACE => .Some(hresult_to_rax(refl_query_interface(mut state, a.rcx, a.rdx, a.r8)))
             REFL_SLOT_ADD_REF => .Some(refl_add_ref(mut state, a.rcx).to_u64())
             REFL_SLOT_RELEASE => .Some(refl_release(mut state, a.rcx).to_u64())
@@ -342,6 +483,42 @@ pub fn dispatch_com_method(
             VAR_SLOT_GET_INTERFACE_SLOT => .Some(var_get_interface_slot(state, a.rcx, low_u32(a.rdx)).to_u64())
             _ => .None
         }
+        .Type => match slot {
+            TYPE_SLOT_GET_DESC => .Some(hresult_to_rax(type_get_desc(mut state, a.rcx, a.rdx)))
+            TYPE_SLOT_GET_MEMBER_TYPE_BY_INDEX => .Some(type_get_member_type_by_index(state, a.rcx, low_u32(a.rdx)))
+            TYPE_SLOT_GET_MEMBER_TYPE_BY_NAME => .Some(type_get_member_type_by_name(state, a.rcx, a.rdx))
+            TYPE_SLOT_GET_MEMBER_TYPE_NAME => .Some(type_get_member_type_name(mut state, a.rcx, low_u32(a.rdx)))
+            TYPE_SLOT_IS_EQUAL => .Some(hresult_to_rax(type_is_equal(state, a.rcx, a.rdx)))
+            TYPE_SLOT_GET_SUB_TYPE => .Some(type_get_sub_type(state, a.rcx))
+            TYPE_SLOT_GET_BASE_CLASS => .Some(type_get_base_class(state, a.rcx))
+            TYPE_SLOT_GET_NUM_INTERFACES => .Some(type_get_num_interfaces(state, a.rcx).to_u64())
+            TYPE_SLOT_GET_INTERFACE_BY_INDEX => .Some(type_get_interface_by_index(state, a.rcx, low_u32(a.rdx)))
+            TYPE_SLOT_IS_OF_TYPE => .Some(hresult_to_rax(type_is_of_type(state, a.rcx, a.rdx)))
+            TYPE_SLOT_IMPLEMENTS_INTERFACE => .Some(hresult_to_rax(type_implements_interface(state, a.rcx, a.rdx)))
+            _ => .None
+        }
+        .LibraryReflection => match slot {
+            LIB_SLOT_QUERY_INTERFACE => .Some(hresult_to_rax(lib_query_interface(mut state, a.rcx, a.rdx, a.r8)))
+            LIB_SLOT_ADD_REF => .Some(lib_add_ref(mut state, a.rcx).to_u64())
+            LIB_SLOT_RELEASE => .Some(lib_release(mut state, a.rcx).to_u64())
+            LIB_SLOT_GET_DESC => .Some(hresult_to_rax(lib_get_desc(mut state, a.rcx, a.rdx)))
+            LIB_SLOT_GET_FUNCTION_BY_INDEX => .Some(lib_get_function_by_index(mut state, a.rcx, low_u32(a.rdx).cast_signed()))
+            _ => .None
+        }
+        .FunctionReflection | .FunctionReflection12 => match slot {
+            FUNC_SLOT_GET_DESC => .Some(hresult_to_rax(func_get_desc(mut state, a.rcx, a.rdx)))
+            FUNC_SLOT_GET_CONSTANT_BUFFER_BY_INDEX => .Some(func_get_constant_buffer_by_index(mut state, a.rcx, low_u32(a.rdx)))
+            FUNC_SLOT_GET_CONSTANT_BUFFER_BY_NAME => .Some(func_get_constant_buffer_by_name(mut state, a.rcx, a.rdx))
+            FUNC_SLOT_GET_RESOURCE_BINDING_DESC => .Some(hresult_to_rax(func_get_resource_binding_desc(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+            FUNC_SLOT_GET_VARIABLE_BY_NAME => .Some(func_get_variable_by_name(mut state, a.rcx, a.rdx))
+            FUNC_SLOT_GET_RESOURCE_BINDING_DESC_BY_NAME => .Some(hresult_to_rax(func_get_resource_binding_desc_by_name(mut state, a.rcx, a.rdx, a.r8)))
+            FUNC_SLOT_GET_FUNCTION_PARAMETER => .Some(func_get_function_parameter(mut state, a.rcx, low_u32(a.rdx).cast_signed()))
+            _ => .None
+        }
+        .ParameterReflection => match slot {
+            PARAM_SLOT_GET_DESC => .Some(hresult_to_rax(param_get_desc(mut state, a.rcx, a.rdx)))
+            _ => .None
+        }
     }
 }
 
@@ -386,4 +563,28 @@ pub fn dispatch_token(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
     dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export or COM vtable method with active `FileIoHook` and `IncludeHook` services.
+pub fn dispatch_token_with_hooks(
+    mut state: D3DCompilerState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, token) is .Some(id) {
+        return dispatch_by_id_with_hooks(mut state, id, a)
+    }
+    dispatch_com_va(mut state, token, a)
+}
+
+/// Dispatch an export or COM vtable method using `std.sys.Fs` and `state`'s attached `Vfs`.
+pub fn dispatch_token_fs(
+    mut state: D3DCompilerState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, token) is .Some(id) {
+        return dispatch_by_id_fs(mut state, id, a)
+    }
+    dispatch_com_va(mut state, token, a)
 }

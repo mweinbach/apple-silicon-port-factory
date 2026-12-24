@@ -8,6 +8,11 @@ namespace win32_d3dcompiler
 
 /// Byte size of one Win64 `D3D_SHADER_DATA { LPCVOID pBytecode; SIZE_T BytecodeLength; }` element.
 pub const D3D_SHADER_DATA_SIZE: u64 = 16
+/// Byte size of one Win64 `D3D_SHADER_MACRO { LPCSTR Name; LPCSTR Definition; }` element.
+pub const D3D_SHADER_MACRO_SIZE: u64 = 16
+priv const MAX_PREPROC_MACROS: u64 = 4096
+priv const MAX_GUEST_PATH_UNITS: u64 = 32_768
+priv const MAX_TRACE_OFFSETS: u64 = 1_048_576
 
 priv fn map_tool_err(err: shader_tools.ToolError) -> i32 {
     match err {
@@ -18,6 +23,19 @@ priv fn map_tool_err(err: shader_tools.ToolError) -> i32 {
         .Compression { .. } => E_FAIL
         _ => E_FAIL
     }
+}
+
+priv fn return_cstr_blob(
+    mut state: D3DCompilerState,
+    text: str,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    buf.push_bytes(raw)
+    buf.push_byte(0u8)
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    return_blob_vec(mut state, vec.view_of(), pp_out)
 }
 
 priv fn return_blob_vec(
@@ -73,6 +91,8 @@ pub fn d3d_create_blob(
 }
 
 /// `D3DGetBlobPart(pSrcData, SrcDataSize, Part, Flags, ppPart)`.
+/// Returns `D3DERR_INVALIDCALL` and preserves `*ppPart` when the requested part
+/// is absent (matching MSDN / `d3dcompiler_47.dll`).
 pub fn d3d_get_blob_part(
     mut state: D3DCompilerState,
     src_va: u64,
@@ -81,27 +101,37 @@ pub fn d3d_get_blob_part(
     flags: u32,
     pp_part: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if !init_req_out_ptr(pp_part) {
+    if pp_part == 0 || !is_valid_guest_span(pp_part, 8) {
         return E_INVALIDARG
     }
     if state.destroyed {
+        let _ = guest_wr_u64(pp_part, 0)
         return E_FAIL
     }
     if flags != 0u32 {
+        let _ = guest_wr_u64(pp_part, 0)
         return E_INVALIDARG
     }
     let .Some(part) = shader_tools.D3DBlobPart.from_raw(part_raw) else {
+        let _ = guest_wr_u64(pp_part, 0)
         return E_INVALIDARG
     }
     let src = match read_required_src(src_va, src_size) {
         .Ok(b) => move b
-        .Err(hr) => return hr
+        .Err(hr) => {
+            let _ = guest_wr_u64(pp_part, 0)
+            return hr
+        }
     }
-    let out = match (try shader_tools.get_blob_part(src.view_of(), part)) {
-        .Ok(b) => move b
-        .Err(e) => return map_tool_err(e)
+    let part_res = try shader_tools.get_blob_part(src.view_of(), part)
+    match part_res {
+        .Ok(b) => return_blob_vec(mut state, b.view_of(), pp_part)
+        .Err(.NotFound { .. }) => D3DERR_INVALIDCALL
+        .Err(e) => {
+            let _ = guest_wr_u64(pp_part, 0)
+            map_tool_err(e)
+        }
     }
-    return_blob_vec(mut state, out.view_of(), pp_part)
 }
 
 /// `D3DSetBlobPart(pSrcData, SrcDataSize, Part, Flags, pPart, PartSize, ppNewShader)`.
@@ -382,7 +412,8 @@ pub fn d3d_decompress_shaders(
 }
 
 /// `D3DReflect(pSrcData, SrcDataSize, pInterface, ppReflector)`.
-/// Accepts `IID_ID3D11ShaderReflection` and `IID_IUnknown`.
+/// Accepts `IID_ID3D12ShaderReflection`, `IID_ID3D11ShaderReflection` (plus
+/// legacy `d3dcompiler_42`/`43` IIDs), and `IID_IUnknown`.
 pub fn d3d_reflect(
     mut state: D3DCompilerState,
     src_va: u64,
@@ -399,7 +430,11 @@ pub fn d3d_reflect(
     let .Some(iid) = guest_read_guid(iid_va) else {
         return E_INVALIDARG
     }
-    if iid != IID_ID3D11ShaderReflection && iid != IID_IUnknown {
+    let is_d3d12 = if iid == IID_ID3D12ShaderReflection {
+        true
+    } else if is_d3d11_refl_iid(iid) || iid == IID_IUnknown {
+        false
+    } else {
         return E_NOINTERFACE
     }
     let src = match read_required_src(src_va, src_size) {
@@ -410,13 +445,510 @@ pub fn d3d_reflect(
         .Ok(r) => move r
         .Err(e) => return map_tool_err(e)
     }
-    match (try create_reflection_object(mut state, move refl)) {
+    match (try create_reflection_object_ex(mut state, move refl, is_d3d12, true)) {
+        .Ok((_, _, va)) => {
+            let _ = guest_wr_u64(pp_reflector, va)
+            S_OK
+        }
+        .Err(hr) => hr.raw
+    }
+}
+
+/// `D3DReflectLibrary(pSrcData, SrcDataSize, riid, ppReflector)` full entry point.
+/// Accepts `IID_ID3D11LibraryReflection`, `IID_ID3D12LibraryReflection`, and `IID_IUnknown`.
+pub fn d3d_reflect_library_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    iid_va: u64,
+    pp_reflector: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_reflector) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(iid) = guest_read_guid(iid_va) else {
+        return E_INVALIDARG
+    }
+    let is_d3d12 = if iid == IID_ID3D12LibraryReflection {
+        true
+    } else if iid == IID_ID3D11LibraryReflection || iid == IID_IUnknown {
+        false
+    } else {
+        return E_NOINTERFACE
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let lib = match (try shader_tools.reflect_library(src.view_of())) {
+        .Ok(r) => move r
+        .Err(e) => return map_tool_err(e)
+    }
+    match (try create_library_object(mut state, move lib, is_d3d12)) {
         .Ok(va) => {
             let _ = guest_wr_u64(pp_reflector, va)
             S_OK
         }
         .Err(hr) => hr.raw
     }
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor, disassembler, trace offsets, file I/O, and remaining exports
+// ---------------------------------------------------------------------------
+
+priv layer GuestIncludeResolver(include_va: u64): shader_tools.HlslIncludeResolver needs { FileIoHook, IncludeHook } {
+    fn resolve(is_system: bool, file_name: str, parent_file: str) -> str fails { shader_tools.ToolError } {
+        if include_va == 0u64 {
+            fail .Unsupported { message: "cannot open include file '$file_name': pInclude is NULL" }
+        }
+        let res = if include_va == D3D_COMPILE_STANDARD_FILE_INCLUDE {
+            FileIoHook.read_file(file_name)
+        } else {
+            let inc_ty = if is_system { D3D_INCLUDE_SYSTEM } else { D3D_INCLUDE_LOCAL }
+            IncludeHook.open(include_va, inc_ty, file_name, parent_file)
+        }
+        let bytes = match res {
+            .Ok(b) => move b
+            .Err(hr) => {
+                if hr == E_NOTIMPL {
+                    fail .Unsupported { message: "cannot open include file '$file_name': include handler unavailable" }
+                }
+                fail .NotFound { message: "cannot open include file '$file_name'" }
+            }
+        }
+        try { std.text.from_utf8(bytes)? } catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "include file '$file_name' is not valid UTF-8" }
+        }
+    }
+}
+
+priv fn read_guest_defines(defines_va: u64) -> Result<Vec<shader_tools.MacroDefine>, i32> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<shader_tools.MacroDefine> = []
+    if defines_va == 0 {
+        return .Ok(move out)
+    }
+    for i in 0u64..MAX_PREPROC_MACROS {
+        let .Some(off) = checked_mul64(i, D3D_SHADER_MACRO_SIZE) else { return .Err(E_INVALIDARG) }
+        let .Some(entry_va) = checked_add64(defines_va, off) else { return .Err(E_INVALIDARG) }
+        let .Some(name_va) = guest_rd_u64(entry_va) else { return .Err(E_INVALIDARG) }
+        let .Some(def_va) = guest_rd_u64(entry_va + 8) else { return .Err(E_INVALIDARG) }
+        if name_va == 0 {
+            return .Ok(move out)
+        }
+        let .Some(name) = (try win32_rt_base.read_cstr_u8(name_va, MAX_REFLECT_NAME_BYTES)).ok() else {
+            return .Err(E_INVALIDARG)
+        }
+        let val: Option<str> = if def_va == 0 {
+            .None
+        } else {
+            match (try win32_rt_base.read_cstr_u8(def_va, 65_536)) {
+                .Ok(v) => .Some(move v)
+                .Err(_) => return .Err(E_INVALIDARG)
+            }
+        }
+        out.push(shader_tools.MacroDefine { name: move name, value: move val })
+    }
+    .Err(E_INVALIDARG)
+}
+
+/// `D3DPreprocess` with active `FileIoHook` and `IncludeHook` services.
+pub fn d3d_preprocess_with_hooks(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    pp_code_text: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code_text) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src_bytes = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    // Trim a single trailing NUL byte if the caller passed `sizeof(literal)`.
+    let src_len = src_bytes.len()
+    if src_len > 0 && src_bytes[src_len - 1] == 0u8 {
+        let _ = src_bytes.try_pop()
+    }
+    let source = try { std.text.from_utf8(src_bytes)? } catch {
+        std.Malformed { .. } => return E_INVALIDARG
+    }
+    let source_name: str = if source_name_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(source_name_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    let defines = match read_guest_defines(defines_va) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let pp_res = provide { GuestIncludeResolver(include_va) } {
+        try shader_tools.preprocess_hlsl_with_resolver(source, source_name, defines.view_of())
+    }
+    match pp_res {
+        .Ok(text) => return_cstr_blob(mut state, text, pp_code_text)
+        .Err(err) => {
+            if pp_error_msgs != 0 && is_valid_guest_span(pp_error_msgs, 8) {
+                let _ = return_cstr_blob(mut state, err.message(), pp_error_msgs)
+            }
+            match err {
+                .Unsupported { .. } => E_NOTIMPL
+                _ => E_FAIL
+            }
+        }
+    }
+}
+
+/// `D3DPreprocess` full entry point without external include/file hooks.
+pub fn d3d_preprocess_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    pp_code_text: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+        d3d_preprocess_with_hooks(
+            mut state, src_va, src_size, source_name_va, defines_va, include_va, pp_code_text, pp_error_msgs,
+        )
+    }
+}
+
+/// `D3DDisassemble(pSrcData, SrcDataSize, Flags, szComments, ppDisassembly)` full entry point.
+pub fn d3d_disassemble_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    flags: u32,
+    comments_va: u64,
+    pp_disassembly: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_disassembly) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let comments: str = if comments_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(comments_va, 65_536)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    let text = match (try shader_tools.disassemble_shader_with_comments(src.view_of(), flags, comments)) {
+        .Ok(t) => move t
+        .Err(e) => return map_tool_err(e)
+    }
+    return_cstr_blob(mut state, text, pp_disassembly)
+}
+
+/// `D3DDisassembleRegion` full entry point.
+pub fn d3d_disassemble_region_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    flags: u32,
+    comments_va: u64,
+    start_byte_offset: u64,
+    num_insts: u64,
+    p_finish_offset: u64,
+    pp_disassembly: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(p_finish_offset)
+    if !init_req_out_ptr(pp_disassembly) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let comments: str = if comments_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(comments_va, 65_536)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    let res = match (try shader_tools.disassemble_shader_region(
+        src.view_of(), flags, comments, start_byte_offset, num_insts,
+    )) {
+        .Ok(r) => move r
+        .Err(e) => return map_tool_err(e)
+    }
+    let hr = return_cstr_blob(mut state, res.text, pp_disassembly)
+    if hr == S_OK && p_finish_offset != 0 && is_valid_guest_span(p_finish_offset, 8) {
+        let _ = guest_wr_u64(p_finish_offset, res.finish_byte_offset)
+    }
+    hr
+}
+
+/// `D3DGetTraceInstructionOffsets(pSrcData, SrcDataSize, Flags, StartInstIndex, NumInsts, pOffsets, pTotalInsts)`.
+pub fn d3d_get_trace_instruction_offsets(
+    state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    flags: u32,
+    start_inst_index: u64,
+    num_insts: u64,
+    p_offsets: u64,
+    p_total_insts: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(p_total_insts)
+    if state.destroyed {
+        return E_FAIL
+    }
+    if num_insts > MAX_TRACE_OFFSETS {
+        return E_INVALIDARG
+    }
+    if p_offsets != 0 && num_insts > 0 {
+        let .Some(bytes) = checked_mul64(num_insts, 8) else { return E_INVALIDARG }
+        if !is_valid_guest_span(p_offsets, bytes) {
+            return E_INVALIDARG
+        }
+        let _ = guest_zero(p_offsets, bytes)
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let want = if p_offsets != 0 { num_insts } else { 0u64 }
+    let res = match (try shader_tools.get_trace_instruction_offsets(src.view_of(), flags, start_inst_index, want)) {
+        .Ok(r) => move r
+        .Err(e) => return map_tool_err(e)
+    }
+    if p_offsets != 0 {
+        for i in 0u64..res.offsets.len() {
+            let _ = guest_wr_u64(p_offsets + i * 8, res.offsets[i])
+        }
+    }
+    if p_total_insts != 0 && is_valid_guest_span(p_total_insts, 8) {
+        let _ = guest_wr_u64(p_total_insts, res.total_instructions)
+    }
+    S_OK
+}
+
+priv fn map_io_err_hr(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .NotFound => HRESULT_ERROR_FILE_NOT_FOUND
+        .Exists => HRESULT_ERROR_FILE_EXISTS
+        .Denied => E_ACCESSDENIED
+        .Invalid => E_INVALIDARG
+        _ => E_FAIL
+    }
+}
+
+/// `D3DReadFileToBlob(pFileName, ppContents)` via `FileIoHook`.
+pub fn d3d_read_file_to_blob_ex(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    pp_contents: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook } {
+    if !init_req_out_ptr(pp_contents) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if file_name_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    match FileIoHook.read_file(win_path) {
+        .Ok(bytes) => {
+            if bytes.len() > MAX_BLOB_BYTES {
+                return E_OUTOFMEMORY
+            }
+            return_blob_vec(mut state, bytes.view_of(), pp_contents)
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `D3DWriteBlobToFile(pBlob, pFileName, bOverwrite)` via `FileIoHook`.
+pub fn d3d_write_blob_to_file_ex(
+    state: D3DCompilerState,
+    blob_va: u64,
+    file_name_va: u64,
+    overwrite: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook } {
+    if state.destroyed {
+        return E_FAIL
+    }
+    if blob_va == 0 || file_name_va == 0 || resolve_blob_slot(state, blob_va).is_none() {
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let ptr = blob_get_buffer_pointer(state, blob_va)
+    let sz = blob_get_buffer_size(state, blob_va)
+    let .Some(bytes) = guest_read_vec(ptr, sz, MAX_BLOB_BYTES) else {
+        return E_INVALIDARG
+    }
+    FileIoHook.write_file(win_path, bytes.view_of(), overwrite != 0i32)
+}
+
+/// `D3DReadFileToBlob(pFileName, ppContents)` via `state`'s attached `Vfs` and `std.sys.Fs`.
+pub fn d3d_read_file_to_blob_fs(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    pp_contents: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !init_req_out_ptr(pp_contents) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if file_name_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let .Some(vfs) = std.mem.take(mut state.vfs) else {
+        return E_NOTIMPL
+    }
+    let host_res = try vfs.resolve_case_insensitive_cached(win_path)
+    state.vfs = .Some(move vfs)
+    let host_path = match host_res {
+        .Ok(p) => move p
+        .Err(e) => return win32_abi_core.hresult_from_win32(e.win32_code())
+    }
+    let bytes = match (try std.sys.Fs.read(host_path)) {
+        .Ok(b) => move b
+        .Err(e) => return map_io_err_hr(e)
+    }
+    if bytes.len() > MAX_BLOB_BYTES {
+        return E_OUTOFMEMORY
+    }
+    return_blob_vec(mut state, bytes.view_of(), pp_contents)
+}
+
+/// `D3DWriteBlobToFile(pBlob, pFileName, bOverwrite)` via `state`'s attached `Vfs` and `std.sys.Fs`.
+pub fn d3d_write_blob_to_file_fs(
+    mut state: D3DCompilerState,
+    blob_va: u64,
+    file_name_va: u64,
+    overwrite: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed {
+        return E_FAIL
+    }
+    if blob_va == 0 || file_name_va == 0 || resolve_blob_slot(state, blob_va).is_none() {
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let ptr = blob_get_buffer_pointer(state, blob_va)
+    let sz = blob_get_buffer_size(state, blob_va)
+    let .Some(bytes) = guest_read_vec(ptr, sz, MAX_BLOB_BYTES) else {
+        return E_INVALIDARG
+    }
+    let .Some(vfs) = std.mem.take(mut state.vfs) else {
+        return E_NOTIMPL
+    }
+    let host_res = try vfs.resolve(win_path.clone())
+    let host_path = match host_res {
+        .Ok(p) => move p
+        .Err(e) => {
+            state.vfs = .Some(move vfs)
+            return win32_abi_core.hresult_from_win32(e.win32_code())
+        }
+    }
+    if overwrite == 0i32 {
+        match (try std.sys.Fs.exists(host_path.clone())) {
+            .Ok(true) => {
+                state.vfs = .Some(move vfs)
+                return HRESULT_ERROR_FILE_EXISTS
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                state.vfs = .Some(move vfs)
+                return map_io_err_hr(e)
+            }
+        }
+    }
+    let wr_res = try std.sys.Fs.write(host_path, bytes)
+    if wr_res.is_ok() {
+        vfs.invalidate_win_path(win_path)
+    }
+    state.vfs = .Some(move vfs)
+    match wr_res {
+        .Ok(_) => S_OK
+        .Err(e) => map_io_err_hr(e)
+    }
+}
+
+/// `DebugSetMute()` — no-op returning `0` (`S_OK`).
+pub fn debug_set_mute() -> u32 {
+    0u32
+}
+
+/// `D3DReturnFailure1(pData, BytecodeLength, hr)` — returns `hr` unchanged.
+pub fn d3d_return_failure1(_data_va: u64, _length: u32, hr: i32) -> i32 {
+    hr
+}
+
+/// `D3DDisassemble11Trace` — unimplemented; zeroes `*pp_disassembly`, returns `E_NOTIMPL`.
+pub fn d3d_disassemble_11_trace(pp_disassembly: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_disassembly)
+    E_NOTIMPL
+}
+
+/// `D3DDisassemble10Effect` — unimplemented; zeroes `*pp_disassembly`, returns `E_NOTIMPL`.
+pub fn d3d_disassemble_10_effect(pp_disassembly: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_disassembly)
+    E_NOTIMPL
+}
+
+/// `D3DCreateFunctionLinkingGraph` — unimplemented; zeroes `*pp_graph`, returns `E_NOTIMPL`.
+pub fn d3d_create_function_linking_graph(pp_graph: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_graph)
+    E_NOTIMPL
 }
 
 // ---------------------------------------------------------------------------

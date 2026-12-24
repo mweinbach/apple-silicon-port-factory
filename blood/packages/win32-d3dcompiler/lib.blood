@@ -43,17 +43,39 @@ pub const COM_REFLECTION_BASE_INDEX: u64 = 0x110
 pub const COM_CBUFFER_BASE_INDEX: u64 = 0x130
 /// Starting token index for `ID3D11ShaderReflectionVariable` vtable methods.
 pub const COM_VARIABLE_BASE_INDEX: u64 = 0x140
+/// Starting token index for `ID3D11ShaderReflectionType` / `ID3D12ShaderReflectionType` vtable methods.
+pub const COM_TYPE_BASE_INDEX: u64 = 0x150
+/// Starting token index for `ID3D12ShaderReflection` vtable methods.
+pub const COM_REFLECTION12_BASE_INDEX: u64 = 0x160
+/// Starting token index for `ID3D11LibraryReflection` / `ID3D12LibraryReflection` vtable methods.
+pub const COM_LIBRARY_BASE_INDEX: u64 = 0x180
+/// Starting token index for `ID3D11FunctionReflection` vtable methods.
+pub const COM_FUNCTION_BASE_INDEX: u64 = 0x190
+/// Starting token index for `ID3D12FunctionReflection` vtable methods.
+pub const COM_FUNCTION12_BASE_INDEX: u64 = 0x1A0
+/// Starting token index for `ID3D11FunctionParameterReflection` vtable methods.
+pub const COM_PARAMETER_BASE_INDEX: u64 = 0x1B0
 /// Exclusive upper bound token index across all export and COM method slots.
-pub const COM_DISPATCH_END_INDEX: u64 = COM_VARIABLE_BASE_INDEX + VARIABLE_VTABLE_SLOTS
+pub const COM_DISPATCH_END_INDEX: u64 = COM_PARAMETER_BASE_INDEX + PARAMETER_VTABLE_SLOTS
 
 /// Exact `<d3dcommon.h>` vtable slot count for `ID3DBlob` (`ID3D10Blob : IUnknown`).
 pub const BLOB_VTABLE_SLOTS: u64 = 5
 /// Exact `<d3d11shader.h>` vtable slot count for `ID3D11ShaderReflection : IUnknown` (`0..=21`).
 pub const REFLECTION_VTABLE_SLOTS: u64 = 22
+/// Exact `<d3d12shader.h>` vtable slot count for `ID3D12ShaderReflection : IUnknown` (`0..=21`).
+pub const REFLECTION12_VTABLE_SLOTS: u64 = 22
 /// Exact `<d3d11shader.h>` vtable slot count for `ID3D11ShaderReflectionConstantBuffer` (no `IUnknown`).
 pub const CBUFFER_VTABLE_SLOTS: u64 = 3
 /// Exact `<d3d11shader.h>` vtable slot count for `ID3D11ShaderReflectionVariable` (no `IUnknown`).
 pub const VARIABLE_VTABLE_SLOTS: u64 = 4
+/// Exact `<d3d11shader.h>` / `<d3d12shader.h>` vtable slot count for `ID3D11ShaderReflectionType` (no `IUnknown`).
+pub const TYPE_VTABLE_SLOTS: u64 = 11
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11LibraryReflection : IUnknown` (`0..=4`).
+pub const LIBRARY_VTABLE_SLOTS: u64 = 5
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11FunctionReflection` (no `IUnknown`, `0..=6`).
+pub const FUNCTION_VTABLE_SLOTS: u64 = 7
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11FunctionParameterReflection` (no `IUnknown`, `0..=0`).
+pub const PARAMETER_VTABLE_SLOTS: u64 = 1
 
 /// Upper bound on a single blob or shader bytecode input (256 MiB, matching `shader_tools`).
 pub const MAX_BLOB_BYTES: u64 = 268_435_456
@@ -71,14 +93,32 @@ priv const VTABLE_OFF_CBUFFER: u64 = 0x100
 priv const VTABLE_OFF_VARIABLE: u64 = 0x120
 priv const SENTINEL_OFF_CBUFFER: u64 = 0x160
 priv const SENTINEL_OFF_VARIABLE: u64 = 0x170
-priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x180
+priv const VTABLE_OFF_TYPE: u64 = 0x180
+priv const VTABLE_OFF_REFLECTION12: u64 = 0x200
+priv const VTABLE_OFF_LIBRARY: u64 = 0x2C0
+priv const VTABLE_OFF_FUNCTION: u64 = 0x300
+priv const VTABLE_OFF_FUNCTION12: u64 = 0x340
+priv const VTABLE_OFF_PARAMETER: u64 = 0x380
+priv const SENTINEL_OFF_TYPE: u64 = 0x3A0
+priv const SENTINEL_OFF_FUNCTION: u64 = 0x3B0
+priv const SENTINEL_OFF_PARAMETER: u64 = 0x3C0
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x400
+priv const STATIC_SENTINEL_COUNT: u64 = 5
 
 priv const KIND_BLOB: u64 = 1
 priv const KIND_REFLECTION: u64 = 2
 priv const KIND_CBUFFER: u64 = 3
 priv const KIND_VARIABLE: u64 = 4
+priv const KIND_TYPE: u64 = 5
+priv const KIND_REFLECTION12: u64 = 6
+priv const KIND_LIBRARY: u64 = 7
+priv const KIND_FUNCTION: u64 = 8
+priv const KIND_PARAMETER: u64 = 9
 priv const SENTINEL_TAG_CBUFFER: u64 = 0xFFFF_FFFF_03FF_FFFF
 priv const SENTINEL_TAG_VARIABLE: u64 = 0xFFFF_FFFF_04FF_FFFF
+priv const SENTINEL_TAG_TYPE: u64 = 0xFFFF_FFFF_05FF_FFFF
+priv const SENTINEL_TAG_FUNCTION: u64 = 0xFFFF_FFFF_08FF_FFFF
+priv const SENTINEL_TAG_PARAMETER: u64 = 0xFFFF_FFFF_09FF_FFFF
 priv const MAX_COM_SLOTS: u64 = 0x00FF_FFFF
 
 // ---------------------------------------------------------------------------
@@ -96,14 +136,29 @@ pub const BLOB_SLOT_GET_BUFFER_SIZE: u64 = 4
 // ---------------------------------------------------------------------------
 
 pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
 pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
 pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
 pub const E_POINTER: i32 = win32_abi_core.E_POINTER
 pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
 pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
 pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+/// `D3DERR_INVALIDCALL` (`0x8876_086C`).
+pub const D3DERR_INVALIDCALL: i32 = -0x7789_F794
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` (`0x8007_0002`).
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE
+/// `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)` (`0x8007_0050`).
+pub const HRESULT_ERROR_FILE_EXISTS: i32 = -0x7FF8_FFB0
 pub const FALSE: i32 = win32_abi_core.FALSE
 pub const TRUE: i32 = win32_abi_core.TRUE
+
+/// `D3D_COMPILE_STANDARD_FILE_INCLUDE` (`((ID3DInclude*)(UINT_PTR)1)`).
+pub const D3D_COMPILE_STANDARD_FILE_INCLUDE: u64 = 1u64
+/// `D3D_INCLUDE_LOCAL` (`0`).
+pub const D3D_INCLUDE_LOCAL: u32 = 0u32
+/// `D3D_INCLUDE_SYSTEM` (`1`).
+pub const D3D_INCLUDE_SYSTEM: u32 = 1u32
 
 // ---------------------------------------------------------------------------
 // COM interface identifiers (Windows mixed-endian GUIDs)
@@ -127,16 +182,82 @@ pub const IID_ID3D11ShaderReflection: port_bytes.Guid = port_bytes.Guid {
     data4: [0xA8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84]
 }
 
+/// Legacy `IID_ID3D11ShaderReflection` (`d3dcompiler_43`, `{0A233719-3960-4578-9D7C-203B8B1D9CC1}`).
+pub const IID_ID3D11ShaderReflection_43: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0A23_3719, data2: 0x3960, data3: 0x4578
+    data4: [0x9D, 0x7C, 0x20, 0x3B, 0x8B, 0x1D, 0x9C, 0xC1]
+}
+
+/// Legacy `IID_ID3D11ShaderReflection` (`d3dcompiler_42`, `{17F27486-A342-4D10-8842-AB0874E7F670}`).
+pub const IID_ID3D11ShaderReflection_42: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x17F2_7486, data2: 0xA342, data3: 0x4D10
+    data4: [0x88, 0x42, 0xAB, 0x08, 0x74, 0xE7, 0xF6, 0x70]
+}
+
+/// `IID_ID3D12ShaderReflection` (`{5A58797D-A72C-478D-8BA2-EFC6B0EFE88E}`).
+pub const IID_ID3D12ShaderReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5A58_797D, data2: 0xA72C, data3: 0x478D
+    data4: [0x8B, 0xA2, 0xEF, 0xC6, 0xB0, 0xEF, 0xE8, 0x8E]
+}
+
 /// `IID_ID3D11ShaderReflectionConstantBuffer` (`{EB62D63D-93DD-4318-8AE8-C6F83AD371B8}`).
 pub const IID_ID3D11ShaderReflectionConstantBuffer: port_bytes.Guid = port_bytes.Guid {
     data1: 0xEB62_D63D, data2: 0x93DD, data3: 0x4318
     data4: [0x8A, 0xE8, 0xC6, 0xF8, 0x3A, 0xD3, 0x71, 0xB8]
 }
 
+/// `IID_ID3D12ShaderReflectionConstantBuffer` (`{C59598B4-48B3-4869-B9B1-B1618B14A8B7}`).
+pub const IID_ID3D12ShaderReflectionConstantBuffer: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC595_98B4, data2: 0x48B3, data3: 0x4869
+    data4: [0xB9, 0xB1, 0xB1, 0x61, 0x8B, 0x14, 0xA8, 0xB7]
+}
+
 /// `IID_ID3D11ShaderReflectionVariable` (`{51F23923-F3E5-4BD1-91CB-606177D8DB4C}`).
 pub const IID_ID3D11ShaderReflectionVariable: port_bytes.Guid = port_bytes.Guid {
     data1: 0x51F2_3923, data2: 0xF3E5, data3: 0x4BD1
     data4: [0x91, 0xCB, 0x60, 0x61, 0x77, 0xD8, 0xDB, 0x4C]
+}
+
+/// `IID_ID3D12ShaderReflectionVariable` (`{8337A8A6-A216-444A-B2F4-314733A73AEA}`).
+pub const IID_ID3D12ShaderReflectionVariable: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8337_A8A6, data2: 0xA216, data3: 0x444A
+    data4: [0xB2, 0xF4, 0x31, 0x47, 0x33, 0xA7, 0x3A, 0xEA]
+}
+
+/// `IID_ID3D11ShaderReflectionType` (`{6E6FFA6A-9BAE-4613-A51E-91652D508C21}`).
+pub const IID_ID3D11ShaderReflectionType: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6E6F_FA6A, data2: 0x9BAE, data3: 0x4613
+    data4: [0xA5, 0x1E, 0x91, 0x65, 0x2D, 0x50, 0x8C, 0x21]
+}
+
+/// `IID_ID3D12ShaderReflectionType` (`{E913C351-783D-48CA-A1D1-4F306284AD56}`).
+pub const IID_ID3D12ShaderReflectionType: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE913_C351, data2: 0x783D, data3: 0x48CA
+    data4: [0xA1, 0xD1, 0x4F, 0x30, 0x62, 0x84, 0xAD, 0x56]
+}
+
+/// `IID_ID3D11LibraryReflection` (`{54384F1B-5B3E-4BB7-AE01-60BA3097CBB6}`).
+pub const IID_ID3D11LibraryReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5438_4F1B, data2: 0x5B3E, data3: 0x4BB7
+    data4: [0xAE, 0x01, 0x60, 0xBA, 0x30, 0x97, 0xCB, 0xB6]
+}
+
+/// `IID_ID3D12LibraryReflection` (`{8E349D19-54DB-4A56-9DC9-119D87BDB804}`).
+pub const IID_ID3D12LibraryReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8E34_9D19, data2: 0x54DB, data3: 0x4A56
+    data4: [0x9D, 0xC9, 0x11, 0x9D, 0x87, 0xBD, 0xB8, 0x04]
+}
+
+/// `IID_ID3D11FunctionReflection` (`{207BCECB-D683-4A06-A8A3-9B149B9F73A4}`).
+pub const IID_ID3D11FunctionReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x207B_CECB, data2: 0xD683, data3: 0x4A06
+    data4: [0xA8, 0xA3, 0x9B, 0x14, 0x9B, 0x9F, 0x73, 0xA4]
+}
+
+/// `IID_ID3D11FunctionParameterReflection` (`{42757488-334F-47FE-982E-1A65D08CC462}`).
+pub const IID_ID3D11FunctionParameterReflection: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4275_7488, data2: 0x334F, data3: 0x47FE
+    data4: [0x98, 0x2E, 0x1A, 0x65, 0xD0, 0x8C, 0xC4, 0x62]
 }
 
 // ---------------------------------------------------------------------------
@@ -165,22 +286,59 @@ pub struct SlotHandle {
     pub generation: u32
 }
 
+/// Optional file I/O hook for `D3DReadFileToBlob`, `D3DWriteBlobToFile`, and
+/// `D3D_COMPILE_STANDARD_FILE_INCLUDE` in `D3DPreprocess`.
+pub service FileIoHook default FileIoHook.Unavailable {
+    fn read_file(path: str) -> Result<Vec<u8>, i32>
+    fn write_file(path: str, data: [u8], overwrite: bool) -> i32
+}
+
+/// Default fail-closed `FileIoHook` returning `E_NOTIMPL`.
+pub layer FileIoHook.Unavailable: FileIoHook {
+    fn read_file(_path: str) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn write_file(_path: str, _data: [u8], _overwrite: bool) -> i32 { E_NOTIMPL }
+}
+
+/// Optional guest `ID3DInclude::Open` callback hook for `D3DPreprocess`.
+pub service IncludeHook default IncludeHook.Unavailable {
+    fn open(include_va: u64, include_type: u32, file_name: str, parent_file: str) -> Result<Vec<u8>, i32>
+}
+
+/// Default fail-closed `IncludeHook` returning `E_NOTIMPL`.
+pub layer IncludeHook.Unavailable: IncludeHook {
+    fn open(_include_va: u64, _include_type: u32, _file_name: str, _parent_file: str) -> Result<Vec<u8>, i32> {
+        .Err(E_NOTIMPL)
+    }
+}
+
 /// COM interface selector for vtable-token queries.
 @derive(Copy, Eq, Hash, Show)
 pub enum ComInterface {
     Blob
     ShaderReflection
+    ShaderReflection12
     ConstantBuffer
     Variable
+    Type
+    LibraryReflection
+    FunctionReflection
+    FunctionReflection12
+    ParameterReflection
 }
 
-/// Return the exact `<d3dcommon.h>` / `<d3d11shader.h>` vtable slot count for `iface`.
+/// Return the exact `<d3dcommon.h>` / `<d3d11shader.h>` / `<d3d12shader.h>` vtable slot count for `iface`.
 pub fn ComInterface.slot_count(iface: ComInterface) -> u64 {
     match iface {
         .Blob => BLOB_VTABLE_SLOTS
         .ShaderReflection => REFLECTION_VTABLE_SLOTS
+        .ShaderReflection12 => REFLECTION12_VTABLE_SLOTS
         .ConstantBuffer => CBUFFER_VTABLE_SLOTS
         .Variable => VARIABLE_VTABLE_SLOTS
+        .Type => TYPE_VTABLE_SLOTS
+        .LibraryReflection => LIBRARY_VTABLE_SLOTS
+        .FunctionReflection => FUNCTION_VTABLE_SLOTS
+        .FunctionReflection12 => FUNCTION_VTABLE_SLOTS
+        .ParameterReflection => PARAMETER_VTABLE_SLOTS
     }
 }
 
@@ -189,8 +347,14 @@ pub fn ComInterface.base_index(iface: ComInterface) -> u64 {
     match iface {
         .Blob => COM_BLOB_BASE_INDEX
         .ShaderReflection => COM_REFLECTION_BASE_INDEX
+        .ShaderReflection12 => COM_REFLECTION12_BASE_INDEX
         .ConstantBuffer => COM_CBUFFER_BASE_INDEX
         .Variable => COM_VARIABLE_BASE_INDEX
+        .Type => COM_TYPE_BASE_INDEX
+        .LibraryReflection => COM_LIBRARY_BASE_INDEX
+        .FunctionReflection => COM_FUNCTION_BASE_INDEX
+        .FunctionReflection12 => COM_FUNCTION12_BASE_INDEX
+        .ParameterReflection => COM_PARAMETER_BASE_INDEX
     }
 }
 
@@ -226,6 +390,24 @@ pub fn decode_com_method_va(base: u64, stride: u64, va: u64) -> Option<(ComInter
     if idx >= COM_VARIABLE_BASE_INDEX && idx < COM_VARIABLE_BASE_INDEX + VARIABLE_VTABLE_SLOTS {
         return .Some((.Variable, idx - COM_VARIABLE_BASE_INDEX))
     }
+    if idx >= COM_TYPE_BASE_INDEX && idx < COM_TYPE_BASE_INDEX + TYPE_VTABLE_SLOTS {
+        return .Some((.Type, idx - COM_TYPE_BASE_INDEX))
+    }
+    if idx >= COM_REFLECTION12_BASE_INDEX && idx < COM_REFLECTION12_BASE_INDEX + REFLECTION12_VTABLE_SLOTS {
+        return .Some((.ShaderReflection12, idx - COM_REFLECTION12_BASE_INDEX))
+    }
+    if idx >= COM_LIBRARY_BASE_INDEX && idx < COM_LIBRARY_BASE_INDEX + LIBRARY_VTABLE_SLOTS {
+        return .Some((.LibraryReflection, idx - COM_LIBRARY_BASE_INDEX))
+    }
+    if idx >= COM_FUNCTION_BASE_INDEX && idx < COM_FUNCTION_BASE_INDEX + FUNCTION_VTABLE_SLOTS {
+        return .Some((.FunctionReflection, idx - COM_FUNCTION_BASE_INDEX))
+    }
+    if idx >= COM_FUNCTION12_BASE_INDEX && idx < COM_FUNCTION12_BASE_INDEX + FUNCTION_VTABLE_SLOTS {
+        return .Some((.FunctionReflection12, idx - COM_FUNCTION12_BASE_INDEX))
+    }
+    if idx >= COM_PARAMETER_BASE_INDEX && idx < COM_PARAMETER_BASE_INDEX + PARAMETER_VTABLE_SLOTS {
+        return .Some((.ParameterReflection, idx - COM_PARAMETER_BASE_INDEX))
+    }
     .None
 }
 
@@ -249,12 +431,17 @@ priv struct BlobSlot {
 
 priv struct ReflectionObj {
     header_va: u64
+    alt_header_va: u64
+    primary_is_d3d12: bool
+    tracked: bool
     refcount: u32
     refl: shader_tools.ShaderReflection
     string_cache: Map<str, u64>
     string_vas: Vec<u64>
     cb_headers: Vec<u64>
     var_headers: Vec<Vec<u64>>
+    default_vas: Vec<Vec<u64>>
+    type_headers: Vec<u64>
 }
 
 priv struct ReflectionSlot {
@@ -262,14 +449,55 @@ priv struct ReflectionSlot {
     entry: Option<ReflectionObj>
 }
 
+priv struct LibraryFuncMeta {
+    name: str
+    version: u32
+    creator: str
+    flags: u32
+    min_feature_level: u32
+    required_feature_flags: u64
+    has_return: bool
+    return_parameter: Option<shader_tools.FunctionParameterInfo>
+    parameters: Vec<shader_tools.FunctionParameterInfo>
+}
+
+priv struct LibraryObj {
+    header_va: u64
+    alt_header_va: u64
+    primary_is_d3d12: bool
+    refcount: u32
+    creator: str
+    flags: u32
+    functions: Vec<LibraryFuncMeta>
+    func_refl_slots: Vec<(u32, u32)>
+    func_headers: Vec<u64>
+    func12_headers: Vec<u64>
+    ret_param_headers: Vec<u64>
+    param_headers: Vec<Vec<u64>>
+    string_cache: Map<str, u64>
+    string_vas: Vec<u64>
+}
+
+priv struct LibrarySlot {
+    generation: u32
+    entry: Option<LibraryObj>
+}
+
 @derive(Copy, Eq)
 priv enum ObjectRef {
     Blob { slot: u32, generation: u32 }
-    Reflection { slot: u32, generation: u32 }
+    Reflection { slot: u32, generation: u32, is_d3d12: bool }
     ConstantBuffer { refl_slot: u32, refl_gen: u32, cb_idx: u32 }
     Variable { refl_slot: u32, refl_gen: u32, cb_idx: u32, var_idx: u32 }
+    Type { refl_slot: u32, refl_gen: u32, type_idx: u32 }
+    Library { slot: u32, generation: u32, is_d3d12: bool }
+    Function { lib_slot: u32, lib_gen: u32, func_idx: u32, is_d3d12: bool }
+    Parameter { lib_slot: u32, lib_gen: u32, func_idx: u32, param_idx: i32 }
     InvalidConstantBuffer
     InvalidVariable
+    InvalidType
+    InvalidFunction
+    InvalidParameter
 }
 
 /// Owned, global-free `d3dcompiler_47.dll` state for one guest process instance.
@@ -287,9 +515,13 @@ pub struct D3DCompilerState {
     priv free_blobs: Vec<u32>
     priv reflections: Vec<ReflectionSlot>
     priv free_reflections: Vec<u32>
+    priv libraries: Vec<LibrarySlot>
+    priv free_libraries: Vec<u32>
     priv objects: Map<u64, ObjectRef>
     priv live_blobs: u64
     priv live_reflections: u64
+    priv live_libraries: u64
+    priv vfs: Option<win32_rt_base.Vfs>
     priv destroyed: bool
 }
 
@@ -333,12 +565,24 @@ pub fn D3DCompilerState.with_dispatch_base(
     let populate_res: Result<(), port_guest_mem.MemError> = try {
         write_vtable_entries(vtable_va + VTABLE_OFF_BLOB, dispatch_base, dispatch_stride, .Blob)?
         write_vtable_entries(vtable_va + VTABLE_OFF_REFLECTION, dispatch_base, dispatch_stride, .ShaderReflection)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_REFLECTION12, dispatch_base, dispatch_stride, .ShaderReflection12)?
         write_vtable_entries(vtable_va + VTABLE_OFF_CBUFFER, dispatch_base, dispatch_stride, .ConstantBuffer)?
         write_vtable_entries(vtable_va + VTABLE_OFF_VARIABLE, dispatch_base, dispatch_stride, .Variable)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_TYPE, dispatch_base, dispatch_stride, .Type)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_LIBRARY, dispatch_base, dispatch_stride, .LibraryReflection)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_FUNCTION, dispatch_base, dispatch_stride, .FunctionReflection)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_FUNCTION12, dispatch_base, dispatch_stride, .FunctionReflection12)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_PARAMETER, dispatch_base, dispatch_stride, .ParameterReflection)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER, vtable_va + VTABLE_OFF_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER + 8, SENTINEL_TAG_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_VARIABLE, vtable_va + VTABLE_OFF_VARIABLE)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_VARIABLE + 8, SENTINEL_TAG_VARIABLE)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_TYPE, vtable_va + VTABLE_OFF_TYPE)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_TYPE + 8, SENTINEL_TAG_TYPE)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_FUNCTION, vtable_va + VTABLE_OFF_FUNCTION)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_FUNCTION + 8, SENTINEL_TAG_FUNCTION)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_PARAMETER, vtable_va + VTABLE_OFF_PARAMETER)?
+        port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_PARAMETER + 8, SENTINEL_TAG_PARAMETER)?
     }
     if populate_res is .Err(e) {
         let _ = (try port_guest_mem.vm_free(vtable_va, vtable_len)).is_ok()
@@ -359,6 +603,9 @@ pub fn D3DCompilerState.with_dispatch_base(
     let objects: Map<u64, ObjectRef> = Map.new()
     objects.insert(vtable_va + SENTINEL_OFF_CBUFFER, .InvalidConstantBuffer)
     objects.insert(vtable_va + SENTINEL_OFF_VARIABLE, .InvalidVariable)
+    objects.insert(vtable_va + SENTINEL_OFF_TYPE, .InvalidType)
+    objects.insert(vtable_va + SENTINEL_OFF_FUNCTION, .InvalidFunction)
+    objects.insert(vtable_va + SENTINEL_OFF_PARAMETER, .InvalidParameter)
 
     D3DCompilerState {
         dispatch_base
@@ -371,9 +618,13 @@ pub fn D3DCompilerState.with_dispatch_base(
         free_blobs: Vec.new()
         reflections: Vec.new()
         free_reflections: Vec.new()
+        libraries: Vec.new()
+        free_libraries: Vec.new()
         objects: move objects
         live_blobs: 0
         live_reflections: 0
+        live_libraries: 0
+        vfs: .None
         destroyed: false
     }
 }
@@ -410,8 +661,14 @@ pub fn D3DCompilerState.vtable_va(state: D3DCompilerState, iface: ComInterface) 
     let off = match iface {
         .Blob => VTABLE_OFF_BLOB
         .ShaderReflection => VTABLE_OFF_REFLECTION
+        .ShaderReflection12 => VTABLE_OFF_REFLECTION12
         .ConstantBuffer => VTABLE_OFF_CBUFFER
         .Variable => VTABLE_OFF_VARIABLE
+        .Type => VTABLE_OFF_TYPE
+        .LibraryReflection => VTABLE_OFF_LIBRARY
+        .FunctionReflection => VTABLE_OFF_FUNCTION
+        .FunctionReflection12 => VTABLE_OFF_FUNCTION12
+        .ParameterReflection => VTABLE_OFF_PARAMETER
     }
     state.vtable_page_va + off
 }
@@ -419,6 +676,18 @@ pub fn D3DCompilerState.vtable_va(state: D3DCompilerState, iface: ComInterface) 
 /// Return `true` iff the vtable page was sealed `PROT_READ` via `vm_protect`.
 pub fn D3DCompilerState.is_vtable_sealed(state: D3DCompilerState) -> bool {
     !state.destroyed && state.vtable_sealed
+}
+
+/// Attach or replace the optional `win32_rt_base.Vfs` used by `*_fs` file helpers.
+pub fn D3DCompilerState.set_vfs(mut state: D3DCompilerState, move vfs: Option<win32_rt_base.Vfs>) {
+    state.vfs = move vfs
+}
+
+/// Create a `D3DCompilerState` with an attached `win32_rt_base.Vfs`.
+pub fn D3DCompilerState.with_vfs(move vfs: win32_rt_base.Vfs) -> D3DCompilerState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let st = D3DCompilerState.new()?
+    st.vfs = .Some(move vfs)
+    st
 }
 
 /// Return the guest VA of the immutable invalid `ID3D11ShaderReflectionConstantBuffer` sentinel (`0` if destroyed).
@@ -431,19 +700,39 @@ pub fn D3DCompilerState.invalid_variable_va(state: D3DCompilerState) -> u64 {
     if state.destroyed || state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + SENTINEL_OFF_VARIABLE }
 }
 
+/// Return the guest VA of the immutable invalid `ID3D11ShaderReflectionType` sentinel (`0` if destroyed).
+pub fn D3DCompilerState.invalid_type_va(state: D3DCompilerState) -> u64 {
+    if state.destroyed || state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + SENTINEL_OFF_TYPE }
+}
+
+/// Return the guest VA of the immutable invalid `ID3D11FunctionReflection` sentinel (`0` if destroyed).
+pub fn D3DCompilerState.invalid_function_va(state: D3DCompilerState) -> u64 {
+    if state.destroyed || state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + SENTINEL_OFF_FUNCTION }
+}
+
+/// Return the guest VA of the immutable invalid `ID3D11FunctionParameterReflection` sentinel (`0` if destroyed).
+pub fn D3DCompilerState.invalid_parameter_va(state: D3DCompilerState) -> u64 {
+    if state.destroyed || state.vtable_page_va == 0 { 0 } else { state.vtable_page_va + SENTINEL_OFF_PARAMETER }
+}
+
 /// Return the number of currently live `ID3DBlob` objects.
 pub fn D3DCompilerState.live_blob_count(state: D3DCompilerState) -> u64 {
     state.live_blobs
 }
 
-/// Return the number of currently live `ID3D11ShaderReflection` objects.
+/// Return the number of currently live `ID3D11ShaderReflection` / `ID3D12ShaderReflection` objects.
 pub fn D3DCompilerState.live_reflection_count(state: D3DCompilerState) -> u64 {
     state.live_reflections
 }
 
-/// Return the total number of live guest-visible COM headers (excluding the 2 static sentinels).
+/// Return the number of currently live `ID3D11LibraryReflection` / `ID3D12LibraryReflection` objects.
+pub fn D3DCompilerState.live_library_count(state: D3DCompilerState) -> u64 {
+    state.live_libraries
+}
+
+/// Return the total number of live guest-visible COM headers (excluding the static sentinels).
 pub fn D3DCompilerState.live_object_count(state: D3DCompilerState) -> u64 {
-    if state.destroyed || state.objects.len() < 2 { 0 } else { state.objects.len() - 2 }
+    if state.destroyed || state.objects.len() < STATIC_SENTINEL_COUNT { 0 } else { state.objects.len() - STATIC_SENTINEL_COUNT }
 }
 
 /// Return accounting statistics for the owned `PROT_RW` `GuestHeap`.
@@ -478,7 +767,7 @@ pub fn D3DCompilerState.is_blob_handle_live(state: D3DCompilerState, handle: Slo
 pub fn D3DCompilerState.reflection_handle(state: D3DCompilerState, refl_va: u64) -> Option<SlotHandle> {
     if state.destroyed { return .None }
     match state.objects.lookup(refl_va) {
-        .Some(.Reflection { slot, generation }) => .Some(SlotHandle { index: slot, generation })
+        .Some(.Reflection { slot, generation, .. }) => .Some(SlotHandle { index: slot, generation })
         _ => .None
     }
 }
@@ -504,8 +793,12 @@ pub fn D3DCompilerState.destroy(mut state: D3DCompilerState) needs { port_guest_
     state.free_blobs.clear()
     state.reflections.clear()
     state.free_reflections.clear()
+    state.libraries.clear()
+    state.free_libraries.clear()
     state.live_blobs = 0
     state.live_reflections = 0
+    state.live_libraries = 0
+    state.vfs = .None
     let _ = (try state.heap.destroy()).is_ok()
     if state.vtable_page_va != 0 && state.vtable_page_len != 0 {
         let _ = (try port_guest_mem.vm_free(state.vtable_page_va, state.vtable_page_len)).is_ok()
@@ -670,50 +963,130 @@ priv fn create_blob_from_bytes(
     blob_va
 }
 
-/// Allocate an `ID3D11ShaderReflection` wrapping `refl`.
-priv fn create_reflection_object(
+priv fn alloc_library_slot_index(mut state: D3DCompilerState) -> Option<(u32, u32)> {
+    if state.free_libraries.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.libraries.replace(idx, LibrarySlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.libraries.replace(idx, LibrarySlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.libraries.len()
+    if idx >= MAX_COM_SLOTS {
+        return .None
+    }
+    state.libraries.push(LibrarySlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_library_slot(mut state: D3DCompilerState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.libraries.len() {
+        return
+    }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.libraries.replace(idx, LibrarySlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse {
+        state.free_libraries.push(slot_idx)
+    }
+}
+
+/// Allocate an `ID3D11ShaderReflection` or `ID3D12ShaderReflection` wrapping `refl`.
+/// When `tracked` is `false` (for internal library-function reflections), no top-level
+/// header is allocated and `live_reflections` is not incremented.
+priv fn create_reflection_object_ex(
     mut state: D3DCompilerState,
     move refl: shader_tools.ShaderReflection,
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    is_d3d12: bool,
+    tracked: bool,
+) -> (u32, u32, u64) needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
     if state.destroyed {
         fail win32_abi_core.HResult.from_raw(E_FAIL)
     }
     let .Some((slot_idx, gen)) = alloc_reflection_slot_index(mut state) else {
         fail win32_abi_core.HResult.from_raw(E_OUTOFMEMORY)
     }
-    let tag = encode_header_tag(KIND_REFLECTION, slot_idx, gen)
-    let .Some(header_va) = alloc_com_header(mut state, .ShaderReflection, tag) else {
-        recycle_reflection_slot(mut state, slot_idx, gen)
-        fail win32_abi_core.HResult.from_raw(E_OUTOFMEMORY)
+    let header_va: u64 = if tracked {
+        let kind = if is_d3d12 { KIND_REFLECTION12 } else { KIND_REFLECTION }
+        let iface: ComInterface = if is_d3d12 { .ShaderReflection12 } else { .ShaderReflection }
+        let tag = encode_header_tag(kind, slot_idx, gen)
+        let .Some(h) = alloc_com_header(mut state, iface, tag) else {
+            recycle_reflection_slot(mut state, slot_idx, gen)
+            fail win32_abi_core.HResult.from_raw(E_OUTOFMEMORY)
+        }
+        h
+    } else {
+        0u64
+    }
+    // Eagerly allocate one guest header per distinct RDEF type so `var_get_type(state, this)`
+    // and type-navigation methods can return stable non-null VAs by immutable borrow.
+    let type_count = refl.types.len()
+    let type_headers: Vec<u64> = Vec.with_capacity(type_count)
+    let type_tag = encode_header_tag(KIND_TYPE, slot_idx, gen)
+    for ti in 0u64..type_count {
+        let .Some(th) = alloc_com_header(mut state, .Type, type_tag) else {
+            for prev in type_headers {
+                let _ = state.objects.remove(prev)
+                poison_and_free_header(mut state, prev)
+            }
+            if header_va != 0 { poison_and_free_header(mut state, header_va) }
+            recycle_reflection_slot(mut state, slot_idx, gen)
+            fail win32_abi_core.HResult.from_raw(E_OUTOFMEMORY)
+        }
+        state.objects.insert(th, .Type { refl_slot: slot_idx, refl_gen: gen, type_idx: ti.to_u32() })
+        type_headers.push(th)
     }
     let cb_count = refl.constant_buffers.len()
     let cb_headers: Vec<u64> = Vec.with_capacity(cb_count)
     let var_headers: Vec<Vec<u64>> = Vec.with_capacity(cb_count)
+    let default_vas: Vec<Vec<u64>> = Vec.with_capacity(cb_count)
     for i in 0u64..cb_count {
         cb_headers.push(0u64)
         let vc = refl.constant_buffers[i].variables.len()
         let row: Vec<u64> = Vec.with_capacity(vc)
+        let drow: Vec<u64> = Vec.with_capacity(vc)
         for _ in 0u64..vc {
             row.push(0u64)
+            drow.push(0u64)
         }
         var_headers.push(move row)
+        default_vas.push(move drow)
     }
     let obj = ReflectionObj {
         header_va
+        alt_header_va: 0u64
+        primary_is_d3d12: is_d3d12
+        tracked
         refcount: 1u32
         refl: move refl
         string_cache: Map.new()
         string_vas: Vec.new()
         cb_headers: move cb_headers
         var_headers: move var_headers
+        default_vas: move default_vas
+        type_headers: move type_headers
     }
     let _ = (try state.reflections.replace(
         slot_idx.to_u64(),
         ReflectionSlot { generation: gen, entry: .Some(move obj) },
     )).is_ok()
-    state.objects.insert(header_va, .Reflection { slot: slot_idx, generation: gen })
-    state.live_reflections += 1
-    header_va
+    if tracked {
+        state.objects.insert(header_va, .Reflection { slot: slot_idx, generation: gen, is_d3d12 })
+        state.live_reflections += 1
+    }
+    (slot_idx, gen, header_va)
+}
+
+/// Allocate an `ID3D11ShaderReflection` wrapping `refl`.
+priv fn create_reflection_object(
+    mut state: D3DCompilerState,
+    move refl: shader_tools.ShaderReflection,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    let (_, _, va) = create_reflection_object_ex(mut state, move refl, false, true)?
+    va
 }
 
 priv fn resolve_blob_slot(state: D3DCompilerState, this_va: u64) -> Option<(u32, u32)> {
@@ -783,20 +1156,30 @@ priv fn take_reflection(
     mut state: D3DCompilerState,
     this_va: u64,
 ) -> Option<(u32, u32, ReflectionObj)> {
+    let .Some((slot, gen, _, obj)) = take_reflection_with_mode(mut state, this_va) else {
+        return .None
+    }
+    .Some((slot, gen, move obj))
+}
+
+priv fn take_reflection_with_mode(
+    mut state: D3DCompilerState,
+    this_va: u64,
+) -> Option<(u32, u32, bool, ReflectionObj)> {
     if state.destroyed || this_va == 0 {
         return .None
     }
-    let .Some(.Reflection { slot, generation }) = state.objects.lookup(this_va) else {
+    let .Some(.Reflection { slot, generation, is_d3d12 }) = state.objects.lookup(this_va) else {
         return .None
     }
     let .Some(obj) = take_reflection_by_slot(mut state, slot, generation) else {
         return .None
     }
-    if obj.header_va != this_va {
+    if obj.header_va != this_va && obj.alt_header_va != this_va {
         put_reflection(mut state, slot, generation, move obj)
         return .None
     }
-    .Some((slot, generation, move obj))
+    .Some((slot, generation, is_d3d12, move obj))
 }
 
 priv fn put_reflection(mut state: D3DCompilerState, slot_idx: u32, gen: u32, move obj: ReflectionObj) {
@@ -824,13 +1207,105 @@ priv fn free_reflection_resources(
             }
         }
     }
+    for th_va in obj.type_headers {
+        if th_va != 0 {
+            let _ = state.objects.remove(th_va)
+            poison_and_free_header(mut state, th_va)
+        }
+    }
     for str_va in obj.string_vas {
         if str_va != 0 {
             let _ = (try state.heap.free(str_va)).is_ok()
         }
     }
-    let _ = state.objects.remove(obj.header_va)
-    poison_and_free_header(mut state, obj.header_va)
+    if obj.alt_header_va != 0 {
+        let _ = state.objects.remove(obj.alt_header_va)
+        poison_and_free_header(mut state, obj.alt_header_va)
+    }
+    if obj.header_va != 0 {
+        let _ = state.objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+    }
+}
+
+priv fn take_library_by_slot(
+    mut state: D3DCompilerState,
+    slot_idx: u32,
+    gen: u32,
+) -> Option<LibraryObj> {
+    if state.destroyed {
+        return .None
+    }
+    let idx = slot_idx.to_u64()
+    if idx >= state.libraries.len() {
+        return .None
+    }
+    let .Some(peek) = state.libraries.get_view(idx) else { return .None }
+    if peek.generation != gen || peek.entry.is_none() {
+        return .None
+    }
+    let .Ok(s) = try state.libraries.replace(idx, LibrarySlot { generation: gen, entry: .None }) else {
+        return .None
+    }
+    s.entry
+}
+
+priv fn put_library(mut state: D3DCompilerState, slot_idx: u32, gen: u32, move obj: LibraryObj) {
+    let _ = (try state.libraries.replace(
+        slot_idx.to_u64(),
+        LibrarySlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+}
+
+priv fn free_library_resources(
+    mut state: D3DCompilerState,
+    move obj: LibraryObj,
+) needs { port_guest_mem.GuestMemSys } {
+    for fh in obj.func_headers {
+        if fh != 0 {
+            let _ = state.objects.remove(fh)
+            poison_and_free_header(mut state, fh)
+        }
+    }
+    for fh in obj.func12_headers {
+        if fh != 0 {
+            let _ = state.objects.remove(fh)
+            poison_and_free_header(mut state, fh)
+        }
+    }
+    for rh in obj.ret_param_headers {
+        if rh != 0 {
+            let _ = state.objects.remove(rh)
+            poison_and_free_header(mut state, rh)
+        }
+    }
+    for row in obj.param_headers {
+        for ph in row {
+            if ph != 0 {
+                let _ = state.objects.remove(ph)
+                poison_and_free_header(mut state, ph)
+            }
+        }
+    }
+    for (rslot, rgen) in obj.func_refl_slots {
+        if take_reflection_by_slot(mut state, rslot, rgen) is .Some(robj) {
+            free_reflection_resources(mut state, move robj)
+            recycle_reflection_slot(mut state, rslot, rgen)
+        }
+    }
+    for str_va in obj.string_vas {
+        if str_va != 0 {
+            let _ = (try state.heap.free(str_va)).is_ok()
+        }
+    }
+    if obj.alt_header_va != 0 {
+        let _ = state.objects.remove(obj.alt_header_va)
+        poison_and_free_header(mut state, obj.alt_header_va)
+    }
+    if obj.header_va != 0 {
+        let _ = state.objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+    }
 }
 
 // ---------------------------------------------------------------------------

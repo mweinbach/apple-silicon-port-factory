@@ -1,0 +1,1383 @@
+/// Clean-room HLSL / C-style preprocessor for `D3DPreprocess`.
+///
+/// Supports line splicing (`\` + newline), `//` and block comment stripping
+/// (preserving string and character literals and line counts), `#define`
+/// (object-like, function-like, variadic `...`/`__VA_ARGS__`, `#`
+/// stringification, `##` token pasting, hideset recursion prevention),
+/// `#undef`, `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` (full integer
+/// constant expression precedence plus `defined()`), `#include` via the
+/// `HlslIncludeResolver` service, `#line`, `#pragma` pass-through, `#error`,
+/// `__LINE__`, `__FILE__`, and initial `MacroDefine` bindings.
+///
+/// Pure Blood, zero capabilities, zero FFI, bounded recursion and output size.
+namespace shader_tools
+
+priv const PP_MAX_INCLUDE_DEPTH: u64 = 64u64
+priv const PP_MAX_EXPAND_DEPTH: u64 = 128u64
+priv const PP_MAX_COND_DEPTH: u64 = 256u64
+priv const PP_MAX_OUTPUT_BYTES: u64 = 33_554_432u64 // 32 MiB
+
+/// Pluggable include resolution service for `preprocess_hlsl_with_resolver`.
+/// `is_system` is `true` for `#include <...>` (`D3D_INCLUDE_SYSTEM`) and
+/// `false` for `#include "..."` (`D3D_INCLUDE_LOCAL`).
+pub service HlslIncludeResolver default HlslIncludeResolver.Unsupported {
+    fn resolve(is_system: bool, file_name: str, parent_file: str) -> str fails { ToolError }
+}
+
+/// Default fail-closed `HlslIncludeResolver` rejecting any active `#include`.
+pub layer HlslIncludeResolver.Unsupported: HlslIncludeResolver {
+    fn resolve(_is_system: bool, file_name: str, _parent_file: str) -> str fails { ToolError } {
+        fail .Unsupported { message: "cannot open include file '$file_name': no include handler provided" }
+    }
+}
+
+priv struct PpMacro {
+    params: Option<Vec<str>>
+    variadic: bool
+    body: str
+}
+
+@derive(Copy)
+priv struct PpCond {
+    parent_active: bool
+    branch_taken: bool
+    active: bool
+    saw_else: bool
+}
+
+priv struct PpState {
+    macros: Map<str, PpMacro>
+    out: std.bytes.Bytes
+    include_depth: u64
+    cur_file: str
+    cur_line: u64
+}
+
+priv fn pp_err(file: str, line: u64, msg: str) -> ToolError {
+    let f = if file.is_empty() { "<source>" } else { file }
+    .InvalidInput { message: "$f($line): error: $msg" }
+}
+
+priv fn pp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn pp_is_ident_cont(b: u8) -> bool {
+    pp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn pp_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn pp_bytes_to_str(move buf: std.bytes.Bytes) -> str fails { ToolError } {
+    try { std.bytes.Bytes.into_str(move buf)? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "HLSL preprocessor encountered invalid UTF-8" }
+    }
+}
+
+priv fn pp_slice_str(raw: [u8], a: u64, b: u64) -> str fails { ToolError } {
+    if b <= a {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(b - a)
+    buf.push_bytes(raw[a..b])
+    pp_bytes_to_str(move buf)?
+}
+
+priv fn pp_escape_string_literal(text: str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte('"')
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn pp_push_checked(mut out: std.bytes.Bytes, text: [u8], file: str, line: u64) fails { ToolError } {
+    if out.len() + text.len() > PP_MAX_OUTPUT_BYTES {
+        fail pp_err(file, line, "preprocessed output exceeds 32 MiB limit")
+    }
+    out.push_bytes(text)
+}
+
+/// Phase 1 & 2: normalize CR/CRLF to LF and splice backslash-newline sequences.
+priv fn pp_normalize_and_splice(source: str) -> Vec<u8> {
+    let raw: [u8] = source
+    let n = raw.len()
+    let norm = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '\r' {
+            norm.push_byte('\n')
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            norm.push_byte(b)
+            i += 1u64
+        }
+    }
+    let nv = std.bytes.Bytes.into_vec(move norm)
+    let m = nv.len()
+    let out = std.bytes.Bytes.with_capacity(m)
+    let j: u64 = 0u64
+    while j < m {
+        if nv[j] == '\\' && j + 1u64 < m && nv[j + 1u64] == '\n' {
+            j += 2u64
+        } else {
+            out.push_byte(nv[j])
+            j += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Phase 3: strip line and block comments outside string/char literals, keeping
+/// one newline per removed line inside block comments so line numbers match.
+priv fn pp_strip_comments(data: [u8], file: str) -> Vec<u8> fails { ToolError } {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    while i < n {
+        let b = data[i]
+        if b == '"' || b == '\'' {
+            let quote = b
+            out.push_byte(b)
+            i += 1u64
+            while i < n {
+                let c = data[i]
+                out.push_byte(c)
+                if c == '\\' && i + 1u64 < n {
+                    let next = data[i + 1u64]
+                    out.push_byte(next)
+                    if next == '\n' { line += 1u64 }
+                    i += 2u64
+                } else {
+                    if c == '\n' {
+                        line += 1u64
+                        i += 1u64
+                        break
+                    }
+                    i += 1u64
+                    if c == quote { break }
+                }
+            }
+        } else if b == '/' && i + 1u64 < n && data[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && data[i] != '\n' {
+                i += 1u64
+            }
+            out.push_byte(' ')
+        } else if b == '/' && i + 1u64 < n && data[i + 1u64] == '*' {
+            let start_line = line
+            i += 2u64
+            out.push_byte(' ')
+            let closed = false
+            while i + 1u64 < n {
+                if data[i] == '*' && data[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                if data[i] == '\n' {
+                    out.push_byte('\n')
+                    line += 1u64
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail pp_err(file, start_line, "unterminated block comment")
+            }
+        } else {
+            if b == '\n' { line += 1u64 }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pp_skip_string(raw: [u8], start: u64) -> u64 {
+    let quote = raw[start]
+    let i = start + 1u64
+    let n = raw.len()
+    while i < n {
+        let c = raw[i]
+        if c == '\\' && i + 1u64 < n {
+            i += 2u64
+        } else {
+            i += 1u64
+            if c == quote || c == '\n' {
+                break
+            }
+        }
+    }
+    i
+}
+
+priv fn pp_trim_hspaces(raw: [u8], a: u64, b: u64) -> (u64, u64) {
+    let lo = a
+    let hi = b
+    while lo < hi && pp_is_hspace(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && pp_is_hspace(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn pp_split_lines(data: [u8]) -> Vec<str> fails { ToolError } {
+    let lines: Vec<str> = []
+    let n = data.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] == '\n' {
+            lines.push(pp_slice_str(data, start, i)?)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        lines.push(pp_slice_str(data, start, n)?)
+    }
+    lines
+}
+
+priv fn pp_parse_call_args(
+    raw: [u8],
+    open_paren: u64,
+    file: str,
+    line: u64,
+) -> (Vec<str>, u64) fails { ToolError } {
+    let n = raw.len()
+    let i = open_paren + 1u64
+    let args: Vec<str> = []
+    let arg_start = i
+    let depth: u64 = 1u64
+    while i < n {
+        let c = raw[i]
+        if c == '"' || c == '\'' {
+            i = pp_skip_string(raw, i)
+            continue
+        }
+        if c == '(' {
+            depth += 1u64
+            i += 1u64
+        } else if c == ')' {
+            depth -= 1u64
+            if depth == 0u64 {
+                let (lo, hi) = pp_trim_hspaces(raw, arg_start, i)
+                if !args.is_empty() || hi > lo {
+                    args.push(pp_slice_str(raw, lo, hi)?)
+                }
+                return (args, i + 1u64)
+            }
+            i += 1u64
+        } else if c == ',' && depth == 1u64 {
+            let (lo, hi) = pp_trim_hspaces(raw, arg_start, i)
+            args.push(pp_slice_str(raw, lo, hi)?)
+            arg_start = i + 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    fail pp_err(file, line, "unterminated macro argument list")
+}
+
+priv fn pp_stringify_arg(arg: str) -> str fails { ToolError } {
+    let raw: [u8] = arg
+    let collapsed = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    let pending_space = false
+    while i < n {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '\n' {
+            if !collapsed.is_empty() {
+                pending_space = true
+            }
+            i += 1u64
+        } else if c == '"' || c == '\'' {
+            if pending_space {
+                collapsed.push_byte(' ')
+                pending_space = false
+            }
+            let end = pp_skip_string(raw, i)
+            collapsed.push_bytes(raw[i..end])
+            i = end
+        } else {
+            if pending_space {
+                collapsed.push_byte(' ')
+                pending_space = false
+            }
+            collapsed.push_byte(c)
+            i += 1u64
+        }
+    }
+    let clean = pp_bytes_to_str(move collapsed)?
+    pp_escape_string_literal(clean)
+}
+
+priv fn pp_find_param(params: [str], name: str) -> Option<u64> {
+    for i in 0u64..params.len() {
+        if params[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pp_is_hidden(hidden: [str], name: str) -> bool {
+    for h in hidden {
+        if h == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pp_substitute_body(
+    body: str,
+    params: [str],
+    raw_args: [str],
+    exp_args: [str],
+    variadic: bool,
+    va_raw: str,
+    va_exp: str,
+) -> str fails { ToolError } {
+    let raw: [u8] = body
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    let after_paste = false
+    while i < n {
+        let c = raw[i]
+        if c == '"' || c == '\'' {
+            let end = pp_skip_string(raw, i)
+            out.push_bytes(raw[i..end])
+            i = end
+            after_paste = false
+        } else if c == '#' && i + 1u64 < n && raw[i + 1u64] == '#' {
+            // Trim trailing horizontal whitespace before `##`.
+            let vec = std.bytes.Bytes.into_vec(move out)
+            while !vec.is_empty() && pp_is_hspace(vec[vec.len() - 1u64]) {
+                let _ = vec.try_pop()
+            }
+            out = std.bytes.Bytes.with_capacity(vec.len() + 16u64)
+            out.push_bytes(vec)
+            i += 2u64
+            while i < n && pp_is_hspace(raw[i]) {
+                i += 1u64
+            }
+            after_paste = true
+        } else if c == '#' {
+            // Stringification operator `#param`.
+            let j = i + 1u64
+            while j < n && pp_is_hspace(raw[j]) {
+                j += 1u64
+            }
+            if j < n && pp_is_ident_start(raw[j]) {
+                let k = j + 1u64
+                while k < n && pp_is_ident_cont(raw[k]) {
+                    k += 1u64
+                }
+                let pname = pp_slice_str(raw, j, k)?
+                if variadic && pname == "__VA_ARGS__" {
+                    out.push_str(pp_stringify_arg(va_raw)?)
+                    i = k
+                    after_paste = false
+                    continue
+                }
+                if pp_find_param(params, pname) is .Some(pi) {
+                    out.push_str(pp_stringify_arg(raw_args[pi])?)
+                    i = k
+                    after_paste = false
+                    continue
+                }
+            }
+            out.push_byte('#')
+            i += 1u64
+            after_paste = false
+        } else if pp_is_ident_start(c) {
+            let k = i + 1u64
+            while k < n && pp_is_ident_cont(raw[k]) {
+                k += 1u64
+            }
+            let ident = pp_slice_str(raw, i, k)?
+            // Peek ahead past horizontal whitespace for `##`.
+            let p = k
+            while p < n && pp_is_hspace(raw[p]) {
+                p += 1u64
+            }
+            let before_paste = p + 1u64 < n && raw[p] == '#' && raw[p + 1u64] == '#'
+            let use_raw = after_paste || before_paste
+            if variadic && ident == "__VA_ARGS__" {
+                let rep = if use_raw { va_raw } else { va_exp }
+                out.push_str(rep)
+            } else if pp_find_param(params, ident) is .Some(pi) {
+                let rep = if use_raw { raw_args[pi] } else { exp_args[pi] }
+                out.push_str(rep)
+            } else {
+                out.push_str(ident)
+            }
+            i = k
+            after_paste = false
+        } else {
+            out.push_byte(c)
+            i += 1u64
+            if !pp_is_hspace(c) {
+                after_paste = false
+            }
+        }
+    }
+    pp_bytes_to_str(move out)?
+}
+
+priv fn pp_expand(
+    state: PpState,
+    text: str,
+    hidden: [str],
+    depth: u64,
+    in_if_expr: bool,
+) -> str fails { ToolError } {
+    if depth > PP_MAX_EXPAND_DEPTH {
+        fail pp_err(state.cur_file, state.cur_line, "macro expansion depth exceeded $PP_MAX_EXPAND_DEPTH")
+    }
+    let raw: [u8] = text
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if out.len() > PP_MAX_OUTPUT_BYTES {
+            fail pp_err(state.cur_file, state.cur_line, "macro expansion exceeded 32 MiB limit")
+        }
+        let c = raw[i]
+        if c == '"' || c == '\'' {
+            let end = pp_skip_string(raw, i)
+            out.push_bytes(raw[i..end])
+            i = end
+        } else if pp_is_ident_start(c) {
+            let k = i + 1u64
+            while k < n && pp_is_ident_cont(raw[k]) {
+                k += 1u64
+            }
+            let ident = pp_slice_str(raw, i, k)?
+            // In `#if` / `#elif`, preserve the operand of `defined` unexpanded.
+            if in_if_expr && ident == "defined" {
+                out.push_str("defined")
+                let p = k
+                while p < n && pp_is_hspace(raw[p]) {
+                    out.push_byte(raw[p])
+                    p += 1u64
+                }
+                if p < n && raw[p] == '(' {
+                    out.push_byte('(')
+                    p += 1u64
+                    while p < n && pp_is_hspace(raw[p]) {
+                        out.push_byte(raw[p])
+                        p += 1u64
+                    }
+                    if p < n && pp_is_ident_start(raw[p]) {
+                        let q = p + 1u64
+                        while q < n && pp_is_ident_cont(raw[q]) { q += 1u64 }
+                        out.push_bytes(raw[p..q])
+                        p = q
+                    }
+                    while p < n && pp_is_hspace(raw[p]) {
+                        out.push_byte(raw[p])
+                        p += 1u64
+                    }
+                    if p < n && raw[p] == ')' {
+                        out.push_byte(')')
+                        p += 1u64
+                    }
+                } else if p < n && pp_is_ident_start(raw[p]) {
+                    let q = p + 1u64
+                    while q < n && pp_is_ident_cont(raw[q]) { q += 1u64 }
+                    out.push_bytes(raw[p..q])
+                    p = q
+                }
+                i = p
+                continue
+            }
+            if ident == "__LINE__" {
+                out.push_u64(state.cur_line)
+                i = k
+                continue
+            }
+            if ident == "__FILE__" {
+                out.push_str(pp_escape_string_literal(state.cur_file))
+                i = k
+                continue
+            }
+            if !pp_is_hidden(hidden, ident) {
+                if state.macros.get_cloned_str(ident) is .Some(mac) {
+                    match mac.params {
+                        .None => {
+                            let next_hidden: Vec<str> = Vec.with_capacity(hidden.len() + 1u64)
+                            for h in hidden { next_hidden.push(h.clone()) }
+                            next_hidden.push(ident.clone())
+                            let pasted = pp_substitute_body(
+                                mac.body, [], [], [], false, "", "",
+                            )?
+                            let res = pp_expand(state, pasted, next_hidden, depth + 1u64, in_if_expr)?
+                            out.push_str(res)
+                            i = k
+                            continue
+                        }
+                        .Some(params) => {
+                            let p = k
+                            while p < n && pp_is_hspace(raw[p]) {
+                                p += 1u64
+                            }
+                            if p < n && raw[p] == '(' {
+                                let (call_args, after) = pp_parse_call_args(raw, p, state.cur_file, state.cur_line)?
+                                let fixed = params.len()
+                                if mac.variadic {
+                                    if call_args.len() < fixed {
+                                        fail pp_err(state.cur_file, state.cur_line, "too few arguments to macro '$ident'")
+                                    }
+                                } else if fixed == 0u64 {
+                                    if call_args.len() > 1u64 || (call_args.len() == 1u64 && !call_args[0].is_empty()) {
+                                        fail pp_err(state.cur_file, state.cur_line, "too many arguments to macro '$ident'")
+                                    }
+                                } else if call_args.len() != fixed {
+                                    fail pp_err(state.cur_file, state.cur_line, "macro '$ident' expects $fixed argument(s), got ${call_args.len()}")
+                                }
+                                let raw_args: Vec<str> = Vec.with_capacity(fixed)
+                                let exp_args: Vec<str> = Vec.with_capacity(fixed)
+                                for ai in 0u64..fixed {
+                                    let ra = call_args[ai].clone()
+                                    let ea = pp_expand(state, ra, hidden, depth + 1u64, in_if_expr)?
+                                    raw_args.push(move ra)
+                                    exp_args.push(move ea)
+                                }
+                                let va_raw: str = ""
+                                let va_exp: str = ""
+                                if mac.variadic && call_args.len() > fixed {
+                                    let vb = std.bytes.Bytes.new()
+                                    for ai in fixed..call_args.len() {
+                                        if ai > fixed {
+                                            vb.push_str(", ")
+                                        }
+                                        vb.push_str(call_args[ai])
+                                    }
+                                    va_raw = pp_bytes_to_str(move vb)?
+                                    va_exp = pp_expand(state, va_raw, hidden, depth + 1u64, in_if_expr)?
+                                }
+                                let next_hidden: Vec<str> = Vec.with_capacity(hidden.len() + 1u64)
+                                for h in hidden { next_hidden.push(h.clone()) }
+                                next_hidden.push(ident.clone())
+                                let sub = pp_substitute_body(
+                                    mac.body, params, raw_args, exp_args,
+                                    mac.variadic, va_raw, va_exp,
+                                )?
+                                let res = pp_expand(state, sub, next_hidden, depth + 1u64, in_if_expr)?
+                                out.push_str(res)
+                                i = after
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            out.push_str(ident)
+            i = k
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    pp_bytes_to_str(move out)?
+}
+
+// ---------------------------------------------------------------------------
+// `#if` / `#elif` integer constant expression evaluator (wrapping 64-bit)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pp_add(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn pp_sub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn pp_mul(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn pp_neg(a: i64) -> i64 { -a }
+
+@overflow(wrap)
+priv fn pp_mul_add_u64(val: u64, radix: u64, digit: u64) -> u64 { val * radix + digit }
+
+priv fn pp_shl(a: i64, b: i64) -> i64 {
+    if b < 0i64 || b >= 64i64 {
+        return 0i64
+    }
+    (a.cast_unsigned() << b.cast_unsigned()).cast_signed()
+}
+
+priv fn pp_shr(a: i64, b: i64) -> i64 {
+    if b <= 0i64 {
+        return if b == 0i64 { a } else { 0i64 }
+    }
+    if b >= 64i64 {
+        return if a < 0i64 { -1i64 } else { 0i64 }
+    }
+    let sh = b.cast_unsigned()
+    let shifted = a.cast_unsigned() >> sh
+    if a < 0i64 {
+        (shifted | (std.u64.MAX << (64u64 - sh))).cast_signed()
+    } else {
+        shifted.cast_signed()
+    }
+}
+
+priv struct ExprCursor {
+    pos: u64
+    file: str
+    line: u64
+    eval: bool
+}
+
+priv fn expr_skip_ws(mut cur: ExprCursor, raw: [u8]) {
+    while cur.pos < raw.len() && pp_is_hspace(raw[cur.pos]) {
+        cur.pos += 1u64
+    }
+}
+
+priv fn expr_match2(mut cur: ExprCursor, raw: [u8], a: u8, b: u8) -> bool {
+    expr_skip_ws(mut cur, raw)
+    if cur.pos + 1u64 < raw.len() && raw[cur.pos] == a && raw[cur.pos + 1u64] == b {
+        cur.pos += 2u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expr_match1(mut cur: ExprCursor, raw: [u8], a: u8) -> bool {
+    expr_skip_ws(mut cur, raw)
+    if cur.pos < raw.len() && raw[cur.pos] == a {
+        cur.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expr_hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u64() + 10u64) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u64() + 10u64) }
+    else { .None }
+}
+
+priv fn expr_parse_int(mut cur: ExprCursor, raw: [u8]) -> i64 fails { ToolError } {
+    let n = raw.len()
+    let radix: u64 = 10u64
+    if cur.pos + 1u64 < n && raw[cur.pos] == '0' {
+        let nxt = raw[cur.pos + 1u64]
+        if nxt == 'x' || nxt == 'X' {
+            radix = 16u64
+            cur.pos += 2u64
+        } else if nxt == 'b' || nxt == 'B' {
+            radix = 2u64
+            cur.pos += 2u64
+        } else if nxt >= '0' && nxt <= '7' {
+            radix = 8u64
+            cur.pos += 1u64
+        }
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while cur.pos < n {
+        let c = raw[cur.pos]
+        if c == '\'' {
+            cur.pos += 1u64
+            continue
+        }
+        let .Some(d) = expr_hex_digit(c) else { break }
+        if d >= radix {
+            break
+        }
+        val = pp_mul_add_u64(val, radix, d)
+        digits += 1u64
+        cur.pos += 1u64
+    }
+    if digits == 0u64 {
+        fail pp_err(cur.file, cur.line, "invalid integer literal in #if expression")
+    }
+    while cur.pos < n {
+        let s = raw[cur.pos]
+        if s == 'u' || s == 'U' || s == 'l' || s == 'L' {
+            cur.pos += 1u64
+        } else {
+            break
+        }
+    }
+    val.cast_signed()
+}
+
+priv fn expr_parse_char(mut cur: ExprCursor, raw: [u8]) -> i64 fails { ToolError } {
+    let n = raw.len()
+    cur.pos += 1u64 // skip '\''
+    if cur.pos >= n {
+        fail pp_err(cur.file, cur.line, "unterminated character literal in #if")
+    }
+    let v: u64 = if raw[cur.pos] == '\\' {
+        cur.pos += 1u64
+        if cur.pos >= n {
+            fail pp_err(cur.file, cur.line, "unterminated escape in character literal")
+        }
+        let e = raw[cur.pos]
+        cur.pos += 1u64
+        match e {
+            'n' => 10u64
+            'r' => 13u64
+            't' => 9u64
+            '0' => 0u64
+            '\\' => 92u64
+            '\'' => 39u64
+            '"' => 34u64
+            'x' | 'X' => {
+                let acc: u64 = 0u64
+                while cur.pos < n {
+                    let .Some(d) = expr_hex_digit(raw[cur.pos]) else { break }
+                    acc = ((acc << 4) | d) & 0xFFFF_FFFFu64
+                    cur.pos += 1u64
+                }
+                acc
+            }
+            _ => e.to_u64()
+        }
+    } else {
+        let c = raw[cur.pos].to_u64()
+        cur.pos += 1u64
+        c
+    }
+    if cur.pos >= n || raw[cur.pos] != '\'' {
+        fail pp_err(cur.file, cur.line, "expected closing quote in character literal")
+    }
+    cur.pos += 1u64
+    v.cast_signed()
+}
+
+priv fn expr_primary(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    if depth > PP_MAX_EXPAND_DEPTH {
+        fail pp_err(cur.file, cur.line, "#if expression nesting depth exceeded")
+    }
+    expr_skip_ws(mut cur, raw)
+    if cur.pos >= raw.len() {
+        fail pp_err(cur.file, cur.line, "unexpected end of #if expression")
+    }
+    let c = raw[cur.pos]
+    if c == '(' {
+        cur.pos += 1u64
+        let v = expr_ternary(state, mut cur, raw, depth + 1u64)?
+        if !expr_match1(mut cur, raw, ')') {
+            fail pp_err(cur.file, cur.line, "missing ')' in #if expression")
+        }
+        return v
+    }
+    if c >= '0' && c <= '9' {
+        return expr_parse_int(mut cur, raw)?
+    }
+    if c == '\'' {
+        return expr_parse_char(mut cur, raw)?
+    }
+    if pp_is_ident_start(c) {
+        let start = cur.pos
+        cur.pos += 1u64
+        while cur.pos < raw.len() && pp_is_ident_cont(raw[cur.pos]) {
+            cur.pos += 1u64
+        }
+        let ident = pp_slice_str(raw, start, cur.pos)?
+        if ident == "defined" {
+            let has_paren = expr_match1(mut cur, raw, '(')
+            expr_skip_ws(mut cur, raw)
+            if cur.pos >= raw.len() || !pp_is_ident_start(raw[cur.pos]) {
+                fail pp_err(cur.file, cur.line, "expected identifier after 'defined'")
+            }
+            let ns = cur.pos
+            cur.pos += 1u64
+            while cur.pos < raw.len() && pp_is_ident_cont(raw[cur.pos]) {
+                cur.pos += 1u64
+            }
+            let mname = pp_slice_str(raw, ns, cur.pos)?
+            if has_paren && !expr_match1(mut cur, raw, ')') {
+                fail pp_err(cur.file, cur.line, "missing ')' after defined($mname)")
+            }
+            let is_def = mname == "__LINE__" || mname == "__FILE__" || state.macros.get_cloned_str(mname).is_some()
+            return if is_def { 1i64 } else { 0i64 }
+        }
+        if ident == "true" {
+            return 1i64
+        }
+        if ident == "false" {
+            return 0i64
+        }
+        return 0i64
+    }
+    fail pp_err(cur.file, cur.line, "unexpected token in #if expression")
+}
+
+priv fn expr_unary(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    expr_skip_ws(mut cur, raw)
+    if cur.pos >= raw.len() {
+        fail pp_err(cur.file, cur.line, "unexpected end of #if expression")
+    }
+    let c = raw[cur.pos]
+    if c == '+' {
+        cur.pos += 1u64
+        return expr_unary(state, mut cur, raw, depth + 1u64)?
+    }
+    if c == '-' {
+        cur.pos += 1u64
+        return pp_neg(expr_unary(state, mut cur, raw, depth + 1u64)?)
+    }
+    if c == '!' {
+        cur.pos += 1u64
+        let v = expr_unary(state, mut cur, raw, depth + 1u64)?
+        return if v == 0i64 { 1i64 } else { 0i64 }
+    }
+    if c == '~' {
+        cur.pos += 1u64
+        return (expr_unary(state, mut cur, raw, depth + 1u64)?.cast_unsigned() ^ std.u64.MAX).cast_signed()
+    }
+    expr_primary(state, mut cur, raw, depth + 1u64)?
+}
+
+priv fn expr_mul(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_unary(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match1(mut cur, raw, '*') {
+            let rhs = expr_unary(state, mut cur, raw, depth + 1u64)?
+            lhs = pp_mul(lhs, rhs)
+        } else if expr_match1(mut cur, raw, '/') {
+            let rhs = expr_unary(state, mut cur, raw, depth + 1u64)?
+            if cur.eval {
+                if rhs == 0i64 {
+                    fail pp_err(cur.file, cur.line, "division by zero in #if expression")
+                }
+                lhs = if lhs == std.i64.MIN && rhs == -1i64 { std.i64.MIN } else { lhs / rhs }
+            }
+        } else if expr_match1(mut cur, raw, '%') {
+            let rhs = expr_unary(state, mut cur, raw, depth + 1u64)?
+            if cur.eval {
+                if rhs == 0i64 {
+                    fail pp_err(cur.file, cur.line, "modulo by zero in #if expression")
+                }
+                lhs = if lhs == std.i64.MIN && rhs == -1i64 { 0i64 } else { lhs % rhs }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_add_op(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_mul(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match1(mut cur, raw, '+') {
+            lhs = pp_add(lhs, expr_mul(state, mut cur, raw, depth + 1u64)?)
+        } else if expr_match1(mut cur, raw, '-') {
+            lhs = pp_sub(lhs, expr_mul(state, mut cur, raw, depth + 1u64)?)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_shift(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_add_op(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match2(mut cur, raw, '<', '<') {
+            lhs = pp_shl(lhs, expr_add_op(state, mut cur, raw, depth + 1u64)?)
+        } else if expr_match2(mut cur, raw, '>', '>') {
+            lhs = pp_shr(lhs, expr_add_op(state, mut cur, raw, depth + 1u64)?)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_rel(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_shift(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match2(mut cur, raw, '<', '=') {
+            let rhs = expr_shift(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs <= rhs { 1i64 } else { 0i64 }
+        } else if expr_match2(mut cur, raw, '>', '=') {
+            let rhs = expr_shift(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs >= rhs { 1i64 } else { 0i64 }
+        } else if expr_match1(mut cur, raw, '<') {
+            let rhs = expr_shift(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs < rhs { 1i64 } else { 0i64 }
+        } else if expr_match1(mut cur, raw, '>') {
+            let rhs = expr_shift(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs > rhs { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_eq(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_rel(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match2(mut cur, raw, '=', '=') {
+            let rhs = expr_rel(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs == rhs { 1i64 } else { 0i64 }
+        } else if expr_match2(mut cur, raw, '!', '=') {
+            let rhs = expr_rel(state, mut cur, raw, depth + 1u64)?
+            lhs = if lhs != rhs { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_bitand(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_eq(state, mut cur, raw, depth + 1u64)?
+    loop {
+        expr_skip_ws(mut cur, raw)
+        if cur.pos < raw.len() && raw[cur.pos] == '&'
+            && !(cur.pos + 1u64 < raw.len() && raw[cur.pos + 1u64] == '&')
+        {
+            cur.pos += 1u64
+            let rhs = expr_eq(state, mut cur, raw, depth + 1u64)?
+            lhs = (lhs.cast_unsigned() & rhs.cast_unsigned()).cast_signed()
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_bitxor(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_bitand(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match1(mut cur, raw, '^') {
+            let rhs = expr_bitand(state, mut cur, raw, depth + 1u64)?
+            lhs = (lhs.cast_unsigned() ^ rhs.cast_unsigned()).cast_signed()
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_bitor(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_bitxor(state, mut cur, raw, depth + 1u64)?
+    loop {
+        expr_skip_ws(mut cur, raw)
+        if cur.pos < raw.len() && raw[cur.pos] == '|'
+            && !(cur.pos + 1u64 < raw.len() && raw[cur.pos + 1u64] == '|')
+        {
+            cur.pos += 1u64
+            let rhs = expr_bitxor(state, mut cur, raw, depth + 1u64)?
+            lhs = (lhs.cast_unsigned() | rhs.cast_unsigned()).cast_signed()
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_logand(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_bitor(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match2(mut cur, raw, '&', '&') {
+            let saved = cur.eval
+            cur.eval = saved && lhs != 0i64
+            let rhs = expr_bitor(state, mut cur, raw, depth + 1u64)?
+            cur.eval = saved
+            lhs = if lhs != 0i64 && rhs != 0i64 { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_logor(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let lhs = expr_logand(state, mut cur, raw, depth + 1u64)?
+    loop {
+        if expr_match2(mut cur, raw, '|', '|') {
+            let saved = cur.eval
+            cur.eval = saved && lhs == 0i64
+            let rhs = expr_logand(state, mut cur, raw, depth + 1u64)?
+            cur.eval = saved
+            lhs = if lhs != 0i64 || rhs != 0i64 { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn expr_ternary(state: PpState, mut cur: ExprCursor, raw: [u8], depth: u64) -> i64 fails { ToolError } {
+    let cond = expr_logor(state, mut cur, raw, depth + 1u64)?
+    if expr_match1(mut cur, raw, '?') {
+        let saved = cur.eval
+        cur.eval = saved && cond != 0i64
+        let t_val = expr_ternary(state, mut cur, raw, depth + 1u64)?
+        if !expr_match1(mut cur, raw, ':') {
+            fail pp_err(cur.file, cur.line, "missing ':' in ternary #if expression")
+        }
+        cur.eval = saved && cond == 0i64
+        let f_val = expr_ternary(state, mut cur, raw, depth + 1u64)?
+        cur.eval = saved
+        if cond != 0i64 { t_val } else { f_val }
+    } else {
+        cond
+    }
+}
+
+priv fn pp_eval_if(state: PpState, expr_src: str) -> bool fails { ToolError } {
+    let expanded = pp_expand(state, expr_src, [], 0u64, true)?
+    let raw: [u8] = expanded
+    let cur = ExprCursor { pos: 0u64, file: state.cur_file.clone(), line: state.cur_line, eval: true }
+    let val = expr_ternary(state, mut cur, raw, 0u64)?
+    expr_skip_ws(mut cur, raw)
+    if cur.pos < raw.len() {
+        fail pp_err(state.cur_file, state.cur_line, "unexpected trailing token in #if expression")
+    }
+    val != 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Directive parsing & recursive file driver
+// ---------------------------------------------------------------------------
+
+priv fn pp_parse_define(mut state: PpState, rest: str) fails { ToolError } {
+    let raw: [u8] = rest
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+    if i >= n || !pp_is_ident_start(raw[i]) {
+        fail pp_err(state.cur_file, state.cur_line, "expected macro identifier after #define")
+    }
+    let ns = i
+    i += 1u64
+    while i < n && pp_is_ident_cont(raw[i]) { i += 1u64 }
+    let name = pp_slice_str(raw, ns, i)?
+    let params: Option<Vec<str>> = .None
+    let variadic = false
+    // Function-like macro requires '(' immediately adjacent to name (no whitespace).
+    if i < n && raw[i] == '(' {
+        i += 1u64
+        let plist: Vec<str> = []
+        while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+        if i < n && raw[i] == ')' {
+            i += 1u64
+        } else {
+            loop {
+                while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+                if i + 2u64 < n && raw[i] == '.' && raw[i + 1u64] == '.' && raw[i + 2u64] == '.' {
+                    variadic = true
+                    i += 3u64
+                    while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+                    if i >= n || raw[i] != ')' {
+                        fail pp_err(state.cur_file, state.cur_line, "expected ')' after '...' in #define $name")
+                    }
+                    i += 1u64
+                    break
+                }
+                if i >= n || !pp_is_ident_start(raw[i]) {
+                    fail pp_err(state.cur_file, state.cur_line, "expected parameter name in #define $name")
+                }
+                let ps = i
+                i += 1u64
+                while i < n && pp_is_ident_cont(raw[i]) { i += 1u64 }
+                plist.push(pp_slice_str(raw, ps, i)?)
+                while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+                if i < n && raw[i] == ',' {
+                    i += 1u64
+                } else if i < n && raw[i] == ')' {
+                    i += 1u64
+                    break
+                } else {
+                    fail pp_err(state.cur_file, state.cur_line, "expected ',' or ')' in #define $name")
+                }
+            }
+        }
+        params = .Some(move plist)
+    }
+    let (lo, hi) = pp_trim_hspaces(raw, i, n)
+    let body = pp_slice_str(raw, lo, hi)?
+    state.macros.insert(move name, PpMacro { params: move params, variadic, body: move body })
+}
+
+priv fn pp_read_single_ident(rest: str, file: str, line: u64, directive: str) -> str fails { ToolError } {
+    let raw: [u8] = rest
+    let (lo, hi) = pp_trim_hspaces(raw, 0u64, raw.len())
+    if lo >= hi || !pp_is_ident_start(raw[lo]) {
+        fail pp_err(file, line, "expected identifier after #$directive")
+    }
+    let k = lo + 1u64
+    while k < hi && pp_is_ident_cont(raw[k]) { k += 1u64 }
+    pp_slice_str(raw, lo, k)?
+}
+
+priv fn pp_emit_line_marker(mut state: PpState, line_num: u64, file: str) fails { ToolError } {
+    let marker = "#line $line_num ${pp_escape_string_literal(file)}\n"
+    let raw: [u8] = marker
+    pp_push_checked(mut state.out, raw, state.cur_file, state.cur_line)?
+}
+
+priv fn pp_process_unit(
+    mut state: PpState,
+    source: str,
+    file_name: str,
+) needs { HlslIncludeResolver } fails { ToolError } {
+    let prev_file = state.cur_file.clone()
+    let prev_line = state.cur_line
+    state.cur_file = file_name.clone()
+    state.cur_line = 1u64
+
+    let spliced = pp_normalize_and_splice(source)
+    let stripped = pp_strip_comments(spliced.view_of(), state.cur_file)?
+    let lines = pp_split_lines(stripped.view_of())?
+    let conds: Vec<PpCond> = []
+
+    for line_idx in 0u64..lines.len() {
+        let ln = lines[line_idx].clone()
+        let raw: [u8] = ln
+        let n = raw.len()
+        let active = if conds.is_empty() { true } else { conds[conds.len() - 1u64].active }
+
+        let i: u64 = 0u64
+        while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+        if i < n && raw[i] == '#' {
+            i += 1u64
+            while i < n && pp_is_hspace(raw[i]) { i += 1u64 }
+            let ds = i
+            while i < n && pp_is_ident_cont(raw[i]) { i += 1u64 }
+            let dir = pp_slice_str(raw, ds, i)?
+            let rest = pp_slice_str(raw, i, n)?
+
+            if dir == "ifdef" || dir == "ifndef" {
+                if conds.len() >= PP_MAX_COND_DEPTH {
+                    fail pp_err(state.cur_file, state.cur_line, "conditional nesting depth exceeded")
+                }
+                let take = if active {
+                    let ident = pp_read_single_ident(rest, state.cur_file, state.cur_line, dir)?
+                    let is_def = ident == "__LINE__" || ident == "__FILE__" || state.macros.get_cloned_str(ident).is_some()
+                    if dir == "ifdef" { is_def } else { !is_def }
+                } else {
+                    false
+                }
+                conds.push(PpCond { parent_active: active, branch_taken: take, active: take, saw_else: false })
+            } else if dir == "if" {
+                if conds.len() >= PP_MAX_COND_DEPTH {
+                    fail pp_err(state.cur_file, state.cur_line, "conditional nesting depth exceeded")
+                }
+                let take = if active { pp_eval_if(state, rest)? } else { false }
+                conds.push(PpCond { parent_active: active, branch_taken: take, active: take, saw_else: false })
+            } else if dir == "elif" {
+                if conds.is_empty() {
+                    fail pp_err(state.cur_file, state.cur_line, "unexpected #elif without matching #if")
+                }
+                let top_idx = conds.len() - 1u64
+                let top = conds[top_idx]
+                if top.saw_else {
+                    fail pp_err(state.cur_file, state.cur_line, "#elif after #else")
+                }
+                let take = if top.parent_active && !top.branch_taken {
+                    pp_eval_if(state, rest)?
+                } else {
+                    false
+                }
+                conds[top_idx] = PpCond {
+                    parent_active: top.parent_active
+                    branch_taken: top.branch_taken || take
+                    active: take
+                    saw_else: false
+                }
+            } else if dir == "else" {
+                if conds.is_empty() {
+                    fail pp_err(state.cur_file, state.cur_line, "unexpected #else without matching #if")
+                }
+                let top_idx = conds.len() - 1u64
+                let top = conds[top_idx]
+                if top.saw_else {
+                    fail pp_err(state.cur_file, state.cur_line, "duplicate #else")
+                }
+                let take = top.parent_active && !top.branch_taken
+                conds[top_idx] = PpCond {
+                    parent_active: top.parent_active
+                    branch_taken: true
+                    active: take
+                    saw_else: true
+                }
+            } else if dir == "endif" {
+                if conds.is_empty() {
+                    fail pp_err(state.cur_file, state.cur_line, "unexpected #endif without matching #if")
+                }
+                let _ = conds.try_pop()
+            } else if !active {
+                // Ignore directives inside inactive conditional branches.
+            } else if dir.is_empty() {
+                // Null directive.
+            } else if dir == "define" {
+                pp_parse_define(mut state, rest)?
+            } else if dir == "undef" {
+                let ident = pp_read_single_ident(rest, state.cur_file, state.cur_line, "undef")?
+                let _ = state.macros.remove(ident)
+            } else if dir == "pragma" {
+                let expanded_pragma = pp_expand(state, rest, [], 0u64, false)?
+                let line_out = "#pragma$expanded_pragma\n"
+                let lb: [u8] = line_out
+                pp_push_checked(mut state.out, lb, state.cur_file, state.cur_line)?
+                state.cur_line += 1u64
+                continue
+            } else if dir == "line" {
+                let exp = pp_expand(state, rest, [], 0u64, false)?
+                let er: [u8] = exp
+                let (lo, hi) = pp_trim_hspaces(er, 0u64, er.len())
+                let p = lo
+                while p < hi && er[p] >= '0' && er[p] <= '9' { p += 1u64 }
+                if p == lo {
+                    fail pp_err(state.cur_file, state.cur_line, "expected line number after #line")
+                }
+                let num_str = pp_slice_str(er, lo, p)?
+                let new_line = try { std.num.parse_u64(num_str)? } catch {
+                    _ => fail pp_err(state.cur_file, state.cur_line, "invalid line number in #line")
+                }
+                while p < hi && pp_is_hspace(er[p]) { p += 1u64 }
+                if p < hi && er[p] == '"' {
+                    let end_q = pp_skip_string(er, p)
+                    if end_q < p + 2u64 || er[end_q - 1u64] != '"' {
+                        fail pp_err(state.cur_file, state.cur_line, "unterminated filename in #line")
+                    }
+                    state.cur_file = pp_slice_str(er, p + 1u64, end_q - 1u64)?
+                }
+                pp_emit_line_marker(mut state, new_line, state.cur_file.clone())?
+                state.cur_line = new_line
+                continue
+            } else if dir == "include" {
+                if state.include_depth >= PP_MAX_INCLUDE_DEPTH {
+                    fail pp_err(state.cur_file, state.cur_line, "include nesting depth exceeded $PP_MAX_INCLUDE_DEPTH")
+                }
+                let rr: [u8] = rest
+                let (rlo, rhi) = pp_trim_hspaces(rr, 0u64, rr.len())
+                let inc_text = if rlo < rhi && (rr[rlo] == '"' || rr[rlo] == '<') {
+                    pp_slice_str(rr, rlo, rhi)?
+                } else {
+                    pp_expand(state, rest, [], 0u64, false)?.trim()
+                }
+                let ir: [u8] = inc_text
+                if ir.len() < 2u64 {
+                    fail pp_err(state.cur_file, state.cur_line, "expected filename after #include")
+                }
+                let is_system = ir[0] == '<'
+                let close: u8 = if is_system { '>' } else if ir[0] == '"' { '"' } else {
+                    fail pp_err(state.cur_file, state.cur_line, "expected '\"' or '<' after #include")
+                }
+                let end_c = std.bytes.find_byte(ir, 1u64, ir.len(), close)
+                if end_c >= ir.len() {
+                    fail pp_err(state.cur_file, state.cur_line, "unterminated filename in #include")
+                }
+                let target = pp_slice_str(ir, 1u64, end_c)?
+                let parent = state.cur_file.clone()
+                let inc_src = HlslIncludeResolver.resolve(is_system, target, parent)?
+                let resume_line = state.cur_line + 1u64
+                pp_emit_line_marker(mut state, 1u64, target)?
+                state.include_depth += 1u64
+                let sub_res = try pp_process_unit(mut state, inc_src, target)
+                state.include_depth -= 1u64
+                let _ = sub_res?
+                pp_emit_line_marker(mut state, resume_line, parent)?
+                state.cur_line = resume_line
+                continue
+            } else if dir == "error" {
+                let (lo, hi) = pp_trim_hspaces(raw, i, n)
+                let msg = pp_slice_str(raw, lo, hi)?
+                fail pp_err(state.cur_file, state.cur_line, "#error $msg")
+            } else if dir == "warning" {
+                // Non-fatal warning directive ignored during preprocessing.
+            } else {
+                fail pp_err(state.cur_file, state.cur_line, "unknown preprocessor directive '#$dir'")
+            }
+            pp_push_checked(mut state.out, b"\n", state.cur_file, state.cur_line)?
+        } else if active {
+            let expanded = pp_expand(state, ln, [], 0u64, false)?
+            let eb: [u8] = expanded
+            pp_push_checked(mut state.out, eb, state.cur_file, state.cur_line)?
+            pp_push_checked(mut state.out, b"\n", state.cur_file, state.cur_line)?
+        } else {
+            pp_push_checked(mut state.out, b"\n", state.cur_file, state.cur_line)?
+        }
+        state.cur_line += 1u64
+    }
+
+    if !conds.is_empty() {
+        fail pp_err(state.cur_file, state.cur_line, "unterminated #if conditional directive")
+    }
+    state.cur_file = prev_file
+    state.cur_line = prev_line
+}
+
+/// Preprocess HLSL `source` using the active `HlslIncludeResolver` service.
+pub fn preprocess_hlsl_with_resolver(
+    source: str,
+    source_name: str,
+    defines: [MacroDefine],
+) -> str needs { HlslIncludeResolver } fails { ToolError } {
+    let macros: Map<str, PpMacro> = Map.new()
+    for d in defines {
+        if d.name.is_empty() {
+            fail .InvalidInput { message: "empty macro name in preprocessor defines" }
+        }
+        let body = match d.value {
+            .Some(v) => v.clone()
+            .None => "1"
+        }
+        macros.insert(d.name.clone(), PpMacro { params: .None, variadic: false, body })
+    }
+    let state = PpState {
+        macros
+        out: std.bytes.Bytes.with_capacity(source.len() + 64u64)
+        include_depth: 0u64
+        cur_file: source_name.clone()
+        cur_line: 1u64
+    }
+    pp_emit_line_marker(mut state, 1u64, source_name)?
+    pp_process_unit(mut state, source, source_name)?
+    try { std.bytes.Bytes.into_str(move state.out)? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "preprocessed output is not valid UTF-8" }
+    }
+}
+
+/// Preprocess HLSL `source` without an include handler (any active `#include`
+/// fails with `ToolError.Unsupported`).
+pub fn preprocess_hlsl(
+    source: str,
+    source_name: str,
+    defines: [MacroDefine],
+) -> str fails { ToolError } {
+    provide { HlslIncludeResolver.Unsupported } {
+        preprocess_hlsl_with_resolver(source, source_name, defines)?
+    }
+}

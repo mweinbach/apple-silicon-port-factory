@@ -12,8 +12,9 @@
 /// FourCC + little-endian base-64 shader index (digit 0 = `'!'`). DX9 SM 1-3
 /// token streams use FourCC `"0000"`. Retail DLLs write LZX and read NONE/MSZIP/LZX;
 /// this clean-room module writes MSZIP (`'C','K'` + raw DEFLATE with 32 KiB
-/// cross-block sliding window via `port_zlib`) and reads both NONE and MSZIP,
-/// returning `ToolError.Unsupported` honestly for LZX or Quantum folders.
+/// cross-block sliding window via `port_zlib`) and reads NONE, MSZIP, and LZX
+/// (window 15..=21 via `lzx.blood`), returning `ToolError.Unsupported` honestly
+/// for Quantum or unknown folders.
 namespace shader_tools
 
 // Additional DXBC FourCC tags not already exported by `dxbc_core`.
@@ -29,6 +30,11 @@ pub const FOURCC_SDTL: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SDTL" }
 pub const FOURCC_PERF: port_bytes.FourCc = port_bytes.FourCc { bytes: b"PERF" }
 pub const FOURCC_SMID: port_bytes.FourCc = port_bytes.FourCc { bytes: b"SMID" }
 pub const FOURCC_IFCE: port_bytes.FourCc = port_bytes.FourCc { bytes: b"IFCE" }
+pub const FOURCC_LIBF: port_bytes.FourCc = port_bytes.FourCc { bytes: b"LIBF" }
+pub const FOURCC_LIBH: port_bytes.FourCc = port_bytes.FourCc { bytes: b"LIBH" }
+pub const FOURCC_LFS0: port_bytes.FourCc = port_bytes.FourCc { bytes: b"LFS0" }
+pub const FOURCC_FDES: port_bytes.FourCc = port_bytes.FourCc { bytes: b"FDES" }
+pub const FOURCC_FX10: port_bytes.FourCc = port_bytes.FourCc { bytes: b"FX10" }
 
 /// `D3DCOMPILER_STRIP_REFLECTION_DATA` (`0x0000_0001`).
 pub const STRIP_REFLECTION_DATA: u32 = 1u32
@@ -65,6 +71,10 @@ priv const TCOMP_TYPE_QUANTUM: u16 = 0x0002u16
 priv const TCOMP_TYPE_LZX: u16 = 0x0003u16
 
 priv const RDEF_MAX_RECORDS: u64 = 4096
+priv const RDEF_MAX_TYPES: u64 = 4096
+priv const RDEF_MAX_TYPE_DEPTH: u64 = 64
+priv const RDEF_MAX_DEFAULT_BYTES: u64 = 16_777_216
+priv const D3D_INVALID_RES_SLOT: u32 = 0xFFFF_FFFFu32
 
 /// `D3D_BLOB_PART` enumeration from `<d3dcompiler.h>`.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -821,19 +831,22 @@ priv fn decode_bscd_cab_folder(
     mut budget: u64,
 ) -> (Vec<u8>, u64) needs { port_zlib.Zlib } fails { ToolError } {
     let kind = ctype & TCOMP_MASK_TYPE
-    if kind == TCOMP_TYPE_LZX {
-        fail .Unsupported {
-            message: "BSCD CAB uses LZX compression; only NONE and MSZIP are implemented clean-room"
-        }
-    }
     if kind == TCOMP_TYPE_QUANTUM {
         fail .Unsupported { message: "BSCD CAB uses unsupported Quantum compression" }
     }
-    if kind != TCOMP_TYPE_NONE && kind != TCOMP_TYPE_MSZIP {
+    if kind != TCOMP_TYPE_NONE && kind != TCOMP_TYPE_MSZIP && kind != TCOMP_TYPE_LZX {
         fail .Unsupported { message: "BSCD CAB uses unknown compression type $kind" }
     }
-    if ctype != kind {
+    let lzx_window_bits: u32 = 0u32
+    if kind == TCOMP_TYPE_LZX {
+        lzx_window_bits = lzx_window_bits_from_tcomp(ctype)?
+    } else if ctype != kind {
         fail .InvalidInput { message: "unexpected CAB compression option flags in typeCompress $ctype" }
+    }
+    let lzx_dec: Option<LzxDecoder> = if kind == TCOMP_TYPE_LZX && num_blocks > 0u64 {
+        .Some(LzxDecoder.new(lzx_window_bits)?)
+    } else {
+        .None
     }
     let raw = std.bytes.Bytes.new()
     let history: Vec<u8> = []
@@ -866,6 +879,15 @@ priv fn decode_bscd_cab_folder(
                 fail .InvalidInput { message: "CAB uncompressed block size mismatch" }
             }
             raw.push_bytes(packed)
+        } else if kind == TCOMP_TYPE_LZX {
+            let dec = match lzx_dec {
+                .Some(d) => move d
+                .None => LzxDecoder.new(lzx_window_bits)?
+            }
+            let block_res = try dec.decode_frame(packed, expanded)
+            lzx_dec = .Some(move dec)
+            let block = block_res?
+            raw.push_bytes(block)
         } else {
             let block = mszip_decompress_block(packed, expanded, history)?
             raw.push_bytes(block)
@@ -1328,6 +1350,122 @@ pub struct RdefResourceBinding {
     pub id: u32
 }
 
+/// One struct/class member inside an `RDEF` type descriptor.
+@derive(Eq, Hash, Show)
+pub struct ShaderTypeMember {
+    pub name: str
+    pub type_index: u32
+    pub offset: u32
+}
+
+/// Nested `RDEF`/`RD11` variable type descriptor (`D3D11_SHADER_TYPE_DESC`).
+@derive(Eq, Hash, Show, Default)
+pub struct ShaderTypeInfo {
+    pub var_class: u32 = 0u32
+    pub var_type: u32 = 0u32
+    pub rows: u32 = 0u32
+    pub columns: u32 = 0u32
+    pub elements: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub name: str = ""
+    pub members: Vec<ShaderTypeMember> = []
+    pub sub_type: Option<u32> = .None
+    pub base_class: Option<u32> = .None
+    pub interfaces: Vec<u32> = []
+}
+
+/// Find the member index matching `name` on `ty`, if any.
+pub fn ShaderTypeInfo.find_member(ty: ShaderTypeInfo, name: str) -> Option<u64> {
+    for i in 0u64..ty.members.len() {
+        if ty.members[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Structural equality of two parsed `ShaderTypeInfo` nodes in `types` (ignoring
+/// each outer node's `offset`, matching `ID3D11ShaderReflectionType::IsEqual`).
+pub fn shader_types_equal(types: [ShaderTypeInfo], a_idx: u32, b_idx: u32) -> bool {
+    shader_types_equal_depth(types, a_idx, b_idx, 0u64)
+}
+
+priv fn shader_types_equal_depth(types: [ShaderTypeInfo], a_idx: u32, b_idx: u32, depth: u64) -> bool {
+    if a_idx == b_idx && a_idx.to_u64() < types.len() {
+        return true
+    }
+    if depth > RDEF_MAX_TYPE_DEPTH
+        || a_idx.to_u64() >= types.len()
+        || b_idx.to_u64() >= types.len()
+    {
+        return false
+    }
+    let a = types[a_idx.to_u64()]
+    let b = types[b_idx.to_u64()]
+    if a.var_class != b.var_class
+        || a.var_type != b.var_type
+        || a.rows != b.rows
+        || a.columns != b.columns
+        || a.elements != b.elements
+        || a.name != b.name
+        || a.members.len() != b.members.len()
+    {
+        return false
+    }
+    for i in 0u64..a.members.len() {
+        let ma = a.members[i]
+        let mb = b.members[i]
+        if ma.name != mb.name || ma.offset != mb.offset {
+            return false
+        }
+        if !shader_types_equal_depth(types, ma.type_index, mb.type_index, depth + 1u64) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return `true` iff type `a_idx` equals or inherits from `target_idx`.
+pub fn shader_type_is_of_type(types: [ShaderTypeInfo], a_idx: u32, target_idx: u32) -> bool {
+    let cur: Option<u32> = .Some(a_idx)
+    let steps: u64 = 0u64
+    while steps <= RDEF_MAX_TYPE_DEPTH {
+        let .Some(idx) = cur else { break }
+        if idx.to_u64() >= types.len() { break }
+        if shader_types_equal(types, idx, target_idx) {
+            return true
+        }
+        let ty = types[idx.to_u64()]
+        if ty.sub_type is .Some(st) {
+            if shader_types_equal(types, st, target_idx) {
+                return true
+            }
+        }
+        cur = ty.base_class
+        steps += 1u64
+    }
+    false
+}
+
+/// Return `true` iff type `a_idx` (or an ancestor base class) implements `iface_idx`.
+pub fn shader_type_implements_interface(types: [ShaderTypeInfo], a_idx: u32, iface_idx: u32) -> bool {
+    let cur: Option<u32> = .Some(a_idx)
+    let steps: u64 = 0u64
+    while steps <= RDEF_MAX_TYPE_DEPTH {
+        let .Some(idx) = cur else { break }
+        if idx.to_u64() >= types.len() { break }
+        let ty = types[idx.to_u64()]
+        for ii in ty.interfaces {
+            if shader_types_equal(types, ii, iface_idx) {
+                return true
+            }
+        }
+        cur = ty.base_class
+        steps += 1u64
+    }
+    false
+}
+
 /// One variable inside an `RDEF` constant buffer (`D3D12_SHADER_VARIABLE_DESC`).
 @derive(Eq, Hash, Show)
 pub struct ConstantBufferVariable {
@@ -1336,6 +1474,12 @@ pub struct ConstantBufferVariable {
     pub size: u32
     pub flags: u32
     pub type_name: str
+    pub type_index: Option<u32> = .None
+    pub default_value: Vec<u8> = []
+    pub start_texture: u32 = D3D_INVALID_RES_SLOT
+    pub texture_size: u32 = 0u32
+    pub start_sampler: u32 = D3D_INVALID_RES_SLOT
+    pub sampler_size: u32 = 0u32
 }
 
 /// One constant buffer descriptor parsed from an `RDEF` chunk (`D3D12_SHADER_BUFFER_DESC`).
@@ -1348,7 +1492,8 @@ pub struct ConstantBufferInfo {
     pub variables: Vec<ConstantBufferVariable>
 }
 
-/// Instruction and register counters decoded from an FXC SM 4/5 `STAT` chunk.
+/// Instruction and register counters decoded from an FXC SM 4/5 `STAT` chunk
+/// (supplemented from `SHDR`/`SHEX` bytecode when fields are absent).
 @derive(Eq, Hash, Show, Default)
 pub struct ShaderStats {
     pub instruction_count: u32 = 0u32
@@ -1360,16 +1505,33 @@ pub struct ShaderStats {
     pub uint_instruction_count: u32 = 0u32
     pub static_flow_control_count: u32 = 0u32
     pub dynamic_flow_control_count: u32 = 0u32
+    pub macro_instruction_count: u32 = 0u32
     pub temp_array_count: u32 = 0u32
     pub array_instruction_count: u32 = 0u32
+    pub cut_instruction_count: u32 = 0u32
+    pub emit_instruction_count: u32 = 0u32
     pub texture_normal_instructions: u32 = 0u32
     pub texture_load_instructions: u32 = 0u32
     pub texture_comp_instructions: u32 = 0u32
     pub texture_bias_instructions: u32 = 0u32
     pub texture_gradient_instructions: u32 = 0u32
+    pub mov_instruction_count: u32 = 0u32
+    pub movc_instruction_count: u32 = 0u32
+    pub conversion_instruction_count: u32 = 0u32
+    pub bitwise_instruction_count: u32 = 0u32
+    pub input_primitive: u32 = 0u32
+    pub gs_output_topology: u32 = 0u32
+    pub gs_max_output_vertex_count: u32 = 0u32
+    pub gs_instance_count: u32 = 0u32
+    pub control_points: u32 = 0u32
+    pub hs_output_primitive: u32 = 0u32
+    pub hs_partitioning: u32 = 0u32
+    pub tessellator_domain: u32 = 0u32
     pub barrier_instructions: u32 = 0u32
     pub interlocked_instructions: u32 = 0u32
     pub texture_store_instructions: u32 = 0u32
+    pub is_sample_frequency: bool = false
+    pub num_interface_slots: u32 = 0u32
 }
 
 /// Structured reflection view over a DXBC or DXIL shader container.
@@ -1397,6 +1559,9 @@ pub struct ShaderReflection {
     pub has_pdb: bool
     pub has_private_data: bool
     pub has_dxil_stat: bool
+    pub types: Vec<ShaderTypeInfo> = []
+    pub num_interface_slots: u32 = 0u32
+    pub min_feature_level: u32 = 0u32
 }
 
 /// Format the reflected shader profile (for example `"vs_6_0"` or `"ps_5_0"`).
@@ -1445,36 +1610,173 @@ priv fn hlsl_scalar_name(var_type: u16) -> str {
     }
 }
 
-priv fn read_rdef_type_name(rdef: [u8], offset: u64, type_stride: u64) -> str fails { ToolError } {
-    if offset == 0u64 {
-        return ""
-    }
-    let _ = checked_span(offset, 16u64, rdef.len(), "RDEF type")?
-    let class = std.bytes.load_u16_le(rdef, offset)
-    let var_type = std.bytes.load_u16_le(rdef, offset + 2)
-    let rows = std.bytes.load_u16_le(rdef, offset + 4)
-    let cols = std.bytes.load_u16_le(rdef, offset + 6)
-    if type_stride >= 36u64 && offset + 36u64 <= rdef.len() {
-        let name_off = std.bytes.load_u32_le(rdef, offset + 32).to_u64()
-        if name_off != 0u64 {
-            let named = read_rdef_cstr(rdef, name_off, "RDEF type name")?
-            if !named.is_empty() {
-                return named
-            }
-        }
-    }
+priv struct RdefParsed {
+    creator: str
+    compile_flags: u32
+    bindings: Vec<RdefResourceBinding>
+    constant_buffers: Vec<ConstantBufferInfo>
+    types: Vec<ShaderTypeInfo>
+}
+
+priv struct RdefTypePool {
+    types: Vec<ShaderTypeInfo>
+    by_offset: Map<u64, u32>
+    visiting: Set<u64>
+}
+
+priv fn format_rdef_type_name(var_class: u16, var_type: u16, rows: u16, cols: u16) -> str {
     let base = hlsl_scalar_name(var_type)
-    match class {
+    match var_class {
         0u16 => base
         1u16 => if cols > 1u16 { "$base$cols" } else { base }
         2u16 | 3u16 => "$base${rows}x$cols"
+        5u16 => "struct"
+        6u16 => "class"
+        7u16 => "interface"
         _ => base
     }
 }
 
-priv fn parse_rdef_chunk(
+priv fn parse_rdef_type_node(
     rdef: [u8],
-) -> (str, u32, Vec<RdefResourceBinding>, Vec<ConstantBufferInfo>) fails { ToolError } {
+    offset: u64,
+    member_offset: u32,
+    type_stride: u64,
+    member_stride: u64,
+    is_rd11: bool,
+    mut pool: RdefTypePool,
+    depth: u64,
+) -> Option<u32> fails { ToolError } {
+    if offset == 0u64 {
+        return .None
+    }
+    if depth > RDEF_MAX_TYPE_DEPTH {
+        fail .InvalidInput { message: "RDEF type nesting exceeds depth $RDEF_MAX_TYPE_DEPTH" }
+    }
+    if member_offset == 0u32 {
+        if pool.by_offset.lookup(offset) is .Some(cached) {
+            return .Some(cached)
+        }
+    }
+    if pool.visiting.contains(offset) {
+        fail .InvalidInput { message: "RDEF cyclic type reference at offset $offset" }
+    }
+    if pool.types.len() >= RDEF_MAX_TYPES {
+        fail .InvalidInput { message: "RDEF type count exceeds limit $RDEF_MAX_TYPES" }
+    }
+    let _ = checked_span(offset, 16u64, rdef.len(), "RDEF type")?
+    let var_class = std.bytes.load_u16_le(rdef, offset)
+    let var_type = std.bytes.load_u16_le(rdef, offset + 2u64)
+    let rows = std.bytes.load_u16_le(rdef, offset + 4u64)
+    let cols = std.bytes.load_u16_le(rdef, offset + 6u64)
+    let elements = std.bytes.load_u16_le(rdef, offset + 8u64)
+    let member_count = std.bytes.load_u16_le(rdef, offset + 10u64).to_u64()
+    let members_off = std.bytes.load_u32_le(rdef, offset + 12u64).to_u64()
+
+    let name: str = ""
+    let parent_type_off: u64 = 0u64
+    let sub_type_off: u64 = 0u64
+    if is_rd11 && type_stride >= 36u64 && offset + 36u64 <= rdef.len() {
+        parent_type_off = std.bytes.load_u32_le(rdef, offset + 16u64).to_u64()
+        sub_type_off = std.bytes.load_u32_le(rdef, offset + 20u64).to_u64()
+        let name_off = std.bytes.load_u32_le(rdef, offset + 32u64).to_u64()
+        if name_off != 0u64 {
+            name = read_rdef_cstr(rdef, name_off, "RDEF type name")?
+        }
+    }
+    if name.is_empty() {
+        name = format_rdef_type_name(var_class, var_type, rows, cols)
+    }
+
+    let slot = pool.types.len().to_u32()
+    pool.types.push(ShaderTypeInfo {})
+    let _ = pool.visiting.insert(offset)
+    if member_offset == 0u32 {
+        pool.by_offset.insert(offset, slot)
+    }
+
+    let members: Vec<ShaderTypeMember> = []
+    if member_count > 0u64 {
+        if member_count > RDEF_MAX_RECORDS {
+            let _ = pool.visiting.remove(offset)
+            fail .InvalidInput { message: "RDEF struct member count exceeds limit $RDEF_MAX_RECORDS" }
+        }
+        let mbytes = checked_mul(member_count, member_stride, "RDEF type members")?
+        let _ = checked_span(members_off, mbytes, rdef.len(), "RDEF type members")?
+        for i in 0u64..member_count {
+            let mo = members_off + i * member_stride
+            let mname = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, mo).to_u64(), "RDEF member name")?
+            let mtype_off = std.bytes.load_u32_le(rdef, mo + 4u64).to_u64()
+            let mbyte_off = std.bytes.load_u32_le(rdef, mo + 8u64)
+            let mtype_idx = match parse_rdef_type_node(
+                rdef, mtype_off, mbyte_off, type_stride, member_stride, is_rd11, mut pool, depth + 1u64,
+            )? {
+                .Some(idx) => idx
+                .None => {
+                    if pool.types.len() >= RDEF_MAX_TYPES {
+                        let _ = pool.visiting.remove(offset)
+                        fail .InvalidInput { message: "RDEF type count exceeds limit $RDEF_MAX_TYPES" }
+                    }
+                    let fallback = pool.types.len().to_u32()
+                    pool.types.push(ShaderTypeInfo { offset: mbyte_off, name: "void" })
+                    fallback
+                }
+            }
+            members.push(ShaderTypeMember { name: mname, type_index: mtype_idx, offset: mbyte_off })
+        }
+    }
+
+    let allow_parent = var_class == 5u16 || var_class == 6u16 || var_class == 7u16
+    let allow_sub = var_class == 4u16 || var_class == 6u16 || var_class == 7u16
+    let base_class: Option<u32> = if allow_parent
+        && parent_type_off >= 60u64
+        && (parent_type_off & 3u64) == 0u64
+        && parent_type_off + 16u64 <= rdef.len()
+        && !pool.visiting.contains(parent_type_off)
+    {
+        match (try parse_rdef_type_node(
+            rdef, parent_type_off, 0u32, type_stride, member_stride, is_rd11, mut pool, depth + 1u64,
+        )) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let sub_type: Option<u32> = if allow_sub
+        && sub_type_off >= 60u64
+        && (sub_type_off & 3u64) == 0u64
+        && sub_type_off + 16u64 <= rdef.len()
+        && !pool.visiting.contains(sub_type_off)
+    {
+        match (try parse_rdef_type_node(
+            rdef, sub_type_off, 0u32, type_stride, member_stride, is_rd11, mut pool, depth + 1u64,
+        )) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let _ = pool.visiting.remove(offset)
+
+    pool.types[slot.to_u64()] = ShaderTypeInfo {
+        var_class: var_class.to_u32()
+        var_type: var_type.to_u32()
+        rows: rows.to_u32()
+        columns: cols.to_u32()
+        elements: elements.to_u32()
+        offset: member_offset
+        name
+        members
+        sub_type
+        base_class
+        interfaces: []
+    }
+    .Some(slot)
+}
+
+priv fn parse_rdef_chunk_full(rdef: [u8]) -> RdefParsed fails { ToolError } {
     if rdef.len() < 28 {
         fail .InvalidInput { message: "RDEF chunk truncated (${rdef.len()} bytes, need 28)" }
     }
@@ -1493,11 +1795,13 @@ priv fn parse_rdef_chunk(
     let rb_stride: u64 = 32u64
     let var_stride: u64 = 24u64
     let type_stride: u64 = 16u64
+    let member_stride: u64 = 12u64
     if is_rd11 {
         cb_stride = std.num.max(24u64, std.bytes.load_u32_le(rdef, 36).to_u64())
         rb_stride = std.num.max(32u64, std.bytes.load_u32_le(rdef, 40).to_u64())
         var_stride = std.num.max(24u64, std.bytes.load_u32_le(rdef, 44).to_u64())
         type_stride = std.num.max(16u64, std.bytes.load_u32_le(rdef, 48).to_u64())
+        member_stride = std.num.max(12u64, std.bytes.load_u32_le(rdef, 52).to_u64())
     }
 
     if rb_count > RDEF_MAX_RECORDS || cb_count > RDEF_MAX_RECORDS {
@@ -1529,8 +1833,10 @@ priv fn parse_rdef_chunk(
         }
     }
 
+    let pool = RdefTypePool { types: [], by_offset: Map.new(), visiting: Set.new() }
     let cbuffers: Vec<ConstantBufferInfo> = []
     let total_vars: u64 = 0u64
+    let default_budget = RDEF_MAX_DEFAULT_BYTES
     if cb_count > 0 {
         let cb_bytes = checked_mul(cb_count, cb_stride, "RDEF constant buffers")?
         let _ = checked_span(cb_offset, cb_bytes, rdef.len(), "RDEF constant buffers")?
@@ -1550,14 +1856,43 @@ priv fn parse_rdef_chunk(
                 for j in 0u64..var_count {
                     let vo = var_off + j * var_stride
                     let vname = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, vo).to_u64(), "RDEF var name")?
+                    let vsize = std.bytes.load_u32_le(rdef, vo + 8)
                     let type_off = std.bytes.load_u32_le(rdef, vo + 16).to_u64()
-                    let type_name = read_rdef_type_name(rdef, type_off, type_stride)?
+                    let def_off = std.bytes.load_u32_le(rdef, vo + 20).to_u64()
+                    let type_index = parse_rdef_type_node(
+                        rdef, type_off, 0u32, type_stride, member_stride, is_rd11, mut pool, 0u64,
+                    )?
+                    let type_name: str = match type_index {
+                        .Some(ti) => pool.types[ti.to_u64()].name.clone()
+                        .None => ""
+                    }
+                    let default_value: Vec<u8> = if def_off != 0u64 && vsize > 0u32 {
+                        let dlen = vsize.to_u64()
+                        if dlen > default_budget {
+                            fail .InvalidInput { message: "RDEF default values exceed 16 MiB limit" }
+                        }
+                        let dslice = checked_slice(rdef, def_off, dlen, "RDEF default value")?
+                        default_budget -= dlen
+                        slice_to_vec(dslice)
+                    } else {
+                        []
+                    }
+                    let start_texture = if var_stride >= 40u64 { std.bytes.load_u32_le(rdef, vo + 24) } else { D3D_INVALID_RES_SLOT }
+                    let texture_size = if var_stride >= 40u64 { std.bytes.load_u32_le(rdef, vo + 28) } else { 0u32 }
+                    let start_sampler = if var_stride >= 40u64 { std.bytes.load_u32_le(rdef, vo + 32) } else { D3D_INVALID_RES_SLOT }
+                    let sampler_size = if var_stride >= 40u64 { std.bytes.load_u32_le(rdef, vo + 36) } else { 0u32 }
                     vars.push(ConstantBufferVariable {
                         name: vname
                         start_offset: std.bytes.load_u32_le(rdef, vo + 4)
-                        size: std.bytes.load_u32_le(rdef, vo + 8)
+                        size: vsize
                         flags: std.bytes.load_u32_le(rdef, vo + 12)
                         type_name
+                        type_index
+                        default_value
+                        start_texture
+                        texture_size
+                        start_sampler
+                        sampler_size
                     })
                 }
             }
@@ -1571,7 +1906,20 @@ priv fn parse_rdef_chunk(
         }
     }
 
-    (creator, compile_flags, bindings, cbuffers)
+    RdefParsed {
+        creator
+        compile_flags
+        bindings
+        constant_buffers: cbuffers
+        types: pool.types
+    }
+}
+
+priv fn parse_rdef_chunk(
+    rdef: [u8],
+) -> (str, u32, Vec<RdefResourceBinding>, Vec<ConstantBufferInfo>) fails { ToolError } {
+    let parsed = parse_rdef_chunk_full(rdef)?
+    (parsed.creator, parsed.compile_flags, parsed.bindings, parsed.constant_buffers)
 }
 
 priv fn parse_fxc_stat_chunk(stat: [u8]) -> (Option<ShaderStats>, bool) {
@@ -1582,6 +1930,8 @@ priv fn parse_fxc_stat_chunk(stat: [u8]) -> (Option<ShaderStats>, bool) {
     if stat.len() < 112 || stat.len() > 256 {
         return (.None, false)
     }
+    let has_sm41 = stat.len() >= 116
+    let has_sm5 = stat.len() >= 148
     let s = ShaderStats {
         instruction_count: std.bytes.load_u32_le(stat, 0)
         temp_register_count: std.bytes.load_u32_le(stat, 4)
@@ -1592,18 +1942,95 @@ priv fn parse_fxc_stat_chunk(stat: [u8]) -> (Option<ShaderStats>, bool) {
         uint_instruction_count: std.bytes.load_u32_le(stat, 24)
         static_flow_control_count: std.bytes.load_u32_le(stat, 28)
         dynamic_flow_control_count: std.bytes.load_u32_le(stat, 32)
+        macro_instruction_count: std.bytes.load_u32_le(stat, 36)
         temp_array_count: std.bytes.load_u32_le(stat, 40)
         array_instruction_count: std.bytes.load_u32_le(stat, 44)
+        cut_instruction_count: std.bytes.load_u32_le(stat, 48)
+        emit_instruction_count: std.bytes.load_u32_le(stat, 52)
         texture_normal_instructions: std.bytes.load_u32_le(stat, 56)
         texture_load_instructions: std.bytes.load_u32_le(stat, 60)
         texture_comp_instructions: std.bytes.load_u32_le(stat, 64)
         texture_bias_instructions: std.bytes.load_u32_le(stat, 68)
         texture_gradient_instructions: std.bytes.load_u32_le(stat, 72)
-        barrier_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 136) } else { 0u32 }
-        interlocked_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 140) } else { 0u32 }
-        texture_store_instructions: if stat.len() >= 148 { std.bytes.load_u32_le(stat, 144) } else { 0u32 }
+        mov_instruction_count: std.bytes.load_u32_le(stat, 76)
+        movc_instruction_count: std.bytes.load_u32_le(stat, 80)
+        conversion_instruction_count: std.bytes.load_u32_le(stat, 84)
+        bitwise_instruction_count: std.bytes.load_u32_le(stat, 88)
+        input_primitive: std.bytes.load_u32_le(stat, 92)
+        gs_output_topology: std.bytes.load_u32_le(stat, 96)
+        gs_max_output_vertex_count: std.bytes.load_u32_le(stat, 100)
+        is_sample_frequency: has_sm41 && std.bytes.load_u32_le(stat, 112) != 0u32
+        gs_instance_count: if has_sm5 { std.bytes.load_u32_le(stat, 116) } else { 0u32 }
+        control_points: if has_sm5 { std.bytes.load_u32_le(stat, 120) } else { 0u32 }
+        hs_output_primitive: if has_sm5 { std.bytes.load_u32_le(stat, 124) } else { 0u32 }
+        hs_partitioning: if has_sm5 { std.bytes.load_u32_le(stat, 128) } else { 0u32 }
+        tessellator_domain: if has_sm5 { std.bytes.load_u32_le(stat, 132) } else { 0u32 }
+        barrier_instructions: if has_sm5 { std.bytes.load_u32_le(stat, 136) } else { 0u32 }
+        interlocked_instructions: if has_sm5 { std.bytes.load_u32_le(stat, 140) } else { 0u32 }
+        texture_store_instructions: if has_sm5 { std.bytes.load_u32_le(stat, 144) } else { 0u32 }
     }
     (.Some(s), false)
+}
+
+priv fn merge_stat_u32(primary: u32, fallback: u32) -> u32 {
+    if primary != 0u32 { primary } else { fallback }
+}
+
+priv fn merge_shader_stats(primary: ShaderStats, scanned: ShaderStats) -> ShaderStats {
+    ShaderStats {
+        instruction_count: merge_stat_u32(primary.instruction_count, scanned.instruction_count)
+        temp_register_count: merge_stat_u32(primary.temp_register_count, scanned.temp_register_count)
+        def_count: merge_stat_u32(primary.def_count, scanned.def_count)
+        dcl_count: merge_stat_u32(primary.dcl_count, scanned.dcl_count)
+        float_instruction_count: merge_stat_u32(primary.float_instruction_count, scanned.float_instruction_count)
+        int_instruction_count: merge_stat_u32(primary.int_instruction_count, scanned.int_instruction_count)
+        uint_instruction_count: merge_stat_u32(primary.uint_instruction_count, scanned.uint_instruction_count)
+        static_flow_control_count: merge_stat_u32(primary.static_flow_control_count, scanned.static_flow_control_count)
+        dynamic_flow_control_count: merge_stat_u32(primary.dynamic_flow_control_count, scanned.dynamic_flow_control_count)
+        macro_instruction_count: merge_stat_u32(primary.macro_instruction_count, scanned.macro_instruction_count)
+        temp_array_count: merge_stat_u32(primary.temp_array_count, scanned.temp_array_count)
+        array_instruction_count: merge_stat_u32(primary.array_instruction_count, scanned.array_instruction_count)
+        cut_instruction_count: merge_stat_u32(primary.cut_instruction_count, scanned.cut_instruction_count)
+        emit_instruction_count: merge_stat_u32(primary.emit_instruction_count, scanned.emit_instruction_count)
+        texture_normal_instructions: merge_stat_u32(primary.texture_normal_instructions, scanned.texture_normal_instructions)
+        texture_load_instructions: merge_stat_u32(primary.texture_load_instructions, scanned.texture_load_instructions)
+        texture_comp_instructions: merge_stat_u32(primary.texture_comp_instructions, scanned.texture_comp_instructions)
+        texture_bias_instructions: merge_stat_u32(primary.texture_bias_instructions, scanned.texture_bias_instructions)
+        texture_gradient_instructions: merge_stat_u32(primary.texture_gradient_instructions, scanned.texture_gradient_instructions)
+        mov_instruction_count: merge_stat_u32(primary.mov_instruction_count, scanned.mov_instruction_count)
+        movc_instruction_count: merge_stat_u32(primary.movc_instruction_count, scanned.movc_instruction_count)
+        conversion_instruction_count: merge_stat_u32(primary.conversion_instruction_count, scanned.conversion_instruction_count)
+        bitwise_instruction_count: merge_stat_u32(primary.bitwise_instruction_count, scanned.bitwise_instruction_count)
+        input_primitive: merge_stat_u32(primary.input_primitive, scanned.input_primitive)
+        gs_output_topology: merge_stat_u32(primary.gs_output_topology, scanned.gs_output_topology)
+        gs_max_output_vertex_count: merge_stat_u32(primary.gs_max_output_vertex_count, scanned.gs_max_output_vertex_count)
+        gs_instance_count: merge_stat_u32(primary.gs_instance_count, scanned.gs_instance_count)
+        control_points: merge_stat_u32(primary.control_points, scanned.control_points)
+        hs_output_primitive: merge_stat_u32(primary.hs_output_primitive, scanned.hs_output_primitive)
+        hs_partitioning: merge_stat_u32(primary.hs_partitioning, scanned.hs_partitioning)
+        tessellator_domain: merge_stat_u32(primary.tessellator_domain, scanned.tessellator_domain)
+        barrier_instructions: merge_stat_u32(primary.barrier_instructions, scanned.barrier_instructions)
+        interlocked_instructions: merge_stat_u32(primary.interlocked_instructions, scanned.interlocked_instructions)
+        texture_store_instructions: merge_stat_u32(primary.texture_store_instructions, scanned.texture_store_instructions)
+        is_sample_frequency: primary.is_sample_frequency || scanned.is_sample_frequency
+        num_interface_slots: merge_stat_u32(primary.num_interface_slots, scanned.num_interface_slots)
+    }
+}
+
+priv fn compute_min_feature_level(major: u8, minor: u8, feature_flags: u64) -> u32 {
+    if major >= 6u8 {
+        0xC000u32
+    } else if major == 5u8 {
+        if (feature_flags & 0x7Cu64) != 0u64 { 0xB100u32 } else { 0xB000u32 }
+    } else if major == 4u8 {
+        if minor >= 1u8 { 0xA100u32 } else { 0xA000u32 }
+    } else if major == 3u8 {
+        0x9300u32
+    } else if major == 2u8 {
+        0x9200u32
+    } else {
+        0x9100u32
+    }
 }
 
 /// Reflect a DXBC (SM 4/5) or DXIL (SM 6+) container into structured metadata
@@ -1633,12 +2060,14 @@ pub fn reflect_shader(dxbc: [u8]) -> ShaderReflection fails { ToolError } {
     let compile_flags: u32 = 0u32
     let rdef_bindings: Vec<RdefResourceBinding> = []
     let constant_buffers: Vec<ConstantBufferInfo> = []
+    let types: Vec<ShaderTypeInfo> = []
     if c.part(dxbc_core.FOURCC_RDEF) is .Some(rdef) {
-        let (cr, cf, rb, cb) = parse_rdef_chunk(rdef)?
-        creator = cr
-        compile_flags = cf
-        rdef_bindings = rb
-        constant_buffers = cb
+        let parsed = parse_rdef_chunk_full(rdef)?
+        creator = parsed.creator
+        compile_flags = parsed.compile_flags
+        rdef_bindings = parsed.bindings
+        constant_buffers = parsed.constant_buffers
+        types = parsed.types
     }
 
     let stats: Option<ShaderStats> = .None
@@ -1658,6 +2087,54 @@ pub fn reflect_shader(dxbc: [u8]) -> ShaderReflection fails { ToolError } {
         .None
     }
 
+    let scanned_opt: Option<(ShaderStats, Option<[u32; 3]>)> = if c.shex() is .Some(b) {
+        scan_shex_stats(b)
+    } else if c.shdr() is .Some(b) {
+        scan_shex_stats(b)
+    } else {
+        .None
+    }
+    match scanned_opt {
+        .Some(pair) => {
+            if threadgroup_size.is_none() {
+                threadgroup_size = pair.1
+            }
+            stats = match stats {
+                .Some(primary) => .Some(merge_shader_stats(primary, pair.0))
+                .None => .Some(pair.0)
+            }
+        }
+        .None => {}
+    }
+
+    let has_sample_sv = for p in input_parameters {
+        if p.system_value_type == 10u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    let ifce_slots: u32 = if c.part(FOURCC_IFCE) is .Some(ifce) && ifce.len() >= 12u64 {
+        std.bytes.load_u32_le(ifce, 8u64)
+    } else {
+        0u32
+    }
+    if stats is .Some(cur_st) {
+        if has_sample_sv {
+            cur_st.is_sample_frequency = true
+        }
+        if ifce_slots != 0u32 && cur_st.num_interface_slots == 0u32 {
+            cur_st.num_interface_slots = ifce_slots
+        }
+        stats = .Some(cur_st)
+    }
+    let num_interface_slots = match stats {
+        .Some(st) => merge_stat_u32(st.num_interface_slots, ifce_slots)
+        .None => ifce_slots
+    }
+    let feature_flags = c.feature_flags()
+    let min_feature_level = compute_min_feature_level(shader_model_major, shader_model_minor, feature_flags)
+
     ShaderReflection {
         program_kind
         shader_model_major
@@ -1666,7 +2143,7 @@ pub fn reflect_shader(dxbc: [u8]) -> ShaderReflection fails { ToolError } {
         entry_point: c.psv_entry_point()
         creator
         compile_flags
-        feature_flags: c.feature_flags()
+        feature_flags
         threadgroup_size
         stats
         chunks
@@ -1681,11 +2158,271 @@ pub fn reflect_shader(dxbc: [u8]) -> ShaderReflection fails { ToolError } {
         has_pdb: c.part(FOURCC_SPDB).is_some()
         has_private_data: c.part(FOURCC_PRIV).is_some()
         has_dxil_stat
+        types
+        num_interface_slots
+        min_feature_level
     }
 }
 
 // ---------------------------------------------------------------------------
-// Honest unsupported entry points (runtime HLSL compilation & disassembly)
+// Shader library reflection (`D3DReflectLibrary`: `LIBH`/`LIBF`/`RDAT`)
+// ---------------------------------------------------------------------------
+
+/// One function parameter descriptor (`D3D11_PARAMETER_DESC`).
+@derive(Eq, Hash, Show, Default)
+pub struct FunctionParameterInfo {
+    pub name: str = ""
+    pub semantic_name: str = ""
+    pub var_type: u32 = 0u32
+    pub var_class: u32 = 0u32
+    pub rows: u32 = 0u32
+    pub columns: u32 = 0u32
+    pub interpolation_mode: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub first_in_register: u32 = 0u32
+    pub first_in_component: u32 = 0u32
+    pub first_out_register: u32 = 0u32
+    pub first_out_component: u32 = 0u32
+}
+
+/// One exported function inside a shader library (`ID3D11FunctionReflection`).
+@derive(Eq)
+pub struct LibraryFunctionInfo {
+    pub name: str
+    pub version: u32
+    pub creator: str
+    pub flags: u32
+    pub min_feature_level: u32
+    pub required_feature_flags: u64
+    pub has_return: bool
+    pub return_parameter: Option<FunctionParameterInfo>
+    pub parameters: Vec<FunctionParameterInfo>
+    pub reflection: ShaderReflection
+}
+
+/// Structured library reflection (`ID3D11LibraryReflection` / `ID3D12LibraryReflection`).
+@derive(Eq)
+pub struct LibraryReflection {
+    pub creator: str
+    pub flags: u32
+    pub functions: Vec<LibraryFunctionInfo>
+}
+
+priv fn parse_lfs0_params(lfs: [u8]) -> (Option<FunctionParameterInfo>, Vec<FunctionParameterInfo>) fails { ToolError } {
+    if lfs.len() < 8u64 {
+        return (.None, [])
+    }
+    let count = std.bytes.load_u32_le(lfs, 0u64).to_u64()
+    let offset = std.bytes.load_u32_le(lfs, 4u64).to_u64()
+    if count == 0u64 {
+        return (.None, [])
+    }
+    if count > RDEF_MAX_RECORDS {
+        fail .InvalidInput { message: "LFS0 parameter count $count exceeds limit $RDEF_MAX_RECORDS" }
+    }
+    let stride: u64 = 52u64
+    let span = checked_mul(count, stride, "LFS0 parameter table")?
+    if offset + span > lfs.len() {
+        return (.None, [])
+    }
+    let ret_param: Option<FunctionParameterInfo> = .None
+    let params: Vec<FunctionParameterInfo> = []
+    for i in 0u64..count {
+        let o = offset + i * stride
+        let name = read_rdef_cstr(lfs, std.bytes.load_u32_le(lfs, o).to_u64(), "LFS0 param name")?
+        let sem = read_rdef_cstr(lfs, std.bytes.load_u32_le(lfs, o + 4u64).to_u64(), "LFS0 param semantic")?
+        let p = FunctionParameterInfo {
+            name
+            semantic_name: sem
+            var_type: std.bytes.load_u32_le(lfs, o + 12u64)
+            var_class: std.bytes.load_u32_le(lfs, o + 16u64)
+            rows: std.bytes.load_u32_le(lfs, o + 20u64)
+            columns: std.bytes.load_u32_le(lfs, o + 24u64)
+            interpolation_mode: std.bytes.load_u32_le(lfs, o + 28u64)
+            flags: std.bytes.load_u32_le(lfs, o + 32u64)
+            first_in_register: std.bytes.load_u32_le(lfs, o + 36u64)
+            first_in_component: std.bytes.load_u32_le(lfs, o + 40u64)
+            first_out_register: std.bytes.load_u32_le(lfs, o + 44u64)
+            first_out_component: std.bytes.load_u32_le(lfs, o + 48u64)
+        }
+        // D3D_PF_OUT (2) on index 0 with empty name represents the function return value in LFS0.
+        if i == 0u64 && p.name.is_empty() && (p.flags & 2u32) != 0u32 && (p.flags & 1u32) == 0u32 {
+            ret_param = .Some(move p)
+        } else {
+            params.push(move p)
+        }
+    }
+    (ret_param, params)
+}
+
+priv fn make_empty_func_reflection(
+    kind: dxbc_core.ProgramKind,
+    major: u8,
+    minor: u8,
+    creator: str,
+    flags: u32,
+    features: u64,
+    min_fl: u32,
+) -> ShaderReflection {
+    ShaderReflection {
+        program_kind: kind
+        shader_model_major: major
+        shader_model_minor: minor
+        dxil_version: 0u32
+        entry_point: .None
+        creator: creator.clone()
+        compile_flags: flags
+        feature_flags: features
+        threadgroup_size: .None
+        stats: .Some(ShaderStats {})
+        chunks: []
+        input_parameters: []
+        output_parameters: []
+        patch_constant_parameters: []
+        resource_bindings: []
+        rdef_bindings: []
+        constant_buffers: []
+        has_root_signature: false
+        has_debug_info: false
+        has_pdb: false
+        has_private_data: false
+        has_dxil_stat: false
+        types: []
+        num_interface_slots: 0u32
+        min_feature_level: min_fl
+    }
+}
+
+/// Reflect a DXBC shader library (`LIBH`/`LIBF` chunks) or DXIL library (`RDAT`
+/// function table) for `D3DReflectLibrary`.
+pub fn reflect_library(dxbc: [u8]) -> LibraryReflection fails { ToolError } {
+    let c = parse_exact_dxbc(dxbc)?
+    let creator: str = ""
+    let lib_flags: u32 = 0u32
+    let has_libh = false
+    if c.part(FOURCC_LIBH) is .Some(libh) {
+        has_libh = true
+        if libh.len() >= 12u64 {
+            let creator_off = std.bytes.load_u32_le(libh, 0u64).to_u64()
+            if creator_off < libh.len() {
+                creator = read_rdef_cstr(libh, creator_off, "LIBH creator")?
+            }
+            lib_flags = std.bytes.load_u32_le(libh, 4u64)
+        }
+    }
+    let functions: Vec<LibraryFunctionInfo> = []
+    let libf_idx: u64 = 0u64
+    for entry in c.parts {
+        if entry.fourcc != FOURCC_LIBF {
+            continue
+        }
+        let payload = c.part_data(entry)
+        if !dxbc_core.Container.is_container(payload) {
+            fail .InvalidInput { message: "LIBF chunk $libf_idx is not an embedded DXBC container" }
+        }
+        let fc = parse_exact_dxbc(payload)?
+        let f_refl = if fc.program().is_some() {
+            reflect_shader(payload)?
+        } else {
+            let fr_creator = creator.clone()
+            let fr_flags = lib_flags
+            let fr_rb: Vec<RdefResourceBinding> = []
+            let fr_cb: Vec<ConstantBufferInfo> = []
+            let fr_types: Vec<ShaderTypeInfo> = []
+            if fc.part(dxbc_core.FOURCC_RDEF) is .Some(rb) {
+                let parsed = parse_rdef_chunk_full(rb)?
+                if !parsed.creator.is_empty() { fr_creator = parsed.creator }
+                fr_flags = parsed.compile_flags
+                fr_rb = parsed.bindings
+                fr_cb = parsed.constant_buffers
+                fr_types = parsed.types
+            }
+            let base = make_empty_func_reflection(.Library, 5u8, 0u8, fr_creator, fr_flags, fc.feature_flags(), 0xB000u32)
+            base.rdef_bindings = fr_rb
+            base.constant_buffers = fr_cb
+            base.types = fr_types
+            base
+        }
+        if creator.is_empty() && !f_refl.creator.is_empty() {
+            creator = f_refl.creator.clone()
+        }
+        let fname: str = if fc.part(FOURCC_FDES) is .Some(fdes) && fdes.len() >= 4u64 {
+            let noff = std.bytes.load_u32_le(fdes, 0u64).to_u64()
+            if noff < fdes.len() { read_rdef_cstr(fdes, noff, "FDES name")? } else { "" }
+        } else if f_refl.entry_point is .Some(ep) {
+            ep.clone()
+        } else {
+            "func_$libf_idx"
+        }
+        let (ret_param, params): (Option<FunctionParameterInfo>, Vec<FunctionParameterInfo>) = if fc.part(FOURCC_LFS0) is .Some(lfs) {
+            parse_lfs0_params(lfs)?
+        } else {
+            (.None, [])
+        }
+        let ver = (6u32 << 16)
+            | ((f_refl.shader_model_major.to_u32() & 0xFu32) << 4)
+            | (f_refl.shader_model_minor.to_u32() & 0xFu32)
+        functions.push(LibraryFunctionInfo {
+            name: fname
+            version: ver
+            creator: f_refl.creator.clone()
+            flags: f_refl.compile_flags
+            min_feature_level: f_refl.min_feature_level
+            required_feature_flags: f_refl.feature_flags
+            has_return: ret_param.is_some()
+            return_parameter: ret_param
+            parameters: params
+            reflection: f_refl
+        })
+        libf_idx += 1u64
+    }
+
+    if !functions.is_empty() || has_libh {
+        return LibraryReflection { creator, flags: lib_flags, functions }
+    }
+
+    // DXIL library (`lib_6_*`) via `RDAT` function table.
+    let is_dxil_lib = if c.program() is .Some(p) { p.kind == .Library } else { false }
+    let rdat_fns = c.library_functions()
+    if is_dxil_lib || !rdat_fns.is_empty() {
+        let base_creator = if c.part(dxbc_core.FOURCC_RDEF) is .Some(rb) {
+            match (try parse_rdef_chunk_full(rb)) {
+                .Ok(p) => p.creator
+                .Err(_) => ""
+            }
+        } else {
+            ""
+        }
+        let feat_base = c.feature_flags()
+        for rf in rdat_fns {
+            let maj = ((rf.min_shader_target >> 4) & 0xFu32).to_u8()
+            let min = (rf.min_shader_target & 0xFu32).to_u8()
+            let eff_maj = if maj == 0u8 { 6u8 } else { maj }
+            let feats = feat_base | rf.features
+            let min_fl = compute_min_feature_level(eff_maj, min, feats)
+            let name = if !rf.unmangled_name.is_empty() { rf.unmangled_name.clone() } else { rf.name.clone() }
+            let f_refl = make_empty_func_reflection(rf.kind, eff_maj, min, base_creator, 0u32, feats, min_fl)
+            functions.push(LibraryFunctionInfo {
+                name
+                version: rf.min_shader_target
+                creator: base_creator.clone()
+                flags: 0u32
+                min_feature_level: min_fl
+                required_feature_flags: feats
+                has_return: false
+                return_parameter: .None
+                parameters: []
+                reflection: f_refl
+            })
+        }
+        return LibraryReflection { creator: base_creator, flags: 0u32, functions }
+    }
+
+    fail .InvalidInput { message: "DXBC container is not a shader library (missing LIBH, LIBF, or DXIL library)" }
+}
+
+// ---------------------------------------------------------------------------
+// Honest unsupported entry point (runtime HLSL compilation)
 // ---------------------------------------------------------------------------
 
 /// Runtime HLSL compilation is not implemented in `shader_tools`.
@@ -1696,9 +2433,4 @@ pub fn compile_hlsl(
     _flags: u32,
 ) -> Vec<u8> fails { ToolError } {
     fail .Unsupported { message: "runtime HLSL compilation requires DXC/FXC" }
-}
-
-/// Shader disassembly is not implemented in `shader_tools`.
-pub fn disassemble_shader(_dxbc: [u8], _flags: u32) -> str fails { ToolError } {
-    fail .Unsupported { message: "shader disassembly requires DXC/FXC" }
 }

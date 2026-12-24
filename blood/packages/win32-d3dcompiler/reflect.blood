@@ -21,10 +21,20 @@ namespace win32_d3dcompiler
 // ---------------------------------------------------------------------------
 
 pub const D3D11_SHADER_DESC_SIZE: u64 = 160
+pub const D3D12_SHADER_DESC_SIZE: u64 = 160
 pub const D3D11_SIGNATURE_PARAMETER_DESC_SIZE: u64 = 40
+pub const D3D12_SIGNATURE_PARAMETER_DESC_SIZE: u64 = 40
 pub const D3D11_SHADER_INPUT_BIND_DESC_SIZE: u64 = 40
+pub const D3D12_SHADER_INPUT_BIND_DESC_SIZE: u64 = 48
 pub const D3D11_SHADER_BUFFER_DESC_SIZE: u64 = 24
+pub const D3D12_SHADER_BUFFER_DESC_SIZE: u64 = 24
 pub const D3D11_SHADER_VARIABLE_DESC_SIZE: u64 = 48
+pub const D3D12_SHADER_VARIABLE_DESC_SIZE: u64 = 48
+pub const D3D11_SHADER_TYPE_DESC_SIZE: u64 = 40
+pub const D3D12_SHADER_TYPE_DESC_SIZE: u64 = 40
+pub const D3D11_LIBRARY_DESC_SIZE: u64 = 16
+pub const D3D11_FUNCTION_DESC_SIZE: u64 = 152
+pub const D3D11_PARAMETER_DESC_SIZE: u64 = 56
 
 // ---------------------------------------------------------------------------
 // `ID3D11ShaderReflection` vtable slot indices (`0..=21`, inherits `IUnknown`)
@@ -245,11 +255,12 @@ priv fn write_rdef_binding_desc(
     mut obj: ReflectionObj,
     b: shader_tools.RdefResourceBinding,
     dst_va: u64,
+    is_d3d12: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     let .Some(name_va) = intern_string(mut state, mut obj, b.name) else {
         return E_OUTOFMEMORY
     }
-    let buf: [u8; 40] = [0u8; 40]
+    let buf: [u8; 48] = [0u8; 48]
     std.bytes.store_u64_le_slice(mut buf, 0, name_va)
     std.bytes.store_u32_le_slice(mut buf, 8, b.input_type)
     std.bytes.store_u32_le_slice(mut buf, 12, b.bind_point)
@@ -258,7 +269,14 @@ priv fn write_rdef_binding_desc(
     std.bytes.store_u32_le_slice(mut buf, 24, b.return_type)
     std.bytes.store_u32_le_slice(mut buf, 28, b.dimension)
     std.bytes.store_u32_le_slice(mut buf, 32, b.num_samples)
-    if !guest_write_bytes(dst_va, buf) {
+    let ok = if is_d3d12 {
+        std.bytes.store_u32_le_slice(mut buf, 36, b.space)
+        std.bytes.store_u32_le_slice(mut buf, 40, b.id)
+        guest_write_bytes(dst_va, buf)
+    } else {
+        guest_write_bytes(dst_va, buf[0..40])
+    }
+    if !ok {
         return E_INVALIDARG
     }
     S_OK
@@ -269,6 +287,7 @@ priv fn write_psv_binding_desc(
     mut obj: ReflectionObj,
     rb: dxbc_core.ResourceBinding,
     dst_va: u64,
+    is_d3d12: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     // PSV0/RDAT ranges carry no HLSL identifier; emit a valid empty C string honestly.
     let .Some(name_va) = intern_string(mut state, mut obj, "") else {
@@ -288,12 +307,19 @@ priv fn write_psv_binding_desc(
     } else {
         0u32
     }
-    let buf: [u8; 40] = [0u8; 40]
+    let buf: [u8; 48] = [0u8; 48]
     std.bytes.store_u64_le_slice(mut buf, 0, name_va)
     std.bytes.store_u32_le_slice(mut buf, 8, input_type)
     std.bytes.store_u32_le_slice(mut buf, 12, rb.lower_bound)
     std.bytes.store_u32_le_slice(mut buf, 16, bind_count)
-    if !guest_write_bytes(dst_va, buf) {
+    let ok = if is_d3d12 {
+        std.bytes.store_u32_le_slice(mut buf, 36, rb.space)
+        std.bytes.store_u32_le_slice(mut buf, 40, rb.lower_bound)
+        guest_write_bytes(dst_va, buf)
+    } else {
+        guest_write_bytes(dst_va, buf[0..40])
+    }
+    if !ok {
         return E_INVALIDARG
     }
     S_OK
@@ -303,7 +329,13 @@ priv fn write_psv_binding_desc(
 // `ID3D11ShaderReflection` methods (`0..=21`)
 // ---------------------------------------------------------------------------
 
-/// `ID3D11ShaderReflection::QueryInterface(this, riid, ppvObject)`.
+priv fn is_d3d11_refl_iid(iid: port_bytes.Guid) -> bool {
+    iid == IID_ID3D11ShaderReflection
+        || iid == IID_ID3D11ShaderReflection_43
+        || iid == IID_ID3D11ShaderReflection_42
+}
+
+/// `ID3D11ShaderReflection::QueryInterface` / `ID3D12ShaderReflection::QueryInterface`.
 pub fn refl_query_interface(
     mut state: D3DCompilerState,
     this_va: u64,
@@ -321,7 +353,16 @@ pub fn refl_query_interface(
         put_reflection(mut state, slot_idx, gen, move obj)
         return E_POINTER
     }
-    if iid != IID_IUnknown && iid != IID_ID3D11ShaderReflection {
+    let want_d3d12: Option<bool> = if iid == IID_IUnknown {
+        .Some(obj.primary_is_d3d12)
+    } else if is_d3d11_refl_iid(iid) {
+        .Some(false)
+    } else if iid == IID_ID3D12ShaderReflection {
+        .Some(true)
+    } else {
+        .None
+    }
+    let .Some(target_d3d12) = want_d3d12 else {
         put_reflection(mut state, slot_idx, gen, move obj)
         return E_NOINTERFACE
     }
@@ -329,9 +370,25 @@ pub fn refl_query_interface(
         put_reflection(mut state, slot_idx, gen, move obj)
         return E_OUTOFMEMORY
     }
+    let out_va: u64 = if target_d3d12 == obj.primary_is_d3d12 {
+        obj.header_va
+    } else if obj.alt_header_va != 0 {
+        obj.alt_header_va
+    } else {
+        let kind = if target_d3d12 { KIND_REFLECTION12 } else { KIND_REFLECTION }
+        let iface: ComInterface = if target_d3d12 { .ShaderReflection12 } else { .ShaderReflection }
+        let tag = encode_header_tag(kind, slot_idx, gen)
+        let .Some(alt) = alloc_com_header(mut state, iface, tag) else {
+            put_reflection(mut state, slot_idx, gen, move obj)
+            return E_OUTOFMEMORY
+        }
+        obj.alt_header_va = alt
+        state.objects.insert(alt, .Reflection { slot: slot_idx, generation: gen, is_d3d12: target_d3d12 })
+        alt
+    }
     obj.refcount += 1u32
     put_reflection(mut state, slot_idx, gen, move obj)
-    let _ = guest_wr_u64(ppv_va, this_va)
+    let _ = guest_wr_u64(ppv_va, out_va)
     S_OK
 }
 
@@ -413,7 +470,18 @@ pub fn refl_get_desc(
         std.bytes.store_u32_le_slice(mut buf, 84, st.uint_instruction_count)
         std.bytes.store_u32_le_slice(mut buf, 88, st.static_flow_control_count)
         std.bytes.store_u32_le_slice(mut buf, 92, st.dynamic_flow_control_count)
+        std.bytes.store_u32_le_slice(mut buf, 96, st.macro_instruction_count)
         std.bytes.store_u32_le_slice(mut buf, 100, st.array_instruction_count)
+        std.bytes.store_u32_le_slice(mut buf, 104, st.cut_instruction_count)
+        std.bytes.store_u32_le_slice(mut buf, 108, st.emit_instruction_count)
+        std.bytes.store_u32_le_slice(mut buf, 112, st.gs_output_topology)
+        std.bytes.store_u32_le_slice(mut buf, 116, st.gs_max_output_vertex_count)
+        std.bytes.store_u32_le_slice(mut buf, 120, st.input_primitive)
+        std.bytes.store_u32_le_slice(mut buf, 128, st.gs_instance_count)
+        std.bytes.store_u32_le_slice(mut buf, 132, st.control_points)
+        std.bytes.store_u32_le_slice(mut buf, 136, st.hs_output_primitive)
+        std.bytes.store_u32_le_slice(mut buf, 140, st.hs_partitioning)
+        std.bytes.store_u32_le_slice(mut buf, 144, st.tessellator_domain)
         std.bytes.store_u32_le_slice(mut buf, 148, st.barrier_instructions)
         std.bytes.store_u32_le_slice(mut buf, 152, st.interlocked_instructions)
         std.bytes.store_u32_le_slice(mut buf, 156, st.texture_store_instructions)
@@ -467,53 +535,35 @@ pub fn refl_get_constant_buffer_by_name(
     out
 }
 
-/// `ID3D11ShaderReflection::GetResourceBindingDesc(this, ResourceIndex, pDesc)`.
-pub fn refl_get_resource_binding_desc(
+priv fn refl_write_binding_by_index_inner(
     mut state: D3DCompilerState,
-    this_va: u64,
-    index: u32,
+    mut obj: ReflectionObj,
+    idx: u64,
     desc_va: u64,
+    is_d3d12: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if desc_va == 0 || !is_valid_guest_span(desc_va, D3D11_SHADER_INPUT_BIND_DESC_SIZE) {
-        return E_INVALIDARG
-    }
-    let .Some((slot_idx, gen, obj)) = take_reflection(mut state, this_va) else {
-        return E_INVALIDARG
-    }
-    let idx = index.to_u64()
-    let hr = if !obj.refl.rdef_bindings.is_empty() {
+    if !obj.refl.rdef_bindings.is_empty() {
         if idx < obj.refl.rdef_bindings.len() {
             let b = obj.refl.rdef_bindings[idx].clone()
-            write_rdef_binding_desc(mut state, mut obj, b, desc_va)
+            write_rdef_binding_desc(mut state, mut obj, b, desc_va, is_d3d12)
         } else {
             E_INVALIDARG
         }
     } else if idx < obj.refl.resource_bindings.len() {
         let rb = obj.refl.resource_bindings[idx]
-        write_psv_binding_desc(mut state, mut obj, rb, desc_va)
+        write_psv_binding_desc(mut state, mut obj, rb, desc_va, is_d3d12)
     } else {
         E_INVALIDARG
     }
-    put_reflection(mut state, slot_idx, gen, move obj)
-    hr
 }
 
-/// `ID3D11ShaderReflection::GetResourceBindingDescByName(this, Name, pDesc)`.
-pub fn refl_get_resource_binding_desc_by_name(
+priv fn refl_write_binding_by_name_inner(
     mut state: D3DCompilerState,
-    this_va: u64,
-    name_va: u64,
+    mut obj: ReflectionObj,
+    name: str,
     desc_va: u64,
+    is_d3d12: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if desc_va == 0 || !is_valid_guest_span(desc_va, D3D11_SHADER_INPUT_BIND_DESC_SIZE) {
-        return E_INVALIDARG
-    }
-    let .Some(name) = read_guest_ident(name_va) else {
-        return E_INVALIDARG
-    }
-    let .Some((slot_idx, gen, obj)) = take_reflection(mut state, this_va) else {
-        return E_INVALIDARG
-    }
     let found: Option<shader_tools.RdefResourceBinding> = .None
     for i in 0u64..obj.refl.rdef_bindings.len() {
         if obj.refl.rdef_bindings[i].name == name {
@@ -521,10 +571,51 @@ pub fn refl_get_resource_binding_desc_by_name(
             break
         }
     }
-    let hr = match found {
-        .Some(b) => write_rdef_binding_desc(mut state, mut obj, b, desc_va)
+    match found {
+        .Some(b) => write_rdef_binding_desc(mut state, mut obj, b, desc_va, is_d3d12)
         .None => E_INVALIDARG
     }
+}
+
+/// `ID3D11ShaderReflection::GetResourceBindingDesc` (40 B) / `ID3D12ShaderReflection::GetResourceBindingDesc` (48 B).
+pub fn refl_get_resource_binding_desc(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    index: u32,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot_idx, gen, is_d3d12, obj)) = take_reflection_with_mode(mut state, this_va) else {
+        return E_INVALIDARG
+    }
+    let need = if is_d3d12 { D3D12_SHADER_INPUT_BIND_DESC_SIZE } else { D3D11_SHADER_INPUT_BIND_DESC_SIZE }
+    if desc_va == 0 || !is_valid_guest_span(desc_va, need) {
+        put_reflection(mut state, slot_idx, gen, move obj)
+        return E_INVALIDARG
+    }
+    let hr = refl_write_binding_by_index_inner(mut state, mut obj, index.to_u64(), desc_va, is_d3d12)
+    put_reflection(mut state, slot_idx, gen, move obj)
+    hr
+}
+
+/// `ID3D11ShaderReflection::GetResourceBindingDescByName` (40 B) / `ID3D12ShaderReflection::GetResourceBindingDescByName` (48 B).
+pub fn refl_get_resource_binding_desc_by_name(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    name_va: u64,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_ident(name_va) else {
+        return E_INVALIDARG
+    }
+    let .Some((slot_idx, gen, is_d3d12, obj)) = take_reflection_with_mode(mut state, this_va) else {
+        return E_INVALIDARG
+    }
+    let need = if is_d3d12 { D3D12_SHADER_INPUT_BIND_DESC_SIZE } else { D3D11_SHADER_INPUT_BIND_DESC_SIZE }
+    if desc_va == 0 || !is_valid_guest_span(desc_va, need) {
+        put_reflection(mut state, slot_idx, gen, move obj)
+        return E_INVALIDARG
+    }
+    let hr = refl_write_binding_by_name_inner(mut state, mut obj, name, desc_va, is_d3d12)
     put_reflection(mut state, slot_idx, gen, move obj)
     hr
 }
@@ -634,39 +725,88 @@ pub fn refl_get_variable_by_name(
     out
 }
 
-/// `ID3D11ShaderReflection::GetMovInstructionCount(this)` (`0`; not exposed by `shader_tools.ShaderStats`).
-pub fn refl_get_mov_instruction_count(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    0u32
+priv fn peek_refl_stats(state: D3DCompilerState, this_va: u64) -> Option<shader_tools.ShaderStats> {
+    if state.destroyed || this_va == 0 {
+        return .None
+    }
+    let .Some(.Reflection { slot, generation, .. }) = state.objects.lookup(this_va) else {
+        return .None
+    }
+    let idx = slot.to_u64()
+    if idx >= state.reflections.len() {
+        return .None
+    }
+    let .Some(s) = state.reflections.get_view(idx) else { return .None }
+    if s.generation != generation {
+        return .None
+    }
+    match s.entry {
+        .Some(obj) => if obj.header_va == this_va || obj.alt_header_va == this_va {
+            obj.refl.stats
+        } else {
+            .None
+        }
+        .None => .None
+    }
 }
 
-/// `ID3D11ShaderReflection::GetMovcInstructionCount(this)` (`0`; not exposed by `shader_tools.ShaderStats`).
-pub fn refl_get_movc_instruction_count(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    0u32
+/// `ID3D11ShaderReflection::GetMovInstructionCount(this)`.
+pub fn refl_get_mov_instruction_count(state: D3DCompilerState, this_va: u64) -> u32 {
+    match peek_refl_stats(state, this_va) { .Some(st) => st.mov_instruction_count, .None => 0u32 }
 }
 
-/// `ID3D11ShaderReflection::GetConversionInstructionCount(this)` (`0`; not exposed by `shader_tools.ShaderStats`).
-pub fn refl_get_conversion_instruction_count(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    0u32
+/// `ID3D11ShaderReflection::GetMovcInstructionCount(this)`.
+pub fn refl_get_movc_instruction_count(state: D3DCompilerState, this_va: u64) -> u32 {
+    match peek_refl_stats(state, this_va) { .Some(st) => st.movc_instruction_count, .None => 0u32 }
 }
 
-/// `ID3D11ShaderReflection::GetBitwiseInstructionCount(this)` (`0`; not exposed by `shader_tools.ShaderStats`).
-pub fn refl_get_bitwise_instruction_count(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    0u32
+/// `ID3D11ShaderReflection::GetConversionInstructionCount(this)`.
+pub fn refl_get_conversion_instruction_count(state: D3DCompilerState, this_va: u64) -> u32 {
+    match peek_refl_stats(state, this_va) { .Some(st) => st.conversion_instruction_count, .None => 0u32 }
 }
 
-/// `ID3D11ShaderReflection::GetGSInputPrimitive(this)` (`D3D_PRIMITIVE_UNDEFINED` when absent).
-pub fn refl_get_gs_input_primitive(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    D3D_PRIMITIVE_UNDEFINED
+/// `ID3D11ShaderReflection::GetBitwiseInstructionCount(this)`.
+pub fn refl_get_bitwise_instruction_count(state: D3DCompilerState, this_va: u64) -> u32 {
+    match peek_refl_stats(state, this_va) { .Some(st) => st.bitwise_instruction_count, .None => 0u32 }
 }
 
-/// `ID3D11ShaderReflection::IsSampleFrequencyShader(this)` (`FALSE` when absent).
-pub fn refl_is_sample_frequency_shader(_state: D3DCompilerState, _this_va: u64) -> i32 {
-    FALSE
+/// `ID3D11ShaderReflection::GetGSInputPrimitive(this)`.
+pub fn refl_get_gs_input_primitive(state: D3DCompilerState, this_va: u64) -> u32 {
+    match peek_refl_stats(state, this_va) { .Some(st) => st.input_primitive, .None => D3D_PRIMITIVE_UNDEFINED }
 }
 
-/// `ID3D11ShaderReflection::GetNumInterfaceSlots(this)` (`0`; dynamic class linkage unsupported).
-pub fn refl_get_num_interface_slots(_state: D3DCompilerState, _this_va: u64) -> u32 {
-    0u32
+/// `ID3D11ShaderReflection::IsSampleFrequencyShader(this)`.
+pub fn refl_is_sample_frequency_shader(state: D3DCompilerState, this_va: u64) -> i32 {
+    match peek_refl_stats(state, this_va) {
+        .Some(st) => if st.is_sample_frequency { TRUE } else { FALSE }
+        .None => FALSE
+    }
+}
+
+/// `ID3D11ShaderReflection::GetNumInterfaceSlots(this)`.
+pub fn refl_get_num_interface_slots(state: D3DCompilerState, this_va: u64) -> u32 {
+    if state.destroyed || this_va == 0 {
+        return 0u32
+    }
+    let .Some(.Reflection { slot, generation, .. }) = state.objects.lookup(this_va) else {
+        return 0u32
+    }
+    let idx = slot.to_u64()
+    if idx >= state.reflections.len() {
+        return 0u32
+    }
+    let .Some(s) = state.reflections.get_view(idx) else { return 0u32 }
+    if s.generation != generation {
+        return 0u32
+    }
+    match s.entry {
+        .Some(obj) => if obj.header_va == this_va || obj.alt_header_va == this_va {
+            obj.refl.num_interface_slots
+        } else {
+            0u32
+        }
+        .None => 0u32
+    }
 }
 
 /// `ID3D11ShaderReflection::GetMinFeatureLevel(this, pLevel)`.
@@ -761,7 +901,10 @@ pub fn cb_get_desc(
         return E_INVALIDARG
     }
     match state.objects.lookup(this_va) {
-        .Some(.InvalidConstantBuffer) => E_FAIL
+        .Some(.InvalidConstantBuffer) => {
+            let _ = guest_zero(desc_va, D3D11_SHADER_BUFFER_DESC_SIZE)
+            E_FAIL
+        }
         .Some(.ConstantBuffer { refl_slot, refl_gen, cb_idx }) => {
             let .Some(obj) = take_reflection_by_slot(mut state, refl_slot, refl_gen) else {
                 return E_INVALIDARG
@@ -871,7 +1014,10 @@ pub fn var_get_desc(
         return E_INVALIDARG
     }
     match state.objects.lookup(this_va) {
-        .Some(.InvalidVariable) => E_FAIL
+        .Some(.InvalidVariable) => {
+            let _ = guest_zero(desc_va, D3D11_SHADER_VARIABLE_DESC_SIZE)
+            E_FAIL
+        }
         .Some(.Variable { refl_slot, refl_gen, cb_idx, var_idx }) => {
             let .Some(obj) = take_reflection_by_slot(mut state, refl_slot, refl_gen) else {
                 return E_INVALIDARG
@@ -888,9 +1034,26 @@ pub fn var_get_desc(
             let start_off = obj.refl.constant_buffers[ci].variables[vi].start_offset
             let var_size = obj.refl.constant_buffers[ci].variables[vi].size
             let var_flags = obj.refl.constant_buffers[ci].variables[vi].flags
+            let start_tex = obj.refl.constant_buffers[ci].variables[vi].start_texture
+            let tex_sz = obj.refl.constant_buffers[ci].variables[vi].texture_size
+            let start_smp = obj.refl.constant_buffers[ci].variables[vi].start_sampler
+            let smp_sz = obj.refl.constant_buffers[ci].variables[vi].sampler_size
             let .Some(name_va) = intern_string(mut state, mut obj, name) else {
                 put_reflection(mut state, refl_slot, refl_gen, move obj)
                 return E_OUTOFMEMORY
+            }
+            let def_va: u64 = obj.default_vas[ci][vi]
+            if def_va == 0u64 && !obj.refl.constant_buffers[ci].variables[vi].default_value.is_empty() {
+                let dbytes = obj.refl.constant_buffers[ci].variables[vi].default_value.clone()
+                if (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, dbytes.len())) is .Ok(va) {
+                    if guest_write_bytes(va, dbytes.view_of()) {
+                        obj.string_vas.push(va)
+                        obj.default_vas[ci][vi] = va
+                        def_va = va
+                    } else {
+                        let _ = (try state.heap.free(va)).is_ok()
+                    }
+                }
             }
             put_reflection(mut state, refl_slot, refl_gen, move obj)
             let buf: [u8; 48] = [0u8; 48]
@@ -898,18 +1061,53 @@ pub fn var_get_desc(
             std.bytes.store_u32_le_slice(mut buf, 8, start_off)
             std.bytes.store_u32_le_slice(mut buf, 12, var_size)
             std.bytes.store_u32_le_slice(mut buf, 16, var_flags)
-            // DefaultValue (+24) = 0; StartTexture (+32) / StartSampler (+40) = (UINT)-1 when unused.
-            std.bytes.store_u32_le_slice(mut buf, 32, D3D_INVALID_SLOT)
-            std.bytes.store_u32_le_slice(mut buf, 40, D3D_INVALID_SLOT)
+            std.bytes.store_u64_le_slice(mut buf, 24, def_va)
+            std.bytes.store_u32_le_slice(mut buf, 32, start_tex)
+            std.bytes.store_u32_le_slice(mut buf, 36, tex_sz)
+            std.bytes.store_u32_le_slice(mut buf, 40, start_smp)
+            std.bytes.store_u32_le_slice(mut buf, 44, smp_sz)
             if !guest_write_bytes(desc_va, buf) { E_INVALIDARG } else { S_OK }
         }
         _ => E_INVALIDARG
     }
 }
 
-/// `ID3D11ShaderReflectionVariable::GetType(this)` — returns `0` (`ID3D11ShaderReflectionType` is not implemented).
-pub fn var_get_type(_state: D3DCompilerState, _this_va: u64) -> u64 {
-    0u64
+/// `ID3D11ShaderReflectionVariable::GetType(this)` — returns the pre-allocated
+/// `ID3D11ShaderReflectionType` guest VA, or the non-null `InvalidType` sentinel
+/// when absent/invalid (never `0` unless `state` is destroyed).
+pub fn var_get_type(state: D3DCompilerState, this_va: u64) -> u64 {
+    if state.destroyed || this_va == 0 {
+        return state.invalid_type_va()
+    }
+    let .Some(.Variable { refl_slot, refl_gen, cb_idx, var_idx }) = state.objects.lookup(this_va) else {
+        return state.invalid_type_va()
+    }
+    let idx = refl_slot.to_u64()
+    if idx >= state.reflections.len() {
+        return state.invalid_type_va()
+    }
+    let .Some(s) = state.reflections.get_view(idx) else { return state.invalid_type_va() }
+    if s.generation != refl_gen {
+        return state.invalid_type_va()
+    }
+    match s.entry {
+        .Some(obj) => {
+            let ci = cb_idx.to_u64()
+            let vi = var_idx.to_u64()
+            if ci < obj.refl.constant_buffers.len()
+                && vi < obj.refl.constant_buffers[ci].variables.len()
+            {
+                if obj.refl.constant_buffers[ci].variables[vi].type_index is .Some(ti) {
+                    let t = ti.to_u64()
+                    if t < obj.type_headers.len() && obj.type_headers[t] != 0u64 {
+                        return obj.type_headers[t]
+                    }
+                }
+            }
+            state.invalid_type_va()
+        }
+        .None => state.invalid_type_va()
+    }
 }
 
 /// `ID3D11ShaderReflectionVariable::GetBuffer(this)` — returns the owning constant buffer view.

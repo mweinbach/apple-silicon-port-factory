@@ -708,10 +708,12 @@ test "d3dcompiler blob parts set overwrite get strip and checksum round trip" {
     assert (try get_chunk_raw(stripped, dxbc_core.FOURCC_STAT)) is .Err(.NotFound { .. })
     assert (try get_chunk_raw(stripped, dxbc_core.FOURCC_SHDR)).is_ok()
 
-    // Unknown strip flags and unsupported test parts/compilers fail cleanly.
+    // Unknown strip flags and unsupported test parts/compilers fail cleanly; SM4 disassembles.
     assert (try strip_shader(full, D3DCompilerStripFlags.from_bits(0x80u32))) is .Err(.InvalidInput { .. })
     assert (try compile_hlsl("void main(){}", "main", "ps_5_0", 0u32)) is .Err(.Unsupported { .. })
-    assert (try disassemble_shader(full, 0u32)) is .Err(.Unsupported { .. })
+    let asm = disassemble_shader(full, 0u32)?
+    assert asm.contains("ps_4_0")
+    assert asm.contains("ret")
     assert D3DBlobPart.from_raw(D3DBlobPart.RootSignature.to_raw()) == .Some(.RootSignature)
     assert D3DBlobPart.from_raw(0x8000u32) == .Some(.TestAlternateShader)
     assert D3DBlobPart.from_raw(999u32).is_none()
@@ -847,12 +849,16 @@ test "d3dcompiler bscd compress and decompress round trip across multiple mszip 
         bad_count[12] = 9u8
         assert (try decompress_shaders(bad_count)) is .Err(.InvalidInput { .. })
 
-        // LZX folder type is rejected honestly with Unsupported.
+        // LZX-tagged garbage MSZIP payload fails cleanly as Compression; Quantum is Unsupported.
         let lzx_arc = reduced.clone()
         // CFFOLDER.typeCompress sits at 32 (BSCD) + 42 = 74; LZX-21 = 0x1503.
         lzx_arc[74] = 0x03u8
         lzx_arc[75] = 0x15u8
-        assert (try decompress_shaders(lzx_arc)) is .Err(.Unsupported { .. })
+        assert (try decompress_shaders(lzx_arc)) is .Err(.Compression { .. })
+        let qtm_arc = reduced.clone()
+        qtm_arc[74] = 0x02u8
+        qtm_arc[75] = 0x00u8
+        assert (try decompress_shaders(qtm_arc)) is .Err(.Unsupported { .. })
     }
 }
 
@@ -928,4 +934,502 @@ test "audit 228 bscd shader count cap rdef total var cap and toolchain leading d
         sparse_arc.push_bytes(sparse_cab)
         assert (try decompress_shaders(sparse_arc.view_of())) is .Err(.InvalidInput { .. })
     }
+}
+
+// ---------------------------------------------------------------------------
+// LZX clean-room encoder helper (test-only) and decoder tests
+// ---------------------------------------------------------------------------
+
+priv struct TestLzxWriter {
+    out: std.bytes.Bytes
+    word: u32
+    free_bits: u32
+}
+
+priv fn tlw_new() -> TestLzxWriter {
+    TestLzxWriter { out: std.bytes.Bytes.new(), word: 0u32, free_bits: 16u32 }
+}
+
+priv fn tlw_put(mut w: TestLzxWriter, val: u32, bits: u32) {
+    let rem = bits
+    while rem > 0u32 {
+        let take = if rem < w.free_bits { rem } else { w.free_bits }
+        let shift = rem - take
+        let mask = (1u32 << take) - 1u32
+        let part = (val >> shift) & mask
+        w.word |= part << (w.free_bits - take)
+        w.free_bits -= take
+        rem -= take
+        if w.free_bits == 0u32 {
+            w.out.push_byte((w.word & 0xFFu32).to_u8())
+            w.out.push_byte(((w.word >> 8) & 0xFFu32).to_u8())
+            w.word = 0u32
+            w.free_bits = 16u32
+        }
+    }
+}
+
+priv fn tlw_align_uncomp(mut w: TestLzxWriter) {
+    let pad = w.free_bits
+    tlw_put(mut w, 0u32, pad)
+}
+
+priv fn tlw_flush(mut w: TestLzxWriter) -> Vec<u8> {
+    if w.free_bits < 16u32 {
+        let pad = w.free_bits
+        tlw_put(mut w, 0u32, pad)
+    }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(w.out.view_of())
+    std.bytes.Bytes.into_vec(move copy)
+}
+
+priv fn tlw_canonical_codes(lens: [u8]) -> Vec<u32> {
+    let count: [u32; 17] = [0u32; 17]
+    for i in 0u64..lens.len() {
+        let l = lens[i].to_u64()
+        if l > 0u64 { count[l] += 1u32 }
+    }
+    let next: [u32; 17] = [0u32; 17]
+    let code: u32 = 0u32
+    for b in 1u64..=16u64 {
+        code = (code + count[b - 1u64]) << 1
+        next[b] = code
+    }
+    let out: Vec<u32> = Vec.with_capacity(lens.len())
+    for i in 0u64..lens.len() {
+        let l = lens[i].to_u64()
+        if l > 0u64 {
+            out.push(next[l])
+            next[l] += 1u32
+        } else {
+            out.push(0u32)
+        }
+    }
+    out
+}
+
+priv fn tlw_write_sym(mut w: TestLzxWriter, codes: [u32], lens: [u8], sym: u64) {
+    tlw_put(mut w, codes[sym], lens[sym].to_u32())
+}
+
+/// Emit an LZX pretree-encoded length table using a fixed complete 20-symbol
+/// pretree (lengths 4 for syms 0..11, 5 for syms 12..19) supporting every delta
+/// `0..16` and RLE code `17`/`18`/`19`.
+priv fn tlw_write_lens(mut w: TestLzxWriter, mut prev: [u8], target: [u8], first: u64, last: u64) {
+    let pre_lens: [u8; 20] = [
+        4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+        4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    ]
+    for i in 0u64..20u64 {
+        tlw_put(mut w, pre_lens[i].to_u32(), 4u32)
+    }
+    let pre_codes = tlw_canonical_codes(pre_lens)
+    let z = first
+    while z < last {
+        if target[z] == 0u8 {
+            let run: u64 = 0u64
+            while z + run < last && target[z + run] == 0u8 && run < 51u64 {
+                run += 1u64
+            }
+            if run >= 20u64 {
+                tlw_write_sym(mut w, pre_codes.view_of(), pre_lens, 18u64)
+                tlw_put(mut w, (run - 20u64).to_u32(), 5u32)
+                for k in 0u64..run { prev[z + k] = 0u8 }
+                z += run
+                continue
+            }
+            if run >= 4u64 {
+                tlw_write_sym(mut w, pre_codes.view_of(), pre_lens, 17u64)
+                tlw_put(mut w, (run - 4u64).to_u32(), 4u32)
+                for k in 0u64..run { prev[z + k] = 0u8 }
+                z += run
+                continue
+            }
+        } else if z + 4u64 <= last
+            && target[z + 1u64] == target[z]
+            && target[z + 2u64] == target[z]
+            && target[z + 3u64] == target[z]
+        {
+            let val = target[z]
+            let delta = ((prev[z].to_u32() + 17u32 - val.to_u32()) % 17u32).to_u64()
+            tlw_write_sym(mut w, pre_codes.view_of(), pre_lens, 19u64)
+            tlw_put(mut w, 0u32, 1u32) // run = 4
+            tlw_write_sym(mut w, pre_codes.view_of(), pre_lens, delta)
+            for k in 0u64..4u64 { prev[z + k] = val }
+            z += 4u64
+            continue
+        }
+        let val = target[z]
+        let delta = ((prev[z].to_u32() + 17u32 - val.to_u32()) % 17u32).to_u64()
+        tlw_write_sym(mut w, pre_codes.view_of(), pre_lens, delta)
+        prev[z] = val
+        z += 1u64
+    }
+}
+
+priv fn build_lzx_bscd_single(tag: [u8; 4], frame_packed: [u8], frame_uncomp: u16, tcomp: u16) -> Vec<u8> {
+    let cab = std.bytes.Bytes.new()
+    let hdr_pad: [u8; 44] = [0u8; 44]
+    cab.push_bytes(hdr_pad)
+    // CFFILE: 16 B + "S" + tag(4) + "!" + "\0" = 23 B
+    cab.push_u32_le(frame_uncomp.to_u32())
+    cab.push_u32_le(0u32)
+    cab.push_u16_le(0u16)
+    cab.push_u16_le(0x0021u16)
+    cab.push_u16_le(0u16)
+    cab.push_u16_le(0x0020u16)
+    cab.push_byte('S')
+    cab.push_bytes(tag)
+    cab.push_byte('!')
+    cab.push_byte(0u8)
+    let data_start = cab.len().to_u32()
+    let cb_data = frame_packed.len().to_u16()
+    let csum = cab_checksum(frame_packed) ^ (cb_data.to_u32() | (frame_uncomp.to_u32() << 16))
+    cab.push_u32_le(csum)
+    cab.push_u16_le(cb_data)
+    cab.push_u16_le(frame_uncomp)
+    cab.push_bytes(frame_packed)
+    let cab_len = cab.len().to_u32()
+    let cab_vec = std.bytes.Bytes.into_vec(move cab)
+    cab_vec.copy_from_slice(0, b"MSCF", 0, 4)
+    let _ = try {
+        port_bytes.write_u32_le(mut cab_vec, 8, cab_len)?
+        port_bytes.write_u32_le(mut cab_vec, 16, 44u32)?
+        cab_vec[24] = 3u8
+        cab_vec[25] = 1u8
+        port_bytes.write_u16_le(mut cab_vec, 26, 1u16)?
+        port_bytes.write_u16_le(mut cab_vec, 28, 1u16)?
+        port_bytes.write_u32_le(mut cab_vec, 36, data_start)?
+        port_bytes.write_u16_le(mut cab_vec, 40, 1u16)?
+        port_bytes.write_u16_le(mut cab_vec, 42, tcomp)?
+    }
+    let bscd = std.bytes.Bytes.new()
+    bscd.push_bytes(b"BSCD")
+    bscd.push_u32_le(BSCD_VERSION_1_1)
+    bscd.push_u32_le(0u32)
+    bscd.push_u32_le(1u32)
+    let z16: [u8; 16] = [0u8; 16]
+    bscd.push_bytes(z16)
+    bscd.push_bytes(cab_vec.view_of())
+    std.bytes.Bytes.into_vec(move bscd)
+}
+
+test "lzx uncompressed verbatim aligned e8 bscd and corrupt inputs" {
+    // 1. Uncompressed odd + even blocks + repeat offset R0 update.
+    let w1 = tlw_new()
+    tlw_put(mut w1, 0u32, 1u32) // no E8
+    tlw_put(mut w1, 3u32, 3u32) // uncompressed
+    tlw_put(mut w1, 5u32, 24u32) // odd length 5
+    tlw_align_uncomp(mut w1)
+    w1.out.push_u32_le(2u32) // R0 = 2
+    w1.out.push_u32_le(3u32) // R1 = 3
+    w1.out.push_u32_le(4u32) // R2 = 4
+    w1.out.push_bytes(b"HELLO")
+    w1.out.push_byte(0u8) // odd pad byte
+    // Second block: uncompressed length 4.
+    tlw_put(mut w1, 3u32, 3u32)
+    tlw_put(mut w1, 4u32, 24u32)
+    tlw_align_uncomp(mut w1)
+    w1.out.push_u32_le(1u32)
+    w1.out.push_u32_le(1u32)
+    w1.out.push_u32_le(1u32)
+    w1.out.push_bytes(b"1234")
+    let f1 = tlw_flush(mut w1)
+    let dec1 = LzxDecoder.new(15u32)?
+    assert shader_types.slice_eq(dec1.decode_frame(f1.view_of(), 9u64)?.view_of(), b"HELLO1234")
+
+    // 2. Verbatim block: literals, R0/R1/R2 repeats, secondary length tree, RLE 19, and delta update.
+    // Window 15 -> 30 slots -> main_tree_size = 256 + 240 = 496.
+    let main_sz: u64 = 496u64
+    let prev_m = Vec.zeroed_u8(main_sz)
+    let prev_l = Vec.zeroed_u8(249u64)
+    let m_lens = Vec.zeroed_u8(main_sz)
+    // 8 active symbols of length 3 (complete tree: 8 * 1/8 = 1):
+    // 'A'(65), 'B'(66), 'C'(67), 'D'(68) -> consecutive 4x len 3 exercises pretree code 19!
+    // slot 0 len_hdr 0 (256): repeat R0, len 2
+    // slot 1 len_hdr 1 (265): repeat R1, len 3
+    // slot 3 len_hdr 7 (287): offset 3-2=1, secondary length tree (9 + extra)
+    // slot 4 len_hdr 0 (288): offset 4 + eb(1) - 2 = 2 or 3, len 2
+    m_lens[65] = 3u8
+    m_lens[66] = 3u8
+    m_lens[67] = 3u8
+    m_lens[68] = 3u8
+    m_lens[256] = 3u8
+    m_lens[265] = 3u8
+    m_lens[287] = 3u8
+    m_lens[288] = 3u8
+    let m_codes = tlw_canonical_codes(m_lens.view_of())
+    let l_lens = Vec.zeroed_u8(249u64)
+    // 2 active secondary lengths of length 1: extra 0 (len 9) and extra 2 (len 11).
+    l_lens[0] = 1u8
+    l_lens[2] = 1u8
+    let l_codes = tlw_canonical_codes(l_lens.view_of())
+
+    let w2 = tlw_new()
+    tlw_put(mut w2, 0u32, 1u32) // no E8
+    tlw_put(mut w2, 1u32, 3u32) // verbatim
+    // Output: "ABCD" (4) + slot4(eb=1 -> off=3, len=2 -> "BC", R0=3) + slot0(R0=3, len=2 -> "DB") + slot3(off=1, sec=2 -> 11x'B')
+    // Total = 4 + 2 + 2 + 11 = 19 bytes.
+    tlw_put(mut w2, 19u32, 24u32)
+    tlw_write_lens(mut w2, mut prev_m, m_lens.view_of(), 0u64, 256u64)
+    tlw_write_lens(mut w2, mut prev_m, m_lens.view_of(), 256u64, main_sz)
+    tlw_write_lens(mut w2, mut prev_l, l_lens.view_of(), 0u64, 249u64)
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 65u64)
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 66u64)
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 67u64)
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 68u64)
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 288u64)
+    tlw_put(mut w2, 1u32, 1u32) // off = 4 + 1 - 2 = 3 -> "BC"
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 256u64) // R0=3 -> "DB"
+    tlw_write_sym(mut w2, m_codes.view_of(), m_lens.view_of(), 287u64) // off=1, RLE 'B'
+    tlw_write_sym(mut w2, l_codes.view_of(), l_lens.view_of(), 2u64) // len = 9 + 2 = 11
+    let f2 = tlw_flush(mut w2)
+    let dec2 = LzxDecoder.new(15u32)?
+    assert shader_types.slice_eq(dec2.decode_frame(f2.view_of(), 19u64)?.view_of(), b"ABCDBCDBBBBBBBBBBBB")
+
+    // 3. Aligned-offset block (slot 8: base=16, extra=3 -> aligned tree lookup, off = 16 + 0 + 5 - 2 = 19).
+    let w3 = tlw_new()
+    tlw_put(mut w3, 0u32, 1u32) // no E8
+    // Seed 20 uncompressed bytes "0123456789abcdefghij".
+    tlw_put(mut w3, 3u32, 3u32)
+    tlw_put(mut w3, 20u32, 24u32)
+    tlw_align_uncomp(mut w3)
+    w3.out.push_u32_le(1u32)
+    w3.out.push_u32_le(1u32)
+    w3.out.push_u32_le(1u32)
+    w3.out.push_bytes(b"0123456789abcdefghij")
+    // Aligned block of 3 bytes: slot 8 (256 + 64), len_hdr 1 (len 3) -> sym 321, plus 'Z'(90) unused pad for complete tree.
+    tlw_put(mut w3, 2u32, 3u32)
+    tlw_put(mut w3, 3u32, 24u32)
+    let al_lens: [u8; 8] = [3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8]
+    for i in 0u64..8u64 { tlw_put(mut w3, al_lens[i].to_u32(), 3u32) }
+    let al_codes = tlw_canonical_codes(al_lens)
+    let prev_m3 = Vec.zeroed_u8(main_sz)
+    let prev_l3 = Vec.zeroed_u8(249u64)
+    let m3 = Vec.zeroed_u8(main_sz)
+    m3[90] = 1u8
+    m3[321] = 1u8
+    let m3_codes = tlw_canonical_codes(m3.view_of())
+    let l3 = Vec.zeroed_u8(249u64) // all zeros (empty length tree allowed)
+    tlw_write_lens(mut w3, mut prev_m3, m3.view_of(), 0u64, 256u64)
+    tlw_write_lens(mut w3, mut prev_m3, m3.view_of(), 256u64, main_sz)
+    tlw_write_lens(mut w3, mut prev_l3, l3.view_of(), 0u64, 249u64)
+    tlw_write_sym(mut w3, m3_codes.view_of(), m3.view_of(), 321u64)
+    tlw_write_sym(mut w3, al_codes.view_of(), al_lens, 5u64) // off = 16 + 5 - 2 = 19 -> "123"
+    let f3 = tlw_flush(mut w3)
+    let dec3 = LzxDecoder.new(15u32)?
+    assert shader_types.slice_eq(dec3.decode_frame(f3.view_of(), 23u64)?.view_of(), b"0123456789abcdefghij123")
+
+    // 4. Intel E8 call translation + tail 10 bytes untouched.
+    let raw_e8 = Vec.zeroed_u8(32u64)
+    raw_e8[0] = 0xE8u8
+    port_bytes.write_u32_le(mut raw_e8, 1u64, 0x0000_0100u32)? // pos 0 -> 0x100
+    raw_e8[10] = 0xE8u8
+    port_bytes.write_u32_le(mut raw_e8, 11u64, (-4i32).cast_unsigned())? // pos 10, abs=-4 -> -4 + 0x1000 = 0xFFC
+    raw_e8[25] = 0xE8u8 // inside last 10 bytes (32 - 10 = 22) -> untouched
+    port_bytes.write_u32_le(mut raw_e8, 26u64, 0x0000_0050u32)?
+    let w4 = tlw_new()
+    tlw_put(mut w4, 1u32, 1u32) // E8 enabled
+    tlw_put(mut w4, 0x0000_1000u32, 32u32)
+    tlw_put(mut w4, 3u32, 3u32)
+    tlw_put(mut w4, 32u32, 24u32)
+    tlw_align_uncomp(mut w4)
+    w4.out.push_u32_le(1u32)
+    w4.out.push_u32_le(1u32)
+    w4.out.push_u32_le(1u32)
+    w4.out.push_bytes(raw_e8.view_of())
+    let f4 = tlw_flush(mut w4)
+    let dec4 = LzxDecoder.new(16u32)?
+    let out4 = dec4.decode_frame(f4.view_of(), 32u64)?
+    assert port_bytes.read_u32_le(out4.view_of(), 1u64)? == 0x0000_0100u32
+    assert port_bytes.read_u32_le(out4.view_of(), 11u64)? == 0x0000_0FFCu32
+    assert port_bytes.read_u32_le(out4.view_of(), 26u64)? == 0x0000_0050u32
+
+    // 5. Full BSCD + MSCF CAB LZX-21 archive round-trip via decompress_shaders.
+    provide { port_zlib.Zlib } {
+        let dx9 = [0x00u8, 0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8]
+        let w5 = tlw_new()
+        tlw_put(mut w5, 0u32, 1u32)
+        tlw_put(mut w5, 3u32, 3u32)
+        tlw_put(mut w5, 8u32, 24u32)
+        tlw_align_uncomp(mut w5)
+        w5.out.push_u32_le(1u32)
+        w5.out.push_u32_le(1u32)
+        w5.out.push_u32_le(1u32)
+        w5.out.push_bytes(dx9)
+        let f5 = tlw_flush(mut w5)
+        let bscd_lzx = build_lzx_bscd_single(b"0000", f5.view_of(), 8u16, 0x1503u16)
+        let got = decompress_shaders(bscd_lzx.view_of())?
+        assert got.len() == 1u64
+        assert shader_types.slice_eq(got[0].view_of(), dx9)
+        // Bad LZX window bits (14, 22) and reserved bits rejected.
+        let bad_w = build_lzx_bscd_single(b"0000", f5.view_of(), 8u16, 0x0E03u16)
+        assert (try decompress_shaders(bad_w.view_of())) is .Err(.InvalidInput { .. })
+        let bad_r = build_lzx_bscd_single(b"0000", f5.view_of(), 8u16, 0x9503u16)
+        assert (try decompress_shaders(bad_r.view_of())) is .Err(.InvalidInput { .. })
+    }
+
+    // 6. Corrupt LZX streams: bad window, bad block type, zero size, truncated, oversubscribed tree.
+    assert (try LzxDecoder.new(14u32)) is .Err(.InvalidInput { .. })
+    assert (try LzxDecoder.new(22u32)) is .Err(.InvalidInput { .. })
+    let dec_err = LzxDecoder.new(15u32)?
+    assert (try dec_err.decode_frame(b"", 4u64)) is .Err(.Compression { .. })
+    assert (try dec_err.decode_frame(b"\x00\x00\x00\x00", 4u64)) is .Err(.Compression { .. }) // block_type 0
+    assert (try lzx_huffman_build([1u8, 1u8, 1u8])) is .Err(.Compression { .. }) // oversubscribed
+    assert (try lzx_huffman_build([2u8, 2u8])) is .Err(.Compression { .. }) // incomplete
+    let empty_tree = lzx_huffman_build([0u8, 0u8])?
+    let br_empty = lzx_bits_new()
+    assert (try lzx_huffman_decode(empty_tree, mut br_empty, b"\x00\x00")) is .Err(.Compression { .. })
+}
+
+priv layer TestIncludeResolver: HlslIncludeResolver {
+    fn resolve(is_system: bool, file_name: str, _parent_file: str) -> str fails { ToolError } {
+        if !is_system && file_name == "common.hlsli" {
+            return "#define INC_VAL 42\n"
+        }
+        if is_system && file_name == "sys.hlsli" {
+            return "#define SYS_VAL 7\n"
+        }
+        fail .NotFound { message: "missing $file_name" }
+    }
+}
+
+test "hlsl preprocessor macros conditionals comments pasting stringize and includes" {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("#define ADD(a, b) ((a) + (b))\n")
+    sb.push_str("#define CAT_IMPL(a, b) a ## b\n")
+    sb.push_str("#define CAT(a, b) CAT_IMPL(a, b)\n")
+    sb.push_str("#define STR(x) #x\n")
+    sb.push_str("#define SELF SELF + 1\n")
+    sb.push_str("#define ZERO 0\n")
+    sb.push_str("#if defined(EXT_FLAG) && !defined(MISSING) && (0 || (1 + 2 * 3 == 7)) && !(0 && (1 / 0))\n")
+    sb.push_str("int CAT(var_, EXT_VAL) = ADD(10, 20); // comment\n")
+    sb.push_str("const char* s = STR(hello   world);\n")
+    sb.push_str("int r = SELF;\n")
+    sb.push_str("#elif 1\n")
+    sb.push_str("BAD_BRANCH\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#ifdef ZERO\n")
+    sb.push_str("float kept = 1.0;\n")
+    sb.push_str("#undef ZERO\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#ifndef ZERO\n")
+    sb.push_str("float after_undef = 2.0;\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#pragma pack_matrix(row_major)\n")
+    sb.push_str("#line 100 \"virtual.hlsl\"\n")
+    sb.push_str("int ln = __LINE__;\n")
+    sb.push_str("const char* url = \"http://keep\";\n")
+    sb.push_str("int spl = 3 + \\\n4;\n")
+    sb.push_str("int blk = 1 /* drop me */ + 2;\n")
+    let src = sb.to_str()?
+    let defs = [MacroDefine.flag("EXT_FLAG"), MacroDefine.with_value("EXT_VAL", "9")]
+    let out = preprocess_hlsl(src, "test.hlsl", defs)?
+    assert out.contains("int var_9 = ((10) + (20));")
+    assert out.contains("\"hello world\"")
+    assert out.contains("int r = SELF + 1;")
+    assert !out.contains("BAD_BRANCH")
+    assert !out.contains("// comment")
+    assert out.contains("float kept = 1.0;")
+    assert out.contains("float after_undef = 2.0;")
+    assert out.contains("#pragma pack_matrix(row_major)")
+    assert out.contains("#line 100 \"virtual.hlsl\"")
+    assert out.contains("int ln = 100;")
+    assert out.contains("\"http://keep\"")
+    assert out.contains("int spl = 3 + 4;")
+    assert !out.contains("drop me")
+
+    // Active #include without resolver fails with Unsupported; with resolver succeeds.
+    assert (try preprocess_hlsl("#include \"common.hlsli\"\n", "a.hlsl", [])) is .Err(.Unsupported { .. })
+    let inc_out = provide { TestIncludeResolver } {
+        preprocess_hlsl_with_resolver("#include \"common.hlsli\"\n#include <sys.hlsli>\nint v = INC_VAL + SYS_VAL;\n", "a.hlsl", [])?
+    }
+    assert inc_out.contains("int v = 42 + 7;")
+    assert (try preprocess_hlsl("#if 0\n#error ignored\n#endif\n#error boom\n", "e.hlsl", [])) is .Err(.InvalidInput { .. })
+    assert (try preprocess_hlsl("#if 1 / 0\n#endif\n", "d.hlsl", [])) is .Err(.InvalidInput { .. })
+    assert (try preprocess_hlsl("#if 1\n", "u.hlsl", [])) is .Err(.InvalidInput { .. })
+}
+
+test "sm4/5 disassembly region trace offsets and shex stats scan" {
+    // ps_5_0: dcl_temps 3, mov r0.xyzw, l(1,2,3,4), and r1.x, r0.x, r0.y, ftoi r1.y, r0.z, movc r0.x, r1.x, r0.y, r0.z, ret
+    let code = std.bytes.Bytes.new()
+    code.push_u32_le(0x0000_0050u32)
+    code.push_u32_le(0u32) // patched below
+    // dcl_temps 3 (op 104, len 2)
+    code.push_u32_le((2u32 << 24) | 104u32)
+    code.push_u32_le(3u32)
+    // dcl_input_ps linear sample v0.x (op 98, interp=6, len 3)
+    code.push_u32_le((3u32 << 24) | (6u32 << 11) | 98u32)
+    code.push_u32_le(2u32 | (1u32 << 4) | (1u32 << 12) | (1u32 << 20))
+    code.push_u32_le(0u32)
+    // and r0.x, r0.x, r0.x (op 1, len 7)
+    let r0x = 2u32 | (1u32 << 4) | (0u32 << 12) | (1u32 << 20)
+    code.push_u32_le((7u32 << 24) | 1u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    // ftoi r0.x, r0.x (op 27, len 5)
+    code.push_u32_le((5u32 << 24) | 27u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    // mov r0.x, r0.x (op 54, len 5)
+    code.push_u32_le((5u32 << 24) | 54u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    code.push_u32_le(r0x)
+    code.push_u32_le(0u32)
+    // ret (op 62, len 1)
+    code.push_u32_le((1u32 << 24) | 62u32)
+    let cv = std.bytes.Bytes.into_vec(move code)
+    let cv_words = (cv.len() / 4u64).to_u32()
+    port_bytes.write_u32_le(mut cv, 4u64, cv_words)?
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_SHEX, cv.view_of())?
+    let dxbc = b.finish()?
+
+    let asm = disassemble_shader(
+        dxbc.view_of(),
+        D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING | D3D_DISASM_ENABLE_INSTRUCTION_OFFSET | D3D_DISASM_ENABLE_COLOR_CODE,
+    )?
+    assert asm.contains("ps_5_0")
+    assert asm.contains("dcl_temps")
+    assert asm.contains("and")
+    assert asm.contains("ftoi")
+    assert asm.contains("mov")
+    assert asm.contains("ret")
+    assert asm.contains("Offset: 8")
+    assert asm.contains("<font color")
+
+    let reg = disassemble_shader_region(dxbc.view_of(), D3D_DISASM_INSTRUCTION_ONLY, "", 28u64, 2u64)?
+    assert reg.text.contains("and")
+    assert reg.text.contains("ftoi")
+    assert !reg.text.contains("ps_5_0")
+    assert reg.finish_byte_offset == 76u64
+
+    let offs_exec = get_trace_instruction_offsets(dxbc.view_of(), 0u32, 0u64, 16u64)?
+    assert offs_exec.total_instructions == 4u64
+    assert offs_exec.offsets == [28u64, 56u64, 76u64, 96u64]
+    let offs_all = get_trace_instruction_offsets(dxbc.view_of(), D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE, 0u64, 16u64)?
+    assert offs_all.total_instructions == 6u64
+    assert offs_all.offsets[0] == 8u64
+
+    let refl = reflect_shader(dxbc.view_of())?
+    let .Some(st) = refl.stats else {
+        std.r#test.fail_msg("expected scanned SHEX stats")
+        return
+    }
+    assert st.temp_register_count == 3u32
+    assert st.dcl_count == 2u32
+    assert st.instruction_count == 4u32
+    assert st.bitwise_instruction_count == 1u32
+    assert st.conversion_instruction_count == 1u32
+    assert st.mov_instruction_count == 1u32
+    assert st.is_sample_frequency
+    assert refl.min_feature_level == 0xB000u32
 }

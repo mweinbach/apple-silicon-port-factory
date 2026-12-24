@@ -1,0 +1,1324 @@
+/// Clean-room DXBC SM 4.0/4.1/5.0/5.1 (`SHDR`/`SHEX`) disassembler, instruction
+/// offset scanner (`D3DGetTraceInstructionOffsets`), and bytecode statistics
+/// scanner (supplementing FXC `STAT` chunks).
+///
+/// Opcode, operand, and token-field encodings follow Microsoft's public
+/// MIT-licensed `D3D12TokenizedProgramFormat.hpp` specification.
+namespace shader_tools
+
+/// `D3D_DISASM_ENABLE_COLOR_CODE` (`0x0000_0001`).
+pub const D3D_DISASM_ENABLE_COLOR_CODE: u32 = 0x0000_0001u32
+/// `D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS` (`0x0000_0002`).
+pub const D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS: u32 = 0x0000_0002u32
+/// `D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING` (`0x0000_0004`).
+pub const D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING: u32 = 0x0000_0004u32
+/// `D3D_DISASM_ENABLE_INSTRUCTION_CYCLE` (`0x0000_0008`).
+pub const D3D_DISASM_ENABLE_INSTRUCTION_CYCLE: u32 = 0x0000_0008u32
+/// `D3D_DISASM_DISABLE_DEBUG_INFO` (`0x0000_0010`).
+pub const D3D_DISASM_DISABLE_DEBUG_INFO: u32 = 0x0000_0010u32
+/// `D3D_DISASM_ENABLE_INSTRUCTION_OFFSET` (`0x0000_0020`).
+pub const D3D_DISASM_ENABLE_INSTRUCTION_OFFSET: u32 = 0x0000_0020u32
+/// `D3D_DISASM_INSTRUCTION_ONLY` (`0x0000_0040`).
+pub const D3D_DISASM_INSTRUCTION_ONLY: u32 = 0x0000_0040u32
+/// `D3D_DISASM_PRINT_HEX_LITERALS` (`0x0000_0080`).
+pub const D3D_DISASM_PRINT_HEX_LITERALS: u32 = 0x0000_0080u32
+
+/// `D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE` (`0x0000_0001`).
+pub const D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE: u32 = 0x0000_0001u32
+
+/// Output of `disassemble_shader_region` (`D3DDisassembleRegion`).
+@derive(Eq, Show)
+pub struct DisassembleRegionResult {
+    pub text: str
+    pub finish_byte_offset: u64
+}
+
+/// Output of `get_trace_instruction_offsets` (`D3DGetTraceInstructionOffsets`).
+@derive(Eq, Show)
+pub struct InstructionOffsetsResult {
+    pub total_instructions: u64
+    pub offsets: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv struct ShexInst {
+    word: u64
+    len: u64
+    opcode: u32
+}
+
+priv struct ShexStream {
+    profile: str
+    sm51: bool
+    words: Vec<u32>
+    insts: Vec<ShexInst>
+}
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32, width: u64) {
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((v >> (i.to_u32() * 4u32)) & 0xFu32).to_u64()
+        out.push_byte(HEX_DIGITS[nib])
+    }
+}
+
+priv fn push_hex_u64_min(mut out: std.bytes.Bytes, v: u64, min_width: u64) {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let cur = v
+    loop {
+        buf[n] = HEX_DIGITS[cur & 0xFu64]
+        n += 1u64
+        cur >>= 4
+        if cur == 0u64 { break }
+    }
+    while n < min_width {
+        buf[n] = '0'
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+priv fn is_shex_non_executable(op: u32) -> bool {
+    op == 53u32
+        || (op >= 88u32 && op <= 106u32)
+        || (op >= 113u32 && op <= 116u32)
+        || (op >= 143u32 && op <= 162u32)
+        || op == 206u32
+}
+
+priv fn is_shex_long_opcode(op: u32) -> bool {
+    op == 120u32 || (op >= 144u32 && op <= 146u32) || op == 155u32
+}
+
+priv fn parse_shex_stream(bytes: [u8]) -> ShexStream fails { ToolError } {
+    if bytes.len() < 8u64 || (bytes.len() & 3u64) != 0u64 {
+        fail .InvalidInput { message: "SHDR/SHEX token stream truncated or unaligned" }
+    }
+    let count = bytes.len() / 4u64
+    let declared = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    if declared != count {
+        fail .InvalidInput { message: "SHDR/SHEX declared $declared DWORDs, found $count" }
+    }
+    let ver = std.bytes.load_u32_le(bytes, 0u64)
+    let stage = match ver >> 16 {
+        0u32 => "ps"
+        1u32 => "vs"
+        2u32 => "gs"
+        3u32 => "hs"
+        4u32 => "ds"
+        5u32 => "cs"
+        6u32 => "lib"
+        k => "stage$k"
+    }
+    let major = (ver >> 4) & 0xFu32
+    let minor = ver & 0xFu32
+    let profile = "${stage}_${major}_${minor}"
+    let sm51 = major == 5u32 && minor >= 1u32
+    let words: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        words.push(std.bytes.load_u32_le(bytes, i * 4u64))
+    }
+    let insts: Vec<ShexInst> = []
+    let w: u64 = 2u64
+    while w < count {
+        let tok = words[w]
+        let op = tok & 0x7FFu32
+        let is_long = op == 53u32 || ((tok >> 31) != 0u32 && is_shex_long_opcode(op))
+        let len: u64 = if is_long {
+            if w + 1u64 < count { words[w + 1u64].to_u64() } else { 0u64 }
+        } else {
+            ((tok >> 24) & 0x7Fu32).to_u64()
+        }
+        let min_len: u64 = if is_long { 2u64 } else { 1u64 }
+        if len < min_len || len > count - w {
+            fail .InvalidInput { message: "SHDR/SHEX invalid instruction length $len at word $w" }
+        }
+        insts.push(ShexInst { word: w, len, opcode: op })
+        w += len
+    }
+    ShexStream { profile, sm51, words, insts }
+}
+
+priv fn opcode_name(op: u32) -> str {
+    match op {
+        0u32 => "add"
+        1u32 => "and"
+        2u32 => "break"
+        3u32 => "breakc"
+        4u32 => "call"
+        5u32 => "callc"
+        6u32 => "case"
+        7u32 => "continue"
+        8u32 => "continuec"
+        9u32 => "cut"
+        10u32 => "default"
+        11u32 => "deriv_rtx"
+        12u32 => "deriv_rty"
+        13u32 => "discard"
+        14u32 => "div"
+        15u32 => "dp2"
+        16u32 => "dp3"
+        17u32 => "dp4"
+        18u32 => "else"
+        19u32 => "emit"
+        20u32 => "emitThenCut"
+        21u32 => "endif"
+        22u32 => "endloop"
+        23u32 => "endswitch"
+        24u32 => "eq"
+        25u32 => "exp"
+        26u32 => "frc"
+        27u32 => "ftoi"
+        28u32 => "ftou"
+        29u32 => "ge"
+        30u32 => "iadd"
+        31u32 => "if"
+        32u32 => "ieq"
+        33u32 => "ige"
+        34u32 => "ilt"
+        35u32 => "imad"
+        36u32 => "imax"
+        37u32 => "imin"
+        38u32 => "imul"
+        39u32 => "ine"
+        40u32 => "ineg"
+        41u32 => "ishl"
+        42u32 => "ishr"
+        43u32 => "itof"
+        44u32 => "label"
+        45u32 => "ld"
+        46u32 => "ld_ms"
+        47u32 => "log"
+        48u32 => "loop"
+        49u32 => "lt"
+        50u32 => "mad"
+        51u32 => "min"
+        52u32 => "max"
+        53u32 => "customdata"
+        54u32 => "mov"
+        55u32 => "movc"
+        56u32 => "mul"
+        57u32 => "ne"
+        58u32 => "nop"
+        59u32 => "not"
+        60u32 => "or"
+        61u32 => "resinfo"
+        62u32 => "ret"
+        63u32 => "retc"
+        64u32 => "round_ne"
+        65u32 => "round_ni"
+        66u32 => "round_pi"
+        67u32 => "round_z"
+        68u32 => "rsq"
+        69u32 => "sample"
+        70u32 => "sample_c"
+        71u32 => "sample_c_lz"
+        72u32 => "sample_l"
+        73u32 => "sample_d"
+        74u32 => "sample_b"
+        75u32 => "sqrt"
+        76u32 => "switch"
+        77u32 => "sincos"
+        78u32 => "udiv"
+        79u32 => "ult"
+        80u32 => "uge"
+        81u32 => "umul"
+        82u32 => "umad"
+        83u32 => "umax"
+        84u32 => "umin"
+        85u32 => "ushr"
+        86u32 => "utof"
+        87u32 => "xor"
+        88u32 => "dcl_resource"
+        89u32 => "dcl_constantbuffer"
+        90u32 => "dcl_sampler"
+        91u32 => "dcl_indexrange"
+        92u32 => "dcl_outputtopology"
+        93u32 => "dcl_inputprimitive"
+        94u32 => "dcl_maxout"
+        95u32 => "dcl_input"
+        96u32 => "dcl_input_sgv"
+        97u32 => "dcl_input_siv"
+        98u32 => "dcl_input_ps"
+        99u32 => "dcl_input_ps_sgv"
+        100u32 => "dcl_input_ps_siv"
+        101u32 => "dcl_output"
+        102u32 => "dcl_output_sgv"
+        103u32 => "dcl_output_siv"
+        104u32 => "dcl_temps"
+        105u32 => "dcl_indexableTemp"
+        106u32 => "dcl_globalFlags"
+        108u32 => "lod"
+        109u32 => "gather4"
+        110u32 => "samplepos"
+        111u32 => "sampleinfo"
+        113u32 => "hs_decls"
+        114u32 => "hs_control_point_phase"
+        115u32 => "hs_fork_phase"
+        116u32 => "hs_join_phase"
+        117u32 => "emit_stream"
+        118u32 => "cut_stream"
+        119u32 => "emitThenCut_stream"
+        120u32 => "fcall"
+        121u32 => "bufinfo"
+        122u32 => "deriv_rtx_coarse"
+        123u32 => "deriv_rtx_fine"
+        124u32 => "deriv_rty_coarse"
+        125u32 => "deriv_rty_fine"
+        126u32 => "gather4_c"
+        127u32 => "gather4_po"
+        128u32 => "gather4_po_c"
+        129u32 => "rcp"
+        130u32 => "f32tof16"
+        131u32 => "f16tof32"
+        132u32 => "uaddc"
+        133u32 => "usubb"
+        134u32 => "countbits"
+        135u32 => "firstbit_hi"
+        136u32 => "firstbit_lo"
+        137u32 => "firstbit_shi"
+        138u32 => "ubfe"
+        139u32 => "ibfe"
+        140u32 => "bfi"
+        141u32 => "bfrev"
+        142u32 => "swapc"
+        143u32 => "dcl_stream"
+        144u32 => "dcl_function_body"
+        145u32 => "dcl_function_table"
+        146u32 => "dcl_interface"
+        147u32 => "dcl_input_control_point_count"
+        148u32 => "dcl_output_control_point_count"
+        149u32 => "dcl_tessellator_domain"
+        150u32 => "dcl_tessellator_partitioning"
+        151u32 => "dcl_tessellator_output_primitive"
+        152u32 => "dcl_hs_max_tessfactor"
+        153u32 => "dcl_hs_fork_phase_instance_count"
+        154u32 => "dcl_hs_join_phase_instance_count"
+        155u32 => "dcl_thread_group"
+        156u32 => "dcl_uav_typed"
+        157u32 => "dcl_uav_raw"
+        158u32 => "dcl_uav_structured"
+        159u32 => "dcl_tgsm_raw"
+        160u32 => "dcl_tgsm_structured"
+        161u32 => "dcl_resource_raw"
+        162u32 => "dcl_resource_structured"
+        163u32 => "ld_uav_typed"
+        164u32 => "store_uav_typed"
+        165u32 => "ld_raw"
+        166u32 => "store_raw"
+        167u32 => "ld_structured"
+        168u32 => "store_structured"
+        169u32 => "atomic_and"
+        170u32 => "atomic_or"
+        171u32 => "atomic_xor"
+        172u32 => "atomic_cmp_store"
+        173u32 => "atomic_iadd"
+        174u32 => "atomic_imax"
+        175u32 => "atomic_imin"
+        176u32 => "atomic_umax"
+        177u32 => "atomic_umin"
+        178u32 => "imm_atomic_alloc"
+        179u32 => "imm_atomic_consume"
+        180u32 => "imm_atomic_iadd"
+        181u32 => "imm_atomic_and"
+        182u32 => "imm_atomic_or"
+        183u32 => "imm_atomic_xor"
+        184u32 => "imm_atomic_exch"
+        185u32 => "imm_atomic_cmp_exch"
+        186u32 => "imm_atomic_imax"
+        187u32 => "imm_atomic_imin"
+        188u32 => "imm_atomic_umax"
+        189u32 => "imm_atomic_umin"
+        190u32 => "sync"
+        191u32 => "dadd"
+        192u32 => "dmax"
+        193u32 => "dmin"
+        194u32 => "dmul"
+        195u32 => "deq"
+        196u32 => "dge"
+        197u32 => "dlt"
+        198u32 => "dne"
+        199u32 => "dmov"
+        200u32 => "dmovc"
+        201u32 => "dtof"
+        202u32 => "ftod"
+        203u32 => "eval_snapped"
+        204u32 => "eval_sample_index"
+        205u32 => "eval_centroid"
+        206u32 => "dcl_gsinstances"
+        207u32 => "abort"
+        208u32 => "debugbreak"
+        210u32 => "ddiv"
+        211u32 => "dfma"
+        212u32 => "drcp"
+        213u32 => "msad"
+        214u32 => "dtoi"
+        215u32 => "dtou"
+        216u32 => "itod"
+        217u32 => "utod"
+        219u32 => "gather4_s"
+        220u32 => "gather4_c_s"
+        221u32 => "gather4_po_s"
+        222u32 => "gather4_po_c_s"
+        223u32 => "ld_s"
+        224u32 => "ld_ms_s"
+        225u32 => "ld_uav_typed_s"
+        226u32 => "ld_raw_s"
+        227u32 => "ld_structured_s"
+        228u32 => "sample_l_s"
+        229u32 => "sample_c_lz_s"
+        230u32 => "sample_cl_s"
+        231u32 => "sample_b_cl_s"
+        232u32 => "sample_d_cl_s"
+        233u32 => "sample_c_cl_s"
+        234u32 => "check_access_fully_mapped"
+        _ => "op_$op"
+    }
+}
+
+priv fn opcode_has_test_bool(op: u32) -> bool {
+    op == 3u32 || op == 5u32 || op == 8u32 || op == 13u32 || op == 31u32 || op == 63u32
+}
+
+priv fn opcode_can_saturate(op: u32) -> bool {
+    match op {
+        0u32 | 11u32 | 12u32 | 14u32 | 15u32 | 16u32 | 17u32 | 25u32 | 26u32
+        | 43u32 | 47u32 | 50u32 | 51u32 | 52u32 | 54u32 | 55u32 | 56u32
+        | 64u32 | 65u32 | 66u32 | 67u32 | 68u32 | 75u32 | 77u32 | 86u32
+        | 122u32 | 123u32 | 124u32 | 125u32 | 129u32 | 131u32 => true
+        _ => false
+    }
+}
+
+priv fn res_dim_name(dim: u32) -> str {
+    match dim {
+        1u32 => "buffer"
+        2u32 => "texture1d"
+        3u32 => "texture2d"
+        4u32 => "texture2dms"
+        5u32 => "texture3d"
+        6u32 => "texturecube"
+        7u32 => "texture1darray"
+        8u32 => "texture2darray"
+        9u32 => "texture2dmsarray"
+        10u32 => "texturecubearray"
+        11u32 => "raw_buffer"
+        12u32 => "structured_buffer"
+        _ => "unknown"
+    }
+}
+
+priv fn ret_type_name(rt: u32) -> str {
+    match rt {
+        1u32 => "unorm"
+        2u32 => "snorm"
+        3u32 => "sint"
+        4u32 => "uint"
+        5u32 => "float"
+        6u32 => "mixed"
+        7u32 => "double"
+        8u32 => "continued"
+        _ => "unknown"
+    }
+}
+
+priv fn interp_mode_name(mode: u32) -> str {
+    match mode {
+        1u32 => "constant"
+        2u32 => "linear"
+        3u32 => "linear centroid"
+        4u32 => "linear noperspective"
+        5u32 => "linear noperspective centroid"
+        6u32 => "linear sample"
+        7u32 => "linear noperspective sample"
+        _ => "undefined"
+    }
+}
+
+priv fn prim_name(p: u32) -> str {
+    match p {
+        1u32 => "point"
+        2u32 => "line"
+        3u32 => "triangle"
+        6u32 => "lineadj"
+        7u32 => "triangleadj"
+        _ => if p >= 8u32 && p <= 39u32 { "${p - 7u32}_control_point_patch" } else { "undefined" }
+    }
+}
+
+priv fn topo_name(t: u32) -> str {
+    match t {
+        1u32 => "pointlist"
+        2u32 => "linelist"
+        3u32 => "linestrip"
+        4u32 => "trianglelist"
+        5u32 => "trianglestrip"
+        10u32 => "linelistadj"
+        11u32 => "linestripadj"
+        12u32 => "trianglelistadj"
+        13u32 => "trianglestripadj"
+        _ => "undefined"
+    }
+}
+
+priv fn tess_domain_name(d: u32) -> str {
+    match d {
+        1u32 => "domain_isoline"
+        2u32 => "domain_tri"
+        3u32 => "domain_quad"
+        _ => "domain_undefined"
+    }
+}
+
+priv fn tess_part_name(p: u32) -> str {
+    match p {
+        1u32 => "partitioning_integer"
+        2u32 => "partitioning_pow2"
+        3u32 => "partitioning_fractional_odd"
+        4u32 => "partitioning_fractional_even"
+        _ => "partitioning_undefined"
+    }
+}
+
+priv fn tess_out_prim_name(p: u32) -> str {
+    match p {
+        1u32 => "output_point"
+        2u32 => "output_line"
+        3u32 => "output_triangle_cw"
+        4u32 => "output_triangle_ccw"
+        _ => "output_undefined"
+    }
+}
+
+priv fn sys_name_str(sv: u32) -> str {
+    match sv {
+        1u32 => "position"
+        2u32 => "clip_distance"
+        3u32 => "cull_distance"
+        4u32 => "rendertarget_array_index"
+        5u32 => "viewport_array_index"
+        6u32 => "vertex_id"
+        7u32 => "primitive_id"
+        8u32 => "instance_id"
+        9u32 => "is_front_face"
+        10u32 => "sampleIndex"
+        _ => "sv_$sv"
+    }
+}
+
+priv fn reg_prefix(ty: u32) -> str {
+    match ty {
+        0u32 => "r"
+        1u32 => "v"
+        2u32 => "o"
+        3u32 => "x"
+        6u32 => "s"
+        7u32 => "t"
+        8u32 => "cb"
+        9u32 => "icb"
+        10u32 => "l"
+        11u32 => "vPrim"
+        12u32 => "oDepth"
+        13u32 => "null"
+        14u32 => "rasterizer"
+        15u32 => "oMask"
+        16u32 => "m"
+        17u32 => "fb"
+        18u32 => "ft"
+        19u32 => "fp"
+        20u32 => "this"
+        21u32 => "this"
+        22u32 => "vThreadID"
+        23u32 => "vThreadGroupID"
+        24u32 => "vThreadIDInGroup"
+        25u32 => "vCoverage"
+        26u32 => "oDepth"
+        27u32 => "vOutputControlPointID"
+        28u32 => "vForkInstanceID"
+        29u32 => "vJoinInstanceID"
+        30u32 => "u"
+        31u32 => "g"
+        32u32 => "vThreadIDInGroupFlattened"
+        33u32 => "vGSInstanceID"
+        34u32 => "vCycleCounter"
+        35u32 => "vDomain"
+        36u32 => "vCoverageMask"
+        37u32 => "oStencilRef"
+        38u32 => "oDepthGE"
+        39u32 => "oDepthLE"
+        40u32 => "vInnerCoverage"
+        _ => "reg${ty}_"
+    }
+}
+
+priv fn lane_char(i: u32) -> u8 {
+    match i & 3u32 {
+        0u32 => 'x'
+        1u32 => 'y'
+        2u32 => 'z'
+        _ => 'w'
+    }
+}
+
+priv fn push_lit_u32(mut out: std.bytes.Bytes, bits: u32, hex_only: bool) {
+    if hex_only {
+        out.push_str("0x")
+        push_hex_u32(mut out, bits, 8u64)
+        return
+    }
+    let exp = (bits >> 23) & 0xFFu32
+    if bits == 0u32 {
+        out.push_str("0.000000")
+    } else if exp >= 100u32 && exp <= 156u32 {
+        let f = std.f32.from_bits(bits)
+        out.push_str(std.text.show(f))
+    } else if bits < 10_000u32 {
+        out.push_u64(bits.to_u64())
+    } else if bits >= 0xFFFF_D8F0u32 {
+        out.push_i64(bits.cast_signed().to_i64())
+    } else {
+        out.push_str("0x")
+        push_hex_u32(mut out, bits, 8u64)
+    }
+}
+
+@derive(Copy)
+priv struct DisCursor {
+    pos: u64
+    end: u64
+}
+
+priv fn dis_format_operand(
+    mut out: std.bytes.Bytes,
+    words: [u32],
+    mut cur: DisCursor,
+    hex_only: bool,
+    depth: u64,
+) -> bool {
+    if cur.pos >= cur.end || depth > 4u64 {
+        return false
+    }
+    let tok = words[cur.pos]
+    cur.pos += 1u64
+    let num_comp = tok & 3u32
+    let sel_mode = (tok >> 2) & 3u32
+    let sel_bits = (tok >> 4) & 0xFFu32
+    let reg_ty = (tok >> 12) & 0xFFu32
+    let idx_dim = (tok >> 20) & 3u32
+    let extended = (tok >> 31) != 0u32
+
+    let mod_bits: u32 = 0u32
+    let has_ext = extended
+    while has_ext && cur.pos < cur.end {
+        let ext = words[cur.pos]
+        cur.pos += 1u64
+        if (ext & 0x3Fu32) == 1u32 {
+            mod_bits = (ext >> 6) & 3u32
+        }
+        has_ext = (ext >> 31) != 0u32
+    }
+
+    // Immediate 32-bit literal (`l(...)`).
+    if reg_ty == 4u32 {
+        let count: u64 = if num_comp == 2u32 { 4u64 } else { 1u64 }
+        if cur.pos + count > cur.end { return false }
+        out.push_str("l(")
+        for i in 0u64..count {
+            if i > 0u64 { out.push_str(", ") }
+            push_lit_u32(mut out, words[cur.pos], hex_only)
+            cur.pos += 1u64
+        }
+        out.push_byte(')')
+        return true
+    }
+    // Immediate 64-bit literal (`d(...)`).
+    if reg_ty == 5u32 {
+        let count: u64 = if num_comp == 2u32 { 4u64 } else { 2u64 }
+        if cur.pos + count > cur.end { return false }
+        out.push_str("d(")
+        let i: u64 = 0u64
+        while i + 1u64 < count {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str("0x")
+            push_hex_u32(mut out, words[cur.pos + 1u64], 8u64)
+            push_hex_u32(mut out, words[cur.pos], 8u64)
+            cur.pos += 2u64
+            i += 2u64
+        }
+        out.push_byte(')')
+        return true
+    }
+
+    if mod_bits == 1u32 { out.push_byte('-') }
+    else if mod_bits == 2u32 { out.push_byte('|') }
+    else if mod_bits == 3u32 { out.push_str("-|") }
+
+    out.push_str(reg_prefix(reg_ty))
+    for d in 0u32..idx_dim {
+        let rep = (tok >> (22u32 + d * 3u32)) & 7u32
+        let bracket = d > 0u32 || reg_ty == 9u32
+        if bracket { out.push_byte('[') }
+        match rep {
+            0u32 => {
+                if cur.pos >= cur.end { return false }
+                out.push_u64(words[cur.pos].to_u64())
+                cur.pos += 1u64
+            }
+            1u32 => {
+                if cur.pos + 2u64 > cur.end { return false }
+                out.push_str("0x")
+                push_hex_u32(mut out, words[cur.pos + 1u64], 8u64)
+                push_hex_u32(mut out, words[cur.pos], 8u64)
+                cur.pos += 2u64
+            }
+            2u32 => {
+                if !dis_format_operand(mut out, words, mut cur, hex_only, depth + 1u64) { return false }
+            }
+            3u32 => {
+                if cur.pos >= cur.end { return false }
+                let imm = words[cur.pos]
+                cur.pos += 1u64
+                if !dis_format_operand(mut out, words, mut cur, hex_only, depth + 1u64) { return false }
+                out.push_str(" + ")
+                out.push_u64(imm.to_u64())
+            }
+            _ => {
+                out.push_byte('?')
+            }
+        }
+        if bracket { out.push_byte(']') }
+    }
+
+    if num_comp == 2u32 && reg_ty != 13u32 {
+        if sel_mode == 0u32 {
+            let mask = sel_bits & 0xFu32
+            if mask != 0u32 {
+                out.push_byte('.')
+                if (mask & 1u32) != 0u32 { out.push_byte('x') }
+                if (mask & 2u32) != 0u32 { out.push_byte('y') }
+                if (mask & 4u32) != 0u32 { out.push_byte('z') }
+                if (mask & 8u32) != 0u32 { out.push_byte('w') }
+            }
+        } else if sel_mode == 1u32 {
+            out.push_byte('.')
+            out.push_byte(lane_char(sel_bits))
+            out.push_byte(lane_char(sel_bits >> 2))
+            out.push_byte(lane_char(sel_bits >> 4))
+            out.push_byte(lane_char(sel_bits >> 6))
+        } else if sel_mode == 2u32 {
+            out.push_byte('.')
+            out.push_byte(lane_char(sel_bits))
+        }
+    }
+
+    if mod_bits == 2u32 || mod_bits == 3u32 { out.push_byte('|') }
+    true
+}
+
+priv fn push_colored(mut out: std.bytes.Bytes, color_on: bool, hex_color: str, text: str) {
+    if color_on {
+        out.push_str("<font color = \"#")
+        out.push_str(hex_color)
+        out.push_str("\">")
+        out.push_str(text)
+        out.push_str("</font>")
+    } else {
+        out.push_str(text)
+    }
+}
+
+priv fn dis_format_instruction(
+    mut out: std.bytes.Bytes,
+    words: [u32],
+    inst: ShexInst,
+    sm51: bool,
+    flags: u32,
+) {
+    let color = (flags & D3D_DISASM_ENABLE_COLOR_CODE) != 0u32
+    let hex_only = (flags & D3D_DISASM_PRINT_HEX_LITERALS) != 0u32
+    let tok = words[inst.word]
+    let op = inst.opcode
+    let end = inst.word + inst.len
+
+    if op == 53u32 {
+        let cls = (tok >> 11) & 0xFFFFu32
+        if cls == 3u32 {
+            push_colored(mut out, color, "e0e0e0", "dcl_immediateConstantBuffer")
+            out.push_str(" { ... }")
+        } else {
+            push_colored(mut out, color, "a0a0a0", "// customdata")
+            out.push_str(" class=")
+            out.push_u64(cls.to_u64())
+            out.push_str(" words=")
+            out.push_u64(inst.len)
+        }
+        return
+    }
+
+    let mnemonic = std.bytes.Bytes.new()
+    mnemonic.push_str(opcode_name(op))
+    if opcode_can_saturate(op) && (tok & (1u32 << 13)) != 0u32 {
+        mnemonic.push_str("_sat")
+    }
+    if opcode_has_test_bool(op) {
+        if (tok & (1u32 << 18)) != 0u32 {
+            mnemonic.push_str("_nz")
+        } else {
+            mnemonic.push_str("_z")
+        }
+    }
+    if op == 190u32 {
+        // sync flags (bits 11..14)
+        let sf = (tok >> 11) & 0xFu32
+        if (sf & 8u32) != 0u32 { mnemonic.push_str("_uglobal") }
+        if (sf & 4u32) != 0u32 { mnemonic.push_str("_ugroup") }
+        if (sf & 2u32) != 0u32 { mnemonic.push_str("_g") }
+        if (sf & 1u32) != 0u32 { mnemonic.push_str("_t") }
+    }
+    if op == 88u32 || op == 156u32 {
+        let dim = (tok >> 11) & 0x1Fu32
+        mnemonic.push_byte('_')
+        mnemonic.push_str(res_dim_name(dim))
+    }
+
+    let cur = DisCursor { pos: inst.word + 1u64, end }
+    if (tok >> 31) != 0u32 && is_shex_long_opcode(op) {
+        cur.pos += 1u64
+    } else if (tok >> 31) != 0u32 {
+        let more = true
+        while more && cur.pos < end {
+            let ext = words[cur.pos]
+            cur.pos += 1u64
+            let ety = ext & 0x3Fu32
+            if ety == 1u32 {
+                // Sample offset aoffimmi(u, v, w) (signed 4-bit fields)
+                let u_raw = (ext >> 9) & 0xFu32
+                let v_raw = (ext >> 13) & 0xFu32
+                let w_raw = (ext >> 17) & 0xFu32
+                let u_s = if u_raw >= 8u32 { u_raw.to_i64() - 16i64 } else { u_raw.to_i64() }
+                let v_s = if v_raw >= 8u32 { v_raw.to_i64() - 16i64 } else { v_raw.to_i64() }
+                let w_s = if w_raw >= 8u32 { w_raw.to_i64() - 16i64 } else { w_raw.to_i64() }
+                mnemonic.push_str("_aoffimmi(")
+                mnemonic.push_i64(u_s)
+                mnemonic.push_byte(',')
+                mnemonic.push_i64(v_s)
+                mnemonic.push_byte(',')
+                mnemonic.push_i64(w_s)
+                mnemonic.push_byte(')')
+            } else if ety == 2u32 {
+                let rdim = (ext >> 6) & 0x1Fu32
+                mnemonic.push_str("_indexable(")
+                mnemonic.push_str(res_dim_name(rdim))
+                mnemonic.push_byte(')')
+            }
+            more = (ext >> 31) != 0u32
+        }
+    }
+
+    let mn_str = try { std.bytes.Bytes.into_str(move mnemonic)? } catch { std.Malformed { .. } => "op" }
+    push_colored(mut out, color, "ffff40", mn_str)
+
+    // Special declaration payloads.
+    if op == 104u32 && cur.pos < end {
+        out.push_byte(' ')
+        out.push_u64(words[cur.pos].to_u64())
+        return
+    }
+    if op == 155u32 && cur.pos + 3u64 <= end {
+        out.push_byte(' ')
+        out.push_u64(words[cur.pos].to_u64())
+        out.push_str(", ")
+        out.push_u64(words[cur.pos + 1u64].to_u64())
+        out.push_str(", ")
+        out.push_u64(words[cur.pos + 2u64].to_u64())
+        return
+    }
+    if op == 93u32 {
+        out.push_byte(' ')
+        out.push_str(prim_name((tok >> 11) & 0x3Fu32))
+        return
+    }
+    if op == 92u32 {
+        out.push_byte(' ')
+        out.push_str(topo_name((tok >> 11) & 0x3Fu32))
+        return
+    }
+    if (op == 94u32 || op == 206u32 || op == 153u32 || op == 154u32) && cur.pos < end {
+        out.push_byte(' ')
+        out.push_u64(words[cur.pos].to_u64())
+        return
+    }
+    if op == 147u32 || op == 148u32 {
+        out.push_byte(' ')
+        out.push_u64(((tok >> 11) & 0x3Fu32).to_u64())
+        return
+    }
+    if op == 149u32 {
+        out.push_byte(' ')
+        out.push_str(tess_domain_name((tok >> 11) & 3u32))
+        return
+    }
+    if op == 150u32 {
+        out.push_byte(' ')
+        out.push_str(tess_part_name((tok >> 11) & 7u32))
+        return
+    }
+    if op == 151u32 {
+        out.push_byte(' ')
+        out.push_str(tess_out_prim_name((tok >> 11) & 7u32))
+        return
+    }
+    if op == 152u32 && cur.pos < end {
+        out.push_str(" l(")
+        push_lit_u32(mut out, words[cur.pos], hex_only)
+        out.push_byte(')')
+        return
+    }
+    if op == 106u32 {
+        let gf = (tok >> 11) & 0xFFu32
+        out.push_str(" 0x")
+        push_hex_u64_min(mut out, gf.to_u64(), 1u64)
+        return
+    }
+    if op == 146u32 && cur.pos + 3u64 <= end {
+        let fid = words[cur.pos]
+        let ncalls = words[cur.pos + 1u64]
+        let packed = words[cur.pos + 2u64]
+        let arr_len = packed & 0xFFFFu32
+        let tbl_cnt = packed >> 16
+        out.push_str(" fp")
+        out.push_u64(fid.to_u64())
+        out.push_byte('[')
+        out.push_u64(arr_len.to_u64())
+        out.push_str("][")
+        out.push_u64(ncalls.to_u64())
+        out.push_str("] = { tables: ")
+        out.push_u64(tbl_cnt.to_u64())
+        out.push_str(" }")
+        return
+    }
+    if (op == 98u32 || op == 99u32 || op == 100u32) {
+        out.push_byte(' ')
+        out.push_str(interp_mode_name((tok >> 11) & 0xFu32))
+        out.push_byte(' ')
+        let _ = dis_format_operand(mut out, words, mut cur, hex_only, 0u64)
+        if (op == 99u32 || op == 100u32) && cur.pos < end {
+            out.push_str(", ")
+            out.push_str(sys_name_str(words[cur.pos]))
+        }
+        return
+    }
+    if op == 96u32 || op == 97u32 || op == 102u32 || op == 103u32 {
+        out.push_byte(' ')
+        let _ = dis_format_operand(mut out, words, mut cur, hex_only, 0u64)
+        if cur.pos < end {
+            out.push_str(", ")
+            out.push_str(sys_name_str(words[cur.pos]))
+        }
+        return
+    }
+    if op == 88u32 || op == 156u32 {
+        let op_buf = std.bytes.Bytes.new()
+        let _ = dis_format_operand(mut op_buf, words, mut cur, hex_only, 0u64)
+        if cur.pos < end {
+            let rt = words[cur.pos]
+            cur.pos += 1u64
+            out.push_byte(' ')
+            out.push_str(ret_type_name(rt & 0xFu32))
+        }
+        out.push_byte(' ')
+        out.push_bytes(op_buf.view_of())
+        if sm51 && cur.pos < end {
+            out.push_str(", space=")
+            out.push_u64(words[cur.pos].to_u64())
+        }
+        return
+    }
+    if op == 89u32 {
+        out.push_byte(' ')
+        let _ = dis_format_operand(mut out, words, mut cur, hex_only, 0u64)
+        let acc = (tok >> 11) & 1u32
+        out.push_str(if acc == 1u32 { ", dynamicIndexed" } else { ", immediateIndexed" })
+        if sm51 && cur.pos < end {
+            out.push_str(", space=")
+            out.push_u64(words[cur.pos].to_u64())
+        }
+        return
+    }
+    if op == 90u32 {
+        out.push_byte(' ')
+        let _ = dis_format_operand(mut out, words, mut cur, hex_only, 0u64)
+        let mode = (tok >> 11) & 0xFu32
+        out.push_str(if mode == 1u32 { ", mode_comparison" } else if mode == 2u32 { ", mode_mono" } else { ", mode_default" })
+        if sm51 && cur.pos < end {
+            out.push_str(", space=")
+            out.push_u64(words[cur.pos].to_u64())
+        }
+        return
+    }
+
+    // Generic operand list.
+    let first = true
+    while cur.pos < end {
+        let saved = cur.pos
+        let op_buf = std.bytes.Bytes.new()
+        if !dis_format_operand(mut op_buf, words, mut cur, hex_only, 0u64) || cur.pos == saved {
+            break
+        }
+        if first {
+            out.push_byte(' ')
+            first = false
+        } else {
+            out.push_str(", ")
+        }
+        out.push_bytes(op_buf.view_of())
+    }
+}
+
+priv fn extract_shex_bytes(c: dxbc_core.Container) -> [u8] from { c } fails { ToolError } {
+    if c.shex() is .Some(b) {
+        return b
+    }
+    if c.shdr() is .Some(b) {
+        return b
+    }
+    if c.dxil().is_some() {
+        fail .Unsupported { message: "DXIL SM 6.x disassembly is not implemented" }
+    }
+    fail .InvalidInput { message: "DXBC container has no SHDR or SHEX program chunk" }
+}
+
+priv fn push_disasm_header(mut out: std.bytes.Bytes, c: dxbc_core.Container, flags: u32, comments: str) {
+    if (flags & D3D_DISASM_INSTRUCTION_ONLY) != 0u32 {
+        return
+    }
+    out.push_str("//\n// Generated by port-factory clean-room shader-tools\n//\n")
+    if !comments.is_empty() {
+        let cr: [u8] = comments
+        out.push_str("// ")
+        for i in 0u64..cr.len() {
+            let b = cr[i]
+            out.push_byte(b)
+            if b == '\n' && i + 1u64 < cr.len() {
+                out.push_str("// ")
+            }
+        }
+        if cr[cr.len() - 1u64] != '\n' {
+            out.push_byte('\n')
+        }
+        out.push_str("//\n")
+    }
+    if (flags & D3D_DISASM_DISABLE_DEBUG_INFO) != 0u32 {
+        return
+    }
+    let show_defaults = (flags & D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS) != 0u32
+    if c.part(dxbc_core.FOURCC_RDEF) is .Some(rdef_bytes) {
+        if (try parse_rdef_chunk_full(rdef_bytes)) is .Ok(rdef) {
+            if !rdef.constant_buffers.is_empty() {
+                out.push_str("// Buffer Definitions:\n//\n")
+                for cb in rdef.constant_buffers {
+                    out.push_str("// cbuffer ")
+                    out.push_str(cb.name)
+                    out.push_str("\n// {\n")
+                    for v in cb.variables {
+                        out.push_str("//   ")
+                        out.push_str(v.type_name)
+                        out.push_byte(' ')
+                        out.push_str(v.name)
+                        out.push_str("; // Offset: ")
+                        out.push_u64(v.start_offset.to_u64())
+                        out.push_str(" Size: ")
+                        out.push_u64(v.size.to_u64())
+                        if show_defaults && !v.default_value.is_empty() {
+                            out.push_str(" Default: 0x")
+                            let lim = std.num.min(v.default_value.len(), 16u64)
+                            for di in 0u64..lim {
+                                let b = v.default_value[di]
+                                out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+                                out.push_byte(HEX_DIGITS[(b & 0xFu8).to_u64()])
+                            }
+                        }
+                        out.push_byte('\n')
+                    }
+                    out.push_str("// }\n//\n")
+                }
+            }
+            if !rdef.bindings.is_empty() {
+                out.push_str("// Resource Bindings:\n//\n")
+                for b in rdef.bindings {
+                    out.push_str("//   ")
+                    out.push_str(b.name)
+                    out.push_str(" (bind=")
+                    out.push_u64(b.bind_point.to_u64())
+                    out.push_str(", count=")
+                    out.push_u64(b.bind_count.to_u64())
+                    if b.space != 0u32 {
+                        out.push_str(", space=")
+                        out.push_u64(b.space.to_u64())
+                    }
+                    out.push_str(")\n")
+                }
+                out.push_str("//\n")
+            }
+        }
+    }
+    if (try dxbc_core.read_signature(c, .Input)) is .Ok(ins) && !ins.is_empty() {
+        out.push_str("// Input signature:\n")
+        for p in ins {
+            out.push_str("//   ")
+            out.push_str(p.semantic_name)
+            out.push_u64(p.semantic_index.to_u64())
+            out.push_str(" r")
+            out.push_u64(p.register.to_u64())
+            out.push_byte('\n')
+        }
+        out.push_str("//\n")
+    }
+    if (try dxbc_core.read_signature(c, .Output)) is .Ok(outs) && !outs.is_empty() {
+        out.push_str("// Output signature:\n")
+        for p in outs {
+            out.push_str("//   ")
+            out.push_str(p.semantic_name)
+            out.push_u64(p.semantic_index.to_u64())
+            out.push_str(" o")
+            out.push_u64(p.register.to_u64())
+            out.push_byte('\n')
+        }
+        out.push_str("//\n")
+    }
+}
+
+/// Disassemble a range of SM 4/5 (`SHDR`/`SHEX`) instructions from `dxbc`
+/// (matching `D3DDisassembleRegion`). Passing `start_byte_offset == 0` starts
+/// at the first instruction (`SHDR`/`SHEX` byte offset `8`).
+pub fn disassemble_shader_region(
+    dxbc: [u8],
+    flags: u32,
+    comments: str,
+    start_byte_offset: u64,
+    num_insts: u64,
+) -> DisassembleRegionResult fails { ToolError } {
+    let c = parse_exact_dxbc(dxbc)?
+    let shex_bytes = extract_shex_bytes(c)?
+    let stream = parse_shex_stream(shex_bytes)?
+    let start_off = if start_byte_offset == 0u64 { 8u64 } else { start_byte_offset }
+    if start_off > shex_bytes.len() || (start_off & 3u64) != 0u64 {
+        fail .InvalidInput { message: "disassembly start offset $start_byte_offset out of range or unaligned" }
+    }
+    let out = std.bytes.Bytes.with_capacity(shex_bytes.len() * 4u64 + 256u64)
+    push_disasm_header(mut out, c, flags, comments)
+    let inst_only = (flags & D3D_DISASM_INSTRUCTION_ONLY) != 0u32
+    let show_num = (flags & D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING) != 0u32
+    let show_off = (flags & D3D_DISASM_ENABLE_INSTRUCTION_OFFSET) != 0u32
+    let color = (flags & D3D_DISASM_ENABLE_COLOR_CODE) != 0u32
+    if !inst_only && start_byte_offset == 0u64 {
+        out.push_str(stream.profile)
+        out.push_byte('\n')
+    }
+    let emitted: u64 = 0u64
+    let finish = start_off
+    for idx in 0u64..stream.insts.len() {
+        let inst = stream.insts[idx]
+        let byte_off = inst.word * 4u64
+        if byte_off < start_off {
+            continue
+        }
+        if emitted >= num_insts {
+            break
+        }
+        if show_num {
+            let num_buf = std.bytes.Bytes.new()
+            num_buf.push_u64(emitted)
+            num_buf.push_str(": ")
+            let ns = try { std.bytes.Bytes.into_str(move num_buf)? } catch { std.Malformed { .. } => "0: " }
+            push_colored(mut out, color, "a0a0a0", ns)
+        }
+        dis_format_instruction(mut out, stream.words.view_of(), inst, stream.sm51, flags)
+        if show_off {
+            out.push_str("  // Offset: ")
+            out.push_u64(byte_off)
+        }
+        out.push_byte('\n')
+        emitted += 1u64
+        finish = (inst.word + inst.len) * 4u64
+    }
+    if !inst_only {
+        out.push_str("// Approximately ")
+        out.push_u64(emitted)
+        out.push_str(" instruction slots used\n")
+    }
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "disassembly output is not valid UTF-8" }
+    }
+    DisassembleRegionResult { text, finish_byte_offset: finish }
+}
+
+/// Disassemble an entire SM 4/5 (`SHDR`/`SHEX`) DXBC shader with optional comments.
+pub fn disassemble_shader_with_comments(
+    dxbc: [u8],
+    flags: u32,
+    comments: str,
+) -> str fails { ToolError } {
+    let res = disassemble_shader_region(dxbc, flags, comments, 0u64, std.u64.MAX)?
+    res.text
+}
+
+/// Disassemble an SM 4/5 (`SHDR`/`SHEX`) DXBC shader into readable assembly text
+/// (matching `D3DDisassemble`). Returns `ToolError.Unsupported` for DXIL SM 6.x.
+pub fn disassemble_shader(dxbc: [u8], flags: u32) -> str fails { ToolError } {
+    disassemble_shader_with_comments(dxbc, flags, "")?
+}
+
+/// Collect SM 4/5 (`SHDR`/`SHEX`) instruction byte offsets relative to the start
+/// of the `SHDR`/`SHEX` chunk (matching `D3DGetTraceInstructionOffsets`).
+pub fn get_trace_instruction_offsets(
+    dxbc: [u8],
+    flags: u32,
+    start_inst_index: u64,
+    num_insts: u64,
+) -> InstructionOffsetsResult fails { ToolError } {
+    if (flags & (std.u32.MAX ^ D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE)) != 0u32 {
+        fail .InvalidInput { message: "unknown D3DGetTraceInstructionOffsets flags: $flags" }
+    }
+    let include_non_exec = (flags & D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE) != 0u32
+    let c = parse_exact_dxbc(dxbc)?
+    let shex_bytes = extract_shex_bytes(c)?
+    let stream = parse_shex_stream(shex_bytes)?
+    let all_offsets: Vec<u64> = []
+    for inst in stream.insts {
+        if include_non_exec || !is_shex_non_executable(inst.opcode) {
+            all_offsets.push(inst.word * 4u64)
+        }
+    }
+    let total = all_offsets.len()
+    let cap = if start_inst_index >= total {
+        0u64
+    } else {
+        std.num.min(num_insts, total - start_inst_index)
+    }
+    let out: Vec<u64> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        out.push(all_offsets[start_inst_index + i])
+    }
+    InstructionOffsetsResult { total_instructions: total, offsets: out }
+}
+
+/// Supplement/fallback statistics extracted directly from `SHDR`/`SHEX` tokens.
+priv fn scan_shex_stats(bytes: [u8]) -> Option<(ShaderStats, Option<[u32; 3]>)> {
+    let .Ok(stream) = try parse_shex_stream(bytes) else {
+        return .None
+    }
+    let st = ShaderStats {}
+    let tg: Option<[u32; 3]> = .None
+    let words = stream.words.view_of()
+    for inst in stream.insts {
+        let op = inst.opcode
+        let tok = words[inst.word]
+        if op == 53u32 {
+            if ((tok >> 11) & 0xFFFFu32) == 3u32 {
+                st.def_count += 1u32
+            }
+            continue
+        }
+        if is_shex_non_executable(op) {
+            st.dcl_count += 1u32
+            if op == 104u32 && inst.word + 1u64 < words.len() {
+                st.temp_register_count = words[inst.word + 1u64]
+            } else if op == 105u32 {
+                st.temp_array_count += 1u32
+            } else if op == 93u32 {
+                st.input_primitive = (tok >> 11) & 0x3Fu32
+            } else if op == 92u32 {
+                st.gs_output_topology = (tok >> 11) & 0x3Fu32
+            } else if op == 94u32 && inst.word + 1u64 < words.len() {
+                st.gs_max_output_vertex_count = words[inst.word + 1u64]
+            } else if op == 206u32 && inst.word + 1u64 < words.len() {
+                st.gs_instance_count = words[inst.word + 1u64]
+            } else if op == 148u32 {
+                st.control_points = (tok >> 11) & 0x3Fu32
+            } else if op == 147u32 && st.control_points == 0u32 {
+                st.control_points = (tok >> 11) & 0x3Fu32
+            } else if op == 149u32 {
+                st.tessellator_domain = (tok >> 11) & 3u32
+            } else if op == 150u32 {
+                st.hs_partitioning = (tok >> 11) & 7u32
+            } else if op == 151u32 {
+                st.hs_output_primitive = (tok >> 11) & 7u32
+            } else if op == 155u32 {
+                let base = if (tok >> 31) != 0u32 { inst.word + 2u64 } else { inst.word + 1u64 }
+                if base + 3u64 <= words.len() {
+                    tg = .Some([words[base], words[base + 1u64], words[base + 2u64]])
+                }
+            } else if op == 98u32 || op == 99u32 || op == 100u32 {
+                let interp = (tok >> 11) & 0xFu32
+                if interp == 6u32 || interp == 7u32 {
+                    st.is_sample_frequency = true
+                }
+            } else if op == 146u32 {
+                let base = if (tok >> 31) != 0u32 { inst.word + 2u64 } else { inst.word + 1u64 }
+                if base + 3u64 <= words.len() {
+                    st.num_interface_slots += words[base + 2u64] & 0xFFFFu32
+                }
+            }
+            continue
+        }
+        st.instruction_count += 1u32
+        match op {
+            54u32 | 199u32 => st.mov_instruction_count += 1u32
+            55u32 | 200u32 => st.movc_instruction_count += 1u32
+            27u32 | 28u32 | 43u32 | 86u32 | 130u32 | 131u32 | 201u32 | 202u32
+            | 214u32 | 215u32 | 216u32 | 217u32 => st.conversion_instruction_count += 1u32
+            1u32 | 41u32 | 42u32 | 59u32 | 60u32 | 85u32 | 87u32
+            | 134u32 | 135u32 | 136u32 | 137u32 | 138u32 | 139u32 | 140u32 | 141u32 => {
+                st.bitwise_instruction_count += 1u32
+            }
+            0u32 | 11u32 | 12u32 | 14u32 | 15u32 | 16u32 | 17u32 | 24u32 | 25u32 | 26u32
+            | 29u32 | 47u32 | 49u32 | 50u32 | 51u32 | 52u32 | 56u32 | 57u32
+            | 64u32 | 65u32 | 66u32 | 67u32 | 68u32 | 75u32 | 77u32
+            | 122u32 | 123u32 | 124u32 | 125u32 | 129u32
+            | 191u32 | 192u32 | 193u32 | 194u32 | 195u32 | 196u32 | 197u32 | 198u32
+            | 210u32 | 211u32 | 212u32 => st.float_instruction_count += 1u32
+            30u32 | 32u32 | 33u32 | 34u32 | 35u32 | 36u32 | 37u32 | 38u32 | 39u32 | 40u32 => {
+                st.int_instruction_count += 1u32
+            }
+            78u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 132u32 | 133u32 | 213u32 => {
+                st.uint_instruction_count += 1u32
+            }
+            2u32 | 4u32 | 7u32 | 18u32 | 21u32 | 22u32 | 23u32 | 48u32 | 62u32 | 76u32 => {
+                st.static_flow_control_count += 1u32
+            }
+            3u32 | 5u32 | 8u32 | 13u32 | 31u32 | 63u32 | 120u32 => {
+                st.dynamic_flow_control_count += 1u32
+            }
+            9u32 | 118u32 => st.cut_instruction_count += 1u32
+            19u32 | 117u32 => st.emit_instruction_count += 1u32
+            20u32 | 119u32 => {
+                st.emit_instruction_count += 1u32
+                st.cut_instruction_count += 1u32
+            }
+            69u32 | 72u32 | 109u32 | 127u32 | 219u32 | 221u32 | 228u32 | 230u32 => {
+                st.texture_normal_instructions += 1u32
+            }
+            45u32 | 46u32 | 163u32 | 223u32 | 224u32 | 225u32 => {
+                st.texture_load_instructions += 1u32
+            }
+            70u32 | 71u32 | 126u32 | 128u32 | 220u32 | 222u32 | 229u32 | 233u32 => {
+                st.texture_comp_instructions += 1u32
+            }
+            74u32 | 231u32 => st.texture_bias_instructions += 1u32
+            73u32 | 232u32 => st.texture_gradient_instructions += 1u32
+            190u32 => st.barrier_instructions += 1u32
+            164u32 | 166u32 | 168u32 => st.texture_store_instructions += 1u32
+            op_v if op_v >= 169u32 && op_v <= 189u32 => st.interlocked_instructions += 1u32
+            _ => {}
+        }
+    }
+    .Some((st, tg))
+}
