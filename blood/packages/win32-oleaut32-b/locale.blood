@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/locale.rs and
+// crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2 dlls/oleaut32/oleaut32.spec,
+// oleaut32.rc, po/{de,es,fr,it,pt_BR}.po, vartype.c).
+// Copyright (C) 1993-2026 the Wine project authors; 2003 Jon Griffiths.
+
+/// Automation locale policy (`SetVarConversionLocaleSetting` /
+/// `GetVarConversionLocaleSetting`), host-delegated NLS queries with an exact
+/// `en-US` / `LOCALE_INVARIANT` fallback table (failing closed on unknown LCIDs
+/// when `Oleaut32BHost` is `.Unavailable`), and localized number/date/currency
+/// formatting helpers.
+namespace win32_oleaut32_b
+
+@derive(Copy, Eq, Show)
+priv struct ResolvedLocale {
+    lcid: u32
+}
+
+/// `SetVarConversionLocaleSetting(dwFlags)` (ordinal 325).
+pub fn set_var_conversion_locale_setting(mut state: Oleaut32BState, flags: u32) -> i32 {
+    if flags > 2u32 { return E_INVALIDARG }
+    state.locale_policy = flags
+    S_OK
+}
+
+/// `GetVarConversionLocaleSetting(lpdwFlags)` (ordinal 326).
+pub fn get_var_conversion_locale_setting(
+    state: Oleaut32BState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 4u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, state.locale_policy)
+    S_OK
+}
+
+priv fn conversion_lcid(mut state: Oleaut32BState, lcid: u32) -> u32 needs { Oleaut32BHost } {
+    if lcid != 0u32 && lcid != LOCALE_USER_DEFAULT {
+        return lcid
+    }
+    match state.locale_policy {
+        1u32 => Oleaut32BHost.get_thread_locale()
+        2u32 => Oleaut32BHost.get_system_default_lcid()
+        _ => {
+            if state.cached_user_lcid is .Some(cached) {
+                cached
+            } else {
+                let u = Oleaut32BHost.get_user_default_lcid()
+                state.cached_user_lcid = .Some(u)
+                u
+            }
+        }
+    }
+}
+
+priv fn automation_locale(mut state: Oleaut32BState, lcid: u32) -> Result<ResolvedLocale, i32> needs {
+    Oleaut32BHost
+} {
+    let eff = conversion_lcid(mut state, lcid)
+    match Oleaut32BHost.resolve_lcid(eff) {
+        .Handled(.Some(id)) => .Ok(ResolvedLocale { lcid: id })
+        .Handled(.None) => .Err(E_INVALIDARG)
+        .Unavailable => {
+            // Built-in fallback recognizes invariant and en-US only; unknown
+            // LCIDs fail closed with E_INVALIDARG until a host NLS layer is wired.
+            let norm = if eff == 0u32 || eff == LOCALE_USER_DEFAULT || eff == LOCALE_SYSTEM_DEFAULT {
+                LCID_US
+            } else {
+                eff & 0xFFFFu32
+            }
+            if norm == LCID_US || norm == LOCALE_INVARIANT || norm == 0x0009u32 {
+                .Ok(ResolvedLocale { lcid: if norm == LOCALE_INVARIANT { LOCALE_INVARIANT } else { LCID_US } })
+            } else {
+                .Err(E_INVALIDARG)
+            }
+        }
+    }
+}
+
+priv fn builtin_en_us_field(lcid: u32, raw_field: u32) -> Option<str> {
+    let field = raw_field & 0x0FFF_FFFFu32
+    let inv = lcid == LOCALE_INVARIANT
+    match field {
+        0x0Eu32 => .Some(".")           // SDECIMAL
+        0x0Fu32 => .Some(",")           // STHOUSAND
+        0x10u32 => .Some("3;0")         // SGROUPING
+        0x11u32 => .Some("2")           // IDIGITS
+        0x12u32 => .Some("1")           // ILZERO
+        0x14u32 => .Some(if inv { "\u{00A4}" } else { "$" }) // SCURRENCY
+        0x16u32 => .Some(".")           // SMONDECIMALSEP
+        0x17u32 => .Some(",")           // SMONTHOUSANDSEP
+        0x18u32 => .Some("3;0")         // SMONGROUPING
+        0x19u32 => .Some("2")           // ICURRDIGITS
+        0x1Bu32 => .Some("0")           // ICURRENCY
+        0x1Cu32 => .Some("0")           // INEGCURR
+        0x1Du32 => .Some("/")           // SDATE
+        0x1Eu32 => .Some(":")           // STIME
+        0x1Fu32 => .Some(if inv { "MM/dd/yyyy" } else { "M/d/yyyy" }) // SSHORTDATE
+        0x20u32 => .Some("dddd, MMMM d, yyyy") // SLONGDATE
+        0x21u32 => .Some("0")           // IDATE (MDY)
+        0x28u32 => .Some("AM")          // S1159
+        0x29u32 => .Some("PM")          // S2359
+        0x2Au32 => .Some("Monday")
+        0x2Bu32 => .Some("Tuesday")
+        0x2Cu32 => .Some("Wednesday")
+        0x2Du32 => .Some("Thursday")
+        0x2Eu32 => .Some("Friday")
+        0x2Fu32 => .Some("Saturday")
+        0x30u32 => .Some("Sunday")
+        0x31u32 => .Some("Mon")
+        0x32u32 => .Some("Tue")
+        0x33u32 => .Some("Wed")
+        0x34u32 => .Some("Thu")
+        0x35u32 => .Some("Fri")
+        0x36u32 => .Some("Sat")
+        0x37u32 => .Some("Sun")
+        0x38u32 => .Some("January")
+        0x39u32 => .Some("February")
+        0x3Au32 => .Some("March")
+        0x3Bu32 => .Some("April")
+        0x3Cu32 => .Some("May")
+        0x3Du32 => .Some("June")
+        0x3Eu32 => .Some("July")
+        0x3Fu32 => .Some("August")
+        0x40u32 => .Some("September")
+        0x41u32 => .Some("October")
+        0x42u32 => .Some("November")
+        0x43u32 => .Some("December")
+        0x44u32 => .Some("Jan")
+        0x45u32 => .Some("Feb")
+        0x46u32 => .Some("Mar")
+        0x47u32 => .Some("Apr")
+        0x48u32 => .Some("May")
+        0x49u32 => .Some("Jun")
+        0x4Au32 => .Some("Jul")
+        0x4Bu32 => .Some("Aug")
+        0x4Cu32 => .Some("Sep")
+        0x4Du32 => .Some("Oct")
+        0x4Eu32 => .Some("Nov")
+        0x4Fu32 => .Some("Dec")
+        0x50u32 => .Some("+")           // SPOSITIVESIGN
+        0x51u32 => .Some("-")           // SNEGATIVESIGN
+        0x1003u32 => .Some("h:mm:ss tt") // STIMEFORMAT
+        0x1005u32 => .Some("1")         // INEGNUMBER
+        0x100Cu32 => .Some("6")         // IFIRSTDAYOFWEEK (Sunday = 6)
+        0x100Du32 => .Some("0")         // IFIRSTWEEKOFYEAR
+        _ => .None
+    }
+}
+
+priv fn locale_info_opt(loc: ResolvedLocale, field: u32) -> Option<str> needs { Oleaut32BHost } {
+    match Oleaut32BHost.locale_info(loc.lcid, field) {
+        .Handled(v) => v
+        .Unavailable => builtin_en_us_field(loc.lcid, field)
+    }
+}
+
+priv fn locale_value(loc: ResolvedLocale, field: u32, fallback: str) -> str needs { Oleaut32BHost } {
+    if locale_info_opt(loc, field) is .Some(s) {
+        if !s.is_empty() { return s }
+    }
+    fallback.clone()
+}
+
+priv fn locale_u32(loc: ResolvedLocale, field: u32, fallback: u32) -> u32 needs { Oleaut32BHost } {
+    let .Some(s) = locale_info_opt(loc, field) else { return fallback }
+    let v: Option<u32> = try std.num.parse_u32(s.trim())
+    v ?? fallback
+}
+
+priv fn automation_bool_text(
+    mut state: Oleaut32BState,
+    lcid: u32,
+    flags: u32,
+    value: bool,
+) -> str needs { Oleaut32BHost } {
+    let style = flags & (VAR_LOCALBOOL | VAR_BOOLONOFF | VAR_BOOLYESNO)
+    let offset: u64 = match style {
+        0x0400u32 => 2u64
+        0x0800u32 => 4u64
+        _ => 0u64
+    }
+    let lang = if style == VAR_LOCALBOOL || style == VAR_BOOLONOFF || style == VAR_BOOLYESNO {
+        conversion_lcid(mut state, lcid) & 0x3FFu32
+    } else {
+        9u32
+    }
+    let idx = offset + (if value { 0u64 } else { 1u64 })
+    let forms: [str; 6] = match lang {
+        0x07u32 => ["Wahr", "Falsch", "Ein", "Aus", "Ja", "Nein"]
+        0x0Au32 => ["Verdadero", "Falso", "Activado", "Desactivado", "S\u{00ED}", "No"]
+        0x0Cu32 => ["Vrai", "Faux", "Actif", "Inactif", "Oui", "Non"]
+        0x10u32 => ["Vero", "Falso", "On", "Off", "S\u{00EC}", "No"]
+        0x16u32 => ["Verdadeiro", "Falso", "Ligado", "Desligado", "Sim", "N\u{00E3}o"]
+        _ => ["True", "False", "On", "Off", "Yes", "No"]
+    }
+    forms[idx].clone()
+}
+
+priv fn automation_currency_pattern(negative: bool, order: u64) -> str {
+    if negative {
+        let pats: [str; 16] = [
+            "($$n)", "-$$n", "$$-n", "$$n-", "(n$)", "-n$", "n-$", "n$-"
+            "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)"
+        ]
+        let idx = if order < 16u64 { order } else { 0u64 }
+        pats[idx].clone()
+    } else {
+        let pats: [str; 4] = ["$$n", "n$", "$ n", "n $"]
+        let idx = if order < 4u64 { order } else { 0u64 }
+        pats[idx].clone()
+    }
+}
+
+priv fn parse_grouping_code(raw: str) -> u32 {
+    let trimmed = if raw.ends_with(";0") { raw[0u64..(raw.len() - 2u64)].clone() } else { raw.clone() }
+    let digits = trimmed.replace(";", "")
+    let v: Option<u32> = try std.num.parse_u32(digits)
+    v ?? 3u32
+}
+
+priv fn format_decimal_string_nls(
+    raw: str,
+    num_digits: u32,
+    leading_zero: bool,
+    grouping: u32,
+    dec_sep: str,
+    thou_sep: str,
+    neg_order: u32,
+    is_currency: bool,
+    pos_order: u32,
+    symbol: str,
+) -> Result<str, i32> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+    let neg = false
+    if s.starts_with("-") {
+        neg = true
+        s = s[1u64..s.len()].clone()
+    } else if s.starts_with("+") {
+        s = s[1u64..s.len()].clone()
+    }
+    let whole_part = s.clone()
+    let frac_part = ""
+    if (try s.find(".")) is .Ok(dot) {
+        whole_part = s[0u64..dot].clone()
+        frac_part = s[(dot + 1u64)..s.len()].clone()
+    }
+    let digits: Vec<u8> = Vec.new()
+    for i in 0u64..whole_part.len() {
+        let b = whole_part.byte(i)
+        if b < 48u8 || b > 57u8 { return .Err(DISP_E_TYPEMISMATCH) }
+        digits.push(b - 48u8)
+    }
+    let whole_len = digits.len()
+    for i in 0u64..frac_part.len() {
+        let b = frac_part.byte(i)
+        if b < 48u8 || b > 57u8 { return .Err(DISP_E_TYPEMISMATCH) }
+        digits.push(b - 48u8)
+    }
+    let nd = num_digits.to_u64()
+    if digits.len() < whole_len + nd {
+        digits.resize_u8(whole_len + nd, 0u8)
+    }
+    if digits.len() > whole_len + nd {
+        let round_up = digits[whole_len + nd] >= 5u8
+        digits.truncate(whole_len + nd)
+        if round_up {
+            let carry = true
+            let i = digits.len()
+            while i > 0u64 && carry {
+                i -= 1u64
+                if digits[i] < 9u8 {
+                    digits[i] = digits[i] + 1u8
+                    carry = false
+                } else {
+                    digits[i] = 0u8
+                }
+            }
+            if carry {
+                let _ = (try digits.insert_copy(0u64, 1u8)).is_ok()
+                whole_len += 1u64
+            }
+        }
+    }
+    let w_start: u64 = 0u64
+    while w_start < whole_len && digits[w_start] == 0u8 { w_start += 1u64 }
+    let w_count = whole_len - w_start
+    let int_str = ""
+    if w_count == 0u64 {
+        if leading_zero || nd == 0u64 {
+            int_str.push("0")
+        }
+    } else {
+        // Compute grouping sizes (e.g. 3 -> [3], 32 -> [3, 2], 0 -> none).
+        let grp_first: u64 = if grouping == 0u32 { 0u64 } else if grouping < 10u32 { grouping.to_u64() } else { (grouping / 10u32).to_u64() }
+        let grp_rest: u64 = if grouping < 10u32 { grp_first } else { (grouping % 10u32).to_u64() }
+        for k in 0u64..w_count {
+            if k > 0u64 && grp_first > 0u64 {
+                let rem = w_count - k
+                let insert_sep = if rem == grp_first {
+                    true
+                } else if rem > grp_first && grp_rest > 0u64 {
+                    ((rem - grp_first) % grp_rest) == 0u64
+                } else {
+                    false
+                }
+                if insert_sep { int_str.push(thou_sep) }
+            }
+            std.text.push_byte(mut int_str, (48u8 + digits[w_start + k]) & 127u8)
+        }
+    }
+    let num = int_str
+    if nd > 0u64 {
+        num.push(dec_sep)
+        for i in 0u64..nd {
+            std.text.push_byte(mut num, (48u8 + digits[whole_len + i]) & 127u8)
+        }
+    }
+    if is_currency {
+        let pat = automation_currency_pattern(neg, if neg { neg_order.to_u64() } else { pos_order.to_u64() })
+        return .Ok(pat.replace("n", num).replace("$", symbol))
+    }
+    if !neg { return .Ok(num) }
+    match neg_order {
+        0u32 => .Ok("($num)")
+        1u32 => .Ok("-$num")
+        2u32 => .Ok("- $num")
+        3u32 => .Ok("$num-")
+        4u32 => .Ok("$num -")
+        _ => .Ok("-$num")
+    }
+}
+
+priv fn call_host_number_or_currency(
+    mut state: Oleaut32BState,
+    lcid: u32,
+    flags: u32,
+    raw: str,
+    use_fmt: bool,
+    is_currency: bool,
+    digits: u32,
+    leading: u32,
+    grouping: u32,
+    dec_sep: str,
+    thou_sep: str,
+    neg_order: u32,
+    pos_order: u32,
+    symbol: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if state.destroyed { return .None }
+    let val_va = alloc_wide_z_str_scratch(mut state, raw)
+    let .Ok(buf_va) = (try state.heap.alloc(0u32, 1024u64)) else {
+        free_scratch(mut state, val_va)
+        return .None
+    }
+    let fmt_va: u64 = 0u64
+    let dec_va: u64 = 0u64
+    let thou_va: u64 = 0u64
+    let sym_va: u64 = 0u64
+    if use_fmt {
+        dec_va = alloc_wide_z_str_scratch(mut state, dec_sep)
+        thou_va = alloc_wide_z_str_scratch(mut state, thou_sep)
+        if is_currency { sym_va = alloc_wide_z_str_scratch(mut state, symbol) }
+        if (try state.heap.alloc(0u32, 48u64)) is .Ok(fp) {
+            let _ = guest_zero(fp, 48u64)
+            port_guest_mem.GuestMemSys.wr_u32(fp, digits)
+            port_guest_mem.GuestMemSys.wr_u32(fp + 4u64, leading)
+            port_guest_mem.GuestMemSys.wr_u32(fp + 8u64, grouping)
+            port_guest_mem.GuestMemSys.wr_u64(fp + 16u64, dec_va)
+            port_guest_mem.GuestMemSys.wr_u64(fp + 24u64, thou_va)
+            port_guest_mem.GuestMemSys.wr_u32(fp + 32u64, neg_order)
+            port_guest_mem.GuestMemSys.wr_u32(fp + 36u64, pos_order)
+            port_guest_mem.GuestMemSys.wr_u64(fp + 40u64, sym_va)
+            fmt_va = fp
+        }
+    }
+    let hr = if is_currency {
+        Oleaut32BHost.get_currency_format_w(lcid, flags, val_va, fmt_va, buf_va, 512i32)
+    } else {
+        Oleaut32BHost.get_number_format_w(lcid, flags, val_va, fmt_va, buf_va, 512i32)
+    }
+    let res: Option<str> = match hr {
+        .Handled(n) if n > 0i32 => {
+            let len = (n - 1i32).to_u64()
+            let u: Vec<u16> = Vec.with_capacity(len)
+            for i in 0u64..len { u.push(port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64)) }
+            .Some(utf16_units_to_str_lossy(u.view_of()))
+        }
+        _ => .None
+    }
+    free_scratch(mut state, val_va)
+    free_scratch(mut state, buf_va)
+    free_scratch(mut state, fmt_va)
+    free_scratch(mut state, dec_va)
+    free_scratch(mut state, thou_va)
+    free_scratch(mut state, sym_va)
+    res
+}
+
+priv fn nls_format_number_str(
+    mut state: Oleaut32BState,
+    loc: ResolvedLocale,
+    flags: u32,
+    raw: str,
+    use_fmt: bool,
+    is_currency: bool,
+    digits: u32,
+    leading: u32,
+    grouping: u32,
+    dec_sep: str,
+    thou_sep: str,
+    neg_order: u32,
+    pos_order: u32,
+    symbol: str,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if call_host_number_or_currency(
+        mut state, loc.lcid, flags, raw, use_fmt, is_currency,
+        digits, leading, grouping, dec_sep, thou_sep, neg_order, pos_order, symbol,
+    ) is .Some(s) {
+        return .Ok(s)
+    }
+    let d = if use_fmt { digits } else { locale_u32(loc, 0x11u32, 2u32) }
+    let l = if use_fmt { leading != 0u32 } else { locale_u32(loc, 0x12u32, 1u32) != 0u32 }
+    let g = if use_fmt { grouping } else { parse_grouping_code(locale_value(loc, 0x10u32, "3;0")) }
+    let ds = if use_fmt { dec_sep } else { locale_value(loc, 0x0Eu32, ".") }
+    let ts = if use_fmt { thou_sep } else { locale_value(loc, 0x0Fu32, ",") }
+    let no = if use_fmt { neg_order } else { locale_u32(loc, 0x1005u32, 1u32) }
+    format_decimal_string_nls(raw, d, l, g, ds, ts, no, is_currency, pos_order, symbol)
+}
+
+priv fn automation_nls_number(
+    mut state: Oleaut32BState,
+    raw: str,
+    lcid: u32,
+    flags: u32,
+    currency: bool,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let loc = match automation_locale(mut state, lcid) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let neg = raw.starts_with("-")
+    let input = if currency && neg { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    if currency {
+        let dec_sep = locale_value(loc, 0x16u32, ".")
+        let thou_sep = locale_value(loc, 0x17u32, ",")
+        let grp = parse_grouping_code(locale_value(loc, 0x18u32, "3;0"))
+        let dig = locale_u32(loc, 0x19u32, 2u32)
+        let number = match nls_format_number_str(
+            mut state, loc, 0u32, input, true, false,
+            dig, 1u32, grp, dec_sep, thou_sep, 0u32, 0u32, "",
+        ) {
+            .Ok(s) => s
+            .Err(_) => return .Err(E_INVALIDARG)
+        }
+        let symbol = locale_value(loc, 0x14u32, "$")
+        let order = locale_u32(loc, if neg { 0x1Cu32 } else { 0x1Bu32 }, 0u32).to_u64()
+        let pat = automation_currency_pattern(neg, order)
+        .Ok(pat.replace("n", number).replace("$", symbol))
+    } else {
+        match nls_format_number_str(
+            mut state, loc, flags & LOCALE_NOUSEROVERRIDE, input, false, false,
+            2u32, 1u32, 3u32, ".", ",", 1u32, 0u32, "",
+        ) {
+            .Ok(s) => .Ok(s)
+            .Err(_) => .Err(E_INVALIDARG)
+        }
+    }
+}
+
+priv fn format_date_picture_local(loc: ResolvedLocale, st: [u16; 8], picture: str) -> str needs {
+    Oleaut32BHost
+} {
+    let year = st[0u64].to_u64()
+    let month = st[1u64].to_u64()
+    let dow = st[2u64].to_u64()
+    let day = st[3u64].to_u64()
+    let out = ""
+    let quoted = false
+    let i: u64 = 0u64
+    while i < picture.len() {
+        let b = picture.byte(i)
+        if b == 39u8 { // '\''
+            if i + 1u64 < picture.len() && picture.byte(i + 1u64) == 39u8 {
+                std.text.push_byte(mut out, 39u8)
+                i += 2u64
+            } else {
+                quoted = !quoted
+                i += 1u64
+            }
+            continue
+        }
+        if quoted || b >= 128u8 {
+            let dec = std.text.decode_char(picture, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+            continue
+        }
+        if b == 100u8 || b == 77u8 || b == 121u8 { // d, M, y
+            let n: u64 = 0u64
+            while i + n < picture.len() && picture.byte(i + n) == b { n += 1u64 }
+            i += n
+            if b == 100u8 {
+                match n {
+                    1u64 => std.text.push_u64(mut out, day)
+                    2u64 => push_u64_padded(mut out, day, 2u64)
+                    3u64 => out.push(locale_value(loc, 0x31u32 + ((dow.to_u32() + 6u32) % 7u32), ""))
+                    _ => out.push(locale_value(loc, 0x2Au32 + ((dow.to_u32() + 6u32) % 7u32), ""))
+                }
+            } else if b == 77u8 {
+                let mi = if month >= 1u64 { (month - 1u64).to_u32() } else { 0u32 }
+                match n {
+                    1u64 => std.text.push_u64(mut out, month)
+                    2u64 => push_u64_padded(mut out, month, 2u64)
+                    3u64 => out.push(locale_value(loc, 0x44u32 + mi, ""))
+                    _ => out.push(locale_value(loc, 0x38u32 + mi, ""))
+                }
+            } else {
+                match n {
+                    1u64 => std.text.push_u64(mut out, year % 100u64)
+                    2u64 => push_u64_padded(mut out, year % 100u64, 2u64)
+                    _ => push_u64_padded(mut out, year, 4u64)
+                }
+            }
+        } else {
+            std.text.push_byte(mut out, b & 127u8)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn format_time_picture_local(loc: ResolvedLocale, st: [u16; 8], picture: str) -> str needs {
+    Oleaut32BHost
+} {
+    let hour = st[4u64].to_u64()
+    let minute = st[5u64].to_u64()
+    let second = st[6u64].to_u64()
+    let hour12 = ((hour + 11u64) % 12u64) + 1u64
+    let pm = hour >= 12u64
+    let out = ""
+    let quoted = false
+    let i: u64 = 0u64
+    while i < picture.len() {
+        let b = picture.byte(i)
+        if b == 39u8 {
+            if i + 1u64 < picture.len() && picture.byte(i + 1u64) == 39u8 {
+                std.text.push_byte(mut out, 39u8)
+                i += 2u64
+            } else {
+                quoted = !quoted
+                i += 1u64
+            }
+            continue
+        }
+        if quoted || b >= 128u8 {
+            let dec = std.text.decode_char(picture, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+            continue
+        }
+        if b == 104u8 || b == 72u8 || b == 109u8 || b == 115u8 || b == 116u8 { // h, H, m, s, t
+            let n: u64 = 0u64
+            while i + n < picture.len() && picture.byte(i + n) == b { n += 1u64 }
+            i += n
+            match b {
+                104u8 => if n >= 2u64 { push_u64_padded(mut out, hour12, 2u64) } else { std.text.push_u64(mut out, hour12) }
+                72u8 => if n >= 2u64 { push_u64_padded(mut out, hour, 2u64) } else { std.text.push_u64(mut out, hour) }
+                109u8 => if n >= 2u64 { push_u64_padded(mut out, minute, 2u64) } else { std.text.push_u64(mut out, minute) }
+                115u8 => if n >= 2u64 { push_u64_padded(mut out, second, 2u64) } else { std.text.push_u64(mut out, second) }
+                _ => {
+                    let ampm = locale_value(loc, if pm { 0x29u32 } else { 0x28u32 }, if pm { "PM" } else { "AM" })
+                    if n == 1u64 && !ampm.is_empty() {
+                        let dec = std.text.decode_char(ampm, 0u64)
+                        std.text.push_scalar(mut out, dec.c)
+                    } else {
+                        out.push(ampm)
+                    }
+                }
+            }
+        } else {
+            std.text.push_byte(mut out, b & 127u8)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn nls_format_date_or_time(
+    mut state: Oleaut32BState,
+    loc: ResolvedLocale,
+    st: [u16; 8],
+    picture: str,
+    is_date: bool,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !state.destroyed {
+        if (try state.heap.alloc(0u32, 16u64)) is .Ok(st_va) {
+            for i in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u16(st_va + i * 2u64, st[i]) }
+            let fmt_va = alloc_wide_z_str_scratch(mut state, picture)
+            if (try state.heap.alloc(0u32, 512u64)) is .Ok(buf_va) {
+                let r = if is_date {
+                    Oleaut32BHost.get_date_format_w(loc.lcid, 0u32, st_va, fmt_va, buf_va, 256i32)
+                } else {
+                    Oleaut32BHost.get_time_format_w(loc.lcid, 0u32, st_va, fmt_va, buf_va, 256i32)
+                }
+                let got: Option<Result<str, i32>> = match r {
+                    .Handled(n) if n > 0i32 => {
+                        let len = (n - 1i32).to_u64()
+                        let u: Vec<u16> = Vec.with_capacity(len)
+                        for i in 0u64..len { u.push(port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64)) }
+                        .Some(.Ok(utf16_units_to_str_lossy(u.view_of())))
+                    }
+                    .Handled(_) => .Some(.Err(E_INVALIDARG))
+                    .Unavailable => .None
+                }
+                free_scratch(mut state, buf_va)
+                free_scratch(mut state, fmt_va)
+                free_scratch(mut state, st_va)
+                if got is .Some(res) { return res }
+            } else {
+                free_scratch(mut state, fmt_va)
+                free_scratch(mut state, st_va)
+            }
+        }
+    }
+    if is_date {
+        .Ok(format_date_picture_local(loc, st, picture))
+    } else {
+        .Ok(format_time_picture_local(loc, st, picture))
+    }
+}
+
+priv fn nls_case_map_unit(loc: ResolvedLocale, unit: u16, upper: bool) -> u16 needs { Oleaut32BHost } {
+    if Oleaut32BHost.case_map_unit(loc.lcid, unit, upper) is .Some(mapped) {
+        return mapped
+    }
+    if unit < 128u16 {
+        let b = unit.to_u8()
+        if upper { ascii_upper_byte(b).to_u16() } else { ascii_lower_byte(b).to_u16() }
+    } else {
+        unit
+    }
+}
+
+priv fn nls_compare_string_w(
+    lcid: u32,
+    flags: u32,
+    s1_va: u64,
+    c1: i32,
+    s2_va: u64,
+    c2: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if Oleaut32BHost.compare_string_w(lcid, flags, s1_va, c1, s2_va, c2) is .Handled(v) {
+        return v
+    }
+    // NORM_IGNORECASE = 0x1; return CSTR_LESS_THAN (1), CSTR_EQUAL (2), CSTR_GREATER_THAN (3).
+    let ci = (flags & 1u32) != 0u32
+    let n1 = if c1 > 0i32 { c1.to_u64() } else { 0u64 }
+    let n2 = if c2 > 0i32 { c2.to_u64() } else { 0u64 }
+    let common = if n1 < n2 { n1 } else { n2 }
+    for i in 0u64..common {
+        let u1 = port_guest_mem.GuestMemSys.rd_u16(s1_va + i * 2u64)
+        let u2 = port_guest_mem.GuestMemSys.rd_u16(s2_va + i * 2u64)
+        if ci {
+            if u1 < 128u16 { u1 = ascii_lower_byte(u1.to_u8()).to_u16() }
+            if u2 < 128u16 { u2 = ascii_lower_byte(u2.to_u8()).to_u16() }
+        }
+        if u1 < u2 { return 1i32 }
+        if u1 > u2 { return 3i32 }
+    }
+    if n1 < n2 { 1i32 } else if n1 > n2 { 3i32 } else { 2i32 }
+}

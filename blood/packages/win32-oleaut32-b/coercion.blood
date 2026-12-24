@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2
+// dlls/oleaut32/{vartype.c,variant.c,oleaut32.spec}).
+// Copyright 2003 Jon Griffiths.
+
+/// `VARTYPE` validation, `CoercedVal` conversions, locale-aware numeric string
+/// normalization/formatting, `automation_real`, and the unified `Var*From*`
+/// conversion entry points backing all 219 scalar/string/BSTR conversions.
+namespace win32_oleaut32_b
+
+priv enum CoercedVal {
+    Empty
+    I64(i64)
+    U64(u64)
+    Float(f64, Precision)
+    Cy(i64)
+    Date(f64)
+    Dec(DecVal)
+    Bool(i16)
+    Str(str)
+}
+
+priv fn variant_validate_type(vt: u16) -> i32 {
+    let extra = vt & ~VT_TYPEMASK
+    let base = vt & VT_TYPEMASK
+    if (extra & (VT_VECTOR | VT_RESERVED)) == 0u16
+        && (base < VT_VOID || base == VT_RECORD || base == VT_CLSID)
+    {
+        if (extra & (VT_BYREF | VT_ARRAY)) != 0u16 && base <= VT_NULL {
+            return DISP_E_BADVARTYPE
+        }
+        if base != 15u16 {
+            return S_OK
+        }
+    }
+    DISP_E_BADVARTYPE
+}
+
+priv fn read_variant_value(src_va: u64, vt: u16) -> Result<CoercedVal, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = src_va + 8u64
+    match vt {
+        0u16 => .Ok(.Empty) // VT_EMPTY
+        16u16 => .Ok(.I64(u8_to_i8(port_guest_mem.GuestMemSys.rd_u8(p)).to_i64())) // VT_I1
+        17u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u8(p).to_u64())) // VT_UI1
+        2u16 => .Ok(.I64(u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(p)).to_i64())) // VT_I2
+        18u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u16(p).to_u64())) // VT_UI2
+        3u16 | 22u16 => .Ok(.I64(port_guest_mem.GuestMemSys.rd_u32(p).cast_signed().to_i64())) // VT_I4 | VT_INT
+        19u16 | 23u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u32(p).to_u64())) // VT_UI4 | VT_UINT
+        20u16 => .Ok(.I64(port_guest_mem.GuestMemSys.rd_u64(p).cast_signed())) // VT_I8
+        21u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u64(p))) // VT_UI8
+        4u16 => .Ok(.Float(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p)).to_f64(), .Single)) // VT_R4
+        5u16 => .Ok(.Float(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(p)), .Double)) // VT_R8
+        6u16 => .Ok(.Cy(port_guest_mem.GuestMemSys.rd_u64(p).cast_signed())) // VT_CY
+        7u16 => .Ok(.Date(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(p)))) // VT_DATE
+        14u16 => { // VT_DECIMAL
+            match dec_read(src_va) {
+                .Ok(d) => .Ok(.Dec(d))
+                .Err(hr) => .Err(hr)
+            }
+        }
+        11u16 => .Ok(.Bool(u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(p)))) // VT_BOOL
+        8u16 => { // VT_BSTR
+            let bstr = port_guest_mem.GuestMemSys.rd_u64(p)
+            .Ok(.Str(read_bstr_str(bstr)))
+        }
+        _ => .Err(DISP_E_TYPEMISMATCH)
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn parse_ole_radix_u64(s: str) -> Option<Result<u64, i32>> {
+    let t = s.trim()
+    if t.starts_with("&H") || t.starts_with("&h") {
+        let rest = t[2u64..t.len()].clone()
+        if rest.is_empty() { return .Some(.Err(DISP_E_TYPEMISMATCH)) }
+        for i in 0u64..rest.len() {
+            if !is_ascii_hex(rest.byte(i)) { return .Some(.Err(DISP_E_TYPEMISMATCH)) }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64_radix(rest, 16u8)
+        return match parsed {
+            .Some(u) => .Some(.Ok(u))
+            .None => .Some(.Err(DISP_E_OVERFLOW))
+        }
+    }
+    if t.starts_with("&O") || t.starts_with("&o") {
+        let rest = t[2u64..t.len()].clone()
+        if rest.is_empty() { return .Some(.Err(DISP_E_TYPEMISMATCH)) }
+        for i in 0u64..rest.len() {
+            let b = rest.byte(i)
+            if b < 48u8 || b > 55u8 { return .Some(.Err(DISP_E_TYPEMISMATCH)) }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64_radix(rest, 8u8)
+        return match parsed {
+            .Some(u) => .Some(.Ok(u))
+            .None => .Some(.Err(DISP_E_OVERFLOW))
+        }
+    }
+    .None
+}
+
+priv fn parse_ole_radix_i64(s: str) -> Option<Result<i64, i32>> {
+    match parse_ole_radix_u64(s) {
+        .Some(.Ok(u)) => .Some(.Ok(u.cast_signed()))
+        .Some(.Err(hr)) => .Some(.Err(hr))
+        .None => .None
+    }
+}
+
+priv fn coerced_to_i64(v: CoercedVal) -> Result<i64, i32> {
+    match v {
+        .Empty => .Ok(0i64)
+        .I64(n) => .Ok(n)
+        .U64(n) => {
+            if n <= std.i64.MAX.cast_unsigned() { .Ok(n.cast_signed()) } else { .Err(DISP_E_OVERFLOW) }
+        }
+        .Float(f, _) | .Date(f) => {
+            if !std.f64.is_finite(f) { return .Err(DISP_E_OVERFLOW) }
+            let r = std.f64.round_ties_even(f)
+            if r < -9223372036854775808.0f64 || r >= 9223372036854775808.0f64 {
+                return .Err(DISP_E_OVERFLOW)
+            }
+            .Ok(r.to_i64())
+        }
+        .Cy(c) => dec_to_i64_rounded(dec_from_cy(c))
+        .Dec(d) => dec_to_i64_rounded(d)
+        .Bool(b) => .Ok(b.to_i64())
+        .Str(s) => {
+            if parse_ole_radix_i64(s) is .Some(r) { return r }
+            let d = match dec_parse_str(s) {
+                .Ok(dv) => dv
+                .Err(hr) => return .Err(hr)
+            }
+            dec_to_i64_rounded(d)
+        }
+    }
+}
+
+priv fn coerced_to_u64(v: CoercedVal) -> Result<u64, i32> {
+    match v {
+        .Empty => .Ok(0u64)
+        .I64(n) => if n < 0i64 { .Err(DISP_E_OVERFLOW) } else { .Ok(n.cast_unsigned()) }
+        .U64(n) => .Ok(n)
+        .Float(f, _) | .Date(f) => {
+            if !std.f64.is_finite(f) || f < -0.5f64 || f >= 18446744073709551616.0f64 {
+                return .Err(DISP_E_OVERFLOW)
+            }
+            let r = std.f64.round_ties_even(f)
+            if r < 0.0f64 || r >= 18446744073709551616.0f64 { return .Err(DISP_E_OVERFLOW) }
+            .Ok(r.to_u64())
+        }
+        .Cy(c) => dec_to_u64_rounded(dec_from_cy(c))
+        .Dec(d) => dec_to_u64_rounded(d)
+        .Bool(b) => .Ok(b.to_i64().cast_unsigned())
+        .Str(s) => {
+            if parse_ole_radix_u64(s) is .Some(r) { return r }
+            let d = match dec_parse_str(s) {
+                .Ok(dv) => dv
+                .Err(hr) => return .Err(hr)
+            }
+            dec_to_u64_rounded(d)
+        }
+    }
+}
+
+priv fn coerced_to_f64(v: CoercedVal) -> Result<f64, i32> {
+    match v {
+        .Empty => .Ok(0.0f64)
+        .I64(n) => .Ok(n.to_f64())
+        .U64(n) => .Ok(n.to_f64())
+        .Float(f, _) | .Date(f) => .Ok(f)
+        .Cy(c) => .Ok(c.to_f64() / 10_000.0f64)
+        .Dec(d) => .Ok(dec_to_f64(d))
+        .Bool(b) => .Ok(b.to_f64())
+        .Str(s) => {
+            if parse_ole_radix_i64(s) is .Some(r) {
+                return match r {
+                    .Ok(n) => .Ok(n.to_f64())
+                    .Err(hr) => .Err(hr)
+                }
+            }
+            let t = s.trim()
+            if t.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+            let .Ok(f) = (try std.num.parse_f64(t)) else { return .Err(DISP_E_TYPEMISMATCH) }
+            if !std.f64.is_finite(f) { return .Err(DISP_E_OVERFLOW) }
+            .Ok(f)
+        }
+    }
+}
+
+priv fn coerced_to_cy(v: CoercedVal) -> Result<i64, i32> {
+    match v {
+        .Empty => .Ok(0i64)
+        .I64(n) => {
+            let .Some(r) = checked_mul_i64(n, 10_000i64) else { return .Err(DISP_E_OVERFLOW) }
+            .Ok(r)
+        }
+        .U64(n) => {
+            let .Some(s) = checked_mul64(n, 10_000u64) else { return .Err(DISP_E_OVERFLOW) }
+            if s <= std.i64.MAX.cast_unsigned() { .Ok(s.cast_signed()) } else { .Err(DISP_E_OVERFLOW) }
+        }
+        .Float(f, _) | .Date(f) => f64_to_cy(f)
+        .Cy(c) => .Ok(c)
+        .Dec(d) => dec_to_cy(d)
+        .Bool(b) => .Ok(b.to_i64() * 10_000i64)
+        .Str(s) => {
+            let t = s.trim()
+            let i: u64 = 0u64
+            while i < t.len() && t.byte(i) == 36u8 { i += 1u64 }
+            let cleaned = t[i..t.len()].trim()
+            let d = match dec_parse_str(cleaned) {
+                .Ok(dv) => dv
+                .Err(hr) => return .Err(hr)
+            }
+            dec_to_cy(d)
+        }
+    }
+}
+
+priv fn coerced_to_decimal(v: CoercedVal) -> Result<DecVal, i32> {
+    match v {
+        .Empty => .Ok(DEC_ZERO)
+        .I64(n) => .Ok(dec_from_i64(n))
+        .U64(n) => .Ok(dec_from_u64(n))
+        .Float(f, prec) => dec_from_float(f, prec)
+        .Date(f) => dec_from_float(f, .Double)
+        .Cy(c) => .Ok(dec_from_cy(c))
+        .Dec(d) => .Ok(d)
+        .Bool(b) => .Ok(dec_from_i64(if b != 0i16 { -1i64 } else { 0i64 }))
+        .Str(s) => dec_parse_str(s)
+    }
+}
+
+priv fn coerced_to_date(
+    mut state: Oleaut32BState,
+    v: CoercedVal,
+) -> Result<f64, i32> needs { Oleaut32BHost } {
+    let dt = match v {
+        .Str(s) => {
+            match parse_ole_date_str(mut state, s, 0u32) {
+                .Ok(d) => d
+                .Err(hr) => return .Err(hr)
+            }
+        }
+        other => {
+            match coerced_to_f64(other) {
+                .Ok(d) => d
+                .Err(hr) => return .Err(hr)
+            }
+        }
+    }
+    if !std.f64.is_finite(dt) || dt <= (OLE_MIN_DAY - 1i64).to_f64() || dt >= (OLE_MAX_DAY + 1i64).to_f64() {
+        return .Err(DISP_E_OVERFLOW)
+    }
+    .Ok(dt)
+}
+
+priv fn coerced_to_bool(v: CoercedVal) -> Result<bool, i32> {
+    match v {
+        .Empty => .Ok(false)
+        .I64(n) => .Ok(n != 0i64)
+        .U64(n) => .Ok(n != 0u64)
+        .Float(f, _) | .Date(f) => .Ok(f != 0.0f64)
+        .Cy(c) => .Ok(c != 0i64)
+        .Dec(d) => .Ok(!u128_is_zero(d.mantissa))
+        .Bool(b) => .Ok(b != 0i16)
+        .Str(s) => {
+            let low = str_to_ascii_lower(s.trim())
+            if low == "true" || low == "#true#" { return .Ok(true) }
+            if low == "false" || low == "#false#" { return .Ok(false) }
+            if parse_ole_radix_i64(low) is .Some(r) {
+                return match r {
+                    .Ok(n) => .Ok(n != 0i64)
+                    .Err(hr) => .Err(hr)
+                }
+            }
+            let .Ok(f) = (try std.num.parse_f64(low)) else { return .Err(DISP_E_TYPEMISMATCH) }
+            .Ok(f != 0.0f64)
+        }
+    }
+}
+
+priv fn write_scalar(
+    mut state: Oleaut32BState,
+    v: CoercedVal,
+    vt: u16,
+    out_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match vt {
+        16u16 => { // VT_I1
+            let n: u8 = match v {
+                .Bool(b) => (i16_to_u16(b) & 0xFFu16).to_u8()
+                other => {
+                    let x = match coerced_to_i64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x < -128i64 || x > 127i64 { return .Err(DISP_E_OVERFLOW) }
+                    i8_to_u8(x.to_i8())
+                }
+            }
+            if !guest_wr_u8(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        17u16 => { // VT_UI1
+            let n: u8 = match v {
+                .Bool(b) => (i16_to_u16(b) & 0xFFu16).to_u8()
+                other => {
+                    let x = match coerced_to_u64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x > 255u64 { return .Err(DISP_E_OVERFLOW) }
+                    x.to_u8()
+                }
+            }
+            if !guest_wr_u8(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        2u16 => { // VT_I2
+            let n: u16 = match v {
+                .Bool(b) => i16_to_u16(b)
+                other => {
+                    let x = match coerced_to_i64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x < -32768i64 || x > 32767i64 { return .Err(DISP_E_OVERFLOW) }
+                    i16_to_u16(x.to_i16())
+                }
+            }
+            if !guest_wr_u16(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        18u16 => { // VT_UI2
+            let n: u16 = match v {
+                .Bool(b) => i16_to_u16(b)
+                other => {
+                    let x = match coerced_to_u64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x > 65535u64 { return .Err(DISP_E_OVERFLOW) }
+                    x.to_u16()
+                }
+            }
+            if !guest_wr_u16(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        3u16 | 22u16 => { // VT_I4 | VT_INT
+            let n: u32 = match v {
+                .Bool(b) => b.to_i32().cast_unsigned()
+                other => {
+                    let x = match coerced_to_i64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x < -2147483648i64 || x > 2147483647i64 { return .Err(DISP_E_OVERFLOW) }
+                    x.to_i32().cast_unsigned()
+                }
+            }
+            if !guest_wr_u32(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        19u16 | 23u16 => { // VT_UI4 | VT_UINT
+            let n: u32 = match v {
+                .Bool(b) => b.to_i32().cast_unsigned()
+                other => {
+                    let x = match coerced_to_u64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if x > 0xFFFF_FFFFu64 { return .Err(DISP_E_OVERFLOW) }
+                    x.to_u32()
+                }
+            }
+            if !guest_wr_u32(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        20u16 => { // VT_I8
+            let n: i64 = match v {
+                .Cy(c) if c < 0i64 => (c / 10_000i64) - 1i64
+                .Float(f, _) | .Date(f) => {
+                    if std.f64.is_nan(f) || f < -4611686018427387904.0f64 || f >= 4611686018427387904.0f64 {
+                        return .Err(DISP_E_OVERFLOW)
+                    }
+                    match coerced_to_i64(.Float(f, .Double)) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+                other => {
+                    match coerced_to_i64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+            }
+            if !guest_wr_u64(out_va, n.cast_unsigned()) { return .Err(E_INVALIDARG) }
+        }
+        21u16 => { // VT_UI8
+            let n = match coerced_to_u64(v) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            if !guest_wr_u64(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        4u16 => { // VT_R4
+            let n: f32 = match v {
+                .I64(k) => k.to_f32()
+                .U64(k) => k.to_f32()
+                other => {
+                    let f = match coerced_to_f64(other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                    if std.f64.abs(f) > std.f32.MAX.to_f64() { return .Err(DISP_E_OVERFLOW) }
+                    f.to_f32()
+                }
+            }
+            if !guest_wr_f32(out_va, n) { return .Err(E_INVALIDARG) }
+        }
+        5u16 => { // VT_R8
+            let f = match coerced_to_f64(v) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            if !guest_wr_f64(out_va, f) { return .Err(E_INVALIDARG) }
+        }
+        6u16 => { // VT_CY
+            let c = match coerced_to_cy(v) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            if !guest_wr_u64(out_va, c.cast_unsigned()) { return .Err(E_INVALIDARG) }
+        }
+        7u16 => { // VT_DATE
+            let dt = match v {
+                .Cy(_) | .Dec(_) => {
+                    match coerced_to_f64(v) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+                other => {
+                    match coerced_to_date(mut state, other) {
+                        .Ok(k) => k
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+            }
+            if !guest_wr_f64(out_va, dt) { return .Err(E_INVALIDARG) }
+        }
+        11u16 => { // VT_BOOL
+            let b = match coerced_to_bool(v) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            let raw: u16 = if b { 0xFFFFu16 } else { 0u16 }
+            if !guest_wr_u16(out_va, raw) { return .Err(E_INVALIDARG) }
+        }
+        14u16 => { // VT_DECIMAL (16-byte standalone; leave wReserved untouched)
+            let d = match coerced_to_decimal(v) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            if !is_valid_guest_span(out_va, 16u64) { return .Err(E_INVALIDARG) }
+            dec_write_standalone(d, out_va)
+        }
+        _ => return .Err(DISP_E_TYPEMISMATCH)
+    }
+    .Ok(())
+}
+
+priv fn var_convert_scalar(
+    mut state: Oleaut32BState,
+    val: CoercedVal,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    match write_scalar(mut state, val, vt, out_va) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn var_convert_from_dec(
+    mut state: Oleaut32BState,
+    dec_va: u64,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let d = match dec_read(dec_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    var_convert_scalar(mut state, .Dec(d), vt, out_va)
+}
+
+priv fn str_strip_prefix(s: str, pat: str) -> Option<str> {
+    if !pat.is_empty() && s.starts_with(pat) {
+        .Some(s[pat.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn str_strip_suffix(s: str, pat: str) -> Option<str> {
+    if !pat.is_empty() && s.ends_with(pat) {
+        .Some(s[0u64..(s.len() - pat.len())].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn str_all_ws(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        if !is_unicode_ws(dec.c) { return false }
+        i += dec.len
+    }
+    true
+}
+
+priv fn normalize_automation_number(
+    mut state: Oleaut32BState,
+    text: str,
+    lcid: u32,
+) -> Result<str, i32> needs { Oleaut32BHost } {
+    let s = text.trim()
+    if s.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+    if parse_ole_radix_i64(s).is_some() { return .Ok(s) }
+    let loc = match automation_locale(mut state, lcid) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let currency = locale_value(loc, 0x14u32, "$")
+    let monetary = !currency.is_empty() && s.contains(currency)
+    let decimal = locale_value(loc, if monetary { 0x16u32 } else { 0x0Eu32 }, ".")
+    let group = locale_value(loc, if monetary { 0x17u32 } else { 0x0Fu32 }, ",")
+    let minus = locale_value(loc, 0x51u32, "-")
+    let plus = locale_value(loc, 0x50u32, "+")
+    let sign: Option<bool> = .None
+    if s.starts_with("(") && s.ends_with(")") && s.len() >= 2u64 {
+        sign = .Some(true)
+        s = s[1u64..(s.len() - 1u64)].trim()
+    }
+    let had_currency = false
+    while true {
+        let progressed = false
+        if !had_currency {
+            if str_strip_prefix(s, currency) is .Some(rest) {
+                had_currency = true
+                s = rest.trim()
+                progressed = true
+            } else if str_strip_suffix(s, currency) is .Some(rest) {
+                had_currency = true
+                s = rest.trim()
+                progressed = true
+            }
+        }
+        if progressed { continue }
+        if sign.is_none() {
+            if str_strip_prefix(s, minus) is .Some(rest) {
+                sign = .Some(true)
+                s = rest.trim()
+                continue
+            }
+            if str_strip_suffix(s, minus) is .Some(rest) {
+                sign = .Some(true)
+                s = rest.trim()
+                continue
+            }
+            if str_strip_prefix(s, plus) is .Some(rest) {
+                sign = .Some(false)
+                s = rest.trim()
+                continue
+            }
+            if str_strip_suffix(s, plus) is .Some(rest) {
+                sign = .Some(false)
+                s = rest.trim()
+                continue
+            }
+        }
+        break
+    }
+    let out = ""
+    if sign is .Some(true) { std.text.push_byte(mut out, 45u8) }
+    let point = false
+    let exponent = false
+    let digit = false
+    let prev_digit = false
+    let group_ws = str_all_ws(group)
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let tail = s[pos..s.len()].clone()
+        if !point && !exponent {
+            if !decimal.is_empty() && tail.starts_with(decimal) {
+                point = true
+                prev_digit = false
+                std.text.push_byte(mut out, 46u8)
+                pos += decimal.len()
+                continue
+            }
+            let grp_len: u64 = if !group.is_empty() && tail.starts_with(group) {
+                group.len()
+            } else if group_ws && tail.starts_with(" ") {
+                1u64
+            } else {
+                0u64
+            }
+            if grp_len > 0u64 {
+                let next_pos = pos + grp_len
+                if !prev_digit || next_pos >= s.len() { return .Err(DISP_E_TYPEMISMATCH) }
+                let nb = s.byte(next_pos)
+                if nb < 48u8 || nb > 57u8 { return .Err(DISP_E_TYPEMISMATCH) }
+                prev_digit = false
+                pos = next_pos
+                continue
+            }
+        }
+        let ch = s.byte(pos)
+        if ch >= 48u8 && ch <= 57u8 {
+            prev_digit = true
+            digit = true
+        } else if (ch == 101u8 || ch == 69u8) && !exponent && digit {
+            prev_digit = false
+            exponent = true
+            digit = false
+        } else if (ch == 43u8 || ch == 45u8) && exponent && !out.is_empty() {
+            let last = out.byte(out.len() - 1u64)
+            if last != 101u8 && last != 69u8 { return .Err(DISP_E_TYPEMISMATCH) }
+        } else {
+            return .Err(DISP_E_TYPEMISMATCH)
+        }
+        if ch < 128u8 { std.text.push_byte(mut out, ch) }
+        pos += 1u64
+    }
+    if !digit { return .Err(DISP_E_TYPEMISMATCH) }
+    .Ok(out)
+}
+
+priv fn automation_string_value(
+    mut state: Oleaut32BState,
+    text: str,
+    lcid: u32,
+    flags: u32,
+    vt: u16,
+) -> Result<CoercedVal, i32> needs { Oleaut32BHost } {
+    if vt == VT_DATE {
+        return match parse_ole_date_str(mut state, text, lcid) {
+            .Ok(d) => .Ok(.Date(d))
+            .Err(hr) => .Err(hr)
+        }
+    }
+    if vt == VT_BOOL {
+        let t_tok = automation_bool_text(mut state, lcid, flags & VAR_LOCALBOOL, true)
+        if str_eq_ascii_ci(text, t_tok) || str_eq_ascii_ci(text, "True") || text == "#TRUE#" {
+            return .Ok(.Bool(-1i16))
+        }
+        let f_tok = automation_bool_text(mut state, lcid, flags & VAR_LOCALBOOL, false)
+        if str_eq_ascii_ci(text, f_tok) || str_eq_ascii_ci(text, "False") || text == "#FALSE#" {
+            return .Ok(.Bool(0i16))
+        }
+    }
+    match normalize_automation_number(mut state, text, lcid) {
+        .Ok(s) => .Ok(.Str(s))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn number_from_string(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    lcid: u32,
+    flags: u32,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if in_va == 0u64 || out_va == 0u64 { return DISP_E_TYPEMISMATCH }
+    let .Some(units) = read_wide_z_units(in_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let text = utf16_units_to_str_lossy(units.view_of())
+    let val = match automation_string_value(mut state, text, lcid, flags, vt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    match write_scalar(mut state, val, vt, out_va) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn automation_real(value: f64, precision: u64) -> str {
+    if value == 0.0f64 { return "0" }
+    if std.f64.is_nan(value) { return "NAN" }
+    if !std.f64.is_finite(value) {
+        return if value < 0.0f64 { "-INF" } else { "INF" }
+    }
+    let (digits, exponent) = f64_to_sci_digits(std.f64.abs(value), precision)
+    let trimmed_len = digits.len()
+    while trimmed_len > 1u64 && digits[trimmed_len - 1u64] == 0u8 {
+        trimmed_len -= 1u64
+    }
+    let text = if value < 0.0f64 { "-" } else { "" }
+    let neg_exp_sci = if exponent < -4i32 {
+        let extra = if trimmed_len > 2u64 { trimmed_len - 2u64 } else { 0u64 }
+        (-exponent).to_u64() + extra >= precision
+    } else {
+        false
+    }
+    if exponent >= precision.to_i32() || neg_exp_sci {
+        std.text.push_byte(mut text, (48u8 + digits[0u64]) & 127u8)
+        if trimmed_len > 1u64 {
+            std.text.push_byte(mut text, 46u8)
+            for i in 1u64..trimmed_len { std.text.push_byte(mut text, (48u8 + digits[i]) & 127u8) }
+        }
+        std.text.push_byte(mut text, 69u8) // 'E'
+        if exponent < 0i32 {
+            std.text.push_byte(mut text, 45u8)
+            push_u64_padded(mut text, (-exponent).to_u64(), 2u64)
+        } else {
+            std.text.push_byte(mut text, 43u8)
+            push_u64_padded(mut text, exponent.to_u64(), 2u64)
+        }
+    } else if exponent < 0i32 {
+        text.push("0.")
+        let zeros = (-exponent - 1i32).to_u64()
+        for _ in 0u64..zeros { std.text.push_byte(mut text, 48u8) }
+        for i in 0u64..trimmed_len { std.text.push_byte(mut text, (48u8 + digits[i]) & 127u8) }
+    } else {
+        let point = exponent.to_u64() + 1u64
+        if point >= trimmed_len {
+            for i in 0u64..trimmed_len { std.text.push_byte(mut text, (48u8 + digits[i]) & 127u8) }
+            for _ in 0u64..(point - trimmed_len) { std.text.push_byte(mut text, 48u8) }
+        } else {
+            for i in 0u64..point { std.text.push_byte(mut text, (48u8 + digits[i]) & 127u8) }
+            std.text.push_byte(mut text, 46u8)
+            for i in point..trimmed_len { std.text.push_byte(mut text, (48u8 + digits[i]) & 127u8) }
+        }
+    }
+    text
+}
+
+priv fn automation_text_out(
+    mut state: Oleaut32BState,
+    text: str,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let res = alloc_bstr_from_str(mut state, text)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, res)
+    if res == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn number_to_bstr(
+    mut state: Oleaut32BState,
+    value: CoercedVal,
+    lcid: u32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let currency = value is .Cy(_)
+    let raw = match value {
+        .Empty => return automation_text_out(mut state, "", out_va)
+        .Str(s) => return automation_text_out(mut state, s, out_va)
+        .Bool(b) => {
+            let txt = automation_bool_text(mut state, lcid, flags, b != 0i16)
+            return automation_text_out(mut state, txt, out_va)
+        }
+        .Float(f, .Single) => automation_real(f, 7u64)
+        .Float(f, .Double) => automation_real(f, 15u64)
+        .Date(d) => return var_bstr_from_date(mut state, d, lcid, flags, out_va)
+        .I64(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        .U64(n) => {
+            let s = ""
+            std.text.push_u64(mut s, n)
+            s
+        }
+        .Dec(d) => dec_format_str(d)
+        .Cy(c) => dec_format_str(dec_from_cy(c))
+    }
+    let text = if (flags & LOCALE_USE_NLS) != 0u32 {
+        match automation_nls_number(mut state, raw, lcid, flags, currency) {
+            .Ok(t) => t
+            .Err(hr) => return hr
+        }
+    } else if raw.contains(".") {
+        let loc = match automation_locale(mut state, lcid) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        raw.replace(".", locale_value(loc, 0x0Eu32, "."))
+    } else {
+        raw
+    }
+    automation_text_out(mut state, text, out_va)
+}
+
+priv fn var_bstr_from_dec(
+    mut state: Oleaut32BState,
+    dec_va: u64,
+    lcid: u32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let d = match dec_read(dec_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    number_to_bstr(mut state, .Dec(d), lcid, flags, out_va)
+}
+
+priv fn variant_text_flags(flags: u16) -> u32 {
+    let f = flags.to_u32()
+    (f & 0x18u32) | ((f & 0x60u32) << 2u32)
+        | (if (f & 4u32) != 0u32 { LOCALE_NOUSEROVERRIDE } else { 0u32 })
+        | (if (f & 0x80u32) != 0u32 { LOCALE_USE_NLS } else { 0u32 })
+}

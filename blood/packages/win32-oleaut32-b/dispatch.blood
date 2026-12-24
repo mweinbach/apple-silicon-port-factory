@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/oleaut32.rs
+// (Wine 12.0-rc2 dlls/oleaut32/oleaut32.spec).
+// Copyright (C) 1993-2026 the Wine project authors; 1997 Marcus Meissner,
+// 2003 Jon Griffiths.
+
+/// Win64 GPR + XMM ABI dispatcher for all 365 `oleaut32.dll` exports owned by
+/// `win32_oleaut32_b` (split into 4 match bands of `<= 100` arms each) plus
+/// the 94 internal COM vtable / dialog-proc tokens (`COM_VTABLE_BASE..END`).
+namespace win32_oleaut32_b
+
+priv fn dispatch_band_0(
+    mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match id {
+        0u32 => bstr_user_free(mut state, a.rcx, a.rdx) // BSTR_UserFree
+        1u32 => bstr_user_marshal(a.rcx, a.rdx, a.r8) // BSTR_UserMarshal
+        2u32 => bstr_user_size(a.rcx, a.u32(1u64), a.r8) // BSTR_UserSize
+        3u32 => bstr_user_unmarshal(mut state, a.rcx, a.rdx, a.r8) // BSTR_UserUnmarshal
+        4u32 => res_i32(bstr_from_vector(mut state, a.rcx, a.rdx)) // BstrFromVector
+        5u32 => {
+            clear_cust_data(mut state, a.rcx)
+            res_u32(0u32)
+        } // ClearCustData
+        6u32 => res_i32(create_error_info(mut state, a.rcx)) // CreateErrorInfo
+        7u32 => res_i32(disp_call_func(a.rcx, a.rdx, a.i32(2u64), a.u16(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))) // DispCallFunc
+        8u32 => res_i32(disp_get_ids_of_names(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9)) // DispGetIDsOfNames
+        9u32 => res_i32(disp_get_param(mut state, a.rcx, a.u32(1u64), a.u16(2u64), a.r9, a.arg(4u64))) // DispGetParam
+        10u32 => res_i32(disp_invoke(mut state, a.rcx, a.rdx, a.i32(2u64), a.u16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))) // DispInvoke
+        11u32 => res_i32(dos_date_time_to_variant_time(a.u16(0u64), a.u16(1u64), a.r8)) // DosDateTimeToVariantTime
+        12u32 => res_i32(get_active_object(mut state, a.rcx, a.rdx, a.r8)) // GetActiveObject
+        13u32 => res_i32(get_alt_month_names(mut state, a.u32(0u64), a.rdx)) // GetAltMonthNames
+        14u32 => res_i32(get_error_info(mut state, a.u32(0u64), a.rdx)) // GetErrorInfo
+        15u32 => res_i32(get_var_conversion_locale_setting(state, a.rcx)) // GetVarConversionLocaleSetting
+        16u32 => safearray_legacy_op(mut state, 1u32, a.rcx, a.rdx, a.r8, a.r9, true) // LPSAFEARRAY_Marshal
+        17u32 => safearray_legacy_op(mut state, 0u32, a.rcx, a.u32(1u64).to_u64(), a.r8, a.r9, false) // LPSAFEARRAY_Size
+        18u32 => safearray_legacy_op(mut state, 2u32, a.rcx, a.rdx, a.r8, a.r9, true) // LPSAFEARRAY_Unmarshal
+        19u32 => safearray_user_op(mut state, 3u32, a.rcx, 0u64, a.rdx, false) // LPSAFEARRAY_UserFree
+        20u32 => safearray_user_op(mut state, 1u32, a.rcx, a.rdx, a.r8, true) // LPSAFEARRAY_UserMarshal
+        21u32 => safearray_user_op(mut state, 0u32, a.rcx, a.u32(1u64).to_u64(), a.r8, false) // LPSAFEARRAY_UserSize
+        22u32 => safearray_user_op(mut state, 2u32, a.rcx, a.rdx, a.r8, true) // LPSAFEARRAY_UserUnmarshal
+        23u32 => res_u32(oa_build_version()) // OaBuildVersion
+        24u32 => res_i32(ole_create_font_indirect(mut state, a.rcx, a.rdx, a.r8)) // OleCreateFontIndirect
+        25u32 => res_i32(ole_create_picture_indirect(mut state, a.rcx, a.rdx, a.i32(2u64), a.r9)) // OleCreatePictureIndirect
+        26u32 => res_i32(ole_create_property_frame(mut state, a)) // OleCreatePropertyFrame
+        27u32 => res_i32(ole_create_property_frame_indirect(mut state, a.rcx)) // OleCreatePropertyFrameIndirect
+        28u32 => res_u64(ole_icon_to_cursor(a.rcx, a.rdx)) // OleIconToCursor
+        29u32 => res_i32(ole_load_picture(mut state, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.arg(4u64))) // OleLoadPicture
+        30u32 => res_i32(ole_load_picture_ex(mut state, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64))) // OleLoadPictureEx
+        31u32 => res_i32(ole_load_picture_file(mut state, a.rcx, a.rdx)) // OleLoadPictureFile
+        32u32 => res_i32(ole_load_picture_file_ex(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))) // OleLoadPictureFileEx
+        33u32 => res_i32(ole_load_picture_path(mut state, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))) // OleLoadPicturePath
+        34u32 => res_i32(ole_save_picture_file(mut state, a.rcx, a.rdx)) // OleSavePictureFile
+        35u32 => res_i32(ole_translate_color(a.u32(0u64), a.rdx, a.r8)) // OleTranslateColor
+        36u32 => res_i32(register_active_object(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9)) // RegisterActiveObject
+        37u32 => res_i32(revoke_active_object(mut state, a.u32(0u64), a.rdx)) // RevokeActiveObject
+        38u32 => res_i32(safe_array_alloc_data(mut state, a.rcx)) // SafeArrayAllocData
+        39u32 => res_i32(safe_array_alloc_descriptor(mut state, a.u32(0u64), a.rdx)) // SafeArrayAllocDescriptor
+        40u32 => res_i32(safe_array_alloc_descriptor_ex(mut state, a.u16(0u64), a.u32(1u64), a.r8)) // SafeArrayAllocDescriptorEx
+        41u32 => res_i32(safe_array_copy_data(mut state, a.rcx, a.rdx)) // SafeArrayCopyData
+        42u32 => res_u64(safe_array_create_ex(mut state, a.u16(0u64), a.u32(1u64), a.r8, a.r9)) // SafeArrayCreateEx
+        43u32 => res_u64(safe_array_create_vector_ex(mut state, a.u16(0u64), a.i32(1u64), a.u32(2u64), a.r9)) // SafeArrayCreateVectorEx
+        44u32 => res_i32(safe_array_destroy_data(mut state, a.rcx)) // SafeArrayDestroyData
+        45u32 => res_i32(safe_array_destroy_descriptor(mut state, a.rcx)) // SafeArrayDestroyDescriptor
+        46u32 => res_i32(safe_array_get_iid(a.rcx, a.rdx)) // SafeArrayGetIID
+        47u32 => res_i32(safe_array_get_record_info(mut state, a.rcx, a.rdx)) // SafeArrayGetRecordInfo
+        48u32 => res_i32(safe_array_ptr_of_index(a.rcx, a.rdx, a.r8)) // SafeArrayPtrOfIndex
+        49u32 => res_i32(safe_array_redim(mut state, a.rcx, a.rdx)) // SafeArrayRedim
+        50u32 => res_i32(safe_array_set_iid(a.rcx, a.rdx)) // SafeArraySetIID
+        51u32 => res_i32(safe_array_set_record_info(mut state, a.rcx, a.rdx)) // SafeArraySetRecordInfo
+        52u32 => res_i32(set_error_info(mut state, a.u32(0u64), a.rdx)) // SetErrorInfo
+        53u32 => {
+            set_oa_no_cache()
+            res_u32(0u32)
+        } // SetOaNoCache
+        54u32 => res_i32(set_var_conversion_locale_setting(mut state, a.u32(0u64))) // SetVarConversionLocaleSetting
+        55u32 => res_i32(sys_realloc_string_len(mut state, a.rcx, a.rdx, a.u32(2u64))) // SysReAllocStringLen
+        56u32 => res_i32(system_time_to_variant_time(a.rcx, a.rdx)) // SystemTimeToVariantTime
+        57u32 => user_wire_dispatch(mut state, 1u8, 2u8, a.rcx, a.rdx) // UserBSTR_free_inst
+        58u32 => user_wire_dispatch(mut state, 1u8, 3u8, a.rcx, a.rdx) // UserBSTR_free_local
+        59u32 => user_wire_dispatch(mut state, 1u8, 0u8, a.rcx, a.rdx) // UserBSTR_from_local
+        60u32 => user_wire_dispatch(mut state, 1u8, 1u8, a.rcx, a.rdx) // UserBSTR_to_local
+        61u32 => user_wire_dispatch(mut state, 3u8, 2u8, a.rcx, a.rdx) // UserEXCEPINFO_free_inst
+        62u32 => user_wire_dispatch(mut state, 3u8, 3u8, a.rcx, a.rdx) // UserEXCEPINFO_free_local
+        63u32 => user_wire_dispatch(mut state, 3u8, 0u8, a.rcx, a.rdx) // UserEXCEPINFO_from_local
+        64u32 => user_wire_dispatch(mut state, 3u8, 1u8, a.rcx, a.rdx) // UserEXCEPINFO_to_local
+        65u32 => user_wire_dispatch(mut state, 0u8, 2u8, a.rcx, a.rdx) // UserHWND_free_inst
+        66u32 => user_wire_dispatch(mut state, 0u8, 3u8, a.rcx, a.rdx) // UserHWND_free_local
+        67u32 => user_wire_dispatch(mut state, 0u8, 0u8, a.rcx, a.rdx) // UserHWND_from_local
+        68u32 => user_wire_dispatch(mut state, 0u8, 1u8, a.rcx, a.rdx) // UserHWND_to_local
+        69u32 => user_wire_dispatch(mut state, 4u8, 2u8, a.rcx, a.rdx) // UserMSG_free_inst
+        70u32 => user_wire_dispatch(mut state, 4u8, 3u8, a.rcx, a.rdx) // UserMSG_free_local
+        71u32 => user_wire_dispatch(mut state, 4u8, 0u8, a.rcx, a.rdx) // UserMSG_from_local
+        72u32 => user_wire_dispatch(mut state, 4u8, 1u8, a.rcx, a.rdx) // UserMSG_to_local
+        73u32 => user_wire_dispatch(mut state, 2u8, 2u8, a.rcx, a.rdx) // UserVARIANT_free_inst
+        74u32 => user_wire_dispatch(mut state, 2u8, 3u8, a.rcx, a.rdx) // UserVARIANT_free_local
+        75u32 => user_wire_dispatch(mut state, 2u8, 0u8, a.rcx, a.rdx) // UserVARIANT_from_local
+        76u32 => user_wire_dispatch(mut state, 2u8, 1u8, a.rcx, a.rdx) // UserVARIANT_to_local
+        77u32 => variant_user_op(mut state, 3u32, a.rcx, 0u64, a.rdx, false) // VARIANT_UserFree
+        78u32 => variant_user_op(mut state, 1u32, a.rcx, a.rdx, a.r8, true) // VARIANT_UserMarshal
+        79u32 => variant_user_op(mut state, 0u32, a.rcx, a.u32(1u64).to_u64(), a.r8, false) // VARIANT_UserSize
+        80u32 => variant_user_op(mut state, 2u32, a.rcx, a.rdx, a.r8, true) // VARIANT_UserUnmarshal
+        81u32 => res_i32(unary_variant(mut state, a.rcx, a.rdx, .Abs)) // VarAbs
+        82u32 => res_i32(binary_op_export(mut state, .Add, a.rcx, a.rdx, a.r8)) // VarAdd
+        83u32 => res_i32(binary_op_export(mut state, .And, a.rcx, a.rdx, a.r8)) // VarAnd
+        84u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_BOOL, a.rdx)) // VarBoolFromCy
+        85u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_BOOL, a.rdx)) // VarBoolFromDate
+        86u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_BOOL, a.rdx)) // VarBoolFromDec
+        87u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_BOOL, a.r8, 2u64)) // VarBoolFromDisp
+        88u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_BOOL, a.rdx)) // VarBoolFromI1
+        89u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_BOOL, a.rdx)) // VarBoolFromI2
+        90u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_BOOL, a.rdx)) // VarBoolFromI4
+        91u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_BOOL, a.rdx)) // VarBoolFromI8
+        92u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_BOOL, a.rdx)) // VarBoolFromR4
+        93u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_BOOL, a.rdx)) // VarBoolFromR8
+        94u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_BOOL, a.r9)) // VarBoolFromStr
+        95u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_BOOL, a.rdx)) // VarBoolFromUI1
+        96u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_BOOL, a.rdx)) // VarBoolFromUI2
+        97u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_BOOL, a.rdx)) // VarBoolFromUI4
+        98u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_BOOL, a.rdx)) // VarBoolFromUI8
+        99u32 => res_i32(var_bstr_cat(mut state, a.rcx, a.rdx, a.r8)) // VarBstrCat
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_band_1(
+    mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match id {
+        100u32 => res_i32(var_bstr_cmp(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))) // VarBstrCmp
+        101u32 => res_i32(number_to_bstr(mut state, CoercedVal.Bool(a.i16(0u64)), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromBool
+        102u32 => res_i32(number_to_bstr(mut state, CoercedVal.Cy(a.rcx.cast_signed()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromCy
+        103u32 => res_i32(var_bstr_from_date(mut state, x.f64(0u64), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromDate
+        104u32 => res_i32(var_bstr_from_dec(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromDec
+        105u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), a.u16(2u64), VT_BSTR, a.r9, 8u64)) // VarBstrFromDisp
+        106u32 => res_i32(number_to_bstr(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromI1
+        107u32 => res_i32(number_to_bstr(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromI2
+        108u32 => res_i32(number_to_bstr(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromI4
+        109u32 => res_i32(number_to_bstr(mut state, CoercedVal.I64(a.rcx.cast_signed()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromI8
+        110u32 => res_i32(number_to_bstr(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromR4
+        111u32 => res_i32(number_to_bstr(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromR8
+        112u32 => res_i32(number_to_bstr(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromUI1
+        113u32 => res_i32(number_to_bstr(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromUI2
+        114u32 => res_i32(number_to_bstr(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromUI4
+        115u32 => res_i32(number_to_bstr(mut state, CoercedVal.U64(a.rcx), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromUI8
+        116u32 => res_i32(binary_with_disp(mut state, a.rcx, a.rdx, a.r8, 3u8)) // VarCat
+        117u32 => res_i32(var_cmp(mut state, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))) // VarCmp
+        118u32 => res_i32(var_cy_abs(a.rcx.cast_signed(), a.rdx)) // VarCyAbs
+        119u32 => res_i32(var_cy_add(a.rcx.cast_signed(), a.rdx.cast_signed(), a.r8)) // VarCyAdd
+        120u32 => res_i32(var_cy_cmp(a.rcx.cast_signed(), a.rdx.cast_signed())) // VarCyCmp
+        121u32 => res_i32(var_cy_cmp_r8(a.rcx.cast_signed(), x.f64(1u64))) // VarCyCmpR8
+        122u32 => res_i32(var_cy_fix(a.rcx.cast_signed(), a.rdx)) // VarCyFix
+        123u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_CY, a.rdx)) // VarCyFromBool
+        124u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_CY, a.rdx)) // VarCyFromDate
+        125u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_CY, a.rdx)) // VarCyFromDec
+        126u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_CY, a.r8, 8u64)) // VarCyFromDisp
+        127u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_CY, a.rdx)) // VarCyFromI1
+        128u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_CY, a.rdx)) // VarCyFromI2
+        129u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_CY, a.rdx)) // VarCyFromI4
+        130u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_CY, a.rdx)) // VarCyFromI8
+        131u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_CY, a.rdx)) // VarCyFromR4
+        132u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_CY, a.rdx)) // VarCyFromR8
+        133u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_CY, a.r9)) // VarCyFromStr
+        134u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_CY, a.rdx)) // VarCyFromUI1
+        135u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_CY, a.rdx)) // VarCyFromUI2
+        136u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_CY, a.rdx)) // VarCyFromUI4
+        137u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_CY, a.rdx)) // VarCyFromUI8
+        138u32 => res_i32(var_cy_int(a.rcx.cast_signed(), a.rdx)) // VarCyInt
+        139u32 => res_i32(var_cy_mul(a.rcx.cast_signed(), a.rdx.cast_signed(), a.r8)) // VarCyMul
+        140u32 => res_i32(var_cy_mul_i4(a.rcx.cast_signed(), a.i32(1u64), a.r8)) // VarCyMulI4
+        141u32 => res_i32(var_cy_mul_i8(a.rcx.cast_signed(), a.rdx.cast_signed(), a.r8)) // VarCyMulI8
+        142u32 => res_i32(var_cy_neg(a.rcx.cast_signed(), a.rdx)) // VarCyNeg
+        143u32 => res_i32(var_cy_round(a.rcx.cast_signed(), a.i32(1u64), a.r8)) // VarCyRound
+        144u32 => res_i32(var_cy_sub(a.rcx.cast_signed(), a.rdx.cast_signed(), a.r8)) // VarCySub
+        145u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_DATE, a.rdx)) // VarDateFromBool
+        146u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_DATE, a.rdx)) // VarDateFromCy
+        147u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_DATE, a.rdx)) // VarDateFromDec
+        148u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_DATE, a.r8, 8u64)) // VarDateFromDisp
+        149u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_DATE, a.rdx)) // VarDateFromI1
+        150u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_DATE, a.rdx)) // VarDateFromI2
+        151u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_DATE, a.rdx)) // VarDateFromI4
+        152u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_DATE, a.rdx)) // VarDateFromI8
+        153u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_DATE, a.rdx)) // VarDateFromR4
+        154u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_DATE, a.rdx)) // VarDateFromR8
+        155u32 => res_i32(var_date_from_str(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)) // VarDateFromStr
+        156u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_DATE, a.rdx)) // VarDateFromUI1
+        157u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_DATE, a.rdx)) // VarDateFromUI2
+        158u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_DATE, a.rdx)) // VarDateFromUI4
+        159u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_DATE, a.rdx)) // VarDateFromUI8
+        160u32 => res_i32(var_date_from_udate_ex(a.rcx, LCID_US, a.u32(1u64), a.r8)) // VarDateFromUdate
+        161u32 => res_i32(var_date_from_udate_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)) // VarDateFromUdateEx
+        162u32 => res_i32(var_dec_sign_change(a.rcx, a.rdx, false)) // VarDecAbs
+        163u32 => res_i32(var_dec_bin(a.rcx, a.rdx, a.r8, 0u8)) // VarDecAdd
+        164u32 => res_i32(var_dec_cmp(a.rcx, a.rdx)) // VarDecCmp
+        165u32 => res_i32(var_dec_cmp_r8(a.rcx, x.f64(1u64))) // VarDecCmpR8
+        166u32 => res_i32(var_dec_bin(a.rcx, a.rdx, a.r8, 3u8)) // VarDecDiv
+        167u32 => res_i32(var_dec_integer(a.rcx, a.rdx, false)) // VarDecFix
+        168u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_DECIMAL, a.rdx)) // VarDecFromBool
+        169u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_DECIMAL, a.rdx)) // VarDecFromCy
+        170u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_DECIMAL, a.rdx)) // VarDecFromDate
+        171u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_DECIMAL, a.r8, 16u64)) // VarDecFromDisp
+        172u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_DECIMAL, a.rdx)) // VarDecFromI1
+        173u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_DECIMAL, a.rdx)) // VarDecFromI2
+        174u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_DECIMAL, a.rdx)) // VarDecFromI4
+        175u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_DECIMAL, a.rdx)) // VarDecFromI8
+        176u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_DECIMAL, a.rdx)) // VarDecFromR4
+        177u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_DECIMAL, a.rdx)) // VarDecFromR8
+        178u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_DECIMAL, a.r9)) // VarDecFromStr
+        179u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_DECIMAL, a.rdx)) // VarDecFromUI1
+        180u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_DECIMAL, a.rdx)) // VarDecFromUI2
+        181u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_DECIMAL, a.rdx)) // VarDecFromUI4
+        182u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_DECIMAL, a.rdx)) // VarDecFromUI8
+        183u32 => res_i32(var_dec_integer(a.rcx, a.rdx, true)) // VarDecInt
+        184u32 => res_i32(var_dec_bin(a.rcx, a.rdx, a.r8, 2u8)) // VarDecMul
+        185u32 => res_i32(var_dec_sign_change(a.rcx, a.rdx, true)) // VarDecNeg
+        186u32 => res_i32(var_dec_round(a.rcx, a.i32(1u64), a.r8)) // VarDecRound
+        187u32 => res_i32(var_dec_bin(a.rcx, a.rdx, a.r8, 1u8)) // VarDecSub
+        188u32 => res_i32(binary_op_export(mut state, .Div, a.rcx, a.rdx, a.r8)) // VarDiv
+        189u32 => res_i32(binary_op_export(mut state, .Eqv, a.rcx, a.rdx, a.r8)) // VarEqv
+        190u32 => res_i32(unary_variant(mut state, a.rcx, a.rdx, .Fix)) // VarFix
+        191u32 => res_i32(var_format(mut state, a.rcx, a.rdx, a.i32(2u64), a.i32(3u64), a.u32(4u64), a.arg(5u64))) // VarFormat
+        192u32 => res_i32(var_format_currency(mut state, a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), a.u32(5u64), a.arg(6u64))) // VarFormatCurrency
+        193u32 => res_i32(var_format_date_time(mut state, a.rcx, a.i32(1u64), a.u32(2u64), a.r9)) // VarFormatDateTime
+        194u32 => res_i32(var_format_from_tokens(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))) // VarFormatFromTokens
+        195u32 => res_i32(var_format_number(mut state, a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), a.u32(5u64), a.arg(6u64))) // VarFormatNumber
+        196u32 => res_i32(var_format_percent(mut state, a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), a.u32(5u64), a.arg(6u64))) // VarFormatPercent
+        197u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_I1, a.rdx)) // VarI1FromBool
+        198u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_I1, a.rdx)) // VarI1FromCy
+        199u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_I1, a.rdx)) // VarI1FromDate
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_band_2(
+    mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match id {
+        200u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_I1, a.rdx)) // VarI1FromDec
+        201u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_I1, a.r8, 1u64)) // VarI1FromDisp
+        202u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_I1, a.rdx)) // VarI1FromI2
+        203u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_I1, a.rdx)) // VarI1FromI4
+        204u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_I1, a.rdx)) // VarI1FromI8
+        205u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_I1, a.rdx)) // VarI1FromR4
+        206u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_I1, a.rdx)) // VarI1FromR8
+        207u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_I1, a.r9)) // VarI1FromStr
+        208u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_I1, a.rdx)) // VarI1FromUI1
+        209u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_I1, a.rdx)) // VarI1FromUI2
+        210u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_I1, a.rdx)) // VarI1FromUI4
+        211u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_I1, a.rdx)) // VarI1FromUI8
+        212u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_I2, a.rdx)) // VarI2FromBool
+        213u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_I2, a.rdx)) // VarI2FromCy
+        214u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_I2, a.rdx)) // VarI2FromDate
+        215u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_I2, a.rdx)) // VarI2FromDec
+        216u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_I2, a.r8, 2u64)) // VarI2FromDisp
+        217u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_I2, a.rdx)) // VarI2FromI1
+        218u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_I2, a.rdx)) // VarI2FromI4
+        219u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_I2, a.rdx)) // VarI2FromI8
+        220u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_I2, a.rdx)) // VarI2FromR4
+        221u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_I2, a.rdx)) // VarI2FromR8
+        222u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_I2, a.r9)) // VarI2FromStr
+        223u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_I2, a.rdx)) // VarI2FromUI1
+        224u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_I2, a.rdx)) // VarI2FromUI2
+        225u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_I2, a.rdx)) // VarI2FromUI4
+        226u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_I2, a.rdx)) // VarI2FromUI8
+        227u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_I4, a.rdx)) // VarI4FromBool
+        228u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_I4, a.rdx)) // VarI4FromCy
+        229u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_I4, a.rdx)) // VarI4FromDate
+        230u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_I4, a.rdx)) // VarI4FromDec
+        231u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_I4, a.r8, 4u64)) // VarI4FromDisp
+        232u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_I4, a.rdx)) // VarI4FromI1
+        233u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_I4, a.rdx)) // VarI4FromI2
+        234u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_I4, a.rdx)) // VarI4FromI8
+        235u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_I4, a.rdx)) // VarI4FromR4
+        236u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_I4, a.r9)) // VarI4FromStr
+        237u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_I4, a.rdx)) // VarI4FromUI1
+        238u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_I4, a.rdx)) // VarI4FromUI2
+        239u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_I4, a.rdx)) // VarI4FromUI4
+        240u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_I4, a.rdx)) // VarI4FromUI8
+        241u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_I8, a.rdx)) // VarI8FromBool
+        242u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_I8, a.rdx)) // VarI8FromCy
+        243u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_I8, a.rdx)) // VarI8FromDate
+        244u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_I8, a.rdx)) // VarI8FromDec
+        245u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_I8, a.r8, 8u64)) // VarI8FromDisp
+        246u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_I8, a.rdx)) // VarI8FromI2
+        247u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_I8, a.rdx)) // VarI8FromR4
+        248u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_I8, a.rdx)) // VarI8FromR8
+        249u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_I8, a.r9)) // VarI8FromStr
+        250u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_I8, a.rdx)) // VarI8FromUI1
+        251u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_I8, a.rdx)) // VarI8FromUI4
+        252u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_I8, a.rdx)) // VarI8FromUI8
+        253u32 => res_i32(binary_with_disp(mut state, a.rcx, a.rdx, a.r8, 0u8)) // VarIdiv
+        254u32 => res_i32(binary_op_export(mut state, .Imp, a.rcx, a.rdx, a.r8)) // VarImp
+        255u32 => res_i32(unary_variant(mut state, a.rcx, a.rdx, .Int)) // VarInt
+        256u32 => res_i32(binary_with_disp(mut state, a.rcx, a.rdx, a.r8, 1u8)) // VarMod
+        257u32 => res_i32(var_month_name(mut state, a.i32(0u64), a.i32(1u64), a.u32(2u64), a.r9)) // VarMonthName
+        258u32 => res_i32(binary_op_export(mut state, .Mul, a.rcx, a.rdx, a.r8)) // VarMul
+        259u32 => res_i32(unary_variant(mut state, a.rcx, a.rdx, .Neg)) // VarNeg
+        260u32 => res_i32(unary_variant(mut state, a.rcx, a.rdx, .Not)) // VarNot
+        261u32 => res_i32(var_num_from_parse_num(a.rcx, a.rdx, a.u32(2u64), a.r9)) // VarNumFromParseNum
+        262u32 => res_i32(binary_op_export(mut state, .Or, a.rcx, a.rdx, a.r8)) // VarOr
+        263u32 => res_i32(var_parse_num_from_str(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64))) // VarParseNumFromStr
+        264u32 => res_i32(binary_with_disp(mut state, a.rcx, a.rdx, a.r8, 2u8)) // VarPow
+        265u32 => res_i32(var_r4_cmp_r8(x.f32(0u64), x.f64(1u64))) // VarR4CmpR8
+        266u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_R4, a.rdx)) // VarR4FromBool
+        267u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_R4, a.rdx)) // VarR4FromCy
+        268u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_R4, a.rdx)) // VarR4FromDate
+        269u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_R4, a.rdx)) // VarR4FromDec
+        270u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_R4, a.r8, 4u64)) // VarR4FromDisp
+        271u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_R4, a.rdx)) // VarR4FromI1
+        272u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_R4, a.rdx)) // VarR4FromI2
+        273u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_R4, a.rdx)) // VarR4FromI4
+        274u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_R4, a.rdx)) // VarR4FromI8
+        275u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_R4, a.rdx)) // VarR4FromR8
+        276u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_R4, a.r9)) // VarR4FromStr
+        277u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_R4, a.rdx)) // VarR4FromUI1
+        278u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_R4, a.rdx)) // VarR4FromUI2
+        279u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_R4, a.rdx)) // VarR4FromUI4
+        280u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_R4, a.rdx)) // VarR4FromUI8
+        281u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_R8, a.rdx)) // VarR8FromBool
+        282u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_R8, a.rdx)) // VarR8FromCy
+        283u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_R8, a.rdx)) // VarR8FromDate
+        284u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_R8, a.rdx)) // VarR8FromDec
+        285u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_R8, a.r8, 8u64)) // VarR8FromDisp
+        286u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_R8, a.rdx)) // VarR8FromI1
+        287u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_R8, a.rdx)) // VarR8FromI2
+        288u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_R8, a.rdx)) // VarR8FromI4
+        289u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_R8, a.rdx)) // VarR8FromI8
+        290u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_R8, a.rdx)) // VarR8FromR4
+        291u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_R8, a.r9)) // VarR8FromStr
+        292u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_R8, a.rdx)) // VarR8FromUI1
+        293u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_R8, a.rdx)) // VarR8FromUI2
+        294u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_R8, a.rdx)) // VarR8FromUI4
+        295u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_R8, a.rdx)) // VarR8FromUI8
+        296u32 => res_i32(var_r8_pow(x.f64(0u64), x.f64(1u64), a.r8)) // VarR8Pow
+        297u32 => res_i32(unary_variant(mut state, a.rcx, a.r8, .Round(a.i32(1u64)))) // VarRound
+        298u32 => res_i32(binary_op_export(mut state, .Sub, a.rcx, a.rdx, a.r8)) // VarSub
+        299u32 => res_i32(var_tokenize_format_string(a.rcx, a.rdx, a.i32(2u64), a.i32(3u64), a.i32(4u64), a.u32(5u64), a.arg(6u64))) // VarTokenizeFormatString
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_band_3(
+    mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match id {
+        300u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_UI1, a.rdx)) // VarUI1FromBool
+        301u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_UI1, a.rdx)) // VarUI1FromCy
+        302u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_UI1, a.rdx)) // VarUI1FromDate
+        303u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_UI1, a.rdx)) // VarUI1FromDec
+        304u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_UI1, a.r8, 1u64)) // VarUI1FromDisp
+        305u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_UI1, a.rdx)) // VarUI1FromI1
+        306u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_UI1, a.rdx)) // VarUI1FromI2
+        307u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_UI1, a.rdx)) // VarUI1FromI8
+        308u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_UI1, a.rdx)) // VarUI1FromR4
+        309u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_UI1, a.rdx)) // VarUI1FromR8
+        310u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_UI1, a.r9)) // VarUI1FromStr
+        311u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_UI1, a.rdx)) // VarUI1FromUI2
+        312u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_UI1, a.rdx)) // VarUI1FromUI4
+        313u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_UI1, a.rdx)) // VarUI1FromUI8
+        314u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_UI2, a.rdx)) // VarUI2FromBool
+        315u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_UI2, a.rdx)) // VarUI2FromCy
+        316u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_UI2, a.rdx)) // VarUI2FromDate
+        317u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_UI2, a.rdx)) // VarUI2FromDec
+        318u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_UI2, a.r8, 2u64)) // VarUI2FromDisp
+        319u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_UI2, a.rdx)) // VarUI2FromI1
+        320u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_UI2, a.rdx)) // VarUI2FromI2
+        321u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_UI2, a.rdx)) // VarUI2FromI4
+        322u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_UI2, a.rdx)) // VarUI2FromI8
+        323u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_UI2, a.rdx)) // VarUI2FromR4
+        324u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_UI2, a.rdx)) // VarUI2FromR8
+        325u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_UI2, a.r9)) // VarUI2FromStr
+        326u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_UI2, a.rdx)) // VarUI2FromUI1
+        327u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_UI2, a.rdx)) // VarUI2FromUI4
+        328u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_UI2, a.rdx)) // VarUI2FromUI8
+        329u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_UI4, a.rdx)) // VarUI4FromBool
+        330u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_UI4, a.rdx)) // VarUI4FromCy
+        331u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_UI4, a.rdx)) // VarUI4FromDate
+        332u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_UI4, a.rdx)) // VarUI4FromDec
+        333u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_UI4, a.r8, 4u64)) // VarUI4FromDisp
+        334u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_UI4, a.rdx)) // VarUI4FromI1
+        335u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_UI4, a.rdx)) // VarUI4FromI2
+        336u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i32(0u64).to_i64()), VT_UI4, a.rdx)) // VarUI4FromI4
+        337u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_UI4, a.rdx)) // VarUI4FromI8
+        338u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_UI4, a.rdx)) // VarUI4FromR4
+        339u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_UI4, a.rdx)) // VarUI4FromR8
+        340u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_UI4, a.r9)) // VarUI4FromStr
+        341u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_UI4, a.rdx)) // VarUI4FromUI1
+        342u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_UI4, a.rdx)) // VarUI4FromUI2
+        343u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.rcx), VT_UI4, a.rdx)) // VarUI4FromUI8
+        344u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_UI8, a.rdx)) // VarUI8FromBool
+        345u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_UI8, a.rdx)) // VarUI8FromCy
+        346u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Date(x.f64(0u64)), VT_UI8, a.rdx)) // VarUI8FromDate
+        347u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_UI8, a.rdx)) // VarUI8FromDec
+        348u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_UI8, a.r8, 8u64)) // VarUI8FromDisp
+        349u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i8(0u64).to_i64()), VT_UI8, a.rdx)) // VarUI8FromI1
+        350u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.i16(0u64).to_i64()), VT_UI8, a.rdx)) // VarUI8FromI2
+        351u32 => res_i32(var_convert_scalar(mut state, CoercedVal.I64(a.rcx.cast_signed()), VT_UI8, a.rdx)) // VarUI8FromI8
+        352u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f32(0u64).to_f64(), Precision.Single), VT_UI8, a.rdx)) // VarUI8FromR4
+        353u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Float(x.f64(0u64), Precision.Double), VT_UI8, a.rdx)) // VarUI8FromR8
+        354u32 => res_i32(number_from_string(mut state, a.rcx, a.u32(1u64), a.u32(2u64), VT_UI8, a.r9)) // VarUI8FromStr
+        355u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u8(0u64).to_u64()), VT_UI8, a.rdx)) // VarUI8FromUI1
+        356u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u16(0u64).to_u64()), VT_UI8, a.rdx)) // VarUI8FromUI2
+        357u32 => res_i32(var_convert_scalar(mut state, CoercedVal.U64(a.u32(0u64).to_u64()), VT_UI8, a.rdx)) // VarUI8FromUI4
+        358u32 => res_i32(var_udate_from_date(x.f64(0u64), a.u32(1u64), a.r8)) // VarUdateFromDate
+        359u32 => res_i32(var_weekday_name(mut state, a.i32(0u64), a.i32(1u64), a.i32(2u64), a.u32(3u64), a.arg(4u64))) // VarWeekdayName
+        360u32 => res_i32(binary_op_export(mut state, .Xor, a.rcx, a.rdx, a.r8)) // VarXor
+        361u32 => res_i32(variant_change_type_ex(mut state, a.rcx, a.rdx, a.u32(2u64), a.u16(3u64), a.u16(4u64))) // VariantChangeTypeEx
+        362u32 => res_i32(variant_time_to_dos_date_time(x.f64(0u64), a.rdx, a.r8)) // VariantTimeToDosDateTime
+        363u32 => res_i32(variant_time_to_system_time(x.f64(0u64), a.rdx)) // VariantTimeToSystemTime
+        364u32 => res_i32(vector_from_bstr(mut state, a.rcx, a.rdx)) // VectorFromBstr
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch a primary export by dense ID (`0..365`) with active `Oleaut32BHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Oleaut32BState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    let out = if id < 100u32 {
+        dispatch_band_0(mut state, id, a, x)
+    } else if id < 200u32 {
+        dispatch_band_1(mut state, id, a, x)
+    } else if id < 300u32 {
+        dispatch_band_2(mut state, id, a, x)
+    } else {
+        dispatch_band_3(mut state, id, a, x)
+    }
+    .Some(out)
+}
+
+/// Dispatch a primary export by dense ID (`0..365`) with `Oleaut32BHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: Oleaut32BState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { Oleaut32BHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a, x)
+    }
+}
+
+/// Dispatch a primary export VA or internal COM vtable token with active `Oleaut32BHost`.
+pub fn dispatch_va_with_host(
+    mut state: Oleaut32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a, x)
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable(mut state, slot, a))
+    }
+    .None
+}
+
+/// Dispatch a primary export VA or internal COM vtable token with `Oleaut32BHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Oleaut32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { Oleaut32BHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, a, x)
+    }
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and `Oleaut32BHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Oleaut32BState,
+    token: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, x)
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `Oleaut32BHost`.
+pub fn dispatch_token_with_host(
+    mut state: Oleaut32BState,
+    token: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, x)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with `Oleaut32BHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: Oleaut32BState,
+    name: str,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a, x)
+}

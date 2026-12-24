@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2
+// dlls/oleaut32/vartype.c: VarDec*, VarCy*, VarR8Pow, VarR4CmpR8,
+// VARIANT_DI_FromR4/R8, VARIANT_DI_normalize, VARIANT_DecScale, VARIANT_DI_mul).
+// Copyright 2003 Jon Griffiths.
+
+/// Software 128-bit unsigned arithmetic (`U128`), 96-bit `DECIMAL` (`DecVal`),
+/// `VarDec*`, `VarCy*`, `VarR8Pow`, `VarR4CmpR8`, and exact IEEE-754 decimal
+/// scientific formatting (`format_f64_sci`).
+namespace win32_oleaut32_b
+
+@derive(Copy, Default, Eq, Show)
+priv struct U128 {
+    hi: u64 = 0u64
+    lo: u64 = 0u64
+}
+
+priv const U128_ZERO: U128 = U128 { hi: 0u64, lo: 0u64 }
+priv const U128_ONE: U128 = U128 { hi: 0u64, lo: 1u64 }
+/// Maximum 96-bit DECIMAL mantissa (`2^96 - 1`).
+priv const DEC_MAX_MANTISSA: U128 = U128 { hi: 0x0000_0000_FFFF_FFFFu64, lo: 0xFFFF_FFFF_FFFF_FFFFu64 }
+/// `i64::MIN.unsigned_abs() == 2^63`.
+priv const I64_MIN_ABS: u64 = 0x8000_0000_0000_0000u64
+
+priv fn u128_from_u64(v: u64) -> U128 { U128 { hi: 0u64, lo: v } }
+priv fn u128_is_zero(a: U128) -> bool { a.hi == 0u64 && a.lo == 0u64 }
+
+priv fn u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    0i32
+}
+
+priv fn u128_checked_add(a: U128, b: U128) -> Option<U128> {
+    let (lo, c1) = std.u64.add_carry(a.lo, b.lo, 0u64)
+    let (hi, c2) = std.u64.add_carry(a.hi, b.hi, c1)
+    if c2 != 0u64 { .None } else { .Some(U128 { hi, lo }) }
+}
+
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let (lo, br) = std.u64.sub_borrow(a.lo, b.lo, 0u64)
+    let (hi, _) = std.u64.sub_borrow(a.hi, b.hi, br)
+    U128 { hi, lo }
+}
+
+priv fn u128_shl(a: U128, shift: u32) -> U128 {
+    if shift == 0u32 { return a }
+    if shift >= 128u32 { return U128_ZERO }
+    let s = shift.to_u64()
+    if s >= 64u64 {
+        U128 { hi: a.lo << (s - 64u64), lo: 0u64 }
+    } else {
+        U128 { hi: (a.hi << s) | (a.lo >> (64u64 - s)), lo: a.lo << s }
+    }
+}
+
+priv fn u128_shr(a: U128, shift: u32) -> U128 {
+    if shift == 0u32 { return a }
+    if shift >= 128u32 { return U128_ZERO }
+    let s = shift.to_u64()
+    if s >= 64u64 {
+        U128 { hi: 0u64, lo: a.hi >> (s - 64u64) }
+    } else {
+        U128 { hi: a.hi >> s, lo: (a.lo >> s) | (a.hi << (64u64 - s)) }
+    }
+}
+
+priv fn u128_checked_mul_u64(a: U128, b: u64) -> Option<U128> {
+    let lo_w = std.u64.mul_wide(a.lo, b)
+    let hi_w = std.u64.mul_wide(a.hi, b)
+    if hi_w.hi != 0u64 { return .None }
+    let (hi, c) = std.u64.add_carry(hi_w.lo, lo_w.hi, 0u64)
+    if c != 0u64 { .None } else { .Some(U128 { hi, lo: lo_w.lo }) }
+}
+
+priv fn u128_mul_u64(a: u64, b: u64) -> U128 {
+    let w = std.u64.mul_wide(a, b)
+    U128 { hi: w.hi, lo: w.lo }
+}
+
+priv fn u128_div_rem_u64(a: U128, d: u64) -> (U128, u64) {
+    if d == 0u64 { return (U128_ZERO, 0u64) }
+    let q_hi = a.hi / d
+    let r_hi = a.hi % d
+    let w = std.u64.Wide { hi: r_hi, lo: a.lo }
+    let qr_opt: Option<(u64, u64)> = try std.u64.div_rem_wide(w, d)
+    let .Some((q_lo, r_lo)) = qr_opt else {
+        return (U128_ZERO, 0u64)
+    }
+    (U128 { hi: q_hi, lo: q_lo }, r_lo)
+}
+
+priv fn u128_checked_mul_u128(a: U128, b: U128) -> Option<U128> {
+    if a.hi != 0u64 && b.hi != 0u64 { return .None }
+    let p0 = std.u64.mul_wide(a.lo, b.lo)
+    let p1 = std.u64.mul_wide(a.hi, b.lo)
+    let p2 = std.u64.mul_wide(a.lo, b.hi)
+    if p1.hi != 0u64 || p2.hi != 0u64 { return .None }
+    let (h1, c1) = std.u64.add_carry(p0.hi, p1.lo, 0u64)
+    let (h2, c2) = std.u64.add_carry(h1, p2.lo, c1)
+    if c2 != 0u64 { .None } else { .Some(U128 { hi: h2, lo: p0.lo }) }
+}
+
+priv fn u128_bit(a: U128, idx: u32) -> u64 {
+    if idx >= 64u32 { (a.hi >> (idx - 64u32).to_u64()) & 1u64 } else { (a.lo >> idx.to_u64()) & 1u64 }
+}
+
+priv fn u128_div_rem(num: U128, den: U128) -> (U128, U128) {
+    if u128_is_zero(den) { return (U128_ZERO, U128_ZERO) }
+    if u128_cmp(num, den) < 0i32 { return (U128_ZERO, num) }
+    if den.hi == 0u64 {
+        let (q, r) = u128_div_rem_u64(num, den.lo)
+        return (q, u128_from_u64(r))
+    }
+    let q = U128_ZERO
+    let r = U128_ZERO
+    let i: u32 = 128u32
+    while i > 0u32 {
+        i -= 1u32
+        r = u128_shl(r, 1u32)
+        r.lo = r.lo | u128_bit(num, i)
+        if u128_cmp(r, den) >= 0i32 {
+            r = u128_sub(r, den)
+            if i >= 64u32 {
+                q.hi = q.hi | (1u64 << (i - 64u32).to_u64())
+            } else {
+                q.lo = q.lo | (1u64 << i.to_u64())
+            }
+        }
+    }
+    (q, r)
+}
+
+priv fn u128_pow10(exp: u32) -> Option<U128> {
+    if exp > 38u32 { return .None }
+    let acc = U128_ONE
+    for _ in 0u32..exp {
+        let .Some(next) = u128_checked_mul_u64(acc, 10u64) else { return .None }
+        acc = next
+    }
+    .Some(acc)
+}
+
+priv fn u128_to_f64(a: U128) -> f64 {
+    a.hi.to_f64() * 18446744073709551616.0f64 + a.lo.to_f64()
+}
+
+priv fn u128_to_str(a: U128) -> str {
+    if u128_is_zero(a) { return "0" }
+    let rev: Vec<u8> = Vec.with_capacity(39u64)
+    let cur = a
+    while !u128_is_zero(cur) {
+        let (q, r) = u128_div_rem_u64(cur, 10u64)
+        rev.push(48u8 + r.to_u8())
+        cur = q
+    }
+    let out = std.text.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_byte(mut out, rev[i] & 127u8)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exact `f64` -> `prec`-digit scientific decimal (matches Rust `{:.*e}`)
+// ---------------------------------------------------------------------------
+
+priv const BIG_BASE: u64 = 1_000_000_000u64
+
+priv fn big_mul_add(mut limbs: Vec<u32>, mul: u64, add: u64) {
+    let carry = add
+    for elem in mut limbs {
+        let v = elem.to_u64() * mul + carry
+        elem = (v % BIG_BASE).to_u32()
+        carry = v / BIG_BASE
+    }
+    while carry > 0u64 {
+        limbs.push((carry % BIG_BASE).to_u32())
+        carry = carry / BIG_BASE
+    }
+}
+
+priv fn big_div_u64(mut limbs: Vec<u32>, d: u64) -> u64 {
+    let rem: u64 = 0u64
+    let i = limbs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let v = rem * BIG_BASE + limbs[i].to_u64()
+        limbs[i] = (v / d).to_u32()
+        rem = v % d
+    }
+    while limbs.len() > 1u64 && limbs[limbs.len() - 1u64] == 0u32 {
+        let _ = (try limbs.pop()).is_ok()
+    }
+    rem
+}
+
+priv fn big_to_digits(limbs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(limbs.len() * 9u64)
+    let top = limbs[limbs.len() - 1u64]
+    let tmp = ""
+    std.text.push_u64(mut tmp, top.to_u64())
+    for i in 0u64..tmp.len() {
+        out.push(tmp.byte(i) - 48u8)
+    }
+    let idx = limbs.len() - 1u64
+    while idx > 0u64 {
+        idx -= 1u64
+        let v = limbs[idx].to_u64()
+        let div: u64 = 100_000_000u64
+        while div > 0u64 {
+            out.push(((v / div) % 10u64).to_u8())
+            div = div / 10u64
+        }
+    }
+    out
+}
+
+/// Convert a positive finite `f64` to `(digits[0..prec], exp10)` where
+/// `abs_val ≈ d[0].d[1]...d[prec-1] * 10^exp10`, rounded half-to-even.
+priv fn f64_to_sci_digits(abs_val: f64, prec: u64) -> (Vec<u8>, i32) {
+    let bits = std.f64.to_bits(abs_val)
+    let raw_exp = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if raw_exp != 0i32 {
+        mant = mant | 0x0010_0000_0000_0000u64
+    }
+    let exp2 = (if raw_exp > 1i32 { raw_exp } else { 1i32 }) - 1075i32
+    let limbs: Vec<u32> = Vec.new()
+    limbs.push((mant % BIG_BASE).to_u32())
+    if mant >= BIG_BASE {
+        limbs.push((mant / BIG_BASE).to_u32())
+    }
+    let scale10: i32 = 0i32
+    if exp2 > 0i32 {
+        let rem = exp2
+        while rem >= 29i32 {
+            big_mul_add(mut limbs, 1u64 << 29u64, 0u64)
+            rem -= 29i32
+        }
+        if rem > 0i32 {
+            big_mul_add(mut limbs, 1u64 << rem.to_u64(), 0u64)
+        }
+    } else if exp2 < 0i32 {
+        let k = -exp2
+        scale10 = -k
+        let rem = k
+        // Divide out factors of 2 directly first when divisible, else multiply by 5.
+        while rem > 0i32 && (limbs[0u64] & 1u32) == 0u32 {
+            let _ = big_div_u64(mut limbs, 2u64)
+            rem -= 1i32
+            scale10 += 1i32
+        }
+        while rem >= 13i32 {
+            big_mul_add(mut limbs, 1_220_703_125u64, 0u64) // 5^13
+            rem -= 13i32
+        }
+        if rem > 0i32 {
+            let p5: u64 = 1u64
+            for _ in 0i32..rem { p5 = p5 * 5u64 }
+            big_mul_add(mut limbs, p5, 0u64)
+        }
+    }
+    let digits = big_to_digits(limbs.view_of())
+    let exp10 = digits.len().to_i32() - 1i32 + scale10
+    if digits.len() > prec {
+        let first = digits[prec]
+        let tail_nz = for i in (prec + 1u64)..digits.len() {
+            if digits[i] != 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        digits.truncate(prec)
+        let odd = (digits[prec - 1u64] & 1u8) != 0u8
+        if first > 5u8 || (first == 5u8 && (tail_nz || odd)) {
+            let carry = true
+            let i = prec
+            while i > 0u64 && carry {
+                i -= 1u64
+                if digits[i] < 9u8 {
+                    digits[i] = digits[i] + 1u8
+                    carry = false
+                } else {
+                    digits[i] = 0u8
+                }
+            }
+            if carry {
+                digits[0u64] = 1u8
+                exp10 += 1i32
+            }
+        }
+    } else if digits.len() < prec {
+        digits.resize_u8(prec, 0u8)
+    }
+    (move digits, exp10)
+}
+
+// ---------------------------------------------------------------------------
+// 96-bit OLE Automation `DECIMAL`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum Precision {
+    Single
+    Double
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DecVal {
+    neg: bool = false
+    scale: u8 = 0u8
+    mantissa: U128 = U128_ZERO
+}
+
+priv const DEC_ZERO: DecVal = DecVal { neg: false, scale: 0u8, mantissa: U128_ZERO }
+
+priv fn dec_read(va: u64) -> Result<DecVal, i32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 16u64) { return .Err(E_INVALIDARG) }
+    let scale = port_guest_mem.GuestMemSys.rd_u8(va + 2u64)
+    let sign = port_guest_mem.GuestMemSys.rd_u8(va + 3u64)
+    if scale > 28u8 || (sign & 0x7Fu8) != 0u8 {
+        return .Err(E_INVALIDARG)
+    }
+    let hi32 = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).to_u64()
+    let lo64 = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+    let mantissa = U128 { hi: hi32, lo: lo64 }
+    .Ok(DecVal { neg: (sign & 0x80u8) != 0u8 && !u128_is_zero(mantissa), scale, mantissa })
+}
+
+priv fn dec_write_variant(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, 24u64)
+    port_guest_mem.GuestMemSys.wr_u16(va, VT_DECIMAL)
+    dec_write_standalone(d, va)
+}
+
+priv fn dec_write_standalone(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va + 2u64, d.scale)
+    port_guest_mem.GuestMemSys.wr_u8(va + 3u64, if d.neg && !u128_is_zero(d.mantissa) { 0x80u8 } else { 0u8 })
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, (d.mantissa.hi & 0xFFFF_FFFFu64).to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, d.mantissa.lo)
+}
+
+priv fn dec_from_i64(n: i64) -> DecVal {
+    DecVal { neg: n < 0i64, scale: 0u8, mantissa: u128_from_u64(std.i64.unsigned_abs(n)) }
+}
+
+priv fn dec_from_u64(n: u64) -> DecVal {
+    DecVal { neg: false, scale: 0u8, mantissa: u128_from_u64(n) }
+}
+
+priv fn dec_from_cy(cy: i64) -> DecVal {
+    DecVal { neg: cy < 0i64, scale: 4u8, mantissa: u128_from_u64(std.i64.unsigned_abs(cy)) }
+}
+
+priv fn f64_is_sign_negative(f: f64) -> bool {
+    (std.f64.to_bits(f) & std.f64.SIGN) != 0u64
+}
+
+priv fn dec_from_float(f: f64, prec: Precision) -> Result<DecVal, i32> {
+    if std.f64.is_nan(f) { return .Err(DISP_E_BADVARTYPE) }
+    if !std.f64.is_finite(f) { return .Err(DISP_E_OVERFLOW) }
+    if f == 0.0f64 { return .Ok(DEC_ZERO) }
+    let bits = std.f64.to_bits(f)
+    let exponent = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let mant_lo = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exponent != 0i32 { mant_lo = mant_lo | 0x0010_0000_0000_0000u64 }
+    let mantissa = u128_from_u64(mant_lo)
+    let exp2 = (if exponent > 1i32 { exponent } else { 1i32 }) - 1075i32
+    let scale: u32 = 0u32
+    if exp2 > 0i32 {
+        if exp2 >= 96i32 { return .Err(DISP_E_OVERFLOW) }
+        let limit = u128_shr(DEC_MAX_MANTISSA, exp2.to_u32())
+        if u128_cmp(mantissa, limit) > 0i32 { return .Err(DISP_E_OVERFLOW) }
+        mantissa = u128_shl(mantissa, exp2.to_u32())
+    } else {
+        let (max_div5, _) = u128_div_rem_u64(DEC_MAX_MANTISSA, 5u64)
+        let i = exp2
+        while i < 0i32 {
+            if (mantissa.lo & 1u64) == 0u64 || u128_cmp(mantissa, max_div5) > 0i32 {
+                mantissa = u128_shr(mantissa, 1u32)
+            } else {
+                let .Some(m5) = u128_checked_mul_u64(mantissa, 5u64) else { return .Err(DISP_E_OVERFLOW) }
+                mantissa = m5
+                scale += 1u32
+            }
+            i += 1i32
+        }
+    }
+    let max_frac = match prec {
+        .Single => u128_from_u64(9_999_999u64)
+        .Double => u128_from_u64(9_007_199_254_740_991u64) // (1 << 53) - 1
+    }
+    while scale > 0u32 && (scale > 28u32 || u128_cmp(mantissa, max_frac) > 0i32) {
+        let (q, digit) = u128_div_rem_u64(mantissa, 10u64)
+        if u128_is_zero(q) { return .Ok(DEC_ZERO) }
+        mantissa = if digit >= 5u64 {
+            u128_checked_add(q, U128_ONE) ?? DEC_MAX_MANTISSA
+        } else {
+            q
+        }
+        scale -= 1u32
+    }
+    while scale > 0u32 {
+        let (q, r) = u128_div_rem_u64(mantissa, 10u64)
+        if r != 0u64 { break }
+        mantissa = q
+        scale -= 1u32
+    }
+    .Ok(DecVal { neg: f64_is_sign_negative(f), scale: scale.to_u8(), mantissa })
+}
+
+priv fn f64_pow10(exp: i32) -> f64 {
+    std.f64.pow(10.0f64, exp.to_f64())
+}
+
+priv fn dec_to_f64(d: DecVal) -> f64 {
+    if u128_is_zero(d.mantissa) { return 0.0f64 }
+    let v = u128_to_f64(d.mantissa)
+    if d.scale > 0u8 { v = v / f64_pow10(d.scale.to_i32()) }
+    if d.neg { -v } else { v }
+}
+
+priv fn div_pow10_ties_even(mantissa: U128, drop_digits: u8) -> U128 {
+    if drop_digits == 0u8 || u128_is_zero(mantissa) { return mantissa }
+    let q = mantissa
+    let rem_nz_below = false
+    let last_digit: u64 = 0u64
+    let step: u8 = 0u8
+    while step < drop_digits {
+        if step > 0u8 && last_digit != 0u64 { rem_nz_below = true }
+        let (nq, nd) = u128_div_rem_u64(q, 10u64)
+        q = nq
+        last_digit = nd
+        step += 1u8
+    }
+    let round_up = last_digit > 5u64 || (last_digit == 5u64 && (rem_nz_below || (q.lo & 1u64) == 1u64))
+    if round_up { u128_checked_add(q, U128_ONE) ?? q } else { q }
+}
+
+priv fn dec_to_i64_rounded(d: DecVal) -> Result<i64, i32> {
+    let mag = div_pow10_ties_even(d.mantissa, d.scale)
+    if mag.hi != 0u64 { return .Err(DISP_E_OVERFLOW) }
+    if d.neg {
+        if mag.lo == I64_MIN_ABS { return .Ok(std.i64.MIN) }
+        if mag.lo <= std.i64.MAX.cast_unsigned() {
+            return .Ok(-mag.lo.cast_signed())
+        }
+        .Err(DISP_E_OVERFLOW)
+    } else if mag.lo <= std.i64.MAX.cast_unsigned() {
+        .Ok(mag.lo.cast_signed())
+    } else {
+        .Err(DISP_E_OVERFLOW)
+    }
+}
+
+priv fn dec_to_u64_rounded(d: DecVal) -> Result<u64, i32> {
+    let mag = div_pow10_ties_even(d.mantissa, d.scale)
+    if mag.hi != 0u64 { return .Err(DISP_E_OVERFLOW) }
+    if d.neg && mag.lo != 0u64 { return .Err(DISP_E_OVERFLOW) }
+    .Ok(mag.lo)
+}
+
+priv fn dec_to_cy(d: DecVal) -> Result<i64, i32> {
+    let scaled = if d.scale == 4u8 {
+        d.mantissa
+    } else if d.scale < 4u8 {
+        let .Some(factor) = u128_pow10((4u8 - d.scale).to_u32()) else { return .Err(DISP_E_OVERFLOW) }
+        let .Some(m) = u128_checked_mul_u128(d.mantissa, factor) else { return .Err(DISP_E_OVERFLOW) }
+        m
+    } else {
+        div_pow10_ties_even(d.mantissa, d.scale - 4u8)
+    }
+    if scaled.hi != 0u64 { return .Err(DISP_E_OVERFLOW) }
+    if d.neg {
+        if scaled.lo == I64_MIN_ABS { return .Ok(std.i64.MIN) }
+        if scaled.lo <= std.i64.MAX.cast_unsigned() {
+            return .Ok(-scaled.lo.cast_signed())
+        }
+        .Err(DISP_E_OVERFLOW)
+    } else if scaled.lo <= std.i64.MAX.cast_unsigned() {
+        .Ok(scaled.lo.cast_signed())
+    } else {
+        .Err(DISP_E_OVERFLOW)
+    }
+}
+
+priv fn dec_format_str(d: DecVal) -> str {
+    if u128_is_zero(d.mantissa) { return "0" }
+    let digits = u128_to_str(d.mantissa)
+    let out = ""
+    if d.neg { std.text.push_byte(mut out, 45u8) }
+    let sc = d.scale.to_u64()
+    if sc == 0u64 {
+        out.push(digits)
+    } else if digits.len() <= sc {
+        out.push("0.")
+        for _ in 0u64..(sc - digits.len()) { std.text.push_byte(mut out, 48u8) }
+        out.push(digits)
+    } else {
+        let split = digits.len() - sc
+        out.push(digits[0u64..split].clone())
+        std.text.push_byte(mut out, 46u8)
+        out.push(digits[split..digits.len()].clone())
+    }
+    if sc > 0u64 {
+        let end = out.len()
+        while end > 0u64 && out.byte(end - 1u64) == 48u8 { end -= 1u64 }
+        if end > 0u64 && out.byte(end - 1u64) == 46u8 { end -= 1u64 }
+        return out[0u64..end].clone()
+    }
+    out
+}
+
+priv fn dec_parse_str(raw: str) -> Result<DecVal, i32> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+    let neg = false
+    if s.starts_with("-") {
+        neg = true
+        s = s[1u64..s.len()].trim()
+    } else if s.starts_with("+") {
+        s = s[1u64..s.len()].trim()
+    }
+    let e_pos: Option<u64> = .None
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 101u8 || b == 69u8 {
+            e_pos = .Some(i)
+            break
+        }
+    }
+    let mant_part = s.clone()
+    let exp_val: i32 = 0i32
+    if e_pos is .Some(pos) {
+        mant_part = s[0u64..pos].clone()
+        let exp_str = s[(pos + 1u64)..s.len()].trim()
+        let ev_opt: Option<i32> = try std.num.parse_i32(exp_str)
+        let .Some(ev) = ev_opt else { return .Err(DISP_E_TYPEMISMATCH) }
+        exp_val = ev
+    }
+    let digits: Vec<u8> = Vec.new()
+    let frac_digits: i32 = 0i32
+    let seen_dot = false
+    let seen_digit = false
+    for i in 0u64..mant_part.len() {
+        let b = mant_part.byte(i)
+        if b == 46u8 {
+            if seen_dot { return .Err(DISP_E_TYPEMISMATCH) }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            digits.push(b - 48u8)
+            if seen_dot { frac_digits += 1i32 }
+        } else {
+            return .Err(DISP_E_TYPEMISMATCH)
+        }
+    }
+    if !seen_digit { return .Err(DISP_E_TYPEMISMATCH) }
+    let start: u64 = 0u64
+    while start < digits.len() && digits[start] == 0u8 { start += 1u64 }
+    if start == digits.len() { return .Ok(DEC_ZERO) }
+    let scale = (try std.i32.checked_sub(frac_digits, exp_val)).ok() ?? (if exp_val > 0i32 { i32_min_val() } else { i32_max_val() })
+    let sig: Vec<u8> = Vec.new()
+    for i in start..digits.len() { sig.push(digits[i]) }
+    while scale < 0i32 {
+        sig.push(0u8)
+        scale += 1i32
+        if sig.len() > 30u64 { return .Err(DISP_E_OVERFLOW) }
+    }
+    let mant = U128_ZERO
+    let i: u64 = 0u64
+    while i < sig.len() {
+        let d = u128_from_u64(sig[i].to_u64())
+        let fit = false
+        if u128_checked_mul_u64(mant, 10u64) is .Some(m10) {
+            if u128_checked_add(m10, d) is .Some(next) {
+                if u128_cmp(next, DEC_MAX_MANTISSA) <= 0i32 {
+                    mant = next
+                    fit = true
+                }
+            }
+        }
+        if fit {
+            i += 1u64
+            continue
+        }
+        let remaining = (sig.len() - i).to_i32()
+        if scale < remaining { return .Err(DISP_E_OVERFLOW) }
+        let next_d = sig[i]
+        let tail_nz = for j in (i + 1u64)..sig.len() {
+            if sig[j] != 0u8 { break true }
+        } else {
+            false
+        }
+        if next_d > 5u8 || (next_d == 5u8 && (tail_nz || (mant.lo & 1u64) == 1u64)) {
+            let .Some(inc) = u128_checked_add(mant, U128_ONE) else { return .Err(DISP_E_OVERFLOW) }
+            if u128_cmp(inc, DEC_MAX_MANTISSA) > 0i32 { return .Err(DISP_E_OVERFLOW) }
+            mant = inc
+        }
+        scale -= remaining
+        break
+    }
+    if scale > 28i32 {
+        let diff = scale - 28i32
+        let drop = (if diff > 30i32 { 30i32 } else { diff }).to_u8()
+        mant = div_pow10_ties_even(mant, drop)
+        scale = 28i32
+    }
+    while scale > 0i32 {
+        let (q, r) = u128_div_rem_u64(mant, 10u64)
+        if r != 0u64 { break }
+        mant = q
+        scale -= 1i32
+    }
+    .Ok(DecVal { neg: neg && !u128_is_zero(mant), scale: scale.to_u8(), mantissa: mant })
+}
+
+priv fn dec_compare(a: DecVal, b: DecVal) -> i32 {
+    if a.neg != b.neg {
+        return if a.neg { -1i32 } else { 1i32 }
+    }
+    if a.scale > b.scale {
+        return -dec_compare(b, a)
+    }
+    let .Some(divisor) = u128_pow10((b.scale - a.scale).to_u32()) else { return -1i32 }
+    let (q, r) = u128_div_rem(b.mantissa, divisor)
+    let order = u128_cmp(a.mantissa, q)
+    if order == 0i32 && !u128_is_zero(r) {
+        order = -1i32
+    }
+    if a.neg { -order } else { order }
+}
+
+priv fn dec_add(a: DecVal, b: DecVal) -> Result<DecVal, i32> {
+    let coarse = if a.scale <= b.scale { a } else { b }
+    let fine = if a.scale <= b.scale { b } else { a }
+    let (max_div10, _) = u128_div_rem_u64(DEC_MAX_MANTISSA, 10u64)
+    while coarse.scale < fine.scale && u128_cmp(coarse.mantissa, max_div10) <= 0i32 {
+        coarse.mantissa = u128_checked_mul_u64(coarse.mantissa, 10u64) ?? DEC_MAX_MANTISSA
+        coarse.scale += 1u8
+    }
+    let .Some(factor) = u128_pow10((fine.scale - coarse.scale).to_u32()) else { return .Err(DISP_E_OVERFLOW) }
+    let half = u128_shr(factor, 1u32)
+    let .Some(fine_plus) = u128_checked_add(fine.mantissa, half) else { return .Err(DISP_E_OVERFLOW) }
+    let (fine_mag, _) = u128_div_rem(fine_plus, factor)
+    let sum_neg = false
+    let magnitude = U128_ZERO
+    if coarse.neg == fine.neg {
+        sum_neg = coarse.neg
+        let .Some(s) = u128_checked_add(coarse.mantissa, fine_mag) else { return .Err(DISP_E_OVERFLOW) }
+        magnitude = s
+    } else if u128_cmp(coarse.mantissa, fine_mag) >= 0i32 {
+        sum_neg = coarse.neg
+        magnitude = u128_sub(coarse.mantissa, fine_mag)
+    } else {
+        sum_neg = fine.neg
+        magnitude = u128_sub(fine_mag, coarse.mantissa)
+    }
+    if u128_is_zero(magnitude) { sum_neg = false }
+    let scale = coarse.scale
+    if u128_cmp(magnitude, DEC_MAX_MANTISSA) > 0i32 {
+        if scale == 0u8 { return .Err(DISP_E_OVERFLOW) }
+        let .Some(mp) = u128_checked_add(magnitude, u128_from_u64(5u64)) else { return .Err(DISP_E_OVERFLOW) }
+        let (q, _) = u128_div_rem_u64(mp, 10u64)
+        magnitude = q
+        scale -= 1u8
+    }
+    .Ok(DecVal { neg: sum_neg && !u128_is_zero(magnitude), scale, mantissa: magnitude })
+}
+
+priv fn dec_sub(a: DecVal, b: DecVal) -> Result<DecVal, i32> {
+    dec_add(a, DecVal { neg: !b.neg, scale: b.scale, mantissa: b.mantissa })
+}
+
+priv fn dec_multiply(a: DecVal, b: DecVal) -> Result<DecVal, i32> {
+    if u128_is_zero(a.mantissa) || u128_is_zero(b.mantissa) { return .Ok(DEC_ZERO) }
+    let al: [u64; 3] = [
+        a.mantissa.lo & 0xFFFF_FFFFu64
+        a.mantissa.lo >> 32u64
+        a.mantissa.hi & 0xFFFF_FFFFu64
+    ]
+    let bl: [u64; 3] = [
+        b.mantissa.lo & 0xFFFF_FFFFu64
+        b.mantissa.lo >> 32u64
+        b.mantissa.hi & 0xFFFF_FFFFu64
+    ]
+    let product: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for i in 0u64..3u64 {
+        let carry: u64 = 0u64
+        for j in 0u64..3u64 {
+            let sum = al[i] * bl[j] + product[i + j].to_u64() + carry
+            product[i + j] = (sum & 0xFFFF_FFFFu64).to_u32()
+            carry = sum >> 32u64
+        }
+        product[i + 3u64] = (carry & 0xFFFF_FFFFu64).to_u32()
+    }
+    let scale = a.scale.to_u32() + b.scale.to_u32()
+    let discarded: u64 = 0u64
+    while product[3u64] != 0u32 || product[4u64] != 0u32 || product[5u64] != 0u32 {
+        if scale == 0u32 { return .Err(DISP_E_OVERFLOW) }
+        discarded = 0u64
+        let k: u64 = 6u64
+        while k > 0u64 {
+            k -= 1u64
+            let val = (discarded << 32u64) | product[k].to_u64()
+            product[k] = (val / 10u64).to_u32()
+            discarded = val % 10u64
+        }
+        scale -= 1u32
+    }
+    let mantissa = U128 {
+        hi: product[2u64].to_u64()
+        lo: product[0u64].to_u64() | (product[1u64].to_u64() << 32u64)
+    }
+    if discarded >= 5u64 {
+        let .Some(inc) = u128_checked_add(mantissa, U128_ONE) else { return .Err(DISP_E_OVERFLOW) }
+        mantissa = inc
+    }
+    if u128_cmp(mantissa, DEC_MAX_MANTISSA) > 0i32 { return .Err(DISP_E_OVERFLOW) }
+    if scale > 28u32 {
+        let .Some(div) = u128_pow10(scale - 28u32) else { return .Ok(DEC_ZERO) }
+        let (q, _) = u128_div_rem(mantissa, div)
+        if u128_is_zero(q) { return .Ok(DEC_ZERO) }
+        mantissa = q
+        scale = 28u32
+    }
+    .Ok(DecVal { neg: a.neg != b.neg, scale: scale.to_u8(), mantissa })
+}
+
+priv fn dec_divide(a: DecVal, b: DecVal) -> Result<DecVal, i32> {
+    if u128_is_zero(b.mantissa) { return .Err(DISP_E_DIVBYZERO) }
+    if u128_is_zero(a.mantissa) { return .Ok(DEC_ZERO) }
+    let den = b.mantissa
+    let scale = a.scale.to_i32() - b.scale.to_i32()
+    let (mantissa, remainder) = u128_div_rem(a.mantissa, den)
+    while scale < 28i32 && (!u128_is_zero(remainder) || scale < 0i32) {
+        let .Some(m10) = u128_checked_mul_u64(mantissa, 10u64) else { break }
+        let .Some(r10) = u128_checked_mul_u64(remainder, 10u64) else { break }
+        let (rq, rr) = u128_div_rem(r10, den)
+        let .Some(next) = u128_checked_add(m10, rq) else { break }
+        if u128_cmp(next, DEC_MAX_MANTISSA) > 0i32 { break }
+        mantissa = next
+        remainder = rr
+        scale += 1i32
+    }
+    if scale < 0i32 { return .Err(DISP_E_OVERFLOW) }
+    let r2 = u128_shl(remainder, 1u32)
+    let cmp_r = u128_cmp(r2, den)
+    if cmp_r > 0i32 || (cmp_r == 0i32 && (mantissa.lo & 1u64) != 0u64) {
+        let .Some(inc) = u128_checked_add(mantissa, U128_ONE) else { return .Err(DISP_E_OVERFLOW) }
+        mantissa = inc
+        if u128_cmp(mantissa, DEC_MAX_MANTISSA) > 0i32 {
+            if scale == 0i32 { return .Err(DISP_E_OVERFLOW) }
+            let .Some(mp) = u128_checked_add(mantissa, u128_from_u64(4u64)) else { return .Err(DISP_E_OVERFLOW) }
+            let (q, _) = u128_div_rem_u64(mp, 10u64)
+            mantissa = q
+            scale -= 1i32
+        }
+    }
+    .Ok(DecVal { neg: a.neg != b.neg, scale: scale.to_u8(), mantissa })
+}
+
+// ---------------------------------------------------------------------------
+// Exported `VarDec*`, `VarCy*`, `VarR8Pow`, `VarR4CmpR8`
+// ---------------------------------------------------------------------------
+
+priv fn write_dec_res(out_va: u64, res: Result<DecVal, i32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
+    match res {
+        .Ok(d) => { dec_write_standalone(d, out_va); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn var_dec_bin(left_va: u64, right_va: u64, out_va: u64, kind: u8) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
+    let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let b = match dec_read(right_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let res = match kind {
+        0u8 => dec_add(a, b)
+        1u8 => dec_sub(a, b)
+        2u8 => dec_multiply(a, b)
+        _ => dec_divide(a, b)
+    }
+    write_dec_res(out_va, res)
+}
+
+priv fn var_dec_sign_change(val_va: u64, out_va: u64, negate: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(val_va, 16u64) || !is_valid_guest_span(out_va, 16u64) {
+        return E_INVALIDARG
+    }
+    let .Some(bytes) = guest_read_vec(val_va, 16u64) else { return E_INVALIDARG }
+    bytes[3u64] = if negate { bytes[3u64] ^ 0x80u8 } else { bytes[3u64] & 0x7Fu8 }
+    let _ = guest_write_slice(out_va, bytes.view_of())
+    S_OK
+}
+
+priv fn var_dec_integer(val_va: u64, out_va: u64, floor: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
+    let d = match dec_read(val_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let .Some(divisor) = u128_pow10(d.scale.to_u32()) else { return DISP_E_OVERFLOW }
+    let (q, r) = u128_div_rem(d.mantissa, divisor)
+    let mantissa = if floor && d.neg && !u128_is_zero(r) {
+        u128_checked_add(q, U128_ONE) ?? q
+    } else {
+        q
+    }
+    dec_write_standalone(DecVal { neg: d.neg && !u128_is_zero(mantissa), scale: 0u8, mantissa }, out_va)
+    S_OK
+}
+
+priv fn var_dec_round(val_va: u64, digits: i32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if digits < 0i32 || !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
+    let d = match dec_read(val_va) { .Ok(v) => v, .Err(hr) => return hr }
+    if digits >= d.scale.to_i32() {
+        let _ = guest_move(out_va, val_va, 16u64)
+        return S_OK
+    }
+    d.mantissa = div_pow10_ties_even(d.mantissa, d.scale - digits.to_u8())
+    d.scale = digits.to_u8()
+    dec_write_standalone(d, out_va)
+    S_OK
+}
+
+priv fn var_dec_cmp(left_va: u64, right_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if left_va == 0u64 || right_va == 0u64 { return 3i32 } // VARCMP_NULL
+    let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let b = match dec_read(right_va) { .Ok(v) => v, .Err(hr) => return hr }
+    1i32 + dec_compare(a, b)
+}
+
+priv fn var_dec_cmp_r8(left_va: u64, right: f64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let b = match dec_from_float(right, .Double) { .Ok(v) => v, .Err(hr) => return hr }
+    if left_va == 0u64 { return 3i32 }
+    let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
+    1i32 + dec_compare(a, b)
+}
+
+priv fn write_cy_opt(out_va: u64, val: Option<i64>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let .Some(n) = val else { return DISP_E_OVERFLOW }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, n.cast_unsigned())
+    S_OK
+}
+
+priv fn var_cy_add(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, checked_add_i64(a, b))
+}
+
+priv fn var_cy_sub(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, checked_sub_i64(a, b))
+}
+
+priv fn var_cy_mul(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let prod = u128_mul_u64(std.i64.unsigned_abs(a), std.i64.unsigned_abs(b))
+    let rounded = div_pow10_ties_even(prod, 4u8)
+    if rounded.hi != 0u64 { return write_cy_opt(out_va, .None) }
+    let neg = (a < 0i64) != (b < 0i64)
+    let val: Option<i64> = if neg {
+        if rounded.lo == I64_MIN_ABS { .Some(std.i64.MIN) }
+        else if rounded.lo <= std.i64.MAX.cast_unsigned() { .Some(-rounded.lo.cast_signed()) }
+        else { .None }
+    } else if rounded.lo <= std.i64.MAX.cast_unsigned() {
+        .Some(rounded.lo.cast_signed())
+    } else {
+        .None
+    }
+    write_cy_opt(out_va, val)
+}
+
+priv fn var_cy_mul_i4(a: i64, b: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, checked_mul_i64(a, b.to_i64()))
+}
+
+priv fn var_cy_mul_i8(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, checked_mul_i64(a, b))
+}
+
+priv fn var_cy_abs(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a == std.i64.MIN { return write_cy_opt(out_va, .None) }
+    write_cy_opt(out_va, .Some(if a < 0i64 { -a } else { a }))
+}
+
+priv fn var_cy_neg(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, (try std.i64.checked_neg(a)).ok())
+}
+
+priv fn var_cy_fix(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, .Some((a / 10_000i64) * 10_000i64))
+}
+
+priv fn var_cy_int(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_cy_opt(out_va, checked_mul_i64(div_euclid_i64(a, 10_000i64), 10_000i64))
+}
+
+priv fn var_cy_round(a: i64, digits: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if digits < 0i32 { return E_INVALIDARG }
+    if digits >= 4i32 { return write_cy_opt(out_va, .Some(a)) }
+    let drop = (4i32 - digits).to_u8()
+    let rounded = div_pow10_ties_even(u128_from_u64(std.i64.unsigned_abs(a)), drop)
+    if rounded.hi != 0u64 { return write_cy_opt(out_va, .None) }
+    let signed: i64 = if a < 0i64 {
+        if rounded.lo == I64_MIN_ABS { std.i64.MIN } else { -rounded.lo.cast_signed() }
+    } else {
+        rounded.lo.cast_signed()
+    }
+    let scale: i64 = 1i64
+    for _ in 0u8..drop { scale = scale * 10i64 }
+    write_cy_opt(out_va, checked_mul_i64(signed, scale))
+}
+
+priv fn var_cy_cmp(a: i64, b: i64) -> i32 {
+    let .Some(diff) = checked_sub_i64(a, b) else { return DISP_E_OVERFLOW }
+    if diff < 0i64 { 0i32 } else if diff > 0i64 { 2i32 } else { 1i32 }
+}
+
+priv fn var_cy_cmp_r8(a: i64, b: f64) -> i32 {
+    match f64_to_cy(b) {
+        .Ok(n) => var_cy_cmp(a, n)
+        .Err(hr) => hr
+    }
+}
+
+priv fn f64_to_cy(f: f64) -> Result<i64, i32> {
+    if !std.f64.is_finite(f) { return .Err(DISP_E_OVERFLOW) }
+    let scaled = std.f64.round_ties_even(f * 10_000.0f64)
+    if scaled < -9223372036854775808.0f64 || scaled >= 9223372036854775808.0f64 {
+        return .Err(DISP_E_OVERFLOW)
+    }
+    .Ok(scaled.to_i64())
+}
+
+priv fn var_r8_pow(a: f64, b: f64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_f64(out_va, std.f64.pow(a, b))
+    S_OK
+}
+
+priv fn var_r4_cmp_r8(a: f32, b: f64) -> i32 {
+    let af = a.to_f64()
+    if af < b { 0i32 } else if af > b { 2i32 } else { 1i32 }
+}

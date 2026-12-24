@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/olepro32.rs (Ported from Wine 11.23
+// dlls/olepro32/ & dlls/oleaut32/).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `OleIconToCursor`, `OleTranslateColor`, `OleCreateFontIndirect` (`IFont` /
+/// `IFontDisp`), `OleCreatePictureIndirect`, and `OleLoadPicture` (`IPicture` /
+/// `IPictureDisp` / `IPersistStream`).
+namespace win32_oleaut32_b
+
+priv const PICTYPE_UNINITIALIZED: i16 = -1i16
+priv const PICTYPE_NONE: i16 = 0i16
+priv const PICTYPE_BITMAP: i16 = 1i16
+priv const PICTYPE_METAFILE: i16 = 2i16
+priv const PICTYPE_ICON: i16 = 3i16
+priv const PICTYPE_ENHMETAFILE: i16 = 4i16
+
+priv const PICTURE_SCALABLE: u32 = 1u32
+priv const PICTURE_TRANSPARENT: u32 = 2u32
+priv const COLOR_MENUBAR: i32 = 30i32
+
+// ---------------------------------------------------------------------------
+// IFont / IFontDisp
+// ---------------------------------------------------------------------------
+
+priv fn font_alloc_obj(mut state: Oleaut32BState, move entry: FontEntry) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let .Ok(obj) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.font)
+    state.fonts.insert(obj, move entry)
+    obj
+}
+
+priv fn font_add_ref(mut state: Oleaut32BState, this: u64) -> u32 {
+    let .Some(e) = state.fonts.remove(this) else { return 0u32 }
+    e.refs += 1u32
+    let r = e.refs
+    state.fonts.insert(this, move e)
+    r
+}
+
+priv fn font_release(mut state: Oleaut32BState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = state.fonts.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, this)
+        return 0u32
+    }
+    e.refs -= 1u32
+    let r = e.refs
+    state.fonts.insert(this, move e)
+    r
+}
+
+priv fn font_qi(
+    mut state: Oleaut32BState, this: u64, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if this == 0u64 || !state.fonts.contains(this) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IFONT {
+        let _ = font_add_ref(mut state, this)
+        let _ = guest_wr_u64(ppv_va, this)
+        return S_OK
+    }
+    if iid == IID_IDISPATCH || iid == IID_IFONT_DISP {
+        let .Ok(disp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+        let _ = font_add_ref(mut state, this)
+        port_guest_mem.GuestMemSys.wr_u64(disp, state.vtables.fontdisp)
+        state.font_disps.insert(disp, TearOffEntry { refs: 1u32, owner_va: this })
+        let _ = guest_wr_u64(ppv_va, disp)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_olepro_disp_tail(slot: u64, a: Win64Args) -> Oleaut32BOutcome needs {
+    port_guest_mem.GuestMemSys
+} {
+    if slot == 3u64 {
+        if a.rdx == 0u64 { return res_i32(E_POINTER) }
+        let _ = guest_wr_u32(a.rdx, 0u32)
+        return res_i32(S_OK)
+    }
+    if slot == 4u64 && a.r9 != 0u64 {
+        let _ = guest_wr_u64(a.r9, 0u64)
+    }
+    res_i32(E_NOTIMPL)
+}
+
+priv fn dispatch_font_disp(
+    mut state: Oleaut32BState, slot: u64, a: Win64Args
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(td) = state.font_disps.get_cloned(this) else { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IDISPATCH || iid == IID_IFONT_DISP {
+                let updated = TearOffEntry { refs: td.refs + 1u32, owner_va: td.owner_va }
+                state.font_disps.insert(this, updated)
+                let _ = guest_wr_u64(a.r8, this)
+                return res_i32(S_OK)
+            }
+            res_i32(font_qi(mut state, td.owner_va, a.rdx, a.r8))
+        }
+        1u64 => {
+            let .Some(td) = state.font_disps.remove(this) else { return res_u32(0u32) }
+            let nr = td.refs + 1u32
+            state.font_disps.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        2u64 => {
+            let .Some(td) = state.font_disps.remove(this) else { return res_u32(0u32) }
+            if td.refs <= 1u32 {
+                free_scratch(mut state, this)
+                let _ = font_release(mut state, td.owner_va)
+                return res_u32(0u32)
+            }
+            let nr = td.refs - 1u32
+            state.font_disps.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        _ => dispatch_olepro_disp_tail(slot, a)
+    }
+}
+
+priv fn font_is_equal(
+    mut state: Oleaut32BState, this: u64, other: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if this == 0u64 || other == 0u64 { return E_POINTER }
+    let .Some(e) = state.fonts.get_cloned(this) else { return E_POINTER }
+    let .Ok(sc) = (try state.heap.alloc(0u32, 48u64)) else { return E_OUTOFMEMORY }
+    let _ = guest_zero(sc, 48u64)
+    let _ = com_call_hr(mut state, other, 3u64, [sc])
+    let _ = com_call_hr(mut state, other, 5u64, [sc + 8u64])
+    let _ = com_call_hr(mut state, other, 9u64, [sc + 16u64])
+    let _ = com_call_hr(mut state, other, 11u64, [sc + 20u64])
+    let _ = com_call_hr(mut state, other, 13u64, [sc + 24u64])
+    let _ = com_call_hr(mut state, other, 15u64, [sc + 28u64])
+    let _ = com_call_hr(mut state, other, 17u64, [sc + 30u64])
+    let o_name_p = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let o_size = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64).cast_signed()
+    let o_italic = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64) != 0u32
+    let o_under = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64) != 0u32
+    let o_strike = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64) != 0u32
+    let o_weight = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 28u64))
+    let o_charset = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 30u64))
+    free_scratch(mut state, sc)
+    let o_name = if o_name_p == 0u64 {
+        ""
+    } else {
+        let u = read_wide_z_units(o_name_p, DEFAULT_MAX_STR_LEN) ?? Vec.new()
+        let s = utf16_units_to_str_lossy(u.view_of())
+        free_bstr(mut state, o_name_p)
+        s
+    }
+    let eq = str_eq_ascii_ci(e.name, o_name)
+        && e.cy_size == o_size
+        && e.weight == o_weight
+        && e.charset == o_charset
+        && e.italic == o_italic
+        && e.underline == o_under
+        && e.strikethrough == o_strike
+    if eq { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_font(
+    mut state: Oleaut32BState, slot: u64, a: Win64Args
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => res_i32(font_qi(mut state, this, a.rdx, a.r8))
+        1u64 => res_u32(font_add_ref(mut state, this))
+        2u64 => res_u32(font_release(mut state, this))
+        3u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_cloned(this) else { return res_i32(E_POINTER) }
+            let bstr = alloc_bstr_from_str(mut state, e.name)
+            let _ = guest_wr_u64(a.rdx, bstr)
+            res_i32(if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK })
+        }
+        4u64 => {
+            if this == 0u64 { return res_i32(E_POINTER) }
+            if a.rdx == 0u64 { return res_i32(CTL_E_INVALIDPROPERTYVALUE) }
+            let u = read_wide_z_units(a.rdx, DEFAULT_MAX_STR_LEN) ?? Vec.new()
+            let .Some(e) = state.fonts.remove(this) else { return res_i32(E_POINTER) }
+            e.name = utf16_units_to_str_lossy(u.view_of())
+            state.fonts.insert(this, move e)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_view(this) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, e.cy_size.cast_unsigned())
+            res_i32(S_OK)
+        }
+        6u64 => {
+            let .Some(e) = state.fonts.remove(this) else { return res_i32(E_POINTER) }
+            e.cy_size = a.rdx.cast_signed()
+            state.fonts.insert(this, move e)
+            res_i32(S_OK)
+        }
+        7u64 | 9u64 | 11u64 | 13u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_view(this) else { return res_i32(E_POINTER) }
+            let v = if slot == 7u64 {
+                e.weight > 550i16
+            } else if slot == 9u64 {
+                e.italic
+            } else if slot == 11u64 {
+                e.underline
+            } else {
+                e.strikethrough
+            }
+            let _ = guest_wr_u32(a.rdx, if v { 1u32 } else { 0u32 })
+            res_i32(S_OK)
+        }
+        8u64 | 10u64 | 12u64 | 14u64 => {
+            let .Some(e) = state.fonts.remove(this) else { return res_i32(E_POINTER) }
+            let b = a.i32(1u64) != 0i32
+            if slot == 8u64 {
+                e.weight = if b { 700i16 } else { 400i16 }
+            } else if slot == 10u64 {
+                e.italic = b
+            } else if slot == 12u64 {
+                e.underline = b
+            } else {
+                e.strikethrough = b
+            }
+            state.fonts.insert(this, move e)
+            res_i32(S_OK)
+        }
+        15u64 | 17u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_view(this) else { return res_i32(E_POINTER) }
+            let v = if slot == 15u64 { e.weight } else { e.charset }
+            let _ = guest_wr_u16(a.rdx, i16_to_u16(v))
+            res_i32(S_OK)
+        }
+        16u64 | 18u64 => {
+            let .Some(e) = state.fonts.remove(this) else { return res_i32(E_POINTER) }
+            let v = a.i16(1u64)
+            if slot == 16u64 { e.weight = v } else { e.charset = v }
+            state.fonts.insert(this, move e)
+            res_i32(S_OK)
+        }
+        19u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_view(this) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, e.hfont)
+            res_i32(S_OK)
+        }
+        20u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            let .Some(e) = state.fonts.get_cloned(this) else { return res_i32(E_POINTER) }
+            e.refs = 1u32
+            let obj = font_alloc_obj(mut state, move e)
+            if obj == 0u64 { return res_i32(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            res_i32(S_OK)
+        }
+        21u64 => res_i32(font_is_equal(mut state, this, a.rdx))
+        22u64 => {
+            let .Some(e) = state.fonts.remove(this) else { return res_i32(E_POINTER) }
+            let l = a.i32(1u64)
+            let h = a.i32(2u64)
+            if l == 0i32 || h == 0i32 {
+                state.fonts.insert(this, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            e.cy_logical = l
+            e.cy_himetric = h
+            state.fonts.insert(this, move e)
+            res_i32(S_OK)
+        }
+        23u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.fonts.get_view(this) else { return res_i32(E_POINTER) }
+            let pt64 = e.cy_size / 10000i64
+            let pt = (if pt64 < 6i64 { 6i64 } else if pt64 > 200i64 { 200i64 } else { pt64 }).to_i32()
+            let h_raw = (pt * 96i32) / 72i32
+            let h = if h_raw < 8i32 { 8i32 } else { h_raw }
+            let asc = (h * 4i32) / 5i32
+            let desc = h - asc
+            let _ = guest_zero(a.rdx, 60u64)
+            let _ = guest_wr_u32(a.rdx, h.cast_unsigned())
+            let _ = guest_wr_u32(a.rdx + 4u64, asc.cast_unsigned())
+            let _ = guest_wr_u32(a.rdx + 8u64, desc.cast_unsigned())
+            let _ = guest_wr_u32(a.rdx + 20u64, (h / 2i32).cast_unsigned())
+            let _ = guest_wr_u32(a.rdx + 24u64, h.cast_unsigned())
+            let _ = guest_wr_u32(a.rdx + 28u64, e.weight.to_i32().cast_unsigned())
+            let _ = guest_wr_u8(a.rdx + 52u64, if e.italic { 1u8 } else { 0u8 })
+            let _ = guest_wr_u8(a.rdx + 53u64, if e.underline { 1u8 } else { 0u8 })
+            let _ = guest_wr_u8(a.rdx + 54u64, if e.strikethrough { 1u8 } else { 0u8 })
+            let _ = guest_wr_u8(a.rdx + 56u64, (i16_to_u16(e.charset) & 0xFFu16).to_u8())
+            res_i32(S_OK)
+        }
+        24u64 | 25u64 => res_i32(if a.rdx == 0u64 { E_INVALIDARG } else { S_OK })
+        26u64 => res_i32(S_OK)
+        _ => .Unimplemented
+    }
+}
+
+pub fn ole_create_font_indirect(
+    mut state: Oleaut32BState, desc_va: u64, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let entry = if desc_va == 0u64 {
+        FontEntry {
+            refs: 1u32, name: "System", cy_size: 80000i64, weight: 0i16, charset: 0i16,
+            italic: false, underline: false, strikethrough: false,
+            cy_logical: 96i32, cy_himetric: 2540i32, hfont: 0u64
+        }
+    } else {
+        let name_va = guest_rd_u64(desc_va + 8u64) ?? 0u64
+        if name_va == 0u64 { return CTL_E_INVALIDPROPERTYVALUE }
+        let u = read_wide_z_units(name_va, DEFAULT_MAX_STR_LEN) ?? Vec.new()
+        FontEntry {
+            refs: 1u32
+            name: utf16_units_to_str_lossy(u.view_of())
+            cy_size: (guest_rd_u64(desc_va + 16u64) ?? 0u64).cast_signed()
+            weight: u16_to_i16(guest_rd_u16(desc_va + 24u64) ?? 0u16)
+            charset: u16_to_i16(guest_rd_u16(desc_va + 26u64) ?? 0u16)
+            italic: (guest_rd_u32(desc_va + 28u64) ?? 0u32) != 0u32
+            underline: (guest_rd_u32(desc_va + 32u64) ?? 0u32) != 0u32
+            strikethrough: (guest_rd_u32(desc_va + 36u64) ?? 0u32) != 0u32
+            cy_logical: 96i32
+            cy_himetric: 2540i32
+            hfont: 0u64
+        }
+    }
+    let obj = font_alloc_obj(mut state, move entry)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = font_qi(mut state, obj, riid_va, ppv_va)
+    let _ = font_release(mut state, obj)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IPicture / IPictureDisp / IPersistStream
+// ---------------------------------------------------------------------------
+
+priv fn pixels_to_himetric(px: i32) -> i32 {
+    let v = (px.to_i64() * 2540i64) / 96i64
+    (v.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn rd_le32(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32)
+        | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_be32(b: [u8], o: u64) -> u32 {
+    (b[o].to_u32() << 24u32) | (b[o + 1u64].to_u32() << 16u32)
+        | (b[o + 2u64].to_u32() << 8u32) | b[o + 3u64].to_u32()
+}
+
+priv fn rd_le16(b: [u8], o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_be16(b: [u8], o: u64) -> u16 {
+    (b[o].to_u16() << 8u16) | b[o + 1u64].to_u16()
+}
+
+priv fn parse_image_header(raw: [u8]) -> Option<(i16, i32, i32)> {
+    let off: u64 = if raw.len() >= 12u64 && rd_le32(raw, 0u64) == 0x0000_746Cu32 { 8u64 } else { 0u64 }
+    let n = raw.len() - off
+    if n >= 26u64 && raw[off] == 66u8 && raw[off + 1u64] == 77u8 {
+        let w = rd_le32(raw, off + 18u64).cast_signed()
+        let hr = rd_le32(raw, off + 22u64).cast_signed()
+        if hr == i32_min_val() { return .None }
+        let h = if hr < 0i32 { -hr } else { hr }
+        if w > 0i32 && h > 0i32 {
+            return .Some((PICTYPE_BITMAP, pixels_to_himetric(w), pixels_to_himetric(h)))
+        }
+    }
+    if n >= 10u64 && raw[off] == 71u8 && raw[off + 1u64] == 73u8 && raw[off + 2u64] == 70u8
+        && raw[off + 3u64] == 56u8 && (raw[off + 4u64] == 55u8 || raw[off + 4u64] == 57u8)
+        && raw[off + 5u64] == 97u8
+    {
+        let w = rd_le16(raw, off + 6u64).to_i32()
+        let h = rd_le16(raw, off + 8u64).to_i32()
+        return .Some((PICTYPE_BITMAP, pixels_to_himetric(w), pixels_to_himetric(h)))
+    }
+    if n >= 24u64 && raw[off] == 0x89u8 && raw[off + 1u64] == 80u8 && raw[off + 2u64] == 78u8
+        && raw[off + 3u64] == 71u8 && raw[off + 4u64] == 13u8 && raw[off + 5u64] == 10u8
+        && raw[off + 6u64] == 26u8 && raw[off + 7u64] == 10u8
+    {
+        let w = rd_be32(raw, off + 16u64).cast_signed()
+        let h = rd_be32(raw, off + 20u64).cast_signed()
+        return .Some((PICTYPE_BITMAP, pixels_to_himetric(w), pixels_to_himetric(h)))
+    }
+    if n >= 4u64 && raw[off] == 0xFFu8 && raw[off + 1u64] == 0xD8u8 {
+        let i: u64 = 2u64
+        while i + 4u64 < n {
+            if raw[off + i] != 0xFFu8 { break }
+            let marker = raw[off + i + 1u64]
+            i += 2u64
+            if marker == 0xD9u8 || marker == 0xDAu8 || i + 2u64 > n { break }
+            let seg_len = rd_be16(raw, off + i).to_u64()
+            if (marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8) && i + 7u64 <= n {
+                let h = rd_be16(raw, off + i + 3u64).to_i32()
+                let w = rd_be16(raw, off + i + 5u64).to_i32()
+                return .Some((PICTYPE_BITMAP, pixels_to_himetric(w), pixels_to_himetric(h)))
+            }
+            if seg_len < 2u64 || i + seg_len > n { break }
+            i += seg_len
+        }
+        return .Some((PICTYPE_BITMAP, 0i32, 0i32))
+    }
+    if n >= 22u64 && raw[off] == 0u8 && raw[off + 1u64] == 0u8
+        && (raw[off + 2u64] == 1u8 || raw[off + 2u64] == 2u8) && raw[off + 3u64] == 0u8
+    {
+        let w = if raw[off + 6u64] == 0u8 { 256i32 } else { raw[off + 6u64].to_i32() }
+        let h = if raw[off + 7u64] == 0u8 { 256i32 } else { raw[off + 7u64].to_i32() }
+        return .Some((PICTYPE_ICON, pixels_to_himetric(w), pixels_to_himetric(h)))
+    }
+    .None
+}
+
+priv fn pic_alloc_obj(mut state: Oleaut32BState, move entry: PictureEntry) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let .Ok(obj) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.pic)
+    state.pictures.insert(obj, move entry)
+    obj
+}
+
+priv fn pic_add_ref(mut state: Oleaut32BState, this: u64) -> u32 {
+    let .Some(e) = state.pictures.remove(this) else { return 0u32 }
+    e.refs += 1u32
+    let r = e.refs
+    state.pictures.insert(this, move e)
+    r
+}
+
+priv fn pic_release(mut state: Oleaut32BState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = state.pictures.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, this)
+        return 0u32
+    }
+    e.refs -= 1u32
+    let r = e.refs
+    state.pictures.insert(this, move e)
+    r
+}
+
+priv fn pic_qi(
+    mut state: Oleaut32BState, this: u64, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if this == 0u64 || !state.pictures.contains(this) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IPICTURE {
+        let _ = pic_add_ref(mut state, this)
+        let _ = guest_wr_u64(ppv_va, this)
+        return S_OK
+    }
+    if iid == IID_IDISPATCH || iid == IID_IPICTURE_DISP {
+        let .Ok(disp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+        let _ = pic_add_ref(mut state, this)
+        port_guest_mem.GuestMemSys.wr_u64(disp, state.vtables.picdisp)
+        state.pic_disps.insert(disp, TearOffEntry { refs: 1u32, owner_va: this })
+        let _ = guest_wr_u64(ppv_va, disp)
+        return S_OK
+    }
+    if iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM {
+        let .Ok(ps) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+        let _ = pic_add_ref(mut state, this)
+        port_guest_mem.GuestMemSys.wr_u64(ps, state.vtables.picps)
+        state.pic_persists.insert(ps, TearOffEntry { refs: 1u32, owner_va: this })
+        let _ = guest_wr_u64(ppv_va, ps)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn pic_read_stream(
+    mut state: Oleaut32BState, stm_va: u64, max_bytes: u64, reject_over: bool
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let .Ok(buf) = (try state.heap.alloc(0u32, 4104u64)) else { return .Err(E_OUTOFMEMORY) }
+    let data: Vec<u8> = Vec.new()
+    while reject_over || data.len() < max_bytes {
+        let want: u64 = if reject_over {
+            4096u64
+        } else {
+            let rem = max_bytes - data.len()
+            if rem < 4096u64 { rem } else { 4096u64 }
+        }
+        port_guest_mem.GuestMemSys.wr_u32(buf + 4096u64, 0u32)
+        let hr = com_call_hr(mut state, stm_va, 3u64, [buf, want, buf + 4096u64])
+        if hr < 0i32 {
+            free_scratch(mut state, buf)
+            return .Err(hr)
+        }
+        let nread = port_guest_mem.GuestMemSys.rd_u32(buf + 4096u64).to_u64()
+        let got = if nread < want { nread } else { want }
+        if got == 0u64 { break }
+        for i in 0u64..got {
+            data.push(port_guest_mem.GuestMemSys.rd_u8(buf + i))
+        }
+        if data.len() > PIC_MAX_BYTES {
+            free_scratch(mut state, buf)
+            return .Err(E_OUTOFMEMORY)
+        }
+    }
+    free_scratch(mut state, buf)
+    .Ok(move data)
+}
+
+priv fn pic_write_stream(
+    mut state: Oleaut32BState, stm_va: u64, bytes: [u8]
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if bytes.is_empty() { return (S_OK, 0u32) }
+    let .Ok(buf) = (try state.heap.alloc(0u32, bytes.len() + 8u64)) else { return (E_OUTOFMEMORY, 0u32) }
+    let _ = guest_write_slice(buf, bytes)
+    port_guest_mem.GuestMemSys.wr_u32(buf + bytes.len(), 0u32)
+    let hr = com_call_hr(mut state, stm_va, 4u64, [buf, bytes.len(), buf + bytes.len()])
+    let written = port_guest_mem.GuestMemSys.rd_u32(buf + bytes.len())
+    free_scratch(mut state, buf)
+    (hr, written)
+}
+
+priv fn dispatch_pic_disp(
+    mut state: Oleaut32BState, slot: u64, a: Win64Args
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(td) = state.pic_disps.get_cloned(this) else { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IDISPATCH || iid == IID_IPICTURE_DISP {
+                state.pic_disps.insert(this, TearOffEntry { refs: td.refs + 1u32, owner_va: td.owner_va })
+                let _ = guest_wr_u64(a.r8, this)
+                return res_i32(S_OK)
+            }
+            res_i32(pic_qi(mut state, td.owner_va, a.rdx, a.r8))
+        }
+        1u64 => {
+            let .Some(td) = state.pic_disps.remove(this) else { return res_u32(0u32) }
+            let nr = td.refs + 1u32
+            state.pic_disps.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        2u64 => {
+            let .Some(td) = state.pic_disps.remove(this) else { return res_u32(0u32) }
+            if td.refs <= 1u32 {
+                free_scratch(mut state, this)
+                let _ = pic_release(mut state, td.owner_va)
+                return res_u32(0u32)
+            }
+            let nr = td.refs - 1u32
+            state.pic_disps.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        _ => dispatch_olepro_disp_tail(slot, a)
+    }
+}
+
+priv fn dispatch_pic_ps(
+    mut state: Oleaut32BState, slot: u64, a: Win64Args
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(td) = state.pic_persists.get_cloned(this) else { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM {
+                state.pic_persists.insert(this, TearOffEntry { refs: td.refs + 1u32, owner_va: td.owner_va })
+                let _ = guest_wr_u64(a.r8, this)
+                return res_i32(S_OK)
+            }
+            res_i32(pic_qi(mut state, td.owner_va, a.rdx, a.r8))
+        }
+        1u64 => {
+            let .Some(td) = state.pic_persists.remove(this) else { return res_u32(0u32) }
+            let nr = td.refs + 1u32
+            state.pic_persists.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        2u64 => {
+            let .Some(td) = state.pic_persists.remove(this) else { return res_u32(0u32) }
+            if td.refs <= 1u32 {
+                free_scratch(mut state, this)
+                let _ = pic_release(mut state, td.owner_va)
+                return res_u32(0u32)
+            }
+            let nr = td.refs - 1u32
+            state.pic_persists.insert(this, TearOffEntry { refs: nr, owner_va: td.owner_va })
+            res_u32(nr)
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_write_guid(a.rdx, CLSID_STD_PICTURE)
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(td) = state.pic_persists.get_cloned(this) else { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(td.owner_va) else { return res_i32(E_POINTER) }
+            res_i32(if e.dirty { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(td) = state.pic_persists.get_cloned(this) else { return res_i32(E_POINTER) }
+            let data = match pic_read_stream(mut state, a.rdx, PIC_MAX_BYTES, true) {
+                .Ok(d) => d
+                .Err(hr) => return res_i32(hr)
+            }
+            let .Some((pt, w, h)) = parse_image_header(data.view_of()) else {
+                return res_i32(CTL_E_INVALIDPICTURE)
+            }
+            let .Some(e) = state.pictures.remove(td.owner_va) else { return res_i32(E_POINTER) }
+            e.pic_type = pt
+            e.width_himetric = w
+            e.height_himetric = h
+            e.raw_data = move data
+            e.dirty = false
+            state.pictures.insert(td.owner_va, move e)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(td) = state.pic_persists.get_cloned(this) else { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.remove(td.owner_va) else { return res_i32(E_POINTER) }
+            if a.i32(2u64) != 0i32 { e.dirty = false }
+            let bytes = e.raw_data.clone()
+            state.pictures.insert(td.owner_va, move e)
+            let (hr, _) = pic_write_stream(mut state, a.rdx, bytes.view_of())
+            res_i32(hr)
+        }
+        7u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(td) = state.pic_persists.get_cloned(this) else { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(td.owner_va) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, e.raw_data.len())
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_pic(
+    mut state: Oleaut32BState, slot: u64, a: Win64Args
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => res_i32(pic_qi(mut state, this, a.rdx, a.r8))
+        1u64 => res_u32(pic_add_ref(mut state, this))
+        2u64 => res_u32(pic_release(mut state, this))
+        3u64 | 4u64 | 6u64 | 7u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(this) else { return res_i32(E_POINTER) }
+            let v: u32 = if slot == 3u64 {
+                (e.handle & 0xFFFF_FFFFu64).to_u32()
+            } else if slot == 4u64 {
+                (e.hpal & 0xFFFF_FFFFu64).to_u32()
+            } else if slot == 6u64 {
+                e.width_himetric.cast_unsigned()
+            } else {
+                e.height_himetric.cast_unsigned()
+            }
+            let _ = guest_wr_u32(a.rdx, v)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(this) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u16(a.rdx, i16_to_u16(e.pic_type))
+            res_i32(S_OK)
+        }
+        8u64 => res_i32(if this == 0u64 || a.rdx == 0u64 { E_INVALIDARG } else { S_OK })
+        9u64 => {
+            let .Some(e) = state.pictures.remove(this) else { return res_i32(E_POINTER) }
+            e.hpal = a.u32(1u64).to_u64()
+            state.pictures.insert(this, move e)
+            res_i32(S_OK)
+        }
+        10u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(this) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, e.cur_dc)
+            res_i32(S_OK)
+        }
+        11u64 => {
+            let .Some(e) = state.pictures.remove(this) else { return res_i32(E_POINTER) }
+            let prev = e.cur_dc
+            e.cur_dc = a.rdx
+            let h = (e.handle & 0xFFFF_FFFFu64).to_u32()
+            state.pictures.insert(this, move e)
+            if a.r8 != 0u64 { let _ = guest_wr_u64(a.r8, prev) }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, h) }
+            res_i32(S_OK)
+        }
+        12u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(this) else { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, if e.keep_original { 1u32 } else { 0u32 })
+            res_i32(S_OK)
+        }
+        13u64 => {
+            let .Some(e) = state.pictures.remove(this) else { return res_i32(E_POINTER) }
+            e.keep_original = a.i32(1u64) != 0i32
+            state.pictures.insert(this, move e)
+            res_i32(S_OK)
+        }
+        14u64 => {
+            let .Some(e) = state.pictures.remove(this) else { return res_i32(E_POINTER) }
+            e.dirty = true
+            state.pictures.insert(this, move e)
+            res_i32(S_OK)
+        }
+        15u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_cloned(this) else { return res_i32(E_POINTER) }
+            let (hr, written) = pic_write_stream(mut state, a.rdx, e.raw_data.view_of())
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, written) }
+            res_i32(hr)
+        }
+        16u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.pictures.get_view(this) else { return res_i32(E_POINTER) }
+            let attr: u32 = if e.pic_type == PICTYPE_METAFILE || e.pic_type == PICTYPE_ENHMETAFILE {
+                PICTURE_SCALABLE | PICTURE_TRANSPARENT
+            } else if e.pic_type == PICTYPE_ICON {
+                PICTURE_TRANSPARENT
+            } else {
+                0u32
+            }
+            let _ = guest_wr_u32(a.rdx, attr)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+pub fn ole_create_picture_indirect(
+    mut state: Oleaut32BState, desc_va: u64, riid_va: u64, _f_own: i32, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let ptype = PICTYPE_UNINITIALIZED
+    let handle: u64 = 0u64
+    let hpal: u64 = 0u64
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    if desc_va != 0u64 {
+        let cb = guest_rd_u32(desc_va) ?? 0u32
+        if cb < 8u32 { return E_INVALIDARG }
+        let pt = (guest_rd_u32(desc_va + 4u64) ?? 0u32).cast_signed()
+        if pt == -1i32 {
+            ptype = PICTYPE_UNINITIALIZED
+        } else if pt == 0i32 {
+            ptype = PICTYPE_NONE
+        } else if pt == 1i32 {
+            if cb < 24u32 { return E_INVALIDARG }
+            ptype = PICTYPE_BITMAP
+            handle = guest_rd_u64(desc_va + 8u64) ?? 0u64
+            hpal = guest_rd_u64(desc_va + 16u64) ?? 0u64
+        } else if pt == 2i32 {
+            if cb < 24u32 { return E_INVALIDARG }
+            ptype = PICTYPE_METAFILE
+            handle = guest_rd_u64(desc_va + 8u64) ?? 0u64
+            w = (guest_rd_u32(desc_va + 16u64) ?? 0u32).cast_signed()
+            h = (guest_rd_u32(desc_va + 20u64) ?? 0u32).cast_signed()
+        } else if pt == 3i32 {
+            if cb < 16u32 { return E_INVALIDARG }
+            ptype = PICTYPE_ICON
+            handle = guest_rd_u64(desc_va + 8u64) ?? 0u64
+        } else if pt == 4i32 {
+            if cb < 16u32 { return E_INVALIDARG }
+            ptype = PICTYPE_ENHMETAFILE
+            handle = guest_rd_u64(desc_va + 8u64) ?? 0u64
+        } else {
+            return E_UNEXPECTED
+        }
+    }
+    let obj = pic_alloc_obj(mut state, PictureEntry {
+        refs: 1u32, pic_type: ptype, handle, hpal,
+        width_himetric: w, height_himetric: h, cur_dc: 0u64,
+        keep_original: false, dirty: false, raw_data: Vec.new()
+    })
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = pic_qi(mut state, obj, riid_va, ppv_va)
+    let _ = pic_release(mut state, obj)
+    hr
+}
+
+pub fn ole_load_picture(
+    mut state: Oleaut32BState, stm_va: u64, l_size: i32, f_runmode: i32, riid_va: u64, ppv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if stm_va == 0u64 { return E_POINTER }
+    let max_read = if l_size > 0i32 { l_size.to_u64() } else { PIC_MAX_BYTES }
+    let data = match pic_read_stream(mut state, stm_va, max_read, false) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let .Some((pt, w, h)) = parse_image_header(data.view_of()) else {
+        return CTL_E_INVALIDPICTURE
+    }
+    let obj = pic_alloc_obj(mut state, PictureEntry {
+        refs: 1u32, pic_type: pt, handle: 0u64, hpal: 0u64,
+        width_himetric: w, height_himetric: h, cur_dc: 0u64,
+        keep_original: f_runmode == 0i32, dirty: false, raw_data: move data
+    })
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = pic_qi(mut state, obj, riid_va, ppv_va)
+    let _ = pic_release(mut state, obj)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// OleIconToCursor (#415) & OleTranslateColor (#421)
+// ---------------------------------------------------------------------------
+
+pub fn ole_icon_to_cursor(_hinst: u64, hicon: u64) -> u64 needs { Oleaut32BHost } {
+    if hicon == 0u64 { return 0u64 }
+    Oleaut32BHost.copy_icon(hicon)
+}
+
+pub fn ole_translate_color(
+    clr: u32, hpal: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let hi = ((clr >> 24u32) & 0xFFu32).to_u8()
+    let translated: u32 = if hi == 0u8 {
+        if hpal != 0u64 { 0x0200_0000u32 | (clr & 0x00FF_FFFFu32) } else { clr }
+    } else if hi == 1u8 || hi == 2u8 {
+        clr
+    } else if hi == 0x80u8 {
+        let idx = (clr & 0xFFu32).to_i32()
+        if idx < 0i32 || idx > COLOR_MENUBAR { return E_INVALIDARG }
+        let .Some(sc) = Oleaut32BHost.get_sys_color(idx) else { return E_NOTIMPL }
+        sc
+    } else {
+        return E_INVALIDARG
+    }
+    if out_va != 0u64 {
+        let _ = guest_wr_u32(out_va, translated)
+    }
+    S_OK
+}

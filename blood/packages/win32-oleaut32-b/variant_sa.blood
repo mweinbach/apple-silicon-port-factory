@@ -1,0 +1,1319 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (Wine 11.23 & 12.0-rc2
+// dlls/oleaut32/{variant.c,safearray.c,oleaut.c,oleaut32.spec}).
+// Copyright 1998 Jean-Claude Cote, 1999 Sylvain St-Germain,
+// 1999-2003 Marcus Meissner, 2003 Jon Griffiths.
+
+/// `VARIANT` lifecycle & `VariantChangeTypeEx`, remaining `SafeArray*` APIs,
+/// `VectorFromBstr`/`BstrFromVector`, `SysReAllocStringLen`, `VarBstrCat`,
+/// `VarBstrCmp`, `ClearCustData`, `OaBuildVersion`, `SetOaNoCache`,
+/// `SetErrorInfo`, and `GetErrorInfo`.
+namespace win32_oleaut32_b
+
+/// Clear and release any `IErrorInfo` stored for `tid` (for `CoUninitialize`).
+pub fn clear_thread_error_info(mut state: Oleaut32BState, tid: u64) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost
+} {
+    if state.thread_error_info.remove(tid) is .Some(old) {
+        if old != 0u64 {
+            let _ = com_release(mut state, old)
+        }
+    }
+}
+
+/// `SetErrorInfo(dwReserved, perrinfo)` (ordinal 201).
+pub fn set_error_info(
+    mut state: Oleaut32BState,
+    dw_reserved: u32,
+    perrinfo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if dw_reserved != 0u32 { return E_INVALIDARG }
+    if perrinfo != 0u64 && Oleaut32BHost.thread_state_closing() { return E_UNEXPECTED }
+    if perrinfo != 0u64 {
+        let _ = com_add_ref(mut state, perrinfo)
+    }
+    let tid = Oleaut32BHost.current_thread_id()
+    let old = state.thread_error_info.remove(tid) ?? 0u64
+    if perrinfo != 0u64 {
+        state.thread_error_info.insert(tid, perrinfo)
+    }
+    if old != 0u64 {
+        let _ = com_release(mut state, old)
+    }
+    S_OK
+}
+
+/// `GetErrorInfo(dwReserved, pperrinfo)` (ordinal 200).
+pub fn get_error_info(
+    mut state: Oleaut32BState,
+    dw_reserved: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if dw_reserved != 0u32 || !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let tid = Oleaut32BHost.current_thread_id()
+    let cur = state.thread_error_info.remove(tid) ?? 0u64
+    port_guest_mem.GuestMemSys.wr_u64(out_va, cur)
+    if cur == 0u64 { S_FALSE } else { S_OK }
+}
+
+/// `SetOaNoCache()` (ordinal 327) — idempotent; allocations bypass caching.
+pub fn set_oa_no_cache() {}
+
+/// `OaBuildVersion()` (ordinal 170).
+pub fn oa_build_version() -> u32 needs { Oleaut32BHost } {
+    let ver = Oleaut32BHost.get_version() & 0x8000_FFFFu32
+    let major: u32 = match ver {
+        0x8000_0A03u32 => 20u32
+        0x0000_3303u32 => 30u32
+        0x8000_0004u32 | 0x8000_0A04u32 | 4u32 | 5u32 => 40u32
+        _ => 50u32
+    }
+    (major << 16u32) | 0xFFFFu32
+}
+
+/// `SysReAllocStringLen(pbstr, psz, cch)` (ordinal 5).
+pub fn sys_realloc_string_len(
+    mut state: Oleaut32BState,
+    pbstr_va: u64,
+    src_va: u64,
+    n: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(pbstr_va, 8u64) { return 0i32 }
+    if n >= (std.u32.MAX - 6u32) / 2u32 { return 0i32 }
+    let old = port_guest_mem.GuestMemSys.rd_u64(pbstr_va)
+    let preserve = old != 0u64 && (src_va == 0u64 || src_va == old)
+    let alloc_src = if preserve { 0u64 } else { src_va }
+    let fresh = alloc_bstr_len(mut state, alloc_src, n)
+    if fresh == 0u64 { return 0i32 }
+    if preserve {
+        let old_bytes = sys_string_byte_len(old).to_u64()
+        let req_bytes = n.to_u64() * 2u64
+        let copy_len = if old_bytes < req_bytes { old_bytes } else { req_bytes }
+        let _ = guest_copy(fresh, old, copy_len)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pbstr_va, fresh)
+    free_bstr(mut state, old)
+    1i32
+}
+
+priv fn alloc_var_buf(mut state: Oleaut32BState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let .Ok(p) = (try state.heap.alloc(0u32, VARIANT_SIZE)) else { return 0u64 }
+    let _ = guest_zero(p, VARIANT_SIZE)
+    p
+}
+
+priv fn variant_init_internal(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = guest_zero(va, VARIANT_SIZE) }
+}
+
+priv fn variant_clear_internal(
+    mut state: Oleaut32BState,
+    va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if va == 0u64 { return S_OK }
+    if !is_valid_guest_span(va, VARIANT_SIZE) { return E_INVALIDARG }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(va)
+    if vt != VT_SAFEARRAY {
+        let valid = variant_validate_type(vt)
+        if valid != S_OK { return valid }
+    }
+    if (vt & VT_BYREF) == 0u16 {
+        if (vt & VT_ARRAY) != 0u16 || vt == VT_SAFEARRAY {
+            let psa = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+            if psa != 0u64 {
+                let hr = safe_array_destroy_internal(mut state, psa)
+                if hr != S_OK { return hr }
+            }
+        } else if vt == VT_BSTR {
+            let b = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+            free_bstr(mut state, b)
+        } else if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+            let obj = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+            if obj != 0u64 { let _ = com_release(mut state, obj) }
+        } else if vt == VT_RECORD {
+            let pv_rec = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+            let rec_info = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            if rec_info != 0u64 {
+                if pv_rec != 0u64 {
+                    let a: [u64; 1] = [pv_rec]
+                    let _ = com_call_hr(mut state, rec_info, IRECORDINFO_RECORD_DESTROY, a)
+                }
+                let _ = com_release(mut state, rec_info)
+            }
+        }
+    }
+    let _ = guest_zero(va, VARIANT_SIZE)
+    S_OK
+}
+
+priv fn copy_record_into(
+    mut state: Oleaut32BState,
+    out_va: u64,
+    pv_rec: u64,
+    rec_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if rec_info == 0u64 {
+        if pv_rec != 0u64 { return DISP_E_BADVARTYPE }
+        let _ = guest_wr_u16(out_va, VT_RECORD)
+        return S_OK
+    }
+    let new_rec: u64 = 0u64
+    if pv_rec != 0u64 {
+        let empty: [u64; 0] = []
+        let .Some(created) = com_call_raw(mut state, rec_info, IRECORDINFO_RECORD_CREATE, empty) else {
+            return DISP_E_BADVARTYPE
+        }
+        if created == 0u64 { return E_OUTOFMEMORY }
+        let a: [u64; 2] = [pv_rec, created]
+        let hr = com_call_hr(mut state, rec_info, IRECORDINFO_RECORD_COPY, a)
+        if hr < 0i32 {
+            let d: [u64; 1] = [created]
+            let _ = com_call_hr(mut state, rec_info, IRECORDINFO_RECORD_DESTROY, d)
+            return hr
+        }
+        new_rec = created
+    }
+    let _ = com_add_ref(mut state, rec_info)
+    let _ = guest_wr_u16(out_va, VT_RECORD)
+    let _ = guest_wr_u64(out_va + 8u64, new_rec)
+    let _ = guest_wr_u64(out_va + 16u64, rec_info)
+    S_OK
+}
+
+priv fn variant_copy_into_buf(
+    mut state: Oleaut32BState,
+    out_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let _ = guest_zero(out_va, VARIANT_SIZE)
+    let vt = port_guest_mem.GuestMemSys.rd_u16(src_va)
+    if (vt & VT_BYREF) != 0u16 {
+        let _ = guest_copy(out_va, src_va, VARIANT_SIZE)
+        return S_OK
+    }
+    if (vt & VT_ARRAY) != 0u16 {
+        let _ = guest_copy(out_va, src_va, VARIANT_SIZE)
+        let psa = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+        let dup: u64 = 0u64
+        if psa != 0u64 {
+            match safe_array_copy_val(mut state, psa) {
+                .Ok(p) => dup = p
+                .Err(hr) => {
+                    let _ = guest_zero(out_va, VARIANT_SIZE)
+                    return hr
+                }
+            }
+        }
+        let _ = guest_wr_u64(out_va + 8u64, dup)
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        let _ = guest_copy(out_va, src_va, VARIANT_SIZE)
+        let s = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+        match copy_bstr(mut state, s) {
+            .Ok(dup) => {
+                let _ = guest_wr_u64(out_va + 8u64, dup)
+                S_OK
+            }
+            .Err(hr) => {
+                let _ = guest_zero(out_va, VARIANT_SIZE)
+                hr
+            }
+        }
+    } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let _ = guest_copy(out_va, src_va, VARIANT_SIZE)
+        let obj = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+        if obj != 0u64 { let _ = com_add_ref(mut state, obj) }
+        S_OK
+    } else if vt == VT_RECORD {
+        let pv_rec = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+        let rec_info = port_guest_mem.GuestMemSys.rd_u64(src_va + 16u64)
+        copy_record_into(mut state, out_va, pv_rec, rec_info)
+    } else {
+        let _ = guest_copy(out_va, src_va, VARIANT_SIZE)
+        S_OK
+    }
+}
+
+priv fn variant_copy_internal(
+    mut state: Oleaut32BState,
+    dst_va: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(dst_va, VARIANT_SIZE) || !is_valid_guest_span(src_va, VARIANT_SIZE) {
+        return E_INVALIDARG
+    }
+    let src_vt = port_guest_mem.GuestMemSys.rd_u16(src_va)
+    let valid = variant_validate_type(src_vt)
+    if valid != S_OK { return valid }
+    if dst_va == src_va { return S_OK }
+    let tmp = alloc_var_buf(mut state)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let hr = variant_copy_into_buf(mut state, tmp, src_va)
+    if hr != S_OK {
+        free_scratch(mut state, tmp)
+        return hr
+    }
+    let clr = variant_clear_internal(mut state, dst_va)
+    if clr != S_OK {
+        let _ = variant_clear_internal(mut state, tmp)
+        free_scratch(mut state, tmp)
+        return clr
+    }
+    let _ = guest_copy(dst_va, tmp, VARIANT_SIZE)
+    free_scratch(mut state, tmp)
+    S_OK
+}
+
+priv fn variant_copy_ind_into_buf(
+    mut state: Oleaut32BState,
+    out_va: u64,
+    src_va: u64,
+    depth: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if depth > 8u8 { return E_INVALIDARG }
+    let _ = guest_zero(out_va, VARIANT_SIZE)
+    let vt = port_guest_mem.GuestMemSys.rd_u16(src_va)
+    if (vt & VT_BYREF) == 0u16 {
+        return variant_copy_into_buf(mut state, out_va, src_va)
+    }
+    let inner_vt = vt & ~VT_BYREF
+    let ref_ptr = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+    if inner_vt == VT_VARIANT {
+        if ref_ptr == 0u64 || !is_accessible(ref_ptr, VARIANT_SIZE, false) { return E_INVALIDARG }
+        let nested_vt = port_guest_mem.GuestMemSys.rd_u16(ref_ptr)
+        if nested_vt == (VT_BYREF | VT_VARIANT) { return E_INVALIDARG }
+        return variant_copy_ind_into_buf(mut state, out_va, ref_ptr, depth + 1u8)
+    }
+    if (inner_vt & VT_ARRAY) != 0u16 {
+        if ref_ptr == 0u64 || !is_accessible(ref_ptr, 8u64, false) { return E_INVALIDARG }
+        let psa = port_guest_mem.GuestMemSys.rd_u64(ref_ptr)
+        let dup: u64 = 0u64
+        if psa != 0u64 {
+            match safe_array_copy_val(mut state, psa) {
+                .Ok(p) => dup = p
+                .Err(hr) => return hr
+            }
+        }
+        let _ = guest_wr_u16(out_va, inner_vt)
+        let _ = guest_wr_u64(out_va + 8u64, dup)
+        return S_OK
+    }
+    match inner_vt {
+        8u16 => { // VT_BSTR
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 8u64, false) { return E_INVALIDARG }
+            let s = port_guest_mem.GuestMemSys.rd_u64(ref_ptr)
+            match copy_bstr(mut state, s) {
+                .Ok(dup) => {
+                    let _ = guest_wr_u16(out_va, VT_BSTR)
+                    let _ = guest_wr_u64(out_va + 8u64, dup)
+                    S_OK
+                }
+                .Err(hr) => hr
+            }
+        }
+        9u16 | 13u16 => { // VT_DISPATCH | VT_UNKNOWN
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 8u64, false) { return E_INVALIDARG }
+            let obj = port_guest_mem.GuestMemSys.rd_u64(ref_ptr)
+            if obj != 0u64 { let _ = com_add_ref(mut state, obj) }
+            let _ = guest_wr_u16(out_va, inner_vt)
+            let _ = guest_wr_u64(out_va + 8u64, obj)
+            S_OK
+        }
+        36u16 => { // VT_RECORD
+            let rec_info = port_guest_mem.GuestMemSys.rd_u64(src_va + 16u64)
+            copy_record_into(mut state, out_va, ref_ptr, rec_info)
+        }
+        14u16 => { // VT_DECIMAL
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 16u64, false) { return E_INVALIDARG }
+            let _ = guest_copy(out_va, ref_ptr, 16u64)
+            let _ = guest_wr_u16(out_va, VT_DECIMAL)
+            S_OK
+        }
+        16u16 | 17u16 => {
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 1u64, false) { return E_INVALIDARG }
+            let _ = guest_wr_u16(out_va, inner_vt)
+            let _ = guest_wr_u8(out_va + 8u64, port_guest_mem.GuestMemSys.rd_u8(ref_ptr))
+            S_OK
+        }
+        2u16 | 18u16 | 11u16 => {
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 2u64, false) { return E_INVALIDARG }
+            let _ = guest_wr_u16(out_va, inner_vt)
+            let _ = guest_wr_u16(out_va + 8u64, port_guest_mem.GuestMemSys.rd_u16(ref_ptr))
+            S_OK
+        }
+        3u16 | 19u16 | 4u16 | 10u16 | 22u16 | 23u16 => {
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 4u64, false) { return E_INVALIDARG }
+            let _ = guest_wr_u16(out_va, inner_vt)
+            let _ = guest_wr_u32(out_va + 8u64, port_guest_mem.GuestMemSys.rd_u32(ref_ptr))
+            S_OK
+        }
+        20u16 | 21u16 | 5u16 | 6u16 | 7u16 => {
+            if ref_ptr == 0u64 || !is_accessible(ref_ptr, 8u64, false) { return E_INVALIDARG }
+            let _ = guest_wr_u16(out_va, inner_vt)
+            let _ = guest_wr_u64(out_va + 8u64, port_guest_mem.GuestMemSys.rd_u64(ref_ptr))
+            S_OK
+        }
+        _ => DISP_E_BADVARTYPE
+    }
+}
+
+priv fn readable_scalar_variant(input_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost
+} {
+    let cur = input_va
+    for depth in 0u32..2u32 {
+        if cur == 0u64 || !is_accessible(cur, VARIANT_SIZE, false) { return false }
+        let vt = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if variant_validate_type(vt) != S_OK { return true }
+        let field = cur + 8u64
+        if vt == (VT_BYREF | VT_VARIANT) {
+            if depth != 0u32 { return false }
+            cur = port_guest_mem.GuestMemSys.rd_u64(field)
+            continue
+        }
+        if (vt & VT_BYREF) != 0u16 {
+            let inner = vt & ~VT_BYREF
+            let width: u64 = if (inner & VT_ARRAY) != 0u16 {
+                8u64
+            } else {
+                match inner {
+                    16u16 | 17u16 => 1u64
+                    2u16 | 18u16 | 11u16 => 2u64
+                    3u16 | 19u16 | 4u16 | 10u16 | 22u16 | 23u16 => 4u64
+                    20u16 | 21u16 | 5u16 | 7u16 | 6u16 | 8u16 | 9u16 | 13u16 => 8u64
+                    14u16 => 16u64
+                    _ => return true
+                }
+            }
+            field = port_guest_mem.GuestMemSys.rd_u64(field)
+            if field == 0u64 || !is_accessible(field, width, false) { return false }
+        }
+        if (vt & ~VT_BYREF) != VT_BSTR { return true }
+        let data = port_guest_mem.GuestMemSys.rd_u64(field)
+        if data == 0u64 { return true }
+        if data < 4u64 { return false }
+        let prefix = data - 4u64
+        if !is_accessible(prefix, 4u64, false) { return false }
+        let size = port_guest_mem.GuestMemSys.rd_u32(prefix).to_u64()
+        let .Some(need) = checked_add64(size, 2u64) else { return false }
+        return is_accessible(data, need, false)
+    }
+    false
+}
+
+/// `VariantChangeTypeEx(pvargDest, pvarSrc, lcid, wFlags, vt)` (ordinal 147).
+pub fn variant_change_type_ex(
+    mut state: Oleaut32BState,
+    dst_va: u64,
+    src_va: u64,
+    lcid: u32,
+    flags: u16,
+    vt: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return E_INVALIDARG }
+    if (vt & VT_BYREF) != 0u16 { return DISP_E_BADVARTYPE }
+    let valid_dst = variant_validate_type(vt)
+    if valid_dst != S_OK { return valid_dst }
+    if !is_accessible(dst_va, VARIANT_SIZE, true) || !readable_scalar_variant(src_va) {
+        return E_INVALIDARG
+    }
+    let raw_src_vt = port_guest_mem.GuestMemSys.rd_u16(src_va)
+    let valid_src = variant_validate_type(raw_src_vt)
+    if valid_src != S_OK { return valid_src }
+
+    let deref_buf: u64 = 0u64
+    let eff_src = src_va
+    if (raw_src_vt & VT_BYREF) != 0u16 {
+        deref_buf = alloc_var_buf(mut state)
+        if deref_buf == 0u64 { return E_OUTOFMEMORY }
+        let hr = variant_copy_ind_into_buf(mut state, deref_buf, src_va, 0u8)
+        if hr != S_OK {
+            free_scratch(mut state, deref_buf)
+            return hr
+        }
+        eff_src = deref_buf
+    }
+
+    let cur_vt = port_guest_mem.GuestMemSys.rd_u16(eff_src)
+    if cur_vt == vt {
+        if deref_buf != 0u64 {
+            let clr = variant_clear_internal(mut state, dst_va)
+            if clr != S_OK {
+                let _ = variant_clear_internal(mut state, deref_buf)
+                free_scratch(mut state, deref_buf)
+                return clr
+            }
+            let _ = guest_copy(dst_va, deref_buf, VARIANT_SIZE)
+            free_scratch(mut state, deref_buf)
+            return S_OK
+        }
+        return variant_copy_internal(mut state, dst_va, src_va)
+    }
+    if cur_vt == VT_DISPATCH && (flags & VARIANT_NOVALUEPROP) != 0u16 && vt != VT_UNKNOWN {
+        if deref_buf != 0u64 {
+            let _ = variant_clear_internal(mut state, deref_buf)
+            free_scratch(mut state, deref_buf)
+        }
+        return DISP_E_TYPEMISMATCH
+    }
+    if vt == VT_EMPTY || vt == VT_NULL {
+        if deref_buf != 0u64 {
+            let _ = variant_clear_internal(mut state, deref_buf)
+            free_scratch(mut state, deref_buf)
+        }
+        if cur_vt > VT_UINT || cur_vt == VT_ERROR || cur_vt == VT_NULL {
+            return DISP_E_TYPEMISMATCH
+        }
+        let hr = variant_clear_internal(mut state, dst_va)
+        if hr >= 0i32 { let _ = guest_wr_u16(dst_va, vt) }
+        return hr
+    }
+    if cur_vt == VT_NULL {
+        if deref_buf != 0u64 {
+            let _ = variant_clear_internal(mut state, deref_buf)
+            free_scratch(mut state, deref_buf)
+        }
+        return DISP_E_TYPEMISMATCH
+    }
+
+    let out_buf = alloc_var_buf(mut state)
+    if out_buf == 0u64 {
+        if deref_buf != 0u64 {
+            let _ = variant_clear_internal(mut state, deref_buf)
+            free_scratch(mut state, deref_buf)
+        }
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u16(out_buf, vt)
+    let payload = out_buf + 8u64
+    let conv_hr: i32 = if cur_vt == (VT_ARRAY | VT_UI1) && vt == VT_BSTR {
+        let psa = port_guest_mem.GuestMemSys.rd_u64(eff_src + 8u64)
+        bstr_from_vector(mut state, psa, payload)
+    } else if cur_vt == VT_BSTR && vt == (VT_ARRAY | VT_UI1) {
+        let bstr = port_guest_mem.GuestMemSys.rd_u64(eff_src + 8u64)
+        vector_from_bstr(mut state, bstr, payload)
+    } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) && (cur_vt == VT_UNKNOWN || cur_vt == VT_DISPATCH) {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(eff_src + 8u64)
+        if obj == 0u64 {
+            let _ = guest_wr_u64(payload, 0u64)
+            S_OK
+        } else {
+            let target_iid = if vt == VT_DISPATCH { IID_IDISPATCH } else { IID_IUNKNOWN }
+            let (qhr, qobj) = com_qi(mut state, obj, target_iid)
+            if qhr >= 0i32 {
+                let _ = guest_wr_u64(payload, qobj)
+                S_OK
+            } else {
+                DISP_E_TYPEMISMATCH
+            }
+        }
+    } else if (vt & VT_ARRAY) != 0u16 || (cur_vt & VT_ARRAY) != 0u16 {
+        DISP_E_TYPEMISMATCH
+    } else if cur_vt == VT_DISPATCH {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(eff_src + 8u64)
+        let _ = guest_zero(out_buf, VARIANT_SIZE)
+        coerce_dispatch(mut state, obj, lcid, flags, vt, out_buf)
+    } else {
+        let text_flags = variant_text_flags(flags)
+        match read_variant_value(eff_src, cur_vt) {
+            .Err(hr) => hr
+            .Ok(val) => {
+                if vt == VT_BSTR {
+                    let eff_val = match val {
+                        .Bool(b) if (flags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL)) == 0u16 => CoercedVal.I64(b.to_i64())
+                        other => other
+                    }
+                    let nhr = number_to_bstr(mut state, eff_val, lcid, text_flags, payload)
+                    if nhr < 0i32 { nhr } else { S_OK }
+                } else {
+                    let resolved: Result<CoercedVal, i32> = match val {
+                        .Str(s) => automation_string_value(mut state, s, lcid, text_flags, vt)
+                        other => .Ok(other)
+                    }
+                    match resolved {
+                        .Err(hr) => hr
+                        .Ok(rv) => {
+                            if vt == VT_DECIMAL {
+                                match coerced_to_decimal(rv) {
+                                    .Ok(d) => {
+                                        dec_write_variant(d, out_buf)
+                                        S_OK
+                                    }
+                                    .Err(hr) => hr
+                                }
+                            } else {
+                                match write_scalar(mut state, rv, vt, payload) {
+                                    .Ok(()) => S_OK
+                                    .Err(hr) => hr
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if deref_buf != 0u64 {
+        let _ = variant_clear_internal(mut state, deref_buf)
+        free_scratch(mut state, deref_buf)
+    }
+    if conv_hr != S_OK {
+        let _ = variant_clear_internal(mut state, out_buf)
+        free_scratch(mut state, out_buf)
+        return conv_hr
+    }
+    let clr = variant_clear_internal(mut state, dst_va)
+    if clr != S_OK {
+        let _ = variant_clear_internal(mut state, out_buf)
+        free_scratch(mut state, out_buf)
+        return clr
+    }
+    let _ = guest_copy(dst_va, out_buf, VARIANT_SIZE)
+    free_scratch(mut state, out_buf)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `SafeArray*`, `VectorFromBstr`, `BstrFromVector`
+// ---------------------------------------------------------------------------
+
+priv fn vt_elem_size(vt: u16) -> Option<u32> {
+    match vt {
+        16u16 | 17u16 => .Some(1u32)
+        2u16 | 11u16 | 18u16 => .Some(2u32)
+        3u16 | 4u16 | 10u16 | 19u16 | 22u16 | 23u16 => .Some(4u32)
+        5u16 | 6u16 | 7u16 | 8u16 | 9u16 | 13u16 | 20u16 | 21u16 | 37u16 | 38u16 => .Some(8u32)
+        14u16 => .Some(16u32)
+        12u16 => .Some(24u32)
+        36u16 => .Some(32u32)
+        _ => .None
+    }
+}
+
+priv fn sa_set_hidden_u32(psa: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(psa - 4u64, val)
+}
+
+priv fn sa_get_hidden_u32(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(psa - 4u64)
+}
+
+priv fn sa_set_hidden_guid(psa: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_guid(psa - SAFEARRAY_HIDDEN_SIZE, g)
+}
+
+priv fn sa_get_hidden_guid(psa: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
+    guest_read_guid(psa - SAFEARRAY_HIDDEN_SIZE) ?? GUID_ZERO
+}
+
+priv fn sa_set_hidden_rec_info(psa: u64, rec_info: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(psa - 8u64, rec_info)
+}
+
+priv fn sa_get_hidden_rec_info(psa: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(psa - 8u64)
+}
+
+priv fn sa_total_elems(psa: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let dims = port_guest_mem.GuestMemSys.rd_u16(psa).to_u64()
+    if dims == 0u64 { return .Some(0u64) }
+    let total: u64 = 1u64
+    for i in 0u64..dims {
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64 + i * 8u64).to_u64()
+        if cnt == 0u64 { return .Some(0u64) }
+        let .Some(next) = checked_mul64(total, cnt) else { return .None }
+        total = next
+    }
+    .Some(total)
+}
+
+priv fn sa_set_features_for_vt(vt: u16, psa: u64) needs { port_guest_mem.GuestMemSys } {
+    if vt == VT_DISPATCH {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_HAVEIID | FADF_DISPATCH)
+        sa_set_hidden_guid(psa, IID_IDISPATCH)
+    } else if vt == VT_UNKNOWN {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_HAVEIID | FADF_UNKNOWN)
+        sa_set_hidden_guid(psa, IID_IUNKNOWN)
+    } else if vt == VT_RECORD {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_RECORD)
+    } else if vt == VT_BSTR {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_HAVEVARTYPE | FADF_BSTR)
+        sa_set_hidden_u32(psa, vt.to_u32())
+    } else if vt == VT_VARIANT {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_HAVEVARTYPE | FADF_VARIANT)
+        sa_set_hidden_u32(psa, vt.to_u32())
+    } else {
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, FADF_HAVEVARTYPE)
+        sa_set_hidden_u32(psa, vt.to_u32())
+    }
+}
+
+/// `SafeArrayAllocDescriptor(cDims, ppsaOut)` (ordinal 36).
+pub fn safe_array_alloc_descriptor(
+    mut state: Oleaut32BState,
+    dims: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if dims == 0u32 || dims >= 0x10000u32 { return E_INVALIDARG }
+    let total = SAFEARRAY_HIDDEN_SIZE + 24u64 + dims.to_u64() * 8u64
+    let raw = oa_heap_alloc(mut state, total, true)
+    if raw == 0u64 { return E_OUTOFMEMORY }
+    let sa = raw + SAFEARRAY_HIDDEN_SIZE
+    port_guest_mem.GuestMemSys.wr_u16(sa, dims.to_u16())
+    let _ = state.sa_descs.insert(sa)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, sa)
+    S_OK
+}
+
+/// `SafeArrayAllocDescriptorEx(vt, cDims, ppsaOut)` (ordinal 41).
+pub fn safe_array_alloc_descriptor_ex(
+    mut state: Oleaut32BState,
+    vt: u16,
+    dims: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let hr = safe_array_alloc_descriptor(mut state, dims, out_va)
+    if hr != S_OK { return hr }
+    let sa = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    sa_set_features_for_vt(vt, sa)
+    port_guest_mem.GuestMemSys.wr_u32(sa + 4u64, vt_elem_size(vt) ?? 0u32)
+    S_OK
+}
+
+/// `SafeArrayAllocData(psa)` (ordinal 37).
+pub fn safe_array_alloc_data(
+    mut state: Oleaut32BState,
+    psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(psa, 24u64) { return E_INVALIDARG }
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64).to_u64()
+    let .Some(total) = sa_total_elems(psa) else { return E_OUTOFMEMORY }
+    let .Some(bytes) = checked_mul64(total, elem_sz) else { return E_OUTOFMEMORY }
+    let data: u64 = if bytes > 0u64 {
+        let p = oa_heap_alloc(mut state, bytes, true)
+        if p == 0u64 { return E_OUTOFMEMORY }
+        let _ = state.sa_data.insert(p)
+        p
+    } else {
+        0u64
+    }
+    port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, data)
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, features & ~FADF_DATADELETED)
+    S_OK
+}
+
+priv fn sa_destroy_cells(
+    mut state: Oleaut32BState,
+    psa: u64,
+    start_cell: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+    if data == 0u64 || (features & FADF_DATADELETED) != 0u16 { return S_OK }
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64).to_u64()
+    let total = sa_total_elems(psa) ?? 0u64
+    if start_cell > total { return E_UNEXPECTED }
+    if (features & FADF_BSTR) != 0u16 && elem_sz == 8u64 {
+        for i in start_cell..total {
+            let slot = data + i * 8u64
+            let b = port_guest_mem.GuestMemSys.rd_u64(slot)
+            if b != 0u64 {
+                free_bstr(mut state, b)
+                port_guest_mem.GuestMemSys.wr_u64(slot, 0u64)
+            }
+        }
+    } else if (features & (FADF_UNKNOWN | FADF_DISPATCH)) != 0u16 && elem_sz == 8u64 {
+        for i in start_cell..total {
+            let slot = data + i * 8u64
+            let obj = port_guest_mem.GuestMemSys.rd_u64(slot)
+            if obj != 0u64 {
+                let _ = com_release(mut state, obj)
+                port_guest_mem.GuestMemSys.wr_u64(slot, 0u64)
+            }
+        }
+    } else if (features & FADF_VARIANT) != 0u16 && elem_sz == 24u64 {
+        for i in start_cell..total {
+            let _ = variant_clear_internal(mut state, data + i * 24u64)
+        }
+    } else if (features & FADF_RECORD) != 0u16 && elem_sz > 0u64 {
+        let rec_info = sa_get_hidden_rec_info(psa)
+        if rec_info != 0u64 {
+            for i in start_cell..total {
+                let a: [u64; 1] = [data + i * elem_sz]
+                let _ = com_call_hr(mut state, rec_info, IRECORDINFO_RECORD_CLEAR, a)
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn sa_free_data_ptr(mut state: Oleaut32BState, data: u64) needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost
+} {
+    if data == 0u64 { return }
+    if state.sa_data.remove(data) || state.heap_ptrs.contains(data) {
+        oa_heap_free(mut state, data)
+    }
+}
+
+/// `SafeArrayDestroyData(psa)` (ordinal 39).
+pub fn safe_array_destroy_data(
+    mut state: Oleaut32BState,
+    psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if psa == 0u64 { return S_OK }
+    if !is_valid_guest_span(psa, 24u64) { return E_INVALIDARG }
+    if port_guest_mem.GuestMemSys.rd_u32(psa + 8u64) > 0u32 { return DISP_E_ARRAYISLOCKED }
+    let hr = sa_destroy_cells(mut state, psa, 0u64)
+    if hr != S_OK { return hr }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+    if data != 0u64 && (features & (FADF_AUTO | FADF_STATIC | FADF_EMBEDDED)) == 0u16 {
+        sa_free_data_ptr(mut state, data)
+        port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, 0u64)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, features | FADF_DATADELETED)
+    S_OK
+}
+
+/// `SafeArrayDestroyDescriptor(psa)` (ordinal 38).
+pub fn safe_array_destroy_descriptor(
+    mut state: Oleaut32BState,
+    psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if psa == 0u64 { return S_OK }
+    if !is_valid_guest_span(psa, 24u64) { return E_INVALIDARG }
+    if port_guest_mem.GuestMemSys.rd_u32(psa + 8u64) > 0u32 { return DISP_E_ARRAYISLOCKED }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if (features & FADF_RECORD) != 0u16 && psa >= SAFEARRAY_HIDDEN_SIZE {
+        let rec_info = sa_get_hidden_rec_info(psa)
+        if rec_info != 0u64 {
+            sa_set_hidden_rec_info(psa, 0u64)
+            let _ = com_release(mut state, rec_info)
+        }
+    }
+    if (features & (FADF_AUTO | FADF_STATIC | FADF_EMBEDDED)) == 0u16 {
+        if state.sa_descs.remove(psa) && psa >= SAFEARRAY_HIDDEN_SIZE {
+            oa_heap_free(mut state, psa - SAFEARRAY_HIDDEN_SIZE)
+        }
+    }
+    S_OK
+}
+
+/// Destroy a `SAFEARRAY` created either by `win32_oleaut32_b` or the host (`win32_com_shell`).
+pub fn safe_array_destroy_internal(
+    mut state: Oleaut32BState,
+    psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if psa == 0u64 { return S_OK }
+    if !state.sa_descs.contains(psa) {
+        if Oleaut32BHost.safe_array_destroy(psa) is .Some(hr) {
+            return hr
+        }
+    }
+    if !is_valid_guest_span(psa, 24u64) { return E_INVALIDARG }
+    if port_guest_mem.GuestMemSys.rd_u32(psa + 8u64) > 0u32 { return DISP_E_ARRAYISLOCKED }
+    let hr = safe_array_destroy_data(mut state, psa)
+    if hr != S_OK { return hr }
+    safe_array_destroy_descriptor(mut state, psa)
+}
+
+priv fn sa_create_internal(
+    mut state: Oleaut32BState,
+    vt: u16,
+    dims: u32,
+    bounds_va: u64,
+    override_sz: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if dims == 0u32 || dims > 64u32 || bounds_va == 0u64 || state.destroyed { return 0u64 }
+    let elem_sz = if override_sz != 0u32 {
+        override_sz
+    } else {
+        let .Some(sz) = vt_elem_size(vt) else { return 0u64 }
+        sz
+    }
+    let .Ok(out_slot) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
+    let hr = safe_array_alloc_descriptor_ex(mut state, vt, dims, out_slot)
+    let sa = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    free_scratch(mut state, out_slot)
+    if hr != S_OK || sa == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(sa + 4u64, elem_sz)
+    let d64 = dims.to_u64()
+    for i in 0u64..d64 {
+        let _ = guest_copy(sa + 24u64 + (d64 - 1u64 - i) * 8u64, bounds_va + i * 8u64, 8u64)
+    }
+    if safe_array_alloc_data(mut state, sa) != S_OK {
+        let _ = safe_array_destroy_descriptor(mut state, sa)
+        return 0u64
+    }
+    sa
+}
+
+/// `SafeArrayCreateEx(vt, cDims, rgsabound, pvExtra)` (ordinal 42).
+pub fn safe_array_create_ex(
+    mut state: Oleaut32BState,
+    vt: u16,
+    dims: u32,
+    bounds_va: u64,
+    pv_extra: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let override_sz: u32 = 0u32
+    if vt == VT_RECORD {
+        if pv_extra == 0u64 || state.destroyed { return 0u64 }
+        let .Ok(sz_va) = (try state.heap.alloc(0u32, 4u64)) else { return 0u64 }
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+        let a: [u64; 1] = [sz_va]
+        let hr = com_call_hr(mut state, pv_extra, IRECORDINFO_GET_SIZE, a)
+        override_sz = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+        free_scratch(mut state, sz_va)
+        if hr < 0i32 || override_sz == 0u32 { return 0u64 }
+    }
+    let psa = sa_create_internal(mut state, vt, dims, bounds_va, override_sz)
+    if psa == 0u64 { return 0u64 }
+    if pv_extra != 0u64 {
+        if vt == VT_RECORD {
+            let _ = safe_array_set_record_info(mut state, psa, pv_extra)
+        } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+            let _ = safe_array_set_iid(psa, pv_extra)
+        }
+    }
+    psa
+}
+
+/// `SafeArrayCreateVectorEx(vt, lLbound, cElements, pvExtra)` (ordinal 43).
+pub fn safe_array_create_vector_ex(
+    mut state: Oleaut32BState,
+    vt: u16,
+    lbound: i32,
+    count: u32,
+    pv_extra: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if state.destroyed { return 0u64 }
+    let .Ok(bva) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(bva, count)
+    port_guest_mem.GuestMemSys.wr_u32(bva + 4u64, lbound.cast_unsigned())
+    let psa = safe_array_create_ex(mut state, vt, 1u32, bva, pv_extra)
+    free_scratch(mut state, bva)
+    if psa != 0u64 {
+        let feat = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+        port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, feat | FADF_CREATEVECTOR)
+    }
+    psa
+}
+
+priv fn sa_lock(psa: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(psa, 12u64) { return E_INVALIDARG }
+    let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, if locks == std.u32.MAX { locks } else { locks + 1u32 })
+    S_OK
+}
+
+priv fn sa_unlock(psa: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(psa, 12u64) { return E_INVALIDARG }
+    let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64)
+    if locks == 0u32 { return E_UNEXPECTED }
+    port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, locks - 1u32)
+    S_OK
+}
+
+/// `SafeArrayRedim(psa, psaboundNew)` (ordinal 40).
+pub fn safe_array_redim(
+    mut state: Oleaut32BState,
+    psa: u64,
+    bound_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(psa, 32u64) || !is_valid_guest_span(bound_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let dims = port_guest_mem.GuestMemSys.rd_u16(psa).to_u64()
+    if dims == 0u64 { return E_INVALIDARG }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64)
+    if (features & FADF_FIXEDSIZE) != 0u16 || locks > 0u32 { return DISP_E_ARRAYISLOCKED }
+    let lhr = sa_lock(psa)
+    if lhr != S_OK { return lhr }
+    let new_cnt = port_guest_mem.GuestMemSys.rd_u32(bound_va)
+    let new_lb = port_guest_mem.GuestMemSys.rd_u32(bound_va + 4u64)
+    let old_cnt = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 28u64, new_lb)
+    if new_cnt != old_cnt {
+        let inner: u64 = 1u64
+        for i in 1u64..dims {
+            let c = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64 + i * 8u64).to_u64()
+            inner = std.u64.saturating_mul(inner, c)
+        }
+        let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64).to_u64()
+        let old_total = std.u64.saturating_mul(inner, old_cnt.to_u64())
+        let .Some(new_total) = checked_mul64(inner, new_cnt.to_u64()) else {
+            let _ = sa_unlock(psa)
+            return E_OUTOFMEMORY
+        }
+        if new_cnt < old_cnt {
+            let _ = sa_destroy_cells(mut state, psa, new_total)
+            if new_total == 0u64 {
+                let old_data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+                sa_free_data_ptr(mut state, old_data)
+                port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, 0u64)
+            }
+        } else {
+            let .Some(new_bytes) = checked_mul64(new_total, elem_sz) else {
+                let _ = sa_unlock(psa)
+                return E_OUTOFMEMORY
+            }
+            let new_data: u64 = 0u64
+            if new_bytes > 0u64 {
+                let p = oa_heap_alloc(mut state, new_bytes, true)
+                if p == 0u64 {
+                    let _ = sa_unlock(psa)
+                    return E_OUTOFMEMORY
+                }
+                let _ = state.sa_data.insert(p)
+                let old_data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+                let old_bytes = std.u64.saturating_mul(old_total, elem_sz)
+                if old_data != 0u64 && old_bytes > 0u64 {
+                    let _ = guest_copy(p, old_data, old_bytes)
+                }
+                sa_free_data_ptr(mut state, old_data)
+                new_data = p
+            }
+            port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, new_data)
+            let cf = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+            port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, cf & ~FADF_DATADELETED)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(psa + 24u64, new_cnt)
+    }
+    let _ = sa_unlock(psa)
+    S_OK
+}
+
+/// `SafeArraySetIID(psa, guid)` (ordinal 57).
+pub fn safe_array_set_iid(psa: u64, guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(psa, 4u64) || psa < SAFEARRAY_HIDDEN_SIZE || guid_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if (features & FADF_HAVEIID) == 0u16 { return E_INVALIDARG }
+    let .Some(g) = guest_read_guid(guid_va) else { return E_INVALIDARG }
+    sa_set_hidden_guid(psa, g)
+    S_OK
+}
+
+/// `SafeArrayGetIID(psa, pguid)` (ordinal 67).
+pub fn safe_array_get_iid(psa: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(psa, 4u64) || psa < SAFEARRAY_HIDDEN_SIZE || out_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if (features & FADF_HAVEIID) == 0u16 { return E_INVALIDARG }
+    if !guest_write_guid(out_va, sa_get_hidden_guid(psa)) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `SafeArraySetRecordInfo(psa, prinfo)` (ordinal 44).
+pub fn safe_array_set_record_info(
+    mut state: Oleaut32BState,
+    psa: u64,
+    rec_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(psa, 4u64) || psa < SAFEARRAY_HIDDEN_SIZE { return E_INVALIDARG }
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if (features & FADF_RECORD) == 0u16 { return E_INVALIDARG }
+    let old = sa_get_hidden_rec_info(psa)
+    if rec_info != 0u64 { let _ = com_add_ref(mut state, rec_info) }
+    sa_set_hidden_rec_info(psa, rec_info)
+    if old != 0u64 { let _ = com_release(mut state, old) }
+    S_OK
+}
+
+/// `SafeArrayGetRecordInfo(psa, prinfo)` (ordinal 45).
+pub fn safe_array_get_record_info(
+    mut state: Oleaut32BState,
+    psa: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(psa, 4u64) || psa < SAFEARRAY_HIDDEN_SIZE || !is_valid_guest_span(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if (features & FADF_RECORD) == 0u16 { return E_INVALIDARG }
+    let cur = sa_get_hidden_rec_info(psa)
+    if cur != 0u64 { let _ = com_add_ref(mut state, cur) }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, cur)
+    S_OK
+}
+
+/// `SafeArrayPtrOfIndex(psa, rgIndices, ppvData)` (ordinal 148).
+pub fn safe_array_ptr_of_index(
+    psa: u64,
+    indices_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(psa, 24u64) || indices_va == 0u64 || !is_valid_guest_span(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let dims = port_guest_mem.GuestMemSys.rd_u16(psa).to_u64()
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64).to_u64()
+    let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+    if dims == 0u64 || data == 0u64 { return E_INVALIDARG }
+    let flat: u64 = 0u64
+    let stride: u64 = 1u64
+    for d in 0u64..dims {
+        let b_idx = dims - 1u64 - d
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64 + b_idx * 8u64).to_i64()
+        let lb = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64 + b_idx * 8u64 + 4u64).cast_signed().to_i64()
+        let idx = port_guest_mem.GuestMemSys.rd_u32(indices_va + d * 4u64).cast_signed().to_i64()
+        let off = idx - lb
+        if off < 0i64 || off >= cnt { return DISP_E_BADINDEX }
+        flat = std.u64.saturating_add(flat, std.u64.saturating_mul(off.to_u64(), stride))
+        stride = std.u64.saturating_mul(stride, cnt.to_u64())
+    }
+    let .Some(byte_off) = checked_mul64(flat, elem_sz) else { return E_INVALIDARG }
+    let .Some(ptr) = checked_add64(data, byte_off) else { return E_INVALIDARG }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, ptr)
+    S_OK
+}
+
+priv fn sa_copy_data_inner(
+    mut state: Oleaut32BState,
+    src: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let features = port_guest_mem.GuestMemSys.rd_u16(src + 2u64)
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(src + 4u64).to_u64()
+    let total = sa_total_elems(src) ?? 0u64
+    let src_data = port_guest_mem.GuestMemSys.rd_u64(src + 16u64)
+    let dst_data = port_guest_mem.GuestMemSys.rd_u64(dst + 16u64)
+    if total > 0u64 && src_data != 0u64 && dst_data != 0u64 {
+        if (features & FADF_BSTR) != 0u16 && elem_sz == 8u64 {
+            for i in 0u64..total {
+                let s = port_guest_mem.GuestMemSys.rd_u64(src_data + i * 8u64)
+                let cloned = match copy_bstr(mut state, s) {
+                    .Ok(c) => c
+                    .Err(hr) => return hr
+                }
+                let slot = dst_data + i * 8u64
+                let old = port_guest_mem.GuestMemSys.rd_u64(slot)
+                port_guest_mem.GuestMemSys.wr_u64(slot, cloned)
+                if old != 0u64 { free_bstr(mut state, old) }
+            }
+        } else if (features & (FADF_UNKNOWN | FADF_DISPATCH)) != 0u16 && elem_sz == 8u64 {
+            for i in 0u64..total {
+                let obj = port_guest_mem.GuestMemSys.rd_u64(src_data + i * 8u64)
+                if obj != 0u64 { let _ = com_add_ref(mut state, obj) }
+                let slot = dst_data + i * 8u64
+                let old = port_guest_mem.GuestMemSys.rd_u64(slot)
+                port_guest_mem.GuestMemSys.wr_u64(slot, obj)
+                if old != 0u64 { let _ = com_release(mut state, old) }
+            }
+        } else if (features & FADF_VARIANT) != 0u16 && elem_sz == 24u64 {
+            for i in 0u64..total {
+                let hr = variant_copy_internal(mut state, dst_data + i * 24u64, src_data + i * 24u64)
+                if hr != S_OK { return hr }
+            }
+        } else if (features & FADF_RECORD) != 0u16 {
+            let rec_info = sa_get_hidden_rec_info(src)
+            if rec_info != 0u64 {
+                for i in 0u64..total {
+                    let a: [u64; 2] = [src_data + i * elem_sz, dst_data + i * elem_sz]
+                    let hr = com_call_hr(mut state, rec_info, IRECORDINFO_RECORD_COPY, a)
+                    if hr < 0i32 { return hr }
+                }
+                let _ = safe_array_set_record_info(mut state, dst, rec_info)
+            } else {
+                let _ = guest_copy(dst_data, src_data, std.u64.saturating_mul(total, elem_sz))
+            }
+        } else {
+            let _ = guest_copy(dst_data, src_data, std.u64.saturating_mul(total, elem_sz))
+        }
+    }
+    let dst_feat = port_guest_mem.GuestMemSys.rd_u16(dst + 2u64)
+    if (features & FADF_HAVEIID) != 0u16 && (dst_feat & FADF_HAVEIID) != 0u16 {
+        sa_set_hidden_guid(dst, sa_get_hidden_guid(src))
+    } else if (features & FADF_HAVEVARTYPE) != 0u16 && (dst_feat & FADF_HAVEVARTYPE) != 0u16 {
+        sa_set_hidden_u32(dst, sa_get_hidden_u32(src))
+    }
+    S_OK
+}
+
+/// `SafeArrayCopyData(psaSource, psaTarget)` (ordinal 412).
+pub fn safe_array_copy_data(
+    mut state: Oleaut32BState,
+    src: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(src, 24u64) || !is_valid_guest_span(dst, 24u64) {
+        return E_INVALIDARG
+    }
+    let d1 = port_guest_mem.GuestMemSys.rd_u16(src)
+    let d2 = port_guest_mem.GuestMemSys.rd_u16(dst)
+    let s1 = port_guest_mem.GuestMemSys.rd_u32(src + 4u64)
+    let s2 = port_guest_mem.GuestMemSys.rd_u32(dst + 4u64)
+    if d1 != d2 || s1 != s2 { return E_INVALIDARG }
+    for d in 0u64..d1.to_u64() {
+        let c1 = port_guest_mem.GuestMemSys.rd_u32(src + 24u64 + d * 8u64)
+        let c2 = port_guest_mem.GuestMemSys.rd_u32(dst + 24u64 + d * 8u64)
+        if c1 != c2 { return E_INVALIDARG }
+    }
+    sa_copy_data_inner(mut state, src, dst)
+}
+
+priv fn safe_array_copy_val(
+    mut state: Oleaut32BState,
+    psa: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if psa == 0u64 { return .Ok(0u64) }
+    if state.destroyed { return .Err(E_OUTOFMEMORY) }
+    let dims = port_guest_mem.GuestMemSys.rd_u16(psa).to_u32()
+    let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64)
+    let .Ok(out_slot) = (try state.heap.alloc(0u32, 8u64)) else { return .Err(E_OUTOFMEMORY) }
+    let hr = safe_array_alloc_descriptor(mut state, dims, out_slot)
+    let dup = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    free_scratch(mut state, out_slot)
+    if hr != S_OK || dup == 0u64 { return .Err(hr) }
+    port_guest_mem.GuestMemSys.wr_u16(dup + 2u64, features & ~IGNORED_COPY_FEATURES)
+    port_guest_mem.GuestMemSys.wr_u32(dup + 4u64, elem_sz)
+    let _ = guest_copy(dup + 24u64, psa + 24u64, dims.to_u64() * 8u64)
+    if (features & FADF_RECORD) != 0u16 {
+        let ri = sa_get_hidden_rec_info(psa)
+        if ri != 0u64 { let _ = safe_array_set_record_info(mut state, dup, ri) }
+    } else if (features & FADF_HAVEIID) != 0u16 {
+        sa_set_hidden_guid(dup, sa_get_hidden_guid(psa))
+    } else if (features & FADF_HAVEVARTYPE) != 0u16 {
+        sa_set_hidden_u32(dup, sa_get_hidden_u32(psa))
+    }
+    let ha = safe_array_alloc_data(mut state, dup)
+    if ha != S_OK {
+        let _ = safe_array_destroy_descriptor(mut state, dup)
+        return .Err(ha)
+    }
+    let hc = sa_copy_data_inner(mut state, psa, dup)
+    if hc != S_OK {
+        let _ = safe_array_destroy_internal(mut state, dup)
+        return .Err(hc)
+    }
+    .Ok(dup)
+}
+
+/// `VectorFromBstr(bstr, ppsa)` (ordinal 413).
+pub fn vector_from_bstr(
+    mut state: Oleaut32BState,
+    bstr: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let byte_len = sys_string_byte_len(bstr)
+    let psa: u64 = match Oleaut32BHost.safe_array_create_vector(VT_UI1, 0i32, byte_len) {
+        .Handled(p) => p
+        .Unavailable => safe_array_create_vector_ex(mut state, VT_UI1, 0i32, byte_len, 0u64)
+    }
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    if byte_len > 0u32 && bstr != 0u64 {
+        let dst = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+        if dst != 0u64 {
+            let _ = guest_copy(dst, bstr, byte_len.to_u64())
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, psa)
+    S_OK
+}
+
+/// `BstrFromVector(psa, pbstr)` (ordinal 414).
+pub fn bstr_from_vector(
+    mut state: Oleaut32BState,
+    psa: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(psa, 32u64) || !is_valid_guest_span(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let dims = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let elem_sz = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64)
+    if dims != 1u16 || elem_sz != 1u32 { return E_INVALIDARG }
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64)
+    let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+    let src = if cnt > 0u32 { data } else { 0u64 }
+    let bstr = alloc_bstr_bytes(mut state, src, cnt)
+    if bstr == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, bstr)
+    S_OK
+}
+
+/// `VarBstrCat(bstrLeft, bstrRight, pbstrResult)` (ordinal 313).
+pub fn var_bstr_cat(
+    mut state: Oleaut32BState,
+    a: u64,
+    b: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    let left = sys_string_byte_len(a)
+    let right = sys_string_byte_len(b)
+    let .Ok(bytes) = (try std.u32.checked_add(left, right)) else { return E_OUTOFMEMORY }
+    let res = alloc_bstr_bytes(mut state, 0u64, bytes)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, res)
+    if res == 0u64 { return E_OUTOFMEMORY }
+    if left != 0u32 { let _ = guest_copy(res, a, left.to_u64()) }
+    if right != 0u32 { let _ = guest_copy(res + left.to_u64(), b, right.to_u64()) }
+    S_OK
+}
+
+/// `VarBstrCmp(bstrLeft, bstrRight, lcid, dwFlags)` (ordinal 314).
+pub fn var_bstr_cmp(
+    left: u64,
+    right: u64,
+    lcid: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let empty_l = left == 0u64 || port_guest_mem.GuestMemSys.rd_u16(left) == 0u16
+    let empty_r = right == 0u64 || port_guest_mem.GuestMemSys.rd_u16(right) == 0u16
+    if empty_l != empty_r {
+        return if empty_l { 0i32 } else { 2i32 }
+    }
+    let a = sys_string_byte_len(left)
+    let b = sys_string_byte_len(right)
+    if lcid == 0u32 {
+        let common = (if a < b { a } else { b }).to_u64()
+        if common != 0u64 {
+            let cmp = port_guest_mem.GuestMemSys.cmp(left, right, common)
+            if cmp != 0i32 {
+                return if cmp < 0i32 { 0i32 } else { 2i32 }
+            }
+        }
+        return if a < b { 0i32 } else if a > b { 2i32 } else { 1i32 }
+    }
+    let ca = (a / 2u32).to_i32()
+    let cb = (b / 2u32).to_i32()
+    if ca == 0i32 || cb == 0i32 {
+        return if ca < cb { 0i32 } else if ca > cb { 2i32 } else { 1i32 }
+    }
+    nls_compare_string_w(lcid, flags, left, ca, right, cb) - 1i32
+}
+
+/// `ClearCustData(pCustData)` (ordinal 171).
+pub fn clear_cust_data(
+    mut state: Oleaut32BState,
+    data_va: u64,
+) needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(data_va, 16u64) { return }
+    let count = port_guest_mem.GuestMemSys.rd_u32(data_va)
+    if count == 0u32 { return }
+    let items = port_guest_mem.GuestMemSys.rd_u64(data_va + 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(data_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(data_va + 8u64, 0u64)
+    if items != 0u64 {
+        for i in 0u64..count.to_u64() {
+            let _ = variant_clear_internal(mut state, items + i * 40u64 + 16u64)
+        }
+        task_free(mut state, items)
+    }
+}

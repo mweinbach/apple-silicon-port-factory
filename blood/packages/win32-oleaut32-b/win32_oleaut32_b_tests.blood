@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs and oleaut32/*.rs
+// (Wine 12.0-rc2 dlls/oleaut32/tests/{vartest.c,varformat.c,usrmarshal.c,olepicture.c}).
+// Copyright 1998 Jean-Claude Cote, 2003 Jon Griffiths, 2004 Robert Shearman,
+// 2006 Google (Benjamin Arai).
+
+/// Unit tests for `win32_oleaut32_b`.
+namespace win32_oleaut32_b
+
+priv fn test_alloc(mut st: Oleaut32BState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = (try st.heap.alloc(0u32, n)).ok() ?? 0u64
+    assert(p != 0u64)
+    let _ = guest_zero(p, n)
+    p
+}
+
+priv fn test_wide(mut st: Oleaut32BState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_wide_z_str_scratch(mut st, s)
+    assert(p != 0u64)
+    p
+}
+
+priv fn test_read_bstr_and_free(
+    mut st: Oleaut32BState, bstr: u64
+) -> str needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let s = read_bstr_str(bstr)
+    free_bstr(mut st, bstr)
+    s
+}
+
+priv fn call_ok_i32(
+    mut st: Oleaut32BState, name: str, a: Win64Args, x: Win64XmmArgs
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(out) = dispatch_by_name(mut st, name, a, x) else {
+        assert(false)
+        return -1i32
+    }
+    match out {
+        .Return(v) => v.cast_signed()
+        _ => {
+            assert(false)
+            -1i32
+        }
+    }
+}
+
+priv fn call_ok_u64(
+    mut st: Oleaut32BState, name: str, a: Win64Args, x: Win64XmmArgs
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(out) = dispatch_by_name(mut st, name, a, x) else {
+        assert(false)
+        return 0u64
+    }
+    match out {
+        .Return64(v) => v
+        _ => {
+            assert(false)
+            0u64
+        }
+    }
+}
+
+priv fn call_exc(
+    mut st: Oleaut32BState, name: str, a: Win64Args, x: Win64XmmArgs
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(out) = dispatch_by_name(mut st, name, a, x) else {
+        assert(false)
+        return 0u32
+    }
+    match out {
+        .RaiseException { code, fallback_rax: _ } => code
+        _ => {
+            assert(false)
+            0u32
+        }
+    }
+}
+
+priv fn zero_xmm() -> Win64XmmArgs { Win64XmmArgs {} }
+
+test "exports count ordinals band and registration" {
+    assert(EXPORT_COUNT == 365u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_0B00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let added = register_exports(mut reg)
+    assert(added == 365u64)
+    // Re-registering skips existing slots
+    assert(register_exports(mut reg) == 0u64)
+
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else {
+            assert(false)
+            break
+        }
+        let .Some(ord) = ordinal_for_id(id) else {
+            assert(false)
+            break
+        }
+        assert(ord != 0u16)
+        assert(seen_ords.insert(ord))
+        assert(export_id_by_name(name) == .Some(id))
+        let .Some(tok) = export_token(id) else {
+            assert(false)
+            break
+        }
+        assert(is_dispatch_va(tok))
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+        assert(reg.contains_direct(OLEAUT32_DLL, .Name(name)))
+        assert(reg.contains_direct(OLEAUT32_DLL, .Ordinal(ord)))
+    }
+    assert(export_name_by_id(365u32).is_none())
+    assert(ordinal_for_id(365u32).is_none())
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+
+    // Disjoint from win32-com-shell and win32-oleaut32-a
+    assert(export_id_by_name("SysAllocString").is_none())
+    assert(export_id_by_name("VariantInit").is_none())
+    assert(export_id_by_name("SafeArrayCreate").is_none())
+    assert(export_id_by_name("VarI4FromR8").is_none())
+    assert(export_id_by_name("LoadTypeLib").is_none())
+    assert(export_id_by_name("CreateStdDispatch").is_none())
+    // Key spot-check ordinals
+    let .Some(id_ccf) = export_id_by_name("ClearCustData") else { return }
+    assert(ordinal_for_id(id_ccf) == .Some(171u16))
+    let .Some(id_vct) = export_id_by_name("VariantChangeTypeEx") else { return }
+    assert(ordinal_for_id(id_vct) == .Some(147u16))
+    let .Some(id_cei) = export_id_by_name("CreateErrorInfo") else { return }
+    assert(ordinal_for_id(id_cei) == .Some(202u16))
+    let .Some(id_dcf) = export_id_by_name("DispCallFunc") else { return }
+    assert(ordinal_for_id(id_dcf) == .Some(146u16))
+    let .Some(id_oic) = export_id_by_name("OleIconToCursor") else { return }
+    assert(ordinal_for_id(id_oic) == .Some(415u16))
+    let .Some(id_olpp) = export_id_by_name("OleLoadPicturePath") else { return }
+    assert(ordinal_for_id(id_olpp) == .Some(424u16))
+}
+
+test "scalar conversions xmm abi and dirty upper bits" {
+    provide { port_guest_mem.GuestMemSys, Oleaut32BHost.Unavailable } {
+        let .Ok(st) = (try Oleaut32BState.new()) else {
+            assert(false)
+            return
+        }
+        assert(data_exports(st).is_empty())
+        let out = test_alloc(mut st, 32u64)
+
+        // Dirty upper bits on i8 (-5 = 0xFB)
+        let dirty_i8 = 0xDEAD_BEEF_CAFE_00FBu64
+        assert(call_ok_i32(mut st, "VarI4FromI1", Win64Args { rcx: dirty_i8, rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == -5i32)
+
+        // VarI4FromR4 via XMM0 (banker's rounding: 2.5 -> 2, 3.5 -> 4)
+        let x25 = Win64XmmArgs { xmm0: std.f32.to_bits(2.5f32).to_u64() }
+        assert(call_ok_i32(mut st, "VarI4FromR4", Win64Args { rdx: out }, x25) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == 2i32)
+        let x35 = Win64XmmArgs { xmm0: std.f32.to_bits(3.5f32).to_u64() }
+        assert(call_ok_i32(mut st, "VarI4FromR4", Win64Args { rdx: out }, x35) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == 4i32)
+
+        // VarR8Pow via XMM0, XMM1
+        let xp = Win64XmmArgs { xmm0: std.f64.to_bits(2.0), xmm1: std.f64.to_bits(10.0) }
+        assert(call_ok_i32(mut st, "VarR8Pow", Win64Args { r8: out }, xp) == S_OK)
+        assert((guest_rd_f64(out) ?? 0.0) == 1024.0)
+
+        // VarR4CmpR8 via XMM0 (f32), XMM1 (f64)
+        let xc = Win64XmmArgs { xmm0: std.f32.to_bits(1.5f32).to_u64(), xmm1: std.f64.to_bits(2.0) }
+        assert(call_ok_i32(mut st, "VarR4CmpR8", Win64Args {}, xc) == 0i32)
+
+        // VarI4FromStr and VarBstrFromI4
+        let ws = test_wide(mut st, "-42")
+        assert(call_ok_i32(mut st, "VarI4FromStr", Win64Args { rcx: ws, rdx: 0x409u64, r9: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == -42i32)
+        assert(call_ok_i32(mut st, "VarBstrFromI4", Win64Args { rcx: 12345u64, rdx: 0x409u64, r9: out }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(out) ?? 0u64) == "12345")
+
+        // Unknown LCID fails closed with E_INVALIDARG when host is Unavailable
+        assert(call_ok_i32(mut st, "VarI4FromStr", Win64Args { rcx: ws, rdx: 0x9999u64, r9: out }, zero_xmm()) == E_INVALIDARG)
+
+        // VarDecAdd & VarCyAdd
+        let d1 = test_alloc(mut st, 16u64)
+        let d2 = test_alloc(mut st, 16u64)
+        let d3 = test_alloc(mut st, 16u64)
+        assert(call_ok_i32(mut st, "VarDecFromR8", Win64Args { rdx: d1 }, Win64XmmArgs { xmm0: std.f64.to_bits(1.25) }) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecFromR8", Win64Args { rdx: d2 }, Win64XmmArgs { xmm0: std.f64.to_bits(2.75) }) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecAdd", Win64Args { rcx: d1, rdx: d2, r8: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarBstrFromDec", Win64Args { rcx: d3, rdx: 0x409u64, r9: out }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(out) ?? 0u64) == "4")
+        assert(call_ok_i32(mut st, "VarDecCmpR8", Win64Args { rcx: d3 }, Win64XmmArgs { xmm1: std.f64.to_bits(4.0) }) == 1i32)
+
+        assert(call_ok_i32(mut st, "VarCyAdd", Win64Args { rcx: 15000u64, rdx: 25000u64, r8: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == 40000i64)
+        assert(call_ok_i32(mut st, "VarCyCmpR8", Win64Args { rcx: 40000u64 }, Win64XmmArgs { xmm1: std.f64.to_bits(4.0) }) == 1i32)
+
+        st.destroy()
+    }
+}
+
+test "dates variant safearray operators and numparse" {
+    provide { port_guest_mem.GuestMemSys, Oleaut32BHost.Unavailable } {
+        let .Ok(st) = (try Oleaut32BState.new()) else {
+            assert(false)
+            return
+        }
+        // SystemTime <-> VariantTime
+        let st_buf = test_alloc(mut st, 16u64)
+        let _ = guest_wr_u16(st_buf, 2000u16)
+        let _ = guest_wr_u16(st_buf + 2u64, 1u16)
+        let _ = guest_wr_u16(st_buf + 6u64, 15u16)
+        let _ = guest_wr_u16(st_buf + 8u64, 12u16)
+        let dt_out = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "SystemTimeToVariantTime", Win64Args { rcx: st_buf, rdx: dt_out }, zero_xmm()) == 1i32)
+        let serial = guest_rd_f64(dt_out) ?? 0.0
+        assert(serial == 36540.5)
+
+        let st_back = test_alloc(mut st, 16u64)
+        assert(call_ok_i32(mut st, "VariantTimeToSystemTime", Win64Args { rdx: st_back }, Win64XmmArgs { xmm0: std.f64.to_bits(serial) }) == 1i32)
+        assert((guest_rd_u16(st_back) ?? 0u16) == 2000u16)
+        assert((guest_rd_u16(st_back + 8u64) ?? 0u16) == 12u16)
+
+        // DosDateTime round trip
+        let d_out = test_alloc(mut st, 4u64)
+        assert(call_ok_i32(mut st, "VariantTimeToDosDateTime", Win64Args { rdx: d_out, r8: d_out + 2u64 }, Win64XmmArgs { xmm0: std.f64.to_bits(serial) }) == 1i32)
+        let dos_d = (guest_rd_u16(d_out) ?? 0u16).to_u64()
+        let dos_t = (guest_rd_u16(d_out + 2u64) ?? 0u16).to_u64()
+        assert(call_ok_i32(mut st, "DosDateTimeToVariantTime", Win64Args { rcx: dos_d, rdx: dos_t, r8: dt_out }, zero_xmm()) == 1i32)
+        assert((guest_rd_f64(dt_out) ?? 0.0) == 36540.5)
+
+        // Variant operators: VarAdd, VarRound, VarCmp
+        let v1 = test_alloc(mut st, 24u64)
+        let v2 = test_alloc(mut st, 24u64)
+        let v3 = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(v1, VT_I4)
+        let _ = guest_wr_u32(v1 + 8u64, 19u32)
+        let _ = guest_wr_u16(v2, VT_I4)
+        let _ = guest_wr_u32(v2 + 8u64, 23u32)
+        assert(call_ok_i32(mut st, "VarAdd", Win64Args { rcx: v1, rdx: v2, r8: v3 }, zero_xmm()) == S_OK)
+        assert((guest_rd_u16(v3) ?? 0u16) == VT_I4)
+        assert((guest_rd_u32(v3 + 8u64) ?? 0u32) == 42u32)
+        assert(call_ok_i32(mut st, "VarCmp", Win64Args { rcx: v1, rdx: v2, r8: 0x409u64 }, zero_xmm()) == 0i32)
+
+        // SafeArrayCreateVectorEx + SafeArrayPtrOfIndex + SafeArrayDestroy*
+        let psa = call_ok_u64(mut st, "SafeArrayCreateVectorEx", Win64Args { rcx: VT_I4.to_u64(), rdx: 0u64, r8: 3u64, r9: 0u64 }, zero_xmm())
+        assert(psa != 0u64)
+        let idx_va = test_alloc(mut st, 4u64)
+        let _ = guest_wr_u32(idx_va, 2u32)
+        let ep_va = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "SafeArrayPtrOfIndex", Win64Args { rcx: psa, rdx: idx_va, r8: ep_va }, zero_xmm()) == S_OK)
+        let ep = guest_rd_u64(ep_va) ?? 0u64
+        let _ = guest_wr_u32(ep, 777u32)
+        assert(call_ok_i32(mut st, "SafeArrayDestroyData", Win64Args { rcx: psa }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "SafeArrayDestroyDescriptor", Win64Args { rcx: psa }, zero_xmm()) == S_OK)
+
+        // VectorFromBstr / BstrFromVector
+        let bstr = alloc_bstr_from_str(mut st, "Hi")
+        let psa_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "VectorFromBstr", Win64Args { rcx: bstr, rdx: psa_slot }, zero_xmm()) == S_OK)
+        let vec_psa = guest_rd_u64(psa_slot) ?? 0u64
+        let b_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "BstrFromVector", Win64Args { rcx: vec_psa, rdx: b_slot }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_slot) ?? 0u64) == "Hi")
+        free_bstr(mut st, bstr)
+        let _ = safe_array_destroy_internal(mut st, vec_psa)
+
+        // GetAltMonthNames (Polish 0x0415 -> 12 pointers + null)
+        let m_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "GetAltMonthNames", Win64Args { rcx: 0x0415u64, rdx: m_slot }, zero_xmm()) == S_OK)
+        let tbl = guest_rd_u64(m_slot) ?? 0u64
+        assert(tbl != 0u64)
+        assert((guest_rd_u64(tbl) ?? 0u64) != 0u64)
+        assert((guest_rd_u64(tbl + 12u64 * 8u64) ?? 1u64) == 0u64)
+        assert(call_ok_i32(mut st, "GetAltMonthNames", Win64Args { rcx: 0x0409u64, rdx: m_slot }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(m_slot) ?? 1u64) == 0u64)
+
+        // Locale policy
+        let l_out = test_alloc(mut st, 4u64)
+        assert(call_ok_i32(mut st, "SetVarConversionLocaleSetting", Win64Args { rcx: 2u64 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "GetVarConversionLocaleSetting", Win64Args { rcx: l_out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(l_out) ?? 0u32) == 2u32)
+        assert(call_ok_i32(mut st, "SetVarConversionLocaleSetting", Win64Args { rcx: 9u64 }, zero_xmm()) == E_INVALIDARG)
+
+        // VarParseNumFromStr + VarNumFromParseNum
+        let np = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u32(np, 32u32)
+        let _ = guest_wr_u32(np + 4u64, 0x1FFFu32)
+        let dig = test_alloc(mut st, 32u64)
+        let ns = test_wide(mut st, "123.5")
+        let stack = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(stack, dig)
+        assert(call_ok_i32(mut st, "VarParseNumFromStr", Win64Args { rcx: ns, rdx: 0x409u64, r9: np, stack_args_va: stack }, zero_xmm()) == S_OK)
+        let pv = test_alloc(mut st, 24u64)
+        assert(call_ok_i32(mut st, "VarNumFromParseNum", Win64Args { rcx: np, rdx: dig, r8: 0x20u64, r9: pv }, zero_xmm()) == S_OK)
+        assert((guest_rd_u16(pv) ?? 0u16) == VT_R8)
+        assert((guest_rd_f64(pv + 8u64) ?? 0.0) == 123.5)
+
+        st.destroy()
+    }
+}
+
+test "format marshal user wire and com objects" {
+    provide { port_guest_mem.GuestMemSys, Oleaut32BHost.Unavailable } {
+        let .Ok(st) = (try Oleaut32BState.new()) else {
+            assert(false)
+            return
+        }
+        // VarFormat on string & number
+        let vb = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vb, VT_BSTR)
+        let src_b = alloc_bstr_from_str(mut st, "Testing")
+        let _ = guest_wr_u64(vb + 8u64, src_b)
+        let pat = test_wide(mut st, ">&&")
+        let b_out = test_alloc(mut st, 8u64)
+        let stk = test_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(stk + 8u64, b_out)
+        assert(call_ok_i32(mut st, "VarFormat", Win64Args { rcx: vb, rdx: pat, stack_args_va: stk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "TESTING")
+        free_bstr(mut st, src_b)
+
+        // VarFormatNumber
+        let vn = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vn, VT_R8)
+        let _ = guest_wr_f64(vn + 8u64, 1234.5)
+        let nstk = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(nstk, (-1i64).cast_unsigned())
+        let _ = guest_wr_u64(nstk + 16u64, b_out)
+        assert(call_ok_i32(mut st, "VarFormatNumber", Win64Args { rcx: vn, rdx: 2u64, r8: (-1i64).cast_unsigned(), r9: 0u64, stack_args_va: nstk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "1,234.50")
+
+        // VARIANT_UserSize / Marshal / Unmarshal / Free
+        let flags = test_alloc(mut st, 4u64)
+        let _ = guest_wr_u32(flags, 3u32)
+        let vi = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vi, VT_I4)
+        let _ = guest_wr_u32(vi + 8u64, 0x1122_3344u32)
+        let sz = call_ok_i32(mut st, "VARIANT_UserSize", Win64Args { rcx: flags, rdx: 0u64, r8: vi }, zero_xmm())
+        assert(sz >= 24i32)
+        let wbuf = test_alloc(mut st, 64u64)
+        let end = call_ok_u64(mut st, "VARIANT_UserMarshal", Win64Args { rcx: flags, rdx: wbuf, r8: vi }, zero_xmm())
+        assert(end == wbuf + sz.to_u64())
+        let vo = test_alloc(mut st, 24u64)
+        let uend = call_ok_u64(mut st, "VARIANT_UserUnmarshal", Win64Args { rcx: flags, rdx: wbuf, r8: vo }, zero_xmm())
+        assert(uend == end)
+        assert((guest_rd_u16(vo) ?? 0u16) == VT_I4)
+        assert((guest_rd_u32(vo + 8u64) ?? 0u32) == 0x1122_3344u32)
+        assert(call_ok_i32(mut st, "VARIANT_UserFree", Win64Args { rcx: flags, rdx: vo }, zero_xmm()) == 0i32)
+        // Null pointer raises RPC_X_BAD_STUB_DATA
+        assert(call_exc(mut st, "BSTR_UserSize", Win64Args { rcx: flags, rdx: 0u64, r8: 0u64 }, zero_xmm()) == RPC_X_BAD_STUB_DATA)
+
+        // UserHWND_from_local / to_local / free_inst
+        let lh = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(lh, 0x1234u64)
+        let wh_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "UserHWND_from_local", Win64Args { rcx: lh, rdx: wh_slot }, zero_xmm()) == 0i32)
+        let wh = guest_rd_u64(wh_slot) ?? 0u64
+        let lh2 = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "UserHWND_to_local", Win64Args { rcx: wh, rdx: lh2 }, zero_xmm()) == 0i32)
+        assert((guest_rd_u64(lh2) ?? 0u64) == 0x1234u64)
+        assert(call_ok_i32(mut st, "UserHWND_free_inst", Win64Args { rcx: wh }, zero_xmm()) == 0i32)
+
+        // CreateErrorInfo / SetErrorInfo / GetErrorInfo
+        let ce_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "CreateErrorInfo", Win64Args { rcx: ce_slot }, zero_xmm()) == S_OK)
+        let ce = guest_rd_u64(ce_slot) ?? 0u64
+        let desc = test_wide(mut st, "boom")
+        assert(com_call_hr(mut st, ce, 5u64, [desc]) == S_OK)
+        let (qhr, ei) = com_qi(mut st, ce, IID_IERROR_INFO)
+        assert(qhr == S_OK && ei != 0u64)
+        assert(call_ok_i32(mut st, "SetErrorInfo", Win64Args { rdx: ei }, zero_xmm()) == S_OK)
+        let _ = com_release(mut st, ei)
+        let _ = com_release(mut st, ce)
+        let ge_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "GetErrorInfo", Win64Args { rdx: ge_slot }, zero_xmm()) == S_OK)
+        let ge = guest_rd_u64(ge_slot) ?? 0u64
+        assert(com_call_hr(mut st, ge, 5u64, [b_out]) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "boom")
+        let _ = com_release(mut st, ge)
+        assert(call_ok_i32(mut st, "GetErrorInfo", Win64Args { rdx: ge_slot }, zero_xmm()) == S_FALSE)
+
+        // OleCreateFontIndirect + Clone + IsEqual
+        let iid_f = test_alloc(mut st, 16u64)
+        let _ = guest_write_guid(iid_f, IID_IFONT)
+        let f_slot = test_alloc(mut st, 8u64)
+        assert(call_ok_i32(mut st, "OleCreateFontIndirect", Win64Args { rcx: 0u64, rdx: iid_f, r8: f_slot }, zero_xmm()) == S_OK)
+        let font = guest_rd_u64(f_slot) ?? 0u64
+        assert(com_call_hr(mut st, font, 3u64, [b_out]) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "System")
+        let f2_slot = test_alloc(mut st, 8u64)
+        assert(com_call_hr(mut st, font, 20u64, [f2_slot]) == S_OK)
+        let f2 = guest_rd_u64(f2_slot) ?? 0u64
+        assert(com_call_hr(mut st, font, 21u64, [f2]) == S_OK)
+        let _ = com_release(mut st, f2)
+        let _ = com_release(mut st, font)
+
+        // OleTranslateColor & fail-closed system color
+        let cr = test_alloc(mut st, 4u64)
+        assert(call_ok_i32(mut st, "OleTranslateColor", Win64Args { rcx: 0x0011_2233u64, rdx: 0u64, r8: cr }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(cr) ?? 0u32) == 0x0011_2233u32)
+        assert(call_ok_i32(mut st, "OleTranslateColor", Win64Args { rcx: 0x0011_2233u64, rdx: 1u64, r8: cr }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(cr) ?? 0u32) == 0x0211_2233u32)
+        assert(call_ok_i32(mut st, "OleTranslateColor", Win64Args { rcx: 0x8000_0005u64, rdx: 0u64, r8: cr }, zero_xmm()) == E_NOTIMPL)
+        assert(call_ok_i32(mut st, "OleTranslateColor", Win64Args { rcx: 0x8000_00FFu64, rdx: 0u64, r8: cr }, zero_xmm()) == E_INVALIDARG)
+
+        // RegisterActiveObject fails closed when host is Unavailable
+        let g = test_alloc(mut st, 16u64)
+        assert(call_ok_i32(mut st, "RegisterActiveObject", Win64Args { rcx: 0u64, rdx: g }, zero_xmm()) == E_NOTIMPL)
+
+        // OleCreatePropertyFrameIndirect zero pages succeeds with non-null lpPages
+        let pf = test_alloc(mut st, 72u64)
+        let _ = guest_wr_u32(pf, 72u32)
+        let _ = guest_wr_u64(pf + 56u64, g)
+        assert(call_ok_i32(mut st, "OleCreatePropertyFrameIndirect", Win64Args { rcx: pf }, zero_xmm()) == S_OK)
+
+        // Idempotent destroy
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(dispatch_by_name(mut st, "OaBuildVersion", Win64Args {}, zero_xmm()).is_none())
+    }
+}
+
+priv layer TestColorHost: Oleaut32BHost {
+    fn bstr_alloc_bytes(_s: u64, _l: u32) -> HostPtrResult { .Unavailable }
+    fn bstr_free(_b: u64) -> bool { false }
+    fn bstr_is_tracked(_b: u64) -> HostBoolResult { .Unavailable }
+    fn safe_array_create_vector(_vt: u16, _lb: i32, _c: u32) -> HostPtrResult { .Unavailable }
+    fn safe_array_destroy(_psa: u64) -> Option<i32> { .None }
+    fn co_task_mem_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn co_task_mem_extent(_p: u64) -> Option<u64> { .None }
+    fn co_task_mem_owns(_p: u64) -> bool { false }
+    fn heap_alloc(_b: u64, _z: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_p: u64) -> bool { false }
+    fn heap_size(_p: u64) -> Option<u64> { .None }
+    fn is_accessible(a: u64, l: u64, _w: bool) -> bool { is_valid_guest_span(a, l) }
+    fn is_callable(_f: u64) -> bool { false }
+    fn call_guest(_f: u64, _a: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(_f: u64, _a: [u64], _x0: u64, _x1: u64, _x2: u64, _x3: u64) -> Option<(u64, u64)> { .None }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn thread_state_closing() -> bool { false }
+    fn get_version() -> u32 { 0x23F0_000Au32 }
+    fn get_system_time() -> Option<HostSystemTime> { .None }
+    fn get_user_default_lcid() -> u32 { LCID_US }
+    fn get_system_default_lcid() -> u32 { LCID_US }
+    fn get_thread_locale() -> u32 { LCID_US }
+    fn resolve_lcid(_l: u32) -> HostOptU32 { .Unavailable }
+    fn locale_info(_l: u32, _t: u32) -> HostOptStr { .Unavailable }
+    fn compare_string_w(_l: u32, _f: u32, _s1: u64, _c1: i32, _s2: u64, _c2: i32) -> HostI32Result { .Unavailable }
+    fn case_map_unit(_l: u32, _u: u16, _up: bool) -> Option<u16> { .None }
+    fn get_date_format_w(_l: u32, _f: u32, _st: u64, _fmt: u64, _o: u64, _c: i32) -> HostI32Result { .Unavailable }
+    fn get_time_format_w(_l: u32, _f: u32, _st: u64, _fmt: u64, _o: u64, _c: i32) -> HostI32Result { .Unavailable }
+    fn get_number_format_w(_l: u32, _f: u32, _v: u64, _fmt: u64, _o: u64, _c: i32) -> HostI32Result { .Unavailable }
+    fn get_currency_format_w(_l: u32, _f: u32, _v: u64, _fmt: u64, _o: u64, _c: i32) -> HostI32Result { .Unavailable }
+    fn get_running_object_table(_r: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn create_item_moniker(_d: u64, _i: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn sh_create_stream_on_file_w(_p: u64, _m: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn create_memory_stream(_d: u64, _l: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _r: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn ndr_get_user_marshal_info(_f: u64) -> NdrWindowResult { .None }
+    fn wdtp_prepare(_f: u64, _r: [WdtpOutRequest]) -> WdtpPrepareResult { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn wdtp_publish(_t: u64) -> Option<u32> { .Some(RPC_S_CANNOT_SUPPORT) }
+    fn wdtp_discard(_t: u64) {}
+    fn wdtp_receive(_f: u64, _p: u64, _i: Guid) -> WdtpReceiveResult { .Err(RPC_S_CANNOT_SUPPORT) }
+    fn wdtp_validate_claims(_c: [u64]) -> Option<u32> { .None }
+    fn wdtp_commit_claims(_c: [u64]) {}
+    fn wdtp_rollback_claims(_c: [u64]) {}
+    fn copy_icon(hicon: u64) -> u64 { hicon + 1u64 }
+    fn get_sys_color(index: i32) -> Option<u32> {
+        if index == 5i32 { .Some(0x00FF_FFFFu32) } else { .None }
+    }
+    fn get_dialog_base_units() -> Option<u32> { .None }
+    fn map_dialog_rect(_h: u64, _r: u64) -> bool { false }
+    fn is_dialog_message_w(_h: u64, _m: u64) -> bool { false }
+    fn end_dialog(_h: u64, _r: i64) -> bool { false }
+    fn post_message_w(_h: u64, _m: u32, _w: u64, _l: i64) -> bool { false }
+    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, _i: i64) -> i64 { -1i64 }
+}
+
+test "deep decimal currency operators and formatting" {
+    provide { port_guest_mem.GuestMemSys, Oleaut32BHost.Unavailable } {
+        let .Ok(st) = (try Oleaut32BState.new()) else {
+            assert(false)
+            return
+        }
+        let out = test_alloc(mut st, 32u64)
+        let d1 = test_alloc(mut st, 16u64)
+        let d2 = test_alloc(mut st, 16u64)
+        let d3 = test_alloc(mut st, 16u64)
+
+        // DECIMAL: u64::MAX, Sub, Mul, Div, Neg, Abs, Fix, Int, Round, Cmp
+        assert(call_ok_i32(mut st, "VarDecFromUI8", Win64Args { rcx: std.u64.MAX, rdx: d1 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarUI8FromDec", Win64Args { rcx: d1, rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64) == std.u64.MAX)
+
+        let s_neg = test_wide(mut st, "-3.75")
+        let s_two = test_wide(mut st, "2.5")
+        assert(call_ok_i32(mut st, "VarDecFromStr", Win64Args { rcx: s_neg, rdx: 0x409u64, r9: d1 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecFromStr", Win64Args { rcx: s_two, rdx: 0x409u64, r9: d2 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecFix", Win64Args { rcx: d1, rdx: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarI4FromDec", Win64Args { rcx: d3, rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == -3i32)
+        assert(call_ok_i32(mut st, "VarDecInt", Win64Args { rcx: d1, rdx: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarI4FromDec", Win64Args { rcx: d3, rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == -4i32)
+        assert(call_ok_i32(mut st, "VarDecAbs", Win64Args { rcx: d1, rdx: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecNeg", Win64Args { rcx: d3, rdx: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecCmp", Win64Args { rcx: d1, rdx: d3 }, zero_xmm()) == 1i32)
+        assert(call_ok_i32(mut st, "VarDecMul", Win64Args { rcx: d2, rdx: d2, r8: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecDiv", Win64Args { rcx: d3, rdx: d2, r8: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarDecCmp", Win64Args { rcx: d3, rdx: d2 }, zero_xmm()) == 1i32)
+        assert(call_ok_i32(mut st, "VarDecRound", Win64Args { rcx: d2, rdx: 0u64, r8: d3 }, zero_xmm()) == S_OK)
+        assert(call_ok_i32(mut st, "VarI4FromDec", Win64Args { rcx: d3, rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(out) ?? 0u32).cast_signed() == 2i32)
+        // Div by zero
+        let dz = test_alloc(mut st, 16u64)
+        assert(call_ok_i32(mut st, "VarDecDiv", Win64Args { rcx: d2, rdx: dz, r8: d3 }, zero_xmm()) == DISP_E_DIVBYZERO)
+
+        // Currency
+        assert(call_ok_i32(mut st, "VarCySub", Win64Args { rcx: 10000u64, rdx: 35000u64, r8: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == -25000i64)
+        assert(call_ok_i32(mut st, "VarCyMul", Win64Args { rcx: 20000u64, rdx: 35000u64, r8: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == 70000i64)
+        assert(call_ok_i32(mut st, "VarCyMulI4", Win64Args { rcx: 15000u64, rdx: 3u64, r8: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == 45000i64)
+        assert(call_ok_i32(mut st, "VarCyInt", Win64Args { rcx: (-25000i64).cast_unsigned(), rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == -30000i64)
+        assert(call_ok_i32(mut st, "VarCyFix", Win64Args { rcx: (-25000i64).cast_unsigned(), rdx: out }, zero_xmm()) == S_OK)
+        assert((guest_rd_u64(out) ?? 0u64).cast_signed() == -20000i64)
+
+        // VarBstrFromR4 / R8 / Date via XMM0
+        assert(call_ok_i32(mut st, "VarBstrFromR8", Win64Args { rdx: 0x409u64, r9: out }, Win64XmmArgs { xmm0: std.f64.to_bits(3.5) }) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(out) ?? 0u64) == "3.5")
+        assert(call_ok_i32(mut st, "VarBstrFromR4", Win64Args { rdx: 0x409u64, r9: out }, Win64XmmArgs { xmm0: std.f32.to_bits(1.25f32).to_u64() }) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(out) ?? 0u64) == "1.25")
+        assert(call_ok_i32(mut st, "VarBstrFromDate", Win64Args { rdx: 0x409u64, r9: out }, Win64XmmArgs { xmm0: std.f64.to_bits(36540.0) }) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(out) ?? 0u64) == "1/15/2000")
+
+        // VarFormatCurrency negative & VarFormatPercent & VarFormat string lowercasing
+        let vc = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vc, VT_R8)
+        let _ = guest_wr_f64(vc + 8u64, -12.3)
+        let b_out = test_alloc(mut st, 8u64)
+        let stk = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(stk, (-2i64).cast_unsigned())
+        let _ = guest_wr_u64(stk + 16u64, b_out)
+        assert(call_ok_i32(mut st, "VarFormatCurrency", Win64Args { rcx: vc, rdx: 2u64, r8: (-2i64).cast_unsigned(), r9: (-2i64).cast_unsigned(), stack_args_va: stk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "($12.30)")
+
+        let _ = guest_wr_f64(vc + 8u64, 0.25)
+        assert(call_ok_i32(mut st, "VarFormatPercent", Win64Args { rcx: vc, rdx: 1u64, r8: (-2i64).cast_unsigned(), r9: (-2i64).cast_unsigned(), stack_args_va: stk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "25.0%")
+
+        let vb = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vb, VT_BSTR)
+        let sb = alloc_bstr_from_str(mut st, "Testing")
+        let _ = guest_wr_u64(vb + 8u64, sb)
+        let pat = test_wide(mut st, r"@\x@@@@@@@")
+        let fstk = test_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(fstk + 8u64, b_out)
+        assert(call_ok_i32(mut st, "VarFormat", Win64Args { rcx: vb, rdx: pat, stack_args_va: fstk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == " xtesting")
+        free_bstr(mut st, sb)
+
+        // VarTokenizeFormatString + VarFormatFromTokens
+        let tok = test_alloc(mut st, 64u64)
+        let act = test_alloc(mut st, 4u64)
+        let tstk = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u64(tstk, 0u64)
+        let _ = guest_wr_u64(tstk + 8u64, 0x409u64)
+        let _ = guest_wr_u64(tstk + 16u64, act)
+        let npat = test_wide(mut st, "0.00")
+        assert(call_ok_i32(mut st, "VarTokenizeFormatString", Win64Args { rcx: npat, rdx: tok, r8: 64u64, r9: 0u64, stack_args_va: tstk }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(act) ?? 0u32) > 6u32)
+        let ftstk = test_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(ftstk, b_out)
+        let _ = guest_wr_u64(ftstk + 8u64, 0x409u64)
+        let _ = guest_wr_f64(vc + 8u64, 7.5)
+        assert(call_ok_i32(mut st, "VarFormatFromTokens", Win64Args { rcx: vc, rdx: npat, r8: tok, r9: 0u64, stack_args_va: ftstk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "7.50")
+
+        // VarMonthName / VarWeekdayName
+        assert(call_ok_i32(mut st, "VarMonthName", Win64Args { rcx: 3u64, rdx: 0u64, r8: 0u64, r9: b_out }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "March")
+        let wstk = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(wstk, b_out)
+        assert(call_ok_i32(mut st, "VarWeekdayName", Win64Args { rcx: 1u64, rdx: 1u64, r8: 1u64, r9: 0u64, stack_args_va: wstk }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "Sun")
+
+        // VarBstrCat & VarBstrCmp
+        let ba = alloc_bstr_from_str(mut st, "foo")
+        let bb = alloc_bstr_from_str(mut st, "BAR")
+        assert(call_ok_i32(mut st, "VarBstrCat", Win64Args { rcx: ba, rdx: bb, r8: b_out }, zero_xmm()) == S_OK)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out) ?? 0u64) == "fooBAR")
+        assert(call_ok_i32(mut st, "VarBstrCmp", Win64Args { rcx: ba, rdx: ba, r8: 0x409u64, r9: 0u64 }, zero_xmm()) == 1i32)
+        free_bstr(mut st, ba)
+        free_bstr(mut st, bb)
+
+        // Operators: VarNot, VarIdiv, VarMod, VarRound, VarCat
+        let v1 = test_alloc(mut st, 24u64)
+        let v2 = test_alloc(mut st, 24u64)
+        let v3 = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(v1, VT_I4)
+        let _ = guest_wr_u32(v1 + 8u64, 17u32)
+        let _ = guest_wr_u16(v2, VT_I4)
+        let _ = guest_wr_u32(v2 + 8u64, 5u32)
+        assert(call_ok_i32(mut st, "VarIdiv", Win64Args { rcx: v1, rdx: v2, r8: v3 }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(v3 + 8u64) ?? 0u32) == 3u32)
+        assert(call_ok_i32(mut st, "VarMod", Win64Args { rcx: v1, rdx: v2, r8: v3 }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(v3 + 8u64) ?? 0u32) == 2u32)
+        assert(call_ok_i32(mut st, "VarNot", Win64Args { rcx: v2, rdx: v3 }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(v3 + 8u64) ?? 0u32).cast_signed() == -6i32)
+        let _ = guest_wr_u16(v1, VT_R8)
+        let _ = guest_wr_f64(v1 + 8u64, 3.14159)
+        assert(call_ok_i32(mut st, "VarRound", Win64Args { rcx: v1, rdx: 2u64, r8: v3 }, zero_xmm()) == S_OK)
+        assert((guest_rd_f64(v3 + 8u64) ?? 0.0) == 3.14)
+
+        st.destroy()
+    }
+}
+
+test "safearray marshal user wire disp and host delegation" {
+    provide { port_guest_mem.GuestMemSys, Oleaut32BHost.Unavailable } {
+        let .Ok(st) = (try Oleaut32BState.new()) else {
+            assert(false)
+            return
+        }
+        // BSTR_UserSize/Marshal/Unmarshal/Free with unaligned buffer
+        let b_in = test_alloc(mut st, 8u64)
+        let b_val = alloc_bstr_from_str(mut st, "abc")
+        let _ = guest_wr_u64(b_in, b_val)
+        let bsz = call_ok_i32(mut st, "BSTR_UserSize", Win64Args { rcx: 0u64, rdx: 1u64, r8: b_in }, zero_xmm())
+        assert(bsz == 4i32 + 12i32 + 6i32)
+        let raw_buf = test_alloc(mut st, 64u64)
+        let unaligned = (raw_buf & ~3u64) + 1u64
+        let bend = call_ok_u64(mut st, "BSTR_UserMarshal", Win64Args { rcx: 0u64, rdx: unaligned, r8: b_in }, zero_xmm())
+        assert(bend == (unaligned + 3u64) + 18u64)
+        let b_out_slot = test_alloc(mut st, 8u64)
+        let buend = call_ok_u64(mut st, "BSTR_UserUnmarshal", Win64Args { rcx: 0u64, rdx: unaligned, r8: b_out_slot }, zero_xmm())
+        assert(buend == bend)
+        assert(test_read_bstr_and_free(mut st, guest_rd_u64(b_out_slot) ?? 0u64) == "abc")
+        assert(call_ok_i32(mut st, "BSTR_UserFree", Win64Args { rcx: 0u64, rdx: b_in }, zero_xmm()) == 0i32)
+        assert((guest_rd_u64(b_in) ?? 1u64) == 0u64)
+
+        // LPSAFEARRAY_User* + SafeArrayRedim + SafeArrayCopyData
+        let psa = call_ok_u64(mut st, "SafeArrayCreateVectorEx", Win64Args { rcx: VT_I4.to_u64(), rdx: 0u64, r8: 2u64, r9: 0u64 }, zero_xmm())
+        let data = guest_rd_u64(psa + 16u64) ?? 0u64
+        let _ = guest_wr_u32(data, 10u32)
+        let _ = guest_wr_u32(data + 4u64, 20u32)
+        let bound = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u32(bound, 3u32)
+        let _ = guest_wr_u32(bound + 4u64, 0u32)
+        assert(call_ok_i32(mut st, "SafeArrayRedim", Win64Args { rcx: psa, rdx: bound }, zero_xmm()) == S_OK)
+        let data2 = guest_rd_u64(psa + 16u64) ?? 0u64
+        assert((guest_rd_u32(data2) ?? 0u32) == 10u32)
+        assert((guest_rd_u32(data2 + 4u64) ?? 0u32) == 20u32)
+        assert((guest_rd_u32(data2 + 8u64) ?? 1u32) == 0u32)
+        let _ = guest_wr_u32(data2 + 8u64, 30u32)
+
+        let sa_slot = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(sa_slot, psa)
+        let flg = test_alloc(mut st, 4u64)
+        let _ = guest_wr_u32(flg, 3u32)
+        let ssz = call_ok_i32(mut st, "LPSAFEARRAY_UserSize", Win64Args { rcx: flg, rdx: 0u64, r8: sa_slot }, zero_xmm())
+        assert(ssz > 0i32)
+        let sbuf = test_alloc(mut st, ssz.to_u64() + 16u64)
+        let send = call_ok_u64(mut st, "LPSAFEARRAY_UserMarshal", Win64Args { rcx: flg, rdx: sbuf, r8: sa_slot }, zero_xmm())
+        assert(send == sbuf + ssz.to_u64())
+        let sa_out = test_alloc(mut st, 8u64)
+        assert(call_ok_u64(mut st, "LPSAFEARRAY_UserUnmarshal", Win64Args { rcx: flg, rdx: sbuf, r8: sa_out }, zero_xmm()) == send)
+        let psa2 = guest_rd_u64(sa_out) ?? 0u64
+        let d_out = guest_rd_u64(psa2 + 16u64) ?? 0u64
+        assert((guest_rd_u32(d_out + 8u64) ?? 0u32) == 30u32)
+        assert(call_ok_i32(mut st, "LPSAFEARRAY_UserFree", Win64Args { rcx: flg, rdx: sa_slot }, zero_xmm()) == 0i32)
+        assert(call_ok_i32(mut st, "LPSAFEARRAY_UserFree", Win64Args { rcx: flg, rdx: sa_out }, zero_xmm()) == 0i32)
+
+        // UserVARIANT_from_local / to_local (and VT_RECORD rejected)
+        let vr = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(vr, VT_RECORD)
+        let w_slot = test_alloc(mut st, 8u64)
+        assert(call_exc(mut st, "UserVARIANT_from_local", Win64Args { rcx: vr, rdx: w_slot }, zero_xmm()) == RPC_S_CANNOT_SUPPORT)
+        let _ = guest_wr_u16(vr, VT_R8)
+        let _ = guest_wr_f64(vr + 8u64, 9.25)
+        assert(call_ok_i32(mut st, "UserVARIANT_from_local", Win64Args { rcx: vr, rdx: w_slot }, zero_xmm()) == 0i32)
+        let wv = guest_rd_u64(w_slot) ?? 0u64
+        let vr2 = test_alloc(mut st, 24u64)
+        assert(call_ok_i32(mut st, "UserVARIANT_to_local", Win64Args { rcx: wv, rdx: vr2 }, zero_xmm()) == 0i32)
+        assert((guest_rd_f64(vr2 + 8u64) ?? 0.0) == 9.25)
+        assert(call_ok_i32(mut st, "UserVARIANT_free_inst", Win64Args { rcx: wv }, zero_xmm()) == 0i32)
+        assert(call_ok_i32(mut st, "UserVARIANT_free_local", Win64Args { rcx: vr2 }, zero_xmm()) == 0i32)
+
+        // UserMSG remote context rejected
+        let wm = test_alloc(mut st, 48u64)
+        let _ = guest_wr_u32(wm, 0x5274_6457u32)
+        let lm = test_alloc(mut st, 48u64)
+        assert(call_exc(mut st, "UserMSG_to_local", Win64Args { rcx: wm, rdx: lm }, zero_xmm()) == RPC_S_CANNOT_SUPPORT)
+
+        // DispGetParam
+        let dp = test_alloc(mut st, 24u64)
+        let args = test_alloc(mut st, 24u64)
+        let _ = guest_wr_u16(args, VT_I2)
+        let _ = guest_wr_u16(args + 8u64, 99u16)
+        let _ = guest_wr_u64(dp, args)
+        let _ = guest_wr_u32(dp + 16u64, 1u32)
+        let dst = test_alloc(mut st, 24u64)
+        let err_i = test_alloc(mut st, 4u64)
+        let stk = test_alloc(mut st, 8u64)
+        let _ = guest_wr_u64(stk, err_i)
+        assert(call_ok_i32(mut st, "DispGetParam", Win64Args { rcx: dp, rdx: 0u64, r8: VT_I4.to_u64(), r9: dst, stack_args_va: stk }, zero_xmm()) == S_OK)
+        assert((guest_rd_u32(dst + 8u64) ?? 0u32) == 99u32)
+        assert(call_ok_i32(mut st, "DispGetParam", Win64Args { rcx: dp, rdx: 1u64, r8: VT_I4.to_u64(), r9: dst, stack_args_va: stk }, zero_xmm()) == DISP_E_PARAMNOTFOUND)
+
+        // Image header parsing (GIF89a 1x1) & OleLoadPictureEx / Path errors
+        let gif = vec_of_u8([71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 1u8, 0u8, 1u8, 0u8])
+        assert(parse_image_header(gif.view_of()) == .Some((1i16, 26i32, 26i32)))
+        let p_out = test_alloc(mut st, 8u64)
+        let empty_w = test_wide(mut st, "")
+        let pstk = test_alloc(mut st, 16u64)
+        let _ = guest_wr_u64(pstk + 8u64, p_out)
+        assert(call_ok_i32(mut st, "OleLoadPicturePath", Win64Args { rcx: empty_w, stack_args_va: pstk }, zero_xmm()) == INET_E_UNKNOWN_PROTOCOL)
+
+        // Custom Oleaut32BHost layer overrides
+        let cr = test_alloc(mut st, 4u64)
+        provide { TestColorHost } {
+            let .Some(id_tc) = export_id_by_name("OleTranslateColor") else { return }
+            let .Some(tok_tc) = export_token(id_tc) else { return }
+            let o = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, tok_tc, Win64Args { rcx: 0x8000_0005u64, r8: cr }, zero_xmm())
+            assert(o == .Some(.Return(S_OK.cast_unsigned())))
+            assert((guest_rd_u32(cr) ?? 0u32) == 0x00FF_FFFFu32)
+            let .Some(id_ic) = export_id_by_name("OleIconToCursor") else { return }
+            let .Some(tok_ic) = export_token(id_ic) else { return }
+            let o2 = dispatch_token_with_host(mut st, tok_ic, Win64Args { rdx: 0x100u64 }, zero_xmm())
+            assert(o2 == .Some(.Return64(0x101u64)))
+        }
+
+        // OaBuildVersion & SetOaNoCache
+        assert(call_ok_i32(mut st, "OaBuildVersion", Win64Args {}, zero_xmm()) > 0i32)
+        assert(call_ok_i32(mut st, "SetOaNoCache", Win64Args {}, zero_xmm()) == 0i32)
+
+        st.destroy()
+    }
+}

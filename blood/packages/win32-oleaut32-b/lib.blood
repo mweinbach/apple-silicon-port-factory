@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2
+// dlls/oleaut32/{vartype.c,oleaut.c,oleaut32.spec}),
+// crates/win32-rt/src/misc/olepro32.rs, and combase.rs.
+// Copyright (C) 1993-2026 the Wine project authors; 1997-2003 Marcus Meissner,
+// 2003 Jon Griffiths.
+
+/// Core state (`Oleaut32BState`), dispatch band constants, `Oleaut32BHost`
+/// fail-closed host contract, Win64 GPR/XMM argument readers, COM/GUID types,
+/// unaligned-safe `port_guest_mem` helpers, and BSTR/heap/COM primitives.
+namespace win32_oleaut32_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const OLEAUT32_DLL: str = "oleaut32.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_0B00_0000, 0xFFFF_4000_0C00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0B00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_0C00_0000u64
+/// Number of primary `oleaut32.dll` `FnPtr` exports registered by this package.
+pub const EXPORT_COUNT: u64 = 365u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and property-frame `DLGPROC` dispatch tokens.
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable / dialog-proc dispatch token slots.
+pub const COM_VTABLE_COUNT: u64 = 94u64
+/// Exclusive upper bound of internal COM vtable / dialog-proc dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Number of `DataPtr` exports (`oleaut32.dll` has none in this slice).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token slot offsets (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_ERRINFO_BASE: u64 = 0u64      // 8 slots: IErrorInfo
+priv const VT_CERRINFO_BASE: u64 = 8u64     // 8 slots: ICreateErrorInfo
+priv const VT_SERRINFO_BASE: u64 = 16u64    // 4 slots: ISupportErrorInfo
+priv const VT_FONT_BASE: u64 = 20u64        // 27 slots: IFont
+priv const VT_FONTDISP_BASE: u64 = 47u64    // 7 slots: IFontDisp
+priv const VT_PIC_BASE: u64 = 54u64         // 17 slots: IPicture
+priv const VT_PICDISP_BASE: u64 = 71u64     // 7 slots: IPictureDisp
+priv const VT_PICPS_BASE: u64 = 78u64       // 8 slots: IPersistStream
+priv const VT_SITE_BASE: u64 = 86u64        // 7 slots: IPropertyPageSite
+priv const VT_FRAME_DLGPROC: u64 = 93u64    // 1 slot: DLGPROC
+
+// ---------------------------------------------------------------------------
+// HRESULT, VARENUM, SAFEARRAY, and RPC constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_PARAMNOTFOUND: i32 = -0x7FFD_FFFC  // 0x8002_0004
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB   // 0x8002_0005
+pub const DISP_E_NONAMEDARGS: i32 = -0x7FFD_FFF9    // 0x8002_0007
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8     // 0x8002_0008
+pub const DISP_E_EXCEPTION: i32 = -0x7FFD_FFF7      // 0x8002_0009
+pub const DISP_E_OVERFLOW: i32 = -0x7FFD_FFF6       // 0x8002_000A
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5       // 0x8002_000B
+pub const DISP_E_ARRAYISLOCKED: i32 = -0x7FFD_FFF3  // 0x8002_000D
+pub const DISP_E_BADPARAMCOUNT: i32 = -0x7FFD_FFF2  // 0x8002_000E
+pub const DISP_E_BADCALLEE: i32 = -0x7FFD_FFF0      // 0x8002_0010
+pub const DISP_E_DIVBYZERO: i32 = -0x7FFD_FFEE      // 0x8002_0012
+pub const TYPE_E_BUFFERTOOSMALL: i32 = -0x7FFD_7FEA // 0x8002_8016
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+pub const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+pub const CTL_E_FILENOTFOUND: i32 = -0x7FF5_FFCB    // 0x800A_0035
+pub const CTL_E_PATHFILEACCESSERROR: i32 = -0x7FF5_FFB5 // 0x800A_004B
+pub const CTL_E_INVALIDPROPERTYVALUE: i32 = -0x7FF5_FE84 // 0x800A_017C
+pub const CTL_E_INVALIDPICTURE: i32 = -0x7FF5_FE1F  // 0x800A_01E1
+pub const INET_E_RESOURCE_NOT_FOUND: i32 = -0x7FF3_FFFB // 0x800C_0005
+pub const INET_E_UNKNOWN_PROTOCOL: i32 = -0x7FF3_FFF3 // 0x800C_000D
+
+pub const RPC_S_OUT_OF_MEMORY: u32 = 14u32
+pub const RPC_X_INVALID_BOUND: u32 = 1734u32
+pub const RPC_S_CANNOT_SUPPORT: u32 = 1764u32
+pub const RPC_X_BAD_STUB_DATA: u32 = 1783u32
+
+pub const BSTR_HEADER_SIZE: u64 = 16u64
+pub const SAFEARRAY_HIDDEN_SIZE: u64 = 16u64
+pub const VARIANT_SIZE: u64 = 24u64
+pub const WDTP_BYTES: u64 = 76u64 // 8 + OBJREF_BYTES (68)
+pub const NDR_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_CY: u16 = 6u16
+pub const VT_DATE: u16 = 7u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_ERROR: u16 = 10u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_DECIMAL: u16 = 14u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_VOID: u16 = 24u16
+pub const VT_HRESULT: u16 = 25u16
+pub const VT_SAFEARRAY: u16 = 27u16
+pub const VT_RECORD: u16 = 36u16
+pub const VT_INT_PTR: u16 = 37u16
+pub const VT_UINT_PTR: u16 = 38u16
+pub const VT_CLSID: u16 = 72u16
+pub const VT_TYPEMASK: u16 = 0x0FFFu16
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_ARRAY: u16 = 0x2000u16
+pub const VT_BYREF: u16 = 0x4000u16
+pub const VT_RESERVED: u16 = 0x8000u16
+
+pub const VARIANT_NOVALUEPROP: u16 = 0x0001u16
+pub const VARIANT_ALPHABOOL: u16 = 0x0002u16
+pub const VARIANT_LOCALBOOL: u16 = 0x0010u16
+
+pub const VAR_TIMEVALUEONLY: u32 = 0x0001u32
+pub const VAR_DATEVALUEONLY: u32 = 0x0002u32
+pub const VAR_LOCALBOOL: u32 = 0x0010u32
+pub const VAR_FORMAT_NOSUBSTITUTE: u32 = 0x0020u32
+pub const VAR_CALENDAR_THAI: u32 = 0x0080u32
+pub const VAR_BOOLONOFF: u32 = 0x0400u32
+pub const VAR_BOOLYESNO: u32 = 0x0800u32
+pub const LOCALE_USE_NLS: u32 = 0x1000_0000u32
+pub const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000u32
+pub const LOCALE_INVARIANT: u32 = 0x007Fu32
+pub const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+pub const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800u32
+pub const LCID_US: u32 = 0x0409u32
+
+pub const FADF_AUTO: u16 = 0x0001u16
+pub const FADF_STATIC: u16 = 0x0002u16
+pub const FADF_EMBEDDED: u16 = 0x0004u16
+pub const FADF_FIXEDSIZE: u16 = 0x0010u16
+pub const FADF_RECORD: u16 = 0x0020u16
+pub const FADF_HAVEIID: u16 = 0x0040u16
+pub const FADF_HAVEVARTYPE: u16 = 0x0080u16
+pub const FADF_BSTR: u16 = 0x0100u16
+pub const FADF_UNKNOWN: u16 = 0x0200u16
+pub const FADF_DISPATCH: u16 = 0x0400u16
+pub const FADF_VARIANT: u16 = 0x0800u16
+pub const FADF_DATADELETED: u16 = 0x1000u16
+pub const FADF_CREATEVECTOR: u16 = 0x2000u16
+
+priv const IGNORED_COPY_FEATURES: u16 =
+    FADF_AUTO | FADF_STATIC | FADF_EMBEDDED | FADF_FIXEDSIZE | FADF_CREATEVECTOR
+
+priv const IRECORDINFO_RECORD_CLEAR: u64 = 4u64
+priv const IRECORDINFO_RECORD_COPY: u64 = 5u64
+priv const IRECORDINFO_GET_SIZE: u64 = 8u64
+priv const IRECORDINFO_RECORD_CREATE: u64 = 16u64
+priv const IRECORDINFO_RECORD_DESTROY: u64 = 18u64
+
+priv const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// GUID / IID / CLSID
+// ---------------------------------------------------------------------------
+
+/// Standard Win32/COM 128-bit `GUID` (`Data1`/`Data2`/`Data3` LE, `Data4` raw).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub const GUID_ZERO: Guid = Guid {
+    d1: 0u32, d2: 0u16, d3: 0u16, d4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+pub const IID_IUNKNOWN: Guid = Guid {
+    d1: 0x0000_0000u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: Guid = Guid {
+    d1: 0x0002_0400u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST: Guid = Guid {
+    d1: 0x0000_010Cu32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST_STREAM: Guid = Guid {
+    d1: 0x0000_0109u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IERROR_INFO: Guid = Guid {
+    d1: 0x1CF2_B120u32, d2: 0x547Du16, d3: 0x101Bu16,
+    d4: [0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8]
+}
+pub const IID_ICREATE_ERROR_INFO: Guid = Guid {
+    d1: 0x22F0_3340u32, d2: 0x547Du16, d3: 0x101Bu16,
+    d4: [0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8]
+}
+pub const IID_ISUPPORT_ERROR_INFO: Guid = Guid {
+    d1: 0xDF0B_3D60u32, d2: 0x548Fu16, d3: 0x101Bu16,
+    d4: [0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8]
+}
+pub const CLSID_STD_FONT: Guid = Guid {
+    d1: 0x0BE3_5203u32, d2: 0x8F91u16, d3: 0x11CEu16,
+    d4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8]
+}
+pub const CLSID_STD_PICTURE: Guid = Guid {
+    d1: 0x0BE3_5204u32, d2: 0x8F91u16, d3: 0x11CEu16,
+    d4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8]
+}
+pub const IID_IFONT: Guid = Guid {
+    d1: 0xBEF6_E002u32, d2: 0xA874u16, d3: 0x101Au16,
+    d4: [0x8Bu8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8]
+}
+pub const IID_IFONT_DISP: Guid = Guid {
+    d1: 0xBEF6_E003u32, d2: 0xA874u16, d3: 0x101Au16,
+    d4: [0x8Bu8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8]
+}
+pub const IID_IPICTURE: Guid = Guid {
+    d1: 0x7BF8_0980u32, d2: 0xBF32u16, d3: 0x101Au16,
+    d4: [0x8Bu8, 0xBBu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8]
+}
+pub const IID_IPICTURE_DISP: Guid = Guid {
+    d1: 0x7BF8_0981u32, d2: 0xBF32u16, d3: 0x101Au16,
+    d4: [0x8Bu8, 0xBBu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8]
+}
+pub const IID_IPROPERTY_PAGE: Guid = Guid {
+    d1: 0xB196_B28Du32, d2: 0xBAB4u16, d3: 0x101Au16,
+    d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IPROPERTY_PAGE2: Guid = Guid {
+    d1: 0x01E4_4665u32, d2: 0x24ACu16, d3: 0x101Bu16,
+    d4: [0x84u8, 0xEDu8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8]
+}
+pub const IID_IPROPERTY_PAGE_SITE: Guid = Guid {
+    d1: 0xB196_B28Cu32, d2: 0xBAB4u16, d3: 0x101Au16,
+    d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, data exports, Win64 ABI args, and dispatch outcome
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `Oleaut32BState.new`.
+@derive(Copy, Eq, Show)
+pub enum Oleaut32BError {
+    OutOfMemory
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global data export descriptor (empty for `win32_oleaut32_b`).
+@derive(Eq, Show)
+pub struct Oleaut32BDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(a.u16(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.i8(a: Win64Args, index: u64) -> i8 needs { port_guest_mem.GuestMemSys } {
+    u8_to_i8(a.u8(index))
+}
+
+/// Low 64 IEEE-754 bits of Win64 `XMM0`..`XMM3` scalar floating-point argument slots.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64XmmArgs.bits(x: Win64XmmArgs, index: u64) -> u64 {
+    match index {
+        0u64 => x.xmm0
+        1u64 => x.xmm1
+        2u64 => x.xmm2
+        3u64 => x.xmm3
+        _ => 0u64
+    }
+}
+
+pub fn Win64XmmArgs.f64(x: Win64XmmArgs, index: u64) -> f64 {
+    std.f64.from_bits(x.bits(index))
+}
+
+pub fn Win64XmmArgs.f32(x: Win64XmmArgs, index: u64) -> f32 {
+    std.f32.from_bits((x.bits(index) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Outcome returned by `dispatch_va` / `dispatch_va_with_host`.
+@derive(Copy, Eq, Show)
+pub enum Oleaut32BOutcome {
+    /// 32-bit return value (`HRESULT`, `BOOL`, `ULONG`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit return value (pointer or `BSTR` or `INT_PTR`).
+    Return64(u64)
+    /// RPC/MIDL user-marshal routine raised a structured exception (`RpcRaiseException`).
+    RaiseException { pub code: u32, pub fallback_rax: u64 }
+    /// VA is not recognized or export is unimplemented.
+    Unimplemented
+}
+
+pub fn Oleaut32BOutcome.to_rax(outcome: Oleaut32BOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host service types & contract (`Oleaut32BHost`, default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+/// Distinguishes a host-handled pointer allocation (where `0` means OOM) from
+/// an unwired host (where the package falls back to its owned `GuestHeap`).
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled boolean query from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `Option<u32>` query from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostOptU32 {
+    Handled(Option<u32>)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `Option<str>` query from an unwired host.
+@derive(Eq, Show)
+pub enum HostOptStr {
+    Handled(Option<str>)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `i32` result from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+/// Simple UTC `SYSTEMTIME` snapshot (used by 2-field `VarDateFromStr`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Result of `NdrGetUserMarshalInfo` probe for an RPC user-marshal callback.
+@derive(Copy, Eq, Show)
+pub enum NdrWindowResult {
+    Window { pub base: u64, pub len: u64 }
+    None
+    RpcError(u32)
+}
+
+/// Request entry for batched `WdtpInterfacePointer` outgoing marshaling.
+@derive(Copy, Eq, Show)
+pub struct WdtpOutRequest {
+    pub object_va: u64
+    pub iid: Guid
+    pub source_va: u64
+    pub in_array: bool
+}
+
+/// Result of preparing a batch of outgoing `WdtpInterfacePointer` packets.
+@derive(Eq, Show)
+pub enum WdtpPrepareResult {
+    /// Concatenated `requests.len() * WDTP_BYTES` wire bytes and an opaque batch token.
+    Ok { pub token: u64, pub packets: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of receiving one incoming `WdtpInterfacePointer` packet.
+@derive(Copy, Eq, Show)
+pub enum WdtpReceiveResult {
+    Ok { pub claim_id: u64, pub object_va: u64 }
+    Err(u32)
+}
+
+/// Error raised by `Oleaut32BHost` or RPC wire routines.
+@derive(Copy, Eq, Show)
+pub enum WireErr {
+    Code(u32)
+}
+
+/// Decoupled host hook surface for COM/heap/BSTR/NLS/RPC/shcore/user32/gdi32
+/// and guest Win64 callbacks. Defaults to `Oleaut32BHost.Unavailable` (fail-closed).
+pub service Oleaut32BHost default Oleaut32BHost.Unavailable {
+    // BSTR & SAFEARRAY sharing with `win32_com_shell`
+    fn bstr_alloc_bytes(src_va: u64, byte_len: u32) -> HostPtrResult
+    fn bstr_free(bstr_va: u64) -> bool
+    fn bstr_is_tracked(bstr_va: u64) -> HostBoolResult
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> HostPtrResult
+    fn safe_array_destroy(psa: u64) -> Option<i32>
+
+    // CoTaskMem & process heap
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn co_task_mem_owns(ptr: u64) -> bool
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+
+    // Memory validation & guest callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn call_guest_xmm(
+        fn_va: u64,
+        args: [u64],
+        xmm0: u64,
+        xmm1: u64,
+        xmm2: u64,
+        xmm3: u64,
+    ) -> Option<(u64, u64)>
+
+    // Thread, version, and clock
+    fn current_thread_id() -> u64
+    fn thread_state_closing() -> bool
+    fn get_version() -> u32
+    fn get_system_time() -> Option<HostSystemTime>
+
+    // NLS / locale (return `.Unavailable` to use built-in en-US/invariant fallback)
+    fn get_user_default_lcid() -> u32
+    fn get_system_default_lcid() -> u32
+    fn get_thread_locale() -> u32
+    fn resolve_lcid(lcid: u32) -> HostOptU32
+    fn locale_info(lcid: u32, lctype: u32) -> HostOptStr
+    fn compare_string_w(lcid: u32, flags: u32, s1_va: u64, c1: i32, s2_va: u64, c2: i32) -> HostI32Result
+    fn case_map_unit(lcid: u32, unit: u16, upper: bool) -> Option<u16>
+    fn get_date_format_w(lcid: u32, flags: u32, st_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> HostI32Result
+    fn get_time_format_w(lcid: u32, flags: u32, st_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> HostI32Result
+    fn get_number_format_w(lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> HostI32Result
+    fn get_currency_format_w(lcid: u32, flags: u32, val_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> HostI32Result
+
+    // OLE32 / RPC / WDTP marshaling
+    fn get_running_object_table(reserved: u32) -> (i32, u64)
+    fn create_item_moniker(delim_va: u64, item_va: u64) -> (i32, u64)
+    fn sh_create_stream_on_file_w(path_va: u64, mode: u32) -> (i32, u64)
+    fn create_memory_stream(data_va: u64, len: u64) -> (i32, u64)
+    fn co_create_instance(clsid_va: u64, outer_va: u64, clsctx: u32, riid_va: u64) -> (i32, u64)
+    fn ndr_get_user_marshal_info(flags_va: u64) -> NdrWindowResult
+    fn wdtp_prepare(flags_va: u64, requests: [WdtpOutRequest]) -> WdtpPrepareResult
+    fn wdtp_publish(token: u64) -> Option<u32>
+    fn wdtp_discard(token: u64)
+    fn wdtp_receive(flags_va: u64, payload_va: u64, iid: Guid) -> WdtpReceiveResult
+    fn wdtp_validate_claims(claims: [u64]) -> Option<u32>
+    fn wdtp_commit_claims(claims: [u64])
+    fn wdtp_rollback_claims(claims: [u64])
+
+    // USER32 / GDI32 (pictures, colors, property frames)
+    fn copy_icon(hicon: u64) -> u64
+    fn get_sys_color(index: i32) -> Option<u32>
+    fn get_dialog_base_units() -> Option<u32>
+    fn map_dialog_rect(hwnd: u64, rect_va: u64) -> bool
+    fn is_dialog_message_w(hwnd: u64, msg_va: u64) -> bool
+    fn end_dialog(hwnd: u64, result: i64) -> bool
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn dialog_box_indirect_param_w(template_va: u64, owner: u64, dlgproc_va: u64, init_param: i64) -> i64
+}
+
+/// Fail-closed default `Oleaut32BHost` layer when no external host is wired.
+pub layer Oleaut32BHost.Unavailable: Oleaut32BHost {
+    fn bstr_alloc_bytes(_src_va: u64, _byte_len: u32) -> HostPtrResult { .Unavailable }
+    fn bstr_free(_bstr_va: u64) -> bool { false }
+    fn bstr_is_tracked(_bstr_va: u64) -> HostBoolResult { .Unavailable }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> HostPtrResult { .Unavailable }
+    fn safe_array_destroy(_psa: u64) -> Option<i32> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(
+        _fn_va: u64,
+        _args: [u64],
+        _xmm0: u64,
+        _xmm1: u64,
+        _xmm2: u64,
+        _xmm3: u64,
+    ) -> Option<(u64, u64)> {
+        .None
+    }
+
+    fn current_thread_id() -> u64 { 1u64 }
+    fn thread_state_closing() -> bool { false }
+    fn get_version() -> u32 { 0x23F0_000Au32 }
+    fn get_system_time() -> Option<HostSystemTime> { .None }
+
+    fn get_user_default_lcid() -> u32 { LCID_US }
+    fn get_system_default_lcid() -> u32 { LCID_US }
+    fn get_thread_locale() -> u32 { LCID_US }
+    fn resolve_lcid(_lcid: u32) -> HostOptU32 { .Unavailable }
+    fn locale_info(_lcid: u32, _lctype: u32) -> HostOptStr { .Unavailable }
+    fn compare_string_w(_lcid: u32, _flags: u32, _s1: u64, _c1: i32, _s2: u64, _c2: i32) -> HostI32Result {
+        .Unavailable
+    }
+    fn case_map_unit(_lcid: u32, _unit: u16, _upper: bool) -> Option<u16> { .None }
+    fn get_date_format_w(_lcid: u32, _flags: u32, _st: u64, _fmt: u64, _out: u64, _cap: i32) -> HostI32Result {
+        .Unavailable
+    }
+    fn get_time_format_w(_lcid: u32, _flags: u32, _st: u64, _fmt: u64, _out: u64, _cap: i32) -> HostI32Result {
+        .Unavailable
+    }
+    fn get_number_format_w(_lcid: u32, _flags: u32, _val: u64, _fmt: u64, _out: u64, _cap: i32) -> HostI32Result {
+        .Unavailable
+    }
+    fn get_currency_format_w(_lcid: u32, _flags: u32, _val: u64, _fmt: u64, _out: u64, _cap: i32) -> HostI32Result {
+        .Unavailable
+    }
+
+    fn get_running_object_table(_reserved: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn create_item_moniker(_delim_va: u64, _item_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn sh_create_stream_on_file_w(_path_va: u64, _mode: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn create_memory_stream(_data_va: u64, _len: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn co_create_instance(_clsid_va: u64, _outer_va: u64, _clsctx: u32, _riid_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn ndr_get_user_marshal_info(_flags_va: u64) -> NdrWindowResult { .None }
+    fn wdtp_prepare(_flags_va: u64, _requests: [WdtpOutRequest]) -> WdtpPrepareResult {
+        .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    fn wdtp_publish(_token: u64) -> Option<u32> { .Some(RPC_S_CANNOT_SUPPORT) }
+    fn wdtp_discard(_token: u64) {}
+    fn wdtp_receive(_flags_va: u64, _payload_va: u64, _iid: Guid) -> WdtpReceiveResult {
+        .Err(RPC_S_CANNOT_SUPPORT)
+    }
+    fn wdtp_validate_claims(_claims: [u64]) -> Option<u32> { .None }
+    fn wdtp_commit_claims(_claims: [u64]) {}
+    fn wdtp_rollback_claims(_claims: [u64]) {}
+
+    fn copy_icon(_hicon: u64) -> u64 { 0u64 }
+    fn get_sys_color(_index: i32) -> Option<u32> { .None }
+    fn get_dialog_base_units() -> Option<u32> { .None }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn is_dialog_message_w(_hwnd: u64, _msg_va: u64) -> bool { false }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn dialog_box_indirect_param_w(_template_va: u64, _owner: u64, _dlgproc_va: u64, _init_param: i64) -> i64 {
+        -1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object records owned by `Oleaut32BState`
+// ---------------------------------------------------------------------------
+
+priv struct ErrorInfoEntry {
+    refs: u32
+    guid: Guid
+    source: Vec<u16>
+    description: Vec<u16>
+    help_file: Vec<u16>
+    help_context: u32
+}
+
+priv struct FontEntry {
+    refs: u32
+    name: str
+    cy_size: i64
+    weight: i16
+    charset: i16
+    italic: bool
+    underline: bool
+    strikethrough: bool
+    cy_logical: i32
+    cy_himetric: i32
+    hfont: u64
+}
+
+@derive(Copy)
+priv struct TearOffEntry {
+    refs: u32
+    owner_va: u64
+}
+
+priv struct PictureEntry {
+    refs: u32
+    pic_type: i16
+    handle: u64
+    hpal: u64
+    width_himetric: i32
+    height_himetric: i32
+    cur_dc: u64
+    keep_original: bool
+    dirty: bool
+    raw_data: Vec<u8>
+}
+
+@derive(Copy)
+priv struct PropPageSiteEntry {
+    refs: u32
+    locale: u32
+    status: u32
+    hwnd: u64
+}
+
+priv struct PropPageEntry {
+    object_va: u64
+    site_va: u64
+    title: Vec<u16>
+    width: i32
+    height: i32
+    sited: bool
+    bound: bool
+    active: bool
+}
+
+priv struct PropFrameEntry {
+    id: u64
+    hwnd: u64
+    pages: Vec<PropPageEntry>
+    selected: Option<u64>
+    area_left: i32
+    area_top: i32
+    area_right: i32
+    area_bottom: i32
+    initial: i32
+    busy: bool
+    result: i32
+}
+
+priv struct ComVtables {
+    initialized: bool = false
+    errinfo: u64 = 0u64
+    cerrinfo: u64 = 0u64
+    serrinfo: u64 = 0u64
+    font: u64 = 0u64
+    fontdisp: u64 = 0u64
+    pic: u64 = 0u64
+    picdisp: u64 = 0u64
+    picps: u64 = 0u64
+    site: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_oleaut32_b`. Zero TLS/global slots.
+pub struct Oleaut32BState {
+    pub heap: win32_rt_base.GuestHeap
+    priv bstr_ptrs: Set<u64>
+    priv task_ptrs: Map<u64, u64>
+    priv heap_ptrs: Map<u64, u64>
+    priv sa_descs: Set<u64>
+    priv sa_data: Set<u64>
+    priv locale_policy: u32
+    priv cached_user_lcid: Option<u32>
+    priv property_depth: u8
+    priv thread_error_info: Map<u64, u64>
+    priv alt_month_arabic_va: u64
+    priv alt_month_polish_va: u64
+    priv alt_month_russian_va: u64
+    priv vtables: ComVtables
+    priv error_infos: Map<u64, ErrorInfoEntry>
+    priv fonts: Map<u64, FontEntry>
+    priv font_disps: Map<u64, TearOffEntry>
+    priv pictures: Map<u64, PictureEntry>
+    priv pic_disps: Map<u64, TearOffEntry>
+    priv pic_persists: Map<u64, TearOffEntry>
+    priv sites: Map<u64, PropPageSiteEntry>
+    priv frames: Vec<PropFrameEntry>
+    priv next_frame_id: u64
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `Oleaut32BState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn Oleaut32BState.new() -> Oleaut32BState needs { port_guest_mem.GuestMemSys } fails { Oleaut32BError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    Oleaut32BState {
+        heap: move heap
+        bstr_ptrs: Set.new()
+        task_ptrs: Map.new()
+        heap_ptrs: Map.new()
+        sa_descs: Set.new()
+        sa_data: Set.new()
+        locale_policy: 0u32
+        cached_user_lcid: .None
+        property_depth: 0u8
+        thread_error_info: Map.new()
+        alt_month_arabic_va: 0u64
+        alt_month_polish_va: 0u64
+        alt_month_russian_va: 0u64
+        vtables: ComVtables {}
+        error_infos: Map.new()
+        fonts: Map.new()
+        font_disps: Map.new()
+        pictures: Map.new()
+        pic_disps: Map.new()
+        pic_persists: Map.new()
+        sites: Map.new()
+        frames: Vec.new()
+        next_frame_id: 1u64
+        destroyed: false
+    }
+}
+
+pub fn Oleaut32BState.is_destroyed(state: Oleaut32BState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+pub fn Oleaut32BState.destroy(mut state: Oleaut32BState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.bstr_ptrs.clear()
+    state.task_ptrs.clear()
+    state.heap_ptrs.clear()
+    state.sa_descs.clear()
+    state.sa_data.clear()
+    state.thread_error_info.clear()
+    state.alt_month_arabic_va = 0u64
+    state.alt_month_polish_va = 0u64
+    state.alt_month_russian_va = 0u64
+    state.vtables = ComVtables {}
+    state.error_infos.clear()
+    state.fonts.clear()
+    state.font_disps.clear()
+    state.pictures.clear()
+    state.pic_disps.clear()
+    state.pic_persists.clear()
+    state.sites.clear()
+    state.frames.clear()
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (`oleaut32.dll` has none in this slice).
+pub fn data_exports(_state: Oleaut32BState) -> Vec<Oleaut32BDataExport> {
+    Vec.new()
+}
+

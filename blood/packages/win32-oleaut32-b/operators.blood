@@ -1,0 +1,1235 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/operators.rs and
+// crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2 dlls/oleaut32/variant.c
+// and dlls/oleaut32/tests/vartest.c).
+// Copyright 1998 Jean-Claude Cote, 2003 Jon Griffiths, 2005 Daniel Remenak,
+// 2006 Google (Benjamin Arai).
+
+/// Unary (`VarAbs`, `VarFix`, `VarInt`, `VarNeg`, `VarNot`, `VarRound`) and
+/// binary (`VarAdd`, `VarSub`, `VarMul`, `VarDiv`, `VarAnd`, `VarOr`, `VarXor`,
+/// `VarEqv`, `VarImp`, `VarCat`, `VarIdiv`, `VarMod`, `VarPow`, `VarCmp`)
+/// `VARIANT` operators with `VT_DISPATCH` default-property evaluation and
+/// alias-safe output publication.
+namespace win32_oleaut32_b
+
+@derive(Copy, Eq, Show)
+priv enum UnaryOp {
+    Abs
+    Fix
+    Int
+    Neg
+    Not
+    Round(i32)
+}
+
+@derive(Copy, Eq, Show)
+priv enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    And
+    Or
+    Xor
+    Eqv
+    Imp
+}
+
+priv fn unary_value(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    op: UnaryOp,
+    dest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let vt = port_guest_mem.GuestMemSys.rd_u16(in_va)
+    let payload = dest_va + 8u64
+    if vt == VT_NULL {
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_NULL)
+        return S_OK
+    }
+    let is_abs = op is .Abs
+    let is_not = op is .Not
+    let is_neg = op is .Neg
+    if (vt & VT_ARRAY) != 0u16 && is_abs { return DISP_E_TYPEMISMATCH }
+    if variant_validate_type(vt) < 0i32 || (vt & VT_TYPEMASK) == VT_CLSID {
+        return DISP_E_BADVARTYPE
+    }
+    if vt == VT_DISPATCH { return DISP_E_TYPEMISMATCH }
+    if op is .Round(_) {
+        let ok = vt == VT_EMPTY || vt == VT_I2 || vt == VT_I4 || vt == VT_UI1 || vt == VT_R4
+            || vt == VT_R8 || vt == VT_CY || vt == VT_DATE || vt == VT_BOOL || vt == VT_DECIMAL
+            || vt == VT_BSTR
+        if !ok { return DISP_E_BADVARTYPE }
+    }
+    if !is_abs && !is_not {
+        if vt == VT_I1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UI8 || vt == VT_INT || vt == VT_UINT {
+            return DISP_E_TYPEMISMATCH
+        }
+    }
+    if is_abs && (vt == VT_VARIANT || (vt & VT_BYREF) != 0u16) { return DISP_E_BADVARTYPE }
+    let value: CoercedVal = if vt == VT_BSTR {
+        let bstr = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+        let .Ok(tmp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+        let st = number_from_string(mut state, bstr, LOCALE_USER_DEFAULT, 0u32, VT_R8, tmp)
+        if st >= 0i32 {
+            let f = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(tmp))
+            free_scratch(mut state, tmp)
+            vt = VT_R8
+            .Float(f, .Double)
+        } else if is_not {
+            let hr = number_from_string(mut state, bstr, LOCALE_USER_DEFAULT, VAR_LOCALBOOL, VT_BOOL, tmp)
+            let b = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(tmp))
+            free_scratch(mut state, tmp)
+            if hr < 0i32 { return hr }
+            vt = VT_BOOL
+            .Bool(b)
+        } else {
+            free_scratch(mut state, tmp)
+            return st
+        }
+    } else {
+        match read_variant_value(in_va, vt) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    if is_not {
+        if vt == VT_UI1 {
+            let u = match coerced_to_u64(value) {
+                .Ok(k) => k
+                .Err(hr) => return hr
+            }
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_UI1)
+            port_guest_mem.GuestMemSys.wr_u8(payload, ~((u & 0xFFu64).to_u8()))
+        } else if vt == VT_I2 || vt == VT_BOOL || vt == VT_EMPTY {
+            let k = match coerced_to_i64(value) {
+                .Ok(x) => x
+                .Err(hr) => return hr
+            }
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, if vt == VT_BOOL { VT_BOOL } else { VT_I2 })
+            let raw = (k.cast_unsigned() & 0xFFFFu64).to_u16()
+            port_guest_mem.GuestMemSys.wr_u16(payload, ~raw)
+        } else if vt == VT_I8 {
+            let k = match coerced_to_i64(value) {
+                .Ok(x) => x
+                .Err(hr) => return hr
+            }
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I8)
+            port_guest_mem.GuestMemSys.wr_u64(payload, ~k.cast_unsigned())
+        } else {
+            let n: u32 = match value {
+                .U64(u) => (u & 0xFFFF_FFFFu64).to_u32()
+                other => {
+                    let k = match coerced_to_i64(other) {
+                        .Ok(x) => x
+                        .Err(hr) => return hr
+                    }
+                    if k < -2147483648i64 || k > 2147483647i64 { return DISP_E_OVERFLOW }
+                    k.to_i32().cast_unsigned()
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I4)
+            port_guest_mem.GuestMemSys.wr_u32(payload, ~n)
+        }
+        return S_OK
+    }
+    if vt == VT_DECIMAL {
+        let hr = match op {
+            .Abs => var_dec_sign_change(in_va, dest_va, false)
+            .Neg => var_dec_sign_change(in_va, dest_va, true)
+            .Fix => var_dec_integer(in_va, dest_va, false)
+            .Int => var_dec_integer(in_va, dest_va, true)
+            .Round(digits) => {
+                let f = match coerced_to_f64(value) {
+                    .Ok(k) => k
+                    .Err(hr2) => return hr2
+                }
+                let rounded = std.f64.round(f * f64_pow10(digits))
+                var_convert_scalar(mut state, .Float(rounded, .Double), VT_DECIMAL, dest_va)
+            }
+            .Not => E_UNEXPECTED
+        }
+        if hr < 0i32 { return hr }
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_DECIMAL)
+        return S_OK
+    }
+    if value is .Cy(cy) {
+        let hr = match op {
+            .Abs => var_cy_abs(cy, payload)
+            .Neg => var_cy_neg(cy, payload)
+            .Fix => var_cy_fix(cy, payload)
+            .Int => var_cy_int(cy, payload)
+            .Round(digits) => {
+                let raw_n = 4i64 - digits.to_i64()
+                let n = if raw_n < 0i64 { 0i64 } else if raw_n > 19i64 { 19i64 } else { raw_n }
+                let scale = u128_pow10(n.to_u32()) ?? U128_ONE
+                let mag = u128_from_u64(std.i64.unsigned_abs(cy))
+                let (q, _) = u128_div_rem(mag, scale)
+                let trunc = u128_checked_mul_u128(q, scale) ?? U128_ZERO
+                let signed_u: u64 = if cy < 0i64 {
+                    if trunc.lo == I64_MIN_ABS { I64_MIN_ABS } else { (-trunc.lo.cast_signed()).cast_unsigned() }
+                } else {
+                    trunc.lo
+                }
+                port_guest_mem.GuestMemSys.wr_u64(payload, signed_u)
+                S_OK
+            }
+            .Not => E_UNEXPECTED
+        }
+        if hr < 0i32 { return hr }
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_CY)
+        return S_OK
+    }
+    if vt == VT_R4 || vt == VT_R8 || vt == VT_DATE {
+        let n = match coerced_to_f64(value) {
+            .Ok(k) => k
+            .Err(hr) => return hr
+        }
+        let result = match op {
+            .Abs => std.f64.abs(n)
+            .Fix => std.f64.trunc(n)
+            .Int => std.f64.floor(n)
+            .Neg => -n
+            .Round(digits) => {
+                let sc = f64_pow10(digits)
+                std.f64.round(n * sc) / sc
+            }
+            .Not => n
+        }
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+        if vt == VT_R4 {
+            let _ = guest_wr_f32(payload, result.to_f32())
+        } else {
+            let _ = guest_wr_f64(payload, result)
+        }
+        return S_OK
+    }
+    if vt == VT_EMPTY || vt == VT_BOOL || (vt == VT_UI1 && is_neg) {
+        vt = VT_I2
+    }
+    if is_abs {
+        if value is .U64(_) {
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+            return match write_scalar(mut state, value, vt, payload) {
+                .Ok(()) => S_OK
+                .Err(hr) => hr
+            }
+        }
+    }
+    let n = match coerced_to_i64(value) {
+        .Ok(k) => k
+        .Err(hr) => return hr
+    }
+    if is_neg {
+        if vt == VT_I2 && n == -32768i64 {
+            vt = VT_I4
+        } else if (vt == VT_I4 && n == -2147483648i64) || n == std.i64.MIN {
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_R8)
+            let _ = guest_wr_f64(payload, -n.to_f64())
+            return S_OK
+        }
+    }
+    let result: i64 = if is_abs {
+        if n == std.i64.MIN { return DISP_E_OVERFLOW }
+        if n < 0i64 { -n } else { n }
+    } else if is_neg {
+        let .Ok(ng) = (try std.i64.checked_neg(n)) else { return DISP_E_OVERFLOW }
+        ng
+    } else {
+        n
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+    match write_scalar(mut state, .I64(result), vt, payload) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn unary_variant(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    out_va: u64,
+    op: UnaryOp,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if in_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let temp = alloc_var_buf(mut state)
+    if temp == 0u64 { return E_OUTOFMEMORY }
+    let input_type = port_guest_mem.GuestMemSys.rd_u16(in_va)
+    let status: i32 = if input_type == VT_DISPATCH {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+        let fetched = alloc_var_buf(mut state)
+        if fetched == 0u64 {
+            free_scratch(mut state, temp)
+            return E_OUTOFMEMORY
+        }
+        let hr = default_value(mut state, obj, LOCALE_USER_DEFAULT, fetched)
+        let r = if hr < 0i32 { hr } else { unary_value(mut state, fetched, op, temp) }
+        let _ = variant_clear_internal(mut state, fetched)
+        free_scratch(mut state, fetched)
+        r
+    } else {
+        unary_value(mut state, in_va, op, temp)
+    }
+    if status == S_OK {
+        if in_va == out_va && (input_type == VT_BSTR || input_type == VT_DISPATCH) {
+            let _ = variant_clear_internal(mut state, out_va)
+        }
+        let _ = guest_copy(out_va, temp, VARIANT_SIZE)
+        free_scratch(mut state, temp)
+        S_OK
+    } else {
+        free_scratch(mut state, temp)
+        let is_abs = op is .Abs
+        if in_va != out_va && !is_abs {
+            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+        }
+        status
+    }
+}
+
+priv fn write_bits_var(dst_va: u64, vt: u16, value: i64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(dst_va, VARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(dst_va, vt)
+    let u = value.cast_unsigned()
+    if vt == VT_UI1 {
+        port_guest_mem.GuestMemSys.wr_u8(dst_va + 8u64, (u & 0xFFu64).to_u8())
+    } else if vt == VT_I2 || vt == VT_BOOL {
+        port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, (u & 0xFFFFu64).to_u16())
+    } else if vt == VT_I4 {
+        port_guest_mem.GuestMemSys.wr_u32(dst_va + 8u64, (u & 0xFFFF_FFFFu64).to_u32())
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, u)
+    }
+}
+
+priv fn write_real_var(dst_va: u64, vt: u16, value: f64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(dst_va, VARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(dst_va, vt)
+    if vt == VT_R4 {
+        let _ = guest_wr_f32(dst_va + 8u64, value.to_f32())
+    } else {
+        let _ = guest_wr_f64(dst_va + 8u64, value)
+    }
+}
+
+priv fn validate_bin_op(op: BinOp, left: u16, right: u16) -> i32 {
+    let flags = left & ~VT_TYPEMASK
+    let rflags = right & ~VT_TYPEMASK
+    if flags != 0u16 || rflags != 0u16 {
+        if (op is .Sub) && flags == rflags && (flags & VT_ARRAY) != 0u16 {
+            return DISP_E_TYPEMISMATCH
+        }
+        return DISP_E_BADVARTYPE
+    }
+    if op is .Sub {
+        if right == VT_RECORD || (left == VT_RECORD && (right <= VT_UI1 || right == VT_I8)) {
+            return DISP_E_TYPEMISMATCH
+        }
+    }
+    let is_ext_ok = !(op is .Add) && !(op is .Mul) && !(op is .Sub)
+    let is_err_ok = (op is .Sub) || (op is .Div)
+    let pair: [u16; 2] = [left, right]
+    for vt in pair {
+        let base_ok = vt <= VT_DISPATCH || vt == VT_BOOL || vt == VT_DECIMAL || vt == VT_UI1 || vt == VT_I8
+        let ext_ok = is_ext_ok && (vt == VT_I1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UI8 || vt == VT_INT || vt == VT_UINT)
+        let err_ok = is_err_ok && vt == VT_ERROR
+        if !base_ok && !ext_ok && !err_ok {
+            return DISP_E_BADVARTYPE
+        }
+    }
+    if left == VT_ERROR || right == VT_ERROR { return DISP_E_TYPEMISMATCH }
+    S_OK
+}
+
+priv fn pair_has(l: u16, r: u16, vt: u16) -> bool { l == vt || r == vt }
+
+priv fn arith_type(op: BinOp, l: u16, r: u16) -> Result<u16, i32> {
+    if pair_has(l, r, VT_NULL) { return .Ok(VT_NULL) }
+    if (op is .Div) && r == VT_EMPTY { return .Err(DISP_E_BADVARTYPE) }
+    if pair_has(l, r, VT_DECIMAL) { return .Ok(VT_DECIMAL) }
+    if op is .Div {
+        let has_wide = pair_has(l, r, VT_I4) || pair_has(l, r, VT_I8) || pair_has(l, r, VT_CY)
+            || pair_has(l, r, VT_DATE) || pair_has(l, r, VT_BSTR) || pair_has(l, r, VT_R8)
+        if pair_has(l, r, VT_R4) && !has_wide { return .Ok(VT_R4) }
+        let l_std = (l >= VT_I2 && l <= VT_BSTR) || l == VT_BOOL || l == VT_UI1 || l == VT_I8
+        let r_std = (r >= VT_I2 && r <= VT_BSTR) || r == VT_BOOL || r == VT_UI1 || r == VT_I8
+        if !l_std && !r_std { return .Err(DISP_E_BADVARTYPE) }
+        return .Ok(VT_R8)
+    }
+    if (op is .Add) && ((l == VT_BSTR && (r == VT_EMPTY || r == VT_BSTR)) || (l == VT_EMPTY && r == VT_BSTR)) {
+        return .Ok(VT_BSTR)
+    }
+    if pair_has(l, r, VT_DATE) {
+        if (op is .Mul) || ((op is .Sub) && l == VT_DATE && r == VT_DATE) { return .Ok(VT_R8) }
+        return .Ok(VT_DATE)
+    }
+    if pair_has(l, r, VT_CY) {
+        if (op is .Mul) && (pair_has(l, r, VT_R4) || pair_has(l, r, VT_R8) || pair_has(l, r, VT_BSTR)) {
+            return .Ok(VT_R8)
+        }
+        return .Ok(VT_CY)
+    }
+    if pair_has(l, r, VT_BSTR) || pair_has(l, r, VT_R8) { return .Ok(VT_R8) }
+    if pair_has(l, r, VT_R4) {
+        return .Ok(if pair_has(l, r, VT_I4) || pair_has(l, r, VT_I8) { VT_R8 } else { VT_R4 })
+    }
+    if pair_has(l, r, VT_I8) { return .Ok(VT_I8) }
+    if pair_has(l, r, VT_I4) { return .Ok(VT_I4) }
+    if pair_has(l, r, VT_I2) || pair_has(l, r, VT_BOOL) || (l == VT_EMPTY && r == VT_EMPTY) {
+        return .Ok(VT_I2)
+    }
+    .Ok(VT_UI1)
+}
+
+priv fn integer_math(op: BinOp, init_vt: u16, a: i64, b: i64, dst_va: u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if op is .Sub {
+        write_bits_var(dst_va, init_vt, std.i64.wrapping_sub(a, b))
+        return
+    }
+    let res = if op is .Add { checked_add_i64(a, b) } else { checked_mul_i64(a, b) }
+    let .Some(n) = res else {
+        let wide = if op is .Add { a.to_f64() + b.to_f64() } else { a.to_f64() * b.to_f64() }
+        write_real_var(dst_va, VT_R8, wide)
+        return
+    }
+    let vt = init_vt
+    if vt == VT_UI1 && (n < 0i64 || n > 255i64) { vt = VT_I2 }
+    if vt == VT_I2 && (n < -32768i64 || n > 32767i64) { vt = VT_I4 }
+    if vt == VT_I4 && (n < -2147483648i64 || n > 2147483647i64) {
+        write_real_var(dst_va, VT_R8, n.to_f64())
+        return
+    }
+    write_bits_var(dst_va, vt, n)
+}
+
+priv fn read_arith_operand(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    vt: u16,
+) -> Result<CoercedVal, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    match read_variant_value(in_va, vt) {
+        .Ok(.Str(s)) => automation_string_value(mut state, s, LOCALE_USER_DEFAULT, 0u32, VT_R8)
+        other => other
+    }
+}
+
+priv fn eval_arithmetic(
+    mut state: Oleaut32BState,
+    op: BinOp,
+    lt: u16,
+    rt: u16,
+    l_va: u64,
+    r_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let vt = match arith_type(op, lt, rt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if vt == VT_NULL {
+        let _ = guest_zero(dst_va, VARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        return variant_cat_inner(mut state, l_va, r_va, dst_va)
+    }
+    let a = match read_arith_operand(mut state, l_va, lt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let b = match read_arith_operand(mut state, r_va, rt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if vt == VT_DECIMAL {
+        let x = match coerced_to_decimal(a) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let y = match coerced_to_decimal(b) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let r: Result<DecVal, i32> = match op {
+            .Add => dec_add(x, y)
+            .Sub => dec_sub(x, y)
+            .Mul => dec_multiply(x, y)
+            .Div => dec_divide(x, y)
+            _ => .Err(DISP_E_BADVARTYPE)
+        }
+        return match r {
+            .Ok(d) => {
+                dec_write_variant(d, dst_va)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+    }
+    if vt == VT_CY {
+        let x = match coerced_to_cy(a) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let y = match coerced_to_cy(b) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let .Ok(tmp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+        let hr = match op {
+            .Add => var_cy_add(x, y, tmp)
+            .Sub => var_cy_sub(x, y, tmp)
+            .Mul => var_cy_mul(x, y, tmp)
+            _ => DISP_E_BADVARTYPE
+        }
+        let val = port_guest_mem.GuestMemSys.rd_u64(tmp).cast_signed()
+        free_scratch(mut state, tmp)
+        if hr < 0i32 { return hr }
+        write_bits_var(dst_va, VT_CY, val)
+        return S_OK
+    }
+    if vt == VT_UI1 || vt == VT_I2 || vt == VT_I4 || vt == VT_I8 {
+        let x = match coerced_to_i64(a) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let y = match coerced_to_i64(b) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        integer_math(op, vt, x, y, dst_va)
+        return S_OK
+    }
+    let use_date_sub = (op is .Sub) && vt == VT_DATE
+    let x_res = if use_date_sub && !(a is .Date(_)) && !(a is .Str(_)) && !(a is .Cy(_)) {
+        coerced_to_date(mut state, a)
+    } else {
+        coerced_to_f64(a)
+    }
+    let x = match x_res {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let y_res = if use_date_sub && !(b is .Date(_)) && !(b is .Str(_)) && !(b is .Cy(_)) {
+        coerced_to_date(mut state, b)
+    } else {
+        coerced_to_f64(b)
+    }
+    let y = match y_res {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if (op is .Div) && y == 0.0f64 {
+        return if x == 0.0f64 { DISP_E_OVERFLOW } else { DISP_E_DIVBYZERO }
+    }
+    let value = match op {
+        .Add => x + y
+        .Sub if vt == VT_R4 => (x.to_f32() - y.to_f32()).to_f64()
+        .Div if vt == VT_R4 => (x.to_f32() / y.to_f32()).to_f64()
+        .Sub => x - y
+        .Mul => x * y
+        .Div => x / y
+        _ => return DISP_E_BADVARTYPE
+    }
+    if !std.f64.is_finite(value) && std.f64.is_finite(x) && std.f64.is_finite(y) {
+        return DISP_E_OVERFLOW
+    }
+    if vt == VT_R4 && ((op is .Add) || (op is .Mul)) && std.f64.abs(value) > std.f32.MAX.to_f64() {
+        write_real_var(dst_va, VT_R8, value)
+        return S_OK
+    }
+    if vt == VT_DATE && (op is .Add) {
+        if coerced_to_date(mut state, .Float(value, .Double)).is_err() {
+            match dec_from_float(value, .Double) {
+                .Ok(d) => {
+                    dec_write_variant(d, dst_va)
+                    return S_OK
+                }
+                .Err(hr) => return hr
+            }
+        }
+    }
+    write_real_var(dst_va, vt, value)
+    S_OK
+}
+
+priv fn is_small_logic_vt(vt: u16) -> bool {
+    vt == VT_EMPTY || vt == VT_NULL || vt == VT_BOOL || vt == VT_BSTR || vt == VT_UI1 || vt == VT_I2
+}
+
+priv fn logic_type(op: BinOp, l: u16, r: u16) -> Result<u16, i32> {
+    if pair_has(l, r, VT_I8) {
+        if pair_has(l, r, VT_INT) {
+            match op {
+                .Imp if l == VT_INT => {}
+                .Imp | .And => return .Err(DISP_E_BADVARTYPE)
+                _ => return .Err(DISP_E_TYPEMISMATCH)
+            }
+        }
+        return .Ok(VT_I8)
+    }
+    if !is_small_logic_vt(l) || !is_small_logic_vt(r) { return .Ok(VT_I4) }
+    if (l == VT_UI1 && (r == VT_UI1 || r == VT_NULL)) || (l == VT_NULL && r == VT_UI1) {
+        return .Ok(VT_UI1)
+    }
+    if pair_has(l, r, VT_EMPTY) || pair_has(l, r, VT_I2) || pair_has(l, r, VT_UI1) {
+        return .Ok(VT_I2)
+    }
+    .Ok(VT_BOOL)
+}
+
+priv fn logic_operand(
+    mut state: Oleaut32BState,
+    op: BinOp,
+    t0: u16,
+    t1: u16,
+    i: u32,
+    in_va: u64,
+) -> Result<(u16, CoercedVal), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let vt = if i == 0u32 { t0 } else { t1 }
+    let peer = if i == 0u32 { t1 } else { t0 }
+    if vt == VT_NULL { return .Ok((VT_NULL, .Empty)) }
+    if vt == VT_BSTR && (op is .Or) && (peer == VT_EMPTY || peer == VT_NULL) {
+        if port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64) == 0u64 {
+            return .Err(DISP_E_BADVARTYPE)
+        }
+    }
+    let val = match read_variant_value(in_va, vt) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Str(text) = val else { return .Ok((vt, val)) }
+    let parsed = match automation_string_value(mut state, text, LOCALE_USER_DEFAULT, VAR_LOCALBOOL, VT_BOOL) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if (op is .Xor) || (op is .Eqv) {
+        if parsed is .Str(_) {
+            let n = match coerced_to_i64(parsed) {
+                .Ok(k) => k
+                .Err(hr) => return .Err(hr)
+            }
+            if n < -2147483648i64 || n > 2147483647i64 { return .Err(DISP_E_OVERFLOW) }
+            return .Ok((VT_I4, .I64(n)))
+        }
+    }
+    let is_bool_parsed = parsed is .Bool(_)
+    if is_bool_parsed || pair_has(t0, t1, VT_NULL) || ((op is .Or) && (i == 0u32 || t0 == VT_EMPTY)) {
+        let bv = match coerced_to_bool(parsed) {
+            .Ok(k) => k
+            .Err(hr) => return .Err(hr)
+        }
+        return .Ok((VT_BOOL, .Bool(if bv { -1i16 } else { 0i16 })))
+    }
+    .Ok((VT_BSTR, parsed))
+}
+
+priv fn logic_word(
+    mut state: Oleaut32BState,
+    vt: u16,
+    source: u16,
+    val: CoercedVal,
+) -> Result<i64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if vt == VT_BOOL {
+        if val is .Bool(b) { return .Ok(b.to_i64()) }
+    }
+    if vt == VT_I4 && (source == VT_UI4 || source == VT_UINT) {
+        if val is .U64(n) { return .Ok((n & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()) }
+    }
+    if vt == VT_I8 {
+        if val is .U64(n) { return .Ok(n.cast_signed()) }
+    }
+    let .Ok(tmp) = (try state.heap.alloc(0u32, 8u64)) else { return .Err(E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u64(tmp, 0u64)
+    let r = write_scalar(mut state, val, vt, tmp)
+    let word = port_guest_mem.GuestMemSys.rd_u64(tmp).cast_signed()
+    free_scratch(mut state, tmp)
+    match r {
+        .Ok(()) => .Ok(word)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn all_ones(vt: u16, val: CoercedVal) -> bool {
+    match val {
+        .Empty => false
+        .I64(n) => n == -1i64
+        .U64(n) => {
+            if vt == VT_UI1 { n == 255u64 }
+            else if vt == VT_UI2 { n == 65535u64 }
+            else if vt == VT_UI4 || vt == VT_UINT { n == 0xFFFF_FFFFu64 }
+            else { n == std.u64.MAX }
+        }
+        .Bool(n) => n == -1i16
+        .Date(n) | .Float(n, _) => n == -1.0f64
+        .Cy(n) => n == -10_000i64
+        .Dec(d) => d.mantissa.hi == 0xFFFF_FFFFu64
+        .Str(_) => false
+    }
+}
+
+priv fn eval_logic(
+    mut state: Oleaut32BState,
+    op: BinOp,
+    t0: u16,
+    t1: u16,
+    l_va: u64,
+    r_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if (t0 == VT_NULL && t1 == VT_NULL) || (pair_has(t0, t1, VT_NULL) && ((op is .Xor) || (op is .Eqv))) {
+        let _ = guest_zero(dst_va, VARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        return S_OK
+    }
+    let (l, a) = match logic_operand(mut state, op, t0, t1, 0u32, l_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let (r, b) = match logic_operand(mut state, op, t0, t1, 1u32, r_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let vt = match logic_type(op, l, r) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if l == VT_NULL || r == VT_NULL {
+        let source = if l == VT_NULL { r } else { l }
+        let other = if l == VT_NULL { b } else { a }
+        if op is .And {
+            let ob = match coerced_to_bool(other) {
+                .Ok(k) => k
+                .Err(hr) => return hr
+            }
+            if !ob {
+                write_bits_var(dst_va, vt, 0i64)
+                return S_OK
+            }
+        } else if (op is .Imp) && r == VT_NULL {
+            if !all_ones(l, other) {
+                let w = match logic_word(mut state, vt, l, other) {
+                    .Ok(k) => k
+                    .Err(hr) => return hr
+                }
+                write_bits_var(dst_va, vt, (~w.cast_unsigned()).cast_signed())
+                return S_OK
+            }
+        } else if (op is .Imp) || (op is .Or) {
+            let ob = match coerced_to_bool(other) {
+                .Ok(k) => k
+                .Err(hr) => return hr
+            }
+            if ob {
+                let w = match logic_word(mut state, vt, source, other) {
+                    .Ok(k) => k
+                    .Err(hr) => return hr
+                }
+                write_bits_var(dst_va, vt, w)
+                return S_OK
+            }
+        }
+        let _ = guest_zero(dst_va, VARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        return S_OK
+    }
+    let x = match logic_word(mut state, vt, l, a) {
+        .Ok(k) => k.cast_unsigned()
+        .Err(hr) => return hr
+    }
+    let y = match logic_word(mut state, vt, r, b) {
+        .Ok(k) => k.cast_unsigned()
+        .Err(hr) => return hr
+    }
+    let res: u64 = match op {
+        .And => x & y
+        .Or => x | y
+        .Xor => x ^ y
+        .Eqv => ~(x ^ y)
+        .Imp => (~x) | y
+        _ => return DISP_E_BADVARTYPE
+    }
+    write_bits_var(dst_va, vt, res.cast_signed())
+    S_OK
+}
+
+priv fn binary_op_export(
+    mut state: Oleaut32BState,
+    op: BinOp,
+    left_va: u64,
+    right_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if left_va == 0u64 || right_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let res_buf = alloc_var_buf(mut state)
+    let f0 = alloc_var_buf(mut state)
+    let f1 = alloc_var_buf(mut state)
+    if res_buf == 0u64 || f0 == 0u64 || f1 == 0u64 {
+        free_scratch(mut state, res_buf)
+        free_scratch(mut state, f0)
+        free_scratch(mut state, f1)
+        return E_OUTOFMEMORY
+    }
+    let in0 = left_va
+    let in1 = right_va
+    let t0 = port_guest_mem.GuestMemSys.rd_u16(in0)
+    let t1 = port_guest_mem.GuestMemSys.rd_u16(in1)
+    let status = validate_bin_op(op, t0, t1)
+    if status == S_OK && pair_has(t0, t1, VT_NULL) && ((op is .Add) || (op is .Sub) || (op is .Xor) || (op is .Eqv)) {
+        port_guest_mem.GuestMemSys.wr_u16(res_buf, VT_NULL)
+    } else if status == S_OK {
+        if t0 == VT_DISPATCH {
+            let obj = port_guest_mem.GuestMemSys.rd_u64(in0 + 8u64)
+            let hr = default_value(mut state, obj, LOCALE_USER_DEFAULT, f0)
+            if hr < 0i32 {
+                status = hr
+            } else {
+                in0 = f0
+                t0 = port_guest_mem.GuestMemSys.rd_u16(in0)
+                status = if t0 == VT_DISPATCH { DISP_E_TYPEMISMATCH } else { validate_bin_op(op, t0, t1) }
+            }
+        }
+        if status == S_OK && t1 == VT_DISPATCH {
+            let obj = port_guest_mem.GuestMemSys.rd_u64(in1 + 8u64)
+            let hr = default_value(mut state, obj, LOCALE_USER_DEFAULT, f1)
+            if hr < 0i32 {
+                status = hr
+            } else {
+                in1 = f1
+                t1 = port_guest_mem.GuestMemSys.rd_u16(in1)
+                status = if t1 == VT_DISPATCH { DISP_E_TYPEMISMATCH } else { validate_bin_op(op, t0, t1) }
+            }
+        }
+        if status == S_OK {
+            status = match op {
+                .Add | .Sub | .Mul | .Div => eval_arithmetic(mut state, op, t0, t1, in0, in1, res_buf)
+                _ => eval_logic(mut state, op, t0, t1, in0, in1, res_buf)
+            }
+        }
+    }
+    if port_guest_mem.GuestMemSys.rd_u16(f0) != 0u16 { let _ = variant_clear_internal(mut state, f0) }
+    if port_guest_mem.GuestMemSys.rd_u16(f1) != 0u16 { let _ = variant_clear_internal(mut state, f1) }
+    free_scratch(mut state, f0)
+    free_scratch(mut state, f1)
+    let alias = left_va == out_va || right_va == out_va
+    if status == S_OK {
+        if alias {
+            let ovt = port_guest_mem.GuestMemSys.rd_u16(out_va)
+            if ovt == VT_BSTR || ovt == VT_DISPATCH { let _ = variant_clear_internal(mut state, out_va) }
+        }
+        let _ = guest_copy(out_va, res_buf, VARIANT_SIZE)
+    } else if !alias {
+        if (op is .Add) || (op is .Mul) {
+            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+            port_guest_mem.GuestMemSys.wr_u32(out_va + 8u64, 0u32)
+        } else if (op is .Div) && (status == DISP_E_DIVBYZERO || status == DISP_E_OVERFLOW) {
+            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+        }
+    }
+    free_scratch(mut state, res_buf)
+    status
+}
+
+priv fn variant_cat_inner(
+    mut state: Oleaut32BState,
+    l_va: u64,
+    r_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let t0 = port_guest_mem.GuestMemSys.rd_u16(l_va)
+    let t1 = port_guest_mem.GuestMemSys.rd_u16(r_va)
+    if t0 == VT_NULL && t1 == VT_NULL {
+        port_guest_mem.GuestMemSys.wr_u16(out_va, VT_NULL)
+        return S_OK
+    }
+    let s0: u64 = 0u64
+    let s1: u64 = 0u64
+    let hr: i32 = S_OK
+    let inputs: [u64; 2] = [l_va, r_va]
+    let tags: [u16; 2] = [t0, t1]
+    for i in 0u64..2u64 {
+        let vt = tags[i]
+        let ptr = inputs[i]
+        if vt == VT_NULL || vt == VT_EMPTY { continue }
+        let bstr: u64 = 0u64
+        if vt == VT_BSTR {
+            bstr = port_guest_mem.GuestMemSys.rd_u64(ptr + 8u64)
+        } else if vt == VT_ERROR || vt == VT_VARIANT || vt == VT_DISPATCH {
+            hr = DISP_E_TYPEMISMATCH
+            break
+        } else {
+            let .Ok(val) = read_variant_value(ptr, vt) else {
+                hr = DISP_E_BADVARTYPE
+                break
+            }
+            let .Ok(slot) = (try state.heap.alloc(0u32, 8u64)) else {
+                hr = E_OUTOFMEMORY
+                break
+            }
+            let nhr = number_to_bstr(mut state, val, 0u32, VAR_LOCALBOOL, slot)
+            bstr = port_guest_mem.GuestMemSys.rd_u64(slot)
+            free_scratch(mut state, slot)
+            if nhr < 0i32 {
+                hr = nhr
+                break
+            }
+        }
+        if i == 0u64 { s0 = bstr } else { s1 = bstr }
+    }
+    if hr == S_OK {
+        let .Ok(slot) = (try state.heap.alloc(0u32, 8u64)) else {
+            if t0 != VT_BSTR { free_bstr(mut state, s0) }
+            if t1 != VT_BSTR { free_bstr(mut state, s1) }
+            return E_OUTOFMEMORY
+        }
+        hr = var_bstr_cat(mut state, s0, s1, slot)
+        let combined = port_guest_mem.GuestMemSys.rd_u64(slot)
+        free_scratch(mut state, slot)
+        if hr >= 0i32 {
+            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_BSTR)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, combined)
+        }
+    }
+    if t0 != VT_BSTR { free_bstr(mut state, s0) }
+    if t1 != VT_BSTR { free_bstr(mut state, s1) }
+    hr
+}
+
+priv fn variant_idiv_mod_pow(
+    mut state: Oleaut32BState,
+    l_va: u64,
+    r_va: u64,
+    dest_va: u64,
+    kind: u8, // 0=Idiv, 1=Mod, 2=Pow
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let l = port_guest_mem.GuestMemSys.rd_u16(l_va)
+    let r = port_guest_mem.GuestMemSys.rd_u16(r_va)
+    if ((l | r) & ~VT_TYPEMASK) != 0u16 { return DISP_E_BADVARTYPE }
+    if l == VT_NULL || r == VT_NULL {
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_NULL)
+        return S_OK
+    }
+    if l == VT_DISPATCH || r == VT_DISPATCH { return DISP_E_TYPEMISMATCH }
+    let pair: [u16; 2] = [l, r]
+    for vt in pair {
+        let ok = vt == VT_EMPTY || (vt >= VT_I2 && vt <= VT_BSTR) || vt == VT_BOOL
+            || vt == VT_DECIMAL || (vt >= VT_I1 && vt <= VT_UINT)
+        if !ok {
+            if kind != 2u8 && (vt == VT_VARIANT || vt == VT_ERROR || vt == VT_RECORD || vt == VT_UNKNOWN) {
+                return DISP_E_TYPEMISMATCH
+            }
+            return DISP_E_BADVARTYPE
+        }
+    }
+    let payload = dest_va + 8u64
+    if kind == 2u8 { // Pow
+        let t = alloc_var_buf(mut state)
+        if t == 0u64 { return E_OUTOFMEMORY }
+        if variant_change_type_ex(mut state, t, l_va, 0u32, 0u16, VT_R8) < 0i32 {
+            free_scratch(mut state, t)
+            return E_FAIL
+        }
+        let a = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(t + 8u64))
+        let _ = variant_clear_internal(mut state, t)
+        if variant_change_type_ex(mut state, t, r_va, 0u32, 0u16, VT_R8) < 0i32 {
+            free_scratch(mut state, t)
+            return E_FAIL
+        }
+        let b = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(t + 8u64))
+        free_scratch(mut state, t)
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_R8)
+        let _ = guest_wr_f64(payload, std.f64.pow(a, b))
+        return S_OK
+    }
+    if pair_has(l, r, VT_INT) && pair_has(l, r, VT_I8) {
+        return if kind == 1u8 { DISP_E_TYPEMISMATCH } else { DISP_E_BADVARTYPE }
+    }
+    if kind == 0u8 && r == VT_EMPTY { return DISP_E_BADVARTYPE }
+    if kind == 1u8 && l == VT_EMPTY && r != VT_BSTR && r != VT_DATE && r != VT_EMPTY && r != VT_DECIMAL {
+        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I4)
+        port_guest_mem.GuestMemSys.wr_u32(payload, 0u32)
+        return S_OK
+    }
+    let l_small = l == VT_EMPTY || l == VT_I2 || l == VT_UI1 || l == VT_BOOL
+    let r_small = r == VT_EMPTY || r == VT_I2 || r == VT_UI1 || r == VT_BOOL
+    let target: u16 = if pair_has(l, r, VT_I8) {
+        VT_I8
+    } else if l == VT_UI1 && r == VT_UI1 {
+        VT_UI1
+    } else if l_small && r_small {
+        VT_I2
+    } else {
+        VT_I4
+    }
+    let work_type = if kind == 1u8 { VT_I8 } else { target }
+    let t = alloc_var_buf(mut state)
+    if t == 0u64 { return E_OUTOFMEMORY }
+    let ha = variant_change_type_ex(mut state, t, l_va, 0u32, 0u16, work_type)
+    if ha < 0i32 {
+        free_scratch(mut state, t)
+        return ha
+    }
+    let av = match read_variant_value(t, work_type) {
+        .Ok(v) => v
+        .Err(hr) => {
+            free_scratch(mut state, t)
+            return hr
+        }
+    }
+    let a = match coerced_to_i64(av) {
+        .Ok(k) => k
+        .Err(hr) => {
+            free_scratch(mut state, t)
+            return hr
+        }
+    }
+    let _ = variant_clear_internal(mut state, t)
+    let hb = variant_change_type_ex(mut state, t, r_va, 0u32, 0u16, work_type)
+    if hb < 0i32 {
+        free_scratch(mut state, t)
+        return hb
+    }
+    let bv = match read_variant_value(t, work_type) {
+        .Ok(v) => v
+        .Err(hr) => {
+            free_scratch(mut state, t)
+            return hr
+        }
+    }
+    let b = match coerced_to_i64(bv) {
+        .Ok(k) => k
+        .Err(hr) => {
+            free_scratch(mut state, t)
+            return hr
+        }
+    }
+    free_scratch(mut state, t)
+    if b == 0i64 { return DISP_E_DIVBYZERO }
+    let result: i64 = if kind == 1u8 {
+        if a == std.i64.MIN && b == -1i64 { 0i64 } else { a % b }
+    } else {
+        if a == std.i64.MIN && b == -1i64 { return DISP_E_OVERFLOW }
+        a / b
+    }
+    match write_scalar(mut state, .I64(result), target, payload) {
+        .Ok(()) => {
+            port_guest_mem.GuestMemSys.wr_u16(dest_va, target)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn binary_with_disp(
+    mut state: Oleaut32BState,
+    left_va: u64,
+    right_va: u64,
+    out_va: u64,
+    mode: u8, // 0=Idiv, 1=Mod, 2=Pow, 3=Cat
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if left_va == 0u64 || right_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let alias = left_va == out_va || right_va == out_va
+    let f0 = alloc_var_buf(mut state)
+    let f1 = alloc_var_buf(mut state)
+    let res = alloc_var_buf(mut state)
+    if f0 == 0u64 || f1 == 0u64 || res == 0u64 {
+        free_scratch(mut state, f0)
+        free_scratch(mut state, f1)
+        free_scratch(mut state, res)
+        return E_OUTOFMEMORY
+    }
+    let in0 = left_va
+    let in1 = right_va
+    let status: i32 = S_OK
+    if port_guest_mem.GuestMemSys.rd_u16(in0) == VT_DISPATCH {
+        let hr = default_value(mut state, port_guest_mem.GuestMemSys.rd_u64(in0 + 8u64), LOCALE_USER_DEFAULT, f0)
+        if hr < 0i32 { status = hr } else { in0 = f0 }
+    }
+    if status == S_OK && port_guest_mem.GuestMemSys.rd_u16(in1) == VT_DISPATCH {
+        let hr = default_value(mut state, port_guest_mem.GuestMemSys.rd_u64(in1 + 8u64), LOCALE_USER_DEFAULT, f1)
+        if hr < 0i32 { status = hr } else { in1 = f1 }
+    }
+    if status == S_OK {
+        status = if mode == 3u8 {
+            variant_cat_inner(mut state, in0, in1, res)
+        } else {
+            variant_idiv_mod_pow(mut state, in0, in1, res, mode)
+        }
+    }
+    let _ = variant_clear_internal(mut state, f0)
+    let _ = variant_clear_internal(mut state, f1)
+    free_scratch(mut state, f0)
+    free_scratch(mut state, f1)
+    if status >= 0i32 {
+        if alias {
+            let ovt = port_guest_mem.GuestMemSys.rd_u16(out_va)
+            if ovt == VT_BSTR || ovt == VT_DISPATCH { let _ = variant_clear_internal(mut state, out_va) }
+        }
+        let _ = guest_copy(out_va, res, VARIANT_SIZE)
+    } else if !alias {
+        port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+    }
+    free_scratch(mut state, res)
+    status
+}
+
+priv fn var_cmp_as(
+    mut state: Oleaut32BState,
+    left_va: u64,
+    l: u16,
+    right_va: u64,
+    r: u16,
+    lcid: u32,
+    vt: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let a = alloc_var_buf(mut state)
+    let b = alloc_var_buf(mut state)
+    let inp = alloc_var_buf(mut state)
+    if a == 0u64 || b == 0u64 || inp == 0u64 {
+        free_scratch(mut state, a)
+        free_scratch(mut state, b)
+        free_scratch(mut state, inp)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_copy(inp, left_va, VARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(inp, l)
+    let ha = variant_change_type_ex(mut state, a, inp, lcid, 0u16, vt)
+    if ha < 0i32 {
+        free_scratch(mut state, a)
+        free_scratch(mut state, b)
+        free_scratch(mut state, inp)
+        return ha
+    }
+    let _ = guest_copy(inp, right_va, VARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(inp, r)
+    let hb = variant_change_type_ex(mut state, b, inp, lcid, 0u16, vt)
+    free_scratch(mut state, inp)
+    if hb < 0i32 {
+        free_scratch(mut state, a)
+        free_scratch(mut state, b)
+        return hb
+    }
+    let res = if vt == VT_DECIMAL {
+        var_dec_cmp(a, b)
+    } else if vt == VT_CY {
+        var_cy_cmp(
+            port_guest_mem.GuestMemSys.rd_u64(a + 8u64).cast_signed(),
+            port_guest_mem.GuestMemSys.rd_u64(b + 8u64).cast_signed(),
+        )
+    } else if vt == VT_I8 {
+        let x = port_guest_mem.GuestMemSys.rd_u64(a + 8u64).cast_signed()
+        let y = port_guest_mem.GuestMemSys.rd_u64(b + 8u64).cast_signed()
+        if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
+    } else if vt == VT_R4 {
+        let x = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(a + 8u64))
+        let y = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(b + 8u64))
+        if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
+    } else {
+        let x = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(a + 8u64))
+        let y = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(b + 8u64))
+        if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
+    }
+    free_scratch(mut state, a)
+    free_scratch(mut state, b)
+    res
+}
+
+/// `VarCmp(pvarLeft, pvarRight, lcid, dwFlags)` (ordinal 176).
+pub fn var_cmp(
+    mut state: Oleaut32BState,
+    left_va: u64,
+    right_va: u64,
+    lcid: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if left_va == 0u64 || right_va == 0u64 { return E_INVALIDARG }
+    let lt = port_guest_mem.GuestMemSys.rd_u16(left_va)
+    let rt = port_guest_mem.GuestMemSys.rd_u16(right_va)
+    let l = lt & VT_TYPEMASK
+    let r = rt & VT_TYPEMASK
+    if ((lt | rt) & ~(VT_TYPEMASK | VT_RESERVED)) != 0u16 || l > VT_INT || r > VT_I8 {
+        return DISP_E_BADVARTYPE
+    }
+    let pair: [u16; 2] = [l, r]
+    for vt in pair {
+        if vt == VT_I1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UI8
+            || vt == VT_DISPATCH || vt == VT_VARIANT || vt == VT_UNKNOWN || vt == 15u16
+        {
+            return DISP_E_TYPEMISMATCH
+        }
+    }
+    if pair_has(l, r, VT_ERROR) {
+        return if l == r { 1i32 } else { DISP_E_TYPEMISMATCH }
+    }
+    if pair_has(l, r, VT_NULL) { return 3i32 }
+    if l == VT_BSTR && r == VT_BSTR {
+        return var_bstr_cmp(
+            port_guest_mem.GuestMemSys.rd_u64(left_va + 8u64),
+            port_guest_mem.GuestMemSys.rd_u64(right_va + 8u64),
+            lcid,
+            flags,
+        )
+    }
+    if pair_has(l, r, VT_BSTR) {
+        let string = port_guest_mem.GuestMemSys.rd_u64((if l == VT_BSTR { left_va } else { right_va }) + 8u64)
+        let other = if l == VT_BSTR { right_va } else { left_va }
+        let svt = if l == VT_BSTR { lt } else { rt }
+        let ovt = if l == VT_BSTR { rt } else { lt }
+        let empty = string == 0u64 || port_guest_mem.GuestMemSys.rd_u16(string) == 0u16
+        let s_res = (svt & VT_RESERVED) != 0u16
+        let o_res = (ovt & VT_RESERVED) != 0u16
+        let order: i32 = if (ovt & VT_TYPEMASK) == VT_EMPTY {
+            if empty { 1i32 } else { 2i32 }
+        } else if !s_res && !o_res {
+            2i32
+        } else if s_res && !o_res {
+            let conv = alloc_var_buf(mut state)
+            if conv == 0u64 { return E_OUTOFMEMORY }
+            let hr = variant_change_type_ex(mut state, conv, other, lcid, 0u16, VT_BSTR)
+            if hr < 0i32 {
+                free_scratch(mut state, conv)
+                return hr
+            }
+            let cmp = var_bstr_cmp(string, port_guest_mem.GuestMemSys.rd_u64(conv + 8u64), lcid, flags)
+            let _ = variant_clear_internal(mut state, conv)
+            free_scratch(mut state, conv)
+            cmp
+        } else {
+            let .Ok(nva) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+            let nhr = if empty { -1i32 } else { number_from_string(mut state, string, lcid, 0u32, VT_R8, nva) }
+            let n = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(nva))
+            free_scratch(mut state, nva)
+            if nhr < 0i32 {
+                2i32
+            } else if s_res {
+                if n < 0.0f64 { 0i32 } else { 2i32 }
+            } else {
+                3i32
+            }
+        }
+        if order != 3i32 {
+            return if l != VT_BSTR && order >= 0i32 && order <= 2i32 { 2i32 - order } else { order }
+        }
+    }
+    let target: u16 = if pair_has(l, r, VT_DECIMAL) {
+        VT_DECIMAL
+    } else if pair_has(l, r, VT_BSTR) {
+        VT_R8
+    } else if pair_has(l, r, VT_R4) {
+        VT_R4
+    } else if pair_has(l, r, VT_R8) || pair_has(l, r, VT_DATE) {
+        VT_R8
+    } else if pair_has(l, r, VT_CY) {
+        VT_CY
+    } else {
+        VT_I8
+    }
+    let result = var_cmp_as(mut state, left_va, l, right_va, r, lcid, target)
+    if result == DISP_E_OVERFLOW && target != VT_R8 && target != VT_CY {
+        var_cmp_as(mut state, left_va, l, right_va, r, lcid, VT_R8)
+    } else {
+        result
+    }
+}

@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/numparse.rs (Wine 12.0-rc2,
+// include/oleauto.h and dlls/oleaut32/{variant.c,oleaut.c,tests/vartest.c,
+// tests/varformat.c}).
+// Copyright 1998 Jean-Claude Cote, 1999-2000 Marcus Meissner, 2003 Jon Griffiths,
+// 2005 Daniel Remenak, 2006 Google (Benjamin Arai), and the Wine project authors.
+
+/// `VarParseNumFromStr`, `VarNumFromParseNum`, and `GetAltMonthNames`.
+namespace win32_oleaut32_b
+
+priv const NP_LEADING_WHITE: u32 = 0x00001u32
+priv const NP_TRAILING_WHITE: u32 = 0x00002u32
+priv const NP_LEADING_PLUS: u32 = 0x00004u32
+priv const NP_TRAILING_PLUS: u32 = 0x00008u32
+priv const NP_LEADING_MINUS: u32 = 0x00010u32
+priv const NP_TRAILING_MINUS: u32 = 0x00020u32
+priv const NP_HEX_OCT: u32 = 0x00040u32
+priv const NP_PARENS: u32 = 0x00080u32
+priv const NP_DECIMAL: u32 = 0x00100u32
+priv const NP_THOUSANDS: u32 = 0x00200u32
+priv const NP_CURRENCY: u32 = 0x00400u32
+priv const NP_EXPONENT: u32 = 0x00800u32
+priv const NP_USE_ALL: u32 = 0x01000u32
+priv const NP_NEG: u32 = 0x10000u32
+priv const NP_INEXACT: u32 = 0x20000u32
+priv const NP_MAX_DIGITS: u64 = 1024u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct NumParse {
+    count: i32 = 0i32
+    allowed: u32 = 0u32
+    flags: u32 = 0u32
+    used: i32 = 0i32
+    shift: i32 = 0i32
+    power: i32 = 0i32
+}
+
+priv struct NumSymbols {
+    minus: u16
+    plus: u16
+    decimal: u16
+    group: u16
+    money_decimal: u16
+    money_group: u16
+    currency: Vec<u16>
+}
+
+priv fn first_u16(s: str) -> u16 {
+    let u = str_to_utf16_units(s)
+    if u.is_empty() { 0u16 } else { u[0u64] }
+}
+
+priv fn num_symbols_new(
+    mut state: Oleaut32BState,
+    lcid: u32,
+    flags: u32,
+) -> Result<NumSymbols, i32> needs { Oleaut32BHost } {
+    let loc = match automation_locale(mut state, lcid) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let nls = flags & LOCALE_NOUSEROVERRIDE
+    let decimal = first_u16(locale_value(loc, nls | 0x0Eu32, "."))
+    let group_raw = first_u16(locale_value(loc, nls | 0x0Fu32, ""))
+    let group = if decimal == group_raw { 0u16 } else { group_raw }
+    .Ok(NumSymbols {
+        minus: first_u16(locale_value(loc, nls | 0x51u32, "-"))
+        plus: first_u16(locale_value(loc, nls | 0x50u32, "+"))
+        decimal
+        group
+        money_decimal: first_u16(locale_value(loc, nls | 0x16u32, ""))
+        money_group: first_u16(locale_value(loc, nls | 0x17u32, ","))
+        currency: str_to_utf16_units(locale_value(loc, nls | 0x14u32, "$"))
+    })
+}
+
+priv fn sym_decimal_flags(sym: NumSymbols, c: u16) -> u32 {
+    if c == sym.decimal && sym.decimal != 0u16 {
+        NP_DECIMAL
+    } else if c == sym.money_decimal && sym.money_decimal != 0u16 {
+        NP_DECIMAL | NP_CURRENCY
+    } else {
+        0u32
+    }
+}
+
+priv fn sym_group_flags(sym: NumSymbols, c: u16) -> u32 {
+    if sym.group != 0u16 && (c == sym.group || ((sym.group == 0xA0u16 || sym.group == 0x202Fu16) && (c == 0x20u16 || c == 0xA0u16))) {
+        NP_THOUSANDS
+    } else if sym.money_group != 0u16 && c == sym.money_group {
+        NP_THOUSANDS | NP_CURRENCY
+    } else {
+        0u32
+    }
+}
+
+priv fn u16_slice_starts_with(text: [u16], pos: u64, pat: [u16]) -> bool {
+    if pat.is_empty() || pos + pat.len() > text.len() { return false }
+    for i in 0u64..pat.len() {
+        if text[pos + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn u16_digit(c: u16, radix: u32) -> Option<u8> {
+    let d: u32 = if c >= 48u16 && c <= 57u16 {
+        (c - 48u16).to_u32()
+    } else if c >= 65u16 && c <= 90u16 {
+        (c - 55u16).to_u32()
+    } else if c >= 97u16 && c <= 122u16 {
+        (c - 87u16).to_u32()
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d.to_u8()) } else { .None }
+}
+
+priv fn parse_num_inner(
+    text: [u16],
+    sym: NumSymbols,
+    mut np: NumParse,
+    mut digits: Vec<u8>,
+    limit: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if text.len() > i32_max_val().to_u64() { return DISP_E_OVERFLOW }
+    let allowed = np.allowed
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text[i]
+        let group = sym_group_flags(sym, c)
+        if (allowed & NP_DECIMAL) != 0u32 && sym_decimal_flags(sym, c) != 0u32 { break }
+        if (allowed & NP_LEADING_WHITE) != 0u32 && is_unicode_ws(c.to_u32()) {
+            np.flags = np.flags | NP_LEADING_WHITE
+        } else if group != 0u32 && (allowed & group) == group {
+            return DISP_E_TYPEMISMATCH
+        } else if (allowed & ~np.flags & NP_LEADING_PLUS) != 0u32 && c == sym.plus {
+            np.flags = np.flags | NP_LEADING_PLUS
+        } else if (allowed & ~np.flags & NP_LEADING_MINUS) != 0u32 && c == sym.minus {
+            np.flags = np.flags | NP_LEADING_MINUS | NP_NEG
+        } else if (allowed & ~np.flags & NP_CURRENCY) != 0u32 && u16_slice_starts_with(text, i, sym.currency.view_of()) {
+            np.flags = np.flags | NP_CURRENCY
+            i += sym.currency.len()
+            continue
+        } else if (allowed & ~np.flags & NP_PARENS) != 0u32 && c == 40u16 {
+            np.flags = np.flags | NP_PARENS
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if (allowed & NP_HEX_OCT) != 0u32 && (np.flags & NP_CURRENCY) == 0u32 && i < text.len() && text[i] == 38u16 {
+        if i + 1u64 < text.len() {
+            let nxt = text[i + 1u64]
+            if nxt == 0x48u16 || nxt == 0x68u16 { np.shift = 4i32 }
+            else if nxt == 0x4Fu16 || nxt == 0x6Fu16 { np.shift = 3i32 }
+        }
+        if np.shift != 0i32 {
+            np.flags = np.flags | NP_HEX_OCT
+            i += 2u64
+        }
+    }
+    let radix: u32 = if np.shift == 0i32 { 10u32 } else { 1u32 << np.shift.to_u32() }
+    let saw_zero = false
+    let truncated = false
+    let power: i64 = 0i64
+    while i < text.len() {
+        let c = text[i]
+        let group = sym_group_flags(sym, c)
+        let point = sym_decimal_flags(sym, c)
+        if u16_digit(c, radix) is .Some(d) {
+            if np.count == 0i32 && d == 0u8 {
+                saw_zero = true
+                if (np.flags & NP_DECIMAL) != 0u32 { power -= 1i64 }
+            } else if np.count.to_u64() == limit {
+                if np.shift != 0i32 { return DISP_E_OVERFLOW }
+                truncated = true
+                if (np.flags & NP_DECIMAL) == 0u32 { power += 1i64 }
+                if d != 0u8 { np.flags = np.flags | NP_INEXACT }
+            } else {
+                digits.push(d)
+                np.count += 1i32
+                if (np.flags & NP_DECIMAL) != 0u32 { power -= 1i64 }
+            }
+        } else if np.shift != 0i32 {
+            break
+        } else if group != 0u32 && (allowed & group) == group && (np.count != 0i32 || saw_zero) {
+            np.flags = np.flags | group
+        } else if point != 0u32 && (allowed & ~np.flags & NP_DECIMAL) != 0u32 {
+            np.flags = np.flags | point
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if np.count == 0i32 && saw_zero {
+        digits.push(0u8)
+        np.count = 1i32
+    }
+    if (allowed & NP_EXPONENT) != 0u32 && (np.flags & (NP_HEX_OCT | NP_CURRENCY)) == 0u32 && i < text.len() {
+        let ec = text[i]
+        if ec == 0x45u16 || ec == 0x65u16 {
+            np.flags = np.flags | NP_EXPONENT
+            i += 1u64
+            let negative = i < text.len() && text[i] == sym.minus
+            if negative || (i < text.len() && text[i] == sym.plus) { i += 1u64 }
+            let start = i
+            let exp: i64 = 0i64
+            while i < text.len() {
+                let .Some(d) = u16_digit(text[i], 10u32) else { break }
+                let .Some(e10) = checked_mul_i64(exp, 10i64) else { return DISP_E_OVERFLOW }
+                let .Some(en) = checked_add_i64(e10, d.to_i64()) else { return DISP_E_OVERFLOW }
+                exp = en
+                i += 1u64
+            }
+            if i == start {
+                np.used = i.to_i32()
+                return DISP_E_TYPEMISMATCH
+            }
+            let .Some(pn) = checked_add_i64(power, if negative { -exp } else { exp }) else {
+                return DISP_E_OVERFLOW
+            }
+            power = pn
+        }
+    }
+    let written = np.count.to_u64()
+    if np.shift == 0i32 && !truncated {
+        while np.count > 1i32 && digits[(np.count - 1i32).to_u64()] == 0u8 {
+            np.count -= 1i32
+            let .Some(pn) = checked_add_i64(power, 1i64) else { return DISP_E_OVERFLOW }
+            power = pn
+        }
+    }
+    if power < -2147483648i64 || power > 2147483647i64 { return DISP_E_OVERFLOW }
+    np.power = power.to_i32()
+    for k in 0u64..written {
+        port_guest_mem.GuestMemSys.wr_u8(out_va + k, digits[k])
+    }
+    let unclosed = (np.flags & NP_PARENS) != 0u32
+    while i < text.len() {
+        let c = text[i]
+        let group = sym_group_flags(sym, c)
+        if group != 0u32 {
+            if (allowed & group) != group || np.shift != 0i32 { break }
+            np.flags = np.flags | group
+        } else if (allowed & NP_TRAILING_WHITE) != 0u32 && is_unicode_ws(c.to_u32()) {
+            np.flags = np.flags | NP_TRAILING_WHITE
+        } else if (allowed & NP_TRAILING_PLUS) != 0u32 && (np.flags & NP_LEADING_PLUS) == 0u32 && c == sym.plus {
+            np.flags = np.flags | NP_TRAILING_PLUS
+        } else if (allowed & NP_TRAILING_MINUS) != 0u32 && (np.flags & NP_LEADING_MINUS) == 0u32 && c == sym.minus {
+            np.flags = np.flags | NP_TRAILING_MINUS | NP_NEG
+        } else if unclosed && c == 41u16 {
+            np.flags = np.flags | NP_NEG
+            unclosed = false
+        } else if (allowed & NP_CURRENCY) != 0u32 && np.shift == 0i32 && u16_slice_starts_with(text, i, sym.currency.view_of()) {
+            np.flags = np.flags | NP_CURRENCY
+            i += sym.currency.len()
+            continue
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if unclosed {
+        np.used = i.to_i32()
+        return DISP_E_TYPEMISMATCH
+    }
+    if np.count == 0i32 || ((allowed & NP_USE_ALL) != 0u32 && i != text.len()) {
+        return DISP_E_TYPEMISMATCH
+    }
+    np.used = i.to_i32()
+    S_OK
+}
+
+/// `VarParseNumFromStr(strIn, lcid, dwFlags, pnumprs, rgbDig)` (ordinal 46).
+pub fn var_parse_num_from_str(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    lcid: u32,
+    flags: u32,
+    info_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_accessible(info_va, 24u64, true) || !is_accessible(info_va, 24u64, false) || out_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let capacity = port_guest_mem.GuestMemSys.rd_u32(info_va).cast_signed()
+    let np = NumParse { allowed: port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64) }
+    let hr: i32 = if in_va == 0u64 {
+        DISP_E_TYPEMISMATCH
+    } else if capacity <= 0i32 {
+        E_INVALIDARG
+    } else {
+        match num_symbols_new(mut state, lcid, flags) {
+            .Err(e) => e
+            .Ok(sym) => {
+                let cap64 = capacity.to_u64()
+                let limit = if cap64 < NP_MAX_DIGITS { cap64 } else { NP_MAX_DIGITS }
+                if !is_accessible(out_va, limit, true) {
+                    E_INVALIDARG
+                } else if read_wide_z_units(in_va, DEFAULT_MAX_STR_LEN) is .Some(input) {
+                    let digits: Vec<u8> = Vec.with_capacity(limit)
+                    parse_num_inner(input.view_of(), sym, mut np, mut digits, limit, out_va)
+                } else {
+                    E_INVALIDARG
+                }
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(info_va, np.count.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 4u64, np.allowed)
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 8u64, np.flags)
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 12u64, np.used.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 16u64, np.shift.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 20u64, np.power.cast_unsigned())
+    hr
+}
+
+@derive(Copy)
+priv enum ParsedNum {
+    Scalar(u16, u64)
+    Decimal(DecVal)
+}
+
+priv fn np_rounded_u128(digits: [u8], power: i64) -> Option<U128> {
+    let point = digits.len().to_i64() + power
+    if point < 0i64 { return .Some(U128_ZERO) }
+    let split = if point.to_u64() < digits.len() { point.to_u64() } else { digits.len() }
+    let n = U128_ZERO
+    for i in 0u64..split {
+        let .Some(m) = u128_checked_mul_u64(n, 10u64) else { return .None }
+        let .Some(a) = u128_checked_add(m, u128_from_u64(digits[i].to_u64())) else { return .None }
+        n = a
+    }
+    if !u128_is_zero(n) && power > 0i64 {
+        if power > 38i64 { return .None }
+        let .Some(p10) = u128_pow10(power.to_u32()) else { return .None }
+        return u128_checked_mul_u128(n, p10)
+    }
+    if split < digits.len() {
+        let first = digits[split]
+        let tail_nz = for i in (split + 1u64)..digits.len() {
+            if digits[i] != 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if first > 5u8 || (first == 5u8 && ((n.lo & 1u64) != 0u64 || tail_nz)) {
+            return u128_checked_add(n, U128_ONE)
+        }
+    }
+    .Some(n)
+}
+
+priv fn np_select_int(mag: U128, raw_neg: bool, bit_pattern: bool, types: u32) -> Option<ParsedNum> {
+    if mag.hi != 0u64 { return .None }
+    let n = mag.lo
+    let neg = raw_neg && n != 0u64
+    let specs: [(u16, u16, u32); 4] = [
+        (VT_I1, VT_UI1, 8u32)
+        (VT_I2, VT_UI2, 16u32)
+        (VT_I4, VT_UI4, 32u32)
+        (VT_I8, VT_UI8, 64u32)
+    ]
+    for sp in specs {
+        let signed = sp.0
+        let unsigned = sp.1
+        let width = sp.2
+        if width < 64u32 && n >= (1u64 << width.to_u64()) { continue }
+        let half: u64 = 1u64 << (width - 1u32).to_u64()
+        let s_bit = 1u32 << signed.to_u32()
+        let u_bit = 1u32 << unsigned.to_u32()
+        let fits_signed = bit_pattern || n < half || (neg && n == half)
+        if (types & s_bit) != 0u32 && fits_signed {
+            let out = if neg { std.u64.wrapping_neg(n) } else { n }
+            return .Some(.Scalar(signed, out))
+        }
+        if !neg && (types & u_bit) != 0u32 {
+            return .Some(.Scalar(unsigned, n))
+        }
+    }
+    .None
+}
+
+priv fn np_select_real(value: f64, types: u32) -> Option<ParsedNum> {
+    if !std.f64.is_finite(value) { return .None }
+    let r4_bit = 1u32 << VT_R4.to_u32()
+    let r8_bit = 1u32 << VT_R8.to_u32()
+    let min_sub = std.f32.from_bits(1u32).to_f64()
+    let av = std.f64.abs(value)
+    if (types & r4_bit) != 0u32 && (value == 0.0f64 || (av >= min_sub && av <= std.f32.MAX.to_f64())) {
+        return .Some(.Scalar(VT_R4, std.f32.to_bits(value.to_f32()).to_u64()))
+    }
+    if (types & r8_bit) != 0u32 {
+        return .Some(.Scalar(VT_R8, std.f64.to_bits(value)))
+    }
+    .None
+}
+
+priv fn np_from_radix(digits: [u8], shift: i32, types: u32) -> Option<ParsedNum> {
+    let n: u64 = 0u64
+    let mul = 1u64 << shift.to_u64()
+    for d in digits {
+        let .Some(m) = checked_mul64(n, mul) else { return .None }
+        let .Some(a) = checked_add64(m, d.to_u64()) else { return .None }
+        n = a
+    }
+    if np_select_int(u128_from_u64(n), false, true, types) is .Some(v) { return .Some(v) }
+    if (types & (1u32 << VT_DECIMAL.to_u32())) != 0u32 {
+        return .Some(.Decimal(dec_from_u64(n)))
+    }
+    let val = if n <= 0x7FFF_FFFFu64 {
+        n.to_f64()
+    } else if n == 0x8000_0000u64 {
+        -2147483648.0f64
+    } else {
+        return .None
+    }
+    np_select_real(val, types)
+}
+
+priv fn np_from_decimal(digits: [u8], power: i64, negative: bool, types: u32) -> Option<ParsedNum> {
+    let real_bits = (1u32 << VT_R4.to_u32()) | (1u32 << VT_R8.to_u32()) | (1u32 << VT_CY.to_u32())
+    let dec_bit = 1u32 << VT_DECIMAL.to_u32()
+    if power >= 0i64 || (types & (real_bits | dec_bit)) == 0u32 {
+        if np_rounded_u128(digits, power) is .Some(mag) {
+            if np_select_int(mag, negative, false, types) is .Some(v) { return .Some(v) }
+        }
+    }
+    if (types & ((1u32 << VT_R4.to_u32()) | (1u32 << VT_R8.to_u32()))) != 0u32 {
+        let text = if negative { "-" } else { "" }
+        for d in digits { std.text.push_byte(mut text, (48u8 + d) & 127u8) }
+        std.text.push_byte(mut text, 101u8) // 'e'
+        std.text.push_i64(mut text, power)
+        if (try std.num.parse_f64(text)) is .Ok(fv) {
+            if np_select_real(fv, types) is .Some(v) { return .Some(v) }
+        }
+    }
+    if (types & (1u32 << VT_CY.to_u32())) != 0u32 {
+        if np_rounded_u128(digits, power + 4i64) is .Some(mag) {
+            if np_select_int(mag, negative, false, 1u32 << VT_I8.to_u32()) is .Some(.Scalar(_, bits)) {
+                return .Some(.Scalar(VT_CY, bits))
+            }
+        }
+    }
+    if (types & dec_bit) != 0u32 {
+        let npow = -power
+        let hi: i64 = if npow < 0i64 { 0i64 } else if npow > 28i64 { 28i64 } else { npow }
+        let sc = hi
+        while sc >= 0i64 {
+            if np_rounded_u128(digits, power + sc) is .Some(mant) {
+                if u128_cmp(mant, DEC_MAX_MANTISSA) <= 0i32 {
+                    return .Some(.Decimal(DecVal { neg: negative, scale: sc.to_u8(), mantissa: mant }))
+                }
+            }
+            sc -= 1i64
+        }
+    }
+    .None
+}
+
+/// `VarNumFromParseNum(pnumprs, rgbDig, dwVtBits, pvar)` (ordinal 47).
+pub fn var_num_from_parse_num(
+    info_va: u64,
+    in_va: u64,
+    types: u32,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_accessible(info_va, 24u64, false) || in_va == 0u64 || !is_accessible(dst_va, VARIANT_SIZE, true) {
+        return E_INVALIDARG
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u32(info_va).cast_signed()
+    let shift = port_guest_mem.GuestMemSys.rd_u32(info_va + 16u64).cast_signed()
+    if count <= 0i32 || (shift != 0i32 && shift != 3i32 && shift != 4i32) { return E_INVALIDARG }
+    let c64 = count.to_u64()
+    if c64 > NP_MAX_DIGITS { return DISP_E_OVERFLOW }
+    if !is_accessible(in_va, c64, false) { return E_INVALIDARG }
+    let .Some(digits) = guest_read_vec(in_va, c64) else { return E_INVALIDARG }
+    let radix: u8 = if shift == 0i32 { 10u8 } else { (1u32 << shift.to_u32()).to_u8() }
+    for d in digits.view_of() {
+        if d >= radix { return E_INVALIDARG }
+    }
+    let val = if shift == 0i32 {
+        let power = port_guest_mem.GuestMemSys.rd_u32(info_va + 20u64).cast_signed().to_i64()
+        let flags = port_guest_mem.GuestMemSys.rd_u32(info_va + 8u64)
+        np_from_decimal(digits.view_of(), power, (flags & NP_NEG) != 0u32, types)
+    } else {
+        np_from_radix(digits.view_of(), shift, types)
+    }
+    match val {
+        .None => DISP_E_OVERFLOW
+        .Some(.Decimal(d)) => {
+            port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_DECIMAL)
+            dec_write_standalone(d, dst_va)
+            S_OK
+        }
+        .Some(.Scalar(tag, bits)) => {
+            port_guest_mem.GuestMemSys.wr_u16(dst_va, tag)
+            if tag == VT_I1 || tag == VT_UI1 {
+                port_guest_mem.GuestMemSys.wr_u8(dst_va + 8u64, (bits & 0xFFu64).to_u8())
+            } else if tag == VT_I2 || tag == VT_UI2 {
+                port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, (bits & 0xFFFFu64).to_u16())
+            } else if tag == VT_I4 || tag == VT_UI4 || tag == VT_R4 {
+                port_guest_mem.GuestMemSys.wr_u32(dst_va + 8u64, (bits & 0xFFFF_FFFFu64).to_u32())
+            } else {
+                port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, bits)
+            }
+            S_OK
+        }
+    }
+}
+
+priv fn alloc_month_table(mut state: Oleaut32BState, names: [str; 12]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.destroyed { return 0u64 }
+    let .Ok(tbl) = (try state.heap.alloc(0u32, 13u64 * 8u64)) else { return 0u64 }
+    for i in 0u64..12u64 {
+        let s_va = alloc_wide_z_str_scratch(mut state, names[i])
+        port_guest_mem.GuestMemSys.wr_u64(tbl + i * 8u64, s_va)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(tbl + 12u64 * 8u64, 0u64)
+    tbl
+}
+
+/// `GetAltMonthNames(lcid, prgp)` (ordinal 332).
+pub fn get_alt_month_names(
+    mut state: Oleaut32BState,
+    lcid: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
+    let lang = lcid & 0x3FFu32
+    let tbl: u64 = if lang == 0x01u32 {
+        if state.alt_month_arabic_va == 0u64 {
+            let names: [str; 12] = [
+                "\u{0645}\u{062D}\u{0631}\u{0645}"
+                "\u{0635}\u{0641}\u{0631}"
+                "\u{0631}\u{0628}\u{064A}\u{0639} \u{0627}\u{0644}\u{0627}\u{0648}\u{0644}"
+                "\u{0631}\u{0628}\u{064A}\u{0639} \u{0627}\u{0644}\u{062B}\u{0627}\u{0646}\u{064A}"
+                "\u{062C}\u{0645}\u{0627}\u{062F}\u{0649} \u{0627}\u{0644}\u{0627}\u{0648}\u{0644}\u{0649}"
+                "\u{062C}\u{0645}\u{0627}\u{062F}\u{0649} \u{0627}\u{0644}\u{062B}\u{0627}\u{0646}\u{064A}\u{0629}"
+                "\u{0631}\u{062C}\u{0628}"
+                "\u{0634}\u{0639}\u{0628}\u{0627}\u{0646}"
+                "\u{0631}\u{0645}\u{0636}\u{0627}\u{0646}"
+                "\u{0634}\u{0648}\u{0627}\u{0643}"
+                "\u{0630}\u{0648} \u{0627}\u{0644}\u{0642}\u{0639}\u{062F}\u{0629}"
+                "\u{0630}\u{0648} \u{0627}\u{0644}\u{062D}\u{062C}\u{0629}"
+            ]
+            state.alt_month_arabic_va = alloc_month_table(mut state, names)
+        }
+        state.alt_month_arabic_va
+    } else if lang == 0x15u32 {
+        if state.alt_month_polish_va == 0u64 {
+            let names: [str; 12] = [
+                "stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca"
+                "lipca", "sierpnia", "wrze\u{015B}nia", "pa\u{017A}dziernika", "listopada", "grudnia"
+            ]
+            state.alt_month_polish_va = alloc_month_table(mut state, names)
+        }
+        state.alt_month_polish_va
+    } else if lang == 0x19u32 {
+        if state.alt_month_russian_va == 0u64 {
+            let names: [str; 12] = [
+                "\u{044F}\u{043D}\u{0432}\u{0430}\u{0440}\u{044F}"
+                "\u{0444}\u{0435}\u{0432}\u{0440}\u{0430}\u{043B}\u{044F}"
+                "\u{043C}\u{0430}\u{0440}\u{0442}\u{0430}"
+                "\u{0430}\u{043F}\u{0440}\u{0435}\u{043B}\u{044F}"
+                "\u{043C}\u{0430}\u{044F}"
+                "\u{0438}\u{044E}\u{043D}\u{044F}"
+                "\u{0438}\u{044E}\u{043B}\u{044F}"
+                "\u{0430}\u{0432}\u{0433}\u{0443}\u{0441}\u{0442}\u{0430}"
+                "\u{0441}\u{0435}\u{043D}\u{0442}\u{044F}\u{0431}\u{0440}\u{044F}"
+                "\u{043E}\u{043A}\u{0442}\u{044F}\u{0431}\u{0440}\u{044F}"
+                "\u{043D}\u{043E}\u{044F}\u{0431}\u{0440}\u{044F}"
+                "\u{0434}\u{0435}\u{043A}\u{0430}\u{0431}\u{0440}\u{044F}"
+            ]
+            state.alt_month_russian_va = alloc_month_table(mut state, names)
+        }
+        state.alt_month_russian_va
+    } else {
+        0u64
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, tbl)
+    S_OK
+}

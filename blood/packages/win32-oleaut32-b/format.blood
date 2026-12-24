@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/format.rs (Wine 12.0-rc2
+// dlls/oleaut32/{varformat.c,oleaut32.spec} and include/oleauto.h; week
+// numbering follows dlls/vbscript/global.c).
+// Copyright 2003 Jon Griffiths, 2008 Damjan Jovanovic, 2011 Jacek Caban for
+// CodeWeavers.
+
+/// OLE Automation formatting routines (`VarTokenizeFormatString`,
+/// `VarFormatFromTokens`, `VarFormat`, `VarFormatDateTime`, `VarFormatNumber`,
+/// `VarFormatPercent`, `VarFormatCurrency`).
+namespace win32_oleaut32_b
+
+priv fn fmt_convert_to_bstr(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    lcid: u32,
+    flags: u16,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let tmp = alloc_var_buf(mut state)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = variant_change_type_ex(mut state, tmp, in_va, lcid, flags, VT_BSTR)
+    let bstr = guest_rd_u64(tmp + 8u64) ?? 0u64
+    free_scratch(mut state, tmp)
+    if hr < 0i32 { .Err(hr) } else { .Ok(bstr) }
+}
+
+priv fn fmt_text_input(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    lcid: u32,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let bstr = match fmt_convert_to_bstr(mut state, in_va, lcid, 4u16) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(hr)
+    }
+    let units = read_bstr_units(bstr)
+    free_bstr(mut state, bstr)
+    .Ok(move units)
+}
+
+priv fn fmt_push_str_u16(mut out: Vec<u16>, s: str) {
+    let u = str_to_utf16_units(s)
+    for c in u { out.push(c) }
+}
+
+priv fn fmt_render_string(
+    spec: FmtSpec,
+    mut input: Vec<u16>,
+    loc: ResolvedLocale,
+) -> Result<Vec<u16>, i32> needs { Oleaut32BHost } {
+    let want: u64 = if input.is_empty() { 1u64 } else { 0u64 }
+    let .Ok(sidx) = fmt_pick_section_idx(spec, want) else { return .Err(E_INVALIDARG) }
+    let .Some(.Some(sec)) = spec.sections.get_view(sidx) else { return .Err(E_INVALIDARG) }
+    let upper = (sec.flags & (FMT_UPPER | FMT_LOWER)) == FMT_UPPER
+    for unit in mut input {
+        unit = nls_case_map_unit(loc, unit, upper)
+    }
+    let pos: u64 = 0u64
+    let blanks = if sec.whole > input.len() { sec.whole - input.len() } else { 0u64 }
+    let out: Vec<u16> = Vec.new()
+    for p_idx in 0u64..sec.parts.len() {
+        match sec.parts[p_idx] {
+            .Text(lit) => {
+                for c in lit { out.push(c) }
+            }
+            .Field(code, count, _) => {
+                let n = count.to_u64()
+                if code == TOK_SPACE {
+                    let pad = if n < blanks { n } else { blanks }
+                    blanks -= pad
+                    n -= pad
+                    for _ in 0u64..pad { out.push(32u16) }
+                }
+                let avail = input.len() - pos
+                let copied = if n < avail { n } else { avail }
+                for k in 0u64..copied { out.push(input[pos + k]) }
+                pos += copied
+                if code == TOK_SPACE {
+                    for _ in 0u64..(n - copied) { out.push(32u16) }
+                }
+            }
+        }
+    }
+    while pos < input.len() {
+        out.push(input[pos])
+        pos += 1u64
+    }
+    .Ok(move out)
+}
+
+priv struct FmtNumber {
+    negative: bool
+    digits: Vec<u8>
+    point: i64
+}
+
+priv fn fmt_parse_number(
+    mut state: Oleaut32BState,
+    text: str,
+    lcid: u32,
+) -> Result<FmtNumber, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let normalized = match normalize_automation_number(mut state, text, lcid) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    if parse_ole_radix_i64(normalized) is .Some(rad_res) {
+        match rad_res {
+            .Ok(v) => {
+                let ns = ""
+                std.text.push_i64(mut ns, v)
+                normalized = ns
+            }
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let negative = normalized.starts_with("-")
+    let mag_start: u64 = if negative { 1u64 } else { 0u64 }
+    let e_pos: Option<u64> = .None
+    for i in mag_start..normalized.len() {
+        let b = normalized.byte(i)
+        if b == 101u8 || b == 69u8 {
+            e_pos = .Some(i)
+            break
+        }
+    }
+    let mant_end = e_pos ?? normalized.len()
+    let power: i64 = 0i64
+    if e_pos is .Some(ep) {
+        let exp_str = normalized[(ep + 1u64)..normalized.len()].clone()
+        let ev_opt: Option<i64> = try std.num.parse_i64(exp_str)
+        let .Some(ev) = ev_opt else { return .Err(DISP_E_OVERFLOW) }
+        if ev < i32_min_val().to_i64() || ev > i32_max_val().to_i64() {
+            return .Err(DISP_E_OVERFLOW)
+        }
+        power = ev
+    }
+    let before = mant_end - mag_start
+    let digits: Vec<u8> = Vec.new()
+    for i in mag_start..mant_end {
+        let b = normalized.byte(i)
+        if b == 46u8 && before == mant_end - mag_start {
+            before = i - mag_start
+        } else if b >= 48u8 && b <= 57u8 {
+            digits.push(b)
+        }
+    }
+    let start: u64 = 0u64
+    while start < digits.len() && digits[start] == 48u8 {
+        start += 1u64
+    }
+    if start >= digits.len() {
+        return .Ok(FmtNumber { negative: false, digits: Vec.new(), point: 0i64 })
+    }
+    let trimmed = digits.slice(start, digits.len())
+    let point = before.to_i64() - start.to_i64() + power
+    .Ok(FmtNumber { negative, digits: move trimmed, point })
+}
+
+priv fn fmt_round_number(
+    num: FmtNumber,
+    sec: FmtSection,
+) -> Result<(Vec<u8>, Vec<u8>, i64), i32> {
+    let sci = (sec.flags & FMT_SCIENTIFIC) != 0u8
+    let point = num.point
+    if (sec.flags & FMT_PERCENT) != 0u8 && !num.digits.is_empty() {
+        point += 2i64
+    }
+    let exponent: i64 = 0i64
+    if sci && !num.digits.is_empty() {
+        exponent = point - sec.whole.to_i64()
+        point = sec.whole.to_i64()
+    }
+    if point > 311i64 { return .Err(DISP_E_OVERFLOW) }
+    let whole: u64 = if point > 0i64 { point.to_u64() } else { 0u64 }
+    let total = whole + sec.fractional + 1u64
+    let scaled: Vec<u8> = Vec.with_capacity(total)
+    scaled.resize_u8(total, 48u8)
+    let shift: u64 = if point < 0i64 { (-point).to_u64() } else { 0u64 }
+    let k: u64 = 0u64
+    while shift + k < scaled.len() && k < num.digits.len() {
+        scaled[shift + k] = num.digits[k]
+        k += 1u64
+    }
+    let round_up = if !scaled.is_empty() {
+        let last = scaled[scaled.len() - 1u64]
+        scaled.truncate(scaled.len() - 1u64)
+        last >= 53u8
+    } else {
+        false
+    }
+    if round_up {
+        let carry = true
+        let ri = scaled.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            if scaled[ri] < 57u8 {
+                scaled[ri] = scaled[ri] + 1u8
+                carry = false
+                break
+            }
+            scaled[ri] = 48u8
+        }
+        if carry {
+            if sci {
+                if !scaled.is_empty() { scaled[0u64] = 49u8 }
+                exponent += 1i64
+            } else {
+                let ns: Vec<u8> = Vec.with_capacity(scaled.len() + 1u64)
+                ns.push(49u8)
+                for b in scaled { ns.push(b) }
+                scaled = move ns
+                whole += 1u64
+            }
+        }
+    }
+    let frac = scaled.slice(whole, scaled.len())
+    scaled.truncate(whole)
+    while frac.len() > sec.min_fractional && frac[frac.len() - 1u64] == 48u8 {
+        frac.truncate(frac.len() - 1u64)
+    }
+    let pad = if sec.min_whole > scaled.len() { sec.min_whole - scaled.len() } else { 0u64 }
+    let padded: Vec<u8> = Vec.with_capacity(pad + scaled.len())
+    for _ in 0u64..pad { padded.push(48u8) }
+    for b in scaled { padded.push(b) }
+    .Ok((move padded, move frac, exponent))
+}
+
+priv fn fmt_render_number(
+    mut state: Oleaut32BState,
+    spec: FmtSpec,
+    num: FmtNumber,
+    empty: bool,
+    loc: ResolvedLocale,
+) -> Result<Vec<u16>, i32> needs { Oleaut32BHost } {
+    let index: u64 = if empty {
+        3u64
+    } else if num.negative {
+        1u64
+    } else if num.digits.is_empty() {
+        2u64
+    } else {
+        0u64
+    }
+    let .Ok(sidx) = fmt_pick_section_idx(spec, index) else { return .Err(E_INVALIDARG) }
+    let has_neg_sec = spec.sections[1u64].is_some()
+    let .Some(.Some(sec)) = spec.sections.get_view(sidx) else { return .Err(E_INVALIDARG) }
+    let sign = num.negative && !has_neg_sec
+    let (whole, frac, exponent) = match fmt_round_number(num, sec) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let ipos: u64 = 0u64
+    let dpos: u64 = 0u64
+    let remaining = sec.whole
+    let after_point = false
+    let use_group = (sec.flags & FMT_GROUP) != 0u8
+    let group_str = if use_group { locale_value(loc, 0x0Fu32, ",") } else { "" }
+    let out: Vec<u16> = Vec.new()
+    for p_idx in 0u64..sec.parts.len() {
+        let code: u8 = 0u8
+        let n: u64 = 0u64
+        match sec.parts[p_idx] {
+            .Text(lit) => {
+                for c in lit { out.push(c) }
+                continue
+            }
+            .Field(c, nv, _) => {
+                code = c
+                n = nv.to_u64()
+            }
+        }
+        if sign && (code == TOK_ZERO || code == TOK_OPTIONAL || code == TOK_DECIMAL) {
+            fmt_push_str_u16(mut out, locale_value(loc, 0x51u32, "-"))
+            sign = false
+        }
+        if code == TOK_DECIMAL {
+            fmt_push_str_u16(mut out, locale_value(loc, 0x0Eu32, "."))
+            after_point = true
+        } else if code == TOK_CURRENCY {
+            fmt_push_str_u16(mut out, locale_value(loc, 0x14u32, "$"))
+        } else if (code == TOK_ZERO || code == TOK_OPTIONAL) && after_point {
+            let avail = frac.len() - dpos
+            let take = if n < avail { n } else { avail }
+            for k in 0u64..take { out.push(frac[dpos + k].to_u16()) }
+            dpos += take
+        } else if code == TOK_ZERO || code == TOK_OPTIONAL {
+            remaining -= n
+            while (whole.len() - ipos) > remaining {
+                out.push(whole[ipos].to_u16())
+                ipos += 1u64
+                let left = whole.len() - ipos
+                if use_group && left > 0u64 && (left % 3u64) == 0u64 {
+                    fmt_push_str_u16(mut out, group_str)
+                }
+            }
+        } else if code >= TOK_E_PLUS && code <= TOK_SMALL_E_MINUS {
+            out.push(if code < TOK_SMALL_E_PLUS { 69u16 } else { 101u16 })
+            if exponent < 0i64 {
+                out.push(45u16)
+            } else if code == TOK_E_PLUS || code == TOK_SMALL_E_PLUS {
+                out.push(43u16)
+            }
+            let es = ""
+            push_u64_padded(mut es, std.i64.unsigned_abs(exponent), n)
+            fmt_push_str_u16(mut out, es)
+        } else if code >= TOK_TRUE_FALSE && code <= TOK_ON_OFF {
+            let style = if code == TOK_YES_NO {
+                VAR_BOOLYESNO
+            } else if code == TOK_ON_OFF {
+                VAR_BOOLONOFF
+            } else {
+                VAR_LOCALBOOL
+            }
+            let bt = automation_bool_text(mut state, loc.lcid, style, !num.digits.is_empty())
+            fmt_push_str_u16(mut out, bt)
+        } else {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fmt_first_weekday(loc: ResolvedLocale, day: u8) -> i64 needs { Oleaut32BHost } {
+    if day == 0u8 {
+        let v = locale_u32(loc, 0x100Cu32, 6u32).to_i64()
+        (v + 1i64) % 7i64
+    } else {
+        (day - 1u8).to_i64()
+    }
+}
+
+priv fn fmt_week_start(year: i64, first: i64, rule: u8) -> i64 {
+    let jan = days_from_civil(year, 1u32, 1u32)
+    let offset = rem_euclid_i64(jan + 4i64 - first, 7i64)
+    let skip = (rule == 2u8 && offset > 3i64) || (rule == 3u8 && offset != 0i64)
+    jan - offset + (if skip { 7i64 } else { 0i64 })
+}
+
+priv fn fmt_week_of_year(loc: ResolvedLocale, date: [u16; 9], day: u8, week: u8) -> i64 needs {
+    Oleaut32BHost
+} {
+    let first = fmt_first_weekday(loc, day)
+    let rule = if week == 0u8 {
+        match locale_value(loc, 0x100Du32, "0") {
+            "1" => 3u8
+            "2" => 2u8
+            _ => 1u8
+        }
+    } else {
+        week
+    }
+    let year = date[0u64].to_i64()
+    let current = days_from_civil(year, 1u32, 1u32) + date[8u64].to_i64() - 1i64
+    let base = fmt_week_start(year, first, rule)
+    if current < base {
+        base = fmt_week_start(year - 1i64, first, rule)
+    }
+    (current - base) / 7i64 + 1i64
+}
+
+priv fn fmt_calendar_name(loc: ResolvedLocale, date: [u16; 9], code: u8) -> Result<str, i32> needs {
+    Oleaut32BHost
+} {
+    let idx: u32 = if code == TOK_ABBR_DAY || code == TOK_FULL_DAY {
+        let start = if code == TOK_ABBR_DAY { 0x31u32 } else { 0x2Au32 }
+        start + (date[2u64].to_u32() + 6u32) % 7u32
+    } else if code == TOK_ABBR_MONTH || code == TOK_FULL_MONTH {
+        let start = if code == TOK_ABBR_MONTH { 0x44u32 } else { 0x38u32 }
+        start + date[1u64].to_u32() - 1u32
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(s) = locale_info_opt(loc, idx) else { return .Err(E_INVALIDARG) }
+    if s.is_empty() { return .Err(E_INVALIDARG) }
+    .Ok(s)
+}
+
+priv fn fmt_calendar_date(
+    mut state: Oleaut32BState,
+    loc: ResolvedLocale,
+    date: [u16; 9],
+    short: bool,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let picture = if short {
+        locale_value(loc, 0x1Fu32, "M/d/yyyy")
+    } else {
+        locale_value(loc, 0x20u32, "dddd, MMMM d, yyyy")
+    }
+    let quoted = false
+    let localized = ""
+    let i: u64 = 0u64
+    while i < picture.len() {
+        let b = picture.byte(i)
+        if b < 128u8 {
+            if b == 39u8 { quoted = !quoted }
+            if quoted || (b != 77u8 && b != 100u8) {
+                std.text.push_byte(mut localized, b)
+                i += 1u64
+                continue
+            }
+            let n: u64 = 0u64
+            while i + n < picture.len() && picture.byte(i + n) == b { n += 1u64 }
+            if n < 3u64 {
+                for _ in 0u64..n { std.text.push_byte(mut localized, b) }
+            } else {
+                let code = if b == 77u8 {
+                    if n == 3u64 { TOK_ABBR_MONTH } else { TOK_FULL_MONTH }
+                } else {
+                    if n == 3u64 { TOK_ABBR_DAY } else { TOK_FULL_DAY }
+                }
+                let name = match fmt_calendar_name(loc, date, code) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Err(hr)
+                }
+                std.text.push_byte(mut localized, 39u8)
+                localized.push(name.replace("'", "''"))
+                std.text.push_byte(mut localized, 39u8)
+            }
+            i += n
+        } else {
+            let dec = std.text.decode_char(picture, i)
+            std.text.push_scalar(mut localized, dec.c)
+            i += dec.len
+        }
+    }
+    let st: [u16; 8] = [
+        date[0u64], date[1u64], date[2u64], date[3u64],
+        date[4u64], date[5u64], date[6u64], date[7u64]
+    ]
+    nls_format_date_or_time(mut state, loc, st, localized, true)
+}
+
+priv fn fmt_date_input(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    vt: u16,
+    lcid: u32,
+    flags: u32,
+) -> Result<f64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let tmp = alloc_var_buf(mut state)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = variant_change_type_ex(mut state, tmp, in_va, lcid, (flags & 8u32).to_u16(), VT_DATE)
+    let serial = guest_rd_f64(tmp + 8u64) ?? 0.0
+    free_scratch(mut state, tmp)
+    if hr >= 0i32 { return .Ok(serial) }
+    if vt == VT_BSTR {
+        let units = match fmt_text_input(mut state, in_va, lcid) {
+            .Ok(v) => v
+            .Err(eh) => return .Err(eh)
+        }
+        let text = utf16_units_to_str_lossy(units.view_of())
+        let .Ok(sv) = (try std.num.parse_f64(text.trim())) else { return .Err(hr) }
+        if unpack_date(sv).is_err() { return .Err(DISP_E_OVERFLOW) }
+        return .Ok(sv)
+    }
+    .Err(hr)
+}
+
+priv fn fmt_render_date(
+    mut state: Oleaut32BState,
+    spec: FmtSpec,
+    serial: f64,
+    empty: bool,
+    loc: ResolvedLocale,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let want: u64 = if empty { 1u64 } else { 0u64 }
+    let .Ok(sidx) = fmt_pick_section_idx(spec, want) else { return .Err(E_INVALIDARG) }
+    let date = match unpack_date(serial) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    let year = date[0u64].to_u64()
+    let month = date[1u64].to_u64()
+    let dow = date[2u64].to_i64()
+    let day = date[3u64].to_u64()
+    let hour = date[4u64].to_u64()
+    let minute = date[5u64].to_u64()
+    let second = date[6u64].to_u64()
+    let doy = date[8u64].to_u64()
+    let hour12 = ((hour + 11u64) % 12u64) + 1u64
+    let pm = hour >= 12u64
+    let .Some(.Some(sec)) = spec.sections.get_view(sidx) else { return .Err(E_INVALIDARG) }
+    let out: Vec<u16> = Vec.new()
+    for p_idx in 0u64..sec.parts.len() {
+        let code: u8 = 0u8
+        let a: u8 = 0u8
+        let b: u8 = 0u8
+        match sec.parts[p_idx] {
+            .Text(lit) => {
+                for c in lit { out.push(c) }
+                continue
+            }
+            .Field(c, av, bv) => {
+                code = c
+                a = av
+                b = bv
+            }
+        }
+        let piece = ""
+        match code {
+            TOK_TIME_SEP => piece = locale_value(loc, 0x1Eu32, ":")
+            TOK_DATE_SEP => piece = locale_value(loc, 0x1Du32, "/")
+            TOK_GENERAL_DATE => {
+                match format_ole_date(mut state, serial, loc.lcid, 0u32) {
+                    .Ok(v) => piece = v
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            TOK_SHORT_DATE | TOK_MEDIUM_DATE | TOK_LONG_DATE => {
+                match fmt_calendar_date(mut state, loc, date, code == TOK_SHORT_DATE) {
+                    .Ok(v) => piece = v
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            TOK_LONG_TIME => {
+                let tv = (hour.to_f64() * 3600.0 + minute.to_f64() * 60.0 + second.to_f64()) / 86400.0
+                match format_ole_date(mut state, tv, loc.lcid, VAR_TIMEVALUEONLY) {
+                    .Ok(v) => piece = v
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            TOK_QUARTER => std.text.push_u64(mut piece, ((month - 1u64) / 3u64) + 1u64)
+            TOK_DAY => std.text.push_u64(mut piece, day)
+            TOK_DAY_0 => push_u64_padded(mut piece, day, 2u64)
+            TOK_ABBR_DAY | TOK_FULL_DAY | TOK_ABBR_MONTH | TOK_FULL_MONTH => {
+                match fmt_calendar_name(loc, date, code) {
+                    .Ok(v) => piece = v
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            TOK_WEEKDAY => {
+                let wd = rem_euclid_i64(dow - fmt_first_weekday(loc, a), 7i64) + 1i64
+                std.text.push_i64(mut piece, wd)
+            }
+            TOK_WEEK => std.text.push_i64(mut piece, fmt_week_of_year(loc, date, a, b))
+            TOK_MONTH => std.text.push_u64(mut piece, month)
+            TOK_MONTH_0 => push_u64_padded(mut piece, month, 2u64)
+            TOK_YEAR_DAY => std.text.push_u64(mut piece, doy)
+            TOK_YEAR_2 => push_u64_padded(mut piece, year % 100u64, 2u64)
+            TOK_YEAR_4 => std.text.push_u64(mut piece, year)
+            TOK_MINUTE => std.text.push_u64(mut piece, minute)
+            TOK_MINUTE_0 => push_u64_padded(mut piece, minute, 2u64)
+            TOK_SECOND => std.text.push_u64(mut piece, second)
+            TOK_SECOND_0 => push_u64_padded(mut piece, second, 2u64)
+            TOK_HOUR => std.text.push_u64(mut piece, hour)
+            TOK_HOUR_0 | TOK_SHORT_HOUR => push_u64_padded(mut piece, hour, 2u64)
+            TOK_HOUR_12 => std.text.push_u64(mut piece, hour12)
+            TOK_HOUR_12_0 => push_u64_padded(mut piece, hour12, 2u64)
+            TOK_LOCAL_AMPM | TOK_LOCAL_AMPM_ALT => {
+                piece = if pm { locale_value(loc, 0x29u32, "PM") } else { locale_value(loc, 0x28u32, "AM") }
+            }
+            TOK_AM_PM => piece = if pm { "PM" } else { "AM" }
+            TOK_AM_PM_LOWER => piece = if pm { "pm" } else { "am" }
+            TOK_A_P => piece = if pm { "P" } else { "A" }
+            TOK_A_P_LOWER => piece = if pm { "p" } else { "a" }
+            _ => return .Err(E_INVALIDARG)
+        }
+        fmt_push_str_u16(mut out, piece)
+    }
+    .Ok(move out)
+}
+
+priv fn fmt_is_numeric_vt(vt: u16) -> bool {
+    match vt {
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT | VT_UINT
+        | VT_R4 | VT_R8 | VT_CY | VT_DECIMAL | VT_BOOL => true
+        _ => false
+    }
+}
+
+priv fn fmt_render(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    vt: u16,
+    spec: FmtSpec,
+    flags: u32,
+    lcid: u32,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let loc = match automation_locale(mut state, lcid) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let kind = if spec.kind == FMT_UNKNOWN {
+        if vt == VT_DATE {
+            FMT_DATE
+        } else if vt == VT_BSTR {
+            FMT_STRING
+        } else if fmt_is_numeric_vt(vt) {
+            FMT_NUMBER
+        } else {
+            return .Err(E_INVALIDARG)
+        }
+    } else {
+        spec.kind
+    }
+    match kind {
+        FMT_STRING => {
+            let units = match fmt_text_input(mut state, in_va, lcid) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            fmt_render_string(spec, mut units, loc)
+        }
+        FMT_NUMBER => {
+            let num = if vt == VT_EMPTY {
+                FmtNumber { negative: false, digits: Vec.new(), point: 0i64 }
+            } else {
+                let units = match fmt_text_input(mut state, in_va, lcid) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Err(hr)
+                }
+                match fmt_parse_number(mut state, utf16_units_to_str_lossy(units.view_of()), lcid) {
+                    .Ok(v) => v
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            fmt_render_number(mut state, spec, num, vt == VT_EMPTY, loc)
+        }
+        FMT_DATE => {
+            let serial = match fmt_date_input(mut state, in_va, vt, lcid, flags) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            fmt_render_date(mut state, spec, serial, vt == VT_EMPTY, loc)
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn fmt_is_general_tokens(tokens: [u8]) -> bool {
+    if tokens.len() == 1u64 && tokens[0u64] == 0u8 { return true }
+    tokens.len() == 6u64
+        && tokens[0u64] == 6u8
+        && tokens[1u64] == FMT_GENERAL
+        && tokens[2u64] == 6u8
+        && tokens[3u64] == 0u8
+        && tokens[4u64] == 0u8
+        && tokens[5u64] == 0u8
+}
+
+priv fn fmt_from_tokens(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    pattern: [u16],
+    tokens: [u8],
+    flags: u32,
+    out_va: u64,
+    lcid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let vt = guest_rd_u16(in_va) ?? 0u16
+    if vt == VT_NULL { return S_OK }
+    if !fmt_is_general_tokens(tokens) {
+        let spec = match fmt_decode(tokens, pattern) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        match fmt_render(mut state, in_va, vt & VT_TYPEMASK, spec, flags, lcid) {
+            .Ok(result) => {
+                if result.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+                let bstr = alloc_bstr_from_units(mut state, result.view_of())
+                if bstr == 0u64 { return E_OUTOFMEMORY }
+                let _ = guest_wr_u64(out_va, bstr)
+                return S_OK
+            }
+            .Err(hr) => {
+                let is_sub = (hr == DISP_E_TYPEMISMATCH || hr == DISP_E_OVERFLOW)
+                    && (flags & VAR_FORMAT_NOSUBSTITUTE) == 0u32
+                if !is_sub { return hr }
+            }
+        }
+    }
+    match fmt_convert_to_bstr(mut state, in_va, lcid, (flags & 0xFFFFu32).to_u16()) {
+        .Ok(bstr) => {
+            let _ = guest_wr_u64(out_va, bstr)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// `VarFormatFromTokens(pvarIn, pstrFormat, pbTokCur, dwFlags, pbstrOut, lcid)` (#139).
+pub fn var_format_from_tokens(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    pat_va: u64,
+    tok_va: u64,
+    flags: u32,
+    out_va: u64,
+    lcid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !readable_scalar_variant(in_va) || tok_va == 0u64 || !is_accessible(tok_va, 1u64, false) {
+        return E_INVALIDARG
+    }
+    if (guest_rd_u16(in_va) ?? 0u16) == VT_NULL { return S_OK }
+    let first = port_guest_mem.GuestMemSys.rd_u8(tok_va).to_u64()
+    let len = if first == 0u64 { 1u64 } else { first }
+    if !is_accessible(tok_va, len, false) { return E_INVALIDARG }
+    let .Some(bytes) = guest_read_vec(tok_va, len) else { return E_INVALIDARG }
+    let pat = match fmt_checked_pattern(pat_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    fmt_from_tokens(mut state, in_va, pat.view_of(), bytes.view_of(), flags, out_va, lcid)
+}
+
+/// `VarFormat(pvarIn, pstrFormat, iFirstDay, iFirstWeek, dwFlags, pbstrOut)` (#87).
+pub fn var_format(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    pat_va: u64,
+    first_day: i32,
+    first_week: i32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !readable_scalar_variant(in_va) { return E_INVALIDARG }
+    let pat = match fmt_checked_pattern(pat_va) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    match fmt_tokenize(pat.view_of(), first_day, first_week) {
+        .Ok(toks) => fmt_from_tokens(mut state, in_va, pat.view_of(), toks.view_of(), flags, out_va, LOCALE_USER_DEFAULT)
+        .Err(hr) => hr
+    }
+}
+
+/// `VarFormatDateTime(pvarIn, iNamedFormat, dwFlags, pbstrOut)` (#97).
+pub fn var_format_date_time(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    which: i32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !readable_scalar_variant(in_va) || out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let name = match which {
+        0i32 => "general date"
+        1i32 => "long date"
+        2i32 => "short date"
+        3i32 => "long time"
+        4i32 => "short time"
+        _ => return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(toks) = fmt_named(name) else { return E_INVALIDARG }
+    let empty: [u16; 0] = []
+    fmt_from_tokens(mut state, in_va, empty, toks.view_of(), flags, out_va, LOCALE_USER_DEFAULT)
+}
+
+priv fn fmt_nls_numeric(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    digits: i32,
+    leading: i32,
+    parens: i32,
+    grouping: i32,
+    out_va: u64,
+    style: u8, // 0=Number, 1=Percent, 2=Currency
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !readable_scalar_variant(in_va)
+        || out_va == 0u64
+        || !is_accessible(out_va, 8u64, true)
+        || digits > 9i32
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let vt = guest_rd_u16(in_va) ?? 0u16
+    let raw = if style == 1u8 {
+        let tmp = alloc_var_buf(mut state)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        let hr = variant_change_type_ex(mut state, tmp, in_va, LOCALE_USER_DEFAULT, 0u16, VT_R8)
+        let r8 = guest_rd_f64(tmp + 8u64) ?? 0.0
+        free_scratch(mut state, tmp)
+        if hr < 0i32 { return hr }
+        let pct = r8 * 100.0
+        if !std.f64.is_finite(pct) { return DISP_E_OVERFLOW }
+        automation_real(pct, 15u64)
+    } else if style == 2u8 && (vt & VT_TYPEMASK) == VT_BSTR {
+        let tmp = alloc_var_buf(mut state)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        let hr = variant_change_type_ex(mut state, tmp, in_va, LOCALE_USER_DEFAULT, 0u16, VT_CY)
+        let cy = (guest_rd_u64(tmp + 8u64) ?? 0u64).cast_signed()
+        free_scratch(mut state, tmp)
+        if hr < 0i32 { return hr }
+        dec_format_str(dec_from_cy(cy))
+    } else {
+        match fmt_text_input(mut state, in_va, LCID_US) {
+            .Ok(u) => utf16_units_to_str_lossy(u.view_of())
+            .Err(hr) => return hr
+        }
+    }
+    let loc = match automation_locale(mut state, LOCALE_USER_DEFAULT) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let is_curr = style == 2u8
+    let order: u32 = match parens {
+        -2i32 => if is_curr { locale_u32(loc, 0x1Cu32, 0u32) } else { locale_u32(loc, 0x1005u32, 1u32) }
+        -1i32 => 0u32
+        _ => 1u32
+    }
+    let dec_sep = locale_value(loc, 0x0Eu32, ".")
+    let thou_sep = locale_value(loc, 0x0Fu32, ",")
+    let sym = if is_curr { locale_value(loc, 0x14u32, "$") } else { "" }
+    let d_u32 = if digits < 0i32 { locale_u32(loc, 0x11u32, 2u32) } else { digits.to_u32() }
+    let lead_u32: u32 = if leading == -2i32 {
+        locale_u32(loc, 0x12u32, 1u32)
+    } else if leading == -1i32 {
+        1u32
+    } else {
+        0u32
+    }
+    let grp_u32: u32 = match grouping {
+        -2i32 => parse_grouping_code(locale_value(loc, 0x10u32, "3;0"))
+        -1i32 => 3u32
+        _ => 0u32
+    }
+    let pos_ord: u32 = if is_curr { locale_u32(loc, 0x1Bu32, 0u32) } else { 0u32 }
+    let body = match nls_format_number_str(
+        mut state, loc, 0u32, raw, true, is_curr,
+        d_u32, lead_u32, grp_u32, dec_sep, thou_sep, order, pos_ord, sym
+    ) {
+        .Ok(s) => s
+        .Err(_) => return DISP_E_TYPEMISMATCH
+    }
+    if style == 1u8 {
+        if body.ends_with(")") {
+            let prefix = body[0u64..(body.len() - 1u64)].clone()
+            prefix.push("%)")
+            body = prefix
+        } else {
+            body.push("%")
+        }
+    }
+    automation_text_out(mut state, body, out_va)
+}
+
+pub fn var_format_number(
+    mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 0u8)
+}
+
+pub fn var_format_percent(
+    mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 1u8)
+}
+
+pub fn var_format_currency(
+    mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 2u8)
+}

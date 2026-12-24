@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/dispatch.rs and
+// crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2 dlls/oleaut32/
+// {vartype.c,variant.c,typelib.c,thunks.c,dispatch.c,oleaut32.spec}).
+// Copyright 1997-2000 Marcus Meissner, 1998 Jean-Claude Cote, 1999 Rein Klazes,
+// 2000 Francois Jacques, 2001 Huw D M Davies for CodeWeavers, 2003 Jon Griffiths,
+// 2004 Alastair Bridgewater, 2005 Daniel Remenak and Robert Shearman for CodeWeavers,
+// 2006 Google (Benjamin Arai), 2013 Andrew Eikum for CodeWeavers,
+// 2019 and 2024 Alexandre Julliard.
+
+/// `IDispatch` default-property lookup (`Var*FromDisp`), `DispCallFunc`,
+/// `DispGetIDsOfNames`, `DispInvoke`, and `DispGetParam`.
+namespace win32_oleaut32_b
+
+priv const DISPATCH_PROPERTYGET: u64 = 2u64
+priv const CC_CDECL: i32 = 1i32
+priv const CC_STDCALL: i32 = 4i32
+
+priv fn vtable_method_at(obj_va: u64, byte_offset: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Oleaut32BHost
+} {
+    com_method(obj_va, byte_offset / 8u64)
+}
+
+priv fn default_value(
+    mut state: Oleaut32BState,
+    obj_va: u64,
+    lcid: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    variant_init_internal(out_va)
+    let .Some(invoke) = vtable_method_at(obj_va, 6u64 * 8u64) else {
+        return DISP_E_TYPEMISMATCH
+    }
+    if state.destroyed { return E_OUTOFMEMORY }
+    // Allocate IID_NULL (16B) + zeroed DISPPARAMS (24B) = 40B in guest memory.
+    let .Ok(scratch) = (try state.heap.alloc(0u32, 40u64)) else { return E_OUTOFMEMORY }
+    let _ = guest_zero(scratch, 40u64)
+    let args: [u64; 9] = [
+        obj_va
+        0u64                  // DISPID_VALUE
+        scratch               // &IID_NULL
+        lcid.to_u64()
+        DISPATCH_PROPERTYGET
+        scratch + 16u64       // &DISPPARAMS
+        out_va
+        0u64                  // EXCEPINFO*
+        0u64                  // puArgErr
+    ]
+    let res = Oleaut32BHost.call_guest(invoke, args)
+    free_scratch(mut state, scratch)
+    let .Some(hr) = res else { return E_NOTIMPL }
+    (hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn convert_default(
+    mut state: Oleaut32BState,
+    obj_va: u64,
+    lcid: u32,
+    flags: u16,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if obj_va == 0u64 { return DISP_E_BADVARTYPE }
+    if state.property_depth >= 8u8 { return DISP_E_TYPEMISMATCH }
+    let value = alloc_var_buf(mut state)
+    if value == 0u64 { return E_OUTOFMEMORY }
+    state.property_depth += 1u8
+    let hr = if default_value(mut state, obj_va, lcid, value) < 0i32 {
+        DISP_E_TYPEMISMATCH
+    } else {
+        variant_change_type_ex(mut state, out_va, value, lcid, flags, vt)
+    }
+    let _ = variant_clear_internal(mut state, value)
+    free_scratch(mut state, value)
+    state.property_depth -= 1u8
+    hr
+}
+
+priv fn coerce_dispatch(
+    mut state: Oleaut32BState,
+    obj_va: u64,
+    lcid: u32,
+    flags: u16,
+    vt: u16,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if (flags & VARIANT_NOVALUEPROP) != 0u16 { return DISP_E_TYPEMISMATCH }
+    let prop_flags: u16 = if vt == VT_BSTR {
+        (variant_text_flags(flags) & 0xFFFFu32).to_u16()
+    } else if vt == VT_I1 || vt == VT_UI1 || vt == VT_I2 || vt == VT_UI2 || vt == VT_I4
+        || vt == VT_UI4 || vt == VT_INT || vt == VT_UINT || vt == VT_I8 || vt == VT_UI8
+        || vt == VT_R4 || vt == VT_R8 || vt == VT_DATE || vt == VT_CY || vt == VT_DECIMAL
+        || vt == VT_BOOL
+    {
+        0u16
+    } else {
+        return DISP_E_TYPEMISMATCH
+    }
+    convert_default(mut state, obj_va, lcid, prop_flags, vt, out_va)
+}
+
+priv fn var_from_disp(
+    mut state: Oleaut32BState,
+    obj_va: u64,
+    lcid: u32,
+    flags: u16,
+    vt: u16,
+    out_va: u64,
+    out_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if obj_va == 0u64 { return DISP_E_BADVARTYPE }
+    if out_va == 0u64 || !is_accessible(out_va, out_size, true) { return E_INVALIDARG }
+    let conv = alloc_var_buf(mut state)
+    if conv == 0u64 { return E_OUTOFMEMORY }
+    let hr = convert_default(mut state, obj_va, lcid, flags, vt, conv)
+    if hr < 0i32 {
+        free_scratch(mut state, conv)
+        return hr
+    }
+    let offset: u64 = if vt == VT_DECIMAL { 0u64 } else { 8u64 }
+    let _ = guest_copy(out_va, conv + offset, out_size)
+    free_scratch(mut state, conv)
+    S_OK
+}
+
+/// `DispCallFunc(pvInstance, oVft, cc, vtReturn, cActuals, prgvt, prgpvarg, pvargResult)` (ordinal 146).
+pub fn disp_call_func(
+    instance_va: u64,
+    offset: u64,
+    convention: i32,
+    ret_vt: u16,
+    count_u32: u32,
+    types_va: u64,
+    values_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if (convention != CC_CDECL && convention != CC_STDCALL) || ret_vt == VT_HRESULT || result_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let count = count_u32.to_u64()
+    let indirect = ret_vt == VT_VARIANT || ret_vt == VT_DECIMAL
+    let implicit: u64 = (if instance_va != 0u64 { 1u64 } else { 0u64 }) + (if indirect { 1u64 } else { 0u64 })
+    if count > 12u64 - implicit { return E_NOTIMPL }
+    if !is_accessible(result_va, VARIANT_SIZE, true) { return E_INVALIDARG }
+    if count != 0u64 {
+        if types_va == 0u64 || values_va == 0u64
+            || !is_accessible(types_va, count * 2u64, false)
+            || !is_accessible(values_va, count * 8u64, false)
+        {
+            return E_INVALIDARG
+        }
+    }
+    let args: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let target: u64 = if instance_va == 0u64 {
+        if offset == 0u64 || !Oleaut32BHost.is_callable(offset) { return E_INVALIDARG }
+        offset
+    } else {
+        let .Some(m) = vtable_method_at(instance_va, offset) else { return E_INVALIDARG }
+        args[0u64] = instance_va
+        m
+    }
+    if indirect {
+        args[implicit - 1u64] = result_va
+    }
+    let uses_xmm = ret_vt == VT_R4 || ret_vt == VT_R8 || ret_vt == VT_DATE
+    for i in 0u64..count {
+        let vt = port_guest_mem.GuestMemSys.rd_u16(types_va + i * 2u64)
+        let arg = port_guest_mem.GuestMemSys.rd_u64(values_va + i * 8u64)
+        let pos = implicit + i
+        if arg == 0u64 || !is_accessible(arg, VARIANT_SIZE, false) { return E_INVALIDARG }
+        if pos < 4u64 && (vt == VT_R4 || vt == VT_R8 || vt == VT_DATE) {
+            uses_xmm = true
+        }
+        args[pos] = if vt == VT_VARIANT || vt == VT_DECIMAL {
+            arg
+        } else if vt == VT_BOOL {
+            u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(arg + 8u64)).to_i64().cast_unsigned()
+        } else {
+            port_guest_mem.GuestMemSys.rd_u64(arg + 8u64)
+        }
+    }
+    let slots = implicit + count
+    let call_args: Vec<u64> = Vec.with_capacity(slots)
+    for i in 0u64..slots { call_args.push(args[i]) }
+    let rax: u64 = 0u64
+    let xmm0: u64 = 0u64
+    if slots > 8u64 {
+        if uses_xmm { return E_NOTIMPL }
+        let .Some(r) = Oleaut32BHost.call_guest(target, call_args.view_of()) else { return E_NOTIMPL }
+        rax = r
+    } else if uses_xmm {
+        let .Some((r, x)) = Oleaut32BHost.call_guest_xmm(
+            target, call_args.view_of(), args[0u64], args[1u64], args[2u64], args[3u64],
+        ) else {
+            return E_NOTIMPL
+        }
+        rax = r
+        xmm0 = x
+    } else {
+        let .Some(r) = Oleaut32BHost.call_guest(target, call_args.view_of()) else { return E_NOTIMPL }
+        rax = r
+    }
+    if ret_vt == VT_VARIANT { return S_OK }
+    if ret_vt == VT_R4 {
+        port_guest_mem.GuestMemSys.wr_u32(result_va + 8u64, (xmm0 & 0xFFFF_FFFFu64).to_u32())
+    } else if ret_vt == VT_R8 || ret_vt == VT_DATE {
+        port_guest_mem.GuestMemSys.wr_u64(result_va + 8u64, xmm0)
+    } else if ret_vt != VT_DECIMAL {
+        port_guest_mem.GuestMemSys.wr_u64(result_va + 8u64, rax)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(result_va, ret_vt)
+    S_OK
+}
+
+/// `DispGetIDsOfNames(ptinfo, rgszNames, cNames, rgdispid)` (ordinal 29).
+pub fn disp_get_ids_of_names(
+    mut state: Oleaut32BState,
+    info_va: u64,
+    names_va: u64,
+    count: u32,
+    ids_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if info_va == 0u64 { return E_INVALIDARG }
+    let a: [u64; 3] = [names_va, count.to_u64(), ids_va]
+    com_call_hr(mut state, info_va, 10u64, a)
+}
+
+/// `DispInvoke(_this, ptinfo, dispidMember, wFlags, pparams, pvarResult, pexcepinfo, puArgErr)` (ordinal 30).
+pub fn disp_invoke(
+    mut state: Oleaut32BState,
+    instance_va: u64,
+    info_va: u64,
+    id: i32,
+    flags: u16,
+    params_va: u64,
+    result_va: u64,
+    excep_va: u64,
+    arg_err_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if info_va == 0u64 { return E_INVALIDARG }
+    let a: [u64; 7] = [
+        instance_va
+        id.cast_unsigned().to_u64()
+        flags.to_u64()
+        params_va
+        result_va
+        excep_va
+        arg_err_va
+    ]
+    com_call_hr(mut state, info_va, 11u64, a)
+}
+
+/// `DispGetParam(pdispparams, position, vtTarg, pvarResult, puArgErr)` (ordinal 28).
+pub fn disp_get_param(
+    mut state: Oleaut32BState,
+    params_va: u64,
+    position: u32,
+    target: u16,
+    out_va: u64,
+    err_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(params_va, 24u64) { return E_INVALIDARG }
+    let args_va = port_guest_mem.GuestMemSys.rd_u64(params_va)
+    let names_va = port_guest_mem.GuestMemSys.rd_u64(params_va + 8u64)
+    let count = port_guest_mem.GuestMemSys.rd_u32(params_va + 16u64)
+    let named = port_guest_mem.GuestMemSys.rd_u32(params_va + 20u64)
+    let index: u32 = if position < count {
+        count - 1u32 - position
+    } else {
+        if named > count || (named != 0u32 && names_va == 0u64) { return E_INVALIDARG }
+        let found: Option<u32> = .None
+        for i in 0u32..named {
+            if port_guest_mem.GuestMemSys.rd_u32(names_va + i.to_u64() * 4u64) == position {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(fi) = found else { return DISP_E_PARAMNOTFOUND }
+        fi
+    }
+    let hr = if args_va == 0u64 || out_va == 0u64 {
+        E_INVALIDARG
+    } else {
+        variant_change_type_ex(mut state, out_va, args_va + index.to_u64() * 24u64, 0u32, 0u16, target)
+    }
+    if hr < 0i32 && is_valid_guest_span(err_va, 4u64) {
+        port_guest_mem.GuestMemSys.wr_u32(err_va, index)
+    }
+    hr
+}

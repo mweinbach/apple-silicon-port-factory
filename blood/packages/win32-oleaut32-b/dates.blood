@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2
+// dlls/oleaut32/{variant.c,vartype.c,varformat.c}).
+// Copyright 1998 Jean-Claude Cote, 2003 Jon Griffiths, 2005 Daniel Remenak,
+// 2006 Google (Benjamin Arai), 2008 Damjan Jovanovic.
+
+/// OLE Automation `DATE`, `SYSTEMTIME`, `UDATE`, DOS date/time conversions,
+/// locale-aware date parsing/formatting, `VarMonthName`, and `VarWeekdayName`.
+namespace win32_oleaut32_b
+
+priv const OLE_EPOCH_CIVIL_DAYS: i64 = -25_569i64 // 1899-12-30 relative to 1970-01-01
+priv const OLE_MIN_DAY: i64 = -657_434i64         // 0100-01-01
+priv const OLE_MAX_DAY: i64 = 2_958_465i64        // 9999-12-31
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+priv fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        2u32 => if is_leap_year(year) { 29u32 } else { 28u32 }
+        _ => 0u32
+    }
+}
+
+priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - (if month <= 2u32 { 1i64 } else { 0i64 })
+    let era = div_euclid_i64(y, 400i64)
+    let yoe = (y - era * 400i64).to_u64()
+    let m = month.to_u64()
+    let d = day.to_u64()
+    let doy = (153u64 * (if m > 2u64 { m - 3u64 } else { m + 9u64 }) + 2u64) / 5u64 + d - 1u64
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146_097i64 + doe.to_i64() - 719_468i64
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468i64
+    let era = div_euclid_i64(z, 146_097i64)
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let yf = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+    (yf, m.to_u32(), d.to_u32())
+}
+
+priv fn system_time_fields_to_variant_time(
+    raw_year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<f64> {
+    if raw_year > 9999i64 || month < 1u32 || month > 12u32 || hour >= 24u32 || minute >= 60u32 || second >= 60u32 {
+        return .None
+    }
+    let year = if raw_year <= 49i64 {
+        2000i64 + raw_year
+    } else if raw_year < 100i64 {
+        1900i64 + raw_year
+    } else {
+        raw_year
+    }
+    if day > days_in_month(year, month) { return .None }
+    let civil = if day == 0u32 {
+        days_from_civil(year, month, 1u32) - 1i64
+    } else {
+        days_from_civil(year, month, day)
+    }
+    let day_offset = civil - OLE_EPOCH_CIVIL_DAYS
+    if day_offset < OLE_MIN_DAY || day_offset > OLE_MAX_DAY { return .None }
+    let frac = (hour * 3600u32 + minute * 60u32 + second).to_f64() / 86_400.0f64
+    let vt = if day_offset >= 0i64 {
+        day_offset.to_f64() + frac
+    } else {
+        day_offset.to_f64() - frac
+    }
+    .Some(vt)
+}
+
+/// `SystemTimeToVariantTime(lpSystemTime, pvtime)` (ordinal 184).
+pub fn system_time_to_variant_time(st_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(st_va, 16u64) || !is_valid_guest_span(out_va, 8u64) { return 0i32 }
+    let ry = port_guest_mem.GuestMemSys.rd_u16(st_va).to_i64()
+    let m = port_guest_mem.GuestMemSys.rd_u16(st_va + 2u64).to_u32()
+    let d = port_guest_mem.GuestMemSys.rd_u16(st_va + 6u64).to_u32()
+    let h = port_guest_mem.GuestMemSys.rd_u16(st_va + 8u64).to_u32()
+    let min = port_guest_mem.GuestMemSys.rd_u16(st_va + 10u64).to_u32()
+    let sec = port_guest_mem.GuestMemSys.rd_u16(st_va + 12u64).to_u32()
+    let .Some(vt) = system_time_fields_to_variant_time(ry, m, d, h, min, sec) else { return 0i32 }
+    let _ = guest_wr_f64(out_va, vt)
+    1i32
+}
+
+priv fn variant_time_to_st_fields(vt: f64) -> Option<[u16; 8]> {
+    if !std.f64.is_finite(vt) { return .None }
+    let trunc = std.f64.trunc(vt)
+    if trunc < OLE_MIN_DAY.to_f64() || trunc > OLE_MAX_DAY.to_f64() { return .None }
+    let day_offset = trunc.to_i64()
+    if day_offset < OLE_MIN_DAY || day_offset > OLE_MAX_DAY { return .None }
+    let frac = std.f64.abs(vt - trunc)
+    let total_ms = std.f64.floor(frac * 86_400_000.0f64 + 0.5f64).to_i64()
+    let total_secs = total_ms / 1000i64
+    if total_secs >= 86_400i64 {
+        total_secs -= 86_400i64
+        day_offset += 1i64
+        if day_offset > OLE_MAX_DAY { return .None }
+    }
+    let civil = day_offset + OLE_EPOCH_CIVIL_DAYS
+    let (year, month, day) = civil_from_days(civil)
+    let dow = rem_euclid_i64(civil + 4i64, 7i64).to_u16()
+    .Some([
+        year.to_u16()
+        month.to_u16()
+        dow
+        day.to_u16()
+        (total_secs / 3600i64).to_u16()
+        ((total_secs % 3600i64) / 60i64).to_u16()
+        (total_secs % 60i64).to_u16()
+        0u16
+    ])
+}
+
+/// `VariantTimeToSystemTime(vtime, lpSystemTime)` (ordinal 185).
+pub fn variant_time_to_system_time(vt: f64, st_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(st_va, 16u64) { return 0i32 }
+    let .Some(f) = variant_time_to_st_fields(vt) else { return 0i32 }
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u16(st_va + i * 2u64, f[i])
+    }
+    1i32
+}
+
+/// `DosDateTimeToVariantTime(wDosDate, wDosTime, pvtime)` (ordinal 14).
+pub fn dos_date_time_to_variant_time(date: u16, time: u16, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let year = 1980u16 + (date >> 9u16)
+    let month = (date >> 5u16) & 15u16
+    let day = date & 31u16
+    let hour = time >> 11u16
+    let minute = (time >> 5u16) & 63u16
+    let second = (time & 31u16) * 2u16
+    if !is_valid_guest_span(out_va, 8u64) || year > 2099u16 || month > 12u16
+        || hour > 23u16 || minute > 59u16 || second > 59u16
+    {
+        return 0i32
+    }
+    let y = if month == 0u16 { year - 1u16 } else { year }
+    let m = if month == 0u16 { 12u16 } else { month }
+    let days = days_from_civil(y.to_i64(), m.to_u32(), 1u32) - OLE_EPOCH_CIVIL_DAYS + day.to_i64() - 1i64
+    let secs = hour.to_u32() * 3600u32 + minute.to_u32() * 60u32 + second.to_u32()
+    let _ = guest_wr_f64(out_va, days.to_f64() + secs.to_f64() / 86_400.0f64)
+    1i32
+}
+
+/// `VariantTimeToDosDateTime(vtime, pwDosDate, pwDosTime)` (ordinal 13).
+pub fn variant_time_to_dos_date_time(v: f64, date_va: u64, time_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(date_va, 2u64) || !is_valid_guest_span(time_va, 2u64) { return 0i32 }
+    let .Some(st) = variant_time_to_st_fields(v) else { return 0i32 }
+    if st[0u64] < 1980u16 || st[0u64] > 2099u16 { return 0i32 }
+    let d = ((st[0u64] - 1980u16) << 9u16) | (st[1u64] << 5u16) | st[3u64]
+    let t = (st[4u64] << 11u16) | (st[5u64] << 5u16) | (st[6u64] >> 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(date_va, d)
+    port_guest_mem.GuestMemSys.wr_u16(time_va, t)
+    1i32
+}
+
+/// `VarDateFromUdateEx(pudateIn, lcid, dwFlags, pdateOut)` (ordinal 319).
+pub fn var_date_from_udate_ex(in_va: u64, _lcid: u32, flags: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(in_va, 18u64) || !is_valid_guest_span(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let f0 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va)).to_i64()
+    let f1 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 2u64)).to_i64()
+    let f3 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 6u64)).to_i64()
+    let f4 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 8u64)).to_i64()
+    let f5 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 10u64)).to_i64()
+    let f6 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 12u64)).to_i64()
+    let year = if f0 >= 0i64 && f0 <= 49i64 {
+        f0 + 2000i64
+    } else if f0 >= 50i64 && f0 <= 99i64 {
+        f0 + 1900i64
+    } else if f0 >= -9999i64 && f0 <= 9999i64 {
+        f0
+    } else {
+        return E_INVALIDARG
+    }
+    let m0 = f1 - 1i64
+    year += div_euclid_i64(m0, 12i64)
+    let month = rem_euclid_i64(m0, 12i64).to_u32() + 1u32
+    let seconds = f4 * 3600i64 + f5 * 60i64 + f6
+    let civil = days_from_civil(year, month, 1u32) + f3 - 1i64 + div_euclid_i64(seconds, 86_400i64)
+    let (cy, cm, cd) = civil_from_days(civil)
+    if cy <= 0i64 {
+        civil = days_from_civil(cy + 2000i64, cm, cd)
+    }
+    let whole = civil - OLE_EPOCH_CIVIL_DAYS
+    let fraction = rem_euclid_i64(seconds, 86_400i64).to_f64() / 86_400.0f64
+    let value = if (flags & VAR_TIMEVALUEONLY) != 0u32 {
+        fraction
+    } else if whole < OLE_MIN_DAY || whole > OLE_MAX_DAY {
+        return E_INVALIDARG
+    } else if (flags & VAR_DATEVALUEONLY) != 0u32 {
+        whole.to_f64()
+    } else if whole < 0i64 {
+        whole.to_f64() - fraction
+    } else {
+        whole.to_f64() + fraction
+    }
+    let _ = guest_wr_f64(out_va, value)
+    S_OK
+}
+
+priv fn unpack_date(value: f64) -> Result<[u16; 9], i32> {
+    if !std.f64.is_finite(value) || value <= (OLE_MIN_DAY - 1i64).to_f64() || value >= (OLE_MAX_DAY + 1i64).to_f64() {
+        return .Err(E_INVALIDARG)
+    }
+    let trunc = std.f64.trunc(value)
+    let whole = trunc.to_i64()
+    let frac = std.f64.abs(value - trunc)
+    let seconds = std.f64.round((frac + 1e-11f64) * 86_400.0f64).to_i64()
+    if seconds == 86_400i64 {
+        if whole == OLE_MAX_DAY {
+            seconds = 86_399i64
+        } else {
+            whole += 1i64
+            seconds = 0i64
+        }
+    }
+    let civil = whole + OLE_EPOCH_CIVIL_DAYS
+    let (year, month, day) = civil_from_days(civil)
+    let doy = (civil - days_from_civil(year, 1u32, 1u32) + 1i64).to_u16()
+    .Ok([
+        year.to_u16()
+        month.to_u16()
+        rem_euclid_i64(civil + 4i64, 7i64).to_u16()
+        day.to_u16()
+        (seconds / 3600i64).to_u16()
+        ((seconds / 60i64) % 60i64).to_u16()
+        (seconds % 60i64).to_u16()
+        0u16
+        doy
+    ])
+}
+
+/// `VarUdateFromDate(dateIn, dwFlags, pudateOut)` (ordinal 331).
+pub fn var_udate_from_date(value: f64, _flags: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(out_va, 18u64) { return E_INVALIDARG }
+    let f = match unpack_date(value) { .Ok(v) => v, .Err(hr) => return hr }
+    for i in 0u64..9u64 {
+        port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, f[i])
+    }
+    S_OK
+}
+
+priv fn expand_two_digit_year(y: u16) -> u16 {
+    if y <= 49u16 { 2000u16 + y } else if y <= 99u16 { 1900u16 + y } else { y }
+}
+
+priv fn calendar_fields(
+    fields: [u16],
+    month_at: Option<u64>,
+    order: str,
+) -> Result<(u16, u16, u16), i32> needs { Oleaut32BHost } {
+    if fields.is_empty() { return .Ok((1899u16, 12u16, 30u16)) }
+    if fields.len() != 2u64 && fields.len() != 3u64 { return .Err(DISP_E_TYPEMISMATCH) }
+    let cur_year: u16 = if fields.len() == 2u64 {
+        let .Some(st) = Oleaut32BHost.get_system_time() else { return .Err(DISP_E_TYPEMISMATCH) }
+        st.year
+    } else {
+        fields[2u64]
+    }
+    let values: [u16; 3] = [fields[0u64], fields[1u64], cur_year]
+    let orders: [[u64; 3]; 4] = if order == "1" {
+        [[2u64, 1u64, 0u64], [0u64, 1u64, 2u64], [2u64, 0u64, 1u64], [0u64, 2u64, 1u64]]
+    } else if order == "2" {
+        [[0u64, 1u64, 2u64], [2u64, 0u64, 1u64], [0u64, 2u64, 1u64], [2u64, 1u64, 0u64]]
+    } else {
+        [[2u64, 0u64, 1u64], [0u64, 1u64, 2u64], [0u64, 2u64, 1u64], [2u64, 1u64, 0u64]]
+    }
+    for ord in orders {
+        let yi = ord[0u64]
+        let mi = ord[1u64]
+        let di = ord[2u64]
+        if fields.len() == 2u64 && yi != 2u64 { continue }
+        if month_at is .Some(ma) { if ma != mi { continue } }
+        let year = expand_two_digit_year(values[yi])
+        let month = values[mi]
+        let day = values[di]
+        if year <= 9999u16 && day > 0u16 && day.to_u32() <= days_in_month(year.to_i64(), month.to_u32()) {
+            return .Ok((year, month, day))
+        }
+    }
+    if fields.len() == 2u64 {
+        let m_opts: [u64; 2] = [1u64, 0u64]
+        for mi in m_opts {
+            let year = expand_two_digit_year(values[1u64 - mi])
+            let ma_ok = match month_at { .Some(ma) => ma == mi, .None => true }
+            if ma_ok && year <= 9999u16 && values[mi] >= 1u16 && values[mi] <= 12u16 {
+                return .Ok((year, values[mi], 1u16))
+            }
+        }
+    }
+    .Err(DISP_E_TYPEMISMATCH)
+}
+
+priv fn is_unicode_alpha(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        || (c >= 0xC0u32 && c <= 0x24Fu32 && c != 0xD7u32 && c != 0xF7u32)
+        || (c >= 0x370u32 && c <= 0x52Fu32)
+}
+
+priv fn is_unicode_ws(c: u32) -> bool {
+    c == 32u32 || (c >= 9u32 && c <= 13u32) || c == 0xA0u32 || c == 0x202Fu32 || c == 0x3000u32
+}
+
+priv fn trim_end_dot(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn token_matches_loc(loc: ResolvedLocale, field: u32, word: str) -> bool needs { Oleaut32BHost } {
+    let .Some(s) = locale_info_opt(loc, field) else { return false }
+    str_to_ascii_lower(trim_end_dot(s)) == word
+}
+
+priv fn parse_ole_date_str(
+    mut state: Oleaut32BState,
+    raw: str,
+    lcid: u32,
+) -> Result<f64, i32> needs { Oleaut32BHost } {
+    let loc = match automation_locale(mut state, lcid) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let date_sep = locale_value(loc, 0x1Du32, "/")
+    let order = locale_value(loc, 0x21u32, "0")
+    let text = raw.trim()
+    let fields: Vec<u16> = Vec.with_capacity(6u64)
+    let month_at: Option<u64> = .None
+    let am_pm: Option<(u64, bool)> = .None
+    let time_seps: Vec<u64> = Vec.with_capacity(2u64)
+    let date_seps: u64 = 0u64
+    let need_field = false
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        let c = dec.c
+        if c >= 48u32 && c <= 57u32 {
+            let end = pos
+            while end < text.len() && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 { end += 1u64 }
+            let fv_opt: Option<u16> = try std.num.parse_u16(text[pos..end].clone())
+            let .Some(fv) = fv_opt else {
+                return .Err(DISP_E_TYPEMISMATCH)
+            }
+            fields.push(fv)
+            need_field = false
+            pos = end
+        } else if is_unicode_alpha(c) {
+            let end = pos
+            while end < text.len() {
+                let d2 = std.text.decode_char(text, end)
+                if !is_unicode_alpha(d2.c) { break }
+                end += d2.len
+            }
+            let word = str_to_ascii_lower(text[pos..end].clone())
+            pos = end
+            let meridiem: Option<bool> = if word == "a" || word == "am" {
+                .Some(false)
+            } else if word == "p" || word == "pm" {
+                .Some(true)
+            } else if token_matches_loc(loc, 0x28u32, word) {
+                .Some(false)
+            } else if token_matches_loc(loc, 0x29u32, word) {
+                .Some(true)
+            } else {
+                .None
+            }
+            if meridiem is .Some(pm) {
+                if fields.is_empty() || need_field || am_pm.is_some() { return .Err(DISP_E_TYPEMISMATCH) }
+                am_pm = .Some((fields.len() - 1u64, pm))
+            } else {
+                let found_month: Option<u16> = .None
+                for mi in 0u32..12u32 {
+                    if token_matches_loc(loc, 0x38u32 + mi, word) || token_matches_loc(loc, 0x44u32 + mi, word) {
+                        found_month = .Some((mi + 1u32).to_u16())
+                        break
+                    }
+                }
+                if found_month is .Some(mv) {
+                    if month_at.is_some() { return .Err(DISP_E_TYPEMISMATCH) }
+                    month_at = .Some(fields.len())
+                    fields.push(mv)
+                    need_field = false
+                    if pos < text.len() && text.byte(pos) == 46u8 { pos += 1u64 }
+                } else {
+                    let found_day = for di in 0u32..7u32 {
+                        if token_matches_loc(loc, 0x2Au32 + di, word) || token_matches_loc(loc, 0x31u32 + di, word) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if found_day {
+                        if pos < text.len() && text.byte(pos) == 46u8 { pos += 1u64 }
+                    } else {
+                        return .Err(DISP_E_TYPEMISMATCH)
+                    }
+                }
+            }
+        } else {
+            let cs = text[pos..(pos + dec.len)].clone()
+            pos += dec.len
+            if is_unicode_ws(c) || (c == 44u32 && pos < text.len()) { continue }
+            if fields.is_empty() || need_field || pos == text.len() { return .Err(DISP_E_TYPEMISMATCH) }
+            if c == 45u32 || c == 47u32 || date_sep.starts_with(cs) {
+                date_seps += 1u64
+            } else if c == 58u32 || c == 46u32 {
+                time_seps.push(fields.len() - 1u64)
+            } else {
+                return .Err(DISP_E_TYPEMISMATCH)
+            }
+            need_field = true
+        }
+        if fields.len() > 6u64 || time_seps.len() > 2u64 || date_seps > 2u64 {
+            return .Err(DISP_E_TYPEMISMATCH)
+        }
+    }
+    if fields.is_empty() || need_field { return .Err(DISP_E_TYPEMISMATCH) }
+    let t_start: u64 = 0u64
+    let t_len: u64 = 0u64
+    if time_seps.is_empty() {
+        if am_pm is .Some((ai, _)) {
+            t_start = ai
+            t_len = 1u64
+        }
+    } else if time_seps.len() == 1u64 {
+        t_start = time_seps[0u64]
+        t_len = 2u64
+    } else if time_seps.len() == 2u64 && time_seps[0u64] + 1u64 == time_seps[1u64] {
+        t_start = time_seps[0u64]
+        t_len = 3u64
+    } else {
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    let t_end = t_start + t_len
+    if t_end > fields.len() || (t_start != 0u64 && t_end != fields.len()) {
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    if am_pm is .Some((ai, _)) {
+        if ai + 1u64 != t_end { return .Err(DISP_E_TYPEMISMATCH) }
+    }
+    if month_at is .Some(ma) {
+        if ma >= t_start && ma < t_end { return .Err(DISP_E_TYPEMISMATCH) }
+    }
+    let hour: u16 = if t_len >= 1u64 { fields[t_start] } else { 0u16 }
+    let minute: u16 = if t_len >= 2u64 { fields[t_start + 1u64] } else { 0u16 }
+    let second: u16 = if t_len >= 3u64 { fields[t_start + 2u64] } else { 0u16 }
+    if am_pm is .Some((_, pm)) {
+        if pm && hour < 12u16 { hour += 12u16 }
+        else if !pm && hour == 12u16 { hour = 0u16 }
+    }
+    let date_fields: Vec<u16> = Vec.new()
+    if t_start == 0u64 {
+        for i in t_end..fields.len() { date_fields.push(fields[i]) }
+    } else {
+        for i in 0u64..t_start { date_fields.push(fields[i]) }
+    }
+    let adj_ma: Option<u64> = match month_at {
+        .Some(ma) => .Some(if t_start == 0u64 { ma - t_len } else { ma })
+        .None => .None
+    }
+    let (year, month, day) = match calendar_fields(date_fields.view_of(), adj_ma, order) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(val) = system_time_fields_to_variant_time(
+        year.to_i64(), month.to_u32(), day.to_u32(),
+        hour.to_u32(), minute.to_u32(), second.to_u32(),
+    ) else {
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    .Ok(val)
+}
+
+/// `VarDateFromStr(strIn, lcid, dwFlags, pdateOut)` (ordinal 94).
+pub fn var_date_from_str(
+    mut state: Oleaut32BState,
+    in_va: u64,
+    lcid: u32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) || (flags & (VAR_TIMEVALUEONLY | VAR_DATEVALUEONLY)) == 3u32 {
+        return E_INVALIDARG
+    }
+    if in_va == 0u64 { return DISP_E_TYPEMISMATCH }
+    let .Some(units) = read_wide_z_units(in_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let text = utf16_units_to_str_lossy(units.view_of())
+    let _ = guest_wr_f64(out_va, 0.0f64)
+    let value = match parse_ole_date_str(mut state, text, lcid) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let trunc = std.f64.trunc(value)
+    let final_v = if (flags & VAR_TIMEVALUEONLY) != 0u32 {
+        std.f64.abs(value - trunc)
+    } else if (flags & VAR_DATEVALUEONLY) != 0u32 {
+        trunc
+    } else {
+        value
+    }
+    let _ = guest_wr_f64(out_va, final_v)
+    S_OK
+}
+
+priv fn automation_date_picture(picture: str, year: u16) -> str {
+    let out = std.text.with_capacity(picture.len())
+    let quoted = false
+    let i: u64 = 0u64
+    while i < picture.len() {
+        let dec = std.text.decode_char(picture, i)
+        if dec.c == 39u32 { quoted = !quoted }
+        if !quoted && dec.c == 121u32 { // 'y'
+            let n: u64 = 0u64
+            while i + n < picture.len() && picture.byte(i + n) == 121u8 { n += 1u64 }
+            i += n
+            if n == 1u64 { out.push("y") }
+            else if n == 2u64 { out.push("yy") }
+            else { std.text.push_u64(mut out, year.to_u64()) }
+        } else {
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+priv fn format_ole_date(
+    mut state: Oleaut32BState,
+    value: f64,
+    lcid: u32,
+    raw_flags: u32,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let loc = match automation_locale(mut state, lcid) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let u = match unpack_date(value) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let st: [u16; 8] = [u[0u64], u[1u64], u[2u64], u[3u64], u[4u64], u[5u64], u[6u64], 0u16]
+    if (raw_flags & VAR_CALENDAR_THAI) != 0u32 { st[0u64] += 553u16 }
+    let year = st[0u64]
+    if year < 1601u16 { st[0u64] = 2000u16 + (year % 400u16) }
+    let flags = raw_flags
+    let trunc = std.f64.trunc(value)
+    if (flags & LOCALE_USE_NLS) != 0u32 {
+        flags = flags & ~(VAR_TIMEVALUEONLY | VAR_DATEVALUEONLY)
+    } else if trunc == 0.0f64 {
+        flags = flags | VAR_TIMEVALUEONLY
+    } else if std.f64.abs(value - trunc) < 1e-12f64 {
+        flags = flags | VAR_DATEVALUEONLY
+    }
+    let out = ""
+    if (flags & VAR_TIMEVALUEONLY) == 0u32 {
+        let fmt = automation_date_picture(locale_value(loc, 0x1Fu32, "M/d/yyyy"), year)
+        let dp = match nls_format_date_or_time(mut state, loc, st, fmt, true) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        out.push(dp)
+    }
+    if (flags & VAR_DATEVALUEONLY) == 0u32 {
+        let fmt = locale_value(loc, 0x1003u32, "h:mm:ss tt")
+        let tp = match nls_format_date_or_time(mut state, loc, st, fmt, false) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        let cleaned = tp.replace("\u{202F}", " ").replace("\u{00A0}", " ")
+        if fmt.contains("tt") {
+            let pm = st[4u64] >= 12u16
+            let lbl = if pm { "PM" } else { "AM" }
+            let rep = locale_value(loc, if pm { 0x29u32 } else { 0x28u32 }, lbl)
+            cleaned = cleaned.replace(lbl, rep)
+        }
+        if !out.is_empty() { std.text.push_byte(mut out, 32u8) }
+        out.push(cleaned)
+    }
+    .Ok(out)
+}
+
+/// `VarBstrFromDate(dateIn, lcid, dwFlags, pbstrOut)` (ordinal 114).
+pub fn var_bstr_from_date(
+    mut state: Oleaut32BState,
+    value: f64,
+    lcid: u32,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
+    match format_ole_date(mut state, value, lcid, flags) {
+        .Ok(text) => automation_text_out(mut state, text, out_va)
+        .Err(hr) => hr
+    }
+}
+
+/// `VarMonthName(iMonth, fAbbrev, dwFlags, pbstrOut)` (ordinal 129).
+pub fn var_month_name(
+    mut state: Oleaut32BState,
+    month: i32,
+    abbreviated: i32,
+    _flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if month < 1i32 || month > 12i32 || !is_valid_guest_span(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let loc = match automation_locale(mut state, LOCALE_USER_DEFAULT) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let start: u32 = if abbreviated != 0i32 { 0x44u32 } else { 0x38u32 }
+    match locale_info_opt(loc, start + (month - 1i32).to_u32()) {
+        .Some(text) => automation_text_out(mut state, text, out_va)
+        .None => E_INVALIDARG
+    }
+}
+
+/// `VarWeekdayName(iWeekday, fAbbrev, iFirstDay, dwFlags, pbstrOut)` (ordinal 128).
+pub fn var_weekday_name(
+    mut state: Oleaut32BState,
+    weekday: i32,
+    abbreviated: i32,
+    first_day: i32,
+    _flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if weekday < 1i32 || weekday > 7i32 || first_day < 0i32 || first_day > 7i32
+        || !is_valid_guest_span(out_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    let loc = match automation_locale(mut state, LOCALE_USER_DEFAULT) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let first: i64 = if first_day == 0i32 {
+        locale_u32(loc, 0x100Cu32, 6u32).to_i64()
+    } else {
+        (first_day - 2i32).to_i64()
+    }
+    let start: u32 = if abbreviated != 0i32 { 0x31u32 } else { 0x2Au32 }
+    let idx = rem_euclid_i64((weekday - 1i32).to_i64() + first, 7i64).to_u32()
+    match locale_info_opt(loc, start + idx) {
+        .Some(text) => automation_text_out(mut state, text, out_va)
+        .None => E_INVALIDARG
+    }
+}

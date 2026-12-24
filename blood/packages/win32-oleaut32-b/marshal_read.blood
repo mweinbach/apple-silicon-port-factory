@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oleaut32/marshal.rs and
+// crates/win32-rt/src/misc/oleaut32.rs (Wine 12.0-rc2
+// dlls/oleaut32/{usrmarshal.c,safearray.c,oleaut32.spec} and include/oaidl.idl).
+// Copyright 1999 Sylvain St-Germain, 2002 Ove Kaaven, 2002-2003 Marcus Meissner,
+// 2003 Mike Hearn, 2003 Jon Griffiths.
+
+/// NDR32 Automation user-marshal callbacks (`BSTR_User*`, `VARIANT_User*`,
+/// `LPSAFEARRAY_User*`, and legacy 4-arg `LPSAFEARRAY_{Size,Marshal,Unmarshal}`)
+/// returning `Oleaut32BOutcome.RaiseException` on RPC fault.
+namespace win32_oleaut32_b
+
+// ---------------------------------------------------------------------------
+// Reader (unmarshal into owned pending values)
+// ---------------------------------------------------------------------------
+
+priv struct NdrReader {
+    cursor: NdrCursor
+    input_va: u64
+    msg_limit: u64
+    budget: u64
+    flags_va: u64
+    claims: Vec<u64>
+}
+
+priv fn ndr_reader_new(flags_va: u64, buf_va: u64, limit: u64) -> NdrReader {
+    NdrReader {
+        cursor: ndr_cursor_new(buf_va, limit)
+        input_va: buf_va
+        msg_limit: limit
+        budget: NDR_LIMIT
+        flags_va
+        claims: Vec.new()
+    }
+}
+
+priv fn ndr_reader_rollback(mut r: NdrReader) needs { Oleaut32BHost } {
+    if !r.claims.is_empty() {
+        Oleaut32BHost.wdtp_rollback_claims(r.claims.view_of())
+        r.claims.clear()
+    }
+}
+
+priv fn ndr_reader_after_cb(
+    state: Oleaut32BState,
+    mut r: NdrReader,
+) -> Result<(), u32> needs { Oleaut32BHost } {
+    let cur_lim = match marshal_buffer_limit(state, r.flags_va, r.input_va, false) {
+        .Ok(n) => n
+        .Err(c) => return .Err(c)
+    }
+    if cur_lim < r.msg_limit { r.msg_limit = cur_lim }
+    if r.msg_limit < r.cursor.limit { r.cursor.limit = r.msg_limit }
+    if r.cursor.pos > r.cursor.limit { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(())
+}
+
+priv fn ndr_reader_charge(mut r: NdrReader, bytes: u64) -> Result<(), u32> {
+    let .Some(next) = checked_sub64(r.budget, bytes) else { return .Err(RPC_X_INVALID_BOUND) }
+    r.budget = next
+    .Ok(())
+}
+
+priv fn ndr_reader_take(
+    state: Oleaut32BState,
+    mut r: NdrReader,
+    align: u64,
+    bytes: u64,
+) -> Result<u64, u32> needs { Oleaut32BHost } {
+    let cur = r.cursor
+    let off = match ndr_cursor_take(mut cur, align, bytes) {
+        .Ok(o) => o
+        .Err(c) => return .Err(c)
+    }
+    r.cursor = cur
+    let field = r.input_va.wrapping_add(off)
+    if marshal_check(state, field, bytes, false) is .Err(c) { return .Err(c) }
+    .Ok(field)
+}
+
+priv fn ndr_reader_interface(
+    state: Oleaut32BState,
+    mut r: NdrReader,
+    field_va: u64,
+    iid: Guid,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if port_guest_mem.GuestMemSys.rd_u32(field_va) == 0u32 { return .Ok(0u64) }
+    let payload = match ndr_reader_take(state, mut r, 4u64, WDTP_BYTES) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let obj = match Oleaut32BHost.wdtp_receive(r.flags_va, payload, iid) {
+        .Ok { claim_id, object_va } => {
+            r.claims.push(claim_id)
+            object_va
+        }
+        .Err(c) => return .Err(c)
+    }
+    if ndr_reader_after_cb(state, mut r) is .Err(c) {
+        return .Err(c)
+    }
+    .Ok(obj)
+}
+
+priv fn ndr_reader_bstr(
+    mut state: Oleaut32BState,
+    mut r: NdrReader,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let hdr = match ndr_reader_take(state, mut r, 4u64, 12u64) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let units = port_guest_mem.GuestMemSys.rd_u32(hdr)
+    let bytes = port_guest_mem.GuestMemSys.rd_u32(hdr + 4u64)
+    let copy_u = port_guest_mem.GuestMemSys.rd_u32(hdr + 8u64)
+    if copy_u != units || (bytes != std.u32.MAX && units != div_ceil_u32(bytes, 2u32)) {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    if bytes == std.u32.MAX {
+        return if units == 0u32 { .Ok(0u64) } else { .Err(RPC_X_BAD_STUB_DATA) }
+    }
+    let len = units.to_u64() * 2u64
+    if ndr_reader_charge(mut r, 6u64 + len) is .Err(c) { return .Err(c) }
+    let data = match ndr_reader_take(state, mut r, 1u64, len) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let s = alloc_bstr_len(mut state, data, units)
+    if s == 0u64 { .Err(RPC_S_OUT_OF_MEMORY) } else { .Ok(s) }
+}
+
+priv fn ndr_reader_variant(
+    mut state: Oleaut32BState,
+    mut r: NdrReader,
+    depth: u64,
+    in_array: bool,
+) -> Result<(u64, u16), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
+    let hdr = match ndr_reader_take(state, mut r, 8u64, 20u64) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let start = r.cursor.pos - 20u64
+    let chunks = port_guest_mem.GuestMemSys.rd_u32(hdr).to_u64()
+    let vt = port_guest_mem.GuestMemSys.rd_u16(hdr + 8u64)
+    if port_guest_mem.GuestMemSys.rd_u32(hdr + 4u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(hdr + 16u64) != ndr_variant_switch(vt)
+    {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let saved_limit = r.cursor.limit
+    if chunks < 3u64 || chunks > NDR_LIMIT / 8u64 { return .Err(RPC_X_INVALID_BOUND) }
+    let end_lim = start + chunks * 8u64
+    if end_lim < r.cursor.limit { r.cursor.limit = end_lim }
+    let val = match ndr_value_for_vt(vt, in_array) {
+        .Ok(v) => v
+        .Err(c) => return .Err(c)
+    }
+    let vbuf = alloc_var_buf(mut state)
+    if vbuf == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let _ = guest_copy(vbuf, hdr + 8u64, 8u64)
+    let storage: u16 = 0u16
+    let payload: u64 = if (vt & VT_BYREF) != 0u16 {
+        let sz_va = match ndr_reader_take(state, mut r, 4u64, 4u64) {
+            .Ok(p) => p
+            .Err(c) => {
+                let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+                free_scratch(mut state, vbuf)
+                return .Err(c)
+            }
+        }
+        if port_guest_mem.GuestMemSys.rd_u32(sz_va) != ndr_value_ref_size(val) {
+            let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+            free_scratch(mut state, vbuf)
+            return .Err(RPC_X_BAD_STUB_DATA)
+        }
+        let msz = ndr_value_memory(val)
+        if ndr_reader_charge(mut r, msz) is .Err(c) {
+            free_scratch(mut state, vbuf)
+            return .Err(c)
+        }
+        let p = task_alloc(mut state, msz)
+        if p == 0u64 {
+            free_scratch(mut state, vbuf)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        if marshal_check(state, p, msz, true) is .Err(c) {
+            task_free(mut state, p)
+            free_scratch(mut state, vbuf)
+            return .Err(c)
+        }
+        let _ = guest_zero(p, msz)
+        port_guest_mem.GuestMemSys.wr_u64(vbuf + 8u64, p)
+        if ndr_reader_after_cb(state, mut r) is .Err(c) {
+            let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+            free_scratch(mut state, vbuf)
+            return .Err(c)
+        }
+        p
+    } else if vt == VT_DECIMAL {
+        vbuf
+    } else {
+        vbuf + 8u64
+    }
+    let wlen = ndr_value_wire(val)
+    let f_va = match ndr_reader_take(state, mut r, if wlen > 4u64 { 8u64 } else { 1u64 }, wlen) {
+        .Ok(p) => p
+        .Err(c) => {
+            let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+            free_scratch(mut state, vbuf)
+            return .Err(c)
+        }
+    }
+    let err_code: Option<u32> = .None
+    match val {
+        .Scalar(nb) => {
+            if nb > 0u64 { let _ = guest_copy(payload, f_va, nb) }
+            if vt == VT_DECIMAL { let _ = guest_copy(vbuf, hdr + 8u64, 8u64) }
+        }
+        .Bstr => {
+            match ndr_reader_bstr(mut state, mut r) {
+                .Ok(b) => port_guest_mem.GuestMemSys.wr_u64(payload, b)
+                .Err(c) => err_code = .Some(c)
+            }
+        }
+        .Array => {
+            match ndr_reader_array(mut state, mut r, depth + 1u64, 0u64) {
+                .Ok((arr, stg)) => {
+                    storage = stg
+                    port_guest_mem.GuestMemSys.wr_u64(payload, arr)
+                }
+                .Err(c) => err_code = .Some(c)
+            }
+        }
+        .Nested => {
+            if port_guest_mem.GuestMemSys.rd_u32(f_va) != USER_TAG {
+                err_code = .Some(RPC_X_BAD_STUB_DATA)
+            } else {
+                match ndr_reader_variant(mut state, mut r, depth + 1u64, false) {
+                    .Ok((nbuf, stg)) => {
+                        storage = stg
+                        let _ = guest_copy(payload, nbuf, 24u64)
+                        free_scratch(mut state, nbuf)
+                    }
+                    .Err(c) => err_code = .Some(c)
+                }
+            }
+        }
+        .Interface(iid) => {
+            match ndr_reader_interface(state, mut r, f_va, iid) {
+                .Ok(obj) => port_guest_mem.GuestMemSys.wr_u64(payload, obj)
+                .Err(c) => err_code = .Some(c)
+            }
+        }
+    }
+    if err_code is .Some(c) {
+        let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+        free_scratch(mut state, vbuf)
+        return .Err(c)
+    }
+    if div_ceil_u64(r.cursor.pos - start, 8u64) != chunks {
+        let _ = ndr_free_variant(mut state, vbuf, 0u64).is_ok()
+        free_scratch(mut state, vbuf)
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    r.cursor.limit = if saved_limit < r.msg_limit { saved_limit } else { r.msg_limit }
+    .Ok((vbuf, storage))
+}
+
+priv fn ndr_reader_array(
+    mut state: Oleaut32BState,
+    mut r: NdrReader,
+    depth: u64,
+    hint_va: u64,
+) -> Result<(u64, u16), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
+    let m_va = match ndr_reader_take(state, mut r, 4u64, 4u64) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(m_va) == 0u32 { return .Ok((0u64, 0u16)) }
+    let hdr = match ndr_reader_take(state, mut r, 4u64, 28u64) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let dims = port_guest_mem.GuestMemSys.rd_u32(hdr).to_u64()
+    if dims == 0u64 || dims != port_guest_mem.GuestMemSys.rd_u16(hdr + 4u64).to_u64() {
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u16(hdr + 6u64)
+    let width = port_guest_mem.GuestMemSys.rd_u32(hdr + 8u64).to_u64()
+    let vt = port_guest_mem.GuestMemSys.rd_u16(hdr + 14u64)
+    let tag = port_guest_mem.GuestMemSys.rd_u32(hdr + 16u64)
+    let count = port_guest_mem.GuestMemSys.rd_u32(hdr + 20u64).to_u64()
+    let present = port_guest_mem.GuestMemSys.rd_u32(hdr + 24u64) != 0u32
+    let iid: Option<Guid> = if (flags & FADF_HAVEIID) != 0u16 {
+        let g_va = match ndr_reader_take(state, mut r, 4u64, 16u64) {
+            .Ok(p) => p
+            .Err(c) => return .Err(c)
+        }
+        .Some(guest_read_guid(g_va) ?? GUID_ZERO)
+    } else {
+        .None
+    }
+    let base_cell = match ndr_cell_classify(vt, flags, width, iid) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let cell = match ndr_cell_explicit_iid(state, base_cell, flags, hint_va, true) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if ndr_cell_wire(cell) != width || ndr_cell_tag(cell, flags) != tag || (!present && count != 0u64) {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let bounds = match ndr_reader_take(state, mut r, 4u64, 8u64 * dims + 4u64) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    match ndr_count_cells(bounds, dims) {
+        .Ok(n) => if n != count { return .Err(RPC_X_INVALID_BOUND) }
+        .Err(e) => return .Err(e)
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(bounds + 8u64 * dims).to_u64() != count {
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    let bytes = match ndr_data_size(cell, count) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if ndr_reader_charge(mut r, SAFEARRAY_HIDDEN_SIZE + 24u64 + 8u64 * dims + bytes) is .Err(c) {
+        return .Err(c)
+    }
+    let scalar_src: u64 = 0u64
+    if cell is .Scalar(n) && present {
+        match ndr_reader_take(state, mut r, n, bytes) {
+            .Ok(p) => scalar_src = p
+            .Err(c) => return .Err(c)
+        }
+    } else {
+        let minimum: u64 = match cell {
+            .Bstr => 12u64
+            .Variant => 20u64
+            .Interface(_) => 4u64
+            .Scalar(_) => 0u64
+        }
+        let .Some(need) = checked_mul64(minimum, count) else { return .Err(RPC_X_INVALID_BOUND) }
+        if need > r.cursor.limit - r.cursor.pos { return .Err(RPC_X_INVALID_BOUND) }
+    }
+    let out_slot = oa_heap_alloc(mut state, 8u64, true)
+    if out_slot == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    let dhr = safe_array_alloc_descriptor(mut state, dims.to_u32(), out_slot)
+    let arr = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+    oa_heap_free(mut state, out_slot)
+    if marshal_hr(dhr) is .Err(c) { return .Err(c) }
+    if cell is .Interface(g) {
+        if (flags & FADF_HAVEIID) != 0u16 {
+            let evt = if (flags & FADF_DISPATCH) != 0u16 { VT_DISPATCH } else { VT_UNKNOWN }
+            sa_set_features_for_vt(evt, arr)
+            sa_set_hidden_guid(arr, g)
+        } else {
+            let kind = if vt == VT_DISPATCH { FADF_DISPATCH } else { FADF_UNKNOWN }
+            port_guest_mem.GuestMemSys.wr_u16(arr + 2u64, FADF_HAVEVARTYPE | kind)
+            sa_set_hidden_u32(arr, vt.to_u32())
+        }
+    } else if vt != 0u16 {
+        sa_set_features_for_vt(vt, arr)
+    }
+    let gen_f = port_guest_mem.GuestMemSys.rd_u16(arr + 2u64)
+    port_guest_mem.GuestMemSys.wr_u16(arr + 2u64, gen_f | (flags & (FADF_FIXEDSIZE | FADF_VARIANT)))
+    port_guest_mem.GuestMemSys.wr_u32(arr + 4u64, ndr_cell_memory(cell).to_u32())
+    for i in 0u64..dims {
+        let _ = guest_copy(arr + 24u64 + 8u64 * (dims - i - 1u64), bounds + i * 8u64, 8u64)
+    }
+    if marshal_hr(safe_array_alloc_data(mut state, arr)) is .Err(c) {
+        let _ = safe_array_destroy_internal(mut state, arr)
+        return .Err(c)
+    }
+    let data = port_guest_mem.GuestMemSys.rd_u64(arr + 16u64)
+    let err_code: Option<u32> = .None
+    match cell {
+        .Scalar(_) => {
+            if scalar_src != 0u64 && bytes != 0u64 { let _ = guest_copy(data, scalar_src, bytes) }
+        }
+        .Interface(g) => {
+            for i in 0u64..count {
+                match ndr_reader_take(state, mut r, 4u64, 4u64) {
+                    .Ok(f) => {
+                        match ndr_reader_interface(state, mut r, f, g) {
+                            .Ok(obj) => port_guest_mem.GuestMemSys.wr_u64(data + i * 8u64, obj)
+                            .Err(c) => {
+                                err_code = .Some(c)
+                                break
+                            }
+                        }
+                    }
+                    .Err(c) => {
+                        err_code = .Some(c)
+                        break
+                    }
+                }
+            }
+        }
+        .Bstr => {
+            for i in 0u64..count {
+                match ndr_reader_bstr(mut state, mut r) {
+                    .Ok(b) => port_guest_mem.GuestMemSys.wr_u64(data + i * 8u64, b)
+                    .Err(c) => {
+                        err_code = .Some(c)
+                        break
+                    }
+                }
+            }
+        }
+        .Variant => {
+            for i in 0u64..count {
+                match ndr_reader_variant(mut state, mut r, depth + 1u64, true) {
+                    .Ok((ebuf, estg)) => {
+                        if estg != 0u16 {
+                            let _ = ndr_free_variant(mut state, ebuf, 0u64).is_ok()
+                            free_scratch(mut state, ebuf)
+                            err_code = .Some(NDR_BAD_CALLEE)
+                            break
+                        }
+                        let _ = guest_copy(data + i * 24u64, ebuf, 24u64)
+                        free_scratch(mut state, ebuf)
+                    }
+                    .Err(c) => {
+                        err_code = .Some(c)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if err_code is .Some(c) {
+        let _ = safe_array_destroy_internal(mut state, arr)
+        return .Err(c)
+    }
+    .Ok((arr, flags & SA_STORAGE_FLAGS))
+}
+
+// ---------------------------------------------------------------------------
+// Assignment, release, and entry-point helpers
+// ---------------------------------------------------------------------------
+
+priv fn ndr_assign_array(
+    state: Oleaut32BState,
+    slot_va: u64,
+    inc_slot_va: u64,
+    storage: u16,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_check(state, slot_va, 8u64, true) is .Err(c) { return .Err(c) }
+    let old = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    let new_arr = port_guest_mem.GuestMemSys.rd_u64(inc_slot_va)
+    if old != 0u64 {
+        if ndr_validate_release_array(state, old) is .Err(c) { return .Err(c) }
+        let a = match ndr_array_view_read(state, old, true) {
+            .Ok(v) => v
+            .Err(c) => return .Err(c)
+        }
+        if new_arr != 0u64 {
+            let b = match ndr_array_view_read(state, new_arr, true) {
+                .Ok(v) => v
+                .Err(c) => return .Err(c)
+            }
+            if a.dims == b.dims {
+                if (a.features & SA_STORAGE_FLAGS) != storage
+                    || ((a.features ^ b.features) & FADF_FIXEDSIZE) != 0u16
+                {
+                    return .Err(NDR_BAD_CALLEE)
+                }
+                let both_scalar = (a.cell is .Scalar(_)) && (b.cell is .Scalar(_))
+                let same_iface = a.cell == b.cell
+                    && ndr_cell_tag(a.cell, a.features) == ndr_cell_tag(b.cell, b.features)
+                    && ((a.features ^ b.features) & (FADF_UNKNOWN | FADF_DISPATCH)) == 0u16
+                if (same_iface || both_scalar) && (a.vt == 0u16) == (b.vt == 0u16) {
+                    if a.bytes == b.bytes {
+                        if a.bytes != 0u64 { guest_swap_bytes(a.data, b.data, a.bytes) }
+                    } else {
+                        if (a.features & (SA_STORAGE_FLAGS | FADF_FIXEDSIZE)) != 0u16 {
+                            return .Err(NDR_BAD_CALLEE)
+                        }
+                        guest_swap_bytes(old + 16u64, new_arr + 16u64, 8u64)
+                    }
+                    guest_swap_bytes(old + 24u64, new_arr + 24u64, 8u64 * a.dims)
+                    guest_swap_bytes(old + 4u64, new_arr + 4u64, 4u64)
+                    if a.vt != 0u16 {
+                        sa_set_hidden_u32(old, b.vt.to_u32())
+                        sa_set_hidden_u32(new_arr, a.vt.to_u32())
+                    }
+                    return .Ok(())
+                }
+            }
+        }
+        if storage != 0u16
+            || (a.features & SA_STORAGE_FLAGS) != 0u16
+            || (new_arr != 0u64 && (a.features & FADF_FIXEDSIZE) != 0u16)
+        {
+            return .Err(NDR_BAD_CALLEE)
+        }
+    } else if storage != 0u16 {
+        return .Err(NDR_BAD_CALLEE)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(slot_va, new_arr)
+    port_guest_mem.GuestMemSys.wr_u64(inc_slot_va, old)
+    .Ok(())
+}
+
+priv fn ndr_free_variant(
+    mut state: Oleaut32BState,
+    var_va: u64,
+    depth: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
+    if marshal_check(state, var_va, 24u64, true) is .Err(c) { return .Err(c) }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
+    let byref = (vt & VT_BYREF) != 0u16
+    if !byref && (vt & VT_ARRAY) == 0u16 && vt != VT_UNKNOWN && vt != VT_DISPATCH {
+        return marshal_hr(variant_clear_internal(mut state, var_va))
+    }
+    let val = match ndr_value_for_vt(vt, false) {
+        .Ok(v) => v
+        .Err(c) => return .Err(c)
+    }
+    let payload = if byref { port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64) } else { var_va + 8u64 }
+    if payload == 0u64 {
+        variant_init_internal(var_va)
+        return .Ok(())
+    }
+    if marshal_check(state, payload, ndr_value_memory(val), true) is .Err(c) { return .Err(c) }
+    let owned = byref && payload != var_va && task_owns(state, payload)
+    let target: u64 = 0u64
+    if val is .Array || val is .Interface(_) {
+        target = port_guest_mem.GuestMemSys.rd_u64(payload)
+        if val is .Interface(_) {
+            if marshal_validate_release(target) is .Err(c) { return .Err(c) }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(payload, 0u64)
+    }
+    variant_init_internal(var_va)
+    match val {
+        .Bstr => { let _ = bstr_user_free(mut state, 0u64, payload) }
+        .Nested => {
+            if ndr_free_variant(mut state, payload, depth + 1u64) is .Err(c) { return .Err(c) }
+        }
+        _ => {}
+    }
+    if owned { task_free(mut state, payload) }
+    if target != 0u64 {
+        if val is .Array {
+            if marshal_hr(safe_array_destroy_internal(mut state, target)) is .Err(c) { return .Err(c) }
+        } else if val is .Interface(_) {
+            let _ = com_release(mut state, target)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ndr_snapshot_dst(
+    state: Oleaut32BState,
+    var_va: u64,
+) -> Result<(u16, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_check(state, var_va, 24u64, true) is .Err(c) { return .Err(c) }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
+    let data: Vec<u8> = Vec.with_capacity(16u64)
+    data.resize_u8(16u64, 0u8)
+    if vt == VT_DECIMAL {
+        for i in 0u64..16u64 { data[i] = port_guest_mem.GuestMemSys.rd_u8(var_va + i) }
+    } else {
+        let nb: u64 = if (vt & VT_BYREF) != 0u16 {
+            8u64
+        } else {
+            match ndr_value_for_vt(vt, false) {
+                .Ok(v) => ndr_value_memory(v)
+                .Err(c) => return .Err(c)
+            }
+        }
+        for i in 0u64..nb { data[i] = port_guest_mem.GuestMemSys.rd_u8(var_va + 8u64 + i) }
+    }
+    .Ok((vt, move data))
+}
+
+priv fn ndr_assign_variant(
+    mut state: Oleaut32BState,
+    dst_va: u64,
+    src_va: u64,
+    storage: u16,
+    depth: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
+    if marshal_check(state, dst_va, 24u64, true) is .Err(c) { return .Err(c) }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(src_va)
+    if (vt & VT_BYREF) != 0u16 && vt == port_guest_mem.GuestMemSys.rd_u16(dst_va) {
+        let old = port_guest_mem.GuestMemSys.rd_u64(dst_va + 8u64)
+        if old != 0u64 {
+            let new_p = port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64)
+            let val = match ndr_value_for_vt(vt, false) {
+                .Ok(v) => v
+                .Err(c) => return .Err(c)
+            }
+            if marshal_check(state, old, ndr_value_memory(val), true) is .Err(c) { return .Err(c) }
+            match val {
+                .Array => {
+                    if ndr_assign_array(state, old, new_p, storage) is .Err(c) { return .Err(c) }
+                }
+                .Nested => {
+                    if ndr_assign_variant(mut state, old, new_p, storage, depth + 1u64) is .Err(c) {
+                        return .Err(c)
+                    }
+                }
+                .Bstr => {
+                    let w = ndr_writer_new(0u64, NDR_LIMIT, true)
+                    let r = ndr_writer_bstr(state, mut w, port_guest_mem.GuestMemSys.rd_u64(old))
+                    ndr_writer_cleanup(state, mut w)
+                    if r is .Err(c) { return .Err(c) }
+                    guest_swap_bytes(old, new_p, 8u64)
+                }
+                .Interface(_) => {
+                    if marshal_validate_release(port_guest_mem.GuestMemSys.rd_u64(old)) is .Err(c) {
+                        return .Err(c)
+                    }
+                    guest_swap_bytes(old, new_p, 8u64)
+                }
+                .Scalar(nb) => {
+                    if nb > 0u64 { let _ = guest_copy(old, new_p, nb) }
+                }
+            }
+            let _ = guest_copy(dst_va, src_va, 8u64)
+            return .Ok(())
+        }
+    }
+    if storage != 0u16 { return .Err(NDR_BAD_CALLEE) }
+    let old_vt = port_guest_mem.GuestMemSys.rd_u16(dst_va)
+    if old_vt != VT_EMPTY && (old_vt & VT_BYREF) == 0u16 {
+        if ndr_validate_release_variant(state, dst_va) is .Err(c) { return .Err(c) }
+        guest_swap_bytes(src_va, dst_va, 24u64)
+        return .Ok(())
+    }
+    if marshal_hr(variant_clear_internal(mut state, dst_va)) is .Err(c) { return .Err(c) }
+    let _ = guest_copy(dst_va, src_va, 24u64)
+    let _ = guest_zero(src_va, 24u64)
+    .Ok(())
+}
+
+priv fn ndr_free_array(
+    mut state: Oleaut32BState,
+    slot_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_check(state, slot_va, 8u64, true) is .Err(c) { return .Err(c) }
+    let arr = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    if arr != 0u64 {
+        if ndr_validate_release_array(state, arr) is .Err(c) { return .Err(c) }
+        port_guest_mem.GuestMemSys.wr_u64(slot_va, 0u64)
+        if marshal_hr(safe_array_destroy_internal(mut state, arr)) is .Err(c) {
+            if port_guest_mem.GuestMemSys.rd_u64(slot_va) == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(slot_va, arr)
+            }
+            return .Err(c)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ndr_measure(
+    state: Oleaut32BState,
+    flags_va: u64,
+    start: u64,
+    limit: u64,
+    spec: NdrEncodeSpec,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let cap = if limit < std.u32.MAX.to_u64() { limit } else { std.u32.MAX.to_u64() }
+    let .Some(avail) = checked_sub64(cap, start) else { return .Err(RPC_X_INVALID_BOUND) }
+    let eff = if avail < NDR_LIMIT { avail } else { NDR_LIMIT }
+    let w = ndr_writer_new(start, eff, false)
+    let r1 = ndr_encode(state, mut w, spec)
+    if r1 is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        return .Err(c)
+    }
+    let r2 = ndr_writer_prepare(state, mut w, flags_va)
+    let pos = w.cursor.pos
+    ndr_writer_cleanup(state, mut w)
+    if r2 is .Err(c) { return .Err(c) }
+    .Ok(start + pos)
+}
+
+priv fn ndr_run_marshal(
+    mut state: Oleaut32BState,
+    flags_va: u64,
+    buf_va: u64,
+    limit: u64,
+    spec: NdrEncodeSpec,
+    check_slot_va: u64,
+    check_expected: u64,
+    mismatch_code: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let w = ndr_writer_new(buf_va, limit, false)
+    if ndr_encode(state, mut w, spec) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        return .Err(c)
+    }
+    let bytes = w.cursor.pos
+    if marshal_check(state, buf_va, bytes, true) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        return .Err(c)
+    }
+    if marshal_check(state, buf_va, bytes, false) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        return .Err(c)
+    }
+    let scratch: u64 = 0u64
+    if bytes > 0u64 {
+        let .Ok(p) = (try state.heap.alloc(0u32, bytes)) else {
+            ndr_writer_cleanup(state, mut w)
+            return .Err(RPC_S_OUT_OF_MEMORY)
+        }
+        scratch = p
+        let _ = guest_copy(scratch, buf_va, bytes)
+    }
+    w.cursor = ndr_cursor_new(buf_va, bytes)
+    w.output_va = scratch
+    w.reqs.clear()
+    w.req_dsts.clear()
+    if ndr_encode(state, mut w, spec) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        free_scratch(mut state, scratch)
+        return .Err(c)
+    }
+    if bytes != w.cursor.pos {
+        ndr_writer_cleanup(state, mut w)
+        free_scratch(mut state, scratch)
+        return .Err(RPC_X_INVALID_BOUND)
+    }
+    if ndr_writer_prepare(state, mut w, flags_va) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        free_scratch(mut state, scratch)
+        return .Err(c)
+    }
+    if check_slot_va != 0u64 {
+        match marshal_slot_value(state, check_slot_va) {
+            .Ok(cur) => {
+                if cur != check_expected {
+                    ndr_writer_cleanup(state, mut w)
+                    free_scratch(mut state, scratch)
+                    return .Err(mismatch_code)
+                }
+            }
+            .Err(c) => {
+                ndr_writer_cleanup(state, mut w)
+                free_scratch(mut state, scratch)
+                return .Err(c)
+            }
+        }
+    }
+    match marshal_buffer_limit(state, flags_va, buf_va, true) {
+        .Ok(cur_lim) => {
+            if bytes > cur_lim {
+                ndr_writer_cleanup(state, mut w)
+                free_scratch(mut state, scratch)
+                return .Err(RPC_X_INVALID_BOUND)
+            }
+        }
+        .Err(c) => {
+            ndr_writer_cleanup(state, mut w)
+            free_scratch(mut state, scratch)
+            return .Err(c)
+        }
+    }
+    if marshal_check(state, buf_va, bytes, true) is .Err(c) {
+        ndr_writer_cleanup(state, mut w)
+        free_scratch(mut state, scratch)
+        return .Err(c)
+    }
+    if w.batch_token is .Some(tok) {
+        w.batch_token = .None
+        if Oleaut32BHost.wdtp_publish(tok) is .Some(c) {
+            ndr_writer_cleanup(state, mut w)
+            free_scratch(mut state, scratch)
+            return .Err(c)
+        }
+    }
+    if bytes > 0u64 {
+        let _ = guest_copy(buf_va, scratch, bytes)
+    }
+    free_scratch(mut state, scratch)
+    .Ok(buf_va + bytes)
+}
+
+priv fn ndr_receive_array(
+    mut state: Oleaut32BState,
+    mut r: NdrReader,
+    slot_va: u64,
+    is_legacy: bool,
+    iid_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if marshal_check(state, slot_va, 8u64, true) is .Err(c) { return .Err(c) }
+    let prev = match marshal_slot_value(state, slot_va) {
+        .Ok(v) => v
+        .Err(c) => return .Err(c)
+    }
+    let (temp_raw, storage) = match ndr_reader_array(mut state, mut r, 0u64, if is_legacy { iid_va } else { 0u64 }) {
+        .Ok(v) => v
+        .Err(c) => return .Err(c)
+    }
+    let temp_slot = oa_heap_alloc(mut state, 8u64, true)
+    if temp_slot == 0u64 {
+        let _ = safe_array_destroy_internal(mut state, temp_raw)
+        return .Err(RPC_S_OUT_OF_MEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(temp_slot, temp_raw)
+    let err: Option<u32> = Oleaut32BHost.wdtp_validate_claims(r.claims.view_of())
+    if err.is_none() {
+        match marshal_slot_value(state, slot_va) {
+            .Ok(cur) => if cur != prev { err = .Some(RPC_X_BAD_STUB_DATA) }
+            .Err(c) => err = .Some(c)
+        }
+    }
+    if err.is_none() && is_legacy && prev != 0u64 {
+        match ndr_array_view_read(state, prev, true) {
+            .Ok(a) => {
+                if port_guest_mem.GuestMemSys.rd_u32(prev + 8u64) != 0u32 {
+                    err = .Some(NDR_BAD_CALLEE)
+                } else if temp_raw != 0u64 {
+                    match ndr_array_view_read(state, temp_raw, true) {
+                        .Ok(b) => {
+                            let diff = a.features ^ (b.features | storage)
+                            let bad_iface = match (a.cell, b.cell) {
+                                (.Interface(l), .Interface(rv)) => l != rv
+                                _ => false
+                            }
+                            if a.dims != b.dims || (diff & ~FADF_CREATEVECTOR) != 0u16 || bad_iface {
+                                err = .Some(NDR_BAD_CALLEE)
+                            }
+                        }
+                        .Err(c) => err = .Some(c)
+                    }
+                }
+            }
+            .Err(_) => err = .Some(NDR_ARRAY_UNAVAILABLE)
+        }
+    }
+    if err.is_none() {
+        if ndr_assign_array(state, slot_va, temp_slot, storage) is .Err(c) {
+            err = .Some(c)
+        }
+    }
+    let displaced = port_guest_mem.GuestMemSys.rd_u64(temp_slot)
+    oa_heap_free(mut state, temp_slot)
+    if err.is_none() && !r.claims.is_empty() {
+        Oleaut32BHost.wdtp_commit_claims(r.claims.view_of())
+        r.claims.clear()
+    }
+    if displaced != 0u64 {
+        let _ = safe_array_destroy_internal(mut state, displaced)
+    }
+    if err is .Some(c) { .Err(c) } else { .Ok(()) }
+}
+
+priv fn ndr_user_marshal(
+    mut state: Oleaut32BState,
+    is_array: bool,
+    op: u32,
+    flags_va: u64,
+    start: u64,
+    limit: u64,
+    mem_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    let source_arr: u64 = 0u64
+    let check_slot: u64 = 0u64
+    let spec = if is_array && (op == 0u32 || op == 1u32) {
+        match marshal_slot_value(state, mem_va) {
+            .Ok(a) => {
+                source_arr = a
+                check_slot = mem_va
+                NdrEncodeSpec.Array(a, 0u64, .None)
+            }
+            .Err(c) => return .Err(c)
+        }
+    } else {
+        NdrEncodeSpec.Variant(mem_va)
+    }
+    if op == 0u32 {
+        let sz = match ndr_measure(state, flags_va, start, limit, spec) {
+            .Ok(n) => n
+            .Err(c) => return .Err(c)
+        }
+        if check_slot != 0u64 {
+            match marshal_slot_value(state, check_slot) {
+                .Ok(cur) => if cur != source_arr { return .Err(RPC_X_BAD_STUB_DATA) }
+                .Err(c) => return .Err(c)
+            }
+        }
+        return .Ok(sz)
+    }
+    if op == 1u32 || op == 2u32 {
+        let .Some(avail) = checked_sub64(limit, start) else { return .Err(RPC_X_INVALID_BOUND) }
+        let blim = match marshal_buffer_limit(state, flags_va, start, op == 1u32) {
+            .Ok(n) => n
+            .Err(c) => return .Err(c)
+        }
+        let bytes = if avail < blim { avail } else { blim }
+        if op == 1u32 {
+            return ndr_run_marshal(
+                mut state, flags_va, start, bytes, spec, check_slot, source_arr, RPC_X_BAD_STUB_DATA
+            )
+        }
+        let r = ndr_reader_new(flags_va, start, bytes)
+        let res: Result<(), u32> = if !is_array {
+            match ndr_snapshot_dst(state, mem_va) {
+                .Ok(prev) => {
+                    match ndr_reader_variant(mut state, mut r, 0u64, false) {
+                        .Ok((tbuf, stg)) => {
+                            let err = Oleaut32BHost.wdtp_validate_claims(r.claims.view_of())
+                            if err.is_none() {
+                                match ndr_snapshot_dst(state, mem_va) {
+                                    .Ok(cur) => {
+                                        if cur.0 != prev.0 || cur.1 != prev.1 {
+                                            err = .Some(RPC_X_BAD_STUB_DATA)
+                                        }
+                                    }
+                                    .Err(c) => err = .Some(c)
+                                }
+                            }
+                            if err.is_none() {
+                                if ndr_assign_variant(mut state, mem_va, tbuf, stg, 0u64) is .Err(c) {
+                                    err = .Some(c)
+                                }
+                            }
+                            if err.is_none() && !r.claims.is_empty() {
+                                Oleaut32BHost.wdtp_commit_claims(r.claims.view_of())
+                                r.claims.clear()
+                            }
+                            if port_guest_mem.GuestMemSys.rd_u16(tbuf) != 0u16 {
+                                let _ = ndr_free_variant(mut state, tbuf, 0u64).is_ok()
+                            }
+                            free_scratch(mut state, tbuf)
+                            if err is .Some(c) { .Err(c) } else { .Ok(()) }
+                        }
+                        .Err(c) => .Err(c)
+                    }
+                }
+                .Err(c) => .Err(c)
+            }
+        } else {
+            ndr_receive_array(mut state, mut r, mem_va, false, 0u64)
+        }
+        let pos = r.cursor.pos
+        ndr_reader_rollback(mut r)
+        match res {
+            .Ok(()) => return .Ok(start + pos)
+            .Err(c) => return .Err(c)
+        }
+    }
+    if op == 3u32 {
+        if mem_va != 0u64 {
+            if !is_array {
+                if ndr_validate_release_variant(state, mem_va) is .Err(c) { return .Err(c) }
+                if ndr_free_variant(mut state, mem_va, 0u64) is .Err(c) { return .Err(c) }
+            } else {
+                if ndr_free_array(mut state, mem_va) is .Err(c) { return .Err(c) }
+            }
+        }
+        return .Ok(0u64)
+    }
+    .Err(RPC_X_BAD_STUB_DATA)
+}
+
+priv fn ndr_legacy_array(
+    mut state: Oleaut32BState,
+    op: u32,
+    flags_va: u64,
+    start: u64,
+    slot_va: u64,
+    iid_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    if op == 2u32 {
+        if marshal_check(state, slot_va, 8u64, true).is_err() { return .Err(NDR_ARRAY_UNAVAILABLE) }
+        let bytes = match marshal_buffer_limit(state, flags_va, start, false) {
+            .Ok(n) => n
+            .Err(c) => return .Err(c)
+        }
+        let r = ndr_reader_new(flags_va, start, bytes)
+        let res = ndr_receive_array(mut state, mut r, slot_va, true, iid_va)
+        let pos = r.cursor.pos
+        ndr_reader_rollback(mut r)
+        match res {
+            .Ok(()) => return .Ok(start + pos)
+            .Err(c) => {
+                let mapped = if c == RPC_X_INVALID_BOUND {
+                    RPC_X_BAD_STUB_DATA
+                } else if c == RPC_S_OUT_OF_MEMORY {
+                    NDR_E_OUTOFMEMORY
+                } else {
+                    c
+                }
+                return .Err(mapped)
+            }
+        }
+    }
+    let arr = match marshal_slot_value(state, slot_va) {
+        .Ok(v) => v
+        .Err(_) => return .Err(NDR_INVALID_ARRAY)
+    }
+    let lock = match source_lock_acquire(state, arr) {
+        .Ok(p) => p
+        .Err(c) => return .Err(c)
+    }
+    let spec = NdrEncodeSpec.Array(arr, iid_va, .Some(lock.prior))
+    if op == 0u32 {
+        let r = ndr_measure(state, flags_va, start, std.u64.MAX, spec)
+        let u = source_lock_release(state, mut lock)
+        let sz = match r {
+            .Ok(n) => n
+            .Err(c) => return .Err(c)
+        }
+        if u is .Err(c) { return .Err(c) }
+        match marshal_slot_value(state, slot_va) {
+            .Ok(cur) => if cur != arr { return .Err(NDR_INVALID_ARRAY) }
+            .Err(c) => return .Err(c)
+        }
+        return .Ok(sz)
+    }
+    if op == 1u32 {
+        let bytes = match marshal_buffer_limit(state, flags_va, start, true) {
+            .Ok(n) => n
+            .Err(c) => {
+                let _ = source_lock_release(state, mut lock).is_ok()
+                return .Err(c)
+            }
+        }
+        let r = ndr_run_marshal(
+            mut state, flags_va, start, bytes, spec, slot_va, arr, NDR_INVALID_ARRAY
+        )
+        let u = source_lock_release(state, mut lock)
+        match r {
+            .Ok(end) => {
+                if u is .Err(c) { .Err(c) } else { .Ok(end) }
+            }
+            .Err(c) => .Err(c)
+        }
+    } else {
+        let _ = source_lock_release(state, mut lock).is_ok()
+        .Err(RPC_X_BAD_STUB_DATA)
+    }
+}
+
+priv fn ndr_checked_outcome(
+    res: Result<u64, u32>,
+    fallback: u64,
+    ret64: bool,
+) -> Oleaut32BOutcome {
+    match res {
+        .Ok(v) => if ret64 { res_u64(v) } else { res_u32((v & 0xFFFF_FFFFu64).to_u32()) }
+        .Err(code) => .RaiseException { code, fallback_rax: fallback }
+    }
+}
+
+pub fn variant_user_op(
+    mut state: Oleaut32BState, op: u32, flags: u64, start: u64, val: u64, ret64: bool
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    ndr_checked_outcome(
+        ndr_user_marshal(mut state, false, op, flags, start, std.u64.MAX, val), start, ret64
+    )
+}
+
+pub fn safearray_user_op(
+    mut state: Oleaut32BState, op: u32, flags: u64, start: u64, val: u64, ret64: bool
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    ndr_checked_outcome(
+        ndr_user_marshal(mut state, true, op, flags, start, std.u64.MAX, val), start, ret64
+    )
+}
+
+pub fn safearray_legacy_op(
+    mut state: Oleaut32BState, op: u32, flags: u64, start: u64, slot: u64, iid: u64, ret64: bool
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    ndr_checked_outcome(
+        ndr_legacy_array(mut state, op, flags, start, slot, iid), start, ret64
+    )
+}
