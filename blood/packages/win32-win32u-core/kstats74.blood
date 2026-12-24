@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kstats74.rs and Wine 12
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local WDDM hybrid query cache, named NT bundle open, and FlipManager
+/// shared-resource adapter-LUID syscalls (`kstats74.rs`, 4 exports).
+namespace win32_win32u_core
+
+priv const HYBRID_QUERY_SIZE: u64 = 20u64
+priv const OPEN_BUNDLE_NAME_SIZE: u64 = 24u64
+priv const DISALLOWED_BUNDLE_ACCESS: u32 = 0x0DE0_0000u32
+
+priv fn kstats_validate_live_luid(luid: u64) -> bool needs { Win32uCoreHost } {
+    if luid == 0u64 { return false }
+    match adapter_current_identity() {
+        .Some(id) => id.luid == luid
+        .None => false
+    }
+}
+
+priv fn fn_nt_gdi_dd_ddi_cache_hybrid_query_value(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(p_va, HYBRID_QUERY_SIZE, false) || !valid_guest(p_va, 4u64, true) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(input) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(luid) = rd_u64(p_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(query_type) = rd_u32(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let out: u32 = match query_type {
+        0u32 => {
+            if !kstats_validate_live_luid(luid) { return NT_INVALID_PARAMETER }
+            let existing = state.hybrid_per_adapter.lookup(luid) ?? 0u32
+            if existing != 0u32 {
+                existing
+            } else {
+                if input != 0u32 {
+                    state.hybrid_per_adapter.insert(luid, input)
+                }
+                input
+            }
+        }
+        1u32 => {
+            if state.hybrid_slot_1 != 0u32 {
+                state.hybrid_slot_1
+            } else {
+                state.hybrid_slot_1 = input
+                input
+            }
+        }
+        2u32 => {
+            if state.hybrid_slot_2 != 0u32 {
+                state.hybrid_slot_2
+            } else {
+                state.hybrid_slot_2 = input
+                input
+            }
+        }
+        _ => input
+    }
+    let _ = wr_u32(p_va, out)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_get_cached_hybrid_query_value(
+    state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(p_va, HYBRID_QUERY_SIZE, false) || !valid_guest(p_va, 4u64, true) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(luid) = rd_u64(p_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(query_type) = rd_u32(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let out: u32 = match query_type {
+        0u32 => {
+            if !kstats_validate_live_luid(luid) { return NT_INVALID_PARAMETER }
+            state.hybrid_per_adapter.lookup(luid) ?? 0u32
+        }
+        1u32 => state.hybrid_slot_1
+        2u32 => state.hybrid_slot_2
+        _ => 0u32
+    }
+    let _ = wr_u32(p_va, out)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_open_bundle_object_nt_handle_from_name(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(out_va) = checked_add64(p_va, 16u64) else { return NT_INVALID_PARAMETER }
+    if !valid_guest(p_va, OPEN_BUNDLE_NAME_SIZE, false) || !valid_guest(out_va, 8u64, true) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(access) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(attrs_va) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    if attrs_va == 0u64 { return NT_INVALID_PARAMETER }
+    let attrs = match Win32uCoreHost.kmt_parse_object_attributes(attrs_va) {
+        .Ok(v) => move v
+        .Err(st) => { return st }
+    }
+    let .Some(name) = attrs.name else { return NT_INVALID_PARAMETER }
+    let found = Win32uCoreHost.nt_lookup_named_object(name)
+    let obj_id = match found {
+        .Missing => { return NT_OBJECT_NAME_NOT_FOUND }
+        .DxgkSharedBundle { object_id } => object_id
+        _ => { return NT_OBJECT_TYPE_MISMATCH }
+    }
+    if access == 0u32 || (access & DISALLOWED_BUNDLE_ACCESS) != 0u32 {
+        return NT_ACCESS_DENIED
+    }
+    let h_flags = if (attrs.flags & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let .Some(handle) = Win32uCoreHost.nt_insert_handle(.DxgkSharedBundle { object_id: obj_id }, h_flags) else {
+        return NT_NO_MEMORY
+    }
+    let _ = wr_u64(out_va, handle)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_get_shared_resource_adapter_luid_flip_manager(
+    p_va: u64,
+) -> i32 needs { Win32uCoreHost } {
+    Win32uCoreHost.kmt_get_shared_resource_adapter_luid(p_va)
+}

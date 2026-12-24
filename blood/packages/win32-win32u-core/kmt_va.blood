@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmt_va.rs and Wine 12
+// include/{d3dukmdt,ddk/d3dkmthk}.h / dlls/win32u/win32u.spec.
+// Copyright 2016 Henri Verbeet, 2024 Rémi Bernon for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local WDDM 2.x GPU virtual address, allocation property, commitment
+/// trimming, heap-transition flush, and virtual-addressing command submission
+/// syscalls (`kmt_va.rs`, 9 exports). Validates all Win64 packet layouts,
+/// alignments, reserved bits, protection flags, and batch limits before
+/// delegating shared KMT registry / `kmt::va` state mutations to `Win32uCoreHost`.
+namespace win32_win32u_core
+
+priv const VA_PAGE_SIZE: u64 = 4096u64
+priv const VA_RESERVE_GRAN: u64 = 65536u64
+priv const VA_GPU_MIN: u64 = 0x0000_0000_0001_0000u64
+priv const VA_GPU_MAX: u64 = 0x0000_0100_0000_0000u64
+
+priv const VA_PROT_WRITE: u64 = 1u64
+priv const VA_PROT_EXEC: u64 = 2u64
+priv const VA_PROT_ZERO: u64 = 4u64
+priv const VA_PROT_NO_ACCESS: u64 = 8u64
+priv const VA_PROT_KNOWN: u64 = 15u64
+priv const VA_MAX_BATCH_SEGMENTS: u64 = 65536u64
+
+priv const UPDATE_OP_MAP: u32 = 0u32
+priv const UPDATE_OP_UNMAP: u32 = 1u32
+priv const UPDATE_OP_COPY: u32 = 2u32
+priv const UPDATE_OP_MAP_PROTECT: u32 = 3u32
+
+priv const SUBMIT_NULL_RENDERING: u32 = 1u32
+priv const SUBMIT_PRESENT_REDIRECTED: u32 = 2u32
+priv const MAX_BROADCAST_CONTEXT: u64 = 64u64
+priv const MAX_WRITTEN_PRIMARIES: u64 = 16u64
+
+priv fn kmt_packet_ok(va: u64, size: u64, write: bool) -> bool needs { Win32uCoreHost } {
+    valid_guest(va, size, false) && (!write || valid_guest(va, size, true))
+}
+
+priv fn va_validate_protection(prot: u64) -> Result<Option<bool>, i32> {
+    if (prot & VA_PROT_KNOWN) != prot { return .Err(NT_INVALID_PARAMETER) }
+    let zero = (prot & VA_PROT_ZERO) != 0u64
+    let no_acc = (prot & VA_PROT_NO_ACCESS) != 0u64
+    if zero && no_acc { return .Err(NT_INVALID_PARAMETER) }
+    if zero || no_acc {
+        if (prot & (VA_PROT_WRITE | VA_PROT_EXEC)) != 0u64 { return .Err(NT_INVALID_PARAMETER) }
+        return .Ok(.Some(zero))
+    }
+    .Ok(.None)
+}
+
+priv fn fn_nt_gdi_dd_ddi_reserve_gpu_va(
+    state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 72u64, true) { return NT_INVALID_PARAMETER }
+    let .Some(handle) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(base) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(min_addr) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(max_addr) = rd_u64(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let .Some(size) = rd_u64(p_va + 32u64) else { return NT_INVALID_PARAMETER }
+    let .Some(res_type) = rd_u32(p_va + 40u64) else { return NT_INVALID_PARAMETER }
+    let .Some(driver_prot) = rd_u64(p_va + 48u64) else { return NT_INVALID_PARAMETER }
+    if size == 0u64 || (size & (VA_RESERVE_GRAN - 1u64)) != 0u64 { return NT_INVALID_PARAMETER }
+    let default_zero = match res_type {
+        0u32 => false
+        1u32 => true
+        _ => { return NT_INVALID_PARAMETER }
+    }
+    let has_adapter_luid = false
+    let adapter_luid = 0u64
+    match adapter_current_luid(state, handle) {
+        .Ok(luid) => {
+            has_adapter_luid = true
+            adapter_luid = luid
+        }
+        .Err(st) => {
+            if st == NT_DEVICE_REMOVED { return NT_DEVICE_REMOVED }
+        }
+    }
+    if base != 0u64 {
+        if (base & (VA_RESERVE_GRAN - 1u64)) != 0u64 || base < VA_GPU_MIN { return NT_INVALID_PARAMETER }
+        let .Some(end) = checked_add64(base, size) else { return NT_INVALID_PARAMETER }
+        if end > VA_GPU_MAX { return NT_INVALID_PARAMETER }
+    } else {
+        if (min_addr & (VA_RESERVE_GRAN - 1u64)) != 0u64 || (max_addr & (VA_RESERVE_GRAN - 1u64)) != 0u64 {
+            return NT_INVALID_PARAMETER
+        }
+        if max_addr != 0u64 && (max_addr < min_addr || sat_add_u64(min_addr, size) > max_addr) {
+            return NT_INVALID_PARAMETER
+        }
+    }
+    let (va_base, fence_val) = match Win32uCoreHost.kmt_va_reserve(
+        has_adapter_luid, adapter_luid, handle, base, min_addr, max_addr, size, default_zero, driver_prot,
+    ) {
+        .Ok(pair) => pair
+        .Err(st) => { return st }
+    }
+    let _ = wr_u64(p_va + 56u64, va_base)
+    let _ = wr_u64(p_va + 64u64, fence_val)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_map_gpu_va(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 104u64, true) { return NT_INVALID_PARAMETER }
+    let .Some(h_pq) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(base) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(min_addr) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(max_addr) = rd_u64(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let .Some(h_alloc) = rd_u32(p_va + 32u64) else { return NT_INVALID_PARAMETER }
+    let .Some(offset_pages) = rd_u64(p_va + 40u64) else { return NT_INVALID_PARAMETER }
+    let .Some(size_pages) = rd_u64(p_va + 48u64) else { return NT_INVALID_PARAMETER }
+    let .Some(prot) = rd_u64(p_va + 56u64) else { return NT_INVALID_PARAMETER }
+    let .Some(driver_prot) = rd_u64(p_va + 64u64) else { return NT_INVALID_PARAMETER }
+    let .Some(res0) = rd_u32(p_va + 72u64) else { return NT_INVALID_PARAMETER }
+    let .Some(res1) = rd_u64(p_va + 80u64) else { return NT_INVALID_PARAMETER }
+    if res0 != 0u32 || res1 != 0u64 || size_pages == 0u64 { return NT_INVALID_PARAMETER }
+    let special = match va_validate_protection(prot) {
+        .Ok(s) => s
+        .Err(st) => { return st }
+    }
+    let .Some(size_bytes) = checked_mul64(size_pages, VA_PAGE_SIZE) else { return NT_INVALID_PARAMETER }
+    if special.is_some() {
+        if h_alloc != 0u32 || offset_pages != 0u64 { return NT_INVALID_PARAMETER }
+    } else if h_alloc == 0u32 {
+        return NT_INVALID_PARAMETER
+    }
+    if base != 0u64 {
+        if (base & (VA_PAGE_SIZE - 1u64)) != 0u64 || base < VA_GPU_MIN { return NT_INVALID_PARAMETER }
+        let .Some(end) = checked_add64(base, size_bytes) else { return NT_INVALID_PARAMETER }
+        if end > VA_GPU_MAX { return NT_INVALID_PARAMETER }
+    } else {
+        if (min_addr & (VA_PAGE_SIZE - 1u64)) != 0u64 || (max_addr & (VA_PAGE_SIZE - 1u64)) != 0u64 {
+            return NT_INVALID_PARAMETER
+        }
+        if max_addr != 0u64 && (max_addr < min_addr || sat_add_u64(min_addr, size_bytes) > max_addr) {
+            return NT_INVALID_PARAMETER
+        }
+    }
+    let (va_base, fence_val) = match Win32uCoreHost.kmt_va_map(
+        h_pq, base, min_addr, max_addr, h_alloc, offset_pages, size_pages, prot, driver_prot,
+    ) {
+        .Ok(pair) => pair
+        .Err(st) => { return st }
+    }
+    let _ = wr_u64(p_va + 88u64, va_base)
+    let _ = wr_u64(p_va + 96u64, fence_val)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_free_gpu_va(
+    state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 24u64, false) { return NT_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(base) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(size) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    if base == 0u64 || size == 0u64
+        || (base & (VA_PAGE_SIZE - 1u64)) != 0u64
+        || (size & (VA_PAGE_SIZE - 1u64)) != 0u64
+        || base < VA_GPU_MIN
+    {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(end) = checked_add64(base, size) else { return NT_INVALID_PARAMETER }
+    if end > VA_GPU_MAX { return NT_INVALID_PARAMETER }
+    let luid = match adapter_current_luid(state, h_adapter) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    Win32uCoreHost.kmt_va_free(luid, base, end)
+}
+
+priv fn va_check_range_align(addr: u64, size: u64) -> bool {
+    addr != 0u64 && size != 0u64
+        && (addr & (VA_PAGE_SIZE - 1u64)) == 0u64
+        && (size & (VA_PAGE_SIZE - 1u64)) == 0u64
+        && checked_add64(addr, size).is_some()
+}
+
+priv fn fn_nt_gdi_dd_ddi_update_gpu_va(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 56u64, false) { return NT_INVALID_PARAMETER }
+    let .Some(h_device) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(h_context) = rd_u32(p_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(h_fence) = rd_u32(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(num_ops) = rd_u32(p_va + 12u64) else { return NT_INVALID_PARAMETER }
+    let .Some(ops_va) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(res0) = rd_u32(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let .Some(res1) = rd_u64(p_va + 32u64) else { return NT_INVALID_PARAMETER }
+    let .Some(fence_val) = rd_u64(p_va + 40u64) else { return NT_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p_va + 48u64) else { return NT_INVALID_PARAMETER }
+    if res0 != 0u32 || res1 != 0u64 || (flags & 1u32) != flags || num_ops == 0u32 {
+        return NT_INVALID_PARAMETER
+    }
+    if fence_val == std.u64.MAX { return NT_INVALID_PARAMETER }
+    let count = num_ops.to_u64()
+    if count > VA_MAX_BATCH_SEGMENTS { return NT_NO_MEMORY }
+    let .Some(bytes) = checked_mul64(count, 64u64) else { return NT_INVALID_PARAMETER }
+    if !kmt_packet_ok(ops_va, bytes, false) { return NT_INVALID_PARAMETER }
+    let parsed: Vec<KmtVaOp> = Vec.with_capacity<KmtVaOp>(count)
+    let total_segments = 0u64
+    for i in 0u64..count {
+        let op = ops_va + i * 64u64
+        let .Some(op_type) = rd_u32(op) else { return NT_INVALID_PARAMETER }
+        match op_type {
+            0u32 | 3u32 => {
+                let .Some(base) = rd_u64(op + 8u64) else { return NT_INVALID_PARAMETER }
+                let .Some(size) = rd_u64(op + 16u64) else { return NT_INVALID_PARAMETER }
+                let .Some(h_alloc) = rd_u32(op + 24u64) else { return NT_INVALID_PARAMETER }
+                let .Some(alloc_off) = rd_u64(op + 32u64) else { return NT_INVALID_PARAMETER }
+                let .Some(alloc_size) = rd_u64(op + 40u64) else { return NT_INVALID_PARAMETER }
+                let prot = if op_type == UPDATE_OP_MAP_PROTECT { rd_u64(op + 48u64) ?? 0u64 } else { VA_PROT_WRITE }
+                let dprot = if op_type == UPDATE_OP_MAP_PROTECT { rd_u64(op + 56u64) ?? 0u64 } else { 0u64 }
+                if !va_check_range_align(base, size) { return NT_INVALID_PARAMETER }
+                let special = match va_validate_protection(prot) {
+                    .Ok(s) => s
+                    .Err(st) => { return st }
+                }
+                if special is .Some(is_zero) {
+                    if h_alloc != 0u32 || alloc_off != 0u64 || alloc_size != 0u64 { return NT_INVALID_PARAMETER }
+                    total_segments += 1u64
+                    if total_segments > VA_MAX_BATCH_SEGMENTS { return NT_NO_MEMORY }
+                    parsed.push(KmtVaOp { kind: 1u32, base, size, protection: prot, driver_protection: dprot, special_zero: is_zero })
+                } else {
+                    if h_alloc == 0u32 || (alloc_off & (VA_PAGE_SIZE - 1u64)) != 0u64 || (alloc_size & (VA_PAGE_SIZE - 1u64)) != 0u64 {
+                        return NT_INVALID_PARAMETER
+                    }
+                    let eff = if alloc_size == 0u64 { size } else { alloc_size }
+                    if eff > size || (size % eff) != 0u64 { return NT_INVALID_PARAMETER }
+                    let repeats = size / eff
+                    let .Some(next_seg) = checked_add64(total_segments, repeats) else { return NT_NO_MEMORY }
+                    if next_seg > VA_MAX_BATCH_SEGMENTS { return NT_NO_MEMORY }
+                    total_segments = next_seg
+                    parsed.push(KmtVaOp {
+                        kind: 0u32, base, size, device: h_device, allocation: h_alloc,
+                        alloc_offset: alloc_off, alloc_size: eff, protection: prot, driver_protection: dprot,
+                    })
+                }
+            }
+            1u32 => {
+                let .Some(base) = rd_u64(op + 8u64) else { return NT_INVALID_PARAMETER }
+                let .Some(size) = rd_u64(op + 16u64) else { return NT_INVALID_PARAMETER }
+                let .Some(prot) = rd_u64(op + 24u64) else { return NT_INVALID_PARAMETER }
+                if !va_check_range_align(base, size) { return NT_INVALID_PARAMETER }
+                if (prot & VA_PROT_KNOWN) != prot
+                    || (prot & (VA_PROT_WRITE | VA_PROT_EXEC)) != 0u64
+                    || ((prot & VA_PROT_ZERO) != 0u64 && (prot & VA_PROT_NO_ACCESS) != 0u64)
+                {
+                    return NT_INVALID_PARAMETER
+                }
+                let is_zero = (prot & VA_PROT_ZERO) != 0u64
+                total_segments += 1u64
+                if total_segments > VA_MAX_BATCH_SEGMENTS { return NT_NO_MEMORY }
+                parsed.push(KmtVaOp {
+                    kind: 1u32, base, size,
+                    protection: if is_zero { VA_PROT_ZERO } else { VA_PROT_NO_ACCESS },
+                    special_zero: is_zero,
+                })
+            }
+            2u32 => {
+                let .Some(src) = rd_u64(op + 8u64) else { return NT_INVALID_PARAMETER }
+                let .Some(size) = rd_u64(op + 16u64) else { return NT_INVALID_PARAMETER }
+                let .Some(dst) = rd_u64(op + 24u64) else { return NT_INVALID_PARAMETER }
+                if !va_check_range_align(src, size) || !va_check_range_align(dst, size) {
+                    return NT_INVALID_PARAMETER
+                }
+                total_segments += 1u64
+                if total_segments > VA_MAX_BATCH_SEGMENTS { return NT_NO_MEMORY }
+                parsed.push(KmtVaOp { kind: 2u32, base: dst, size, copy_src: src })
+            }
+            _ => { return NT_INVALID_PARAMETER }
+        }
+    }
+    Win32uCoreHost.kmt_va_update(h_device, h_context, h_fence, fence_val, (flags & 1u32) != 0u32, parsed.view_of())
+}
+
+priv fn fn_nt_gdi_dd_ddi_update_allocation_property(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 40u64, true) { return NT_INVALID_PARAMETER }
+    let .Some(h_pq) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(h_alloc) = rd_u32(p_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(supp) = rd_u32(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(pref) = rd_u32(p_va + 12u64) else { return NT_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(mask) = rd_u32(p_va + 32u64) else { return NT_INVALID_PARAMETER }
+    if (flags & 0x3u32) != flags || (mask & 0xFu32) != mask { return NT_INVALID_PARAMETER }
+    if (mask & 1u32) != 0u32 && (flags & 1u32) != 0u32 { return NT_NOT_SUPPORTED }
+    if (mask & 2u32) != 0u32 && supp != 1u32 { return NT_INVALID_PARAMETER }
+    if (mask & 4u32) != 0u32 {
+        if (pref & 0xC000_0000u32) != 0u32 { return NT_INVALID_PARAMETER }
+        for slot in 0u32..5u32 {
+            if ((pref >> (slot * 6u32)) & 0x1Fu32) > 1u32 { return NT_INVALID_PARAMETER }
+        }
+    }
+    let fence_val = match Win32uCoreHost.kmt_update_alloc_property(h_pq, h_alloc, supp, pref, flags, mask) {
+        .Ok(v) => v
+        .Err(st) => { return st }
+    }
+    let _ = wr_u64(p_va + 24u64, fence_val)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_flush_heap_transitions(
+    state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 4u64, false) { return NT_INVALID_PARAMETER }
+    let .Some(h_adapter) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let luid = match adapter_current_luid(state, h_adapter) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    Win32uCoreHost.kmt_flush_heap_transitions(luid)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_trim_process_commitment(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 40u64, true) { return NT_INVALID_PARAMETER }
+    if (rd_u32(p_va) ?? 0u32) != 40u32 { return NT_INVALID_PARAMETER }
+    let .Some(h_proc) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    if h_proc != CURRENT_PROCESS_HANDLE && !Win32uCoreHost.is_self_process(h_proc) {
+        return NT_INVALID_HANDLE
+    }
+    let .Some(flags) = rd_u32(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    if (flags & 3u32) != flags { return NT_INVALID_PARAMETER }
+    let .Some(requested) = rd_u64(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let decommitted = if requested != 0u64 && (flags & 2u32) == 0u32 {
+        Win32uCoreHost.kmt_trim_process_commitment(requested)
+    } else {
+        0u64
+    }
+    let _ = wr_u64(p_va + 32u64, decommitted)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_submit_command(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 384u64, false) { return NT_INVALID_PARAMETER }
+    let .Some(commands) = rd_u64(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(cmd_len) = rd_u32(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(flags) = rd_u32(p_va + 12u64) else { return NT_INVALID_PARAMETER }
+    let .Some(present_token) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(ctx_count_u32) = rd_u32(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let .Some(pdd_va) = rd_u64(p_va + 288u64) else { return NT_INVALID_PARAMETER }
+    let .Some(pdd_size) = rd_u32(p_va + 296u64) else { return NT_INVALID_PARAMETER }
+    let .Some(num_prim_u32) = rd_u32(p_va + 300u64) else { return NT_INVALID_PARAMETER }
+    let .Some(num_hist) = rd_u32(p_va + 368u64) else { return NT_INVALID_PARAMETER }
+    let .Some(hist_va) = rd_u64(p_va + 376u64) else { return NT_INVALID_PARAMETER }
+    let ctx_count = ctx_count_u32.to_u64()
+    let num_prim = num_prim_u32.to_u64()
+    if (flags & (SUBMIT_NULL_RENDERING | SUBMIT_PRESENT_REDIRECTED)) != flags
+        || ctx_count == 0u64 || ctx_count > MAX_BROADCAST_CONTEXT
+        || num_prim > MAX_WRITTEN_PRIMARIES
+        || num_hist != 0u32 || hist_va != 0u64
+    {
+        return NT_INVALID_PARAMETER
+    }
+    if pdd_size != 0u32 && !kmt_packet_ok(pdd_va, pdd_size.to_u64(), false) {
+        return NT_INVALID_PARAMETER
+    }
+    let seen = Set.new<u32>()
+    let contexts = Vec.with_capacity<u32>(ctx_count)
+    for i in 0u64..ctx_count {
+        let .Some(tok) = rd_u32(p_va + 28u64 + i * 4u64) else { return NT_INVALID_PARAMETER }
+        if !seen.insert(tok) { return NT_INVALID_PARAMETER }
+        contexts.push(tok)
+    }
+    let primaries = Vec.with_capacity<u32>(num_prim)
+    for i in 0u64..num_prim {
+        let .Some(prim) = rd_u32(p_va + 304u64 + i * 4u64) else { return NT_INVALID_PARAMETER }
+        primaries.push(prim)
+    }
+    Win32uCoreHost.kmt_submit_command(commands, cmd_len, flags, present_token, pdd_size, contexts.view_of(), primaries.view_of())
+}
+
+priv fn fn_nt_gdi_dd_ddi_submit_command_to_hw_queue(
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 56u64, false) { return NT_INVALID_PARAMETER }
+    let .Some(h_hwq) = rd_u32(p_va) else { return NT_INVALID_PARAMETER }
+    let .Some(progress_id) = rd_u64(p_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(cmd_buf) = rd_u64(p_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let .Some(cmd_len) = rd_u32(p_va + 24u64) else { return NT_INVALID_PARAMETER }
+    let .Some(pdd_size) = rd_u32(p_va + 28u64) else { return NT_INVALID_PARAMETER }
+    let .Some(pdd_va) = rd_u64(p_va + 32u64) else { return NT_INVALID_PARAMETER }
+    let .Some(num_prim_u32) = rd_u32(p_va + 40u64) else { return NT_INVALID_PARAMETER }
+    let .Some(prim_va) = rd_u64(p_va + 48u64) else { return NT_INVALID_PARAMETER }
+    let num_prim = num_prim_u32.to_u64()
+    if num_prim > MAX_WRITTEN_PRIMARIES { return NT_INVALID_PARAMETER }
+    if num_prim > 0u64 && !kmt_packet_ok(prim_va, num_prim * 4u64, false) { return NT_INVALID_PARAMETER }
+    if pdd_size != 0u32 && !kmt_packet_ok(pdd_va, pdd_size.to_u64(), false) { return NT_INVALID_PARAMETER }
+    let primaries = Vec.with_capacity<u32>(num_prim)
+    for i in 0u64..num_prim {
+        let .Some(prim) = rd_u32(prim_va + i * 4u64) else { return NT_INVALID_PARAMETER }
+        primaries.push(prim)
+    }
+    Win32uCoreHost.kmt_submit_command_to_hw_queue(h_hwq, progress_id, cmd_buf, cmd_len, pdd_size, primaries.view_of())
+}

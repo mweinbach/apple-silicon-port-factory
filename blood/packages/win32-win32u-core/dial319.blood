@@ -1,0 +1,1147 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/dial319.rs and
+// crates/win32-rt/src/misc/win32u/dial319/rotation324.rs (Port Factory
+// Win32k Interactive Control / Surface Dial syscalls and routing).
+// Copyright 2021 Jacek Caban for CodeWeavers, and the Wine project authors.
+// Copyright 2025-2026 Apple Silicon Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `win32u.dll` Interactive Control (Surface Dial / System
+/// Multi-Axis Controller) syscalls (`7` exports), device/report/focus/
+/// background-access routing, software rotation quantization, and `pub fn`
+/// lifecycle hooks for `user32` injection and window teardown.
+namespace win32_win32u_core
+
+priv const DIAL_DEVICE_INFO_SIZE: u64 = 0x28u64 // 40 bytes
+priv const DIAL_CONTROL_INFO_SIZE: u64 = 0x1Cu64 // 28 bytes
+
+priv const HID_PAGE_GENERIC_DESKTOP: u16 = 0x01u16
+priv const HID_USAGE_INTERACTIVE_CONTROL: u16 = 0x0Eu16
+priv const HID_USAGE_X: u16 = 0x30u16
+priv const HID_USAGE_Y: u16 = 0x31u16
+priv const HID_USAGE_DIAL: u16 = 0x37u16
+priv const HID_PAGE_BUTTON: u16 = 0x09u16
+priv const HID_PAGE_DIGITIZER: u16 = 0x0Du16
+priv const HID_USAGE_TOUCH: u16 = 0x33u16
+priv const HID_USAGE_WIDTH: u16 = 0x48u16
+priv const HID_USAGE_HEIGHT: u16 = 0x49u16
+
+priv const WM_IC_BASE: u32 = 0x02E8u32
+priv const WM_IC_LAST: u32 = 0x02F9u32
+priv const WM_IC_ALL_MASK: u32 = 0x0003_FFFFu32
+priv const WM_IC_POST_COUNT: u32 = 17u32
+priv const WM_IC_GOTFOCUS: u32 = WM_IC_BASE + 3u32 // 0x02EB
+priv const WM_IC_LOSTFOCUS: u32 = WM_IC_BASE + 4u32 // 0x02EC
+
+priv const BIT_TOUCH_DOWN: u32 = 1u32 << 0u32
+priv const BIT_TOUCH_UP: u32 = 1u32 << 1u32
+priv const BIT_BTN2_UP: u32 = 1u32 << 5u32
+priv const BIT_BTN2_DOWN: u32 = 1u32 << 6u32
+priv const BIT_ROTATION: u32 = 1u32 << 7u32
+priv const BIT_BTN1_UP: u32 = 1u32 << 8u32
+priv const BIT_BTN1_DOWN: u32 = 1u32 << 9u32
+priv const BIT_CONTACT_ENTER: u32 = 1u32 << 10u32
+priv const BIT_CONTACT_EXIT: u32 = 1u32 << 11u32
+priv const BIT_CONTACT_MOVE: u32 = 1u32 << 12u32
+
+priv const STATE_TOUCH: u32 = 0x01u32
+priv const STATE_ON_SCREEN: u32 = 0x02u32
+priv const STATE_BUTTON_1: u32 = 0x04u32
+priv const STATE_BUTTON_3: u32 = 0x10u32
+priv const STATE_BUTTON_4: u32 = 0x20u32
+priv const STATE_BUTTON_5: u32 = 0x40u32
+priv const STATE_BUTTON_2: u32 = 0x80u32
+
+priv const MAX_INTERACTIVE_CONTROL_DEVICES: u64 = 5u64
+priv const MAX_DEVICE_USAGES: u64 = 256u64
+priv const MAX_QUEUED_INPUTS: u64 = 64u64
+priv const MAX_REPORT_VALUES: u64 = 256u64
+priv const DIAL_INPUT_TTL_MS: u64 = 5000u64
+priv const DEFAULT_BOUNDS_HIMETRIC: i32 = 0x16A8i32 // 5800
+priv const COMP_TYPE_DIAL: u32 = 3u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct DialPendingPost {
+    target: WindowRef = WindowRef {}
+    msg: u32 = 0u32
+    wparam: u64 = 0u64
+    lparam: i64 = 0i64
+}
+
+priv fn dial_make_wparam(device_id: u16, report_id: u16) -> u64 {
+    (report_id.to_u64() << 16u64) | device_id.to_u64()
+}
+
+priv fn dial_rd_exact(
+    va: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if va <= 65535u64 || checked_add64(va, len).is_none() || !valid_io(va, len, false) {
+        return .None
+    }
+    rd_bytes(va, len)
+}
+
+priv fn dial_wr_exact(
+    va: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if va <= 65535u64 || checked_add64(va, src.len()).is_none() || !valid_io(va, src.len(), true) {
+        return false
+    }
+    wr_bytes(va, src)
+}
+
+priv fn dial_win_is_live(w: WindowRef) -> bool needs { Win32uCoreHost } {
+    if w.hwnd == 0u64 { return false }
+    let .Some(snap) = Win32uCoreHost.window_snap(w.hwnd) else { return false }
+    snap.identity == w.identity
+}
+
+priv fn dial_validate_live_window(hwnd: u64) -> Result<Option<WindowRef>, u32> needs { Win32uCoreHost } {
+    if hwnd == 0u64 { return .Ok(.None) }
+    if hwnd == Win32uCoreHost.desktop_hwnd() {
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(snap) = Win32uCoreHost.window_snap(hwnd) else {
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if snap.destroying {
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    .Ok(.Some(WindowRef { hwnd, identity: snap.identity }))
+}
+
+priv fn dial_flush_posts(posts: [DialPendingPost]) needs { Win32uCoreHost } {
+    for i in 0u64..posts.len() {
+        let p = posts[i]
+        let .Some(snap) = Win32uCoreHost.window_snap(p.target.hwnd) else { continue }
+        if snap.hwnd != p.target.hwnd || snap.identity != p.target.identity || snap.destroying {
+            continue
+        }
+        let _ = Win32uCoreHost.post_message(p.target.hwnd, p.msg, p.wparam, p.lparam)
+    }
+}
+
+priv fn dial_clone_usages(src: [UsageProperties], limit: u64) -> Vec<UsageProperties> {
+    let n = min_u64(src.len(), limit)
+    let out = Vec.with_capacity<UsageProperties>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    move out
+}
+
+priv fn dial_clone_values(src: [InputInjectionValue], limit: u64) -> Vec<InputInjectionValue> {
+    let n = min_u64(src.len(), limit)
+    let out = Vec.with_capacity<InputInjectionValue>(n)
+    for i in 0u64..n { out.push(src[i]) }
+    move out
+}
+
+priv fn dial_clone_record(r: DialInputRecord) -> DialInputRecord {
+    DialInputRecord {
+        report_id: r.report_id
+        created_ms: r.created_ms
+        target: r.target
+        state: r.state
+        has_raw_report: r.has_raw_report
+        raw_values: dial_clone_values(r.raw_values.view_of(), r.raw_values.len())
+    }
+}
+
+priv fn dial_clone_inputs(src: [DialInputRecord]) -> Vec<DialInputRecord> {
+    let out = Vec.with_capacity<DialInputRecord>(src.len())
+    for i in 0u64..src.len() {
+        out.push(dial_clone_record(src[i]))
+    }
+    move out
+}
+
+priv fn dial_push_input(mut dev: DialDevice, move record: DialInputRecord) {
+    let now = record.created_ms
+    let cur = std.mem.take(mut dev.inputs)
+    let n = cur.len()
+    let drop_front = if n >= MAX_QUEUED_INPUTS { (n - MAX_QUEUED_INPUTS) + 1u64 } else { 0u64 }
+    let start = drop_front
+    while start < n {
+        if sat_sub_u64(now, cur[start].created_ms) >= DIAL_INPUT_TTL_MS {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let kept = Vec.with_capacity<DialInputRecord>((n - start) + 1u64)
+    for i in start..n {
+        kept.push(dial_clone_record(cur[i]))
+    }
+    kept.push(move record)
+    dev.inputs = move kept
+}
+
+priv fn dial_prune_dead(mut state: Win32uCoreState) needs { Win32uCoreHost } {
+    if state.dial_default_focus is .Some(w) {
+        if !dial_win_is_live(w) { state.dial_default_focus = .None }
+    }
+    if state.dial_default_bg is .Some(w) {
+        if !dial_win_is_live(w) {
+            state.dial_default_bg = .None
+            state.dial_default_bg_mask = 0u32
+        }
+    }
+    let old = std.mem.take(mut state.dial_devices)
+    let kept: Vec<DialDevice> = []
+    for i in 0u64..old.len() {
+        let d = old[i]
+        if !Win32uCoreHost.dial_is_ext_device_live(d.ext_handle, d.live_id) {
+            continue
+        }
+        let focus: Option<WindowRef> = match d.focus {
+            .Some(w) => if dial_win_is_live(w) { .Some(w) } else { .None }
+            .None => .None
+        }
+        let bg: Option<WindowRef> = match d.bg {
+            .Some(w) => if dial_win_is_live(w) { .Some(w) } else { .None }
+            .None => .None
+        }
+        let bg_mask = if bg.is_some() { d.bg_mask } else { 0u32 }
+        kept.push(DialDevice {
+            ext_handle: d.ext_handle
+            live_id: d.live_id
+            ic_id: d.ic_id
+            bounds: d.bounds
+            button_count: d.button_count
+            dial_count: d.dial_count
+            rotation_resolution: d.rotation_resolution
+            rotation_acc: d.rotation_acc
+            usages: dial_clone_usages(d.usages.view_of(), d.usages.len())
+            focus
+            promotion_type: d.promotion_type
+            bg
+            bg_mask
+            inputs: dial_clone_inputs(d.inputs.view_of())
+        })
+    }
+    state.dial_devices = move kept
+}
+
+priv fn dial_alloc_device_id(mut state: Win32uCoreState) -> Option<u16> {
+    for _ in 0u32..65535u32 {
+        let cand = state.dial_next_device_id
+        let next = wrap_add_u16(state.dial_next_device_id, 1u16)
+        state.dial_next_device_id = if next == 0u16 { 1u16 } else { next }
+        if cand == 0u16 { continue }
+        let used = for i in 0u64..state.dial_devices.len() {
+            if state.dial_devices[i].ic_id == cand {
+                break true
+            }
+        } else {
+            false
+        }
+        if !used { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn dial_alloc_report_id(mut state: Win32uCoreState) -> u16 {
+    let id = if state.dial_next_report_id == 0u16 { 1u16 } else { state.dial_next_report_id }
+    let next = wrap_add_u16(id, 1u16)
+    state.dial_next_report_id = if next == 0u16 { 1u16 } else { next }
+    id
+}
+
+priv fn dial_take_device(mut state: Win32uCoreState, idx: u64) -> DialDevice {
+    let placeholder = DialDevice {
+        ext_handle: 0u64
+        live_id: 0u64
+        ic_id: 0u16
+        bounds: Rect {}
+        button_count: 0u32
+        dial_count: 0u32
+        rotation_resolution: 0i32
+        rotation_acc: 0i32
+        usages: []
+        focus: .None
+        promotion_type: 1u32
+        bg: .None
+        bg_mask: 0u32
+        inputs: []
+    }
+    std.mem.replace(mut state.dial_devices[idx], move placeholder)
+}
+
+priv fn dial_set_focus_inner(
+    mut state: Win32uCoreState,
+    device_id: u16,
+    promotion_type: u32,
+    target: Option<WindowRef>,
+    mut posts: Vec<DialPendingPost>,
+) needs { Win32uCoreHost } {
+    let new_hwnd = match target {
+        .Some(w) => w.hwnd
+        .None => 0u64
+    }
+    let new_live = match target {
+        .Some(w) => dial_win_is_live(w)
+        .None => false
+    }
+    let now = Win32uCoreHost.monotonic_ms()
+    let count = state.dial_devices.len()
+    for idx in 0u64..count {
+        let ic_id = state.dial_devices[idx].ic_id
+        if device_id != 0u16 && ic_id != device_id { continue }
+        let dev = dial_take_device(mut state, idx)
+        let old_focus = dev.focus
+        let old_hwnd = match old_focus {
+            .Some(w) => w.hwnd
+            .None => 0u64
+        }
+        let old_promo = dev.promotion_type
+        if old_hwnd != new_hwnd {
+            let snap_state = if dev.inputs.len() > 0u64 {
+                let last_idx = dev.inputs.len() - 1u64
+                let prev_rep = dev.inputs[last_idx].report_id
+                let prev_st = dev.inputs[last_idx].state
+                if old_focus is .Some(old_ref) {
+                    if dial_win_is_live(old_ref) && (old_promo == 0u32 || old_promo >= 3u32) {
+                        posts.push(DialPendingPost {
+                            target: old_ref
+                            msg: WM_IC_LOSTFOCUS
+                            wparam: dial_make_wparam(ic_id, prev_rep)
+                            lparam: 0i64
+                        })
+                    }
+                }
+                prev_st
+            } else {
+                ControlState {}
+            }
+            let report_id = dial_alloc_report_id(mut state)
+            dial_push_input(mut dev, move DialInputRecord {
+                report_id
+                created_ms: now
+                target
+                state: snap_state
+                has_raw_report: false
+                raw_values: []
+            })
+            if target is .Some(new_ref) {
+                if new_live && (promotion_type == 0u32 || promotion_type >= 3u32) {
+                    posts.push(DialPendingPost {
+                        target: new_ref
+                        msg: WM_IC_GOTFOCUS
+                        wparam: dial_make_wparam(ic_id, report_id)
+                        lparam: 0i64
+                    })
+                }
+            }
+            dev.focus = target
+        }
+        dev.promotion_type = promotion_type
+        let _ = std.mem.replace(mut state.dial_devices[idx], move dev)
+    }
+    if device_id == 0u16 {
+        state.dial_default_focus = target
+        state.dial_default_promotion = promotion_type
+    }
+}
+
+priv fn dial_map_usage_to_cap_type(page: u16, usage: u16) -> u8 {
+    if page == HID_PAGE_GENERIC_DESKTOP {
+        if usage >= 0x30u16 && usage <= 0x35u16 { return 1u8 }
+        match usage {
+            0x36u16 => 2u8
+            0x37u16 => 3u8
+            0x38u16 => 4u8
+            0x39u16 => 6u8
+            _ => 0u8
+        }
+    } else if page == HID_PAGE_BUTTON {
+        5u8
+    } else if page == HID_PAGE_DIGITIZER {
+        match usage {
+            0x33u16 => 7u8
+            0x48u16 | 0x49u16 => 8u8
+            _ => 0u8
+        }
+    } else {
+        0u8
+    }
+}
+
+priv fn dial_is_valid_value_cap(u: UsageProperties) -> bool {
+    !(u.physical_minimum == u.physical_maximum
+        && u.logical_minimum == u.logical_maximum
+        && u.physical_minimum == 0i32)
+}
+
+priv fn dial_compute_unit_scale(prop: UsageProperties, cap_type: u8) -> (i64, i64) {
+    let num = 1i64
+    let den = 1i64
+    match prop.unit {
+        0x11u32 => { num = sat_mul_i64(num, 1000i64) }
+        0x13u32 => { num = sat_mul_i64(num, 2540i64) }
+        0x12u32 => { num = sat_mul_i64(num, 5730i64) }
+        0x14u32 => { num = sat_mul_i64(num, 100i64) }
+        0u32 if cap_type == 3u8 => { num = sat_mul_i64(num, 36000i64) }
+        _ => {}
+    }
+    let raw_exp = (prop.exponent & 0x0Fu32).cast_signed()
+    let exp = if raw_exp >= 8i32 { raw_exp - 16i32 } else { raw_exp }
+    if exp < 0i32 {
+        let steps = min_i32(0i32 - exp, 6i32)
+        for _ in 0i32..steps { den = sat_mul_i64(den, 10i64) }
+    } else if exp > 0i32 {
+        let steps = min_i32(exp, 6i32)
+        for _ in 0i32..steps { num = sat_mul_i64(num, 10i64) }
+    }
+    (num, if den < 1i64 { 1i64 } else { den })
+}
+
+priv fn dial_scale_unit_value(prop: UsageProperties, cap_type: u8, physical: i32) -> i32 {
+    let (num, den) = dial_compute_unit_scale(prop, cap_type)
+    let prod = sat_mul_i64(physical.to_i64(), num)
+    let q = if den == 0i64 || (prod == std.i64.MIN && den == -1i64) { 1i64 } else { prod / den }
+    clamp_i64_to_i32(q)
+}
+
+priv fn dial_parse_device_caps(usages: [UsageProperties]) -> Option<(u32, u32, Rect)> {
+    let dial_count = 0u32
+    let button_count = 0u32
+    let dim_count = 0u32
+    let width_cap: Option<UsageProperties> = .None
+    let height_cap: Option<UsageProperties> = .None
+    let limit = min_u64(usages.len(), MAX_DEVICE_USAGES)
+    for i in 0u64..limit {
+        let u = usages[i]
+        let cap_type = dial_map_usage_to_cap_type(u.page, u.usage)
+        if cap_type == 0u8 { continue }
+        if cap_type != 5u8 && !dial_is_valid_value_cap(u) { continue }
+        if cap_type == 3u8 {
+            dial_count = sat_add_u32(dial_count, 1u32)
+        } else if cap_type == 5u8 {
+            button_count = sat_add_u32(button_count, 1u32)
+        } else if cap_type == 8u8 {
+            dim_count = sat_add_u32(dim_count, 1u32)
+            if u.usage == HID_USAGE_WIDTH {
+                width_cap = .Some(u)
+            } else if u.usage == HID_USAGE_HEIGHT {
+                height_cap = .Some(u)
+            }
+        }
+    }
+    if dial_count < 1u32 || button_count < 1u32 { return .None }
+    let right = DEFAULT_BOUNDS_HIMETRIC
+    let bottom = DEFAULT_BOUNDS_HIMETRIC
+    if dim_count == 1u32 {
+        let chosen = if width_cap.is_some() { width_cap } else { height_cap }
+        if chosen is .Some(cap) {
+            let phys = hid_scale_i32_exact(
+                cap.logical_maximum, cap.logical_minimum, cap.logical_maximum,
+                cap.physical_minimum, cap.physical_maximum,
+            )
+            let scaled = dial_scale_unit_value(cap, 8u8, phys)
+            if scaled > 0i32 {
+                right = scaled
+                bottom = scaled
+            }
+        }
+    } else if dim_count >= 2u32 {
+        if width_cap is .Some(cap) {
+            let phys = hid_scale_i32_exact(
+                cap.logical_maximum, cap.logical_minimum, cap.logical_maximum,
+                cap.physical_minimum, cap.physical_maximum,
+            )
+            let scaled = dial_scale_unit_value(cap, 8u8, phys)
+            if scaled > 0i32 { right = scaled }
+        }
+        if height_cap is .Some(cap) {
+            let phys = hid_scale_i32_exact(
+                cap.logical_maximum, cap.logical_minimum, cap.logical_maximum,
+                cap.physical_minimum, cap.physical_maximum,
+            )
+            let scaled = dial_scale_unit_value(cap, 8u8, phys)
+            if scaled > 0i32 { bottom = scaled }
+        }
+    }
+    .Some((button_count, dial_count, Rect.new(0i32, 0i32, right, bottom)))
+}
+
+/// Clamps `component_type` outside `1..=8` to `3` (Dial) (`rotation324.rs`).
+pub fn dial_clamp_component_type(component_type: u32) -> u32 {
+    if wrap_sub_u32(component_type, 1u32) > 7u32 {
+        COMP_TYPE_DIAL
+    } else {
+        component_type
+    }
+}
+
+/// Quantizes a unit-scaled dial rotation delta using widened `i64` arithmetic
+/// (avoids `i32` overflow and `i32::MIN / -1` traps). Returns `(emitted, new_acc)`.
+pub fn dial_quantize_delta(
+    acc: i32,
+    scaled: i32,
+    configured_resolution: i32,
+    unit_one: i32,
+) -> (i32, i32) {
+    if unit_one == 0i32 { return (0i32, acc) }
+    let eff_res = if configured_resolution != 0i32 { configured_resolution } else { unit_one }
+    let total = acc.to_i64() + scaled.to_i64()
+    let rem = (total % eff_res.to_i64()).to_i32()
+    let emitted = clamp_i64_to_i32(total - rem.to_i64())
+    (emitted, rem)
+}
+
+priv fn dial_parse_report_state(
+    mut dev: DialDevice,
+    values: [InputInjectionValue],
+) -> ControlState {
+    let st = ControlState {}
+    let limit = min_u64(values.len(), MAX_REPORT_VALUES)
+    for i in 0u64..limit {
+        let v = values[i]
+        let found: Option<UsageProperties> = .None
+        for j in 0u64..dev.usages.len() {
+            let u = dev.usages[j]
+            if u.page == v.page && u.usage == v.usage {
+                found = .Some(u)
+                break
+            }
+        }
+        let .Some(prop) = found else { continue }
+        let cap_type = dial_map_usage_to_cap_type(v.page, v.usage)
+        if cap_type == 1u8 {
+            if v.page == HID_PAGE_GENERIC_DESKTOP {
+                if v.usage == HID_USAGE_X {
+                    st.x = v.value
+                    st.raw_x = v.value
+                    st.flags = st.flags | STATE_ON_SCREEN
+                } else if v.usage == HID_USAGE_Y {
+                    st.y = v.value
+                    st.raw_y = v.value
+                    st.flags = st.flags | STATE_ON_SCREEN
+                }
+            }
+        } else if cap_type == 3u8 {
+            if v.value != 0i32 {
+                let phys = hid_scale_i32_exact(
+                    v.value, prop.logical_minimum, prop.logical_maximum,
+                    prop.physical_minimum, prop.physical_maximum,
+                )
+                let unit_one = dial_scale_unit_value(prop, 3u8, 1i32)
+                let scaled = dial_scale_unit_value(prop, 3u8, phys)
+                let (delta, new_acc) = dial_quantize_delta(
+                    dev.rotation_acc, scaled, dev.rotation_resolution, unit_one,
+                )
+                dev.rotation_acc = new_acc
+                st.rotation_delta = sat_add_i32(st.rotation_delta, delta)
+            }
+        } else if cap_type == 5u8 {
+            if v.value != 0i32 {
+                let bit = match v.usage {
+                    1u16 => STATE_BUTTON_1
+                    2u16 => STATE_BUTTON_2
+                    3u16 => STATE_BUTTON_3
+                    4u16 => STATE_BUTTON_4
+                    5u16 => STATE_BUTTON_5
+                    _ => 0u32
+                }
+                st.flags = st.flags | bit
+            }
+        } else if cap_type == 7u8 {
+            if v.value != 0i32 {
+                st.flags = st.flags | STATE_TOUCH
+            }
+        }
+    }
+    st
+}
+
+priv fn dial_detect_change_mask(prev: Option<ControlState>, mut next: ControlState) -> u32 {
+    let mask = 0u32
+    if prev is .Some(p) {
+        let p_b1 = (p.flags & STATE_BUTTON_1) != 0u32
+        let n_b1 = (next.flags & STATE_BUTTON_1) != 0u32
+        if p_b1 != n_b1 {
+            mask = mask | (if n_b1 { BIT_BTN1_DOWN } else { BIT_BTN1_UP })
+        }
+        let p_b2 = (p.flags & STATE_BUTTON_2) != 0u32
+        let n_b2 = (next.flags & STATE_BUTTON_2) != 0u32
+        if p_b2 != n_b2 {
+            mask = mask | (if n_b2 { BIT_BTN2_DOWN } else { BIT_BTN2_UP })
+        }
+        let p_t = (p.flags & STATE_TOUCH) != 0u32
+        let n_t = (next.flags & STATE_TOUCH) != 0u32
+        if p_t != n_t {
+            mask = mask | (if n_t { BIT_TOUCH_DOWN } else { BIT_TOUCH_UP })
+        }
+        let p_on = (p.flags & STATE_ON_SCREEN) != 0u32
+        let n_on = (next.flags & STATE_ON_SCREEN) != 0u32
+        if p.x != next.x || p.y != next.y || p_on != n_on {
+            if p_on != n_on {
+                if n_on {
+                    mask = mask | BIT_CONTACT_ENTER
+                } else {
+                    mask = mask | BIT_CONTACT_EXIT
+                    next.x = p.x
+                    next.y = p.y
+                    next.raw_x = p.raw_x
+                    next.raw_y = p.raw_y
+                }
+            } else if n_on {
+                mask = mask | BIT_CONTACT_MOVE
+            }
+        }
+    } else {
+        if (next.flags & STATE_BUTTON_1) != 0u32 { mask = mask | BIT_BTN1_DOWN }
+        if (next.flags & STATE_BUTTON_2) != 0u32 { mask = mask | BIT_BTN2_DOWN }
+        if (next.flags & STATE_TOUCH) != 0u32 { mask = mask | BIT_TOUCH_DOWN }
+        if (next.flags & STATE_ON_SCREEN) != 0u32 { mask = mask | BIT_CONTACT_ENTER }
+    }
+    if next.rotation_delta != 0i32 {
+        mask = mask | BIT_ROTATION
+    }
+    mask
+}
+
+priv fn dial_message_lparam(msg: u32, st: ControlState) -> i64 {
+    match msg {
+        0x02EDu32 | 0x02EEu32 | 0x02F0u32 | 0x02F1u32 | 0x02F5u32 => 1i64
+        0x02EFu32 => st.rotation_delta.to_i64()
+        0x02F2u32 | 0x02F3u32 | 0x02F4u32 => {
+            let x = st.x.cast_unsigned() & 0xFFFFu32
+            let y = st.y.cast_unsigned() & 0xFFFFu32
+            ((y << 16u32) | x).to_i64()
+        }
+        _ => 0i64
+    }
+}
+
+priv fn dial_encode_device_info(dev: DialDevice) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(DIAL_DEVICE_INFO_SIZE)
+    out.push_u32_le(dev.ic_id.to_u32())
+    out.push_u32_le(dev.bounds.left.cast_unsigned())
+    out.push_u32_le(dev.bounds.top.cast_unsigned())
+    out.push_u32_le(dev.bounds.right.cast_unsigned())
+    out.push_u32_le(dev.bounds.bottom.cast_unsigned())
+    out.push_u32_le(dev.button_count)
+    out.push_u32_le(dev.dial_count)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32) // haptics status: 1 when no haptics controller attached
+    out.push_u32_le(0u32) // haptics waveform_count
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dial_encode_control_info(st: ControlState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(DIAL_CONTROL_INFO_SIZE)
+    out.push_u32_le(0u32)
+    out.push_u32_le(st.x.cast_unsigned())
+    out.push_u32_le(st.y.cast_unsigned())
+    out.push_u32_le(st.raw_x.cast_unsigned())
+    out.push_u32_le(st.raw_y.cast_unsigned())
+    out.push_u32_le(st.flags)
+    out.push_u32_le(st.rotation_delta.cast_unsigned())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Public win32u exports (7)
+// ---------------------------------------------------------------------------
+
+priv fn nt_user_get_interactive_ctrl_supported_waveforms(
+    mut state: Win32uCoreState,
+    id: u32,
+    waves: u64,
+    bytes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if bytes == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if (bytes & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
+    let .Some(raw) = dial_rd_exact(bytes, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    let capacity = le_i32(raw.view_of(), 0u64)
+    if waves != 0u64 && capacity > 0i32 {
+        if (waves & 3u64) != 0u64 || !valid_io(waves, capacity.to_u64(), true) {
+            return fail_bool(ERR_NOACCESS)
+        }
+    }
+    dial_prune_dead(mut state)
+    let want = (id & 0xFFFFu32).to_u16()
+    let found = for i in 0u64..state.dial_devices.len() {
+        let d = state.dial_devices[i]
+        if d.ic_id == want && Win32uCoreHost.dial_is_ext_device_live(d.ext_handle, d.live_id) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found { return WIN_FALSE }
+    let zero: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if !dial_wr_exact(bytes, zero) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn nt_user_get_interactive_control_device_info(
+    mut state: Win32uCoreState,
+    device_id: u32,
+    device_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if device_info == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if (device_info & 3u64) != 0u64
+        || device_info <= 65535u64
+        || checked_add64(device_info, DIAL_DEVICE_INFO_SIZE).is_none()
+        || !valid_io(device_info, DIAL_DEVICE_INFO_SIZE, true)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    dial_prune_dead(mut state)
+    for i in 0u64..state.dial_devices.len() {
+        if state.dial_devices[i].ic_id.to_u32() == device_id {
+            let bytes = dial_encode_device_info(state.dial_devices[i])
+            if !dial_wr_exact(device_info, bytes.view_of()) {
+                return fail_bool(ERR_NOACCESS)
+            }
+            return WIN_TRUE
+        }
+    }
+    WIN_FALSE
+}
+
+priv fn nt_user_get_interactive_control_info(
+    mut state: Win32uCoreState,
+    id: u32,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if id == 0u32 || info == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if (info & 3u64) != 0u64
+        || info <= 65535u64
+        || checked_add64(info, DIAL_CONTROL_INFO_SIZE).is_none()
+        || !valid_io(info, DIAL_CONTROL_INFO_SIZE, true)
+    {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let device_id = (id & 0xFFFFu32).to_u16()
+    let report_id = ((id >> 16u32) & 0xFFFFu32).to_u16()
+    dial_prune_dead(mut state)
+    let found = false
+    let cstate = ControlState {}
+    let target: Option<WindowRef> = .None
+    for i in 0u64..state.dial_devices.len() {
+        let d = state.dial_devices[i]
+        if d.ic_id != device_id { continue }
+        let n = d.inputs.len()
+        for rev in 0u64..n {
+            let r = d.inputs[n - 1u64 - rev]
+            if r.report_id == report_id {
+                cstate = r.state
+                target = r.target
+                found = true
+                break
+            }
+        }
+        break
+    }
+    if !found { return WIN_FALSE }
+    if target is .Some(t) {
+        if Win32uCoreHost.window_snap(t.hwnd) is .Some(snap) {
+            if snap.identity == t.identity && !snap.destroying {
+                let saved = get_last_error()
+                if Win32uCoreHost.window_phys_to_logical_dpi(
+                    t.hwnd, Point { x: cstate.x, y: cstate.y },
+                ) is .Some(pt) {
+                    cstate.x = pt.x
+                    cstate.y = pt.y
+                }
+                set_last_error(saved)
+            }
+        }
+    }
+    let bytes = dial_encode_control_info(cstate)
+    if !dial_wr_exact(info, bytes.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn nt_user_interactive_control_query_usage(
+    mut state: Win32uCoreState,
+    id: u32,
+    link_collection_id: u16,
+    usage_page: u16,
+    usage: u16,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(probe) = dial_rd_exact(value_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+    if !dial_wr_exact(value_va, probe.view_of()) { return fail_bool(ERR_NOACCESS) }
+    let device_id = (id & 0xFFFFu32).to_u16()
+    let report_id = ((id >> 16u32) & 0xFFFFu32).to_u16()
+    if device_id == 0u16 || report_id == 0u16 || usage_page == 0u16 || usage == 0u16 {
+        return WIN_FALSE
+    }
+    dial_prune_dead(mut state)
+    let resolved: Option<i32> = .None
+    for i in 0u64..state.dial_devices.len() {
+        let d = state.dial_devices[i]
+        if d.ic_id != device_id { continue }
+        let n = d.inputs.len()
+        for rev in 0u64..n {
+            let rec = d.inputs[n - 1u64 - rev]
+            if rec.report_id != report_id { continue }
+            if !rec.has_raw_report { break }
+            let prop_opt: Option<UsageProperties> = .None
+            for u_idx in 0u64..d.usages.len() {
+                let u = d.usages[u_idx]
+                if u.page == usage_page
+                    && u.usage == usage
+                    && (link_collection_id == 0u16 || u.level == link_collection_id)
+                {
+                    prop_opt = .Some(u)
+                    break
+                }
+            }
+            let .Some(prop) = prop_opt else { break }
+            let found_val = false
+            let logical = 0i32
+            let rn = rec.raw_values.len()
+            for r_rev in 0u64..rn {
+                let rv = rec.raw_values[rn - 1u64 - r_rev]
+                if rv.page == usage_page && rv.usage == usage {
+                    logical = rv.value
+                    found_val = true
+                    break
+                }
+            }
+            if !found_val {
+                if prop.logical_minimum <= 0i32 && 0i32 <= prop.logical_maximum {
+                    logical = 0i32
+                } else {
+                    break
+                }
+            }
+            resolved = .Some(hid_scale_i32_exact(
+                logical, prop.logical_minimum, prop.logical_maximum,
+                prop.physical_minimum, prop.physical_maximum,
+            ))
+            break
+        }
+        break
+    }
+    let .Some(scaled) = resolved else { return WIN_FALSE }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u32_le(scaled.cast_unsigned())
+    if !dial_wr_exact(value_va, out.view_of()) { return fail_bool(ERR_NOACCESS) }
+    WIN_TRUE
+}
+
+priv fn nt_user_set_interactive_control_focus(
+    mut state: Win32uCoreState,
+    device_id: u32,
+    promotion_type: u32,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let target = match dial_validate_live_window(hwnd) {
+        .Ok(t) => t
+        .Err(code) => return fail_bool(code)
+    }
+    let posts: Vec<DialPendingPost> = []
+    dial_prune_dead(mut state)
+    dial_set_focus_inner(mut state, (device_id & 0xFFFFu32).to_u16(), promotion_type, target, mut posts)
+    dial_flush_posts(posts.view_of())
+    WIN_TRUE
+}
+
+priv fn nt_user_acquire_interactive_control_background_access(
+    mut state: Win32uCoreState,
+    device_id: u32,
+    message: u32,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let target = match dial_validate_live_window(hwnd) {
+        .Ok(t) => t
+        .Err(code) => return fail_bool(code)
+    }
+    let mask = if message == 0u32 {
+        WM_IC_ALL_MASK
+    } else if message >= WM_IC_BASE && message <= WM_IC_LAST {
+        1u32 << (message - WM_IC_BASE)
+    } else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let new_hwnd = match target {
+        .Some(w) => w.hwnd
+        .None => 0u64
+    }
+    dial_prune_dead(mut state)
+    for idx in 0u64..state.dial_devices.len() {
+        if device_id != 0u32 && state.dial_devices[idx].ic_id.to_u32() != device_id { continue }
+        let dev = dial_take_device(mut state, idx)
+        let cur_hwnd = match dev.bg {
+            .Some(w) => w.hwnd
+            .None => 0u64
+        }
+        if new_hwnd == 0u64 {
+            dev.bg = .None
+            dev.bg_mask = 0u32
+        } else if cur_hwnd == new_hwnd {
+            dev.bg_mask = dev.bg_mask | mask
+        } else {
+            dev.bg = target
+            dev.bg_mask = mask
+        }
+        let _ = std.mem.replace(mut state.dial_devices[idx], move dev)
+    }
+    if device_id == 0u32 {
+        let def_hwnd = match state.dial_default_bg {
+            .Some(w) => w.hwnd
+            .None => 0u64
+        }
+        if new_hwnd == 0u64 {
+            state.dial_default_bg = .None
+            state.dial_default_bg_mask = 0u32
+        } else if def_hwnd == new_hwnd {
+            state.dial_default_bg_mask = state.dial_default_bg_mask | mask
+        } else {
+            state.dial_default_bg = target
+            state.dial_default_bg_mask = mask
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn nt_user_set_interactive_ctrl_rotation_angle(
+    mut state: Win32uCoreState,
+    device_id: u32,
+    component_type: u32,
+    _haptics_mode: u32,
+    resolution: i32,
+) -> i32 needs { Win32uCoreHost } {
+    let comp_type = dial_clamp_component_type(component_type)
+    dial_prune_dead(mut state)
+    if comp_type == COMP_TYPE_DIAL {
+        for idx in 0u64..state.dial_devices.len() {
+            if device_id != 0u32 && state.dial_devices[idx].ic_id.to_u32() != device_id { continue }
+            let dev = dial_take_device(mut state, idx)
+            dev.rotation_resolution = resolution
+            dev.rotation_acc = 0i32
+            let _ = std.mem.replace(mut state.dial_devices[idx], move dev)
+        }
+        if device_id == 0u32 {
+            state.dial_default_resolution = resolution
+        }
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Public lifecycle & report-routing hooks (called by `user32` / `port-runner`)
+// ---------------------------------------------------------------------------
+
+/// Attaches a newly initialized synthetic HID device when its TLC is `(0x01, 0x0E)`
+/// with at least one valid Dial (`0x01/0x37`) and one Button (`0x09/*`).
+pub fn dial_on_input_device_added(
+    mut state: Win32uCoreState,
+    ext_handle: u64,
+    live_id: u64,
+    page: u16,
+    ca_usage: u16,
+    usages: [UsageProperties],
+) needs { Win32uCoreHost } {
+    if page != HID_PAGE_GENERIC_DESKTOP
+        || ca_usage != HID_USAGE_INTERACTIVE_CONTROL
+        || ext_handle == 0u64
+        || !Win32uCoreHost.dial_is_ext_device_live(ext_handle, live_id)
+    {
+        return
+    }
+    let .Some((button_count, dial_count, bounds)) = dial_parse_device_caps(usages) else { return }
+    dial_prune_dead(mut state)
+    if state.dial_devices.len() >= MAX_INTERACTIVE_CONTROL_DEVICES { return }
+    for i in 0u64..state.dial_devices.len() {
+        if state.dial_devices[i].ext_handle == ext_handle { return }
+    }
+    let .Some(ic_id) = dial_alloc_device_id(mut state) else { return }
+    let bg = state.dial_default_bg
+    let bg_mask = if bg.is_some() { state.dial_default_bg_mask } else { 0u32 }
+    state.dial_devices.push(DialDevice {
+        ext_handle
+        live_id
+        ic_id
+        bounds
+        button_count
+        dial_count
+        rotation_resolution: state.dial_default_resolution
+        rotation_acc: 0i32
+        usages: dial_clone_usages(usages, MAX_DEVICE_USAGES)
+        focus: state.dial_default_focus
+        promotion_type: state.dial_default_promotion
+        bg
+        bg_mask
+        inputs: []
+    })
+}
+
+/// Removes an Interactive Control device when its synthetic HID handle is closed.
+pub fn dial_on_input_device_removed(
+    mut state: Win32uCoreState,
+    ext_handle: u64,
+) needs { Win32uCoreHost } {
+    if ext_handle == 0u64 { return }
+    let old = std.mem.take(mut state.dial_devices)
+    let kept: Vec<DialDevice> = []
+    for i in 0u64..old.len() {
+        let d = old[i]
+        if d.ext_handle != ext_handle && Win32uCoreHost.dial_is_ext_device_live(d.ext_handle, d.live_id) {
+            kept.push(DialDevice {
+                ext_handle: d.ext_handle
+                live_id: d.live_id
+                ic_id: d.ic_id
+                bounds: d.bounds
+                button_count: d.button_count
+                dial_count: d.dial_count
+                rotation_resolution: d.rotation_resolution
+                rotation_acc: d.rotation_acc
+                usages: dial_clone_usages(d.usages.view_of(), d.usages.len())
+                focus: d.focus
+                promotion_type: d.promotion_type
+                bg: d.bg
+                bg_mask: d.bg_mask
+                inputs: dial_clone_inputs(d.inputs.view_of())
+            })
+        }
+    }
+    state.dial_devices = move kept
+}
+
+/// Clears Interactive Control focus and background-access references when a
+/// guest window is destroyed.
+pub fn dial_on_window_destroyed(mut state: Win32uCoreState, hwnd: u64) {
+    if hwnd == 0u64 { return }
+    if state.dial_default_focus is .Some(w) {
+        if w.hwnd == hwnd { state.dial_default_focus = .None }
+    }
+    if state.dial_default_bg is .Some(w) {
+        if w.hwnd == hwnd {
+            state.dial_default_bg = .None
+            state.dial_default_bg_mask = 0u32
+        }
+    }
+    for idx in 0u64..state.dial_devices.len() {
+        let dev = dial_take_device(mut state, idx)
+        if dev.focus is .Some(w) {
+            if w.hwnd == hwnd { dev.focus = .None }
+        }
+        if dev.bg is .Some(w) {
+            if w.hwnd == hwnd {
+                dev.bg = .None
+                dev.bg_mask = 0u32
+            }
+        }
+        let _ = std.mem.replace(mut state.dial_devices[idx], move dev)
+    }
+}
+
+/// Processes a guest Interactive Control HID report injected via `NtUserInjectDeviceInput`.
+pub fn dial_on_input_device_report(
+    mut state: Win32uCoreState,
+    ext_handle: u64,
+    live_id: u64,
+    page: u16,
+    ca_usage: u16,
+    values: [InputInjectionValue],
+) needs { Win32uCoreHost } {
+    if page != HID_PAGE_GENERIC_DESKTOP
+        || ca_usage != HID_USAGE_INTERACTIVE_CONTROL
+        || ext_handle == 0u64
+        || values.len() == 0u64
+        || !Win32uCoreHost.dial_is_ext_device_live(ext_handle, live_id)
+    {
+        return
+    }
+    let posts: Vec<DialPendingPost> = []
+    let has_promoted = false
+    let promoted_mode = 0u32
+    let promoted_delta = 0i32
+
+    dial_prune_dead(mut state)
+    let dev_idx: Option<u64> = .None
+    for i in 0u64..state.dial_devices.len() {
+        if state.dial_devices[i].ext_handle == ext_handle && state.dial_devices[i].live_id == live_id {
+            dev_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = dev_idx else { return }
+
+    let dev = dial_take_device(mut state, idx)
+    let next_state = dial_parse_report_state(mut dev, values)
+    let prev_state: Option<ControlState> = if dev.inputs.len() > 0u64 {
+        .Some(dev.inputs[dev.inputs.len() - 1u64].state)
+    } else {
+        .None
+    }
+    let change_mask = dial_detect_change_mask(prev_state, mut next_state)
+    let bg_opt = dev.bg
+    let bg_mask = dev.bg_mask
+    let focus_hwnd = match dev.focus {
+        .Some(w) => w.hwnd
+        .None => 0u64
+    }
+    let cur_promo = dev.promotion_type
+    let _ = std.mem.replace(mut state.dial_devices[idx], move dev)
+    if change_mask == 0u32 { return }
+
+    if bg_opt is .Some(bg_ref) {
+        if dial_win_is_live(bg_ref) && (bg_mask & change_mask) != 0u32 {
+            if focus_hwnd != bg_ref.hwnd || cur_promo != 0u32 {
+                dial_set_focus_inner(mut state, 0u16, 0u32, .Some(bg_ref), mut posts)
+            }
+        }
+    }
+
+    let dev_idx2: Option<u64> = .None
+    for i in 0u64..state.dial_devices.len() {
+        if state.dial_devices[i].ext_handle == ext_handle && state.dial_devices[i].live_id == live_id {
+            dev_idx2 = .Some(i)
+            break
+        }
+    }
+    let .Some(idx2) = dev_idx2 else { return }
+    let report_id = dial_alloc_report_id(mut state)
+    let now = Win32uCoreHost.monotonic_ms()
+    let dev2 = dial_take_device(mut state, idx2)
+    let ic_id = dev2.ic_id
+    let focus_ref: Option<WindowRef> = match dev2.focus {
+        .Some(w) => if dial_win_is_live(w) { .Some(w) } else { .None }
+        .None => .None
+    }
+    let promotion_type = dev2.promotion_type
+    dial_push_input(mut dev2, move DialInputRecord {
+        report_id
+        created_ms: now
+        target: focus_ref
+        state: next_state
+        has_raw_report: true
+        raw_values: dial_clone_values(values, MAX_REPORT_VALUES)
+    })
+    let _ = std.mem.replace(mut state.dial_devices[idx2], move dev2)
+
+    if promotion_type == 1u32 || promotion_type == 2u32 {
+        if (change_mask & BIT_ROTATION) != 0u32 && next_state.rotation_delta != 0i32 {
+            has_promoted = true
+            promoted_mode = promotion_type
+            promoted_delta = next_state.rotation_delta
+        }
+    } else if focus_ref is .Some(target) {
+        let wp = dial_make_wparam(ic_id, report_id)
+        for bit in 0u32..WM_IC_POST_COUNT {
+            if (change_mask & (1u32 << bit)) != 0u32 {
+                let msg = WM_IC_BASE + bit
+                posts.push(DialPendingPost {
+                    target
+                    msg
+                    wparam: wp
+                    lparam: dial_message_lparam(msg, next_state)
+                })
+            }
+        }
+    }
+
+    dial_flush_posts(posts.view_of())
+    if has_promoted {
+        Win32uCoreHost.interaction333_dispatch_promoted_dial_rotation(promoted_mode, promoted_delta)
+    }
+}

@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/con294.rs (LGPL-2.1-or-later).
+// Copyright 2024-2026 Apple Silicon Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 console control syscall (`con294.rs`, 1 export) and
+/// cross-package hooks for `GetGUIThreadInfo`, `GetWindowThreadProcessId`,
+/// `NtUserQueryWindow`, `RegisterHotKey` bypass, and window/thread retirement.
+namespace win32_win32u_core
+
+priv const MAX_CONSOLE_CONTROL_CMD: u32 = 6u32
+priv const MAX_CONSOLE_CONTROL_INFO: u64 = 24u64
+priv const MAX_RESERVE_KEY_ENTRIES: u64 = 65536u64
+priv const MAX_WINDOW_OWNER_ENTRIES: u64 = 65536u64
+
+priv const CPI_NEWPROCESSWINDOW: u32 = 0x0000_0001u32
+priv const PROCESS_SET_INFORMATION: u32 = 0x0000_0200u32
+priv const VK_SNAPSHOT: u8 = 0x2Cu8
+priv const CONSOLE_ALTPRTSC: u32 = 0x0000_0010u32
+priv const CONSOLE_PRTSC: u32 = 0x0000_0020u32
+priv const CONSOLE_RESERVE_KEYS_SUPPORTED: u32 = 0x0000_0030u32
+priv const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800Bu32
+priv const OBJID_CARET: i32 = -8i32
+
+priv fn con_validate_live_hwnd(h: u64) -> Option<u32> needs { Win32uCoreHost } {
+    if h == 0u64 || h == Win32uCoreHost.desktop_hwnd() || !Win32uCoreHost.job_allows_session_handle(h) {
+        return .None
+    }
+    let w = Win32uCoreHost.window_snap(h)?
+    if w.destroying { .None } else { .Some(w.tid) }
+}
+
+priv fn con_is_live_thread(tid: u32) -> bool needs { Win32uCoreHost } {
+    if tid == 0u32 { return false }
+    if tid == Win32uCoreHost.current_tid() { return true }
+    Win32uCoreHost.is_live_process_thread(tid)
+}
+
+priv fn con_validate_foreground_process(h: u64) -> i32 needs { Win32uCoreHost } {
+    if h == CURRENT_PROCESS_HANDLE { return NT_SUCCESS }
+    if h == CURRENT_THREAD_HANDLE { return NT_OBJECT_TYPE_MISMATCH }
+    match Win32uCoreHost.nt_lookup_object(h) {
+        .Missing => NT_INVALID_HANDLE
+        .Process { granted_access, is_self } => {
+            if (granted_access & PROCESS_SET_INFORMATION) != PROCESS_SET_INFORMATION {
+                return NT_ACCESS_DENIED
+            }
+            if !is_self { return NT_INVALID_HANDLE }
+            NT_SUCCESS
+        }
+        _ => NT_OBJECT_TYPE_MISMATCH
+    }
+}
+
+/// Clears per-window console owner overrides, key reservations tied to `hwnd`,
+/// and desktop console caret state when `hwnd` is destroyed.
+pub fn retire_console_window(mut state: Win32uCoreState, hwnd: u64) {
+    if state.destroyed || hwnd == 0u64 { return }
+    let _ = state.console_window_owners.remove(hwnd)
+    let drop_tids: Vec<u32> = []
+    for tid in state.console_reserve_keys.keys_view() {
+        if state.console_reserve_keys.lookup(tid) is .Some(entry) {
+            if entry.hwnd == hwnd { drop_tids.push(tid) }
+        }
+    }
+    for i in 0u64..drop_tids.len() {
+        let _ = state.console_reserve_keys.remove(drop_tids[i])
+    }
+    if state.console_caret is .Some(c) {
+        if c.hwnd == hwnd { state.console_caret = .None }
+    }
+}
+
+/// Clears per-thread console key reservations, owner overrides targeting `tid`,
+/// and any console caret owned by `tid` on thread exit.
+pub fn retire_console_thread(mut state: Win32uCoreState, tid: u32) {
+    if state.destroyed || tid == 0u32 { return }
+    let _ = state.console_reserve_keys.remove(tid)
+    let drop_hwnds: Vec<u64> = []
+    for h in state.console_window_owners.keys_view() {
+        if state.console_window_owners.lookup(h) is .Some(owner) {
+            if owner.tid == tid { drop_hwnds.push(h) }
+        }
+    }
+    for i in 0u64..drop_hwnds.len() {
+        let _ = state.console_window_owners.remove(drop_hwnds[i])
+    }
+    if state.console_caret is .Some(c) {
+        if c.tid == tid { state.console_caret = .None }
+    }
+}
+
+/// Consumer hook for `user32!GetGUIThreadInfo`.
+pub fn console_caret_for_gui_thread(
+    mut state: Win32uCoreState,
+    no_active_foreground: bool,
+) -> Option<(u64, Rect, bool)> needs { Win32uCoreHost } {
+    if state.destroyed || no_active_foreground || !state.console_host_foreground { return .None }
+    let caret = state.console_caret?
+    let live_tid = con_validate_live_hwnd(caret.hwnd)
+    let ok = if live_tid is .Some(t) { t == caret.tid && con_is_live_thread(caret.tid) } else { false }
+    if ok {
+        .Some((caret.hwnd, caret.rc, false))
+    } else {
+        retire_console_window(mut state, caret.hwnd)
+        .None
+    }
+}
+
+/// Consumer hook for `user32!GetWindowThreadProcessId` and `NtUserQueryWindow` classes 0/2.
+pub fn console_window_owner(
+    mut state: Win32uCoreState,
+    hwnd: u64,
+) -> Option<(u32, u32)> needs { Win32uCoreHost } {
+    if state.destroyed || hwnd == 0u64 { return .None }
+    let owner = state.console_window_owners.lookup(hwnd)?
+    if con_is_live_thread(owner.tid) {
+        .Some((owner.pid, owner.tid))
+    } else {
+        retire_console_thread(mut state, owner.tid)
+        .None
+    }
+}
+
+/// Consumer hook for `user32::input` hotkey dispatch (`VK_SNAPSHOT`).
+pub fn console_key_reserved(
+    mut state: Win32uCoreState,
+    target_hwnd: u64,
+    vk: u8,
+    alt: bool,
+) -> bool needs { Win32uCoreHost } {
+    if state.destroyed || vk != VK_SNAPSHOT { return false }
+    let .Some(tid) = con_validate_live_hwnd(target_hwnd) else { return false }
+    let .Some(entry) = state.console_reserve_keys.lookup(tid) else { return false }
+    let mask = if alt { CONSOLE_ALTPRTSC } else { CONSOLE_PRTSC }
+    if (entry.bits & mask) == 0u32 { return false }
+    if !con_is_live_thread(tid) {
+        retire_console_thread(mut state, tid)
+        return false
+    }
+    if entry.hwnd == target_hwnd { return true }
+    if con_validate_live_hwnd(entry.hwnd).is_some() {
+        true
+    } else {
+        retire_console_window(mut state, entry.hwnd)
+        false
+    }
+}
+
+priv fn xxx_console_control(
+    mut state: Win32uCoreState,
+    command: u32,
+    buf: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let n = buf.len()
+    match command {
+        1u32 => {
+            if n != 8u64 { return NT_INVALID_PARAMETER }
+            let pid = le_u32(buf, 0u64)
+            let flags = le_u32(buf, 4u64)
+            let cur_pid = Win32uCoreHost.current_pid()
+            if cur_pid == 0u32 || pid != cur_pid { return NT_INVALID_PARAMETER }
+            if (flags & CPI_NEWPROCESSWINDOW) != flags { return NT_NOT_SUPPORTED }
+            if (flags & CPI_NEWPROCESSWINDOW) != 0u32 {
+                Win32uCoreHost.allow_foreground_activation()
+            }
+            NT_SUCCESS
+        }
+        2u32 => {
+            if n != 24u64 { NT_INVALID_PARAMETER } else { NT_NOT_SUPPORTED }
+        }
+        3u32 => {
+            if n != 24u64 { return NT_INVALID_PARAMETER }
+            let hwnd = le_u64(buf, 0u64)
+            let rc = Rect.new(le_i32(buf, 8u64), le_i32(buf, 12u64), le_i32(buf, 16u64), le_i32(buf, 20u64))
+            let .Some(tid) = con_validate_live_hwnd(hwnd) else {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return NT_SUCCESS
+            }
+            state.console_caret = .Some(ConsoleCaret { hwnd, tid, rc })
+            Win32uCoreHost.dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CARET, 0i32)
+            NT_SUCCESS
+        }
+        4u32 => {
+            if n != 16u64 { return NT_INVALID_PARAMETER }
+            let hwnd = le_u64(buf, 0u64)
+            let raw_bits = le_u32(buf, 8u64)
+            let .Some(tid) = con_validate_live_hwnd(hwnd) else {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return NT_INVALID_PARAMETER
+            }
+            if (raw_bits & CONSOLE_RESERVE_KEYS_SUPPORTED) != raw_bits {
+                return NT_NOT_SUPPORTED
+            }
+            if raw_bits == 0u32 {
+                let _ = state.console_reserve_keys.remove(tid)
+            } else {
+                if !state.console_reserve_keys.contains(tid)
+                    && state.console_reserve_keys.len() >= MAX_RESERVE_KEY_ENTRIES
+                {
+                    return NT_NO_MEMORY
+                }
+                state.console_reserve_keys.insert(tid, ReserveKeysEntry { hwnd, bits: raw_bits })
+                if tid != Win32uCoreHost.current_tid() && !con_is_live_thread(tid) {
+                    retire_console_thread(mut state, tid)
+                }
+            }
+            NT_SUCCESS
+        }
+        5u32 => {
+            if n != 16u64 { return NT_INVALID_PARAMETER }
+            let h_proc = le_u64(buf, 0u64)
+            let fg = le_u32(buf, 8u64) != 0u32
+            let st = con_validate_foreground_process(h_proc)
+            if st != NT_SUCCESS { return st }
+            state.console_host_foreground = fg
+            NT_SUCCESS
+        }
+        6u32 => {
+            if n != 16u64 { return NT_INVALID_PARAMETER }
+            let hwnd = le_u64(buf, 0u64)
+            let pid = le_u32(buf, 8u64)
+            let tid = le_u32(buf, 12u64)
+            let cur_pid = Win32uCoreHost.current_pid()
+            let owner_live = cur_pid != 0u32 && pid == cur_pid && con_is_live_thread(tid)
+            let .Some(win_tid) = con_validate_live_hwnd(hwnd) else {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return NT_ACCESS_DENIED
+            }
+            if !owner_live { return NT_ACCESS_DENIED }
+            if tid == win_tid {
+                let _ = state.console_window_owners.remove(hwnd)
+            } else {
+                if !state.console_window_owners.contains(hwnd)
+                    && state.console_window_owners.len() >= MAX_WINDOW_OWNER_ENTRIES
+                {
+                    return NT_NO_MEMORY
+                }
+                state.console_window_owners.insert(hwnd, ConsoleOwner { pid, tid })
+            }
+            if tid != Win32uCoreHost.current_tid() && !con_is_live_thread(tid) {
+                retire_console_thread(mut state, tid)
+                return NT_ACCESS_DENIED
+            }
+            NT_SUCCESS
+        }
+        _ => NT_INVALID_PARAMETER
+    }
+}
+
+priv fn fn_nt_user_console_control(
+    mut state: Win32uCoreState,
+    command: u32,
+    info_va: u64,
+    info_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if command > MAX_CONSOLE_CONTROL_CMD {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return NT_UNSUCCESSFUL
+    }
+    let len = info_len.to_u64()
+    if len > MAX_CONSOLE_CONTROL_INFO || info_va == 0u64 || len == 0u64 {
+        return NT_INVALID_PARAMETER
+    }
+    if (info_va & 1u64) != 0u64 || !valid_io(info_va, len, true) {
+        return NT_UNSUCCESSFUL
+    }
+    let .Some(buf) = rd_bytes(info_va, len) else { return NT_UNSUCCESSFUL }
+    let st = xxx_console_control(mut state, command, buf.view_of())
+    if !valid_io(info_va, len, true) || !wr_bytes(info_va, buf.view_of()) {
+        return NT_UNSUCCESSFUL
+    }
+    st
+}

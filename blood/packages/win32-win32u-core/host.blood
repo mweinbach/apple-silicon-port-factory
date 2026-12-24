@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs and Wine 12.0-rc2
+// dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Win32uCoreHost`) routing cross-package
+/// user32, gdi32, imm32, kernel32, ntdll, advapi32, dwmapi, dxgi, setupapi,
+/// audio/winmm, and sibling `win32u` operations out of the strict-leaf
+/// `win32_win32u_core` package. Default layer `Win32uCoreHost.Unavailable`
+/// fails closed without faking success.
+namespace win32_win32u_core
+
+/// Host contract provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_win32u_core` exports.
+pub service Win32uCoreHost {
+    // -----------------------------------------------------------------------
+    // Memory probes, clock, and platform flags
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_io_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn monotonic_ms() -> u64
+    fn macos_active() -> bool
+    fn single_surface_mode() -> bool
+
+    // -----------------------------------------------------------------------
+    // Generic external Win32 / internal helper invocation (Win64 scalar slots)
+    // -----------------------------------------------------------------------
+    fn call_ext(dll: ExtDll, symbol: str, args: [u64]) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // Process, thread, TEB/PEB, atoms, NT handles & named objects, tokens
+    // -----------------------------------------------------------------------
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn current_session_id() -> u32
+    fn is_debugger_present() -> bool
+    fn is_self_process(handle: u64) -> bool
+    fn is_child_process_handle(handle: u64) -> bool
+    fn job_allows_session_handle(handle: u64) -> bool
+    fn is_live_process_thread(tid: u32) -> bool
+    fn ntstatus_to_win32(status: i32) -> u32
+    fn set_last_status(status: u32)
+    fn global_get_atom_name(atom: u16) -> Option<str>
+    fn capture_effective_user_sid() -> Result<Vec<u8>, i32>
+    fn module_file_name_w(hmodule: u64) -> Option<str>
+    fn locale_default_acp(lang_id: u16) -> u32
+    fn translate_charset_info_acp(acp: u32) -> Option<(u32, u32, u32)>
+
+    // NT handle table & named object directory (`kmtswap` / `kstats74` / `con294`)
+    fn kmt_parse_object_attributes(attrs_va: u64) -> Result<KmtObjectAttrs, i32>
+    fn nt_lookup_object(handle: u64) -> NtObjectKind
+    fn nt_insert_handle(kind: NtObjectKind, handle_flags: u32) -> Option<u64>
+    fn nt_close_handle(handle: u64)
+    fn nt_lookup_named_object(name: str) -> NtObjectKind
+    fn nt_insert_named_object(name: str, kind: NtObjectKind) -> Result<(), i32>
+    fn nt_unregister_named_object(name: str, object_id: u64)
+    fn event_set(handle: u64)
+    fn event_reset(handle: u64)
+
+    // -----------------------------------------------------------------------
+    // Advapi32, registry, profile, audio / winmm
+    // -----------------------------------------------------------------------
+    fn advapi_trace_mixed_dpi()
+    fn advapi_guest_developer_mode() -> bool
+    fn reg_read_hkcu_string(subkey: str, value_name: Option<str>) -> Option<str>
+    fn profile_read_string(section: str, key: str) -> Option<str>
+    fn audio_has_output_devices() -> bool
+    fn winmm_play_sound_async_file(path: str) -> bool
+
+    // -----------------------------------------------------------------------
+    // USER32 windows, station, clipboard, cursor, input, messages, WinEvent
+    // -----------------------------------------------------------------------
+    fn desktop_hwnd() -> u64
+    fn on_interactive_station() -> bool
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool
+    fn window_exists(hwnd: u64) -> bool
+    fn window_snap(hwnd: u64) -> Option<WindowInfoSnap>
+    fn window_properties(hwnd: u64) -> Option<Vec<WindowPropEntry>>
+    fn window_client_origin_screen(hwnd: u64) -> Option<Point>
+    fn window_client_size(hwnd: u64) -> Option<(i32, i32)>
+    fn window_map_rect_dpi(hwnd: u64, rect: Rect, has_dpi: bool, dpi: u32) -> Option<Rect>
+    fn window_phys_to_logical_dpi(hwnd: u64, pt: Point) -> Option<Point>
+    fn shell_window() -> Option<WindowInfoSnap>
+    fn foreground_window() -> u64
+    fn queue_notify_dispatch(tid: u32)
+    fn queue_id_if_owned(tid: u32) -> Option<u64>
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32)
+    fn trigger_sound_sentry()
+    fn allow_foreground_activation()
+    fn clipboard_metadata(format: u32) -> Result<(bool, bool), u32>
+    fn cursor_raw_state() -> (u64, bool)
+    fn cursor_load_system(idc: u16) -> u64
+    fn keyboard_layout_active() -> u64
+    fn keyboard_layout_list() -> Vec<u64>
+    fn is_touch_or_pen_source(device: u64) -> bool
+    fn virtual_screen() -> Rect
+    fn class_name_by_atom(atom: u16) -> Option<str>
+
+    // -----------------------------------------------------------------------
+    // GDI32 / Display / Monitors / DXGI / SetupAPI / DWM
+    // -----------------------------------------------------------------------
+    fn gdi_client_entry(index: u32) -> Option<Vec<u8>>
+    fn gdi_display_state_counters() -> (u32, u32, u32)
+    fn gdi_display_dc_source(hdc: u64) -> Option<u32>
+    fn gdi_dc_window_handle(hdc: u64) -> u64
+    fn gdi_dib_transfer_range(
+        info_va: u64, usage: u32, max_info: u32, max_bits: u32, has_scans: bool, scans: u32,
+    ) -> bool
+    fn monitor_primary_rect() -> Rect
+    fn monitor_dpi_for_window(hwnd: u64) -> u32
+    fn monitor_dpi_scaled_for_window(hwnd: u64) -> u32
+    fn monitor_dpi_for_monitor(hmon: u64) -> Option<u32>
+    fn monitor_display_source(name: str) -> Option<u32>
+    fn monitor_window_display_source(hwnd: u64) -> Option<u32>
+    fn monitor_list(database: bool) -> Vec<MonitorInfo>
+    fn monitor_ccd_adapter_luid() -> u64
+    fn monitor_ccd_device_info_u32(info_type: u32, luid: u64, target_id: u32) -> Option<u32>
+    fn dxgi_adapter_identity() -> Option<AdapterIdentity>
+    fn dxgi_monitor_exclusively_owned(monitor_id: u32) -> bool
+    fn setupapi_primary_display_adapter() -> Option<DisplayAdapterDesc>
+    fn dwm_composition_enabled() -> Option<bool>
+    fn dwm_is_live_window(hwnd: u64) -> Option<WindowInfoSnap>
+    fn dwm_composition_attr(hwnd: u64, attr: u32) -> u32
+    fn dwm_get_accent(hwnd: u64) -> (u32, u32, u32, u32)
+    fn dwm_set_tab_target(hwnd: u64, target: u32) -> Result<(), u32>
+
+    // -----------------------------------------------------------------------
+    // Sibling `win32u` slice hooks (`0x51`..`0x55`)
+    // -----------------------------------------------------------------------
+    fn classes_unregister(name_va: u64, instance: u64, menu_name_va: u64) -> i32
+    fn classes_proc_for_window(hwnd: u64, ansi: bool) -> Option<u64>
+    fn icons_get_info(icon: u64, info_va: u64, module_va: u64, res_name_va: u64) -> i32
+    fn icons_reserve(is_icon: bool) -> u64
+    fn sibling_nt_gdi_init() -> i32
+    fn composition_channel_batch_id(channel: u32) -> Option<u32>
+    fn focus301_video_overlay_active(hwnd: u64) -> bool
+    fn delegate316_is_window_delegated(hwnd: u64) -> bool
+    fn ptp298_is_live_device(device: u64) -> bool
+    fn interaction333_dispatch_promoted_dial_rotation(mode: u32, delta: i32)
+    fn dial_is_ext_device_live(ext_handle: u64, live_id: u64) -> bool
+    // `kmt` (`0x51`) hooks for `adapter`, `kmt_va`, `kmtswap`, `kstats74`
+    fn kmt_dupl_can_close_adapter(has_last_luid: bool, last_luid: u64) -> i32
+    fn kmt_device_luid(device: u32) -> Result<u64, i32>
+    fn kmt_validate_shared_surface(device: u32, surface_handle: u64) -> i32
+    fn kmt_get_shared_resource_adapter_luid(packet_va: u64) -> i32
+    fn kmt_va_reserve(
+        has_adapter_luid: bool,
+        adapter_luid: u64,
+        paging_queue: u32,
+        base: u64,
+        min_addr: u64,
+        max_addr: u64,
+        size: u64,
+        default_zero: bool,
+        driver_prot: u64,
+    ) -> Result<(u64, u64), i32>
+    fn kmt_va_map(
+        paging_queue: u32,
+        base: u64,
+        min_addr: u64,
+        max_addr: u64,
+        h_alloc: u32,
+        offset_pages: u64,
+        size_pages: u64,
+        protection: u64,
+        driver_prot: u64,
+    ) -> Result<(u64, u64), i32>
+    fn kmt_va_free(luid: u64, base: u64, end: u64) -> i32
+    fn kmt_va_update(
+        device: u32,
+        context: u32,
+        fence: u32,
+        fence_value: u64,
+        do_not_wait: bool,
+        ops: [KmtVaOp],
+    ) -> i32
+    fn kmt_update_alloc_property(
+        paging_queue: u32,
+        h_alloc: u32,
+        supported_seg: u32,
+        preferred_seg: u32,
+        flags: u32,
+        mask: u32,
+    ) -> Result<u64, i32>
+    fn kmt_flush_heap_transitions(luid: u64)
+    fn kmt_trim_process_commitment(requested: u64) -> u64
+    fn kmt_submit_command(
+        commands: u64,
+        cmd_len: u32,
+        flags: u32,
+        present_token: u64,
+        pdd_size: u32,
+        contexts: [u32],
+        primaries: [u32],
+    ) -> i32
+    fn kmt_submit_command_to_hw_queue(
+        hw_queue: u32,
+        progress_id: u64,
+        cmd_buf: u64,
+        cmd_len: u32,
+        pdd_size: u32,
+        primaries: [u32],
+    ) -> i32
+}
+
+/// Fail-closed default `Win32uCoreHost` layer used when no runtime host is wired.
+pub layer Win32uCoreHost.Unavailable: Win32uCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn is_io_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn macos_active() -> bool { false }
+    fn single_surface_mode() -> bool { false }
+
+    fn call_ext(_dll: ExtDll, _symbol: str, _args: [u64]) -> Option<u64> { .None }
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn current_session_id() -> u32 { 0u32 }
+    fn is_debugger_present() -> bool { false }
+    fn is_self_process(_handle: u64) -> bool { false }
+    fn is_child_process_handle(_handle: u64) -> bool { false }
+    fn job_allows_session_handle(_handle: u64) -> bool { true }
+    fn is_live_process_thread(_tid: u32) -> bool { false }
+    fn ntstatus_to_win32(status: i32) -> u32 {
+        match status {
+            0i32 => ERR_SUCCESS
+            -2147483646i32 => ERR_NOACCESS // STATUS_DATATYPE_MISALIGNMENT
+            -2147483643i32 => 234u32 // ERROR_MORE_DATA
+            -1073741819i32 => ERR_NOACCESS // STATUS_ACCESS_VIOLATION
+            -1073741816i32 => ERR_INVALID_HANDLE
+            -1073741811i32 => ERR_INVALID_PARAMETER
+            -1073741801i32 => ERR_NOT_ENOUGH_MEMORY
+            -1073741790i32 => ERR_ACCESS_DENIED
+            -1073741789i32 => ERR_INSUFFICIENT_BUFFER
+            -1073741637i32 => ERR_NOT_SUPPORTED
+            -1073741584i32 => ERR_INVALID_PARAMETER
+            -1073741582i32 => ERR_INVALID_PARAMETER
+            -1073741581i32 => ERR_INVALID_PARAMETER
+            -2147023286i32 => ERR_BAD_CONFIGURATION
+            -1071774921i32 => ERR_GRAPHICS_STALE_VIDPN_TOPOLOGY
+            _ => ERR_GEN_FAILURE
+        }
+    }
+    fn set_last_status(_status: u32) {}
+    fn global_get_atom_name(_atom: u16) -> Option<str> { .None }
+    fn capture_effective_user_sid() -> Result<Vec<u8>, i32> { .Err(NT_ACCESS_DENIED) }
+    fn module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+    fn locale_default_acp(_lang_id: u16) -> u32 { 0u32 }
+    fn translate_charset_info_acp(_acp: u32) -> Option<(u32, u32, u32)> { .None }
+
+    fn kmt_parse_object_attributes(attrs_va: u64) -> Result<KmtObjectAttrs, i32> {
+        if attrs_va == 0u64 {
+            return .Ok(KmtObjectAttrs { flags: 0u32, name: .None })
+        }
+        .Err(NT_INVALID_PARAMETER)
+    }
+    fn nt_lookup_object(_handle: u64) -> NtObjectKind { .Missing }
+    fn nt_insert_handle(_kind: NtObjectKind, _handle_flags: u32) -> Option<u64> { .None }
+    fn nt_close_handle(_handle: u64) {}
+    fn nt_lookup_named_object(_name: str) -> NtObjectKind { .Missing }
+    fn nt_insert_named_object(_name: str, _kind: NtObjectKind) -> Result<(), i32> {
+        .Err(NT_NOT_IMPLEMENTED)
+    }
+    fn nt_unregister_named_object(_name: str, _object_id: u64) {}
+    fn event_set(_handle: u64) {}
+    fn event_reset(_handle: u64) {}
+
+    fn advapi_trace_mixed_dpi() {}
+    fn advapi_guest_developer_mode() -> bool { false }
+    fn reg_read_hkcu_string(_subkey: str, _value_name: Option<str>) -> Option<str> { .None }
+    fn profile_read_string(_section: str, _key: str) -> Option<str> { .None }
+    fn audio_has_output_devices() -> bool { false }
+    fn winmm_play_sound_async_file(_path: str) -> bool { false }
+
+    fn desktop_hwnd() -> u64 { DEFAULT_DESKTOP_HWND }
+    fn on_interactive_station() -> bool { false }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { false }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowInfoSnap> { .None }
+    fn window_properties(_hwnd: u64) -> Option<Vec<WindowPropEntry>> { .None }
+    fn window_client_origin_screen(_hwnd: u64) -> Option<Point> { .None }
+    fn window_client_size(_hwnd: u64) -> Option<(i32, i32)> { .None }
+    fn window_map_rect_dpi(_hwnd: u64, _rect: Rect, _has_dpi: bool, _dpi: u32) -> Option<Rect> { .None }
+    fn window_phys_to_logical_dpi(_hwnd: u64, _pt: Point) -> Option<Point> { .None }
+    fn shell_window() -> Option<WindowInfoSnap> { .None }
+    fn foreground_window() -> u64 { 0u64 }
+    fn queue_notify_dispatch(_tid: u32) {}
+    fn queue_id_if_owned(_tid: u32) -> Option<u64> { .None }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn dispatch_win_event(_event: u32, _hwnd: u64, _id_object: i32, _id_child: i32) {}
+    fn trigger_sound_sentry() {}
+    fn allow_foreground_activation() {}
+    fn clipboard_metadata(_format: u32) -> Result<(bool, bool), u32> { .Err(1418u32) }
+    fn cursor_raw_state() -> (u64, bool) { (0u64, false) }
+    fn cursor_load_system(_idc: u16) -> u64 { 0u64 }
+    fn keyboard_layout_active() -> u64 { 0u64 }
+    fn keyboard_layout_list() -> Vec<u64> { [] }
+    fn is_touch_or_pen_source(_device: u64) -> bool { false }
+    fn virtual_screen() -> Rect { Rect {} }
+    fn class_name_by_atom(_atom: u16) -> Option<str> { .None }
+
+    fn gdi_client_entry(_index: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_display_state_counters() -> (u32, u32, u32) { (0u32, 0u32, 0u32) }
+    fn gdi_display_dc_source(_hdc: u64) -> Option<u32> { .None }
+    fn gdi_dc_window_handle(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_dib_transfer_range(
+        _info_va: u64, _usage: u32, _max_info: u32, _max_bits: u32, _has_scans: bool, _scans: u32,
+    ) -> bool { false }
+    fn monitor_primary_rect() -> Rect { Rect {} }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 0u32 }
+    fn monitor_dpi_scaled_for_window(_hwnd: u64) -> u32 { 0u32 }
+    fn monitor_dpi_for_monitor(_hmon: u64) -> Option<u32> { .None }
+    fn monitor_display_source(_name: str) -> Option<u32> { .None }
+    fn monitor_window_display_source(_hwnd: u64) -> Option<u32> { .None }
+    fn monitor_list(_database: bool) -> Vec<MonitorInfo> { [] }
+    fn monitor_ccd_adapter_luid() -> u64 { 0u64 }
+    fn monitor_ccd_device_info_u32(_info_type: u32, _luid: u64, _target_id: u32) -> Option<u32> { .None }
+    fn dxgi_adapter_identity() -> Option<AdapterIdentity> { .None }
+    fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { false }
+    fn setupapi_primary_display_adapter() -> Option<DisplayAdapterDesc> { .None }
+    fn dwm_composition_enabled() -> Option<bool> { .None }
+    fn dwm_is_live_window(_hwnd: u64) -> Option<WindowInfoSnap> { .None }
+    fn dwm_composition_attr(_hwnd: u64, _attr: u32) -> u32 { 0u32 }
+    fn dwm_get_accent(_hwnd: u64) -> (u32, u32, u32, u32) { (0u32, 0u32, 0u32, 0u32) }
+    fn dwm_set_tab_target(_hwnd: u64, _target: u32) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+
+    fn classes_unregister(_name_va: u64, _instance: u64, _menu_name_va: u64) -> i32 { WIN_FALSE }
+    fn classes_proc_for_window(_hwnd: u64, _ansi: bool) -> Option<u64> { .None }
+    fn icons_get_info(_icon: u64, _info_va: u64, _module_va: u64, _res_name_va: u64) -> i32 { WIN_FALSE }
+    fn icons_reserve(_is_icon: bool) -> u64 { 0u64 }
+    fn sibling_nt_gdi_init() -> i32 { WIN_FALSE }
+    fn composition_channel_batch_id(_channel: u32) -> Option<u32> { .None }
+    fn focus301_video_overlay_active(_hwnd: u64) -> bool { false }
+    fn delegate316_is_window_delegated(_hwnd: u64) -> bool { false }
+    fn ptp298_is_live_device(_device: u64) -> bool { false }
+    fn interaction333_dispatch_promoted_dial_rotation(_mode: u32, _delta: i32) {}
+    fn dial_is_ext_device_live(_ext_handle: u64, _live_id: u64) -> bool { false }
+
+    fn kmt_dupl_can_close_adapter(_has_last_luid: bool, _last_luid: u64) -> i32 { NT_SUCCESS }
+    fn kmt_device_luid(_device: u32) -> Result<u64, i32> { .Err(NT_INVALID_PARAMETER) }
+    fn kmt_validate_shared_surface(_device: u32, _surface_handle: u64) -> i32 { NT_INVALID_HANDLE }
+    fn kmt_get_shared_resource_adapter_luid(_packet_va: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_reserve(
+        _has_adapter_luid: bool, _adapter_luid: u64, _paging_queue: u32,
+        _base: u64, _min_addr: u64, _max_addr: u64, _size: u64,
+        _default_zero: bool, _driver_prot: u64,
+    ) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_map(
+        _paging_queue: u32, _base: u64, _min_addr: u64, _max_addr: u64,
+        _h_alloc: u32, _offset_pages: u64, _size_pages: u64,
+        _protection: u64, _driver_prot: u64,
+    ) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_free(_luid: u64, _base: u64, _end: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_update(
+        _device: u32, _context: u32, _fence: u32, _fence_value: u64,
+        _do_not_wait: bool, _ops: [KmtVaOp],
+    ) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_update_alloc_property(
+        _paging_queue: u32, _h_alloc: u32, _supported_seg: u32,
+        _preferred_seg: u32, _flags: u32, _mask: u32,
+    ) -> Result<u64, i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_flush_heap_transitions(_luid: u64) {}
+    fn kmt_trim_process_commitment(_requested: u64) -> u64 { 0u64 }
+    fn kmt_submit_command(
+        _commands: u64, _cmd_len: u32, _flags: u32, _present_token: u64,
+        _pdd_size: u32, _contexts: [u32], _primaries: [u32],
+    ) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_submit_command_to_hw_queue(
+        _hw_queue: u32, _progress_id: u64, _cmd_buf: u64, _cmd_len: u32,
+        _pdd_size: u32, _primaries: [u32],
+    ) -> i32 { NT_NOT_IMPLEMENTED }
+}

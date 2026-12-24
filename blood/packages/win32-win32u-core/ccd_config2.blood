@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ccd346/config2.rs (LGPL-2.1-or-later).
+// Copyright 2024-2026 Apple Silicon Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 CCD private-path query/set helpers backing `user32!#2619`
+/// (`QueryDisplayConfig2`) and `user32!#2618` (`SetDisplayConfig2`).
+/// Exposed as `pub fn` helpers (not registered under `win32u.dll`).
+namespace win32_win32u_core
+
+priv const QDC_ALLOWED_MASK: u32 = 0x0000_0077u32
+priv const QDC_ALL_PATHS: u32 = 1u32
+priv const QDC_ONLY_ACTIVE_PATHS: u32 = 2u32
+priv const QDC_DATABASE_CURRENT: u32 = 4u32
+
+priv const CCD_FLAG_TARGET_AVAILABLE: u64 = 1u64 << 56u64
+priv const CCD_FLAG_FORCED_BOOT: u64 = 1u64 << 58u64
+priv const CCD_FLAG_TARGET_IN_USE: u64 = 1u64 << 61u64
+priv const CCD_FLAG_SOURCE_IN_USE: u64 = 1u64 << 62u64
+priv const CCD_ALLOWED_TOPO_SUPPLIED: u64 = 0x800C_F000_0000_0000u64
+
+priv const SDC_TOPOLOGY_ALL: u32 = 0x0000_000Fu32
+priv const SDC_TOPOLOGY_SUPPLIED: u32 = 0x0000_0010u32
+priv const SDC_USE_SUPPLIED: u32 = 0x0000_0020u32
+priv const SDC_VALIDATE: u32 = 0x0000_0040u32
+priv const SDC_APPLY: u32 = 0x0000_0080u32
+priv const SDC_NO_OPTIMIZATION: u32 = 0x0000_0100u32
+priv const SDC_SAVE_TO_DATABASE: u32 = 0x0000_0200u32
+priv const SDC_ALLOW_CHANGES: u32 = 0x0000_0400u32
+priv const SDC_PATH_PERSIST_IF_REQUIRED: u32 = 0x0000_0800u32
+priv const SDC_FORCE_MODE_ENUMERATION: u32 = 0x0000_1000u32
+priv const SDC_ALLOW_PATH_ORDER_CHANGES: u32 = 0x0000_2000u32
+priv const SDC_INTERNAL_BROKER: u32 = 0x0001_0000u32
+priv const SDC_DISALLOWED_NON_BROKER: u32 = 0xFFFD_4000u32
+priv const SDC_DISALLOWED_BROKER: u32 = 0xC7FC_4000u32
+
+priv fn ccd_encode_token(c0: u32, c1: u32, c2: u32) -> Vec<u8> {
+    let tok = Vec.zeroed_u8(CCD_STATE_TOKEN_SIZE)
+    put_le_u32(mut tok.view_of_mut(), 0u64, c0)
+    put_le_u32(mut tok.view_of_mut(), 4u64, c1)
+    put_le_u32(mut tok.view_of_mut(), 8u64, c2)
+    move tok
+}
+
+priv fn ccd_need_state_check(tok: [u8]) -> bool {
+    !(le_u32(tok, 0u64) == 0xFFFF_FFFFu32
+        && le_u32(tok, 4u64) == 0xFFFF_FFFFu32
+        && le_u32(tok, 8u64) == 0xFFFF_FFFFu32)
+}
+
+priv fn ccd_state_is_current(check_settings: bool, tok: [u8]) -> bool needs { Win32uCoreHost } {
+    let (l0, l1, l2) = Win32uCoreHost.gdi_display_state_counters()
+    if check_settings && le_u32(tok, 0u64) != l0 { return false }
+    le_u32(tok, 4u64) == l1 && le_u32(tok, 8u64) == l2
+}
+
+priv fn ccd_sanitize_status(status: i32) -> i32 {
+    if status >= 0i32 { return status }
+    let u = status.cast_unsigned()
+    if u == 0xC000_000Du32 || u == 0xC000_0017u32 || u == 0xC000_0022u32
+        || u == 0xC000_0030u32 || u == 0xC000_00BBu32
+        || (u >= 0xC000_00EFu32 && u <= 0xC000_00FAu32)
+    {
+        return status
+    }
+    NT_UNSUCCESSFUL
+}
+
+priv fn ccd_ntstatus_to_dos(status: i32) -> u32 needs { Win32uCoreHost } {
+    if status == NT_STALE_VIDPN_TOPOLOGY {
+        Win32uCoreHost.set_last_status(status.cast_unsigned())
+        return ERR_GRAPHICS_STALE_VIDPN_TOPOLOGY
+    }
+    Win32uCoreHost.ntstatus_to_win32(status)
+}
+
+priv fn ccd_seh_probe_error(exc: i32) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    set_last_error(Win32uCoreHost.ntstatus_to_win32(exc))
+    NT_INVALID_PARAMETER
+}
+
+priv fn ccd_probe_readable_aligned(va: u64, len: u64, align: u64) -> i32 needs { Win32uCoreHost } {
+    if len == 0u64 { return NT_SUCCESS }
+    if va == 0u64 { return NT_ACCESS_VIOLATION }
+    if (va & (align - 1u64)) != 0u64 { return NT_DATATYPE_MISALIGNMENT }
+    if !valid_io(va, len, false) { return NT_ACCESS_VIOLATION }
+    NT_SUCCESS
+}
+
+priv fn ccd_compute_topology_id(count: u64, luid: u64) -> u32 needs { Win32uCoreHost } {
+    if count > 1u64 { return CCD_TOPO_EXTEND }
+    if count == 1u64 {
+        let bt = Win32uCoreHost.monitor_ccd_device_info_u32(CCD_INFO_GET_TARGET_BASE_TYPE, luid, 0u32)
+            ?? CCD_OUT_TECH_DP_EXT
+        return if bt == 0x8000_0000u32 { CCD_TOPO_INTERNAL } else { CCD_TOPO_EXTERNAL }
+    }
+    CCD_TOPO_FORCE_UINT32
+}
+
+priv fn ccd_build_query_entry(
+    idx: u32,
+    mon: MonitorInfo,
+    luid: u64,
+    database: bool,
+) -> Result<Vec<u8>, i32> needs { Win32uCoreHost } {
+    let .Some(dv_raw) = Win32uCoreHost.monitor_ccd_device_info_u32(CCD_INFO_GET_SUPPORT_VIRT_RES, luid, idx) else {
+        return .Err(NT_NOT_SUPPORTED)
+    }
+    let disable_virt = dv_raw != 0u32
+    let .Some(base_tech) = Win32uCoreHost.monitor_ccd_device_info_u32(CCD_INFO_GET_TARGET_BASE_TYPE, luid, idx) else {
+        return .Err(NT_NOT_SUPPORTED)
+    }
+    let w = ccd_mon_w(mon.rect)
+    let h = ccd_mon_h(mon.rect)
+    let hz = max_u32(mon.refresh_hz, 1u32)
+    let .Some(pixel_rate) = checked_mul64(w.to_u64() * h.to_u64(), hz.to_u64()) else {
+        return .Err(NT_NOT_SUPPORTED)
+    }
+    let .Some(hsync_num) = checked_mul_u32(h, hz) else { return .Err(NT_NOT_SUPPORTED) }
+    let out = Vec.zeroed_u8(CCD_PATH_SIZE)
+    let out_flags = CCD_BASE_OUTPUT_FLAGS | CCD_FLAG_SOURCE_IN_USE | CCD_FLAG_TARGET_IN_USE | CCD_FLAG_TARGET_AVAILABLE
+    if !disable_virt { out_flags = out_flags | CCD_FLAG_DESKTOP_IMAGE_CLIP }
+    if mon.boot_persistent { out_flags = out_flags | CCD_FLAG_FORCED_BOOT }
+    put_le_u64(mut out.view_of_mut(), 0x00u64, out_flags)
+    put_le_u64(mut out.view_of_mut(), 0x10u64, luid)
+    put_le_u32(mut out.view_of_mut(), 0x18u64, idx)
+    put_le_u32(mut out.view_of_mut(), 0x1Cu64, idx)
+    put_le_u64(mut out.view_of_mut(), 0x20u64, pixel_rate)
+    put_le_u32(mut out.view_of_mut(), 0x28u64, hsync_num)
+    put_le_u32(mut out.view_of_mut(), 0x2Cu64, 1u32)
+    put_le_u32(mut out.view_of_mut(), 0x30u64, mon.refresh_num)
+    put_le_u32(mut out.view_of_mut(), 0x34u64, mon.refresh_den)
+    put_le_u32(mut out.view_of_mut(), 0x38u64, w)
+    put_le_u32(mut out.view_of_mut(), 0x3Cu64, h)
+    if !database {
+        put_le_u32(mut out.view_of_mut(), 0x40u64, w)
+        put_le_u32(mut out.view_of_mut(), 0x44u64, h)
+    }
+    put_le_u32(mut out.view_of_mut(), 0x48u64, CCD_VSS_OTHER)
+    put_le_u32(mut out.view_of_mut(), 0x4Cu64, CCD_SCANLINE_PROGRESSIVE)
+    put_le_u32(mut out.view_of_mut(), 0x50u64, CCD_OUT_TECH_DP_EXT)
+    put_le_u32(mut out.view_of_mut(), 0x54u64, base_tech)
+    put_le_u32(mut out.view_of_mut(), 0x58u64, w)
+    put_le_u32(mut out.view_of_mut(), 0x5Cu64, h)
+    put_le_u32(mut out.view_of_mut(), 0x60u64, CCD_FMT_A8R8G8B8)
+    out[0x65u64] = if disable_virt { 0u8 } else { 1u8 }
+    put_le_u32(mut out.view_of_mut(), 0x68u64, CCD_ROT_IDENTITY)
+    put_le_u32(mut out.view_of_mut(), 0x6Cu64, CCD_SCALE_IDENTITY)
+    put_le_u32(mut out.view_of_mut(), 0x70u64, CCD_SCALE_IDENTITY)
+    put_le_i32(mut out.view_of_mut(), 0x74u64, mon.rect.left)
+    put_le_i32(mut out.view_of_mut(), 0x78u64, mon.rect.top)
+    put_le_u32(mut out.view_of_mut(), 0x7Cu64, w)
+    put_le_u32(mut out.view_of_mut(), 0x80u64, h)
+    if !disable_virt {
+        put_le_i32(mut out.view_of_mut(), 0x94u64, w.cast_signed())
+        put_le_i32(mut out.view_of_mut(), 0x98u64, h.cast_signed())
+    }
+    put_le_u32(mut out.view_of_mut(), 0x9Cu64, idx)
+    put_le_u32(mut out.view_of_mut(), 0xC4u64, mon.refresh_num)
+    put_le_u32(mut out.view_of_mut(), 0xC8u64, mon.refresh_den)
+    put_le_u32(mut out.view_of_mut(), 0xD4u64, 1u32)
+    .Ok(move out)
+}
+
+/// Cross-package helper backing `user32!#2619` (`QueryDisplayConfig2`).
+pub fn query_config2(
+    flags: u32,
+    num_paths_va: u64,
+    paths_va: u64,
+    out_topo_va: u64,
+    out_token_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ccd_ntstatus_to_dos(nt_query_display_config(flags, num_paths_va, paths_va, out_topo_va, out_token_va))
+}
+
+priv fn nt_query_display_config(
+    flags: u32,
+    num_paths_va: u64,
+    paths_va: u64,
+    out_topo_va: u64,
+    out_token_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if (flags & QDC_ALLOWED_MASK) != flags { return NT_INVALID_PARAMETER }
+    let scope = flags & 7u32
+    if scope != QDC_ALL_PATHS && scope != QDC_ONLY_ACTIVE_PATHS && scope != QDC_DATABASE_CURRENT {
+        return NT_INVALID_PARAMETER
+    }
+    let database = scope == QDC_DATABASE_CURRENT
+    let cap_paths = match ccd_probe_read_u32_rw(num_paths_va) {
+        .Ok(n) => n
+        .Err(exc) => { return ccd_seh_probe_error(exc) }
+    }
+    if cap_paths == 0u32 { return NT_INVALID_PARAMETER }
+    let .Some(cap_bytes) = checked_mul64(cap_paths.to_u64(), CCD_PATH_SIZE) else {
+        return ccd_seh_probe_error(NT_ACCESS_VIOLATION)
+    }
+    let pst = ccd_probe_writable_aligned(paths_va, cap_bytes, 4u64)
+    if pst != NT_SUCCESS { return ccd_seh_probe_error(pst) }
+    if database {
+        let tst = ccd_probe_writable_aligned(out_topo_va, 4u64, 4u64)
+        if tst != NT_SUCCESS { return ccd_seh_probe_error(tst) }
+    } else if out_topo_va != 0u64 {
+        return NT_INVALID_PARAMETER
+    }
+    if out_token_va != 0u64 {
+        let kst = ccd_probe_writable_aligned(out_token_va, CCD_STATE_TOKEN_SIZE, 4u64)
+        if kst != NT_SUCCESS { return ccd_seh_probe_error(kst) }
+    }
+    let has_tok = out_token_va != 0u64
+    let (c0, c1, c2) = if has_tok { Win32uCoreHost.gdi_display_state_counters() } else { (0u32, 0u32, 0u32) }
+    let tok_bytes = ccd_encode_token(c0, c1, c2)
+    let monitors = Win32uCoreHost.monitor_list(database)
+    if monitors.is_empty() { return NT_UNSUCCESSFUL }
+    let luid = Win32uCoreHost.monitor_ccd_adapter_luid()
+    if monitors.len() > 0xFFFF_FFFFu64 { return NT_NO_MEMORY }
+    let required = monitors.len().to_u32()
+    if cap_paths < required {
+        if database {
+            let ws = ccd_write_u32(out_topo_va, CCD_TOPO_FORCE_UINT32)
+            if ws != NT_SUCCESS { return ccd_seh_probe_error(ws) }
+        }
+        if has_tok && (!valid_io(out_token_va, CCD_STATE_TOKEN_SIZE, true) || !wr_bytes(out_token_va, tok_bytes.view_of())) {
+            return ccd_seh_probe_error(NT_ACCESS_VIOLATION)
+        }
+        return NT_BUFFER_TOO_SMALL
+    }
+    let out_bytes = std.bytes.Bytes.with_capacity(monitors.len() * CCD_PATH_SIZE)
+    let i = 0u64
+    for mon in monitors {
+        let entry = match ccd_build_query_entry(i.to_u32(), mon, luid, database) {
+            .Ok(e) => move e
+            .Err(st) => {
+                let norm = if st == NT_BUFFER_OVERFLOW || st == NT_BUFFER_TOO_SMALL {
+                    NT_BUFFER_TOO_SMALL
+                } else {
+                    ccd_sanitize_status(st)
+                }
+                if database { let _ = ccd_write_u32(out_topo_va, CCD_TOPO_FORCE_UINT32) }
+                return norm
+            }
+        }
+        out_bytes.push_bytes(entry.view_of())
+        i += 1u64
+    }
+    let topo_id = if database { ccd_compute_topology_id(required.to_u64(), luid) } else { CCD_TOPO_FORCE_UINT32 }
+    if !valid_io(paths_va, out_bytes.len(), true) || !wr_bytes(paths_va, out_bytes.view_of()) {
+        return ccd_seh_probe_error(NT_ACCESS_VIOLATION)
+    }
+    let s1 = ccd_write_u32(num_paths_va, required)
+    if s1 != NT_SUCCESS { return ccd_seh_probe_error(s1) }
+    if database {
+        let s2 = ccd_write_u32(out_topo_va, topo_id)
+        if s2 != NT_SUCCESS { return ccd_seh_probe_error(s2) }
+    }
+    if has_tok && (!valid_io(out_token_va, CCD_STATE_TOKEN_SIZE, true) || !wr_bytes(out_token_va, tok_bytes.view_of())) {
+        return ccd_seh_probe_error(NT_ACCESS_VIOLATION)
+    }
+    NT_SUCCESS
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SourceKey {
+    luid: u64
+    source_id: u32
+}
+
+priv fn ccd_validate_path_set(active: Vec<Vec<u8>>, topology: bool) -> i32 {
+    let sources: Map<SourceKey, u32> = Map.new()
+    let groups: Map<u32, u16> = Map.new() // 0xFFFF = None, else virt byte
+    let origin = topology
+    for i in 0u64..active.len() {
+        let .Some(rv) = active.get_view(i) else { continue }
+        let raw = rv.view_of()
+        let in_flags = le_u64(raw, 0x00u64)
+        let pins = le_u64(raw, 0x08u64)
+        if topology && (in_flags & CCD_ALLOWED_TOPO_SUPPLIED) != in_flags { return NT_INVALID_PARAMETER_4 }
+        if (in_flags & CCD_ALLOWED_INPUT_FLAGS) != in_flags
+            || (in_flags & CCD_REQUIRED_INPUT_FLAGS) != CCD_REQUIRED_INPUT_FLAGS
+            || (pins & CCD_ALLOWED_INPUT_FLAGS2) != pins
+            || (pins & in_flags) != pins
+        {
+            return NT_INVALID_PARAMETER
+        }
+        let group = le_u32(raw, 0x9Cu64)
+        let sk = SourceKey { luid: le_u64(raw, 0x10u64), source_id: le_u32(raw, 0x18u64) }
+        if sources.lookup(sk) is .Some(old_g) {
+            if old_g != group { return NT_INVALID_PARAMETER }
+        } else {
+            sources.insert(sk, group)
+        }
+        let virt: u16 = if (in_flags & CCD_FLAG_VIRTUALIZATION) != 0u64 { raw[0x65u64].to_u16() } else { 0xFFFFu16 }
+        if groups.lookup(group) is .Some(prev_v) {
+            if prev_v != virt { return NT_INVALID_PARAMETER_4 }
+            return NT_NO_RECOMMENDED_VIDPN
+        }
+        groups.insert(group, virt)
+        if (in_flags & CCD_FLAG_POSITION) == 0u64
+            || (le_i32(raw, 0x74u64) == 0i32 && le_i32(raw, 0x78u64) == 0i32)
+        {
+            origin = true
+        }
+    }
+    if !origin { return NT_INVALID_PARAMETER }
+    NT_SUCCESS
+}
+
+priv fn ccd_validate_supplied_paths(active: Vec<Vec<u8>>, flags: u32) -> i32 needs { Win32uCoreHost } {
+    let topology = (flags & SDC_TOPOLOGY_SUPPLIED) != 0u32
+    let ps = ccd_validate_path_set(active, topology)
+    if ps != NT_SUCCESS { return ps }
+    let monitors = Win32uCoreHost.monitor_list(false)
+    if monitors.is_empty() { return NT_UNSUCCESSFUL }
+    let luid = Win32uCoreHost.monitor_ccd_adapter_luid()
+    let allow_changes = (flags & SDC_ALLOW_CHANGES) != 0u32
+    let macos_active = Win32uCoreHost.macos_active()
+    let seen = Vec.zeroed_u8(monitors.len())
+    let rects: Vec<Rect> = []
+    for i in 0u64..active.len() {
+        let .Some(rv) = active.get_view(i) else { continue }
+        let raw = rv.view_of()
+        let in_flags = le_u64(raw, 0x00u64)
+        let in_flags2 = le_u64(raw, 0x08u64)
+        if le_u64(raw, 0x10u64) != luid { return NT_INVALID_PARAMETER }
+        let in_source = le_u32(raw, 0x18u64)
+        let in_target = le_u32(raw, 0x1Cu64)
+        let .Some(mon) = monitors.get_view(in_target.to_u64()) else { return NT_INVALID_PARAMETER_2 }
+        if in_source != in_target {
+            return if in_source.to_u64() >= monitors.len() { NT_INVALID_PARAMETER } else { NT_NO_RECOMMENDED_VIDPN }
+        }
+        if seen[in_target.to_u64()] != 0u8 { return NT_NO_RECOMMENDED_VIDPN }
+        seen[in_target.to_u64()] = 1u8
+        if (in_flags & CCD_FLAG_OUTPUT_TECH) != 0u64 && le_u32(raw, 0x50u64) != CCD_OUT_TECH_DP_EXT {
+            return NT_NO_RECOMMENDED_VIDPN
+        }
+        let .Some(dv_raw) = Win32uCoreHost.monitor_ccd_device_info_u32(CCD_INFO_GET_SUPPORT_VIRT_RES, luid, in_target) else {
+            return NT_NOT_SUPPORTED
+        }
+        let disable_virt = dv_raw != 0u32
+        let vf: u8 = if disable_virt { 0u8 } else { 1u8 }
+        if (in_flags & CCD_FLAG_VIRTUALIZATION) != 0u64 && raw[0x65u64] != vf { return NT_INVALID_PARAMETER }
+        if topology {
+            if (flags & SDC_ALLOW_PATH_ORDER_CHANGES) == 0u32 && in_target.to_u64() != i {
+                return NT_NO_RECOMMENDED_VIDPN
+            }
+            continue
+        }
+        if (in_flags & (CCD_FLAG_CONTENT_OVERRIDE | CCD_FLAG_SOURCE_META)) != 0u64 { return NT_NOT_SUPPORTED }
+        let st = ccd_validate_one_supplied(raw, mon.primary, mon.rect, mon.refresh_num, mon.refresh_den, mon.modes.view_of(), disable_virt, allow_changes, in_flags, in_flags2, macos_active, rects.view_of())
+        match st {
+            .Err(code) => { return code }
+            .Ok(r) => rects.push(r)
+        }
+    }
+    for i in 0u64..seen.len() {
+        if seen[i] == 0u8 { return NT_NO_RECOMMENDED_VIDPN }
+    }
+    NT_SUCCESS
+}
+
+priv fn ccd_validate_one_supplied(
+    raw: [u8],
+    mon_primary: bool,
+    mon_rect: Rect,
+    mon_rn: u32,
+    mon_rd: u32,
+    modes: [DisplayMode],
+    disable_virt: bool,
+    allow_changes: bool,
+    in_flags: u64,
+    in_flags2: u64,
+    macos_active: bool,
+    prev_rects: [Rect],
+) -> Result<Rect, i32> {
+    let pos_x = if (in_flags & CCD_FLAG_POSITION) != 0u64 { le_i32(raw, 0x74u64) } else { mon_rect.left }
+    let pos_y = if (in_flags & CCD_FLAG_POSITION) != 0u64 { le_i32(raw, 0x78u64) } else { mon_rect.top }
+    if mon_primary && (pos_x != 0i32 || pos_y != 0i32) { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    if (in_flags & CCD_FLAG_SOURCE_MODE) != 0u64
+        && (in_flags & (CCD_FLAG_PIXEL_FORMAT_ONLY | CCD_FLAG_STEREO_ONLY)) != 0u64
+    {
+        return .Err(NT_INVALID_PARAMETER_4)
+    }
+    if (in_flags & CCD_FLAG_TARGET_SCANLINE) != 0u64 {
+        let sl = le_u32(raw, 0x4Cu64)
+        if sl < 1u32 || sl > 3u32 { return .Err(NT_INVALID_PARAMETER_4) }
+        if sl != CCD_SCANLINE_PROGRESSIVE { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    }
+    let has_vs = false
+    let vs_n = 0u32
+    let vs_d = 1u32
+    if (in_flags & CCD_FLAG_TARGET_VSYNC) != 0u64 {
+        vs_n = le_u32(raw, 0x30u64)
+        let den = le_u32(raw, 0x34u64)
+        if vs_n == 0u32 || den == 0u32 { return .Err(NT_INVALID_PARAMETER_4) }
+        let div = max_u32((le_u32(raw, 0x48u64) >> 16u32) & 0x3Fu32, 1u32)
+        let .Some(ed) = checked_mul_u32(den, div) else { return .Err(NT_INVALID_PARAMETER_4) }
+        vs_d = ed
+        has_vs = true
+    }
+    let has_vr = false
+    let vr_n = 0u32
+    let vr_d = 1u32
+    if (in_flags & CCD_FLAG_VIRTUAL_REFRESH) != 0u64 {
+        vr_n = le_u32(raw, 0xC4u64)
+        vr_d = le_u32(raw, 0xC8u64)
+        let vdiv = le_u32(raw, 0xD4u64)
+        if vr_n == 0u32 || vr_d == 0u32 || vdiv == 0u32 { return .Err(NT_INVALID_PARAMETER_4) }
+        if !(allow_changes && (in_flags2 & CCD_FLAG_VIRTUAL_REFRESH) == 0u64) && vdiv != 1u32 {
+            return .Err(NT_NO_RECOMMENDED_VIDPN)
+        }
+        has_vr = true
+    }
+    if (in_flags & CCD_FLAG_DESKTOP_IMAGE_CLIP) != 0u64 && (in_flags & CCD_FLAG_SKIP_CLIP_VALIDATE) == 0u64 {
+        if disable_virt || (in_flags & CCD_FLAG_SOURCE_MODE) == 0u64 { return .Err(NT_INVALID_PARAMETER_2) }
+        let sw = le_u32(raw, 0x58u64)
+        let sh = le_u32(raw, 0x5Cu64)
+        let l = le_i32(raw, 0x8Cu64)
+        let t = le_i32(raw, 0x90u64)
+        let r = le_i32(raw, 0x94u64)
+        let b = le_i32(raw, 0x98u64)
+        if t >= b || l >= r || l < 0i32 || t < 0i32 || r.cast_unsigned() > sw || b.cast_unsigned() > sh {
+            return .Err(NT_INVALID_PARAMETER_4)
+        }
+    }
+    let width = ccd_mon_w(mon_rect)
+    let height = ccd_mon_h(mon_rect)
+    if (in_flags & CCD_FLAG_SOURCE_MODE) != 0u64 {
+        let sw = le_u32(raw, 0x58u64)
+        let sh = le_u32(raw, 0x5Cu64)
+        let fmt = le_u32(raw, 0x60u64)
+        if sw == 0u32 || sh == 0u32 { return .Err(NT_INVALID_PARAMETER) }
+        if fmt != CCD_FMT_A8R8G8B8 {
+            return .Err(if fmt == CCD_FMT_P8 || fmt == CCD_FMT_R5G6B5 || fmt == CCD_FMT_R8G8B8 { NT_NO_RECOMMENDED_VIDPN } else { NT_INVALID_PARAMETER })
+        }
+        if raw[0x64u64] != 0u8 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+        width = sw
+        height = sh
+    }
+    if (in_flags & CCD_FLAG_PIXEL_FORMAT_ONLY) != 0u64 {
+        let fmt = le_u32(raw, 0x60u64)
+        if fmt != CCD_FMT_A8R8G8B8 {
+            return .Err(if fmt == CCD_FMT_P8 || fmt == CCD_FMT_R5G6B5 || fmt == CCD_FMT_R8G8B8 { NT_NO_RECOMMENDED_VIDPN } else { NT_INVALID_PARAMETER })
+        }
+    }
+    if (in_flags & CCD_FLAG_STEREO_ONLY) != 0u64 && raw[0x64u64] != 0u8 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    if (in_flags & CCD_FLAG_DESKTOP_IMAGE_CLIP) != 0u64 {
+        if disable_virt || le_i32(raw, 0x8Cu64) != 0i32 || le_i32(raw, 0x90u64) != 0i32
+            || le_u32(raw, 0x94u64) != width || le_u32(raw, 0x98u64) != height
+        {
+            return .Err(NT_NO_RECOMMENDED_VIDPN)
+        }
+    }
+    if (in_flags & CCD_FLAG_TARGET_ACTIVE_TOTAL) != 0u64 {
+        let acx = le_u32(raw, 0x38u64)
+        let acy = le_u32(raw, 0x3Cu64)
+        let tcx = le_u32(raw, 0x40u64)
+        let tcy = le_u32(raw, 0x44u64)
+        if acx == 0u32 || acy == 0u32 { return .Err(NT_INVALID_PARAMETER) }
+        if (tcx != 0u32 && tcx < acx) || (tcy != 0u32 && tcy < acy) { return .Err(NT_INVALID_PARAMETER) }
+        let flex = allow_changes && (in_flags2 & CCD_FLAG_TARGET_ACTIVE_TOTAL) == 0u64
+        if !flex && (acx != width || acy != height || ((tcx != 0u32 || tcy != 0u32) && (tcx != width || tcy != height))) {
+            return .Err(NT_NO_RECOMMENDED_VIDPN)
+        }
+    }
+    if (in_flags & CCD_FLAG_TARGET_SIGNAL_EXT) != 0u64 && le_u32(raw, 0x28u64) != 0u32 && le_u32(raw, 0x2Cu64) == 0u32 {
+        return .Err(NT_INVALID_PARAMETER)
+    }
+    if (in_flags & CCD_FLAG_CONTENT_SIZE) != 0u64 {
+        let cx = le_u32(raw, 0x7Cu64)
+        let cy = le_u32(raw, 0x80u64)
+        if (cx == 0u32 || cy == 0u32) && (in_flags2 & CCD_FLAG_CONTENT_SIZE) != 0u64 { return .Err(NT_INVALID_PARAMETER) }
+        let flex = allow_changes && (in_flags2 & CCD_FLAG_CONTENT_SIZE) == 0u64
+        if (cx != 0u32 || cy != 0u32) && !flex && (cx != width || cy != height) { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    }
+    if (in_flags & CCD_FLAG_ROTATION) != 0u64 {
+        let rot = le_u32(raw, 0x68u64)
+        if rot >= 2u32 && rot <= 4u32 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+        if rot != CCD_ROT_IDENTITY { return .Err(NT_INVALID_PARAMETER) }
+    }
+    if (in_flags & CCD_FLAG_SCALING) != 0u64 {
+        let sc = le_u32(raw, 0x70u64)
+        if sc >= 2u32 && sc <= 5u32 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+        if sc != CCD_SCALE_IDENTITY && sc != CCD_SCALE_PREFERRED { return .Err(NT_INVALID_PARAMETER) }
+    }
+    if (in_flags & CCD_FLAG_WIRE_FORMAT) != 0u64 {
+        let enc = le_u32(raw, 0xB0u64)
+        let bpc = le_u32(raw, 0xB4u64)
+        let sp = le_u32(raw, 0xB8u64)
+        let ok_bpc = bpc == 6u32 || bpc == 8u32 || bpc == 10u32 || bpc == 12u32 || bpc == 14u32 || bpc == 16u32
+        let ok_sp = sp == 0u32 || sp == 12u32 || (sp >= 30u32 && sp <= 33u32)
+        if !ok_bpc || enc > 4u32 || !ok_sp { return .Err(NT_INVALID_PARAMETER) }
+        if enc != CCD_COLOR_RGB || bpc != 8u32 || sp != 0u32 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    }
+    let flex_vs = allow_changes && (in_flags2 & CCD_FLAG_TARGET_VSYNC) == 0u64
+    let flex_vr = allow_changes && (in_flags2 & CCD_FLAG_VIRTUAL_REFRESH) == 0u64
+    let matched: Option<DisplayMode> = .None
+    for pass in 0u32..2u32 {
+        if matched.is_some() { break }
+        if pass == 1u32 && !allow_changes { break }
+        let relax = pass == 1u32
+        for m in 0u64..modes.len() {
+            let e = modes[m]
+            if e.width != width || e.height != height { continue }
+            let vs_ok = !has_vs || ccd_rates_equal(vs_n, vs_d, e.refresh_num, e.refresh_den) || (relax && flex_vs)
+            let vr_ok = !has_vr || ccd_rates_equal(vr_n, vr_d, e.refresh_num, e.refresh_den) || (relax && flex_vr)
+            if vs_ok && vr_ok {
+                matched = .Some(e)
+                break
+            }
+        }
+    }
+    let .Some(mm) = matched else { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    if (in_flags & CCD_FLAG_TARGET_SIGNAL_EXT) != 0u64 && !(allow_changes && (in_flags2 & CCD_FLAG_TARGET_SIGNAL_EXT) == 0u64) {
+        let .Some(horiz) = checked_mul_u32(height, mm.refresh_hz_rounded) else { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+        let pr = le_u64(raw, 0x20u64)
+        let hn = le_u32(raw, 0x28u64)
+        let hd = le_u32(raw, 0x2Cu64)
+        let vs = le_u32(raw, 0x48u64) & 0xFFFFu32
+        if (pr != 0u64 && pr != (width.to_u64() * horiz.to_u64()))
+            || (hn != 0u32 && !ccd_rates_equal(hn, hd, horiz, 1u32))
+            || (vs != 0u32 && vs != CCD_VSS_OTHER)
+        {
+            return .Err(NT_NO_RECOMMENDED_VIDPN)
+        }
+    }
+    if width > 0x7FFF_FFFFu32 || height > 0x7FFF_FFFFu32 { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    let .Some(right) = checked_add_i32(pos_x, width.cast_signed()) else { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    let .Some(bottom) = checked_add_i32(pos_y, height.cast_signed()) else { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    let rect = Rect.new(pos_x, pos_y, right, bottom)
+    if rect != mon_rect && (!fits_i16(pos_x) || !fits_i16(pos_y) || !fits_i16(right) || !fits_i16(bottom)) {
+        return .Err(NT_NO_RECOMMENDED_VIDPN)
+    }
+    if macos_active && (rect != mon_rect || !ccd_rates_equal(mon_rn, mon_rd, mm.refresh_num, mm.refresh_den)) {
+        return .Err(NT_NO_RECOMMENDED_VIDPN)
+    }
+    for i in 0u64..prev_rects.len() {
+        if prev_rects[i].intersects(rect) { return .Err(NT_NO_RECOMMENDED_VIDPN) }
+    }
+    .Ok(rect)
+}
+
+priv fn ccd_early_error(state_token_va: u64, st: i32) -> i32 needs { Win32uCoreHost } {
+    if state_token_va != 0u64 {
+        let zero = Vec.zeroed_u8(CCD_STATE_TOKEN_SIZE)
+        if !ccd_state_is_current(false, zero.view_of()) {
+            return NT_STALE_VIDPN_TOPOLOGY
+        }
+    }
+    st
+}
+
+priv fn ccd_execute_set(active: Vec<Vec<u8>>, flags: u32, broker_handle: u64) -> i32 needs { Win32uCoreHost } {
+    let is_broker = (flags & SDC_INTERNAL_BROKER) != 0u32
+    if is_broker != (broker_handle != 0u64) { return NT_INVALID_PARAMETER }
+    if is_broker {
+        if (flags & SDC_DISALLOWED_BROKER) != 0u32 { return NT_INVALID_PARAMETER_5 }
+        if (flags & (SDC_TOPOLOGY_ALL | SDC_TOPOLOGY_SUPPLIED)) != 0u32 || (flags & SDC_SAVE_TO_DATABASE) != 0u32 {
+            return NT_NOT_SUPPORTED
+        }
+    } else if (flags & SDC_DISALLOWED_NON_BROKER) != 0u32 {
+        return NT_INVALID_PARAMETER_5
+    }
+    let action = flags & (SDC_VALIDATE | SDC_APPLY)
+    if action == 0u32 || action == (SDC_VALIDATE | SDC_APPLY) { return NT_INVALID_PARAMETER_5 }
+    if (flags & (SDC_NO_OPTIMIZATION | SDC_APPLY)) == SDC_NO_OPTIMIZATION { return NT_INVALID_PARAMETER_5 }
+    if (flags & SDC_FORCE_MODE_ENUMERATION) != 0u32
+        && (flags & (SDC_APPLY | SDC_USE_SUPPLIED)) != (SDC_APPLY | SDC_USE_SUPPLIED)
+    {
+        return NT_INVALID_PARAMETER_5
+    }
+    if (flags & SDC_ALLOW_PATH_ORDER_CHANGES) != 0u32 && (flags & SDC_TOPOLOGY_SUPPLIED) == 0u32 {
+        return NT_INVALID_PARAMETER_5
+    }
+    if is_broker { return NT_NOT_SUPPORTED }
+    if (flags & (SDC_TOPOLOGY_ALL | SDC_TOPOLOGY_SUPPLIED)) != 0u32 {
+        if (flags & (SDC_ALLOW_CHANGES | SDC_USE_SUPPLIED | SDC_SAVE_TO_DATABASE)) != 0u32 {
+            return NT_INVALID_PARAMETER_5
+        }
+        if (flags & SDC_TOPOLOGY_SUPPLIED) != 0u32 {
+            if (flags & SDC_TOPOLOGY_ALL) != 0u32 || (flags & SDC_PATH_PERSIST_IF_REQUIRED) != 0u32 {
+                return NT_INVALID_PARAMETER_5
+            }
+            if active.is_empty() { return NT_INVALID_PARAMETER_2 }
+            let vs = ccd_validate_supplied_paths(active, flags)
+            if vs != NT_SUCCESS { return vs }
+        } else {
+            if !active.is_empty() { return NT_INVALID_PARAMETER_2 }
+            let monitors = Win32uCoreHost.monitor_list(true)
+            if monitors.is_empty() { return NT_UNSUCCESSFUL }
+            let live_topo = ccd_compute_topology_id(monitors.len(), Win32uCoreHost.monitor_ccd_adapter_luid())
+            if (flags & SDC_TOPOLOGY_ALL & live_topo) == 0u32 { return NT_NO_RECOMMENDED_VIDPN }
+        }
+    } else {
+        if (flags & SDC_USE_SUPPLIED) == 0u32 || (flags & SDC_PATH_PERSIST_IF_REQUIRED) != 0u32 {
+            return NT_INVALID_PARAMETER_5
+        }
+        if active.is_empty() { return NT_INVALID_PARAMETER_2 }
+        let vs = ccd_validate_supplied_paths(active, flags)
+        if vs != NT_SUCCESS { return vs }
+    }
+    if (flags & SDC_APPLY) != 0u32 { return NT_NOT_SUPPORTED }
+    NT_SUCCESS
+}
+
+/// Cross-package helper backing `user32!#2618` (`SetDisplayConfig2`).
+pub fn set_config2(
+    num_paths: u32,
+    paths_va: u64,
+    flags: u32,
+    state_token_va: u64,
+    broker_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ccd_ntstatus_to_dos(nt_set_display_config(num_paths, paths_va, flags, state_token_va, broker_handle))
+}
+
+priv fn nt_set_display_config(
+    num_paths: u32,
+    paths_va: u64,
+    flags: u32,
+    state_token_va: u64,
+    broker_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !Win32uCoreHost.on_interactive_station() {
+        return ccd_early_error(state_token_va, NT_ACCESS_DENIED)
+    }
+    if num_paths > CCD_MAX_PATH_COUNT {
+        return ccd_early_error(state_token_va, NT_INVALID_PARAMETER)
+    }
+    let active: Vec<Vec<u8>> = []
+    if num_paths > 0u32 {
+        let total = num_paths.to_u64() * CCD_PATH_SIZE
+        let pst = ccd_probe_readable_aligned(paths_va, total, 4u64)
+        if pst != NT_SUCCESS { return ccd_early_error(state_token_va, ccd_seh_probe_error(pst)) }
+        let .Some(raw_buf) = rd_bytes(paths_va, total) else {
+            return ccd_early_error(state_token_va, ccd_seh_probe_error(NT_ACCESS_VIOLATION))
+        }
+        for i in 0u64..num_paths.to_u64() {
+            let off = i * CCD_PATH_SIZE
+            let entry = raw_buf.slice(off, off + CCD_PATH_SIZE)
+            if (le_u64(entry.view_of(), 0u64) & CCD_FLAG_ACTIVE) != 0u64 {
+                active.push(move entry)
+            }
+        }
+    }
+    let has_tok = state_token_va != 0u64
+    let tok_vec: Vec<u8> = []
+    if has_tok {
+        let kst = ccd_probe_readable_aligned(state_token_va, CCD_STATE_TOKEN_SIZE, 4u64)
+        if kst != NT_SUCCESS { return ccd_early_error(state_token_va, ccd_seh_probe_error(kst)) }
+        let .Some(t) = rd_bytes(state_token_va, CCD_STATE_TOKEN_SIZE) else {
+            return ccd_early_error(state_token_va, ccd_seh_probe_error(NT_ACCESS_VIOLATION))
+        }
+        tok_vec = move t
+        if ccd_need_state_check(tok_vec.view_of()) && !ccd_state_is_current(true, tok_vec.view_of()) {
+            return NT_STALE_VIDPN_TOPOLOGY
+        }
+    }
+    let raw_st = ccd_execute_set(active, flags, broker_handle)
+    let st = if raw_st == NT_BUFFER_TOO_SMALL || raw_st == NT_BUFFER_OVERFLOW {
+        NT_BUFFER_TOO_SMALL
+    } else if (flags & SDC_INTERNAL_BROKER) != 0u32 {
+        raw_st
+    } else if raw_st == NT_NO_RECOMMENDED_VIDPN {
+        HR_ERROR_BAD_CONFIGURATION
+    } else {
+        ccd_sanitize_status(raw_st)
+    }
+    if st < 0i32 && has_tok && ccd_need_state_check(tok_vec.view_of()) && !ccd_state_is_current(false, tok_vec.view_of()) {
+        return NT_STALE_VIDPN_TOPOLOGY
+    }
+    st
+}

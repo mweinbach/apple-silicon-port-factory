@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/audio110.rs and Wine 12
+// include/winuser.h / dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 event-sound and session sound channel syscalls (`audio110.rs`, 3 exports).
+namespace win32_win32u_core
+
+priv const EVENT_SYSTEM_SOUND: u32 = 0x0001u32
+priv const OBJID_SOUND: i32 = -11i32
+
+@derive(Copy, Eq, Show)
+priv struct SoundRoute {
+    alias_idx: u32
+    sound_child: i32
+    is_a11y: bool
+    a11y_idx: u32
+}
+
+priv fn sound_alias_for_index(idx: u32) -> str {
+    match idx {
+        0u32 => ".Default"
+        1u32 => "SystemHand"
+        2u32 => "SystemQuestion"
+        3u32 => "SystemExclamation"
+        4u32 => "SystemAsterisk"
+        5u32 => "MenuPopup"
+        6u32 => "MenuCommand"
+        7u32 => "Open"
+        8u32 => "Close"
+        9u32 => "RestoreUp"
+        10u32 => "RestoreDown"
+        11u32 => "Minimize"
+        12u32 => "Maximize"
+        13u32 => "SnapShot"
+        _ => ".Default"
+    }
+}
+
+priv fn sound_child_for_index(idx: u32) -> i32 {
+    match idx {
+        0u32 => 3i32 // SOUND_SYSTEM_BEEP
+        1u32 => 4i32 // SOUND_SYSTEM_ERROR
+        2u32 => 5i32 // SOUND_SYSTEM_QUESTION
+        3u32 => 6i32 // SOUND_SYSTEM_WARNING
+        4u32 => 7i32 // SOUND_SYSTEM_INFORMATION
+        5u32 => 16i32 // SOUND_SYSTEM_MENUPOPUP
+        6u32 => 15i32 // SOUND_SYSTEM_MENUCOMMAND
+        7u32 => 12i32 // SOUND_SYSTEM_APPSTART
+        8u32 => 2i32 // SOUND_SYSTEM_SHUTDOWN
+        9u32 => 10i32 // SOUND_SYSTEM_RESTOREUP
+        10u32 => 11i32 // SOUND_SYSTEM_RESTOREDOWN
+        11u32 => 9i32 // SOUND_SYSTEM_MINIMIZE
+        12u32 => 8i32 // SOUND_SYSTEM_MAXIMIZE
+        13u32 => 7i32 // SOUND_SYSTEM_INFORMATION
+        _ => 3i32
+    }
+}
+
+priv fn classify_event_sound(id_sound: u32) -> SoundRoute {
+    let lo = id_sound & 0xFFFFu32
+    let hi = id_sound >> 16u32
+    if hi == 1u32 {
+        let idx = if lo < 6u32 { lo } else { 0u32 }
+        SoundRoute { alias_idx: 0u32, sound_child: 3i32, is_a11y: true, a11y_idx: idx }
+    } else {
+        let idx = if lo < 14u32 { lo } else { 0u32 }
+        SoundRoute { alias_idx: idx, sound_child: sound_child_for_index(idx), is_a11y: false, a11y_idx: 0u32 }
+    }
+}
+
+priv fn disconnect_play_sound(mut state: Win32uCoreState) -> i32 {
+    if std.mem.take(mut state.sound_conn).is_some() {
+        NT_SUCCESS
+    } else {
+        NT_ACCESS_DENIED
+    }
+}
+
+priv fn extended_sounds_enabled() -> bool needs { Win32uCoreHost } {
+    match Win32uCoreHost.reg_read_hkcu_string(r"Control Panel\Sound", .Some("ExtendedSounds")) {
+        .Some(val) => {
+            let t = val.trim()
+            !(ascii_eq_ignore_case(t, "no") || t == "0")
+        }
+        .None => true
+    }
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let n = s.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi && s.byte(lo) == 34u8 { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) == 34u8 { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn read_ini_sound(alias: str) -> Option<str> needs { Win32uCoreHost } {
+    let raw = Win32uCoreHost.profile_read_string("Sounds", alias)?
+    let comma = std.text.find_byte_in(raw, 0u64, raw.len(), ',')
+    let head = raw[0u64..comma].trim()
+    let entry = strip_outer_quotes(head)
+    if entry.is_empty() { .None } else { .Some(move entry) }
+}
+
+priv fn resolve_event_sound_path(alias: str) -> Option<str> needs { Win32uCoreHost } {
+    let cur_key = "AppEvents\\Schemes\\Apps\\.Default\\$alias\\.Current"
+    if Win32uCoreHost.reg_read_hkcu_string(cur_key, .None) is .Some(val) {
+        let t = val.trim()
+        return if t.is_empty() { .None } else { .Some(move t) }
+    }
+    let def_key = "AppEvents\\Schemes\\Apps\\.Default\\$alias\\.Default"
+    if Win32uCoreHost.reg_read_hkcu_string(def_key, .None) is .Some(val) {
+        let t = val.trim()
+        if !t.is_empty() { return .Some(move t) }
+    }
+    read_ini_sound(alias)
+}
+
+priv fn fn_nt_user_do_sound_connect(
+    mut state: Win32uCoreState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_err = get_last_error()
+    let _ = disconnect_play_sound(mut state)
+    let user_sid = match Win32uCoreHost.capture_effective_user_sid() {
+        .Ok(sid) => move sid
+        .Err(st) => {
+            set_last_error(saved_err)
+            return st
+        }
+    }
+    let session_id = Win32uCoreHost.current_session_id()
+    let hex = fmt_hex_upper_u32(session_id)
+    let endpoint = "PlaySoundKRpc$hex"
+    let next_g = wrap_add_u64(state.sound_next_gen, 1u64)
+    let generation = if next_g == 0u64 { 1u64 } else { next_g }
+    state.sound_next_gen = generation
+    state.sound_conn = .Some(SoundConnection {
+        session_id
+        endpoint: move endpoint
+        user_sid: move user_sid
+        generation
+    })
+    set_last_error(saved_err)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_user_do_sound_disconnect(
+    mut state: Win32uCoreState,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let saved_err = get_last_error()
+    let st = disconnect_play_sound(mut state)
+    set_last_error(saved_err)
+    st
+}
+
+priv fn fn_nt_user_play_event_sound(
+    state: Win32uCoreState,
+    id_sound: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_err = get_last_error()
+    if !extended_sounds_enabled() {
+        set_last_error(saved_err)
+        return WIN_TRUE
+    }
+    let session_id = Win32uCoreHost.current_session_id()
+    let sid = match Win32uCoreHost.capture_effective_user_sid() {
+        .Ok(s) => move s
+        .Err(_) => {
+            set_last_error(saved_err)
+            return WIN_TRUE
+        }
+    }
+    let connected = match state.sound_conn {
+        .Some(c) => c.session_id == session_id && u8_vecs_eq(c.user_sid.view_of(), sid.view_of())
+        .None => false
+    }
+    if !connected {
+        set_last_error(saved_err)
+        return WIN_TRUE
+    }
+    let route = classify_event_sound(id_sound)
+    let alias = sound_alias_for_index(route.alias_idx)
+    let resolved: Option<str> = if route.is_a11y {
+        let a11y_alias = "AccessibilitySound${route.a11y_idx}"
+        match resolve_event_sound_path(a11y_alias) {
+            .Some(p) => .Some(move p)
+            .None => resolve_event_sound_path(alias)
+        }
+    } else {
+        resolve_event_sound_path(alias)
+    }
+    if resolved is .Some(sound_path) {
+        if Win32uCoreHost.audio_has_output_devices() {
+            let _ = Win32uCoreHost.winmm_play_sound_async_file(sound_path)
+        }
+    }
+    Win32uCoreHost.dispatch_win_event(EVENT_SYSTEM_SOUND, 0u64, OBJID_SOUND, route.sound_child)
+    Win32uCoreHost.trigger_sound_sentry()
+    set_last_error(saved_err)
+    WIN_TRUE
+}

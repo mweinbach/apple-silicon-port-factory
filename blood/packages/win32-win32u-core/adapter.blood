@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/adapter.rs, based on Wine
+// 12.0-rc2 include/{ddk/d3dkmthk,ntgdi}.h, dlls/win32u/{d3dkmt,sysparams}.c,
+// dlls/win32u/tests/d3dkmt.c and dlls/gdi32/objects.c.
+// Copyright 1994 Alexandre Julliard, 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2021 Jacek Caban, 2024 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Display-adapter discovery and process-local KMT handle lifetime (`adapter.rs`).
+namespace win32_win32u_core
+
+priv const ADAPTER_INFO_SIZE: u64 = 20u64
+priv const ADAPTER_MAX_ADAPTERS2: u32 = 34u32
+priv const ADAPTER_MAX_HANDLES: u32 = 16777216u32 // 1 << 24
+
+priv fn adapter_allocate(mut state: Win32uCoreState, identity: AdapterIdentity) -> Result<u32, i32> {
+    if state.adapter_next >= ADAPTER_MAX_HANDLES {
+        return .Err(NT_NO_MEMORY)
+    }
+    // Native local KMT handles have bit 30 set and zero low 6 bits (top byte 0x00).
+    let handle = 0x4000_0000u32 | (state.adapter_next << 6u32)
+    state.adapter_next += 1u32
+    state.adapters_open.insert(handle, identity)
+    .Ok(handle)
+}
+
+priv fn adapter_opened(state: Win32uCoreState, handle: u32) -> Option<AdapterIdentity> {
+    state.adapters_open.lookup(handle)
+}
+
+/// Cross-slice helper: returns `true` iff any open KMT adapter handle targets `luid`.
+pub fn adapter_has_open_luid(state: Win32uCoreState, luid: u64) -> bool {
+    for k in state.adapters_open.keys_view() {
+        if state.adapters_open.lookup(k) is .Some(id) {
+            if id.luid == luid { return true }
+        }
+    }
+    false
+}
+
+/// Cross-slice helper: resolves `handle` to the live current adapter LUID.
+pub fn adapter_current_luid(
+    state: Win32uCoreState,
+    handle: u32,
+) -> Result<u64, i32> needs { Win32uCoreHost } {
+    let .Some(identity) = adapter_opened(state, handle) else {
+        return .Err(NT_INVALID_PARAMETER)
+    }
+    let cur = Win32uCoreHost.dxgi_adapter_identity()
+    if cur is .Some(c) {
+        if c.luid != 0u64 && c == identity {
+            return .Ok(identity.luid)
+        }
+    }
+    .Err(NT_DEVICE_REMOVED)
+}
+
+priv fn adapter_current_identity() -> Option<AdapterIdentity> needs { Win32uCoreHost } {
+    let id = Win32uCoreHost.dxgi_adapter_identity()?
+    if id.luid == 0u64 { return .None }
+    .Some(id)
+}
+
+priv fn adapter_enumerate(
+    mut state: Win32uCoreState,
+    count_va: u64,
+    out_va: u64,
+    capacity: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(identity) = adapter_current_identity() else {
+        let _ = wr_u32(count_va, 0u32)
+        return NT_SUCCESS
+    }
+    if capacity == 0u32 {
+        return NT_BUFFER_TOO_SMALL
+    }
+    if !valid_guest(out_va, ADAPTER_INFO_SIZE, true) {
+        return NT_INVALID_PARAMETER
+    }
+    if ranges_overlap(count_va, 4u64, out_va, ADAPTER_INFO_SIZE) {
+        return NT_INVALID_PARAMETER
+    }
+    let monitors = Win32uCoreHost.monitor_list(false)
+    let sources = (monitors.len() & 0xFFFF_FFFFu64).to_u32()
+    let handle = match adapter_allocate(mut state, identity) {
+        .Ok(h) => h
+        .Err(st) => { return st }
+    }
+    let _ = wr_u32(out_va, handle)
+    let _ = wr_u32(out_va + 4u64, (identity.luid & 0xFFFF_FFFFu64).to_u32())
+    let _ = wr_u32(out_va + 8u64, (identity.luid >> 32u64).to_u32())
+    let _ = wr_u32(out_va + 12u64, sources)
+    let _ = wr_u32(out_va + 16u64, 0u32)
+    let _ = wr_u32(count_va, 1u32)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_enum_adapters(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 4u64 + 16u64 * ADAPTER_INFO_SIZE, true) {
+        return NT_INVALID_PARAMETER
+    }
+    adapter_enumerate(mut state, desc_va, desc_va + 4u64, 16u32)
+}
+
+priv fn fn_nt_gdi_dd_ddi_enum_adapters2(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 16u64, false) || !valid_guest(desc_va, 4u64, true) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(out_va) = rd_u64(desc_va + 8u64) else { return NT_INVALID_PARAMETER }
+    if out_va == 0u64 {
+        let _ = wr_u32(desc_va, ADAPTER_MAX_ADAPTERS2)
+        return NT_SUCCESS
+    }
+    if ranges_overlap(desc_va, 16u64, out_va, ADAPTER_INFO_SIZE) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(cap) = rd_u32(desc_va) else { return NT_INVALID_PARAMETER }
+    adapter_enumerate(mut state, desc_va, out_va, cap)
+}
+
+priv fn adapter_open_from_luid(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 12u64, true) || !valid_guest(desc_va, 8u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(requested) = rd_u64(desc_va) else { return NT_INVALID_PARAMETER }
+    if requested == 0u64 {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(identity) = adapter_current_identity() else {
+        return NT_INVALID_PARAMETER
+    }
+    if identity.luid != requested {
+        return NT_INVALID_PARAMETER
+    }
+    match adapter_allocate(mut state, identity) {
+        .Ok(handle) => {
+            let _ = wr_u32(desc_va + 8u64, handle)
+            NT_SUCCESS
+        }
+        .Err(st) => st
+    }
+}
+
+priv fn adapter_open_output(
+    mut state: Win32uCoreState,
+    out_va: u64,
+    has_source: bool,
+    source: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(identity) = adapter_current_identity() else {
+        return NT_UNSUCCESSFUL
+    }
+    if has_source {
+        let monitors = Win32uCoreHost.monitor_list(false)
+        if source.to_u64() >= monitors.len() {
+            return NT_INVALID_PARAMETER
+        }
+    }
+    let handle = match adapter_allocate(mut state, identity) {
+        .Ok(h) => h
+        .Err(st) => { return st }
+    }
+    let _ = wr_u32(out_va, handle)
+    let _ = wr_u64(out_va + 4u64, identity.luid)
+    if has_source {
+        let _ = wr_u32(out_va + 12u64, source)
+    }
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_open_adapter_from_device_name(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 20u64, true) || !valid_guest(desc_va, 8u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(name_va) = rd_u64(desc_va) else { return NT_INVALID_PARAMETER }
+    let .Some(name) = read_guest_wstr_text(name_va, 128u64) else {
+        return NT_INVALID_PARAMETER
+    }
+    if !name.starts_with(r"\\?\") {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(primary) = Win32uCoreHost.setupapi_primary_display_adapter() else {
+        return NT_INVALID_PARAMETER
+    }
+    if !ascii_eq_ignore_case(name, primary.interface_path) {
+        return NT_INVALID_PARAMETER
+    }
+    adapter_open_output(mut state, desc_va + 8u64, false, 0u32)
+}
+
+/// Cross-package helper backing `gdi32!D3DKMTOpenAdapterFromGdiDisplayName`.
+pub fn open_adapter_from_gdi_display_name(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if state.destroyed { return NT_UNSUCCESSFUL }
+    if !valid_guest(desc_va, 80u64, true) || !valid_guest(desc_va, 64u64, false) {
+        return NT_UNSUCCESSFUL
+    }
+    let .Some(name) = read_guest_wstr_text(desc_va, 32u64) else {
+        return NT_UNSUCCESSFUL
+    }
+    let .Some(source) = Win32uCoreHost.monitor_display_source(name) else {
+        return NT_UNSUCCESSFUL
+    }
+    adapter_open_output(mut state, desc_va + 64u64, true, source)
+}
+
+priv fn fn_nt_gdi_dd_ddi_open_adapter_from_hdc(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 24u64, true) || !valid_guest(desc_va, 8u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(hdc) = rd_u64(desc_va) else { return NT_INVALID_PARAMETER }
+    let src_opt: Option<u32> = match Win32uCoreHost.gdi_display_dc_source(hdc) {
+        .Some(s) => .Some(s)
+        .None => Win32uCoreHost.monitor_window_display_source(Win32uCoreHost.gdi_dc_window_handle(hdc))
+    }
+    let .Some(source) = src_opt else { return NT_INVALID_PARAMETER }
+    adapter_open_output(mut state, desc_va + 8u64, true, source)
+}
+
+priv fn fn_nt_gdi_dd_ddi_close_adapter(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 4u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(handle) = rd_u32(desc_va) else { return NT_INVALID_PARAMETER }
+    let .Some(identity) = state.adapters_open.remove(handle) else {
+        return NT_INVALID_PARAMETER
+    }
+    let is_last = !adapter_has_open_luid(state, identity.luid)
+    let st = Win32uCoreHost.kmt_dupl_can_close_adapter(is_last, identity.luid)
+    if st != NT_SUCCESS {
+        state.adapters_open.insert(handle, identity)
+        return st
+    }
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_query_adapter_info(
+    state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 20u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(handle) = rd_u32(desc_va) else { return NT_INVALID_PARAMETER }
+    let .Some(kind) = rd_u32(desc_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(out_va) = rd_u64(desc_va + 8u64) else { return NT_INVALID_PARAMETER }
+    let .Some(size_u32) = rd_u32(desc_va + 16u64) else { return NT_INVALID_PARAMETER }
+    let size = size_u32.to_u64()
+    let .Some(identity) = adapter_opened(state, handle) else {
+        return NT_INVALID_PARAMETER
+    }
+    if out_va == 0u64 || size < 4u64 || !valid_guest(out_va, 4u64, true) {
+        return NT_INVALID_PARAMETER
+    }
+    let cur = adapter_current_identity()
+    let matches_cur = if cur is .Some(c) { c == identity } else { false }
+    let val: u32 = match kind {
+        11u32 | 55u32 => if matches_cur { 0u32 } else { 1u32 }
+        15u32 | 57u32 => {
+            let monitors = Win32uCoreHost.monitor_list(false)
+            let display: u32 = if monitors.is_empty() { 0u32 } else { 1u32 }
+            1u32 | (display << 1u32)
+        }
+        18u32 => {
+            if size < 8u64 || !valid_guest(out_va, 8u64, true) {
+                return NT_INVALID_PARAMETER
+            }
+            let _ = wr_u64(out_va, identity.umd_version)
+            return NT_SUCCESS
+        }
+        30u32 => 1u32
+        65u32 | 66u32 => {
+            let max_bytes = 4096u64 * 2u64
+            if size < max_bytes || !valid_guest(out_va, max_bytes, true) {
+                return NT_INVALID_PARAMETER
+            }
+            if !matches_cur {
+                return NT_DEVICE_REMOVED
+            }
+            let .Some(display) = Win32uCoreHost.setupapi_primary_display_adapter() else {
+                return NT_UNSUCCESSFUL
+            }
+            let encoded = win32_rt_base.utf8_to_utf16le_z(display.name)
+            if encoded.len() > max_bytes {
+                return NT_BUFFER_TOO_SMALL
+            }
+            let _ = wr_bytes(out_va, encoded.view_of())
+            return NT_SUCCESS
+        }
+        _ => { return NT_NOT_IMPLEMENTED }
+    }
+    let _ = wr_u32(out_va, val)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_check_vid_pn_exclusive_ownership(
+    state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 8u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(handle) = rd_u32(desc_va) else { return NT_INVALID_PARAMETER }
+    let .Some(source) = rd_u32(desc_va + 4u64) else { return NT_INVALID_PARAMETER }
+    let .Some(identity) = adapter_opened(state, handle) else {
+        return NT_INVALID_PARAMETER
+    }
+    let cur = adapter_current_identity()
+    let matches_cur = if cur is .Some(c) { c == identity } else { false }
+    if !matches_cur {
+        return NT_DEVICE_REMOVED
+    }
+    let monitors = Win32uCoreHost.monitor_list(false)
+    let .Some(mon) = monitors.get_view(source.to_u64()) else {
+        return NT_INVALID_SOURCE
+    }
+    if Win32uCoreHost.dxgi_monitor_exclusively_owned(mon.id) {
+        NT_PRESENT_OCCLUDED
+    } else {
+        NT_SUCCESS
+    }
+}
+
+priv fn fn_nt_gdi_dd_ddi_check_occlusion(
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !valid_guest(desc_va, 8u64, false) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(hwnd) = rd_u64(desc_va) else { return NT_INVALID_PARAMETER }
+    let client: Rect = if hwnd == Win32uCoreHost.desktop_hwnd() {
+        Win32uCoreHost.virtual_screen()
+    } else {
+        if hwnd == 0u64 || !Win32uCoreHost.window_exists(hwnd) {
+            return NT_INVALID_PARAMETER
+        }
+        let .Some(origin) = Win32uCoreHost.window_client_origin_screen(hwnd) else {
+            return NT_INVALID_PARAMETER
+        }
+        let .Some((w, h)) = Win32uCoreHost.window_client_size(hwnd) else {
+            return NT_INVALID_PARAMETER
+        }
+        Rect.new(origin.x, origin.y, sat_add_i32(origin.x, w), sat_add_i32(origin.y, h))
+    }
+    if client.left >= client.right || client.top >= client.bottom {
+        return NT_SUCCESS
+    }
+    let .Some(composition) = Win32uCoreHost.dwm_composition_enabled() else {
+        return NT_UNSUCCESSFUL
+    }
+    let monitors = Win32uCoreHost.monitor_list(false)
+    for i in 0u64..monitors.len() {
+        let .Some(mon) = monitors.get_view(i) else { continue }
+        if (composition || client.intersects(mon.rect))
+            && !Win32uCoreHost.dxgi_monitor_exclusively_owned(mon.id)
+        {
+            return NT_SUCCESS
+        }
+    }
+    NT_PRESENT_OCCLUDED
+}

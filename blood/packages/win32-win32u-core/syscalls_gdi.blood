@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs (direct `NtGdi*` syscall
+// adapters and `blit` helpers). Ported from Wine 11.23 / 12.0-rc2
+// include/ntgdi.h and dlls/win32u/{dc,bitmap,clipping,gdiobj,font,palette,
+// painting,mapping,printdrv,driver,emfdrv}.c.
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Direct `NtGdi*` syscall adapters from `crates/win32-rt/src/misc/win32u.rs`.
+namespace win32_win32u_core
+
+priv fn gdi_a8(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7]) ?? fb
+}
+
+priv fn gdi_a9(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7, a8]) ?? fb
+}
+
+priv fn gdi_a11(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10]) ?? fb
+}
+
+priv fn fn_nt_gdi_create_palette_internal(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32Internal, "create_palette_internal", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_do_palette(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let handle = a.rcx
+    let start = a.rdx & 0xFFFFu64
+    let count = a.r8 & 0xFFFFu64
+    let entries = a.r9
+    let func = a.u32(4u64)
+    let r = match func {
+        0u32 => ext4(.Gdi32, "AnimatePalette", handle, start, count, entries, 0u64)
+        1u32 => ext4(.Gdi32, "SetPaletteEntries", handle, start, count, entries, 0u64)
+        2u32 => ext4(.Gdi32, "GetPaletteEntries", handle, start, count, entries, 0u64)
+        3u32 => 0u64
+        4u32 => ext4(.Gdi32, "GetDIBColorTable", handle, start, count, entries, 0u64)
+        5u32 => ext4(.Gdi32, "SetDIBColorTable", handle, start, count, entries, 0u64)
+        _ => 0u64
+    }
+    r & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_make_font_dir(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32Internal, "make_font_dir",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_font_file_data(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let offset_va = a.r8
+    let too_small = match Win32uCoreHost.heap_size(offset_va) {
+        .Some(n) => n < 8u64
+        .None => false
+    }
+    if !valid_gdi_buf(offset_va, 8u64, false) || too_small {
+        return ret_i32(fail_bool(ERR_NOACCESS))
+    }
+    let .Some(off) = rd_u64(offset_va) else { return ret_i32(fail_bool(ERR_NOACCESS)) }
+    ext5(
+        .Gdi32, "GetFontFileData",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, off, a.r9, a.arg(4u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_glyph_outline(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let ignore_rot = if (a.u32(7u64)) != 0u32 { 1u64 } else { 0u64 }
+    gdi_a8(
+        .Gdi32Internal, "glyph_outline_w",
+        a.rcx, a.rdx & 0xFFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), a.arg(6u64), ignore_rot,
+        GDI_ERROR_U64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_enum_fonts(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32Internal, "enum_font_records",
+        a.rcx, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), a.arg(5u64) & 0xFFFF_FFFFu64,
+        a.arg(6u64), a.arg(7u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_outline_text_metrics_internal_w(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "GetOutlineTextMetricsW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_layout(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "SetLayout", a.rcx, a.r8 & 0xFFFF_FFFFu64, GDI_ERROR_U64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_miter_limit(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32Internal, "set_miter_limit_bits", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_char_abc_widths_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32Internal, "char_abc_widths",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_dc_object(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let kind = (a.rdx & 0xFFFF_FFFFu64).to_u32()
+    let obj = match kind {
+        0x050000u32 => 7u64
+        0x080000u32 => 5u64
+        0x0A0000u32 => 6u64
+        0x100000u32 => 2u64
+        0x300000u32 | 0x500000u32 => 1u64
+        _ => return 0u64
+    }
+    ext2(.Gdi32, "GetCurrentObject", a.rcx, obj, 0u64)
+}
+
+priv fn fn_nt_gdi_get_bitmap_dimension(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if !valid_gdi_buf(a.rdx, 8u64, true) { return 0u64 }
+    ext2(.Gdi32, "GetBitmapDimensionEx", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_bitmap_dimension(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if a.r9 != 0u64 && !valid_gdi_buf(a.r9, 8u64, true) { return 0u64 }
+    ext4(.Gdi32, "SetBitmapDimensionEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_brush_org(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if a.r9 != 0u64 && !valid_gdi_buf(a.r9, 8u64, true) { return 0u64 }
+    ext4(.Gdi32, "SetBrushOrgEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_rect_visible(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if !valid_gdi_buf(a.rdx, 16u64, false) { return 0u64 }
+    ext2(.Gdi32, "RectVisible", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_create_compatible_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "CreateCompatibleDC", a.rcx, 0u64)
+}
+
+priv fn fn_nt_gdi_make_object_xferable(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32Internal, "set_dc_transfer", a.rcx, 1u64, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_make_object_un_xferable(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32Internal, "set_dc_transfer", a.rcx, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_create_client_obj(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32Internal, "create_client_object", a.rcx & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_init2() -> u64 needs { Win32uCoreHost } {
+    if Win32uCoreHost.sibling_nt_gdi_init() == WIN_FALSE { return 0u64 }
+    ext0(.Gdi32Internal, "init_cookie", 0u64)
+}
+
+priv fn fn_nt_gdi_get_entry(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let idx = (a.rcx & 0xFFFF_FFFFu64).to_u32()
+    let out_va = a.rdx
+    if !valid_gdi_buf(out_va, 24u64, true) { return ret_i32(NT_UNSUCCESSFUL) }
+    let .Some(entry) = Win32uCoreHost.gdi_client_entry(idx) else { return ret_i32(NT_UNSUCCESSFUL) }
+    if entry.len() != 24u64 || !wr_bytes(out_va, entry.view_of()) { return ret_i32(NT_UNSUCCESSFUL) }
+    ret_i32(NT_SUCCESS)
+}
+
+priv fn fn_nt_gdi_delete_client_obj(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32Internal, "delete_client_object", a.rcx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_delete_object_app(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if a.rcx == 0u64 { return 0u64 }
+    let ty = (ext1(.Gdi32, "GetObjectType", a.rcx, 0u64) & 0xFFFF_FFFFu64).to_u32()
+    if ty == OBJ_DC || ty == OBJ_MEMDC {
+        ext1(.Gdi32, "DeleteDC", a.rcx, 0u64) & 0xFFFF_FFFFu64
+    } else {
+        ext1(.Gdi32, "DeleteObject", a.rcx, 0u64) & 0xFFFF_FFFFu64
+    }
+}
+
+priv fn fn_nt_gdi_create_compatible_bitmap(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let w = (a.rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let h = (a.r8 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if w == 0i32 || h == 0i32 { return 0u64 }
+    ext3(.Gdi32, "CreateCompatibleBitmap", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_create_bitmap(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let w = (a.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let h = (a.rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if w == 0i32 || h == 0i32 { return 0u64 }
+    ext5(
+        .Gdi32, "CreateBitmap",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), 0u64,
+    )
+}
+
+priv fn fn_nt_gdi_create_dib_section(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let section = a.rdx
+    let offset = a.r8 & 0xFFFF_FFFFu64
+    let bmi = a.r9
+    let usage = a.u32(4u64)
+    let header_size = a.u32(5u64)
+    let flags = a.u32(6u64)
+    let color_space = a.arg(7u64)
+    let bits = a.arg(8u64)
+    if bits != 0u64 {
+        if !valid_gdi_buf(bits, 8u64, true) { return 0u64 }
+        let _ = wr_u64(bits, 0u64)
+    }
+    if flags != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if header_size != 0u32
+        && !Win32uCoreHost.gdi_dib_transfer_range(bmi, usage, header_size, 0u32, false, 0u32)
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let hbmp = ext6(.Gdi32, "CreateDIBSection", hdc, bmi, usage.to_u64(), bits, section, offset, 0u64)
+    if hbmp != 0u64 && color_space != 0u64 {
+        let _ = ext2(.Gdi32Internal, "set_bitmap_color_space", hbmp, color_space, 0u64)
+    }
+    hbmp
+}
+
+priv fn fn_nt_gdi_fill_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "FillRgn", a.rcx, a.rdx, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_invert_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "InvertRgn", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_move_to(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(.Gdi32, "MoveToEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_line_to(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "LineTo", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_poly_poly_draw(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let points = a.rdx
+    let counts = a.r8
+    let count = (a.r9 & 0xFFFF_FFFFu64).to_u32()
+    let func = a.u32(4u64)
+    if count == 0u32 || counts == 0u64 || !valid_guest(counts, count.to_u64() * 4u64, false) {
+        return 0u64
+    }
+    let r = match func {
+        1u32 => ext4(.Gdi32, "PolyPolygon", hdc, points, counts, count.to_u64(), 0u64)
+        2u32 => ext4(.Gdi32, "PolyPolyline", hdc, points, counts, count.to_u64(), 0u64)
+        3u32 if count == 1u32 => {
+            let n = (rd_u32(counts) ?? 0u32).to_u64()
+            ext3(.Gdi32, "PolyBezier", hdc, points, n, 0u64)
+        }
+        4u32 if count == 1u32 => {
+            let n = (rd_u32(counts) ?? 0u32).to_u64()
+            ext3(.Gdi32, "PolyBezierTo", hdc, points, n, 0u64)
+        }
+        5u32 if count == 1u32 => {
+            let n = (rd_u32(counts) ?? 0u32).to_u64()
+            ext3(.Gdi32, "PolylineTo", hdc, points, n, 0u64)
+        }
+        6u32 => ext4(.Gdi32, "CreatePolyPolygonRgn", points, counts, count.to_u64(), hdc & 0xFFFF_FFFFu64, 0u64)
+        _ => 0u64
+    }
+    r & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_char_width_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let first = a.rdx & 0xFFFF_FFFFu64
+    let last = a.r8 & 0xFFFF_FFFFu64
+    let chars = a.r9
+    let flags = a.u32(4u64)
+    let out = a.arg(5u64)
+    if (flags & 8u32) != 0u32 {
+        return ext5(.Gdi32, "GetCharWidthI", hdc, first, last, chars, out, 0u64) & 0xFFFF_FFFFu64
+    }
+    if chars == 0u64 {
+        let api = if (flags & 2u32) != 0u32 { "GetCharWidthW" } else { "GetCharWidthFloatW" }
+        return ext4(.Gdi32, api, hdc, first, last, out, 0u64) & 0xFFFF_FFFFu64
+    }
+    let is_float = if (flags & 2u32) == 0u32 { 1u64 } else { 0u64 }
+    ext5(.Gdi32Internal, "character_list_widths", hdc, chars, last, is_float, out, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_gradient_fill(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32, "GdiGradientFill",
+        a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_bit_blt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a9(
+        .Gdi32, "BitBlt",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64,
+        a.arg(7u64) & 0xFFFF_FFFFu64, a.arg(8u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_transparent_blt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a11(
+        .Gdi32, "GdiTransparentBlt",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64,
+        a.arg(7u64) & 0xFFFF_FFFFu64, a.arg(8u64) & 0xFFFF_FFFFu64,
+        a.arg(9u64) & 0xFFFF_FFFFu64, a.arg(10u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_stretch_blt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a11(
+        .Gdi32, "StretchBlt",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64,
+        a.arg(7u64) & 0xFFFF_FFFFu64, a.arg(8u64) & 0xFFFF_FFFFu64,
+        a.arg(9u64) & 0xFFFF_FFFFu64, a.arg(10u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_alpha_blend(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a11(
+        .Gdi32, "GdiAlphaBlend",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64,
+        a.arg(7u64) & 0xFFFF_FFFFu64, a.arg(8u64) & 0xFFFF_FFFFu64,
+        a.arg(9u64) & 0xFFFF_FFFFu64, a.arg(10u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_pat_blt(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32, "PatBlt",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_rectangle(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32, "Rectangle",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_device_caps(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "GetDeviceCaps", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_select_object(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "SelectObject", a.rcx, a.rdx, 0u64)
+}
+
+priv fn fn_nt_gdi_ext_text_out_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a8(
+        .Gdi32, "ExtTextOutW",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64, a.arg(7u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_text_extent_ex_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let api = if a.u32(7u64) != 0u32 { "GetTextExtentExPointI" } else { "GetTextExtentExPointW" }
+    ext7(
+        .Gdi32, api,
+        a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_glyph_indices_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32, "GetGlyphIndicesW",
+        a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9, a.arg(4u64) & 0xFFFF_FFFFu64, GDI_ERROR_U64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_text_face_w(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "GetTextFaceW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_text_metrics_w(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "GetTextMetricsW", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_create_solid_brush(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "CreateSolidBrush", a.rcx & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_create_hatch_brush_internal(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "CreateHatchBrush", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_create_pen(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "CreatePen", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_hfont_create(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "CreateFontIndirectW", a.rcx, 0u64)
+}
+
+priv fn fn_nt_gdi_get_stock_object(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "GetStockObject", a.rcx & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_set_pixel(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(
+        .Gdi32, "SetPixel",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, CLR_INVALID_U64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_pixel(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(
+        .Gdi32, "GetPixel",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, CLR_INVALID_U64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_dibits_internal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    gdi_a9(
+        .Gdi32Internal, "get_dibits_internal",
+        a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64,
+        a.arg(7u64) & 0xFFFF_FFFFu64, a.arg(8u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_bitmap_bits(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let count = (a.rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if count < 0i32 { return 0u64 }
+    ext3(.Gdi32, "SetBitmapBits", a.rcx, count.to_u64(), a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_ext_get_object_w(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "GetObjectW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_add_font_resource_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext7(
+        .Gdi32Internal, "font_resource_w",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), 1u64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_remove_font_resource_w(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext7(
+        .Gdi32Internal, "font_resource_w",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), 0u64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_add_font_mem_resource_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext4(.Gdi32, "AddFontMemResourceEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.arg(4u64), 0u64)
+}
+
+priv fn fn_nt_gdi_remove_font_mem_resource_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "RemoveFontMemResourceEx", a.rcx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_create_rect_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(.Gdi32, "CreateRectRgn", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_create_elliptic_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(.Gdi32, "CreateEllipticRgn", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_gdi_create_round_rect_rgn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32, "CreateRoundRectRgn",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, 0u64,
+    )
+}
+
+priv fn fn_nt_gdi_set_rect_rgn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32, "SetRectRgn",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_combine_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(.Gdi32, "CombineRgn", a.rcx, a.rdx, a.r8, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_equal_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "EqualRgn", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_offset_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "OffsetRgn", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_pt_in_region(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "PtInRegion", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_rect_in_region(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "RectInRegion", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_rgn_box(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "GetRgnBox", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_region_data(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "GetRegionData", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_ext_select_clip_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "ExtSelectClipRgn", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_random_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "GetRandomRgn", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_app_clip_box(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "GetClipBox", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_intersect_clip_rect(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32, "IntersectClipRect",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_exclude_clip_rect(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext5(
+        .Gdi32, "ExcludeClipRect",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_modify_world_transform(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "ModifyWorldTransform", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_combine_transform(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "CombineTransform", a.rcx, a.rdx, a.r8, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_transform_points(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let mode = a.u32(4u64)
+    let inverse = match mode {
+        0u32 | 2u32 => 0u64
+        1u32 => 1u64
+        _ => return 0u64
+    }
+    ext5(
+        .Gdi32Internal, "transform_points",
+        a.rcx, a.rdx, a.r8, a.r9 & 0xFFFF_FFFFu64, inverse, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_get_and_set_dc_dword(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let method = (a.rdx & 0xFFFF_FFFFu64).to_u32()
+    let val = a.r8 & 0xFFFF_FFFFu64
+    let result_va = a.r9
+    let ty = (ext1(.Gdi32, "GetObjectType", hdc, 0u64) & 0xFFFF_FFFFu64).to_u32()
+    if (ty != OBJ_DC && ty != OBJ_MEMDC)
+        || (result_va != 0u64 && !valid_gdi_buf(result_va, 4u64, true))
+    {
+        return 0u64
+    }
+    let prev = match method {
+        8u32 => ext2(.Gdi32, "SetMapMode", hdc, val, 0u64)
+        100u32 => ext2(.Gdi32, "SetBkColor", hdc, val, CLR_INVALID_U64)
+        101u32 => ext2(.Gdi32, "SetBkMode", hdc, val, 0u64)
+        102u32 => ext2(.Gdi32, "SetTextColor", hdc, val, CLR_INVALID_U64)
+        103u32 => ext2(.Gdi32, "SetDCBrushColor", hdc, val, CLR_INVALID_U64)
+        104u32 => ext2(.Gdi32, "SetDCPenColor", hdc, val, CLR_INVALID_U64)
+        105u32 => ext2(.Gdi32, "SetGraphicsMode", hdc, val, 0u64)
+        106u32 => ext2(.Gdi32, "SetROP2", hdc, val, 0u64)
+        107u32 => ext2(.Gdi32, "SetTextAlign", hdc, val, GDI_ERROR_U64)
+        _ => return 0u64
+    }
+    let prev32 = (prev & 0xFFFF_FFFFu64).to_u32()
+    let is_mode = method == 8u32 || method == 101u32 || method == 105u32 || method == 106u32
+    if result_va == 0u64 || (prev32 == 0u32 && is_mode) { return 0u64 }
+    let _ = wr_u32(result_va, prev32)
+    1u64
+}
+
+priv fn fn_nt_gdi_get_dc_dword(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let method = (a.rdx & 0xFFFF_FFFFu64).to_u32()
+    let result_va = a.r8
+    let kind = (ext1(.Gdi32, "GetObjectType", hdc, 0u64) & 0xFFFF_FFFFu64).to_u32()
+    if (kind != OBJ_DC && kind != OBJ_MEMDC) || !valid_gdi_buf(result_va, 4u64, true) {
+        return 0u64
+    }
+    let val = match method {
+        0u32 => ext1(.Gdi32, "GetArcDirection", hdc, 0u64)
+        1u32 => ext1(.Gdi32, "GetBkColor", hdc, CLR_INVALID_U64)
+        2u32 => ext1(.Gdi32, "GetBkMode", hdc, 0u64)
+        3u32 => ext1(.Gdi32, "GetDCBrushColor", hdc, CLR_INVALID_U64)
+        4u32 => ext1(.Gdi32, "GetDCPenColor", hdc, CLR_INVALID_U64)
+        5u32 => ext1(.Gdi32, "GetGraphicsMode", hdc, 0u64)
+        6u32 => ext1(.Gdi32, "GetLayout", hdc, GDI_ERROR_U64)
+        7u32 => ext1(.Gdi32, "GetPolyFillMode", hdc, 0u64)
+        8u32 => ext1(.Gdi32, "GetROP2", hdc, 0u64)
+        9u32 => ext1(.Gdi32, "GetTextColor", hdc, CLR_INVALID_U64)
+        10u32 => ret_bool(kind == OBJ_MEMDC)
+        11u32 => {
+            if kind == OBJ_MEMDC {
+                1u64
+            } else {
+                ret_bool((ext2(.Gdi32, "GetDeviceCaps", hdc, 2u64, 0u64) & 0xFFFF_FFFFu64) == 1u64)
+            }
+        }
+        _ => return 0u64
+    }
+    let _ = wr_u32(result_va, (val & 0xFFFF_FFFFu64).to_u32())
+    1u64
+}
+
+priv fn fn_nt_gdi_get_dc_point(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    if !valid_gdi_buf(a.r8, 8u64, true) { return 0u64 }
+    let method = (a.rdx & 0xFFFF_FFFFu64).to_u32()
+    let r = match method {
+        0u32 => ext2(.Gdi32, "GetBrushOrgEx", a.rcx, a.r8, 0u64)
+        1u32 => ext2(.Gdi32, "GetCurrentPositionEx", a.rcx, a.r8, 0u64)
+        2u32 => ext2(.Gdi32, "GetDCOrgEx", a.rcx, a.r8, 0u64)
+        _ => 0u64
+    }
+    r & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_scale_window_ext_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32, "ScaleWindowExtEx",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_scale_viewport_ext_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext6(
+        .Gdi32, "ScaleViewportExtEx",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64,
+        a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_compute_xform_coefficients(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ret_bool((ext1(.Gdi32, "GetMapMode", a.rcx, 0u64) & 0xFFFF_FFFFu64) != 0u64)
+}
+
+priv fn fn_nt_gdi_get_device_gamma_ramp(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "GetDeviceGammaRamp", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_device_gamma_ramp(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "SetDeviceGammaRamp", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_start_doc(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "StartDocW", a.rcx, a.rdx, SP_ERROR_U64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_ext_escape(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext7(
+        .Gdi32, "NamedEscape",
+        a.rcx, a.rdx, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64,
+        a.arg(5u64), a.arg(6u64) & 0xFFFF_FFFFu64, a.arg(7u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_create_metafile_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext4(.Gdi32, "CreateEnhMetaFileW", a.rcx, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn fn_nt_gdi_cancel_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "CancelDC", a.rcx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_swap_buffers(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext1(.Gdi32, "SwapBuffers", a.rcx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_set_pixel_format(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext3(.Gdi32, "SetPixelFormat", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_describe_pixel_format(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.Gdi32, "ChoosePixelFormat", a.rcx, a.r9, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_gdi_reset_dc(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if a.r8 != 0u64 || a.r9 != 0u64 || a.arg(4u64) != 0u64 {
+        return ret_i32(fail_bool(ERR_NOT_SUPPORTED))
+    }
+    ret_bool(ext2(.Gdi32, "ResetDCW", a.rcx, a.rdx, 0u64) != 0u64)
+}
+
+priv fn fn_nt_gdi_open_dc_w(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let device_us = a.rcx
+    let devmode = a.rdx
+    let output_us = a.r8
+    let kind = (a.r9 & 0xFFFF_FFFFu64).to_u32()
+    let is_display = a.u32(4u64)
+    let spool = a.arg(5u64)
+    let driver_info = a.arg(6u64)
+    let pdev = a.arg(7u64)
+    if is_display == 0u32 || kind != 0u32 || spool != 0u64 || driver_info != 0u64 || pdev != 0u64 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let dev_ptr = match read_unicode_string_z(device_us) {
+        .Null => 0u64
+        .Malformed => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        .Units(u) => {
+            let p = scratch_wide_units_z(mut state, u.view_of())
+            if p == 0u64 { return 0u64 }
+            p
+        }
+    }
+    let port_ptr = match read_unicode_string_z(output_us) {
+        .Null => 0u64
+        .Malformed => {
+            scratch_free(mut state, dev_ptr)
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        .Units(u) => {
+            let p = scratch_wide_units_z(mut state, u.view_of())
+            if p == 0u64 {
+                scratch_free(mut state, dev_ptr)
+                return 0u64
+            }
+            p
+        }
+    }
+    let drv_ptr = scratch_str_w(mut state, "DISPLAY")
+    let res = if drv_ptr != 0u64 {
+        ext4(.Gdi32, "CreateDCW", drv_ptr, dev_ptr, port_ptr, devmode, 0u64)
+    } else {
+        0u64
+    }
+    scratch_free(mut state, drv_ptr)
+    scratch_free(mut state, port_ptr)
+    scratch_free(mut state, dev_ptr)
+    res
+}

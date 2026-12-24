@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{clipmeta,cross124,proc68,
+// touch73,transition301,user66,windows52}.rs and Wine 12 dlls/win32u/win32u.spec.
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Compact single- and few-export `win32u.dll` syscall modules:
+/// `clipmeta` (1), `cross124` (1), `proc68` (1), `touch73` (3),
+/// `transition301` (2), `user66` (1), and `windows52` (1).
+namespace win32_win32u_core
+
+// ---------------------------------------------------------------------------
+// `clipmeta.rs` — NtUserGetClipboardMetadata
+// ---------------------------------------------------------------------------
+
+priv const GETCLIPBMETADATA_VERSION: u32 = 1u32
+
+priv fn fn_nt_user_get_clipboard_metadata(
+    format: u32,
+    meta_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if meta_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(meta_va, 12u64, false) || !valid_guest(meta_va, 12u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(ver) = rd_u32(meta_va) else { return fail_bool(ERR_NOACCESS) }
+    if ver != GETCLIPBMETADATA_VERSION || format == 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let (delayed, synthetic) = match Win32uCoreHost.clipboard_metadata(format) {
+        .Ok(pair) => pair
+        .Err(code) => { return fail_bool(code) }
+    }
+    let _ = wr_u32(meta_va, GETCLIPBMETADATA_VERSION)
+    let _ = wr_u32(meta_va + 4u64, if delayed { 1u32 } else { 0u32 })
+    let _ = wr_u32(meta_va + 8u64, if synthetic { 1u32 } else { 0u32 })
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `cross124.rs` — NtDCompositionSynchronize + lifecycle hooks
+// ---------------------------------------------------------------------------
+
+priv const SYNC_MAX_TRACKED_CHANNELS: u64 = 4096u64
+priv const SYNC_PRUNE_THRESHOLD: u64 = 64u64
+
+priv fn sync_alloc_id(mut state: Win32uCoreState) -> u64 {
+    loop {
+        state.sync_next_id = wrap_add_u64(state.sync_next_id, 1u64)
+        if state.sync_next_id != 0u64 && !state.sync_active_ids.contains(state.sync_next_id) {
+            return state.sync_next_id
+        }
+    }
+}
+
+priv fn sync_remove_channel(mut state: Win32uCoreState, channel: u32) {
+    let .Some(removed) = state.sync_by_channel.remove(channel) else { return }
+    if state.sync_active_ids.lookup(removed.sync_id) is .Some(owner) {
+        if owner == channel {
+            let _ = state.sync_active_ids.remove(removed.sync_id)
+        }
+    }
+}
+
+priv fn sync_retire_if_committed(mut state: Win32uCoreState, channel: u32, current_batch: u32) {
+    let .Some(slot) = state.sync_by_channel.lookup(channel) else { return }
+    if !slot.in_flight && slot.batch_id != current_batch {
+        sync_remove_channel(mut state, channel)
+    }
+}
+
+/// Cross-slice hook called when a DirectComposition channel is destroyed (`composition.rs`).
+pub fn cross_retire_channel(mut state: Win32uCoreState, channel: u32) {
+    if state.destroyed || channel == 0u32 { return }
+    sync_remove_channel(mut state, channel)
+}
+
+/// Cross-slice hook called when a DirectComposition channel commits a batch.
+pub fn cross_on_channel_commit(mut state: Win32uCoreState, channel: u32) needs { Win32uCoreHost } {
+    if state.destroyed || channel == 0u32 { return }
+    if Win32uCoreHost.composition_channel_batch_id(channel) is .Some(batch) {
+        sync_retire_if_committed(mut state, channel, batch)
+    }
+}
+
+priv fn sync_prune_dead(mut state: Win32uCoreState) needs { Win32uCoreHost } {
+    let stale: Vec<(u32, u32)> = []
+    for cid in state.sync_by_channel.keys_view() {
+        let .Some(slot) = state.sync_by_channel.lookup(cid) else { continue }
+        if !slot.in_flight {
+            stale.push((cid, slot.batch_id))
+        }
+    }
+    for i in 0u64..stale.len() {
+        let (cid, expected_batch) = stale[i]
+        let live = Win32uCoreHost.composition_channel_batch_id(cid)
+        let same = if live is .Some(b) { b == expected_batch } else { false }
+        if !same {
+            if state.sync_by_channel.lookup(cid) is .Some(slot) {
+                if !slot.in_flight && slot.batch_id == expected_batch {
+                    sync_remove_channel(mut state, cid)
+                }
+            }
+        }
+    }
+}
+
+priv fn fn_nt_dcomp_synchronize(
+    mut state: Win32uCoreState,
+    channel: u32,
+    out_sync_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if channel == 0u32 { return NT_ACCESS_DENIED }
+    let .Some(batch_id) = Win32uCoreHost.composition_channel_batch_id(channel) else {
+        return NT_ACCESS_DENIED
+    }
+    sync_retire_if_committed(mut state, channel, batch_id)
+    if state.sync_by_channel.contains(channel) {
+        return NT_ACCESS_DENIED
+    }
+    let need_prune = state.sync_by_channel.len() >= SYNC_PRUNE_THRESHOLD
+    if out_sync_va == 0u64 { return NT_INVALID_PARAMETER }
+    if !valid_io(out_sync_va, 8u64, true) { return NT_ACCESS_VIOLATION }
+    if need_prune { sync_prune_dead(mut state) }
+    let .Some(current_batch) = Win32uCoreHost.composition_channel_batch_id(channel) else {
+        return NT_ACCESS_DENIED
+    }
+    sync_retire_if_committed(mut state, channel, current_batch)
+    if state.sync_by_channel.contains(channel) { return NT_ACCESS_DENIED }
+    if state.sync_by_channel.len() >= SYNC_MAX_TRACKED_CHANNELS { return NT_NO_MEMORY }
+    let sync_id = sync_alloc_id(mut state)
+    state.sync_by_channel.insert(channel, ChannelSyncSlot { batch_id: current_batch, sync_id, in_flight: true })
+    state.sync_active_ids.insert(sync_id, channel)
+    let copy_ok = valid_io(out_sync_va, 8u64, true) && wr_u64(out_sync_va, sync_id)
+    if !copy_ok {
+        if state.sync_by_channel.lookup(channel) is .Some(slot) {
+            if slot.in_flight && slot.sync_id == sync_id {
+                sync_remove_channel(mut state, channel)
+            }
+        }
+        return NT_ACCESS_VIOLATION
+    }
+    let live_batch = Win32uCoreHost.composition_channel_batch_id(channel)
+    if state.sync_by_channel.lookup(channel) is .Some(slot) {
+        if slot.in_flight && slot.sync_id == sync_id {
+            let same = if live_batch is .Some(b) { b == current_batch } else { false }
+            if same {
+                state.sync_by_channel.insert(channel, ChannelSyncSlot { batch_id: current_batch, sync_id, in_flight: false })
+            } else {
+                sync_remove_channel(mut state, channel)
+            }
+        }
+    }
+    NT_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `proc68.rs` — NtUserCheckProcessForClipboardAccess
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_check_process_for_clipboard_access(
+    pid: u32,
+    allowed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let cur_pid = Win32uCoreHost.current_pid()
+    if pid == 0u32 || pid != cur_pid {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let permitted = if Win32uCoreHost.is_debugger_present() {
+        true
+    } else {
+        let fg = Win32uCoreHost.foreground_window()
+        if fg == 0u64 {
+            false
+        } else {
+            match Win32uCoreHost.window_snap(fg) {
+                .Some(w) => !w.destroying
+                .None => false
+            }
+        }
+    }
+    if !valid_guest(allowed_va, 4u64, true) {
+        return WIN_FALSE
+    }
+    if !wr_u32(allowed_va, if permitted { 1u32 } else { 0u32 }) {
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `touch73.rs` — Synthetic pointer device injection syscalls (3 exports)
+// ---------------------------------------------------------------------------
+
+priv const TOUCH_PT_TOUCH: u32 = 2u32
+priv const TOUCH_PT_PEN: u32 = 3u32
+priv const TOUCH_PT_TOUCHPAD: u32 = 5u32
+priv const TOUCH_FEEDBACK_DEFAULT: u32 = 1u32
+priv const TOUCH_FEEDBACK_INDIRECT: u32 = 2u32
+priv const TOUCH_FEEDBACK_NONE: u32 = 3u32
+priv const TOUCH_FLAG_CUSTOM_DIMS: u32 = 0x1u32
+priv const TOUCH_FLAG_TOUCHPAD_MASK: u32 = 0x3u32
+
+priv fn touch_create_and_write(
+    pointer_type: u32,
+    max_count: u32,
+    visual_mode: u32,
+    hmonitor: u64,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if visual_mode == TOUCH_FEEDBACK_INDIRECT {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if device_va == 0u64 || !valid_guest(device_va, 8u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if hmonitor != 0u64 {
+        let monitors = Win32uCoreHost.monitor_list(false)
+        if monitors.len() != 1u64 {
+            return fail_bool(ERR_NOT_SUPPORTED)
+        }
+    }
+    let handle = ext3(
+        .User32,
+        "CreateSyntheticPointerDevice",
+        ret_u32(pointer_type),
+        ret_u32(max_count),
+        ret_u32(visual_mode),
+        0u64,
+    )
+    if handle == 0u64 { return WIN_FALSE }
+    if !valid_io(device_va, 8u64, true) || !wr_u64(device_va, handle) {
+        let _ = ext1(.User32, "DestroySyntheticPointerDevice", handle, 0u64)
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_create_synthetic_pointer_device2(
+    info_va: u64,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !Win32uCoreHost.on_interactive_station() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if info_va == 0u64 || !valid_guest(info_va, 0x28u64, false) || !valid_io(info_va, 0x28u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(raw) = rd_bytes(info_va, 0x28u64) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let rv = raw.view_of()
+    let pointer_type = le_u32(rv, 0x00u64)
+    let max_count = le_u32(rv, 0x04u64)
+    let visual_mode = le_u32(rv, 0x08u64)
+    let hmonitor = le_u64(rv, 0x10u64)
+    let dim_x = le_u32(rv, 0x18u64)
+    let dim_y = le_u32(rv, 0x1Cu64)
+    let flags = le_u32(rv, 0x20u64)
+    if (flags & TOUCH_FLAG_CUSTOM_DIMS) != 0u32 {
+        if dim_x == 0u32 || dim_y == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    } else if dim_x != 0u32 || dim_y != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let allowed_flags = if pointer_type == TOUCH_PT_TOUCHPAD {
+        TOUCH_FLAG_TOUCHPAD_MASK
+    } else {
+        TOUCH_FLAG_CUSTOM_DIMS
+    }
+    if (flags & allowed_flags) != flags { return fail_bool(ERR_INVALID_PARAMETER) }
+    match pointer_type {
+        2u32 => {
+            if max_count < 1u32 || max_count > 256u32
+                || visual_mode < TOUCH_FEEDBACK_DEFAULT || visual_mode > TOUCH_FEEDBACK_NONE
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if hmonitor != 0u64 && Win32uCoreHost.monitor_dpi_for_monitor(hmonitor).is_none() {
+                return fail_bool(ERR_INVALID_MONITOR_HANDLE)
+            }
+        }
+        3u32 => {
+            if max_count != 1u32
+                || visual_mode < TOUCH_FEEDBACK_DEFAULT || visual_mode > TOUCH_FEEDBACK_NONE
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if hmonitor != 0u64 && Win32uCoreHost.monitor_dpi_for_monitor(hmonitor).is_none() {
+                return fail_bool(ERR_INVALID_MONITOR_HANDLE)
+            }
+        }
+        5u32 => {
+            if max_count < 1u32 || max_count > 5u32
+                || visual_mode != TOUCH_FEEDBACK_NONE || hmonitor != 0u64
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            return fail_bool(ERR_NOT_SUPPORTED)
+        }
+        _ => { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    if (flags & TOUCH_FLAG_CUSTOM_DIMS) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    touch_create_and_write(pointer_type, max_count, visual_mode, hmonitor, device_va)
+}
+
+priv fn fn_nt_user_initialize_pointer_device_injection_ex(
+    pointer_type: u32,
+    max_count: u32,
+    hmonitor: u64,
+    visual_mode: u32,
+    flags: u32,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !Win32uCoreHost.on_interactive_station() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    match pointer_type {
+        2u32 => {
+            if max_count < 1u32 || max_count > 256u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+        }
+        3u32 => {
+            if max_count != 1u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+        }
+        _ => { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    if visual_mode < TOUCH_FEEDBACK_DEFAULT || visual_mode > TOUCH_FEEDBACK_NONE {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if hmonitor != 0u64 && Win32uCoreHost.monitor_dpi_for_monitor(hmonitor).is_none() {
+        return fail_bool(ERR_INVALID_MONITOR_HANDLE)
+    }
+    if flags != 0u32 { return fail_bool(ERR_NOT_SUPPORTED) }
+    touch_create_and_write(pointer_type, max_count, visual_mode, hmonitor, device_va)
+}
+
+priv fn fn_nt_user_initialize_pointer_device_injection(
+    pointer_type: u32,
+    max_count: u32,
+    hmonitor: u64,
+    visual_mode: u32,
+    device_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    fn_nt_user_initialize_pointer_device_injection_ex(
+        pointer_type, max_count, hmonitor, visual_mode, 0u32, device_va,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `transition301.rs` — NtUserGetWindowCompositionInfo / SetWindowCompositionTransition
+// ---------------------------------------------------------------------------
+
+priv const WS_CHILD_BIT: u32 = 0x4000_0000u32
+priv const WS_EX_LAYERED_BIT: u32 = 0x0008_0000u32
+priv const WCI_SIZE: u64 = 0x28u64
+priv const WCI_FLAG_MASK: u32 = 0x0001_FFFFu32
+
+priv fn fn_nt_user_set_window_composition_transition(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hwnd = a.rcx
+    let target = a.u32(1u64)
+    let start = a.r8
+    let start_clip = a.r9
+    let end_r = a.arg(4u64)
+    let end_clip = a.arg(5u64)
+    let aux = a.arg(6u64)
+    let saved = get_last_error()
+    let .Some(win) = Win32uCoreHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if (start == 0u64 && start_clip != 0u64) || (end_r == 0u64 && end_clip != 0u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let ptrs: [u64; 5] = [start, start_clip, end_r, end_clip, aux]
+    for i in 0u64..5u64 {
+        let p = ptrs[i]
+        if p == 0u64 { continue }
+        if p <= 0xFFFFu64 || !valid_io(p, 16u64, false) || rd_bytes(p, 16u64).is_none() {
+            return fail_bool(ERR_NOACCESS)
+        }
+    }
+    if !win.is_top_level {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let comp_on = Win32uCoreHost.dwm_composition_enabled() ?? false
+    if comp_on && win.on_default_desktop {
+        if Win32uCoreHost.dwm_set_tab_target(hwnd, target) is .Err(code) {
+            return fail_bool(code)
+        }
+    }
+    set_last_error(saved)
+    WIN_TRUE
+}
+
+priv fn resolve_composition_target(hwnd: u64) -> Option<WindowInfoSnap> needs { Win32uCoreHost } {
+    let desktop = Win32uCoreHost.desktop_hwnd()
+    if hwnd == 0u64 || hwnd == desktop { return .None }
+    let win = Win32uCoreHost.dwm_is_live_window(hwnd)?
+    if win.message_only || win.destroying { return .None }
+    if (win.style & WS_CHILD_BIT) == 0u32 { return .Some(win) }
+    if (win.exstyle & WS_EX_LAYERED_BIT) == 0u32 { return .None }
+    let prev = hwnd
+    let parent = win.parent
+    for _ in 0u64..64u64 {
+        if parent == 0u64 || parent == desktop || parent == prev { return .None }
+        let anc = Win32uCoreHost.window_snap(parent)?
+        if anc.message_only || anc.destroying { return .None }
+        if (anc.style & WS_CHILD_BIT) == 0u32 { return .Some(win) }
+        prev = parent
+        parent = anc.parent
+    }
+    .None
+}
+
+priv fn fn_nt_user_get_window_composition_info(
+    hwnd: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if info_va <= 0xFFFFu64 || (info_va & 3u64) != 0u64 || !valid_io(info_va, WCI_SIZE, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(win) = resolve_composition_target(hwnd) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let attrs: [u32; 11] = [4u32, 6u32, 7u32, 12u32, 10u32, 3u32, 11u32, 13u32, 15u32, 16u32, 20u32]
+    let bits: [u32; 11] = [
+        2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 512u32, 1024u32, 4096u32, 32768u32, 65536u32,
+    ]
+    let flags = 0u32
+    for i in 0u64..11u64 {
+        if Win32uCoreHost.dwm_composition_attr(hwnd, attrs[i]) != 0u32 {
+            flags = flags | bits[i]
+        }
+    }
+    if Win32uCoreHost.focus301_video_overlay_active(hwnd) {
+        flags = flags | 128u32
+    }
+    let nc_policy = Win32uCoreHost.dwm_composition_attr(hwnd, 2u32)
+    let (a0, a1, a2, a3) = Win32uCoreHost.dwm_get_accent(hwnd)
+    let .Some(live) = resolve_composition_target(hwnd) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if live.identity != win.identity {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let buf = Vec.zeroed_u8(WCI_SIZE)
+    put_le_u32(mut buf.view_of_mut(), 0x00u64, flags & WCI_FLAG_MASK)
+    put_le_u32(mut buf.view_of_mut(), 0x04u64, nc_policy)
+    put_le_u32(mut buf.view_of_mut(), 0x08u64, a0)
+    put_le_u32(mut buf.view_of_mut(), 0x0Cu64, a1)
+    put_le_u32(mut buf.view_of_mut(), 0x10u64, a2)
+    put_le_u32(mut buf.view_of_mut(), 0x14u64, a3)
+    put_le_u64(mut buf.view_of_mut(), 0x18u64, 0u64)
+    if !wr_bytes(info_va, buf.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `user66.rs` — NtUserGetInputLocaleInfo
+// ---------------------------------------------------------------------------
+
+priv const INPUT_LOCALE_INFO_SIZE: u64 = 0x40u64
+priv const DEFAULT_US_HKL: u64 = 0x0409_0409u64
+
+priv fn resolve_input_hkl(hkl: u64) -> Option<u64> needs { Win32uCoreHost } {
+    if hkl == 0u64 {
+        let active = Win32uCoreHost.keyboard_layout_active()
+        return if active != 0u64 { .Some(active) } else { .None }
+    }
+    let list = Win32uCoreHost.keyboard_layout_list()
+    if list.is_empty() { return .None }
+    if hkl == 1u64 {
+        let active = Win32uCoreHost.keyboard_layout_active()
+        let idx = 0u64
+        for i in 0u64..list.len() {
+            if list[i] == active {
+                idx = i
+                break
+            }
+        }
+        return .Some(list[(idx + 1u64) % list.len()])
+    }
+    let raw = (hkl & 0xFFFF_FFFFu64).to_u32()
+    let sext = raw.cast_signed().to_i64().cast_unsigned()
+    if hkl != raw.to_u64() && hkl != sext { return .None }
+    if (raw & 0xFFFF_0000u32) == 0u32 {
+        let lang = (raw & 0xFFFFu32).to_u16()
+        for i in 0u64..list.len() {
+            if (list[i] & 0xFFFFu64).to_u16() == lang { return .Some(list[i]) }
+        }
+        return .None
+    }
+    for i in 0u64..list.len() {
+        if (list[i] & 0xFFFF_FFFFu64).to_u32() == raw { return .Some(list[i]) }
+    }
+    .None
+}
+
+priv fn fn_nt_user_get_input_locale_info(
+    hkl: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(resolved_hkl) = resolve_input_hkl(hkl) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if info_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !valid_guest(info_va, INPUT_LOCALE_INFO_SIZE, true) || !valid_io(info_va, 4u64, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(hdr) = rd_u32(info_va) else { return fail_bool(ERR_NOACCESS) }
+    if hdr != 0x40u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let dw_klid = if resolved_hkl == DEFAULT_US_HKL {
+        0x0409u32
+    } else {
+        (resolved_hkl & 0xFFFF_FFFFu64).to_u32()
+    }
+    let lang_id = (resolved_hkl & 0xFFFFu64).to_u16()
+    let saved_err = get_last_error()
+    let acp = Win32uCoreHost.locale_default_acp(lang_id)
+    let (code_page, font_sigs, base_charset) = if acp != 0u32 {
+        Win32uCoreHost.translate_charset_info_acp(acp) ?? (0u32, 1u32, 0u32)
+    } else {
+        (0u32, 1u32, 0u32)
+    }
+    let mod_name_opt = Win32uCoreHost.module_file_name_w(0u64)
+    set_last_error(saved_err)
+    let buf = Vec.zeroed_u8(INPUT_LOCALE_INFO_SIZE)
+    put_le_u32(mut buf.view_of_mut(), 0x00u64, 0x40u32)
+    put_le_u32(mut buf.view_of_mut(), 0x04u64, 0u32)
+    put_le_u64(mut buf.view_of_mut(), 0x08u64, resolved_hkl)
+    put_le_u32(mut buf.view_of_mut(), 0x10u64, dw_klid)
+    put_le_u32(mut buf.view_of_mut(), 0x14u64, code_page & 0xFFFFu32)
+    put_le_u32(mut buf.view_of_mut(), 0x18u64, font_sigs)
+    put_le_u32(mut buf.view_of_mut(), 0x1Cu64, base_charset)
+    if mod_name_opt is .Some(mod_path) {
+        let units = win32_rt_base.utf8_to_utf16_units(mod_path)
+        let start = 0u64
+        for i in 0u64..units.len() {
+            if units[i] == 92u16 || units[i] == 47u16 { start = i + 1u64 }
+        }
+        let copy_len = min_u64(sat_sub_u64(units.len(), start), 15u64)
+        for i in 0u64..copy_len {
+            put_le_u16(mut buf.view_of_mut(), 0x20u64 + i * 2u64, units[start + i])
+        }
+    }
+    if !valid_io(info_va, INPUT_LOCALE_INFO_SIZE, true) || !wr_bytes(info_va, buf.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `windows52.rs` — NtUserUpdatePerUserSystemParameters
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_update_per_user_system_parameters(
+    reserved: u32,
+    enable: i32,
+) -> i32 needs { Win32uCoreHost } {
+    let r = ext2(.User32, "UpdatePerUserSystemParameters", ret_u32(reserved), ret_i32(enable), 0u64)
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}

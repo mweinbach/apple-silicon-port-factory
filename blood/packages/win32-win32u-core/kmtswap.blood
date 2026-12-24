@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/kmtswap.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec / include/ntstatus.h (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local WDDM indirect / shared swapchain NT object syscalls (`kmtswap.rs`, 9 exports).
+namespace win32_win32u_core
+
+priv const SWAP_GENERIC_ALL: u32 = 0x1000_0000u32
+priv const SWAP_MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const SWAP_STANDARD_RIGHTS_ALL: u32 = 0x001F_0000u32
+priv const SWAP_MAX_SURFACES: u64 = 128u64
+priv const SWAP_MAX_METADATA_SIZE: u64 = 1048576u64
+
+priv const BUF_FREE: u32 = 0u32
+priv const BUF_ACQ_PROD: u32 = 1u32
+priv const BUF_QUEUED: u32 = 2u32
+priv const BUF_ACQ_CONS: u32 = 3u32
+
+priv fn swap_queue_pop_front(mut q: Vec<u64>) -> Option<u64> {
+    if q.is_empty() { return .None }
+    let first = q[0u64]
+    let next = Vec.with_capacity<u64>(q.len() - 1u64)
+    for i in 1u64..q.len() { next.push(q[i]) }
+    q = move next
+    .Some(first)
+}
+
+priv fn swap_queue_remove(mut q: Vec<u64>, val: u64) {
+    let next: Vec<u64> = []
+    for i in 0u64..q.len() {
+        if q[i] != val { next.push(q[i]) }
+    }
+    q = move next
+}
+
+priv fn swap_trim_trailing(mut sc: SwapChainObj) {
+    while !sc.surfaces.is_empty() {
+        let last = sc.surfaces.len() - 1u64
+        let is_empty = match sc.surfaces.get_view(last) {
+            .Some(s) => !s.present
+            .None => true
+        }
+        if !is_empty { break }
+        let _ = (try sc.surfaces.pop()).is_ok()
+    }
+}
+
+priv fn swap_sync_events(sc: SwapChainObj) needs { Win32uCoreHost } {
+    if sc.abandoned {
+        if sc.has_producer && sc.producer.available_event != 0u64 {
+            Win32uCoreHost.event_set(sc.producer.available_event)
+        }
+        if sc.has_consumer && sc.consumer.available_event != 0u64 {
+            Win32uCoreHost.event_set(sc.consumer.available_event)
+        }
+        return
+    }
+    if sc.has_producer && sc.producer.available_event != 0u64 {
+        let ready = !sc.free_queue.is_empty() || (!sc.producer.fail_if_busy && !sc.ready_queue.is_empty())
+        if ready { Win32uCoreHost.event_set(sc.producer.available_event) }
+        else { Win32uCoreHost.event_reset(sc.producer.available_event) }
+    }
+    if sc.has_consumer && sc.consumer.available_event != 0u64 {
+        if !sc.ready_queue.is_empty() { Win32uCoreHost.event_set(sc.consumer.available_event) }
+        else { Win32uCoreHost.event_reset(sc.consumer.available_event) }
+    }
+}
+
+priv fn swap_has_surface_obj(sc: SwapChainObj, obj_id: u64) -> bool {
+    for i in 0u64..sc.surfaces.len() {
+        if sc.surfaces.get_view(i) is .Some(s) {
+            if s.present && s.object_id == obj_id { return true }
+        }
+    }
+    false
+}
+
+priv fn swap_lookup_id(handle: u64) -> Result<u64, i32> needs { Win32uCoreHost } {
+    match Win32uCoreHost.nt_lookup_object(handle) {
+        .Missing => .Err(NT_INVALID_HANDLE)
+        .DxgkSharedSwapChain { object_id } => .Ok(object_id)
+        _ => .Err(NT_OBJECT_TYPE_MISMATCH)
+    }
+}
+
+priv fn swap_lookup_opt_event(handle: u64) -> Result<u64, i32> needs { Win32uCoreHost } {
+    if handle == 0u64 { return .Ok(0u64) }
+    match Win32uCoreHost.nt_lookup_object(handle) {
+        .Missing => .Err(NT_INVALID_HANDLE)
+        .Event => .Ok(handle)
+        _ => .Err(NT_OBJECT_TYPE_MISMATCH)
+    }
+}
+
+priv fn swap_validate_surface(device: u32, handle: u64) -> Result<u64, i32> needs { Win32uCoreHost } {
+    let obj_id = match Win32uCoreHost.nt_lookup_object(handle) {
+        .Missing => { return .Err(NT_INVALID_HANDLE) }
+        .DxgkSharedResource { object_id } => object_id
+        _ => { return .Err(NT_OBJECT_TYPE_MISMATCH) }
+    }
+    let st = Win32uCoreHost.kmt_validate_shared_surface(device, handle)
+    if st != NT_SUCCESS { return .Err(st) }
+    .Ok(obj_id)
+}
+
+priv fn swap_capture_metadata(
+    data_va: u64,
+    size: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if size == 0u32 { return .Ok([]) }
+    let len = size.to_u64()
+    if len > SWAP_MAX_METADATA_SIZE { return .Err(NT_NO_MEMORY) }
+    if !kmt_packet_ok(data_va, len, false) { return .Err(NT_INVALID_PARAMETER) }
+    let .Some(bytes) = rd_bytes(data_va, len) else { return .Err(NT_INVALID_PARAMETER) }
+    .Ok(move bytes)
+}
+
+priv fn swap_release_held(
+    mut sc: SwapChainObj,
+    is_producer: bool,
+    move metadata: Vec<u8>,
+) -> i32 needs { Win32uCoreHost } {
+    if is_producer && !sc.has_producer { return NT_INVALID_PARAMETER }
+    if !is_producer && !sc.has_consumer { return NT_INVALID_PARAMETER }
+    let ep = if is_producer { sc.producer } else { sc.consumer }
+    if !ep.has_acquired { return NT_INVALID_PARAMETER }
+    let idx = ep.acquired
+    let .Some(slot_v) = sc.surfaces.get_view(idx) else { return NT_INVALID_PARAMETER }
+    if !slot_v.present { return NT_INVALID_PARAMETER }
+    let expected = if is_producer { BUF_ACQ_PROD } else { BUF_ACQ_CONS }
+    if slot_v.state != expected { return NT_INVALID_PARAMETER }
+    let obj_id = slot_v.object_id
+    let new_state = if is_producer { BUF_QUEUED } else { BUF_FREE }
+    let _ = std.mem.replace(mut sc.surfaces[idx], SwapSurfaceSlot {
+        present: true, object_id: obj_id, state: new_state, metadata: move metadata,
+    })
+    if is_producer {
+        sc.ready_queue.push(idx)
+        sc.producer.has_acquired = false
+        sc.producer.acquired = 0u64
+    } else {
+        sc.free_queue.push(idx)
+        sc.consumer.has_acquired = false
+        sc.consumer.acquired = 0u64
+    }
+    swap_sync_events(sc)
+    NT_SUCCESS
+}
+
+/// Lifecycle hook called when an NT handle to `DxgkSharedSwapChainObject` is duplicated/opened.
+pub fn swapchain_on_handle_open(mut state: Win32uCoreState, object_id: u64) {
+    if state.destroyed { return }
+    let .Some(sc) = state.swapchains.remove(object_id) else { return }
+    sc.open_count += 1u64
+    state.swapchains.insert(object_id, move sc)
+}
+
+/// Lifecycle hook called when an NT handle to `DxgkSharedSwapChainObject` is closed.
+pub fn swapchain_on_handle_close(mut state: Win32uCoreState, object_id: u64) needs { Win32uCoreHost } {
+    if state.destroyed { return }
+    let .Some(sc) = state.swapchains.remove(object_id) else { return }
+    if sc.open_count <= 1u64 {
+        if sc.name is .Some(n) {
+            Win32uCoreHost.nt_unregister_named_object(n, object_id)
+        }
+        return
+    }
+    sc.open_count -= 1u64
+    state.swapchains.insert(object_id, move sc)
+}
+
+priv fn fn_nt_gdi_dd_ddi_create_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 56u64, true) { return NT_INVALID_PARAMETER }
+    let is_producer = (rd_i32(p_va) ?? 0i32) != 0i32
+    let device = rd_u32(p_va + 4u64) ?? 0u32
+    let attrs_va = rd_u64(p_va + 8u64) ?? 0u64
+    let access = rd_u32(p_va + 16u64) ?? 0u32
+    let surf_count = (rd_u32(p_va + 20u64) ?? 0u32).to_u64()
+    let surf_ptr = rd_u64(p_va + 24u64) ?? 0u64
+    let fail_if_busy = (rd_i32(p_va + 32u64) ?? 0i32) != 0i32
+    let event_h = rd_u64(p_va + 40u64) ?? 0u64
+    if access == 0u32 { return NT_ACCESS_DENIED }
+    if surf_count > SWAP_MAX_SURFACES { return NT_NO_MEMORY }
+    let luid = match Win32uCoreHost.kmt_device_luid(device) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let avail_ev = match swap_lookup_opt_event(event_h) {
+        .Ok(e) => e
+        .Err(st) => { return st }
+    }
+    let attrs = match Win32uCoreHost.kmt_parse_object_attributes(attrs_va) {
+        .Ok(v) => move v
+        .Err(st) => { return st }
+    }
+    if (attrs.flags & 0x42u32) != attrs.flags { return NT_NOT_SUPPORTED }
+    let surfaces: Vec<SwapSurfaceSlot> = []
+    let free_q: Vec<u64> = []
+    if surf_count != 0u64 {
+        if surf_ptr == 0u64 { return NT_INVALID_PARAMETER }
+        let .Some(tbytes) = checked_mul64(surf_count, 8u64) else { return NT_INVALID_PARAMETER }
+        if !kmt_packet_ok(surf_ptr, tbytes, false) || ranges_overlap(p_va, 56u64, surf_ptr, tbytes) {
+            return NT_INVALID_PARAMETER
+        }
+        let seen_ids = Set.new<u64>()
+        for idx in 0u64..surf_count {
+            let sh = rd_u64(surf_ptr + idx * 8u64) ?? 0u64
+            let oid = match swap_validate_surface(device, sh) {
+                .Ok(o) => o
+                .Err(st) => { return st }
+            }
+            if !seen_ids.insert(oid) { return NT_INVALID_PARAMETER }
+            surfaces.push(SwapSurfaceSlot { present: true, object_id: oid, state: BUF_FREE, metadata: [] })
+            free_q.push(idx)
+        }
+    }
+    if attrs.name is .Some(n) {
+        if !(Win32uCoreHost.nt_lookup_named_object(n) is .Missing) {
+            return NT_OBJECT_NAME_COLLISION
+        }
+    }
+    let obj_id = state.swap_next_id
+    state.swap_next_id = wrap_add_u64(obj_id, 1u64)
+    if state.swap_next_id == 0u64 { state.swap_next_id = 1u64 }
+    let h_flags = if (attrs.flags & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let .Some(handle) = Win32uCoreHost.nt_insert_handle(.DxgkSharedSwapChain { object_id: obj_id }, h_flags) else {
+        return NT_NO_MEMORY
+    }
+    if attrs.name is .Some(n) {
+        if Win32uCoreHost.nt_insert_named_object(n, .DxgkSharedSwapChain { object_id: obj_id }) is .Err(st) {
+            Win32uCoreHost.nt_close_handle(handle)
+            return st
+        }
+    }
+    let ep = SwapEndpoint { device, fail_if_busy, available_event: avail_ev, has_acquired: false, acquired: 0u64 }
+    let sc = SwapChainObj {
+        id: obj_id
+        luid
+        access: access | SWAP_STANDARD_RIGHTS_ALL
+        name: clone_opt_str(attrs.name)
+        open_count: 1u64
+        abandoned: false
+        has_producer: is_producer
+        producer: if is_producer { ep } else { SwapEndpoint {} }
+        has_consumer: !is_producer
+        consumer: if !is_producer { ep } else { SwapEndpoint {} }
+        surfaces: move surfaces
+        free_queue: move free_q
+        ready_queue: []
+        global_metadata: []
+    }
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    let _ = wr_u64(p_va + 48u64, handle)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_open_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 64u64, true) { return NT_INVALID_PARAMETER }
+    let in_handle = rd_u64(p_va) ?? 0u64
+    let attrs_va = rd_u64(p_va + 8u64) ?? 0u64
+    let is_producer = (rd_i32(p_va + 16u64) ?? 0i32) != 0i32
+    let device = rd_u32(p_va + 20u64) ?? 0u32
+    let fail_if_busy = (rd_i32(p_va + 24u64) ?? 0i32) != 0i32
+    let desired_access = rd_u32(p_va + 28u64) ?? 0u32
+    let desired_tex = rd_u32(p_va + 32u64) ?? 0u32
+    let event_h = rd_u64(p_va + 40u64) ?? 0u64
+    let surf_cap = (rd_u32(p_va + 48u64) ?? 0u32).to_u64()
+    let out_surfaces = rd_u64(p_va + 56u64) ?? 0u64
+    if (in_handle == 0u64) == (attrs_va == 0u64) { return NT_INVALID_PARAMETER }
+    if surf_cap != 0u64 && out_surfaces == 0u64 { return NT_INVALID_PARAMETER }
+    if desired_access == 0u32 || desired_tex == 0u32 { return NT_ACCESS_DENIED }
+    let luid = match Win32uCoreHost.kmt_device_luid(device) {
+        .Ok(l) => l
+        .Err(st) => { return st }
+    }
+    let avail_ev = match swap_lookup_opt_event(event_h) {
+        .Ok(e) => e
+        .Err(st) => { return st }
+    }
+    let open_by_name = in_handle == 0u64
+    let name_flags = 0u32
+    let obj_id = if !open_by_name {
+        match swap_lookup_id(in_handle) {
+            .Ok(id) => id
+            .Err(st) => { return st }
+        }
+    } else {
+        let attrs = match Win32uCoreHost.kmt_parse_object_attributes(attrs_va) {
+            .Ok(v) => move v
+            .Err(st) => { return st }
+        }
+        if (attrs.flags & 0x42u32) != attrs.flags { return NT_NOT_SUPPORTED }
+        let .Some(name) = attrs.name else { return NT_INVALID_PARAMETER }
+        name_flags = attrs.flags
+        match Win32uCoreHost.nt_lookup_named_object(name) {
+            .Missing => { return NT_OBJECT_NAME_NOT_FOUND }
+            .DxgkSharedSwapChain { object_id } => object_id
+            _ => { return NT_OBJECT_TYPE_MISMATCH }
+        }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if (sc.access & SWAP_GENERIC_ALL) == 0u32 && (desired_access & (sc.access | SWAP_MAXIMUM_ALLOWED)) != desired_access {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ACCESS_DENIED
+    }
+    if sc.luid != luid {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if (is_producer && sc.has_producer) || (!is_producer && sc.has_consumer) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ACCESS_DENIED
+    }
+    let needed = sc.surfaces.len()
+    if surf_cap < needed {
+        state.swapchains.insert(obj_id, move sc)
+        let _ = wr_u32(p_va + 48u64, needed.to_u32())
+        return NT_BUFFER_TOO_SMALL
+    }
+    if needed != 0u64 {
+        let .Some(obytes) = checked_mul64(needed, 8u64) else {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        if out_surfaces == 0u64 || !valid_guest(out_surfaces, obytes, true) || ranges_overlap(p_va, 64u64, out_surfaces, obytes) {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+    }
+    let h_flags = if open_by_name && (name_flags & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let opened: Vec<u64> = []
+    for i in 0u64..needed {
+        let slot_present = match sc.surfaces.get_view(i) {
+            .Some(s) => s.present
+            .None => false
+        }
+        if !slot_present {
+            opened.push(0u64)
+            continue
+        }
+        let .Some(s) = sc.surfaces.get_view(i) else { continue }
+        let .Some(h) = Win32uCoreHost.nt_insert_handle(.DxgkSharedResource { object_id: s.object_id }, h_flags) else {
+            for k in 0u64..opened.len() { if opened[k] != 0u64 { Win32uCoreHost.nt_close_handle(opened[k]) } }
+            state.swapchains.insert(obj_id, move sc)
+            return NT_NO_MEMORY
+        }
+        let vst = Win32uCoreHost.kmt_validate_shared_surface(device, h)
+        if vst != NT_SUCCESS {
+            Win32uCoreHost.nt_close_handle(h)
+            for k in 0u64..opened.len() { if opened[k] != 0u64 { Win32uCoreHost.nt_close_handle(opened[k]) } }
+            state.swapchains.insert(obj_id, move sc)
+            return vst
+        }
+        opened.push(h)
+    }
+    if open_by_name {
+        let .Some(new_h) = Win32uCoreHost.nt_insert_handle(.DxgkSharedSwapChain { object_id: obj_id }, h_flags) else {
+            for k in 0u64..opened.len() { if opened[k] != 0u64 { Win32uCoreHost.nt_close_handle(opened[k]) } }
+            state.swapchains.insert(obj_id, move sc)
+            return NT_NO_MEMORY
+        }
+        sc.open_count += 1u64
+        let _ = wr_u64(p_va, new_h)
+    }
+    let ep = SwapEndpoint { device, fail_if_busy, available_event: avail_ev, has_acquired: false, acquired: 0u64 }
+    if is_producer { sc.has_producer = true; sc.producer = ep }
+    else { sc.has_consumer = true; sc.consumer = ep }
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    for i in 0u64..opened.len() {
+        let _ = wr_u64(out_surfaces + i * 8u64, opened[i])
+    }
+    let _ = wr_u32(p_va + 48u64, needed.to_u32())
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_add_surface_to_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 32u64, true) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let surf_h = rd_u64(p_va + 16u64) ?? 0u64
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if (is_producer && !sc.has_producer) || (!is_producer && !sc.has_consumer) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let device = if is_producer { sc.producer.device } else { sc.consumer.device }
+    let surf_oid = match swap_validate_surface(device, surf_h) {
+        .Ok(o) => o
+        .Err(st) => {
+            state.swapchains.insert(obj_id, move sc)
+            return st
+        }
+    }
+    if swap_has_surface_obj(sc, surf_oid) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let found_empty: Option<u64> = .None
+    for i in 0u64..sc.surfaces.len() {
+        if sc.surfaces.get_view(i) is .Some(s) {
+            if !s.present { found_empty = .Some(i); break }
+        }
+    }
+    let idx = match found_empty {
+        .Some(pos) => {
+            let _ = std.mem.replace(mut sc.surfaces[pos], SwapSurfaceSlot { present: true, object_id: surf_oid, state: BUF_FREE, metadata: [] })
+            pos
+        }
+        .None => {
+            if sc.surfaces.len() >= SWAP_MAX_SURFACES {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_NO_MEMORY
+            }
+            let pos = sc.surfaces.len()
+            sc.surfaces.push(SwapSurfaceSlot { present: true, object_id: surf_oid, state: BUF_FREE, metadata: [] })
+            pos
+        }
+    }
+    sc.free_queue.push(idx)
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    let _ = wr_u32(p_va + 24u64, idx.to_u32())
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_remove_surface_from_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 32u64, false) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let surf_h = rd_u64(p_va + 16u64) ?? 0u64
+    let idx = (rd_u32(p_va + 24u64) ?? 0u32).to_u64()
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let surf_oid = match Win32uCoreHost.nt_lookup_object(surf_h) {
+        .Missing => { return NT_INVALID_HANDLE }
+        .DxgkSharedResource { object_id } => object_id
+        _ => { return NT_OBJECT_TYPE_MISMATCH }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if (is_producer && !sc.has_producer) || (!is_producer && !sc.has_consumer) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let slot_ok = match sc.surfaces.get_view(idx) {
+        .Some(s) => s.present && s.object_id == surf_oid
+        .None => false
+    }
+    if !slot_ok {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let busy = match sc.surfaces.get_view(idx) {
+        .Some(s) => s.state == BUF_ACQ_PROD || s.state == BUF_ACQ_CONS
+        .None => false
+    }
+    if busy {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ALLOCATION_BUSY
+    }
+    swap_queue_remove(mut sc.free_queue, idx)
+    swap_queue_remove(mut sc.ready_queue, idx)
+    let _ = std.mem.replace(mut sc.surfaces[idx], SwapSurfaceSlot { present: false, object_id: 0u64, state: BUF_FREE, metadata: [] })
+    swap_trim_trailing(mut sc)
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_abandon_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 8u64, false) { return NT_INVALID_PARAMETER }
+    let obj_id = match swap_lookup_id(rd_u64(p_va) ?? 0u64) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    sc.abandoned = true
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_unordered_present_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 32u64, false) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let idx = (rd_u32(p_va + 12u64) ?? 0u32).to_u64()
+    let meta_size = rd_u32(p_va + 16u64) ?? 0u32
+    let meta_ptr = rd_u64(p_va + 24u64) ?? 0u64
+    if !is_producer { return NT_INVALID_PARAMETER }
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let metadata = match swap_capture_metadata(meta_ptr, meta_size) {
+        .Ok(m) => move m
+        .Err(st) => { return st }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if !sc.has_producer {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let .Some((s_present, s_oid, s_state)) = (match sc.surfaces.get_view(idx) {
+        .Some(s) => .Some((s.present, s.object_id, s.state))
+        .None => .None
+    }) else {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    if !s_present {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    if s_state == BUF_ACQ_CONS || s_state == BUF_QUEUED {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ALLOCATION_BUSY
+    }
+    if s_state == BUF_ACQ_PROD {
+        if !sc.producer.has_acquired || sc.producer.acquired != idx {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        sc.producer.has_acquired = false
+        sc.producer.acquired = 0u64
+    } else {
+        swap_queue_remove(mut sc.free_queue, idx)
+    }
+    let _ = std.mem.replace(mut sc.surfaces[idx], SwapSurfaceSlot { present: true, object_id: s_oid, state: BUF_QUEUED, metadata: move metadata })
+    sc.ready_queue.push(idx)
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_release_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 24u64, false) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let meta_size = rd_u32(p_va + 12u64) ?? 0u32
+    let meta_ptr = rd_u64(p_va + 16u64) ?? 0u64
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let metadata = match swap_capture_metadata(meta_ptr, meta_size) {
+        .Ok(m) => move m
+        .Err(st) => { return st }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    let st = swap_release_held(mut sc, is_producer, move metadata)
+    state.swapchains.insert(obj_id, move sc)
+    st
+}
+
+priv fn fn_nt_gdi_dd_ddi_acquire_swap_chain(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 48u64, true) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let release_before = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let is_producer = (rd_i32(p_va + 12u64) ?? 0i32) != 0i32
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    let rel_meta: Vec<u8> = []
+    if release_before {
+        let rel_h = rd_u64(p_va + 16u64) ?? 0u64
+        let rel_prod = (rd_i32(p_va + 24u64) ?? 0i32) != 0i32
+        let rel_size = rd_u32(p_va + 28u64) ?? 0u32
+        let rel_ptr = rd_u64(p_va + 32u64) ?? 0u64
+        if rel_h != 0u64 {
+            let rel_oid = match swap_lookup_id(rel_h) {
+                .Ok(id) => id
+                .Err(st) => { return st }
+            }
+            if rel_oid != obj_id || rel_prod != is_producer { return NT_INVALID_PARAMETER }
+        }
+        rel_meta = match swap_capture_metadata(rel_ptr, rel_size) {
+            .Ok(m) => move m
+            .Err(st) => { return st }
+        }
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if (is_producer && !sc.has_producer) || (!is_producer && !sc.has_consumer) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let already = if is_producer { sc.producer.has_acquired } else { sc.consumer.has_acquired }
+    if release_before {
+        if !already {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        let rst = swap_release_held(mut sc, is_producer, move rel_meta)
+        if rst != NT_SUCCESS {
+            state.swapchains.insert(obj_id, move sc)
+            return rst
+        }
+    } else if already {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let picked_idx = 0u64
+    let meta_len = 0u32
+    if is_producer {
+        let reclaimed = false
+        match swap_queue_pop_front(mut sc.free_queue) {
+            .Some(i) => picked_idx = i
+            .None => {
+                if !sc.producer.fail_if_busy {
+                    match swap_queue_pop_front(mut sc.ready_queue) {
+                        .Some(i) => { picked_idx = i; reclaimed = true }
+                        .None => {
+                            swap_sync_events(sc)
+                            state.swapchains.insert(obj_id, move sc)
+                            return NT_ALLOCATION_BUSY
+                        }
+                    }
+                } else {
+                    swap_sync_events(sc)
+                    state.swapchains.insert(obj_id, move sc)
+                    return NT_ALLOCATION_BUSY
+                }
+            }
+        }
+        let .Some(s_oid) = (match sc.surfaces.get_view(picked_idx) {
+            .Some(s) => if s.present { .Some(s.object_id) } else { .None }
+            .None => .None
+        }) else {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        let old = std.mem.replace(mut sc.surfaces[picked_idx], SwapSurfaceSlot { present: true, object_id: s_oid, state: BUF_ACQ_PROD, metadata: [] })
+        let kept = if reclaimed { [] } else { move old.metadata }
+        meta_len = kept.len().to_u32()
+        let _ = std.mem.replace(mut sc.surfaces[picked_idx], SwapSurfaceSlot { present: true, object_id: s_oid, state: BUF_ACQ_PROD, metadata: move kept })
+        sc.producer.has_acquired = true
+        sc.producer.acquired = picked_idx
+    } else {
+        match swap_queue_pop_front(mut sc.ready_queue) {
+            .Some(i) => picked_idx = i
+            .None => {
+                swap_sync_events(sc)
+                state.swapchains.insert(obj_id, move sc)
+                return NT_ALLOCATION_BUSY
+            }
+        }
+        let .Some(s_oid) = (match sc.surfaces.get_view(picked_idx) {
+            .Some(s) => if s.present { .Some(s.object_id) } else { .None }
+            .None => .None
+        }) else {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        let old = std.mem.replace(mut sc.surfaces[picked_idx], SwapSurfaceSlot { present: true, object_id: s_oid, state: BUF_ACQ_CONS, metadata: [] })
+        meta_len = old.metadata.len().to_u32()
+        let _ = std.mem.replace(mut sc.surfaces[picked_idx], SwapSurfaceSlot { present: true, object_id: s_oid, state: BUF_ACQ_CONS, metadata: move old.metadata })
+        sc.consumer.has_acquired = true
+        sc.consumer.acquired = picked_idx
+    }
+    swap_sync_events(sc)
+    state.swapchains.insert(obj_id, move sc)
+    let _ = wr_u32(p_va + 40u64, picked_idx.to_u32())
+    let _ = wr_u32(p_va + 44u64, meta_len)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_ddi_get_set_swap_chain_metadata(
+    mut state: Win32uCoreState,
+    p_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !kmt_packet_ok(p_va, 40u64, true) { return NT_INVALID_PARAMETER }
+    let sc_h = rd_u64(p_va) ?? 0u64
+    let is_set = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
+    let is_producer = (rd_i32(p_va + 12u64) ?? 0i32) != 0i32
+    let is_global = (rd_i32(p_va + 16u64) ?? 0i32) != 0i32
+    let buf_size = rd_u32(p_va + 20u64) ?? 0u32
+    let buf_ptr = rd_u64(p_va + 24u64) ?? 0u64
+    let obj_id = match swap_lookup_id(sc_h) {
+        .Ok(id) => id
+        .Err(st) => { return st }
+    }
+    if is_set {
+        let incoming = match swap_capture_metadata(buf_ptr, buf_size) {
+            .Ok(m) => move m
+            .Err(st) => { return st }
+        }
+        let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+        if sc.abandoned {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_ABANDONED_SWAPCHAIN
+        }
+        if (is_producer && !sc.has_producer) || (!is_producer && !sc.has_consumer) {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        let ep = if is_producer { sc.producer } else { sc.consumer }
+        if is_global {
+            sc.global_metadata = move incoming
+        } else {
+            if !ep.has_acquired {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_INVALID_PARAMETER
+            }
+            let .Some((s_pres, s_oid, s_st)) = (match sc.surfaces.get_view(ep.acquired) {
+                .Some(s) => .Some((s.present, s.object_id, s.state))
+                .None => .None
+            }) else {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_INVALID_PARAMETER
+            }
+            if !s_pres {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_INVALID_PARAMETER
+            }
+            let _ = std.mem.replace(mut sc.surfaces[ep.acquired], SwapSurfaceSlot { present: true, object_id: s_oid, state: s_st, metadata: move incoming })
+        }
+        state.swapchains.insert(obj_id, move sc)
+        let _ = wr_u32(p_va + 32u64, buf_size)
+        return NT_SUCCESS
+    }
+    let .Some(sc) = state.swapchains.remove(obj_id) else { return NT_INVALID_HANDLE }
+    if sc.abandoned {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_ABANDONED_SWAPCHAIN
+    }
+    if (is_producer && !sc.has_producer) || (!is_producer && !sc.has_consumer) {
+        state.swapchains.insert(obj_id, move sc)
+        return NT_INVALID_PARAMETER
+    }
+    let ep = if is_producer { sc.producer } else { sc.consumer }
+    let copy_data: Vec<u8> = if is_global {
+        clone_u8_vec(sc.global_metadata.view_of())
+    } else {
+        if !ep.has_acquired {
+            state.swapchains.insert(obj_id, move sc)
+            return NT_INVALID_PARAMETER
+        }
+        match sc.surfaces.get_view(ep.acquired) {
+            .Some(s) => if s.present { clone_u8_vec(s.metadata.view_of()) } else {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_INVALID_PARAMETER
+            }
+            .None => {
+                state.swapchains.insert(obj_id, move sc)
+                return NT_INVALID_PARAMETER
+            }
+        }
+    }
+    state.swapchains.insert(obj_id, move sc)
+    let needed = copy_data.len()
+    if needed == 0u64 {
+        let _ = wr_u32(p_va + 32u64, 0u32)
+        return NT_SUCCESS
+    }
+    if buf_size.to_u64() < needed {
+        let _ = wr_u32(p_va + 32u64, needed.to_u32())
+        return NT_BUFFER_TOO_SMALL
+    }
+    if buf_ptr == 0u64 || !valid_guest(buf_ptr, needed, true) || ranges_overlap(p_va, 40u64, buf_ptr, needed) {
+        return NT_INVALID_PARAMETER
+    }
+    let _ = wr_bytes(buf_ptr, copy_data.view_of())
+    let _ = wr_u32(p_va + 32u64, needed.to_u32())
+    NT_SUCCESS
+}

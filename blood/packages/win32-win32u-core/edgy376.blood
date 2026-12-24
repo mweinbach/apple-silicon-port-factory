@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/edgy376.rs (Port Factory
+// Win32k edge-gesture registration syscall and buffered touch retargeting
+// state machine).
+// Copyright 2021 Jacek Caban for CodeWeavers, and the Wine project authors.
+// Copyright 2025-2026 Apple Silicon Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `win32u!NtUserRegisterEdgy` (`1` export), `user32` private
+/// ordinal helpers `register_edgy` (`#2514`) and `unregister_edgy` (`#2515`),
+/// and the buffered touch retargeting edge-gesture state machine.
+namespace win32_win32u_core
+
+priv const EDGY_ITEM_SIZE: u64 = 32u64
+priv const EDGY_MAX_LISTENERS: u64 = 64u64
+priv const EDGY_MAX_BATCH_ITEMS: u64 = 4096u64
+priv const EDGY_MAX_BUFFERED_FRAMES: u64 = 256u64
+
+priv const EDGY_PT_TOUCH: u32 = 2u32
+priv const EDGY_PT_PEN: u32 = 3u32
+
+priv const EDGY_PTR_INCONTACT: u32 = 0x0000_0004u32
+priv const EDGY_PTR_PRIMARY: u32 = 0x0000_2000u32
+priv const EDGY_PTR_UP: u32 = 0x0004_0000u32
+
+priv const EDGY_LEFT: u32 = 0u32
+priv const EDGY_TOP: u32 = 1u32
+priv const EDGY_RIGHT: u32 = 2u32
+priv const EDGY_BOTTOM: u32 = 3u32
+
+priv const EDGY_TOUCH_EDGE_HIMETRIC: i32 = 529i32
+priv const EDGY_DISAMBIG_DIST_SQ: i64 = 450i64 * 450i64
+priv const EDGY_DISAMBIG_TIME_MS: u32 = 450u32
+priv const EDGY_CONE_INWARD: i64 = 82i64
+priv const EDGY_CONE_ORTHO: i64 = 57i64
+
+priv const EDGY_RECENT_UP_TIME_MS: u32 = 350u32
+priv const EDGY_RECENT_UP_DIST_HIMETRIC: u32 = 4000u32
+priv const WM_EDGY_INERTIA: u32 = 0x023Du32
+
+priv const ARC_NO_CONTACTS: u32 = 0x0001u32
+priv const ARC_HAS_PRIMARY: u32 = 0x0002u32
+priv const ARC_MULTI_POINTER: u32 = 0x0004u32
+priv const ARC_VALID_TYPE_DEV: u32 = 0x0008u32
+priv const ARC_HIT_EDGY: u32 = 0x0010u32
+priv const ARC_INERTIA_BLOCK: u32 = 0x0020u32
+priv const ARC_RECENT_UP_BLOCK: u32 = 0x0040u32
+priv const ARC_NEEDS_DISAMBIG: u32 = 0x0080u32
+priv const ARC_DISAMB_IS_EDGY: u32 = 0x0100u32
+priv const ARC_DISAMB_DECIDED: u32 = 0x0200u32
+priv const ARC_DISAMB_IN_TIME: u32 = 0x0400u32
+priv const ARC_LISTENER_INVALID: u32 = 0x1000u32
+
+priv const EDGY_ST_IDLE: u32 = 0u32
+priv const EDGY_ST_DISAMBIG: u32 = 1u32
+priv const EDGY_ST_ACTIVE: u32 = 2u32
+priv const EDGY_ST_PASSTHROUGH: u32 = 3u32
+priv const EDGY_ST_ERROR: u32 = 4u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct EdgyItem {
+    device: u64 = 0u64
+    hwnd: u64 = 0u64
+    location: u32 = 0u32
+}
+
+priv fn edgy_clear_active(mut e: EdgyData) {
+    e.active_device = 0u64
+    e.has_active_listener = false
+    e.active_listener_device = 0u64
+    e.active_listener_location = 0u32
+    e.active_location = 0u32
+    e.active_primary_id = 0u32
+    e.start_pt = Point {}
+    e.start_time = 0u32
+}
+
+priv fn edgy_reset_all(mut e: EdgyData) {
+    e.shell_hwnd = 0u64
+    e.shell_identity = 0u64
+    e.shell_tid = 0u32
+    e.listeners = []
+    e.fsm_state = EDGY_ST_IDLE
+    edgy_clear_active(mut e)
+    e.has_last_up = false
+    e.last_up = EdgyLastUp {}
+}
+
+priv fn edgy_find_listener(listeners: [EdgyListener], device: u64, location: u32) -> Option<u64> {
+    for i in 0u64..listeners.len() {
+        if listeners[i].device == device && listeners[i].location == location {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn edgy_remove_listener_at(mut e: EdgyData, pos: u64) {
+    let rem_dev = e.listeners[pos].device
+    let rem_loc = e.listeners[pos].location
+    let old = std.mem.take(mut e.listeners)
+    let kept = Vec.with_capacity<EdgyListener>(if old.len() > 0u64 { old.len() - 1u64 } else { 0u64 })
+    for i in 0u64..old.len() {
+        if i != pos { kept.push(old[i]) }
+    }
+    e.listeners = move kept
+    if e.has_active_listener
+        && e.active_listener_device == rem_dev
+        && e.active_listener_location == rem_loc
+    {
+        e.has_active_listener = false
+        e.active_listener_device = 0u64
+        e.active_listener_location = 0u32
+    }
+}
+
+priv fn edgy_clone_listeners(src: [EdgyListener]) -> Vec<EdgyListener> {
+    let out = Vec.with_capacity<EdgyListener>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn edgy_clone_data(e: EdgyData) -> EdgyData {
+    EdgyData {
+        shell_hwnd: e.shell_hwnd
+        shell_identity: e.shell_identity
+        shell_tid: e.shell_tid
+        listeners: edgy_clone_listeners(e.listeners.view_of())
+        fsm_state: e.fsm_state
+        active_device: e.active_device
+        has_active_listener: e.has_active_listener
+        active_listener_device: e.active_listener_device
+        active_listener_location: e.active_listener_location
+        active_location: e.active_location
+        active_primary_id: e.active_primary_id
+        start_pt: e.start_pt
+        start_time: e.start_time
+        has_last_up: e.has_last_up
+        last_up: e.last_up
+        epoch: e.epoch
+        next_registration_id: e.next_registration_id
+    }
+}
+
+priv fn edgy_same_shell(e: EdgyData, shell: WindowInfoSnap) -> bool {
+    e.shell_hwnd == shell.hwnd && e.shell_identity != 0u64 && e.shell_identity == shell.identity
+}
+
+priv fn edgy_live_shell() -> Option<WindowInfoSnap> needs { Win32uCoreHost } {
+    if !Win32uCoreHost.on_interactive_station() { return .None }
+    let shell = Win32uCoreHost.shell_window()?
+    if shell.hwnd == 0u64 || shell.hwnd == Win32uCoreHost.desktop_hwnd() || shell.destroying {
+        return .None
+    }
+    let live = Win32uCoreHost.window_snap(shell.hwnd)?
+    if live.destroying { return .None }
+    .Some(live)
+}
+
+priv fn edgy_is_valid_pointer_device(device: u64) -> bool needs { Win32uCoreHost } {
+    if device == 0u64 { return false }
+    Win32uCoreHost.is_touch_or_pen_source(device) || Win32uCoreHost.ptp298_is_live_device(device)
+}
+
+priv fn edgy_read_item(
+    base: u64,
+    index: u64,
+) -> Option<EdgyItem> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let off = checked_mul64(index, EDGY_ITEM_SIZE)?
+    let addr = checked_add64(base, off)?
+    if addr <= 65535u64 || checked_add64(addr, EDGY_ITEM_SIZE).is_none() { return .None }
+    if !valid_guest(addr, EDGY_ITEM_SIZE, false) || !valid_io(addr, EDGY_ITEM_SIZE, false) {
+        return .None
+    }
+    let raw = rd_bytes(addr, EDGY_ITEM_SIZE)?
+    let v = raw.view_of()
+    .Some(EdgyItem {
+        device: le_u64(v, 0u64)
+        hwnd: le_u64(v, 8u64)
+        location: le_u32(v, 16u64)
+    })
+}
+
+priv fn edgy_resolve_live_listener(
+    l: EdgyListener,
+    shell_tid: u32,
+) -> Option<WindowInfoSnap> needs { Win32uCoreHost } {
+    if l.hwnd == 0u64 || l.hwnd == Win32uCoreHost.desktop_hwnd() || l.window_identity == 0u64 {
+        return .None
+    }
+    let live = Win32uCoreHost.window_snap(l.hwnd)?
+    if live.identity != l.window_identity || live.destroying { return .None }
+    if !Win32uCoreHost.same_desktop(shell_tid, live.tid)
+        || Win32uCoreHost.delegate316_is_window_delegated(l.hwnd)
+    {
+        return .None
+    }
+    let qid = Win32uCoreHost.queue_id_if_owned(live.tid)?
+    if qid != l.queue_id { return .None }
+    .Some(live)
+}
+
+priv fn edgy_pt_in_rect(r: Rect, pt: Point) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+priv fn edgy_hit_test(
+    listeners: [EdgyListener],
+    device: u64,
+    pt: Point,
+    device_rect: Rect,
+) -> Option<EdgyListener> {
+    if device_rect.right <= device_rect.left || device_rect.bottom <= device_rect.top {
+        return .None
+    }
+    for i in 0u64..listeners.len() {
+        let l = listeners[i]
+        if l.device != device { continue }
+        let hit_rect = match l.location {
+            0u32 => Rect.new(
+                device_rect.left, device_rect.top,
+                sat_add_i32(device_rect.left, EDGY_TOUCH_EDGE_HIMETRIC), device_rect.bottom,
+            )
+            1u32 => Rect.new(
+                device_rect.left, device_rect.top,
+                device_rect.right, sat_add_i32(device_rect.top, EDGY_TOUCH_EDGE_HIMETRIC),
+            )
+            2u32 => Rect.new(
+                sat_sub_i32(device_rect.right, EDGY_TOUCH_EDGE_HIMETRIC), device_rect.top,
+                sat_add_i32(device_rect.right, 1i32), device_rect.bottom,
+            )
+            3u32 => Rect.new(
+                device_rect.left, sat_sub_i32(device_rect.bottom, EDGY_TOUCH_EDGE_HIMETRIC),
+                device_rect.right, sat_add_i32(device_rect.bottom, 1i32),
+            )
+            _ => Rect {}
+        }
+        if edgy_pt_in_rect(hit_rect, pt) { return .Some(l) }
+    }
+    .None
+}
+
+priv fn edgy_disambig_arc_data(
+    start_pt: Point,
+    start_time: u32,
+    location: u32,
+    cur_pt: Point,
+    cur_time: u32,
+) -> u32 {
+    if wrap_sub_u32(cur_time, start_time) > EDGY_DISAMBIG_TIME_MS { return 0u32 }
+    let dx = cur_pt.x.to_i64() - start_pt.x.to_i64()
+    let dy = cur_pt.y.to_i64() - start_pt.y.to_i64()
+    let dist_sq = sat_add_i64(sat_mul_i64(dx, dx), sat_mul_i64(dy, dy))
+    if dist_sq <= EDGY_DISAMBIG_DIST_SQ { return ARC_DISAMB_IN_TIME }
+    let (inward, ortho) = match location {
+        0u32 => (dx, dy)
+        1u32 => (dy, dx)
+        2u32 => (0i64 - dx, dy)
+        3u32 => (0i64 - dy, dx)
+        _ => (0i64, 0i64)
+    }
+    let c1 = (EDGY_CONE_INWARD * inward) + (EDGY_CONE_ORTHO * ortho)
+    let c2 = (EDGY_CONE_ORTHO * ortho) - (EDGY_CONE_INWARD * inward)
+    if c1 >= 0i64 && c2 <= 0i64 {
+        ARC_DISAMB_IN_TIME | ARC_DISAMB_DECIDED | ARC_DISAMB_IS_EDGY
+    } else {
+        ARC_DISAMB_IN_TIME | ARC_DISAMB_DECIDED
+    }
+}
+
+priv fn edgy_eval_transition(fsm_state: u32, flags: u32) -> u32 {
+    if fsm_state == EDGY_ST_IDLE {
+        if (flags & ARC_NO_CONTACTS) == ARC_NO_CONTACTS { return EDGY_ST_IDLE }
+        if (flags & ARC_MULTI_POINTER) == ARC_MULTI_POINTER { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_LISTENER_INVALID) == ARC_LISTENER_INVALID { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_VALID_TYPE_DEV) == 0u32 { return EDGY_ST_PASSTHROUGH }
+        if (flags & (ARC_HAS_PRIMARY | ARC_HIT_EDGY)) == ARC_HAS_PRIMARY { return EDGY_ST_PASSTHROUGH }
+        if (flags & (ARC_NO_CONTACTS | ARC_HAS_PRIMARY)) == 0u32 { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_RECENT_UP_BLOCK) == ARC_RECENT_UP_BLOCK { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_INERTIA_BLOCK) == ARC_INERTIA_BLOCK { return EDGY_ST_PASSTHROUGH }
+        if (flags & (ARC_HAS_PRIMARY | ARC_NEEDS_DISAMBIG)) == ARC_HAS_PRIMARY { return EDGY_ST_ACTIVE }
+        if (flags & (ARC_HAS_PRIMARY | ARC_NEEDS_DISAMBIG)) == (ARC_HAS_PRIMARY | ARC_NEEDS_DISAMBIG) {
+            return EDGY_ST_DISAMBIG
+        }
+        return EDGY_ST_ERROR
+    }
+    if fsm_state == EDGY_ST_DISAMBIG {
+        if (flags & ARC_NO_CONTACTS) == ARC_NO_CONTACTS { return EDGY_ST_IDLE }
+        if (flags & ARC_VALID_TYPE_DEV) == 0u32 { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_MULTI_POINTER) == ARC_MULTI_POINTER { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_LISTENER_INVALID) == ARC_LISTENER_INVALID { return EDGY_ST_PASSTHROUGH }
+        if (flags & ARC_DISAMB_IN_TIME) == 0u32 { return EDGY_ST_PASSTHROUGH }
+        if (flags & (ARC_DISAMB_IS_EDGY | ARC_DISAMB_DECIDED)) == ARC_DISAMB_DECIDED {
+            return EDGY_ST_PASSTHROUGH
+        }
+        if (flags & ARC_DISAMB_DECIDED) == ARC_DISAMB_DECIDED { return EDGY_ST_ACTIVE }
+        return EDGY_ST_DISAMBIG
+    }
+    if fsm_state == EDGY_ST_ACTIVE {
+        return if (flags & ARC_NO_CONTACTS) == 0u32 { EDGY_ST_ACTIVE } else { EDGY_ST_IDLE }
+    }
+    if fsm_state == EDGY_ST_PASSTHROUGH {
+        return if (flags & ARC_NO_CONTACTS) == 0u32 { EDGY_ST_PASSTHROUGH } else { EDGY_ST_IDLE }
+    }
+    if fsm_state == EDGY_ST_ERROR {
+        return if (flags & ARC_NO_CONTACTS) == ARC_NO_CONTACTS { EDGY_ST_IDLE } else { EDGY_ST_ERROR }
+    }
+    EDGY_ST_ERROR
+}
+
+priv fn edgy_deliver_plain(flush_buffered: bool) -> EdgyDecision {
+    .Deliver { flush_buffered, retarget: .None, inertia_post: .None }
+}
+
+/// Fast check returning `true` when any Edgy listener is registered or FSM is non-idle.
+pub fn edgy_is_enabled(state: Win32uCoreState) -> bool {
+    state.edgy.listeners.len() > 0u64 || state.edgy.fsm_state != EDGY_ST_IDLE
+}
+
+/// Monotonic epoch bumped whenever Edgy resets its buffer state.
+pub fn edgy_buffer_epoch(state: Win32uCoreState) -> u64 {
+    state.edgy.epoch
+}
+
+/// Evaluates one incoming pointer frame against the retail Edgy state machine.
+pub fn edgy_process_frame(
+    mut state: Win32uCoreState,
+    contacts: [EdgyContact],
+    device_rect: Rect,
+    buffered_len: u64,
+) -> EdgyDecision needs { Win32uCoreHost } {
+    if !edgy_is_enabled(state) { return edgy_deliver_plain(false) }
+    let .Some(shell) = edgy_live_shell() else {
+        let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+        edgy_reset_all(mut state.edgy)
+        return edgy_deliver_plain(was_disamb)
+    }
+    if !edgy_same_shell(state.edgy, shell) {
+        let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+        edgy_reset_all(mut state.edgy)
+        return edgy_deliver_plain(was_disamb)
+    }
+    if state.edgy.listeners.len() == 0u64 && state.edgy.fsm_state == EDGY_ST_IDLE {
+        return edgy_deliver_plain(false)
+    }
+    let snap = edgy_clone_data(state.edgy)
+
+    let total_contacts = 0u32
+    let in_contact_count = 0u32
+    let valid_type_and_dev = true
+    let has_primary = false
+    let primary = EdgyContact {}
+    let arc_pt = Point {}
+    let arc_time = 0u32
+
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        total_contacts += 1u32
+        if (c.flags & EDGY_PTR_INCONTACT) != 0u32 {
+            in_contact_count += 1u32
+            if (c.flags & EDGY_PTR_PRIMARY) != 0u32 {
+                has_primary = true
+                primary = c
+                arc_pt = c.raw_metric
+                arc_time = c.time
+            }
+        }
+        if c.kind != EDGY_PT_TOUCH && c.kind != EDGY_PT_PEN {
+            valid_type_and_dev = false
+        }
+        if snap.active_device != 0u64 && c.source != snap.active_device {
+            valid_type_and_dev = false
+        }
+    }
+
+    let hit_edgy = false
+    let listener_invalid = false
+    let needs_disambig = false
+    let disamb_bits = 0u32
+    let has_matched = false
+    let matched_dev = 0u64
+    let matched_loc = 0u32
+    let matched_location = 0u32
+    let resolved_target: Option<WindowInfoSnap> = .None
+
+    if snap.fsm_state == EDGY_ST_IDLE && valid_type_and_dev && has_primary && in_contact_count == 1u32 {
+        if primary.kind != EDGY_PT_TOUCH {
+            valid_type_and_dev = false
+        } else if edgy_hit_test(snap.listeners.view_of(), primary.source, primary.raw_metric, device_rect) is .Some(l) {
+            hit_edgy = true
+            needs_disambig = true
+            has_matched = true
+            matched_dev = l.device
+            matched_loc = l.location
+            matched_location = l.location
+            if edgy_resolve_live_listener(l, shell.tid) is .Some(live) {
+                resolved_target = .Some(live)
+            } else {
+                listener_invalid = true
+            }
+        }
+    } else if valid_type_and_dev && snap.fsm_state == EDGY_ST_DISAMBIG {
+        let active_l: Option<EdgyListener> = if snap.has_active_listener {
+            match edgy_find_listener(snap.listeners.view_of(), snap.active_listener_device, snap.active_listener_location) {
+                .Some(p) => .Some(snap.listeners[p])
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        if active_l is .Some(l) {
+            if edgy_resolve_live_listener(l, shell.tid) is .Some(live) {
+                resolved_target = .Some(live)
+                disamb_bits = edgy_disambig_arc_data(
+                    snap.start_pt, snap.start_time, snap.active_location, arc_pt, arc_time,
+                )
+            } else {
+                listener_invalid = true
+            }
+        } else {
+            listener_invalid = true
+        }
+        has_matched = snap.has_active_listener
+        matched_dev = snap.active_listener_device
+        matched_loc = snap.active_listener_location
+        matched_location = snap.active_location
+    }
+
+    let recent_up_block = false
+    if snap.fsm_state == EDGY_ST_IDLE && has_primary && snap.has_last_up {
+        let lu = snap.last_up
+        if wrap_sub_u32(arc_time, lu.time) < EDGY_RECENT_UP_TIME_MS
+            && primary.source == lu.device
+            && abs_diff_i32(arc_pt.x, lu.pt.x) < EDGY_RECENT_UP_DIST_HIMETRIC
+            && abs_diff_i32(arc_pt.y, lu.pt.y) < EDGY_RECENT_UP_DIST_HIMETRIC
+        {
+            recent_up_block = true
+        }
+    }
+
+    let arc_flags = 0u32
+    if in_contact_count == 0u32 { arc_flags = arc_flags | ARC_NO_CONTACTS }
+    if has_primary { arc_flags = arc_flags | ARC_HAS_PRIMARY }
+    if total_contacts > 1u32 { arc_flags = arc_flags | ARC_MULTI_POINTER }
+    if valid_type_and_dev { arc_flags = arc_flags | ARC_VALID_TYPE_DEV }
+    if hit_edgy { arc_flags = arc_flags | ARC_HIT_EDGY }
+    if needs_disambig { arc_flags = arc_flags | ARC_NEEDS_DISAMBIG }
+    if listener_invalid { arc_flags = arc_flags | ARC_LISTENER_INVALID }
+    arc_flags = arc_flags | disamb_bits
+    if recent_up_block { arc_flags = arc_flags | ARC_RECENT_UP_BLOCK }
+
+    let prev_state = snap.fsm_state
+    let next_state = edgy_eval_transition(prev_state, arc_flags)
+    if next_state == EDGY_ST_DISAMBIG && buffered_len >= EDGY_MAX_BUFFERED_FRAMES {
+        next_state = EDGY_ST_PASSTHROUGH
+    }
+
+    if !edgy_same_shell(state.edgy, shell) {
+        let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+        edgy_reset_all(mut state.edgy)
+        return edgy_deliver_plain(was_disamb)
+    }
+
+    if (next_state == EDGY_ST_ACTIVE && prev_state != EDGY_ST_ACTIVE)
+        || (next_state == EDGY_ST_DISAMBIG && prev_state == EDGY_ST_IDLE)
+    {
+        let live_match = false
+        if has_matched {
+            if resolved_target is .Some(w) {
+                if edgy_find_listener(state.edgy.listeners.view_of(), matched_dev, matched_loc) is .Some(li) {
+                    let l = state.edgy.listeners[li]
+                    if edgy_find_listener(snap.listeners.view_of(), matched_dev, matched_loc) is .Some(si) {
+                        if snap.listeners[si].registration_id == l.registration_id
+                            && l.hwnd == w.hwnd
+                            && l.window_identity == w.identity
+                        {
+                            live_match = true
+                        }
+                    }
+                }
+            }
+        }
+        let active_matches = state.edgy.has_active_listener == has_matched
+            && (!has_matched || (state.edgy.active_listener_device == matched_dev
+                && state.edgy.active_listener_location == matched_loc))
+        if !live_match || (prev_state == EDGY_ST_DISAMBIG && !active_matches) {
+            next_state = EDGY_ST_PASSTHROUGH
+        }
+    }
+
+    let retarget: Option<EdgyRetarget> = .None
+    let inertia_post: Option<EdgyInertiaPost> = .None
+    if next_state != prev_state {
+        if next_state == EDGY_ST_IDLE {
+            if prev_state != EDGY_ST_ACTIVE {
+                for i in 0u64..contacts.len() {
+                    let c = contacts[i]
+                    if (c.flags & EDGY_PTR_UP) == 0u32 || c.kind != EDGY_PT_TOUCH { continue }
+                    if edgy_hit_test(state.edgy.listeners.view_of(), c.source, c.metric, device_rect) is .Some(l) {
+                        state.edgy.has_last_up = true
+                        state.edgy.last_up = EdgyLastUp { device: c.source, time: c.time, pt: c.metric }
+                        if l.location == EDGY_TOP && l.window_identity != 0u64 {
+                            inertia_post = .Some(EdgyInertiaPost {
+                                window_identity: l.window_identity
+                                registration_id: l.registration_id
+                                device: l.device
+                                hwnd: l.hwnd
+                                location: EDGY_TOP
+                                time_ms: EDGY_RECENT_UP_TIME_MS
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+            edgy_clear_active(mut state.edgy)
+        } else if next_state == EDGY_ST_DISAMBIG {
+            if has_primary {
+                state.edgy.active_device = primary.source
+                state.edgy.has_active_listener = has_matched
+                state.edgy.active_listener_device = matched_dev
+                state.edgy.active_listener_location = matched_loc
+                state.edgy.active_location = matched_location
+                state.edgy.active_primary_id = primary.pointer_id
+                state.edgy.start_pt = arc_pt
+                state.edgy.start_time = arc_time
+            }
+        } else if next_state == EDGY_ST_ACTIVE {
+            if resolved_target is .Some(live_win) {
+                let pid = if prev_state == EDGY_ST_DISAMBIG && state.edgy.active_primary_id != 0u32 {
+                    state.edgy.active_primary_id
+                } else if has_primary {
+                    primary.pointer_id
+                } else {
+                    0u32
+                }
+                if has_matched && pid != 0u32 {
+                    if edgy_find_listener(state.edgy.listeners.view_of(), matched_dev, matched_loc) is .Some(li) {
+                        retarget = .Some(EdgyRetarget {
+                            hwnd: live_win.hwnd
+                            window_identity: live_win.identity
+                            queue_id: state.edgy.listeners[li].queue_id
+                            primary_pointer_id: pid
+                        })
+                    }
+                }
+            }
+        }
+        state.edgy.fsm_state = next_state
+    }
+
+    if next_state == EDGY_ST_DISAMBIG {
+        .Buffer
+    } else {
+        .Deliver {
+            flush_buffered: prev_state == EDGY_ST_DISAMBIG
+            retarget
+            inertia_post
+        }
+    }
+}
+
+/// Posts `WM_EDGY_INERTIA (0x023D)` after validating live shell, registration, and target.
+pub fn edgy_post_inertia(
+    state: Win32uCoreState,
+    post: EdgyInertiaPost,
+) needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Some(shell) = edgy_live_shell() else { return }
+    if !edgy_same_shell(state.edgy, shell) { return }
+    let .Some(idx) = edgy_find_listener(state.edgy.listeners.view_of(), post.device, post.location) else {
+        return
+    }
+    let l = state.edgy.listeners[idx]
+    if l.registration_id != post.registration_id { return }
+    let .Some(w) = edgy_resolve_live_listener(l, shell.tid) else { return }
+    if w.hwnd != post.hwnd || w.identity != post.window_identity { return }
+    let lp = (((post.location & 0xFFFFu32).to_u64() << 16u64) | (post.time_ms & 0xFFFFu32).to_u64()).cast_signed()
+    let saved = get_last_error()
+    let _ = Win32uCoreHost.post_message(post.hwnd, WM_EDGY_INERTIA, 0u64, lp)
+    set_last_error(saved)
+}
+
+/// Resets active disambiguation/gesture state on display change while preserving listeners.
+pub fn edgy_on_display_changed(mut state: Win32uCoreState) {
+    state.edgy.epoch = wrap_add_u64(state.edgy.epoch, 1u64)
+    state.edgy.fsm_state = EDGY_ST_IDLE
+    edgy_clear_active(mut state.edgy)
+    state.edgy.has_last_up = false
+    state.edgy.last_up = EdgyLastUp {}
+}
+
+/// Removes all listeners for `device`. Returns `true` when buffered frames must be discarded.
+pub fn edgy_on_device_removed(mut state: Win32uCoreState, device: u64) -> bool {
+    if device == 0u64 { return false }
+    let idx = state.edgy.listeners.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if state.edgy.listeners[idx].device == device {
+            edgy_remove_listener_at(mut state.edgy, idx)
+        }
+    }
+    if state.edgy.has_last_up && state.edgy.last_up.device == device {
+        state.edgy.has_last_up = false
+        state.edgy.last_up = EdgyLastUp {}
+    }
+    if state.edgy.active_device == device {
+        let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+        state.edgy.fsm_state = EDGY_ST_IDLE
+        edgy_clear_active(mut state.edgy)
+        was_disamb
+    } else {
+        false
+    }
+}
+
+/// Handles window destruction for shell windows and active pointer targets.
+pub fn edgy_on_window_destroyed(
+    mut state: Win32uCoreState,
+    hwnd: u64,
+    dropped_ids: [u32],
+) -> EdgyWindowTeardown {
+    if hwnd == 0u64 || !edgy_is_enabled(state) { return .None }
+    if state.edgy.shell_hwnd == hwnd {
+        let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+        edgy_reset_all(mut state.edgy)
+        return if was_disamb { .FlushBuffered } else { .None }
+    }
+    if state.edgy.active_primary_id != 0u32 {
+        let dropped = for i in 0u64..dropped_ids.len() {
+            if dropped_ids[i] == state.edgy.active_primary_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if dropped {
+            let was_disamb = state.edgy.fsm_state == EDGY_ST_DISAMBIG
+            state.edgy.fsm_state = EDGY_ST_IDLE
+            edgy_clear_active(mut state.edgy)
+            return if was_disamb { .DiscardBuffered } else { .None }
+        }
+    }
+    .None
+}
+
+/// Thread exit hook inspecting stored window TIDs only (zero USER32/TEB calls).
+pub fn edgy_on_thread_exit(mut state: Win32uCoreState, tid: u32) {
+    if tid == 0u32 || !edgy_is_enabled(state) { return }
+    if state.edgy.shell_identity == 0u64 || state.edgy.shell_tid == tid {
+        state.edgy.epoch = wrap_add_u64(state.edgy.epoch, 1u64)
+        edgy_reset_all(mut state.edgy)
+    } else {
+        let idx = state.edgy.listeners.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let l = state.edgy.listeners[idx]
+            if l.window_identity != 0u64 && l.window_tid == tid {
+                edgy_remove_listener_at(mut state.edgy, idx)
+            }
+        }
+    }
+}
+
+priv fn edgy_add_or_update(
+    mut e: EdgyData,
+    shell: WindowInfoSnap,
+    device: u64,
+    hwnd: u64,
+    window_identity: u64,
+    window_tid: u32,
+    queue_id: u64,
+    location: u32,
+) -> Result<(), u32> {
+    if !edgy_same_shell(e, shell) {
+        edgy_reset_all(mut e)
+        e.shell_hwnd = shell.hwnd
+        e.shell_identity = shell.identity
+        e.shell_tid = shell.tid
+    }
+    let reg_id = e.next_registration_id
+    e.next_registration_id = wrap_add_u64(e.next_registration_id, 1u64)
+    if e.next_registration_id == 0u64 { e.next_registration_id = 1u64 }
+    if edgy_find_listener(e.listeners.view_of(), device, location) is .Some(pos) {
+        if e.has_active_listener
+            && e.active_listener_device == device
+            && e.active_listener_location == location
+        {
+            e.has_active_listener = false
+            e.active_listener_device = 0u64
+            e.active_listener_location = 0u32
+        }
+        e.listeners[pos] = EdgyListener {
+            device
+            hwnd
+            window_identity
+            window_tid
+            queue_id
+            registration_id: reg_id
+            location
+        }
+        return .Ok(())
+    }
+    if e.listeners.len() >= EDGY_MAX_LISTENERS {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    e.listeners.push(EdgyListener {
+        device
+        hwnd
+        window_identity
+        window_tid
+        queue_id
+        registration_id: reg_id
+        location
+    })
+    .Ok(())
+}
+
+/// Public `win32u!NtUserRegisterEdgy` implementation (`user32!#2514` / `#2515` target).
+pub fn nt_user_register_edgy(
+    mut state: Win32uCoreState,
+    count: u32,
+    items: u64,
+    register: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if count == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(shell) = edgy_live_shell() else { return fail_bool(ERR_ACCESS_DENIED) }
+    let is_register = register != WIN_FALSE
+    let count64 = count.to_u64()
+    if count64 > EDGY_MAX_BATCH_ITEMS {
+        if edgy_read_item(items, 0u64).is_none() { return fail_bool(ERR_NOACCESS) }
+        return fail_bool(if is_register { ERR_NOT_ENOUGH_MEMORY } else { ERR_INVALID_PARAMETER })
+    }
+    let caller_tid = Win32uCoreHost.current_tid()
+    for idx in 0u64..count64 {
+        let .Some(item) = edgy_read_item(items, idx) else { return fail_bool(ERR_NOACCESS) }
+        let .Some(cur_shell) = edgy_live_shell() else { return fail_bool(ERR_ACCESS_DENIED) }
+        if cur_shell.hwnd != shell.hwnd || cur_shell.identity != shell.identity {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        if is_register {
+            if !edgy_is_valid_pointer_device(item.device) {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if item.hwnd == 0u64 {
+                if edgy_add_or_update(
+                    mut state.edgy, shell, item.device, 0u64, 0u64, 0u32, 0u64, item.location,
+                ) is .Err(code) {
+                    return fail_bool(code)
+                }
+                continue
+            }
+            if item.hwnd == Win32uCoreHost.desktop_hwnd() {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            let .Some(w) = Win32uCoreHost.window_snap(item.hwnd) else {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if w.destroying
+                || !Win32uCoreHost.same_desktop(caller_tid, w.tid)
+                || Win32uCoreHost.delegate316_is_window_delegated(item.hwnd)
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            let .Some(qid) = Win32uCoreHost.queue_id_if_owned(w.tid) else {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            let .Some(live) = Win32uCoreHost.window_snap(item.hwnd) else {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if live.identity != w.identity
+                || live.destroying
+                || Win32uCoreHost.delegate316_is_window_delegated(item.hwnd)
+            {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if edgy_add_or_update(
+                mut state.edgy, shell, item.device, item.hwnd, live.identity, live.tid, qid, item.location,
+            ) is .Err(code) {
+                return fail_bool(code)
+            }
+        } else if edgy_same_shell(state.edgy, shell) {
+            if edgy_find_listener(state.edgy.listeners.view_of(), item.device, item.location) is .Some(pos) {
+                edgy_remove_listener_at(mut state.edgy, pos)
+            }
+        }
+    }
+    WIN_TRUE
+}
+
+/// `user32.dll` ordinal `#2514` (`RegisterEdgy`, `-noname`).
+pub fn register_edgy(
+    mut state: Win32uCoreState,
+    count: u32,
+    items: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    nt_user_register_edgy(mut state, count, items, WIN_TRUE)
+}
+
+/// `user32.dll` ordinal `#2515` (`UnregisterEdgy`, `-noname`).
+pub fn unregister_edgy(
+    mut state: Win32uCoreState,
+    count: u32,
+    items: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    nt_user_register_edgy(mut state, count, items, WIN_FALSE)
+}

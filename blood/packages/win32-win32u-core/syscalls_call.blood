@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs (`NtUserCall*` dispatchers).
+// Ported from Wine 12.0-rc2 include/ntuser.h, dlls/win32u/{window,scroll}.c,
+// and server/window.c.
+// Copyright 1993, 1994 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NtUserCallNoParam`, `NtUserCallOneParam`, `NtUserCallTwoParam`,
+/// `NtUserCallHwnd`, and `NtUserCallHwndParam` syscall dispatchers (`5` exports).
+namespace win32_win32u_core
+
+priv fn sext32(v: u64) -> u64 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64().cast_unsigned()
+}
+
+priv fn fn_nt_user_call_no_param(
+    mut state: Win32uCoreState,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    match code {
+        0u32 => ext0(.User32, "GetDesktopWindow", 0u64)
+        1u32 => sext32(ext0(.User32, "GetDialogBaseUnits", 0u64))
+        2u32 => {
+            let buf = scratch_alloc(mut state, 8u64, true)
+            if buf == 0u64 { return 0u64 }
+            let _ = wr_u32(buf, 8u32)
+            let ok = ext1(.User32, "GetLastInputInfo", buf, 0u64)
+            let res = if (ok & 0xFFFF_FFFFu64) != 0u64 {
+                (rd_u32(buf + 4u64) ?? 0u32).to_u64()
+            } else {
+                0u64
+            }
+            scratch_free(mut state, buf)
+            res
+        }
+        3u32 => ext0(.User32, "GetProgmanWindow", 0u64)
+        4u32 => ext0(.User32, "GetShellWindow", 0u64)
+        5u32 => ext0(.User32, "GetTaskmanWindow", 0u64)
+        6u32 => 0u64
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_call_one_param(
+    arg: u64,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    match code {
+        83u32 => ext_nt_user_set_shell_change_notify_hwnd(Win64Args.from_regs(arg, 0u64, 0u64, 0u64, 0u64)) & 0xFFFF_FFFFu64
+        0u32 => Win32uCoreHost.icons_reserve((arg & 0xFFFF_FFFFu64) != 0u64)
+        1u32 => {
+            let ty = (ext1(.Gdi32, "GetObjectType", arg, 0u64) & 0xFFFF_FFFFu64).to_u32()
+            if ty != OBJ_DC && ty != OBJ_MEMDC {
+                set_last_error(ERR_INVALID_HANDLE)
+            }
+            0u64
+        }
+        4u32 => sext32(ext1(.User32, "GetMenuItemCount", arg, 0xFFFF_FFFFu64))
+        5u32 => store_rect(arg, Win32uCoreHost.monitor_primary_rect())
+        6u32 => ext1(.User32, "GetSysColor", arg & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+        7u32 => ext1(.User32, "GetSysColorBrush", arg & 0xFFFF_FFFFu64, 0u64)
+        8u32 => ext1(.User32Internal, "sys_color_pen", arg & 0xFFFF_FFFFu64, 0u64)
+        9u32 => sext32(ext1(.User32, "GetSystemMetrics", arg & 0xFFFF_FFFFu64, 0u64))
+        10u32 => store_rect(arg, Win32uCoreHost.virtual_screen())
+        12u32 => ext1(.User32Internal, "set_thread_dpi_context", arg, 0u64)
+        14u32 => sext32(ext1(.User32Internal, "get_async_keyboard_state", arg, 0u64))
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_call_two_param(
+    arg1: u64,
+    arg2: u64,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    match code {
+        1u32 => sext32(ext2(.User32, "GetMenuInfo", arg1, arg2, 0u64))
+        2u32 => sext32(ext2(.User32, "GetMonitorInfoW", arg1, arg2, 0u64))
+        3u32 => sext32(ext2(.User32, "GetSystemMetricsForDpi", arg1 & 0xFFFF_FFFFu64, arg2 & 0xFFFF_FFFFu64, 0u64))
+        4u32 => ext2(.User32, "MonitorFromRect", arg1, arg2 & 0xFFFF_FFFFu64, 0u64)
+        7u32 => {
+            if !valid_param_bytes(arg1, 16u64, true) || !valid_param_bytes(arg2, 16u64, false) {
+                return 0u64
+            }
+            let .Some(style) = rd_u32(arg2) else { return 0u64 }
+            let .Some(ex_style) = rd_u32(arg2 + 4u64) else { return 0u64 }
+            let .Some(menu) = rd_u32(arg2 + 8u64) else { return 0u64 }
+            let .Some(dpi) = rd_u32(arg2 + 12u64) else { return 0u64 }
+            sext32(ext5(
+                .User32, "AdjustWindowRectExForDpi",
+                arg1, style.to_u64(), menu.to_u64(), ex_style.to_u64(), dpi.to_u64(), 0u64,
+            ))
+        }
+        8u32 => store_rect(arg1, Win32uCoreHost.virtual_screen())
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_call_hwnd(
+    hwnd: u64,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    match code {
+        2u32 => ext1(.User32, "GetDpiForWindow", hwnd, 0u64) & 0xFFFF_FFFFu64
+        3u32 => ext1(.User32, "GetLastActivePopup", hwnd, 0u64)
+        5u32 => ext1(.User32, "GetParent", hwnd, 0u64)
+        6u32 => ext1(.User32, "GetWindowDpiAwarenessContext", hwnd, 0u64)
+        7u32 => ext1(.Imm32Internal, "window_input_context", hwnd, 0u64)
+        8u32 => ext1(.User32Internal, "existing_system_menu", hwnd, 0u64)
+        9u32 => {
+            if hwnd == Win32uCoreHost.desktop_hwnd() { return 0u64 }
+            let .Some(snap) = Win32uCoreHost.window_snap(hwnd) else {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return 0u64
+            }
+            snap.text_len
+        }
+        10u32 => sext32(ext1(.User32, "IsWindow", hwnd, 0u64))
+        11u32 => sext32(ext1(.User32, "IsWindowEnabled", hwnd, 0u64))
+        12u32 => sext32(ext1(.User32, "IsWindowUnicode", hwnd, 0u64))
+        13u32 => sext32(ext1(.User32, "IsWindowVisible", hwnd, 0u64))
+        14u32 => sext32(ext1(.User32, "SetForegroundWindow", hwnd, 0u64))
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_call_hwnd_param(
+    mut state: Win32uCoreState,
+    hwnd: u64,
+    param: u64,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let param_u32 = param & 0xFFFF_FFFFu64
+    let param_i32 = param_u32.to_u32().cast_signed()
+    if param_i32 == GCLP_WNDPROC {
+        let is_ansi = code == 2u32 || code == 4u32
+        let is_wide = code == 3u32 || code == 5u32
+        if is_ansi || is_wide {
+            if Win32uCoreHost.classes_proc_for_window(hwnd, is_ansi) is .Some(proc_va) {
+                return if code == 2u32 || code == 3u32 { proc_va & 0xFFFF_FFFFu64 } else { proc_va }
+            }
+        }
+    }
+    match code {
+        0u32 => {
+            if !valid_param_bytes(param, 8u64, true) { return 0u64 }
+            sext32(ext2(.User32, "ClientToScreen", hwnd, param, 0u64))
+        }
+        23u32 => {
+            if !valid_param_bytes(param, 8u64, true) { return 0u64 }
+            sext32(ext2(.User32, "ScreenToClient", hwnd, param, 0u64))
+        }
+        1u32 => {
+            if !valid_param_bytes(param, 16u64, true) { return 0u64 }
+            if hwnd == Win32uCoreHost.desktop_hwnd() {
+                return store_rect(param, Win32uCoreHost.monitor_primary_rect())
+            }
+            let .Some(snap) = Win32uCoreHost.window_snap(hwnd) else {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return 0u64
+            }
+            let .Some(mapped) = Win32uCoreHost.window_map_rect_dpi(hwnd, snap.rect, false, 0u32) else {
+                return 0u64
+            }
+            let _ = wr_rect(param, mapped)
+            1u64
+        }
+        2u32 => ext2(.User32, "GetClassLongA", hwnd, param_u32, 0u64) & 0xFFFF_FFFFu64
+        3u32 => ext2(.User32, "GetClassLongW", hwnd, param_u32, 0u64) & 0xFFFF_FFFFu64
+        4u32 => ext2(.User32, "GetClassLongPtrA", hwnd, param_u32, 0u64)
+        5u32 => ext2(.User32, "GetClassLongPtrW", hwnd, param_u32, 0u64)
+        6u32 => ext2(.User32, "GetClassWord", hwnd, param_u32, 0u64) & 0xFFFFu64
+        7u32 => {
+            if !valid_param_bytes(param, 16u64, false) { return 0u64 }
+            let .Some(bar) = rd_u32(param) else { return 0u64 }
+            let .Some(info) = rd_u64(param + 8u64) else { return 0u64 }
+            sext32(ext3(.User32Internal, "nt_get_scroll_info", hwnd, bar.to_u64(), info, 0u64))
+        }
+        8u32 => sext32(ext2(.User32, "GetWindowInfo", hwnd, param, 0u64))
+        9u32 | 10u32 => {
+            let val = if param_i32 != GWLP_WNDPROC {
+                ext3(.User32Internal, "get_long", hwnd, param_u32, 4u64, 0u64)
+            } else if code == 9u32 {
+                ext2(.User32, "GetWindowLongPtrA", hwnd, param_u32, 0u64)
+            } else {
+                ext2(.User32, "GetWindowLongPtrW", hwnd, param_u32, 0u64)
+            }
+            val & 0xFFFF_FFFFu64
+        }
+        11u32 => ext2(.User32, "GetWindowLongPtrA", hwnd, param_u32, 0u64)
+        12u32 => ext2(.User32, "GetWindowLongPtrW", hwnd, param_u32, 0u64)
+        13u32 | 14u32 | 15u32 => {
+            if !valid_param_bytes(param, 16u64, false) { return 0u64 }
+            let .Some(rect_va) = rd_u64(param) else { return 0u64 }
+            let .Some(dpi) = rd_u32(param + 8u64) else { return 0u64 }
+            if !valid_param_bytes(rect_va, 16u64, true) { return 0u64 }
+            if code == 15u32 {
+                if Win32uCoreHost.window_snap(hwnd).is_some() {
+                    let _ = wr_rect(rect_va, Rect {})
+                }
+                return 0u64
+            }
+            let rect = Rect {}
+            if hwnd == Win32uCoreHost.desktop_hwnd() {
+                rect = Win32uCoreHost.monitor_primary_rect()
+            } else {
+                let tmp = scratch_alloc(mut state, 16u64, true)
+                if tmp == 0u64 { return 0u64 }
+                let api = if code == 13u32 { "GetWindowRect" } else { "GetClientRect" }
+                let ok = ext2(.User32, api, hwnd, tmp, 0u64)
+                let ok_b = (ok & 0xFFFF_FFFFu64) != 0u64
+                if ok_b {
+                    let l = rd_i32(tmp) ?? 0i32
+                    let t = rd_i32(tmp + 4u64) ?? 0i32
+                    let r = rd_i32(tmp + 8u64) ?? 0i32
+                    let b = rd_i32(tmp + 12u64) ?? 0i32
+                    rect = Rect.new(l, t, r, b)
+                }
+                scratch_free(mut state, tmp)
+                if !ok_b { return 0u64 }
+            }
+            let .Some(mapped) = Win32uCoreHost.window_map_rect_dpi(hwnd, rect, true, dpi) else {
+                return 0u64
+            }
+            let _ = wr_rect(rect_va, mapped)
+            1u64
+        }
+        16u32 => ext2(.User32, "GetWindow", hwnd, param_u32, 0u64)
+        17u32 => {
+            if param != 0u64 && !valid_param_bytes(param, 4u64, true) { return 0u64 }
+            ext2(.User32, "GetWindowThreadProcessId", hwnd, param, 0u64) & 0xFFFF_FFFFu64
+        }
+        18u32 => ext2(.User32, "GetWindowWord", hwnd, param_u32, 0u64) & 0xFFFFu64
+        19u32 => sext32(ext2(.User32, "IsChild", hwnd, param, 0u64))
+        20u32 => {
+            if !valid_param_bytes(param, 24u64, false) { return 0u64 }
+            let .Some(to) = rd_u64(param) else { return 0u64 }
+            let .Some(points) = rd_u64(param + 8u64) else { return 0u64 }
+            let .Some(count) = rd_u32(param + 16u64) else { return 0u64 }
+            let .Some(dpi) = rd_u32(param + 20u64) else { return 0u64 }
+            if count != 0u32 && !valid_guest(points, count.to_u64() * 8u64, false) {
+                set_last_error(ERR_NOACCESS)
+                return 0u64
+            }
+            ext5(
+                .User32Internal, "map_points_dpi",
+                hwnd, to, points, count.to_u64(), dpi.to_u64(), 0u64,
+            ) & 0xFFFF_FFFFu64
+        }
+        21u32 => sext32(ext2(.Gdi32, "MirrorRgn", hwnd, param_u32, 0u64))
+        22u32 => ext2(.User32, "MonitorFromWindow", hwnd, param_u32, 0u64)
+        28u32 => {
+            if hwnd != Win32uCoreHost.desktop_hwnd() && !Win32uCoreHost.window_exists(hwnd) {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return 0u64
+            }
+            if param == 0u64 {
+                Win32uCoreHost.monitor_dpi_for_window(hwnd).to_u64()
+            } else {
+                Win32uCoreHost.monitor_dpi_scaled_for_window(hwnd).to_u64()
+            }
+        }
+        _ => 0u64
+    }
+}

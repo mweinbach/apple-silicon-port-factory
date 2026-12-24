@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/dib.rs, adapted from Wine
+// 12.0-rc2 include/ntgdi.h, dlls/win32u/{dib,brush}.c and dlls/gdi32/{dc,objects}.c.
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1999 Huw D M Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win32k DIB and pattern/DIB brush system calls (`dib.rs`, 6 exports).
+namespace win32_win32u_core
+
+priv const CBM_INIT: u32 = 4u32
+
+priv fn dib_valid_transfer(
+    info_va: u64,
+    usage: u32,
+    max_info: u32,
+    max_bits: u32,
+    has_scans: bool,
+    scans: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !Win32uCoreHost.gdi_dib_transfer_range(info_va, usage, max_info, max_bits, has_scans, scans) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return false
+    }
+    true
+}
+
+priv fn fn_nt_gdi_create_dibitmap_internal(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let width = a.i32(1u64)
+    let height = a.i32(2u64)
+    let init = a.u32(3u64)
+    let bits = a.arg(4u64)
+    let info = a.arg(5u64)
+    let usage = a.u32(6u64)
+    let max_info = a.u32(7u64)
+    let max_bits = a.u32(8u64)
+    let flags = a.u32(9u64)
+    let transform = a.arg(10u64)
+    if flags != 0u32 || transform != 0u64 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if (init & CBM_INIT) != 0u32
+        && !dib_valid_transfer(info, usage, max_info, max_bits, true, abs_i32_u32(height))
+    {
+        return 0u64
+    }
+    ext7(
+        .Gdi32Internal,
+        "create_dibitmap_internal",
+        hdc,
+        ret_i32(width),
+        ret_i32(height),
+        ret_u32(init),
+        bits,
+        info,
+        ret_u32(usage),
+        0u64,
+    )
+}
+
+priv fn fn_nt_gdi_set_dibits_to_device_internal(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let x = a.i32(1u64)
+    let y = a.i32(2u64)
+    let width = a.u32(3u64)
+    let height = a.u32(4u64)
+    let x_src = a.i32(5u64)
+    let y_src = a.i32(6u64)
+    let start = a.u32(7u64)
+    let lines = a.u32(8u64)
+    let bits = a.arg(9u64)
+    let info = a.arg(10u64)
+    let usage = a.u32(11u64)
+    let max_bits = a.u32(12u64)
+    let max_info = a.u32(13u64)
+    let transform_coords = a.i32(14u64)
+    let transform = a.arg(15u64)
+    if transform_coords != WIN_FALSE {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if bits == 0u64 || !dib_valid_transfer(info, usage, max_info, max_bits, true, lines) {
+        return 0i32
+    }
+    if transform != 0u64 {
+        let obj_ty = (ext1(.Gdi32, "GetObjectType", transform, 0u64) & 0xFFFF_FFFFu64).to_u32()
+        if x != 0i32 || y != 0i32 || width != 0u32 || height != 0u32 || x_src != 0i32 || y_src != 0i32
+            || obj_ty != OBJ_BITMAP
+        {
+            return fail_bool(ERR_NOT_SUPPORTED)
+        }
+        return (ext7(
+            .Gdi32, "SetDIBits", hdc, transform, ret_u32(start), ret_u32(lines), bits, info, ret_u32(usage), 0u64,
+        ) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    }
+    let call_args: [u64; 12] = [
+        hdc, ret_i32(x), ret_i32(y), ret_u32(width), ret_u32(height),
+        ret_i32(x_src), ret_i32(y_src), ret_u32(start), ret_u32(lines),
+        bits, info, ret_u32(usage),
+    ]
+    let r = Win32uCoreHost.call_ext(.Gdi32, "SetDIBitsToDevice", call_args) ?? 0u64
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn fn_nt_gdi_stretch_dibits_internal(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hdc = a.rcx
+    let x = a.i32(1u64)
+    let y = a.i32(2u64)
+    let width = a.i32(3u64)
+    let height = a.i32(4u64)
+    let x_src = a.i32(5u64)
+    let y_src = a.i32(6u64)
+    let width_src = a.i32(7u64)
+    let height_src = a.i32(8u64)
+    let bits = a.arg(9u64)
+    let info = a.arg(10u64)
+    let usage = a.u32(11u64)
+    let rop = a.u32(12u64)
+    let max_info = a.u32(13u64)
+    let max_bits = a.u32(14u64)
+    let transform = a.arg(15u64)
+    if transform != 0u64 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if bits == 0u64 || !dib_valid_transfer(info, usage, max_info, max_bits, false, 0u32) {
+        return 0i32
+    }
+    let call_args: [u64; 13] = [
+        hdc, ret_i32(x), ret_i32(y), ret_i32(width), ret_i32(height),
+        ret_i32(x_src), ret_i32(y_src), ret_i32(width_src), ret_i32(height_src),
+        bits, info, ret_u32(usage), ret_u32(rop),
+    ]
+    let r = Win32uCoreHost.call_ext(.Gdi32, "StretchDIBits", call_args) ?? 0u64
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn fn_nt_gdi_create_pattern_brush_internal(
+    bitmap: u64,
+    pen: i32,
+    is_8x8: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if pen != WIN_FALSE || is_8x8 != WIN_FALSE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    ext1(.Gdi32, "CreatePatternBrush", bitmap, 0u64)
+}
+
+priv fn fn_nt_gdi_create_dib_brush(
+    data_va: u64,
+    usage: u32,
+    size: u32,
+    is_8x8: i32,
+    pen: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if pen != WIN_FALSE || is_8x8 != WIN_FALSE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    ext3(.Gdi32Internal, "create_dib_brush", data_va, ret_u32(usage), ret_u32(size), 0u64)
+}
+
+priv fn fn_nt_gdi_icm_brush_info(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let brush = a.rdx
+    let info = a.r8
+    let bits = a.r9
+    let bits_size = a.arg(4u64)
+    let usage = a.arg(5u64)
+    let mode = a.u32(7u64)
+    if mode != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    let r = ext5(.Gdi32Internal, "icm_brush_info", brush, info, bits, bits_size, usage, 0u64)
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}

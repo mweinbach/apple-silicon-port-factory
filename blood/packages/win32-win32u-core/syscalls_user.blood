@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs (direct `NtUser*` syscall
+// adapters and `GetProcessUIContextInformation`). Ported from Wine 11.23 /
+// 12.0-rc2 include/ntuser.h and dlls/win32u/.
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Direct `NtUser*` syscall adapters, `GetProcessUIContextInformation`, and
+/// `caption_uses_lpk` helper from `crates/win32-rt/src/misc/win32u.rs`.
+namespace win32_win32u_core
+
+priv fn pack_point(x: u64, y: u64) -> u64 {
+    (x & 0xFFFF_FFFFu64) | ((y & 0xFFFF_FFFFu64) << 32u64)
+}
+
+priv fn usr_a8(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7]) ?? fb
+}
+
+priv fn usr_a9(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7, a8]) ?? fb
+}
+
+priv fn usr_a10(
+    dll: ExtDll, name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, fb: u64,
+) -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.call_ext(dll, name, [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9]) ?? fb
+}
+
+/// Returns `true` when the low nibble of the registered LPK flags is nonzero.
+pub fn caption_uses_lpk(state: Win32uCoreState) -> bool {
+    (state.lpk_flags & 15u32) != 0u32
+}
+
+priv fn fn_nt_user_register_lpk(mut state: Win32uCoreState, flags: u32) -> u64 {
+    state.lpk_flags = flags
+    1u64
+}
+
+priv fn fn_nt_user_get_dmanip_hook_init_function(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let module_va = a.rcx
+    let entry_va = a.rdx
+    if (module_va & 1u64) != 0u64 || !valid_guest(module_va, 520u64, true) { return 0u64 }
+    if (entry_va & 1u64) != 0u64 || !valid_guest(entry_va, 520u64, true) { return 0u64 }
+    if !wr_u16(module_va, 0u16) { return 0u64 }
+    let encoded = win32_rt_base.utf8_to_utf16le_z("InitializeDManipHook")
+    if !wr_bytes(entry_va, encoded.view_of()) { return 0u64 }
+    1u64
+}
+
+priv fn fn_nt_user_modify_user_startup_info_flags(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.User32Internal, "modify_startup_info_flags", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_drag_detect(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ext2(.User32, "DragDetect", a.rcx, pack_point(a.rdx, a.r8), 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_enable_mouse_in_pointer_for_thread() -> u64 needs { Win32uCoreHost } {
+    ext0(.User32Internal, "enable_mouse_in_pointer_for_thread", 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_get_pointer_info_list(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    usr_a8(
+        .User32Internal, "pointer_info_list",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+
+// DC, painting & window regions
+priv fn fn_nt_user_get_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetDC", a.rcx, 0u64) }
+priv fn fn_nt_user_get_dc_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetDCEx", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_release_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ReleaseDC", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_begin_paint(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "BeginPaint", a.rcx, a.rdx, 0u64) }
+priv fn fn_nt_user_end_paint(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "EndPaint", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_invalidate_rect(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "InvalidateRect", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_validate_rect(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ValidateRect", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_get_window_rgn_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if (a.r8 & 0xFFFF_FFFFu64) != 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    ext2(.User32, "GetWindowRgn", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_redraw_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "RedrawWindow", a.rcx, a.rdx, a.r8, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_update_rect(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetUpdateRect", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_window_rgn(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetWindowRgn", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_window_from_dc(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "WindowFromDC", a.rcx, 0u64) }
+
+// Messages & timers
+priv fn fn_nt_user_get_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "GetMessageW", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_peek_message(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "PeekMessageW", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_dispatch_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DispatchMessageW", a.rcx, 0u64) }
+priv fn fn_nt_user_translate_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "TranslateMessage", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_wait_message() -> u64 needs { Win32uCoreHost } { ext0(.User32, "WaitMessage", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_message_pos() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetMessagePos", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_reply_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "ReplyMessage", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_post_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "PostMessageW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_post_thread_message(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "PostThreadMessageW", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_timer(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "SetCoalescableTimer", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_set_system_timer(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "SetSystemTimer", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64, 0u64) }
+priv fn fn_nt_user_kill_system_timer(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "KillSystemTimer", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_queue_status(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetQueueStatus", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_message_extra_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetMessageExtraInfo", a.rcx, 0u64) }
+
+priv fn fn_nt_user_post_quit_message(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let _ = ext1(.User32, "PostQuitMessage", a.rcx & 0xFFFF_FFFFu64, 0u64)
+    1u64
+}
+
+priv fn fn_nt_user_notify_win_event(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let _ = ext4(.User32, "NotifyWinEvent", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, 0u64)
+    0u64
+}
+
+priv fn fn_nt_user_kill_timer(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "KillTimer", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_msg_wait_for_multiple_objects_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "MsgWaitForMultipleObjectsEx", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_register_window_message(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let .Units(units) = read_unicode_string_z(a.rcx) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ptr = scratch_wide_units_z(mut state, units.view_of())
+    if ptr == 0u64 { return 0u64 }
+    let res = ext1(.User32, "RegisterWindowMessageW", ptr, 0u64) & 0xFFFF_FFFFu64
+    scratch_free(mut state, ptr)
+    res
+}
+
+// Window lifecycle, geometry, style & properties
+priv fn fn_nt_user_destroy_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DestroyWindow", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_show_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ShowWindow", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_show_window_async(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ShowWindowAsync", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_move_window(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext6(.User32, "MoveWindow", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_window_pos(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext7(.User32, "SetWindowPos", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, a.arg(6u64) & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_enable_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "EnableWindow", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_set_window_long(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let off = (a.rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let newval = sext32(a.r8)
+    let ansi = (a.r9 & 0xFFFF_FFFFu64) != 0u64
+    if off == GWLP_WNDPROC {
+        let api = if ansi { "SetWindowLongPtrA" } else { "SetWindowLongPtrW" }
+        return ext3(.User32, api, a.rcx, a.rdx & 0xFFFF_FFFFu64, newval, 0u64) & 0xFFFF_FFFFu64
+    }
+    ext4(.User32Internal, "set_long", a.rcx, a.rdx & 0xFFFF_FFFFu64, newval, 4u64, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_set_window_long_ptr(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let api = if (a.r9 & 0xFFFF_FFFFu64) != 0u64 { "SetWindowLongPtrA" } else { "SetWindowLongPtrW" }
+    ext3(.User32, api, a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64)
+}
+
+priv fn fn_nt_user_set_sys_colors(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetSysColors", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_window_context_help_id(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetWindowContextHelpId", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_window_context_help_id(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "SetWindowContextHelpId", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_window_word(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetWindowWord", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFFu64, 0u64) & 0xFFFFu64 }
+priv fn fn_nt_user_set_class_word(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetClassWord", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFFu64, 0u64) & 0xFFFFu64 }
+priv fn fn_nt_user_set_class_long(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetClassLongW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_class_long_ptr(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetClassLongPtrW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) }
+priv fn fn_nt_user_get_window_placement(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetWindowPlacement", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_window_placement(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "SetWindowPlacement", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_update_layered_window(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    usr_a10(
+        .User32Internal, "update_layered_window",
+        a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        a.arg(6u64) & 0xFFFF_FFFFu64, a.arg(7u64), a.arg(8u64) & 0xFFFF_FFFFu64, a.arg(9u64), 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+priv fn fn_nt_user_get_layered_window_attributes(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "GetLayeredWindowAttributes", a.rcx, a.rdx, a.r8, a.r9, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_layered_window_attributes(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "SetLayeredWindowAttributes", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFu64, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_parent(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32Internal, "set_parent", a.rcx, a.rdx, 0u64) }
+priv fn fn_nt_user_get_ancestor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetAncestor", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) }
+
+priv fn fn_nt_user_find_window_ex(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let class_us = a.r8
+    let title_us = a.r9
+    let cls_r = read_unicode_string_z(class_us)
+    let title_r = read_unicode_string_z(title_us)
+    if (cls_r is .Malformed) || (title_r is .Malformed) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cls_ptr = 0u64
+    let cls_owned = false
+    match cls_r {
+        .Null => {}
+        .Units(u) => {
+            if u.len() == 1u64 && u[0u64] == 0u16 {
+                let atom = rd_u64(class_us + 8u64) ?? 0u64
+                if atom > 65535u64 { return 0u64 }
+                cls_ptr = atom
+            } else {
+                cls_ptr = scratch_wide_units_z(mut state, u.view_of())
+                if cls_ptr == 0u64 { return 0u64 }
+                cls_owned = true
+            }
+        }
+        .Malformed => return 0u64
+    }
+    let title_ptr = 0u64
+    let title_owned = false
+    if title_r is .Units(u) {
+        title_ptr = scratch_wide_units_z(mut state, u.view_of())
+        if title_ptr == 0u64 {
+            if cls_owned { scratch_free(mut state, cls_ptr) }
+            return 0u64
+        }
+        title_owned = true
+    }
+    let res = ext4(.User32, "FindWindowExW", a.rcx, a.rdx, cls_ptr, title_ptr, 0u64)
+    if title_owned { scratch_free(mut state, title_ptr) }
+    if cls_owned { scratch_free(mut state, cls_ptr) }
+    res
+}
+
+priv fn fn_nt_user_flash_window_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "FlashWindowEx", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_window_from_point(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "WindowFromPoint", pack_point(a.rcx, a.rdx), 0u64) }
+priv fn fn_nt_user_get_prop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetPropW", a.rcx, a.rdx, 0u64) }
+
+priv fn fn_nt_user_build_prop_list(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hwnd = a.rcx
+    let count = a.rdx & 0xFFFF_FFFFu64
+    let buffer = a.r8
+    let total_va = a.r9
+    if buffer == 0u64 || total_va == 0u64 { return ret_i32(NT_INVALID_PARAMETER) }
+    let .Some(props) = Win32uCoreHost.window_properties(hwnd) else { return ret_i32(NT_INVALID_HANDLE) }
+    let copied = min_u64(props.len(), count)
+    if !valid_guest(total_va, 4u64, true) || (copied != 0u64 && !valid_guest(buffer, copied * 16u64, true)) {
+        return ret_i32(NT_ACCESS_VIOLATION)
+    }
+    for i in 0u64..copied {
+        let p = buffer + (i * 16u64)
+        let prop = props[i]
+        if !wr_u64(p, prop.data)
+            || !wr_u16(p + 8u64, prop.atom)
+            || !wr_u8(p + 10u64, if prop.is_string { 1u8 } else { 0u8 })
+        {
+            return ret_i32(NT_ACCESS_VIOLATION)
+        }
+    }
+    if !wr_u32(total_va, props.len().to_u32()) { return ret_i32(NT_ACCESS_VIOLATION) }
+    ret_i32(if props.len() > count { NT_BUFFER_TOO_SMALL } else { NT_SUCCESS })
+}
+
+priv fn fn_nt_user_get_atom_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let atom = (a.rcx & 0xFFFFu64).to_u16()
+    let us_va = a.rdx
+    if !valid_gdi_buf(us_va, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(max_len) = rd_u16(us_va + 2u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dst) = rd_u64(us_va + 8u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cap = (max_len.to_u64()) / 2u64
+    if cap == 0u64 || dst == 0u64 {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    let name_opt = Win32uCoreHost.class_name_by_atom(atom)
+    let resolved = if name_opt.is_some() {
+        move name_opt
+    } else {
+        Win32uCoreHost.global_get_atom_name(atom)
+    }
+    let .Some(text) = resolved else { return 0u64 }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    let raw_units = if encoded.len() >= 2u64 { (encoded.len() / 2u64) - 1u64 } else { 0u64 }
+    let capped_255 = min_u64(raw_units, 255u64)
+    if capped_255 == 0u64 { return 0u64 }
+    let n = min_u64(capped_255, cap - 1u64)
+    if !valid_gdi_buf(dst, (n + 1u64) * 2u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    if n > 0u64 {
+        let out = std.bytes.Bytes.with_capacity(n * 2u64)
+        let ev = encoded.view_of()
+        for i in 0u64..(n * 2u64) { out.push_byte(ev[i]) }
+        if !wr_bytes(dst, out.view_of()) {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+    }
+    if !wr_u16(dst + (n * 2u64), 0u16) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    n
+}
+
+priv fn fn_nt_user_set_prop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetPropW", a.rcx, a.rdx, a.r8, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_remove_prop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "RemovePropW", a.rcx, a.rdx, 0u64) }
+priv fn fn_nt_user_get_window_thread(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetWindowThreadProcessId", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_window_thread_process_id(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32Internal, "minuser585_thread_id", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_get_class_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let hwnd = a.rcx
+    let real = (a.rdx & 0xFFFF_FFFFu64) != 0u64
+    let out_va = a.r8
+    if !valid_guest(out_va, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(max_len) = rd_u16(out_va + 2u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(buf) = rd_u64(out_va + 8u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cap = max_len.to_u64() / 2u64
+    if cap <= 1u64 {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    if !valid_guest(buf, cap * 2u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let api = if real { "RealGetWindowClassW" } else { "GetClassNameW" }
+    ext3(.User32, api, hwnd, buf, cap, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_unregister_class(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    ret_i32(Win32uCoreHost.classes_unregister(a.rcx, a.rdx, a.r8))
+}
+
+// Input, focus, keyboard, cursor & RawInput
+priv fn fn_nt_user_get_key_state(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetKeyState", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFFu64 }
+priv fn fn_nt_user_get_async_key_state(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetAsyncKeyState", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFFu64 }
+
+priv fn fn_nt_user_schedule_dispatch_notification(a: Win64Args) -> u64 needs { Win32uCoreHost } {
+    let .Some(snap) = Win32uCoreHost.window_snap(a.rcx) else { return 0u64 }
+    Win32uCoreHost.queue_notify_dispatch(snap.tid)
+    2u64
+}
+
+priv fn fn_nt_user_get_keyboard_state(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetKeyboardState", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_keyboard_state(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetKeyboardState", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_cursor_pos(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetCursorPos", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_cursor_pos(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "SetCursorPos", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_clip_cursor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "ClipCursor", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_clip_cursor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetClipCursor", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_cursor() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetCursor", 0u64) }
+priv fn fn_nt_user_set_cursor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetCursor", a.rcx, 0u64) }
+priv fn fn_nt_user_show_cursor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "ShowCursor", a.rcx & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_cursor_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetCursorInfo", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_destroy_cursor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DestroyCursor", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_draw_icon_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    usr_a9(
+        .Gdi32, "DrawIconEx",
+        a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9,
+        a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64,
+        a.arg(6u64) & 0xFFFF_FFFFu64, a.arg(7u64), a.arg(8u64) & 0xFFFF_FFFFu64, 0u64,
+    ) & 0xFFFF_FFFFu64
+}
+priv fn fn_nt_user_get_icon_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ret_i32(Win32uCoreHost.icons_get_info(a.rcx, a.rdx, a.r8, a.r9)) }
+priv fn fn_nt_user_get_foreground_window() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetForegroundWindow", 0u64) }
+priv fn fn_nt_user_set_foreground_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetForegroundWindow", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_active_window(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetActiveWindow", a.rcx, 0u64) }
+priv fn fn_nt_user_set_focus(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetFocus", a.rcx, 0u64) }
+priv fn fn_nt_user_set_capture(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetCapture", a.rcx, 0u64) }
+priv fn fn_nt_user_release_capture() -> u64 needs { Win32uCoreHost } { ext0(.User32, "ReleaseCapture", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_gui_thread_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetGUIThreadInfo", a.rcx & 0xFFFF_FFFFu64, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_map_virtual_key_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "MapVirtualKeyExW", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_to_unicode_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext7(.User32, "ToUnicodeEx", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, a.arg(4u64) & 0xFFFF_FFFFu64, a.arg(5u64) & 0xFFFF_FFFFu64, a.arg(6u64), 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_vk_key_scan_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "VkKeyScanExW", a.rcx & 0xFFFFu64, a.rdx, 0xFFFFu64) & 0xFFFFu64 }
+priv fn fn_nt_user_get_key_name_text(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetKeyNameTextW", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_keyboard_layout(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetKeyboardLayout", a.rcx & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_get_keyboard_layout_list(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetKeyboardLayoutList", a.rcx & 0xFFFF_FFFFu64, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_keyboard_layout_name(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetKeyboardLayoutNameW", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_activate_keyboard_layout(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ActivateKeyboardLayout", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_send_input(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SendInput", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_track_mouse_event(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "TrackMouseEvent", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_register_raw_input_devices(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "RegisterRawInputDevices", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_registered_raw_input_devices(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetRegisteredRawInputDevices", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_raw_input_data(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "GetRawInputData", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, a.arg(4u64) & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_raw_input_device_list(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetRawInputDeviceList", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_raw_input_device_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "GetRawInputDeviceInfoW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_raw_input_buffer(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetRawInputBuffer", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_double_click_time() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetDoubleClickTime", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_register_hot_key(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "RegisterHotKey", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_unregister_hot_key(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "UnregisterHotKey", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+
+// Metrics, SPI, monitors, DPI, clipboard, menus, hooks, stations
+priv fn fn_nt_user_get_system_metrics(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetSystemMetrics", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_system_metrics_for_dpi(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetSystemMetricsForDpi", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_system_parameters_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "SystemParametersInfoW", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_system_parameters_info_for_dpi(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "SystemParametersInfoForDpi", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64) & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_dpi_for_monitor(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "GetDpiForMonitorInternal", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_process_dpi_awareness_context(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetDpiAwarenessContextForProcess", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_process_dpi_awareness_context(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetProcessDpiAwarenessContext", sext32(a.rcx), 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_enum_display_monitors(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "EnumDisplayMonitors", a.rcx, a.rdx, a.r8, a.r9, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_enum_display_devices(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let dev_ptr = match read_unicode_string_z(a.rcx) {
+        .Null => 0u64
+        .Malformed => return ret_i32(NT_INVALID_PARAMETER)
+        .Units(u) => {
+            let p = scratch_wide_units_z(mut state, u.view_of())
+            if p == 0u64 { return ret_i32(NT_UNSUCCESSFUL) }
+            p
+        }
+    }
+    let ok = ext4(.User32, "EnumDisplayDevicesW", dev_ptr, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9 & 0xFFFF_FFFFu64, 0u64)
+    scratch_free(mut state, dev_ptr)
+    ret_i32(if (ok & 0xFFFF_FFFFu64) != 0u64 { NT_SUCCESS } else { NT_UNSUCCESSFUL })
+}
+
+priv fn fn_nt_user_enum_display_settings(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let dev_ptr = match read_unicode_string_z(a.rcx) {
+        .Null => 0u64
+        .Malformed => return ret_i32(fail_bool(ERR_INVALID_PARAMETER))
+        .Units(u) => {
+            let p = scratch_wide_units_z(mut state, u.view_of())
+            if p == 0u64 { return 0u64 }
+            p
+        }
+    }
+    let res = ext4(.User32, "EnumDisplaySettingsExW", dev_ptr, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64
+    scratch_free(mut state, dev_ptr)
+    res
+}
+
+priv fn fn_nt_user_change_display_settings(
+    mut state: Win32uCoreState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let dev_ptr = match read_unicode_string_z(a.rcx) {
+        .Null => 0u64
+        .Malformed => return ret_i32(-5i32) // DISP_CHANGE_BADPARAM
+        .Units(u) => {
+            let p = scratch_wide_units_z(mut state, u.view_of())
+            if p == 0u64 { return ret_i32(-1i32) }
+            p
+        }
+    }
+    let res = ext5(.User32, "ChangeDisplaySettingsExW", dev_ptr, a.rdx, a.r8, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), ret_i32(-1i32)) & 0xFFFF_FFFFu64
+    scratch_free(mut state, dev_ptr)
+    res
+}
+
+priv fn fn_nt_user_get_display_config_buffer_sizes(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetDisplayConfigBufferSizes", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8, ERR_NOT_SUPPORTED.to_u64()) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_display_config_get_device_info(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32Internal, "nt_display_config_get_device_info", a.rcx, ret_i32(NT_NOT_IMPLEMENTED)) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_open_clipboard(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "OpenClipboard", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_close_clipboard() -> u64 needs { Win32uCoreHost } { ext0(.User32, "CloseClipboard", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_empty_clipboard() -> u64 needs { Win32uCoreHost } { ext0(.User32, "EmptyClipboard", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_count_clipboard_formats() -> u64 needs { Win32uCoreHost } { ext0(.User32, "CountClipboardFormats", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_enum_clipboard_formats(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "EnumClipboardFormats", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_is_clipboard_format_available(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "IsClipboardFormatAvailable", a.rcx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_clipboard_sequence_number() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetClipboardSequenceNumber", 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_priority_clipboard_format(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetPriorityClipboardFormat", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_updated_clipboard_formats(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetUpdatedClipboardFormats", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_clipboard_owner() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetClipboardOwner", 0u64) }
+priv fn fn_nt_user_get_open_clipboard_window() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetOpenClipboardWindow", 0u64) }
+priv fn fn_nt_user_get_clipboard_viewer() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetClipboardViewer", 0u64) }
+priv fn fn_nt_user_set_clipboard_viewer(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetClipboardViewer", a.rcx, 0u64) }
+priv fn fn_nt_user_change_clipboard_chain(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "ChangeClipboardChain", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_add_clipboard_format_listener(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "AddClipboardFormatListener", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_remove_clipboard_format_listener(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "RemoveClipboardFormatListener", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_clipboard_format_name(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "GetClipboardFormatNameW", a.rcx & 0xFFFF_FFFFu64, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_create_accelerator_table(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "CreateAcceleratorTableW", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_copy_accelerator_table(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "CopyAcceleratorTableW", a.rcx, a.rdx, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_destroy_accelerator_table(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DestroyAcceleratorTable", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_translate_accelerator(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "TranslateAcceleratorW", a.rcx, a.rdx, a.r8, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_menu_item_from_point(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "MenuItemFromPoint", a.rcx, a.rdx, pack_point(a.r8, a.r9), 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_create_menu() -> u64 needs { Win32uCoreHost } { ext0(.User32, "CreateMenu", 0u64) }
+priv fn fn_nt_user_create_popup_menu() -> u64 needs { Win32uCoreHost } { ext0(.User32, "CreatePopupMenu", 0u64) }
+priv fn fn_nt_user_destroy_menu(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DestroyMenu", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_menu(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "SetMenu", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_draw_menu_bar(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "DrawMenuBar", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_delete_menu(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "DeleteMenu", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_remove_menu(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "RemoveMenu", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_enable_menu_item(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "EnableMenuItem", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_check_menu_item(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "CheckMenuItem", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_system_menu(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetSystemMenu", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_set_menu_context_help_id(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "SetMenuContextHelpId", a.rcx, a.rdx & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_set_menu_default_item(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "SetMenuDefaultItem", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_thunked_menu_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if a.rdx == 0u64 { return ret_i32(fail_bool(ERR_NOACCESS)) }
+    ext2(.User32, "SetMenuInfo", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_thunked_menu_item_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let menu = a.rcx
+    let pos = a.rdx & 0xFFFF_FFFFu64
+    let flags = a.r8 & 0xFFFF_FFFFu64
+    let method = (a.r9 & 0xFFFF_FFFFu64).to_u32()
+    let info = a.arg(4u64)
+    let by_pos = if (flags & 0x400u64) != 0u64 { 1u64 } else { 0u64 }
+    if method == 0u32 || method == 1u32 || method == 5u32 || method == 6u32 {
+        if info != 0u64 && !valid_param_bytes(info, 4u64, false) { return 0u64 }
+        if info == 0u64 || (rd_u32(info) ?? 0u32) != 80u32 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    let r = match method {
+        0u32 => ext4(.User32, "SetMenuItemInfoW", menu, pos, by_pos, info, 0u64)
+        1u32 => ext4(.User32, "InsertMenuItemW", menu, pos, by_pos, info, 0u64)
+        2u32 => {
+            if !valid_param_bytes(info, 68u64, false) { return 0u64 }
+            let last = (rd_u32(info + 64u64) ?? 0u32).to_u64()
+            let check = (rd_u32(info + 4u64) ?? 0u32).to_u64()
+            ext5(.User32, "CheckMenuRadioItem", menu, pos, last, check, flags, 0u64)
+        }
+        3u32 => ext3(.User32, "GetMenuDefaultItem", menu, pos, flags, 0xFFFF_FFFFu64)
+        4u32 => ext2(.User32, "GetMenuItemID", menu, pos, 0xFFFF_FFFFu64)
+        5u32 => ext4(.User32, "GetMenuItemInfoA", menu, pos, by_pos, info, 0u64)
+        6u32 => ext4(.User32, "GetMenuItemInfoW", menu, pos, by_pos, info, 0u64)
+        7u32 => ext3(.User32, "GetMenuState", menu, pos, flags, 0xFFFF_FFFFu64)
+        8u32 => ext2(.User32, "GetSubMenu", menu, pos, 0u64)
+        _ => 0u64
+    }
+    r & 0xFFFF_FFFFu64
+}
+
+priv fn fn_nt_user_track_popup_menu_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext6(.User32, "TrackPopupMenuEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), a.arg(5u64), 0u64) & 0xFFFF_FFFFu64 }
+
+priv fn fn_nt_user_set_windows_hook_ex(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let api = if a.u32(5u64) != 0u32 { "SetWindowsHookExA" } else { "SetWindowsHookExW" }
+    ext4(.User32, api, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), a.rcx, a.r8 & 0xFFFF_FFFFu64, 0u64)
+}
+
+priv fn fn_nt_user_unhook_windows_hook(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let r = ext2(.User32, "UnhookWindowsHook", a.rcx & 0xFFFF_FFFFu64, a.rdx, 0u64) & 0xFFFF_FFFFu64
+    if r == 0u64 { set_last_error(ERR_INVALID_HOOK_HANDLE) }
+    r
+}
+
+priv fn fn_nt_user_unhook_windows_hook_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "UnhookWindowsHookEx", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_call_next_hook_ex(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext4(.User32, "CallNextHookEx", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9, 0u64) }
+priv fn fn_nt_user_set_win_event_hook(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    ext7(
+        .User32, "SetWinEventHook",
+        a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8, a.arg(4u64),
+        a.arg(5u64) & 0xFFFF_FFFFu64, a.arg(6u64) & 0xFFFF_FFFFu64, a.arg(7u64) & 0xFFFF_FFFFu64, 0u64,
+    )
+}
+priv fn fn_nt_user_unhook_win_event(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "UnhookWinEvent", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_process_window_station() -> u64 needs { Win32uCoreHost } { ext0(.User32, "GetProcessWindowStation", 0u64) }
+priv fn fn_nt_user_close_window_station(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "CloseWindowStation", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_get_thread_desktop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "GetThreadDesktop", a.rcx & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_set_thread_desktop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "SetThreadDesktop", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_close_desktop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "CloseDesktop", a.rcx, 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_open_input_desktop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32, "OpenInputDesktop", a.rcx & 0xFFFF_FFFFu64, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0u64) }
+priv fn fn_nt_user_get_object_information(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } { ext5(.User32, "GetUserObjectInformationW", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8, a.r9 & 0xFFFF_FFFFu64, a.arg(4u64), 0u64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_wait_for_input_idle(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.User32Internal, "wait_for_input_idle", a.rcx, a.rdx & 0xFFFF_FFFFu64, a.r8 & 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64 }
+priv fn fn_nt_user_select_palette(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext3(.Gdi32, "SelectPalette", a.rcx, a.rdx, a.r8 & 0xFFFFu64, 0u64) }
+
+priv fn fn_nt_user_trace_logging_send_mixed_mode_telemetry() -> u64 needs { Win32uCoreHost } {
+    Win32uCoreHost.advapi_trace_mixed_dpi()
+    1u64
+}
+
+priv fn fn_nt_user_set_process_restriction_exemption(
+    mut state: Win32uCoreState,
+    enable: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if !Win32uCoreHost.advapi_guest_developer_mode() {
+        return ret_i32(fail_bool(ERR_ACCESS_DENIED))
+    }
+    state.ui_exempt = (enable & 1u32) != 0u32
+    1u64
+}
+
+priv fn fn_nt_user_get_process_ui_context_information(
+    state: Win32uCoreState,
+    process: u64,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    if info_va == 0u64 { return ret_i32(fail_bool(ERR_INVALID_PARAMETER)) }
+    let current = Win32uCoreHost.is_self_process(process)
+    let valid_proc = current || Win32uCoreHost.is_child_process_handle(process)
+    if !valid_proc { return ret_i32(fail_bool(ERR_INVALID_HANDLE)) }
+    let flags = if current && state.ui_exempt { PROCESS_UIF_RESTRICTIONS_DISABLED } else { PROCESS_UIF_NONE }
+    if !valid_guest(info_va, 8u64, true) || !valid_io(info_va, 8u64, true) {
+        return ret_i32(fail_bool(ERR_NOACCESS))
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u32_le(PROCESS_UICONTEXT_DESKTOP)
+    out.push_u32_le(flags)
+    if !wr_bytes(info_va, out.view_of()) { return ret_i32(fail_bool(ERR_NOACCESS)) }
+    1u64
+}

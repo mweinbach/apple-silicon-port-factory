@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u.rs and submodules
+// {adapter,audio110,ccd346,clipmeta,con294,cross124,dial319,dib,edgy376,
+// glass297,kmt_va,kmtswap,kstats74,proc68,touch73,transition301,user66,
+// windows52}.rs. Ported from Wine 11.23 / 12.0-rc2 dlls/win32u/ and
+// include/{ntgdi,ntuser,ddk/d3dkmthk}.h.
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2021 Jacek Caban, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Win32uCoreState`), dispatch-band constants (`0xFFFF_4000_5000_0000`),
+/// Win32/NTSTATUS constants, `Win64Args` ABI argument reader, and shared value
+/// types for `win32_win32u_core` (`win32u.dll` slot `0x50`, `494` exports).
+namespace win32_win32u_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_5000_0000..0xFFFF_4000_5100_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `win32u.dll` core `FnPtr` export slots (`0..494`).
+pub const EXPORT_COUNT: u64 = 494u64
+/// Number of named public exports (`0..494`; 1 also carries fixed ordinal `2521`).
+pub const NAMED_EXPORT_COUNT: u64 = 494u64
+/// Total fixed PE32+ ordinals bound (`GetProcessUIContextInformation@2521`).
+pub const FIXED_ORDINAL_COUNT: u64 = 1u64
+/// Fixed ordinal for `GetProcessUIContextInformation`.
+pub const ORDINAL_GET_PROCESS_UI_CONTEXT_INFO: u16 = 2521u16
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports owned by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Pseudo-handles matching Windows x64 (`(HANDLE)-1` / `(HANDLE)-2`).
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+/// Canonical sentinel desktop HWND (matches `user32::window::DESKTOP_HWND`).
+pub const DEFAULT_DESKTOP_HWND: u64 = 0x0001_0000u64
+
+/// `PROCESS_UICONTEXT_*` and `PROCESS_UIF_*` constants.
+pub const PROCESS_UICONTEXT_DESKTOP: u32 = 0u32
+pub const PROCESS_UICONTEXT_IMMERSIVE: u32 = 1u32
+pub const PROCESS_UICONTEXT_IMMERSIVE_BROKER: u32 = 2u32
+pub const PROCESS_UICONTEXT_IMMERSIVE_BROWSER: u32 = 3u32
+pub const PROCESS_UIF_NONE: u32 = 0u32
+pub const PROCESS_UIF_AUTHORING_MODE: u32 = 1u32
+pub const PROCESS_UIF_RESTRICTIONS_DISABLED: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, error codes, and NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = 0i32
+pub const WIN_TRUE: i32 = 1i32
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERR_INVALID_HOOK_HANDLE: u32 = 1404u32
+pub const ERR_INVALID_MONITOR_HANDLE: u32 = 1461u32
+pub const ERR_BAD_CONFIGURATION: u32 = 1610u32
+pub const ERR_GEN_FAILURE: u32 = 31u32
+pub const ERR_GRAPHICS_STALE_VIDPN_TOPOLOGY: u32 = 0xC026_2337u32
+
+pub const NT_SUCCESS: i32 = 0i32
+pub const NT_DATATYPE_MISALIGNMENT: i32 = -2147483646i32 // 0x8000_0002
+pub const NT_BUFFER_OVERFLOW: i32 = -2147483643i32 // 0x8000_0005
+pub const NT_UNSUCCESSFUL: i32 = -1073741823i32 // 0xC000_0001
+pub const NT_NOT_IMPLEMENTED: i32 = -1073741822i32 // 0xC000_0002
+pub const NT_ACCESS_VIOLATION: i32 = -1073741819i32 // 0xC000_0005
+pub const NT_INVALID_HANDLE: i32 = -1073741816i32 // 0xC000_0008
+pub const NT_INVALID_PARAMETER: i32 = -1073741811i32 // 0xC000_000D
+pub const NT_NO_MEMORY: i32 = -1073741801i32 // 0xC000_0017
+pub const NT_ACCESS_DENIED: i32 = -1073741790i32 // 0xC000_0022
+pub const NT_BUFFER_TOO_SMALL: i32 = -1073741789i32 // 0xC000_0023
+pub const NT_OBJECT_TYPE_MISMATCH: i32 = -1073741788i32 // 0xC000_0024
+pub const NT_OBJECT_NAME_NOT_FOUND: i32 = -1073741772i32 // 0xC000_0034
+pub const NT_OBJECT_NAME_COLLISION: i32 = -1073741771i32 // 0xC000_0035
+pub const NT_NO_TOKEN: i32 = -1073741700i32 // 0xC000_007C
+pub const NT_NOT_SUPPORTED: i32 = -1073741637i32 // 0xC000_00BB
+pub const NT_INVALID_PARAMETER_2: i32 = -1073741584i32 // 0xC000_00F0
+pub const NT_INVALID_PARAMETER_4: i32 = -1073741582i32 // 0xC000_00F2
+pub const NT_INVALID_PARAMETER_5: i32 = -1073741581i32 // 0xC000_00F3
+pub const NT_DEVICE_REMOVED: i32 = -1073741130i32 // 0xC000_02B6
+pub const NT_PRESENT_OCCLUDED: i32 = -1071775738i32 // 0xC01E_0006
+pub const NT_ABANDONED_SWAPCHAIN: i32 = -1071775726i32 // 0xC01E_0012
+pub const NT_ALLOCATION_BUSY: i32 = -1071775486i32 // 0xC01E_0102
+pub const NT_INVALID_SOURCE: i32 = -1071774972i32 // 0xC01E_0304
+pub const NT_NO_RECOMMENDED_VIDPN: i32 = -1071774970i32 // 0xC01E_0306
+pub const NT_STALE_VIDPN_TOPOLOGY: i32 = -1071774921i32 // 0xC01E_0337
+pub const HR_ERROR_BAD_CONFIGURATION: i32 = -2147023286i32 // 0x8007_064A
+
+pub const GDI_ERROR_U32: u32 = 0xFFFF_FFFFu32
+pub const GDI_ERROR_U64: u64 = 0xFFFF_FFFFu64
+pub const CLR_INVALID_U64: u64 = 0xFFFF_FFFFu64
+pub const SP_ERROR_U64: u64 = 0xFFFF_FFFFu64
+pub const DEFAULT_CHARSET_U64: u64 = 1u64
+
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const GWLP_WNDPROC: i32 = -4i32
+pub const GCLP_WNDPROC: i32 = -24i32
+pub const HANDLE_FLAG_INHERIT: u32 = 1u32
+pub const OBJ_INHERIT: u32 = 0x0000_0002u32
+
+// ---------------------------------------------------------------------------
+// Uniform registration, data-export, and Win64 ABI argument types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary returned by `register_exports` and `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub names_registered: u64 = 0u64
+    pub names_skipped: u64 = 0u64
+    pub ordinals_registered: u64 = 0u64
+    pub ordinals_skipped: u64 = 0u64
+}
+
+/// Descriptor for a `DataPtr` export (empty for `win32_win32u_core`).
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Shared geometry, display, window, HID, KMT, and subsystem value types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    (r.right.to_i64() - r.left.to_i64()).to_i32()
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    (r.bottom.to_i64() - r.top.to_i64()).to_i32()
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    let l = max_i32(a.left, b.left)
+    let t = max_i32(a.top, b.top)
+    let r = min_i32(a.right, b.right)
+    let bt = min_i32(a.bottom, b.bottom)
+    l < r && t < bt
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DisplayMode {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub refresh_num: u32 = 60u32
+    pub refresh_den: u32 = 1u32
+    pub refresh_hz_rounded: u32 = 60u32
+}
+
+pub struct MonitorInfo {
+    pub id: u32
+    pub primary: bool
+    pub rect: Rect
+    pub refresh_num: u32
+    pub refresh_den: u32
+    pub refresh_hz: u32
+    pub boot_persistent: bool
+    pub modes: Vec<DisplayMode>
+}
+
+pub struct DisplayAdapterDesc {
+    pub name: str
+    pub interface_path: str
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AdapterIdentity {
+    pub luid: u64 = 0u64
+    pub umd_version: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WindowPropEntry {
+    pub data: u64 = 0u64
+    pub atom: u16 = 0u16
+    pub is_string: bool = false
+}
+
+@derive(Default, Eq, Show)
+pub struct WindowInfoSnap {
+    pub hwnd: u64 = 0u64
+    /// Monotonic generation token distinguishing recycled HWNDs (replaces `Arc::ptr_eq`).
+    pub identity: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub queue_id: u64 = 0u64
+    pub queue_has_owner: bool = false
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub parent: u64 = 0u64
+    pub rect: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub message_only: bool = false
+    pub destroying: bool = false
+    pub text_len: u64 = 0u64
+    pub is_top_level: bool = false
+    pub on_default_desktop: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WindowRef {
+    pub hwnd: u64 = 0u64
+    pub identity: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct KmtAllocInfo {
+    pub device: u32 = 0u32
+    pub byte_len: u64 = 0u64
+    pub read_only: bool = false
+    pub can_page: bool = false
+    pub offered: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum KmtUnmappedState {
+    NoAccess
+    Zero
+}
+
+@derive(Copy, Eq, Show)
+pub enum KmtVaOpKind {
+    Map
+    SetSpecial
+    Copy
+}
+
+@derive(Default, Eq, Show)
+pub struct KmtVaOp {
+    pub kind: u32 = 0u32 // 0=Map, 1=SetSpecial, 2=Copy
+    pub base: u64 = 0u64
+    pub size: u64 = 0u64
+    pub device: u32 = 0u32
+    pub allocation: u32 = 0u32
+    pub alloc_offset: u64 = 0u64
+    pub alloc_size: u64 = 0u64
+    pub protection: u64 = 0u64
+    pub driver_protection: u64 = 0u64
+    pub special_zero: bool = false
+    pub copy_src: u64 = 0u64
+}
+
+/// Classification result for an NT kernel handle lookup (`kmtswap` / `con294`).
+@derive(Copy, Eq, Show)
+pub enum NtObjectKind {
+    Missing
+    Other
+    Process { granted_access: u32, is_self: bool }
+    Event
+    DxgkSharedResource { object_id: u64 }
+    DxgkSharedSwapChain { object_id: u64 }
+    DxgkSharedBundle { object_id: u64 }
+}
+
+/// Parsed `OBJECT_ATTRIBUTES` for KMT NT objects (`flags`, optional name).
+pub struct KmtObjectAttrs {
+    pub flags: u32
+    pub name: Option<str>
+}
+
+/// HID usage capability descriptor for `dial319` (`user32::input::ext::UsageProperties`).
+@derive(Copy, Default, Eq, Show)
+pub struct UsageProperties {
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+    pub level: u16 = 0u16
+    pub logical_minimum: i32 = 0i32
+    pub logical_maximum: i32 = 0i32
+    pub physical_minimum: i32 = 0i32
+    pub physical_maximum: i32 = 0i32
+    pub unit: u32 = 0u32
+    pub exponent: u32 = 0u32
+}
+
+/// HID input injection value for `dial319` (`user32::input::ext::InputInjectionValue`).
+@derive(Copy, Default, Eq, Show)
+pub struct InputInjectionValue {
+    pub page: u16 = 0u16
+    pub usage: u16 = 0u16
+    pub value: i32 = 0i32
+}
+
+/// Contact snapshot passed by touch injection into `edgy376`.
+@derive(Copy, Default, Eq, Show)
+pub struct EdgyContact {
+    pub kind: u32 = 0u32
+    pub pointer_id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub source: u64 = 0u64
+    pub metric: Point = Point { x: 0i32, y: 0i32 }
+    pub raw_metric: Point = Point { x: 0i32, y: 0i32 }
+    pub time: u32 = 0u32
+}
+
+/// Verified live target window for retargeting buffered frames and capture (`edgy376`).
+@derive(Copy, Default, Eq, Show)
+pub struct EdgyRetarget {
+    pub hwnd: u64 = 0u64
+    pub window_identity: u64 = 0u64
+    pub queue_id: u64 = 0u64
+    pub primary_pointer_id: u32 = 0u32
+}
+
+/// Deferred `WM_EDGY_INERTIA (0x023D)` post emitted on non-Edgy `Top` lift.
+@derive(Copy, Default, Eq, Show)
+pub struct EdgyInertiaPost {
+    pub window_identity: u64 = 0u64
+    pub registration_id: u64 = 0u64
+    pub device: u64 = 0u64
+    pub hwnd: u64 = 0u64
+    pub location: u32 = 0u32
+    pub time_ms: u32 = 0u32
+}
+
+/// Outcome returned by `edgy_process_frame`.
+@derive(Copy, Eq, Show)
+pub enum EdgyDecision {
+    Buffer
+    Deliver {
+        flush_buffered: bool
+        retarget: Option<EdgyRetarget>
+        inertia_post: Option<EdgyInertiaPost>
+    }
+}
+
+/// Action returned by `edgy_on_window_destroyed`.
+@derive(Copy, Eq, Show)
+pub enum EdgyWindowTeardown {
+    None
+    DiscardBuffered
+    FlushBuffered
+}
+
+/// External target DLL selector for `Win32uCoreHost.call_ext`.
+@derive(Copy, Eq, Show)
+pub enum ExtDll {
+    User32
+    Gdi32
+    Imm32
+    User32Internal
+    Gdi32Internal
+    Imm32Internal
+    Kernel32
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-module state records stored inside `Win32uCoreState`
+// ---------------------------------------------------------------------------
+
+priv struct SoundConnection {
+    session_id: u32
+    endpoint: str
+    user_sid: Vec<u8>
+    generation: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ConsoleCaret {
+    hwnd: u64 = 0u64
+    tid: u32 = 0u32
+    rc: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ReserveKeysEntry {
+    hwnd: u64 = 0u64
+    bits: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ConsoleOwner {
+    pid: u32 = 0u32
+    tid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ChannelSyncSlot {
+    batch_id: u32 = 0u32
+    sync_id: u64 = 0u64
+    in_flight: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct StartGlassState {
+    flags: u32 = 0u32
+    has_deadline: bool = false
+    deadline_ms: u64 = 0u64
+    has_last_effective: bool = false
+    last_effective: u64 = 0u64
+    generation: u64 = 0u64
+    used: bool = false
+    app_starting_fast: bool = false
+    dispatch_depth: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ControlState {
+    x: i32 = 0i32
+    y: i32 = 0i32
+    raw_x: i32 = 0i32
+    raw_y: i32 = 0i32
+    flags: u32 = 0u32
+    rotation_delta: i32 = 0i32
+}
+
+priv struct DialInputRecord {
+    report_id: u16
+    created_ms: u64
+    target: Option<WindowRef>
+    state: ControlState
+    has_raw_report: bool
+    raw_values: Vec<InputInjectionValue>
+}
+
+priv struct DialDevice {
+    ext_handle: u64
+    live_id: u64
+    ic_id: u16
+    bounds: Rect
+    button_count: u32
+    dial_count: u32
+    rotation_resolution: i32
+    rotation_acc: i32
+    usages: Vec<UsageProperties>
+    focus: Option<WindowRef>
+    promotion_type: u32
+    bg: Option<WindowRef>
+    bg_mask: u32
+    inputs: Vec<DialInputRecord>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct EdgyListener {
+    device: u64 = 0u64
+    hwnd: u64 = 0u64
+    window_identity: u64 = 0u64
+    window_tid: u32 = 0u32
+    queue_id: u64 = 0u64
+    registration_id: u64 = 0u64
+    location: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct EdgyLastUp {
+    device: u64 = 0u64
+    time: u32 = 0u32
+    pt: Point = Point { x: 0i32, y: 0i32 }
+}
+
+priv struct EdgyData {
+    shell_hwnd: u64
+    shell_identity: u64
+    shell_tid: u32
+    listeners: Vec<EdgyListener>
+    fsm_state: u32 // 0=Idle, 1=Disambiguating, 2=EdgyActive, 3=Passthrough, 4=Error
+    active_device: u64
+    has_active_listener: bool
+    active_listener_device: u64
+    active_listener_location: u32
+    active_location: u32
+    active_primary_id: u32
+    start_pt: Point
+    start_time: u32
+    has_last_up: bool
+    last_up: EdgyLastUp
+    epoch: u64
+    next_registration_id: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SwapEndpoint {
+    device: u32 = 0u32
+    fail_if_busy: bool = false
+    available_event: u64 = 0u64
+    has_acquired: bool = false
+    acquired: u64 = 0u64
+}
+
+priv struct SwapSurfaceSlot {
+    present: bool
+    object_id: u64
+    state: u32 // 0=Free, 1=AcquiredByProducer, 2=QueuedForConsumer, 3=AcquiredByConsumer
+    metadata: Vec<u8>
+}
+
+priv struct SwapChainObj {
+    id: u64
+    luid: u64
+    access: u32
+    name: Option<str>
+    open_count: u64
+    abandoned: bool
+    has_producer: bool
+    producer: SwapEndpoint
+    has_consumer: bool
+    consumer: SwapEndpoint
+    surfaces: Vec<SwapSurfaceSlot>
+    free_queue: Vec<u64>
+    ready_queue: Vec<u64>
+    global_metadata: Vec<u8>
+}
+
+/// Owned, instance-scoped runtime state for `win32_win32u_core` (zero new TLS
+/// or process-global slots). All state is cleared by the idempotent `.destroy()`.
+pub struct Win32uCoreState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    // `win32u.rs` process flags
+    pub lpk_flags: u32
+    pub ui_exempt: bool
+    // `adapter.rs` local KMT adapter handle table (dense 32-bit KMT handles, top byte 0x00)
+    priv adapter_next: u32
+    priv adapters_open: Map<u32, AdapterIdentity>
+    // `audio110.rs` session sound channel
+    priv sound_conn: Option<SoundConnection>
+    priv sound_next_gen: u64
+    // `con294.rs` console control state
+    pub console_host_foreground: bool
+    priv console_caret: Option<ConsoleCaret>
+    priv console_reserve_keys: Map<u32, ReserveKeysEntry>
+    priv console_window_owners: Map<u64, ConsoleOwner>
+    // `cross124.rs` DirectComposition batch synchronization state
+    priv sync_next_id: u64
+    priv sync_by_channel: Map<u32, ChannelSyncSlot>
+    priv sync_active_ids: Map<u64, u32>
+    // `dial319.rs` interactive control manager
+    priv dial_next_device_id: u16
+    priv dial_next_report_id: u16
+    priv dial_default_focus: Option<WindowRef>
+    priv dial_default_promotion: u32
+    priv dial_default_resolution: i32
+    priv dial_default_bg: Option<WindowRef>
+    priv dial_default_bg_mask: u32
+    priv dial_devices: Vec<DialDevice>
+    // `edgy376.rs` edge gesture state machine
+    priv edgy: EdgyData
+    // `glass297.rs` StartGlass cursor feedback state
+    priv glass: StartGlassState
+    // `kstats74.rs` write-once hybrid query cache
+    priv hybrid_per_adapter: Map<u64, u32>
+    priv hybrid_slot_1: u32
+    priv hybrid_slot_2: u32
+    // `kmtswap.rs` process-local WDDM swapchain objects (dense u64 IDs, top byte 0x00)
+    priv swap_next_id: u64
+    priv swapchains: Map<u64, SwapChainObj>
+}
+
+priv fn new_edgy_data() -> EdgyData {
+    EdgyData {
+        shell_hwnd: 0u64
+        shell_identity: 0u64
+        shell_tid: 0u32
+        listeners: []
+        fsm_state: 0u32
+        active_device: 0u64
+        has_active_listener: false
+        active_listener_device: 0u64
+        active_listener_location: 0u32
+        active_location: 0u32
+        active_primary_id: 0u32
+        start_pt: Point {}
+        start_time: 0u32
+        has_last_up: false
+        last_up: EdgyLastUp {}
+        epoch: 1u64
+        next_registration_id: 1u64
+    }
+}
+
+/// Construct a fresh, empty `Win32uCoreState` (module-level alias for `Win32uCoreState.new()`).
+pub fn new() -> Win32uCoreState {
+    Win32uCoreState.new()
+}
+
+/// Construct a fresh, empty `Win32uCoreState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uCoreState.new() -> Win32uCoreState {
+    Win32uCoreState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `Win32uCoreState` bound to an explicit `(base, stride)`.
+pub fn Win32uCoreState.with_dispatch(base: u64, stride: u64) -> Win32uCoreState {
+    Win32uCoreState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        lpk_flags: 0u32
+        ui_exempt: false
+        adapter_next: 0u32
+        adapters_open: Map.new()
+        sound_conn: .None
+        sound_next_gen: 0u64
+        console_host_foreground: false
+        console_caret: .None
+        console_reserve_keys: Map.new()
+        console_window_owners: Map.new()
+        sync_next_id: 0u64
+        sync_by_channel: Map.new()
+        sync_active_ids: Map.new()
+        dial_next_device_id: 1u16
+        dial_next_report_id: 1u16
+        dial_default_focus: .None
+        dial_default_promotion: 1u32
+        dial_default_resolution: 0i32
+        dial_default_bg: .None
+        dial_default_bg_mask: 0u32
+        dial_devices: []
+        edgy: new_edgy_data()
+        glass: StartGlassState {}
+        hybrid_per_adapter: Map.new()
+        hybrid_slot_1: 0u32
+        hybrid_slot_2: 0u32
+        swap_next_id: 1u64
+        swapchains: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn Win32uCoreState.is_destroyed(state: Win32uCoreState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables and the lazy guest scratch heap (idempotent).
+pub fn Win32uCoreState.destroy(mut state: Win32uCoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.lpk_flags = 0u32
+    state.ui_exempt = false
+    state.adapter_next = 0u32
+    state.adapters_open = Map.new()
+    state.sound_conn = .None
+    state.sound_next_gen = 0u64
+    state.console_host_foreground = false
+    state.console_caret = .None
+    state.console_reserve_keys = Map.new()
+    state.console_window_owners = Map.new()
+    state.sync_next_id = 0u64
+    state.sync_by_channel = Map.new()
+    state.sync_active_ids = Map.new()
+    state.dial_next_device_id = 1u16
+    state.dial_next_report_id = 1u16
+    state.dial_default_focus = .None
+    state.dial_default_promotion = 1u32
+    state.dial_default_resolution = 0i32
+    state.dial_default_bg = .None
+    state.dial_default_bg_mask = 0u32
+    state.dial_devices = []
+    state.edgy = new_edgy_data()
+    state.glass = StartGlassState {}
+    state.hybrid_per_adapter = Map.new()
+    state.hybrid_slot_1 = 0u32
+    state.hybrid_slot_2 = 0u32
+    state.swap_next_id = 1u64
+    state.swapchains = Map.new()
+}
