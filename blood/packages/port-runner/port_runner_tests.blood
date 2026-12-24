@@ -5034,3 +5034,89 @@ test "sharded call counts aggregate across 64 shards, boxed RunnerJitSlot round-
         assert js.contains("\"pso_initialized\":true")
     }
 }
+
+test "diag_bridge persists milestones, stub hits, watchdog backoff, and clears pending_exit" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_exec.JitRunner.Disabled,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-diag-wb-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        defer {
+            close_and_drop_spawn_ch(move ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let rep_path = std.path.join(tmp.path(), "diag-wb.json")
+        let cap = TestStderrBuf.new()
+        defer cap.close()
+        provide { TestStderrSink(std.sync.Mutex.new(cap.share())) } {
+            let t0 = std.sys.Clock.now()
+            let ds = make_diag_state(
+                RunnerConfig { stub_report: true },
+                RunnerEnv { stall_ms: .Some(1_000u64) },
+                "demo", "demo.exe", tmp.path(),
+                .None, "jit", 1u32, t0, .Some(rep_path.clone()), .None, false,
+            )
+            install_diag_state(h, move ds)
+            record_runner_milestone(h, .MapImage, true, "3 module(s)")
+            let t1 = std.sys.Clock.now()
+            record_runner_stub_hit(h, "foo.dll!Bar", "unimpl", "missing")
+            record_runner_stub_hit(h, "foo.dll!Bar", "unimpl", "missing")
+            record_runner_stub_hit(h, "baz.dll!Qux", "wine_stub", "game.exe")
+
+            tick_pre_present_watchdog(h, t1 + 1_500_000_000u64)
+            let rep1 = with_diag(h) { mut slot => if slot is .Some(cur) { cur.pipeline.watchdog.stall_reports } else { 99u64 } }
+            assert rep1 == 1u64
+            tick_pre_present_watchdog(h, t1 + 3_000_000_000u64)
+            let rep2 = with_diag(h) { mut slot => if slot is .Some(cur) { cur.pipeline.watchdog.stall_reports } else { 99u64 } }
+            assert rep2 == 1u64
+            tick_pre_present_watchdog(h, t1 + 5_000_000_000u64)
+            let rep3 = with_diag(h) { mut slot => if slot is .Some(cur) { cur.pipeline.watchdog.stall_reports } else { 99u64 } }
+            assert rep3 == 2u64
+
+            assert take_diag_pending_exit(h) is .None
+            with_diag(h) { mut slot =>
+                if std.mem.take(mut slot) is .Some(cur) {
+                    cur.pending_exit = .Some((7u8, "max_frames"))
+                    slot = .Some(move cur)
+                }
+            }
+            assert take_diag_pending_exit(h) is .Some((7u8, "max_frames"))
+            assert take_diag_pending_exit(h) is .None
+
+            finalize_and_write_diag_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+        }
+        let js = std.sys.Fs.read_text(rep_path)?
+        assert js.contains("\"stage\":\"map_image\"")
+        assert js.contains("\"detail\":\"3 module(s)\"")
+        assert js.contains("\"foo.dll!Bar\"")
+        assert js.contains("\"total_hits\":3")
+        assert js.contains("\"unique_sites\":2")
+        let stderr_txt = cap.snapshot()
+        assert stderr_txt.contains("pre-present stall #1:")
+        assert stderr_txt.contains("pre-present stall #2:")
+        assert !stderr_txt.contains("pre-present stall #3:")
+        assert stderr_txt.contains("=== stub report (2 site(s)) ===")
+    }
+}

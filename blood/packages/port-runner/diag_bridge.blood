@@ -138,9 +138,10 @@ priv fn record_runner_milestone(
         _ => .Launch
     }
     with_diag(h) { mut slot =>
-        if slot is .Some(ds) {
+        if std.mem.take(mut slot) is .Some(ds) {
             ds.pipeline.boot_report.record_milestone(stage, elapsed_us, ok, detail)
             ds.pipeline.heartbeat(hb, now, detail)
+            slot = .Some(move ds)
         }
     }
 }
@@ -157,12 +158,13 @@ priv fn split_dll_api(label: str) -> (str, str) {
 priv fn record_runner_stub_hit(h: RunnerHandle, label: str, kind: str, detail: str) {
     let (dll, api) = split_dll_api(label)
     with_diag(h) { mut slot =>
-        if slot is .Some(ds) {
+        if std.mem.take(mut slot) is .Some(ds) {
             let frame = ds.pipeline.limits.frames_presented()
             if kind == "unimpl" {
                 let _ = ds.pipeline.boot_report.record_unimplemented_import(label)
             }
             ds.pipeline.boot_report.record_stub_hits(dll, api, kind, 1u64, frame, "<guest>", detail)
+            slot = .Some(move ds)
         }
     }
 }
@@ -267,7 +269,13 @@ priv fn record_runner_present(
 
 priv fn take_diag_pending_exit(h: RunnerHandle) -> Option<(u8, str)> {
     with_diag(h) { mut slot =>
-        if slot is .Some(ds) { std.mem.take(mut ds.pending_exit) } else { .None }
+        if std.mem.take(mut slot) is .Some(ds) {
+            let out = std.mem.take(mut ds.pending_exit)
+            slot = .Some(move ds)
+            out
+        } else {
+            .None
+        }
     }
 }
 
@@ -282,8 +290,14 @@ priv fn tick_pre_present_watchdog(h: RunnerHandle, now_ns: u64) needs { OutputSi
     }
     if !check { return }
     let rep_opt: Option<port_loader_diag.PrePresentHangReport> = with_diag(h) { mut slot =>
-        if slot is .Some(ds) && ds.watchdog_enabled {
-            ds.pipeline.check_pre_present_hang(now_ns)
+        if std.mem.take(mut slot) is .Some(ds) {
+            let rep = if ds.watchdog_enabled {
+                ds.pipeline.check_pre_present_hang(now_ns)
+            } else {
+                .None
+            }
+            slot = .Some(move ds)
+            rep
         } else {
             .None
         }
