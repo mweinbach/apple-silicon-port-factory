@@ -38,7 +38,7 @@ namespace x86_jit
 pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 
 /// Total number of `FastThunkKind` variants in the static PIC fast-thunk table.
-pub const FAST_THUNK_COUNT: u32 = 19u32
+pub const FAST_THUNK_COUNT: u32 = 23u32
 
 /// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
 /// (past `PinnedStubBank`'s 241 words = `964` B).
@@ -96,9 +96,13 @@ pub enum FastThunkKind {
     TryAcquireSRWLockShared
     ReleaseSRWLockShared
     SwitchToThread
+    RtlEnterCriticalSection
+    RtlLeaveCriticalSection
+    NtYieldExecution
+    GetTickCount
 }
 
-/// Return the dense table index (`0..19`) for `k` in the static PIC fast-thunk table.
+/// Return the dense table index (`0..23`) for `k` in the static PIC fast-thunk table.
 pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
     match k {
         .GetCurrentThreadId => 0u32
@@ -120,10 +124,14 @@ pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
         .TryAcquireSRWLockShared => 16u32
         .ReleaseSRWLockShared => 17u32
         .SwitchToThread => 18u32
+        .RtlEnterCriticalSection => 19u32
+        .RtlLeaveCriticalSection => 20u32
+        .NtYieldExecution => 21u32
+        .GetTickCount => 22u32
     }
 }
 
-/// Map a dense table index (`0..19`) back to its `FastThunkKind`.
+/// Map a dense table index (`0..23`) back to its `FastThunkKind`.
 pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
     match i {
         0u32 => .Some(.GetCurrentThreadId)
@@ -145,6 +153,10 @@ pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
         16u32 => .Some(.TryAcquireSRWLockShared)
         17u32 => .Some(.ReleaseSRWLockShared)
         18u32 => .Some(.SwitchToThread)
+        19u32 => .Some(.RtlEnterCriticalSection)
+        20u32 => .Some(.RtlLeaveCriticalSection)
+        21u32 => .Some(.NtYieldExecution)
+        22u32 => .Some(.GetTickCount)
         _ => .None
     }
 }
@@ -223,7 +235,7 @@ priv fn emit_fast_thunk_impl(
     let bails: Vec<u64> = []
     if pic {
         // Indirect dispatch (`probe_only` / `lookup_rip` / `lookup_call`) passes
-        // `guest_va` in `x0`. None of the 19 arms below, `stub_and_imm64`, or
+        // `guest_va` in `x0`. None of the 23 arms below, `stub_and_imm64`, or
         // `ft_jump_stub` writes `x16`, so `x16` stays live until the bail tail.
         a.mov_rr(true, 16u32, 0u32)
     }
@@ -327,18 +339,24 @@ priv fn emit_fast_thunk_impl(
             a.movz(false, FT_RAX, 1u32, 0u32)
             ft_emit_return(mut a, ret_ras)
         }
-        .GetTickCount64 => {
+        .GetTickCount64 | .GetTickCount => {
             a.mrs_cntfrq(1u32)
             a.mov_imm(true, 2u32, APPLE_TSC_CNTFRQ_HZ)
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
             bails.push(a.bcond(a64_encode.NE))
             ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
             a.movz(true, 2u32, 24_000u32, 0u32)
-            a.udiv(true, FT_RAX, 1u32, 2u32)
+            if kind == .GetTickCount {
+                a.udiv(true, 1u32, 1u32, 2u32)
+                a.mov_rr(false, FT_RAX, 1u32)
+            } else {
+                a.udiv(true, FT_RAX, 1u32, 2u32)
+            }
             ft_emit_return(mut a, ret_ras)
         }
-        .EnterCriticalSection | .TryEnterCriticalSection => {
+        .EnterCriticalSection | .TryEnterCriticalSection | .RtlEnterCriticalSection => {
             let is_try = kind == .TryEnterCriticalSection
+            let is_rtl = kind == .RtlEnterCriticalSection
             bails.push(a.cbz(true, FT_RCX))
             stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
             bails.push(a.cbnz(true, 0u32))
@@ -359,6 +377,8 @@ priv fn emit_fast_thunk_impl(
             a.stlr(32u32, 3u32, 4u32)
             if is_try {
                 a.movz(false, FT_RAX, 1u32, 0u32)
+            } else if is_rtl {
+                a.movz(false, FT_RAX, 0u32, 0u32)
             }
             ft_emit_return(mut a, ret_ras)
 
@@ -382,10 +402,13 @@ priv fn emit_fast_thunk_impl(
             a.stlr(32u32, 3u32, 4u32)
             if is_try {
                 a.movz(false, FT_RAX, 1u32, 0u32)
+            } else if is_rtl {
+                a.movz(false, FT_RAX, 0u32, 0u32)
             }
             ft_emit_return(mut a, ret_ras)
         }
-        .LeaveCriticalSection => {
+        .LeaveCriticalSection | .RtlLeaveCriticalSection => {
+            let is_rtl = kind == .RtlLeaveCriticalSection
             bails.push(a.cbz(true, FT_RCX))
             stub_and_imm64(mut a, 0u32, FT_RCX, 7u64)
             bails.push(a.cbnz(true, 0u32))
@@ -403,6 +426,9 @@ priv fn emit_fast_thunk_impl(
             let unlock = a.bcond(a64_encode.LE)
             a.addsub_ri(.W32, .Sub, .No, 3u32, 3u32, 1u32, .Lsl0)
             a.stlr(32u32, 3u32, 5u32)
+            if is_rtl {
+                a.movz(false, FT_RAX, 0u32, 0u32)
+            }
             ft_emit_return(mut a, ret_ras)
 
             a.bind(unlock)
@@ -411,6 +437,9 @@ priv fn emit_fast_thunk_impl(
             a.addsub_ri(.W64, .Add, .No, 4u32, FT_RCX, CS_OFF_LOCK_COUNT, .Lsl0)
             a.movn(false, 2u32, 0u32, 0u32)
             a.stlr(32u32, 2u32, 4u32)
+            if is_rtl {
+                a.movz(false, FT_RAX, 0u32, 0u32)
+            }
             ft_emit_return(mut a, ret_ras)
         }
         .AcquireSRWLockExclusive | .TryAcquireSRWLockExclusive => {
@@ -494,7 +523,7 @@ priv fn emit_fast_thunk_impl(
             a.patch(back, retry)
             ft_emit_return(mut a, ret_ras)
         }
-        .SwitchToThread => {
+        .SwitchToThread | .NtYieldExecution => {
             a.ldr(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
             a.addsub_ri(.W32, .Add, .No, 1u32, 1u32, 1u32, .Lsl0)
             a.str(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
@@ -502,7 +531,7 @@ priv fn emit_fast_thunk_impl(
             bails.push(a.cbz(false, 2u32))
             a.dmb_ish()
             a.yield_hint()
-            a.movz(false, FT_RAX, 1u32, 0u32)
+            a.movz(false, FT_RAX, if kind == .NtYieldExecution { 0u32 } else { 1u32 }, 0u32)
             ft_emit_return(mut a, ret_ras)
         }
     }
@@ -531,12 +560,12 @@ pub fn emit_fast_thunk_into(
     emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false)
 }
 
-/// Assemble the position-independent 19-entry fast-thunk table anchored at
+/// Assemble the position-independent 23-entry fast-thunk table anchored at
 /// `bank.base + STATIC_FAST_THUNK_BANK_OFF` with portable `cpu_feats = 0`.
 ///
-/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[18]]`
-/// (21 `u32` words) followed immediately by the 19 PIC thunk bodies, where each
-/// `off[i]` is a 4-byte-aligned byte offset from `bank.base` in `[1108, 4080)`.
+/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[22]]`
+/// (25 `u32` words) followed immediately by the 23 PIC thunk bodies, where each
+/// `off[i]` is a 4-byte-aligned byte offset from `bank.base` in `[1124, 4080)`.
 /// Each thunk expects `x0 = guest_va` on entry (as supplied by `probe_only`,
 /// `lookup_rip`, and `lookup_call`) and must never be targeted by a direct `B`
 /// chain slot that skips setting `x0`. Returns an empty `Vec` if `bank` is
@@ -554,7 +583,7 @@ pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
     for _ in 0u32..STATIC_FAST_THUNK_HEADER_WORDS {
         a.emit(0u32)
     }
-    let offs: [u32; 19] = [0u32; 19]
+    let offs: [u32; 23] = [0u32; 23]
     for i in 0u32..FAST_THUNK_COUNT {
         let .Some(kind) = FastThunkKind.from_index(i) else {
             return []

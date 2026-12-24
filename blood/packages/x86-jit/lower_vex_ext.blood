@@ -61,8 +61,13 @@ priv fn try_lower_vex_ext(
         .Vshufps => .Some(lower_vshufps(mut em, ins))
         .Vshufpd => .Some(lower_vshufpd(mut em, ins))
         .Vpshufd => .Some(lower_vpshufd(mut em, ins))
+        .Vpshuflw => .Some(lower_vpshufw_hl(mut em, ins, false))
+        .Vpshufhw => .Some(lower_vpshufw_hl(mut em, ins, true))
         .Vpshufb => .Some(lower_vpshufb(mut em, ins))
         .Vpalignr => .Some(lower_vpalignr(mut em, ins))
+        .Vmovddup => .Some(lower_vmovddup(mut em, ins))
+        .Vmovsldup => .Some(lower_vmovsdup(mut em, ins, false))
+        .Vmovshdup => .Some(lower_vmovsdup(mut em, ins, true))
         .Vunpcklps => .Some(lower_vunpck(mut em, ins, 2u32, false))
         .Vunpckhps => .Some(lower_vunpck(mut em, ins, 2u32, true))
         .Vunpcklpd => .Some(lower_vunpck(mut em, ins, 3u32, false))
@@ -86,6 +91,34 @@ priv fn try_lower_vex_ext(
         .Vbroadcastf128 | .Vbroadcasti128 => .Some(lower_vbroadcast128(mut em, ins))
         .Vinsertf128 | .Vinserti128 => .Some(lower_vinsert128(mut em, ins))
         .Vextractf128 | .Vextracti128 => .Some(lower_vextract128(mut em, ins))
+        .Vpextrb => .Some(lower_sse_pextr(mut em, ins, 0u32))
+        .Vpextrw => .Some(lower_sse_pextr(mut em, ins, 1u32))
+        .Vpextrd | .Vextractps => .Some(lower_sse_pextr(mut em, ins, 2u32))
+        .Vpextrq => .Some(lower_sse_pextr(mut em, ins, 3u32))
+        .Vpinsrb => .Some(lower_vpinsr(mut em, ins, 0u32))
+        .Vpinsrw => .Some(lower_vpinsr(mut em, ins, 1u32))
+        .Vpinsrd => .Some(lower_vpinsr(mut em, ins, 2u32))
+        .Vpinsrq => .Some(lower_vpinsr(mut em, ins, 3u32))
+        .Vinsertps => .Some(lower_vinsertps(mut em, ins))
+        .Vpmovmskb => .Some(lower_vpmovmskb(mut em, ins))
+        .Vmovmskps => .Some(lower_vmovmsk(mut em, ins, false))
+        .Vmovmskpd => .Some(lower_vmovmsk(mut em, ins, true))
+        .Vpmovsxbw => .Some(lower_vpmovext(mut em, ins, 0u8, true))
+        .Vpmovsxbd => .Some(lower_vpmovext(mut em, ins, 1u8, true))
+        .Vpmovsxbq => .Some(lower_vpmovext(mut em, ins, 2u8, true))
+        .Vpmovsxwd => .Some(lower_vpmovext(mut em, ins, 3u8, true))
+        .Vpmovsxwq => .Some(lower_vpmovext(mut em, ins, 4u8, true))
+        .Vpmovsxdq => .Some(lower_vpmovext(mut em, ins, 5u8, true))
+        .Vpmovzxbw => .Some(lower_vpmovext(mut em, ins, 0u8, false))
+        .Vpmovzxbd => .Some(lower_vpmovext(mut em, ins, 1u8, false))
+        .Vpmovzxbq => .Some(lower_vpmovext(mut em, ins, 2u8, false))
+        .Vpmovzxwd => .Some(lower_vpmovext(mut em, ins, 3u8, false))
+        .Vpmovzxwq => .Some(lower_vpmovext(mut em, ins, 4u8, false))
+        .Vpmovzxdq => .Some(lower_vpmovext(mut em, ins, 5u8, false))
+        .Vpabsb => .Some(lower_vpabs(mut em, ins, 0u32))
+        .Vpabsw => .Some(lower_vpabs(mut em, ins, 1u32))
+        .Vpabsd => .Some(lower_vpabs(mut em, ins, 2u32))
+        .Vpmuldq => .Some(lower_vpmuldq(mut em, ins))
         .Vblendps | .Vpblendd => .Some(lower_vblendi(mut em, ins, 2u32))
         .Vblendpd => .Some(lower_vblendi(mut em, ins, 3u32))
         .Vpblendw => .Some(lower_vblendi(mut em, ins, 1u32))
@@ -794,7 +827,7 @@ priv fn lower_vbroadcast_elem(
     let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
     if op1.kind == .Reg {
         let vs = emit_read_xmm128_reg(mut em, op1.reg.index(), V_T0)
-        emit_dup_lane(mut em.a, lg, lo_out, vs, 0u32)
+        em.a.v_dup_lane(lg, lo_out, vs, 0u32)
     } else {
         emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), 8u32 << lg, R_T0)
         em.a.v_dup(lg, lo_out, R_T0)
@@ -1899,5 +1932,333 @@ priv fn lower_vaes(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> LowerS
     emit_aes_128(mut em, kind, out_v, va, vb)
     emit_store_xmm128(mut em, d, out_v)
     emit_clear_ymm_hi(mut em, d)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VEX insert/extract, masks, word shuffles, dup moves, widen-ext, abs, pmuldq
+// ---------------------------------------------------------------------------
+
+priv fn lower_vpinsr(mut em: Emitter, ins: x86_ir.DecodedInsn, lg: u32) -> LowerStep {
+    if ins.op_count != 4u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg || ins.op(3u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(ins.op(1u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let lane_mask = (16u32 >> lg) - 1u32
+    let lane = ins.op(3u8).imm.to_u32() & lane_mask
+    let elem_bits = 8u32 << lg
+    let op2 = ins.op(2u8)
+    let src_r: u32 = if op2.kind == .Reg {
+        if !op2.reg.is_gpr() {
+            return .Bailout(.UnsupportedOperand)
+        }
+        emit_load_gpr(mut em, op2.reg, R_T0)
+        R_T0
+    } else if op2.kind == .Mem {
+        if validate_mem(ins, op2.mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        emit_load_mem_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), elem_bits, R_T0)
+        R_T0
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let vs1 = emit_read_xmm128_reg(mut em, s1, V_T0)
+    let out_v = if em.opts.pin_regs { vx(d) } else { V_T0 }
+    em.a.v_mov(out_v, vs1)
+    em.a.v_ins_elem(lg, out_v, lane, src_r)
+    emit_store_xmm128(mut em, d, out_v)
+    emit_clear_ymm_hi(mut em, d)
+    .Continue
+}
+
+priv fn lower_vinsertps(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 4u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg || ins.op(3u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(ins.op(1u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem_narrow(ins, 2u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = (ins.op(3u8).imm & 0xFFu64).to_u32()
+    let src_lane = (imm >> 6) & 3u32
+    let dst_lane = (imm >> 4) & 3u32
+    let zmask = imm & 0x0Fu32
+    let vs1 = emit_read_xmm128_reg(mut em, s1, V_T0)
+    em.a.v_mov(V_T2, vs1)
+    let op2 = ins.op(2u8)
+    if op2.kind == .Reg {
+        let vs2 = emit_read_xmm128_reg(mut em, op2.reg.index(), V_T1)
+        em.a.v_ins_lane(2u32, V_T2, dst_lane, vs2, src_lane)
+    } else {
+        emit_load_mem_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), 32u32, R_T0)
+        em.a.v_ins_elem(2u32, V_T2, dst_lane, R_T0)
+    }
+    for i in 0u32..4u32 {
+        if ((zmask >> i) & 1u32) != 0u32 {
+            em.a.v_ins_elem(2u32, V_T2, i, R_ZR)
+        }
+    }
+    emit_store_xmm128(mut em, d, V_T2)
+    emit_clear_ymm_hi(mut em, d)
+    .Continue
+}
+
+priv fn lower_vpmovmskb(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let dst_bits = op0.reg.bit_width().to_u32()
+    if dst_bits != 32u32 && dst_bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits: dst_bits })
+    }
+    let is_256 = op1.reg.is_ymm()
+    let .Some(s) = vec16_index(op1.reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let vs = emit_read_xmm128_reg(mut em, s, V_T1)
+    emit_pmovmskb_128(mut em, vs, R_T0)
+    if is_256 {
+        em.a.ldr_v(128u32, V_T1, em.cpu_reg(), ymm_off(s))
+        emit_pmovmskb_128(mut em, V_T1, R_T1)
+        em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 16u32)
+    }
+    emit_store_gpr(mut em, op0.reg, R_T0)
+    .Continue
+}
+
+priv fn lower_vmovmsk(mut em: Emitter, ins: x86_ir.DecodedInsn, is_pd: bool) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let dst_bits = op0.reg.bit_width().to_u32()
+    if dst_bits != 32u32 && dst_bits != 64u32 {
+        return .Bailout(.UnsupportedWidth { bits: dst_bits })
+    }
+    let is_256 = op1.reg.is_ymm()
+    let .Some(s) = vec16_index(op1.reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let vs = emit_read_xmm128_reg(mut em, s, V_T1)
+    if is_pd {
+        emit_movmskpd_128(mut em, vs, R_T0)
+    } else {
+        emit_movmskps_128(mut em, vs, R_T0)
+    }
+    if is_256 {
+        em.a.ldr_v(128u32, V_T1, em.cpu_reg(), ymm_off(s))
+        if is_pd {
+            emit_movmskpd_128(mut em, V_T1, R_T1)
+            em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 2u32)
+        } else {
+            emit_movmskps_128(mut em, V_T1, R_T1)
+            em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 4u32)
+        }
+    }
+    emit_store_gpr(mut em, op0.reg, R_T0)
+    .Continue
+}
+
+priv fn lower_vpshufw_hl(mut em: Emitter, ins: x86_ir.DecodedInsn, is_high: bool) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let is_256 = ins.op(0u8).reg.is_ymm()
+    let .Some(d) = vec16_index(ins.op(0u8).reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op1 = ins.op(1u8)
+    let is_mem = op1.kind == .Mem
+    let s: u8 = 0u8
+    if is_mem {
+        if validate_mem(ins, op1.mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+    } else if op1.kind == .Reg {
+        let .Some(si) = vec16_index(op1.reg, is_256) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        s = si
+    } else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let imm = ins.op(2u8).imm.to_u32() & 0xFFu32
+    let vs = emit_load_vex_rm(mut em, ins, 1u8, is_256, is_mem, s, V_T1, V_T4)
+    let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    emit_pshuf_w_128(mut em, lo_out, vs, imm, is_high)
+    emit_store_xmm128(mut em, d, lo_out)
+    if is_256 {
+        emit_pshuf_w_128(mut em, V_T2, V_T4, imm, is_high)
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+priv fn lower_vmovddup(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let is_256 = ins.op(0u8).reg.is_ymm()
+    let .Some(d) = vec16_index(ins.op(0u8).reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    if !is_256 {
+        if validate_xmm_or_mem_narrow(ins, 1u8) is .Some(r) {
+            return .Bailout(r)
+        }
+        let vs = emit_load_xmm_or_mem64(mut em, ins, 1u8, V_T1)
+        em.a.v_dup_lane(3u32, lo_out, vs, 0u32)
+        emit_store_xmm128(mut em, d, lo_out)
+        emit_clear_ymm_hi(mut em, d)
+        return .Continue
+    }
+    let (_, _, is_mem, s) = match validate_vex_2op_vec(ins) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let vs = emit_load_vex_rm(mut em, ins, 1u8, true, is_mem, s, V_T1, V_T4)
+    em.a.v_dup_lane(3u32, lo_out, vs, 0u32)
+    emit_store_xmm128(mut em, d, lo_out)
+    em.a.v_dup_lane(3u32, V_T2, V_T4, 0u32)
+    emit_store_ymm_hi_sync(mut em, d, V_T2)
+    .Continue
+}
+
+priv fn lower_vmovsdup(mut em: Emitter, ins: x86_ir.DecodedInsn, is_high: bool) -> LowerStep {
+    let (d, is_256, is_mem, s) = match validate_vex_2op_vec(ins) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let vs = emit_load_vex_rm(mut em, ins, 1u8, is_256, is_mem, s, V_T1, V_T4)
+    let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    if is_high {
+        em.a.v_trn2(2u32, lo_out, vs, vs)
+    } else {
+        em.a.v_trn1(2u32, lo_out, vs, vs)
+    }
+    emit_store_xmm128(mut em, d, lo_out)
+    if is_256 {
+        if is_high {
+            em.a.v_trn2(2u32, V_T2, V_T4, V_T4)
+        } else {
+            em.a.v_trn1(2u32, V_T2, V_T4, V_T4)
+        }
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+priv fn lower_vpmovext(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    is_signed: bool,
+) -> LowerStep {
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let is_256 = ins.op(0u8).reg.is_ymm()
+    let .Some(d) = vec16_index(ins.op(0u8).reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem_narrow(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let chunk_bytes: u32 = match kind {
+        2u8 => 2u32
+        1u8 | 4u8 => 4u32
+        _ => 8u32
+    }
+    let total_bits = chunk_bytes * (if is_256 { 16u32 } else { 8u32 })
+    let op1 = ins.op(1u8)
+    let vs: u32 = if op1.kind == .Reg {
+        emit_read_xmm128_reg(mut em, op1.reg.index(), V_T1)
+    } else if total_bits == 128u32 {
+        emit_load_mem128_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), V_T1, false, ins.ip, 0u32)
+        V_T1
+    } else {
+        emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), total_bits, R_T0)
+        em.a.fmov_gf(true, V_T1, R_T0)
+        V_T1
+    }
+    if is_256 {
+        // Save the upper source slice before overwriting `vx(d)` when `d == s`.
+        em.a.v_ext(V_T3, vs, vs, chunk_bytes)
+    }
+    emit_pmovext_128(mut em, kind, is_signed, V_T2, vs)
+    emit_store_xmm128(mut em, d, V_T2)
+    if is_256 {
+        emit_pmovext_128(mut em, kind, is_signed, V_T2, V_T3)
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+priv fn lower_vpabs(mut em: Emitter, ins: x86_ir.DecodedInsn, size: u32) -> LowerStep {
+    let (d, is_256, is_mem, s) = match validate_vex_2op_vec(ins) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let vs = emit_load_vex_rm(mut em, ins, 1u8, is_256, is_mem, s, V_T1, V_T4)
+    let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    em.a.v_abs(size, lo_out, vs)
+    emit_store_xmm128(mut em, d, lo_out)
+    if is_256 {
+        em.a.v_abs(size, V_T2, V_T4)
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+priv fn lower_vpmuldq(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    let (d, s1, is_256, is_mem, s2) = match validate_vex_3op_vec(ins, false) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
+    let va = emit_read_xmm128_reg(mut em, s1, V_T0)
+    em.a.v_uzp1(2u32, V_T2, va, va)
+    em.a.v_uzp1(2u32, V_T3, vb, vb)
+    let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    em.a.v_smull(false, 2u32, lo_out, V_T2, V_T3)
+    emit_store_xmm128(mut em, d, lo_out)
+    if is_256 {
+        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        em.a.v_uzp1(2u32, V_T2, V_T0, V_T0)
+        em.a.v_uzp1(2u32, V_T3, V_T4, V_T4)
+        em.a.v_smull(false, 2u32, V_T2, V_T2, V_T3)
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
     .Continue
 }

@@ -18,14 +18,26 @@ priv const UNSUPPORTED_NON_LOCK_FLAGS: u32 = x86_ir.InsnFlags.REP
 
 priv const UNSUPPORTED_VEX_FLAGS: u32 = (UNSUPPORTED_NON_LOCK_FLAGS | x86_ir.InsnFlags.LOCK) ^ x86_ir.InsnFlags.VEX
 
-/// Reject invalid instructions, unsupported non-`LOCK` prefixes (`REP*`, `VEX`/`EVEX`,
-/// etc.), and EVEX static rounding modes before mnemonic dispatch.
+/// Return the subset of `ins.flags` disallowed for baseline non-`LOCK` dispatch.
+/// Strips the architectural branch-hint `REP` (`0xF3`) prefix on `RET` (`f3 c3`).
+priv fn unsupported_non_lock_flags_for(ins: x86_ir.DecodedInsn) -> u32 {
+    let mask = if ins.mnemonic == .Ret {
+        UNSUPPORTED_NON_LOCK_FLAGS ^ x86_ir.InsnFlags.REP
+    } else {
+        UNSUPPORTED_NON_LOCK_FLAGS
+    }
+    ins.flags & mask
+}
+
+/// Reject invalid instructions, unsupported non-`LOCK` prefixes (`REP*` except
+/// `rep ret`, `VEX`/`EVEX`, etc.), and EVEX static rounding modes before mnemonic dispatch.
 priv fn check_insn_common(ins: x86_ir.DecodedInsn) -> Option<BailoutReason> {
     if !ins.is_valid() || ins.len == 0u8 {
         return .Some(.InvalidInstruction)
     }
-    if (ins.flags & UNSUPPORTED_NON_LOCK_FLAGS) != 0u32 {
-        return .Some(.UnsupportedPrefix { flags: ins.flags & UNSUPPORTED_NON_LOCK_FLAGS })
+    let bad_flags = unsupported_non_lock_flags_for(ins)
+    if bad_flags != 0u32 {
+        return .Some(.UnsupportedPrefix { flags: bad_flags })
     }
     if ins.rounding_control != x86_ir.ROUNDING_NONE {
         return .Some(.UnsupportedEncoding)

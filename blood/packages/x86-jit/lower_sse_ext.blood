@@ -340,7 +340,7 @@ priv fn lower_sse_cvtsi2fp(
         .Ok(b) => b
         .Err(r) => return .Bailout(r)
     }
-    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_mxcsr_rc_guard(mut em, ins.ip, done_count)
     let src_gpr: u32 = if em.opts.pin_regs && ins.op(1u8).kind == .Reg {
         hg(ins.op(1u8).reg.index())
     } else {
@@ -584,6 +584,28 @@ priv fn lower_sse_pmuldq(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u
     .Continue
 }
 
+priv fn emit_pmovext_128(mut em: Emitter, kind: u8, is_signed: bool, vd: u32, vs: u32) {
+    let sign: a64_encode.Signedness = if is_signed { .Signed } else { .Unsigned }
+    match kind {
+        0u8 => em.a.v_xtl(sign, 0u32, .Low, vd, vs)
+        1u8 => {
+            em.a.v_xtl(sign, 0u32, .Low, vd, vs)
+            em.a.v_xtl(sign, 1u32, .Low, vd, vd)
+        }
+        2u8 => {
+            em.a.v_xtl(sign, 0u32, .Low, vd, vs)
+            em.a.v_xtl(sign, 1u32, .Low, vd, vd)
+            em.a.v_xtl(sign, 2u32, .Low, vd, vd)
+        }
+        3u8 => em.a.v_xtl(sign, 1u32, .Low, vd, vs)
+        4u8 => {
+            em.a.v_xtl(sign, 1u32, .Low, vd, vs)
+            em.a.v_xtl(sign, 2u32, .Low, vd, vd)
+        }
+        _ => em.a.v_xtl(sign, 2u32, .Low, vd, vs)
+    }
+}
+
 priv fn lower_sse_pmovext(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -612,25 +634,7 @@ priv fn lower_sse_pmovext(
         em.a.fmov_gf(true, V_T1, R_T0)
         V_T1
     }
-    let sign: a64_encode.Signedness = if is_signed { .Signed } else { .Unsigned }
-    match kind {
-        0u8 => em.a.v_xtl(sign, 0u32, .Low, V_T2, vs)
-        1u8 => {
-            em.a.v_xtl(sign, 0u32, .Low, V_T2, vs)
-            em.a.v_xtl(sign, 1u32, .Low, V_T2, V_T2)
-        }
-        2u8 => {
-            em.a.v_xtl(sign, 0u32, .Low, V_T2, vs)
-            em.a.v_xtl(sign, 1u32, .Low, V_T2, V_T2)
-            em.a.v_xtl(sign, 2u32, .Low, V_T2, V_T2)
-        }
-        3u8 => em.a.v_xtl(sign, 1u32, .Low, V_T2, vs)
-        4u8 => {
-            em.a.v_xtl(sign, 1u32, .Low, V_T2, vs)
-            em.a.v_xtl(sign, 2u32, .Low, V_T2, V_T2)
-        }
-        _ => em.a.v_xtl(sign, 2u32, .Low, V_T2, vs)
-    }
+    emit_pmovext_128(mut em, kind, is_signed, V_T2, vs)
     emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }

@@ -67,10 +67,9 @@ pub fn run_tier1_case(case: VerifyCase, base_rip: u64) -> (CaseVerdict, u64) {
     if total == 0u64 {
         return (.Error { msg: "empty code buffer" }, 0u64)
     }
-    let insns = try {
-        x86_decode_mini.decode_all(case.code.view_of(), base_rip)?
-    } catch {
-        x86_decode_mini.DecodeError.UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f } => {
+    let insns = match move x86_decode_ext.decode_all_ir(case.code.view_of(), base_rip) {
+        .Ok(v) => v
+        .Err(x86_decode_ext.DecodeError.UnsupportedOpcode { rip, prefix, opcode, opcode2, has_0f }) => {
             return (
                 .SkippedUnsupported {
                     reason: "unsupported opcode at ${hex_u64(rip)} (pfx=${hex_u8(prefix)}, 0f=$has_0f, op=${hex_u8(opcode)}, op2=${hex_u8(opcode2)})"
@@ -78,7 +77,15 @@ pub fn run_tier1_case(case: VerifyCase, base_rip: u64) -> (CaseVerdict, u64) {
                 0u64,
             )
         }
-        err => return (.Error { msg: "decode error: ${std.text.show(err)}" }, 0u64)
+        .Err(x86_decode_ext.DecodeError.UnsupportedMnemonic { rip, mnemonic }) => {
+            return (
+                .SkippedUnsupported {
+                    reason: "unsupported mnemonic at ${hex_u64(rip)} (${std.text.show(mnemonic)})"
+                },
+                0u64,
+            )
+        }
+        .Err(err) => return (.Error { msg: "decode error: ${std.text.show(err)}" }, 0u64)
     }
 
     let expected_rip = base_rip
@@ -89,7 +96,7 @@ pub fn run_tier1_case(case: VerifyCase, base_rip: u64) -> (CaseVerdict, u64) {
         if !ins.is_valid() {
             return (.Error { msg: "invalid decoded insn at index $i" }, i)
         }
-        if ins.len == 0u8 || ins.len.to_u64() > x86_decode_mini.MAX_INSN_LEN {
+        if ins.len == 0u8 || ins.len.to_u64() > x86_decode_ext.MAX_INSN_LEN {
             return (.Error { msg: "out-of-range insn length ${ins.len} at index $i" }, i)
         }
         if ins.ip != expected_rip {
@@ -401,15 +408,14 @@ priv fn decode_first_block(
     code: [u8],
     entry_rip: u64,
     max_insns: u32,
-) -> Vec<x86_ir.DecodedInsn> fails { x86_decode_mini.DecodeError } {
+) -> Vec<x86_ir.DecodedInsn> fails { x86_decode_ext.DecodeError } {
     let out: Vec<x86_ir.DecodedInsn> = []
     let off: u64 = 0u64
     let total = code.len()
     let rip = entry_rip
     let count: u32 = 0u32
     while off < total && count < max_insns {
-        let res = try x86_decode_mini.decode(code[off..total], rip)
-        match move res {
+        match move x86_decode_ext.decode_ir(code[off..total], rip) {
             .Ok(ins) => {
                 let ilen = ins.len.to_u64()
                 let flow = ins.flow
@@ -490,10 +496,20 @@ priv fn run_tier2_in(
     let block_insns = try {
         decode_first_block(case.code.view_of(), sb.code_pg, max_blk)?
     } catch {
-        x86_decode_mini.DecodeError.UnsupportedOpcode { opcode, has_0f, .. } => {
+        x86_decode_ext.DecodeError.UnsupportedOpcode { opcode, has_0f, .. } => {
             return (
                 .SkippedUnsupported {
                     reason: "decode unsupported opcode (0f=$has_0f, op=${hex_u8(opcode)})"
+                },
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+        x86_decode_ext.DecodeError.UnsupportedMnemonic { mnemonic, .. } => {
+            return (
+                .SkippedUnsupported {
+                    reason: "decode unsupported mnemonic (${std.text.show(mnemonic)})"
                 },
                 0u64,
                 0u64,

@@ -727,6 +727,11 @@ priv fn insert_with_impl(
     is_host_target: u64 -> bool,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
     let entry_rip = block.entry_rip
+    // Once committed into `JitArena`, drop `aot_words` so the cache does not retain a duplicate
+    // heap copy per block (`trace_block_pc` re-compiles from guest bytes).
+    if block.is_emitted() {
+        block.aot_words = []
+    }
     if cache.index.remove(entry_rip) is .Some(old_idx) {
         if old_idx < cache.slots.len() && cache.slots[old_idx].live {
             cache.slots[old_idx] = CacheSlot { live: false, guarded_indirect_call: false, block: empty_block() }

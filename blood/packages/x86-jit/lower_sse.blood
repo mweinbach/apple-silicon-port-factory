@@ -53,6 +53,10 @@ priv fn try_lower_sse(
         .Divsd => .Some(lower_scalar_arith(mut em, ins, 3u8, true, done_count))
         .Sqrtss => .Some(lower_scalar_sqrt(mut em, ins, false, done_count))
         .Sqrtsd => .Some(lower_scalar_sqrt(mut em, ins, true, done_count))
+        .Minss => .Some(lower_scalar_minmax(mut em, ins, false, false, done_count))
+        .Maxss => .Some(lower_scalar_minmax(mut em, ins, true, false, done_count))
+        .Minsd => .Some(lower_scalar_minmax(mut em, ins, false, true, done_count))
+        .Maxsd => .Some(lower_scalar_minmax(mut em, ins, true, true, done_count))
         .Ucomiss | .Comiss => .Some(lower_ucomi(mut em, ins, false, done_count))
         .Ucomisd | .Comisd => .Some(lower_ucomi(mut em, ins, true, done_count))
         _ => .None
@@ -345,6 +349,42 @@ priv fn lower_scalar_sqrt(
     let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
     em.a.s_fsqrt(is_sd, V_T2, vb)
     emit_scalar_nan_fixup_regs(mut em, is_sd, true, V_T0, vb)
+    emit_store_xmm_scalar_preserve(mut em, d, is_sd, V_T2)
+    .Continue
+}
+
+priv fn lower_scalar_minmax(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_max: bool,
+    is_sd: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
+    let va = emit_read_xmm_scalar_v(mut em, d, is_sd, V_T0)
+    let vb = load_scalar_src(mut em, ins, 1u8, is_sd, V_T1)
+    // Strict `FCMGT + BSL` returns second operand `b` unquieted on NaN and `±0.0` ties,
+    // without touching `PSTATE.NZCV`.
+    if is_max {
+        em.a.v_fcmgt(is_sd, V_T2, va, vb)
+    } else {
+        em.a.v_fcmgt(is_sd, V_T2, vb, va)
+    }
+    em.a.v_bsl(V_T2, va, vb)
     emit_store_xmm_scalar_preserve(mut em, d, is_sd, V_T2)
     .Continue
 }

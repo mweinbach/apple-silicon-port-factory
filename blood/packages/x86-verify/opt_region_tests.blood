@@ -1640,3 +1640,56 @@ test "opt50 malformed and edge Region inputs and leaf-fills-32 produce zero trap
         assert (x86_jit.compile_block_outcome(bad_seq.view_of(), po)?) is .Bailout { .. }
     }
 }
+
+test "opt build_forward_region rejects >12-insn and non-terminating successors without truncation" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+        port_guest_mem.fill(pg, 0xCCu8, ps)?
+        // Entry: `test edi, edi; jz +3; mov eax, 1; ret` (len 10)
+        // Successor at +10: 14 x `nop` (0x90) + `ret` (0xC3) = 15 insns (> OPT_REGION_MAX_CLONED=12).
+        let code_long: Vec<u8> = [0x85u8, 0xFFu8, 0x74u8, 0x06u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        for _ in 0u64..14u64 {
+            code_long.push(0x90u8)
+        }
+        code_long.push(0xC3u8)
+        let no_s: [u64; 0] = []
+        let (reg_long, _) = or_compile_region_at(code_long.view_of(), 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        // Only entry (0) and the 2-insn fallthrough arm (+4) are included; the 15-insn successor (+10) must NOT be cloned/truncated.
+        assert reg_long.blocks.len() == 2u64
+        for b in reg_long.blocks {
+            assert !b.insns.is_empty()
+            assert b.insns[b.insns.len() - 1u64].flow != .Next
+        }
+
+        // Direct 11-insn non-terminating candidate (`flow == .Next`) must also be rejected,
+        // while an exact 12-insn terminating candidate (11 x `nop` + `ret`) is accepted.
+        let code_12: Vec<u8> = [0xEBu8, 0x00u8] // jmp +2
+        for _ in 0u64..11u64 {
+            code_12.push(0x90u8)
+        }
+        code_12.push(0xC3u8)
+        port_guest_mem.write_from(pg, code_12.view_of())?
+        let dc = x86_exec.DecodeCache.new()
+        let entry = x86_jit.decode_guest_block(pg, 2u32, 8u32, mut dc)?
+        let succ_full = x86_jit.decode_guest_block(pg + 2u64, 12u32, 16u32, mut dc)?
+        assert succ_full.len() == 12u64
+
+        let succ_trunc: Vec<x86_ir.DecodedInsn> = []
+        for k in 0u64..11u64 {
+            succ_trunc.push(x86_jit.clone_decoded_insn(succ_full[k]))
+        }
+        let cand_trunc: Vec<x86_jit.RegionBlock> = [
+            x86_jit.RegionBlock { entry_rip: pg + 2u64, insns: move succ_trunc, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+        ]
+        let reg_trunc = x86_jit.build_forward_region(entry.view_of(), cand_trunc.view_of(), 0u64, no_s, x86_jit.FLAG_ALL)
+        assert reg_trunc.blocks.len() == 1u64
+
+        let cand_full: Vec<x86_jit.RegionBlock> = [
+            x86_jit.RegionBlock { entry_rip: pg + 2u64, insns: move succ_full, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+        ]
+        let reg_full = x86_jit.build_forward_region(entry.view_of(), cand_full.view_of(), 0u64, no_s, x86_jit.FLAG_ALL)
+        assert reg_full.blocks.len() == 2u64 && reg_full.cloned_insns == 12u64
+    }
+}

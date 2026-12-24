@@ -220,32 +220,47 @@ priv fn insn_flag_effects(
             return (F_ALL, 0u8, true)
         }
         return match ins.mnemonic {
-            .Vmovups | .Vmovupd | .Vmovdqu | .Vmovss | .Vmovsd
+            .Vmovups | .Vmovupd | .Vmovdqu | .Vlddqu | .Vmovss | .Vmovsd | .Vmovd | .Vmovq
+            | .Vmovhpd | .Vmovlpd | .Vmovhps | .Vmovlps | .Vmovlhps | .Vmovhlps
             | .Vxorps | .Vxorpd | .Vpxor | .Vandps | .Vandpd | .Vpand
-            | .Vandnps | .Vandnpd | .Vpandn | .Vorps | .Vorpd | .Vpor | .Vzeroupper
+            | .Vandnps | .Vandnpd | .Vpandn | .Vorps | .Vorpd | .Vpor
+            | .Vzeroupper | .Vzeroall | .Vstmxcsr
             | .Vpaddb | .Vpaddw | .Vpaddd | .Vpaddq
             | .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq
-            | .Vpmullw | .Vpmulld
+            | .Vpmullw | .Vpmulld | .Vpmuldq | .Vpabsb | .Vpabsw | .Vpabsd
             | .Vpminub | .Vpminsb | .Vpminuw | .Vpminsw | .Vpminud | .Vpminsd
             | .Vpmaxub | .Vpmaxsb | .Vpmaxuw | .Vpmaxsw | .Vpmaxud | .Vpmaxsd
             | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq
             | .Vpcmpgtb | .Vpcmpgtw | .Vpcmpgtd | .Vpcmpgtq
-            | .Vshufps | .Vshufpd | .Vpshufd | .Vpshufb | .Vpalignr
+            | .Vshufps | .Vshufpd | .Vpshufd | .Vpshufhw | .Vpshuflw | .Vpshufb | .Vpalignr
+            | .Vmovddup | .Vmovshdup | .Vmovsldup
             | .Vunpcklps | .Vunpckhps | .Vunpcklpd | .Vunpckhpd
             | .Vpunpcklbw | .Vpunpcklwd | .Vpunpckldq | .Vpunpcklqdq
             | .Vpunpckhbw | .Vpunpckhwd | .Vpunpckhdq | .Vpunpckhqdq
+            | .Vpmovsxbw | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxwd | .Vpmovsxwq | .Vpmovsxdq
+            | .Vpmovzxbw | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxwd | .Vpmovzxwq | .Vpmovzxdq
             | .Vpermq | .Vpermpd | .Vpermd | .Vpermps | .Vperm2f128 | .Vperm2i128
             | .Vbroadcastss | .Vbroadcastsd | .Vbroadcastf128 | .Vbroadcasti128
             | .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq
             | .Vinsertf128 | .Vinserti128 | .Vextractf128 | .Vextracti128
+            | .Vpextrb | .Vpextrw | .Vpextrd | .Vpextrq | .Vextractps
+            | .Vpinsrb | .Vpinsrw | .Vpinsrd | .Vpinsrq | .Vinsertps
+            | .Vpmovmskb | .Vmovmskps | .Vmovmskpd
             | .Vblendps | .Vblendpd | .Vblendvps | .Vblendvpd
             | .Vpblendd | .Vpblendw | .Vpblendvb
             | .Vcvtdq2pd | .Vcvtph2ps
             | .Mulx | .Rorx | .Shlx | .Shrx | .Sarx => (0u8, 0u8, false)
+            .Vldmxcsr => {
+                mxcsr_checked = false
+                mxcsr_no_daz_checked = false
+                (F_ALL, 0u8, false)
+            }
             .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc => {
                 if opts_has_aes(opts) { (0u8, 0u8, false) } else { (F_ALL, 0u8, true) }
             }
-            .Vmovaps | .Vmovapd | .Vmovdqa => (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+            .Vmovaps | .Vmovapd | .Vmovdqa | .Vmovntdq | .Vmovntdqa | .Vmovntpd | .Vmovntps => {
+                (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+            }
             .Andn | .Blsi | .Blsmsk | .Blsr | .Bzhi => {
                 // Match `x86_avx/bmi.blood`: updates `SF/ZF/CF/OF` only, preserving `PF`.
                 (F_PF, F_NZCV, false)
@@ -254,13 +269,16 @@ priv fn insn_flag_effects(
             .Vptest => {
                 if validate_vex_2op_vec(ins).is_ok() { (0u8, F_ALL, false) } else { (F_ALL, 0u8, true) }
             }
-            .Vaddss | .Vsubss | .Vmulss | .Vdivss
-            | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd
+            .Vcvtsi2ss | .Vcvtsi2sd => {
+                if opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
+            }
+            .Vaddss | .Vsubss | .Vmulss | .Vdivss | .Vsqrtss
+            | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd | .Vsqrtsd
             | .Vaddps | .Vsubps | .Vmulps | .Vdivps
             | .Vaddpd | .Vsubpd | .Vmulpd | .Vdivpd
             | .Vsqrtps | .Vsqrtpd
             | .Vroundss | .Vroundsd | .Vroundps | .Vroundpd
-            | .Vcvtsi2ss | .Vcvtsi2sd | .Vcvtss2sd | .Vcvtsd2ss
+            | .Vcvtss2sd | .Vcvtsd2ss
             | .Vcvtps2pd | .Vcvtpd2ps | .Vcvtdq2ps
             | .Vcvtps2dq | .Vcvttps2dq | .Vcvtpd2dq | .Vcvttpd2dq
             | .Vcvtss2si | .Vcvttss2si | .Vcvtsd2si | .Vcvttsd2si
@@ -280,13 +298,14 @@ priv fn insn_flag_effects(
             | .Vfmsub132pd | .Vfmsub213pd | .Vfmsub231pd
             | .Vfnmadd132pd | .Vfnmadd213pd | .Vfnmadd231pd
             | .Vfnmsub132pd | .Vfnmsub213pd | .Vfnmsub231pd => {
-                let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, 0u8, false)
             }
-            .Vminps | .Vmaxps | .Vminpd | .Vmaxpd => {
+            .Vminps | .Vmaxps | .Vminpd | .Vmaxpd | .Vminss | .Vmaxss | .Vminsd | .Vmaxsd => {
+                let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
                 let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if !mxcsr_checked || need_daz { F_ALL } else { 0u8 }
+                let r = if need_def || need_daz { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 if opts.hw_fpcr {
                     mxcsr_no_daz_checked = true
@@ -296,7 +315,7 @@ priv fn insn_flag_effects(
             .Vcvtps2ph => (F_ALL, 0u8, false)
             .Vucomiss | .Vcomiss | .Vucomisd | .Vcomisd => {
                 if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
-                    let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                    let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                     mxcsr_checked = true
                     (r, F_ALL, false)
                 } else {
@@ -314,7 +333,7 @@ priv fn insn_flag_effects(
         return (F_ALL, 0u8, false)
     }
 
-    if (ins.flags & UNSUPPORTED_NON_LOCK_FLAGS) != 0u32 || has_disallowed_gs(ins, opts, true) {
+    if unsupported_non_lock_flags_for(ins) != 0u32 || has_disallowed_gs(ins, opts, true) {
         return (F_ALL, 0u8, true)
     }
 
@@ -332,12 +351,31 @@ priv fn insn_flag_effects(
             }
             return (0u8, 0u8, false)
         }
-        .Cmpxchg16b => {
+        .Cmpxchg8b | .Cmpxchg16b => {
             return if ins.op_count == 1u8 && ins.op(0u8).kind == .Mem {
                 (F_ALL, F_ZF, false)
             } else {
                 (F_ALL, 0u8, true)
             }
+        }
+        .Cmpxchg | .Xadd => {
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if ins.op_count != 2u8 || op1.kind != .Reg || !op1.reg.is_gpr() {
+                return (F_ALL, 0u8, true)
+            }
+            let bits = op1.reg.bit_width().to_u32()
+            if !is_valid_scalar_width(bits) {
+                return (F_ALL, 0u8, true)
+            }
+            if op0.kind == .Mem {
+                let bail_r = if bits != 8u32 { F_ALL } else { 0u8 }
+                return (bail_r, F_ALL, false)
+            }
+            if !ins.is_lock() && op0.kind == .Reg && op0.reg.is_gpr() && op0.reg.bit_width().to_u32() == bits {
+                return (0u8, F_ALL, false)
+            }
+            return (F_ALL, 0u8, true)
         }
         _ => {}
     }
@@ -378,15 +416,41 @@ priv fn insn_flag_effects(
         .Loope | .Loopne => (F_ZF, 0u8, true)
 
         // Flag-preserving integer & scalar/vector data movement (no runtime bailout).
-        .Nop | .Lfence | .Sfence | .Mfence | .Pause | .Stmxcsr
-        | .Mov | .Movzx | .Movsx | .Movsxd | .Lea | .Push | .Pop | .Leave
+        .Nop | .Lfence | .Sfence | .Mfence | .Pause | .Serialize | .Stmxcsr
+        | .Prefetch | .Prefetchw | .Prefetchnta | .Prefetcht0 | .Prefetcht1 | .Prefetcht2
+        | .Endbr32 | .Endbr64 | .Reservednop | .Clflush | .Clflushopt | .Clwb | .Wait
+        | .Cld | .Std
+        | .Mov | .Movbe | .Movnti | .Movzx | .Movsx | .Movsxd | .Lea | .Push | .Pop | .Leave
         | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo | .Bswap | .Not
-        | .Movss | .Movups | .Movupd | .Movdqu | .Lddqu | .Movd | .Movq
-        | .Pmovmskb | .Movlhps | .Movhlps | .Cvtdq2pd
+        | .Movss | .Movups | .Movupd | .Movdqu | .Lddqu | .Movd | .Movq | .Movddup
+        | .Movhpd | .Movlpd | .Movhps | .Movlps
+        | .Pmovmskb | .Movmskps | .Movmskpd | .Movlhps | .Movhlps | .Cvtdq2pd
         | .Pmovsxbw | .Pmovsxbd | .Pmovsxbq | .Pmovsxwd | .Pmovsxwq | .Pmovsxdq
         | .Pmovzxbw | .Pmovzxbd | .Pmovzxbq | .Pmovzxwd | .Pmovzxwq | .Pmovzxdq
         | .Insertps | .Extractps | .Pinsrb | .Pinsrw | .Pinsrd | .Pinsrq
         | .Pextrb | .Pextrw | .Pextrd | .Pextrq => (0u8, 0u8, false)
+        .Clc | .Stc => (0u8, F_CF, false)
+        .Cmc => (F_CF, F_CF, false)
+        .Lahf => (F_SF | F_ZF | F_PF | F_CF, 0u8, false)
+        .Sahf => (0u8, F_SF | F_ZF | F_PF | F_CF, false)
+        .Pushf | .Pushfq => (F_ALL, 0u8, false)
+        .Popf | .Popfq => (0u8, F_ALL, false)
+        .Adcx => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && (bits == 32u32 || bits == 64u32) {
+                (F_CF, F_CF, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
+        .Adox => {
+            let bits = x86_interp.op_bits(ins, 0u8)
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && (bits == 32u32 || bits == 64u32) {
+                (F_OF, F_OF, false)
+            } else {
+                (F_ALL, 0u8, true)
+            }
+        }
         .Rdtsc | .Rdtscp | .Div | .Idiv => (F_ALL, 0u8, false)
         .Ldmxcsr => {
             mxcsr_checked = false
@@ -481,18 +545,31 @@ priv fn insn_flag_effects(
         }
 
         // Scalar SSE FP arithmetic & compare (MXCSR guard).
+        .Cvtsi2ss | .Cvtsi2sd => {
+            if opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
+        }
         .Addss | .Subss | .Mulss | .Divss | .Sqrtss
         | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd
-        | .Cvtsi2ss | .Cvtsi2sd | .Cvtss2sd | .Cvtsd2ss
+        | .Cvtss2sd | .Cvtsd2ss
         | .Cvtss2si | .Cvttss2si | .Cvtsd2si | .Cvttsd2si
         | .Cvtps2pd | .Roundss | .Roundsd => {
-            let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+            let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
             mxcsr_checked = true
+            (r, 0u8, false)
+        }
+        .Minss | .Maxss | .Minsd | .Maxsd => {
+            let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
+            let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
+            let r = if need_def || need_daz { F_ALL } else { 0u8 }
+            mxcsr_checked = true
+            if opts.hw_fpcr {
+                mxcsr_no_daz_checked = true
+            }
             (r, 0u8, false)
         }
         .Ucomiss | .Comiss | .Ucomisd | .Comisd => {
             if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
-                let r = if !mxcsr_checked { F_ALL } else { 0u8 }
+                let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, F_ALL, false)
             } else {
@@ -501,7 +578,7 @@ priv fn insn_flag_effects(
         }
 
         // Legacy 128-bit SSE/SSE2 ops with 16-byte alignment guard on memory operands.
-        .Movaps | .Movapd | .Movdqa
+        .Movaps | .Movapd | .Movdqa | .Movntdq | .Movntdqa | .Movntpd | .Movntps
         | .Andps | .Andpd | .Andnps | .Andnpd | .Orps | .Orpd | .Xorps | .Xorpd
         | .Pand | .Pandn | .Por | .Pxor
         | .Paddb | .Paddw | .Paddd | .Paddq
@@ -511,11 +588,13 @@ priv fn insn_flag_effects(
         | .Pcmpeqb | .Pcmpeqw | .Pcmpeqd
         | .Pcmpgtb | .Pcmpgtw | .Pcmpgtd
         | .Pminub | .Pminsw | .Pmaxub | .Pmaxsw
-        | .Pmullw | .Pmulld | .Pmuldq | .Pshufd | .Shufps
+        | .Pmullw | .Pmulld | .Pmuldq | .Pshufd | .Pshufhw | .Pshuflw | .Shufps | .Shufpd
+        | .Movshdup | .Movsldup
         | .Pshufb | .Palignr | .Pabsb | .Pabsw | .Pabsd
         | .Pminsb | .Pminsd | .Pminuw | .Pminud | .Pmaxsb | .Pmaxsd | .Pmaxuw | .Pmaxud
         | .Pcmpeqq | .Pcmpgtq
         | .Pblendvb | .Blendvps | .Blendvpd | .Blendps | .Blendpd | .Pblendw
+        | .Unpcklps | .Unpckhps | .Unpcklpd | .Unpckhpd
         | .Punpcklbw | .Punpcklwd | .Punpckldq | .Punpcklqdq
         | .Punpckhbw | .Punpckhwd | .Punpckhdq | .Punpckhqdq => {
             (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
@@ -535,7 +614,8 @@ priv fn insn_flag_effects(
         }
         .Roundps | .Roundpd | .Dpps
         | .Cvtpd2ps | .Cvtdq2ps | .Cvtps2dq | .Cvttps2dq | .Cvtpd2dq | .Cvttpd2dq => {
-            let r = if !mxcsr_checked || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+            let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
+            let r = if need_def || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             (r, 0u8, false)
         }
@@ -544,7 +624,8 @@ priv fn insn_flag_effects(
         .Addps | .Addpd | .Subps | .Subpd | .Mulps | .Mulpd | .Divps | .Divpd
         | .Sqrtps | .Sqrtpd => {
             if validate_xmm_rm128(ins).is_ok() {
-                let r = if !mxcsr_checked || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
+                let r = if need_def || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, 0u8, false)
             } else {
@@ -554,8 +635,9 @@ priv fn insn_flag_effects(
         // Packed FP min/max (MXCSR + DAZ guard + optional align16 guard).
         .Minps | .Minpd | .Maxps | .Maxpd => {
             if validate_xmm_rm128(ins).is_ok() {
+                let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
                 let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if !mxcsr_checked || need_daz || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                let r = if need_def || need_daz || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 if opts.hw_fpcr {
                     mxcsr_no_daz_checked = true

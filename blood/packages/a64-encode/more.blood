@@ -4,6 +4,17 @@ namespace a64_encode
 
 priv const BIT_PERMUTE_MOVE_REGS: [u32; 6] = [3, 4, 5, 6, 7, 1]
 
+/// Return the NEON mask register sequence for `PDEP`/`PEXT` prefix-XOR bit permutation
+/// (`6` stages for 64-bit `wide`, `5` stages for 32-bit; matches Rust `Asm::move_regs` in `more.rs`).
+pub fn Asm.move_regs(wide: bool) -> Vec<u32> {
+    let count: u64 = if wide { 6u64 } else { 5u64 }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(BIT_PERMUTE_MOVE_REGS[i])
+    }
+    out
+}
+
 /// `PDEP` / `PEXT` with the original source in `T0` and the mask in `T1`.
 /// None of the emitted instructions touch NZCV.
 pub fn Asm.bit_permute(mut a: Asm, w: RegWidth, mode: BitPermuteMode) {
@@ -211,6 +222,20 @@ pub fn Asm.casl(mut a: Asm, bits: u32, rs: u32, rt: u32, rn: u32) {
 pub fn Asm.ldar(mut a: Asm, bits: u32, rt: u32, rn: u32) {
     let sz = std.u32.trailing_zeros(bits / 8u32)
     a.emit(0x08DF_FC00u32 | (sz << 30) | (rn << 5) | rt)
+}
+
+/// `ldaxp xt1, xt2, [xn]` (64-bit load-acquire exclusive pair).
+@overflow(wrap)
+pub fn Asm.ldaxp_x(mut a: Asm, rt1: u32, rt2: u32, rn: u32) {
+    assert rt1 != rt2
+    a.emit(0xC87F_8000u32 | (rt2 << 10) | (rn << 5) | rt1)
+}
+
+/// `stlxp ws, xt1, xt2, [xn]` (64-bit store-release exclusive pair).
+@overflow(wrap)
+pub fn Asm.stlxp_x(mut a: Asm, rs: u32, rt1: u32, rt2: u32, rn: u32) {
+    assert rs != rt1 && rs != rt2 && rs != rn
+    a.emit(0xC820_8000u32 | (rs << 16) | (rt2 << 10) | (rn << 5) | rt1)
 }
 
 @overflow(wrap)

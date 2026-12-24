@@ -277,7 +277,7 @@ priv fn insn_region_candidate_ok(ins: x86_ir.DecodedInsn) -> bool {
     }
     match ins.mnemonic {
         .Invalid | .Int3 | .Ud2 | .Hlt | .Syscall | .Cpuid | .Rdtsc | .Rdtscp
-        | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg16b => return false
+        | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg8b | .Cmpxchg16b => return false
         _ => {}
     }
     for oi in 0u8..ins.op_count {
@@ -575,7 +575,12 @@ pub fn build_forward_region(
                 continue
             }
             let c_n = find_single_block_len(c_view, OPT_REGION_MAX_CLONED.to_u32())
-            if c_n == 0u64 || c_n > rem || !candidate_block_ok(c_view, c_n) {
+            if c_n == 0u64
+                || c_n > rem
+                || c_n != c_view.len()
+                || c_view[c_n - 1u64].flow == .Next
+                || !candidate_block_ok(c_view, c_n)
+            {
                 continue
             }
             let c_bytes = insns_byte_span(c_view, c_n)
@@ -2036,6 +2041,9 @@ priv fn region_uses_xmm(reg: Region) -> bool {
             let ins = insns[k]
             if ins.mnemonic == .Vzeroupper {
                 continue
+            }
+            if ins.mnemonic == .Vzeroall {
+                return true
             }
             for oi in 0u8..ins.op_count {
                 let op = ins.op(oi)

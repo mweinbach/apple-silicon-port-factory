@@ -481,7 +481,7 @@ priv fn lower_vcvtsi2fp(
     if int_bits != 32u32 && int_bits != 64u32 {
         return .Bailout(.UnsupportedWidth { bits: int_bits })
     }
-    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_mxcsr_rc_guard(mut em, ins.ip, done_count)
     let src_gpr: u32 = if em.opts.pin_regs && op2.kind == .Reg {
         hg(op2.reg.index())
     } else {
@@ -531,6 +531,157 @@ priv fn lower_vzeroupper(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep 
     .Continue
 }
 
+priv fn lower_vzeroall(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if ins.op_count != 0u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    // `prescan_pinned_block` and `region_uses_xmm` mark `.Vzeroall` as `uses_xmm`,
+    // so `v16..v31` are active in pinned mode and flushed back on burst exit.
+    if em.opts.pin_regs {
+        for i in 0u8..16u8 {
+            em.a.v_movi_16b(vx(i), 0u8)
+        }
+    } else {
+        for i in 0u8..16u8 {
+            em.a.zero128(R_CPU, xmm_off(i))
+        }
+    }
+    lower_vzeroupper(mut em, ins)
+}
+
+priv fn lower_vmovdq(mut em: Emitter, ins: x86_ir.DecodedInsn, is_64: bool) -> LowerStep {
+    let step = lower_movdq(mut em, ins, is_64)
+    if step is .Continue && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_xmm() {
+        if x86_interp.xmm16_index(ins.op(0u8).reg) is .Some(d) {
+            emit_clear_ymm_hi(mut em, d)
+        }
+    }
+    step
+}
+
+priv fn lower_vmov_hl_mem64(mut em: Emitter, ins: x86_ir.DecodedInsn, is_hi: bool) -> LowerStep {
+    if ins.op_count == 3u8 {
+        let op0 = ins.op(0u8)
+        let op1 = ins.op(1u8)
+        let op2 = ins.op(2u8)
+        if op0.kind != .Reg || op1.kind != .Reg || op2.kind != .Mem {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        let .Some(s1) = x86_interp.xmm16_index(op1.reg) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        if validate_mem(ins, op2.mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        emit_load_mem_op(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), 64u32, R_T0)
+        let vs1 = emit_read_xmm128_reg(mut em, s1, V_T0)
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T0 }
+        em.a.v_mov(out_v, vs1)
+        em.a.v_ins_d(out_v, if is_hi { 1u32 } else { 0u32 }, R_T0)
+        emit_store_xmm128(mut em, d, out_v)
+        emit_clear_ymm_hi(mut em, d)
+        .Continue
+    } else if ins.op_count == 2u8 && ins.op(0u8).kind == .Mem && ins.op(1u8).kind == .Reg {
+        lower_mov_hl_mem64(mut em, ins, is_hi)
+    } else {
+        .Bailout(.UnsupportedOperand)
+    }
+}
+
+priv fn lower_vmovhl_lh(mut em: Emitter, ins: x86_ir.DecodedInsn, is_hl: bool) -> LowerStep {
+    if ins.op_count != 3u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    if op0.kind != .Reg || op1.kind != .Reg || op2.kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(op0.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(op1.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s2) = x86_interp.xmm16_index(op2.reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let vs1 = emit_read_xmm128_reg(mut em, s1, V_T0)
+    let vs2 = emit_read_xmm128_reg(mut em, s2, V_T1)
+    let out_v = if em.opts.pin_regs { vx(d) } else { V_T2 }
+    if is_hl {
+        em.a.v_zip2(3u32, out_v, vs2, vs1)
+    } else {
+        em.a.v_zip1(3u32, out_v, vs1, vs2)
+    }
+    emit_store_xmm128(mut em, d, out_v)
+    emit_clear_ymm_hi(mut em, d)
+    .Continue
+}
+
+priv fn lower_vscalar_sqrt(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_sd: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(ins.op(1u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 2u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    let vb = load_scalar_src(mut em, ins, 2u8, is_sd, V_T1)
+    em.a.s_fsqrt(is_sd, V_T2, vb)
+    emit_scalar_nan_fixup_regs(mut em, is_sd, true, V_T0, vb)
+    emit_store_vex_scalar_merge(mut em, d, s1, is_sd, V_T2)
+    .Continue
+}
+
+priv fn lower_vscalar_minmax(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_max: bool,
+    is_sd: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(ins.op(1u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 2u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    emit_mxcsr_default_guard(mut em, ins.ip, done_count)
+    emit_mxcsr_no_daz_guard(mut em, ins.ip, done_count)
+    let va = emit_read_xmm_scalar_v(mut em, s1, is_sd, V_T0)
+    let vb = load_scalar_src(mut em, ins, 2u8, is_sd, V_T1)
+    if is_max {
+        em.a.v_fcmgt(is_sd, V_T2, va, vb)
+    } else {
+        em.a.v_fcmgt(is_sd, V_T2, vb, va)
+    }
+    em.a.v_bsl(V_T2, va, vb)
+    emit_store_vex_scalar_merge(mut em, d, s1, is_sd, V_T2)
+    .Continue
+}
+
 /// Attempt to lower a VEX-encoded AVX/AVX2 instruction. Returns `.None` when
 /// the mnemonic is not in the supported subset (letting `check_insn_common`
 /// return the canonical `.UnsupportedPrefix` bailout).
@@ -542,6 +693,30 @@ priv fn try_lower_vex(
     match ins.mnemonic {
         .Vmovups | .Vmovupd | .Vmovdqu => .Some(lower_vmov_vec(mut em, ins, false, done_count))
         .Vmovaps | .Vmovapd | .Vmovdqa => .Some(lower_vmov_vec(mut em, ins, true, done_count))
+        .Vlddqu => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Mem {
+                return .Some(.Bailout(.UnsupportedOperand))
+            }
+            .Some(lower_vmov_vec(mut em, ins, false, done_count))
+        }
+        .Vmovntdqa => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Mem {
+                return .Some(.Bailout(.UnsupportedOperand))
+            }
+            .Some(lower_vmov_vec(mut em, ins, true, done_count))
+        }
+        .Vmovntdq | .Vmovntpd | .Vmovntps => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Mem || ins.op(1u8).kind != .Reg {
+                return .Some(.Bailout(.UnsupportedOperand))
+            }
+            .Some(lower_vmov_vec(mut em, ins, true, done_count))
+        }
+        .Vmovd => .Some(lower_vmovdq(mut em, ins, false))
+        .Vmovq => .Some(lower_vmovdq(mut em, ins, true))
+        .Vmovlps | .Vmovlpd => .Some(lower_vmov_hl_mem64(mut em, ins, false))
+        .Vmovhps | .Vmovhpd => .Some(lower_vmov_hl_mem64(mut em, ins, true))
+        .Vmovlhps => .Some(lower_vmovhl_lh(mut em, ins, false))
+        .Vmovhlps => .Some(lower_vmovhl_lh(mut em, ins, true))
         .Vmovss => .Some(lower_vmov_scalar(mut em, ins, false))
         .Vmovsd => .Some(lower_vmov_scalar(mut em, ins, true))
         .Vxorps | .Vxorpd | .Vpxor => .Some(lower_vbitwise(mut em, ins, 0u8))
@@ -556,11 +731,20 @@ priv fn try_lower_vex(
         .Vsubsd => .Some(lower_vscalar_arith(mut em, ins, 1u8, true, done_count))
         .Vmulsd => .Some(lower_vscalar_arith(mut em, ins, 2u8, true, done_count))
         .Vdivsd => .Some(lower_vscalar_arith(mut em, ins, 3u8, true, done_count))
+        .Vsqrtss => .Some(lower_vscalar_sqrt(mut em, ins, false, done_count))
+        .Vsqrtsd => .Some(lower_vscalar_sqrt(mut em, ins, true, done_count))
+        .Vminss => .Some(lower_vscalar_minmax(mut em, ins, false, false, done_count))
+        .Vmaxss => .Some(lower_vscalar_minmax(mut em, ins, true, false, done_count))
+        .Vminsd => .Some(lower_vscalar_minmax(mut em, ins, false, true, done_count))
+        .Vmaxsd => .Some(lower_vscalar_minmax(mut em, ins, true, true, done_count))
         .Vucomiss | .Vcomiss => .Some(lower_ucomi(mut em, ins, false, done_count))
         .Vucomisd | .Vcomisd => .Some(lower_ucomi(mut em, ins, true, done_count))
         .Vcvtsi2ss => .Some(lower_vcvtsi2fp(mut em, ins, false, done_count))
         .Vcvtsi2sd => .Some(lower_vcvtsi2fp(mut em, ins, true, done_count))
         .Vzeroupper => .Some(lower_vzeroupper(mut em, ins))
+        .Vzeroall => .Some(lower_vzeroall(mut em, ins))
+        .Vstmxcsr => .Some(lower_stmxcsr(mut em, ins))
+        .Vldmxcsr => .Some(lower_ldmxcsr(mut em, ins, done_count))
         _ => try_lower_vex_ext(mut em, ins, done_count)
     }
 }

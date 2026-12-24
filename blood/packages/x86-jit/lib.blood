@@ -243,6 +243,10 @@ pub struct JitOptions {
     pub opt_region: bool = false
 }
 
+priv fn opts_has_afp(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
+}
+
 priv fn opts_has_ecv(opts: JitOptions) -> bool {
     (opts.cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32
 }
@@ -734,7 +738,9 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
         if gbytes > std.u32.MAX - ilen || (k > 0u64 && ins.ip != exp_rip) {
             break
         }
-        if !uses_xmm && ins.mnemonic != .Vzeroupper {
+        if !uses_xmm && ins.mnemonic == .Vzeroall {
+            uses_xmm = true
+        } else if !uses_xmm && ins.mnemonic != .Vzeroupper {
             for oi in 0u8..ins.op_count {
                 let op = ins.op(oi)
                 if op.kind == .Reg

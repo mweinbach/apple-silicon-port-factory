@@ -303,3 +303,77 @@ test "pc relative branch adr and ldr_lit reject out of range and misaligned offs
     lit_q_bad.patch_ldr_lit(lqb, std.u64.MAX)
     assert lit_q_bad.overflow() && lit_q_bad.read(lqb) == 0x9C00_000Au32
 }
+
+test "a64 asm lazy capacity shrink and new encoder helpers" {
+    // Large logical limit does not retain 64 KiB backing capacity after `into_words`.
+    let small = Asm.new(0u64, 16_384u64)
+    assert small.cap() == 16_384u64
+    for _ in 0u64..10u64 {
+        small.emit(NOP_WORD)
+    }
+    assert !small.overflow() && small.pos() == 10u64
+    let small_words = small.into_words()
+    assert small_words.len() == 10u64 && small_words.cap() <= 26u64
+
+    // Empty encoder drops its backing allocation completely.
+    let empty_words = Asm.new(0u64, 16_384u64).into_words()
+    assert empty_words.is_empty() && empty_words.cap() == 0u64
+
+    // Growing past the 64-word initial capacity succeeds up to `max_words`.
+    let grown = Asm.with_capacity(0u64, 8u64, 100u64)
+    assert grown.cap() == 100u64
+    for _ in 0u64..80u64 {
+        grown.emit(NOP_WORD)
+    }
+    assert !grown.overflow() && grown.pos() == 80u64
+    let grown_words = grown.into_words()
+    assert grown_words.len() == 80u64 && grown_words.cap() <= 96u64
+
+    // Overflow past `max_words` remains sticky.
+    let over = Asm.with_capacity(0u64, 16u64, 4u64)
+    for _ in 0u64..6u64 {
+        over.emit(NOP_WORD)
+    }
+    assert over.overflow() && over.pos() == 4u64
+
+    // `move_regs` matches Rust `Asm::move_regs` in `more.rs`.
+    let mr32 = Asm.move_regs(false)
+    assert mr32.len() == 5u64
+    assert mr32[0u64] == 3u32 && mr32[1u64] == 4u32 && mr32[2u64] == 5u32 && mr32[3u64] == 6u32 && mr32[4u64] == 7u32
+    let mr64 = Asm.move_regs(true)
+    assert mr64.len() == 6u64
+    assert mr64[0u64] == 3u32 && mr64[1u64] == 4u32 && mr64[2u64] == 5u32 && mr64[3u64] == 6u32 && mr64[4u64] == 7u32 && mr64[5u64] == 1u32
+
+    // Exact ARM64 encodings verified against `clang -target arm64-apple-macos`.
+    let a = Asm.with_capacity(0u64, 16u64, 32u64)
+    a.mvn(false, 1u32, 2u32)
+    a.mvn(true, 3u32, 4u32)
+    a.stp_post(1u32, 2u32, 31u32, 16i32)
+    a.stp_post(3u32, 4u32, 5u32, -16i32)
+    a.dsb_sy()
+    a.v_dup_lane(0u32, 1u32, 2u32, 3u32)
+    a.v_dup_lane(1u32, 1u32, 2u32, 2u32)
+    a.v_dup_lane(2u32, 1u32, 2u32, 1u32)
+    a.v_dup_lane(3u32, 1u32, 2u32, 0u32)
+    a.v_trn1(2u32, 1u32, 2u32, 3u32)
+    a.v_trn2(2u32, 1u32, 2u32, 3u32)
+    a.v_trn1(3u32, 4u32, 5u32, 6u32)
+    a.ldaxp_x(1u32, 2u32, 3u32)
+    a.stlxp_x(0u32, 1u32, 2u32, 3u32)
+    let ws = a.into_words()
+    assert ws.len() == 14u64
+    assert ws[0u64] == 0x2A22_03E1u32
+    assert ws[1u64] == 0xAA24_03E3u32
+    assert ws[2u64] == 0xA881_0BE1u32
+    assert ws[3u64] == 0xA8BF_10A3u32
+    assert ws[4u64] == 0xD503_3F9Fu32
+    assert ws[5u64] == 0x4E07_0441u32
+    assert ws[6u64] == 0x4E0A_0441u32
+    assert ws[7u64] == 0x4E0C_0441u32
+    assert ws[8u64] == 0x4E08_0441u32
+    assert ws[9u64] == 0x4E83_2841u32
+    assert ws[10u64] == 0x4E83_6841u32
+    assert ws[11u64] == 0x4EC6_28A4u32
+    assert ws[12u64] == 0xC87F_8861u32
+    assert ws[13u64] == 0xC820_8861u32
+}

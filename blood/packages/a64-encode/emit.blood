@@ -208,12 +208,23 @@ pub struct Asm {
     priv did_overflow: bool
 }
 
-/// Create an empty encoder executing at virtual address `vbase` with capacity `cap` words.
+/// Default eager initial backing-buffer capacity in 32-bit instruction words (256 B).
+/// `Asm.new` keeps `cap` as the logical upper bound and grows on demand up to `cap`.
+priv const DEFAULT_INIT_WORDS: u64 = 64u64
+
+/// Create an empty encoder executing at virtual address `vbase` with logical maximum `cap` words.
+/// Initial backing storage is capped at `min(cap, 64)` words and grows on demand up to `cap`.
 pub fn Asm.new(vbase: u64, cap: u64) -> Asm {
+    Asm.with_capacity(vbase, std.num.min(cap, DEFAULT_INIT_WORDS), cap)
+}
+
+/// Create an empty encoder executing at `vbase`, pre-allocating `min(init_cap, max_words)`
+/// instruction words while enforcing `max_words` as the sticky-overflow logical limit.
+pub fn Asm.with_capacity(vbase: u64, init_cap: u64, max_words: u64) -> Asm {
     Asm {
-        buf: Vec.with_capacity<u32>(cap),
+        buf: Vec.with_capacity<u32>(std.num.min(init_cap, max_words)),
         vbase_addr: vbase,
-        cap_words: cap,
+        cap_words: max_words,
         did_overflow: false,
     }
 }
@@ -252,8 +263,20 @@ pub fn Asm.words(a: Asm) -> [u32] from { a } {
     a.buf.view_of()
 }
 
-/// Consume the encoder and return its emitted instruction words.
+/// Consume the encoder and return its emitted instruction words, shrinking into an
+/// exact-sized buffer whenever spare capacity exceeds 16 words.
 pub fn Asm.into_words(move a: Asm) -> Vec<u32> {
+    let n = a.buf.len()
+    if n == 0u64 {
+        return []
+    }
+    if a.buf.cap() > n + 16u64 {
+        let exact: Vec<u32> = Vec.with_capacity(n)
+        for w in a.buf {
+            exact.push(w)
+        }
+        return exact
+    }
     a.buf
 }
 
@@ -403,6 +426,12 @@ pub fn Asm.logic_ri(mut a: Asm, x: bool, opc: u32, d: u32, n: u32, enc: u32) {
 
 pub fn Asm.mov_rr(mut a: Asm, x: bool, d: u32, m: u32) {
     a.logic_rr(x, 1u32, d, ZR, m, 0u32, 0u32)
+}
+
+/// `mvn d, m` (`orn d, xzr/wzr, m`).
+@overflow(wrap)
+pub fn Asm.mvn(mut a: Asm, x: bool, d: u32, m: u32) {
+    a.emit(0x2A20_03E0u32 | sf(x) | (m << 16) | d)
 }
 
 @overflow(wrap)
@@ -867,6 +896,13 @@ pub fn Asm.stp_pre(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
     a.emit(0xA980_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
 }
 
+/// `stp xt1, xt2, [xn], #off` (post-index; `off` multiple of 8 in `[-512, 504]`).
+@overflow(wrap)
+pub fn Asm.stp_post(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
+    assert off % 8i32 == 0i32 && off >= -512i32 && off <= 504i32
+    a.emit(0xA880_0000u32 | (((off / 8i32).to_u32() & 0x7Fu32) << 15) | (t2 << 10) | (n << 5) | t1)
+}
+
 /// `ldp xt1, xt2, [xn], #off` (post-index; `t1 != t2`, neither `== n`).
 @overflow(wrap)
 pub fn Asm.ldp_post(mut a: Asm, t1: u32, t2: u32, n: u32, off: i32) {
@@ -892,6 +928,10 @@ pub fn Asm.dsb_ish(mut a: Asm) {
 
 pub fn Asm.dsb_ishld(mut a: Asm) {
     a.emit(0xD503_399Fu32)
+}
+
+pub fn Asm.dsb_sy(mut a: Asm) {
+    a.emit(0xD503_3F9Fu32)
 }
 
 pub fn Asm.isb(mut a: Asm) {

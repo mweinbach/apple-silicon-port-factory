@@ -3546,6 +3546,13 @@ test "phase 1d pinned options stub bank abi and sample word counts" {
             assert false
             return
         }
+        let pin_afp = pin
+        pin_afp.cpu_feats = port_guest_mem.CPU_FEAT_AFP
+        let .Compiled(p3_afp) = compile_block_outcome_with_stubs(s3_ins.view_of(), pin_afp, FLAG_ALL, so_d)? else {
+            assert false
+            return
+        }
+        assert p3_afp.block.aot_words.len() <= 26u64
         u3_all = u3b.block.aot_words.len()
         p3_all = p3b.block.aot_words.len()
     }
@@ -3559,10 +3566,14 @@ test "phase 1d pinned options stub bank abi and sample word counts" {
     assert p1_all <= 20u64 && p1_0 <= 11u64
     assert p2_all < u2_all && p2_0 < u2_0
     assert p2_all <= 16u64 && p2_0 <= 8u64
-    assert p3_all < u3_all && p3_all <= 30u64
+    // Portable (`cpu_feats == 0`) FP block includes the 3-word `mrs fpcr` AFP fallback (+2 net over old 4-word guard).
+    assert p3_all < u3_all && p3_all <= 32u64
     assert p4_all < u4_all && p4_0 < u4_0
     assert p4_all <= 16u64 && p4_0 <= 7u64
-    assert p5_all < u5_all && p5_all <= 19u64
+    let pin_afp5 = pin
+    pin_afp5.cpu_feats = port_guest_mem.CPU_FEAT_AFP
+    assert compile_words_stub(s5, 0x5400u64, pin_afp5, FLAG_ALL)?.block.aot_words.len() <= 15u64
+    assert p5_all < u5_all && p5_all <= 21u64
 
     // Verify `mov rax, [rsp+8]; add rax, [rsp+16]; ret` word 0 is single `ldr x19, [x23, #8]`.
     let s4_p = compile_words_stub(s4, 0x5300u64, pin, 0u8)?
@@ -3900,10 +3911,10 @@ test "phase 1d pinned execution lazy xmm ymm vzeroupper chaining budget and lse2
     }
 }
 
-test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 19 kinds near and far" {
+test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 23 kinds near and far" {
     let bank_base = 0x1_0000_0000u64
     let bank = PinnedStubBank.from_offsets(bank_base, emit_pinned_stub_bank_words(bank_base)?.offs)
-    let kinds: [FastThunkKind; 19] = [
+    let kinds: [FastThunkKind; 23] = [
         .GetCurrentThreadId,
         .GetCurrentProcessId,
         .GetLastError,
@@ -3923,6 +3934,10 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 19 kinds nea
         .TryAcquireSRWLockShared,
         .ReleaseSRWLockShared,
         .SwitchToThread,
+        .RtlEnterCriticalSection,
+        .RtlLeaveCriticalSection,
+        .NtYieldExecution,
+        .GetTickCount,
     ]
     for vbase in [bank_base + 0x1000u64, 0x4000_0000_0000u64] {
         for feats in [0u32, port_guest_mem.CPU_FEAT_ECV] {
@@ -3937,7 +3952,7 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 19 kinds nea
 }
 
 test "emit_static_fast_thunk_table_words fits bank 0 and is position independent" {
-    assert FAST_THUNK_COUNT == 19u32
+    assert FAST_THUNK_COUNT == 23u32
     assert STATIC_FAST_THUNK_BANK_OFF == 1024u32
     assert STATIC_FAST_THUNK_END_OFF == 4080u32
     assert STATIC_FAST_THUNK_MAGIC == 0x5446_5041u32
@@ -3964,14 +3979,14 @@ test "emit_static_fast_thunk_table_words fits bank 0 and is position independent
     assert words_a == words_b
 
     let max_words = ((STATIC_FAST_THUNK_END_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
-    assert words_a.len() > 21u64
+    assert words_a.len() > 25u64
     assert words_a.len() <= max_words
     let end_off = STATIC_FAST_THUNK_BANK_OFF.to_u64() + words_a.len() * 4u64
     assert end_off <= STATIC_FAST_THUNK_END_OFF.to_u64()
     assert words_a[0u64] == STATIC_FAST_THUNK_MAGIC
     assert words_a[1u64] == FAST_THUNK_COUNT
 
-    let min_off = STATIC_FAST_THUNK_BANK_OFF + 84u32
+    let min_off = STATIC_FAST_THUNK_BANK_OFF + 100u32
     let prev: u32 = 0u32
     for i in 0u64..FAST_THUNK_COUNT.to_u64() {
         let off = words_a[2u64 + i]
@@ -3985,5 +4000,26 @@ test "emit_static_fast_thunk_table_words fits bank 0 and is position independent
         }
         prev = off
     }
-    let _ = dbg(words_a.len())
+}
+
+test "emitter shrinks stored aot_words and jit_cache drops emitted aot_words" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ins = x86_decode_mini.decode([0xC3u8], 0x4000u64)?
+        let blk = compile_block([ins], JitOptions.default())?
+        assert blk.aot_words.len() > 0u64
+        assert blk.aot_words.cap() <= blk.aot_words.len() + 16u64
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer { let _ = try arena.destroy() }
+        let _ = emit_block_to_arena(mut blk, mut arena)?
+        let want_bytes = blk.host_bytes
+        assert blk.is_emitted() && want_bytes > 0u32
+        let cache = JitCache.with_chaining(false)
+        cache.insert(move blk)?
+        let .Some(stored) = cache.lookup(0x4000u64) else {
+            assert false
+            return
+        }
+        assert stored.is_emitted() && stored.host_bytes == want_bytes
+        assert stored.aot_words.is_empty() && stored.aot_words.cap() == 0u64
+    }
 }
