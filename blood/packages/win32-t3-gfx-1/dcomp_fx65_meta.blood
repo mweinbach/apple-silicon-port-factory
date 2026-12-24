@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dcomp/fx65.rs (LGPL-2.1-or-later
+// package `win32_t3_gfx_1`; `wuceffects.dll` 17763.9020 effect metadata).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Exact 31 built-in `wuceffects.dll` `EffectTypeSpec` entries, 114 flat
+/// `EffectPropMeta` descriptors, property mapping/reverse-mapping, float
+/// bounds checks, and per-node validators for `dcomp.dll` `fx65`.
+namespace win32_t3_gfx_1
+
+priv const FX_EXPR_TYPE_NONE: u32 = 0x00u32
+priv const FX_EXPR_TYPE_SCALAR: u32 = 0x12u32
+priv const FX_EXPR_TYPE_VECTOR2: u32 = 0x23u32
+priv const FX_EXPR_TYPE_VECTOR3: u32 = 0x34u32
+priv const FX_EXPR_TYPE_VECTOR4: u32 = 0x45u32
+priv const FX_EXPR_TYPE_COLOR: u32 = 0x46u32
+priv const FX_EXPR_TYPE_MATRIX3X2: u32 = 0x68u32
+priv const FX_EXPR_TYPE_MATRIX4X4: u32 = 0x109u32
+
+priv const FX_MAPPING_DIRECT: u32 = 1u32
+priv const FX_MAPPING_VECTORX: u32 = 2u32
+priv const FX_MAPPING_VECTORY: u32 = 3u32
+priv const FX_MAPPING_VECTORZ: u32 = 4u32
+priv const FX_MAPPING_VECTORW: u32 = 5u32
+priv const FX_MAPPING_RADIANS_TO_DEGREES: u32 = 7u32
+priv const FX_MAPPING_COLOR_TO_VECTOR3: u32 = 9u32
+priv const FX_MAPPING_COLOR_TO_VECTOR4: u32 = 10u32
+
+priv const FX_PT_INT32: i32 = 4i32
+priv const FX_PT_UINT32: i32 = 5i32
+priv const FX_PT_SINGLE: i32 = 8i32
+priv const FX_PT_BOOLEAN: i32 = 11i32
+priv const FX_PT_SINGLE_ARRAY: i32 = 1032i32
+
+priv const FX_INPUT_NONE: u32 = 0u32
+priv const FX_INPUT_NODE: u32 = 1u32
+priv const FX_INPUT_NAMED: u32 = 2u32
+priv const FX_INPUT_SUBGRAPH: u32 = 3u32
+
+priv const FX_MAX_NAMED_INPUTS: u64 = 4u64
+priv const FX_MAX_SUBGRAPHS: u64 = 5u64
+priv const FX_MAX_EFFECT_NODES: u64 = 25u64
+priv const FX_MAX_ANIMATABLE_PROPS: u64 = 375u64
+priv const FX_MAX_NAME_UNITS: u64 = 100u64
+priv const FX_MAX_ANIM_NAME_UNITS: u64 = 201u64
+priv const FX_MAX_GRAPH_DEPTH: u64 = 64u64
+priv const FX_MAX_WIRE_BYTES: u64 = 1_048_576u64
+priv const FX_COMPOSITE_TYPE_IDX: u32 = 7u32
+priv const FX_BLUR_TYPE_IDX: u32 = 14u32
+priv const FX_DEG_TO_RAD_BITS: u32 = 0x3C8E_FA35u32
+
+@derive(Copy, Eq, Show)
+priv enum FxInputCountRule { Exact0, Exact1, Exact2, Range1To16 }
+
+priv fn fx_input_count_accepts(r: FxInputCountRule, count: u32) -> bool {
+    match r {
+        .Exact0 => count == 0u32
+        .Exact1 => count == 1u32
+        .Exact2 => count == 2u32
+        .Range1To16 => count >= 1u32 && count <= 16u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxInputTypeRule { NonNone, OnlyNone, Any, Never }
+
+priv fn fx_input_type_accepts(r: FxInputTypeRule, t: u32) -> bool {
+    match r {
+        .NonNone => t != FX_INPUT_NONE
+        .OnlyNone => t == FX_INPUT_NONE
+        .Any => true
+        .Never => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxFloatBounds {
+    None, ZeroTo1, Neg1To1, ZeroTo10000, Neg10000To10000,
+    Neg2To2, ZeroTo250, ZeroTo2, ZeroTo200, ZeroTo90,
+}
+
+priv fn fx_bounds_out_of_range(b: FxFloatBounds, v: f32) -> bool {
+    let (lo, hi): (f32, f32) = match b {
+        .None => return false
+        .ZeroTo1 => (0.0f32, 1.0f32)
+        .Neg1To1 => (-1.0f32, 1.0f32)
+        .ZeroTo10000 => (0.0f32, 10000.0f32)
+        .Neg10000To10000 => (-10000.0f32, 10000.0f32)
+        .Neg2To2 => (-2.0f32, 2.0f32)
+        .ZeroTo250 => (0.0f32, 250.0f32)
+        .ZeroTo2 => (0.0f32, 2.0f32)
+        .ZeroTo200 => (0.0f32, 200.0f32)
+        .ZeroTo90 => (0.0f32, 90.0f32)
+    }
+    !(v >= lo && v <= hi)
+}
+
+@derive(Copy, Eq, Show)
+priv enum FxNodeValidator {
+    None, AffineTransform2D, Blend, Border, ColorMatrix, Composite, GaussianBlur, Sepia,
+}
+
+@derive(Copy, Eq)
+priv struct FxPropMeta {
+    offset: u16
+    expr_type: u32
+    prop_type: i32
+    component_count: u32
+    bounds: FxFloatBounds
+}
+
+priv struct FxTypeSpec {
+    clsid: port_bytes.Guid
+    fragment_name: str
+    props_struct_size: u16
+    props_start: u16
+    props_len: u16
+    input_count: FxInputCountRule
+    input_type: FxInputTypeRule
+    is_external: bool
+    is_input_transform: bool
+    is_input_border: bool
+    is_scene_lighting: bool
+    validator: FxNodeValidator
+}
+
+priv fn fx_spec_allows_chaining(s: FxTypeSpec) -> bool {
+    !s.is_external && !s.is_scene_lighting
+}
+
+priv const FX_EFFECT_PROPS: [FxPropMeta; 114] = [
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR4, prop_type: FX_PT_SINGLE, component_count: 4u32, bounds: .None },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_MATRIX3X2, prop_type: FX_PT_SINGLE, component_count: 6u32, bounds: .None },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo1 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_SINGLE, component_count: 20u32, bounds: .None },
+    FxPropMeta { offset: 80u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 84u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg1To1 },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo1 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 28u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 20u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 40u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg2To2 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_COLOR, prop_type: FX_PT_SINGLE, component_count: 4u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 48u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 20u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 49u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 24u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 28u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 50u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 40u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 44u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 51u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 52u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo250 },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 33u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 20u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 34u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 24u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 28u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 35u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo1 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 20u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 40u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 20u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 24u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 44u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo2 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo1 },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 24u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo200 },
+    FxPropMeta { offset: 28u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo90 },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 40u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 52u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 60u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 12u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 24u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo200 },
+    FxPropMeta { offset: 28u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo90 },
+    FxPropMeta { offset: 32u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 36u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .ZeroTo10000 },
+    FxPropMeta { offset: 40u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg10000To10000 },
+    FxPropMeta { offset: 44u16, expr_type: FX_EXPR_TYPE_VECTOR3, prop_type: FX_PT_SINGLE, component_count: 3u32, bounds: .None },
+    FxPropMeta { offset: 56u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 64u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_UINT32, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg1To1 },
+    FxPropMeta { offset: 4u16, expr_type: FX_EXPR_TYPE_SCALAR, prop_type: FX_PT_SINGLE, component_count: 1u32, bounds: .Neg1To1 },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_COLOR, prop_type: FX_PT_SINGLE, component_count: 4u32, bounds: .None },
+    FxPropMeta { offset: 16u16, expr_type: FX_EXPR_TYPE_NONE, prop_type: FX_PT_BOOLEAN, component_count: 1u32, bounds: .None },
+    FxPropMeta { offset: 0u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+    FxPropMeta { offset: 8u16, expr_type: FX_EXPR_TYPE_VECTOR2, prop_type: FX_PT_SINGLE, component_count: 2u32, bounds: .None },
+]
+
+priv const FX_EFFECT_TYPES: [FxTypeSpec; 31] = [
+    FxTypeSpec { // 0
+        clsid: port_bytes.Guid { data1: 0xC80ECFF0u32, data2: 0x3FD5u16, data3: 0x4F05u16, data4: [0x83u8, 0x28u8, 0xC5u8, 0xD1u8, 0x72u8, 0x4Bu8, 0x4Fu8, 0x0Au8] },
+        fragment_name: "AlphaMask",
+        props_struct_size: 0u16, props_start: 0u16, props_len: 0u16,
+        input_count: .Exact2, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 1
+        clsid: port_bytes.Guid { data1: 0xFC151437u32, data2: 0x049Au16, data3: 0x4784u16, data4: [0xA2u8, 0x4Au8, 0xF1u8, 0xC4u8, 0xDAu8, 0xF2u8, 0x09u8, 0x87u8] },
+        fragment_name: "ArithComp",
+        props_struct_size: 20u16, props_start: 0u16, props_len: 2u16,
+        input_count: .Exact2, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 2
+        clsid: port_bytes.Guid { data1: 0x6AA97485u32, data2: 0x6354u16, data3: 0x4CFCu16, data4: [0x90u8, 0x8Cu8, 0xE4u8, 0xA7u8, 0x4Fu8, 0x62u8, 0xC9u8, 0x6Cu8] },
+        fragment_name: "XForm",
+        props_struct_size: 36u16, props_start: 2u16, props_len: 4u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: true, is_input_border: false, is_scene_lighting: false,
+        validator: .AffineTransform2D,
+    },
+    FxTypeSpec { // 3
+        clsid: port_bytes.Guid { data1: 0x81C5B77Bu32, data2: 0x13F8u16, data3: 0x4CDDu16, data4: [0xADu8, 0x20u8, 0xC8u8, 0x90u8, 0x54u8, 0x7Au8, 0xC6u8, 0x5Du8] },
+        fragment_name: "Blend",
+        props_struct_size: 4u16, props_start: 6u16, props_len: 1u16,
+        input_count: .Exact2, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .Blend,
+    },
+    FxTypeSpec { // 4
+        clsid: port_bytes.Guid { data1: 0x2A2D49C0u32, data2: 0x4ACFu16, data3: 0x43C7u16, data4: [0x8Cu8, 0x6Au8, 0x7Cu8, 0x4Au8, 0x27u8, 0x87u8, 0x4Du8, 0x27u8] },
+        fragment_name: "Border",
+        props_struct_size: 8u16, props_start: 7u16, props_len: 2u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: true, is_scene_lighting: false,
+        validator: .Border,
+    },
+    FxTypeSpec { // 5
+        clsid: port_bytes.Guid { data1: 0x921F03D6u32, data2: 0x641Cu16, data3: 0x47DFu16, data4: [0x85u8, 0x2Du8, 0xB4u8, 0xBBu8, 0x61u8, 0x53u8, 0xAEu8, 0x11u8] },
+        fragment_name: "ColorMatrixEffect",
+        props_struct_size: 88u16, props_start: 9u16, props_len: 3u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .ColorMatrix,
+    },
+    FxTypeSpec { // 6
+        clsid: port_bytes.Guid { data1: 0xB648A78Au32, data2: 0x0ED5u16, data3: 0x4F80u16, data4: [0xA9u8, 0x4Au8, 0x8Eu8, 0x82u8, 0x5Au8, 0xCAu8, 0x6Bu8, 0x77u8] },
+        fragment_name: "Contrast",
+        props_struct_size: 8u16, props_start: 12u16, props_len: 2u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 7
+        clsid: port_bytes.Guid { data1: 0x48FC9F51u32, data2: 0xF6ACu16, data3: 0x48F1u16, data4: [0x8Bu8, 0x58u8, 0x3Bu8, 0x28u8, 0xACu8, 0x46u8, 0xF7u8, 0x6Du8] },
+        fragment_name: "Composite",
+        props_struct_size: 4u16, props_start: 14u16, props_len: 1u16,
+        input_count: .Range1To16, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .Composite,
+    },
+    FxTypeSpec { // 8
+        clsid: port_bytes.Guid { data1: 0x12F575E8u32, data2: 0x4DB1u16, data3: 0x485Fu16, data4: [0x9Au8, 0x84u8, 0x03u8, 0xA0u8, 0x7Du8, 0xD3u8, 0x82u8, 0x9Fu8] },
+        fragment_name: "CrossFade",
+        props_struct_size: 4u16, props_start: 15u16, props_len: 1u16,
+        input_count: .Exact2, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 9
+        clsid: port_bytes.Guid { data1: 0x3E7EFD62u32, data2: 0xA32Du16, data3: 0x46D4u16, data4: [0xA8u8, 0x3Cu8, 0x52u8, 0x78u8, 0x88u8, 0x9Au8, 0xC9u8, 0x54u8] },
+        fragment_name: "DistantDiffuse",
+        props_struct_size: 40u16, props_start: 16u16, props_len: 7u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 10
+        clsid: port_bytes.Guid { data1: 0x428C1EE5u32, data2: 0x77B8u16, data3: 0x4450u16, data4: [0x8Au8, 0xB5u8, 0x72u8, 0x21u8, 0x9Cu8, 0x21u8, 0xABu8, 0xDAu8] },
+        fragment_name: "DistantSpecular",
+        props_struct_size: 44u16, props_start: 23u16, props_len: 8u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 11
+        clsid: port_bytes.Guid { data1: 0xB56C8CFAu32, data2: 0xF634u16, data3: 0x41EEu16, data4: [0xBEu8, 0xE0u8, 0xFFu8, 0xA6u8, 0x17u8, 0x10u8, 0x60u8, 0x04u8] },
+        fragment_name: "Exposure",
+        props_struct_size: 4u16, props_start: 31u16, props_len: 1u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 12
+        clsid: port_bytes.Guid { data1: 0x61C23C20u32, data2: 0xAE69u16, data3: 0x4D8Eu16, data4: [0x94u8, 0xCFu8, 0x50u8, 0x07u8, 0x8Du8, 0xF6u8, 0x38u8, 0xF2u8] },
+        fragment_name: "Flood",
+        props_struct_size: 16u16, props_start: 32u16, props_len: 1u16,
+        input_count: .Exact0, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 13
+        clsid: port_bytes.Guid { data1: 0x409444C4u32, data2: 0xC419u16, data3: 0x41A0u16, data4: [0xB0u8, 0xC1u8, 0x8Cu8, 0xD0u8, 0xC0u8, 0xA1u8, 0x8Eu8, 0x42u8] },
+        fragment_name: "GammaXfer",
+        props_struct_size: 56u16, props_start: 33u16, props_len: 17u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 14
+        clsid: port_bytes.Guid { data1: 0x1FEB6D69u32, data2: 0x2FE6u16, data3: 0x4AC9u16, data4: [0x8Cu8, 0x58u8, 0x1Du8, 0x7Fu8, 0x93u8, 0xE7u8, 0xA6u8, 0xA5u8] },
+        fragment_name: "GaussianBlur",
+        props_struct_size: 12u16, props_start: 50u16, props_len: 3u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: true, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .GaussianBlur,
+    },
+    FxTypeSpec { // 15
+        clsid: port_bytes.Guid { data1: 0x36DDE0EBu32, data2: 0x3725u16, data3: 0x42E0u16, data4: [0x83u8, 0x6Du8, 0x52u8, 0xFBu8, 0x20u8, 0xAEu8, 0xE6u8, 0x44u8] },
+        fragment_name: "Grayscale",
+        props_struct_size: 0u16, props_start: 53u16, props_len: 0u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 16
+        clsid: port_bytes.Guid { data1: 0x0F4458ECu32, data2: 0x4B32u16, data3: 0x491Bu16, data4: [0x9Eu8, 0x85u8, 0xBDu8, 0x73u8, 0xF4u8, 0x4Du8, 0x3Eu8, 0xB6u8] },
+        fragment_name: "HueRotation",
+        props_struct_size: 4u16, props_start: 53u16, props_len: 1u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 17
+        clsid: port_bytes.Guid { data1: 0xE0C3784Du32, data2: 0xCB39u16, data3: 0x4E84u16, data4: [0xB6u8, 0xFDu8, 0x6Bu8, 0x72u8, 0xF0u8, 0x81u8, 0x02u8, 0x63u8] },
+        fragment_name: "Invert",
+        props_struct_size: 0u16, props_start: 54u16, props_len: 0u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 18
+        clsid: port_bytes.Guid { data1: 0xAD47C8FDu32, data2: 0x63EFu16, data3: 0x4ACCu16, data4: [0x9Bu8, 0x51u8, 0x67u8, 0x97u8, 0x9Cu8, 0x03u8, 0x6Cu8, 0x06u8] },
+        fragment_name: "LinearXfer",
+        props_struct_size: 40u16, props_start: 54u16, props_len: 13u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 19
+        clsid: port_bytes.Guid { data1: 0x41251AB7u32, data2: 0x0BEBu16, data3: 0x46F8u16, data4: [0x9Du8, 0xA7u8, 0x59u8, 0xE9u8, 0x3Fu8, 0xCCu8, 0xE5u8, 0xDEu8] },
+        fragment_name: "LuminanceToAlpha",
+        props_struct_size: 0u16, props_start: 67u16, props_len: 0u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 20
+        clsid: port_bytes.Guid { data1: 0x811D79A4u32, data2: 0xDE28u16, data3: 0x4454u16, data4: [0x80u8, 0x94u8, 0xC6u8, 0x46u8, 0x85u8, 0xF8u8, 0xBDu8, 0x4Cu8] },
+        fragment_name: "Opacity",
+        props_struct_size: 8u16, props_start: 67u16, props_len: 1u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 21
+        clsid: port_bytes.Guid { data1: 0xB9E303C3u32, data2: 0xC08Cu16, data3: 0x4F91u16, data4: [0x8Bu8, 0x7Bu8, 0x38u8, 0x65u8, 0x6Bu8, 0xC4u8, 0x8Cu8, 0x20u8] },
+        fragment_name: "PointDiffuse",
+        props_struct_size: 44u16, props_start: 68u16, props_len: 6u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 22
+        clsid: port_bytes.Guid { data1: 0x09C3CA26u32, data2: 0x3AE2u16, data3: 0x4F09u16, data4: [0x9Eu8, 0xBCu8, 0xEDu8, 0x38u8, 0x65u8, 0xD5u8, 0x3Fu8, 0x22u8] },
+        fragment_name: "PointSpecular",
+        props_struct_size: 48u16, props_start: 74u16, props_len: 7u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 23
+        clsid: port_bytes.Guid { data1: 0x5CB2D9CFu32, data2: 0x327Du16, data3: 0x459Fu16, data4: [0xA0u8, 0xCEu8, 0x40u8, 0xC0u8, 0xB2u8, 0x08u8, 0x6Bu8, 0xF7u8] },
+        fragment_name: "Saturation",
+        props_struct_size: 4u16, props_start: 81u16, props_len: 1u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 24
+        clsid: port_bytes.Guid { data1: 0x91BB5E52u32, data2: 0x95D1u16, data3: 0x4F8Bu16, data4: [0x9Au8, 0x5Au8, 0x64u8, 0x08u8, 0xB2u8, 0x4Bu8, 0x8Cu8, 0x6Au8] },
+        fragment_name: "SceneLighting",
+        props_struct_size: 20u16, props_start: 82u16, props_len: 5u16,
+        input_count: .Exact1, input_type: .Any,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: true,
+        validator: .None,
+    },
+    FxTypeSpec { // 25
+        clsid: port_bytes.Guid { data1: 0x3A1AF410u32, data2: 0x5F1Du16, data3: 0x4DBEu16, data4: [0x84u8, 0xDFu8, 0x91u8, 0x5Du8, 0xA7u8, 0x9Bu8, 0x71u8, 0x53u8] },
+        fragment_name: "Sepia",
+        props_struct_size: 8u16, props_start: 87u16, props_len: 2u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .Sepia,
+    },
+    FxTypeSpec { // 26
+        clsid: port_bytes.Guid { data1: 0x818A1105u32, data2: 0x7932u16, data3: 0x44F4u16, data4: [0xAAu8, 0x86u8, 0x08u8, 0xAEu8, 0x7Bu8, 0x2Fu8, 0x2Cu8, 0x93u8] },
+        fragment_name: "SpotDiffuse",
+        props_struct_size: 64u16, props_start: 89u16, props_len: 9u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 27
+        clsid: port_bytes.Guid { data1: 0xEDAE421Eu32, data2: 0x7654u16, data3: 0x4A37u16, data4: [0x9Du8, 0xB8u8, 0x71u8, 0xACu8, 0xC1u8, 0xBEu8, 0xB3u8, 0xC1u8] },
+        fragment_name: "SpotSpecular",
+        props_struct_size: 68u16, props_start: 98u16, props_len: 10u16,
+        input_count: .Exact1, input_type: .OnlyNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 28
+        clsid: port_bytes.Guid { data1: 0x89176087u32, data2: 0x8AF9u16, data3: 0x4A08u16, data4: [0xAEu8, 0xB1u8, 0x89u8, 0x5Fu8, 0x38u8, 0xDBu8, 0x17u8, 0x66u8] },
+        fragment_name: "TempTint",
+        props_struct_size: 8u16, props_start: 108u16, props_len: 2u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 29
+        clsid: port_bytes.Guid { data1: 0x36312B17u32, data2: 0xF7DDu16, data3: 0x4014u16, data4: [0x91u8, 0x5Du8, 0xFFu8, 0xCAu8, 0x76u8, 0x8Cu8, 0xF2u8, 0x11u8] },
+        fragment_name: "Tint",
+        props_struct_size: 20u16, props_start: 110u16, props_len: 2u16,
+        input_count: .Exact1, input_type: .NonNone,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+    FxTypeSpec { // 30
+        clsid: port_bytes.Guid { data1: 0x6152DFC6u32, data2: 0x9FBAu16, data3: 0x4810u16, data4: [0x8Cu8, 0xBAu8, 0xB2u8, 0x80u8, 0xAAu8, 0x27u8, 0xBFu8, 0xF6u8] },
+        fragment_name: "WhiteNoise",
+        props_struct_size: 16u16, props_start: 112u16, props_len: 2u16,
+        input_count: .Exact0, input_type: .Never,
+        is_external: false, is_input_transform: false, is_input_border: false, is_scene_lighting: false,
+        validator: .None,
+    },
+]
+
+priv fn fx_find_type_index(clsid: port_bytes.Guid) -> Option<u32> {
+    if clsid == GUID_NULL { return .None }
+    for i in 0u64..31u64 {
+        if FX_EFFECT_TYPES[i].clsid == clsid { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn fx_is_valid_name_format(s: str) -> bool {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let n = units.len()
+    if n == 0u64 || n > FX_MAX_NAME_UNITS { return false }
+    for i in 0u64..n {
+        let u = units[i]
+        let alpha_us = (u >= 0x41u16 && u <= 0x5Au16) || (u >= 0x61u16 && u <= 0x7Au16) || u == 0x5Fu16
+        let digit = u >= 0x30u16 && u <= 0x39u16
+        if !alpha_us && !(digit && i > 0u64) { return false }
+    }
+    true
+}
+
+priv fn fx_expr_type_byte_len(expr_type: u32) -> Option<u64> {
+    match expr_type {
+        FX_EXPR_TYPE_SCALAR => .Some(4u64)
+        FX_EXPR_TYPE_VECTOR2 => .Some(8u64)
+        FX_EXPR_TYPE_VECTOR3 => .Some(12u64)
+        FX_EXPR_TYPE_VECTOR4 => .Some(16u64)
+        FX_EXPR_TYPE_COLOR => .Some(16u64)
+        FX_EXPR_TYPE_MATRIX3X2 => .Some(24u64)
+        FX_EXPR_TYPE_MATRIX4X4 => .Some(64u64)
+        _ => .None
+    }
+}
+
+priv fn fx_animatable_expr_type(meta: FxPropMeta, mapping: u32) -> Option<u32> {
+    if meta.prop_type != FX_PT_SINGLE { return .None }
+    let cc = meta.component_count
+    match mapping {
+        FX_MAPPING_DIRECT => if fx_expr_type_byte_len(meta.expr_type).is_some() { .Some(meta.expr_type) } else { .None }
+        FX_MAPPING_VECTORX => if cc >= 1u32 { .Some(FX_EXPR_TYPE_SCALAR) } else { .None }
+        FX_MAPPING_VECTORY => if cc >= 2u32 { .Some(FX_EXPR_TYPE_SCALAR) } else { .None }
+        FX_MAPPING_VECTORZ => if cc >= 3u32 { .Some(FX_EXPR_TYPE_SCALAR) } else { .None }
+        FX_MAPPING_VECTORW => if cc >= 4u32 { .Some(FX_EXPR_TYPE_SCALAR) } else { .None }
+        FX_MAPPING_RADIANS_TO_DEGREES => if cc == 1u32 { .Some(FX_EXPR_TYPE_SCALAR) } else { .None }
+        FX_MAPPING_COLOR_TO_VECTOR3 => if cc == 3u32 { .Some(FX_EXPR_TYPE_COLOR) } else { .None }
+        FX_MAPPING_COLOR_TO_VECTOR4 => if cc == 4u32 { .Some(FX_EXPR_TYPE_COLOR) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn fx_target_component_mask(mapping: u32) -> u16 {
+    match mapping {
+        FX_MAPPING_VECTORX => 0x0001u16
+        FX_MAPPING_VECTORY => 0x0002u16
+        FX_MAPPING_VECTORZ => 0x0004u16
+        FX_MAPPING_VECTORW => 0x0008u16
+        FX_MAPPING_COLOR_TO_VECTOR3 => 0x0007u16
+        _ => 0xFFFFu16
+    }
+}
+
+priv fn fx_reverse_map_value(meta: FxPropMeta, mapping: u32, raw_props: [u8]) -> Option<Vec<u8>> {
+    let src_len = checked_mul_u64(meta.component_count.to_u64(), 4u64)?
+    let off = meta.offset.to_u64()
+    let src_end = checked_add_u64(off, src_len)?
+    if src_end > raw_props.len() { return .None }
+    let out: Vec<u8> = Vec.new()
+    if mapping == FX_MAPPING_DIRECT {
+        if src_len > 64u64 { return .None }
+        for i in 0u64..src_len { out.push(raw_props[off + i]) }
+        return .Some(move out)
+    }
+    if mapping >= FX_MAPPING_VECTORX && mapping <= FX_MAPPING_VECTORW {
+        let idx = (mapping - FX_MAPPING_VECTORX).to_u64() * 4u64
+        if idx + 4u64 > src_len { return .None }
+        for i in 0u64..4u64 { out.push(raw_props[off + idx + i]) }
+        return .Some(move out)
+    }
+    if mapping == FX_MAPPING_RADIANS_TO_DEGREES {
+        if src_len < 4u64 { return .None }
+        let f = std.f32.from_bits(std.bytes.load_u32_le(raw_props, off))
+        let rad = f * std.f32.from_bits(FX_DEG_TO_RAD_BITS)
+        let bits = std.f32.to_bits(rad)
+        out.push((bits & 0xFFu32).to_u8())
+        out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+        out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+        out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+        return .Some(move out)
+    }
+    if mapping == FX_MAPPING_COLOR_TO_VECTOR3 {
+        if src_len < 12u64 { return .None }
+        for i in 0u64..12u64 { out.push(raw_props[off + i]) }
+        let one = std.f32.to_bits(1.0f32)
+        out.push((one & 0xFFu32).to_u8())
+        out.push(((one >> 8u32) & 0xFFu32).to_u8())
+        out.push(((one >> 16u32) & 0xFFu32).to_u8())
+        out.push(((one >> 24u32) & 0xFFu32).to_u8())
+        return .Some(move out)
+    }
+    if mapping == FX_MAPPING_COLOR_TO_VECTOR4 {
+        if src_len < 16u64 { return .None }
+        for i in 0u64..16u64 { out.push(raw_props[off + i]) }
+        return .Some(move out)
+    }
+    .None
+}

@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf3216.rs (ported from Wine 11.23
+// dlls/mf3216/, LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `mf3216.dll`: 32-bit Enhanced Metafile (EMF) <-> 16-bit Windows Metafile
+/// (WMF) binary converter (`4` exports).
+namespace win32_t3_gfx_1
+
+priv const EMR_HEADER: u32 = 1u32
+priv const EMR_POLYGON: u32 = 3u32
+priv const EMR_POLYLINE: u32 = 4u32
+priv const EMR_SETWINDOWEXTEX: u32 = 9u32
+priv const EMR_SETWINDOWORGEX: u32 = 10u32
+priv const EMR_SETVIEWPORTEXTEX: u32 = 11u32
+priv const EMR_SETVIEWPORTORGEX: u32 = 12u32
+priv const EMR_EOF: u32 = 14u32
+priv const EMR_SETMAPMODE: u32 = 17u32
+priv const EMR_SETBKMODE: u32 = 18u32
+priv const EMR_SETPOLYFILLMODE: u32 = 19u32
+priv const EMR_SETROP2: u32 = 20u32
+priv const EMR_SETSTRETCHBLTMODE: u32 = 21u32
+priv const EMR_SETTEXTALIGN: u32 = 22u32
+priv const EMR_SETTEXTCOLOR: u32 = 24u32
+priv const EMR_SETBKCOLOR: u32 = 25u32
+priv const EMR_MOVETOEX: u32 = 27u32
+priv const EMR_SAVEDC: u32 = 33u32
+priv const EMR_RESTOREDC: u32 = 34u32
+priv const EMR_ELLIPSE: u32 = 42u32
+priv const EMR_RECTANGLE: u32 = 43u32
+priv const EMR_ROUNDRECT: u32 = 44u32
+priv const EMR_LINETO: u32 = 54u32
+priv const EMR_POLYGON16: u32 = 86u32
+priv const EMR_POLYLINE16: u32 = 87u32
+
+priv const ENHMETA_SIGNATURE: u32 = 0x464D_4520u32
+priv const EMF_HEADER_MIN_SIZE: u64 = 88u64
+priv const EMF_HEADER_STD_SIZE: u64 = 108u64
+priv const MF_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv const META_EOF: u16 = 0x0000u16
+priv const META_SETBKCOLOR: u16 = 0x0201u16
+priv const META_SETBKMODE: u16 = 0x0102u16
+priv const META_SETMAPMODE: u16 = 0x0103u16
+priv const META_SETROP2: u16 = 0x0104u16
+priv const META_SETPOLYFILLMODE: u16 = 0x0106u16
+priv const META_SETSTRETCHBLTMODE: u16 = 0x0107u16
+priv const META_SETTEXTCOLOR: u16 = 0x0209u16
+priv const META_SETWINDOWORG: u16 = 0x020Bu16
+priv const META_SETWINDOWEXT: u16 = 0x020Cu16
+priv const META_SETVIEWPORTORG: u16 = 0x020Du16
+priv const META_SETVIEWPORTEXT: u16 = 0x020Eu16
+priv const META_LINETO: u16 = 0x0213u16
+priv const META_MOVETO: u16 = 0x0214u16
+priv const META_ELLIPSE: u16 = 0x0418u16
+priv const META_RECTANGLE: u16 = 0x041Bu16
+priv const META_ROUNDRECT: u16 = 0x061Cu16
+priv const META_SAVEDC: u16 = 0x001Eu16
+priv const META_POLYGON: u16 = 0x0324u16
+priv const META_POLYLINE: u16 = 0x0325u16
+priv const META_RESTOREDC: u16 = 0x0127u16
+priv const META_SETTEXTALIGN: u16 = 0x012Eu16
+
+priv const WMF_HEADER_SIZE: u64 = 18u64
+priv const WMF_VERSION_300: u16 = 0x0300u16
+priv const WMF_MEMORY_METAFILE: u16 = 1u16
+
+priv fn mf_rd_u16(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len() { return .None }
+    .Some(std.bytes.load_u16_le(b, off))
+}
+
+priv fn mf_rd_i16(b: [u8], off: u64) -> Option<i16> {
+    let x = mf_rd_u16(b, off)?.to_i32()
+    .Some(if x >= 32768i32 { (x - 65536i32).to_i16() } else { x.to_i16() })
+}
+
+priv fn mf_rd_u32(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len() { return .None }
+    .Some(std.bytes.load_u32_le(b, off))
+}
+
+priv fn mf_rd_i32(b: [u8], off: u64) -> Option<i32> {
+    .Some(mf_rd_u32(b, off)?.cast_signed())
+}
+
+priv fn mf_clamp_i16_bits(v: i32) -> u16 {
+    (clamp_i32(v, -32768i32, 32767i32).cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+priv fn mf_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn mf_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn mf_push_i32(mut out: Vec<u8>, v: i32) {
+    mf_push_u32(mut out, v.cast_unsigned())
+}
+
+priv fn mf_put_u16(mut out: Vec<u8>, off: u64, v: u16) {
+    out[off] = (v & 0xFFu16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn mf_put_u32(mut out: Vec<u8>, off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn mf_put_i32(mut out: Vec<u8>, off: u64, v: i32) {
+    mf_put_u32(mut out, off, v.cast_unsigned())
+}
+
+priv fn mf_sat_mul_i32(a: i32, b: i32) -> i32 {
+    let p = a.to_i64() * b.to_i64()
+    if p > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if p < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { p.to_i32() }
+}
+
+priv fn mf_push_wmf_rec(mut out: Vec<u8>, max_words: u32, func: u16, params: [u16]) -> u32 {
+    let words = (3u64 + params.len()).to_u32()
+    mf_push_u32(mut out, words)
+    mf_push_u16(mut out, func)
+    for i in 0u64..params.len() {
+        mf_push_u16(mut out, params[i])
+    }
+    if words > max_words { words } else { max_words }
+}
+
+priv fn mf_push_emf_rec(mut out: Vec<u8>, rec_type: u32, payload: [u8]) {
+    let plen = payload.len()
+    let pad = (4u64 - (plen & 3u64)) & 3u64
+    let total = (8u64 + plen + pad).to_u32()
+    mf_push_u32(mut out, rec_type)
+    mf_push_u32(mut out, total)
+    for i in 0u64..plen { out.push(payload[i]) }
+    for _ in 0u64..pad { out.push(0u8) }
+}
+
+priv fn mf_convert_emf_to_wmf_bytes(emf: [u8], map_mode: i32) -> Option<Vec<u8>> {
+    let elen = emf.len()
+    if elen < EMF_HEADER_MIN_SIZE { return .None }
+    let rec_type = mf_rd_u32(emf, 0u64)?
+    let hdr_size = mf_rd_u32(emf, 4u64)?.to_u64()
+    let sig = mf_rd_u32(emf, 40u64)?
+    if rec_type != EMR_HEADER || hdr_size < EMF_HEADER_MIN_SIZE || hdr_size > elen || sig != ENHMETA_SIGNATURE {
+        return .None
+    }
+    let wmf: Vec<u8> = Vec.with_capacity(WMF_HEADER_SIZE + 32u64)
+    for _ in 0u64..WMF_HEADER_SIZE { wmf.push(0u8) }
+    let max_words: u32 = 3u32
+    if map_mode > 0i32 {
+        let p = [low_u16(map_mode.cast_unsigned().to_u64())]
+        max_words = mf_push_wmf_rec(mut wmf, max_words, META_SETMAPMODE, p)
+    }
+    let off = hdr_size
+    while off + 8u64 <= elen {
+        let etype = mf_rd_u32(emf, off)?
+        let esize = mf_rd_u32(emf, off + 4u64)?.to_u64()
+        if esize < 8u64 || (esize & 3u64) != 0u64 || off + esize > elen { break }
+        let rbase = off
+        off += esize
+        if etype == EMR_EOF { break }
+        if (etype == EMR_SETMAPMODE || etype == EMR_SETBKMODE || etype == EMR_SETPOLYFILLMODE
+            || etype == EMR_SETROP2 || etype == EMR_SETSTRETCHBLTMODE || etype == EMR_SETTEXTALIGN)
+            && esize >= 12u64
+        {
+            let m = low_u16(mf_rd_u32(emf, rbase + 8u64)?.to_u64())
+            let func = match etype {
+                EMR_SETMAPMODE => META_SETMAPMODE
+                EMR_SETBKMODE => META_SETBKMODE
+                EMR_SETPOLYFILLMODE => META_SETPOLYFILLMODE
+                EMR_SETROP2 => META_SETROP2
+                EMR_SETSTRETCHBLTMODE => META_SETSTRETCHBLTMODE
+                _ => META_SETTEXTALIGN
+            }
+            max_words = mf_push_wmf_rec(mut wmf, max_words, func, [m])
+        } else if (etype == EMR_SETBKCOLOR || etype == EMR_SETTEXTCOLOR) && esize >= 12u64 {
+            let c = mf_rd_u32(emf, rbase + 8u64)?
+            let func = if etype == EMR_SETBKCOLOR { META_SETBKCOLOR } else { META_SETTEXTCOLOR }
+            max_words = mf_push_wmf_rec(mut wmf, max_words, func, [(c & 0xFFFFu32).to_u16(), (c >> 16u32).to_u16()])
+        } else if (etype == EMR_SETWINDOWORGEX || etype == EMR_SETWINDOWEXTEX || etype == EMR_SETVIEWPORTORGEX
+            || etype == EMR_SETVIEWPORTEXTEX || etype == EMR_MOVETOEX || etype == EMR_LINETO)
+            && esize >= 16u64
+        {
+            let x = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 8u64)?)
+            let y = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 12u64)?)
+            let func = match etype {
+                EMR_SETWINDOWORGEX => META_SETWINDOWORG
+                EMR_SETWINDOWEXTEX => META_SETWINDOWEXT
+                EMR_SETVIEWPORTORGEX => META_SETVIEWPORTORG
+                EMR_SETVIEWPORTEXTEX => META_SETVIEWPORTEXT
+                EMR_MOVETOEX => META_MOVETO
+                _ => META_LINETO
+            }
+            max_words = mf_push_wmf_rec(mut wmf, max_words, func, [y, x])
+        } else if (etype == EMR_RECTANGLE || etype == EMR_ELLIPSE) && esize >= 24u64 {
+            let l = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 8u64)?)
+            let t = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 12u64)?)
+            let r = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 16u64)?)
+            let b = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 20u64)?)
+            let func = if etype == EMR_RECTANGLE { META_RECTANGLE } else { META_ELLIPSE }
+            max_words = mf_push_wmf_rec(mut wmf, max_words, func, [b, r, t, l])
+        } else if etype == EMR_ROUNDRECT && esize >= 32u64 {
+            let l = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 8u64)?)
+            let t = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 12u64)?)
+            let r = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 16u64)?)
+            let b = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 20u64)?)
+            let cw = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 24u64)?)
+            let ch = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 28u64)?)
+            max_words = mf_push_wmf_rec(mut wmf, max_words, META_ROUNDRECT, [ch, cw, b, r, t, l])
+        } else if etype == EMR_SAVEDC {
+            max_words = mf_push_wmf_rec(mut wmf, max_words, META_SAVEDC, [])
+        } else if etype == EMR_RESTOREDC && esize >= 12u64 {
+            let rel = mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 8u64)?)
+            max_words = mf_push_wmf_rec(mut wmf, max_words, META_RESTOREDC, [rel])
+        } else if (etype == EMR_POLYGON || etype == EMR_POLYLINE) && esize >= 28u64 {
+            let count = mf_rd_u32(emf, rbase + 24u64)?.to_u64()
+            if count <= 16384u64 && esize >= 28u64 + count * 8u64 {
+                let params: Vec<u16> = Vec.with_capacity(1u64 + count * 2u64)
+                params.push(count.to_u16())
+                for i in 0u64..count {
+                    params.push(mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 28u64 + i * 8u64)?))
+                    params.push(mf_clamp_i16_bits(mf_rd_i32(emf, rbase + 32u64 + i * 8u64)?))
+                }
+                let func = if etype == EMR_POLYGON { META_POLYGON } else { META_POLYLINE }
+                max_words = mf_push_wmf_rec(mut wmf, max_words, func, params.view_of())
+            }
+        } else if (etype == EMR_POLYGON16 || etype == EMR_POLYLINE16) && esize >= 28u64 {
+            let count = mf_rd_u32(emf, rbase + 24u64)?.to_u64()
+            if count <= 16384u64 && esize >= 28u64 + count * 4u64 {
+                let params: Vec<u16> = Vec.with_capacity(1u64 + count * 2u64)
+                params.push(count.to_u16())
+                for i in 0u64..count {
+                    params.push(mf_rd_u16(emf, rbase + 28u64 + i * 4u64)?)
+                    params.push(mf_rd_u16(emf, rbase + 30u64 + i * 4u64)?)
+                }
+                let func = if etype == EMR_POLYGON16 { META_POLYGON } else { META_POLYLINE }
+                max_words = mf_push_wmf_rec(mut wmf, max_words, func, params.view_of())
+            }
+        }
+    }
+    max_words = mf_push_wmf_rec(mut wmf, max_words, META_EOF, [])
+    let total_words = (wmf.len() / 2u64).to_u32()
+    mf_put_u16(mut wmf, 0u64, WMF_MEMORY_METAFILE)
+    mf_put_u16(mut wmf, 2u64, 9u16)
+    mf_put_u16(mut wmf, 4u64, WMF_VERSION_300)
+    mf_put_u32(mut wmf, 6u64, total_words)
+    mf_put_u16(mut wmf, 10u64, 0u16)
+    mf_put_u32(mut wmf, 12u64, max_words)
+    mf_put_u16(mut wmf, 16u64, 0u16)
+    .Some(move wmf)
+}
+
+priv fn mf_convert_wmf_to_emf_bytes(wmf: [u8]) -> Option<Vec<u8>> {
+    let wlen = wmf.len()
+    if wlen < WMF_HEADER_SIZE { return .None }
+    let mt_type = mf_rd_u16(wmf, 0u64)?
+    let mt_hdr_size = mf_rd_u16(wmf, 2u64)?.to_u64()
+    let mt_ver = mf_rd_u16(wmf, 4u64)?
+    if !(mt_type == 1u16 || mt_type == 2u16) || mt_hdr_size < 9u64
+        || (mt_ver != 0x0100u16 && mt_ver != 0x0300u16)
+    {
+        return .None
+    }
+    let hdr_bytes = mt_hdr_size * 2u64
+    if hdr_bytes > wlen { return .None }
+    let emf: Vec<u8> = Vec.with_capacity(EMF_HEADER_STD_SIZE + 64u64)
+    for _ in 0u64..EMF_HEADER_STD_SIZE { emf.push(0u8) }
+    let rec_count: u32 = 1u32
+    let min_x = std.i32.MAX
+    let min_y = std.i32.MAX
+    let max_x = std.i32.MIN
+    let max_y = std.i32.MIN
+    let off = hdr_bytes
+    while off + 6u64 <= wlen {
+        let rd_words = mf_rd_u32(wmf, off)?.to_u64()
+        let rd_func = mf_rd_u16(wmf, off + 4u64)?
+        let rec_bytes = rd_words * 2u64
+        if rd_words < 3u64 || off + rec_bytes > wlen { break }
+        let pbase = off + 6u64
+        let plen = rec_bytes - 6u64
+        off += rec_bytes
+        if rd_func == META_EOF { break }
+        if (rd_func == META_SETMAPMODE || rd_func == META_SETBKMODE || rd_func == META_SETPOLYFILLMODE
+            || rd_func == META_SETROP2 || rd_func == META_SETSTRETCHBLTMODE || rd_func == META_SETTEXTALIGN)
+            && plen >= 2u64
+        {
+            let v = mf_rd_u16(wmf, pbase)?.to_u32()
+            let etype = match rd_func {
+                META_SETMAPMODE => EMR_SETMAPMODE
+                META_SETBKMODE => EMR_SETBKMODE
+                META_SETPOLYFILLMODE => EMR_SETPOLYFILLMODE
+                META_SETROP2 => EMR_SETROP2
+                META_SETSTRETCHBLTMODE => EMR_SETSTRETCHBLTMODE
+                _ => EMR_SETTEXTALIGN
+            }
+            let pl: Vec<u8> = Vec.with_capacity(4u64)
+            mf_push_u32(mut pl, v)
+            mf_push_emf_rec(mut emf, etype, pl.view_of())
+            rec_count += 1u32
+        } else if (rd_func == META_SETBKCOLOR || rd_func == META_SETTEXTCOLOR) && plen >= 4u64 {
+            let c = mf_rd_u32(wmf, pbase)?
+            let etype = if rd_func == META_SETBKCOLOR { EMR_SETBKCOLOR } else { EMR_SETTEXTCOLOR }
+            let pl: Vec<u8> = Vec.with_capacity(4u64)
+            mf_push_u32(mut pl, c)
+            mf_push_emf_rec(mut emf, etype, pl.view_of())
+            rec_count += 1u32
+        } else if (rd_func == META_SETWINDOWORG || rd_func == META_SETWINDOWEXT || rd_func == META_SETVIEWPORTORG
+            || rd_func == META_SETVIEWPORTEXT || rd_func == META_MOVETO || rd_func == META_LINETO)
+            && plen >= 4u64
+        {
+            let y = mf_rd_i16(wmf, pbase)?.to_i32()
+            let x = mf_rd_i16(wmf, pbase + 2u64)?.to_i32()
+            if rd_func == META_MOVETO || rd_func == META_LINETO {
+                min_x = min_i32(min_x, x)
+                min_y = min_i32(min_y, y)
+                max_x = max_i32(max_x, x)
+                max_y = max_i32(max_y, y)
+            }
+            let etype = match rd_func {
+                META_SETWINDOWORG => EMR_SETWINDOWORGEX
+                META_SETWINDOWEXT => EMR_SETWINDOWEXTEX
+                META_SETVIEWPORTORG => EMR_SETVIEWPORTORGEX
+                META_SETVIEWPORTEXT => EMR_SETVIEWPORTEXTEX
+                META_MOVETO => EMR_MOVETOEX
+                _ => EMR_LINETO
+            }
+            let pl: Vec<u8> = Vec.with_capacity(8u64)
+            mf_push_i32(mut pl, x)
+            mf_push_i32(mut pl, y)
+            mf_push_emf_rec(mut emf, etype, pl.view_of())
+            rec_count += 1u32
+        } else if (rd_func == META_RECTANGLE || rd_func == META_ELLIPSE) && plen >= 8u64 {
+            let b = mf_rd_i16(wmf, pbase)?.to_i32()
+            let r = mf_rd_i16(wmf, pbase + 2u64)?.to_i32()
+            let t = mf_rd_i16(wmf, pbase + 4u64)?.to_i32()
+            let l = mf_rd_i16(wmf, pbase + 6u64)?.to_i32()
+            min_x = min_i32(min_x, min_i32(l, r))
+            min_y = min_i32(min_y, min_i32(t, b))
+            max_x = max_i32(max_x, max_i32(l, r))
+            max_y = max_i32(max_y, max_i32(t, b))
+            let pl: Vec<u8> = Vec.with_capacity(16u64)
+            mf_push_i32(mut pl, l)
+            mf_push_i32(mut pl, t)
+            mf_push_i32(mut pl, r)
+            mf_push_i32(mut pl, b)
+            let etype = if rd_func == META_RECTANGLE { EMR_RECTANGLE } else { EMR_ELLIPSE }
+            mf_push_emf_rec(mut emf, etype, pl.view_of())
+            rec_count += 1u32
+        } else if rd_func == META_ROUNDRECT && plen >= 12u64 {
+            let ch = mf_rd_i16(wmf, pbase)?.to_i32()
+            let cw = mf_rd_i16(wmf, pbase + 2u64)?.to_i32()
+            let b = mf_rd_i16(wmf, pbase + 4u64)?.to_i32()
+            let r = mf_rd_i16(wmf, pbase + 6u64)?.to_i32()
+            let t = mf_rd_i16(wmf, pbase + 8u64)?.to_i32()
+            let l = mf_rd_i16(wmf, pbase + 10u64)?.to_i32()
+            min_x = min_i32(min_x, min_i32(l, r))
+            min_y = min_i32(min_y, min_i32(t, b))
+            max_x = max_i32(max_x, max_i32(l, r))
+            max_y = max_i32(max_y, max_i32(t, b))
+            let pl: Vec<u8> = Vec.with_capacity(24u64)
+            mf_push_i32(mut pl, l)
+            mf_push_i32(mut pl, t)
+            mf_push_i32(mut pl, r)
+            mf_push_i32(mut pl, b)
+            mf_push_i32(mut pl, cw)
+            mf_push_i32(mut pl, ch)
+            mf_push_emf_rec(mut emf, EMR_ROUNDRECT, pl.view_of())
+            rec_count += 1u32
+        } else if rd_func == META_SAVEDC {
+            mf_push_emf_rec(mut emf, EMR_SAVEDC, [])
+            rec_count += 1u32
+        } else if rd_func == META_RESTOREDC && plen >= 2u64 {
+            let rel = mf_rd_i16(wmf, pbase)?.to_i32()
+            let pl: Vec<u8> = Vec.with_capacity(4u64)
+            mf_push_i32(mut pl, rel)
+            mf_push_emf_rec(mut emf, EMR_RESTOREDC, pl.view_of())
+            rec_count += 1u32
+        } else if (rd_func == META_POLYGON || rd_func == META_POLYLINE) && plen >= 2u64 {
+            let count = mf_rd_u16(wmf, pbase)?.to_u64()
+            if count <= 16384u64 && plen >= 2u64 + count * 4u64 {
+                let bx0 = if count == 0u64 { 0i32 } else { std.i32.MAX }
+                let by0 = if count == 0u64 { 0i32 } else { std.i32.MAX }
+                let bx1 = if count == 0u64 { 0i32 } else { std.i32.MIN }
+                let by1 = if count == 0u64 { 0i32 } else { std.i32.MIN }
+                for i in 0u64..count {
+                    let px = mf_rd_i16(wmf, pbase + 2u64 + i * 4u64)?.to_i32()
+                    let py = mf_rd_i16(wmf, pbase + 4u64 + i * 4u64)?.to_i32()
+                    bx0 = min_i32(bx0, px)
+                    by0 = min_i32(by0, py)
+                    bx1 = max_i32(bx1, px)
+                    by1 = max_i32(by1, py)
+                    min_x = min_i32(min_x, px)
+                    min_y = min_i32(min_y, py)
+                    max_x = max_i32(max_x, px)
+                    max_y = max_i32(max_y, py)
+                }
+                let pl: Vec<u8> = Vec.with_capacity(20u64 + count * 4u64)
+                mf_push_i32(mut pl, bx0)
+                mf_push_i32(mut pl, by0)
+                mf_push_i32(mut pl, bx1)
+                mf_push_i32(mut pl, by1)
+                mf_push_u32(mut pl, count.to_u32())
+                for i in 0u64..(count * 4u64) { pl.push(wmf[pbase + 2u64 + i]) }
+                let etype = if rd_func == META_POLYGON { EMR_POLYGON16 } else { EMR_POLYLINE16 }
+                mf_push_emf_rec(mut emf, etype, pl.view_of())
+                rec_count += 1u32
+            }
+        }
+    }
+    let eof_pl: Vec<u8> = Vec.with_capacity(12u64)
+    mf_push_u32(mut eof_pl, 0u32)
+    mf_push_u32(mut eof_pl, 16u32)
+    mf_push_u32(mut eof_pl, 20u32)
+    mf_push_emf_rec(mut emf, EMR_EOF, eof_pl.view_of())
+    rec_count += 1u32
+    if min_x > max_x {
+        min_x = 0i32
+        min_y = 0i32
+        max_x = 0i32
+        max_y = 0i32
+    }
+    mf_put_u32(mut emf, 0u64, EMR_HEADER)
+    mf_put_u32(mut emf, 4u64, EMF_HEADER_STD_SIZE.to_u32())
+    mf_put_i32(mut emf, 8u64, min_x)
+    mf_put_i32(mut emf, 12u64, min_y)
+    mf_put_i32(mut emf, 16u64, max_x)
+    mf_put_i32(mut emf, 20u64, max_y)
+    mf_put_i32(mut emf, 24u64, mf_sat_mul_i32(min_x, 26i32))
+    mf_put_i32(mut emf, 28u64, mf_sat_mul_i32(min_y, 26i32))
+    mf_put_i32(mut emf, 32u64, mf_sat_mul_i32(max_x, 26i32))
+    mf_put_i32(mut emf, 36u64, mf_sat_mul_i32(max_y, 26i32))
+    mf_put_u32(mut emf, 40u64, ENHMETA_SIGNATURE)
+    mf_put_u32(mut emf, 44u64, 0x0001_0000u32)
+    mf_put_u32(mut emf, 48u64, emf.len().to_u32())
+    mf_put_u32(mut emf, 52u64, rec_count)
+    mf_put_u16(mut emf, 56u64, 1u16)
+    mf_put_i32(mut emf, 72u64, 1024i32)
+    mf_put_i32(mut emf, 76u64, 768i32)
+    mf_put_i32(mut emf, 80u64, 271i32)
+    mf_put_i32(mut emf, 84u64, 203i32)
+    mf_put_i32(mut emf, 100u64, 271_000i32)
+    mf_put_i32(mut emf, 104u64, 203_000i32)
+    .Some(move emf)
+}
+
+priv fn mf3216_convert_emf_to_wmf(
+    p_emf_bits: u64,
+    cb_wmf: u32,
+    p_wmf_bits: u64,
+    map_mode: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_emf_bits == 0u64 {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(hdr) = guest_rd_bytes(p_emf_bits, EMF_HEADER_MIN_SIZE) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    let rec_type = std.bytes.load_u32_le(hdr.view_of(), 0u64)
+    let sig = std.bytes.load_u32_le(hdr.view_of(), 40u64)
+    let n_bytes = std.bytes.load_u32_le(hdr.view_of(), 48u64).to_u64()
+    if rec_type != EMR_HEADER || sig != ENHMETA_SIGNATURE
+        || n_bytes < EMF_HEADER_MIN_SIZE || n_bytes > MF_MAX_BYTES
+    {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    let .Some(emf_copy) = guest_rd_bytes(p_emf_bits, n_bytes) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    let .Some(wmf) = mf_convert_emf_to_wmf_bytes(emf_copy.view_of(), map_mode) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    if p_wmf_bits == 0u64 { return wmf.len().to_u32() }
+    if cb_wmf.to_u64() < wmf.len() {
+        set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if !guest_wr_bytes(p_wmf_bits, wmf.view_of()) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    wmf.len().to_u32()
+}
+
+priv fn mf3216_convert_wmf_to_emf(
+    cb_wmf: u32,
+    p_wmf_bits: u64,
+    cb_emf: u32,
+    p_emf_bits: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let cb = cb_wmf.to_u64()
+    if p_wmf_bits == 0u64 || cb < WMF_HEADER_SIZE || cb > MF_MAX_BYTES {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(wmf_copy) = guest_rd_bytes(p_wmf_bits, cb) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    let .Some(emf) = mf_convert_wmf_to_emf_bytes(wmf_copy.view_of()) else {
+        set_last_error(win32_abi_core.ERROR_INVALID_DATA)
+        return 0u32
+    }
+    if p_emf_bits == 0u64 || cb_emf == 0u32 { return emf.len().to_u32() }
+    if cb_emf.to_u64() < emf.len() {
+        set_last_error(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if !guest_wr_bytes(p_emf_bits, emf.view_of()) {
+        set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    emf.len().to_u32()
+}

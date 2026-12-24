@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dciman32,dcomp,ddrawex,dxdiagn}.rs
+// and crates/win32-rt/src/misc/dcomp/{composition,effect463,frames,fx65,
+// shared,trigger283,visual53}.rs (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors, 2023 Mohamad Al-Jaf, and
+// Port Factory contributors.
+
+/// Decoupled, fail-closed host service `Gfx1Host` (default `.Unavailable`) and
+/// host-boundary transfer structs for `win32_t3_gfx_1`.
+namespace win32_t3_gfx_1
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// One audio output or capture endpoint reported by `Gfx1Host.query_host_diag`.
+@derive(Default, Eq, Show)
+pub struct HostAudioDevice {
+    pub uid: str = ""
+    pub name: str = ""
+}
+
+/// Host hardware/OS diagnostic snapshot consumed by `dxdiagn.dll`.
+@derive(Eq, Show)
+pub struct HostDiagInfo {
+    pub cpu_brand: str = "Apple Silicon"
+    pub cpu_count: u32 = 1u32
+    pub hostname: str = "APPLE-SILICON"
+    pub phys_mem_bytes: u64 = 0u64
+    pub gpu_name: str = "Apple Silicon GPU"
+    pub vram_bytes: u64 = 0u64
+    pub vendor_id: u32 = 0x106Bu32
+    pub vendor_name: str = "Apple Inc."
+    pub device_id: u32 = 1u32
+    pub subsys_id: u32 = 0x106B_0001u32
+    pub revision: u32 = 1u32
+    pub driver_name: str = "applemetal.dll"
+    pub driver_version: str = "10.0.19045.0"
+    pub driver_date: str = "11-01-2026"
+    pub display_w: u32 = 1920u32
+    pub display_h: u32 = 1080u32
+    pub display_hz: u32 = 60u32
+    pub adapter_luid: u64 = 0u64
+    pub time_eng: str = "1/1/1970, 00:00:00"
+    pub time_loc: str = "1970-01-01, 00:00:00"
+    pub sound_outputs: Vec<HostAudioDevice> = []
+    pub sound_inputs: Vec<HostAudioDevice> = []
+}
+
+/// Return the default fallback `HostDiagInfo` matching `dxdiagn.rs` when no
+/// live host backend is attached.
+pub fn HostDiagInfo.defaults() -> HostDiagInfo {
+    HostDiagInfo {
+        sound_outputs: Vec.new()
+        sound_inputs: Vec.new()
+    }
+}
+
+/// Kernel handle object kind tag passed to `handle_alloc_dcomp` / `handle_resolve_dcomp`.
+pub const DCOMP_HANDLE_KIND_SHARED_VISUAL: u32 = 1u32
+pub const DCOMP_HANDLE_KIND_ANIM_TRIGGER: u32 = 2u32
+
+/// Optional host hooks connecting `win32_t3_gfx_1` to `port-runner` (guest
+/// memory probes, COM/WinRT `HSTRING` & `CoTaskMem` / `BSTR`, GDI/User32 for
+/// `dciman32`, DirectDraw for `ddrawex`, host diagnostics for `dxdiagn`, QPC /
+/// DWM / `win32u` / kernel handles for `dcomp`, and external COM callbacks).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Gfx1Host default Gfx1Host.Unavailable {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_block_size(addr: u64) -> Option<u64>
+    fn is_unregistered_host_text(addr: u64) -> bool
+    fn cotaskmem_alloc(len: u64) -> u64
+    fn cotaskmem_free(addr: u64)
+    fn cotaskmem_extent(addr: u64) -> Option<u64>
+    fn sys_alloc_string(units: [u16]) -> u64
+    fn hstring_read(hstr: u64) -> Option<str>
+    fn hstring_create(text: str) -> Option<u64>
+    fn hstring_delete(hstr: u64)
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32
+    fn gdi_get_clip_rgndata(hdc: u64) -> Option<Vec<u8>>
+    fn gdi_get_clip_box(hdc: u64) -> Option<Rect>
+    fn gdi_on_composed_frame()
+    fn user_get_window_rect(hwnd: u64) -> Option<Rect>
+    fn ddraw_create(guid_va: u64, outer_va: u64, out_dd_va: u64) -> i32
+    fn ddraw_enumerate_w(cb_va: u64, ctx_va: u64) -> i32
+    fn query_host_diag() -> HostDiagInfo
+    fn qpc_now() -> i64
+    fn qpc_freq() -> i64
+    fn primary_refresh_hz() -> u32
+    fn adapter_luid() -> u64
+    fn dwm_enable_mmcss(enable: bool) -> i32
+    fn dwm_has_composition_clock() -> bool
+    fn nt_dcomp_create_shared_resource_handle(resource_type: u32, out_handle_va: u64) -> i32
+    fn win32u_confirm_channel_batches(frame_id: u64)
+    fn win32u_composition_surface_id(handle: u64) -> Option<u64>
+    fn win32u_shared_trigger_id(handle: u64) -> Option<u64>
+    fn handle_alloc_dcomp(kind: u32, obj_id: u64) -> Option<u64>
+    fn handle_resolve_dcomp(handle: u64, kind: u32) -> Option<u64>
+    fn handle_duplicate_same_access(handle: u64) -> Option<u64>
+    fn handle_close(handle: u64)
+}
+
+/// Default fail-closed `Gfx1Host` layer.
+pub layer Gfx1Host.Unavailable: Gfx1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn heap_block_size(_addr: u64) -> Option<u64> { .None }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn cotaskmem_alloc(_len: u64) -> u64 { 0u64 }
+    fn cotaskmem_free(_addr: u64) {}
+    fn cotaskmem_extent(_addr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string(_units: [u16]) -> u64 { 0u64 }
+    fn hstring_read(_hstr: u64) -> Option<str> { .None }
+    fn hstring_create(_text: str) -> Option<u64> { .None }
+    fn hstring_delete(_hstr: u64) {}
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_device_caps(_hdc: u64, _index: i32) -> i32 { 0i32 }
+    fn gdi_get_clip_rgndata(_hdc: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_get_clip_box(_hdc: u64) -> Option<Rect> { .None }
+    fn gdi_on_composed_frame() {}
+    fn user_get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn ddraw_create(_guid_va: u64, _outer_va: u64, _out_dd_va: u64) -> i32 {
+        DDERR_UNSUPPORTED
+    }
+    fn ddraw_enumerate_w(_cb_va: u64, _ctx_va: u64) -> i32 { DDERR_UNSUPPORTED }
+    fn query_host_diag() -> HostDiagInfo { HostDiagInfo.defaults() }
+    fn qpc_now() -> i64 { 0i64 }
+    fn qpc_freq() -> i64 { 10_000_000i64 }
+    fn primary_refresh_hz() -> u32 { 60u32 }
+    fn adapter_luid() -> u64 { 0u64 }
+    fn dwm_enable_mmcss(enable: bool) -> i32 {
+        if enable { HRESULT_ERROR_NOT_SUPPORTED } else { win32_abi_core.S_OK }
+    }
+    fn dwm_has_composition_clock() -> bool { false }
+    fn nt_dcomp_create_shared_resource_handle(_rt: u32, _out_va: u64) -> i32 {
+        win32_abi_core.STATUS_NOT_IMPLEMENTED
+    }
+    fn win32u_confirm_channel_batches(_frame_id: u64) {}
+    fn win32u_composition_surface_id(_handle: u64) -> Option<u64> { .None }
+    fn win32u_shared_trigger_id(_handle: u64) -> Option<u64> { .None }
+    fn handle_alloc_dcomp(_kind: u32, _obj_id: u64) -> Option<u64> { .None }
+    fn handle_resolve_dcomp(_handle: u64, _kind: u32) -> Option<u64> { .None }
+    fn handle_duplicate_same_access(_handle: u64) -> Option<u64> { .None }
+    fn handle_close(_handle: u64) {}
+}

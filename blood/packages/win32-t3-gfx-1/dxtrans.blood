@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dxtrans.rs (ported from Wine 11.23
+// dlls/dxtrans/, LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `dxtrans.dll`: DirectX Media Transforms premultiplied-alpha pixel
+/// compositing helpers and COM server entry points (`11` exports).
+namespace win32_t3_gfx_1
+
+priv const DXPF_RGB32: u32 = 0x0002_0002u32
+priv const DXPF_RGB555: u32 = 0x0002_0004u32
+priv const DXPF_RGB565: u32 = 0x0002_0005u32
+priv const DXPF_ARGB1555: u32 = 0x0003_0006u32
+
+@derive(Copy, Default, Eq)
+priv struct DxPmSample {
+    b: u8 = 0u8
+    g: u8 = 0u8
+    r: u8 = 0u8
+    a: u8 = 0u8
+}
+
+priv const BAYER_4X4: [u8; 16] = [
+    0u8, 8u8, 2u8, 10u8,
+    12u8, 4u8, 14u8, 6u8,
+    3u8, 11u8, 1u8, 9u8,
+    15u8, 7u8, 13u8, 5u8,
+]
+
+priv fn dx_blend_ch(s: u8, d: u8, inv: u32) -> u8 {
+    let v = s.to_u32() + ((d.to_u32() * inv + 127u32) / 255u32)
+    if v >= 255u32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn dx_pm_over(src: DxPmSample, dst: DxPmSample) -> DxPmSample {
+    if src.a == 0u8 { return dst }
+    if src.a == 255u8 { return src }
+    let inv = (255u32 - src.a.to_u32())
+    DxPmSample {
+        b: dx_blend_ch(src.b, dst.b, inv)
+        g: dx_blend_ch(src.g, dst.g, inv)
+        r: dx_blend_ch(src.r, dst.r, inv)
+        a: dx_blend_ch(src.a, dst.a, inv)
+    }
+}
+
+priv fn dx_rd_sample(base: u64, idx: u64) -> Option<DxPmSample> needs { port_guest_mem.GuestMemSys } {
+    let off = checked_mul_u64(idx, 4u64)?
+    let addr = checked_add_u64(base, off)?
+    let raw = guest_rd_u32(addr)?
+    .Some(DxPmSample {
+        b: (raw & 0xFFu32).to_u8()
+        g: ((raw >> 8u32) & 0xFFu32).to_u8()
+        r: ((raw >> 16u32) & 0xFFu32).to_u8()
+        a: ((raw >> 24u32) & 0xFFu32).to_u8()
+    })
+}
+
+priv fn dx_wr_sample(base: u64, idx: u64, s: DxPmSample) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(off) = checked_mul_u64(idx, 4u64) else { return false }
+    let .Some(addr) = checked_add_u64(base, off) else { return false }
+    let raw = s.b.to_u32()
+        | (s.g.to_u32() << 8u32)
+        | (s.r.to_u32() << 16u32)
+        | (s.a.to_u32() << 24u32)
+    guest_wr_u32(addr, raw)
+}
+
+priv fn dxtrans_const_over_array(
+    p_dest: u64,
+    val_va: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if p_dest == 0u64 || val_va == 0u64 || count == 0u32 { return }
+    let .Some(src) = dx_rd_sample(val_va, 0u64) else { return }
+    if src.a == 0u8 { return }
+    let n = count.to_u64()
+    for i in 0u64..n {
+        let .Some(dst) = dx_rd_sample(p_dest, i) else { return }
+        if !dx_wr_sample(p_dest, i, dx_pm_over(src, dst)) { return }
+    }
+}
+
+priv fn dxtrans_const_under_array(
+    p_dest: u64,
+    val_va: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if p_dest == 0u64 || val_va == 0u64 || count == 0u32 { return }
+    let .Some(src) = dx_rd_sample(val_va, 0u64) else { return }
+    let n = count.to_u64()
+    for i in 0u64..n {
+        let .Some(dst) = dx_rd_sample(p_dest, i) else { return }
+        if !dx_wr_sample(p_dest, i, dx_pm_over(dst, src)) { return }
+    }
+}
+
+priv fn dxtrans_over_array(
+    p_dest: u64,
+    p_src: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if p_dest == 0u64 || p_src == 0u64 || count == 0u32 { return }
+    let n = count.to_u64()
+    for i in 0u64..n {
+        let .Some(src) = dx_rd_sample(p_src, i) else { return }
+        let .Some(dst) = dx_rd_sample(p_dest, i) else { return }
+        if !dx_wr_sample(p_dest, i, dx_pm_over(src, dst)) { return }
+    }
+}
+
+priv fn dx_dither_ch(ch: u8, add: u16, mask: u16) -> u8 {
+    let s = ch.to_u16() + add
+    let clamped = if s > 255u16 { 255u16 } else { s }
+    (clamped & mask).to_u8()
+}
+
+priv fn dxtrans_dither_array(p_desc: u64) needs { port_guest_mem.GuestMemSys } {
+    if p_desc == 0u64 || !guest_span_ok(p_desc, 24u64) { return }
+    let .Some(p_samples) = guest_rd_u64(p_desc) else { return }
+    let .Some(c_samples) = guest_rd_u32(p_desc + 8u64) else { return }
+    let .Some(dx) = guest_rd_u32(p_desc + 12u64) else { return }
+    let .Some(dy) = guest_rd_u32(p_desc + 16u64) else { return }
+    let .Some(fmt) = guest_rd_u32(p_desc + 20u64) else { return }
+    if p_samples == 0u64 || c_samples == 0u32 { return }
+    let row = (dy.to_u64()) & 3u64
+    let n = c_samples.to_u64()
+    for i in 0u64..n {
+        let .Some(s) = dx_rd_sample(p_samples, i) else { return }
+        let col = (dx.to_u64() + i) & 3u64
+        let thr = BAYER_4X4[row * 4u64 + col].to_u16()
+        let out = match fmt {
+            DXPF_RGB565 => DxPmSample {
+                b: dx_dither_ch(s.b, thr >> 1u16, 0xF8u16)
+                g: dx_dither_ch(s.g, thr >> 2u16, 0xFCu16)
+                r: dx_dither_ch(s.r, thr >> 1u16, 0xF8u16)
+                a: s.a
+            }
+            DXPF_RGB555 => DxPmSample {
+                b: dx_dither_ch(s.b, thr >> 1u16, 0xF8u16)
+                g: dx_dither_ch(s.g, thr >> 1u16, 0xF8u16)
+                r: dx_dither_ch(s.r, thr >> 1u16, 0xF8u16)
+                a: s.a
+            }
+            DXPF_ARGB1555 => DxPmSample {
+                b: dx_dither_ch(s.b, thr >> 1u16, 0xF8u16)
+                g: dx_dither_ch(s.g, thr >> 1u16, 0xF8u16)
+                r: dx_dither_ch(s.r, thr >> 1u16, 0xF8u16)
+                a: if s.a >= 128u8 { 0xFFu8 } else { 0u8 }
+            }
+            DXPF_RGB32 => DxPmSample { b: s.b, g: s.g, r: s.r, a: 0xFFu8 }
+            _ => s
+        }
+        if !dx_wr_sample(p_samples, i, out) { return }
+    }
+}
+
+priv fn dx_lerp_ch(a: u8, b: u8, w: u32) -> u8 {
+    let inv = 255u32 - w
+    let v = (a.to_u32() * inv + b.to_u32() * w + 127u32) / 255u32
+    if v >= 255u32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn dxtrans_linear_interpolate_array(
+    p_src: u64,
+    p_info: u64,
+    p_dest: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if p_src == 0u64 || p_info == 0u64 || p_dest == 0u64 || count == 0u32 { return }
+    let n = count.to_u64()
+    for i in 0u64..n {
+        let .Some(ioff) = checked_mul_u64(i, 8u64) else { return }
+        let .Some(iaddr) = checked_add_u64(p_info, ioff) else { return }
+        let .Some(idx_u16) = guest_rd_u16(iaddr + 4u64) else { return }
+        let .Some(w_u8) = guest_rd_u8(iaddr + 6u64) else { return }
+        let idx = idx_u16.to_u64()
+        let .Some(s0) = dx_rd_sample(p_src, idx) else { return }
+        let out = if w_u8 == 0u8 {
+            s0
+        } else {
+            let .Some(s1) = dx_rd_sample(p_src, idx + 1u64) else { return }
+            let w = w_u8.to_u32()
+            DxPmSample {
+                b: dx_lerp_ch(s0.b, s1.b, w)
+                g: dx_lerp_ch(s0.g, s1.g, w)
+                r: dx_lerp_ch(s0.r, s1.r, w)
+                a: dx_lerp_ch(s0.a, s1.a, w)
+            }
+        }
+        if !dx_wr_sample(p_dest, i, out) { return }
+    }
+}
+
+priv fn dxtrans_dll_enum_class_objects(
+    _index: u32,
+    pclsid: u64,
+    ppunk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppunk)
+    if pclsid == 0u64 || ppunk == 0u64 { return win32_abi_core.E_POINTER }
+    win32_abi_core.S_FALSE
+}
+
+priv fn dxtrans_dll_get_class_object(
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppv)
+    if ppv == 0u64 { return win32_abi_core.E_POINTER }
+    win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+}

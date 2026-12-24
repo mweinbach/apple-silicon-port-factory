@@ -1,0 +1,1470 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{d3dim,d3drm,
+// dciman32,dcomp,ddrawex,dxdiagn,dxtrans,mf3216}.rs and
+// crates/win32-rt/src/misc/dcomp/* (Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors, 2023 Mohamad Al-Jaf, and
+// Port Factory contributors.
+
+/// Unit and integration tests for `win32_t3_gfx_1` (slot `0x8E`):
+/// registration/ordinal/forward/lifecycle contract, fail-closed `Gfx1Host`,
+/// and behavioral coverage across all 8 DLLs (`d3dim.dll`, `d3drm.dll`,
+/// `dciman32.dll`, `dcomp.dll`, `ddrawex.dll`, `dxdiagn.dll`, `dxtrans.dll`,
+/// `mf3216.dll`), including XMM float ABI, COM vtables, sret, max-arity stack
+/// arguments (10), unaligned guest reads, and `fx65` traversal/compile.
+namespace win32_t3_gfx_1
+
+priv const TBUF_LEN: u64 = 131_072u64
+priv const T_CO_E_NOTINITIALIZED: i32 = -0x7FFB_FE10i32 // 0x8004_01F0
+
+// Synthetic guest COM addresses inside a dedicated test block for mock objects.
+priv const MOCK_FN_BASE: u64 = 0x0000_0001_9E00_0000u64
+priv const MOCK_FN_DD_QI: u64 = MOCK_FN_BASE + 0x10u64
+priv const MOCK_FN_DD_ADDREF: u64 = MOCK_FN_BASE + 0x20u64
+priv const MOCK_FN_DD_RELEASE: u64 = MOCK_FN_BASE + 0x30u64
+priv const MOCK_FN_DD_SETCOOP: u64 = MOCK_FN_BASE + 0x40u64
+priv const MOCK_FN_FX_QI: u64 = MOCK_FN_BASE + 0x50u64
+priv const MOCK_FN_FX_ADDREF: u64 = MOCK_FN_BASE + 0x60u64
+priv const MOCK_FN_FX_RELEASE: u64 = MOCK_FN_BASE + 0x70u64
+priv const MOCK_FN_FX_GETNAME: u64 = MOCK_FN_BASE + 0x80u64
+priv const MOCK_FN_FX_GETID: u64 = MOCK_FN_BASE + 0x90u64
+priv const MOCK_FN_FX_GETPROP: u64 = MOCK_FN_BASE + 0xA0u64
+priv const MOCK_FN_FX_GETSRC: u64 = MOCK_FN_BASE + 0xB0u64
+priv const MOCK_FN_FX_GETSRCCNT: u64 = MOCK_FN_BASE + 0xC0u64
+priv const MOCK_FN_PV_TYPE: u64 = MOCK_FN_BASE + 0xD0u64
+priv const MOCK_FN_PV_U32: u64 = MOCK_FN_BASE + 0xE0u64
+priv const MOCK_FN_PV_F32: u64 = MOCK_FN_BASE + 0xF0u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.zero() }
+priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_host_call(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, a3, 0u64) }
+
+priv fn t_astk(
+    a0: u64, a1: u64, a2: u64, a3: u64, rsp: u64, extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(a0, a1, a2, a3, rsp)
+}
+
+priv fn t_axmm(
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+) -> Win64Args {
+    Win64Args.from_regs_xmm(a0, a1, a2, a3, 0u64, x0, x1, x2, x3)
+}
+
+priv fn f32b(v: f32) -> u64 { std.f32.to_bits(v).to_u64() }
+priv fn f64b(v: f64) -> u64 { std.f64.to_bits(v) }
+priv fn t_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0f32 { -d } else { d }) <= eps
+}
+
+priv fn t_exp(
+    mut st: Gfx1State, dll: str, name: str, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let id = export_id_by_name(dll, name) ?? 9999u32
+    assert id < EXPORT_COUNT.to_u32()
+    let va = export_va_by_id(id) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_ord(
+    mut st: Gfx1State, dll: str, ord: u16, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let id = export_id_by_ordinal(dll, ord) ?? 9999u32
+    assert id < EXPORT_COUNT.to_u32()
+    let va = export_va_by_id(id) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_com(
+    mut st: Gfx1State, obj: u64, slot: u64, a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    assert obj != 0u64
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    assert vtbl != 0u64
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let wz = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, wz.view_of(), wz.len())
+}
+
+priv fn t_wr_vec3(va: u64, x: f32, y: f32, z: f32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, std.f32.to_bits(x))
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, std.f32.to_bits(y))
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, std.f32.to_bits(z))
+}
+
+priv fn t_rd_f32(va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(va))
+}
+
+priv fn t_wr_rect(va: u64, l: i32, t: i32, r: i32, b: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, l.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, t.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, r.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, b.cast_unsigned())
+}
+
+// Mock `Gfx1Host` backed by `Shared<Mutex<MockState>>`
+
+priv struct MockState {
+    next_alloc: u64 = 0u64
+    next_handle: u64 = 0x400u64
+    next_hstr: u64 = 0x800u64
+    alloc_sizes: Map<u64, u64> = Map.new()
+    hstrings: Map<u64, str> = Map.new()
+    handles: Map<u64, (u32, u64)> = Map.new()
+    closed_handles: Vec<u64> = []
+    dcs: Set<u64> = Set.new()
+    win_rects: Map<u64, Rect> = Map.new()
+    dd_obj: u64 = 0u64
+    dd_coop_calls: u32 = 0u32
+    dd_last_hwnd: u64 = 0u64
+    dd_last_coop: u64 = 0u64
+    dd_enum_calls: u32 = 0u32
+    qpc: i64 = 1_000_000i64
+    has_clock: bool = false
+    composed_frames: u32 = 0u32
+    confirmed_frame_id: u64 = 0u64
+    last_mmcss: i32 = -1i32
+    last_shared_res_type: u32 = 0u32
+    diag_hostname: str = "TEST-HOST"
+    fx_gfx_obj: u64 = 0u64
+    fx_eff_obj: u64 = 0u64
+    fx_src_obj: u64 = 0u64
+    fx_pv_f32_obj: u64 = 0u64
+    fx_pv_opt_obj: u64 = 0u64
+    fx_pv_brd_obj: u64 = 0u64
+}
+
+priv fn mk_bump(mut s: MockState, len: u64) -> u64 {
+    if s.next_alloc == 0u64 { return 0u64 }
+    let need = if len == 0u64 { 16u64 } else { (len + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
+    let ptr = s.next_alloc
+    s.next_alloc += need
+    s.alloc_sizes.insert(ptr, len)
+    ptr
+}
+
+priv fn mk_hstr(mut s: MockState, text: str) -> u64 {
+    let h = s.next_hstr
+    s.next_hstr += 4u64
+    s.hstrings.insert(h, text.clone())
+    h
+}
+
+priv fn mk_call_guest8(
+    mut s: MockState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    _a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if fn_va == MOCK_FN_DD_ADDREF || fn_va == MOCK_FN_DD_RELEASE
+        || fn_va == MOCK_FN_FX_ADDREF || fn_va == MOCK_FN_FX_RELEASE
+    {
+        return .Some(1u64)
+    }
+    if fn_va == MOCK_FN_DD_QI {
+        port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_DD_SETCOOP {
+        s.dd_coop_calls += 1u32
+        s.dd_last_hwnd = a1
+        s.dd_last_coop = a2
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_FX_QI {
+        let .Some(iid) = guest_rd_guid(a1) else { return .Some(hr_to_rax(win32_abi_core.E_POINTER)) }
+        let out_va: u64 = if a0 == s.fx_gfx_obj || a0 == s.fx_eff_obj {
+            if iid == IID_IUNKNOWN || iid == IID_IGRAPHICS_EFFECT { s.fx_gfx_obj }
+            else if iid == IID_IGRAPHICS_EFFECT_D2_D1_INTEROP { s.fx_eff_obj }
+            else { 0u64 }
+        } else if a0 == s.fx_src_obj {
+            if iid == IID_IUNKNOWN || iid == IID_ICOMPOSITION_EFFECT_SOURCE_PARAMETER { a0 } else { 0u64 }
+        } else {
+            if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_VALUE { a0 } else { 0u64 }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(a2, out_va)
+        return .Some(if out_va != 0u64 { 0u64 } else { hr_to_rax(win32_abi_core.E_NOINTERFACE) })
+    }
+    if fn_va == MOCK_FN_FX_GETNAME {
+        let nm = if a0 == s.fx_gfx_obj { "Blur" } else { "source" }
+        let h = mk_hstr(mut s, nm)
+        port_guest_mem.GuestMemSys.wr_u64(a1, h)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_FX_GETID {
+        let _ = guest_wr_guid(a1, CLSID_D2_D1_GAUSSIAN_BLUR)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_FX_GETSRCCNT {
+        port_guest_mem.GuestMemSys.wr_u32(a1, 1u32)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_FX_GETSRC {
+        port_guest_mem.GuestMemSys.wr_u64(a2, s.fx_src_obj)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_FX_GETPROP {
+        let pv = if a1 == 0u64 { s.fx_pv_f32_obj }
+            else if a1 == 1u64 { s.fx_pv_opt_obj }
+            else { s.fx_pv_brd_obj }
+        port_guest_mem.GuestMemSys.wr_u64(a2, pv)
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_PV_TYPE {
+        let pt: i32 = if a0 == s.fx_pv_f32_obj { FX_PT_SINGLE } else { FX_PT_UINT32 }
+        port_guest_mem.GuestMemSys.wr_u32(a1, pt.cast_unsigned())
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_PV_F32 {
+        port_guest_mem.GuestMemSys.wr_u32(a1, std.f32.to_bits(3.5f32))
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_PV_U32 {
+        let v: u32 = if a0 == s.fx_pv_opt_obj { 0u32 } else { 1u32 }
+        port_guest_mem.GuestMemSys.wr_u32(a1, v)
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv layer MockGfxHost(
+    move ms: std.sync.Shared<std.sync.Mutex<MockState>>,
+): Gfx1Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn heap_block_size(_addr: u64) -> Option<u64> { .None }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn cotaskmem_alloc(len: u64) -> u64 { std.sync.Shared.with_mutex(ms) { mut s => mk_bump(mut s, len) } }
+    fn cotaskmem_free(_addr: u64) {}
+    fn cotaskmem_extent(addr: u64) -> Option<u64> { std.sync.Shared.with_mutex(ms) { s => s.alloc_sizes.get_cloned(addr) } }
+    fn sys_alloc_string(units: [u16]) -> u64 {
+        let byte_len = units.len() * 2u64
+        let ptr = std.sync.Shared.with_mutex(ms) { mut s => mk_bump(mut s, byte_len + 6u64) }
+        if ptr == 0u64 { return 0u64 }
+        port_guest_mem.GuestMemSys.wr_u32(ptr, byte_len.to_u32())
+        let data = ptr + 4u64
+        for i in 0u64..units.len() {
+            port_guest_mem.GuestMemSys.wr_u16(data + i * 2u64, units[i])
+        }
+        port_guest_mem.GuestMemSys.wr_u16(data + byte_len, 0u16)
+        data
+    }
+    fn hstring_read(hstr: u64) -> Option<str> { std.sync.Shared.with_mutex(ms) { s => s.hstrings.get_cloned(hstr) } }
+    fn hstring_create(text: str) -> Option<u64> { .Some(std.sync.Shared.with_mutex(ms) { mut s => mk_hstr(mut s, text) }) }
+    fn hstring_delete(_hstr: u64) {}
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s => mk_call_guest8(mut s, fn_va, a0, a1, a2, a3) }
+    }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.next_handle
+            s.next_handle += 4u64
+            let _ = s.dcs.insert(h)
+            h
+        }
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool { std.sync.Shared.with_mutex(ms) { mut s => s.dcs.remove(hdc) } }
+    fn gdi_get_object_type(h: u64) -> u32 { std.sync.Shared.with_mutex(ms) { s => if s.dcs.contains(h) { 10u32 } else { 0u32 } } }
+    fn gdi_get_device_caps(_hdc: u64, index: i32) -> i32 {
+        if index == 8i32 { 640i32 } else if index == 10i32 { 480i32 } else if index == 12i32 { 32i32 } else { 0i32 }
+    }
+    fn gdi_get_clip_rgndata(_hdc: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_get_clip_box(_hdc: u64) -> Option<Rect> { .Some(Rect { left: 10i32, top: 20i32, right: 310i32, bottom: 220i32 }) }
+    fn gdi_on_composed_frame() { std.sync.Shared.with_mutex(ms) { mut s => s.composed_frames += 1u32 } }
+    fn user_get_window_rect(hwnd: u64) -> Option<Rect> { std.sync.Shared.with_mutex(ms) { s => s.win_rects.get_cloned(hwnd) } }
+    fn ddraw_create(_guid_va: u64, _outer_va: u64, out_dd_va: u64) -> i32 {
+        let obj = std.sync.Shared.with_mutex(ms) { s => s.dd_obj }
+        if obj == 0u64 { return DDERR_UNSUPPORTED }
+        port_guest_mem.GuestMemSys.wr_u64(out_dd_va, obj)
+        DD_OK
+    }
+    fn ddraw_enumerate_w(_cb_va: u64, _ctx_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.dd_enum_calls += 1u32 }
+        DD_OK
+    }
+    fn query_host_diag() -> HostDiagInfo {
+        let hn = std.sync.Shared.with_mutex(ms) { s => s.diag_hostname.clone() }
+        let info = HostDiagInfo.defaults()
+        info.hostname = move hn
+        info.cpu_count = 8u32
+        info.phys_mem_bytes = 16u64 * 1024u64 * 1024u64 * 1024u64
+        info.sound_outputs.push(HostAudioDevice { uid: "spk-0", name: "Speakers" })
+        move info
+    }
+    fn qpc_now() -> i64 { std.sync.Shared.with_mutex(ms) { s => s.qpc } }
+    fn qpc_freq() -> i64 { 10_000_000i64 }
+    fn primary_refresh_hz() -> u32 { 60u32 }
+    fn adapter_luid() -> u64 { 0x0000_0001_0000_ABCDu64 }
+    fn dwm_enable_mmcss(enable: bool) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_mmcss = if enable { 1i32 } else { 0i32 } }
+        win32_abi_core.S_OK
+    }
+    fn dwm_has_composition_clock() -> bool { std.sync.Shared.with_mutex(ms) { s => s.has_clock } }
+    fn nt_dcomp_create_shared_resource_handle(rt: u32, out_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_shared_res_type = rt }
+        if out_va == 0u64 { return win32_abi_core.STATUS_INVALID_PARAMETER }
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFEu64)
+        0i32
+    }
+    fn win32u_confirm_channel_batches(frame_id: u64) { std.sync.Shared.with_mutex(ms) { mut s => s.confirmed_frame_id = frame_id } }
+    fn win32u_composition_surface_id(handle: u64) -> Option<u64> { if handle == 0x7777u64 { .Some(1u64) } else { .None } }
+    fn win32u_shared_trigger_id(_handle: u64) -> Option<u64> { .None }
+    fn handle_alloc_dcomp(kind: u32, obj_id: u64) -> Option<u64> {
+        .Some(std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.next_handle
+            s.next_handle += 4u64
+            s.handles.insert(h, (kind, obj_id))
+            h
+        })
+    }
+    fn handle_resolve_dcomp(handle: u64, kind: u32) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.handles.get_cloned(handle) {
+                .Some((k, oid)) => if k == kind { .Some(oid) } else { .None }
+                .None => .None
+            }
+        }
+    }
+    fn handle_duplicate_same_access(handle: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let pair = s.handles.get_cloned(handle)?
+            let nh = s.next_handle
+            s.next_handle += 4u64
+            s.handles.insert(nh, pair)
+            .Some(nh)
+        }
+    }
+    fn handle_close(handle: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let _ = s.handles.remove(handle)
+            s.closed_handles.push(handle)
+        }
+    }
+}
+
+priv fn t_push_fx_u16_str(mut out: Vec<u8>, s: str) {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    mf_push_u32(mut out, u.len().to_u32())
+    for i in 0u64..u.len() { mf_push_u16(mut out, u[i]) }
+}
+
+priv fn t_build_fx_blur_wire(rs1: bool, with_anim: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    mf_push_u32(mut out, 1u32) // named inputs
+    t_push_fx_u16_str(mut out, "source")
+    mf_push_i32(mut out, -1i32)
+    if !rs1 { out.push(0u8) } // has_border
+    mf_push_u32(mut out, 1u32) // subgraphs
+    mf_push_u32(mut out, 1u32) // node_indices len
+    mf_push_u32(mut out, 0u32) // node 0
+    mf_push_u32(mut out, 1u32) // sg inputs len
+    out.push(0u8) // is_subgraph = false (named)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    mf_push_u32(mut out, 0u32) // named input 0
+    out.push(1u8) // has_gaussian_blur = true
+    mf_push_u32(mut out, 1u32) // nodes
+    let cb = CLSID_D2_D1_GAUSSIAN_BLUR.to_le_bytes()
+    for i in 0u64..16u64 { out.push(cb[i]) }
+    if !rs1 { mf_push_u32(mut out, 0u32) } // subgraph_index
+    mf_push_u32(mut out, 1u32) // node inputs
+    mf_push_u32(mut out, FX_INPUT_NAMED)
+    mf_push_u32(mut out, 0u32)
+    mf_push_u16(mut out, if with_anim { 0xFFFFu16 } else { 0u16 }) // mask prop 0
+    mf_push_u16(mut out, 0u16)
+    mf_push_u16(mut out, 0u16)
+    mf_push_u32(mut out, std.f32.to_bits(4.0f32)) // StandardDeviation
+    mf_push_u32(mut out, 0u32) // Optimization
+    mf_push_u32(mut out, 1u32) // BorderMode = HARD (required for RS1)
+    if with_anim {
+        mf_push_u32(mut out, 1u32)
+        t_push_fx_u16_str(mut out, "Blur.BlurAmount")
+        mf_push_u32(mut out, 0u32)
+        mf_push_u32(mut out, 0u32)
+        mf_push_u32(mut out, FX_EXPR_TYPE_SCALAR)
+        mf_push_u32(mut out, FX_MAPPING_DIRECT)
+    } else {
+        mf_push_u32(mut out, 0u32)
+    }
+    move out
+}
+
+// 1. Contract, registration, ordinals, forwards, and lifecycle
+
+test "gfx1 contract registration ordinals forwards and lifecycle" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8E00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert VTABLE_SLOT_COUNT == 661u64
+    assert VTABLE_END_INDEX == 1173u64
+    assert DISPATCH_END == 0xFFFF_4000_8E00_4950u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert EXPORT_COUNT == 91u64
+    assert FORWARD_COUNT == 4u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 9u64
+    assert ALL_DLL_NAMES.len() == 8u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+    assert ordinal_exports().len() == 9u64
+    assert forward_exports().len() == 4u64
+    assert export_name_by_id(91u32).is_none()
+    assert export_dll_by_id(91u32).is_none()
+    assert export_entry_by_id(91u32).is_none()
+    assert export_token(91u32).is_none()
+    assert ordinal_for_id(91u32).is_none()
+    assert callback_va(6u64).is_none()
+    assert callback_va(0u64) == .Some(CALLBACK_BASE)
+
+    // Validation failures
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow)
+
+    // Clean registration
+    let s_clean = register_exports(mut reg)
+    assert s_clean.fn_added == 91u64
+    assert s_clean.data_added == 0u64
+    assert s_clean.fwd_added == 4u64
+    assert s_clean.ord_added == 9u64
+    assert s_clean.skipped_existing == 0u64
+
+    // Register forward targets and verify all 4 forwards resolve.
+    reg.register_export("win32u.dll", .Name("NtCreateCompositionInputSink"), .FnPtr(0x1100_0010u64))
+    reg.register_export("win32u.dll", .Name("NtDesktopCaptureBits"), .FnPtr(0x1100_0020u64))
+    reg.register_export("win32u.dll", .Name("NtVisualCaptureBits"), .FnPtr(0x1100_0030u64))
+    reg.register_export("dwmapi.dll", .Name("DwmFlush"), .FnPtr(0x1100_0040u64))
+    assert (try reg.resolve_ordinal(DLL_DCOMP, 1019u16)) == .Ok(.FnPtr(0x1100_0010u64))
+    assert (try reg.resolve_ordinal(DLL_DCOMP, 1028u16)) == .Ok(.FnPtr(0x1100_0020u64))
+    assert (try reg.resolve_ordinal(DLL_DCOMP, 1033u16)) == .Ok(.FnPtr(0x1100_0030u64))
+    assert (try reg.resolve_name(DLL_DCOMP, "DwmFlush")) == .Ok(.FnPtr(0x1100_0040u64))
+
+    // Zero overlap with all 8 win32-gdiplus dcomp.dll exports and 2 Wine 12 stubs.
+    let excluded: [str; 9] = [
+        "DCompositionCreateDevice",
+        "DCompositionCreateDevice2",
+        "DCompositionCreateDevice3",
+        "DCompositionCreateSurfaceHandle",
+        "DCompositionAttachMouseWheelToHwnd",
+        "DCompositionAttachMouseDragToHwnd",
+        "DllCanUnloadNow",
+        "DllGetClassObject",
+        "DwmpEnableDDASupport",
+    ]
+    for i in 0u64..excluded.len() {
+        assert export_id_by_name(DLL_DCOMP, excluded[i]).is_none()
+        assert !reg.contains_direct(DLL_DCOMP, .Name(excluded[i].clone()))
+    }
+    assert !reg.contains_direct(DLL_DCOMP, .Ordinal(1042u16))
+
+    // All 9 ordinal-only dcomp.dll entries resolve via .Ordinal, NEVER .Name("#N").
+    let all_ords: [u16; 9] = [1017u16, 1019u16, 1028u16, 1031u16, 1033u16, 1038u16, 1039u16, 1040u16, 1041u16]
+    for i in 0u64..all_ords.len() {
+        let ord = all_ords[i]
+        assert reg.contains_direct(DLL_DCOMP, .Ordinal(ord))
+        assert !reg.contains_direct(DLL_DCOMP, .Name("#${ord}"))
+        assert export_id_by_name(DLL_DCOMP, "#${ord}").is_none()
+    }
+    assert export_id_by_ordinal(DLL_DCOMP, 1017u16) == .Some(62u32)
+    assert ordinal_for_id(62u32) == .Some(1017u16)
+    assert is_ordinal_only(62u32)
+    assert !is_ordinal_only(61u32)
+    assert export_id_by_ordinal(DLL_DCOMP, 1019u16).is_none()
+
+    // Preservation of concrete .FnPtr/.DataPtr + upgrade of .WineStub/.Forward.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export("other.dll", .Name("Dummy"), .FnPtr(0x9999_0000u64))
+    reg2.register_export(DLL_D3DIM, .Name("D3DFree"), .FnPtr(0x2222_0000u64))
+    reg2.register_export(DLL_MF3216, .Name("Mf3216DllInitialize"), .DataPtr(0x3333_0000u64))
+    reg2.register_export(DLL_D3DIM, .Name("D3DMalloc"), .WineStub { module: DLL_D3DIM, key: .Name("D3DMalloc"), syscall: false })
+    reg2.register_export(DLL_DCOMP, .Ordinal(1031u16), .WineStub { module: DLL_DCOMP, key: .Ordinal(1031u16), syscall: false })
+    reg2.register_export(DLL_DCOMP, .Ordinal(1019u16), .WineStub { module: DLL_DCOMP, key: .Ordinal(1019u16), syscall: false })
+    reg2.register_forward(DLL_D3DIM, .Name("FlushD3DDevices"), "other.dll", .Name("Dummy"))
+    reg2.register_forward(DLL_DCOMP, .Name("DwmFlush"), "other.dll", .Name("Dummy"))
+    let s2 = register_exports(mut reg2)
+    assert s2.fn_added == 89u64
+    assert s2.fwd_added == 3u64
+    assert s2.ord_added == 9u64
+    assert s2.skipped_existing == 3u64
+    assert (try reg2.resolve_name(DLL_D3DIM, "D3DFree")) == .Ok(.FnPtr(0x2222_0000u64))
+    assert (try reg2.resolve_name(DLL_MF3216, "Mf3216DllInitialize")) == .Ok(.DataPtr(0x3333_0000u64))
+    assert (try reg2.resolve_name(DLL_D3DIM, "D3DMalloc")) == .Ok(.FnPtr(DISPATCH_BASE + 16u64))
+    assert (try reg2.resolve_name(DLL_D3DIM, "FlushD3DDevices")) == .Ok(.FnPtr(DISPATCH_BASE + 8u64 * 16u64))
+    assert (try reg2.resolve_ordinal(DLL_DCOMP, 1031u16)) == .Ok(.FnPtr(DISPATCH_BASE + 63u64 * 16u64))
+    assert (try reg2.resolve_name(DLL_DCOMP, "DwmFlush")) == .Ok(.FnPtr(0x9999_0000u64))
+
+    // Lifecycle & bounds
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let st = new()
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert st.live_face_count() == 0u64
+        assert is_dispatch_va(DISPATCH_BASE)
+        assert is_callback_va(CALLBACK_BASE)
+        assert is_vtable_va(VTABLE_BASE)
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+        assert !is_dispatch_va(DISPATCH_END)
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, t_a0()).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, t_a0()).is_none()
+        assert dispatch_by_id(mut st, 91u32, t_a0()).is_none()
+        let tok = export_token(90u32) ?? 0u64
+        assert dispatch_token(mut st, tok, t_a0()) == .Some(DispatchResult { rax: 1u64, xmm0: 0u64, returns_xmm0: false })
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, tok, t_a0()).is_none()
+        assert dispatch_by_id(mut st, 90u32, t_a0()).is_none()
+    }
+}
+
+// 2. d3dim.dll
+
+test "gfx1 d3dim exports and sw rast z formats" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        defer st.destroy()
+        let out_p = buf
+        let r_null = t_exp(mut st, DLL_D3DIM, "D3DMalloc", t_a2(0u64, 16u64))
+        assert low_i32(r_null.rax) == DDERR_INVALIDPARAMS
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "D3DMalloc", t_a2(out_p, 0u64)).rax) == DD_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out_p) == 0u64
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "D3DMalloc", t_a2(out_p, 64u64)).rax) == DD_OK
+        let p1 = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        assert p1 != 0u64
+        port_guest_mem.GuestMemSys.wr_u32(p1, 0x1234_5678u32)
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "D3DRealloc", t_a2(out_p, 256u64)).rax) == DD_OK
+        let p2 = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        assert p2 != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(p2) == 0x1234_5678u32
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "D3DRealloc", t_a2(out_p, 0u64)).rax) == DD_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out_p) == 0u64
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "D3DMalloc", t_a2(out_p, 32u64)).rax) == DD_OK
+        let p3 = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        let _ = t_exp(mut st, DLL_D3DIM, "D3DFree", t_a1(p3))
+
+        let pp_fmts = buf + 0x100u64
+        let cnt = t_exp(mut st, DLL_D3DIM, "Direct3DGetSWRastZPixFmts", t_a2(0u64, pp_fmts))
+        assert low_u32(cnt.rax) == 2u32
+        let fva = port_guest_mem.GuestMemSys.rd_u64(pp_fmts)
+        assert fva != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(fva) == 32u32
+        assert port_guest_mem.GuestMemSys.rd_u32(fva + 12u64) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(fva + 32u64) == 32u32
+        assert port_guest_mem.GuestMemSys.rd_u32(fva + 44u64) == 32u32
+
+        let out_obj = buf + 0x180u64
+        port_guest_mem.GuestMemSys.wr_u64(out_obj, 0xDEADu64)
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreate", t_a3(0u64, out_obj, 0u64)).rax) == DDERR_INVALIDPARAMS
+        assert port_guest_mem.GuestMemSys.rd_u64(out_obj) == 0u64
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreate", t_a3(1u64, out_obj, 1u64)).rax) == win32_abi_core.CLASS_E_NOAGGREGATION
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreate", t_a3(1u64, out_obj, 0u64)).rax) == win32_abi_core.E_NOTIMPL
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreateDevice", t_astk(1u64, 1u64, 1u64, out_obj, buf + 0x200u64, [1u64])).rax) == win32_abi_core.CLASS_E_NOAGGREGATION
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreateDevice", t_astk(1u64, 1u64, 1u64, out_obj, buf + 0x200u64, [0u64])).rax) == win32_abi_core.E_NOTIMPL
+        assert low_i32(t_exp(mut st, DLL_D3DIM, "Direct3DCreateTexture", t_a4(1u64, 1u64, out_obj, 0u64)).rax) == win32_abi_core.E_NOTIMPL
+
+        let nops: [str; 6] = [
+            "Direct3D_HALCleanUp", "FlushD3DDevices", "FlushD3DDevices2",
+            "PaletteAssociateNotify", "PaletteUpdateNotify", "SurfaceFlipNotify",
+        ]
+        for i in 0u64..nops.len() {
+            assert low_i32(t_exp(mut st, DLL_D3DIM, nops[i], t_a0()).rax) == DD_OK
+        }
+    }
+}
+
+// 3. d3drm.dll (all 12 XMM exports, context dispatch, math, COM device)
+
+test "gfx1 d3drm xmm math and com device" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        defer st.destroy()
+
+        let c_rgb = t_exp(mut st, DLL_D3DRM, "D3DRMCreateColorRGB", t_axmm(0u64, 0u64, 0u64, 0u64, f32b(1.0f32), f32b(0.0f32), f32b(0.5f32), 0u64))
+        assert !c_rgb.returns_xmm0
+        assert (low_u32(c_rgb.rax) & 0xFFFF_FF00u32) == 0xFFFF_0000u32
+        let c_rgba = t_exp(mut st, DLL_D3DRM, "D3DRMCreateColorRGBA", t_axmm(0u64, 0u64, 0u64, 0u64, f32b(1.0f32), f32b(0.5f32), f32b(0.0f32), f32b(0.25f32)))
+        let col = low_u32(c_rgba.rax).to_u64()
+        let ra = t_exp(mut st, DLL_D3DRM, "D3DRMColorGetAlpha", t_a1(col))
+        let rr = t_exp(mut st, DLL_D3DRM, "D3DRMColorGetRed", t_a1(col))
+        let rg = t_exp(mut st, DLL_D3DRM, "D3DRMColorGetGreen", t_a1(col))
+        let rb = t_exp(mut st, DLL_D3DRM, "D3DRMColorGetBlue", t_a1(col))
+        assert ra.returns_xmm0 && rr.returns_xmm0 && rg.returns_xmm0 && rb.returns_xmm0
+        assert t_near(std.f32.from_bits(low_u32(ra.xmm0)), 0.25f32, 0.01f32)
+        assert t_near(std.f32.from_bits(low_u32(rr.xmm0)), 1.0f32, 0.01f32)
+        assert t_near(std.f32.from_bits(low_u32(rg.xmm0)), 0.5f32, 0.01f32)
+        assert t_near(std.f32.from_bits(low_u32(rb.xmm0)), 0.0f32, 0.01f32)
+
+        // dispatch_context writes XMM0 when returns_xmm0 == true.
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = 0x80FF_0000u64
+        let red_id = export_id_by_name(DLL_D3DRM, "D3DRMColorGetRed") ?? 9999u32
+        assert dispatch_context(mut st, export_va_by_id(red_id) ?? 0u64, mut ctx)
+        assert t_near(std.f32.from_bits(low_u32(ctx.xmm(0u64).low)), 1.0f32, 0.001f32)
+
+        let v0 = buf
+        let v1 = buf + 0x20u64
+        let vd = buf + 0x40u64
+        t_wr_vec3(v0, 3.0f32, 4.0f32, 0.0f32)
+        t_wr_vec3(v1, 1.0f32, 2.0f32, 5.0f32)
+        let dot = t_exp(mut st, DLL_D3DRM, "D3DRMVectorDotProduct", t_a2(v0, v1))
+        assert dot.returns_xmm0 && t_near(std.f32.from_bits(low_u32(dot.xmm0)), 11.0f32, 0.001f32)
+        let md = t_exp(mut st, DLL_D3DRM, "D3DRMVectorModulus", t_a1(v0))
+        assert md.returns_xmm0 && t_near(std.f32.from_bits(low_u32(md.xmm0)), 5.0f32, 0.001f32)
+        assert t_exp(mut st, DLL_D3DRM, "D3DRMVectorScale", t_axmm(vd, v0, 0u64, 0u64, 0u64, 0u64, f32b(2.0f32), 0u64)).rax == vd
+        assert t_near(t_rd_f32(vd), 6.0f32, 0.001f32)
+        assert t_near(t_rd_f32(vd + 4u64), 8.0f32, 0.001f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorAdd", t_a3(vd, v0, v1))
+        assert t_near(t_rd_f32(vd), 4.0f32, 0.001f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorSubtract", t_a3(vd, v0, v1))
+        assert t_near(t_rd_f32(vd), 2.0f32, 0.001f32)
+        t_wr_vec3(v0, 1.0f32, 0.0f32, 0.0f32)
+        t_wr_vec3(v1, 0.0f32, 1.0f32, 0.0f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorCrossProduct", t_a3(vd, v0, v1))
+        assert t_near(t_rd_f32(vd + 8u64), 1.0f32, 0.001f32)
+        t_wr_vec3(vd, 0.0f32, 3.0f32, 4.0f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorNormalize", t_a1(vd))
+        assert t_near(t_rd_f32(vd + 4u64), 0.6f32, 0.001f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorRandom", t_a1(vd))
+        assert t_near(t_rd_f32(vd) * t_rd_f32(vd) + t_rd_f32(vd + 4u64) * t_rd_f32(vd + 4u64) + t_rd_f32(vd + 8u64) * t_rd_f32(vd + 8u64), 1.0f32, 0.01f32)
+        t_wr_vec3(v0, 1.0f32, 1.0f32, 0.0f32)
+        t_wr_vec3(v1, 0.0f32, 1.0f32, 0.0f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorReflect", t_a3(vd, v0, v1))
+        t_wr_vec3(v0, 1.0f32, 0.0f32, 0.0f32)
+        t_wr_vec3(v1, 0.0f32, 0.0f32, 1.0f32)
+        let half_pi: f32 = 1.5707963f32
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMVectorRotate", t_axmm(vd, v0, v1, 0u64, 0u64, 0u64, 0u64, f32b(half_pi)))
+        assert t_near(t_rd_f32(vd + 4u64), 1.0f32, 0.01f32)
+
+        let q0 = buf + 0x80u64
+        let q1 = buf + 0xA0u64
+        let qd = buf + 0xC0u64
+        let mat = buf + 0x100u64
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMQuaternionFromRotation", t_axmm(q0, v1, 0u64, 0u64, 0u64, 0u64, f32b(0.0f32), 0u64))
+        assert t_near(t_rd_f32(q0), 1.0f32, 0.001f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMQuaternionFromRotation", t_axmm(q1, v1, 0u64, 0u64, 0u64, 0u64, f32b(half_pi), 0u64))
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMQuaternionMultiply", t_a3(qd, q0, q1))
+        assert t_near(t_rd_f32(qd), t_rd_f32(q1), 0.001f32)
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMQuaternionSlerp", t_axmm(qd, q0, q1, 0u64, 0u64, 0u64, 0u64, f32b(0.5f32)))
+        assert t_rd_f32(qd) > 0.9f32
+        let _ = t_exp(mut st, DLL_D3DRM, "D3DRMMatrixFromQuaternion", t_a2(mat, q0))
+        assert t_near(t_rd_f32(mat), 1.0f32, 0.001f32)
+
+        // COM device + class factory
+        assert low_i32(t_exp(mut st, DLL_D3DRM, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        let out_dev = buf + 0x200u64
+        assert low_i32(t_exp(mut st, DLL_D3DRM, "Direct3DRMCreate", t_a1(out_dev)).rax) == win32_abi_core.S_OK
+        let dev = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+        assert dev != 0u64
+        assert low_i32(t_exp(mut st, DLL_D3DRM, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_FALSE
+        let gva = buf + 0x220u64
+        let out2 = buf + 0x240u64
+        let _ = guest_wr_guid(gva, IID_IDIRECT3DRM3)
+        assert low_i32(t_com(mut st, dev, 0u64, t_a3(dev, gva, out2)).rax) == win32_abi_core.S_OK
+        let _ = t_com(mut st, dev, 2u64, t_a1(dev))
+        let _ = guest_wr_guid(gva, GUID_NULL)
+        assert low_i32(t_com(mut st, dev, 0u64, t_a3(dev, gva, out2)).rax) == win32_abi_core.E_NOINTERFACE
+
+        let sp1 = buf + 0x280u64
+        let sp2 = buf + 0x2A0u64
+        let sz_va = buf + 0x2C0u64
+        let sbuf = buf + 0x2D0u64
+        t_wr_cstr(sp1, r"C:\a")
+        t_wr_cstr(sp2, r"D:\b")
+        assert low_i32(t_com(mut st, dev, 25u64, t_a2(dev, sp1)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_com(mut st, dev, 26u64, t_a2(dev, sp2)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_com(mut st, dev, 27u64, t_a3(dev, sz_va, 0u64)).rax) == win32_abi_core.S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 10u32
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 4u32)
+        assert low_i32(t_com(mut st, dev, 27u64, t_a3(dev, sz_va, sbuf)).rax) == D3DRMERR_BADVALUE
+        assert low_i32(t_com(mut st, dev, 27u64, t_a3(dev, sz_va, sbuf)).rax) == win32_abi_core.S_OK
+        assert guest_rd_cstr(sbuf, 32u64) == .Some(r"C:\a;D:\b")
+        assert low_i32(t_com(mut st, dev, 39u64, t_a2(dev, 7u64)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_com(mut st, dev, 40u64, t_a2(dev, sz_va)).rax) == win32_abi_core.S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 7u32
+        assert low_i32(t_com(mut st, dev, 34u64, t_axmm(dev, 0u64, 0u64, 0u64, 0u64, f32b(1.0f32), 0u64, 0u64)).rax) == win32_abi_core.S_OK
+        port_guest_mem.GuestMemSys.wr_u64(out2, 0xBEEFu64)
+        assert low_i32(t_com(mut st, dev, 19u64, t_astk(dev, 0u64, 0u64, 0u64, buf + 0x300u64, [0u64, 0u64, 0u64, 0u64, 0u64, out2])).rax) == win32_abi_core.E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(out2) == 0u64
+        let _ = t_com(mut st, dev, 2u64, t_a1(dev))
+        assert low_i32(t_exp(mut st, DLL_D3DRM, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+
+        let _ = guest_wr_guid(gva, CLSID_CDIRECT3DRM)
+        let _ = guest_wr_guid(gva + 16u64, IID_ICLASS_FACTORY)
+        assert low_i32(t_exp(mut st, DLL_D3DRM, "DllGetClassObject", t_a3(gva, gva + 16u64, out_dev)).rax) == win32_abi_core.S_OK
+        let cf = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+        let _ = guest_wr_guid(gva, IID_IDIRECT3DRM)
+        assert low_i32(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, gva, out2)).rax) == win32_abi_core.S_OK
+        let _ = t_com(mut st, port_guest_mem.GuestMemSys.rd_u64(out2), 2u64, t_a1(port_guest_mem.GuestMemSys.rd_u64(out2)))
+        let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+    }
+}
+
+// 4. dciman32.dll (fail-closed, mock host, 10-arg offscreen, callbacks, watch)
+
+test "gfx1 dciman32 fail closed and mock surfaces" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st_unavail = new()
+        assert t_exp(mut st_unavail, DLL_DCIMAN32, "DCIOpenProvider", t_a0()).rax == 0u64
+        assert t_exp(mut st_unavail, DLL_DCIMAN32, "WinWatchOpen", t_a1(0u64)).rax == 0u64
+        assert t_exp(mut st_unavail, DLL_DCIMAN32, "GetWindowRegionData", t_a3(0x100u64, 0u64, 0u64)).rax == 0u64
+        st_unavail.destroy()
+
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let hdc = t_exp(mut st, DLL_DCIMAN32, "DCIOpenProvider", t_a0()).rax
+            assert hdc != 0u64
+            let pp = buf
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCICreatePrimary", t_a2(hdc, pp)).rax) == DCI_OK
+            let surf = port_guest_mem.GuestMemSys.rd_u64(pp)
+            assert surf != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(surf + 24u64) == 640u32
+            assert port_guest_mem.GuestMemSys.rd_u32(surf + 28u64) == 480u32
+            let cb_begin = port_guest_mem.GuestMemSys.rd_u64(surf + 64u64)
+            let cb_end = port_guest_mem.GuestMemSys.rd_u64(surf + 72u64)
+            let cb_destroy = port_guest_mem.GuestMemSys.rd_u64(surf + 80u64)
+            assert is_callback_va(cb_begin) && is_callback_va(cb_end) && is_callback_va(cb_destroy)
+
+            // Begin/End via export and via embedded callback thunk.
+            let stk = buf + 0x100u64
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCIBeginAccess", t_astk(surf, 0u64, 0u64, 100u64, stk, [100u64])).rax) == DCI_OK
+            let _ = t_exp(mut st, DLL_DCIMAN32, "DCIEndAccess", t_a1(surf))
+            let r_cb = dispatch_va_with_host(mut st, cb_begin, t_a2(surf, buf + 0x180u64))
+            assert r_cb.is_some()
+            let _ = dispatch_va_with_host(mut st, cb_end, t_a1(surf))
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCIBeginAccess", t_astk(surf, 9999u64, 0u64, 10u64, stk, [10u64])).rax) == DCI_FAIL_GENERIC
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCIDraw", t_a1(surf)).rax) == DCI_OK
+            let _ = dispatch_va_with_host(mut st, cb_destroy, t_a1(surf))
+
+            // 10-arg DCICreateOffscreen (stack args 4..9 up to [rsp + 0x48]).
+            let pp2 = buf + 0x20u64
+            let a_off = t_astk(hdc, 0u64, 0u64, 0u64, stk, [0u64, 320u64, 240u64, 0u64, 32u64, pp2])
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCICreateOffscreen", a_off).rax) == DCI_OK
+            let off_s = port_guest_mem.GuestMemSys.rd_u64(pp2)
+            assert off_s != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(off_s + 24u64) == 320u32
+            let rc1 = buf + 0x200u64
+            let rc2 = buf + 0x220u64
+            t_wr_rect(rc1, 0i32, 0i32, 160i32, 120i32)
+            t_wr_rect(rc2, 10i32, 10i32, 170i32, 130i32)
+            let rgn = buf + 0x300u64
+            port_guest_mem.GuestMemSys.wr_u32(rgn, 32u32)
+            port_guest_mem.GuestMemSys.wr_u32(rgn + 4u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(rgn + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(rgn + 12u64, 16u32)
+            t_wr_rect(rgn + 32u64, 0i32, 0i32, 160i32, 120i32)
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCISetClipList", t_a2(off_s, rgn)).rax) == DCI_OK
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCISetDestination", t_a3(off_s, rc2, rc1)).rax) == DCI_OK
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCISetSrcDestClip", t_a4(off_s, rc1, rc2, rgn)).rax) == DCI_OK
+            let _ = t_exp(mut st, DLL_DCIMAN32, "DCIDestroy", t_a1(off_s))
+
+            let pp3 = buf + 0x30u64
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCICreateOverlay", t_a3(hdc, 0u64, pp3)).rax) == DCI_OK
+            let _ = t_exp(mut st, DLL_DCIMAN32, "DCIDestroy", t_a1(port_guest_mem.GuestMemSys.rd_u64(pp3)))
+            assert low_i32(t_exp(mut st, DLL_DCIMAN32, "DCIEnum", t_a4(hdc, 0u64, 0u64, 0u64)).rax) == DCI_FAIL_GENERIC
+
+            let rgn_out = buf + 0x400u64
+            assert low_u32(t_exp(mut st, DLL_DCIMAN32, "GetDCRegionData", t_a3(hdc, 128u64, rgn_out)).rax) == 48u32
+            let hwnd = 0x5555u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.win_rects.insert(hwnd, Rect { left: 0i32, top: 0i32, right: 200i32, bottom: 150i32 })
+            }
+            assert low_u32(t_exp(mut st, DLL_DCIMAN32, "GetWindowRegionData", t_a3(hwnd, 128u64, rgn_out)).rax) == 48u32
+            let hww = t_exp(mut st, DLL_DCIMAN32, "WinWatchOpen", t_a1(hwnd)).rax
+            assert hww != 0u64
+            let _ = t_exp(mut st, DLL_DCIMAN32, "WinWatchDidStatusChange", t_a1(hww))
+            assert low_u32(t_exp(mut st, DLL_DCIMAN32, "WinWatchGetClipList", t_a4(hww, 0u64, 128u64, rgn_out)).rax) == 48u32
+            let _ = t_exp(mut st, DLL_DCIMAN32, "WinWatchNotify", t_a3(hww, 0u64, 0u64))
+            let _ = t_exp(mut st, DLL_DCIMAN32, "WinWatchClose", t_a1(hww))
+            let _ = t_exp(mut st, DLL_DCIMAN32, "DCICloseProvider", t_a1(hdc))
+        }
+    }
+}
+
+// 5. ddrawex.dll
+
+test "gfx1 ddrawex factory and set cooperative level" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock_vtbl = buf + 0x1000u64
+        let mock_dd = buf + 0x1200u64
+        port_guest_mem.GuestMemSys.wr_u64(mock_vtbl + 0u64, MOCK_FN_DD_QI)
+        port_guest_mem.GuestMemSys.wr_u64(mock_vtbl + 8u64, MOCK_FN_DD_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(mock_vtbl + 16u64, MOCK_FN_DD_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(mock_vtbl + 20u64 * 8u64, MOCK_FN_DD_SETCOOP)
+        port_guest_mem.GuestMemSys.wr_u64(mock_dd, mock_vtbl)
+
+        let g_cls = buf
+        let g_iid = buf + 16u64
+        let out_cf = buf + 32u64
+        let out_fac = buf + 40u64
+        let out_dd = buf + 48u64
+        let stk = buf + 0x100u64
+        let _ = guest_wr_guid(g_cls, GUID_NULL)
+        let _ = guest_wr_guid(g_iid, IID_ICLASS_FACTORY)
+        let st = new()
+        defer st.destroy()
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllRegisterServer", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllUnregisterServer", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllGetClassObject", t_a3(g_cls, g_iid, out_cf)).rax) == win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+        let _ = guest_wr_guid(g_cls, CLSID_DIRECT_DRAW_FACTORY)
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllGetClassObject", t_a3(g_cls, g_iid, out_cf)).rax) == win32_abi_core.S_OK
+        let cf = port_guest_mem.GuestMemSys.rd_u64(out_cf)
+        assert low_i32(t_com(mut st, cf, 4u64, t_a2(cf, 1u64)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_com(mut st, cf, 4u64, t_a2(cf, 0u64)).rax) == win32_abi_core.S_OK
+        let _ = guest_wr_guid(g_iid, IID_IDIRECT_DRAW_FACTORY)
+        assert low_i32(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, g_iid, out_fac)).rax) == win32_abi_core.S_OK
+        let fac = port_guest_mem.GuestMemSys.rd_u64(out_fac)
+
+        // Fail-closed under .Unavailable
+        assert low_i32(t_com(mut st, fac, 3u64, t_astk(fac, 0u64, 0x10u64, 8u64, stk, [0u64, 0u64, out_dd])).rax) == DDERR_UNSUPPORTED
+        assert low_i32(t_com(mut st, fac, 4u64, t_a3(fac, 0x1234u64, 0u64)).rax) == DDERR_UNSUPPORTED
+
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64, dd_obj: mock_dd })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            assert low_i32(t_com(mut st, fac, 3u64, t_astk(fac, 0u64, 0x10u64, 8u64, stk, [1u64, 0u64, out_dd])).rax) == DDERR_INVALIDPARAMS
+            assert low_i32(t_com(mut st, fac, 3u64, t_astk(fac, 0u64, 0x10u64, 8u64, stk, [0u64, 1u64, out_dd])).rax) == win32_abi_core.CLASS_E_NOAGGREGATION
+            assert low_i32(t_com(mut st, fac, 3u64, t_astk(fac, 0u64, 0x99u64, 0x11u64, stk, [0u64, 0u64, out_dd])).rax) == DD_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(out_dd) == mock_dd
+            assert low_i32(t_com(mut st, fac, 4u64, t_a3(fac, 0x1234u64, 0u64)).rax) == DD_OK
+            std.sync.Shared.with_mutex(mock) { s =>
+                assert s.dd_coop_calls == 1u32
+                assert s.dd_last_hwnd == 0x99u64
+                assert s.dd_last_coop == 0x11u64
+                assert s.dd_enum_calls == 1u32
+            }
+        }
+        let _ = t_com(mut st, fac, 2u64, t_a1(fac))
+        let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+        assert low_i32(t_exp(mut st, DLL_DDRAWEX, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+    }
+}
+
+// 6. dxdiagn.dll
+
+test "gfx1 dxdiagn provider container and properties" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        defer st.destroy()
+        let g_cls = buf
+        let g_iid = buf + 16u64
+        let out_cf = buf + 32u64
+        let out_p = buf + 40u64
+        let out_r = buf + 48u64
+        let out_c = buf + 56u64
+        let init_p = buf + 0x80u64
+        let wname = buf + 0x100u64
+        let var_va = buf + 0x200u64
+        let _ = guest_wr_guid(g_cls, CLSID_DXDIAG_PROVIDER)
+        let _ = guest_wr_guid(g_iid, IID_ICLASS_FACTORY)
+        assert low_i32(t_exp(mut st, DLL_DXDIAGN, "DllGetClassObject", t_a3(g_cls, g_iid, out_cf)).rax) == win32_abi_core.S_OK
+        let cf = port_guest_mem.GuestMemSys.rd_u64(out_cf)
+        let _ = guest_wr_guid(g_iid, IID_IDXDIAG_PROVIDER)
+        assert low_i32(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, g_iid, out_p)).rax) == win32_abi_core.S_OK
+        let prov = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        assert low_i32(t_com(mut st, prov, 4u64, t_a2(prov, out_r)).rax) == T_CO_E_NOTINITIALIZED
+
+        port_guest_mem.GuestMemSys.wr_u32(init_p, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(init_p + 4u64, 111u32)
+        assert low_i32(t_com(mut st, prov, 3u64, t_a2(prov, init_p)).rax) == win32_abi_core.E_INVALIDARG
+        port_guest_mem.GuestMemSys.wr_u32(init_p, 24u32)
+        assert low_i32(t_com(mut st, prov, 3u64, t_a2(prov, init_p)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_com(mut st, prov, 4u64, t_a2(prov, out_r)).rax) == win32_abi_core.S_OK
+        let root = port_guest_mem.GuestMemSys.rd_u64(out_r)
+        let cnt_va = buf + 0x70u64
+        assert low_i32(t_com(mut st, root, 3u64, t_a2(root, cnt_va)).rax) == win32_abi_core.S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) >= 3u32
+        assert low_i32(t_com(mut st, root, 4u64, t_a4(root, 0u64, wname, 3u64)).rax) == DXDIAG_E_INSUFFICIENT_BUFFER
+        assert low_i32(t_com(mut st, root, 4u64, t_a4(root, 0u64, wname, 64u64)).rax) == win32_abi_core.S_OK
+        t_wr_wstr(wname, "DxDiag_SystemInfo")
+        assert low_i32(t_com(mut st, root, 5u64, t_a3(root, wname, out_c)).rax) == win32_abi_core.S_OK
+        let sys_c = port_guest_mem.GuestMemSys.rd_u64(out_c)
+        t_wr_wstr(wname, "dwDirectXVersionMajor")
+        assert low_i32(t_com(mut st, sys_c, 8u64, t_a3(sys_c, wname, var_va)).rax) == win32_abi_core.S_OK
+        assert port_guest_mem.GuestMemSys.rd_u16(var_va) == 19u16
+        assert port_guest_mem.GuestMemSys.rd_u32(var_va + 8u64) == 12u32
+        t_wr_wstr(wname, "szMachineNameEnglish")
+        assert low_i32(t_com(mut st, sys_c, 8u64, t_a3(sys_c, wname, var_va)).rax) == win32_abi_core.E_OUTOFMEMORY
+        let _ = t_com(mut st, sys_c, 2u64, t_a1(sys_c))
+        let _ = t_com(mut st, root, 2u64, t_a1(root))
+
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            assert low_i32(t_com(mut st, prov, 3u64, t_a2(prov, init_p)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, prov, 4u64, t_a2(prov, out_r)).rax) == win32_abi_core.S_OK
+            let r2 = port_guest_mem.GuestMemSys.rd_u64(out_r)
+            t_wr_wstr(wname, "DxDiag_SystemInfo")
+            assert low_i32(t_com(mut st, r2, 5u64, t_a3(r2, wname, out_c)).rax) == win32_abi_core.S_OK
+            let s2 = port_guest_mem.GuestMemSys.rd_u64(out_c)
+            t_wr_wstr(wname, "szMachineNameEnglish")
+            assert low_i32(t_com(mut st, s2, 8u64, t_a3(s2, wname, var_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u16(var_va) == 8u16
+            let bstr = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+            assert guest_rd_wstr(bstr, 64u64) == .Some("TEST-HOST")
+            let _ = t_com(mut st, s2, 2u64, t_a1(s2))
+
+            t_wr_wstr(wname, "DxDiag_DisplayDevices.0")
+            assert low_i32(t_com(mut st, r2, 5u64, t_a3(r2, wname, out_c)).rax) == win32_abi_core.S_OK
+            let d0 = port_guest_mem.GuestMemSys.rd_u64(out_c)
+            t_wr_wstr(wname, "bDDAccelerationEnabled")
+            assert low_i32(t_com(mut st, d0, 8u64, t_a3(d0, wname, var_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u16(var_va) == 11u16
+            assert port_guest_mem.GuestMemSys.rd_u16(var_va + 8u64) == 0xFFFFu16
+            let _ = t_com(mut st, d0, 2u64, t_a1(d0))
+
+            t_wr_wstr(wname, "DxDiag_DirectSound.DxDiag_SoundDevices.0")
+            assert low_i32(t_com(mut st, r2, 5u64, t_a3(r2, wname, out_c)).rax) == win32_abi_core.S_OK
+            let snd = port_guest_mem.GuestMemSys.rd_u64(out_c)
+            let _ = t_com(mut st, snd, 2u64, t_a1(snd))
+            let _ = t_com(mut st, r2, 2u64, t_a1(r2))
+        }
+        let _ = t_com(mut st, prov, 2u64, t_a1(prov))
+        let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+        assert low_i32(t_exp(mut st, DLL_DXDIAGN, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+    }
+}
+
+// 7. dxtrans.dll
+
+test "gfx1 dxtrans pixel ops and com exports" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        defer st.destroy()
+        let dst = buf + 1u64 // intentionally unaligned (+1)
+        let src = buf + 0x41u64
+        let val = buf + 0x81u64
+        let _ = guest_wr_u32(dst, 0xFF00_00FFu32) // opaque blue
+        let _ = guest_wr_u32(val, 0x8080_0000u32) // half red premul
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXConstOverArray@@YAXPEAVDXPMSAMPLE@@AEBV1@K@Z", t_a3(dst, val, 1u64))
+        let r0 = guest_rd_u32(dst) ?? 0u32
+        assert ((r0 >> 24u32) & 0xFFu32) == 0xFFu32
+        assert ((r0 >> 16u32) & 0xFFu32) == 0x80u32
+        let _ = guest_wr_u32(dst, 0x0000_0000u32)
+        let _ = guest_wr_u32(val, 0xFF11_2233u32)
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXConstUnderArray@@YAXPEAVDXPMSAMPLE@@AEBV1@K@Z", t_a3(dst, val, 1u64))
+        assert guest_rd_u32(dst) == .Some(0xFF11_2233u32)
+        let _ = guest_wr_u32(src, 0xFFAA_BBCCu32)
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXOverArray@@YAXPEAVDXPMSAMPLE@@PEBV1@K@Z", t_a3(dst, src, 1u64))
+        assert guest_rd_u32(dst) == .Some(0xFFAA_BBCCu32)
+        let _ = guest_wr_u32(src, 0xFF44_5566u32)
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXOverArrayMMX@@YAXPEAVDXPMSAMPLE@@PEBV1@K@Z", t_a3(dst, src, 1u64))
+        assert guest_rd_u32(dst) == .Some(0xFF44_5566u32)
+
+        let desc = buf + 0x100u64
+        let _ = guest_wr_u64(desc, dst)
+        let _ = guest_wr_u32(desc + 8u64, 1u32)
+        let _ = guest_wr_u32(desc + 20u64, 0x0002_0005u32) // RGB565
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXDitherArray@@YAXPEBUDXDITHERDESC@@@Z", t_a1(desc))
+        let _ = guest_wr_u32(desc + 20u64, 0x0002_0004u32) // RGB555
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXDitherArray@@YAXPEBUDXDITHERDESC@@@Z", t_a1(desc))
+        let _ = guest_wr_u32(dst, 0x40FF_FFFFu32)
+        let _ = guest_wr_u32(desc + 20u64, 0x0003_0006u32) // ARGB1555
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXDitherArray@@YAXPEBUDXDITHERDESC@@@Z", t_a1(desc))
+        assert ((guest_rd_u32(dst) ?? 1u32) >> 24u32) == 0u32
+        let _ = guest_wr_u32(desc + 20u64, 0x0002_0002u32) // RGB32
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXDitherArray@@YAXPEBUDXDITHERDESC@@@Z", t_a1(desc))
+        assert ((guest_rd_u32(dst) ?? 0u32) >> 24u32) == 0xFFu32
+
+        let _ = guest_wr_u32(src, 0x0000_0000u32)
+        let _ = guest_wr_u32(src + 4u64, 0xFFFF_FFFFu32)
+        let info = buf + 0x140u64
+        let _ = guest_wr_u16(info + 4u64, 0u16)
+        let _ = guest_wr_u8(info + 6u64, 128u8)
+        let _ = t_exp(mut st, DLL_DXTRANS, "?DXLinearInterpolateArray@@YAXPEBVDXBASESAMPLE@@PEAUDXLIMAPINFO@@PEAV1@K@Z", t_a4(src, info, dst, 1u64))
+        assert (guest_rd_u32(dst) ?? 0u32) == 0x8080_8080u32
+
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllCanUnloadNow", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllRegisterServer", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllUnregisterServer", t_a0()).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllEnumClassObjects", t_a3(0u64, 0u64, buf + 0x200u64)).rax) == win32_abi_core.E_POINTER
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllEnumClassObjects", t_a3(0u64, buf + 0x210u64, buf + 0x200u64)).rax) == win32_abi_core.S_FALSE
+        assert low_i32(t_exp(mut st, DLL_DXTRANS, "DllGetClassObject", t_a3(buf, buf, buf + 0x200u64)).rax) == win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+// 8. mf3216.dll
+
+test "gfx1 mf3216 emf wmf roundtrip and errors" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st = new()
+        defer st.destroy()
+        assert low_i32(t_exp(mut st, DLL_MF3216, "Mf3216DllInitialize", t_a0()).rax) == win32_abi_core.TRUE
+
+        // Build minimal WMF: 18B header + META_SETMAPMODE + META_RECTANGLE + META_SAVEDC + META_RESTOREDC + META_EOF
+        let wmf: Vec<u8> = Vec.new()
+        mf_push_u16(mut wmf, 1u16) // memory
+        mf_push_u16(mut wmf, 9u16) // header words
+        mf_push_u16(mut wmf, 0x0300u16)
+        mf_push_u32(mut wmf, 0u32) // patched total words
+        mf_push_u16(mut wmf, 0u16)
+        mf_push_u32(mut wmf, 7u32)
+        mf_push_u16(mut wmf, 0u16)
+        // META_SETMAPMODE (4 words)
+        mf_push_u32(mut wmf, 4u32)
+        mf_push_u16(mut wmf, META_SETMAPMODE)
+        mf_push_u16(mut wmf, 8u16)
+        // META_RECTANGLE (7 words)
+        mf_push_u32(mut wmf, 7u32)
+        mf_push_u16(mut wmf, META_RECTANGLE)
+        mf_push_u16(mut wmf, 50u16)
+        mf_push_u16(mut wmf, 60u16)
+        mf_push_u16(mut wmf, 10u16)
+        mf_push_u16(mut wmf, 20u16)
+        // META_SAVEDC (3 words)
+        mf_push_u32(mut wmf, 3u32)
+        mf_push_u16(mut wmf, META_SAVEDC)
+        // META_RESTOREDC (4 words)
+        mf_push_u32(mut wmf, 4u32)
+        mf_push_u16(mut wmf, META_RESTOREDC)
+        mf_push_u16(mut wmf, 0xFFFFu16)
+        // META_EOF (3 words)
+        mf_push_u32(mut wmf, 3u32)
+        mf_push_u16(mut wmf, META_EOF)
+        mf_put_u32(mut wmf, 6u64, (wmf.len() / 2u64).to_u32())
+
+        let wmf_va = buf
+        let emf_va = buf + 0x1000u64
+        let wmf2_va = buf + 0x2000u64
+        assert guest_wr_bytes(wmf_va, wmf.view_of())
+
+        let need_emf = low_u32(t_exp(mut st, DLL_MF3216, "ConvertMetaFile16To32", t_a4(wmf.len(), wmf_va, 0u64, 0u64)).rax)
+        assert need_emf > 108u32
+        assert low_u32(t_exp(mut st, DLL_MF3216, "ConvertMetaFile16To32", t_a4(wmf.len(), wmf_va, 16u64, emf_va)).rax) == 0u32
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+        let got_emf = low_u32(t_exp(mut st, DLL_MF3216, "ConvertMetaFile16To32", t_a4(wmf.len(), wmf_va, need_emf.to_u64(), emf_va)).rax)
+        assert got_emf == need_emf
+        assert port_guest_mem.GuestMemSys.rd_u32(emf_va) == EMR_HEADER
+        assert port_guest_mem.GuestMemSys.rd_u32(emf_va + 40u64) == ENHMETA_SIGNATURE
+        assert port_guest_mem.GuestMemSys.rd_u32(emf_va + 48u64) == got_emf
+
+        let need_wmf = low_u32(t_exp(mut st, DLL_MF3216, "ConvertEnhMetaFileToMetaFile16", t_a4(emf_va, 0u64, 0u64, 8u64)).rax)
+        assert need_wmf >= 24u32
+        assert low_u32(t_exp(mut st, DLL_MF3216, "ConvertEmfToWmf", t_a4(emf_va, 8u64, wmf2_va, 8u64)).rax) == 0u32
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+        let got_wmf = low_u32(t_exp(mut st, DLL_MF3216, "ConvertEmfToWmf", t_a4(emf_va, need_wmf.to_u64(), wmf2_va, 8u64)).rax)
+        assert got_wmf == need_wmf
+        assert port_guest_mem.GuestMemSys.rd_u16(wmf2_va) == 1u16
+        assert port_guest_mem.GuestMemSys.rd_u16(wmf2_va + 2u64) == 9u16
+        assert port_guest_mem.GuestMemSys.rd_u16(wmf2_va + 4u64) == 0x0300u16
+
+        // Invalid input & null input
+        assert low_u32(t_exp(mut st, DLL_MF3216, "ConvertEmfToWmf", t_a0()).rax) == 0u32
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_PARAMETER
+        assert low_u32(t_exp(mut st, DLL_MF3216, "ConvertEmfToWmf", t_a4(wmf_va, 0u64, 0u64, 8u64)).rax) == 0u32
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_DATA
+    }
+}
+
+// 9. dcomp.dll device, visual, animation, trigger, ordinals, MMCSS
+
+test "gfx1 dcomp device visual anim trigger and ordinals" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let st_u = new()
+        assert low_i32(t_exp(mut st_u, DLL_DCOMP, "DwmEnableMMCSS", t_a1(0u64)).rax) == win32_abi_core.S_OK
+        assert low_i32(t_exp(mut st_u, DLL_DCOMP, "DwmEnableMMCSS", t_a1(1u64)).rax) == HRESULT_ERROR_NOT_SUPPORTED
+        assert low_i32(t_ord(mut st_u, DLL_DCOMP, 1040u16, t_a1(buf)).rax) == win32_abi_core.STATUS_NOT_IMPLEMENTED
+        assert low_i32(t_ord(mut st_u, DLL_DCOMP, 1031u16, t_a3(buf, 0u64, 0u64)).rax) == HRESULT_FROM_NT_PRESENT_OCCLUDED
+        st_u.destroy()
+
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64, has_clock: true })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DwmEnableMMCSS", t_a1(1u64)).rax) == win32_abi_core.S_OK
+            let out_h = buf
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1040u16, t_a1(out_h)).rax) == 0i32
+            assert port_guest_mem.GuestMemSys.rd_u64(out_h) == 0xCAFEu64
+            std.sync.Shared.with_mutex(mock) { s =>
+                assert s.last_mmcss == 1i32
+                assert s.last_shared_res_type == MIL_RESOURCE_TYPE_VISUAL
+            }
+            let stats = buf + 0x40u64
+            let min_fl = buf + 0x80u64
+            let max_fl = buf + 0x84u64
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1031u16, t_a3(stats, min_fl, max_fl)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(min_fl) == 0xB000u32
+            assert port_guest_mem.GuestMemSys.rd_u32(max_fl) == 0xC000u32
+
+            // #1017 create device -> QI DEV2/DEV3
+            let gva = buf + 0x100u64
+            let out1 = buf + 0x120u64
+            let _ = guest_wr_guid(gva, IID_IDCOMPOSITION_DEVICE)
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1017u16, t_a3(0u64, gva, out1)).rax) == win32_abi_core.S_OK
+            let dev1 = port_guest_mem.GuestMemSys.rd_u64(out1)
+            let _ = guest_wr_guid(gva, IID_IDCOMPOSITION_DESKTOP_DEVICE_PARTNER)
+            assert low_i32(t_com(mut st, dev1, 0u64, t_a3(dev1, gva, out1)).rax) == win32_abi_core.S_OK
+            let dev2 = port_guest_mem.GuestMemSys.rd_u64(out1)
+            let _ = guest_wr_guid(gva, IID_IDCOMPOSITION_DEVICE3)
+            assert low_i32(t_com(mut st, dev1, 0u64, t_a3(dev1, gva, out1)).rax) == win32_abi_core.S_OK
+            let dev3 = port_guest_mem.GuestMemSys.rd_u64(out1)
+
+            // Target, visuals, animation, blur effect, commit
+            assert low_i32(t_com(mut st, dev1, 6u64, t_a4(dev1, 0x200u64, 1u64, out1)).rax) == win32_abi_core.S_OK
+            let tgt = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, dev1, 7u64, t_a2(dev1, out1)).rax) == win32_abi_core.S_OK
+            let v_root = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, dev1, 7u64, t_a2(dev1, out1)).rax) == win32_abi_core.S_OK
+            let v_child = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, v_root, 4u64, t_axmm(v_root, 0u64, 0u64, 0u64, 0u64, f32b(12.5f32), 0u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, v_root, 6u64, t_axmm(v_root, 0u64, 0u64, 0u64, 0u64, 0x7FC0_0000u64, 0u64, 0u64)).rax) == win32_abi_core.E_INVALIDARG
+            assert low_i32(t_com(mut st, v_root, 16u64, t_a4(v_root, v_child, 1u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, v_root, 17u64, t_a2(v_root, v_child)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, v_root, 16u64, t_a4(v_root, v_child, 1u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, dev1, 25u64, t_a2(dev1, out1)).rax) == win32_abi_core.S_OK
+            let anim = port_guest_mem.GuestMemSys.rd_u64(out1)
+            let stk = buf + 0x200u64
+            port_guest_mem.GuestMemSys.wr_u64(stk + WIN64_STACK_ARG_OFFSET, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + WIN64_STACK_ARG_OFFSET + 8u64, 0u64)
+            let a_cub = Win64Args.from_regs_xmm(anim, 0u64, 0u64, 0u64, stk, 0u64, f64b(0.0f64), f32b(1.0f32), f32b(2.0f32))
+            assert low_i32(t_com(mut st, anim, 5u64, a_cub).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, anim, 8u64, t_axmm(anim, 0u64, 0u64, 0u64, 0u64, f64b(1.0f64), f32b(3.0f32), 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, anim, 3u64, t_a1(anim)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, dev3, 24u64, t_a2(dev3, out1)).rax) == win32_abi_core.S_OK
+            let blur = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, v_root, 10u64, t_a2(v_root, blur)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, tgt, 3u64, t_a2(tgt, v_root)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, dev1, 3u64, t_a1(dev1)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, dev1, 5u64, t_a2(dev1, stats)).rax) == win32_abi_core.S_OK
+            std.sync.Shared.with_mutex(mock) { s =>
+                assert s.composed_frames == 1u32
+                assert s.confirmed_frame_id >= 1u64
+            }
+
+            // CAnimationTrigger via partner slots 27..29
+            let _ = guest_wr_guid(gva, IID_IDCOMPOSITION_ANIMATION_TRIGGER)
+            assert low_i32(t_com(mut st, dev2, 27u64, t_a3(dev2, gva, out1)).rax) == win32_abi_core.S_OK
+            let trig = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, dev2, 28u64, t_a3(dev2, trig, out_h)).rax) == win32_abi_core.S_OK
+            let th = port_guest_mem.GuestMemSys.rd_u64(out_h)
+            assert low_i32(t_com(mut st, dev2, 29u64, t_a4(dev2, th, gva, out1)).rax) == win32_abi_core.S_OK
+            let trig2 = port_guest_mem.GuestMemSys.rd_u64(out1)
+            let tv_va = buf + 0x160u64
+            port_guest_mem.GuestMemSys.wr_u64(tv_va, 2_000_000u64)
+            assert low_i32(t_com(mut st, trig, 3u64, t_a2(trig, tv_va)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, anim, 9u64, t_a2(anim, trig2)).rax) == win32_abi_core.S_OK
+
+            // Shared visuals: #1041 -> #1038 -> SetRoot + cycle rejection, #1039
+            let out_sv = buf + 0x140u64
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1041u16, t_a3(dev1, out_sv, out_h)).rax) == win32_abi_core.S_OK
+            let sv = port_guest_mem.GuestMemSys.rd_u64(out_sv)
+            let sh = port_guest_mem.GuestMemSys.rd_u64(out_h)
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1038u16, t_a2(sh, out1)).rax) == win32_abi_core.S_OK
+            let stgt = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, stgt, 3u64, t_a2(stgt, sv)).rax) == win32_abi_core.E_INVALIDARG
+            assert low_i32(t_com(mut st, stgt, 3u64, t_a2(stgt, v_child)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, stgt, 3u64, t_a2(stgt, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_ord(mut st, DLL_DCOMP, 1039u16, t_a3(dev1, out_sv, out1)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sv) != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(out1) != 0u64
+            assert low_i32(t_com(mut st, v_root, 18u64, t_a1(v_root)).rax) == win32_abi_core.S_OK
+            let _ = t_com(mut st, dev3, 2u64, t_a1(dev3))
+            let _ = t_com(mut st, dev2, 2u64, t_a1(dev2))
+            let _ = t_com(mut st, dev1, 2u64, t_a1(dev1))
+        }
+    }
+}
+
+// 10. dcomp.dll WinRT Windows.UI.Composition & IClosable
+
+test "gfx1 dcomp winrt composition and closable" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { next_alloc: buf + 0x4000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let h_bad = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "Windows.Unknown") }
+        let h_cls = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "Windows.UI.Composition.Compositor") }
+        let h_k1 = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "Scale") }
+        let h_k2 = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "Flag") }
+        let h_km = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "Missing") }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            let out1 = buf
+            let gva = buf + 0x20u64
+            let val_va = buf + 0x40u64
+            let stat_va = buf + 0x48u64
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DllGetActivationFactory", t_a2(h_bad, out1)).rax) == win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DllGetActivationFactory", t_a2(h_cls, out1)).rax) == win32_abi_core.S_OK
+            let af = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, af, 6u64, t_a2(af, out1)).rax) == win32_abi_core.S_OK
+            let comp = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, comp, 3u64, t_a3(comp, val_va, out1)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(val_va) >= 2u32
+            assert low_i32(t_com(mut st, comp, 4u64, t_a2(comp, out1)).rax) == win32_abi_core.S_OK
+            let rcn = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert std.sync.Shared.with_mutex(mock) { s => s.hstrings.get_cloned(rcn) } == .Some("Windows.UI.Composition.Compositor")
+            assert low_i32(t_com(mut st, comp, 5u64, t_a2(comp, val_va)).rax) == win32_abi_core.S_OK
+
+            // Brush + InsetClip + Bezier + PropertySet/2
+            assert low_i32(t_com(mut st, comp, 8u64, t_a3(comp, 0xFF11_2233u64, out1)).rax) == win32_abi_core.S_OK
+            let brush = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, brush, 6u64, t_a2(brush, val_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(val_va) == 0xFF11_2233u32
+
+            let stk = buf + 0x100u64
+            port_guest_mem.GuestMemSys.wr_u64(stk + WIN64_STACK_ARG_OFFSET, f32b(4.0f32)) // bottom
+            port_guest_mem.GuestMemSys.wr_u64(stk + WIN64_STACK_ARG_OFFSET + 8u64, out1)
+            let a_ins = Win64Args.from_regs_xmm(comp, 0u64, 0u64, 0u64, stk, 0u64, f32b(1.0f32), f32b(2.0f32), f32b(3.0f32))
+            assert low_i32(t_com(mut st, comp, 16u64, a_ins).rax) == win32_abi_core.S_OK
+            let clip = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, clip, 6u64, t_a2(clip, val_va)).rax) == win32_abi_core.S_OK
+            assert t_near(t_rd_f32(val_va), 4.0f32, 0.001f32) // bottom
+            assert low_i32(t_com(mut st, clip, 9u64, t_axmm(clip, 0u64, 0u64, 0u64, 0u64, f32b(9.0f32), 0u64, 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, clip, 8u64, t_a2(clip, val_va)).rax) == win32_abi_core.S_OK
+            assert t_near(t_rd_f32(val_va), 9.0f32, 0.001f32)
+
+            assert low_i32(t_com(mut st, comp, 10u64, t_a4(comp, 0x1111u64, 0x2222u64, out1)).rax) == win32_abi_core.S_OK
+            let bez = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, bez, 6u64, t_a2(bez, val_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(val_va) == 0x1111u64
+
+            assert low_i32(t_com(mut st, comp, 18u64, t_a2(comp, out1)).rax) == win32_abi_core.S_OK
+            let props = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, props, 10u64, t_axmm(props, h_k1, 0u64, 0u64, 0u64, 0u64, f32b(2.5f32), 0u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, props, 18u64, t_a4(props, h_k1, val_va, stat_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(stat_va) == 0u32
+            assert t_near(t_rd_f32(val_va), 2.5f32, 0.001f32)
+            assert low_i32(t_com(mut st, props, 14u64, t_a4(props, h_k1, val_va, stat_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(stat_va) == 1u32 // type mismatch
+            assert low_i32(t_com(mut st, props, 18u64, t_a4(props, h_km, val_va, stat_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(stat_va) == 2u32 // not found
+            let _ = guest_wr_guid(gva, IID_ICOMPOSITION_PROPERTY_SET2)
+            assert low_i32(t_com(mut st, props, 0u64, t_a3(props, gva, out1)).rax) == win32_abi_core.S_OK
+            let props2 = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, props2, 6u64, t_a3(props2, h_k2, 1u64)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, props2, 7u64, t_a4(props2, h_k2, val_va, stat_va)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(stat_va) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u8(val_va) == 1u8
+
+            // ICompositionObject & IClosable
+            let _ = guest_wr_guid(gva, IID_ICOMPOSITION_OBJECT)
+            assert low_i32(t_com(mut st, brush, 0u64, t_a3(brush, gva, out1)).rax) == win32_abi_core.S_OK
+            let cobj = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, cobj, 6u64, t_a2(cobj, out1)).rax) == win32_abi_core.S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(out1) == comp
+            let _ = guest_wr_guid(gva, IID_ICLOSABLE)
+            assert low_i32(t_com(mut st, brush, 0u64, t_a3(brush, gva, out1)).rax) == win32_abi_core.S_OK
+            let cl = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_i32(t_com(mut st, cl, 6u64, t_a1(cl)).rax) == win32_abi_core.S_OK
+            assert low_i32(t_com(mut st, brush, 6u64, t_a2(brush, val_va)).rax) == RO_E_CLOSED
+        }
+    }
+}
+
+// 11. dcomp.dll fx65 wire (17763 + 14393 RS1), compile, and traverse
+
+test "gfx1 dcomp fx65 wire compile and traverse" {
+    provide { port_guest_mem.GuestMemSys, Gfx1Host.Unavailable } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let vt_gfx = buf + 0x0F00u64
+        let vt_eff = buf + 0x1000u64
+        let vt_src = buf + 0x1100u64
+        let vt_pv = buf + 0x1200u64
+        port_guest_mem.GuestMemSys.wr_u64(vt_gfx + 0u64, MOCK_FN_FX_QI)
+        port_guest_mem.GuestMemSys.wr_u64(vt_gfx + 8u64, MOCK_FN_FX_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(vt_gfx + 16u64, MOCK_FN_FX_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_gfx + 48u64, MOCK_FN_FX_GETNAME)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 0u64, MOCK_FN_FX_QI)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 8u64, MOCK_FN_FX_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 16u64, MOCK_FN_FX_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 24u64, MOCK_FN_FX_GETID)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 48u64, MOCK_FN_FX_GETPROP)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 56u64, MOCK_FN_FX_GETSRC)
+        port_guest_mem.GuestMemSys.wr_u64(vt_eff + 64u64, MOCK_FN_FX_GETSRCCNT)
+        port_guest_mem.GuestMemSys.wr_u64(vt_src + 0u64, MOCK_FN_FX_QI)
+        port_guest_mem.GuestMemSys.wr_u64(vt_src + 8u64, MOCK_FN_FX_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(vt_src + 16u64, MOCK_FN_FX_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_src + 48u64, MOCK_FN_FX_GETNAME)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 0u64, MOCK_FN_FX_QI)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 8u64, MOCK_FN_FX_ADDREF)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 16u64, MOCK_FN_FX_RELEASE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 48u64, MOCK_FN_PV_TYPE)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 12u64 * 8u64, MOCK_FN_PV_U32)
+        port_guest_mem.GuestMemSys.wr_u64(vt_pv + 15u64 * 8u64, MOCK_FN_PV_F32)
+
+        let obj_gfx = buf + 0x12F0u64
+        let obj_eff = buf + 0x1300u64
+        let obj_src = buf + 0x1310u64
+        let obj_pv_f = buf + 0x1320u64
+        let obj_pv_o = buf + 0x1330u64
+        let obj_pv_b = buf + 0x1340u64
+        port_guest_mem.GuestMemSys.wr_u64(obj_gfx, vt_gfx)
+        port_guest_mem.GuestMemSys.wr_u64(obj_eff, vt_eff)
+        port_guest_mem.GuestMemSys.wr_u64(obj_src, vt_src)
+        port_guest_mem.GuestMemSys.wr_u64(obj_pv_f, vt_pv)
+        port_guest_mem.GuestMemSys.wr_u64(obj_pv_o, vt_pv)
+        port_guest_mem.GuestMemSys.wr_u64(obj_pv_b, vt_pv)
+
+        let mock = std.sync.Shared.new_mutex(MockState {
+            next_alloc: buf + 0x4000u64
+            fx_gfx_obj: obj_gfx
+            fx_eff_obj: obj_eff
+            fx_src_obj: obj_src
+            fx_pv_f32_obj: obj_pv_f
+            fx_pv_opt_obj: obj_pv_o
+            fx_pv_brd_obj: obj_pv_b
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let h_src = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "SOURCE") }
+        let h_an = std.sync.Shared.with_mutex(mock) { mut s => mk_hstr(mut s, "blur.bluramount") }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfxHost(move mref) } {
+            let st = new()
+            defer st.destroy()
+            // 17763 wire roundtrip
+            let w17 = t_build_fx_blur_wire(false, true)
+            let wva = buf
+            assert guest_wr_bytes(wva, w17.view_of())
+            let out1 = buf + 0x200u64
+            let out2 = buf + 0x208u64
+            let idx_va = buf + 0x210u64
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DeserializeEffectDescription", t_a3(wva, w17.len(), out1)).rax) == win32_abi_core.S_OK
+            let d1 = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert low_u32(t_com(mut st, d1, 2u64, t_a1(d1)).rax) == 1u32
+            assert low_u32(t_com(mut st, d1, 4u64, t_a1(d1)).rax) == 1u32
+            assert low_u32(t_com(mut st, d1, 6u64, t_a1(d1)).rax) == 1u32
+            assert low_u32(t_com(mut st, d1, 14u64, t_a1(d1)).rax) == 1u32
+            assert low_u8(t_com(mut st, d1, 8u64, t_a3(d1, h_an, idx_va)).rax) == 1u8
+            assert low_u8(t_com(mut st, d1, 9u64, t_a3(d1, h_src, idx_va)).rax) == 1u8
+            assert low_u8(t_com(mut st, d1, 18u64, t_a1(d1)).rax) == 1u8
+            assert low_u32(t_com(mut st, d1, 17u64, t_a1(d1)).rax) != 0u32
+            assert low_i32(t_com(mut st, d1, 15u64, t_a2(d1, out2)).rax) == win32_abi_core.S_OK
+            let wstr = port_guest_mem.GuestMemSys.rd_u64(out2)
+            let wptr = t_com(mut st, wstr, 2u64, t_a1(wstr)).rax
+            let gtxt = guest_rd_cstr(wptr, 256u64) ?? ""
+            assert gtxt.contains("GaussianBlur")
+            let _ = t_com(mut st, wstr, 1u64, t_a1(wstr))
+
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "SerializeEffectDescription", t_a2(d1, out2)).rax) == win32_abi_core.S_OK
+            let ser = port_guest_mem.GuestMemSys.rd_u64(out2)
+            let slen = t_com(mut st, ser, 2u64, t_a1(ser)).rax
+            let sptr = t_com(mut st, ser, 3u64, t_a1(ser)).rax
+            assert slen == w17.len()
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DeserializeEffectDescription", t_a3(sptr, slen, out2)).rax) == win32_abi_core.S_OK
+            let d1b = port_guest_mem.GuestMemSys.rd_u64(out2)
+            assert low_u8(t_com(mut st, d1, 16u64, t_a2(d1, d1b)).rax) == 1u8
+            let _ = t_com(mut st, d1b, 1u64, t_a1(d1b))
+            let _ = t_com(mut st, ser, 1u64, t_a1(ser))
+
+            // Compile 17763 (sret slot 3, ShaderStats NaNs slot 11)
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "CompileEffectDescription", t_a2(d1, out2)).rax) == win32_abi_core.S_OK
+            let c1 = port_guest_mem.GuestMemSys.rd_u64(out2)
+            assert low_u32(t_com(mut st, c1, 2u64, t_a1(c1)).rax) == 1u32
+            assert t_com(mut st, c1, 3u64, t_a3(c1, buf + 0x300u64, 0u64)).rax == 0u64
+            let sstats = t_com(mut st, c1, 11u64, t_a1(c1)).rax
+            assert sstats != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(sstats + 12u64) == 0xFFC0_0000u32
+            let _ = t_com(mut st, c1, 1u64, t_a1(c1))
+            let _ = t_com(mut st, d1, 1u64, t_a1(d1))
+
+            // 14393 RS1 wire roundtrip + compile
+            let wrs = t_build_fx_blur_wire(true, false)
+            assert guest_wr_bytes(wva, wrs.view_of())
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "DeserializeEffectDescription", t_a3(wva, wrs.len(), out1)).rax) == win32_abi_core.S_OK
+            let dr = port_guest_mem.GuestMemSys.rd_u64(out1)
+            let xf = buf + 0x320u64
+            let _ = t_com(mut st, dr, 6u64, t_a3(dr, 0u64, xf))
+            assert t_near(t_rd_f32(xf), 1.0f32, 0.001f32)
+            assert t_near(t_rd_f32(xf + 12u64), 1.0f32, 0.001f32)
+            let bname = t_com(mut st, dr, 17u64, t_a2(dr, 0u64)).rax
+            assert guest_rd_cstr(bname, 32u64) == .Some("GaussianBlur")
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "CompileEffectDescription", t_a2(dr, out2)).rax) == win32_abi_core.S_OK
+            let cr = port_guest_mem.GuestMemSys.rd_u64(out2)
+            let pt = buf + 0x340u64
+            let ps = buf + 0x344u64
+            let _ = t_com(mut st, cr, 6u64, t_astk(cr, 0u64, 0u64, pt, buf + 0x380u64, [ps]))
+            assert port_guest_mem.GuestMemSys.rd_u32(pt) == 0xFFFF_FFFFu32
+            assert port_guest_mem.GuestMemSys.rd_u32(ps) == 0xFFFF_FFFFu32
+            let _ = t_com(mut st, cr, 1u64, t_a1(cr))
+            let _ = t_com(mut st, dr, 1u64, t_a1(dr))
+
+            // CreateEffectDescription null/invalid + mock GaussianBlur traversal
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "CreateEffectDescription", t_a3(0u64, 0u64, 0u64)).rax) == win32_abi_core.E_POINTER
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "CreateEffectDescription", t_a3(0u64, 0u64, out1)).rax) == win32_abi_core.E_INVALIDARG
+            assert low_i32(t_exp(mut st, DLL_DCOMP, "CreateEffectDescription", t_a3(obj_gfx, 0u64, out1)).rax) == win32_abi_core.S_OK
+            let dt = port_guest_mem.GuestMemSys.rd_u64(out1)
+            assert dt != 0u64
+            assert low_u32(t_com(mut st, dt, 4u64, t_a1(dt)).rax) == 1u32
+            assert low_u8(t_com(mut st, dt, 18u64, t_a1(dt)).rax) == 1u8
+            let _ = t_com(mut st, dt, 1u64, t_a1(dt))
+        }
+    }
+}

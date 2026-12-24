@@ -1,0 +1,1060 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dcomp/fx65.rs and
+// crates/win32-rt/src/misc/dcomp/fx65/{compiled,rs1}.rs (LGPL-2.1-or-later
+// package `win32_t3_gfx_1`; `wuceffects.dll` 17763.9020 and `dcomp.dll`
+// 10.0.14393.1378 ABIs).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `dcomp.dll` `fx65` runtime: `CreateEffectDescription`,
+/// `SerializeEffectDescription`, `DeserializeEffectDescription`,
+/// `CompileEffectDescription`, `IEffectDescription` (17763 19-slot & 14393 RS1
+/// 18-slot), `ISerializedEffectDescription` (4-slot), `IWrappedString` (3-slot),
+/// and `ICompiledEffect` (17763 12-slot & 14393 RS1 11-slot).
+namespace win32_t3_gfx_1
+
+priv const FX_MAX_LIVE_OBJS: u64 = 1024u64
+
+@derive(Copy, Eq)
+priv enum FxRevision {
+    Dcomp14393
+    Wuc17763
+}
+
+priv struct FxNamedInput {
+    name: str
+    transform_node_index: i32
+    has_border: bool
+}
+
+@derive(Copy, Eq)
+priv struct FxSubgraphInput {
+    is_subgraph: bool
+    index: u32
+}
+
+priv struct FxSubgraph {
+    node_indices: Vec<u32>
+    inputs: Vec<FxSubgraphInput>
+    has_gaussian_blur: bool
+}
+
+@derive(Copy, Eq)
+priv struct FxNodeInput {
+    input_type: u32
+    index: u32
+}
+
+priv struct FxNode {
+    effect_type_idx: u32
+    subgraph_index: u32
+    inputs: Vec<FxNodeInput>
+    animatable_masks: Vec<u16>
+    raw_props: Vec<u8>
+}
+
+priv struct FxAnimProp {
+    name: str
+    node_index: u32
+    property_index: u32
+    expr_type: u32
+    mapping: u32
+}
+
+priv struct FxGraph {
+    revision: FxRevision
+    named_inputs: Vec<FxNamedInput>
+    subgraphs: Vec<FxSubgraph>
+    nodes: Vec<FxNode>
+    animatable_props: Vec<FxAnimProp>
+}
+
+priv struct FxDescObj {
+    refs: u32
+    face_va: u64
+    kind: u32
+    graph: FxGraph
+}
+
+@derive(Copy)
+priv struct FxBufObj {
+    refs: u32
+    face_va: u64
+    buf_va: u64
+    buf_len: u32
+}
+
+priv struct FxCompiledObj {
+    refs: u32
+    face_va: u64
+    kind: u32
+    inputs: Vec<FxSubgraphInput>
+}
+
+// ---------------------------------------------------------------------------
+// Node validation, hash, graph telemetry string, equivalence
+// ---------------------------------------------------------------------------
+
+priv fn fx_validate_node(node: FxNode) -> bool {
+    let spec = FX_EFFECT_TYPES[node.effect_type_idx.to_u64()]
+    if !fx_input_count_accepts(spec.input_count, node.inputs.len().to_u32()) { return false }
+    for i in 0u64..node.inputs.len() {
+        if !fx_input_type_accepts(spec.input_type, node.inputs[i].input_type) { return false }
+    }
+    if node.raw_props.len() != spec.props_struct_size.to_u64()
+        || node.animatable_masks.len() != spec.props_len.to_u64()
+    { return false }
+    let rp = node.raw_props.view_of()
+    for i in 0u64..spec.props_len.to_u64() {
+        let meta = FX_EFFECT_PROPS[spec.props_start.to_u64() + i]
+        if !(meta.bounds is .None) {
+            let off = meta.offset.to_u64()
+            if off + 4u64 > rp.len() { return false }
+            let fv = std.f32.from_bits(std.bytes.load_u32_le(rp, off))
+            if fx_bounds_out_of_range(meta.bounds, fv) { return false }
+        }
+    }
+    match spec.validator {
+        .None => true
+        .AffineTransform2D => {
+            if node.inputs.is_empty() { return false }
+            let t = node.inputs[0u64].input_type
+            t == FX_INPUT_NAMED || t == FX_INPUT_SUBGRAPH
+        }
+        .Blend => {
+            if rp.len() < 4u64 { return false }
+            let mode = std.bytes.load_u32_le(rp, 0u64)
+            mode < 26u32 && ((0x03FF_FFEFu32 >> mode) & 1u32) != 0u32
+        }
+        .Border => {
+            if rp.len() < 8u64 || node.inputs.is_empty() { return false }
+            let ex = std.bytes.load_u32_le(rp, 0u64)
+            let ey = std.bytes.load_u32_le(rp, 4u64)
+            ex < 3u32 && ey < 3u32 && node.inputs[0u64].input_type == FX_INPUT_NAMED
+        }
+        .ColorMatrix => {
+            if rp.len() < 84u64 { return false }
+            let am = std.bytes.load_u32_le(rp, 80u64)
+            am >= 1u32 && am <= 3u32
+        }
+        .Composite => {
+            if rp.len() < 4u64 { return false }
+            let mode = std.bytes.load_u32_le(rp, 0u64)
+            mode < 13u32 && ((0x17FFu32 >> mode) & 1u32) != 0u32
+        }
+        .GaussianBlur => {
+            if rp.len() < 12u64 { return false }
+            std.bytes.load_u32_le(rp, 8u64) <= 1u32
+        }
+        .Sepia => {
+            if rp.len() < 8u64 { return false }
+            let am = std.bytes.load_u32_le(rp, 4u64)
+            am >= 1u32 && am <= 3u32
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fx_mix_hash(h: u32, fnv_lo: u32) -> u32 {
+    let mix = fnv_lo + 0x9E37_79B9u32 + (h << 6u32) + (h >> 2u32)
+    h ^ mix
+}
+
+priv fn fx_compute_hash(g: FxGraph) -> u32 {
+    let h: u32 = 0x811C_9DC5u32
+    for i in 0u64..g.nodes.len() {
+        let cb = FX_EFFECT_TYPES[g.nodes[i].effect_type_idx.to_u64()].clsid.to_le_bytes()
+        let fnv: u64 = 0xCBF2_9CE4_8422_2325u64
+        for j in 0u64..4u64 {
+            fnv ^= cb[j].to_u64()
+            fnv = wrap_mul_u64(fnv, 0x0000_0100_0000_01B3u64)
+        }
+        h = fx_mix_hash(h, low_u32(fnv))
+    }
+    h
+}
+
+priv fn fx_has_blur(g: FxGraph) -> bool {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].effect_type_idx == FX_BLUR_TYPE_IDX { return true }
+    }
+    false
+}
+
+priv fn fx_append_graph_str(g: FxGraph, mut out: str, node_idx: u64, depth: u64) {
+    if depth > FX_MAX_EFFECT_NODES || node_idx >= g.nodes.len() { return }
+    let node = g.nodes[node_idx]
+    out.push(FX_EFFECT_TYPES[node.effect_type_idx.to_u64()].fragment_name)
+    out.push("(")
+    for i in 0u64..node.inputs.len() {
+        if i > 0u64 { out.push(";") }
+        let inp = node.inputs[i]
+        if inp.input_type == FX_INPUT_NONE {
+            out.push("None")
+        } else if inp.input_type == FX_INPUT_NODE {
+            fx_append_graph_str(g, mut out, inp.index.to_u64(), depth + 1u64)
+        } else if inp.input_type == FX_INPUT_NAMED {
+            std.text.push_u64(mut out, inp.index.to_u64())
+        } else if inp.input_type == FX_INPUT_SUBGRAPH {
+            let sgi = inp.index.to_u64()
+            if sgi < g.subgraphs.len() {
+                let sg = g.subgraphs[sgi]
+                if !sg.node_indices.is_empty() {
+                    let last = sg.node_indices[sg.node_indices.len() - 1u64].to_u64()
+                    fx_append_graph_str(g, mut out, last, depth + 1u64)
+                }
+            }
+        }
+    }
+    out.push(")")
+}
+
+priv fn fx_format_graph_string(g: FxGraph) -> Vec<u8> {
+    let s: str = ""
+    if !g.nodes.is_empty() {
+        fx_append_graph_str(g, mut s, g.nodes.len() - 1u64, 0u64)
+    }
+    let raw: [u8] = s
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len() + 1u64)
+    for i in 0u64..raw.len() { bytes.push(raw[i]) }
+    bytes.push(0u8)
+    move bytes
+}
+
+priv fn fx_is_equivalent(a: FxGraph, b: FxGraph) -> bool {
+    if a.nodes.len() != b.nodes.len()
+        || a.animatable_props.len() != b.animatable_props.len()
+        || a.named_inputs.len() != b.named_inputs.len()
+    { return false }
+    for i in 0u64..a.nodes.len() {
+        let na = a.nodes[i]
+        let nb = b.nodes[i]
+        if na.subgraph_index != nb.subgraph_index || na.effect_type_idx != nb.effect_type_idx
+            || na.inputs.len() != nb.inputs.len()
+            || na.raw_props.len() != nb.raw_props.len()
+            || na.animatable_masks.len() != nb.animatable_masks.len()
+        { return false }
+        for j in 0u64..na.inputs.len() { if na.inputs[j] != nb.inputs[j] { return false } }
+        for j in 0u64..na.raw_props.len() { if na.raw_props[j] != nb.raw_props[j] { return false } }
+        for j in 0u64..na.animatable_masks.len() { if na.animatable_masks[j] != nb.animatable_masks[j] { return false } }
+    }
+    for i in 0u64..a.animatable_props.len() {
+        let pa = a.animatable_props[i]
+        let pb = b.animatable_props[i]
+        if pa.node_index != pb.node_index || pa.property_index != pb.property_index
+            || pa.expr_type != pb.expr_type || pa.mapping != pb.mapping
+        { return false }
+    }
+    for i in 0u64..a.named_inputs.len() {
+        if a.named_inputs[i].transform_node_index != b.named_inputs[i].transform_node_index { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Wire serialization & deserialization (17763 + 14393 RS1)
+// ---------------------------------------------------------------------------
+
+priv fn fx_push_utf16(mut out: Vec<u8>, s: str, max_units: u64) -> bool {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    if units.len() > max_units { return false }
+    mf_push_u32(mut out, units.len().to_u32())
+    for i in 0u64..units.len() { mf_push_u16(mut out, units[i]) }
+    true
+}
+
+priv fn fx_serialize_graph(g: FxGraph) -> Option<Vec<u8>> {
+    if g.named_inputs.len() > FX_MAX_NAMED_INPUTS
+        || g.subgraphs.is_empty() || g.subgraphs.len() > FX_MAX_SUBGRAPHS
+        || g.nodes.is_empty() || g.nodes.len() > FX_MAX_EFFECT_NODES
+        || g.animatable_props.len() > FX_MAX_ANIMATABLE_PROPS
+    { return .None }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    let is_17763 = g.revision is .Wuc17763
+    mf_push_u32(mut out, g.named_inputs.len().to_u32())
+    for i in 0u64..g.named_inputs.len() {
+        let ni = g.named_inputs[i]
+        if !fx_push_utf16(mut out, ni.name, FX_MAX_NAME_UNITS) { return .None }
+        mf_push_i32(mut out, ni.transform_node_index)
+        if is_17763 { out.push(if ni.has_border { 1u8 } else { 0u8 }) }
+    }
+    mf_push_u32(mut out, g.subgraphs.len().to_u32())
+    for i in 0u64..g.subgraphs.len() {
+        let sg = g.subgraphs[i]
+        mf_push_u32(mut out, sg.node_indices.len().to_u32())
+        for j in 0u64..sg.node_indices.len() { mf_push_u32(mut out, sg.node_indices[j]) }
+        mf_push_u32(mut out, sg.inputs.len().to_u32())
+        for j in 0u64..sg.inputs.len() {
+            let inp = sg.inputs[j]
+            out.push(if inp.is_subgraph { 1u8 } else { 0u8 })
+            out.push(0u8); out.push(0u8); out.push(0u8)
+            mf_push_u32(mut out, inp.index)
+        }
+        out.push(if sg.has_gaussian_blur { 1u8 } else { 0u8 })
+    }
+    mf_push_u32(mut out, g.nodes.len().to_u32())
+    for i in 0u64..g.nodes.len() {
+        let node = g.nodes[i]
+        let cb = FX_EFFECT_TYPES[node.effect_type_idx.to_u64()].clsid.to_le_bytes()
+        for j in 0u64..16u64 { out.push(cb[j]) }
+        if is_17763 { mf_push_u32(mut out, node.subgraph_index) }
+        mf_push_u32(mut out, node.inputs.len().to_u32())
+        for j in 0u64..node.inputs.len() {
+            mf_push_u32(mut out, node.inputs[j].input_type)
+            mf_push_u32(mut out, node.inputs[j].index)
+        }
+        for j in 0u64..node.animatable_masks.len() { mf_push_u16(mut out, node.animatable_masks[j]) }
+        for j in 0u64..node.raw_props.len() { out.push(node.raw_props[j]) }
+    }
+    mf_push_u32(mut out, g.animatable_props.len().to_u32())
+    for i in 0u64..g.animatable_props.len() {
+        let ap = g.animatable_props[i]
+        if !fx_push_utf16(mut out, ap.name, FX_MAX_ANIM_NAME_UNITS) { return .None }
+        mf_push_u32(mut out, ap.node_index)
+        mf_push_u32(mut out, ap.property_index)
+        mf_push_u32(mut out, ap.expr_type)
+        mf_push_u32(mut out, ap.mapping)
+    }
+    if out.len() > FX_MAX_WIRE_BYTES { return .None }
+    .Some(move out)
+}
+
+priv fn fx_wr_u8(buf: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= buf.len() { return .None }
+    let v = buf[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn fx_wr_u16_r(buf: [u8], mut pos: u64) -> Option<u16> {
+    if pos + 2u64 > buf.len() { return .None }
+    let v = std.bytes.load_u16_le(buf, pos)
+    pos += 2u64
+    .Some(v)
+}
+
+priv fn fx_wr_u32_r(buf: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    let v = std.bytes.load_u32_le(buf, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn fx_wr_utf16(buf: [u8], mut pos: u64, max_units: u64) -> Option<str> {
+    let len = fx_wr_u32_r(buf, mut pos)?.to_u64()
+    if len > max_units { return .None }
+    let blen = len * 2u64
+    if pos + blen > buf.len() { return .None }
+    for i in 0u64..len {
+        if std.bytes.load_u16_le(buf, pos + i * 2u64) == 0u16 { return .None }
+    }
+    let slice = buf[pos..(pos + blen)]
+    pos += blen
+    (try win32_rt_base.utf16le_to_utf8(slice)).ok()
+}
+
+priv fn fx_rs1_source(stage: u64) -> FxNodeInput {
+    if stage == 0u64 { FxNodeInput { input_type: FX_INPUT_NAMED, index: 0u32 } }
+    else { FxNodeInput { input_type: FX_INPUT_SUBGRAPH, index: (stage - 1u64).to_u32() } }
+}
+
+priv fn fx_decode_graph(buf: [u8], rev: FxRevision) -> Option<FxGraph> {
+    if buf.is_empty() || buf.len() > FX_MAX_WIRE_BYTES { return .None }
+    let rs1 = rev is .Dcomp14393
+    let pos = 0u64
+    let input_count = fx_wr_u32_r(buf, mut pos)?.to_u64()
+    if input_count > FX_MAX_NAMED_INPUTS || (rs1 && input_count != 1u64) { return .None }
+    let named_inputs: Vec<FxNamedInput> = Vec.with_capacity(input_count)
+    for _ in 0u64..input_count {
+        let name = fx_wr_utf16(buf, mut pos, FX_MAX_NAME_UNITS)?
+        if !fx_is_valid_name_format(name) { return .None }
+        for j in 0u64..named_inputs.len() {
+            if ascii_eq_ignore_case(named_inputs[j].name, name) { return .None }
+        }
+        let tni = fx_wr_u32_r(buf, mut pos)?.cast_signed()
+        let has_border = if rs1 {
+            if tni != -1i32 { return .None }
+            false
+        } else {
+            let b = fx_wr_u8(buf, mut pos)?
+            if b > 1u8 { return .None }
+            b == 1u8
+        }
+        named_inputs.push(FxNamedInput { name: move name, transform_node_index: tni, has_border })
+    }
+    let sg_count = fx_wr_u32_r(buf, mut pos)?.to_u64()
+    if sg_count == 0u64 || sg_count > FX_MAX_SUBGRAPHS { return .None }
+    let subgraphs: Vec<FxSubgraph> = Vec.with_capacity(sg_count)
+    for sgi in 0u64..sg_count {
+        let snc = fx_wr_u32_r(buf, mut pos)?.to_u64()
+        if snc == 0u64 || snc > FX_MAX_EFFECT_NODES { return .None }
+        let node_indices: Vec<u32> = Vec.with_capacity(snc)
+        for _ in 0u64..snc { node_indices.push(fx_wr_u32_r(buf, mut pos)?) }
+        let sic = fx_wr_u32_r(buf, mut pos)?.to_u64()
+        if sic > FX_MAX_NAMED_INPUTS + FX_MAX_SUBGRAPHS { return .None }
+        let sg_inputs: Vec<FxSubgraphInput> = Vec.with_capacity(sic)
+        for _ in 0u64..sic {
+            if pos + 8u64 > buf.len() { return .None }
+            let is_sg_b = buf[pos]
+            if is_sg_b > 1u8 { return .None }
+            let is_sg = is_sg_b == 1u8
+            let idx = std.bytes.load_u32_le(buf, pos + 4u64)
+            pos += 8u64
+            if is_sg { if idx.to_u64() >= sgi { return .None } }
+            else { if idx.to_u64() >= input_count { return .None } }
+            sg_inputs.push(FxSubgraphInput { is_subgraph: is_sg, index: idx })
+        }
+        let hb_b = fx_wr_u8(buf, mut pos)?
+        if hb_b > 1u8 { return .None }
+        let has_blur = hb_b == 1u8
+        if rs1 {
+            let exp = fx_rs1_source(sgi)
+            if !has_blur || node_indices.len() != 1u64 || node_indices[0u64] != sgi.to_u32()
+                || sg_inputs.len() != 1u64
+                || sg_inputs[0u64].is_subgraph != (sgi != 0u64)
+                || sg_inputs[0u64].index != exp.index
+            { return .None }
+        }
+        subgraphs.push(FxSubgraph { node_indices: move node_indices, inputs: move sg_inputs, has_gaussian_blur: has_blur })
+    }
+    let node_count = fx_wr_u32_r(buf, mut pos)?.to_u64()
+    if node_count == 0u64 || node_count > FX_MAX_EFFECT_NODES { return .None }
+    let nodes: Vec<FxNode> = Vec.with_capacity(node_count)
+    for ni in 0u64..node_count {
+        if pos + 16u64 > buf.len() { return .None }
+        let clsid = (try port_bytes.Guid.from_le_slice(buf[pos..(pos + 16u64)])).ok()?
+        pos += 16u64
+        let et_idx = fx_find_type_index(clsid)?
+        let spec = FX_EFFECT_TYPES[et_idx.to_u64()]
+        let sg_idx = if rs1 {
+            if et_idx != FX_BLUR_TYPE_IDX { return .None }
+            ni.to_u32()
+        } else {
+            fx_wr_u32_r(buf, mut pos)?
+        }
+        if sg_idx.to_u64() >= sg_count { return .None }
+        let nic = fx_wr_u32_r(buf, mut pos)?
+        if !fx_input_count_accepts(spec.input_count, nic) { return .None }
+        let n_inputs: Vec<FxNodeInput> = Vec.with_capacity(nic.to_u64())
+        for _ in 0u64..nic.to_u64() {
+            let it = fx_wr_u32_r(buf, mut pos)?
+            let idx = fx_wr_u32_r(buf, mut pos)?
+            if !fx_input_type_accepts(spec.input_type, it) { return .None }
+            if it == FX_INPUT_NONE { if idx != 0u32 { return .None } }
+            else if it == FX_INPUT_NODE { if idx.to_u64() >= ni { return .None } }
+            else if it == FX_INPUT_NAMED { if idx.to_u64() >= input_count { return .None } }
+            else if it == FX_INPUT_SUBGRAPH { if idx.to_u64() >= sg_idx.to_u64() { return .None } }
+            else { return .None }
+            n_inputs.push(FxNodeInput { input_type: it, index: idx })
+        }
+        let masks: Vec<u16> = Vec.with_capacity(spec.props_len.to_u64())
+        for pi in 0u64..spec.props_len.to_u64() {
+            let meta = FX_EFFECT_PROPS[spec.props_start.to_u64() + pi]
+            let m = fx_wr_u16_r(buf, mut pos)?
+            if m != 0u16 && meta.prop_type != FX_PT_SINGLE { return .None }
+            masks.push(m)
+        }
+        let psize = spec.props_struct_size.to_u64()
+        if pos + psize > buf.len() { return .None }
+        let rp: Vec<u8> = Vec.with_capacity(psize)
+        for j in 0u64..psize { rp.push(buf[pos + j]) }
+        pos += psize
+        if rs1 {
+            if rp.len() < 12u64 || std.bytes.load_u32_le(rp.view_of(), 8u64) != 1u32
+                || n_inputs.len() != 1u64 || n_inputs[0u64] != fx_rs1_source(ni)
+            { return .None }
+        }
+        let node = FxNode { effect_type_idx: et_idx, subgraph_index: sg_idx, inputs: move n_inputs, animatable_masks: move masks, raw_props: move rp }
+        if !fx_validate_node(node) { return .None }
+        nodes.push(move node)
+    }
+    let seen_node: Vec<bool> = Vec.with_capacity(node_count)
+    for _ in 0u64..node_count { seen_node.push(false) }
+    for sgi in 0u64..sg_count {
+        let sg = subgraphs[sgi]
+        let blur = false
+        for j in 0u64..sg.node_indices.len() {
+            let idx = sg.node_indices[j].to_u64()
+            if idx >= node_count || nodes[idx].subgraph_index.to_u64() != sgi || seen_node[idx] { return .None }
+            seen_node[idx] = true
+            if nodes[idx].effect_type_idx == FX_BLUR_TYPE_IDX { blur = true }
+        }
+        if sg.has_gaussian_blur != blur { return .None }
+    }
+    for i in 0u64..node_count { if !seen_node[i] { return .None } }
+    for i in 0u64..named_inputs.len() {
+        let tni = named_inputs[i].transform_node_index
+        if tni < -1i32 || (tni >= 0i32 && tni.to_u64() >= node_count) { return .None }
+    }
+    let anim_count = fx_wr_u32_r(buf, mut pos)?.to_u64()
+    if anim_count > FX_MAX_ANIMATABLE_PROPS || (rs1 && anim_count != 0u64) { return .None }
+    let seen_masks: Vec<Vec<u16>> = Vec.with_capacity(node_count)
+    for i in 0u64..node_count {
+        let sm: Vec<u16> = Vec.with_capacity(nodes[i].animatable_masks.len())
+        for _ in 0u64..nodes[i].animatable_masks.len() { sm.push(0u16) }
+        seen_masks.push(move sm)
+    }
+    let anims: Vec<FxAnimProp> = Vec.with_capacity(anim_count)
+    for _ in 0u64..anim_count {
+        let name = fx_wr_utf16(buf, mut pos, FX_MAX_ANIM_NAME_UNITS)?
+        let dot = (try name.find(".")).ok()?
+        let en = name[0u64..dot].clone()
+        let pn = name[(dot + 1u64)..name.len()].clone()
+        if !fx_is_valid_name_format(en) || !fx_is_valid_name_format(pn) { return .None }
+        for j in 0u64..anims.len() { if ascii_eq_ignore_case(anims[j].name, name) { return .None } }
+        let node_index = fx_wr_u32_r(buf, mut pos)?
+        let property_index = fx_wr_u32_r(buf, mut pos)?
+        let expr_type = fx_wr_u32_r(buf, mut pos)?
+        let mapping = fx_wr_u32_r(buf, mut pos)?
+        let ni = node_index.to_u64()
+        if ni >= node_count { return .None }
+        let spec = FX_EFFECT_TYPES[nodes[ni].effect_type_idx.to_u64()]
+        let pi = property_index.to_u64()
+        if pi >= spec.props_len.to_u64() { return .None }
+        let meta = FX_EFFECT_PROPS[spec.props_start.to_u64() + pi]
+        if fx_animatable_expr_type(meta, mapping) != .Some(expr_type) { return .None }
+        let mask = fx_target_component_mask(mapping)
+        let decl = nodes[ni].animatable_masks[pi]
+        let prev = seen_masks[ni][pi]
+        if (decl & mask) != mask || (prev & mask) != 0u16 { return .None }
+        seen_masks[ni][pi] = prev | mask
+        anims.push(FxAnimProp { name: move name, node_index, property_index, expr_type, mapping })
+    }
+    for i in 0u64..node_count {
+        for j in 0u64..nodes[i].animatable_masks.len() {
+            if nodes[i].animatable_masks[j] != seen_masks[i][j] { return .None }
+        }
+    }
+    if pos != buf.len() { return .None }
+    .Some(FxGraph { revision: rev, named_inputs: move named_inputs, subgraphs: move subgraphs, nodes: move nodes, animatable_props: move anims })
+}
+
+priv fn fx_deserialize_graph(buf: [u8]) -> Option<FxGraph> {
+    if fx_decode_graph(buf, .Wuc17763) is .Some(g) { return .Some(move g) }
+    fx_decode_graph(buf, .Dcomp14393)
+}
+
+// ---------------------------------------------------------------------------
+// Guest output safety & private COM helpers
+// ---------------------------------------------------------------------------
+
+priv fn fx_capture_output(st: Gfx1State, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if ptr <= 0xFFFFu64 || overlaps_live_face(st, ptr, 8u64) { return false }
+    if !direct_buffer_ok(ptr, 8u64, true) { return false }
+    guest_wr_u64(ptr, 0u64)
+}
+
+priv fn fx_publish_field(st: Gfx1State, addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if addr <= 0xFFFFu64 || overlaps_live_face(st, addr, data.len()) { return false }
+    if !direct_buffer_ok(addr, data.len(), true) { return false }
+    guest_wr_bytes(addr, data)
+}
+
+priv fn fx_lookup_desc_id(st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let fe = com_lookup_face(st, ptr)?
+    if fe.kind != CK_FX_DESC_17763 && fe.kind != CK_FX_DESC_14393 { return .None }
+    if !st.fx_descs.contains(fe.obj_id) { return .None }
+    let vtbl = guest_rd_u64(ptr)?
+    if vtbl != st.vtable_va(fe.kind) { return .None }
+    .Some(fe.obj_id)
+}
+
+priv fn fx_publish_desc(mut st: Gfx1State, move g: FxGraph, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.fx_descs.len() >= FX_MAX_LIVE_OBJS { return win32_abi_core.E_OUTOFMEMORY }
+    let kind = if g.revision is .Dcomp14393 { CK_FX_DESC_14393 } else { CK_FX_DESC_17763 }
+    let id = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, kind, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.fx_descs.insert(id, FxDescObj { refs: 1u32, face_va, kind, graph: move g })
+    if !guest_wr_u64(out_va, face_va) {
+        let _ = st.fx_descs.remove(id)
+        com_retire_face(mut st, face_va)
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn fx_new_buf_obj(mut st: Gfx1State, kind: u32, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let bva = heap_alloc(mut st, max_u64(data.len(), 1u64))?
+    if !data.is_empty() && !guest_wr_bytes(bva, data) {
+        heap_free(mut st, bva)
+        return .None
+    }
+    let .Some(face_va) = com_alloc_face(mut st, kind, id, 0u8) else {
+        heap_free(mut st, bva)
+        return .None
+    }
+    let obj = FxBufObj { refs: 1u32, face_va, buf_va: bva, buf_len: data.len().to_u32() }
+    if kind == CK_FX_SER { st.fx_sers.insert(id, move obj) } else { st.fx_wstrs.insert(id, move obj) }
+    .Some(face_va)
+}
+
+priv fn fx_desc_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.fx_descs.remove(id) else { return 0u32 }
+    if o.refs > 1u32 { o.refs -= 1u32; let r = o.refs; st.fx_descs.insert(id, move o); return r }
+    com_retire_face(mut st, o.face_va)
+    0u32
+}
+
+priv fn fx_dispatch_buf(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(fe) = com_lookup_kind(st, a.rcx, kind) else { return ret_u64(0u64) }
+    let is_ser = kind == CK_FX_SER
+    let opt = if is_ser { st.fx_sers.remove(fe.obj_id) } else { st.fx_wstrs.remove(fe.obj_id) }
+    let .Some(o) = opt else { return ret_u64(0u64) }
+    let res = match slot {
+        0u64 => {
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let r = o.refs
+            if is_ser { st.fx_sers.insert(fe.obj_id, move o) } else { st.fx_wstrs.insert(fe.obj_id, move o) }
+            ret_u32(r)
+        }
+        1u64 => {
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                if is_ser { st.fx_sers.insert(fe.obj_id, move o) } else { st.fx_wstrs.insert(fe.obj_id, move o) }
+                ret_u32(r)
+            } else {
+                com_retire_face(mut st, o.face_va)
+                heap_free(mut st, o.buf_va)
+                ret_u32(0u32)
+            }
+        }
+        2u64 => {
+            let v = if is_ser { o.buf_len.to_u64() } else { o.buf_va }
+            if is_ser { st.fx_sers.insert(fe.obj_id, move o) } else { st.fx_wstrs.insert(fe.obj_id, move o) }
+            ret_u64(v)
+        }
+        3u64 => {
+            let v = if is_ser { o.buf_va } else { 0u64 }
+            if is_ser { st.fx_sers.insert(fe.obj_id, move o) } else { st.fx_wstrs.insert(fe.obj_id, move o) }
+            ret_u64(v)
+        }
+        _ => {
+            if is_ser { st.fx_sers.insert(fe.obj_id, move o) } else { st.fx_wstrs.insert(fe.obj_id, move o) }
+            ret_u64(0u64)
+        }
+    }
+    res
+}
+
+priv fn fx_desc_op_get_anim_desc(st: Gfx1State, id: u32, idx: u64, out_name: u64, out_type: u64, out_val: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if out_name != 0u64 && guest_writable(out_name, 8u64) { let _ = guest_wr_u64(out_name, 0u64) }
+    let .Some(o) = st.fx_descs.get_view(id) else { return }
+    if idx >= o.graph.animatable_props.len() { return }
+    let prop = o.graph.animatable_props[idx]
+    if out_name != 0u64 && guest_writable(out_name, 8u64) {
+        if Gfx1Host.hstring_create(prop.name) is .Some(hs) {
+            if !guest_wr_u64(out_name, hs) { Gfx1Host.hstring_delete(hs) }
+        }
+    }
+    if out_type != 0u64 && guest_writable(out_type, 4u64) { let _ = guest_wr_u32(out_type, prop.expr_type) }
+    if out_val != 0u64 {
+        let ni = prop.node_index.to_u64()
+        if ni < o.graph.nodes.len() {
+            let node = o.graph.nodes[ni]
+            let spec = FX_EFFECT_TYPES[node.effect_type_idx.to_u64()]
+            let pi = prop.property_index.to_u64()
+            if pi < spec.props_len.to_u64() {
+                let meta = FX_EFFECT_PROPS[spec.props_start.to_u64() + pi]
+                if fx_reverse_map_value(meta, prop.mapping, node.raw_props.view_of()) is .Some(bytes) {
+                    if guest_writable(out_val, bytes.len()) { let _ = guest_wr_bytes(out_val, bytes.view_of()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn fx_desc_op_find(st: Gfx1State, id: u32, hstr: u64, out_idx: u64, is_input: bool) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !guest_writable(out_idx, 4u64) { return 0u8 }
+    let _ = guest_wr_u32(out_idx, 0u32)
+    let .Some(o) = st.fx_descs.get_view(id) else { return 0u8 }
+    let needle = if hstr == 0u64 { "" } else {
+        let .Some(s) = Gfx1Host.hstring_read(hstr) else { return 0u8 }
+        move s
+    }
+    if is_input {
+        for i in 0u64..o.graph.named_inputs.len() {
+            if ascii_eq_ignore_case(o.graph.named_inputs[i].name, needle) {
+                let _ = guest_wr_u32(out_idx, i.to_u32())
+                return 1u8
+            }
+        }
+    } else {
+        for i in 0u64..o.graph.animatable_props.len() {
+            if ascii_eq_ignore_case(o.graph.animatable_props[i].name, needle) {
+                let _ = guest_wr_u32(out_idx, i.to_u32())
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+priv fn fx_desc_op_is_ext(st: Gfx1State, id: u32, sgi: u64, out_clsid: u64) -> u8 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let .Some(o) = st.fx_descs.get_view(id) else { return 0u8 }
+    if sgi >= o.graph.subgraphs.len() { return 0u8 }
+    let sg = o.graph.subgraphs[sgi]
+    if sg.node_indices.len() != 1u64 { return 0u8 }
+    let ni = sg.node_indices[0u64].to_u64()
+    if ni >= o.graph.nodes.len() { return 0u8 }
+    let spec = FX_EFFECT_TYPES[o.graph.nodes[ni].effect_type_idx.to_u64()]
+    if !spec.is_external { return 0u8 }
+    if out_clsid != 0u64 {
+        let cb = spec.clsid.to_le_bytes()
+        if !fx_publish_field(st, out_clsid, cb) { return 0u8 }
+    }
+    1u8
+}
+
+priv fn fx_dispatch_desc(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    if slot == 0u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return ret_u32(0u32) }
+        let .Some(o) = st.fx_descs.remove(fe.obj_id) else { return ret_u32(0u32) }
+        if o.refs == std.u32.MAX { st.fx_descs.insert(fe.obj_id, move o); return ret_u32(0u32) }
+        o.refs += 1u32
+        let r = o.refs
+        st.fx_descs.insert(fe.obj_id, move o)
+        return ret_u32(r)
+    }
+    if slot == 1u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return ret_u32(0u32) }
+        return ret_u32(fx_desc_release(mut st, fe.obj_id))
+    }
+    let is_rs1 = kind == CK_FX_DESC_14393
+    if slot == 13u64 && !is_rs1 {
+        if !fx_capture_output(st, a.rdx) { return ret_hr(win32_abi_core.E_POINTER) }
+        return ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+    if slot == 15u64 && is_rs1 {
+        if !fx_capture_output(st, a.rdx) { return ret_hr(win32_abi_core.E_POINTER) }
+        return ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+    if slot == 3u64 {
+        if fx_lookup_desc_id(st, this_va) is .Some(id) {
+            fx_desc_op_get_anim_desc(st, id, a.u32(1u64).to_u64(), a.r8, a.r9, a.arg(4u64))
+        } else if a.r8 != 0u64 && guest_writable(a.r8, 8u64) {
+            let _ = guest_wr_u64(a.r8, 0u64)
+        }
+        return ret_void()
+    }
+    if slot == 5u64 {
+        if guest_writable(a.r8, 8u64) {
+            let _ = guest_wr_u64(a.r8, 0u64)
+            if fx_lookup_desc_id(st, this_va) is .Some(id) {
+                let idx = a.u32(1u64).to_u64()
+                let name_opt: Option<str> = match st.fx_descs.get_view(id) {
+                    .Some(o) => if idx < o.graph.named_inputs.len() { .Some(o.graph.named_inputs[idx].name.clone()) } else { .None }
+                    .None => .None
+                }
+                if name_opt is .Some(nm) {
+                    if Gfx1Host.hstring_create(nm) is .Some(hs) {
+                        if !guest_wr_u64(a.r8, hs) { Gfx1Host.hstring_delete(hs) }
+                    }
+                }
+            }
+        }
+        return ret_void()
+    }
+    if !is_rs1 && slot == 15u64 {
+        if !guest_writable(a.rdx, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
+        let _ = guest_wr_u64(a.rdx, 0u64)
+        let .Some(id) = fx_lookup_desc_id(st, this_va) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        let cstr: Vec<u8> = match st.fx_descs.get_view(id) {
+            .Some(o) => fx_format_graph_string(o.graph)
+            .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+        }
+        let .Some(wva) = fx_new_buf_obj(mut st, CK_FX_WSTR, cstr.view_of()) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+        if !guest_wr_u64(a.rdx, wva) {
+            let _ = fx_dispatch_buf(mut st, CK_FX_WSTR, 1u64, Win64Args.from_host_call(wva, 0u64, 0u64, 0u64, 0u64))
+            return ret_hr(win32_abi_core.E_POINTER)
+        }
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    let .Some(id) = fx_lookup_desc_id(st, this_va) else {
+        if (slot == 8u64 || slot == 9u64) && !is_rs1 && guest_writable(a.r8, 4u64) { let _ = guest_wr_u32(a.r8, 0u32) }
+        if (slot == 9u64 || slot == 10u64) && is_rs1 && guest_writable(a.r8, 4u64) { let _ = guest_wr_u32(a.r8, 0u32) }
+        return ret_u64(0u64)
+    }
+    let .Some(o) = st.fx_descs.get_view(id) else { return ret_u64(0u64) }
+    if !is_rs1 {
+        return match slot {
+            2u64 => ret_u32(o.graph.animatable_props.len().to_u32())
+            4u64 => ret_u32(o.graph.named_inputs.len().to_u32())
+            6u64 => ret_u32(o.graph.subgraphs.len().to_u32())
+            7u64 => {
+                let sgi = a.u32(1u64).to_u64()
+                ret_u32(if sgi < o.graph.subgraphs.len() { o.graph.subgraphs[sgi].inputs.len().to_u32() } else { 0u32 })
+            }
+            8u64 => ret_u8(fx_desc_op_find(st, id, a.rdx, a.r8, false))
+            9u64 => ret_u8(fx_desc_op_find(st, id, a.rdx, a.r8, true))
+            10u64 => {
+                let i = a.u32(1u64).to_u64()
+                ret_u8(if i < o.graph.named_inputs.len() && o.graph.named_inputs[i].transform_node_index >= 0i32 { 1u8 } else { 0u8 })
+            }
+            11u64 => {
+                let i = a.u32(1u64).to_u64()
+                ret_u8(if i < o.graph.named_inputs.len() && o.graph.named_inputs[i].has_border { 1u8 } else { 0u8 })
+            }
+            12u64 => ret_u8(fx_desc_op_is_ext(st, id, a.u32(1u64).to_u64(), a.r8))
+            14u64 => ret_u32(o.graph.nodes.len().to_u32())
+            16u64 => {
+                let .Some(oid) = fx_lookup_desc_id(st, a.rdx) else { return ret_u8(0u8) }
+                let .Some(ob) = st.fx_descs.get_view(oid) else { return ret_u8(0u8) }
+                ret_u8(if fx_is_equivalent(o.graph, ob.graph) { 1u8 } else { 0u8 })
+            }
+            17u64 => ret_u32(fx_compute_hash(o.graph))
+            18u64 => ret_u8(if fx_has_blur(o.graph) { 1u8 } else { 0u8 })
+            _ => ret_u64(0u64)
+        }
+    }
+    // RS1 14393 (18 slots)
+    match slot {
+        2u64 => ret_u32(o.graph.animatable_props.len().to_u32())
+        4u64 => ret_u32(o.graph.named_inputs.len().to_u32())
+        6u64 => {
+            if a.u32(1u64) == 0u32 {
+                let ident: [u8; 24] = [
+                    0u8, 0u8, 0x80u8, 0x3Fu8, 0u8, 0u8, 0u8, 0u8,
+                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0x3Fu8,
+                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                ]
+                let _ = fx_publish_field(st, a.r8, ident)
+            }
+            ret_void()
+        }
+        7u64 => ret_u32(o.graph.subgraphs.len().to_u32())
+        8u64 => {
+            let sgi = a.u32(1u64).to_u64()
+            ret_u32(if sgi < o.graph.subgraphs.len() { o.graph.subgraphs[sgi].inputs.len().to_u32() } else { 0u32 })
+        }
+        9u64 => ret_u8(fx_desc_op_find(st, id, a.rdx, a.r8, false))
+        10u64 => ret_u8(fx_desc_op_find(st, id, a.rdx, a.r8, true))
+        11u64 => ret_u8(0u8)
+        12u64 => {
+            let i = a.u32(1u64).to_u64()
+            ret_u8(if i < o.graph.named_inputs.len() && o.graph.named_inputs[i].transform_node_index >= 0i32 { 1u8 } else { 0u8 })
+        }
+        13u64 => {
+            let i = a.u32(1u64).to_u64()
+            let sub = a.u8(2u64) != 0u8
+            if i >= o.graph.subgraphs.len() { return ret_u8(0u8) }
+            let end = if sub { o.graph.subgraphs.len() } else { i + 1u64 }
+            let any = for j in i..end {
+                if o.graph.subgraphs[j].has_gaussian_blur { break true }
+            } else { false }
+            ret_u8(if any { 1u8 } else { 0u8 })
+        }
+        14u64 => ret_u8(fx_desc_op_is_ext(st, id, a.u32(1u64).to_u64(), a.r8))
+        16u64 => ret_u32(o.graph.nodes.len().to_u32())
+        17u64 => {
+            let i = a.u32(1u64).to_u64()
+            if i < o.graph.nodes.len() && o.graph.nodes[i].effect_type_idx == FX_BLUR_TYPE_IDX {
+                ret_u64(st.fx_gaussian_blur_cstr_va)
+            } else { ret_u64(0u64) }
+        }
+        _ => ret_u64(0u64)
+    }
+}
+
+priv fn fx_dispatch_compiled(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let .Some(fe) = com_lookup_kind(st, a.rcx, kind) else {
+        if kind == CK_FX_COMP_14393 && slot == 2u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        return ret_u64(0u64)
+    }
+    if slot == 0u64 {
+        let .Some(o) = st.fx_compiled.remove(fe.obj_id) else { return ret_u32(0u32) }
+        o.refs = sat_add_u32(o.refs, 1u32)
+        let r = o.refs
+        st.fx_compiled.insert(fe.obj_id, move o)
+        return ret_u32(r)
+    }
+    if slot == 1u64 {
+        let .Some(o) = st.fx_compiled.remove(fe.obj_id) else { return ret_u32(0u32) }
+        if o.refs > 1u32 { o.refs -= 1u32; let r = o.refs; st.fx_compiled.insert(fe.obj_id, move o); return ret_u32(r) }
+        com_retire_face(mut st, o.face_va)
+        return ret_u32(0u32)
+    }
+    let .Some(o) = st.fx_compiled.get_view(fe.obj_id) else { return ret_u64(0u64) }
+    let sg = a.u32(1u64).to_u64()
+    if kind == CK_FX_COMP_17763 {
+        return match slot {
+            2u64 => ret_u32(o.inputs.len().to_u32())
+            3u64 => ret_u64(0u64) // Win64 member sret GetShaderLinkingBody
+            4u64 => ret_u32(if sg < o.inputs.len() { 1u32 } else { 0u32 })
+            5u64 => ret_u32(if sg < o.inputs.len() { 1u32 } else { 0u32 })
+            6u64 => {
+                if sg >= o.inputs.len() || a.u32(2u64) != 0u32 { return ret_u32(0u32) }
+                let b = o.inputs[sg]
+                if fx_publish_field(st, a.r9, [if b.is_subgraph { 1u8 } else { 0u8 }]) { ret_u32(b.index) } else { ret_u32(0u32) }
+            }
+            7u64 => {
+                if sg < o.inputs.len() && a.u32(2u64) == 0u32 {
+                    let px = a.r9
+                    let py = a.arg(4u64)
+                    if (px == 0u64 || (!overlaps_live_face(st, px, 1u64) && direct_buffer_ok(px, 1u64, true)))
+                        && (py == 0u64 || (!overlaps_live_face(st, py, 1u64) && direct_buffer_ok(py, 1u64, true)))
+                    {
+                        if px != 0u64 { let _ = guest_wr_u8(px, 0u8) }
+                        if py != 0u64 { let _ = guest_wr_u8(py, 0u8) }
+                    }
+                }
+                ret_u8(0u8)
+            }
+            8u64 => {
+                if sg < o.inputs.len() && a.u32(2u64) == 0u32 {
+                    let ps = a.r9
+                    let px = a.arg(4u64)
+                    let py = a.arg(5u64)
+                    let psrc = a.arg(6u64)
+                    let ok = (ps == 0u64 || (!overlaps_live_face(st, ps, 4u64) && direct_buffer_ok(ps, 4u64, true)))
+                        && (px == 0u64 || (!overlaps_live_face(st, px, 1u64) && direct_buffer_ok(px, 1u64, true)))
+                        && (py == 0u64 || (!overlaps_live_face(st, py, 1u64) && direct_buffer_ok(py, 1u64, true)))
+                        && (psrc == 0u64 || (!overlaps_live_face(st, psrc, 4u64) && direct_buffer_ok(psrc, 4u64, true)))
+                    if ok {
+                        if ps != 0u64 { let _ = guest_wr_u32(ps, 0u32) }
+                        if px != 0u64 { let _ = guest_wr_u8(px, 0u8) }
+                        if py != 0u64 { let _ = guest_wr_u8(py, 0u8) }
+                        if psrc != 0u64 { let _ = guest_wr_u32(psrc, 0u32) }
+                    }
+                }
+                ret_u8(0u8)
+            }
+            9u64 => ret_u32(0u32)
+            10u64 => ret_u64(0u64)
+            11u64 => ret_u64(st.fx_shader_stats_va)
+            _ => ret_u64(0u64)
+        }
+    }
+    // CK_FX_COMP_14393 (11 slots)
+    match slot {
+        2u64 => {
+            if sg >= o.inputs.len() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !fx_capture_output(st, a.arg(4u64)) { return ret_hr(win32_abi_core.E_POINTER) }
+            ret_hr(win32_abi_core.E_FAIL)
+        }
+        3u64 => ret_u32(o.inputs.len().to_u32())
+        4u64 => ret_u32(if sg < o.inputs.len() { 1u32 } else { 0u32 })
+        5u64 => ret_u32(if sg < o.inputs.len() { 1u32 } else { 0u32 })
+        6u64 => {
+            if sg < o.inputs.len() && a.u32(2u64) == 0u32 {
+                let pt = a.r9
+                let ps = a.arg(4u64)
+                if pt > 0xFFFFu64 && ps > 0xFFFFu64
+                    && !overlaps_live_face(st, pt, 4u64) && !overlaps_live_face(st, ps, 4u64)
+                    && direct_buffer_ok(pt, 4u64, true) && direct_buffer_ok(ps, 4u64, true)
+                {
+                    let _ = guest_wr_i32(pt, -1i32)
+                    let _ = guest_wr_i32(ps, -1i32)
+                }
+            }
+            ret_void()
+        }
+        7u64 => {
+            if sg >= o.inputs.len() || a.u32(2u64) != 0u32 { return ret_u32(0u32) }
+            let b = o.inputs[sg]
+            if fx_publish_field(st, a.r9, [if b.is_subgraph { 1u8 } else { 0u8 }]) { ret_u32(b.index) } else { ret_u32(0u32) }
+        }
+        8u64 => ret_u32(0u32)
+        9u64 => ret_u64(0u64)
+        10u64 => ret_u64(st.fx_shader_stats_va)
+        _ => ret_u64(0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4 Exported fx65 Entry Points
+// ---------------------------------------------------------------------------
+
+priv fn dcomp_create_effect_description(
+    mut st: Gfx1State,
+    graphics_effect: u64,
+    animatable_props: u64,
+    out_desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !fx_capture_output(st, out_desc) { return win32_abi_core.E_POINTER }
+    if graphics_effect <= 0xFFFFu64 { return win32_abi_core.E_INVALIDARG }
+    let (hr, g) = fx_traverse_run(mut st, graphics_effect, animatable_props)
+    if hr < 0i32 { return hr }
+    fx_publish_desc(mut st, move g, out_desc)
+}
+
+priv fn dcomp_serialize_effect_description(
+    mut st: Gfx1State,
+    desc_va: u64,
+    out_ser: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !fx_capture_output(st, out_ser) { return win32_abi_core.E_POINTER }
+    let .Some(id) = fx_lookup_desc_id(st, desc_va) else { return win32_abi_core.E_INVALIDARG }
+    let bytes_opt: Option<Vec<u8>> = match st.fx_descs.get_view(id) {
+        .Some(o) => fx_serialize_graph(o.graph)
+        .None => .None
+    }
+    let .Some(bytes) = bytes_opt else { return win32_abi_core.E_INVALIDARG }
+    let .Some(sva) = fx_new_buf_obj(mut st, CK_FX_SER, bytes.view_of()) else { return win32_abi_core.E_OUTOFMEMORY }
+    if !guest_wr_u64(out_ser, sva) {
+        let _ = fx_dispatch_buf(mut st, CK_FX_SER, 1u64, Win64Args.from_host_call(sva, 0u64, 0u64, 0u64, 0u64))
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dcomp_deserialize_effect_description(
+    mut st: Gfx1State,
+    buf_va: u64,
+    buf_size: u32,
+    out_desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !fx_capture_output(st, out_desc) { return win32_abi_core.E_POINTER }
+    let sz = buf_size.to_u64()
+    if buf_va <= 0xFFFFu64 || sz == 0u64 || sz > FX_MAX_WIRE_BYTES { return win32_abi_core.E_INVALIDARG }
+    if !direct_buffer_ok(buf_va, sz, false) { return win32_abi_core.E_POINTER }
+    let .Some(raw) = guest_rd_bytes(buf_va, sz) else { return win32_abi_core.E_POINTER }
+    let .Some(g) = fx_deserialize_graph(raw.view_of()) else { return win32_abi_core.E_INVALIDARG }
+    fx_publish_desc(mut st, move g, out_desc)
+}
+
+priv fn dcomp_compile_effect_description(
+    mut st: Gfx1State,
+    desc_va: u64,
+    out_comp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !fx_capture_output(st, out_comp) { return win32_abi_core.E_POINTER }
+    let .Some(id) = fx_lookup_desc_id(st, desc_va) else { return win32_abi_core.E_INVALIDARG }
+    let (hr, kind, inputs): (i32, u32, Vec<FxSubgraphInput>) = match st.fx_descs.get_view(id) {
+        .Some(o) => {
+            let ins: Vec<FxSubgraphInput> = Vec.with_capacity(o.graph.subgraphs.len())
+            let res_hr = win32_abi_core.S_OK
+            for sgi in 0u64..o.graph.subgraphs.len() {
+                let sg = o.graph.subgraphs[sgi]
+                if sg.node_indices.len() != 1u64 { res_hr = win32_abi_core.E_NOTIMPL; break }
+                let ni = sg.node_indices[0u64].to_u64()
+                if ni >= o.graph.nodes.len() { res_hr = win32_abi_core.E_INVALIDARG; break }
+                let node = o.graph.nodes[ni]
+                if node.effect_type_idx != FX_BLUR_TYPE_IDX { res_hr = win32_abi_core.E_NOTIMPL; break }
+                if sg.inputs.len() != 1u64 { res_hr = win32_abi_core.E_INVALIDARG; break }
+                let b = sg.inputs[0u64]
+                let it = if b.is_subgraph { FX_INPUT_SUBGRAPH } else { FX_INPUT_NAMED }
+                if node.inputs.len() != 1u64 || node.inputs[0u64].input_type != it || node.inputs[0u64].index != b.index {
+                    res_hr = win32_abi_core.E_INVALIDARG
+                    break
+                }
+                ins.push(b)
+            }
+            let ck = if o.graph.revision is .Dcomp14393 { CK_FX_COMP_14393 } else { CK_FX_COMP_17763 }
+            (res_hr, ck, move ins)
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if hr < 0i32 { return hr }
+    if st.fx_compiled.len() >= FX_MAX_LIVE_OBJS { return win32_abi_core.E_OUTOFMEMORY }
+    let cid = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, kind, cid, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.fx_compiled.insert(cid, FxCompiledObj { refs: 1u32, face_va, kind, inputs: move inputs })
+    if !guest_wr_u64(out_comp, face_va) {
+        let _ = st.fx_compiled.remove(cid)
+        com_retire_face(mut st, face_va)
+        return win32_abi_core.E_POINTER
+    }
+    win32_abi_core.S_OK
+}

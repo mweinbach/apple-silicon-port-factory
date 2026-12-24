@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d3dim.rs (ported from Wine 11.23
+// dlls/d3dim/, LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `d3dim.dll`: Direct3D 1-6 Immediate Mode utility exports (`13` exports).
+namespace win32_t3_gfx_1
+
+priv fn d3dim_malloc(
+    mut st: Gfx1State,
+    p_return: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_return == 0u64 { return DDERR_INVALIDPARAMS }
+    if !guest_wr_u64(p_return, 0u64) { return DDERR_INVALIDPARAMS }
+    if size == 0u64 { return DD_OK }
+    let .Some(ptr) = heap_alloc(mut st, size) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_u64(p_return, ptr)
+    DD_OK
+}
+
+priv fn d3dim_realloc(
+    mut st: Gfx1State,
+    p_return: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_return == 0u64 { return DDERR_INVALIDPARAMS }
+    let .Some(old) = guest_rd_u64(p_return) else { return DDERR_INVALIDPARAMS }
+    if size == 0u64 {
+        if old != 0u64 {
+            heap_free(mut st, old)
+            let _ = guest_wr_u64(p_return, 0u64)
+        }
+        return DD_OK
+    }
+    let new_ptr_opt = if old == 0u64 {
+        heap_alloc(mut st, size)
+    } else {
+        heap_realloc(mut st, old, size)
+    }
+    let .Some(new_ptr) = new_ptr_opt else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_u64(p_return, new_ptr)
+    DD_OK
+}
+
+priv fn d3dim_free(mut st: Gfx1State, p: u64) needs { port_guest_mem.GuestMemSys } {
+    if p != 0u64 {
+        heap_free(mut st, p)
+    }
+}
+
+priv fn d3dim_create(
+    lp_dd_unk: u64,
+    lplp_d3d: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(lplp_d3d)
+    if lp_dd_unk == 0u64 || lplp_d3d == 0u64 { return DDERR_INVALIDPARAMS }
+    if p_unk_outer != 0u64 { return win32_abi_core.CLASS_E_NOAGGREGATION }
+    win32_abi_core.E_NOTIMPL
+}
+
+priv fn d3dim_create_device(
+    rclsid: u64,
+    lp_d3d: u64,
+    lp_dds: u64,
+    lplp_dev: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(lplp_dev)
+    if rclsid == 0u64 || lp_d3d == 0u64 || lp_dds == 0u64 || lplp_dev == 0u64 {
+        return DDERR_INVALIDPARAMS
+    }
+    if p_unk_outer != 0u64 { return win32_abi_core.CLASS_E_NOAGGREGATION }
+    win32_abi_core.E_NOTIMPL
+}
+
+priv fn d3dim_create_texture(
+    lp_d3d: u64,
+    lp_dds: u64,
+    lplp_tex: u64,
+    p_unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(lplp_tex)
+    if lp_d3d == 0u64 || lp_dds == 0u64 || lplp_tex == 0u64 {
+        return DDERR_INVALIDPARAMS
+    }
+    if p_unk_outer != 0u64 { return win32_abi_core.CLASS_E_NOAGGREGATION }
+    win32_abi_core.E_NOTIMPL
+}
+
+priv fn d3dim_get_sw_rast_z_pix_fmts(
+    mut st: Gfx1State,
+    _lp_dd: u64,
+    pp_fmts: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_fmts != 0u64 {
+        if ensure_static_page(mut st) {
+            let _ = guest_wr_u64(pp_fmts, st.sw_rast_z_fmts_va)
+        } else {
+            let _ = guest_wr_u64(pp_fmts, 0u64)
+            return 0u32
+        }
+    }
+    2u32
+}

@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{d3dim,d3drm,dciman32,dcomp,ddrawex,
+// dxdiagn,dxtrans,mf3216}.rs (ported from Wine 11.23 and Wine 12.0-rc2) and
+// db/win32_apis.tsv.
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Synthetic dispatch-band layout (Wave W5 slot `0x8E`), canonical DLL names,
+/// HRESULT/NTSTATUS/DCI constants, 54-class COM vtable table, Win64 ABI
+/// call/result structs, and shared numeric/ASCII helpers for `win32_t3_gfx_1`.
+namespace win32_t3_gfx_1
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names registered by `win32_t3_gfx_1`.
+pub const DLL_D3DIM: str = "d3dim.dll"
+pub const DLL_D3DRM: str = "d3drm.dll"
+pub const DLL_DCIMAN32: str = "dciman32.dll"
+pub const DLL_DCOMP: str = "dcomp.dll"
+pub const DLL_DDRAWEX: str = "ddrawex.dll"
+pub const DLL_DXDIAGN: str = "dxdiagn.dll"
+pub const DLL_DXTRANS: str = "dxtrans.dll"
+pub const DLL_MF3216: str = "mf3216.dll"
+
+/// All `8` canonical DLL names touched by `win32_t3_gfx_1` (sorted ASCII).
+pub const ALL_DLL_NAMES: [str; 8] = [
+    "d3dim.dll",
+    "d3drm.dll",
+    "dciman32.dll",
+    "dcomp.dll",
+    "ddrawex.dll",
+    "dxdiagn.dll",
+    "dxtrans.dll",
+    "mf3216.dll",
+]
+
+/// The `7` DLLs not yet present in `port-runner`'s `BUILTIN_DLL_NAMES`
+/// (`dcomp.dll` is already listed there).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 7] = [
+    "d3dim.dll",
+    "d3drm.dll",
+    "dciman32.dll",
+    "ddrawex.dll",
+    "dxdiagn.dll",
+    "dxtrans.dll",
+    "mf3216.dll",
+]
+
+/// Default synthetic dispatch base (Wave W5 slot `0x8E`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8E00_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Exclusive upper limit of the 16 MiB slot `0x8E` reservation.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_8F00_0000u64
+
+/// Per-DLL local `.FnPtr` export counts.
+pub const D3DIM_EXPORT_COUNT: u64 = 13u64
+pub const D3DRM_EXPORT_COUNT: u64 = 23u64
+pub const DCIMAN32_EXPORT_COUNT: u64 = 20u64
+pub const DCOMP_NAMED_EXPORT_COUNT: u64 = 6u64
+pub const DCOMP_ORD_ONLY_LOCAL_COUNT: u64 = 6u64
+pub const DCOMP_LOCAL_EXPORT_COUNT: u64 = 12u64
+pub const DDRAWEX_EXPORT_COUNT: u64 = 4u64
+pub const DXDIAGN_EXPORT_COUNT: u64 = 4u64
+pub const DXTRANS_EXPORT_COUNT: u64 = 11u64
+pub const MF3216_EXPORT_COUNT: u64 = 4u64
+
+/// Total local `.FnPtr` exports across all 8 DLLs (`91`).
+pub const EXPORT_COUNT: u64 = 91u64
+
+/// Total `.Forward` exports (`4`, all on `dcomp.dll`: `#1019`, `#1028`, `#1033`, `DwmFlush`).
+pub const FORWARD_COUNT: u64 = 4u64
+
+/// Total `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Total fixed PE32+ ordinal bindings (`9`, all ordinal-only on `dcomp.dll`:
+/// `6` local `.FnPtr` + `3` `.Forward`).
+pub const ORDINAL_COUNT: u64 = 9u64
+
+/// First dense slot index of each DLL inside `0..EXPORT_COUNT`.
+pub const BASE_D3DIM: u64 = 0u64
+pub const BASE_D3DRM: u64 = BASE_D3DIM + D3DIM_EXPORT_COUNT
+pub const BASE_DCIMAN32: u64 = BASE_D3DRM + D3DRM_EXPORT_COUNT
+pub const BASE_DCOMP_NAMED: u64 = BASE_DCIMAN32 + DCIMAN32_EXPORT_COUNT
+pub const BASE_DCOMP_ORD: u64 = BASE_DCOMP_NAMED + DCOMP_NAMED_EXPORT_COUNT
+pub const BASE_DDRAWEX: u64 = BASE_DCOMP_ORD + DCOMP_ORD_ONLY_LOCAL_COUNT
+pub const BASE_DXDIAGN: u64 = BASE_DDRAWEX + DDRAWEX_EXPORT_COUNT
+pub const BASE_DXTRANS: u64 = BASE_DXDIAGN + DXDIAGN_EXPORT_COUNT
+pub const BASE_MF3216: u64 = BASE_DXTRANS + DXTRANS_EXPORT_COUNT
+
+/// Exclusive upper bound of exported-function dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for internal callback thunks (`6` DCIMAN32 surface callbacks).
+pub const CALLBACK_BASE_INDEX: u64 = 0x100u64
+pub const CALLBACK_COUNT: u64 = 6u64
+pub const CALLBACK_BASE: u64 = DISPATCH_BASE + (CALLBACK_BASE_INDEX * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for synthetic COM vtable thunks.
+pub const VTABLE_BASE_INDEX: u64 = 0x200u64
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (`k = 0`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Byte size of one guest-visible COM face header (`{ lpVtbl, handle_raw }`).
+pub const COM_HEADER_SIZE: u64 = 16u64
+
+/// Number of retired COM face header VAs held before reuse.
+pub const RETIRED_VA_QUARANTINE: u64 = 1024u64
+
+/// Maximum nested COM dispatch depth.
+pub const MAX_CALL_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// 54 COM vtable classes (exact Win64 slot counts)
+// ---------------------------------------------------------------------------
+
+pub const COM_KIND_COUNT: u64 = 54u64
+
+pub const VT_LEN_D3DRM_CF: u64 = 5u64
+pub const VT_LEN_D3DRM_DEV: u64 = 41u64
+pub const VT_LEN_DDRAWEX_CF: u64 = 5u64
+pub const VT_LEN_DDRAWEX_FAC: u64 = 5u64
+pub const VT_LEN_DXDIAG_CF: u64 = 5u64
+pub const VT_LEN_DXDIAG_PROV: u64 = 5u64
+pub const VT_LEN_DXDIAG_CONT: u64 = 9u64
+pub const VT_LEN_DCOMP_DEV1: u64 = 27u64
+pub const VT_LEN_DCOMP_DEV2: u64 = 30u64
+pub const VT_LEN_DCOMP_DEV3: u64 = 37u64
+pub const VT_LEN_DCOMP_TARGET: u64 = 4u64
+pub const VT_LEN_DCOMP_SHARED_TARGET: u64 = 4u64
+pub const VT_LEN_DCOMP_VISUAL: u64 = 22u64
+pub const VT_LEN_DCOMP_SURFACE: u64 = 10u64
+pub const VT_LEN_DCOMP_SFAC: u64 = 5u64
+pub const VT_LEN_DCOMP_ANIM: u64 = 10u64
+pub const VT_LEN_DCOMP_TRIGGER: u64 = 4u64
+pub const VT_LEN_DCOMP_T2D: u64 = 7u64
+pub const VT_LEN_DCOMP_SS2D: u64 = 11u64
+pub const VT_LEN_DCOMP_R2D_T3D: u64 = 9u64
+pub const VT_LEN_DCOMP_M2D: u64 = 6u64
+pub const VT_LEN_DCOMP_XGRP: u64 = 3u64
+pub const VT_LEN_DCOMP_S3D: u64 = 15u64
+pub const VT_LEN_DCOMP_R3D: u64 = 17u64
+pub const VT_LEN_DCOMP_M3D: u64 = 6u64
+pub const VT_LEN_DCOMP_EGRP: u64 = 6u64
+pub const VT_LEN_DCOMP_RCLIP: u64 = 27u64
+pub const VT_LEN_DCOMP_FBLUR: u64 = 7u64
+pub const VT_LEN_DCOMP_FBRIGHT: u64 = 14u64
+pub const VT_LEN_DCOMP_FCMAT: u64 = 9u64
+pub const VT_LEN_DCOMP_FSHADOW: u64 = 15u64
+pub const VT_LEN_DCOMP_FSINGLE: u64 = 6u64
+pub const VT_LEN_DCOMP_FTURB: u64 = 11u64
+pub const VT_LEN_DCOMP_FLIN: u64 = 25u64
+pub const VT_LEN_DCOMP_FTBL: u64 = 21u64
+pub const VT_LEN_DCOMP_FMODE: u64 = 5u64
+pub const VT_LEN_DCOMP_FARITH: u64 = 14u64
+pub const VT_LEN_DCOMP_FAFFINE: u64 = 11u64
+pub const VT_LEN_WUC_FACTORY: u64 = 7u64
+pub const VT_LEN_WUC_CLOSABLE: u64 = 7u64
+pub const VT_LEN_WUC_MARKER: u64 = 6u64
+pub const VT_LEN_WUC_OBJECT: u64 = 11u64
+pub const VT_LEN_WUC_BRUSH: u64 = 8u64
+pub const VT_LEN_WUC_BEZIER: u64 = 8u64
+pub const VT_LEN_WUC_INSET: u64 = 14u64
+pub const VT_LEN_WUC_PROPS: u64 = 22u64
+pub const VT_LEN_WUC_PROPS2: u64 = 8u64
+pub const VT_LEN_WUC_COMPOSITOR: u64 = 30u64
+pub const VT_LEN_FX_DESC_17763: u64 = 19u64
+pub const VT_LEN_FX_DESC_14393: u64 = 18u64
+pub const VT_LEN_FX_SER: u64 = 4u64
+pub const VT_LEN_FX_WSTR: u64 = 3u64
+pub const VT_LEN_FX_COMP_17763: u64 = 12u64
+pub const VT_LEN_FX_COMP_14393: u64 = 11u64
+
+pub const VT_BASE_D3DRM_CF: u64 = 0u64
+pub const VT_BASE_D3DRM_DEV: u64 = VT_BASE_D3DRM_CF + VT_LEN_D3DRM_CF
+pub const VT_BASE_DDRAWEX_CF: u64 = VT_BASE_D3DRM_DEV + VT_LEN_D3DRM_DEV
+pub const VT_BASE_DDRAWEX_FAC: u64 = VT_BASE_DDRAWEX_CF + VT_LEN_DDRAWEX_CF
+pub const VT_BASE_DXDIAG_CF: u64 = VT_BASE_DDRAWEX_FAC + VT_LEN_DDRAWEX_FAC
+pub const VT_BASE_DXDIAG_PROV: u64 = VT_BASE_DXDIAG_CF + VT_LEN_DXDIAG_CF
+pub const VT_BASE_DXDIAG_CONT: u64 = VT_BASE_DXDIAG_PROV + VT_LEN_DXDIAG_PROV
+pub const VT_BASE_DCOMP_DEV1: u64 = VT_BASE_DXDIAG_CONT + VT_LEN_DXDIAG_CONT
+pub const VT_BASE_DCOMP_DEV2: u64 = VT_BASE_DCOMP_DEV1 + VT_LEN_DCOMP_DEV1
+pub const VT_BASE_DCOMP_DEV3: u64 = VT_BASE_DCOMP_DEV2 + VT_LEN_DCOMP_DEV2
+pub const VT_BASE_DCOMP_TARGET: u64 = VT_BASE_DCOMP_DEV3 + VT_LEN_DCOMP_DEV3
+pub const VT_BASE_DCOMP_SHARED_TARGET: u64 = VT_BASE_DCOMP_TARGET + VT_LEN_DCOMP_TARGET
+pub const VT_BASE_DCOMP_VISUAL: u64 = VT_BASE_DCOMP_SHARED_TARGET + VT_LEN_DCOMP_SHARED_TARGET
+pub const VT_BASE_DCOMP_SURFACE: u64 = VT_BASE_DCOMP_VISUAL + VT_LEN_DCOMP_VISUAL
+pub const VT_BASE_DCOMP_SFAC: u64 = VT_BASE_DCOMP_SURFACE + VT_LEN_DCOMP_SURFACE
+pub const VT_BASE_DCOMP_ANIM: u64 = VT_BASE_DCOMP_SFAC + VT_LEN_DCOMP_SFAC
+pub const VT_BASE_DCOMP_TRIGGER: u64 = VT_BASE_DCOMP_ANIM + VT_LEN_DCOMP_ANIM
+pub const VT_BASE_DCOMP_T2D: u64 = VT_BASE_DCOMP_TRIGGER + VT_LEN_DCOMP_TRIGGER
+pub const VT_BASE_DCOMP_SS2D: u64 = VT_BASE_DCOMP_T2D + VT_LEN_DCOMP_T2D
+pub const VT_BASE_DCOMP_R2D_T3D: u64 = VT_BASE_DCOMP_SS2D + VT_LEN_DCOMP_SS2D
+pub const VT_BASE_DCOMP_M2D: u64 = VT_BASE_DCOMP_R2D_T3D + VT_LEN_DCOMP_R2D_T3D
+pub const VT_BASE_DCOMP_XGRP: u64 = VT_BASE_DCOMP_M2D + VT_LEN_DCOMP_M2D
+pub const VT_BASE_DCOMP_S3D: u64 = VT_BASE_DCOMP_XGRP + VT_LEN_DCOMP_XGRP
+pub const VT_BASE_DCOMP_R3D: u64 = VT_BASE_DCOMP_S3D + VT_LEN_DCOMP_S3D
+pub const VT_BASE_DCOMP_M3D: u64 = VT_BASE_DCOMP_R3D + VT_LEN_DCOMP_R3D
+pub const VT_BASE_DCOMP_EGRP: u64 = VT_BASE_DCOMP_M3D + VT_LEN_DCOMP_M3D
+pub const VT_BASE_DCOMP_RCLIP: u64 = VT_BASE_DCOMP_EGRP + VT_LEN_DCOMP_EGRP
+pub const VT_BASE_DCOMP_FBLUR: u64 = VT_BASE_DCOMP_RCLIP + VT_LEN_DCOMP_RCLIP
+pub const VT_BASE_DCOMP_FBRIGHT: u64 = VT_BASE_DCOMP_FBLUR + VT_LEN_DCOMP_FBLUR
+pub const VT_BASE_DCOMP_FCMAT: u64 = VT_BASE_DCOMP_FBRIGHT + VT_LEN_DCOMP_FBRIGHT
+pub const VT_BASE_DCOMP_FSHADOW: u64 = VT_BASE_DCOMP_FCMAT + VT_LEN_DCOMP_FCMAT
+pub const VT_BASE_DCOMP_FSINGLE: u64 = VT_BASE_DCOMP_FSHADOW + VT_LEN_DCOMP_FSHADOW
+pub const VT_BASE_DCOMP_FTURB: u64 = VT_BASE_DCOMP_FSINGLE + VT_LEN_DCOMP_FSINGLE
+pub const VT_BASE_DCOMP_FLIN: u64 = VT_BASE_DCOMP_FTURB + VT_LEN_DCOMP_FTURB
+pub const VT_BASE_DCOMP_FTBL: u64 = VT_BASE_DCOMP_FLIN + VT_LEN_DCOMP_FLIN
+pub const VT_BASE_DCOMP_FMODE: u64 = VT_BASE_DCOMP_FTBL + VT_LEN_DCOMP_FTBL
+pub const VT_BASE_DCOMP_FARITH: u64 = VT_BASE_DCOMP_FMODE + VT_LEN_DCOMP_FMODE
+pub const VT_BASE_DCOMP_FAFFINE: u64 = VT_BASE_DCOMP_FARITH + VT_LEN_DCOMP_FARITH
+pub const VT_BASE_WUC_FACTORY: u64 = VT_BASE_DCOMP_FAFFINE + VT_LEN_DCOMP_FAFFINE
+pub const VT_BASE_WUC_CLOSABLE: u64 = VT_BASE_WUC_FACTORY + VT_LEN_WUC_FACTORY
+pub const VT_BASE_WUC_MARKER: u64 = VT_BASE_WUC_CLOSABLE + VT_LEN_WUC_CLOSABLE
+pub const VT_BASE_WUC_OBJECT: u64 = VT_BASE_WUC_MARKER + VT_LEN_WUC_MARKER
+pub const VT_BASE_WUC_BRUSH: u64 = VT_BASE_WUC_OBJECT + VT_LEN_WUC_OBJECT
+pub const VT_BASE_WUC_BEZIER: u64 = VT_BASE_WUC_BRUSH + VT_LEN_WUC_BRUSH
+pub const VT_BASE_WUC_INSET: u64 = VT_BASE_WUC_BEZIER + VT_LEN_WUC_BEZIER
+pub const VT_BASE_WUC_PROPS: u64 = VT_BASE_WUC_INSET + VT_LEN_WUC_INSET
+pub const VT_BASE_WUC_PROPS2: u64 = VT_BASE_WUC_PROPS + VT_LEN_WUC_PROPS
+pub const VT_BASE_WUC_COMPOSITOR: u64 = VT_BASE_WUC_PROPS2 + VT_LEN_WUC_PROPS2
+pub const VT_BASE_FX_DESC_17763: u64 = VT_BASE_WUC_COMPOSITOR + VT_LEN_WUC_COMPOSITOR
+pub const VT_BASE_FX_DESC_14393: u64 = VT_BASE_FX_DESC_17763 + VT_LEN_FX_DESC_17763
+pub const VT_BASE_FX_SER: u64 = VT_BASE_FX_DESC_14393 + VT_LEN_FX_DESC_14393
+pub const VT_BASE_FX_WSTR: u64 = VT_BASE_FX_SER + VT_LEN_FX_SER
+pub const VT_BASE_FX_COMP_17763: u64 = VT_BASE_FX_WSTR + VT_LEN_FX_WSTR
+pub const VT_BASE_FX_COMP_14393: u64 = VT_BASE_FX_COMP_17763 + VT_LEN_FX_COMP_17763
+
+/// Total COM vtable slots populated across all `54` shared vtables (`661`).
+pub const VTABLE_SLOT_COUNT: u64 = VT_BASE_FX_COMP_14393 + VT_LEN_FX_COMP_14393
+
+/// Exclusive upper slot index of the synthetic COM vtable sub-band.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+/// Dense `ComKind` identifier (`0..54`).
+pub const CK_D3DRM_CF: u32 = 0u32
+pub const CK_D3DRM_DEV: u32 = 1u32
+pub const CK_DDRAWEX_CF: u32 = 2u32
+pub const CK_DDRAWEX_FAC: u32 = 3u32
+pub const CK_DXDIAG_CF: u32 = 4u32
+pub const CK_DXDIAG_PROV: u32 = 5u32
+pub const CK_DXDIAG_CONT: u32 = 6u32
+pub const CK_DCOMP_DEV1: u32 = 7u32
+pub const CK_DCOMP_DEV2: u32 = 8u32
+pub const CK_DCOMP_DEV3: u32 = 9u32
+pub const CK_DCOMP_TARGET: u32 = 10u32
+pub const CK_DCOMP_SHARED_TARGET: u32 = 11u32
+pub const CK_DCOMP_VISUAL: u32 = 12u32
+pub const CK_DCOMP_SURFACE: u32 = 13u32
+pub const CK_DCOMP_SFAC: u32 = 14u32
+pub const CK_DCOMP_ANIM: u32 = 15u32
+pub const CK_DCOMP_TRIGGER: u32 = 16u32
+pub const CK_DCOMP_T2D: u32 = 17u32
+pub const CK_DCOMP_SS2D: u32 = 18u32
+pub const CK_DCOMP_R2D_T3D: u32 = 19u32
+pub const CK_DCOMP_M2D: u32 = 20u32
+pub const CK_DCOMP_XGRP: u32 = 21u32
+pub const CK_DCOMP_S3D: u32 = 22u32
+pub const CK_DCOMP_R3D: u32 = 23u32
+pub const CK_DCOMP_M3D: u32 = 24u32
+pub const CK_DCOMP_EGRP: u32 = 25u32
+pub const CK_DCOMP_RCLIP: u32 = 26u32
+pub const CK_DCOMP_FBLUR: u32 = 27u32
+pub const CK_DCOMP_FBRIGHT: u32 = 28u32
+pub const CK_DCOMP_FCMAT: u32 = 29u32
+pub const CK_DCOMP_FSHADOW: u32 = 30u32
+pub const CK_DCOMP_FSINGLE: u32 = 31u32
+pub const CK_DCOMP_FTURB: u32 = 32u32
+pub const CK_DCOMP_FLIN: u32 = 33u32
+pub const CK_DCOMP_FTBL: u32 = 34u32
+pub const CK_DCOMP_FMODE: u32 = 35u32
+pub const CK_DCOMP_FARITH: u32 = 36u32
+pub const CK_DCOMP_FAFFINE: u32 = 37u32
+pub const CK_WUC_FACTORY: u32 = 38u32
+pub const CK_WUC_CLOSABLE: u32 = 39u32
+pub const CK_WUC_MARKER: u32 = 40u32
+pub const CK_WUC_OBJECT: u32 = 41u32
+pub const CK_WUC_BRUSH: u32 = 42u32
+pub const CK_WUC_BEZIER: u32 = 43u32
+pub const CK_WUC_INSET: u32 = 44u32
+pub const CK_WUC_PROPS: u32 = 45u32
+pub const CK_WUC_PROPS2: u32 = 46u32
+pub const CK_WUC_COMPOSITOR: u32 = 47u32
+pub const CK_FX_DESC_17763: u32 = 48u32
+pub const CK_FX_DESC_14393: u32 = 49u32
+pub const CK_FX_SER: u32 = 50u32
+pub const CK_FX_WSTR: u32 = 51u32
+pub const CK_FX_COMP_17763: u32 = 52u32
+pub const CK_FX_COMP_14393: u32 = 53u32
+
+pub const VT_BASES: [u64; 54] = [
+    VT_BASE_D3DRM_CF, VT_BASE_D3DRM_DEV, VT_BASE_DDRAWEX_CF, VT_BASE_DDRAWEX_FAC,
+    VT_BASE_DXDIAG_CF, VT_BASE_DXDIAG_PROV, VT_BASE_DXDIAG_CONT, VT_BASE_DCOMP_DEV1,
+    VT_BASE_DCOMP_DEV2, VT_BASE_DCOMP_DEV3, VT_BASE_DCOMP_TARGET, VT_BASE_DCOMP_SHARED_TARGET,
+    VT_BASE_DCOMP_VISUAL, VT_BASE_DCOMP_SURFACE, VT_BASE_DCOMP_SFAC, VT_BASE_DCOMP_ANIM,
+    VT_BASE_DCOMP_TRIGGER, VT_BASE_DCOMP_T2D, VT_BASE_DCOMP_SS2D, VT_BASE_DCOMP_R2D_T3D,
+    VT_BASE_DCOMP_M2D, VT_BASE_DCOMP_XGRP, VT_BASE_DCOMP_S3D, VT_BASE_DCOMP_R3D,
+    VT_BASE_DCOMP_M3D, VT_BASE_DCOMP_EGRP, VT_BASE_DCOMP_RCLIP, VT_BASE_DCOMP_FBLUR,
+    VT_BASE_DCOMP_FBRIGHT, VT_BASE_DCOMP_FCMAT, VT_BASE_DCOMP_FSHADOW, VT_BASE_DCOMP_FSINGLE,
+    VT_BASE_DCOMP_FTURB, VT_BASE_DCOMP_FLIN, VT_BASE_DCOMP_FTBL, VT_BASE_DCOMP_FMODE,
+    VT_BASE_DCOMP_FARITH, VT_BASE_DCOMP_FAFFINE, VT_BASE_WUC_FACTORY, VT_BASE_WUC_CLOSABLE,
+    VT_BASE_WUC_MARKER, VT_BASE_WUC_OBJECT, VT_BASE_WUC_BRUSH, VT_BASE_WUC_BEZIER,
+    VT_BASE_WUC_INSET, VT_BASE_WUC_PROPS, VT_BASE_WUC_PROPS2, VT_BASE_WUC_COMPOSITOR,
+    VT_BASE_FX_DESC_17763, VT_BASE_FX_DESC_14393, VT_BASE_FX_SER, VT_BASE_FX_WSTR,
+    VT_BASE_FX_COMP_17763, VT_BASE_FX_COMP_14393,
+]
+
+pub const VT_LENS: [u64; 54] = [
+    VT_LEN_D3DRM_CF, VT_LEN_D3DRM_DEV, VT_LEN_DDRAWEX_CF, VT_LEN_DDRAWEX_FAC,
+    VT_LEN_DXDIAG_CF, VT_LEN_DXDIAG_PROV, VT_LEN_DXDIAG_CONT, VT_LEN_DCOMP_DEV1,
+    VT_LEN_DCOMP_DEV2, VT_LEN_DCOMP_DEV3, VT_LEN_DCOMP_TARGET, VT_LEN_DCOMP_SHARED_TARGET,
+    VT_LEN_DCOMP_VISUAL, VT_LEN_DCOMP_SURFACE, VT_LEN_DCOMP_SFAC, VT_LEN_DCOMP_ANIM,
+    VT_LEN_DCOMP_TRIGGER, VT_LEN_DCOMP_T2D, VT_LEN_DCOMP_SS2D, VT_LEN_DCOMP_R2D_T3D,
+    VT_LEN_DCOMP_M2D, VT_LEN_DCOMP_XGRP, VT_LEN_DCOMP_S3D, VT_LEN_DCOMP_R3D,
+    VT_LEN_DCOMP_M3D, VT_LEN_DCOMP_EGRP, VT_LEN_DCOMP_RCLIP, VT_LEN_DCOMP_FBLUR,
+    VT_LEN_DCOMP_FBRIGHT, VT_LEN_DCOMP_FCMAT, VT_LEN_DCOMP_FSHADOW, VT_LEN_DCOMP_FSINGLE,
+    VT_LEN_DCOMP_FTURB, VT_LEN_DCOMP_FLIN, VT_LEN_DCOMP_FTBL, VT_LEN_DCOMP_FMODE,
+    VT_LEN_DCOMP_FARITH, VT_LEN_DCOMP_FAFFINE, VT_LEN_WUC_FACTORY, VT_LEN_WUC_CLOSABLE,
+    VT_LEN_WUC_MARKER, VT_LEN_WUC_OBJECT, VT_LEN_WUC_BRUSH, VT_LEN_WUC_BEZIER,
+    VT_LEN_WUC_INSET, VT_LEN_WUC_PROPS, VT_LEN_WUC_PROPS2, VT_LEN_WUC_COMPOSITOR,
+    VT_LEN_FX_DESC_17763, VT_LEN_FX_DESC_14393, VT_LEN_FX_SER, VT_LEN_FX_WSTR,
+    VT_LEN_FX_COMP_17763, VT_LEN_FX_COMP_14393,
+]
+
+// ---------------------------------------------------------------------------
+// Additional HRESULT / DDERR / DCI / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const DD_OK: i32 = 0i32
+pub const DDERR_INVALIDPARAMS: i32 = win32_abi_core.E_INVALIDARG
+pub const DDERR_UNSUPPORTED: i32 = win32_abi_core.E_NOTIMPL
+
+pub const D3DRMERR_BADVALUE: i32 = -0x7789_FD32i32 // 0x8876_02CE
+pub const HRESULT_ERROR_NOT_SUPPORTED: i32 = -0x7FF8_FFCEi32 // 0x8007_0032
+pub const DXDIAG_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86i32 // 0x8007_007A
+pub const RO_E_CLOSED: i32 = -0x7FFF_FFEDi32 // 0x8000_0013
+pub const HRESULT_FROM_NT_ACCESS_VIOLATION: i32 = -0x2FFF_FFFBi32 // 0xD000_0005
+pub const HRESULT_FROM_NT_PRESENT_OCCLUDED: i32 = -0x2FE1_FFFAi32 // 0xD01E_0006
+
+pub const DCI_OK: i32 = 0i32
+pub const DCI_FAIL_GENERIC: i32 = -1i32
+pub const DCI_FAIL_INVALIDSURFACE: i32 = -3i32
+pub const DCI_FAIL_UNSUPPORTED: i32 = -4i32
+
+pub const MIL_RESOURCE_TYPE_VISUAL: u32 = 0xB5u32
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument & result structs, registration contract structs
+// ---------------------------------------------------------------------------
+
+/// Win64 integer call registers (`rcx..r9`, `rsp`) plus the low 64 IEEE-754
+/// bits of `xmm0..xmm3` (72 bytes; intentionally omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+/// Summary returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Validation failure returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Metadata descriptor for one fixed PE32+ ordinal registered on `dcomp.dll`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub label: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+}
+
+/// Metadata descriptor for one `.Forward` export registered by `win32_t3_gfx_1`.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Metadata descriptor for one exported `DataPtr` (empty; `0` data exports).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+pub fn hr_to_rax(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+priv fn ret_void() -> DispatchResult { DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u64(v: u64) -> DispatchResult { DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u32(v: u32) -> DispatchResult { DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_u8(v: u8) -> DispatchResult { DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_i32(v: i32) -> DispatchResult { DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_hr(hr: i32) -> DispatchResult { DispatchResult { rax: hr_to_rax(hr), xmm0: 0u64, returns_xmm0: false } }
+priv fn ret_f32(v: f32) -> DispatchResult { DispatchResult { rax: 0u64, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true } }
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> { (try port_bytes.checked_add_u64(a, b)).ok() }
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> { (try port_bytes.checked_mul_u64(a, b)).ok() }
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > std.u32.MAX.to_u64() { std.u32.MAX } else { s.to_u32() }
+}
+priv fn sat_add_u64(a: u64, b: u64) -> u64 { checked_add_u64(a, b) ?? std.u64.MAX }
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0i64 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+priv fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b < 0i64 && a > std.i64.MAX + b { return .None }
+    if b > 0i64 && a < std.i64.MIN + b { return .None }
+    .Some(a - b)
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ascii_to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let u = if b >= 0x61u8 && b <= 0x7Au8 { b - 32u8 } else { b }
+        out.push_byte(u)
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn push_hex_padded(mut b: std.bytes.Bytes, v: u64, digits: u64, upper: bool) {
+    let hex_lo: str = "0123456789abcdef"
+    let hex_hi: str = "0123456789ABCDEF"
+    let tbl = if upper { hex_hi } else { hex_lo }
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib = (v >> (i * 4u64)) & 0xFu64
+        b.push_byte(tbl.byte(nib))
+    }
+}
+
+priv fn push_dec_u32_pad2(mut b: std.bytes.Bytes, v: u32) {
+    if v < 10u32 { b.push_byte(0x30u8) }
+    b.push_u64(v.to_u64())
+}
+
+priv fn vec_remove_u64_at(mut v: Vec<u64>, idx: u64) -> Option<u64> {
+    let n = v.len()
+    if idx >= n { return .None }
+    let removed = v[idx]
+    let next: Vec<u64> = Vec.with_capacity(n - 1u64)
+    for i in 0u64..n {
+        if i != idx { next.push(v[i]) }
+    }
+    v = move next
+    .Some(removed)
+}
+
+priv fn vec_insert_u64_at(mut v: Vec<u64>, idx: u64, val: u64) {
+    let n = v.len()
+    let pos = if idx > n { n } else { idx }
+    let next: Vec<u64> = Vec.with_capacity(n + 1u64)
+    for i in 0u64..pos { next.push(v[i]) }
+    next.push(val)
+    for i in pos..n { next.push(v[i]) }
+    v = move next
+}
+
+priv fn vec_find_u64(v: [u64], needle: u64) -> Option<u64> {
+    for i in 0u64..v.len() {
+        if v[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vec_find_str(v: Vec<str>, needle: str) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}

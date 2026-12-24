@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{d3dim,d3drm,
+// dciman32,dcomp,ddrawex,dxdiagn,dxtrans,mf3216}.rs (ported from Wine 11.23
+// and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Range-split Win64 positional ABI dispatcher (`<= 46` arms per `match`) for
+/// all `91` local `.FnPtr` exports, `6` DCIMAN32 surface callback thunks, and
+/// `54` COM vtable classes in `win32_t3_gfx_1` (slot `0x8E`).
+namespace win32_t3_gfx_1
+
+// ---------------------------------------------------------------------------
+// `Win64Args` positional accessors
+// ---------------------------------------------------------------------------
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f32.from_bits(low_u32(raw))
+}
+
+pub fn Win64Args.f64(a: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f64.from_bits(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Local COM vtable dispatcher (shared by dispatch_va_at and dcomp_any_retain)
+// ---------------------------------------------------------------------------
+
+priv fn com_dispatch_by_kind(
+    mut st: Gfx1State,
+    kind: u32,
+    slot: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if st.call_depth >= MAX_CALL_DEPTH { return .Some(ret_hr(win32_abi_core.E_FAIL)) }
+    st.call_depth += 1u32
+    let res = match kind {
+        CK_D3DRM_CF => d3drm_dispatch_cf(mut st, slot, a)
+        CK_D3DRM_DEV => d3drm_dispatch_dev(mut st, slot, a)
+        CK_DDRAWEX_CF => ddrawex_dispatch_cf(mut st, slot, a)
+        CK_DDRAWEX_FAC => ddrawex_dispatch_fac(mut st, slot, a)
+        CK_DXDIAG_CF => dxdiag_dispatch_cf(mut st, slot, a)
+        CK_DXDIAG_PROV => dxdiag_dispatch_prov(mut st, slot, a)
+        CK_DXDIAG_CONT => dxdiag_dispatch_cont(mut st, slot, a)
+        CK_DCOMP_DEV1 | CK_DCOMP_DEV2 | CK_DCOMP_DEV3 => dcomp_dispatch_device(mut st, kind, slot, a)
+        CK_DCOMP_TARGET => dcomp_dispatch_target(mut st, slot, a)
+        CK_DCOMP_SHARED_TARGET => dcomp_dispatch_shared_target(mut st, slot, a)
+        CK_DCOMP_VISUAL => dcomp_dispatch_visual(mut st, slot, a)
+        CK_DCOMP_SURFACE => dcomp_dispatch_surface(mut st, slot, a)
+        CK_DCOMP_SFAC => dcomp_dispatch_sfac(mut st, slot, a)
+        CK_DCOMP_ANIM => dcomp_dispatch_anim(mut st, slot, a)
+        CK_DCOMP_TRIGGER => dcomp_dispatch_trigger(mut st, slot, a)
+        CK_DCOMP_T2D | CK_DCOMP_SS2D | CK_DCOMP_R2D_T3D | CK_DCOMP_M2D
+        | CK_DCOMP_XGRP | CK_DCOMP_S3D | CK_DCOMP_R3D | CK_DCOMP_M3D
+        | CK_DCOMP_EGRP | CK_DCOMP_RCLIP => dcomp_dispatch_prop(mut st, kind, slot, a)
+        CK_DCOMP_FBLUR | CK_DCOMP_FBRIGHT | CK_DCOMP_FCMAT | CK_DCOMP_FSHADOW
+        | CK_DCOMP_FSINGLE | CK_DCOMP_FTURB | CK_DCOMP_FLIN | CK_DCOMP_FTBL
+        | CK_DCOMP_FMODE | CK_DCOMP_FARITH | CK_DCOMP_FAFFINE => dcomp_dispatch_filter(mut st, kind, slot, a)
+        CK_WUC_FACTORY | CK_WUC_CLOSABLE | CK_WUC_MARKER | CK_WUC_OBJECT
+        | CK_WUC_BRUSH | CK_WUC_BEZIER | CK_WUC_INSET | CK_WUC_PROPS
+        | CK_WUC_PROPS2 | CK_WUC_COMPOSITOR => wuc_dispatch(mut st, kind, slot, a)
+        CK_FX_DESC_17763 | CK_FX_DESC_14393 => fx_dispatch_desc(mut st, kind, slot, a)
+        CK_FX_SER | CK_FX_WSTR => fx_dispatch_buf(mut st, kind, slot, a)
+        CK_FX_COMP_17763 | CK_FX_COMP_14393 => fx_dispatch_compiled(mut st, kind, slot, a)
+        _ => { st.call_depth -= 1u32; return .None }
+    }
+    st.call_depth -= 1u32
+    .Some(res)
+}
+
+priv fn com_dispatch_local(
+    mut st: Gfx1State,
+    face_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let fe = com_lookup_face(st, face_va)?
+    com_dispatch_by_kind(mut st, fe.kind, slot, a)
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch bands (46 + 45 = 91 local `.FnPtr` exports)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_band_0(
+    mut st: Gfx1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    match id {
+        // d3dim.dll (0..13)
+        0u32 => { d3dim_free(mut st, a.rcx); .Some(ret_void()) }
+        1u32 => .Some(ret_hr(d3dim_malloc(mut st, a.rcx, a.rdx)))
+        2u32 => .Some(ret_hr(d3dim_realloc(mut st, a.rcx, a.rdx)))
+        3u32 => .Some(ret_hr(d3dim_create(a.rcx, a.rdx, a.r8)))
+        4u32 => .Some(ret_hr(d3dim_create_device(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        5u32 => .Some(ret_hr(d3dim_create_texture(a.rcx, a.rdx, a.r8, a.r9)))
+        6u32 => .Some(ret_u32(d3dim_get_sw_rast_z_pix_fmts(mut st, a.rcx, a.rdx)))
+        7u32 | 8u32 | 9u32 | 10u32 | 11u32 | 12u32 => .Some(ret_hr(DD_OK))
+        // d3drm.dll (13..36)
+        13u32 => .Some(ret_f32(d3drm_color_get_ch(a.u32(0u64), 24u32)))
+        14u32 => .Some(ret_f32(d3drm_color_get_ch(a.u32(0u64), 0u32)))
+        15u32 => .Some(ret_f32(d3drm_color_get_ch(a.u32(0u64), 8u32)))
+        16u32 => .Some(ret_f32(d3drm_color_get_ch(a.u32(0u64), 16u32)))
+        17u32 => .Some(ret_u32(rm_pack_color(a.f32(0u64), a.f32(1u64), a.f32(2u64), 1.0f32)))
+        18u32 => .Some(ret_u32(rm_pack_color(a.f32(0u64), a.f32(1u64), a.f32(2u64), a.f32(3u64))))
+        19u32 => { d3drm_matrix_from_quat(a.rcx, a.rdx); .Some(ret_void()) }
+        20u32 => .Some(ret_u64(d3drm_quat_from_rotation(a.rcx, a.rdx, a.f32(2u64))))
+        21u32 => .Some(ret_u64(d3drm_quat_multiply(a.rcx, a.rdx, a.r8)))
+        22u32 => .Some(ret_u64(d3drm_quat_slerp(a.rcx, a.rdx, a.r8, a.f32(3u64))))
+        23u32 => .Some(ret_u64(d3drm_vec_add(a.rcx, a.rdx, a.r8)))
+        24u32 => .Some(ret_u64(d3drm_vec_cross(a.rcx, a.rdx, a.r8)))
+        25u32 => .Some(ret_f32(d3drm_vec_dot(a.rcx, a.rdx)))
+        26u32 => .Some(ret_f32(d3drm_vec_mod(a.rcx)))
+        27u32 => .Some(ret_u64(d3drm_vec_normalize(a.rcx)))
+        28u32 => .Some(ret_u64(d3drm_vec_random(mut st, a.rcx)))
+        29u32 => .Some(ret_u64(d3drm_vec_reflect(a.rcx, a.rdx, a.r8)))
+        30u32 => .Some(ret_u64(d3drm_vec_rotate(a.rcx, a.rdx, a.r8, a.f32(3u64))))
+        31u32 => .Some(ret_u64(d3drm_vec_scale(a.rcx, a.rdx, a.f32(2u64))))
+        32u32 => .Some(ret_u64(d3drm_vec_sub(a.rcx, a.rdx, a.r8)))
+        33u32 => .Some(ret_hr(d3drm_create(mut st, a.rcx)))
+        34u32 => .Some(ret_hr(d3drm_dll_can_unload_now(st)))
+        35u32 => .Some(ret_hr(d3drm_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        // dciman32.dll (36..46)
+        36u32 => .Some(ret_i32(dci_begin_access(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64))))
+        37u32 => { dci_close_provider(mut st, a.rcx); .Some(ret_void()) }
+        38u32 => .Some(ret_i32(dci_create_offscreen(
+            mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64),
+            a.u32(4u64), a.u32(5u64), a.u32(6u64), a.u32(7u64), a.u32(8u64), a.arg(9u64),
+        )))
+        39u32 => .Some(ret_i32(dci_create_overlay(mut st, a.rcx, a.rdx, a.r8)))
+        40u32 => .Some(ret_i32(dci_create_primary(mut st, a.rcx, a.rdx)))
+        41u32 => { dci_destroy(mut st, a.rcx); .Some(ret_void()) }
+        42u32 => .Some(ret_i32(dci_draw(st, a.rcx)))
+        43u32 => { dci_end_access(mut st, a.rcx); .Some(ret_void()) }
+        44u32 => .Some(ret_i32(dci_enum(a.rcx, a.r9)))
+        45u32 => .Some(ret_u64(dci_open_provider(mut st)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: Gfx1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    match id {
+        // dciman32.dll (46..56)
+        46u32 => .Some(ret_i32(dci_set_clip_list(mut st, a.rcx, a.rdx)))
+        47u32 => .Some(ret_i32(dci_set_destination(mut st, a.rcx, a.rdx, a.r8)))
+        48u32 => .Some(ret_i32(dci_set_src_dest_clip(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        49u32 => .Some(ret_u32(dci_get_dc_region_data(a.rcx, a.u32(1u64), a.r8)))
+        50u32 => .Some(ret_u32(dci_get_window_region_data(a.rcx, a.u32(1u64), a.r8)))
+        51u32 => { dci_win_watch_close(mut st, a.rcx); .Some(ret_void()) }
+        52u32 => .Some(ret_i32(dci_win_watch_did_status_change(mut st, a.rcx)))
+        53u32 => .Some(ret_u32(dci_win_watch_get_clip_list(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        54u32 => .Some(ret_i32(dci_win_watch_notify(mut st, a.rcx, a.rdx, a.r8)))
+        55u32 => .Some(ret_u64(dci_win_watch_open(mut st, a.rcx)))
+        // dcomp.dll named (56..62)
+        56u32 => .Some(ret_hr(dcomp_compile_effect_description(mut st, a.rcx, a.rdx)))
+        57u32 => .Some(ret_hr(dcomp_create_effect_description(mut st, a.rcx, a.rdx, a.r8)))
+        58u32 => .Some(ret_hr(dcomp_deserialize_effect_description(mut st, a.rcx, a.u32(1u64), a.r8)))
+        59u32 => .Some(ret_hr(dcomp_dll_get_activation_factory(mut st, a.rcx, a.rdx)))
+        60u32 => .Some(ret_hr(dcomp_dwm_enable_mmcss(a.i32(0u64))))
+        61u32 => .Some(ret_hr(dcomp_serialize_effect_description(mut st, a.rcx, a.rdx)))
+        // dcomp.dll ordinal-only (62..68)
+        62u32 => .Some(ret_hr(dcomp_ord_1017(mut st, a.rcx, a.rdx, a.r8)))
+        63u32 => .Some(ret_hr(dcomp_ord_1031(st, a.rcx, a.rdx, a.r8)))
+        64u32 => .Some(ret_hr(dcomp_ord_1038(mut st, a.rcx, a.rdx)))
+        65u32 => .Some(ret_hr(dcomp_ord_1039(mut st, a.rcx, a.rdx, a.r8)))
+        66u32 => .Some(ret_hr(dcomp_ord_1040(a.rcx)))
+        67u32 => .Some(ret_hr(dcomp_ord_1041(mut st, a.rcx, a.rdx, a.r8)))
+        // ddrawex.dll (68..72)
+        68u32 => .Some(ret_hr(ddrawex_dll_can_unload_now(st)))
+        69u32 => .Some(ret_hr(ddrawex_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        70u32 | 71u32 => .Some(ret_hr(win32_abi_core.S_OK))
+        // dxdiagn.dll (72..76)
+        72u32 => .Some(ret_hr(dxdiag_dll_can_unload_now(st)))
+        73u32 => .Some(ret_hr(dxdiag_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        74u32 | 75u32 => .Some(ret_hr(win32_abi_core.S_OK))
+        // dxtrans.dll (76..87)
+        76u32 => { dxtrans_const_over_array(a.rcx, a.rdx, a.u32(2u64)); .Some(ret_void()) }
+        77u32 => { dxtrans_const_under_array(a.rcx, a.rdx, a.u32(2u64)); .Some(ret_void()) }
+        78u32 => { dxtrans_dither_array(a.rcx); .Some(ret_void()) }
+        79u32 => { dxtrans_linear_interpolate_array(a.rcx, a.rdx, a.r8, a.u32(3u64)); .Some(ret_void()) }
+        80u32 | 81u32 => { dxtrans_over_array(a.rcx, a.rdx, a.u32(2u64)); .Some(ret_void()) }
+        82u32 | 85u32 | 86u32 => .Some(ret_hr(win32_abi_core.S_OK))
+        83u32 => .Some(ret_hr(dxtrans_dll_enum_class_objects(a.u32(0u64), a.rdx, a.r8)))
+        84u32 => .Some(ret_hr(dxtrans_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        // mf3216.dll (87..91)
+        87u32 | 88u32 => .Some(ret_u32(mf3216_convert_emf_to_wmf(a.rcx, a.u32(1u64), a.r8, a.i32(3u64))))
+        89u32 => .Some(ret_u32(mf3216_convert_wmf_to_emf(a.u32(0u64), a.rdx, a.u32(2u64), a.r9)))
+        90u32 => .Some(ret_i32(win32_abi_core.TRUE))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut st: Gfx1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if st.destroyed { return .None }
+    if id < 46u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 91u32 { return dispatch_band_1(mut st, id, a) }
+    .None
+}
+
+pub fn dispatch_by_id(
+    mut st: Gfx1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: Gfx1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if callback_id_from_va(base, stride, va) is .Some(cb_idx) {
+        return dci_dispatch_callback(mut st, cb_idx, a)
+    }
+    if vtable_target_from_va(base, stride, va) is .Some((kind, slot)) {
+        return com_dispatch_by_kind(mut st, kind, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: Gfx1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: Gfx1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: Gfx1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx1Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: Gfx1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: Gfx1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_context_with_host(
+    mut st: Gfx1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+pub fn dispatch_context(
+    mut st: Gfx1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Gfx1Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

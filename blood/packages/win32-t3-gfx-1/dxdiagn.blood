@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dxdiagn.rs (ported from Wine 11.23
+// dlls/dxdiagn/, LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `dxdiagn.dll`: DirectX Diagnostic Tool COM provider (`4` exports),
+/// `CLSID_DxDiagProvider`, `IDxDiagProvider` (`5` slots), `IDxDiagContainer`
+/// (`9` slots), and `IClassFactory` (`5` slots), populated from
+/// `Gfx1Host.query_host_diag()`.
+namespace win32_t3_gfx_1
+
+priv const DXDIAG_DX9_SDK_VERSION: u32 = 111u32
+priv const VT_I4: u16 = 3u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_UI4: u16 = 19u16
+
+priv enum DiagVal {
+    Bstr(str)
+    Ui4(u32)
+    I4(i32)
+    Bool(bool)
+}
+
+priv struct DiagProp {
+    key: str
+    val: DiagVal
+}
+
+priv struct DiagNode {
+    name: str
+    props: Vec<DiagProp>
+    children: Vec<u32>
+}
+
+priv struct DiagTree {
+    refs: u32
+    nodes: Vec<DiagNode>
+}
+
+@derive(Copy)
+priv struct DxdiagCfObj {
+    refs: u32
+    face_va: u64
+}
+
+@derive(Copy)
+priv struct DxdiagProvObj {
+    refs: u32
+    face_va: u64
+    tree_id: u32
+}
+
+@derive(Copy)
+priv struct DxdiagContObj {
+    refs: u32
+    face_va: u64
+    tree_id: u32
+    node_idx: u32
+}
+
+priv fn diag_new_node(name: str) -> DiagNode {
+    DiagNode { name: name.clone(), props: Vec.new(), children: Vec.new() }
+}
+
+priv fn diag_bstr(mut n: DiagNode, k: str, v: str) {
+    n.props.push(DiagProp { key: k.clone(), val: .Bstr(v.clone()) })
+}
+
+priv fn diag_ui4(mut n: DiagNode, k: str, v: u32) {
+    n.props.push(DiagProp { key: k.clone(), val: .Ui4(v) })
+}
+
+priv fn diag_i4(mut n: DiagNode, k: str, v: i32) {
+    n.props.push(DiagProp { key: k.clone(), val: .I4(v) })
+}
+
+priv fn diag_bool(mut n: DiagNode, k: str, v: bool) {
+    n.props.push(DiagProp { key: k.clone(), val: .Bool(v) })
+}
+
+priv fn diag_det_guid_str(tag_s: str, idx: u64) -> str {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..tag_s.len() {
+        h ^= tag_s.byte(i).to_u64()
+        h = wrap_mul_u64(h, 0x0000_0100_0000_01B3u64)
+    }
+    h ^= idx
+    let d1 = (h >> 32u64) & 0xFFFF_FFFFu64
+    let d2 = (h >> 16u64) & 0xFFFFu64
+    let d3 = 0x4000u64 | (h & 0x0FFFu64)
+    let h2 = wrap_mul_u64(h, 0x9E37_79B9_7F4A_7C15u64) ^ 0xA5A5_5A5A_1234_5678u64
+    h2 ^= h2 >> 33u64
+    let b0 = ((h2 >> 56u64) & 0x3Fu64) | 0x80u64
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    push_hex_padded(mut b, d1, 8u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, d2, 4u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, d3, 4u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, b0, 2u64, false)
+    push_hex_padded(mut b, (h2 >> 48u64) & 0xFFu64, 2u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, (h2 >> 40u64) & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, (h2 >> 32u64) & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, (h2 >> 24u64) & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, (h2 >> 16u64) & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, (h2 >> 8u64) & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, h2 & 0xFFu64, 2u64, false)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn fmt_hex_prefixed(v: u64, digits: u64, upper: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(digits + 2u64)
+    b.push_str("0x")
+    push_hex_padded(mut b, v, digits, upper)
+    (try b.to_str()).ok() ?? "0x0"
+}
+
+priv fn fmt_hex_bare(v: u64, digits: u64, upper: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(digits)
+    push_hex_padded(mut b, v, digits, upper)
+    (try b.to_str()).ok() ?? "0"
+}
+
+priv fn fmt_vram_mb_1dec(bytes: u64) -> str {
+    let tenths = ((bytes.to_f64() / (1024.0f64 * 1024.0f64)) * 10.0f64 + 0.5f64).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac MB"
+}
+
+priv fn diag_build_tree(info: HostDiagInfo) -> Vec<DiagNode> {
+    let nodes: Vec<DiagNode> = Vec.with_capacity(16u64)
+    nodes.push(diag_new_node("")) // index 0 = root
+
+    // 1. DxDiag_SystemInfo
+    let sys = diag_new_node("DxDiag_SystemInfo")
+    let phys_mb = info.phys_mem_bytes / (1024u64 * 1024u64)
+    diag_ui4(mut sys, "dwDirectXVersionMajor", 12u32)
+    diag_ui4(mut sys, "dwDirectXVersionMinor", 0u32)
+    diag_bstr(mut sys, "szDirectXVersionLetter", "")
+    diag_bstr(mut sys, "szDirectXVersionEnglish", "12.00.19045.0000")
+    diag_bstr(mut sys, "szDirectXVersionLongEnglish", "DirectX 12 (12.00.19045.0000)")
+    diag_bool(mut sys, "bDebug", false)
+    diag_bool(mut sys, "bIsD3DDebugRuntime", false)
+    diag_bool(mut sys, "bNECPC98", false)
+    diag_bool(mut sys, "bNetMeetingRunning", false)
+    diag_bstr(mut sys, "ullPhysicalMemory", "${info.phys_mem_bytes}")
+    diag_bstr(mut sys, "ullUsedPageFile", "0")
+    diag_bstr(mut sys, "ullAvailPageFile", "${info.phys_mem_bytes}")
+    diag_bstr(mut sys, "szPhysicalMemoryEnglish", "${phys_mb}MB RAM")
+    let pf = "0MB used, ${phys_mb}MB available"
+    diag_bstr(mut sys, "szPageFileEnglish", pf)
+    diag_bstr(mut sys, "szPageFileLocalized", pf)
+    diag_ui4(mut sys, "dwOSMajorVersion", 10u32)
+    diag_ui4(mut sys, "dwOSMinorVersion", 0u32)
+    diag_ui4(mut sys, "dwOSBuildNumber", 19045u32)
+    diag_ui4(mut sys, "dwOSPlatformID", 2u32)
+    diag_bstr(mut sys, "szCSDVersion", "")
+    let os_str = "Windows 10 Pro 64-bit (10.0, Build 19045)"
+    diag_bstr(mut sys, "szOSLocalized", os_str)
+    diag_bstr(mut sys, "szOSExLocalized", os_str)
+    diag_bstr(mut sys, "szOSExLongLocalized", os_str)
+    diag_bstr(mut sys, "szOSEnglish", os_str)
+    diag_bstr(mut sys, "szOSExEnglish", os_str)
+    diag_bstr(mut sys, "szOSExLongEnglish", os_str)
+    diag_bstr(mut sys, "szWindowsDir", "C:\\Windows")
+    diag_bstr(mut sys, "szMachineNameLocalized", info.hostname)
+    diag_bstr(mut sys, "szMachineNameEnglish", info.hostname)
+    diag_bstr(mut sys, "szSystemManufacturerEnglish", "Apple Inc.")
+    diag_bstr(mut sys, "szSystemModelEnglish", "Apple Silicon")
+    diag_bstr(mut sys, "szBIOSEnglish", "Apple Boot ROM")
+    let cpus = if info.cpu_count == 0u32 { 1u32 } else { info.cpu_count }
+    diag_bstr(mut sys, "szProcessorEnglish", "${info.cpu_brand} (${cpus} CPUs), ~3200MHz")
+    diag_bstr(mut sys, "szSetupParamEnglish", "Not present")
+    diag_bstr(mut sys, "szDxDiagVersion", "10.00.19045.0000")
+    diag_bstr(mut sys, "szLanguagesLocalized", "English (Regional Setting: English)")
+    diag_bstr(mut sys, "szLanguagesEnglish", "English (Regional Setting: English)")
+    diag_bstr(mut sys, "szTimeLocalized", info.time_loc)
+    diag_bstr(mut sys, "szTimeEnglish", info.time_eng)
+    let sys_idx = nodes.len().to_u32()
+    nodes.push(move sys)
+    nodes[0u64].children.push(sys_idx)
+
+    // 2. DxDiag_DisplayDevices -> "0"
+    let dev = diag_new_node("0")
+    let mode_str = "${info.display_w} x ${info.display_h} (32 bit) (${info.display_hz}Hz)"
+    let mem_str = fmt_vram_mb_1dec(info.vram_bytes)
+    let g_up = ascii_to_upper(diag_det_guid_str(info.gpu_name, 0u64))
+    let ven_up = fmt_hex_bare(info.vendor_id.to_u64(), 4u64, true)
+    let dev_up = fmt_hex_bare(info.device_id.to_u64(), 4u64, true)
+    diag_bstr(mut dev, "szDriverName", info.driver_name)
+    diag_bstr(mut dev, "szDescription", info.gpu_name)
+    diag_bstr(mut dev, "szDeviceName", "\\\\.\\DISPLAY1")
+    diag_bstr(mut dev, "szDriverVersion", info.driver_version)
+    diag_bstr(mut dev, "szVendorId", fmt_hex_prefixed(info.vendor_id.to_u64(), 4u64, false))
+    diag_bstr(mut dev, "szDeviceId", fmt_hex_prefixed(info.device_id.to_u64(), 4u64, false))
+    diag_bstr(mut dev, "szSubSysId", fmt_hex_prefixed(info.subsys_id.to_u64(), 8u64, false))
+    diag_bstr(mut dev, "szRevisionId", fmt_hex_prefixed(info.revision.to_u64(), 4u64, false))
+    diag_bstr(mut dev, "szDeviceIdentifier", "{${g_up}}")
+    diag_bstr(mut dev, "szManufacturer", info.vendor_name)
+    diag_bstr(mut dev, "szChipType", info.gpu_name)
+    diag_bstr(mut dev, "szDACType", "Integrated RAMDAC")
+    diag_bstr(mut dev, "szRevision", "${info.revision}")
+    diag_bstr(mut dev, "szKeyDeviceKey", "")
+    diag_bstr(mut dev, "szKeyDeviceID", "PCI\\VEN_${ven_up}&DEV_${dev_up}")
+    diag_bstr(mut dev, "szDisplayMemoryLocalized", mem_str)
+    diag_bstr(mut dev, "szDisplayMemoryEnglish", mem_str)
+    diag_ui4(mut dev, "dwWidth", info.display_w)
+    diag_ui4(mut dev, "dwHeight", info.display_h)
+    diag_ui4(mut dev, "dwBpp", 32u32)
+    diag_ui4(mut dev, "dwRefreshRate", info.display_hz)
+    diag_bstr(mut dev, "szDisplayModeLocalized", mode_str)
+    diag_bstr(mut dev, "szDisplayModeEnglish", mode_str)
+    diag_bool(mut dev, "b3DAccelerationEnabled", true)
+    diag_bool(mut dev, "b3DAccelerationExists", true)
+    diag_bool(mut dev, "bAGPEnabled", true)
+    diag_bool(mut dev, "bAGPExistenceValid", true)
+    diag_bool(mut dev, "bAGPExists", true)
+    diag_bool(mut dev, "bDDAccelerationEnabled", true)
+    diag_bool(mut dev, "bNoHardware", false)
+    diag_bool(mut dev, "bCanRenderWindow", true)
+    diag_bstr(mut dev, "szMonitorName", "Apple Display")
+    diag_bstr(mut dev, "szMonitorMaxRes", "${info.display_w},${info.display_h}")
+    diag_bstr(mut dev, "szDriverAttributes", "Final Retail")
+    diag_bstr(mut dev, "szDriverLanguageEnglish", "English")
+    diag_bstr(mut dev, "szDriverLanguageLocalized", "English")
+    diag_bstr(mut dev, "szDriverDateEnglish", info.driver_date)
+    diag_bstr(mut dev, "szDriverDateLocalized", info.driver_date)
+    diag_i4(mut dev, "lDriverSize", 10i32 * 1024i32 * 1024i32)
+    diag_bstr(mut dev, "szMiniVdd", "n/a")
+    diag_bstr(mut dev, "szMiniVddDateLocalized", "n/a")
+    diag_bstr(mut dev, "szMiniVddDateEnglish", "n/a")
+    diag_i4(mut dev, "lMiniVddSize", 0i32)
+    diag_bstr(mut dev, "szVdd", "n/a")
+    diag_bool(mut dev, "bDriverBeta", false)
+    diag_bool(mut dev, "bDriverDebug", false)
+    diag_bool(mut dev, "bDriverSigned", true)
+    diag_bool(mut dev, "bDriverSignedValid", true)
+    diag_bstr(mut dev, "szDriverSignDate", info.driver_date)
+    diag_ui4(mut dev, "dwDDIVersion", 12u32)
+    diag_bstr(mut dev, "szDDIVersionEnglish", "12")
+    diag_bstr(mut dev, "szDDIVersionLocalized", "12")
+    diag_ui4(mut dev, "iAdapter", 0u32)
+    diag_ui4(mut dev, "dwWHQLLevel", 0u32)
+    let dev_idx = nodes.len().to_u32()
+    nodes.push(move dev)
+    let disp = diag_new_node("DxDiag_DisplayDevices")
+    disp.children.push(dev_idx)
+    let disp_idx = nodes.len().to_u32()
+    nodes.push(move disp)
+    nodes[0u64].children.push(disp_idx)
+
+    // 3. DxDiag_DirectSound
+    let out_cont = diag_new_node("DxDiag_SoundDevices")
+    for i in 0u64..info.sound_outputs.len() {
+        let sd = info.sound_outputs[i]
+        let dn = diag_new_node("$i")
+        diag_bstr(mut dn, "szGuidDeviceID", diag_det_guid_str(sd.uid, i))
+        diag_bstr(mut dn, "szDescription", sd.name)
+        diag_bstr(mut dn, "szDriverName", "coreaudio.sys")
+        diag_bstr(mut dn, "szDriverPath", "C:\\Windows\\System32\\drivers\\coreaudio.sys")
+        diag_bstr(mut dn, "szHardwareID", "COREAUDIO\\${sd.uid}")
+        diag_bool(mut dn, "bDefaultSoundPlayback", i == 0u64)
+        diag_bool(mut dn, "bDefaultVoicePlayback", i == 0u64)
+        let di = nodes.len().to_u32()
+        nodes.push(move dn)
+        out_cont.children.push(di)
+    }
+    let out_idx = nodes.len().to_u32()
+    nodes.push(move out_cont)
+
+    let in_cont = diag_new_node("DxDiag_SoundCaptureDevices")
+    for i in 0u64..info.sound_inputs.len() {
+        let sd = info.sound_inputs[i]
+        let dn = diag_new_node("$i")
+        diag_bstr(mut dn, "szGuidDeviceID", diag_det_guid_str(sd.uid, i + 1000u64))
+        diag_bstr(mut dn, "szDescription", sd.name)
+        diag_bstr(mut dn, "szDriverName", "coreaudio.sys")
+        diag_bstr(mut dn, "szDriverPath", "C:\\Windows\\System32\\drivers\\coreaudio.sys")
+        diag_bstr(mut dn, "szHardwareID", "COREAUDIO\\${sd.uid}")
+        diag_bool(mut dn, "bDefaultSoundRecording", i == 0u64)
+        diag_bool(mut dn, "bDefaultVoiceRecording", i == 0u64)
+        let di = nodes.len().to_u32()
+        nodes.push(move dn)
+        in_cont.children.push(di)
+    }
+    let in_idx = nodes.len().to_u32()
+    nodes.push(move in_cont)
+
+    let ds = diag_new_node("DxDiag_DirectSound")
+    ds.children.push(out_idx)
+    ds.children.push(in_idx)
+    let ds_idx = nodes.len().to_u32()
+    nodes.push(move ds)
+    nodes[0u64].children.push(ds_idx)
+
+    let empties: [str; 7] = [
+        "DxDiag_DirectMusic",
+        "DxDiag_DirectInput",
+        "DxDiag_DirectPlay",
+        "DxDiag_SystemDevices",
+        "DxDiag_DirectXFiles",
+        "DxDiag_DirectShowFilters",
+        "DxDiag_LogicalDisks",
+    ]
+    for i in 0u64..7u64 {
+        let ei = nodes.len().to_u32()
+        nodes.push(diag_new_node(empties[i]))
+        nodes[0u64].children.push(ei)
+    }
+    move nodes
+}
+
+priv fn diag_retain_tree(mut st: Gfx1State, tree_id: u32) {
+    if tree_id == 0u32 { return }
+    if st.dxdiag_trees.remove(tree_id) is .Some(t) {
+        t.refs = sat_add_u32(t.refs, 1u32)
+        st.dxdiag_trees.insert(tree_id, move t)
+    }
+}
+
+priv fn diag_release_tree(mut st: Gfx1State, tree_id: u32) {
+    if tree_id == 0u32 { return }
+    let .Some(t) = st.dxdiag_trees.remove(tree_id) else { return }
+    if t.refs > 1u32 {
+        t.refs -= 1u32
+        st.dxdiag_trees.insert(tree_id, move t)
+    }
+}
+
+priv fn diag_new_container(mut st: Gfx1State, tree_id: u32, node_idx: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let face_va = com_alloc_face(mut st, CK_DXDIAG_CONT, id, 0u8)?
+    diag_retain_tree(mut st, tree_id)
+    st.dxdiag_active_objects = sat_add_u32(st.dxdiag_active_objects, 1u32)
+    st.dxdiag_conts.insert(id, DxdiagContObj { refs: 1u32, face_va, tree_id, node_idx })
+    .Some(face_va)
+}
+
+priv fn diag_write_wide_trunc(dst: u64, cap: u32, s: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let cap64 = cap.to_u64()
+    let max_chars = sat_sub_u64(cap64, 1u64)
+    let copy_n = min_u64(units.len(), max_chars)
+    for i in 0u64..copy_n {
+        let _ = guest_wr_u16(dst + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(dst + copy_n * 2u64, 0u16)
+    if cap64 <= units.len() { DXDIAG_E_INSUFFICIENT_BUFFER } else { win32_abi_core.S_OK }
+}
+
+priv fn dxdiag_dispatch_cont(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            guest_zero_out_ptr(a.r8)
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDXDIAG_CONTAINER { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let .Some(o) = st.dxdiag_conts.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let va = o.face_va
+            st.dxdiag_conts.insert(fe.obj_id, move o)
+            let _ = guest_wr_u64(a.r8, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_conts.remove(fe.obj_id) else { return ret_u32(0u32) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let r = o.refs
+            st.dxdiag_conts.insert(fe.obj_id, move o)
+            ret_u32(r)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_conts.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                st.dxdiag_conts.insert(fe.obj_id, move o)
+                return ret_u32(r)
+            }
+            com_retire_face(mut st, o.face_va)
+            diag_release_tree(mut st, o.tree_id)
+            if st.dxdiag_active_objects > 0u32 { st.dxdiag_active_objects -= 1u32 }
+            ret_u32(0u32)
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.dxdiag_conts.get_view(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(t) = st.dxdiag_trees.get_view(o.tree_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let cnt = t.nodes[o.node_idx.to_u64()].children.len().to_u32()
+            let _ = guest_wr_u32(a.rdx, cnt)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            let idx = a.u32(1u64).to_u64()
+            let out_buf = a.r8
+            let cch = a.u32(3u64)
+            if out_buf == 0u64 || cch == 0u32 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let name_opt: Option<str> = match st.dxdiag_conts.get_view(fe.obj_id) {
+                .Some(o) => match st.dxdiag_trees.get_view(o.tree_id) {
+                    .Some(t) => {
+                        let ch = t.nodes[o.node_idx.to_u64()].children
+                        if idx < ch.len() { .Some(t.nodes[ch[idx].to_u64()].name.clone()) } else { .None }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let .Some(cname) = name_opt else {
+                let _ = guest_wr_u16(out_buf, 0u16)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            ret_hr(diag_write_wide_trunc(out_buf, cch, cname))
+        }
+        5u64 => {
+            guest_zero_out_ptr(a.r8)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let (tree_id, cur_idx): (u32, u32) = match st.dxdiag_conts.get_view(fe.obj_id) {
+                .Some(o) => (o.tree_id, o.node_idx)
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let p_str = guest_rd_wstr(a.rdx, 4096u64) ?? ""
+            let is_leaf = match st.dxdiag_trees.get_view(tree_id) {
+                .Some(t) => t.nodes[cur_idx.to_u64()].children.is_empty()
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if p_str.is_empty() && is_leaf {
+                let .Some(cva) = diag_new_container(mut st, tree_id, cur_idx) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                let _ = guest_wr_u64(a.r8, cva)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            let trimmed = if p_str.ends_with(".") { p_str[0u64..(p_str.len() - 1u64)].clone() } else { p_str.clone() }
+            if trimmed.is_empty() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let segs = trimmed.split(".")
+            let target_opt: Option<u32> = match st.dxdiag_trees.get_view(tree_id) {
+                .Some(t) => {
+                    let cur = cur_idx
+                    let ok = for si in 0u64..segs.len() {
+                        let seg = segs[si]
+                        let ch = t.nodes[cur.to_u64()].children
+                        let found = for ci in 0u64..ch.len() {
+                            let child_idx = ch[ci]
+                            if t.nodes[child_idx.to_u64()].name == seg {
+                                cur = child_idx
+                                break true
+                            }
+                        } else { false }
+                        if !found { break false }
+                    } else { true }
+                    if ok { .Some(cur) } else { .None }
+                }
+                .None => .None
+            }
+            let .Some(target_idx) = target_opt else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(cva) = diag_new_container(mut st, tree_id, target_idx) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, cva)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(o) = st.dxdiag_conts.get_view(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(t) = st.dxdiag_trees.get_view(o.tree_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, t.nodes[o.node_idx.to_u64()].props.len().to_u32())
+            ret_hr(win32_abi_core.S_OK)
+        }
+        7u64 => {
+            let idx = a.u32(1u64).to_u64()
+            let out_buf = a.r8
+            let cch = a.u32(3u64)
+            if out_buf == 0u64 || cch == 0u32 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let key_opt: Option<str> = match st.dxdiag_conts.get_view(fe.obj_id) {
+                .Some(o) => match st.dxdiag_trees.get_view(o.tree_id) {
+                    .Some(t) => {
+                        let ps = t.nodes[o.node_idx.to_u64()].props
+                        if idx < ps.len() { .Some(ps[idx].key.clone()) } else { .None }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let .Some(pk) = key_opt else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(diag_write_wide_trunc(out_buf, cch, pk))
+        }
+        8u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CONT) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let want = guest_rd_wstr(a.rdx, 4096u64) ?? ""
+            let found_opt: Option<DiagVal> = match st.dxdiag_conts.get_view(fe.obj_id) {
+                .Some(o) => match st.dxdiag_trees.get_view(o.tree_id) {
+                    .Some(t) => {
+                        let ps = t.nodes[o.node_idx.to_u64()].props
+                        let res: Option<DiagVal> = .None
+                        for i in 0u64..ps.len() {
+                            if ps[i].key == want {
+                                res = .Some(match ps[i].val {
+                                    .Bstr(s) => .Bstr(s.clone())
+                                    .Ui4(v) => .Ui4(v)
+                                    .I4(v) => .I4(v)
+                                    .Bool(b) => .Bool(b)
+                                })
+                                break
+                            }
+                        }
+                        move res
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let .Some(val) = found_opt else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !guest_zero_bytes(a.r8, 24u64) { return ret_hr(win32_abi_core.E_POINTER) }
+            match move val {
+                .Bstr(s) => {
+                    let units = win32_rt_base.utf8_to_utf16_units(s)
+                    let bstr = Gfx1Host.sys_alloc_string(units.view_of())
+                    if bstr == 0u64 { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                    let _ = guest_wr_u16(a.r8, VT_BSTR)
+                    let _ = guest_wr_u64(a.r8 + 8u64, bstr)
+                }
+                .Ui4(v) => {
+                    let _ = guest_wr_u16(a.r8, VT_UI4)
+                    let _ = guest_wr_u32(a.r8 + 8u64, v)
+                }
+                .I4(v) => {
+                    let _ = guest_wr_u16(a.r8, VT_I4)
+                    let _ = guest_wr_i32(a.r8 + 8u64, v)
+                }
+                .Bool(b) => {
+                    let _ = guest_wr_u16(a.r8, VT_BOOL)
+                    let _ = guest_wr_i16(a.r8 + 8u64, if b { -1i16 } else { 0i16 })
+                }
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dxdiag_dispatch_prov(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            guest_zero_out_ptr(a.r8)
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_PROV) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDXDIAG_PROVIDER { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let .Some(o) = st.dxdiag_provs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let va = o.face_va
+            st.dxdiag_provs.insert(fe.obj_id, move o)
+            let _ = guest_wr_u64(a.r8, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_PROV) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_provs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let r = o.refs
+            st.dxdiag_provs.insert(fe.obj_id, move o)
+            ret_u32(r)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_PROV) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_provs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                st.dxdiag_provs.insert(fe.obj_id, move o)
+                return ret_u32(r)
+            }
+            com_retire_face(mut st, o.face_va)
+            diag_release_tree(mut st, o.tree_id)
+            if st.dxdiag_active_objects > 0u32 { st.dxdiag_active_objects -= 1u32 }
+            ret_u32(0u32)
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(sz) = guest_rd_u32(a.rdx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(ver) = guest_rd_u32(a.rdx + 4u64) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if sz != 24u32 || ver != DXDIAG_DX9_SDK_VERSION { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_PROV) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let info = Gfx1Host.query_host_diag()
+            let nodes = diag_build_tree(info)
+            let tid = next_u32_id(mut st)
+            st.dxdiag_trees.insert(tid, DiagTree { refs: 1u32, nodes: move nodes })
+            let .Some(o) = st.dxdiag_provs.remove(fe.obj_id) else {
+                diag_release_tree(mut st, tid)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let old_tid = o.tree_id
+            o.tree_id = tid
+            st.dxdiag_provs.insert(fe.obj_id, move o)
+            diag_release_tree(mut st, old_tid)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => {
+            guest_zero_out_ptr(a.rdx)
+            if a.rdx == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_PROV) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let tid = match st.dxdiag_provs.get_view(fe.obj_id) {
+                .Some(o) => o.tree_id
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if tid == 0u32 { return ret_hr(win32_abi_core.CO_E_NOTINITIALIZED) }
+            let .Some(cva) = diag_new_container(mut st, tid, 0u32) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cva)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dxdiag_dispatch_cf(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            guest_zero_out_ptr(a.r8)
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CF) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let .Some(o) = st.dxdiag_cfs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let va = o.face_va
+            st.dxdiag_cfs.insert(fe.obj_id, move o)
+            let _ = guest_wr_u64(a.r8, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CF) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_cfs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            o.refs = sat_add_u32(o.refs, 1u32)
+            let r = o.refs
+            st.dxdiag_cfs.insert(fe.obj_id, move o)
+            ret_u32(r)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DXDIAG_CF) else { return ret_u32(0u32) }
+            let .Some(o) = st.dxdiag_cfs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                st.dxdiag_cfs.insert(fe.obj_id, move o)
+                return ret_u32(r)
+            }
+            com_retire_face(mut st, o.face_va)
+            ret_u32(0u32)
+        }
+        3u64 => {
+            guest_zero_out_ptr(a.r9)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            if a.r9 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(iid) = guest_rd_guid(a.r8) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDXDIAG_PROVIDER { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let id = next_u32_id(mut st)
+            let .Some(face_va) = com_alloc_face(mut st, CK_DXDIAG_PROV, id, 0u8) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            st.dxdiag_active_objects = sat_add_u32(st.dxdiag_active_objects, 1u32)
+            st.dxdiag_provs.insert(id, DxdiagProvObj { refs: 1u32, face_va, tree_id: 0u32 })
+            let _ = guest_wr_u64(a.r9, face_va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        4u64 => ret_hr(win32_abi_core.S_OK)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dxdiag_dll_get_class_object(
+    mut st: Gfx1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return win32_abi_core.E_INVALIDARG }
+    if clsid != CLSID_DXDIAG_PROVIDER { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    if ppv == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return win32_abi_core.E_NOINTERFACE }
+    let id = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, CK_DXDIAG_CF, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.dxdiag_cfs.insert(id, DxdiagCfObj { refs: 1u32, face_va })
+    let _ = guest_wr_u64(ppv, face_va)
+    win32_abi_core.S_OK
+}
+
+priv fn dxdiag_dll_can_unload_now(st: Gfx1State) -> i32 {
+    if st.dxdiag_active_objects == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}

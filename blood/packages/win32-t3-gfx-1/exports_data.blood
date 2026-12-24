@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{d3dim,d3drm,
+// dciman32,dcomp,ddrawex,dxdiagn,dxtrans,mf3216}.rs (Wine 11.23 and
+// Wine 12.0-rc2 dlls/dcomp/dcomp.spec).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Authoritative export tables (`91` local `.FnPtr` + `4` `.Forward` = `95`
+/// total across `8` DLLs; `9` ordinal-only `.Ordinal(N)` on `dcomp.dll`),
+/// VA/token lookup helpers, and concrete-preserving `DllRegistry` registration.
+namespace win32_t3_gfx_1
+
+pub const D3DIM_EXPORT_NAMES: [str; 13] = [
+    "D3DFree",
+    "D3DMalloc",
+    "D3DRealloc",
+    "Direct3DCreate",
+    "Direct3DCreateDevice",
+    "Direct3DCreateTexture",
+    "Direct3DGetSWRastZPixFmts",
+    "Direct3D_HALCleanUp",
+    "FlushD3DDevices",
+    "FlushD3DDevices2",
+    "PaletteAssociateNotify",
+    "PaletteUpdateNotify",
+    "SurfaceFlipNotify",
+]
+
+pub const D3DRM_EXPORT_NAMES: [str; 23] = [
+    "D3DRMColorGetAlpha",
+    "D3DRMColorGetBlue",
+    "D3DRMColorGetGreen",
+    "D3DRMColorGetRed",
+    "D3DRMCreateColorRGB",
+    "D3DRMCreateColorRGBA",
+    "D3DRMMatrixFromQuaternion",
+    "D3DRMQuaternionFromRotation",
+    "D3DRMQuaternionMultiply",
+    "D3DRMQuaternionSlerp",
+    "D3DRMVectorAdd",
+    "D3DRMVectorCrossProduct",
+    "D3DRMVectorDotProduct",
+    "D3DRMVectorModulus",
+    "D3DRMVectorNormalize",
+    "D3DRMVectorRandom",
+    "D3DRMVectorReflect",
+    "D3DRMVectorRotate",
+    "D3DRMVectorScale",
+    "D3DRMVectorSubtract",
+    "Direct3DRMCreate",
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+]
+
+pub const DCIMAN32_EXPORT_NAMES: [str; 20] = [
+    "DCIBeginAccess",
+    "DCICloseProvider",
+    "DCICreateOffscreen",
+    "DCICreateOverlay",
+    "DCICreatePrimary",
+    "DCIDestroy",
+    "DCIDraw",
+    "DCIEndAccess",
+    "DCIEnum",
+    "DCIOpenProvider",
+    "DCISetClipList",
+    "DCISetDestination",
+    "DCISetSrcDestClip",
+    "GetDCRegionData",
+    "GetWindowRegionData",
+    "WinWatchClose",
+    "WinWatchDidStatusChange",
+    "WinWatchGetClipList",
+    "WinWatchNotify",
+    "WinWatchOpen",
+]
+
+/// The `6` local named `dcomp.dll` exports (excludes all `8` concrete exports
+/// owned by `win32-gdiplus`, `DwmFlush` forwarded to `dwmapi.dll`, and the `2`
+/// Wine 12 stubs `#1042` / `DwmpEnableDDASupport`).
+pub const DCOMP_NAMED_EXPORT_NAMES: [str; 6] = [
+    "CompileEffectDescription",
+    "CreateEffectDescription",
+    "DeserializeEffectDescription",
+    "DllGetActivationFactory",
+    "DwmEnableMMCSS",
+    "SerializeEffectDescription",
+]
+
+/// The `6` local ordinal-only `dcomp.dll` exports (registered strictly via
+/// `ExportKey.Ordinal(N)`, never `.Name("#N")`).
+pub const DCOMP_LOCAL_ORDINALS: [u16; 6] = [
+    1017u16,
+    1031u16,
+    1038u16,
+    1039u16,
+    1040u16,
+    1041u16,
+]
+
+pub const DCOMP_LOCAL_ORDINAL_LABELS: [str; 6] = [
+    "#1017",
+    "#1031",
+    "#1038",
+    "#1039",
+    "#1040",
+    "#1041",
+]
+
+pub const DDRAWEX_EXPORT_NAMES: [str; 4] = [
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+]
+
+pub const DXDIAGN_EXPORT_NAMES: [str; 4] = [
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+]
+
+pub const DXTRANS_EXPORT_NAMES: [str; 11] = [
+    "?DXConstOverArray@@YAXPEAVDXPMSAMPLE@@AEBV1@K@Z",
+    "?DXConstUnderArray@@YAXPEAVDXPMSAMPLE@@AEBV1@K@Z",
+    "?DXDitherArray@@YAXPEBUDXDITHERDESC@@@Z",
+    "?DXLinearInterpolateArray@@YAXPEBVDXBASESAMPLE@@PEAUDXLIMAPINFO@@PEAV1@K@Z",
+    "?DXOverArray@@YAXPEAVDXPMSAMPLE@@PEBV1@K@Z",
+    "?DXOverArrayMMX@@YAXPEAVDXPMSAMPLE@@PEBV1@K@Z",
+    "DllCanUnloadNow",
+    "DllEnumClassObjects",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+]
+
+pub const MF3216_EXPORT_NAMES: [str; 4] = [
+    "ConvertEmfToWmf",
+    "ConvertEnhMetaFileToMetaFile16",
+    "ConvertMetaFile16To32",
+    "Mf3216DllInitialize",
+]
+
+/// The `4` exact-ABI `.Forward` exports on `dcomp.dll` (`ordinal != 0` means
+/// strictly ordinal-only via `.Ordinal(ordinal)`).
+pub const FORWARD_EXPORTS: [ForwardExport; 4] = [
+    ForwardExport {
+        dll: "dcomp.dll"
+        ordinal: 1019u16
+        name: "#1019"
+        target_dll: "win32u.dll"
+        target_name: "NtCreateCompositionInputSink"
+    },
+    ForwardExport {
+        dll: "dcomp.dll"
+        ordinal: 1028u16
+        name: "#1028"
+        target_dll: "win32u.dll"
+        target_name: "NtDesktopCaptureBits"
+    },
+    ForwardExport {
+        dll: "dcomp.dll"
+        ordinal: 1033u16
+        name: "#1033"
+        target_dll: "win32u.dll"
+        target_name: "NtVisualCaptureBits"
+    },
+    ForwardExport {
+        dll: "dcomp.dll"
+        ordinal: 0u16
+        name: "DwmFlush"
+        target_dll: "dwmapi.dll"
+        target_name: "DwmFlush"
+    },
+]
+
+/// Return the canonical DLL name for local slot `id` (`0..91`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < BASE_D3DRM { return .Some(DLL_D3DIM) }
+    if idx < BASE_DCIMAN32 { return .Some(DLL_D3DRM) }
+    if idx < BASE_DCOMP_NAMED { return .Some(DLL_DCIMAN32) }
+    if idx < BASE_DDRAWEX { return .Some(DLL_DCOMP) }
+    if idx < BASE_DXDIAGN { return .Some(DLL_DDRAWEX) }
+    if idx < BASE_DXTRANS { return .Some(DLL_DXDIAGN) }
+    if idx < BASE_MF3216 { return .Some(DLL_DXTRANS) }
+    if idx < EXPORT_COUNT { return .Some(DLL_MF3216) }
+    .None
+}
+
+/// Return the exact symbol name (or `"#NNNN"` metadata label for ordinal-only
+/// `dcomp.dll` slots `62..68`) for dense local slot `id` (`0..91`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < BASE_D3DRM { return .Some(D3DIM_EXPORT_NAMES[idx - BASE_D3DIM].clone()) }
+    if idx < BASE_DCIMAN32 { return .Some(D3DRM_EXPORT_NAMES[idx - BASE_D3DRM].clone()) }
+    if idx < BASE_DCOMP_NAMED { return .Some(DCIMAN32_EXPORT_NAMES[idx - BASE_DCIMAN32].clone()) }
+    if idx < BASE_DCOMP_ORD { return .Some(DCOMP_NAMED_EXPORT_NAMES[idx - BASE_DCOMP_NAMED].clone()) }
+    if idx < BASE_DDRAWEX { return .Some(DCOMP_LOCAL_ORDINAL_LABELS[idx - BASE_DCOMP_ORD].clone()) }
+    if idx < BASE_DXDIAGN { return .Some(DDRAWEX_EXPORT_NAMES[idx - BASE_DDRAWEX].clone()) }
+    if idx < BASE_DXTRANS { return .Some(DXDIAGN_EXPORT_NAMES[idx - BASE_DXDIAGN].clone()) }
+    if idx < BASE_MF3216 { return .Some(DXTRANS_EXPORT_NAMES[idx - BASE_DXTRANS].clone()) }
+    if idx < EXPORT_COUNT { return .Some(MF3216_EXPORT_NAMES[idx - BASE_MF3216].clone()) }
+    .None
+}
+
+/// Return `(dll, name_or_label)` for dense local slot `id` (`0..91`).
+pub fn export_entry_by_id(id: u32) -> Option<(str, str)> {
+    let dll = export_dll_by_id(id)?
+    let name = export_name_by_id(id)?
+    .Some((move dll, move name))
+}
+
+/// True iff local slot `id` is strictly ordinal-only (`dcomp.dll` `62..68`).
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= BASE_DCOMP_ORD && idx < BASE_DDRAWEX
+}
+
+/// Return the fixed PE32+ ordinal for dense local slot `id`, or `.None`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= BASE_DCOMP_ORD && idx < BASE_DDRAWEX {
+        return .Some(DCOMP_LOCAL_ORDINALS[idx - BASE_DCOMP_ORD])
+    }
+    .None
+}
+
+priv fn find_in_names(names: [str], needle: str, base: u64) -> Option<u32> {
+    for i in 0u64..names.len() {
+        if names[i] == needle { return .Some((base + i).to_u32()) }
+    }
+    .None
+}
+
+/// Look up the dense local slot `id` (`0..91`) for an exact `(dll, name)`.
+/// Ordinal-only slots return `.None` here; use `export_id_by_ordinal`.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if ascii_eq_ignore_case(dll, DLL_D3DIM) { return find_in_names(D3DIM_EXPORT_NAMES, name, BASE_D3DIM) }
+    if ascii_eq_ignore_case(dll, DLL_D3DRM) { return find_in_names(D3DRM_EXPORT_NAMES, name, BASE_D3DRM) }
+    if ascii_eq_ignore_case(dll, DLL_DCIMAN32) { return find_in_names(DCIMAN32_EXPORT_NAMES, name, BASE_DCIMAN32) }
+    if ascii_eq_ignore_case(dll, DLL_DCOMP) { return find_in_names(DCOMP_NAMED_EXPORT_NAMES, name, BASE_DCOMP_NAMED) }
+    if ascii_eq_ignore_case(dll, DLL_DDRAWEX) { return find_in_names(DDRAWEX_EXPORT_NAMES, name, BASE_DDRAWEX) }
+    if ascii_eq_ignore_case(dll, DLL_DXDIAGN) { return find_in_names(DXDIAGN_EXPORT_NAMES, name, BASE_DXDIAGN) }
+    if ascii_eq_ignore_case(dll, DLL_DXTRANS) { return find_in_names(DXTRANS_EXPORT_NAMES, name, BASE_DXTRANS) }
+    if ascii_eq_ignore_case(dll, DLL_MF3216) { return find_in_names(MF3216_EXPORT_NAMES, name, BASE_MF3216) }
+    .None
+}
+
+/// Look up the dense local slot `id` bound to `(dll, ordinal)`.
+/// Forwarded ordinals (`#1019`, `#1028`, `#1033`) have no local slot and return `.None`.
+pub fn export_id_by_ordinal(dll: str, ordinal: u16) -> Option<u32> {
+    if ordinal == 0u16 || !ascii_eq_ignore_case(dll, DLL_DCOMP) { return .None }
+    for i in 0u64..DCOMP_ORD_ONLY_LOCAL_COUNT {
+        if DCOMP_LOCAL_ORDINALS[i] == ordinal { return .Some((BASE_DCOMP_ORD + i).to_u32()) }
+    }
+    .None
+}
+
+/// Return all `9` fixed PE32+ ordinal bindings registered by `register_exports`.
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(ORDINAL_COUNT)
+    for i in 0u64..DCOMP_ORD_ONLY_LOCAL_COUNT {
+        out.push(OrdinalExport {
+            dll: DLL_DCOMP
+            ordinal: DCOMP_LOCAL_ORDINALS[i]
+            id: (BASE_DCOMP_ORD + i).to_u32()
+            label: DCOMP_LOCAL_ORDINAL_LABELS[i].clone()
+            ordinal_only: true
+            is_forward: false
+        })
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_EXPORTS[i]
+        if f.ordinal != 0u16 {
+            out.push(OrdinalExport {
+                dll: f.dll.clone()
+                ordinal: f.ordinal
+                id: std.u32.MAX
+                label: f.target_name.clone()
+                ordinal_only: true
+                is_forward: true
+            })
+        }
+    }
+    move out
+}
+
+/// Return all `4` `.Forward` descriptors registered by `register_exports`.
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_EXPORTS[i]
+        out.push(ForwardExport {
+            dll: f.dll.clone()
+            ordinal: f.ordinal
+            name: f.name.clone()
+            target_dll: f.target_dll.clone()
+            target_name: f.target_name.clone()
+        })
+    }
+    move out
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..91`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Alias of `export_va_by_id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va_by_id(id)
+}
+
+/// Return the default synthetic dispatch VA for internal callback `cb_idx` (`0..6`).
+pub fn callback_va(cb_idx: u64) -> Option<u64> {
+    if cb_idx >= CALLBACK_COUNT { return .None }
+    .Some(DISPATCH_BASE + (CALLBACK_BASE_INDEX + cb_idx) * DISPATCH_STRIDE)
+}
+
+/// Return the default synthetic dispatch VA for COM class `kind` vtable `slot`.
+pub fn com_slot_va(kind: u32, slot: u64) -> u64 {
+    let k = kind.to_u64()
+    DISPATCH_BASE + (VTABLE_BASE_INDEX + VT_BASES[k] + slot) * DISPATCH_STRIDE
+}
+
+priv fn decode_band_index(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    .Some(delta / stride)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into `0..91`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    let idx = decode_band_index(base, stride, va)?
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a callback VA relative to `(base, stride)` into `0..6`.
+pub fn callback_id_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    let idx = decode_band_index(base, stride, va)?
+    if idx < CALLBACK_BASE_INDEX || idx >= CALLBACK_BASE_INDEX + CALLBACK_COUNT { return .None }
+    .Some(idx - CALLBACK_BASE_INDEX)
+}
+
+/// Decode a COM vtable thunk VA relative to `(base, stride)` into `(kind, slot)`.
+pub fn vtable_target_from_va(base: u64, stride: u64, va: u64) -> Option<(u32, u64)> {
+    let idx = decode_band_index(base, stride, va)?
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    let rel = idx - VTABLE_BASE_INDEX
+    for k in 0u64..COM_KIND_COUNT {
+        let b = VT_BASES[k]
+        let ln = VT_LENS[k]
+        if rel >= b && rel < b + ln {
+            return .Some((k.to_u32(), rel - b))
+        }
+    }
+    .None
+}
+
+pub fn is_export_va(va: u64) -> bool { export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
+pub fn is_callback_va(va: u64) -> bool { callback_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
+pub fn is_vtable_va(va: u64) -> bool { vtable_target_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_callback_va(va) || is_vtable_va(va) }
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Register all `91` local `.FnPtr` and `4` `.Forward` exports at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`, preserving existing concrete
+/// `.FnPtr`/`.DataPtr` entries and upgrading `.WineStub` (and `.Forward` for
+/// local `.FnPtr` slots).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+/// Validate `(base, stride)` and register all `91` local `.FnPtr` and `4`
+/// `.Forward` exports (`95` total) across all `8` DLLs.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let va = base + i * stride
+        let dll = export_dll_by_id(id) ?? DLL_D3DIM
+        if is_ordinal_only(id) {
+            let ord = ordinal_for_id(id) ?? 0u16
+            let okey = win32_abi_core.ExportKey.Ordinal(ord)
+            if has_direct_concrete(reg, dll, okey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, move okey, .FnPtr(va))
+                stats.fn_added += 1u64
+                stats.ord_added += 1u64
+            }
+        } else {
+            let name = export_name_by_id(id) ?? ""
+            let nkey = win32_abi_core.ExportKey.Name(move name)
+            if has_direct_concrete(reg, dll, nkey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, move nkey, .FnPtr(va))
+                stats.fn_added += 1u64
+            }
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let f = FORWARD_EXPORTS[i]
+        if f.ordinal != 0u16 {
+            let okey = win32_abi_core.ExportKey.Ordinal(f.ordinal)
+            if has_direct_non_stub(reg, f.dll, okey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_forward(f.dll, move okey, f.target_dll, .Name(f.target_name.clone()))
+                stats.fwd_added += 1u64
+                stats.ord_added += 1u64
+            }
+        } else {
+            let nkey = win32_abi_core.ExportKey.Name(f.name.clone())
+            if has_direct_non_stub(reg, f.dll, nkey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_forward(f.dll, move nkey, f.target_dll, .Name(f.target_name.clone()))
+                stats.fwd_added += 1u64
+            }
+        }
+    }
+    stats
+}

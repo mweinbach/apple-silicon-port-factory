@@ -1,0 +1,998 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dcomp.rs and
+// crates/win32-rt/src/misc/dcomp/{effect463,frames,shared,trigger283,visual53}.rs
+// (ported from Wine 11.23 dlls/dcomp/ and Wine 12.0-rc2 dlls/dcomp/dcomp.spec).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `dcomp.dll` frame history (`frames`), shared visual placement graph
+/// (`shared`), shared animation triggers (`trigger283`), ordinal exports
+/// `#1017`, `#1031`, `#1038`, `#1039`, `#1041` (`visual53`), `#1040`
+/// (`effect463`), and `DwmEnableMMCSS`.
+namespace win32_t3_gfx_1
+
+priv const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000u32
+priv const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000u32
+priv const MAX_RETAINED_FRAMES: u64 = 64u64
+priv const COMPOSITION_STATS_MAX_TARGETS: u64 = 256u64
+priv const MAX_CYCLE_WALK: u64 = 4096u64
+priv const MAX_PRIVATE_DCOMP_OBJS: u64 = 65536u64
+priv const QPC_FREQUENCY_DEFAULT: f64 = 10_000_000.0f64
+
+// ---------------------------------------------------------------------------
+// Frame history (`frames.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+priv struct CompFrameStats {
+    start_time: u64 = 0u64
+    target_time: u64 = 0u64
+    frame_period: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Hash)
+priv struct CompTargetId {
+    disp_luid_lo: u32 = 0u32
+    disp_luid_hi: i32 = 0i32
+    rend_luid_lo: u32 = 0u32
+    rend_luid_hi: i32 = 0i32
+    vidpn_src: u32 = 0u32
+    vidpn_tgt: u32 = 0u32
+    unique_id: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct CompTargetStats {
+    present_count: u32 = 0u32
+    refresh_count: u32 = 0u32
+    time: u64 = 0u64
+    vblank_duration: u64 = 0u64
+}
+
+priv struct CompFrameRecord {
+    id: u64
+    stats: CompFrameStats
+    targets: Vec<(CompTargetId, CompTargetStats)>
+}
+
+@derive(Copy, Default, Eq)
+priv struct DcompFrameStatistics {
+    last_frame_time: i64 = 0i64
+    rate_num: u32 = 60u32
+    rate_den: u32 = 1u32
+    current_time: i64 = 0i64
+    time_frequency: i64 = 10_000_000i64
+    next_estimated_frame_time: i64 = 0i64
+}
+
+priv struct FrameHistory {
+    next_id: u64
+    completed: u64
+    last_commit_qpc: i64
+    target_presents: Map<CompTargetId, u32>
+    frames: Vec<CompFrameRecord>
+    frames_head: u64
+}
+
+priv fn frame_history_new() -> FrameHistory {
+    FrameHistory {
+        next_id: 0u64
+        completed: 0u64
+        last_commit_qpc: 0i64
+        target_presents: Map.new()
+        frames: Vec.new()
+        frames_head: 0u64
+    }
+}
+
+priv fn dcomp_qpc_freq() -> i64 needs { Gfx1Host } {
+    let f = Gfx1Host.qpc_freq()
+    if f > 0i64 { f } else { 10_000_000i64 }
+}
+
+priv fn dcomp_refresh_hz() -> u32 needs { Gfx1Host } {
+    let hz = Gfx1Host.primary_refresh_hz()
+    if hz > 0u32 { hz } else { 60u32 }
+}
+
+priv fn dcomp_wr_frame_stats(addr: u64, s: DcompFrameStatistics) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 40u64) { return false }
+    guest_wr_i64(addr, s.last_frame_time)
+        && guest_wr_u32(addr + 8u64, s.rate_num)
+        && guest_wr_u32(addr + 12u64, s.rate_den)
+        && guest_wr_i64(addr + 16u64, s.current_time)
+        && guest_wr_i64(addr + 24u64, s.time_frequency)
+        && guest_wr_i64(addr + 32u64, s.next_estimated_frame_time)
+}
+
+priv fn dcomp_record_commit_frame(
+    mut st: Gfx1State,
+    commit_qpc: i64,
+    target_hwnds: [u64],
+) -> u64 needs { Gfx1Host } {
+    let freq = dcomp_qpc_freq()
+    let hz = dcomp_refresh_hz()
+    let raw_period = freq / hz.to_i64()
+    let frame_period = (if raw_period > 0i64 { raw_period } else { 1i64 }).cast_unsigned()
+    let start_time = (if commit_qpc > 0i64 { commit_qpc } else { 0i64 }).cast_unsigned()
+    let target_time = sat_add_u64(start_time, frame_period)
+    let luid = Gfx1Host.adapter_luid()
+    let luid_lo = low_u32(luid)
+    let luid_hi = low_i32(luid >> 32u64)
+    let refresh_count = low_u32(start_time / frame_period)
+
+    let next = wrap_add_u64(st.dcomp_frames.next_id, 1u64)
+    let id = if next == 0u64 { 1u64 } else { next }
+    st.dcomp_frames.next_id = id
+    st.dcomp_frames.last_commit_qpc = commit_qpc
+    if id > st.dcomp_frames.completed { st.dcomp_frames.completed = id }
+
+    let targets: Vec<(CompTargetId, CompTargetStats)> = Vec.new()
+    for i in 0u64..target_hwnds.len() {
+        let hwnd = target_hwnds[i]
+        if hwnd == 0u64 || targets.len() >= COMPOSITION_STATS_MAX_TARGETS { continue }
+        let uid = low_u32(hwnd)
+        let tid = CompTargetId {
+            disp_luid_lo: luid_lo
+            disp_luid_hi: luid_hi
+            rend_luid_lo: luid_lo
+            rend_luid_hi: luid_hi
+            vidpn_src: 0u32
+            vidpn_tgt: 0u32
+            unique_id: if uid == 0u32 { 1u32 } else { uid }
+        }
+        let dup = for j in 0u64..targets.len() {
+            if targets[j].0 == tid { break true }
+        } else { false }
+        if dup { continue }
+        let prev = st.dcomp_frames.target_presents.remove(tid) ?? 0u32
+        let pc = sat_add_u32(prev, 1u32)
+        st.dcomp_frames.target_presents.insert(tid, pc)
+        targets.push((tid, CompTargetStats {
+            present_count: pc
+            refresh_count
+            time: start_time
+            vblank_duration: frame_period
+        }))
+    }
+    st.dcomp_frames.frames.push(CompFrameRecord {
+        id
+        stats: CompFrameStats { start_time, target_time, frame_period }
+        targets: move targets
+    })
+    let live = sat_sub_u64(st.dcomp_frames.frames.len(), st.dcomp_frames.frames_head)
+    if live > MAX_RETAINED_FRAMES {
+        st.dcomp_frames.frames_head += live - MAX_RETAINED_FRAMES
+        if st.dcomp_frames.frames_head >= MAX_RETAINED_FRAMES {
+            let kept: Vec<CompFrameRecord> = Vec.with_capacity(MAX_RETAINED_FRAMES)
+            let old = std.mem.replace(mut st.dcomp_frames.frames, Vec.new())
+            let head = st.dcomp_frames.frames_head
+            let idx = 0u64
+            for rec in move old {
+                if idx >= head { kept.push(move rec) }
+                idx += 1u64
+            }
+            st.dcomp_frames.frames = move kept
+            st.dcomp_frames.frames_head = 0u64
+        }
+    }
+    Gfx1Host.win32u_confirm_channel_batches(id)
+    id
+}
+
+priv fn dcomp_frame_stats_snapshot(st: Gfx1State) -> DcompFrameStatistics needs { Gfx1Host } {
+    let freq = dcomp_qpc_freq()
+    let hz = dcomp_refresh_hz()
+    let now = Gfx1Host.qpc_now()
+    let raw_ticks = freq / hz.to_i64()
+    let ticks = if raw_ticks > 0i64 { raw_ticks } else { 1i64 }
+    DcompFrameStatistics {
+        last_frame_time: st.dcomp_frames.last_commit_qpc
+        rate_num: hz
+        rate_den: 1u32
+        current_time: now
+        time_frequency: freq
+        next_estimated_frame_time: sat_add_i64(now, ticks)
+    }
+}
+
+/// Read the latest committed frame ID recorded by `IDCompositionDevice::Commit`.
+pub fn Gfx1State.dcomp_latest_frame_id(st: Gfx1State) -> u64 {
+    st.dcomp_frames.completed
+}
+
+// ---------------------------------------------------------------------------
+// Shared visual placement graph (`shared.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+priv struct DcompPlacement {
+    hwnd: u64 = 0u64
+    topmost: bool = false
+    order: u64 = 0u64
+    has_clip: bool = false
+    clip: Rect = Rect {}
+    ox: f32 = 0.0f32
+    oy: f32 = 0.0f32
+    sx: f32 = 1.0f32
+    sy: f32 = 1.0f32
+}
+
+priv fn dcomp_map_f32_rect(p: DcompPlacement, l: f32, t: f32, r: f32, b: f32) -> Option<Rect> {
+    let xs: [f32; 4] = [l, t, r, b]
+    let out: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    for i in 0u64..4u64 {
+        let sc = if (i & 1u64) == 0u64 { p.sx } else { p.sy }
+        let of = if (i & 1u64) == 0u64 { p.ox } else { p.oy }
+        let v = xs[i] * sc + of
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 1_000_000_000.0f32 { return .None }
+        out[i] = std.f32.to_i32_sat(std.f32.round(v))
+    }
+    .Some(Rect { left: out[0u64], top: out[1u64], right: out[2u64], bottom: out[3u64] })
+}
+
+priv fn dcomp_sample_anim(
+    st: Gfx1State,
+    anim_va: u64,
+    owner_dev: u32,
+    now: i64,
+    mut starts: Vec<u32>,
+) -> Option<f32> {
+    let fe = com_lookup_kind(st, anim_va, CK_DCOMP_ANIM)?
+    let anim = st.dcomp_anims.get_view(fe.obj_id)?
+    if anim.owner_dev != owner_dev { return .None }
+    let begin: i64 = match anim.start_mode {
+        .ImplicitUnset => {
+            starts.push(fe.obj_id)
+            now
+        }
+        .ImplicitSet(t) => t
+        .Absolute(t) => t
+        .Trigger(trig_va) => {
+            let tfe = com_lookup_kind(st, trig_va, CK_DCOMP_TRIGGER)?
+            let trig = st.dcomp_triggers.get_view(tfe.obj_id)?
+            let ts = st.dcomp_trigger_states.get_view(trig.state_id)?
+            ts.trigger_time?
+        }
+    }
+    let ticks = checked_sub_i64(now, begin)?
+    let secs = ticks.to_f64() / QPC_FREQUENCY_DEFAULT
+    let i = anim.segments.len()
+    while i > 0u64 {
+        i -= 1u64
+        match anim.segments[i] {
+            .End { offset, value } => {
+                if secs >= offset { return .Some(value) }
+            }
+            .Cubic { offset, c0, c1, c2, c3 } => {
+                if secs >= offset {
+                    let t = secs - offset
+                    let v = (((c3.to_f64() * t + c2.to_f64()) * t + c1.to_f64()) * t + c0.to_f64()).to_f32()
+                    return if std.f32.is_finite(v) { .Some(v) } else { .None }
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn dcomp_commit_graph(mut st: Gfx1State, dev_id: u32, now: i64) -> i32 {
+    let (has_shared, target_vas): (bool, Vec<u64>) = match st.dcomp_devices.get_view(dev_id) {
+        .Some(d) => (d.has_shared, d.targets.clone())
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if !has_shared { return win32_abi_core.S_OK }
+    let arranged: Map<u64, DcompPlacement> = Map.new()
+    let starts: Vec<u32> = Vec.new()
+    for ti in 0u64..target_vas.len() {
+        let tva = target_vas[ti]
+        let .Some(tfe) = com_lookup_kind(st, tva, CK_DCOMP_TARGET) else { continue }
+        let (hwnd, topmost, root_va): (u64, bool, u64) = match st.dcomp_targets.get_view(tfe.obj_id) {
+            .Some(t) => (t.hwnd, t.topmost, t.root_va)
+            .None => continue
+        }
+        if root_va == 0u64 { continue }
+        let pending_va: Vec<u64> = [root_va]
+        let pending_ok: Vec<bool> = [true]
+        let pending_pl: Vec<DcompPlacement> = [DcompPlacement { hwnd, topmost, sx: 1.0f32, sy: 1.0f32 }]
+        let seen: Set<u64> = Set.new()
+        while !pending_va.is_empty() {
+            let cur_va = pending_va.try_pop() ?? 0u64
+            let par_ok = pending_ok.try_pop() ?? false
+            let par_pl = pending_pl.try_pop() ?? DcompPlacement.default()
+            if !seen.insert(cur_va) { return win32_abi_core.E_INVALIDARG }
+            let .Some(vfe) = com_lookup_kind(st, cur_va, CK_DCOMP_VISUAL) else { continue }
+            let .Some(vis) = st.dcomp_visuals.get_view(vfe.obj_id) else { continue }
+            if vis.owner_dev != dev_id { continue }
+            let loc_ok = false
+            let loc_pl = par_pl
+            if par_ok && vis.transform_obj == 0u64 && vis.transform_parent == 0u64
+                && vis.clip_obj == 0u64 && vis.effect_obj == 0u64
+                && vis.m12 == 0.0f32 && vis.m21 == 0.0f32
+                && vis.m11 > 0.0f32 && vis.m22 > 0.0f32
+            {
+                let ox_opt: Option<f32> = if vis.off_x_anim != 0u64 {
+                    dcomp_sample_anim(st, vis.off_x_anim, dev_id, now, mut starts)
+                } else { Option.Some(vis.off_x) }
+                let oy_opt: Option<f32> = if vis.off_y_anim != 0u64 {
+                    dcomp_sample_anim(st, vis.off_y_anim, dev_id, now, mut starts)
+                } else { Option.Some(vis.off_y) }
+                if ox_opt is .Some(ovx) && oy_opt is .Some(ovy) {
+                    loc_pl.ox = par_pl.ox + par_pl.sx * (ovx + vis.dx)
+                    loc_pl.oy = par_pl.oy + par_pl.sy * (ovy + vis.dy)
+                    loc_pl.sx = par_pl.sx * vis.m11
+                    loc_pl.sy = par_pl.sy * vis.m22
+                    if std.f32.is_finite(loc_pl.ox) && std.f32.is_finite(loc_pl.oy)
+                        && std.f32.is_finite(loc_pl.sx) && std.f32.is_finite(loc_pl.sy)
+                    {
+                        if vis.has_clip_rect {
+                            if dcomp_map_f32_rect(loc_pl, vis.clip_l, vis.clip_t, vis.clip_r, vis.clip_b) is .Some(mr) {
+                                let cr = if loc_pl.has_clip {
+                                    Rect {
+                                        left: max_i32(mr.left, loc_pl.clip.left)
+                                        top: max_i32(mr.top, loc_pl.clip.top)
+                                        right: min_i32(mr.right, loc_pl.clip.right)
+                                        bottom: min_i32(mr.bottom, loc_pl.clip.bottom)
+                                    }
+                                } else { mr }
+                                loc_pl.has_clip = true
+                                loc_pl.clip = cr
+                                loc_ok = true
+                            }
+                        } else {
+                            loc_ok = true
+                        }
+                    }
+                }
+            }
+            if vis.has_shared_handle {
+                if !loc_ok { return win32_abi_core.E_NOTIMPL }
+                loc_pl.order = arranged.len()
+                if arranged.contains(vis.shared_handle) { return win32_abi_core.E_INVALIDARG }
+                arranged.insert(vis.shared_handle, loc_pl)
+            }
+            let ci = vis.children.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                pending_va.push(vis.children[ci])
+                pending_ok.push(loc_ok)
+                pending_pl.push(loc_pl)
+            }
+        }
+    }
+    for i in 0u64..starts.len() {
+        let aid = starts[i]
+        if st.dcomp_anims.remove(aid) is .Some(a) {
+            if a.start_mode is .ImplicitUnset { a.start_mode = .ImplicitSet(now) }
+            st.dcomp_anims.insert(aid, move a)
+        }
+    }
+    if st.dcomp_devices.remove(dev_id) is .Some(d) {
+        d.committed = move arranged
+        st.dcomp_devices.insert(dev_id, move d)
+    }
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Shared animation triggers (`trigger283.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SharedTriggerState {
+    refs: u32
+    has_time: bool
+    time_val: i64
+    trigger_time: Option<i64>
+}
+
+@derive(Copy)
+priv struct TriggerObj {
+    refs: u32
+    face_va: u64
+    owner_dev: u32
+    state_id: u64
+    is_channel_bound: bool
+}
+
+priv fn trig_state_retain(mut st: Gfx1State, state_id: u64) {
+    if st.dcomp_trigger_states.remove(state_id) is .Some(ts0) {
+        let ts = ts0
+        ts.refs = sat_add_u32(ts.refs, 1u32)
+        st.dcomp_trigger_states.insert(state_id, ts)
+    }
+}
+
+priv fn trig_state_release(mut st: Gfx1State, state_id: u64) {
+    let .Some(ts) = st.dcomp_trigger_states.remove(state_id) else { return }
+    if ts.refs > 1u32 {
+        ts.refs -= 1u32
+        st.dcomp_trigger_states.insert(state_id, move ts)
+    }
+}
+
+priv fn trig_valid_output(st: Gfx1State, addr: u64) -> bool needs { Gfx1Host } {
+    direct_buffer_ok(addr, 8u64, true) && !overlaps_live_face(st, addr, 8u64)
+}
+
+priv fn trig_publish(
+    mut st: Gfx1State,
+    dev_id: u32,
+    state_id: u64,
+    is_channel_bound: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if st.dcomp_triggers.len() >= MAX_PRIVATE_DCOMP_OBJS { return win32_abi_core.E_OUTOFMEMORY }
+    let id = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, CK_DCOMP_TRIGGER, id, 0u8) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    trig_state_retain(mut st, state_id)
+    st.dcomp_triggers.insert(id, TriggerObj {
+        refs: 1u32
+        face_va
+        owner_dev: dev_id
+        state_id
+        is_channel_bound
+    })
+    if !trig_valid_output(st, out_va) || !guest_wr_u64(out_va, face_va) {
+        let _ = dcomp_trigger_release(mut st, id)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dcomp_trigger_add_ref(mut st: Gfx1State, id: u32) -> u32 {
+    let .Some(t) = st.dcomp_triggers.remove(id) else { return 0u32 }
+    t.refs = sat_add_u32(t.refs, 1u32)
+    let r = t.refs
+    st.dcomp_triggers.insert(id, move t)
+    r
+}
+
+priv fn dcomp_trigger_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.dcomp_triggers.remove(id) else { return 0u32 }
+    if t.refs > 1u32 {
+        t.refs -= 1u32
+        let r = t.refs
+        st.dcomp_triggers.insert(id, move t)
+        return r
+    }
+    com_retire_face(mut st, t.face_va)
+    trig_state_release(mut st, t.state_id)
+    0u32
+}
+
+priv fn dcomp_dispatch_trigger(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            if !trig_valid_output(st, a.r8) || !guest_wr_u64(a.r8, 0u64) {
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_TRIGGER) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !direct_buffer_ok(a.rdx, 16u64, false) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if iid == IID_IDCOMPOSITION_ANIMATION_TRIGGER || iid == IID_IUNKNOWN {
+                let _ = dcomp_trigger_add_ref(mut st, fe.obj_id)
+                let _ = guest_wr_u64(a.r8, this_va)
+                ret_hr(win32_abi_core.S_OK)
+            } else {
+                ret_hr(win32_abi_core.E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_TRIGGER) else { return ret_u32(0u32) }
+            ret_u32(dcomp_trigger_add_ref(mut st, fe.obj_id))
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_TRIGGER) else { return ret_u32(0u32) }
+            ret_u32(dcomp_trigger_release(mut st, fe.obj_id))
+        }
+        3u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_TRIGGER) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let (state_id, is_ch) = match st.dcomp_triggers.get_view(fe.obj_id) {
+                .Some(t) => (t.state_id, t.is_channel_bound)
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if is_ch { return ret_hr(win32_abi_core.E_ACCESSDENIED) }
+            let next_t: Option<i64> = if a.rdx == 0u64 {
+                .None
+            } else {
+                if !direct_buffer_ok(a.rdx, 8u64, false) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                let .Some(tv) = guest_rd_i64(a.rdx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                .Some(tv)
+            }
+            if st.dcomp_trigger_states.remove(state_id) is .Some(ts0) {
+                let ts = ts0
+                ts.trigger_time = next_t
+                ts.has_time = next_t.is_some()
+                ts.time_val = next_t ?? 0i64
+                st.dcomp_trigger_states.insert(state_id, ts)
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dcomp_dev2_create_shared_resource(
+    mut st: Gfx1State,
+    dev_id: u32,
+    riid: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !trig_valid_output(st, out_va) || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_INVALIDARG }
+    if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
+    if !direct_buffer_ok(riid, 16u64, false) { return win32_abi_core.E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_INVALIDARG }
+    if iid != IID_IDCOMPOSITION_ANIMATION_TRIGGER { return win32_abi_core.E_INVALIDARG }
+    let sid = next_u64_id(mut st)
+    st.dcomp_trigger_states.insert(sid, SharedTriggerState { refs: 0u32, has_time: false, time_val: 0i64, trigger_time: .None })
+    let hr = trig_publish(mut st, dev_id, sid, false, out_va)
+    if hr < 0i32 { let _ = st.dcomp_trigger_states.remove(sid) }
+    hr
+}
+
+priv fn dcomp_dev2_open_shared_resource_handle(
+    mut st: Gfx1State,
+    dev_id: u32,
+    res_va: u64,
+    out_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !trig_valid_output(st, out_h) || !guest_wr_u64(out_h, 0u64) { return win32_abi_core.E_INVALIDARG }
+    if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
+    let .Some(fe) = com_lookup_kind(st, res_va, CK_DCOMP_TRIGGER) else { return win32_abi_core.E_INVALIDARG }
+    let (owner, sid) = match st.dcomp_triggers.get_view(fe.obj_id) {
+        .Some(t) => (t.owner_dev, t.state_id)
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if owner != dev_id { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = Gfx1Host.handle_alloc_dcomp(DCOMP_HANDLE_KIND_ANIM_TRIGGER, sid) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if h == 0u64 || h == win32_abi_core.INVALID_HANDLE_VALUE { return win32_abi_core.E_OUTOFMEMORY }
+    trig_state_retain(mut st, sid)
+    if !guest_wr_u64(out_h, h) {
+        Gfx1Host.handle_close(h)
+        trig_state_release(mut st, sid)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dcomp_dev2_open_shared_resource(
+    mut st: Gfx1State,
+    dev_id: u32,
+    handle: u64,
+    riid: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !trig_valid_output(st, out_va) || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_INVALIDARG }
+    if handle == 0u64 || handle == win32_abi_core.INVALID_HANDLE_VALUE { return win32_abi_core.E_HANDLE }
+    if !st.dcomp_devices.contains(dev_id) { return win32_abi_core.E_INVALIDARG }
+    if !direct_buffer_ok(riid, 16u64, false) { return win32_abi_core.E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_INVALIDARG }
+    if iid != IID_IDCOMPOSITION_ANIMATION_TRIGGER { return win32_abi_core.E_INVALIDARG }
+    if Gfx1Host.handle_resolve_dcomp(handle, DCOMP_HANDLE_KIND_ANIM_TRIGGER) is .Some(sid) {
+        if st.dcomp_trigger_states.contains(sid) {
+            return trig_publish(mut st, dev_id, sid, false, out_va)
+        }
+    }
+    if Gfx1Host.win32u_shared_trigger_id(handle) is .Some(sid) {
+        if !st.dcomp_trigger_states.contains(sid) {
+            st.dcomp_trigger_states.insert(sid, SharedTriggerState { refs: 1u32, has_time: false, time_val: 0i64, trigger_time: .None })
+        }
+        return trig_publish(mut st, dev_id, sid, true, out_va)
+    }
+    win32_abi_core.E_HANDLE
+}
+
+// ---------------------------------------------------------------------------
+// Shared visual targets & ordinal exports (`visual53.rs`, `effect463.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SharedVisualRec {
+    host_visual_id: u32
+    owner_dev: u32
+}
+
+@derive(Copy)
+priv struct SharedTargetObj {
+    refs: u32
+    face_va: u64
+    dup_handle: u64
+    root_va: u64
+    attached_to_host: bool
+}
+
+priv fn dcomp_visual_subtree_contains(st: Gfx1State, root_id: u32, target_id: u32) -> bool {
+    if root_id == target_id { return true }
+    let visited: Set<u32> = Set.new()
+    let stack: Vec<u32> = [root_id]
+    let steps = 0u64
+    while !stack.is_empty() {
+        if steps >= MAX_CYCLE_WALK { return true }
+        steps += 1u64
+        let cur = stack.try_pop() ?? 0u32
+        if !visited.insert(cur) { continue }
+        let .Some(v) = st.dcomp_visuals.get_view(cur) else { continue }
+        for i in 0u64..v.children.len() {
+            if com_lookup_kind(st, v.children[i], CK_DCOMP_VISUAL) is .Some(cfe) {
+                if cfe.obj_id == target_id { return true }
+                stack.push(cfe.obj_id)
+            }
+        }
+    }
+    false
+}
+
+priv fn dcomp_shared_target_detach(mut st: Gfx1State, dup_h: u64, old_root: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if old_root == 0u64 { return }
+    let .Some(sv_id) = Gfx1Host.handle_resolve_dcomp(dup_h, DCOMP_HANDLE_KIND_SHARED_VISUAL) else { return }
+    let .Some(sv) = st.dcomp_shared_visuals.get_view(sv_id) else { return }
+    let hvid = sv.host_visual_id
+    let .Some(hv) = st.dcomp_visuals.remove(hvid) else { return }
+    let removed = 0u64
+    if vec_find_u64(hv.children.view_of(), old_root) is .Some(pos) {
+        removed = vec_remove_u64_at(mut hv.children, pos) ?? 0u64
+    }
+    st.dcomp_visuals.insert(hvid, move hv)
+    if removed != 0u64 { dcomp_any_release(mut st, removed) }
+}
+
+priv fn dcomp_shared_target_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let .Some(t) = st.dcomp_shared_targets.remove(id) else { return 0u32 }
+    if t.refs > 1u32 {
+        t.refs -= 1u32
+        let r = t.refs
+        st.dcomp_shared_targets.insert(id, move t)
+        return r
+    }
+    com_retire_face(mut st, t.face_va)
+    if t.attached_to_host { dcomp_shared_target_detach(mut st, t.dup_handle, t.root_va) }
+    if t.root_va != 0u64 { dcomp_any_release(mut st, t.root_va) }
+    if t.dup_handle != 0u64 && t.dup_handle != win32_abi_core.INVALID_HANDLE_VALUE {
+        Gfx1Host.handle_close(t.dup_handle)
+    }
+    0u32
+}
+
+priv fn dcomp_dispatch_shared_target(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            if !guest_writable(a.r8, 8u64) || !guest_wr_u64(a.r8, 0u64) {
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SHARED_TARGET) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !guest_readable(a.rdx, 16u64) { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid == IID_IDCOMPOSITION_TARGET || iid == IID_IUNKNOWN {
+                let .Some(t) = st.dcomp_shared_targets.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                t.refs = sat_add_u32(t.refs, 1u32)
+                st.dcomp_shared_targets.insert(fe.obj_id, move t)
+                let _ = guest_wr_u64(a.r8, this_va)
+                ret_hr(win32_abi_core.S_OK)
+            } else {
+                ret_hr(win32_abi_core.E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SHARED_TARGET) else { return ret_u32(0u32) }
+            let .Some(t) = st.dcomp_shared_targets.remove(fe.obj_id) else { return ret_u32(0u32) }
+            t.refs = sat_add_u32(t.refs, 1u32)
+            let r = t.refs
+            st.dcomp_shared_targets.insert(fe.obj_id, move t)
+            ret_u32(r)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SHARED_TARGET) else { return ret_u32(0u32) }
+            ret_u32(dcomp_shared_target_release(mut st, fe.obj_id))
+        }
+        3u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_DCOMP_SHARED_TARGET) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let id = fe.obj_id
+            let vis_va = a.rdx
+            if vis_va == 0u64 {
+                let .Some(t) = st.dcomp_shared_targets.remove(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                let old_root = t.root_va
+                let was_att = t.attached_to_host
+                let dh = t.dup_handle
+                t.root_va = 0u64
+                t.attached_to_host = false
+                st.dcomp_shared_targets.insert(id, move t)
+                if was_att { dcomp_shared_target_detach(mut st, dh, old_root) }
+                if old_root != 0u64 { dcomp_any_release(mut st, old_root) }
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            let (dup_h, cur_root) = match st.dcomp_shared_targets.get_view(id) {
+                .Some(t) => (t.dup_handle, t.root_va)
+                .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(sv_id) = Gfx1Host.handle_resolve_dcomp(dup_h, DCOMP_HANDLE_KIND_SHARED_VISUAL) else {
+                return ret_hr(win32_abi_core.E_HANDLE)
+            }
+            let .Some(sv) = st.dcomp_shared_visuals.get_view(sv_id) else { return ret_hr(win32_abi_core.E_HANDLE) }
+            let host_vid = sv.host_visual_id
+            let host_dev = sv.owner_dev
+            let new_root_va = if com_lookup_kind(st, vis_va, CK_DCOMP_VISUAL).is_some() {
+                if !dcomp_any_retain(mut st, vis_va) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                vis_va
+            } else {
+                let .Some(unw) = ext_com_qi(mut st, vis_va, IID_IDCOMPOSITION_VISUAL) else {
+                    return ret_hr(win32_abi_core.E_INVALIDARG)
+                }
+                if com_lookup_kind(st, unw, CK_DCOMP_VISUAL).is_none() {
+                    ext_com_release(unw)
+                    return ret_hr(win32_abi_core.E_INVALIDARG)
+                }
+                unw
+            }
+            let .Some(nr_fe) = com_lookup_kind(st, new_root_va, CK_DCOMP_VISUAL) else {
+                dcomp_any_release(mut st, new_root_va)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            if cur_root == new_root_va {
+                dcomp_any_release(mut st, new_root_va)
+                return ret_hr(win32_abi_core.S_OK)
+            }
+            let host_live = st.dcomp_devices.contains(host_dev) && st.dcomp_visuals.contains(host_vid)
+            if host_live && dcomp_visual_subtree_contains(st, nr_fe.obj_id, host_vid) {
+                dcomp_any_release(mut st, new_root_va)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let .Some(t) = st.dcomp_shared_targets.remove(id) else {
+                dcomp_any_release(mut st, new_root_va)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            let old_root = t.root_va
+            let was_att = t.attached_to_host
+            let attached = false
+            if host_live {
+                if st.dcomp_visuals.remove(host_vid) is .Some(hv) {
+                    if vec_find_u64(hv.children.view_of(), new_root_va).is_none() {
+                        if dcomp_any_retain(mut st, new_root_va) {
+                            hv.children.push(new_root_va)
+                            attached = true
+                        }
+                    }
+                    st.dcomp_visuals.insert(host_vid, move hv)
+                }
+            }
+            t.root_va = new_root_va
+            t.attached_to_host = attached
+            st.dcomp_shared_targets.insert(id, move t)
+            if was_att { dcomp_shared_target_detach(mut st, dup_h, old_root) }
+            if old_root != 0u64 { dcomp_any_release(mut st, old_root) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dcomp_resolve_dev_from_arg(mut st: Gfx1State, ptr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if ptr <= 0xFFFFu64 { return .None }
+    if com_lookup_face(st, ptr) is .Some(fe) {
+        if fe.kind == CK_DCOMP_DEV1 || fe.kind == CK_DCOMP_DEV2 || fe.kind == CK_DCOMP_DEV3 {
+            return .Some(fe.obj_id)
+        }
+        if fe.kind == CK_DCOMP_VISUAL {
+            if st.dcomp_shared_visual_owners.get_cloned(fe.obj_id) is .Some(od) {
+                if st.dcomp_devices.contains(od) { return .Some(od) }
+            }
+        }
+    }
+    let iids: [port_bytes.Guid; 4] = [
+        IID_IDCOMPOSITION_DESKTOP_DEVICE,
+        IID_IDCOMPOSITION_DEVICE,
+        IID_IDCOMPOSITION_DEVICE2,
+        IID_IDCOMPOSITION_DEVICE3,
+    ]
+    for i in 0u64..4u64 {
+        if ext_com_qi(mut st, ptr, iids[i]) is .Some(cand) {
+            let found: Option<u32> = match com_lookup_face(st, cand) {
+                .Some(cfe) => if cfe.kind == CK_DCOMP_DEV1 || cfe.kind == CK_DCOMP_DEV2 || cfe.kind == CK_DCOMP_DEV3 {
+                    .Some(cfe.obj_id)
+                } else { .None }
+                .None => .None
+            }
+            ext_com_release(cand)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+/// `dcomp.dll` `#1017`: ordinal alias of `DCompositionCreateDevice2`.
+pub fn dcomp_ord_1017(
+    mut st: Gfx1State,
+    rendering_device: u64,
+    iid_va: u64,
+    out_dev: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !guest_writable(out_dev, 8u64) || !guest_wr_u64(out_dev, 0u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_readable(iid_va, 16u64) { return win32_abi_core.E_POINTER }
+    let .Some(req_iid) = guest_rd_guid(iid_va) else { return win32_abi_core.E_POINTER }
+    if req_iid != IID_IDCOMPOSITION_DEVICE && req_iid != IID_IDCOMPOSITION_DEVICE2
+        && req_iid != IID_IDCOMPOSITION_DESKTOP_DEVICE && req_iid != IID_IDCOMPOSITION_DEVICE3
+    {
+        return win32_abi_core.E_NOINTERFACE
+    }
+    let rdev = 0u64
+    if rendering_device != 0u64 {
+        if !dcomp_any_retain(mut st, rendering_device) { return win32_abi_core.E_INVALIDARG }
+        rdev = rendering_device
+    }
+    let .Some(dev_id) = dcomp_new_device(mut st, rdev) else {
+        if rdev != 0u64 { dcomp_any_release(mut st, rdev) }
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let hr = dcomp_device_qi_guid(mut st, dev_id, req_iid, out_dev)
+    let _ = dcomp_device_release(mut st, dev_id)
+    hr
+}
+
+/// `dcomp.dll` `#1031`: `DCompositionGetFrameStatistics`.
+priv fn dcomp_ord_1031(
+    st: Gfx1State,
+    stats_va: u64,
+    min_fl_va: u64,
+    max_fl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !guest_writable(stats_va, 40u64) { return HRESULT_FROM_NT_ACCESS_VIOLATION }
+    if (min_fl_va != 0u64 && !guest_writable(min_fl_va, 4u64))
+        || (max_fl_va != 0u64 && !guest_writable(max_fl_va, 4u64))
+    {
+        let _ = guest_zero_bytes(stats_va, 40u64)
+        return win32_abi_core.E_POINTER
+    }
+    if !Gfx1Host.dwm_has_composition_clock() {
+        let _ = guest_zero_bytes(stats_va, 40u64)
+        return HRESULT_FROM_NT_PRESENT_OCCLUDED
+    }
+    let snap = dcomp_frame_stats_snapshot(st)
+    if !dcomp_wr_frame_stats(stats_va, snap) { return HRESULT_FROM_NT_ACCESS_VIOLATION }
+    if min_fl_va != 0u64 { let _ = guest_wr_u32(min_fl_va, D3D_FEATURE_LEVEL_11_0) }
+    if max_fl_va != 0u64 { let _ = guest_wr_u32(max_fl_va, D3D_FEATURE_LEVEL_12_0) }
+    win32_abi_core.S_OK
+}
+
+/// `dcomp.dll` `#1041`: create a shared `IDCompositionVisual` and kernel `HANDLE`.
+priv fn dcomp_ord_1041(
+    mut st: Gfx1State,
+    dev_or_vis: u64,
+    out_vis: u64,
+    out_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !guest_writable(out_vis, 8u64) || !guest_writable(out_h, 8u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_wr_u64(out_vis, 0u64) || !guest_wr_u64(out_h, win32_abi_core.INVALID_HANDLE_VALUE) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(dev_id) = dcomp_resolve_dev_from_arg(mut st, dev_or_vis) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some((vis_id, vis_va)) = dcomp_new_visual(mut st, dev_id, false, 0u64) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.dcomp_shared_visual_owners.insert(vis_id, dev_id)
+    let sv_id = next_u64_id(mut st)
+    let .Some(h) = Gfx1Host.handle_alloc_dcomp(DCOMP_HANDLE_KIND_SHARED_VISUAL, sv_id) else {
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if h == 0u64 || h == win32_abi_core.INVALID_HANDLE_VALUE {
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.dcomp_shared_visuals.insert(sv_id, SharedVisualRec { host_visual_id: vis_id, owner_dev: dev_id })
+    if !guest_wr_u64(out_vis, vis_va) || !guest_wr_u64(out_h, h) {
+        let _ = guest_wr_u64(out_vis, 0u64)
+        let _ = guest_wr_u64(out_h, win32_abi_core.INVALID_HANDLE_VALUE)
+        let _ = st.dcomp_shared_visuals.remove(sv_id)
+        Gfx1Host.handle_close(h)
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+/// `dcomp.dll` `#1038`: open a shared visual `HANDLE` as `IDCompositionTarget`.
+priv fn dcomp_ord_1038(
+    mut st: Gfx1State,
+    shared_h: u64,
+    out_target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if shared_h == 0u64 || shared_h == win32_abi_core.INVALID_HANDLE_VALUE
+        || !guest_writable(out_target, 8u64) || !guest_wr_u64(out_target, 0u64)
+    {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(sv_id) = Gfx1Host.handle_resolve_dcomp(shared_h, DCOMP_HANDLE_KIND_SHARED_VISUAL) else {
+        return win32_abi_core.E_HANDLE
+    }
+    if !st.dcomp_shared_visuals.contains(sv_id) { return win32_abi_core.E_HANDLE }
+    let .Some(dup) = Gfx1Host.handle_duplicate_same_access(shared_h) else {
+        return win32_abi_core.E_HANDLE
+    }
+    if dup == 0u64 || dup == win32_abi_core.INVALID_HANDLE_VALUE { return win32_abi_core.E_HANDLE }
+    let id = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, CK_DCOMP_SHARED_TARGET, id, 0u8) else {
+        Gfx1Host.handle_close(dup)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.dcomp_shared_targets.insert(id, SharedTargetObj {
+        refs: 1u32
+        face_va
+        dup_handle: dup
+        root_va: 0u64
+        attached_to_host: false
+    })
+    if !guest_wr_u64(out_target, face_va) {
+        let _ = dcomp_shared_target_release(mut st, id)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+/// `dcomp.dll` `#1039`: create a shared `IDCompositionVisual` + bound `IDCompositionTarget`.
+priv fn dcomp_ord_1039(
+    mut st: Gfx1State,
+    dev_or_vis: u64,
+    out_vis: u64,
+    out_target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !guest_writable(out_vis, 8u64) || !guest_writable(out_target, 8u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_wr_u64(out_vis, 0u64) || !guest_wr_u64(out_target, 0u64) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(sc) = heap_alloc(mut st, 24u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let hr = dcomp_ord_1041(mut st, dev_or_vis, sc, sc + 8u64)
+    if hr < 0i32 {
+        heap_free(mut st, sc)
+        return hr
+    }
+    let vis_va = guest_rd_u64(sc) ?? 0u64
+    let h = guest_rd_u64(sc + 8u64) ?? 0u64
+    let hr2 = dcomp_ord_1038(mut st, h, sc + 16u64)
+    if h != 0u64 && h != win32_abi_core.INVALID_HANDLE_VALUE { Gfx1Host.handle_close(h) }
+    let tgt_va = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free(mut st, sc)
+    if hr2 < 0i32 {
+        dcomp_any_release(mut st, vis_va)
+        return hr2
+    }
+    if !guest_wr_u64(out_vis, vis_va) || !guest_wr_u64(out_target, tgt_va) {
+        let _ = guest_wr_u64(out_vis, 0u64)
+        let _ = guest_wr_u64(out_target, 0u64)
+        dcomp_any_release(mut st, tgt_va)
+        dcomp_any_release(mut st, vis_va)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+/// `dcomp.dll` `#1040`: `DCompositionCreateSharedVisualHandle`.
+priv fn dcomp_ord_1040(out_handle: u64) -> i32 needs { Gfx1Host } {
+    Gfx1Host.nt_dcomp_create_shared_resource_handle(MIL_RESOURCE_TYPE_VISUAL, out_handle)
+}
+
+/// `dcomp.dll!DwmEnableMMCSS`.
+priv fn dcomp_dwm_enable_mmcss(enable: i32) -> i32 needs { Gfx1Host } {
+    Gfx1Host.dwm_enable_mmcss(enable != 0i32)
+}

@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dcomp/composition.rs and
+// Wine 12.0-rc2 include/windows.ui.composition.idl (LGPL-2.1-or-later).
+// Copyright (C) 2023 Mohamad Al-Jaf, the Wine project authors, and
+// Port Factory contributors.
+
+/// `dcomp.dll!DllGetActivationFactory` and guest `Windows.UI.Composition`
+/// WinRT multi-face objects (`Compositor`, `CompositionColorBrush`,
+/// `CompositionPropertySet`/`2`, `InsetClip`, `CubicBezierEasingFunction`,
+/// `LinearEasingFunction`, `ICompositionObject`, `IClosable`).
+namespace win32_t3_gfx_1
+
+priv const WUC_CLASS_COMPOSITOR: str = "Windows.UI.Composition.Compositor"
+
+@derive(Copy, Eq)
+priv enum WucKindTag {
+    Factory
+    Compositor
+    Brush
+    Properties
+    Insets
+    Bezier
+    Linear
+}
+
+@derive(Copy, Eq)
+priv enum WucPropVal {
+    Color(u32)
+    Matrix3x2([u32; 6])
+    Matrix4x4([u32; 16])
+    Quaternion([u32; 4])
+    Scalar(u32)
+    Vector2(u64)
+    Vector3([u32; 3])
+    Vector4([u32; 4])
+    Boolean(u8)
+}
+
+@derive(Copy, Eq)
+priv struct WucFace {
+    va: u64
+    kind: u32
+    iid: port_bytes.Guid
+}
+
+priv struct WucObject {
+    refs: u32
+    closed: bool
+    ktag: WucKindTag
+    faces: Vec<WucFace>
+    compositor_id: u32
+    props_obj_id: u32
+    color: u32
+    insets: [u32; 4]
+    bezier: [u64; 2]
+    props: Map<str, WucPropVal>
+}
+
+priv fn wuc_class_name(k: WucKindTag) -> str {
+    match k {
+        .Factory | .Compositor => WUC_CLASS_COMPOSITOR
+        .Brush => "Windows.UI.Composition.CompositionColorBrush"
+        .Properties => "Windows.UI.Composition.CompositionPropertySet"
+        .Insets => "Windows.UI.Composition.InsetClip"
+        .Bezier => "Windows.UI.Composition.CubicBezierEasingFunction"
+        .Linear => "Windows.UI.Composition.LinearEasingFunction"
+    }
+}
+
+priv fn wuc_read_name(hstr: u64) -> Option<str> needs { Gfx1Host } {
+    if hstr == 0u64 { return .None }
+    let s = Gfx1Host.hstring_read(hstr)?
+    if s.is_empty() { return .None }
+    .Some(move s)
+}
+
+priv fn wuc_is_closed(st: Gfx1State, id: u32) -> bool {
+    let .Some(o) = st.wuc_objects.get_view(id) else { return true }
+    if o.closed { return true }
+    if o.compositor_id != 0u32 {
+        if st.wuc_objects.get_view(o.compositor_id) is .Some(p) {
+            return p.closed
+        }
+    }
+    false
+}
+
+priv fn wuc_add_ref(mut st: Gfx1State, id: u32) -> u32 {
+    let .Some(o) = st.wuc_objects.remove(id) else { return 0u32 }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    let r = o.refs
+    st.wuc_objects.insert(id, move o)
+    r
+}
+
+priv fn wuc_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.wuc_objects.remove(id) else { return 0u32 }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        st.wuc_objects.insert(id, move o)
+        return r
+    }
+    for i in 0u64..o.faces.len() { com_retire_face(mut st, o.faces[i].va) }
+    let pid = o.compositor_id
+    let prid = o.props_obj_id
+    if prid != 0u32 { let _ = wuc_release(mut st, prid) }
+    if pid != 0u32 { let _ = wuc_release(mut st, pid) }
+    0u32
+}
+
+priv fn wuc_create(
+    mut st: Gfx1State,
+    ktag: WucKindTag,
+    compositor_id: u32,
+    color: u32,
+    insets: [u32; 4],
+    bezier: [u64; 2],
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let specs: Vec<(port_bytes.Guid, u32)> = Vec.with_capacity(4u64)
+    match ktag {
+        .Factory => specs.push((IID_IACTIVATION_FACTORY, CK_WUC_FACTORY))
+        .Compositor => specs.push((IID_ICOMPOSITOR, CK_WUC_COMPOSITOR))
+        .Brush => {
+            specs.push((IID_ICOMPOSITION_COLOR_BRUSH, CK_WUC_BRUSH))
+            specs.push((IID_ICOMPOSITION_BRUSH, CK_WUC_MARKER))
+        }
+        .Properties => {
+            specs.push((IID_ICOMPOSITION_PROPERTY_SET, CK_WUC_PROPS))
+            specs.push((IID_ICOMPOSITION_PROPERTY_SET2, CK_WUC_PROPS2))
+        }
+        .Insets => {
+            specs.push((IID_IINSET_CLIP, CK_WUC_INSET))
+            specs.push((IID_ICOMPOSITION_CLIP, CK_WUC_MARKER))
+        }
+        .Bezier => {
+            specs.push((IID_ICUBIC_BEZIER_EASING_FUNCTION, CK_WUC_BEZIER))
+            specs.push((IID_ICOMPOSITION_EASING_FUNCTION, CK_WUC_MARKER))
+        }
+        .Linear => {
+            specs.push((IID_ILINEAR_EASING_FUNCTION, CK_WUC_MARKER))
+            specs.push((IID_ICOMPOSITION_EASING_FUNCTION, CK_WUC_MARKER))
+        }
+    }
+    if compositor_id != 0u32 { specs.push((IID_ICOMPOSITION_OBJECT, CK_WUC_OBJECT)) }
+    if !(ktag is .Factory) { specs.push((IID_ICLOSABLE, CK_WUC_CLOSABLE)) }
+
+    let faces: Vec<WucFace> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let (iid, ck) = specs[i]
+        let .Some(fva) = com_alloc_face(mut st, ck, id, i.to_u8()) else {
+            for j in 0u64..faces.len() { com_retire_face(mut st, faces[j].va) }
+            return .None
+        }
+        faces.push(WucFace { va: fva, kind: ck, iid })
+    }
+    if compositor_id != 0u32 { let _ = wuc_add_ref(mut st, compositor_id) }
+    let primary_va = faces[0u64].va
+    st.wuc_objects.insert(id, WucObject {
+        refs: 1u32
+        closed: false
+        ktag
+        faces: move faces
+        compositor_id
+        props_obj_id: 0u32
+        color
+        insets
+        bezier
+        props: Map.new()
+    })
+    .Some((id, primary_va))
+}
+
+priv fn wuc_create_child(
+    mut st: Gfx1State,
+    comp_id: u32,
+    out_va: u64,
+    ktag: WucKindTag,
+    color: u32,
+    insets: [u32; 4],
+    bezier: [u64; 2],
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(out_va, 8u64, true) { return win32_abi_core.E_POINTER }
+    guest_zero_out_ptr(out_va)
+    if wuc_is_closed(st, comp_id) { return RO_E_CLOSED }
+    let .Some((_, va)) = wuc_create(mut st, ktag, comp_id, color, insets, bezier) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn wuc_qi_guid(mut st: Gfx1State, id: u32, iid: port_bytes.Guid, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.wuc_objects.remove(id) else { return win32_abi_core.E_INVALIDARG }
+    let found = 0u64
+    if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILE_OBJECT {
+        if !o.faces.is_empty() { found = o.faces[0u64].va }
+    } else {
+        for i in 0u64..o.faces.len() {
+            if o.faces[i].iid == iid { found = o.faces[i].va; break }
+        }
+    }
+    if found == 0u64 {
+        st.wuc_objects.insert(id, move o)
+        return win32_abi_core.E_NOINTERFACE
+    }
+    o.refs = sat_add_u32(o.refs, 1u32)
+    st.wuc_objects.insert(id, move o)
+    let _ = guest_wr_u64(out_va, found)
+    win32_abi_core.S_OK
+}
+
+priv fn wuc_rd_u32_3(addr: u64) -> Option<[u32; 3]> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(addr, 12u64, false) { return .None }
+    .Some([guest_rd_u32(addr)?, guest_rd_u32(addr + 4u64)?, guest_rd_u32(addr + 8u64)?])
+}
+
+priv fn wuc_rd_u32_4(addr: u64) -> Option<[u32; 4]> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(addr, 16u64, false) { return .None }
+    .Some([guest_rd_u32(addr)?, guest_rd_u32(addr + 4u64)?, guest_rd_u32(addr + 8u64)?, guest_rd_u32(addr + 12u64)?])
+}
+
+priv fn wuc_rd_u32_6(addr: u64) -> Option<[u32; 6]> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(addr, 24u64, false) { return .None }
+    .Some([
+        guest_rd_u32(addr)?, guest_rd_u32(addr + 4u64)?, guest_rd_u32(addr + 8u64)?,
+        guest_rd_u32(addr + 12u64)?, guest_rd_u32(addr + 16u64)?, guest_rd_u32(addr + 20u64)?,
+    ])
+}
+
+priv fn wuc_rd_u32_16(addr: u64) -> Option<[u32; 16]> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(addr, 64u64, false) { return .None }
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { out[i] = guest_rd_u32(addr + i * 4u64)? }
+    .Some(out)
+}
+
+priv fn wuc_prop_insert(mut st: Gfx1State, id: u32, key_h: u64, val: WucPropVal) -> i32 needs { Gfx1Host } {
+    if wuc_is_closed(st, id) { return RO_E_CLOSED }
+    let .Some(key) = wuc_read_name(key_h) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(o) = st.wuc_objects.remove(id) else { return win32_abi_core.E_INVALIDARG }
+    if !(o.ktag is .Properties) { st.wuc_objects.insert(id, move o); return win32_abi_core.E_NOINTERFACE }
+    o.props.insert(move key, val)
+    st.wuc_objects.insert(id, move o)
+    win32_abi_core.S_OK
+}
+
+priv fn wuc_prop_get_raw(st: Gfx1State, id: u32, key_h: u64) -> (i32, Option<WucPropVal>) needs { Gfx1Host } {
+    if wuc_is_closed(st, id) { return (RO_E_CLOSED, .None) }
+    let .Some(o) = st.wuc_objects.get_view(id) else { return (win32_abi_core.E_INVALIDARG, .None) }
+    if !(o.ktag is .Properties) { return (win32_abi_core.E_NOINTERFACE, .None) }
+    let .Some(key) = wuc_read_name(key_h) else { return (win32_abi_core.E_INVALIDARG, .None) }
+    (win32_abi_core.S_OK, o.props.get_cloned_str(key))
+}
+
+priv fn wuc_dispatch_props(mut st: Gfx1State, id: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    // 6..13: InsertColor, Matrix3, Matrix4, Quat, Scalar, Vec2, Vec3, Vec4
+    // 14..21: TryGetColor, Matrix3, Matrix4, Quat, Scalar, Vec2, Vec3, Vec4
+    match slot {
+        6u64 => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Color(a.u32(2u64))))
+        7u64 => match wuc_rd_u32_6(a.r8) { .Some(v) => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Matrix3x2(v))), .None => ret_hr(win32_abi_core.E_POINTER) }
+        8u64 => match wuc_rd_u32_16(a.r8) { .Some(v) => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Matrix4x4(v))), .None => ret_hr(win32_abi_core.E_POINTER) }
+        9u64 => match wuc_rd_u32_4(a.r8) { .Some(v) => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Quaternion(v))), .None => ret_hr(win32_abi_core.E_POINTER) }
+        10u64 => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Scalar(std.f32.to_bits(a.f32(2u64)))))
+        11u64 => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Vector2(a.r8)))
+        12u64 => match wuc_rd_u32_3(a.r8) { .Some(v) => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Vector3(v))), .None => ret_hr(win32_abi_core.E_POINTER) }
+        13u64 => match wuc_rd_u32_4(a.r8) { .Some(v) => ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Vector4(v))), .None => ret_hr(win32_abi_core.E_POINTER) }
+        _ => {
+            let need_bytes: u64 = match slot {
+                14u64 | 18u64 => 4u64
+                15u64 => 24u64
+                16u64 => 64u64
+                17u64 | 21u64 => 16u64
+                19u64 => 8u64
+                20u64 => 12u64
+                _ => return ret_hr(win32_abi_core.E_NOTIMPL)
+            }
+            if !direct_buffer_ok(a.r8, need_bytes, true) || !direct_buffer_ok(a.r9, 4u64, true) {
+                return ret_hr(win32_abi_core.E_POINTER)
+            }
+            let (hr, vopt) = wuc_prop_get_raw(st, id, a.rdx)
+            if hr < 0i32 { return ret_hr(hr) }
+            let status: i32 = match vopt {
+                .None => 2i32
+                .Some(pv) => match (slot, pv) {
+                    (14u64, .Color(c)) => { let _ = guest_wr_u32(a.r8, c); 0i32 }
+                    (15u64, .Matrix3x2(m)) => { for i in 0u64..6u64 { let _ = guest_wr_u32(a.r8 + i * 4u64, m[i]) }; 0i32 }
+                    (16u64, .Matrix4x4(m)) => { for i in 0u64..16u64 { let _ = guest_wr_u32(a.r8 + i * 4u64, m[i]) }; 0i32 }
+                    (17u64, .Quaternion(q)) => { for i in 0u64..4u64 { let _ = guest_wr_u32(a.r8 + i * 4u64, q[i]) }; 0i32 }
+                    (18u64, .Scalar(s)) => { let _ = guest_wr_u32(a.r8, s); 0i32 }
+                    (19u64, .Vector2(v)) => { let _ = guest_wr_u64(a.r8, v); 0i32 }
+                    (20u64, .Vector3(v)) => { for i in 0u64..3u64 { let _ = guest_wr_u32(a.r8 + i * 4u64, v[i]) }; 0i32 }
+                    (21u64, .Vector4(v)) => { for i in 0u64..4u64 { let _ = guest_wr_u32(a.r8 + i * 4u64, v[i]) }; 0i32 }
+                    _ => 1i32
+                }
+            }
+            let _ = guest_wr_i32(a.r9, status)
+            ret_hr(win32_abi_core.S_OK)
+        }
+    }
+}
+
+priv fn wuc_unavail(st: Gfx1State, id: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(out_va, 8u64, true) { return win32_abi_core.E_POINTER }
+    guest_zero_out_ptr(out_va)
+    if wuc_is_closed(st, id) { RO_E_CLOSED } else { win32_abi_core.E_NOTIMPL }
+}
+
+priv fn wuc_dispatch_compositor(mut st: Gfx1State, id: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let z4: [u32; 4] = [0u32; 4]
+    let z2: [u64; 2] = [0u64; 2]
+    match slot {
+        7u64 => ret_hr(wuc_create_child(mut st, id, a.rdx, .Brush, 0u32, z4, z2))
+        8u64 => ret_hr(wuc_create_child(mut st, id, a.r8, .Brush, a.u32(1u64), z4, z2))
+        10u64 => ret_hr(wuc_create_child(mut st, id, a.r9, .Bezier, 0u32, z4, [a.rdx, a.r8]))
+        15u64 => ret_hr(wuc_create_child(mut st, id, a.rdx, .Insets, 0u32, z4, z2))
+        16u64 => {
+            let ins: [u32; 4] = [
+                std.f32.to_bits(a.f32(4u64)),
+                std.f32.to_bits(a.f32(1u64)),
+                std.f32.to_bits(a.f32(3u64)),
+                std.f32.to_bits(a.f32(2u64)),
+            ]
+            ret_hr(wuc_create_child(mut st, id, a.arg(5u64), .Insets, 0u32, ins, z2))
+        }
+        17u64 => ret_hr(wuc_create_child(mut st, id, a.rdx, .Linear, 0u32, z4, z2))
+        18u64 => ret_hr(wuc_create_child(mut st, id, a.rdx, .Properties, 0u32, z4, z2))
+        11u64 | 14u64 | 24u64 => {
+            if a.rdx == 0u64 {
+                if !direct_buffer_ok(a.r8, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+                guest_zero_out_ptr(a.r8)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            ret_hr(wuc_unavail(st, id, a.r8))
+        }
+        12u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 {
+                if !direct_buffer_ok(a.r9, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+                guest_zero_out_ptr(a.r9)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            ret_hr(wuc_unavail(st, id, a.r9))
+        }
+        21u64 | 29u64 => {
+            let k = a.i32(1u64)
+            if k == 0i32 || (k & (0i32 ^ (-1i32 ^ 7i32))) != 0i32 {
+                if !direct_buffer_ok(a.r8, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+                guest_zero_out_ptr(a.r8)
+                return ret_hr(win32_abi_core.E_INVALIDARG)
+            }
+            ret_hr(wuc_unavail(st, id, a.r8))
+        }
+        _ => ret_hr(wuc_unavail(st, id, a.rdx))
+    }
+}
+
+priv fn wuc_dispatch(mut st: Gfx1State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let this_va = a.rcx
+    if slot == 0u64 {
+        if !direct_buffer_ok(a.r8, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        guest_zero_out_ptr(a.r8)
+        let .Some(fe) = com_lookup_kind(st, this_va, kind) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        if !direct_buffer_ok(a.rdx, 16u64, false) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+        return ret_hr(wuc_qi_guid(mut st, fe.obj_id, iid, a.r8))
+    }
+    let .Some(fe) = com_lookup_kind(st, this_va, kind) else {
+        return if slot == 1u64 || slot == 2u64 { ret_u32(0u32) } else { ret_hr(win32_abi_core.E_INVALIDARG) }
+    }
+    let id = fe.obj_id
+    if slot == 1u64 { return ret_u32(wuc_add_ref(mut st, id)) }
+    if slot == 2u64 { return ret_u32(wuc_release(mut st, id)) }
+    if slot == 3u64 {
+        if !direct_buffer_ok(a.rdx, 4u64, true) || !direct_buffer_ok(a.r8, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        let _ = guest_wr_u32(a.rdx, 0u32)
+        guest_zero_out_ptr(a.r8)
+        let iids: Vec<port_bytes.Guid> = match st.wuc_objects.get_view(id) {
+            .Some(o) => {
+                let v: Vec<port_bytes.Guid> = Vec.with_capacity(o.faces.len())
+                for i in 0u64..o.faces.len() { v.push(o.faces[i].iid) }
+                move v
+            }
+            .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+        }
+        let buf = Gfx1Host.cotaskmem_alloc(iids.len() * 16u64)
+        if buf == 0u64 && !iids.is_empty() { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+        for i in 0u64..iids.len() { let _ = guest_wr_guid(buf + i * 16u64, iids[i]) }
+        let _ = guest_wr_u32(a.rdx, iids.len().to_u32())
+        let _ = guest_wr_u64(a.r8, buf)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if slot == 4u64 {
+        if !direct_buffer_ok(a.rdx, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        guest_zero_out_ptr(a.rdx)
+        let .Some(o) = st.wuc_objects.get_view(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        let .Some(hs) = Gfx1Host.hstring_create(wuc_class_name(o.ktag)) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.rdx, hs)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if slot == 5u64 {
+        if !direct_buffer_ok(a.rdx, 4u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        let _ = guest_wr_i32(a.rdx, 0i32)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if kind == CK_WUC_FACTORY && slot == 6u64 {
+        if !direct_buffer_ok(a.rdx, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        let .Some((_, va)) = wuc_create(mut st, .Compositor, 0u32, 0u32, [0u32; 4], [0u64; 2]) else {
+            return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+        }
+        let _ = guest_wr_u64(a.rdx, va)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if kind == CK_WUC_CLOSABLE && slot == 6u64 {
+        if st.wuc_objects.remove(id) is .Some(o) {
+            o.closed = true
+            st.wuc_objects.insert(id, move o)
+        }
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if kind == CK_WUC_OBJECT {
+        return match slot {
+            6u64 => {
+                if !direct_buffer_ok(a.rdx, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+                guest_zero_out_ptr(a.rdx)
+                if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+                let cid = match st.wuc_objects.get_view(id) { .Some(o) => o.compositor_id, .None => 0u32 }
+                if cid == 0u32 { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+                ret_hr(wuc_qi_guid(mut st, cid, IID_ICOMPOSITOR, a.rdx))
+            }
+            7u64 => ret_hr(wuc_unavail(st, id, a.rdx))
+            8u64 => {
+                if !direct_buffer_ok(a.rdx, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+                guest_zero_out_ptr(a.rdx)
+                if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+                let (is_p, cid, pid) = match st.wuc_objects.get_view(id) {
+                    .Some(o) => (o.ktag is .Properties, o.compositor_id, o.props_obj_id)
+                    .None => return ret_hr(win32_abi_core.E_INVALIDARG)
+                }
+                if is_p { return ret_hr(wuc_qi_guid(mut st, id, IID_ICOMPOSITION_PROPERTY_SET, a.rdx)) }
+                let target_pid = if pid != 0u32 { pid } else {
+                    let .Some((npid, _)) = wuc_create(mut st, .Properties, cid, 0u32, [0u32; 4], [0u64; 2]) else {
+                        return ret_hr(win32_abi_core.E_OUTOFMEMORY)
+                    }
+                    if st.wuc_objects.remove(id) is .Some(o) {
+                        o.props_obj_id = npid
+                        st.wuc_objects.insert(id, move o)
+                    }
+                    npid
+                }
+                ret_hr(wuc_qi_guid(mut st, target_pid, IID_ICOMPOSITION_PROPERTY_SET, a.rdx))
+            }
+            9u64 => {
+                if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+                if wuc_read_name(a.rdx).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                ret_hr(win32_abi_core.E_NOTIMPL)
+            }
+            10u64 => {
+                if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+                if wuc_read_name(a.rdx).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                ret_hr(win32_abi_core.E_NOTIMPL)
+            }
+            _ => ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+    }
+    if kind == CK_WUC_BRUSH {
+        if slot == 6u64 {
+            if !direct_buffer_ok(a.rdx, 4u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+            if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+            let .Some(o) = st.wuc_objects.get_view(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !(o.ktag is .Brush) { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let _ = guest_wr_u32(a.rdx, o.color)
+            return ret_hr(win32_abi_core.S_OK)
+        }
+        if slot == 7u64 {
+            if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+            let .Some(o) = st.wuc_objects.remove(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !(o.ktag is .Brush) { st.wuc_objects.insert(id, move o); return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            o.color = a.u32(1u64)
+            st.wuc_objects.insert(id, move o)
+            return ret_hr(win32_abi_core.S_OK)
+        }
+    }
+    if kind == CK_WUC_BEZIER && (slot == 6u64 || slot == 7u64) {
+        if !direct_buffer_ok(a.rdx, 8u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+        if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+        let .Some(o) = st.wuc_objects.get_view(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        if !(o.ktag is .Bezier) { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+        let _ = guest_wr_u64(a.rdx, o.bezier[slot - 6u64])
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if kind == CK_WUC_INSET && slot >= 6u64 && slot <= 13u64 {
+        let rel = slot - 6u64
+        let idx = rel / 2u64
+        if (rel & 1u64) == 0u64 {
+            if !direct_buffer_ok(a.rdx, 4u64, true) { return ret_hr(win32_abi_core.E_POINTER) }
+            if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+            let .Some(o) = st.wuc_objects.get_view(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !(o.ktag is .Insets) { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let _ = guest_wr_u32(a.rdx, o.insets[idx])
+            return ret_hr(win32_abi_core.S_OK)
+        } else {
+            if wuc_is_closed(st, id) { return ret_hr(RO_E_CLOSED) }
+            let .Some(o) = st.wuc_objects.remove(id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if !(o.ktag is .Insets) { st.wuc_objects.insert(id, move o); return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            o.insets[idx] = std.f32.to_bits(a.f32(1u64))
+            st.wuc_objects.insert(id, move o)
+            return ret_hr(win32_abi_core.S_OK)
+        }
+    }
+    if kind == CK_WUC_PROPS { return wuc_dispatch_props(mut st, id, slot, a) }
+    if kind == CK_WUC_PROPS2 {
+        if slot == 6u64 {
+            let b: u8 = if a.u8(2u64) != 0u8 { 1u8 } else { 0u8 }
+            return ret_hr(wuc_prop_insert(mut st, id, a.rdx, .Boolean(b)))
+        }
+        if slot == 7u64 {
+            if !direct_buffer_ok(a.r8, 1u64, true) || !direct_buffer_ok(a.r9, 4u64, true) {
+                return ret_hr(win32_abi_core.E_POINTER)
+            }
+            let (hr, vopt) = wuc_prop_get_raw(st, id, a.rdx)
+            if hr < 0i32 { return ret_hr(hr) }
+            let status: i32 = match vopt {
+                .None => 2i32
+                .Some(.Boolean(b)) => { let _ = guest_wr_u8(a.r8, b); 0i32 }
+                .Some(_) => 1i32
+            }
+            let _ = guest_wr_i32(a.r9, status)
+            return ret_hr(win32_abi_core.S_OK)
+        }
+    }
+    if kind == CK_WUC_COMPOSITOR { return wuc_dispatch_compositor(mut st, id, slot, a) }
+    ret_hr(win32_abi_core.E_NOTIMPL)
+}
+
+/// `dcomp.dll!DllGetActivationFactory`.
+priv fn dcomp_dll_get_activation_factory(
+    mut st: Gfx1State,
+    class_hstr: u64,
+    out_factory: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !direct_buffer_ok(out_factory, 8u64, true) { return win32_abi_core.E_POINTER }
+    guest_zero_out_ptr(out_factory)
+    let .Some(cname) = wuc_read_name(class_hstr) else { return win32_abi_core.E_INVALIDARG }
+    if cname != WUC_CLASS_COMPOSITOR { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    let .Some((fid, _)) = wuc_create(mut st, .Factory, 0u32, 0u32, [0u32; 4], [0u64; 2]) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let hr = wuc_qi_guid(mut st, fid, IID_IACTIVATION_FACTORY, out_factory)
+    let _ = wuc_release(mut st, fid)
+    hr
+}

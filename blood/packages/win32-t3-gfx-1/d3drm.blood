@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d3drm.rs (ported from Wine 11.23
+// dlls/d3drm/, LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// `d3drm.dll`: Direct3D Retained Mode math library (`12` XMM float exports +
+/// `8` non-float math exports) plus `Direct3DRMCreate`, `DllCanUnloadNow`, and
+/// `DllGetClassObject` (`23` exports total), with `IDirect3DRM`/`2`/`3`
+/// (`41`-slot vtable) and `IClassFactory` (`5`-slot vtable).
+namespace win32_t3_gfx_1
+
+@derive(Copy, Default)
+priv struct D3dVec3 {
+    x: f32 = 0.0f32
+    y: f32 = 0.0f32
+    z: f32 = 0.0f32
+}
+
+@derive(Copy, Default)
+priv struct D3dQuat {
+    s: f32 = 0.0f32
+    x: f32 = 0.0f32
+    y: f32 = 0.0f32
+    z: f32 = 0.0f32
+}
+
+priv struct D3drmDeviceObj {
+    refs: u32
+    face_va: u64
+    search_path: str
+    default_texture_colors: u32
+    default_texture_shades: u32
+    options: u32
+}
+
+@derive(Copy)
+priv struct D3drmCfObj {
+    refs: u32
+    face_va: u64
+}
+
+priv fn rm_rd_vec(addr: u64) -> Option<D3dVec3> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 12u64) { return .None }
+    .Some(D3dVec3 { x: guest_rd_f32(addr)?, y: guest_rd_f32(addr + 4u64)?, z: guest_rd_f32(addr + 8u64)? })
+}
+
+priv fn rm_wr_vec(addr: u64, v: D3dVec3) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 12u64) { return }
+    let _ = guest_wr_f32(addr, v.x)
+    let _ = guest_wr_f32(addr + 4u64, v.y)
+    let _ = guest_wr_f32(addr + 8u64, v.z)
+}
+
+priv fn rm_rd_quat(addr: u64) -> Option<D3dQuat> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D3dQuat {
+        s: guest_rd_f32(addr)?
+        x: guest_rd_f32(addr + 4u64)?
+        y: guest_rd_f32(addr + 8u64)?
+        z: guest_rd_f32(addr + 12u64)?
+    })
+}
+
+priv fn rm_wr_quat(addr: u64, q: D3dQuat) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return }
+    let _ = guest_wr_f32(addr, q.s)
+    let _ = guest_wr_f32(addr + 4u64, q.x)
+    let _ = guest_wr_f32(addr + 8u64, q.y)
+    let _ = guest_wr_f32(addr + 12u64, q.z)
+}
+
+priv fn rm_color_comp(v: f32) -> u32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 { return 0u32 }
+    if v >= 1.0f32 { return 255u32 }
+    std.f32.to_u32_sat(v * 255.0f32)
+}
+
+priv fn rm_pack_color(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    (rm_color_comp(a) << 24u32) | (rm_color_comp(r) << 16u32) | (rm_color_comp(g) << 8u32) | rm_color_comp(b)
+}
+
+priv fn rm_vec_dot(a: D3dVec3, b: D3dVec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn rm_vec_cross(a: D3dVec3, b: D3dVec3) -> D3dVec3 {
+    D3dVec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+priv fn rm_vec_mod(v: D3dVec3) -> f32 {
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    let z = v.z.to_f64()
+    std.f64.sqrt(x * x + y * y + z * z).to_f32()
+}
+
+priv fn rm_vec_norm(v: D3dVec3) -> D3dVec3 {
+    let m = rm_vec_mod(v)
+    if m != 0.0f32 {
+        let inv = 1.0f32 / m
+        D3dVec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+    } else {
+        D3dVec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+    }
+}
+
+priv fn rm_quat_mul(a: D3dQuat, b: D3dQuat) -> D3dQuat {
+    let av = D3dVec3 { x: a.x, y: a.y, z: a.z }
+    let bv = D3dVec3 { x: b.x, y: b.y, z: b.z }
+    let cp = rm_vec_cross(av, bv)
+    D3dQuat {
+        s: a.s * b.s - rm_vec_dot(av, bv)
+        x: a.s * b.x + b.s * a.x + cp.x
+        y: a.s * b.y + b.s * a.y + cp.y
+        z: a.s * b.z + b.s * a.z + cp.z
+    }
+}
+
+priv fn d3drm_color_get_ch(color: u32, shift: u32) -> f32 {
+    (((color >> shift) & 0xFFu32).to_f64() / 255.0f64).to_f32()
+}
+
+priv fn d3drm_quat_from_rotation(
+    q_va: u64,
+    v_va: u64,
+    theta: f32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if q_va == 0u64 || v_va == 0u64 { return q_va }
+    let .Some(vv) = rm_rd_vec(v_va) else { return q_va }
+    let half = theta.to_f64() * 0.5f64
+    let nv = rm_vec_norm(vv)
+    rm_wr_vec(v_va, nv)
+    let s = std.f64.sin(half).to_f32()
+    rm_wr_quat(q_va, D3dQuat { s: std.f64.cos(half).to_f32(), x: nv.x * s, y: nv.y * s, z: nv.z * s })
+    q_va
+}
+
+priv fn d3drm_quat_slerp(
+    q_va: u64,
+    a_va: u64,
+    b_va: u64,
+    alpha: f32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if q_va == 0u64 || a_va == 0u64 || b_va == 0u64 { return q_va }
+    let .Some(qa) = rm_rd_quat(a_va) else { return q_va }
+    let .Some(qb) = rm_rd_quat(b_va) else { return q_va }
+    let dot = qa.s * qb.s + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z
+    let epsilon = 1.0f32
+    let temp = 1.0f32 - alpha
+    let u = alpha
+    if dot < 0.0f32 {
+        epsilon = -1.0f32
+        dot = -dot
+    }
+    if 1.0f32 - dot > 0.001f32 {
+        let clamped = clamp_f32(dot, -1.0f32, 1.0f32).to_f64()
+        let theta = std.f64.acos(clamped)
+        let sin_t = std.f64.sin(theta)
+        temp = (std.f64.sin(theta * temp.to_f64()) / sin_t).to_f32()
+        u = (std.f64.sin(theta * alpha.to_f64()) / sin_t).to_f32()
+    }
+    let eu = epsilon * u
+    rm_wr_quat(q_va, D3dQuat {
+        s: temp * qa.s + eu * qb.s
+        x: temp * qa.x + eu * qb.x
+        y: temp * qa.y + eu * qb.y
+        z: temp * qa.z + eu * qb.z
+    })
+    q_va
+}
+
+priv fn d3drm_vec_dot(s1: u64, s2: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if s1 == 0u64 || s2 == 0u64 { return 0.0f32 }
+    let .Some(a) = rm_rd_vec(s1) else { return 0.0f32 }
+    let .Some(b) = rm_rd_vec(s2) else { return 0.0f32 }
+    rm_vec_dot(a, b)
+}
+
+priv fn d3drm_vec_mod(v_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if v_va == 0u64 { return 0.0f32 }
+    let .Some(v) = rm_rd_vec(v_va) else { return 0.0f32 }
+    rm_vec_mod(v)
+}
+
+priv fn d3drm_vec_rotate(
+    r_va: u64,
+    v_va: u64,
+    axis_va: u64,
+    theta: f32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if r_va == 0u64 || v_va == 0u64 || axis_va == 0u64 { return r_va }
+    let .Some(vv) = rm_rd_vec(v_va) else { return r_va }
+    let .Some(av) = rm_rd_vec(axis_va) else { return r_va }
+    let half = theta.to_f64() * 0.5f64
+    let c = std.f64.cos(half).to_f32()
+    let s = std.f64.sin(half).to_f32()
+    let norm = rm_vec_norm(av)
+    rm_wr_vec(axis_va, norm)
+    let q1 = D3dQuat { s: c, x: norm.x * s, y: norm.y * s, z: norm.z * s }
+    let q2 = D3dQuat { s: c, x: -norm.x * s, y: -norm.y * s, z: -norm.z * s }
+    let q3 = D3dQuat { s: 0.0f32, x: vv.x, y: vv.y, z: vv.z }
+    let res = rm_quat_mul(rm_quat_mul(q1, q3), q2)
+    rm_wr_vec(r_va, rm_vec_norm(D3dVec3 { x: res.x, y: res.y, z: res.z }))
+    r_va
+}
+
+priv fn d3drm_vec_scale(d_va: u64, s_va: u64, factor: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d_va == 0u64 || s_va == 0u64 { return d_va }
+    let .Some(sv) = rm_rd_vec(s_va) else { return d_va }
+    rm_wr_vec(d_va, D3dVec3 { x: factor * sv.x, y: factor * sv.y, z: factor * sv.z })
+    d_va
+}
+
+priv fn d3drm_matrix_from_quat(m_va: u64, q_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if m_va == 0u64 || q_va == 0u64 || !guest_span_ok(m_va, 64u64) { return }
+    let .Some(qq) = rm_rd_quat(q_va) else { return }
+    let w = qq.s.to_f64()
+    let x = qq.x.to_f64()
+    let y = qq.y.to_f64()
+    let z = qq.z.to_f64()
+    let out: [f32; 16] = [
+        (1.0f64 - 2.0f64 * (y * y + z * z)).to_f32(), (2.0f64 * (x * y - z * w)).to_f32(), (2.0f64 * (x * z + y * w)).to_f32(), 0.0f32,
+        (2.0f64 * (x * y + z * w)).to_f32(), (1.0f64 - 2.0f64 * (x * x + z * z)).to_f32(), (2.0f64 * (y * z - x * w)).to_f32(), 0.0f32,
+        (2.0f64 * (x * z - y * w)).to_f32(), (2.0f64 * (y * z + x * w)).to_f32(), (1.0f64 - 2.0f64 * (x * x + y * y)).to_f32(), 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    for i in 0u64..16u64 {
+        let _ = guest_wr_f32(m_va + i * 4u64, out[i])
+    }
+}
+
+priv fn d3drm_quat_multiply(q_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if q_va == 0u64 || a_va == 0u64 || b_va == 0u64 { return q_va }
+    let .Some(qa) = rm_rd_quat(a_va) else { return q_va }
+    let .Some(qb) = rm_rd_quat(b_va) else { return q_va }
+    rm_wr_quat(q_va, rm_quat_mul(qa, qb))
+    q_va
+}
+
+priv fn d3drm_vec_add(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
+    let .Some(a) = rm_rd_vec(s1) else { return d_va }
+    let .Some(b) = rm_rd_vec(s2) else { return d_va }
+    rm_wr_vec(d_va, D3dVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z })
+    d_va
+}
+
+priv fn d3drm_vec_sub(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
+    let .Some(a) = rm_rd_vec(s1) else { return d_va }
+    let .Some(b) = rm_rd_vec(s2) else { return d_va }
+    rm_wr_vec(d_va, D3dVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z })
+    d_va
+}
+
+priv fn d3drm_vec_cross(d_va: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d_va == 0u64 || s1 == 0u64 || s2 == 0u64 { return d_va }
+    let .Some(a) = rm_rd_vec(s1) else { return d_va }
+    let .Some(b) = rm_rd_vec(s2) else { return d_va }
+    rm_wr_vec(d_va, rm_vec_cross(a, b))
+    d_va
+}
+
+priv fn d3drm_vec_normalize(u_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if u_va == 0u64 { return u_va }
+    let .Some(v) = rm_rd_vec(u_va) else { return u_va }
+    rm_wr_vec(u_va, rm_vec_norm(v))
+    u_va
+}
+
+@overflow(wrap)
+priv fn rm_xorshift64(x: u64) -> u64 {
+    let v = x ^ (x << 13u64)
+    let w = v ^ (v >> 7u64)
+    w ^ (w << 17u64)
+}
+
+priv fn d3drm_vec_random(mut st: Gfx1State, d_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if d_va == 0u64 { return d_va }
+    let r1 = rm_xorshift64(st.d3drm_rng)
+    let r2 = rm_xorshift64(r1)
+    let r3 = rm_xorshift64(r2)
+    st.d3drm_rng = r3
+    let raw = D3dVec3 {
+        x: ((r1 & 0x7FFFu64).to_f32()) + 1.0f32
+        y: ((r2 & 0x7FFFu64).to_f32()) + 1.0f32
+        z: ((r3 & 0x7FFFu64).to_f32()) + 1.0f32
+    }
+    rm_wr_vec(d_va, rm_vec_norm(raw))
+    d_va
+}
+
+priv fn d3drm_vec_reflect(r_va: u64, ray_va: u64, norm_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if r_va == 0u64 || ray_va == 0u64 || norm_va == 0u64 { return r_va }
+    let .Some(rv) = rm_rd_vec(ray_va) else { return r_va }
+    let .Some(nv) = rm_rd_vec(norm_va) else { return r_va }
+    let k = 2.0f32 * rm_vec_dot(rv, nv)
+    rm_wr_vec(r_va, D3dVec3 { x: nv.x * k - rv.x, y: nv.y * k - rv.y, z: nv.z * k - rv.z })
+    r_va
+}
+
+// ---------------------------------------------------------------------------
+// IDirect3DRM / 2 / 3 & IClassFactory
+// ---------------------------------------------------------------------------
+
+priv fn d3drm_new_device(mut st: Gfx1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_u32_id(mut st)
+    let face_va = com_alloc_face(mut st, CK_D3DRM_DEV, id, 0u8)?
+    st.d3drm_active_objects = sat_add_u32(st.d3drm_active_objects, 1u32)
+    st.d3drm_devices.insert(id, D3drmDeviceObj {
+        refs: 1u32
+        face_va
+        search_path: ""
+        default_texture_colors: 8u32
+        default_texture_shades: 16u32
+        options: 0u32
+    })
+    .Some(face_va)
+}
+
+priv fn d3drm_dev_qi(mut st: Gfx1State, id: u32, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppv)
+    if ppv == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IDIRECT3DRM && iid != IID_IDIRECT3DRM2 && iid != IID_IDIRECT3DRM3 {
+        return win32_abi_core.E_NOINTERFACE
+    }
+    let .Some(obj) = st.d3drm_devices.remove(id) else { return win32_abi_core.E_INVALIDARG }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let va = obj.face_va
+    st.d3drm_devices.insert(id, move obj)
+    let _ = guest_wr_u64(ppv, va)
+    win32_abi_core.S_OK
+}
+
+priv fn d3drm_dev_release(mut st: Gfx1State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.d3drm_devices.remove(id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let rem = obj.refs
+        st.d3drm_devices.insert(id, move obj)
+        return rem
+    }
+    com_retire_face(mut st, obj.face_va)
+    if st.d3drm_active_objects > 0u32 { st.d3drm_active_objects -= 1u32 }
+    0u32
+}
+
+priv fn d3drm_dispatch_dev(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    if slot == 12u64 { guest_zero_out_ptr(a.arg(5u64)); return ret_hr(win32_abi_core.E_NOTIMPL) }
+    if slot == 13u64 { guest_zero_out_ptr(a.r8); return ret_hr(win32_abi_core.E_NOTIMPL) }
+    if slot == 19u64 { guest_zero_out_ptr(a.arg(9u64)); return ret_hr(win32_abi_core.E_NOTIMPL) }
+    if slot == 34u64 { return ret_hr(win32_abi_core.S_OK) }
+    if slot == 0u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else {
+            guest_zero_out_ptr(a.r8)
+            return ret_hr(win32_abi_core.E_INVALIDARG)
+        }
+        return ret_hr(d3drm_dev_qi(mut st, fe.obj_id, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_u32(0u32) }
+        let .Some(obj) = st.d3drm_devices.remove(fe.obj_id) else { return ret_u32(0u32) }
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        let r = obj.refs
+        st.d3drm_devices.insert(fe.obj_id, move obj)
+        return ret_u32(r)
+    }
+    if slot == 2u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_u32(0u32) }
+        return ret_u32(d3drm_dev_release(mut st, fe.obj_id))
+    }
+    if slot == 3u64 {
+        let ppv = a.arg(4u64)
+        guest_zero_out_ptr(ppv)
+        if a.r8 != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+        let .Some(clsid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+        if clsid == CLSID_CDIRECT3DRM {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            return ret_hr(d3drm_dev_qi(mut st, fe.obj_id, a.r9, ppv))
+        }
+        return ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+    if slot == 25u64 || slot == 26u64 {
+        if this_va == 0u64 || a.rdx == 0u64 { return ret_hr(D3DRMERR_BADVALUE) }
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_hr(D3DRMERR_BADVALUE) }
+        let s = guest_rd_cstr(a.rdx, 32_768u64) ?? ""
+        let .Some(obj) = st.d3drm_devices.remove(fe.obj_id) else { return ret_hr(D3DRMERR_BADVALUE) }
+        if slot == 25u64 {
+            obj.search_path = move s
+        } else {
+            if !obj.search_path.is_empty() && !s.is_empty() { obj.search_path.push(";") }
+            obj.search_path.push(s)
+        }
+        st.d3drm_devices.insert(fe.obj_id, move obj)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if slot == 27u64 {
+        if this_va == 0u64 || a.rdx == 0u64 { return ret_hr(D3DRMERR_BADVALUE) }
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_hr(D3DRMERR_BADVALUE) }
+        let s = match st.d3drm_devices.get_view(fe.obj_id) {
+            .Some(o) => o.search_path.clone()
+            .None => ""
+        }
+        let needed = (s.len() + 1u64).to_u32()
+        let cap = guest_rd_u32(a.rdx) ?? 0u32
+        if a.r8 == 0u64 {
+            let _ = guest_wr_u32(a.rdx, needed)
+            return ret_hr(win32_abi_core.S_OK)
+        }
+        if cap < needed {
+            let _ = guest_wr_u32(a.rdx, needed)
+            return ret_hr(D3DRMERR_BADVALUE)
+        }
+        let raw: [u8] = s
+        if raw.len() > 0u64 { let _ = guest_wr_bytes(a.r8, raw) }
+        let _ = guest_wr_u8(a.r8 + raw.len(), 0u8)
+        let _ = guest_wr_u32(a.rdx, needed)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if slot == 28u64 || slot == 29u64 || slot == 39u64 {
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_hr(D3DRMERR_BADVALUE) }
+        let .Some(obj) = st.d3drm_devices.remove(fe.obj_id) else { return ret_hr(D3DRMERR_BADVALUE) }
+        if slot == 28u64 { obj.default_texture_colors = a.u32(1u64) }
+        else if slot == 29u64 { obj.default_texture_shades = a.u32(1u64) }
+        else { obj.options = a.u32(1u64) }
+        st.d3drm_devices.insert(fe.obj_id, move obj)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    if slot == 40u64 {
+        if a.rdx == 0u64 { return ret_hr(D3DRMERR_BADVALUE) }
+        let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_DEV) else { return ret_hr(D3DRMERR_BADVALUE) }
+        let val = match st.d3drm_devices.get_view(fe.obj_id) {
+            .Some(o) => o.options
+            .None => 0u32
+        }
+        let _ = guest_wr_u32(a.rdx, val)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    ret_hr(win32_abi_core.E_NOTIMPL)
+}
+
+priv fn d3drm_dispatch_cf(
+    mut st: Gfx1State,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            guest_zero_out_ptr(a.r8)
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_CF) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return ret_hr(win32_abi_core.E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return ret_hr(win32_abi_core.E_NOINTERFACE) }
+            let .Some(cf) = st.d3drm_cfs.remove(fe.obj_id) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            cf.refs = sat_add_u32(cf.refs, 1u32)
+            let va = cf.face_va
+            st.d3drm_cfs.insert(fe.obj_id, move cf)
+            let _ = guest_wr_u64(a.r8, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        1u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_CF) else { return ret_u32(0u32) }
+            let .Some(cf) = st.d3drm_cfs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            cf.refs = sat_add_u32(cf.refs, 1u32)
+            let r = cf.refs
+            st.d3drm_cfs.insert(fe.obj_id, move cf)
+            ret_u32(r)
+        }
+        2u64 => {
+            let .Some(fe) = com_lookup_kind(st, this_va, CK_D3DRM_CF) else { return ret_u32(0u32) }
+            let .Some(cf) = st.d3drm_cfs.remove(fe.obj_id) else { return ret_u32(0u32) }
+            if cf.refs > 1u32 {
+                cf.refs -= 1u32
+                let r = cf.refs
+                st.d3drm_cfs.insert(fe.obj_id, move cf)
+                return ret_u32(r)
+            }
+            com_retire_face(mut st, cf.face_va)
+            ret_u32(0u32)
+        }
+        3u64 => {
+            guest_zero_out_ptr(a.r9)
+            if a.rdx != 0u64 { return ret_hr(win32_abi_core.CLASS_E_NOAGGREGATION) }
+            let .Some(dev_va) = d3drm_new_device(mut st) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            let .Some(fe) = com_lookup_kind(st, dev_va, CK_D3DRM_DEV) else { return ret_hr(win32_abi_core.E_FAIL) }
+            let hr = d3drm_dev_qi(mut st, fe.obj_id, a.r8, a.r9)
+            let _ = d3drm_dev_release(mut st, fe.obj_id)
+            ret_hr(hr)
+        }
+        4u64 => ret_hr(win32_abi_core.S_OK)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn d3drm_create(mut st: Gfx1State, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if out_va == 0u64 { return D3DRMERR_BADVALUE }
+    let .Some(va) = d3drm_new_device(mut st) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn d3drm_dll_get_class_object(
+    mut st: Gfx1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return win32_abi_core.E_INVALIDARG }
+    if clsid != CLSID_CDIRECT3DRM { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }
+    if ppv == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(iid) = guest_rd_guid(riid) else { return win32_abi_core.E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return win32_abi_core.E_NOINTERFACE }
+    let id = next_u32_id(mut st)
+    let .Some(face_va) = com_alloc_face(mut st, CK_D3DRM_CF, id, 0u8) else { return win32_abi_core.E_OUTOFMEMORY }
+    st.d3drm_cfs.insert(id, D3drmCfObj { refs: 1u32, face_va })
+    let _ = guest_wr_u64(ppv, face_va)
+    win32_abi_core.S_OK
+}
+
+priv fn d3drm_dll_can_unload_now(st: Gfx1State) -> i32 {
+    if st.d3drm_active_objects == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.S_FALSE }
+}

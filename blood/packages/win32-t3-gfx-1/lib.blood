@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{d3dim,d3drm,dciman32,dcomp,ddrawex,
+// dxdiagn,dxtrans,mf3216}.rs (ported from Wine 11.23 and Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Caller-owned `Gfx1State`, idempotent `.destroy()`, sealed `PROT_READ` static
+/// page (all 54 COM vtables + `SW_RAST_Z_FMTS` + `ShaderStats` +
+/// `"GaussianBlur\0"`), COM face header arena with retired-VA quarantine,
+/// internal `GuestHeap`, unaligned-safe `port_guest_mem` helpers, and validated
+/// external COM call helpers for `win32_t3_gfx_1`.
+namespace win32_t3_gfx_1
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Return exported `DataPtr` descriptors (empty; `0` data exports).
+pub fn data_exports(_st: Gfx1State) -> Vec<DataExport> { Vec.new() }
+
+@derive(Copy, Default, Eq)
+priv struct ArenaChunk {
+    base: u64 = 0u64
+    len: u64 = 0u64
+    used: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct FaceEntry {
+    face_va: u64
+    kind: u32
+    obj_id: u32
+    face_idx: u8
+}
+
+@derive(Copy)
+priv struct FaceSlot {
+    generation: u32
+    entry: Option<FaceEntry>
+}
+
+/// Caller-owned runtime state for all 8 DLLs in `win32_t3_gfx_1`.
+/// Call `.destroy()` to release the internal `GuestHeap`, sealed vtable page,
+/// and COM header arena pages (idempotent).
+pub struct Gfx1State {
+    priv destroyed: bool
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv next_id32: u32
+    priv next_id64: u64
+    priv call_depth: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv static_chunk: ArenaChunk
+    priv vtables: Vec<u64>
+    priv sw_rast_z_fmts_va: u64
+    priv fx_shader_stats_va: u64
+    priv fx_gaussian_blur_cstr_va: u64
+    priv face_arenas: Vec<ArenaChunk>
+    priv retired_queue: Vec<u64>
+    priv retired_head: u64
+    priv faces: Vec<FaceSlot>
+    priv free_faces: Vec<u32>
+    priv va_to_face: Map<u64, u32>
+    priv live_faces: u64
+    // d3drm
+    priv d3drm_rng: u64
+    priv d3drm_active_objects: u32
+    priv d3drm_devices: Map<u32, D3drmDeviceObj>
+    priv d3drm_cfs: Map<u32, D3drmCfObj>
+    // dciman32
+    priv dci_next_watch: u64
+    priv dci_providers: Set<u64>
+    priv dci_surfaces: Map<u64, DciSurfaceRec>
+    priv dci_watches: Map<u64, DciWatchRec>
+    // ddrawex
+    priv ddrawex_active_locks: u32
+    priv ddrawex_facs: Map<u32, DdrawexObj>
+    priv ddrawex_cfs: Map<u32, DdrawexObj>
+    // dxdiagn
+    priv dxdiag_active_objects: u32
+    priv dxdiag_trees: Map<u32, DiagTree>
+    priv dxdiag_cfs: Map<u32, DxdiagCfObj>
+    priv dxdiag_provs: Map<u32, DxdiagProvObj>
+    priv dxdiag_conts: Map<u32, DxdiagContObj>
+    // dcomp
+    priv dcomp_frames: FrameHistory
+    priv dcomp_devices: Map<u32, DcompDeviceObj>
+    priv dcomp_targets: Map<u32, DcompTargetObj>
+    priv dcomp_shared_targets: Map<u32, SharedTargetObj>
+    priv dcomp_visuals: Map<u32, DcompVisualObj>
+    priv dcomp_surfaces: Map<u32, DcompSurfaceObj>
+    priv dcomp_sfacs: Map<u32, DcompSurfaceFactoryObj>
+    priv dcomp_anims: Map<u32, DcompAnimObj>
+    priv dcomp_props: Map<u32, DcompPropObj>
+    priv dcomp_filters: Map<u32, DcompFilterObj>
+    priv dcomp_trigger_states: Map<u64, SharedTriggerState>
+    priv dcomp_triggers: Map<u32, TriggerObj>
+    priv dcomp_shared_visuals: Map<u64, SharedVisualRec>
+    priv dcomp_shared_visual_owners: Map<u32, u32>
+    // dcomp::composition (WinRT)
+    priv wuc_objects: Map<u32, WucObject>
+    // dcomp::fx65
+    priv fx_descs: Map<u32, FxDescObj>
+    priv fx_sers: Map<u32, FxBufObj>
+    priv fx_wstrs: Map<u32, FxBufObj>
+    priv fx_compiled: Map<u32, FxCompiledObj>
+}
+
+/// Construct a new `Gfx1State` anchored at `(base, stride)`.
+pub fn Gfx1State.new_at(base: u64, stride: u64) -> Gfx1State {
+    Gfx1State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        next_id32: 1u32
+        next_id64: 1u64
+        call_depth: 0u32
+        heap: .None
+        static_chunk: ArenaChunk.default()
+        vtables: Vec.new()
+        sw_rast_z_fmts_va: 0u64
+        fx_shader_stats_va: 0u64
+        fx_gaussian_blur_cstr_va: 0u64
+        face_arenas: Vec.new()
+        retired_queue: Vec.new()
+        retired_head: 0u64
+        faces: Vec.new()
+        free_faces: Vec.new()
+        va_to_face: Map.new()
+        live_faces: 0u64
+        d3drm_rng: 0x9E37_79B9_7F4A_7C15u64
+        d3drm_active_objects: 0u32
+        d3drm_devices: Map.new()
+        d3drm_cfs: Map.new()
+        dci_next_watch: 0x0DC1_0004u64
+        dci_providers: Set.new()
+        dci_surfaces: Map.new()
+        dci_watches: Map.new()
+        ddrawex_active_locks: 0u32
+        ddrawex_facs: Map.new()
+        ddrawex_cfs: Map.new()
+        dxdiag_active_objects: 0u32
+        dxdiag_trees: Map.new()
+        dxdiag_cfs: Map.new()
+        dxdiag_provs: Map.new()
+        dxdiag_conts: Map.new()
+        dcomp_frames: frame_history_new()
+        dcomp_devices: Map.new()
+        dcomp_targets: Map.new()
+        dcomp_shared_targets: Map.new()
+        dcomp_visuals: Map.new()
+        dcomp_surfaces: Map.new()
+        dcomp_sfacs: Map.new()
+        dcomp_anims: Map.new()
+        dcomp_props: Map.new()
+        dcomp_filters: Map.new()
+        dcomp_trigger_states: Map.new()
+        dcomp_triggers: Map.new()
+        dcomp_shared_visuals: Map.new()
+        dcomp_shared_visual_owners: Map.new()
+        wuc_objects: Map.new()
+        fx_descs: Map.new()
+        fx_sers: Map.new()
+        fx_wstrs: Map.new()
+        fx_compiled: Map.new()
+    }
+}
+
+/// Construct a new `Gfx1State` anchored at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Gfx1State.new() -> Gfx1State {
+    Gfx1State.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Package-level constructor alias for `Gfx1State.new()`.
+pub fn new() -> Gfx1State {
+    Gfx1State.new()
+}
+
+pub fn Gfx1State.is_destroyed(st: Gfx1State) -> bool { st.destroyed }
+pub fn Gfx1State.live_face_count(st: Gfx1State) -> u64 { st.live_faces }
+
+pub fn Gfx1State.vtable_va(st: Gfx1State, kind: u32) -> u64 {
+    let k = kind.to_u64()
+    if k < st.vtables.len() { st.vtables[k] } else { 0u64 }
+}
+
+/// Unmap all guest memory owned by `st` and clear all tables. Idempotent.
+pub fn Gfx1State.destroy(mut st: Gfx1State) needs { port_guest_mem.GuestMemSys } {
+    st.destroyed = true
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if st.static_chunk.base != 0u64 && st.static_chunk.len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_chunk.base, st.static_chunk.len)).is_ok()
+    }
+    st.static_chunk = ArenaChunk.default()
+    st.vtables.clear()
+    st.sw_rast_z_fmts_va = 0u64
+    st.fx_shader_stats_va = 0u64
+    st.fx_gaussian_blur_cstr_va = 0u64
+    for i in 0u64..st.face_arenas.len() {
+        let c = st.face_arenas[i]
+        if c.base != 0u64 && c.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(c.base, c.len)).is_ok()
+        }
+    }
+    st.face_arenas.clear()
+    st.retired_queue.clear()
+    st.retired_head = 0u64
+    st.faces.clear()
+    st.free_faces.clear()
+    st.va_to_face.clear()
+    st.live_faces = 0u64
+    st.call_depth = 0u32
+    st.d3drm_active_objects = 0u32
+    st.d3drm_devices.clear()
+    st.d3drm_cfs.clear()
+    st.dci_providers.clear()
+    st.dci_surfaces.clear()
+    st.dci_watches.clear()
+    st.ddrawex_active_locks = 0u32
+    st.ddrawex_facs.clear()
+    st.ddrawex_cfs.clear()
+    st.dxdiag_active_objects = 0u32
+    st.dxdiag_trees.clear()
+    st.dxdiag_cfs.clear()
+    st.dxdiag_provs.clear()
+    st.dxdiag_conts.clear()
+    st.dcomp_frames = frame_history_new()
+    st.dcomp_devices.clear()
+    st.dcomp_targets.clear()
+    st.dcomp_shared_targets.clear()
+    st.dcomp_visuals.clear()
+    st.dcomp_surfaces.clear()
+    st.dcomp_sfacs.clear()
+    st.dcomp_anims.clear()
+    st.dcomp_props.clear()
+    st.dcomp_filters.clear()
+    st.dcomp_trigger_states.clear()
+    st.dcomp_triggers.clear()
+    st.dcomp_shared_visuals.clear()
+    st.dcomp_shared_visual_owners.clear()
+    st.wuc_objects.clear()
+    st.fx_descs.clear()
+    st.fx_sers.clear()
+    st.fx_wstrs.clear()
+    st.fx_compiled.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Dense ID generators & GuestHeap
+// ---------------------------------------------------------------------------
+
+priv fn next_u32_id(mut st: Gfx1State) -> u32 {
+    let id = st.next_id32
+    st.next_id32 = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn next_u64_id(mut st: Gfx1State) -> u64 {
+    let id = st.next_id64
+    st.next_id64 = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+priv fn heap_alloc(mut st: Gfx1State, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || len == 0u64 { return .None }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(existing) => move existing
+        .None => (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()?
+    }
+    let res = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, len)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+priv fn heap_realloc(mut st: Gfx1State, ptr: u64, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 || len == 0u64 { return .None }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return .None }
+    let res = (try heap.realloc(win32_rt_base.HEAP_ZERO_MEMORY, ptr, len)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+priv fn heap_free(mut st: Gfx1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    let _ = (try heap.free(ptr)).is_ok()
+    st.heap = .Some(move heap)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers (`align 1`, never `Ptr.read`)
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    addr != 0u64 && checked_add_u64(addr, len).is_some()
+}
+
+priv fn guest_readable(addr: u64, len: u64) -> bool needs { Gfx1Host } {
+    addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some() && Gfx1Host.is_accessible(addr, len, false)
+}
+
+priv fn guest_writable(addr: u64, len: u64) -> bool needs { Gfx1Host } {
+    addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some() && Gfx1Host.is_accessible(addr, len, true)
+}
+
+priv fn direct_buffer_ok(addr: u64, len: u64, write: bool) -> bool needs { Gfx1Host } {
+    if addr <= 0xFFFFu64 || checked_add_u64(addr, len).is_none() { return false }
+    if !Gfx1Host.is_accessible(addr, len, write) { return false }
+    match Gfx1Host.heap_block_size(addr) {
+        .Some(sz) => sz >= len
+        .None => true
+    }
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u64(addr)?.cast_signed())
+}
+
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 1u64) && (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 2u64) && (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i16(addr: u64, v: i16) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(addr, (v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 4u64) && (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 8u64) && (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 4u64) && (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u64(addr, 0u64) }
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() { return .None }
+    .Some(move buf)
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    guest_span_ok(addr, data.len()) && (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    guest_span_ok(addr, len) && (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let raw = guest_rd_bytes(addr, 16u64)?
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b = g.to_le_bytes()
+    guest_wr_bytes(addr, b)
+}
+
+priv fn guest_rd_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(Rect {
+        left: guest_rd_i32(addr)?
+        top: guest_rd_i32(addr + 4u64)?
+        right: guest_rd_i32(addr + 8u64)?
+        bottom: guest_rd_i32(addr + 12u64)?
+    })
+}
+
+priv fn guest_wr_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_span_ok(addr, 16u64)
+        && guest_wr_i32(addr, r.left)
+        && guest_wr_i32(addr + 4u64, r.top)
+        && guest_wr_i32(addr + 8u64, r.right)
+        && guest_wr_i32(addr + 12u64, r.bottom)
+}
+
+priv fn guest_rd_cstr(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+}
+
+priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Sealed PROT_READ static page & COM face arena
+// ---------------------------------------------------------------------------
+
+priv fn ensure_static_page(mut st: Gfx1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.static_chunk.base != 0u64 { return true }
+    if st.dispatch_base == 0u64 || st.dispatch_stride == 0u64 { return false }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, st.dispatch_stride) else { return false }
+    if checked_add_u64(st.dispatch_base, span).is_none() { return false }
+
+    let vt_bytes = VTABLE_SLOT_COUNT * 8u64
+    let zfmt_off = vt_bytes
+    let stats_off = zfmt_off + 64u64
+    let blur_off = stats_off + 24u64
+    let needed = blur_off + 16u64
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(needed, page_sz)) else { return false }
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let _ = (try port_guest_mem.zero(base, alloc_len)).is_ok()
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        let tok = st.dispatch_base + (VTABLE_BASE_INDEX + i) * st.dispatch_stride
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, tok)).is_ok()
+    }
+    // d3dim SW_RAST_Z_FMTS (2 x 32-byte DDPIXELFORMAT)
+    let z0 = base + zfmt_off
+    let _ = guest_wr_u32(z0 + 0u64, 32u32)
+    let _ = guest_wr_u32(z0 + 4u64, 0x0000_0400u32)
+    let _ = guest_wr_u32(z0 + 12u64, 16u32)
+    let _ = guest_wr_u32(z0 + 20u64, 0x0000_FFFFu32)
+    let z1 = z0 + 32u64
+    let _ = guest_wr_u32(z1 + 0u64, 32u32)
+    let _ = guest_wr_u32(z1 + 4u64, 0x0000_4400u32)
+    let _ = guest_wr_u32(z1 + 12u64, 32u32)
+    let _ = guest_wr_u32(z1 + 16u64, 8u32)
+    let _ = guest_wr_u32(z1 + 20u64, 0x00FF_FFFFu32)
+    let _ = guest_wr_u32(z1 + 24u64, 0xFF00_0000u32)
+    // fx65 ShaderStats (24 bytes: [0, 0, 0, 0xffc00000, 0xffc00000, 0xffc00000])
+    let sp = base + stats_off
+    let _ = guest_wr_u32(sp + 12u64, 0xFFC0_0000u32)
+    let _ = guest_wr_u32(sp + 16u64, 0xFFC0_0000u32)
+    let _ = guest_wr_u32(sp + 20u64, 0xFFC0_0000u32)
+    // fx65 RS1 "GaussianBlur\0"
+    let blur_s: [u8] = "GaussianBlur"
+    let _ = guest_wr_bytes(base + blur_off, blur_s)
+    let _ = guest_wr_u8(base + blur_off + blur_s.len(), 0u8)
+
+    let _ = (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)).is_ok()
+    let vt: Vec<u64> = Vec.with_capacity(COM_KIND_COUNT)
+    for k in 0u64..COM_KIND_COUNT { vt.push(base + VT_BASES[k] * 8u64) }
+    st.static_chunk = ArenaChunk { base, len: alloc_len, used: needed }
+    st.vtables = move vt
+    st.sw_rast_z_fmts_va = z0
+    st.fx_shader_stats_va = sp
+    st.fx_gaussian_blur_cstr_va = base + blur_off
+    true
+}
+
+priv fn com_alloc_header(mut st: Gfx1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let queued = sat_sub_u64(st.retired_queue.len(), st.retired_head)
+    if queued >= RETIRED_VA_QUARANTINE {
+        let va = st.retired_queue[st.retired_head]
+        st.retired_head += 1u64
+        if st.retired_head >= RETIRED_VA_QUARANTINE {
+            let rem = st.retired_queue.len() - st.retired_head
+            let next: Vec<u64> = Vec.with_capacity(rem)
+            for i in st.retired_head..st.retired_queue.len() { next.push(st.retired_queue[i]) }
+            st.retired_queue = move next
+            st.retired_head = 0u64
+        }
+        return .Some(va)
+    }
+    let n = st.face_arenas.len()
+    if n > 0u64 {
+        let last = st.face_arenas[n - 1u64]
+        if last.used + COM_HEADER_SIZE <= last.len {
+            let va = last.base + last.used
+            st.face_arenas[n - 1u64].used = last.used + COM_HEADER_SIZE
+            return .Some(va)
+        }
+    }
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    let _ = (try port_guest_mem.zero(base, page_sz)).is_ok()
+    st.face_arenas.push(ArenaChunk { base, len: page_sz, used: COM_HEADER_SIZE })
+    .Some(base)
+}
+
+priv fn com_alloc_face(mut st: Gfx1State, kind: u32, obj_id: u32, face_idx: u8) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_page(mut st) { return .None }
+    let vtbl_va = st.vtable_va(kind)
+    if vtbl_va == 0u64 { return .None }
+    let face_va = com_alloc_header(mut st)?
+    let (idx, gen): (u32, u32) = match st.free_faces.try_pop() {
+        .Some(ri) => {
+            let g = st.faces[ri.to_u64()].generation
+            st.faces[ri.to_u64()].entry = .Some(FaceEntry { face_va, kind, obj_id, face_idx })
+            (ri, g)
+        }
+        .None => {
+            let len = st.faces.len()
+            if len >= std.u32.MAX.to_u64() { return .None }
+            let ni = len.to_u32()
+            st.faces.push(FaceSlot { generation: 1u32, entry: .Some(FaceEntry { face_va, kind, obj_id, face_idx }) })
+            (ni, 1u32)
+        }
+    }
+    let raw = (gen.to_u64() << 32u64) | idx.to_u64()
+    let _ = guest_wr_u64(face_va, vtbl_va)
+    let _ = guest_wr_u64(face_va + 8u64, raw)
+    st.va_to_face.insert(face_va, idx)
+    st.live_faces += 1u64
+    .Some(face_va)
+}
+
+priv fn com_lookup_face(st: Gfx1State, face_va: u64) -> Option<FaceEntry> {
+    if st.destroyed || face_va == 0u64 { return .None }
+    let idx = st.va_to_face.get_cloned(face_va)?.to_u64()
+    if idx >= st.faces.len() { return .None }
+    st.faces[idx].entry
+}
+
+priv fn com_lookup_kind(st: Gfx1State, face_va: u64, kind: u32) -> Option<FaceEntry> {
+    let fe = com_lookup_face(st, face_va)?
+    if fe.kind == kind { .Some(fe) } else { .None }
+}
+
+priv fn com_retire_face(mut st: Gfx1State, face_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if face_va == 0u64 { return }
+    let .Some(idx) = st.va_to_face.remove(face_va) else { return }
+    let i = idx.to_u64()
+    if i < st.faces.len() {
+        st.faces[i].entry = .None
+        let g = st.faces[i].generation
+        if g > 0u32 && g < std.u32.MAX {
+            st.faces[i].generation = g + 1u32
+            st.free_faces.push(idx)
+        } else {
+            st.faces[i].generation = 0u32
+        }
+    }
+    let _ = guest_wr_u64(face_va, 0u64)
+    let _ = guest_wr_u64(face_va + 8u64, 0u64)
+    st.retired_queue.push(face_va)
+    if st.live_faces > 0u64 { st.live_faces -= 1u64 }
+}
+
+priv fn overlaps_live_face(st: Gfx1State, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    let end = sat_add_u64(addr, len)
+    for k in st.va_to_face.keys_view() {
+        let base = k
+        if addr < sat_add_u64(base, COM_HEADER_SIZE) && base < end { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Validated external COM invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn ext_com_slot(obj: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if obj <= 0xFFFFu64 || !guest_readable(obj, 8u64) { return .None }
+    let vtbl = guest_rd_u64(obj)?
+    let bytes = checked_mul_u64(slot + 1u64, 8u64)?
+    if !guest_readable(vtbl, bytes) { return .None }
+    let entry = guest_rd_u64(vtbl + slot * 8u64)?
+    if entry <= 0xFFFFu64 || !guest_readable(entry, 1u64) || Gfx1Host.is_unregistered_host_text(entry) {
+        return .None
+    }
+    .Some(entry)
+}
+
+priv fn ext_com_call(
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let fn_va = ext_com_slot(obj, slot)?
+    Gfx1Host.call_guest8(fn_va, obj, a1, a2, a3, a4, a5, a6, a7)
+}
+
+priv fn ext_com_add_ref(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let .Some(ar) = ext_com_slot(obj, 1u64) else { return false }
+    if ext_com_slot(obj, 2u64).is_none() { return false }
+    Gfx1Host.call_guest8(ar, obj, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn ext_com_release(obj: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if obj <= 0xFFFFu64 { return }
+    if ext_com_slot(obj, 2u64) is .Some(rel) {
+        let _ = Gfx1Host.call_guest8(rel, obj, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn ext_com_qi(mut st: Gfx1State, obj: u64, iid: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    let qi = ext_com_slot(obj, 0u64)?
+    let _ = ext_com_slot(obj, 2u64)?
+    let sc = heap_alloc(mut st, 24u64)?
+    let _ = guest_wr_guid(sc, iid)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let raw_opt = Gfx1Host.call_guest8(qi, obj, sc, sc + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free(mut st, sc)
+    let raw = raw_opt?
+    if low_i32(raw) >= 0i32 && out > 0xFFFFu64 { .Some(out) } else { .None }
+}
