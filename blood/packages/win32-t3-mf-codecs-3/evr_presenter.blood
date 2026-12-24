@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/evr.rs (EVR presenter & display control).
+// Based on Wine 11.23 dlls/evr/presenter.c (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `evr.dll` `EvrVideoPresenter` COM object (`IMFVideoPresenter`,
+/// `IMFVideoDisplayControl`, `IMFGetService`, `IMFTopologyServiceLookupClient`,
+/// `IMFVideoDeviceID`), `MFCreateVideoPresenter`, `MFCreateVideoMixerAndPresenter`,
+/// and cross-slice hooks for `win32-mf-c`.
+namespace win32_t3_mf_codecs_3
+
+priv const PRES_STATE_INITIAL: u32 = 0u32
+priv const PRES_STATE_STOPPED: u32 = 1u32
+priv const PRES_STATE_STARTED: u32 = 2u32
+priv const PRES_STATE_PAUSED: u32 = 3u32
+priv const PRES_STATE_SHUTDOWN: u32 = 4u32
+
+priv struct EvrPresenterObj {
+    face_pres: u64
+    face_vdc: u64
+    face_svc: u64
+    face_cli: u64
+    face_devid: u64
+    refs: u32
+    pstate: u32
+    video_window: u64
+    src_rect: MfVideoNormalizedRectBits
+    dst_rect: EvrRect
+    ar_mode: u32
+    border_color: u32
+    rendering_prefs: u32
+    fullscreen: bool
+    native_size: EvrSize
+    native_ratio: EvrSize
+    mixer: u64
+    clock: u64
+    media_type: u64
+    device_manager: u64
+    last_presented: u64
+    presented_count: u32
+    mixer_has_input: bool
+}
+
+priv fn evr_pres_drop_foreign(
+    mut state: MfCodecs3State,
+    obj: EvrPresenterObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    release_if_foreign(mut state, obj.last_presented)
+    release_if_foreign(mut state, obj.media_type)
+    release_if_foreign(mut state, obj.clock)
+    release_if_foreign(mut state, obj.mixer)
+    release_if_foreign(mut state, obj.device_manager)
+}
+
+priv fn norm_rect_f32_eq(a: MfVideoNormalizedRectBits, b: MfVideoNormalizedRectBits) -> bool {
+    std.f32.from_bits(a.left) == std.f32.from_bits(b.left)
+        && std.f32.from_bits(a.top) == std.f32.from_bits(b.top)
+        && std.f32.from_bits(a.right) == std.f32.from_bits(b.right)
+        && std.f32.from_bits(a.bottom) == std.f32.from_bits(b.bottom)
+}
+
+priv fn evr_pres_qi_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.evr_presenters.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN
+        || iid == IID_IMF_VIDEO_PRESENTER
+        || iid == IID_IMF_CLOCK_STATE_SINK
+    {
+        obj.face_pres
+    } else if iid == IID_IMF_VIDEO_DISPLAY_CONTROL {
+        obj.face_vdc
+    } else if iid == IID_IMF_GET_SERVICE {
+        obj.face_svc
+    } else if iid == IID_IMF_TOPOLOGY_SERVICE_LOOKUP_CLIENT {
+        obj.face_cli
+    } else if iid == IID_IMF_VIDEO_DEVICE_ID {
+        obj.face_devid
+    } else {
+        state.evr_presenters.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.evr_presenters.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn evr_pres_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.evr_presenters.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.evr_presenters.insert(id, move obj)
+    r
+}
+
+priv fn evr_pres_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.evr_presenters.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_pres)
+        free_com_face(mut state, obj.face_vdc)
+        free_com_face(mut state, obj.face_svc)
+        free_com_face(mut state, obj.face_cli)
+        free_com_face(mut state, obj.face_devid)
+        let _ = com_release(mut state, obj.last_presented)
+        let _ = com_release(mut state, obj.media_type)
+        let _ = com_release(mut state, obj.clock)
+        let _ = com_release(mut state, obj.mixer)
+        let _ = com_release(mut state, obj.device_manager)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.evr_presenters.insert(id, move obj)
+    r
+}
+
+priv fn evr_pres_update_native_size_from_mt(
+    mut state: MfCodecs3State,
+    id: u32,
+    mt_va: u64,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if mt_va == 0u64 { return }
+    let .Some(packed) = attr_get_u64(mut state, mt_va, MF_MT_FRAME_SIZE) else { return }
+    let w = (packed >> 32u64).to_u32()
+    let h = low_u32(packed)
+    let g = gcd_u32(w, h)
+    let ratio = if g != 0u32 {
+        EvrSize { cx: (w / g).cast_signed(), cy: (h / g).cast_signed() }
+    } else {
+        EvrSize.default()
+    }
+    let .Some(obj) = state.evr_presenters.remove(id) else { return }
+    obj.native_size = EvrSize { cx: w.cast_signed(), cy: h.cast_signed() }
+    obj.native_ratio = ratio
+    state.evr_presenters.insert(id, move obj)
+}
+
+priv fn evr_pres_sync_mixer_zoom_rect(
+    mut state: MfCodecs3State,
+    mixer_va: u64,
+    src_rect: MfVideoNormalizedRectBits,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if mixer_va == 0u64 { return }
+    let s = heap_alloc_zero(mut state, 8u64)
+    if s == 0u64 { return }
+    let hr = com_call_hr(mut state, mixer_va, 8u32, s, 0u64, 0u64)
+    let attrs_va = guest_rd_u64(s) ?? 0u64
+    heap_free_raw(mut state, s)
+    if hr >= 0i32 && attrs_va != 0u64 {
+        let blob: [u8; 16] = [0u8; 16]
+        let lb = le_u32_to_bytes(src_rect.left)
+        let tb = le_u32_to_bytes(src_rect.top)
+        let rb = le_u32_to_bytes(src_rect.right)
+        let bb = le_u32_to_bytes(src_rect.bottom)
+        for i in 0u64..4u64 {
+            blob[i] = lb[i]
+            blob[4u64 + i] = tb[i]
+            blob[8u64 + i] = rb[i]
+            blob[12u64 + i] = bb[i]
+        }
+        let _ = attr_set_blob(mut state, attrs_va, VIDEO_ZOOM_RECT, blob)
+        let _ = com_release(mut state, attrs_va)
+    }
+}
+
+/// Cross-slice hook for `win32-mf-c` video renderer to record a delivered sample
+/// and media type on our default EVR presenter (unwrapping `EvrVideoPresenter2`).
+pub fn evr_presenter_record_sample(
+    mut state: MfCodecs3State,
+    presenter_va: u64,
+    sample_va: u64,
+    media_type_va: u64,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if presenter_va == 0u64 || state.destroyed { return }
+    let unwrapped = evr_pres2_unwrap_presenter(state, presenter_va)
+    let .Some(id) = lookup_face(state, unwrapped, IFACE_EVR_PRES) else { return }
+    if media_type_va != 0u64 {
+        evr_pres_update_native_size_from_mt(mut state, id, media_type_va)
+        let _ = com_add_ref(mut state, media_type_va)
+    }
+    if sample_va != 0u64 {
+        let _ = com_add_ref(mut state, sample_va)
+    }
+    let old_mt = 0u64
+    let old_sample = 0u64
+    if state.evr_presenters.remove(id) is .Some(obj) {
+        if media_type_va != 0u64 {
+            old_mt = obj.media_type
+            obj.media_type = media_type_va
+        }
+        if sample_va != 0u64 {
+            old_sample = obj.last_presented
+            obj.last_presented = sample_va
+            obj.presented_count = wrap_add32(obj.presented_count, 1u32)
+        }
+        state.evr_presenters.insert(id, move obj)
+    } else {
+        old_mt = media_type_va
+        old_sample = sample_va
+    }
+    let _ = com_release(mut state, old_sample)
+    let _ = com_release(mut state, old_mt)
+}
+
+priv fn evr_pres_invalidate_media_type(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj0) = state.evr_presenters.remove(id) else { return E_INVALIDARG }
+    let mixer_va = obj0.mixer
+    let dst_rect = obj0.dst_rect
+    state.evr_presenters.insert(id, move obj0)
+    if mixer_va == 0u64 { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let _ = com_add_ref(mut state, mixer_va)
+
+    let scratch = heap_alloc_zero(mut state, 8u64)
+    if scratch != 0u64 {
+        let in_hr = com_call_hr(mut state, mixer_va, 17u32, 0u64, scratch, 0u64)
+        let in_mt = guest_rd_u64(scratch) ?? 0u64
+        if in_hr >= 0i32 && in_mt != 0u64 {
+            evr_pres_update_native_size_from_mt(mut state, id, in_mt)
+            let _ = com_release(mut state, in_mt)
+        }
+        heap_free_raw(mut state, scratch)
+    }
+
+    let native_size = match state.evr_presenters.get_view(id) {
+        .Some(v) => v.native_size
+        .None => EvrSize.default()
+    }
+
+    let (mhr, media_type_va) = MfCodecs3Host.mf_create_media_type()
+    if mhr < 0i32 || media_type_va == 0u64 {
+        let _ = com_release(mut state, mixer_va)
+        return if mhr < 0i32 { mhr } else { E_OUTOFMEMORY }
+    }
+
+    let cand_slot = heap_alloc_zero(mut state, 8u64)
+    let idx: u32 = 0u32
+    let last_hr: i32 = MF_E_NO_MORE_TYPES
+    while cand_slot != 0u64 {
+        guest_wr_u64(cand_slot, 0u64)
+        let ghr = com_call_hr(mut state, mixer_va, 14u32, 0u64, idx.to_u64(), cand_slot)
+        let cand_va = guest_rd_u64(cand_slot) ?? 0u64
+        if ghr < 0i32 || cand_va == 0u64 {
+            last_hr = ghr
+            break
+        }
+        idx = sat_add32(idx, 1u32)
+
+        let ap_cx = if dst_rect.right > dst_rect.left && dst_rect.bottom > dst_rect.top {
+            dst_rect.right - dst_rect.left
+        } else {
+            native_size.cx
+        }
+        let ap_cy = if dst_rect.right > dst_rect.left && dst_rect.bottom > dst_rect.top {
+            dst_rect.bottom - dst_rect.top
+        } else {
+            native_size.cy
+        }
+
+        let _ = com_call_hr(mut state, media_type_va, 20u32, 0u64, 0u64, 0u64)
+        let _ = com_call_hr(mut state, cand_va, 32u32, media_type_va, 0u64, 0u64)
+
+        if ap_cx > 0i32 && ap_cy > 0i32 {
+            let ux = ap_cx.cast_unsigned()
+            let uy = ap_cy.cast_unsigned()
+            let packed = (ux.to_u64() << 32u64) | uy.to_u64()
+            let _ = attr_set_u64(mut state, media_type_va, MF_MT_FRAME_SIZE, packed)
+            let area: [u8; 16] = [0u8; 16]
+            let cxb = le_u32_to_bytes(ux)
+            let cyb = le_u32_to_bytes(uy)
+            for i in 0u64..4u64 {
+                area[8u64 + i] = cxb[i]
+                area[12u64 + i] = cyb[i]
+            }
+            let _ = attr_set_blob(mut state, media_type_va, MF_MT_GEOMETRIC_APERTURE, area)
+            let _ = attr_set_blob(mut state, media_type_va, MF_MT_MINIMUM_DISPLAY_APERTURE, area)
+
+            if attr_get_guid(mut state, media_type_va, MF_MT_SUBTYPE) is .Some(sub) {
+                let (shr, stride) = MfCodecs3Host.mf_get_stride_for_bih(sub.data1, ux)
+                if shr >= 0i32 {
+                    let _ = attr_set_u32(mut state, media_type_va, MF_MT_DEFAULT_STRIDE, i32_unsigned_abs(stride))
+                }
+                let (phr, plane_sz) = MfCodecs3Host.mf_get_plane_size(sub.data1, ux, uy)
+                if phr >= 0i32 {
+                    let _ = attr_set_u32(mut state, media_type_va, MF_MT_SAMPLE_SIZE, plane_sz)
+                }
+            }
+        }
+
+        let t1 = com_call_hr(mut state, mixer_va, 16u32, 0u64, media_type_va, MFT_SET_TYPE_TEST_ONLY.to_u64())
+        let chosen = if t1 >= 0i32 && com_call_hr(mut state, mixer_va, 16u32, 0u64, media_type_va, 0u64) >= 0i32 {
+            media_type_va
+        } else {
+            let t2 = com_call_hr(mut state, mixer_va, 16u32, 0u64, cand_va, MFT_SET_TYPE_TEST_ONLY.to_u64())
+            if t2 >= 0i32 && com_call_hr(mut state, mixer_va, 16u32, 0u64, cand_va, 0u64) >= 0i32 {
+                cand_va
+            } else {
+                0u64
+            }
+        }
+        if chosen != 0u64 {
+            let _ = com_add_ref(mut state, chosen)
+            let old_mt = 0u64
+            if state.evr_presenters.remove(id) is .Some(obj) {
+                old_mt = obj.media_type
+                obj.media_type = chosen
+                state.evr_presenters.insert(id, move obj)
+            } else {
+                old_mt = chosen
+            }
+            let _ = com_release(mut state, old_mt)
+            let _ = com_release(mut state, cand_va)
+            last_hr = S_OK
+            break
+        }
+        let _ = com_release(mut state, cand_va)
+    }
+
+    heap_free_raw(mut state, cand_slot)
+    let _ = com_release(mut state, media_type_va)
+    let _ = com_release(mut state, mixer_va)
+    last_hr
+}
+
+priv fn evr_pres_set_clock_state(mut state: MfCodecs3State, id: u32, next: u32) -> i32 {
+    let .Some(obj) = state.evr_presenters.remove(id) else { return E_INVALIDARG }
+    if obj.pstate == PRES_STATE_SHUTDOWN {
+        state.evr_presenters.insert(id, move obj)
+        return MF_E_SHUTDOWN
+    }
+    obj.pstate = next
+    state.evr_presenters.insert(id, move obj)
+    S_OK
+}
+
+priv fn evr_pres_process_message(
+    mut state: MfCodecs3State,
+    id: u32,
+    msg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(pstate) = (match state.evr_presenters.get_view(id) {
+        .Some(v) => .Some(v.pstate)
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if pstate == PRES_STATE_SHUTDOWN { return MF_E_SHUTDOWN }
+    match msg {
+        MFVP_MESSAGE_FLUSH => {
+            let old = 0u64
+            if state.evr_presenters.remove(id) is .Some(obj) {
+                obj.mixer_has_input = false
+                old = obj.last_presented
+                obj.last_presented = 0u64
+                state.evr_presenters.insert(id, move obj)
+            }
+            let _ = com_release(mut state, old)
+            S_OK
+        }
+        MFVP_MESSAGE_INVALIDATEMEDIATYPE => evr_pres_invalidate_media_type(mut state, id)
+        MFVP_MESSAGE_PROCESSINPUTNOTIFY => {
+            let mixer_va = 0u64
+            if state.evr_presenters.remove(id) is .Some(obj) {
+                obj.mixer_has_input = true
+                mixer_va = obj.mixer
+                state.evr_presenters.insert(id, move obj)
+            }
+            if mixer_va != 0u64 {
+                let _ = com_add_ref(mut state, mixer_va)
+                let scratch = heap_alloc_zero(mut state, 40u64)
+                while scratch != 0u64 {
+                    guest_zero(scratch, 40u64)
+                    let raw = com_call_raw(mut state, mixer_va, 25u32, 0u64, 1u64, scratch, scratch + 32u64, 0u64, 0u64)
+                    let hr = match raw {
+                        .Some(v) => low_u32(v).cast_signed()
+                        .None => E_FAIL
+                    }
+                    if hr < 0i32 {
+                        if state.evr_presenters.remove(id) is .Some(obj) {
+                            obj.mixer_has_input = false
+                            state.evr_presenters.insert(id, move obj)
+                        }
+                        break
+                    }
+                    let p_sample = guest_rd_u64(scratch + 8u64) ?? 0u64
+                    let p_events = guest_rd_u64(scratch + 24u64) ?? 0u64
+                    let _ = com_release(mut state, p_events)
+                    if p_sample != 0u64 {
+                        let old = 0u64
+                        if state.evr_presenters.remove(id) is .Some(obj) {
+                            obj.presented_count = wrap_add32(obj.presented_count, 1u32)
+                            old = obj.last_presented
+                            obj.last_presented = p_sample
+                            state.evr_presenters.insert(id, move obj)
+                        } else {
+                            old = p_sample
+                        }
+                        let _ = com_release(mut state, old)
+                    } else {
+                        break
+                    }
+                }
+                heap_free_raw(mut state, scratch)
+                let _ = com_release(mut state, mixer_va)
+            }
+            S_OK
+        }
+        MFVP_MESSAGE_BEGINSTREAMING
+        | MFVP_MESSAGE_ENDSTREAMING
+        | MFVP_MESSAGE_ENDOFSTREAM
+        | MFVP_MESSAGE_STEP
+        | MFVP_MESSAGE_CANCELSTEP => S_OK
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn evr_pres_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_PRES) else {
+        if slot == 0u32 || slot == 9u32 { write_null_out(if slot == 0u32 { a.r8 } else { a.rdx }) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_pres_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_pres_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_pres_release_id(mut state, id).to_u64()
+        3u32 => hr_to_rax(evr_pres_set_clock_state(mut state, id, PRES_STATE_STARTED))
+        4u32 => hr_to_rax(evr_pres_set_clock_state(mut state, id, PRES_STATE_STOPPED))
+        5u32 => hr_to_rax(evr_pres_set_clock_state(mut state, id, PRES_STATE_PAUSED))
+        6u32 => hr_to_rax(evr_pres_set_clock_state(mut state, id, PRES_STATE_STARTED))
+        7u32 => {
+            let _rate = a.f32_arg(2u64)
+            let is_sd = match state.evr_presenters.get_view(id) {
+                .Some(v) => v.pstate == PRES_STATE_SHUTDOWN
+                .None => return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(if is_sd { MF_E_SHUTDOWN } else { S_OK })
+        }
+        8u32 => hr_to_rax(evr_pres_process_message(mut state, id, low_u32(a.rdx)))
+        9u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            if v.media_type == 0u64 { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let mt_va = v.media_type
+            let _ = com_add_ref(mut state, mt_va)
+            guest_wr_u64(a.rdx, mt_va)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_vdc_get_current_image(
+    mut state: MfCodecs3State,
+    id: u32,
+    p_bih: u64,
+    p_dib: u64,
+    pcb_dib: u64,
+    p_timestamp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if p_bih == 0u64 || p_dib == 0u64 || pcb_dib == 0u64 { return E_POINTER }
+    guest_wr_u64(p_dib, 0u64)
+    guest_wr_u32(pcb_dib, 0u32)
+    let .Some(v) = state.evr_presenters.get_view(id) else { return E_INVALIDARG }
+    if v.pstate == PRES_STATE_SHUTDOWN { return MF_E_SHUTDOWN }
+    if v.last_presented == 0u64 { return MF_E_INVALIDREQUEST }
+    let sample_va = v.last_presented
+    let mt_va = v.media_type
+    let width = max_i32(v.native_size.cx, 0i32).cast_unsigned()
+    let height = max_i32(v.native_size.cy, 0i32).cast_unsigned()
+
+    let _ = com_add_ref(mut state, sample_va)
+    if mt_va != 0u64 { let _ = com_add_ref(mut state, mt_va) }
+
+    let src_stride: i32 = (min_u32(width, 0x1FFF_FFFFu32).cast_signed()) * 4i32
+    if mt_va != 0u64 {
+        if attr_get_u32(mut state, mt_va, MF_MT_DEFAULT_STRIDE) is .Some(sv) {
+            if sv != 0u32 { src_stride = sv.cast_signed() }
+        }
+        let _ = com_release(mut state, mt_va)
+    }
+
+    let (chr, buf_va) = sample_convert_contiguous(mut state, sample_va)
+    if chr < 0i32 || buf_va == 0u64 {
+        let _ = com_release(mut state, sample_va)
+        return if chr < 0i32 { chr } else { E_FAIL }
+    }
+    let (lhr, data_ptr, _max_l, cur_len) = buf_lock_raw(mut state, buf_va)
+    if lhr < 0i32 || data_ptr == 0u64 {
+        let _ = com_release(mut state, buf_va)
+        let _ = com_release(mut state, sample_va)
+        return if lhr < 0i32 { lhr } else { E_FAIL }
+    }
+
+    let w = if width > 0u32 && height > 0u32 {
+        width
+    } else if cur_len >= 4u32 {
+        cur_len / 4u32
+    } else {
+        let _ = buf_unlock_raw(mut state, buf_va)
+        let _ = com_release(mut state, buf_va)
+        let _ = com_release(mut state, sample_va)
+        return MF_E_INVALIDREQUEST
+    }
+    let h = if width > 0u32 && height > 0u32 { height } else { 1u32 }
+
+    let (shr, raw_dib_stride) = MfCodecs3Host.mf_get_stride_for_bih(D3DFMT_X8R8G8B8, w)
+    let dib_stride = if shr >= 0i32 { raw_dib_stride } else { 0i32 }
+    let .Some(min_stride) = checked_mul32(w, 4u32) else {
+        let _ = buf_unlock_raw(mut state, buf_va)
+        let _ = com_release(mut state, buf_va)
+        let _ = com_release(mut state, sample_va)
+        return E_OUTOFMEMORY
+    }
+    let abs_stride = max_u32(i32_unsigned_abs(dib_stride), min_stride)
+    if abs_stride == 0u32 || abs_stride > 0x7FFF_FFFFu32 {
+        let _ = buf_unlock_raw(mut state, buf_va)
+        let _ = com_release(mut state, buf_va)
+        let _ = com_release(mut state, sample_va)
+        return E_OUTOFMEMORY
+    }
+    let eff_dib_stride = if dib_stride < 0i32 { 0i32 - abs_stride.cast_signed() } else { abs_stride.cast_signed() }
+    let dib_size = match checked_mul32(abs_stride, h) {
+        .Some(n) if n > 0u32 => n
+        _ => {
+            let _ = buf_unlock_raw(mut state, buf_va)
+            let _ = com_release(mut state, buf_va)
+            let _ = com_release(mut state, sample_va)
+            return E_OUTOFMEMORY
+        }
+    }
+
+    let out_mem = MfCodecs3Host.co_task_mem_alloc(dib_size.to_u64())
+    if out_mem == 0u64 {
+        let _ = buf_unlock_raw(mut state, buf_va)
+        let _ = com_release(mut state, buf_va)
+        let _ = com_release(mut state, sample_va)
+        return E_OUTOFMEMORY
+    }
+    guest_zero(out_mem, dib_size.to_u64())
+
+    let abs_src_stride = if src_stride == 0i32 || src_stride == std.i32.MIN {
+        abs_stride
+    } else {
+        i32_unsigned_abs(src_stride)
+    }
+    let copy_row_bytes = min_u32(abs_stride, abs_src_stride)
+    let copy_rows = if abs_src_stride > 0u32 { min_u32(h, cur_len / abs_src_stride) } else { 0u32 }
+    if copy_rows > 0u32 && copy_row_bytes > 0u32 {
+        let dst_start = if eff_dib_stride < 0i32 {
+            out_mem + (dib_size - abs_stride).to_u64()
+        } else {
+            out_mem
+        }
+        let is_neg_src = src_stride < 0i32 && src_stride != std.i32.MIN
+        let src_start = if is_neg_src {
+            data_ptr + (copy_rows - 1u32).to_u64() * abs_src_stride.to_u64()
+        } else {
+            data_ptr
+        }
+        let eff_src_stride = if is_neg_src {
+            0i32 - abs_src_stride.cast_signed()
+        } else {
+            abs_src_stride.cast_signed()
+        }
+        let _ = MfCodecs3Host.mf_copy_image(dst_start, eff_dib_stride, src_start, eff_src_stride, copy_row_bytes, copy_rows)
+    }
+
+    let _ = buf_unlock_raw(mut state, buf_va)
+    let _ = com_release(mut state, buf_va)
+
+    guest_wr_u32(p_bih, 40u32)
+    guest_wr_i32(p_bih + 4u64, w.cast_signed())
+    guest_wr_i32(p_bih + 8u64, h.cast_signed())
+    guest_wr_u16(p_bih + 12u64, 1u16)
+    guest_wr_u16(p_bih + 14u64, 32u16)
+    guest_wr_u32(p_bih + 16u64, 0u32)
+    guest_wr_u32(p_bih + 20u64, dib_size)
+    guest_wr_i32(p_bih + 24u64, 0i32)
+    guest_wr_i32(p_bih + 28u64, 0i32)
+    guest_wr_u32(p_bih + 32u64, 0u32)
+    guest_wr_u32(p_bih + 36u64, 0u32)
+    guest_wr_u64(p_dib, out_mem)
+    guest_wr_u32(pcb_dib, dib_size)
+    if p_timestamp != 0u64 {
+        let (_thr, ts) = sample_get_i64_slot(mut state, sample_va, 35u32)
+        guest_wr_i64(p_timestamp, ts)
+    }
+    let _ = com_release(mut state, sample_va)
+    S_OK
+}
+
+priv fn evr_vdc_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_PRES_VDC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_pres_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_pres_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_pres_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 && a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let ns = v.native_size
+            let nr = v.native_ratio
+            if a.rdx != 0u64 { write_evr_size(a.rdx, ns) }
+            if a.r8 != 0u64 { write_evr_size(a.r8, nr) }
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 && a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let ns = v.native_size
+            if a.rdx != 0u64 { write_evr_size(a.rdx, EvrSize { cx: 1i32, cy: 1i32 }) }
+            if a.r8 != 0u64 {
+                let mx = if ns.cx > 0i32 && ns.cy > 0i32 {
+                    EvrSize { cx: max_i32(ns.cx, 4096i32), cy: max_i32(ns.cy, 2160i32) }
+                } else {
+                    EvrSize { cx: 4096i32, cy: 2160i32 }
+                }
+                write_evr_size(a.r8, mx)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 && a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let src_opt: Option<MfVideoNormalizedRectBits> = if a.rdx == 0u64 {
+                .None
+            } else {
+                let r = read_norm_rect(a.rdx)
+                if !validate_norm_rect(r) { return hr_to_rax(E_INVALIDARG) }
+                .Some(r)
+            }
+            let dst_opt: Option<EvrRect> = if a.r8 == 0u64 {
+                .None
+            } else {
+                let r = read_evr_rect(a.r8)
+                if r.left > r.right || r.top > r.bottom { return hr_to_rax(E_INVALIDARG) }
+                .Some(r)
+            }
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN {
+                state.evr_presenters.insert(id, move obj)
+                return hr_to_rax(MF_E_SHUTDOWN)
+            }
+            if obj.video_window == 0u64 {
+                state.evr_presenters.insert(id, move obj)
+                return hr_to_rax(E_POINTER)
+            }
+            let mixer_zoom = 0u64
+            let zoom_rect = obj.src_rect
+            if src_opt is .Some(sr) {
+                if !norm_rect_f32_eq(obj.src_rect, sr) {
+                    obj.src_rect = sr
+                    zoom_rect = sr
+                    mixer_zoom = obj.mixer
+                }
+            }
+            let dst_changed = false
+            if dst_opt is .Some(dr) {
+                if obj.dst_rect != dr {
+                    obj.dst_rect = dr
+                    dst_changed = true
+                }
+            }
+            state.evr_presenters.insert(id, move obj)
+            if mixer_zoom != 0u64 {
+                let _ = com_add_ref(mut state, mixer_zoom)
+                evr_pres_sync_mixer_zoom_rect(mut state, mixer_zoom, zoom_rect)
+                let _ = com_release(mut state, mixer_zoom)
+            }
+            if dst_changed {
+                let ihr = evr_pres_invalidate_media_type(mut state, id)
+                if ihr < 0i32 && ihr != MF_E_TRANSFORM_TYPE_NOT_SET { return hr_to_rax(ihr) }
+            }
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let sr = v.src_rect
+            let dr = v.dst_rect
+            write_norm_rect(a.rdx, sr)
+            write_evr_rect(a.r8, dr)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let mode = low_u32(a.rdx)
+            if (mode & (0xFFFF_FFFFu32 ^ MF_VIDEO_AR_MODE_MASK)) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN { state.evr_presenters.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.ar_mode = mode
+            state.evr_presenters.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let m = v.ar_mode
+            guest_wr_u32(a.rdx, m)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN { state.evr_presenters.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.video_window = a.rdx
+            state.evr_presenters.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let hw = v.video_window
+            guest_wr_u64(a.rdx, hw)
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if v.pstate == PRES_STATE_SHUTDOWN { MF_E_SHUTDOWN } else { S_OK })
+        }
+        12u32 => hr_to_rax(evr_vdc_get_current_image(mut state, id, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        13u32 => {
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN { state.evr_presenters.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.border_color = low_u32(a.rdx)
+            state.evr_presenters.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let c = v.border_color
+            guest_wr_u32(a.rdx, c)
+            hr_to_rax(S_OK)
+        }
+        15u32 => {
+            let flags = low_u32(a.rdx)
+            if (flags & (0xFFFF_FFFFu32 ^ MF_VIDEO_RENDER_PREFS_MASK)) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN { state.evr_presenters.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.rendering_prefs = flags
+            state.evr_presenters.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let f = v.rendering_prefs
+            guest_wr_u32(a.rdx, f)
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == PRES_STATE_SHUTDOWN { state.evr_presenters.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.fullscreen = low_u32(a.rdx).cast_signed() != FALSE
+            state.evr_presenters.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let fs = v.fullscreen
+            guest_wr_i32(a.rdx, if fs { TRUE } else { FALSE })
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_pres_svc_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_PRES_SVC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 3u32 { write_null_out(a.r9) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_pres_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_pres_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_pres_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            let .Some(svc) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+            if svc == MR_VIDEO_RENDER_SERVICE {
+                return hr_to_rax(evr_pres_qi_id(mut state, id, a.r8, a.r9))
+            }
+            if svc == MR_VIDEO_ACCELERATION_SERVICE {
+                let dm_va = match state.evr_presenters.get_view(id) {
+                    .Some(v) => v.device_manager
+                    .None => return hr_to_rax(E_INVALIDARG)
+                }
+                if dm_va == 0u64 {
+                    let (hr, _tok, new_dm) = MfCodecs3Host.mf_create_dxgi_device_manager()
+                    if hr >= 0i32 && new_dm != 0u64 {
+                        if state.evr_presenters.remove(id) is .Some(obj) {
+                            if obj.device_manager == 0u64 {
+                                obj.device_manager = new_dm
+                                dm_va = new_dm
+                                state.evr_presenters.insert(id, move obj)
+                            } else {
+                                dm_va = obj.device_manager
+                                state.evr_presenters.insert(id, move obj)
+                                let _ = com_release(mut state, new_dm)
+                            }
+                        } else {
+                            let _ = com_release(mut state, new_dm)
+                            return hr_to_rax(E_INVALIDARG)
+                        }
+                    }
+                }
+                if dm_va == 0u64 { return hr_to_rax(E_NOINTERFACE) }
+                let _ = com_add_ref(mut state, dm_va)
+                let (qhr, out_va) = com_qi_guid(mut state, dm_va, iid)
+                let _ = com_release(mut state, dm_va)
+                if qhr >= 0i32 { guest_wr_u64(a.r9, out_va) }
+                return hr_to_rax(qhr)
+            }
+            hr_to_rax(MF_E_UNSUPPORTED_SERVICE)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_pres_lookup_service_one(
+    mut state: MfCodecs3State,
+    lookup_va: u64,
+    svc: port_bytes.Guid,
+    iid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let buf = heap_alloc_zero(mut state, 48u64)
+    if buf == 0u64 { return 0u64 }
+    guest_wr_guid(buf, svc)
+    guest_wr_guid(buf + 16u64, iid)
+    guest_wr_u64(buf + 32u64, 0u64)
+    guest_wr_u32(buf + 40u64, 1u32)
+    let _ = com_call_raw(
+        mut state,
+        lookup_va,
+        3u32,
+        MF_SERVICE_LOOKUP_GLOBAL.to_u64(),
+        0u64,
+        buf,
+        buf + 16u64,
+        buf + 32u64,
+        buf + 40u64,
+    )
+    let out = guest_rd_u64(buf + 32u64) ?? 0u64
+    heap_free_raw(mut state, buf)
+    out
+}
+
+priv fn evr_pres_cli_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_PRES_CLI) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_pres_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_pres_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_pres_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_presenters.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == PRES_STATE_STARTED || v.pstate == PRES_STATE_PAUSED {
+                return hr_to_rax(MF_E_INVALIDREQUEST)
+            }
+            let clock_obj = evr_pres_lookup_service_one(mut state, a.rdx, MR_VIDEO_RENDER_SERVICE, IID_IMF_CLOCK)
+            let mixer_obj = evr_pres_lookup_service_one(mut state, a.rdx, MR_VIDEO_MIXER_SERVICE, IID_IMF_TRANSFORM)
+            let old_clock = 0u64
+            let old_mixer = 0u64
+            let src_rect = default_norm_rect()
+            if state.evr_presenters.remove(id) is .Some(obj) {
+                old_clock = obj.clock
+                old_mixer = obj.mixer
+                obj.clock = clock_obj
+                obj.mixer = mixer_obj
+                obj.pstate = PRES_STATE_STOPPED
+                src_rect = obj.src_rect
+                state.evr_presenters.insert(id, move obj)
+            } else {
+                old_clock = clock_obj
+                old_mixer = mixer_obj
+            }
+            let _ = com_release(mut state, old_clock)
+            let _ = com_release(mut state, old_mixer)
+            if mixer_obj != 0u64 && state.evr_presenters.contains(id) {
+                evr_pres_sync_mixer_zoom_rect(mut state, mixer_obj, src_rect)
+            }
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let .Some(obj) = state.evr_presenters.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let old_clock = obj.clock
+            let old_mixer = obj.mixer
+            obj.clock = 0u64
+            obj.mixer = 0u64
+            obj.pstate = PRES_STATE_SHUTDOWN
+            state.evr_presenters.insert(id, move obj)
+            let _ = com_release(mut state, old_clock)
+            let _ = com_release(mut state, old_mixer)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_pres_devid_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_PRES_DEVID) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_pres_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_pres_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_pres_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_guid(a.rdx, IID_IDIRECT3D_DEVICE9)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_video_presenter(
+    mut state: MfCodecs3State,
+    _p_owner: u64,
+    riid_device: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if guest_rd_guid(riid).is_none() { return E_POINTER }
+    if guest_rd_guid(riid_device) is .Some(dev_iid) {
+        if dev_iid != GUID_ZERO && dev_iid != IID_IDIRECT3D_DEVICE9 {
+            return E_INVALIDARG
+        }
+    }
+    let id = alloc_id(mut state)
+    let fp = alloc_com_face(mut state, IFACE_EVR_PRES, id)
+    let fv = alloc_com_face(mut state, IFACE_EVR_PRES_VDC, id)
+    let fs = alloc_com_face(mut state, IFACE_EVR_PRES_SVC, id)
+    let fc = alloc_com_face(mut state, IFACE_EVR_PRES_CLI, id)
+    let fd = alloc_com_face(mut state, IFACE_EVR_PRES_DEVID, id)
+    if fp == 0u64 || fv == 0u64 || fs == 0u64 || fc == 0u64 || fd == 0u64 {
+        free_com_face(mut state, fp)
+        free_com_face(mut state, fv)
+        free_com_face(mut state, fs)
+        free_com_face(mut state, fc)
+        free_com_face(mut state, fd)
+        return E_OUTOFMEMORY
+    }
+    state.evr_presenters.insert(id, EvrPresenterObj {
+        face_pres: fp
+        face_vdc: fv
+        face_svc: fs
+        face_cli: fc
+        face_devid: fd
+        refs: 1u32
+        pstate: PRES_STATE_INITIAL
+        video_window: 0u64
+        src_rect: default_norm_rect()
+        dst_rect: EvrRect.default()
+        ar_mode: MF_VIDEO_AR_MODE_PRESERVE_PICTURE
+        border_color: 0u32
+        rendering_prefs: 0u32
+        fullscreen: false
+        native_size: EvrSize.default()
+        native_ratio: EvrSize.default()
+        mixer: 0u64
+        clock: 0u64
+        media_type: 0u64
+        device_manager: 0u64
+        last_presented: 0u64
+        presented_count: 0u32
+        mixer_has_input: false
+    })
+    let hr = evr_pres_qi_id(mut state, id, riid, ppv)
+    let _ = evr_pres_release_id(mut state, id)
+    hr
+}
+
+priv fn mf_create_video_mixer_and_presenter(
+    mut state: MfCodecs3State,
+    p_mixer_outer: u64,
+    p_presenter_outer: u64,
+    riid_mixer: u64,
+    ppv_mixer: u64,
+    riid_presenter: u64,
+    ppv_presenter: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if ppv_mixer == 0u64 || ppv_presenter == 0u64 { return E_POINTER }
+    write_null_out(ppv_mixer)
+    write_null_out(ppv_presenter)
+    let buf = heap_alloc_zero(mut state, 32u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_guid(buf, IID_IDIRECT3D_DEVICE9)
+    let mhr = mf_create_video_mixer(mut state, p_mixer_outer, buf, riid_mixer, buf + 16u64)
+    if mhr < 0i32 {
+        heap_free_raw(mut state, buf)
+        return mhr
+    }
+    let mixer_va = guest_rd_u64(buf + 16u64) ?? 0u64
+    let phr = mf_create_video_presenter(mut state, p_presenter_outer, buf, riid_presenter, buf + 24u64)
+    if phr < 0i32 {
+        heap_free_raw(mut state, buf)
+        let _ = com_release(mut state, mixer_va)
+        return phr
+    }
+    let pres_va = guest_rd_u64(buf + 24u64) ?? 0u64
+    heap_free_raw(mut state, buf)
+    guest_wr_u64(ppv_mixer, mixer_va)
+    guest_wr_u64(ppv_presenter, pres_va)
+    S_OK
+}
+
+/// Cross-slice hook for `win32-mf-c` video renderer (`evr_create_mixer_and_presenter`).
+pub fn evr_create_mixer_and_presenter(
+    mut state: MfCodecs3State,
+    riid_mixer: port_bytes.Guid,
+    riid_presenter: port_bytes.Guid,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return (E_UNEXPECTED, 0u64, 0u64) }
+    let buf = heap_alloc_zero(mut state, 48u64)
+    if buf == 0u64 { return (E_OUTOFMEMORY, 0u64, 0u64) }
+    guest_wr_guid(buf, riid_mixer)
+    guest_wr_guid(buf + 16u64, riid_presenter)
+    let hr = mf_create_video_mixer_and_presenter(mut state, 0u64, 0u64, buf, buf + 32u64, buf + 16u64, buf + 40u64)
+    let m = guest_rd_u64(buf + 32u64) ?? 0u64
+    let p = guest_rd_u64(buf + 40u64) ?? 0u64
+    heap_free_raw(mut state, buf)
+    (hr, m, p)
+}

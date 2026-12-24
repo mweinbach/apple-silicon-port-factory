@@ -1,0 +1,1101 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs unit contracts (Wave W5 slot 0x95).
+// Copyright (C) 2026 Port Factory contributors; upstream Wine 11.23 / 12.0-rc2
+// test specifications (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Unit and mock-host integration tests for `win32_t3_mf_codecs_3` (slot `0x95`).
+namespace win32_t3_mf_codecs_3
+
+priv const MK_ATTRS: u64 = 1u64
+priv const MK_MFBUF: u64 = 2u64
+priv const MK_SAMPLE: u64 = 3u64
+priv const MK_OUTER: u64 = 4u64
+priv const MK_CB: u64 = 5u64
+priv const MK_LOOKUP: u64 = 6u64
+priv const MK_ASYNC: u64 = 7u64
+priv const MK_MEDIASRC: u64 = 8u64
+priv const MK_DXGIDM: u64 = 9u64
+priv const MK_DMOBUF: u64 = 11u64
+
+priv fn mk_rd(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(cfg + off) ?? 0u64
+}
+
+priv fn mk_wr(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(cfg + off, v)
+}
+
+priv fn mk_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = mk_rd(cfg, off) + 1u64
+    mk_wr(cfg, off, n)
+    n
+}
+
+priv fn mk_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = mk_rd(cfg, 0x00u64)
+    let sz = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
+    let limit = cfg + 0x10000u64
+    if cur == 0u64 || cur + sz > limit { return 0u64 }
+    guest_zero(cur, sz)
+    mk_wr(cfg, 0x00u64, cur + sz)
+    cur
+}
+
+priv fn mk_init(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(cfg, 0x1000u64)
+    mk_wr(cfg, 0x00u64, cfg + 0x1000u64)
+    mk_wr(cfg, 0x20u64, 1u64)
+}
+
+priv fn mk_new_obj(cfg: u64, kind: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = mk_alloc(cfg, size)
+    if p != 0u64 {
+        guest_wr_u64(p, kind)
+        guest_wr_u64(p + 8u64, 1u64)
+    }
+    p
+}
+
+priv fn mk_new_attrs(cfg: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    mk_new_obj(cfg, MK_ATTRS, 1024u64)
+}
+
+priv fn mk_new_buf(cfg: u64, kind: u64, max_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = mk_new_obj(cfg, kind, 64u64)
+    if p == 0u64 { return 0u64 }
+    let data = mk_alloc(cfg, max_u32(max_len, 1u32).to_u64())
+    guest_wr_u64(p + 16u64, data)
+    guest_wr_u64(p + 24u64, max_len.to_u64())
+    guest_wr_u64(p + 32u64, 0u64)
+    p
+}
+
+priv fn mk_new_sample(cfg: u64, buf_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = mk_new_obj(cfg, MK_SAMPLE, 64u64)
+    if p != 0u64 {
+        guest_wr_u64(p + 16u64, buf_va)
+        if buf_va != 0u64 { guest_wr_u64(buf_va + 8u64, (guest_rd_u64(buf_va + 8u64) ?? 0u64) + 1u64) }
+    }
+    p
+}
+
+priv fn mk_attr_find(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let cnt = guest_rd_u64(obj + 16u64) ?? 0u64
+    for i in 0u64..cnt {
+        let off = obj + 64u64 + i * 32u64
+        if guest_rd_guid(off) == .Some(key) { return .Some(off + 16u64) }
+    }
+    .None
+}
+
+priv fn mk_attr_slot(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if mk_attr_find(obj, key) is .Some(v) { return .Some(v) }
+    let cnt = guest_rd_u64(obj + 16u64) ?? 0u64
+    if cnt >= 28u64 { return .None }
+    let off = obj + 64u64 + cnt * 32u64
+    guest_wr_guid(off, key)
+    guest_zero(off + 16u64, 16u64)
+    guest_wr_u64(obj + 16u64, cnt + 1u64)
+    .Some(off + 16u64)
+}
+
+priv fn mk_call_attrs(cfg: u64, obj: u64, slot: u32, a0: u64, a1: u64, a2: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        7u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_find(obj, k) else { return .Some(hr_to_rax(MF_E_NOT_FOUND)) }
+            guest_wr_u32(a1, guest_rd_u32(vp) ?? 0u32)
+            .Some(hr_to_rax(S_OK))
+        }
+        8u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_find(obj, k) else { return .Some(hr_to_rax(MF_E_NOT_FOUND)) }
+            guest_wr_u64(a1, guest_rd_u64(vp) ?? 0u64)
+            .Some(hr_to_rax(S_OK))
+        }
+        10u32 | 33u32 => {
+            let k = if slot == 33u32 { MF_MT_MAJOR_TYPE } else { guest_rd_guid(a0) ?? GUID_ZERO }
+            let out = if slot == 33u32 { a0 } else { a1 }
+            let .Some(vp) = mk_attr_find(obj, k) else { return .Some(hr_to_rax(MF_E_NOT_FOUND)) }
+            guest_wr_guid(out, guest_rd_guid(vp) ?? GUID_ZERO)
+            .Some(hr_to_rax(S_OK))
+        }
+        17u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_find(obj, k) else { return .Some(hr_to_rax(MF_E_NOT_FOUND)) }
+            let p = guest_rd_u64(vp) ?? 0u64
+            if p != 0u64 { guest_wr_u64(p + 8u64, (guest_rd_u64(p + 8u64) ?? 0u64) + 1u64) }
+            guest_wr_u64(a2, p)
+            .Some(hr_to_rax(S_OK))
+        }
+        20u32 => {
+            guest_wr_u64(obj + 16u64, 0u64)
+            let _ = mk_inc(cfg, 0xC8u64)
+            .Some(hr_to_rax(S_OK))
+        }
+        21u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_slot(obj, k) else { return .Some(hr_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u32(vp, low_u32(a1))
+            .Some(hr_to_rax(S_OK))
+        }
+        22u32 | 27u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_slot(obj, k) else { return .Some(hr_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(vp, a1)
+            .Some(hr_to_rax(S_OK))
+        }
+        24u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(g) = guest_rd_guid(a1) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_slot(obj, k) else { return .Some(hr_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_guid(vp, g)
+            .Some(hr_to_rax(S_OK))
+        }
+        26u32 => {
+            let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
+            let .Some(vp) = mk_attr_slot(obj, k) else { return .Some(hr_to_rax(E_OUTOFMEMORY)) }
+            if a2 <= 16u64 {
+                let raw = guest_read_bytes(a1, a2)
+                guest_write_bytes(vp, raw.view_of())
+            }
+            .Some(hr_to_rax(S_OK))
+        }
+        32u32 => {
+            let cnt = guest_rd_u64(obj + 16u64) ?? 0u64
+            guest_wr_u64(a0 + 16u64, cnt)
+            guest_wr_u64(a0 + 24u64, guest_rd_u64(obj + 24u64) ?? 0u64)
+            guest_wr_u64(a0 + 32u64, guest_rd_u64(obj + 32u64) ?? 0u64)
+            for i in 0u64..cnt {
+                let s = guest_read_bytes(obj + 64u64 + i * 32u64, 32u64)
+                guest_write_bytes(a0 + 64u64 + i * 32u64, s.view_of())
+            }
+            .Some(hr_to_rax(S_OK))
+        }
+        _ => .Some(hr_to_rax(E_NOTIMPL))
+    }
+}
+
+priv layer MockHost(cfg: u64): MfCodecs3Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        let bad = mk_rd(cfg, 0x28u64)
+        addr != 0u64 && (bad == 0u64 || addr != bad) && checked_add64(addr, len).is_some()
+    }
+    fn is_valid_com_slot(obj_va: u64, slot: u32) -> bool {
+        obj_va != 0u64 && (obj_va == mk_rd(cfg, 0x30u64) || (guest_rd_u64(obj_va) ?? 0u64) == MK_LOOKUP) && slot < 4u32
+    }
+    fn call_com(obj_va: u64, slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64) -> Option<u64> {
+        if obj_va == 0u64 { return .None }
+        let kind = guest_rd_u64(obj_va) ?? 0u64
+        if slot == 1u32 {
+            let r = (guest_rd_u64(obj_va + 8u64) ?? 0u64) + 1u64
+            guest_wr_u64(obj_va + 8u64, r)
+            if kind == MK_OUTER { let _ = mk_inc(cfg, 0x38u64) }
+            return .Some(r)
+        }
+        if slot == 2u32 {
+            let r0 = guest_rd_u64(obj_va + 8u64) ?? 0u64
+            let r = if r0 > 0u64 { r0 - 1u64 } else { 0u64 }
+            guest_wr_u64(obj_va + 8u64, r)
+            let _ = mk_inc(cfg, 0xE8u64)
+            if kind == MK_OUTER { let _ = mk_inc(cfg, 0x40u64) }
+            return .Some(r)
+        }
+        if slot == 0u32 {
+            if kind == MK_OUTER {
+                let _ = mk_inc(cfg, 0x48u64)
+                guest_wr_u64(a1, obj_va)
+                let _ = mk_inc(cfg, 0x38u64)
+                return .Some(hr_to_rax(S_OK))
+            }
+            if kind == MK_MEDIASRC {
+                let g = guest_rd_guid(a0) ?? GUID_ZERO
+                if g == IID_IMF_MEDIA_SOURCE {
+                    guest_wr_u64(a1, obj_va)
+                    guest_wr_u64(obj_va + 8u64, (guest_rd_u64(obj_va + 8u64) ?? 0u64) + 1u64)
+                    return .Some(hr_to_rax(S_OK))
+                }
+                return .Some(hr_to_rax(E_NOINTERFACE))
+            }
+            if kind == MK_DXGIDM {
+                if guest_rd_guid(a0) == .Some(IID_IMF_DXGI_DEVICE_MANAGER) {
+                    guest_wr_u64(a1, obj_va)
+                    guest_wr_u64(obj_va + 8u64, (guest_rd_u64(obj_va + 8u64) ?? 0u64) + 1u64)
+                    return .Some(hr_to_rax(S_OK))
+                }
+                return .Some(hr_to_rax(E_NOINTERFACE))
+            }
+            return .Some(hr_to_rax(E_NOINTERFACE))
+        }
+        if kind == MK_ATTRS { return mk_call_attrs(cfg, obj_va, slot, a0, a1, a2) }
+        if kind == MK_MFBUF {
+            return match slot {
+                3u32 => {
+                    guest_wr_u64(a0, guest_rd_u64(obj_va + 16u64) ?? 0u64)
+                    guest_wr_u32(a1, low_u32(guest_rd_u64(obj_va + 24u64) ?? 0u64))
+                    guest_wr_u32(a2, low_u32(guest_rd_u64(obj_va + 32u64) ?? 0u64))
+                    .Some(hr_to_rax(S_OK))
+                }
+                4u32 => .Some(hr_to_rax(S_OK))
+                5u32 => { guest_wr_u32(a0, low_u32(guest_rd_u64(obj_va + 32u64) ?? 0u64)); .Some(hr_to_rax(S_OK)) }
+                6u32 => { guest_wr_u64(obj_va + 32u64, low_u32(a0).to_u64()); .Some(hr_to_rax(S_OK)) }
+                7u32 => { guest_wr_u32(a0, low_u32(guest_rd_u64(obj_va + 24u64) ?? 0u64)); .Some(hr_to_rax(S_OK)) }
+                _ => .Some(hr_to_rax(E_NOTIMPL))
+            }
+        }
+        if kind == MK_DMOBUF {
+            return match slot {
+                3u32 => { guest_wr_u64(obj_va + 32u64, low_u32(a0).to_u64()); .Some(hr_to_rax(S_OK)) }
+                4u32 => { guest_wr_u32(a0, low_u32(guest_rd_u64(obj_va + 24u64) ?? 0u64)); .Some(hr_to_rax(S_OK)) }
+                5u32 => {
+                    guest_wr_u64(a0, guest_rd_u64(obj_va + 16u64) ?? 0u64)
+                    guest_wr_u32(a1, low_u32(guest_rd_u64(obj_va + 32u64) ?? 0u64))
+                    .Some(hr_to_rax(S_OK))
+                }
+                _ => .Some(hr_to_rax(E_NOTIMPL))
+            }
+        }
+        if kind == MK_SAMPLE {
+            return match slot {
+                35u32 => {
+                    if (guest_rd_u64(obj_va + 24u64) ?? 0u64) == 0u64 { return .Some(hr_to_rax(MF_E_NO_SAMPLE_TIMESTAMP)) }
+                    guest_wr_u64(a0, guest_rd_u64(obj_va + 32u64) ?? 0u64)
+                    .Some(hr_to_rax(S_OK))
+                }
+                36u32 => { guest_wr_u64(obj_va + 24u64, 1u64); guest_wr_u64(obj_va + 32u64, a0); .Some(hr_to_rax(S_OK)) }
+                37u32 => {
+                    if (guest_rd_u64(obj_va + 40u64) ?? 0u64) == 0u64 { return .Some(hr_to_rax(MF_E_NO_SAMPLE_DURATION)) }
+                    guest_wr_u64(a0, guest_rd_u64(obj_va + 48u64) ?? 0u64)
+                    .Some(hr_to_rax(S_OK))
+                }
+                38u32 => { guest_wr_u64(obj_va + 40u64, 1u64); guest_wr_u64(obj_va + 48u64, a0); .Some(hr_to_rax(S_OK)) }
+                41u32 => {
+                    let b = guest_rd_u64(obj_va + 16u64) ?? 0u64
+                    if b == 0u64 { return .Some(hr_to_rax(E_UNEXPECTED)) }
+                    guest_wr_u64(b + 8u64, (guest_rd_u64(b + 8u64) ?? 0u64) + 1u64)
+                    guest_wr_u64(a0, b)
+                    .Some(hr_to_rax(S_OK))
+                }
+                42u32 => {
+                    guest_wr_u64(obj_va + 16u64, a0)
+                    if a0 != 0u64 { guest_wr_u64(a0 + 8u64, (guest_rd_u64(a0 + 8u64) ?? 0u64) + 1u64) }
+                    .Some(hr_to_rax(S_OK))
+                }
+                _ => .Some(hr_to_rax(E_NOTIMPL))
+            }
+        }
+        if kind == MK_CB && slot == 3u32 {
+            let idx = mk_rd(cfg, 0x50u64)
+            let is_mfp = (guest_rd_u64(obj_va + 16u64) ?? 0u64) != 0u64
+            let ev_val = if is_mfp { (guest_rd_u32(a0) ?? 0u32).to_u64() } else { a0 }
+            if idx < 64u64 { mk_wr(cfg, 0x200u64 + idx * 8u64, ev_val) }
+            mk_wr(cfg, 0x50u64, idx + 1u64)
+            mk_wr(cfg, 0x58u64, ev_val)
+            return .Some(hr_to_rax(S_OK))
+        }
+        if kind == MK_LOOKUP && slot == 3u32 {
+            if guest_rd_guid(a2) == .Some(MR_VIDEO_MIXER_SERVICE) && guest_rd_guid(a3) == .Some(IID_IMF_TRANSFORM) {
+                let m = mk_rd(cfg, 0xF0u64)
+                guest_wr_u64(a4, m)
+                return .Some(hr_to_rax(if m != 0u64 { S_OK } else { MF_E_UNSUPPORTED_SERVICE }))
+            }
+            return .Some(hr_to_rax(MF_E_UNSUPPORTED_SERVICE))
+        }
+        .Some(hr_to_rax(E_NOTIMPL))
+    }
+    fn call_com_xmm2(_obj_va: u64, slot: u32, _a0: u64, _a1: u64, xmm2_bits: u64) -> Option<u64> {
+        if slot == 23u32 { mk_wr(cfg, 0xD0u64, xmm2_bits); return .Some(hr_to_rax(S_OK)) }
+        .None
+    }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { mk_alloc(cfg, bytes) }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn sys_alloc_string(text: str) -> u64 {
+        let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+        let p = mk_alloc(cfg, bytes.len())
+        if p != 0u64 { guest_write_bytes(p, bytes.view_of()) }
+        p
+    }
+    fn sys_free_string(_bstr: u64) {}
+    fn mf_create_attributes(_initial_size: u32) -> (i32, u64) {
+        let p = mk_new_attrs(cfg)
+        (if p != 0u64 { S_OK } else { E_OUTOFMEMORY }, p)
+    }
+    fn mf_create_media_type() -> (i32, u64) {
+        let p = mk_new_attrs(cfg)
+        (if p != 0u64 { S_OK } else { E_OUTOFMEMORY }, p)
+    }
+    fn mf_create_video_media_type_from_subtype(subtype: port_bytes.Guid) -> (i32, u64) {
+        let p = mk_new_attrs(cfg)
+        if p == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+        if mk_attr_slot(p, MF_MT_MAJOR_TYPE) is .Some(vp) { guest_wr_guid(vp, MF_MEDIA_TYPE_VIDEO) }
+        if mk_attr_slot(p, MF_MT_SUBTYPE) is .Some(vp) { guest_wr_guid(vp, subtype) }
+        (S_OK, p)
+    }
+    fn mf_create_video_media_type_from_vih2(_h: u64, _sz: u32, _fl: u64, _sub: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_sample() -> (i32, u64) {
+        let p = mk_new_sample(cfg, 0u64)
+        (if p != 0u64 { S_OK } else { E_OUTOFMEMORY }, p)
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64) {
+        let p = mk_new_buf(cfg, MK_MFBUF, max_len)
+        (if p != 0u64 { S_OK } else { E_OUTOFMEMORY }, p)
+    }
+    fn mf_create_dxgi_surface_buffer(riid: port_bytes.Guid, _surface: u64, _sub: u32, _bu: bool) -> (i32, u64) {
+        mk_wr(cfg, 0xA8u64, riid.data1.to_u64())
+        let mode = mk_rd(cfg, 0xA0u64)
+        if mode == 0u64 && riid == IID_IDXGI_SURFACE { return (S_OK, mk_new_buf(cfg, MK_MFBUF, 16u32)) }
+        if mode == 2u64 && riid == IID_IUNKNOWN { return (S_OK, mk_new_buf(cfg, MK_MFBUF, 16u32)) }
+        if mode == 3u64 { return (E_INVALIDARG, 0u64) }
+        (E_NOINTERFACE, 0u64)
+    }
+    fn mf_create_dx_surface_buffer(riid: port_bytes.Guid, _surface: u64, _bu: bool) -> (i32, u64) {
+        mk_wr(cfg, 0xA8u64, riid.data1.to_u64())
+        if mk_rd(cfg, 0xA0u64) == 1u64 { return (S_OK, mk_new_buf(cfg, MK_MFBUF, 16u32)) }
+        (E_NOINTERFACE, 0u64)
+    }
+    fn mf_create_dxgi_device_manager() -> (i32, u32, u64) {
+        let dm = mk_rd(cfg, 0xF8u64)
+        if dm == 0u64 {
+            let n = mk_new_obj(cfg, MK_DXGIDM, 32u64)
+            mk_wr(cfg, 0xF8u64, n)
+            return (S_OK, 7u32, n)
+        }
+        (S_OK, 7u32, dm)
+    }
+    fn mf_create_async_result(_punk: u64, _cb: u64, _st: u64) -> (i32, u64) {
+        let ar = mk_new_obj(cfg, MK_ASYNC, 32u64)
+        (if ar != 0u64 { S_OK } else { E_OUTOFMEMORY }, ar)
+    }
+    fn mf_invoke_callback(_ar: u64) -> i32 {
+        let _ = mk_inc(cfg, 0x60u64)
+        S_OK
+    }
+    fn mf_create_video_sample_allocator(_riid: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn mfplat_recycle_sample_lease(lease_id: u64, sample_va: u64) -> bool {
+        let _ = mk_inc(cfg, 0x08u64)
+        mk_wr(cfg, 0x10u64, lease_id)
+        mk_wr(cfg, 0x18u64, sample_va)
+        mk_rd(cfg, 0x20u64) != 0u64
+    }
+    fn mf_get_stride_for_bih(fourcc: u32, width: u32) -> (i32, i32) {
+        let bpp: u32 = match fourcc {
+            21u32 | 22u32 => 4u32
+            20u32 => 3u32
+            23u32 | 24u32 | 0x32595559u32 | 0x59565955u32 => 2u32
+            _ => 1u32
+        }
+        let s = width * bpp
+        (S_OK, if fourcc == 22u32 { 0i32 - s.cast_signed() } else { s.cast_signed() })
+    }
+    fn mf_get_plane_size(_fourcc: u32, width: u32, height: u32) -> (i32, u32) { (S_OK, width * height * 4u32) }
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32) {
+        let sz = if subtype == MF_VIDEO_FORMAT_NV12 || subtype == MF_VIDEO_FORMAT_I420 || subtype == MF_VIDEO_FORMAT_IYUV || subtype == MF_VIDEO_FORMAT_YV12 {
+            (width * height * 3u32) / 2u32
+        } else if subtype == MF_VIDEO_FORMAT_RGB32 {
+            width * height * 4u32
+        } else if subtype == MF_VIDEO_FORMAT_RGB24 {
+            width * height * 3u32
+        } else if subtype == MF_VIDEO_FORMAT_RGB8 {
+            width * height
+        } else {
+            width * height * 2u32
+        }
+        (S_OK, sz)
+    }
+    fn mf_copy_image(dst_va: u64, dst_stride: i32, src_va: u64, src_stride: i32, width_bytes: u32, lines: u32) -> i32 {
+        for r in 0u64..lines.to_u64() {
+            let s = add_signed_va(src_va, r.cast_signed() * src_stride.to_i64())
+            let d = add_signed_va(dst_va, r.cast_signed() * dst_stride.to_i64())
+            let row = guest_read_bytes(s, width_bytes.to_u64())
+            guest_write_bytes(d, row.view_of())
+        }
+        S_OK
+    }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> i32 {
+        let p = mk_alloc(cfg, wfx.len())
+        if p == 0u64 { return E_OUTOFMEMORY }
+        guest_write_bytes(p, wfx)
+        guest_wr_u64(mt_va + 24u64, p)
+        guest_wr_u64(mt_va + 32u64, wfx.len())
+        S_OK
+    }
+    fn mf_create_wfx_from_media_type(mt_va: u64) -> Result<Vec<u8>, i32> {
+        let p = guest_rd_u64(mt_va + 24u64) ?? 0u64
+        let n = guest_rd_u64(mt_va + 32u64) ?? 0u64
+        if p == 0u64 || n == 0u64 { return .Err(MF_E_INVALIDMEDIATYPE) }
+        .Ok(guest_read_bytes(p, n))
+    }
+    fn dmo_register_resampler(_name: str, _clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 {
+        let _ = mk_inc(cfg, 0x90u64)
+        S_OK
+    }
+    fn dmo_unregister_resampler(_clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 {
+        let _ = mk_inc(cfg, 0x98u64)
+        S_OK
+    }
+    fn read_win_file(_win_path: str) -> Option<Vec<u8>> {
+        let p = mk_rd(cfg, 0x68u64)
+        let n = mk_rd(cfg, 0x70u64)
+        if p == 0u64 || n == 0u64 { return .None }
+        .Some(guest_read_bytes(p, n))
+    }
+    fn wmvcore_create_wine_sync_reader(_outer: u64, out_va: u64) -> i32 {
+        let _ = mk_inc(cfg, 0xB0u64)
+        if out_va != 0u64 { guest_wr_u64(out_va, 0x1111u64) }
+        S_OK
+    }
+    fn wmadmod_create_wine_decoder(_outer: u64, _iid: port_bytes.Guid, out_va: u64) -> i32 {
+        let _ = mk_inc(cfg, 0xB8u64)
+        if out_va != 0u64 { guest_wr_u64(out_va, 0x2222u64) }
+        S_OK
+    }
+    fn iv50_decoder_open(_w: u32, _h: u32) -> Result<u64, i32> {
+        if mk_rd(cfg, 0x78u64) == 0u64 { return .Err(E_FAIL) }
+        .Ok(42u64)
+    }
+    fn iv50_decoder_submit(_h: u64, _pkt: [u8], _hp: bool, _pts: i64) -> Result<Option<(u32, u32)>, i32> {
+        let m = mk_rd(cfg, 0x78u64)
+        if m == 0u64 { return .Err(E_FAIL) }
+        if m == 2u64 {
+            mk_wr(cfg, 0x78u64, 1u64)
+            return .Ok(.Some((8u32, 4u32)))
+        }
+        .Ok(.Some((4u32, 2u32)))
+    }
+    fn iv50_decoder_render(_h: u64, _w: u32, _h2: u32, _av: i32, _sub: port_bytes.Guid, _st: i32, _rb: u32, total: u32) -> Result<Vec<u8>, i32> {
+        let out: Vec<u8> = Vec.with_capacity(total.to_u64())
+        for i in 0u64..total.to_u64() { out.push(low_u16(0xA0u64 + (i & 0xFu64)).to_u8()) }
+        .Ok(move out)
+    }
+    fn iv50_decoder_consume(_h: u64) { let _ = mk_inc(cfg, 0x88u64) }
+    fn iv50_decoder_close(_h: u64) { let _ = mk_inc(cfg, 0x80u64) }
+}
+
+priv fn t_slot_fn(obj: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = guest_rd_u64(obj) ?? 0u64
+    guest_rd_u64(vt + slot * 8u64) ?? 0u64
+}
+
+priv fn t_call(mut st: MfCodecs3State, obj: u64, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(r) = dispatch_va_with_host(mut st, t_slot_fn(obj, slot), a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_exp(mut st: MfCodecs3State, dll: str, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(va) = export_va(dll, name) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else { assert false; return DispatchResult.default() }
+    r
+}
+
+priv fn t_stack(base: u64, s0: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(base + 0x20u64, s0)
+    guest_wr_u64(base + 0x28u64, s1)
+    guest_wr_u64(base + 0x30u64, s2)
+    base
+}
+
+priv fn t_wstr(cfg: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = mk_alloc(cfg, b.len())
+    guest_write_bytes(p, b.view_of())
+    p
+}
+
+priv fn t_wfx_mt(cfg: u64, tag: u16, ch: u16, sr: u32, bits: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let align: u16 = (bits / 8u16) * ch
+    let avg: u32 = sr * align.to_u32()
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_u16_le(tag)
+    b.push_u16_le(ch)
+    b.push_u32_le(sr)
+    b.push_u32_le(avg)
+    b.push_u16_le(align)
+    b.push_u16_le(bits)
+    b.push_u16_le(0u16)
+    let vec = std.bytes.Bytes.into_vec(move b)
+    let wfx_p = mk_alloc(cfg, vec.len())
+    guest_write_bytes(wfx_p, vec.view_of())
+    let mt = mk_new_attrs(cfg)
+    guest_wr_u64(mt + 24u64, wfx_p)
+    guest_wr_u64(mt + 32u64, vec.len())
+    mt
+}
+
+priv fn t_hr(r: DispatchResult) -> i32 { low_u32(r.rax).cast_signed() }
+
+test "registry band contract and concrete preservation" {
+    assert DISPATCH_BASE == 0xFFFF_4000_9500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 74u64
+    assert FORWARD_COUNT == 8u64
+    assert DISPATCH_END == DISPATCH_BASE + 74u64 * 16u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+    assert forward_exports().len() == 8u64
+    assert export_name_by_id(0u32) == .Some("MFConvertColorInfoFromDXVA")
+    assert export_dll_by_id(73u32) == .Some("wmvdecod.dll")
+    assert export_name_by_id(74u32).is_none()
+    assert ordinal_for_id(0u32).is_none()
+    assert !export_uses_xmm(0u32)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    let me_get_ct = COM_VTABLE_BASE + (22u64 * 128u64 + 16u64) * 16u64
+    assert is_dispatch_va(me_get_ct)
+    assert va_returns_xmm0(me_get_ct)
+    assert !va_returns_xmm0(DISPATCH_BASE)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 82u64
+    assert register_exports(mut reg) == 0u64
+    assert (try reg.resolve_name("EVR.DLL", "MFIsFormatYUV")) == .Ok(.FnPtr(export_va("evr.dll", "MFIsFormatYUV") ?? 0u64))
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    let sentinel_fn = 0x1234_5678_0000_0010u64
+    let sentinel_data = 0x1234_5678_0000_0020u64
+    reg2.register_export("evr.dll", .Name("MFIsFormatYUV"), .FnPtr(sentinel_fn))
+    reg2.register_export("wmasf.dll", .Name("ASFGetTimeBase"), .DataPtr(sentinel_data))
+    reg2.register_export("mfplay.dll", .Name("DllRegisterServer"), .WineStub { module: "mfplay.dll", key: .Name("DllRegisterServer"), syscall: false })
+    reg2.register_forward("wmvdecod.dll", .Name("DllRegisterServer"), "other.dll", .Name("Foo"))
+    reg2.register_export("evr.dll", .Name("MFCopyImage"), .WineStub { module: "evr.dll", key: .Name("MFCopyImage"), syscall: false })
+    reg2.register_export("evr.dll", .Name("MFGetPlaneSize"), .FnPtr(sentinel_fn))
+    assert register_exports(mut reg2) == 79u64
+    assert (try reg2.resolve_name("evr.dll", "MFIsFormatYUV")) == .Ok(.FnPtr(sentinel_fn))
+    assert (try reg2.resolve_name("wmasf.dll", "ASFGetTimeBase")) == .Ok(.DataPtr(sentinel_data))
+    assert (try reg2.resolve_name("mfplay.dll", "DllRegisterServer")) == .Ok(.FnPtr(export_va("mfplay.dll", "DllRegisterServer") ?? 0u64))
+    assert (try reg2.resolve_name("wmvdecod.dll", "DllRegisterServer")) == .Ok(.FnPtr(export_va("wmvdecod.dll", "DllRegisterServer") ?? 0u64))
+    assert (try reg2.resolve_name("evr.dll", "MFGetPlaneSize")) == .Ok(.FnPtr(sentinel_fn))
+    reg2.register_export("mfplat.dll", .Name("MFCopyImage"), .FnPtr(sentinel_fn))
+    assert (try reg2.resolve_name("evr.dll", "MFCopyImage")) == .Ok(.FnPtr(sentinel_fn))
+
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "wmasf header roundtrip timestamps and file read" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
+        mk_init(cfg)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        assert data_exports(st).is_empty()
+
+        let fid = port_bytes.Guid { data1: 0x11223344u32, data2: 0x5566u16, data3: 0x7788u16, data4: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] }
+        let sinfo = AsfStreamInfo { stream_number: 1u16, stream_type: ASF_AUDIO_MEDIA, type_specific_data: [0x01u8, 0x02u8, 0x03u8] }
+        let hdr = build_asf_header_bytes(fid, 50_000_000u64, 2048u32, 4096u32, 128_000u32, [move sinfo])
+        assert parse_asf_header_size(hdr.view_of()) == .Ok(hdr.len())
+        let .Ok(parsed) = parse_asf_header(hdr.view_of()) else { assert false; return }
+        assert parsed.file_id == fid
+        assert parsed.play_duration_100ns == 50_000_000u64
+        assert parsed.streams.len() == 1u64
+        assert parsed.streams[0u64].stream_number == 1u16
+
+        let hbuf = mk_alloc(cfg, hdr.len())
+        guest_write_bytes(hbuf, hdr.view_of())
+        let out_g = mk_alloc(cfg, 64u64)
+        let stk = mk_alloc(cfg, 64u64)
+        provide { MockHost(cfg) } {
+            guest_wr_guid(out_g, ASF_FILE_PROPERTIES_OBJECT)
+            let r = t_exp(mut st, "wmasf.dll", "ASFGetHeaderObject", Win64Args.from_host_call(hbuf, hdr.len(), out_g, out_g + 16u64, t_stack(stk, out_g + 24u64, 0u64, 0u64)))
+            assert t_hr(r) == S_OK
+            assert (guest_rd_u32(out_g + 24u64) ?? 0u32) == 104u32
+
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFGetStreamPropertiesObject", Win64Args.from_host_call(hbuf, hdr.len(), 1u64, out_g + 16u64, t_stack(stk, out_g + 24u64, 0u64, 0u64)))) == S_OK
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFGetTimeBase", Win64Args.from_regs(out_g, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u64(out_g) ?? 0u64) == 10_000_000u64
+
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFGUIDFromCodecID", Win64Args.from_regs(0x0161u64, out_g, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFGUIDToCodecID", Win64Args.from_regs(out_g, out_g + 16u64, 0u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u32(out_g + 16u64) ?? 0u32) == 0x0161u32
+
+            assert t_exp(mut st, "wmasf.dll", "ASFPresDeltaTimeToTime", Win64Args.from_regs(5u64, 0u64, 0u64, 0u64, 0u64)).rax == 50_000u64
+            assert t_exp(mut st, "wmasf.dll", "ASFTimeToPresDeltaTime", Win64Args.from_regs(50_000u64, 0u64, 0u64, 0u64, 0u64)).rax == 5u64
+            assert t_exp(mut st, "wmasf.dll", "ASFPresTimeToSendTime", Win64Args.from_regs(100u64, 40u64, 0u64, 0u64, 0u64)).rax == 60u64
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFCreateLibrary", Win64Args.from_regs(0u64, out_g, 0u64, 0u64, 0u64))) == E_NOTIMPL
+            assert (guest_rd_u64(out_g) ?? 1u64) == 0u64
+
+            let wp = t_wstr(cfg, "C:\\a.wma")
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFReadHeaderFromFile", Win64Args.from_regs(wp, 0u64, out_g, 0u64, 0u64))) == NS_E_FILE_NOT_FOUND
+            mk_wr(cfg, 0x68u64, hbuf)
+            mk_wr(cfg, 0x70u64, hdr.len())
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFReadHeaderFromFile", Win64Args.from_regs(wp, 0u64, out_g, 0u64, 0u64))) == MF_E_BUFFERTOOSMALL
+            assert (guest_rd_u32(out_g) ?? 0u32) == low_u32(hdr.len())
+            let dst = mk_alloc(cfg, hdr.len())
+            assert t_hr(t_exp(mut st, "wmasf.dll", "ASFReadHeaderFromFile", Win64Args.from_regs(wp, dst, out_g, 0u64, 0u64))) == S_OK
+            assert guest_rd_guid(dst) == .Some(ASF_HEADER_OBJECT)
+        }
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+        let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok()
+    }
+}
+
+test "evr formats fp16 overlap sample lease presenter mixer and presenter2" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
+        mk_init(cfg)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        let s = mk_alloc(cfg, 512u64)
+        provide { MockHost(cfg) } {
+            assert t_hr(t_exp(mut st, "evr.dll", "MFInitVideoFormat_RGB", Win64Args.from_regs(s, 320u64, 240u64, 0u64, 0u64))) == S_OK
+            assert t_exp(mut st, "evr.dll", "MFGetUncompressedVideoFormat", Win64Args.from_regs(s, 0u64, 0u64, 0u64, 0u64)).rax == D3DFMT_X8R8G8B8.to_u64()
+            assert t_exp(mut st, "evr.dll", "MFIsFormatYUV", Win64Args.from_regs(0x3231564Eu64, 0u64, 0u64, 0u64, 0u64)).rax == 1u64
+            assert t_exp(mut st, "evr.dll", "MFIsFormatYUV", Win64Args.from_regs(22u64, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoMediaTypeFromBitMapInfoHeader", Win64Args.default())) == E_FAIL
+            let dx_p = s + 256u64
+            assert t_hr(t_exp(mut st, "evr.dll", "MFConvertColorInfoToDXVA", Win64Args.from_regs(dx_p, s, 0u64, 0u64, 0u64))) == S_OK
+            let dx_v = guest_rd_u32(dx_p) ?? 0u32
+            assert (dx_v >> 27u32) == 7u32
+            // FP16 overlapping in-place expand (src = dst) and narrow back
+            let fp = s + 320u64
+            guest_wr_u16(fp, 0x3C00u16) // 1.0
+            guest_wr_u16(fp + 2u64, 0xC000u16) // -2.0
+            guest_wr_u16(fp + 4u64, 0x7E01u16) // qNaN
+            assert t_hr(t_exp(mut st, "evr.dll", "MFConvertFromFP16Array", Win64Args.from_regs(fp, fp, 3u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u32(fp) ?? 0u32) == 0x3F80_0000u32
+            assert (guest_rd_u32(fp + 4u64) ?? 0u32) == 0xC000_0000u32
+            assert ((guest_rd_u32(fp + 8u64) ?? 0u32) & 0x7FC0_0000u32) == 0x7FC0_0000u32
+            assert t_hr(t_exp(mut st, "evr.dll", "MFConvertToFP16Array", Win64Args.from_regs(fp, fp, 3u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u16(fp) ?? 0u16) == 0x3C00u16
+            assert (guest_rd_u16(fp + 2u64) ?? 0u16) == 0xC000u16
+            assert (guest_rd_u16(fp + 4u64) ?? 0u16) == 0x7E01u16
+
+            // VideoSample + IMFDesiredSample + SetDouble XMM2 + lease recycle
+            let surf = mk_new_obj(cfg, MK_OUTER, 32u64)
+            let pp = s + 400u64
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoSampleFromSurface", Win64Args.from_regs(surf, pp, 0u64, 0u64, 0u64))) == S_OK
+            let samp = guest_rd_u64(pp) ?? 0u64
+            assert samp != 0u64
+            let _ = t_call(mut st, samp, 23u64, Win64Args.from_regs_xmm(samp, s, 0u64, 0u64, 0u64, 0u64, 0u64, 0x4009_21FB_5444_2D18u64, 0u64))
+            assert mk_rd(cfg, 0xD0u64) == 0x4009_21FB_5444_2D18u64
+            guest_wr_guid(s + 416u64, IID_IMF_DESIRED_SAMPLE)
+            assert t_hr(t_call(mut st, samp, 0u64, Win64Args.from_regs(samp, s + 416u64, pp + 8u64, 0u64, 0u64))) == S_OK
+            let des = guest_rd_u64(pp + 8u64) ?? 0u64
+            assert t_hr(t_call(mut st, des, 3u64, Win64Args.from_regs(des, pp + 16u64, pp + 24u64, 0u64, 0u64))) == MF_E_NOT_INITIALIZED
+            let _ = t_call(mut st, des, 4u64, Win64Args.from_regs(des, 100u64, 200u64, 0u64, 0u64))
+            assert t_hr(t_call(mut st, des, 3u64, Win64Args.from_regs(des, pp + 16u64, pp + 24u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u64(pp + 16u64) ?? 0u64) == 100u64
+            let _ = t_call(mut st, des, 2u64, Win64Args.from_regs(des, 0u64, 0u64, 0u64, 0u64))
+            assert evr_attach_sample_lease(mut st, samp, 99u64)
+            assert !evr_attach_sample_lease(mut st, samp, 100u64)
+            let _ = t_call(mut st, samp, 2u64, Win64Args.from_regs(samp, 0u64, 0u64, 0u64, 0u64))
+            assert mk_rd(cfg, 0x08u64) == 1u64
+            assert mk_rd(cfg, 0x10u64) == 99u64
+            assert mk_rd(cfg, 0x18u64) == samp
+            let _ = t_call(mut st, samp, 2u64, Win64Args.from_regs(samp, 0u64, 0u64, 0u64, 0u64))
+
+            // Tracked sample without desired
+            let (nhr, tsamp) = evr_new_video_sample(mut st, false)
+            assert nhr == S_OK
+            assert t_hr(t_call(mut st, tsamp, 0u64, Win64Args.from_regs(tsamp, s + 416u64, pp + 8u64, 0u64, 0u64))) == E_NOINTERFACE
+            guest_wr_guid(s + 416u64, IID_IMF_TRACKED_SAMPLE)
+            assert t_hr(t_call(mut st, tsamp, 0u64, Win64Args.from_regs(tsamp, s + 416u64, pp + 8u64, 0u64, 0u64))) == S_OK
+            let trk = guest_rd_u64(pp + 8u64) ?? 0u64
+            let cb = mk_new_obj(cfg, MK_CB, 32u64)
+            assert t_hr(t_call(mut st, trk, 3u64, Win64Args.from_regs(trk, cb, tsamp, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, trk, 3u64, Win64Args.from_regs(trk, cb, 0u64, 0u64, 0u64))) == MF_E_NOTACCEPTING
+            let _ = t_call(mut st, trk, 2u64, Win64Args.from_regs(trk, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, tsamp, 2u64, Win64Args.from_regs(tsamp, 0u64, 0u64, 0u64, 0u64))
+            assert mk_rd(cfg, 0x60u64) == 1u64
+
+            // Mixer + Presenter + Presenter2 + bad riidDevice preserves *ppv + aggregation
+            let (mphr, mix, pres) = evr_create_mixer_and_presenter(mut st, IID_IMF_TRANSFORM, IID_IMF_VIDEO_PRESENTER)
+            assert mphr == S_OK && mix != 0u64 && pres != 0u64
+            assert t_hr(t_call(mut st, pres, 7u64, Win64Args.from_regs_xmm(pres, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0x3F80_0000u64, 0u64))) == S_OK
+            guest_wr_guid(s, IID_IUNKNOWN) // invalid riidDevice
+            guest_wr_guid(s + 16u64, IID_IUNKNOWN)
+            guest_wr_u64(pp, 0xDEAD_BEEFu64)
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoPresenter2", Win64Args.from_regs(0u64, s, s + 16u64, pp, 0u64))) == E_INVALIDARG
+            assert (guest_rd_u64(pp) ?? 0u64) == 0xDEAD_BEEFu64
+
+            let outer = mk_new_obj(cfg, MK_OUTER, 32u64)
+            mk_wr(cfg, 0x30u64, outer)
+            guest_wr_guid(s, IID_IDIRECT3D_DEVICE9)
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoPresenter2", Win64Args.from_regs(outer, s, s + 16u64, pp, 0u64))) == S_OK
+            let p2_unk = guest_rd_u64(pp) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_VIDEO_PRESENTER)
+            assert t_hr(t_call(mut st, p2_unk, 0u64, Win64Args.from_regs(p2_unk, s + 16u64, pp + 8u64, 0u64, 0u64))) == S_OK
+            assert mk_rd(cfg, 0x38u64) == 1u64
+            let p2_pres = guest_rd_u64(pp + 8u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_VIDEO_PRESENTER2_QUEUE_STATS)
+            assert t_hr(t_call(mut st, p2_unk, 0u64, Win64Args.from_regs(p2_unk, s + 16u64, pp + 16u64, 0u64, 0u64))) == S_OK
+            let p2_qs = guest_rd_u64(pp + 16u64) ?? 0u64
+            assert t_hr(t_call(mut st, p2_qs, 3u64, Win64Args.from_regs(p2_qs, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, p2_qs, 3u64, Win64Args.from_regs(p2_qs, pp + 24u64, pp + 28u64, 0u64, 0u64))) == E_NOTIMPL
+            // Record sample via Presenter2 unwrap and read via GetCurrentImage
+            let px_buf = mk_new_buf(cfg, MK_MFBUF, 16u32)
+            let px_ptr = guest_rd_u64(px_buf + 16u64) ?? 0u64
+            guest_wr_u32(px_ptr, 0x11223344u32)
+            guest_wr_u64(px_buf + 32u64, 4u64)
+            let px_samp = mk_new_sample(cfg, px_buf)
+            evr_presenter_record_sample(mut st, p2_pres, px_samp, 0u64)
+            let _ = t_call(mut st, p2_qs, 2u64, Win64Args.from_regs(p2_qs, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, p2_pres, 2u64, Win64Args.from_regs(p2_pres, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, p2_unk, 2u64, Win64Args.from_regs(p2_unk, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, pres, 2u64, Win64Args.from_regs(pres, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, mix, 2u64, Win64Args.from_regs(mix, 0u64, 0u64, 0u64, 0u64))
+            assert st.live_face_count() == 0u64
+            st.destroy_with_host()
+        }
+        let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok()
+    }
+}
+
+test "mfmediaengine and mfplay lifecycle and xmm dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
+        mk_init(cfg)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        let s = mk_alloc(cfg, 256u64)
+        provide { MockHost(cfg) } {
+            guest_wr_guid(s, CLSID_MF_MEDIA_ENGINE_CLASS_FACTORY)
+            guest_wr_guid(s + 16u64, IID_ICLASS_FACTORY)
+            assert t_hr(t_exp(mut st, "mfmediaengine.dll", "DllGetClassObject", Win64Args.from_regs(s, s + 16u64, s + 32u64, 0u64, 0u64))) == S_OK
+            let cf = guest_rd_u64(s + 32u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_MEDIA_ENGINE_CLASS_FACTORY_EX)
+            assert t_hr(t_call(mut st, cf, 3u64, Win64Args.from_regs(cf, 0u64, s + 16u64, s + 40u64, 0u64))) == S_OK
+            let fac = guest_rd_u64(s + 40u64) ?? 0u64
+            let _ = t_call(mut st, cf, 2u64, Win64Args.from_regs(cf, 0u64, 0u64, 0u64, 0u64))
+
+            // TimeRange XMM f64 merge + ContainsTime
+            assert t_hr(t_call(mut st, fac, 4u64, Win64Args.from_regs(fac, s + 48u64, 0u64, 0u64, 0u64))) == S_OK
+            let tr = guest_rd_u64(s + 48u64) ?? 0u64
+            assert t_hr(t_call(mut st, tr, 7u64, Win64Args.from_regs_xmm(tr, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(1.0f64), std.f64.to_bits(5.0f64), 0u64))) == S_OK
+            assert t_hr(t_call(mut st, tr, 7u64, Win64Args.from_regs_xmm(tr, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(4.0f64), std.f64.to_bits(10.0f64), 0u64))) == S_OK
+            assert t_call(mut st, tr, 3u64, Win64Args.from_regs(tr, 0u64, 0u64, 0u64, 0u64)).rax == 1u64
+            assert t_call(mut st, tr, 6u64, Win64Args.from_regs_xmm(tr, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(7.5f64), 0u64, 0u64)).rax == 1u64
+            let _ = t_call(mut st, tr, 2u64, Win64Args.from_regs(tr, 0u64, 0u64, 0u64, 0u64))
+
+            // MediaEngine instance + dispatch_context XMM0 writeback
+            let attrs = mk_new_attrs(cfg)
+            let cb = mk_new_obj(cfg, MK_CB, 32u64)
+            if mk_attr_slot(attrs, MF_MEDIA_ENGINE_CALLBACK) is .Some(vp) { guest_wr_u64(vp, cb) }
+            assert t_hr(t_call(mut st, fac, 3u64, Win64Args.from_regs(fac, MF_MEDIA_ENGINE_AUDIOONLY.to_u64(), attrs, s + 56u64, 0u64))) == S_OK
+            let me = guest_rd_u64(s + 56u64) ?? 0u64
+            assert t_hr(t_exp(mut st, "mfmediaengine.dll", "DllCanUnloadNow", Win64Args.default())) == S_FALSE
+            let url = t_wstr(cfg, "file:///a.mp3")
+            assert t_hr(t_call(mut st, me, 6u64, Win64Args.from_regs(me, url, 0u64, 0u64, 0u64))) == S_OK
+            assert mk_rd(cfg, 0x50u64) >= 6u64
+            assert t_hr(t_call(mut st, me, 17u64, Win64Args.from_regs_xmm(me, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(3.25f64), 0u64, 0u64))) == S_OK
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = me
+            assert dispatch_context_with_host(mut st, t_slot_fn(me, 16u64), mut ctx)
+            assert ctx.xmm(0u64).low == std.f64.to_bits(3.25f64)
+            assert t_hr(t_call(mut st, me, 37u64, Win64Args.from_regs_xmm(me, 0u64, 0u64, 0u64, 0u64, 0u64, std.f64.to_bits(0.5f64), 0u64, 0u64))) == S_OK
+            let rv = t_call(mut st, me, 36u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))
+            assert rv.returns_xmm0 && rv.xmm0 == std.f64.to_bits(0.5f64)
+            assert t_hr(t_call(mut st, me, 42u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, me, 42u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))) == MF_E_SHUTDOWN
+            let _ = t_call(mut st, me, 2u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, fac, 2u64, Win64Args.from_regs(fac, 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(t_exp(mut st, "mfmediaengine.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK
+
+            // MFPlay
+            let mfp_cb = mk_new_obj(cfg, MK_CB, 32u64)
+            guest_wr_u64(mfp_cb + 16u64, 1u64)
+            let stk = mk_alloc(cfg, 64u64)
+            assert t_hr(t_exp(mut st, "mfplay.dll", "MFPCreateMediaPlayer", Win64Args.from_host_call(url, 1u64, 0u64, mfp_cb, t_stack(stk, 0x100u64, s + 64u64, 0u64)))) == S_OK
+            let pl = guest_rd_u64(s + 64u64) ?? 0u64
+            assert t_hr(t_call(mut st, pl, 13u64, Win64Args.from_regs(pl, s + 72u64, 0u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u32(s + 72u64) ?? 0u32) == MFP_MEDIAPLAYER_STATE_PLAYING
+            assert t_hr(t_call(mut st, pl, 10u64, Win64Args.from_regs_xmm(pl, 0u64, 0u64, 0u64, 0u64, 0u64, std.f32.to_bits(2.0f32).to_u64(), 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, pl, 20u64, Win64Args.from_regs_xmm(pl, 0u64, 0u64, 0u64, 0u64, 0u64, std.f32.to_bits(0.75f32).to_u64(), 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, pl, 22u64, Win64Args.from_regs_xmm(pl, 0u64, 0u64, 0u64, 0u64, 0u64, std.f32.to_bits(-0.25f32).to_u64(), 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, pl, 38u64, Win64Args.from_regs(pl, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let _ = t_call(mut st, pl, 2u64, Win64Args.from_regs(pl, 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(t_exp(mut st, "mfplay.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK
+        }
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok()
+    }
+}
+
+test "resampledmo wmvdecod and winegstreamer pipelines" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
+        mk_init(cfg)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        let s = mk_alloc(cfg, 256u64)
+        provide { MockHost(cfg) } {
+            // ResampleDMO: 24kHz mono i16 -> 48kHz stereo f32
+            assert t_hr(t_exp(mut st, "resampledmo.dll", "DllRegisterServer", Win64Args.default())) == S_OK
+            assert mk_rd(cfg, 0x90u64) == 1u64
+            guest_wr_guid(s, CLSID_CRESAMPLER_MEDIA_OBJECT)
+            guest_wr_guid(s + 16u64, IID_ICLASS_FACTORY)
+            assert t_hr(t_exp(mut st, "resampledmo.dll", "DllGetClassObject", Win64Args.from_regs(s, s + 16u64, s + 32u64, 0u64, 0u64))) == S_OK
+            let rcf = guest_rd_u64(s + 32u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_TRANSFORM)
+            assert t_hr(t_call(mut st, rcf, 3u64, Win64Args.from_regs(rcf, 0u64, s + 16u64, s + 40u64, 0u64))) == S_OK
+            let mft = guest_rd_u64(s + 40u64) ?? 0u64
+            let _ = t_call(mut st, rcf, 2u64, Win64Args.from_regs(rcf, 0u64, 0u64, 0u64, 0u64))
+            let in_mt = t_wfx_mt(cfg, WAVE_FORMAT_PCM, 1u16, 24_000u32, 16u16)
+            let out_mt = t_wfx_mt(cfg, WAVE_FORMAT_IEEE_FLOAT, 2u16, 48_000u32, 32u16)
+            assert t_hr(t_call(mut st, mft, 15u64, Win64Args.from_regs(mft, 0u64, in_mt, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, mft, 16u64, Win64Args.from_regs(mft, 0u64, out_mt, 0u64, 0u64))) == S_OK
+            let in_buf = mk_new_buf(cfg, MK_MFBUF, 8u32)
+            let in_ptr = guest_rd_u64(in_buf + 16u64) ?? 0u64
+            for i in 0u64..4u64 { guest_wr_u16(in_ptr + i * 2u64, 16384u16) } // 0.5
+            guest_wr_u64(in_buf + 32u64, 8u64)
+            let in_samp = mk_new_sample(cfg, in_buf)
+            assert t_hr(t_call(mut st, mft, 24u64, Win64Args.from_regs(mft, 0u64, in_samp, 0u64, 0u64))) == S_OK
+            let out_buf = mk_new_buf(cfg, MK_MFBUF, 128u32)
+            let out_samp = mk_new_sample(cfg, out_buf)
+            let desc = s + 64u64
+            guest_zero(desc, 40u64)
+            guest_wr_u64(desc + 8u64, out_samp)
+            let stk = mk_alloc(cfg, 64u64)
+            assert t_hr(t_call(mut st, mft, 25u64, Win64Args.from_host_call(mft, 0u64, 1u64, desc, t_stack(stk, desc + 32u64, 0u64, 0u64)))) == S_OK
+            assert (guest_rd_u64(out_buf + 32u64) ?? 0u64) == 64u64
+            let _ = t_call(mut st, mft, 2u64, Win64Args.from_regs(mft, 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(t_exp(mut st, "resampledmo.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK
+
+            // WMVDecod: LockServer + dual IMFTransform / IMediaObject QI
+            guest_wr_guid(s, CLSID_WMV_DECODER_MFT)
+            guest_wr_guid(s + 16u64, IID_ICLASS_FACTORY)
+            assert t_hr(t_exp(mut st, "wmvdecod.dll", "DllGetClassObject", Win64Args.from_regs(s, s + 16u64, s + 32u64, 0u64, 0u64))) == S_OK
+            let wcf = guest_rd_u64(s + 32u64) ?? 0u64
+            assert t_hr(t_call(mut st, wcf, 4u64, Win64Args.from_regs(wcf, 1u64, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_exp(mut st, "wmvdecod.dll", "DllCanUnloadNow", Win64Args.default())) == S_FALSE
+            assert t_hr(t_call(mut st, wcf, 4u64, Win64Args.from_regs(wcf, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            guest_wr_guid(s + 16u64, IID_IMF_TRANSFORM)
+            assert t_hr(t_call(mut st, wcf, 3u64, Win64Args.from_regs(wcf, 0u64, s + 16u64, s + 40u64, 0u64))) == S_OK
+            let wmft = guest_rd_u64(s + 40u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMEDIA_OBJECT)
+            assert t_hr(t_call(mut st, wmft, 0u64, Win64Args.from_regs(wmft, s + 16u64, s + 48u64, 0u64, 0u64))) == S_OK
+            let wdmo = guest_rd_u64(s + 48u64) ?? 0u64
+            let _ = t_call(mut st, wdmo, 2u64, Win64Args.from_regs(wdmo, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, wmft, 2u64, Win64Args.from_regs(wmft, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, wcf, 2u64, Win64Args.from_regs(wcf, 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(t_exp(mut st, "wmvdecod.dll", "DllCanUnloadNow", Win64Args.default())) == S_OK
+
+            // WineGStreamer: sync reader, wma decoder, IV50 transform
+            assert t_hr(t_exp(mut st, "winegstreamer.dll", "winegstreamer_create_wm_sync_reader", Win64Args.from_regs(0u64, s + 32u64, 0u64, 0u64, 0u64))) == S_OK
+            assert mk_rd(cfg, 0xB0u64) == 1u64
+            assert t_hr(t_exp(mut st, "winegstreamer.dll", "winegstreamer_create_wma_decoder", Win64Args.from_regs(0u64, s, s + 32u64, 0u64, 0u64))) == S_OK
+            assert mk_rd(cfg, 0xB8u64) == 1u64
+            assert t_hr(t_exp(mut st, "winegstreamer.dll", "winegstreamer_create_video_decoder", Win64Args.from_regs(s + 32u64, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let iv = guest_rd_u64(s + 32u64) ?? 0u64
+            let iv_in = mk_new_attrs(cfg)
+            if mk_attr_slot(iv_in, MF_MT_MAJOR_TYPE) is .Some(vp) { guest_wr_guid(vp, MF_MEDIA_TYPE_VIDEO) }
+            if mk_attr_slot(iv_in, MF_MT_SUBTYPE) is .Some(vp) { guest_wr_guid(vp, MF_VIDEO_FORMAT_IV50) }
+            if mk_attr_slot(iv_in, MF_MT_FRAME_SIZE) is .Some(vp) { guest_wr_u64(vp, (4u64 << 32u64) | 2u64) }
+            assert t_hr(t_call(mut st, iv, 15u64, Win64Args.from_regs(iv, 0u64, iv_in, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, iv, 14u64, Win64Args.from_regs(iv, 0u64, 0u64, s + 40u64, 0u64))) == S_OK
+            let iv_out = guest_rd_u64(s + 40u64) ?? 0u64
+            assert t_hr(t_call(mut st, iv, 16u64, Win64Args.from_regs(iv, 0u64, iv_out, 0u64, 0u64))) == S_OK
+            mk_wr(cfg, 0x78u64, 1u64)
+            assert t_hr(t_call(mut st, iv, 24u64, Win64Args.from_regs(iv, 0u64, in_samp, 0u64, 0u64))) == S_OK
+            let iv_obuf = mk_new_buf(cfg, MK_MFBUF, 128u32)
+            let iv_osamp = mk_new_sample(cfg, iv_obuf)
+            guest_zero(desc, 40u64)
+            guest_wr_u64(desc + 8u64, iv_osamp)
+            assert t_hr(t_call(mut st, iv, 25u64, Win64Args.from_host_call(iv, 0u64, 1u64, desc, t_stack(stk, desc + 32u64, 0u64, 0u64)))) == S_OK
+            assert (guest_rd_u64(iv_obuf + 32u64) ?? 0u64) > 0u64
+            let _ = t_call(mut st, iv, 2u64, Win64Args.from_regs(iv, 0u64, 0u64, 0u64, 0u64))
+            assert mk_rd(cfg, 0x80u64) == 1u64
+            assert st.live_face_count() == 0u64
+        }
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok()
+    }
+}
+
+test "edge cases fail-closed host mixer passthrough dmo remix and iv50 stream change" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
+        mk_init(cfg)
+        let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
+        let s = mk_alloc(cfg, 512u64)
+
+        // Fail-closed under default MfCodecs3Host.Unavailable
+        let va_reg = export_va("resampledmo.dll", "DllRegisterServer") ?? 0u64
+        let .Some(rr) = dispatch_va(mut st, va_reg, Win64Args.default()) else { assert false; return }
+        assert t_hr(rr) == E_NOTIMPL
+        let va_sr = export_va("winegstreamer.dll", "winegstreamer_create_wm_sync_reader") ?? 0u64
+        let .Some(sr) = dispatch_va(mut st, va_sr, Win64Args.default()) else { assert false; return }
+        assert t_hr(sr) == E_NOTIMPL
+        let va_vs = export_va("evr.dll", "MFCreateVideoSampleFromSurface") ?? 0u64
+        let .Some(vs) = dispatch_va(mut st, va_vs, Win64Args.from_regs(0u64, s, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert t_hr(vs) == E_NOTIMPL
+
+        provide { MockHost(cfg) } {
+            // Surface probe: D3D9 fallback and non-E_NOINTERFACE preservation
+            let surf = mk_new_obj(cfg, MK_OUTER, 32u64)
+            mk_wr(cfg, 0xA0u64, 1u64)
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoSampleFromSurface", Win64Args.from_regs(surf, s, 0u64, 0u64, 0u64))) == S_OK
+            assert mk_rd(cfg, 0xA8u64) == IID_IDIRECT3D_SURFACE9.data1.to_u64()
+            let _ = t_call(mut st, guest_rd_u64(s) ?? 0u64, 2u64, Win64Args.from_regs(guest_rd_u64(s) ?? 0u64, 0u64, 0u64, 0u64, 0u64))
+            mk_wr(cfg, 0xA0u64, 3u64)
+            assert t_hr(t_exp(mut st, "evr.dll", "MFCreateVideoSampleFromSurface", Win64Args.from_regs(surf, s, 0u64, 0u64, 0u64))) == E_INVALIDARG
+            mk_wr(cfg, 0xA0u64, 0u64)
+
+            // EVR mixer pass-through + GetCurrentImage negative-stride DIB flip
+            let (hr_mp, mix, pres) = evr_create_mixer_and_presenter(mut st, IID_IMF_TRANSFORM, IID_IMF_VIDEO_PRESENTER)
+            assert hr_mp == S_OK
+            let mt_rgb = mk_new_attrs(cfg)
+            if mk_attr_slot(mt_rgb, MF_MT_MAJOR_TYPE) is .Some(vp) { guest_wr_guid(vp, MF_MEDIA_TYPE_VIDEO) }
+            if mk_attr_slot(mt_rgb, MF_MT_SUBTYPE) is .Some(vp) { guest_wr_guid(vp, MF_VIDEO_FORMAT_RGB32) }
+            if mk_attr_slot(mt_rgb, MF_MT_FRAME_SIZE) is .Some(vp) { guest_wr_u64(vp, (1u64 << 32u64) | 2u64) }
+            let mt_nv12 = mk_new_attrs(cfg)
+            if mk_attr_slot(mt_nv12, MF_MT_MAJOR_TYPE) is .Some(vp) { guest_wr_guid(vp, MF_MEDIA_TYPE_VIDEO) }
+            if mk_attr_slot(mt_nv12, MF_MT_SUBTYPE) is .Some(vp) { guest_wr_guid(vp, MF_VIDEO_FORMAT_NV12) }
+            assert t_hr(t_call(mut st, mix, 15u64, Win64Args.from_regs(mix, 0u64, mt_rgb, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, mix, 16u64, Win64Args.from_regs(mix, 0u64, mt_nv12, 0u64, 0u64))) == MF_E_INVALIDMEDIATYPE
+            assert t_hr(t_call(mut st, mix, 16u64, Win64Args.from_regs(mix, 0u64, mt_rgb, 0u64, 0u64))) == S_OK
+            let pbuf = mk_new_buf(cfg, MK_MFBUF, 8u32)
+            let pd = guest_rd_u64(pbuf + 16u64) ?? 0u64
+            guest_wr_u32(pd, 0xAAAA_AAAAu32)
+            guest_wr_u32(pd + 4u64, 0xBBBB_BBBBu32)
+            guest_wr_u64(pbuf + 32u64, 8u64)
+            let psamp = mk_new_sample(cfg, pbuf)
+            assert t_hr(t_call(mut st, mix, 24u64, Win64Args.from_regs(mix, 0u64, psamp, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, mix, 24u64, Win64Args.from_regs(mix, 0u64, psamp, 0u64, 0u64))) == MF_E_NOTACCEPTING
+            evr_presenter_record_sample(mut st, pres, psamp, mt_rgb)
+            guest_wr_guid(s, IID_IMF_VIDEO_DISPLAY_CONTROL)
+            assert t_hr(t_call(mut st, pres, 0u64, Win64Args.from_regs(pres, s, s + 16u64, 0u64, 0u64))) == S_OK
+            let vdc = guest_rd_u64(s + 16u64) ?? 0u64
+            let stk = mk_alloc(cfg, 64u64)
+            assert t_hr(t_call(mut st, vdc, 12u64, Win64Args.from_host_call(vdc, s + 64u64, s + 128u64, s + 136u64, t_stack(stk, s + 144u64, 0u64, 0u64)))) == S_OK
+            let dib = guest_rd_u64(s + 128u64) ?? 0u64
+            assert (guest_rd_u32(s + 136u64) ?? 0u32) == 8u32
+            assert (guest_rd_u32(dib) ?? 0u32) == 0xBBBB_BBBBu32
+            assert (guest_rd_u32(dib + 4u64) ?? 0u32) == 0xAAAA_AAAAu32
+            let _ = t_call(mut st, vdc, 2u64, Win64Args.from_regs(vdc, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, pres, 2u64, Win64Args.from_regs(pres, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, mix, 2u64, Win64Args.from_regs(mix, 0u64, 0u64, 0u64, 0u64))
+
+            // MFMediaEngine CanPlayType / IsTypeSupported / AudioEndpointId / IMFMediaError / GetDuration NaN
+            guest_wr_guid(s, CLSID_MF_MEDIA_ENGINE_CLASS_FACTORY)
+            guest_wr_guid(s + 16u64, IID_ICLASS_FACTORY)
+            assert t_hr(t_exp(mut st, "mfmediaengine.dll", "DllGetClassObject", Win64Args.from_regs(s, s + 16u64, s + 32u64, 0u64, 0u64))) == S_OK
+            let cf = guest_rd_u64(s + 32u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMF_MEDIA_ENGINE_CLASS_FACTORY_EX)
+            assert t_hr(t_call(mut st, cf, 3u64, Win64Args.from_regs(cf, 0u64, s + 16u64, s + 40u64, 0u64))) == S_OK
+            let fac = guest_rd_u64(s + 40u64) ?? 0u64
+            let _ = t_call(mut st, cf, 2u64, Win64Args.from_regs(cf, 0u64, 0u64, 0u64, 0u64))
+            let mp4 = t_wstr(cfg, "video/mp4; codecs=\"avc1\"")
+            let drm = t_wstr(cfg, "com.microsoft.playready")
+            assert t_hr(t_call(mut st, fac, 8u64, Win64Args.from_regs(fac, mp4, 0u64, s + 48u64, 0u64))) == S_OK
+            assert (guest_rd_i32(s + 48u64) ?? 0i32) == TRUE
+            assert t_hr(t_call(mut st, fac, 8u64, Win64Args.from_regs(fac, mp4, drm, s + 48u64, 0u64))) == S_OK
+            assert (guest_rd_i32(s + 48u64) ?? 1i32) == FALSE
+            assert t_hr(t_call(mut st, fac, 5u64, Win64Args.from_regs(fac, s + 48u64, 0u64, 0u64, 0u64))) == S_OK
+            let err = guest_rd_u64(s + 48u64) ?? 0u64
+            assert t_hr(t_call(mut st, err, 5u64, Win64Args.from_regs(err, 3u64, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, err, 5u64, Win64Args.from_regs(err, 9u64, 0u64, 0u64, 0u64))) == E_INVALIDARG
+            assert t_call(mut st, err, 3u64, Win64Args.from_regs(err, 0u64, 0u64, 0u64, 0u64)).rax == 3u64
+            let _ = t_call(mut st, err, 2u64, Win64Args.from_regs(err, 0u64, 0u64, 0u64, 0u64))
+            let attrs = mk_new_attrs(cfg)
+            let cb = mk_new_obj(cfg, MK_CB, 32u64)
+            if mk_attr_slot(attrs, MF_MEDIA_ENGINE_CALLBACK) is .Some(vp) { guest_wr_u64(vp, cb) }
+            assert t_hr(t_call(mut st, fac, 3u64, Win64Args.from_regs(fac, MF_MEDIA_ENGINE_AUDIOONLY.to_u64(), attrs, s + 56u64, 0u64))) == S_OK
+            let me = guest_rd_u64(s + 56u64) ?? 0u64
+            let rdur = t_call(mut st, me, 19u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))
+            assert rdur.returns_xmm0 && std.f64.is_nan(std.f64.from_bits(rdur.xmm0))
+            assert t_hr(t_call(mut st, me, 13u64, Win64Args.from_regs(me, mp4, s + 48u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u32(s + 48u64) ?? 9u32) == MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED
+            guest_wr_guid(s + 16u64, IID_IMF_MEDIA_ENGINE_AUDIO_ENDPOINT_ID)
+            assert t_hr(t_call(mut st, me, 0u64, Win64Args.from_regs(me, s + 16u64, s + 64u64, 0u64, 0u64))) == S_OK
+            let ep = guest_rd_u64(s + 64u64) ?? 0u64
+            let ep_s = t_wstr(cfg, "dev-1")
+            assert t_hr(t_call(mut st, ep, 3u64, Win64Args.from_regs(ep, ep_s, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, ep, 4u64, Win64Args.from_regs(ep, s + 72u64, 0u64, 0u64, 0u64))) == S_OK
+            assert guest_read_wstr(guest_rd_u64(s + 72u64) ?? 0u64) == "dev-1"
+            let _ = t_call(mut st, ep, 2u64, Win64Args.from_regs(ep, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, me, 2u64, Win64Args.from_regs(me, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, fac, 2u64, Win64Args.from_regs(fac, 0u64, 0u64, 0u64, 0u64))
+
+            // MFPlay IPropertyStore + CreateMediaItemFromObject
+            assert t_hr(t_exp(mut st, "mfplay.dll", "MFPCreateMediaPlayer", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, t_stack(stk, 0u64, s + 80u64, 0u64)))) == S_OK
+            let pl = guest_rd_u64(s + 80u64) ?? 0u64
+            let non_src = mk_new_obj(cfg, 99u64, 32u64)
+            assert t_hr(t_call(mut st, pl, 15u64, Win64Args.from_host_call(pl, non_src, 1u64, 7u64, t_stack(stk, s + 88u64, 0u64, 0u64)))) == E_UNEXPECTED
+            let msrc = mk_new_obj(cfg, MK_MEDIASRC, 32u64)
+            assert t_hr(t_call(mut st, pl, 15u64, Win64Args.from_host_call(pl, msrc, 1u64, 7u64, t_stack(stk, s + 88u64, 0u64, 0u64)))) == S_OK
+            let item = guest_rd_u64(s + 88u64) ?? 0u64
+            assert t_hr(t_call(mut st, item, 6u64, Win64Args.from_regs(item, s + 96u64, 0u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u64(s + 96u64) ?? 0u64) == 7u64
+            let _ = t_call(mut st, item, 2u64, Win64Args.from_regs(item, 0u64, 0u64, 0u64, 0u64))
+            guest_wr_guid(s + 16u64, IID_IPROPERTY_STORE)
+            assert t_hr(t_call(mut st, pl, 0u64, Win64Args.from_regs(pl, s + 16u64, s + 104u64, 0u64, 0u64))) == S_OK
+            let ps = guest_rd_u64(s + 104u64) ?? 0u64
+            guest_wr_guid(s + 160u64, IID_IUNKNOWN)
+            guest_wr_u32(s + 176u64, 5u32)
+            guest_wr_u64(s + 192u64, 0xCAFE_BABEu64)
+            assert t_hr(t_call(mut st, ps, 6u64, Win64Args.from_regs(ps, s + 160u64, s + 192u64, 0u64, 0u64))) == S_OK
+            guest_zero(s + 224u64, 24u64)
+            assert t_hr(t_call(mut st, ps, 5u64, Win64Args.from_regs(ps, s + 160u64, s + 224u64, 0u64, 0u64))) == S_OK
+            assert (guest_rd_u64(s + 224u64) ?? 0u64) == 0xCAFE_BABEu64
+            let _ = t_call(mut st, ps, 2u64, Win64Args.from_regs(ps, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, pl, 2u64, Win64Args.from_regs(pl, 0u64, 0u64, 0u64, 0u64))
+
+            // ResampleDMO IMediaObject + user matrix + partial output INCOMPLETE + linear mode
+            guest_wr_guid(s, CLSID_CRESAMPLER_MEDIA_OBJECT)
+            guest_wr_guid(s + 16u64, IID_ICLASS_FACTORY)
+            assert t_hr(t_exp(mut st, "resampledmo.dll", "DllGetClassObject", Win64Args.from_regs(s, s + 16u64, s + 32u64, 0u64, 0u64))) == S_OK
+            let rcf = guest_rd_u64(s + 32u64) ?? 0u64
+            guest_wr_guid(s + 16u64, IID_IMEDIA_OBJECT)
+            assert t_hr(t_call(mut st, rcf, 3u64, Win64Args.from_regs(rcf, 0u64, s + 16u64, s + 40u64, 0u64))) == S_OK
+            let dmo = guest_rd_u64(s + 40u64) ?? 0u64
+            let _ = t_call(mut st, rcf, 2u64, Win64Args.from_regs(rcf, 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(t_call(mut st, dmo, 7u64, Win64Args.from_regs(dmo, 0u64, 2u64, s + 256u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, dmo, 8u64, Win64Args.from_regs(dmo, 0u64, s + 256u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, dmo, 9u64, Win64Args.from_regs(dmo, 0u64, s + 256u64, 0u64, 0u64))) == S_OK
+            guest_wr_guid(s + 16u64, IID_IWM_RESAMPLER_PROPS)
+            assert t_hr(t_call(mut st, dmo, 0u64, Win64Args.from_regs(dmo, s + 16u64, s + 48u64, 0u64, 0u64))) == S_OK
+            let rprops = guest_rd_u64(s + 48u64) ?? 0u64
+            assert t_hr(t_call(mut st, rprops, 3u64, Win64Args.from_regs(rprops, 1u64, 0u64, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, rprops, 3u64, Win64Args.from_regs(rprops, 0u64, 0u64, 0u64, 0u64))) == E_INVALIDARG
+            guest_wr_f32(s + 360u64, 0.5f32)
+            guest_wr_f32(s + 364u64, 0.0f32)
+            guest_wr_f32(s + 368u64, 0.0f32)
+            guest_wr_f32(s + 372u64, 0.5f32)
+            assert t_hr(t_call(mut st, rprops, 4u64, Win64Args.from_regs(rprops, s + 360u64, 0u64, 0u64, 0u64))) == S_OK
+            let _ = t_call(mut st, rprops, 2u64, Win64Args.from_regs(rprops, 0u64, 0u64, 0u64, 0u64))
+            let db_in = mk_new_buf(cfg, MK_DMOBUF, 16u32)
+            guest_wr_u64(db_in + 32u64, 16u64)
+            assert t_hr(t_call(mut st, dmo, 21u64, Win64Args.from_host_call(dmo, 0u64, db_in, 0u64, t_stack(stk, 0u64, 0u64, 0u64)))) == S_OK
+            let db_out = mk_new_buf(cfg, MK_DMOBUF, 8u32)
+            let ddesc = s + 400u64
+            guest_zero(ddesc, 40u64)
+            guest_wr_u64(ddesc, db_out)
+            assert t_hr(t_call(mut st, dmo, 22u64, Win64Args.from_host_call(dmo, 0u64, 1u64, ddesc, t_stack(stk, ddesc + 32u64, 0u64, 0u64)))) == S_OK
+            assert ((guest_rd_u32(ddesc + 8u64) ?? 0u32) & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE) != 0u32
+            assert t_hr(t_call(mut st, dmo, 22u64, Win64Args.from_host_call(dmo, 0u64, 1u64, ddesc, t_stack(stk, ddesc + 32u64, 0u64, 0u64)))) == S_OK
+            assert ((guest_rd_u32(ddesc + 8u64) ?? 0u32) & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE) == 0u32
+            let _ = t_call(mut st, dmo, 2u64, Win64Args.from_regs(dmo, 0u64, 0u64, 0u64, 0u64))
+
+            // WineGStreamer IV50 stream change + fail-closed when decoder open fails
+            mk_wr(cfg, 0x78u64, 0u64)
+            assert t_hr(t_exp(mut st, "winegstreamer.dll", "winegstreamer_create_video_decoder", Win64Args.from_regs(s + 32u64, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let iv = guest_rd_u64(s + 32u64) ?? 0u64
+            let iv_in = mk_new_attrs(cfg)
+            if mk_attr_slot(iv_in, MF_MT_MAJOR_TYPE) is .Some(vp) { guest_wr_guid(vp, MF_MEDIA_TYPE_VIDEO) }
+            if mk_attr_slot(iv_in, MF_MT_SUBTYPE) is .Some(vp) { guest_wr_guid(vp, MF_VIDEO_FORMAT_IV50) }
+            if mk_attr_slot(iv_in, MF_MT_FRAME_SIZE) is .Some(vp) { guest_wr_u64(vp, (4u64 << 32u64) | 2u64) }
+            assert t_hr(t_call(mut st, iv, 15u64, Win64Args.from_regs(iv, 0u64, iv_in, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, iv, 14u64, Win64Args.from_regs(iv, 0u64, 0u64, s + 40u64, 0u64))) == S_OK
+            let iv_out = guest_rd_u64(s + 40u64) ?? 0u64
+            assert t_hr(t_call(mut st, iv, 16u64, Win64Args.from_regs(iv, 0u64, iv_out, 0u64, 0u64))) == S_OK
+            assert t_hr(t_call(mut st, iv, 24u64, Win64Args.from_regs(iv, 0u64, psamp, 0u64, 0u64))) == E_FAIL
+            mk_wr(cfg, 0x78u64, 2u64)
+            assert t_hr(t_call(mut st, iv, 24u64, Win64Args.from_regs(iv, 0u64, psamp, 0u64, 0u64))) == S_OK
+            let iv_obuf2 = mk_new_buf(cfg, MK_MFBUF, 128u32)
+            let iv_osamp2 = mk_new_sample(cfg, iv_obuf2)
+            guest_zero(ddesc, 40u64)
+            guest_wr_u64(ddesc + 8u64, iv_osamp2)
+            assert t_hr(t_call(mut st, iv, 25u64, Win64Args.from_host_call(iv, 0u64, 1u64, ddesc, t_stack(stk, ddesc + 32u64, 0u64, 0u64)))) == MF_E_TRANSFORM_STREAM_CHANGE
+            assert (guest_rd_u32(ddesc + 16u64) ?? 0u32) == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE
+            let _ = t_call(mut st, iv, 2u64, Win64Args.from_regs(iv, 0u64, 0u64, 0u64, 0u64))
+            assert st.live_face_count() == 0u64
+        }
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(cfg, 0x10000u64)).is_ok()
+    }
+}

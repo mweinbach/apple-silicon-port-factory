@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/resampledmo.rs.
+// Ported from Wine 11.23 dlls/resampledmo/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Pure-Blood PCM/IEEE-Float sample decode/encode (U8/I16/I24/I32/F32/F64,
+/// `WAVE_FORMAT_EXTENSIBLE`), channel remixing, and linear / Catmull-Rom cubic
+/// resampling with continuous fractional phase for `resampledmo.dll`.
+namespace win32_t3_mf_codecs_3
+
+@derive(Copy, Eq, Show)
+priv enum PcmEncoding {
+    U8
+    I16
+    I24
+    I32
+    F32
+    F64
+}
+
+priv fn pcm_bytes_per_sample(e: PcmEncoding) -> u64 {
+    match e {
+        .U8 => 1u64
+        .I16 => 2u64
+        .I24 => 3u64
+        .I32 | .F32 => 4u64
+        .F64 => 8u64
+    }
+}
+
+priv fn pcm_subtype_guid(e: PcmEncoding) -> port_bytes.Guid {
+    match e {
+        .F32 | .F64 => MEDIASUBTYPE_IEEE_FLOAT
+        _ => MEDIASUBTYPE_PCM
+    }
+}
+
+@derive(Eq)
+priv struct AudioFormat {
+    encoding: PcmEncoding
+    channels: u64
+    sample_rate: u32
+    block_align: u64
+    raw_bytes: [u8; 40]
+    raw_len: u64
+}
+
+priv fn clone_audio_fmt(f: AudioFormat) -> AudioFormat {
+    AudioFormat {
+        encoding: f.encoding
+        channels: f.channels
+        sample_rate: f.sample_rate
+        block_align: f.block_align
+        raw_bytes: f.raw_bytes
+        raw_len: f.raw_len
+    }
+}
+
+priv fn parse_wfx_slice(data: [u8]) -> Option<AudioFormat> {
+    if data.len() < 16u64 { return .None }
+    let raw: [u8; 40] = [0u8; 40]
+    let copy_len = min_u64(data.len(), 40u64)
+    for i in 0u64..copy_len { raw[i] = data[i] }
+    let format_tag = le_u16_from_bytes([raw[0], raw[1]])
+    let channels = le_u16_from_bytes([raw[2], raw[3]]).to_u64()
+    let sample_rate = le_u32_from_bytes([raw[4], raw[5], raw[6], raw[7]])
+    let block_align = le_u16_from_bytes([raw[12], raw[13]]).to_u64()
+    let bits = le_u16_from_bytes([raw[14], raw[15]])
+    if channels == 0u64 || channels > 16u64 || sample_rate == 0u32 || bits == 0u16 { return .None }
+    let eff_tag = if format_tag == WAVE_FORMAT_EXTENSIBLE && data.len() >= 40u64 {
+        let gb: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { gb[i] = raw[24u64 + i] }
+        let sub = port_bytes.Guid.from_le_bytes(gb)
+        if sub == MEDIASUBTYPE_PCM {
+            WAVE_FORMAT_PCM
+        } else if sub == MEDIASUBTYPE_IEEE_FLOAT {
+            WAVE_FORMAT_IEEE_FLOAT
+        } else {
+            return .None
+        }
+    } else {
+        format_tag
+    }
+    let encoding = match eff_tag {
+        WAVE_FORMAT_PCM => match bits {
+            8u16 => PcmEncoding.U8
+            16u16 => PcmEncoding.I16
+            24u16 => PcmEncoding.I24
+            32u16 => PcmEncoding.I32
+            _ => return .None
+        }
+        WAVE_FORMAT_IEEE_FLOAT => match bits {
+            32u16 => PcmEncoding.F32
+            64u16 => PcmEncoding.F64
+            _ => return .None
+        }
+        _ => return .None
+    }
+    let expected_align = channels * pcm_bytes_per_sample(encoding)
+    let align = if block_align == 0u64 { expected_align } else { block_align }
+    if align < expected_align { return .None }
+    .Some(AudioFormat {
+        encoding
+        channels
+        sample_rate
+        block_align: align
+        raw_bytes: raw
+        raw_len: if copy_len < 18u64 { 18u64 } else { copy_len }
+    })
+}
+
+priv fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn decode_pcm_frames(fmt: AudioFormat, bytes: [u8]) -> Vec<f32> {
+    let frames = bytes.len() / fmt.block_align
+    let out: Vec<f32> = Vec.with_capacity(frames * fmt.channels)
+    let bps = pcm_bytes_per_sample(fmt.encoding)
+    for f in 0u64..frames {
+        let frame_off = f * fmt.block_align
+        for c in 0u64..fmt.channels {
+            let off = frame_off + c * bps
+            let s: f32 = match fmt.encoding {
+                .U8 => (bytes[off].to_f32() - 128.0f32) / 128.0f32
+                .I16 => {
+                    let raw16 = le_u16_from_bytes([bytes[off], bytes[off + 1u64]]).to_u32()
+                    let v = if raw16 >= 0x8000u32 { raw16.cast_signed() - 0x1_0000i32 } else { raw16.cast_signed() }
+                    v.to_f32() / 32768.0f32
+                }
+                .I24 => {
+                    let b0 = bytes[off].to_u32()
+                    let b1 = bytes[off + 1u64].to_u32() << 8u32
+                    let b2 = bytes[off + 2u64].to_u32() << 16u32
+                    let raw24 = b0 | b1 | b2
+                    let v = if (raw24 & 0x0080_0000u32) != 0u32 {
+                        (raw24 | 0xFF00_0000u32).cast_signed()
+                    } else {
+                        raw24.cast_signed()
+                    }
+                    v.to_f32() / 8388608.0f32
+                }
+                .I32 => {
+                    let v = le_u32_from_bytes([bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]]).cast_signed()
+                    v.to_f32() / 2147483648.0f32
+                }
+                .F32 => {
+                    let bits = le_u32_from_bytes([bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64]])
+                    let v = std.f32.from_bits(bits)
+                    if std.f32.is_finite(v) { v } else { 0.0f32 }
+                }
+                .F64 => {
+                    let bits = le_u64_from_bytes([
+                        bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64],
+                        bytes[off + 4u64], bytes[off + 5u64], bytes[off + 6u64], bytes[off + 7u64],
+                    ])
+                    let v = std.f64.from_bits(bits).to_f32()
+                    if std.f32.is_finite(v) { v } else { 0.0f32 }
+                }
+            }
+            out.push(s)
+        }
+    }
+    move out
+}
+
+priv fn encode_pcm_frames(fmt: AudioFormat, samples: [f32]) -> Vec<u8> {
+    let frames = samples.len() / fmt.channels
+    let total = frames * fmt.block_align
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total { out.push(0u8) }
+    let bps = pcm_bytes_per_sample(fmt.encoding)
+    for f in 0u64..frames {
+        let frame_off = f * fmt.block_align
+        for c in 0u64..fmt.channels {
+            let off = frame_off + c * bps
+            let raw = samples[f * fmt.channels + c]
+            let s = if std.f32.is_finite(raw) { raw } else { 0.0f32 }
+            match fmt.encoding {
+                .U8 => {
+                    let v = std.f32.to_i32_sat(std.f32.round(f32_clamp(s, -1.0f32, 1.0f32) * 127.0f32 + 128.0f32))
+                    out[off] = min_i32(max_i32(v, 0i32), 255i32).cast_unsigned().to_u8()
+                }
+                .I16 => {
+                    let v = std.f32.to_i32_sat(std.f32.round(f32_clamp(s, -1.0f32, 1.0f32) * 32767.0f32))
+                    let cl = min_i32(max_i32(v, -32768i32), 32767i32).cast_unsigned().to_u16()
+                    let b = le_u16_to_bytes(cl)
+                    out[off] = b[0]
+                    out[off + 1u64] = b[1]
+                }
+                .I24 => {
+                    let v = std.f32.to_i32_sat(std.f32.round(f32_clamp(s, -1.0f32, 1.0f32) * 8388607.0f32)).cast_unsigned()
+                    out[off] = (v & 0xFFu32).to_u8()
+                    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+                    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+                }
+                .I32 => {
+                    let v = std.f32.to_i32_sat(std.f32.round(f32_clamp(s, -1.0f32, 1.0f32) * 2147483647.0f32)).cast_unsigned()
+                    let b = le_u32_to_bytes(v)
+                    for i in 0u64..4u64 { out[off + i] = b[i] }
+                }
+                .F32 => {
+                    let b = le_u32_to_bytes(std.f32.to_bits(s))
+                    for i in 0u64..4u64 { out[off + i] = b[i] }
+                }
+                .F64 => {
+                    let b = le_u64_to_bytes(std.f64.to_bits(s.to_f64()))
+                    for i in 0u64..8u64 { out[off + i] = b[i] }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn remix_channels(
+    input: [f32],
+    in_ch: u64,
+    out_ch: u64,
+    has_mtx: bool,
+    mtx: [f32],
+) -> Vec<f32> {
+    let frames = input.len() / in_ch
+    if in_ch == out_ch && !has_mtx {
+        let cp: Vec<f32> = Vec.with_capacity(input.len())
+        for i in 0u64..input.len() { cp.push(input[i]) }
+        return move cp
+    }
+    let out: Vec<f32> = Vec.with_capacity(frames * out_ch)
+    if has_mtx && mtx.len() >= in_ch * out_ch {
+        for f in 0u64..frames {
+            for oc in 0u64..out_ch {
+                let sum: f32 = 0.0f32
+                for ic in 0u64..in_ch {
+                    sum += input[f * in_ch + ic] * mtx[oc * in_ch + ic]
+                }
+                out.push(sum)
+            }
+        }
+        return move out
+    }
+    for f in 0u64..frames {
+        let base = f * in_ch
+        if in_ch == 1u64 {
+            let v = input[base]
+            for _ in 0u64..out_ch { out.push(v) }
+        } else if out_ch == 1u64 {
+            let sum: f32 = 0.0f32
+            for ic in 0u64..in_ch { sum += input[base + ic] }
+            out.push(sum / in_ch.to_f32())
+        } else {
+            let n = min_u64(in_ch, out_ch)
+            for c in 0u64..n { out.push(input[base + c]) }
+            for _ in n..out_ch { out.push(0.0f32) }
+        }
+    }
+    move out
+}
+
+priv fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5f32 * ((2.0f32 * y1)
+        + ((0.0f32 - y0) + y2) * t
+        + (2.0f32 * y0 - 5.0f32 * y1 + 4.0f32 * y2 - y3) * t2
+        + ((0.0f32 - y0) + 3.0f32 * y1 - 3.0f32 * y2 + y3) * t3)
+}
+
+priv fn rs_sample_at(
+    prev: [f32],
+    prev_count: i64,
+    pending: [f32],
+    in_frames: i64,
+    ch: u64,
+    idx: i64,
+    c: u64,
+) -> f32 {
+    if idx < 0i64 {
+        if prev_count > 0i64 {
+            let p0 = prev_count + idx
+            let p = if p0 < 0i64 { 0i64 } else if p0 >= prev_count { prev_count - 1i64 } else { p0 }
+            prev[p.cast_unsigned() * ch + c]
+        } else {
+            pending[c]
+        }
+    } else if idx >= in_frames {
+        pending[(in_frames - 1i64).cast_unsigned() * ch + c]
+    } else {
+        pending[idx.cast_unsigned() * ch + c]
+    }
+}
+
+priv struct ResamplerObj {
+    face_unk: u64
+    face_mft: u64
+    face_dmo: u64
+    face_bag: u64
+    face_store: u64
+    face_props: u64
+    outer: u64
+    refs: u32
+    in_fmt: Option<AudioFormat>
+    out_fmt: Option<AudioFormat>
+    half_filter_length: i32
+    has_user_mtx: bool
+    user_channel_mtx: Vec<f32>
+    pending_in: Vec<f32>
+    prev_frames: Vec<f32>
+    phase: f64
+    next_timestamp: Option<i64>
+    pending_out_bytes: Vec<u8>
+    draining: bool
+    props: Map<str, i32>
+}
+
+priv fn rs_flush(mut obj: ResamplerObj) {
+    obj.pending_in = []
+    obj.prev_frames = []
+    obj.phase = 0.0f64
+    obj.next_timestamp = .None
+    obj.pending_out_bytes = []
+    obj.draining = false
+}
+
+priv fn rs_has_output_ready(obj: ResamplerObj) -> bool {
+    !obj.pending_out_bytes.is_empty() || !obj.pending_in.is_empty()
+}
+
+priv fn rs_resample_pending(mut obj: ResamplerObj) {
+    let .Some(in_fmt) = (match obj.in_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }) else { return }
+    let .Some(out_fmt) = (match obj.out_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }) else { return }
+    let ch = out_fmt.channels
+    let in_frames = obj.pending_in.len() / ch
+    if in_frames == 0u64 { return }
+    let step = in_fmt.sample_rate.to_f64() / out_fmt.sample_rate.to_f64()
+    let use_cubic = obj.half_filter_length > 1i32
+    let prev_count = (obj.prev_frames.len() / ch).cast_signed()
+    let in_frames_i = in_frames.cast_signed()
+    let est_out = std.f64.to_u32_sat(std.f64.ceil(in_frames.to_f64() / step)).to_u64() + 4u64
+    let out_samples: Vec<f32> = Vec.with_capacity(est_out * ch)
+    let pos = obj.phase
+    let limit = in_frames.to_f64()
+    while pos < limit {
+        let i_f = std.f64.floor(pos)
+        let i = if i_f <= 0.0f64 { 0i64 } else if i_f >= limit { in_frames_i - 1i64 } else { i_f.to_i64() }
+        let frac = (pos - i_f).to_f32()
+        for c in 0u64..ch {
+            let v = if use_cubic {
+                let y0 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i - 1i64, c)
+                let y1 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i, c)
+                let y2 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i + 1i64, c)
+                let y3 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i + 2i64, c)
+                catmull_rom(y0, y1, y2, y3, frac)
+            } else {
+                let y1 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i, c)
+                let y2 = rs_sample_at(obj.prev_frames.view_of(), prev_count, obj.pending_in.view_of(), in_frames_i, ch, i + 1i64, c)
+                y1 + (y2 - y1) * frac
+            }
+            out_samples.push(v)
+        }
+        pos += step
+    }
+    let keep = min_u64(in_frames, 2u64)
+    let keep_start = (in_frames - keep) * ch
+    let new_prev: Vec<f32> = Vec.with_capacity(keep * ch)
+    for k in keep_start..obj.pending_in.len() { new_prev.push(obj.pending_in[k]) }
+    obj.prev_frames = move new_prev
+    obj.phase = pos - limit
+    obj.pending_in = []
+    let encoded = encode_pcm_frames(out_fmt, out_samples.view_of())
+    for b in 0u64..encoded.len() { obj.pending_out_bytes.push(encoded[b]) }
+}
+
+priv fn rs_push_input(mut obj: ResamplerObj, data: [u8], timestamp: Option<i64>) -> i32 {
+    let .Some(in_fmt) = (match obj.in_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }) else {
+        return DMO_E_TYPE_NOT_SET
+    }
+    let .Some(out_fmt) = (match obj.out_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }) else {
+        return DMO_E_TYPE_NOT_SET
+    }
+    if !obj.pending_in.is_empty() || !obj.pending_out_bytes.is_empty() {
+        return DMO_E_NOTACCEPTING
+    }
+    let decoded = decode_pcm_frames(in_fmt, data)
+    let remixed = remix_channels(decoded.view_of(), in_fmt.channels, out_fmt.channels, obj.has_user_mtx, obj.user_channel_mtx.view_of())
+    obj.pending_in = move remixed
+    if timestamp is .Some(ts) { obj.next_timestamp = .Some(ts) }
+    obj.draining = false
+    rs_resample_pending(mut obj)
+    S_OK
+}
+
+priv fn rs_pull_output(
+    mut obj: ResamplerObj,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Option<i64>, i64, bool), i32> {
+    if obj.in_fmt.is_none() { return .Err(DMO_E_TYPE_NOT_SET) }
+    let .Some(out_fmt) = (match obj.out_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }) else {
+        return .Err(DMO_E_TYPE_NOT_SET)
+    }
+    if obj.pending_out_bytes.is_empty() { return .Ok(([], .None, 0i64, false)) }
+    let usable = (max_bytes / out_fmt.block_align) * out_fmt.block_align
+    let take = min_u64(usable, obj.pending_out_bytes.len())
+    let chunk = copy_slice_to_vec(obj.pending_out_bytes.view_of(), 0u64, take)
+    let rest = copy_slice_to_vec(obj.pending_out_bytes.view_of(), take, obj.pending_out_bytes.len())
+    obj.pending_out_bytes = move rest
+    let frames_out = (chunk.len() / out_fmt.block_align).cast_signed()
+    let sr = max_u32(out_fmt.sample_rate, 1u32).to_u64().cast_signed()
+    let duration_100ns = sat_mul_i64(frames_out, 10_000_000i64) / sr
+    let ts = obj.next_timestamp
+    if obj.next_timestamp is .Some(t) {
+        obj.next_timestamp = .Some(sat_add_i64(t, duration_100ns))
+    }
+    let incomplete = !obj.pending_out_bytes.is_empty()
+    .Ok((move chunk, ts, duration_100ns, incomplete))
+}
+
+priv fn mf_hr_from_dmo(hr: i32) -> i32 {
+    if hr == DMO_E_INVALIDSTREAMINDEX { return MF_E_INVALIDSTREAMNUMBER }
+    if hr == DMO_E_INVALIDTYPE || hr == DMO_E_TYPE_NOT_ACCEPTED { return MF_E_INVALIDMEDIATYPE }
+    if hr == DMO_E_TYPE_NOT_SET { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if hr == DMO_E_NOTACCEPTING { return MF_E_NOTACCEPTING }
+    if hr == DMO_E_NO_MORE_ITEMS { return MF_E_NO_MORE_TYPES }
+    if hr == S_FALSE { return MF_E_TRANSFORM_NEED_MORE_INPUT }
+    hr
+}

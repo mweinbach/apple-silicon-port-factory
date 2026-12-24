@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winegstreamer.rs and
+// crates/win32-rt/src/misc/winegstreamer/{video.rs,video/decoder.rs,video/layout.rs,video/negotiation.rs}.
+// Type order, stream attributes and negotiation follow Wine 12.0-rc2
+// dlls/winegstreamer/winegstreamer.spec and dlls/winegstreamer/video_decoder.c,
+// Copyright 2022 Rémi Bernon and 2023 Shaun Ren for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `winegstreamer.dll`: `winegstreamer_create_wm_sync_reader`,
+/// `winegstreamer_create_wma_decoder`, and `winegstreamer_create_video_decoder`
+/// (synchronous IV50 `IMFTransform`, 26 slots, delegating packet decode and
+/// pixel-format conversion to `MfCodecs3Host` IV50 decoder hooks).
+namespace win32_t3_mf_codecs_3
+
+priv const IV50_DEFAULT_RATE: u64 = (30000u64 << 32u64) | 1001u64
+priv const IV50_SQUARE_ASPECT: u64 = (1u64 << 32u64) | 1u64
+
+priv const IV50_OUTPUTS: [port_bytes.Guid; 9] = [
+    MF_VIDEO_FORMAT_YV12
+    MF_VIDEO_FORMAT_YUY2
+    MF_VIDEO_FORMAT_NV11
+    MF_VIDEO_FORMAT_NV12
+    MF_VIDEO_FORMAT_RGB32
+    MF_VIDEO_FORMAT_RGB24
+    MF_VIDEO_FORMAT_RGB565
+    MF_VIDEO_FORMAT_RGB555
+    MF_VIDEO_FORMAT_RGB8
+]
+
+@derive(Copy, Eq, Show)
+priv struct Iv50Dims {
+    width: u32
+    height: u32
+}
+
+priv fn iv50_dims_hd() -> Iv50Dims {
+    Iv50Dims { width: 1920u32, height: 1080u32 }
+}
+
+priv fn iv50_dims_new(packed: u64) -> Result<Iv50Dims, i32> {
+    let w = low_u32(packed >> 32u64)
+    let h = low_u32(packed)
+    if w == 0u32 || w > 8191u32 || h == 0u32 || h > 8191u32 {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    .Ok(Iv50Dims { width: w, height: h })
+}
+
+priv fn iv50_dims_packed(d: Iv50Dims) -> u64 {
+    (d.width.to_u64() << 32u64) | d.height.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+priv struct Iv50Layout {
+    size: Iv50Dims
+    kind: port_bytes.Guid
+    stride: i32
+    bytes: u32
+    row: u32
+    av_format: i32
+}
+
+priv fn iv50_is_yuv(kind: port_bytes.Guid) -> bool {
+    kind == MF_VIDEO_FORMAT_YV12
+        || kind == MF_VIDEO_FORMAT_YUY2
+        || kind == MF_VIDEO_FORMAT_NV11
+        || kind == MF_VIDEO_FORMAT_NV12
+}
+
+priv fn iv50_layout_new(size: Iv50Dims, kind: port_bytes.Guid, stride_opt: Option<i32>) -> Result<Iv50Layout, i32> {
+    let w = size.width
+    let h = size.height
+    let (row, av_format) = if kind == MF_VIDEO_FORMAT_YV12 {
+        (next_mult_u32(w, 2u32), 0i32)
+    } else if kind == MF_VIDEO_FORMAT_YUY2 {
+        (next_mult_u32(w, 2u32) * 2u32, 1i32)
+    } else if kind == MF_VIDEO_FORMAT_NV11 {
+        (next_mult_u32(w, 4u32), 7i32)
+    } else if kind == MF_VIDEO_FORMAT_NV12 {
+        (next_mult_u32(w, 2u32), 23i32)
+    } else if kind == MF_VIDEO_FORMAT_RGB32 {
+        (w * 4u32, 121i32)
+    } else if kind == MF_VIDEO_FORMAT_RGB24 {
+        (w * 3u32, 3i32)
+    } else if kind == MF_VIDEO_FORMAT_RGB565 {
+        (w * 2u32, 37i32)
+    } else if kind == MF_VIDEO_FORMAT_RGB555 {
+        (w * 2u32, 39i32)
+    } else if kind == MF_VIDEO_FORMAT_RGB8 {
+        (w, 20i32)
+    } else {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let yuv = iv50_is_yuv(kind)
+    let default_stride = (if yuv { row } else { next_mult_u32(row, 4u32) }).cast_signed()
+    let stride = stride_opt ?? default_stride
+    let pitch = i32_unsigned_abs(stride)
+    if pitch < row
+        || (yuv && stride < 0i32)
+        || ((kind == MF_VIDEO_FORMAT_YV12 || kind == MF_VIDEO_FORMAT_NV12) && (pitch % 2u32) != 0u32)
+        || (kind == MF_VIDEO_FORMAT_NV11 && (pitch % 4u32) != 0u32)
+    {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let total = pitch.to_u64() * h.to_u64()
+    let bytes = if kind == MF_VIDEO_FORMAT_YV12 || kind == MF_VIDEO_FORMAT_NV12 {
+        total + pitch.to_u64() * div_ceil_u32(h, 2u32).to_u64()
+    } else if kind == MF_VIDEO_FORMAT_NV11 {
+        total + total / 2u64
+    } else {
+        total
+    }
+    if bytes > 256u64 * 1024u64 * 1024u64 {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    .Ok(Iv50Layout { size, kind, stride, bytes: low_u32(bytes), row, av_format })
+}
+
+priv struct Iv50TransformObj {
+    face_va: u64
+    refs: u32
+    attributes_va: u64
+    output_attributes_va: u64
+    input_media_va: u64
+    input_rate: u64
+    input_aspect: u64
+    output_media_va: u64
+    output_layout: Iv50Layout
+    output_gen: u64
+    has_dims: bool
+    dims: Iv50Dims
+    decoder_handle: u64
+    has_pending: bool
+    pending_gen: u64
+    pending_time: Option<i64>
+    pending_duration: Option<i64>
+    draining: bool
+    delivering: bool
+}
+
+priv fn iv50_default_layout() -> Iv50Layout {
+    Iv50Layout { size: iv50_dims_hd(), kind: MF_VIDEO_FORMAT_YV12, stride: 1920i32, bytes: 0u32, row: 1920u32, av_format: 0i32 }
+}
+
+priv fn iv50_accepts(obj: Iv50TransformObj) -> bool {
+    !obj.draining && !obj.delivering && !obj.has_pending
+}
+
+priv fn wgs_drop_iv50_resources(mut state: MfCodecs3State, move obj: Iv50TransformObj) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if obj.decoder_handle != 0u64 {
+        MfCodecs3Host.iv50_decoder_close(obj.decoder_handle)
+    }
+    release_if_foreign(mut state, obj.output_media_va)
+    release_if_foreign(mut state, obj.input_media_va)
+    release_if_foreign(mut state, obj.output_attributes_va)
+    release_if_foreign(mut state, obj.attributes_va)
+}
+
+priv fn wgs_create_wma_decoder(outer_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(kind) = guest_rd_guid(iid_va) else { return E_POINTER }
+    if outer_va != 0u64 && kind != IID_IUNKNOWN { return E_NOINTERFACE }
+    write_null_out(out_va)
+    MfCodecs3Host.wmadmod_create_wine_decoder(outer_va, kind, out_va)
+}
+
+priv fn wgs_create_video_decoder(mut state: MfCodecs3State, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let (ahr1, attrs) = MfCodecs3Host.mf_create_attributes(0u32)
+    if ahr1 < 0i32 { return ahr1 }
+    if attrs == 0u64 { return E_OUTOFMEMORY }
+    let (ahr2, out_attrs) = MfCodecs3Host.mf_create_attributes(0u32)
+    if ahr2 < 0i32 || out_attrs == 0u64 {
+        let _ = com_release(mut state, attrs)
+        return if ahr2 < 0i32 { ahr2 } else { E_OUTOFMEMORY }
+    }
+    let id = alloc_id(mut state)
+    let face = alloc_com_face(mut state, IFACE_WGS_IV50, id)
+    if face == 0u64 {
+        let _ = com_release(mut state, out_attrs)
+        let _ = com_release(mut state, attrs)
+        return E_OUTOFMEMORY
+    }
+    state.wgs_iv50s.insert(id, Iv50TransformObj {
+        face_va: face
+        refs: 1u32
+        attributes_va: attrs
+        output_attributes_va: out_attrs
+        input_media_va: 0u64
+        input_rate: IV50_DEFAULT_RATE
+        input_aspect: IV50_SQUARE_ASPECT
+        output_media_va: 0u64
+        output_layout: iv50_default_layout()
+        output_gen: 0u64
+        has_dims: false
+        dims: iv50_dims_hd()
+        decoder_handle: 0u64
+        has_pending: false
+        pending_gen: 0u64
+        pending_time: .None
+        pending_duration: .None
+        draining: false
+        delivering: false
+    })
+    guest_wr_u64(out_va, face)
+    S_OK
+}
+
+priv fn iv50_subtype(mut state: MfCodecs3State, media_va: u64) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(major) = attr_get_guid(mut state, media_va, MF_MT_MAJOR_TYPE) else { return .Err(E_INVALIDARG) }
+    if major != MF_MEDIA_TYPE_VIDEO { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(sub) = attr_get_guid(mut state, media_va, MF_MT_SUBTYPE) else { return .Err(E_INVALIDARG) }
+    .Ok(sub)
+}
+
+priv fn iv50_checked_ratio(val: Option<u64>, fallback: u64) -> u64 {
+    let .Some(v) = val else { return fallback }
+    if (v >> 32u64) != 0u64 && low_u32(v) != 0u32 { v } else { fallback }
+}
+
+priv fn iv50_build_output_media(
+    mut state: MfCodecs3State,
+    layout: Iv50Layout,
+    rate: u64,
+    aspect: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let (hr, ptr) = MfCodecs3Host.mf_create_video_media_type_from_subtype(layout.kind)
+    if hr < 0i32 || ptr == 0u64 { return .Err(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+    let r1 = attr_set_u64(mut state, ptr, MF_MT_FRAME_SIZE, iv50_dims_packed(layout.size))
+    if r1 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r1) }
+    let r2 = attr_set_u64(mut state, ptr, MF_MT_FRAME_RATE, rate)
+    if r2 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r2) }
+    let r3 = attr_set_u64(mut state, ptr, MF_MT_PIXEL_ASPECT_RATIO, aspect)
+    if r3 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r3) }
+    let r4 = attr_set_u32(mut state, ptr, MF_MT_SAMPLE_SIZE, layout.bytes)
+    if r4 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r4) }
+    let r5 = attr_set_u32(mut state, ptr, MF_MT_DEFAULT_STRIDE, layout.stride.cast_unsigned())
+    if r5 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r5) }
+    let r6 = attr_set_u32(mut state, ptr, MF_MT_VIDEO_NOMINAL_RANGE, 2u32)
+    if r6 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r6) }
+    let r7 = attr_set_u32(mut state, ptr, MF_MT_INTERLACE_MODE, 7u32)
+    if r7 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r7) }
+    let r8 = attr_set_u32(mut state, ptr, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+    if r8 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r8) }
+    let r9 = attr_set_u32(mut state, ptr, MF_MT_VIDEO_ROTATION, 0u32)
+    if r9 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r9) }
+    let r10 = attr_set_u32(mut state, ptr, MF_MT_FIXED_SIZE_SAMPLES, 1u32)
+    if r10 < 0i32 { let _ = com_release(mut state, ptr); return .Err(r10) }
+
+    let area = std.bytes.Bytes.with_capacity(16u64)
+    area.push_u64_le(0u64)
+    area.push_u32_le(layout.size.width)
+    area.push_u32_le(layout.size.height)
+    let ra = attr_set_blob(mut state, ptr, MF_MT_MINIMUM_DISPLAY_APERTURE, area.view_of())
+    if ra < 0i32 { let _ = com_release(mut state, ptr); return .Err(ra) }
+    let rb = attr_set_blob(mut state, ptr, MF_MT_GEOMETRIC_APERTURE, area.view_of())
+    if rb < 0i32 { let _ = com_release(mut state, ptr); return .Err(rb) }
+
+    if layout.kind == MF_VIDEO_FORMAT_RGB8 {
+        let pal = std.bytes.Bytes.with_capacity(1024u64)
+        for v in 0u32..256u32 {
+            pal.push_byte(((v & 3u32) * 85u32).to_u8())
+            pal.push_byte((((v >> 2u32) & 7u32) * 255u32 / 7u32).to_u8())
+            pal.push_byte(((v >> 5u32) * 255u32 / 7u32).to_u8())
+            pal.push_byte(0u8)
+        }
+        let rp = attr_set_blob(mut state, ptr, MF_MT_PALETTE, pal.view_of())
+        if rp < 0i32 { let _ = com_release(mut state, ptr); return .Err(rp) }
+    }
+    .Ok(ptr)
+}
+
+priv fn wgs_iv50_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let this = a.rcx
+    let .Some(id) = lookup_face(state, this, IFACE_WGS_IV50) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_TRANSFORM {
+                if state.wgs_iv50s.remove(id) is .Some(obj) {
+                    obj.refs += 1u32
+                    state.wgs_iv50s.insert(id, move obj)
+                }
+                guest_wr_u64(a.r8, this)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(obj) = state.wgs_iv50s.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.wgs_iv50s.insert(id, move obj)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(obj) = state.wgs_iv50s.remove(id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let face = obj.face_va
+                free_com_face(mut state, face)
+                let dec = obj.decoder_handle
+                let om = obj.output_media_va
+                let im = obj.input_media_va
+                let oa = obj.output_attributes_va
+                let ia = obj.attributes_va
+                if dec != 0u64 { MfCodecs3Host.iv50_decoder_close(dec) }
+                let _ = com_release(mut state, om)
+                let _ = com_release(mut state, im)
+                let _ = com_release(mut state, oa)
+                let _ = com_release(mut state, ia)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.wgs_iv50s.insert(id, move obj)
+            r.to_u64()
+        }
+        3u32 => {
+            let omax = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || omax == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32); guest_wr_u32(a.r8, 1u32)
+            guest_wr_u32(a.r9, 1u32); guest_wr_u32(omax, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32); guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 | 9u32 | 11u32 | 12u32 | 21u32 | 22u32 => hr_to_rax(E_NOTIMPL)
+        6u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_zero(a.r8, 24u64)
+            guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let bytes = match state.wgs_iv50s.get_view(id) {
+                .Some(o) => if o.output_media_va != 0u64 { o.output_layout.bytes } else if o.has_dims { o.dims.width * o.dims.height * 4u32 } else { 0u32 }
+                .None => 0u32
+            }
+            guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE)
+            guest_wr_u32(a.r8 + 4u64, bytes)
+            guest_wr_u32(a.r8 + 8u64, 0u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let ptr = match state.wgs_iv50s.get_view(id) { .Some(o) => o.attributes_va, .None => 0u64 }
+            let _ = com_add_ref(mut state, ptr)
+            guest_wr_u64(a.rdx, ptr)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let ptr = match state.wgs_iv50s.get_view(id) { .Some(o) => o.output_attributes_va, .None => 0u64 }
+            let _ = com_add_ref(mut state, ptr)
+            guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if low_u32(a.r8) != 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let (hr, mt) = MfCodecs3Host.mf_create_video_media_type_from_subtype(MF_VIDEO_FORMAT_IV50)
+            if hr >= 0i32 { guest_wr_u64(a.r9, mt) }
+            hr_to_rax(hr)
+        }
+        14u32 => hr_to_rax(iv50_available_output(mut state, id, low_u32(a.rdx), low_u32(a.r8), a.r9))
+        15u32 => hr_to_rax(iv50_set_input(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        16u32 => hr_to_rax(iv50_set_output(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        17u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let ptr = match state.wgs_iv50s.get_view(id) { .Some(o) => o.input_media_va, .None => 0u64 }
+            if ptr == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = com_add_ref(mut state, ptr)
+            guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let ptr = match state.wgs_iv50s.get_view(id) { .Some(o) => o.output_media_va, .None => 0u64 }
+            if ptr == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = com_add_ref(mut state, ptr)
+            guest_wr_u64(a.r8, ptr)
+            hr_to_rax(S_OK)
+        }
+        19u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = state.wgs_iv50s.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.output_media_va == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, if !o.draining && !o.delivering && !o.has_pending { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let ready = match state.wgs_iv50s.get_view(id) { .Some(o) => o.has_pending, .None => false }
+            guest_wr_u32(a.rdx, if ready { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let msg = low_u32(a.rdx)
+            let param = a.r8
+            let .Some(obj) = state.wgs_iv50s.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let close_dec: u64 = 0u64
+            let hr = S_OK
+            match msg {
+                MFT_MESSAGE_COMMAND_FLUSH => {
+                    close_dec = obj.decoder_handle
+                    obj.decoder_handle = 0u64
+                    obj.has_pending = false
+                    obj.draining = false
+                    obj.delivering = false
+                }
+                MFT_MESSAGE_COMMAND_DRAIN => obj.draining = true
+                MFT_MESSAGE_NOTIFY_START_OF_STREAM => obj.draining = false
+                MFT_MESSAGE_NOTIFY_END_OF_STREAM | MFT_MESSAGE_NOTIFY_BEGIN_STREAMING | MFT_MESSAGE_NOTIFY_END_STREAMING => {}
+                MFT_MESSAGE_SET_D3D_MANAGER if param == 0u64 => {}
+                _ => hr = E_NOTIMPL
+            }
+            state.wgs_iv50s.insert(id, move obj)
+            if close_dec != 0u64 { MfCodecs3Host.iv50_decoder_close(close_dec) }
+            hr_to_rax(hr)
+        }
+        24u32 => hr_to_rax(iv50_process_input(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        25u32 => hr_to_rax(iv50_process_output(mut state, id, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn iv50_available_output(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    index: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    let (has_in, size, rate, aspect) = match state.wgs_iv50s.get_view(id) {
+        .Some(o) => (o.input_media_va != 0u64, if o.has_dims { o.dims } else { iv50_dims_hd() }, o.input_rate, o.input_aspect)
+        .None => return E_INVALIDARG
+    }
+    if !has_in { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if index >= 9u32 { return MF_E_NO_MORE_TYPES }
+    let layout = match iv50_layout_new(size, IV50_OUTPUTS[index.to_u64()], .None) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    match iv50_build_output_media(mut state, layout, rate, aspect) {
+        .Ok(mt) => { guest_wr_u64(out_va, mt); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn iv50_set_input(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    media_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if (flags & (std.u32.MAX ^ MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return E_INVALIDARG }
+    let new_has_dims = false
+    let new_dims = iv50_dims_hd()
+    let new_rate = IV50_DEFAULT_RATE
+    let new_aspect = IV50_SQUARE_ASPECT
+    if media_va != 0u64 {
+        let sub = match iv50_subtype(mut state, media_va) {
+            .Ok(g) => g
+            .Err(hr) => return hr
+        }
+        if sub != MF_VIDEO_FORMAT_IV50 { return MF_E_INVALIDMEDIATYPE }
+        if attr_get_u64(mut state, media_va, MF_MT_FRAME_SIZE) is .Some(packed) {
+            match iv50_dims_new(packed) {
+                .Ok(d) => { new_has_dims = true; new_dims = d }
+                .Err(hr) => return hr
+            }
+        }
+        if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 { return S_OK }
+        new_rate = iv50_checked_ratio(attr_get_u64(mut state, media_va, MF_MT_FRAME_RATE), IV50_DEFAULT_RATE)
+        new_aspect = iv50_checked_ratio(attr_get_u64(mut state, media_va, MF_MT_PIXEL_ASPECT_RATIO), IV50_SQUARE_ASPECT)
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 { return S_OK }
+    if media_va != 0u64 { let _ = com_add_ref(mut state, media_va) }
+    let .Some(obj) = state.wgs_iv50s.remove(id) else {
+        if media_va != 0u64 { let _ = com_release(mut state, media_va) }
+        return E_INVALIDARG
+    }
+    let old_in = obj.input_media_va
+    let old_out = obj.output_media_va
+    let old_dec = obj.decoder_handle
+    obj.input_media_va = media_va
+    obj.input_rate = new_rate
+    obj.input_aspect = new_aspect
+    obj.output_media_va = 0u64
+    obj.output_gen += 1u64
+    obj.has_dims = new_has_dims
+    obj.dims = new_dims
+    obj.decoder_handle = 0u64
+    obj.has_pending = false
+    obj.draining = false
+    obj.delivering = false
+    state.wgs_iv50s.insert(id, move obj)
+    if old_dec != 0u64 { MfCodecs3Host.iv50_decoder_close(old_dec) }
+    let _ = com_release(mut state, old_out)
+    let _ = com_release(mut state, old_in)
+    S_OK
+}
+
+priv fn iv50_set_output(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    media_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if (flags & (std.u32.MAX ^ MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return E_INVALIDARG }
+    if media_va == 0u64 {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+            let .Some(obj) = state.wgs_iv50s.remove(id) else { return E_INVALIDARG }
+            let old = obj.output_media_va
+            obj.output_media_va = 0u64
+            obj.output_gen += 1u64
+            state.wgs_iv50s.insert(id, move obj)
+            let _ = com_release(mut state, old)
+        }
+        return S_OK
+    }
+    let has_in = match state.wgs_iv50s.get_view(id) { .Some(o) => o.input_media_va != 0u64, .None => return E_INVALIDARG }
+    if !has_in { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let kind = match iv50_subtype(mut state, media_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let .Some(packed) = attr_get_u64(mut state, media_va, MF_MT_FRAME_SIZE) else { return MF_E_INVALIDMEDIATYPE }
+    let size = match iv50_dims_new(packed) {
+        .Ok(d) => d
+        .Err(_) => return MF_E_INVALIDMEDIATYPE
+    }
+    let stride_opt: Option<i32> = match attr_get_u32(mut state, media_va, MF_MT_DEFAULT_STRIDE) {
+        .Some(s) => .Some(s.cast_signed())
+        .None => .None
+    }
+    let layout = match iv50_layout_new(size, kind, stride_opt) {
+        .Ok(l) => l
+        .Err(hr) => return hr
+    }
+    if attr_get_u32(mut state, media_va, MF_MT_SAMPLE_SIZE) is .Some(b) {
+        if b < layout.bytes { return MF_E_INVALIDMEDIATYPE }
+    }
+    let .Some(obj) = state.wgs_iv50s.remove(id) else { return E_INVALIDARG }
+    if obj.input_media_va == 0u64 {
+        state.wgs_iv50s.insert(id, move obj)
+        return MF_E_TRANSFORM_TYPE_NOT_SET
+    }
+    if obj.has_dims && obj.dims != size {
+        state.wgs_iv50s.insert(id, move obj)
+        return MF_E_INVALIDMEDIATYPE
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 {
+        state.wgs_iv50s.insert(id, move obj)
+        return S_OK
+    }
+    let old = obj.output_media_va
+    obj.output_media_va = media_va
+    obj.output_layout = layout
+    obj.output_gen += 1u64
+    state.wgs_iv50s.insert(id, move obj)
+    let _ = com_add_ref(mut state, media_va)
+    let _ = com_release(mut state, old)
+    S_OK
+}
+
+priv fn iv50_process_input(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    sample_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if sample_va == 0u64 { return E_POINTER }
+    if flags != 0u32 { return E_INVALIDARG }
+    let (out_gen, layout_size) = match state.wgs_iv50s.get_view(id) {
+        .Some(o) => {
+            if o.output_media_va == 0u64 { return MF_E_TRANSFORM_TYPE_NOT_SET }
+            if o.draining || o.delivering || o.has_pending { return MF_E_NOTACCEPTING }
+            (o.output_gen, o.output_layout.size)
+        }
+        .None => return E_INVALIDARG
+    }
+    let .Some((bytes, time_opt, dur_opt)) = read_mf_sample(mut state, sample_va) else { return E_INVALIDARG }
+    if bytes.is_empty() || bytes.len() > std.i32.MAX.to_u64() { return E_INVALIDARG }
+
+    let dec = match state.wgs_iv50s.get_view(id) {
+        .Some(o) => {
+            if o.output_media_va == 0u64 || o.output_gen != out_gen { return MF_E_TRANSFORM_TYPE_NOT_SET }
+            if o.draining || o.delivering || o.has_pending { return MF_E_NOTACCEPTING }
+            o.decoder_handle
+        }
+        .None => return E_INVALIDARG
+    }
+    if dec == 0u64 {
+        let opened = match MfCodecs3Host.iv50_decoder_open(layout_size.width, layout_size.height) {
+            .Ok(h) => h
+            .Err(hr) => return hr
+        }
+        if opened == 0u64 { return E_FAIL }
+        let .Some(obj) = state.wgs_iv50s.remove(id) else {
+            MfCodecs3Host.iv50_decoder_close(opened)
+            return E_INVALIDARG
+        }
+        obj.decoder_handle = opened
+        state.wgs_iv50s.insert(id, move obj)
+        dec = opened
+    }
+    let (has_pts, pts) = match time_opt {
+        .Some(t) => (true, t)
+        .None => (false, 0i64)
+    }
+    let sub_res = MfCodecs3Host.iv50_decoder_submit(dec, bytes.view_of(), has_pts, pts)
+    match sub_res {
+        .Ok(.Some((w, h))) => {
+            let dims = match iv50_dims_new((w.to_u64() << 32u64) | h.to_u64()) {
+                .Ok(d) => d
+                .Err(hr) => {
+                    MfCodecs3Host.iv50_decoder_consume(dec)
+                    return hr
+                }
+            }
+            let .Some(obj) = state.wgs_iv50s.remove(id) else { return E_INVALIDARG }
+            obj.has_dims = true
+            obj.dims = dims
+            let num = (obj.input_rate >> 32u64).cast_signed()
+            let den = low_u32(obj.input_rate).to_u64().cast_signed()
+            let period = if num > 0i64 { (10_000_000i64 * den) / num } else { 0i64 }
+            obj.has_pending = true
+            obj.pending_gen += 1u64
+            obj.pending_time = time_opt
+            obj.pending_duration = match dur_opt { .Some(d) => .Some(d), .None => .Some(period) }
+            state.wgs_iv50s.insert(id, move obj)
+            S_OK
+        }
+        .Ok(.None) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn iv50_process_output(
+    mut state: MfCodecs3State,
+    id: u32,
+    flags: u32,
+    count: u32,
+    buffers_va: u64,
+    status_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if count != 1u32 || flags != 0u32 { return E_INVALIDARG }
+    if buffers_va == 0u64 || status_va == 0u64 { return E_POINTER }
+    let stream_id = guest_rd_u32(buffers_va) ?? 0u32
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    let sample_va = guest_rd_u64(buffers_va + 8u64) ?? 0u64
+
+    let .Some(obj) = state.wgs_iv50s.remove(id) else { return E_INVALIDARG }
+    if obj.output_media_va == 0u64 {
+        state.wgs_iv50s.insert(id, move obj)
+        return MF_E_TRANSFORM_TYPE_NOT_SET
+    }
+    guest_wr_u32(status_va, 0u32)
+    guest_wr_u32(buffers_va + 16u64, 0u32)
+    guest_wr_u64(buffers_va + 24u64, 0u64)
+    if sample_va == 0u64 {
+        state.wgs_iv50s.insert(id, move obj)
+        return E_INVALIDARG
+    }
+    if !obj.has_pending {
+        state.wgs_iv50s.insert(id, move obj)
+        return MF_E_TRANSFORM_NEED_MORE_INPUT
+    }
+    if obj.delivering {
+        state.wgs_iv50s.insert(id, move obj)
+        return MF_E_NOTACCEPTING
+    }
+    if !obj.has_dims || obj.output_layout.size != obj.dims {
+        state.wgs_iv50s.insert(id, move obj)
+        guest_wr_u32(buffers_va + 16u64, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE)
+        return MF_E_TRANSFORM_STREAM_CHANGE
+    }
+    let layout = obj.output_layout
+    let dec = obj.decoder_handle
+    let pgen = obj.pending_gen
+    let ptime = obj.pending_time
+    let pdur = obj.pending_duration
+    obj.delivering = true
+    state.wgs_iv50s.insert(id, move obj)
+
+    let rendered = match MfCodecs3Host.iv50_decoder_render(
+        dec,
+        layout.size.width,
+        layout.size.height,
+        layout.av_format,
+        layout.kind,
+        layout.stride,
+        layout.row,
+        layout.bytes,
+    ) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            if state.wgs_iv50s.remove(id) is .Some(o) {
+                if o.has_pending && o.pending_gen == pgen { o.delivering = false }
+                state.wgs_iv50s.insert(id, move o)
+            }
+            return hr
+        }
+    }
+    let io_sample = sample_va
+    let hr = write_mf_sample(mut state, mut io_sample, rendered.view_of(), ptime, pdur)
+    if state.wgs_iv50s.remove(id) is .Some(o) {
+        if o.has_pending && o.pending_gen == pgen {
+            o.delivering = false
+            if hr >= 0i32 {
+                if o.decoder_handle != 0u64 { MfCodecs3Host.iv50_decoder_consume(o.decoder_handle) }
+                o.has_pending = false
+            }
+        }
+        state.wgs_iv50s.insert(id, move o)
+    }
+    hr
+}

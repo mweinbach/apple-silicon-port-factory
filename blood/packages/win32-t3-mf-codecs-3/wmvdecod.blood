@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmvdecod.rs.
+// Ported from Wine 11.23 dlls/wmvdecod/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOT_ICES.md.
+
+/// `wmvdecod.dll`: Windows Media Video / VC-1 Decoder MFT & DMO
+/// (`CLSID_WMVDecoderMFT`), exposing dual `IMFTransform` (26 slots) and
+/// `IMediaObject` (24 slots) COM interfaces plus `IClassFactory` (5 slots).
+namespace win32_t3_mf_codecs_3
+
+priv const WMV_INPUT_SUBTYPES: [port_bytes.Guid; 9] = [
+    MF_VIDEO_FORMAT_WMV1
+    MF_VIDEO_FORMAT_WMV2
+    MF_VIDEO_FORMAT_WMV3
+    MEDIASUBTYPE_WMVP
+    MEDIASUBTYPE_WVP2
+    MEDIASUBTYPE_WMVR
+    MEDIASUBTYPE_WMVA
+    MF_VIDEO_FORMAT_WVC1
+    MEDIASUBTYPE_VC1S
+]
+
+priv const WMV_MFT_OUTPUT_SUBTYPES: [port_bytes.Guid; 11] = [
+    MF_VIDEO_FORMAT_YV12
+    MF_VIDEO_FORMAT_YUY2
+    MF_VIDEO_FORMAT_UYVY
+    MF_VIDEO_FORMAT_YVYU
+    MF_VIDEO_FORMAT_NV11
+    MF_VIDEO_FORMAT_NV12
+    MF_VIDEO_FORMAT_RGB32
+    MF_VIDEO_FORMAT_RGB24
+    MF_VIDEO_FORMAT_RGB565
+    MF_VIDEO_FORMAT_RGB555
+    MF_VIDEO_FORMAT_RGB8
+]
+
+priv const WMV_DMO_OUTPUT_SUBTYPES: [port_bytes.Guid; 11] = [
+    MF_VIDEO_FORMAT_YV12
+    MF_VIDEO_FORMAT_YUY2
+    MF_VIDEO_FORMAT_UYVY
+    MF_VIDEO_FORMAT_YVYU
+    MF_VIDEO_FORMAT_NV11
+    MF_VIDEO_FORMAT_NV12
+    MEDIASUBTYPE_RGB32
+    MEDIASUBTYPE_RGB24
+    MEDIASUBTYPE_RGB565
+    MEDIASUBTYPE_RGB555
+    MEDIASUBTYPE_RGB8
+]
+
+priv fn wmv_is_input_subtype(g: port_bytes.Guid) -> bool {
+    for i in 0u64..9u64 {
+        if WMV_INPUT_SUBTYPES[i] == g { return true }
+    }
+    false
+}
+
+priv fn wmv_is_output_subtype(g: port_bytes.Guid) -> bool {
+    for i in 0u64..11u64 {
+        if WMV_MFT_OUTPUT_SUBTYPES[i] == g || WMV_DMO_OUTPUT_SUBTYPES[i] == g { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct WmvDmoMediaTypeSaved {
+    majortype: port_bytes.Guid
+    subtype: port_bytes.Guid
+    fixed_size: u32
+    temporal_compression: u32
+    sample_size: u32
+    formattype: port_bytes.Guid
+}
+
+priv struct WmvDecoderObj {
+    mft_va: u64
+    dmo_va: u64
+    refs: u32
+    input_type_va: u64
+    output_type_va: u64
+    dmo_in: Option<WmvDmoMediaTypeSaved>
+    dmo_out: Option<WmvDmoMediaTypeSaved>
+    attributes_va: u64
+    width: u32
+    height: u32
+    frame_rate: u64
+    pixel_aspect: u64
+    max_latency: i64
+    draining: bool
+    pending_input: Vec<u64>
+}
+
+priv fn wmv_drop_resources(mut state: MfCodecs3State, move obj: WmvDecoderObj) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    for i in 0u64..obj.pending_input.len() {
+        release_if_foreign(mut state, obj.pending_input[i])
+    }
+    release_if_foreign(mut state, obj.output_type_va)
+    release_if_foreign(mut state, obj.input_type_va)
+    release_if_foreign(mut state, obj.attributes_va)
+}
+
+priv fn wmv_qi_common(mut state: MfCodecs3State, id: u32, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.wmv_decoders.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IMF_TRANSFORM {
+        obj.mft_va
+    } else if iid == IID_IMEDIA_OBJECT {
+        obj.dmo_va
+    } else {
+        state.wmv_decoders.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs += 1u32
+    state.wmv_decoders.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn wmv_add_ref(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.wmv_decoders.remove(id) else { return 0u32 }
+    obj.refs += 1u32
+    let r = obj.refs
+    state.wmv_decoders.insert(id, move obj)
+    r
+}
+
+priv fn wmv_release(mut state: MfCodecs3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.wmv_decoders.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.mft_va)
+        free_com_face(mut state, obj.dmo_va)
+        for i in 0u64..obj.pending_input.len() {
+            let _ = com_release(mut state, obj.pending_input[i])
+        }
+        let _ = com_release(mut state, obj.output_type_va)
+        let _ = com_release(mut state, obj.input_type_va)
+        let _ = com_release(mut state, obj.attributes_va)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.wmv_decoders.insert(id, move obj)
+    r
+}
+
+priv fn wmv_write_dmo_mt(
+    dst: u64,
+    major: port_bytes.Guid,
+    subtype: port_bytes.Guid,
+    saved: Option<WmvDmoMediaTypeSaved>,
+) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(dst, DMO_MT_SIZE)
+    guest_wr_guid(dst + DMO_MT_OFF_MAJOR, major)
+    guest_wr_guid(dst + DMO_MT_OFF_SUBTYPE, subtype)
+    if saved is .Some(s) {
+        guest_wr_u32(dst + DMO_MT_OFF_FIXED, s.fixed_size)
+        guest_wr_u32(dst + DMO_MT_OFF_TEMPORAL, s.temporal_compression)
+        guest_wr_u32(dst + DMO_MT_OFF_SAMPLE_SIZE, s.sample_size)
+        guest_wr_guid(dst + DMO_MT_OFF_FORMATTYPE, s.formattype)
+    }
+}
+
+priv fn wmv_read_dmo_mt(src: u64) -> WmvDmoMediaTypeSaved needs { port_guest_mem.GuestMemSys } {
+    WmvDmoMediaTypeSaved {
+        majortype: guest_rd_guid(src + DMO_MT_OFF_MAJOR) ?? GUID_ZERO
+        subtype: guest_rd_guid(src + DMO_MT_OFF_SUBTYPE) ?? GUID_ZERO
+        fixed_size: guest_rd_u32(src + DMO_MT_OFF_FIXED) ?? 0u32
+        temporal_compression: guest_rd_u32(src + DMO_MT_OFF_TEMPORAL) ?? 0u32
+        sample_size: guest_rd_u32(src + DMO_MT_OFF_SAMPLE_SIZE) ?? 0u32
+        formattype: guest_rd_guid(src + DMO_MT_OFF_FORMATTYPE) ?? GUID_ZERO
+    }
+}
+
+priv fn wmv_mft_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_WMV_MFT) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(wmv_qi_common(mut state, id, a.rdx, a.r8))
+        1u32 => wmv_add_ref(mut state, id).to_u64()
+        2u32 => wmv_release(mut state, id).to_u64()
+        3u32 => {
+            let omax = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || omax == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32); guest_wr_u32(a.r8, 1u32)
+            guest_wr_u32(a.r9, 1u32); guest_wr_u32(omax, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32); guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 | 11u32 | 12u32 | 21u32 | 22u32 => hr_to_rax(E_NOTIMPL)
+        9u32 | 10u32 => { write_null_out(a.r8); hr_to_rax(E_NOTIMPL) }
+        6u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            guest_zero(a.r8, 24u64)
+            guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let (w, h, out_mt) = match state.wmv_decoders.get_view(id) {
+                .Some(o) => (max_u32(o.width, 16u32), max_u32(o.height, 16u32), o.output_type_va)
+                .None => return hr_to_rax(E_INVALIDARG)
+            }
+            if out_mt != 0u64 { let _ = com_add_ref(mut state, out_mt) }
+            let sub = if out_mt != 0u64 {
+                let s = attr_get_guid(mut state, out_mt, MF_MT_SUBTYPE) ?? MF_VIDEO_FORMAT_YV12
+                let _ = com_release(mut state, out_mt)
+                s
+            } else {
+                MF_VIDEO_FORMAT_YV12
+            }
+            let img_sz = sat_mul32(sat_mul32(w, h), 3u32) / 2u32
+            let (chr, calc) = MfCodecs3Host.mf_calculate_image_size(sub, w, h)
+            if chr >= 0i32 { img_sz = calc }
+            guest_wr_u32(a.r8, 3u32)
+            guest_wr_u32(a.r8 + 4u64, img_sz)
+            guest_wr_u32(a.r8 + 8u64, 0u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let attrs = match state.wmv_decoders.get_view(id) { .Some(o) => o.attributes_va, .None => return hr_to_rax(E_INVALIDARG) }
+            let _ = com_add_ref(mut state, attrs)
+            guest_wr_u64(a.rdx, attrs)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let idx = low_u32(a.r8)
+            if idx >= 9u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let (hr, mt) = MfCodecs3Host.mf_create_media_type()
+            if hr < 0i32 || mt == 0u64 { return hr_to_rax(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+            let _ = attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = attr_set_guid(mut state, mt, MF_MT_SUBTYPE, WMV_INPUT_SUBTYPES[idx.to_u64()])
+            guest_wr_u64(a.r9, mt)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let (has_in, w, h, fr, par) = match state.wmv_decoders.get_view(id) {
+                .Some(o) => (o.input_type_va != 0u64, o.width, o.height, o.frame_rate, o.pixel_aspect)
+                .None => return hr_to_rax(E_INVALIDARG)
+            }
+            if !has_in { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let idx = low_u32(a.r8)
+            if idx >= 11u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let (hr, mt) = MfCodecs3Host.mf_create_media_type()
+            if hr < 0i32 || mt == 0u64 { return hr_to_rax(if hr < 0i32 { hr } else { E_OUTOFMEMORY }) }
+            let _ = attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = attr_set_guid(mut state, mt, MF_MT_SUBTYPE, WMV_MFT_OUTPUT_SUBTYPES[idx.to_u64()])
+            let _ = attr_set_u64(mut state, mt, MF_MT_FRAME_SIZE, (w.to_u64() << 32u64) | h.to_u64())
+            let _ = attr_set_u64(mut state, mt, MF_MT_FRAME_RATE, fr)
+            let _ = attr_set_u64(mut state, mt, MF_MT_PIXEL_ASPECT_RATIO, par)
+            let _ = attr_set_u32(mut state, mt, MF_MT_INTERLACE_MODE, 2u32)
+            let _ = attr_set_u32(mut state, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+            let _ = attr_set_u32(mut state, mt, MF_MT_FIXED_SIZE_SAMPLES, 1u32)
+            guest_wr_u64(a.r9, mt)
+            hr_to_rax(S_OK)
+        }
+        15u32 => hr_to_rax(wmv_mft_set_input_type(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        16u32 => hr_to_rax(wmv_mft_set_output_type(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        17u32 | 18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let src = match state.wmv_decoders.get_view(id) {
+                .Some(o) => if slot == 17u32 { o.input_type_va } else { o.output_type_va }
+                .None => return hr_to_rax(E_INVALIDARG)
+            }
+            if src == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = com_add_ref(mut state, src)
+            let res = clone_media_type(mut state, src)
+            let _ = com_release(mut state, src)
+            match res {
+                .Ok(c) => { guest_wr_u64(a.r8, c); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        19u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let f = if o.input_type_va != 0u64 && o.output_type_va != 0u64 && !o.draining { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 }
+            guest_wr_u32(a.r8, f)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let msg = low_u32(a.rdx)
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let dropped: Vec<u64> = []
+            match msg {
+                MFT_MESSAGE_COMMAND_FLUSH => {
+                    obj.draining = false
+                    dropped = move obj.pending_input
+                    obj.pending_input = []
+                }
+                MFT_MESSAGE_COMMAND_DRAIN => obj.draining = true
+                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING | MFT_MESSAGE_NOTIFY_START_OF_STREAM => obj.draining = false
+                _ => {}
+            }
+            state.wmv_decoders.insert(id, move obj)
+            for i in 0u64..dropped.len() { let _ = com_release(mut state, dropped[i]) }
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            let stream_id = low_u32(a.rdx)
+            let sample_va = a.r8
+            let flags = low_u32(a.r9)
+            if sample_va == 0u64 { return hr_to_rax(E_POINTER) }
+            if flags != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            if stream_id != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let _ = com_add_ref(mut state, sample_va)
+            let .Some(obj) = state.wmv_decoders.remove(id) else {
+                let _ = com_release(mut state, sample_va)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if obj.input_type_va == 0u64 || obj.output_type_va == 0u64 {
+                state.wmv_decoders.insert(id, move obj)
+                let _ = com_release(mut state, sample_va)
+                return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET)
+            }
+            if obj.draining || obj.pending_input.len() >= 16u64 {
+                state.wmv_decoders.insert(id, move obj)
+                let _ = com_release(mut state, sample_va)
+                return hr_to_rax(MF_E_NOTACCEPTING)
+            }
+            obj.pending_input.push(sample_va)
+            state.wmv_decoders.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        25u32 => {
+            let count = low_u32(a.r8)
+            let p_out = a.r9
+            let p_status = a.arg(4u64)
+            if p_status == 0u64 || p_out == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(p_status, 0u32)
+            if count == 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.input_type_va == 0u64 || obj.output_type_va == 0u64 {
+                state.wmv_decoders.insert(id, move obj)
+                return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET)
+            }
+            let popped: u64 = 0u64
+            if !obj.pending_input.is_empty() {
+                popped = obj.pending_input[0u64]
+                let prev_in = std.mem.replace(mut obj.pending_input, [])
+                obj.pending_input = remove_u64_at(prev_in, 0u64)
+            }
+            state.wmv_decoders.insert(id, move obj)
+            let _ = com_release(mut state, popped)
+            hr_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmv_mft_set_input_type(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    p_type: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if p_type == 0u64 {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return E_INVALIDARG }
+            let oi = obj.input_type_va
+            let oo = obj.output_type_va
+            obj.input_type_va = 0u64
+            obj.output_type_va = 0u64
+            state.wmv_decoders.insert(id, move obj)
+            let _ = com_release(mut state, oi)
+            let _ = com_release(mut state, oo)
+        }
+        return S_OK
+    }
+    let major = attr_get_guid(mut state, p_type, MF_MT_MAJOR_TYPE)
+    let sub = attr_get_guid(mut state, p_type, MF_MT_SUBTYPE)
+    let ok_sub = match sub { .Some(s) => wmv_is_input_subtype(s), .None => false }
+    if major != .Some(MF_MEDIA_TYPE_VIDEO) || !ok_sub { return MF_E_INVALIDMEDIATYPE }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 { return S_OK }
+    let fs = attr_get_u64(mut state, p_type, MF_MT_FRAME_SIZE) ?? ((640u64 << 32u64) | 480u64)
+    let fr = attr_get_u64(mut state, p_type, MF_MT_FRAME_RATE) ?? ((30u64 << 32u64) | 1u64)
+    let par = attr_get_u64(mut state, p_type, MF_MT_PIXEL_ASPECT_RATIO) ?? ((1u64 << 32u64) | 1u64)
+    let cloned = match clone_media_type(mut state, p_type) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = state.wmv_decoders.remove(id) else {
+        let _ = com_release(mut state, cloned)
+        return E_INVALIDARG
+    }
+    let old = obj.input_type_va
+    obj.width = max_u32(low_u32(fs >> 32u64), 16u32)
+    obj.height = max_u32(low_u32(fs), 16u32)
+    obj.frame_rate = fr
+    obj.pixel_aspect = par
+    obj.input_type_va = cloned
+    state.wmv_decoders.insert(id, move obj)
+    let _ = com_release(mut state, old)
+    S_OK
+}
+
+priv fn wmv_mft_set_output_type(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    p_type: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if p_type == 0u64 {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return E_INVALIDARG }
+            let old = obj.output_type_va
+            obj.output_type_va = 0u64
+            state.wmv_decoders.insert(id, move obj)
+            let _ = com_release(mut state, old)
+        }
+        return S_OK
+    }
+    let has_in = match state.wmv_decoders.get_view(id) { .Some(o) => o.input_type_va != 0u64, .None => return E_INVALIDARG }
+    if !has_in { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let major = attr_get_guid(mut state, p_type, MF_MT_MAJOR_TYPE)
+    let sub = attr_get_guid(mut state, p_type, MF_MT_SUBTYPE)
+    let ok_sub = match sub { .Some(s) => wmv_is_output_subtype(s), .None => false }
+    if major != .Some(MF_MEDIA_TYPE_VIDEO) || !ok_sub { return MF_E_INVALIDMEDIATYPE }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 { return S_OK }
+    let cloned = match clone_media_type(mut state, p_type) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = state.wmv_decoders.remove(id) else {
+        let _ = com_release(mut state, cloned)
+        return E_INVALIDARG
+    }
+    let old = obj.output_type_va
+    obj.output_type_va = cloned
+    state.wmv_decoders.insert(id, move obj)
+    let _ = com_release(mut state, old)
+    S_OK
+}
+
+priv fn wmv_dmo_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_WMV_DMO) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(wmv_qi_common(mut state, id, a.rdx, a.r8))
+        1u32 => wmv_add_ref(mut state, id).to_u64()
+        2u32 => wmv_release(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32); guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 | 5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            guest_wr_u32(a.r8, if slot == 4u32 { 1u32 } else { 3u32 })
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = low_u32(a.r8)
+            if ti >= 9u32 { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 != 0u64 { wmv_write_dmo_mt(a.r9, MF_MEDIA_TYPE_VIDEO, WMV_INPUT_SUBTYPES[ti.to_u64()], .None) }
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.dmo_in.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let ti = low_u32(a.r8)
+            if ti >= 11u32 { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 != 0u64 { wmv_write_dmo_mt(a.r9, MF_MEDIA_TYPE_VIDEO, WMV_DMO_OUTPUT_SUBTYPES[ti.to_u64()], .None) }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let pmt = a.r8
+            let flags = low_u32(a.r9)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 || pmt == 0u64 {
+                let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.dmo_in = .None
+                obj.dmo_out = .None
+                state.wmv_decoders.insert(id, move obj)
+                return hr_to_rax(S_OK)
+            }
+            let parsed = wmv_read_dmo_mt(pmt)
+            if parsed.majortype != MF_MEDIA_TYPE_VIDEO || !wmv_is_input_subtype(parsed.subtype) { return hr_to_rax(DMO_E_INVALIDTYPE) }
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.dmo_in = .Some(parsed)
+                state.wmv_decoders.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let pmt = a.r8
+            let flags = low_u32(a.r9)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 || pmt == 0u64 {
+                let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.dmo_out = .None
+                state.wmv_decoders.insert(id, move obj)
+                return hr_to_rax(S_OK)
+            }
+            let .Some(ov) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if ov.dmo_in.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let parsed = wmv_read_dmo_mt(pmt)
+            if parsed.majortype != MF_MEDIA_TYPE_VIDEO || !wmv_is_output_subtype(parsed.subtype) { return hr_to_rax(DMO_E_INVALIDTYPE) }
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+                obj.dmo_out = .Some(parsed)
+                state.wmv_decoders.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        10u32 | 11u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let saved_opt = if slot == 10u32 { o.dmo_in } else { o.dmo_out }
+            let .Some(s) = saved_opt else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            wmv_write_dmo_mt(a.r8, s.majortype, s.subtype, .Some(s))
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            let p_align = a.arg(4u64)
+            if a.r8 == 0u64 || a.r9 == 0u64 || p_align == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.dmo_in.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, 1u32); guest_wr_u32(a.r9, 0u32); guest_wr_u32(p_align, 1u32)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.dmo_out.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let sz = sat_mul32(sat_mul32(o.width, o.height), 3u32) / 2u32
+            guest_wr_u32(a.r8, max_u32(sz, 1u32)); guest_wr_u32(a.r9, 1u32)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            guest_wr_i64(a.r8, o.max_latency)
+            hr_to_rax(S_OK)
+        }
+        15u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.max_latency = a.r8.cast_signed()
+            state.wmv_decoders.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            let .Some(obj) = state.wmv_decoders.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.draining = false
+            let dropped = move obj.pending_input
+            obj.pending_input = []
+            state.wmv_decoders.insert(id, move obj)
+            for i in 0u64..dropped.len() { let _ = com_release(mut state, dropped[i]) }
+            hr_to_rax(S_OK)
+        }
+        17u32 => hr_to_rax(if low_u32(a.rdx) == 0u32 { S_OK } else { DMO_E_INVALIDSTREAMINDEX })
+        18u32 | 19u32 | 23u32 => hr_to_rax(S_OK)
+        20u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            guest_wr_u32(a.r8, if o.dmo_in.is_some() && o.dmo_out.is_some() && !o.draining { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.dmo_in.is_none() || o.dmo_out.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            if o.draining { return hr_to_rax(DMO_E_NOTACCEPTING) }
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let c_out = low_u32(a.r8)
+            let p_bufs = a.r9
+            let p_status = a.arg(4u64)
+            if p_status == 0u64 || (c_out > 0u32 && p_bufs == 0u64) { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(p_status, 0u32)
+            let .Some(o) = state.wmv_decoders.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.dmo_in.is_none() || o.dmo_out.is_none() { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            hr_to_rax(S_FALSE)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmv_create_decoder(mut state: MfCodecs3State, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let (hr, attrs) = MfCodecs3Host.mf_create_attributes(4u32)
+    if hr < 0i32 || attrs == 0u64 { return if hr < 0i32 { hr } else { E_OUTOFMEMORY } }
+    let _ = attr_set_u32(mut state, attrs, MF_SA_D3D_AWARE, 1u32)
+    let _ = attr_set_u32(mut state, attrs, MF_SA_D3D11_AWARE, 1u32)
+    let id = alloc_id(mut state)
+    let mft_va = alloc_com_face(mut state, IFACE_WMV_MFT, id)
+    let dmo_va = alloc_com_face(mut state, IFACE_WMV_DMO, id)
+    if mft_va == 0u64 || dmo_va == 0u64 {
+        free_com_face(mut state, mft_va)
+        free_com_face(mut state, dmo_va)
+        let _ = com_release(mut state, attrs)
+        return E_OUTOFMEMORY
+    }
+    state.wmv_decoders.insert(id, WmvDecoderObj {
+        mft_va
+        dmo_va
+        refs: 1u32
+        input_type_va: 0u64
+        output_type_va: 0u64
+        dmo_in: .None
+        dmo_out: .None
+        attributes_va: attrs
+        width: 640u32
+        height: 480u32
+        frame_rate: (30u64 << 32u64) | 1u64
+        pixel_aspect: (1u64 << 32u64) | 1u64
+        max_latency: 0i64
+        draining: false
+        pending_input: []
+    })
+    let qhr = wmv_qi_common(mut state, id, riid_va, ppv)
+    let _ = wmv_release(mut state, id)
+    qhr
+}
+
+priv fn wmv_cf_dispatch(mut state: MfCodecs3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_WMV_CF) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+                if state.wmv_class_factories.lookup(id) is .Some(cf) {
+                    state.wmv_class_factories.insert(id, SimpleRefObj { face_va: cf.face_va, refs: cf.refs + 1u32 })
+                }
+                guest_wr_u64(a.r8, a.rcx)
+                return hr_to_rax(S_OK)
+            }
+            hr_to_rax(E_NOINTERFACE)
+        }
+        1u32 => {
+            let .Some(cf) = state.wmv_class_factories.lookup(id) else { return 0u64 }
+            state.wmv_class_factories.insert(id, SimpleRefObj { face_va: cf.face_va, refs: cf.refs + 1u32 })
+            (cf.refs + 1u32).to_u64()
+        }
+        2u32 => {
+            let .Some(cf) = state.wmv_class_factories.lookup(id) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                let _ = state.wmv_class_factories.remove(id)
+                free_com_face(mut state, cf.face_va)
+                return 0u64
+            }
+            state.wmv_class_factories.insert(id, SimpleRefObj { face_va: cf.face_va, refs: cf.refs - 1u32 })
+            (cf.refs - 1u32).to_u64()
+        }
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            hr_to_rax(wmv_create_decoder(mut state, a.r8, a.r9))
+        }
+        4u32 => {
+            if low_u32(a.rdx) != 0u32 {
+                state.wmv_server_locks = sat_add64(state.wmv_server_locks, 1u64)
+            } else {
+                state.wmv_server_locks = sat_sub64(state.wmv_server_locks, 1u64)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmv_dll_can_unload_now(state: MfCodecs3State) -> i32 {
+    if state.wmv_server_locks == 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn wmv_dll_get_class_object(
+    mut state: MfCodecs3State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_WMV_DECODER_MFT { return CLASS_E_CLASSNOTAVAILABLE }
+    let id = alloc_id(mut state)
+    let face = alloc_com_face(mut state, IFACE_WMV_CF, id)
+    if face == 0u64 { return E_OUTOFMEMORY }
+    state.wmv_class_factories.insert(id, SimpleRefObj { face_va: face, refs: 1u32 })
+    let hr = com_call_hr(mut state, face, 0u32, riid, ppv, 0u64)
+    let _ = com_release(mut state, face)
+    hr
+}

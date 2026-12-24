@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/evr.rs and crates/win32-rt/src/d3d11/sm5.rs.
+// Format initialization and DXVA packing adapted from Wine 12.0-rc2,
+// dlls/mfplat/mediatype.c (Copyright 2017 Alistair Leslie-Hughes,
+// LGPL-2.1-or-later), include/mfobjects.idl and include/dxva2api.idl.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `evr.dll` stateless video format, DXVA2 color info, and IEEE-754 FP16 array
+/// conversion exports (`MFInitVideoFormat_RGB`, `MFConvertColorInfoToDXVA`,
+/// `MFConvertColorInfoFromDXVA`, `MFGetUncompressedVideoFormat`,
+/// `MFConvertFromFP16Array`, `MFConvertToFP16Array`, `MFIsFormatYUV`).
+namespace win32_t3_mf_codecs_3
+
+priv fn mf_init_video_format_rgb(
+    format_va: u64,
+    width: u32,
+    height: u32,
+    d3d_format: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if format_va == 0u64 { return E_INVALIDARG }
+    let surface = if d3d_format == 0u32 { D3DFMT_X8R8G8B8 } else { d3d_format }
+    let transfer = match surface {
+        D3DFMT_X8R8G8B8 | D3DFMT_R8G8B8 | D3DFMT_A8R8G8B8 | D3DFMT_R5G6B5
+        | D3DFMT_X1R5G5B5 | D3DFMT_A2B10G10R10 | D3DFMT_A2R10G10B10 | D3DFMT_P8 => 7u32
+        _ => 1u32
+    }
+    guest_zero(format_va, VF_SIZE)
+    guest_wr_u32(format_va + VF_OFF_SIZE, low_u32(VF_SIZE))
+    guest_wr_u32(format_va + VF_OFF_WIDTH, width)
+    guest_wr_u32(format_va + VF_OFF_HEIGHT, height)
+    guest_wr_u32(format_va + VF_OFF_ASPECT_X, 1u32)
+    guest_wr_u32(format_va + VF_OFF_ASPECT_Y, 1u32)
+    guest_wr_u32(format_va + VF_OFF_INTERLACE, 2u32)
+    guest_wr_u32(format_va + VF_OFF_TRANSFER, transfer)
+    guest_wr_u32(format_va + VF_OFF_PRIMARIES, 2u32)
+    guest_wr_u32(format_va + VF_OFF_LIGHTING, 2u32)
+    guest_wr_u32(format_va + VF_OFF_FPS_NUM, 60u32)
+    guest_wr_u32(format_va + VF_OFF_FPS_DEN, 1u32)
+    guest_wr_u32(format_va + VF_OFF_NOMINAL_RANGE, 1u32)
+    guest_wr_u32(format_va + VF_OFF_GEOMETRIC + 8u64, width)
+    guest_wr_u32(format_va + VF_OFF_GEOMETRIC + 12u64, height)
+    guest_wr_u32(format_va + VF_OFF_MINIMUM + 8u64, width)
+    guest_wr_u32(format_va + VF_OFF_MINIMUM + 12u64, height)
+    guest_wr_guid(format_va + VF_OFF_SUBTYPE, mediatype_guid(surface))
+    guest_wr_u32(format_va + VF_OFF_SURFACE, surface)
+    S_OK
+}
+
+priv fn mf_convert_color_info_to_dxva(dxva_va: u64, format_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dxva_va == 0u64 || format_va == 0u64 { return E_POINTER }
+    let interlace = guest_rd_u32(format_va + VF_OFF_INTERLACE) ?? 0u32
+    let sample = if interlace == 7u32 { 3u32 } else { interlace & 0xFFu32 }
+    let chroma = guest_rd_u32(format_va + VF_OFF_CHROMA) ?? 0u32
+    let nominal = guest_rd_u32(format_va + VF_OFF_NOMINAL_RANGE) ?? 0u32
+    let matrix = guest_rd_u32(format_va + VF_OFF_MATRIX) ?? 0u32
+    let lighting = guest_rd_u32(format_va + VF_OFF_LIGHTING) ?? 0u32
+    let primaries = guest_rd_u32(format_va + VF_OFF_PRIMARIES) ?? 0u32
+    let transfer = guest_rd_u32(format_va + VF_OFF_TRANSFER) ?? 0u32
+    let color = sample
+        | ((chroma & 0xFu32) << 8u32)
+        | ((nominal & 0x7u32) << 12u32)
+        | ((matrix & 0x7u32) << 15u32)
+        | ((lighting & 0xFu32) << 18u32)
+        | ((primaries & 0x1Fu32) << 22u32)
+        | ((transfer & 0x1Fu32) << 27u32)
+    guest_wr_u32(dxva_va, color)
+    S_OK
+}
+
+priv fn mf_convert_color_info_from_dxva(format_va: u64, dxva: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if format_va == 0u64 { return E_POINTER }
+    guest_wr_u32(format_va + VF_OFF_CHROMA, (dxva >> 8u32) & 0xFu32)
+    guest_wr_u32(format_va + VF_OFF_NOMINAL_RANGE, (dxva >> 12u32) & 0x7u32)
+    guest_wr_u32(format_va + VF_OFF_MATRIX, (dxva >> 15u32) & 0x7u32)
+    guest_wr_u32(format_va + VF_OFF_LIGHTING, (dxva >> 18u32) & 0xFu32)
+    guest_wr_u32(format_va + VF_OFF_PRIMARIES, (dxva >> 22u32) & 0x1Fu32)
+    guest_wr_u32(format_va + VF_OFF_TRANSFER, dxva >> 27u32)
+    S_OK
+}
+
+priv fn mf_get_uncompressed_video_format(format_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if format_va == 0u64 { return 0u32 }
+    let .Some(subtype) = guest_rd_guid(format_va + VF_OFF_SUBTYPE) else { return 0u32 }
+    if is_uncompressed_video_format(subtype) { subtype.data1 } else { 0u32 }
+}
+
+priv fn mf_is_format_yuv(format: u32) -> i32 {
+    if is_yuv_fourcc(format) { TRUE } else { FALSE }
+}
+
+/// Convert IEEE-754 binary16 bits to binary32 bits (matches `d3d11::sm5::f16_to_f32`).
+pub fn f16_to_f32_bits(h: u16) -> u32 {
+    let sign = (h & 0x8000u16).to_u32() << 16u32
+    let exp = ((h >> 10u16) & 0x1Fu16).to_u32()
+    let frac = (h & 0x03FFu16).to_u32()
+    if exp == 0u32 {
+        if frac == 0u32 { return sign }
+        let e: u32 = 127u32 - 14u32
+        let m = frac
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1u32
+            e -= 1u32
+        }
+        m = m & 0x03FFu32
+        return sign | (e << 23u32) | (m << 13u32)
+    }
+    if exp == 31u32 {
+        return sign | 0x7F80_0000u32 | (frac << 13u32)
+    }
+    sign | ((exp + 112u32) << 23u32) | (frac << 13u32)
+}
+
+/// Convert IEEE-754 binary32 bits to binary16 bits with round-to-nearest ties-to-even,
+/// independent of host FPCR rounding mode / FTZ, preserving non-zero NaN payloads.
+pub fn f32_bits_to_f16(bits: u32) -> u16 {
+    let sign = low_u16((bits >> 16u32).to_u64() & 0x8000u64)
+    let exp = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x007F_FFFFu32
+    if exp == 255u32 && frac != 0u32 {
+        let payload = low_u16((frac >> 13u32).to_u64())
+        return sign | 0x7C00u16 | (if payload == 0u16 { 1u16 } else { payload })
+    }
+    if exp >= 143u32 {
+        return sign | 0x7C00u16
+    }
+    let (mantissa, shift) = if exp >= 113u32 {
+        (((exp - 112u32) << 23u32) | frac, 13u32)
+    } else if exp >= 102u32 {
+        (0x0080_0000u32 | frac, 126u32 - exp)
+    } else {
+        return sign
+    }
+    let half = 1u32 << (shift - 1u32)
+    let retained = mantissa >> shift
+    let discarded = mantissa & ((half << 1u32) - 1u32)
+    let up = discarded > half || (discarded == half && (retained & 1u32) != 0u32)
+    let inc: u16 = if up { 1u16 } else { 0u16 }
+    sign | (low_u16(retained.to_u64()) + inc)
+}
+
+priv fn mf_convert_from_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return E_POINTER }
+    let n = count.to_u64()
+    if checked_add64(dst, 4u64 * n).is_none() || checked_add64(src, 2u64 * n).is_none() {
+        return E_INVALIDARG
+    }
+    let split = min_u64(sat_sub64(src, dst) / 2u64, n)
+    for i in 0u64..split {
+        let h = guest_rd_u16(src + i * 2u64) ?? 0u16
+        guest_wr_u32(dst + i * 4u64, f16_to_f32_bits(h))
+    }
+    let rem = n - split
+    for k in 0u64..rem {
+        let i = n - 1u64 - k
+        let h = guest_rd_u16(src + i * 2u64) ?? 0u16
+        guest_wr_u32(dst + i * 4u64, f16_to_f32_bits(h))
+    }
+    S_OK
+}
+
+priv fn mf_convert_to_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return E_POINTER }
+    let n = count.to_u64()
+    if checked_add64(dst, 2u64 * n).is_none() || checked_add64(src, 4u64 * n).is_none() {
+        return E_INVALIDARG
+    }
+    let diff = sat_sub64(dst, src)
+    let ceil_half = (diff / 2u64) + (diff & 1u64)
+    let split = min_u64(ceil_half, n)
+    for k in 0u64..split {
+        let i = split - 1u64 - k
+        let bits = guest_rd_u32(src + i * 4u64) ?? 0u32
+        guest_wr_u16(dst + i * 2u64, f32_bits_to_f16(bits))
+    }
+    for i in split..n {
+        let bits = guest_rd_u32(src + i * 4u64) ?? 0u32
+        guest_wr_u16(dst + i * 2u64, f32_bits_to_f16(bits))
+    }
+    S_OK
+}

@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs, evr/retail.rs, and winegstreamer/video/*.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Uniform Win64 ABI dispatch entry points for all `74` concrete `.FnPtr`
+/// primary exports and all `41` internal COM vtable interfaces of
+/// `win32_t3_mf_codecs_3` (slot `0x95`, `0xFFFF_4000_9500_0000`).
+namespace win32_t3_mf_codecs_3
+
+priv fn dispatch_primary(
+    mut state: MfCodecs3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    match id {
+        // evr.dll (0..15)
+        0u32 => .Some(hr_to_rax(mf_convert_color_info_from_dxva(a.rcx, low_u32(a.rdx))))
+        1u32 => .Some(hr_to_rax(mf_convert_color_info_to_dxva(a.rcx, a.rdx)))
+        2u32 => .Some(hr_to_rax(mf_convert_from_fp16_array(a.rcx, a.rdx, low_u32(a.r8))))
+        3u32 => .Some(hr_to_rax(mf_convert_to_fp16_array(a.rcx, a.rdx, low_u32(a.r8))))
+        4u32 => .Some(hr_to_rax(E_FAIL)) // MFCreateVideoMediaTypeFromBitMapInfoHeader
+        5u32 => .Some(hr_to_rax(MfCodecs3Host.mf_create_video_media_type_from_vih2(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        6u32 => .Some(hr_to_rax(mf_create_video_mixer(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        7u32 => .Some(hr_to_rax(mf_create_video_mixer_and_presenter(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        8u32 => .Some(hr_to_rax(mf_create_video_presenter(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        9u32 => .Some(hr_to_rax(mf_create_video_presenter2(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        10u32 => .Some(hr_to_rax(MfCodecs3Host.mf_create_video_sample_allocator(a.rcx, a.rdx)))
+        11u32 => .Some(hr_to_rax(mf_create_video_sample_from_surface(mut state, a.rcx, a.rdx)))
+        12u32 => .Some(mf_get_uncompressed_video_format(a.rcx).to_u64())
+        13u32 => .Some(hr_to_rax(mf_init_video_format_rgb(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))))
+        14u32 => .Some(hr_to_rax(mf_is_format_yuv(low_u32(a.rcx))))
+        // mfmediaengine.dll (15..18)
+        15u32 => .Some(hr_to_rax(me_dll_can_unload_now(state)))
+        16u32 => .Some(hr_to_rax(me_dll_get_activation_factory(a.rcx, a.rdx)))
+        17u32 => .Some(hr_to_rax(me_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        // mfplay.dll (18..24)
+        18u32 => .Some(hr_to_rax(mfp_dll_can_unload_now(state)))
+        19u32 => .Some(hr_to_rax(mfp_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        20u32 => .Some(hr_to_rax(S_OK))
+        21u32 => .Some(hr_to_rax(S_OK))
+        22u32 => .Some(hr_to_rax(mfp_create_media_player(mut state, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64))))
+        23u32 => .Some(hr_to_rax(mfp_create_media_player(mut state, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(6u64))))
+        // resampledmo.dll (24..28)
+        24u32 => .Some(hr_to_rax(rs_dll_can_unload_now(state)))
+        25u32 => .Some(hr_to_rax(rs_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        26u32 => .Some(hr_to_rax(rs_dll_register_server()))
+        27u32 => .Some(hr_to_rax(rs_dll_unregister_server()))
+        // winegstreamer.dll (28..31)
+        28u32 => .Some(hr_to_rax(wgs_create_video_decoder(mut state, a.rcx)))
+        29u32 => .Some(hr_to_rax(MfCodecs3Host.wmvcore_create_wine_sync_reader(a.rcx, a.rdx)))
+        30u32 => .Some(hr_to_rax(wgs_create_wma_decoder(a.rcx, a.rdx, a.r8)))
+        // wmasf.dll (31..70)
+        31u32 => .Some(asf_add_pres_delta(a.rcx, a.rdx.cast_signed()))
+        32u32 => .Some(asf_add_send_delta(low_u32(a.rcx), low_u32(a.rdx).cast_signed()).to_u64())
+        33u32 => .Some(wrap_sub64(a.rcx, a.rdx))
+        34u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        35u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        36u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        37u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        38u32 => { write_null_out(a.rdx); .Some(hr_to_rax(E_NOTIMPL)) }
+        39u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        40u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        41u32 => .Some(hr_to_rax(asf_get_header_object(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        42u32 => .Some(hr_to_rax(asf_get_root_object(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        43u32 => .Some(hr_to_rax(asf_get_stream_properties_object(a.rcx, low_u32(a.rdx), low_u16(a.r8), a.r9, a.arg(4u64))))
+        44u32 => .Some(hr_to_rax(asf_guid_from_codec_id(low_u32(a.rcx), a.rdx)))
+        45u32 => .Some(hr_to_rax(asf_guid_to_codec_id(a.rcx, a.rdx)))
+        46u32 => .Some(hr_to_rax(E_NOTIMPL))
+        47u32 => .Some(hr_to_rax(asf_get_header_object(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        48u32 => .Some(hr_to_rax(asf_get_root_object(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        49u32 => .Some(hr_to_rax(asf_get_stream_properties_object(a.rcx, low_u32(a.rdx), low_u16(a.r8), a.r9, a.arg(4u64))))
+        50u32 => .Some(hr_to_rax(asf_get_time_base(a.rcx)))
+        51u32 => .Some(sat_mul_i64(a.rcx.cast_signed(), 10_000i64).cast_unsigned())
+        52u32 => .Some(asf_add_pres_delta(a.rcx, low_u32(a.rdx).cast_signed().to_i64()))
+        53u32 => .Some(low_u32(wrap_sub64(a.rcx, a.rdx)).to_u64())
+        54u32 => .Some(low_u32(sat_sub64(a.rcx, a.rdx)).to_u64())
+        55u32 => .Some(sat_mul64(sat_sub64(a.rcx, a.rdx), 10_000u64))
+        56u32 => .Some(hr_to_rax(asf_read_header_from_file(a.rcx, a.rdx, a.r8)))
+        57u32 => .Some(hr_to_rax(E_NOTIMPL))
+        58u32 => .Some(sat_add64(low_u32(a.rcx).to_u64(), a.rdx))
+        59u32 => .Some(sat_mul64(low_u32(a.rcx).to_u64(), 10_000u64))
+        60u32 => .Some(hr_to_rax(E_NOTIMPL))
+        61u32 => .Some((a.rcx.cast_signed() / 10_000i64).cast_unsigned())
+        62u32 => .Some(sat_add64(a.rcx / 10_000u64, a.rdx))
+        63u32 => .Some(low_u32(a.rcx / 10_000u64).to_u64())
+        64u32 => .Some(hr_to_rax(E_NOTIMPL))
+        65u32 => { write_null_out(a.rcx); .Some(hr_to_rax(E_NOTIMPL)) }
+        66u32 => .Some(hr_to_rax(S_OK))
+        67u32 => .Some(hr_to_rax(mfp_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        68u32 => .Some(hr_to_rax(S_OK))
+        69u32 => .Some(hr_to_rax(S_OK))
+        // wmvdecod.dll (70..74)
+        70u32 => .Some(hr_to_rax(wmv_dll_can_unload_now(state)))
+        71u32 => .Some(hr_to_rax(wmv_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        72u32 => .Some(hr_to_rax(S_OK))
+        73u32 => .Some(hr_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_face_slot(
+    mut state: MfCodecs3State,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return ret_hr(E_INVALIDARG) }
+    match iface {
+        IFACE_EVR_VSAMPLE => ret_u64(evr_sample_dispatch(mut state, slot, a))
+        IFACE_EVR_DESIRED => ret_u64(evr_desired_dispatch(mut state, slot, a))
+        IFACE_EVR_TRACKED => ret_u64(evr_tracked_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES => ret_u64(evr_pres_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES_VDC => ret_u64(evr_vdc_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES_SVC => ret_u64(evr_pres_svc_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES_CLI => ret_u64(evr_pres_cli_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES_DEVID => ret_u64(evr_pres_devid_dispatch(mut state, slot, a))
+        IFACE_EVR_MIX_MFT => ret_u64(evr_mix_mft_dispatch(mut state, slot, a))
+        IFACE_EVR_MIX_CTRL => ret_u64(evr_mix_ctrl_dispatch(mut state, slot, a))
+        IFACE_EVR_MIX_SVC => ret_u64(evr_mix_svc_dispatch(mut state, slot, a))
+        IFACE_EVR_MIX_CLI => ret_u64(evr_mix_cli_dispatch(mut state, slot, a))
+        IFACE_EVR_MIX_DEVID => ret_u64(evr_mix_devid_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_UNK => ret_u64(evr_pres2_unk_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2 => ret_u64(evr_pres2_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_VDC => ret_u64(evr_pres2_vdc_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_SVC => ret_u64(evr_pres2_svc_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_CLI => ret_u64(evr_pres2_cli_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_DEVID => ret_u64(evr_pres2_devid_dispatch(mut state, slot, a))
+        IFACE_EVR_PRES2_STATS => ret_u64(evr_pres2_stats_dispatch(mut state, slot, a))
+        IFACE_ME_ERR => ret_u64(me_err_dispatch(mut state, slot, a))
+        IFACE_ME_TR => ret_u64(me_tr_dispatch(mut state, slot, a))
+        IFACE_ME_ENGINE => me_engine_dispatch(mut state, slot, a)
+        IFACE_ME_GS => ret_u64(me_gs_dispatch(mut state, slot, a))
+        IFACE_ME_EP => ret_u64(me_ep_dispatch(mut state, slot, a))
+        IFACE_ME_FAC => ret_u64(me_fac_dispatch(mut state, slot, a))
+        IFACE_ME_CF => ret_u64(me_cf_dispatch(mut state, slot, a))
+        IFACE_MFP_ITEM => ret_u64(mfp_item_dispatch(mut state, slot, a))
+        IFACE_MFP_PLAYER => ret_u64(mfp_player_dispatch(mut state, slot, a))
+        IFACE_MFP_PS => ret_u64(mfp_ps_dispatch(mut state, slot, a))
+        IFACE_RS_UNK => ret_u64(rs_unk_dispatch(mut state, slot, a))
+        IFACE_RS_MFT => ret_u64(rs_mft_dispatch(mut state, slot, a))
+        IFACE_RS_DMO => ret_u64(rs_dmo_dispatch(mut state, slot, a))
+        IFACE_RS_BAG => ret_u64(rs_bag_dispatch(mut state, slot, a))
+        IFACE_RS_STORE => ret_u64(rs_store_dispatch(mut state, slot, a))
+        IFACE_RS_PROPS => ret_u64(rs_props_dispatch(mut state, slot, a))
+        IFACE_RS_CF => ret_u64(rs_cf_dispatch(mut state, slot, a))
+        IFACE_WGS_IV50 => ret_u64(wgs_iv50_dispatch(mut state, slot, a))
+        IFACE_WMV_MFT => ret_u64(wmv_mft_dispatch(mut state, slot, a))
+        IFACE_WMV_DMO => ret_u64(wmv_dmo_dispatch(mut state, slot, a))
+        IFACE_WMV_CF => ret_u64(wmv_cf_dispatch(mut state, slot, a))
+        _ => ret_hr(E_NOTIMPL)
+    }
+}
+
+/// Dispatch primary export slot `id` (`0..74`) with active `MfCodecs3Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: MfCodecs3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
+/// Dispatch primary export slot `id` (`0..74`) under `MfCodecs3Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs3Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA at `(base, stride)` or internal COM vtable token
+/// with active `MfCodecs3Host`, preserving `XMM0` return values via `DispatchResult`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfCodecs3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        if dispatch_primary(mut state, id, a) is .Some(rax) {
+            return .Some(ret_u64(rax))
+        }
+        return .None
+    }
+    if decode_vtable_va(va) is .Some(t) {
+        return .Some(dispatch_com_face_slot(mut state, t.iface, t.slot, a))
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` under fail-closed `MfCodecs3Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: MfCodecs3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs3Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `MfCodecs3Host`.
+pub fn dispatch_va_with_host(
+    mut state: MfCodecs3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `MfCodecs3Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: MfCodecs3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs3Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: MfCodecs3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: MfCodecs3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using active `MfCodecs3Host`,
+/// writing `XMM0` when `returns_xmm0` is true or `RAX` otherwise.
+pub fn dispatch_context_with_host(
+    mut state: MfCodecs3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(res) = dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` under `MfCodecs3Host.Unavailable`.
+pub fn dispatch_context(
+    mut state: MfCodecs3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { MfCodecs3Host.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}

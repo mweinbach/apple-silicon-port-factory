@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmasf.rs.
+// Ported from Wine 11.23 dlls/wmasf/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wmasf.dll`: Windows Media Advanced Systems Format (ASF) header, object,
+/// codec-ID, and timestamp conversion helpers, plus reusable pure-Blood
+/// `parse_asf_header_size`, `parse_asf_header`, and `build_asf_header_bytes`.
+namespace win32_t3_mf_codecs_3
+
+/// Minimum size of an ASF Header Object (16-byte GUID + 8-byte size + 4-byte count + 2 reserved).
+pub const ASF_MIN_HEADER_SIZE: u64 = 30u64
+/// Size of a generic ASF object header (16-byte GUID + 8-byte little-endian size).
+pub const ASF_OBJECT_HEADER_SIZE: u64 = 24u64
+
+/// Parsed stream summary from an ASF Stream Properties Object.
+@derive(Eq, Show)
+pub struct AsfStreamInfo {
+    pub stream_number: u16
+    pub stream_type: port_bytes.Guid
+    pub type_specific_data: Vec<u8>
+}
+
+/// Parsed ASF Header Object summary shared with `wmvcore` / `mfasfsrcsnk` callers.
+@derive(Eq, Show)
+pub struct AsfHeaderInfo {
+    pub header_size: u64
+    pub file_id: port_bytes.Guid
+    pub file_size: u64
+    pub data_packets_count: u64
+    pub play_duration_100ns: u64
+    pub send_duration_100ns: u64
+    pub preroll_ms: u64
+    pub flags: u32
+    pub min_packet_size: u32
+    pub max_packet_size: u32
+    pub max_bitrate: u32
+    pub is_protected: bool
+    pub title: str
+    pub author: str
+    pub copyright: str
+    pub description: str
+    pub rating: str
+    pub streams: Vec<AsfStreamInfo>
+}
+
+priv fn asf_read_guid_slice(data: [u8], off: u64) -> Option<port_bytes.Guid> {
+    if off > data.len() || data.len() - off < 16u64 { return .None }
+    (try port_bytes.Guid.from_le_slice(data[off..off + 16u64])).ok()
+}
+
+priv fn asf_decode_utf16_le(data: [u8], off: u64, len: u64) -> str {
+    if off > data.len() || data.len() - off < len || len < 2u64 { return "" }
+    let end = off
+    let limit = off + (len & (std.u64.MAX ^ 1u64))
+    while end + 2u64 <= limit {
+        if data[end] == 0u8 && data[end + 1u64] == 0u8 { break }
+        end += 2u64
+    }
+    if end == off { return "" }
+    (try win32_rt_base.utf16le_to_utf8_lossy(data[off..end])).ok() ?? ""
+}
+
+/// Inspect the leading 30 bytes of an ASF Header Object and return its total size.
+pub fn parse_asf_header_size(data: [u8]) -> Result<u64, i32> {
+    if data.len() < ASF_MIN_HEADER_SIZE { return .Err(MF_E_ASF_PARSINGINCOMPLETE) }
+    let .Some(obj_id) = asf_read_guid_slice(data, 0u64) else { return .Err(MF_E_ASF_PARSINGINCOMPLETE) }
+    if obj_id != ASF_HEADER_OBJECT { return .Err(MF_E_ASF_INVALIDDATA) }
+    let sz = std.bytes.load_u64_le(data, 16u64)
+    if sz < ASF_MIN_HEADER_SIZE { return .Err(MF_E_ASF_INVALIDDATA) }
+    .Ok(sz)
+}
+
+/// Parse an ASF Header Object (30-byte header + child objects) from raw bytes.
+pub fn parse_asf_header(data: [u8]) -> Result<AsfHeaderInfo, i32> {
+    let header_size = match parse_asf_header_size(data) {
+        .Ok(sz) => sz
+        .Err(hr) => return .Err(hr)
+    }
+    let num_objects = std.bytes.load_u32_le(data, 24u64)
+    let available = min_u64(header_size, data.len())
+    let info = AsfHeaderInfo {
+        header_size
+        file_id: GUID_ZERO
+        file_size: 0u64
+        data_packets_count: 0u64
+        play_duration_100ns: 0u64
+        send_duration_100ns: 0u64
+        preroll_ms: 0u64
+        flags: 0u32
+        min_packet_size: 0u32
+        max_packet_size: 0u32
+        max_bitrate: 0u32
+        is_protected: false
+        title: ""
+        author: ""
+        copyright: ""
+        description: ""
+        rating: ""
+        streams: []
+    }
+
+    let pos = ASF_MIN_HEADER_SIZE
+    let parsed: u32 = 0u32
+    while parsed < num_objects && pos <= available && available - pos >= ASF_OBJECT_HEADER_SIZE {
+        let .Some(child_id) = asf_read_guid_slice(data, pos) else { break }
+        let child_size = std.bytes.load_u64_le(data, pos + 16u64)
+        if child_size < ASF_OBJECT_HEADER_SIZE { return .Err(MF_E_ASF_INVALIDDATA) }
+        if child_size > available - pos { break }
+        let child_end = pos + child_size
+        let p_off = pos + ASF_OBJECT_HEADER_SIZE
+        let p_len = child_end - p_off
+
+        if child_id == ASF_FILE_PROPERTIES_OBJECT && p_len >= 80u64 {
+            if asf_read_guid_slice(data, p_off) is .Some(fid) {
+                info.file_id = fid
+            }
+            info.file_size = std.bytes.load_u64_le(data, p_off + 16u64)
+            info.data_packets_count = std.bytes.load_u64_le(data, p_off + 32u64)
+            info.play_duration_100ns = std.bytes.load_u64_le(data, p_off + 40u64)
+            info.send_duration_100ns = std.bytes.load_u64_le(data, p_off + 48u64)
+            info.preroll_ms = std.bytes.load_u64_le(data, p_off + 56u64)
+            info.flags = std.bytes.load_u32_le(data, p_off + 64u64)
+            info.min_packet_size = std.bytes.load_u32_le(data, p_off + 68u64)
+            info.max_packet_size = std.bytes.load_u32_le(data, p_off + 72u64)
+            info.max_bitrate = std.bytes.load_u32_le(data, p_off + 76u64)
+        } else if child_id == ASF_STREAM_PROPERTIES_OBJECT && p_len >= 54u64 {
+            let stream_type = asf_read_guid_slice(data, p_off) ?? GUID_ZERO
+            let ts_len = std.bytes.load_u32_le(data, p_off + 40u64).to_u64()
+            let flags = std.bytes.load_u16_le(data, p_off + 48u64)
+            if (flags & 0x8000u16) != 0u16 { info.is_protected = true }
+            let ts_end = p_off + min_u64(sat_add64(54u64, ts_len), p_len)
+            let ts_data = copy_slice_to_vec(data, p_off + 54u64, ts_end)
+            info.streams.push(AsfStreamInfo {
+                stream_number: flags & 0x007Fu16
+                stream_type
+                type_specific_data: move ts_data
+            })
+        } else if child_id == ASF_CONTENT_ENCRYPTION_OBJECT
+            || child_id == ASF_EXTENDED_CONTENT_ENCRYPTION_OBJECT
+        {
+            info.is_protected = true
+        } else if child_id == ASF_CONTENT_DESCRIPTION_OBJECT && p_len >= 10u64 {
+            let t_len = std.bytes.load_u16_le(data, p_off).to_u64()
+            let a_len = std.bytes.load_u16_le(data, p_off + 2u64).to_u64()
+            let c_len = std.bytes.load_u16_le(data, p_off + 4u64).to_u64()
+            let d_len = std.bytes.load_u16_le(data, p_off + 6u64).to_u64()
+            let r_len = std.bytes.load_u16_le(data, p_off + 8u64).to_u64()
+            let off: u64 = 10u64
+            if off <= p_len && p_len - off >= t_len { info.title = asf_decode_utf16_le(data, p_off + off, t_len) }
+            off = sat_add64(off, t_len)
+            if off <= p_len && p_len - off >= a_len { info.author = asf_decode_utf16_le(data, p_off + off, a_len) }
+            off = sat_add64(off, a_len)
+            if off <= p_len && p_len - off >= c_len { info.copyright = asf_decode_utf16_le(data, p_off + off, c_len) }
+            off = sat_add64(off, c_len)
+            if off <= p_len && p_len - off >= d_len { info.description = asf_decode_utf16_le(data, p_off + off, d_len) }
+            off = sat_add64(off, d_len)
+            if off <= p_len && p_len - off >= r_len { info.rating = asf_decode_utf16_le(data, p_off + off, r_len) }
+        }
+        pos = child_end
+        parsed += 1u32
+    }
+    .Ok(move info)
+}
+
+/// Build a valid minimal binary ASF Header Object from stream descriptors.
+pub fn build_asf_header_bytes(
+    file_id: port_bytes.Guid,
+    play_duration_100ns: u64,
+    min_packet_size: u32,
+    max_packet_size: u32,
+    max_bitrate: u32,
+    streams: [AsfStreamInfo],
+) -> Vec<u8> {
+    let children = std.bytes.Bytes.new()
+    let child_count: u32 = 1u32
+
+    // 1. File Properties Object (24 + 80 = 104 bytes)
+    children.push_bytes(port_bytes.Guid.to_le_bytes(ASF_FILE_PROPERTIES_OBJECT))
+    children.push_u64_le(104u64)
+    children.push_bytes(port_bytes.Guid.to_le_bytes(file_id))
+    children.push_u64_le(0u64)
+    children.push_u64_le(0u64)
+    children.push_u64_le(0u64)
+    children.push_u64_le(play_duration_100ns)
+    children.push_u64_le(play_duration_100ns)
+    children.push_u64_le(0u64)
+    children.push_u32_le(0x02u32)
+    let pkt_min = if min_packet_size == 0u32 { 3200u32 } else { min_packet_size }
+    let pkt_max = if max_packet_size < pkt_min { pkt_min } else { max_packet_size }
+    children.push_u32_le(pkt_min)
+    children.push_u32_le(pkt_max)
+    children.push_u32_le(max_bitrate)
+
+    // 2. Stream Properties Objects
+    for i in 0u64..streams.len() {
+        let s = streams[i]
+        let ts_len = s.type_specific_data.len()
+        let obj_size = ASF_OBJECT_HEADER_SIZE + 54u64 + ts_len
+        children.push_bytes(port_bytes.Guid.to_le_bytes(ASF_STREAM_PROPERTIES_OBJECT))
+        children.push_u64_le(obj_size)
+        children.push_bytes(port_bytes.Guid.to_le_bytes(s.stream_type))
+        children.push_bytes(port_bytes.Guid.to_le_bytes(ASF_NO_ERROR_CORRECTION))
+        children.push_u64_le(0u64)
+        children.push_u32_le(low_u32(ts_len))
+        children.push_u32_le(0u32)
+        children.push_u16_le(s.stream_number & 0x007Fu16)
+        children.push_u32_le(0u32)
+        children.push_bytes(s.type_specific_data.view_of())
+        child_count += 1u32
+    }
+
+    let total_size = ASF_MIN_HEADER_SIZE + children.len()
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(port_bytes.Guid.to_le_bytes(ASF_HEADER_OBJECT))
+    out.push_u64_le(total_size)
+    out.push_u32_le(child_count)
+    out.push_byte(0x01u8)
+    out.push_byte(0x02u8)
+    out.push_bytes(children.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 DLL Exports (`wmasf.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn asf_guid_from_codec_id(codec_id: u32, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pguid == 0u64 { return E_POINTER }
+    guest_wr_guid(pguid, mediatype_guid(codec_id))
+    S_OK
+}
+
+priv fn asf_guid_to_codec_id(pguid: u64, pcodec_id: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pguid == 0u64 || pcodec_id == 0u64 { return E_POINTER }
+    let .Some(g) = guest_rd_guid(pguid) else { return E_POINTER }
+    if !is_mediatype_base_guid(g) { return E_INVALIDARG }
+    guest_wr_u32(pcodec_id, g.data1)
+    S_OK
+}
+
+priv fn asf_get_time_base(ptime_base: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ptime_base == 0u64 { return E_POINTER }
+    guest_wr_u64(ptime_base, 10_000_000u64)
+    S_OK
+}
+
+priv fn asf_get_header_object(
+    p_header: u64,
+    cb_header: u32,
+    pguid_object: u64,
+    pp_object: u64,
+    pcb_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_object)
+    if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
+    if p_header == 0u64 || pguid_object == 0u64 { return E_POINTER }
+    let .Some(target) = guest_rd_guid(pguid_object) else { return E_POINTER }
+    let total = cb_header.to_u64()
+    if checked_add64(p_header, total).is_none() { return E_INVALIDARG }
+    if total < ASF_MIN_HEADER_SIZE { return MF_E_ASF_PARSINGINCOMPLETE }
+    let .Some(hdr_id) = guest_rd_guid(p_header) else { return MF_E_ASF_PARSINGINCOMPLETE }
+    if hdr_id != ASF_HEADER_OBJECT { return MF_E_ASF_INVALIDDATA }
+    let hdr_sz = guest_rd_u64(p_header + 16u64) ?? 0u64
+    if hdr_sz < ASF_MIN_HEADER_SIZE { return MF_E_ASF_INVALIDDATA }
+    let num_objects = guest_rd_u32(p_header + 24u64) ?? 0u32
+    let available = min_u64(hdr_sz, total)
+
+    let pos = ASF_MIN_HEADER_SIZE
+    for _ in 0u32..num_objects {
+        if pos > available || available - pos < ASF_OBJECT_HEADER_SIZE { break }
+        let .Some(cid) = guest_rd_guid(p_header + pos) else { return MF_E_ASF_INVALIDDATA }
+        let csz = guest_rd_u64(p_header + pos + 16u64) ?? 0u64
+        if csz < ASF_OBJECT_HEADER_SIZE { return MF_E_ASF_INVALIDDATA }
+        if csz > available - pos { break }
+        if cid == target {
+            if pp_object != 0u64 { guest_wr_u64(pp_object, p_header + pos) }
+            if pcb_object != 0u64 { guest_wr_u32(pcb_object, low_u32(csz)) }
+            return S_OK
+        }
+        pos += csz
+    }
+    MF_E_ASF_MISSINGDATA
+}
+
+priv fn asf_get_stream_properties_object(
+    p_header: u64,
+    cb_header: u32,
+    stream_number: u16,
+    pp_object: u64,
+    pcb_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_object)
+    if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
+    if p_header == 0u64 { return E_POINTER }
+    let total = cb_header.to_u64()
+    if checked_add64(p_header, total).is_none() { return E_INVALIDARG }
+    if total < ASF_MIN_HEADER_SIZE { return MF_E_ASF_PARSINGINCOMPLETE }
+    let .Some(hdr_id) = guest_rd_guid(p_header) else { return MF_E_ASF_PARSINGINCOMPLETE }
+    if hdr_id != ASF_HEADER_OBJECT { return MF_E_ASF_INVALIDDATA }
+    let hdr_sz = guest_rd_u64(p_header + 16u64) ?? 0u64
+    if hdr_sz < ASF_MIN_HEADER_SIZE { return MF_E_ASF_INVALIDDATA }
+    let num_objects = guest_rd_u32(p_header + 24u64) ?? 0u32
+    let available = min_u64(hdr_sz, total)
+
+    let pos = ASF_MIN_HEADER_SIZE
+    for _ in 0u32..num_objects {
+        if pos > available || available - pos < ASF_OBJECT_HEADER_SIZE { break }
+        let .Some(cid) = guest_rd_guid(p_header + pos) else { break }
+        let csz = guest_rd_u64(p_header + pos + 16u64) ?? 0u64
+        if csz < ASF_OBJECT_HEADER_SIZE { return MF_E_ASF_INVALIDDATA }
+        if csz > available - pos { break }
+        if cid == ASF_STREAM_PROPERTIES_OBJECT && csz >= ASF_OBJECT_HEADER_SIZE + 54u64 {
+            let flags = guest_rd_u16(p_header + pos + ASF_OBJECT_HEADER_SIZE + 48u64) ?? 0u16
+            if (flags & 0x007Fu16) == (stream_number & 0x007Fu16) {
+                if pp_object != 0u64 { guest_wr_u64(pp_object, p_header + pos) }
+                if pcb_object != 0u64 { guest_wr_u32(pcb_object, low_u32(csz)) }
+                return S_OK
+            }
+        }
+        pos += csz
+    }
+    MF_E_ASF_MISSINGDATA
+}
+
+priv fn asf_get_root_object(
+    p_buf: u64,
+    cb_buf: u32,
+    pguid_object: u64,
+    pp_object: u64,
+    pcb_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_object)
+    if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
+    if p_buf == 0u64 || pguid_object == 0u64 { return E_POINTER }
+    let .Some(target) = guest_rd_guid(pguid_object) else { return E_POINTER }
+    let total = cb_buf.to_u64()
+    if checked_add64(p_buf, total).is_none() { return E_INVALIDARG }
+
+    let pos: u64 = 0u64
+    while pos <= total && total - pos >= ASF_OBJECT_HEADER_SIZE {
+        let .Some(id) = guest_rd_guid(p_buf + pos) else { break }
+        let sz64 = guest_rd_u64(p_buf + pos + 16u64) ?? 0u64
+        if sz64 < ASF_OBJECT_HEADER_SIZE { return MF_E_ASF_INVALIDDATA }
+        let rem = total - pos
+        let sz = min_u64(sz64, rem)
+        if id == target {
+            if pp_object != 0u64 { guest_wr_u64(pp_object, p_buf + pos) }
+            if pcb_object != 0u64 { guest_wr_u32(pcb_object, low_u32(sz)) }
+            return S_OK
+        }
+        if sz64 > rem { break }
+        pos += sz64
+    }
+    MF_E_ASF_MISSINGDATA
+}
+
+priv fn asf_read_header_from_file(
+    pwsz_filename: u64,
+    p_buf: u64,
+    pcb_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if pwsz_filename == 0u64 || pcb_buf == 0u64 { return E_POINTER }
+    let win_path = guest_read_wstr(pwsz_filename)
+    let .Some(bytes) = MfCodecs3Host.read_win_file(win_path) else {
+        return NS_E_FILE_NOT_FOUND
+    }
+    let header_size = match parse_asf_header_size(bytes.view_of()) {
+        .Ok(sz) => sz
+        .Err(hr) => return hr
+    }
+    if bytes.len() < header_size { return MF_E_ASF_PARSINGINCOMPLETE }
+    let cap = (guest_rd_u32(pcb_buf) ?? 0u32).to_u64()
+    guest_wr_u32(pcb_buf, low_u32(header_size))
+    if p_buf == 0u64 || cap < header_size {
+        return MF_E_BUFFERTOOSMALL
+    }
+    guest_write_bytes(p_buf, bytes.view_of()[0u64..header_size])
+    S_OK
+}
+
+priv fn asf_add_pres_delta(pres_ms: u64, delta_ms: i64) -> u64 {
+    if delta_ms >= 0i64 {
+        sat_add64(pres_ms, delta_ms.cast_unsigned())
+    } else {
+        sat_sub64(pres_ms, i64_unsigned_abs(delta_ms))
+    }
+}
+
+priv fn asf_add_send_delta(send_ms: u32, delta_ms: i32) -> u32 {
+    if delta_ms >= 0i32 {
+        sat_add32(send_ms, delta_ms.cast_unsigned())
+    } else {
+        sat_sub32(send_ms, i32_unsigned_abs(delta_ms))
+    }
+}

@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs, evr/retail.rs, and winegstreamer/video/*.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Decoupled, fail-closed host hook service (`MfCodecs3Host`, default
+/// `MfCodecs3Host.Unavailable`) bridging `win32_t3_mf_codecs_3` (slot `0x95`)
+/// to `port-runner`, `ole32`, `oleaut32`, `mfplat`, `msdmo`, `wmvcore`,
+/// `wmadmod`, VFS file reads, and the optional runtime IV50 video decoder.
+namespace win32_t3_mf_codecs_3
+
+/// Host hook service for `win32_t3_mf_codecs_3`.
+pub service MfCodecs3Host default MfCodecs3Host.Unavailable {
+    // 1. Guest memory probing and foreign COM invocation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_com_slot(obj_va: u64, slot: u32) -> bool
+    fn call_com(
+        obj_va: u64,
+        slot: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+    ) -> Option<u64>
+    /// Invoke a foreign COM method with an `f64` argument in `XMM2` (e.g. `IMFAttributes::SetDouble`).
+    fn call_com_xmm2(obj_va: u64, slot: u32, a0: u64, a1: u64, xmm2_bits: u64) -> Option<u64>
+
+    // 2. OLE / COM allocators and BSTR helpers
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64)
+    fn sys_alloc_string(text: str) -> u64
+    fn sys_free_string(bstr: u64)
+
+    // 3. MFPlat helpers (`win32-mf`, `win32-mfplat-core`, `win32-mfplat-b`)
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64)
+    fn mf_create_media_type() -> (i32, u64)
+    fn mf_create_video_media_type_from_subtype(subtype: port_bytes.Guid) -> (i32, u64)
+    fn mf_create_video_media_type_from_vih2(
+        header_va: u64,
+        size: u32,
+        flags: u64,
+        subtype_va: u64,
+        out_va: u64,
+    ) -> i32
+    fn mf_create_sample() -> (i32, u64)
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64)
+    fn mf_create_dxgi_surface_buffer(
+        riid: port_bytes.Guid,
+        surface_va: u64,
+        subresource: u32,
+        bottom_up: bool,
+    ) -> (i32, u64)
+    fn mf_create_dx_surface_buffer(
+        riid: port_bytes.Guid,
+        surface_va: u64,
+        bottom_up: bool,
+    ) -> (i32, u64)
+    fn mf_create_dxgi_device_manager() -> (i32, u32, u64)
+    fn mf_create_async_result(punk_obj: u64, p_callback: u64, punk_state: u64) -> (i32, u64)
+    fn mf_invoke_callback(p_async_result: u64) -> i32
+    fn mf_create_video_sample_allocator(riid_va: u64, out_va: u64) -> i32
+    /// Transfer a leased EVR video sample back to `win32-mfplat-b`'s `recycle_sample_lease`.
+    /// Returns `true` if the host accepted ownership of `sample_va`.
+    fn mfplat_recycle_sample_lease(lease_id: u64, sample_va: u64) -> bool
+    fn mf_get_stride_for_bih(fourcc: u32, width: u32) -> (i32, i32)
+    fn mf_get_plane_size(fourcc: u32, width: u32, height: u32) -> (i32, u32)
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32)
+    fn mf_copy_image(
+        dst_va: u64,
+        dst_stride: i32,
+        src_va: u64,
+        src_stride: i32,
+        width_bytes: u32,
+        lines: u32,
+    ) -> i32
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> i32
+    fn mf_create_wfx_from_media_type(mt_va: u64) -> Result<Vec<u8>, i32>
+
+    // 4. MSDMO registration (`resampledmo.dll`)
+    fn dmo_register_resampler(name: str, clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32
+    fn dmo_unregister_resampler(clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32
+
+    // 5. VFS file read (`wmasf.dll!ASFReadHeaderFromFile`)
+    fn read_win_file(win_path: str) -> Option<Vec<u8>>
+
+    // 6. Sibling codec & optional IV50 decoder hooks (`winegstreamer.dll`)
+    fn wmvcore_create_wine_sync_reader(outer_va: u64, out_va: u64) -> i32
+    fn wmadmod_create_wine_decoder(outer_va: u64, iid: port_bytes.Guid, out_va: u64) -> i32
+    fn iv50_decoder_open(width: u32, height: u32) -> Result<u64, i32>
+    fn iv50_decoder_submit(
+        handle: u64,
+        packet: [u8],
+        has_pts: bool,
+        pts: i64,
+    ) -> Result<Option<(u32, u32)>, i32>
+    fn iv50_decoder_render(
+        handle: u64,
+        width: u32,
+        height: u32,
+        av_format: i32,
+        subtype: port_bytes.Guid,
+        stride: i32,
+        row_bytes: u32,
+        total_bytes: u32,
+    ) -> Result<Vec<u8>, i32>
+    fn iv50_decoder_consume(handle: u64)
+    fn iv50_decoder_close(handle: u64)
+}
+
+/// Fail-closed default `MfCodecs3Host` layer when no external host is wired.
+pub layer MfCodecs3Host.Unavailable: MfCodecs3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr != 0u64 && checked_add64(addr, len).is_some()
+    }
+    fn is_valid_com_slot(_obj_va: u64, _slot: u32) -> bool { false }
+    fn call_com(
+        _obj_va: u64,
+        _slot: u32,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+    ) -> Option<u64> { .None }
+    fn call_com_xmm2(_obj_va: u64, _slot: u32, _a0: u64, _a1: u64, _xmm2_bits: u64) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn sys_alloc_string(_text: str) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+
+    fn mf_create_attributes(_initial_size: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_type() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_video_media_type_from_subtype(_subtype: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_video_media_type_from_vih2(
+        _header_va: u64,
+        _size: u32,
+        _flags: u64,
+        _subtype_va: u64,
+        _out_va: u64,
+    ) -> i32 { E_NOTIMPL }
+    fn mf_create_sample() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_memory_buffer(_max_len: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_dxgi_surface_buffer(
+        _riid: port_bytes.Guid,
+        _surface_va: u64,
+        _subresource: u32,
+        _bottom_up: bool,
+    ) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_dx_surface_buffer(
+        _riid: port_bytes.Guid,
+        _surface_va: u64,
+        _bottom_up: bool,
+    ) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_dxgi_device_manager() -> (i32, u32, u64) { (E_NOTIMPL, 0u32, 0u64) }
+    fn mf_create_async_result(_punk_obj: u64, _p_callback: u64, _punk_state: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_invoke_callback(_p_async_result: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_video_sample_allocator(_riid_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn mfplat_recycle_sample_lease(_lease_id: u64, _sample_va: u64) -> bool { false }
+    fn mf_get_stride_for_bih(_fourcc: u32, _width: u32) -> (i32, i32) { (E_NOTIMPL, 0i32) }
+    fn mf_get_plane_size(_fourcc: u32, _width: u32, _height: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn mf_calculate_image_size(_subtype: port_bytes.Guid, _width: u32, _height: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn mf_copy_image(
+        _dst_va: u64,
+        _dst_stride: i32,
+        _src_va: u64,
+        _src_stride: i32,
+        _width_bytes: u32,
+        _lines: u32,
+    ) -> i32 { E_NOTIMPL }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx: [u8]) -> i32 { E_NOTIMPL }
+    fn mf_create_wfx_from_media_type(_mt_va: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+
+    fn dmo_register_resampler(_name: str, _clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 { E_NOTIMPL }
+    fn dmo_unregister_resampler(_clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 { E_NOTIMPL }
+
+    fn read_win_file(_win_path: str) -> Option<Vec<u8>> { .None }
+
+    fn wmvcore_create_wine_sync_reader(_outer_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn wmadmod_create_wine_decoder(_outer_va: u64, _iid: port_bytes.Guid, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn iv50_decoder_open(_width: u32, _height: u32) -> Result<u64, i32> { .Err(E_FAIL) }
+    fn iv50_decoder_submit(
+        _handle: u64,
+        _packet: [u8],
+        _has_pts: bool,
+        _pts: i64,
+    ) -> Result<Option<(u32, u32)>, i32> { .Err(E_FAIL) }
+    fn iv50_decoder_render(
+        _handle: u64,
+        _width: u32,
+        _height: u32,
+        _av_format: i32,
+        _subtype: port_bytes.Guid,
+        _stride: i32,
+        _row_bytes: u32,
+        _total_bytes: u32,
+    ) -> Result<Vec<u8>, i32> { .Err(E_FAIL) }
+    fn iv50_decoder_consume(_handle: u64) {}
+    fn iv50_decoder_close(_handle: u64) {}
+}

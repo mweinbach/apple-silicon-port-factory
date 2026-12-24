@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs and evr/retail.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Core constants, Wave W5 slot `0x95` dispatch band layout, COM vtable slot
+/// tables, `HRESULT` codes, ABI layout offsets, and Win64 argument/result types
+/// for `win32_t3_mf_codecs_3`.
+namespace win32_t3_mf_codecs_3
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// Canonical lowercase DLL keys (all identity-mapped by `port_manifest.dll_map.canonical_dll`).
+pub const EVR_DLL: str = "evr.dll"
+pub const MFMEDIAENGINE_DLL: str = "mfmediaengine.dll"
+pub const MFPLAY_DLL: str = "mfplay.dll"
+pub const RESAMPLEDMO_DLL: str = "resampledmo.dll"
+pub const WINEGSTREAMER_DLL: str = "winegstreamer.dll"
+pub const WMASF_DLL: str = "wmasf.dll"
+pub const WMVDECOD_DLL: str = "wmvdecod.dll"
+pub const MFPLAT_DLL: str = "mfplat.dll"
+
+/// All 7 canonical DLLs covered by Wave W5 slice `0x95` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 7] = [
+    "evr.dll"
+    "mfmediaengine.dll"
+    "mfplay.dll"
+    "resampledmo.dll"
+    "winegstreamer.dll"
+    "wmasf.dll"
+    "wmvdecod.dll"
+]
+
+/// All 7 slice DLLs are absent from `port-runner`'s `BUILTIN_DLL_NAMES` (`162`).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 7] = [
+    "evr.dll"
+    "mfmediaengine.dll"
+    "mfplay.dll"
+    "resampledmo.dll"
+    "winegstreamer.dll"
+    "wmasf.dll"
+    "wmvdecod.dll"
+]
+
+/// Reserved Wave W5 slot `0x95` dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x95` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9600_0000u64
+
+/// Total concrete `.FnPtr` primary exports owned by this package (`74`).
+pub const EXPORT_COUNT: u64 = 74u64
+/// Total `.Forward` entries owned by this package (`8` `evr.dll -> mfplat.dll`).
+pub const FORWARD_COUNT: u64 = 8u64
+/// Total `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Total fixed PE ordinals owned by this package (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Exclusive upper bound of the primary `.FnPtr` dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`stride = 16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Fixed token-index stride allocated per COM interface (`41 * 128 = 5,248` tokens).
+pub const COM_IFACE_TOKEN_STRIDE: u64 = 128u64
+/// Number of distinct synthetic COM interface vtables.
+pub const COM_IFACE_COUNT: u64 = 41u64
+/// Exclusive upper bound of the internal COM vtable token range.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_IFACE_COUNT * COM_IFACE_TOKEN_STRIDE * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP + 0x20]` = arg 4).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP + 0x28]` = arg 4).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Dense COM interface IDs (`0..41`) and pointer-slot table layout
+// ---------------------------------------------------------------------------
+
+priv const IFACE_EVR_VSAMPLE: u32 = 0u32
+priv const IFACE_EVR_DESIRED: u32 = 1u32
+priv const IFACE_EVR_TRACKED: u32 = 2u32
+priv const IFACE_EVR_PRES: u32 = 3u32
+priv const IFACE_EVR_PRES_VDC: u32 = 4u32
+priv const IFACE_EVR_PRES_SVC: u32 = 5u32
+priv const IFACE_EVR_PRES_CLI: u32 = 6u32
+priv const IFACE_EVR_PRES_DEVID: u32 = 7u32
+priv const IFACE_EVR_MIX_MFT: u32 = 8u32
+priv const IFACE_EVR_MIX_CTRL: u32 = 9u32
+priv const IFACE_EVR_MIX_SVC: u32 = 10u32
+priv const IFACE_EVR_MIX_CLI: u32 = 11u32
+priv const IFACE_EVR_MIX_DEVID: u32 = 12u32
+priv const IFACE_EVR_PRES2_UNK: u32 = 13u32
+priv const IFACE_EVR_PRES2: u32 = 14u32
+priv const IFACE_EVR_PRES2_VDC: u32 = 15u32
+priv const IFACE_EVR_PRES2_SVC: u32 = 16u32
+priv const IFACE_EVR_PRES2_CLI: u32 = 17u32
+priv const IFACE_EVR_PRES2_DEVID: u32 = 18u32
+priv const IFACE_EVR_PRES2_STATS: u32 = 19u32
+priv const IFACE_ME_ERR: u32 = 20u32
+priv const IFACE_ME_TR: u32 = 21u32
+priv const IFACE_ME_ENGINE: u32 = 22u32
+priv const IFACE_ME_GS: u32 = 23u32
+priv const IFACE_ME_EP: u32 = 24u32
+priv const IFACE_ME_FAC: u32 = 25u32
+priv const IFACE_ME_CF: u32 = 26u32
+priv const IFACE_MFP_ITEM: u32 = 27u32
+priv const IFACE_MFP_PLAYER: u32 = 28u32
+priv const IFACE_MFP_PS: u32 = 29u32
+priv const IFACE_RS_UNK: u32 = 30u32
+priv const IFACE_RS_MFT: u32 = 31u32
+priv const IFACE_RS_DMO: u32 = 32u32
+priv const IFACE_RS_BAG: u32 = 33u32
+priv const IFACE_RS_STORE: u32 = 34u32
+priv const IFACE_RS_PROPS: u32 = 35u32
+priv const IFACE_RS_CF: u32 = 36u32
+priv const IFACE_WGS_IV50: u32 = 37u32
+priv const IFACE_WMV_MFT: u32 = 38u32
+priv const IFACE_WMV_DMO: u32 = 39u32
+priv const IFACE_WMV_CF: u32 = 40u32
+
+/// Exact vtable slot counts for `IFACE_0..IFACE_40` (sum = `543`).
+priv const IFACE_SLOT_COUNTS: [u64; 41] = [
+    47u64, 6u64, 4u64, 10u64, 19u64, 4u64, 5u64, 4u64,
+    26u64, 9u64, 4u64, 5u64, 4u64,
+    3u64, 10u64, 19u64, 4u64, 5u64, 4u64, 4u64,
+    7u64, 9u64, 82u64, 4u64, 5u64, 9u64, 5u64,
+    22u64, 39u64, 8u64,
+    3u64, 26u64, 24u64, 5u64, 8u64, 5u64, 5u64,
+    26u64,
+    26u64, 24u64, 5u64,
+]
+
+/// Total `u64` entries laid out contiguously in the sealed read-only vtable page.
+priv const TOTAL_VTABLE_PTR_SLOTS: u64 = 543u64
+/// Minimum byte size of the sealed static vtable page (`543 * 8 = 4,344`).
+priv const STATIC_PAGE_MIN_BYTES: u64 = TOTAL_VTABLE_PTR_SLOTS * 8u64
+
+/// Maximum nested internal self-dispatch depth.
+priv const MAX_CALL_DEPTH: u32 = 32u32
+
+/// Maximum guest wide-string length read from guest pointers (`65,536` UTF-16 units).
+priv const MAX_WSTR_UNITS: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Standard BOOL and HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+pub const DMO_E_INVALIDSTREAMINDEX: i32 = -0x7FFB_FDFF // 0x8004_0201
+pub const DMO_E_INVALIDTYPE: i32 = -0x7FFB_FDFE // 0x8004_0202
+pub const DMO_E_TYPE_NOT_SET: i32 = -0x7FFB_FDFD // 0x8004_0203
+pub const DMO_E_NOTACCEPTING: i32 = -0x7FFB_FDFC // 0x8004_0204
+pub const DMO_E_TYPE_NOT_ACCEPTED: i32 = -0x7FFB_FDFB // 0x8004_0205
+pub const DMO_E_NO_MORE_ITEMS: i32 = -0x7FFB_FDFA // 0x8004_0206
+pub const NS_E_FILE_READ: i32 = -0x3FF2_FFE7 // 0xC00D_0019
+pub const NS_E_FILE_NOT_FOUND: i32 = -0x3FF2_FFE6 // 0xC00D_001A
+pub const NS_E_INVALID_DATA: i32 = -0x3FF2_FFD1 // 0xC00D_002F
+pub const MF_E_BUFFERTOOSMALL: i32 = -0x3FF2_C94F // 0xC00D_36B1
+pub const MF_E_INVALIDREQUEST: i32 = -0x3FF2_C94E // 0xC00D_36B2
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = -0x3FF2_C94D // 0xC00D_36B3
+pub const MF_E_INVALIDMEDIATYPE: i32 = -0x3FF2_C94C // 0xC00D_36B4
+pub const MF_E_NOTACCEPTING: i32 = -0x3FF2_C94B // 0xC00D_36B5
+pub const MF_E_NOT_INITIALIZED: i32 = -0x3FF2_C94A // 0xC00D_36B6
+pub const MF_E_NO_MORE_TYPES: i32 = -0x3FF2_C947 // 0xC00D_36B9
+pub const MF_E_UNSUPPORTED_SERVICE: i32 = -0x3FF2_C946 // 0xC00D_36BA
+pub const MF_E_NO_SAMPLE_TIMESTAMP: i32 = -0x3FF2_C938 // 0xC00D_36C8
+pub const MF_E_NO_SAMPLE_DURATION: i32 = -0x3FF2_C937 // 0xC00D_36C9
+pub const MF_E_INVALID_STREAM_DATA: i32 = -0x3FF2_C935 // 0xC00D_36CB
+pub const MF_E_NOT_FOUND: i32 = -0x3FF2_C92B // 0xC00D_36D5
+pub const MF_E_OUT_OF_RANGE: i32 = -0x3FF2_C8FE // 0xC00D_3702
+pub const MF_E_ASF_PARSINGINCOMPLETE: i32 = -0x3FF2_C568 // 0xC00D_3A98
+pub const MF_E_ASF_MISSINGDATA: i32 = -0x3FF2_C567 // 0xC00D_3A99
+pub const MF_E_ASF_INVALIDDATA: i32 = -0x3FF2_C566 // 0xC00D_3A9A
+pub const MF_E_SHUTDOWN: i32 = -0x3FF2_C17B // 0xC00D_3E85
+pub const MF_E_TRANSFORM_TYPE_NOT_SET: i32 = -0x3FF2_92A0 // 0xC00D_6D60
+pub const MF_E_TRANSFORM_STREAM_CHANGE: i32 = -0x3FF2_929F // 0xC00D_6D61
+pub const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -0x3FF2_928E // 0xC00D_6D72
+
+// ---------------------------------------------------------------------------
+// MFT / DMO / D3DFORMAT / PROPVARIANT / WAVEFORMAT constants
+// ---------------------------------------------------------------------------
+
+pub const MFT_SET_TYPE_TEST_ONLY: u32 = 0x0000_0001u32
+pub const MFT_INPUT_STREAM_WHOLE_SAMPLES: u32 = 0x0000_0001u32
+pub const MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER: u32 = 0x0000_0002u32
+pub const MFT_OUTPUT_STREAM_WHOLE_SAMPLES: u32 = 0x0000_0001u32
+pub const MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER: u32 = 0x0000_0002u32
+pub const MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE: u32 = 0x0000_0004u32
+pub const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x0000_0100u32
+pub const MFT_INPUT_STATUS_ACCEPT_DATA: u32 = 0x0000_0001u32
+pub const MFT_OUTPUT_STATUS_SAMPLE_READY: u32 = 0x0000_0001u32
+pub const MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE: u32 = 0x0000_0100u32
+pub const MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE: u32 = 0x0000_0300u32
+pub const MFT_OUTPUT_DATA_BUFFER_INCOMPLETE: u32 = 0x0100_0000u32
+pub const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0x0000_0000u32
+pub const MFT_MESSAGE_COMMAND_DRAIN: u32 = 0x0000_0001u32
+pub const MFT_MESSAGE_SET_D3D_MANAGER: u32 = 0x0000_0002u32
+pub const MFT_MESSAGE_DROP_SAMPLES: u32 = 0x0000_0003u32
+pub const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000u32
+pub const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x1000_0001u32
+pub const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x1000_0002u32
+pub const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003u32
+
+pub const DMO_SET_TYPEF_TEST_ONLY: u32 = 0x0000_0001u32
+pub const DMO_SET_TYPEF_CLEAR: u32 = 0x0000_0002u32
+pub const DMO_INPUT_STATUSF_ACCEPT_DATA: u32 = 0x0000_0001u32
+pub const DMO_INPUT_DATA_BUFFERF_TIME: u32 = 0x0000_0002u32
+pub const DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT: u32 = 0x0000_0001u32
+pub const DMO_OUTPUT_DATA_BUFFERF_TIME: u32 = 0x0000_0002u32
+pub const DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH: u32 = 0x0000_0004u32
+pub const DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE: u32 = 0x0100_0000u32
+pub const DMO_OUTPUT_STREAMF_WHOLE_SAMPLES: u32 = 0x0000_0001u32
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+pub const D3DFMT_R8G8B8: u32 = 20u32
+pub const D3DFMT_A8R8G8B8: u32 = 21u32
+pub const D3DFMT_X8R8G8B8: u32 = 22u32
+pub const D3DFMT_R5G6B5: u32 = 23u32
+pub const D3DFMT_X1R5G5B5: u32 = 24u32
+pub const D3DFMT_A2B10G10R10: u32 = 31u32
+pub const D3DFMT_A2R10G10B10: u32 = 35u32
+pub const D3DFMT_P8: u32 = 41u32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+
+// EVR constants
+pub const MFVP_MESSAGE_FLUSH: u32 = 0u32
+pub const MFVP_MESSAGE_INVALIDATEMEDIATYPE: u32 = 1u32
+pub const MFVP_MESSAGE_PROCESSINPUTNOTIFY: u32 = 2u32
+pub const MFVP_MESSAGE_BEGINSTREAMING: u32 = 3u32
+pub const MFVP_MESSAGE_ENDSTREAMING: u32 = 4u32
+pub const MFVP_MESSAGE_ENDOFSTREAM: u32 = 5u32
+pub const MFVP_MESSAGE_STEP: u32 = 6u32
+pub const MFVP_MESSAGE_CANCELSTEP: u32 = 7u32
+
+pub const MF_VIDEO_AR_MODE_PRESERVE_PICTURE: u32 = 0x0000_0001u32
+pub const MF_VIDEO_AR_MODE_MASK: u32 = 0x0000_0007u32
+pub const MF_VIDEO_RENDER_PREFS_MASK: u32 = 0x0000_01FFu32
+pub const MF_VIDEO_MIX_PREFS_MASK: u32 = 0x0000_001Fu32
+pub const MF_SERVICE_LOOKUP_GLOBAL: u32 = 5u32
+
+// MFPlay constants
+pub const MFP_MEDIAPLAYER_STATE_EMPTY: u32 = 0u32
+pub const MFP_MEDIAPLAYER_STATE_STOPPED: u32 = 1u32
+pub const MFP_MEDIAPLAYER_STATE_PLAYING: u32 = 2u32
+pub const MFP_MEDIAPLAYER_STATE_PAUSED: u32 = 3u32
+pub const MFP_MEDIAPLAYER_STATE_SHUTDOWN: u32 = 4u32
+pub const MFP_EVENT_TYPE_PLAY: u32 = 0u32
+pub const MFP_EVENT_TYPE_PAUSE: u32 = 1u32
+pub const MFP_EVENT_TYPE_STOP: u32 = 2u32
+pub const MFP_EVENT_TYPE_POSITION_SET: u32 = 3u32
+pub const MFP_EVENT_TYPE_RATE_SET: u32 = 4u32
+pub const MFP_EVENT_TYPE_MEDIAITEM_CREATED: u32 = 5u32
+pub const MFP_EVENT_TYPE_MEDIAITEM_SET: u32 = 6u32
+pub const MFP_EVENT_TYPE_FRAME_STEP: u32 = 7u32
+pub const MFP_EVENT_TYPE_MEDIAITEM_CLEARED: u32 = 8u32
+pub const MFP_MEDIAITEM_CAN_SEEK: u32 = 0x0000_0002u32
+pub const MFP_MEDIAITEM_CAN_PAUSE: u32 = 0x0000_0004u32
+
+// MFMediaEngine constants
+pub const MF_MEDIA_ENGINE_AUDIOONLY: u32 = 0x01u32
+pub const MF_MEDIA_ENGINE_FORCEMUTE: u32 = 0x04u32
+pub const MF_MEDIA_ENGINE_REAL_TIME_MODE: u32 = 0x08u32
+pub const MF_MEDIA_ENGINE_CREATEFLAGS_MASK: u32 = 0x1Fu32
+pub const MF_MEDIA_ENGINE_NETWORK_EMPTY: u16 = 0u16
+pub const MF_MEDIA_ENGINE_NETWORK_IDLE: u16 = 1u16
+pub const MF_MEDIA_ENGINE_NETWORK_LOADING: u16 = 2u16
+pub const MF_MEDIA_ENGINE_NETWORK_NO_SOURCE: u16 = 3u16
+pub const MF_MEDIA_ENGINE_ERR_NOERROR: u32 = 0u32
+pub const MF_MEDIA_ENGINE_ERR_ENCRYPTED: u32 = 5u32
+pub const MF_MEDIA_ENGINE_PRELOAD_MISSING: u32 = 0u32
+pub const MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC: u32 = 4u32
+pub const MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED: u32 = 0u32
+pub const MF_MEDIA_ENGINE_CANPLAY_MAYBE: u32 = 1u32
+pub const MF_MEDIA_ENGINE_CANPLAY_PROBABLY: u32 = 2u32
+pub const MF_MEDIA_ENGINE_READY_HAVE_NOTHING: u16 = 0u16
+pub const MF_MEDIA_ENGINE_READY_HAVE_METADATA: u16 = 1u16
+pub const MF_MEDIA_ENGINE_READY_HAVE_ENOUGH_DATA: u16 = 4u16
+pub const MF_MEDIA_ENGINE_EVENT_LOADSTART: u32 = 1u32
+pub const MF_MEDIA_ENGINE_EVENT_EMPTIED: u32 = 6u32
+pub const MF_MEDIA_ENGINE_EVENT_PLAY: u32 = 8u32
+pub const MF_MEDIA_ENGINE_EVENT_PAUSE: u32 = 9u32
+pub const MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA: u32 = 10u32
+pub const MF_MEDIA_ENGINE_EVENT_LOADEDDATA: u32 = 11u32
+pub const MF_MEDIA_ENGINE_EVENT_WAITING: u32 = 12u32
+pub const MF_MEDIA_ENGINE_EVENT_PLAYING: u32 = 13u32
+pub const MF_MEDIA_ENGINE_EVENT_CANPLAY: u32 = 14u32
+pub const MF_MEDIA_ENGINE_EVENT_SEEKING: u32 = 16u32
+pub const MF_MEDIA_ENGINE_EVENT_SEEKED: u32 = 17u32
+pub const MF_MEDIA_ENGINE_EVENT_TIMEUPDATE: u32 = 18u32
+pub const MF_MEDIA_ENGINE_EVENT_ENDED: u32 = 19u32
+pub const MF_MEDIA_ENGINE_EVENT_RATECHANGE: u32 = 20u32
+pub const MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE: u32 = 21u32
+pub const MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE: u32 = 22u32
+pub const MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS: u32 = 1001u32
+pub const MF_MEDIA_ENGINE_EVENT_BALANCECHANGE: u32 = 1003u32
+
+// MFVIDEOFORMAT Win64 ABI offsets (`size = 176`, verified against `mfplat/representations.rs`)
+pub const VF_SIZE: u64 = 176u64
+pub const VF_OFF_SIZE: u64 = 0u64
+pub const VF_OFF_WIDTH: u64 = 8u64
+pub const VF_OFF_HEIGHT: u64 = 12u64
+pub const VF_OFF_ASPECT_X: u64 = 16u64
+pub const VF_OFF_ASPECT_Y: u64 = 20u64
+pub const VF_OFF_CHROMA: u64 = 24u64
+pub const VF_OFF_INTERLACE: u64 = 28u64
+pub const VF_OFF_TRANSFER: u64 = 32u64
+pub const VF_OFF_PRIMARIES: u64 = 36u64
+pub const VF_OFF_MATRIX: u64 = 40u64
+pub const VF_OFF_LIGHTING: u64 = 44u64
+pub const VF_OFF_FPS_NUM: u64 = 48u64
+pub const VF_OFF_FPS_DEN: u64 = 52u64
+pub const VF_OFF_NOMINAL_RANGE: u64 = 56u64
+pub const VF_OFF_GEOMETRIC: u64 = 60u64
+pub const VF_OFF_MINIMUM: u64 = 76u64
+pub const VF_OFF_SUBTYPE: u64 = 120u64
+pub const VF_OFF_SURFACE: u64 = 160u64
+
+// DMO_MEDIA_TYPE Win64 ABI layout (`size = 88`)
+pub const DMO_MT_SIZE: u64 = 88u64
+pub const DMO_MT_OFF_MAJOR: u64 = 0u64
+pub const DMO_MT_OFF_SUBTYPE: u64 = 16u64
+pub const DMO_MT_OFF_FIXED: u64 = 32u64
+pub const DMO_MT_OFF_TEMPORAL: u64 = 36u64
+pub const DMO_MT_OFF_SAMPLE_SIZE: u64 = 40u64
+pub const DMO_MT_OFF_FORMATTYPE: u64 = 44u64
+pub const DMO_MT_OFF_PUNK: u64 = 64u64
+pub const DMO_MT_OFF_CB_FORMAT: u64 = 72u64
+pub const DMO_MT_OFF_PB_FORMAT: u64 = 80u64
+
+// ---------------------------------------------------------------------------
+// Public ABI records and errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `MfCodecs3State.new` / `with_dispatch_base`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Forwarder entry (`dll!name -> target_dll!target_name`).
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Writable data export descriptor (`0` entries for `win32_t3_mf_codecs_3`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Normalized EVR rectangle (`MFVideoNormalizedRect`, 16 bytes).
+@derive(Copy, Eq, Show)
+pub struct MfVideoNormalizedRectBits {
+    pub left: u32
+    pub top: u32
+    pub right: u32
+    pub bottom: u32
+}
+
+/// Integer 2D size (`SIZE`, 8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct EvrSize {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// Integer rectangle (`RECT`, 16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct EvrRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Win64 integer/pointer arguments plus low 64 IEEE-754 bits of `xmm0..xmm3`
+/// for COM methods receiving `f32`/`f64` parameters (72 B; omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stack_args_va: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+    std.f32.from_bits(low_u32(raw))
+}
+
+pub fn Win64Args.f64_arg(a: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+    std.f64.from_bits(raw)
+}
+
+/// Win64 return value produced by `dispatch_va*`. Scalar `f64` COM getters set
+/// `returns_xmm0 = true` and populate `xmm0` with IEEE-754 bits.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hr.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_f64(v: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+priv fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}

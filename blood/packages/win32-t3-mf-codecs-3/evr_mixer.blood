@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/evr.rs (EVR video mixer).
+// Based on Wine 11.23 dlls/evr/mixer.c (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `evr.dll` `EvrVideoMixer` COM object (`IMFTransform`, `IMFVideoMixerControl2`,
+/// `IMFGetService`, `IMFTopologyServiceLookupClient`, `IMFVideoDeviceID`) and
+/// `MFCreateVideoMixer`.
+namespace win32_t3_mf_codecs_3
+
+priv struct EvrMixerObj {
+    face_mft: u64
+    face_ctrl: u64
+    face_svc: u64
+    face_cli: u64
+    face_devid: u64
+    refs: u32
+    input_type: u64
+    output_type: u64
+    attributes: u64
+    queued_sample: u64
+    zorders: Map<u32, u32>
+    output_rects: Map<u32, MfVideoNormalizedRectBits>
+    mixing_prefs: u32
+}
+
+priv fn evr_mix_drop_foreign(
+    mut state: MfCodecs3State,
+    obj: EvrMixerObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    release_if_foreign(mut state, obj.queued_sample)
+    release_if_foreign(mut state, obj.output_type)
+    release_if_foreign(mut state, obj.input_type)
+    release_if_foreign(mut state, obj.attributes)
+}
+
+priv fn evr_mix_qi_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.evr_mixers.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IMF_TRANSFORM {
+        obj.face_mft
+    } else if iid == IID_IMF_VIDEO_MIXER_CONTROL || iid == IID_IMF_VIDEO_MIXER_CONTROL2 {
+        obj.face_ctrl
+    } else if iid == IID_IMF_GET_SERVICE {
+        obj.face_svc
+    } else if iid == IID_IMF_TOPOLOGY_SERVICE_LOOKUP_CLIENT {
+        obj.face_cli
+    } else if iid == IID_IMF_VIDEO_DEVICE_ID {
+        obj.face_devid
+    } else {
+        state.evr_mixers.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.evr_mixers.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn evr_mix_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.evr_mixers.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.evr_mixers.insert(id, move obj)
+    r
+}
+
+priv fn evr_mix_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.evr_mixers.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_mft)
+        free_com_face(mut state, obj.face_ctrl)
+        free_com_face(mut state, obj.face_svc)
+        free_com_face(mut state, obj.face_cli)
+        free_com_face(mut state, obj.face_devid)
+        let _ = com_release(mut state, obj.queued_sample)
+        let _ = com_release(mut state, obj.output_type)
+        let _ = com_release(mut state, obj.input_type)
+        let _ = com_release(mut state, obj.attributes)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.evr_mixers.insert(id, move obj)
+    r
+}
+
+priv fn mixer_media_type_key(
+    mut state: MfCodecs3State,
+    mt_va: u64,
+) -> (port_bytes.Guid, Option<port_bytes.Guid>, Option<u64>, Option<u32>) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let major = mt_get_major_type(mut state, mt_va)
+    let sub = attr_get_guid(mut state, mt_va, MF_MT_SUBTYPE)
+    let fsize = attr_get_u64(mut state, mt_va, MF_MT_FRAME_SIZE)
+    let stride = attr_get_u32(mut state, mt_va, MF_MT_DEFAULT_STRIDE)
+    (major, sub, fsize, stride)
+}
+
+priv fn mixer_output_type_compatible(
+    mut state: MfCodecs3State,
+    in_mt: u64,
+    out_mt: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if in_mt == 0u64 || out_mt == 0u64 { return false }
+    let (in_major, in_sub, in_size, in_stride) = mixer_media_type_key(mut state, in_mt)
+    let (out_major, out_sub, out_size, out_stride) = mixer_media_type_key(mut state, out_mt)
+    if out_major != GUID_ZERO && out_major != MF_MEDIA_TYPE_VIDEO { return false }
+    if in_major != GUID_ZERO && out_major != GUID_ZERO && in_major != out_major { return false }
+    if out_sub is .Some(sub) {
+        if is_mediatype_base_guid(sub) && !is_known_video_table_format(sub) { return false }
+    }
+    if in_sub != out_sub { return false }
+    if in_size is .Some(isv) {
+        if out_size is .Some(osv) {
+            if isv != osv { return false }
+        }
+    }
+    if in_stride is .Some(ist) {
+        if out_stride is .Some(ost) {
+            if ist != ost { return false }
+        }
+    }
+    true
+}
+
+priv fn evr_mix_set_input_type(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    p_type: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if !state.evr_mixers.contains(id) { return E_INVALIDARG }
+    if p_type == 0u64 {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+            let old_in = 0u64
+            let old_out = 0u64
+            if state.evr_mixers.remove(id) is .Some(obj) {
+                old_in = obj.input_type
+                old_out = obj.output_type
+                obj.input_type = 0u64
+                obj.output_type = 0u64
+                state.evr_mixers.insert(id, move obj)
+            }
+            let _ = com_release(mut state, old_in)
+            let _ = com_release(mut state, old_out)
+        }
+        return S_OK
+    }
+
+    let major = mt_get_major_type(mut state, p_type)
+    if major != GUID_ZERO && major != MF_MEDIA_TYPE_VIDEO { return MF_E_INVALIDMEDIATYPE }
+    if attr_get_guid(mut state, p_type, MF_MT_SUBTYPE) is .Some(sub) {
+        if is_mediatype_base_guid(sub) && !is_known_video_table_format(sub) {
+            return MF_E_INVALIDMEDIATYPE
+        }
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 { return S_OK }
+    let cloned = match clone_media_type(mut state, p_type) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let old_in = 0u64
+    let cur_out = 0u64
+    if state.evr_mixers.remove(id) is .Some(obj) {
+        old_in = obj.input_type
+        obj.input_type = cloned
+        cur_out = obj.output_type
+        state.evr_mixers.insert(id, move obj)
+    } else {
+        let _ = com_release(mut state, cloned)
+        return E_INVALIDARG
+    }
+    if cur_out != 0u64 { let _ = com_add_ref(mut state, cur_out) }
+    let _ = com_release(mut state, old_in)
+    if cur_out != 0u64 {
+        let still_compat = mixer_output_type_compatible(mut state, cloned, cur_out)
+        let _ = com_release(mut state, cur_out)
+        if !still_compat {
+            let cleared = 0u64
+            if state.evr_mixers.remove(id) is .Some(obj) {
+                if obj.output_type == cur_out {
+                    cleared = obj.output_type
+                    obj.output_type = 0u64
+                }
+                state.evr_mixers.insert(id, move obj)
+            }
+            let _ = com_release(mut state, cleared)
+        }
+    }
+    S_OK
+}
+
+priv fn evr_mix_set_output_type(
+    mut state: MfCodecs3State,
+    id: u32,
+    stream_id: u32,
+    p_type: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    let .Some(in_mt) = (match state.evr_mixers.get_view(id) {
+        .Some(v) => .Some(v.input_type)
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if p_type == 0u64 {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+            let old = 0u64
+            if state.evr_mixers.remove(id) is .Some(obj) {
+                old = obj.output_type
+                obj.output_type = 0u64
+                state.evr_mixers.insert(id, move obj)
+            }
+            let _ = com_release(mut state, old)
+        }
+        return S_OK
+    }
+    if in_mt == 0u64 { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let _ = com_add_ref(mut state, in_mt)
+    if !mixer_output_type_compatible(mut state, in_mt, p_type) {
+        let _ = com_release(mut state, in_mt)
+        return MF_E_INVALIDMEDIATYPE
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 {
+        let _ = com_release(mut state, in_mt)
+        return S_OK
+    }
+    let cloned = match clone_media_type(mut state, p_type) {
+        .Ok(c) => c
+        .Err(hr) => {
+            let _ = com_release(mut state, in_mt)
+            return hr
+        }
+    }
+    let res = E_INVALIDARG
+    let old = cloned
+    if state.evr_mixers.remove(id) is .Some(obj) {
+        if obj.input_type == 0u64 {
+            res = MF_E_TRANSFORM_TYPE_NOT_SET
+            old = cloned
+        } else if obj.input_type != in_mt {
+            res = MF_E_INVALIDMEDIATYPE
+            old = cloned
+        } else {
+            res = S_OK
+            old = obj.output_type
+            obj.output_type = cloned
+        }
+        state.evr_mixers.insert(id, move obj)
+    }
+    let _ = com_release(mut state, in_mt)
+    let _ = com_release(mut state, old)
+    res
+}
+
+priv fn evr_mix_get_cloned_mt(
+    mut state: MfCodecs3State,
+    mt_va: u64,
+    pp_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let _ = com_add_ref(mut state, mt_va)
+    let res = match clone_media_type(mut state, mt_va) {
+        .Ok(c) => { guest_wr_u64(pp_type, c); S_OK }
+        .Err(hr) => hr
+    }
+    let _ = com_release(mut state, mt_va)
+    res
+}
+
+priv fn evr_mix_mft_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_MFT) else {
+        if slot == 0u32 || slot == 9u32 || slot == 10u32 || slot == 17u32 || slot == 18u32 {
+            write_null_out(a.r8)
+        } else if slot == 8u32 {
+            write_null_out(a.rdx)
+        } else if slot == 13u32 || slot == 14u32 {
+            write_null_out(a.r9)
+        }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_mix_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_mix_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_mix_release_id(mut state, id).to_u64()
+        3u32 => {
+            let out_max = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || out_max == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 16u32)
+            guest_wr_u32(a.r9, 1u32)
+            guest_wr_u32(out_max, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let in_sz = low_u32(a.rdx)
+            let out_sz = low_u32(a.r9)
+            let out_ptr = a.arg(4u64)
+            if in_sz < 1u32 || out_sz < 1u32 || a.r8 == 0u64 || out_ptr == 0u64 {
+                return hr_to_rax(MF_E_BUFFERTOOSMALL)
+            }
+            guest_wr_u32(a.r8, 0u32)
+            guest_wr_u32(out_ptr, 0u32)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_zero(a.r8, 24u64)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)
+            guest_wr_u32(a.r8 + 4u64, 0u32)
+            guest_wr_u32(a.r8 + 8u64, 0u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let av = v.attributes
+            if av == 0u64 { return hr_to_rax(E_FAIL) }
+            let _ = com_add_ref(mut state, av)
+            guest_wr_u64(a.rdx, av)
+            hr_to_rax(S_OK)
+        }
+        9u32 | 10u32 => { write_null_out(a.r8); hr_to_rax(E_NOTIMPL) }
+        11u32 | 12u32 | 21u32 => hr_to_rax(E_NOTIMPL)
+        13u32 => {
+            write_null_out(a.r9)
+            hr_to_rax(if low_u32(a.rdx) != 0u32 { MF_E_INVALIDSTREAMNUMBER } else { MF_E_NO_MORE_TYPES })
+        }
+        14u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let in_mt = v.input_type
+            if in_mt == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if low_u32(a.r8) > 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            hr_to_rax(evr_mix_get_cloned_mt(mut state, in_mt, a.r9))
+        }
+        15u32 => hr_to_rax(evr_mix_set_input_type(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        16u32 => hr_to_rax(evr_mix_set_output_type(mut state, id, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        17u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let mt = v.input_type
+            if mt == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            hr_to_rax(evr_mix_get_cloned_mt(mut state, mt, a.r8))
+        }
+        18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let mt = v.output_type
+            if mt == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            hr_to_rax(evr_mix_get_cloned_mt(mut state, mt, a.r8))
+        }
+        19u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let empty = v.queued_sample == 0u64
+            guest_wr_u32(a.r8, if empty { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let ready = v.queued_sample != 0u64
+            guest_wr_u32(a.rdx, if ready { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        22u32 => hr_to_rax(S_OK)
+        23u32 => {
+            if low_u32(a.rdx) == MFT_MESSAGE_COMMAND_FLUSH {
+                let old = 0u64
+                if state.evr_mixers.remove(id) is .Some(obj) {
+                    old = obj.queued_sample
+                    obj.queued_sample = 0u64
+                    state.evr_mixers.insert(id, move obj)
+                }
+                let _ = com_release(mut state, old)
+            }
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.queued_sample != 0u64 { return hr_to_rax(MF_E_NOTACCEPTING) }
+            let _ = com_add_ref(mut state, a.r8)
+            let ok = false
+            if state.evr_mixers.remove(id) is .Some(obj) {
+                if obj.queued_sample == 0u64 {
+                    obj.queued_sample = a.r8
+                    ok = true
+                }
+                state.evr_mixers.insert(id, move obj)
+            }
+            if !ok {
+                let _ = com_release(mut state, a.r8)
+                return hr_to_rax(MF_E_NOTACCEPTING)
+            }
+            hr_to_rax(S_OK)
+        }
+        25u32 => {
+            let count = low_u32(a.r8)
+            let buffers = a.r9
+            let status_va = a.arg(4u64)
+            if count == 0u32 || buffers == 0u64 || status_va == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            guest_wr_u32(status_va, 0u32)
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let in_mt = v.input_type
+            let out_mt = v.output_type
+            if in_mt == 0u64 || out_mt == 0u64 { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = com_add_ref(mut state, in_mt)
+            let _ = com_add_ref(mut state, out_mt)
+            let compat = mixer_output_type_compatible(mut state, in_mt, out_mt)
+            let _ = com_release(mut state, in_mt)
+            let _ = com_release(mut state, out_mt)
+            if !compat { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let .Some(obj) = state.evr_mixers.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.input_type == 0u64 || obj.output_type == 0u64 {
+                state.evr_mixers.insert(id, move obj)
+                return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET)
+            }
+            let sample = obj.queued_sample
+            obj.queued_sample = 0u64
+            state.evr_mixers.insert(id, move obj)
+            if sample == 0u64 { return hr_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            let prev_caller_sample = guest_rd_u64(buffers + 8u64) ?? 0u64
+            let _ = com_release(mut state, prev_caller_sample)
+            guest_wr_u64(buffers + 8u64, sample)
+            guest_wr_u32(buffers + 16u64, 0u32)
+            guest_wr_u64(buffers + 24u64, 0u64)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_mix_ctrl_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_CTRL) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_mix_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_mix_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_mix_release_id(mut state, id).to_u64()
+        3u32 => {
+            let sid = low_u32(a.rdx)
+            let z = low_u32(a.r8)
+            if sid == 0u32 && z != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_mixers.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.zorders.insert(sid, z)
+            state.evr_mixers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let z = v.zorders.lookup(low_u32(a.rdx)) ?? 0u32
+            guest_wr_u32(a.r8, z)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let r = read_norm_rect(a.r8)
+            if !validate_norm_rect(r) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_mixers.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.output_rects.insert(low_u32(a.rdx), r)
+            state.evr_mixers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let r = v.output_rects.lookup(low_u32(a.rdx)) ?? default_norm_rect()
+            write_norm_rect(a.r8, r)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let flags = low_u32(a.rdx)
+            if (flags & (0xFFFF_FFFFu32 ^ MF_VIDEO_MIX_PREFS_MASK)) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.evr_mixers.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.mixing_prefs = flags
+            state.evr_mixers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_mixers.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let f = v.mixing_prefs
+            guest_wr_u32(a.rdx, f)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_mix_svc_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_SVC) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        if slot == 3u32 { write_null_out(a.r9) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_mix_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_mix_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_mix_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            let .Some(svc) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if guest_rd_guid(a.r8).is_none() { return hr_to_rax(E_POINTER) }
+            if svc == MR_VIDEO_MIXER_SERVICE {
+                return hr_to_rax(evr_mix_qi_id(mut state, id, a.r8, a.r9))
+            }
+            hr_to_rax(MF_E_UNSUPPORTED_SERVICE)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_mix_cli_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_CLI) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_mix_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_mix_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_mix_release_id(mut state, id).to_u64()
+        3u32 => hr_to_rax(if a.rdx == 0u64 { E_POINTER } else { S_OK })
+        4u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_mix_devid_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_DEVID) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_mix_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_mix_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_mix_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_guid(a.rdx, IID_IDIRECT3D_DEVICE9)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_video_mixer(
+    mut state: MfCodecs3State,
+    _p_owner: u64,
+    riid_device: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if guest_rd_guid(riid).is_none() { return E_POINTER }
+    if guest_rd_guid(riid_device) is .Some(dev_iid) {
+        if dev_iid != GUID_ZERO && dev_iid != IID_IDIRECT3D_DEVICE9 {
+            return E_INVALIDARG
+        }
+    }
+    let (ahr, attrs_va) = MfCodecs3Host.mf_create_attributes(4u32)
+    if ahr < 0i32 || attrs_va == 0u64 {
+        return if ahr < 0i32 { ahr } else { E_OUTOFMEMORY }
+    }
+    let id = alloc_id(mut state)
+    let fm = alloc_com_face(mut state, IFACE_EVR_MIX_MFT, id)
+    let fc = alloc_com_face(mut state, IFACE_EVR_MIX_CTRL, id)
+    let fs = alloc_com_face(mut state, IFACE_EVR_MIX_SVC, id)
+    let fl = alloc_com_face(mut state, IFACE_EVR_MIX_CLI, id)
+    let fd = alloc_com_face(mut state, IFACE_EVR_MIX_DEVID, id)
+    if fm == 0u64 || fc == 0u64 || fs == 0u64 || fl == 0u64 || fd == 0u64 {
+        free_com_face(mut state, fm)
+        free_com_face(mut state, fc)
+        free_com_face(mut state, fs)
+        free_com_face(mut state, fl)
+        free_com_face(mut state, fd)
+        let _ = com_release(mut state, attrs_va)
+        return E_OUTOFMEMORY
+    }
+    state.evr_mixers.insert(id, EvrMixerObj {
+        face_mft: fm
+        face_ctrl: fc
+        face_svc: fs
+        face_cli: fl
+        face_devid: fd
+        refs: 1u32
+        input_type: 0u64
+        output_type: 0u64
+        attributes: attrs_va
+        queued_sample: 0u64
+        zorders: Map.new()
+        output_rects: Map.new()
+        mixing_prefs: 0u32
+    })
+    let hr = evr_mix_qi_id(mut state, id, riid, ppv)
+    let _ = evr_mix_release_id(mut state, id)
+    hr
+}

@@ -1,0 +1,1138 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplay.rs.
+// Ported from Wine 11.23 dlls/mfplay/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `mfplay.dll` implementation: `MFPCreateMediaPlayer`, `MFPCreateMediaPlayerEx`,
+/// `IMFPMediaPlayer` (39 slots), `IMFPMediaItem` (22 slots), `IPropertyStore`
+/// (8 slots), and `Dll*` entry points.
+namespace win32_t3_mf_codecs_3
+
+@derive(Copy, Eq, Show)
+priv struct MfpPropEntry {
+    fmtid: port_bytes.Guid
+    pid: u32
+    val: [u8; 24]
+}
+
+priv struct MfpItemObj {
+    face_va: u64
+    refs: u32
+    player_va: u64
+    user_data: u64
+    url: Option<str>
+    object_va: u64
+    start_pos_100ns: i64
+    stop_pos_100ns: i64
+    has_stop: bool
+    duration_100ns: u64
+    has_video: bool
+    has_audio: bool
+    streams_selected: Vec<bool>
+    stream_sinks: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MfpEffectEntry {
+    ptr: u64
+    optional: bool
+}
+
+priv struct MfpPlayerObj {
+    face_player: u64
+    face_ps: u64
+    refs: u32
+    pstate: u32
+    output_window: u64
+    options: u32
+    callback_va: u64
+    current_item_va: u64
+    position_100ns: u64
+    rate: f32
+    volume: f32
+    balance: f32
+    muted: bool
+    src_rect: MfVideoNormalizedRectBits
+    ar_mode: u32
+    border_color: u32
+    effects: Vec<MfpEffectEntry>
+    props: Vec<MfpPropEntry>
+}
+
+priv fn mfp_item_drop_foreign(
+    mut state: MfCodecs3State,
+    move obj: MfpItemObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    release_if_foreign(mut state, obj.object_va)
+    for i in 0u64..obj.stream_sinks.len() {
+        release_if_foreign(mut state, obj.stream_sinks[i])
+    }
+    release_if_foreign(mut state, obj.player_va)
+}
+
+priv fn mfp_player_drop_foreign(
+    mut state: MfCodecs3State,
+    move obj: MfpPlayerObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    release_if_foreign(mut state, obj.callback_va)
+    release_if_foreign(mut state, obj.current_item_va)
+    for i in 0u64..obj.effects.len() {
+        release_if_foreign(mut state, obj.effects[i].ptr)
+    }
+}
+
+priv fn mfp_item_is_player_shutdown(state: MfCodecs3State, player_va: u64) -> bool {
+    let .Some(pid) = lookup_face(state, player_va, IFACE_MFP_PLAYER) else { return true }
+    match state.mfp_players.get_view(pid) {
+        .Some(p) => p.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN
+        .None => true
+    }
+}
+
+priv fn mfp_item_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.mfp_items.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_va)
+        state.mfp_active_objects = sat_sub32(state.mfp_active_objects, 1u32)
+        let _ = com_release(mut state, obj.object_va)
+        for i in 0u64..obj.stream_sinks.len() {
+            let _ = com_release(mut state, obj.stream_sinks[i])
+        }
+        let _ = com_release(mut state, obj.player_va)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.mfp_items.insert(id, move obj)
+    r
+}
+
+priv fn mfp_item_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_ITEM) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        else if slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 21u32 { write_null_out(a.rdx) }
+        else if slot == 17u32 { guest_zero(a.r9, 24u64) }
+        else if slot == 18u32 { guest_zero(a.r8, 24u64) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFP_MEDIA_ITEM { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let fv = obj.face_va
+            state.mfp_items.insert(id, move obj)
+            guest_wr_u64(a.r8, fv)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(obj) = state.mfp_items.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.mfp_items.insert(id, move obj)
+            r.to_u64()
+        }
+        2u32 => mfp_item_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = v.player_va
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            let _ = com_add_ref(mut state, pv)
+            guest_wr_u64(a.rdx, pv)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj.player_va
+            let url_opt: Option<str> = match obj.url {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            state.mfp_items.insert(id, move obj)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            let .Some(u) = move url_opt else { return hr_to_rax(MF_E_NOT_FOUND) }
+            let mem = alloc_co_task_wstr(u)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = v.player_va
+            let ov = v.object_va
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if ov == 0u64 { return hr_to_rax(MF_E_NOT_FOUND) }
+            let _ = com_add_ref(mut state, ov)
+            guest_wr_u64(a.rdx, ov)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = v.player_va
+            let ud = v.user_data
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            guest_wr_u64(a.rdx, ud)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if mfp_item_is_player_shutdown(state, v.player_va) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if state.mfp_items.remove(id) is .Some(obj) {
+                obj.user_data = a.rdx
+                state.mfp_items.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            let p_stop_pos = a.arg(4u64)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = v.player_va
+            let start_p = v.start_pos_100ns
+            let stop_p = v.stop_pos_100ns
+            let has_stop = v.has_stop
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if a.rdx != 0u64 { guest_wr_guid(a.rdx, MFP_POSITIONTYPE_100NS) }
+            if a.r8 != 0u64 {
+                guest_zero(a.r8, 24u64)
+                guest_wr_u16(a.r8, VT_I8)
+                guest_wr_i64(a.r8 + 8u64, start_p)
+            }
+            if a.r9 != 0u64 { guest_wr_guid(a.r9, MFP_POSITIONTYPE_100NS) }
+            if p_stop_pos != 0u64 {
+                guest_zero(p_stop_pos, 24u64)
+                if has_stop {
+                    guest_wr_u16(p_stop_pos, VT_I8)
+                    guest_wr_i64(p_stop_pos + 8u64, stop_p)
+                } else {
+                    guest_wr_u16(p_stop_pos, VT_EMPTY)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            let p_stop_pos = a.arg(4u64)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if mfp_item_is_player_shutdown(state, v.player_va) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if guest_rd_guid(a.rdx) is .Some(g) {
+                if g != MFP_POSITIONTYPE_100NS { return hr_to_rax(E_INVALIDARG) }
+            }
+            if guest_rd_guid(a.r9) is .Some(g) {
+                if g != MFP_POSITIONTYPE_100NS { return hr_to_rax(E_INVALIDARG) }
+            }
+            let start_opt = match read_propvar_100ns(a.r8) {
+                .Ok(x) => x
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let stop_opt = match read_propvar_100ns(p_stop_pos) {
+                .Ok(x) => x
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if start_opt is .Some(s) {
+                if s < 0i64 { return hr_to_rax(E_INVALIDARG) }
+            }
+            if p_stop_pos != 0u64 {
+                if stop_opt is .Some(e) {
+                    if e < 0i64 { return hr_to_rax(E_INVALIDARG) }
+                }
+            }
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if start_opt is .Some(s) { obj.start_pos_100ns = s }
+            if p_stop_pos != 0u64 {
+                match stop_opt {
+                    .Some(e) => { obj.stop_pos_100ns = e; obj.has_stop = true }
+                    .None => { obj.stop_pos_100ns = 0i64; obj.has_stop = false }
+                }
+            }
+            state.mfp_items.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj.player_va
+            let hv = obj.has_video
+            let sel = hv && obj.streams_selected.len() > 1u64 && obj.streams_selected[1u64]
+            state.mfp_items.insert(id, move obj)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if a.rdx != 0u64 { guest_wr_i32(a.rdx, if hv { TRUE } else { FALSE }) }
+            if a.r8 != 0u64 { guest_wr_i32(a.r8, if sel { TRUE } else { FALSE }) }
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj.player_va
+            let ha = obj.has_audio
+            let sel = ha && !obj.streams_selected.is_empty() && obj.streams_selected[0u64]
+            state.mfp_items.insert(id, move obj)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if a.rdx != 0u64 { guest_wr_i32(a.rdx, if ha { TRUE } else { FALSE }) }
+            if a.r8 != 0u64 { guest_wr_i32(a.r8, if sel { TRUE } else { FALSE }) }
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if mfp_item_is_player_shutdown(state, v.player_va) { return hr_to_rax(MF_E_SHUTDOWN) }
+            guest_wr_i32(a.rdx, FALSE)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if guest_rd_guid(a.rdx) != .Some(MFP_POSITIONTYPE_100NS) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = v.player_va
+            let dur = v.duration_100ns
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            guest_zero(a.r8, 24u64)
+            guest_wr_u16(a.r8, VT_UI8)
+            guest_wr_u64(a.r8 + 8u64, dur)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj.player_va
+            let cnt = low_u32(obj.streams_selected.len())
+            state.mfp_items.insert(id, move obj)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, cnt)
+            hr_to_rax(S_OK)
+        }
+        15u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj.player_va
+            let found = idx < obj.streams_selected.len()
+            let sel = if found { obj.streams_selected[idx] } else { false }
+            state.mfp_items.insert(id, move obj)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if !found { return hr_to_rax(E_INVALIDARG) }
+            guest_wr_i32(a.r8, if sel { TRUE } else { FALSE })
+            hr_to_rax(S_OK)
+        }
+        16u32 => {
+            let idx = low_u32(a.rdx).to_u64()
+            let en = low_u32(a.r8) != 0u32
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if mfp_item_is_player_shutdown(state, v.player_va) { return hr_to_rax(MF_E_SHUTDOWN) }
+            let .Some(obj) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= obj.streams_selected.len() {
+                state.mfp_items.insert(id, move obj)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            obj.streams_selected[idx] = en
+            state.mfp_items.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            guest_zero(a.r9, 24u64)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if mfp_item_is_player_shutdown(state, v.player_va) { MF_E_SHUTDOWN } else { MF_E_NOT_FOUND })
+        }
+        18u32 => {
+            guest_zero(a.r8, 24u64)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if mfp_item_is_player_shutdown(state, v.player_va) { MF_E_SHUTDOWN } else { MF_E_NOT_FOUND })
+        }
+        19u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if mfp_item_is_player_shutdown(state, v.player_va) { return hr_to_rax(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, MFP_MEDIAITEM_CAN_SEEK | MFP_MEDIAITEM_CAN_PAUSE)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            let idx = low_u32(a.rdx).to_u64()
+            let sink = a.r8
+            let .Some(obj0) = state.mfp_items.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let pv = obj0.player_va
+            let n = obj0.stream_sinks.len()
+            state.mfp_items.insert(id, move obj0)
+            if mfp_item_is_player_shutdown(state, pv) { return hr_to_rax(MF_E_SHUTDOWN) }
+            if idx >= n { return hr_to_rax(E_INVALIDARG) }
+            if sink != 0u64 { let _ = com_add_ref(mut state, sink) }
+            let old = 0u64
+            let ok = false
+            if state.mfp_items.remove(id) is .Some(obj) {
+                if idx < obj.stream_sinks.len() {
+                    old = obj.stream_sinks[idx]
+                    obj.stream_sinks[idx] = sink
+                    ok = true
+                }
+                state.mfp_items.insert(id, move obj)
+            }
+            if !ok {
+                let _ = com_release(mut state, sink)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let _ = com_release(mut state, old)
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            write_null_out(a.rdx)
+            let .Some(v) = state.mfp_items.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if mfp_item_is_player_shutdown(state, v.player_va) { MF_E_SHUTDOWN } else { E_NOTIMPL })
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mfp_notify_item(
+    mut state: MfCodecs3State,
+    player_va: u64,
+    cb_va: u64,
+    event_type: u32,
+    hr: i32,
+    pstate: u32,
+    item_va: u64,
+    user_data: u64,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if cb_va == 0u64 { return }
+    let ev = heap_alloc_zero(mut state, 48u64)
+    if ev == 0u64 { return }
+    guest_wr_u32(ev, event_type)
+    guest_wr_i32(ev + 4u64, hr)
+    guest_wr_u64(ev + 8u64, player_va)
+    guest_wr_u32(ev + 16u64, pstate)
+    guest_wr_u64(ev + 32u64, item_va)
+    guest_wr_u64(ev + 40u64, user_data)
+    let _ = com_call_hr(mut state, cb_va, 3u32, ev, 0u64, 0u64)
+    heap_free_raw(mut state, ev)
+}
+
+priv fn mfp_notify_rate(
+    mut state: MfCodecs3State,
+    player_va: u64,
+    cb_va: u64,
+    pstate: u32,
+    item_va: u64,
+    rate: f32,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if cb_va == 0u64 { return }
+    let ev = heap_alloc_zero(mut state, 48u64)
+    if ev == 0u64 { return }
+    guest_wr_u32(ev, MFP_EVENT_TYPE_RATE_SET)
+    guest_wr_i32(ev + 4u64, S_OK)
+    guest_wr_u64(ev + 8u64, player_va)
+    guest_wr_u32(ev + 16u64, pstate)
+    guest_wr_u64(ev + 32u64, item_va)
+    guest_wr_f32(ev + 40u64, rate)
+    let _ = com_call_hr(mut state, cb_va, 3u32, ev, 0u64, 0u64)
+    heap_free_raw(mut state, ev)
+}
+
+priv fn mfp_player_qi_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.mfp_players.remove(id) else { return E_INVALIDARG }
+    let out = if iid == IID_IUNKNOWN || iid == IID_IMFP_MEDIA_PLAYER {
+        obj.face_player
+    } else if iid == IID_IPROPERTY_STORE {
+        obj.face_ps
+    } else {
+        state.mfp_players.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.mfp_players.insert(id, move obj)
+    guest_wr_u64(ppv, out)
+    S_OK
+}
+
+priv fn mfp_player_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.mfp_players.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.mfp_players.insert(id, move obj)
+    r
+}
+
+priv fn mfp_player_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.mfp_players.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_player)
+        free_com_face(mut state, obj.face_ps)
+        state.mfp_active_objects = sat_sub32(state.mfp_active_objects, 1u32)
+        let _ = com_release(mut state, obj.callback_va)
+        let _ = com_release(mut state, obj.current_item_va)
+        for i in 0u64..obj.effects.len() {
+            let _ = com_release(mut state, obj.effects[i].ptr)
+        }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.mfp_players.insert(id, move obj)
+    r
+}
+
+priv fn mfp_make_item(
+    mut state: MfCodecs3State,
+    player_va: u64,
+    move url: Option<str>,
+    object_va: u64,
+    user_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let id = alloc_id(mut state)
+    let fv = alloc_com_face(mut state, IFACE_MFP_ITEM, id)
+    if fv == 0u64 { return 0u64 }
+    let _ = com_add_ref(mut state, player_va)
+    if object_va != 0u64 { let _ = com_add_ref(mut state, object_va) }
+    state.mfp_active_objects = sat_add32(state.mfp_active_objects, 1u32)
+    let sel: Vec<bool> = [true, true]
+    let sinks: Vec<u64> = [0u64, 0u64]
+    state.mfp_items.insert(id, MfpItemObj {
+        face_va: fv
+        refs: 1u32
+        player_va
+        user_data
+        url: move url
+        object_va
+        start_pos_100ns: 0i64
+        stop_pos_100ns: 0i64
+        has_stop: false
+        duration_100ns: 0u64
+        has_video: true
+        has_audio: true
+        streams_selected: move sel
+        stream_sinks: move sinks
+    })
+    fv
+}
+
+priv fn mfp_transport(
+    mut state: MfCodecs3State,
+    id: u32,
+    player_va: u64,
+    next_state: Option<u32>,
+    reset_pos: bool,
+    event_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.mfp_players.remove(id) else { return E_INVALIDARG }
+    if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN {
+        state.mfp_players.insert(id, move obj)
+        return MF_E_SHUTDOWN
+    }
+    if obj.current_item_va == 0u64 {
+        state.mfp_players.insert(id, move obj)
+        return MF_E_INVALIDREQUEST
+    }
+    if next_state is .Some(ns) { obj.pstate = ns }
+    if reset_pos { obj.position_100ns = 0u64 }
+    let cb = obj.callback_va
+    let item = obj.current_item_va
+    let st_now = obj.pstate
+    state.mfp_players.insert(id, move obj)
+    let _ = com_add_ref(mut state, cb)
+    let _ = com_add_ref(mut state, item)
+    mfp_notify_item(mut state, player_va, cb, event_type, S_OK, st_now, item, 0u64)
+    let _ = com_release(mut state, item)
+    let _ = com_release(mut state, cb)
+    S_OK
+}
+
+priv fn mfp_create_item_from_url(
+    mut state: MfCodecs3State,
+    id: u32,
+    player_va: u64,
+    pwsz_url: u64,
+    sync: bool,
+    user_data: u64,
+    pp_item: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if sync && pp_item == 0u64 { return E_POINTER }
+    write_null_out(pp_item)
+    if pwsz_url == 0u64 { return E_INVALIDARG }
+    let .Some(v) = state.mfp_players.get_view(id) else { return E_INVALIDARG }
+    if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return MF_E_SHUTDOWN }
+    let cb = if sync { 0u64 } else { v.callback_va }
+    let cur_state = v.pstate
+    if !sync && cb == 0u64 { return MF_E_INVALIDREQUEST }
+    let url = guest_read_wstr(pwsz_url)
+    let item_va = mfp_make_item(mut state, player_va, .Some(move url), 0u64, user_data)
+    if item_va == 0u64 { return E_OUTOFMEMORY }
+    if sync {
+        guest_wr_u64(pp_item, item_va)
+    } else {
+        let _ = com_add_ref(mut state, cb)
+        mfp_notify_item(mut state, player_va, cb, MFP_EVENT_TYPE_MEDIAITEM_CREATED, S_OK, cur_state, item_va, user_data)
+        let _ = com_release(mut state, cb)
+        let _ = com_release(mut state, item_va)
+    }
+    S_OK
+}
+
+priv fn mfp_set_media_item(
+    mut state: MfCodecs3State,
+    id: u32,
+    player_va: u64,
+    p_item: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if p_item == 0u64 { return E_POINTER }
+    let .Some(iid) = lookup_face(state, p_item, IFACE_MFP_ITEM) else { return E_INVALIDARG }
+    let owner_ok = match state.mfp_items.get_view(iid) {
+        .Some(it) => it.player_va == player_va
+        .None => false
+    }
+    if !owner_ok { return E_INVALIDARG }
+    let .Some(v) = state.mfp_players.get_view(id) else { return E_INVALIDARG }
+    if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return MF_E_SHUTDOWN }
+    let _ = com_add_ref(mut state, p_item)
+    let .Some(obj) = state.mfp_players.remove(id) else {
+        let _ = com_release(mut state, p_item)
+        return E_INVALIDARG
+    }
+    if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN {
+        state.mfp_players.insert(id, move obj)
+        let _ = com_release(mut state, p_item)
+        return MF_E_SHUTDOWN
+    }
+    let old_item = obj.current_item_va
+    obj.current_item_va = p_item
+    obj.pstate = MFP_MEDIAPLAYER_STATE_STOPPED
+    obj.position_100ns = 0u64
+    let cb = obj.callback_va
+    let ns = obj.pstate
+    state.mfp_players.insert(id, move obj)
+    let _ = com_release(mut state, old_item)
+    let _ = com_add_ref(mut state, cb)
+    mfp_notify_item(mut state, player_va, cb, MFP_EVENT_TYPE_MEDIAITEM_SET, S_OK, ns, p_item, 0u64)
+    let _ = com_release(mut state, cb)
+    S_OK
+}
+
+priv fn mfp_player_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_PLAYER) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        else if slot == 14u32 || slot == 15u32 { write_null_out(a.arg(4u64)) }
+        else if slot == 18u32 { write_null_out(a.rdx) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(mfp_player_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => mfp_player_add_ref_id(mut state, id).to_u64()
+        2u32 => mfp_player_release_id(mut state, id).to_u64()
+        3u32 => hr_to_rax(mfp_transport(mut state, id, a.rcx, .Some(MFP_MEDIAPLAYER_STATE_PLAYING), false, MFP_EVENT_TYPE_PLAY))
+        4u32 => hr_to_rax(mfp_transport(mut state, id, a.rcx, .Some(MFP_MEDIAPLAYER_STATE_PAUSED), false, MFP_EVENT_TYPE_PAUSE))
+        5u32 => hr_to_rax(mfp_transport(mut state, id, a.rcx, .Some(MFP_MEDIAPLAYER_STATE_STOPPED), true, MFP_EVENT_TYPE_STOP))
+        6u32 => hr_to_rax(mfp_transport(mut state, id, a.rcx, .None, false, MFP_EVENT_TYPE_FRAME_STEP))
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if guest_rd_guid(a.rdx) != .Some(MFP_POSITIONTYPE_100NS) { return hr_to_rax(E_INVALIDARG) }
+            let pos = match read_propvar_100ns(a.r8) {
+                .Ok(.Some(v)) if v >= 0i64 => v.cast_unsigned()
+                _ => return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            if obj.current_item_va == 0u64 { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_INVALIDREQUEST) }
+            obj.position_100ns = pos
+            let cb = obj.callback_va
+            let item = obj.current_item_va
+            let cs = obj.pstate
+            state.mfp_players.insert(id, move obj)
+            let _ = com_add_ref(mut state, cb)
+            let _ = com_add_ref(mut state, item)
+            mfp_notify_item(mut state, a.rcx, cb, MFP_EVENT_TYPE_POSITION_SET, S_OK, cs, item, 0u64)
+            let _ = com_release(mut state, item)
+            let _ = com_release(mut state, cb)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if guest_rd_guid(a.rdx) != .Some(MFP_POSITIONTYPE_100NS) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            if v.current_item_va == 0u64 { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let pos = v.position_100ns
+            guest_zero(a.r8, 24u64)
+            guest_wr_u16(a.r8, VT_UI8)
+            guest_wr_u64(a.r8 + 8u64, pos)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if guest_rd_guid(a.rdx) != .Some(MFP_POSITIONTYPE_100NS) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let item = v.current_item_va
+            if item == 0u64 { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let _ = com_add_ref(mut state, item)
+            let hr = com_call_hr(mut state, item, 13u32, a.rdx, a.r8, 0u64)
+            let _ = com_release(mut state, item)
+            hr_to_rax(hr)
+        }
+        10u32 => {
+            let rate = a.f32_arg(1u64)
+            if !std.f32.is_finite(rate) || rate == 0.0f32 { return hr_to_rax(MF_E_OUT_OF_RANGE) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.rate = rate
+            let cb = obj.callback_va
+            let item = obj.current_item_va
+            let cs = obj.pstate
+            state.mfp_players.insert(id, move obj)
+            let _ = com_add_ref(mut state, cb)
+            let _ = com_add_ref(mut state, item)
+            mfp_notify_rate(mut state, a.rcx, cb, cs, item, rate)
+            let _ = com_release(mut state, item)
+            let _ = com_release(mut state, cb)
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let r = v.rate
+            guest_wr_f32(a.rdx, r)
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let fwd = low_u32(a.rdx) != 0u32
+            if a.r8 != 0u64 { guest_wr_f32(a.r8, if fwd { 0.25f32 } else { -0.25f32 }) }
+            if a.r9 != 0u64 { guest_wr_f32(a.r9, if fwd { 4.0f32 } else { -4.0f32 }) }
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let s = v.pstate
+            guest_wr_u32(a.rdx, s)
+            hr_to_rax(S_OK)
+        }
+        14u32 => hr_to_rax(mfp_create_item_from_url(mut state, id, a.rcx, a.rdx, low_u32(a.r8) != 0u32, a.r9, a.arg(4u64)))
+        15u32 => {
+            let p_unk = a.rdx
+            let sync = low_u32(a.r8) != 0u32
+            let user_data = a.r9
+            let pp_item = a.arg(4u64)
+            if sync && pp_item == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(pp_item)
+            if p_unk == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let (hr1, p1) = com_qi_guid(mut state, p_unk, IID_IMF_MEDIA_SOURCE)
+            if hr1 == S_OK && p1 != 0u64 {
+                let _ = com_release(mut state, p1)
+            } else {
+                let (hr2, p2) = com_qi_guid(mut state, p_unk, IID_IMF_BYTE_STREAM)
+                if hr2 == S_OK && p2 != 0u64 {
+                    let _ = com_release(mut state, p2)
+                } else {
+                    return hr_to_rax(E_UNEXPECTED)
+                }
+            }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let cb = if sync { 0u64 } else { v.callback_va }
+            let cs = v.pstate
+            if !sync && cb == 0u64 { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            let item_va = mfp_make_item(mut state, a.rcx, .None, p_unk, user_data)
+            if item_va == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            if sync {
+                guest_wr_u64(pp_item, item_va)
+            } else {
+                let _ = com_add_ref(mut state, cb)
+                mfp_notify_item(mut state, a.rcx, cb, MFP_EVENT_TYPE_MEDIAITEM_CREATED, S_OK, cs, item_va, user_data)
+                let _ = com_release(mut state, cb)
+                let _ = com_release(mut state, item_va)
+            }
+            hr_to_rax(S_OK)
+        }
+        16u32 => hr_to_rax(mfp_set_media_item(mut state, id, a.rcx, a.rdx))
+        17u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.pstate = MFP_MEDIAPLAYER_STATE_EMPTY
+            obj.position_100ns = 0u64
+            let old_item = obj.current_item_va
+            obj.current_item_va = 0u64
+            let cb = obj.callback_va
+            state.mfp_players.insert(id, move obj)
+            let _ = com_add_ref(mut state, cb)
+            mfp_notify_item(mut state, a.rcx, cb, MFP_EVENT_TYPE_MEDIAITEM_CLEARED, S_OK, MFP_MEDIAPLAYER_STATE_EMPTY, old_item, 0u64)
+            let _ = com_release(mut state, cb)
+            let _ = com_release(mut state, old_item)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let it = v.current_item_va
+            if it == 0u64 { return hr_to_rax(MF_E_NOT_FOUND) }
+            let _ = com_add_ref(mut state, it)
+            guest_wr_u64(a.rdx, it)
+            hr_to_rax(S_OK)
+        }
+        19u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let vol = v.volume
+            guest_wr_f32(a.rdx, vol)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            let vol = a.f32_arg(1u64)
+            if !std.f32.is_finite(vol) || vol < 0.0f32 || vol > 1.0f32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.volume = vol
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let bal = v.balance
+            guest_wr_f32(a.rdx, bal)
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let bal = a.f32_arg(1u64)
+            if !std.f32.is_finite(bal) || bal < -1.0f32 || bal > 1.0f32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.balance = bal
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let m = v.muted
+            guest_wr_i32(a.rdx, if m { TRUE } else { FALSE })
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.muted = low_u32(a.rdx) != 0u32
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        25u32 | 26u32 => {
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            if v.current_item_va == 0u64 { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            if a.rdx != 0u64 { write_evr_size(a.rdx, EvrSize.default()) }
+            if a.r8 != 0u64 { write_evr_size(a.r8, EvrSize.default()) }
+            hr_to_rax(S_OK)
+        }
+        27u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let r = read_norm_rect(a.rdx)
+            if !validate_norm_rect(r) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.src_rect = r
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        28u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let r = v.src_rect
+            write_norm_rect(a.rdx, r)
+            hr_to_rax(S_OK)
+        }
+        29u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.ar_mode = low_u32(a.rdx)
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        30u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let m = v.ar_mode
+            guest_wr_u32(a.rdx, m)
+            hr_to_rax(S_OK)
+        }
+        31u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let hw = v.output_window
+            guest_wr_u64(a.rdx, hw)
+            hr_to_rax(S_OK)
+        }
+        32u32 => {
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { MF_E_SHUTDOWN } else { S_OK })
+        }
+        33u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.border_color = low_u32(a.rdx)
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        34u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.mfp_players.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { return hr_to_rax(MF_E_SHUTDOWN) }
+            let c = v.border_color
+            guest_wr_u32(a.rdx, c)
+            hr_to_rax(S_OK)
+        }
+        35u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = com_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.mfp_players.remove(id) else {
+                let _ = com_release(mut state, a.rdx)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN {
+                state.mfp_players.insert(id, move obj)
+                let _ = com_release(mut state, a.rdx)
+                return hr_to_rax(MF_E_SHUTDOWN)
+            }
+            obj.effects.push(MfpEffectEntry { ptr: a.rdx, optional: low_u32(a.r8) != 0u32 })
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        36u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            let removed = 0u64
+            let kept: Vec<MfpEffectEntry> = Vec.with_capacity(obj.effects.len())
+            for i in 0u64..obj.effects.len() {
+                if removed == 0u64 && obj.effects[i].ptr == a.rdx {
+                    removed = obj.effects[i].ptr
+                } else {
+                    kept.push(obj.effects[i])
+                }
+            }
+            obj.effects = move kept
+            state.mfp_players.insert(id, move obj)
+            if removed != 0u64 {
+                let _ = com_release(mut state, removed)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(MF_E_NOT_FOUND)
+            }
+        }
+        37u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN { state.mfp_players.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            let old_fx = std.mem.replace(mut obj.effects, [])
+            state.mfp_players.insert(id, move obj)
+            for i in 0u64..old_fx.len() {
+                let _ = com_release(mut state, old_fx[i].ptr)
+            }
+            hr_to_rax(S_OK)
+        }
+        38u32 => {
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.pstate = MFP_MEDIAPLAYER_STATE_SHUTDOWN
+            let old_item = obj.current_item_va
+            obj.current_item_va = 0u64
+            let old_fx = std.mem.replace(mut obj.effects, [])
+            state.mfp_players.insert(id, move obj)
+            let _ = com_release(mut state, old_item)
+            for i in 0u64..old_fx.len() {
+                let _ = com_release(mut state, old_fx[i].ptr)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mfp_ps_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_PS) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(mfp_player_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => mfp_player_add_ref_id(mut state, id).to_u64()
+        2u32 => mfp_player_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let n = low_u32(obj.props.len())
+            state.mfp_players.insert(id, move obj)
+            guest_wr_u32(a.rdx, n)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= obj.props.len() { state.mfp_players.insert(id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let e = obj.props[idx]
+            state.mfp_players.insert(id, move obj)
+            guest_wr_guid(a.r8, e.fmtid)
+            guest_wr_u32(a.r8 + 16u64, e.pid)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let fmtid = guest_rd_guid(a.rdx) ?? GUID_ZERO
+            let pid = guest_rd_u32(a.rdx + 16u64) ?? 0u32
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let found = false
+            let val: [u8; 24] = [0u8; 24]
+            for i in 0u64..obj.props.len() {
+                if obj.props[i].fmtid == fmtid && obj.props[i].pid == pid {
+                    val = obj.props[i].val
+                    found = true
+                    break
+                }
+            }
+            state.mfp_players.insert(id, move obj)
+            if found { guest_write_bytes(a.r8, val) } else { guest_zero(a.r8, 24u64) }
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let fmtid = guest_rd_guid(a.rdx) ?? GUID_ZERO
+            let pid = guest_rd_u32(a.rdx + 16u64) ?? 0u32
+            let val: [u8; 24] = [0u8; 24]
+            let _ = (try port_guest_mem.read_into(a.r8, mut val)).is_ok()
+            let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let updated = for i in 0u64..obj.props.len() {
+                if obj.props[i].fmtid == fmtid && obj.props[i].pid == pid {
+                    obj.props[i] = MfpPropEntry { fmtid, pid, val }
+                    break true
+                }
+            } else { false }
+            if !updated {
+                obj.props.push(MfpPropEntry { fmtid, pid, val })
+            }
+            state.mfp_players.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        7u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mfp_dll_can_unload_now(state: MfCodecs3State) -> i32 {
+    if state.mfp_active_objects == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn mfp_dll_get_class_object(
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn mfp_create_media_player(
+    mut state: MfCodecs3State,
+    pwsz_url: u64,
+    f_start_playback: i32,
+    creation_options: u32,
+    p_callback: u64,
+    hwnd: u64,
+    pp_media_player: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if pp_media_player == 0u64 { return E_POINTER }
+    write_null_out(pp_media_player)
+    if pwsz_url == 0u64 && f_start_playback != 0i32 { return E_INVALIDARG }
+
+    let id = alloc_id(mut state)
+    let fp = alloc_com_face(mut state, IFACE_MFP_PLAYER, id)
+    let fps = alloc_com_face(mut state, IFACE_MFP_PS, id)
+    if fp == 0u64 || fps == 0u64 {
+        free_com_face(mut state, fp)
+        free_com_face(mut state, fps)
+        return E_OUTOFMEMORY
+    }
+    if p_callback != 0u64 { let _ = com_add_ref(mut state, p_callback) }
+    state.mfp_active_objects = sat_add32(state.mfp_active_objects, 1u32)
+    state.mfp_players.insert(id, MfpPlayerObj {
+        face_player: fp
+        face_ps: fps
+        refs: 1u32
+        pstate: MFP_MEDIAPLAYER_STATE_EMPTY
+        output_window: hwnd
+        options: creation_options
+        callback_va: p_callback
+        current_item_va: 0u64
+        position_100ns: 0u64
+        rate: 1.0f32
+        volume: 1.0f32
+        balance: 0.0f32
+        muted: false
+        src_rect: default_norm_rect()
+        ar_mode: MF_VIDEO_AR_MODE_PRESERVE_PICTURE
+        border_color: 0u32
+        effects: []
+        props: []
+    })
+
+    if pwsz_url != 0u64 {
+        let slot = heap_alloc_zero(mut state, 8u64)
+        if slot == 0u64 {
+            let _ = mfp_player_release_id(mut state, id)
+            return E_OUTOFMEMORY
+        }
+        let hr = mfp_create_item_from_url(mut state, id, fp, pwsz_url, true, 0u64, slot)
+        let item_va = guest_rd_u64(slot) ?? 0u64
+        heap_free_raw(mut state, slot)
+        if hr < 0i32 {
+            let _ = com_release(mut state, fp)
+            return hr
+        }
+        let hr_set = mfp_set_media_item(mut state, id, fp, item_va)
+        let _ = com_release(mut state, item_va)
+        if hr_set < 0i32 {
+            let _ = com_release(mut state, fp)
+            return hr_set
+        }
+        if f_start_playback != 0i32 {
+            let _ = mfp_transport(mut state, id, fp, .Some(MFP_MEDIAPLAYER_STATE_PLAYING), false, MFP_EVENT_TYPE_PLAY)
+        }
+    }
+    guest_wr_u64(pp_media_player, fp)
+    S_OK
+}

@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}.rs, evr/retail.rs, and winegstreamer/video/*.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{evr,mfmediaengine,mfplay,resampledmo,
+// winegstreamer,wmasf,wmvdecod}/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free state (`MfCodecs3State`), sealed read-only COM vtable
+/// page, `GuestHeap` COM face allocator, and idempotent `.destroy()` lifecycle
+/// for `win32_t3_mf_codecs_3` (Wave W5 slot `0x95`).
+///
+/// Zero new `port_guest_mem` TLS or process-global slots, and zero top-byte
+/// handle tags. Every guest-visible COM interface pointer maps through
+/// `MfCodecs3State.objects` using its exact `GuestHeap` VA.
+namespace win32_t3_mf_codecs_3
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    iface: u32
+    id: u32
+}
+
+/// Owned, global-free state backing all 7 DLLs (`evr`, `mfmediaengine`,
+/// `mfplay`, `resampledmo`, `winegstreamer`, `wmasf`, `wmvdecod`) and every
+/// synthetic COM object in `win32_t3_mf_codecs_3`.
+pub struct MfCodecs3State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv iface_vtbl_offsets: [u64; 41]
+    priv heap: win32_rt_base.GuestHeap
+    priv next_id: u32
+    priv call_depth: u32
+    priv objects: Map<u64, ComFace>
+    // EVR
+    priv evr_samples: Map<u32, EvrVideoSampleObj>
+    priv evr_presenters: Map<u32, EvrPresenterObj>
+    priv evr_mixers: Map<u32, EvrMixerObj>
+    priv evr_pres2s: Map<u32, EvrPresenter2Obj>
+    // MFMediaEngine
+    priv me_errors: Map<u32, MediaErrorObj>
+    priv me_ranges: Map<u32, TimeRangeObj>
+    priv me_engines: Map<u32, MediaEngineObj>
+    priv me_factories: Map<u32, SimpleRefObj>
+    priv me_class_factories: Map<u32, SimpleRefObj>
+    priv me_active_objects: u32
+    // MFPlay
+    priv mfp_items: Map<u32, MfpItemObj>
+    priv mfp_players: Map<u32, MfpPlayerObj>
+    priv mfp_active_objects: u32
+    // ResampleDMO
+    priv resamplers: Map<u32, ResamplerObj>
+    priv rs_class_factories: Map<u32, SimpleRefObj>
+    priv rs_active_objects: u32
+    priv rs_server_locks: u32
+    // WineGStreamer IV50
+    priv wgs_iv50s: Map<u32, Iv50TransformObj>
+    // WMVDecod
+    priv wmv_decoders: Map<u32, WmvDecoderObj>
+    priv wmv_class_factories: Map<u32, SimpleRefObj>
+    priv wmv_server_locks: u64
+    priv destroyed: bool
+}
+
+/// Minimal single-face reference-counted COM object (used by class factories).
+@derive(Copy, Eq, Show)
+priv struct SimpleRefObj {
+    face_va: u64
+    refs: u32
+}
+
+/// Construct an `MfCodecs3State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn MfCodecs3State.new() -> MfCodecs3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    MfCodecs3State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct an `MfCodecs3State` whose sealed COM vtables embed tokens rooted
+/// at `COM_VTABLE_BASE` and exports at `(dispatch_base, dispatch_stride)`.
+pub fn MfCodecs3State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> MfCodecs3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let offsets: [u64; 41] = [0u64; 41]
+    let cursor: u64 = 0u64
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for iface in 0u64..COM_IFACE_COUNT {
+            offsets[iface] = cursor * 8u64
+            let nslots = IFACE_SLOT_COUNTS[iface]
+            for s in 0u64..nslots {
+                let token = COM_VTABLE_BASE + (iface * COM_IFACE_TOKEN_STRIDE + s) * DISPATCH_STRIDE
+                port_guest_mem.wr_u64(page_va + (cursor + s) * 8u64, token)?
+            }
+            cursor += nslots
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    MfCodecs3State {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        iface_vtbl_offsets: offsets
+        heap: move heap
+        next_id: 1u32
+        call_depth: 0u32
+        objects: Map.new()
+        evr_samples: Map.new()
+        evr_presenters: Map.new()
+        evr_mixers: Map.new()
+        evr_pres2s: Map.new()
+        me_errors: Map.new()
+        me_ranges: Map.new()
+        me_engines: Map.new()
+        me_factories: Map.new()
+        me_class_factories: Map.new()
+        me_active_objects: 0u32
+        mfp_items: Map.new()
+        mfp_players: Map.new()
+        mfp_active_objects: 0u32
+        resamplers: Map.new()
+        rs_class_factories: Map.new()
+        rs_active_objects: 0u32
+        rs_server_locks: 0u32
+        wgs_iv50s: Map.new()
+        wmv_decoders: Map.new()
+        wmv_class_factories: Map.new()
+        wmv_server_locks: 0u64
+        destroyed: false
+    }
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has run.
+pub fn MfCodecs3State.is_destroyed(state: MfCodecs3State) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live synthetic COM interface face VAs.
+pub fn MfCodecs3State.live_face_count(state: MfCodecs3State) -> u64 {
+    state.objects.len()
+}
+
+/// Release foreign COM references and open IV50 decoder handles held by
+/// remaining objects through `MfCodecs3Host`, then unmap the vtable page and
+/// destroy the owned `GuestHeap`. Idempotent.
+pub fn MfCodecs3State.destroy_with_host(
+    mut state: MfCodecs3State,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return }
+    let iv_ids = clone_u32_keys(state.wgs_iv50s.keys_view())
+    for i in 0u64..iv_ids.len() {
+        if state.wgs_iv50s.remove(iv_ids[i]) is .Some(obj) {
+            wgs_drop_iv50_resources(mut state, move obj)
+        }
+    }
+    let wmv_ids = clone_u32_keys(state.wmv_decoders.keys_view())
+    for i in 0u64..wmv_ids.len() {
+        if state.wmv_decoders.remove(wmv_ids[i]) is .Some(obj) {
+            wmv_drop_resources(mut state, move obj)
+        }
+    }
+    let p2_ids = clone_u32_keys(state.evr_pres2s.keys_view())
+    for i in 0u64..p2_ids.len() {
+        if state.evr_pres2s.remove(p2_ids[i]) is .Some(obj) {
+            if obj.inner_presenter_va != 0u64 && !state.objects.contains(obj.inner_presenter_va) {
+                let _ = com_release(mut state, obj.inner_presenter_va)
+            }
+        }
+    }
+    let pr_ids = clone_u32_keys(state.evr_presenters.keys_view())
+    for i in 0u64..pr_ids.len() {
+        if state.evr_presenters.remove(pr_ids[i]) is .Some(obj) {
+            evr_pres_drop_foreign(mut state, obj)
+        }
+    }
+    let mx_ids = clone_u32_keys(state.evr_mixers.keys_view())
+    for i in 0u64..mx_ids.len() {
+        if state.evr_mixers.remove(mx_ids[i]) is .Some(obj) {
+            evr_mix_drop_foreign(mut state, obj)
+        }
+    }
+    let sm_ids = clone_u32_keys(state.evr_samples.keys_view())
+    for i in 0u64..sm_ids.len() {
+        if state.evr_samples.remove(sm_ids[i]) is .Some(obj) {
+            evr_sample_drop_foreign(mut state, move obj)
+        }
+    }
+    let me_ids = clone_u32_keys(state.me_engines.keys_view())
+    for i in 0u64..me_ids.len() {
+        if state.me_engines.remove(me_ids[i]) is .Some(obj) {
+            me_drop_foreign(mut state, move obj)
+        }
+    }
+    let mp_ids = clone_u32_keys(state.mfp_players.keys_view())
+    for i in 0u64..mp_ids.len() {
+        if state.mfp_players.remove(mp_ids[i]) is .Some(obj) {
+            mfp_player_drop_foreign(mut state, move obj)
+        }
+    }
+    let mi_ids = clone_u32_keys(state.mfp_items.keys_view())
+    for i in 0u64..mi_ids.len() {
+        if state.mfp_items.remove(mi_ids[i]) is .Some(obj) {
+            mfp_item_drop_foreign(mut state, move obj)
+        }
+    }
+    state.destroy_memory_only()
+}
+
+/// Unmap the sealed static vtable page and destroy the owned `GuestHeap`,
+/// clearing all tracked COM objects and counters. Idempotent.
+pub fn MfCodecs3State.destroy(
+    mut state: MfCodecs3State,
+) needs { port_guest_mem.GuestMemSys } {
+    state.destroy_memory_only()
+}
+
+priv fn MfCodecs3State.destroy_memory_only(
+    mut state: MfCodecs3State,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.objects.clear()
+    state.evr_samples.clear()
+    state.evr_presenters.clear()
+    state.evr_mixers.clear()
+    state.evr_pres2s.clear()
+    state.me_errors.clear()
+    state.me_ranges.clear()
+    state.me_engines.clear()
+    state.me_factories.clear()
+    state.me_class_factories.clear()
+    state.me_active_objects = 0u32
+    state.mfp_items.clear()
+    state.mfp_players.clear()
+    state.mfp_active_objects = 0u32
+    state.resamplers.clear()
+    state.rs_class_factories.clear()
+    state.rs_active_objects = 0u32
+    state.rs_server_locks = 0u32
+    state.wgs_iv50s.clear()
+    state.wmv_decoders.clear()
+    state.wmv_class_factories.clear()
+    state.wmv_server_locks = 0u64
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Internal ID, vtable, heap, and COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_id(mut state: MfCodecs3State) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: MfCodecs3State, iface: u32) -> u64 {
+    state.static_page_va + state.iface_vtbl_offsets[iface.to_u64()]
+}
+
+priv fn heap_alloc_zero(mut state: MfCodecs3State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)).ok() ?? 0u64
+}
+
+priv fn heap_free_raw(mut state: MfCodecs3State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 && !state.destroyed {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn alloc_com_face(
+    mut state: MfCodecs3State,
+    iface: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let face_va = heap_alloc_zero(mut state, 8u64)
+    if face_va == 0u64 { return 0u64 }
+    guest_wr_u64(face_va, vtbl_va(state, iface))
+    state.objects.insert(face_va, ComFace { iface, id })
+    face_va
+}
+
+priv fn free_com_face(
+    mut state: MfCodecs3State,
+    face_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if face_va == 0u64 { return }
+    let _ = state.objects.remove(face_va)
+    heap_free_raw(mut state, face_va)
+}
+
+priv fn lookup_face(state: MfCodecs3State, this_va: u64, iface: u32) -> Option<u32> {
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.iface != iface { return .None }
+    .Some(f.id)
+}
+
+priv fn release_if_foreign(mut state: MfCodecs3State, va: u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if va != 0u64 && !state.objects.contains(va) {
+        let _ = com_release(mut state, va)
+    }
+}

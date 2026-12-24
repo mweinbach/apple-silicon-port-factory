@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/evr.rs (EVR video sample) and
+// crates/win32-rt/src/misc/mfplat/sample.rs (buffer copy and flattening behavior).
+// Based on Wine 12.0-rc2 dlls/mfplat/sample.c, Copyright 2021 Nikolay Sivov for
+// CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `evr.dll` `EvrVideoSampleObj` (`IMFSample` + `IMFAttributes` + optional
+/// `IMFDesiredSample` + `IMFTrackedSample`), `MFCreateVideoSampleFromSurface`,
+/// and cross-slice hooks (`evr_new_video_sample`, `evr_attach_sample_lease`) for
+/// `win32-mfplat-b`.
+namespace win32_t3_mf_codecs_3
+
+@derive(Copy, Eq, Show)
+priv struct TrackedAllocator {
+    callback: u64
+    state_va: u64
+    state_is_self: bool
+}
+
+priv struct EvrVideoSampleObj {
+    face_sample: u64
+    face_desired: u64
+    face_tracked: u64
+    expose_desired: bool
+    refs: u32
+    attrs_va: u64
+    flags: u32
+    sample_time: Option<i64>
+    sample_duration: Option<i64>
+    buffers: Vec<u64>
+    has_desired: bool
+    desired_time: i64
+    desired_dur: i64
+    allocator: Option<TrackedAllocator>
+    lease_id: Option<u64>
+}
+
+priv fn evr_sample_drop_foreign(
+    mut state: MfCodecs3State,
+    move obj: EvrVideoSampleObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if obj.allocator is .Some(al) {
+        release_if_foreign(mut state, al.callback)
+        if !al.state_is_self { release_if_foreign(mut state, al.state_va) }
+    }
+    for i in 0u64..obj.buffers.len() {
+        release_if_foreign(mut state, obj.buffers[i])
+    }
+    release_if_foreign(mut state, obj.attrs_va)
+}
+
+priv fn evr_sample_qi_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.evr_samples.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_SAMPLE {
+        obj.face_sample
+    } else if iid == IID_IMF_DESIRED_SAMPLE && obj.expose_desired {
+        obj.face_desired
+    } else if iid == IID_IMF_TRACKED_SAMPLE {
+        obj.face_tracked
+    } else {
+        state.evr_samples.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.evr_samples.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn evr_sample_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.evr_samples.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.evr_samples.insert(id, move obj)
+    r
+}
+
+priv fn evr_sample_destroy_obj(
+    mut state: MfCodecs3State,
+    move obj: EvrVideoSampleObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    free_com_face(mut state, obj.face_sample)
+    free_com_face(mut state, obj.face_desired)
+    free_com_face(mut state, obj.face_tracked)
+    if obj.allocator is .Some(al) {
+        let _ = com_release(mut state, al.callback)
+        if !al.state_is_self { let _ = com_release(mut state, al.state_va) }
+    }
+    for i in 0u64..obj.buffers.len() {
+        let _ = com_release(mut state, obj.buffers[i])
+    }
+    let _ = com_release(mut state, obj.attrs_va)
+}
+
+priv fn evr_sample_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.evr_samples.remove(id) else { return 0u32 }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        state.evr_samples.insert(id, move obj)
+        return r
+    }
+    let alloc = obj.allocator
+    let lease = obj.lease_id
+    obj.allocator = .None
+    obj.lease_id = .None
+    let primary_va = obj.face_sample
+    let attrs_va = obj.attrs_va
+
+    if lease is .Some(lid) {
+        obj.refs = 1u32
+        obj.has_desired = false
+        obj.desired_time = 0i64
+        obj.desired_dur = 0i64
+        obj.flags = 0u32
+        obj.sample_time = .None
+        obj.sample_duration = .None
+        state.evr_samples.insert(id, move obj)
+        let _ = com_call_hr(mut state, attrs_va, 20u32, 0u64, 0u64, 0u64)
+        let recycled = MfCodecs3Host.mfplat_recycle_sample_lease(lid, primary_va)
+        if alloc is .Some(al) {
+            let _ = com_release(mut state, al.callback)
+            if !al.state_is_self { let _ = com_release(mut state, al.state_va) }
+        }
+        if !recycled {
+            if state.evr_samples.remove(id) is .Some(stale) {
+                evr_sample_destroy_obj(mut state, move stale)
+            }
+        }
+        return 0u32
+    }
+
+    if alloc is .Some(al) {
+        obj.refs = 1u32
+        state.evr_samples.insert(id, move obj)
+        let (hr, ar_va) = MfCodecs3Host.mf_create_async_result(primary_va, al.callback, al.state_va)
+        let _ = com_release(mut state, al.callback)
+        if !al.state_is_self { let _ = com_release(mut state, al.state_va) }
+        if hr >= 0i32 && ar_va != 0u64 {
+            let _ = MfCodecs3Host.mf_invoke_callback(ar_va)
+            let _ = com_release(mut state, ar_va)
+            let _ = evr_sample_release_id(mut state, id)
+        } else if state.evr_samples.remove(id) is .Some(dead) {
+            evr_sample_destroy_obj(mut state, move dead)
+        }
+        return 0u32
+    }
+
+    evr_sample_destroy_obj(mut state, move obj)
+    0u32
+}
+
+priv fn evr_sample_snapshot_buffers(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.evr_samples.remove(id) else { return .None }
+    let snap: Vec<u64> = Vec.with_capacity(obj.buffers.len())
+    for i in 0u64..obj.buffers.len() {
+        snap.push(obj.buffers[i])
+    }
+    state.evr_samples.insert(id, move obj)
+    for i in 0u64..snap.len() {
+        let _ = com_add_ref(mut state, snap[i])
+    }
+    .Some(move snap)
+}
+
+priv fn evr_sample_release_snapshot(
+    mut state: MfCodecs3State,
+    snap: [u64],
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    for i in 0u64..snap.len() {
+        let _ = com_release(mut state, snap[i])
+    }
+}
+
+priv fn evr_sample_read_locked(
+    mut state: MfCodecs3State,
+    buf_va: u64,
+    limit: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let (lhr, ptr, cap, cur) = buf_lock_raw(mut state, buf_va)
+    if lhr < 0i32 { return .Err(lhr) }
+    let res: Result<Vec<u8>, i32> = if cur > cap {
+        .Err(E_INVALIDARG)
+    } else if (cap != 0u32 && ptr == 0u64) || (cur != 0u32 && !readable_guest(ptr, cur.to_u64())) {
+        .Err(E_POINTER)
+    } else if cur.to_u64() > limit {
+        .Err(MF_E_BUFFERTOOSMALL)
+    } else {
+        .Ok(guest_read_bytes(ptr, cur.to_u64()))
+    }
+    let uhr = buf_unlock_raw(mut state, buf_va)
+    match move res {
+        .Err(e) => .Err(e)
+        .Ok(data) => if uhr < 0i32 { .Err(uhr) } else { .Ok(move data) }
+    }
+}
+
+priv fn evr_sample_write_buf(
+    mut state: MfCodecs3State,
+    dest_va: u64,
+    src: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let (lhr, ptr, cap, cur) = buf_lock_raw(mut state, dest_va)
+    if lhr < 0i32 { return lhr }
+    let hr = if cur > cap {
+        E_INVALIDARG
+    } else if (cap != 0u32 && ptr == 0u64) || (cur != 0u32 && !readable_guest(ptr, cur.to_u64())) {
+        E_POINTER
+    } else if src.len() > cap.to_u64() {
+        MF_E_BUFFERTOOSMALL
+    } else if !src.is_empty() && !writable_guest(ptr, src.len()) {
+        E_POINTER
+    } else {
+        guest_write_bytes(ptr, src)
+        S_OK
+    }
+    let uhr = buf_unlock_raw(mut state, dest_va)
+    let eff = if hr < 0i32 { hr } else { uhr }
+    if eff < 0i32 { return eff }
+    buf_set_cur_len(mut state, dest_va, low_u32(src.len()))
+}
+
+priv fn evr_sample_collect_bytes(
+    mut state: MfCodecs3State,
+    snap: [u64],
+    limit: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let out: Vec<u8> = []
+    for i in 0u64..snap.len() {
+        let rem = sat_sub64(limit, out.len())
+        let chunk = match evr_sample_read_locked(mut state, snap[i], rem) {
+            .Ok(c) => move c
+            .Err(hr) => return .Err(hr)
+        }
+        for j in 0u64..chunk.len() {
+            out.push(chunk[j])
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn evr_sample_convert_contiguous(
+    mut state: MfCodecs3State,
+    id: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    write_null_out(out_va)
+    let .Some(snap) = evr_sample_snapshot_buffers(mut state, id) else { return E_INVALIDARG }
+    if snap.is_empty() { return E_UNEXPECTED }
+    if snap.len() == 1u64 {
+        let single = snap[0u64]
+        if out_va != 0u64 {
+            let _ = com_add_ref(mut state, single)
+            guest_wr_u64(out_va, single)
+        }
+        evr_sample_release_snapshot(mut state, snap.view_of())
+        return S_OK
+    }
+    let data = match evr_sample_collect_bytes(mut state, snap.view_of(), 0xFFFF_FFFFu64) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            evr_sample_release_snapshot(mut state, snap.view_of())
+            return hr
+        }
+    }
+    let (bhr, new_buf) = MfCodecs3Host.mf_create_memory_buffer(low_u32(data.len()))
+    if bhr < 0i32 || new_buf == 0u64 {
+        evr_sample_release_snapshot(mut state, snap.view_of())
+        return if bhr < 0i32 { bhr } else { E_UNEXPECTED }
+    }
+    let whr = evr_sample_write_buf(mut state, new_buf, data.view_of())
+    if whr < 0i32 {
+        let _ = com_release(mut state, new_buf)
+        evr_sample_release_snapshot(mut state, snap.view_of())
+        return whr
+    }
+    let .Some(obj) = state.evr_samples.remove(id) else {
+        let _ = com_release(mut state, new_buf)
+        evr_sample_release_snapshot(mut state, snap.view_of())
+        return MF_E_INVALIDREQUEST
+    }
+    let same = obj.buffers.len() == snap.len()
+    if same {
+        for i in 0u64..snap.len() {
+            if obj.buffers[i] != snap[i] { same = false; break }
+        }
+    }
+    if !same {
+        state.evr_samples.insert(id, move obj)
+        let _ = com_release(mut state, new_buf)
+        evr_sample_release_snapshot(mut state, snap.view_of())
+        return MF_E_INVALIDREQUEST
+    }
+    let old_bufs = std.mem.replace(mut obj.buffers, [new_buf])
+    state.evr_samples.insert(id, move obj)
+    if out_va != 0u64 {
+        let _ = com_add_ref(mut state, new_buf)
+        guest_wr_u64(out_va, new_buf)
+    }
+    evr_sample_release_snapshot(mut state, old_bufs.view_of())
+    evr_sample_release_snapshot(mut state, snap.view_of())
+    S_OK
+}
+
+priv fn evr_sample_copy_to_buffer(
+    mut state: MfCodecs3State,
+    id: u32,
+    dest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if dest_va == 0u64 { return E_POINTER }
+    let .Some(snap) = evr_sample_snapshot_buffers(mut state, id) else { return E_INVALIDARG }
+    let hr = if snap.is_empty() {
+        buf_set_cur_len(mut state, dest_va, 0u32)
+    } else if snap.len() == 1u64 && snap[0u64] == dest_va {
+        let (lhr, ptr, cap, cur) = buf_lock_raw(mut state, dest_va)
+        if lhr < 0i32 {
+            lhr
+        } else {
+            let chk = if cur > cap {
+                E_INVALIDARG
+            } else if (cap != 0u32 && ptr == 0u64) || (cur != 0u32 && !readable_guest(ptr, cur.to_u64())) {
+                E_POINTER
+            } else {
+                S_OK
+            }
+            let uhr = buf_unlock_raw(mut state, dest_va)
+            if chk < 0i32 { chk } else { uhr }
+        }
+    } else if snap.len() == 1u64 {
+        match evr_sample_read_locked(mut state, snap[0u64], 0xFFFF_FFFFu64) {
+            .Ok(data) => evr_sample_write_buf(mut state, dest_va, data.view_of())
+            .Err(e) => e
+        }
+    } else {
+        let (mhr, limit) = buf_get_max_len(mut state, dest_va)
+        if mhr < 0i32 {
+            mhr
+        } else {
+            match evr_sample_collect_bytes(mut state, snap.view_of(), limit.to_u64()) {
+                .Ok(data) => evr_sample_write_buf(mut state, dest_va, data.view_of())
+                .Err(e) => e
+            }
+        }
+    }
+    evr_sample_release_snapshot(mut state, snap.view_of())
+    if hr == MF_E_BUFFERTOOSMALL {
+        let _ = buf_set_cur_len(mut state, dest_va, 0u32)
+    }
+    hr
+}
+
+priv fn evr_sample_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_VSAMPLE) else {
+        if slot == 0u32 || slot == 40u32 { write_null_out(a.r8) }
+        else if slot == 41u32 { write_null_out(a.rdx) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot >= 3u32 && slot <= 32u32 {
+        let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+        let attrs_va = v.attrs_va
+        let _ = com_add_ref(mut state, attrs_va)
+        let raw = if slot == 23u32 {
+            MfCodecs3Host.call_com_xmm2(attrs_va, 23u32, a.rdx, 0u64, a.xmm2)
+        } else {
+            com_call_raw(mut state, attrs_va, slot, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))
+        }
+        let _ = com_release(mut state, attrs_va)
+        return raw ?? hr_to_rax(E_UNEXPECTED)
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_sample_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_sample_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_sample_release_id(mut state, id).to_u64()
+        33u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            let f = v.flags
+            guest_wr_u32(a.rdx, f)
+            hr_to_rax(S_OK)
+        }
+        34u32 => {
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.flags = low_u32(a.rdx)
+            state.evr_samples.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        35u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            match v.sample_time {
+                .Some(t) => { guest_wr_i64(a.rdx, t); hr_to_rax(S_OK) }
+                .None => hr_to_rax(MF_E_NO_SAMPLE_TIMESTAMP)
+            }
+        }
+        36u32 => {
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.sample_time = .Some(a.rdx.cast_signed())
+            state.evr_samples.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        37u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            match v.sample_duration {
+                .Some(d) => { guest_wr_i64(a.rdx, d); hr_to_rax(S_OK) }
+                .None => hr_to_rax(MF_E_NO_SAMPLE_DURATION)
+            }
+        }
+        38u32 => {
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.sample_duration = .Some(a.rdx.cast_signed())
+            state.evr_samples.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        39u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let n = low_u32(obj.buffers.len())
+            state.evr_samples.insert(id, move obj)
+            guest_wr_u32(a.rdx, n)
+            hr_to_rax(S_OK)
+        }
+        40u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= obj.buffers.len() { state.evr_samples.insert(id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let b = obj.buffers[idx]
+            state.evr_samples.insert(id, move obj)
+            let _ = com_add_ref(mut state, b)
+            guest_wr_u64(a.r8, b)
+            hr_to_rax(S_OK)
+        }
+        41u32 => hr_to_rax(evr_sample_convert_contiguous(mut state, id, a.rdx))
+        42u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = com_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.evr_samples.remove(id) else {
+                let _ = com_release(mut state, a.rdx)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            obj.buffers.push(a.rdx)
+            state.evr_samples.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        43u32 => {
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= obj.buffers.len() { state.evr_samples.insert(id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let removed = obj.buffers[idx]
+            let prev = std.mem.replace(mut obj.buffers, [])
+            obj.buffers = remove_u64_at(prev, idx)
+            state.evr_samples.insert(id, move obj)
+            let _ = com_release(mut state, removed)
+            hr_to_rax(S_OK)
+        }
+        44u32 => {
+            let .Some(obj) = state.evr_samples.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            let old = std.mem.replace(mut obj.buffers, [])
+            state.evr_samples.insert(id, move obj)
+            evr_sample_release_snapshot(mut state, old.view_of())
+            hr_to_rax(S_OK)
+        }
+        45u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(snap) = evr_sample_snapshot_buffers(mut state, id) else { return hr_to_rax(E_INVALIDARG) }
+            let total: u32 = 0u32
+            for i in 0u64..snap.len() {
+                let (hr, len) = buf_get_cur_len(mut state, snap[i])
+                if hr < 0i32 {
+                    evr_sample_release_snapshot(mut state, snap.view_of())
+                    return hr_to_rax(hr)
+                }
+                let .Some(sum) = checked_add32(total, len) else {
+                    evr_sample_release_snapshot(mut state, snap.view_of())
+                    return hr_to_rax(E_OUTOFMEMORY)
+                }
+                total = sum
+            }
+            evr_sample_release_snapshot(mut state, snap.view_of())
+            guest_wr_u32(a.rdx, total)
+            hr_to_rax(S_OK)
+        }
+        46u32 => hr_to_rax(evr_sample_copy_to_buffer(mut state, id, a.rdx))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_desired_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_DESIRED) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_sample_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_sample_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_sample_release_id(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if !v.has_desired { return hr_to_rax(MF_E_NOT_INITIALIZED) }
+            let t = v.desired_time
+            let d = v.desired_dur
+            guest_wr_i64(a.rdx, t)
+            guest_wr_i64(a.r8, d)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if state.evr_samples.remove(id) is .Some(obj) {
+                obj.has_desired = true
+                obj.desired_time = a.rdx.cast_signed()
+                obj.desired_dur = a.r8.cast_signed()
+                state.evr_samples.insert(id, move obj)
+            }
+            0u64
+        }
+        5u32 => {
+            let attrs_va = 0u64
+            if state.evr_samples.remove(id) is .Some(obj) {
+                obj.has_desired = false
+                obj.desired_time = 0i64
+                obj.desired_dur = 0i64
+                obj.flags = 0u32
+                obj.sample_time = .None
+                obj.sample_duration = .None
+                attrs_va = obj.attrs_va
+                state.evr_samples.insert(id, move obj)
+            }
+            if attrs_va != 0u64 {
+                let _ = com_call_hr(mut state, attrs_va, 20u32, 0u64, 0u64, 0u64)
+            }
+            0u64
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn evr_tracked_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_TRACKED) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(evr_sample_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => evr_sample_add_ref_id(mut state, id).to_u64()
+        2u32 => evr_sample_release_id(mut state, id).to_u64()
+        3u32 => {
+            let p_alloc = a.rdx
+            let punk_state = a.r8
+            let .Some(v) = state.evr_samples.get_view(id) else { return hr_to_rax(E_INVALIDARG) }
+            if v.allocator.is_some() || v.lease_id.is_some() { return hr_to_rax(MF_E_NOTACCEPTING) }
+            let state_is_self = punk_state == v.face_sample
+                || punk_state == v.face_tracked
+                || (v.expose_desired && punk_state == v.face_desired)
+            if p_alloc == 0u64 { return hr_to_rax(S_OK) }
+            let _ = com_add_ref(mut state, p_alloc)
+            if punk_state != 0u64 && !state_is_self {
+                let _ = com_add_ref(mut state, punk_state)
+            }
+            let accepted = false
+            if state.evr_samples.remove(id) is .Some(obj) {
+                if obj.allocator.is_none() && obj.lease_id.is_none() {
+                    obj.allocator = .Some(TrackedAllocator { callback: p_alloc, state_va: punk_state, state_is_self })
+                    accepted = true
+                }
+                state.evr_samples.insert(id, move obj)
+            }
+            if !accepted {
+                let _ = com_release(mut state, p_alloc)
+                if !state_is_self { let _ = com_release(mut state, punk_state) }
+                return hr_to_rax(MF_E_NOTACCEPTING)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Cross-slice hook for `win32-mfplat-b` to allocate an EVR/tracked video sample
+/// (`expose_desired = true` for `evr.dll`, `false` for `MFCreateTrackedSample`).
+pub fn evr_new_video_sample(
+    mut state: MfCodecs3State,
+    expose_desired: bool,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if state.destroyed { return (E_UNEXPECTED, 0u64) }
+    let (ahr, attrs_va) = MfCodecs3Host.mf_create_attributes(8u32)
+    if ahr < 0i32 || attrs_va == 0u64 {
+        return (if ahr < 0i32 { ahr } else { E_OUTOFMEMORY }, 0u64)
+    }
+    let id = alloc_id(mut state)
+    let fs = alloc_com_face(mut state, IFACE_EVR_VSAMPLE, id)
+    let ft = alloc_com_face(mut state, IFACE_EVR_TRACKED, id)
+    let fd = if expose_desired { alloc_com_face(mut state, IFACE_EVR_DESIRED, id) } else { 0u64 }
+    if fs == 0u64 || ft == 0u64 || (expose_desired && fd == 0u64) {
+        free_com_face(mut state, fs)
+        free_com_face(mut state, ft)
+        free_com_face(mut state, fd)
+        let _ = com_release(mut state, attrs_va)
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    state.evr_samples.insert(id, EvrVideoSampleObj {
+        face_sample: fs
+        face_desired: fd
+        face_tracked: ft
+        expose_desired
+        refs: 1u32
+        attrs_va
+        flags: 0u32
+        sample_time: .None
+        sample_duration: .None
+        buffers: []
+        has_desired: false
+        desired_time: 0i64
+        desired_dur: 0i64
+        allocator: .None
+        lease_id: .None
+    })
+    (S_OK, fs)
+}
+
+/// Cross-slice hook for `win32-mfplat-b` to attach an allocator lease ID to a
+/// sample returned by `evr_new_video_sample`.
+pub fn evr_attach_sample_lease(
+    mut state: MfCodecs3State,
+    sample_va: u64,
+    lease_id: u64,
+) -> bool {
+    let .Some(id) = lookup_face(state, sample_va, IFACE_EVR_VSAMPLE) else { return false }
+    let .Some(obj) = state.evr_samples.remove(id) else { return false }
+    let ok = obj.lease_id.is_none() && obj.allocator.is_none()
+    if ok { obj.lease_id = .Some(lease_id) }
+    state.evr_samples.insert(id, move obj)
+    ok
+}
+
+priv fn mf_create_video_sample_from_surface(
+    mut state: MfCodecs3State,
+    p_unk_surface: u64,
+    pp_sample: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if pp_sample == 0u64 { return E_POINTER }
+    write_null_out(pp_sample)
+    let surf_buf = 0u64
+    if p_unk_surface != 0u64 {
+        let (hr1, b1) = MfCodecs3Host.mf_create_dxgi_surface_buffer(IID_IDXGI_SURFACE, p_unk_surface, 0u32, false)
+        let hr = hr1
+        surf_buf = b1
+        if hr == E_NOINTERFACE {
+            let (hr2, b2) = MfCodecs3Host.mf_create_dxgi_surface_buffer(IID_ID3D11_TEXTURE2D, p_unk_surface, 0u32, false)
+            hr = hr2
+            surf_buf = b2
+        }
+        if hr == E_NOINTERFACE {
+            let (hr3, b3) = MfCodecs3Host.mf_create_dx_surface_buffer(IID_IDIRECT3D_SURFACE9, p_unk_surface, false)
+            hr = hr3
+            surf_buf = b3
+        }
+        if hr == E_NOINTERFACE {
+            let (hr4, b4) = MfCodecs3Host.mf_create_dxgi_surface_buffer(IID_IUNKNOWN, p_unk_surface, 0u32, false)
+            hr = hr4
+            surf_buf = b4
+        }
+        if hr < 0i32 {
+            let _ = com_release(mut state, surf_buf)
+            return hr
+        }
+    }
+    let (shr, sample_va) = evr_new_video_sample(mut state, true)
+    if shr < 0i32 || sample_va == 0u64 {
+        let _ = com_release(mut state, surf_buf)
+        return if shr < 0i32 { shr } else { E_OUTOFMEMORY }
+    }
+    if surf_buf != 0u64 {
+        let ahr = com_call_hr(mut state, sample_va, 42u32, surf_buf, 0u64, 0u64)
+        let _ = com_release(mut state, surf_buf)
+        if ahr < 0i32 {
+            let _ = com_release(mut state, sample_va)
+            return ahr
+        }
+    }
+    guest_wr_u64(pp_sample, sample_va)
+    S_OK
+}

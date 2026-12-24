@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfmediaengine.rs.
+// Ported from Wine 11.23 dlls/mfmediaengine/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `mfmediaengine.dll` `IMFMediaEngine` / `IMFMediaEngineEx` (82 slots),
+/// `IMFGetService` (4 slots), and `IMFMediaEngineAudioEndpointId` (5 slots).
+namespace win32_t3_mf_codecs_3
+
+priv struct MediaEngineObj {
+    face_engine: u64
+    face_gs: u64
+    face_ep: u64
+    refs: u32
+    create_flags: u32
+    shutdown: bool
+    paused: bool
+    seeking: bool
+    ended: bool
+    autoplay: bool
+    looping: bool
+    muted: bool
+    has_video: bool
+    has_audio: bool
+    real_time_mode: bool
+    horizontal_mirror: bool
+    windowless_swapchain: bool
+    time_update_timer: bool
+    network_state: u16
+    ready_state: u16
+    preload: u32
+    error_code: u16
+    extended_error: i32
+    current_time: f64
+    start_time: f64
+    duration: f64
+    default_playback_rate: f64
+    playback_rate: f64
+    volume: f64
+    balance: f64
+    timeline_marker_timer: f64
+    audio_category: u32
+    audio_endpoint_role: u32
+    audio_endpoint_id: str
+    s3d_packing_mode: u32
+    s3d_render_mode: u32
+    video_width: u32
+    video_height: u32
+    current_source: Option<str>
+    callback_va: u64
+    attributes_va: u64
+    extension_va: u64
+    dxgi_manager_va: u64
+    byte_stream_va: u64
+    video_effects: Vec<MfpEffectEntry>
+    audio_effects: Vec<MfpEffectEntry>
+    stream_selections: Vec<bool>
+}
+
+priv fn me_drop_foreign(
+    mut state: MfCodecs3State,
+    move obj: MediaEngineObj,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    release_if_foreign(mut state, obj.callback_va)
+    release_if_foreign(mut state, obj.attributes_va)
+    release_if_foreign(mut state, obj.extension_va)
+    release_if_foreign(mut state, obj.dxgi_manager_va)
+    release_if_foreign(mut state, obj.byte_stream_va)
+    for i in 0u64..obj.video_effects.len() {
+        release_if_foreign(mut state, obj.video_effects[i].ptr)
+    }
+    for i in 0u64..obj.audio_effects.len() {
+        release_if_foreign(mut state, obj.audio_effects[i].ptr)
+    }
+}
+
+priv fn me_notify_one(
+    mut state: MfCodecs3State,
+    cb_va: u64,
+    event: u32,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if cb_va != 0u64 {
+        let _ = com_call_hr(mut state, cb_va, 3u32, event.to_u64(), 0u64, 0u64)
+    }
+}
+
+priv fn me_qi_id(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(obj) = state.me_engines.remove(id) else { return E_INVALIDARG }
+    let out = if iid == IID_IUNKNOWN || iid == IID_IMF_MEDIA_ENGINE || iid == IID_IMF_MEDIA_ENGINE_EX {
+        obj.face_engine
+    } else if iid == IID_IMF_GET_SERVICE {
+        obj.face_gs
+    } else if iid == IID_IMF_MEDIA_ENGINE_AUDIO_ENDPOINT_ID {
+        obj.face_ep
+    } else {
+        state.me_engines.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.me_engines.insert(id, move obj)
+    guest_wr_u64(ppv, out)
+    S_OK
+}
+
+priv fn me_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.me_engines.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.me_engines.insert(id, move obj)
+    r
+}
+
+priv fn me_release_id(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.me_engines.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_engine)
+        free_com_face(mut state, obj.face_gs)
+        free_com_face(mut state, obj.face_ep)
+        state.me_active_objects = sat_sub32(state.me_active_objects, 1u32)
+        let _ = com_release(mut state, obj.callback_va)
+        let _ = com_release(mut state, obj.attributes_va)
+        let _ = com_release(mut state, obj.extension_va)
+        let _ = com_release(mut state, obj.dxgi_manager_va)
+        let _ = com_release(mut state, obj.byte_stream_va)
+        for i in 0u64..obj.video_effects.len() { let _ = com_release(mut state, obj.video_effects[i].ptr) }
+        for i in 0u64..obj.audio_effects.len() { let _ = com_release(mut state, obj.audio_effects[i].ptr) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.me_engines.insert(id, move obj)
+    r
+}
+
+priv fn me_apply_source(
+    mut state: MfCodecs3State,
+    id: u32,
+    move url: Option<str>,
+    bs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(obj) = state.me_engines.remove(id) else {
+        let _ = com_release(mut state, bs_va)
+        return E_INVALIDARG
+    }
+    if obj.shutdown {
+        state.me_engines.insert(id, move obj)
+        let _ = com_release(mut state, bs_va)
+        return MF_E_SHUTDOWN
+    }
+    let has_url = match url {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+    let has_src = has_url || bs_va != 0u64
+    obj.current_source = move url
+    let old_bs = obj.byte_stream_va
+    obj.byte_stream_va = bs_va
+    obj.error_code = 0u16
+    obj.extended_error = S_OK
+    obj.current_time = 0.0f64
+    obj.ended = false
+    obj.seeking = false
+    if has_src {
+        obj.network_state = MF_MEDIA_ENGINE_NETWORK_IDLE
+        obj.ready_state = MF_MEDIA_ENGINE_READY_HAVE_ENOUGH_DATA
+        obj.has_audio = true
+        obj.has_video = (obj.create_flags & MF_MEDIA_ENGINE_AUDIOONLY) == 0u32
+        if std.f64.is_nan(obj.duration) { obj.duration = 0.0f64 }
+        if obj.stream_selections.is_empty() {
+            obj.stream_selections = if obj.has_video { [true, true] } else { [true] }
+        }
+        if obj.autoplay { obj.paused = false }
+    } else {
+        obj.network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE
+        obj.ready_state = MF_MEDIA_ENGINE_READY_HAVE_NOTHING
+        obj.has_audio = false
+        obj.has_video = false
+        obj.duration = f64_nan()
+        obj.stream_selections = []
+    }
+    let cb = obj.callback_va
+    let ap = obj.autoplay
+    state.me_engines.insert(id, move obj)
+    let _ = com_release(mut state, old_bs)
+    if cb != 0u64 {
+        let _ = com_add_ref(mut state, cb)
+        me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS)
+        if has_src {
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_LOADSTART)
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE)
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA)
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_LOADEDDATA)
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_CANPLAY)
+            if ap {
+                me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PLAY)
+                me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PLAYING)
+            }
+        } else {
+            me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_EMPTIED)
+        }
+        let _ = com_release(mut state, cb)
+    }
+    S_OK
+}
+
+priv fn me_set_current_time(
+    mut state: MfCodecs3State,
+    id: u32,
+    time: f64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if std.f64.is_nan(time) { return E_INVALIDARG }
+    let .Some(obj) = state.me_engines.remove(id) else { return E_INVALIDARG }
+    if obj.shutdown { state.me_engines.insert(id, move obj); return MF_E_SHUTDOWN }
+    obj.current_time = if std.f64.is_finite(obj.duration) && obj.duration > 0.0f64 {
+        f64_clamp(time, 0.0f64, obj.duration)
+    } else {
+        f64_max(time, 0.0f64)
+    }
+    obj.ended = false
+    obj.seeking = false
+    let cb = obj.callback_va
+    state.me_engines.insert(id, move obj)
+    if cb != 0u64 {
+        let _ = com_add_ref(mut state, cb)
+        me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_SEEKING)
+        me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_SEEKED)
+        me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE)
+        let _ = com_release(mut state, cb)
+    }
+    S_OK
+}
+
+priv fn me_get_buffered(
+    mut state: MfCodecs3State,
+    id: u32,
+    pp_range: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_range == 0u64 { return E_POINTER }
+    write_null_out(pp_range)
+    let .Some(v) = state.me_engines.get_view(id) else { return E_INVALIDARG }
+    if v.shutdown { return MF_E_SHUTDOWN }
+    let dur = v.duration
+    let has = std.f64.is_finite(dur) && dur > 0.0f64
+    let tr = me_create_time_range(mut state, has, 0.0f64, dur)
+    if tr == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u64(pp_range, tr)
+    S_OK
+}
+
+priv fn me_engine_dispatch_core(
+    mut state: MfCodecs3State,
+    id: u32,
+    slot: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    match slot {
+        0u32 => ret_hr(me_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => ret_u32(me_add_ref_id(mut state, id))
+        2u32 => ret_u32(me_release_id(mut state, id))
+        3u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            let code = v.error_code
+            let ext = v.extended_error
+            if code != 0u16 {
+                let er = me_create_error(mut state, code, ext)
+                if er == 0u64 { return ret_hr(E_OUTOFMEMORY) }
+                guest_wr_u64(a.rdx, er)
+            }
+            ret_hr(S_OK)
+        }
+        4u32 => {
+            let code = low_u32(a.rdx)
+            if code > MF_MEDIA_ENGINE_ERR_ENCRYPTED { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.error_code = code.to_u16()
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_INVALIDARG) }
+            let cnt = low_u32(com_call_raw(mut state, a.rdx, 3u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+            if cnt > 0u32 {
+                let s = heap_alloc_zero(mut state, 8u64)
+                if s != 0u64 {
+                    let ghr = com_call_hr(mut state, a.rdx, 4u32, 0u64, s, 0u64)
+                    let bstr = guest_rd_u64(s) ?? 0u64
+                    heap_free_raw(mut state, s)
+                    if ghr == S_OK && bstr != 0u64 {
+                        let u = guest_read_wstr(bstr)
+                        let hr = me_apply_source(mut state, id, .Some(move u), 0u64)
+                        MfCodecs3Host.sys_free_string(bstr)
+                        return ret_hr(hr)
+                    }
+                }
+            }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE
+            obj.ready_state = MF_MEDIA_ENGINE_READY_HAVE_NOTHING
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        6u32 => {
+            let url: Option<str> = if a.rdx == 0u64 { .None } else { .Some(guest_read_wstr(a.rdx)) }
+            ret_hr(me_apply_source(mut state, id, move url, 0u64))
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let src_opt: Option<str> = match obj.current_source {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            state.me_engines.insert(id, move obj)
+            if src_opt is .Some(s) {
+                let bstr = MfCodecs3Host.sys_alloc_string(s)
+                if bstr == 0u64 { return ret_hr(E_OUTOFMEMORY) }
+                guest_wr_u64(a.rdx, bstr)
+            }
+            ret_hr(S_OK)
+        }
+        8u32 => ret_u64(match state.me_engines.get_view(id) {
+            .Some(v) => v.network_state.to_u64()
+            .None => MF_MEDIA_ENGINE_NETWORK_EMPTY.to_u64()
+        })
+        9u32 => ret_u32(match state.me_engines.get_view(id) {
+            .Some(v) => v.preload
+            .None => MF_MEDIA_ENGINE_PRELOAD_MISSING
+        })
+        10u32 => {
+            let pl = low_u32(a.rdx)
+            if pl > MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.preload = pl
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        11u32 => ret_hr(me_get_buffered(mut state, id, a.rdx))
+        12u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let url_opt: Option<str> = match obj.current_source {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            let bs = obj.byte_stream_va
+            state.me_engines.insert(id, move obj)
+            if bs != 0u64 { let _ = com_add_ref(mut state, bs) }
+            ret_hr(me_apply_source(mut state, id, move url_opt, bs))
+        }
+        13u32 => {
+            if a.r8 == 0u64 { return ret_hr(E_POINTER) }
+            guest_wr_u32(a.r8, MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            let audio_only = (v.create_flags & MF_MEDIA_ENGINE_AUDIOONLY) != 0u32
+            let ext = v.extension_va
+            if ext != 0u64 {
+                let _ = com_add_ref(mut state, ext)
+                let hr = com_call_hr(mut state, ext, 3u32, if audio_only { TRUE.cast_unsigned().to_u64() } else { 0u64 }, a.rdx, a.r8)
+                let _ = com_release(mut state, ext)
+                if hr == S_OK && (guest_rd_u32(a.r8) ?? 0u32) != MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED {
+                    return ret_hr(S_OK)
+                }
+            }
+            let mime = guest_read_wstr(a.rdx)
+            guest_wr_u32(a.r8, evaluate_can_play_type(audio_only, mime))
+            ret_hr(S_OK)
+        }
+        14u32 => ret_u64(match state.me_engines.get_view(id) {
+            .Some(v) => v.ready_state.to_u64()
+            .None => MF_MEDIA_ENGINE_READY_HAVE_NOTHING.to_u64()
+        })
+        15u32 => ret_hr(match state.me_engines.get_view(id) {
+            .Some(v) if v.seeking => TRUE
+            _ => FALSE
+        })
+        16u32 => ret_f64(match state.me_engines.get_view(id) {
+            .Some(v) => v.current_time
+            .None => 0.0f64
+        })
+        17u32 => ret_hr(me_set_current_time(mut state, id, a.f64_arg(1u64)))
+        18u32 => ret_f64(match state.me_engines.get_view(id) {
+            .Some(v) => v.start_time
+            .None => 0.0f64
+        })
+        19u32 => ret_f64(match state.me_engines.get_view(id) {
+            .Some(v) => v.duration
+            .None => f64_nan()
+        })
+        20u32 => ret_hr(match state.me_engines.get_view(id) {
+            .Some(v) if !v.paused => FALSE
+            _ => TRUE
+        })
+        21u32 => ret_f64(match state.me_engines.get_view(id) {
+            .Some(v) => v.default_playback_rate
+            .None => 1.0f64
+        })
+        22u32 => {
+            let rate = a.f64_arg(1u64)
+            if std.f64.is_nan(rate) { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let cb = if obj.default_playback_rate != rate { obj.default_playback_rate = rate; obj.callback_va } else { 0u64 }
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 { let _ = com_add_ref(mut state, cb); me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_RATECHANGE); let _ = com_release(mut state, cb) }
+            ret_hr(S_OK)
+        }
+        23u32 => ret_f64(match state.me_engines.get_view(id) {
+            .Some(v) => v.playback_rate
+            .None => 1.0f64
+        })
+        24u32 => {
+            let rate = a.f64_arg(1u64)
+            if std.f64.is_nan(rate) { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let cb = if obj.playback_rate != rate { obj.playback_rate = rate; obj.callback_va } else { 0u64 }
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 { let _ = com_add_ref(mut state, cb); me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_RATECHANGE); let _ = com_release(mut state, cb) }
+            ret_hr(S_OK)
+        }
+        25u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            let cur = v.current_time
+            let tr = me_create_time_range(mut state, cur > 0.0f64, 0.0f64, cur)
+            if tr == 0u64 { return ret_hr(E_OUTOFMEMORY) }
+            guest_wr_u64(a.rdx, tr)
+            ret_hr(S_OK)
+        }
+        26u32 => ret_hr(me_get_buffered(mut state, id, a.rdx))
+        27u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.ended => TRUE, _ => FALSE })
+        28u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.autoplay => TRUE, _ => FALSE })
+        29u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.autoplay = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        30u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.looping => TRUE, _ => FALSE })
+        31u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.looping = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        32u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let was_paused = obj.paused
+            obj.paused = false
+            obj.ended = false
+            let ready = obj.ready_state >= MF_MEDIA_ENGINE_READY_HAVE_METADATA
+            let cb = obj.callback_va
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 {
+                let _ = com_add_ref(mut state, cb)
+                me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS)
+                if was_paused {
+                    me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PLAY)
+                    me_notify_one(mut state, cb, if ready { MF_MEDIA_ENGINE_EVENT_PLAYING } else { MF_MEDIA_ENGINE_EVENT_WAITING })
+                }
+                let _ = com_release(mut state, cb)
+            }
+            ret_hr(S_OK)
+        }
+        33u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let was_playing = !obj.paused
+            obj.paused = true
+            obj.ended = false
+            let cb = obj.callback_va
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 {
+                let _ = com_add_ref(mut state, cb)
+                if was_playing {
+                    me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE)
+                    me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PAUSE)
+                }
+                me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS)
+                let _ = com_release(mut state, cb)
+            }
+            ret_hr(S_OK)
+        }
+        34u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.muted => TRUE, _ => FALSE })
+        35u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let b = low_u32(a.rdx) != 0u32
+            let cb = if obj.muted != b { obj.muted = b; obj.callback_va } else { 0u64 }
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 { let _ = com_add_ref(mut state, cb); me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE); let _ = com_release(mut state, cb) }
+            ret_hr(S_OK)
+        }
+        36u32 => ret_f64(match state.me_engines.get_view(id) { .Some(v) => v.volume, .None => 1.0f64 })
+        37u32 => {
+            let vol = a.f64_arg(1u64)
+            if std.f64.is_nan(vol) || vol < 0.0f64 || vol > 1.0f64 { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let cb = if obj.volume != vol { obj.volume = vol; obj.callback_va } else { 0u64 }
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 { let _ = com_add_ref(mut state, cb); me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE); let _ = com_release(mut state, cb) }
+            ret_hr(S_OK)
+        }
+        38u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.has_video => TRUE, _ => FALSE })
+        39u32 => ret_hr(match state.me_engines.get_view(id) { .Some(v) if v.has_audio => TRUE, _ => FALSE })
+        40u32 => {
+            if a.rdx == 0u64 && a.r8 == 0u64 { return ret_hr(E_INVALIDARG) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            let vw = v.video_width
+            let vh = v.video_height
+            if vw == 0u32 && vh == 0u32 { return ret_hr(E_FAIL) }
+            if a.rdx != 0u64 { guest_wr_u32(a.rdx, vw) }
+            if a.r8 != 0u64 { guest_wr_u32(a.r8, vh) }
+            ret_hr(S_OK)
+        }
+        41u32 => {
+            if a.rdx == 0u64 && a.r8 == 0u64 { return ret_hr(E_INVALIDARG) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            if v.video_width == 0u32 && v.video_height == 0u32 { return ret_hr(E_FAIL) }
+            if a.rdx != 0u64 { guest_wr_u32(a.rdx, 1u32) }
+            if a.r8 != 0u64 { guest_wr_u32(a.r8, 1u32) }
+            ret_hr(S_OK)
+        }
+        42u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.shutdown = true
+            let old_bs = obj.byte_stream_va
+            obj.byte_stream_va = 0u64
+            let old_v = std.mem.replace(mut obj.video_effects, [])
+            let old_a = std.mem.replace(mut obj.audio_effects, [])
+            state.me_engines.insert(id, move obj)
+            let _ = com_release(mut state, old_bs)
+            for i in 0u64..old_v.len() { let _ = com_release(mut state, old_v[i].ptr) }
+            for i in 0u64..old_a.len() { let _ = com_release(mut state, old_a[i].ptr) }
+            ret_hr(S_OK)
+        }
+        43u32 => {
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            ret_hr(if a.rdx == 0u64 { E_INVALIDARG } else { S_FALSE })
+        }
+        44u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_i64(a.rdx, std.i64.MIN)
+            ret_hr(S_FALSE)
+        }
+        _ => ret_hr(E_NOTIMPL)
+    }
+}
+
+priv fn me_engine_dispatch_ex(
+    mut state: MfCodecs3State,
+    id: u32,
+    slot: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    match slot {
+        45u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_INVALIDARG) }
+            let url: Option<str> = if a.r8 == 0u64 { .None } else { .Some(guest_read_wstr(a.r8)) }
+            let _ = com_add_ref(mut state, a.rdx)
+            ret_hr(me_apply_source(mut state, id, move url, a.rdx))
+        }
+        46u32 => {
+            if a.r8 == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_zero(a.r8, 24u64)
+            guest_wr_u16(a.r8, VT_UI4)
+            ret_hr(S_OK)
+        }
+        47u32 | 51u32 | 58u32 => {
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            ret_hr(if v.shutdown { MF_E_SHUTDOWN } else { S_OK })
+        }
+        48u32 => ret_f64(match state.me_engines.get_view(id) { .Some(v) => v.balance, .None => 0.0f64 })
+        49u32 => {
+            let bal = a.f64_arg(1u64)
+            if std.f64.is_nan(bal) || bal < -1.0f64 || bal > 1.0f64 { return ret_hr(E_INVALIDARG) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let cb = if obj.balance != bal { obj.balance = bal; obj.callback_va } else { 0u64 }
+            state.me_engines.insert(id, move obj)
+            if cb != 0u64 { let _ = com_add_ref(mut state, cb); me_notify_one(mut state, cb, MF_MEDIA_ENGINE_EVENT_BALANCECHANGE); let _ = com_release(mut state, cb) }
+            ret_hr(S_OK)
+        }
+        50u32 => {
+            let rate = a.f64_arg(1u64)
+            ret_hr(if !std.f64.is_nan(rate) && rate >= 0.0f64 && rate <= 16.0f64 { TRUE } else { FALSE })
+        }
+        52u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let flags = if obj.current_source.is_some() || obj.byte_stream_va != 0u64 { 0x06u32 } else { 0u32 }
+            state.me_engines.insert(id, move obj)
+            guest_wr_u32(a.rdx, flags)
+            ret_hr(S_OK)
+        }
+        53u32 => {
+            guest_zero(a.r8, 24u64)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            ret_hr(if v.shutdown { MF_E_SHUTDOWN } else { MF_E_NOT_FOUND })
+        }
+        54u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let n = low_u32(obj.stream_selections.len())
+            state.me_engines.insert(id, move obj)
+            guest_wr_u32(a.rdx, n)
+            ret_hr(S_OK)
+        }
+        55u32 => {
+            guest_zero(a.r9, 24u64)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            ret_hr(if v.shutdown { MF_E_SHUTDOWN } else { MF_E_NOT_FOUND })
+        }
+        56u32 => {
+            if a.r8 == 0u64 { return ret_hr(E_POINTER) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            if idx >= obj.stream_selections.len() { state.me_engines.insert(id, move obj); return ret_hr(E_INVALIDARG) }
+            let sel = obj.stream_selections[idx]
+            state.me_engines.insert(id, move obj)
+            guest_wr_i32(a.r8, if sel { TRUE } else { FALSE })
+            ret_hr(S_OK)
+        }
+        57u32 => {
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            if idx >= obj.stream_selections.len() { state.me_engines.insert(id, move obj); return ret_hr(E_INVALIDARG) }
+            obj.stream_selections[idx] = low_u32(a.r8) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        59u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_i32(a.rdx, FALSE)
+            ret_hr(S_OK)
+        }
+        60u32 | 61u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let _ = com_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.me_engines.remove(id) else {
+                let _ = com_release(mut state, a.rdx)
+                return ret_hr(E_INVALIDARG)
+            }
+            if obj.shutdown {
+                state.me_engines.insert(id, move obj)
+                let _ = com_release(mut state, a.rdx)
+                return ret_hr(MF_E_SHUTDOWN)
+            }
+            let entry = MfpEffectEntry { ptr: a.rdx, optional: low_u32(a.r8) != 0u32 }
+            if slot == 60u32 { obj.video_effects.push(entry) } else { obj.audio_effects.push(entry) }
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        62u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            let ov = std.mem.replace(mut obj.video_effects, [])
+            let oa = std.mem.replace(mut obj.audio_effects, [])
+            state.me_engines.insert(id, move obj)
+            for i in 0u64..ov.len() { let _ = com_release(mut state, ov[i].ptr) }
+            for i in 0u64..oa.len() { let _ = com_release(mut state, oa[i].ptr) }
+            ret_hr(S_OK)
+        }
+        63u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.timeline_marker_timer = a.f64_arg(1u64)
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        64u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            let t = v.timeline_marker_timer
+            guest_wr_f64(a.rdx, t)
+            ret_hr(S_OK)
+        }
+        65u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.timeline_marker_timer = f64_nan()
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        66u32 => ret_hr(FALSE)
+        67u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, v.s3d_packing_mode)
+            ret_hr(S_OK)
+        }
+        68u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.s3d_packing_mode = low_u32(a.rdx)
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        69u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, v.s3d_render_mode)
+            ret_hr(S_OK)
+        }
+        70u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.s3d_render_mode = low_u32(a.rdx)
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        71u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.windowless_swapchain = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        72u32 => {
+            write_null_out(a.rdx)
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            ret_hr(if v.shutdown { MF_E_SHUTDOWN } else { MF_E_INVALIDREQUEST })
+        }
+        73u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.horizontal_mirror = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        74u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, v.audio_category)
+            ret_hr(S_OK)
+        }
+        75u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.audio_category = low_u32(a.rdx)
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        76u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_u32(a.rdx, v.audio_endpoint_role)
+            ret_hr(S_OK)
+        }
+        77u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.audio_endpoint_role = low_u32(a.rdx)
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        78u32 => {
+            if a.rdx == 0u64 { return ret_hr(E_POINTER) }
+            let .Some(v) = state.me_engines.get_view(id) else { return ret_hr(E_INVALIDARG) }
+            if v.shutdown { return ret_hr(MF_E_SHUTDOWN) }
+            guest_wr_i32(a.rdx, if v.real_time_mode { TRUE } else { FALSE })
+            ret_hr(S_OK)
+        }
+        79u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.real_time_mode = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        80u32 => ret_hr(me_set_current_time(mut state, id, a.f64_arg(1u64)))
+        81u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return ret_hr(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return ret_hr(MF_E_SHUTDOWN) }
+            obj.time_update_timer = low_u32(a.rdx) != 0u32
+            state.me_engines.insert(id, move obj)
+            ret_hr(S_OK)
+        }
+        _ => ret_hr(E_NOTIMPL)
+    }
+}
+
+priv fn me_engine_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_ENGINE) else {
+        if slot == 0u32 { write_null_out(a.r8); return ret_hr(E_INVALIDARG) }
+        if slot == 3u32 || slot == 7u32 || slot == 11u32 || slot == 25u32 || slot == 26u32 || slot == 72u32 { write_null_out(a.rdx); return ret_hr(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 || slot == 8u32 || slot == 9u32 || slot == 14u32 || slot == 15u32 || slot == 27u32 || slot == 28u32 || slot == 30u32 || slot == 34u32 || slot == 38u32 || slot == 39u32 || slot == 50u32 || slot == 66u32 { return ret_u64(0u64) }
+        if slot == 20u32 { return ret_hr(TRUE) }
+        if slot == 16u32 || slot == 18u32 || slot == 48u32 { return ret_f64(0.0f64) }
+        if slot == 19u32 { return ret_f64(f64_nan()) }
+        if slot == 21u32 || slot == 23u32 || slot == 36u32 { return ret_f64(1.0f64) }
+        return ret_hr(E_INVALIDARG)
+    }
+    if slot < 45u32 {
+        me_engine_dispatch_core(mut state, id, slot, a)
+    } else {
+        me_engine_dispatch_ex(mut state, id, slot, a)
+    }
+}
+
+priv fn me_gs_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_GS) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        else if slot == 3u32 { write_null_out(a.r9) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(me_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => me_add_ref_id(mut state, id).to_u64()
+        2u32 => me_release_id(mut state, id).to_u64()
+        3u32 => { write_null_out(a.r9); hr_to_rax(E_NOTIMPL) }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn me_ep_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_EP) else {
+        if slot == 0u32 { write_null_out(a.r8) }
+        else if slot == 4u32 { write_null_out(a.rdx) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(me_qi_id(mut state, id, a.rdx, a.r8))
+        1u32 => me_add_ref_id(mut state, id).to_u64()
+        2u32 => me_release_id(mut state, id).to_u64()
+        3u32 => {
+            let .Some(obj) = state.me_engines.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            obj.audio_endpoint_id = guest_read_wstr(a.rdx)
+            state.me_engines.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(obj) = state.me_engines.remove(id) else { return hr_to_rax(E_INVALIDARG) }
+            if obj.shutdown { state.me_engines.insert(id, move obj); return hr_to_rax(MF_E_SHUTDOWN) }
+            let ep = obj.audio_endpoint_id.clone()
+            state.me_engines.insert(id, move obj)
+            let mem = alloc_co_task_wstr(ep)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn me_create_engine(
+    mut state: MfCodecs3State,
+    flags: u32,
+    p_attr: u64,
+    pp_engine: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if pp_engine == 0u64 { return E_POINTER }
+    write_null_out(pp_engine)
+    if p_attr == 0u64 { return E_POINTER }
+    let (hr_cb, cb_raw) = attr_get_unknown(mut state, p_attr, MF_MEDIA_ENGINE_CALLBACK, IID_IMF_MEDIA_ENGINE_NOTIFY)
+    if hr_cb < 0i32 || cb_raw == 0u64 {
+        let _ = com_release(mut state, cb_raw)
+        return min_i32(hr_cb, E_INVALIDARG)
+    }
+    let (hr_ext, ext_va0) = attr_get_unknown(mut state, p_attr, MF_MEDIA_ENGINE_EXTENSION, IID_IMF_MEDIA_ENGINE_EXTENSION)
+    let ext_va = if hr_ext >= 0i32 { ext_va0 } else { 0u64 }
+    let (hr_dx, dx_va0) = attr_get_unknown(mut state, p_attr, MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMF_DXGI_DEVICE_MANAGER)
+    let dx_va = if hr_dx >= 0i32 { dx_va0 } else { 0u64 }
+    let audio_cat = attr_get_u32(mut state, p_attr, MF_MEDIA_ENGINE_AUDIO_CATEGORY) ?? 0u32
+    let audio_role = attr_get_u32(mut state, p_attr, MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE) ?? 1u32
+
+    let (ahr, own_attrs0) = MfCodecs3Host.mf_create_attributes(4u32)
+    let own_attrs = if ahr == S_OK && own_attrs0 != 0u64 {
+        let _ = com_call_hr(mut state, p_attr, 32u32, own_attrs0, 0u64, 0u64)
+        own_attrs0
+    } else {
+        let _ = com_release(mut state, own_attrs0)
+        0u64
+    }
+
+    let id = alloc_id(mut state)
+    let fe = alloc_com_face(mut state, IFACE_ME_ENGINE, id)
+    let fg = alloc_com_face(mut state, IFACE_ME_GS, id)
+    let fp = alloc_com_face(mut state, IFACE_ME_EP, id)
+    if fe == 0u64 || fg == 0u64 || fp == 0u64 {
+        free_com_face(mut state, fe)
+        free_com_face(mut state, fg)
+        free_com_face(mut state, fp)
+        let _ = com_release(mut state, cb_raw)
+        let _ = com_release(mut state, ext_va)
+        let _ = com_release(mut state, dx_va)
+        let _ = com_release(mut state, own_attrs)
+        return E_OUTOFMEMORY
+    }
+    state.me_active_objects = sat_add32(state.me_active_objects, 1u32)
+    state.me_engines.insert(id, MediaEngineObj {
+        face_engine: fe
+        face_gs: fg
+        face_ep: fp
+        refs: 1u32
+        create_flags: flags & MF_MEDIA_ENGINE_CREATEFLAGS_MASK
+        shutdown: false
+        paused: true
+        seeking: false
+        ended: false
+        autoplay: false
+        looping: false
+        muted: (flags & MF_MEDIA_ENGINE_FORCEMUTE) != 0u32
+        has_video: false
+        has_audio: false
+        real_time_mode: (flags & MF_MEDIA_ENGINE_REAL_TIME_MODE) != 0u32
+        horizontal_mirror: false
+        windowless_swapchain: false
+        time_update_timer: false
+        network_state: MF_MEDIA_ENGINE_NETWORK_EMPTY
+        ready_state: MF_MEDIA_ENGINE_READY_HAVE_NOTHING
+        preload: MF_MEDIA_ENGINE_PRELOAD_MISSING
+        error_code: 0u16
+        extended_error: S_OK
+        current_time: 0.0f64
+        start_time: 0.0f64
+        duration: f64_nan()
+        default_playback_rate: 1.0f64
+        playback_rate: 1.0f64
+        volume: 1.0f64
+        balance: 0.0f64
+        timeline_marker_timer: f64_nan()
+        audio_category: audio_cat
+        audio_endpoint_role: audio_role
+        audio_endpoint_id: ""
+        s3d_packing_mode: 0u32
+        s3d_render_mode: 0u32
+        video_width: 0u32
+        video_height: 0u32
+        current_source: .None
+        callback_va: cb_raw
+        attributes_va: own_attrs
+        extension_va: ext_va
+        dxgi_manager_va: dx_va
+        byte_stream_va: 0u64
+        video_effects: []
+        audio_effects: []
+        stream_selections: []
+    })
+    guest_wr_u64(pp_engine, fe)
+    S_OK
+}

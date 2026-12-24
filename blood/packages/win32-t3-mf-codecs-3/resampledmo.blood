@@ -1,0 +1,908 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/resampledmo.rs.
+// Ported from Wine 11.23 dlls/resampledmo/ (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `resampledmo.dll` `CResamplerMediaObject` multi-interface COM wrapper
+/// (`IUnknown` w/ aggregation, `IMFTransform`, `IMediaObject`, `IPropertyBag`,
+/// `IPropertyStore`, `IWMResamplerProps`), `IClassFactory`, and `Dll*` exports.
+namespace win32_t3_mf_codecs_3
+
+priv fn rs_inner_add_ref(mut state: MfCodecs3State, id: u32) -> u32 {
+    let .Some(obj) = state.resamplers.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.resamplers.insert(id, move obj)
+    r
+}
+
+priv fn rs_inner_release(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.resamplers.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_unk)
+        free_com_face(mut state, obj.face_mft)
+        free_com_face(mut state, obj.face_dmo)
+        free_com_face(mut state, obj.face_bag)
+        free_com_face(mut state, obj.face_store)
+        free_com_face(mut state, obj.face_props)
+        state.rs_active_objects = sat_sub32(state.rs_active_objects, 1u32)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.resamplers.insert(id, move obj)
+    r
+}
+
+priv fn rs_outer_add_ref(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let outer = match state.resamplers.get_view(id) {
+        .Some(o) => o.outer
+        .None => return 0u32
+    }
+    if outer == 0u64 { rs_inner_add_ref(mut state, id) } else { com_add_ref(mut state, outer) }
+}
+
+priv fn rs_outer_release(
+    mut state: MfCodecs3State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let outer = match state.resamplers.get_view(id) {
+        .Some(o) => o.outer
+        .None => return 0u32
+    }
+    if outer == 0u64 { rs_inner_release(mut state, id) } else { com_release(mut state, outer) }
+}
+
+priv fn rs_inner_qi(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some(o) = state.resamplers.get_view(id) else { return E_INVALIDARG }
+    let fu = o.face_unk
+    let fm = o.face_mft
+    let fd = o.face_dmo
+    let fb = o.face_bag
+    let fs = o.face_store
+    let fp = o.face_props
+    let target = if iid == IID_IUNKNOWN {
+        fu
+    } else if iid == IID_IMF_TRANSFORM {
+        fm
+    } else if iid == IID_IMEDIA_OBJECT {
+        fd
+    } else if iid == IID_IPROPERTY_BAG {
+        fb
+    } else if iid == IID_IPROPERTY_STORE {
+        fs
+    } else if iid == IID_IWM_RESAMPLER_PROPS {
+        fp
+    } else {
+        return E_NOINTERFACE
+    }
+    if iid == IID_IUNKNOWN {
+        let _ = rs_inner_add_ref(mut state, id)
+    } else {
+        let _ = rs_outer_add_ref(mut state, id)
+    }
+    guest_wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn rs_outer_qi(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let outer = match state.resamplers.get_view(id) {
+        .Some(o) => o.outer
+        .None => { write_null_out(ppv); return E_INVALIDARG }
+    }
+    if outer == 0u64 {
+        rs_inner_qi(mut state, id, riid_va, ppv)
+    } else {
+        com_call_hr(mut state, outer, 0u32, riid_va, ppv, 0u64)
+    }
+}
+
+priv fn rs_write_dmo_mt(
+    dst_va: u64,
+    subtype: port_bytes.Guid,
+    sample_size: u32,
+    wfx_bytes: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let mem = alloc_co_task_bytes(wfx_bytes)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    guest_zero(dst_va, DMO_MT_SIZE)
+    guest_wr_guid(dst_va + DMO_MT_OFF_MAJOR, MEDIATYPE_AUDIO)
+    guest_wr_guid(dst_va + DMO_MT_OFF_SUBTYPE, subtype)
+    guest_wr_u32(dst_va + DMO_MT_OFF_FIXED, 1u32)
+    guest_wr_u32(dst_va + DMO_MT_OFF_SAMPLE_SIZE, sample_size)
+    guest_wr_guid(dst_va + DMO_MT_OFF_FORMATTYPE, FORMAT_WAVEFORMATEX)
+    guest_wr_u32(dst_va + DMO_MT_OFF_CB_FORMAT, low_u32(wfx_bytes.len()))
+    guest_wr_u64(dst_va + DMO_MT_OFF_PB_FORMAT, mem)
+    S_OK
+}
+
+priv fn rs_build_avail_wfx(type_index: u32) -> (port_bytes.Guid, u32, Vec<u8>) {
+    let is_float = (type_index % 2u32) == 0u32
+    let subtype = if is_float { MEDIASUBTYPE_IEEE_FLOAT } else { MEDIASUBTYPE_PCM }
+    let tag: u16 = if is_float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM }
+    let ch: u16 = if type_index >= 2u32 { 2u16 } else { 0u16 }
+    let sr: u32 = if type_index >= 2u32 { 48_000u32 } else { 0u32 }
+    let bits: u16 = if type_index >= 2u32 { if is_float { 32u16 } else { 16u16 } } else { 0u16 }
+    let align: u16 = (bits / 8u16) * ch
+    let avg: u32 = sr * align.to_u32()
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_u16_le(tag)
+    b.push_u16_le(ch)
+    b.push_u32_le(sr)
+    b.push_u32_le(avg)
+    b.push_u16_le(align)
+    b.push_u16_le(bits)
+    b.push_u16_le(0u16)
+    (subtype, align.to_u32(), std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn rs_parse_dmo_mt(pmt: u64) -> Result<AudioFormat, i32> needs { port_guest_mem.GuestMemSys } {
+    let major = guest_rd_guid(pmt + DMO_MT_OFF_MAJOR) ?? GUID_ZERO
+    let sub = guest_rd_guid(pmt + DMO_MT_OFF_SUBTYPE) ?? GUID_ZERO
+    let ftype = guest_rd_guid(pmt + DMO_MT_OFF_FORMATTYPE) ?? GUID_ZERO
+    let cb = guest_rd_u32(pmt + DMO_MT_OFF_CB_FORMAT) ?? 0u32
+    let pb = guest_rd_u64(pmt + DMO_MT_OFF_PB_FORMAT) ?? 0u64
+    if major != MEDIATYPE_AUDIO || ftype != FORMAT_WAVEFORMATEX { return .Err(DMO_E_INVALIDTYPE) }
+    if sub != MEDIASUBTYPE_PCM && sub != MEDIASUBTYPE_IEEE_FLOAT { return .Err(DMO_E_INVALIDTYPE) }
+    if pb == 0u64 || cb < 16u32 { return .Err(DMO_E_INVALIDTYPE) }
+    let cap = min_u64(cb.to_u64(), 40u64)
+    let raw = guest_read_bytes(pb, cap)
+    match parse_wfx_slice(raw.view_of()) {
+        .Some(f) => .Ok(move f)
+        .None => .Err(DMO_E_INVALIDTYPE)
+    }
+}
+
+priv fn rs_set_type_common(
+    mut state: MfCodecs3State,
+    id: u32,
+    is_output: bool,
+    stream_idx: u32,
+    pmt: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if stream_idx != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
+    if pmt == 0u64 || (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
+        let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+        if is_output { obj.out_fmt = .None } else { obj.in_fmt = .None }
+        rs_flush(mut obj)
+        state.resamplers.insert(id, move obj)
+        return S_OK
+    }
+    let fmt = match rs_parse_dmo_mt(pmt) {
+        .Ok(f) => move f
+        .Err(hr) => return hr
+    }
+    let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+    if is_output && obj.in_fmt.is_none() {
+        state.resamplers.insert(id, move obj)
+        return DMO_E_TYPE_NOT_SET
+    }
+    if (flags & DMO_SET_TYPEF_TEST_ONLY) != 0u32 {
+        state.resamplers.insert(id, move obj)
+        return S_OK
+    }
+    if is_output { obj.out_fmt = .Some(move fmt) } else { obj.in_fmt = .Some(move fmt) }
+    rs_flush(mut obj)
+    state.resamplers.insert(id, move obj)
+    S_OK
+}
+
+priv fn rs_dmo_process_output(
+    mut state: MfCodecs3State,
+    id: u32,
+    count: u32,
+    buffers_va: u64,
+    status_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if buffers_va == 0u64 { return E_POINTER }
+    if count != 1u32 { return E_INVALIDARG }
+    if status_va != 0u64 { guest_wr_u32(status_va, 0u32) }
+    let p_buf = guest_rd_u64(buffers_va) ?? 0u64
+    if p_buf == 0u64 {
+        let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+        let had = !obj.pending_out_bytes.is_empty()
+        obj.pending_out_bytes = []
+        state.resamplers.insert(id, move obj)
+        guest_wr_u32(buffers_va + 8u64, 0u32)
+        return if had { S_OK } else { S_FALSE }
+    }
+    let s = heap_alloc_zero(mut state, 16u64)
+    if s == 0u64 { return E_OUTOFMEMORY }
+    let hr_m = com_call_hr(mut state, p_buf, 4u32, s, 0u64, 0u64)
+    let max_len = guest_rd_u32(s) ?? 0u32
+    if hr_m < 0i32 { heap_free_raw(mut state, s); return hr_m }
+    let hr_b = com_call_hr(mut state, p_buf, 5u32, s, s + 8u64, 0u64)
+    let dst_ptr = guest_rd_u64(s) ?? 0u64
+    heap_free_raw(mut state, s)
+    if hr_b < 0i32 { return hr_b }
+
+    let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+    let pulled = rs_pull_output(mut obj, max_len.to_u64())
+    state.resamplers.insert(id, move obj)
+    let (bytes, ts, dur, incomplete) = match move pulled {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if !bytes.is_empty() && dst_ptr != 0u64 {
+        guest_write_bytes(dst_ptr, bytes.view_of())
+    }
+    let _ = com_call_hr(mut state, p_buf, 3u32, bytes.len(), 0u64, 0u64)
+    if bytes.is_empty() {
+        guest_wr_u32(buffers_va + 8u64, 0u32)
+        return S_FALSE
+    }
+    let out_flags = DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT | DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH
+    if incomplete { out_flags = out_flags | DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE }
+    if ts is .Some(t) {
+        out_flags = out_flags | DMO_OUTPUT_DATA_BUFFERF_TIME
+        guest_wr_i64(buffers_va + 16u64, t)
+    }
+    guest_wr_i64(buffers_va + 24u64, dur)
+    guest_wr_u32(buffers_va + 8u64, out_flags)
+    S_OK
+}
+
+priv fn rs_dmo_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_DMO) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_outer_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_outer_add_ref(mut state, id).to_u64()
+        2u32 => rs_outer_release(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 | 5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            guest_wr_u32(a.r8, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES)
+            hr_to_rax(S_OK)
+        }
+        6u32 | 7u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = low_u32(a.r8)
+            let limit = if slot == 6u32 { 2u32 } else { 4u32 }
+            if ti >= limit { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_to_rax(S_OK) }
+            let (sub, align, wfx) = rs_build_avail_wfx(ti)
+            hr_to_rax(rs_write_dmo_mt(a.r9, sub, align, wfx.view_of()))
+        }
+        8u32 => hr_to_rax(rs_set_type_common(mut state, id, false, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        9u32 => hr_to_rax(rs_set_type_common(mut state, id, true, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        10u32 | 11u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let fmt_opt: Option<AudioFormat> = if slot == 10u32 {
+                match obj.in_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }
+            } else {
+                match obj.out_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }
+            }
+            state.resamplers.insert(id, move obj)
+            let .Some(f) = move fmt_opt else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let raw = copy_slice_to_vec(f.raw_bytes, 0u64, f.raw_len)
+            hr_to_rax(rs_write_dmo_mt(a.r8, pcm_subtype_guid(f.encoding), low_u32(f.block_align), raw.view_of()))
+        }
+        12u32 => {
+            let align_va = a.arg(4u64)
+            if a.r8 == 0u64 || a.r9 == 0u64 || align_va == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let sz_opt: Option<u32> = if obj.out_fmt.is_some() {
+                match obj.in_fmt { .Some(f) => .Some(low_u32(f.block_align)), .None => .None }
+            } else { .None }
+            state.resamplers.insert(id, move obj)
+            let .Some(sz) = sz_opt else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, sz)
+            guest_wr_u32(a.r9, 0u32)
+            guest_wr_u32(align_va, 1u32)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let sz_opt: Option<u32> = if obj.in_fmt.is_some() {
+                match obj.out_fmt { .Some(f) => .Some(low_u32(f.block_align)), .None => .None }
+            } else { .None }
+            state.resamplers.insert(id, move obj)
+            let .Some(sz) = sz_opt else { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, sz)
+            guest_wr_u32(a.r9, 1u32)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            guest_wr_i64(a.r8, 0i64)
+            hr_to_rax(S_OK)
+        }
+        15u32 => hr_to_rax(if low_u32(a.rdx) != 0u32 { DMO_E_INVALIDSTREAMINDEX } else { S_OK })
+        16u32 => {
+            if state.resamplers.remove(id) is .Some(obj) {
+                rs_flush(mut obj)
+                state.resamplers.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if state.resamplers.remove(id) is .Some(obj) {
+                obj.draining = true
+                state.resamplers.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        18u32 | 19u32 | 23u32 => hr_to_rax(S_OK)
+        20u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let ready = rs_has_output_ready(obj)
+            state.resamplers.insert(id, move obj)
+            guest_wr_u32(a.r8, if !ready { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let s = heap_alloc_zero(mut state, 16u64)
+            if s == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let ghr = com_call_hr(mut state, a.r8, 5u32, s, s + 8u64, 0u64)
+            let ptr = guest_rd_u64(s) ?? 0u64
+            let len = guest_rd_u32(s + 8u64) ?? 0u32
+            heap_free_raw(mut state, s)
+            if ghr < 0i32 { return hr_to_rax(ghr) }
+            let bytes = if ptr == 0u64 || len == 0u32 { [] } else { guest_read_bytes(ptr, len.to_u64()) }
+            let ts: Option<i64> = if (low_u32(a.r9) & DMO_INPUT_DATA_BUFFERF_TIME) != 0u32 {
+                .Some(a.arg(4u64).cast_signed())
+            } else { .None }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let hr = rs_push_input(mut obj, bytes.view_of(), ts)
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(hr)
+        }
+        22u32 => hr_to_rax(rs_dmo_process_output(mut state, id, low_u32(a.r8), a.r9, a.arg(4u64)))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_mf_type_from_wfx(
+    mut state: MfCodecs3State,
+    wfx: [u8],
+    pp_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let (hr, mf_mt) = MfCodecs3Host.mf_create_media_type()
+    if hr < 0i32 || mf_mt == 0u64 { return if hr < 0i32 { hr } else { E_OUTOFMEMORY } }
+    if wfx.len() >= 16u64 {
+        let ihr = MfCodecs3Host.mf_init_media_type_from_wfx(mf_mt, wfx)
+        if ihr < 0i32 {
+            let _ = com_release(mut state, mf_mt)
+            return ihr
+        }
+    }
+    guest_wr_u64(pp_type, mf_mt)
+    S_OK
+}
+
+priv fn rs_mft_set_type(
+    mut state: MfCodecs3State,
+    id: u32,
+    is_output: bool,
+    stream_id: u32,
+    mf_type: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if mf_type == 0u64 {
+        let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+        if is_output { obj.out_fmt = .None } else { obj.in_fmt = .None }
+        rs_flush(mut obj)
+        state.resamplers.insert(id, move obj)
+        return S_OK
+    }
+    let wfx = match MfCodecs3Host.mf_create_wfx_from_media_type(mf_type) {
+        .Ok(b) => move b
+        .Err(_) => return MF_E_INVALIDMEDIATYPE
+    }
+    let .Some(fmt) = parse_wfx_slice(wfx.view_of()) else { return MF_E_INVALIDMEDIATYPE }
+    let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
+    if is_output && obj.in_fmt.is_none() {
+        state.resamplers.insert(id, move obj)
+        return MF_E_TRANSFORM_TYPE_NOT_SET
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 {
+        state.resamplers.insert(id, move obj)
+        return S_OK
+    }
+    if is_output { obj.out_fmt = .Some(move fmt) } else { obj.in_fmt = .Some(move fmt) }
+    rs_flush(mut obj)
+    state.resamplers.insert(id, move obj)
+    S_OK
+}
+
+priv fn rs_mft_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_MFT) else {
+        if slot == 0u32 || slot == 9u32 || slot == 10u32 || slot == 17u32 || slot == 18u32 { write_null_out(a.r8) }
+        else if slot == 8u32 { write_null_out(a.rdx) }
+        else if slot == 13u32 || slot == 14u32 { write_null_out(a.r9) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_outer_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_outer_add_ref(mut state, id).to_u64()
+        2u32 => rs_outer_release(mut state, id).to_u64()
+        3u32 => {
+            let om = a.arg(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || om == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            guest_wr_u32(a.r9, 1u32)
+            guest_wr_u32(om, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 | 11u32 | 12u32 | 21u32 | 22u32 => hr_to_rax(E_NOTIMPL)
+        6u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let sz_opt: Option<u32> = if obj.out_fmt.is_some() {
+                match obj.in_fmt { .Some(f) => .Some(low_u32(f.block_align)), .None => .None }
+            } else { .None }
+            state.resamplers.insert(id, move obj)
+            guest_zero(a.r8, 24u64)
+            let .Some(sz) = sz_opt else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8 + 12u64, sz)
+            guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let sz_opt: Option<u32> = if obj.in_fmt.is_some() {
+                match obj.out_fmt { .Some(f) => .Some(low_u32(f.block_align)), .None => .None }
+            } else { .None }
+            state.resamplers.insert(id, move obj)
+            guest_zero(a.r8, 12u64)
+            let .Some(sz) = sz_opt else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8 + 4u64, sz)
+            guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { write_null_out(a.rdx); hr_to_rax(E_NOTIMPL) }
+        9u32 | 10u32 => { write_null_out(a.r8); hr_to_rax(E_NOTIMPL) }
+        13u32 | 14u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let ti = low_u32(a.r8)
+            let limit = if slot == 13u32 { 2u32 } else { 4u32 }
+            if ti >= limit { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let (_, _, wfx) = rs_build_avail_wfx(ti)
+            hr_to_rax(rs_mf_type_from_wfx(mut state, wfx.view_of(), a.r9))
+        }
+        15u32 => hr_to_rax(rs_mft_set_type(mut state, id, false, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        16u32 => hr_to_rax(rs_mft_set_type(mut state, id, true, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        17u32 | 18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let fmt_opt: Option<AudioFormat> = if slot == 17u32 {
+                match obj.in_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }
+            } else {
+                match obj.out_fmt { .Some(f) => .Some(clone_audio_fmt(f)), .None => .None }
+            }
+            state.resamplers.insert(id, move obj)
+            let .Some(f) = move fmt_opt else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let raw = copy_slice_to_vec(f.raw_bytes, 0u64, f.raw_len)
+            hr_to_rax(rs_mf_type_from_wfx(mut state, raw.view_of(), a.r8))
+        }
+        19u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let ready = rs_has_output_ready(obj)
+            state.resamplers.insert(id, move obj)
+            guest_wr_u32(a.r8, if !ready { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let ready = rs_has_output_ready(obj)
+            state.resamplers.insert(id, move obj)
+            guest_wr_u32(a.rdx, if ready { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let msg = low_u32(a.rdx)
+            if state.resamplers.remove(id) is .Some(obj) {
+                if msg == MFT_MESSAGE_COMMAND_FLUSH || msg == MFT_MESSAGE_DROP_SAMPLES {
+                    rs_flush(mut obj)
+                } else if msg == MFT_MESSAGE_COMMAND_DRAIN {
+                    obj.draining = true
+                }
+                state.resamplers.insert(id, move obj)
+            }
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let (thr, ts_val) = sample_get_i64_slot(mut state, a.r8, 35u32)
+            let ts: Option<i64> = if thr >= 0i32 { .Some(ts_val) } else { .None }
+            let (chr, buf_va) = sample_convert_contiguous(mut state, a.r8)
+            if chr < 0i32 || buf_va == 0u64 { return hr_to_rax(if chr < 0i32 { chr } else { E_POINTER }) }
+            let (lhr, ptr, _ml, cur_l) = buf_lock_raw(mut state, buf_va)
+            if lhr < 0i32 {
+                let _ = com_release(mut state, buf_va)
+                return hr_to_rax(lhr)
+            }
+            let bytes = if ptr == 0u64 || cur_l == 0u32 { [] } else { guest_read_bytes(ptr, cur_l.to_u64()) }
+            let _ = buf_unlock_raw(mut state, buf_va)
+            let _ = com_release(mut state, buf_va)
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let hr = rs_push_input(mut obj, bytes.view_of(), ts)
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(mf_hr_from_dmo(hr))
+        }
+        25u32 => {
+            let outputs = a.r9
+            let status_va = a.arg(4u64)
+            if outputs == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.r8) != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if status_va != 0u64 { guest_wr_u32(status_va, 0u32) }
+            let p_sample = guest_rd_u64(outputs + 8u64) ?? 0u64
+            if p_sample == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let (chr, buf_va) = sample_convert_contiguous(mut state, p_sample)
+            if chr < 0i32 || buf_va == 0u64 { return hr_to_rax(if chr < 0i32 { chr } else { E_POINTER }) }
+            let (lhr, dst_ptr, max_len, _cl) = buf_lock_raw(mut state, buf_va)
+            if lhr < 0i32 {
+                let _ = com_release(mut state, buf_va)
+                return hr_to_rax(lhr)
+            }
+            let .Some(obj) = state.resamplers.remove(id) else {
+                let _ = buf_unlock_raw(mut state, buf_va)
+                let _ = com_release(mut state, buf_va)
+                return hr_to_rax(E_POINTER)
+            }
+            let pulled = rs_pull_output(mut obj, max_len.to_u64())
+            state.resamplers.insert(id, move obj)
+            let (bytes, ts, dur, incomplete) = match move pulled {
+                .Ok(v) => move v
+                .Err(hr) => {
+                    let _ = buf_unlock_raw(mut state, buf_va)
+                    let _ = com_release(mut state, buf_va)
+                    return hr_to_rax(mf_hr_from_dmo(hr))
+                }
+            }
+            if !bytes.is_empty() && dst_ptr != 0u64 {
+                guest_write_bytes(dst_ptr, bytes.view_of())
+            }
+            let _ = buf_unlock_raw(mut state, buf_va)
+            let _ = buf_set_cur_len(mut state, buf_va, low_u32(bytes.len()))
+            let _ = com_release(mut state, buf_va)
+            if bytes.is_empty() {
+                guest_wr_u32(outputs + 16u64, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)
+                return hr_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT)
+            }
+            if ts is .Some(t) { let _ = com_call_hr(mut state, p_sample, 36u32, t.cast_unsigned(), 0u64, 0u64) }
+            let _ = com_call_hr(mut state, p_sample, 38u32, dur.cast_unsigned(), 0u64, 0u64)
+            guest_wr_u32(outputs + 16u64, if incomplete { MFT_OUTPUT_DATA_BUFFER_INCOMPLETE } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_unk_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_UNK) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_inner_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_inner_add_ref(mut state, id).to_u64()
+        2u32 => rs_inner_release(mut state, id).to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_bag_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_BAG) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_outer_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_outer_add_ref(mut state, id).to_u64()
+        2u32 => rs_outer_release(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let key = guest_read_wstr(a.rdx)
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            let found = obj.props.contains(key)
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(if found { S_OK } else { E_INVALIDARG })
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let key = guest_read_wstr(a.rdx)
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            obj.props.insert(move key, 1i32)
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_store_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_STORE) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_outer_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_outer_add_ref(mut state, id).to_u64()
+        2u32 => rs_outer_release(mut state, id).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_wr_u32(a.rdx, 0u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => hr_to_rax(E_INVALIDARG)
+        5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            guest_zero(a.r8, 24u64)
+            hr_to_rax(S_OK)
+        }
+        6u32 | 7u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_props_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_PROPS) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_outer_qi(mut state, id, a.rdx, a.r8))
+        1u32 => rs_outer_add_ref(mut state, id).to_u64()
+        2u32 => rs_outer_release(mut state, id).to_u64()
+        3u32 => {
+            let len = low_u32(a.rdx).cast_signed()
+            if len < 1i32 || len > 60i32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            obj.half_filter_length = len
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let .Some(obj) = state.resamplers.remove(id) else { return hr_to_rax(E_POINTER) }
+            if a.rdx == 0u64 {
+                obj.has_user_mtx = false
+                obj.user_channel_mtx = []
+                state.resamplers.insert(id, move obj)
+                return hr_to_rax(S_OK)
+            }
+            let in_ch = match obj.in_fmt { .Some(f) => f.channels, .None => 0u64 }
+            let out_ch = match obj.out_fmt { .Some(f) => f.channels, .None => 0u64 }
+            if in_ch == 0u64 || out_ch == 0u64 {
+                state.resamplers.insert(id, move obj)
+                return hr_to_rax(DMO_E_TYPE_NOT_SET)
+            }
+            let n = in_ch * out_ch
+            let v: Vec<f32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let f = guest_rd_f32(a.rdx + i * 4u64) ?? 0.0f32
+                v.push(if std.f32.is_finite(f) { f } else { 0.0f32 })
+            }
+            obj.has_user_mtx = true
+            obj.user_channel_mtx = move v
+            state.resamplers.insert(id, move obj)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_cf_qi(
+    mut state: MfCodecs3State,
+    id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return E_NOINTERFACE }
+    let .Some(obj) = state.rs_class_factories.remove(id) else { return E_INVALIDARG }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let fv = obj.face_va
+    state.rs_class_factories.insert(id, obj)
+    guest_wr_u64(ppv, fv)
+    S_OK
+}
+
+priv fn rs_cf_release(mut state: MfCodecs3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.rs_class_factories.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_face(mut state, obj.face_va)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.rs_class_factories.insert(id, obj)
+    r
+}
+
+priv fn rs_cf_dispatch(
+    mut state: MfCodecs3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_CF) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        else if slot == 3u32 { write_null_out(a.r9); return hr_to_rax(E_INVALIDARG) }
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(rs_cf_qi(mut state, id, a.rdx, a.r8))
+        1u32 => {
+            let .Some(obj) = state.rs_class_factories.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.rs_class_factories.insert(id, obj)
+            r.to_u64()
+        }
+        2u32 => rs_cf_release(mut state, id).to_u64()
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+            if a.rdx != 0u64 && iid != IID_IUNKNOWN { return hr_to_rax(E_NOINTERFACE) }
+            let rid = alloc_id(mut state)
+            let fu = alloc_com_face(mut state, IFACE_RS_UNK, rid)
+            let fm = alloc_com_face(mut state, IFACE_RS_MFT, rid)
+            let fd = alloc_com_face(mut state, IFACE_RS_DMO, rid)
+            let fb = alloc_com_face(mut state, IFACE_RS_BAG, rid)
+            let fs = alloc_com_face(mut state, IFACE_RS_STORE, rid)
+            let fp = alloc_com_face(mut state, IFACE_RS_PROPS, rid)
+            if fu == 0u64 || fm == 0u64 || fd == 0u64 || fb == 0u64 || fs == 0u64 || fp == 0u64 {
+                free_com_face(mut state, fu)
+                free_com_face(mut state, fm)
+                free_com_face(mut state, fd)
+                free_com_face(mut state, fb)
+                free_com_face(mut state, fs)
+                free_com_face(mut state, fp)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            state.rs_active_objects = sat_add32(state.rs_active_objects, 1u32)
+            state.resamplers.insert(rid, ResamplerObj {
+                face_unk: fu
+                face_mft: fm
+                face_dmo: fd
+                face_bag: fb
+                face_store: fs
+                face_props: fp
+                outer: a.rdx
+                refs: 1u32
+                in_fmt: .None
+                out_fmt: .None
+                half_filter_length: 30i32
+                has_user_mtx: false
+                user_channel_mtx: []
+                pending_in: []
+                prev_frames: []
+                phase: 0.0f64
+                next_timestamp: .None
+                pending_out_bytes: []
+                draining: false
+                props: Map.new()
+            })
+            let hr = rs_inner_qi(mut state, rid, a.r8, a.r9)
+            let _ = rs_inner_release(mut state, rid)
+            hr_to_rax(hr)
+        }
+        4u32 => {
+            if low_u32(a.rdx) != 0u32 {
+                state.rs_server_locks = sat_add32(state.rs_server_locks, 1u32)
+            } else {
+                state.rs_server_locks = sat_sub32(state.rs_server_locks, 1u32)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn rs_dll_can_unload_now(state: MfCodecs3State) -> i32 {
+    if state.rs_active_objects == 0u32 && state.rs_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn rs_dll_get_class_object(
+    mut state: MfCodecs3State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return E_POINTER }
+    if clsid != CLSID_CRESAMPLER_MEDIA_OBJECT { return CLASS_E_CLASSNOTAVAILABLE }
+    let cid = alloc_id(mut state)
+    let cfv = alloc_com_face(mut state, IFACE_RS_CF, cid)
+    if cfv == 0u64 { return E_OUTOFMEMORY }
+    state.rs_class_factories.insert(cid, SimpleRefObj { face_va: cfv, refs: 1u32 })
+    let hr = rs_cf_qi(mut state, cid, riid, ppv)
+    let _ = rs_cf_release(mut state, cid)
+    hr
+}
+
+priv fn rs_dll_register_server() -> i32 needs { MfCodecs3Host } {
+    MfCodecs3Host.dmo_register_resampler("Resampler DMO", CLSID_CRESAMPLER_MEDIA_OBJECT, DMOCATEGORY_AUDIO_EFFECT)
+}
+
+priv fn rs_dll_unregister_server() -> i32 needs { MfCodecs3Host } {
+    let _ = MfCodecs3Host.dmo_unregister_resampler(CLSID_CRESAMPLER_MEDIA_OBJECT, DMOCATEGORY_AUDIO_EFFECT)
+    S_OK
+}
