@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcp{60,70,71,80,90,100,110,120,140,_win}.rs
+// and Wine 12.0-rc2 dlls/msvcp{60,80,90,100,110,120,140}/tests/ (LGPL-2.1-or-later).
+// Copyright 2000 Jon Griffiths, Copyright 2010-2016 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard, Copyright 2014 Yifu Wang for ESRI,
+// Copyright 2015 YongHao Hu, Copyright 2016 Daniel Lehman.
+/// Integration and runtime-dispatch tests for `win32_msvcp_tables`.
+namespace win32_msvcp_tables
+
+priv fn make_cstr(mut leg: win32_msvcp_legacy.MsvcpLegacyState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let p = leg.alloc_local(raw.len() + 1u64, false)
+    assert p != 0u64
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(p, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(p + raw.len(), 0u8)
+    p
+}
+
+priv fn make_wstr(mut leg: win32_msvcp_legacy.MsvcpLegacyState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let p = leg.alloc_local((raw.len() + 1u64) * 2u64, false)
+    assert p != 0u64
+    for i in 0u64..raw.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, raw[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + raw.len() * 2u64, 0u16)
+    p
+}
+
+priv fn read_ascii(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    if va == 0u64 { return "" }
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn resolve_fn_va(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> u64 {
+    match (try reg.resolve_name(dll, name)) {
+        .Ok(.FnPtr(va)) => va
+        other => {
+            assert false
+            let _ = other
+            0u64
+        }
+    }
+}
+
+priv fn resolve_data_va(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> u64 {
+    match (try reg.resolve_name(dll, name)) {
+        .Ok(.DataPtr(va)) => va
+        other => {
+            assert false
+            let _ = other
+            0u64
+        }
+    }
+}
+
+priv fn dll15_index(dll: str) -> Option<u64> {
+    match dll {
+        "msvcp60.dll" => .Some(0u64)
+        "msvcp70.dll" => .Some(1u64)
+        "msvcp71.dll" => .Some(2u64)
+        "msvcp80.dll" => .Some(3u64)
+        "msvcp90.dll" => .Some(4u64)
+        "msvcp100.dll" => .Some(5u64)
+        "msvcp110.dll" => .Some(6u64)
+        "msvcp120.dll" => .Some(7u64)
+        "msvcp120_app.dll" => .Some(8u64)
+        "msvcp140.dll" => .Some(9u64)
+        "msvcp140_1.dll" => .Some(10u64)
+        "msvcp140_2.dll" => .Some(11u64)
+        "msvcp140_atomic_wait.dll" => .Some(12u64)
+        "msvcp140_codecvt_ids.dll" => .Some(13u64)
+        "msvcp_win.dll" => .Some(14u64)
+        _ => .None
+    }
+}
+
+priv struct TestBundle {
+    reg: win32_abi_core.DllRegistry
+    msvcp: win32_msvcp.MsvcpState
+    streams: win32_msvcp_streams.MsvcpStreamsState
+    locale: win32_msvcp_locale.MsvcpLocaleState
+    facets: win32_msvcp_facets.MsvcpFacetsState
+    legacy: win32_msvcp_legacy.MsvcpLegacyState
+    tables: MsvcpTablesState
+}
+
+priv fn TestBundle.init() -> Option<(TestBundle, RegisterStats)> needs { port_guest_mem.GuestMemSys } {
+    let reg = win32_abi_core.DllRegistry.new()
+    let .Ok(msvcp) = try win32_msvcp.MsvcpState.default_new() else { return .None }
+    let .Ok(streams) = try win32_msvcp_streams.MsvcpStreamsState.default_new() else { return .None }
+    let .Ok(locale) = try win32_msvcp_locale.MsvcpLocaleState.new() else { return .None }
+    let .Ok(facets) = try win32_msvcp_facets.MsvcpFacetsState.new() else { return .None }
+    let .Ok(legacy) = try win32_msvcp_legacy.MsvcpLegacyState.new() else { return .None }
+    let .Ok(tables) = try MsvcpTablesState.new() else { return .None }
+    let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+    let c1 = reg.builtin_count()
+    let n_streams = win32_msvcp_streams.register_all_exports(mut reg, mut streams)
+    let c2 = reg.builtin_count()
+    assert n_streams == 3742u64
+    assert c2 - c1 == n_streams
+
+    let n_locale = win32_msvcp_locale.register_exports(mut reg, locale)
+    let c3 = reg.builtin_count()
+    assert n_locale == 2904u64
+    assert c3 - c2 == n_locale
+
+    win32_msvcp_facets.register_exports(mut reg, facets)
+    let c4 = reg.builtin_count()
+    assert c4 - c3 == 4068u64
+
+    let n_legacy = win32_msvcp_legacy.register_exports(mut reg, legacy)
+    let c5 = reg.builtin_count()
+    assert n_legacy == 327u64
+    assert c5 - c4 == n_legacy
+
+    let stats = register_exports(mut reg, mut tables, mut legacy)
+    let c6 = reg.builtin_count()
+    assert stats.skipped_existing == 0u64
+    assert stats.replaced_stubs == 0u64
+    assert stats.replaced_forwards == 0u64
+    assert stats.fn_added == TOTAL_FN_ROW_COUNT
+    assert stats.data_added == DATA_ROW_COUNT
+    assert stats.fwd_added == FWD_ROW_COUNT
+    assert stats.core_written() == 2432u64
+    assert stats.app120_fwd_added == 1533u64
+    assert stats.total_written() == 3965u64
+    assert c6 - c5 == 3965u64
+
+    .Some((TestBundle {
+        reg: move reg
+        msvcp: move msvcp
+        streams: move streams
+        locale: move locale
+        facets: move facets
+        legacy: move legacy
+        tables: move tables
+    }, stats))
+}
+
+priv fn TestBundle.destroy(mut b: TestBundle) needs { port_guest_mem.GuestMemSys } {
+    b.tables.destroy()
+    b.tables.destroy() // idempotent
+    assert b.tables.is_destroyed()
+    assert collect_data_exports(b.tables).is_empty()
+    b.legacy.destroy()
+    b.facets.destroy()
+    b.locale.destroy()
+    b.streams.destroy()
+    b.msvcp.destroy()
+}
+
+priv fn read_win32_apis_tsv() -> str needs { std.sys.Fs } {
+    let r1: Option<str> = try std.sys.Fs.read_text("../db/win32_apis.tsv")
+    if r1 is .Some(raw) {
+        return move raw
+    }
+    let r2: Option<str> = try std.sys.Fs.read_text("db/win32_apis.tsv")
+    if r2 is .Some(raw) {
+        return move raw
+    }
+    assert false
+    ""
+}
+
+test "all 6 packages: zero collisions, exact 18015/18015 TSV coverage, all forwards resolve" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let .Some((b, _)) = TestBundle.init() else {
+            assert false
+            return
+        }
+
+        // Also register external forward target DLLs so every .Forward resolves terminally.
+        let _ = win32_crt.register_exports(mut b.reg) { id => 0xFFFF_6100_0000_0000u64 + id.to_u64() * 16u64 }
+        win32_ucrt_io.register_exports(mut b.reg)
+        let _ = win32_ucrt_sys.register_exports(mut b.reg)
+        win32_concrt.register_exports(mut b.reg)
+        let _ = win32_kernel32.register_exports(mut b.reg) { id => 0xFFFF_6200_0000_0000u64 + id.to_u64() * 16u64 }
+
+        // Check every single TSV row across all 15 msvcp* DLLs.
+        let raw = read_win32_apis_tsv()
+        let n = raw.len()
+        let header_nl = find_byte_in(raw, 0u64, n, '\n')
+        let pos = if header_nl < n { header_nl + 1u64 } else { n }
+        let counts: [u64; 15] = [0u64; 15]
+        let resolved_counts: [u64; 15] = [0u64; 15]
+        let total: u64 = 0u64
+        while pos < n {
+            let nl = find_byte_in(raw, pos, n, '\n')
+            let end = if nl > pos && raw.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+            let line: view str = raw[pos..end]
+            pos = if nl < n { nl + 1u64 } else { n }
+            let t1 = find_byte_in(line, 0u64, line.len(), '\t')
+            if t1 == line.len() { continue }
+            let dll: view str = line[0u64..t1]
+            let .Some(di) = dll15_index(dll) else { continue }
+            let t2 = find_byte_in(line, t1 + 1u64, line.len(), '\t')
+            let t3 = find_byte_in(line, t2 + 1u64, line.len(), '\t')
+            let t4 = find_byte_in(line, t3 + 1u64, line.len(), '\t')
+            let t5 = find_byte_in(line, t4 + 1u64, line.len(), '\t')
+            let kind: view str = line[t4 + 1u64..t5]
+            if kind != "real" && kind != "partial" { continue }
+            let sym: view str = line[t1 + 1u64..t2]
+            counts[di] += 1u64
+            total += 1u64
+            assert b.reg.contains_direct(dll, .Name(sym.to_owned()))
+            match (try b.reg.resolve_name(dll, sym)) {
+                .Ok(.FnPtr(_)) | .Ok(.DataPtr(_)) => {
+                    resolved_counts[di] += 1u64
+                }
+                _ => {
+                    assert false
+                }
+            }
+        }
+        let expected: [u64; 15] = [
+            2343u64, 46u64, 46u64, 3126u64, 3137u64,
+            1628u64, 1555u64, 1533u64, 1533u64, 1489u64,
+            7u64, 44u64, 32u64, 4u64, 1492u64,
+        ]
+        assert total == 18015u64
+        for i in 0u64..15u64 {
+            assert counts[i] == expected[i]
+            assert resolved_counts[i] == expected[i]
+        }
+
+        // Verify dispatch band & metadata invariants.
+        assert DISPATCH_BASE == 0xFFFF_4D53_5400_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 106u64
+        assert DISPATCH_END == DISPATCH_BASE + 106u64 * 16u64
+        assert LEGACY_OP_TOTAL_COUNT == 1389u64
+        assert LOCAL_BINDING_COUNT == 256u64
+        assert FACET_DTOR_COUNT == 24u64
+        assert TOTAL_FN_ROW_COUNT == 1669u64
+        assert DATA_ROW_COUNT == 201u64
+        assert FWD_ROW_COUNT == 562u64
+        assert TOTAL_CORE_ROW_COUNT == 2432u64
+
+        // Spot-check DataPtr catalog (201 entries) and distinct values.
+        let de = collect_data_exports(b.tables)
+        assert de.len() == 201u64
+        let de2 = collect_data_exports_from_legacy(b.legacy, b.msvcp.byte_reverse_table())
+        assert de2.len() == 201u64
+        for i in 0u64..de.len() {
+            assert de[i].va != 0u64
+            assert de[i].size > 0u64
+        }
+
+        // Distinct RAISE_HANDLERS (msvcp80..120) and PLACEHOLDERS (msvcp110 vs 120).
+        let rh_name = "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA"
+        let rh80 = resolve_data_va(b.reg, MSVCP80_DLL, rh_name)
+        let rh90 = resolve_data_va(b.reg, MSVCP90_DLL, rh_name)
+        let rh100 = resolve_data_va(b.reg, MSVCP100_DLL, rh_name)
+        let rh110 = resolve_data_va(b.reg, MSVCP110_DLL, rh_name)
+        let rh120 = resolve_data_va(b.reg, MSVCP120_DLL, rh_name)
+        assert rh80 != rh90 && rh90 != rh100 && rh100 != rh110 && rh110 != rh120
+        let ph1 = r#"?_1@placeholders@std@@3V?$_Ph@$00@2@A"#
+        let ph2 = r#"?_2@placeholders@std@@3V?$_Ph@$01@2@A"#
+        let p110_1 = resolve_data_va(b.reg, MSVCP110_DLL, ph1)
+        let p110_2 = resolve_data_va(b.reg, MSVCP110_DLL, ph2)
+        let p120_1 = resolve_data_va(b.reg, MSVCP120_DLL, ph1)
+        assert p110_1 != p110_2 && p110_1 != p120_1
+
+        // CONST_INF / CONST_DENORM / msvcp60 negative QNaN vs msvcp80 positive QNaN.
+        let inf70 = resolve_data_va(b.reg, MSVCP70_DLL, "_Inf")
+        let den71 = resolve_data_va(b.reg, MSVCP71_DLL, "_Denorm")
+        assert port_guest_mem.GuestMemSys.rd_u64(inf70) == 0x7FF0_0000_0000_0000u64
+        assert port_guest_mem.GuestMemSys.rd_u64(den71) == 0x0000_0000_0000_0001u64
+        let nan60 = resolve_data_va(b.reg, MSVCP60_DLL, "_Nan")
+        let nan80 = resolve_data_va(b.reg, MSVCP80_DLL, "_Nan")
+        assert port_guest_mem.GuestMemSys.rd_u64(nan60) == 0xFFF8_0000_0000_0000u64
+        assert port_guest_mem.GuestMemSys.rd_u64(nan80) == 0x7FF8_0000_0000_0000u64
+        let eps60 = resolve_data_va(b.reg, MSVCP60_DLL, "_Eps")
+        let feps60 = resolve_data_va(b.reg, MSVCP60_DLL, "_FEps")
+        assert port_guest_mem.GuestMemSys.rd_u64(eps60) == 0x3CB0_0000_0000_0000u64
+        assert port_guest_mem.GuestMemSys.rd_u32(feps60) == 0x3400_0000u32
+        let badoff100 = resolve_data_va(b.reg, MSVCP100_DLL, "?_BADOFF@std@@3_JB")
+        assert port_guest_mem.GuestMemSys.rd_u64(badoff100) == std.u64.MAX
+        let npos80 = resolve_data_va(b.reg, MSVCP80_DLL, r#"?npos@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@2_KB"#)
+        assert port_guest_mem.GuestMemSys.rd_u64(npos80) == std.u64.MAX
+
+        // _Byte_reverse_table on msvcp110/120 matches win32_msvcp's concrt140 table.
+        assert resolve_data_va(b.reg, MSVCP110_DLL, BYTE_REVERSE_TABLE_SYMBOL) == b.msvcp.byte_reverse_table()
+        assert resolve_data_va(b.reg, MSVCP120_DLL, BYTE_REVERSE_TABLE_SYMBOL) == b.msvcp.byte_reverse_table()
+
+        // msvcp120_app forwards to msvcp120 (and chains cleanly to msvcp140 for _Exp).
+        let .Ok(res_app) = try b.reg.resolve_detailed(MSVCP120_APP_DLL, .Name("_Exp")) else {
+            assert false
+            return
+        }
+        assert res_app.dll == MSVCP140_DLL
+        assert res_app.hops == 2u64
+
+        b.destroy()
+    }
+}
+
+test "validation, preload TSVs, stub replacement, and no-overwrite guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(legacy) = try win32_msvcp_legacy.MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+        let .Ok(tables) = try MsvcpTablesState.new() else {
+            assert false
+            return
+        }
+        let bad = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut bad, mut tables, mut legacy, 0u64, 16u64, win32_msvcp_locale.DISPATCH_BASE, 16u64, false)) is .Err(.NullBase)
+        assert (try register_exports_at(mut bad, mut tables, mut legacy, DISPATCH_BASE, 0u64, win32_msvcp_locale.DISPATCH_BASE, 16u64, false)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut bad, mut tables, mut legacy, std.u64.MAX - 8u64, 16u64, win32_msvcp_locale.DISPATCH_BASE, 16u64, false)) is .Err(.AddressOverflow)
+        assert (try register_exports_at(mut bad, mut tables, mut legacy, DISPATCH_BASE, 16u64, 0u64, 16u64, false)) is .Err(.NullBase)
+        assert (try register_exports_at(mut bad, mut tables, mut legacy, DISPATCH_BASE, 16u64, win32_msvcp_locale.DISPATCH_BASE, 0u64, false)) is .Err(.ZeroStride)
+        assert bad.builtin_count() == 0u64
+
+        // Token lookup & decode roundtrip.
+        assert export_name_by_id(0u32).is_some()
+        assert export_name_by_id(EXPORT_COUNT.to_u32()).is_none()
+        let .Some(tok0) = export_token(0u32) else { assert false; return }
+        assert tok0 == DISPATCH_BASE
+        assert export_id_from_va(tok0) == .Some(0u32)
+        assert export_id_from_va(tok0 + 4u64).is_none()
+        assert export_id_from_va(DISPATCH_END).is_none()
+        assert is_dispatch_va(tok0)
+        assert !is_dispatch_va(DISPATCH_END)
+        let .Some(cancel_id) = export_id_by_dll_and_name(MSVCP110_DLL, "?cancel_current_task@Concurrency@@YAXXZ") else {
+            assert false
+            return
+        }
+        assert export_id_by_name("?cancel_current_task@Concurrency@@YAXXZ") == .Some(cancel_id)
+
+        // Preload versioned_forwards.tsv + wine12_exports.tsv (port-runner order),
+        // plus one sentinel concrete FnPtr and one WineStub.
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = (try reg.load_versioned_forwards_tsv(port_dll_tables.versioned_forwards_tsv())).is_ok()
+        let _ = (try reg.load_wine_exports_tsv(port_dll_tables.wine12_exports_tsv())).is_ok()
+        let .Ok(msvcp) = try win32_msvcp.MsvcpState.default_new() else { assert false; return }
+        let .Ok(streams) = try win32_msvcp_streams.MsvcpStreamsState.default_new() else { assert false; return }
+        let .Ok(locale) = try win32_msvcp_locale.MsvcpLocaleState.new() else { assert false; return }
+        let .Ok(facets) = try win32_msvcp_facets.MsvcpFacetsState.new() else { assert false; return }
+        let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+        let _ = win32_msvcp_streams.register_all_exports(mut reg, mut streams)
+        let _ = win32_msvcp_locale.register_exports(mut reg, locale)
+        win32_msvcp_facets.register_exports(mut reg, facets)
+        let _ = win32_msvcp_legacy.register_exports(mut reg, legacy)
+
+        let sentinel_va: u64 = 0xFFFF_7777_0000_1230u64
+        reg.register_export(MSVCP80_DLL, .Name("_Poly"), .FnPtr(sentinel_va))
+        reg.register_export(
+            MSVCP120_DLL,
+            .Name("_FPlsw"),
+            .WineStub { module: MSVCP120_DLL, key: .Name("_FPlsw"), syscall: false },
+        )
+
+        let stats = register_exports(mut reg, mut tables, mut legacy)
+        assert stats.app120_fwd_added == 0u64 // already in wine12_exports.tsv
+        assert stats.skipped_existing == 1u64 // sentinel _Poly preserved
+        assert stats.replaced_stubs == 1u64   // _FPlsw WineStub replaced
+        assert stats.replaced_forwards > 0u64 // preloaded versioned_forwards.tsv replaced
+        assert stats.core_written() == 2431u64
+        assert resolve_fn_va(reg, MSVCP80_DLL, "_Poly") == sentinel_va
+        let fplsw_va = resolve_fn_va(reg, MSVCP120_DLL, "_FPlsw")
+        assert fplsw_va >= win32_msvcp_legacy.VERSIONED_BASE && fplsw_va < win32_msvcp_legacy.VERSIONED_LIMIT
+
+        // register_exports_core skips app120 cleanly.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        let _ = win32_msvcp.register_msvcp_all_exports(mut reg2, mut msvcp)
+        let stats2 = register_exports_core(mut reg2, mut tables, mut legacy)
+        assert stats2.app120_fwd_added == 0u64
+        assert !reg2.contains_direct(MSVCP120_APP_DLL, .Name("_Exp"))
+
+        tables.destroy()
+        legacy.destroy()
+        facets.destroy()
+        locale.destroy()
+        streams.destroy()
+        msvcp.destroy()
+    }
+}
+
+test "runtime dispatch: basic_string, exceptions, math, tr2::sys, facet_dtor" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some((b, _)) = TestBundle.init() else {
+            assert false
+            return
+        }
+
+        // 1. VC8 basic_string SSO: init via _Tidy(false, 0), append_char ('A'), append_cstr ("BC"),
+        //    insert 3-arg, find_units (local wrapper), resize 2-arg (zero-fill/truncate), myptr, unchecked.
+        let s1 = b.legacy.alloc_local(40u64, true)
+        let s2 = b.legacy.alloc_local(40u64, true)
+        provide { win32_msvcp_legacy.MsvcpLegacyHost.Unavailable } {
+            let _ = win32_msvcp_legacy.bstr_tidy(mut b.legacy, win32_msvcp_legacy.string_abi(80u32, 1u64), s1, false, 0u64)
+            let _ = win32_msvcp_legacy.bstr_tidy(mut b.legacy, win32_msvcp_legacy.string_abi(80u32, 1u64), s2, false, 0u64)
+        }
+
+        let va_app_ch = resolve_fn_va(b.reg, MSVCP80_DLL, r#"??Y?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV01@D@Z"#)
+        assert is_dispatch_va(va_app_ch)
+        let .Some(r1) = dispatch_va(mut b.tables, mut b.legacy, va_app_ch, win32_msvcp_legacy.Win64Args.from_regs(s1, 0x41u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert r1.rax == s1
+
+        let bc = make_cstr(mut b.legacy, "BC")
+        let va_app_cstr = resolve_fn_va(b.reg, MSVCP80_DLL, r#"??Y?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV01@PEBD@Z"#)
+        let .Some(r2) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_app_cstr, win32_msvcp_legacy.Win64Args.from_regs(s1, bc, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert r2.rax == s1
+        assert read_ascii(s1 + 8u64) == "ABC"
+
+        // find_units(s1, "BC", pos=0, len=2) -> 1
+        let va_find_u = resolve_fn_va(b.reg, MSVCP80_DLL, r#"?find@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEBA_KPEBD_K1@Z"#)
+        assert is_dispatch_va(va_find_u)
+        let .Some(rf) = dispatch_va(mut b.tables, mut b.legacy, va_find_u, win32_msvcp_legacy.Win64Args.from_regs(s1, bc, 0u64, 2u64, 0u64)) else { assert false; return }
+        assert rf.rax == 1u64
+
+        // myptr & unchecked
+        let va_myptr = resolve_fn_va(b.reg, MSVCP80_DLL, r#"?_Myptr@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@IEAAPEADXZ"#)
+        let .Some(rm) = dispatch_va(mut b.tables, mut b.legacy, va_myptr, win32_msvcp_legacy.Win64Args.from_regs(s1, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rm.rax == s1 + 8u64
+        let va_unch = resolve_fn_va(b.reg, MSVCP80_DLL, r#"??A?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEADU_Size_type_nosscl@01@@Z"#)
+        let .Some(ru) = dispatch_va(mut b.tables, mut b.legacy, va_unch, win32_msvcp_legacy.Win64Args.from_regs(s1, 2u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_u8(ru.rax) == 'C'
+
+        // insert(s1, 1, s2="XY") -> "AXYBC"
+        let xy = make_cstr(mut b.legacy, "XY")
+        let _ = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_app_cstr, win32_msvcp_legacy.Win64Args.from_regs(s2, xy, 0u64, 0u64, 0u64))
+        let va_ins = resolve_fn_va(b.reg, MSVCP80_DLL, r#"?insert@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@_KAEBV12@@Z"#)
+        let .Some(ri) = dispatch_va(mut b.tables, mut b.legacy, va_ins, win32_msvcp_legacy.Win64Args.from_regs(s1, 1u64, s2, 0xDEADu64, 0u64)) else { assert false; return }
+        assert ri.rax == s1
+        assert read_ascii(s1 + 8u64) == "AXYBC"
+
+        // replace(s1, 1, 2, s2="Z") -> "AZBC"
+        let z = make_cstr(mut b.legacy, "Z")
+        provide { win32_msvcp_legacy.MsvcpLegacyHost.Unavailable } {
+            let _ = win32_msvcp_legacy.bstr_overwrite(mut b.legacy, win32_msvcp_legacy.string_abi(80u32, 1u64), s2, z, 1u64)
+        }
+        let va_rep = resolve_fn_va(b.reg, MSVCP80_DLL, r#"?replace@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@_K0AEBV12@@Z"#)
+        let _ = dispatch_va(mut b.tables, mut b.legacy, va_rep, win32_msvcp_legacy.Win64Args.from_regs(s1, 1u64, 2u64, s2, 0u64))
+        assert read_ascii(s1 + 8u64) == "AZBC"
+
+        // VC6 nullstr / refcount / erase60 / insert_char60
+        let va_null = resolve_fn_va(b.reg, MSVCP60_DLL, r#"?_Nullstr@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@CAPEBDXZ"#)
+        let .Some(rn) = dispatch_va(mut b.tables, mut b.legacy, va_null, win32_msvcp_legacy.Win64Args.default()) else { assert false; return }
+        assert rn.rax != 0u64 && port_guest_mem.GuestMemSys.rd_u8(rn.rax) == 0u8
+        let va_rc = resolve_fn_va(b.reg, MSVCP60_DLL, r#"?_Refcnt@?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@AEAAAEAEPEBG@Z"#)
+        let .Some(rrc) = dispatch_va(mut b.tables, mut b.legacy, va_rc, win32_msvcp_legacy.Win64Args.from_regs(0u64, 0x2000u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rrc.rax == 0x1FFEu64
+
+        // traits::transfer (char_traits<char>::copy)
+        let dst_buf = b.legacy.alloc_local(16u64, true)
+        let va_tr = resolve_fn_va(b.reg, MSVCP90_DLL, r#"?copy@?$char_traits@D@std@@SAPEADPEADPEBD_K@Z"#)
+        let .Some(rt) = dispatch_va(mut b.tables, mut b.legacy, va_tr, win32_msvcp_legacy.Win64Args.from_regs(dst_buf, bc, 2u64, 0u64, 0u64)) else { assert false; return }
+        assert rt.rax == dst_buf && read_ascii(dst_buf) == "BC"
+
+        // 2. VC6 exceptions: bad_alloc default ctor, bad_exception init_default60, vtable match.
+        let ba = b.legacy.alloc_local(24u64, true)
+        let va_ba_ctor = resolve_fn_va(b.reg, MSVCP60_DLL, "??0bad_alloc@std@@QEAA@XZ")
+        let .Some(rba) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_ba_ctor, win32_msvcp_legacy.Win64Args.from_regs(ba, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rba.rax == ba
+        assert port_guest_mem.GuestMemSys.rd_u64(ba) == resolve_data_va(b.reg, MSVCP60_DLL, "??_7bad_alloc@std@@6B@")
+        let be = b.legacy.alloc_local(24u64, true)
+        let va_be_def = resolve_fn_va(b.reg, MSVCP60_DLL, "??_Fbad_exception@std@@QEAAXXZ")
+        assert is_dispatch_va(va_be_def)
+        let _ = dispatch_va(mut b.tables, mut b.legacy, va_be_def, win32_msvcp_legacy.Win64Args.from_regs(be, 0u64, 0u64, 0u64, 0u64))
+        assert port_guest_mem.GuestMemSys.rd_u64(be) == win32_msvcp_legacy.ex_early_vtable(b.legacy, 60u32, win32_msvcp_legacy.EARLY_BAD_EXCEPTION)
+
+        // msvcp110 _Future_error_map
+        let va_fem = resolve_fn_va(b.reg, MSVCP110_DLL, "?_Future_error_map@std@@YAPEBDH@Z")
+        let .Some(rfem) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_fem, win32_msvcp_legacy.Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rfem.rax != 0u64
+
+        // 3. mpw_exp forwarded from msvcp60.dll!_Exp -> msvcp140.dll!_Exp (e^0 * 1.0 * 2^0 = 1.0)
+        let xcell = b.legacy.alloc_local(8u64, true)
+        port_guest_mem.GuestMemSys.wr_u64(xcell, 0.0f64.to_bits())
+        let va_exp = resolve_fn_va(b.reg, MSVCP60_DLL, "_Exp")
+        let .Some(rexp) = win32_msvcp_legacy.dispatch_va_xmm(
+            mut b.legacy,
+            va_exp,
+            win32_msvcp_legacy.Win64Args.from_regs(xcell, 0u64, 0u64, 0u64, 0u64),
+            win32_msvcp_legacy.Win64XmmArgs.new(0u64, 1.0f64.to_bits(), 0u64, 0u64),
+        ) else { assert false; return }
+        assert rexp.rax == 0xFFFFu64 // _FINITE (-1i16)
+        assert port_guest_mem.GuestMemSys.rd_u64(xcell) == 1.0f64.to_bits()
+
+        // _Stopfx VC11 (non-hex) vs VC12 (hex)
+        let hex_s = make_cstr(mut b.legacy, "0x10")
+        let cur_va = b.legacy.alloc_local(8u64, true)
+        port_guest_mem.GuestMemSys.wr_u64(cur_va, hex_s)
+        let va_sfx11 = resolve_fn_va(b.reg, MSVCP110_DLL, "_Stopfx")
+        let .Some(rs11) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_sfx11, win32_msvcp_legacy.Win64Args.from_regs(cur_va, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        port_guest_mem.GuestMemSys.wr_u64(cur_va, hex_s)
+        let va_sfx12 = resolve_fn_va(b.reg, MSVCP120_DLL, "_Stopfx")
+        let .Some(rs12) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_sfx12, win32_msvcp_legacy.Win64Args.from_regs(cur_va, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rs11.rax != rs12.rax
+
+        // 4. msvcp110 std::tr2::sys::_File_size (fails closed under MsvcpFsHost.Unavailable)
+        let wpath = make_wstr(mut b.legacy, "C:\\nope.txt")
+        let va_fsize = resolve_fn_va(b.reg, MSVCP110_DLL, "?_File_size@sys@tr2@std@@YA_KPEB_W@Z")
+        let .Some(rfs) = win32_msvcp_legacy.dispatch_va(mut b.legacy, va_fsize, win32_msvcp_legacy.Win64Args.from_regs(wpath, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rfs.rax == std.u64.MAX || rfs.rax == 0u64
+
+        // 5. facet_dtor on msvcp140/msvcp_win/110/120 routes to win32_msvcp_locale and restores vptr.
+        let f_sym = r#"??1?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ"#
+        let f_va = resolve_fn_va(b.reg, MSVCP140_DLL, f_sym)
+        assert f_va == resolve_fn_va(b.reg, MSVCP_WIN_DLL, f_sym)
+        assert f_va == resolve_fn_va(b.reg, MSVCP110_DLL, f_sym)
+        assert f_va == resolve_fn_va(b.reg, MSVCP120_DLL, f_sym)
+        let f_obj = b.legacy.alloc_local(16u64, true)
+        port_guest_mem.GuestMemSys.wr_u64(f_obj, 0x1111u64)
+        let _ = win32_msvcp_locale.dispatch_va(mut b.locale, f_va, win32_msvcp_locale.Win64Args.from_regs(f_obj, 0u64, 0u64, 0u64, 0u64))
+        assert port_guest_mem.GuestMemSys.rd_u64(f_obj) != 0x1111u64
+
+        b.destroy()
+    }
+}
+
+priv layer MockTablesHost: MsvcpTablesHost {
+    fn queue_ctor_100(this_va: u64, _item_size: u64) -> Option<u64> { .Some(this_va | 0x100u64) }
+    fn agent_vc10_ctor_scheduler(this_va: u64, _sched_va: u64) -> Option<u64> { .Some(this_va | 0x200u64) }
+    fn agent_vc10_status_port(this_va: u64) -> Option<u64> { .Some(this_va | 0x300u64) }
+    fn mbrtowc(_dst_va: u64, _in_va: u64, _n: u64, state_va: u64) -> Option<u64> { .Some(state_va) }
+    fn set_errno(_err: i32) {}
+}
+
+test "cancel_current_task, msvcp70/71 mbrlen/mbrtowc isolation, and VC10 concrt hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some((b, _)) = TestBundle.init() else {
+            assert false
+            return
+        }
+
+        // 1. msvcp110 cancel_current_task stages Concurrency::task_canceled + META_THUNKs.
+        b.tables.set_type_info_vftable(0xCAFE_0000u64)
+        let va_cancel = resolve_fn_va(b.reg, MSVCP110_DLL, "?cancel_current_task@Concurrency@@YAXXZ")
+        let .Some(rc) = dispatch_va(mut b.tables, mut b.legacy, va_cancel, win32_msvcp_legacy.Win64Args.default()) else { assert false; return }
+        assert rc.thrown
+        assert b.tables.has_pending_exception()
+        let .Some(ex) = take_pending_exception_or_legacy(mut b.tables, mut b.legacy) else { assert false; return }
+        assert ex.code == win32_msvcp_legacy.CXX_EXCEPTION
+        assert ex.param0 == win32_msvcp_legacy.CXX_EH_MAGIC
+        assert ex.object_va != 0u64 && ex.throw_info_va != 0u64
+        assert ex.kind == "task_canceled"
+        let (mt_lo, mt_hi) = b.tables.meta_thunk_range()
+        assert mt_hi == mt_lo + 4u64 * 16u64
+        assert is_state_dispatch_va(b.tables, mt_lo)
+        let vptr = port_guest_mem.GuestMemSys.rd_u64(ex.object_va)
+        let what_fn = port_guest_mem.GuestMemSys.rd_u64(vptr + 8u64)
+        let .Some(rw) = dispatch_va(mut b.tables, mut b.legacy, what_fn, win32_msvcp_legacy.Win64Args.from_regs(ex.object_va, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert read_ascii(rw.rax) == "Unknown exception"
+        // Copy ctor + deleting dtor
+        let dst_ex = b.legacy.alloc_local(24u64, true)
+        let .Some(rcp) = dispatch_va(mut b.tables, mut b.legacy, mt_lo + 32u64, win32_msvcp_legacy.Win64Args.from_regs(dst_ex, ex.object_va, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rcp.rax == dst_ex
+        let .Some(rdt) = dispatch_va(mut b.tables, mut b.legacy, mt_lo, win32_msvcp_legacy.Win64Args.from_regs(ex.object_va, 1u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rdt.rax == ex.object_va
+
+        // 2. msvcp70/71 mbrlen & mbrtowc: C-locale standalone + 4 distinct implicit mbstate_t cells.
+        let s_ab = make_cstr(mut b.legacy, "AB")
+        let wc = b.legacy.alloc_local(4u64, true)
+        let va_l70 = resolve_fn_va(b.reg, MSVCP70_DLL, "mbrlen")
+        let va_l71 = resolve_fn_va(b.reg, MSVCP71_DLL, "mbrlen")
+        let va_w70 = resolve_fn_va(b.reg, MSVCP70_DLL, "mbrtowc")
+        let va_w71 = resolve_fn_va(b.reg, MSVCP71_DLL, "mbrtowc")
+        let .Some(rl70) = dispatch_va(mut b.tables, mut b.legacy, va_l70, win32_msvcp_legacy.Win64Args.from_regs(s_ab, 2u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert rl70.rax == 1u64
+        let .Some(rw71) = dispatch_va(mut b.tables, mut b.legacy, va_w71, win32_msvcp_legacy.Win64Args.from_regs(wc, s_ab, 2u64, 0u64, 0u64)) else { assert false; return }
+        assert rw71.rax == 1u64 && port_guest_mem.GuestMemSys.rd_u16(wc) == 0x41u16
+
+        provide { win32_msvcp_legacy.MsvcpLegacyHost.Unavailable, MockTablesHost } {
+            let xmm = win32_msvcp_legacy.Win64XmmArgs.default()
+            let .Some(c_l70) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_l70, win32_msvcp_legacy.Win64Args.from_regs(s_ab, 1u64, 0u64, 0u64, 0u64), xmm) else { assert false; return }
+            let .Some(c_l71) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_l71, win32_msvcp_legacy.Win64Args.from_regs(s_ab, 1u64, 0u64, 0u64, 0u64), xmm) else { assert false; return }
+            let .Some(c_w70) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_w70, win32_msvcp_legacy.Win64Args.from_regs(wc, s_ab, 1u64, 0u64, 0u64), xmm) else { assert false; return }
+            let .Some(c_w71) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_w71, win32_msvcp_legacy.Win64Args.from_regs(wc, s_ab, 1u64, 0u64, 0u64), xmm) else { assert false; return }
+            assert c_l70.rax != 0u64 && c_l71.rax != 0u64 && c_w70.rax != 0u64 && c_w71.rax != 0u64
+            assert c_l70.rax != c_l71.rax && c_l70.rax != c_w70.rax && c_l70.rax != c_w71.rax
+            assert c_l71.rax != c_w70.rax && c_l71.rax != c_w71.rax && c_w70.rax != c_w71.rax
+            // Caller-supplied non-null state_va is forwarded verbatim.
+            let .Some(c_ext) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_l70, win32_msvcp_legacy.Win64Args.from_regs(s_ab, 1u64, 0x5555u64, 0u64, 0u64), xmm) else { assert false; return }
+            assert c_ext.rax == 0x5555u64
+        }
+
+        // 3. VC10 ConCRT hooks fail closed when .Unavailable and delegate under MockTablesHost.
+        let va_q = resolve_fn_va(b.reg, MSVCP100_DLL, "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z")
+        let va_as = resolve_fn_va(b.reg, MSVCP100_DLL, "??0agent@Concurrency@@QEAA@AEAVScheduler@1@@Z")
+        let va_sp = resolve_fn_va(b.reg, MSVCP100_DLL, r#"?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ"#)
+        let .Some(uq) = dispatch_va(mut b.tables, mut b.legacy, va_q, win32_msvcp_legacy.Win64Args.from_regs(0x4000u64, 8u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert uq.unavailable
+        provide { win32_msvcp_legacy.MsvcpLegacyHost.Unavailable, MockTablesHost } {
+            let xmm = win32_msvcp_legacy.Win64XmmArgs.default()
+            let .Some(rq) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_q, win32_msvcp_legacy.Win64Args.from_regs(0x4000u64, 8u64, 0u64, 0u64, 0u64), xmm) else { assert false; return }
+            let .Some(ras) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_as, win32_msvcp_legacy.Win64Args.from_regs(0x4000u64, 0x8000u64, 0u64, 0u64, 0u64), xmm) else { assert false; return }
+            let .Some(rsp) = dispatch_va_xmm_with_hooks(mut b.tables, mut b.legacy, va_sp, win32_msvcp_legacy.Win64Args.from_regs(0x4000u64, 0u64, 0u64, 0u64, 0u64), xmm) else { assert false; return }
+            assert rq.rax == 0x4100u64 && ras.rax == 0x4200u64 && rsp.rax == 0x4300u64
+        }
+
+        b.destroy()
+    }
+}

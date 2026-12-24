@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcp{60,70,71,80,90,100,110,120,140,_win}.rs,
+// crates/win32-rt/src/misc/msvcp140/{basic_string,legacy,codecvt}.rs,
+// crates/win32-rt/src/msvcrt/tasks.rs, and crates/win32-rt/src/ucrt/cxx.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,70,71,80,90,100,110,120,140,_win}/
+// and dlls/msvcrt/{concurrency.c,cppexcept.h} (LGPL-2.1-or-later).
+// Copyright 2000 Jon Griffiths, Copyright 2010-2012 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard, Copyright 2017 Piotr Caban.
+/// Core constants, table row types, `MsvcpTablesHost` service hook, owned
+/// `MsvcpTablesState` lifecycle, `Concurrency::task_canceled` RTTI/ThrowInfo
+/// metadata slab, and per-DLL/per-thread `mbstate_t` allocation for
+/// `win32_msvcp_tables`.
+namespace win32_msvcp_tables
+
+/// Package ABI contract version for `win32_msvcp_tables`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL names across all 15 `msvcp*` modules.
+pub const MSVCP60_DLL: str = win32_msvcp.MSVCP60_DLL
+pub const MSVCP70_DLL: str = "msvcp70.dll"
+pub const MSVCP71_DLL: str = "msvcp71.dll"
+pub const MSVCP80_DLL: str = win32_msvcp.MSVCP80_DLL
+pub const MSVCP90_DLL: str = win32_msvcp.MSVCP90_DLL
+pub const MSVCP100_DLL: str = win32_msvcp.MSVCP100_DLL
+pub const MSVCP110_DLL: str = win32_msvcp.MSVCP110_DLL
+pub const MSVCP120_DLL: str = win32_msvcp.MSVCP120_DLL
+pub const MSVCP120_APP_DLL: str = "msvcp120_app.dll"
+pub const MSVCP140_DLL: str = win32_msvcp.MSVCP140_DLL
+pub const MSVCP140_1_DLL: str = win32_msvcp.MSVCP140_1_DLL
+pub const MSVCP140_2_DLL: str = win32_msvcp.MSVCP140_2_DLL
+pub const MSVCP140_ATOMIC_WAIT_DLL: str = win32_msvcp.MSVCP140_ATOMIC_WAIT_DLL
+pub const MSVCP140_CODECVT_IDS_DLL: str = win32_msvcp.MSVCP140_CODECVT_IDS_DLL
+pub const MSVCP_WIN_DLL: str = win32_msvcp.MSVCP_WIN_DLL
+
+pub const CONCRT140_DLL: str = win32_msvcp.CONCRT140_DLL
+pub const UCRTBASE_DLL: str = "ucrtbase.dll"
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`"MST"` in bits `47..24`, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_5400_0000
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Exclusive upper bound of the default local `FnPtr` dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Reserved 32-bit-RVA `META_THUNK` slots inside `MsvcpTablesState`'s slab for
+/// `Concurrency::task_canceled` / `std::exception` `ThrowInfo` & vtable methods.
+pub const META_THUNK_OFFSET: u64 = 0x0100
+pub const META_THUNK_STRIDE: u64 = 16
+pub const META_THUNK_COUNT: u64 = 4
+
+priv const META_BUMP_START: u64 = META_THUNK_OFFSET + META_THUNK_COUNT * META_THUNK_STRIDE
+priv const INITIAL_HEAP_BYTES: u64 = 64 * 1024
+priv const META_SLAB_BYTES: u64 = 16 * 1024
+priv const MAX_CSTR_SCAN: u64 = 64 * 1024
+
+// Local wrapper opcode selectors (`0..27`) for `LOCAL_SLOTS`.
+pub const LOC_RET_RCX: u8 = 0
+pub const LOC_RET_RDX: u8 = 1
+pub const LOC_NOOP: u8 = 2
+pub const LOC_BSTR_NULLSTR: u8 = 3
+pub const LOC_BSTR_REFCOUNT: u8 = 4
+pub const LOC_BSTR_MYPTR: u8 = 5
+pub const LOC_BSTR_UNCHECKED: u8 = 6
+pub const LOC_BSTR_APPEND_ONE: u8 = 7
+pub const LOC_BSTR_RESIZE_ZERO: u8 = 8
+pub const LOC_BSTR_INSERT_STR: u8 = 9
+pub const LOC_BSTR_REPLACE_STR: u8 = 10
+pub const LOC_BSTR_ITER_DISTANCE: u8 = 11
+pub const LOC_BSTR_ITER_PTR_ADD: u8 = 12
+pub const LOC_BSTR_ITER_ERASE60: u8 = 13
+pub const LOC_BSTR_ITER_ERASE_RANGE60: u8 = 14
+pub const LOC_BSTR_ITER_INSERT_ONE60: u8 = 15
+pub const LOC_BSTR_ITER_INSERT_NULL: u8 = 16
+pub const LOC_BSTR_FIND_UNITS: u8 = 17
+pub const LOC_TRAITS_CONSTRUCT: u8 = 18
+pub const LOC_TRAITS_TRANSFER: u8 = 19
+pub const LOC_EX_EARLY_INIT_DEF60: u8 = 20
+pub const LOC_MBRLEN: u8 = 21
+pub const LOC_MBRTOWC: u8 = 22
+pub const LOC_CANCEL_CURRENT_TASK: u8 = 23
+pub const LOC_CONCRT_QUEUE_CTOR_100: u8 = 24
+pub const LOC_CONCRT_VC10_AGENT_SCHED: u8 = 25
+pub const LOC_CONCRT_VC10_STATUS_PORT: u8 = 26
+
+// `DataBindingRow.kind` selectors (`0..5`).
+pub const DK_LEGACY_NAMED: u8 = 0
+pub const DK_RAISE_HANDLER: u8 = 1
+pub const DK_PLACEHOLDER: u8 = 2
+pub const DK_EARLY60_VTABLE: u8 = 3
+pub const DK_BYTE_REVERSE_TABLE: u8 = 4
+
+/// Total count of `LEGACY_OP_ROWS_*` across all 3 sharded arrays.
+pub const LEGACY_OP_TOTAL_COUNT: u64 = LEGACY_OP_COUNT_0 + LEGACY_OP_COUNT_1 + LEGACY_OP_COUNT_2
+/// Total count of `FnPtr` rows registered by this package (legacy + local + `facet_dtor`).
+pub const TOTAL_FN_ROW_COUNT: u64 = LEGACY_OP_TOTAL_COUNT + LOCAL_BINDING_COUNT + FACET_DTOR_COUNT
+/// Total count of non-`msvcp120_app` rows (`FnPtr` + `DataPtr` + `Forward`).
+pub const TOTAL_CORE_ROW_COUNT: u64 = TOTAL_FN_ROW_COUNT + DATA_ROW_COUNT + FWD_ROW_COUNT
+
+// ---------------------------------------------------------------------------
+// Table row descriptors
+// ---------------------------------------------------------------------------
+
+/// One versioned `win32_msvcp_legacy.LegacyOpSpec` export binding.
+@derive(Eq, Show)
+pub struct LegacyOpRow {
+    pub dll_id: u8
+    pub name: str
+    pub op: u16
+    pub ver: u16
+    pub width: u8
+    pub flags: u8
+}
+
+/// One deduplicated local dispatch slot (`0..EXPORT_COUNT`).
+@derive(Eq, Show)
+pub struct LocalSlotSpec {
+    pub kind: u8
+    pub ver: u16
+    pub width: u8
+    pub flags: u8
+    pub name: str
+}
+
+/// One `(dll, name)` binding referencing `LOCAL_SLOTS[slot_id]`.
+@derive(Eq, Show)
+pub struct LocalBindingRow {
+    pub dll_id: u8
+    pub name: str
+    pub slot_id: u32
+}
+
+/// One `(dll, name)` `facet_dtor` binding routed to `win32_msvcp_locale`.
+@derive(Eq, Show)
+pub struct FacetDtorRow {
+    pub dll_id: u8
+    pub name: str
+}
+
+/// One `(dll, name)` `DataPtr` export descriptor.
+@derive(Eq, Show)
+pub struct DataBindingRow {
+    pub dll_id: u8
+    pub name: str
+    pub kind: u8
+    pub arg0: u8
+    pub arg1: u8
+}
+
+/// One `(dll, name)` cross-DLL `DllRegistry` `.Forward` descriptor.
+@derive(Eq, Show)
+pub struct ForwardRow {
+    pub dll_id: u8
+    pub name: str
+    pub target_dll_id: u8
+    /// Empty string means forward to the exact same symbol name (`=`).
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Errors, stats, dispatch result, and host service
+// ---------------------------------------------------------------------------
+
+/// Errors returned when constructing `MsvcpTablesState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+    MetaInitFailed
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+    MissingLocaleFacetDtor
+    LegacyBandExhausted
+}
+
+/// Summary counts returned by `register_exports*`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0
+    pub data_added: u64 = 0
+    pub fwd_added: u64 = 0
+    pub app120_fwd_added: u64 = 0
+    pub skipped_existing: u64 = 0
+    pub replaced_stubs: u64 = 0
+    pub replaced_forwards: u64 = 0
+}
+
+/// Total entries written (new or replacing a stub/forward), excluding `app120`.
+pub fn RegisterStats.core_written(s: RegisterStats) -> u64 {
+    s.fn_added + s.data_added + s.fwd_added
+}
+
+/// Total entries written including `msvcp120_app.dll` forwards.
+pub fn RegisterStats.total_written(s: RegisterStats) -> u64 {
+    s.fn_added + s.data_added + s.fwd_added + s.app120_fwd_added
+}
+
+/// Dispatch result carrying `RAX`/`XMM0` return bits, exception status, and an
+/// explicit `unavailable` flag when an optional external host hook is unwired.
+@derive(Copy, Default, Eq, Show)
+pub struct TablesDispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+    pub thrown: bool = false
+    pub unavailable: bool = false
+}
+
+pub fn TablesDispatchResult.from_u64(rax: u64) -> TablesDispatchResult {
+    TablesDispatchResult { rax, xmm0: 0u64, returns_xmm0: false, thrown: false, unavailable: false }
+}
+
+pub fn TablesDispatchResult.from_throw() -> TablesDispatchResult {
+    TablesDispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false, thrown: true, unavailable: false }
+}
+
+pub fn TablesDispatchResult.from_unavailable() -> TablesDispatchResult {
+    TablesDispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false, thrown: false, unavailable: true }
+}
+
+/// Optional cross-package host hook for the 3 VC10 `Concurrency` exports on
+/// `msvcp100.dll` (`win32_concrt.{queue_ctor_100, agent_vc10_ctor_scheduler,
+/// agent_vc10_status_port}`) and codepage-aware `mbrlen`/`mbrtowc` on
+/// `msvcp70.dll` / `msvcp71.dll` (`win32_ucrt_io.ucrt_mbrtowc`).
+///
+/// Under the default `.Unavailable` layer:
+/// - The 3 VC10 `Concurrency` hooks return `.None`, so dispatch returns
+///   `TablesDispatchResult.from_unavailable()` (honest fail-closed).
+/// - `mbrtowc` returns `.None`, so dispatch executes the exact C-locale
+///   (`cp = 0`) single-byte decoder using the per-DLL, per-thread `mbstate_t`.
+pub service MsvcpTablesHost default MsvcpTablesHost.Unavailable {
+    fn queue_ctor_100(this_va: u64, item_size: u64) -> Option<u64>
+    fn agent_vc10_ctor_scheduler(this_va: u64, sched_va: u64) -> Option<u64>
+    fn agent_vc10_status_port(this_va: u64) -> Option<u64>
+    fn mbrtowc(dst_va: u64, in_va: u64, n: u64, state_va: u64) -> Option<u64>
+    fn set_errno(err: i32)
+}
+
+/// Fail-closed default `MsvcpTablesHost`.
+pub layer MsvcpTablesHost.Unavailable: MsvcpTablesHost {
+    fn queue_ctor_100(_this_va: u64, _item_size: u64) -> Option<u64> { .None }
+    fn agent_vc10_ctor_scheduler(_this_va: u64, _sched_va: u64) -> Option<u64> { .None }
+    fn agent_vc10_status_port(_this_va: u64) -> Option<u64> { .None }
+    fn mbrtowc(_dst_va: u64, _in_va: u64, _n: u64, _state_va: u64) -> Option<u64> { .None }
+    fn set_errno(_err: i32) {}
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic & unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn guest_rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(va)
+}
+
+priv fn guest_wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va, v)
+}
+
+priv fn guest_wr_u16(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va, v)
+}
+
+priv fn guest_rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+
+priv fn guest_wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+
+priv fn guest_rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+priv fn guest_wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+priv fn write_cstr_z(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn read_cstr_bytes(va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    if va == 0u64 { return move out }
+    let i: u64 = 0u64
+    while i < MAX_CSTR_SCAN {
+        let b = guest_rd_u8(va + i)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Owned `MsvcpTablesState`
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for `win32_msvcp_tables` (zero process-global slots).
+/// Holds the `Concurrency::task_canceled` RTTI/ThrowInfo metadata slab,
+/// per-DLL/per-thread implicit 4-byte `mbstate_t` cells for `msvcp70`/`71`
+/// `mbrlen`/`mbrtowc`, and the cached `DataPtr` export catalog.
+pub struct MsvcpTablesState {
+    priv heap: win32_rt_base.GuestHeap
+    priv slab_base: u64
+    priv slab_len: u64
+    priv type_info_vftable: u64
+    priv type_desc_vas: Vec<u64>
+    priv task_canceled_vptr: u64
+    priv std_exception_vptr: u64
+    priv task_canceled_throw_info: u64
+    priv str_unknown: u64
+    priv owned_allocs: Set<u64>
+    priv mbstate_len70: Map<u64, u64>
+    priv mbstate_len71: Map<u64, u64>
+    priv mbstate_wc70: Map<u64, u64>
+    priv mbstate_wc71: Map<u64, u64>
+    priv data_exports: Vec<win32_msvcp.MsvcpDataExport>
+    priv pending_exception: Option<win32_msvcp.MsvcpPendingException>
+    priv destroyed: bool
+}
+
+priv fn meta_thunk_va_for(base: u64, idx: u64) -> u64 {
+    base + META_THUNK_OFFSET + idx * META_THUNK_STRIDE
+}
+
+/// Allocate and initialize a fresh `MsvcpTablesState`.
+pub fn MsvcpTablesState.new() -> MsvcpTablesState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let slab_base = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, META_SLAB_BYTES)) {
+        .Ok(va) => va
+        .Err(e) => {
+            let _ = (try heap.destroy()).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let b = win32_msvcp_legacy.SlabBump { base: slab_base, cursor: META_BUMP_START, cap: META_SLAB_BYTES }
+    let tds: Vec<u64> = Vec.with_capacity(8u64)
+
+    let unk = "Unknown exception"
+    let unk_len = std.bytes.of_str(unk).len()
+    let .Some(str_unknown) = b.alloc(unk_len + 1u64, 1u64) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .MetaInitFailed
+    }
+    write_cstr_z(str_unknown, unk)
+
+    let dtor_va = meta_thunk_va_for(slab_base, 0u64)
+    let what_va = meta_thunk_va_for(slab_base, 1u64)
+    let copy_tc_va = meta_thunk_va_for(slab_base, 2u64)
+    let copy_ex_va = meta_thunk_va_for(slab_base, 3u64)
+    let vslots: [u64; 2] = [dtor_va, what_va]
+
+    let tc_names: [str; 2] = [".?AVtask_canceled@Concurrency@@", ".?AVexception@std@@"]
+    let .Some((tc_info, tc_tds)) = win32_msvcp_legacy.emit_rtti_table(mut b, mut tds, 0u64, tc_names, vslots) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .MetaInitFailed
+    }
+    let ex_names: [str; 1] = [".?AVexception@std@@"]
+    let .Some((ex_info, _)) = win32_msvcp_legacy.emit_rtti_table(mut b, mut tds, 0u64, ex_names, vslots) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .MetaInitFailed
+    }
+    let catches: [win32_msvcp_legacy.CatchEntry; 2] = [
+        win32_msvcp_legacy.CatchEntry { td_va: tc_tds[0], size: 24u32, copy_va: copy_tc_va }
+        win32_msvcp_legacy.CatchEntry { td_va: tc_tds[1], size: 24u32, copy_va: copy_ex_va }
+    ]
+    let .Some(ti_va) = win32_msvcp_legacy.emit_throw_info(mut b, catches, dtor_va) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .MetaInitFailed
+    }
+
+    MsvcpTablesState {
+        heap: move heap
+        slab_base
+        slab_len: META_SLAB_BYTES
+        type_info_vftable: 0u64
+        type_desc_vas: move tds
+        task_canceled_vptr: tc_info.vptr_va
+        std_exception_vptr: ex_info.vptr_va
+        task_canceled_throw_info: ti_va
+        str_unknown
+        owned_allocs: Set.new()
+        mbstate_len70: Map.new()
+        mbstate_len71: Map.new()
+        mbstate_wc70: Map.new()
+        mbstate_wc71: Map.new()
+        data_exports: Vec.new()
+        pending_exception: .None
+        destroyed: false
+    }
+}
+
+/// Idempotently release all heap/slab allocations owned by `state`.
+pub fn MsvcpTablesState.destroy(mut state: MsvcpTablesState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.slab_base = 0u64
+    state.slab_len = 0u64
+    state.type_desc_vas.clear()
+    state.owned_allocs.clear()
+    state.mbstate_len70.clear()
+    state.mbstate_len71.clear()
+    state.mbstate_wc70.clear()
+    state.mbstate_wc71.clear()
+    state.data_exports.clear()
+    state.pending_exception = .None
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+pub fn MsvcpTablesState.is_destroyed(state: MsvcpTablesState) -> bool {
+    state.destroyed
+}
+
+pub fn MsvcpTablesState.meta_slab_span(state: MsvcpTablesState) -> (u64, u64) {
+    if state.destroyed { return (0u64, 0u64) }
+    (state.slab_base, state.slab_len)
+}
+
+pub fn MsvcpTablesState.meta_thunk_range(state: MsvcpTablesState) -> (u64, u64) {
+    if state.destroyed || state.slab_base == 0u64 { return (0u64, 0u64) }
+    let lo = state.slab_base + META_THUNK_OFFSET
+    (lo, lo + META_THUNK_COUNT * META_THUNK_STRIDE)
+}
+
+/// Patch every `TypeDescriptor::pVFTable` emitted in `state`'s slab.
+pub fn MsvcpTablesState.set_type_info_vftable(
+    mut state: MsvcpTablesState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.type_info_vftable = vftable_va
+    for i in 0u64..state.type_desc_vas.len() {
+        guest_wr_u64(state.type_desc_vas[i], vftable_va)
+    }
+}
+
+pub fn MsvcpTablesState.has_pending_exception(state: MsvcpTablesState) -> bool {
+    state.pending_exception.is_some()
+}
+
+pub fn MsvcpTablesState.take_pending_exception(
+    mut state: MsvcpTablesState,
+) -> Option<win32_msvcp.MsvcpPendingException> {
+    std.mem.take(mut state.pending_exception)
+}
+
+/// Take a pending exception from `state` first, falling back to `legacy` (for
+/// local `basic_string` / `ex_early_init_default60` wrappers that delegate to
+/// `win32_msvcp_legacy`).
+pub fn take_pending_exception_or_legacy(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+) -> Option<win32_msvcp.MsvcpPendingException> {
+    if state.take_pending_exception() is .Some(ex) {
+        return .Some(move ex)
+    }
+    legacy.take_pending_exception()
+}
+
+/// Return all `DataPtr` exports recorded during the most recent `register_exports*`.
+pub fn collect_data_exports(state: MsvcpTablesState) -> Vec<win32_msvcp.MsvcpDataExport> {
+    if state.destroyed { return Vec.new() }
+    state.data_exports.clone()
+}
+
+priv fn alloc_owned(mut state: MsvcpTablesState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || size == 0u64 { return 0u64 }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    match (try state.heap.alloc(flags, size)) {
+        .Ok(va) => {
+            if va != 0u64 {
+                let _ = state.owned_allocs.insert(va)
+            }
+            va
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn free_owned(mut state: MsvcpTablesState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || va == 0u64 { return }
+    if state.owned_allocs.remove(va) {
+        let _ = (try state.heap.free(va)).is_ok()
+    }
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.thr_self_id()
+    if raw == 0u64 { 1u64 } else { raw }
+}
+
+priv fn get_or_alloc_mbstate(
+    mut state: MsvcpTablesState,
+    slot_idx: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid()
+    let existing: Option<u64> = match slot_idx {
+        0u8 => state.mbstate_len70.lookup(tid)
+        1u8 => state.mbstate_len71.lookup(tid)
+        2u8 => state.mbstate_wc70.lookup(tid)
+        _ => state.mbstate_wc71.lookup(tid)
+    }
+    if existing is .Some(va) { return va }
+    let cell = alloc_owned(mut state, 4u64, true)
+    if cell == 0u64 { return 0u64 }
+    match slot_idx {
+        0u8 => state.mbstate_len70.insert(tid, cell)
+        1u8 => state.mbstate_len71.insert(tid, cell)
+        2u8 => state.mbstate_wc70.insert(tid, cell)
+        _ => state.mbstate_wc71.insert(tid, cell)
+    }
+    cell
+}
+
+// ---------------------------------------------------------------------------
+// `Concurrency::task_canceled` throw & `META_THUNK` handlers
+// ---------------------------------------------------------------------------
+
+priv fn stage_task_canceled(mut state: MsvcpTablesState) -> TablesDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return TablesDispatchResult.from_throw() }
+    let obj = alloc_owned(mut state, 24u64, true)
+    if obj != 0u64 {
+        guest_wr_u64(obj + 0u64, state.task_canceled_vptr)
+        guest_wr_u64(obj + 8u64, 0u64)
+        guest_wr_u64(obj + 16u64, 0u64)
+    }
+    state.pending_exception = .Some(win32_msvcp.MsvcpPendingException {
+        code: win32_msvcp_legacy.CXX_EXCEPTION
+        flags: win32_msvcp_legacy.EXCEPTION_NONCONTINUABLE
+        address: 0u64
+        num_params: 4u32
+        param0: win32_msvcp_legacy.CXX_EH_MAGIC
+        object_va: obj
+        throw_info_va: state.task_canceled_throw_info
+        image_base: state.slab_base
+        owns_object: obj != 0u64
+        kind: "task_canceled"
+        msg: ""
+    })
+    TablesDispatchResult.from_throw()
+}
+
+priv fn meta_thunk_index_from_va(state: MsvcpTablesState, va: u64) -> Option<u32> {
+    if state.destroyed || state.slab_base == 0u64 { return .None }
+    let lo = state.slab_base + META_THUNK_OFFSET
+    let hi = lo + META_THUNK_COUNT * META_THUNK_STRIDE
+    if va < lo || va >= hi { return .None }
+    let delta = va - lo
+    if (delta % META_THUNK_STRIDE) != 0u64 { return .None }
+    .Some((delta / META_THUNK_STRIDE).to_u32())
+}
+
+priv fn copy_exc_with_vptr(
+    mut state: MsvcpTablesState,
+    dst: u64,
+    src: u64,
+    vptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return dst }
+    guest_wr_u64(dst + 0u64, vptr)
+    let src_what = guest_rd_u64(src + 8u64)
+    let dst_what: u64 = 0u64
+    let do_free: u32 = 0u32
+    if src_what != 0u64 {
+        let raw = read_cstr_bytes(src_what)
+        let buf = alloc_owned(mut state, raw.len() + 1u64, false)
+        if buf != 0u64 {
+            if raw.len() > 0u64 {
+                port_guest_mem.GuestMemSys.write_from(buf, raw.view_of(), raw.len())
+            }
+            guest_wr_u8(buf + raw.len(), 0u8)
+            dst_what = buf
+            do_free = 1u32
+        }
+    }
+    guest_wr_u64(dst + 8u64, dst_what)
+    guest_wr_u32(dst + 16u64, do_free)
+    guest_wr_u32(dst + 20u64, 0u32)
+    dst
+}
+
+priv fn dispatch_meta_thunk(
+    mut state: MsvcpTablesState,
+    idx: u32,
+    a: win32_msvcp_legacy.Win64Args,
+) -> Option<TablesDispatchResult> needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        0u32 => {
+            let this_va = a.rcx
+            if this_va != 0u64 {
+                let what_va = guest_rd_u64(this_va + 8u64)
+                let do_free = guest_rd_u8(this_va + 16u64)
+                if do_free != 0u8 && what_va != 0u64 {
+                    free_owned(mut state, what_va)
+                }
+                guest_wr_u64(this_va + 8u64, 0u64)
+                guest_wr_u32(this_va + 16u64, 0u32)
+                if (a.u32(1u64) & 1u32) != 0u32 {
+                    free_owned(mut state, this_va)
+                }
+            }
+            .Some(TablesDispatchResult.from_u64(this_va))
+        }
+        1u32 => {
+            if a.rcx != 0u64 {
+                let what_va = guest_rd_u64(a.rcx + 8u64)
+                if what_va != 0u64 {
+                    return .Some(TablesDispatchResult.from_u64(what_va))
+                }
+            }
+            .Some(TablesDispatchResult.from_u64(state.str_unknown))
+        }
+        2u32 => .Some(TablesDispatchResult.from_u64(copy_exc_with_vptr(mut state, a.rcx, a.rdx, state.task_canceled_vptr)))
+        3u32 => .Some(TablesDispatchResult.from_u64(copy_exc_with_vptr(mut state, a.rcx, a.rdx, state.std_exception_vptr)))
+        _ => .None
+    }
+}

@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcp{60,70,71,80,90,100,110,120,140,_win}.rs,
+// crates/win32-rt/src/misc/msvcp140/{basic_string,legacy,codecvt}.rs, and
+// crates/win32-rt/src/ucrt/convert.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,70,71,80,90,100,110,120,140,_win}/
+// and dlls/msvcp90/{string.c,memory.c,exception.c,locale.c} (LGPL-2.1-or-later).
+// Copyright 2000 Jon Griffiths, Copyright 2010-2012 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard, Copyright 2017 Piotr Caban.
+/// `DllRegistry` registration, token lookup/decoding, `DataPtr` catalog
+/// collection, and Win64 GPR/XMM dispatch for `win32_msvcp_tables`.
+namespace win32_msvcp_tables
+
+priv const FACET_DTOR_SYMBOL: str = "??1facet@locale@std@@MEAA@XZ"
+priv const BYTE_REVERSE_TABLE_SYMBOL: str = win32_msvcp.CONCRT_BYTE_REVERSE_TABLE_SYMBOL
+priv const BYTE_REVERSE_TABLE_SIZE: u64 = 256
+priv const ERR_EILSEQ: i32 = 42i32
+
+/// Map table `dll_id` (`0..10`) to its canonical lowercase DLL filename.
+pub fn dll_name_for_id(dll_id: u8) -> str {
+    match dll_id {
+        0u8 => MSVCP60_DLL
+        1u8 => MSVCP70_DLL
+        2u8 => MSVCP71_DLL
+        3u8 => MSVCP80_DLL
+        4u8 => MSVCP90_DLL
+        5u8 => MSVCP100_DLL
+        6u8 => MSVCP110_DLL
+        7u8 => MSVCP120_DLL
+        8u8 => MSVCP140_DLL
+        _ => MSVCP_WIN_DLL
+    }
+}
+
+/// Map `ForwardRow.target_dll_id` (`0..6`) to its canonical lowercase DLL filename.
+pub fn forward_target_dll_name(target_dll_id: u8) -> str {
+    match target_dll_id {
+        0u8 => MSVCP140_DLL
+        1u8 => MSVCP_WIN_DLL
+        2u8 => MSVCP60_DLL
+        3u8 => CONCRT140_DLL
+        4u8 => UCRTBASE_DLL
+        _ => KERNEL32_DLL
+    }
+}
+
+priv fn legacy_data_key_info(key_id: u8) -> (str, u64) {
+    match key_id {
+        0u8 => ("_Denorm", 8u64)
+        1u8 => ("_Hugeval", 8u64)
+        2u8 => ("_Inf", 8u64)
+        3u8 => ("_Nan", 8u64)
+        4u8 => ("_Snan", 8u64)
+        5u8 => ("_FDenorm", 4u64)
+        6u8 => ("_FInf", 4u64)
+        7u8 => ("_FNan", 4u64)
+        8u8 => ("_FSnan", 4u64)
+        9u8 => ("_Eps", 8u64)
+        10u8 => ("_FEps", 4u64)
+        11u8 => ("_LZero", 8u64)
+        12u8 => ("?_BADOFF@std@@3_JB", 8u64)
+        13u8 => ("??_7_Pad@std@@6B@", 8u64)
+        _ => ("npos", 8u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lookup & token decoding (local slots `0..EXPORT_COUNT`)
+// ---------------------------------------------------------------------------
+
+/// Return the canonical exported symbol name for local dispatch slot `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(LOCAL_SLOTS[idx].name.clone())
+}
+
+/// Look up the first local dispatch slot `id` matching exact symbol `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if LOCAL_SLOTS[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    for i in 0u64..LOCAL_BINDING_COUNT {
+        if LOCAL_BINDINGS[i].name == name {
+            return .Some(LOCAL_BINDINGS[i].slot_id)
+        }
+    }
+    .None
+}
+
+/// Look up the local dispatch slot `id` matching both lowercase `dll` and `name`.
+pub fn export_id_by_dll_and_name(dll: str, name: str) -> Option<u32> {
+    for i in 0u64..LOCAL_BINDING_COUNT {
+        let row = LOCAL_BINDINGS[i]
+        if row.name == name && dll_name_for_id(row.dll_id) == dll {
+            return .Some(row.slot_id)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token for local slot `id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a default local `FnPtr` VA back into its dense slot ID (`0..EXPORT_COUNT`).
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(va, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Decode a local `FnPtr` VA relative to `(base, stride)` into its dense slot ID.
+pub fn export_id_from_va_at(va: u64, base: u64, stride: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` falls in the default local dispatch band on a stride boundary.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// True iff `va` is a local dispatch token or a `state` `META_THUNK` token.
+pub fn is_state_dispatch_va(state: MsvcpTablesState, va: u64) -> bool {
+    is_dispatch_va(va) || meta_thunk_index_from_va(state, va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Registration (never overwrites existing concrete `FnPtr`/`DataPtr`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum SlotDecision {
+    WriteNew
+    ReplaceStub
+    ReplaceForward
+    SkipExisting
+}
+
+priv fn inspect_slot(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> SlotDecision {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) {
+        return .WriteNew
+    }
+    match (try reg.resolve_detailed(dll, key)) {
+        .Ok(r) => {
+            if r.hops == 0u64 {
+                if r.target is .WineStub { .. } {
+                    .ReplaceStub
+                } else {
+                    .SkipExisting
+                }
+            } else {
+                .ReplaceForward
+            }
+        }
+        .Err(.NativeAuthoritativeMissing) => .SkipExisting
+        .Err(_) => .ReplaceForward
+    }
+}
+
+priv fn record_decision(mut stats: RegisterStats, d: SlotDecision) -> bool {
+    match d {
+        .WriteNew => true
+        .ReplaceStub => {
+            stats.replaced_stubs += 1u64
+            true
+        }
+        .ReplaceForward => {
+            stats.replaced_forwards += 1u64
+            true
+        }
+        .SkipExisting => {
+            stats.skipped_existing += 1u64
+            false
+        }
+    }
+}
+
+priv fn register_legacy_op_slice(
+    mut reg: win32_abi_core.DllRegistry,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    rows: [LegacyOpRow],
+    mut stats: RegisterStats,
+) fails { RegisterError } {
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let dll = dll_name_for_id(r.dll_id)
+        if !record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+            continue
+        }
+        let spec = win32_msvcp_legacy.LegacyOpSpec {
+            kind: r.op
+            ver: r.ver
+            width: r.width
+            flags: r.flags
+        }
+        let .Some(va) = win32_msvcp_legacy.bind_legacy_op(mut legacy, spec) else {
+            fail .LegacyBandExhausted
+        }
+        reg.register_export(dll, .Name(r.name.clone()), .FnPtr(va))
+        stats.fn_added += 1u64
+    }
+}
+
+priv fn resolve_data_row(
+    legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    byte_reverse_table_va: u64,
+    r: DataBindingRow,
+) -> (u64, u64) {
+    match r.kind {
+        DK_LEGACY_NAMED => {
+            let (key, sz) = legacy_data_key_info(r.arg0)
+            let va = win32_msvcp_legacy.data_export_va(legacy, key) ?? 0u64
+            (va, sz)
+        }
+        DK_RAISE_HANDLER => {
+            let va = win32_msvcp_legacy.legacy_raise_handler_va(legacy, r.arg0.to_u64()) ?? 0u64
+            (va, 8u64)
+        }
+        DK_PLACEHOLDER => {
+            let va = win32_msvcp_legacy.legacy_placeholder_va(legacy, r.arg0.to_u64(), r.arg1.to_u64()) ?? 0u64
+            (va, 1u64)
+        }
+        DK_EARLY60_VTABLE => {
+            let va = win32_msvcp_legacy.ex_early_vtable(legacy, 60u32, r.arg0)
+            (va, 24u64)
+        }
+        _ => (byte_reverse_table_va, BYTE_REVERSE_TABLE_SIZE)
+    }
+}
+
+/// Build the `DataPtr` export catalog directly from `legacy` and an optional
+/// `concrt140.dll!_Byte_reverse_table` VA (for synthetic PE `ImageExport.data`).
+pub fn collect_data_exports_from_legacy(
+    legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    byte_reverse_table_va: u64,
+) -> Vec<win32_msvcp.MsvcpDataExport> {
+    let out: Vec<win32_msvcp.MsvcpDataExport> = Vec.with_capacity(DATA_ROW_COUNT)
+    for i in 0u64..DATA_ROW_COUNT {
+        let r = DATA_ROWS[i]
+        let (va, size) = resolve_data_row(legacy, byte_reverse_table_va, r)
+        if va != 0u64 {
+            out.push(win32_msvcp.MsvcpDataExport {
+                dll: dll_name_for_id(r.dll_id)
+                name: r.name.clone()
+                va
+                size
+            })
+        }
+    }
+    move out
+}
+
+priv fn find_byte_in(s: str, start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end {
+        if s.byte(i) == needle { return i }
+        i += 1u64
+    }
+    end
+}
+
+/// Register all `msvcp120_app.dll -> msvcp120.dll` forwards from the embedded
+/// `port_dll_tables` (`db/wine12_exports.tsv`) whenever an entry is not already
+/// directly present in `reg` (or is a direct `.WineStub`). Returns the number
+/// of forwards written (`0` when `wine12_exports.tsv` is already preloaded).
+pub fn register_msvcp120_app_forwards(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let tsv = port_dll_tables.wine12_exports_tsv()
+    let n = tsv.len()
+    let header_nl = find_byte_in(tsv, 0u64, n, '\n')
+    let pos = if header_nl < n { header_nl + 1u64 } else { n }
+    let prefix = "msvcp120_app.dll\t"
+    let plen = prefix.len()
+    let added: u64 = 0u64
+    while pos < n {
+        let nl = find_byte_in(tsv, pos, n, '\n')
+        let end = if nl > pos && tsv.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        let line: view str = tsv[pos..end]
+        pos = if nl < n { nl + 1u64 } else { n }
+        if !line.starts_with(prefix) {
+            continue
+        }
+        let t2 = find_byte_in(line, plen, line.len(), '\t')
+        if t2 <= plen {
+            continue
+        }
+        let sym = line[plen..t2].clone()
+        let key = win32_abi_core.ExportKey.Name(sym.clone())
+        let write_it = if !reg.contains_direct(MSVCP120_APP_DLL, key) {
+            true
+        } else if (try reg.resolve_detailed(MSVCP120_APP_DLL, key)) is .Ok(r) {
+            r.hops == 0u64 && (r.target is .WineStub { .. })
+        } else {
+            false
+        }
+        if write_it {
+            reg.register_forward(MSVCP120_APP_DLL, .Name(sym.clone()), MSVCP120_DLL, .Name(move sym))
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Register all remaining versioned `msvcp*` exports at custom `(base, stride)`
+/// and `(locale_base, locale_stride)` without overwriting existing concrete
+/// `FnPtr`/`DataPtr` entries (replacing `.WineStub`s and pre-loaded `.Forward`s).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    base: u64,
+    stride: u64,
+    locale_base: u64,
+    locale_stride: u64,
+    include_app120: bool,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 || locale_base == 0u64 { fail .NullBase }
+    if stride == 0u64 || locale_stride == 0u64 { fail .ZeroStride }
+    if EXPORT_COUNT > 0u64 {
+        let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+        if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    }
+    let .Some(facet_id) = win32_msvcp_locale.export_id_by_dll_and_name(0x02u8, FACET_DTOR_SYMBOL) else {
+        fail .MissingLocaleFacetDtor
+    }
+    let .Some(facet_off) = checked_mul64(facet_id.to_u64(), locale_stride) else { fail .AddressOverflow }
+    let .Some(facet_va) = checked_add64(locale_base, facet_off) else { fail .AddressOverflow }
+
+    let stats = RegisterStats.default()
+
+    // 1. Versioned `win32_msvcp_legacy` `LegacyOpSpec` bindings (1,389 rows)
+    register_legacy_op_slice(mut reg, mut legacy, LEGACY_OP_ROWS_0, mut stats)?
+    register_legacy_op_slice(mut reg, mut legacy, LEGACY_OP_ROWS_1, mut stats)?
+    register_legacy_op_slice(mut reg, mut legacy, LEGACY_OP_ROWS_2, mut stats)?
+
+    // 2. Local dispatch wrapper bindings (256 rows -> 106 deduplicated slots)
+    for i in 0u64..LOCAL_BINDING_COUNT {
+        let r = LOCAL_BINDINGS[i]
+        let dll = dll_name_for_id(r.dll_id)
+        if !record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+            continue
+        }
+        let va = base + r.slot_id.to_u64() * stride
+        reg.register_export(dll, .Name(r.name.clone()), .FnPtr(va))
+        stats.fn_added += 1u64
+    }
+
+    // 3. `facet_dtor` sibling-token bindings routed to `win32_msvcp_locale` (24 rows)
+    for i in 0u64..FACET_DTOR_COUNT {
+        let r = FACET_DTOR_ROWS[i]
+        let dll = dll_name_for_id(r.dll_id)
+        if !record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+            continue
+        }
+        reg.register_export(dll, .Name(r.name.clone()), .FnPtr(facet_va))
+        stats.fn_added += 1u64
+    }
+
+    // 4. `DataPtr` bindings (201 rows)
+    let brt_va: u64 = match (try reg.resolve_name(CONCRT140_DLL, BYTE_REVERSE_TABLE_SYMBOL)) {
+        .Ok(.DataPtr(va)) => va
+        _ => 0u64
+    }
+    state.data_exports.clear()
+    for i in 0u64..DATA_ROW_COUNT {
+        let r = DATA_ROWS[i]
+        let dll = dll_name_for_id(r.dll_id)
+        let (va, size) = resolve_data_row(legacy, brt_va, r)
+        if va == 0u64 && r.kind == DK_BYTE_REVERSE_TABLE {
+            if record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+                reg.register_forward(dll, .Name(r.name.clone()), CONCRT140_DLL, .Name(r.name.clone()))
+                stats.fwd_added += 1u64
+            }
+            continue
+        }
+        if va == 0u64 {
+            continue
+        }
+        if !record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+            continue
+        }
+        reg.register_export(dll, .Name(r.name.clone()), .DataPtr(va))
+        state.data_exports.push(win32_msvcp.MsvcpDataExport {
+            dll
+            name: r.name.clone()
+            va
+            size
+        })
+        stats.data_added += 1u64
+    }
+
+    // 5. Cross-DLL `.Forward` bindings (562 rows)
+    for i in 0u64..FWD_ROW_COUNT {
+        let r = FWD_ROWS[i]
+        let dll = dll_name_for_id(r.dll_id)
+        if !record_decision(mut stats, inspect_slot(reg, dll, r.name)) {
+            continue
+        }
+        let tgt_dll = forward_target_dll_name(r.target_dll_id)
+        let tgt_name = if r.target_name.is_empty() { r.name.clone() } else { r.target_name.clone() }
+        reg.register_forward(dll, .Name(r.name.clone()), tgt_dll, .Name(move tgt_name))
+        stats.fwd_added += 1u64
+    }
+
+    // 6. Optional `msvcp120_app.dll -> msvcp120.dll` forwards (1,533 rows, skipped if already loaded)
+    if include_app120 {
+        stats.app120_fwd_added = register_msvcp120_app_forwards(mut reg)
+    }
+
+    stats
+}
+
+/// Register all remaining bindings across all 15 `msvcp*` DLLs using default
+/// dispatch bands (including `msvcp120_app.dll` forwards when not already loaded).
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+) -> RegisterStats {
+    (try register_exports_at(
+        mut reg,
+        mut state,
+        mut legacy,
+        DISPATCH_BASE,
+        DISPATCH_STRIDE,
+        win32_msvcp_locale.DISPATCH_BASE,
+        win32_msvcp_locale.DISPATCH_STRIDE,
+        true,
+    )).ok() ?? RegisterStats.default()
+}
+
+/// Register all remaining bindings across the 14 non-alias `msvcp*` DLLs
+/// (skipping `msvcp120_app.dll`, e.g. when `db/wine12_exports.tsv` is already loaded).
+pub fn register_exports_core(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+) -> RegisterStats {
+    (try register_exports_at(
+        mut reg,
+        mut state,
+        mut legacy,
+        DISPATCH_BASE,
+        DISPATCH_STRIDE,
+        win32_msvcp_locale.DISPATCH_BASE,
+        win32_msvcp_locale.DISPATCH_STRIDE,
+        false,
+    )).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Local dispatch (`0..EXPORT_COUNT` and `META_THUNK`s)
+// ---------------------------------------------------------------------------
+
+priv fn finish_legacy(legacy: win32_msvcp_legacy.MsvcpLegacyState, rax: u64) -> TablesDispatchResult {
+    if legacy.has_pending_exception() {
+        TablesDispatchResult.from_throw()
+    } else {
+        TablesDispatchResult.from_u64(rax)
+    }
+}
+
+priv fn c_locale_mbrtowc(
+    dst_va: u64,
+    in_va: u64,
+    n: u64,
+    state_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpTablesHost } {
+    if dst_va != 0u64 { guest_wr_u16(dst_va, 0u16) }
+    if in_va == 0u64 {
+        if state_va != 0u64 { guest_wr_u32(state_va, 0u32) }
+        return 0u64
+    }
+    if n == 0u64 { return 0u64 }
+    let st_val = if state_va == 0u64 { 0u32 } else { guest_rd_u32(state_va) }
+    if state_va != 0u64 { guest_wr_u32(state_va, 0u32) }
+    if st_val != 0u32 {
+        MsvcpTablesHost.set_errno(ERR_EILSEQ)
+        return std.u64.MAX
+    }
+    let b = guest_rd_u8(in_va)
+    if dst_va != 0u64 { guest_wr_u16(dst_va, b.to_u16()) }
+    if b == 0u8 { 0u64 } else { 1u64 }
+}
+
+priv fn dispatch_mbrtowc(
+    mut state: MsvcpTablesState,
+    slot_idx: u8,
+    dst_va: u64,
+    in_va: u64,
+    n: u64,
+    state_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpTablesHost } {
+    let eff_st = if state_va != 0u64 {
+        state_va
+    } else {
+        get_or_alloc_mbstate(mut state, slot_idx)
+    }
+    if MsvcpTablesHost.mbrtowc(dst_va, in_va, n, eff_st) is .Some(res) {
+        return res
+    }
+    c_locale_mbrtowc(dst_va, in_va, n, eff_st)
+}
+
+priv fn dispatch_local_spec(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    spec: LocalSlotSpec,
+    a: win32_msvcp_legacy.Win64Args,
+) -> TablesDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_msvcp_legacy.MsvcpLegacyHost,
+    MsvcpTablesHost,
+} {
+    let ver = spec.ver.to_u32()
+    let w: u64 = if spec.width == 2u8 { 2u64 } else { 1u64 }
+    let abi = win32_msvcp_legacy.string_abi(ver, w)
+    let fl = spec.flags
+    match spec.kind {
+        LOC_RET_RCX => TablesDispatchResult.from_u64(a.rcx)
+        LOC_RET_RDX => TablesDispatchResult.from_u64(a.rdx)
+        LOC_NOOP => TablesDispatchResult.from_u64(0u64)
+        LOC_BSTR_NULLSTR => TablesDispatchResult.from_u64(win32_msvcp_legacy.bstr_nullstr(legacy, w))
+        LOC_BSTR_REFCOUNT => TablesDispatchResult.from_u64(wrap_sub64(a.rdx, w))
+        LOC_BSTR_MYPTR => TablesDispatchResult.from_u64(win32_msvcp_legacy.bstr_storage(abi, a.rcx))
+        LOC_BSTR_UNCHECKED => {
+            let p = win32_msvcp_legacy.bstr_storage(abi, a.rcx)
+            TablesDispatchResult.from_u64(wrap_add64(p, wrap_mul64(a.rdx, w)))
+        }
+        LOC_BSTR_APPEND_ONE => {
+            let unit = if w == 1u64 { a.u8(1u64).to_u16() } else { a.u16(1u64) }
+            let r = win32_msvcp_legacy.bstr_append_fill(mut legacy, abi, a.rcx, 1u64, unit)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_RESIZE_ZERO => {
+            win32_msvcp_legacy.bstr_resize(mut legacy, abi, a.rcx, a.rdx, 0u16)
+            finish_legacy(legacy, 0u64)
+        }
+        LOC_BSTR_INSERT_STR => {
+            let r = win32_msvcp_legacy.bstr_insert_substr(mut legacy, abi, a.rcx, a.rdx, a.r8, 0u64, win32_msvcp_legacy.STRING_NPOS)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_REPLACE_STR => {
+            let r = win32_msvcp_legacy.bstr_replace_substr(mut legacy, abi, a.rcx, a.rdx, a.r8, a.r9, 0u64, win32_msvcp_legacy.STRING_NPOS)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_ITER_DISTANCE => TablesDispatchResult.from_u64(win32_msvcp_legacy.bstr_iter_distance(abi, a.rcx, a.rdx))
+        LOC_BSTR_ITER_PTR_ADD => TablesDispatchResult.from_u64(win32_msvcp_legacy.bstr_iter_ptr_add(w, a.rcx, a.rdx))
+        LOC_BSTR_ITER_ERASE60 => {
+            let r = win32_msvcp_legacy.bstr_iter_erase(mut legacy, abi, a.rcx, 0u64, a.rdx, false, 0u64)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_ITER_ERASE_RANGE60 => {
+            let r = win32_msvcp_legacy.bstr_iter_erase(mut legacy, abi, a.rcx, 0u64, a.rdx, true, a.r8)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_ITER_INSERT_ONE60 => {
+            let unit = if w == 1u64 { a.u8(2u64).to_u16() } else { a.u16(2u64) }
+            let r = win32_msvcp_legacy.bstr_iter_insert_one(mut legacy, abi, a.rcx, 0u64, a.rdx, unit)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_ITER_INSERT_NULL => {
+            let r = win32_msvcp_legacy.bstr_iter_insert_one(mut legacy, abi, a.rcx, a.rdx, a.r8, 0u16)
+            finish_legacy(legacy, r)
+        }
+        LOC_BSTR_FIND_UNITS => {
+            let mode = win32_msvcp_legacy.BstrFindMode {
+                rev: (fl & 1u8) != 0u8
+                is_set: (fl & 2u8) != 0u8
+                exclude: (fl & 4u8) != 0u8
+            }
+            let needle = win32_msvcp_legacy.StringSpan { data: a.rdx, len: a.r9 }
+            TablesDispatchResult.from_u64(win32_msvcp_legacy.bstr_find_span(legacy, abi, a.rcx, needle, a.r8, mode))
+        }
+        LOC_TRAITS_CONSTRUCT => {
+            win32_msvcp_legacy.traits_assign(w, a.rdx, a.r8)
+            TablesDispatchResult.from_u64(0u64)
+        }
+        LOC_TRAITS_TRANSFER => {
+            let r = win32_msvcp_legacy.traits_transfer_s(w, (fl & 1u8) != 0u8, a.rcx, a.r8, a.rdx, a.r8)
+            TablesDispatchResult.from_u64(r)
+        }
+        LOC_EX_EARLY_INIT_DEF60 => {
+            win32_msvcp_legacy.ex_early_init_default60(mut legacy, fl, a.rcx)
+            finish_legacy(legacy, 0u64)
+        }
+        LOC_MBRLEN => TablesDispatchResult.from_u64(dispatch_mbrtowc(mut state, fl, 0u64, a.rcx, a.rdx, a.r8))
+        LOC_MBRTOWC => TablesDispatchResult.from_u64(dispatch_mbrtowc(mut state, fl, a.rcx, a.rdx, a.r8, a.r9))
+        LOC_CANCEL_CURRENT_TASK => stage_task_canceled(mut state)
+        LOC_CONCRT_QUEUE_CTOR_100 => match MsvcpTablesHost.queue_ctor_100(a.rcx, a.rdx) {
+            .Some(v) => TablesDispatchResult.from_u64(v)
+            .None => TablesDispatchResult.from_unavailable()
+        }
+        LOC_CONCRT_VC10_AGENT_SCHED => match MsvcpTablesHost.agent_vc10_ctor_scheduler(a.rcx, a.rdx) {
+            .Some(v) => TablesDispatchResult.from_u64(v)
+            .None => TablesDispatchResult.from_unavailable()
+        }
+        LOC_CONCRT_VC10_STATUS_PORT => match MsvcpTablesHost.agent_vc10_status_port(a.rcx) {
+            .Some(v) => TablesDispatchResult.from_u64(v)
+            .None => TablesDispatchResult.from_unavailable()
+        }
+        _ => TablesDispatchResult.from_unavailable()
+    }
+}
+
+/// Dispatch local slot `id` (`0..EXPORT_COUNT`) with explicit host layers.
+pub fn dispatch_by_id_xmm_with_hooks(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    id: u32,
+    a: win32_msvcp_legacy.Win64Args,
+    _x: win32_msvcp_legacy.Win64XmmArgs,
+) -> Option<TablesDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_msvcp_legacy.MsvcpLegacyHost,
+    MsvcpTablesHost,
+} {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_local_spec(mut state, mut legacy, LOCAL_SLOTS[id.to_u64()], a))
+}
+
+/// Dispatch any synthetic VA owned by `win32_msvcp_tables` (default local slot
+/// or `state` `META_THUNK`) with caller-supplied host layers.
+pub fn dispatch_va_xmm_with_hooks(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    va: u64,
+    a: win32_msvcp_legacy.Win64Args,
+    x: win32_msvcp_legacy.Win64XmmArgs,
+) -> Option<TablesDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_msvcp_legacy.MsvcpLegacyHost,
+    MsvcpTablesHost,
+} {
+    if state.destroyed { return .None }
+    if export_id_from_va(va) is .Some(id) {
+        return dispatch_by_id_xmm_with_hooks(mut state, mut legacy, id, a, x)
+    }
+    if meta_thunk_index_from_va(state, va) is .Some(idx) {
+        return dispatch_meta_thunk(mut state, idx, a)
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA at custom `(base, stride)` (or `state` `META_THUNK`).
+pub fn dispatch_va_at_xmm_with_hooks(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_msvcp_legacy.Win64Args,
+    x: win32_msvcp_legacy.Win64XmmArgs,
+) -> Option<TablesDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_msvcp_legacy.MsvcpLegacyHost,
+    MsvcpTablesHost,
+} {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(va, base, stride) is .Some(id) {
+        return dispatch_by_id_xmm_with_hooks(mut state, mut legacy, id, a, x)
+    }
+    if meta_thunk_index_from_va(state, va) is .Some(idx) {
+        return dispatch_meta_thunk(mut state, idx, a)
+    }
+    .None
+}
+
+/// Standalone GPR/XMM dispatch using fail-closed `.Unavailable` host layers.
+pub fn dispatch_va_xmm(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    va: u64,
+    a: win32_msvcp_legacy.Win64Args,
+    x: win32_msvcp_legacy.Win64XmmArgs,
+) -> Option<TablesDispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { win32_msvcp_legacy.MsvcpLegacyHost.Unavailable, MsvcpTablesHost.Unavailable } {
+        dispatch_va_xmm_with_hooks(mut state, mut legacy, va, a, x)
+    }
+}
+
+/// Standalone GPR dispatch using fail-closed `.Unavailable` host layers.
+pub fn dispatch_va(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    va: u64,
+    a: win32_msvcp_legacy.Win64Args,
+) -> Option<TablesDispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_xmm(mut state, mut legacy, va, a, win32_msvcp_legacy.Win64XmmArgs.default())
+}
+
+/// Convenience dispatch from raw Win64 `HostCall` registers (`rcx..r9`, `rsp`).
+pub fn dispatch_token(
+    mut state: MsvcpTablesState,
+    mut legacy: win32_msvcp_legacy.MsvcpLegacyState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<TablesDispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, mut legacy, token, win32_msvcp_legacy.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
