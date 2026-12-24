@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Core owned state (`User32BState`), slot `0x27` dispatch band constants,
+// dense `u32` handle bases (`0x00` top byte), Win32 error and message constants,
+// shared geometry types, and Win64 ABI argument helpers for `win32_user32_b`.
+
+namespace win32_user32_b
+
+/// Package ABI contract version for `win32_user32_b`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const USER32_DLL: str = "user32.dll"
+
+/// Reserved 16 MiB synthetic dispatch band (`0xFFFF_4000_2700_0000..0xFFFF_4000_2800_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Reserved band span (16 MiB).
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Internal callback/procedure thunk sub-band (`DISPATCH_BASE + 0x10000`).
+pub const THUNK_BASE_INDEX: u64 = 0x1000u64
+pub const THUNK_COUNT: u64 = 9u64
+pub const THUNK_BASE: u64 = DISPATCH_BASE + (THUNK_BASE_INDEX * DISPATCH_STRIDE)
+pub const THUNK_END: u64 = THUNK_BASE + (THUNK_COUNT * DISPATCH_STRIDE)
+
+pub const THUNK_ORIG_DIALOG: u64 = 0u64
+pub const THUNK_ORIG_BUTTON: u64 = 1u64
+pub const THUNK_ORIG_SCROLL_DRAW: u64 = 2u64
+pub const THUNK_ORIG_SCROLL: u64 = 3u64
+pub const THUNK_MSGBOX_TIMEOUT_PROC: u64 = 4u64
+pub const THUNK_MSGBOX_HELP_PROC: u64 = 5u64
+pub const THUNK_MSGBOX_HELP_BTN_PROC: u64 = 6u64
+pub const THUNK_MSGBOX_HELP_STATIC_PROC: u64 = 7u64
+pub const THUNK_IME_WNDPROC: u64 = 8u64
+
+/// Offset from Win64 raw callee-entry `RSP` to the 5th argument (`0x28`).
+pub const WIN64_STACK_ARG_BASE: u64 = 0x28u64
+/// Offset from `x86_interp.InterpStop.HostCall` `RSP` to the 5th argument (`0x20`).
+pub const WIN64_HOST_CALL_STACK_BASE: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Dense `u32` 4-byte-aligned handle bases (top 32 bits always `0x0000_0000`)
+// ---------------------------------------------------------------------------
+
+pub const MENU_HANDLE_BASE: u32 = 0x2710_0010u32
+pub const ACCEL_HANDLE_BASE: u32 = 0x2720_0010u32
+pub const HOOK_HANDLE_BASE: u32 = 0x2730_0010u32
+pub const WINEVENT_HANDLE_BASE: u32 = 0x2740_0010u32
+pub const DEVNOTIFY_HANDLE_BASE: u32 = 0x2750_0010u32
+pub const WINSTA_HANDLE_BASE: u32 = 0x2760_0010u32
+pub const DESKTOP_HANDLE_BASE: u32 = 0x2770_0010u32
+
+// ---------------------------------------------------------------------------
+// Common Win32 constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const S_OK: i32 = 0i32
+pub const INFINITE_MS: u32 = 0xFFFF_FFFFu32
+pub const HANDLE_FLAG_INHERIT: u32 = 1u32
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 2u32
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_BAD_ARGUMENTS: u32 = 160u32
+pub const ERR_BAD_PATHNAME: u32 = 161u32
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_ALREADY_EXISTS: u32 = 183u32
+pub const ERR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERR_INVALID_ADDRESS: u32 = 487u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_INVALID_FLAGS: u32 = 1004u32
+pub const ERR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERR_SHUTDOWN_IN_PROGRESS: u32 = 1115u32
+pub const ERR_NOT_FOUND: u32 = 1168u32
+pub const ERR_NOT_LOGGED_ON: u32 = 1245u32
+pub const ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERR_INVALID_SID: u32 = 1337u32
+pub const ERR_INVALID_SECURITY_DESCR: u32 = 1338u32
+pub const ERR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+pub const ERR_NOT_LOGON_PROCESS: u32 = 1362u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERR_INVALID_MENU_HANDLE: u32 = 1401u32
+pub const ERR_INVALID_HOOK_HANDLE: u32 = 1404u32
+pub const ERR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERR_CLIPBOARD_NOT_OPEN: u32 = 1418u32
+pub const ERR_INVALID_HOOK_FILTER: u32 = 1426u32
+pub const ERR_INVALID_FILTER_PROC: u32 = 1427u32
+pub const ERR_POPUP_ALREADY_ACTIVE: u32 = 1446u32
+pub const ERR_MENU_ITEM_NOT_FOUND: u32 = 1456u32
+pub const ERR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+pub const ERR_RESOURCE_DATA_NOT_FOUND: u32 = 1812u32
+pub const ERR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813u32
+pub const ERR_RESOURCE_NAME_NOT_FOUND: u32 = 1814u32
+
+// Window styles
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_MINIMIZE: u32 = 0x2000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_MAXIMIZE: u32 = 0x0100_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_CONTEXTHELP: u32 = 0x0000_0400u32
+pub const WS_EX_RTLREADING: u32 = 0x0000_2000u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+
+// Window messages
+pub const WM_PAINT: u32 = 0x000Fu32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUERYENDSESSION: u32 = 0x0011u32
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_SYSCOLORCHANGE: u32 = 0x0015u32
+pub const WM_ENDSESSION: u32 = 0x0016u32
+pub const WM_CANCELMODE: u32 = 0x001Fu32
+pub const WM_SETCURSOR: u32 = 0x0020u32
+pub const WM_DRAWITEM: u32 = 0x002Bu32
+pub const WM_MEASUREITEM: u32 = 0x002Cu32
+pub const WM_COPYDATA: u32 = 0x004Au32
+pub const WM_LOGONNOTIFY: u32 = 0x004Cu32
+pub const WM_HELP: u32 = 0x0053u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_NCMOUSEMOVE: u32 = 0x00A0u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_KEYUP: u32 = 0x0101u32
+pub const WM_CHAR: u32 = 0x0102u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_SYSKEYUP: u32 = 0x0105u32
+pub const WM_SYSCHAR: u32 = 0x0106u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_SYSCOMMAND: u32 = 0x0112u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_INITMENU: u32 = 0x0116u32
+pub const WM_INITMENUPOPUP: u32 = 0x0117u32
+pub const WM_MENUSELECT: u32 = 0x011Fu32
+pub const WM_MENUCHAR: u32 = 0x0120u32
+pub const WM_ENTERIDLE: u32 = 0x0121u32
+pub const WM_UNINITMENUPOPUP: u32 = 0x0125u32
+pub const WM_MENUCOMMAND: u32 = 0x0126u32
+pub const STM_SETICON: u32 = 0x0170u32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONDOWN: u32 = 0x0201u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_RBUTTONDOWN: u32 = 0x0204u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+pub const WM_MOUSEFIRST: u32 = 0x0200u32
+pub const WM_MOUSELAST: u32 = 0x020Eu32
+pub const WM_ENTERMENULOOP: u32 = 0x0211u32
+pub const WM_EXITMENULOOP: u32 = 0x0212u32
+pub const WM_NCMOUSEHOVER: u32 = 0x02A0u32
+pub const WM_MOUSEHOVER: u32 = 0x02A1u32
+pub const WM_NCMOUSELEAVE: u32 = 0x02A2u32
+pub const WM_MOUSELEAVE: u32 = 0x02A3u32
+pub const WM_RENDERFORMAT: u32 = 0x0305u32
+pub const WM_DESTROYCLIPBOARD: u32 = 0x0307u32
+pub const WM_DRAWCLIPBOARD: u32 = 0x0308u32
+pub const WM_CHANGECBCHAIN: u32 = 0x030Du32
+pub const WM_CLIPBOARDUPDATE: u32 = 0x031Du32
+
+pub const HTCLIENT: i64 = 1i64
+pub const PM_NOREMOVE: u32 = 0u32
+pub const PM_REMOVE: u32 = 1u32
+pub const GWLP_WNDPROC: i32 = -4i32
+pub const GW_OWNER: u32 = 4u32
+pub const GA_ROOT: u32 = 2u32
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+
+pub const UOI_FLAGS: i32 = 1i32
+pub const UOI_NAME: i32 = 2i32
+pub const UOI_TYPE: i32 = 3i32
+pub const UOI_USER_SID: i32 = 4i32
+pub const UOI_HEAPSIZE: i32 = 5i32
+pub const UOI_IO: i32 = 6i32
+pub const WSF_VISIBLE: u32 = 1u32
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Shared geometry and message structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    std.i32.wrapping_sub(r.right, r.left)
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    std.i32.wrapping_sub(r.bottom, r.top)
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn Rect.offset(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
+        left: std.i32.wrapping_add(r.left, dx)
+        top: std.i32.wrapping_add(r.top, dy)
+        right: std.i32.wrapping_add(r.right, dx)
+        bottom: std.i32.wrapping_add(r.bottom, dy)
+    }
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bt = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if r > l && bt > t {
+        .Some(Rect { left: l, top: t, right: r, bottom: bt })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt_x: i32 = 0i32
+    pub pt_y: i32 = 0i32
+    pub l_private: u32 = 0u32
+}
+
+pub fn make_long(lo: i32, hi: i32) -> i64 {
+    let packed: u32 = (lo.cast_unsigned() & 0xFFFFu32) | ((hi.cast_unsigned() & 0xFFFFu32) << 16u32)
+    packed.cast_signed().to_i64()
+}
+
+pub fn thunk_va(slot: u64) -> u64 {
+    THUNK_BASE + slot * DISPATCH_STRIDE
+}
+
+// ---------------------------------------------------------------------------
+// Scratch guest-page allocator (unmapped on explicit free or `.destroy()`)
+// ---------------------------------------------------------------------------
+
+pub fn guest_vm_alloc_zero(mut s: User32BState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { 4096u64 } else { ps }
+    let .Some(len) = align_up64(need, eff_ps) else { return 0u64 }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    s.tracked_vm.insert(base, len)
+    base
+}
+
+pub fn guest_vm_free(mut s: User32BState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    if s.tracked_vm.remove(va) is .Some(len) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `User32BState` (zero TLS, zero process-global slots)
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for all `win32_user32_b` subsystems.
+/// Call `.destroy()` (or `.destroy_with_host()`) to release all tracked guest
+/// VM mappings (idempotent).
+pub struct User32BState {
+    pub destroyed: bool
+    pub tracked_vm: Map<u64, u64>
+
+    // Dense `u32` handle counters (4-byte aligned, top byte `0x00`)
+    pub next_menu: u32
+    pub next_accel: u32
+    pub next_hook: u32
+    pub next_winevent: u32
+    pub next_devnotify: u32
+    pub next_winsta: u32
+    pub next_desktop: u32
+    pub next_obj_id: u32
+    pub next_help_token: u64
+
+    // Menus, bars, capabilities, popup tracking
+    pub menus: Map<u64, Menu>
+    pub attached_menus: Map<u64, u64>
+    pub system_menus: Map<u64, u64>
+    pub menu_bars: Map<u64, SysMenuPair>
+    pub per_monitor_menu_scaling: bool
+    pub measuring_menus: Vec<u64>
+    pub active_popups: Vec<ActivePopup>
+    pub window_msg_caps: Map<u64, Map<u32, MenuSecurity>>
+
+    // Accelerators
+    pub accelerators: Map<u64, Vec<AccelEntry>>
+
+    // Windows hooks, WinEvent hooks, User API hook table
+    pub hooks: Vec<HookEntry>
+    pub hook_stack: Map<u64, Vec<ActiveHookFrame>>
+    pub winevent_hooks: Vec<WinEventHookEntry>
+    pub api_hook_mode: u8
+    pub api_hook_table: [u64; 4]
+
+    // Clipboard state
+    pub clipboard: ClipboardState
+
+    // System colors & temp preview
+    pub sys_colors: [SystemColor; 31]
+    pub sys_colors_saved: Option<SavedTempColors>
+    pub next_color_token: u32
+
+    // Window stations & desktops
+    pub station_objects: Map<u32, StationObject>
+    pub station_handles: Map<u64, OpenStationHandle>
+    pub process_station: u64
+    pub default_desktop: u64
+    pub default_desktop_id: u64
+    pub thread_desktops: Map<u32, u64>
+
+    // DPI awareness (0 = unset process default -> PMv2)
+    pub process_dpi: u32
+    pub thread_dpi: Map<u32, u32>
+    pub thread_dpi_hosting: Map<u32, i32>
+    pub mixed_dpi_traced: bool
+
+    // Metrics / SPI / display / settings
+    pub spi: SpiState
+    pub double_click_ms: u32
+    pub swapped_buttons: bool
+    pub slate_override: i8
+    pub docked_override: i8
+    pub process_layout: u32
+    pub auto_rotation_pref: u32
+    pub auto_rotation_disabled: bool
+    pub shutdown_reasons: Map<u64, Vec<u16>>
+
+    // UIPI message filters
+    pub filter_process: Set<u32>
+    pub filter_windows: Map<u64, Set<u32>>
+
+    // Session roles & logoff pending
+    pub role_logon: bool
+    pub role_services: bool
+    pub role_notify_hwnd: u64
+    pub logoff_pending: bool
+    pub system_threads: Set<u32>
+
+    // Legacy / IME / ANSI-OEM / wallpaper / devnotify / msgbox / tracking
+    pub ime_entry_init: bool
+    pub ghosting_disabled: bool
+    pub debug_error_level: u32
+    pub ansi_oem_set: bool
+    pub ansi_to_oem: [u8; 256]
+    pub oem_to_ansi: [u8; 256]
+    pub wallpaper_path: Vec<u16>
+    pub wallpaper_bitmap: u64
+    pub wallpaper_w: i32
+    pub wallpaper_h: i32
+    pub dev_notifies: Vec<DevNotifyReg>
+    pub help_dialogs: Map<u32, Vec<HelpDialogSession>>
+    pub track_active: Map<u32, TrackRequest>
+    pub track_last_move: Map<u32, TrackSample>
+    pub power_notifies: Map<u64, u32>
+}
+
+/// Construct a fresh `User32BState` with default `WinSta0` / `Default` objects
+/// and standard Win32 system colors and SPI defaults.
+pub fn User32BState.new() -> User32BState {
+    let s = User32BState {
+        destroyed: false
+        tracked_vm: Map.new()
+        next_menu: MENU_HANDLE_BASE
+        next_accel: ACCEL_HANDLE_BASE
+        next_hook: HOOK_HANDLE_BASE
+        next_winevent: WINEVENT_HANDLE_BASE
+        next_devnotify: DEVNOTIFY_HANDLE_BASE
+        next_winsta: WINSTA_HANDLE_BASE
+        next_desktop: DESKTOP_HANDLE_BASE
+        next_obj_id: 1u32
+        next_help_token: 1u64
+        menus: Map.new()
+        attached_menus: Map.new()
+        system_menus: Map.new()
+        menu_bars: Map.new()
+        per_monitor_menu_scaling: false
+        measuring_menus: []
+        active_popups: []
+        window_msg_caps: Map.new()
+        accelerators: Map.new()
+        hooks: []
+        hook_stack: Map.new()
+        winevent_hooks: []
+        api_hook_mode: API_HOOK_THEME
+        api_hook_table: [0u64; 4]
+        clipboard: clipboard_state_new()
+        sys_colors: default_sys_colors()
+        sys_colors_saved: .None
+        next_color_token: 1u32
+        station_objects: Map.new()
+        station_handles: Map.new()
+        process_station: 0u64
+        default_desktop: 0u64
+        default_desktop_id: 0x2700_5749_0000_0001u64
+        thread_desktops: Map.new()
+        process_dpi: 0u32
+        thread_dpi: Map.new()
+        thread_dpi_hosting: Map.new()
+        mixed_dpi_traced: false
+        spi: spi_state_default()
+        double_click_ms: 500u32
+        swapped_buttons: false
+        slate_override: -1i8
+        docked_override: -1i8
+        process_layout: 0xFFFF_FFFFu32
+        auto_rotation_pref: 0u32
+        auto_rotation_disabled: false
+        shutdown_reasons: Map.new()
+        filter_process: Set.new()
+        filter_windows: Map.new()
+        role_logon: false
+        role_services: false
+        role_notify_hwnd: 0u64
+        logoff_pending: false
+        system_threads: Set.new()
+        ime_entry_init: false
+        ghosting_disabled: false
+        debug_error_level: 0u32
+        ansi_oem_set: false
+        ansi_to_oem: [0u8; 256]
+        oem_to_ansi: [0u8; 256]
+        wallpaper_path: []
+        wallpaper_bitmap: 0u64
+        wallpaper_w: 0i32
+        wallpaper_h: 0i32
+        dev_notifies: []
+        help_dialogs: Map.new()
+        track_active: Map.new()
+        track_last_move: Map.new()
+        power_notifies: Map.new()
+    }
+    station_init_defaults(mut s)
+    move s
+}
+
+/// True iff `.destroy()` has been called.
+pub fn User32BState.is_destroyed(s: User32BState) -> bool {
+    s.destroyed
+}
+
+/// Return the number of currently tracked guest VM mappings owned by `s`.
+pub fn User32BState.tracked_vm_count(s: User32BState) -> u64 {
+    s.tracked_vm.len()
+}
+
+/// Unmap all tracked guest VM allocations and clear all tables. Idempotent.
+pub fn User32BState.destroy(mut s: User32BState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    let keys: Vec<u64> = []
+    for k in s.tracked_vm.keys_view() { keys.push(k) }
+    for k in keys {
+        if s.tracked_vm.remove(k) is .Some(len) {
+            if k != 0u64 && len != 0u64 {
+                let _ = port_guest_mem.GuestMemSys.vm_free(k, len)
+            }
+        }
+    }
+    s.tracked_vm = Map.new()
+    s.menus = Map.new()
+    s.attached_menus = Map.new()
+    s.system_menus = Map.new()
+    s.menu_bars = Map.new()
+    s.measuring_menus = []
+    s.active_popups = []
+    s.window_msg_caps = Map.new()
+    s.accelerators = Map.new()
+    s.hooks = []
+    s.hook_stack = Map.new()
+    s.winevent_hooks = []
+    s.clipboard = clipboard_state_new()
+    s.sys_colors = default_sys_colors()
+    s.sys_colors_saved = .None
+    s.station_objects = Map.new()
+    s.station_handles = Map.new()
+    s.process_station = 0u64
+    s.default_desktop = 0u64
+    s.thread_desktops = Map.new()
+    s.thread_dpi = Map.new()
+    s.thread_dpi_hosting = Map.new()
+    s.shutdown_reasons = Map.new()
+    s.filter_process = Set.new()
+    s.filter_windows = Map.new()
+    s.system_threads = Set.new()
+    s.wallpaper_path = []
+    s.wallpaper_bitmap = 0u64
+    s.dev_notifies = []
+    s.help_dialogs = Map.new()
+    s.track_active = Map.new()
+    s.track_last_move = Map.new()
+    s.power_notifies = Map.new()
+}
+
+/// Release host-backed GDI/clipboard objects (wallpaper bitmap, cached sys-color
+/// brushes/pens) and destroy `s`. Idempotent.
+pub fn User32BState.destroy_with_host(mut s: User32BState) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.destroyed { return }
+    if s.wallpaper_bitmap != 0u64 {
+        let _ = User32BHost.gdi_delete_object(s.wallpaper_bitmap)
+        s.wallpaper_bitmap = 0u64
+    }
+    paint_release_host_objects(mut s)
+    let retired = clipboard_clear_all_formats(mut s.clipboard)
+    clipboard_release_retired(retired)
+    s.destroy()
+}
+
+pub fn alloc_u32_handle(mut next: u32, base: u32) -> u64 {
+    let h = next
+    let stepped = std.u32.wrapping_add(next, 4u32)
+    let region_mask: u32 = 0xFFF0_0000u32
+    if (stepped & region_mask) != (base & region_mask) || stepped < base {
+        next = base
+    } else {
+        next = stepped
+    }
+    h.to_u64()
+}
+
+/// Cross-package hook invoked when an `HWND` is destroyed.
+pub fn User32BState.on_window_destroyed(mut s: User32BState, hwnd: u64) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.destroyed || hwnd == 0u64 { return }
+    menu_forget_window(mut s, hwnd)
+    let _ = s.filter_windows.remove(hwnd)
+    let _ = s.shutdown_reasons.remove(hwnd)
+    let _ = s.window_msg_caps.remove(hwnd)
+    tracking_forget_all(mut s, hwnd)
+    clipboard_forget_window(mut s, hwnd)
+    let kept: Vec<DevNotifyReg> = []
+    for r in s.dev_notifies.view_of() {
+        if r.hwnd != hwnd { kept.push(r) }
+    }
+    s.dev_notifies = move kept
+}
+
+/// Cross-package hook invoked when a Win32 thread exits or detaches its queue.
+pub fn User32BState.on_thread_detached(mut s: User32BState, tid: u32) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.destroyed || tid == 0u32 { return }
+    let _ = s.system_threads.remove(tid)
+    let _ = s.thread_dpi.remove(tid)
+    let _ = s.thread_dpi_hosting.remove(tid)
+    let _ = s.track_active.remove(tid)
+    let _ = s.track_last_move.remove(tid)
+    let _ = s.hook_stack.remove(tid.to_u64())
+    let _ = s.help_dialogs.remove(tid)
+    station_detach_thread(mut s, tid)
+    clipboard_detach_thread(mut s, tid)
+}
+
+/// True iff `h` is a live `HMENU`, `HACCEL`, `HHOOK`, `HWINEVENTHOOK`,
+/// `HWINSTA`, or `HDESK` owned by `win32_user32_b`.
+pub fn User32BState.is_owned_handle(s: User32BState, h: u64) -> bool {
+    if h == 0u64 { return false }
+    if s.menus.contains(h) || s.accelerators.contains(h) || s.station_handles.contains(h) {
+        return true
+    }
+    for e in s.hooks.view_of() {
+        if e.handle == h { return true }
+    }
+    for e in s.winevent_hooks.view_of() {
+        if e.handle == h { return true }
+    }
+    false
+}
+
+/// True iff `h` is a live `HWINSTA` or `HDESK` handle owned by `win32_user32_b`.
+pub fn User32BState.is_station_or_desktop_handle(s: User32BState, h: u64) -> bool {
+    s.station_handles.contains(h)
+}
+
+/// `CloseHandle` routing hook for `HWINSTA` / `HDESK` handles.
+/// Returns `.None` if `h` is not owned; `.Some(true)` if closed; `.Some(false)` if pinned/protected.
+pub fn User32BState.try_close_handle(mut s: User32BState, h: u64) -> Option<bool> {
+    station_try_close_handle(mut s, h)
+}
+
+/// Options for `User32BState.try_duplicate_handle`.
+@derive(Copy, Default, Eq, Show)
+pub struct DuplicateOptions {
+    pub inherit: bool = false
+    pub desired_access: u32 = 0u32
+    pub same_access: bool = false
+}
+
+/// `DuplicateHandle` routing hook for `HWINSTA` / `HDESK` handles.
+pub fn User32BState.try_duplicate_handle(
+    mut s: User32BState,
+    h: u64,
+    opts: DuplicateOptions,
+) -> Option<Result<u64, u32>> {
+    station_try_duplicate_handle(mut s, h, opts.inherit, opts.desired_access, opts.same_access)
+}
+
+/// `GetHandleInformation` routing hook for `HWINSTA` / `HDESK` handles.
+pub fn User32BState.try_get_handle_flags(s: User32BState, h: u64) -> Option<u32> {
+    if s.station_handles.get_view(h) is .Some(oh) {
+        return .Some(oh.flags)
+    }
+    .None
+}
+
+/// `SetHandleInformation` routing hook for `HWINSTA` / `HDESK` handles.
+pub fn User32BState.try_set_handle_flags(mut s: User32BState, h: u64, mask: u32, value: u32) -> Option<bool> {
+    let .Some(oh) = s.station_handles.remove(h) else { return .None }
+    let entry = oh
+    entry.flags = (entry.flags & (mask ^ 0xFFFF_FFFFu32)) | (value & mask)
+    s.station_handles.insert(h, entry)
+    .Some(true)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot
+// ---------------------------------------------------------------------------
+
+/// Snapshot of Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and
+/// raw callee-entry `rsp` (5th argument at `[rsp + 0x28]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from raw callee-entry registers (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` frame where
+/// `rsp` points directly at the 32-byte shadow space (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp >= 8u64 { rsp - 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from a Win64 `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_BASE, slot) else { return .None }
+            let .Some(addr) = checked_add64(a.rsp, off) else { return .None }
+            rd_u64(addr)
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}

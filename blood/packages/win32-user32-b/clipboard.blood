@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Clipboard ownership, format management and notification sequencing.
+// Adapted from Wine 12.0-rc2 dlls/user32/clipboard.c, dlls/win32u/clipboard.c
+// and server/clipboard.c. Copyright 1994 Martin Ayotte, 1996 Alex Korobka,
+// 1999 Noel Borthwick, 2002 Ulrich Czekalla, 2003 Ulrich Czekalla for
+// CodeWeavers and 2016 Alexandre Julliard.
+
+namespace win32_user32_b
+
+priv const CF_TEXT: u32 = 1u32
+priv const CF_OEMTEXT: u32 = 7u32
+priv const CF_UNICODETEXT: u32 = 13u32
+
+priv const CLIP_STORAGE_GLOBAL: u8 = 0u8
+priv const CLIP_STORAGE_BITMAP: u8 = 1u8
+priv const CLIP_STORAGE_PALETTE: u8 = 2u8
+priv const CLIP_STORAGE_OPAQUE: u8 = 3u8
+
+@derive(Copy, Default, Eq, Show)
+pub struct RetiredClipboardHandle {
+    pub storage: u8 = 0u8
+    pub handle: u64 = 0u64
+    pub nested: u64 = 0u64
+}
+
+pub struct ClipboardState {
+    pub seq: u32
+    pub formats: Map<u32, u64>
+    pub synthetic: Set<u32>
+    pub owned_handles: Map<u64, u64>
+    pub format_order: Vec<u32>
+    pub open_thread: Option<u32>
+    pub open_hwnd: u64
+    pub open_seq: u32
+    pub owner: u64
+    pub viewer: u64
+    pub listeners: Set<u64>
+    pub rendering: Set<u32>
+    pub last_macos_change: Option<i64>
+}
+
+pub fn clipboard_state_new() -> ClipboardState {
+    ClipboardState {
+        seq: 1u32
+        formats: Map.new()
+        synthetic: Set.new()
+        owned_handles: Map.new()
+        format_order: []
+        open_thread: .None
+        open_hwnd: 0u64
+        open_seq: 0u32
+        owner: 0u64
+        viewer: 0u64
+        listeners: Set.new()
+        rendering: Set.new()
+        last_macos_change: .None
+    }
+}
+
+pub fn win_to_macos_newlines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 13u8 {
+            if i + 1u64 < raw.len() && raw[i + 1u64] == 10u8 {
+                i += 1u64
+            }
+            out.push_byte(10u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+pub fn macos_to_win_newlines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 13u8 {
+            if i + 1u64 < raw.len() && raw[i + 1u64] == 10u8 {
+                i += 1u64
+            }
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        } else if b == 10u8 {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn clipboard_storage(fmt: u32) -> u8 {
+    if fmt == 2u32 || fmt == 0x82u32 { return CLIP_STORAGE_BITMAP }
+    if fmt == 9u32 { return CLIP_STORAGE_PALETTE }
+    if fmt == 14u32 || fmt == 0x8Eu32 { return CLIP_STORAGE_OPAQUE }
+    if fmt == 1u32
+        || (fmt >= 3u32 && fmt <= 8u32)
+        || (fmt >= 10u32 && fmt <= 13u32)
+        || (fmt >= 15u32 && fmt <= 17u32)
+        || fmt == 0x81u32
+        || fmt == 0x83u32
+        || (fmt >= 0xC000u32 && fmt <= 0xFFFFu32)
+    {
+        return CLIP_STORAGE_GLOBAL
+    }
+    CLIP_STORAGE_OPAQUE
+}
+
+pub fn clipboard_release_retired(retired: Vec<RetiredClipboardHandle>) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if retired.is_empty() { return }
+    let saved = get_last_error()
+    for r in retired {
+        if r.storage == CLIP_STORAGE_GLOBAL {
+            if User32BHost.global_free(r.handle) && r.nested != 0u64 {
+                User32BHost.gdi_delete_meta_file(r.nested)
+            }
+        } else if r.storage == CLIP_STORAGE_BITMAP || r.storage == CLIP_STORAGE_PALETTE {
+            let _ = User32BHost.gdi_delete_object(r.handle)
+        }
+    }
+    set_last_error(saved)
+}
+
+priv fn clipboard_release_unused(mut st: ClipboardState, fmt: u32, handle: u64, mut retired: Vec<RetiredClipboardHandle>) {
+    let storage = clipboard_storage(fmt)
+    for k in st.formats.keys_view() {
+        if st.formats.get_view(k) is .Some(v) {
+            if v == handle && clipboard_storage(k) == storage {
+                return
+            }
+        }
+    }
+    if storage != CLIP_STORAGE_GLOBAL {
+        retired.push(RetiredClipboardHandle { storage, handle, nested: 0u64 })
+    } else if st.owned_handles.remove(handle) is .Some(nested0) {
+        let nested = nested0
+        if nested != 0u64 {
+            for ok in st.owned_handles.keys_view() {
+                if st.owned_handles.get_view(ok) is .Some(ov) {
+                    if ov == nested {
+                        nested = 0u64
+                        break
+                    }
+                }
+            }
+        }
+        retired.push(RetiredClipboardHandle { storage, handle, nested })
+    }
+}
+
+priv fn clipboard_insert_owned(mut st: ClipboardState, fmt: u32, h: u64, mut retired: Vec<RetiredClipboardHandle>) {
+    if h == 0u64 { return }
+    let _ = st.synthetic.remove(fmt)
+    if st.formats.remove(fmt) is .Some(old) {
+        st.formats.insert(fmt, h)
+        if old != 0u64 && old != h {
+            clipboard_release_unused(mut st, fmt, old, mut retired)
+        }
+    } else {
+        st.formats.insert(fmt, h)
+        st.format_order.push(fmt)
+    }
+    if clipboard_storage(fmt) == CLIP_STORAGE_GLOBAL && !st.owned_handles.contains(h) {
+        st.owned_handles.insert(h, 0u64)
+    }
+}
+
+priv fn clipboard_insert_synthetic(mut st: ClipboardState, fmt: u32, h: u64, mut retired: Vec<RetiredClipboardHandle>) {
+    if h != 0u64 {
+        clipboard_insert_owned(mut st, fmt, h, mut retired)
+        let _ = st.synthetic.insert(fmt)
+    }
+}
+
+pub fn clipboard_clear_all_formats(mut st: ClipboardState) -> Vec<RetiredClipboardHandle> {
+    st.synthetic = Set.new()
+    st.format_order = []
+    let retired: Vec<RetiredClipboardHandle> = []
+    let graphics: Set<u64> = Set.new()
+    let keys: Vec<u32> = []
+    for k in st.formats.keys_view() { keys.push(k) }
+    for fmt in keys {
+        if st.formats.remove(fmt) is .Some(h) {
+            let storage = clipboard_storage(fmt)
+            if h != 0u64 && storage != CLIP_STORAGE_GLOBAL && storage != CLIP_STORAGE_OPAQUE && graphics.insert(h) {
+                retired.push(RetiredClipboardHandle { storage, handle: h, nested: 0u64 })
+            }
+        }
+    }
+    let okeys: Vec<u64> = []
+    for k in st.owned_handles.keys_view() { okeys.push(k) }
+    for h in okeys {
+        if st.owned_handles.remove(h) is .Some(nested) {
+            let file = if nested != 0u64 && graphics.insert(nested) { nested } else { 0u64 }
+            retired.push(RetiredClipboardHandle { storage: CLIP_STORAGE_GLOBAL, handle: h, nested: file })
+        }
+    }
+    move retired
+}
+
+priv fn clipboard_remove_text_formats(mut st: ClipboardState, mut retired: Vec<RetiredClipboardHandle>) {
+    let kept: Vec<u32> = []
+    for fmt in st.format_order.view_of() {
+        if fmt != CF_TEXT && fmt != CF_OEMTEXT && fmt != CF_UNICODETEXT {
+            kept.push(fmt)
+        }
+    }
+    st.format_order = move kept
+    let tf: [u32; 3] = [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT]
+    for i in 0u64..3u64 {
+        let fmt = tf[i]
+        let _ = st.synthetic.remove(fmt)
+        if st.formats.remove(fmt) is .Some(old) {
+            clipboard_release_unused(mut st, fmt, old, mut retired)
+        }
+    }
+}
+
+pub fn alloc_clipboard_bytes(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let cap = if bytes.len() == 0u64 { 1u64 } else { bytes.len() }
+    let h = User32BHost.global_alloc_zeroed(0x0042u32, cap)
+    if h == 0u64 { return 0u64 }
+    let ptr = User32BHost.global_lock(h)
+    if ptr == 0u64 {
+        let _ = User32BHost.global_free(h)
+        return 0u64
+    }
+    if bytes.len() > 0u64 {
+        let _ = wr_bytes(ptr, bytes)
+    }
+    User32BHost.global_unlock(h)
+    h
+}
+
+priv fn read_clipboard_text(h: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let ptr = User32BHost.global_lock(h)
+    if ptr == 0u64 { return .None }
+    let size = User32BHost.global_size(h)
+    let min_sz: u64 = if wide { 2u64 } else { 1u64 }
+    let out: Option<str> = .None
+    if size >= min_sz {
+        if wide {
+            let max_u = size / 2u64
+            let units: Vec<u16> = []
+            for i in 0u64..max_u {
+                let .Some(u) = rd_u16(ptr + i * 2u64) else { break }
+                if u == 0u16 { break }
+                units.push(u)
+            }
+            out = .Some(utf16_to_str_lossy(units.view_of()))
+        } else {
+            let bytes: Vec<u8> = []
+            for i in 0u64..size {
+                let .Some(b) = rd_u8(ptr + i) else { break }
+                if b == 0u8 { break }
+                bytes.push(b)
+            }
+            if ansi_bytes_to_units(bytes.view_of()) is .Some(u) {
+                out = .Some(utf16_to_str_lossy(u.view_of()))
+            } else {
+                out = .Some(std.text.from_utf8_lossy(bytes.view_of()))
+            }
+        }
+    }
+    User32BHost.global_unlock(h)
+    move out
+}
+
+priv fn populate_text_formats(mut st: ClipboardState, win_text: str, mut retired: Vec<RetiredClipboardHandle>) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let ansi = std.bytes.of_str(win_text)
+    ansi.push(0u8)
+    let wide_units = str_to_utf16_z(win_text)
+    let wide = vec_u16_to_le_bytes(wide_units.view_of())
+    let a_h = alloc_clipboard_bytes(ansi.view_of())
+    let w_h = alloc_clipboard_bytes(wide.view_of())
+    clipboard_insert_synthetic(mut st, CF_TEXT, a_h, mut retired)
+    clipboard_insert_synthetic(mut st, CF_OEMTEXT, a_h, mut retired)
+    clipboard_insert_owned(mut st, CF_UNICODETEXT, w_h, mut retired)
+}
+
+priv struct ClipboardNotices {
+    owner: u64
+    viewer: u64
+    listeners: Vec<u64>
+}
+
+priv fn notices_empty() -> ClipboardNotices {
+    ClipboardNotices { owner: 0u64, viewer: 0u64, listeners: [] }
+}
+
+priv fn notices_snapshot(st: ClipboardState) -> ClipboardNotices {
+    let list: Vec<u64> = []
+    for h in st.listeners.items_view() { list.push(h) }
+    ClipboardNotices { owner: st.owner, viewer: st.viewer, listeners: move list }
+}
+
+priv fn notices_deliver(n: ClipboardNotices, queued_only: bool) needs { User32BHost } {
+    for hwnd in n.listeners {
+        if User32BHost.window_exists(hwnd) {
+            let _ = User32BHost.post_message(hwnd, WM_CLIPBOARDUPDATE, 0u64, 0i64)
+        }
+    }
+    if n.viewer != 0u64 && User32BHost.window_exists(n.viewer) {
+        if queued_only {
+            let _ = User32BHost.post_message(n.viewer, WM_DRAWCLIPBOARD, n.owner, 0i64)
+        } else {
+            User32BHost.send_notify(n.viewer, WM_DRAWCLIPBOARD, n.owner, 0i64)
+        }
+    }
+}
+
+priv fn sync_from_macos_if_changed(mut s: User32BState) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(cc) = User32BHost.platform_clipboard_change_count() else { return }
+    if s.clipboard.last_macos_change is .Some(prev) {
+        if prev == cc { return }
+    }
+    s.clipboard.last_macos_change = .Some(cc)
+    let text_opt = User32BHost.platform_clipboard_get_text()
+    let retired: Vec<RetiredClipboardHandle> = []
+    clipboard_remove_text_formats(mut s.clipboard, mut retired)
+    if text_opt is .Some(text) {
+        let win_text = macos_to_win_newlines(text)
+        populate_text_formats(mut s.clipboard, win_text, mut retired)
+    }
+    s.clipboard.seq = std.u32.wrapping_add(s.clipboard.seq, 1u32)
+    s.clipboard.owner = 0u64
+    let notices = if s.clipboard.open_thread.is_none() {
+        notices_snapshot(s.clipboard)
+    } else {
+        notices_empty()
+    }
+    clipboard_release_retired(retired)
+    notices_deliver(notices, true)
+}
+
+priv fn close_clipboard_locked(mut st: ClipboardState) -> ClipboardNotices {
+    st.open_thread = .None
+    st.open_hwnd = 0u64
+    if st.open_seq == st.seq {
+        notices_empty()
+    } else {
+        notices_snapshot(st)
+    }
+}
+
+pub fn clipboard_detach_thread(mut s: User32BState, tid: u32) needs { User32BHost } {
+    if s.clipboard.open_thread is .Some(ot) {
+        if ot == tid {
+            let notices = close_clipboard_locked(mut s.clipboard)
+            notices_deliver(notices, true)
+        }
+    }
+}
+
+pub fn clipboard_forget_window(mut s: User32BState, hwnd: u64) needs { User32BHost } {
+    let _ = s.clipboard.listeners.remove(hwnd)
+    if s.clipboard.viewer == hwnd { s.clipboard.viewer = 0u64 }
+    if s.clipboard.owner == hwnd {
+        s.clipboard.owner = 0u64
+        let drop_keys: Vec<u32> = []
+        for k in s.clipboard.formats.keys_view() {
+            if s.clipboard.formats.get_view(k) is .Some(v) {
+                if v == 0u64 { drop_keys.push(k) }
+            }
+        }
+        for k in drop_keys { let _ = s.clipboard.formats.remove(k) }
+        let kept: Vec<u32> = []
+        for id in s.clipboard.format_order.view_of() {
+            if s.clipboard.formats.contains(id) { kept.push(id) }
+        }
+        s.clipboard.format_order = move kept
+    }
+    if s.clipboard.open_hwnd == hwnd {
+        let notices = close_clipboard_locked(mut s.clipboard)
+        notices_deliver(notices, false)
+    }
+}
+
+priv fn valid_clipboard_window(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let desk = User32BHost.desktop_hwnd()
+    if desk != 0u64 && hwnd == desk {
+        return User32BHost.desktop_handle_allowed(hwnd)
+    }
+    if User32BHost.window_exists(hwnd) { return true }
+    set_last_error(ERR_INVALID_WINDOW_HANDLE)
+    false
+}
+
+pub fn clipboard_open(mut s: User32BState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hwnd != 0u64 && !valid_clipboard_window(hwnd) { return WIN32_FALSE }
+    let tid = current_tid()
+    if s.clipboard.open_thread.is_some() && s.clipboard.open_hwnd != hwnd {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if s.clipboard.open_thread.is_none() {
+        sync_from_macos_if_changed(mut s)
+        s.clipboard.open_seq = s.clipboard.seq
+    }
+    s.clipboard.open_thread = .Some(tid)
+    s.clipboard.open_hwnd = hwnd
+    WIN32_TRUE
+}
+
+pub fn clipboard_close(mut s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let tid = current_tid()
+    let is_owner = if s.clipboard.open_thread is .Some(ot) { ot == tid } else { false }
+    if !is_owner { return fail_bool(ERR_CLIPBOARD_NOT_OPEN) }
+    let notices = close_clipboard_locked(mut s.clipboard)
+    notices_deliver(notices, false)
+    WIN32_TRUE
+}
+
+pub fn clipboard_empty(mut s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let tid = current_tid()
+    let is_owner = if s.clipboard.open_thread is .Some(ot) { ot == tid } else { false }
+    if !is_owner { return fail_bool(ERR_CLIPBOARD_NOT_OPEN) }
+    let old_owner = s.clipboard.owner
+    s.clipboard.owner = 0u64
+    if old_owner != 0u64 && User32BHost.window_exists(old_owner) {
+        let _ = User32BHost.send_message_timeout(old_owner, WM_DESTROYCLIPBOARD, 0u64, 0i64, 0u32, 5000u32)
+        let still = if s.clipboard.open_thread is .Some(ot) { ot == tid } else { false }
+        if !still { return fail_bool(ERR_CLIPBOARD_NOT_OPEN) }
+    }
+    let retired = clipboard_clear_all_formats(mut s.clipboard)
+    s.clipboard.owner = s.clipboard.open_hwnd
+    if User32BHost.platform_clipboard_clear() is .Some(cc) {
+        s.clipboard.last_macos_change = .Some(cc)
+    }
+    s.clipboard.seq = std.u32.wrapping_add(s.clipboard.seq, 1u32)
+    clipboard_release_retired(retired)
+    WIN32_TRUE
+}
+
+pub fn clipboard_set_data(mut s: User32BState, fmt: u32, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let file_opt: Option<u64> = if h != 0u64 && (fmt == 3u32 || fmt == 0x83u32) {
+        User32BHost.ole_clipboard_metafile(h)
+    } else {
+        .Some(0u64)
+    }
+    let storage = clipboard_storage(fmt)
+    let graphic: u32 = if h != 0u64 && (storage == CLIP_STORAGE_BITMAP || storage == CLIP_STORAGE_PALETTE) {
+        User32BHost.gdi_get_object_type(h)
+    } else {
+        0u32
+    }
+    if s.clipboard.open_thread.is_none() || fmt == 0u32 {
+        return fail_u64(ERR_CLIPBOARD_NOT_OPEN)
+    }
+    let retired: Vec<RetiredClipboardHandle> = []
+    if h == 0u64 {
+        let _ = s.clipboard.synthetic.remove(fmt)
+        if s.clipboard.formats.remove(fmt) is .Some(old) {
+            s.clipboard.formats.insert(fmt, 0u64)
+            if old != 0u64 {
+                clipboard_release_unused(mut s.clipboard, fmt, old, mut retired)
+            }
+        } else {
+            s.clipboard.formats.insert(fmt, 0u64)
+            s.clipboard.format_order.push(fmt)
+        }
+        s.clipboard.seq = std.u32.wrapping_add(s.clipboard.seq, 1u32)
+        clipboard_release_retired(retired)
+        return 0u64
+    }
+    let valid = if storage == CLIP_STORAGE_GLOBAL {
+        User32BHost.global_size(h) != 0u64
+    } else if storage == CLIP_STORAGE_BITMAP {
+        graphic == 7u32
+    } else if storage == CLIP_STORAGE_PALETTE {
+        graphic == 5u32
+    } else {
+        true
+    }
+    if !valid { return fail_u64(ERR_INVALID_PARAMETER) }
+    let decoded: Option<str> = if fmt == CF_TEXT || fmt == CF_OEMTEXT || fmt == CF_UNICODETEXT {
+        let .Some(text) = read_clipboard_text(h, fmt == CF_UNICODETEXT) else {
+            return fail_u64(ERR_INVALID_PARAMETER)
+        }
+        .Some(move text)
+    } else {
+        .None
+    }
+    if fmt == 3u32 || fmt == 0x83u32 {
+        let .Some(nested) = file_opt else { return fail_u64(ERR_INVALID_PARAMETER) }
+        if s.clipboard.owned_handles.get_view(h) is .Some(old_n) {
+            if old_n != 0u64 && old_n != nested {
+                return fail_u64(ERR_INVALID_PARAMETER)
+            }
+        }
+        s.clipboard.owned_handles.insert(h, nested)
+    }
+    clipboard_insert_owned(mut s.clipboard, fmt, h, mut retired)
+    if decoded is .Some(text) {
+        if fmt == CF_UNICODETEXT {
+            let ansi = std.bytes.of_str(text)
+            ansi.push(0u8)
+            let a_h = alloc_clipboard_bytes(ansi.view_of())
+            clipboard_insert_synthetic(mut s.clipboard, CF_TEXT, a_h, mut retired)
+            clipboard_insert_synthetic(mut s.clipboard, CF_OEMTEXT, a_h, mut retired)
+        } else {
+            let w_units = str_to_utf16_z(text)
+            let w_bytes = vec_u16_to_le_bytes(w_units.view_of())
+            let w_h = alloc_clipboard_bytes(w_bytes.view_of())
+            clipboard_insert_synthetic(mut s.clipboard, CF_UNICODETEXT, w_h, mut retired)
+            let other = if fmt == CF_TEXT { CF_OEMTEXT } else { CF_TEXT }
+            let ansi = std.bytes.of_str(text)
+            ansi.push(0u8)
+            let a_h = alloc_clipboard_bytes(ansi.view_of())
+            clipboard_insert_synthetic(mut s.clipboard, other, a_h, mut retired)
+        }
+        if User32BHost.platform_clipboard_set_text(win_to_macos_newlines(text)) is .Some(cc) {
+            s.clipboard.last_macos_change = .Some(cc)
+        }
+    }
+    if !s.clipboard.rendering.contains(fmt) {
+        s.clipboard.seq = std.u32.wrapping_add(s.clipboard.seq, 1u32)
+    }
+    clipboard_release_retired(retired)
+    h
+}
+
+pub fn clipboard_get_data(mut s: User32BState, fmt: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let tid = current_tid()
+    let is_owner = if s.clipboard.open_thread is .Some(ot) { ot == tid } else { false }
+    if !is_owner { return fail_u64(ERR_CLIPBOARD_NOT_OPEN) }
+    if fmt == CF_TEXT || fmt == CF_OEMTEXT || fmt == CF_UNICODETEXT {
+        sync_from_macos_if_changed(mut s)
+    }
+    let .Some(handle) = s.clipboard.formats.get_cloned(fmt) else {
+        return fail_u64(ERR_NOT_FOUND)
+    }
+    let owner = s.clipboard.owner
+    if handle != 0u64 || owner == 0u64 || !s.clipboard.rendering.insert(fmt) {
+        return handle
+    }
+    let _ = User32BHost.send_message_timeout(owner, WM_RENDERFORMAT, fmt.to_u64(), 0i64, 0u32, 5000u32)
+    let _ = s.clipboard.rendering.remove(fmt)
+    s.clipboard.formats.get_cloned(fmt) ?? 0u64
+}
+
+pub fn clipboard_is_available(mut s: User32BState, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if fmt == CF_TEXT || fmt == CF_OEMTEXT || fmt == CF_UNICODETEXT {
+        sync_from_macos_if_changed(mut s)
+    }
+    bool_i32(s.clipboard.formats.contains(fmt))
+}
+
+pub fn clipboard_set_text(mut s: User32BState, text: str) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let retired = clipboard_clear_all_formats(mut s.clipboard)
+    let win_text = macos_to_win_newlines(text)
+    populate_text_formats(mut s.clipboard, win_text, mut retired)
+    if User32BHost.platform_clipboard_set_text(win_to_macos_newlines(win_text)) is .Some(cc) {
+        s.clipboard.last_macos_change = .Some(cc)
+    }
+    s.clipboard.seq = std.u32.wrapping_add(s.clipboard.seq, 1u32)
+    let notices = if s.clipboard.open_thread.is_none() {
+        s.clipboard.owner = 0u64
+        notices_snapshot(s.clipboard)
+    } else {
+        notices_empty()
+    }
+    clipboard_release_retired(retired)
+    notices_deliver(notices, false)
+}
+
+pub fn clipboard_get_text(mut s: User32BState) -> Option<str> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    sync_from_macos_if_changed(mut s)
+    let order: [u32; 2] = [CF_UNICODETEXT, CF_TEXT]
+    for i in 0u64..2u64 {
+        let fmt = order[i]
+        if s.clipboard.formats.get_cloned(fmt) is .Some(h) {
+            if h != 0u64 {
+                if read_clipboard_text(h, fmt == CF_UNICODETEXT) is .Some(t) {
+                    return .Some(move t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Exported slot 0x27 clipboard entry points (13 exports)
+// ---------------------------------------------------------------------------
+
+pub fn u32b_get_clipboard_owner(s: User32BState) -> u64 { s.clipboard.owner }
+pub fn u32b_get_open_clipboard_window(s: User32BState) -> u64 { s.clipboard.open_hwnd }
+pub fn u32b_get_clipboard_viewer(s: User32BState) -> u64 { s.clipboard.viewer }
+
+pub fn u32b_set_clipboard_viewer(mut s: User32BState, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hwnd != 0u64 && !valid_clipboard_window(hwnd) { return 0u64 }
+    let prev = s.clipboard.viewer
+    s.clipboard.viewer = hwnd
+    let owner = s.clipboard.owner
+    if hwnd != 0u64 && User32BHost.window_exists(hwnd) {
+        User32BHost.send_notify(hwnd, WM_DRAWCLIPBOARD, owner, 0i64)
+    }
+    prev
+}
+
+pub fn u32b_change_clipboard_chain(mut s: User32BState, hwnd: u64, next: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hwnd == 0u64 || !valid_clipboard_window(hwnd) || (next != 0u64 && !valid_clipboard_window(next)) {
+        return WIN32_FALSE
+    }
+    if s.clipboard.viewer == hwnd {
+        s.clipboard.viewer = next
+        return WIN32_TRUE
+    }
+    let viewer = s.clipboard.viewer
+    bool_i32(viewer != 0u64 && User32BHost.send_message(viewer, WM_CHANGECBCHAIN, hwnd, next.cast_signed()) == 0i64)
+}
+
+pub fn u32b_add_clipboard_format_listener(mut s: User32BState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !valid_clipboard_window(hwnd) { return WIN32_FALSE }
+    if !s.clipboard.listeners.insert(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_remove_clipboard_format_listener(mut s: User32BState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !valid_clipboard_window(hwnd) { return WIN32_FALSE }
+    if !s.clipboard.listeners.remove(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_get_updated_clipboard_formats(
+    mut s: User32BState,
+    formats_va: u64,
+    count: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if out_va == 0u64 { return fail_bool(ERR_NOACCESS) }
+    sync_from_macos_if_changed(mut s)
+    let needed = s.clipboard.format_order.len()
+    let _ = wr_u32(out_va, needed.to_u32())
+    if needed != 0u64 && formats_va == 0u64 { return fail_bool(ERR_NOACCESS) }
+    if needed > count.to_u64() { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    for i in 0u64..needed {
+        let _ = wr_u32(formats_va + i * 4u64, s.clipboard.format_order[i])
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_get_priority_clipboard_format(
+    mut s: User32BState,
+    formats_va: u64,
+    count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    sync_from_macos_if_changed(mut s)
+    if s.clipboard.formats.is_empty() { return 0i32 }
+    if formats_va == 0u64 && count > 0i32 {
+        set_last_error(ERR_NOACCESS)
+        return -1i32
+    }
+    if count <= 0i32 { return -1i32 }
+    for i in 0u64..count.to_u64() {
+        let .Some(fmt) = rd_u32(formats_va + i * 4u64) else {
+            set_last_error(ERR_NOACCESS)
+            return -1i32
+        }
+        if s.clipboard.formats.contains(fmt) {
+            return fmt.cast_signed()
+        }
+    }
+    -1i32
+}
+
+pub fn u32b_get_clipboard_sequence_number(mut s: User32BState) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    sync_from_macos_if_changed(mut s)
+    s.clipboard.seq
+}
+
+pub fn u32b_count_clipboard_formats(mut s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    sync_from_macos_if_changed(mut s)
+    s.clipboard.formats.len().to_i32()
+}
+
+pub fn u32b_enum_clipboard_formats(mut s: User32BState, prev: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let tid = current_tid()
+    let is_owner = if s.clipboard.open_thread is .Some(ot) { ot == tid } else { false }
+    if !is_owner {
+        set_last_error(ERR_CLIPBOARD_NOT_OPEN)
+        return 0u32
+    }
+    set_last_error(0u32)
+    if prev == 0u32 {
+        sync_from_macos_if_changed(mut s)
+        let best: Option<u32> = .None
+        for k in s.clipboard.formats.keys_view() {
+            let take = if best is .Some(b) { k < b } else { true }
+            if take { best = .Some(k) }
+        }
+        best ?? 0u32
+    } else if s.clipboard.formats.contains(prev) {
+        let best: Option<u32> = .None
+        for k in s.clipboard.formats.keys_view() {
+            if k > prev {
+                let take = if best is .Some(b) { k < b } else { true }
+                if take { best = .Some(k) }
+            }
+        }
+        best ?? 0u32
+    } else {
+        0u32
+    }
+}
+
+pub fn u32b_get_clipboard_format_name_w(fmt: u32, buf_va: u64, max_count: i32) -> i32 needs { User32BHost } {
+    if fmt < 0xC000u32 || fmt > 0xFFFFu32 { return 0i32 }
+    User32BHost.global_get_atom_name_w(fmt.to_u16(), buf_va, max_count)
+}
+
+pub fn u32b_get_clipboard_format_name_a(fmt: u32, buf_va: u64, max_count: i32) -> i32 needs { User32BHost } {
+    if fmt < 0xC000u32 || fmt > 0xFFFFu32 { return 0i32 }
+    User32BHost.global_get_atom_name_a(fmt.to_u16(), buf_va, max_count)
+}

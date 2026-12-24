@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Character casing, navigation, classification, ANSI/OEM transcoding, and
+// `MBToWCSEx` / `WCSToMBEx` for `win32_user32_b`.
+// Ported from crates/win32-rt/src/user32/misc.rs and misc/legacy.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/string.c (Copyright 2019 Nikolay
+// Sivov for CodeWeavers) and dlls/user32/lstr.c (Copyright 1993 Yngvi
+// Sigurjonsson, 1996 Alexandre Julliard and Marcus Meissner).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_b
+
+priv const MAX_CHAR_SCAN: u64 = 1u64 << 20u64
+
+pub fn u32b_char_lower_buff_w(lpsz: u64, cch: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz == 0u64 || cch == 0u32 { return 0u32 }
+    let n = cch.to_u64()
+    for i in 0u64..n {
+        let .Some(addr) = checked_add64(lpsz, i * 2u64) else { break }
+        let .Some(u) = rd_u16(addr) else { break }
+        let _ = wr_u16(addr, lowercase_utf16_unit(u))
+    }
+    cch
+}
+
+pub fn u32b_char_upper_buff_w(lpsz: u64, cch: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz == 0u64 || cch == 0u32 { return 0u32 }
+    let n = cch.to_u64()
+    for i in 0u64..n {
+        let .Some(addr) = checked_add64(lpsz, i * 2u64) else { break }
+        let .Some(u) = rd_u16(addr) else { break }
+        let _ = wr_u16(addr, uppercase_utf16_unit(u))
+    }
+    cch
+}
+
+pub fn u32b_char_lower_w(text: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if text <= 0xFFFFu64 {
+        return lowercase_utf16_unit((text & 0xFFFFu64).to_u16()).to_u64()
+    }
+    let len = guest_wcslen(text, MAX_CHAR_SCAN) ?? 0u64
+    let _ = u32b_char_lower_buff_w(text, (min_u64(len, std.u32.MAX.to_u64())).to_u32())
+    text
+}
+
+pub fn u32b_char_upper_w(text: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if text == 0u64 { return 0u64 }
+    if text <= 0xFFFFu64 {
+        return uppercase_utf16_unit((text & 0xFFFFu64).to_u16()).to_u64()
+    }
+    let len = guest_wcslen(text, MAX_CHAR_SCAN) ?? 0u64
+    let _ = u32b_char_upper_buff_w(text, (min_u64(len, std.u32.MAX.to_u64())).to_u32())
+    text
+}
+
+priv fn case_ansi(text: u64, count: u32, upper: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if text == 0u64 || count == 0u32 { return 0u32 }
+    let n = count.to_u64()
+    let .Some(raw) = rd_bytes(text, n) else {
+        set_last_error(ERR_NOACCESS)
+        return 0u32
+    }
+    let .Ok(s) = (try std.text.from_utf8_slice(raw.view_of())) else {
+        set_last_error(ERR_NO_UNICODE_TRANSLATION)
+        return 0u32
+    }
+    let units = str_to_utf16(s)
+    for elem in mut units {
+        elem = if upper { uppercase_utf16_unit(elem) } else { lowercase_utf16_unit(elem) }
+    }
+    let out_str = utf16_to_str_lossy(units.view_of())
+    let out_bytes = std.bytes.of_str(out_str)
+    if out_bytes.len() > n {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    let _ = wr_bytes(text, out_bytes.view_of())
+    out_bytes.len().to_u32()
+}
+
+pub fn u32b_char_lower_buff_a(text: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    case_ansi(text, count, false)
+}
+
+pub fn u32b_char_upper_buff_a(text: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    case_ansi(text, count, true)
+}
+
+priv fn case_string_ansi(text: u64, upper: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if text <= 0xFFFFu64 {
+        let b = (text & 0xFFu64).to_u8()
+        if b < 128u8 {
+            return (if upper { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }).to_u64()
+        }
+        return b.to_u64()
+    }
+    if guest_strlen(text, MAX_CHAR_SCAN) is .Some(len) && len <= std.u32.MAX.to_u64() {
+        let written = case_ansi(text, len.to_u32(), upper)
+        if written != 0u32 {
+            if checked_add64(text, written.to_u64()) is .Some(nul) {
+                let _ = wr_u8(nul, 0u8)
+            }
+        }
+    }
+    text
+}
+
+pub fn u32b_char_upper_a(text: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    case_string_ansi(text, true)
+}
+
+pub fn u32b_char_lower_a(text: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    case_string_ansi(text, false)
+}
+
+pub fn u32b_char_next_ex_a(cp: u16, current: u64, _flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if current == 0u64 { return 0u64 }
+    let b0 = port_guest_mem.GuestMemSys.rd_u8(current)
+    if b0 == 0u8 { return current }
+    let dbcs = User32BHost.is_dbcs_lead_byte_ex(cp.to_u32(), b0)
+    let .Some(p1) = checked_add64(current, 1u64) else { return current }
+    if dbcs && port_guest_mem.GuestMemSys.rd_u8(p1) != 0u8 {
+        return checked_add64(current, 2u64) ?? p1
+    }
+    p1
+}
+
+pub fn u32b_char_next_a(current: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_char_next_ex_a(0u16, current, 0u32)
+}
+
+pub fn u32b_char_prev_ex_a(cp: u16, start: u64, current: u64, _flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if start == 0u64 || current <= start { return current }
+    let diff = current - start
+    if diff >= 2u64 {
+        let p2 = current - 2u64
+        if User32BHost.is_dbcs_lead_byte_ex(cp.to_u32(), port_guest_mem.GuestMemSys.rd_u8(p2)) {
+            return p2
+        }
+    }
+    current - 1u64
+}
+
+pub fn u32b_char_prev_a(start: u64, current: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_char_prev_ex_a(0u16, start, current, 0u32)
+}
+
+pub fn u32b_char_next_w(current: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if current == 0u64 { return 0u64 }
+    let .Some(u) = rd_u16(current) else { return current }
+    if u == 0u16 { current } else { checked_add64(current, 2u64) ?? current }
+}
+
+pub fn u32b_char_prev_w(start: u64, current: u64) -> u64 {
+    if start == 0u64 || current <= start || current - start < 2u64 { current } else { current - 2u64 }
+}
+
+pub fn u32b_char_next_ex_w(_cp: u16, _current: u64, _flags: u32) -> u64 {
+    0u64
+}
+
+pub fn u32b_char_prev_ex_w(_cp: u16, _start: u64, _current: u64, _flags: u32) -> u64 {
+    0u64
+}
+
+pub fn u32b_is_char_alpha_w(ch: u16) -> i32 needs { User32BHost } {
+    char_has_ctype1(ch, 0x0100u16)
+}
+
+pub fn u32b_is_char_alpha_a(ch: u8) -> i32 needs { User32BHost } {
+    bool_i32(ch < 128u8 && u32b_is_char_alpha_w(ch.to_u16()) != WIN32_FALSE)
+}
+
+pub fn u32b_is_char_alnum_w(ch: u16) -> i32 needs { User32BHost } {
+    char_has_ctype1(ch, 0x0104u16)
+}
+
+pub fn u32b_is_char_alnum_a(ch: u8) -> i32 needs { User32BHost } {
+    bool_i32(ch < 128u8 && u32b_is_char_alnum_w(ch.to_u16()) != WIN32_FALSE)
+}
+
+pub fn u32b_is_char_lower_w(ch: u16) -> i32 needs { User32BHost } {
+    char_has_ctype1(ch, 0x0002u16)
+}
+
+pub fn u32b_is_char_lower_a(ch: u8) -> i32 needs { User32BHost } {
+    bool_i32(ch < 128u8 && u32b_is_char_lower_w(ch.to_u16()) != WIN32_FALSE)
+}
+
+pub fn u32b_is_char_upper_w(ch: u16) -> i32 needs { User32BHost } {
+    char_has_ctype1(ch, 0x0001u16)
+}
+
+pub fn u32b_is_char_upper_a(ch: u8) -> i32 needs { User32BHost } {
+    bool_i32(ch < 128u8 && u32b_is_char_upper_w(ch.to_u16()) != WIN32_FALSE)
+}
+
+/// Install the two 256-byte ANSI/OEM translation tables (`NtUserInitBrushes` / `init_ansi_oem`).
+pub fn init_ansi_oem(mut s: User32BState, to_ansi: u64, to_oem: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !guest_valid(to_ansi, 256u64, false) || !guest_valid(to_oem, 256u64, false) {
+        return WIN32_FALSE
+    }
+    let a: [u8; 256] = [0u8; 256]
+    let o: [u8; 256] = [0u8; 256]
+    for i in 0u64..256u64 {
+        a[i] = port_guest_mem.GuestMemSys.rd_u8(to_ansi + i)
+        o[i] = port_guest_mem.GuestMemSys.rd_u8(to_oem + i)
+    }
+    s.oem_to_ansi = a
+    s.ansi_to_oem = o
+    s.ansi_oem_set = true
+    WIN32_TRUE
+}
+
+priv fn transcode_ansi(s: User32BState, src: u64, dst: u64, count: u32, to_oem: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if src == 0u64 || dst == 0u64 { return WIN32_FALSE }
+    if count == 0u32 { return WIN32_TRUE }
+    let n = count.to_u64()
+    if !guest_valid(src, n, false) || !guest_valid(dst, n, true) { return WIN32_FALSE }
+    if s.ansi_oem_set {
+        let .Some(raw) = rd_bytes(src, n) else { return WIN32_FALSE }
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let b = raw[i].to_u64()
+            out.push(if to_oem { s.ansi_to_oem[b] } else { s.oem_to_ansi[b] })
+        }
+        return bool_i32(wr_bytes(dst, out.view_of()))
+    }
+    let acp = User32BHost.get_acp()
+    let oem = User32BHost.get_oemcp()
+    let from = if to_oem { acp } else { oem }
+    let to = if to_oem { oem } else { acp }
+    let .Some(input) = rd_bytes(src, n) else { return WIN32_FALSE }
+    if from == to {
+        return bool_i32(wr_bytes(dst, input.view_of()))
+    }
+    let units_opt: Option<Vec<u16>> = if User32BHost.mb_to_wide(from, input.view_of(), false) is .Some(u) {
+        .Some(move u)
+    } else if from == 65001u32 || from == 0u32 {
+        .Some(str_to_utf16(std.text.from_utf8_lossy(input.view_of())))
+    } else {
+        .None
+    }
+    let .Some(units) = units_opt else {
+        return fail_bool(ERR_NO_UNICODE_TRANSLATION)
+    }
+    let out_opt: Option<Vec<u8>> = if User32BHost.wide_to_mb(to, units.view_of()) is .Some(b) {
+        .Some(move b)
+    } else if to == 65001u32 || to == 0u32 {
+        .Some(std.bytes.of_str(utf16_to_str_lossy(units.view_of())))
+    } else {
+        .None
+    }
+    let .Some(out) = out_opt else {
+        return fail_bool(ERR_NO_UNICODE_TRANSLATION)
+    }
+    if out.len() > n {
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    bool_i32(wr_bytes(dst, out.view_of()))
+}
+
+pub fn u32b_char_to_oem_buff_a(s: User32BState, src: u64, dst: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    transcode_ansi(s, src, dst, count, true)
+}
+
+pub fn u32b_oem_to_char_buff_a(s: User32BState, src: u64, dst: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    transcode_ansi(s, src, dst, count, false)
+}
+
+pub fn u32b_char_to_oem_buff_w(src: u64, dst: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 || src == dst || count > std.i32.MAX.cast_unsigned() {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if count == 0u32 { return WIN32_TRUE }
+    let n = count.to_u64()
+    let .Some(units) = rd_u16s_le(src, n) else { return fail_bool(ERR_NOACCESS) }
+    let s = utf16_to_str_lossy(units.view_of())
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() > n * 2u64 {
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    bool_i32(wr_bytes(dst, bytes.view_of()))
+}
+
+pub fn u32b_oem_to_char_buff_w(src: u64, dst: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 || src == dst || count > std.i32.MAX.cast_unsigned() {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if count == 0u32 { return WIN32_TRUE }
+    let n = count.to_u64()
+    let .Some(raw) = rd_bytes(src, n) else { return fail_bool(ERR_NOACCESS) }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let units = str_to_utf16(text)
+    bool_i32(wr_u16s_le(dst, units.view_of()))
+}
+
+pub fn u32b_char_to_oem_a(s: User32BState, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if src == 0u64 || dst == 0u64 { return WIN32_FALSE }
+    let .Some(bytes) = guest_ansi_bytes(src, MAX_CHAR_SCAN) else { return WIN32_FALSE }
+    u32b_char_to_oem_buff_a(s, src, dst, (bytes.len() + 1u64).to_u32())
+}
+
+pub fn u32b_oem_to_char_a(s: User32BState, src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if src == 0u64 || dst == 0u64 { return WIN32_FALSE }
+    let .Some(bytes) = guest_ansi_bytes(src, MAX_CHAR_SCAN) else { return WIN32_FALSE }
+    u32b_oem_to_char_buff_a(s, src, dst, (bytes.len() + 1u64).to_u32())
+}
+
+pub fn u32b_char_to_oem_w(src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 { return WIN32_FALSE }
+    let .Some(len) = guest_wcslen(src, MAX_CHAR_SCAN) else { return WIN32_FALSE }
+    let count = len + 1u64
+    if count > std.u32.MAX.to_u64() { return WIN32_FALSE }
+    u32b_char_to_oem_buff_w(src, dst, count.to_u32())
+}
+
+pub fn u32b_oem_to_char_w(src: u64, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 { return WIN32_FALSE }
+    let .Some(len) = guest_strlen(src, MAX_CHAR_SCAN) else { return WIN32_FALSE }
+    let count = len + 1u64
+    if count > std.u32.MAX.to_u64() { return WIN32_FALSE }
+    u32b_oem_to_char_buff_w(src, dst, count.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// `MBToWCSEx` / `WCSToMBEx` (Windows NT / ReactOS USER32)
+// ---------------------------------------------------------------------------
+
+priv fn decode_cp_for_ex(cp: u32, raw: [u8]) -> Option<Vec<u16>> needs { User32BHost } {
+    let eff = if cp == 0u32 { User32BHost.get_acp() } else if cp == 1u32 { User32BHost.get_oemcp() } else { cp }
+    if User32BHost.mb_to_wide(eff, raw, false) is .Some(u) {
+        return .Some(move u)
+    }
+    if eff == 65001u32 || eff == 0u32 {
+        return .Some(str_to_utf16(std.text.from_utf8_lossy(raw)))
+    }
+    if eff == 1252u32 {
+        return .Some(str_to_utf16(std.text.from_windows_1252(raw)))
+    }
+    .None
+}
+
+priv fn encode_cp_for_ex(cp: u32, units: [u16]) -> Option<Vec<u8>> needs { User32BHost } {
+    let eff = if cp == 0u32 { User32BHost.get_acp() } else if cp == 1u32 { User32BHost.get_oemcp() } else { cp }
+    if User32BHost.wide_to_mb(eff, units) is .Some(b) {
+        return .Some(move b)
+    }
+    if eff == 65001u32 || eff == 0u32 {
+        return .Some(std.bytes.of_str(utf16_to_str_lossy(units)))
+    }
+    .None
+}
+
+pub fn u32b_mb_to_wcs_ex(
+    code_page: u16,
+    src: u64,
+    src_len: i32,
+    dst: u64,
+    dst_len: i32,
+    allocate: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if src == 0u64 || dst == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let do_alloc = allocate != WIN32_FALSE
+    if !guest_valid(dst, 8u64, do_alloc) { return fail_bool(ERR_NOACCESS) }
+    if src_len == 0i32 { return 0i32 }
+    let include_nul = src_len < 0i32
+    let in_bytes = if include_nul {
+        let .Some(len) = guest_strlen(src, MAX_CHAR_SCAN) else { return fail_bool(ERR_NOACCESS) }
+        let .Some(b) = rd_bytes(src, len + 1u64) else { return fail_bool(ERR_NOACCESS) }
+        move b
+    } else {
+        let .Some(b) = rd_bytes(src, src_len.cast_unsigned().to_u64()) else { return fail_bool(ERR_NOACCESS) }
+        move b
+    }
+    let .Some(units) = decode_cp_for_ex(code_page.to_u32(), in_bytes.view_of()) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let needed = units.len()
+    if needed == 0u64 || needed > std.i32.MAX.to_u64() { return 0i32 }
+    if do_alloc {
+        let alloc_units = if include_nul { needed } else { std.u64.saturating_add(needed, 1u64) }
+        let .Some(bytes) = checked_mul64(alloc_units, 2u64) else { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+        let mem = User32BHost.local_alloc(0u32, bytes)
+        if mem == 0u64 { return 0i32 }
+        if !wr_u16s_le(mem, units.view_of()) {
+            User32BHost.local_free(mem)
+            return 0i32
+        }
+        if !include_nul {
+            let _ = wr_u16(mem + needed * 2u64, 0u16)
+        }
+        let _ = wr_u64(dst, mem)
+        return needed.to_i32()
+    }
+    if dst_len < 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if dst_len == 0i32 { return needed.to_i32() }
+    let .Some(out_buf) = rd_u64(dst) else { return fail_bool(ERR_NOACCESS) }
+    if out_buf == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let cap = dst_len.cast_unsigned().to_u64()
+    let .Some(out_bytes) = checked_mul64(cap, 2u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(out_buf, out_bytes, true) { return fail_bool(ERR_NOACCESS) }
+    if cap < needed { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !wr_u16s_le(out_buf, units.view_of()) { return fail_bool(ERR_NOACCESS) }
+    needed.to_i32()
+}
+
+pub fn u32b_wcs_to_mb_ex(
+    code_page: u16,
+    src: u64,
+    src_len: i32,
+    dst: u64,
+    dst_len: i32,
+    allocate: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if src == 0u64 || dst == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let do_alloc = allocate != WIN32_FALSE
+    if !guest_valid(dst, 8u64, do_alloc) { return fail_bool(ERR_NOACCESS) }
+    if src_len == 0i32 { return 0i32 }
+    let include_nul = src_len < 0i32
+    let in_units = if include_nul {
+        let .Some(len) = guest_wcslen(src, MAX_CHAR_SCAN) else { return fail_bool(ERR_NOACCESS) }
+        let .Some(u) = rd_u16s_le(src, len + 1u64) else { return fail_bool(ERR_NOACCESS) }
+        move u
+    } else {
+        let .Some(u) = rd_u16s_le(src, src_len.cast_unsigned().to_u64()) else { return fail_bool(ERR_NOACCESS) }
+        move u
+    }
+    let .Some(bytes) = encode_cp_for_ex(code_page.to_u32(), in_units.view_of()) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let needed = bytes.len()
+    if needed == 0u64 || needed > std.i32.MAX.to_u64() { return 0i32 }
+    if do_alloc {
+        let alloc_bytes = if include_nul { needed } else { std.u64.saturating_add(needed, 1u64) }
+        let mem = User32BHost.local_alloc(0u32, alloc_bytes)
+        if mem == 0u64 { return 0i32 }
+        if !wr_bytes(mem, bytes.view_of()) {
+            User32BHost.local_free(mem)
+            return 0i32
+        }
+        if !include_nul {
+            let _ = wr_u8(mem + needed, 0u8)
+        }
+        let _ = wr_u64(dst, mem)
+        return needed.to_i32()
+    }
+    if dst_len < 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if dst_len == 0i32 { return needed.to_i32() }
+    let .Some(out_buf) = rd_u64(dst) else { return fail_bool(ERR_NOACCESS) }
+    if out_buf == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let cap = dst_len.cast_unsigned().to_u64()
+    if !guest_valid(out_buf, cap, true) { return fail_bool(ERR_NOACCESS) }
+    if cap < needed { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !wr_bytes(out_buf, bytes.view_of()) { return fail_bool(ERR_NOACCESS) }
+    needed.to_i32()
+}

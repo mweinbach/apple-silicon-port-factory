@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// System metrics (incl. DPI scaling), `SystemParametersInfoForDpi`, `MessageBeep`,
+// `SetDoubleClickTime`, `SwapMouseButton`, `LOGFONT`, and `NONCLIENTMETRICS`.
+// Ported from crates/win32-rt/src/user32/misc.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/sysparams.c and dlls/win32u/sysparams.c.
+// Copyright 1994 Alexandre Julliard, 2019 Zhiyi Zhang and 2021 Jacek Caban
+// for CodeWeavers. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_b
+
+pub const SPI_SETDESKWALLPAPER: u32 = 0x0014u32
+pub const SPI_SETDOUBLECLICKTIME: u32 = 0x0020u32
+pub const SPI_SETMOUSEBUTTONSWAP: u32 = 0x0021u32
+pub const SPI_GETNONCLIENTMETRICS: u32 = 0x0029u32
+pub const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062u32
+pub const SPI_GETMOUSEHOVERHEIGHT: u32 = 0x0064u32
+pub const SPI_GETMOUSEHOVERTIME: u32 = 0x0066u32
+pub const SPI_GETTOUCHPADPARAMETERS: u32 = 0x00AEu32
+pub const SPI_SETTOUCHPADPARAMETERS: u32 = 0x00AFu32
+
+@derive(Eq, Show)
+pub struct SpiState {
+    pub beep: u32
+    pub mouse: [i32; 3]
+    pub border: u32
+    pub kbd_speed: u32
+    pub kbd_delay: u32
+    pub screensave_timeout: u32
+    pub screensave_active: u32
+    pub drag_full_windows: u32
+    pub mouse_speed: u32
+    pub wheel_lines: u32
+    pub wheel_chars: u32
+    pub fg_lock_timeout: u32
+    pub fg_flash_count: u32
+    pub caret_width: u32
+    pub sticky_flags: u32
+    pub toggle_flags: u32
+    pub filter_keys: [u32; 5]
+    pub mouse_keys: [u32; 6]
+    pub sound_sentry_flags: u32
+    pub sound_sentry_win_effect: u32
+    pub sound_sentry_win_msec: u32
+}
+
+pub fn spi_state_default() -> SpiState {
+    SpiState {
+        beep: 1u32
+        mouse: [6i32, 10i32, 1i32]
+        border: 1u32
+        kbd_speed: 31u32
+        kbd_delay: 1u32
+        screensave_timeout: 600u32
+        screensave_active: 0u32
+        drag_full_windows: 1u32
+        mouse_speed: 10u32
+        wheel_lines: 3u32
+        wheel_chars: 3u32
+        fg_lock_timeout: 200000u32
+        fg_flash_count: 7u32
+        caret_width: 1u32
+        sticky_flags: 0u32
+        toggle_flags: 0u32
+        filter_keys: [0u32; 5]
+        mouse_keys: [0u32; 6]
+        sound_sentry_flags: 0u32
+        sound_sentry_win_effect: 0u32
+        sound_sentry_win_msec: 0u32
+    }
+}
+
+pub fn scale_dpi(val: i32, dpi: u32) -> i32 {
+    if dpi < 48u32 || dpi == 96u32 { return val }
+    let d = dpi.to_i64()
+    if val >= 0i32 {
+        ((val.to_i64() * d + 48i64) / 96i64).to_i32()
+    } else {
+        -((((-(val.to_i64())) * d + 48i64) / 96i64).to_i32())
+    }
+}
+
+pub fn make_segoe_ui_logfont_a(height: i32, weight: i32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(60u64)
+    out.put_u32_le(0u64, height.cast_unsigned())
+    out.put_u32_le(16u64, weight.cast_unsigned())
+    out[23u64] = 1u8 // DEFAULT_CHARSET
+    let name: [u8; 8] = [83u8, 101u8, 103u8, 111u8, 101u8, 32u8, 85u8, 73u8] // "Segoe UI"
+    for i in 0u64..8u64 { out[28u64 + i] = name[i] }
+    move out
+}
+
+pub fn make_segoe_ui_logfont_w(height: i32, weight: i32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(92u64)
+    out.put_u32_le(0u64, height.cast_unsigned())
+    out.put_u32_le(16u64, weight.cast_unsigned())
+    out[23u64] = 1u8 // DEFAULT_CHARSET
+    let name: [u16; 8] = [83u16, 101u16, 103u16, 111u16, 101u16, 32u16, 85u16, 73u16]
+    for i in 0u64..8u64 { out.put_u16_le(28u64 + i * 2u64, name[i]) }
+    move out
+}
+
+pub fn u32b_double_click_time(s: User32BState) -> u32 {
+    s.double_click_ms
+}
+
+pub fn u32b_set_double_click_time(mut s: User32BState, ms: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    spi_impl(mut s, SPI_SETDOUBLECLICKTIME, ms, 0u64, true, 0u32, .None)
+}
+
+pub fn u32b_swap_mouse_button(mut s: User32BState, swap: i32) -> i32 {
+    let prev = s.swapped_buttons
+    s.swapped_buttons = swap != WIN32_FALSE
+    bool_i32(prev)
+}
+
+pub fn u32b_get_system_metrics(s: User32BState, index: i32) -> i32 needs { User32BHost } {
+    if index == 23i32 { return bool_i32(s.swapped_buttons) }
+    if User32BHost.get_system_metric_override(index) is .Some(v) { return v }
+    let p = User32BHost.monitor_primary_rect()
+    let work = User32BHost.monitor_primary_work_area()
+    let v = User32BHost.monitor_virtual_rect()
+    let cap = User32BHost.nc_caption_height(false)
+    let is_ios = User32BHost.platform_is_ios()
+    match index {
+        0i32 => p.width()
+        1i32 => p.height()
+        2i32 | 3i32 => 17i32
+        4i32 => cap
+        5i32 | 6i32 => 1i32
+        7i32 | 8i32 => 3i32
+        9i32 | 10i32 => 17i32
+        11i32 | 12i32 | 13i32 | 14i32 => 32i32
+        15i32 => 20i32
+        16i32 => work.width()
+        17i32 => work.height() - cap
+        19i32 => if is_ios { 0i32 } else { 1i32 }
+        20i32 | 21i32 => 17i32
+        28i32 | 29i32 => 136i32
+        30i32 => 36i32
+        31i32 => cap
+        32i32 | 33i32 => 4i32
+        34i32 => 136i32
+        35i32 => 39i32
+        36i32 | 37i32 => 4i32
+        38i32 | 39i32 => 75i32
+        42i32 => 1i32
+        43i32 => if is_ios { 0i32 } else { 5i32 }
+        45i32 | 46i32 => 2i32
+        47i32 => 160i32
+        48i32 => 24i32
+        49i32 | 50i32 => 16i32
+        51i32 | 52i32 | 53i32 => 22i32
+        54i32 | 55i32 => 19i32
+        56i32 => 8i32
+        57i32 => 160i32
+        58i32 => 24i32
+        59i32 => v.width() + 16i32
+        60i32 => v.height() + 16i32
+        61i32 => work.width()
+        62i32 => work.height()
+        63i32 => 1i32
+        68i32 | 69i32 => 4i32
+        71i32 | 72i32 => 15i32
+        75i32 => if is_ios { 0i32 } else { 1i32 }
+        76i32 => v.left
+        77i32 => v.top
+        78i32 => v.width()
+        79i32 => v.height()
+        80i32 => User32BHost.monitor_count()
+        81i32 => 1i32
+        82i32 => bool_i32(User32BHost.is_imm_enabled())
+        83i32 | 84i32 => 1i32
+        86i32 => if is_ios { 1i32 } else { 0i32 }
+        91i32 => if is_ios { 0i32 } else { 1i32 }
+        94i32 => if is_ios { 0xC1i32 } else { 0i32 }
+        95i32 => if is_ios { 10i32 } else { 0i32 }
+        0x2003i32 => {
+            if s.slate_override >= 0i8 { s.slate_override.to_i32() } else if is_ios { 0i32 } else { 1i32 }
+        }
+        0x2004i32 => {
+            if s.docked_override >= 0i8 { s.docked_override.to_i32() } else { 0i32 }
+        }
+        _ => 0i32
+    }
+}
+
+pub fn u32b_get_system_metrics_for_dpi(s: User32BState, index: i32, dpi: u32) -> i32 needs { User32BHost } {
+    if index == 4i32 {
+        let base_96 = User32BHost.nc_caption_height(true)
+        return if dpi >= 48u32 { scale_dpi(base_96, dpi) } else { base_96 }
+    }
+    let base = u32b_get_system_metrics(s, index)
+    if dpi < 48u32 || dpi == 96u32 { return base }
+    match index {
+        2i32 | 3i32 | 5i32 | 6i32 | 7i32 | 8i32 | 9i32 | 10i32 | 11i32 | 12i32
+        | 13i32 | 14i32 | 15i32 | 20i32 | 21i32 | 28i32 | 29i32 | 30i32 | 31i32
+        | 32i32 | 33i32 | 34i32 | 35i32 | 36i32 | 37i32 | 38i32 | 39i32 | 45i32
+        | 46i32 | 47i32 | 48i32 | 49i32 | 50i32 | 51i32 | 52i32 | 53i32 | 54i32
+        | 55i32 | 57i32 | 58i32 | 71i32 | 72i32 | 83i32 | 84i32 | 92i32 => {
+            ((base.to_i64() * dpi.to_i64() + 48i64) / 96i64).to_i32()
+        }
+        _ => base
+    }
+}
+
+pub fn u32b_message_beep(s: User32BState, _kind: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.spi.beep == 0u32 { return WIN32_TRUE }
+    if User32BHost.platform_is_active() && User32BHost.platform_beep() {
+        return WIN32_TRUE
+    }
+    fail_bool(ERR_NOT_SUPPORTED)
+}
+
+pub fn trigger_sound_sentry(s: User32BState) -> i32 needs { User32BHost } {
+    if (s.spi.sound_sentry_flags & 1u32) != 0u32
+        && (s.spi.sound_sentry_win_effect == 1u32 || s.spi.sound_sentry_win_effect == 2u32) {
+        let fg = User32BHost.get_foreground_window()
+        if fg != 0u64 {
+            let _ = User32BHost.window_flash(fg, true)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn put_spi_u32(pv: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    bool_i32(wr_u32(pv, v))
+}
+
+priv fn write_ncm_w(pv: u64, cb: u64, cap: i32, dpi: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf = Vec.zeroed_u8(504u64)
+    let sc = dpi >= 48u32 && dpi != 96u32
+    let bw = if sc { scale_dpi(1i32, dpi) } else { 1i32 }
+    let sw = if sc { scale_dpi(17i32, dpi) } else { 17i32 }
+    let cw = if sc { scale_dpi(36i32, dpi) } else { 36i32 }
+    let ch = if sc { scale_dpi(cap, dpi) } else { cap }
+    let smw = if sc { scale_dpi(22i32, dpi) } else { 22i32 }
+    let mw = if sc { scale_dpi(19i32, dpi) } else { 19i32 }
+    let pb = if sc { scale_dpi(4i32, dpi) } else { 4i32 }
+    let fh = if sc { scale_dpi(-12i32, dpi) } else { -12i32 }
+    buf.put_u32_le(0u64, cb.to_u32())
+    buf.put_u32_le(4u64, bw.cast_unsigned())
+    buf.put_u32_le(8u64, sw.cast_unsigned())
+    buf.put_u32_le(12u64, sw.cast_unsigned())
+    buf.put_u32_le(16u64, cw.cast_unsigned())
+    buf.put_u32_le(20u64, ch.cast_unsigned())
+    let lf = make_segoe_ui_logfont_w(fh, 400i32)
+    buf.copy_from_slice(24u64, lf.view_of(), 0u64, 92u64)
+    buf.put_u32_le(116u64, smw.cast_unsigned())
+    buf.put_u32_le(120u64, smw.cast_unsigned())
+    buf.copy_from_slice(124u64, lf.view_of(), 0u64, 92u64)
+    buf.put_u32_le(216u64, mw.cast_unsigned())
+    buf.put_u32_le(220u64, mw.cast_unsigned())
+    buf.copy_from_slice(224u64, lf.view_of(), 0u64, 92u64)
+    buf.copy_from_slice(316u64, lf.view_of(), 0u64, 92u64)
+    buf.copy_from_slice(408u64, lf.view_of(), 0u64, 92u64)
+    buf.put_u32_le(500u64, pb.cast_unsigned())
+    let wlen = min_u64(cb, 504u64)
+    bool_i32(wr_bytes(pv, buf.view_range(0u64, wlen)))
+}
+
+priv fn write_ncm_a(pv: u64, cb: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let buf = Vec.zeroed_u8(344u64)
+    buf.put_u32_le(0u64, cb.to_u32())
+    buf.put_u32_le(4u64, 1u32)
+    buf.put_u32_le(8u64, 17u32)
+    buf.put_u32_le(12u64, 17u32)
+    buf.put_u32_le(16u64, 36u32)
+    buf.put_u32_le(20u64, cap.cast_unsigned())
+    let lf = make_segoe_ui_logfont_a(-12i32, 400i32)
+    buf.copy_from_slice(24u64, lf.view_of(), 0u64, 60u64)
+    buf.put_u32_le(84u64, 22u32)
+    buf.put_u32_le(88u64, 22u32)
+    buf.copy_from_slice(92u64, lf.view_of(), 0u64, 60u64)
+    buf.put_u32_le(152u64, 19u32)
+    buf.put_u32_le(156u64, 19u32)
+    buf.copy_from_slice(160u64, lf.view_of(), 0u64, 60u64)
+    buf.copy_from_slice(220u64, lf.view_of(), 0u64, 60u64)
+    buf.copy_from_slice(280u64, lf.view_of(), 0u64, 60u64)
+    buf.put_u32_le(340u64, 4u32)
+    let wlen = min_u64(cb, 344u64)
+    bool_i32(wr_bytes(pv, buf.view_range(0u64, wlen)))
+}
+
+pub fn spi_impl(
+    mut s: User32BState,
+    action: u32,
+    uparam: u32,
+    pv: u64,
+    wide: bool,
+    winini: u32,
+    dpi_override: Option<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let dpi = dpi_override ?? 96u32
+    let has_dpi = dpi_override.is_some()
+    if !has_dpi && (action == SPI_GETTOUCHPADPARAMETERS || action == SPI_SETTOUCHPADPARAMETERS) {
+        return User32BHost.spi_touchpad_parameters(action, uparam, pv, winini)
+    }
+    if !has_dpi && (action == 0x009Eu32 || action == 0x009Fu32 || (action >= 0x00A5u32 && action <= 0x00A7u32)) {
+        return User32BHost.spi_scaling_override(action, uparam, pv, winini)
+    }
+    match action {
+        0x0001u32 => put_spi_u32(pv, s.spi.beep)
+        0x0002u32 => { s.spi.beep = if uparam != 0u32 { 1u32 } else { 0u32 }; WIN32_TRUE }
+        0x0003u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            for i in 0u64..3u64 { let _ = wr_i32(pv + i * 4u64, s.spi.mouse[i]) }
+            WIN32_TRUE
+        }
+        0x0004u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            for i in 0u64..3u64 { s.spi.mouse[i] = rd_i32(pv + i * 4u64) ?? 0i32 }
+            WIN32_TRUE
+        }
+        0x0005u32 => put_spi_u32(pv, s.spi.border)
+        0x0006u32 => { s.spi.border = if uparam == 0u32 { 1u32 } else { uparam }; WIN32_TRUE }
+        0x000Au32 => put_spi_u32(pv, s.spi.kbd_speed)
+        0x000Bu32 => { s.spi.kbd_speed = if uparam > 31u32 { 31u32 } else { uparam }; WIN32_TRUE }
+        0x000Eu32 => put_spi_u32(pv, s.spi.screensave_timeout)
+        0x000Fu32 => { s.spi.screensave_timeout = uparam; WIN32_TRUE }
+        0x0010u32 => put_spi_u32(pv, s.spi.screensave_active)
+        0x0011u32 => { s.spi.screensave_active = if uparam != 0u32 { 1u32 } else { 0u32 }; WIN32_TRUE }
+        0x0014u32 => wallpaper_set(mut s, pv, wide)
+        0x0016u32 => put_spi_u32(pv, s.spi.kbd_delay)
+        0x0017u32 => { s.spi.kbd_delay = if uparam > 3u32 { 3u32 } else { uparam }; WIN32_TRUE }
+        0x0019u32 | 0x0023u32 | 0x004Au32 | 0x0082u32 | 0x0090u32 | 0x1022u32 | 0x103Eu32 | 0x1042u32 | 0x2012u32 => put_spi_u32(pv, 1u32)
+        0x001Bu32 | 0x0038u32 | 0x0046u32 | 0x005Fu32 | 0x0072u32 | 0x100Au32 | 0x1020u32 | 0x2002u32 => put_spi_u32(pv, 0u32)
+        0x001Fu32 => {
+            let need: u64 = if wide { 92u64 } else { 60u64 }
+            if pv == 0u64 || (uparam != 0u32 && uparam.to_u64() < need) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let fh = scale_dpi(-12i32, dpi)
+            let lf = if wide { make_segoe_ui_logfont_w(fh, 400i32) } else { make_segoe_ui_logfont_a(fh, 400i32) }
+            bool_i32(wr_bytes(pv, lf.view_of()))
+        }
+        0x0020u32 => {
+            let clamped = if uparam == 0u32 { 500u32 } else if uparam > 5000u32 { 5000u32 } else { uparam }
+            s.double_click_ms = clamped
+            WIN32_TRUE
+        }
+        0x0021u32 => { let _ = u32b_swap_mouse_button(mut s, uparam.cast_signed()); WIN32_TRUE }
+        0x0025u32 => { s.spi.drag_full_windows = if uparam != 0u32 { 1u32 } else { 0u32 }; WIN32_TRUE }
+        0x0026u32 => put_spi_u32(pv, s.spi.drag_full_windows)
+        0x0029u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let base_sz: u64 = if wide { 500u64 } else { 340u64 }
+            let cb = (rd_u32(pv) ?? 0u32).to_u64()
+            if cb < base_sz { return fail_bool(ERR_INVALID_PARAMETER) }
+            let cap = User32BHost.nc_caption_height(has_dpi)
+            if wide { write_ncm_w(pv, cb, cap, dpi) } else { write_ncm_a(pv, cb, cap) }
+        }
+        0x002Bu32 => {
+            if pv == 0u64 || (rd_u32(pv) ?? 0u32) < 20u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_i32(pv + 4u64, scale_dpi(154i32, dpi))
+            let _ = wr_i32(pv + 8u64, 0i32)
+            let _ = wr_i32(pv + 12u64, 0i32)
+            let _ = wr_i32(pv + 16u64, 8i32)
+            WIN32_TRUE
+        }
+        0x002Du32 => {
+            let need: u64 = if wide { 108u64 } else { 76u64 }
+            if pv == 0u64 || (rd_u32(pv) ?? 0u32).to_u64() < need { return fail_bool(ERR_INVALID_PARAMETER) }
+            let sp = scale_dpi(75i32, dpi)
+            let _ = wr_i32(pv + 4u64, sp)
+            let _ = wr_i32(pv + 8u64, sp)
+            let _ = wr_i32(pv + 12u64, 1i32)
+            let fh = scale_dpi(-12i32, dpi)
+            let lf = if wide { make_segoe_ui_logfont_w(fh, 400i32) } else { make_segoe_ui_logfont_a(fh, 400i32) }
+            bool_i32(wr_bytes(pv + 16u64, lf.view_of()))
+        }
+        0x0030u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            bool_i32(wr_rect(pv, User32BHost.monitor_primary_work_area()))
+        }
+        0x0032u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_u32(pv, 24u32)
+            for i in 0u64..5u64 { let _ = wr_u32(pv + 4u64 + i * 4u64, s.spi.filter_keys[i]) }
+            WIN32_TRUE
+        }
+        0x0033u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            for i in 0u64..5u64 { s.spi.filter_keys[i] = rd_u32(pv + 4u64 + i * 4u64) ?? 0u32 }
+            WIN32_TRUE
+        }
+        0x0034u32 | 0x003Au32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_u32(pv, 8u32)
+            let _ = wr_u32(pv + 4u64, if action == 0x003Au32 { s.spi.sticky_flags } else { s.spi.toggle_flags })
+            WIN32_TRUE
+        }
+        0x0035u32 | 0x003Bu32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let flags = rd_u32(pv + 4u64) ?? 0u32
+            if action == 0x003Bu32 { s.spi.sticky_flags = flags } else { s.spi.toggle_flags = flags }
+            WIN32_TRUE
+        }
+        0x0036u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_u32(pv, 28u32)
+            for i in 0u64..6u64 { let _ = wr_u32(pv + 4u64 + i * 4u64, s.spi.mouse_keys[i]) }
+            WIN32_TRUE
+        }
+        0x0037u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            for i in 0u64..6u64 { s.spi.mouse_keys[i] = rd_u32(pv + 4u64 + i * 4u64) ?? 0u32 }
+            WIN32_TRUE
+        }
+        0x0040u32 => {
+            if pv == 0u64 || !guest_valid(pv, 4u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let cb = (rd_u32(pv) ?? 0u32).to_u64()
+            if cb < 56u64 || !guest_valid(pv, cb, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_zero(pv + 4u64, cb - 4u64)
+            let _ = wr_u32(pv + 4u64, s.spi.sound_sentry_flags | 2u32)
+            let _ = wr_u32(pv + 32u64, s.spi.sound_sentry_win_effect)
+            let _ = wr_u32(pv + 36u64, s.spi.sound_sentry_win_msec)
+            WIN32_TRUE
+        }
+        0x0041u32 => {
+            if pv == 0u64 || !guest_valid(pv, 56u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let cb = (rd_u32(pv) ?? 0u32).to_u64()
+            if cb < 56u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let flags = rd_u32(pv + 4u64) ?? 0u32
+            if (flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let eff = rd_u32(pv + 32u64) ?? 0u32
+            let msec = rd_u32(pv + 36u64) ?? 0u32
+            if eff == 3u32 || eff == 4u32 { return fail_bool(ERR_NOT_SUPPORTED) }
+            if eff > 4u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            s.spi.sound_sentry_flags = flags & (2u32 ^ 0xFFFF_FFFFu32)
+            s.spi.sound_sentry_win_effect = eff
+            s.spi.sound_sentry_win_msec = msec
+            WIN32_TRUE
+        }
+        0x0042u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_u32(pv + 4u64, 0u32)
+            let _ = wr_u64(pv + 8u64, 0u64)
+            WIN32_TRUE
+        }
+        0x0048u32 => {
+            if pv == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+            let _ = wr_i32(pv + 4u64, 1i32)
+            WIN32_TRUE
+        }
+        0x0057u32 => { User32BHost.reset_system_cursors(); WIN32_TRUE }
+        0x0062u32 | 0x0064u32 => put_spi_u32(pv, 4u32)
+        0x0066u32 => put_spi_u32(pv, 400u32)
+        0x0068u32 => put_spi_u32(pv, s.spi.wheel_lines)
+        0x0069u32 => { s.spi.wheel_lines = uparam; WIN32_TRUE }
+        0x006Cu32 => put_spi_u32(pv, s.spi.wheel_chars)
+        0x006Du32 => { s.spi.wheel_chars = uparam; WIN32_TRUE }
+        0x0070u32 => put_spi_u32(pv, s.spi.mouse_speed)
+        0x0071u32 => {
+            let v = (pv & 0xFFFF_FFFFu64).to_u32()
+            if v < 1u32 || v > 20u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            s.spi.mouse_speed = v
+            WIN32_TRUE
+        }
+        0x0073u32 => wallpaper_get(s, uparam, pv, wide)
+        0x1024u32 => {
+            if !guest_valid(pv, 4u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+            put_spi_u32(pv, if User32BHost.spi_has_active_overlays() { 0u32 } else { 1u32 })
+        }
+        0x2000u32 => put_spi_u32(pv, s.spi.fg_lock_timeout)
+        0x2001u32 => { s.spi.fg_lock_timeout = (pv & 0xFFFF_FFFFu64).to_u32(); WIN32_TRUE }
+        0x2004u32 => put_spi_u32(pv, s.spi.fg_flash_count)
+        0x2005u32 => { s.spi.fg_flash_count = (pv & 0xFFFF_FFFFu64).to_u32(); WIN32_TRUE }
+        0x2006u32 => put_spi_u32(pv, s.spi.caret_width)
+        0x2007u32 => {
+            let v = (pv & 0xFFFF_FFFFu64).to_u32()
+            if v == 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            s.spi.caret_width = v
+            WIN32_TRUE
+        }
+        0x200Au32 => put_spi_u32(pv, 2u32)
+        0x200Cu32 => put_spi_u32(pv, 1200u32)
+        0x200Eu32 => put_spi_u32(pv, u32b_get_system_metrics_for_dpi(s, 83i32, dpi).cast_unsigned())
+        0x2010u32 => put_spi_u32(pv, u32b_get_system_metrics_for_dpi(s, 84i32, dpi).cast_unsigned())
+        0x2016u32 => put_spi_u32(pv, 5u32)
+        _ => fail_bool(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn u32b_system_parameters_info_for_dpi(
+    mut s: User32BState,
+    action: u32,
+    uparam: u32,
+    pv: u64,
+    winini: u32,
+    dpi: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    spi_impl(mut s, action, uparam, pv, true, winini, .Some(dpi))
+}

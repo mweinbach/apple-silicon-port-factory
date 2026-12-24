@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// USER lifecycle and role checks. Ported from
+// crates/win32-rt/src/user32/misc/session.rs. Prototypes and USIG signal
+// values from Wine 12.0-rc2 dlls/user32/{misc,user_main}.c and
+// include/winuser.h. Copyright (C) 1993-2026 the Wine project authors.
+
+namespace win32_user32_b
+
+priv const LN_LOCK_WORKSTATION: u64 = 5u64
+priv const EWX_SHUTDOWN: u32 = 1u32
+priv const EWX_REBOOT: u32 = 2u32
+priv const EWX_FORCE: u32 = 4u32
+priv const EWX_POWEROFF: u32 = 8u32
+priv const EWX_FORCEIFHUNG: u32 = 16u32
+priv const EWX_RESTARTAPPS: u32 = 0x40u32
+priv const EWX_HYBRID_SHUTDOWN: u32 = 0x0040_0000u32
+priv const ENDSESSION_LOGOFF: i64 = 0x8000_0000i64
+
+priv fn session_trusted() -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let saved = get_last_error()
+    match User32BHost.has_se_tcb_privilege() {
+        .Ok(true) => {
+            set_last_error(saved)
+            true
+        }
+        .Ok(false) => {
+            set_last_error(ERR_PRIVILEGE_NOT_HELD)
+            false
+        }
+        .Err(code) => {
+            set_last_error(code)
+            false
+        }
+    }
+}
+
+pub fn u32b_register_logon_process(
+    mut s: User32BState,
+    process: u64,
+    _secure: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if process != User32BHost.current_pid().to_u64() && !User32BHost.is_self_process(process) {
+        return fail_bool(ERR_INVALID_HANDLE).cast_unsigned()
+    }
+    if !session_trusted() {
+        return 0u32
+    }
+    if s.role_logon {
+        return fail_bool(ERR_ACCESS_DENIED).cast_unsigned()
+    }
+    s.role_logon = true
+    1u32
+}
+
+pub fn u32b_register_services_process(
+    mut s: User32BState,
+    pid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let self_pid = User32BHost.current_pid()
+    if self_pid == 0u32 || pid != self_pid {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !session_trusted() {
+        return 0i32
+    }
+    if s.role_services {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    s.role_services = true
+    WIN32_TRUE
+}
+
+pub fn u32b_set_logon_notify_window(
+    mut s: User32BState,
+    station: u64,
+    hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !station_is_station(s, station) {
+        return fail_bool(ERR_INVALID_HANDLE).cast_unsigned()
+    }
+    if hwnd != 0u64 && !User32BHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE).cast_unsigned()
+    }
+    if !s.role_logon {
+        return fail_bool(ERR_NOT_LOGON_PROCESS).cast_unsigned()
+    }
+    if station != u32b_get_process_window_station(s) || !station_on_interactive_station(s) {
+        return fail_bool(ERR_ACCESS_DENIED).cast_unsigned()
+    }
+    s.role_notify_hwnd = hwnd
+    1u32
+}
+
+pub fn u32b_lock_work_station(s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !station_on_interactive_station(s) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let w = s.role_notify_hwnd
+    if w == 0u64 || !User32BHost.window_exists(w) {
+        return fail_bool(ERR_NOT_LOGGED_ON)
+    }
+    bool_i32(User32BHost.post_message(w, WM_LOGONNOTIFY, LN_LOCK_WORKSTATION, 0i64))
+}
+
+pub fn u32b_set_window_station_user(
+    s: User32BState,
+    station: u32,
+    _user: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !station_is_station(s, station.to_u64()) {
+        return fail_bool(ERR_INVALID_HANDLE).cast_unsigned()
+    }
+    if !s.role_logon {
+        return fail_bool(ERR_NOT_LOGON_PROCESS).cast_unsigned()
+    }
+    fail_bool(ERR_NOT_SUPPORTED).cast_unsigned()
+}
+
+pub fn u32b_register_system_thread(
+    mut s: User32BState,
+    _flags: u32,
+    reserved: u32,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if reserved != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    if !s.role_services && !s.role_logon {
+        set_last_error(ERR_ACCESS_DENIED)
+        return
+    }
+    if session_trusted() {
+        let tid = current_tid()
+        let _ = s.system_threads.insert(tid)
+    }
+}
+
+pub fn u32b_register_tasklist(window: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if window == 0u32 {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE).cast_unsigned()
+    }
+    let h = window.to_u64()
+    let .Some(w) = User32BHost.window_snapshot(h) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE).cast_unsigned()
+    }
+    if w.message_only || (w.style & WS_CHILD) != 0u32 || w.destroying {
+        return fail_bool(ERR_INVALID_PARAMETER).cast_unsigned()
+    }
+    if User32BHost.window_set_taskman(h) != 0u64 { 1u32 } else { 0u32 }
+}
+
+/// Execute the queued logoff consent round on the caller's message loop and
+/// always release `s.logoff_pending` on return.
+pub fn run_pending_logoff(mut s: User32BState, flags: u32) needs { User32BHost } {
+    defer {
+        s.logoff_pending = false
+    }
+    let contacted: Vec<u64> = []
+    let threads: Set<u32> = Set.new()
+    let allowed = true
+    let forced = (flags & EWX_FORCE) != 0u32
+    for h in User32BHost.top_level_windows() {
+        let .Some(w) = User32BHost.window_snapshot(h) else { continue }
+        if w.message_only { continue }
+        let _ = threads.insert(w.tid)
+        if forced { continue }
+        let res = User32BHost.send_message_timeout(h, WM_QUERYENDSESSION, 0u64, ENDSESSION_LOGOFF, 2u32, 5000u32)
+        if res is .Some(consent) {
+            contacted.push(h)
+            if consent == 0u64 {
+                allowed = false
+                break
+            }
+        } else {
+            if !User32BHost.window_exists(h) || (flags & EWX_FORCEIFHUNG) != 0u32 {
+                continue
+            }
+            contacted.push(h)
+            allowed = false
+            break
+        }
+    }
+    let allow_wp: u64 = if allowed { 1u64 } else { 0u64 }
+    for h in contacted {
+        if User32BHost.window_exists(h) {
+            let _ = User32BHost.send_message_timeout(h, WM_ENDSESSION, allow_wp, ENDSESSION_LOGOFF, 2u32, 5000u32)
+        }
+    }
+    if allowed {
+        for tid in threads.items_view() {
+            if User32BHost.queue_exists(tid) {
+                User32BHost.post_thread_quit(tid, 0i32)
+            }
+        }
+    }
+}
+
+pub fn u32b_exit_windows_ex(
+    mut s: User32BState,
+    flags: u32,
+    reason: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let all_allowed = EWX_SHUTDOWN | EWX_REBOOT | EWX_POWEROFF | EWX_FORCE | EWX_FORCEIFHUNG | EWX_RESTARTAPPS | EWX_HYBRID_SHUTDOWN
+    let operation = flags & (EWX_SHUTDOWN | EWX_REBOOT | EWX_POWEROFF)
+    if (flags & (all_allowed ^ 0xFFFF_FFFFu32)) != 0u32
+        || std.u32.popcount(operation) > 1u32
+        || ((flags & EWX_HYBRID_SHUTDOWN) != 0u32 && operation != EWX_SHUTDOWN)
+        || ((flags & EWX_RESTARTAPPS) != 0u32 && operation != EWX_REBOOT)
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if operation != 0u32 {
+        let saved = get_last_error()
+        set_last_error(0u32)
+        if User32BHost.initiate_system_shutdown((flags & EWX_FORCE) != 0u32, operation == EWX_REBOOT, reason) {
+            set_last_error(saved)
+            return WIN32_TRUE
+        }
+        if get_last_error() == 0u32 {
+            set_last_error(ERR_PRIVILEGE_NOT_HELD)
+        }
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    if s.system_threads.contains(tid) || !station_on_interactive_station(s) {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if User32BHost.top_level_windows().is_empty() {
+        return fail_bool(ERR_NOT_LOGGED_ON)
+    }
+    if s.logoff_pending {
+        return fail_bool(ERR_SHUTDOWN_IN_PROGRESS)
+    }
+    s.logoff_pending = true
+    if !User32BHost.enqueue_logoff(flags) {
+        s.logoff_pending = false
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_user_signal_proc(
+    mut s: User32BState,
+    code: u32,
+    id: u32,
+    flags: u32,
+    _module: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let saved = get_last_error()
+    let cur_tid = current_tid()
+    let cur_pid = User32BHost.current_pid()
+    match code {
+        0x10u32 if id == cur_tid && (flags & 2u32) != 0u32 => {
+            User32BHost.ensure_queue(id)
+        }
+        0x20u32 if id == cur_tid => {
+            s.on_thread_detached(id)
+            User32BHost.detach_current_queue()
+        }
+        0x200u32 if cur_pid != 0u32 && id == cur_pid && (flags & 2u32) != 0u32 => {
+            let _ = u32b_initialize_imm_entry_table(mut s, IMM_INIT_MAGIC)
+        }
+        0x300u32 if cur_pid != 0u32 && id == cur_pid => {
+            s.role_logon = false
+            s.role_services = false
+            s.role_notify_hwnd = 0u64
+        }
+        _ => {}
+    }
+    set_last_error(saved)
+    0u16
+}

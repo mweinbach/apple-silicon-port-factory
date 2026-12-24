@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Windows hooks and WinEvent hooks. Adapted from Wine 12.0-rc2
+// include/winuser.h, dlls/user32/hook.c, dlls/win32u/hook.c and
+// server/hook.c. Copyright 2002 Alexandre Julliard and 2005 Dmitry Timoshkov.
+
+namespace win32_user32_b
+
+pub const WH_MSGFILTER: i32 = -1i32
+pub const WH_KEYBOARD: i32 = 2i32
+pub const WH_GETMESSAGE: i32 = 3i32
+pub const WH_CALLWNDPROC: i32 = 4i32
+pub const WH_SYSMSGFILTER: i32 = 6i32
+pub const WH_MOUSE: i32 = 7i32
+pub const WH_KEYBOARD_LL: i32 = 13i32
+pub const WH_MOUSE_LL: i32 = 14i32
+
+pub const HC_ACTION: i32 = 0i32
+pub const HC_NOREMOVE: i32 = 3i32
+
+@derive(Copy, Default, Eq, Show)
+pub struct HookEntry {
+    pub handle: u64 = 0u64
+    pub id_hook: i32 = 0i32
+    pub lpfn: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub owner_tid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HookChainItem {
+    pub handle: u64 = 0u64
+    pub lpfn: u64 = 0u64
+}
+
+pub struct ActiveHookFrame {
+    pub chain: Vec<HookChainItem>
+    pub next_index: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinEventHookEntry {
+    pub handle: u64 = 0u64
+    pub event_min: u32 = 0u32
+    pub event_max: u32 = 0u32
+    pub proc_va: u64 = 0u64
+    pub pid: u32 = 0u32
+    pub tid: u32 = 0u32
+}
+
+priv fn hook_slot_valid(id_hook: i32) -> bool {
+    id_hook >= -1i32 && id_hook <= 14i32 && id_hook != 8i32
+}
+
+pub fn can_invoke_hooks() -> bool needs { User32BHost } {
+    User32BHost.can_invoke_guest_hooks()
+        && !(User32BHost.platform_is_active() && User32BHost.platform_is_main_thread())
+}
+
+pub fn is_valid_hook(s: User32BState, handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    for e in s.hooks.view_of() {
+        if e.handle == handle { return true }
+    }
+    false
+}
+
+pub fn has_hooks(s: User32BState, id_hook: i32) -> bool {
+    if !hook_slot_valid(id_hook) { return false }
+    for e in s.hooks.view_of() {
+        if e.id_hook == id_hook { return true }
+    }
+    false
+}
+
+pub fn has_hooks_on_current_thread(s: User32BState, id_hook: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !hook_slot_valid(id_hook) { return false }
+    let tid = current_tid()
+    for e in s.hooks.view_of() {
+        if e.id_hook == id_hook && (e.tid == 0u32 || e.tid == tid) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_modal_driver(s: User32BState) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !can_invoke_hooks() { return false }
+    has_hooks_on_current_thread(s, WH_CALLWNDPROC)
+        || has_hooks_on_current_thread(s, WH_GETMESSAGE)
+        || has_hooks_on_current_thread(s, WH_MSGFILTER)
+        || has_hooks_on_current_thread(s, WH_SYSMSGFILTER)
+}
+
+pub fn ll_hook_owner_tid(s: User32BState, id_hook: i32) -> Option<u32> {
+    if !hook_slot_valid(id_hook) { return .None }
+    let n = s.hooks.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.hooks[i]
+        if e.id_hook == id_hook {
+            let tid = if e.tid != 0u32 { e.tid } else { e.owner_tid }
+            if tid != 0u32 { return .Some(tid) }
+        }
+    }
+    .None
+}
+
+priv fn hook_stack_push(mut s: User32BState, tid_key: u64, move frame: ActiveHookFrame) {
+    let stack = s.hook_stack.remove(tid_key) ?? []
+    stack.push(move frame)
+    s.hook_stack.insert(tid_key, move stack)
+}
+
+priv fn hook_stack_pop(mut s: User32BState, tid_key: u64) {
+    let .Some(stack) = s.hook_stack.remove(tid_key) else { return }
+    let _ = stack.pop() catch { NotFound { .. } => ActiveHookFrame { chain: [], next_index: 0u64 } }
+    if !stack.is_empty() {
+        s.hook_stack.insert(tid_key, move stack)
+    }
+}
+
+pub fn dispatch_hook(
+    mut s: User32BState,
+    id_hook: i32,
+    target_tid: u32,
+    code: i32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !has_hooks(s, id_hook) || !can_invoke_hooks() {
+        return 0i64
+    }
+    let chain: Vec<HookChainItem> = []
+    let i = s.hooks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.hooks[i]
+        if e.id_hook == id_hook && (e.tid == 0u32 || e.tid == target_tid) {
+            chain.push(HookChainItem { handle: e.handle, lpfn: e.lpfn })
+        }
+    }
+    if chain.is_empty() {
+        return 0i64
+    }
+    let first_lpfn = chain[0u64].lpfn
+    let tid_key = current_tid().to_u64()
+    hook_stack_push(mut s, tid_key, move ActiveHookFrame { chain: move chain, next_index: 1u64 })
+    let ret = User32BHost.call_guest8(
+        first_lpfn,
+        code.to_i64().cast_unsigned(),
+        wparam,
+        lparam.cast_unsigned(),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    hook_stack_pop(mut s, tid_key)
+    ret.cast_signed()
+}
+
+pub fn dispatch_getmessage_hook(
+    mut s: User32BState,
+    msg_va: u64,
+    remove: bool,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if msg_va == 0u64 || !has_hooks(s, WH_GETMESSAGE) || !can_invoke_hooks() {
+        return
+    }
+    let tid = current_tid()
+    let wp: u64 = if remove { 1u64 } else { 0u64 }
+    let _ = dispatch_hook(mut s, WH_GETMESSAGE, tid, HC_ACTION, wp, msg_va.cast_signed())
+}
+
+pub fn dispatch_callwndproc_hook(
+    mut s: User32BState,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: i64,
+    from_current_thread: bool,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !has_hooks(s, WH_CALLWNDPROC) || !can_invoke_hooks() {
+        return
+    }
+    let buf = guest_vm_alloc_zero(mut s, 32u64)
+    if buf == 0u64 { return }
+    let _ = wr_u64(buf, lparam.cast_unsigned())
+    let _ = wr_u64(buf + 8u64, wparam)
+    let _ = wr_u32(buf + 16u64, message)
+    let _ = wr_u32(buf + 20u64, 0u32)
+    let _ = wr_u64(buf + 24u64, hwnd)
+    let tid = current_tid()
+    let wp: u64 = if from_current_thread { 1u64 } else { 0u64 }
+    let _ = dispatch_hook(mut s, WH_CALLWNDPROC, tid, HC_ACTION, wp, buf.cast_signed())
+    guest_vm_free(mut s, buf)
+}
+
+pub fn u32b_set_windows_hook_ex_w(
+    mut s: User32BState,
+    id_hook: i32,
+    lpfn: u64,
+    _hmod: u64,
+    tid: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !hook_slot_valid(id_hook) {
+        return fail_u64(ERR_INVALID_HOOK_FILTER)
+    }
+    if lpfn == 0u64 {
+        return fail_u64(ERR_INVALID_FILTER_PROC)
+    }
+    let owner_tid = current_tid()
+    let h = alloc_u32_handle(mut s.next_hook, HOOK_HANDLE_BASE)
+    s.hooks.push(HookEntry { handle: h, id_hook, lpfn, tid, owner_tid })
+    if id_hook == WH_KEYBOARD_LL || id_hook == WH_MOUSE_LL {
+        let queue_tid = if tid != 0u32 { tid } else { owner_tid }
+        if queue_tid != 0u32 {
+            User32BHost.ensure_queue(queue_tid)
+        }
+    }
+    h
+}
+
+pub fn u32b_set_windows_hook_ex_a(
+    mut s: User32BState,
+    id_hook: i32,
+    lpfn: u64,
+    hmod: u64,
+    tid: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_set_windows_hook_ex_w(mut s, id_hook, lpfn, hmod, tid)
+}
+
+pub fn u32b_set_windows_hook_w(mut s: User32BState, id: i32, proc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_set_windows_hook_ex_w(mut s, id, proc_va, 0u64, current_tid())
+}
+
+pub fn u32b_set_windows_hook_a(mut s: User32BState, id: i32, proc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_set_windows_hook_ex_a(mut s, id, proc_va, 0u64, current_tid())
+}
+
+pub fn u32b_unhook_windows_hook(mut s: User32BState, id: i32, proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    let found: Option<u64> = .None
+    let i = s.hooks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.hooks[i]
+        if e.id_hook == id && e.lpfn == proc_va && e.tid == tid {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let kept: Vec<HookEntry> = Vec.with_capacity(s.hooks.len() - 1u64)
+    for k in 0u64..s.hooks.len() {
+        if k != pos { kept.push(s.hooks[k]) }
+    }
+    s.hooks = move kept
+    WIN32_TRUE
+}
+
+pub fn u32b_unhook_windows_hook_ex(mut s: User32BState, hhk: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hhk == 0u64 {
+        return fail_bool(ERR_INVALID_HOOK_HANDLE)
+    }
+    let found: Option<u64> = .None
+    for k in 0u64..s.hooks.len() {
+        if s.hooks[k].handle == hhk {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(pos) = found else {
+        return fail_bool(ERR_INVALID_HOOK_HANDLE)
+    }
+    let kept: Vec<HookEntry> = Vec.with_capacity(s.hooks.len() - 1u64)
+    for k in 0u64..s.hooks.len() {
+        if k != pos { kept.push(s.hooks[k]) }
+    }
+    s.hooks = move kept
+    WIN32_TRUE
+}
+
+pub fn u32b_call_msg_filter(
+    mut s: User32BState,
+    msg_va: u64,
+    code: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if msg_va == 0u64 || !guest_valid(msg_va, 48u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let tid = current_tid()
+    if dispatch_hook(mut s, WH_SYSMSGFILTER, tid, code, 0u64, msg_va.cast_signed()) != 0i64 {
+        return WIN32_TRUE
+    }
+    (dispatch_hook(mut s, WH_MSGFILTER, tid, code, 0u64, msg_va.cast_signed()) & 0xFFFF_FFFFi64).to_i32()
+}
+
+pub fn u32b_call_next_hook_ex(
+    mut s: User32BState,
+    _hhk: u64,
+    code: i32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let tid_key = current_tid().to_u64()
+    let .Some(stack) = s.hook_stack.remove(tid_key) else {
+        return 0i64
+    }
+    let top_res = try stack.pop()
+    let .Ok(frame) = top_res else {
+        return 0i64
+    }
+    let saved = frame.next_index
+    let idx = saved
+    let next_lpfn: u64 = 0u64
+    while idx < frame.chain.len() {
+        let item = frame.chain[idx]
+        idx += 1u64
+        if is_valid_hook(s, item.handle) {
+            frame.next_index = idx
+            next_lpfn = item.lpfn
+            break
+        }
+    }
+    stack.push(move frame)
+    s.hook_stack.insert(tid_key, move stack)
+    if next_lpfn == 0u64 {
+        return 0i64
+    }
+    let ret = User32BHost.call_guest8(
+        next_lpfn,
+        code.to_i64().cast_unsigned(),
+        wparam,
+        lparam.cast_unsigned(),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+    if s.hook_stack.remove(tid_key) is .Some(st2) {
+        let st = move st2
+        let pop2 = try st.pop()
+        if pop2 is .Ok(fr2) {
+            let fr = move fr2
+            fr.next_index = saved
+            st.push(move fr)
+        }
+        s.hook_stack.insert(tid_key, move st)
+    }
+    ret.cast_signed()
+}
+
+pub fn dispatch_win_event(
+    s: User32BState,
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    id_child: i32,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.winevent_hooks.is_empty() || !can_invoke_hooks() {
+        return
+    }
+    let cur_pid = User32BHost.current_pid()
+    let cur_tid = current_tid()
+    let matched: Vec<HookChainItem> = []
+    for e in s.winevent_hooks.view_of() {
+        if event >= e.event_min
+            && event <= e.event_max
+            && (e.pid == 0u32 || e.pid == cur_pid)
+            && (e.tid == 0u32 || e.tid == cur_tid)
+        {
+            matched.push(HookChainItem { handle: e.handle, lpfn: e.proc_va })
+        }
+    }
+    if matched.is_empty() { return }
+    let time = tick_ms()
+    for item in matched {
+        let still = for e in s.winevent_hooks.view_of() {
+            if e.handle == item.handle && e.proc_va == item.lpfn {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still { continue }
+        if User32BHost.has_guest_dispatcher() && !User32BHost.is_validated_guest_code(item.lpfn) {
+            continue
+        }
+        let _ = User32BHost.call_guest8(
+            item.lpfn,
+            item.handle,
+            event.to_u64(),
+            hwnd,
+            id_object.to_i64().cast_unsigned(),
+            id_child.to_i64().cast_unsigned(),
+            cur_tid.to_u64(),
+            time.to_u64(),
+            0u64,
+        )
+    }
+}
+
+pub fn u32b_set_win_event_hook(
+    mut s: User32BState,
+    event_min: u32,
+    event_max: u32,
+    _hmod: u64,
+    proc_va: u64,
+    pid: u32,
+    tid: u32,
+    _flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if proc_va == 0u64 || event_min > event_max {
+        return fail_u64(ERR_INVALID_PARAMETER)
+    }
+    let h = alloc_u32_handle(mut s.next_winevent, WINEVENT_HANDLE_BASE)
+    s.winevent_hooks.push(WinEventHookEntry { handle: h, event_min, event_max, proc_va, pid, tid })
+    h
+}
+
+pub fn u32b_unhook_win_event(mut s: User32BState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let found: Option<u64> = .None
+    for k in 0u64..s.winevent_hooks.len() {
+        if s.winevent_hooks[k].handle == h {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(pos) = found else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let kept: Vec<WinEventHookEntry> = Vec.with_capacity(s.winevent_hooks.len() - 1u64)
+    for k in 0u64..s.winevent_hooks.len() {
+        if k != pos { kept.push(s.winevent_hooks[k]) }
+    }
+    s.winevent_hooks = move kept
+    WIN32_TRUE
+}
+
+pub fn u32b_is_win_event_hook_installed(s: User32BState, event: u32) -> i32 {
+    for h in s.winevent_hooks.view_of() {
+        if event >= h.event_min && event <= h.event_max {
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+pub fn u32b_notify_win_event(
+    s: User32BState,
+    event: u32,
+    hwnd: u64,
+    object: i32,
+    child: i32,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    dispatch_win_event(s, event, hwnd, object, child)
+}

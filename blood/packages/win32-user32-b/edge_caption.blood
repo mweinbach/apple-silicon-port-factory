@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Edge and window caption drawing adapted from Wine 12.0-rc2
+// dlls/user32/{uitools,nonclient}.c, dlls/win32u/defwnd.c and
+// dlls/uxtheme/draw.c. Copyright 1993, 1994, 1996 Alexandre Julliard,
+// 1995 Alex Korobka, 1997 Dimitrie O. Paun and Bertho A. Stultiens,
+// 2003 Kevin Koltzau, 2021 Zhiyi Zhang for CodeWeavers and
+// 2022 Jacek Caban for CodeWeavers.
+
+namespace win32_user32_b
+
+priv const BF_LEFT: u32 = 1u32
+priv const BF_TOP: u32 = 2u32
+priv const BF_RIGHT: u32 = 4u32
+priv const BF_BOTTOM: u32 = 8u32
+priv const BF_DIAGONAL: u32 = 0x10u32
+priv const BF_MIDDLE: u32 = 0x0800u32
+priv const BF_SOFT: u32 = 0x1000u32
+priv const BF_ADJUST: u32 = 0x2000u32
+priv const BF_FLAT: u32 = 0x4000u32
+priv const BF_MONO: u32 = 0x8000u32
+
+priv const DC_ACTIVE: u32 = 1u32
+priv const DC_SMALLCAP: u32 = 2u32
+priv const DC_ICON: u32 = 4u32
+priv const DC_TEXT: u32 = 8u32
+priv const DC_INBUTTON: u32 = 0x10u32
+priv const DC_GRADIENT: u32 = 0x20u32
+priv const DC_BUTTONS: u32 = 0x1000u32
+priv const DC_CENTER: u32 = 0x4000u32
+
+@derive(Copy, Eq, Show)
+priv struct EdgeColor {
+    is_theme: bool
+    sys_idx: i32
+    rgb: u32
+}
+
+priv fn ec_sys(idx: i32) -> EdgeColor {
+    EdgeColor { is_theme: false, sys_idx: idx, rgb: 0u32 }
+}
+
+priv fn ec_theme(rgb: u32) -> EdgeColor {
+    EdgeColor { is_theme: true, sys_idx: 0i32, rgb }
+}
+
+priv fn ec_fill(mut s: User32BState, c: EdgeColor, dc: u64, r: Rect) -> bool needs { User32BHost } {
+    if r.left >= r.right || r.top >= r.bottom { return true }
+    let h = if c.is_theme {
+        User32BHost.gdi_create_solid_brush(c.rgb)
+    } else {
+        u32b_get_sys_color_brush(mut s, c.sys_idx)
+    }
+    if h == 0u64 { return false }
+    let ok = fill_rect(mut s, dc, r, h)
+    if c.is_theme { let _ = User32BHost.gdi_delete_object(h) }
+    ok
+}
+
+priv fn ec_trace(mut s: User32BState, c: EdgeColor, dc: u64, pts: [Point]) -> bool needs { User32BHost } {
+    let pen = if c.is_theme {
+        User32BHost.gdi_create_pen(0i32, 1i32, c.rgb)
+    } else {
+        sys_color_pen(mut s, c.sys_idx)
+    }
+    let orig_pen = User32BHost.gdi_select_object(dc, pen)
+    if orig_pen == 0u64 {
+        if c.is_theme && pen != 0u64 { let _ = User32BHost.gdi_delete_object(pen) }
+        return false
+    }
+    let ok = false
+    if pts.len() == 2u64 {
+        ok = User32BHost.gdi_polyline(dc, pts)
+    } else {
+        let brush = if c.is_theme {
+            User32BHost.gdi_create_solid_brush(c.rgb)
+        } else {
+            u32b_get_sys_color_brush(mut s, c.sys_idx)
+        }
+        let orig_brush = User32BHost.gdi_select_object(dc, brush)
+        if orig_brush != 0u64 {
+            ok = User32BHost.gdi_polygon(dc, pts)
+            let _ = User32BHost.gdi_select_object(dc, orig_brush)
+        }
+        if c.is_theme && brush != 0u64 { let _ = User32BHost.gdi_delete_object(brush) }
+    }
+    let _ = User32BHost.gdi_select_object(dc, orig_pen)
+    if c.is_theme && pen != 0u64 { let _ = User32BHost.gdi_delete_object(pen) }
+    ok
+}
+
+@derive(Copy)
+priv struct EdgeLayer {
+    present: bool
+    lt: EdgeColor
+    rb: EdgeColor
+}
+
+priv fn el_none() -> EdgeLayer { EdgeLayer { present: false, lt: ec_sys(0i32), rb: ec_sys(0i32) } }
+priv fn el_some(lt: EdgeColor, rb: EdgeColor) -> EdgeLayer { EdgeLayer { present: true, lt, rb } }
+
+priv struct EdgeSpec {
+    outer: EdgeLayer
+    inner: EdgeLayer
+    has_middle: bool
+    middle: EdgeColor
+    inset: i32
+    valid: bool
+}
+
+priv fn edge_spec(edge: u32, flags: u32, colors: [Option<u32>; 5]) -> EdgeSpec {
+    let light = if colors[0u64] is .Some(v) { ec_theme(v) } else { ec_sys(22i32) }
+    let highlight = if colors[1u64] is .Some(v) { ec_theme(v) } else { ec_sys(20i32) }
+    let shadow = if colors[2u64] is .Some(v) { ec_theme(v) } else { ec_sys(16i32) }
+    let dark = if colors[3u64] is .Some(v) { ec_theme(v) } else { ec_sys(21i32) }
+    let face = if colors[4u64] is .Some(v) { ec_theme(v) } else { ec_sys(15i32) }
+    let outer_b = edge & 3u32
+    let inner_b = edge & 12u32
+    let inset = (if outer_b != 0u32 { 1i32 } else { 0i32 }) + (if inner_b != 0u32 { 1i32 } else { 0i32 })
+    let mono = (flags & BF_MONO) != 0u32
+    let plain = mono || (flags & BF_FLAT) != 0u32
+    let valid = plain || (outer_b != 3u32 && inner_b != 12u32)
+    let fill = if mono { ec_sys(5i32) } else { face }
+    let l0 = el_none()
+    let l1 = el_none()
+    if plain {
+        let border = if mono { ec_sys(6i32) } else { shadow }
+        if inset > 0i32 {
+            let c = if outer_b == 0u32 { fill } else { border }
+            l0 = el_some(c, c)
+        }
+        if inset == 2i32 {
+            l1 = el_some(fill, fill)
+        }
+    } else {
+        let soft = (flags & BF_SOFT) != 0u32
+        let inside = if inner_b == 4u32 {
+            el_some(if soft { light } else { highlight }, shadow)
+        } else if inner_b == 8u32 {
+            el_some(if soft { shadow } else { dark }, light)
+        } else {
+            el_none()
+        }
+        let outside = if outer_b == 0u32 {
+            inside
+        } else if outer_b == 1u32 {
+            el_some(if soft { highlight } else { light }, dark)
+        } else if outer_b == 2u32 {
+            el_some(if soft { dark } else { shadow }, highlight)
+        } else {
+            el_none()
+        }
+        l0 = outside
+        if outer_b == 1u32 || outer_b == 2u32 { l1 = inside }
+    }
+    EdgeSpec {
+        outer: l0
+        inner: l1
+        has_middle: valid && (flags & BF_MIDDLE) != 0u32
+        middle: fill
+        inset
+        valid
+    }
+}
+
+priv fn edge_inset_rect(r: Rect, flags: u32, by: i32) -> Rect {
+    Rect {
+        left: r.left + (if (flags & BF_LEFT) != 0u32 { by } else { 0i32 })
+        top: r.top + (if (flags & BF_TOP) != 0u32 { by } else { 0i32 })
+        right: r.right - (if (flags & BF_RIGHT) != 0u32 { by } else { 0i32 })
+        bottom: r.bottom - (if (flags & BF_BOTTOM) != 0u32 { by } else { 0i32 })
+    }
+}
+
+priv fn pt(x: i32, y: i32) -> Point { Point { x, y } }
+
+priv fn edge_draw_rect(mut s: User32BState, spec: EdgeSpec, dc: u64, rect: Rect, flags: u32, content: Rect) -> bool needs { User32BHost } {
+    let layers: [EdgeLayer; 2] = [spec.outer, spec.inner]
+    for i in 0u64..2u64 {
+        let lay = layers[i]
+        if !lay.present { continue }
+        let r = edge_inset_rect(rect, flags, i.to_i32())
+        if r.left >= r.right || r.top >= r.bottom { break }
+        if (flags & BF_TOP) != 0u32 && !ec_fill(mut s, lay.lt, dc, Rect.new(r.left, r.top, r.right, r.top + 1i32)) { return false }
+        if (flags & BF_LEFT) != 0u32 && !ec_fill(mut s, lay.lt, dc, Rect.new(r.left, r.top, r.left + 1i32, r.bottom)) { return false }
+        if (flags & BF_BOTTOM) != 0u32 && !ec_fill(mut s, lay.rb, dc, Rect.new(r.left, r.bottom - 1i32, r.right, r.bottom)) { return false }
+        if (flags & BF_RIGHT) != 0u32 && !ec_fill(mut s, lay.rb, dc, Rect.new(r.right - 1i32, r.top, r.right, r.bottom)) { return false }
+    }
+    if spec.has_middle { ec_fill(mut s, spec.middle, dc, content) } else { true }
+}
+
+priv fn edge_draw_diag(mut s: User32BState, spec: EdgeSpec, dc: u64, rect: Rect, flags: u32) -> bool needs { User32BHost } {
+    let l = rect.left
+    let r = rect.right
+    let t = rect.top
+    let b = rect.bottom
+    let n = min_i32(r - l, b - t)
+    let d = spec.inset
+    let sides = flags & 15u32
+    let x = l
+    let y = b - 1i32
+    let u = l + n
+    let v = b - 1i32 - n
+    if sides == 0u32 || sides == 1u32 || sides == 8u32 || sides == 9u32 {
+        x = l - 1i32 + n
+        y = b - n
+        u = l - 1i32
+        v = b
+    } else if sides == 3u32 || sides == 12u32 {
+        x = l - 1i32 + n
+        y = t - 1i32 + n
+        u = l - 1i32
+        v = t - 1i32
+    }
+    let a = pt(x, y)
+    let z = pt(u - 1i32, v + 1i32)
+    let fill: [Point; 4] = [pt(x, y), pt(l, t + d), pt(u - 1i32 - d, v + 1i32 + d), pt(u - 1i32 - d, v + 1i32 + d)]
+    if sides == 0u32 || sides == 1u32 || sides == 8u32 || sides == 9u32 {
+        a = pt(x - 1i32, y)
+        z = pt(u, v - 1i32)
+        fill = [pt(x - d, y), pt(l, t), pt(u + 1i32, v - 1i32 - d), pt(u + 1i32, v - 1i32 - d)]
+    } else if sides == 12u32 {
+        a = pt(x - 1i32, y)
+        z = pt(u, v + 1i32)
+        fill = [pt(x - d, y), pt(l, b - 1i32), pt(u + 1i32, v + 1i32 + d), pt(u + 1i32, v + 1i32 + d)]
+    } else if sides == 6u32 || sides == 7u32 || sides == 14u32 || sides == 15u32 {
+        a = pt(x + 1i32, y)
+        z = pt(u, v + 1i32)
+        fill = [pt(u - 1i32, v + 1i32 + d), pt(r - 1i32, t + d), pt(r - 1i32, b - 1i32), pt(x + d, y)]
+    } else if sides == 3u32 {
+        a = pt(x, y - 1i32)
+        z = pt(u + 1i32, v)
+        fill = [pt(u + 1i32 + d, v + 1i32), pt(r - 1i32, t), pt(r - 1i32, b - 1i32 - d), pt(x, y - d)]
+    } else if sides == 2u32 || sides == 10u32 || sides == 11u32 {
+        a = pt(x + 1i32, y - 1i32)
+        z = pt(u, v)
+        fill = [pt(u - 1i32, v + 1i32), pt(r - 1i32, t), pt(r - 1i32, b - 1i32 - d), pt(x + d, y - d)]
+    }
+    let use_rb = (flags & BF_BOTTOM) != 0u32
+    let p0: [Point; 2] = [pt(x, y), pt(u, v)]
+    let p1: [Point; 2] = [a, z]
+    if spec.outer.present {
+        let c = if use_rb { spec.outer.rb } else { spec.outer.lt }
+        if !ec_trace(mut s, c, dc, p0) { return false }
+    }
+    if spec.inner.present {
+        let c = if use_rb { spec.inner.rb } else { spec.inner.lt }
+        if !ec_trace(mut s, c, dc, p1) { return false }
+    }
+    if spec.has_middle { ec_trace(mut s, spec.middle, dc, fill) } else { true }
+}
+
+priv fn coord_safe_edge(v: i32) -> bool {
+    v >= (std.i32.MIN + 3i32) && v <= (std.i32.MAX - 3i32)
+}
+
+pub fn draw_edge(
+    mut s: User32BState,
+    dc: u64,
+    rect: Rect,
+    edge: u32,
+    flags: u32,
+    colors: [Option<u32>; 5],
+) -> Option<(i32, Rect)> needs { User32BHost } {
+    if User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
+        || !coord_safe_edge(rect.left)
+        || !coord_safe_edge(rect.top)
+        || !coord_safe_edge(rect.right)
+        || !coord_safe_edge(rect.bottom)
+        || checked_sub_i32(rect.right, rect.left).is_none()
+        || checked_sub_i32(rect.bottom, rect.top).is_none()
+    {
+        return .None
+    }
+    let spec = edge_spec(edge, flags, colors)
+    let content = edge_inset_rect(rect, flags, spec.inset)
+    let ok = if rect.left >= rect.right || rect.top >= rect.bottom {
+        true
+    } else if (flags & BF_DIAGONAL) != 0u32 {
+        edge_draw_diag(mut s, spec, dc, rect, flags)
+    } else {
+        edge_draw_rect(mut s, spec, dc, rect, flags, content)
+    }
+    if ok { .Some((bool_i32(spec.valid), content)) } else { .None }
+}
+
+pub fn u32b_draw_edge(
+    mut s: User32BState,
+    dc: u64,
+    rect_va: u64,
+    edge: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let write = (flags & BF_ADJUST) != 0u32
+    if !guest_valid(rect_va, 16u64, write) { return WIN32_FALSE }
+    let .Some(input) = rd_rect(rect_va) else { return WIN32_FALSE }
+    let none5: [Option<u32>; 5] = [.None; 5]
+    let .Some(res) = draw_edge(mut s, dc, input, edge, flags, none5) else { return WIN32_FALSE }
+    let (result, content) = res
+    if write && !wr_rect(rect_va, content) { return WIN32_FALSE }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Shared checker pattern & caption drawing (`misc/caption.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn checker_pat_blt(dc: u64, rect: Rect, rop: u32) -> bool needs { User32BHost } {
+    let rows: [u16; 8] = [0x55u16, 0xAAu16, 0x55u16, 0xAAu16, 0x55u16, 0xAAu16, 0x55u16, 0xAAu16]
+    let bmp = User32BHost.gdi_create_mono_bitmap(8i32, 8i32, true, rows)
+    if bmp == 0u64 { return false }
+    let brush = User32BHost.gdi_create_pattern_brush(bmp)
+    let _ = User32BHost.gdi_delete_object(bmp)
+    if brush == 0u64 { return false }
+    let old = User32BHost.gdi_select_object(dc, brush)
+    let ok = old != 0u64 && User32BHost.gdi_pat_blt(dc, rect.left, rect.top, rect.width(), rect.height(), rop)
+    if old != 0u64 { let _ = User32BHost.gdi_select_object(dc, old) }
+    let _ = User32BHost.gdi_delete_object(brush)
+    ok
+}
+
+pub fn caption_icon(hwnd: u64, ex: u32) -> u64 needs { User32BHost } {
+    if hwnd != 0u64 {
+        let i0 = User32BHost.window_default_get_icon(hwnd, 0u32)
+        if i0 != 0u64 { return i0 }
+        let i1 = User32BHost.window_default_get_icon(hwnd, 1u32)
+        if i1 != 0u64 { return i1 }
+        let c0 = User32BHost.window_get_class_long_ptr(hwnd, -34i32)
+        if c0 != 0u64 { return c0 }
+        let c1 = User32BHost.window_get_class_long_ptr(hwnd, -14i32)
+        if c1 != 0u64 { return c1 }
+    }
+    if (ex & WS_EX_DLGMODALFRAME) == 0u32 {
+        User32BHost.load_icon_id(32517u32)
+    } else {
+        0u64
+    }
+}
+
+priv fn make_grad_vertex(x: i32, y: i32, rgb: u32) -> GradientVertex {
+    let r = (rgb & 0xFFu32).to_u16() << 8u16
+    let g = ((rgb >> 8u32) & 0xFFu32).to_u16() << 8u16
+    let b = ((rgb >> 16u32) & 0xFFu32).to_u16() << 8u16
+    GradientVertex { x, y, r, g, b, a: 0xFF00u16 }
+}
+
+priv fn caption_font(small: bool) -> u64 needs { User32BHost } {
+    let h = if small { -11i32 } else { -12i32 }
+    let w = if small { 400i32 } else { 700i32 }
+    let lf = make_segoe_ui_logfont_w(h, w)
+    User32BHost.gdi_create_font_indirect_w(lf.view_of())
+}
+
+priv struct CaptionInfo {
+    hwnd: u64
+    style: u32
+    ex: u32
+    flags: u32
+    rtl: bool
+    mirror_help: bool
+    has_bg: bool
+    bg_color: u32
+    has_text: bool
+    text_color: u32
+    icon: u64
+    text: Vec<u16>
+}
+
+priv fn caption_draw_bg(mut s: User32BState, cap: CaptionInfo, dc: u64, rect: Rect) -> bool needs { User32BHost } {
+    let active = (cap.flags & DC_ACTIVE) != 0u32
+    if (cap.flags & DC_INBUTTON) != 0u32 {
+        let br = u32b_get_sys_color_brush(mut s, 15i32)
+        if !fill_rect(mut s, dc, rect, br) { return false }
+        if !active { return true }
+        User32BHost.gdi_set_text_color(dc, 0u32)
+        User32BHost.gdi_set_bk_color(dc, 0x00FF_FFFFu32)
+        return checker_pat_blt(dc, rect, 0x00FA_0089u32)
+    }
+    if cap.has_bg {
+        let br = User32BHost.gdi_create_solid_brush(cap.bg_color)
+        if br == 0u64 { return false }
+        let ok = fill_rect(mut s, dc, rect, br)
+        let _ = User32BHost.gdi_delete_object(br)
+        return ok
+    }
+    let start = if active { 2i32 } else { 3i32 }
+    if (cap.flags & DC_GRADIENT) == 0u32 {
+        let br = u32b_get_sys_color_brush(mut s, start)
+        return fill_rect(mut s, dc, rect, br)
+    }
+    let first = get_sys_color(s, start)
+    let last = get_sys_color(s, if active { 27i32 } else { 28i32 })
+    let buttons = u32b_get_system_metrics(s, 4i32) - 1i32
+    let icon_w = 0i32
+    if (cap.style & WS_SYSMENU) != 0u32 {
+        icon_w = min_i32(u32b_get_system_metrics(s, 49i32), rect.width())
+        if (cap.style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0u32 {
+            buttons += 2i32 * (u32b_get_system_metrics(s, 30i32) + 1i32)
+        }
+    }
+    let w = rect.width()
+    let mid = max_i32(w - buttons, icon_w)
+    let x0 = if cap.rtl { rect.right } else { rect.left }
+    let x1 = if cap.rtl { rect.right - icon_w } else { rect.left + icon_w }
+    let x2 = if cap.rtl { rect.right - mid } else { rect.left + mid }
+    let x3 = if cap.rtl { rect.right - w } else { rect.left + w }
+    let verts: [GradientVertex; 4] = [
+        make_grad_vertex(x0, rect.top, first),
+        make_grad_vertex(x1, rect.bottom, first),
+        make_grad_vertex(x2, rect.top, last),
+        make_grad_vertex(x3, rect.bottom, last),
+    ]
+    let mesh: [u32; 6] = [0u32, 1u32, 1u32, 2u32, 2u32, 3u32]
+    User32BHost.gdi_gradient_fill_rects(dc, verts, mesh)
+}
+
+priv fn caption_draw_one_button(
+    mut s: User32BState,
+    cap: CaptionInfo,
+    dc: u64,
+    mut rect: Rect,
+    small: bool,
+    index: u32,
+    glyph: u32,
+    disabled: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let metric = if small { 51i32 } else if glyph == 0u32 { 4i32 } else { 30i32 }
+    let size = u32b_get_system_metrics(s, metric)
+    if rect.width() <= 0i32 { return true }
+    let r = rect
+    if cap.rtl {
+        r.right = min_i32(r.left + size, rect.right)
+        rect.left = r.right
+        r.left += 2i32
+    } else {
+        r.left = max_i32(r.right - size, rect.left)
+        rect.right = r.left
+        r.right -= 2i32
+    }
+    r.top += 2i32
+    r.bottom -= 2i32
+    if r.width() <= 0i32 || r.height() <= 0i32 { return true }
+    let state = glyph | if disabled {
+        0x100u32
+    } else if User32BHost.window_caption_button_pressed(cap.hwnd, index) {
+        0x200u32
+    } else {
+        0u32
+    }
+    if call_button_hook(mut s, cap.hwnd, dc, glyph, r, state) {
+        return true
+    }
+    if glyph == 4u32 && cap.mirror_help {
+        return User32BHost.gdi_draw_mirrored_caption_help(dc, r.left, r.top, r.right, r.bottom, state)
+    }
+    draw_frame_control_rect(dc, mut r, 1u32, state)
+}
+
+priv fn caption_paint(
+    mut s: User32BState,
+    cap: CaptionInfo,
+    dc: u64,
+    rect0: Rect,
+    font: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let rect = rect0
+    if User32BHost.gdi_intersect_clip_rect(dc, rect.left, rect.top, rect.right, rect.bottom) == 0i32 {
+        return false
+    }
+    if !caption_draw_bg(mut s, cap, dc, rect) { return false }
+    if (cap.flags & DC_BUTTONS) != 0u32 && (cap.style & WS_SYSMENU) != 0u32 {
+        let small = (cap.flags & DC_SMALLCAP) != 0u32 || (cap.ex & WS_EX_TOOLWINDOW) != 0u32
+        let menu = u32b_get_system_menu(mut s, cap.hwnd, WIN32_FALSE)
+        let close_disabled = menu != 0u64 && (u32b_get_menu_state(s, menu, 0xF060u32, 0u32) & 3u32) != 0u32
+        if !caption_draw_one_button(mut s, cap, dc, mut rect, small, 5u32, 0u32, close_disabled) { return false }
+        if !small {
+            if (cap.style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0u32 {
+                let g_max = if (cap.style & WS_MAXIMIZE) != 0u32 { 3u32 } else { 2u32 }
+                let g_min = if (cap.style & WS_MINIMIZE) != 0u32 { 3u32 } else { 1u32 }
+                if !caption_draw_one_button(mut s, cap, dc, mut rect, false, 3u32, g_max, (cap.style & WS_MAXIMIZEBOX) == 0u32) { return false }
+                if !caption_draw_one_button(mut s, cap, dc, mut rect, false, 2u32, g_min, (cap.style & WS_MINIMIZEBOX) == 0u32) { return false }
+            } else if (cap.ex & WS_EX_CONTEXTHELP) != 0u32 {
+                if !caption_draw_one_button(mut s, cap, dc, mut rect, false, 4u32, 4u32, false) { return false }
+            }
+        }
+    }
+    if cap.icon != 0u64 && rect.width() > 0i32 {
+        let iw = u32b_get_system_metrics(s, 49i32)
+        let ih = u32b_get_system_metrics(s, 50i32)
+        let ix = if cap.rtl { rect.right - iw - 2i32 } else { rect.left + 2i32 }
+        let iy = rect.top + (rect.height() - ih) / 2i32
+        if !User32BHost.gdi_draw_icon_ex(dc, ix, iy, cap.icon, iw, ih) { return false }
+        if cap.rtl { rect.right = ix } else { rect.left = ix + iw }
+    }
+    if cap.text.is_empty() || rect.width() <= 2i32 { return true }
+    let color = if (cap.flags & DC_INBUTTON) != 0u32 {
+        get_sys_color(s, 18i32)
+    } else if cap.has_text {
+        cap.text_color
+    } else {
+        get_sys_color(s, if (cap.flags & DC_ACTIVE) != 0u32 { 9i32 } else { 19i32 })
+    }
+    if User32BHost.gdi_select_object(dc, font) == 0u64 { return false }
+    User32BHost.gdi_set_text_color(dc, color)
+    User32BHost.gdi_set_bk_mode(dc, 1i32)
+    if cap.rtl { rect.right -= 2i32 } else { rect.left += 2i32 }
+    let align: u32 = if (cap.flags & DC_CENTER) != 0u32 { 1u32 } else if cap.rtl { 2u32 } else { 0u32 }
+    draw_caption_text_units(dc, cap.text.view_of(), mut rect, 0x8824u32 | align) != 0i32
+}
+
+priv fn caption_draw(
+    mut s: User32BState,
+    hwnd: u64,
+    dc: u64,
+    bounds_va: u64,
+    font0: u64,
+    icon0: u64,
+    source_va: u64,
+    ansi: bool,
+    flags0: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if (flags0 & (0x503Fu32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
+        || (hwnd != 0u64 && !User32BHost.window_exists(hwnd))
+        || !guest_valid(bounds_va, 16u64, false)
+    {
+        return WIN32_FALSE
+    }
+    let .Some(rect) = rd_rect(bounds_va) else { return WIN32_FALSE }
+    if rect.right <= rect.left
+        || rect.bottom <= rect.top
+        || std.i32.unsigned_abs(rect.left) > 0x3FFF_FFFFu32
+        || std.i32.unsigned_abs(rect.top) > 0x3FFF_FFFFu32
+        || std.i32.unsigned_abs(rect.right) > 0x3FFF_FFFFu32
+        || std.i32.unsigned_abs(rect.bottom) > 0x3FFF_FFFFu32
+    {
+        return WIN32_FALSE
+    }
+    let style: u32 = 0u32
+    let ex: u32 = 0u32
+    if hwnd != 0u64 {
+        if User32BHost.window_snapshot(hwnd) is .Some(w) {
+            style = w.style
+            ex = w.exstyle
+        }
+    }
+    let cs = if hwnd != 0u64 { User32BHost.dwm_caption_style(hwnd) } else { CaptionStyle {} }
+    let options = User32BHost.uxtheme_nonclient_flags(hwnd)
+    let flags = flags0
+    if (options & 1u32) != 0u32 { flags = flags & (DC_TEXT ^ 0xFFFF_FFFFu32) }
+    if (options & 2u32) != 0u32 || (flags & DC_SMALLCAP) != 0u32 { flags = flags & (DC_ICON ^ 0xFFFF_FFFFu32) }
+    let icon = if (flags & DC_ICON) == 0u32 {
+        0u64
+    } else if icon0 == 0u64 {
+        caption_icon(hwnd, ex)
+    } else {
+        icon0
+    }
+    if icon != 0u64 && User32BHost.icon_dimensions(icon).is_none() {
+        return WIN32_FALSE
+    }
+    let text: Vec<u16> = []
+    if (flags & DC_TEXT) != 0u32 {
+        if source_va == 0u64 {
+            text = User32BHost.window_internal_text(hwnd) ?? []
+        } else if ansi {
+            let .Some(bytes) = guest_ansi_bytes(source_va, 32768u64) else { return WIN32_FALSE }
+            let .Some(u) = ansi_bytes_to_units(bytes.view_of()) else { return WIN32_FALSE }
+            text = move u
+        } else {
+            let .Some(u) = guest_wide_units(source_va, 32768u64) else { return WIN32_FALSE }
+            text = move u
+        }
+    }
+    let has_text_units = !text.is_empty()
+    let cap = CaptionInfo {
+        hwnd
+        style
+        ex
+        flags
+        rtl: cs.rtl
+        mirror_help: cs.rtl && (options & 8u32) == 0u32
+        has_bg: cs.has_bg
+        bg_color: cs.bg_color
+        has_text: cs.has_text
+        text_color: cs.text_color
+        icon
+        text: move text
+    }
+    let owned = has_text_units && font0 == 0u64
+    let font = if owned { caption_font((flags & DC_SMALLCAP) != 0u32) } else { font0 }
+    if has_text_units && (font == 0u64 || User32BHost.gdi_get_object_type(font) != 6u32) {
+        return WIN32_FALSE
+    }
+    let saved = User32BHost.gdi_save_dc(dc)
+    let painted = saved != 0i32 && caption_paint(mut s, cap, dc, rect, font)
+    let restored = saved != 0i32 && User32BHost.gdi_restore_dc(dc, saved)
+    if owned { let _ = User32BHost.gdi_delete_object(font) }
+    bool_i32(painted && restored)
+}
+
+pub fn u32b_draw_caption(mut s: User32BState, hwnd: u64, dc: u64, rect_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    caption_draw(mut s, hwnd, dc, rect_va, 0u64, 0u64, 0u64, false, flags & 0x103Fu32)
+}
+
+pub fn u32b_draw_caption_temp_a(
+    mut s: User32BState,
+    hwnd: u64,
+    dc: u64,
+    rect_va: u64,
+    font: u64,
+    icon: u64,
+    text_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    caption_draw(mut s, hwnd, dc, rect_va, font, icon, text_va, true, flags)
+}
+
+pub fn u32b_draw_caption_temp_w(
+    mut s: User32BState,
+    hwnd: u64,
+    dc: u64,
+    rect_va: u64,
+    font: u64,
+    icon: u64,
+    text_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    caption_draw(mut s, hwnd, dc, rect_va, font, icon, text_va, false, flags)
+}

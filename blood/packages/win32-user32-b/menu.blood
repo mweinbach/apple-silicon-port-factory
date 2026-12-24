@@ -1,0 +1,1100 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// In-process Win32 menu objects, item queries and resource templates.
+// Adapted from Wine 12.0-rc2 dlls/user32/menu.c and dlls/win32u/menu.c.
+// Copyright 1993 Martin Ayotte, 1994 Alexandre Julliard, 1997 Morten Welinder,
+// 2005 Maxime Bellengé, 2006 Phil Krylov, 1993 Robert J. Amstadt,
+// 1995, 2009 Alexandre Julliard. GetMenuIndex / set_menu_flag_rtl from
+// ReactOS win32ss/user/ntuser/menu.c.
+
+namespace win32_user32_b
+
+pub const MF_BYPOSITION: u32 = 0x0400u32
+pub const MF_DISABLED_MASK: u32 = 3u32
+pub const MF_BITMAP: u32 = 4u32
+pub const MF_CHECKED: u32 = 8u32
+pub const MF_POPUP: u32 = 0x10u32
+pub const MF_HILITE: u32 = 0x80u32
+pub const MF_OWNERDRAW: u32 = 0x0100u32
+pub const MF_RADIOCHECK: u32 = 0x0200u32
+pub const MF_SEPARATOR: u32 = 0x0800u32
+pub const MF_DEFAULT: u32 = 0x1000u32
+pub const MF_RIGHTJUSTIFY: u32 = 0x4000u32
+pub const MENU_ITEM_TYPES: u32 = MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR | 0x60u32 | MF_RADIOCHECK | 0x2000u32 | MF_RIGHTJUSTIFY
+pub const MENU_ITEM_STATES: u32 = (MENU_ITEM_TYPES | MF_POPUP | MF_BYPOSITION | 0x8000u32) ^ 0xFFFF_FFFFu32
+pub const MENU_MAX_DEPTH: u64 = 30u64
+
+pub const MIIM_STATE: u32 = 1u32
+pub const MIIM_ID: u32 = 2u32
+pub const MIIM_SUBMENU: u32 = 4u32
+pub const MIIM_CHECKMARKS: u32 = 8u32
+pub const MIIM_TYPE: u32 = 16u32
+pub const MIIM_DATA: u32 = 32u32
+pub const MIIM_STRING: u32 = 64u32
+pub const MIIM_BITMAP: u32 = 128u32
+pub const MIIM_FTYPE: u32 = 256u32
+
+pub struct MenuItem {
+    pub kind: u32
+    pub state: u32
+    pub id: u32
+    pub submenu: u64
+    pub checked: u64
+    pub unchecked: u64
+    pub data: u64
+    pub bitmap: u64
+    pub text: Option<Vec<u16>>
+}
+
+pub fn menu_item_default() -> MenuItem {
+    MenuItem {
+        kind: 0u32
+        state: 0u32
+        id: 0u32
+        submenu: 0u64
+        checked: 0u64
+        unchecked: 0u64
+        data: 0u64
+        bitmap: 0u64
+        text: .None
+    }
+}
+
+pub fn clone_menu_item(it: MenuItem) -> MenuItem {
+    let t: Option<Vec<u16>> = if it.text is .Some(u) { .Some(clone_u16_vec(u.view_of())) } else { .None }
+    MenuItem {
+        kind: it.kind
+        state: it.state
+        id: it.id
+        submenu: it.submenu
+        checked: it.checked
+        unchecked: it.unchecked
+        data: it.data
+        bitmap: it.bitmap
+        text: move t
+    }
+}
+
+pub fn clone_menu_items(items: [MenuItem]) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = Vec.with_capacity(items.len())
+    for it in items { out.push(clone_menu_item(it)) }
+    move out
+}
+
+pub struct Menu {
+    pub items: Vec<MenuItem>
+    pub style: u32
+    pub max_height: u32
+    pub background: u64
+    pub help_id: u32
+    pub data: u64
+    pub rtl: bool
+    pub capability: Option<MenuSecurity>
+}
+
+pub fn menu_default() -> Menu {
+    Menu {
+        items: []
+        style: 0u32
+        max_height: 0u32
+        background: 0u64
+        help_id: 0u32
+        data: 0u64
+        rtl: false
+        capability: .None
+    }
+}
+
+pub fn enable_per_monitor_menu_scaling(mut s: User32BState) -> i32 {
+    s.per_monitor_menu_scaling = true
+    WIN32_TRUE
+}
+
+pub fn menu_create_raw(mut s: User32BState, move menu: Menu) -> u64 {
+    let h = alloc_u32_handle(mut s.next_menu, MENU_HANDLE_BASE)
+    s.menus.insert(h, move menu)
+    h
+}
+
+pub fn menu_is_sys_bar(s: User32BState, h: u64) -> bool {
+    for k in s.menu_bars.keys_view() {
+        if s.menu_bars.get_view(k) is .Some(p) {
+            if p.bar == h { return true }
+        }
+    }
+    false
+}
+
+priv fn menu_item_update(mut dst: MenuItem, mask: u32, move src: MenuItem) {
+    if (mask & MIIM_FTYPE) != 0u32 { dst.kind = src.kind & MENU_ITEM_TYPES }
+    if (mask & MIIM_STATE) != 0u32 { dst.state = src.state & MENU_ITEM_STATES }
+    if (mask & MIIM_ID) != 0u32 { dst.id = src.id }
+    if (mask & MIIM_SUBMENU) != 0u32 { dst.submenu = src.submenu }
+    if (mask & MIIM_CHECKMARKS) != 0u32 {
+        dst.checked = src.checked
+        dst.unchecked = src.unchecked
+    }
+    if (mask & MIIM_DATA) != 0u32 { dst.data = src.data }
+    if (mask & MIIM_BITMAP) != 0u32 { dst.bitmap = src.bitmap }
+    if (mask & MIIM_STRING) != 0u32 { dst.text = move src.text }
+    if dst.text.is_none() && (dst.kind & MF_OWNERDRAW) == 0u32 && dst.bitmap == 0u64 {
+        dst.kind = dst.kind | MF_SEPARATOR
+    }
+}
+
+priv fn map_remove_values_eq(mut m: Map<u64, u64>, target: u64) {
+    let drop_keys: Vec<u64> = []
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) {
+            if v == target { drop_keys.push(k) }
+        }
+    }
+    for k in drop_keys { let _ = m.remove(k) }
+}
+
+pub fn menu_destroy_raw(mut s: User32BState, root: u64) -> bool {
+    if !s.menus.contains(root) { return false }
+    let pending: Vec<u64> = [root]
+    while !pending.is_empty() {
+        let h = pending.pop() catch { NotFound { .. } => break }
+        if s.menus.remove(h) is .Some(menu) {
+            for it in menu.items.view_of() {
+                if it.submenu != 0u64 { pending.push(it.submenu) }
+            }
+            map_remove_values_eq(mut s.attached_menus, h)
+            map_remove_values_eq(mut s.system_menus, h)
+        }
+    }
+    true
+}
+
+pub fn menu_descendants(s: User32BState, root: u64) -> Set<u64> {
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [root]
+    while !pending.is_empty() {
+        let h = pending.pop() catch { NotFound { .. } => break }
+        if !seen.insert(h) { continue }
+        if s.menus.get_view(h) is .Some(menu) {
+            for it in menu.items.view_of() {
+                if it.submenu != 0u64 { pending.push(it.submenu) }
+            }
+        }
+    }
+    move seen
+}
+
+priv fn menu_find_cmd(s: User32BState, h: u64, id: u32, mut seen: Set<u64>) -> Option<(u64, u64)> {
+    if !seen.insert(h) { return .None }
+    let .Some(menu) = s.menus.get_view(h) else { return .None }
+    let fallback: Option<(u64, u64)> = .None
+    for i in 0u64..menu.items.len() {
+        let sub = menu.items[i].submenu
+        let iid = menu.items[i].id
+        if sub != 0u64 {
+            if menu_find_cmd(s, sub, id, mut seen) is .Some(found) {
+                return .Some(found)
+            }
+            if iid == id { fallback = .Some((h, i)) }
+        } else if iid == id {
+            return .Some((h, i))
+        }
+    }
+    fallback
+}
+
+pub fn menu_find(s: User32BState, h: u64, id: u32, by_pos: bool) -> Option<(u64, u64)> {
+    if by_pos {
+        let .Some(menu) = s.menus.get_view(h) else { return .None }
+        let idx = id.to_u64()
+        if idx < menu.items.len() { return .Some((h, idx)) }
+        return .None
+    }
+    let seen: Set<u64> = Set.new()
+    menu_find_cmd(s, h, id, mut seen)
+}
+
+pub fn menu_get_item_cloned(s: User32BState, h: u64, id: u32, by_pos: bool) -> Option<MenuItem> {
+    let .Some(loc) = menu_find(s, h, id, by_pos) else { return .None }
+    let .Some(m) = s.menus.get_view(loc.0) else { return .None }
+    .Some(clone_menu_item(m.items[loc.1]))
+}
+
+priv fn menu_can_link(s: User32BState, parent: u64, sub: u64) -> bool {
+    if !s.menus.contains(sub) || menu_is_sys_bar(s, sub) { return false }
+    let down: Set<u64> = Set.new()
+    let _ = down.insert(sub)
+    let depth: u64 = 1u64
+    while down.len() > 0u64 {
+        if down.contains(parent) || depth >= MENU_MAX_DEPTH { return false }
+        let next: Set<u64> = Set.new()
+        for h in down.items_view() {
+            if s.menus.get_view(h) is .Some(m) {
+                for it in m.items.view_of() {
+                    if it.submenu != 0u64 { let _ = next.insert(it.submenu) }
+                }
+            }
+        }
+        down = move next
+        depth += 1u64
+    }
+    let up: Set<u64> = Set.new()
+    let _ = up.insert(parent)
+    while up.len() > 0u64 {
+        if depth > MENU_MAX_DEPTH { return false }
+        let next: Set<u64> = Set.new()
+        for h in s.menus.keys_view() {
+            if s.menus.get_view(h) is .Some(m) {
+                for it in m.items.view_of() {
+                    if up.contains(it.submenu) {
+                        let _ = next.insert(h)
+                        break
+                    }
+                }
+            }
+        }
+        up = move next
+        depth += 1u64
+    }
+    true
+}
+
+priv fn vec_insert_item(mut items: Vec<MenuItem>, pos0: u64, move val: MenuItem) {
+    let old = std.mem.replace(mut items, [])
+    let pos = min_u64(pos0, old.len())
+    let next: Vec<MenuItem> = Vec.with_capacity(old.len() + 1u64)
+    for i in 0u64..pos { next.push(clone_menu_item(old[i])) }
+    next.push(move val)
+    for i in pos..old.len() { next.push(clone_menu_item(old[i])) }
+    items = move next
+}
+
+priv fn vec_remove_item(mut items: Vec<MenuItem>, pos: u64) -> Option<MenuItem> {
+    if pos >= items.len() { return .None }
+    let old = std.mem.replace(mut items, [])
+    let removed = clone_menu_item(old[pos])
+    let next: Vec<MenuItem> = Vec.with_capacity(old.len() - 1u64)
+    for i in 0u64..old.len() {
+        if i != pos { next.push(clone_menu_item(old[i])) }
+    }
+    items = move next
+    .Some(move removed)
+}
+
+priv fn menu_change(
+    mut s: User32BState,
+    h: u64,
+    id: u32,
+    by_pos: bool,
+    insert: bool,
+    mask: u32,
+    move value: MenuItem,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let len0 = if s.menus.get_view(h) is .Some(m) { m.items.len() } else { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    let loc = match menu_find(s, h, id, by_pos) {
+        .Some(l) => l
+        .None => {
+            if insert { (h, len0) } else { return fail_bool(ERR_MENU_ITEM_NOT_FOUND) }
+        }
+    }
+    let owner = loc.0
+    let pos = loc.1
+    if (mask & MIIM_SUBMENU) != 0u32 && value.submenu != 0u64 && !menu_can_link(s, owner, value.submenu) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(menu) = s.menus.remove(owner) else { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    if insert {
+        while pos > 0u64 && menu.items[pos - 1u64].bitmap >= 1u64 && menu.items[pos - 1u64].bitmap <= 6u64 {
+            pos -= 1u64
+        }
+        let fresh = menu_item_default()
+        menu_item_update(mut fresh, mask, move value)
+        vec_insert_item(mut menu.items, pos, move fresh)
+    } else {
+        let .Some(existing) = vec_remove_item(mut menu.items, pos) else {
+            s.menus.insert(owner, move menu)
+            return fail_bool(ERR_MENU_ITEM_NOT_FOUND)
+        }
+        menu_item_update(mut existing, mask, move value)
+        vec_insert_item(mut menu.items, pos, move existing)
+    }
+    s.menus.insert(owner, move menu)
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+pub fn u32b_create_menu(mut s: User32BState) -> u64 { menu_create_raw(mut s, move menu_default()) }
+pub fn u32b_create_popup_menu(mut s: User32BState) -> u64 { menu_create_raw(mut s, move menu_default()) }
+
+pub fn u32b_is_menu(s: User32BState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s.menus.contains(h) { WIN32_TRUE } else { fail_bool(ERR_INVALID_MENU_HANDLE) }
+}
+
+pub fn u32b_destroy_menu(mut s: User32BState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_DELETE) { return WIN32_FALSE }
+    if !menu_destroy_raw(mut s, h) { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+pub fn menu_forget_window(mut s: User32BState, hwnd: u64) needs { User32BHost } {
+    if s.attached_menus.remove(hwnd) is .Some(m) { let _ = menu_destroy_raw(mut s, m) }
+    if s.system_menus.remove(hwnd) is .Some(m) { let _ = menu_destroy_raw(mut s, m) }
+    shared521_sync(mut s)
+}
+
+pub fn u32b_get_menu(s: User32BState, hwnd: u64) -> u64 {
+    s.attached_menus.get_cloned(hwnd) ?? 0u64
+}
+
+priv fn attach_menu_with_access(mut s: User32BState, hwnd: u64, h: u64, desired: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(win) = User32BHost.window_snapshot(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if (win.style & (WS_CHILD | WS_POPUP)) == WS_CHILD { return WIN32_FALSE }
+    if h != 0u64 && !check_menu_access(s, h, desired) { return WIN32_FALSE }
+    if h == 0u64 {
+        let _ = s.attached_menus.remove(hwnd)
+    } else if s.menus.contains(h) && !menu_is_sys_bar(s, h) {
+        s.attached_menus.insert(hwnd, h)
+    } else {
+        return fail_bool(ERR_INVALID_MENU_HANDLE)
+    }
+    WIN32_TRUE
+}
+
+pub fn attach_menu(mut s: User32BState, hwnd: u64, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    attach_menu_with_access(mut s, hwnd, h, MENU_ACCESS_QUERY)
+}
+
+pub fn u32b_set_menu(mut s: User32BState, hwnd: u64, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if attach_menu_with_access(mut s, hwnd, h, MENU_ACCESS_MODIFY) == WIN32_FALSE { return WIN32_FALSE }
+    u32b_draw_menu_bar(hwnd)
+}
+
+pub fn existing_system_menu(s: User32BState, hwnd: u64) -> u64 {
+    s.system_menus.get_cloned(hwnd) ?? 0u64
+}
+
+priv fn push_sys_item(mut menu: Menu, id: u32, label: str, bmp: u64) {
+    let it = menu_item_default()
+    it.id = id
+    it.kind = if id == 0u32 { MF_SEPARATOR } else { 0u32 }
+    it.state = if id == 0u32 { MF_DISABLED_MASK } else if id == 0xF060u32 { MF_DEFAULT } else { 0u32 }
+    it.text = if id != 0u32 { .Some(str_to_utf16(label)) } else { .None }
+    it.bitmap = bmp
+    menu.items.push(move it)
+}
+
+pub fn u32b_get_system_menu(mut s: User32BState, hwnd: u64, revert: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(win) = User32BHost.window_snapshot(hwnd) else { return fail_u64(ERR_INVALID_WINDOW_HANDLE) }
+    if win.destroying { return fail_u64(ERR_INVALID_WINDOW_HANDLE) }
+    if revert != 0i32 {
+        if s.system_menus.remove(hwnd) is .Some(old) { let _ = menu_destroy_raw(mut s, old) }
+        shared521_sync(mut s)
+        return 0u64
+    }
+    if s.system_menus.get_cloned(hwnd) is .Some(existing) { return existing }
+    if (win.style & WS_SYSMENU) == 0u32 { return 0u64 }
+    let menu = menu_default()
+    menu.style = 0x0400_0000u32
+    push_sys_item(mut menu, 0xF120u32, "&Restore", 9u64)
+    push_sys_item(mut menu, 0xF010u32, "&Move", 0u64)
+    push_sys_item(mut menu, 0xF000u32, "&Size", 0u64)
+    push_sys_item(mut menu, 0xF020u32, "Mi&nimize", 11u64)
+    push_sys_item(mut menu, 0xF030u32, "Ma&ximize", 10u64)
+    push_sys_item(mut menu, 0u32, "", 0u64)
+    push_sys_item(mut menu, 0xF060u32, "&Close\tAlt+F4", 8u64)
+    let h = menu_create_raw(mut s, move menu)
+    s.system_menus.insert(hwnd, h)
+    let pair = sys_menu_pair_create(mut s, h)
+    s.menu_bars.insert(hwnd, pair)
+    shared521_sync(mut s)
+    h
+}
+
+pub fn u32b_draw_menu_bar(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hwnd == 0u64 { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    if !User32BHost.window_set_pos(hwnd, flags) { return WIN32_FALSE }
+    bool_i32(User32BHost.window_invalidate_rect(hwnd, true))
+}
+
+pub fn u32b_get_sub_menu(s: User32BState, h: u64, pos: i32) -> u64 {
+    if menu_find(s, h, pos.cast_unsigned(), true) is .Some(loc) {
+        if s.menus.get_view(loc.0) is .Some(m) { return m.items[loc.1].submenu }
+    }
+    0u64
+}
+
+pub fn u32b_get_menu_index(s: User32BState, h: u64, submenu: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_QUERY) { return std.u32.MAX }
+    if submenu == 0u64 { return std.u32.MAX }
+    if !check_menu_access(s, submenu, MENU_ACCESS_QUERY) { return std.u32.MAX }
+    let .Some(menu) = s.menus.get_view(h) else {
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        return std.u32.MAX
+    }
+    if !s.menus.contains(submenu) { return std.u32.MAX }
+    for i in 0u64..menu.items.len() {
+        if menu.items[i].submenu == submenu { return i.to_u32() }
+    }
+    std.u32.MAX
+}
+
+pub fn set_menu_flag_rtl(mut s: User32BState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_MODIFY) { return WIN32_FALSE }
+    let .Some(menu) = s.menus.remove(h) else { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    menu.rtl = true
+    s.menus.insert(h, move menu)
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+pub fn u32b_get_menu_item_count(s: User32BState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s.menus.get_view(h) is .Some(m) { return m.items.len().to_i32() }
+    set_last_error(ERR_INVALID_MENU_HANDLE)
+    -1i32
+}
+
+pub fn u32b_get_menu_item_id(s: User32BState, h: u64, pos: i32) -> u32 {
+    if menu_find(s, h, pos.cast_unsigned(), true) is .Some(loc) {
+        if s.menus.get_view(loc.0) is .Some(m) {
+            if m.items[loc.1].submenu == 0u64 { return m.items[loc.1].id }
+        }
+    }
+    std.u32.MAX
+}
+
+pub fn u32b_get_menu_state(_s: User32BState, h: u64, id: u32, flags: u32) -> u32 {
+    let .Some(loc) = menu_find(_s, h, id, (flags & MF_BYPOSITION) != 0u32) else { return std.u32.MAX }
+    let .Some(m) = _s.menus.get_view(loc.0) else { return std.u32.MAX }
+    let state = m.items[loc.1].state | m.items[loc.1].kind
+    let sub = m.items[loc.1].submenu
+    if sub == 0u64 { return state }
+    let .Some(sm) = _s.menus.get_view(sub) else { return std.u32.MAX }
+    (sm.items.len().to_u32() << 8u32) | ((state | MF_POPUP) & 0xFFu32)
+}
+
+priv fn menu_read_caption(text_va: u64, wide: bool) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if text_va == 0u64 { return .Ok(.None) }
+    let max_u: u64 = 1u64 << 20u64
+    let cap: Option<Vec<u16>> = if wide {
+        guest_wide_units(text_va, max_u)
+    } else if guest_text(text_va, true, max_u) is .Some(st) {
+        .Some(str_to_utf16(st))
+    } else {
+        .None
+    }
+    if cap is .Some(u) { return .Ok(.Some(move u)) }
+    set_last_error(ERR_NOACCESS)
+    .Err(())
+}
+
+priv fn menu_legacy(mut s: User32BState, h: u64, pos: u32, flags0: u32, id: u64, text_va: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let flags = flags0
+    let mask = MIIM_STATE | MIIM_ID | MIIM_FTYPE
+    let item = menu_item_default()
+    item.id = (id & 0xFFFF_FFFFu64).to_u32()
+    if (flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR)) == 0u32 {
+        mask = mask | MIIM_STRING | MIIM_BITMAP
+        let .Ok(label) = menu_read_caption(text_va, wide) else { return WIN32_FALSE }
+        if label is .Some(u) {
+            if !u.is_empty() && u[0u64] == 8u16 {
+                flags = flags | MF_RIGHTJUSTIFY
+                let trimmed: Vec<u16> = Vec.with_capacity(u.len() - 1u64)
+                for i in 1u64..u.len() { trimmed.push(u[i]) }
+                item.text = .Some(move trimmed)
+            } else {
+                item.text = .Some(move u)
+            }
+        } else {
+            flags = flags | MF_SEPARATOR
+        }
+    } else if (flags & MF_BITMAP) != 0u32 {
+        mask = mask | MIIM_BITMAP | MIIM_STRING
+        item.bitmap = text_va
+    }
+    if (flags & MF_OWNERDRAW) != 0u32 {
+        mask = mask | MIIM_DATA
+        item.data = text_va
+    }
+    if insert { mask = mask | MIIM_CHECKMARKS }
+    if (flags & MF_SEPARATOR) != 0u32 { flags = flags | MF_DISABLED_MASK }
+    item.kind = flags
+    item.state = flags & (MF_DEFAULT ^ 0xFFFF_FFFFu32)
+    if (flags & MF_POPUP) != 0u32 && s.menus.contains(id) {
+        mask = mask | MIIM_SUBMENU
+        item.submenu = id
+    }
+    let req = if insert { MENU_ACCESS_INSERT } else { menu_item_info_access_mask(mask, item.state) }
+    if !check_menu_access(s, h, req) { return WIN32_FALSE }
+    if (mask & MIIM_SUBMENU) != 0u32 && item.submenu != 0u64 && !check_menu_access(s, item.submenu, MENU_ACCESS_INSERT) {
+        return WIN32_FALSE
+    }
+    menu_change(mut s, h, pos, (flags & MF_BYPOSITION) != 0u32, insert, mask, move item)
+}
+
+pub fn u32b_append_menu_w(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, std.u32.MAX, flags | MF_BYPOSITION, id, text, true, true)
+}
+pub fn u32b_append_menu_a(mut s: User32BState, h: u64, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, std.u32.MAX, flags | MF_BYPOSITION, id, text, false, true)
+}
+pub fn u32b_insert_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, pos, flags, id, text, true, true)
+}
+pub fn u32b_insert_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, pos, flags, id, text, false, true)
+}
+pub fn u32b_modify_menu_w(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, pos, flags, id, text, true, false)
+}
+pub fn u32b_modify_menu_a(mut s: User32BState, h: u64, pos: u32, flags: u32, id: u64, text: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_legacy(mut s, h, pos, flags, id, text, false, false)
+}
+
+priv fn menu_change_old(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if (flags & 0x100u32) != 0u32 {
+        menu_legacy(mut s, h, std.u32.MAX, (flags & (0x100u32 ^ 0xFFFF_FFFFu32)) | MF_BYPOSITION, id.to_u64(), data, wide, true)
+    } else if (flags & 0x200u32) != 0u32 {
+        u32b_delete_menu(mut s, h, pos, flags & (0x200u32 ^ 0xFFFF_FFFFu32))
+    } else if (flags & 0x80u32) != 0u32 {
+        menu_legacy(mut s, h, pos, flags & (0x80u32 ^ 0xFFFF_FFFFu32), id.to_u64(), data, wide, false)
+    } else if (flags & 0x1000u32) != 0u32 {
+        u32b_remove_menu(mut s, h, if (flags & MF_BYPOSITION) != 0u32 { pos } else { id }, flags & (0x1000u32 ^ 0xFFFF_FFFFu32))
+    } else {
+        menu_legacy(mut s, h, pos, flags, id.to_u64(), data, wide, true)
+    }
+}
+pub fn u32b_change_menu_a(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_change_old(mut s, h, pos, data, id, flags, false)
+}
+pub fn u32b_change_menu_w(mut s: User32BState, h: u64, pos: u32, data: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_change_old(mut s, h, pos, data, id, flags, true)
+}
+
+priv fn menu_remove_impl(mut s: User32BState, h: u64, id: u32, flags: u32, destroy: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_DELETE) { return WIN32_FALSE }
+    let .Some(loc) = menu_find(s, h, id, (flags & MF_BYPOSITION) != 0u32) else { return WIN32_FALSE }
+    let .Some(menu) = s.menus.remove(loc.0) else { return WIN32_FALSE }
+    let .Some(item) = vec_remove_item(mut menu.items, loc.1) else {
+        s.menus.insert(loc.0, move menu)
+        return WIN32_FALSE
+    }
+    s.menus.insert(loc.0, move menu)
+    if destroy && item.submenu != 0u64 { let _ = menu_destroy_raw(mut s, item.submenu) }
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+pub fn u32b_remove_menu(mut s: User32BState, h: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_remove_impl(mut s, h, id, flags, false)
+}
+pub fn u32b_delete_menu(mut s: User32BState, h: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_remove_impl(mut s, h, id, flags, true)
+}
+
+priv fn menu_update_state(mut s: User32BState, h: u64, id: u32, flags: u32, mask: u32, access: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, access) { return std.u32.MAX }
+    let .Some(loc) = menu_find(s, h, id, (flags & MF_BYPOSITION) != 0u32) else { return std.u32.MAX }
+    let .Some(menu) = s.menus.remove(loc.0) else { return std.u32.MAX }
+    let old = menu.items[loc.1].state & mask
+    menu.items[loc.1].state = (menu.items[loc.1].state & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+    s.menus.insert(loc.0, move menu)
+    shared521_sync(mut s)
+    old
+}
+pub fn u32b_enable_menu_item(mut s: User32BState, h: u64, id: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_update_state(mut s, h, id, flags, MF_DISABLED_MASK, MENU_ACCESS_ENABLE).cast_signed()
+}
+pub fn u32b_check_menu_item(mut s: User32BState, h: u64, id: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_update_state(mut s, h, id, flags, MF_CHECKED, MENU_ACCESS_CHECK)
+}
+
+pub fn u32b_check_menu_radio_item(mut s: User32BState, h: u64, first: u32, last: u32, check: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_MODIFY | MENU_ACCESS_CHECK) { return WIN32_FALSE }
+    let by_pos = (flags & MF_BYPOSITION) != 0u32
+    let cset: Set<u32> = Set.new()
+    if by_pos {
+        let .Some(m) = s.menus.get_view(h) else { return WIN32_FALSE }
+        for i in 0u64..m.items.len() {
+            let id = i.to_u32()
+            if id >= first && id <= last { let _ = cset.insert(id) }
+        }
+    } else {
+        let desc = menu_descendants(s, h)
+        for k in desc.items_view() {
+            if s.menus.get_view(k) is .Some(m) {
+                for it in m.items.view_of() {
+                    if it.id >= first && it.id <= last { let _ = cset.insert(it.id) }
+                }
+            }
+        }
+    }
+    let candidates: Vec<u32> = []
+    for id in cset.items_view() { candidates.push(id) }
+    candidates.sort()
+    let group: Option<u64> = .None
+    let done = WIN32_FALSE
+    for id in candidates {
+        let .Some(loc) = menu_find(s, h, id, by_pos) else { continue }
+        let owner = loc.0
+        let index = loc.1
+        if group is .Some(g) {
+            if g != owner { continue }
+        } else {
+            group = .Some(owner)
+        }
+        let .Some(menu) = s.menus.remove(owner) else { continue }
+        if menu.items[index].kind != MF_SEPARATOR {
+            if id == check {
+                menu.items[index].kind = menu.items[index].kind | MF_RADIOCHECK
+                menu.items[index].state = menu.items[index].state | MF_CHECKED
+                done = WIN32_TRUE
+            } else {
+                menu.items[index].state = menu.items[index].state & (MF_CHECKED ^ 0xFFFF_FFFFu32)
+            }
+        }
+        s.menus.insert(owner, move menu)
+    }
+    shared521_sync(mut s)
+    done
+}
+
+pub fn u32b_set_menu_default_item(mut s: User32BState, h: u64, id: u32, by_pos: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_DEFAULT) { return WIN32_FALSE }
+    let .Some(menu) = s.menus.remove(h) else { return WIN32_FALSE }
+    let found = id == std.u32.MAX
+    for i in 0u64..menu.items.len() {
+        menu.items[i].state = menu.items[i].state & (MF_DEFAULT ^ 0xFFFF_FFFFu32)
+        let key = if by_pos != 0u32 { i.to_u32() } else { menu.items[i].id }
+        if id != std.u32.MAX && id == key {
+            menu.items[i].state = menu.items[i].state | MF_DEFAULT
+            found = true
+        }
+    }
+    s.menus.insert(h, move menu)
+    shared521_sync(mut s)
+    bool_i32(found)
+}
+
+pub fn u32b_get_menu_default_item(s: User32BState, h: u64, by_pos: u32, flags: u32) -> u32 {
+    let current = h
+    let result = std.u32.MAX
+    while s.menus.get_view(current) is .Some(menu) {
+        let found: Option<u64> = .None
+        for i in 0u64..menu.items.len() {
+            if (menu.items[i].state & MF_DEFAULT) != 0u32 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = found else { break }
+        if (flags & 1u32) == 0u32 && (menu.items[i].state & MF_DISABLED_MASK) != 0u32 { break }
+        result = if by_pos != 0u32 { i.to_u32() } else { menu.items[i].id }
+        if (flags & 2u32) == 0u32 || menu.items[i].submenu == 0u64 { break }
+        current = menu.items[i].submenu
+    }
+    result
+}
+
+pub fn u32b_get_menu_check_mark_dimensions(s: User32BState) -> u32 needs { User32BHost } {
+    (u32b_get_system_metrics(s, 71i32).cast_unsigned() & 0xFFFFu32) | (u32b_get_system_metrics(s, 72i32).cast_unsigned() << 16u32)
+}
+
+priv fn valid_menu_bitmap(h: u64) -> bool needs { User32BHost } {
+    h == 0u64 || User32BHost.gdi_get_object_type(h) == 7u32
+}
+
+pub fn u32b_set_menu_item_bitmaps(mut s: User32BState, h: u64, pos: u32, flags: u32, unchecked: u64, checked: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !valid_menu_bitmap(unchecked) || !valid_menu_bitmap(checked) { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !check_menu_access(s, h, MENU_ACCESS_MODIFY) { return WIN32_FALSE }
+    let .Some(loc) = menu_find(s, h, pos, (flags & MF_BYPOSITION) != 0u32) else { return WIN32_FALSE }
+    let .Some(menu) = s.menus.remove(loc.0) else { return WIN32_FALSE }
+    menu.items[loc.1].unchecked = unchecked
+    menu.items[loc.1].checked = checked
+    s.menus.insert(loc.0, move menu)
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+priv fn menu_struct_size(info: u64, s0: u32, s1: u32, output: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if info == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    if !guest_valid(info, 4u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return .None
+    }
+    let .Some(sz) = rd_u32(info) else {
+        set_last_error(ERR_NOACCESS)
+        return .None
+    }
+    if sz != s0 && sz != s1 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    if !guest_valid(info, sz.to_u64(), output) {
+        set_last_error(ERR_NOACCESS)
+        return .None
+    }
+    .Some(sz)
+}
+
+priv fn menu_item_header(info: u64, output: bool) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(sz) = menu_struct_size(info, 72u32, 80u32, output) else { return .None }
+    let mask = rd_u32(info + 4u64) ?? 0u32
+    if (mask & MIIM_TYPE) != 0u32 && (mask & (MIIM_FTYPE | MIIM_BITMAP | MIIM_STRING)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    .Some((sz, mask))
+}
+
+priv fn menu_set_item(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool, insert: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(hdr) = menu_item_header(info, false) else { return WIN32_FALSE }
+    let sz = hdr.0
+    let mask = hdr.1
+    let item = menu_item_default()
+    if (mask & (MIIM_FTYPE | MIIM_TYPE)) != 0u32 {
+        item.kind = rd_u32(info + 8u64) ?? 0u32
+        if (mask & MIIM_FTYPE) != 0u32 && (item.kind & MF_BITMAP) != 0u32 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    }
+    if (mask & MIIM_STATE) != 0u32 { item.state = rd_u32(info + 12u64) ?? 0u32 }
+    if (mask & MIIM_ID) != 0u32 { item.id = rd_u32(info + 16u64) ?? 0u32 }
+    if (mask & MIIM_SUBMENU) != 0u32 { item.submenu = rd_u64(info + 24u64) ?? 0u64 }
+    if (mask & MIIM_CHECKMARKS) != 0u32 {
+        item.checked = rd_u64(info + 32u64) ?? 0u64
+        item.unchecked = rd_u64(info + 40u64) ?? 0u64
+        if !insert && (!valid_menu_bitmap(item.checked) || !valid_menu_bitmap(item.unchecked)) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+    }
+    if (mask & MIIM_DATA) != 0u32 { item.data = rd_u64(info + 48u64) ?? 0u64 }
+    if (mask & MIIM_BITMAP) != 0u32 && sz >= 80u32 { item.bitmap = rd_u64(info + 72u64) ?? 0u64 }
+    if (mask & MIIM_TYPE) != 0u32 {
+        mask = mask | MIIM_FTYPE
+        if (item.kind & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR)) == 0u32 {
+            mask = mask | MIIM_STRING
+        } else if (item.kind & MF_BITMAP) != 0u32 {
+            mask = mask | MIIM_BITMAP
+            item.bitmap = (rd_u64(info + 56u64) ?? 0u64) & 0xFFFFu64
+        }
+    }
+    if (mask & MIIM_STRING) != 0u32 {
+        let .Ok(label) = menu_read_caption(rd_u64(info + 56u64) ?? 0u64, wide) else { return WIN32_FALSE }
+        item.text = move label
+    }
+    let req = if insert { MENU_ACCESS_INSERT } else { menu_item_info_access_mask(mask, item.state) }
+    if !check_menu_access(s, h, req) { return WIN32_FALSE }
+    if (mask & MIIM_SUBMENU) != 0u32 && item.submenu != 0u64 && !check_menu_access(s, item.submenu, MENU_ACCESS_INSERT) {
+        return WIN32_FALSE
+    }
+    menu_change(mut s, h, id, by_pos != 0i32, insert, mask, move item)
+}
+
+pub fn u32b_insert_menu_item_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_set_item(mut s, h, id, by_pos, info, true, true)
+}
+pub fn u32b_insert_menu_item_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_set_item(mut s, h, id, by_pos, info, false, true)
+}
+pub fn u32b_set_menu_item_info_w(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_set_item(mut s, h, id, by_pos, info, true, false)
+}
+pub fn u32b_set_menu_item_info_a(mut s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_set_item(mut s, h, id, by_pos, info, false, false)
+}
+
+priv fn menu_copy_caption(text: [u16], out: u64, count: u64, wide: bool) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !wide {
+        let utf8 = utf16_to_str_lossy(text)
+        if out == 0u64 || count == 0u64 { return .Some(utf8.len().to_u32()) }
+        let n = utf8.floor_char_boundary(min_u64(utf8.len(), count - 1u64))
+        if !guest_valid(out, n + 1u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return .None
+        }
+        let raw = std.bytes.of_str(utf8)
+        for i in 0u64..n { let _ = wr_u8(out + i, raw[i]) }
+        let _ = wr_u8(out + n, 0u8)
+        return .Some(n.to_u32())
+    }
+    if out == 0u64 || count == 0u64 { return .Some(text.len().to_u32()) }
+    let n = min_u64(text.len(), count - 1u64)
+    if !guest_valid(out, (n + 1u64) * 2u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return .None
+    }
+    for i in 0u64..n { let _ = wr_u16(out + i * 2u64, text[i]) }
+    let _ = wr_u16(out + n * 2u64, 0u16)
+    .Some(n.to_u32())
+}
+
+priv fn menu_get_item_info(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(hdr) = menu_item_header(info, true) else { return WIN32_FALSE }
+    let sz = hdr.0
+    let mask = hdr.1
+    let .Some(item) = menu_get_item_cloned(s, h, id, by_pos != 0i32) else { return fail_bool(ERR_MENU_ITEM_NOT_FOUND) }
+    let kind = item.kind
+    let bmp_s = item.bitmap.cast_signed()
+    if item.bitmap != 0u64 && (bmp_s < -1i64 || bmp_s >= 12i64) { kind = kind | MF_BITMAP }
+    let special = (kind & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR)) != 0u32
+    if (mask & MIIM_STRING) != 0u32 || ((mask & MIIM_TYPE) != 0u32 && !special) {
+        let out = rd_u64(info + 56u64) ?? 0u64
+        let count = if out == 0u64 { 0u64 } else { (rd_u32(info + 64u64) ?? 0u32).to_u64() }
+        let empty: [u16] = []
+        let n_opt = if item.text is .Some(t) { menu_copy_caption(t.view_of(), out, count, wide) } else { menu_copy_caption(empty, out, count, wide) }
+        let .Some(n) = n_opt else { return WIN32_FALSE }
+        let _ = wr_u32(info + 64u64, n)
+    }
+    if (mask & MIIM_TYPE) != 0u32 {
+        let _ = wr_u32(info + 8u64, kind)
+        if special {
+            let _ = wr_u64(info + 56u64, if (kind & MF_BITMAP) != 0u32 { item.bitmap } else { 0u64 })
+            let _ = wr_u32(info + 64u64, 0u32)
+        }
+    }
+    if (mask & MIIM_FTYPE) != 0u32 { let _ = wr_u32(info + 8u64, item.kind) }
+    if (mask & MIIM_STATE) != 0u32 { let _ = wr_u32(info + 12u64, item.state) }
+    if (mask & MIIM_ID) != 0u32 { let _ = wr_u32(info + 16u64, item.id) }
+    let _ = wr_u64(info + 24u64, if (mask & MIIM_SUBMENU) != 0u32 { item.submenu } else { 0u64 })
+    if (mask & MIIM_CHECKMARKS) != 0u32 {
+        let _ = wr_u64(info + 32u64, item.checked)
+        let _ = wr_u64(info + 40u64, item.unchecked)
+    }
+    if (mask & MIIM_DATA) != 0u32 { let _ = wr_u64(info + 48u64, item.data) }
+    if (mask & (MIIM_BITMAP | MIIM_TYPE)) != 0u32 && sz >= 80u32 { let _ = wr_u64(info + 72u64, item.bitmap) }
+    WIN32_TRUE
+}
+
+pub fn u32b_get_menu_item_info_w(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_get_item_info(s, h, id, by_pos, info, true)
+}
+pub fn u32b_get_menu_item_info_a(s: User32BState, h: u64, id: u32, by_pos: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_get_item_info(s, h, id, by_pos, info, false)
+}
+
+priv fn menu_get_string(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(item) = menu_get_item_cloned(s, h, id, (flags & MF_BYPOSITION) != 0u32) else { return fail_bool(ERR_MENU_ITEM_NOT_FOUND) }
+    let cap: u64 = if count <= 0i32 { 0u64 } else { count.to_u64() }
+    let empty: [u16] = []
+    let n = if item.text is .Some(t) { menu_copy_caption(t.view_of(), out, cap, wide) } else { menu_copy_caption(empty, out, cap, wide) }
+    (n ?? 0u32).to_i32()
+}
+pub fn u32b_get_menu_string_w(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_get_string(s, h, id, out, count, flags, true)
+}
+pub fn u32b_get_menu_string_a(s: User32BState, h: u64, id: u32, out: u64, count: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_get_string(s, h, id, out, count, flags, false)
+}
+
+pub fn u32b_get_menu_info(s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if menu_struct_size(p, 40u32, 40u32, true).is_none() { return WIN32_FALSE }
+    let .Some(menu) = s.menus.get_view(h) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let mask = rd_u32(p + 4u64) ?? 0u32
+    if (mask & 1u32) != 0u32 { let _ = wr_u32(p + 12u64, menu.max_height) }
+    if (mask & 2u32) != 0u32 { let _ = wr_u64(p + 16u64, menu.background) }
+    if (mask & 4u32) != 0u32 { let _ = wr_u32(p + 24u64, menu.help_id) }
+    if (mask & 8u32) != 0u32 { let _ = wr_u64(p + 32u64, menu.data) }
+    if (mask & 16u32) != 0u32 { let _ = wr_u32(p + 8u64, menu.style) }
+    WIN32_TRUE
+}
+
+pub fn u32b_set_menu_info(mut s: User32BState, h: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if menu_struct_size(p, 40u32, 40u32, false).is_none() { return WIN32_FALSE }
+    let mask = rd_u32(p + 4u64) ?? 0u32
+    let req = if (mask & 8u32) != 0u32 { MENU_ACCESS_DATA } else { MENU_ACCESS_MODIFY }
+    if !check_menu_access(s, h, req) { return WIN32_FALSE }
+    if !s.menus.contains(h) { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    let style = rd_u32(p + 8u64) ?? 0u32
+    let max_h = rd_u32(p + 12u64) ?? 0u32
+    let bg = rd_u64(p + 16u64) ?? 0u64
+    let help = rd_u32(p + 24u64) ?? 0u32
+    let data = rd_u64(p + 32u64) ?? 0u64
+    let targets: Vec<u64> = []
+    if (mask & 0x8000_0000u32) != 0u32 {
+        let d = menu_descendants(s, h)
+        for k in d.items_view() { targets.push(k) }
+    } else {
+        targets.push(h)
+    }
+    for t in targets {
+        let .Some(menu) = s.menus.remove(t) else { continue }
+        if (mask & 1u32) != 0u32 { menu.max_height = max_h }
+        if (mask & 2u32) != 0u32 { menu.background = bg }
+        if (mask & 4u32) != 0u32 { menu.help_id = help }
+        if (mask & 8u32) != 0u32 { menu.data = data }
+        if (mask & 16u32) != 0u32 { menu.style = style }
+        s.menus.insert(t, move menu)
+    }
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+pub fn u32b_get_menu_context_help_id(s: User32BState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if s.menus.get_view(h) is .Some(m) { return m.help_id }
+    set_last_error(ERR_INVALID_PARAMETER)
+    0u32
+}
+
+pub fn u32b_set_menu_context_help_id(mut s: User32BState, h: u64, help: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !check_menu_access(s, h, MENU_ACCESS_MODIFY) { return WIN32_FALSE }
+    let .Some(menu) = s.menus.remove(h) else { return fail_bool(ERR_INVALID_MENU_HANDLE) }
+    menu.help_id = help
+    s.menus.insert(h, move menu)
+    shared521_sync(mut s)
+    WIN32_TRUE
+}
+
+priv struct MenuTemplateEntry {
+    item: MenuItem
+    child_idx: Option<u64>
+}
+
+priv struct MenuTemplateNode {
+    help: u32
+    entries: Vec<MenuTemplateEntry>
+}
+
+priv fn parse_menu_template(
+    mut cur: TemplateCursor,
+    extended: bool,
+    help: u32,
+    depth: u64,
+    mut nodes: Vec<MenuTemplateNode>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if depth > MENU_MAX_DEPTH { return .None }
+    let entries: Vec<MenuTemplateEntry> = []
+    loop {
+        let kind: u32 = 0u32
+        let state: u32 = 0u32
+        let id: u32 = 0u32
+        let popup = false
+        let end = false
+        if extended {
+            let .Some(k) = cur.read_u32() else { return .None }
+            let .Some(st) = cur.read_u32() else { return .None }
+            let .Some(i) = cur.read_u32() else { return .None }
+            let .Some(fl) = cur.read_u16() else { return .None }
+            kind = k
+            state = st
+            id = i
+            popup = (fl & 1u16) != 0u16
+            end = (fl & 0x80u16) != 0u16
+        } else {
+            let .Some(fl16) = cur.read_u16() else { return .None }
+            let fl = fl16.to_u32()
+            popup = (fl & MF_POPUP) != 0u32
+            id = if popup { 0u32 } else { (cur.read_u16() ?? return .None).to_u32() }
+            kind = fl
+            state = fl & ((0x80u32 | MF_DEFAULT) ^ 0xFFFF_FFFFu32)
+            end = (fl & 0x80u32) != 0u32
+        }
+        let .Some(label0) = cur.read_wide_z() else { return .None }
+        let label = move label0
+        if extended && !cur.align_dword() { return .None }
+        let child_idx: Option<u64> = if popup {
+            let ch = if extended {
+                let .Some(v) = cur.read_u32() else { return .None }
+                v
+            } else {
+                0u32
+            }
+            let .Some(ci) = parse_menu_template(mut cur, extended, ch, depth + 1u64, mut nodes) else { return .None }
+            .Some(ci)
+        } else {
+            .None
+        }
+        if !popup && label.is_empty() { kind = kind | MF_SEPARATOR }
+        if !extended {
+            if (kind & MF_SEPARATOR) != 0u32 { state = state | MF_DISABLED_MASK }
+            if !label.is_empty() && label[0u64] == 8u16 {
+                let trimmed: Vec<u16> = Vec.with_capacity(label.len() - 1u64)
+                for i in 1u64..label.len() { trimmed.push(label[i]) }
+                label = move trimmed
+                kind = kind | MF_RIGHTJUSTIFY
+            }
+        }
+        let it = menu_item_default()
+        it.kind = kind & MENU_ITEM_TYPES
+        it.state = state & MENU_ITEM_STATES
+        it.id = id
+        it.text = if (kind & MF_SEPARATOR) == 0u32 { .Some(move label) } else { .None }
+        entries.push(MenuTemplateEntry { item: move it, child_idx })
+        if end {
+            let my_idx = nodes.len()
+            nodes.push(MenuTemplateNode { help, entries: move entries })
+            return .Some(my_idx)
+        }
+    }
+}
+
+priv fn menu_from_template(mut s: User32BState, data: u64, size: Option<u64>) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if data == 0u64 { return fail_u64(ERR_INVALID_DATA) }
+    let cur = TemplateCursor.new(data, size)
+    let .Some(version) = cur.read_u16() else { return fail_u64(ERR_INVALID_DATA) }
+    if version > 1u16 { return fail_u64(ERR_INVALID_DATA) }
+    let .Some(off16) = cur.read_u16() else { return fail_u64(ERR_INVALID_DATA) }
+    let offset = off16.to_u64()
+    let help: u32 = 0u32
+    if version == 1u16 {
+        if offset < 4u64 { return fail_u64(ERR_INVALID_DATA) }
+        let .Some(v) = cur.read_u32() else { return fail_u64(ERR_INVALID_DATA) }
+        help = v
+        if !cur.skip(offset - 4u64) { return fail_u64(ERR_INVALID_DATA) }
+    } else if !cur.skip(offset) {
+        return fail_u64(ERR_INVALID_DATA)
+    }
+    let extended = version == 1u16
+    let nodes: Vec<MenuTemplateNode> = []
+    let .Some(root_idx) = parse_menu_template(mut cur, extended, help, 1u64, mut nodes) else {
+        return fail_u64(ERR_INVALID_DATA)
+    }
+    // Nodes were pushed post-order so every child precedes its parent.
+    let handles: Vec<u64> = Vec.with_capacity(nodes.len())
+    for ni in 0u64..nodes.len() {
+        let menu = menu_default()
+        menu.help_id = nodes[ni].help
+        for ei in 0u64..nodes[ni].entries.len() {
+            let it = clone_menu_item(nodes[ni].entries[ei].item)
+            if nodes[ni].entries[ei].child_idx is .Some(ci) {
+                let sub_h = handles[ci]
+                it.submenu = sub_h
+                if !extended { it.id = (sub_h & 0xFFFF_FFFFu64).to_u32() }
+            }
+            menu.items.push(move it)
+        }
+        handles.push(menu_create_raw(mut s, move menu))
+    }
+    handles[root_idx]
+}
+
+pub fn u32b_load_menu_indirect_w(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_from_template(mut s, tmpl, .None)
+}
+pub fn u32b_load_menu_indirect_a(mut s: User32BState, tmpl: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    menu_from_template(mut s, tmpl, .None)
+}
+pub fn u32b_load_menu_w(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(rv) = ui_resource(instance, name, true, 4u32) else { return 0u64 }
+    menu_from_template(mut s, rv.ptr, .Some(rv.size))
+}
+pub fn u32b_load_menu_a(mut s: User32BState, instance: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(rv) = ui_resource(instance, name, false, 4u32) else { return 0u64 }
+    menu_from_template(mut s, rv.ptr, .Some(rv.size))
+}
+
+pub fn menu_accelerator_target(s: User32BState, h: u64, cmd: u32) -> Option<(u64, u64)> {
+    let .Some(loc) = menu_find(s, h, cmd, false) else { return .None }
+    let owner = loc.0
+    if owner == h { return .Some((owner, 0u64)) }
+    let desc = menu_descendants(s, h)
+    for parent in desc.items_view() {
+        if s.menus.get_view(parent) is .Some(m) {
+            for i in 0u64..m.items.len() {
+                if m.items[i].submenu == owner { return .Some((owner, i)) }
+            }
+        }
+    }
+    .None
+}

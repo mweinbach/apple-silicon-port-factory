@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Per-HMENU and per-HWND message capability security descriptors and
+// desktop-relative system menu projection. Ported from
+// crates/win32-rt/src/user32/misc/menu/{cap384,shared521}.rs.
+
+namespace win32_user32_b
+
+priv const MENU_GENERIC_READ: u32 = 0x0002_0007u32
+priv const MENU_GENERIC_WRITE: u32 = 0x0002_0FF8u32
+priv const MENU_GENERIC_EXECUTE: u32 = 0x0002_0000u32
+priv const MENU_GENERIC_ALL: u32 = 0x001F_0FFFu32
+
+pub const MENU_ACCESS_QUERY: u32 = 0x0001u32
+pub const MENU_ACCESS_BAR_INFO: u32 = 0x0005u32
+pub const MENU_ACCESS_INSERT: u32 = 0x0010u32
+pub const MENU_ACCESS_DELETE: u32 = 0x0020u32
+pub const MENU_ACCESS_MODIFY: u32 = 0x0040u32
+pub const MENU_ACCESS_ENABLE: u32 = 0x0080u32
+pub const MENU_ACCESS_CHECK: u32 = 0x0100u32
+pub const MENU_ACCESS_DEFAULT: u32 = 0x0200u32
+pub const MENU_ACCESS_DATA: u32 = 0x0400u32
+pub const MENU_ACCESS_SUBMENU: u32 = 0x0800u32
+
+priv const GENERIC_READ_WRITE: u32 = 0xC000_0000u32
+priv const MENU_SACL_MASK: u32 = 0x7u32
+priv const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1u32
+priv const MAX_ACL_BYTES: u64 = 0xFFFCu64
+priv const MAX_CAPABILITY_ACES: u64 = 512u64
+priv const MESSAGE_ACCESS: u32 = 0x0001_0001u32
+priv const MESSAGE_GENERIC_ALL: u32 = 0x001F_0001u32
+priv const MAX_MESSAGE_DESCRIPTORS: u64 = 128u64
+
+priv const PLACEHOLDER_OWNER_SID: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8]
+priv const SID_ANONYMOUS_LOGON: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 7u8, 0u8, 0u8, 0u8]
+
+pub struct AllowAce {
+    pub mask: u32
+    pub sid: Vec<u8>
+}
+
+pub struct MenuSecurity {
+    pub dacl: Vec<AllowAce>
+    pub integrity_rid: u32
+    pub sacl_mask: u32
+}
+
+pub fn clone_menu_security(sec: MenuSecurity) -> MenuSecurity {
+    let dacl: Vec<AllowAce> = Vec.with_capacity(sec.dacl.len())
+    for ace in sec.dacl.view_of() {
+        dacl.push(AllowAce { mask: ace.mask, sid: clone_u8_vec(ace.sid.view_of()) })
+    }
+    MenuSecurity { dacl: move dacl, integrity_rid: sec.integrity_rid, sacl_mask: sec.sacl_mask }
+}
+
+priv fn build_well_known_sid(authority: u8, subs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + subs.len() * 4u64)
+    out.push(1u8)
+    out.push(subs.len().to_u8())
+    for _ in 0u64..5u64 { out.push(0u8) }
+    out.push(authority)
+    for sub in subs { out.push_u32_le(sub) }
+    move out
+}
+
+priv fn map_generic_menu(mask0: u32) -> u32 {
+    let mask = mask0
+    if (mask & 0x8000_0000u32) != 0u32 { mask = mask | MENU_GENERIC_READ }
+    if (mask & 0x4000_0000u32) != 0u32 { mask = mask | MENU_GENERIC_WRITE }
+    if (mask & 0x2000_0000u32) != 0u32 { mask = mask | MENU_GENERIC_EXECUTE }
+    if (mask & 0x1000_0000u32) != 0u32 { mask = mask | MENU_GENERIC_ALL }
+    mask & 0x0CFF_FFFFu32
+}
+
+priv fn capture_sid(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if sid_va <= 0xFFFFu64 || (sid_va & 3u64) != 0u64 { return .None }
+    if !guest_valid(sid_va, 8u64, false) { return .None }
+    let .Some(head) = rd_bytes(sid_va, 8u64) else { return .None }
+    if head[0u64] != 1u8 || head[1u64] > 15u8 { return .None }
+    let len = 8u64 + head[1u64].to_u64() * 4u64
+    if !guest_valid(sid_va, len, false) { return .None }
+    let .Some(bytes) = rd_bytes(sid_va, len) else { return .None }
+    for i in 0u64..8u64 {
+        if bytes[i] != head[i] { return .None }
+    }
+    .Some(move bytes)
+}
+
+priv fn menu_sec_from_primary(id: PrimaryTokenIdentity, all: u32) -> MenuSecurity {
+    let dacl: Vec<AllowAce> = []
+    let s_admin: [u32; 2] = [32u32, 544u32]
+    dacl.push(AllowAce { mask: all, sid: build_well_known_sid(5u8, s_admin) })
+    let s_sys: [u32; 1] = [18u32]
+    dacl.push(AllowAce { mask: all, sid: build_well_known_sid(5u8, s_sys) })
+    dacl.push(AllowAce { mask: all, sid: clone_u8_vec(id.user_sid.view_of()) })
+    let s_wm: [u32; 3] = [0x5Au32, 0u32, id.session_id]
+    dacl.push(AllowAce { mask: all, sid: build_well_known_sid(5u8, s_wm) })
+    if id.app_container_sid is .Some(app) {
+        dacl.push(AllowAce { mask: all, sid: clone_u8_vec(app.view_of()) })
+    }
+    if id.logon_sid is .Some(logon) {
+        dacl.push(AllowAce { mask: GENERIC_READ_WRITE, sid: clone_u8_vec(logon.view_of()) })
+    }
+    MenuSecurity { dacl: move dacl, integrity_rid: id.integrity_rid, sacl_mask: MENU_SACL_MASK }
+}
+
+priv fn menu_sec_acl_bytes(sec: MenuSecurity) -> u64 {
+    let total: u64 = 8u64
+    for ace in sec.dacl.view_of() {
+        total += 8u64 + ace.sid.len()
+    }
+    total
+}
+
+priv fn menu_sec_prepend(mut sec: MenuSecurity, mask: u32, move sid: Vec<u8>) -> Result<(), u32> {
+    let added = 8u64 + sid.len()
+    if sec.dacl.len() >= MAX_CAPABILITY_ACES || menu_sec_acl_bytes(sec) + added > MAX_ACL_BYTES {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let next: Vec<AllowAce> = Vec.with_capacity(sec.dacl.len() + 1u64)
+    next.push(AllowAce { mask, sid: move sid })
+    let old = std.mem.replace(mut sec.dacl, [])
+    for i in 0u64..old.len() {
+        next.push(AllowAce { mask: old[i].mask, sid: clone_u8_vec(old[i].sid.view_of()) })
+    }
+    sec.dacl = move next
+    .Ok(())
+}
+
+priv fn menu_sec_remove(mut sec: MenuSecurity, mask: u32, sid: [u8]) -> bool {
+    let found: Option<u64> = .None
+    for i in 0u64..sec.dacl.len() {
+        if sec.dacl[i].mask == mask && bytes_eq(sec.dacl[i].sid.view_of(), sid) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return false }
+    let old = std.mem.replace(mut sec.dacl, [])
+    let next: Vec<AllowAce> = Vec.with_capacity(old.len() - 1u64)
+    for i in 0u64..old.len() {
+        if i != pos {
+            next.push(AllowAce { mask: old[i].mask, sid: clone_u8_vec(old[i].sid.view_of()) })
+        }
+    }
+    sec.dacl = move next
+    true
+}
+
+priv fn menu_sec_encode_sd(sec: MenuSecurity) -> Vec<u8> {
+    let acl_size = menu_sec_acl_bytes(sec)
+    let owner_off: u64 = 20u64
+    let dacl_off: u64 = 32u64
+    let sd = Vec.zeroed_u8(dacl_off + acl_size)
+    sd[0u64] = 1u8
+    sd.put_u16_le(2u64, 0x8004u16)
+    sd.put_u32_le(4u64, owner_off.to_u32())
+    sd.put_u32_le(8u64, owner_off.to_u32())
+    sd.put_u32_le(16u64, dacl_off.to_u32())
+    for i in 0u64..12u64 { sd[owner_off + i] = PLACEHOLDER_OWNER_SID[i] }
+    sd[dacl_off] = 2u8
+    sd.put_u16_le(dacl_off + 2u64, acl_size.to_u16())
+    sd.put_u16_le(dacl_off + 4u64, sec.dacl.len().to_u16())
+    let cursor = dacl_off + 8u64
+    for ace in sec.dacl.view_of() {
+        let ace_sz = 8u64 + ace.sid.len()
+        sd[cursor] = 0u8
+        sd[cursor + 1u64] = 0u8
+        sd.put_u16_le(cursor + 2u64, ace_sz.to_u16())
+        sd.put_u32_le(cursor + 4u64, ace.mask)
+        for k in 0u64..ace.sid.len() { sd[cursor + 8u64 + k] = ace.sid[k] }
+        cursor += ace_sz
+    }
+    move sd
+}
+
+priv fn menu_sec_allows_anon(sec: MenuSecurity, desired: u32) -> bool {
+    let allowed: u32 = 0u32
+    for ace in sec.dacl.view_of() {
+        if bytes_eq(ace.sid.view_of(), SID_ANONYMOUS_LOGON) {
+            allowed = allowed | map_generic_menu(ace.mask)
+        }
+    }
+    (desired & (allowed ^ 0xFFFF_FFFFu32)) == 0u32
+}
+
+priv fn menu_sec_integrity_allows(sec: MenuSecurity, desired: u32) -> bool needs { User32BHost } {
+    let eff = User32BHost.effective_token_integrity()
+    if !eff.valid { return false }
+    if eff.rid >= sec.integrity_rid { return true }
+    let read_bits = MENU_GENERIC_READ & 0x0000_FFFFu32
+    let write_bits = (MENU_GENERIC_WRITE & 0x0000_FFFFu32) | 0x010D_0000u32
+    let exec_bits = MENU_GENERIC_EXECUTE & 0x0000_FFFFu32
+    let blocked: u32 = 0u32
+    if (sec.sacl_mask & 1u32) != 0u32 && (eff.policy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP) != 0u32 {
+        blocked = blocked | write_bits
+    }
+    if (sec.sacl_mask & 2u32) != 0u32 { blocked = blocked | read_bits }
+    if (sec.sacl_mask & 4u32) != 0u32 { blocked = blocked | exec_bits }
+    (desired & blocked) == 0u32
+}
+
+priv fn menu_sec_allows_effective(sec: MenuSecurity, desired: u32) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if desired == 0u32 { return true }
+    let saved = get_last_error()
+    let sd = menu_sec_encode_sd(sec)
+    let mapping: [u32; 4] = [MENU_GENERIC_READ, MENU_GENERIC_WRITE, MENU_GENERIC_EXECUTE, MENU_GENERIC_ALL]
+    let ok = match User32BHost.labeled_user_object_check(sd.view_of(), desired, mapping, sec.integrity_rid) {
+        .Ok(_) => menu_sec_integrity_allows(sec, desired)
+        .Err(code) if code == ERR_CANT_OPEN_ANONYMOUS => menu_sec_allows_anon(sec, desired)
+        .Err(_) => false
+    }
+    set_last_error(saved)
+    ok
+}
+
+pub fn menu_item_info_access_mask(mask: u32, state: u32) -> u32 {
+    let access = MENU_ACCESS_MODIFY
+    if (mask & MIIM_STATE) != 0u32 {
+        if (state & 3u32) != 0u32 { access = access | MENU_ACCESS_ENABLE }
+        if (state & MF_CHECKED) != 0u32 { access = access | MENU_ACCESS_CHECK }
+        if (state & MF_DEFAULT) != 0u32 { access = access | MENU_ACCESS_DEFAULT }
+    }
+    if (mask & MIIM_DATA) != 0u32 { access = access | MENU_ACCESS_DATA }
+    if (mask & MIIM_SUBMENU) != 0u32 { access = access | MENU_ACCESS_SUBMENU }
+    access
+}
+
+pub fn check_menu_access(s: User32BState, h: u64, desired: u32) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(menu) = s.menus.get_view(h) else {
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        return false
+    }
+    if desired == 0u32 { return true }
+    let .Some(sec) = menu.capability else { return true }
+    if menu_sec_allows_effective(sec, desired) {
+        true
+    } else {
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        false
+    }
+}
+
+/// `user32!SetUserObjectCapability` (ordinal `2672`).
+pub fn u32b_set_user_object_capability(
+    mut s: User32BState,
+    handle: u64,
+    access_mask: u32,
+    sid_va: u64,
+    remove: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(sid) = capture_sid(sid_va) else { return WIN32_FALSE }
+    if handle == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    let cap_none_opt: Option<bool> = if s.menus.get_view(handle) is .Some(m) {
+        .Some(m.capability.is_none())
+    } else {
+        .None
+    }
+    if cap_none_opt is .Some(cap_none) {
+        let need_primary = remove == WIN32_FALSE && cap_none
+        let primary_opt: Option<PrimaryTokenIdentity> = if need_primary {
+            match User32BHost.capture_primary_identity() {
+                .Ok(id) => .Some(move id)
+                .Err(code) => return fail_bool(code)
+            }
+        } else {
+            .None
+        }
+        let .Some(menu) = s.menus.remove(handle) else { return fail_bool(ERR_INVALID_HANDLE) }
+        if remove != WIN32_FALSE {
+            let cap_opt = std.mem.replace(mut menu.capability, .None)
+            let removed = false
+            if cap_opt is .Some(sec) {
+                removed = menu_sec_remove(mut sec, access_mask, sid.view_of())
+                menu.capability = .Some(move sec)
+            }
+            s.menus.insert(handle, move menu)
+            return bool_i32(removed)
+        }
+        let cap_opt = std.mem.replace(mut menu.capability, .None)
+        let sec = match cap_opt {
+            .Some(existing) => move existing
+            .None => match primary_opt {
+                .Some(id) => menu_sec_from_primary(id, MENU_GENERIC_ALL)
+                .None => {
+                    s.menus.insert(handle, move menu)
+                    return fail_bool(ERR_INVALID_HANDLE)
+                }
+            }
+        }
+        let res = menu_sec_prepend(mut sec, access_mask, move sid)
+        menu.capability = .Some(move sec)
+        s.menus.insert(handle, move menu)
+        if !s.menu_bars.is_empty() { shared521_sync(mut s) }
+        return match res {
+            .Ok(_) => WIN32_TRUE
+            .Err(code) => fail_bool(code)
+        }
+    }
+    let desk = User32BHost.desktop_hwnd()
+    if (desk != 0u64 && handle == desk) || User32BHost.monitor_dpi(handle).is_some() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if User32BHost.window_exists(handle)
+        || User32BHost.icon_dimensions(handle).is_some()
+        || is_valid_accel(s, handle)
+        || is_valid_hook(s, handle)
+    {
+        return WIN32_TRUE
+    }
+    for e in s.winevent_hooks.view_of() {
+        if e.handle == handle { return WIN32_TRUE }
+    }
+    fail_bool(ERR_INVALID_HANDLE)
+}
+
+/// `user32!SetWindowMessageCapability` (ordinal `2673`).
+pub fn u32b_set_window_message_capability(
+    mut s: User32BState,
+    hwnd: u64,
+    message: u32,
+    sid_va: u64,
+    remove: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let desk = User32BHost.desktop_hwnd()
+    if desk != 0u64 && hwnd == desk { return fail_bool(ERR_ACCESS_DENIED) }
+    let .Some(snap) = User32BHost.window_snapshot(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if snap.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(sid) = capture_sid(sid_va) else { return WIN32_FALSE }
+    let has_entry = if s.window_msg_caps.get_view(hwnd) is .Some(m) { m.contains(message) } else { false }
+    let initial: Option<MenuSecurity> = if remove == WIN32_FALSE && !has_entry {
+        match User32BHost.capture_primary_identity() {
+            .Ok(id) => .Some(menu_sec_from_primary(id, MESSAGE_GENERIC_ALL))
+            .Err(code) => return fail_bool(code)
+        }
+    } else {
+        .None
+    }
+    let .Some(live) = User32BHost.window_snapshot(hwnd) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if live.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let map = s.window_msg_caps.remove(hwnd) ?? Map.new()
+    if remove != WIN32_FALSE {
+        let removed = false
+        if map.remove(message) is .Some(sec) {
+            removed = menu_sec_remove(mut sec, MESSAGE_ACCESS, sid.view_of())
+            map.insert(message, move sec)
+        }
+        if !map.is_empty() { s.window_msg_caps.insert(hwnd, move map) }
+        return bool_i32(removed)
+    }
+    let err_code: Option<u32> = .None
+    if map.remove(message) is .Some(sec) {
+        if menu_sec_prepend(mut sec, MESSAGE_ACCESS, move sid) is .Err(c) { err_code = .Some(c) }
+        map.insert(message, move sec)
+    } else if map.len() >= MAX_MESSAGE_DESCRIPTORS {
+        err_code = .Some(ERR_NOT_ENOUGH_MEMORY)
+    } else if initial is .Some(sec) {
+        if menu_sec_prepend(mut sec, MESSAGE_ACCESS, move sid) is .Err(c) {
+            err_code = .Some(c)
+        } else {
+            map.insert(message, move sec)
+        }
+    } else {
+        err_code = .Some(ERR_INVALID_HANDLE)
+    }
+    if !map.is_empty() { s.window_msg_caps.insert(hwnd, move map) }
+    if err_code is .Some(c) { fail_bool(c) } else { WIN32_TRUE }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop-relative system menu projection (`misc/menu/shared521.rs`)
+// ---------------------------------------------------------------------------
+
+priv const SH_MENU_SIZE: u64 = 0x38u64
+priv const SH_ITEM_SIZE: u64 = 0x70u64
+priv const SH_POPUP_OFF: u64 = 0x38u64
+priv const SH_BAR_ITEM_OFF: u64 = 0x70u64
+priv const SH_COMMANDS_OFF: u64 = 0xE0u64
+priv const SH_PAGE_SIZE: u64 = 4096u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct SysMenuPair {
+    pub bar: u64 = 0u64
+    pub popup: u64 = 0u64
+    pub offset: u64 = 0u64
+}
+
+pub fn sys_menu_pair_create(mut s: User32BState, popup: u64) -> SysMenuPair {
+    let it = menu_item_default()
+    it.id = (popup & 0xFFFF_FFFFu64).to_u32()
+    it.submenu = popup
+    let m = menu_default()
+    m.style = 0x0400_0000u32
+    m.items.push(move it)
+    let bar = menu_create_raw(mut s, move m)
+    SysMenuPair { bar, popup, offset: 0u64 }
+}
+
+priv fn sh_write_header(mut buf: Vec<u8>, at: u64, handle: u64, menu: Menu, offset: u64, items_off: u64, flags: u32) {
+    buf.put_u64_le(at, handle)
+    buf.put_u64_le(at + 8u64, offset)
+    buf.put_u64_le(at + 0x10u64, menu.data)
+    buf.put_u64_le(at + 0x18u64, menu.background)
+    if !menu.items.is_empty() { buf.put_u64_le(at + 0x20u64, items_off) }
+    let has_def = for it in menu.items.view_of() {
+        if (it.state & MF_DEFAULT) != 0u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    let f = flags | (menu.style & 0xFC00_0000u32) | (if menu.rtl { 1u32 << 5u32 } else { 0u32 }) | (if has_def { 1u32 << 10u32 } else { 0u32 })
+    buf.put_u32_le(at + 0x28u64, f)
+    buf.put_u32_le(at + 0x2Cu64, menu.items.len().to_u32())
+    buf.put_u32_le(at + 0x30u64, menu.help_id)
+    buf.put_u32_le(at + 0x34u64, menu.max_height)
+}
+
+priv fn sh_write_item(mut buf: Vec<u8>, base: u64, at: u64, entry: MenuItem, mut text_off: u64) -> bool {
+    buf.put_u32_le(at, entry.kind)
+    buf.put_u32_le(at + 4u64, entry.state)
+    buf.put_u32_le(at + 8u64, entry.id)
+    buf.put_u64_le(at + 0x18u64, entry.checked)
+    buf.put_u64_le(at + 0x20u64, entry.unchecked)
+    buf.put_u64_le(at + 0x38u64, entry.data)
+    buf.put_u32_le(at + 0x54u64, std.i32.MAX.cast_unsigned())
+    buf.put_u64_le(at + 0x60u64, entry.bitmap)
+    buf.put_u32_le(at + 0x68u64, std.u32.MAX)
+    if entry.text is .Some(label) {
+        if label.len() >= (SH_PAGE_SIZE - text_off) / 2u64 { return false }
+        buf.put_u64_le(at + 0x28u64, base + text_off)
+        buf.put_u32_le(at + 0x30u64, label.len().to_u32())
+        for u in label.view_of() {
+            buf.put_u16_le(text_off, u)
+            text_off += 2u64
+        }
+        text_off += 2u64
+    }
+    true
+}
+
+priv fn sh_build_image(s: User32BState, pair: SysMenuPair, base: u64) -> Option<Vec<u8>> {
+    let .Some(bar) = s.menus.get_view(pair.bar) else { return .None }
+    let .Some(popup) = s.menus.get_view(pair.popup) else { return .None }
+    if bar.capability.is_some()
+        || popup.capability.is_some()
+        || bar.items.len() != 1u64
+        || bar.items[0u64].submenu != pair.popup
+        || popup.items.len() > (SH_PAGE_SIZE - SH_COMMANDS_OFF) / SH_ITEM_SIZE
+    {
+        return .None
+    }
+    for e in popup.items.view_of() {
+        if e.submenu != 0u64 { return .None }
+    }
+    let buf = Vec.zeroed_u8(SH_PAGE_SIZE)
+    let text_off = SH_COMMANDS_OFF + popup.items.len() * SH_ITEM_SIZE
+    sh_write_header(mut buf, 0u64, pair.bar, bar, base, base + SH_BAR_ITEM_OFF, 0u32)
+    sh_write_header(mut buf, SH_POPUP_OFF, pair.popup, popup, base + SH_POPUP_OFF, base + SH_COMMANDS_OFF, 0x101u32)
+    if !sh_write_item(mut buf, base, SH_BAR_ITEM_OFF, bar.items[0u64], mut text_off) { return .None }
+    buf.put_u64_le(SH_BAR_ITEM_OFF + 0x10u64, base + SH_POPUP_OFF)
+    for i in 0u64..popup.items.len() {
+        if !sh_write_item(mut buf, base, SH_COMMANDS_OFF + SH_ITEM_SIZE * i, popup.items[i], mut text_off) {
+            return .None
+        }
+    }
+    .Some(move buf)
+}
+
+priv fn sh_publish(s: User32BState, hwnd: u64, pair: SysMenuPair, active: bool) -> u64 needs { User32BHost } {
+    if !active {
+        let empty: [u8] = []
+        return User32BHost.window_publish_menu(hwnd, pair.offset, false, empty)
+    }
+    let .Some(img0) = sh_build_image(s, pair, pair.offset) else {
+        let empty: [u8] = []
+        return User32BHost.window_publish_menu(hwnd, pair.offset, false, empty)
+    }
+    let off = User32BHost.window_publish_menu(hwnd, pair.offset, true, img0.view_of())
+    if off != 0u64 && off != pair.offset {
+        if sh_build_image(s, pair, off) is .Some(img1) {
+            return User32BHost.window_publish_menu(hwnd, off, true, img1.view_of())
+        }
+    }
+    off
+}
+
+pub fn shared521_sync(mut s: User32BState) needs { User32BHost } {
+    if s.menu_bars.is_empty() { return }
+    let keys: Vec<u64> = []
+    for k in s.menu_bars.keys_view() { keys.push(k) }
+    for hwnd in keys {
+        let .Some(pair0) = s.menu_bars.remove(hwnd) else { continue }
+        let pair = pair0
+        let current = (if s.system_menus.get_view(hwnd) is .Some(p) { p == pair.popup } else { false }) && s.menus.contains(pair.bar)
+        if pair.offset != 0u64 {
+            pair.offset = sh_publish(s, hwnd, pair, current)
+        }
+        if current {
+            s.menu_bars.insert(hwnd, pair)
+        } else {
+            let _ = s.menus.remove(pair.bar)
+        }
+    }
+}
+
+/// Internal `win32kfull!NtUserGetSysMenuOffset` (not exported on `user32.dll`).
+pub fn nt_user_get_sys_menu_offset(mut s: User32BState, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let saved = get_last_error()
+    if !User32BHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let result: u64 = 0u64
+    if User32BHost.window_map_desktop_object(hwnd) != 0u64 {
+        if User32BHost.window_snapshot(hwnd) is .Some(w) {
+            if !w.destroying && (w.style & WS_SYSMENU) != 0u32 {
+                if s.menu_bars.get_cloned(hwnd) is .Some(pair0) {
+                    let pair = pair0
+                    let off = sh_publish(s, hwnd, pair, true)
+                    pair.offset = off
+                    s.menu_bars.insert(hwnd, pair)
+                    result = off
+                }
+            }
+        }
+    }
+    set_last_error(saved)
+    result
+}

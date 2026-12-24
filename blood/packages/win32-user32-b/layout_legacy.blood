@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Process default layout, legacy USER32 operations, IME entry glue, rectangle
+// subtraction, window/device/input helpers, and `DrawFrameControl`.
+// Ported from crates/win32-rt/src/user32/misc.rs, misc/layout.rs, misc/legacy.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/{win,misc,uitools}.c,
+// dlls/win32u/{sysparams,dce}.c. Copyright 1993-1994 Alexandre Julliard,
+// 1996 Alex Korobka, 1997 Dimitrie O. Paun and Bertho A. Stultiens,
+// 2019 Zhiyi Zhang and 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_b
+
+pub const IMM_INIT_MAGIC: u32 = 0x1965_0412u32
+priv const LAYOUT_UNINIT: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Default, Eq, Show)
+pub struct DevNotifyReg {
+    pub handle: u64 = 0u64
+    pub hwnd: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Process default layout (`misc/layout.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn detect_image_layout() -> Option<u32> needs { User32BHost } {
+    let .Some(filename) = User32BHost.main_module_path() else { return .None }
+    let .Some(res) = PeResources.open_host(filename) else { return .None }
+    let .Some(version) = res.get(.Id(16u16), .Id(1u16)) else { return .None }
+    let .Some(trans) = ver_query_value(version.view_of(), "\\VarFileInfo\\Translation") else { return .None }
+    let count = trans.len() / 4u64
+    if count == 0u64 { return .None }
+    let user_lang = User32BHost.get_user_default_lang_id()
+    let best_rank: u32 = 3u32
+    let best_lang: u16 = 0u16
+    let best_cp: u16 = 0u16
+    for i in 0u64..count {
+        let lang = sl_u16_le(trans.view_of(), i * 4u64) ?? 0u16
+        let cp = sl_u16_le(trans.view_of(), i * 4u64 + 2u64) ?? 0u16
+        let rank: u32 = if lang == user_lang {
+            0u32
+        } else if lang == (user_lang & 0x03FFu16) {
+            1u32
+        } else {
+            2u32
+        }
+        if rank < best_rank {
+            best_rank = rank
+            best_lang = lang
+            best_cp = cp
+        }
+    }
+    let key: str = "\\StringFileInfo\\"
+    push_hex_u16_lower(mut key, best_lang)
+    push_hex_u16_lower(mut key, best_cp)
+    key.push("\\FileDescription")
+    let .Some(desc) = ver_query_value(version.view_of(), key) else { return .None }
+    if desc.len() >= 4u64 && desc[0u64] == 0x0Eu8 && desc[1u64] == 0x20u8 && desc[2u64] == 0x0Eu8 && desc[3u64] == 0x20u8 {
+        return .Some(1u32)
+    }
+    .Some(0u32)
+}
+
+pub fn process_layout(mut s: User32BState) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if s.process_layout != LAYOUT_UNINIT { return s.process_layout }
+    let saved = get_last_error()
+    let detected = detect_image_layout() ?? 0u32
+    set_last_error(saved)
+    if s.process_layout == LAYOUT_UNINIT {
+        s.process_layout = detected
+    }
+    s.process_layout
+}
+
+pub fn nt_get_process_default_layout(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let _ = wr_u32(out, s.process_layout)
+    WIN32_TRUE
+}
+
+pub fn u32b_get_process_default_layout(mut s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let val = process_layout(mut s)
+    let _ = wr_u32(out, val)
+    WIN32_TRUE
+}
+
+pub fn u32b_set_process_default_layout(mut s: User32BState, layout: u32) -> i32 {
+    s.process_layout = layout
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Legacy USER32 operations (`misc/legacy.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn u32b_get_app_compat_flags(_task: u64) -> u32 { 0u32 }
+pub fn u32b_get_app_compat_flags2(_task: u64) -> u32 { 0u32 }
+
+pub fn u32b_is_immersive_process(process: u64) -> i32 needs { User32BHost } {
+    let _ = User32BHost.get_process_id(process)
+    WIN32_FALSE
+}
+
+pub fn u32b_load_local_fonts() needs { User32BHost } {
+    User32BHost.lw_load_fonts(false)
+}
+
+pub fn u32b_load_remote_fonts() -> i32 needs { User32BHost } {
+    User32BHost.lw_load_fonts(true)
+    User32BHost.gdi_enable_eudc(true)
+}
+
+pub fn u32b_disable_process_windows_ghosting(mut s: User32BState) {
+    s.ghosting_disabled = true
+}
+
+pub fn u32b_set_debug_error_level(mut s: User32BState, level: u32) {
+    s.debug_error_level = level
+}
+
+pub fn u32b_set_last_error_ex(_s: User32BState, code: u32, _kind: u32) needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+}
+
+// ---------------------------------------------------------------------------
+// IME entry glue & client DLL init (`misc.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn u32b_send_ime_message_ex_a(hwnd: u64, param: i64) -> i64 needs { User32BHost } {
+    User32BHost.imm_send_request(hwnd, param, false)
+}
+
+pub fn u32b_send_ime_message_ex_w(hwnd: u64, param: i64) -> i64 needs { User32BHost } {
+    User32BHost.imm_send_request(hwnd, param, true)
+}
+
+pub fn u32b_winnls_enable_ime(hwnd: u64, enable: i32) -> i32 needs { User32BHost } {
+    User32BHost.imm_legacy_enabled(hwnd, .Some(enable != WIN32_FALSE))
+}
+
+pub fn u32b_winnls_get_enable_status(hwnd: u64) -> i32 needs { User32BHost } {
+    User32BHost.imm_legacy_enabled(hwnd, .None)
+}
+
+pub fn u32b_winnls_get_ime_hotkey(_hwnd: u64) -> u32 { 0u32 }
+
+pub fn u32b_initialize_imm_entry_table(mut s: User32BState, magic: u32) -> i32 needs { User32BHost } {
+    if magic != IMM_INIT_MAGIC { return WIN32_FALSE }
+    if !User32BHost.imm_builtin_wndproc_available() { return WIN32_FALSE }
+    s.ime_entry_init = true
+    WIN32_TRUE
+}
+
+pub fn thunk_ime_wndproc(mut s: User32BState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { User32BHost } {
+    if s.ime_entry_init || u32b_initialize_imm_entry_table(mut s, IMM_INIT_MAGIC) != WIN32_FALSE {
+        return User32BHost.imm_call_wndproc(hwnd, msg, wp, lp)
+    }
+    User32BHost.def_window_proc(hwnd, msg, wp, lp)
+}
+
+pub fn u32b_user_client_dll_initialize(mut s: User32BState, _hinst: u64, reason: u32, _reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    match reason {
+        0u32 => { s.ime_entry_init = false; WIN32_TRUE }
+        1u32 => {
+            if !User32BHost.window_class_exists("IME") { return WIN32_FALSE }
+            u32b_initialize_imm_entry_table(mut s, IMM_INIT_MAGIC)
+        }
+        3u32 => {
+            let tid = current_tid()
+            s.on_thread_detached(tid)
+            User32BHost.detach_current_queue()
+            WIN32_TRUE
+        }
+        _ => WIN32_TRUE
+    }
+}
+
+pub fn u32b_user_realize_palette(hdc: u64) -> u32 needs { User32BHost } {
+    User32BHost.gdi_realize_palette(hdc)
+}
+
+// ---------------------------------------------------------------------------
+// Rectangles, window/device/input/enum helpers, `DrawFrameControl`
+// ---------------------------------------------------------------------------
+
+pub fn u32b_subtract_rect(dst: u64, src: u64, cut: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return WIN32_FALSE }
+    let empty = Rect {}
+    let .Some(s_rect) = rd_rect(src) else {
+        let _ = wr_rect(dst, empty)
+        return WIN32_FALSE
+    }
+    if s_rect.is_empty() {
+        let _ = wr_rect(dst, empty)
+        return WIN32_FALSE
+    }
+    let result = s_rect
+    if rd_rect(cut) is .Some(c_rect) && !c_rect.is_empty() {
+        if result.intersect(c_rect) is .Some(ov) {
+            if result == ov {
+                let _ = wr_rect(dst, empty)
+                return WIN32_FALSE
+            }
+            if result.left == ov.left && result.right == ov.right {
+                if ov.top == result.top {
+                    result.top = ov.bottom
+                } else if ov.bottom == result.bottom {
+                    result.bottom = ov.top
+                }
+            } else if result.top == ov.top && result.bottom == ov.bottom {
+                if ov.left == result.left {
+                    result.left = ov.right
+                } else if ov.right == result.right {
+                    result.right = ov.left
+                }
+            }
+        }
+    }
+    let _ = wr_rect(dst, result)
+    WIN32_TRUE
+}
+
+pub fn u32b_window_from_dc(hdc: u64) -> u64 needs { User32BHost } {
+    User32BHost.window_from_dc(hdc)
+}
+
+pub fn u32b_register_window_message_a(lp_string: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if lp_string == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(text) = guest_text(lp_string, true, 65536u64) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if User32BHost.global_add_atom_a(text) is .Some(atom) {
+        return atom.to_u32()
+    }
+    0u32
+}
+
+pub fn u32b_register_device_notification_a(
+    mut s: User32BState,
+    recipient: u64,
+    filter: u64,
+    flags: u32,
+) -> u64 needs { User32BHost } {
+    if User32BHost.register_device_notification_w(recipient, filter, flags) is .Some(h) {
+        return h
+    }
+    let handle = alloc_u32_handle(mut s.next_devnotify, DEVNOTIFY_HANDLE_BASE)
+    if recipient != 0u64 && (flags & 1u32) == 0u32 {
+        s.dev_notifies.push(DevNotifyReg { handle, hwnd: recipient })
+    }
+    handle
+}
+
+pub fn u32b_keybd_event(vk: u8, scan: u8, flags: u32, extra: u64) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.inject_keyboard(vk.to_u16(), scan.to_u16(), flags, extra) {
+        set_last_error(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn u32b_mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: u64) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.inject_mouse(dx.cast_signed(), dy.cast_signed(), data, flags, extra) {
+        set_last_error(ERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn u32b_get_last_active_popup(hwnd: u64) -> u64 needs { User32BHost } {
+    User32BHost.window_last_active_popup(hwnd)
+}
+
+pub fn u32b_allow_set_foreground_window(pid: u32) -> i32 needs { User32BHost } {
+    bool_i32(User32BHost.allow_set_foreground_window(pid))
+}
+
+pub fn descendant_windows(parent: u64) -> Vec<u64> needs { User32BHost } {
+    let pending: Vec<u64> = []
+    pending.push(parent)
+    let seen: Set<u64> = Set.new()
+    let children: Vec<u64> = []
+    while pending.len() > 0u64 {
+        let .Ok(hwnd) = (try pending.pop()) else { break }
+        if !seen.insert(hwnd) { continue }
+        if hwnd != parent { children.push(hwnd) }
+        let kids = User32BHost.window_children(hwnd)
+        let n = kids.len()
+        for k in 0u64..n {
+            pending.push(kids[n - 1u64 - k])
+        }
+    }
+    move children
+}
+
+pub fn u32b_enum_child_windows(parent: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if callback == 0u64 { return WIN32_FALSE }
+    if parent == 0u64 { return User32BHost.window_enum_windows(callback, param) }
+    if !User32BHost.window_exists(parent) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let kids = descendant_windows(parent)
+    for child in kids.view_of() {
+        if User32BHost.window_exists(child) {
+            let r = (User32BHost.call_guest8(callback, child, param.cast_unsigned(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if r == WIN32_FALSE { return WIN32_FALSE }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_enum_desktop_windows(s: User32BState, desktop: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if desktop != 0u64 {
+        match station_desktop_has_windows(s, desktop) {
+            .Ok(true) => {}
+            .Ok(false) => return bool_i32(callback != 0u64)
+            .Err(code) => return fail_bool(code)
+        }
+    }
+    User32BHost.window_enum_windows(callback, param)
+}
+
+pub fn u32b_draw_frame_control(hdc: u64, lprc: u64, u_type: u32, u_state: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hdc == 0u64 || lprc == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(rc0) = rd_rect(lprc) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let rc = rc0
+    let .Some(inset) = User32BHost.gdi_draw_frame_control(hdc, rc.left, rc.top, rc.right, rc.bottom, u_type, u_state) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if (u_state & 0x2000u32) != 0u32 {
+        rc.left = std.i32.saturating_add(rc.left, inset)
+        rc.top = std.i32.saturating_add(rc.top, inset)
+        rc.right = std.i32.saturating_sub(rc.right, inset)
+        rc.bottom = std.i32.saturating_sub(rc.bottom, inset)
+        let _ = wr_rect(lprc, rc)
+    }
+    WIN32_TRUE
+}
+
+pub fn draw_frame_control_rect(hdc: u64, mut rc: Rect, u_type: u32, u_state: u32) -> bool needs { User32BHost } {
+    if hdc == 0u64 { return false }
+    let .Some(inset) = User32BHost.gdi_draw_frame_control(hdc, rc.left, rc.top, rc.right, rc.bottom, u_type, u_state) else {
+        return false
+    }
+    if (u_state & 0x2000u32) != 0u32 {
+        rc.left = std.i32.saturating_add(rc.left, inset)
+        rc.top = std.i32.saturating_add(rc.top, inset)
+        rc.right = std.i32.saturating_sub(rc.right, inset)
+        rc.bottom = std.i32.saturating_sub(rc.bottom, inset)
+    }
+    true
+}

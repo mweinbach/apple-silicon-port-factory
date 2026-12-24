@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_user32_b` (slot 0x27, 270 `user32.dll` exports):
+// dispatch/ordinal registration contract, unaligned Win64 ABI arguments,
+// idempotent `.destroy()`, fail-closed `User32BHost.Unavailable`, and
+// end-to-end coverage across all subsystems with a mock `User32BHost` layer.
+
+namespace win32_user32_b
+
+priv const MOCK_HWND: u64 = 0x0001_1000u64
+priv const MOCK_HWND2: u64 = 0x0001_2000u64
+priv const MOCK_CHILD_HWND: u64 = 0x0001_3000u64
+priv const MOCK_DESKTOP_HWND: u64 = 0x0001_0010u64
+priv const MOCK_DC: u64 = 0x0002_1000u64
+priv const MOCK_MEM_DC: u64 = 0x0002_2000u64
+priv const MOCK_BMP: u64 = 0x0003_1000u64
+priv const MOCK_BRUSH: u64 = 0x0004_1000u64
+priv const MOCK_PEN: u64 = 0x0005_1000u64
+priv const MOCK_FONT: u64 = 0x0006_1000u64
+priv const MOCK_ICON: u64 = 0x0007_1000u64
+priv const MOCK_MONITOR: u64 = 0x0008_1000u64
+priv const MOCK_POPUP_HWND: u64 = 0x0001_4000u64
+priv const MOCK_DLG_HWND: u64 = 0x0001_5000u64
+priv const MOCK_DLG_OK: u64 = 0x0001_5001u64
+priv const MOCK_DLG_HELP: u64 = 0x0001_5009u64
+priv const MOCK_PID: u32 = 4242u32
+priv const MOCK_SELF_PROC: u64 = 0x0009_0001u64
+priv const MOCK_OTHER_PROC: u64 = 0x0009_0002u64
+priv const MOCK_GUEST_CB: u64 = 0x0040_1000u64
+priv const MOCK_MOD: u64 = 0x0040_0000u64
+
+priv fn t_alloc(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = eff * pages
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+}
+
+priv fn t_write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    assert wr_bytes(va, b.view_of())
+    assert wr_u8(va + b.len(), 0u8)
+}
+
+priv fn t_write_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_utf16_z(s)
+    assert wr_u16s_le(va, u.view_of())
+}
+
+priv fn t_user_sid() -> Vec<u8> {
+    [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+}
+
+priv fn t_mock_snap(hwnd: u64, tid: u32) -> Option<WindowSnapshot> {
+    if hwnd == MOCK_HWND || hwnd == MOCK_HWND2 {
+        return .Some(WindowSnapshot {
+            hwnd
+            tid
+            style: WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+            exstyle: 0u32
+            rect: Rect.new(10i32, 20i32, 410i32, 320i32)
+            client_origin: Rect.new(18i32, 50i32, 402i32, 312i32)
+            dpi_context: DPI_PER_MONITOR_V2
+            dpi_hosting: 1i32
+            message_only: false
+            destroying: false
+            native: false
+            native_control: false
+            visible: true
+            enabled: true
+            iconic: false
+        })
+    }
+    if hwnd == MOCK_CHILD_HWND {
+        return .Some(WindowSnapshot {
+            hwnd
+            tid
+            style: WS_VISIBLE | WS_CHILD
+            exstyle: 0u32
+            rect: Rect.new(20i32, 60i32, 120i32, 100i32)
+            client_origin: Rect.new(20i32, 60i32, 120i32, 100i32)
+            dpi_context: DPI_PER_MONITOR_V2
+            dpi_hosting: 0i32
+            message_only: false
+            destroying: false
+            native: false
+            native_control: false
+            visible: true
+            enabled: true
+            iconic: false
+        })
+    }
+    if hwnd == MOCK_POPUP_HWND {
+        return .Some(WindowSnapshot {
+            hwnd
+            tid
+            style: WS_POPUP
+            exstyle: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+            rect: Rect.new(0i32, 0i32, 120i32, 40i32)
+            client_origin: Rect.new(0i32, 0i32, 120i32, 40i32)
+            dpi_context: DPI_PER_MONITOR_V2
+            dpi_hosting: 0i32
+            message_only: false
+            destroying: false
+            native: false
+            native_control: false
+            visible: false
+            enabled: true
+            iconic: false
+        })
+    }
+    .None
+}
+
+priv layer MockHost(tid: u32, heap_va: u64, res_va: u64, res_len: u64, allow_acl: bool, dlg_ret: i64, trusted: bool): User32BHost {
+    fn mem_accessible(addr: u64, size: u64, _write: bool) -> bool { addr > 0xFFFFu64 && span_ok(addr, size) }
+    fn mem_heap_size(_addr: u64) -> Option<u64> { .None }
+
+    fn desktop_hwnd() -> u64 { MOCK_DESKTOP_HWND }
+    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn window_exists(hwnd: u64) -> bool {
+        hwnd == MOCK_HWND || hwnd == MOCK_HWND2 || hwnd == MOCK_CHILD_HWND || hwnd == MOCK_POPUP_HWND || hwnd == MOCK_DLG_HWND
+    }
+    fn window_snapshot(hwnd: u64) -> Option<WindowSnapshot> { t_mock_snap(hwnd, tid) }
+    fn window_children(parent: u64) -> Vec<u64> { if parent == MOCK_HWND { [MOCK_CHILD_HWND] } else { [] } }
+    fn top_level_windows() -> Vec<u64> { [MOCK_HWND] }
+    fn thread_has_windows(t: u32) -> bool { t == tid }
+    fn window_get_parent(hwnd: u64) -> u64 { if hwnd == MOCK_CHILD_HWND { MOCK_HWND } else { 0u64 } }
+    fn window_get_owner(_hwnd: u64) -> u64 { MOCK_HWND }
+    fn window_get_ancestor(hwnd: u64, _flags: u32) -> u64 { hwnd }
+    fn window_get_dlg_item(hwnd: u64, id: i32) -> u64 {
+        if hwnd == MOCK_DLG_HWND && id == IDOK { MOCK_DLG_OK }
+        else if hwnd == MOCK_DLG_HWND && id == IDHELP { MOCK_DLG_HELP }
+        else { 0u64 }
+    }
+    fn window_from_dc(hdc: u64) -> u64 { if hdc == MOCK_DC { MOCK_HWND } else { 0u64 } }
+    fn window_last_active_popup(hwnd: u64) -> u64 { hwnd }
+    fn window_internal_text(_hwnd: u64) -> Option<Vec<u16>> { .Some(str_to_utf16("Caption")) }
+    fn window_set_text_units(_hwnd: u64, _units: [u16]) {}
+    fn window_default_get_icon(_hwnd: u64, _kind: u32) -> u64 { MOCK_ICON }
+    fn window_get_class_long_ptr(_hwnd: u64, _index: i32) -> u64 { 0u64 }
+    fn window_get_context_help_id(_hwnd: u64) -> u32 { 0x1337u32 }
+    fn window_set_context_help_id(_hwnd: u64, _id: u32) {}
+    fn window_set_long_ptr(_hwnd: u64, _index: i32, _value: i64) -> i64 { 0i64 }
+    fn window_set_msgbox_flag(_hwnd: u64) {}
+    fn window_set_nc_dpi_scaling(_hwnd: u64) -> bool { true }
+    fn window_enable(_hwnd: u64, _enable: bool) -> bool { false }
+    fn window_invalidate_rect(_hwnd: u64, _erase: bool) -> bool { true }
+    fn window_validate_rect(_hwnd: u64) {}
+    fn window_set_pos(_hwnd: u64, _flags: u32) -> bool { true }
+    fn window_show(_hwnd: u64, _cmd: i32) {}
+    fn window_get_rect(hwnd: u64) -> Option<Rect> {
+        if hwnd == MOCK_POPUP_HWND { .Some(Rect.new(0i32, 0i32, 120i32, 40i32)) } else { .None }
+    }
+    fn window_create_popup(_ex: u32, _st: u32, _x: i32, _y: i32, _w: i32, _h: i32, _p: u64) -> u64 { MOCK_POPUP_HWND }
+    fn window_destroy(_hwnd: u64) -> bool { true }
+    fn window_get_dc(_hwnd: u64) -> u64 { MOCK_DC }
+    fn window_release_dc(_hwnd: u64, _hdc: u64) {}
+    fn window_find_by_class(_class_name: str) -> u64 { 0u64 }
+    fn window_set_taskman(hwnd: u64) -> u64 { hwnd }
+    fn window_caption_button_pressed(_hwnd: u64, _index: u32) -> bool { false }
+    fn window_class_exists(name: str) -> bool { name == "IME" }
+    fn window_flash(_hwnd: u64, _invert: bool) -> bool { true }
+    fn window_screen_to_client(_hwnd: u64, pt: Point) -> Option<Point> { .Some(Point { x: pt.x - 10i32, y: pt.y - 20i32 }) }
+    fn window_tracking_target(pt: Point) -> Option<u64> {
+        if pt.x >= 10i32 && pt.x < 410i32 && pt.y >= 20i32 && pt.y < 320i32 { .Some(MOCK_HWND) } else { .None }
+    }
+    fn window_default_hit_test(_hwnd: u64, _pt: Point) -> i64 { HTCLIENT }
+    fn window_enum_windows(_callback: u64, _param: i64) -> i32 { WIN32_TRUE }
+    fn window_map_desktop_object(hwnd: u64) -> u64 { if hwnd == MOCK_HWND { 0x1000u64 } else { 0u64 } }
+    fn window_publish_menu(_hwnd: u64, prev: u64, has_image: bool, image: [u8]) -> u64 {
+        if !has_image || image.len() != 4096u64 { return 0u64 }
+        if prev != 0u64 { prev } else { 0x2000u64 }
+    }
+    fn window_get_dpi(_hwnd: u64) -> u32 { 192u32 }
+    fn system_dpi() -> u32 { 144u32 }
+    fn nc_caption_height(_base_96: bool) -> i32 { 23i32 }
+    fn window_modern_app(hwnd: u64) -> u64 { if hwnd == MOCK_HWND { 0xBEEFu64 } else { 0u64 } }
+    fn monitor_primary_rect() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1080i32) }
+    fn monitor_primary_work_area() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    fn monitor_virtual_rect() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1080i32) }
+    fn monitor_count() -> i32 { 1i32 }
+    fn monitor_dpi(hmonitor: u64) -> Option<u32> { if hmonitor == MOCK_MONITOR { .Some(192u32) } else { .None } }
+    fn get_system_metric_override(_index: i32) -> Option<i32> { .None }
+    fn spi_touchpad_parameters(_a: u32, _u: u32, _p: u64, _w: u32) -> i32 { WIN32_TRUE }
+    fn spi_scaling_override(_a: u32, _u: u32, _p: u64, _w: u32) -> i32 { WIN32_TRUE }
+    fn spi_has_active_overlays() -> bool { false }
+    fn register_device_notification_w(_r: u64, _f: u64, _fl: u32) -> Option<u64> { .Some(0x7777u64) }
+
+    fn send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 1i64 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 1i64 }
+    fn send_message_timeout(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _fl: u32, _ms: u32) -> Option<u64> { .Some(1u64) }
+    fn send_notify(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {}
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { true }
+    fn post_quit_message(_code: i32) {}
+    fn post_thread_quit(_t: u32, _code: i32) {}
+    fn peek_message(_hwnd: u64, _min_f: u32, _max_f: u32, _rem: u32) -> Option<Msg> { .None }
+    fn wait_message() {}
+    fn translate_message(_m: Msg) {}
+    fn dispatch_message(_m: Msg) {}
+    fn get_message_pos() -> u32 { 0x0014_000Au32 }
+    fn get_current_input_message_source_devtype() -> u32 { 0u32 }
+    fn set_timer(_hwnd: u64, id: u64, _delay_ms: u32) -> u64 { id }
+    fn kill_timer(_hwnd: u64, _id: u64) {}
+    fn ensure_queue(_t: u32) {}
+    fn detach_current_queue() {}
+    fn queue_exists(t: u32) -> bool { t == tid }
+    fn thread_exists(t: u32) -> bool { t == tid }
+    fn send_owner_copydata(_t: u32, _r: u64, _snd: u64, _tag: u64, _b: [u8]) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn enqueue_logoff(_flags: u32) -> bool { true }
+
+    fn get_capture() -> u64 { 0u64 }
+    fn set_capture(_hwnd: u64) -> u64 { 0u64 }
+    fn release_capture() {}
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { MOCK_HWND }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn cursor_pos() -> Point { Point { x: 50i32, y: 60i32 } }
+    fn mk_state() -> u64 { 0u64 }
+    fn reset_system_cursors() {}
+    fn inject_keyboard(_vk: u16, _sc: u16, _fl: u32, _ex: u64) -> bool { true }
+    fn inject_mouse(_dx: i32, _dy: i32, _d: u32, _fl: u32, _ex: u64) -> bool { true }
+    fn allow_set_foreground_window(_pid: u32) -> bool { true }
+    fn load_icon_id(_id: u32) -> u64 { MOCK_ICON }
+    fn load_bitmap_file(_p: [u16]) -> u64 { 0u64 }
+    fn icon_dimensions(h: u64) -> Option<(u32, u32)> { if h == MOCK_ICON { .Some((16u32, 16u32)) } else { .None } }
+    fn set_thread_queue_merge_setting(_t: u32, _fl: u32) -> i32 { WIN32_TRUE }
+    fn set_process_mousewheel_routing_mode(_m: u32) -> i32 { WIN32_TRUE }
+    fn is_imm_enabled() -> bool { true }
+
+    fn run_modal_dialog(_tmpl: [u8], _owner: u64, _proc: u64, _init: i64) -> i64 { dlg_ret }
+    fn end_dialog(_hwnd: u64, _res: i64) {}
+    fn def_dlg_proc(_h: u64, _m: u32, _w: u64, _l: i64, _a: bool) -> i64 { 0x11i64 }
+    fn def_window_proc(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0x22i64 }
+    fn scroll_wndproc(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0x33i64 }
+    fn original_scroll_draw_va() -> u64 { thunk_va(THUNK_ORIG_SCROLL_DRAW) }
+    fn button_wndproc(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0x44i64 }
+    fn static_wndproc(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0x55i64 }
+
+    fn gdi_get_object_type(h: u64) -> u32 {
+        if h == MOCK_BRUSH { 2u32 }
+        else if h == MOCK_PEN { 1u32 }
+        else if h == MOCK_FONT { 6u32 }
+        else if h == MOCK_BMP { 7u32 }
+        else { 0u32 }
+    }
+    fn gdi_get_stock_object(_idx: i32) -> u64 { MOCK_BRUSH }
+    fn gdi_get_current_object(hdc: u64, obj_type: u32) -> u64 {
+        if hdc != MOCK_DC && hdc != MOCK_MEM_DC { return 0u64 }
+        if obj_type == 7u32 { MOCK_BMP } else if obj_type == 6u32 { MOCK_FONT } else if obj_type == 2u32 { MOCK_BRUSH } else { MOCK_PEN }
+    }
+    fn gdi_get_bitmap_dims(hbmp: u64) -> Option<(i32, i32)> { if hbmp == MOCK_BMP { .Some((256i32, 256i32)) } else { .None } }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { MOCK_MEM_DC }
+    fn gdi_delete_dc(_hdc: u64) -> bool { true }
+    fn gdi_create_mono_bitmap(_w: i32, _h: i32, _hb: bool, _r: [u16]) -> u64 { MOCK_BMP }
+    fn gdi_create_solid_brush(_c: u32) -> u64 { MOCK_BRUSH }
+    fn gdi_create_pattern_brush(_b: u64) -> u64 { MOCK_BRUSH }
+    fn gdi_create_pen(_st: i32, _w: i32, _c: u32) -> u64 { MOCK_PEN }
+    fn gdi_create_font_indirect_w(_lf: [u8]) -> u64 { MOCK_FONT }
+    fn gdi_set_system_object(_h: u64, _is_sys: bool) {}
+    fn gdi_select_object(hdc: u64, _h: u64) -> u64 { if hdc == MOCK_DC || hdc == MOCK_MEM_DC { MOCK_BRUSH } else { 0u64 } }
+    fn gdi_delete_object(_h: u64) -> bool { true }
+    fn gdi_delete_meta_file(_h: u64) {}
+    fn gdi_save_dc(hdc: u64) -> i32 { if hdc == MOCK_DC || hdc == MOCK_MEM_DC { 1i32 } else { 0i32 } }
+    fn gdi_restore_dc(_hdc: u64, _saved: i32) -> bool { true }
+    fn gdi_pat_blt(hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _r: u32) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
+    fn gdi_bit_blt(hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _s: u64, _sx: i32, _sy: i32, _r: u32) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
+    fn gdi_polyline(hdc: u64, _pts: [Point]) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
+    fn gdi_polygon(hdc: u64, _pts: [Point]) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
+    fn gdi_gradient_fill_rects(hdc: u64, _v: [GradientVertex], _m: [u32]) -> bool { hdc == MOCK_DC || hdc == MOCK_MEM_DC }
+    fn gdi_intersect_clip_rect(hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { if hdc == MOCK_DC || hdc == MOCK_MEM_DC { 2i32 } else { 0i32 } }
+    fn gdi_offset_viewport_org_ex(_hdc: u64, _dx: i32, _dy: i32) -> bool { true }
+    fn gdi_get_clip_box(_hdc: u64) -> Option<Rect> { .Some(Rect.new(0i32, 0i32, 256i32, 256i32)) }
+    fn gdi_set_text_color(_hdc: u64, _c: u32) {}
+    fn gdi_get_text_color(_hdc: u64) -> u32 { 0u32 }
+    fn gdi_set_bk_color(_hdc: u64, _c: u32) {}
+    fn gdi_set_bk_mode(_hdc: u64, _m: i32) {}
+    fn gdi_get_bk_mode(_hdc: u64) -> i32 { 1i32 }
+    fn gdi_get_text_metrics_w(hdc: u64) -> Option<TextMetricW> {
+        if hdc == MOCK_DC || hdc == MOCK_MEM_DC { .Some(TextMetricW { height: 16i32, ascent: 13i32, descent: 3i32, internal_leading: 0i32, external_leading: 2i32, ave_char_width: 8i32, max_char_width: 16i32 }) } else { .None }
+    }
+    fn gdi_get_text_extent_point32_w(hdc: u64, units: [u16]) -> Option<(i32, i32)> {
+        if hdc == MOCK_DC || hdc == MOCK_MEM_DC { .Some((units.len().to_i32() * 8i32, 16i32)) } else { .None }
+    }
+    fn gdi_get_char_dimensions(hdc: u64) -> Option<(i32, i32)> {
+        if hdc == MOCK_DC || hdc == MOCK_MEM_DC { .Some((8i32, 16i32)) } else { .None }
+    }
+    fn gdi_ext_text_out_w(_hdc: u64, _x: i32, _y: i32, _f: u32, _a: Rect, _u: [u16]) -> bool { true }
+    fn gdi_text_out_w(_hdc: u64, _x: i32, _y: i32, _u: [u16]) -> bool { true }
+    fn gdi_draw_text_line(_hdc: u64, _t: str, _w: i32, _h: i32, _x: i32, _y: i32, _r: i32, _b: i32, _f: u32) -> bool { true }
+    fn gdi_draw_icon_ex(_hdc: u64, _x: i32, _y: i32, h: u64, _w: i32, _hi: i32) -> bool { h == MOCK_ICON }
+    fn gdi_draw_frame_control(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _ty: u32, _st: u32) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn gdi_draw_caption_glyph(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _g: u32, _c: u32) -> bool { true }
+    fn gdi_draw_mirrored_caption_help(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32, _st: u32) -> bool { true }
+    fn gdi_realize_palette(_hdc: u64) -> u32 { 0u32 }
+    fn gdi_enable_eudc(_e: bool) -> i32 { WIN32_TRUE }
+    fn dwm_caption_style(_hwnd: u64) -> CaptionStyle { CaptionStyle {} }
+    fn uxtheme_nonclient_flags(_hwnd: u64) -> u32 { 0u32 }
+    fn caption_uses_lpk() -> bool { false }
+    fn lw_load_fonts(_remote: bool) {}
+
+    fn current_pid() -> u32 { MOCK_PID }
+    fn get_process_id(hproc: u64) -> u32 {
+        if hproc == MOCK_SELF_PROC { MOCK_PID } else if hproc == MOCK_OTHER_PROC { 9999u32 } else { 0u32 }
+    }
+    fn is_self_process(hproc: u64) -> bool { hproc == MOCK_SELF_PROC }
+    fn grant_user_handle(_job: u64, _handle: u64, _grant: bool) -> u32 { 0u32 }
+    fn global_add_atom_w(_name: str) -> Option<u16> { .Some(0xC042u16) }
+    fn global_add_atom_a(_name: str) -> Option<u16> { .Some(0xC042u16) }
+    fn global_get_atom_name_w(_atom: u16, _buf: u64, _max: i32) -> i32 { 0i32 }
+    fn global_get_atom_name_a(_atom: u16, _buf: u64, _max: i32) -> i32 { 0i32 }
+    fn global_alloc_zeroed(_flags: u32, _size: u64) -> u64 { heap_va }
+    fn global_free(_h: u64) -> bool { true }
+    fn global_size(h: u64) -> u64 { if h == heap_va && heap_va != 0u64 { 256u64 } else { 0u64 } }
+    fn global_lock(h: u64) -> u64 { h }
+    fn global_unlock(_h: u64) {}
+    fn local_alloc(_f: u32, _sz: u64) -> u64 { 0u64 }
+    fn local_free(_h: u64) {}
+    fn find_load_lock_resource(hinst: u64, name_va: u64, _wide: bool, kind_id: u32) -> Option<ResourceView> {
+        if hinst == MOCK_MOD && kind_id == 6u32 && name_va == 1u64 && res_va != 0u64 {
+            .Some(ResourceView { ptr: res_va, size: res_len })
+        } else {
+            .None
+        }
+    }
+    fn has_loader() -> bool { true }
+    fn main_module_path() -> Option<str> { .None }
+    fn fs_read_file_bytes(_p: str, _m: u64) -> Option<Vec<u8>> { .None }
+    fn get_user_default_lang_id() -> u16 { 0x0409u16 }
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_oemcp() -> u32 { 65001u32 }
+    fn is_dbcs_lead_byte_ex(_cp: u32, _b: u8) -> bool { false }
+    fn mb_to_wide(_cp: u32, _b: [u8], _s: bool) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _u: [u16]) -> Option<Vec<u8>> { .None }
+    fn get_string_type1(_ch: u16) -> Option<u16> { .None }
+
+    fn has_se_tcb_privilege() -> Result<bool, u32> {
+        if trusted { .Ok(true) } else { .Err(ERR_PRIVILEGE_NOT_HELD) }
+    }
+    fn initiate_system_shutdown(_f: bool, _r: bool, _rsn: u32) -> bool { trusted }
+    fn token_auth_id() -> Result<u64, u32> { .Ok(0x0000_0001_0000_03E7u64) }
+    fn token_user_sid() -> Option<Vec<u8>> { .Some(t_user_sid()) }
+    fn capture_primary_identity() -> Result<PrimaryTokenIdentity, u32> {
+        .Ok(PrimaryTokenIdentity {
+            user_sid: t_user_sid()
+            logon_sid: .None
+            app_container_sid: .None
+            session_id: 1u32
+            integrity_rid: 0x2000u32
+        })
+    }
+    fn effective_token_integrity() -> EffectiveIntegrity {
+        EffectiveIntegrity { valid: true, rid: if allow_acl { 0x2000u32 } else { 0x1000u32 }, policy: 1u32 }
+    }
+    fn user_object_check(_sd: [u8], desired: u32, _m: [u32; 4]) -> Result<u32, u32> {
+        if allow_acl { .Ok(desired) } else { .Err(ERR_ACCESS_DENIED) }
+    }
+    fn labeled_user_object_check(_sd: [u8], desired: u32, _m: [u32; 4], _rid: u32) -> Result<u32, u32> {
+        if allow_acl { .Ok(desired) } else { .Err(ERR_ACCESS_DENIED) }
+    }
+    fn advapi_trace_mixed_dpi() {}
+
+    fn powrprof_register_setting(_s: u64, _f: u32, _r: u64) -> Result<u64, u32> { .Ok(0x8888u64) }
+    fn powrprof_unregister_setting(h: u64) -> u32 { if h == 0x8888u64 { 0u32 } else { ERR_INVALID_HANDLE } }
+    fn powrprof_register_suspend(_f: u32, _r: u64, _c: u64, _x: u64) -> Result<u64, u32> { .Ok(0x9999u64) }
+    fn powrprof_unregister_suspend(h: u64) -> u32 { if h == 0x9999u64 { 0u32 } else { ERR_INVALID_HANDLE } }
+    fn imm_send_request(_h: u64, _p: i64, _w: bool) -> i64 { 1i64 }
+    fn imm_legacy_enabled(_h: u64, _st: Option<bool>) -> i32 { WIN32_TRUE }
+    fn imm_builtin_wndproc_available() -> bool { true }
+    fn imm_call_wndproc(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0x66i64 }
+    fn ole_clipboard_metafile(_h: u64) -> Option<u64> { .None }
+
+    fn platform_is_ios() -> bool { false }
+    fn platform_is_active() -> bool { false }
+    fn platform_is_main_thread() -> bool { false }
+    fn platform_single_surface() -> bool { true }
+    fn platform_beep() -> bool { true }
+    fn platform_alert(_c: str, _t: str, _b: [str], _e: bool) -> Option<u64> { .None }
+    fn platform_clipboard_change_count() -> Option<i64> { .None }
+    fn platform_clipboard_get_text() -> Option<str> { .None }
+    fn platform_clipboard_set_text(_t: str) -> Option<i64> { .None }
+    fn platform_clipboard_clear() -> Option<i64> { .None }
+    fn can_invoke_guest_hooks() -> bool { true }
+    fn has_guest_dispatcher() -> bool { true }
+    fn has_guest13_dispatcher() -> bool { true }
+    fn is_validated_guest_code(addr: u64) -> bool { addr == MOCK_GUEST_CB }
+    fn audit_guest_callable(addr: u64) -> bool { addr == MOCK_GUEST_CB }
+    fn call_guest8(addr: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        if addr == MOCK_GUEST_CB { 1u64 } else { 0u64 }
+    }
+    fn register_native_va(_va: u64) {}
+}
+
+test "win32_user32_b dispatch catalog, ordinals, and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_2700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert NAMED_EXPORT_COUNT == 266u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 4u64
+    assert FIXED_ORDINAL_COUNT == 6u64
+    assert EXPORT_COUNT == 270u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 270u64 * 16u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 270u64
+    // 266 named + 2 named@ord extra keys + 4 ordinal-only = 272 registry entries.
+    assert reg.builtin_count() == 272u64
+
+    let prev = ""
+    let ord_seen: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(tok) = export_token(i) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 8u64)
+        assert export_id_from_va(tok) == .Some(i)
+        if i < NAMED_EXPORT_COUNT {
+            assert !is_ordinal_only(i)
+            let .Some(nm) = export_name_by_id(i) else {
+                assert false
+                return
+            }
+            if i > 0u64 { assert prev < nm }
+            prev = nm.clone()
+            assert export_id_by_name(nm) == .Some(i)
+            assert reg.resolve_name(USER32_DLL, nm)? == .FnPtr(tok)
+        } else {
+            assert is_ordinal_only(i)
+            assert export_name_by_id(i).is_none()
+        }
+        if ordinal_for_id(i) is .Some(ord) {
+            ord_seen += 1u64
+            assert export_id_by_ordinal(ord) == .Some(i)
+            assert reg.resolve_ordinal(USER32_DLL, ord)? == .FnPtr(tok)
+        }
+    }
+    assert ord_seen == 6u64
+    assert !reg.contains_direct(USER32_DLL, .Name("#2512"))
+    assert !reg.contains_direct(USER32_DLL, .Name("#2570"))
+    assert !reg.contains_direct(USER32_DLL, .Name("NtUserGetSysMenuOffset"))
+    assert !reg.contains_direct(USER32_DLL, .Name("AlignRects"))
+    assert reg.resolve_name(USER32_DLL, "SetUserObjectCapability")? == reg.resolve_ordinal(USER32_DLL, 2672u16)?
+    assert reg.resolve_name(USER32_DLL, "SetWindowMessageCapability")? == reg.resolve_ordinal(USER32_DLL, 2673u16)?
+    assert is_dispatch_va(thunk_va(0u64))
+    assert is_dispatch_va(thunk_va(THUNK_COUNT - 1u64))
+    assert !is_dispatch_va(thunk_va(THUNK_COUNT))
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = User32BState.new()
+        let p = guest_vm_alloc_zero(mut s, 64u64)
+        assert p != 0u64
+        assert s.tracked_vm_count() == 1u64
+        s.destroy()
+        assert s.is_destroyed()
+        assert s.tracked_vm_count() == 0u64
+        s.destroy()
+        assert dispatch_by_name(mut s, "CreateMenu", Win64Args {}).is_none()
+    }
+}
+
+test "win32_user32_b unaligned Win64Args and chars/unicode/MBToWCSEx/WCSToMBEx" {
+    provide { port_guest_mem.GuestMemSys, User32BHost.Unavailable } {
+        t_run_chars_and_args()
+    }
+}
+
+priv fn t_run_chars_and_args() needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let (va, len) = t_alloc(1u64)
+    defer { t_free(va, len) }
+    let rsp = va + 3u64
+    assert wr_u64(rsp + 0x28u64, 0x1122_3344_5566_7788u64)
+    let a = Win64Args.from_regs(1u64, 2u64, 3u64, 4u64, rsp)
+    assert a.arg(4u64) == 0x1122_3344_5566_7788u64
+    let hc = Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, rsp + 8u64)
+    assert hc.arg(4u64) == 0x1122_3344_5566_7788u64
+
+    let s = User32BState.new()
+    assert u32b_char_lower_w(0x00C9u64) == 0x00E9u64
+    assert u32b_char_upper_w(0x03C9u64) == 0x03A9u64
+    assert u32b_char_lower_a(65u64) == 97u64
+    assert u32b_char_upper_a(122u64) == 90u64
+    assert u32b_is_char_alpha_w(65u16) == WIN32_TRUE
+    assert u32b_is_char_alnum_w(53u16) == WIN32_TRUE
+    assert u32b_is_char_lower_w(0x00E9u16) == WIN32_TRUE
+    assert u32b_is_char_upper_w(0x00C9u16) == WIN32_TRUE
+    let ws = va + 0x101u64
+    t_write_wstr(ws, "AbC")
+    assert u32b_char_lower_buff_w(ws, 3u32) == 3u32
+    assert rd_u16(ws) == .Some(97u16)
+    assert rd_u16(ws + 4u64) == .Some(99u16)
+    assert u32b_char_upper_w(ws) == ws
+    assert rd_u16(ws) == .Some(65u16)
+    assert u32b_char_next_w(ws) == ws + 2u64
+    assert u32b_char_prev_w(ws, ws + 2u64) == ws
+
+    let src = va + 0x201u64
+    let dst_slot = va + 0x240u64
+    t_write_cstr(src, "Hi")
+    let out_w = va + 0x260u64
+    assert wr_u64(dst_slot, out_w)
+    assert u32b_mb_to_wcs_ex(0u16, src, 2i32, dst_slot, 8i32, 0i32) == 2i32
+    assert rd_u16(out_w) == .Some(72u16)
+    assert rd_u16(out_w + 2u64) == .Some(105u16)
+    let out_a = va + 0x280u64
+    assert wr_u64(dst_slot, out_a)
+    assert u32b_wcs_to_mb_ex(0u16, out_w, 2i32, dst_slot, 8i32, 0i32) == 2i32
+    assert rd_u8(out_a) == .Some(72u8)
+    assert rd_u8(out_a + 1u64) == .Some(105u8)
+    s.destroy()
+}
+
+test "win32_user32_b fail-closed Unavailable host" {
+    provide { port_guest_mem.GuestMemSys, User32BHost.Unavailable } {
+        t_run_fail_closed()
+    }
+}
+
+priv fn t_run_fail_closed() needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let s = User32BState.new()
+    assert u32b_register_logon_process(mut s, 0x10u64, WIN32_TRUE) == 0u32
+    assert u32b_register_services_process(mut s, 0u32) == WIN32_FALSE
+    assert u32b_lock_work_station(s) == WIN32_FALSE
+    assert u32b_exit_windows_ex(mut s, 3u32, 0u32) == WIN32_FALSE
+    assert get_last_error() == ERR_INVALID_PARAMETER
+    assert u32b_exit_windows_ex(mut s, 2u32, 0u32) == WIN32_FALSE
+    assert get_last_error() == ERR_PRIVILEGE_NOT_HELD
+    assert u32b_message_box_ex_a(mut s, 0u64, 0u64, 0u64, 0u32, 0u16) == IDOK
+    assert u32b_message_box_ex_a(mut s, 0u64, 0u64, 0u64, 4u32, 0u16) == 0i32
+    assert get_last_error() == ERR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    assert u32b_message_box_ex_a(mut s, 0u64, 0u64, 0u64, 0x4000u32, 0u16) == 0i32
+    assert get_last_error() == ERR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    assert u32b_message_box_indirect_w(mut s, 0u64) == 0i32
+    assert get_last_error() == ERR_INVALID_PARAMETER
+    assert u32b_enable_nc_dpi_scaling(MOCK_HWND) == WIN32_FALSE
+    assert u32b_open_input_desktop(mut s, 0u32, WIN32_FALSE, 1u32) == 0u64
+    s.destroy()
+}
+
+test "win32_user32_b accelerators, hooks, api_hook, dpi, clipboard" {
+    provide { port_guest_mem.GuestMemSys } {
+        t_run_accel_hooks_dpi_clip()
+    }
+}
+
+priv fn t_run_accel_hooks_dpi_clip() needs { port_guest_mem.GuestMemSys } {
+    let (va, len) = t_alloc(2u64)
+    defer { t_free(va, len) }
+    let tid = current_tid()
+    let heap = va + 0x1000u64
+    provide { MockHost(tid, heap, 0u64, 0u64, true, 32000i64, true) } {
+        let s = User32BState.new()
+        // Accelerators (unaligned 6-byte stride)
+        let ap = va + 1u64
+        assert wr_u8(ap, 9u8)
+        assert wr_u16(ap + 2u64, 65u16)
+        assert wr_u16(ap + 4u64, 42u16)
+        let ha = u32b_create_accelerator_table_a(mut s, ap, 1i32)
+        assert ha != 0u64 && (ha >> 32u64) == 0u64
+        assert u32b_copy_accelerator_table_w(s, ha, 0u64, 0i32) == 1i32
+        let dst = va + 0x21u64
+        assert u32b_copy_accelerator_table_w(s, ha, dst, 2i32) == 1i32
+        assert rd_u16(dst + 4u64) == .Some(42u16)
+        assert u32b_destroy_accelerator_table(mut s, ha) == WIN32_TRUE
+        assert u32b_destroy_accelerator_table(mut s, ha) == WIN32_FALSE
+
+        // Hooks & WinEvent
+        let hh = u32b_set_windows_hook_ex_w(mut s, WH_CALLWNDPROC, MOCK_GUEST_CB, 0u64, tid)
+        assert hh != 0u64 && has_modal_driver(s)
+        assert u32b_unhook_windows_hook_ex(mut s, hh) == WIN32_TRUE
+        assert u32b_set_windows_hook_ex_w(mut s, 8i32, MOCK_GUEST_CB, 0u64, 0u32) == 0u64
+        assert get_last_error() == ERR_INVALID_HOOK_FILTER
+        let hw = u32b_set_win_event_hook(mut s, 0x10u32, 0x20u32, 0u64, MOCK_GUEST_CB, MOCK_PID, tid, 0u32)
+        assert hw != 0u64 && u32b_is_win_event_hook_installed(s, 0x18u32) == WIN32_TRUE
+        u32b_notify_win_event(s, 0x18u32, MOCK_HWND, 0i32, 0i32)
+        assert u32b_unhook_win_event(mut s, hw) == WIN32_TRUE
+        assert u32b_is_win_event_hook_installed(s, 0x18u32) == WIN32_FALSE
+
+        // User API hook (atomic reject + unaligned output)
+        let new_t = va + 0x101u64
+        let old_t = va + 0x141u64
+        assert wr_u64(new_t, 0xDEADu64)
+        assert u32b_register_user_api_hook(mut s, new_t, old_t) == WIN32_FALSE
+        assert rd_u64(old_t) == .Some(0u64)
+        assert wr_u64(new_t, MOCK_GUEST_CB)
+        assert u32b_register_user_api_hook(mut s, new_t, old_t) == WIN32_TRUE
+        assert rd_u64(old_t) == .Some(thunk_va(THUNK_ORIG_DIALOG))
+        u32b_unregister_user_api_hook(mut s)
+
+        // DPI
+        assert u32b_is_valid_dpi_context(-4i64) == WIN32_TRUE
+        assert u32b_get_awareness_from_dpi_context(-4i64) == 2i32
+        assert u32b_get_dpi_from_dpi_context(-1i64) == 96u32
+        assert u32b_are_dpi_contexts_equal(-4i64, 0x22i64) == WIN32_TRUE
+        assert u32b_set_process_dpi_awareness(mut s, 2i32) == S_OK
+        assert u32b_set_process_dpi_awareness_internal(mut s, 0i32) == WIN32_FALSE
+        assert get_last_error() == ERR_ACCESS_DENIED
+        let prev_ctx = u32b_set_thread_dpi_context(mut s, -1i64)
+        assert u32b_get_awareness_from_dpi_context(u32b_get_thread_dpi_context(s)) == 0i32
+        let _ = u32b_set_thread_dpi_context(mut s, prev_ctx)
+        assert u32b_set_thread_dpi_hosting_behavior(mut s, 1i32) == 0i32
+        assert u32b_get_thread_dpi_hosting_behavior(s) == 1i32
+        assert u32b_enable_nc_dpi_scaling(MOCK_HWND) == WIN32_TRUE
+        assert u32b_enable_nc_dpi_scaling(MOCK_CHILD_HWND) == WIN32_FALSE
+        assert u32b_get_dpi_for_monitor(s, MOCK_MONITOR, 0i32, va + 0x200u64, va + 0x204u64) == S_OK
+        assert rd_u32(va + 0x200u64) == .Some(192u32)
+
+        // Clipboard & sorted enum
+        assert win_to_macos_newlines("a\r\nb\rc") == "a\nb\nc"
+        assert macos_to_win_newlines("a\nb\r\nc") == "a\r\nb\r\nc"
+        assert clipboard_open(mut s, MOCK_HWND) == WIN32_TRUE
+        assert clipboard_empty(mut s) == WIN32_TRUE
+        assert clipboard_set_data(mut s, 0x0205u32, 0x10u64) == 0x10u64
+        assert clipboard_set_data(mut s, 0x0201u32, 0x20u64) == 0x20u64
+        assert u32b_count_clipboard_formats(mut s) == 2i32
+        assert u32b_enum_clipboard_formats(mut s, 0u32) == 0x0201u32
+        assert u32b_enum_clipboard_formats(mut s, 0x0201u32) == 0x0205u32
+        assert u32b_enum_clipboard_formats(mut s, 0x0205u32) == 0u32
+        assert wr_u32(va + 0x300u64, 0x0205u32)
+        assert u32b_get_priority_clipboard_format(mut s, va + 0x300u64, 1i32) == 0x0205i32
+        assert clipboard_close(mut s) == WIN32_TRUE
+        assert u32b_add_clipboard_format_listener(mut s, MOCK_HWND) == WIN32_TRUE
+        assert u32b_add_clipboard_format_listener(mut s, MOCK_HWND) == WIN32_FALSE
+        assert u32b_remove_clipboard_format_listener(mut s, MOCK_HWND) == WIN32_TRUE
+        assert u32b_set_clipboard_viewer(mut s, MOCK_HWND) == 0u64
+        assert u32b_get_clipboard_viewer(s) == MOCK_HWND
+        assert u32b_change_clipboard_chain(mut s, MOCK_HWND, 0u64) == WIN32_TRUE
+        assert u32b_get_clipboard_viewer(s) == 0u64
+        s.destroy_with_host()
+    }
+}
+
+test "win32_user32_b menus, capabilities, templates, bar, tracking, stations, drawing" {
+    provide { port_guest_mem.GuestMemSys } {
+        t_run_menus_stations_draw()
+    }
+}
+
+priv fn t_run_menus_stations_draw() needs { port_guest_mem.GuestMemSys } {
+    let (va, len) = t_alloc(2u64)
+    defer { t_free(va, len) }
+    let tid = current_tid()
+    // Build a 1-entry RT_STRING block at va + 0x1000 (index 1 = "Hello")
+    let res = va + 0x1000u64
+    assert wr_u16(res, 0u16)
+    assert wr_u16(res + 2u64, 5u16)
+    t_write_wstr(res + 4u64, "Hello")
+
+    provide { MockHost(tid, 0u64, res, 32u64, true, 32000i64, true) } {
+        let s = User32BState.new()
+        // LoadStringW / PeResources
+        assert PeResources.from_bytes([]).is_none()
+        let ls_buf = va + 0x10u64
+        assert u32b_load_string_w(MOCK_MOD, 1u32, ls_buf, 16i32) == 5i32
+        assert rd_u16(ls_buf) == .Some(72u16)
+
+        // Menus
+        let root = u32b_create_menu(mut s)
+        let sub = u32b_create_popup_menu(mut s)
+        assert u32b_is_menu(s, root) == WIN32_TRUE
+        let lbl = va + 0x80u64
+        t_write_cstr(lbl, "&File")
+        assert u32b_append_menu_a(mut s, root, MF_POPUP, sub, lbl) == WIN32_TRUE
+        assert u32b_append_menu_a(mut s, sub, MF_POPUP, root, lbl) == WIN32_FALSE
+        assert u32b_get_menu_index(s, root, sub) == 0u32
+        assert u32b_append_menu_a(mut s, sub, 0u32, 100u64, lbl) == WIN32_TRUE
+        assert u32b_append_menu_a(mut s, sub, 0u32, 101u64, lbl) == WIN32_TRUE
+        assert u32b_check_menu_radio_item(mut s, root, 100u32, 101u32, 100u32, 0u32) == WIN32_TRUE
+        assert u32b_set_menu_default_item(mut s, sub, 101u32, 0u32) == WIN32_TRUE
+        assert u32b_get_menu_default_item(s, sub, 0u32, 0u32) == 101u32
+        assert u32b_set_menu_context_help_id(mut s, root, 77u32) == WIN32_TRUE
+        assert u32b_get_menu_context_help_id(s, root) == 77u32
+        assert u32b_set_menu(mut s, MOCK_HWND, root) == WIN32_TRUE
+        assert u32b_hilite_menu_item(mut s, MOCK_HWND, root, 0u32, MF_BYPOSITION | MF_HILITE) == WIN32_TRUE
+        let mbi = va + 0x101u64
+        assert wr_u32(mbi, 48u32)
+        assert u32b_get_menu_bar_info(mut s, MOCK_HWND, -3i32, 1i32, mbi) == WIN32_TRUE
+        assert rd_u64(mbi + 24u64) == .Some(root)
+        assert rd_u32(mbi + 40u64) == .Some(2u32)
+        assert u32b_calc_menu_bar(mut s, MOCK_HWND, 0u32, 200u32, 0u32, va + 0x181u64) > 0u32
+        assert u32b_draw_menu_bar_temp(mut s, MOCK_HWND, MOCK_DC, va + 0x181u64, root, 0u64) > 0u32
+        let sysm = u32b_get_system_menu(mut s, MOCK_HWND, WIN32_FALSE)
+        assert sysm != 0u64 && u32b_get_menu_item_count(s, sysm) == 7i32
+        assert nt_user_get_sys_menu_offset(mut s, MOCK_HWND) == 0x2000u64
+
+        // v0 MENU template
+        let tmpl = va + 0x200u64
+        assert wr_u16(tmpl, 0u16)
+        assert wr_u16(tmpl + 2u64, 0u16)
+        assert wr_u16(tmpl + 4u64, 0x80u16)
+        assert wr_u16(tmpl + 6u64, 55u16)
+        t_write_wstr(tmpl + 8u64, "Ok")
+        let lm = u32b_load_menu_indirect_w(mut s, tmpl)
+        assert lm != 0u64 && u32b_get_menu_item_id(s, lm, 0i32) == 55u32
+
+        // Capabilities (#2672 / #2673)
+        let sid_va = va + 0x240u64
+        assert wr_bytes(sid_va, t_user_sid().view_of())
+        assert u32b_set_user_object_capability(mut s, root, 0x10u32, sid_va + 1u64, WIN32_FALSE) == WIN32_FALSE
+        assert u32b_set_user_object_capability(mut s, root, 0x10u32, sid_va, WIN32_FALSE) == WIN32_TRUE
+        assert u32b_set_user_object_capability(mut s, root, 0x10u32, sid_va, WIN32_TRUE) == WIN32_TRUE
+        assert u32b_set_window_message_capability(mut s, MOCK_HWND, WM_COMMAND, sid_va, WIN32_FALSE) == WIN32_TRUE
+        assert u32b_set_window_message_capability(mut s, MOCK_HWND, WM_COMMAND, sid_va, WIN32_TRUE) == WIN32_TRUE
+        assert u32b_end_menu(mut s) == WIN32_FALSE
+        assert u32b_track_popup_menu_ex(mut s, lm, 0u32, 0i32, 0i32, MOCK_HWND, 0u64) == WIN32_FALSE
+        assert get_last_error() == ERR_REQUIRES_INTERACTIVE_WINDOWSTATION
+        assert u32b_destroy_menu(mut s, lm) == WIN32_TRUE
+
+        // Mouse tracking
+        let tme = va + 0x280u64
+        assert wr_u32(tme, 24u32)
+        assert wr_u32(tme + 4u64, TME_HOVER | TME_LEAVE)
+        assert wr_u64(tme + 8u64, MOCK_HWND)
+        assert wr_u32(tme + 16u64, 50u32)
+        assert tracking_track(mut s, tme) == WIN32_TRUE
+        assert wr_u32(tme + 4u64, TME_QUERY)
+        assert tracking_track(mut s, tme) == WIN32_TRUE
+        assert rd_u32(tme + 4u64) == .Some(TME_HOVER | TME_LEAVE)
+        assert tracking_poll(mut s) <= 50u32
+
+        // Window stations, desktops & security
+        let sname = va + 0x300u64
+        t_write_cstr(sname, "TestSta")
+        let hst = u32b_create_window_station_a(mut s, sname, 1u32, 0x1000_0000u32, 0u64)
+        assert hst != 0u64
+        assert u32b_create_window_station_a(mut s, sname, 1u32, 0x1000_0000u32, 0u64) == 0u64
+        assert get_last_error() == ERR_ALREADY_EXISTS
+        let need_va = va + 0x320u64
+        // Short ANSI buffer reports Unicode size (8 * 2 = 16)
+        assert u32b_get_user_object_information_a(s, hst, UOI_NAME, va + 0x340u64, 2u32, need_va) == WIN32_FALSE
+        assert rd_u32(need_va) == .Some(16u32)
+        let si_va = va + 0x360u64
+        assert wr_u32(si_va, 4u32)
+        assert u32b_get_user_object_security(mut s, hst, si_va, 0u64, 0u32, need_va) == WIN32_FALSE
+        assert get_last_error() == ERR_INSUFFICIENT_BUFFER
+        let sd_len = rd_u32(need_va) ?? 0u32
+        assert sd_len > 28u32
+        let sd_buf = va + 0x400u64
+        assert u32b_get_user_object_security(mut s, hst, si_va, sd_buf, sd_len, need_va) == WIN32_TRUE
+        assert u32b_set_user_object_security(mut s, hst, si_va, sd_buf) == WIN32_TRUE
+        let uof = va + 0x380u64
+        assert wr_u32(uof, 1u32)
+        assert wr_u32(uof + 4u64, 0u32)
+        assert wr_u32(uof + 8u64, 0u32)
+        assert u32b_set_user_object_information(mut s, hst, UOI_FLAGS, uof, 12u32) == WIN32_TRUE
+        assert s.try_get_handle_flags(hst) == .Some(HANDLE_FLAG_INHERIT)
+        let dup = s.try_duplicate_handle(hst, DuplicateOptions { inherit: false, desired_access: 0u32, same_access: true })
+        assert dup is .Some(.Ok(_))
+        if dup is .Some(.Ok(h2)) { assert s.try_close_handle(h2) == .Some(true) }
+        assert u32b_close_window_station(mut s, hst) == WIN32_TRUE
+        assert u32b_get_thread_desktop(s, 0u32) != 0u64
+        assert u32b_close_window_station(mut s, u32b_get_process_window_station(s)) == WIN32_FALSE
+
+        // Paint, Edge, Caption, Text, State
+        assert wr_rect(va + 0x501u64, Rect.new(0i32, 0i32, 40i32, 20i32))
+        assert u32b_draw_edge(mut s, MOCK_DC, va + 0x501u64, 5u32, 0x200Fu32) == WIN32_TRUE
+        assert rd_rect(va + 0x501u64) == .Some(Rect.new(2i32, 2i32, 38i32, 18i32))
+        assert u32b_draw_caption(mut s, MOCK_HWND, MOCK_DC, va + 0x501u64, 0x1029u32) == WIN32_TRUE
+        let idx_va = va + 0x541u64
+        let col_va = va + 0x561u64
+        assert wr_i32(idx_va, 15i32)
+        assert wr_u32(col_va, 0x0011_2233u32)
+        assert u32b_set_sys_colors(mut s, 1i32, idx_va, col_va) == WIN32_TRUE
+        assert get_sys_color(s, 15i32) == 0x0011_2233u32
+        assert wr_u64(va + 0x580u64, MOCK_BRUSH)
+        let tok = u32b_set_sys_colors_temp(mut s, col_va, va + 0x580u64, 1u64)
+        assert tok != 0u64
+        assert u32b_set_sys_colors_temp(mut s, 0u64, 0u64, tok) == 1u64
+        let txt_va = va + 0x600u64
+        t_write_cstr(txt_va, "Hello")
+        assert wr_rect(va + 0x620u64, Rect.new(0i32, 0i32, 200i32, 40i32))
+        assert u32b_draw_text_a(MOCK_DC, txt_va, -1i32, va + 0x620u64, DT_SINGLELINE | DT_CALCRECT) == 16i32
+        assert rd_rect(va + 0x620u64) == .Some(Rect.new(0i32, 0i32, 40i32, 16i32))
+        assert u32b_get_tabbed_text_extent_a(MOCK_DC, txt_va, 5i32, 0i32, 0u64) == ((16u32 << 16u32) | 40u32)
+        assert u32b_draw_state_a(mut s, MOCK_DC, MOCK_BRUSH, 0u64, txt_va.cast_signed(), 0u64, 0i32, 0i32, 0i32, 0i32, 1u32) == WIN32_TRUE
+        assert u32b_gray_string_a(mut s, MOCK_DC, MOCK_BRUSH, 0u64, txt_va.cast_signed(), 0i32, 0i32, 0i32, 0i32, 0i32) == WIN32_TRUE
+
+        // Session, SPI, layout, filter, settings, ordinals, msgbox timeout
+        assert u32b_register_logon_process(mut s, MOCK_SELF_PROC, WIN32_TRUE) == 1u32
+        assert u32b_set_logon_notify_window(mut s, u32b_get_process_window_station(s), MOCK_HWND) == 1u32
+        assert u32b_lock_work_station(s) == WIN32_TRUE
+        assert u32b_register_tasklist(MOCK_HWND.to_u32()) == 1u32
+        set_last_error(0x4567u32)
+        assert u32b_user_signal_proc(mut s, 0x10u32, tid, 2u32, 0u16) == 0u16
+        assert get_last_error() == 0x4567u32
+        assert u32b_change_window_message_filter(mut s, 0x401u32, 1u32) == WIN32_TRUE
+        assert u32b_set_display_auto_rotation_preferences(mut s, 3u32) == WIN32_TRUE
+        assert u32b_get_display_auto_rotation_prefs_by_pid(s, MOCK_PID, va + 0x700u64, va + 0x704u64) == WIN32_TRUE
+        assert rd_u32(va + 0x700u64) == .Some(3u32)
+        assert rd_i32(va + 0x704u64) == .Some(WIN32_FALSE)
+        assert u32b_set_thread_queue_merge_setting(tid, 0u32) == WIN32_TRUE
+        assert u32b_is_shell_frame_window(MOCK_HWND) == WIN32_TRUE
+        assert u32b_force_focus_based_mouse_wheel_routing(1i32) == WIN32_TRUE
+        assert u32b_message_box_timeout_a(mut s, MOCK_HWND, 0u64, 0u64, 0u32, 0x0409u16, 16u32) == 32000i32
+        assert dispatch_thunk_with_host(mut s, THUNK_MSGBOX_TIMEOUT_PROC, Win64Args.from_regs(MOCK_DLG_HWND, WM_TIMER.to_u64(), 0x5342u64, 0u64, 0u64)) == .Some(1u64)
+
+        // Live dispatch_va_with_host / dispatch_va across all 3 bands + ordinal-only slot
+        let .Some(cm_id) = export_id_by_name("CreateMenu") else {
+            assert false
+            return
+        }
+        let .Some(cm_tok) = export_token(cm_id) else {
+            assert false
+            return
+        }
+        let dm = dispatch_va_with_host(mut s, cm_tok, Win64Args {}) ?? 0u64
+        assert dm != 0u64
+        let .Some(im_id) = export_id_by_name("IsMenu") else {
+            assert false
+            return
+        }
+        let .Some(im_tok) = export_token(im_id) else {
+            assert false
+            return
+        }
+        assert dispatch_va_with_host(mut s, im_tok, Win64Args.from_regs(dm, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        let .Some(o2512_id) = export_id_by_ordinal(2512u16) else {
+            assert false
+            return
+        }
+        let .Some(o2512_tok) = export_token(o2512_id) else {
+            assert false
+            return
+        }
+        assert dispatch_va_with_host(mut s, o2512_tok, Win64Args.from_regs(MOCK_PID.to_u64(), va + 0x710u64, va + 0x714u64, 0u64, 0u64)) == .Some(1u64)
+        assert rd_u32(va + 0x710u64) == .Some(3u32)
+        assert rd_i32(va + 0x714u64) == .Some(WIN32_FALSE)
+        assert dispatch_va(mut s, thunk_va(THUNK_ORIG_SCROLL_DRAW), Win64Args {}).is_none()
+        let alt_base: u64 = 0xFFFF_4000_2780_0000u64
+        assert dispatch_va_at_with_host(mut s, alt_base, 16u64, alt_base + im_id * 16u64, Win64Args.from_regs(dm, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        let _ = u32b_destroy_menu(mut s, dm)
+
+        s.on_window_destroyed(MOCK_HWND)
+        assert u32b_is_menu(s, root) == WIN32_FALSE
+        s.destroy_with_host()
+    }
+}

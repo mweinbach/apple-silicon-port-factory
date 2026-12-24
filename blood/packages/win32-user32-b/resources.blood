@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Read-only PE resource directory reader and `LoadStringA`/`LoadStringW`.
+// Ported from crates/win32-rt/src/user32/resources.rs and misc.rs.
+// Directory traversal follows Wine 12.0-rc2 dlls/user32/exticon.c,
+// Copyright 2000 Juergen Schmied. `LoadStringA` follows Wine 12.0-rc2
+// dlls/kernelbase/string.c (Copyright (C) 1993-2026 the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_b
+
+pub const RESOURCE_MAX_BYTES: u64 = 80u64 * 1024u64 * 1024u64
+priv const RT_STRING: u32 = 6u32
+
+@derive(Eq, Show)
+pub enum ResName {
+    Id(u16)
+    Text(str)
+}
+
+@derive(Eq, Show)
+pub struct PeResources {
+    pub bytes: Vec<u8>
+    pub rva: u64
+}
+
+/// Parse only the `.rsrc` directory from a complete PE32/PE32+ file byte buffer.
+pub fn PeResources.from_bytes(data: [u8]) -> Option<PeResources> {
+    let size = data.len()
+    if size < 64u64 || data[0u64] != 0x4Du8 || data[1u64] != 0x5Au8 { return .None }
+    let .Some(at_u32) = sl_u32_le(data, 60u64) else { return .None }
+    let at = at_u32.to_u64()
+    let .Some(nt_end) = checked_add64(at, 24u64) else { return .None }
+    if nt_end > size { return .None }
+    if data[at] != 0x50u8 || data[at + 1u64] != 0x45u8 || data[at + 2u64] != 0u8 || data[at + 3u64] != 0u8 {
+        return .None
+    }
+    let .Some(sections_u16) = sl_u16_le(data, at + 6u64) else { return .None }
+    let .Some(opt_sz_u16) = sl_u16_le(data, at + 20u64) else { return .None }
+    let sections = sections_u16.to_u64()
+    let opt_sz = opt_sz_u16.to_u64()
+    let opt_off = at + 24u64
+    let .Some(tbl_off) = checked_add64(opt_off, opt_sz) else { return .None }
+    let .Some(tbl_bytes) = checked_mul64(sections, 40u64) else { return .None }
+    let .Some(hdr_end) = checked_add64(tbl_off, tbl_bytes) else { return .None }
+    if hdr_end > size || opt_sz < 120u64 { return .None }
+    let .Some(magic) = sl_u16_le(data, opt_off) else { return .None }
+    let dirs_off: u64 = if magic == 0x010Bu16 {
+        96u64
+    } else if magic == 0x020Bu16 {
+        112u64
+    } else {
+        return .None
+    }
+    if dirs_off + 24u64 > opt_sz { return .None }
+    let .Some(num_dirs) = sl_u32_le(data, opt_off + dirs_off - 4u64) else { return .None }
+    if num_dirs < 3u32 { return .None }
+    let .Some(rva_u32) = sl_u32_le(data, opt_off + dirs_off + 16u64) else { return .None }
+    let .Some(len_u32) = sl_u32_le(data, opt_off + dirs_off + 20u64) else { return .None }
+    let .Some(img_sz_u32) = sl_u32_le(data, opt_off + 56u64) else { return .None }
+    let rva = rva_u32.to_u64()
+    let len = len_u32.to_u64()
+    if rva == 0u64 || len < 16u64 || len > RESOURCE_MAX_BYTES { return .None }
+    let .Some(rva_end) = checked_add64(rva, len) else { return .None }
+    if rva_end > img_sz_u32.to_u64() { return .None }
+    for i in 0u64..sections {
+        let sec = tbl_off + i * 40u64
+        let .Some(start_u32) = sl_u32_le(data, sec + 12u64) else { continue }
+        let .Some(raw_sz_u32) = sl_u32_le(data, sec + 16u64) else { continue }
+        let .Some(raw_ptr_u32) = sl_u32_le(data, sec + 20u64) else { continue }
+        let start = start_u32.to_u64()
+        let raw_sz = raw_sz_u32.to_u64()
+        if rva < start { continue }
+        let rel = rva - start
+        let .Some(rel_end) = checked_add64(rel, len) else { continue }
+        if rel_end > raw_sz { continue }
+        let .Some(offset) = checked_add64(raw_ptr_u32.to_u64(), rel) else { return .None }
+        let .Some(bytes) = sl_copy_range(data, offset, len) else { return .None }
+        return .Some(PeResources { bytes: move bytes, rva })
+    }
+    .None
+}
+
+pub fn PeResources.open_host(path: str) -> Option<PeResources> needs { User32BHost } {
+    let .Some(raw) = User32BHost.fs_read_file_bytes(path, RESOURCE_MAX_BYTES) else { return .None }
+    PeResources.from_bytes(raw.view_of())
+}
+
+priv fn res_entries_span(bytes: [u8], dir: u64) -> Option<(u64, u64)> {
+    let .Some(named) = sl_u16_le(bytes, dir + 12u64) else { return .None }
+    let .Some(ids) = sl_u16_le(bytes, dir + 14u64) else { return .None }
+    let count = named.to_u64() + ids.to_u64()
+    let .Some(first) = checked_add64(dir, 16u64) else { return .None }
+    let .Some(span) = checked_mul64(count, 8u64) else { return .None }
+    let .Some(end) = checked_add64(first, span) else { return .None }
+    if end > bytes.len() { return .None }
+    .Some((first, count))
+}
+
+priv fn res_entry_matches(bytes: [u8], entry_off: u64, name: ResName) -> bool {
+    let .Some(field) = sl_u32_le(bytes, entry_off) else { return false }
+    match name {
+        .Id(id) => field == id.to_u32()
+        .Text(s) => {
+            if field < 0x8000_0000u32 { return false }
+            let at = (field - 0x8000_0000u32).to_u64()
+            let .Some(len_u16) = sl_u16_le(bytes, at) else { return false }
+            let len = len_u16.to_u64()
+            let .Some(b_len) = checked_mul64(len, 2u64) else { return false }
+            let .Some(raw) = sl_copy_range(bytes, at + 2u64, b_len) else { return false }
+            let units = bytes_le_to_u16_vec(raw.view_of())
+            if std.text.is_ascii(s) {
+                if len != s.len() { return false }
+                for i in 0u64..len {
+                    let u = units[i]
+                    if u > 127u16 || std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(u.to_u8()) {
+                        return false
+                    }
+                }
+                return true
+            }
+            let .Some(decoded) = utf16_to_str_strict(units.view_of()) else { return false }
+            str_eq_ignore_case_bmp(decoded, s)
+        }
+    }
+}
+
+priv fn res_find_child_dir(bytes: [u8], entry_off: u64) -> Option<(u64, u64)> {
+    let .Some(field) = sl_u32_le(bytes, entry_off + 4u64) else { return .None }
+    if field < 0x8000_0000u32 { return .None }
+    res_entries_span(bytes, (field - 0x8000_0000u32).to_u64())
+}
+
+pub fn PeResources.get(r: PeResources, ty: ResName, name: ResName) -> Option<Vec<u8>> {
+    let b = r.bytes.view_of()
+    let .Some((root_off, root_cnt)) = res_entries_span(b, 0u64) else { return .None }
+    let ty_off = 0u64
+    let ty_found = for i in 0u64..root_cnt {
+        let off = root_off + i * 8u64
+        if res_entry_matches(b, off, ty) {
+            ty_off = off
+            break true
+        }
+    } else {
+        false
+    }
+    if !ty_found { return .None }
+    let .Some((names_off, names_cnt)) = res_find_child_dir(b, ty_off) else { return .None }
+    let nm_off = 0u64
+    let nm_found = for i in 0u64..names_cnt {
+        let off = names_off + i * 8u64
+        if res_entry_matches(b, off, name) {
+            nm_off = off
+            break true
+        }
+    } else {
+        false
+    }
+    if !nm_found { return .None }
+    let .Some((langs_off, langs_cnt)) = res_find_child_dir(b, nm_off) else { return .None }
+    if langs_cnt == 0u64 { return .None }
+    let .Some(leaf_u32) = sl_u32_le(b, langs_off + 4u64) else { return .None }
+    let leaf = leaf_u32.to_u64()
+    if leaf + 16u64 > b.len() { return .None }
+    let .Some(data_rva_u32) = sl_u32_le(b, leaf) else { return .None }
+    let .Some(data_len_u32) = sl_u32_le(b, leaf + 4u64) else { return .None }
+    let data_rva = data_rva_u32.to_u64()
+    if data_rva < r.rva { return .None }
+    sl_copy_range(b, data_rva - r.rva, data_len_u32.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// `ui_resource`, `LoadStringW`, `LoadStringA`
+// ---------------------------------------------------------------------------
+
+pub fn ui_resource(hinst: u64, name_va: u64, wide: bool, kind_id: u32) -> Option<ResourceView> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if hinst == 0u64 && !User32BHost.has_loader() {
+        set_last_error(ERR_RESOURCE_TYPE_NOT_FOUND)
+        return .None
+    }
+    let .Some(view) = User32BHost.find_load_lock_resource(hinst, name_va, wide, kind_id) else {
+        return .None
+    }
+    if view.ptr == 0u64 || view.size == 0u64 {
+        set_last_error(ERR_INVALID_DATA)
+        return .None
+    }
+    .Some(view)
+}
+
+priv fn clear_load_string_out(buf: u64, cap: i32) needs { port_guest_mem.GuestMemSys } {
+    if cap > 0i32 {
+        let _ = wr_u16(buf, 0u16)
+    } else {
+        let _ = wr_u64(buf, 0u64)
+    }
+}
+
+pub fn u32b_load_string_w(hinst: u64, u_id: u32, lp_buffer: u64, cch_max: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if lp_buffer == 0u64 || cch_max < 0i32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let block_id = (u_id >> 4u32) + 1u32
+    let index = (u_id & 0x0Fu32).to_u64()
+    if block_id == 0u32 || block_id > 0xFFFFu32 {
+        clear_load_string_out(lp_buffer, cch_max)
+        return fail_bool(ERR_RESOURCE_NAME_NOT_FOUND)
+    }
+    if hinst == 0u64 && !User32BHost.has_loader() {
+        clear_load_string_out(lp_buffer, cch_max)
+        return fail_bool(ERR_RESOURCE_TYPE_NOT_FOUND)
+    }
+    let .Some(view) = User32BHost.find_load_lock_resource(hinst, block_id.to_u64(), true, RT_STRING) else {
+        clear_load_string_out(lp_buffer, cch_max)
+        return 0i32
+    }
+    if view.ptr == 0u64 || view.size < 2u64 {
+        clear_load_string_out(lp_buffer, cch_max)
+        return fail_bool(ERR_RESOURCE_DATA_NOT_FOUND)
+    }
+    let off: u64 = 0u64
+    let str_ptr: u64 = 0u64
+    let str_len: u64 = 0u64
+    for i in 0u64..=index {
+        let .Some(after_len) = checked_add64(off, 2u64) else { return fail_bool(ERR_INVALID_DATA) }
+        if after_len > view.size {
+            clear_load_string_out(lp_buffer, cch_max)
+            return fail_bool(ERR_RESOURCE_DATA_NOT_FOUND)
+        }
+        let .Some(len_addr) = checked_add64(view.ptr, off) else { return fail_bool(ERR_INVALID_DATA) }
+        let .Some(entry_u16) = rd_u16(len_addr) else { return fail_bool(ERR_INVALID_DATA) }
+        let entry_len = entry_u16.to_u64()
+        off = after_len
+        let .Some(entry_bytes) = checked_mul64(entry_len, 2u64) else { return fail_bool(ERR_INVALID_DATA) }
+        let .Some(after_str) = checked_add64(off, entry_bytes) else { return fail_bool(ERR_INVALID_DATA) }
+        if after_str > view.size {
+            clear_load_string_out(lp_buffer, cch_max)
+            return fail_bool(ERR_RESOURCE_DATA_NOT_FOUND)
+        }
+        if i == index {
+            str_ptr = checked_add64(view.ptr, off) ?? 0u64
+            str_len = entry_len
+            break
+        }
+        off = after_str
+    }
+    if str_len == 0u64 || str_ptr == 0u64 {
+        clear_load_string_out(lp_buffer, cch_max)
+        return fail_bool(ERR_RESOURCE_NAME_NOT_FOUND)
+    }
+    if cch_max == 0i32 {
+        let _ = wr_u64(lp_buffer, str_ptr)
+        set_last_error(ERR_SUCCESS)
+        return min_u64(str_len, std.i32.MAX.to_u64()).to_i32()
+    }
+    let copy_len = min_u64(str_len, (cch_max - 1i32).cast_unsigned().to_u64())
+    for i in 0u64..copy_len {
+        let u = rd_u16(str_ptr + i * 2u64) ?? 0u16
+        let _ = wr_u16(lp_buffer + i * 2u64, u)
+    }
+    let _ = wr_u16(lp_buffer + copy_len * 2u64, 0u16)
+    set_last_error(ERR_SUCCESS)
+    copy_len.to_i32()
+}
+
+pub fn u32b_load_string_a(mut s: User32BState, hinst: u64, id: u32, out: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if cap == 0i32 { return -1i32 }
+    if out == 0u64 || cap < 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let scratch = guest_vm_alloc_zero(mut s, 8u64)
+    if scratch == 0u64 {
+        let _ = wr_u8(out, 0u8)
+        return 0i32
+    }
+    let len = u32b_load_string_w(hinst, id & 0xFFFFu32, scratch, 0i32)
+    let res_ptr = rd_u64(scratch) ?? 0u64
+    guest_vm_free(mut s, scratch)
+    if len <= 0i32 || res_ptr == 0u64 {
+        let _ = wr_u8(out, 0u8)
+        return 0i32
+    }
+    let .Some(units) = rd_u16s_le(res_ptr, len.cast_unsigned().to_u64()) else {
+        let _ = wr_u8(out, 0u8)
+        return 0i32
+    }
+    let text = utf16_to_str_lossy(units.view_of())
+    let max_n = (cap - 1i32).cast_unsigned().to_u64()
+    let cut = if text.len() <= max_n { text.len() } else { text.floor_char_boundary(max_n) }
+    if cut > 0u64 {
+        let prefix = std.bytes.of_str(text[0u64..cut])
+        let _ = wr_bytes(out, prefix.view_of())
+    }
+    let _ = wr_u8(out + cut, 0u8)
+    cut.to_i32()
+}

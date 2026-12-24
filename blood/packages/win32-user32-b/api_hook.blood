@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Private USER32 and UXTHEME API hook table. Adapted from Wine 12.0-rc2
+// include/winuser.h and dlls/user32/hook.c.
+// Copyright 2002 Alexandre Julliard and 2005 Dmitry Timoshkov.
+
+namespace win32_user32_b
+
+pub const API_HOOK_ORIGINAL: u8 = 0u8
+pub const API_HOOK_THEME: u8 = 1u8
+pub const API_HOOK_CUSTOM: u8 = 2u8
+
+pub fn install_theme_hooks(mut s: User32BState) -> i32 {
+    s.api_hook_mode = API_HOOK_THEME
+    WIN32_TRUE
+}
+
+pub fn theme_hooks_active(s: User32BState) -> bool {
+    s.api_hook_mode == API_HOOK_THEME
+}
+
+pub fn thunk_orig_dialog(hwnd: u64, msg: u32, wp: u64, lp: i64, unicode: i32) -> i64 needs { User32BHost } {
+    User32BHost.def_dlg_proc(hwnd, msg, wp, lp, unicode == WIN32_FALSE)
+}
+
+pub fn thunk_orig_scroll(hwnd: u64, msg: u32, wp: u64, lp: i64, _unicode: i32) -> i64 needs { User32BHost } {
+    User32BHost.scroll_wndproc(hwnd, msg, wp, lp)
+}
+
+pub fn thunk_orig_button(
+    _hwnd: u64,
+    dc: u64,
+    glyph: u32,
+    area: u64,
+    down: i32,
+    disabled: i32,
+) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if glyph > 4u32 || !guest_valid(area, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let .Some(rect) = rd_rect(area) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let state = glyph | if disabled != WIN32_FALSE {
+        0x100u32
+    } else if down != WIN32_FALSE {
+        0x200u32
+    } else {
+        0u32
+    }
+    let _ = draw_frame_control_rect(dc, mut rect, 1u32, state)
+}
+
+priv fn api_hook_originals() -> [u64; 4] needs { User32BHost } {
+    [
+        thunk_va(THUNK_ORIG_DIALOG),
+        thunk_va(THUNK_ORIG_BUTTON),
+        User32BHost.original_scroll_draw_va(),
+        thunk_va(THUNK_ORIG_SCROLL),
+    ]
+}
+
+priv fn api_hook_eligible(address: u64) -> bool needs { User32BHost } {
+    User32BHost.has_guest_dispatcher() && User32BHost.is_validated_guest_code(address)
+}
+
+pub fn u32b_register_user_api_hook(
+    mut s: User32BState,
+    new_ptr: u64,
+    old_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if new_ptr == 0u64 {
+        return WIN32_FALSE
+    }
+    if !guest_valid(new_ptr, 32u64, false) || (old_ptr != 0u64 && !guest_valid(old_ptr, 32u64, true)) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let slots: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 {
+        let .Some(v) = rd_u64(new_ptr + i * 8u64) else {
+            return fail_bool(ERR_NOACCESS)
+        }
+        slots[i] = v
+    }
+    let defaults = api_hook_originals()
+    for i in 0u64..4u64 {
+        let p = slots[i]
+        if p == defaults[i] || p == 0u64 {
+            slots[i] = 0u64
+        } else if !api_hook_eligible(p) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        } else if i == 2u64 && !User32BHost.has_guest13_dispatcher() {
+            return fail_bool(ERR_NOT_SUPPORTED)
+        }
+    }
+    if old_ptr != 0u64 {
+        for i in 0u64..4u64 {
+            User32BHost.register_native_va(defaults[i])
+        }
+        for i in 0u64..4u64 {
+            if !wr_u64(old_ptr + i * 8u64, defaults[i]) {
+                return fail_bool(ERR_NOACCESS)
+            }
+        }
+    }
+    s.api_hook_mode = API_HOOK_CUSTOM
+    s.api_hook_table = slots
+    WIN32_TRUE
+}
+
+pub fn u32b_unregister_user_api_hook(mut s: User32BState) {
+    s.api_hook_mode = API_HOOK_ORIGINAL
+    s.api_hook_table = [0u64; 4]
+}
+
+priv fn api_hook_resolve(s: User32BState, index: u64) -> Option<u64> needs { User32BHost } {
+    if !can_invoke_hooks() || s.api_hook_mode != API_HOOK_CUSTOM {
+        return .None
+    }
+    let address = s.api_hook_table[index]
+    if address != 0u64 && api_hook_eligible(address) {
+        .Some(address)
+    } else {
+        .None
+    }
+}
+
+pub fn scroll_draw_target(s: User32BState) -> Option<u64> needs { User32BHost } {
+    if !User32BHost.has_guest13_dispatcher() {
+        return .None
+    }
+    api_hook_resolve(s, 2u64)
+}
+
+pub fn call_user_api_proc(
+    s: User32BState,
+    dialog: bool,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    unicode: i32,
+) -> Option<i64> needs { User32BHost } {
+    let idx = if dialog { 0u64 } else { 3u64 }
+    let .Some(target) = api_hook_resolve(s, idx) else {
+        return .None
+    }
+    let r = User32BHost.call_guest8(
+        target,
+        hwnd,
+        msg.to_u64(),
+        wp,
+        lp.cast_unsigned(),
+        unicode.to_i64().cast_unsigned(),
+        0u64,
+        0u64,
+        0u64,
+    )
+    .Some(r.cast_signed())
+}
+
+pub fn call_button_hook(
+    mut s: User32BState,
+    hwnd: u64,
+    dc: u64,
+    glyph: u32,
+    rect: Rect,
+    state: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(target) = api_hook_resolve(s, 1u64) else {
+        return false
+    }
+    let area = guest_vm_alloc_zero(mut s, 16u64)
+    if area == 0u64 {
+        return false
+    }
+    if !wr_rect(area, rect) {
+        guest_vm_free(mut s, area)
+        return false
+    }
+    let down = if (state & 0x200u32) != 0u32 { 1u64 } else { 0u64 }
+    let disabled = if (state & 0x100u32) != 0u32 { 1u64 } else { 0u64 }
+    let _ = User32BHost.call_guest8(
+        target,
+        hwnd,
+        dc,
+        glyph.to_u64(),
+        area,
+        down,
+        disabled,
+        0u64,
+        0u64,
+    )
+    guest_vm_free(mut s, area)
+    true
+}

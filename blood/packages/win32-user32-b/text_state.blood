@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// DrawText, TabbedTextOut, DrawState and GrayString adapted from Wine 12.0-rc2
+// dlls/user32/uitools.c and dlls/user32/text.c. Copyright 1993, 1994
+// Alexandre Julliard, 1997 Dimitrie O. Paun and Bertho A. Stultiens and
+// 2002 Bill Medland.
+
+namespace win32_user32_b
+
+pub const DT_WORDBREAK: u32 = 0x0010u32
+pub const DT_SINGLELINE: u32 = 0x0020u32
+pub const DT_EXPANDTABS: u32 = 0x0040u32
+pub const DT_TABSTOP: u32 = 0x0080u32
+pub const DT_NOCLIP: u32 = 0x0100u32
+pub const DT_EXTERNALLEADING: u32 = 0x0200u32
+pub const DT_CALCRECT: u32 = 0x0400u32
+pub const DT_NOPREFIX: u32 = 0x0800u32
+pub const DT_PATH_ELLIPSIS: u32 = 0x4000u32
+pub const DT_END_ELLIPSIS: u32 = 0x8000u32
+pub const DT_MODIFYSTRING: u32 = 0x0001_0000u32
+pub const DT_WORD_ELLIPSIS: u32 = 0x0004_0000u32
+
+priv const DST_COMPLEX: u32 = 0u32
+priv const DST_TEXT: u32 = 1u32
+priv const DST_PREFIXTEXT: u32 = 2u32
+priv const DST_ICON: u32 = 3u32
+priv const DST_BITMAP: u32 = 4u32
+priv const DSS_UNION: u32 = 0x10u32
+priv const DSS_DISABLED: u32 = 0x20u32
+priv const DSS_DEFAULT: u32 = 0x40u32
+priv const DSS_MONO: u32 = 0x80u32
+priv const DSS_HIDEPREFIX: u32 = 0x200u32
+priv const DSS_PREFIXONLY: u32 = 0x400u32
+priv const DSS_RIGHT: u32 = 0x8000u32
+priv const MAX_STATE_TEXT: u64 = 1u64 << 20u64
+
+pub fn measure_u16_width(hdc: u64, units: [u16]) -> Option<i32> needs { User32BHost } {
+    let .Some(sz) = User32BHost.gdi_get_text_extent_point32_w(hdc, units) else { return .None }
+    .Some(sz.0)
+}
+
+pub fn wrap_paragraph_wordbreak(hdc: u64, para: [u16], max_w: i32) -> Option<Vec<Vec<u16>>> needs { User32BHost } {
+    if para.is_empty() {
+        let one: Vec<Vec<u16>> = [[]]
+        return .Some(move one)
+    }
+    let out: Vec<Vec<u16>> = []
+    let cur: Vec<u16> = []
+    let i: u64 = 0u64
+    let n = para.len()
+    while i < n {
+        let sep_start = i
+        while i < n && (para[i] == 32u16 || para[i] == 9u16) { i += 1u64 }
+        let word_start = i
+        while i < n && para[i] != 32u16 && para[i] != 9u16 { i += 1u64 }
+        if cur.is_empty() {
+            if out.is_empty() {
+                for k in sep_start..word_start { cur.push(para[k]) }
+            }
+            for k in word_start..i { cur.push(para[k]) }
+            continue
+        }
+        if word_start == i { continue }
+        let cand = Vec.with_capacity(cur.len() + (i - sep_start))
+        for u in cur.view_of() { cand.push(u) }
+        for k in sep_start..i { cand.push(para[k]) }
+        let .Some(w) = measure_u16_width(hdc, cand.view_of()) else { return .None }
+        if w <= max_w {
+            cur = move cand
+        } else {
+            out.push(move cur)
+            cur = []
+            for k in word_start..i { cur.push(para[k]) }
+        }
+    }
+    out.push(move cur)
+    .Some(move out)
+}
+
+@derive(Copy, Eq, Show)
+priv struct TabSegment {
+    x: i32
+    width: i32
+    start: u64
+    end: u64
+}
+
+priv struct TabStops {
+    stops: Vec<i32>
+    origin: i32
+    interval: i32
+}
+
+priv fn tab_next(ts: TabStops, x: i32, n: u64, width: i32, mut index: u64) -> i32 {
+    let origin = ts.origin.to_i64()
+    let cursor = x.to_i64() - origin
+    let cnt = ts.stops.len()
+    while cnt >= index && (cnt - index) >= n {
+        let first = ts.stops[index].to_i64()
+        let first_abs = if first < 0i64 { -first } else { first }
+        if first_abs > cursor {
+            let stop = ts.stops[index + n - 1u64].to_i64()
+            if stop >= 0i64 {
+                return clamp_i64_to_i32(origin + stop)
+            }
+            if -stop - width.to_i64() > cursor {
+                return clamp_i64_to_i32(origin - stop - width.to_i64())
+            }
+        }
+        index += 1u64
+    }
+    let iv_raw = ts.interval.to_i64()
+    let interval = if iv_raw < 0i64 { -iv_raw } else { iv_raw }
+    if interval == 0i64 { return x }
+    let advance = if ts.interval < 0i32 { width.to_i64() } else { 0i64 }
+    let next = ((cursor + advance) / interval + n.to_i64()) * interval
+    clamp_i64_to_i32(origin + next - advance)
+}
+
+priv fn tab_layout(ts: TabStops, hdc: u64, text: [u16], start: i32) -> Option<(i32, Vec<TabSegment>)> needs { User32BHost } {
+    let segs: Vec<TabSegment> = []
+    let x = start
+    let i: u64 = 0u64
+    let index: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let before = i
+        while i < n && text[i] == 9u16 { i += 1u64 }
+        let tabs = i - before
+        let first = i
+        while i < n && text[i] != 9u16 { i += 1u64 }
+        let run = slice_u16(text, first, i)
+        let .Some(width) = measure_u16_width(hdc, run.view_of()) else { return .None }
+        if tabs != 0u64 {
+            x = tab_next(ts, x, tabs, width, mut index)
+        }
+        segs.push(TabSegment { x, width, start: first, end: i })
+        x = std.i32.saturating_add(x, width)
+    }
+    .Some((x, move segs))
+}
+
+priv fn slice_u16(src: [u16], a: u64, b: u64) -> Vec<u16> {
+    if b <= a { return [] }
+    let out = Vec.with_capacity(b - a)
+    for k in a..b { out.push(src[k]) }
+    move out
+}
+
+priv fn read_string_units(text_va: u64, count: i32, wide: bool) -> (Vec<u16>, u64) needs { port_guest_mem.GuestMemSys } {
+    let max_cap: u64 = 1u64 << 24u64
+    let limit = if count < 0i32 { max_cap } else { min_u64(count.to_u64(), max_cap) }
+    if wide {
+        let out: Vec<u16> = []
+        for i in 0u64..limit {
+            let .Some(u) = rd_u16(text_va + i * 2u64) else { break }
+            if u == 0u16 { break }
+            out.push(u)
+        }
+        let n = out.len()
+        (move out, n)
+    } else {
+        let bytes: Vec<u8> = []
+        for i in 0u64..limit {
+            let .Some(b) = rd_u8(text_va + i) else { break }
+            if b == 0u8 { break }
+            bytes.push(b)
+        }
+        let bn = bytes.len()
+        let s = std.text.from_utf8_lossy(bytes.view_of())
+        (str_to_utf16(s), bn)
+    }
+}
+
+priv fn tabbed_impl(
+    dc: u64,
+    x: i32,
+    y: i32,
+    text_va: u64,
+    count: i32,
+    stops_n: i32,
+    pos_va: u64,
+    origin: i32,
+    wide: bool,
+    paint: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if text_va == 0u64 || count <= 0i32 { return 0u32 }
+    let .Some(tm) = User32BHost.gdi_get_text_metrics_w(dc) else { return 0u32 }
+    let cnt = count.to_u64()
+    let units: Vec<u16> = if wide {
+        rd_u16s_le(text_va, cnt) ?? []
+    } else {
+        let raw = rd_bytes(text_va, cnt) ?? []
+        str_to_utf16(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    let sc = if pos_va == 0u64 || stops_n <= 0i32 { 0u64 } else { stops_n.to_u64() }
+    let stops: Vec<i32> = []
+    let interval = std.i32.saturating_mul(tm.ave_char_width, 8i32)
+    if sc == 1u64 {
+        interval = rd_i32(pos_va) ?? interval
+    } else if sc > 1u64 {
+        for i in 0u64..sc {
+            let .Some(v) = rd_i32(pos_va + i * 4u64) else { break }
+            stops.push(v)
+        }
+    }
+    let ts = TabStops { stops: move stops, origin, interval }
+    let .Some(lay) = tab_layout(ts, dc, units.view_of(), x) else { return 0u32 }
+    let (end_x, segs) = move lay
+    if paint {
+        let flags: u32 = if User32BHost.gdi_get_bk_mode(dc) == 2i32 { 2u32 } else { 0u32 }
+        let left = x
+        for seg in segs {
+            let right = std.i32.saturating_add(seg.x, seg.width)
+            let area = Rect.new(left, y, right, std.i32.saturating_add(y, tm.height))
+            let run = slice_u16(units.view_of(), seg.start, seg.end)
+            if !User32BHost.gdi_ext_text_out_w(dc, seg.x, y, flags, area, run.view_of()) {
+                return 0u32
+            }
+            left = right
+        }
+    }
+    (tm.height.cast_unsigned() << 16u32) | (std.i32.wrapping_sub(end_x, x).cast_unsigned() & 0xFFFFu32)
+}
+
+pub fn u32b_tabbed_text_out_w(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    tabbed_impl(dc, x, y, text, len, stops, pos, origin, true, true).cast_signed()
+}
+pub fn u32b_tabbed_text_out_a(dc: u64, x: i32, y: i32, text: u64, len: i32, stops: i32, pos: u64, origin: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    tabbed_impl(dc, x, y, text, len, stops, pos, origin, false, true).cast_signed()
+}
+pub fn u32b_get_tabbed_text_extent_w(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    tabbed_impl(dc, 0i32, 0i32, text, len, stops, pos, 0i32, true, false)
+}
+pub fn u32b_get_tabbed_text_extent_a(dc: u64, text: u64, len: i32, stops: i32, pos: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    tabbed_impl(dc, 0i32, 0i32, text, len, stops, pos, 0i32, false, false)
+}
+
+priv fn build_ellips(text: [u16], n: u64, split: u64) -> Vec<u16> {
+    let out = Vec.with_capacity(n + 3u64 + (text.len() - split))
+    for k in 0u64..n { out.push(text[k]) }
+    out.push(46u16)
+    out.push(46u16)
+    out.push(46u16)
+    for k in split..text.len() { out.push(text[k]) }
+    move out
+}
+
+priv fn ellipsify(dc: u64, text: [u16], width: i32, path: bool) -> Option<Vec<u16>> needs { User32BHost } {
+    let split = text.len()
+    if path {
+        let i = text.len()
+        while i > 0u64 {
+            i -= 1u64
+            if text[i] == 92u16 || text[i] == 47u16 {
+                split = i
+                break
+            }
+        }
+    }
+    let lower: u64 = 0u64
+    let upper = split
+    while lower < upper {
+        let mid = lower + (upper - lower + 1u64) / 2u64
+        let cand = build_ellips(text, mid, split)
+        let .Some(w) = measure_u16_width(dc, cand.view_of()) else { return .None }
+        if w <= width { lower = mid } else { upper = mid - 1u64 }
+    }
+    if lower != 0u64 && text[lower - 1u64] >= 0xD800u16 && text[lower - 1u64] <= 0xDBFFu16 {
+        lower -= 1u64
+    }
+    .Some(build_ellips(text, lower, split))
+}
+
+priv fn split_draw_lines(raw: [u16], format: u32) -> Vec<Vec<u16>> {
+    let units = Vec.with_capacity(raw.len())
+    let no_prefix = (format & DT_NOPREFIX) != 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch = raw[i]
+        i += 1u64
+        if ch == 38u16 && !no_prefix {
+            if i < raw.len() && raw[i] == 38u16 {
+                i += 1u64
+            } else {
+                continue
+            }
+        }
+        units.push(ch)
+    }
+    if (format & DT_SINGLELINE) != 0u32 {
+        let one: Vec<Vec<u16>> = [move units]
+        return move one
+    }
+    let lines: Vec<Vec<u16>> = []
+    let cur: Vec<u16> = []
+    let j: u64 = 0u64
+    while j < units.len() {
+        let ch = units[j]
+        j += 1u64
+        if ch == 13u16 || ch == 10u16 {
+            lines.push(move cur)
+            cur = []
+            if ch == 13u16 && j < units.len() && units[j] == 10u16 { j += 1u64 }
+        } else {
+            cur.push(ch)
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() { lines.push(move cur) }
+    move lines
+}
+
+priv fn draw_text_core(
+    dc: u64,
+    raw: [u16],
+    orig_bytes: u64,
+    text_va: u64,
+    count_arg: i32,
+    mut rc: Rect,
+    format0: u32,
+    params_va: u64,
+    wide: bool,
+    extended: bool,
+    caption: bool,
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(tm) = User32BHost.gdi_get_text_metrics_w(dc) else { return (0i32, false) }
+    let format = format0
+    let tab_len = 8i32
+    let left_m = 0i32
+    let right_m = 0i32
+    if !extended && (format & DT_TABSTOP) != 0u32 {
+        let chars = ((format >> 8u32) & 0xFFu32).cast_signed()
+        if chars != 0i32 { tab_len = chars }
+        format = format & (0xFF00u32 ^ 0xFFFF_FFFFu32)
+    }
+    if params_va != 0u64 {
+        let .Some(cb) = rd_u32(params_va) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return (0i32, false)
+        }
+        if cb != 20u32 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return (0i32, false)
+        }
+        if (format & DT_TABSTOP) != 0u32 {
+            let n = rd_i32(params_va + 4u64) ?? 0i32
+            if n > 0i32 { tab_len = n }
+        }
+        left_m = rd_i32(params_va + 8u64) ?? 0i32
+        right_m = rd_i32(params_va + 12u64) ?? 0i32
+        let _ = wr_u32(params_va + 16u64, 0u32)
+    }
+    let height = if (format & DT_EXTERNALLEADING) != 0u32 {
+        std.i32.saturating_add(tm.height, tm.external_leading)
+    } else {
+        tm.height
+    }
+    if raw.is_empty() {
+        if count_arg == 0i32 {
+            return (if wide { height } else { 0i32 }, false)
+        }
+        let wrote = false
+        if (format & DT_CALCRECT) != 0u32 {
+            rc.right = rc.left
+            rc.bottom = if (format & DT_SINGLELINE) != 0u32 { std.i32.saturating_add(rc.top, height) } else { rc.top }
+            wrote = true
+        }
+        return (height, wrote)
+    }
+    let processed = raw.len()
+    let lines = split_draw_lines(raw, format)
+    let inner_left = std.i32.saturating_add(rc.left, left_m)
+    let inner_right = std.i32.saturating_sub(rc.right, right_m)
+    let available = std.i32.saturating_sub(inner_right, inner_left)
+    if (format & (DT_WORDBREAK | DT_SINGLELINE)) == DT_WORDBREAK && available > 0i32 {
+        let wrapped: Vec<Vec<u16>> = Vec.with_capacity(lines.len())
+        for pi in 0u64..lines.len() {
+            let .Some(parts) = wrap_paragraph_wordbreak(dc, lines[pi].view_of(), available) else { return (0i32, false) }
+            for ki in 0u64..parts.len() { wrapped.push(clone_u16_vec(parts[ki].view_of())) }
+        }
+        lines = move wrapped
+    }
+    let ts = TabStops { stops: [], origin: 0i32, interval: std.i32.saturating_mul(tm.ave_char_width, tab_len) }
+    let widest = 0i32
+    let total = 0i32
+    let changed = false
+    let out_lines: Vec<Vec<u16>> = Vec.with_capacity(lines.len())
+    for li in 0u64..lines.len() {
+        let line = clone_u16_vec(lines[li].view_of())
+        if (format & (DT_PATH_ELLIPSIS | DT_END_ELLIPSIS | DT_WORD_ELLIPSIS)) != 0u32 {
+            if (format & DT_PATH_ELLIPSIS) != 0u32 {
+                if measure_u16_width(dc, line.view_of()) is .Some(w) {
+                    if w > available {
+                        let .Some(sh) = ellipsify(dc, line.view_of(), available, true) else { return (0i32, false) }
+                        line = move sh
+                        changed = true
+                    }
+                }
+            }
+            if (format & (DT_END_ELLIPSIS | DT_WORD_ELLIPSIS)) != 0u32 {
+                if measure_u16_width(dc, line.view_of()) is .Some(w) {
+                    if w > available {
+                        let .Some(sh) = ellipsify(dc, line.view_of(), available, false) else { return (0i32, false) }
+                        line = move sh
+                        changed = true
+                    }
+                }
+            }
+        }
+        let width = 0i32
+        let segs: Vec<TabSegment> = []
+        if (format & DT_EXPANDTABS) != 0u32 {
+            let .Some(lay) = tab_layout(ts, dc, line.view_of(), 0i32) else { return (0i32, false) }
+            width = lay.0
+            segs = move lay.1
+        } else {
+            let .Some(w) = measure_u16_width(dc, line.view_of()) else { return (0i32, false) }
+            width = w
+            segs.push(TabSegment { x: 0i32, width: w, start: 0u64, end: line.len() })
+        }
+        if width > widest { widest = width }
+        if (format & DT_CALCRECT) == 0u32 {
+            let x = if (format & 1u32) != 0u32 {
+                clamp_i64_to_i32((inner_left.to_i64() + inner_right.to_i64() - width.to_i64()) / 2i64)
+            } else if (format & 2u32) != 0u32 {
+                std.i32.saturating_sub(inner_right, width)
+            } else {
+                inner_left
+            }
+            let y = if (format & DT_SINGLELINE) != 0u32 && (format & 4u32) != 0u32 {
+                clamp_i64_to_i32((rc.top.to_i64() + rc.bottom.to_i64() - height.to_i64()) / 2i64)
+            } else if (format & DT_SINGLELINE) != 0u32 && (format & 8u32) != 0u32 {
+                std.i32.saturating_sub(rc.bottom, height)
+            } else {
+                std.i32.saturating_add(rc.top, total)
+            }
+            for seg in segs {
+                let run = slice_u16(line.view_of(), seg.start, seg.end)
+                let sx = std.i32.saturating_add(x, seg.x)
+                if caption || (format & DT_EXPANDTABS) != 0u32 || x < rc.left || y < rc.top {
+                    let clip: u32 = if (format & DT_NOCLIP) != 0u32 { 0u32 } else { 4u32 }
+                    let lang: u32 = if caption && !User32BHost.caption_uses_lpk() { 0x1000u32 } else { 0u32 }
+                    if !User32BHost.gdi_ext_text_out_w(dc, sx, y, clip | lang, rc, run.view_of()) {
+                        return (0i32, false)
+                    }
+                } else {
+                    let s_txt = utf16_to_str_lossy(run.view_of())
+                    if !User32BHost.gdi_draw_text_line(dc, s_txt, seg.width, height, sx, y, rc.right, rc.bottom, format & (0xFu32 ^ 0xFFFF_FFFFu32)) {
+                        return (0i32, false)
+                    }
+                }
+            }
+        }
+        total = std.i32.saturating_add(total, height)
+        out_lines.push(move line)
+    }
+    let wrote_rc = false
+    if (format & DT_CALCRECT) != 0u32 {
+        rc.right = std.i32.saturating_add(std.i32.saturating_add(inner_left, widest), right_m)
+        rc.bottom = std.i32.saturating_add(rc.top, total)
+        wrote_rc = true
+    }
+    if params_va != 0u64 {
+        let _ = wr_u32(params_va + 16u64, processed.to_u32())
+    }
+    if changed && (format & DT_MODIFYSTRING) != 0u32 && text_va != 0u64 {
+        let joined: Vec<u16> = []
+        for idx in 0u64..out_lines.len() {
+            if idx > 0u64 {
+                joined.push(13u16)
+                joined.push(10u16)
+            }
+            for u in out_lines[idx].view_of() { joined.push(u) }
+        }
+        if wide && joined.len() <= processed + 3u64 {
+            joined.push(0u16)
+            let _ = wr_u16s_le(text_va, joined.view_of())
+        } else if !wide {
+            let mod_bytes = std.bytes.of_str(utf16_to_str_lossy(joined.view_of()))
+            let cap_bytes = if count_arg < 0i32 { orig_bytes } else { count_arg.to_u64() }
+            if mod_bytes.len() <= cap_bytes + 3u64 {
+                let _ = wr_bytes(text_va, mod_bytes.view_of())
+                let _ = wr_u8(text_va + mod_bytes.len(), 0u8)
+            }
+        }
+    }
+    (total, wrote_rc)
+}
+
+pub fn draw_caption_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if dc == 0u64 { return 0i32 }
+    let (h, _) = draw_text_core(dc, units, units.len(), 0u64, units.len().to_i32(), mut rc, format, 0u64, true, false, true)
+    h
+}
+
+pub fn draw_text_units(dc: u64, units: [u16], mut rc: Rect, format: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if dc == 0u64 { return 0i32 }
+    let (h, _) = draw_text_core(dc, units, units.len(), 0u64, units.len().to_i32(), mut rc, format, 0u64, true, false, false)
+    h
+}
+
+priv fn draw_text_entry(
+    dc: u64,
+    text_va: u64,
+    count: i32,
+    rect_va: u64,
+    format: u32,
+    params_va: u64,
+    wide: bool,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if dc == 0u64 || rect_va == 0u64 || text_va == 0u64 || count < -1i32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(rc) = rd_rect(rect_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let (raw, orig_bytes) = read_string_units(text_va, count, wide)
+    let (h, wrote) = draw_text_core(dc, raw.view_of(), orig_bytes, text_va, count, mut rc, format, params_va, wide, extended, false)
+    if wrote { let _ = wr_rect(rect_va, rc) }
+    h
+}
+
+pub fn u32b_draw_text_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_text_entry(dc, text, count, rect, fmt, 0u64, true, false)
+}
+pub fn u32b_draw_text_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_text_entry(dc, text, count, rect, fmt, 0u64, false, false)
+}
+pub fn u32b_draw_text_ex_w(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_text_entry(dc, text, count, rect, fmt, params, true, true)
+}
+pub fn u32b_draw_text_ex_a(dc: u64, text: u64, count: i32, rect: u64, fmt: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_text_entry(dc, text, count, rect, fmt, params, false, true)
+}
+
+// ---------------------------------------------------------------------------
+// `DrawState` and `GrayString` (`misc/state.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct StateText {
+    units: Vec<u16>
+    count: i32
+}
+
+priv fn capture_state_text(lp: i64, count: i32, ansi: bool) -> Option<StateText> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let src = lp.cast_unsigned()
+    if count == 0i32 {
+        if ansi {
+            let .Some(bytes) = guest_ansi_bytes(src, MAX_STATE_TEXT) else { return .None }
+            let .Some(u) = ansi_bytes_to_units(bytes.view_of()) else { return .None }
+            return .Some(StateText { units: move u, count: bytes.len().to_i32() })
+        }
+        let .Some(u) = guest_wide_units(src, MAX_STATE_TEXT) else { return .None }
+        let c = u.len().to_i32()
+        return .Some(StateText { units: move u, count: c })
+    }
+    if count < 1i32 || count.to_u64() > MAX_STATE_TEXT { return .None }
+    let bytes_n = count.to_u64() * (if ansi { 1u64 } else { 2u64 })
+    if !guest_valid(src, bytes_n, false) { return .None }
+    let .Some(raw) = rd_bytes(src, bytes_n) else { return .None }
+    let units = if ansi {
+        let .Some(u) = ansi_bytes_to_units(raw.view_of()) else { return .None }
+        move u
+    } else {
+        bytes_le_to_u16_vec(raw.view_of())
+    }
+    .Some(StateText { units: move units, count })
+}
+
+priv fn state_text_draw(mut s: User32BState, units: [u16], rect0: Rect, dc: u64, flags: u32) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let prefix = (flags & 15u32) == DST_PREFIXTEXT
+    let right = (flags & DSS_RIGHT) != 0u32
+    let fmt = 0x100u32 | (if right { 2u32 } else { 0u32 }) | (if prefix { 0u32 } else { 0x800u32 })
+    let rect = rect0
+    if (flags & DSS_PREFIXONLY) == 0u32 && draw_text_units(dc, units, mut rect, fmt) == 0i32 {
+        return false
+    }
+    if !prefix || (flags & DSS_HIDEPREFIX) != 0u32 { return true }
+    let .Some(tm) = User32BHost.gdi_get_text_metrics_w(dc) else { return false }
+    let y = std.i32.saturating_add(rect.top, min_i32(std.i32.saturating_add(tm.ascent, 1i32), std.i32.saturating_sub(tm.height, 1i32)))
+    let idx: u64 = 0u64
+    let n = units.len()
+    while idx < n {
+        let line: Vec<u16> = []
+        let mark: Option<u64> = .None
+        while idx < n {
+            let u = units[idx]
+            idx += 1u64
+            if u == 0u16 || u == 10u16 { break }
+            if u == 13u16 {
+                if idx < n && units[idx] == 10u16 { idx += 1u64 }
+                break
+            }
+            if u == 38u16 {
+                if idx < n && units[idx] == 38u16 {
+                    idx += 1u64
+                    line.push(38u16)
+                } else {
+                    mark = .Some(line.len())
+                }
+            } else {
+                line.push(u)
+            }
+        }
+        if mark is .Some(mi) {
+            if mi < line.len() {
+                let x = if right {
+                    let .Some(w) = measure_u16_width(dc, line.view_of()) else { return false }
+                    std.i32.saturating_sub(rect.right, w)
+                } else {
+                    rect.left
+                }
+                let end = if line[mi] >= 0xD800u16 && line[mi] <= 0xDBFFu16 && mi + 1u64 < line.len() && line[mi + 1u64] >= 0xDC00u16 && line[mi + 1u64] <= 0xDFFFu16 {
+                    mi + 2u64
+                } else {
+                    mi + 1u64
+                }
+                let left_off = if mi == 0u64 {
+                    0i32
+                } else {
+                    let pfx = slice_u16(line.view_of(), 0u64, mi)
+                    let .Some(lw) = measure_u16_width(dc, pfx.view_of()) else { return false }
+                    lw
+                }
+                let glyph = slice_u16(line.view_of(), mi, end)
+                let .Some(gw) = measure_u16_width(dc, glyph.view_of()) else { return false }
+                let ux = std.i32.saturating_add(x, left_off)
+                let ul = Rect.new(ux, y, std.i32.saturating_add(ux, gw), std.i32.saturating_add(y, 1i32))
+                let br = User32BHost.gdi_create_solid_brush(User32BHost.gdi_get_text_color(dc))
+                if br == 0u64 { return false }
+                let ok = fill_rect(mut s, dc, ul, br)
+                let _ = User32BHost.gdi_delete_object(br)
+                if !ok { return false }
+            }
+        }
+        y = std.i32.saturating_add(y, tm.height)
+    }
+    true
+}
+
+priv fn mask_create(mut s: User32BState, target: u64, cx: i32, cy: i32, gray: bool) -> Option<(u64, u64)> needs { User32BHost } {
+    if cx.to_i64() * cy.to_i64() > (1i64 << 24i64) { return .None }
+    let dc = User32BHost.gdi_create_compatible_dc(target)
+    let empty: [u16] = []
+    let bmp = User32BHost.gdi_create_mono_bitmap(cx, cy, false, empty)
+    let r = Rect.new(0i32, 0i32, cx, cy)
+    let stock = User32BHost.gdi_get_stock_object(if gray { 4i32 } else { 0i32 })
+    if dc == 0u64
+        || bmp == 0u64
+        || User32BHost.gdi_select_object(dc, bmp) == 0u64
+        || User32BHost.gdi_select_object(dc, User32BHost.gdi_get_current_object(target, 6u32)) == 0u64
+        || !fill_rect(mut s, dc, r, stock)
+    {
+        if dc != 0u64 { let _ = User32BHost.gdi_delete_dc(dc) }
+        if bmp != 0u64 { let _ = User32BHost.gdi_delete_object(bmp) }
+        return .None
+    }
+    User32BHost.gdi_set_text_color(dc, if gray { 0x00FF_FFFFu32 } else { 0u32 })
+    User32BHost.gdi_set_bk_color(dc, if gray { 0u32 } else { 0x00FF_FFFFu32 })
+    .Some((dc, bmp))
+}
+
+priv fn mask_free(dc: u64, bmp: u64) needs { User32BHost } {
+    if dc != 0u64 { let _ = User32BHost.gdi_delete_dc(dc) }
+    if bmp != 0u64 { let _ = User32BHost.gdi_delete_object(bmp) }
+}
+
+priv fn mask_transfer(mdc: u64, mr: Rect, target: u64, x: i32, y: i32, brush: u64, rop: u32) -> bool needs { User32BHost } {
+    if brush != 0u64 && (User32BHost.gdi_get_object_type(brush) != 2u32 || User32BHost.gdi_select_object(target, brush) == 0u64) {
+        return false
+    }
+    User32BHost.gdi_bit_blt(target, x, y, mr.width(), mr.height(), mdc, 0i32, 0i32, rop)
+}
+
+priv fn mask_emboss(mut s: User32BState, mdc: u64, mr: Rect, target: u64, bounds: Rect, brush: u64, flags: u32) -> bool needs { User32BHost } {
+    let disabled = (flags & DSS_DISABLED) != 0u32
+    let fg = if disabled {
+        u32b_get_sys_color_brush(mut s, 16i32)
+    } else if (flags & DSS_MONO) != 0u32 && brush != 0u64 {
+        brush
+    } else {
+        User32BHost.gdi_get_stock_object(4i32)
+    }
+    if fg == 0u64 || User32BHost.gdi_get_object_type(fg) != 2u32 { return false }
+    if (flags & DSS_UNION) != 0u32 && !checker_pat_blt(mdc, mr, 0x00FA_0089u32) { return false }
+    let saved = User32BHost.gdi_save_dc(target)
+    if saved == 0i32 { return false }
+    User32BHost.gdi_set_text_color(target, 0u32)
+    User32BHost.gdi_set_bk_color(target, 0x00FF_FFFFu32)
+    let ok = true
+    if (flags & (DSS_DISABLED | DSS_DEFAULT)) != 0u32 {
+        let shadow = u32b_get_sys_color_brush(mut s, if disabled { 20i32 } else { 16i32 })
+        ok = shadow != 0u64 && mask_transfer(mdc, mr, target, bounds.left + 1i32, bounds.top + 1i32, shadow, 0x00B8_074Au32)
+    }
+    if ok {
+        ok = mask_transfer(mdc, mr, target, bounds.left, bounds.top, fg, 0x00B8_074Au32)
+    }
+    User32BHost.gdi_restore_dc(target, saved) && ok
+}
+
+priv fn draw_state_impl(
+    mut s: User32BState,
+    dc: u64,
+    brush: u64,
+    callback: u64,
+    lp: i64,
+    wp: u64,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
+        || (flags & (0x86FFu32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || ((flags & (DSS_PREFIXONLY | DSS_HIDEPREFIX)) != 0u32 && (flags & 15u32) != DST_PREFIXTEXT)
+        || (flags & (DSS_PREFIXONLY | DSS_HIDEPREFIX)) == (DSS_PREFIXONLY | DSS_HIDEPREFIX)
+    {
+        return WIN32_FALSE
+    }
+    let kind = flags & 15u32
+    let text_units: Vec<u16> = []
+    if kind == DST_COMPLEX {
+        if callback <= 0xFFFFu64 || !User32BHost.audit_guest_callable(callback) { return WIN32_FALSE }
+    } else if kind == DST_TEXT || kind == DST_PREFIXTEXT {
+        let .Some(st) = capture_state_text(lp, (wp & 0xFFFF_FFFFu64).to_u32().cast_signed(), ansi) else { return WIN32_FALSE }
+        text_units = move st.units
+    } else if kind == DST_BITMAP {
+        if User32BHost.gdi_get_object_type(lp.cast_unsigned()) != 7u32 { return WIN32_FALSE }
+    } else if kind != DST_ICON {
+        return WIN32_FALSE
+    }
+    let w = cx
+    let h = cy
+    if w == 0i32 || h == 0i32 {
+        let nat: Option<(i32, i32)> = if kind == DST_TEXT || kind == DST_PREFIXTEXT {
+            User32BHost.gdi_get_text_extent_point32_w(dc, text_units.view_of())
+        } else if kind == DST_ICON {
+            if User32BHost.icon_dimensions(lp.cast_unsigned()) is .Some(d) {
+                .Some((d.0.to_i32(), d.1.to_i32()))
+            } else { .None }
+        } else if kind == DST_BITMAP {
+            User32BHost.gdi_get_bitmap_dims(lp.cast_unsigned())
+        } else {
+            .None
+        }
+        let .Some(d) = nat else { return WIN32_FALSE }
+        if w == 0i32 { w = d.0 }
+        if h == 0i32 { h = d.1 }
+    }
+    if w <= 0i32 || h <= 0i32 { return WIN32_FALSE }
+    let .Some(xr) = checked_add_i32(x, w) else { return WIN32_FALSE }
+    let .Some(yb) = checked_add_i32(y, h) else { return WIN32_FALSE }
+    let rect = Rect.new(x, y, xr, yb)
+    let effects = flags & (DSS_UNION | DSS_DISABLED | DSS_DEFAULT | DSS_MONO | DSS_HIDEPREFIX | DSS_PREFIXONLY)
+    if effects == 0u32 {
+        return bool_i32(render_state_image(mut s, dc, kind, text_units.view_of(), callback, lp, wp, rect, flags))
+    }
+    let .Some(m) = mask_create(mut s, dc, w, h, false) else { return WIN32_FALSE }
+    let (mdc, mbmp) = m
+    let mr = Rect.new(0i32, 0i32, w, h)
+    let ok = render_state_image(mut s, mdc, kind, text_units.view_of(), callback, lp, wp, mr, flags)
+        && mask_emboss(mut s, mdc, mr, dc, rect, brush, flags)
+    mask_free(mdc, mbmp)
+    bool_i32(ok)
+}
+
+priv fn render_state_image(
+    mut s: User32BState,
+    dc: u64,
+    kind: u32,
+    units: [u16],
+    callback: u64,
+    lp: i64,
+    wp: u64,
+    rect: Rect,
+    flags: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let x = rect.left
+    let y = rect.top
+    let w = rect.width()
+    let h = rect.height()
+    if kind == DST_TEXT || kind == DST_PREFIXTEXT {
+        state_text_draw(mut s, units, rect, dc, flags)
+    } else if kind == DST_ICON {
+        User32BHost.gdi_draw_icon_ex(dc, x, y, lp.cast_unsigned(), 0i32, 0i32)
+    } else if kind == DST_BITMAP {
+        let src = User32BHost.gdi_create_compatible_dc(dc)
+        if src == 0u64 { return false }
+        let ok = User32BHost.gdi_select_object(src, lp.cast_unsigned()) != 0u64
+            && User32BHost.gdi_bit_blt(dc, x, y, w, h, src, 0i32, 0i32, 0x00CC_0020u32)
+        let _ = User32BHost.gdi_delete_dc(src)
+        ok
+    } else {
+        let saved = User32BHost.gdi_save_dc(dc)
+        if saved == 0i32 { return false }
+        let ok = User32BHost.gdi_offset_viewport_org_ex(dc, x, y)
+            && (User32BHost.call_guest8(callback, dc, lp.cast_unsigned(), wp, w.to_i64().cast_unsigned(), h.to_i64().cast_unsigned(), 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64) != 0u64
+        User32BHost.gdi_restore_dc(dc, saved) && ok
+    }
+}
+
+pub fn u32b_draw_state_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_state_impl(mut s, dc, br, cb, lp, wp, x, y, cx, cy, flags, true)
+}
+
+pub fn u32b_draw_state_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, wp: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    draw_state_impl(mut s, dc, br, cb, lp, wp, x, y, cx, cy, flags, false)
+}
+
+priv fn gray_string_impl(
+    mut s: User32BState,
+    dc: u64,
+    brush: u64,
+    callback: u64,
+    lp: i64,
+    count0: i32,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if User32BHost.gdi_get_current_object(dc, 7u32) == 0u64
+        || count0 < -1i32
+        || (callback != 0u64 && (callback <= 0xFFFFu64 || !User32BHost.audit_guest_callable(callback)))
+        || (count0 == -1i32 && (callback == 0u64 || cx == 0i32 || cy == 0i32))
+        || (brush != 0u64 && User32BHost.gdi_get_object_type(brush) != 2u32)
+    {
+        return WIN32_FALSE
+    }
+    let count = count0
+    let has_text = false
+    let units: Vec<u16> = []
+    if callback == 0u64 || count == 0i32 || cx == 0i32 || cy == 0i32 {
+        let .Some(st) = capture_state_text(lp, count, ansi) else { return WIN32_FALSE }
+        count = st.count
+        units = move st.units
+        has_text = true
+    }
+    let w = cx
+    let h = cy
+    if w == 0i32 || h == 0i32 {
+        if !has_text { return WIN32_FALSE }
+        let .Some(d) = User32BHost.gdi_get_text_extent_point32_w(dc, units.view_of()) else { return WIN32_FALSE }
+        if w == 0i32 { w = d.0 }
+        if h == 0i32 { h = d.1 }
+    }
+    if w <= 0i32 || h <= 0i32 { return WIN32_FALSE }
+    if checked_add_i32(x, w).is_none() || checked_add_i32(y, h).is_none() { return WIN32_FALSE }
+    let .Some(m) = mask_create(mut s, dc, w, h, true) else { return WIN32_FALSE }
+    let (mdc, mbmp) = m
+    let mr = Rect.new(0i32, 0i32, w, h)
+    let result = WIN32_FALSE
+    let saved_m = User32BHost.gdi_save_dc(mdc)
+    let drew = false
+    if saved_m != 0i32 {
+        if callback != 0u64 {
+            result = (User32BHost.call_guest8(callback, mdc, lp.cast_unsigned(), count.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            drew = true
+        } else if has_text {
+            let ok_t = User32BHost.gdi_text_out_w(mdc, 0i32, 0i32, units.view_of())
+            result = bool_i32(ok_t)
+            drew = ok_t
+        }
+        if !User32BHost.gdi_restore_dc(mdc, saved_m) { drew = false }
+    }
+    if !drew {
+        mask_free(mdc, mbmp)
+        return WIN32_FALSE
+    }
+    if (result != WIN32_FALSE || count != -1i32) && !checker_pat_blt(mdc, mr, 0x000A_0329u32) {
+        mask_free(mdc, mbmp)
+        return WIN32_FALSE
+    }
+    let saved = User32BHost.gdi_save_dc(dc)
+    let transferred = false
+    if saved != 0i32 {
+        User32BHost.gdi_set_text_color(dc, 0u32)
+        User32BHost.gdi_set_bk_color(dc, 0x00FF_FFFFu32)
+        transferred = mask_transfer(mdc, mr, dc, x, y, brush, 0x00E2_0746u32)
+        if !User32BHost.gdi_restore_dc(dc, saved) { transferred = false }
+    }
+    mask_free(mdc, mbmp)
+    if transferred { result } else { WIN32_FALSE }
+}
+
+pub fn u32b_gray_string_a(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    gray_string_impl(mut s, dc, br, cb, lp, cnt, x, y, cx, cy, true)
+}
+
+pub fn u32b_gray_string_w(mut s: User32BState, dc: u64, br: u64, cb: u64, lp: i64, cnt: i32, x: i32, y: i32, cx: i32, cy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    gray_string_impl(mut s, dc, br, cb, lp, cnt, x, y, cx, cy, false)
+}

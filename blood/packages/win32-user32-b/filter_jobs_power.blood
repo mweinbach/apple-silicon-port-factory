@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// UIPI message filters, `UserHandleGrantAccess`, power notifications, auto-
+// rotation & shutdown block reasons, desktop wallpaper, `WinHelp{A,W}`, and
+// `u_focus` private ordinals (`#2512`, `#2570`, `#2573`, `#2575`).
+// Ported from crates/win32-rt/src/user32/{misc/{filter,jobs,power,settings,
+// wallpaper,winhelp},u_focus}.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/{desktop,winhelp}.c and user32.spec.
+// Copyright 1994 Alexandre Julliard, 1996 Martin von Loewis, 2002 Eric Pouech,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_b
+
+// ---------------------------------------------------------------------------
+// UIPI message filters (`misc/filter.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn u32b_change_window_message_filter(mut s: User32BState, message: u32, flag: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if message > 0xFFFFu32 || (flag != 1u32 && flag != 2u32) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if flag == 1u32 {
+        let _ = s.filter_process.insert(message)
+    } else {
+        let _ = s.filter_process.remove(message)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_change_window_message_filter_ex(
+    mut s: User32BState,
+    hwnd: u64,
+    message: u32,
+    action: u32,
+    change: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if message > 0xFFFFu32 || action > 2u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if change != 0u64 {
+        if !guest_valid(change, 8u64, true) { return fail_bool(ERR_NOACCESS) }
+        if (rd_u32(change) ?? 0u32) != 8u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    }
+    let status: u32 = if action == 1u32 {
+        let set = s.filter_windows.remove(hwnd) ?? Set.new()
+        let added = set.insert(message)
+        s.filter_windows.insert(hwnd, move set)
+        if added { 0u32 } else { 1u32 }
+    } else {
+        let allowed = false
+        if s.filter_windows.remove(hwnd) is .Some(set0) {
+            let set = move set0
+            allowed = set.remove(message)
+            if set.len() > 0u64 { s.filter_windows.insert(hwnd, move set) }
+        }
+        if action == 0u32 {
+            0u32
+        } else if s.filter_process.contains(message) {
+            3u32
+        } else if allowed {
+            0u32
+        } else {
+            2u32
+        }
+    }
+    if change != 0u64 {
+        let _ = wr_u32(change + 4u64, status)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `UserHandleGrantAccess` (`misc/jobs.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_user_handle(s: User32BState, h: u64) -> bool needs { User32BHost } {
+    if h == 0u64 { return false }
+    let desk = User32BHost.desktop_hwnd()
+    if (desk != 0u64 && h == desk)
+        || User32BHost.window_exists(h)
+        || s.menus.contains(h)
+        || accel_count_of(s, h) > 0u64
+        || User32BHost.icon_dimensions(h).is_some()
+        || s.station_handles.contains(h) {
+        return true
+    }
+    for e in s.hooks.view_of() { if e.handle == h { return true } }
+    for e in s.winevent_hooks.view_of() { if e.handle == h { return true } }
+    false
+}
+
+pub fn u32b_user_handle_grant_access(s: User32BState, handle: u64, job: u64, grant: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let saved = get_last_error()
+    if !is_valid_user_handle(s, handle) {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let err = User32BHost.grant_user_handle(job, handle, grant != WIN32_FALSE)
+    if err == 0u32 {
+        set_last_error(saved)
+        WIN32_TRUE
+    } else {
+        fail_bool(err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power notifications (`misc/power.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn power_window_status(recipient: u64) -> u32 needs { User32BHost } {
+    if recipient == 0u64 {
+        ERR_INVALID_PARAMETER
+    } else if !User32BHost.window_exists(recipient) {
+        ERR_INVALID_WINDOW_HANDLE
+    } else {
+        0u32
+    }
+}
+
+pub fn u32b_register_power_setting_notification(recipient: u64, setting: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let status: u32 = if flags == 0u32 {
+        power_window_status(recipient)
+    } else if flags == 1u32 {
+        0u32
+    } else {
+        ERR_INVALID_PARAMETER
+    }
+    if status != 0u32 { return fail_u64(status) }
+    match User32BHost.powrprof_register_setting(setting, flags, recipient) {
+        .Ok(h) => h
+        .Err(code) => fail_u64(code)
+    }
+}
+
+pub fn u32b_unregister_power_setting_notification(handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let code = User32BHost.powrprof_unregister_setting(handle)
+    if code == 0u32 { WIN32_TRUE } else { fail_bool(code) }
+}
+
+pub fn u32b_register_suspend_resume_notification(recipient: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if flags == 0u32 {
+        let st = power_window_status(recipient)
+        if st != 0u32 { return fail_u64(st) }
+        return match User32BHost.powrprof_register_suspend(flags, recipient, 0u64, 0u64) {
+            .Ok(h) => h
+            .Err(code) => fail_u64(code)
+        }
+    }
+    if flags == 2u32 && recipient != 0u64 {
+        if !guest_valid(recipient, 16u64, false) { return fail_u64(ERR_NOACCESS) }
+        let cb = rd_u64(recipient) ?? 0u64
+        let ctx = rd_u64(recipient + 8u64) ?? 0u64
+        if !User32BHost.has_guest_dispatcher() || !User32BHost.is_validated_guest_code(cb) {
+            return fail_u64(ERR_INVALID_PARAMETER)
+        }
+        return match User32BHost.powrprof_register_suspend(flags, recipient, cb, ctx) {
+            .Ok(h) => h
+            .Err(code) => fail_u64(code)
+        }
+    }
+    fail_u64(ERR_INVALID_PARAMETER)
+}
+
+pub fn u32b_unregister_suspend_resume_notification(handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let code = User32BHost.powrprof_unregister_suspend(handle)
+    if code == 0u32 { WIN32_TRUE } else { fail_bool(code) }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-rotation & shutdown block reasons (`misc/settings.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn write_setting_u32(out: u64, value: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if out == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(out, 4u64, true) { return fail_bool(ERR_NOACCESS) }
+    let _ = wr_u32(out, value)
+    WIN32_TRUE
+}
+
+pub fn set_auto_rotation(mut s: User32BState, enable: bool) -> i32 {
+    s.auto_rotation_disabled = !enable
+    WIN32_TRUE
+}
+
+pub fn u32b_get_auto_rotation_state(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let multi: u32 = if u32b_get_system_metrics(s, 80i32) > 1i32 { 0x08u32 } else { 0u32 }
+    let disabled: u32 = if s.auto_rotation_disabled { 0x01u32 } else { 0u32 }
+    write_setting_u32(out, 0x20u32 | multi | disabled)
+}
+
+pub fn u32b_get_display_auto_rotation_preferences(s: User32BState, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    write_setting_u32(out, s.auto_rotation_pref)
+}
+
+pub fn u32b_set_display_auto_rotation_preferences(mut s: User32BState, orientation: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (orientation & (0x0Fu32 ^ 0xFFFF_FFFFu32)) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    s.auto_rotation_pref = orientation
+    WIN32_TRUE
+}
+
+/// Ordinal `#2512` (`GetDisplayAutoRotationPreferencesByProcessId`).
+pub fn u32b_get_display_auto_rotation_prefs_by_pid(
+    s: User32BState,
+    pid: u32,
+    orientation: u64,
+    rotate_screen: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if orientation == 0u64 || rotate_screen == 0u64 || pid == 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !guest_valid(orientation, 4u64, true) || !guest_valid(rotate_screen, 4u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if pid != User32BHost.current_pid() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let _ = wr_u32(orientation, s.auto_rotation_pref)
+    let _ = wr_i32(rotate_screen, WIN32_FALSE)
+    WIN32_TRUE
+}
+
+priv fn check_reason_owner(hwnd: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(w) = User32BHost.window_snapshot(hwnd) else { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    if w.tid != current_tid() { return .Err(ERR_ACCESS_DENIED) }
+    .Ok(hwnd)
+}
+
+pub fn u32b_shutdown_block_reason_create(mut s: User32BState, hwnd: u64, reason: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Ok(id) = check_reason_owner(hwnd) else {
+        return fail_bool(if User32BHost.window_exists(hwnd) { ERR_ACCESS_DENIED } else { ERR_INVALID_WINDOW_HANDLE })
+    }
+    let .Some(text) = guest_wide_units(reason, 32768u64) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    s.shutdown_reasons.insert(id, move text)
+    WIN32_TRUE
+}
+
+pub fn u32b_shutdown_block_reason_destroy(mut s: User32BState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Ok(id) = check_reason_owner(hwnd) else {
+        return fail_bool(if User32BHost.window_exists(hwnd) { ERR_ACCESS_DENIED } else { ERR_INVALID_WINDOW_HANDLE })
+    }
+    let _ = s.shutdown_reasons.remove(id)
+    WIN32_TRUE
+}
+
+pub fn u32b_shutdown_block_reason_query(s: User32BState, hwnd: u64, text: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Ok(id) = check_reason_owner(hwnd) else {
+        return fail_bool(if User32BHost.window_exists(hwnd) { ERR_ACCESS_DENIED } else { ERR_INVALID_WINDOW_HANDLE })
+    }
+    if size == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !guest_valid(size, 4u64, true) || !guest_valid(size, 4u64, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(reason_v) = s.shutdown_reasons.get_view(id) else {
+        return fail_bool(ERR_NOT_FOUND)
+    }
+    let reason = clone_u16_vec(reason_v.view_of())
+    let n = reason.len()
+    if text != 0u64 {
+        let cap = (rd_u32(size) ?? 0u32).to_u64()
+        if cap <= n {
+            let _ = wr_u32(size, n.to_u32())
+            return fail_bool(ERR_INSUFFICIENT_BUFFER)
+        }
+        let .Some(need_bytes) = checked_mul64(n + 1u64, 2u64) else { return fail_bool(ERR_NOACCESS) }
+        if !guest_valid(text, need_bytes, true) { return fail_bool(ERR_NOACCESS) }
+        let _ = wr_u16s_le(text, reason.view_of())
+        let _ = wr_u16(text + n * 2u64, 0u16)
+    }
+    let _ = wr_u32(size, (n + 1u64).to_u32())
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Desktop wallpaper (`misc/wallpaper.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn wallpaper_set(mut s: User32BState, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let path: Vec<u16> = if name == 0u64 {
+        clone_u16_vec(s.wallpaper_path.view_of())
+    } else if wide {
+        let .Some(u) = guest_wide_units(name, 32768u64) else { return fail_bool(ERR_NOACCESS) }
+        move u
+    } else {
+        let .Some(b) = guest_ansi_bytes(name, 32768u64) else { return fail_bool(ERR_NOACCESS) }
+        let .Some(u) = ansi_bytes_to_units(b.view_of()) else { return fail_bool(ERR_NO_UNICODE_TRANSLATION) }
+        move u
+    }
+    if path.is_empty() {
+        if s.wallpaper_bitmap != 0u64 {
+            let _ = User32BHost.gdi_delete_object(s.wallpaper_bitmap)
+        }
+        s.wallpaper_path = []
+        s.wallpaper_bitmap = 0u64
+        s.wallpaper_w = 0i32
+        s.wallpaper_h = 0i32
+        return WIN32_TRUE
+    }
+    if path.len() >= 260u64 { return fail_bool(ERR_FILENAME_EXCED_RANGE) }
+    let bmp = User32BHost.load_bitmap_file(path.view_of())
+    if bmp == 0u64 {
+        if get_last_error() == 0u32 { set_last_error(ERR_FILE_NOT_FOUND) }
+        return WIN32_FALSE
+    }
+    let .Some((w, h)) = User32BHost.gdi_get_bitmap_dims(bmp) else {
+        let _ = User32BHost.gdi_delete_object(bmp)
+        return fail_bool(ERR_INVALID_DATA)
+    }
+    if w < 1i32 || h < 1i32 {
+        let _ = User32BHost.gdi_delete_object(bmp)
+        return fail_bool(ERR_INVALID_DATA)
+    }
+    let old = s.wallpaper_bitmap
+    s.wallpaper_path = move path
+    s.wallpaper_bitmap = bmp
+    s.wallpaper_w = w
+    s.wallpaper_h = h
+    if old != 0u64 { let _ = User32BHost.gdi_delete_object(old) }
+    WIN32_TRUE
+}
+
+pub fn wallpaper_get(s: User32BState, count: u32, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if count == 0u32 || output == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let units = clone_u16_vec(s.wallpaper_path.view_of())
+    units.push(0u16)
+    let bytes = if wide {
+        vec_u16_to_le_bytes(units.view_of())
+    } else {
+        let .Some(b) = wide_units_to_acp(units.view_of()) else {
+            return fail_bool(ERR_NO_UNICODE_TRANSLATION)
+        }
+        move b
+    }
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    if bytes.len() > count.to_u64() * width { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !guest_valid(output, bytes.len(), true) { return fail_bool(ERR_NOACCESS) }
+    bool_i32(wr_bytes(output, bytes.view_of()))
+}
+
+pub fn u32b_set_desk_wallpaper(mut s: User32BState, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    spi_impl(mut s, SPI_SETDESKWALLPAPER, 260u32, name, false, 1u32, .None)
+}
+
+pub fn wallpaper_paint(s: User32BState, hdc: u64, client: Rect) -> i32 needs { User32BHost } {
+    if s.wallpaper_bitmap == 0u64 { return WIN32_TRUE }
+    let source = User32BHost.gdi_create_compatible_dc(hdc)
+    if source == 0u64 { return WIN32_FALSE }
+    let old = User32BHost.gdi_select_object(source, s.wallpaper_bitmap)
+    let ok = if old != 0u64 {
+        let x = max_i32(client.width() - s.wallpaper_w, 0i32) / 2i32
+        let y = max_i32(client.height() - s.wallpaper_h, 0i32) / 2i32
+        let res = User32BHost.gdi_bit_blt(hdc, x, y, s.wallpaper_w, s.wallpaper_h, source, 0i32, 0i32, 0x00CC_0020u32)
+        let _ = User32BHost.gdi_select_object(source, old)
+        res
+    } else {
+        false
+    }
+    let _ = User32BHost.gdi_delete_dc(source)
+    bool_i32(ok)
+}
+
+// ---------------------------------------------------------------------------
+// `WinHelpA` / `WinHelpW` (`misc/winhelp.rs`)
+// ---------------------------------------------------------------------------
+
+priv const WINHELP_HEADER: u64 = 16u64
+priv const WINHELP_MAX_PACKET: u64 = 65535u64
+
+priv fn winhelp_capture_text(ptr: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if ptr == 0u64 { return .Ok([]) }
+    let bytes = if wide {
+        let .Some(u) = guest_wide_units(ptr, WINHELP_MAX_PACKET) else { return .Err(ERR_NOACCESS) }
+        let .Some(b) = wide_units_to_acp(u.view_of()) else { return .Err(ERR_NO_UNICODE_TRANSLATION) }
+        move b
+    } else {
+        let .Some(b) = guest_ansi_bytes(ptr, WINHELP_MAX_PACKET) else { return .Err(ERR_NOACCESS) }
+        move b
+    }
+    bytes.push(0u8)
+    .Ok(move bytes)
+}
+
+priv fn winhelp_build_packet(file: u64, command: u32, data: u64, wide: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let extra: Vec<u8> = match command {
+        1u32 | 2u32 | 3u32 | 4u32 | 5u32 | 8u32 | 9u32 | 11u32 | 13u32 => []
+        0x101u32 | 0x102u32 | 0x105u32 => winhelp_capture_text(data, wide)?
+        0x201u32 | 0x203u32 => {
+            if !guest_valid(data, 4u64, false) { return .Err(ERR_NOACCESS) }
+            let sz = (rd_u32(data) ?? 0u32).to_u64()
+            let prefix: u64 = if command == 0x201u32 { 4u64 } else { 24u64 }
+            let width: u64 = if wide { 2u64 } else { 1u64 }
+            let text_off = prefix + if command == 0x201u32 { width } else { 0u64 }
+            if sz < text_off + width || sz > WINHELP_MAX_PACKET - WINHELP_HEADER {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            if !guest_valid(data, sz, false) { return .Err(ERR_NOACCESS) }
+            let .Some(src) = rd_bytes(data, sz) else { return .Err(ERR_NOACCESS) }
+            let has_nul = false
+            let pos = text_off
+            while pos + width <= sz {
+                if width == 1u64 {
+                    if src[pos] == 0u8 { has_nul = true; break }
+                } else {
+                    if src[pos] == 0u8 && src[pos + 1u64] == 0u8 { has_nul = true; break }
+                }
+                pos += width
+            }
+            if !has_nul { return .Err(ERR_INVALID_PARAMETER) }
+            if wide {
+                let .Some(out) = sl_copy_range(src.view_of(), 0u64, prefix) else { return .Err(ERR_INVALID_PARAMETER) }
+                if command == 0x201u32 {
+                    let key = sl_u16_le(src.view_of(), 4u64) ?? 0u16
+                    let ku: [u16; 1] = [key]
+                    let .Some(enc) = wide_units_to_acp(ku) else { return .Err(ERR_INVALID_DATA) }
+                    if enc.len() != 1u64 { return .Err(ERR_INVALID_DATA) }
+                    out.push(enc[0u64])
+                }
+                let units: Vec<u16> = []
+                let p = text_off
+                while p + 2u64 <= sz {
+                    let u = sl_u16_le(src.view_of(), p) ?? 0u16
+                    if u == 0u16 { break }
+                    units.push(u)
+                    p += 2u64
+                }
+                units.push(0u16)
+                let .Some(enc) = wide_units_to_acp(units.view_of()) else { return .Err(ERR_INVALID_DATA) }
+                out.push_bytes(enc.view_of())
+                out.put_u32_le(0u64, out.len().to_u32())
+                move out
+            } else {
+                move src
+            }
+        }
+        _ => return .Err(ERR_INVALID_PARAMETER)
+    }
+    let name = winhelp_capture_text(file, wide)?
+    let total = WINHELP_HEADER + name.len() + extra.len()
+    if total > WINHELP_MAX_PACKET { return .Err(ERR_INSUFFICIENT_BUFFER) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_u16_le(total.to_u16())
+    out.push_u16_le((command & 0xFFFFu32).to_u16())
+    out.push_u32_le((data & 0xFFFF_FFFFu64).to_u32())
+    out.push_u32_le(0u32)
+    let name_off: u16 = if name.is_empty() { 0u16 } else { WINHELP_HEADER.to_u16() }
+    let data_off: u16 = if extra.is_empty() { 0u16 } else { (WINHELP_HEADER + name.len()).to_u16() }
+    out.push_u16_le(name_off)
+    out.push_u16_le(data_off)
+    out.push_bytes(name.view_of())
+    out.push_bytes(extra.view_of())
+    .Ok(move out)
+}
+
+priv fn winhelp_impl(hwnd: u64, file: u64, command: u32, data: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let viewer = User32BHost.window_find_by_class("MS_WINHELP")
+    let .Some(target) = User32BHost.window_snapshot(viewer) else {
+        if command == 2u32 { return WIN32_TRUE } // HELP_QUIT
+        return fail_bool(ERR_FILE_NOT_FOUND)
+    }
+    let .Ok(pkt) = winhelp_build_packet(file, command, data, wide) else {
+        let code = match winhelp_build_packet(file, command, data, wide) {
+            .Err(c) => c
+            .Ok(_) => ERR_INVALID_PARAMETER
+        }
+        return fail_bool(code)
+    }
+    match User32BHost.send_owner_copydata(target.tid, target.hwnd, hwnd, 0x0A1D_E505u64, pkt.view_of()) {
+        .Some(v) => v
+        .None => fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+}
+
+pub fn u32b_win_help_a(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    winhelp_impl(hwnd, file, command, data, false)
+}
+
+pub fn u32b_win_help_w(hwnd: u64, file: u64, command: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    winhelp_impl(hwnd, file, command, data, true)
+}
+
+// ---------------------------------------------------------------------------
+// `u_focus.rs` private ordinals (`#2570`, `#2573`, `#2575`)
+// ---------------------------------------------------------------------------
+
+/// Ordinal `#2570` (`SetThreadQueueMergeSetting`).
+pub fn u32b_set_thread_queue_merge_setting(tid: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    User32BHost.ensure_queue(current_tid())
+    User32BHost.set_thread_queue_merge_setting(tid, flags)
+}
+
+/// Ordinal `#2573` (`IsShellFrameWindow`).
+pub fn u32b_is_shell_frame_window(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.desktop_handle_allowed(hwnd) { return WIN32_FALSE }
+    let desk = User32BHost.desktop_hwnd()
+    if desk != 0u64 && hwnd == desk { return WIN32_FALSE }
+    let .Some(w) = User32BHost.window_snapshot(hwnd) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if w.destroying { return fail_bool(ERR_INVALID_PARAMETER) }
+    let app = User32BHost.window_modern_app(hwnd)
+    if app == 0u64 && !User32BHost.window_exists(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    bool_i32(app != 0u64)
+}
+
+/// Ordinal `#2575` (`ForceFocusBasedMouseWheelRouting`).
+pub fn u32b_force_focus_based_mouse_wheel_routing(force: i32) -> i32 needs { User32BHost } {
+    let mode: u32 = if force != WIN32_FALSE { 0u32 } else { 1u32 }
+    User32BHost.set_process_mousewheel_routing_mode(mode)
+}

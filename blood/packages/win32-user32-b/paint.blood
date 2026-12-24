@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// System colors and rectangle drawing adapted from Wine 12.0-rc2
+// dlls/win32u/sysparams.c and dlls/user32/uitools.c.
+// Copyright 1994 Alexandre Julliard, 1997 Dimitrie O. Paun and Bertho A.
+// Stultiens, 2019 Zhiyi Zhang and 2021 Jacek Caban for CodeWeavers.
+
+namespace win32_user32_b
+
+priv const PATCOPY: u32 = 0x00F0_0021u32
+priv const DSTINVERT: u32 = 0x0055_0009u32
+
+priv const SYS_COLOR_DEFAULTS: [u32; 31] = [
+    0x00C8D0D4u32,
+    0x00A56E3Au32,
+    0x006A240Au32,
+    0x00808080u32,
+    0x00C8D0D4u32,
+    0x00FFFFFFu32,
+    0x00000000u32,
+    0x00000000u32,
+    0x00000000u32,
+    0x00FFFFFFu32,
+    0x00C8D0D4u32,
+    0x00C8D0D4u32,
+    0x00808080u32,
+    0x006A240Au32,
+    0x00FFFFFFu32,
+    0x00C8D0D4u32,
+    0x00808080u32,
+    0x00808080u32,
+    0x00000000u32,
+    0x00C8D0D4u32,
+    0x00FFFFFFu32,
+    0x00404040u32,
+    0x00C8D0D4u32,
+    0x00000000u32,
+    0x00E1FFFFu32,
+    0x00B5B5B5u32,
+    0x00C80000u32,
+    0x00F0CAA6u32,
+    0x00C0C0C0u32,
+    0x006A240Au32,
+    0x00C8D0D4u32,
+]
+
+@derive(Copy, Default, Eq, Show)
+pub struct SystemColor {
+    pub value: u32 = 0u32
+    pub brush: u64 = 0u64
+    pub pen: u64 = 0u64
+    pub borrowed_brush: bool = false
+}
+
+pub struct SavedTempColors {
+    pub token: u64
+    pub count: u64
+    pub entries: [SystemColor; 31]
+}
+
+pub fn default_sys_colors() -> [SystemColor; 31] {
+    let out: [SystemColor; 31] = [SystemColor {}; 31]
+    for i in 0u64..31u64 {
+        out[i] = SystemColor {
+            value: SYS_COLOR_DEFAULTS[i]
+            brush: 0u64
+            pen: 0u64
+            borrowed_brush: false
+        }
+    }
+    out
+}
+
+pub fn paint_release_host_objects(mut s: User32BState) needs { User32BHost } {
+    for i in 0u64..31u64 {
+        let e = s.sys_colors[i]
+        if e.brush != 0u64 && !e.borrowed_brush {
+            User32BHost.gdi_set_system_object(e.brush, false)
+            let _ = User32BHost.gdi_delete_object(e.brush)
+        }
+        if e.pen != 0u64 {
+            User32BHost.gdi_set_system_object(e.pen, false)
+            let _ = User32BHost.gdi_delete_object(e.pen)
+        }
+        s.sys_colors[i] = SystemColor { value: e.value, brush: 0u64, pen: 0u64, borrowed_brush: false }
+    }
+    if s.sys_colors_saved is .Some(saved) {
+        for i in 0u64..saved.count {
+            let e = saved.entries[i]
+            if e.brush != 0u64 && !e.borrowed_brush {
+                User32BHost.gdi_set_system_object(e.brush, false)
+                let _ = User32BHost.gdi_delete_object(e.brush)
+            }
+            if e.pen != 0u64 {
+                User32BHost.gdi_set_system_object(e.pen, false)
+                let _ = User32BHost.gdi_delete_object(e.pen)
+            }
+        }
+    }
+    s.sys_colors_saved = .None
+}
+
+pub fn get_sys_color(s: User32BState, index: i32) -> u32 {
+    if index < 0i32 || index >= 31i32 {
+        return 0u32
+    }
+    s.sys_colors[index.to_u64()].value
+}
+
+priv fn sys_color_object(mut s: User32BState, index: i32, pen: bool) -> u64 needs { User32BHost } {
+    if index < 0i32 || index >= 31i32 {
+        return 0u64
+    }
+    let idx = index.to_u64()
+    let slot = s.sys_colors[idx]
+    let current = if pen { slot.pen } else { slot.brush }
+    if current != 0u64 {
+        return current
+    }
+    let created = if pen {
+        User32BHost.gdi_create_pen(0i32, 1i32, slot.value)
+    } else {
+        User32BHost.gdi_create_solid_brush(slot.value)
+    }
+    if created != 0u64 {
+        User32BHost.gdi_set_system_object(created, true)
+        if pen {
+            slot.pen = created
+        } else {
+            slot.brush = created
+            slot.borrowed_brush = false
+        }
+        s.sys_colors[idx] = slot
+    }
+    created
+}
+
+pub fn u32b_get_sys_color_brush(mut s: User32BState, index: i32) -> u64 needs { User32BHost } {
+    sys_color_object(mut s, index, false)
+}
+
+pub fn sys_color_pen(mut s: User32BState, index: i32) -> u64 needs { User32BHost } {
+    sys_color_object(mut s, index, true)
+}
+
+pub fn u32b_set_sys_colors(
+    mut s: User32BState,
+    count: i32,
+    indices_va: u64,
+    values_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if indices_va <= 0xFFFFu64 || count < 0i32 || (count > 0i32 && values_va <= 0xFFFFu64) {
+        return WIN32_FALSE
+    }
+    let changes: [Option<u32>; 31] = [.None; 31]
+    for i in 0u64..count.to_u64() {
+        let .Some(idx) = rd_i32(indices_va + i * 4u64) else { return WIN32_FALSE }
+        if idx >= 0i32 && idx < 31i32 {
+            let .Some(val) = rd_u32(values_va + i * 4u64) else { return WIN32_FALSE }
+            changes[idx.to_u64()] = .Some(val & 0x00FF_FFFFu32)
+        }
+    }
+    let to_delete: Vec<u64> = []
+    for i in 0u64..31u64 {
+        let .Some(val) = changes[i] else { continue }
+        let entry = s.sys_colors[i]
+        if entry.value == val { continue }
+        if entry.brush != 0u64 {
+            if !entry.borrowed_brush {
+                to_delete.push(entry.brush)
+            }
+            entry.brush = 0u64
+            entry.borrowed_brush = false
+        }
+        if entry.pen != 0u64 {
+            to_delete.push(entry.pen)
+            entry.pen = 0u64
+        }
+        entry.value = val
+        s.sys_colors[i] = entry
+    }
+    for h in to_delete {
+        User32BHost.gdi_set_system_object(h, false)
+        let _ = User32BHost.gdi_delete_object(h)
+    }
+    let _ = User32BHost.send_message_timeout(0xFFFFu64, WM_SYSCOLORCHANGE, 0u64, 0i64, 0u32, 2000u32)
+    for hwnd in User32BHost.top_level_windows() {
+        let _ = User32BHost.window_invalidate_rect(hwnd, true)
+        for child in descendant_windows(hwnd) {
+            let _ = User32BHost.window_invalidate_rect(child, true)
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn u32b_set_sys_colors_temp(
+    mut s: User32BState,
+    colors_va: u64,
+    brushes_va: u64,
+    n: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if colors_va == 0u64 {
+        if brushes_va != 0u64 || n == 0u64 {
+            return 0u64
+        }
+        let matches_tok = if s.sys_colors_saved is .Some(sv) { sv.token == n } else { false }
+        if !matches_tok {
+            return 0u64
+        }
+        let saved_opt = std.mem.replace(mut s.sys_colors_saved, .None)
+        let .Some(saved) = saved_opt else { return 0u64 }
+        let cleanup: Vec<u64> = []
+        for i in 0u64..saved.count {
+            let cur = s.sys_colors[i]
+            let orig = saved.entries[i]
+            if cur.brush != 0u64 && !cur.borrowed_brush && cur.brush != orig.brush {
+                cleanup.push(cur.brush)
+            }
+            if cur.pen != 0u64 && cur.pen != orig.pen {
+                cleanup.push(cur.pen)
+            }
+            s.sys_colors[i] = orig
+        }
+        for h in cleanup {
+            User32BHost.gdi_set_system_object(h, false)
+            let _ = User32BHost.gdi_delete_object(h)
+        }
+        return 1u64
+    }
+    if brushes_va == 0u64 || n == 0u64 || n > 31u64 {
+        return 0u64
+    }
+    let color_bytes = n * 4u64
+    let brush_bytes = n * 8u64
+    if !guest_valid(colors_va, color_bytes, false) || !guest_valid(brushes_va, brush_bytes, false) {
+        return fail_u64(ERR_NOACCESS)
+    }
+    let new_colors: [u32; 31] = [0u32; 31]
+    let new_brushes: [u64; 31] = [0u64; 31]
+    for i in 0u64..n {
+        let .Some(c) = rd_u32(colors_va + i * 4u64) else { return 0u64 }
+        let .Some(h) = rd_u64(brushes_va + i * 8u64) else { return 0u64 }
+        if h != 0u64 && User32BHost.gdi_get_object_type(h) != 2u32 {
+            return 0u64
+        }
+        new_colors[i] = c & 0x00FF_FFFFu32
+        new_brushes[i] = h
+    }
+    if s.sys_colors_saved.is_some() {
+        return 0u64
+    }
+    let token = s.next_color_token.to_u64()
+    let stepped = std.u32.wrapping_add(s.next_color_token, 1u32)
+    s.next_color_token = if stepped == 0u32 { 1u32 } else { stepped }
+    let saved_entries = s.sys_colors
+    for i in 0u64..n {
+        s.sys_colors[i] = SystemColor {
+            value: new_colors[i]
+            brush: new_brushes[i]
+            pen: 0u64
+            borrowed_brush: new_brushes[i] != 0u64
+        }
+    }
+    s.sys_colors_saved = .Some(SavedTempColors { token, count: n, entries: saved_entries })
+    token
+}
+
+pub fn paint_rect_val(mut s: User32BState, dc: u64, r: Rect, brush: u64, frame: bool) -> i32 needs { User32BHost } {
+    if frame && (r.left >= r.right || r.top >= r.bottom) {
+        return WIN32_FALSE
+    }
+    let h = if brush >= 1u64 && brush <= 31u64 {
+        u32b_get_sys_color_brush(mut s, brush.to_i32() - 1i32)
+    } else {
+        brush
+    }
+    if User32BHost.gdi_get_object_type(h) != 2u32 {
+        return WIN32_FALSE
+    }
+    let old = User32BHost.gdi_select_object(dc, h)
+    if old == 0u64 {
+        return WIN32_FALSE
+    }
+    let w = std.i32.saturating_sub(r.right, r.left)
+    let height = std.i32.saturating_sub(r.bottom, r.top)
+    let ok = if frame {
+        User32BHost.gdi_pat_blt(dc, r.left, r.top, w, 1i32, PATCOPY)
+            && User32BHost.gdi_pat_blt(dc, r.left, r.bottom - 1i32, w, 1i32, PATCOPY)
+            && User32BHost.gdi_pat_blt(dc, r.left, r.top, 1i32, height, PATCOPY)
+            && User32BHost.gdi_pat_blt(dc, r.right - 1i32, r.top, 1i32, height, PATCOPY)
+    } else {
+        User32BHost.gdi_pat_blt(dc, r.left, r.top, w, height, PATCOPY)
+    }
+    let _ = User32BHost.gdi_select_object(dc, old)
+    bool_i32(ok)
+}
+
+pub fn fill_rect(mut s: User32BState, dc: u64, r: Rect, brush: u64) -> bool needs { User32BHost } {
+    paint_rect_val(mut s, dc, r, brush, false) != WIN32_FALSE
+}
+
+pub fn u32b_frame_rect(mut s: User32BState, dc: u64, rect_va: u64, brush: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if rect_va == 0u64 { return WIN32_FALSE }
+    let .Some(r) = rd_rect(rect_va) else { return WIN32_FALSE }
+    paint_rect_val(mut s, dc, r, brush, true)
+}
+
+pub fn u32b_invert_rect(dc: u64, rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if rect_va == 0u64 { return WIN32_FALSE }
+    let .Some(r) = rd_rect(rect_va) else { return WIN32_FALSE }
+    let w = std.i32.saturating_sub(r.right, r.left)
+    let h = std.i32.saturating_sub(r.bottom, r.top)
+    bool_i32(User32BHost.gdi_pat_blt(dc, r.left, r.top, w, h, DSTINVERT))
+}
+
+pub fn draw_focus_rect_val(dc: u64, r: Rect) -> i32 needs { User32BHost } {
+    if r.left >= r.right || r.top >= r.bottom {
+        return WIN32_FALSE
+    }
+    let .Some(clip) = User32BHost.gdi_get_clip_box(dc) else {
+        return WIN32_FALSE
+    }
+    let handle = User32BHost.gdi_get_current_object(dc, 7u32)
+    let .Some(dims) = User32BHost.gdi_get_bitmap_dims(handle) else {
+        return WIN32_FALSE
+    }
+    let (width, raw_height) = dims
+    let height = if raw_height == std.i32.MIN { std.i32.MAX } else { std.i32.abs(raw_height) }
+    let left = max_i32(max_i32(r.left, clip.left), 0i32)
+    let top = max_i32(max_i32(r.top, clip.top), 0i32)
+    let right = min_i32(min_i32(r.right, clip.right), width)
+    let bottom = min_i32(min_i32(r.bottom, clip.bottom), height)
+    let x = left
+    while x < right {
+        if r.top >= top && r.top < bottom && ((x ^ r.top ^ r.left ^ r.top) & 1i32) == 0i32 {
+            let _ = User32BHost.gdi_pat_blt(dc, x, r.top, 1i32, 1i32, DSTINVERT)
+        }
+        let by = r.bottom - 1i32
+        if by != r.top && by >= top && r.bottom <= bottom && ((x ^ by ^ r.left ^ r.top) & 1i32) == 0i32 {
+            let _ = User32BHost.gdi_pat_blt(dc, x, by, 1i32, 1i32, DSTINVERT)
+        }
+        x += 1i32
+    }
+    let y = max_i32(top, r.top + 1i32)
+    let y_end = min_i32(bottom, r.bottom - 1i32)
+    while y < y_end {
+        if r.left >= left && r.left < right && ((r.left ^ y ^ r.left ^ r.top) & 1i32) == 0i32 {
+            let _ = User32BHost.gdi_pat_blt(dc, r.left, y, 1i32, 1i32, DSTINVERT)
+        }
+        let rx = r.right - 1i32
+        if rx != r.left && rx >= left && r.right <= right && ((rx ^ y ^ r.left ^ r.top) & 1i32) == 0i32 {
+            let _ = User32BHost.gdi_pat_blt(dc, rx, y, 1i32, 1i32, DSTINVERT)
+        }
+        y += 1i32
+    }
+    WIN32_TRUE
+}

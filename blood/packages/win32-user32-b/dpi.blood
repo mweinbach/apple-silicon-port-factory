@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// DPI awareness contexts and hosting behavior. Adapted from Wine 12.0-rc2
+// include/ntuser.h, dlls/user32/sysparams.c and dlls/win32u/sysparams.c.
+// Copyright 1994 Alexandre Julliard and the Wine authors.
+
+namespace win32_user32_b
+
+priv const DPI_PROCESS: u32 = 0x8000_0000u32
+priv const DPI_GDI_SCALED: u32 = 0x4000_0000u32
+priv const DPI_UNAWARE: u32 = (96u32 << 8u32) | 0x10u32
+pub const DPI_PER_MONITOR_V2: u32 = 0x22u32
+
+priv fn process_dpi_context(s: User32BState) -> u32 {
+    if s.process_dpi == 0u32 { DPI_PER_MONITOR_V2 } else { s.process_dpi }
+}
+
+pub fn thread_dpi_context(s: User32BState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    if s.thread_dpi.get_cloned(tid) is .Some(ctx) {
+        if ctx != 0u32 { return ctx }
+    }
+    process_dpi_context(s)
+}
+
+pub fn thread_dpi_hosting(s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    s.thread_dpi_hosting.get_cloned(tid) ?? 0i32
+}
+
+priv fn dpi_context_bits(context: i64) -> u32 needs { User32BHost } {
+    match context {
+        -1i64 => DPI_UNAWARE
+        -2i64 => (User32BHost.system_dpi() << 8u32) | 0x11u32
+        -3i64 => 0x12u32
+        -4i64 => DPI_PER_MONITOR_V2
+        -5i64 => DPI_UNAWARE | DPI_GDI_SCALED
+        _ => {
+            let u = context.cast_unsigned()
+            if u <= 0xFFFF_FFFFu64 { u.to_u32() } else { 0u32 }
+        }
+    }
+}
+
+priv fn valid_dpi_bits(bits: u32, setting: bool) -> bool needs { User32BHost } {
+    let ctx = bits & (DPI_PROCESS ^ 0xFFFF_FFFFu32)
+    if ctx == DPI_UNAWARE || ctx == 0x4000_6010u32 || ctx == 0x12u32 || ctx == DPI_PER_MONITOR_V2 {
+        return true
+    }
+    if (ctx & (0x0001_FF00u32 ^ 0xFFFF_FFFFu32)) == 0x11u32 {
+        return !setting || (ctx >> 8u32) == User32BHost.system_dpi()
+    }
+    false
+}
+
+pub fn u32b_get_awareness_from_dpi_context(context: i64) -> i32 needs { User32BHost } {
+    let bits = dpi_context_bits(context)
+    if valid_dpi_bits(bits, false) { (bits & 0xFu32).cast_signed() } else { -1i32 }
+}
+
+pub fn u32b_get_dpi_from_dpi_context(context: i64) -> u32 needs { User32BHost } {
+    let bits = dpi_context_bits(context)
+    if valid_dpi_bits(bits, false) { (bits >> 8u32) & 0x1FFu32 } else { 0u32 }
+}
+
+pub fn u32b_is_valid_dpi_context(context: i64) -> i32 needs { User32BHost } {
+    bool_i32(valid_dpi_bits(dpi_context_bits(context), false))
+}
+
+pub fn u32b_set_process_dpi_aware(mut s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_set_process_dpi_context(mut s, -2i64)
+}
+
+pub fn u32b_is_process_dpi_aware(s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    bool_i32((thread_dpi_context(s) & 0xFu32) != 0u32)
+}
+
+pub fn u32b_set_process_dpi_context(mut s: User32BState, context: i64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let bits = dpi_context_bits(context)
+    if !valid_dpi_bits(bits, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if s.process_dpi != 0u32 {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    s.process_dpi = bits & (DPI_PROCESS ^ 0xFFFF_FFFFu32)
+    WIN32_TRUE
+}
+
+pub fn set_thread_dpi_context(mut s: User32BState, context: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let bits = dpi_context_bits(context)
+    if !valid_dpi_bits(bits, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i64
+    }
+    let next = if (bits & DPI_PROCESS) != 0u32 { 0u32 } else { bits }
+    let tid = current_tid()
+    let prev = s.thread_dpi.remove(tid) ?? 0u32
+    if next != 0u32 {
+        s.thread_dpi.insert(tid, next)
+    }
+    let out = if prev == 0u32 { process_dpi_context(s) | DPI_PROCESS } else { prev }
+    out.to_u64().cast_signed()
+}
+
+pub fn u32b_set_thread_dpi_context(mut s: User32BState, context: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let previous = set_thread_dpi_context(mut s, context)
+    if !s.mixed_dpi_traced {
+        s.mixed_dpi_traced = true
+        User32BHost.advapi_trace_mixed_dpi()
+    }
+    previous
+}
+
+pub fn u32b_get_thread_dpi_context(s: User32BState) -> i64 needs { port_guest_mem.GuestMemSys } {
+    thread_dpi_context(s).to_u64().cast_signed()
+}
+
+pub fn u32b_get_window_dpi_context(hwnd: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.desktop_handle_allowed(hwnd) {
+        return 0i64
+    }
+    if hwnd == User32BHost.desktop_hwnd() && hwnd != 0u64 {
+        return DPI_PER_MONITOR_V2.to_u64().cast_signed()
+    }
+    let .Some(w) = User32BHost.window_snapshot(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0i64
+    }
+    w.dpi_context.to_u64().cast_signed()
+}
+
+pub fn u32b_are_dpi_contexts_equal(a: i64, b: i64) -> i32 needs { User32BHost } {
+    let ba = dpi_context_bits(a)
+    let bb = dpi_context_bits(b)
+    bool_i32(valid_dpi_bits(ba, false) && valid_dpi_bits(bb, false) && (ba & (DPI_PROCESS ^ 0xFFFF_FFFFu32)) == (bb & (DPI_PROCESS ^ 0xFFFF_FFFFu32)))
+}
+
+pub fn u32b_get_dpi_context_for_process(s: User32BState, process: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if process != 0u64 {
+        let pid = User32BHost.get_process_id(process)
+        if pid == 0u32 {
+            return 0i64
+        }
+        if pid != User32BHost.current_pid() {
+            set_last_error(ERR_ACCESS_DENIED)
+            return 0i64
+        }
+    }
+    process_dpi_context(s).to_u64().cast_signed()
+}
+
+pub fn u32b_set_process_dpi_awareness_internal(mut s: User32BState, value: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if value < 0i32 || value > 2i32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    u32b_set_process_dpi_context(mut s, -1i64 - value.to_i64())
+}
+
+pub fn u32b_get_process_dpi_awareness_internal(s: User32BState, process: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if value_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let ctx = u32b_get_dpi_context_for_process(s, process)
+    if ctx == 0i64 {
+        return WIN32_FALSE
+    }
+    let _ = wr_i32(value_va, (ctx.cast_unsigned() & 0xFu64).to_i32())
+    WIN32_TRUE
+}
+
+priv fn dpi_hresult(ok: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ok != WIN32_FALSE {
+        S_OK
+    } else {
+        (0x8007_0000u32 | (get_last_error() & 0xFFFFu32)).cast_signed()
+    }
+}
+
+pub fn u32b_get_process_dpi_awareness(s: User32BState, process: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    dpi_hresult(u32b_get_process_dpi_awareness_internal(s, process, value_va))
+}
+
+pub fn u32b_set_process_dpi_awareness(mut s: User32BState, value: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    dpi_hresult(u32b_set_process_dpi_awareness_internal(mut s, value))
+}
+
+pub fn u32b_set_thread_dpi_hosting_behavior(mut s: User32BState, value: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if value < 0i32 || value > 1i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let tid = current_tid()
+    let prev = s.thread_dpi_hosting.remove(tid) ?? 0i32
+    if value != 0i32 {
+        s.thread_dpi_hosting.insert(tid, value)
+    }
+    prev
+}
+
+pub fn u32b_get_thread_dpi_hosting_behavior(s: User32BState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    thread_dpi_hosting(s)
+}
+
+pub fn u32b_get_window_dpi_hosting_behavior(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if !User32BHost.desktop_handle_allowed(hwnd) {
+        return -1i32
+    }
+    if hwnd == User32BHost.desktop_hwnd() && hwnd != 0u64 {
+        return 0i32
+    }
+    let .Some(w) = User32BHost.window_snapshot(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return -1i32
+    }
+    w.dpi_hosting
+}
+
+pub fn u32b_enable_nc_dpi_scaling(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let .Some(w) = User32BHost.window_snapshot(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if (w.style & WS_CHILD) != 0u32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    if u32b_get_awareness_from_dpi_context(u32b_get_window_dpi_context(hwnd)) != 2i32 {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    bool_i32(User32BHost.window_set_nc_dpi_scaling(hwnd))
+}
+
+pub fn u32b_get_system_dpi_for_process(s: User32BState, process: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    let ctx = u32b_get_dpi_context_for_process(s, process)
+    if ctx == 0i64 {
+        0u32
+    } else if (ctx.cast_unsigned() & 0xFu64) == 0u64 {
+        96u32
+    } else {
+        User32BHost.system_dpi()
+    }
+}
+
+pub fn u32b_get_dpi_for_monitor_internal(
+    s: User32BState,
+    monitor: u64,
+    kind: i32,
+    x_va: u64,
+    y_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if kind < 0i32 || kind > 2i32 {
+        return fail_bool(ERR_BAD_ARGUMENTS)
+    }
+    if x_va == 0u64 || y_va == 0u64 {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    let .Some(physical) = User32BHost.monitor_dpi(monitor) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let mode = thread_dpi_context(s) & 0xFu32
+    let dpi = if mode == 0u32 {
+        96u32
+    } else if mode == 1u32 {
+        User32BHost.system_dpi()
+    } else {
+        physical
+    }
+    let _ = wr_u32(x_va, dpi)
+    let _ = wr_u32(y_va, dpi)
+    WIN32_TRUE
+}
+
+pub fn u32b_get_dpi_for_monitor(
+    s: User32BState,
+    monitor: u64,
+    kind: i32,
+    x_va: u64,
+    y_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    dpi_hresult(u32b_get_dpi_for_monitor_internal(s, monitor, kind, x_va, y_va))
+}
