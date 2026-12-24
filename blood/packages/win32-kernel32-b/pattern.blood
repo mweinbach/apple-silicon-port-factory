@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/pattern.rs.
+// DOS filename masks adapted from Wine 12.0-rc2 dlls/kernelbase/file.c
+// (fixup_mask) and dlls/ntdll/unix/file.c (match_filename_part).
+// Copyright 1993 Erik Bos and John Burton, 1996, 2004 Alexandre Julliard,
+// 2003 Eric Pouech, 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win32 DOS filename wildcard matcher (`*`, `?`, `<` `DOS_STAR`, `>` `DOS_QM`,
+/// `"` `DOS_DOT`) using backwards dynamic programming (`O(n * m)`, no
+/// recursion or exponential backtracking) over UTF-16 code units.
+namespace win32_kernel32_b
+
+priv const MASK_ANY: u16 = 0x002Au16     // '*'
+priv const MASK_ONE: u16 = 0x003Fu16     // '?'
+priv const MASK_DOT: u16 = 0x002Eu16     // '.'
+priv const MASK_DOS_STAR: u16 = 0x003Cu16 // '<'
+priv const MASK_DOS_QM: u16 = 0x003Eu16   // '>'
+priv const MASK_DOS_DOT: u16 = 0x0022u16  // '"'
+
+/// Convert a single BMP UTF-16 code unit to uppercase when it has a 1-to-1
+/// single-unit BMP mapping; preserves surrogates and multi-unit expansions.
+priv fn upper_bmp_unit(u: u16) -> u16 {
+    if u >= 0x0061u16 && u <= 0x007Au16 {
+        return u - 0x0020u16
+    }
+    if u < 0x0080u16 {
+        return u
+    }
+    // Common Latin-1 Supplement lowercase letters (excluding U+00DF 'ß' and U+00F7 '÷').
+    if u >= 0x00E0u16 && u <= 0x00FEu16 && u != 0x00F7u16 {
+        return u - 0x0020u16
+    }
+    if u == 0x00FFu16 {
+        return 0x0178u16
+    }
+    // Cyrillic lowercase а..я (U+0430..U+044F).
+    if u >= 0x0430u16 && u <= 0x044Fu16 {
+        return u - 0x0020u16
+    }
+    // Cyrillic ё..џ (U+0450..U+045F).
+    if u >= 0x0450u16 && u <= 0x045Fu16 {
+        return u - 0x0050u16
+    }
+    // Greek lowercase α..ω (U+03B1..U+03CB, excluding final sigma handled below).
+    if u >= 0x03B1u16 && u <= 0x03CBu16 {
+        if u == 0x03C2u16 {
+            return 0x03A3u16
+        }
+        return u - 0x0020u16
+    }
+    u
+}
+
+priv fn mask_units(text: str, sensitive: bool) -> Vec<u16> {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    if sensitive {
+        return units
+    }
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        out.push(upper_bmp_unit(units[i]))
+    }
+    out
+}
+
+priv fn is_mask_wild(u: u16) -> bool {
+    u == MASK_ANY || u == MASK_ONE || u == MASK_DOS_STAR || u == MASK_DOS_QM || u == MASK_DOS_DOT
+}
+
+/// Compiled DOS/Win32 single-component filename wildcard mask.
+pub struct DosMask {
+    priv pattern: Vec<u16>
+    priv sensitive: bool
+}
+
+/// Compile `text` with Win32 `fixup_mask` semantics (`case_sensitive`).
+pub fn DosMask.win32(text: str, sensitive: bool) -> DosMask {
+    let has_pattern = has_wildcard_chars(text)
+    let no_extension = text.ends_with(".")
+    let trimmed_end = text.len()
+    if has_pattern {
+        while trimmed_end > 0u64 {
+            let b = text.byte(trimmed_end - 1u64)
+            if b == 46u8 || b == 32u8 {
+                trimmed_end -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let pattern = mask_units(text[0u64..trimmed_end], sensitive)
+    if has_pattern {
+        let plen = pattern.len()
+        let fixed: Vec<u16> = Vec.with_capacity(plen)
+        for i in 0u64..plen {
+            let cur = pattern[i]
+            let next_is_any_or_one = if i + 1u64 < plen {
+                pattern[i + 1u64] == MASK_ANY || pattern[i + 1u64] == MASK_ONE
+            } else {
+                false
+            }
+            if cur == MASK_DOT && next_is_any_or_one {
+                fixed.push(MASK_DOS_DOT)
+            } else if cur == MASK_ONE {
+                fixed.push(MASK_DOS_QM)
+            } else {
+                fixed.push(cur)
+            }
+        }
+        if no_extension && plen > 0u64 {
+            if fixed[plen - 1u64] == MASK_ANY {
+                fixed[plen - 1u64] = MASK_DOS_STAR
+            }
+        }
+        return DosMask { pattern: move fixed, sensitive }
+    }
+    DosMask { pattern: move pattern, sensitive }
+}
+
+/// Return `true` iff `text` matches this compiled DOS filename mask.
+pub fn DosMask.matches(mask: DosMask, text: str) -> bool {
+    let plen = mask.pattern.len()
+    if plen == 1u64 && mask.pattern[0] == MASK_ANY {
+        return true
+    }
+    if plen == 3u64
+        && mask.pattern[0] == MASK_ANY
+        && mask.pattern[1] == MASK_DOS_DOT
+        && mask.pattern[2] == MASK_ANY
+    {
+        return true
+    }
+    let target = if text == ".." { "." } else { text }
+    let name = mask_units(target, mask.sensitive)
+    let len = name.len()
+    let has_wild = for i in 0u64..plen {
+        if is_mask_wild(mask.pattern[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_wild {
+        if plen != len { return false }
+        for i in 0u64..len {
+            if mask.pattern[i] != name[i] { return false }
+        }
+        return true
+    }
+
+    let has_last_dot = false
+    let last_dot: u64 = 0u64
+    for i in 0u64..len {
+        if name[i] == MASK_DOT {
+            has_last_dot = true
+            last_dot = i
+        }
+    }
+
+    let suffix: Vec<bool> = Vec.with_capacity(len + 1u64)
+    let row: Vec<bool> = Vec.with_capacity(len + 1u64)
+    let after_questions: Vec<bool> = Vec.with_capacity(len + 1u64)
+    for _ in 0u64..(len + 1u64) {
+        suffix.push(false)
+        row.push(false)
+        after_questions.push(false)
+    }
+    suffix[len] = true
+    let questions_at_end = false
+
+    let i = plen
+    while i > 0u64 {
+        i -= 1u64
+        let item = mask.pattern[i]
+        let next_is_dqm = if i + 1u64 < plen {
+            mask.pattern[i + 1u64] == MASK_DOS_QM
+        } else {
+            false
+        }
+        if item == MASK_DOS_QM && !next_is_dqm {
+            for k in 0u64..(len + 1u64) {
+                after_questions[k] = suffix[k]
+            }
+            questions_at_end = (i + 1u64) == plen
+        }
+        let end_ok = suffix[len]
+            && (item == MASK_ANY || item == MASK_DOS_STAR || item == MASK_DOS_QM || item == MASK_DOS_DOT)
+        row[len] = end_ok
+
+        let j = len
+        while j > 0u64 {
+            j -= 1u64
+            let cell = if item == MASK_ANY {
+                suffix[j] || row[j + 1u64]
+            } else if item == MASK_DOS_STAR {
+                if has_last_dot && last_dot == j {
+                    suffix[j] || suffix[j + 1u64]
+                } else {
+                    suffix[j] || row[j + 1u64]
+                }
+            } else if item == MASK_ONE {
+                suffix[j + 1u64]
+            } else if item == MASK_DOS_QM {
+                if name[j] == MASK_DOT {
+                    if questions_at_end {
+                        (j + 1u64) == len
+                    } else {
+                        after_questions[j]
+                    }
+                } else {
+                    suffix[j + 1u64]
+                }
+            } else if item == MASK_DOS_DOT {
+                name[j] == MASK_DOT && suffix[j + 1u64]
+            } else {
+                name[j] == item && suffix[j + 1u64]
+            }
+            row[j] = cell
+        }
+        for k in 0u64..(len + 1u64) {
+            suffix[k] = row[k]
+        }
+    }
+    suffix[0]
+}
+
+/// Case-insensitive Win32 DOS wildcard match for a single path component.
+pub fn wildcard_match(pat: str, name: str) -> bool {
+    DosMask.win32(pat, false).matches(name)
+}
+
+/// Return `true` iff `pat` contains any Win32 wildcard character (`*`, `?`, `<`, `>`).
+pub fn has_wildcard_chars(pat: str) -> bool {
+    for i in 0u64..pat.len() {
+        let b = pat.byte(i)
+        if b == 42u8 || b == 63u8 || b == 60u8 || b == 62u8 {
+            return true
+        }
+    }
+    false
+}

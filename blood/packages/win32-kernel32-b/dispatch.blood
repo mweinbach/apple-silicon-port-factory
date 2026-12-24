@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{file.rs,legacy_ext.rs,nls_more.rs}.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko,
+// the Wine project authors, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic export registry and Win64 `HostCall` dispatch table for all 84
+/// `kernel32.dll` slot-`0x21` exports (`DISPATCH_BASE = 0xFFFF_4000_2100_0000`,
+/// stride `16`, locked per `#710`, `<= 42` arms per `match`).
+///
+/// Registers strictly on `kernel32.dll` (never double-registers `kernelbase.dll`).
+/// Zero fixed ordinals (`new_ord = 0`), zero `DataPtr`s (`new_data = 0`),
+/// zero direct `.Forward`s (`new_fwd = 0`).
+namespace win32_kernel32_b
+
+priv fn export_name_part_0(id: u64) -> Option<str> {
+    match id {
+        0u64 => .Some("AttachConsole")
+        1u64 => .Some("CloseSystemHandle")
+        2u64 => .Some("CopyFile2")
+        3u64 => .Some("CopyFileA")
+        4u64 => .Some("CopyFileExA")
+        5u64 => .Some("CopyFileExW")
+        6u64 => .Some("CreateDirectoryExA")
+        7u64 => .Some("CreateDirectoryExW")
+        8u64 => .Some("CreateFile2")
+        9u64 => .Some("CreateFileMapping2")
+        10u64 => .Some("CreateFileMappingFromApp")
+        11u64 => .Some("CreateFileMappingNumaW")
+        12u64 => .Some("CtrlRoutine")
+        13u64 => .Some("FindCloseChangeNotification")
+        14u64 => .Some("FindFirstChangeNotificationA")
+        15u64 => .Some("FindFirstChangeNotificationW")
+        16u64 => .Some("FindFirstFileExA")
+        17u64 => .Some("FindNextChangeNotification")
+        18u64 => .Some("GenerateConsoleCtrlEvent")
+        19u64 => .Some("GetConsoleScreenBufferInfoEx")
+        20u64 => .Some("GetDiskFreeSpaceExA")
+        21u64 => .Some("GetDriveTypeA")
+        22u64 => .Some("GetDriveTypeW")
+        23u64 => .Some("GetFinalPathNameByHandleA")
+        24u64 => .Some("GetLogicalDriveStringsA")
+        25u64 => .Some("GetLogicalDriveStringsW")
+        26u64 => .Some("GetLogicalDrives")
+        27u64 => .Some("GetLongPathNameA")
+        28u64 => .Some("GetNlsSectionName")
+        29u64 => .Some("GetNumberOfConsoleInputEvents")
+        30u64 => .Some("GetShortPathNameA")
+        31u64 => .Some("GetShortPathNameW")
+        32u64 => .Some("GetTempPath2A")
+        33u64 => .Some("GetTempPath2W")
+        34u64 => .Some("GetVolumeInformationA")
+        35u64 => .Some("GetVolumeInformationByHandleW")
+        36u64 => .Some("GetVolumeInformationW")
+        37u64 => .Some("GetVolumeNameForVolumeMountPointW")
+        38u64 => .Some("GetVolumePathNameA")
+        39u64 => .Some("GetVolumePathNameW")
+        40u64 => .Some("MapViewOfFile3")
+        41u64 => .Some("MapViewOfFile3FromApp")
+        _ => .None
+    }
+}
+
+priv fn export_name_part_1(id: u64) -> Option<str> {
+    match id {
+        42u64 => .Some("MapViewOfFileExNuma")
+        43u64 => .Some("MapViewOfFileFromApp")
+        44u64 => .Some("MoveFileA")
+        45u64 => .Some("MoveFileExA")
+        46u64 => .Some("MoveFileWithProgressA")
+        47u64 => .Some("MoveFileWithProgressW")
+        48u64 => .Some("NeedCurrentDirectoryForExePathA")
+        49u64 => .Some("NeedCurrentDirectoryForExePathW")
+        50u64 => .Some("OpenFile")
+        51u64 => .Some("OpenFileMappingFromApp")
+        52u64 => .Some("PrivMoveFileIdentityW")
+        53u64 => .Some("QueryNumberOfEventLogRecords")
+        54u64 => .Some("QueryOldestEventLogRecord")
+        55u64 => .Some("ReadFileEx")
+        56u64 => .Some("ReplaceFile")
+        57u64 => .Some("ReplaceFileA")
+        58u64 => .Some("ReplaceFileW")
+        59u64 => .Some("SearchPathA")
+        60u64 => .Some("SearchPathW")
+        61u64 => .Some("SetConsoleCP")
+        62u64 => .Some("SetConsoleOutputCP")
+        63u64 => .Some("SetConsoleScreenBufferInfoEx")
+        64u64 => .Some("SetConsoleTitleW")
+        65u64 => .Some("SetCurrentConsoleFontEx")
+        66u64 => .Some("SetFileApisToANSI")
+        67u64 => .Some("SetFileApisToOEM")
+        68u64 => .Some("SetFileAttributesA")
+        69u64 => .Some("SetFileCompletionNotificationModes")
+        70u64 => .Some("SetStdHandleEx")
+        71u64 => .Some("TransactNamedPipe")
+        72u64 => .Some("UnmapViewOfFile2")
+        73u64 => .Some("UnmapViewOfFileEx")
+        74u64 => .Some("ValidateLocale")
+        75u64 => .Some("WriteFileEx")
+        76u64 => .Some("_hread")
+        77u64 => .Some("_hwrite")
+        78u64 => .Some("_lclose")
+        79u64 => .Some("_lcreat")
+        80u64 => .Some("_llseek")
+        81u64 => .Some("_lopen")
+        82u64 => .Some("_lread")
+        83u64 => .Some("_lwrite")
+        _ => .None
+    }
+}
+
+/// Return the exact case-sensitive `kernel32.dll` export name for dense ID `0..84`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id < 42u64 { return export_name_part_0(id) }
+    if id < EXPORT_COUNT { return export_name_part_1(id) }
+    .None
+}
+
+/// Look up the dense export ID (`0..84`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if export_name_by_id(i) is .Some(n) {
+            if n == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..84`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a synthetic VA relative to `(base_va, stride)` back into its dense ID.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the 84 default dispatch tokens.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all 84 `kernel32.dll` exports at `base_va + id * stride`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Ok(span) = (try port_bytes.checked_mul_u64(EXPORT_COUNT - 1u64, stride)) else {
+        fail .AddressOverflow
+    }
+    if (try port_bytes.checked_add_u64(base_va, span)).is_err() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        if export_name_by_id(i) is .Some(name) {
+            reg.register_export(KERNEL32_DLL, .Name(name), .FnPtr(base_va + (i * stride)))
+        }
+    }
+    EXPORT_COUNT
+}
+
+/// Register all 84 `kernel32.dll` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+}
+
+priv fn dispatch_part_0(
+    mut state: Kernel32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    match id {
+        0u64 => .Some(bool_to_rax(attach_console(mut state, low_u32(a.rcx))))
+        1u64 => .Some(bool_to_rax(close_system_handle(mut state, a.rcx)))
+        2u64 => .Some(i32_to_rax(copy_file2(mut state, a.rcx, a.rdx, a.r8).cast_signed()))
+        3u64 => .Some(bool_to_rax(copy_file_a(mut state, a.rcx, a.rdx, low_i32(a.r8))))
+        4u64 => .Some(bool_to_rax(copy_file_ex_a(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)))))
+        5u64 => .Some(bool_to_rax(copy_file_ex_w(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)))))
+        6u64 => .Some(bool_to_rax(create_directory_ex_a(a.rcx, a.rdx, a.r8)))
+        7u64 => .Some(bool_to_rax(create_directory_ex_w(a.rcx, a.rdx, a.r8)))
+        8u64 => .Some(create_file2(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64)))
+        9u64 => .Some(create_file_mapping2(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64), low_u32(a.arg(8u64))))
+        10u64 => .Some(create_file_mapping_from_app(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        11u64 => .Some(create_file_mapping_numa_w(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(a.arg(4u64)), a.arg(5u64), low_u32(a.arg(6u64))))
+        12u64 => .Some(ctrl_routine(state, a.rcx).to_u64())
+        13u64 => .Some(bool_to_rax(find_close_change_notification(a.rcx)))
+        14u64 => .Some(find_first_change_notification_a(a.rcx, low_i32(a.rdx), low_u32(a.r8)))
+        15u64 => .Some(find_first_change_notification_w(a.rcx, low_i32(a.rdx), low_u32(a.r8)))
+        16u64 => .Some(find_first_file_ex_a(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64))))
+        17u64 => .Some(bool_to_rax(find_next_change_notification(a.rcx)))
+        18u64 => .Some(bool_to_rax(generate_console_ctrl_event(state, low_u32(a.rcx), low_u32(a.rdx))))
+        19u64 => .Some(bool_to_rax(get_console_screen_buffer_info_ex(a.rcx, a.rdx)))
+        20u64 => .Some(bool_to_rax(get_disk_free_space_ex_a(a.rcx, a.rdx, a.r8, a.r9)))
+        21u64 => .Some(get_drive_type_a(a.rcx).to_u64())
+        22u64 => .Some(get_drive_type_w(a.rcx).to_u64())
+        23u64 => .Some(get_final_path_name_by_handle_a(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64())
+        24u64 => .Some(get_logical_drive_strings_a(low_u32(a.rcx), a.rdx).to_u64())
+        25u64 => .Some(get_logical_drive_strings_w(low_u32(a.rcx), a.rdx).to_u64())
+        26u64 => .Some(get_logical_drives().to_u64())
+        27u64 => .Some(get_long_path_name_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        28u64 => .Some(bool_to_rax(get_nls_section_name(low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), low_u32(a.arg(5u64)))))
+        29u64 => .Some(bool_to_rax(get_number_of_console_input_events(a.rcx, a.rdx)))
+        30u64 => .Some(get_short_path_name_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        31u64 => .Some(get_short_path_name_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        32u64 => .Some(get_temp_path2_a(low_u32(a.rcx), a.rdx).to_u64())
+        33u64 => .Some(get_temp_path2_w(low_u32(a.rcx), a.rdx).to_u64())
+        34u64 => .Some(bool_to_rax(get_volume_information_a(state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), low_u32(a.arg(7u64)))))
+        35u64 => .Some(bool_to_rax(get_volume_information_by_handle_w(state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), low_u32(a.arg(7u64)))))
+        36u64 => .Some(bool_to_rax(get_volume_information_w(state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), low_u32(a.arg(7u64)))))
+        37u64 => .Some(bool_to_rax(get_volume_name_for_volume_mount_point_w(a.rcx, a.rdx, low_u32(a.r8))))
+        38u64 => .Some(bool_to_rax(get_volume_path_name_a(a.rcx, a.rdx, low_u32(a.r8))))
+        39u64 => .Some(bool_to_rax(get_volume_path_name_w(a.rcx, a.rdx, low_u32(a.r8))))
+        40u64 => .Some(map_view_of_file3(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), low_u32(a.arg(6u64)), a.arg(7u64), low_u32(a.arg(8u64))))
+        41u64 => .Some(map_view_of_file3_from_app(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), low_u32(a.arg(6u64)), a.arg(7u64), low_u32(a.arg(8u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_part_1(
+    mut state: Kernel32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    match id {
+        42u64 => .Some(map_view_of_file_ex_numa(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), low_u32(a.arg(6u64))))
+        43u64 => .Some(map_view_of_file_from_app(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        44u64 => .Some(bool_to_rax(move_file_a(mut state, a.rcx, a.rdx)))
+        45u64 => .Some(bool_to_rax(move_file_ex_a(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        46u64 => .Some(bool_to_rax(move_file_with_progress_a(mut state, a.rcx, a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)))))
+        47u64 => .Some(bool_to_rax(move_file_with_progress_w(mut state, a.rcx, a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)))))
+        48u64 => .Some(bool_to_rax(need_current_directory_for_exe_path_a(a.rcx)))
+        49u64 => .Some(bool_to_rax(need_current_directory_for_exe_path_w(a.rcx)))
+        50u64 => .Some(i32_to_rax(open_file(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        51u64 => .Some(open_file_mapping_from_app(low_u32(a.rcx), low_i32(a.rdx), a.r8))
+        52u64 => .Some(bool_to_rax(priv_move_file_identity_w(a.rcx, a.rdx, low_u32(a.r8))))
+        53u64 => .Some(bool_to_rax(query_number_of_event_log_records(a.rcx, a.rdx)))
+        54u64 => .Some(bool_to_rax(query_oldest_event_log_record(a.rcx, a.rdx)))
+        55u64 => .Some(bool_to_rax(read_file_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64))))
+        56u64 => .Some(bool_to_rax(replace_file_w(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        57u64 => .Some(bool_to_rax(replace_file_a(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        58u64 => .Some(bool_to_rax(replace_file_w(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        59u64 => .Some(search_path_a(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)).to_u64())
+        60u64 => .Some(search_path_w(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)).to_u64())
+        61u64 => .Some(bool_to_rax(set_console_cp(mut state, low_u32(a.rcx))))
+        62u64 => .Some(bool_to_rax(set_console_output_cp(mut state, low_u32(a.rcx))))
+        63u64 => .Some(bool_to_rax(set_console_screen_buffer_info_ex(a.rcx, a.rdx)))
+        64u64 => .Some(bool_to_rax(set_console_title_w(a.rcx)))
+        65u64 => .Some(bool_to_rax(set_current_console_font_ex(a.rcx, low_i32(a.rdx), a.r8)))
+        66u64 => {
+            set_file_apis_to_ansi(mut state)
+            .Some(0u64)
+        }
+        67u64 => {
+            set_file_apis_to_oem(mut state)
+            .Some(0u64)
+        }
+        68u64 => .Some(bool_to_rax(set_file_attributes_a(a.rcx, low_u32(a.rdx))))
+        69u64 => .Some(bool_to_rax(set_file_completion_notification_modes(mut state, a.rcx, low_u8(a.rdx))))
+        70u64 => .Some(bool_to_rax(set_std_handle_ex(low_u32(a.rcx), a.rdx, a.r8)))
+        71u64 => .Some(bool_to_rax(transact_named_pipe(a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64))))
+        72u64 => .Some(bool_to_rax(unmap_view_of_file2(a.rcx, a.rdx, low_u32(a.r8))))
+        73u64 => .Some(bool_to_rax(unmap_view_of_file_ex(a.rcx, low_u32(a.rdx))))
+        74u64 => .Some(bool_to_rax(validate_locale(low_u32(a.rcx))))
+        75u64 => .Some(bool_to_rax(write_file_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64))))
+        76u64 => .Some(i32_to_rax(hread(low_i32(a.rcx), a.rdx, low_i32(a.r8))))
+        77u64 => .Some(i32_to_rax(hwrite(low_i32(a.rcx), a.rdx, low_i32(a.r8))))
+        78u64 => .Some(i32_to_rax(lclose(mut state, low_i32(a.rcx))))
+        79u64 => .Some(i32_to_rax(lcreat(a.rcx, low_i32(a.rdx))))
+        80u64 => .Some(i32_to_rax(llseek(low_i32(a.rcx), low_i32(a.rdx), low_i32(a.r8))))
+        81u64 => .Some(i32_to_rax(lopen(a.rcx, low_i32(a.rdx))))
+        82u64 => .Some(lread(low_i32(a.rcx), a.rdx, low_u32(a.r8)).to_u64())
+        83u64 => .Some(lwrite(low_i32(a.rcx), a.rdx, low_u32(a.r8)).to_u64())
+        _ => .None
+    }
+}
+
+/// Dispatch dense export ID `0..84` using the active `Kernel32BHost`.
+/// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: Kernel32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if state.destroyed { return .None }
+    if id < 42u64 { return dispatch_part_0(mut state, id, a) }
+    if id < EXPORT_COUNT { return dispatch_part_1(mut state, id, a) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32BHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Kernel32BState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Kernel32BHost`.
+pub fn dispatch_va_with_host(
+    mut state: Kernel32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using
+/// `Kernel32BHost.Unavailable` (fail-closed).
+pub fn dispatch_va(
+    mut state: Kernel32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Kernel32BHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host` using the default synthetic token band.
+pub fn dispatch_token_with_host(
+    mut state: Kernel32BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va` using `Kernel32BHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Kernel32BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch an exact case-sensitive `kernel32.dll` export name using `Kernel32BHost`.
+pub fn dispatch_by_name(
+    mut state: Kernel32BState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}

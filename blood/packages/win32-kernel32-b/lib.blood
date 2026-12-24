@@ -1,0 +1,932 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{file.rs,legacy_ext.rs,nls_more.rs}
+// and crates/win32-rt/src/kernel32/file/{pattern,pending,ranges,response622}.rs.
+// Selected file, search, console, mapping, and legacy handle routines adapted
+// from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/{file,console,memory,sync,
+// process,volume}.c, dlls/kernel32/path.c, and dlls/ntdll/{loader,path,unix}.c.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Kernel32BState`), synthetic dispatch band constants (slot `0x21`),
+/// fail-closed `Kernel32BHost` service contract, `Win64Args`, Win32/NTSTATUS/
+/// HRESULT constants, and owned scratch-page management for `win32_kernel32_b`.
+///
+/// Zero top-byte handle tags (`*_TAG: u64` omitted by contract), zero new
+/// `port_guest_mem` TLS or process-global slots (reuses `win32_rt_base` slot 3
+/// for `GetLastError`/`SetLastError`), `caps: []`, `ffi: Ffi { symbols: [] }`.
+namespace win32_kernel32_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x21`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2100_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `FnPtr` exports registered on `kernel32.dll` (locked per `#710`).
+pub const EXPORT_COUNT: u64 = 84u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Maximum guest path code units / bytes scanned when reading NUL-terminated text.
+pub const MAX_GUEST_PATH_UNITS: u64 = 32_768u64
+/// Size of one `COPYFILE2_MESSAGE` callback slot in the lazy scratch page (80B >= 72B, 16B aligned).
+pub const SCRATCH_SLOT_BYTES: u64 = 80u64
+/// Lazy scratch page size in bytes (4 KiB; holds up to 51 nested callback frames).
+priv const SCRATCH_PAGE_BYTES: u64 = 4096u64
+priv const SCRATCH_MAX_DEPTH: u64 = SCRATCH_PAGE_BYTES / SCRATCH_SLOT_BYTES
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, sentinels, and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+pub const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFFu32
+pub const HFILE_ERROR_U32: u32 = 0xFFFF_FFFFu32
+pub const HFILE_ERROR_I32: i32 = -1i32
+
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6u32
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5u32
+pub const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4u32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_ACCESS: u32 = 12u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NOT_SAME_DEVICE: u32 = 17u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_LOCK_VIOLATION: u32 = 33u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_DIR_NOT_EMPTY: u32 = 145u32
+pub const ERROR_NOT_LOCKED: u32 = 158u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_BAD_PIPE: u32 = 230u32
+pub const ERROR_PIPE_BUSY: u32 = 231u32
+pub const ERROR_NO_DATA: u32 = 232u32
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_INVALID_ADDRESS: u32 = 487u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_NOTIFY_ENUM_DIR: u32 = 1022u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_REQUEST_ABORTED: u32 = 1235u32
+pub const ERROR_INVALID_LABEL: u32 = 1299u32
+pub const ERROR_REQUEST_PAUSED: u32 = 3050u32
+pub const ERROR_NOT_A_REPARSE_POINT: u32 = 4390u32
+
+pub const STATUS_SUCCESS_U32: u32 = 0x0000_0000u32
+pub const STATUS_PENDING_U32: u32 = 0x0000_0103u32
+pub const STATUS_RECEIVE_EXPEDITED_U32: u32 = 0x4000_0010u32
+pub const STATUS_NOTIFY_ENUM_DIR_U32: u32 = 0x0000_010Cu32
+pub const STATUS_BUFFER_OVERFLOW_U32: u32 = 0x8000_0005u32
+pub const STATUS_END_OF_FILE_U32: u32 = 0xC000_0011u32
+pub const STATUS_PIPE_EMPTY_U32: u32 = 0xC000_00D9u32
+pub const STATUS_CANCELLED_U32: u32 = 0xC000_0120u32
+pub const STATUS_PIPE_BROKEN_U32: u32 = 0xC000_014Bu32
+
+pub const S_OK: u32 = 0x0000_0000u32
+pub const E_INVALIDARG: u32 = 0x8007_0057u32
+
+// ---------------------------------------------------------------------------
+// File, access, attribute, mapping, and volume constants
+// ---------------------------------------------------------------------------
+
+pub const GENERIC_ALL: u32 = 0x1000_0000u32
+pub const GENERIC_EXECUTE: u32 = 0x2000_0000u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const FILE_READ_DATA: u32 = 0x0000_0001u32
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002u32
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004u32
+
+pub const CREATE_NEW: u32 = 1u32
+pub const CREATE_ALWAYS: u32 = 2u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const OPEN_ALWAYS: u32 = 4u32
+pub const TRUNCATE_EXISTING: u32 = 5u32
+
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001u32
+pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002u32
+pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004u32
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
+pub const IO_REPARSE_SYMLINK: u32 = 0xA000_000Cu32
+
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+
+pub const DRIVE_UNKNOWN: u32 = 0u32
+pub const DRIVE_NO_ROOT_DIR: u32 = 1u32
+pub const DRIVE_REMOVABLE: u32 = 2u32
+pub const DRIVE_FIXED: u32 = 3u32
+
+pub const CP_ACP: u32 = 0u32
+pub const CP_OEMCP: u32 = 1u32
+pub const CP_MACCP: u32 = 2u32
+pub const CP_THREAD_ACP: u32 = 3u32
+pub const CP_UTF8: u32 = 65001u32
+
+pub const SYSTEM_DIR_WIN: str = "C:\\Windows\\system32"
+pub const WINDOWS_DIR_WIN: str = "C:\\Windows"
+pub const DEFAULT_VOLUME_ROOT: str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\"
+pub const DEFAULT_VOLUME_LABEL: str = "Macintosh HD"
+pub const DEFAULT_VOLUME_SERIAL: u32 = 0xA3C2_0001u32
+pub const DEFAULT_VOLUME_FS_FLAGS: u32 = 0x0000_000Fu32 // case preserved | unicode | persistent ACLs
+
+// ---------------------------------------------------------------------------
+// Host service data types
+// ---------------------------------------------------------------------------
+
+/// Win32 error code returned by `Kernel32BHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Error {
+    pub code: u32
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Result of creating a kernel handle that may also open an existing object.
+@derive(Copy, Eq, Show)
+pub struct CreatedHandle {
+    pub handle: u64
+    pub already_exists: bool
+}
+
+/// Open file object kind (`file.rs` `FileKind`).
+@derive(Copy, Eq, Show)
+pub enum OpenFileKind {
+    Disk
+    Dir
+    Pipe
+    Console
+    Null
+    Device
+}
+
+/// Metadata snapshot of an open file handle.
+@derive(Copy, Eq, Show)
+pub struct OpenFileInfo {
+    pub kind: OpenFileKind
+    pub owner_id: u64
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub access: u32
+    pub flags: u32
+    pub readonly: bool
+    pub is_regular: bool
+    pub protected_native: bool
+    pub append: bool
+}
+
+/// Metadata snapshot of a path (`stat`, following symlinks).
+@derive(Copy, Eq, Show)
+pub struct PathStat {
+    pub dev: u64
+    pub ino: u64
+    pub is_file: bool
+    pub is_dir: bool
+    pub readonly: bool
+}
+
+/// Disk space figures for `GetDiskFreeSpaceExA`.
+@derive(Copy, Eq, Show)
+pub struct DiskSpaceInfo {
+    pub available: u64
+    pub total: u64
+    pub free: u64
+}
+
+/// Outcome of a host-delegated `ReadFileEx` / `WriteFileEx` operation.
+@derive(Copy, Eq, Show)
+pub struct AsyncIoOutcome {
+    /// `0` = completed synchronously, `1` = pending asynchronously.
+    pub pending: bool
+    /// NTSTATUS (`STATUS_SUCCESS`, `STATUS_BUFFER_OVERFLOW`, `STATUS_PENDING`, ...).
+    pub nt_status: u32
+    /// Bytes transferred (when `!pending`).
+    pub bytes: u32
+}
+
+/// Named-pipe capabilities and state snapshot for `TransactNamedPipe`.
+@derive(Copy, Eq, Show)
+pub struct PipeInfo {
+    pub is_message_pipe: bool
+    pub is_nowait: bool
+    pub permit_read: bool
+    pub permit_write: bool
+    pub has_pending_frames: bool
+}
+
+/// Outcome of `Kernel32BHost.pipe_transact_async`.
+@derive(Copy, Eq, Show)
+pub enum TransactOutcome {
+    /// Request completed synchronously; `bytes` bytes were read into `out_buf`.
+    Completed(u32)
+    /// Request completed with `ERROR_MORE_DATA` (`bytes` bytes read).
+    MoreData(u32)
+    /// Request queued asynchronously (`ERROR_IO_PENDING`).
+    Pending
+}
+
+/// Result of a single synchronous pipe read.
+@derive(Copy, Eq, Show)
+pub struct PipeReadResult {
+    pub bytes: u32
+    pub more_data: bool
+}
+
+/// Single directory-search entry formatted into `WIN32_FIND_DATAA`.
+@derive(Eq, Show)
+pub struct FindEntryInfo {
+    pub name: str
+    pub attrs: u32
+    pub create_ft: u64
+    pub access_ft: u64
+    pub write_ft: u64
+    pub size: u64
+}
+
+/// Result of `Kernel32BHost.find_first_file_ex_a`.
+@derive(Eq, Show)
+pub struct FindFirstResult {
+    pub handle: u64
+    pub first: FindEntryInfo
+}
+
+/// File-mapping handle grant snapshot for `MapViewOfFile3`.
+@derive(Copy, Eq, Show)
+pub struct MappingInfo {
+    pub size: u64
+    pub allows_write: bool
+    pub allows_exec: bool
+}
+
+/// Unpacked `CONSOLE_SCREEN_BUFFER_INFOEX` payload (96 bytes on Win64).
+@derive(Eq)
+pub struct ConsoleScreenInfo {
+    pub width: i16
+    pub height: i16
+    pub cursor_x: i16
+    pub cursor_y: i16
+    pub attributes: u16
+    pub win_left: i16
+    pub win_top: i16
+    pub win_right: i16
+    pub win_bottom: i16
+    pub max_width: i16
+    pub max_height: i16
+    pub popup_attributes: u16
+    pub fullscreen: i32
+    pub colors: [u32; 16]
+}
+
+/// Unpacked `CONSOLE_FONT_INFOEX` payload (84 bytes on Win64).
+@derive(Eq)
+pub struct ConsoleFontInfo {
+    pub font_index: u32
+    pub font_x: i16
+    pub font_y: i16
+    pub font_family: u32
+    pub font_weight: u32
+    pub face_name: [u16; 32]
+}
+
+// ---------------------------------------------------------------------------
+// `Kernel32BHost` service contract (fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_kernel32_b` to `port-runner`,
+/// `win32-kernel32`, `win32-ntdll`, and sibling `kernel32` slices.
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Kernel32BHost default Kernel32BHost.Unavailable {
+    // Memory probing & guest callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(va: u64) -> bool
+    fn call_guest1(fn_va: u64, a0: u64) -> u64 fails { HostWin32Error }
+    fn call_guest2(fn_va: u64, a0: u64, a1: u64) -> u64 fails { HostWin32Error }
+    fn call_guest9(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        a8: u64,
+    ) -> u64 fails { HostWin32Error }
+
+    // Process / thread / environment / VFS configuration
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u32
+    /// Validate a process handle for VM mapping/unmapping (`0` allowed only when
+    /// `allow_null == true`). Returns `ERROR_ACCESS_DENIED` for child process
+    /// handles and `ERROR_INVALID_HANDLE` otherwise.
+    fn check_vm_process_handle(proc_handle: u64, allow_null: bool) fails { HostWin32Error }
+    fn get_env(name: str) -> Option<str>
+    fn cwd() -> str
+    fn exe_path() -> Option<str>
+    fn temp_dir() -> str fails { HostWin32Error }
+    fn search_path_safe_mode() -> bool
+    /// Configured Windows mount prefixes (e.g. `"C:\\"`, `"D:\\"`).
+    fn list_mounts() -> Vec<str>
+    fn is_removable(win_path: str) -> bool
+    fn dos_drive_mask() -> u32
+    /// `Some(true)` = volume mount, `Some(false)` = DOS substitution, `None` = ordinary drive.
+    fn dos_mount_status(root: str) -> Option<bool>
+    fn dos_target(win_path: str) -> str
+    fn dos_folder_root(abs_win_path: str) -> Option<str>
+    fn volume_label() -> Option<str>
+    fn query_disk_space(root: str) -> DiskSpaceInfo fails { HostWin32Error }
+
+    // Standard handles & console
+    fn set_std_handle(which: u32, handle: u64) -> u64 fails { HostWin32Error }
+    fn is_valid_code_page(cp: u32) -> bool
+    fn resolve_code_page(cp: u32) -> u32
+    fn console_is_attached() -> Option<bool>
+    fn console_attach_stdio() fails { HostWin32Error }
+    fn console_invalidate_text()
+    fn console_is_handle(handle: u64) -> bool
+    fn console_input_count(handle: u64) -> u32 fails { HostWin32Error }
+    fn console_get_screen_info_ex(handle: u64) -> ConsoleScreenInfo fails { HostWin32Error }
+    fn console_set_screen_info_ex(handle: u64, info: ConsoleScreenInfo) fails { HostWin32Error }
+    fn console_set_current_font_ex(handle: u64, info: ConsoleFontInfo) fails { HostWin32Error }
+    fn console_set_title(units: [u16]) fails { HostWin32Error }
+    fn console_ctrl_handlers() -> Option<Vec<u64>>
+    fn console_ignore_ctrl_c() -> Option<bool>
+    fn is_last_console_event_active() -> bool
+
+    // Handles, events, APCs, and IOCP
+    fn close_handle(handle: u64) -> bool
+    fn has_completion_binding(handle: u64) -> bool
+    fn set_completion_modes(handle: u64, flags: u8) -> bool
+    fn signal_event(handle: u64) -> bool
+    fn signal_file_event(handle: u64) -> bool
+    fn queue_native_apc(tid: u32, routine_va: u64, a0: u64, a1: u64, a2: u64)
+    fn queue_io_completion_apc(tid: u32, routine_va: u64, err_code: u32, bytes: u32, ov_va: u64)
+    fn post_io_completion(handle: u64, nt_status: u64, bytes: u64, key_or_ov: u64)
+
+    // File handles & I/O
+    fn create_file(
+        win_path: str,
+        access: u32,
+        share: u32,
+        sec_va: u64,
+        disposition: u32,
+        flags: u32,
+        template_handle: u64,
+    ) -> CreatedHandle fails { HostWin32Error }
+    fn read_file(handle: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error }
+    fn write_file(handle: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error }
+    fn read_file_at(handle: u64, offset: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error }
+    fn write_file_at(handle: u64, offset: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error }
+    fn set_file_pointer(handle: u64, dist_lo: i32, origin: u32) -> u32 fails { HostWin32Error }
+    fn set_end_of_file(handle: u64) fails { HostWin32Error }
+    fn get_file_write_time(handle: u64) -> u64 fails { HostWin32Error }
+    fn get_file_handle_info(handle: u64) -> OpenFileInfo fails { HostWin32Error }
+    fn get_file_win_path(handle: u64) -> str fails { HostWin32Error }
+    fn set_file_size(handle: u64, size: u64) fails { HostWin32Error }
+    fn set_file_nocache(handle: u64) fails { HostWin32Error }
+    fn verify_open_file_target(handle: u64) fails { HostWin32Error }
+    fn copy_file_metadata_to(src_handle: u64, dst_handle: u64, dst_win_path: str) fails { HostWin32Error }
+    fn read_file_chunk_at(handle: u64, offset: u64, count: u64) -> Vec<u8> fails { HostWin32Error }
+    fn write_file_chunk_at(handle: u64, offset: u64, data: [u8]) fails { HostWin32Error }
+    fn remove_pinned_file(handle: u64) fails { HostWin32Error }
+    fn sync_file_path(win_path: str)
+
+    // Path, directory, rename, delete, and attributes
+    fn validate_unc_path(win_path: str) fails { HostWin32Error }
+    fn is_raw_device(win_path: str) -> bool fails { HostWin32Error }
+    fn path_exists_stat(win_path: str) -> PathStat fails { HostWin32Error }
+    fn path_symlink_exists(win_path: str) -> bool
+    fn path_not_found_error(win_path: str) -> u32
+    fn is_protected_remove_or_rename(win_path: str) -> bool
+    fn same_host_path(a_win: str, b_win: str) -> bool fails { HostWin32Error }
+    fn list_dir_names(win_path: str) -> Vec<str> fails { HostWin32Error }
+    fn create_directory(win_path: str, sec_va: u64) fails { HostWin32Error }
+    fn delete_file(win_path: str) fails { HostWin32Error }
+    fn set_file_attributes(win_path: str, attrs: u32) fails { HostWin32Error }
+    fn reserve_delete_check(win_path: str) fails { HostWin32Error }
+    fn rename_file(src_win: str, dst_win: str, replace_existing: bool) fails { HostWin32Error }
+    fn priv_move_file_identity(old_win: str, new_win: str, delete_on_success: bool) fails { HostWin32Error }
+
+    // Async I/O & named pipes
+    fn read_file_ex(handle: u64, buf_va: u64, count: u32, ov_va: u64, cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error }
+    fn write_file_ex(handle: u64, buf_va: u64, count: u32, ov_va: u64, cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error }
+    fn pipe_info(handle: u64) -> PipeInfo fails { HostWin32Error }
+    fn pipe_transact_async(
+        handle: u64,
+        in_va: u64,
+        in_size: u32,
+        out_va: u64,
+        out_size: u32,
+        bytes_read_va: u64,
+        ov_va: u64,
+    ) -> TransactOutcome fails { HostWin32Error }
+    fn pipe_read_sync(handle: u64, out_va: u64, out_size: u32) -> PipeReadResult fails { HostWin32Error }
+
+    // Directory search & change notifications
+    fn find_first_file_ex_a(
+        pattern: str,
+        level: u32,
+        op: u32,
+        flags: u32,
+    ) -> FindFirstResult fails { HostWin32Error }
+    fn find_first_change_notification(
+        abs_win_path: str,
+        watch_subtree: bool,
+        filter: u32,
+    ) -> u64 fails { HostWin32Error }
+    fn find_next_change_notification(handle: u64) fails { HostWin32Error }
+    fn find_close_change_notification(handle: u64) fails { HostWin32Error }
+
+    // File mappings & views
+    fn create_file_mapping(
+        file_handle: u64,
+        desired_access: u32,
+        protect: u32,
+        max_size: u64,
+        name: Option<str>,
+        inherit: bool,
+    ) -> CreatedHandle fails { HostWin32Error }
+    fn open_file_mapping(access: u32, inherit: bool, name: str) -> u64 fails { HostWin32Error }
+    fn get_mapping_info(handle: u64) -> MappingInfo fails { HostWin32Error }
+    fn map_view_of_file3(
+        handle: u64,
+        base_va: u64,
+        offset: u64,
+        view_len: u64,
+        page_protect: u32,
+        copy_on_write: bool,
+        req_low: u64,
+        req_high: u64,
+        req_align: u64,
+    ) -> u64 fails { HostWin32Error }
+    fn unmap_view_of_file(base_va: u64) fails { HostWin32Error }
+
+    // Event log & locale (`legacy_ext.rs`)
+    fn eventlog_num_records(handle: u64) -> u32 fails { HostWin32Error }
+    fn eventlog_oldest_record(handle: u64) -> u32 fails { HostWin32Error }
+    fn is_valid_locale(lcid: u32, flags: u32) -> bool
+}
+
+/// Fail-closed default `Kernel32BHost` layer.
+pub layer Kernel32BHost.Unavailable: Kernel32BHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn is_callable(_va: u64) -> bool { false }
+    fn call_guest1(_fn_va: u64, _a0: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn call_guest2(_fn_va: u64, _a0: u64, _a1: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn call_guest9(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn current_process_id() -> u32 { 1000u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn check_vm_process_handle(proc_handle: u64, allow_null: bool) fails { HostWin32Error } {
+        if proc_handle == CURRENT_PROCESS_HANDLE || (allow_null && proc_handle == 0u64) {
+            return
+        }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn cwd() -> str { "C:\\" }
+    fn exe_path() -> Option<str> { .None }
+    fn temp_dir() -> str fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn search_path_safe_mode() -> bool { false }
+    fn list_mounts() -> Vec<str> { Vec.new() }
+    fn is_removable(_win_path: str) -> bool { false }
+    fn dos_drive_mask() -> u32 { 0u32 }
+    fn dos_mount_status(_root: str) -> Option<bool> { .None }
+    fn dos_target(win_path: str) -> str { win_path.clone() }
+    fn dos_folder_root(_abs_win_path: str) -> Option<str> { .None }
+    fn volume_label() -> Option<str> { .None }
+    fn query_disk_space(_root: str) -> DiskSpaceInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn set_std_handle(_which: u32, _handle: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn is_valid_code_page(_cp: u32) -> bool { false }
+    fn resolve_code_page(cp: u32) -> u32 { cp }
+    fn console_is_attached() -> Option<bool> { .None }
+    fn console_attach_stdio() fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_invalidate_text() {}
+    fn console_is_handle(_handle: u64) -> bool { false }
+    fn console_input_count(_handle: u64) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_get_screen_info_ex(_handle: u64) -> ConsoleScreenInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_set_screen_info_ex(_handle: u64, _info: ConsoleScreenInfo) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_set_current_font_ex(_handle: u64, _info: ConsoleFontInfo) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_set_title(_units: [u16]) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn console_ctrl_handlers() -> Option<Vec<u64>> { .None }
+    fn console_ignore_ctrl_c() -> Option<bool> { .None }
+    fn is_last_console_event_active() -> bool { false }
+
+    fn close_handle(_handle: u64) -> bool { false }
+    fn has_completion_binding(_handle: u64) -> bool { false }
+    fn set_completion_modes(_handle: u64, _flags: u8) -> bool { false }
+    fn signal_event(_handle: u64) -> bool { false }
+    fn signal_file_event(_handle: u64) -> bool { false }
+    fn queue_native_apc(_tid: u32, _routine_va: u64, _a0: u64, _a1: u64, _a2: u64) {}
+    fn queue_io_completion_apc(_tid: u32, _routine_va: u64, _err_code: u32, _bytes: u32, _ov_va: u64) {}
+    fn post_io_completion(_handle: u64, _nt_status: u64, _bytes: u64, _key_or_ov: u64) {}
+
+    fn create_file(
+        _win_path: str, _access: u32, _share: u32, _sec_va: u64,
+        _disposition: u32, _flags: u32, _template_handle: u64,
+    ) -> CreatedHandle fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn read_file(_handle: u64, _buf_va: u64, _count: u32) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn write_file(_handle: u64, _buf_va: u64, _count: u32) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn read_file_at(_handle: u64, _offset: u64, _buf_va: u64, _count: u32) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn write_file_at(_handle: u64, _offset: u64, _buf_va: u64, _count: u32) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn set_file_pointer(_handle: u64, _dist_lo: i32, _origin: u32) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn set_end_of_file(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn get_file_write_time(_handle: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn get_file_handle_info(_handle: u64) -> OpenFileInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn get_file_win_path(_handle: u64) -> str fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn set_file_size(_handle: u64, _size: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn set_file_nocache(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn verify_open_file_target(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn copy_file_metadata_to(_src_handle: u64, _dst_handle: u64, _dst_win_path: str) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn read_file_chunk_at(_handle: u64, _offset: u64, _count: u64) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn write_file_chunk_at(_handle: u64, _offset: u64, _data: [u8]) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn remove_pinned_file(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn sync_file_path(_win_path: str) {}
+
+    fn validate_unc_path(_win_path: str) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_BAD_NETPATH }
+    }
+    fn is_raw_device(_win_path: str) -> bool fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn path_exists_stat(_win_path: str) -> PathStat fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn path_symlink_exists(_win_path: str) -> bool { false }
+    fn path_not_found_error(_win_path: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn is_protected_remove_or_rename(_win_path: str) -> bool { false }
+    fn same_host_path(_a_win: str, _b_win: str) -> bool fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn list_dir_names(_win_path: str) -> Vec<str> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn create_directory(_win_path: str, _sec_va: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn delete_file(_win_path: str) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn set_file_attributes(_win_path: str, _attrs: u32) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn reserve_delete_check(_win_path: str) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn rename_file(_src_win: str, _dst_win: str, _replace_existing: bool) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn priv_move_file_identity(_old_win: str, _new_win: str, _delete_on_success: bool) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn read_file_ex(_handle: u64, _buf_va: u64, _count: u32, _ov_va: u64, _cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn write_file_ex(_handle: u64, _buf_va: u64, _count: u32, _ov_va: u64, _cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn pipe_info(_handle: u64) -> PipeInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn pipe_transact_async(
+        _handle: u64, _in_va: u64, _in_size: u32, _out_va: u64, _out_size: u32,
+        _bytes_read_va: u64, _ov_va: u64,
+    ) -> TransactOutcome fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn pipe_read_sync(_handle: u64, _out_va: u64, _out_size: u32) -> PipeReadResult fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn find_first_file_ex_a(_pattern: str, _level: u32, _op: u32, _flags: u32) -> FindFirstResult fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn find_first_change_notification(_abs_win_path: str, _watch_subtree: bool, _filter: u32) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn find_next_change_notification(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn find_close_change_notification(_handle: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn create_file_mapping(
+        _file_handle: u64, _desired_access: u32, _protect: u32, _max_size: u64,
+        _name: Option<str>, _inherit: bool,
+    ) -> CreatedHandle fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn open_file_mapping(_access: u32, _inherit: bool, _name: str) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn get_mapping_info(_handle: u64) -> MappingInfo fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn map_view_of_file3(
+        _handle: u64, _base_va: u64, _offset: u64, _view_len: u64,
+        _page_protect: u32, _copy_on_write: bool,
+        _req_low: u64, _req_high: u64, _req_align: u64,
+    ) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn unmap_view_of_file(_base_va: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn eventlog_num_records(_handle: u64) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn eventlog_oldest_record(_handle: u64) -> u32 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn is_valid_locale(_lcid: u32, _flags: u32) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 arguments envelope (`HostCall` convention: 5th arg at `[rsp + 0x20]`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_read_u64(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate runtime state (`Kernel32BState`)
+// ---------------------------------------------------------------------------
+
+/// Owned per-process state for `win32_kernel32_b`.
+///
+/// Caller must call `Kernel32BState.destroy()` on teardown (idempotent).
+pub struct Kernel32BState {
+    /// Process-wide ANSI/OEM file API mode (`SetFileApisToANSI` / `SetFileApisToOEM`).
+    pub oem_file_apis: bool
+    /// Console input/output code pages (`SetConsoleCP` / `SetConsoleOutputCP`).
+    pub console_in_cp: u32
+    pub console_out_cp: u32
+    /// Fallback console attachment state when `Kernel32BHost.console_is_attached()` is `.None`.
+    pub console_attached: bool
+    /// Fallback console ctrl-handler list (LIFO) & ignore-Ctrl-C flag.
+    pub console_ctrl_handlers: Vec<u64>
+    pub console_ignore_ctrl_c: bool
+    /// Per-handle `SetFileCompletionNotificationModes` flags mirror.
+    pub completion_modes: Map<u64, u8>
+    /// Optional local volume label override (synced with `SetVolumeLabel*`).
+    pub volume_label: Option<str>
+    /// Reusable process-local byte-range lock table (`file/ranges.rs`).
+    pub ranges: RangeLockTable
+    /// Reusable per-thread pending I/O and sync-I/O tracker (`file/pending.rs`).
+    pub pending: PendingIoTracker
+    /// Lazily allocated 4 KiB `PROT_RW` scratch page for `COPYFILE2_MESSAGE` frames.
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv scratch_depth: u64
+    pub destroyed: bool
+}
+
+/// Create a fresh, empty `Kernel32BState` (pure; scratch page is lazy).
+pub fn Kernel32BState.new() -> Kernel32BState {
+    Kernel32BState {
+        oem_file_apis: false
+        console_in_cp: CP_UTF8
+        console_out_cp: CP_UTF8
+        console_attached: false
+        console_ctrl_handlers: Vec.new()
+        console_ignore_ctrl_c: false
+        completion_modes: Map.new()
+        volume_label: .None
+        ranges: RangeLockTable.new()
+        pending: PendingIoTracker.new()
+        scratch_va: 0u64
+        scratch_len: 0u64
+        scratch_depth: 0u64
+        destroyed: false
+    }
+}
+
+pub fn Kernel32BState.is_destroyed(state: Kernel32BState) -> bool {
+    state.destroyed
+}
+
+/// Clear all tracked tables and release the lazy `COPYFILE2_MESSAGE` scratch page.
+/// Strictly idempotent.
+pub fn Kernel32BState.destroy(
+    mut state: Kernel32BState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.oem_file_apis = false
+    state.console_attached = false
+    state.console_ctrl_handlers = Vec.new()
+    state.console_ignore_ctrl_c = false
+    state.completion_modes = Map.new()
+    state.volume_label = .None
+    state.ranges.clear()
+    state.pending.clear()
+    if state.scratch_va != 0u64 && state.scratch_len > 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(state.scratch_va, state.scratch_len)
+        state.scratch_va = 0u64
+        state.scratch_len = 0u64
+    }
+    state.scratch_depth = 0u64
+}
+
+/// Acquire an 80-byte scratch slot inside `state`'s lazy guest page for nested
+/// `COPYFILE2_MESSAGE` callbacks. Pair with `release_scratch_slot`.
+pub fn acquire_scratch_slot(
+    mut state: Kernel32BState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || state.scratch_depth >= SCRATCH_MAX_DEPTH {
+        return .None
+    }
+    if state.scratch_va == 0u64 {
+        let va = port_guest_mem.GuestMemSys.vm_alloc(
+            0u64,
+            SCRATCH_PAGE_BYTES,
+            port_guest_mem.PROT_RW,
+            0i32,
+        )
+        if va == 0u64 {
+            return .None
+        }
+        state.scratch_va = va
+        state.scratch_len = SCRATCH_PAGE_BYTES
+    }
+    let slot = state.scratch_va + (state.scratch_depth * SCRATCH_SLOT_BYTES)
+    state.scratch_depth += 1u64
+    .Some(slot)
+}
+
+/// Release the most recently acquired scratch slot.
+pub fn release_scratch_slot(mut state: Kernel32BState) {
+    if state.scratch_depth > 0u64 {
+        state.scratch_depth -= 1u64
+    }
+}
+
+/// Notify `state` when a kernel handle is closed so completion-mode overrides
+/// do not leak across handle reuse.
+pub fn on_handle_closed(mut state: Kernel32BState, handle: u64) {
+    let _ = state.completion_modes.remove(handle)
+}
+
+/// Query or update the locally cached volume label (for `0x25` `SetVolumeLabel*`).
+pub fn get_cached_volume_label(state: Kernel32BState) -> Option<str> {
+    if state.volume_label is .Some(lbl) { .Some(lbl.clone()) } else { .None }
+}
+
+pub fn set_cached_volume_label(mut state: Kernel32BState, move label: Option<str>) {
+    state.volume_label = move label
+}

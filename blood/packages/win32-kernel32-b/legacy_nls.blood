@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{legacy_ext.rs,nls_more.rs} and
+// crates/win32-rt/src/kernel32/file/move_identity.rs.
+// Prototypes follow Windows NT kernel32, ReactOS kernel32.spec,
+// dll/win32/kernel32/client/file/move.c, dll/win32/kernel32/winnls/string/nls.c,
+// MinGW-w64 lib32/kernel32.def, and Wine 12.0-rc2 dlls/advapi32/eventlog.c.
+// Copyright the ReactOS, Wine project authors, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy helper exports (`ValidateLocale`, `QueryNumberOfEventLogRecords`,
+/// `QueryOldestEventLogRecord`, `CloseSystemHandle`, `PrivMoveFileIdentityW`)
+/// and `GetNlsSectionName`.
+///
+/// Note: `GetCPFileNameFromRegistry` and `NlsGetCacheUpdateCount` from
+/// `nls_more.rs::kernelbase` are `kernelbase.dll`-only and are already
+/// implemented and registered by `win32-kernelbase-ext`.
+namespace win32_kernel32_b
+
+priv const LCID_INSTALLED: u32 = 0x0000_0001u32
+priv const MAX_NLS_BASE_NAME: u64 = 512u64
+priv const MAX_NLS_PAD_WIDTH: u32 = 32u32
+
+pub const PRIV_DELETE_ON_SUCCESS: u32 = 0x0000_0001u32
+pub const PRIV_ALLOW_NON_TRACKABLE: u32 = 0x0000_0002u32
+priv const PRIV_KNOWN_FLAGS: u32 = PRIV_DELETE_ON_SUCCESS | PRIV_ALLOW_NON_TRACKABLE
+
+/// `kernel32!ValidateLocale` (`legacy_ext.rs:18`).
+pub fn validate_locale(lcid: u32) -> i32 needs { Kernel32BHost } {
+    if Kernel32BHost.is_valid_locale(lcid, LCID_INSTALLED) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `kernel32!QueryNumberOfEventLogRecords` (`legacy_ext.rs:22`).
+pub fn query_number_of_event_log_records(
+    handle: u64,
+    out_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if out_count_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(out_count_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    match (try Kernel32BHost.eventlog_num_records(handle)) {
+        .Ok(n) => {
+            port_guest_mem.GuestMemSys.wr_u32(out_count_va, n)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!QueryOldestEventLogRecord` (`legacy_ext.rs:29`).
+pub fn query_oldest_event_log_record(
+    handle: u64,
+    out_oldest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if out_oldest_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(out_oldest_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    match (try Kernel32BHost.eventlog_oldest_record(handle)) {
+        .Ok(n) => {
+            port_guest_mem.GuestMemSys.wr_u32(out_oldest_va, n)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!CloseSystemHandle` (`legacy_ext.rs:36`).
+pub fn close_system_handle(
+    mut state: Kernel32BState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if Kernel32BHost.close_handle(handle) {
+        on_handle_closed(mut state, handle)
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_HANDLE)
+    }
+}
+
+/// `kernel32!PrivMoveFileIdentityW` (`legacy_ext.rs:45`, `file/move_identity.rs`).
+pub fn priv_move_file_identity_w(
+    old_name_va: u64,
+    new_name_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if old_name_va == 0u64 || new_name_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & bnot32(PRIV_KNOWN_FLAGS)) != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & PRIV_ALLOW_NON_TRACKABLE) == 0u32 {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let old_units = match (try read_guest_wide_units(old_name_va, MAX_GUEST_PATH_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let new_units = match (try read_guest_wide_units(new_name_va, MAX_GUEST_PATH_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let old_le = units_to_utf16le(old_units.view_of())
+    let new_le = units_to_utf16le(new_units.view_of())
+    let .Ok(old_path) = (try win32_rt_base.utf16le_to_utf8(old_le.view_of())) else {
+        return fail_bool(ERROR_INVALID_NAME)
+    }
+    let .Ok(new_path) = (try win32_rt_base.utf16le_to_utf8(new_le.view_of())) else {
+        return fail_bool(ERROR_INVALID_NAME)
+    }
+    if old_path.is_empty() || new_path.is_empty() {
+        return fail_bool(ERROR_PATH_NOT_FOUND)
+    }
+    if is_special_identity_path(old_path.clone()) || is_special_identity_path(new_path.clone()) {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let cwd = Kernel32BHost.cwd()
+    let old_abs = absolute_win_path(old_path, cwd)
+    let new_abs = absolute_win_path(new_path, cwd)
+    let delete_on_success = (flags & PRIV_DELETE_ON_SUCCESS) != 0u32
+    match (try Kernel32BHost.priv_move_file_identity(old_abs, new_abs, delete_on_success)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn units_to_utf16le(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        out.push((u & 0xFFu16).to_u8())
+        out.push(((u >> 8u16) & 0xFFu16).to_u8())
+    }
+    out
+}
+
+priv fn is_special_identity_path(raw: str) -> bool {
+    if is_local_device_name(raw) || is_volume_guid_path(raw) {
+        return true
+    }
+    let norm = replace_slashes_with_backslash(raw)
+    ascii_starts_with_icase(norm, "\\\\.\\")
+        || ascii_starts_with_icase(norm, "\\\\?\\PIPE\\")
+        || ascii_starts_with_icase(norm, "\\\\?\\MAILSLOT\\")
+}
+
+priv fn format_u32_radix(value: u32, radix: u32) -> Vec<u8> {
+    if value == 0u32 {
+        let z: Vec<u8> = Vec.new()
+        z.push(48u8)
+        return z
+    }
+    let rev: Vec<u8> = Vec.new()
+    let v = value
+    while v > 0u32 {
+        let d = (v % radix).to_u8()
+        let ch = if d < 10u8 { 48u8 + d } else { 55u8 + d } // 'A' = 65 = 55 + 10
+        rev.push(ch)
+        v = v / radix
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// `kernel32!GetNlsSectionName` (`nls_more.rs:44`).
+/// Construct `<BaseName><zero-padded CodePage in radix>` into `result_va`.
+pub fn get_nls_section_name(
+    code_page: u32,
+    base: u32,
+    unknown: u32,
+    base_name_va: u64,
+    result_va: u64,
+    result_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if base_name_va == 0u64 || result_va == 0u64 || unknown > MAX_NLS_PAD_WIDTH {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let radix: u32 = match base {
+        2u32 => 2u32
+        8u32 => 8u32
+        0u32 => 10u32
+        10u32 => 10u32
+        16u32 => 16u32
+        _ => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    let base_bytes = match (try read_guest_ansi_bytes(base_name_va, MAX_NLS_BASE_NAME + 1u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if result_size == 0u32 {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let digits = format_u32_radix(code_page, radix)
+    let want_width = unknown.to_u64()
+    let pad = if want_width > digits.len() { want_width - digits.len() } else { 0u64 }
+    let total = base_bytes.len() + pad + digits.len() + 1u64
+    if total > result_size.to_u64() {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..base_bytes.len() {
+        out.push(base_bytes[i])
+    }
+    for _ in 0u64..pad {
+        out.push(48u8)
+    }
+    for i in 0u64..digits.len() {
+        out.push(digits[i])
+    }
+    out.push(0u8)
+    if !checked_write_bytes(result_va, out.view_of()) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}

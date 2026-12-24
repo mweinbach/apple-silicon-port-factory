@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/ranges.rs.
+// Process-local byte-range locks, adapted from Wine 12.0-rc2 server/fd.c
+// (lock_fd, unlock_fd), dlls/kernelbase/file.c, and dlls/ntdll/unix/file.c.
+// Copyright 2000, 2003 Alexandre Julliard, 1993 Erik Bos and John Burton,
+// 1996, 2004 Alexandre Julliard, 2003 Eric Pouech.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local byte-range lock ledger keyed by backing inode identity.
+///
+/// Locks belong to an open Windows file object (`owner`), while arbitration
+/// happens on the backing `(dev, ino)` key. Uses overflow-safe `u64` inclusive
+/// endpoint arithmetic (zero `u128` needed): a zero-length lock occupies the
+/// single point at `start` (`end_incl = start`), while retaining `length = 0`
+/// for exact-matching `UnlockFile`.
+namespace win32_kernel32_b
+
+/// `LOCKFILE_FAIL_IMMEDIATELY` flag for `LockFileEx`.
+pub const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1u32
+/// `LOCKFILE_EXCLUSIVE_LOCK` flag for `LockFileEx`.
+pub const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2u32
+/// `ERROR_LOCK_VIOLATION` (`33`).
+pub const ERROR_LOCK_VIOLATION_CODE: u32 = 33u32
+/// `ERROR_NOT_LOCKED` (`158`).
+pub const ERROR_NOT_LOCKED_CODE: u32 = 158u32
+
+/// Validated byte range `[start, start + max(length, 1) - 1]`.
+@derive(Copy, Eq, Show)
+pub struct ByteRegion {
+    pub start: u64
+    pub length: u64
+}
+
+/// Construct a validated `ByteRegion`, rejecting ranges whose end exceeds `2^64`.
+pub fn ByteRegion.new(start: u64, length: u64) -> Option<ByteRegion> {
+    let span_minus_one = if length == 0u64 { 0u64 } else { length - 1u64 }
+    if (try port_bytes.checked_add_u64(start, span_minus_one)).is_err() {
+        return .None
+    }
+    .Some(ByteRegion { start, length })
+}
+
+/// Inclusive upper byte offset of `r` (always safe because `ByteRegion.new` checked).
+pub fn ByteRegion.end_inclusive(r: ByteRegion) -> u64 {
+    if r.length == 0u64 {
+        r.start
+    } else {
+        r.start + (r.length - 1u64)
+    }
+}
+
+/// Return `true` iff two validated byte regions overlap.
+pub fn ByteRegion.overlaps(a: ByteRegion, b: ByteRegion) -> bool {
+    a.start <= b.end_inclusive() && b.start <= a.end_inclusive()
+}
+
+/// One held byte-range lock owned by an open Windows file object (`owner`).
+@derive(Copy, Eq, Show)
+pub struct LockClaim {
+    pub owner: u64
+    pub span: ByteRegion
+    pub exclusive: bool
+}
+
+/// Queued waiter waiting to acquire `claim` in arrival order.
+@derive(Copy, Eq, Show)
+pub struct LockWaiter {
+    pub claim: LockClaim
+    pub handle: u64
+    pub tid: u32
+    pub tag_va: u64
+    pub sync_id: u64
+    pub is_blocking: bool
+    pub is_native: bool
+}
+
+/// Outcome of attempting to acquire a lock on a `RangeLedger`.
+@derive(Copy, Eq, Show)
+pub enum LockOutcome {
+    Granted
+    Queued
+    Violation
+}
+
+/// Per-inode byte-range lock ledger (held claims + FIFO wait queue).
+pub struct RangeLedger {
+    pub held: Vec<LockClaim>
+    pub queue: Vec<LockWaiter>
+}
+
+pub fn RangeLedger.new() -> RangeLedger {
+    RangeLedger { held: Vec.new(), queue: Vec.new() }
+}
+
+pub fn RangeLedger.is_empty(ledger: RangeLedger) -> bool {
+    ledger.held.is_empty() && ledger.queue.is_empty()
+}
+
+/// Return `true` iff `claim` conflicts with any currently held lock.
+/// Exclusive locks conflict with every overlapping lock (even same owner,
+/// matching Wine `server/fd.c`); shared locks conflict only with another
+/// owner's exclusive lock.
+pub fn RangeLedger.conflicts(ledger: RangeLedger, claim: LockClaim) -> bool {
+    for i in 0u64..ledger.held.len() {
+        let lock = ledger.held[i]
+        if lock.span.overlaps(claim.span) {
+            if claim.exclusive || (lock.exclusive && lock.owner != claim.owner) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff a read/write transfer of `region` by `owner` is blocked
+/// by an existing held lock.
+pub fn RangeLedger.transfer_conflicts(
+    ledger: RangeLedger,
+    owner: u64,
+    target: ByteRegion,
+    writing: bool,
+) -> bool {
+    for i in 0u64..ledger.held.len() {
+        let lock = ledger.held[i]
+        if lock.span.overlaps(target) {
+            if lock.exclusive {
+                if lock.owner != owner { return true }
+            } else if writing {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Attempt to acquire `claim`; if blocked and `waiter` is `.Some(w)` (and
+/// `fail_immediately == false`), enqueue `w` and return `.Queued`.
+pub fn RangeLedger.acquire(
+    mut ledger: RangeLedger,
+    claim: LockClaim,
+    fail_immediately: bool,
+    waiter: Option<LockWaiter>,
+) -> LockOutcome {
+    if !ledger.conflicts(claim) {
+        ledger.held.push(claim)
+        return .Granted
+    }
+    if fail_immediately {
+        return .Violation
+    }
+    if waiter is .Some(w) {
+        ledger.queue.push(w)
+        return .Queued
+    }
+    .Violation
+}
+
+/// Grant queued waiters in arrival order whose claims no longer conflict.
+/// A blocked waiter for one range never stalls a disjoint later waiter.
+pub fn RangeLedger.drain_ready(mut ledger: RangeLedger) -> Vec<LockWaiter> {
+    let ready: Vec<LockWaiter> = Vec.new()
+    let remaining: Vec<LockWaiter> = Vec.new()
+    for i in 0u64..ledger.queue.len() {
+        let w = ledger.queue[i]
+        if ledger.conflicts(w.claim) {
+            remaining.push(w)
+        } else {
+            ledger.held.push(w.claim)
+            ready.push(w)
+        }
+    }
+    ledger.queue = move remaining
+    ready
+}
+
+/// Release the first exact-matching `(owner, region)` lock and return any
+/// newly granted waiters, or `.None` if no matching lock is held.
+pub fn RangeLedger.unlock(
+    mut ledger: RangeLedger,
+    owner: u64,
+    target: ByteRegion,
+) -> Option<Vec<LockWaiter>> {
+    let found = false
+    let kept: Vec<LockClaim> = Vec.with_capacity(ledger.held.len())
+    for i in 0u64..ledger.held.len() {
+        let item = ledger.held[i]
+        if !found && item.owner == owner && item.span == target {
+            found = true
+        } else {
+            kept.push(item)
+        }
+    }
+    if !found {
+        return .None
+    }
+    ledger.held = move kept
+    .Some(ledger.drain_ready())
+}
+
+/// Result of closing the last handle belonging to `owner`.
+pub struct OwnerCloseResult {
+    pub canceled: Vec<LockWaiter>
+    pub ready: Vec<LockWaiter>
+}
+
+/// Remove all held locks and queued waiters belonging to `owner`, then grant
+/// any waiters unblocked by the release.
+pub fn RangeLedger.close_owner(mut ledger: RangeLedger, owner: u64) -> OwnerCloseResult {
+    let canceled: Vec<LockWaiter> = Vec.new()
+    let kept_q: Vec<LockWaiter> = Vec.new()
+    for i in 0u64..ledger.queue.len() {
+        let w = ledger.queue[i]
+        if w.claim.owner == owner {
+            canceled.push(w)
+        } else {
+            kept_q.push(w)
+        }
+    }
+    ledger.queue = move kept_q
+    let kept_h: Vec<LockClaim> = Vec.new()
+    for i in 0u64..ledger.held.len() {
+        let c = ledger.held[i]
+        if c.owner != owner {
+            kept_h.push(c)
+        }
+    }
+    ledger.held = move kept_h
+    let ready = ledger.drain_ready()
+    OwnerCloseResult { canceled: move canceled, ready: move ready }
+}
+
+/// Cancel matching queued waiters (for `CancelIo` / `CancelIoEx`).
+pub fn RangeLedger.cancel_waiters(
+    mut ledger: RangeLedger,
+    owner: u64,
+    handle: u64,
+    filter_tag: Option<u64>,
+    filter_tid: Option<u32>,
+) -> Vec<LockWaiter> {
+    let canceled: Vec<LockWaiter> = Vec.new()
+    let kept: Vec<LockWaiter> = Vec.new()
+    for i in 0u64..ledger.queue.len() {
+        let w = ledger.queue[i]
+        let tag_ok = if filter_tag is .Some(t) { w.tag_va == t } else { true }
+        let tid_ok = if filter_tid is .Some(t) { w.tid == t && !w.is_blocking } else { true }
+        if w.claim.owner == owner && w.handle == handle && tag_ok && tid_ok {
+            canceled.push(w)
+        } else {
+            kept.push(w)
+        }
+    }
+    ledger.queue = move kept
+    canceled
+}
+
+/// Cancel a single queued synchronous waiter by its unique `sync_id`.
+pub fn RangeLedger.cancel_sync_id(mut ledger: RangeLedger, sync_id: u64) -> Option<LockWaiter> {
+    let removed: Option<LockWaiter> = .None
+    let kept: Vec<LockWaiter> = Vec.new()
+    for i in 0u64..ledger.queue.len() {
+        let w = ledger.queue[i]
+        if removed.is_none() && w.sync_id == sync_id {
+            removed = .Some(w)
+        } else {
+            kept.push(w)
+        }
+    }
+    ledger.queue = move kept
+    removed
+}
+
+/// Process-local collection of `RangeLedger` instances keyed by `"<dev>:<ino>"`.
+pub struct RangeLockTable {
+    priv ledgers: Map<str, RangeLedger>
+}
+
+pub fn RangeLockTable.new() -> RangeLockTable {
+    RangeLockTable { ledgers: Map.new() }
+}
+
+pub fn inode_lock_key(dev: u64, ino: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, dev)
+    s.push(":")
+    std.text.push_u64(mut s, ino)
+    s
+}
+
+pub fn RangeLockTable.clear(mut table: RangeLockTable) {
+    table.ledgers = Map.new()
+}
+
+pub fn RangeLockTable.len(table: RangeLockTable) -> u64 {
+    table.ledgers.len()
+}
+
+/// Return `true` iff a read/write of `[start, start+length)` on `(dev, ino)` by
+/// `owner` conflicts with any held lock. Returns `Err(ERROR_INVALID_PARAMETER)`
+/// on range overflow.
+pub fn RangeLockTable.check_access(
+    table: RangeLockTable,
+    dev: u64,
+    ino: u64,
+    owner: u64,
+    start: u64,
+    length: u64,
+    writing: bool,
+) -> u32 {
+    if length == 0u64 { return ERROR_SUCCESS }
+    let key = inode_lock_key(dev, ino)
+    let .Some(ledger) = table.ledgers.get_view(key) else {
+        return ERROR_SUCCESS
+    }
+    if ledger.held.is_empty() { return ERROR_SUCCESS }
+    let .Some(target) = ByteRegion.new(start, length) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if ledger.transfer_conflicts(owner, target, writing) {
+        return ERROR_LOCK_VIOLATION_CODE
+    }
+    ERROR_SUCCESS
+}
+
+/// Lock `[start, start+length)` on `(dev, ino)` for `owner`.
+pub fn RangeLockTable.lock_range(
+    mut table: RangeLockTable,
+    dev: u64,
+    ino: u64,
+    claim: LockClaim,
+    fail_immediately: bool,
+    waiter: Option<LockWaiter>,
+) -> LockOutcome {
+    let key = inode_lock_key(dev, ino)
+    let ledger = if table.ledgers.remove(key.clone()) is .Some(l) {
+        move l
+    } else {
+        RangeLedger.new()
+    }
+    let out = ledger.acquire(claim, fail_immediately, waiter)
+    if !ledger.is_empty() {
+        table.ledgers.insert(move key, move ledger)
+    }
+    out
+}
+
+/// Unlock an exact `(owner, region)` on `(dev, ino)`.
+pub fn RangeLockTable.unlock_range(
+    mut table: RangeLockTable,
+    dev: u64,
+    ino: u64,
+    owner: u64,
+    target: ByteRegion,
+) -> Option<Vec<LockWaiter>> {
+    let key = inode_lock_key(dev, ino)
+    let .Some(existing) = table.ledgers.remove(key.clone()) else {
+        return .None
+    }
+    let ledger = move existing
+    let res = ledger.unlock(owner, target)
+    if !ledger.is_empty() {
+        table.ledgers.insert(move key, move ledger)
+    }
+    res
+}
+
+/// Release all locks and waiters held by `owner` on `(dev, ino)`.
+pub fn RangeLockTable.close_owner(
+    mut table: RangeLockTable,
+    dev: u64,
+    ino: u64,
+    owner: u64,
+) -> OwnerCloseResult {
+    let key = inode_lock_key(dev, ino)
+    let .Some(existing) = table.ledgers.remove(key.clone()) else {
+        return OwnerCloseResult { canceled: Vec.new(), ready: Vec.new() }
+    }
+    let ledger = move existing
+    let res = ledger.close_owner(owner)
+    if !ledger.is_empty() {
+        table.ledgers.insert(move key, move ledger)
+    }
+    res
+}

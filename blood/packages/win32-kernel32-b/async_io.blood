@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file.rs.
+// Selected async I/O and named-pipe transaction routines adapted from Wine
+// 12.0-rc2 dlls/{kernel32,kernelbase}/file.c and server/named_pipe.c.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Extended overlapped/APC I/O, completion-notification mode control, and
+/// named-pipe transactions (`ReadFileEx`, `WriteFileEx`,
+/// `SetFileCompletionNotificationModes`, `TransactNamedPipe`).
+namespace win32_kernel32_b
+
+priv const OVERLAPPED_SIZE: u64 = 32u64
+
+priv fn finish_ex_io(
+    tid: u32,
+    ov_va: u64,
+    cb_va: u64,
+    nt_status: u32,
+    bytes: u32,
+) needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    store_ov_status(ov_va, nt_status.to_u64(), bytes.to_u64())
+    if cb_va != 0u64 {
+        Kernel32BHost.queue_io_completion_apc(
+            tid,
+            cb_va,
+            ntstatus_to_win32_local(nt_status),
+            bytes,
+            ov_va,
+        )
+    }
+    set_last_error(ERROR_SUCCESS)
+}
+
+/// `kernel32!ReadFileEx` (`file.rs:2436`).
+pub fn read_file_ex(
+    mut state: Kernel32BState,
+    handle: u64,
+    buf_va: u64,
+    count: u32,
+    ov_va: u64,
+    cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if ov_va == 0u64 || (count > 0u32 && buf_va == 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(ov_va, OVERLAPPED_SIZE, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if count > 0u32 && !guest_accessible(buf_va, count.to_u64(), true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let tid = Kernel32BHost.current_thread_id()
+    let info_res = try Kernel32BHost.get_file_handle_info(handle)
+    if info_res is .Ok(info) {
+        match info.kind {
+            .Device => { return fail_bool(ERROR_INVALID_FUNCTION) }
+            .Disk => {
+                let off = read_ov_offset(ov_va)
+                let lock_err = state.ranges.check_access(
+                    info.dev,
+                    info.ino,
+                    info.owner_id,
+                    off,
+                    count.to_u64(),
+                    false,
+                )
+                if lock_err != ERROR_SUCCESS {
+                    return fail_bool(lock_err)
+                }
+                state.pending.begin_io(tid)
+                let res = try Kernel32BHost.read_file_at(handle, off, buf_va, count)
+                state.pending.finish_io(tid)
+                match res {
+                    .Ok(got) => {
+                        if got == 0u32 && count > 0u32 {
+                            store_ov_status(ov_va, STATUS_END_OF_FILE_U32.to_u64(), 0u64)
+                            return fail_bool(ERROR_HANDLE_EOF)
+                        }
+                        finish_ex_io(tid, ov_va, cb_va, STATUS_SUCCESS_U32, got)
+                        return WIN32_TRUE
+                    }
+                    .Err(e) => { return fail_bool(e.code) }
+                }
+            }
+            _ => {}
+        }
+    }
+    match (try Kernel32BHost.read_file_ex(handle, buf_va, count, ov_va, cb_va)) {
+        .Ok(out) => {
+            if out.pending {
+                store_ov_status(ov_va, STATUS_PENDING_U32.to_u64(), 0u64)
+                set_last_error(ERROR_SUCCESS)
+            } else {
+                finish_ex_io(tid, ov_va, cb_va, out.nt_status, out.bytes)
+            }
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            if e.code == ERROR_BROKEN_PIPE {
+                store_ov_status(ov_va, STATUS_PIPE_BROKEN_U32.to_u64(), 0u64)
+            } else if e.code == ERROR_NO_DATA {
+                store_ov_status(ov_va, STATUS_PIPE_EMPTY_U32.to_u64(), 0u64)
+            }
+            fail_bool(e.code)
+        }
+    }
+}
+
+/// `kernel32!WriteFileEx` (`file.rs:2557`).
+pub fn write_file_ex(
+    mut state: Kernel32BState,
+    handle: u64,
+    buf_va: u64,
+    count: u32,
+    ov_va: u64,
+    cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if ov_va == 0u64 || (count > 0u32 && buf_va == 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(ov_va, OVERLAPPED_SIZE, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if count > 0u32 && !guest_accessible(buf_va, count.to_u64(), false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let tid = Kernel32BHost.current_thread_id()
+    let info_res = try Kernel32BHost.get_file_handle_info(handle)
+    if info_res is .Ok(info) {
+        match info.kind {
+            .Device => { return fail_bool(ERROR_INVALID_FUNCTION) }
+            .Disk => {
+                if info.protected_native {
+                    return fail_bool(ERROR_ACCESS_DENIED)
+                }
+                let raw_off = read_ov_offset(ov_va)
+                let lock_off = if raw_off == 0xFFFF_FFFF_FFFF_FFFFu64 { info.size } else { raw_off }
+                let lock_err = state.ranges.check_access(
+                    info.dev,
+                    info.ino,
+                    info.owner_id,
+                    lock_off,
+                    count.to_u64(),
+                    true,
+                )
+                if lock_err != ERROR_SUCCESS {
+                    return fail_bool(lock_err)
+                }
+                state.pending.begin_io(tid)
+                let res = try Kernel32BHost.write_file_at(handle, raw_off, buf_va, count)
+                state.pending.finish_io(tid)
+                match res {
+                    .Ok(wrote) => {
+                        finish_ex_io(tid, ov_va, cb_va, STATUS_SUCCESS_U32, wrote)
+                        return WIN32_TRUE
+                    }
+                    .Err(e) => { return fail_bool(e.code) }
+                }
+            }
+            _ => {
+                if info.protected_native {
+                    return fail_bool(ERROR_ACCESS_DENIED)
+                }
+            }
+        }
+    }
+    match (try Kernel32BHost.write_file_ex(handle, buf_va, count, ov_va, cb_va)) {
+        .Ok(out) => {
+            if out.pending {
+                store_ov_status(ov_va, STATUS_PENDING_U32.to_u64(), 0u64)
+                set_last_error(ERROR_SUCCESS)
+            } else {
+                finish_ex_io(tid, ov_va, cb_va, out.nt_status, out.bytes)
+            }
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!SetFileCompletionNotificationModes` (`file.rs:5194`).
+pub fn set_file_completion_notification_modes(
+    mut state: Kernel32BState,
+    file_handle: u64,
+    flags: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if file_handle == 0u64 || file_handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if (flags & bnot8(0x03u8)) != 0u8 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if Kernel32BHost.set_completion_modes(file_handle, flags) {
+        state.completion_modes.insert(file_handle, flags)
+        return WIN32_TRUE
+    }
+    if Kernel32BHost.has_completion_binding(file_handle) {
+        state.completion_modes.insert(file_handle, flags)
+        return WIN32_TRUE
+    }
+    fail_bool(ERROR_INVALID_HANDLE)
+}
+
+/// Query mirrored completion-notification mode flags for `file_handle`.
+pub fn get_file_completion_modes(state: Kernel32BState, file_handle: u64) -> u8 {
+    state.completion_modes.lookup(file_handle) ?? 0u8
+}
+
+/// `kernel32!TransactNamedPipe` (`file.rs:9410`).
+pub fn transact_named_pipe(
+    handle: u64,
+    in_va: u64,
+    in_size: u32,
+    out_va: u64,
+    out_size: u32,
+    bytes_read_va: u64,
+    ov_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if bytes_read_va != 0u64 {
+        if !guest_accessible(bytes_read_va, 4u64, true) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, 0u32)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let pipe = match (try Kernel32BHost.pipe_info(handle)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if (bytes_read_va == 0u64 && ov_va == 0u64)
+        || (in_size > 0u32 && in_va == 0u64)
+        || (out_size > 0u32 && out_va == 0u64)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if in_size > 0u32 && !guest_accessible(in_va, in_size.to_u64(), false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if out_size > 0u32 && !guest_accessible(out_va, out_size.to_u64(), true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if !pipe.is_message_pipe {
+        return fail_bool(ERROR_BAD_PIPE)
+    }
+    if !pipe.permit_read || !pipe.permit_write {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    if pipe.is_nowait {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if pipe.has_pending_frames {
+        return fail_bool(ERROR_PIPE_BUSY)
+    }
+    if ov_va != 0u64 {
+        if !guest_accessible(ov_va, OVERLAPPED_SIZE, true) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        match (try Kernel32BHost.pipe_transact_async(handle, in_va, in_size, out_va, out_size, bytes_read_va, ov_va)) {
+            .Ok(outcome) => match outcome {
+                .Completed(got) => {
+                    if bytes_read_va != 0u64 {
+                        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, got)
+                    }
+                    WIN32_TRUE
+                }
+                .MoreData(got) => {
+                    if bytes_read_va != 0u64 {
+                        port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, got)
+                    }
+                    fail_bool(ERROR_MORE_DATA)
+                }
+                .Pending => fail_bool(ERROR_IO_PENDING)
+            }
+            .Err(e) => fail_bool(e.code)
+        }
+    } else {
+        if (try Kernel32BHost.write_file(handle, in_va, in_size)) is .Err(e) {
+            return fail_bool(e.code)
+        }
+        match (try Kernel32BHost.pipe_read_sync(handle, out_va, out_size)) {
+            .Ok(r) => {
+                if bytes_read_va != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(bytes_read_va, r.bytes)
+                }
+                if r.more_data {
+                    fail_bool(ERROR_MORE_DATA)
+                } else {
+                    WIN32_TRUE
+                }
+            }
+            .Err(e) => fail_bool(e.code)
+        }
+    }
+}

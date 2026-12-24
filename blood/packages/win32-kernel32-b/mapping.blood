@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{file.rs,memory.rs}.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/{sync,memory}.c and
+// dlls/ntdll/unix/virtual.c (get_extended_params, NtUnmapViewOfSectionEx).
+// Copyright 1997, 1998, 2002, 2020 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Extended file-mapping and view-mapping exports (`file.rs`):
+/// `CreateFileMapping2`, `CreateFileMappingFromApp`, `CreateFileMappingNumaW`,
+/// `OpenFileMappingFromApp`, `MapViewOfFile3`, `MapViewOfFile3FromApp`,
+/// `MapViewOfFileExNuma`, `MapViewOfFileFromApp`, `UnmapViewOfFile2`, and
+/// `UnmapViewOfFileEx`.
+namespace win32_kernel32_b
+
+priv const VM_PAGE: u64 = 0x1000u64
+priv const VM_GRANULARITY: u64 = 0x10000u64
+priv const VM_MAX_USER: u64 = 0x0000_7FFF_FFFE_FFFFu64
+
+pub const FILE_MAP_COPY: u32 = 0x0001u32
+pub const FILE_MAP_WRITE: u32 = 0x0002u32
+pub const FILE_MAP_READ: u32 = 0x0004u32
+pub const FILE_MAP_EXECUTE: u32 = 0x0020u32
+
+pub const PAGE_NOACCESS: u32 = 0x01u32
+pub const PAGE_READONLY: u32 = 0x02u32
+pub const PAGE_READWRITE: u32 = 0x04u32
+pub const PAGE_WRITECOPY: u32 = 0x08u32
+pub const PAGE_EXECUTE: u32 = 0x10u32
+pub const PAGE_EXECUTE_READ: u32 = 0x20u32
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40u32
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80u32
+pub const PAGE_GUARD: u32 = 0x100u32
+priv const PAGE_NOCACHE: u32 = 0x200u32
+priv const PAGE_WRITECOMBINE: u32 = 0x400u32
+priv const PAGE_TARGETS_INVALID: u32 = 0x4000_0000u32
+priv const PAGE_VALID_MODIFIERS: u32 = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_TARGETS_INVALID
+
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002u32
+pub const MEM_UNMAP_WITH_TRANSIENT_BOOST: u32 = 0x0000_0001u32
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000u32
+pub const MEM_TOP_DOWN: u32 = 0x0010_0000u32
+pub const MEM_LARGE_PAGES: u32 = 0x2000_0000u32
+
+/// Parsed `MEM_ADDRESS_REQUIREMENTS` from `MEM_EXTENDED_PARAMETER` array.
+@derive(Copy, Default, Eq, Show)
+pub struct MemAddressRequirements {
+    pub lowest_starting_address: u64 = 0u64
+    pub highest_ending_address: u64 = 0u64
+    pub alignment: u64 = 0u64
+}
+
+/// Validate a Win32 `PAGE_*` protection mask (`memory.rs:231`).
+pub fn validate_page_prot(prot: u32) -> bool {
+    let base = prot & 0xFFu32
+    let mods = prot & bnot32(0xFFu32)
+    if popcount_u32(base) != 1u32 || (mods & bnot32(PAGE_VALID_MODIFIERS)) != 0u32 {
+        return false
+    }
+    if (mods & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u32 && base == PAGE_NOACCESS {
+        return false
+    }
+    if (mods & PAGE_NOCACHE) != 0u32 && (mods & PAGE_WRITECOMBINE) != 0u32 {
+        return false
+    }
+    true
+}
+
+/// Parse Win64 `MEM_EXTENDED_PARAMETER[count]` (`memory.rs:143`).
+pub fn parse_extended_requirements(
+    ext_va: u64,
+    count: u32,
+) -> MemAddressRequirements needs { port_guest_mem.GuestMemSys, Kernel32BHost } fails { HostWin32Error } {
+    let req = MemAddressRequirements {
+        lowest_starting_address: 0u64
+        highest_ending_address: 0u64
+        alignment: 0u64
+    }
+    if count == 0u32 {
+        return req
+    }
+    if ext_va == 0u64 || count > 6u32 {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let total_bytes = count.to_u64() * 16u64
+    if !guest_accessible(ext_va, total_bytes, false) {
+        fail HostWin32Error { code: ERROR_NOACCESS }
+    }
+    let seen: u32 = 0u32
+    for i in 0u64..count.to_u64() {
+        let base = ext_va + (i * 16u64)
+        let ty_flags = port_guest_mem.GuestMemSys.rd_u64(base)
+        let value = port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+        let ty = (ty_flags & 0xFFu64).to_u32()
+        if ty < 1u32 || ty > 6u32 || (seen & (1u32 << ty)) != 0u32 {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+        seen = seen | (1u32 << ty)
+        if ty == 1u32 {
+            if value == 0u64 {
+                fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+            }
+            if !guest_accessible(value, 24u64, false) {
+                fail HostWin32Error { code: ERROR_NOACCESS }
+            }
+            let low = port_guest_mem.GuestMemSys.rd_u64(value)
+            let high = port_guest_mem.GuestMemSys.rd_u64(value + 8u64)
+            let align = port_guest_mem.GuestMemSys.rd_u64(value + 16u64)
+            if (align != 0u64 && (!is_pow2_u64(align) || align < VM_GRANULARITY))
+                || low > VM_MAX_USER
+                || (low % VM_GRANULARITY) != 0u64
+                || high > VM_MAX_USER
+                || (high != 0u64 && (high <= low || ((high + 1u64) % VM_PAGE) != 0u64))
+            {
+                fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+            }
+            req.lowest_starting_address = low
+            req.highest_ending_address = high
+            req.alignment = align
+        } else if ty == 2u32 {
+            // Preferred NUMA node: sole guest node accepts fallback.
+        } else if ty == 5u32 && low_u32(value) == 0u32 {
+            // Zero extended attribute flags.
+        } else {
+            fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+        }
+    }
+    req
+}
+
+priv fn create_mapping_common(
+    file_handle: u64,
+    desired_access: u32,
+    protect: u32,
+    max_size: u64,
+    name_va: u64,
+    sec_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let name = match (try read_wide_opt(name_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_handle(e.code, 0u64) }
+    }
+    let inherit = sec_attr_inherit(sec_va)
+    match (try Kernel32BHost.create_file_mapping(file_handle, desired_access, protect, max_size, name, inherit)) {
+        .Ok(res) => {
+            set_last_error(if res.already_exists { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS })
+            res.handle
+        }
+        .Err(e) => fail_handle(e.code, 0u64)
+    }
+}
+
+/// `kernel32!CreateFileMappingNumaW` (`file.rs:10275`).
+pub fn create_file_mapping_numa_w(
+    file_handle: u64,
+    sec_va: u64,
+    protect: u32,
+    size_hi: u32,
+    size_lo: u32,
+    name_va: u64,
+    _preferred_node: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let max_size = (size_hi.to_u64() << 32u64) | size_lo.to_u64()
+    create_mapping_common(file_handle, 0u32, protect, max_size, name_va, sec_va)
+}
+
+/// `kernel32!CreateFileMapping2` (`file.rs:10280`).
+pub fn create_file_mapping2(
+    file_handle: u64,
+    sec_va: u64,
+    desired_access: u32,
+    page_protect: u32,
+    alloc_attrs: u32,
+    max_size: u64,
+    name_va: u64,
+    ext_va: u64,
+    ext_count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if (alloc_attrs & 0xFFu32) != 0u32 || (page_protect & bnot32(0xFFu32)) != 0u32 {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    let limits = match (try parse_extended_requirements(ext_va, ext_count)) {
+        .Ok(l) => l
+        .Err(e) => { return fail_handle(e.code, 0u64) }
+    }
+    if limits.lowest_starting_address != 0u64
+        || limits.highest_ending_address != 0u64
+        || limits.alignment != 0u64
+    {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    create_mapping_common(file_handle, desired_access, page_protect | alloc_attrs, max_size, name_va, sec_va)
+}
+
+/// `kernel32!CreateFileMappingFromApp` (`file.rs:10313`).
+pub fn create_file_mapping_from_app(
+    file_handle: u64,
+    sec_va: u64,
+    page_protect: u32,
+    max_size: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    create_mapping_common(file_handle, 0u32, page_protect, max_size, name_va, sec_va)
+}
+
+/// `kernel32!OpenFileMappingFromApp` (`file.rs:10328`).
+pub fn open_file_mapping_from_app(
+    access: u32,
+    inherit: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let name_opt = match (try read_wide_opt(name_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_handle(e.code, 0u64) }
+    }
+    let .Some(name) = name_opt else {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    if name.is_empty() {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    match (try Kernel32BHost.open_file_mapping(access, inherit != 0i32, name)) {
+        .Ok(h) => h
+        .Err(e) => fail_handle(e.code, 0u64)
+    }
+}
+
+priv fn file_map_access_to_prot(access: u32) -> u32 {
+    let exec = (access & FILE_MAP_EXECUTE) != 0u32
+    let data = access & bnot32(FILE_MAP_EXECUTE)
+    if data == FILE_MAP_COPY {
+        if exec { PAGE_EXECUTE_WRITECOPY } else { PAGE_WRITECOPY }
+    } else if (data & FILE_MAP_WRITE) != 0u32 {
+        if exec { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
+    } else if (data & FILE_MAP_READ) != 0u32 {
+        if exec { PAGE_EXECUTE_READ } else { PAGE_READONLY }
+    } else {
+        PAGE_NOACCESS
+    }
+}
+
+/// `kernel32!MapViewOfFile3` (`file.rs:10398`).
+pub fn map_view_of_file3(
+    handle: u64,
+    proc_handle: u64,
+    base_va: u64,
+    offset: u64,
+    view_size: u64,
+    alloc_type: u32,
+    page_protect: u32,
+    ext_va: u64,
+    ext_count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if (try Kernel32BHost.check_vm_process_handle(proc_handle, true)) is .Err(e) {
+        return fail_handle(e.code, 0u64)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_handle(ERROR_INVALID_HANDLE, 0u64)
+    }
+    let info = match (try Kernel32BHost.get_mapping_info(handle)) {
+        .Ok(m) => m
+        .Err(e) => { return fail_handle(e.code, 0u64) }
+    }
+    if alloc_type != 0u32 {
+        let hints = MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES | MEM_TOP_DOWN
+        if (alloc_type & bnot32(hints)) == 0u32 {
+            return fail_handle(ERROR_NOT_SUPPORTED, 0u64)
+        }
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    let limits = match (try parse_extended_requirements(ext_va, ext_count)) {
+        .Ok(l) => l
+        .Err(e) => { return fail_handle(e.code, 0u64) }
+    }
+    if offset >= info.size || view_size > (info.size - offset) {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    let len = if view_size == 0u64 { info.size - offset } else { view_size }
+    if (page_protect & PAGE_GUARD) != 0u32 || !validate_page_prot(page_protect) {
+        return fail_handle(ERROR_INVALID_PARAMETER, 0u64)
+    }
+    let pb = page_protect & 0xFFu32
+    let copy = pb == PAGE_WRITECOPY || pb == PAGE_EXECUTE_WRITECOPY
+    let write = pb == PAGE_READWRITE || pb == PAGE_WRITECOPY || pb == PAGE_EXECUTE_READWRITE || pb == PAGE_EXECUTE_WRITECOPY
+    let need_write = write && !copy
+    let need_exec = (pb & 0xF0u32) != 0u32
+    if (need_write && !info.allows_write) || (need_exec && !info.allows_exec) {
+        return fail_handle(ERROR_ACCESS_DENIED, 0u64)
+    }
+    match (try Kernel32BHost.map_view_of_file3(
+        handle,
+        base_va,
+        offset,
+        len,
+        page_protect,
+        copy,
+        limits.lowest_starting_address,
+        limits.highest_ending_address,
+        limits.alignment,
+    )) {
+        .Ok(addr) => addr
+        .Err(e) => fail_handle(e.code, 0u64)
+    }
+}
+
+/// `kernel32!MapViewOfFile3FromApp` (`file.rs:10501`).
+pub fn map_view_of_file3_from_app(
+    handle: u64,
+    proc_handle: u64,
+    base_va: u64,
+    offset: u64,
+    view_size: u64,
+    alloc_type: u32,
+    page_protect: u32,
+    ext_va: u64,
+    ext_count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    map_view_of_file3(handle, proc_handle, base_va, offset, view_size, alloc_type, page_protect, ext_va, ext_count)
+}
+
+/// `kernel32!MapViewOfFileExNuma` (`file.rs:10390`).
+pub fn map_view_of_file_ex_numa(
+    handle: u64,
+    access: u32,
+    off_hi: u32,
+    off_lo: u32,
+    bytes: u64,
+    base_va: u64,
+    _preferred_node: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let offset = (off_hi.to_u64() << 32u64) | off_lo.to_u64()
+    let prot = file_map_access_to_prot(access)
+    map_view_of_file3(handle, CURRENT_PROCESS_HANDLE, base_va, offset, bytes, 0u32, prot, 0u64, 0u32)
+}
+
+/// `kernel32!MapViewOfFileFromApp` (`file.rs:10395`).
+pub fn map_view_of_file_from_app(
+    handle: u64,
+    access: u32,
+    offset: u64,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let prot = file_map_access_to_prot(access)
+    map_view_of_file3(handle, CURRENT_PROCESS_HANDLE, 0u64, offset, bytes, 0u32, prot, 0u64, 0u32)
+}
+
+/// `kernel32!UnmapViewOfFileEx` (`file.rs:10570`).
+pub fn unmap_view_of_file_ex(
+    base_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if (flags & bnot32(MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER)) != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & MEM_PRESERVE_PLACEHOLDER) != 0u32 {
+        return fail_bool(ERROR_INVALID_ADDRESS)
+    }
+    match (try Kernel32BHost.unmap_view_of_file(base_va)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!UnmapViewOfFile2` (`file.rs:10563`).
+pub fn unmap_view_of_file2(
+    proc_handle: u64,
+    base_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if (try Kernel32BHost.check_vm_process_handle(proc_handle, false)) is .Err(e) {
+        return fail_bool(e.code)
+    }
+    unmap_view_of_file_ex(base_va, flags)
+}

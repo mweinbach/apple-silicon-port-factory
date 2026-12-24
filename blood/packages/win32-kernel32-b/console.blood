@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{file.rs,console.rs}.
+// Selected console and std-handle routines adapted from Wine 12.0-rc2
+// dlls/kernelbase/console.c (CtrlRoutine) and dlls/kernelbase/process.c
+// (SetStdHandleEx).
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// Martin von Loewis, Cameron Heide, Karl Garrison, John Richardson,
+// Marcus Meissner, Eric Pouech, Jacek Caban, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Console, standard-handle, and ANSI/OEM file-API exports (`file.rs`):
+/// `AttachConsole`, `CtrlRoutine`, `GenerateConsoleCtrlEvent`,
+/// `GetConsoleScreenBufferInfoEx`, `GetNumberOfConsoleInputEvents`,
+/// `SetConsoleCP`, `SetConsoleOutputCP`, `SetConsoleScreenBufferInfoEx`,
+/// `SetConsoleTitleW`, `SetCurrentConsoleFontEx`, `SetStdHandleEx`,
+/// `SetFileApisToANSI`, and `SetFileApisToOEM`.
+namespace win32_kernel32_b
+
+priv const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFFu32
+priv const CONSOLE_BUFFER_INFO_EX_SIZE: u32 = 96u32
+priv const CONSOLE_FONT_INFO_EX_SIZE: u32 = 84u32
+priv const CTRL_C_EVENT: u32 = 0u32
+priv const CTRL_BREAK_EVENT: u32 = 1u32
+priv const CTRL_LAST_CLOSE_EVENT: u32 = 3u32
+priv const MAX_CONSOLE_TITLE_UNITS: u64 = 65_536u64
+
+/// `kernel32!SetStdHandleEx` (`file.rs:485`).
+pub fn set_std_handle_ex(
+    which: u32,
+    handle: u64,
+    previous_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if which != STD_INPUT_HANDLE && which != STD_OUTPUT_HANDLE && which != STD_ERROR_HANDLE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if previous_va != 0u64 && !guest_accessible(previous_va, 8u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    match (try Kernel32BHost.set_std_handle(which, handle)) {
+        .Ok(prev) => {
+            if previous_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(previous_va, prev)
+            }
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!GetNumberOfConsoleInputEvents` (`file.rs:715`, `console.rs:3637`).
+pub fn get_number_of_console_input_events(
+    handle: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if count_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(count_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    match (try Kernel32BHost.console_input_count(handle)) {
+        .Ok(n) => {
+            port_guest_mem.GuestMemSys.wr_u32(count_va, n)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!SetConsoleCP` (`file.rs:725`).
+pub fn set_console_cp(
+    mut state: Kernel32BState,
+    cp: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !Kernel32BHost.is_valid_code_page(cp) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    state.console_in_cp = Kernel32BHost.resolve_code_page(cp)
+    WIN32_TRUE
+}
+
+/// `kernel32!SetConsoleOutputCP` (`file.rs:733`).
+pub fn set_console_output_cp(
+    mut state: Kernel32BState,
+    cp: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !Kernel32BHost.is_valid_code_page(cp) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    state.console_out_cp = Kernel32BHost.resolve_code_page(cp)
+    Kernel32BHost.console_invalidate_text()
+    WIN32_TRUE
+}
+
+/// `kernel32!AttachConsole` (`file.rs:916`).
+pub fn attach_console(
+    mut state: Kernel32BState,
+    pid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let attached = Kernel32BHost.console_is_attached() ?? state.console_attached
+    if attached {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    if pid != ATTACH_PARENT_PROCESS && pid != Kernel32BHost.current_process_id() {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    match (try Kernel32BHost.console_attach_stdio()) {
+        .Ok(_) => {
+            state.console_attached = true
+            state.console_ctrl_handlers = Vec.new()
+            state.console_ignore_ctrl_c = false
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            if e.code == ERROR_NOT_SUPPORTED {
+                fail_bool(ERROR_NOT_SUPPORTED)
+            } else {
+                fail_bool(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+}
+
+priv fn i16_to_u16(v: i16) -> u16 {
+    if v >= 0i16 { v.to_u16() } else { (v.to_i32() + 65536i32).to_u16() }
+}
+
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v < 0x8000u16 { v.to_i16() } else { (v.to_i32() - 65536i32).to_i16() }
+}
+
+priv fn check_struct_cb_size(
+    addr: u64,
+    expected: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if addr == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    match (try checked_read_u32(addr)) {
+        .Ok(sz) => {
+            if sz != expected { ERROR_INVALID_PARAMETER } else { ERROR_SUCCESS }
+        }
+        .Err(e) => e.code
+    }
+}
+
+/// `kernel32!GetConsoleScreenBufferInfoEx` (`file.rs:943`, `console.rs:1673`).
+pub fn get_console_screen_buffer_info_ex(
+    handle: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let ec = check_struct_cb_size(dst_va, CONSOLE_BUFFER_INFO_EX_SIZE)
+    if ec != ERROR_SUCCESS {
+        return fail_bool(ec)
+    }
+    let info = match (try Kernel32BHost.console_get_screen_info_ex(handle)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if !guest_accessible(dst_va, 96u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 0u64, CONSOLE_BUFFER_INFO_EX_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 4u64, i16_to_u16(info.width))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 6u64, i16_to_u16(info.height))
+    let clamped_x = if info.width > 0i16 && info.cursor_x >= info.width {
+        info.width - 1i16
+    } else {
+        info.cursor_x
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, i16_to_u16(clamped_x))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 10u64, i16_to_u16(info.cursor_y))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 12u64, info.attributes)
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 14u64, i16_to_u16(info.win_left))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 16u64, i16_to_u16(info.win_top))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 18u64, i16_to_u16(info.win_right))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 20u64, i16_to_u16(info.win_bottom))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 22u64, i16_to_u16(info.max_width))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 24u64, i16_to_u16(info.max_height))
+    port_guest_mem.GuestMemSys.wr_u16(dst_va + 26u64, info.popup_attributes)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 28u64, 0u32) // bFullscreenSupported = FALSE
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u32(dst_va + 32u64 + (i * 4u64), info.colors[i])
+    }
+    WIN32_TRUE
+}
+
+/// `kernel32!SetConsoleScreenBufferInfoEx` (`file.rs:947`, `console.rs:1756`).
+pub fn set_console_screen_buffer_info_ex(
+    handle: u64,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let ec = check_struct_cb_size(src_va, CONSOLE_BUFFER_INFO_EX_SIZE)
+    if ec != ERROR_SUCCESS {
+        return fail_bool(ec)
+    }
+    if !guest_accessible(src_va, 96u64, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let w = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 4u64))
+    let h = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 6u64))
+    let x = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 8u64))
+    let y = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 10u64))
+    let attr = port_guest_mem.GuestMemSys.rd_u16(src_va + 12u64)
+    let left = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 14u64))
+    let top = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 16u64))
+    let right = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 18u64))
+    let bottom = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 20u64))
+    let max_w = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 22u64))
+    let max_h = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 24u64))
+    let popup = port_guest_mem.GuestMemSys.rd_u16(src_va + 26u64)
+    let fullscreen = port_guest_mem.GuestMemSys.rd_u32(src_va + 28u64).cast_signed()
+    let colors: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        colors[i] = port_guest_mem.GuestMemSys.rd_u32(src_va + 32u64 + (i * 4u64))
+    }
+    if fullscreen != 0i32 {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let xi = x.to_i32()
+    let yi = y.to_i32()
+    let li = left.to_i32()
+    let ti = top.to_i32()
+    let ri = right.to_i32()
+    let bi = bottom.to_i32()
+    let mwi = if max_w.to_i32() < wi { max_w.to_i32() } else { wi }
+    let mhi = if max_h.to_i32() < hi { max_h.to_i32() } else { hi }
+    if xi < 0i32
+        || xi >= wi
+        || yi < 0i32
+        || yi >= hi
+        || li < 0i32
+        || ti < 0i32
+        || li > ri
+        || ti > bi
+        || ri >= wi
+        || bi >= hi
+        || (ri - li + 1i32) > mwi
+        || (bi - ti + 1i32) > mhi
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let info = ConsoleScreenInfo {
+        width: w
+        height: h
+        cursor_x: x
+        cursor_y: y
+        attributes: attr
+        win_left: left
+        win_top: top
+        win_right: right
+        win_bottom: bottom
+        max_width: mwi.to_i16()
+        max_height: mhi.to_i16()
+        popup_attributes: popup
+        fullscreen: 0i32
+        colors
+    }
+    match (try Kernel32BHost.console_set_screen_info_ex(handle, info)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!SetCurrentConsoleFontEx` (`file.rs:951`, `console.rs:2082`).
+pub fn set_current_console_font_ex(
+    handle: u64,
+    _max_window: i32,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !Kernel32BHost.console_is_handle(handle) {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let ec = check_struct_cb_size(src_va, CONSOLE_FONT_INFO_EX_SIZE)
+    if ec != ERROR_SUCCESS {
+        return fail_bool(ec)
+    }
+    if !guest_accessible(src_va, 84u64, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let font_index = port_guest_mem.GuestMemSys.rd_u32(src_va + 4u64)
+    let font_x = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 8u64))
+    let font_y = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(src_va + 10u64))
+    let font_family = port_guest_mem.GuestMemSys.rd_u32(src_va + 12u64)
+    let font_weight = port_guest_mem.GuestMemSys.rd_u32(src_va + 16u64)
+    let face: [u16; 32] = [0u16; 32]
+    for i in 0u64..32u64 {
+        face[i] = port_guest_mem.GuestMemSys.rd_u16(src_va + 20u64 + (i * 2u64))
+    }
+    let info = ConsoleFontInfo {
+        font_index
+        font_x
+        font_y
+        font_family
+        font_weight
+        face_name: face
+    }
+    match (try Kernel32BHost.console_set_current_font_ex(handle, info)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!SetConsoleTitleW` (`file.rs:969`, `console.rs:386`).
+pub fn set_console_title_w(
+    title_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let units = match (try read_guest_wide_units(title_va, MAX_CONSOLE_TITLE_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    match (try Kernel32BHost.console_set_title(units.view_of())) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!CtrlRoutine` (`file.rs:1028`).
+/// Snapshots handlers in LIFO order before invoking guest code so a handler may
+/// safely remove itself during dispatch.
+pub fn ctrl_routine(
+    state: Kernel32BState,
+    arg: u64,
+) -> u32 needs { Kernel32BHost } {
+    let ctrl_event = low_u32(arg) & 0x7FFF_FFFFu32
+    if ctrl_event == CTRL_LAST_CLOSE_EVENT && !Kernel32BHost.is_last_console_event_active() {
+        return 0u32
+    }
+    let ignore_c = Kernel32BHost.console_ignore_ctrl_c() ?? state.console_ignore_ctrl_c
+    if ctrl_event == CTRL_C_EVENT && ignore_c {
+        return 0u32
+    }
+    let snapshot: Vec<u64> = Vec.new()
+    if Kernel32BHost.console_ctrl_handlers() is .Some(hs) {
+        let i = hs.len()
+        while i > 0u64 {
+            i -= 1u64
+            snapshot.push(hs[i])
+        }
+    } else {
+        let i = state.console_ctrl_handlers.len()
+        while i > 0u64 {
+            i -= 1u64
+            snapshot.push(state.console_ctrl_handlers[i])
+        }
+    }
+    for i in 0u64..snapshot.len() {
+        let func = snapshot[i]
+        if !Kernel32BHost.is_callable(func) {
+            continue
+        }
+        if (try Kernel32BHost.call_guest1(func, ctrl_event.to_u64())) is .Ok(handled) {
+            if low_i32(handled) != 0i32 {
+                break
+            }
+        }
+    }
+    1u32
+}
+
+/// `kernel32!GenerateConsoleCtrlEvent` (`file.rs:1008`).
+pub fn generate_console_ctrl_event(
+    state: Kernel32BState,
+    ctrl_event: u32,
+    process_group_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if ctrl_event != CTRL_C_EVENT && ctrl_event != CTRL_BREAK_EVENT {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if process_group_id != 0u32 && process_group_id != Kernel32BHost.current_process_id() {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = ctrl_routine(state, ctrl_event.to_u64())
+    WIN32_TRUE
+}
+
+/// `kernel32!SetFileApisToANSI` (`file.rs:1108`).
+pub fn set_file_apis_to_ansi(mut state: Kernel32BState) {
+    state.oem_file_apis = false
+}
+
+/// `kernel32!SetFileApisToOEM` (`file.rs:1111`).
+pub fn set_file_apis_to_oem(mut state: Kernel32BState) {
+    state.oem_file_apis = true
+}
+
+/// Shared query helpers for `win32-kernel32` / `port-runner` coordination.
+pub fn are_file_apis_ansi(state: Kernel32BState) -> bool { !state.oem_file_apis }
+pub fn console_input_cp(state: Kernel32BState) -> u32 { state.console_in_cp }
+pub fn console_output_cp(state: Kernel32BState) -> u32 { state.console_out_cp }

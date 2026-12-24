@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/pending.rs.
+// Native I/O completion delivery follows Wine 12.0-rc2 server/async.c and
+// dlls/kernel32/tests/change.c (Copyright the Wine project authors) and
+// Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Per-thread pending I/O counter, synchronous-I/O cancellation registry, and
+/// `IO_STATUS_BLOCK` / completion-mode delivery helpers (`file/pending.rs`).
+namespace win32_kernel32_b
+
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` (`0x1`).
+pub const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01u8
+/// `FILE_SKIP_SET_EVENT_ON_HANDLE` (`0x2`).
+pub const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x02u8
+
+/// Active synchronous blocking I/O registration entry keyed by issuing thread.
+@derive(Copy, Eq, Show)
+pub struct SyncIoEntry {
+    pub id: u64
+    pub tid: u32
+    pub iosb_va: u64
+}
+
+/// Owned tracker for per-thread in-flight I/O counts and synchronous-I/O tokens.
+pub struct PendingIoTracker {
+    priv counts: Map<u32, u64>
+    priv next_sync_id: u64
+    priv sync_entries: Vec<SyncIoEntry>
+}
+
+pub fn PendingIoTracker.new() -> PendingIoTracker {
+    PendingIoTracker {
+        counts: Map.new()
+        next_sync_id: 1u64
+        sync_entries: Vec.new()
+    }
+}
+
+pub fn PendingIoTracker.clear(mut tracker: PendingIoTracker) {
+    tracker.counts = Map.new()
+    tracker.sync_entries = Vec.new()
+    tracker.next_sync_id = 1u64
+}
+
+/// Increment the in-flight I/O count for `tid`.
+pub fn PendingIoTracker.begin_io(mut tracker: PendingIoTracker, tid: u32) {
+    let cur = tracker.counts.lookup(tid) ?? 0u64
+    tracker.counts.insert(tid, cur + 1u64)
+}
+
+/// Decrement the in-flight I/O count for `tid` (removing the entry at zero).
+pub fn PendingIoTracker.finish_io(mut tracker: PendingIoTracker, tid: u32) {
+    let cur = tracker.counts.lookup(tid) ?? 0u64
+    if cur <= 1u64 {
+        let _ = tracker.counts.remove(tid)
+    } else {
+        tracker.counts.insert(tid, cur - 1u64)
+    }
+}
+
+/// Return `true` iff `tid` currently has at least one pending I/O request.
+pub fn PendingIoTracker.is_pending(tracker: PendingIoTracker, tid: u32) -> bool {
+    (tracker.counts.lookup(tid) ?? 0u64) > 0u64
+}
+
+/// Register a synchronous blocking I/O wait on `tid` and return its unique ID.
+pub fn PendingIoTracker.register_sync(
+    mut tracker: PendingIoTracker,
+    tid: u32,
+    iosb_va: u64,
+) -> u64 {
+    let id = tracker.next_sync_id
+    tracker.next_sync_id += 1u64
+    tracker.sync_entries.push(SyncIoEntry { id, tid, iosb_va })
+    id
+}
+
+/// Remove a previously registered synchronous wait entry.
+pub fn PendingIoTracker.unregister_sync(mut tracker: PendingIoTracker, id: u64) {
+    let kept: Vec<SyncIoEntry> = Vec.with_capacity(tracker.sync_entries.len())
+    for i in 0u64..tracker.sync_entries.len() {
+        let e = tracker.sync_entries[i]
+        if e.id != id {
+            kept.push(e)
+        }
+    }
+    tracker.sync_entries = move kept
+}
+
+/// Collect and remove all active synchronous wait IDs on `tid` matching `iosb_va`
+/// (`0` matches any `iosb_va` on `tid`).
+pub fn PendingIoTracker.take_sync_for_cancel(
+    mut tracker: PendingIoTracker,
+    tid: u32,
+    filter_iosb_va: u64,
+) -> Vec<u64> {
+    let matched: Vec<u64> = Vec.new()
+    let kept: Vec<SyncIoEntry> = Vec.with_capacity(tracker.sync_entries.len())
+    for i in 0u64..tracker.sync_entries.len() {
+        let e = tracker.sync_entries[i]
+        let iosb_ok = filter_iosb_va == 0u64 || e.iosb_va == filter_iosb_va
+        if e.tid == tid && iosb_ok {
+            matched.push(e.id)
+        } else {
+            kept.push(e)
+        }
+    }
+    tracker.sync_entries = move kept
+    matched
+}
+
+/// Descriptor capturing the completion targets of a native NT I/O request.
+@derive(Copy, Eq, Show)
+pub struct NativeCompletionDesc {
+    pub iosb_va: u64
+    pub tid: u32
+    pub event_handle: u64
+    pub apc_routine_va: u64
+    pub apc_context: u64
+    pub completion_modes: u8
+}
+
+/// Return `true` iff `nt_status` is a success or informational NTSTATUS (`< 0x8000_0000`).
+pub fn is_io_success_ntstatus(nt_status: u32) -> bool {
+    nt_status < 0x8000_0000u32
+}
+
+/// Return `true` iff a completion port packet should be emitted for `desc`
+/// given `(nt_status, synchronous)`.
+pub fn should_post_completion_port(
+    desc: NativeCompletionDesc,
+    nt_status: u32,
+    synchronous: bool,
+) -> bool {
+    if desc.apc_routine_va != 0u64 || desc.apc_context == 0u64 {
+        return false
+    }
+    if synchronous
+        && is_io_success_ntstatus(nt_status)
+        && (desc.completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0u8
+    {
+        return false
+    }
+    true
+}
+
+/// Write `IO_STATUS_BLOCK` (`Information` at `+8`, then `Status` `u32` at `+0`
+/// preserving upper 4 bytes of the status union, release-ordered) if writable.
+pub fn write_iosb(
+    iosb_va: u64,
+    nt_status: u32,
+    bytes: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !guest_accessible(iosb_va, 16u64, true) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(iosb_va + 8u64, bytes)
+    port_guest_mem.GuestMemSys.wr_rel_u32(iosb_va, nt_status)
+    true
+}
+
+/// Deliver a native `IO_STATUS_BLOCK` completion (write IOSB, then queue APC
+/// or post IOCP and signal event via `Kernel32BHost`).
+pub fn deliver_native_completion(
+    desc: NativeCompletionDesc,
+    file_handle: u64,
+    nt_status: u32,
+    bytes: u64,
+    synchronous: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !write_iosb(desc.iosb_va, nt_status, bytes) {
+        return false
+    }
+    if desc.apc_routine_va != 0u64 {
+        Kernel32BHost.queue_native_apc(desc.tid, desc.apc_routine_va, desc.apc_context, desc.iosb_va, 0u64)
+    } else if should_post_completion_port(desc, nt_status, synchronous) {
+        Kernel32BHost.post_io_completion(file_handle, nt_status.to_u64(), bytes, desc.apc_context)
+    }
+    if desc.event_handle != 0u64 {
+        let _ = Kernel32BHost.signal_event(desc.event_handle)
+    } else if (desc.completion_modes & FILE_SKIP_SET_EVENT_ON_HANDLE) == 0u8 {
+        let _ = Kernel32BHost.signal_file_event(file_handle)
+    }
+    true
+}

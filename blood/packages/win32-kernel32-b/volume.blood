@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file.rs and
+// crates/win32-rt/src/kernel32/file/volume.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/{file,volume}.c,
+// dlls/ntdll/unix/file.c, include/winbase.h, and include/winerror.h.
+// Copyright 1993 Erik Bos and John Burton, 1996, 2004 Alexandre Julliard,
+// 1999 Petr Tomasek, 2000 Andreas Mohr, 2003 Eric Pouech, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Drive, logical-drive-string, disk-space, and volume-information exports
+/// (`file.rs`): `GetDiskFreeSpaceExA`, `GetDriveTypeA`, `GetDriveTypeW`,
+/// `GetLogicalDrives`, `GetLogicalDriveStringsA`, `GetLogicalDriveStringsW`,
+/// `GetVolumePathNameA`, `GetVolumePathNameW`,
+/// `GetVolumeNameForVolumeMountPointW`, `GetVolumeInformationW`,
+/// `GetVolumeInformationA`, and `GetVolumeInformationByHandleW`.
+namespace win32_kernel32_b
+
+priv fn configured_drives() -> u32 needs { Kernel32BHost } {
+    let mask: u32 = 1u32 << 2u32 // C: always present
+    let mounts = Kernel32BHost.list_mounts()
+    for i in 0u64..mounts.len() {
+        let p = mounts[i]
+        if p.len() >= 2u64 && p.byte(1) == 58u8 {
+            let up = ascii_upper_byte(p.byte(0))
+            if up >= 65u8 && up <= 90u8 {
+                mask = mask | (1u32 << (up - 65u8).to_u32())
+            }
+        }
+    }
+    mask
+}
+
+/// `kernel32!GetLogicalDrives` (`file.rs:5883`).
+pub fn get_logical_drives() -> u32 needs { Kernel32BHost } {
+    configured_drives() | Kernel32BHost.dos_drive_mask()
+}
+
+/// Compute Win32 `DRIVE_*` classification for a normalized root/path string.
+pub fn drive_type_of_str(name: str) -> u32 needs { Kernel32BHost } {
+    let cwd = Kernel32BHost.cwd()
+    let norm = absolute_win_path(name, cwd)
+    let full = Kernel32BHost.dos_target(norm)
+    if Kernel32BHost.is_removable(full) {
+        return DRIVE_REMOVABLE
+    }
+    if full.len() >= 2u64 && full.byte(1) == 58u8 && is_ascii_alpha(full.byte(0)) {
+        let bit = 1u32 << (ascii_upper_byte(full.byte(0)) - 65u8).to_u32()
+        if (get_logical_drives() & bit) == 0u32 {
+            return DRIVE_NO_ROOT_DIR
+        }
+    }
+    DRIVE_FIXED
+}
+
+/// `kernel32!GetDriveTypeW` (`file.rs:5875`).
+pub fn get_drive_type_w(
+    root_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if root_va == 0u64 {
+        return drive_type_of_str(Kernel32BHost.cwd())
+    }
+    let .Ok(units) = (try read_guest_wide_units(root_va, MAX_GUEST_PATH_UNITS)) else {
+        return DRIVE_UNKNOWN
+    }
+    drive_type_of_str(u16_units_to_str_lossy(units.view_of()))
+}
+
+/// `kernel32!GetDriveTypeA` (`file.rs:5879`).
+pub fn get_drive_type_a(
+    root_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if root_va == 0u64 {
+        return drive_type_of_str(Kernel32BHost.cwd())
+    }
+    let .Ok(raw) = (try read_guest_ansi_bytes(root_va, MAX_GUEST_PATH_UNITS)) else {
+        return DRIVE_UNKNOWN
+    }
+    drive_type_of_str(bytes_to_str_lossy(raw.view_of()))
+}
+
+/// `kernel32!GetLogicalDriveStringsW` (`file.rs:5912`).
+pub fn get_logical_drive_strings_w(
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let mask = get_logical_drives()
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u32..26u32 {
+        if (mask & (1u32 << i)) != 0u32 {
+            let letter = (65u32 + i).to_u8()
+            bytes.push(letter)
+            bytes.push(0u8)
+            bytes.push(58u8) // ':'
+            bytes.push(0u8)
+            bytes.push(92u8) // '\\'
+            bytes.push(0u8)
+            bytes.push(0u8)
+            bytes.push(0u8)
+        }
+    }
+    let chars_no_final = (bytes.len() / 2u64).to_u32()
+    bytes.push(0u8)
+    bytes.push(0u8)
+    let total_chars = (bytes.len() / 2u64).to_u32()
+    if buf_va == 0u64 || buf_len < total_chars {
+        return total_chars
+    }
+    if !guest_accessible(buf_va, bytes.len(), true) {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
+    port_guest_mem.GuestMemSys.write_from(buf_va, bytes.view_of(), bytes.len())
+    chars_no_final
+}
+
+/// `kernel32!GetLogicalDriveStringsA` (`file.rs:5931`).
+pub fn get_logical_drive_strings_a(
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let mask = get_logical_drives()
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u32..26u32 {
+        if (mask & (1u32 << i)) != 0u32 {
+            bytes.push((65u32 + i).to_u8())
+            bytes.push(58u8) // ':'
+            bytes.push(92u8) // '\\'
+            bytes.push(0u8)
+        }
+    }
+    let chars_no_final = bytes.len().to_u32()
+    bytes.push(0u8)
+    let total_chars = bytes.len().to_u32()
+    if buf_va == 0u64 || buf_len < total_chars {
+        return total_chars
+    }
+    if !guest_accessible(buf_va, bytes.len(), true) {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
+    port_guest_mem.GuestMemSys.write_from(buf_va, bytes.view_of(), bytes.len())
+    chars_no_final
+}
+
+/// `kernel32!GetDiskFreeSpaceExA` (`file.rs:5807`).
+pub fn get_disk_free_space_ex_a(
+    dir_va: u64,
+    avail_va: u64,
+    total_va: u64,
+    free_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let dir_opt = match (try read_ansi_opt(dir_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let root = if dir_opt is .Some(d) { d } else { Kernel32BHost.cwd() }
+    if root.is_empty() {
+        return fail_bool(ERROR_PATH_NOT_FOUND)
+    }
+    let query_root = if ascii_eq_icase(root.clone(), DEFAULT_VOLUME_ROOT) {
+        "C:\\"
+    } else {
+        root
+    }
+    let space = match (try Kernel32BHost.query_disk_space(query_root)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    if avail_va != 0u64 {
+        if !guest_accessible(avail_va, 8u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u64(avail_va, space.available)
+    }
+    if total_va != 0u64 {
+        if !guest_accessible(total_va, 8u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u64(total_va, space.total)
+    }
+    if free_va != 0u64 {
+        if !guest_accessible(free_va, 8u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u64(free_va, space.free)
+    }
+    WIN32_TRUE
+}
+
+priv fn volume_root_for(win_path: str) -> str needs { Kernel32BHost } {
+    let abs = absolute_win_path(win_path, Kernel32BHost.cwd())
+    if Kernel32BHost.dos_folder_root(abs) is .Some(root) {
+        return root
+    }
+    if abs.len() >= 2u64 && abs.byte(1) == 58u8 && is_ascii_alpha(abs.byte(0)) {
+        let b = std.bytes.Bytes.with_capacity(3u64)
+        b.push_byte(ascii_upper_byte(abs.byte(0)))
+        b.push_byte(58u8)
+        b.push_byte(92u8)
+        return (try b.to_str()).ok() ?? "C:\\"
+    }
+    "C:\\"
+}
+
+/// `kernel32!GetVolumePathNameW` (`file.rs:5969`).
+pub fn get_volume_path_name_w(
+    file_name_va: u64,
+    vol_path_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if file_name_va == 0u64 || vol_path_va == 0u64 || cap == 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let name = match (try read_wide_or_empty(file_name_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let root = volume_root_for(name)
+    let needed = win32_rt_base.utf16_code_unit_len(root) + 1u64
+    if cap.to_u64() < needed {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !write_wide_buf(root, vol_path_va, cap.to_u64()).ok {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+/// `kernel32!GetVolumePathNameA` (`file.rs:5988`).
+pub fn get_volume_path_name_a(
+    file_name_va: u64,
+    vol_path_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if file_name_va == 0u64 || vol_path_va == 0u64 || cap == 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let name = match (try read_ansi_or_empty(file_name_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let root = volume_root_for(name)
+    if cap.to_u64() < (root.len() + 1u64) {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !write_ansi_buf(root, vol_path_va, cap.to_u64()).ok {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+priv fn validate_volume_root(root_in: str) -> u32 needs { Kernel32BHost } {
+    if ascii_eq_icase(root_in, DEFAULT_VOLUME_ROOT) {
+        return ERROR_SUCCESS
+    }
+    if !root_in.ends_with("\\") {
+        return ERROR_INVALID_NAME
+    }
+    let root = if root_in.starts_with("\\\\?\\") {
+        root_in[4u64..root_in.len()].clone()
+    } else {
+        root_in.clone()
+    }
+    if Kernel32BHost.dos_mount_status(root) is .Some(is_vol) {
+        return if is_vol { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+    }
+    if root.len() > 3u64 {
+        return ERROR_NOT_A_REPARSE_POINT
+    }
+    if root.len() != 3u64 || !is_ascii_alpha(root.byte(0)) || root.byte(1) != 58u8 {
+        return ERROR_INVALID_NAME
+    }
+    let bit = 1u32 << (ascii_upper_byte(root.byte(0)) - 65u8).to_u32()
+    if (get_logical_drives() & bit) == 0u32 {
+        return ERROR_FILE_NOT_FOUND
+    }
+    ERROR_SUCCESS
+}
+
+/// `kernel32!GetVolumeNameForVolumeMountPointW` (`file.rs:6006`, `volume.rs:41`).
+pub fn get_volume_name_for_volume_mount_point_w(
+    mount_point_va: u64,
+    vol_name_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if mount_point_va == 0u64 || vol_name_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let mount = match (try read_wide_or_empty(mount_point_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let ec = validate_volume_root(mount)
+    if ec != ERROR_SUCCESS {
+        return fail_bool(ec)
+    }
+    if cap.to_u64() <= DEFAULT_VOLUME_ROOT.len() {
+        return fail_bool(ERROR_FILENAME_EXCED_RANGE)
+    }
+    if !write_wide_buf(DEFAULT_VOLUME_ROOT, vol_name_va, cap.to_u64()).ok {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+priv fn active_volume_label(state: Kernel32BState) -> str needs { Kernel32BHost } {
+    if Kernel32BHost.volume_label() is .Some(lbl) {
+        return lbl
+    }
+    if state.volume_label is .Some(lbl) {
+        return lbl.clone()
+    }
+    DEFAULT_VOLUME_LABEL.clone()
+}
+
+/// `kernel32!GetVolumeInformationW` (`file.rs:6014`).
+pub fn get_volume_information_w(
+    state: Kernel32BState,
+    _root_va: u64,
+    name_va: u64,
+    name_cap: u32,
+    serial_va: u64,
+    max_comp_va: u64,
+    fs_flags_va: u64,
+    fs_name_va: u64,
+    fs_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if name_va != 0u64 {
+        let _ = write_wide_trunc(active_volume_label(state), name_va, name_cap.to_u64())
+    }
+    if serial_va != 0u64 {
+        if !guest_accessible(serial_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(serial_va, DEFAULT_VOLUME_SERIAL)
+    }
+    if max_comp_va != 0u64 {
+        if !guest_accessible(max_comp_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(max_comp_va, 255u32)
+    }
+    if fs_flags_va != 0u64 {
+        if !guest_accessible(fs_flags_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(fs_flags_va, DEFAULT_VOLUME_FS_FLAGS)
+    }
+    if fs_name_va != 0u64 {
+        let _ = write_wide_trunc("NTFS", fs_name_va, fs_cap.to_u64())
+    }
+    WIN32_TRUE
+}
+
+/// `kernel32!GetVolumeInformationA` (`file.rs:6042`).
+pub fn get_volume_information_a(
+    state: Kernel32BState,
+    _root_va: u64,
+    name_va: u64,
+    name_cap: u32,
+    serial_va: u64,
+    max_comp_va: u64,
+    fs_flags_va: u64,
+    fs_name_va: u64,
+    fs_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if name_va != 0u64 && name_cap > 0u32 {
+        let _ = write_ansi_buf(active_volume_label(state), name_va, name_cap.to_u64())
+    }
+    if serial_va != 0u64 {
+        if !guest_accessible(serial_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(serial_va, DEFAULT_VOLUME_SERIAL)
+    }
+    if max_comp_va != 0u64 {
+        if !guest_accessible(max_comp_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(max_comp_va, 255u32)
+    }
+    if fs_flags_va != 0u64 {
+        if !guest_accessible(fs_flags_va, 4u64, true) { return fail_bool(ERROR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(fs_flags_va, DEFAULT_VOLUME_FS_FLAGS)
+    }
+    if fs_name_va != 0u64 && fs_cap > 0u32 {
+        let _ = write_ansi_buf("NTFS", fs_name_va, fs_cap.to_u64())
+    }
+    WIN32_TRUE
+}
+
+/// `kernel32!GetVolumeInformationByHandleW` (`file.rs:6070`).
+pub fn get_volume_information_by_handle_w(
+    state: Kernel32BState,
+    file_handle: u64,
+    name_va: u64,
+    name_cap: u32,
+    serial_va: u64,
+    max_comp_va: u64,
+    fs_flags_va: u64,
+    fs_name_va: u64,
+    fs_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if file_handle == 0u64 || file_handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    get_volume_information_w(
+        state,
+        0u64,
+        name_va,
+        name_cap,
+        serial_va,
+        max_comp_va,
+        fs_flags_va,
+        fs_name_va,
+        fs_cap,
+    )
+}

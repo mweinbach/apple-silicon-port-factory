@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/response622.rs.
+// Copyright Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Pure handle- and path-eligibility checks for restricted synchronous caller-
+/// opened guest response files (`file/response622.rs`, used by `wer`).
+///
+/// The actual OS-level `openat(O_NOFOLLOW)` / `fstatat` / inode pinning stays
+/// in the host runner; this module captures the exact guest-visible acceptance
+/// rules so callers in Blood (`win32-wer`) can validate before writing.
+namespace win32_kernel32_b
+
+priv const RESPONSE_WRITE_ACCESS: u32 = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA
+
+/// Validate that an open `OpenFileInfo` qualifies as a synchronous, writable,
+/// non-protected regular disk file (`response622.rs::check_file_object`).
+pub fn check_response_file_object(info: OpenFileInfo) -> u32 {
+    match info.kind {
+        .Disk => {}
+        .Dir => { return ERROR_ACCESS_DENIED }
+        .Device => { return ERROR_INVALID_FUNCTION }
+        .Console => { return ERROR_INVALID_HANDLE }
+        .Pipe => { return ERROR_INVALID_HANDLE }
+        .Null => { return ERROR_INVALID_HANDLE }
+    }
+    if (info.flags & FILE_FLAG_OVERLAPPED) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (info.access & RESPONSE_WRITE_ACCESS) == 0u32 {
+        return ERROR_ACCESS_DENIED
+    }
+    if info.protected_native || !info.is_regular {
+        return ERROR_ACCESS_DENIED
+    }
+    ERROR_SUCCESS
+}
+
+/// Validate that `win_path` is a canonical fixed-drive absolute path suitable
+/// for a caller-opened response file (`response622.rs::verify_location` rules).
+pub fn check_response_file_path(
+    win_path: str,
+    cwd_win: str,
+) -> u32 needs { Kernel32BHost } {
+    if win_path.is_empty()
+        || win_path.contains("%")
+        || is_sep(win_path.byte(win_path.len() - 1u64))
+        || is_local_device_name(win_path)
+        || is_unc_path(win_path)
+        || is_volume_guid_path(win_path)
+    {
+        return ERROR_ACCESS_DENIED
+    }
+    if win_path.len() < 3u64
+        || !is_ascii_alpha(win_path.byte(0))
+        || win_path.byte(1) != 58u8
+        || win_path.byte(2) != 92u8
+    {
+        return ERROR_ACCESS_DENIED
+    }
+    let tail = win_path[2u64..win_path.len()]
+    if find_byte(tail, 58u8).is_some()
+        || find_byte(tail, 63u8).is_some()
+        || find_byte(tail, 42u8).is_some()
+    {
+        return ERROR_ACCESS_DENIED
+    }
+    let abs = absolute_win_path(win_path, cwd_win)
+    if !ascii_eq_icase(abs, win_path) {
+        return ERROR_ACCESS_DENIED
+    }
+    let target = Kernel32BHost.dos_target(win_path)
+    if !ascii_eq_icase(target, win_path) {
+        return ERROR_ACCESS_DENIED
+    }
+    if Kernel32BHost.is_removable(win_path) {
+        return ERROR_ACCESS_DENIED
+    }
+    ERROR_SUCCESS
+}

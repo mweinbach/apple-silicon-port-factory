@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file.rs.
+// Selected search and change-notification routines adapted from Wine 12.0-rc2
+// dlls/{kernel32,kernelbase}/file.c.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Directory-search and change-notification exports (`file.rs`):
+/// `FindFirstFileExA`, `FindFirstChangeNotificationA`,
+/// `FindFirstChangeNotificationW`, `FindNextChangeNotification`, and
+/// `FindCloseChangeNotification`.
+namespace win32_kernel32_b
+
+priv const WIN32_FIND_DATAA_SIZE: u64 = 320u64
+
+priv fn write_filetime(addr: u64, ft: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, low_u32(ft))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, low_u32(ft >> 32u64))
+}
+
+/// Format a `FindEntryInfo` into a 320-byte Win32 `WIN32_FIND_DATAA` buffer
+/// (`file.rs:6202`).
+pub fn fill_find_data_a(
+    entry: FindEntryInfo,
+    out_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if !guest_accessible(out_va, WIN32_FIND_DATAA_SIZE, true) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.zero(out_va, WIN32_FIND_DATAA_SIZE)
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 0u64, entry.attrs)
+    write_filetime(out_va + 4u64, entry.create_ft)
+    write_filetime(out_va + 12u64, entry.access_ft)
+    write_filetime(out_va + 20u64, entry.write_ft)
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 28u64, low_u32(entry.size >> 32u64))
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 32u64, low_u32(entry.size))
+    if (entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 36u64, IO_REPARSE_SYMLINK)
+    }
+    let _ = write_ansi_trunc(entry.name, out_va + 44u64, 260u64)
+    true
+}
+
+/// `kernel32!FindFirstFileExA` (`file.rs:6250`).
+pub fn find_first_file_ex_a(
+    pattern_va: u64,
+    level: u32,
+    out_va: u64,
+    search_op: u32,
+    filter_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let pattern = match (try read_ansi_or_empty(pattern_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_handle(e.code, INVALID_HANDLE_VALUE) }
+    }
+    if level > 1u32 || out_va == 0u64 || search_op > 1u32 || filter_va != 0u64 || (flags & bnot32(7u32)) != 0u32 {
+        return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    if !guest_accessible(out_va, WIN32_FIND_DATAA_SIZE, true) {
+        return fail_handle(ERROR_NOACCESS, INVALID_HANDLE_VALUE)
+    }
+    if pattern.is_empty() {
+        return fail_handle(ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE)
+    }
+    match (try Kernel32BHost.find_first_file_ex_a(pattern, level, search_op, flags)) {
+        .Ok(res) => {
+            if !fill_find_data_a(res.first, out_va) {
+                let _ = Kernel32BHost.close_handle(res.handle)
+                return fail_handle(ERROR_NOACCESS, INVALID_HANDLE_VALUE)
+            }
+            res.handle
+        }
+        .Err(e) => fail_handle(e.code, INVALID_HANDLE_VALUE)
+    }
+}
+
+priv fn find_first_change_notif_inner(
+    raw_path: str,
+    watch_subtree: i32,
+    filter: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if filter == 0u32 {
+        return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    let cwd = Kernel32BHost.cwd()
+    let abs = absolute_win_path(raw_path, cwd)
+    match (try Kernel32BHost.find_first_change_notification(abs, watch_subtree != 0i32, filter)) {
+        .Ok(h) => h
+        .Err(e) => fail_handle(e.code, INVALID_HANDLE_VALUE)
+    }
+}
+
+/// `kernel32!FindFirstChangeNotificationW` (`file.rs:7534`).
+pub fn find_first_change_notification_w(
+    path_va: u64,
+    watch_subtree: i32,
+    filter: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if path_va == 0u64 || filter == 0u32 {
+        return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    let path = match (try read_wide_or_empty(path_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_handle(e.code, INVALID_HANDLE_VALUE) }
+    }
+    find_first_change_notif_inner(path, watch_subtree, filter)
+}
+
+/// `kernel32!FindFirstChangeNotificationA` (`file.rs:7562`).
+pub fn find_first_change_notification_a(
+    path_va: u64,
+    watch_subtree: i32,
+    filter: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if path_va == 0u64 {
+        return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    if filter == 0u32 {
+        return fail_handle(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE)
+    }
+    let path = match (try read_ansi_or_empty(path_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_handle(e.code, INVALID_HANDLE_VALUE) }
+    }
+    find_first_change_notif_inner(path, watch_subtree, filter)
+}
+
+/// `kernel32!FindNextChangeNotification` (`file.rs:7571`).
+pub fn find_next_change_notification(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    match (try Kernel32BHost.find_next_change_notification(handle)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+/// `kernel32!FindCloseChangeNotification` (`file.rs:7581`).
+pub fn find_close_change_notification(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    match (try Kernel32BHost.find_close_change_notification(handle)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}

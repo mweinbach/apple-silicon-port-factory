@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit tests in crates/win32-rt/src/kernel32/{file.rs,legacy_ext.rs,
+// nls_more.rs} and crates/win32-rt/src/kernel32/file/{pattern,pending,ranges,copy}.rs.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2003 Eric Pouech, 2008 Jeff Zaroyko, the Wine project authors, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_kernel32_b` (slot `0x21`, 84 exports).
+namespace win32_kernel32_b
+
+priv const TEST_ARENA_BYTES: u64 = 16_384u64
+priv const MOCK_DISK_H: u64 = 0x104u64
+priv const MOCK_DISK_DST_H: u64 = 0x108u64
+priv const MOCK_DISK_RO_H: u64 = 0x10Cu64
+priv const MOCK_DISK_SAME_H: u64 = 0x110u64
+priv const MOCK_DEV_H: u64 = 0x114u64
+priv const MOCK_PIPE_MSG_H: u64 = 0x118u64
+priv const MOCK_PIPE_BYTE_H: u64 = 0x11Cu64
+priv const MOCK_PIPE_NOWAIT_H: u64 = 0x120u64
+priv const MOCK_PIPE_BUSY_H: u64 = 0x124u64
+priv const MOCK_CONSOLE_H: u64 = 0x128u64
+priv const MOCK_MAP_RW_H: u64 = 0x12Cu64
+priv const MOCK_MAP_RO_H: u64 = 0x130u64
+priv const MOCK_EVLOG_H: u64 = 0x134u64
+priv const MOCK_CHILD_PROC_H: u64 = 0x138u64
+priv const MOCK_FIND_H: u64 = 0x13Cu64
+priv const MOCK_WATCH_H: u64 = 0x140u64
+priv const MOCK_CB_CONT: u64 = 0x0040_1000u64
+priv const MOCK_CB_CANCEL: u64 = 0x0040_1010u64
+priv const MOCK_CB_STOP: u64 = 0x0040_1020u64
+priv const MOCK_CB_QUIET: u64 = 0x0040_1030u64
+priv const MOCK_CB_PAUSE: u64 = 0x0040_1040u64
+priv const MOCK_CB_CTRL_A: u64 = 0x0040_2000u64
+priv const MOCK_CB_CTRL_B: u64 = 0x0040_2010u64
+priv const MOCK_BAD_PTR: u64 = 0x0000_0000_0000_0001u64
+priv const MOCK_SRC_LEN: u64 = 65_547u64 // 64 KiB + 11 bytes (2 chunks)
+// 2024-06-15 12:34:56 UTC in 100-ns FILETIME ticks since 1601-01-01.
+priv const MOCK_FILETIME: u64 = 133_629_284_960_000_000u64
+
+priv struct MockLog {
+    calls: Vec<str>
+    std_out: u64
+    console_attached: bool
+    title_len: u64
+    copy_removed_dst: bool
+    copy_removed_src: bool
+    copy_bytes_written: u64
+    copy_chunks: u64
+    copy_msg_kinds: Vec<u32>
+    copy_legacy_reasons: Vec<u64>
+    ctrl_seen: Vec<u64>
+    apc_count: u64
+    apc_last_err: u32
+    apc_last_bytes: u32
+    no_default_cwd: bool
+    safe_search: bool
+    closed_handles: Vec<u64>
+    last_create_flags: u32
+    last_dir: str
+    last_attrs: u32
+    last_renamed: str
+    last_synced: str
+    cross_device_rename: bool
+    last_identity_delete: bool
+    last_unmapped: u64
+    last_map_prot: u32
+    last_map_cow: bool
+    last_map_align: u64
+    verify_fail_after_first: bool
+    verify_count: u64
+    transact_pending: bool
+    file_write_time: u64
+}
+
+priv fn new_mock_log() -> std.sync.Shared<std.sync.Mutex<MockLog>> {
+    let m = MockLog {
+        calls: Vec.new()
+        std_out: 0x14u64
+        console_attached: false
+        title_len: 0u64
+        copy_removed_dst: false
+        copy_removed_src: false
+        copy_bytes_written: 0u64
+        copy_chunks: 0u64
+        copy_msg_kinds: Vec.new()
+        copy_legacy_reasons: Vec.new()
+        ctrl_seen: Vec.new()
+        apc_count: 0u64
+        apc_last_err: 0u32
+        apc_last_bytes: 0u32
+        no_default_cwd: false
+        safe_search: false
+        closed_handles: Vec.new()
+        last_create_flags: 0u32
+        last_dir: ""
+        last_attrs: 0u32
+        last_renamed: ""
+        last_synced: ""
+        cross_device_rename: false
+        last_identity_delete: false
+        last_unmapped: 0u64
+        last_map_prot: 0u32
+        last_map_cow: false
+        last_map_align: 0u64
+        verify_fail_after_first: false
+        verify_count: 0u64
+        transact_pending: false
+        file_write_time: MOCK_FILETIME
+    }
+    std.sync.Shared.new(std.sync.Mutex.new(move m))
+}
+
+priv layer MockK32BHost(
+    move log: std.sync.Shared<std.sync.Mutex<MockLog>>,
+): Kernel32BHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr == MOCK_BAD_PTR { return false }
+        checked_va_span(addr, len)
+    }
+    fn is_callable(va: u64) -> bool {
+        va == MOCK_CB_CONT
+            || va == MOCK_CB_CANCEL
+            || va == MOCK_CB_STOP
+            || va == MOCK_CB_QUIET
+            || va == MOCK_CB_PAUSE
+            || va == MOCK_CB_CTRL_A
+            || va == MOCK_CB_CTRL_B
+    }
+    fn call_guest1(fn_va: u64, a0: u64) -> u64 fails { HostWin32Error } {
+        log.with_mutex { mut l =>
+            l.ctrl_seen.push(fn_va | a0)
+        }
+        if fn_va == MOCK_CB_CTRL_B { 1u64 } else { 0u64 }
+    }
+    fn call_guest2(fn_va: u64, msg_va: u64, _ctx: u64) -> u64 fails { HostWin32Error } {
+        let kind: u32 = if msg_va != 0u64 {
+            port_guest_mem.GuestMemSys.rd_u32(msg_va)
+        } else {
+            0u32
+        }
+        let action: u64 = log.with_mutex { mut l =>
+            l.copy_msg_kinds.push(kind)
+            if kind == 2u32 {
+                if fn_va == MOCK_CB_CANCEL { 1u64 }
+                else if fn_va == MOCK_CB_STOP { 2u64 }
+                else if fn_va == MOCK_CB_QUIET { 3u64 }
+                else if fn_va == MOCK_CB_PAUSE { 4u64 }
+                else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        action
+    }
+    fn call_guest9(
+        fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, reason: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> u64 fails { HostWin32Error } {
+        let action: u64 = log.with_mutex { mut l =>
+            l.copy_legacy_reasons.push(reason)
+            if reason == 0u64 {
+                if fn_va == MOCK_CB_CANCEL { 0xAABB_CCDD_0000_0001u64 }
+                else if fn_va == MOCK_CB_STOP { 0xAABB_CCDD_0000_0002u64 }
+                else if fn_va == MOCK_CB_QUIET { 0xAABB_CCDD_0000_0003u64 }
+                else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        action
+    }
+
+    fn current_process_id() -> u32 { 4242u32 }
+    fn current_thread_id() -> u32 { 77u32 }
+    fn check_vm_process_handle(proc_handle: u64, allow_null: bool) fails { HostWin32Error } {
+        if proc_handle == CURRENT_PROCESS_HANDLE || (allow_null && proc_handle == 0u64) { return }
+        if proc_handle == MOCK_CHILD_PROC_H { fail HostWin32Error { code: ERROR_ACCESS_DENIED } }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn get_env(name: str) -> Option<str> {
+        if name == "NoDefaultCurrentDirectoryInExePath" {
+            let set = log.with_mutex { l => l.no_default_cwd }
+            return if set { .Some("1") } else { .None }
+        }
+        if name == "PATH" { return .Some("D:\\bin;") }
+        .None
+    }
+    fn cwd() -> str { "C:\\work" }
+    fn exe_path() -> Option<str> { .Some("C:\\app\\demo.exe") }
+    fn temp_dir() -> str fails { HostWin32Error } { "C:\\Temp\\" }
+    fn search_path_safe_mode() -> bool { log.with_mutex { l => l.safe_search } }
+    fn list_mounts() -> Vec<str> { ["C:\\", "D:\\", "E:\\"] }
+    fn is_removable(win_path: str) -> bool { ascii_starts_with_icase(win_path, "E:\\") }
+    fn dos_drive_mask() -> u32 { 1u32 << 16u32 } // Q:
+    fn dos_mount_status(root: str) -> Option<bool> {
+        if ascii_starts_with_icase(root, "Q:") { return .Some(false) }
+        if ascii_eq_icase(root, "C:\\mnt\\") { return .Some(true) }
+        .None
+    }
+    fn dos_target(win_path: str) -> str { win_path.clone() }
+    fn dos_folder_root(abs_win_path: str) -> Option<str> {
+        if ascii_starts_with_icase(abs_win_path, "C:\\mnt\\") { return .Some("C:\\mnt\\") }
+        .None
+    }
+    fn volume_label() -> Option<str> { .Some("GameDisk") }
+    fn query_disk_space(root: str) -> DiskSpaceInfo fails { HostWin32Error } {
+        if ascii_starts_with_icase(root, "Z:") {
+            fail HostWin32Error { code: ERROR_PATH_NOT_FOUND }
+        }
+        DiskSpaceInfo { available: 1000u64, total: 4000u64, free: 1500u64 }
+    }
+
+    fn set_std_handle(which: u32, handle: u64) -> u64 fails { HostWin32Error } {
+        if which != STD_OUTPUT_HANDLE { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        let prev = log.with_mutex { mut l =>
+            let p = l.std_out
+            l.std_out = handle
+            p
+        }
+        prev
+    }
+    fn is_valid_code_page(cp: u32) -> bool { cp == 0u32 || cp == 1u32 || cp == 1252u32 || cp == 65001u32 }
+    fn resolve_code_page(cp: u32) -> u32 { if cp == 0u32 || cp == 1u32 { 65001u32 } else { cp } }
+    fn console_is_attached() -> Option<bool> { .Some(log.with_mutex { l => l.console_attached }) }
+    fn console_attach_stdio() fails { HostWin32Error } {
+        log.with_mutex { mut l => l.console_attached = true }
+    }
+    fn console_invalidate_text() {}
+    fn console_is_handle(handle: u64) -> bool { handle == MOCK_CONSOLE_H }
+    fn console_input_count(handle: u64) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_CONSOLE_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        5u32
+    }
+    fn console_get_screen_info_ex(handle: u64) -> ConsoleScreenInfo fails { HostWin32Error } {
+        if handle != MOCK_CONSOLE_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        let colors: [u32; 16] = [0u32; 16]
+        colors[15] = 0x00FF_FFFFu32
+        ConsoleScreenInfo {
+            width: 80i16
+            height: 25i16
+            cursor_x: 99i16 // intentionally >= width to test clamp to 79
+            cursor_y: 3i16
+            attributes: 0x07u16
+            win_left: 0i16
+            win_top: 0i16
+            win_right: 79i16
+            win_bottom: 24i16
+            max_width: 80i16
+            max_height: 25i16
+            popup_attributes: 0xF5u16
+            fullscreen: 1i32 // output always clears to 0
+            colors
+        }
+    }
+    fn console_set_screen_info_ex(handle: u64, _info: ConsoleScreenInfo) fails { HostWin32Error } {
+        if handle != MOCK_CONSOLE_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+    fn console_set_current_font_ex(handle: u64, info: ConsoleFontInfo) fails { HostWin32Error } {
+        if handle != MOCK_CONSOLE_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        if info.font_weight == 999u32 { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    }
+    fn console_set_title(units: [u16]) fails { HostWin32Error } {
+        log.with_mutex { mut l => l.title_len = units.len() }
+    }
+    fn console_ctrl_handlers() -> Option<Vec<u64>> { .None }
+    fn console_ignore_ctrl_c() -> Option<bool> { .None }
+    fn is_last_console_event_active() -> bool { false }
+
+    fn close_handle(handle: u64) -> bool {
+        log.with_mutex { mut l => l.closed_handles.push(handle) }
+        handle != 0xDEADu64
+    }
+    fn has_completion_binding(handle: u64) -> bool { handle == MOCK_DISK_H }
+    fn set_completion_modes(handle: u64, _flags: u8) -> bool { handle == MOCK_DISK_H }
+    fn signal_event(_handle: u64) -> bool { true }
+    fn signal_file_event(_handle: u64) -> bool { true }
+    fn queue_native_apc(_tid: u32, _routine_va: u64, _a0: u64, _a1: u64, _a2: u64) {}
+    fn queue_io_completion_apc(_tid: u32, _routine_va: u64, err_code: u32, bytes: u32, _ov_va: u64) {
+        log.with_mutex { mut l =>
+            l.apc_count += 1u64
+            l.apc_last_err = err_code
+            l.apc_last_bytes = bytes
+        }
+    }
+    fn post_io_completion(_handle: u64, _nt_status: u64, _bytes: u64, _key_or_ov: u64) {}
+
+    fn create_file(
+        win_path: str, _access: u32, _share: u32, _sec_va: u64,
+        _disposition: u32, flags: u32, _template_handle: u64,
+    ) -> CreatedHandle fails { HostWin32Error } {
+        log.with_mutex { mut l => l.last_create_flags = flags }
+        if ascii_eq_icase(win_path, "C:\\copy\\src.bin") {
+            return CreatedHandle { handle: MOCK_DISK_H, already_exists: false }
+        }
+        if ascii_eq_icase(win_path, "C:\\copy\\dst.bin") {
+            return CreatedHandle { handle: MOCK_DISK_DST_H, already_exists: false }
+        }
+        if ascii_eq_icase(win_path, "C:\\copy\\ro.bin") {
+            return CreatedHandle { handle: MOCK_DISK_RO_H, already_exists: true }
+        }
+        if ascii_eq_icase(win_path, "C:\\copy\\same.bin") {
+            return CreatedHandle { handle: MOCK_DISK_SAME_H, already_exists: true }
+        }
+        if ascii_eq_icase(win_path, "C:\\work\\hello.txt")
+            || ascii_eq_icase(win_path, "C:\\work\\new.txt")
+            || ascii_eq_icase(win_path, "C:\\copy\\backup.bin")
+        {
+            return CreatedHandle { handle: MOCK_DISK_DST_H, already_exists: false }
+        }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn read_file(handle: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_DISK_H && handle != MOCK_DISK_DST_H {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        let n = if count > 3u32 { 3u32 } else { count }
+        for i in 0u32..n {
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + i.to_u64(), 65u8 + i.to_u8())
+        }
+        n
+    }
+    fn write_file(handle: u64, _buf_va: u64, count: u32) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_DISK_H && handle != MOCK_DISK_DST_H && handle != MOCK_PIPE_MSG_H {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        count
+    }
+    fn read_file_at(handle: u64, offset: u64, buf_va: u64, count: u32) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_DISK_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        if offset >= 100u64 { return 0u32 } // EOF
+        let n = if count > 4u32 { 4u32 } else { count }
+        for i in 0u32..n {
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + i.to_u64(), 0x41u8 + i.to_u8())
+        }
+        n
+    }
+    fn write_file_at(handle: u64, _offset: u64, _buf_va: u64, count: u32) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_DISK_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        count
+    }
+    fn set_file_pointer(handle: u64, dist_lo: i32, _origin: u32) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_DISK_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        dist_lo.cast_unsigned()
+    }
+    fn set_end_of_file(handle: u64) fails { HostWin32Error } {
+        if handle != MOCK_DISK_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+    fn get_file_write_time(_handle: u64) -> u64 fails { HostWin32Error } {
+        log.with_mutex { l => l.file_write_time }
+    }
+    fn get_file_handle_info(handle: u64) -> OpenFileInfo fails { HostWin32Error } {
+        if handle == MOCK_DISK_H {
+            return OpenFileInfo { kind: .Disk, owner_id: 1u64, dev: 1u64, ino: 10u64, size: MOCK_SRC_LEN, access: GENERIC_READ | GENERIC_WRITE, flags: 0u32, readonly: false, is_regular: true, protected_native: false, append: false }
+        }
+        if handle == MOCK_DISK_DST_H {
+            return OpenFileInfo { kind: .Disk, owner_id: 2u64, dev: 1u64, ino: 20u64, size: 0u64, access: GENERIC_READ | GENERIC_WRITE, flags: 0u32, readonly: false, is_regular: true, protected_native: false, append: false }
+        }
+        if handle == MOCK_DISK_RO_H {
+            return OpenFileInfo { kind: .Disk, owner_id: 3u64, dev: 1u64, ino: 30u64, size: 10u64, access: GENERIC_WRITE, flags: 0u32, readonly: true, is_regular: true, protected_native: false, append: false }
+        }
+        if handle == MOCK_DISK_SAME_H {
+            return OpenFileInfo { kind: .Disk, owner_id: 4u64, dev: 1u64, ino: 10u64, size: MOCK_SRC_LEN, access: GENERIC_WRITE, flags: 0u32, readonly: false, is_regular: true, protected_native: false, append: false }
+        }
+        if handle == MOCK_DEV_H {
+            return OpenFileInfo { kind: .Device, owner_id: 5u64, dev: 0u64, ino: 0u64, size: 0u64, access: GENERIC_READ, flags: 0u32, readonly: false, is_regular: false, protected_native: false, append: false }
+        }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn get_file_win_path(handle: u64) -> str fails { HostWin32Error } {
+        if handle == MOCK_DISK_H { return "C:\\dir\\file.dat" }
+        if handle == MOCK_DISK_DST_H { return "\\\\srv\\share\\sub\\x.txt" }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn set_file_size(_handle: u64, _size: u64) fails { HostWin32Error } {}
+    fn set_file_nocache(_handle: u64) fails { HostWin32Error } {}
+    fn verify_open_file_target(_handle: u64) fails { HostWin32Error } {
+        let should_fail = log.with_mutex { mut l =>
+            l.verify_count += 1u64
+            l.verify_fail_after_first && l.verify_count > 1u64
+        }
+        if should_fail { fail HostWin32Error { code: ERROR_ACCESS_DENIED } }
+    }
+    fn copy_file_metadata_to(_src_handle: u64, _dst_handle: u64, _dst_win_path: str) fails { HostWin32Error } {}
+    fn read_file_chunk_at(_handle: u64, _offset: u64, count: u64) -> Vec<u8> fails { HostWin32Error } {
+        let out: Vec<u8> = Vec.with_capacity(count)
+        for _ in 0u64..count { out.push(0x51u8) }
+        out
+    }
+    fn write_file_chunk_at(_handle: u64, _offset: u64, data: [u8]) fails { HostWin32Error } {
+        log.with_mutex { mut l =>
+            l.copy_bytes_written += data.len()
+            l.copy_chunks += 1u64
+        }
+    }
+    fn remove_pinned_file(handle: u64) fails { HostWin32Error } {
+        log.with_mutex { mut l =>
+            if handle == MOCK_DISK_DST_H { l.copy_removed_dst = true }
+            if handle == MOCK_DISK_H { l.copy_removed_src = true }
+        }
+    }
+    fn sync_file_path(win_path: str) {
+        log.with_mutex { mut l => l.last_synced = win_path.clone() }
+    }
+
+    fn validate_unc_path(_win_path: str) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_BAD_NETPATH }
+    }
+    fn is_raw_device(_win_path: str) -> bool fails { HostWin32Error } { false }
+    fn path_exists_stat(win_path: str) -> PathStat fails { HostWin32Error } {
+        if ascii_eq_icase(win_path, "C:\\work\\hello.txt")
+            || ascii_eq_icase(win_path, "hello.txt")
+            || ascii_eq_icase(win_path, ".\\hello.txt")
+            || ascii_eq_icase(win_path, "D:\\bin\\tool.exe")
+            || ascii_eq_icase(win_path, "C:\\copy\\src.bin")
+        {
+            return PathStat { dev: 1u64, ino: 10u64, is_file: true, is_dir: false, readonly: false }
+        }
+        if ascii_eq_icase(win_path, "C:\\copy\\new.bin") {
+            return PathStat { dev: 1u64, ino: 20u64, is_file: true, is_dir: false, readonly: false }
+        }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn path_symlink_exists(win_path: str) -> bool {
+        ascii_eq_icase(win_path, "C:\\work\\hello.txt")
+            || ascii_eq_icase(win_path, "C:\\copy\\src.bin")
+            || ascii_eq_icase(win_path, "C:\\copy\\new.bin")
+            || ascii_eq_icase(win_path, "C:\\work\\existing.txt")
+    }
+    fn path_not_found_error(_win_path: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn is_protected_remove_or_rename(win_path: str) -> bool {
+        ascii_starts_with_icase(win_path, "C:\\Windows\\")
+    }
+    fn same_host_path(a_win: str, b_win: str) -> bool fails { HostWin32Error } {
+        ascii_eq_icase(a_win, b_win)
+    }
+    fn list_dir_names(win_path: str) -> Vec<str> fails { HostWin32Error } {
+        if ascii_eq_icase(win_path, "C:\\") { return ["Work", "Windows"] }
+        if ascii_eq_icase(win_path, "C:\\work\\") { return ["Hello.txt"] }
+        Vec.new()
+    }
+    fn create_directory(win_path: str, _sec_va: u64) fails { HostWin32Error } {
+        log.with_mutex { mut l => l.last_dir = win_path.clone() }
+    }
+    fn delete_file(_win_path: str) fails { HostWin32Error } {}
+    fn set_file_attributes(_win_path: str, attrs: u32) fails { HostWin32Error } {
+        log.with_mutex { mut l => l.last_attrs = attrs }
+    }
+    fn reserve_delete_check(_win_path: str) fails { HostWin32Error } {}
+    fn rename_file(_src_win: str, dst_win: str, _replace_existing: bool) fails { HostWin32Error } {
+        let xdev = log.with_mutex { mut l =>
+            l.last_renamed = dst_win.clone()
+            l.cross_device_rename
+        }
+        if xdev { fail HostWin32Error { code: ERROR_NOT_SAME_DEVICE } }
+    }
+    fn priv_move_file_identity(_old_win: str, _new_win: str, delete_on_success: bool) fails { HostWin32Error } {
+        log.with_mutex { mut l => l.last_identity_delete = delete_on_success }
+    }
+
+    fn read_file_ex(_handle: u64, _buf_va: u64, _count: u32, _ov_va: u64, _cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error } {
+        AsyncIoOutcome { pending: false, nt_status: STATUS_SUCCESS_U32, bytes: 2u32 }
+    }
+    fn write_file_ex(_handle: u64, _buf_va: u64, _count: u32, _ov_va: u64, _cb_va: u64) -> AsyncIoOutcome fails { HostWin32Error } {
+        AsyncIoOutcome { pending: true, nt_status: STATUS_PENDING_U32, bytes: 0u32 }
+    }
+    fn pipe_info(handle: u64) -> PipeInfo fails { HostWin32Error } {
+        if handle == MOCK_PIPE_MSG_H {
+            return PipeInfo { is_message_pipe: true, is_nowait: false, permit_read: true, permit_write: true, has_pending_frames: false }
+        }
+        if handle == MOCK_PIPE_BYTE_H {
+            return PipeInfo { is_message_pipe: false, is_nowait: false, permit_read: true, permit_write: true, has_pending_frames: false }
+        }
+        if handle == MOCK_PIPE_NOWAIT_H {
+            return PipeInfo { is_message_pipe: true, is_nowait: true, permit_read: true, permit_write: true, has_pending_frames: false }
+        }
+        if handle == MOCK_PIPE_BUSY_H {
+            return PipeInfo { is_message_pipe: true, is_nowait: false, permit_read: true, permit_write: true, has_pending_frames: true }
+        }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn pipe_transact_async(
+        _handle: u64, _in_va: u64, _in_size: u32, _out_va: u64, _out_size: u32,
+        _bytes_read_va: u64, _ov_va: u64,
+    ) -> TransactOutcome fails { HostWin32Error } {
+        let pend = log.with_mutex { l => l.transact_pending }
+        if pend { .Pending } else { .Completed(7u32) }
+    }
+    fn pipe_read_sync(_handle: u64, _out_va: u64, _out_size: u32) -> PipeReadResult fails { HostWin32Error } {
+        PipeReadResult { bytes: 9u32, more_data: false }
+    }
+
+    fn find_first_file_ex_a(_pattern: str, _level: u32, _op: u32, _flags: u32) -> FindFirstResult fails { HostWin32Error } {
+        FindFirstResult {
+            handle: MOCK_FIND_H
+            first: FindEntryInfo {
+                name: "EntryLink"
+                attrs: FILE_ATTRIBUTE_REPARSE_POINT
+                create_ft: 1u64
+                access_ft: 2u64
+                write_ft: 3u64
+                size: 0u64
+            }
+        }
+    }
+    fn find_first_change_notification(_abs_win_path: str, _watch_subtree: bool, _filter: u32) -> u64 fails { HostWin32Error } {
+        MOCK_WATCH_H
+    }
+    fn find_next_change_notification(handle: u64) fails { HostWin32Error } {
+        if handle != MOCK_WATCH_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+    fn find_close_change_notification(handle: u64) fails { HostWin32Error } {
+        if handle != MOCK_WATCH_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+
+    fn create_file_mapping(
+        _file_handle: u64, _desired_access: u32, _protect: u32, _max_size: u64,
+        name: Option<str>, _inherit: bool,
+    ) -> CreatedHandle fails { HostWin32Error } {
+        let exists = if name is .Some(n) { n == "Existing" } else { false }
+        CreatedHandle { handle: MOCK_MAP_RW_H, already_exists: exists }
+    }
+    fn open_file_mapping(_access: u32, _inherit: bool, name: str) -> u64 fails { HostWin32Error } {
+        if name == "Existing" { return MOCK_MAP_RW_H }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn get_mapping_info(handle: u64) -> MappingInfo fails { HostWin32Error } {
+        if handle == MOCK_MAP_RW_H { return MappingInfo { size: 0x20000u64, allows_write: true, allows_exec: true } }
+        if handle == MOCK_MAP_RO_H { return MappingInfo { size: 0x20000u64, allows_write: false, allows_exec: false } }
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    fn map_view_of_file3(
+        _handle: u64, _base_va: u64, _offset: u64, _view_len: u64,
+        page_protect: u32, copy_on_write: bool,
+        _req_low: u64, _req_high: u64, req_align: u64,
+    ) -> u64 fails { HostWin32Error } {
+        log.with_mutex { mut l =>
+            l.last_map_prot = page_protect
+            l.last_map_cow = copy_on_write
+            l.last_map_align = req_align
+        }
+        0x0000_0001_0000_0000u64
+    }
+    fn unmap_view_of_file(base_va: u64) fails { HostWin32Error } {
+        log.with_mutex { mut l => l.last_unmapped = base_va }
+    }
+
+    fn eventlog_num_records(handle: u64) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_EVLOG_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        12u32
+    }
+    fn eventlog_oldest_record(handle: u64) -> u32 fails { HostWin32Error } {
+        if handle != MOCK_EVLOG_H { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+        3u32
+    }
+    fn is_valid_locale(lcid: u32, _flags: u32) -> bool { lcid == 0x0409u32 }
+}
+
+priv fn t_write_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, enc.view_of(), enc.len())
+}
+
+priv fn t_read_ansi(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn t_read_wide(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + (i * 2u64))
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    u16_units_to_str_lossy(out.view_of())
+}
+
+priv fn t_alloc_arena() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, TEST_ARENA_BYTES, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    va
+}
+
+priv fn t_free_arena(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, TEST_ARENA_BYTES)
+}
+
+test "export registry contract count uniqueness and exclusions" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_2100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 84u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (84u64 * 16u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 84u64
+    assert reg.builtin_count() == 84u64
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)).is_err()
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        let va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_va_by_id(i) == .Some(va)
+        assert is_dispatch_va(va)
+        assert reg.resolve_name(KERNEL32_DLL, name)? == .FnPtr(va)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    // Sibling-slice exports and kernelbase-only exports must NOT appear here.
+    let excluded: Vec<str> = [
+        "BackupRead", "CallNamedPipeW", "CreateFileW", "CreateHardLinkA",
+        "CreateFileTransactedW", "DefineDosDeviceW", "FindFirstVolumeW",
+        "GetCPFileNameFromRegistry", "NlsGetCacheUpdateCount", "LZOpenFileW",
+    ]
+    for ex in excluded {
+        assert export_id_by_name(ex).is_none()
+    }
+    // Must not double-register on kernelbase.dll.
+    assert !reg.contains_direct("kernelbase.dll", .Name("GetNlsSectionName"))
+}
+
+test "dos filename mask vectors and range lock ledger" {
+    assert wildcard_match("*.", "folder")
+    assert !wildcard_match("*.", "x.log")
+    assert wildcard_match("*. ", "x.log")
+    assert wildcard_match(".*", "..")
+    assert wildcard_match("foo.*", "FOO")
+    assert wildcard_match("file?.ext", "file.ext")
+    assert wildcard_match("file?.ext", "fileA.ext")
+    assert !wildcard_match("file?.ext", "fileAB.ext")
+    assert wildcard_match("A<.txt", "a.b.txt")
+    assert wildcard_match("x>>\"*", "x")
+    assert wildcard_match("x>>\"*", "x.txt")
+    assert !wildcard_match("x>>\"*", "x234.txt")
+    assert wildcard_match("x??", "x.")
+    assert wildcard_match("*..*", "a..b")
+    assert !wildcard_match("*..*", "a.b")
+    assert wildcard_match("*.*.*", "folder")
+    assert DosMask.win32("file*.TXT", true).matches("file.TXT")
+    assert !DosMask.win32("file*.TXT", true).matches("file.txt")
+
+    // Range lock ledger + overflow rejection + FIFO waiter grant.
+    assert ByteRegion.new(0xFFFF_FFFF_FFFF_FFFFu64, 2u64).is_none()
+    let .Some(r0) = ByteRegion.new(10u64, 10u64) else { assert false; return }
+    let .Some(r_disjoint) = ByteRegion.new(50u64, 5u64) else { assert false; return }
+    let tbl = RangeLockTable.new()
+    let c1 = LockClaim { owner: 1u64, span: r0, exclusive: true }
+    let c2 = LockClaim { owner: 2u64, span: r0, exclusive: false }
+    let c3 = LockClaim { owner: 2u64, span: r_disjoint, exclusive: true }
+    assert tbl.lock_range(1u64, 2u64, c1, true, .None) == .Granted
+    // Exclusive conflicts even with same owner.
+    assert tbl.lock_range(1u64, 2u64, c1, true, .None) == .Violation
+    assert tbl.check_access(1u64, 2u64, 2u64, 12u64, 1u64, false) == ERROR_LOCK_VIOLATION
+    assert tbl.check_access(1u64, 2u64, 1u64, 12u64, 1u64, true) == ERROR_SUCCESS
+    let w = LockWaiter { claim: c2, handle: 0x10u64, tid: 7u32, tag_va: 0x200u64, sync_id: 1u64, is_blocking: false, is_native: false }
+    assert tbl.lock_range(1u64, 2u64, c2, false, .Some(w)) == .Queued
+    assert tbl.lock_range(1u64, 2u64, c3, true, .None) == .Granted
+    let .Some(ready) = tbl.unlock_range(1u64, 2u64, 1u64, r0) else { assert false; return }
+    assert ready.len() == 1u64
+    let closed = tbl.close_owner(1u64, 2u64, 2u64)
+    assert closed.canceled.is_empty()
+    assert tbl.len() == 0u64
+
+    // PendingIoTracker.
+    let pt = PendingIoTracker.new()
+    assert !pt.is_pending(7u32)
+    pt.begin_io(7u32)
+    assert pt.is_pending(7u32)
+    pt.finish_io(7u32)
+    assert !pt.is_pending(7u32)
+    let sid = pt.register_sync(7u32, 0x1000u64)
+    let got = pt.take_sync_for_cancel(7u32, 0x1000u64)
+    assert got.len() == 1u64 && got[0] == sid
+    assert pt.take_sync_for_cancel(7u32, 0u64).is_empty()
+}
+
+test "unavailable host fails closed and destroy is idempotent" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let st = Kernel32BState.new()
+        assert !st.is_destroyed()
+        let p_a = arena + 1u64
+        let p_out = arena + 257u64
+        t_write_ansi(p_a, "C:\\x")
+        t_write_wide(arena + 513u64, "C:\\x")
+
+        // CreateFile2, GetTempPath2A, SetStdHandleEx, AttachConsole fail closed.
+        let .Some(va_cf2) = export_va_by_id(export_id_by_name("CreateFile2") ?? 999u64) else { assert false; return }
+        assert dispatch_va(mut st, va_cf2, Win64Args.from_regs(arena + 513u64, GENERIC_READ.to_u64(), 0u64, 3u64, 0u64)) == .Some(INVALID_HANDLE_VALUE)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let .Some(va_tp2) = export_va_by_id(export_id_by_name("GetTempPath2A") ?? 999u64) else { assert false; return }
+        assert dispatch_va(mut st, va_tp2, Win64Args.from_regs(64u64, p_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let .Some(va_att) = export_va_by_id(export_id_by_name("AttachConsole") ?? 999u64) else { assert false; return }
+        assert dispatch_va(mut st, va_att, Win64Args.from_regs(0xFFFF_FFFFu64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let .Some(va_std) = export_va_by_id(export_id_by_name("SetStdHandleEx") ?? 999u64) else { assert false; return }
+        assert dispatch_va(mut st, va_std, Win64Args.from_regs(STD_OUTPUT_HANDLE.to_u64(), 0x20u64, p_out, 0u64, 0u64)) == .Some(0u64)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // GetNlsSectionName works purely on unaligned +1 buffers.
+        let base_va = arena + 1025u64
+        let dst_va = arena + 1281u64
+        t_write_ansi(base_va, "\\NLS\\NlsSectionSORTKEY")
+        let .Some(va_nls) = export_va_by_id(export_id_by_name("GetNlsSectionName") ?? 999u64) else { assert false; return }
+        let sp = arena + 2048u64
+        port_guest_mem.GuestMemSys.wr_u64(sp + 0x20u64, dst_va)
+        port_guest_mem.GuestMemSys.wr_u64(sp + 0x28u64, 48u64)
+        assert dispatch_va(mut st, va_nls, Win64Args.from_regs(0x409u64, 16u64, 8u64, base_va, sp)) == .Some(1u64)
+        assert t_read_ansi(dst_va) == "\\NLS\\NlsSectionSORTKEY00000409"
+
+        // SetFileApisToOEM / ANSI toggle state.
+        assert are_file_apis_ansi(st)
+        let .Some(va_oem) = export_va_by_id(export_id_by_name("SetFileApisToOEM") ?? 999u64) else { assert false; return }
+        let .Some(va_ansi) = export_va_by_id(export_id_by_name("SetFileApisToANSI") ?? 999u64) else { assert false; return }
+        assert dispatch_va(mut st, va_oem, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert !are_file_apis_ansi(st)
+        assert dispatch_va(mut st, va_ansi, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert are_file_apis_ansi(st)
+
+        // Acquire scratch slot and ensure idempotent destroy() returns .None on dispatch.
+        assert acquire_scratch_slot(mut st).is_some()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, va_nls, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+        t_free_arena(arena)
+    }
+}
+
+test "console legacy io async io and pipe transactions via mock host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let log = new_mock_log()
+        defer { log.release_mutex() }
+        let st = Kernel32BState.new()
+        provide { MockK32BHost(log.share()) } {
+            // SetStdHandleEx + invalid selector.
+            let prev_va = arena + 1u64
+            assert set_std_handle_ex(99u32, 1u64, prev_va) == 0i32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            assert set_std_handle_ex(STD_OUTPUT_HANDLE, 0x99u64, prev_va) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u64(prev_va) == 0x14u64
+
+            // AttachConsole + duplicate attach rejected + invalid PID.
+            assert attach_console(mut st, 9999u32) == 0i32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            assert attach_console(mut st, 4242u32) == 1i32
+            assert attach_console(mut st, 0xFFFF_FFFFu64.to_u32()) == 0i32
+            assert get_last_error() == ERROR_ACCESS_DENIED
+
+            // SetConsoleCP / OutputCP.
+            assert set_console_cp(mut st, 99999u32) == 0i32
+            assert set_console_cp(mut st, 1252u32) == 1i32
+            assert console_input_cp(st) == 1252u32
+            assert set_console_output_cp(mut st, 0u32) == 1i32
+            assert console_output_cp(st) == 65001u32
+
+            // GetConsoleScreenBufferInfoEx / SetConsoleScreenBufferInfoEx / Font / Title / InputEvents.
+            let cnt_va = arena + 17u64
+            assert get_number_of_console_input_events(MOCK_CONSOLE_H, cnt_va) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 5u32
+            let csbi_va = arena + 65u64
+            port_guest_mem.GuestMemSys.wr_u32(csbi_va, 92u32)
+            assert get_console_screen_buffer_info_ex(MOCK_CONSOLE_H, csbi_va) == 0i32
+            port_guest_mem.GuestMemSys.wr_u32(csbi_va, 96u32)
+            assert get_console_screen_buffer_info_ex(MOCK_CONSOLE_H, csbi_va) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u16(csbi_va + 8u64) == 79u16 // clamped
+            assert port_guest_mem.GuestMemSys.rd_u32(csbi_va + 28u64) == 0u32 // fullscreen false
+            assert set_console_screen_buffer_info_ex(MOCK_CONSOLE_H, csbi_va) == 1i32
+            port_guest_mem.GuestMemSys.wr_u32(csbi_va + 28u64, 1u32)
+            assert set_console_screen_buffer_info_ex(MOCK_CONSOLE_H, csbi_va) == 0i32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            let font_va = arena + 257u64
+            port_guest_mem.GuestMemSys.zero(font_va, 84u64)
+            port_guest_mem.GuestMemSys.wr_u32(font_va, 84u32)
+            assert set_current_console_font_ex(MOCK_CONSOLE_H, 0i32, font_va) == 1i32
+            assert set_current_console_font_ex(0xDEADu64, 0i32, font_va) == 0i32
+            let ttl_va = arena + 401u64
+            t_write_wide(ttl_va, "HelloConsole")
+            assert set_console_title_w(ttl_va) == 1i32
+            assert log.with_mutex { l => l.title_len } == 12u64
+
+            // CtrlRoutine LIFO + stop when handler returns TRUE + GenerateConsoleCtrlEvent.
+            st.console_ctrl_handlers.push(MOCK_CB_CTRL_A)
+            st.console_ctrl_handlers.push(MOCK_CB_CTRL_B)
+            assert generate_console_ctrl_event(st, 9u32, 0u32) == 0i32
+            assert generate_console_ctrl_event(st, 0u32, 4242u32) == 1i32
+            assert log.with_mutex { l => l.ctrl_seen.len() } == 1u64
+            assert ctrl_routine(st, 3u64) == 0u32
+
+            // CreateFile2 & legacy _l* / _h* / OpenFile.
+            let p_w = arena + 513u64
+            let cf2_va = arena + 641u64
+            t_write_wide(p_w, "C:\\copy\\src.bin")
+            port_guest_mem.GuestMemSys.wr_u32(cf2_va, 16u32)
+            assert create_file2(p_w, GENERIC_READ, 1u32, 3u32, cf2_va) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            port_guest_mem.GuestMemSys.wr_u32(cf2_va, 32u32)
+            port_guest_mem.GuestMemSys.wr_u32(cf2_va + 4u64, 0x0080u32)
+            port_guest_mem.GuestMemSys.wr_u32(cf2_va + 8u64, 0x0200_0000u32)
+            port_guest_mem.GuestMemSys.wr_u32(cf2_va + 12u64, 0x0001_0000u32)
+            port_guest_mem.GuestMemSys.wr_u64(cf2_va + 16u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(cf2_va + 24u64, 0u64)
+            assert create_file2(p_w, GENERIC_READ, 1u32, 3u32, cf2_va) == MOCK_DISK_H
+            assert log.with_mutex { l => l.last_create_flags } == 0x0201_0080u32
+
+            let p_a = arena + 769u64
+            t_write_ansi(p_a, "C:\\copy\\src.bin")
+            let hf = lopen(p_a, 2i32)
+            assert hf == MOCK_DISK_H.to_u32().cast_signed()
+            assert llseek(hf, 12i32, 0i32) == 12i32
+            assert hread(hf, arena + 900u64, -1i32) == -1i32
+            assert lread(hf, arena + 900u64, 4u32) == 3u32
+            assert lwrite(hf, 0u64, 0u32) == 0u32
+            assert lclose(mut st, hf) == 0i32
+
+            let ofs_va = arena + 1025u64
+            t_write_ansi(p_a, "hello.txt")
+            assert open_file(mut st, p_a, ofs_va, 0x0100u32) == 0i32 // OF_PARSE
+            assert t_read_ansi(ofs_va + 8u64) == "C:\\work\\hello.txt"
+            assert port_guest_mem.GuestMemSys.rd_u8(ofs_va + 1u64) == 1u8
+            let oh = open_file(mut st, p_a, ofs_va, 0u32)
+            assert oh == MOCK_DISK_DST_H.to_u32().cast_signed()
+            // OF_REOPEN | OF_VERIFY succeeds with same timestamp, fails after change.
+            assert open_file(mut st, 0u64, ofs_va, 0x8400u32) == MOCK_DISK_DST_H.to_u32().cast_signed()
+            log.with_mutex { mut l => l.file_write_time = MOCK_FILETIME + 60_000_000_000u64 }
+            assert open_file(mut st, 0u64, ofs_va, 0x8400u32) == -1i32
+            assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+            // ReadFileEx / WriteFileEx / SetFileCompletionNotificationModes / TransactNamedPipe.
+            let ov_va = arena + 1281u64
+            port_guest_mem.GuestMemSys.zero(ov_va, 32u64)
+            assert read_file_ex(mut st, MOCK_DISK_H, arena + 1400u64, 4u32, ov_va, MOCK_CB_CONT) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u64(ov_va + 8u64) == 4u64
+            assert log.with_mutex { l => l.apc_count } == 1u64
+            port_guest_mem.GuestMemSys.wr_u32(ov_va + 16u64, 200u32)
+            assert read_file_ex(mut st, MOCK_DISK_H, arena + 1400u64, 4u32, ov_va, MOCK_CB_CONT) == 0i32
+            assert get_last_error() == ERROR_HANDLE_EOF
+            assert write_file_ex(mut st, MOCK_DISK_H, arena + 1400u64, 3u32, ov_va, MOCK_CB_CONT) == 1i32
+            assert set_file_completion_notification_modes(mut st, MOCK_DISK_H, 0x4u8) == 0i32
+            assert set_file_completion_notification_modes(mut st, MOCK_DISK_H, 0x3u8) == 1i32
+            assert get_file_completion_modes(st, MOCK_DISK_H) == 0x3u8
+
+            let br_va = arena + 1501u64
+            assert transact_named_pipe(MOCK_PIPE_BYTE_H, arena, 1u32, arena, 1u32, br_va, 0u64) == 0i32
+            assert get_last_error() == ERROR_BAD_PIPE
+            assert transact_named_pipe(MOCK_PIPE_NOWAIT_H, arena, 1u32, arena, 1u32, br_va, 0u64) == 0i32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert transact_named_pipe(MOCK_PIPE_BUSY_H, arena, 1u32, arena, 1u32, br_va, 0u64) == 0i32
+            assert get_last_error() == ERROR_PIPE_BUSY
+            assert transact_named_pipe(MOCK_PIPE_MSG_H, arena, 1u32, arena, 1u32, br_va, 0u64) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u32(br_va) == 9u32
+            log.with_mutex { mut l => l.transact_pending = true }
+            assert transact_named_pipe(MOCK_PIPE_MSG_H, arena, 1u32, arena, 1u32, br_va, ov_va) == 0i32
+            assert get_last_error() == ERROR_IO_PENDING
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}
+
+test "copy move replace paths find volumes mappings and legacy_ext" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = t_alloc_arena()
+        let log = new_mock_log()
+        defer { log.release_mutex() }
+        let st = Kernel32BState.new()
+        provide { MockK32BHost(log.share()) } {
+            let s_w = arena + 1u64
+            let d_w = arena + 129u64
+            let s_a = arena + 257u64
+            let d_a = arena + 385u64
+            t_write_wide(s_w, "C:\\copy\\src.bin")
+            t_write_wide(d_w, "C:\\copy\\dst.bin")
+            t_write_ansi(s_a, "C:\\copy\\src.bin")
+            t_write_ansi(d_a, "C:\\copy\\dst.bin")
+
+            // CopyFileExW unsupported flags, bad callback, bad cancel, same file, RO dst.
+            assert copy_file_ex_w(mut st, s_w, d_w, 0u64, 0u64, 0u64, COPY_FILE_RESTARTABLE) == 0i32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert copy_file_ex_w(mut st, s_w, d_w, MOCK_BAD_PTR, 0u64, 0u64, 0u32) == 0i32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert copy_file_ex_w(mut st, s_w, d_w, 0u64, 0u64, MOCK_BAD_PTR, 0u32) == 0i32
+            assert get_last_error() == ERROR_NOACCESS
+            t_write_wide(arena + 513u64, "C:\\copy\\same.bin")
+            assert copy_file_ex_w(mut st, s_w, arena + 513u64, 0u64, 0u64, 0u64, 0u32) == 0i32
+            assert get_last_error() == ERROR_SHARING_VIOLATION
+
+            // CopyFileExW CONTINUE -> 2 chunks (3 legacy reasons: 1, 0, 0).
+            assert copy_file_ex_w(mut st, s_w, d_w, MOCK_CB_CONT, 0u64, 0u64, 0u32) == 1i32
+            assert log.with_mutex { l => l.copy_chunks } == 2u64
+            assert log.with_mutex { l => l.copy_bytes_written } == MOCK_SRC_LEN
+            assert log.with_mutex { l => l.copy_legacy_reasons.len() } == 3u64
+
+            // CopyFileExW CANCEL removes partial; STOP keeps partial.
+            assert copy_file_ex_w(mut st, s_w, d_w, MOCK_CB_CANCEL, 0u64, 0u64, 0u32) == 0i32
+            assert get_last_error() == ERROR_REQUEST_ABORTED
+            assert log.with_mutex { l => l.copy_removed_dst }
+            log.with_mutex { mut l => l.copy_removed_dst = false }
+            assert copy_file_ex_w(mut st, s_w, d_w, MOCK_CB_STOP, 0u64, 0u64, 0u32) == 0i32
+            assert !log.with_mutex { l => l.copy_removed_dst }
+            assert copy_file_ex_w(mut st, s_w, d_w, MOCK_CB_QUIET, 0u64, 0u64, 0u32) == 1i32
+
+            // CopyFile2 with PAUSE and bad size.
+            let cp2_va = arena + 641u64
+            port_guest_mem.GuestMemSys.wr_u32(cp2_va, 16u32)
+            assert copy_file2(mut st, s_w, d_w, cp2_va) == E_INVALIDARG
+            port_guest_mem.GuestMemSys.wr_u32(cp2_va, 32u32)
+            port_guest_mem.GuestMemSys.wr_u32(cp2_va + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(cp2_va + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(cp2_va + 16u64, MOCK_CB_PAUSE)
+            port_guest_mem.GuestMemSys.wr_u64(cp2_va + 24u64, 0u64)
+            assert copy_file2(mut st, s_w, d_w, cp2_va) == hresult_from_win32(ERROR_REQUEST_PAUSED)
+            assert log.with_mutex { l => l.copy_msg_kinds.len() } >= 2u64
+
+            // MoveFileExA DELAY_UNTIL_REBOOT, cross-device move, ReplaceFileW, SetFileAttributesA, CreateDirectoryExW.
+            assert move_file_ex_a(mut st, s_a, 0u64, MOVEFILE_DELAY_UNTIL_REBOOT) == 0i32
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert move_file_ex_a(mut st, s_a, d_a, MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_COPY_ALLOWED) == 0i32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            log.with_mutex { mut l => l.cross_device_rename = true }
+            assert move_file_a(mut st, s_a, d_a) == 1i32
+            assert log.with_mutex { l => l.copy_removed_src }
+            log.with_mutex { mut l => l.cross_device_rename = false }
+            t_write_wide(arena + 769u64, "C:\\copy\\new.bin")
+            t_write_wide(arena + 897u64, "C:\\copy\\backup.bin")
+            assert replace_file_w(mut st, s_w, arena + 769u64, arena + 897u64, REPLACEFILE_WRITE_THROUGH) == 1i32
+            assert log.with_mutex { l => l.last_synced.clone() } == "C:\\copy\\src.bin"
+            assert set_file_attributes_a(s_a, FILE_ATTRIBUTE_HIDDEN) == 1i32
+            assert create_directory_ex_w(0u64, d_w, 0u64) == 1i32
+
+            // Paths: GetFinalPathNameByHandleA, SearchPathW/A, NeedCurrentDirectoryForExePath, Long/Short, TempPath2.
+            let out_va = arena + 1025u64
+            let n_fp = get_final_path_name_by_handle_a(MOCK_DISK_H, out_va, 128u32, 0u32)
+            assert n_fp == 19u32 && t_read_ansi(out_va) == "\\\\?\\C:\\dir\\file.dat"
+            assert get_final_path_name_by_handle_a(MOCK_DISK_H, out_va, 128u32, 4u32) == 13u32
+            assert t_read_ansi(out_va) == "\\dir\\file.dat"
+            assert get_final_path_name_by_handle_a(MOCK_DISK_DST_H, out_va, 128u32, 1u32) == 0u32
+            assert get_last_error() == ERROR_PATH_NOT_FOUND
+
+            t_write_ansi(s_a, "tool")
+            t_write_ansi(d_a, ".exe")
+            let part_va = arena + 1281u64
+            assert search_path_a(0u64, s_a, d_a, 128u32, out_va, part_va) == 15u32
+            assert t_read_ansi(out_va) == "D:\\bin\\tool.exe"
+            assert port_guest_mem.GuestMemSys.rd_u64(part_va) == out_va + 7u64
+            assert need_current_directory_for_exe_path_a(s_a) == 1i32
+            log.with_mutex { mut l => l.no_default_cwd = true }
+            assert need_current_directory_for_exe_path_a(s_a) == 0i32
+            t_write_ansi(s_a, "C:\\work\\hello.txt")
+            assert get_long_path_name_a(s_a, out_va, 128u32) == 17u32
+            assert t_read_ansi(out_va) == "C:\\Work\\Hello.txt"
+            assert get_short_path_name_a(s_a, out_va, 128u32) == 17u32
+            assert get_temp_path2_a(32u32, out_va) == 8u32 && t_read_ansi(out_va) == "C:\\Temp\\"
+            assert get_temp_path2_w(32u32, out_va) == 8u32 && t_read_wide(out_va) == "C:\\Temp\\"
+
+            // FindFirstFileExA & change notifications.
+            t_write_ansi(s_a, "C:\\work\\*")
+            let fd_va = arena + 1537u64
+            assert find_first_file_ex_a(s_a, 1u32, fd_va, 0u32, 0u64, 0u32) == MOCK_FIND_H
+            assert port_guest_mem.GuestMemSys.rd_u32(fd_va) == FILE_ATTRIBUTE_REPARSE_POINT
+            assert port_guest_mem.GuestMemSys.rd_u32(fd_va + 36u64) == IO_REPARSE_SYMLINK
+            assert t_read_ansi(fd_va + 44u64) == "EntryLink"
+            assert find_first_change_notification_a(s_a, 0i32, 0u32) == INVALID_HANDLE_VALUE
+            let wh = find_first_change_notification_a(s_a, 1i32, 1u32)
+            assert wh == MOCK_WATCH_H
+            assert find_next_change_notification(wh) == 1i32
+            assert find_close_change_notification(wh) == 1i32
+
+            // Drives & volumes.
+            let mask = get_logical_drives()
+            assert (mask & (1u32 << 2u32)) != 0u32 && (mask & (1u32 << 3u32)) != 0u32
+            assert (mask & (1u32 << 4u32)) != 0u32 && (mask & (1u32 << 16u32)) != 0u32
+            assert get_logical_drive_strings_a(64u32, out_va) == 16u32
+            assert get_logical_drive_strings_w(64u32, out_va) == 16u32
+            t_write_ansi(s_a, "E:\\")
+            assert get_drive_type_a(s_a) == DRIVE_REMOVABLE
+            t_write_ansi(s_a, "Z:\\")
+            assert get_drive_type_a(s_a) == DRIVE_NO_ROOT_DIR
+            t_write_wide(s_w, "C:\\mnt\\sub\\a")
+            assert get_volume_path_name_w(s_w, out_va, 64u32) == 1i32
+            assert t_read_wide(out_va) == "C:\\mnt\\"
+            t_write_wide(s_w, "C:\\")
+            assert get_volume_name_for_volume_mount_point_w(s_w, out_va, 64u32) == 1i32
+            assert t_read_wide(out_va) == DEFAULT_VOLUME_ROOT
+            let ser_va = arena + 2001u64
+            let fs_va = arena + 2049u64
+            assert get_volume_information_by_handle_w(st, 0u64, out_va, 64u32, ser_va, 0u64, 0u64, fs_va, 32u32) == 0i32
+            assert get_volume_information_by_handle_w(st, MOCK_DISK_H, out_va, 64u32, ser_va, 0u64, 0u64, fs_va, 32u32) == 1i32
+            assert t_read_wide(out_va) == "GameDisk" && t_read_wide(fs_va) == "NTFS"
+            assert port_guest_mem.GuestMemSys.rd_u32(ser_va) == DEFAULT_VOLUME_SERIAL
+            let av_va = arena + 2101u64
+            assert get_disk_free_space_ex_a(0u64, av_va, av_va + 8u64, av_va + 16u64) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u64(av_va) == 1000u64
+
+            // File mappings & views.
+            t_write_wide(s_w, "Existing")
+            assert create_file_mapping2(INVALID_HANDLE_VALUE, 0u64, 0u32, 0x104u32, 0u32, 0x1000u64, 0u64, 0u64, 0u32) == 0u64
+            assert create_file_mapping_from_app(INVALID_HANDLE_VALUE, 0u64, PAGE_READWRITE, 0x20000u64, s_w) == MOCK_MAP_RW_H
+            assert get_last_error() == ERROR_ALREADY_EXISTS
+            assert open_file_mapping_from_app(FILE_MAP_READ, 0i32, s_w) == MOCK_MAP_RW_H
+            // Extended MEM_ADDRESS_REQUIREMENTS on MapViewOfFile3.
+            let req_va = arena + 2201u64
+            port_guest_mem.GuestMemSys.wr_u64(req_va, 0x0001_0000u64)
+            port_guest_mem.GuestMemSys.wr_u64(req_va + 8u64, 0x7FFF_FFFFu64)
+            port_guest_mem.GuestMemSys.wr_u64(req_va + 16u64, 0x0002_0000u64)
+            let ext_va = arena + 2241u64
+            port_guest_mem.GuestMemSys.wr_u64(ext_va, 1u64) // MemExtendedParameterAddressRequirements
+            port_guest_mem.GuestMemSys.wr_u64(ext_va + 8u64, req_va)
+            assert map_view_of_file3(MOCK_MAP_RO_H, 0u64, 0u64, 0u64, 0x1000u64, 0u32, PAGE_READWRITE, 0u64, 0u32) == 0u64
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert map_view_of_file3(MOCK_MAP_RO_H, 0u64, 0u64, 0u64, 0x1000u64, 0u32, PAGE_WRITECOPY, ext_va, 1u32) == 0x0000_0001_0000_0000u64
+            assert log.with_mutex { l => l.last_map_cow }
+            assert log.with_mutex { l => l.last_map_align } == 0x0002_0000u64
+            assert map_view_of_file3(MOCK_MAP_RW_H, MOCK_CHILD_PROC_H, 0u64, 0u64, 0x1000u64, 0u32, PAGE_READONLY, 0u64, 0u32) == 0u64
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert unmap_view_of_file2(0u64, 0x1000u64, 0u32) == 0i32
+            assert unmap_view_of_file_ex(0x1000u64, MEM_PRESERVE_PLACEHOLDER) == 0i32
+            assert get_last_error() == ERROR_INVALID_ADDRESS
+            assert unmap_view_of_file2(CURRENT_PROCESS_HANDLE, 0x1000u64, MEM_UNMAP_WITH_TRANSIENT_BOOST) == 1i32
+            assert log.with_mutex { l => l.last_unmapped } == 0x1000u64
+
+            // legacy_ext: ValidateLocale, EventLog, CloseSystemHandle, PrivMoveFileIdentityW.
+            assert validate_locale(0x0409u32) == 1i32
+            assert validate_locale(0xFFFF_FFFFu32) == 0i32
+            assert query_number_of_event_log_records(MOCK_EVLOG_H, ser_va) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u32(ser_va) == 12u32
+            assert query_oldest_event_log_record(MOCK_EVLOG_H, ser_va) == 1i32
+            assert port_guest_mem.GuestMemSys.rd_u32(ser_va) == 3u32
+            assert close_system_handle(mut st, MOCK_DISK_H) == 1i32
+            assert priv_move_file_identity_w(s_w, d_w, 0x100u32) == 0i32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert priv_move_file_identity_w(s_w, d_w, 0u32) == 0i32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert priv_move_file_identity_w(s_w, d_w, PRIV_ALLOW_NON_TRACKABLE | PRIV_DELETE_ON_SUCCESS) == 1i32
+            assert log.with_mutex { l => l.last_identity_delete }
+
+            // response622 helpers.
+            assert check_response_file_path("C:\\work\\out.dat", "C:\\work") == ERROR_SUCCESS
+            assert check_response_file_path("E:\\out.dat", "C:\\work") == ERROR_ACCESS_DENIED
+            assert check_response_file_path("\\\\srv\\s\\a", "C:\\work") == ERROR_ACCESS_DENIED
+        }
+        st.destroy()
+        t_free_arena(arena)
+    }
+}

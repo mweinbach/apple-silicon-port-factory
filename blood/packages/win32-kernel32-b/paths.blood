@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file.rs.
+// Selected path and search routines adapted from Wine 12.0-rc2
+// dlls/{kernel32,kernelbase}/{file,path}.c and dlls/ntdll/path.c.
+// Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Path and search exports (`file.rs`):
+/// `GetFinalPathNameByHandleA`, `SearchPathA`, `SearchPathW`,
+/// `NeedCurrentDirectoryForExePathA`, `NeedCurrentDirectoryForExePathW`,
+/// `GetLongPathNameA`, `GetShortPathNameA`, `GetShortPathNameW`,
+/// `GetTempPath2A`, and `GetTempPath2W`.
+namespace win32_kernel32_b
+
+priv const VOLUME_NAME_DOS: u32 = 0x0u32
+priv const VOLUME_NAME_GUID: u32 = 0x1u32
+priv const VOLUME_NAME_NT: u32 = 0x2u32
+priv const VOLUME_NAME_NONE: u32 = 0x4u32
+priv const FILE_NAME_OPENED: u32 = 0x8u32
+priv const MAX_PATH_WIN: u64 = 260u64
+
+priv fn format_final_path(handle: u64, flags: u32) -> str needs { Kernel32BHost } fails { HostWin32Error } {
+    let vol = flags & 0x7u32
+    let valid_vol = vol == VOLUME_NAME_DOS || vol == VOLUME_NAME_GUID || vol == VOLUME_NAME_NT || vol == VOLUME_NAME_NONE
+    if (flags & bnot32(0x7u32 | FILE_NAME_OPENED)) != 0u32 || !valid_vol {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+    }
+    let win_path = Kernel32BHost.get_file_win_path(handle)?
+    let cwd = Kernel32BHost.cwd()
+    if win_path.starts_with("\\\\") {
+        if parse_unc_body(win_path[2u64..win_path.len()].clone()) is .Some(u) {
+            if vol == VOLUME_NAME_DOS {
+                let out: str = "\\\\?\\UNC\\"
+                out.push(u.server)
+                out.push("\\")
+                out.push(u.share)
+                out.push(u.tail)
+                return out
+            }
+            if vol == VOLUME_NAME_GUID {
+                fail HostWin32Error { code: ERROR_PATH_NOT_FOUND }
+            }
+            if vol == VOLUME_NAME_NT {
+                return win32_to_nt_device_path(win_path, cwd)
+            }
+            return if u.tail.is_empty() { "\\" } else { u.tail }
+        }
+    }
+    if vol == VOLUME_NAME_DOS {
+        let out: str = "\\\\?\\"
+        out.push(win_path)
+        return out
+    }
+    if vol == VOLUME_NAME_GUID {
+        let rest_start: u64 = if win_path.len() >= 2u64 { 2u64 } else { win_path.len() }
+        while rest_start < win_path.len() && win_path.byte(rest_start) == 92u8 {
+            rest_start += 1u64
+        }
+        let out: str = DEFAULT_VOLUME_ROOT.clone()
+        out.push(win_path[rest_start..win_path.len()])
+        return out
+    }
+    if vol == VOLUME_NAME_NT {
+        return win32_to_nt_device_path(win_path, cwd)
+    }
+    if win_path.len() <= 2u64 {
+        "\\"
+    } else {
+        win_path[2u64..win_path.len()].clone()
+    }
+}
+
+/// `kernel32!GetFinalPathNameByHandleA` (`file.rs:4055`).
+pub fn get_final_path_name_by_handle_a(
+    handle: u64,
+    buf_va: u64,
+    cap: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let s = match (try format_final_path(handle, flags)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let raw = std.bytes.of_str(s)
+    let need = raw.len().to_u32()
+    if cap == 0u32 || (need + 1u32) > cap {
+        return fail_u32(ERROR_NOT_ENOUGH_MEMORY, need + 1u32)
+    }
+    if buf_va == 0u64 {
+        return fail_u32(ERROR_INVALID_PARAMETER, 0u32)
+    }
+    if !guest_accessible(buf_va, raw.len() + 1u64, true) {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(buf_va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(buf_va + raw.len(), 0u8)
+    need
+}
+
+/// Build the default Win32 `SearchPath` directory list (`file.rs:5325`).
+pub fn default_search_path() -> str needs { Kernel32BHost } {
+    let parts: Vec<str> = Vec.new()
+    if Kernel32BHost.exe_path() is .Some(exe) {
+        if rfind_sep(exe) is .Some(i) {
+            parts.push(exe[0u64..i].clone())
+        }
+    }
+    let safe = Kernel32BHost.search_path_safe_mode()
+    if !safe {
+        parts.push(".")
+    }
+    parts.push(SYSTEM_DIR_WIN.clone())
+    let sys16: str = WINDOWS_DIR_WIN.clone()
+    sys16.push("\\system")
+    parts.push(move sys16)
+    parts.push(WINDOWS_DIR_WIN.clone())
+    if safe {
+        parts.push(".")
+    }
+    if Kernel32BHost.get_env("PATH") is .Some(env_p) {
+        parts.push(move env_p)
+    }
+    std.text.join(parts, ";")
+}
+
+priv fn trim_leading_spaces(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 32u8 {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+/// Core `SearchPath` resolution shared by `SearchPathA`, `SearchPathW`, and `OpenFile`.
+pub fn search_file_path_inner(
+    paths_opt: Option<str>,
+    name: str,
+    ext_opt: Option<str>,
+) -> str needs { Kernel32BHost } fails { HostWin32Error } {
+    if trim_leading_spaces(name).is_empty() {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    let explicit = (name.len() >= 1u64 && is_sep(name.byte(0)))
+        || (name.len() >= 2u64 && name.byte(1) == 58u8)
+        || name.starts_with(".\\")
+        || name.starts_with("./")
+        || name.starts_with("..\\")
+        || name.starts_with("../")
+    let has_paths = if paths_opt is .Some(p) { !p.is_empty() } else { false }
+    let has_ext = if !explicit && has_paths {
+        find_byte(name, 46u8).is_some()
+    } else {
+        let base_start = if rfind_sep(name) is .Some(i) { i + 1u64 } else { 0u64 }
+        find_byte(name[base_start..name.len()], 46u8).is_some()
+    }
+    let ext = if has_ext { "" } else { ext_opt ?? "" }
+    let cwd = Kernel32BHost.cwd()
+    if explicit {
+        if is_unc_path(name) {
+            Kernel32BHost.validate_unc_path(name)?
+        }
+        if (try Kernel32BHost.path_exists_stat(name)).is_ok() {
+            return full_path_preserving_trailing_sep(name, cwd)
+        }
+        if !ext.is_empty() {
+            let with_ext = name.clone()
+            with_ext.push(ext)
+            if (try Kernel32BHost.path_exists_stat(with_ext)).is_ok() {
+                return full_path_preserving_trailing_sep(with_ext, cwd)
+            }
+        }
+    } else {
+        let dirs: str = if has_paths {
+            if paths_opt is .Some(p) { p.clone() } else { "" }
+        } else {
+            default_search_path()
+        }
+        let dlen = dirs.len()
+        let start: u64 = 0u64
+        while start < dlen {
+            let end = start
+            while end < dlen && dirs.byte(end) != 59u8 {
+                end += 1u64
+            }
+            let dir = dirs[start..end]
+            let cand: str = dir.clone()
+            if !dir.is_empty() && !is_sep(dir.byte(dir.len() - 1u64)) {
+                cand.push("\\")
+            }
+            cand.push(name)
+            cand.push(ext)
+            if (try Kernel32BHost.path_exists_stat(cand)).is_ok() {
+                return full_path_preserving_trailing_sep(cand, cwd)
+            }
+            start = end + 1u64
+        }
+    }
+    fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+}
+
+/// `kernel32!SearchPathW` (`file.rs:5385`).
+pub fn search_path_w(
+    paths_va: u64,
+    name_va: u64,
+    ext_va: u64,
+    cap: u32,
+    out_va: u64,
+    part_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let paths = match (try read_wide_opt(paths_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let name = match (try read_wide_or_empty(name_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let ext = match (try read_wide_opt(ext_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let full = match (try search_file_path_inner(paths, name, ext)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(full.clone())
+    if (units.len() + 1u64) > cap.to_u64() {
+        return (units.len() + 1u64).to_u32()
+    }
+    if out_va == 0u64 {
+        return fail_u32(ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let wr = write_wide_buf(full, out_va, cap.to_u64())
+    if !wr.ok {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
+    if part_va != 0u64 && guest_accessible(part_va, 8u64, true) {
+        let fp: u64 = 0u64
+        let i = units.len()
+        while i > 0u64 {
+            i -= 1u64
+            if units[i] == 92u16 {
+                if (i + 1u64) < units.len() {
+                    fp = out_va + ((i + 1u64) * 2u64)
+                }
+                break
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(part_va, fp)
+    }
+    units.len().to_u32()
+}
+
+/// `kernel32!SearchPathA` (`file.rs:5395`).
+pub fn search_path_a(
+    paths_va: u64,
+    name_va: u64,
+    ext_va: u64,
+    cap: u32,
+    out_va: u64,
+    part_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let paths = match (try read_ansi_opt(paths_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let name = match (try read_ansi_or_empty(name_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let ext = match (try read_ansi_opt(ext_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let full = match (try search_file_path_inner(paths, name, ext)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    if win32_rt_base.utf16_code_unit_len(full.clone()) >= MAX_PATH_WIN {
+        return fail_u32(ERROR_FILENAME_EXCED_RANGE, 0u32)
+    }
+    let n = full.len()
+    if cap.to_u64() <= n {
+        return (n + 1u64).to_u32()
+    }
+    if out_va == 0u64 {
+        return fail_u32(ERROR_INVALID_PARAMETER, 0u32)
+    }
+    let wr = write_ansi_buf(full.clone(), out_va, cap.to_u64())
+    if !wr.ok {
+        return fail_u32(ERROR_NOACCESS, 0u32)
+    }
+    if part_va != 0u64 && guest_accessible(part_va, 8u64, true) {
+        let idx = if rfind_byte(full, 92u8) is .Some(i) { i + 1u64 } else { 0u64 }
+        port_guest_mem.GuestMemSys.wr_u64(part_va, out_va + idx)
+    }
+    n.to_u32()
+}
+
+priv fn need_current_dir_inner(name: str) -> i32 needs { Kernel32BHost } {
+    if find_byte(name, 92u8).is_some()
+        || Kernel32BHost.get_env("NoDefaultCurrentDirectoryInExePath").is_none()
+    {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `kernel32!NeedCurrentDirectoryForExePathW` (`file.rs:5420`).
+pub fn need_current_directory_for_exe_path_w(
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if name_va == 0u64 { return WIN32_TRUE }
+    let name = match (try read_wide_or_empty(name_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    need_current_dir_inner(name)
+}
+
+/// `kernel32!NeedCurrentDirectoryForExePathA` (`file.rs:5425`).
+pub fn need_current_directory_for_exe_path_a(
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    if name_va == 0u64 { return WIN32_TRUE }
+    let name = match (try read_ansi_or_empty(name_va)) {
+        .Ok(s) => s
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    need_current_dir_inner(name)
+}
+
+priv fn is_short_8dot3_ascii(comp: str) -> bool {
+    if comp.is_empty() { return false }
+    for i in 0u64..comp.len() {
+        let b = comp.byte(i)
+        if b >= 0x80u8 || b == 32u8 || b == 58u8 || b == 42u8 || b == 63u8 {
+            return false
+        }
+    }
+    if find_byte(comp, 46u8) is .Some(d) {
+        let ext = comp[(d + 1u64)..comp.len()]
+        d >= 1u64 && d <= 8u64 && ext.len() <= 3u64 && find_byte(ext, 46u8).is_none()
+    } else {
+        comp.len() <= 8u64
+    }
+}
+
+priv fn existing_file_name(
+    name_opt: Option<str>,
+    long_form: bool,
+) -> str needs { Kernel32BHost } fails { HostWin32Error } {
+    let .Some(name) = name_opt else {
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    if name.is_empty() {
+        fail HostWin32Error { code: ERROR_PATH_NOT_FOUND }
+    }
+    let check = strip_extended_prefix(name)
+    if find_byte(check, 42u8).is_some() || find_byte(check, 63u8).is_some() {
+        fail HostWin32Error { code: ERROR_INVALID_NAME }
+    }
+    let _ = Kernel32BHost.path_exists_stat(name)?
+    if !long_form || is_unc_path(name) {
+        return name.clone()
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n = name.len()
+    while pos < n {
+        let sep_pos = pos
+        while sep_pos < n && !is_sep(name.byte(sep_pos)) {
+            sep_pos += 1u64
+        }
+        let comp = name[pos..sep_pos]
+        let has_sep = sep_pos < n
+        let spelling: Option<str> = .None
+        if is_short_8dot3_ascii(comp) && pos > 0u64 {
+            let parent_win = name[0u64..pos].clone()
+            if (try Kernel32BHost.list_dir_names(parent_win)) is .Ok(entries) {
+                for i in 0u64..entries.len() {
+                    let cand = entries[i]
+                    if cand == comp {
+                        spelling = .None
+                        break
+                    }
+                    if ascii_eq_icase(cand, comp) {
+                        spelling = .Some(cand.clone())
+                    }
+                }
+            }
+        }
+        if spelling is .Some(sp) {
+            out.push(sp)
+        } else {
+            out.push(comp)
+        }
+        if has_sep {
+            out.push(name[sep_pos..(sep_pos + 1u64)])
+            pos = sep_pos + 1u64
+        } else {
+            pos = sep_pos
+        }
+    }
+    out
+}
+
+/// `kernel32!GetLongPathNameA` (`file.rs:5575`).
+pub fn get_long_path_name_a(
+    short_va: u64,
+    buf_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let name = match (try read_ansi_opt(short_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    match (try existing_file_name(name, true)) {
+        .Ok(s) => write_ansi_buf(s, buf_va, cap.to_u64()).count.to_u32()
+        .Err(e) => fail_u32(e.code, 0u32)
+    }
+}
+
+/// `kernel32!GetShortPathNameW` (`file.rs:5578`).
+pub fn get_short_path_name_w(
+    long_va: u64,
+    buf_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let name = match (try read_wide_opt(long_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    match (try existing_file_name(name, false)) {
+        .Ok(s) => write_wide_buf(s, buf_va, cap.to_u64()).count.to_u32()
+        .Err(e) => fail_u32(e.code, 0u32)
+    }
+}
+
+/// `kernel32!GetShortPathNameA` (`file.rs:5581`).
+pub fn get_short_path_name_a(
+    long_va: u64,
+    buf_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let name = match (try read_ansi_opt(long_va)) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    match (try existing_file_name(name, false)) {
+        .Ok(s) => write_ansi_buf(s, buf_va, cap.to_u64()).count.to_u32()
+        .Err(e) => fail_u32(e.code, 0u32)
+    }
+}
+
+/// `kernel32!GetTempPath2W` (`file.rs:5663`).
+pub fn get_temp_path2_w(
+    cap: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let t = match (try Kernel32BHost.temp_dir()) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let need = win32_rt_base.utf16_code_unit_len(t.clone())
+    if (need + 1u64) > cap.to_u64() {
+        return (need + 1u64).to_u32()
+    }
+    if buf_va == 0u64 {
+        return (need + 1u64).to_u32()
+    }
+    let wr = write_wide_buf(t, buf_va, cap.to_u64())
+    if wr.ok { wr.count.to_u32() } else { fail_u32(ERROR_NOACCESS, 0u32) }
+}
+
+/// `kernel32!GetTempPath2A` (`file.rs:5667`).
+pub fn get_temp_path2_a(
+    cap: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32BHost } {
+    let t = match (try Kernel32BHost.temp_dir()) {
+        .Ok(v) => v
+        .Err(e) => { return fail_u32(e.code, 0u32) }
+    }
+    let need = t.len()
+    if (need + 1u64) > cap.to_u64() {
+        return (need + 1u64).to_u32()
+    }
+    if buf_va == 0u64 {
+        return (need + 1u64).to_u32()
+    }
+    let wr = write_ansi_buf(t, buf_va, cap.to_u64())
+    if wr.ok { wr.count.to_u32() } else { fail_u32(ERROR_NOACCESS, 0u32) }
+}
