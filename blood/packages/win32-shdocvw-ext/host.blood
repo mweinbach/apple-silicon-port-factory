@@ -237,15 +237,30 @@ pub service ShdocvwExtHost default ShdocvwExtHost.Unavailable {
     fn dde_free_data_handle(hdata: u64) -> i32
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `ShdocvwExtHost` layer used when no runtime host is wired.
-/// `is_accessible` accepts non-overflowing ranges starting at or above `MIN_USER_ADDR`
-/// so standalone `vm_alloc`-backed tests work without a full host mock; all external
-/// callbacks, OS/registry/COM/UI/VFS/DDEML hooks fail closed honestly.
-pub layer ShdocvwExtHost.Unavailable: ShdocvwExtHost {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        if len == 0u64 { return true }
-        if addr < MIN_USER_ADDR { return false }
-        checked_add64(addr, len).is_some()
+/// `is_accessible` probes each 4 KiB page via `port_guest_mem` (`probe_ld8` / `probe_st8`);
+/// all external callbacks, OS/registry/COM/UI/VFS/DDEML hooks fail closed honestly.
+pub layer ShdocvwExtHost.Unavailable: ShdocvwExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn heap_block_info(_ptr: u64) -> Option<HeapBlockSnap> { .None }
     fn is_valid_callback(_fn_va: u64) -> bool { false }

@@ -161,9 +161,27 @@ pub service MscorwksExtHost default MscorwksExtHost.Unavailable {
     fn shadow_dir_close(dir_handle: u64)
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `MscorwksExtHost` layer used by `dispatch_va`.
-pub layer MscorwksExtHost.Unavailable: MscorwksExtHost {
-    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+pub layer MscorwksExtHost.Unavailable: MscorwksExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(probe_guest_span(addr, len, write)) }
     fn heap_block_size(_p: u64) -> Option<u64> { .None }
     fn allocation_generation(_a: u64) -> Option<u64> { .None }
     fn is_code_ptr(_a: u64) -> Option<bool> { .None }
