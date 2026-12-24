@@ -677,9 +677,45 @@ pub fn MsiCoreState.close_handle_with_host(mut st: MsiCoreState, h: u32) -> u32 
     }
 }
 
+priv fn release_log_no_host(mut st: MsiCoreState, log_id: u32) {
+    if log_id == 0u32 { return }
+    if st.log_pool.remove(log_id) is .Some(log0) {
+        let log = log0
+        if log.refcount > 1u32 {
+            log.refcount -= 1u32
+            st.log_pool.insert(log_id, log)
+        }
+    }
+}
+
 pub fn MsiCoreState.close_handle(mut st: MsiCoreState, h: u32) -> u32 {
-    provide { MsiCoreHost.Unavailable } {
-        st.close_handle_with_host(h)
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    match handle_kind(h) {
+        HANDLE_KIND_INSTALL => {
+            let .Some(inst) = st.installs.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, inst.db_id)
+            release_log_no_host(mut st, inst.log_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_PREVIEW => {
+            let .Some(sess) = st.previews.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, sess.db_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_DATABASE => {
+            let .Some(db_id) = st.databases.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, db_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_RECORD => {
+            if st.records.remove(h).is_some() { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+        }
+        HANDLE_KIND_SUMMARY => {
+            let .Some(si) = st.summaries.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, si.db_id)
+            ERROR_SUCCESS
+        }
+        _ => ERROR_INVALID_HANDLE
     }
 }
 
@@ -710,9 +746,28 @@ pub fn MsiCoreState.close_all_handles_with_host(mut st: MsiCoreState) -> u32 nee
 }
 
 pub fn MsiCoreState.close_all_handles(mut st: MsiCoreState) -> u32 {
-    provide { MsiCoreHost.Unavailable } {
-        st.close_all_handles_with_host()
+    let closed: u32 = 0u32
+    let pk = st.previews.keys_vec()
+    for h in pk {
+        if st.close_handle(h) == ERROR_SUCCESS { closed += 1u32 }
     }
+    let ik = st.installs.keys_vec()
+    for h in ik {
+        if st.close_handle(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let sk = st.summaries.keys_vec()
+    for h in sk {
+        if st.close_handle(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let dk = st.databases.keys_vec()
+    for h in dk {
+        if st.close_handle(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let rk = st.records.keys_vec()
+    for h in rk {
+        if st.close_handle(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    closed
 }
 
 /// Strictly idempotent teardown releasing all handles, preview windows, log

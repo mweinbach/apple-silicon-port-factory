@@ -256,9 +256,28 @@ pub service D3dxD3dkmtExtHost default D3dxD3dkmtExtHost.Unavailable {
     fn create_effect_sdk26(req: EffectCreateRequest) -> Option<i32>
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let max_span = 0xFFFF_0000_0000_0000u64 - addr
+    if len > max_span { return false }
+    let last = addr + (len - 1u64)
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let next = page_base + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Strictly fail-closed default `D3dxD3dkmtExtHost` layer used by `dispatch_va`.
-pub layer D3dxD3dkmtExtHost.Unavailable: D3dxD3dkmtExtHost {
-    fn probe_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+pub layer D3dxD3dkmtExtHost.Unavailable: D3dxD3dkmtExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(probe_guest_span(addr, len, write)) }
     fn kmt_device_state(_h_device: u32) -> KmtDeviceState { .NotFound }
     fn kmt_monitor_id_for_source(_vid_pn_source_id: u32) -> Option<u32> { .None }
     fn kmt_is_exclusive_owner(_monitor_id: u32, _h_device: u32) -> bool { false }

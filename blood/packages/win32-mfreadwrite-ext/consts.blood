@@ -517,9 +517,28 @@ pub service MfreadwriteExtHost default MfreadwriteExtHost.Unavailable {
     fn audio_encoder_close(handle: u64)
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let max_span = 0xFFFF_0000_0000_0000u64 - addr
+    if len > max_span { return false }
+    let last = addr + (len - 1u64)
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let next = page_base + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `MfreadwriteExtHost` layer used by `dispatch_va`.
-pub layer MfreadwriteExtHost.Unavailable: MfreadwriteExtHost {
-    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+pub layer MfreadwriteExtHost.Unavailable: MfreadwriteExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(a: u64, l: u64, w: bool) -> Option<bool> { .Some(probe_guest_span(a, l, w)) }
     fn is_code_ptr(_a: u64) -> Option<bool> { .None }
     fn call_guest8(
         _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,

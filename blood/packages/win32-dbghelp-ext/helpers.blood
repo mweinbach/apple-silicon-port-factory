@@ -779,13 +779,38 @@ priv fn wide_units_to_le_bytes(units: [u16]) -> Vec<u8> {
 // Guest `Unit` string readers/writers matching `paths_local.rs`
 // ---------------------------------------------------------------------------
 
-priv fn read_limit_units(addr: u64, cap: u64, width: u64) -> u64 needs { DbghelpExtHost } {
-    if addr == 0u64 { return cap }
-    let .Some(len) = checked_mul64(cap, width) else { return 0u64 }
-    match inaccessible_at(addr, len, false) {
-        .None => cap
-        .Some(bad) => sat_sub64(bad, addr) / width
+priv fn read_limit_units(
+    addr: u64,
+    cap: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    if addr == 0u64 || cap == 0u64 || width == 0u64 { return cap }
+    let done: u64 = 0u64
+    while done < cap {
+        let .Some(off) = checked_mul64(done, width) else { return done }
+        let .Some(va) = checked_add64(addr, off) else { return done }
+        let rem_units = cap - done
+        let page_rem = 0x1000u64 - (va & 0xFFFu64)
+        let chunk_units = if page_rem < width { 1u64 } else { min64(rem_units, page_rem / width) }
+        let .Some(chunk_bytes) = checked_mul64(chunk_units, width) else { return done }
+        if checked_add64(va, chunk_bytes - 1u64).is_none() { return done }
+        let check = inaccessible_at(va, chunk_bytes, false)
+        let scan_units = match check {
+            .None => chunk_units
+            .Some(bad) => min64(chunk_units, sat_sub64(bad, va) / width)
+        }
+        for j in 0u64..scan_units {
+            let unit_va = va + j * width
+            if width == 1u64 {
+                if port_guest_mem.GuestMemSys.rd_u8(unit_va) == 0u8 { return cap }
+            } else if port_guest_mem.GuestMemSys.rd_u16(unit_va) == 0u16 {
+                return cap
+            }
+        }
+        if check.is_some() { return done + scan_units }
+        done += chunk_units
     }
+    cap
 }
 
 priv fn read_ansi_bytes_z(

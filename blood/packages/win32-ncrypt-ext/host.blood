@@ -258,10 +258,29 @@ pub service NcryptExtHost default NcryptExtHost.Unavailable {
     fn module_is_valid_proc(hmod: u64, addr: u64) -> bool
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let max_span = 0xFFFF_0000_0000_0000u64 - addr
+    if len > max_span { return false }
+    let last = addr + (len - 1u64)
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let next = page_base + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `NcryptExtHost` layer.
-pub layer NcryptExtHost.Unavailable: NcryptExtHost {
-    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
-    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+pub layer NcryptExtHost.Unavailable: NcryptExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_readable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, true) }
     fn is_valid_mem_callback(_va: u64) -> bool { false }
     fn call_guest(_fn_va: u64, _args: GuestCallArgs) -> Option<u64> { .None }
     fn local_alloc(_flags: u32, _size: u64) -> Option<u64> { .None }

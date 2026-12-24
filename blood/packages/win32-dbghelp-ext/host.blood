@@ -210,9 +210,28 @@ pub service DbghelpExtHost default DbghelpExtHost.Unavailable {
     fn demangle_msvc(name: str, flags: u32) -> Option<str>
 }
 
+priv fn probe_guest_span_bad(addr: u64, len: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .None }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let max_span = 0xFFFF_0000_0000_0000u64 - addr
+    if len > max_span { return .Some(addr) }
+    let last = addr + (len - 1u64)
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return .Some(cur) }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return .Some(cur)
+        }
+        if cur >= last { return .None }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let next = page_base + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `DbghelpExtHost` layer used by `dispatch_va`.
-pub layer DbghelpExtHost.Unavailable: DbghelpExtHost {
-    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+pub layer DbghelpExtHost.Unavailable: DbghelpExtHost needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(a: u64, l: u64, w: bool) -> Option<Option<u64>> { .Some(probe_guest_span_bad(a, l, w)) }
     fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
     fn call_guest8(
         _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
