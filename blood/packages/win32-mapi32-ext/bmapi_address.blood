@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/mapi132/address351.rs.
+// Win64 Basic MAPI `BMAPIAddress` (ord 225) and `BMAPIGetAddress` (ord 226)
+// for `mapi32.dll` and `mapistub.dll`.
+// Export ordinals from Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `BMAPIAddress` (ord 225), `BMAPIGetAddress` (ord 226), one-shot address
+/// handle table, `DLGTEMPLATE` builder, and modal dialog procedure.
+namespace win32_mapi32_ext
+
+priv const MAPI_TO: u32 = 1u32
+priv const MAPI_LOGON_UI: u32 = 0x0000_0001u32
+priv const MAPI_DIALOG: u32 = 0x0000_0008u32
+priv const MAPI_AB_NOMODIFY: u32 = 0x0000_0400u32
+priv const ADDR_SUPPORTED_FLAGS: u32 = MAPI_LOGON_UI | MAPI_DIALOG | MAPI_AB_NOMODIFY
+
+priv const MAX_DIALOG_STR_CCH: u64 = 4095u64
+priv const WS_POPUP: u32 = 0x8000_0000u32
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_CAPTION: u32 = 0x00C0_0000u32
+priv const WS_BORDER: u32 = 0x0080_0000u32
+priv const WS_VSCROLL: u32 = 0x0020_0000u32
+priv const WS_SYSMENU: u32 = 0x0008_0000u32
+priv const WS_GROUP: u32 = 0x0002_0000u32
+priv const WS_TABSTOP: u32 = 0x0001_0000u32
+priv const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+priv const DS_MODALFRAME: u32 = 0x0000_0080u32
+priv const DS_CENTER: u32 = 0x0000_0800u32
+priv const SS_NOPREFIX: u32 = 0x0000_0080u32
+priv const LBS_NOTIFY: u32 = 0x0000_0001u32
+priv const LBS_MULTIPLESEL: u32 = 0x0000_0008u32
+priv const LBS_USETABSTOPS: u32 = 0x0000_0080u32
+priv const LBS_EXTENDEDSEL: u32 = 0x0000_0800u32
+
+priv const CLASS_BUTTON: u16 = 0x0080u16
+priv const CLASS_STATIC: u16 = 0x0082u16
+priv const CLASS_LISTBOX: u16 = 0x0083u16
+
+priv const LB_ADDSTRING: u32 = 0x0180u32
+priv const LB_SETSEL: u32 = 0x0185u32
+priv const LB_SETCURSEL: u32 = 0x0186u32
+priv const LB_GETSEL: u32 = 0x0187u32
+priv const LB_GETCOUNT: u32 = 0x018Bu32
+priv const LB_GETITEMDATA: u32 = 0x0199u32
+priv const LB_SETITEMDATA: u32 = 0x019Au32
+priv const LB_GETCARETINDEX: u32 = 0x019Fu32
+
+priv const WM_DESTROY: u32 = 0x0002u32
+priv const WM_CLOSE: u32 = 0x0010u32
+priv const WM_SHOWWINDOW: u32 = 0x0018u32
+priv const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+priv const WM_INITDIALOG: u32 = 0x0110u32
+priv const WM_COMMAND: u32 = 0x0111u32
+priv const SWP_HIDEWINDOW: u32 = 0x0080u32
+priv const WINDOWPOS_SIZE: u64 = 40u64
+
+priv const LBN_DBLCLK: u16 = 2u16
+priv const IDOK: i32 = 1i32
+priv const IDCANCEL: i32 = 2i32
+priv const IDC_ADDRESS_LABEL: i32 = 0x0401i32
+priv const IDC_ADDRESS_LIST: i32 = 0x0402i32
+
+priv const DLG_INIT: u32 = 0u32
+priv const DLG_OPEN: u32 = 1u32
+priv const DLG_CONFIRMING: u32 = 2u32
+priv const DLG_CLOSED: u32 = 3u32
+
+priv struct AddressEntry {
+    recip_class: u32
+    name: Vec<u8>
+    address: Vec<u8>
+    entry_id: [u8; 28]
+}
+
+priv struct AddressHandleEntry {
+    recips: Vec<AddressEntry>
+    bytes: u64
+}
+
+priv struct DirectoryRow {
+    sid: u64
+    recip_class: u32
+    name: Vec<u8>
+    address: Vec<u8>
+    entry_id: [u8; 28]
+    initially_selected: bool
+}
+
+priv fn clone_dir_row(r: DirectoryRow) -> DirectoryRow {
+    DirectoryRow {
+        sid: r.sid
+        recip_class: r.recip_class
+        name: clone_bytes(r.name.view_of())
+        address: clone_bytes(r.address.view_of())
+        entry_id: r.entry_id
+        initially_selected: r.initially_selected
+    }
+}
+
+priv struct AddressDialogSession {
+    token: u32
+    hwnd: u64
+    dlg_id: u64
+    list_hwnd: u64
+    list_id: u64
+    phase: u32
+    ended_by_us: bool
+    edit_fields: u32
+    rows: Vec<DirectoryRow>
+    has_selected: bool
+    selected: Vec<DirectoryRow>
+    error: u32
+}
+
+priv fn parse_live_identity_sid(eid: [u8]) -> Option<u64> {
+    if eid.len() != 28u64 { return .None }
+    let sid = u32_le_at(eid, 24u64).to_u64()
+    if sid == 0u64 { return .None }
+    let expected = make_local_entry_id(4u32, sid)
+    for i in 0u64..28u64 {
+        if eid[i] != expected[i] { return .None }
+    }
+    .Some(sid)
+}
+
+priv fn session_identity_name(sid: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    push_ascii_str(mut v, "Session ")
+    push_dec_u64(mut v, sid)
+    v.push(0u8)
+    v
+}
+
+priv fn session_identity_address(sid: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    push_ascii_str(mut v, "LOCAL:SESSION-")
+    push_dec_u64(mut v, sid)
+    v.push(0u8)
+    v
+}
+
+priv fn entry_retained_bytes(recips: [AddressEntry]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..recips.len() {
+        total = sat_add64(total, MAPI_RECIP_DESC_SIZE)
+        total = sat_add64(total, recips[i].name.len())
+        total = sat_add64(total, recips[i].address.len())
+        total = sat_add64(total, 28u64)
+    }
+    if total < MAPI_RECIP_DESC_SIZE { MAPI_RECIP_DESC_SIZE } else { total }
+}
+
+priv fn insert_address_handle(
+    mut state: Mapi32ExtState,
+    move recips: Vec<AddressEntry>,
+) -> Result<u32, u32> {
+    let bytes = entry_retained_bytes(recips.view_of())
+    if state.addr_handles.len() >= MAX_READ_HANDLES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let .Some(next_total) = checked_add64(state.addr_total_bytes, bytes) else {
+        return .Err(MAPI_E_INSUFFICIENT_MEMORY)
+    }
+    if next_total > MAX_RETAINED_HANDLE_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let id = state.addr_next_id
+    let attempts: u64 = 0u64
+    while id == 0u32 || state.addr_handles.contains(id) {
+        id = wrap_add_u32(id, 1u32) | 0x8000_0000u32
+        attempts += 1u64
+        if attempts > MAX_READ_HANDLES + 2u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    }
+    state.addr_next_id = wrap_add_u32(id, 1u32) | 0x8000_0000u32
+    state.addr_total_bytes = next_total
+    state.addr_handles.insert(id, AddressHandleEntry { recips: move recips, bytes })
+    .Ok(id)
+}
+
+priv fn take_address_handle(mut state: Mapi32ExtState, token: u32) -> Option<AddressHandleEntry> {
+    if token == 0u32 { return .None }
+    let .Some(entry) = state.addr_handles.remove(token) else { return .None }
+    state.addr_total_bytes = sat_sub64(state.addr_total_bytes, entry.bytes)
+    .Some(move entry)
+}
+
+// ---------------------------------------------------------------------------
+// Dialog text sanitization & DLGTEMPLATE builder
+// ---------------------------------------------------------------------------
+
+priv fn ascii_to_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push(s.byte(i).to_u16()) }
+    out
+}
+
+priv fn ansi_to_dialog_units(
+    opt: Option<Vec<u8>>,
+) -> Option<Vec<u16>> needs { Mapi32ExtHost } {
+    let .Some(raw) = opt else { return .None }
+    let trimmed = trim_at_nul(raw.view_of())
+    if trimmed.is_empty() { return .None }
+    let cap = if trimmed.len() > MAX_DIALOG_STR_CCH * 4u64 { MAX_DIALOG_STR_CCH * 4u64 } else { trimmed.len() }
+    let wide: Vec<u16> = match Mapi32ExtHost.acp_to_utf16(trimmed.view_of()[0u64..cap]) {
+        .Some(w) if !w.is_empty() => move w
+        _ => {
+            let fb: Vec<u16> = Vec.with_capacity(cap)
+            for i in 0u64..cap {
+                let b = trimmed[i]
+                fb.push(if b < 0x80u8 { b.to_u16() } else { 0xFFFDu16 })
+            }
+            move fb
+        }
+    }
+    let out: Vec<u16> = []
+    for i in 0u64..wide.len() {
+        if out.len() >= MAX_DIALOG_STR_CCH { break }
+        let u = wide[i]
+        let is_ctrl = u < 0x0020u16 || (u >= 0x007Fu16 && u <= 0x009Fu16)
+        out.push(if is_ctrl { 0x0020u16 } else { u })
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn default_label_units(edit_fields: u32) -> Vec<u16> {
+    match edit_fields {
+        0u32 => ascii_to_units("Address Book (Browse Only):")
+        1u32 => ascii_to_units("To:")
+        2u32 => ascii_to_units("To / Cc:")
+        _ => ascii_to_units("To / Cc / Bcc:")
+    }
+}
+
+priv fn tmpl_push_wide_z(mut bytes: Vec<u8>, units: [u16], max_units: u64) {
+    let emitted: u64 = 0u64
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u == 0u16 || emitted >= max_units { break }
+        push_u16_le(mut bytes, u)
+        emitted += 1u64
+    }
+    push_u16_le(mut bytes, 0u16)
+}
+
+priv fn tmpl_push_ctl(
+    mut bytes: Vec<u8>,
+    mut count: u16,
+    class_atom: u16,
+    id: i32,
+    extra_style: u32,
+    x: u16, y: u16, w: u16, h: u16,
+    title: [u16],
+) {
+    while (bytes.len() & 3u64) != 0u64 { bytes.push(0u8) }
+    push_u32_le(mut bytes, WS_CHILD | WS_VISIBLE | extra_style)
+    push_u32_le(mut bytes, 0u32)
+    push_u16_le(mut bytes, x)
+    push_u16_le(mut bytes, y)
+    push_u16_le(mut bytes, w)
+    push_u16_le(mut bytes, h)
+    push_u16_le(mut bytes, (id & 0xFFFFi32).cast_unsigned().to_u16())
+    push_u16_le(mut bytes, 0xFFFFu16)
+    push_u16_le(mut bytes, class_atom)
+    let max_u = if !title.is_empty() && title[0] == 0xFFFFu16 {
+        push_u16_le(mut bytes, 0x200Bu16)
+        MAX_DIALOG_STR_CCH - 1u64
+    } else {
+        MAX_DIALOG_STR_CCH
+    }
+    tmpl_push_wide_z(mut bytes, title, max_u)
+    push_u16_le(mut bytes, 0u16)
+    count += 1u16
+    bytes.items[8] = (count & 0xFFu16).to_u8()
+    bytes.items[9] = ((count >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn build_address_template(caption: [u16], label: [u16], edit_fields: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(512u64)
+    let count: u16 = 0u16
+    push_u32_le(mut bytes, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER)
+    push_u32_le(mut bytes, WS_EX_DLGMODALFRAME)
+    push_u16_le(mut bytes, 0u16)   // cdit
+    push_u16_le(mut bytes, 0u16)   // x
+    push_u16_le(mut bytes, 0u16)   // y
+    push_u16_le(mut bytes, 280u16) // cx
+    push_u16_le(mut bytes, 176u16) // cy
+    push_u16_le(mut bytes, 0u16)   // menu
+    push_u16_le(mut bytes, 0u16)   // class
+    tmpl_push_wide_z(mut bytes, caption, MAX_DIALOG_STR_CCH)
+
+    tmpl_push_ctl(mut bytes, mut count, CLASS_STATIC, IDC_ADDRESS_LABEL, SS_NOPREFIX, 10u16, 10u16, 260u16, 16u16, label)
+    let list_style = WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS
+        | if edit_fields > 0u32 { LBS_MULTIPLESEL | LBS_EXTENDEDSEL } else { 0u32 }
+    let empty_u: [u16; 0] = []
+    tmpl_push_ctl(mut bytes, mut count, CLASS_LISTBOX, IDC_ADDRESS_LIST, list_style, 10u16, 30u16, 260u16, 116u16, empty_u)
+    let ok_u = ascii_to_units("OK")
+    tmpl_push_ctl(mut bytes, mut count, CLASS_BUTTON, IDOK, WS_TABSTOP | BS_DEFPUSHBUTTON, 156u16, 152u16, 54u16, 16u16, ok_u.view_of())
+    let cancel_u = ascii_to_units("Cancel")
+    tmpl_push_ctl(mut bytes, mut count, CLASS_BUTTON, IDCANCEL, WS_TABSTOP, 216u16, 152u16, 54u16, 16u16, cancel_u.view_of())
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Dialog procedure (`DLGPROC_ADDRESS_VA`)
+// ---------------------------------------------------------------------------
+
+priv fn dlg_disarm(mut state: Mapi32ExtState, tok: u32) {
+    if state.active_dlgs.remove(tok) is .Some(d) {
+        if d.phase != DLG_CLOSED {
+            d.phase = DLG_CLOSED
+            d.has_selected = false
+            d.selected.clear()
+        }
+        state.active_dlgs.insert(tok, move d)
+    }
+}
+
+priv fn dlg_cancel(mut state: Mapi32ExtState, tok: u32, hwnd: u64) needs { Mapi32ExtHost } {
+    let do_end = false
+    if state.active_dlgs.remove(tok) is .Some(d) {
+        if d.phase != DLG_CLOSED {
+            d.phase = DLG_CLOSED
+            d.has_selected = false
+            d.selected.clear()
+            d.ended_by_us = true
+            do_end = true
+        } else if !d.ended_by_us {
+            d.ended_by_us = true
+            do_end = true
+        }
+        state.active_dlgs.insert(tok, move d)
+    }
+    if do_end { Mapi32ExtHost.end_dialog(hwnd, IDCANCEL.to_i64()) }
+}
+
+priv fn dlg_fail(mut state: Mapi32ExtState, tok: u32, hwnd: u64, code: u32) needs { Mapi32ExtHost } {
+    let do_end = false
+    if state.active_dlgs.remove(tok) is .Some(d) {
+        if d.phase != DLG_CLOSED {
+            d.phase = DLG_CLOSED
+            d.has_selected = false
+            d.selected.clear()
+            d.error = code
+            d.ended_by_us = true
+            do_end = true
+        }
+        state.active_dlgs.insert(tok, move d)
+    }
+    if do_end { Mapi32ExtHost.end_dialog(hwnd, -1i64) }
+}
+
+priv fn dlg_verify_listbox(state: Mapi32ExtState, tok: u32, hwnd: u64) -> u64 needs { Mapi32ExtHost } {
+    if hwnd == 0u64 { return 0u64 }
+    let (exp_hwnd, exp_dlg_id, exp_list_hwnd, exp_list_id): (u64, u64, u64, u64) = match state.active_dlgs.get_view(tok) {
+        .Some(d) => (d.hwnd, d.dlg_id, d.list_hwnd, d.list_id)
+        .None => return 0u64
+    }
+    if exp_hwnd != hwnd || exp_dlg_id == 0u64 || exp_list_id == 0u64 { return 0u64 }
+    if Mapi32ExtHost.window_identity(hwnd) != exp_dlg_id { return 0u64 }
+    let list_hwnd = Mapi32ExtHost.get_dlg_item(hwnd, IDC_ADDRESS_LIST)
+    if list_hwnd == 0u64 || list_hwnd != exp_list_hwnd { return 0u64 }
+    if Mapi32ExtHost.verify_system_listbox(hwnd, list_hwnd, exp_list_id) != exp_list_id { return 0u64 }
+    list_hwnd
+}
+
+priv fn dlg_is_visible(state: Mapi32ExtState, tok: u32, hwnd: u64) -> bool needs { Mapi32ExtHost } {
+    let .Some(d) = state.active_dlgs.get_view(tok) else { return false }
+    hwnd != 0u64 && d.hwnd == hwnd && d.dlg_id != 0u64 && Mapi32ExtHost.window_is_visible_live(hwnd, d.dlg_id)
+}
+
+priv fn dlg_phase(state: Mapi32ExtState, tok: u32) -> u32 {
+    match state.active_dlgs.get_view(tok) {
+        .Some(d) => d.phase
+        .None => DLG_CLOSED
+    }
+}
+
+priv fn dlg_confirm(
+    mut state: Mapi32ExtState,
+    tok: u32,
+    hwnd: u64,
+) needs { Mapi32ExtHost } {
+    if dlg_phase(state, tok) != DLG_CONFIRMING || dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+        dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA)
+        return
+    }
+    let (row_count, edit_fields): (u64, u32) = match state.active_dlgs.get_view(tok) {
+        .Some(d) => (d.rows.len(), d.edit_fields)
+        .None => { dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return }
+    }
+    let count = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_GETCOUNT, 0u64, 0u64)
+    if dlg_phase(state, tok) != DLG_CONFIRMING || dlg_verify_listbox(state, tok, hwnd) == 0u64 || count != row_count.cast_signed() {
+        dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA)
+        return
+    }
+    let chosen: Vec<DirectoryRow> = []
+    for idx in 0u64..row_count {
+        let item_data = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_GETITEMDATA, idx, 0u64)
+        if dlg_phase(state, tok) != DLG_CONFIRMING || dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+            dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return
+        }
+        let row_opt: Option<DirectoryRow> = match state.active_dlgs.get_view(tok) {
+            .Some(d) if idx < d.rows.len() => .Some(clone_dir_row(d.rows[idx]))
+            _ => .None
+        }
+        let .Some(row) = move row_opt else { dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return }
+        if item_data.cast_unsigned() != row.sid {
+            dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return
+        }
+        if edit_fields > 0u32 {
+            let sel = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_GETSEL, idx, 0u64)
+            if dlg_phase(state, tok) != DLG_CONFIRMING || dlg_verify_listbox(state, tok, hwnd) == 0u64 || sel < 0i64 {
+                dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return
+            }
+            if sel != 0i64 { chosen.push(move row) }
+        }
+    }
+    if dlg_phase(state, tok) != DLG_CONFIRMING { return }
+    if dlg_verify_listbox(state, tok, hwnd) == 0u64 || !dlg_is_visible(state, tok, hwnd) {
+        dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA)
+        return
+    }
+    if state.active_dlgs.remove(tok) is .Some(d) {
+        if d.hwnd == hwnd {
+            d.phase = DLG_CLOSED
+            d.ended_by_us = true
+            d.has_selected = true
+            d.selected = move chosen
+            state.active_dlgs.insert(tok, move d)
+            Mapi32ExtHost.end_dialog(hwnd, IDOK.to_i64())
+            return
+        }
+        state.active_dlgs.insert(tok, move d)
+    }
+}
+
+priv fn row_display_wide_z(r: DirectoryRow) -> Vec<u8> {
+    let n_name = trim_at_nul(r.name.view_of())
+    let n_addr = trim_at_nul(r.address.view_of())
+    let out: Vec<u8> = Vec.with_capacity((n_name.len() + 1u64 + n_addr.len() + 1u64) * 2u64)
+    for i in 0u64..n_name.len() { out.push(n_name[i]); out.push(0u8) }
+    out.push(0x09u8); out.push(0u8)
+    for i in 0u64..n_addr.len() { out.push(n_addr[i]); out.push(0u8) }
+    out.push(0u8); out.push(0u8)
+    out
+}
+
+/// Modal dialog procedure for `BMAPIAddress` (routed via `DLGPROC_ADDRESS_VA`).
+pub fn dispatch_address_dlgproc(
+    mut state: Mapi32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let tok_opt: Option<u32> = if msg == WM_INITDIALOG {
+        if lp == 0u64 || lp > 0xFFFF_FFFFu64 {
+            .None
+        } else {
+            let t = lp.to_u32()
+            match state.active_dlgs.get_view(t) {
+                .Some(d) if d.hwnd == 0u64 && d.phase == DLG_INIT => .Some(t)
+                _ => .None
+            }
+        }
+    } else {
+        state.dlg_by_hwnd.lookup(hwnd)
+    }
+    let .Some(tok) = tok_opt else { return 0u64 }
+
+    match msg {
+        WM_INITDIALOG => {
+            let did = Mapi32ExtHost.window_identity(hwnd)
+            if did == 0u64 { dlg_disarm(mut state, tok); return 1u64 }
+            if state.active_dlgs.remove(tok) is .Some(d) {
+                d.hwnd = hwnd
+                d.dlg_id = did
+                state.active_dlgs.insert(tok, move d)
+            }
+            state.dlg_by_hwnd.insert(hwnd, tok)
+
+            let list_hwnd = Mapi32ExtHost.get_dlg_item(hwnd, IDC_ADDRESS_LIST)
+            let lid = Mapi32ExtHost.verify_system_listbox(hwnd, list_hwnd, 0u64)
+            if list_hwnd == 0u64 || lid == 0u64 {
+                dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA)
+                return 1u64
+            }
+            if state.active_dlgs.remove(tok) is .Some(d) {
+                d.list_hwnd = list_hwnd
+                d.list_id = lid
+                state.active_dlgs.insert(tok, move d)
+            }
+            if Mapi32ExtHost.is_native_interactive() {
+                let ok_h = Mapi32ExtHost.get_dlg_item(hwnd, IDOK)
+                if !Mapi32ExtHost.window_is_native_control(ok_h) {
+                    dlg_fail(mut state, tok, hwnd, ERROR_NOT_SUPPORTED)
+                    return 1u64
+                }
+            }
+            let (row_count, edit_fields): (u64, u32) = match state.active_dlgs.get_view(tok) {
+                .Some(d) => (d.rows.len(), d.edit_fields)
+                .None => return 1u64
+            }
+            for idx in 0u64..row_count {
+                if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                    dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                }
+                let (sid, wide_z) = match state.active_dlgs.get_view(tok) {
+                    .Some(d) if idx < d.rows.len() => (d.rows[idx].sid, row_display_wide_z(d.rows[idx]))
+                    _ => { dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64 }
+                }
+                let scratch = heap_alloc_zero(mut state, wide_z.len())
+                if scratch == 0u64 { dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64 }
+                guest_write_bytes(scratch, wide_z.view_of())
+                let added = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_ADDSTRING, 0u64, scratch)
+                heap_free_raw(mut state, scratch)
+                if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                if added != idx.cast_signed() || dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                    dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                }
+                let sd = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_SETITEMDATA, added.cast_unsigned(), sid)
+                if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                if sd < 0i64 || dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                    dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                }
+            }
+            if edit_fields > 0u32 {
+                for idx in 0u64..row_count {
+                    let init_sel = match state.active_dlgs.get_view(tok) {
+                        .Some(d) if idx < d.rows.len() => d.rows[idx].initially_selected
+                        _ => false
+                    }
+                    if init_sel {
+                        if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                        if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                            dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                        }
+                        let _ = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_SETSEL, 1u64, idx)
+                        if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                        if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                            dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                        }
+                    }
+                }
+            } else if row_count > 0u64 {
+                if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                    dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                }
+                let _ = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_SETCURSEL, 0u64, 0u64)
+                if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+                if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                    dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                }
+            }
+            let focus = if edit_fields > 0u32 {
+                dlg_verify_listbox(state, tok, hwnd)
+            } else {
+                Mapi32ExtHost.get_dlg_item(hwnd, IDOK)
+            }
+            let ret: u64 = if focus != 0u64 { let _ = Mapi32ExtHost.set_focus(focus); 0u64 } else { 1u64 }
+            if dlg_phase(state, tok) != DLG_INIT { return 1u64 }
+            if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+            }
+            if state.active_dlgs.remove(tok) is .Some(d) {
+                d.phase = DLG_OPEN
+                state.active_dlgs.insert(tok, move d)
+            }
+            ret
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_u32().cast_signed()
+            let notify = ((wp >> 16u64) & 0xFFFFu64).to_u16()
+            if id == IDOK && notify == 0u16 {
+                let target = Mapi32ExtHost.get_dlg_item(hwnd, IDOK)
+                if lp != 0u64 && lp != target { return 1u64 }
+                if target == 0u64 || !Mapi32ExtHost.is_window_enabled(target)
+                    || dlg_phase(state, tok) != DLG_OPEN || !dlg_is_visible(state, tok, hwnd)
+                {
+                    return 1u64
+                }
+                if state.active_dlgs.remove(tok) is .Some(d) {
+                    d.phase = DLG_CONFIRMING
+                    state.active_dlgs.insert(tok, move d)
+                }
+                dlg_confirm(mut state, tok, hwnd)
+                return 1u64
+            }
+            if id == IDCANCEL && notify == 0u16 {
+                let target = Mapi32ExtHost.get_dlg_item(hwnd, IDCANCEL)
+                if lp != 0u64 && lp != target { return 1u64 }
+                dlg_cancel(mut state, tok, hwnd)
+                return 1u64
+            }
+            if id == IDC_ADDRESS_LIST && notify == LBN_DBLCLK {
+                let (ef, rc) = match state.active_dlgs.get_view(tok) {
+                    .Some(d) => (d.edit_fields, d.rows.len())
+                    .None => (0u32, 0u64)
+                }
+                if ef > 0u32 && lp != 0u64 && dlg_phase(state, tok) == DLG_OPEN
+                    && dlg_is_visible(state, tok, hwnd) && dlg_verify_listbox(state, tok, hwnd) == lp
+                {
+                    if state.active_dlgs.remove(tok) is .Some(d) {
+                        d.phase = DLG_CONFIRMING
+                        state.active_dlgs.insert(tok, move d)
+                    }
+                    let idx = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_GETCARETINDEX, 0u64, 0u64)
+                    if dlg_phase(state, tok) != DLG_CONFIRMING { return 1u64 }
+                    if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                        dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                    }
+                    if idx >= 0i64 && idx.cast_unsigned() < rc {
+                        let _ = Mapi32ExtHost.send_dlg_item_message_w(hwnd, IDC_ADDRESS_LIST, LB_SETSEL, 1u64, idx.cast_unsigned())
+                        if dlg_phase(state, tok) != DLG_CONFIRMING { return 1u64 }
+                        if dlg_verify_listbox(state, tok, hwnd) == 0u64 {
+                            dlg_fail(mut state, tok, hwnd, ERROR_INVALID_DATA); return 1u64
+                        }
+                    }
+                    dlg_confirm(mut state, tok, hwnd)
+                }
+                return 1u64
+            }
+            0u64
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0u64 { dlg_disarm(mut state, tok) }
+            0u64
+        }
+        WM_WINDOWPOSCHANGED => {
+            if lp != 0u64 && dlg_phase(state, tok) != DLG_CLOSED && span_readable(lp, WINDOWPOS_SIZE) {
+                let flags = guest_rd_u32(lp + 32u64)
+                if (flags & SWP_HIDEWINDOW) != 0u32 { dlg_disarm(mut state, tok) }
+            }
+            0u64
+        }
+        WM_CLOSE => { dlg_cancel(mut state, tok, hwnd); 1u64 }
+        WM_DESTROY => { dlg_disarm(mut state, tok); 0u64 }
+        WM_NCDESTROY => {
+            dlg_disarm(mut state, tok)
+            let _ = state.dlg_by_hwnd.remove(hwnd)
+            if state.active_dlgs.remove(tok) is .Some(d) {
+                d.hwnd = 0u64
+                state.active_dlgs.insert(tok, move d)
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported BMAPIAddress & BMAPIGetAddress
+// ---------------------------------------------------------------------------
+
+priv fn read_bstr_ptr_ansi(
+    pbstr: u64,
+    mut budget: ByteBudget,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if pbstr == 0u64 || !span_readable(pbstr, 8u64) { return .Err(MAPI_E_FAILURE) }
+    read_bstr_ansi(guest_rd_u64(pbstr), mut budget)
+}
+
+@derive(Copy, Eq, Show)
+priv struct InitRecip {
+    sid: u64
+    cls: u32
+}
+
+priv fn snapshot_initial_recips(
+    in_count: u64,
+    pp_recips: u64,
+    mut budget: ByteBudget,
+) -> Result<Vec<InitRecip>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if in_count == 0u64 {
+        if pp_recips != 0u64 && !span_readable(pp_recips, 8u64) { return .Err(MAPI_E_FAILURE) }
+        return .Ok([])
+    }
+    if pp_recips == 0u64 { return .Err(MAPI_E_INVALID_RECIPS) }
+    let sa = match SafeArrayAccess.open(pp_recips, in_count, VB_RECIP_SIZE, false, MAPI_E_INVALID_RECIPS) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return .Err(MAPI_E_INVALID_RECIPS)
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<InitRecip> = Vec.with_capacity(in_count)
+    for i in 0u64..in_count {
+        let r = sa.data + i * VB_RECIP_SIZE
+        let resv = guest_rd_u32(r)
+        let cls = guest_rd_u32(r + 4u64)
+        let eid_sz = guest_rd_u32(r + 24u64)
+        if resv != 0u32 || cls < MAPI_TO || cls > BMAPI_BCC { sa.close(); return .Err(MAPI_E_INVALID_RECIPS) }
+        if read_bstr_wide_to_ansi(guest_rd_u64(r + 8u64), mut budget) is .Err(e) {
+            sa.close(); return .Err(map_recip_bstr_err(e))
+        }
+        if read_bstr_wide_to_ansi(guest_rd_u64(r + 16u64), mut budget) is .Err(e) {
+            sa.close(); return .Err(map_recip_bstr_err(e))
+        }
+        if eid_sz == 0u32 { sa.close(); return .Err(MAPI_E_UNKNOWN_RECIPIENT) }
+        let enc_opt = match read_bstr_wide_to_ansi(guest_rd_u64(r + 32u64), mut budget) {
+            .Ok(v) => move v
+            .Err(e) => { sa.close(); return .Err(map_recip_bstr_err(e)) }
+        }
+        let .Some(encoded) = move enc_opt else { sa.close(); return .Err(MAPI_E_INVALID_RECIPS) }
+        if encoded.len() * 2u64 != eid_sz.to_u64() { sa.close(); return .Err(MAPI_E_INVALID_RECIPS) }
+        let eid = match decode_ascii_to_eid(encoded.view_of(), mut budget) {
+            .Ok(b) => move b
+            .Err(e) => { sa.close(); return .Err(e) }
+        }
+        let .Some(sid) = parse_live_identity_sid(eid.view_of()) else {
+            sa.close(); return .Err(MAPI_E_UNKNOWN_RECIPIENT)
+        }
+        out.push(InitRecip { sid, cls })
+    }
+    sa.close()
+    .Ok(move out)
+}
+
+/// `BMAPIAddress` (ord 225, 10 Win64 arguments).
+pub fn op_bmapi_address(
+    mut state: Mapi32ExtState,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let tid = Mapi32ExtHost.current_thread_id()
+    if !state.addr_in_progress.insert(tid) { return MAPI_E_FAILURE }
+    let rc = bmapi_address_inner(mut state, a)
+    let _ = state.addr_in_progress.remove(tid)
+    rc
+}
+
+priv fn bmapi_address_inner(
+    mut state: Mapi32ExtState,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let lpl_info = a.rcx
+    let session = a.rdx
+    let ui_param = a.u32(2u64)
+    let pbstr_caption = a.r9
+    let edit_fields = a.u32(4u64)
+    let pbstr_label = a.arg(5u64)
+    let lpn_recipients = a.arg(6u64)
+    let pp_recips = a.arg(7u64)
+    let flags = a.u32(8u64)
+    let reserved = a.u32(9u64)
+
+    if reserved != 0u32 { return MAPI_E_FAILURE }
+    if edit_fields > 4u32 { return MAPI_E_INVALID_EDITFIELDS }
+    if (flags & (0xFFFF_FFFFu32 ^ ADDR_SUPPORTED_FLAGS)) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if session == 0u64 && (flags & MAPI_LOGON_UI) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if lpl_info == 0u64 || lpn_recipients == 0u64 || ranges_overlap(lpl_info, 8u64, lpn_recipients, 4u64) {
+        return MAPI_E_FAILURE
+    }
+    let w_info = Mapi32ExtHost.output_watch_acquire(lpl_info, 8u64)
+    if w_info == 0u64 { return MAPI_E_INSUFFICIENT_MEMORY }
+    if !span_rw(lpl_info, 8u64) { Mapi32ExtHost.output_watch_release(w_info); return MAPI_E_FAILURE }
+    let w_count = Mapi32ExtHost.output_watch_acquire(lpn_recipients, 4u64)
+    if w_count == 0u64 { Mapi32ExtHost.output_watch_release(w_info); return MAPI_E_INSUFFICIENT_MEMORY }
+    if !span_rw(lpn_recipients, 4u64) {
+        Mapi32ExtHost.output_watch_release(w_count); Mapi32ExtHost.output_watch_release(w_info)
+        return MAPI_E_FAILURE
+    }
+
+    let rc = bmapi_address_body(
+        mut state, w_info, w_count, lpl_info, session, ui_param,
+        pbstr_caption, edit_fields, pbstr_label, lpn_recipients, pp_recips,
+    )
+    Mapi32ExtHost.output_watch_release(w_count)
+    Mapi32ExtHost.output_watch_release(w_info)
+    rc
+}
+
+priv fn bmapi_address_body(
+    mut state: Mapi32ExtState,
+    w_info: u64,
+    w_count: u64,
+    lpl_info: u64,
+    session: u64,
+    ui_param: u32,
+    pbstr_caption: u64,
+    edit_fields: u32,
+    pbstr_label: u64,
+    lpn_recipients: u64,
+    pp_recips: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let owner = ui_param.to_u64()
+    let orig_owner_id: u64 = match Mapi32ExtHost.validate_owner_window(owner) {
+        .None => 0u64
+        .Valid(id) => id
+        .Invalid(code) => { Mapi32ExtHost.set_last_error(code); return MAPI_E_FAILURE }
+    }
+    let budget = ByteBudget.new(MAX_MESSAGE_BYTES)
+    let cap_raw = match read_bstr_ptr_ansi(pbstr_caption, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let lbl_raw = match read_bstr_ptr_ansi(pbstr_label, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let in_count = guest_rd_u32(lpn_recipients).to_u64()
+    if in_count > MAX_RECIPIENTS { return MAPI_E_TOO_MANY_RECIPIENTS }
+    let initial = match snapshot_initial_recips(in_count, pp_recips, mut budget) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let eff_edit = if edit_fields == 0u32 && !initial.is_empty() {
+        let mx = MAPI_TO
+        for i in 0u64..initial.len() {
+            let c = initial[i].cls
+            if c > mx { mx = c }
+        }
+        if mx > BMAPI_BCC { BMAPI_BCC } else { mx }
+    } else {
+        edit_fields
+    }
+
+    if session == 0u64 || session > 0xFFFF_FFFFu64 || !Mapi32ExtHost.session_exists(session) {
+        return MAPI_E_INVALID_SESSION
+    }
+    let init_map: Map<u64, u32> = Map.new()
+    for i in 0u64..initial.len() {
+        let ir = initial[i]
+        if !Mapi32ExtHost.session_exists(ir.sid) { return MAPI_E_UNKNOWN_RECIPIENT }
+        if !init_map.contains(ir.sid) { init_map.insert(ir.sid, ir.cls) }
+    }
+    let all_sids = Mapi32ExtHost.live_session_ids()
+    if all_sids.len() > MAX_RECIPIENTS { return MAPI_E_TOO_MANY_RECIPIENTS }
+    let live_sids: Vec<u64> = []
+    for i in 0u64..all_sids.len() {
+        let s = all_sids[i]
+        if s != 0u64 && s <= 0xFFFF_FFFFu64 { live_sids.push(s) }
+    }
+    live_sids.sort()
+    let rows: Vec<DirectoryRow> = Vec.with_capacity(live_sids.len())
+    for i in 0u64..live_sids.len() {
+        let s = live_sids[i]
+        let (is_sel, cls): (bool, u32) = match init_map.lookup(s) {
+            .Some(c) => (true, c)
+            .None => (false, MAPI_TO)
+        }
+        rows.push(DirectoryRow {
+            sid: s, recip_class: cls,
+            name: session_identity_name(s),
+            address: session_identity_address(s),
+            entry_id: make_local_entry_id(4u32, s),
+            initially_selected: is_sel
+        })
+    }
+
+    if !Mapi32ExtHost.is_interactive_or_modal_driver() {
+        Mapi32ExtHost.set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return MAPI_E_NOT_SUPPORTED
+    }
+    let caption = match ansi_to_dialog_units(cap_raw) {
+        .Some(u) => move u
+        .None => ascii_to_units("Address Book")
+    }
+    let label = if eff_edit == 1u32 {
+        match ansi_to_dialog_units(lbl_raw) {
+            .Some(u) => move u
+            .None => default_label_units(eff_edit)
+        }
+    } else {
+        default_label_units(eff_edit)
+    }
+    let tmpl = build_address_template(caption.view_of(), label.view_of(), eff_edit)
+    let tmpl_va = heap_alloc_zero(mut state, tmpl.len())
+    if tmpl_va == 0u64 { return MAPI_E_INSUFFICIENT_MEMORY }
+    guest_write_bytes(tmpl_va, tmpl.view_of())
+
+    let tok = state.next_dlg_token
+    state.next_dlg_token = if tok == 0xFFFF_FFFEu32 { 1u32 } else { tok + 1u32 }
+    state.active_dlgs.insert(tok, AddressDialogSession {
+        token: tok, hwnd: 0u64, dlg_id: 0u64, list_hwnd: 0u64, list_id: 0u64,
+        phase: DLG_INIT, ended_by_us: false, edit_fields: eff_edit,
+        rows: move rows, has_selected: false, selected: [], error: 0u32
+    })
+
+    Mapi32ExtHost.set_last_error(0u32)
+    let res = Mapi32ExtHost.dialog_box_indirect_param_w(tmpl_va, owner, dlgproc_address_va(state), tok.to_u64())
+    heap_free_raw(mut state, tmpl_va)
+
+    let .Some(dlg) = state.active_dlgs.remove(tok) else { return MAPI_E_FAILURE }
+    if dlg.hwnd != 0u64 { let _ = state.dlg_by_hwnd.remove(dlg.hwnd) }
+    if dlg.error != 0u32 {
+        Mapi32ExtHost.set_last_error(dlg.error)
+        return if dlg.error == ERROR_NOT_SUPPORTED || dlg.error == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION {
+            MAPI_E_NOT_SUPPORTED
+        } else {
+            MAPI_E_FAILURE
+        }
+    }
+    if res == -1i64 {
+        let le = Mapi32ExtHost.get_last_error()
+        return if le == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION || le == ERROR_NOT_SUPPORTED {
+            MAPI_E_NOT_SUPPORTED
+        } else {
+            MAPI_E_FAILURE
+        }
+    }
+    if res == IDCANCEL.to_i64() { return MAPI_USER_ABORT }
+    if res != IDOK.to_i64() || !dlg.has_selected { return MAPI_E_FAILURE }
+
+    match Mapi32ExtHost.validate_owner_window(owner) {
+        .None => if orig_owner_id != 0u64 { Mapi32ExtHost.set_last_error(ERROR_INVALID_WINDOW_HANDLE); return MAPI_E_FAILURE }
+        .Valid(id) => if orig_owner_id == 0u64 || id != orig_owner_id { Mapi32ExtHost.set_last_error(ERROR_INVALID_WINDOW_HANDLE); return MAPI_E_FAILURE }
+        .Invalid(code) => { Mapi32ExtHost.set_last_error(code); return MAPI_E_FAILURE }
+    }
+    if !Mapi32ExtHost.session_exists(session) { return MAPI_E_INVALID_SESSION }
+    let chosen = move dlg.selected
+    for i in 0u64..chosen.len() {
+        let r = chosen[i]
+        if r.sid == 0u64 || r.sid > 0xFFFF_FFFFu64 { return MAPI_E_UNKNOWN_RECIPIENT }
+        let exp = make_local_entry_id(4u32, r.sid)
+        for j in 0u64..28u64 { if r.entry_id[j] != exp[j] { return MAPI_E_UNKNOWN_RECIPIENT } }
+        if !Mapi32ExtHost.session_exists(r.sid) { return MAPI_E_UNKNOWN_RECIPIENT }
+    }
+    if chosen.is_empty() {
+        return if Mapi32ExtHost.output_watch_commit_pair(w_info, lpl_info, 0u64, w_count, lpn_recipients, 0u32) {
+            SUCCESS_SUCCESS
+        } else {
+            MAPI_E_FAILURE
+        }
+    }
+    if chosen.len() > MAX_RECIPIENTS { return MAPI_E_TOO_MANY_RECIPIENTS }
+    let count = chosen.len()
+    let entries: Vec<AddressEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let r = chosen[i]
+        entries.push(AddressEntry {
+            recip_class: r.recip_class
+            name: clone_bytes(r.name.view_of())
+            address: clone_bytes(r.address.view_of())
+            entry_id: r.entry_id
+        })
+    }
+    let handle_tok = match insert_address_handle(mut state, move entries) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    if !Mapi32ExtHost.output_watch_commit_pair(w_info, lpl_info, handle_tok.to_u64(), w_count, lpn_recipients, count.to_u32()) {
+        let _ = take_address_handle(mut state, handle_tok)
+        return MAPI_E_FAILURE
+    }
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPIGetAddress` (ord 226, 3 Win64 arguments).
+pub fn op_bmapi_get_address(
+    mut state: Mapi32ExtState,
+    ul_recipient_data: u32,
+    c_recipients: u32,
+    pp_recips: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if c_recipients == 0u32 {
+        let _ = take_address_handle(mut state, ul_recipient_data)
+        return SUCCESS_SUCCESS
+    }
+    let .Some(entry) = take_address_handle(mut state, ul_recipient_data) else {
+        return MAPI_E_INVALID_RECIPS
+    }
+    let count = c_recipients.to_u64()
+    if count != entry.recips.len() || count > MAX_RECIPIENTS { return MAPI_E_INVALID_RECIPS }
+    let sa = match SafeArrayAccess.open(pp_recips, count, VB_RECIP_SIZE, true, MAPI_E_INVALID_RECIPS) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return MAPI_E_FAILURE
+        .Err(e) => return e
+    }
+    if sa.c_elements > MAX_RECIPIENTS || !span_readable(sa.data, sa.c_elements * VB_RECIP_SIZE) {
+        sa.close()
+        return MAPI_E_INVALID_RECIPS
+    }
+    let budget = ByteBudget.new(MAX_UNPACK_BSTR_BYTES)
+    let staged: Vec<StagedVbRecip> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let r = entry.recips[i]
+        match stage_recip_fields(
+            mut state, 0u32, r.recip_class,
+            false, 0u64, r.name.view_of(),
+            false, 0u64, r.address.view_of(),
+            r.entry_id, true, false, mut budget,
+        ) {
+            .Ok(s) => staged.push(s)
+            .Err(e) => { free_staged_recips(staged.view_of()); sa.close(); return e }
+        }
+    }
+    let protected: [AddrSpan; 3] = [
+        sa.data_span(sa.c_elements),
+        sa.desc_span(),
+        AddrSpan { start: pp_recips, len: 8u64 },
+    ]
+    let old_set: Set<u64> = Set.new()
+    for i in 0u64..count {
+        let vr = sa.data + i * VB_RECIP_SIZE
+        old_bstr_record(mut old_set, guest_rd_u64(vr + 8u64), protected)
+        old_bstr_record(mut old_set, guest_rd_u64(vr + 16u64), protected)
+        old_bstr_record(mut old_set, guest_rd_u64(vr + 32u64), protected)
+    }
+    for i in count..sa.c_elements {
+        let vr = sa.data + i * VB_RECIP_SIZE
+        old_bstr_exclude(mut old_set, guest_rd_u64(vr + 8u64))
+        old_bstr_exclude(mut old_set, guest_rd_u64(vr + 16u64))
+        old_bstr_exclude(mut old_set, guest_rd_u64(vr + 32u64))
+    }
+    for i in 0u64..count {
+        commit_vb_recip(staged[i], sa.data + i * VB_RECIP_SIZE)
+    }
+    sa.close()
+    old_bstr_free_all(old_set)
+    SUCCESS_SUCCESS
+}

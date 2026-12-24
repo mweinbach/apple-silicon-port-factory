@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/idle.rs.
+// MAPI idle routines. Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec supply the
+// decorated names and ordinals (LGPL-2.1-or-later). Types and flags follow
+// mapiutil.h and Microsoft Learn FNIDLE / MAPIInitIdle / FtgRegisterIdleRoutine.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `MAPIInitIdle@4`, `MAPIDeinitIdle@0`, `FtgRegisterIdleRoutine@20`,
+/// `EnableIdleRoutine@8`, `DeregisterIdleRoutine@4`, `ChangeIdleRoutine@28`,
+/// plus cooperative host tick helpers `dispatch_idle_tick` and `next_idle_deadline`.
+namespace win32_mapi32_ext
+
+priv const FIROWAIT: u16 = 0x0001u16
+priv const FIROINTERVAL: u16 = 0x0002u16
+priv const FIRODISABLED: u16 = 0x0020u16
+priv const FIRCPFN: u16 = 0x0001u16
+priv const FIRCPV: u16 = 0x0002u16
+priv const FIRCPRI: u16 = 0x0004u16
+priv const FIRCCSEC: u16 = 0x0008u16
+priv const FIRCIRO: u16 = 0x0010u16
+priv const TICKS_PER_CSEC: u64 = 100_000u64
+
+@derive(Copy, Eq, Show)
+priv struct IdleRoutine {
+    tag: u32
+    callback: u64
+    context: u64
+    priority: i16
+    period: u64
+    options: u16
+    started: u64
+    called: bool
+}
+
+priv fn idle_routine_enabled(r: IdleRoutine) -> bool {
+    (r.options & FIRODISABLED) == 0u16
+}
+
+priv fn idle_routine_valid(state: Mapi32ExtState, r: IdleRoutine) -> bool needs { Mapi32ExtHost } {
+    if (r.options & (0xFFFFu16 ^ (FIROWAIT | FIROINTERVAL | FIRODISABLED))) != 0u16 {
+        return false
+    }
+    let mode = r.options & (FIROWAIT | FIROINTERVAL)
+    r.priority != 0i16 && (mode == FIROWAIT || mode == FIROINTERVAL) && is_valid_fn_target(state, r.callback)
+}
+
+priv fn idle_routine_deadline(r: IdleRoutine, input_100ns: u64) -> u64 {
+    if (r.options & FIROWAIT) != 0u16 {
+        if r.called { return sat_add64(r.started, TICKS_PER_CSEC) }
+        let base = if r.started > input_100ns { r.started } else { input_100ns }
+        return sat_add64(base, r.period)
+    }
+    sat_add64(r.started, r.period)
+}
+
+priv fn idle_last_input_100ns(now: u64) -> u64 needs { Mapi32ExtHost } {
+    let .Some(input_ms) = Mapi32ExtHost.last_input_time_ms() else { return now }
+    let millis = now / 10_000u64
+    let age = wrap_sub_u32(low_u32(millis), input_ms).to_u64()
+    sat_sub64(millis, age) * 10_000u64
+}
+
+/// Compute the earliest enabled idle deadline (in 100ns interrupt-time units),
+/// or `.None` if no job is enabled or a wakeup is already posted.
+pub fn next_idle_deadline(state: Mapi32ExtState, input_100ns: u64) -> Option<u64> {
+    if !state.idle_active || state.idle_posted { return .None }
+    let best: Option<u64> = .None
+    for i in 0u64..state.idle_jobs.len() {
+        let job = state.idle_jobs[i]
+        if !idle_routine_enabled(job) { continue }
+        let d = idle_routine_deadline(job, input_100ns)
+        let eff = if d > state.idle_retry_100ns { d } else { state.idle_retry_100ns }
+        best = match best {
+            .None => .Some(eff)
+            .Some(cur) => .Some(if eff < cur { eff } else { cur })
+        }
+    }
+    best
+}
+
+priv fn idle_notify_host(state: Mapi32ExtState) needs { Mapi32ExtHost } {
+    if !state.idle_active { return }
+    let now = Mapi32ExtHost.interrupt_time_100ns()
+    let due = next_idle_deadline(state, idle_last_input_100ns(now))
+    Mapi32ExtHost.idle_schedule(state.idle_owner_tid, due)
+}
+
+/// Cooperative host tick invoked on the `MAPIInitIdle` owner thread when its
+/// scheduled wakeup fires. Executes at most one highest-priority due routine
+/// and reschedules the next deadline via `Mapi32ExtHost.idle_schedule`.
+pub fn dispatch_idle_tick(
+    mut state: Mapi32ExtState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if state.destroyed || !state.idle_active { return .None }
+    let tid = Mapi32ExtHost.current_thread_id()
+    if tid != state.idle_owner_tid { return .None }
+    let busy = Mapi32ExtHost.queue_is_busy_for_idle()
+    let quit = Mapi32ExtHost.has_pending_quit()
+    let now = Mapi32ExtHost.interrupt_time_100ns()
+    let input = idle_last_input_100ns(now)
+    let chosen_idx: Option<u64> = .None
+    if !quit {
+        let best_pri: i16 = -32768i16
+        for i in 0u64..state.idle_jobs.len() {
+            let job = state.idle_jobs[i]
+            if idle_routine_enabled(job) && (!busy || job.priority > 0i16) && idle_routine_deadline(job, input) <= now {
+                if chosen_idx.is_none() || job.priority >= best_pri {
+                    chosen_idx = .Some(i)
+                    best_pri = job.priority
+                }
+            }
+        }
+    }
+    if chosen_idx is .Some(idx) {
+        let job = state.idle_jobs[idx]
+        state.idle_jobs.items[idx] = IdleRoutine {
+            tag: job.tag
+            callback: job.callback
+            context: job.context
+            priority: job.priority
+            period: job.period
+            options: job.options
+            started: now
+            called: true
+        }
+        state.idle_running_tag = job.tag
+        let valid = is_valid_fn_target(state, job.callback)
+        if valid {
+            let _ = Mapi32ExtHost.call_guest8(job.callback, job.context, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else {
+            let kept: Vec<IdleRoutine> = []
+            for i in 0u64..state.idle_jobs.len() {
+                let r = state.idle_jobs[i]
+                if r.tag != job.tag || r.callback != job.callback { kept.push(r) }
+            }
+            state.idle_jobs = move kept
+        }
+        state.idle_running_tag = 0u32
+    }
+    state.idle_posted = false
+    state.idle_retry_100ns = sat_add64(Mapi32ExtHost.interrupt_time_100ns(), TICKS_PER_CSEC)
+    let next = next_idle_deadline(state, idle_last_input_100ns(Mapi32ExtHost.interrupt_time_100ns()))
+    Mapi32ExtHost.idle_schedule(state.idle_owner_tid, next)
+    next
+}
+
+/// `MAPIInitIdle@4` (ord 49).
+pub fn op_mapi_init_idle(
+    mut state: Mapi32ExtState,
+    reserved_va: u64,
+) -> i32 needs { Mapi32ExtHost } {
+    if reserved_va != 0u64 { return 1i32 }
+    if state.idle_active {
+        let .Some(n) = checked_add32(state.idle_refs, 1u32) else { return 1i32 }
+        if !Mapi32ExtHost.queue_alive(state.idle_owner_tid) { return 1i32 }
+        state.idle_refs = n
+        return 0i32
+    }
+    let tid = Mapi32ExtHost.current_thread_id()
+    if tid == 0u64 || !Mapi32ExtHost.idle_init(tid) { return 1i32 }
+    state.idle_active = true
+    state.idle_refs = 1u32
+    state.idle_owner_tid = tid
+    state.idle_posted = false
+    state.idle_running_tag = 0u32
+    state.idle_retry_100ns = 0u64
+    state.idle_jobs.clear()
+    Mapi32ExtHost.adjust_object_count(1i32)
+    0i32
+}
+
+/// `MAPIDeinitIdle@0` (ord 50).
+pub fn op_mapi_deinit_idle(mut state: Mapi32ExtState) needs { Mapi32ExtHost } {
+    if !state.idle_active { return }
+    state.idle_refs -= 1u32
+    if state.idle_refs != 0u32 { return }
+    state.idle_active = false
+    state.idle_posted = false
+    state.idle_jobs.clear()
+    Mapi32ExtHost.idle_deinit()
+    Mapi32ExtHost.adjust_object_count(-1i32)
+}
+
+/// `FtgRegisterIdleRoutine@20` (ord 52).
+pub fn op_ftg_register_idle_routine(
+    mut state: Mapi32ExtState,
+    callback_va: u64,
+    context_va: u64,
+    priority: i16,
+    centiseconds: u32,
+    options: u16,
+) -> u64 needs { Mapi32ExtHost } {
+    if !state.idle_active { return 0u64 }
+    let now = Mapi32ExtHost.interrupt_time_100ns()
+    let job = IdleRoutine {
+        tag: 0u32
+        callback: callback_va
+        context: context_va
+        priority
+        period: centiseconds.to_u64() * TICKS_PER_CSEC
+        options
+        started: now
+        called: false
+    }
+    if !idle_routine_valid(state, job) { return 0u64 }
+    let id = state.idle_next_tag
+    if id == 0xFFFF_FFFFu32 { return 0u64 }
+    state.idle_next_tag = id + 1u32
+    job.tag = id
+    state.idle_jobs.push(job)
+    idle_notify_host(state)
+    id.to_u64()
+}
+
+/// `EnableIdleRoutine@8` (ord 53).
+pub fn op_enable_idle_routine(
+    mut state: Mapi32ExtState,
+    tag_va: u64,
+    enabled: i32,
+) needs { Mapi32ExtHost } {
+    if !state.idle_active || tag_va == 0u64 || tag_va > 0xFFFF_FFFFu64 { return }
+    let tag = tag_va.to_u32()
+    for i in 0u64..state.idle_jobs.len() {
+        let job = state.idle_jobs[i]
+        if job.tag == tag {
+            if enabled == 0i32 {
+                job.options |= FIRODISABLED
+            } else if !idle_routine_enabled(job) {
+                job.options &= (0xFFFFu16 ^ FIRODISABLED)
+                job.started = Mapi32ExtHost.interrupt_time_100ns()
+                job.called = false
+            }
+            state.idle_jobs.items[i] = job
+            idle_notify_host(state)
+            return
+        }
+    }
+}
+
+/// `DeregisterIdleRoutine@4` (ord 54).
+pub fn op_deregister_idle_routine(
+    mut state: Mapi32ExtState,
+    tag_va: u64,
+) needs { Mapi32ExtHost } {
+    if !state.idle_active || tag_va == 0u64 || tag_va > 0xFFFF_FFFFu64 { return }
+    let tag = tag_va.to_u32()
+    let kept: Vec<IdleRoutine> = []
+    for i in 0u64..state.idle_jobs.len() {
+        if state.idle_jobs[i].tag != tag { kept.push(state.idle_jobs[i]) }
+    }
+    state.idle_jobs = move kept
+    idle_notify_host(state)
+}
+
+/// `ChangeIdleRoutine@28` (ord 55).
+pub fn op_change_idle_routine(
+    mut state: Mapi32ExtState,
+    tag_va: u64,
+    callback_va: u64,
+    context_va: u64,
+    priority: i16,
+    centiseconds: u32,
+    options: u16,
+    changes: u16,
+) needs { Mapi32ExtHost } {
+    if changes == 0u16 || (changes & (0xFFFFu16 ^ (FIRCPFN | FIRCPV | FIRCPRI | FIRCCSEC | FIRCIRO))) != 0u16 {
+        return
+    }
+    if !state.idle_active || tag_va == 0u64 || tag_va > 0xFFFF_FFFFu64 { return }
+    let tag = tag_va.to_u32()
+    for i in 0u64..state.idle_jobs.len() {
+        let cur = state.idle_jobs[i]
+        if cur.tag == tag {
+            let next = cur
+            if (changes & FIRCPFN) != 0u16 { next.callback = callback_va }
+            if (changes & FIRCPV) != 0u16 { next.context = context_va }
+            if (changes & FIRCPRI) != 0u16 { next.priority = priority }
+            if (changes & FIRCCSEC) != 0u16 { next.period = centiseconds.to_u64() * TICKS_PER_CSEC }
+            if (changes & FIRCIRO) != 0u16 { next.options = options }
+            if (changes & (FIRCCSEC | FIRCIRO)) != 0u16 {
+                next.started = Mapi32ExtHost.interrupt_time_100ns()
+                next.called = false
+            }
+            if idle_routine_valid(state, next) {
+                state.idle_jobs.items[i] = next
+                idle_notify_host(state)
+            }
+            return
+        }
+    }
+}

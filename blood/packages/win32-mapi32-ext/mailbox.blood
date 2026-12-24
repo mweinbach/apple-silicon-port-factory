@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/mailbox.rs.
+// Simple MAPI local draft store helpers and `MAPISaveMail`, `MAPIFindNext`,
+// and `MAPIReadMail` (assigned to slot `0x7B` per split `#846`).
+// Adapted from Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `MAPISaveMail` (ord 212), `MAPIReadMail` (ord 213), `MAPIFindNext` (ord 214),
+/// linked-MAPI-buffer `MapiMessage` serialization, and an optional standalone
+/// `MailboxStore` container mirroring `SimpleMapiState`.
+namespace win32_mapi32_ext
+
+pub const MAPI_UNREAD: u32 = 1u32
+priv const MAPI_UNREAD_ONLY: u32 = 0x20u32
+priv const MAPI_ENVELOPE_ONLY: u32 = 0x40u32
+priv const MAPI_PEEK: u32 = 0x80u32
+priv const MAPI_BODY_AS_FILE: u32 = 0x200u32
+priv const MAILBOX_MAX_FIELD: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAILBOX_MAX_RECIPS: u64 = 4096u64
+priv const MAILBOX_MAX_STORE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn stored_recip_bytes(r: MailRecipient) -> u64 {
+    sat_add64(
+        sat_add64(MAPI_RECIP_DESC_SIZE, r.name.len()),
+        sat_add64(r.address.len(), r.entry_id.len()),
+    )
+}
+
+pub fn stored_mail_bytes(m: StoredMail) -> u64 {
+    let total = sat_add64(MAPI_MESSAGE_SIZE, m.id.len())
+    total = sat_add64(total, m.subject.len())
+    total = sat_add64(total, m.note_text.len())
+    total = sat_add64(total, m.msg_type.len())
+    total = sat_add64(total, m.date_received.len())
+    total = sat_add64(total, m.conversation_id.len())
+    if m.originator is .Some(orig) {
+        total = sat_add64(total, stored_recip_bytes(orig))
+    }
+    for i in 0u64..m.recipients.len() {
+        total = sat_add64(total, stored_recip_bytes(m.recipients[i]))
+    }
+    total
+}
+
+priv fn mb_alloc_more_zero(root_va: u64, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if bytes > 0xFFFF_FFFFu64 { return .None }
+    let r = Mapi32ExtHost.mapi_alloc_more(bytes.to_u32(), root_va)
+    if r.hr != S_OK || r.ptr == 0u64 { return .None }
+    guest_zero(r.ptr, bytes)
+    .Some(r.ptr)
+}
+
+priv fn mb_alloc_text(root_va: u64, bytes: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let .Some(need) = checked_add64(bytes.len(), 1u64) else { return .None }
+    let .Some(p) = mb_alloc_more_zero(root_va, need) else { return .None }
+    guest_write_bytes(p, bytes)
+    .Some(p)
+}
+
+priv fn mb_alloc_recips(root_va: u64, recips: [MailRecipient]) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let n = recips.len()
+    if n == 0u64 { return .Some(0u64) }
+    let .Some(arr_bytes) = checked_mul64(n, MAPI_RECIP_DESC_SIZE) else { return .None }
+    let .Some(arr_va) = mb_alloc_more_zero(root_va, arr_bytes) else { return .None }
+    for i in 0u64..n {
+        let r = recips[i]
+        let eid_va: u64 = if r.entry_id.is_empty() {
+            0u64
+        } else {
+            let .Some(q) = mb_alloc_more_zero(root_va, r.entry_id.len()) else { return .None }
+            guest_write_bytes(q, r.entry_id.view_of())
+            q
+        }
+        let .Some(name_va) = mb_alloc_text(root_va, r.name.view_of()) else { return .None }
+        let .Some(addr_va) = mb_alloc_text(root_va, r.address.view_of()) else { return .None }
+        let off = arr_va + i * MAPI_RECIP_DESC_SIZE
+        guest_wr_u32(off, 0u32)
+        guest_wr_u32(off + 4u64, r.class)
+        guest_wr_u64(off + 8u64, name_va)
+        guest_wr_u64(off + 16u64, addr_va)
+        guest_wr_u32(off + 24u64, r.entry_id.len().to_u32())
+        guest_wr_u32(off + 28u64, 0u32)
+        guest_wr_u64(off + 32u64, eid_va)
+    }
+    .Some(arr_va)
+}
+
+priv fn mb_serialize_message(m: StoredMail, envelope_only: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let root_r = Mapi32ExtHost.mapi_alloc_buffer(MAPI_MESSAGE_SIZE.to_u32())
+    if root_r.hr != S_OK || root_r.ptr == 0u64 { return .None }
+    let root = root_r.ptr
+    guest_zero(root, MAPI_MESSAGE_SIZE)
+
+    let .Some(subj_va) = mb_alloc_text(root, m.subject.view_of()) else {
+        let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+    }
+    let note_va: u64 = if envelope_only {
+        0u64
+    } else {
+        let .Some(p) = mb_alloc_text(root, m.note_text.view_of()) else {
+            let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+        }
+        p
+    }
+    let .Some(type_va) = mb_alloc_text(root, m.msg_type.view_of()) else {
+        let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+    }
+    let .Some(date_va) = mb_alloc_text(root, m.date_received.view_of()) else {
+        let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+    }
+    let .Some(conv_va) = mb_alloc_text(root, m.conversation_id.view_of()) else {
+        let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+    }
+    let orig_va: u64 = match m.originator {
+        .Some(orig) => {
+            let single: [MailRecipient; 1] = [orig.clone_rec()]
+            let .Some(p) = mb_alloc_recips(root, single) else {
+                let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+            }
+            p
+        }
+        .None => 0u64
+    }
+    let .Some(recips_va) = mb_alloc_recips(root, m.recipients.view_of()) else {
+        let _ = Mapi32ExtHost.mapi_free_buffer(root); return .None
+    }
+
+    guest_wr_u32(root, 0u32)
+    guest_wr_u64(root + 8u64, subj_va)
+    guest_wr_u64(root + 16u64, note_va)
+    guest_wr_u64(root + 24u64, type_va)
+    guest_wr_u64(root + 32u64, date_va)
+    guest_wr_u64(root + 40u64, conv_va)
+    guest_wr_u32(root + 48u64, m.flags)
+    guest_wr_u64(root + 56u64, orig_va)
+    guest_wr_u32(root + 64u64, m.recipients.len().to_u32())
+    guest_wr_u64(root + 72u64, recips_va)
+    guest_wr_u32(root + 80u64, 0u32)
+    guest_wr_u64(root + 88u64, 0u64)
+    .Some(root)
+}
+
+priv fn mb_capture_recipient(
+    va: u64,
+    originator: bool,
+) -> Option<MailRecipient> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if va == 0u64 || !readable(va, MAPI_RECIP_DESC_SIZE) { return .None }
+    let resv = guest_rd_u32(va)
+    let cls = guest_rd_u32(va + 4u64)
+    let name_va = guest_rd_u64(va + 8u64)
+    let addr_va = guest_rd_u64(va + 16u64)
+    let eid_sz = guest_rd_u32(va + 24u64).to_u64()
+    let eid_va = guest_rd_u64(va + 32u64)
+    if resv != 0u32 { return .None }
+    if originator {
+        if cls != 0u32 { return .None }
+    } else if cls < 1u32 || cls > 3u32 {
+        return .None
+    }
+    let entry_id: Vec<u8> = if eid_sz == 0u64 {
+        []
+    } else {
+        if eid_sz > MAILBOX_MAX_FIELD || eid_va == 0u64 || !readable(eid_va, eid_sz) {
+            return .None
+        }
+        guest_read_bytes(eid_va, eid_sz)
+    }
+    let .Some(name) = read_cstr_opt(name_va, MAILBOX_MAX_FIELD) else { return .None }
+    let .Some(address) = read_cstr_opt(addr_va, MAILBOX_MAX_FIELD) else { return .None }
+    .Some(MailRecipient { class: cls, name: move name, address: move address, entry_id: move entry_id })
+}
+
+priv fn mb_capture_message(
+    va: u64,
+    move id: Vec<u8>,
+) -> Result<StoredMail, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if va == 0u64 || !readable(va, MAPI_MESSAGE_SIZE) { return .Err(MAPI_E_INVALID_MESSAGE) }
+    let resv = guest_rd_u32(va)
+    if resv != 0u32 { return .Err(MAPI_E_INVALID_MESSAGE) }
+    let subj_va = guest_rd_u64(va + 8u64)
+    let note_va = guest_rd_u64(va + 16u64)
+    let type_va = guest_rd_u64(va + 24u64)
+    let date_va = guest_rd_u64(va + 32u64)
+    let conv_va = guest_rd_u64(va + 40u64)
+    let flags = guest_rd_u32(va + 48u64)
+    let orig_va = guest_rd_u64(va + 56u64)
+    let n_recips = guest_rd_u32(va + 64u64).to_u64()
+    let recips_va = guest_rd_u64(va + 72u64)
+    let n_files = guest_rd_u32(va + 80u64)
+    if n_files != 0u32 { return .Err(MAPI_E_NOT_SUPPORTED) }
+    if n_recips > MAILBOX_MAX_RECIPS { return .Err(MAPI_E_TOO_MANY_RECIPIENTS) }
+    let originator: Option<MailRecipient> = if orig_va == 0u64 {
+        .None
+    } else {
+        let .Some(r) = mb_capture_recipient(orig_va, true) else { return .Err(MAPI_E_INVALID_RECIPS) }
+        .Some(move r)
+    }
+    let recipients: Vec<MailRecipient> = Vec.with_capacity(n_recips)
+    for i in 0u64..n_recips {
+        let r_va = wrap_add_u64(recips_va, i * MAPI_RECIP_DESC_SIZE)
+        let .Some(r) = mb_capture_recipient(r_va, false) else { return .Err(MAPI_E_INVALID_RECIPS) }
+        recipients.push(move r)
+    }
+    let .Some(subject) = read_cstr_opt(subj_va, MAILBOX_MAX_FIELD) else { return .Err(MAPI_E_INVALID_MESSAGE) }
+    let .Some(note_text) = read_cstr_opt(note_va, MAILBOX_MAX_FIELD) else { return .Err(MAPI_E_INVALID_MESSAGE) }
+    let msg_type: Vec<u8> = if type_va == 0u64 {
+        let d: Vec<u8> = Vec.with_capacity(8u64)
+        push_ascii_str(mut d, "IPM.Note")
+        move d
+    } else {
+        let .Some(t) = read_cstr_opt(type_va, MAILBOX_MAX_FIELD) else { return .Err(MAPI_E_INVALID_MESSAGE) }
+        move t
+    }
+    let .Some(date_received) = read_cstr_opt(date_va, MAILBOX_MAX_FIELD) else { return .Err(MAPI_E_INVALID_MESSAGE) }
+    let .Some(conversation_id) = read_cstr_opt(conv_va, MAILBOX_MAX_FIELD) else { return .Err(MAPI_E_INVALID_MESSAGE) }
+    .Ok(StoredMail {
+        id: move id
+        subject: move subject
+        note_text: move note_text
+        msg_type: move msg_type
+        date_received: move date_received
+        conversation_id: move conversation_id
+        flags
+        originator: move originator
+        recipients: move recipients
+    })
+}
+
+priv fn mb_copy_id(out_va: u64, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_va == 0u64 || !can_access(out_va, bytes.len() + 1u64, true) { return false }
+    guest_write_bytes(out_va, bytes)
+    guest_wr_u8(out_va + bytes.len(), 0u8)
+    true
+}
+
+/// `MAPISaveMail` (ord 212).
+pub fn op_mapi_save_mail(
+    session: u64,
+    _ui: u64,
+    message_va: u64,
+    _flags: u32,
+    _reserved: u32,
+    out_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_id_va == 0u64 { return MAPI_E_INVALID_MESSAGE }
+    let .Some(existing_id) = read_terminated_raw(out_id_va, false, 512u64) else {
+        return MAPI_E_INVALID_MESSAGE
+    }
+    let mail = match mb_capture_message(message_va, clone_bytes(existing_id.view_of())) {
+        .Ok(m) => move m
+        .Err(e) => return e
+    }
+    match Mapi32ExtHost.mailbox_save_draft(session, existing_id.view_of(), mail) {
+        .SavedNew(new_id) => {
+            if !mb_copy_id(out_id_va, new_id.view_of()) {
+                let _ = Mapi32ExtHost.mailbox_delete_id(session, new_id.view_of())
+                return MAPI_E_INVALID_MESSAGE
+            }
+            SUCCESS_SUCCESS
+        }
+        .Updated => SUCCESS_SUCCESS
+        .InvalidSession => MAPI_E_INVALID_SESSION
+        .InvalidMessage => MAPI_E_INVALID_MESSAGE
+        .Failed(e) => e
+    }
+}
+
+/// `MAPIFindNext` (ord 214).
+pub fn op_mapi_find_next(
+    session: u64,
+    _ui: u64,
+    msg_type_va: u64,
+    seed_id_va: u64,
+    flags: u32,
+    _reserved: u32,
+    out_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_id_va == 0u64 { return MAPI_E_FAILURE }
+    let .Some(filter) = read_cstr_opt(msg_type_va, MAILBOX_MAX_FIELD) else { return MAPI_E_INVALID_MESSAGE }
+    let .Some(seed) = read_cstr_opt(seed_id_va, MAILBOX_MAX_FIELD) else { return MAPI_E_INVALID_MESSAGE }
+    match Mapi32ExtHost.mailbox_find_next_id(session, filter.view_of(), seed.view_of(), (flags & MAPI_UNREAD_ONLY) != 0u32) {
+        .Found(id) => if mb_copy_id(out_id_va, id.view_of()) { SUCCESS_SUCCESS } else { MAPI_E_FAILURE }
+        .InvalidSession => MAPI_E_INVALID_SESSION
+        .NoMessages => MAPI_E_NO_MESSAGES
+    }
+}
+
+/// `MAPIReadMail` (ord 213).
+pub fn op_mapi_read_mail(
+    session: u64,
+    _ui: u64,
+    msg_id_va: u64,
+    flags: u32,
+    _reserved: u32,
+    out_msg_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_msg_va == 0u64 || !writable(out_msg_va, 8u64) { return MAPI_E_FAILURE }
+    write_null_out(out_msg_va)
+    if (flags & MAPI_BODY_AS_FILE) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    let .Some(id) = read_cstr_opt(msg_id_va, MAILBOX_MAX_FIELD) else { return MAPI_E_INVALID_MESSAGE }
+    let msg = match Mapi32ExtHost.mailbox_get_message(session, id.view_of()) {
+        .Found(m) => move m
+        .InvalidSession => return MAPI_E_INVALID_SESSION
+        .InvalidMessage => return MAPI_E_INVALID_MESSAGE
+    }
+    let .Some(root) = mb_serialize_message(msg, (flags & MAPI_ENVELOPE_ONLY) != 0u32) else {
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    if (flags & MAPI_PEEK) == 0u32 {
+        Mapi32ExtHost.mailbox_clear_unread(session, id.view_of())
+    }
+    guest_wr_u64(out_msg_va, root)
+    SUCCESS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Reference owned `MailboxStore` (helper for tests and optional runner wiring)
+// ---------------------------------------------------------------------------
+
+/// Owned in-memory Simple MAPI draft store mirroring `SimpleMapiState` in
+/// `crates/win32-rt/src/misc/mapi32.rs`.
+pub struct MailboxStore {
+    pub next_msg_seq: u64
+    priv sessions: Map<u64, Vec<StoredMail>>
+}
+
+pub fn MailboxStore.new() -> MailboxStore {
+    MailboxStore { next_msg_seq: 0u64, sessions: Map.new() }
+}
+
+pub fn MailboxStore.open_session(mut st: MailboxStore, sid: u64) {
+    if !st.sessions.contains(sid) {
+        st.sessions.insert(sid, [])
+    }
+}
+
+pub fn MailboxStore.close_session(mut st: MailboxStore, sid: u64) {
+    let _ = st.sessions.remove(sid)
+}
+
+pub fn MailboxStore.has_session(st: MailboxStore, sid: u64) -> bool {
+    st.sessions.contains(sid)
+}
+
+pub fn MailboxStore.live_sessions(st: MailboxStore) -> Vec<u64> {
+    let out = clone_u64s(st.sessions.keys_view())
+    out.sort()
+    out
+}
+
+pub fn MailboxStore.save_draft(
+    mut st: MailboxStore,
+    session: u64,
+    existing_id: [u8],
+    move mail: StoredMail,
+) -> HostSaveResult {
+    let .Some(msgs) = st.sessions.remove(session) else { return .InvalidSession }
+    if existing_id.is_empty() {
+        st.next_msg_seq = wrap_add_u64(st.next_msg_seq, 1u64)
+        let id = format_mapi_msg_id(st.next_msg_seq)
+        mail.id = clone_bytes(id.view_of())
+        msgs.push(move mail)
+        st.sessions.insert(session, move msgs)
+        return .SavedNew(move id)
+    }
+    for i in 0u64..msgs.len() {
+        if bytes_eq(msgs[i].id.view_of(), existing_id) {
+            msgs.items[i] = move mail
+            st.sessions.insert(session, move msgs)
+            return .Updated
+        }
+    }
+    st.sessions.insert(session, move msgs)
+    .InvalidMessage
+}
+
+pub fn MailboxStore.find_next(
+    st: MailboxStore,
+    session: u64,
+    filter: [u8],
+    seed: [u8],
+    unread_only: bool,
+) -> HostFindResult {
+    let .Some(msgs) = st.sessions.get_view(session) else { return .InvalidSession }
+    let start: u64 = 0u64
+    if !seed.is_empty() {
+        let found = for i in 0u64..msgs.len() {
+            if bytes_eq(msgs[i].id.view_of(), seed) {
+                start = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .NoMessages }
+    }
+    for i in start..msgs.len() {
+        let m = msgs[i]
+        let ok_read = !unread_only || (m.flags & MAPI_UNREAD) != 0u32
+        let ok_type = filter.is_empty() || bytes_eq_ascii_ci(m.msg_type.view_of(), filter)
+        if ok_read && ok_type {
+            return .Found(clone_bytes(m.id.view_of()))
+        }
+    }
+    .NoMessages
+}
+
+pub fn MailboxStore.get_message(st: MailboxStore, session: u64, id: [u8]) -> HostReadResult {
+    let .Some(msgs) = st.sessions.get_view(session) else { return .InvalidSession }
+    for i in 0u64..msgs.len() {
+        if bytes_eq(msgs[i].id.view_of(), id) {
+            return .Found(msgs[i].clone_mail())
+        }
+    }
+    .InvalidMessage
+}
+
+pub fn MailboxStore.clear_unread(mut st: MailboxStore, session: u64, id: [u8]) {
+    let .Some(msgs) = st.sessions.remove(session) else { return }
+    for i in 0u64..msgs.len() {
+        if bytes_eq(msgs[i].id.view_of(), id) {
+            msgs.items[i].flags &= (0xFFFF_FFFFu32 ^ MAPI_UNREAD)
+            break
+        }
+    }
+    st.sessions.insert(session, move msgs)
+}
+
+pub fn MailboxStore.delete_id(mut st: MailboxStore, session: u64, id: [u8]) -> bool {
+    let .Some(msgs) = st.sessions.remove(session) else { return false }
+    let removed = false
+    let kept: Vec<StoredMail> = []
+    for i in 0u64..msgs.len() {
+        if !removed && bytes_eq(msgs[i].id.view_of(), id) {
+            removed = true
+        } else {
+            kept.push(msgs[i].clone_mail())
+        }
+    }
+    st.sessions.insert(session, move kept)
+    removed
+}
+
+pub fn MailboxStore.budget_info(st: MailboxStore, session: u64, existing_id: [u8]) -> HostBudgetResult {
+    let .Some(smsgs) = st.sessions.get_view(session) else { return .InvalidSession }
+    let total: u64 = 0u64
+    let keys = st.sessions.keys_view()
+    for i in 0u64..keys.len() {
+        if st.sessions.get_view(keys[i]) is .Some(list) {
+            for j in 0u64..list.len() {
+                total = sat_add64(total, stored_mail_bytes(list[j]))
+            }
+        }
+    }
+    let replaced: u64 = 0u64
+    if !existing_id.is_empty() {
+        let found = for i in 0u64..smsgs.len() {
+            if bytes_eq(smsgs[i].id.view_of(), existing_id) {
+                replaced = stored_mail_bytes(smsgs[i])
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .InvalidMessage }
+    }
+    .Ok { total_bytes: total, replaced_bytes: replaced }
+}
+
+pub fn MailboxStore.deliver_fanout(
+    mut st: MailboxStore,
+    sender: u64,
+    mail: StoredMail,
+    addressed: [AddressedRecipient],
+    targets: [u64],
+) -> u32 {
+    if sender == 0u64 || sender > 0xFFFF_FFFFu64 || !st.sessions.contains(sender) {
+        return MAPI_E_INVALID_SESSION
+    }
+    for i in 0u64..targets.len() {
+        if !st.sessions.contains(targets[i]) { return MAPI_E_UNKNOWN_RECIPIENT }
+    }
+    let used: u64 = 0u64
+    let keys = st.sessions.keys_view()
+    for i in 0u64..keys.len() {
+        if st.sessions.get_view(keys[i]) is .Some(list) {
+            for j in 0u64..list.len() {
+                used = sat_add64(used, stored_mail_bytes(list[j]))
+                if used > MAILBOX_MAX_STORE_BYTES { return MAPI_E_INSUFFICIENT_MEMORY }
+            }
+        }
+    }
+    let base = stored_mail_bytes(mail)
+    let seq = st.next_msg_seq
+    let ids: Vec<Vec<u8>> = Vec.with_capacity(targets.len())
+    for i in 0u64..targets.len() {
+        let target = targets[i]
+        let .Some(ns) = checked_add64(seq, 1u64) else { return MAPI_E_INSUFFICIENT_MEMORY }
+        seq = ns
+        let id = format_mapi_msg_id(seq)
+        let .Some(u1) = checked_add64(used, base + id.len()) else { return MAPI_E_INSUFFICIENT_MEMORY }
+        used = u1
+        for j in 0u64..addressed.len() {
+            let ar = addressed[j]
+            if ar.recipient.class != 3u32 || ar.target_session == target {
+                let .Some(u2) = checked_add64(used, stored_recip_bytes(ar.recipient)) else {
+                    return MAPI_E_INSUFFICIENT_MEMORY
+                }
+                used = u2
+            }
+        }
+        if used > MAILBOX_MAX_STORE_BYTES { return MAPI_E_INSUFFICIENT_MEMORY }
+        ids.push(move id)
+    }
+    for i in 0u64..targets.len() {
+        let target = targets[i]
+        let recips: Vec<MailRecipient> = []
+        for j in 0u64..addressed.len() {
+            let ar = addressed[j]
+            if ar.recipient.class != 3u32 || ar.target_session == target {
+                recips.push(ar.recipient.clone_rec())
+            }
+        }
+        let copy = mail.clone_mail()
+        copy.id = clone_bytes(ids[i].view_of())
+        copy.recipients = move recips
+        if st.sessions.remove(target) is .Some(msgs) {
+            msgs.push(move copy)
+            st.sessions.insert(target, move msgs)
+        }
+    }
+    st.next_msg_seq = seq
+    SUCCESS_SUCCESS
+}

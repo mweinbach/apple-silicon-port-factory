@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/table.rs and display_table.rs.
+// ABI from mapiutil.h, mapidefs.h, and Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `CreateTable@36` (`ITableData`, 12 vtable slots) and `BuildDisplayTable@40`.
+namespace win32_mapi32_ext
+
+priv const TBLTYPE_KEYSET: u32 = 1u32
+priv const TBLTYPE_DYNAMIC: u32 = 2u32
+
+priv struct TableRow {
+    props: Vec<MapiProp>
+}
+
+priv fn clone_table_row(r: TableRow) -> TableRow {
+    let out: Vec<MapiProp> = Vec.with_capacity(r.props.len())
+    for i in 0u64..r.props.len() {
+        out.push(r.props[i].clone_prop())
+    }
+    TableRow { props: move out }
+}
+
+priv fn clone_table_rows(rows: [TableRow]) -> Vec<TableRow> {
+    let out: Vec<TableRow> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(clone_table_row(rows[i]))
+    }
+    out
+}
+
+priv struct TableObj {
+    refs: u32
+    this_va: u64
+    alloc: MapiAllocators
+    kind: u32
+    key_tag: u32
+    columns: Vec<u32>
+    rows: Vec<TableRow>
+}
+
+priv fn row_find_prop(row: TableRow, tag: u32) -> Option<MapiProp> {
+    for i in 0u64..row.props.len() {
+        if row.props[i].matches_tag(tag) {
+            return .Some(row.props[i].clone_prop())
+        }
+    }
+    .None
+}
+
+priv fn rows_find_index(rows: [TableRow], key: MapiProp) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if row_find_prop(rows[i], key.tag) is .Some(found) {
+            if found.eq_prop(key) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn validate_table_columns(columns: [u32]) -> Result<(), i32> {
+    for i in 0u64..columns.len() {
+        let tag = columns[i]
+        if tag == PT_NULL { continue }
+        let pid = prop_id(tag)
+        if pid == PROP_ID_NULL || pid == PROP_ID_INVALID { return .Err(MAPI_E_COMPUTED) }
+        if prop_type(tag) != PT_UNSPECIFIED {
+            if prop_fixed_size(prop_type(tag)) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn capture_table_row(
+    key_tag: u32,
+    row_va: u64,
+) -> Result<TableRow, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if row_va == 0u64 || !readable(row_va, SROW_SIZE) { return .Err(E_INVALIDARG) }
+    let c_values = guest_rd_u32(row_va + 4u64)
+    let lp_props = guest_rd_u64(row_va + 8u64)
+    let props = match capture_prop_array(lp_props, c_values) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let ids: Set<u32> = Set.new()
+    let has_key = false
+    for i in 0u64..props.len() {
+        let tag = props[i].tag
+        if !ids.insert(prop_id(tag)) { return .Err(MAPI_E_COMPUTED) }
+        if tag == key_tag { has_key = true }
+    }
+    if !has_key { return .Err(MAPI_E_COMPUTED) }
+    .Ok(TableRow { props: move props })
+}
+
+priv fn capture_table_rows(
+    key_tag: u32,
+    set_va: u64,
+) -> Result<Vec<TableRow>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(set_va, 8u64) { return .Err(E_INVALIDARG) }
+    let n = guest_rd_u32(set_va).to_u64()
+    if n > 65535u64 || !readable(set_va, 8u64 + n * SROW_SIZE) { return .Err(E_INVALIDARG) }
+    let rows: Vec<TableRow> = Vec.with_capacity(n)
+    let bytes: u64 = 0u64
+    for i in 0u64..n {
+        let row = match capture_table_row(key_tag, set_va + 8u64 + i * SROW_SIZE) {
+            .Ok(r) => move r
+            .Err(e) => return .Err(e)
+        }
+        for j in 0u64..row.props.len() {
+            bytes += row.props[j].data.len() + SPROP_VALUE_SIZE
+        }
+        if bytes > VAL_LIMIT { return .Err(E_OUTOFMEMORY) }
+        rows.push(move row)
+    }
+    .Ok(move rows)
+}
+
+priv fn capture_table_key(
+    key_tag: u32,
+    prop_va: u64,
+) -> Result<MapiProp, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if prop_va == 0u64 || !readable(prop_va, SPROP_VALUE_SIZE) { return .Err(E_INVALIDARG) }
+    let tag = guest_rd_u32(prop_va)
+    if tag != key_tag { return .Err(MAPI_E_COMPUTED) }
+    capture_prop(prop_va)
+}
+
+priv fn table_owned_row(
+    mut state: Mapi32ExtState,
+    alloc: MapiAllocators,
+    row: TableRow,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let root = match alloc.allocate(mut state, SROW_SIZE) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let values_va = match alloc.alloc_more(mut state, root, SPROP_VALUE_SIZE * row.props.len()) {
+        .Ok(p) => p
+        .Err(e) => { alloc.free_buf(state, root); return .Err(e) }
+    }
+    for i in 0u64..row.props.len() {
+        if alloc.copy_prop_at(mut state, root, values_va + i * SPROP_VALUE_SIZE, row.props[i]) is .Err(e) {
+            alloc.free_buf(state, root)
+            return .Err(e)
+        }
+    }
+    guest_wr_u32(root, 0u32)
+    guest_wr_u32(root + 4u64, row.props.len().to_u32())
+    guest_wr_u64(root + 8u64, values_va)
+    .Ok(root)
+}
+
+priv fn table_add_ref_by_id(mut state: Mapi32ExtState, tid: u32) -> u32 {
+    let .Some(t) = state.tables.remove(tid) else { return 0u32 }
+    let next = if t.refs == 0xFFFF_FFFFu32 { 0xFFFF_FFFFu32 } else { t.refs + 1u32 }
+    t.refs = next
+    state.tables.insert(tid, move t)
+    next
+}
+
+priv fn table_release_by_id(
+    mut state: Mapi32ExtState,
+    tid: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let .Some(t) = state.tables.remove(tid) else { return 0u32 }
+    if t.refs > 1u32 {
+        let rem = t.refs - 1u32
+        t.refs = rem
+        state.tables.insert(tid, move t)
+        return rem
+    }
+    let va = t.this_va
+    free_com_obj(mut state, va)
+    Mapi32ExtHost.adjust_object_count(-1i32)
+    0u32
+}
+
+priv fn table_upsert_rows(mut state: Mapi32ExtState, tid: u32, move input: Vec<TableRow>) {
+    let .Some(t) = state.tables.remove(tid) else { return }
+    for i in 0u64..input.len() {
+        let row = clone_table_row(input[i])
+        if row_find_prop(row, t.key_tag) is .Some(key) {
+            if rows_find_index(t.rows.view_of(), key) is .Some(idx) {
+                t.rows.items[idx] = move row
+            } else {
+                t.rows.push(move row)
+            }
+        }
+    }
+    state.tables.insert(tid, move t)
+}
+
+/// Internal constructor shared with `BuildDisplayTable` and `IMAPISession`.
+priv fn create_table_internal(
+    mut state: Mapi32ExtState,
+    alloc: MapiAllocators,
+    kind: u32,
+    key_tag: u32,
+    move columns: Vec<u32>,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if kind > TBLTYPE_DYNAMIC { return .Err(E_INVALIDARG) }
+    if validate_table_columns(columns.view_of()) is .Err(e) { return .Err(e) }
+    let has_key = for i in 0u64..columns.len() {
+        if columns[i] == key_tag { break true }
+    } else {
+        false
+    }
+    let kt = prop_type(key_tag)
+    if !has_key || kt == PT_UNSPECIFIED || kt == PT_ERROR || kt == PT_NULL {
+        return .Err(MAPI_E_COMPUTED)
+    }
+    let tid = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_TABLE_DATA, tid, VT_TABLE_DATA_BASE) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.tables.insert(tid, TableObj {
+        refs: 1u32
+        this_va: va
+        alloc
+        kind
+        key_tag
+        columns: move columns
+        rows: []
+    })
+    Mapi32ExtHost.adjust_object_count(1i32)
+    .Ok(tid)
+}
+
+/// `CreateTable@36` (ord 61, 9 Win64 arguments).
+pub fn op_create_table(
+    mut state: Mapi32ExtState,
+    iid_va: u64,
+    alloc_fn: u64,
+    more_fn: u64,
+    free_fn: u64,
+    reserved: u64,
+    kind: u32,
+    key_tag: u32,
+    columns_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(result_va) { return E_INVALIDARG }
+    write_null_out(result_va)
+    if iid_va != 0u64 {
+        if !readable(iid_va, 16u64) { return E_INVALIDARG }
+        if !guid_eq(rd_guid(iid_va), guid_itabledata()) { return E_NOINTERFACE }
+    }
+    if reserved != 0u64 || kind > TBLTYPE_DYNAMIC { return E_INVALIDARG }
+    let alloc = match MapiAllocators.new(state, alloc_fn, more_fn, free_fn) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let columns = match read_prop_tag_array(columns_va) {
+        .Ok(c) => move c
+        .Err(e) => return e
+    }
+    let tid = match create_table_internal(mut state, alloc, kind, key_tag, move columns) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let .Some(t) = state.tables.get_view(tid) else { return E_FAIL }
+    guest_wr_u64(result_va, t.this_va)
+    S_OK
+}
+
+priv fn dispatch_table_data(
+    mut state: Mapi32ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let this_va = a.rcx
+    let .Some(tid) = lookup_com_obj(state, this_va, KIND_TABLE_DATA) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            // QueryInterface
+            let iid_va = a.rdx
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(E_POINTER) }
+            write_null_out(out_va)
+            if iid_va == 0u64 || !readable(iid_va, 16u64) { return hr_ret(E_INVALIDARG) }
+            let g = rd_guid(iid_va)
+            if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_itabledata()) {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let _ = table_add_ref_by_id(mut state, tid)
+            guest_wr_u64(out_va, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => table_add_ref_by_id(mut state, tid).to_u64()
+        2u64 => table_release_by_id(mut state, tid).to_u64()
+        3u64 => hr_ret(view_create_for_table(mut state, tid, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64)))
+        4u64 => {
+            // HrModifyRow
+            let key_tag = match state.tables.get_view(tid) {
+                .Some(t) => t.key_tag
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let row = match capture_table_row(key_tag, a.rdx) {
+                .Ok(r) => move r
+                .Err(e) => return hr_ret(e)
+            }
+            table_upsert_rows(mut state, tid, [move row])
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // HrDeleteRow
+            let key_tag = match state.tables.get_view(tid) {
+                .Some(t) => t.key_tag
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let key = match capture_table_key(key_tag, a.rdx) {
+                .Ok(k) => move k
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(t) = state.tables.remove(tid) else { return hr_ret(E_INVALIDARG) }
+            let res_hr: i32 = MAPI_E_NOT_FOUND
+            if rows_find_index(t.rows.view_of(), key) is .Some(idx) {
+                let kept: Vec<TableRow> = Vec.with_capacity(t.rows.len() - 1u64)
+                for i in 0u64..t.rows.len() {
+                    if i != idx { kept.push(clone_table_row(t.rows[i])) }
+                }
+                t.rows = move kept
+                res_hr = S_OK
+            }
+            state.tables.insert(tid, move t)
+            hr_ret(res_hr)
+        }
+        6u64 => {
+            // HrQueryRow
+            let key_va = a.rdx
+            let out_va = a.r8
+            let num_va = a.r9
+            if !out_ptr_ok(out_va) || (num_va != 0u64 && !out_u32_ok(num_va)) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let (key_tag, alloc) = match state.tables.get_view(tid) {
+                .Some(t) => (t.key_tag, t.alloc)
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let key = match capture_table_key(key_tag, key_va) {
+                .Ok(k) => move k
+                .Err(e) => return hr_ret(e)
+            }
+            let found_idx: u64 = 0u64
+            let found_row: Option<TableRow> = .None
+            if state.tables.get_view(tid) is .Some(t) {
+                if rows_find_index(t.rows.view_of(), key) is .Some(idx) {
+                    found_idx = idx
+                    found_row = .Some(clone_table_row(t.rows[idx]))
+                }
+            }
+            let .Some(row) = found_row else { return hr_ret(MAPI_E_NOT_FOUND) }
+            let copy_va = match table_owned_row(mut state, alloc, row) {
+                .Ok(p) => p
+                .Err(e) => return hr_ret(e)
+            }
+            guest_wr_u64(out_va, copy_va)
+            if num_va != 0u64 { guest_wr_u32(num_va, found_idx.to_u32()) }
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            // HrEnumRow
+            let idx = low_u32(a.rdx).to_u64()
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            let alloc = MapiAllocators.builtin()
+            let found_row: Option<TableRow> = .None
+            if state.tables.get_view(tid) is .Some(t) {
+                alloc = t.alloc
+                if idx < t.rows.len() { found_row = .Some(clone_table_row(t.rows[idx])) }
+            } else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(row) = found_row else {
+                write_null_out(out_va)
+                return hr_ret(S_OK)
+            }
+            let copy_va = match table_owned_row(mut state, alloc, row) {
+                .Ok(p) => p
+                .Err(e) => return hr_ret(e)
+            }
+            guest_wr_u64(out_va, copy_va)
+            hr_ret(S_OK)
+        }
+        8u64 => hr_ret(MAPI_E_NO_SUPPORT) // HrNotify
+        9u64 => {
+            // HrInsertRow
+            let num = low_u32(a.rdx).to_u64()
+            let key_tag = match state.tables.get_view(tid) {
+                .Some(t) => t.key_tag
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let row = match capture_table_row(key_tag, a.r8) {
+                .Ok(r) => move r
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(t) = state.tables.remove(tid) else { return hr_ret(E_INVALIDARG) }
+            let res_hr: i32 = S_OK
+            let .Some(key) = row_find_prop(row, t.key_tag) else {
+                state.tables.insert(tid, move t)
+                return hr_ret(MAPI_E_COMPUTED)
+            }
+            if rows_find_index(t.rows.view_of(), key).is_some() {
+                res_hr = MAPI_E_COLLISION
+            } else {
+                let at = if num > t.rows.len() { t.rows.len() } else { num }
+                let next: Vec<TableRow> = Vec.with_capacity(t.rows.len() + 1u64)
+                for i in 0u64..at { next.push(clone_table_row(t.rows[i])) }
+                next.push(move row)
+                for i in at..t.rows.len() { next.push(clone_table_row(t.rows[i])) }
+                t.rows = move next
+            }
+            state.tables.insert(tid, move t)
+            hr_ret(res_hr)
+        }
+        10u64 => {
+            // HrModifyRows
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let key_tag = match state.tables.get_view(tid) {
+                .Some(t) => t.key_tag
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let rows = match capture_table_rows(key_tag, a.r8) {
+                .Ok(v) => move v
+                .Err(e) => return hr_ret(e)
+            }
+            table_upsert_rows(mut state, tid, move rows)
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            // HrDeleteRows
+            let flags = low_u32(a.rdx)
+            let set_va = a.r8
+            let del_va = a.r9
+            if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || (del_va != 0u64 && !out_u32_ok(del_va)) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let key_tag = match state.tables.get_view(tid) {
+                .Some(t) => t.key_tag
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let pending: Vec<TableRow> = if flags == 1u32 {
+                []
+            } else {
+                match capture_table_rows(key_tag, set_va) {
+                    .Ok(v) => move v
+                    .Err(e) => return hr_ret(e)
+                }
+            }
+            let .Some(t) = state.tables.remove(tid) else { return hr_ret(E_INVALIDARG) }
+            let before = t.rows.len()
+            if flags == 1u32 {
+                t.rows.clear()
+            } else {
+                let kept: Vec<TableRow> = []
+                for i in 0u64..t.rows.len() {
+                    let drop_it = false
+                    if row_find_prop(t.rows[i], t.key_tag) is .Some(rk) {
+                        for j in 0u64..pending.len() {
+                            if row_find_prop(pending[j], t.key_tag) is .Some(pk) {
+                                if bytes_eq(rk.data.view_of(), pk.data.view_of()) {
+                                    drop_it = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !drop_it { kept.push(clone_table_row(t.rows[i])) }
+                }
+                t.rows = move kept
+            }
+            let removed = before - t.rows.len()
+            state.tables.insert(tid, move t)
+            if del_va != 0u64 { guest_wr_u32(del_va, removed.to_u32()) }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BuildDisplayTable@40 (ord 46)
+// ---------------------------------------------------------------------------
+
+priv const MAX_DT_PAGES: u64 = 64u64
+priv const MAX_DT_CTLS_PER_PAGE: u64 = 1024u64
+priv const MAX_DT_CTL_BLOB: u64 = 64u64 * 1024u64
+
+priv fn ctl_string_end(
+    base_va: u64,
+    offset: u32,
+    unicode: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if offset == 0u32 { return .Ok(0u64) }
+    let off = offset.to_u64()
+    if off >= MAX_DT_CTL_BLOB { return .Err(E_INVALIDARG) }
+    let rem = MAX_DT_CTL_BLOB - off
+    let .Some(bytes) = read_terminated_raw(base_va + off, unicode, rem) else {
+        return .Err(E_INVALIDARG)
+    }
+    let nul = if unicode { 2u64 } else { 1u64 }
+    let .Some(n) = checked_add64(off, bytes.len()) else { return .Err(E_INVALIDARG) }
+    let .Some(end) = checked_add64(n, nul) else { return .Err(E_INVALIDARG) }
+    .Ok(end)
+}
+
+priv fn serialize_dt_ctl(
+    ctl_type: u32,
+    ctl_va: u64,
+    unicode: bool,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if ctl_va == 0u64 { return .Err(E_INVALIDARG) }
+    let (fixed_sz, off0, off1): (u64, u64, u64) = match ctl_type {
+        0u32 | 6u32 => (8u64, 0u64, 0xFFFF_FFFFu64)   // DTCT_LABEL, DTCT_GROUPBOX
+        1u32 => (16u64, 0u64, 0xFFFF_FFFFu64)         // DTCT_EDIT
+        2u32 => (12u64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) // DTCT_LBX
+        3u32 => (20u64, 0u64, 0xFFFF_FFFFu64)         // DTCT_COMBOBOX
+        4u32 => (16u64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) // DTCT_DDLBX
+        5u32 | 7u32 => (12u64, 0u64, 0xFFFF_FFFFu64)  // DTCT_CHECKBOX, DTCT_BUTTON
+        8u32 => (16u64, 0u64, 8u64)                   // DTCT_PAGE
+        9u32 => (20u64, 0u64, 0xFFFF_FFFFu64)         // DTCT_RADIOBUTTON
+        11u32 | 12u32 => (8u64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64) // DTCT_MVLISTBOX, DTCT_MVDDLBX
+        _ => return .Err(E_INVALIDARG)
+    }
+    if !readable(ctl_va, fixed_sz) { return .Err(E_INVALIDARG) }
+    let total = fixed_sz
+    if off0 != 0xFFFF_FFFFu64 {
+        let rel = guest_rd_u32(ctl_va + off0)
+        if rel != 0u32 {
+            let end = match ctl_string_end(ctl_va, rel, unicode) {
+                .Ok(e) => e
+                .Err(hr) => return .Err(hr)
+            }
+            if end > total { total = end }
+        }
+    }
+    if off1 != 0xFFFF_FFFFu64 {
+        let rel = guest_rd_u32(ctl_va + off1)
+        if rel != 0u32 {
+            let end = match ctl_string_end(ctl_va, rel, unicode) {
+                .Ok(e) => e
+                .Err(hr) => return .Err(hr)
+            }
+            if end > total { total = end }
+        }
+    }
+    if total > MAX_DT_CTL_BLOB || !readable(ctl_va, total) { return .Err(E_INVALIDARG) }
+    .Ok(guest_read_bytes(ctl_va, total))
+}
+
+/// `BuildDisplayTable@40` (ord 46, 10 Win64 arguments).
+pub fn op_build_display_table(
+    mut state: Mapi32ExtState,
+    alloc_fn: u64,
+    more_fn: u64,
+    free_fn: u64,
+    _malloc_va: u64,
+    _hinst_va: u64,
+    c_pages: u32,
+    lp_page_va: u64,
+    ul_flags: u32,
+    lpp_table_va: u64,
+    lpp_tbl_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(lpp_table_va) { return E_INVALIDARG }
+    write_null_out(lpp_table_va)
+    if lpp_tbl_data_va != 0u64 {
+        if !out_ptr_ok(lpp_tbl_data_va) { return E_INVALIDARG }
+        write_null_out(lpp_tbl_data_va)
+    }
+    let pages = c_pages.to_u64()
+    if pages == 0u64 || pages > MAX_DT_PAGES || lp_page_va == 0u64 || !readable(lp_page_va, pages * DTPAGE_SIZE) {
+        return E_INVALIDARG
+    }
+    if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return E_INVALIDARG }
+    let unicode = (ul_flags & MAPI_UNICODE) != 0u32
+
+    let alloc = match MapiAllocators.new(state, alloc_fn, more_fn, free_fn) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let cols: Vec<u32> = [
+        PR_ROWID, PR_CONTROL_TYPE, PR_CONTROL_FLAGS, PR_CONTROL_STRUCTURE,
+        PR_CONTROL_ID, PR_XPOS, PR_YPOS, PR_DELTAX, PR_DELTAY,
+    ]
+    let tid = match create_table_internal(mut state, alloc, 0u32, PR_ROWID, move cols) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let row_id: u32 = 1u32
+    let built_rows: Vec<TableRow> = []
+    for p_idx in 0u64..pages {
+        let page_va = lp_page_va + p_idx * DTPAGE_SIZE
+        let cctl = guest_rd_u32(page_va).to_u64()
+        let lpctl = guest_rd_u64(page_va + 24u64)
+        if cctl > MAX_DT_CTLS_PER_PAGE {
+            let _ = table_release_by_id(mut state, tid)
+            return E_INVALIDARG
+        }
+        if cctl == 0u64 { continue }
+        if lpctl == 0u64 || !readable(lpctl, cctl * DTCTL_SIZE) {
+            let _ = table_release_by_id(mut state, tid)
+            return E_INVALIDARG
+        }
+        for c_idx in 0u64..cctl {
+            let ctl_va = lpctl + c_idx * DTCTL_SIZE
+            let ctl_type = guest_rd_u32(ctl_va)
+            let ctl_flags = guest_rd_u32(ctl_va + 4u64)
+            let lpb_notif = guest_rd_u64(ctl_va + 8u64)
+            let cb_notif = guest_rd_u32(ctl_va + 16u64).to_u64()
+            let ctl_ptr = guest_rd_u64(ctl_va + 40u64)
+            let struct_blob = match serialize_dt_ctl(ctl_type, ctl_ptr, unicode) {
+                .Ok(b) => move b
+                .Err(e) => { let _ = table_release_by_id(mut state, tid); return e }
+            }
+            let notif_blob: Vec<u8> = if cb_notif > 0u64 {
+                if lpb_notif == 0u64 || cb_notif > MAX_DT_CTL_BLOB || !readable(lpb_notif, cb_notif) {
+                    let _ = table_release_by_id(mut state, tid)
+                    return E_INVALIDARG
+                }
+                guest_read_bytes(lpb_notif, cb_notif)
+            } else {
+                []
+            }
+            let props: Vec<MapiProp> = [
+                make_prop_u32(PR_ROWID, row_id),
+                make_prop_u32(PR_CONTROL_TYPE, ctl_type),
+                make_prop_u32(PR_CONTROL_FLAGS, ctl_flags),
+                make_prop_bytes(PR_CONTROL_STRUCTURE, move struct_blob),
+                make_prop_bytes(PR_CONTROL_ID, move notif_blob),
+                make_prop_u32(PR_XPOS, 0u32),
+                make_prop_u32(PR_YPOS, 0u32),
+                make_prop_u32(PR_DELTAX, 0u32),
+                make_prop_u32(PR_DELTAY, 0u32),
+            ]
+            built_rows.push(TableRow { props: move props })
+            row_id = wrap_add_u32(row_id, 1u32)
+        }
+    }
+    table_upsert_rows(mut state, tid, move built_rows)
+    let view_slot = heap_alloc_zero(mut state, 8u64)
+    if view_slot == 0u64 {
+        let _ = table_release_by_id(mut state, tid)
+        return E_OUTOFMEMORY
+    }
+    let vhr = view_create_for_table(mut state, tid, 0u64, 0u64, 0u32, view_slot)
+    let view_va = guest_rd_u64(view_slot)
+    heap_free_raw(mut state, view_slot)
+    if vhr < 0i32 {
+        let _ = table_release_by_id(mut state, tid)
+        return vhr
+    }
+    guest_wr_u64(lpp_table_va, view_va)
+    if lpp_tbl_data_va != 0u64 {
+        let tbl_va = match state.tables.get_view(tid) {
+            .Some(t) => t.this_va
+            .None => 0u64
+        }
+        guest_wr_u64(lpp_tbl_data_va, tbl_va)
+    } else {
+        let _ = table_release_by_id(mut state, tid)
+    }
+    S_OK
+}

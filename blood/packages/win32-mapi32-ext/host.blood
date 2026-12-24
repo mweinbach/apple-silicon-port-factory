@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs and submodules, mapistub.rs,
+// and winemapi.rs. Adapted from Wine 11.23/12.0-rc2 dlls/{mapi32,mapistub,
+// winemapi}/ (LGPL-2.1-or-later). Copyright 1998 Justin Bradford, 2004 Jon
+// Griffiths, 2009 Owen Rudge for CodeWeavers, and the Wine project authors.
+
+/// Decoupled host hook service (`Mapi32ExtHost`) and DTOs connecting
+/// `win32_mapi32_ext` to `port-runner`, `win32_mapi32_core` (`0x7A`),
+/// `win32_kernel32`, `win32_user32`, `win32_oleaut32`, and `win32_combase`
+/// without FFI, capabilities, or dependency cycles.
+///
+/// The default `Mapi32ExtHost.Unavailable` layer fails closed for every external
+/// operation (never fabricating MAPI allocations, sessions, handles, or UI).
+namespace win32_mapi32_ext
+
+/// Result envelope for host calls returning `(SCODE/HRESULT, ptr)`.
+@derive(Copy, Eq, Show)
+pub struct HostPtrResult {
+    pub hr: i32
+    pub ptr: u64
+}
+
+/// UTC wall-clock fields used to format `BMAPISendMail` received timestamps.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+}
+
+/// Owned recipient record mirroring `mailbox::Recipient` for cross-slice
+/// Simple MAPI / Basic MAPI mailbox persistence.
+@derive(Eq, Show)
+pub struct MailRecipient {
+    pub class: u32
+    pub name: Vec<u8>
+    pub address: Vec<u8>
+    pub entry_id: Vec<u8>
+}
+
+pub fn MailRecipient.clone_rec(r: MailRecipient) -> MailRecipient {
+    MailRecipient {
+        class: r.class
+        name: clone_bytes(r.name.view_of())
+        address: clone_bytes(r.address.view_of())
+        entry_id: clone_bytes(r.entry_id.view_of())
+    }
+}
+
+/// Owned draft/delivered message record mirroring `mailbox::StoredSimpleMail`.
+@derive(Eq, Show)
+pub struct StoredMail {
+    pub id: Vec<u8>
+    pub subject: Vec<u8>
+    pub note_text: Vec<u8>
+    pub msg_type: Vec<u8>
+    pub date_received: Vec<u8>
+    pub conversation_id: Vec<u8>
+    pub flags: u32
+    pub originator: Option<MailRecipient>
+    pub recipients: Vec<MailRecipient>
+}
+
+pub fn StoredMail.clone_mail(m: StoredMail) -> StoredMail {
+    let orig: Option<MailRecipient> = match m.originator {
+        .Some(r) => .Some(r.clone_rec())
+        .None => .None
+    }
+    let recips: Vec<MailRecipient> = Vec.with_capacity(m.recipients.len())
+    for i in 0u64..m.recipients.len() {
+        recips.push(m.recipients[i].clone_rec())
+    }
+    StoredMail {
+        id: clone_bytes(m.id.view_of())
+        subject: clone_bytes(m.subject.view_of())
+        note_text: clone_bytes(m.note_text.view_of())
+        msg_type: clone_bytes(m.msg_type.view_of())
+        date_received: clone_bytes(m.date_received.view_of())
+        conversation_id: clone_bytes(m.conversation_id.view_of())
+        flags: m.flags
+        originator: move orig
+        recipients: move recips
+    }
+}
+
+/// Addressed recipient pair used by atomic `BMAPISendMail` fan-out.
+@derive(Eq, Show)
+pub struct AddressedRecipient {
+    pub target_session: u64
+    pub recipient: MailRecipient
+}
+
+/// Result of `Mapi32ExtHost.mailbox_save_draft`.
+@derive(Eq, Show)
+pub enum HostSaveResult {
+    /// Draft inserted with newly assigned `MAPI-XXXXXXXX` ID.
+    SavedNew(Vec<u8>)
+    /// Existing draft replaced in place.
+    Updated
+    /// Session handle was not active.
+    InvalidSession
+    /// Existing ID was not found in the session.
+    InvalidMessage
+    /// Store unavailable or failed closed.
+    Failed(u32)
+}
+
+/// Result of `Mapi32ExtHost.mailbox_find_next_id`.
+@derive(Eq, Show)
+pub enum HostFindResult {
+    Found(Vec<u8>)
+    InvalidSession
+    NoMessages
+}
+
+/// Result of `Mapi32ExtHost.mailbox_get_message`.
+@derive(Eq, Show)
+pub enum HostReadResult {
+    Found(StoredMail)
+    InvalidSession
+    InvalidMessage
+}
+
+/// Result of `Mapi32ExtHost.mailbox_budget_info`.
+@derive(Copy, Eq, Show)
+pub enum HostBudgetResult {
+    /// `(current_total_bytes_across_all_sessions, replaced_message_bytes)`.
+    Ok { total_bytes: u64, replaced_bytes: u64 }
+    InvalidSession
+    InvalidMessage
+}
+
+/// Result of `Mapi32ExtHost.validate_owner_window` for `BMAPIAddress`.
+@derive(Copy, Eq, Show)
+pub enum HostOwnerResult {
+    /// `owner == 0` (desktop-owned modal dialog).
+    None
+    /// Live window owned by current thread with validated wndproc; `identity`
+    /// distinguishes window handle reuse across modal callbacks.
+    Valid(u64)
+    /// Invalid window handle / wrong thread / bad wndproc (`Win32` error code).
+    Invalid(u32)
+}
+
+/// Result of `Mapi32ExtHost.create_notify_window` for `HrThisThreadAdviseSink`.
+@derive(Copy, Eq, Show)
+pub struct HostNotifyWindow {
+    pub hr: i32
+    pub hwnd: u64
+    pub wakeup_msg: u32
+}
+
+/// Identifies a builtin `win32_mapi32_core` MAPI allocator export VA.
+pub const BUILTIN_ALLOC_NONE: u32 = 0u32
+pub const BUILTIN_ALLOC_BUFFER: u32 = 1u32
+pub const BUILTIN_ALLOC_MORE: u32 = 2u32
+pub const BUILTIN_ALLOC_FREE: u32 = 3u32
+
+/// Decoupled host service for `win32_mapi32_ext`.
+pub service Mapi32ExtHost default Mapi32ExtHost.Unavailable {
+    // -- Memory probing, heap bounds, code validation, and Win64 calls --
+
+    /// Optional readability/writability pre-check (`.None` = rely on span math).
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    /// Query size of an allocation starting at `ptr` in any live guest heap.
+    fn heap_size_any(ptr: u64) -> Option<u64>
+    /// Query size of an allocation starting at `ptr` strictly in the process heap.
+    fn heap_size_process(ptr: u64) -> Option<u64>
+    /// Validate that `addr` is an executable guest code pointer or dispatch token.
+    fn validate_function(addr: u64) -> bool
+    /// Invoke a Win64 function pointer or COM method with up to 8 GPR arguments.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // -- Process/custom heap operations (for UNKOBJ_ScCO* and BSTRs) --
+
+    fn get_process_heap() -> u64
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64
+    fn heap_realloc(heap: u64, flags: u32, ptr: u64, bytes: u64) -> u64
+    fn heap_free(heap: u64, flags: u32, ptr: u64) -> bool
+
+    // -- Sibling `win32_mapi32_core` (`0x7A`) bridges --
+
+    fn classify_builtin_alloc(fn_va: u64) -> u32
+    fn mapi_alloc_buffer(cb: u32) -> HostPtrResult
+    fn mapi_alloc_more(cb: u32, orig: u64) -> HostPtrResult
+    fn mapi_free_buffer(ptr: u64) -> u32
+    fn mapi_alloc_chain_bytes(root: u64) -> Option<u64>
+    fn mapi_init_count() -> u32
+    fn adjust_object_count(delta: i32)
+    /// Create a default `IPropData` object (`CreateIProp`) for `IMAPISession::OpenProfileSection`.
+    fn create_iprop_default() -> HostPtrResult
+    /// Forward `mapi32!MAPIResolveName` (owned by `0x7A`) for `BMAPIResolveName`.
+    fn mapi_resolve_name(session: u64, ui: u64, name_va: u64, flags: u32, reserved: u32) -> HostPtrResult
+
+    // -- Shared Simple MAPI / CMC mailbox store (owned by `0x7A`) --
+
+    fn session_exists(session: u64) -> bool
+    fn live_session_ids() -> Vec<u64>
+    fn mailbox_save_draft(session: u64, existing_id: [u8], mail: StoredMail) -> HostSaveResult
+    fn mailbox_find_next_id(session: u64, filter_type: [u8], seed_id: [u8], unread_only: bool) -> HostFindResult
+    fn mailbox_get_message(session: u64, msg_id: [u8]) -> HostReadResult
+    fn mailbox_clear_unread(session: u64, msg_id: [u8])
+    fn mailbox_delete_id(session: u64, msg_id: [u8]) -> bool
+    fn mailbox_budget_info(session: u64, existing_id: [u8]) -> HostBudgetResult
+    fn mailbox_deliver_fanout(
+        sender: u64,
+        mail: StoredMail,
+        addressed: [AddressedRecipient],
+        targets: [u64],
+    ) -> u32
+
+    // -- Time, entropy, TEB, and NLS --
+
+    fn now_filetime() -> Option<u64>
+    fn get_system_time() -> Option<HostSystemTime>
+    fn get_tick_count() -> u32
+    fn interrupt_time_100ns() -> u64
+    fn last_input_time_ms() -> Option<u32>
+    fn new_guid() -> Option<[u8; 16]>
+    fn current_thread_id() -> u64
+    fn get_last_error() -> u32
+    fn set_last_error(code: u32)
+    /// Convert CP_ACP bytes to UTF-16 code units (`.None` = host unavailable / failure).
+    fn acp_to_utf16(bytes: [u8]) -> Option<Vec<u16>>
+    /// Convert UTF-16 code units to CP_ACP bytes (`.None` = host unavailable / failure).
+    fn utf16_to_acp(units: [u16]) -> Option<Vec<u8>>
+
+    // -- OLE Automation (`BSTR` / `SAFEARRAY`) & string resources --
+
+    fn sys_alloc_string_byte_len(src_va: u64, len: u32) -> u64
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> u64
+    fn sys_free_string(bstr: u64)
+    fn sys_string_byte_len(bstr: u64) -> u32
+    fn safe_array_access_data(psa: u64) -> HostPtrResult
+    fn safe_array_unaccess_data(psa: u64) -> i32
+    fn load_string_a(hinst: u64, ids: u32, buf_va: u64, cap: i32) -> i32
+    fn load_string_w(hinst: u64, ids: u32, buf_va: u64, cap: i32) -> i32
+
+    // -- Idle scheduler & threaded advise sink message-queue bridges --
+
+    fn idle_init(owner_tid: u64) -> bool
+    fn idle_deinit()
+    fn idle_schedule(owner_tid: u64, due_100ns: Option<u64>)
+    fn queue_alive(tid: u64) -> bool
+    fn queue_is_busy_for_idle() -> bool
+    fn has_pending_quit() -> bool
+    fn has_pending_end_session() -> bool
+    fn create_notify_window(wndproc_va: u64) -> HostNotifyWindow
+    fn destroy_window(hwnd: u64)
+    fn post_thread_notify(owner_tid: u64, hwnd: u64, wakeup_msg: u32) -> bool
+    fn remove_posted_wakeup(hwnd: u64, wakeup_msg: u32)
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+
+    // -- Modal Win32 Address Book dialog & output-watch bridges (`BMAPIAddress`) --
+
+    fn is_interactive_or_modal_driver() -> bool
+    fn is_native_interactive() -> bool
+    fn validate_owner_window(hwnd: u64) -> HostOwnerResult
+    /// Register an output slot watch across modal callbacks (`0` = failed/OOM).
+    fn output_watch_acquire(addr: u64, len: u64) -> u64
+    /// Atomically validate and commit two watched output slots, then release watches.
+    fn output_watch_commit_pair(
+        w_info: u64, info_addr: u64, info_val: u64,
+        w_count: u64, count_addr: u64, count_val: u32,
+    ) -> bool
+    fn output_watch_release(watch: u64)
+    fn dialog_box_indirect_param_w(template_va: u64, owner: u64, dlgproc_va: u64, lparam: u64) -> i64
+    fn end_dialog(hwnd: u64, result: i64)
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn send_dlg_item_message_w(hwnd: u64, id: i32, msg: u32, wp: u64, lp: u64) -> i64
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn set_focus(hwnd: u64) -> u64
+    /// Return a non-zero identity token iff `hwnd` is a live window on current thread.
+    fn window_identity(hwnd: u64) -> u64
+    fn window_is_visible_live(hwnd: u64, expected_id: u64) -> bool
+    /// Verify `list_hwnd` is the genuine system `ListBox` child `IDC_ADDRESS_LIST`
+    /// with default control wndproc and return its identity token (`0` if invalid).
+    fn verify_system_listbox(dlg_hwnd: u64, list_hwnd: u64, expected_id: u64) -> u64
+    fn window_is_native_control(hwnd: u64) -> bool
+}
+
+/// Fail-closed default `Mapi32ExtHost` layer used by `dispatch_va`.
+pub layer Mapi32ExtHost.Unavailable: Mapi32ExtHost {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn heap_size_any(_p: u64) -> Option<u64> { .None }
+    fn heap_size_process(_p: u64) -> Option<u64> { .None }
+    fn validate_function(_a: u64) -> bool { false }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn get_process_heap() -> u64 { 0u64 }
+    fn heap_alloc(_h: u64, _f: u32, _b: u64) -> u64 { 0u64 }
+    fn heap_realloc(_h: u64, _f: u32, _p: u64, _b: u64) -> u64 { 0u64 }
+    fn heap_free(_h: u64, _f: u32, _p: u64) -> bool { false }
+
+    fn classify_builtin_alloc(_fn_va: u64) -> u32 { BUILTIN_ALLOC_NONE }
+    fn mapi_alloc_buffer(_cb: u32) -> HostPtrResult {
+        HostPtrResult { hr: MAPI_E_NOT_ENOUGH_MEMORY, ptr: 0u64 }
+    }
+    fn mapi_alloc_more(_cb: u32, _orig: u64) -> HostPtrResult {
+        HostPtrResult { hr: MAPI_E_NOT_ENOUGH_MEMORY, ptr: 0u64 }
+    }
+    fn mapi_free_buffer(_ptr: u64) -> u32 { 0u32 }
+    fn mapi_alloc_chain_bytes(_root: u64) -> Option<u64> { .None }
+    fn mapi_init_count() -> u32 { 0u32 }
+    fn adjust_object_count(_delta: i32) {}
+    fn create_iprop_default() -> HostPtrResult {
+        HostPtrResult { hr: MAPI_E_NO_SUPPORT, ptr: 0u64 }
+    }
+    fn mapi_resolve_name(_s: u64, _ui: u64, _n: u64, _f: u32, _r: u32) -> HostPtrResult {
+        HostPtrResult { hr: MAPI_E_NOT_SUPPORTED.cast_signed(), ptr: 0u64 }
+    }
+
+    fn session_exists(_s: u64) -> bool { false }
+    fn live_session_ids() -> Vec<u64> { [] }
+    fn mailbox_save_draft(_s: u64, _id: [u8], _m: StoredMail) -> HostSaveResult { .InvalidSession }
+    fn mailbox_find_next_id(_s: u64, _ft: [u8], _sd: [u8], _uo: bool) -> HostFindResult { .InvalidSession }
+    fn mailbox_get_message(_s: u64, _id: [u8]) -> HostReadResult { .InvalidSession }
+    fn mailbox_clear_unread(_s: u64, _id: [u8]) {}
+    fn mailbox_delete_id(_s: u64, _id: [u8]) -> bool { false }
+    fn mailbox_budget_info(_s: u64, _id: [u8]) -> HostBudgetResult { .InvalidSession }
+    fn mailbox_deliver_fanout(
+        _s: u64, _m: StoredMail, _addr: [AddressedRecipient], _tgts: [u64],
+    ) -> u32 { MAPI_E_INVALID_SESSION }
+
+    fn now_filetime() -> Option<u64> { .None }
+    fn get_system_time() -> Option<HostSystemTime> { .None }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn last_input_time_ms() -> Option<u32> { .None }
+    fn new_guid() -> Option<[u8; 16]> { .None }
+    fn current_thread_id() -> u64 { 0u64 }
+    fn get_last_error() -> u32 { 0u32 }
+    fn set_last_error(_code: u32) {}
+    fn acp_to_utf16(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn utf16_to_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+
+    fn sys_alloc_string_byte_len(_s: u64, _l: u32) -> u64 { 0u64 }
+    fn sys_alloc_string_len(_s: u64, _l: u32) -> u64 { 0u64 }
+    fn sys_free_string(_b: u64) {}
+    fn sys_string_byte_len(_b: u64) -> u32 { 0u32 }
+    fn safe_array_access_data(_psa: u64) -> HostPtrResult {
+        HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn safe_array_unaccess_data(_psa: u64) -> i32 { E_NOTIMPL }
+    fn load_string_a(_h: u64, _id: u32, _b: u64, _c: i32) -> i32 { 0i32 }
+    fn load_string_w(_h: u64, _id: u32, _b: u64, _c: i32) -> i32 { 0i32 }
+
+    fn idle_init(_tid: u64) -> bool { false }
+    fn idle_deinit() {}
+    fn idle_schedule(_tid: u64, _due: Option<u64>) {}
+    fn queue_alive(_tid: u64) -> bool { false }
+    fn queue_is_busy_for_idle() -> bool { false }
+    fn has_pending_quit() -> bool { false }
+    fn has_pending_end_session() -> bool { false }
+    fn create_notify_window(_wp: u64) -> HostNotifyWindow {
+        HostNotifyWindow { hr: E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    fn destroy_window(_hwnd: u64) {}
+    fn post_thread_notify(_tid: u64, _hwnd: u64, _msg: u32) -> bool { false }
+    fn remove_posted_wakeup(_hwnd: u64, _msg: u32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+
+    fn is_interactive_or_modal_driver() -> bool { false }
+    fn is_native_interactive() -> bool { false }
+    fn validate_owner_window(hwnd: u64) -> HostOwnerResult {
+        if hwnd == 0u64 { .None } else { .Invalid(ERROR_INVALID_WINDOW_HANDLE) }
+    }
+    fn output_watch_acquire(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn output_watch_commit_pair(
+        _wi: u64, _ia: u64, _iv: u64,
+        _wc: u64, _ca: u64, _cv: u32,
+    ) -> bool { false }
+    fn output_watch_release(_w: u64) {}
+    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, _lp: u64) -> i64 { -1i64 }
+    fn end_dialog(_h: u64, _r: i64) {}
+    fn get_dlg_item(_h: u64, _id: i32) -> u64 { 0u64 }
+    fn send_dlg_item_message_w(_h: u64, _id: i32, _m: u32, _wp: u64, _lp: u64) -> i64 { -1i64 }
+    fn is_window_enabled(_h: u64) -> bool { false }
+    fn set_focus(_h: u64) -> u64 { 0u64 }
+    fn window_identity(_h: u64) -> u64 { 0u64 }
+    fn window_is_visible_live(_h: u64, _id: u64) -> bool { false }
+    fn verify_system_listbox(_d: u64, _l: u64, _id: u64) -> u64 { 0u64 }
+    fn window_is_native_control(_h: u64) -> bool { false }
+}

@@ -1,0 +1,848 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/mapi132.rs and
+// crates/win32-rt/src/misc/mapi32/mapi132/send339.rs.
+// Historical Basic MAPI (`BMAPI*`) exports for `mapi32.dll` and `mapistub.dll`.
+// Export ordinals from Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `BMAPISendMail` (220), `BMAPISaveMail` (221), `BMAPIReadMail` (222),
+/// `BMAPIGetReadMail` (223), `BMAPIFindNext` (224), and `BMAPIResolveName` (228).
+namespace win32_mapi32_ext
+
+priv const BMAPI_BCC: u32 = 3u32
+priv const BMAPI_SENT: u32 = 4u32
+priv const BMAPI_RECEIPT_REQUESTED: u32 = 2u32
+
+priv fn opt_bstr_trim(opt: Option<Vec<u8>>) -> Vec<u8> {
+    match opt {
+        .Some(v) => trim_at_nul(v.view_of())
+        .None => []
+    }
+}
+
+priv fn record_retained_bstr(mut set: Set<u64>, slot_addr: u64, id_slot_addr: u64, ptr_val: u64) {
+    if ptr_val != 0u64 && slot_addr != id_slot_addr {
+        let _ = set.insert(ptr_val)
+    }
+}
+
+/// `BMAPISaveMail` (ord 221, 8 Win64 arguments).
+pub fn op_bmapi_save_mail(
+    mut state: Mapi32ExtState,
+    session: u64,
+    _ui_param: u32,
+    vb_msg_va: u64,
+    pp_recips: u64,
+    pp_files: u64,
+    _flags: u32,
+    _reserved: u32,
+    pbstr_msg_id: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if pbstr_msg_id == 0u64 || !span_rw(pbstr_msg_id, 8u64) { return MAPI_E_INVALID_MESSAGE }
+    let budget = ByteBudget.new(MAX_MESSAGE_BYTES)
+    let old_id_bstr = guest_rd_u64(pbstr_msg_id)
+    let existing_opt = match read_bstr_ansi(old_id_bstr, mut budget) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let existing_id = opt_bstr_trim(existing_opt)
+    if existing_id.len() > MAX_MSG_ID_LEN { return MAPI_E_INVALID_MESSAGE }
+
+    if vb_msg_va == 0u64 || !span_readable(vb_msg_va, VB_MESSAGE_SIZE) { return MAPI_E_FAILURE }
+    if ranges_overlap(pbstr_msg_id, 8u64, vb_msg_va, VB_MESSAGE_SIZE) {
+        let off = pbstr_msg_id - vb_msg_va
+        if !(pbstr_msg_id >= vb_msg_va && (off == 8u64 || off == 16u64 || off == 24u64 || off == 32u64 || off == 40u64)) {
+            return MAPI_E_FAILURE
+        }
+    }
+
+    let vm_resv = guest_rd_u32(vb_msg_va)
+    let vm_subj = guest_rd_u64(vb_msg_va + 8u64)
+    let vm_note = guest_rd_u64(vb_msg_va + 16u64)
+    let vm_type = guest_rd_u64(vb_msg_va + 24u64)
+    let vm_date = guest_rd_u64(vb_msg_va + 32u64)
+    let vm_conv = guest_rd_u64(vb_msg_va + 40u64)
+    let vm_flags = guest_rd_u32(vb_msg_va + 48u64)
+    let n_recips = guest_rd_u32(vb_msg_va + 52u64).to_u64()
+    let n_files = guest_rd_u32(vb_msg_va + 56u64).to_u64()
+    if n_recips > MAX_RECIPIENTS { return MAPI_E_TOO_MANY_RECIPIENTS }
+    if n_files > MAX_FILES { return MAPI_E_INSUFFICIENT_MEMORY }
+
+    let protected: Vec<AddrSpan> = [
+        AddrSpan { start: pbstr_msg_id, len: 8u64 },
+        AddrSpan { start: vb_msg_va, len: VB_MESSAGE_SIZE },
+    ]
+    let retained: Set<u64> = Set.new()
+
+    // Validate VB_File SAFEARRAY first (matching msoe.dll order).
+    let files_sa_opt = match SafeArrayAccess.open(pp_files, n_files, VB_FILE_SIZE, false, MAPI_E_ATTACHMENT_NOT_FOUND) {
+        .Ok(sa) => sa
+        .Err(e) => return e
+    }
+    if files_sa_opt is .Some(sa) {
+        let ds = sa.desc_span()
+        let das = sa.data_span(n_files)
+        if ranges_overlap(pbstr_msg_id, 8u64, ds.start, ds.len)
+            || ranges_overlap(pbstr_msg_id, 8u64, das.start, das.len)
+        {
+            sa.close()
+            return MAPI_E_FAILURE
+        }
+        protected.push(ds)
+        protected.push(das)
+        let .Some(ab) = checked_mul64(n_files, MAPI_FILE_DESC_SIZE) else { sa.close(); return MAPI_E_INSUFFICIENT_MEMORY }
+        if budget.reserve(ab) is .Err(e) { sa.close(); return e }
+        for i in 0u64..n_files {
+            let elem = sa.data + i * VB_FILE_SIZE
+            let pn = guest_rd_u64(elem + 16u64)
+            let fnm = guest_rd_u64(elem + 24u64)
+            let ft = guest_rd_u64(elem + 32u64)
+            record_retained_bstr(mut retained, elem + 16u64, pbstr_msg_id, pn)
+            record_retained_bstr(mut retained, elem + 24u64, pbstr_msg_id, fnm)
+            record_retained_bstr(mut retained, elem + 32u64, pbstr_msg_id, ft)
+            if read_bstr_wide_to_ansi(pn, mut budget) is .Err(e) { sa.close(); return e }
+            if read_bstr_wide_to_ansi(fnm, mut budget) is .Err(e) { sa.close(); return e }
+            if read_bstr_wide_to_ansi(ft, mut budget) is .Err(e) { sa.close(); return e }
+        }
+        sa.close()
+    }
+
+    // Validate & capture VB_Recip SAFEARRAY.
+    let recipients: Vec<MailRecipient> = []
+    let recips_invalid_class = false
+    let recips_sa_opt = match SafeArrayAccess.open(pp_recips, n_recips, VB_RECIP_SIZE, false, MAPI_E_INVALID_RECIPS) {
+        .Ok(sa) => sa
+        .Err(e) => return e
+    }
+    if recips_sa_opt is .Some(sa) {
+        let ds = sa.desc_span()
+        let das = sa.data_span(n_recips)
+        if ranges_overlap(pbstr_msg_id, 8u64, ds.start, ds.len)
+            || ranges_overlap(pbstr_msg_id, 8u64, das.start, das.len)
+        {
+            sa.close()
+            return MAPI_E_FAILURE
+        }
+        protected.push(ds)
+        protected.push(das)
+        let .Some(ab) = checked_mul64(n_recips, MAPI_RECIP_DESC_SIZE) else { sa.close(); return MAPI_E_INSUFFICIENT_MEMORY }
+        if budget.reserve(ab) is .Err(e) { sa.close(); return e }
+        for i in 0u64..n_recips {
+            let elem = sa.data + i * VB_RECIP_SIZE
+            let r_resv = guest_rd_u32(elem)
+            let r_cls = guest_rd_u32(elem + 4u64)
+            let r_name = guest_rd_u64(elem + 8u64)
+            let r_addr = guest_rd_u64(elem + 16u64)
+            let r_eid_sz = guest_rd_u32(elem + 24u64)
+            let r_eid = guest_rd_u64(elem + 32u64)
+            record_retained_bstr(mut retained, elem + 8u64, pbstr_msg_id, r_name)
+            record_retained_bstr(mut retained, elem + 16u64, pbstr_msg_id, r_addr)
+            record_retained_bstr(mut retained, elem + 32u64, pbstr_msg_id, r_eid)
+            let name_opt = match read_bstr_wide_to_ansi(r_name, mut budget) {
+                .Ok(v) => move v
+                .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+            }
+            let addr_opt = match read_bstr_wide_to_ansi(r_addr, mut budget) {
+                .Ok(v) => move v
+                .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+            }
+            let eid_bytes: Vec<u8> = if r_eid_sz > 0u32 {
+                if r_eid == 0u64 { sa.close(); return MAPI_E_INVALID_RECIPS }
+                let enc_opt = match read_bstr_wide_to_ansi(r_eid, mut budget) {
+                    .Ok(v) => move v
+                    .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+                }
+                if enc_opt is .Some(enc) {
+                    match decode_ascii_to_eid(enc.view_of(), mut budget) {
+                        .Ok(b) => move b
+                        .Err(e) => { sa.close(); return e }
+                    }
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+            if r_resv != 0u32 || r_cls < 1u32 || r_cls > 3u32 {
+                recips_invalid_class = true
+            }
+            recipients.push(MailRecipient {
+                class: r_cls
+                name: opt_bstr_trim(name_opt)
+                address: opt_bstr_trim(addr_opt)
+                entry_id: move eid_bytes
+            })
+        }
+        sa.close()
+    }
+
+    record_retained_bstr(mut retained, vb_msg_va + 8u64, pbstr_msg_id, vm_subj)
+    record_retained_bstr(mut retained, vb_msg_va + 16u64, pbstr_msg_id, vm_note)
+    record_retained_bstr(mut retained, vb_msg_va + 24u64, pbstr_msg_id, vm_type)
+    record_retained_bstr(mut retained, vb_msg_va + 32u64, pbstr_msg_id, vm_date)
+    record_retained_bstr(mut retained, vb_msg_va + 40u64, pbstr_msg_id, vm_conv)
+
+    let subj_opt = match read_bstr_ansi(vm_subj, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let note_opt = match read_bstr_ansi(vm_note, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let type_opt = match read_bstr_ansi(vm_type, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let date_opt = match read_bstr_ansi(vm_date, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+    let conv_opt = match read_bstr_ansi(vm_conv, mut budget) { .Ok(v) => move v, .Err(e) => return e }
+
+    if vm_resv != 0u32 { return MAPI_E_INVALID_MESSAGE }
+    if n_files != 0u64 { return MAPI_E_NOT_SUPPORTED }
+    if recips_invalid_class { return MAPI_E_INVALID_RECIPS }
+    let incoming = sat_add64(MAPI_MESSAGE_SIZE, budget.used)
+    if check_store_budget(session, existing_id.view_of(), incoming) is .Err(e) { return e }
+
+    let id_budget = ByteBudget.new(MAX_MSG_ID_LEN + 16u64)
+    let prealloc_id: u64 = if !existing_id.is_empty() {
+        match alloc_bstr_a_bytes(mut state, existing_id.view_of(), mut id_budget) {
+            .Ok(b) => b
+            .Err(_) => return MAPI_E_INSUFFICIENT_MEMORY
+        }
+    } else {
+        0u64
+    }
+
+    let msg_type: Vec<u8> = match move type_opt {
+        .Some(v) => trim_at_nul(v.view_of())
+        .None => {
+            let d: Vec<u8> = Vec.with_capacity(8u64)
+            push_ascii_str(mut d, "IPM.Note")
+            move d
+        }
+    }
+    let mail = StoredMail {
+        id: clone_bytes(existing_id.view_of())
+        subject: opt_bstr_trim(subj_opt)
+        note_text: opt_bstr_trim(note_opt)
+        msg_type: move msg_type
+        date_received: opt_bstr_trim(date_opt)
+        conversation_id: opt_bstr_trim(conv_opt)
+        flags: vm_flags
+        originator: .None
+        recipients: move recipients
+    }
+
+    let new_id_bstr: u64 = match Mapi32ExtHost.mailbox_save_draft(session, existing_id.view_of(), mail) {
+        .SavedNew(new_id) => {
+            free_bstr_opt(prealloc_id)
+            match alloc_bstr_a_bytes(mut state, new_id.view_of(), mut id_budget) {
+                .Ok(b) => b
+                .Err(_) => {
+                    let _ = Mapi32ExtHost.mailbox_delete_id(session, new_id.view_of())
+                    return MAPI_E_INSUFFICIENT_MEMORY
+                }
+            }
+        }
+        .Updated => prealloc_id
+        .InvalidSession => { free_bstr_opt(prealloc_id); return MAPI_E_INVALID_SESSION }
+        .InvalidMessage => { free_bstr_opt(prealloc_id); return MAPI_E_INVALID_MESSAGE }
+        .Failed(e) => { free_bstr_opt(prealloc_id); return e }
+    }
+
+    let old_set: Set<u64> = Set.new()
+    old_bstr_record(mut old_set, old_id_bstr, protected.view_of())
+    if retained.contains(old_id_bstr) { old_bstr_exclude(mut old_set, old_id_bstr) }
+    guest_wr_u64(pbstr_msg_id, new_id_bstr)
+    old_bstr_free_all(old_set)
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPIReadMail` (ord 222, 8 Win64 arguments).
+pub fn op_bmapi_read_mail(
+    mut state: Mapi32ExtState,
+    lpl_message: u64,
+    lpn_recipients: u64,
+    lpn_files: u64,
+    session: u64,
+    _ui_param: u32,
+    pbstr_msg_id: u64,
+    flags: u32,
+    _reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if lpl_message == 0u64 || !span_rw(lpl_message, 8u64) { return MAPI_E_FAILURE }
+    if pbstr_msg_id != 0u64 && ranges_overlap(lpl_message, 8u64, pbstr_msg_id, 8u64) {
+        return MAPI_E_FAILURE
+    }
+    guest_wr_u64(lpl_message, 0u64)
+    if lpn_recipients == 0u64 || !span_rw(lpn_recipients, 4u64)
+        || lpn_files == 0u64 || !span_rw(lpn_files, 4u64)
+        || ranges_overlap(lpl_message, 8u64, lpn_recipients, 4u64)
+        || ranges_overlap(lpl_message, 8u64, lpn_files, 4u64)
+        || ranges_overlap(lpn_recipients, 4u64, lpn_files, 4u64)
+    {
+        return MAPI_E_FAILURE
+    }
+    if pbstr_msg_id == 0u64 || !span_readable(pbstr_msg_id, 8u64) { return MAPI_E_INVALID_MESSAGE }
+    let id_budget = ByteBudget.new(MAX_BSTR_BYTES + 1u64)
+    let id_opt = match read_bstr_ansi(guest_rd_u64(pbstr_msg_id), mut id_budget) {
+        .Ok(v) => move v
+        .Err(_) => return MAPI_E_INVALID_MESSAGE
+    }
+    if (flags & MAPI_BODY_AS_FILE) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    let msg_id = opt_bstr_trim(id_opt)
+
+    let stored = match Mapi32ExtHost.mailbox_get_message(session, msg_id.view_of()) {
+        .Found(m) => move m
+        .InvalidSession => return MAPI_E_INVALID_SESSION
+        .InvalidMessage => return MAPI_E_INVALID_MESSAGE
+    }
+    let n_recips = stored.recipients.len().to_u32()
+    let .Some(raw_msg) = mb_serialize_message(stored, (flags & MAPI_ENVELOPE_ONLY) != 0u32) else {
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    let retained_raw = Mapi32ExtHost.mapi_alloc_chain_bytes(raw_msg) ?? MAPI_MESSAGE_SIZE
+    let retained_bytes = if retained_raw < MAPI_MESSAGE_SIZE { MAPI_MESSAGE_SIZE } else { retained_raw }
+    let token = match insert_read_handle(mut state, raw_msg, retained_bytes) {
+        .Ok(t) => t
+        .Err(e) => { let _ = Mapi32ExtHost.mapi_free_buffer(raw_msg); return e }
+    }
+    if (flags & MAPI_PEEK) == 0u32 {
+        Mapi32ExtHost.mailbox_clear_unread(session, msg_id.view_of())
+    }
+    guest_wr_u32(lpn_files, 0u32)
+    guest_wr_u32(lpn_recipients, n_recips)
+    guest_wr_u64(lpl_message, token.to_u64())
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPIGetReadMail` (ord 223, 5 Win64 arguments).
+pub fn op_bmapi_get_read_mail(
+    mut state: Mapi32ExtState,
+    l_message: u32,
+    vb_msg: u64,
+    pp_recips: u64,
+    pp_files: u64,
+    vb_originator: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if l_message == 0u32 { return MAPI_E_INSUFFICIENT_MEMORY }
+    let .Some(raw_msg) = take_read_handle(mut state, l_message) else { return MAPI_E_INVALID_MESSAGE }
+    let rc = bmapi_unpack_read_mail(mut state, raw_msg, vb_msg, pp_recips, pp_files, vb_originator)
+    let _ = Mapi32ExtHost.mapi_free_buffer(raw_msg)
+    rc
+}
+
+priv fn close_opt_sa(sa: Option<SafeArrayAccess>) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if sa is .Some(g) { g.close() }
+}
+
+priv fn bmapi_unpack_read_mail(
+    mut state: Mapi32ExtState,
+    raw_msg: u64,
+    vb_msg: u64,
+    pp_recips: u64,
+    pp_files: u64,
+    vb_originator: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let m_resv = guest_rd_u32(raw_msg)
+    let m_subj = guest_rd_u64(raw_msg + 8u64)
+    let m_note = guest_rd_u64(raw_msg + 16u64)
+    let m_type = guest_rd_u64(raw_msg + 24u64)
+    let m_date = guest_rd_u64(raw_msg + 32u64)
+    let m_conv = guest_rd_u64(raw_msg + 40u64)
+    let m_flags = guest_rd_u32(raw_msg + 48u64)
+    let m_orig = guest_rd_u64(raw_msg + 56u64)
+    let m_nrecips = guest_rd_u32(raw_msg + 64u64)
+    let m_recips = guest_rd_u64(raw_msg + 72u64)
+    let m_nfiles = guest_rd_u32(raw_msg + 80u64)
+    let m_files = guest_rd_u64(raw_msg + 88u64)
+
+    let file_count = if m_files != 0u64 { m_nfiles.to_u64() } else { 0u64 }
+    let recip_count = if m_recips != 0u64 { m_nrecips.to_u64() } else { 0u64 }
+    if file_count > MAX_FILES || recip_count > MAX_RECIPIENTS { return MAPI_E_INSUFFICIENT_MEMORY }
+
+    let files_sa: Option<SafeArrayAccess> = if file_count > 0u64 {
+        if !span_readable(m_files, file_count * MAPI_FILE_DESC_SIZE) { return MAPI_E_FAILURE }
+        match SafeArrayAccess.open(pp_files, file_count, VB_FILE_SIZE, true, MAPI_E_FAILURE) {
+            .Ok(.Some(sa)) => .Some(sa)
+            .Ok(.None) => return MAPI_E_FAILURE
+            .Err(e) => return e
+        }
+    } else {
+        .None
+    }
+    let recips_sa: Option<SafeArrayAccess> = if recip_count > 0u64 {
+        if !span_readable(m_recips, recip_count * MAPI_RECIP_DESC_SIZE) {
+            close_opt_sa(files_sa); return MAPI_E_INVALID_RECIPS
+        }
+        match SafeArrayAccess.open(pp_recips, recip_count, VB_RECIP_SIZE, true, MAPI_E_INVALID_RECIPS) {
+            .Ok(.Some(sa)) => .Some(sa)
+            .Ok(.None) => { close_opt_sa(files_sa); return MAPI_E_INVALID_RECIPS }
+            .Err(e) => { close_opt_sa(files_sa); return e }
+        }
+    } else {
+        .None
+    }
+    let has_orig = m_orig != 0u64
+    if has_orig {
+        if !span_readable(m_orig, MAPI_RECIP_DESC_SIZE) || vb_originator == 0u64 || !span_rw(vb_originator, VB_RECIP_SIZE) {
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return MAPI_E_FAILURE
+        }
+    }
+    if vb_msg == 0u64 || !span_rw(vb_msg, VB_MESSAGE_SIZE) {
+        close_opt_sa(recips_sa); close_opt_sa(files_sa); return MAPI_E_FAILURE
+    }
+    if files_sa is .Some(fsa) {
+        if recips_sa is .Some(rsa) {
+            if fsa.psa == rsa.psa { close_opt_sa(recips_sa); close_opt_sa(files_sa); return MAPI_E_FAILURE }
+        }
+    }
+
+    let write_spans: Vec<AddrSpan> = [AddrSpan { start: vb_msg, len: VB_MESSAGE_SIZE }]
+    if has_orig { write_spans.push(AddrSpan { start: vb_originator, len: VB_RECIP_SIZE }) }
+    if files_sa is .Some(sa) { write_spans.push(sa.data_span(file_count)) }
+    if recips_sa is .Some(sa) { write_spans.push(sa.data_span(recip_count)) }
+    for i in 0u64..write_spans.len() {
+        for j in (i + 1u64)..write_spans.len() {
+            if ranges_overlap(write_spans[i].start, write_spans[i].len, write_spans[j].start, write_spans[j].len) {
+                close_opt_sa(recips_sa); close_opt_sa(files_sa); return MAPI_E_FAILURE
+            }
+        }
+    }
+    let desc_spans: Vec<AddrSpan> = []
+    if files_sa is .Some(sa) { desc_spans.push(sa.desc_span()) }
+    if recips_sa is .Some(sa) { desc_spans.push(sa.desc_span()) }
+    for i in 0u64..write_spans.len() {
+        for j in 0u64..desc_spans.len() {
+            if ranges_overlap(write_spans[i].start, write_spans[i].len, desc_spans[j].start, desc_spans[j].len) {
+                close_opt_sa(recips_sa); close_opt_sa(files_sa); return MAPI_E_FAILURE
+            }
+        }
+    }
+
+    // Stage 2: allocate replacement BSTRs under budget.
+    let budget = ByteBudget.new(MAX_UNPACK_BSTR_BYTES)
+    let staged_files: Vec<StagedVbFile> = Vec.with_capacity(file_count)
+    let empty: [u8; 0] = []
+    for i in 0u64..file_count {
+        let sf = m_files + i * MAPI_FILE_DESC_SIZE
+        let pn = match alloc_bstr_w_va(mut state, guest_rd_u64(sf + 16u64), mut budget) {
+            .Ok(b) => b
+            .Err(e) => {
+                free_staged_files(staged_files.view_of()); close_opt_sa(recips_sa); close_opt_sa(files_sa)
+                return if e == MAPI_E_INSUFFICIENT_MEMORY { e } else { MAPI_E_ATTACHMENT_NOT_FOUND }
+            }
+        }
+        let fnm = match alloc_bstr_w_va(mut state, guest_rd_u64(sf + 24u64), mut budget) {
+            .Ok(b) => b
+            .Err(e) => {
+                free_bstr_opt(pn); free_staged_files(staged_files.view_of()); close_opt_sa(recips_sa); close_opt_sa(files_sa)
+                return if e == MAPI_E_INSUFFICIENT_MEMORY { e } else { MAPI_E_ATTACHMENT_NOT_FOUND }
+            }
+        }
+        let ft = match alloc_bstr_w_bytes(mut state, empty, mut budget) {
+            .Ok(b) => b
+            .Err(e) => {
+                free_bstr_opt(pn); free_bstr_opt(fnm); free_staged_files(staged_files.view_of()); close_opt_sa(recips_sa); close_opt_sa(files_sa)
+                return if e == MAPI_E_INSUFFICIENT_MEMORY { e } else { MAPI_E_ATTACHMENT_NOT_FOUND }
+            }
+        }
+        staged_files.push(StagedVbFile {
+            ul_reserved: guest_rd_u32(sf)
+            fl_flags: guest_rd_u32(sf + 4u64)
+            n_position: guest_rd_u32(sf + 8u64)
+            path_name: pn, file_name: fnm, file_type: ft
+        })
+    }
+
+    let staged_recips: Vec<StagedVbRecip> = Vec.with_capacity(recip_count)
+    for i in 0u64..recip_count {
+        match stage_mapi_recip_va(mut state, m_recips + i * MAPI_RECIP_DESC_SIZE, true, false, mut budget) {
+            .Ok(r) => staged_recips.push(r)
+            .Err(e) => {
+                free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+                close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+            }
+        }
+    }
+    let staged_orig: Option<StagedVbRecip> = if has_orig {
+        match stage_mapi_recip_va(mut state, m_orig, false, true, mut budget) {
+            .Ok(r) => .Some(r)
+            .Err(e) => {
+                free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+                close_opt_sa(recips_sa); close_opt_sa(files_sa)
+                return if e == MAPI_E_INSUFFICIENT_MEMORY { e } else { MAPI_E_FAILURE }
+            }
+        }
+    } else {
+        .None
+    }
+
+    let s_subj = match alloc_opt_bstr_a_va(m_subj, mut budget) {
+        .Ok(b) => b
+        .Err(e) => {
+            if staged_orig is .Some(o) { free_staged_recip(o) }
+            free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+        }
+    }
+    let s_note = match alloc_opt_bstr_a_va(m_note, mut budget) {
+        .Ok(b) => b
+        .Err(e) => {
+            free_bstr_opt(s_subj); if staged_orig is .Some(o) { free_staged_recip(o) }
+            free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+        }
+    }
+    let s_type = match alloc_opt_bstr_a_va(m_type, mut budget) {
+        .Ok(b) => b
+        .Err(e) => {
+            free_bstr_opt(s_note); free_bstr_opt(s_subj); if staged_orig is .Some(o) { free_staged_recip(o) }
+            free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+        }
+    }
+    let s_date = match alloc_opt_bstr_a_va(m_date, mut budget) {
+        .Ok(b) => b
+        .Err(e) => {
+            free_bstr_opt(s_type); free_bstr_opt(s_note); free_bstr_opt(s_subj)
+            if staged_orig is .Some(o) { free_staged_recip(o) }
+            free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+        }
+    }
+    let s_conv = match alloc_opt_bstr_a_va(m_conv, mut budget) {
+        .Ok(b) => b
+        .Err(e) => {
+            free_bstr_opt(s_date); free_bstr_opt(s_type); free_bstr_opt(s_note); free_bstr_opt(s_subj)
+            if staged_orig is .Some(o) { free_staged_recip(o) }
+            free_staged_recips(staged_recips.view_of()); free_staged_files(staged_files.view_of())
+            close_opt_sa(recips_sa); close_opt_sa(files_sa); return e
+        }
+    }
+
+    // Stage 3: record unique freeable old BSTRs, excluding protected/untouched slots.
+    let protected: Vec<AddrSpan> = Vec.with_capacity(write_spans.len() + desc_spans.len())
+    for i in 0u64..write_spans.len() { protected.push(write_spans[i]) }
+    for i in 0u64..desc_spans.len() { protected.push(desc_spans[i]) }
+    let old_set: Set<u64> = Set.new()
+    if files_sa is .Some(sa) {
+        for i in 0u64..file_count {
+            let vf = sa.data + i * VB_FILE_SIZE
+            old_bstr_record(mut old_set, guest_rd_u64(vf + 16u64), protected.view_of())
+            old_bstr_record(mut old_set, guest_rd_u64(vf + 24u64), protected.view_of())
+            old_bstr_record(mut old_set, guest_rd_u64(vf + 32u64), protected.view_of())
+        }
+    }
+    if recips_sa is .Some(sa) {
+        for i in 0u64..recip_count {
+            let vr = sa.data + i * VB_RECIP_SIZE
+            old_bstr_record(mut old_set, guest_rd_u64(vr + 8u64), protected.view_of())
+            old_bstr_record(mut old_set, guest_rd_u64(vr + 16u64), protected.view_of())
+            old_bstr_record(mut old_set, guest_rd_u64(vr + 32u64), protected.view_of())
+        }
+    }
+    if staged_orig.is_some() {
+        old_bstr_record(mut old_set, guest_rd_u64(vb_originator + 8u64), protected.view_of())
+        old_bstr_record(mut old_set, guest_rd_u64(vb_originator + 16u64), protected.view_of())
+        old_bstr_record(mut old_set, guest_rd_u64(vb_originator + 32u64), protected.view_of())
+    }
+    old_bstr_record(mut old_set, guest_rd_u64(vb_msg + 8u64), protected.view_of())
+    old_bstr_record(mut old_set, guest_rd_u64(vb_msg + 16u64), protected.view_of())
+    old_bstr_record(mut old_set, guest_rd_u64(vb_msg + 24u64), protected.view_of())
+    old_bstr_record(mut old_set, guest_rd_u64(vb_msg + 32u64), protected.view_of())
+    old_bstr_record(mut old_set, guest_rd_u64(vb_msg + 40u64), protected.view_of())
+
+    if !old_set.is_empty() {
+        if staged_orig.is_none() && vb_originator != 0u64 && span_readable(vb_originator, VB_RECIP_SIZE) {
+            old_bstr_exclude(mut old_set, guest_rd_u64(vb_originator + 8u64))
+            old_bstr_exclude(mut old_set, guest_rd_u64(vb_originator + 16u64))
+            old_bstr_exclude(mut old_set, guest_rd_u64(vb_originator + 32u64))
+        }
+        if files_sa is .Some(sa) {
+            let rem = sat_sub64(sa.c_elements, file_count)
+            let extra = if rem > MAX_FILES { MAX_FILES } else { rem }
+            if extra > 0u64 && span_readable(sa.data + file_count * VB_FILE_SIZE, extra * VB_FILE_SIZE) {
+                for i in file_count..(file_count + extra) {
+                    let vf = sa.data + i * VB_FILE_SIZE
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vf + 16u64))
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vf + 24u64))
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vf + 32u64))
+                }
+            }
+        }
+        if recips_sa is .Some(sa) {
+            let rem = sat_sub64(sa.c_elements, recip_count)
+            let extra = if rem > MAX_RECIPIENTS { MAX_RECIPIENTS } else { rem }
+            if extra > 0u64 && span_readable(sa.data + recip_count * VB_RECIP_SIZE, extra * VB_RECIP_SIZE) {
+                for i in recip_count..(recip_count + extra) {
+                    let vr = sa.data + i * VB_RECIP_SIZE
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vr + 8u64))
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vr + 16u64))
+                    old_bstr_exclude(mut old_set, guest_rd_u64(vr + 32u64))
+                }
+            }
+        }
+    }
+
+    // Stage 4: infallible commit while SAFEARRAYs remain locked.
+    if files_sa is .Some(sa) {
+        for i in 0u64..file_count { commit_vb_file(staged_files[i], sa.data + i * VB_FILE_SIZE) }
+    }
+    if recips_sa is .Some(sa) {
+        for i in 0u64..recip_count { commit_vb_recip(staged_recips[i], sa.data + i * VB_RECIP_SIZE) }
+    }
+    if staged_orig is .Some(o) { commit_vb_recip(o, vb_originator) }
+    commit_vb_msg(StagedVbMessage {
+        ul_reserved: m_resv, fl_flags: m_flags, n_recip_count: m_nrecips, n_file_count: m_nfiles,
+        subject: s_subj, note_text: s_note, message_type: s_type, date_received: s_date, conversation_id: s_conv
+    }, vb_msg)
+
+    // Stage 5: unlock SAFEARRAYs, then free old BSTRs once.
+    close_opt_sa(files_sa)
+    close_opt_sa(recips_sa)
+    old_bstr_free_all(old_set)
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPIFindNext` (ord 224, 7 Win64 arguments).
+pub fn op_bmapi_find_next(
+    mut state: Mapi32ExtState,
+    session: u64,
+    _ui_param: u32,
+    pbstr_msg_type: u64,
+    pbstr_seed_id: u64,
+    flags: u32,
+    _reserved: u32,
+    pbstr_msg_id: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if pbstr_msg_id == 0u64 || !span_rw(pbstr_msg_id, 8u64) { return MAPI_E_FAILURE }
+    if pbstr_msg_type != 0u64 && pbstr_msg_type != pbstr_msg_id
+        && ranges_overlap(pbstr_msg_type, 8u64, pbstr_msg_id, 8u64)
+    {
+        return MAPI_E_FAILURE
+    }
+    if pbstr_seed_id != 0u64 && pbstr_seed_id != pbstr_msg_id
+        && ranges_overlap(pbstr_seed_id, 8u64, pbstr_msg_id, 8u64)
+    {
+        return MAPI_E_FAILURE
+    }
+    let budget = ByteBudget.new(MAX_MESSAGE_BYTES)
+    let raw_type: u64 = 0u64
+    let type_opt: Option<Vec<u8>> = .None
+    if pbstr_msg_type != 0u64 {
+        if !span_readable(pbstr_msg_type, 8u64) { return MAPI_E_INVALID_MESSAGE }
+        raw_type = guest_rd_u64(pbstr_msg_type)
+        match read_bstr_ansi(raw_type, mut budget) {
+            .Ok(v) => type_opt = move v
+            .Err(_) => return MAPI_E_INVALID_MESSAGE
+        }
+    }
+    let raw_seed: u64 = 0u64
+    let seed_opt: Option<Vec<u8>> = .None
+    if pbstr_seed_id != 0u64 {
+        if !span_readable(pbstr_seed_id, 8u64) { return MAPI_E_INVALID_MESSAGE }
+        raw_seed = guest_rd_u64(pbstr_seed_id)
+        match read_bstr_ansi(raw_seed, mut budget) {
+            .Ok(v) => seed_opt = move v
+            .Err(_) => return MAPI_E_INVALID_MESSAGE
+        }
+    }
+    let type_raw_len: u64 = match type_opt { .Some(v) => v.len(), .None => 0u64 }
+    let seed_raw_len: u64 = match seed_opt { .Some(v) => v.len(), .None => 0u64 }
+    let filter = opt_bstr_trim(type_opt)
+    let seed = opt_bstr_trim(seed_opt)
+
+    let found_id = match Mapi32ExtHost.mailbox_find_next_id(session, filter.view_of(), seed.view_of(), (flags & MAPI_UNREAD_ONLY) != 0u32) {
+        .Found(id) => move id
+        .InvalidSession => return MAPI_E_INVALID_SESSION
+        .NoMessages => return MAPI_E_NO_MESSAGES
+    }
+    let out_budget = ByteBudget.new(MAX_MSG_ID_LEN + 16u64)
+    let new_bstr = match alloc_bstr_a_bytes(mut state, found_id.view_of(), mut out_budget) {
+        .Ok(b) => b
+        .Err(_) => return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    let old_bstr = guest_rd_u64(pbstr_msg_id)
+    let protected: Vec<AddrSpan> = [AddrSpan { start: pbstr_msg_id, len: 8u64 }]
+    if pbstr_msg_type != 0u64 {
+        protected.push(AddrSpan { start: pbstr_msg_type, len: 8u64 })
+        if pbstr_msg_type != pbstr_msg_id && raw_type != 0u64 {
+            let l = if 4u64 + type_raw_len < 6u64 { 6u64 } else { 4u64 + type_raw_len }
+            protected.push(AddrSpan { start: sat_sub64(raw_type, 4u64), len: l })
+        }
+    }
+    if pbstr_seed_id != 0u64 {
+        protected.push(AddrSpan { start: pbstr_seed_id, len: 8u64 })
+        if pbstr_seed_id != pbstr_msg_id && raw_seed != 0u64 {
+            let l = if 4u64 + seed_raw_len < 6u64 { 6u64 } else { 4u64 + seed_raw_len }
+            protected.push(AddrSpan { start: sat_sub64(raw_seed, 4u64), len: l })
+        }
+    }
+    let old_set: Set<u64> = Set.new()
+    old_bstr_record(mut old_set, old_bstr, protected.view_of())
+    if pbstr_msg_type != 0u64 && pbstr_msg_type != pbstr_msg_id { old_bstr_exclude(mut old_set, raw_type) }
+    if pbstr_seed_id != 0u64 && pbstr_seed_id != pbstr_msg_id { old_bstr_exclude(mut old_set, raw_seed) }
+    guest_wr_u64(pbstr_msg_id, new_bstr)
+    old_bstr_free_all(old_set)
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPIResolveName` (ord 228, 6 Win64 arguments).
+pub fn op_bmapi_resolve_name(
+    mut state: Mapi32ExtState,
+    session: u64,
+    ui_param: u32,
+    bstr_name: u64,
+    flags: u32,
+    reserved: u32,
+    vb_recip: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if vb_recip == 0u64 || !span_rw(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }
+    let in_budget = ByteBudget.new(MAX_BSTR_BYTES + 1u64)
+    let name_opt = match read_bstr_ansi(bstr_name, mut in_budget) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let name_raw_len: u64 = match name_opt { .Some(v) => v.len(), .None => 0u64 }
+    let scratch_va: u64 = if name_opt is .Some(nb) {
+        let p = heap_alloc_zero(mut state, nb.len())
+        if p == 0u64 { return MAPI_E_INSUFFICIENT_MEMORY }
+        guest_write_bytes(p, nb.view_of())
+        p
+    } else {
+        0u64
+    }
+    let res = Mapi32ExtHost.mapi_resolve_name(session, ui_param.to_u64(), scratch_va, flags, reserved)
+    if scratch_va != 0u64 { heap_free_raw(mut state, scratch_va) }
+    let rc = res.hr.cast_unsigned()
+    if rc != SUCCESS_SUCCESS { return rc }
+    if res.ptr == 0u64 { return MAPI_E_FAILURE }
+
+    let out_budget = ByteBudget.new(MAX_UNPACK_BSTR_BYTES)
+    let staged = match stage_mapi_recip_va(mut state, res.ptr, false, false, mut out_budget) {
+        .Ok(s) => s
+        .Err(e) => { let _ = Mapi32ExtHost.mapi_free_buffer(res.ptr); return e }
+    }
+    let _ = Mapi32ExtHost.mapi_free_buffer(res.ptr)
+
+    let in_span = if bstr_name == 0u64 {
+        AddrSpan { start: 0u64, len: 0u64 }
+    } else {
+        let l = if 4u64 + name_raw_len < 6u64 { 6u64 } else { 4u64 + name_raw_len }
+        AddrSpan { start: sat_sub64(bstr_name, 4u64), len: l }
+    }
+    let protected: [AddrSpan; 2] = [AddrSpan { start: vb_recip, len: VB_RECIP_SIZE }, in_span]
+    let old_set: Set<u64> = Set.new()
+    old_bstr_record(mut old_set, guest_rd_u64(vb_recip + 8u64), protected)
+    old_bstr_record(mut old_set, guest_rd_u64(vb_recip + 16u64), protected)
+    old_bstr_record(mut old_set, guest_rd_u64(vb_recip + 32u64), protected)
+    old_bstr_exclude(mut old_set, bstr_name)
+    commit_vb_recip(staged, vb_recip)
+    old_bstr_free_all(old_set)
+    SUCCESS_SUCCESS
+}
+
+/// `BMAPISendMail` (ord 220, 7 Win64 arguments).
+pub fn op_bmapi_send_mail(
+    session: u64,
+    _ui: u32,
+    msg_va: u64,
+    recips_va: u64,
+    files_va: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if reserved != 0u32 { return MAPI_E_FAILURE }
+    if flags != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if session > 0xFFFF_FFFFu64 { return MAPI_E_INVALID_SESSION }
+    if !span_readable(msg_va, VB_MESSAGE_SIZE) { return MAPI_E_INVALID_MESSAGE }
+    let vm_resv = guest_rd_u32(msg_va)
+    if vm_resv != 0u32 { return MAPI_E_INVALID_MESSAGE }
+    let n_files = guest_rd_u32(msg_va + 56u64)
+    if n_files != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if files_va == 0u64 || !span_readable(files_va, 8u64) { return MAPI_E_FAILURE }
+    let count = guest_rd_u32(msg_va + 52u64).to_u64()
+    if count == 0u64 { return MAPI_E_INVALID_RECIPS }
+    if count > MAX_RECIPIENTS { return MAPI_E_TOO_MANY_RECIPIENTS }
+
+    let budget = ByteBudget.new(MAX_MESSAGE_BYTES)
+    let subj = opt_bstr_trim(match read_bstr_ansi(guest_rd_u64(msg_va + 8u64), mut budget) { .Ok(v) => move v, .Err(e) => return e })
+    let note = opt_bstr_trim(match read_bstr_ansi(guest_rd_u64(msg_va + 16u64), mut budget) { .Ok(v) => move v, .Err(e) => return e })
+    let mtype = opt_bstr_trim(match read_bstr_ansi(guest_rd_u64(msg_va + 24u64), mut budget) { .Ok(v) => move v, .Err(e) => return e })
+    if mtype.is_empty() { push_ascii_str(mut mtype, "IPM.Note") }
+    let conv = opt_bstr_trim(match read_bstr_ansi(guest_rd_u64(msg_va + 40u64), mut budget) { .Ok(v) => move v, .Err(e) => return e })
+    let vm_flags = guest_rd_u32(msg_va + 48u64)
+
+    let .Some(now) = Mapi32ExtHost.get_system_time() else { return MAPI_E_FAILURE }
+    let date_buf: Vec<u8> = Vec.with_capacity(16u64)
+    push_dec_padded(mut date_buf, now.year.to_u64(), 4u64)
+    date_buf.push(0x2Fu8)
+    push_dec_padded(mut date_buf, now.month.to_u64(), 2u64)
+    date_buf.push(0x2Fu8)
+    push_dec_padded(mut date_buf, now.day.to_u64(), 2u64)
+    date_buf.push(0x20u8)
+    push_dec_padded(mut date_buf, now.hour.to_u64(), 2u64)
+    date_buf.push(0x3Au8)
+    push_dec_padded(mut date_buf, now.minute.to_u64(), 2u64)
+
+    let sa = match SafeArrayAccess.open(recips_va, count, VB_RECIP_SIZE, false, MAPI_E_INVALID_RECIPS) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return MAPI_E_INVALID_RECIPS
+        .Err(e) => return e
+    }
+    if budget.reserve(count * 96u64) is .Err(e) { sa.close(); return e }
+    let raw_recips: Vec<MailRecipient> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let r = sa.data + i * VB_RECIP_SIZE
+        let r_resv = guest_rd_u32(r)
+        let r_cls = guest_rd_u32(r + 4u64)
+        let r_eid_sz = guest_rd_u32(r + 24u64)
+        if r_resv != 0u32 || r_cls < 1u32 || r_cls > BMAPI_BCC { sa.close(); return MAPI_E_INVALID_RECIPS }
+        if r_eid_sz == 0u32 { sa.close(); return MAPI_E_UNKNOWN_RECIPIENT }
+        let enc_opt = match read_bstr_wide_to_ansi(guest_rd_u64(r + 32u64), mut budget) {
+            .Ok(v) => move v
+            .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+        }
+        let .Some(encoded) = move enc_opt else { sa.close(); return MAPI_E_INVALID_RECIPS }
+        if encoded.len() * 2u64 != r_eid_sz.to_u64() { sa.close(); return MAPI_E_INVALID_RECIPS }
+        let eid = match decode_ascii_to_eid(encoded.view_of(), mut budget) {
+            .Ok(b) => move b
+            .Err(e) => { sa.close(); return e }
+        }
+        let name = opt_bstr_trim(match read_bstr_wide_to_ansi(guest_rd_u64(r + 8u64), mut budget) {
+            .Ok(v) => move v
+            .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+        })
+        let addr = opt_bstr_trim(match read_bstr_wide_to_ansi(guest_rd_u64(r + 16u64), mut budget) {
+            .Ok(v) => move v
+            .Err(e) => { sa.close(); return map_recip_bstr_err(e) }
+        })
+        raw_recips.push(MailRecipient { class: r_cls, name: move name, address: move addr, entry_id: move eid })
+    }
+    sa.close()
+
+    if session == 0u64 || !Mapi32ExtHost.session_exists(session) { return MAPI_E_INVALID_SESSION }
+    let target_set: Set<u64> = Set.new()
+    let addressed: Vec<AddressedRecipient> = Vec.with_capacity(raw_recips.len())
+    for i in 0u64..raw_recips.len() {
+        let rec = raw_recips[i].clone_rec()
+        let .Some(sid) = parse_live_identity_sid(rec.entry_id.view_of()) else {
+            return MAPI_E_UNKNOWN_RECIPIENT
+        }
+        if !Mapi32ExtHost.session_exists(sid) { return MAPI_E_UNKNOWN_RECIPIENT }
+        let _ = target_set.insert(sid)
+        addressed.push(AddressedRecipient { target_session: sid, recipient: move rec })
+    }
+    let targets = clone_u64s(target_set.items_view())
+    targets.sort()
+    let mail = StoredMail {
+        id: []
+        subject: move subj
+        note_text: move note
+        msg_type: move mtype
+        date_received: move date_buf
+        conversation_id: move conv
+        flags: MAPI_UNREAD | BMAPI_SENT | (vm_flags & BMAPI_RECEIPT_REQUESTED)
+        originator: .Some(MailRecipient {
+            class: 0u32
+            name: []
+            address: []
+            entry_id: eid28_to_vec(make_local_entry_id(4u32, session))
+        })
+        recipients: []
+    }
+    Mapi32ExtHost.mailbox_deliver_fanout(session, mail, addressed.view_of(), targets.view_of())
+}

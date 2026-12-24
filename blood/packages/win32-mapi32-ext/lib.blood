@@ -1,0 +1,1044 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs and submodules.
+// Adapted from Wine 11.23/12.0-rc2 dlls/mapi32/ (LGPL-2.1-or-later).
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// Owned `Mapi32ExtState` container, sealed `PROT_READ` synthetic COM vtable
+/// page, object-face directory, idempotent `.destroy()` / `.destroy_with_host()`
+/// lifecycle, checked arithmetic, unaligned-safe guest memory helpers, string
+/// and GUID utilities, internal `FBadPropTag`/`FBadColumnSet`, and Win64 COM
+/// invocation helpers for `win32_mapi32_ext` (Wave W5 slot `0x7B`).
+namespace win32_mapi32_ext
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+}
+
+/// Owned, global-free state backing all 57 local exports (plus 248 forwards),
+/// synthetic COM objects (`ITableData`, `IMAPITable`, `IMessage`, `IMAPISession`,
+/// `IMAPIAdviseSink` wrapper), idle scheduler, message sessions, and one-shot
+/// Basic MAPI handle tables in `win32_mapi32_ext`.
+pub struct Mapi32ExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_obj_id: u32
+    priv conv_seq: u32
+    priv objects: Map<u64, ComFace>
+    // COM object stores (keyed by dense non-zero `u32` ID).
+    priv tables: Map<u32, TableObj>
+    priv views: Map<u32, TableViewObj>
+    priv imsg_sessions: Map<u32, IMsgSessionObj>
+    priv next_imsg_session: u32
+    priv messages: Map<u32, MessageObj>
+    priv sessions: Map<u32, MapiSessionObj>
+    // Threaded advise sinks.
+    priv advise_generation: u64
+    priv advise_routes: Map<u32, AdviseRouteObj>
+    priv advise_by_hwnd: Map<u64, u32>
+    // Idle routine scheduler.
+    priv idle_active: bool
+    priv idle_refs: u32
+    priv idle_owner_tid: u64
+    priv idle_posted: bool
+    priv idle_running_tag: u32
+    priv idle_retry_100ns: u64
+    priv idle_next_tag: u32
+    priv idle_jobs: Vec<IdleRoutine>
+    // Basic MAPI bounded 32-bit one-shot handle tables.
+    priv read_next_id: u32
+    priv read_total_bytes: u64
+    priv read_handles: Map<u32, ReadHandleEntry>
+    priv addr_next_id: u32
+    priv addr_total_bytes: u64
+    priv addr_handles: Map<u32, AddressHandleEntry>
+    // Basic MAPI modal Address Book active dialogs & per-thread reentrancy guard.
+    priv addr_in_progress: Set<u64>
+    priv next_dlg_token: u32
+    priv active_dlgs: Map<u32, AddressDialogSession>
+    priv dlg_by_hwnd: Map<u64, u32>
+    priv destroyed: bool
+}
+
+/// Construct a `Mapi32ExtState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn new() -> Mapi32ExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Mapi32ExtState.new()?
+}
+
+/// Construct a `Mapi32ExtState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Mapi32ExtState.new() -> Mapi32ExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Mapi32ExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `Mapi32ExtState` whose sealed COM vtables embed dispatch tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Mapi32ExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Mapi32ExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+    }
+    if init_res is .Err(e) {
+        if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+        fail .Memory(e)
+    }
+    if (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)) is .Err(e) {
+        if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+        fail .Memory(e)
+    }
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+            fail .Heap(e)
+        }
+    }
+
+    Mapi32ExtState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        next_obj_id: 1u32
+        conv_seq: 0u32
+        objects: Map.new()
+        tables: Map.new()
+        views: Map.new()
+        imsg_sessions: Map.new()
+        next_imsg_session: 1u32
+        messages: Map.new()
+        sessions: Map.new()
+        advise_generation: 0u64
+        advise_routes: Map.new()
+        advise_by_hwnd: Map.new()
+        idle_active: false
+        idle_refs: 0u32
+        idle_owner_tid: 0u64
+        idle_posted: false
+        idle_running_tag: 0u32
+        idle_retry_100ns: 0u64
+        idle_next_tag: 1u32
+        idle_jobs: []
+        read_next_id: 1u32
+        read_total_bytes: 0u64
+        read_handles: Map.new()
+        addr_next_id: 0x8000_0001u32
+        addr_total_bytes: 0u64
+        addr_handles: Map.new()
+        addr_in_progress: Set.new()
+        next_dlg_token: 1u32
+        active_dlgs: Map.new()
+        dlg_by_hwnd: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn Mapi32ExtState.is_destroyed(state: Mapi32ExtState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live guest-visible COM interface pointers.
+pub fn Mapi32ExtState.live_object_count(state: Mapi32ExtState) -> u64 {
+    state.objects.len()
+}
+
+/// Return the number of currently retained `BMAPIReadMail` handles.
+pub fn Mapi32ExtState.live_read_handle_count(state: Mapi32ExtState) -> u64 {
+    state.read_handles.len()
+}
+
+/// Return the number of currently retained `BMAPIAddress` handles.
+pub fn Mapi32ExtState.live_address_handle_count(state: Mapi32ExtState) -> u64 {
+    state.addr_handles.len()
+}
+
+/// Release all held external COM pointers, notification windows, idle engine
+/// registration, and retained `BMAPIReadMail` MAPI buffers using `Mapi32ExtHost`,
+/// then unmap the sealed vtable page and destroy the owned `GuestHeap`. Idempotent.
+pub fn Mapi32ExtState.destroy_with_host(
+    mut state: Mapi32ExtState,
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if state.destroyed { return }
+
+    let release_com: Vec<u64> = []
+    let close_hwnds: Vec<u64> = []
+    let free_mapi: Vec<u64> = []
+    let obj_delta: i32 = 0i32
+
+    for s in state.imsg_sessions.values_view() {
+        if s.malloc_va != 0u64 { release_com.push(s.malloc_va) }
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+    for m in state.messages.values_view() {
+        if m.active {
+            if m.storage_va != 0u64 { release_com.push(m.storage_va) }
+            if m.malloc_va != 0u64 { release_com.push(m.malloc_va) }
+        }
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+    for s in state.sessions.values_view() {
+        for sink in s.advises.values_view() {
+            if sink != 0u64 { release_com.push(sink) }
+        }
+        for prof in s.profile_sections.values_view() {
+            if prof != 0u64 { release_com.push(prof) }
+        }
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+    for _t in state.tables.values_view() {
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+    for r in state.advise_routes.values_view() {
+        if r.original_va != 0u64 { release_com.push(r.original_va) }
+        if r.hwnd != 0u64 { close_hwnds.push(r.hwnd) }
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+    for h in state.read_handles.values_view() {
+        if h.buf_va != 0u64 { free_mapi.push(h.buf_va) }
+    }
+    let had_idle = state.idle_active
+    if had_idle {
+        obj_delta = wrap_sub_i32(obj_delta, 1i32)
+    }
+
+    // Clear all tables before invoking external callbacks so re-entrancy cannot
+    // observe half-torn-down entries.
+    state.objects.clear()
+    state.tables.clear()
+    state.views.clear()
+    state.imsg_sessions.clear()
+    state.messages.clear()
+    state.sessions.clear()
+    state.advise_routes.clear()
+    state.advise_by_hwnd.clear()
+    state.idle_active = false
+    state.idle_refs = 0u32
+    state.idle_jobs.clear()
+    state.read_handles.clear()
+    state.read_total_bytes = 0u64
+    state.addr_handles.clear()
+    state.addr_total_bytes = 0u64
+    state.active_dlgs.clear()
+    state.dlg_by_hwnd.clear()
+    state.addr_in_progress.clear()
+
+    if had_idle {
+        Mapi32ExtHost.idle_deinit()
+    }
+    for i in 0u64..close_hwnds.len() {
+        Mapi32ExtHost.destroy_window(close_hwnds[i])
+    }
+    for i in 0u64..free_mapi.len() {
+        let _ = Mapi32ExtHost.mapi_free_buffer(free_mapi[i])
+    }
+    for i in 0u64..release_com.len() {
+        com_release_va(release_com[i])
+    }
+    if obj_delta != 0i32 {
+        Mapi32ExtHost.adjust_object_count(obj_delta)
+    }
+    state.destroy()
+}
+
+/// Unmap the sealed static vtable page and owned `GuestHeap`, clearing all
+/// tracked state without invoking external callbacks. Idempotent.
+pub fn Mapi32ExtState.destroy(mut state: Mapi32ExtState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.objects.clear()
+    state.tables.clear()
+    state.views.clear()
+    state.imsg_sessions.clear()
+    state.messages.clear()
+    state.sessions.clear()
+    state.advise_routes.clear()
+    state.advise_by_hwnd.clear()
+    state.idle_active = false
+    state.idle_refs = 0u32
+    state.idle_jobs.clear()
+    state.read_handles.clear()
+    state.read_total_bytes = 0u64
+    state.addr_handles.clear()
+    state.addr_total_bytes = 0u64
+    state.active_dlgs.clear()
+    state.dlg_by_hwnd.clear()
+    state.addr_in_progress.clear()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        if (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)) is .Err(_) {}
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    if (try state.heap.destroy()) is .Err(_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Internal ID / COM object / scratch heap helpers
+// ---------------------------------------------------------------------------
+
+priv fn next_obj_id(mut state: Mapi32ExtState) -> u32 {
+    let id = state.next_obj_id
+    state.next_obj_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: Mapi32ExtState, slot_base: u64) -> u64 {
+    state.static_page_va + slot_base * 8u64
+}
+
+priv fn wndproc_notify_va(state: Mapi32ExtState) -> u64 {
+    state.dispatch_base + (VTABLE_BASE_INDEX + VT_WNDPROC_NOTIFY) * state.dispatch_stride
+}
+
+priv fn dlgproc_address_va(state: Mapi32ExtState) -> u64 {
+    state.dispatch_base + (VTABLE_BASE_INDEX + VT_DLGPROC_ADDRESS) * state.dispatch_stride
+}
+
+priv fn heap_alloc_zero(mut state: Mapi32ExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Ok(p) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz) else { return 0u64 }
+    p
+}
+
+priv fn heap_free_raw(mut state: Mapi32ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed && ptr != 0u64 {
+        if (try state.heap.free(ptr)) is .Err(_) {}
+    }
+}
+
+priv fn alloc_com_obj(
+    mut state: Mapi32ExtState,
+    kind: u32,
+    id: u32,
+    vtbl_base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut state, 8u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(va, vtbl_va(state, vtbl_base))
+    state.objects.insert(va, ComFace { kind, id })
+    .Some(va)
+}
+
+priv fn free_com_obj(mut state: Mapi32ExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let _ = state.objects.remove(va)
+    heap_free_raw(mut state, va)
+}
+
+priv fn lookup_com_obj(state: Mapi32ExtState, va: u64, kind: u32) -> Option<u32> {
+    if va == 0u64 { return .None }
+    let .Some(f) = state.objects.lookup(va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f.id)
+}
+
+// ---------------------------------------------------------------------------
+// Checked & wrapping arithmetic, byte/slice helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    let .Ok(v) = try std.u64.checked_add(a, b) else { return .None }
+    .Some(v)
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    let .Ok(v) = try std.u64.checked_mul(a, b) else { return .None }
+    .Some(v)
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    let .Ok(v) = try port_bytes.checked_add_u32(a, b) else { return .None }
+    .Some(v)
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+priv fn sat_add32(a: u32, b: u32) -> u32 {
+    checked_add32(a, b) ?? 0xFFFF_FFFFu32
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul_u32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+priv fn wrap_shl_u32(a: u32, s: u32) -> u32 { a << (s & 31u32) }
+
+@overflow(wrap)
+priv fn wrap_shr_u32(a: u32, s: u32) -> u32 { a >> (s & 31u32) }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+priv fn low_u32(v: u64) -> u32 { (v & LOW_U32_MASK).to_u32() }
+
+priv fn hr_ret(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+priv fn u32_to_hr(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn bool_ret(b: i32) -> u64 { b.cast_unsigned().to_u64() }
+
+priv fn prop_type(tag: u32) -> u32 { tag & PROP_TYPE_MASK }
+
+priv fn prop_id(tag: u32) -> u32 { tag >> 16u32 }
+
+priv fn change_prop_type(tag: u32, new_ty: u32) -> u32 {
+    (tag & 0xFFFF_0000u32) | (new_ty & 0xFFFFu32)
+}
+
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = sat_add64(a_start, a_len)
+    let b_end = sat_add64(b_start, b_len)
+    a_start < b_end && b_start < a_end
+}
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { Mapi32ExtHost } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    if Mapi32ExtHost.probe_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn guest_rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+
+priv fn guest_rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+
+priv fn guest_rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+
+priv fn guest_rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && valid_span_raw(addr, len) {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+    }
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let n = if rem > 4096u64 { 4096u64 } else { rem }
+        port_guest_mem.GuestMemSys.read_into(addr + off, mut tmp, n)
+        for i in 0u64..n {
+            out.push_byte(tmp[i])
+        }
+        off += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn guest_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    }
+}
+
+priv fn write_null_out(out_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_va != 0u64 && can_access(out_va, 8u64, true) {
+        guest_wr_u64(out_va, 0u64)
+    }
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clone_u32s(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_ascii_str_ci(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rd_guid(addr: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    raw
+}
+
+priv fn guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn u16_le_at(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn u32_le_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn u64_le_at(b: [u8], off: u64) -> u64 {
+    u32_le_at(b, off).to_u64() | (u32_le_at(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    let v = n & 0x0Fu8
+    if v < 10u8 { 0x30u8 + v } else { 0x41u8 + (v - 10u8) }
+}
+
+priv fn push_hex_u32_upper(mut out: Vec<u8>, v: u32) {
+    let i: u32 = 8u32
+    while i > 0u32 {
+        i -= 1u32
+        let shift = i * 4u32
+        out.push(hex_upper_nibble(((v >> shift) & 0x0Fu32).to_u8()))
+    }
+}
+
+priv fn push_hex_u64_upper(mut out: Vec<u8>, v: u64) {
+    let hi = low_u32(v >> 32u64)
+    if hi != 0u32 {
+        let started = false
+        let i: u32 = 8u32
+        while i > 0u32 {
+            i -= 1u32
+            let nib = ((hi >> (i * 4u32)) & 0x0Fu32).to_u8()
+            if nib != 0u8 || started {
+                started = true
+                out.push(hex_upper_nibble(nib))
+            }
+        }
+    }
+    push_hex_u32_upper(mut out, low_u32(v))
+}
+
+priv fn format_mapi_msg_id(seq: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(21u64)
+    out.push(0x4Du8) // M
+    out.push(0x41u8) // A
+    out.push(0x50u8) // P
+    out.push(0x49u8) // I
+    out.push(0x2Du8) // -
+    push_hex_u64_upper(mut out, seq)
+    out
+}
+
+priv fn push_dec_u64(mut out: Vec<u8>, v: u64) {
+    if v == 0u64 {
+        out.push(0x30u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        digits[n] = 0x30u8 + (cur % 10u64).to_u8()
+        cur /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(digits[n])
+    }
+}
+
+priv fn push_dec_padded(mut out: Vec<u8>, v: u64, width: u64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur = v
+    if cur == 0u64 {
+        digits[0] = 0x30u8
+        n = 1u64
+    } else {
+        while cur > 0u64 {
+            digits[n] = 0x30u8 + (cur % 10u64).to_u8()
+            cur /= 10u64
+            n += 1u64
+        }
+    }
+    let pad = n
+    while pad < width {
+        out.push(0x30u8)
+        pad += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(digits[n])
+    }
+}
+
+priv fn push_ascii_str(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn ascii_to_utf16_z_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((s.len() + 1u64) * 2u64)
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+priv fn ascii_to_cstr_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 1u64)
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out.push(0u8)
+    out
+}
+
+/// IEEE-754 `f32::total_cmp` key from little-endian 32-bit pattern.
+priv fn f32_total_key(bits: u32) -> u32 {
+    if (bits & 0x8000_0000u32) != 0u32 { bits ^ 0xFFFF_FFFFu32 } else { bits ^ 0x8000_0000u32 }
+}
+
+/// IEEE-754 `f64::total_cmp` key from little-endian 64-bit pattern.
+priv fn f64_total_key(bits: u64) -> u64 {
+    if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        bits ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+}
+
+// Internal `FBadPropTag` and `FBadColumnSet` (exported by `win32_mapi32_core`).
+priv fn fbad_prop_tag(tag: u32) -> bool {
+    let base = tag & ((0xFFFF_FFFFu32 ^ MV_FLAG) & PROP_TYPE_MASK)
+    match base {
+        PT_UNSPECIFIED | PT_NULL | PT_I2 | PT_LONG | PT_R4 | PT_DOUBLE | PT_CURRENCY
+        | PT_APPTIME | PT_ERROR | PT_BOOLEAN | PT_OBJECT | PT_I8 | PT_STRING8 | PT_UNICODE
+        | PT_SYSTIME | PT_CLSID | PT_BINARY => false
+        _ => true
+    }
+}
+
+priv fn fbad_column_set(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, 4u64) { return true }
+    let count = guest_rd_u32(addr).to_u64()
+    let .Some(total) = checked_mul64(count + 1u64, 4u64) else { return true }
+    if !readable(addr, total) { return true }
+    for i in 0u64..count {
+        let tag = guest_rd_u32(addr + 4u64 + i * 4u64)
+        if prop_type(tag) == PT_ERROR || fbad_prop_tag(tag) {
+            return true
+        }
+    }
+    false
+}
+
+/// Read up to `max_units` (excluding terminator) bytes (`wide=false`) or UTF-16
+/// code units (`wide=true`) stopping before the NUL terminator. Mirrors
+/// `kernel32::memory::read_terminated_bytes`.
+priv fn read_terminated_raw(
+    start: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if start == 0u64 { return .None }
+    let width = if wide { 2u64 } else { 1u64 }
+    let out = std.bytes.Bytes.new()
+    let addr = start
+    let seen: u64 = 0u64
+    loop {
+        let rem_page = (4096u64 - (addr & 4095u64)) / width
+        let chunk = if rem_page == 0u64 { 1u64 } else { rem_page }
+        let rem_budget = (max_units + 1u64) - seen
+        let n = if chunk > rem_budget { rem_budget } else { chunk }
+        if !readable(addr, n * width) { return .None }
+        for _ in 0u64..n {
+            if wide {
+                let u = guest_rd_u16(addr)
+                let .Some(next) = checked_add64(addr, 2u64) else { return .None }
+                addr = next
+                if u == 0u16 {
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+                if seen >= max_units { return .None }
+                out.push_u16_le(u)
+            } else {
+                let b = guest_rd_u8(addr)
+                let .Some(next) = checked_add64(addr, 1u64) else { return .None }
+                addr = next
+                if b == 0u8 {
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+                if seen >= max_units { return .None }
+                out.push_byte(b)
+            }
+            seen += 1u64
+        }
+    }
+}
+
+/// Read a NUL-terminated ANSI string and return raw bytes excluding NUL.
+priv fn read_cstr_opt(addr: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if addr == 0u64 { return .Some([]) }
+    read_terminated_raw(addr, false, max_len)
+}
+
+/// Decode a UTF-16LE byte slice (even length) into a UTF-8 `str`, failing on
+/// lone surrogates.
+priv fn decode_utf16le_strict(raw: [u8]) -> Option<Vec<u8>> {
+    if (raw.len() & 1u64) != 0u64 { return .None }
+    let n = raw.len() / 2u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = u16_le_at(raw, i * 2u64)
+        let cp: u32 = 0u32
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= n { return .None }
+            let lo = u16_le_at(raw, (i + 1u64) * 2u64)
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .None }
+            cp = 0x1_0000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return .None
+        } else {
+            cp = u.to_u32()
+            i += 1u64
+        }
+        push_utf8_cp(mut out, cp)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM method resolution & invocation (self-dispatching for 0x7B objects)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_fn_target(state: Mapi32ExtState, addr: u64) -> bool needs { Mapi32ExtHost } {
+    if addr == 0u64 { return false }
+    if export_id_from_va_at(state.dispatch_base, state.dispatch_stride, addr).is_some() { return true }
+    if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, addr).is_some() { return true }
+    if Mapi32ExtHost.classify_builtin_alloc(addr) != BUILTIN_ALLOC_NONE { return true }
+    Mapi32ExtHost.validate_function(addr)
+}
+
+priv fn com_method_ptr(
+    state: Mapi32ExtState,
+    obj_va: u64,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(obj_va, 8u64) { return .Err(E_INVALIDARG) }
+    let vtbl = guest_rd_u64(obj_va)
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .Err(E_INVALIDARG) }
+    if !readable(vtbl, need) { return .Err(E_INVALIDARG) }
+    let fn_va = guest_rd_u64(vtbl + slot * 8u64)
+    if !is_valid_fn_target(state, fn_va) { return .Err(E_INVALIDARG) }
+    .Ok(fn_va)
+}
+
+priv fn com_call7(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+    slot: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let fn_va = match com_method_ptr(state, obj_va, slot) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let raw_ret: u64 = if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(vs) {
+        let scratch = heap_alloc_zero(mut state, 32u64)
+        if scratch != 0u64 {
+            guest_wr_u64(scratch, a3)
+            guest_wr_u64(scratch + 8u64, a4)
+            guest_wr_u64(scratch + 16u64, a5)
+            guest_wr_u64(scratch + 24u64, a6)
+        }
+        let args = Win64Args.from_regs(obj_va, a0, a1, a2, scratch)
+        let r = dispatch_vtable_slot(mut state, vs, args) ?? hr_ret(E_NOTIMPL)
+        if scratch != 0u64 { heap_free_raw(mut state, scratch) }
+        r
+    } else {
+        Mapi32ExtHost.call_guest8(fn_va, obj_va, a0, a1, a2, a3, a4, a5, a6) ?? hr_ret(E_NOTIMPL)
+    }
+    let hr = u32_to_hr(raw_ret)
+    if hr < 0i32 { .Err(hr) } else { .Ok(hr) }
+}
+
+priv fn com_add_ref_va(obj_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(obj_va, 8u64) { return }
+    let vtbl = guest_rd_u64(obj_va)
+    if !readable(vtbl, 16u64) { return }
+    let fn_va = guest_rd_u64(vtbl + 8u64)
+    if fn_va != 0u64 {
+        let _ = Mapi32ExtHost.call_guest8(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn com_release_va(obj_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(obj_va, 8u64) { return }
+    let vtbl = guest_rd_u64(obj_va)
+    if !readable(vtbl, 24u64) { return }
+    let fn_va = guest_rd_u64(vtbl + 16u64)
+    if fn_va != 0u64 {
+        let _ = Mapi32ExtHost.call_guest8(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn com_retain_va(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if obj_va == 0u64 { return .Err(E_INVALIDARG) }
+    if com_method_ptr(state, obj_va, 1u64) is .Err(hr) { return .Err(hr) }
+    if com_method_ptr(state, obj_va, 2u64) is .Err(hr) { return .Err(hr) }
+    let _ = com_call7(mut state, obj_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(obj_va)
+}
+
+// ---------------------------------------------------------------------------
+// MAPI linked allocator & callback dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn call_alloc_buffer_fn(
+    mut state: Mapi32ExtState,
+    fn_va: u64,
+    cb: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if fn_va == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    if Mapi32ExtHost.classify_builtin_alloc(fn_va) == BUILTIN_ALLOC_BUFFER {
+        let r = Mapi32ExtHost.mapi_alloc_buffer(cb)
+        if r.hr >= 0i32 && out_va != 0u64 && writable(out_va, 8u64) {
+            guest_wr_u64(out_va, r.ptr)
+        } else if r.hr < 0i32 && out_va != 0u64 && writable(out_va, 8u64) {
+            guest_wr_u64(out_va, 0u64)
+        }
+        return r.hr
+    }
+    let _ = state.destroyed
+    let .Some(ret) = Mapi32ExtHost.call_guest8(fn_va, cb.to_u64(), out_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return E_NOTIMPL
+    }
+    u32_to_hr(ret)
+}
+
+priv fn call_alloc_more_fn(
+    mut state: Mapi32ExtState,
+    fn_va: u64,
+    cb: u32,
+    orig_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if fn_va == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    if Mapi32ExtHost.classify_builtin_alloc(fn_va) == BUILTIN_ALLOC_MORE {
+        let r = Mapi32ExtHost.mapi_alloc_more(cb, orig_va)
+        if out_va != 0u64 && writable(out_va, 8u64) {
+            guest_wr_u64(out_va, if r.hr >= 0i32 { r.ptr } else { 0u64 })
+        }
+        return r.hr
+    }
+    let _ = state.destroyed
+    let .Some(ret) = Mapi32ExtHost.call_guest8(fn_va, cb.to_u64(), orig_va, out_va, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return E_NOTIMPL
+    }
+    u32_to_hr(ret)
+}
+
+priv fn call_free_buffer_fn(
+    fn_va: u64,
+    buf_va: u64,
+) -> u32 needs { Mapi32ExtHost } {
+    if fn_va == 0u64 { return 0u32 }
+    if Mapi32ExtHost.classify_builtin_alloc(fn_va) == BUILTIN_ALLOC_FREE {
+        return Mapi32ExtHost.mapi_free_buffer(buf_va)
+    }
+    let .Some(ret) = Mapi32ExtHost.call_guest8(fn_va, buf_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+        return 0u32
+    }
+    low_u32(ret)
+}

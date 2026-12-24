@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32.rs and submodules, mapistub.rs,
+// and winemapi.rs. Adapted from Wine 11.23/12.0-rc2 dlls/{mapi32,mapistub,
+// winemapi}/ and include/{mapi,mapidefs,mapicode,mapiguid,mapiutil,mapival,
+// mapix}.h. Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen
+// Rudge for CodeWeavers, and the Wine project authors.
+
+/// Public ABI constants, dispatch-band bounds, MAPI/Win32 status codes, property
+/// types and tags, COM interface GUIDs, synthetic vtable slot bases, and uniform
+/// contract value types for `win32_mapi32_ext` (Wave W5 slot `0x7B`).
+namespace win32_mapi32_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module names registered into `DllRegistry`.
+pub const DLL_MAPI32: str = "mapi32.dll"
+pub const DLL_MAPISTUB: str = "mapistub.dll"
+pub const DLL_WINEMAPI: str = "winemapi.dll"
+
+/// Reserved Wave W5 slot `0x7B` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7B00_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x7B` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_7C00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Local `.FnPtr` export counts by DLL (total `EXPORT_COUNT = 57`).
+pub const MAPI32_EXPORT_COUNT: u64 = 54u64
+pub const MAPISTUB_EXPORT_COUNT: u64 = 2u64
+pub const WINEMAPI_EXPORT_COUNT: u64 = 1u64
+pub const EXPORT_COUNT: u64 = MAPI32_EXPORT_COUNT + MAPISTUB_EXPORT_COUNT + WINEMAPI_EXPORT_COUNT
+
+/// Forwarder counts by DLL (total `FORWARD_COUNT = 248`).
+pub const MAPISTUB_NAMED_FORWARD_COUNT: u64 = 241u64
+pub const MAPISTUB_ORDINAL_ONLY_FORWARD_COUNT: u64 = 1u64
+pub const MAPISTUB_FORWARD_COUNT: u64 = MAPISTUB_NAMED_FORWARD_COUNT + MAPISTUB_ORDINAL_ONLY_FORWARD_COUNT
+pub const WINEMAPI_FORWARD_COUNT: u64 = 6u64
+pub const FORWARD_COUNT: u64 = MAPISTUB_FORWARD_COUNT + WINEMAPI_FORWARD_COUNT
+
+/// Number of `.DataPtr` exports (all exports are functions or forwarders).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed PE32+ ordinals on local `.FnPtr` exports (`52` mapi32 + `2` mapistub).
+pub const LOCAL_FIXED_ORDINAL_COUNT: u64 = 54u64
+/// Total fixed PE32+ ordinals registered (`52` mapi32 + `184` mapistub).
+pub const TOTAL_FIXED_ORDINAL_COUNT: u64 = 236u64
+
+/// Exclusive upper bound of primary local `.FnPtr` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting slot index for synthetic COM vtable and window-proc dispatch tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+/// Starting VA of synthetic COM vtable and window-proc dispatch tokens.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Contiguous synthetic vtable / callback slot bases (`0..VTABLE_SLOT_COUNT`, total 88).
+pub const VT_TABLE_DATA_BASE: u64 = 0u64    // ITableData (12 slots)
+pub const VT_TABLE_VIEW_BASE: u64 = 12u64   // IMAPITable (26 slots)
+pub const VT_MESSAGE_BASE: u64 = 38u64      // IMessage (22 slots)
+pub const VT_SESSION_BASE: u64 = 60u64      // IMAPISession (22 slots)
+pub const VT_ADVISE_WRAP_BASE: u64 = 82u64  // IMAPIAdviseSink wrapper (4 slots)
+pub const VT_WNDPROC_NOTIFY: u64 = 86u64    // MAPI Notification Window proc (1 slot)
+pub const VT_DLGPROC_ADDRESS: u64 = 87u64   // BMAPIAddress modal dialog proc (1 slot)
+
+/// Total synthetic COM vtable + callback slots.
+pub const VTABLE_SLOT_COUNT: u64 = 88u64
+/// Exclusive upper bound token index across exports and vtable/callback slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of all active synthetic dispatch tokens in slot `0x7B`.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of synthetic COM vtable/callback tokens.
+pub const VTABLE_END: u64 = DISPATCH_END
+
+/// Minimum byte count reserved on the sealed `PROT_READ` static vtable page (`88 * 8 = 704`).
+priv const STATIC_PAGE_MIN_BYTES: u64 = VTABLE_SLOT_COUNT * 8u64
+
+/// Default-band synthetic callback VAs for host window/dialog procedure registration.
+pub const WNDPROC_NOTIFY_VA: u64 = VTABLE_BASE + (VT_WNDPROC_NOTIFY * DISPATCH_STRIDE)
+pub const DLGPROC_ADDRESS_VA: u64 = VTABLE_BASE + (VT_DLGPROC_ADDRESS * DISPATCH_STRIDE)
+
+// Dense `u32` internal COM object kind discriminants (zero top-byte tags).
+priv const KIND_TABLE_DATA: u32 = 1u32
+priv const KIND_TABLE_VIEW: u32 = 2u32
+priv const KIND_MESSAGE: u32 = 3u32
+priv const KIND_SESSION: u32 = 4u32
+priv const KIND_ADVISE_WRAP: u32 = 5u32
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const WIN64_HOST_CALL_STACK_OFF: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Win32 / COM / MAPI status codes
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+// Simple MAPI / BMAPI ULONG status codes (mapi.h).
+pub const SUCCESS_SUCCESS: u32 = 0u32
+pub const MAPI_USER_ABORT: u32 = 1u32
+pub const MAPI_E_FAILURE: u32 = 2u32
+pub const MAPI_E_INSUFFICIENT_MEMORY: u32 = 5u32
+pub const MAPI_E_TOO_MANY_RECIPIENTS: u32 = 10u32
+pub const MAPI_E_ATTACHMENT_NOT_FOUND: u32 = 11u32
+pub const MAPI_E_UNKNOWN_RECIPIENT: u32 = 14u32
+pub const MAPI_E_NO_MESSAGES: u32 = 16u32
+pub const MAPI_E_INVALID_MESSAGE: u32 = 17u32
+pub const MAPI_E_INVALID_SESSION: u32 = 19u32
+pub const MAPI_E_INVALID_EDITFIELDS: u32 = 24u32
+pub const MAPI_E_INVALID_RECIPS: u32 = 25u32
+pub const MAPI_E_NOT_SUPPORTED: u32 = 26u32
+
+// Extended MAPI SCODE / HRESULT values (mapicode.h).
+pub const MAPI_E_NO_SUPPORT: i32 = -0x7FFB_FEFEi32              // 0x8004_0102
+pub const MAPI_E_UNKNOWN_FLAGS: i32 = -0x7FFB_FEFAi32           // 0x8004_0106
+pub const MAPI_E_INVALID_ENTRYID: i32 = -0x7FFB_FEF9i32         // 0x8004_0107
+pub const MAPI_E_INVALID_OBJECT: i32 = -0x7FFB_FEF8i32          // 0x8004_0108
+pub const MAPI_E_OBJECT_CHANGED: i32 = -0x7FFB_FEF7i32          // 0x8004_0109
+pub const MAPI_E_BUSY: i32 = -0x7FFB_FEF5i32                    // 0x8004_010B
+pub const MAPI_E_NOT_ENOUGH_DISK: i32 = -0x7FFB_FEF3i32         // 0x8004_010D
+pub const MAPI_E_NOT_ENOUGH_RESOURCES: i32 = -0x7FFB_FEF2i32    // 0x8004_010E
+pub const MAPI_E_NOT_FOUND: i32 = -0x7FFB_FEF1i32               // 0x8004_010F
+pub const MAPI_E_LOGON_FAILED: i32 = -0x7FFB_FEEFi32            // 0x8004_0111
+pub const MAPI_E_USER_CANCEL: i32 = -0x7FFB_FEEDi32             // 0x8004_0113
+pub const MAPI_E_DISK_ERROR: i32 = -0x7FFB_FEEAi32              // 0x8004_0116
+pub const MAPI_E_COMPUTED: i32 = -0x7FFB_FEE8i32                // 0x8004_0118 (BAD_COLUMN in table.rs)
+pub const MAPI_E_CORRUPT_DATA: i32 = -0x7FFB_FEE5i32            // 0x8004_011B
+pub const MAPI_E_BAD_VALUE: i32 = -0x7FFB_FCFFi32               // 0x8004_0301
+pub const MAPI_E_INVALID_BOOKMARK: i32 = -0x7FFB_FBFBi32        // 0x8004_0405
+pub const MAPI_E_COLLISION: i32 = -0x7FFB_F9FCi32               // 0x8004_0604
+pub const MAPI_E_NOT_INITIALIZED: i32 = -0x7FFB_F9FBi32         // 0x8004_0605
+pub const MAPI_E_INVALID_PARAMETER: i32 = E_INVALIDARG
+pub const MAPI_E_INTERFACE_NOT_SUPPORTED: i32 = E_NOINTERFACE
+pub const MAPI_E_NOT_ENOUGH_MEMORY: i32 = E_OUTOFMEMORY
+pub const MAPI_E_CALL_FAILED: i32 = E_FAIL
+pub const MAPI_E_NO_ACCESS: i32 = E_ACCESSDENIED
+pub const MAPI_W_ERRORS_RETURNED: i32 = 0x0004_0380i32
+
+// Win32 error codes used by BMAPIAddress.
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+
+// ---------------------------------------------------------------------------
+// MAPI flags, property types, comparison ops, and well-known property tags
+// ---------------------------------------------------------------------------
+
+pub const MAPI_UNICODE: u32 = 0x8000_0000u32
+
+pub const MNID_ID: u32 = 0u32
+pub const MNID_STRING: u32 = 1u32
+
+pub const PT_UNSPECIFIED: u32 = 0u32
+pub const PT_NULL: u32 = 1u32
+pub const PT_I2: u32 = 2u32
+pub const PT_LONG: u32 = 3u32
+pub const PT_R4: u32 = 4u32
+pub const PT_DOUBLE: u32 = 5u32
+pub const PT_CURRENCY: u32 = 6u32
+pub const PT_APPTIME: u32 = 7u32
+pub const PT_ERROR: u32 = 10u32
+pub const PT_BOOLEAN: u32 = 11u32
+pub const PT_OBJECT: u32 = 13u32
+pub const PT_I8: u32 = 20u32
+pub const PT_STRING8: u32 = 30u32
+pub const PT_UNICODE: u32 = 31u32
+pub const PT_SYSTIME: u32 = 64u32
+pub const PT_CLSID: u32 = 72u32
+pub const PT_BINARY: u32 = 258u32
+
+pub const MV_FLAG: u32 = 0x1000u32
+pub const MV_INSTANCE: u32 = 0x2000u32
+pub const PROP_TYPE_MASK: u32 = 0xFFFFu32
+pub const PROP_ID_NULL: u32 = 0u32
+pub const PROP_ID_INVALID: u32 = 0xFFFFu32
+
+pub const PT_MV_I2: u32 = 0x1002u32
+pub const PT_MV_LONG: u32 = 0x1003u32
+pub const PT_MV_R4: u32 = 0x1004u32
+pub const PT_MV_DOUBLE: u32 = 0x1005u32
+pub const PT_MV_CURRENCY: u32 = 0x1006u32
+pub const PT_MV_APPTIME: u32 = 0x1007u32
+pub const PT_MV_SYSTIME: u32 = 0x1040u32
+pub const PT_MV_STRING8: u32 = 0x101Eu32
+pub const PT_MV_BINARY: u32 = 0x1102u32
+pub const PT_MV_UNICODE: u32 = 0x101Fu32
+pub const PT_MV_CLSID: u32 = 0x1048u32
+pub const PT_MV_I8: u32 = 0x1014u32
+
+pub const FL_PREFIX: u32 = 0x00002u32
+pub const FL_IGNORECASE: u32 = 0x10000u32
+pub const FL_IGNORENONSPACE: u32 = 0x20000u32
+pub const FL_LOOSE: u32 = 0x40000u32
+
+pub const RELOP_LT: u32 = 0u32
+pub const RELOP_LE: u32 = 1u32
+pub const RELOP_GT: u32 = 2u32
+pub const RELOP_GE: u32 = 3u32
+pub const RELOP_EQ: u32 = 4u32
+pub const RELOP_NE: u32 = 5u32
+pub const RELOP_RE: u32 = 6u32
+
+// Well-known property tags.
+pub const PR_RECORD_KEY: u32 = 0x0FF9_0102u32
+pub const PR_OBJECT_TYPE: u32 = 0x0FFE_0003u32
+pub const PR_ENTRYID: u32 = 0x0FFF_0102u32
+pub const PR_ROWID: u32 = 0x3000_0003u32
+pub const PR_DISPLAY_NAME_A: u32 = 0x3001_001Eu32
+pub const PR_DISPLAY_NAME_W: u32 = 0x3001_001Fu32
+pub const PR_PROVIDER_DISPLAY_A: u32 = 0x3006_001Eu32
+pub const PR_PROVIDER_DISPLAY_W: u32 = 0x3006_001Fu32
+pub const PR_RESOURCE_FLAGS: u32 = 0x3009_0003u32
+pub const PR_DEFAULT_STORE: u32 = 0x3400_000Bu32
+pub const PR_RESOURCE_TYPE: u32 = 0x3E03_0003u32
+pub const PR_STATUS_CODE: u32 = 0x3E04_0003u32
+pub const PR_CONTROL_FLAGS: u32 = 0x3F00_0003u32
+pub const PR_CONTROL_STRUCTURE: u32 = 0x3F01_0102u32
+pub const PR_CONTROL_TYPE: u32 = 0x3F02_0003u32
+pub const PR_DELTAX: u32 = 0x3F03_0003u32
+pub const PR_DELTAY: u32 = 0x3F04_0003u32
+pub const PR_XPOS: u32 = 0x3F05_0003u32
+pub const PR_YPOS: u32 = 0x3F06_0003u32
+pub const PR_CONTROL_ID: u32 = 0x3F07_0102u32
+
+// Win64 ABI struct sizes.
+priv const SBINARY_SIZE: u64 = 16u64
+priv const SPROP_VALUE_SIZE: u64 = 24u64
+priv const SROW_SIZE: u64 = 16u64
+priv const SPROP_PROBLEM_SIZE: u64 = 12u64
+priv const MAPINAMEID_SIZE: u64 = 24u64
+priv const NOTIF_RECORD_SIZE: u64 = 88u64
+priv const RESTRICTION_SIZE: u64 = 32u64
+priv const STATSTG_SIZE: u64 = 80u64
+priv const STATSTG_GRF_MODE_OFF: u64 = 48u64
+priv const MAPI_RECIP_DESC_SIZE: u64 = 40u64
+priv const MAPI_FILE_DESC_SIZE: u64 = 40u64
+priv const MAPI_MESSAGE_SIZE: u64 = 96u64
+priv const VB_MESSAGE_SIZE: u64 = 64u64
+priv const VB_RECIP_SIZE: u64 = 40u64
+priv const VB_FILE_SIZE: u64 = 40u64
+priv const SAFEARRAY_HDR_SIZE: u64 = 32u64
+priv const SAFEARRAY_HIDDEN_SIZE: u64 = 16u64
+priv const DTCTL_SIZE: u64 = 48u64
+priv const DTPAGE_SIZE: u64 = 32u64
+
+// Shared COM interface IIDs (little-endian 16-byte form).
+priv fn guid_iunknown() -> [u8; 16] {
+    [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imapisession() -> [u8; 16] {
+    [0x00u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imapitable() -> [u8; 16] {
+    [0x01u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imapiadvisesink() -> [u8; 16] {
+    [0x02u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imapiprop() -> [u8; 16] {
+    [0x03u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_iprofsect() -> [u8; 16] {
+    [0x04u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imessage() -> [u8; 16] {
+    [0x07u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_itabledata() -> [u8; 16] {
+    [0x16u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+priv fn guid_imapipropdata() -> [u8; 16] {
+    [0x1Au8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+
+// ---------------------------------------------------------------------------
+// Uniform contract error / metadata / argument structs
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a `.DataPtr` export (empty for `win32_mapi32_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `Mapi32ExtState.new` / `.with_dispatch_base`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counters returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Win64 integer/pointer argument reader supporting arbitrary stack arguments
+/// (up to 12 args for `IMAPISession::ShowForm`, 11 for `OpenIMsgOnIStg@44`,
+/// 10 for `BMAPIAddress` and `BuildDisplayTable@40`; zero XMM args/returns).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`index == 4`, i.e. `[rsp + 0x20]` on HostCall).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFF) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            if !valid_span_raw(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let v = a.u16(index).to_i32()
+    if v >= 0x8000i32 { (v - 0x1_0000i32).to_i16() } else { v.to_i16() }
+}

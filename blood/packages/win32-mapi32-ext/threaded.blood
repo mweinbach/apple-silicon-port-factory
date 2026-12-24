@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/threaded.rs and advise.rs::query.
+// Thread-bound advise sinks. ABI from Wine 12.0-rc2 include/mapidefs.h,
+// include/mapiutil.h, and dlls/mapi32/mapi32.spec (LGPL-2.1-or-later).
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `HrThisThreadAdviseSink` / `HrThisThreadAdviseSink@8` (ord 42),
+/// `HrDispatchNotifications` / `HrDispatchNotifications@4` (ord 239),
+/// `IMAPIAdviseSink` wrapper (4 slots), `dispatch_notify_wndproc`, and
+/// `on_mapi_uninitialize_last` (wired from `win32_mapi32_core`).
+namespace win32_mapi32_ext
+
+priv const WM_NCDESTROY: u32 = 0x0082u32
+
+priv struct AdviseRouteObj {
+    refs: u32
+    this_va: u64
+    generation: u64
+    owner_tid: u64
+    hwnd: u64
+    wakeup_msg: u32
+    original_va: u64
+    closed: bool
+    packets: Vec<NotificationSnapshot>
+    head: u64
+}
+
+priv fn AdviseRouteObj.pending_len(r: AdviseRouteObj) -> u64 {
+    if r.closed || r.head >= r.packets.len() { 0u64 } else { r.packets.len() - r.head }
+}
+
+priv fn AdviseRouteObj.pop_front(mut r: AdviseRouteObj) -> Option<NotificationSnapshot> {
+    if r.closed || r.head >= r.packets.len() { return .None }
+    let idx = r.head
+    let pkt = r.packets.items[idx]
+    let out = NotificationSnapshot {
+        count: pkt.count
+        data: clone_bytes(pkt.data.view_of())
+        fixups: clone_u64s(pkt.fixups.view_of())
+    }
+    r.packets.items[idx] = NotificationSnapshot { count: 0u32, data: [], fixups: [] }
+    r.head += 1u64
+    if r.head >= r.packets.len() {
+        r.packets.clear()
+        r.head = 0u64
+    }
+    .Some(move out)
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn advise_deliver_one(
+    mut state: Mapi32ExtState,
+    rid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let .Some(r) = state.advise_routes.remove(rid) else { return S_OK }
+    if r.generation != state.advise_generation {
+        r.closed = true
+        r.packets.clear()
+        r.head = 0u64
+        state.advise_routes.insert(rid, move r)
+        return MAPI_E_NOT_INITIALIZED
+    }
+    let pkt_opt = r.pop_front()
+    let target = r.original_va
+    state.advise_routes.insert(rid, move r)
+    let .Some(pkt) = pkt_opt else { return S_OK }
+    let entry = match com_method_ptr(state, target, 3u64) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let buf_va = heap_alloc_zero(mut state, pkt.data.len())
+    if buf_va == 0u64 { return MAPI_E_NOT_ENOUGH_MEMORY }
+    write_rebased_snapshot(buf_va, pkt)
+    let _ = Mapi32ExtHost.call_guest8(entry, target, pkt.count.to_u64(), buf_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    heap_free_raw(mut state, buf_va)
+    S_OK
+}
+
+priv fn dispatch_advise_wrap(
+    mut state: Mapi32ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let this_va = a.rcx
+    let .Some(rid) = lookup_com_obj(state, this_va, KIND_ADVISE_WRAP) else {
+        return hr_ret(MAPI_E_INVALID_PARAMETER)
+    }
+    match slot {
+        0u64 => {
+            // QueryInterface (matches advise::query)
+            let iid_va = a.rdx
+            let out_va = a.r8
+            if !writable(out_va, 8u64) || out_va == 0u64 || !readable(iid_va, 16u64) {
+                return hr_ret(E_POINTER)
+            }
+            write_null_out(out_va)
+            let g = rd_guid(iid_va)
+            if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapiadvisesink()) {
+                return hr_ret(E_NOINTERFACE)
+            }
+            if state.advise_routes.remove(rid) is .Some(r) {
+                if r.refs < 0xFFFF_FFFFu32 { r.refs += 1u32 }
+                state.advise_routes.insert(rid, move r)
+            }
+            guest_wr_u64(out_va, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(r) = state.advise_routes.remove(rid) else { return 0u64 }
+            if r.refs < 0xFFFF_FFFFu32 { r.refs += 1u32 }
+            let n = r.refs
+            state.advise_routes.insert(rid, move r)
+            n.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.advise_routes.remove(rid) else { return 0u64 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let rem = r.refs
+                state.advise_routes.insert(rid, move r)
+                return rem.to_u64()
+            }
+            let orig = r.original_va
+            let hwnd = r.hwnd
+            let _ = state.advise_by_hwnd.remove(hwnd)
+            free_com_obj(mut state, this_va)
+            if orig != 0u64 { com_release_va(orig) }
+            Mapi32ExtHost.adjust_object_count(-1i32)
+            if hwnd != 0u64 { Mapi32ExtHost.destroy_window(hwnd) }
+            0u64
+        }
+        3u64 => {
+            // OnNotify
+            let count = a.u32(1u64)
+            let data_va = a.r8
+            let snap = match snapshot_notifications(count, data_va) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(r) = state.advise_routes.remove(rid) else {
+                return hr_ret(MAPI_E_NOT_INITIALIZED)
+            }
+            if r.generation != state.advise_generation || r.closed || !Mapi32ExtHost.queue_alive(r.owner_tid) {
+                state.advise_routes.insert(rid, move r)
+                return hr_ret(MAPI_E_NOT_INITIALIZED)
+            }
+            let tid = r.owner_tid
+            let hwnd = r.hwnd
+            let wakeup = r.wakeup_msg
+            r.packets.push(move snap)
+            state.advise_routes.insert(rid, move r)
+            if !Mapi32ExtHost.post_thread_notify(tid, hwnd, wakeup) {
+                return hr_ret(MAPI_E_NOT_INITIALIZED)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+/// Window procedure for the hidden `"MAPI Notification Window"` message-only
+/// window (routed via `WNDPROC_NOTIFY_VA` or invoked directly by the host).
+pub fn dispatch_notify_wndproc(
+    mut state: Mapi32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if msg == WM_NCDESTROY {
+        if state.advise_by_hwnd.remove(hwnd) is .Some(rid) {
+            if state.advise_routes.remove(rid) is .Some(r) {
+                r.closed = true
+                r.packets.clear()
+                r.head = 0u64
+                r.hwnd = 0u64
+                state.advise_routes.insert(rid, move r)
+            }
+        }
+        return 0u64
+    }
+    if state.advise_by_hwnd.lookup(hwnd) is .Some(rid) {
+        let matches_wakeup = match state.advise_routes.get_view(rid) {
+            .Some(r) => r.wakeup_msg == msg
+            .None => false
+        }
+        if matches_wakeup {
+            return hr_ret(advise_deliver_one(mut state, rid))
+        }
+    }
+    Mapi32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+/// `HrThisThreadAdviseSink` / `HrThisThreadAdviseSink@8` (ord 42).
+pub fn op_hr_this_thread_advise_sink(
+    mut state: Mapi32ExtState,
+    original_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(out_va)
+    if original_va == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    for slot in 1u64..=3u64 {
+        if com_method_ptr(state, original_va, slot) is .Err(hr) { return hr }
+    }
+    let tid = Mapi32ExtHost.current_thread_id()
+    if tid == 0u64 { return E_FAIL }
+    let retained = match com_retain_va(mut state, original_va) {
+        .Ok(p) => p
+        .Err(_) => return MAPI_E_INVALID_PARAMETER
+    }
+    let win = Mapi32ExtHost.create_notify_window(wndproc_notify_va(state))
+    if win.hr < 0i32 || win.hwnd == 0u64 || win.wakeup_msg == 0u32 {
+        com_release_va(retained)
+        return if win.hr < 0i32 { win.hr } else { E_FAIL }
+    }
+    let rid = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_ADVISE_WRAP, rid, VT_ADVISE_WRAP_BASE) else {
+        com_release_va(retained)
+        Mapi32ExtHost.destroy_window(win.hwnd)
+        return E_OUTOFMEMORY
+    }
+    state.advise_routes.insert(rid, AdviseRouteObj {
+        refs: 1u32
+        this_va: va
+        generation: state.advise_generation
+        owner_tid: tid
+        hwnd: win.hwnd
+        wakeup_msg: win.wakeup_msg
+        original_va: retained
+        closed: false
+        packets: []
+        head: 0u64
+    })
+    state.advise_by_hwnd.insert(win.hwnd, rid)
+    Mapi32ExtHost.adjust_object_count(1i32)
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn advise_cancelled() -> bool needs { Mapi32ExtHost } {
+    Mapi32ExtHost.has_pending_quit() || Mapi32ExtHost.has_pending_end_session()
+}
+
+/// `HrDispatchNotifications` / `HrDispatchNotifications@4` (ord 239).
+pub fn op_hr_dispatch_notifications(
+    mut state: Mapi32ExtState,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if flags != 0u32 { return MAPI_E_INVALID_PARAMETER }
+    if Mapi32ExtHost.mapi_init_count() == 0u32 { return MAPI_E_NOT_INITIALIZED }
+    if advise_cancelled() { return MAPI_E_USER_CANCEL }
+    let tid = Mapi32ExtHost.current_thread_id()
+    let rids: Vec<u32> = []
+    let keys = state.advise_routes.keys_view()
+    for i in 0u64..keys.len() {
+        let rid = keys[i]
+        if state.advise_routes.get_view(rid) is .Some(r) {
+            if r.owner_tid == tid { rids.push(rid) }
+        }
+    }
+    for i in 0u64..rids.len() {
+        let rid = rids[i]
+        let (stale, hwnd, wakeup, n): (bool, u64, u32, u64) = match state.advise_routes.get_view(rid) {
+            .Some(r) => (r.generation != state.advise_generation, r.hwnd, r.wakeup_msg, r.pending_len())
+            .None => continue
+        }
+        if stale {
+            if hwnd != 0u64 { Mapi32ExtHost.destroy_window(hwnd) }
+            continue
+        }
+        for _ in 0u64..n {
+            if advise_cancelled() { return MAPI_E_USER_CANCEL }
+            if hwnd != 0u64 { Mapi32ExtHost.remove_posted_wakeup(hwnd, wakeup) }
+            let hr = advise_deliver_one(mut state, rid)
+            if hr < 0i32 { return hr }
+        }
+    }
+    S_OK
+}
+
+/// Invalidate every active threaded advise-sink route and destroy routes owned
+/// by the calling thread. Wire from `win32_mapi32_core`'s `MAPIUninitialize`
+/// `1 -> 0` transition (`on_mapi_uninitialize_last`).
+pub fn shutdown_threaded_sinks(mut state: Mapi32ExtState) needs { Mapi32ExtHost } {
+    if state.destroyed { return }
+    state.advise_generation = wrap_add_u64(state.advise_generation, 1u64)
+    let tid = Mapi32ExtHost.current_thread_id()
+    let hwnds: Vec<u64> = []
+    for r in state.advise_routes.values_view() {
+        if r.owner_tid == tid && r.hwnd != 0u64 {
+            hwnds.push(r.hwnd)
+        }
+    }
+    for i in 0u64..hwnds.len() {
+        Mapi32ExtHost.destroy_window(hwnds[i])
+    }
+}
+
+/// Hook called by `port-runner` when `win32_mapi32_core` fires
+/// `Mapi32CoreHost.on_mapi_uninitialize_last()`.
+pub fn on_mapi_uninitialize_last(mut state: Mapi32ExtState) needs { Mapi32ExtHost } {
+    shutdown_threaded_sinks(mut state)
+}

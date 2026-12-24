@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/notifications.rs.
+// In-memory MAPI notification blocks. ABI from Wine 12.0-rc2
+// include/{mapiutil,mapidefs}.h and dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+
+/// `ScCountNotifications@12`, `ScCopyNotifications@16`,
+/// `ScRelocNotifications@20`, plus `notif_property_type` and `snapshot_notifications`.
+namespace win32_mapi32_ext
+
+priv const ACT_COUNT: u32 = 0u32
+priv const ACT_COPY: u32 = 1u32
+priv const ACT_RELOC: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+priv struct NotifBlock {
+    address: u64
+    offset: u64
+}
+
+priv fn NotifBlock.at(b: NotifBlock, index: u64) -> NotifBlock {
+    NotifBlock { address: b.address + index, offset: b.offset + index }
+}
+
+priv fn NotifBlock.word(b: NotifBlock, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u32(b.address + index)
+}
+
+@derive(Copy, Eq, Show)
+priv struct RelocPatch {
+    field_va: u64
+    value: u64
+}
+
+priv struct NotifLayout {
+    kind: u32
+    total: u64
+    // Copy state
+    dst: u64
+    data: Vec<u8>
+    fixups: Vec<u64>
+    // Relocate state
+    old_base: u64
+    new_base: u64
+    root: u64
+    fixed: u64
+    extent: u64
+    patches: Vec<RelocPatch>
+}
+
+priv fn notif_layout_new(kind: u32) -> NotifLayout {
+    NotifLayout {
+        kind
+        total: 0u64
+        dst: 0u64
+        data: []
+        fixups: []
+        old_base: 0u64
+        new_base: 0u64
+        root: 0u64
+        fixed: 0u64
+        extent: 0u64
+        patches: []
+    }
+}
+
+priv fn NotifLayout.block(
+    mut l: NotifLayout,
+    address: u64,
+    size: u64,
+) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let offset = l.total
+    let .Some(next) = checked_add64(offset, size) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if next > 0xFFFF_FFFFu64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+    l.total = next
+    if !readable(address, size) { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if l.kind == ACT_COPY {
+        if size > 0u64 {
+            let chunk = guest_read_bytes(address, size)
+            for i in 0u64..chunk.len() {
+                l.data.push(chunk[i])
+            }
+        }
+    } else if l.kind == ACT_RELOC {
+        let .Some(start) = checked_sub64(address, l.root) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        if offset != 0u64 && start < l.fixed { return .Err(MAPI_E_INVALID_PARAMETER) }
+        let .Some(end_off) = checked_add64(start, size) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        if end_off > l.extent { l.extent = end_off }
+    }
+    .Ok(NotifBlock { address, offset })
+}
+
+priv fn NotifLayout.pointer(
+    l: NotifLayout,
+    parent: NotifBlock,
+    field: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_rd_u64(parent.address + field)
+    if raw != 0u64 && l.kind == ACT_RELOC {
+        let .Some(delta) = checked_sub64(raw, l.old_base) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        if delta > 0xFFFF_FFFFu64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+        let .Some(mapped) = checked_add64(l.new_base, delta) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+        return .Ok(mapped)
+    }
+    .Ok(raw)
+}
+
+priv fn write_vec_u64_le(mut data: Vec<u8>, index: u64, v: u64) {
+    let cur = v
+    for i in 0u64..8u64 {
+        data.items[index + i] = (cur & 0xFFu64).to_u8()
+        cur >>= 8u64
+    }
+}
+
+priv fn read_vec_u64_le(data: [u8], index: u64) -> u64 {
+    u64_le_at(data, index)
+}
+
+priv fn NotifLayout.link(
+    mut l: NotifLayout,
+    parent: NotifBlock,
+    field: u64,
+    source: u64,
+    size: u64,
+) -> Result<NotifBlock, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let child = if size == 0u64 {
+        NotifBlock { address: 0u64, offset: 0u64 }
+    } else {
+        match l.block(source, size) {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if l.kind == ACT_COPY {
+        let ptr_val = if size == 0u64 {
+            0u64
+        } else {
+            let .Some(p) = checked_add64(l.dst, child.offset) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+            p
+        }
+        let index = parent.offset + field
+        if l.dst == 0u64 && size != 0u64 {
+            l.fixups.push(index)
+        }
+        write_vec_u64_le(mut l.data, index, ptr_val)
+    } else if l.kind == ACT_RELOC {
+        l.patches.push(RelocPatch { field_va: parent.address + field, value: child.address })
+    }
+    .Ok(child)
+}
+
+@derive(Copy, Eq, Show)
+priv struct ArraySpan {
+    block: NotifBlock
+    count: u64
+}
+
+priv fn NotifLayout.array(
+    mut l: NotifLayout,
+    parent: NotifBlock,
+    count_at: u64,
+    pointer_at: u64,
+    stride: u64,
+) -> Result<ArraySpan, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let count = parent.word(count_at).to_u64()
+    let address = if count == 0u64 {
+        0u64
+    } else {
+        match l.pointer(parent, pointer_at) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let .Some(bytes) = checked_mul64(count, stride) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let child = match l.link(parent, pointer_at, address, bytes) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(ArraySpan { block: child, count })
+}
+
+priv fn NotifLayout.text(
+    mut l: NotifLayout,
+    parent: NotifBlock,
+    field: u64,
+    wide: bool,
+    optional: bool,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let address = match l.pointer(parent, field) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if address == 0u64 && optional { return .Ok(()) }
+    let .Some(size) = string_bytes(address, wide) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if l.link(parent, field, address, size) is .Err(hr) { return .Err(hr) }
+    .Ok(())
+}
+
+priv fn NotifLayout.property(
+    mut l: NotifLayout,
+    block: NotifBlock,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let ty = prop_type(block.word(0u64))
+    let value = block.at(8u64)
+    match ty {
+        PT_UNSPECIFIED | PT_NULL | PT_I2 | PT_LONG | PT_R4 | PT_DOUBLE | PT_CURRENCY
+        | PT_APPTIME | PT_ERROR | PT_BOOLEAN | PT_OBJECT | PT_I8 | PT_SYSTIME => ()
+        PT_STRING8 | PT_UNICODE => {
+            if l.text(value, 0u64, ty == PT_UNICODE, false) is .Err(hr) { return .Err(hr) }
+        }
+        PT_CLSID => {
+            let address = match l.pointer(value, 0u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            if l.link(value, 0u64, address, 16u64) is .Err(hr) { return .Err(hr) }
+        }
+        PT_BINARY => {
+            if l.array(value, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+        }
+        _ => {
+            let stride: u64 = if ty == PT_MV_I2 {
+                2u64
+            } else if ty == PT_MV_LONG || ty == PT_MV_R4 {
+                4u64
+            } else if ty == PT_MV_DOUBLE || ty == PT_MV_I8 || ty == PT_MV_SYSTIME
+                || ty == PT_MV_CURRENCY || ty == PT_MV_APPTIME
+                || ty == PT_MV_STRING8 || ty == PT_MV_UNICODE
+            {
+                8u64
+            } else if ty == PT_MV_BINARY || ty == PT_MV_CLSID {
+                16u64
+            } else {
+                return .Err(MAPI_E_INVALID_PARAMETER)
+            }
+            let span = match l.array(value, 0u64, 8u64, stride) {
+                .Ok(s) => s
+                .Err(hr) => return .Err(hr)
+            }
+            if ty == PT_MV_STRING8 || ty == PT_MV_UNICODE || ty == PT_MV_BINARY {
+                for i in 0u64..span.count {
+                    let elem = span.block.at(i * stride)
+                    if ty == PT_MV_BINARY {
+                        if l.array(elem, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+                    } else {
+                        if l.text(elem, 0u64, ty == PT_MV_UNICODE, false) is .Err(hr) { return .Err(hr) }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(ty)
+}
+
+priv fn NotifLayout.properties(
+    mut l: NotifLayout,
+    block: NotifBlock,
+    count_at: u64,
+    pointer_at: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let span = match l.array(block, count_at, pointer_at, SPROP_VALUE_SIZE) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    for i in 0u64..span.count {
+        if l.property(span.block.at(i * SPROP_VALUE_SIZE)) is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn NotifLayout.notification(
+    mut l: NotifLayout,
+    record: NotifBlock,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let body = record.at(8u64)
+    let event = record.word(0u64)
+    match event {
+        1u32 => {
+            if l.array(body, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+            let address = match l.pointer(body, 24u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            if address != 0u64 {
+                let err_b = match l.link(body, 24u64, address, 32u64) {
+                    .Ok(b) => b
+                    .Err(hr) => return .Err(hr)
+                }
+                let wide = (body.word(20u64) & MAPI_UNICODE) != 0u32
+                if l.text(err_b, 8u64, wide, true) is .Err(hr) { return .Err(hr) }
+                if l.text(err_b, 16u64, wide, true) is .Err(hr) { return .Err(hr) }
+            }
+        }
+        2u32 => {
+            if l.array(body, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+            if l.array(body, 16u64, 24u64, 1u64) is .Err(hr) { return .Err(hr) }
+            let wide = (body.word(32u64) & MAPI_UNICODE) != 0u32
+            if l.text(body, 40u64, wide, true) is .Err(hr) { return .Err(hr) }
+        }
+        4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 => {
+            if l.array(body, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+            if l.array(body, 20u64, 24u64, 1u64) is .Err(hr) { return .Err(hr) }
+            if event == 32u32 || event == 64u32 {
+                if l.array(body, 32u64, 40u64, 1u64) is .Err(hr) { return .Err(hr) }
+                if l.array(body, 48u64, 56u64, 1u64) is .Err(hr) { return .Err(hr) }
+            }
+            let tags_va = match l.pointer(body, 64u64) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            if tags_va != 0u64 {
+                if !readable(tags_va, 4u64) { return .Err(MAPI_E_INVALID_PARAMETER) }
+                let count = guest_rd_u32(tags_va).to_u64()
+                if l.link(body, 64u64, tags_va, 4u64 + 4u64 * count) is .Err(hr) { return .Err(hr) }
+            }
+        }
+        256u32 => {
+            let tevent = body.word(0u64)
+            if tevent == 3u32 || tevent == 5u32 {
+                if l.property(body.at(8u64)) is .Err(hr) { return .Err(hr) }
+                if body.word(32u64) == 0u32 { return .Err(MAPI_E_INVALID_PARAMETER) }
+                if l.property(body.at(32u64)) is .Err(hr) { return .Err(hr) }
+            } else if tevent == 4u32 {
+                if l.property(body.at(8u64)) is .Err(hr) { return .Err(hr) }
+            } else if tevent == 1u32 || tevent == 2u32 || (tevent >= 6u32 && tevent <= 9u32) {
+                // no extra property fields
+            } else {
+                return .Err(MAPI_E_INVALID_PARAMETER)
+            }
+            if l.properties(body, 60u64, 64u64) is .Err(hr) { return .Err(hr) }
+        }
+        512u32 => {
+            if l.array(body, 0u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+            if l.properties(body, 16u64, 24u64) is .Err(hr) { return .Err(hr) }
+        }
+        0x8000_0000u32 => {
+            if l.array(body, 4u64, 8u64, 1u64) is .Err(hr) { return .Err(hr) }
+        }
+        0x4000_0000u32 => return .Err(MAPI_E_INVALID_PARAMETER)
+        _ => return .Err(MAPI_E_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn NotifLayout.commit(
+    l: NotifLayout,
+    count_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if l.kind == ACT_COPY {
+        if !writable(l.dst, l.total) { return .Err(MAPI_E_INVALID_PARAMETER) }
+        guest_write_bytes(l.dst, l.data.view_of())
+    } else if l.kind == ACT_RELOC {
+        if l.extent > l.total || !writable(l.root, l.total) {
+            return .Err(MAPI_E_INVALID_PARAMETER)
+        }
+        for i in 0u64..l.patches.len() {
+            let p = l.patches[i]
+            guest_wr_u64(p.field_va, p.value)
+        }
+    }
+    if count_va != 0u64 {
+        guest_wr_u32(count_va, l.total.to_u32())
+    }
+    .Ok(())
+}
+
+priv fn notif_property_type(
+    address: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let layout = notif_layout_new(ACT_COUNT)
+    let .Ok(prop_b) = layout.block(address, SPROP_VALUE_SIZE) else { return .None }
+    let .Ok(ty) = layout.property(prop_b) else { return .None }
+    .Some(ty)
+}
+
+priv fn notif_walk(
+    n: i32,
+    input_va: u64,
+    move layout: NotifLayout,
+) -> Result<NotifLayout, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if n < 0i32 || input_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
+    let cnt = n.cast_unsigned().to_u64()
+    let .Ok(root) = layout.block(input_va, cnt * NOTIF_RECORD_SIZE) else {
+        return .Err(MAPI_E_INVALID_PARAMETER)
+    }
+    for i in 0u64..cnt {
+        if layout.notification(root.at(i * NOTIF_RECORD_SIZE)) is .Err(hr) {
+            return .Err(hr)
+        }
+    }
+    .Ok(move layout)
+}
+
+priv fn notif_visit(
+    n: i32,
+    input_va: u64,
+    count_va: u64,
+    move layout: NotifLayout,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if count_va != 0u64 && !writable(count_va, 4u64) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let finished = match notif_walk(n, input_va, move layout) {
+        .Ok(l) => move l
+        .Err(hr) => return hr
+    }
+    match finished.commit(count_va) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+/// Owned snapshot of a notification array with internal pointer fixup offsets
+/// relative to byte 0 (rebase onto a guest buffer before delivery).
+pub struct NotificationSnapshot {
+    pub count: u32
+    pub data: Vec<u8>
+    pub fixups: Vec<u64>
+}
+
+/// Capture `n` `NOTIFICATION` records into a self-contained buffer and fixup list.
+pub fn snapshot_notifications(
+    n: u32,
+    input_va: u64,
+) -> Result<NotificationSnapshot, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if n == 0u32 || n > 0x7FFF_FFFFu32 {
+        return .Err(MAPI_E_INVALID_PARAMETER)
+    }
+    let layout = notif_layout_new(ACT_COPY)
+    let finished = match notif_walk(n.cast_signed(), input_va, move layout) {
+        .Ok(l) => move l
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(NotificationSnapshot { count: n, data: move finished.data, fixups: move finished.fixups })
+}
+
+/// Materialize a `NotificationSnapshot` at `base_va`, relocating recorded
+/// internal pointer offsets relative to `base_va`.
+priv fn write_rebased_snapshot(
+    base_va: u64,
+    snap: NotificationSnapshot,
+) needs { port_guest_mem.GuestMemSys } {
+    let buf = clone_bytes(snap.data.view_of())
+    for i in 0u64..snap.fixups.len() {
+        let off = snap.fixups[i]
+        let rel = read_vec_u64_le(buf.view_of(), off)
+        write_vec_u64_le(mut buf, off, base_va + rel)
+    }
+    guest_write_bytes(base_va, buf.view_of())
+}
+
+/// `ScCountNotifications@12` (ord 164).
+pub fn op_sc_count_notifications(
+    n: i32,
+    input_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if n == 0i32 { return MAPI_E_INVALID_PARAMETER }
+    notif_visit(n, input_va, count_va, notif_layout_new(ACT_COUNT))
+}
+
+/// `ScCopyNotifications@16` (ord 165).
+pub fn op_sc_copy_notifications(
+    n: i32,
+    input_va: u64,
+    dst_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if dst_va == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    if count_va == 0u64 {
+        return notif_visit(n, input_va, 0u64, notif_layout_new(ACT_COUNT))
+    }
+    let layout = notif_layout_new(ACT_COPY)
+    layout.dst = dst_va
+    notif_visit(n, input_va, count_va, move layout)
+}
+
+/// `ScRelocNotifications@20` (ord 166).
+pub fn op_sc_reloc_notifications(
+    n: i32,
+    input_va: u64,
+    old_va: u64,
+    new_va: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if old_va == 0u64 || new_va == 0u64 || n < 0i32 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let layout = notif_layout_new(ACT_RELOC)
+    layout.old_base = old_va
+    layout.new_base = new_va
+    layout.root = input_va
+    layout.fixed = n.cast_unsigned().to_u64() * NOTIF_RECORD_SIZE
+    notif_visit(n, input_va, count_va, move layout)
+}

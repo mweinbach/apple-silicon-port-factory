@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/mapi132.rs (shared helpers).
+// Basic MAPI bounded spans, byte budgets, BSTR/SAFEARRAY validation, EntryID
+// codec wrappers, one-shot read-handle table, and staged commit helpers.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// Shared Basic MAPI marshaling helpers used by `bmapi_mail.blood` and
+/// `bmapi_address.blood`.
+namespace win32_mapi32_ext
+
+priv const FADF_AUTO: u16 = 0x0001u16
+priv const FADF_STATIC: u16 = 0x0002u16
+priv const FADF_EMBEDDED: u16 = 0x0004u16
+priv const FADF_HAVEIID: u16 = 0x0040u16
+priv const FADF_HAVEVARTYPE: u16 = 0x0080u16
+priv const FADF_BSTR: u16 = 0x0100u16
+priv const FADF_UNKNOWN: u16 = 0x0200u16
+priv const FADF_DISPATCH: u16 = 0x0400u16
+priv const FADF_VARIANT: u16 = 0x0800u16
+priv const FADF_DATADELETED: u16 = 0x1000u16
+
+priv const FADF_CALLER_STORAGE: u16 = FADF_AUTO | FADF_STATIC | FADF_EMBEDDED
+priv const FADF_FORBIDDEN_RECORD_FLAGS: u16 = FADF_DATADELETED
+    | FADF_BSTR
+    | FADF_UNKNOWN
+    | FADF_DISPATCH
+    | FADF_VARIANT
+    | FADF_HAVEVARTYPE
+    | FADF_HAVEIID
+
+priv const MAX_BSTR_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_UNPACK_BSTR_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_STORE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_RETAINED_HANDLE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_RECIPIENTS: u64 = 4096u64
+priv const MAX_FILES: u64 = 4096u64
+priv const MAX_MSG_ID_LEN: u64 = 512u64
+priv const MAX_READ_HANDLES: u64 = 4096u64
+priv const MAX_EID_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct AddrSpan {
+    start: u64
+    len: u64
+}
+
+priv fn span_readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() || !readable(addr, len) {
+        return false
+    }
+    if Mapi32ExtHost.heap_size_any(addr) is .Some(sz) {
+        if len > sz { return false }
+    }
+    true
+}
+
+priv fn span_rw(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() || !readable(addr, len) || !writable(addr, len) {
+        return false
+    }
+    if Mapi32ExtHost.heap_size_any(addr) is .Some(sz) {
+        if len > sz { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteBudget {
+    used: u64
+    limit: u64
+}
+
+pub fn ByteBudget.new(limit: u64) -> ByteBudget { ByteBudget { used: 0u64, limit } }
+
+pub fn ByteBudget.check(b: ByteBudget, extra: u64) -> Result<(), u32> {
+    let .Some(t) = checked_add64(b.used, extra) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if t > b.limit { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    .Ok(())
+}
+
+pub fn ByteBudget.reserve(mut b: ByteBudget, extra: u64) -> Result<(), u32> {
+    let .Some(t) = checked_add64(b.used, extra) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if t > b.limit { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    b.used = t
+    .Ok(())
+}
+
+priv fn check_store_budget(
+    session: u64,
+    existing_id: [u8],
+    incoming_bytes: u64,
+) -> Result<(), u32> needs { Mapi32ExtHost } {
+    let (total, replaced): (u64, u64) = match Mapi32ExtHost.mailbox_budget_info(session, existing_id) {
+        .Ok { total_bytes, replaced_bytes } => (total_bytes, replaced_bytes)
+        .InvalidSession => return .Err(MAPI_E_INVALID_SESSION)
+        .InvalidMessage => return .Err(MAPI_E_INVALID_MESSAGE)
+    }
+    let .Some(proj) = checked_add64(sat_sub64(total, replaced), incoming_bytes) else {
+        return .Err(MAPI_E_INSUFFICIENT_MEMORY)
+    }
+    if proj > MAX_STORE_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 32-bit one-shot handle table for BMAPIReadMail -> BMAPIGetReadMail
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ReadHandleEntry {
+    buf_va: u64
+    bytes: u64
+}
+
+priv fn insert_read_handle(
+    mut state: Mapi32ExtState,
+    buf_va: u64,
+    bytes: u64,
+) -> Result<u32, u32> {
+    if state.read_handles.len() >= MAX_READ_HANDLES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let .Some(next_total) = checked_add64(state.read_total_bytes, bytes) else {
+        return .Err(MAPI_E_INSUFFICIENT_MEMORY)
+    }
+    if next_total > MAX_RETAINED_HANDLE_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let id = state.read_next_id
+    let attempts: u64 = 0u64
+    while id == 0u32 || state.read_handles.contains(id) {
+        id = wrap_add_u32(id, 1u32) & 0x7FFF_FFFFu32
+        attempts += 1u64
+        if attempts > MAX_READ_HANDLES + 2u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    }
+    let nxt = wrap_add_u32(id, 1u32) & 0x7FFF_FFFFu32
+    state.read_next_id = if nxt == 0u32 { 1u32 } else { nxt }
+    state.read_total_bytes = next_total
+    state.read_handles.insert(id, ReadHandleEntry { buf_va, bytes })
+    .Ok(id)
+}
+
+priv fn take_read_handle(mut state: Mapi32ExtState, token: u32) -> Option<u64> {
+    let .Some(entry) = state.read_handles.remove(token) else { return .None }
+    state.read_total_bytes = sat_sub64(state.read_total_bytes, entry.bytes)
+    .Some(entry.buf_va)
+}
+
+// ---------------------------------------------------------------------------
+// Safe BSTR validation, reading, and staging
+// ---------------------------------------------------------------------------
+
+priv fn freeable_bstr_span(bstr: u64) -> Option<AddrSpan> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if bstr == 0u64 { return .None }
+    let .Some(base) = checked_sub64(bstr, 4u64) else { return .None }
+    let .Some(alloc_len) = Mapi32ExtHost.heap_size_process(base) else { return .None }
+    if alloc_len < 6u64 || !readable(base, alloc_len) || !writable(base, alloc_len) { return .None }
+    let byte_len = guest_rd_u32(base).to_u64()
+    let pad = 2u64 + (byte_len & 1u64)
+    let .Some(s1) = checked_add64(4u64, byte_len) else { return .None }
+    let .Some(expected) = checked_add64(s1, pad) else { return .None }
+    if alloc_len != expected { return .None }
+    for i in 0u64..pad {
+        if guest_rd_u8(bstr + byte_len + i) != 0u8 { return .None }
+    }
+    .Some(AddrSpan { start: base, len: alloc_len })
+}
+
+priv fn old_bstr_record(
+    mut set: Set<u64>,
+    bstr: u64,
+    protected: [AddrSpan],
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let .Some(sp) = freeable_bstr_span(bstr) else { return }
+    for i in 0u64..protected.len() {
+        let p = protected[i]
+        if ranges_overlap(sp.start, sp.len, p.start, p.len) { return }
+    }
+    let _ = set.insert(bstr)
+}
+
+priv fn old_bstr_exclude(mut set: Set<u64>, bstr: u64) {
+    if bstr != 0u64 { let _ = set.remove(bstr) }
+}
+
+priv fn old_bstr_free_all(set: Set<u64>) needs { Mapi32ExtHost } {
+    let items = set.items_view()
+    for i in 0u64..items.len() {
+        Mapi32ExtHost.sys_free_string(items[i])
+    }
+}
+
+priv fn map_recip_bstr_err(err: u32) -> u32 {
+    if err == MAPI_E_INSUFFICIENT_MEMORY { MAPI_E_INSUFFICIENT_MEMORY } else { MAPI_E_INVALID_RECIPS }
+}
+
+priv fn read_bstr_ansi(
+    bstr: u64,
+    mut budget: ByteBudget,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if bstr == 0u64 { return .Ok(.None) }
+    let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_FAILURE) }
+    if !span_readable(base, 6u64) { return .Err(MAPI_E_FAILURE) }
+    let byte_len = guest_rd_u32(base).to_u64()
+    let .Some(needed) = checked_add64(4u64, byte_len) else { return .Err(MAPI_E_FAILURE) }
+    if Mapi32ExtHost.heap_size_any(base) is .Some(alloc_sz) {
+        if needed > alloc_sz { return .Err(MAPI_E_FAILURE) }
+    }
+    if byte_len == 0u64 { return .Ok(.None) }
+    if checked_add64(bstr, byte_len).is_none() { return .Err(MAPI_E_FAILURE) }
+    let probe_len = if byte_len > MAX_BSTR_BYTES + 1u64 { MAX_BSTR_BYTES + 1u64 } else { byte_len }
+    if !readable(bstr, probe_len) { return .Err(MAPI_E_FAILURE) }
+    if byte_len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let .Some(alloc_len) = checked_add64(byte_len, 1u64) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if budget.reserve(alloc_len) is .Err(e) { return .Err(e) }
+    let out = guest_read_bytes(bstr, byte_len)
+    out.push(0u8)
+    .Ok(.Some(move out))
+}
+
+priv fn read_bstr_wide_to_ansi(
+    bstr: u64,
+    mut budget: ByteBudget,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if bstr == 0u64 { return .Ok(.None) }
+    let .Some(base) = checked_sub64(bstr, 4u64) else { return .Err(MAPI_E_FAILURE) }
+    if !span_readable(base, 6u64) { return .Err(MAPI_E_FAILURE) }
+    let byte_len = guest_rd_u32(base).to_u64()
+    let wchar_len = byte_len / 2u64
+    let wide_bytes = wchar_len * 2u64
+    let .Some(needed_hdr) = checked_add64(4u64, wide_bytes) else { return .Err(MAPI_E_FAILURE) }
+    if Mapi32ExtHost.heap_size_any(base) is .Some(alloc_sz) {
+        if needed_hdr > alloc_sz { return .Err(MAPI_E_FAILURE) }
+    }
+    if wchar_len == 0u64 { return .Ok(.None) }
+    if checked_add64(bstr, wide_bytes).is_none() { return .Err(MAPI_E_FAILURE) }
+    let probe_len = if wide_bytes > MAX_BSTR_BYTES + 2u64 { MAX_BSTR_BYTES + 2u64 } else { wide_bytes }
+    if !readable(bstr, probe_len) { return .Err(MAPI_E_FAILURE) }
+    if byte_len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if budget.check(wide_bytes) is .Err(e) { return .Err(e) }
+    let wide: Vec<u16> = Vec.with_capacity(wchar_len)
+    for i in 0u64..wchar_len {
+        let ch = guest_rd_u16(bstr + i * 2u64)
+        if ch == 0u16 { break }
+        wide.push(ch)
+    }
+    if wide.is_empty() { return .Ok(.None) }
+    let .Some(acp) = Mapi32ExtHost.utf16_to_acp(wide.view_of()) else { return .Err(MAPI_E_FAILURE) }
+    if acp.is_empty() || acp.len() > MAX_BSTR_BYTES { return .Err(MAPI_E_FAILURE) }
+    let .Some(alloc_len) = checked_add64(acp.len(), 1u64) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if budget.reserve(alloc_len) is .Err(e) { return .Err(e) }
+    acp.push(0u8)
+    .Ok(.Some(move acp))
+}
+
+priv fn alloc_bstr_a_bytes(
+    mut state: Mapi32ExtState,
+    bytes_no_nul: [u8],
+    mut budget: ByteBudget,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let len = bytes_no_nul.len()
+    if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let bstr_alloc = 4u64 + len + 2u64 + (len & 1u64)
+    if budget.reserve(bstr_alloc) is .Err(e) { return .Err(e) }
+    let p: u64 = if len == 0u64 {
+        Mapi32ExtHost.sys_alloc_string_byte_len(0u64, 0u32)
+    } else {
+        let scratch = heap_alloc_zero(mut state, len)
+        if scratch == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+        guest_write_bytes(scratch, bytes_no_nul)
+        let r = Mapi32ExtHost.sys_alloc_string_byte_len(scratch, len.to_u32())
+        heap_free_raw(mut state, scratch)
+        r
+    }
+    if p == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    .Ok(p)
+}
+
+priv fn alloc_bstr_a_va(
+    src_va: u64,
+    mut budget: ByteBudget,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let len: u64 = if src_va == 0u64 {
+        0u64
+    } else {
+        let .Some(bwn) = string_bytes(src_va, false) else { return .Err(MAPI_E_FAILURE) }
+        bwn - 1u64
+    }
+    if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let bstr_alloc = 4u64 + len + 2u64 + (len & 1u64)
+    if budget.reserve(bstr_alloc) is .Err(e) { return .Err(e) }
+    let p = Mapi32ExtHost.sys_alloc_string_byte_len(if len == 0u64 { 0u64 } else { src_va }, len.to_u32())
+    if p == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    .Ok(p)
+}
+
+priv fn alloc_opt_bstr_a_va(
+    src_va: u64,
+    mut budget: ByteBudget,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if src_va == 0u64 { return .Ok(0u64) }
+    alloc_bstr_a_va(src_va, mut budget)
+}
+
+priv fn alloc_bstr_w_bytes(
+    mut state: Mapi32ExtState,
+    bytes_no_nul: [u8],
+    mut budget: ByteBudget,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let len = bytes_no_nul.len()
+    if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if len == 0u64 {
+        if budget.reserve(6u64) is .Err(e) { return .Err(e) }
+        let p = Mapi32ExtHost.sys_alloc_string_len(0u64, 0u32)
+        return if p == 0u64 { .Err(MAPI_E_INSUFFICIENT_MEMORY) } else { .Ok(p) }
+    }
+    let .Some(wide) = Mapi32ExtHost.acp_to_utf16(bytes_no_nul) else { return .Err(MAPI_E_FAILURE) }
+    if wide.is_empty() || wide.len() > MAX_BSTR_BYTES / 2u64 { return .Err(MAPI_E_FAILURE) }
+    let wide_bytes = wide.len() * 2u64
+    if budget.reserve(6u64 + wide_bytes) is .Err(e) { return .Err(e) }
+    let scratch = heap_alloc_zero(mut state, wide_bytes)
+    if scratch == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    for i in 0u64..wide.len() {
+        guest_wr_u16(scratch + i * 2u64, wide[i])
+    }
+    let p = Mapi32ExtHost.sys_alloc_string_len(scratch, wide.len().to_u32())
+    heap_free_raw(mut state, scratch)
+    if p == 0u64 { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    .Ok(p)
+}
+
+priv fn alloc_bstr_w_va(
+    mut state: Mapi32ExtState,
+    src_va: u64,
+    mut budget: ByteBudget,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if src_va == 0u64 { return .Ok(0u64) }
+    let .Some(bwn) = string_bytes(src_va, false) else { return .Err(MAPI_E_FAILURE) }
+    let len = bwn - 1u64
+    if len > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let raw = guest_read_bytes(src_va, len)
+    alloc_bstr_w_bytes(mut state, raw.view_of(), mut budget)
+}
+
+priv fn encode_eid_to_ascii_nul(
+    eid_bytes: [u8],
+    budget: ByteBudget,
+) -> Result<Vec<u8>, u32> {
+    let n = eid_bytes.len()
+    if n == 0u64 || n > MAX_EID_BYTES { return .Err(MAPI_E_INVALID_RECIPS) }
+    let cap = op_cch_of_encoding(n.to_u32()).to_u64()
+    if cap == 0u64 || cap > MAX_BSTR_BYTES { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if budget.check(cap) is .Err(e) { return .Err(e) }
+    .Ok(encode_slice_to_bytes(eid_bytes))
+}
+
+priv fn decode_ascii_to_eid(
+    ascii_nul: [u8],
+    mut budget: ByteBudget,
+) -> Result<Vec<u8>, u32> {
+    let text_len = ascii_nul.len()
+    for i in 0u64..ascii_nul.len() {
+        if ascii_nul[i] == 0u8 { text_len = i; break }
+    }
+    if text_len == 0u64 { return .Ok([]) }
+    let cap = ((text_len / 4u64) + 1u64) * 3u64
+    if cap > MAX_EID_BYTES { return .Err(MAPI_E_INVALID_RECIPS) }
+    let alloc_cap = if cap < 4u64 { 4u64 } else { cap }
+    if budget.check(alloc_cap) is .Err(e) { return .Err(e) }
+    let .Some(out) = decode_slice_to_bytes(ascii_nul, text_len) else {
+        return .Err(MAPI_E_INVALID_RECIPS)
+    }
+    if budget.reserve(out.len()) is .Err(e) { return .Err(e) }
+    .Ok(move out)
+}
+
+priv fn trim_at_nul(bytes: [u8]) -> Vec<u8> {
+    let end = bytes.len()
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 { end = i; break }
+    }
+    clone_bytes(bytes[0u64..end])
+}
+
+// ---------------------------------------------------------------------------
+// Validated SAFEARRAY 1D record lock guard
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SafeArrayAccess {
+    psa: u64
+    data: u64
+    c_elements: u64
+    elem_size: u64
+    desc_start: u64
+    desc_len: u64
+    heap_owned_desc: bool
+    prior_locks: u32
+}
+
+pub fn SafeArrayAccess.desc_span(sa: SafeArrayAccess) -> AddrSpan {
+    AddrSpan { start: sa.desc_start, len: sa.desc_len }
+}
+
+pub fn SafeArrayAccess.data_span(sa: SafeArrayAccess, count: u64) -> AddrSpan {
+    AddrSpan { start: sa.data, len: sat_mul64(count, sa.elem_size) }
+}
+
+pub fn SafeArrayAccess.close(sa: SafeArrayAccess) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if sa.psa == 0u64 { return }
+    let alive = if sa.heap_owned_desc {
+        match Mapi32ExtHost.heap_size_process(sa.desc_start) {
+            .Some(sz) => sz >= sa.desc_len
+            .None => false
+        }
+    } else {
+        true
+    }
+    if alive && span_rw(sa.psa, SAFEARRAY_HDR_SIZE) && guest_rd_u32(sa.psa + 8u64) > sa.prior_locks {
+        let _ = Mapi32ExtHost.safe_array_unaccess_data(sa.psa)
+    }
+}
+
+pub fn SafeArrayAccess.open(
+    ppsa: u64,
+    needed: u64,
+    elem_size: u64,
+    for_write: bool,
+    bounds_err: u32,
+) -> Result<Option<SafeArrayAccess>, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if needed == 0u64 {
+        if ppsa != 0u64 && !span_readable(ppsa, 8u64) { return .Err(MAPI_E_FAILURE) }
+        return .Ok(.None)
+    }
+    if ppsa == 0u64 || !span_readable(ppsa, 8u64) { return .Err(MAPI_E_FAILURE) }
+    let psa = guest_rd_u64(ppsa)
+    if psa == 0u64 || !span_rw(psa, SAFEARRAY_HDR_SIZE) { return .Err(MAPI_E_FAILURE) }
+    let c_dims = guest_rd_u16(psa)
+    let f_features = guest_rd_u16(psa + 2u64)
+    let cb_elements = guest_rd_u32(psa + 4u64).to_u64()
+    let c_locks = guest_rd_u32(psa + 8u64)
+    let pv_data = guest_rd_u64(psa + 16u64)
+    let c_elements = guest_rd_u32(psa + 24u64).to_u64()
+
+    if c_dims != 1u16 || cb_elements != elem_size
+        || (f_features & FADF_FORBIDDEN_RECORD_FLAGS) != 0u16
+        || c_locks >= 0xFFFFu32
+    {
+        return .Err(MAPI_E_FAILURE)
+    }
+
+    let caller_storage = (f_features & FADF_CALLER_STORAGE) != 0u16
+    let expected_ole_desc = SAFEARRAY_HIDDEN_SIZE + SAFEARRAY_HDR_SIZE
+    let (desc_start, desc_len, heap_owned_desc): (u64, u64, bool) = if !caller_storage {
+        let .Some(hb) = checked_sub64(psa, SAFEARRAY_HIDDEN_SIZE) else { return .Err(MAPI_E_FAILURE) }
+        let .Some(asz) = Mapi32ExtHost.heap_size_process(hb) else { return .Err(MAPI_E_FAILURE) }
+        if asz < expected_ole_desc || !readable(hb, asz) { return .Err(MAPI_E_FAILURE) }
+        (hb, asz, true)
+    } else {
+        (psa, SAFEARRAY_HDR_SIZE, false)
+    }
+    if ranges_overlap(desc_start, desc_len, ppsa, 8u64) { return .Err(MAPI_E_FAILURE) }
+
+    let .Some(alloc_bytes) = checked_mul64(c_elements, elem_size) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    let .Some(total_bytes) = checked_mul64(needed, elem_size) else { return .Err(MAPI_E_INSUFFICIENT_MEMORY) }
+    if pv_data == 0u64 || c_elements < needed { return .Err(bounds_err) }
+
+    if !caller_storage {
+        let .Some(dsz) = Mapi32ExtHost.heap_size_process(pv_data) else { return .Err(MAPI_E_FAILURE) }
+        if dsz < alloc_bytes { return .Err(MAPI_E_FAILURE) }
+    } else if Mapi32ExtHost.heap_size_any(pv_data) is .Some(dsz) {
+        if dsz < alloc_bytes { return .Err(MAPI_E_FAILURE) }
+    }
+
+    let data_ok = if for_write { span_rw(pv_data, total_bytes) } else { span_readable(pv_data, total_bytes) }
+    if !data_ok { return .Err(MAPI_E_FAILURE) }
+    if ranges_overlap(pv_data, total_bytes, desc_start, desc_len)
+        || (for_write && ranges_overlap(pv_data, total_bytes, ppsa, 8u64))
+    {
+        return .Err(MAPI_E_FAILURE)
+    }
+
+    let acc = Mapi32ExtHost.safe_array_access_data(psa)
+    if acc.hr < 0i32 { return .Err(MAPI_E_FAILURE) }
+    let guard = SafeArrayAccess {
+        psa, data: acc.ptr, c_elements, elem_size,
+        desc_start, desc_len, heap_owned_desc, prior_locks: c_locks
+    }
+    if acc.ptr != pv_data {
+        guard.close()
+        return .Err(MAPI_E_FAILURE)
+    }
+    .Ok(.Some(guard))
+}
+
+// ---------------------------------------------------------------------------
+// Staged VB_File / VB_Recip / VB_Message commit & cleanup helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct StagedVbFile {
+    ul_reserved: u32
+    fl_flags: u32
+    n_position: u32
+    path_name: u64
+    file_name: u64
+    file_type: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StagedVbRecip {
+    ul_reserved: u32
+    ul_recip_class: u32
+    name: u64
+    address: u64
+    ul_eid_size: u32
+    eid: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StagedVbMessage {
+    ul_reserved: u32
+    fl_flags: u32
+    n_recip_count: u32
+    n_file_count: u32
+    subject: u64
+    note_text: u64
+    message_type: u64
+    date_received: u64
+    conversation_id: u64
+}
+
+priv fn free_bstr_opt(p: u64) needs { Mapi32ExtHost } {
+    if p != 0u64 { Mapi32ExtHost.sys_free_string(p) }
+}
+
+priv fn free_staged_files(list: [StagedVbFile]) needs { Mapi32ExtHost } {
+    for i in 0u64..list.len() {
+        free_bstr_opt(list[i].path_name)
+        free_bstr_opt(list[i].file_name)
+        free_bstr_opt(list[i].file_type)
+    }
+}
+
+priv fn free_staged_recip(r: StagedVbRecip) needs { Mapi32ExtHost } {
+    free_bstr_opt(r.name)
+    free_bstr_opt(r.address)
+    free_bstr_opt(r.eid)
+}
+
+priv fn free_staged_recips(list: [StagedVbRecip]) needs { Mapi32ExtHost } {
+    for i in 0u64..list.len() { free_staged_recip(list[i]) }
+}
+
+priv fn stage_recip_fields(
+    mut state: Mapi32ExtState,
+    ul_reserved: u32,
+    ul_recip_class: u32,
+    name_is_va: bool, name_va: u64, name_bytes: [u8],
+    addr_is_va: bool, addr_va: u64, addr_bytes: [u8],
+    eid_bytes: [u8],
+    wide_bstr: bool,
+    force_originator_class: bool,
+    mut budget: ByteBudget,
+) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let name: u64 = if wide_bstr {
+        if name_is_va {
+            match alloc_bstr_w_va(mut state, name_va, mut budget) {
+                .Ok(p) => p
+                .Err(e) => return .Err(map_recip_bstr_err(e))
+            }
+        } else {
+            match alloc_bstr_w_bytes(mut state, trim_at_nul(name_bytes).view_of(), mut budget) {
+                .Ok(p) => p
+                .Err(e) => return .Err(map_recip_bstr_err(e))
+            }
+        }
+    } else if !name_is_va || name_va != 0u64 || !force_originator_class {
+        if name_is_va {
+            match alloc_bstr_a_va(name_va, mut budget) {
+                .Ok(p) => p
+                .Err(e) => return .Err(map_recip_bstr_err(e))
+            }
+        } else {
+            match alloc_bstr_a_bytes(mut state, trim_at_nul(name_bytes).view_of(), mut budget) {
+                .Ok(p) => p
+                .Err(e) => return .Err(map_recip_bstr_err(e))
+            }
+        }
+    } else {
+        0u64
+    }
+
+    let address: u64 = if wide_bstr {
+        if addr_is_va {
+            match alloc_bstr_w_va(mut state, addr_va, mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); return .Err(map_recip_bstr_err(e)) }
+            }
+        } else {
+            match alloc_bstr_w_bytes(mut state, trim_at_nul(addr_bytes).view_of(), mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); return .Err(map_recip_bstr_err(e)) }
+            }
+        }
+    } else if !addr_is_va || addr_va != 0u64 || !force_originator_class {
+        if addr_is_va {
+            match alloc_bstr_a_va(addr_va, mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); return .Err(map_recip_bstr_err(e)) }
+            }
+        } else {
+            match alloc_bstr_a_bytes(mut state, trim_at_nul(addr_bytes).view_of(), mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); return .Err(map_recip_bstr_err(e)) }
+            }
+        }
+    } else {
+        0u64
+    }
+
+    let (ul_eid_size, eid): (u32, u64) = if !eid_bytes.is_empty() {
+        let encoded = match encode_eid_to_ascii_nul(eid_bytes, budget) {
+            .Ok(v) => move v
+            .Err(e) => { free_bstr_opt(name); free_bstr_opt(address); return .Err(e) }
+        }
+        let no_nul_len = encoded.len() - 1u64
+        if wide_bstr {
+            let wide = match alloc_bstr_w_bytes(mut state, encoded.view_of()[0u64..no_nul_len], mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); free_bstr_opt(address); return .Err(map_recip_bstr_err(e)) }
+            }
+            (sat_add32(Mapi32ExtHost.sys_string_byte_len(wide), 2u32), wide)
+        } else {
+            let blen = sat_mul64(encoded.len(), 2u64)
+            let eid_sz = if blen > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { blen.to_u32() }
+            let ansi = match alloc_bstr_a_bytes(mut state, encoded.view_of()[0u64..no_nul_len], mut budget) {
+                .Ok(p) => p
+                .Err(e) => { free_bstr_opt(name); free_bstr_opt(address); return .Err(map_recip_bstr_err(e)) }
+            }
+            (eid_sz, ansi)
+        }
+    } else {
+        (0u32, 0u64)
+    }
+
+    .Ok(StagedVbRecip {
+        ul_reserved
+        ul_recip_class: if force_originator_class { 0u32 } else { ul_recip_class }
+        name, address, ul_eid_size, eid
+    })
+}
+
+priv fn stage_mapi_recip_va(
+    mut state: Mapi32ExtState,
+    src_va: u64,
+    wide_bstr: bool,
+    force_originator_class: bool,
+    mut budget: ByteBudget,
+) -> Result<StagedVbRecip, u32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let resv = guest_rd_u32(src_va)
+    let cls = guest_rd_u32(src_va + 4u64)
+    let name_va = guest_rd_u64(src_va + 8u64)
+    let addr_va = guest_rd_u64(src_va + 16u64)
+    let eid_sz = guest_rd_u32(src_va + 24u64).to_u64()
+    let eid_va = guest_rd_u64(src_va + 32u64)
+    let eid_bytes: Vec<u8> = if eid_sz > 0u64 {
+        if eid_sz > MAX_EID_BYTES || eid_va == 0u64 || !span_readable(eid_va, eid_sz) {
+            return .Err(MAPI_E_INVALID_RECIPS)
+        }
+        guest_read_bytes(eid_va, eid_sz)
+    } else {
+        []
+    }
+    let empty: [u8; 0] = []
+    stage_recip_fields(
+        mut state, resv, cls,
+        true, name_va, empty,
+        true, addr_va, empty,
+        eid_bytes.view_of(),
+        wide_bstr, force_originator_class, mut budget,
+    )
+}
+
+priv fn commit_vb_file(s: StagedVbFile, dst: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(dst, s.ul_reserved)
+    guest_wr_u32(dst + 4u64, s.fl_flags)
+    guest_wr_u32(dst + 8u64, s.n_position)
+    guest_wr_u64(dst + 16u64, s.path_name)
+    guest_wr_u64(dst + 24u64, s.file_name)
+    guest_wr_u64(dst + 32u64, s.file_type)
+}
+
+priv fn commit_vb_recip(s: StagedVbRecip, dst: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(dst, s.ul_reserved)
+    guest_wr_u32(dst + 4u64, s.ul_recip_class)
+    guest_wr_u64(dst + 8u64, s.name)
+    guest_wr_u64(dst + 16u64, s.address)
+    guest_wr_u32(dst + 24u64, s.ul_eid_size)
+    guest_wr_u64(dst + 32u64, s.eid)
+}
+
+priv fn commit_vb_msg(s: StagedVbMessage, dst: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(dst, s.ul_reserved)
+    guest_wr_u64(dst + 8u64, s.subject)
+    guest_wr_u64(dst + 16u64, s.note_text)
+    guest_wr_u64(dst + 24u64, s.message_type)
+    guest_wr_u64(dst + 32u64, s.date_received)
+    guest_wr_u64(dst + 40u64, s.conversation_id)
+    guest_wr_u32(dst + 48u64, s.fl_flags)
+    guest_wr_u32(dst + 52u64, s.n_recip_count)
+    guest_wr_u32(dst + 56u64, s.n_file_count)
+}

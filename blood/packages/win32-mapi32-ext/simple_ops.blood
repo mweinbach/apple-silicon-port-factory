@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/{conversation,store_entry}.rs,
+// crates/win32-rt/src/misc/mapistub.rs, and crates/win32-rt/src/misc/winemapi.rs.
+// Adapted from Wine 11.23/12.0-rc2 dlls/{mapi32,mapistub,winemapi}/ and
+// Microsoft [MS-OXOMSG] 2.2.1.3 / [MS-OXCDATA] 2.2.4.3.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `ScCreateConversationIndex@16`, `WrapStoreEntryID@24`,
+/// `mapistub!DllGetClassObject`, `mapistub!DllCanUnloadNow`, and
+/// `winemapi!MAPIResolveName`.
+namespace win32_mapi32_ext
+
+// ---------------------------------------------------------------------------
+// ScCreateConversationIndex@16 (ord 244)
+// ---------------------------------------------------------------------------
+
+priv const CONV_HEADER_LEN: u64 = 22u64
+priv const CONV_LEVEL_LEN: u64 = 5u64
+
+priv fn conv_header_bytes(now: u64, guid_le: [u8; 16]) -> [u8; 22] {
+    let data: [u8; 22] = [0u8; 22]
+    data[0] = 1u8
+    // Outlook retains FILETIME bits 55..16 (big-endian bytes 1..6).
+    data[1] = ((now >> 48u64) & 0xFFu64).to_u8()
+    data[2] = ((now >> 40u64) & 0xFFu64).to_u8()
+    data[3] = ((now >> 32u64) & 0xFFu64).to_u8()
+    data[4] = ((now >> 24u64) & 0xFFu64).to_u8()
+    data[5] = ((now >> 16u64) & 0xFFu64).to_u8()
+    // Reverse Data1 (4), Data2 (2), Data3 (2) from native LE to big-endian wire order.
+    data[6] = guid_le[3]
+    data[7] = guid_le[2]
+    data[8] = guid_le[1]
+    data[9] = guid_le[0]
+    data[10] = guid_le[5]
+    data[11] = guid_le[4]
+    data[12] = guid_le[7]
+    data[13] = guid_le[6]
+    for i in 8u64..16u64 {
+        data[6u64 + i] = guid_le[i]
+    }
+    data
+}
+
+priv fn conv_response_bytes(ts: [u8; 5], now: u64, random: u8) -> [u8; 5] {
+    let base = (ts[0].to_u64() << 48u64)
+        | (ts[1].to_u64() << 40u64)
+        | (ts[2].to_u64() << 32u64)
+        | (ts[3].to_u64() << 24u64)
+        | (ts[4].to_u64() << 16u64)
+    let diff = wrap_sub_u64(now, base) & 0x00FF_FFFF_FFFF_FFFFu64
+    let code: u32 = if ((diff >> 32u64) & 0x00FE_0000u64) == 0u64 {
+        low_u32(diff >> 18u64)
+    } else {
+        0x8000_0000u32 | low_u32(diff >> 23u64)
+    }
+    let data: [u8; 5] = [0u8; 5]
+    data[0] = ((code >> 24u32) & 0xFFu32).to_u8()
+    data[1] = ((code >> 16u32) & 0xFFu32).to_u8()
+    data[2] = ((code >> 8u32) & 0xFFu32).to_u8()
+    data[3] = (code & 0xFFu32).to_u8()
+    data[4] = random
+    data
+}
+
+priv fn conv_random_byte(mut state: Mapi32ExtState, tick: u32) -> u8 {
+    let cur = state.conv_seq
+    state.conv_seq = wrap_add_u32(cur, 1u32)
+    let seq = wrap_add_u32(tick >> 4u32, cur)
+    ((tick & 0x0Fu32).to_u8() << 4u8) | (seq & 0x0Fu32).to_u8()
+}
+
+/// `ScCreateConversationIndex@16` (ord 244).
+pub fn op_sc_create_conversation_index(
+    mut state: Mapi32ExtState,
+    parent_size: u32,
+    parent_va: u64,
+    size_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !writable(size_va, 4u64) || !writable(out_va, 8u64) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let n = parent_size.to_u64()
+    let bytes: u64 = if n == 0u64 {
+        CONV_HEADER_LEN
+    } else {
+        if n < CONV_HEADER_LEN
+            || ((n - CONV_HEADER_LEN) % CONV_LEVEL_LEN) != 0u64
+            || n + CONV_LEVEL_LEN > 0xFFFF_FFFFu64
+            || !readable(parent_va, n)
+            || guest_rd_u8(parent_va) != 1u8
+        {
+            return MAPI_E_INVALID_PARAMETER
+        }
+        n + CONV_LEVEL_LEN
+    }
+    let .Some(now) = Mapi32ExtHost.now_filetime() else {
+        return MAPI_E_NOT_ENOUGH_MEMORY
+    }
+    let root_guid: [u8; 16] = [0u8; 16]
+    if n == 0u64 {
+        let .Some(g) = Mapi32ExtHost.new_guid() else {
+            return MAPI_E_NOT_ENOUGH_MEMORY
+        }
+        root_guid = g
+    }
+    let alloc = Mapi32ExtHost.mapi_alloc_buffer(bytes.to_u32())
+    if alloc.hr < 0i32 || alloc.ptr == 0u64 {
+        return if alloc.hr < 0i32 { alloc.hr } else { MAPI_E_NOT_ENOUGH_MEMORY }
+    }
+    if n == 0u64 {
+        let hdr = conv_header_bytes(now, root_guid)
+        guest_write_bytes(alloc.ptr, hdr)
+    } else {
+        let ts: [u8; 5] = [0u8; 5]
+        for i in 0u64..5u64 {
+            ts[i] = guest_rd_u8(parent_va + 1u64 + i)
+        }
+        guest_copy(alloc.ptr, parent_va, n)
+        let rnd = conv_random_byte(mut state, Mapi32ExtHost.get_tick_count())
+        let resp = conv_response_bytes(ts, now, rnd)
+        guest_write_bytes(alloc.ptr + n, resp)
+    }
+    guest_wr_u32(size_va, bytes.to_u32())
+    guest_wr_u64(out_va, alloc.ptr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// WrapStoreEntryID@24 (ord 73)
+// ---------------------------------------------------------------------------
+
+priv const STORE_MAILBOX_UID: [u8; 16] = [
+    0x1Bu8, 0x55u8, 0xFAu8, 0x20u8, 0xAAu8, 0x66u8, 0x11u8, 0xCDu8,
+    0x9Bu8, 0xC8u8, 0x00u8, 0xAAu8, 0x00u8, 0x2Fu8, 0xC4u8, 0x5Au8,
+]
+priv const STORE_PUBLIC_UID: [u8; 16] = [
+    0x1Cu8, 0x83u8, 0x02u8, 0x10u8, 0xAAu8, 0x66u8, 0x11u8, 0xCDu8,
+    0x9Bu8, 0xC8u8, 0x00u8, 0xAAu8, 0x00u8, 0x2Fu8, 0xC4u8, 0x5Au8,
+]
+priv const EMSMDB_HEADER: [u8; 36] = [
+    0u8, 0u8, 0u8, 0u8,
+    0x38u8, 0xA1u8, 0xBBu8, 0x10u8, 0x05u8, 0xE5u8, 0x10u8, 0x1Au8,
+    0xA1u8, 0xBBu8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Au8, 0x56u8, 0xC2u8,
+    0u8, 0u8,
+    0x45u8, 0x4Du8, 0x53u8, 0x4Du8, 0x44u8, 0x42u8, 0x2Eu8, 0x44u8, 0x4Cu8, 0x4Cu8,
+    0u8, 0u8, 0u8, 0u8,
+]
+
+priv fn check_store_provider(
+    addr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let name: Vec<u8> = if wide {
+        let .Some(raw) = read_terminated_raw(addr, true, 32768u64) else { return E_INVALIDARG }
+        let .Some(utf8) = decode_utf16le_strict(raw.view_of()) else { return E_INVALIDARG }
+        move utf8
+    } else {
+        let .Some(raw) = read_terminated_raw(addr, false, 32768u64) else { return E_INVALIDARG }
+        move raw
+    }
+    if name.is_empty() { return E_INVALIDARG }
+    if !bytes_eq_ascii_str_ci(name.view_of(), "EMSMDB.DLL") {
+        return MAPI_E_NO_SUPPORT
+    }
+    S_OK
+}
+
+priv fn validate_store_eid(orig: [u8]) -> i32 {
+    if orig.len() < 25u64 { return MAPI_E_INVALID_ENTRYID }
+    if orig[0] != 0u8 || orig[1] != 0u8 || orig[2] != 0u8 || orig[3] != 0u8 {
+        return MAPI_E_NO_SUPPORT
+    }
+    let is_mailbox = true
+    let is_public = true
+    for i in 0u64..16u64 {
+        if orig[4u64 + i] != STORE_MAILBOX_UID[i] { is_mailbox = false }
+        if orig[4u64 + i] != STORE_PUBLIC_UID[i] { is_public = false }
+    }
+    if !is_mailbox && !is_public { return MAPI_E_INVALID_ENTRYID }
+    let kind = u32_le_at(orig, 20u64)
+    let expected_kind = if is_mailbox { 12u32 } else { 6u32 }
+    if kind != expected_kind { return MAPI_E_INVALID_ENTRYID }
+    let pos: u64 = 24u64
+    let needed: u64 = if is_mailbox { 2u64 } else { 1u64 }
+    for _ in 0u64..needed {
+        let found: Option<u64> = .None
+        let cur = pos
+        while cur < orig.len() {
+            if orig[cur] == 0u8 {
+                found = .Some(cur - pos)
+                break
+            }
+            cur += 1u64
+        }
+        let .Some(end_len) = found else { return MAPI_E_INVALID_ENTRYID }
+        if end_len == 0u64 { return MAPI_E_INVALID_ENTRYID }
+        pos += end_len + 1u64
+    }
+    if pos != orig.len() { return MAPI_E_NO_SUPPORT }
+    S_OK
+}
+
+/// `WrapStoreEntryID@24` (ord 73).
+pub fn op_wrap_store_entry_id(
+    flags: u32,
+    provider_va: u64,
+    original_size: u32,
+    original_va: u64,
+    size_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if result_va == 0u64 || size_va == 0u64 || !can_access(size_va, 4u64, true) || !can_access(result_va, 8u64, true) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    guest_wr_u64(result_va, 0u64)
+    guest_wr_u32(size_va, 0u32)
+    if provider_va == 0u64 || original_va == 0u64 || (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let .Some(total) = checked_add32(original_size, 36u32) else {
+        return MAPI_E_INVALID_ENTRYID
+    }
+    let phr = check_store_provider(provider_va, (flags & MAPI_UNICODE) != 0u32)
+    if phr < 0i32 { return phr }
+    let orig_len = original_size.to_u64()
+    if original_size < 25u32 || !can_access(original_va, orig_len, false) {
+        return MAPI_E_INVALID_ENTRYID
+    }
+    let orig_bytes = guest_read_bytes(original_va, orig_len)
+    let vhr = validate_store_eid(orig_bytes.view_of())
+    if vhr < 0i32 { return vhr }
+    let alloc = Mapi32ExtHost.mapi_alloc_buffer(total)
+    if alloc.hr < 0i32 || alloc.ptr == 0u64 {
+        return if alloc.hr < 0i32 { alloc.hr } else { MAPI_E_NOT_ENOUGH_MEMORY }
+    }
+    guest_write_bytes(alloc.ptr, EMSMDB_HEADER)
+    guest_write_bytes(alloc.ptr + 36u64, orig_bytes.view_of())
+    guest_wr_u32(size_va, total)
+    guest_wr_u64(result_va, alloc.ptr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// mapistub.dll local COM entry points
+// ---------------------------------------------------------------------------
+
+/// `mapistub.dll!DllGetClassObject` (ord 27).
+pub fn op_mapistub_dll_get_class_object(
+    _rclsid_va: u64,
+    _riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    write_null_out(ppv_va)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+/// `mapistub.dll!DllCanUnloadNow` (ord 28).
+pub fn op_mapistub_dll_can_unload_now() -> i32 {
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// winemapi.dll!MAPIResolveName
+// ---------------------------------------------------------------------------
+
+priv const WINEMAPI_SMTP_PREFIX: [u8; 5] = [0x53u8, 0x4Du8, 0x54u8, 0x50u8, 0x3Au8] // "SMTP:"
+
+/// `winemapi.dll!MAPIResolveName`: wraps any nonempty ANSI name (preserving
+/// raw bytes including spaces and non-UTF-8 octets) into a single linked MAPI
+/// allocation containing `MapiRecipDesc` followed by `"SMTP:<name>\0"`.
+pub fn op_winemapi_resolve_name(
+    _session: u64,
+    _ui: u64,
+    name_va: u64,
+    _flags: u32,
+    _reserved: u32,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if name_va == 0u64 || result_va == 0u64 || !can_access(result_va, 8u64, true) {
+        return MAPI_E_FAILURE
+    }
+    let .Some(raw) = read_terminated_raw(name_va, false, 1024u64 * 1024u64) else {
+        return MAPI_E_FAILURE
+    }
+    if raw.is_empty() { return MAPI_E_FAILURE }
+    let len = MAPI_RECIP_DESC_SIZE + 5u64 + raw.len() + 1u64
+    let alloc = Mapi32ExtHost.mapi_alloc_buffer(len.to_u32())
+    if alloc.hr != S_OK || alloc.ptr == 0u64 {
+        return MAPI_E_INSUFFICIENT_MEMORY
+    }
+    let recip_va = alloc.ptr
+    let addr_va = recip_va + MAPI_RECIP_DESC_SIZE
+    let disp_va = addr_va + 5u64
+    guest_write_bytes(addr_va, WINEMAPI_SMTP_PREFIX)
+    guest_write_bytes(disp_va, raw.view_of())
+    guest_wr_u8(disp_va + raw.len(), 0u8)
+    guest_wr_u32(recip_va, 0u32)            // ulReserved
+    guest_wr_u32(recip_va + 4u64, 1u32)     // ulRecipClass = MAPI_TO
+    guest_wr_u64(recip_va + 8u64, disp_va)  // lpszName
+    guest_wr_u64(recip_va + 16u64, addr_va) // lpszAddress
+    guest_wr_u32(recip_va + 24u64, 0u32)    // ulEIDSize
+    guest_wr_u32(recip_va + 28u64, 0u32)    // _pad
+    guest_wr_u64(recip_va + 32u64, 0u64)    // lpEntryID
+    guest_wr_u64(result_va, recip_va)
+    SUCCESS_SUCCESS
+}

@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/validation.rs.
+// Structural validation of Win64 MAPI data. ABI from Wine 12.0-rc2
+// include/{mapival,mapidefs,mapitags}.h and dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+
+/// Guest memory probing helpers and `FBadRglpNameID@8`, `FBadSortOrderSet@4`,
+/// and `FBadRestriction@4` (iterative, cycle-detecting).
+namespace win32_mapi32_ext
+
+priv fn readable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+    len == 0u64 || (addr != 0u64 && can_access(addr, len, false))
+}
+
+priv fn writable(addr: u64, len: u64) -> bool needs { Mapi32ExtHost } {
+    len == 0u64 || (addr != 0u64 && can_access(addr, len, true))
+}
+
+/// Probe one readable page chunk at a time (including straddling `WCHAR`) and
+/// return total byte count including the NUL terminator, capped at `u32::MAX`.
+priv fn string_bytes(start: u64, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let width = if wide { 2u64 } else { 1u64 }
+    let addr = start
+    loop {
+        let count_raw = (4096u64 - (addr & 4095u64)) / width
+        let count = if count_raw == 0u64 { 1u64 } else { count_raw }
+        if !readable(addr, count * width) {
+            return .None
+        }
+        for _ in 0u64..count {
+            let is_end = if wide {
+                guest_rd_u16(addr) == 0u16
+            } else {
+                guest_rd_u8(addr) == 0u8
+            }
+            let .Some(next) = checked_add64(addr, width) else { return .None }
+            addr = next
+            if addr - start > 0xFFFF_FFFFu64 {
+                return .None
+            }
+            if is_end {
+                return .Some(addr - start)
+            }
+        }
+    }
+}
+
+/// `FBadRglpNameID@8` (ord 178).
+pub fn op_fbad_rglp_name_id(
+    names_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let n = count.to_u64()
+    if !readable(names_va, n * 8u64) {
+        return TRUE
+    }
+    for i in 0u64..n {
+        let name_va = guest_rd_u64(names_va + i * 8u64)
+        if !readable(name_va, MAPINAMEID_SIZE) {
+            return TRUE
+        }
+        let guid_va = guest_rd_u64(name_va)
+        if !readable(guid_va, 16u64) {
+            return TRUE
+        }
+        let kind = guest_rd_u32(name_va + 8u64)
+        if kind == MNID_ID {
+            // valid
+        } else if kind == MNID_STRING {
+            let text_va = guest_rd_u64(name_va + 16u64)
+            if string_bytes(text_va, true).is_none() {
+                return TRUE
+            }
+        } else {
+            return TRUE
+        }
+    }
+    FALSE
+}
+
+priv fn tag_type(tag: u32) -> Option<u32> {
+    let ty = prop_type(tag)
+    let array = ty & (0xFFFF_FFFFu32 ^ MV_INSTANCE)
+    if (ty & MV_INSTANCE) != 0u32 && (array & MV_FLAG) == 0u32 {
+        return .None
+    }
+    if (array & MV_FLAG) != 0u32 {
+        let ok = array == PT_MV_I2 || array == PT_MV_LONG || array == PT_MV_I8
+            || array == PT_MV_R4 || array == PT_MV_DOUBLE || array == PT_MV_CURRENCY
+            || array == PT_MV_APPTIME || array == PT_MV_SYSTIME || array == PT_MV_CLSID
+            || array == PT_MV_STRING8 || array == PT_MV_UNICODE || array == PT_MV_BINARY
+        if !ok { return .None }
+    }
+    if fbad_prop_tag(tag & (0xFFFF_FFFFu32 ^ MV_INSTANCE)) {
+        return .None
+    }
+    .Some(array & (0xFFFF_FFFFu32 ^ MV_FLAG))
+}
+
+/// `FBadSortOrderSet@4` (ord 189).
+pub fn op_fbad_sort_order_set(
+    set_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(set_va, 12u64) { return 1u32 }
+    let sorts = guest_rd_u32(set_va).to_u64()
+    let categories = guest_rd_u32(set_va + 4u64).to_u64()
+    let expanded = guest_rd_u32(set_va + 8u64).to_u64()
+    if expanded > categories || categories > sorts || !readable(set_va, 12u64 + 8u64 * sorts) {
+        return 1u32
+    }
+    for i in 0u64..sorts {
+        let entry = set_va + 12u64 + i * 8u64
+        let .Some(ty) = tag_type(guest_rd_u32(entry)) else { return 1u32 }
+        if ty == PT_ERROR || ty == PT_NULL || ty == PT_OBJECT { return 1u32 }
+        let dir = guest_rd_u32(entry + 4u64)
+        let dir_ok = match dir {
+            0u32 | 1u32 => true
+            2u32 | 4u32 | 8u32 => i > 0u64 && categories > 0u64
+            _ => false
+        }
+        if !dir_ok { return 1u32 }
+    }
+    0u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct RestrChild {
+    addr: u64
+    count: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct RestrFrame {
+    addr: u64
+    remaining: u64
+    has_parent: bool
+    parent: u64
+}
+
+priv fn restriction_children(
+    addr: u64,
+) -> Option<RestrChild> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, RESTRICTION_SIZE) { return .None }
+    let ty = guest_rd_u32(addr)
+    let arg = guest_rd_u32(addr + 8u64)
+    match ty {
+        0u32 | 1u32 => return .Some(RestrChild { addr: guest_rd_u64(addr + 16u64), count: arg.to_u64() })
+        2u32 if arg == 0u32 => return .Some(RestrChild { addr: guest_rd_u64(addr + 16u64), count: 1u64 })
+        3u32 | 4u32 => {
+            let .Some(tag) = tag_type(guest_rd_u32(addr + 12u64)) else { return .None }
+            let .Some(val_ty) = notif_property_type(guest_rd_u64(addr + 16u64)) else { return .None }
+            if val_ty != tag || tag == PT_NULL || tag == PT_UNSPECIFIED || tag == PT_OBJECT {
+                return .None
+            }
+            if ty == 3u32 {
+                let modifiers = FL_IGNORECASE | FL_IGNORENONSPACE | FL_LOOSE
+                if (arg & (0xFFFF_FFFFu32 ^ modifiers)) > FL_PREFIX { return .None }
+                if tag != PT_STRING8 && tag != PT_UNICODE && tag != PT_BINARY { return .None }
+            } else if arg > RELOP_RE {
+                return .None
+            }
+            .Some(RestrChild { addr: 0u64, count: 0u64 })
+        }
+        5u32 if arg <= RELOP_RE => {
+            let .Some(t1) = tag_type(guest_rd_u32(addr + 12u64)) else { return .None }
+            let .Some(t2) = tag_type(guest_rd_u32(addr + 16u64)) else { return .None }
+            if t1 != t2 { return .None }
+            .Some(RestrChild { addr: 0u64, count: 0u64 })
+        }
+        6u32 if arg <= 1u32 => {
+            let .Some(t) = tag_type(guest_rd_u32(addr + 12u64)) else { return .None }
+            if t != PT_LONG { return .None }
+            .Some(RestrChild { addr: 0u64, count: 0u64 })
+        }
+        7u32 if arg <= RELOP_NE => {
+            if tag_type(guest_rd_u32(addr + 12u64)).is_none() { return .None }
+            .Some(RestrChild { addr: 0u64, count: 0u64 })
+        }
+        8u32 if arg == 0u32 => {
+            if guest_rd_u32(addr + 16u64) != 0u32 { return .None }
+            if tag_type(guest_rd_u32(addr + 12u64)).is_none() { return .None }
+            .Some(RestrChild { addr: 0u64, count: 0u64 })
+        }
+        9u32 if arg == 0x0E12_000Du32 || arg == 0x0E13_000Du32 => {
+            .Some(RestrChild { addr: guest_rd_u64(addr + 16u64), count: 1u64 })
+        }
+        10u32 => {
+            let props = guest_rd_u64(addr + 24u64)
+            let cnt = arg.to_u64()
+            let .Some(bytes) = checked_mul64(cnt, SPROP_VALUE_SIZE) else { return .None }
+            if !readable(props, bytes) { return .None }
+            for i in 0u64..cnt {
+                if notif_property_type(props + i * SPROP_VALUE_SIZE).is_none() { return .None }
+            }
+            let nested = guest_rd_u64(addr + 16u64)
+            .Some(RestrChild { addr: nested, count: if nested != 0u64 { 1u64 } else { 0u64 } })
+        }
+        _ => .None
+    }
+}
+
+priv fn restriction_tree_ok(root: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let stack: Vec<RestrFrame> = [RestrFrame { addr: root, remaining: 1u64, has_parent: false, parent: 0u64 }]
+    let complete: Map<u64, bool> = Map.new()
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1u64
+        let frame = stack[top_idx]
+        if frame.remaining == 0u64 {
+            if frame.has_parent {
+                if !complete.contains(frame.parent) { return false }
+                complete.insert(frame.parent, true)
+            }
+            let .Ok(_) = try stack.pop() else { return false }
+            continue
+        }
+        let addr = frame.addr
+        let .Some(next_addr) = checked_add64(addr, RESTRICTION_SIZE) else { return false }
+        stack.items[top_idx] = RestrFrame {
+            addr: next_addr
+            remaining: frame.remaining - 1u64
+            has_parent: frame.has_parent
+            parent: frame.parent
+        }
+        if complete.lookup(addr) is .Some(done) {
+            if done { continue }
+            return false
+        }
+        let .Some(ch) = restriction_children(addr) else { return false }
+        let .Some(ch_bytes) = checked_mul64(ch.count, RESTRICTION_SIZE) else { return false }
+        if !readable(ch.addr, ch_bytes) { return false }
+        complete.insert(addr, ch.count == 0u64)
+        if ch.count != 0u64 {
+            stack.push(RestrFrame { addr: ch.addr, remaining: ch.count, has_parent: true, parent: addr })
+        }
+    }
+    true
+}
+
+/// `FBadRestriction@4` (ord 191).
+pub fn op_fbad_restriction(
+    restriction_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if restriction_tree_ok(restriction_va) { 0u32 } else { 1u32 }
+}

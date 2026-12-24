@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/session.rs.
+// Local Extended MAPI `IMAPISession` bridge for `ScMAPIXFromSMAPI` and
+// `ScMAPIXFromCMC`. ABI from MinGW-w64 `mapi.h`, `xcmcmsx2.h`, `mapix.h`,
+// `mapiguid.h`, and Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `ScMAPIXFromSMAPI` (ord 203), `ScMAPIXFromCMC` (ord 202), `make_local_entry_id`,
+/// and `IMAPISession` (22 vtable slots).
+namespace win32_mapi32_ext
+
+priv const MAPI_STORE: u32 = 1u32
+priv const MAPI_STATUS: u32 = 10u32
+priv const MAPI_SUBSYSTEM: u32 = 39u32
+priv const STATUS_AVAILABLE: u32 = 1u32
+priv const STATUS_DEFAULT_STORE: u32 = 2u32
+
+priv const LOCAL_SESSION_MUID: [u8; 16] = [
+    0x50u8, 0x4Fu8, 0x52u8, 0x54u8, 0x4Du8, 0x41u8, 0x50u8, 0x49u8,
+    0x53u8, 0x45u8, 0x53u8, 0x53u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+]
+
+priv struct MapiSessionObj {
+    refs: u32
+    this_va: u64
+    session_id: u64
+    logged_off: bool
+    next_conn: u32
+    advises: Map<u32, u64>
+    profile_sections: Map<port_bytes.Guid, u64>
+}
+
+/// Deterministic 28-byte local provider EntryID (`[0;4] + LOCAL_SESSION_MUID +
+/// kind_le32 + session_id_le32`). Kind `4` identifies a session `QueryIdentity`.
+pub fn make_local_entry_id(kind: u32, session_id: u64) -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    for i in 0u64..16u64 {
+        out[4u64 + i] = LOCAL_SESSION_MUID[i]
+    }
+    out[20] = (kind & 0xFFu32).to_u8()
+    out[21] = ((kind >> 8u32) & 0xFFu32).to_u8()
+    out[22] = ((kind >> 16u32) & 0xFFu32).to_u8()
+    out[23] = ((kind >> 24u32) & 0xFFu32).to_u8()
+    let sid32 = low_u32(session_id)
+    out[24] = (sid32 & 0xFFu32).to_u8()
+    out[25] = ((sid32 >> 8u32) & 0xFFu32).to_u8()
+    out[26] = ((sid32 >> 16u32) & 0xFFu32).to_u8()
+    out[27] = ((sid32 >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+priv fn eid28_to_vec(e: [u8; 28]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(28u64)
+    for i in 0u64..28u64 { out.push(e[i]) }
+    out
+}
+
+priv fn sess_check_active(state: Mapi32ExtState, sid: u32) -> Result<u64, i32> {
+    let .Some(s) = state.sessions.get_view(sid) else { return .Err(MAPI_E_INVALID_PARAMETER) }
+    if s.logged_off { return .Err(MAPI_E_INVALID_OBJECT) }
+    .Ok(s.session_id)
+}
+
+priv fn build_single_row_session_table(
+    mut state: Mapi32ExtState,
+    move cols: Vec<u32>,
+    move props: Vec<MapiProp>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let tid = match create_table_internal(mut state, MapiAllocators.builtin(), TBLTYPE_KEYSET, PR_ROWID, move cols) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    table_upsert_rows(mut state, tid, [TableRow { props: move props }])
+    let view_slot = heap_alloc_zero(mut state, 8u64)
+    if view_slot == 0u64 {
+        let _ = table_release_by_id(mut state, tid)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vhr = view_create_for_table(mut state, tid, 0u64, 0u64, 0u32, view_slot)
+    let view_va = guest_rd_u64(view_slot)
+    heap_free_raw(mut state, view_slot)
+    let _ = table_release_by_id(mut state, tid)
+    if vhr < 0i32 { return .Err(vhr) }
+    .Ok(view_va)
+}
+
+priv fn drain_session_refs(mut s: MapiSessionObj) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for sink in s.advises.values_view() {
+        if sink != 0u64 { out.push(sink) }
+    }
+    for prof in s.profile_sections.values_view() {
+        if prof != 0u64 { out.push(prof) }
+    }
+    s.advises.clear()
+    s.profile_sections.clear()
+    out
+}
+
+priv fn dispatch_session(
+    mut state: Mapi32ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let this_va = a.rcx
+    let .Some(sid) = lookup_com_obj(state, this_va, KIND_SESSION) else {
+        return hr_ret(MAPI_E_INVALID_PARAMETER)
+    }
+    match slot {
+        0u64 => {
+            // QueryInterface
+            let iid_va = a.rdx
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(E_POINTER) }
+            write_null_out(out_va)
+            if iid_va == 0u64 || !readable(iid_va, 16u64) { return hr_ret(E_INVALIDARG) }
+            let g = rd_guid(iid_va)
+            if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapisession()) {
+                return hr_ret(MAPI_E_INTERFACE_NOT_SUPPORTED)
+            }
+            if state.sessions.remove(sid) is .Some(s) {
+                if s.refs < 0xFFFF_FFFFu32 { s.refs += 1u32 }
+                state.sessions.insert(sid, move s)
+            }
+            guest_wr_u64(out_va, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(s) = state.sessions.remove(sid) else { return 0u64 }
+            if s.refs < 0xFFFF_FFFFu32 { s.refs += 1u32 }
+            let r = s.refs
+            state.sessions.insert(sid, move s)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(s) = state.sessions.remove(sid) else { return 0u64 }
+            if s.refs > 1u32 {
+                s.refs -= 1u32
+                let rem = s.refs
+                state.sessions.insert(sid, move s)
+                return rem.to_u64()
+            }
+            let rel = drain_session_refs(mut s)
+            free_com_obj(mut state, this_va)
+            for i in 0u64..rel.len() { com_release_va(rel[i]) }
+            Mapi32ExtHost.adjust_object_count(-1i32)
+            0u64
+        }
+        3u64 => {
+            // GetLastError
+            let ul_flags = a.u32(2u64)
+            let out_va = a.r9
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            if (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 {
+                return hr_ret(MAPI_E_UNKNOWN_FLAGS)
+            }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            // GetMsgStoresTable
+            let flags = a.u32(1u64)
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let session_id = match sess_check_active(state, sid) {
+                .Ok(id) => id
+                .Err(e) => return hr_ret(e)
+            }
+            let unicode = (flags & MAPI_UNICODE) != 0u32
+            let disp_tag = if unicode { PR_DISPLAY_NAME_W } else { PR_DISPLAY_NAME_A }
+            let prov_tag = if unicode { PR_PROVIDER_DISPLAY_W } else { PR_PROVIDER_DISPLAY_A }
+            let cols: Vec<u32> = [
+                PR_ROWID, PR_ENTRYID, PR_RECORD_KEY, PR_OBJECT_TYPE,
+                disp_tag, prov_tag, PR_DEFAULT_STORE, PR_RESOURCE_FLAGS,
+            ]
+            let disp_bytes = if unicode { ascii_to_utf16_z_bytes("Local Draft Store") } else { ascii_to_cstr_bytes("Local Draft Store") }
+            let prov_bytes = if unicode { ascii_to_utf16_z_bytes("Local Simple MAPI") } else { ascii_to_cstr_bytes("Local Simple MAPI") }
+            let props: Vec<MapiProp> = [
+                make_prop_u32(PR_ROWID, 1u32),
+                make_prop_bytes(PR_ENTRYID, eid28_to_vec(make_local_entry_id(1u32, session_id))),
+                make_prop_bytes(PR_RECORD_KEY, eid28_to_vec(make_local_entry_id(2u32, session_id))),
+                make_prop_u32(PR_OBJECT_TYPE, MAPI_STORE),
+                make_prop_bytes(disp_tag, move disp_bytes),
+                make_prop_bytes(prov_tag, move prov_bytes),
+                make_prop_bool(PR_DEFAULT_STORE, true),
+                make_prop_u32(PR_RESOURCE_FLAGS, STATUS_DEFAULT_STORE),
+            ]
+            match build_single_row_session_table(mut state, move cols, move props) {
+                .Ok(v) => { guest_wr_u64(out_va, v); hr_ret(S_OK) }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        5u64 => {
+            let out_va = a.arg(6u64)
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        6u64 => {
+            let out_va = a.arg(4u64)
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        7u64 => hr_ret(sess_open_profile_section(mut state, sid, a.rdx, a.r8, a.arg(4u64)))
+        8u64 => {
+            // GetStatusTable
+            let flags = a.u32(1u64)
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            let session_id = match sess_check_active(state, sid) {
+                .Ok(id) => id
+                .Err(e) => return hr_ret(e)
+            }
+            let unicode = (flags & MAPI_UNICODE) != 0u32
+            let disp_tag = if unicode { PR_DISPLAY_NAME_W } else { PR_DISPLAY_NAME_A }
+            let cols: Vec<u32> = [PR_ROWID, PR_ENTRYID, PR_OBJECT_TYPE, disp_tag, PR_RESOURCE_TYPE, PR_STATUS_CODE]
+            let disp_bytes = if unicode { ascii_to_utf16_z_bytes("MAPI Subsystem") } else { ascii_to_cstr_bytes("MAPI Subsystem") }
+            let props: Vec<MapiProp> = [
+                make_prop_u32(PR_ROWID, 1u32),
+                make_prop_bytes(PR_ENTRYID, eid28_to_vec(make_local_entry_id(3u32, session_id))),
+                make_prop_u32(PR_OBJECT_TYPE, MAPI_STATUS),
+                make_prop_bytes(disp_tag, move disp_bytes),
+                make_prop_u32(PR_RESOURCE_TYPE, MAPI_SUBSYSTEM),
+                make_prop_u32(PR_STATUS_CODE, STATUS_AVAILABLE),
+            ]
+            match build_single_row_session_table(mut state, move cols, move props) {
+                .Ok(v) => { guest_wr_u64(out_va, v); hr_ret(S_OK) }
+                .Err(e) => hr_ret(e)
+            }
+        }
+        9u64 => {
+            // OpenEntry
+            let type_va = a.arg(5u64)
+            let unk_va = a.arg(6u64)
+            if !out_ptr_ok(unk_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(unk_va)
+            if type_va != 0u64 {
+                if !out_u32_ok(type_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+                guest_wr_u32(type_va, 0u32)
+            }
+            if sess_check_active(state, sid) is .Err(e) { return hr_ret(e) }
+            hr_ret(MAPI_E_NOT_FOUND)
+        }
+        10u64 => hr_ret(sess_compare_entry_ids(state, sid, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)))
+        11u64 => hr_ret(sess_advise(mut state, sid, a.u32(1u64), a.r8, a.arg(4u64), a.arg(5u64)))
+        12u64 => {
+            // Unadvise
+            let conn = a.u32(1u64)
+            if conn == 0u32 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(s) = state.sessions.remove(sid) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let removed = s.advises.remove(conn)
+            state.sessions.insert(sid, move s)
+            if removed is .Some(sink) {
+                com_release_va(sink)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(MAPI_E_NOT_FOUND)
+            }
+        }
+        13u64 | 18u64 | 20u64 => hr_ret(MAPI_E_NO_SUPPORT)
+        14u64 => {
+            let cnt_va = a.r9
+            let opts_va = a.arg(4u64)
+            if cnt_va != 0u64 && out_u32_ok(cnt_va) { guest_wr_u32(cnt_va, 0u32) }
+            if opts_va != 0u64 && out_ptr_ok(opts_va) { write_null_out(opts_va) }
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        15u64 => hr_ret(sess_enum_adr_types(state, sid, a.u32(1u64), a.r8, a.r9))
+        16u64 => hr_ret(sess_query_identity(state, sid, a.rdx, a.r8))
+        17u64 => {
+            // Logoff
+            if a.u32(3u64) != 0u32 { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            let .Some(s) = state.sessions.remove(sid) else { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            s.logged_off = true
+            let rel = drain_session_refs(mut s)
+            state.sessions.insert(sid, move s)
+            for i in 0u64..rel.len() { com_release_va(rel[i]) }
+            hr_ret(S_OK)
+        }
+        19u64 => {
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(MAPI_E_INVALID_PARAMETER) }
+            write_null_out(out_va)
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        21u64 => {
+            let tok_va = a.r9
+            if tok_va != 0u64 && out_u32_ok(tok_va) { guest_wr_u32(tok_va, 0u32) }
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn sess_open_profile_section(
+    mut state: Mapi32ExtState,
+    sid: u32,
+    uid_va: u64,
+    iface_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(out_va)
+    if sess_check_active(state, sid) is .Err(e) { return e }
+    if uid_va == 0u64 || !readable(uid_va, 16u64) { return MAPI_E_INVALID_PARAMETER }
+    if iface_va != 0u64 {
+        if !readable(iface_va, 16u64) { return MAPI_E_INVALID_PARAMETER }
+        let g = rd_guid(iface_va)
+        if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapiprop())
+            && !guid_eq(g, guid_iprofsect()) && !guid_eq(g, guid_imapipropdata())
+        {
+            return MAPI_E_INTERFACE_NOT_SUPPORTED
+        }
+    }
+    let key = port_bytes.Guid.from_le_bytes(rd_guid(uid_va))
+    let existing: Option<u64> = match state.sessions.get_view(sid) {
+        .Some(s) => s.profile_sections.lookup(key)
+        .None => return MAPI_E_INVALID_OBJECT
+    }
+    if existing is .Some(obj) {
+        com_add_ref_va(obj)
+        guest_wr_u64(out_va, obj)
+        return S_OK
+    }
+    let created = Mapi32ExtHost.create_iprop_default()
+    if created.hr < 0i32 || created.ptr == 0u64 {
+        return if created.hr < 0i32 { created.hr } else { E_OUTOFMEMORY }
+    }
+    let .Some(s) = state.sessions.remove(sid) else {
+        com_release_va(created.ptr)
+        return MAPI_E_INVALID_OBJECT
+    }
+    if s.logged_off {
+        state.sessions.insert(sid, move s)
+        com_release_va(created.ptr)
+        return MAPI_E_INVALID_OBJECT
+    }
+    let winner: u64 = if s.profile_sections.lookup(key) is .Some(prev) {
+        state.sessions.insert(sid, move s)
+        com_release_va(created.ptr)
+        prev
+    } else {
+        s.profile_sections.insert(key, created.ptr)
+        state.sessions.insert(sid, move s)
+        created.ptr
+    }
+    com_add_ref_va(winner)
+    guest_wr_u64(out_va, winner)
+    S_OK
+}
+
+priv fn sess_compare_entry_ids(
+    state: Mapi32ExtState,
+    sid: u32,
+    cb1: u32, lp1: u64,
+    cb2: u32, lp2: u64,
+    flags: u32,
+    res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_u32_ok(res_va) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u32(res_va, 0u32)
+    if sess_check_active(state, sid) is .Err(e) { return e }
+    if flags != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let n1 = cb1.to_u64()
+    let n2 = cb2.to_u64()
+    if (n1 > 0u64 && (lp1 == 0u64 || !readable(lp1, n1)))
+        || (n2 > 0u64 && (lp2 == 0u64 || !readable(lp2, n2)))
+    {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let eq = n1 == n2 && (n1 == 0u64 || port_guest_mem.GuestMemSys.cmp(lp1, lp2, n1) == 0i32)
+    guest_wr_u32(res_va, if eq { 1u32 } else { 0u32 })
+    S_OK
+}
+
+priv fn sess_advise(
+    mut state: Mapi32ExtState,
+    sid: u32,
+    cb_eid: u32,
+    lp_eid: u64,
+    sink_va: u64,
+    conn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_u32_ok(conn_va) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u32(conn_va, 0u32)
+    if sess_check_active(state, sid) is .Err(e) { return e }
+    if cb_eid > 0u32 && (lp_eid == 0u64 || !readable(lp_eid, cb_eid.to_u64())) {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    let retained = match com_retain_va(mut state, sink_va) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let .Some(s) = state.sessions.remove(sid) else {
+        com_release_va(retained)
+        return MAPI_E_INVALID_OBJECT
+    }
+    if s.logged_off {
+        state.sessions.insert(sid, move s)
+        com_release_va(retained)
+        return MAPI_E_INVALID_OBJECT
+    }
+    let conn = if s.next_conn == 0u32 { 1u32 } else { s.next_conn }
+    let next = wrap_add_u32(conn, 1u32)
+    s.next_conn = if next == 0u32 { 1u32 } else { next }
+    s.advises.insert(conn, retained)
+    state.sessions.insert(sid, move s)
+    guest_wr_u32(conn_va, conn)
+    S_OK
+}
+
+priv fn sess_enum_adr_types(
+    state: Mapi32ExtState,
+    sid: u32,
+    flags: u32,
+    cnt_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_u32_ok(cnt_va) || !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u32(cnt_va, 0u32)
+    write_null_out(out_va)
+    if sess_check_active(state, sid) is .Err(e) { return e }
+    if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let arr = Mapi32ExtHost.mapi_alloc_buffer(8u32)
+    if arr.hr != S_OK || arr.ptr == 0u64 { return E_OUTOFMEMORY }
+    let bytes = if (flags & MAPI_UNICODE) != 0u32 {
+        ascii_to_utf16_z_bytes("SMTP")
+    } else {
+        ascii_to_cstr_bytes("SMTP")
+    }
+    let str_r = Mapi32ExtHost.mapi_alloc_more(bytes.len().to_u32(), arr.ptr)
+    if str_r.hr != S_OK || str_r.ptr == 0u64 {
+        let _ = Mapi32ExtHost.mapi_free_buffer(arr.ptr)
+        return E_OUTOFMEMORY
+    }
+    guest_write_bytes(str_r.ptr, bytes.view_of())
+    guest_wr_u64(arr.ptr, str_r.ptr)
+    guest_wr_u32(cnt_va, 1u32)
+    guest_wr_u64(out_va, arr.ptr)
+    S_OK
+}
+
+priv fn sess_query_identity(
+    state: Mapi32ExtState,
+    sid: u32,
+    cb_va: u64,
+    eid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_u32_ok(cb_va) || !out_ptr_ok(eid_va) { return MAPI_E_INVALID_PARAMETER }
+    guest_wr_u32(cb_va, 0u32)
+    write_null_out(eid_va)
+    let session_id = match sess_check_active(state, sid) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let eid = make_local_entry_id(4u32, session_id)
+    let buf = Mapi32ExtHost.mapi_alloc_buffer(28u32)
+    if buf.hr != S_OK || buf.ptr == 0u64 { return E_OUTOFMEMORY }
+    guest_write_bytes(buf.ptr, eid)
+    guest_wr_u32(cb_va, 28u32)
+    guest_wr_u64(eid_va, buf.ptr)
+    S_OK
+}
+
+priv fn bridge_mapi_session(
+    mut state: Mapi32ExtState,
+    session_id: u64,
+    flags: u32,
+    iface_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(out_va) { return MAPI_E_INVALID_PARAMETER }
+    write_null_out(out_va)
+    if flags != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    if iface_va != 0u64 {
+        if !readable(iface_va, 16u64) { return MAPI_E_INVALID_PARAMETER }
+        let g = rd_guid(iface_va)
+        if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapisession()) {
+            return MAPI_E_INTERFACE_NOT_SUPPORTED
+        }
+    }
+    if session_id == 0u64 { return MAPI_E_INVALID_PARAMETER }
+    if !Mapi32ExtHost.session_exists(session_id) { return MAPI_E_LOGON_FAILED }
+    let sid = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_SESSION, sid, VT_SESSION_BASE) else {
+        return E_OUTOFMEMORY
+    }
+    state.sessions.insert(sid, MapiSessionObj {
+        refs: 1u32
+        this_va: va
+        session_id
+        logged_off: false
+        next_conn: 1u32
+        advises: Map.new()
+        profile_sections: Map.new()
+    })
+    Mapi32ExtHost.adjust_object_count(1i32)
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+/// `ScMAPIXFromSMAPI` (ord 203).
+pub fn op_sc_mapix_from_smapi(
+    mut state: Mapi32ExtState,
+    lh_session: u64,
+    flags: u32,
+    iface_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    bridge_mapi_session(mut state, lh_session, flags, iface_va, out_va)
+}
+
+/// `ScMAPIXFromCMC` (ord 202).
+pub fn op_sc_mapix_from_cmc(
+    mut state: Mapi32ExtState,
+    cmc_session: u32,
+    flags: u32,
+    iface_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    bridge_mapi_session(mut state, cmc_session.to_u64(), flags, iface_va, out_va)
+}

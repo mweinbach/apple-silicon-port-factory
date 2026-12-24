@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/table/view.rs.
+// IMAPITable views supporting independent cursor movement, bookmarks,
+// projection, flat sort keys, and simple restrictions.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `IMAPITable` (26 vtable slots) backing `ITableData::HrGetView`.
+namespace win32_mapi32_ext
+
+@derive(Copy, Eq, Show)
+priv struct SortKey {
+    tag: u32
+    dir: u32
+}
+
+priv enum ViewFilter {
+    All
+    Exists(u32)
+    Compare { tag: u32, op: u32, target: MapiProp }
+    Mask { tag: u32, nonzero: bool, mask: u32 }
+}
+
+priv fn clone_sort_keys(keys: [SortKey]) -> Vec<SortKey> {
+    let out: Vec<SortKey> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { out.push(keys[i]) }
+    out
+}
+
+priv struct TableViewObj {
+    refs: u32
+    this_va: u64
+    table_id: u32
+    table_va: u64
+    snapshot: Vec<TableRow>
+    callback: u64
+    context: u32
+    columns: Vec<u32>
+    order: Vec<SortKey>
+    filter: ViewFilter
+    position: u64
+    revision: u64
+    next_bk: u32
+    bookmarks: Map<u32, u64>
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i32(a: i32, b: i32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_mapi_prop(left: MapiProp, right: MapiProp) -> Ordering {
+    let lt = prop_type(left.tag)
+    let rt = prop_type(right.tag)
+    if lt != rt { return cmp_u32(lt, rt) }
+    let a = left.data.view_of()
+    let b = right.data.view_of()
+    match lt {
+        PT_BOOLEAN => cmp_u32(u16_le_at(a, 0u64).to_u32(), u16_le_at(b, 0u64).to_u32())
+        PT_I2 => {
+            let av = u16_le_at(a, 0u64).to_i32()
+            let bv = u16_le_at(b, 0u64).to_i32()
+            cmp_i32(if av >= 0x8000i32 { av - 0x1_0000i32 } else { av }, if bv >= 0x8000i32 { bv - 0x1_0000i32 } else { bv })
+        }
+        PT_LONG => cmp_i32(u32_le_at(a, 0u64).cast_signed(), u32_le_at(b, 0u64).cast_signed())
+        PT_I8 | PT_CURRENCY => cmp_i64(u64_le_at(a, 0u64).cast_signed(), u64_le_at(b, 0u64).cast_signed())
+        PT_SYSTIME => cmp_u64(u64_le_at(a, 0u64), u64_le_at(b, 0u64))
+        PT_DOUBLE | PT_APPTIME => cmp_u64(f64_total_key(u64_le_at(a, 0u64)), f64_total_key(u64_le_at(b, 0u64)))
+        PT_R4 => cmp_u32(f32_total_key(u32_le_at(a, 0u64)), f32_total_key(u32_le_at(b, 0u64)))
+        PT_UNICODE => {
+            let na = a.len() / 2u64
+            let nb = b.len() / 2u64
+            let n = if na < nb { na } else { nb }
+            for i in 0u64..n {
+                let ua = u16_le_at(a, i * 2u64)
+                let ub = u16_le_at(b, i * 2u64)
+                if ua < ub { return .Less }
+                if ua > ub { return .Greater }
+            }
+            cmp_u64(na, nb)
+        }
+        _ => bytes_cmp(a, b)
+    }
+}
+
+priv fn cmp_relation(c: Ordering, op: u32) -> bool {
+    match op {
+        RELOP_LT => c is .Less
+        RELOP_LE => !(c is .Greater)
+        RELOP_GT => c is .Greater
+        RELOP_GE => !(c is .Less)
+        RELOP_EQ => c is .Equal
+        RELOP_NE => !(c is .Equal)
+        _ => false
+    }
+}
+
+priv fn capture_view_filter(raw_va: u64) -> Result<ViewFilter, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if raw_va == 0u64 { return .Ok(.All) }
+    if !readable(raw_va, RESTRICTION_SIZE) { return .Err(E_INVALIDARG) }
+    let ty = guest_rd_u32(raw_va)
+    let arg = guest_rd_u32(raw_va + 8u64)
+    let tag = guest_rd_u32(raw_va + 12u64)
+    if ty == 4u32 && arg <= RELOP_NE {
+        let p = guest_rd_u64(raw_va + 16u64)
+        if p == 0u64 || !readable(p, SPROP_VALUE_SIZE) { return .Err(E_INVALIDARG) }
+        let val = match capture_prop(p) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if prop_type(val.tag) != prop_type(tag) { return .Err(E_INVALIDARG) }
+        return .Ok(.Compare { tag, op: arg, target: move val })
+    }
+    if ty == 6u32 && arg <= 1u32 && prop_type(tag) == PT_LONG {
+        return .Ok(.Mask { tag, nonzero: arg == 1u32, mask: guest_rd_u32(raw_va + 16u64) })
+    }
+    if ty == 8u32 && arg == 0u32 && guest_rd_u32(raw_va + 16u64) == 0u32 {
+        return .Ok(.Exists(tag))
+    }
+    .Err(MAPI_E_NO_SUPPORT)
+}
+
+priv fn filter_accepts(f: ViewFilter, row: TableRow) -> bool {
+    match f {
+        .All => true
+        .Exists(t) => row_find_prop(row, t).is_some()
+        .Compare { tag, op, target } => {
+            if row_find_prop(row, tag) is .Some(p) {
+                cmp_relation(cmp_mapi_prop(p, target), op)
+            } else {
+                false
+            }
+        }
+        .Mask { tag, nonzero, mask } => {
+            if row_find_prop(row, tag) is .Some(p) {
+                let v = if p.data.len() >= 4u64 { u32_le_at(p.data.view_of(), 0u64) } else { 0u32 }
+                ((v & mask) != 0u32) == nonzero
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn capture_sort_keys(raw_va: u64) -> Result<Vec<SortKey>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if raw_va == 0u64 { return .Ok([]) }
+    if !readable(raw_va, 12u64) { return .Err(E_INVALIDARG) }
+    if guest_rd_u32(raw_va + 4u64) != 0u32 || guest_rd_u32(raw_va + 8u64) != 0u32 {
+        return .Err(MAPI_E_NO_SUPPORT)
+    }
+    let count = guest_rd_u32(raw_va).to_u64()
+    if count > 64u64 || !readable(raw_va, 12u64 + 8u64 * count) { return .Err(E_INVALIDARG) }
+    let keys: Vec<SortKey> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let entry = raw_va + 12u64 + i * 8u64
+        let tag = guest_rd_u32(entry)
+        let dir = guest_rd_u32(entry + 4u64)
+        if dir > 1u32 { return .Err(MAPI_E_NO_SUPPORT) }
+        let single: [u32; 1] = [tag]
+        if validate_table_columns(single) is .Err(e) { return .Err(e) }
+        keys.push(SortKey { tag, dir })
+    }
+    .Ok(move keys)
+}
+
+priv fn view_bookmark_start(v: TableViewObj, bk: u32, len: u64) -> Result<u64, i32> {
+    if bk == 0u32 { return .Ok(0u64) }
+    if bk == 1u32 { return .Ok(if v.position > len { len } else { v.position }) }
+    if bk == 2u32 { return .Ok(len) }
+    let .Some(pos) = v.bookmarks.lookup(bk) else { return .Err(MAPI_E_INVALID_BOOKMARK) }
+    .Ok(if pos > len { len } else { pos })
+}
+
+priv fn cmp_rows_by_order(a: TableRow, b: TableRow, order: [SortKey]) -> Ordering {
+    for i in 0u64..order.len() {
+        let sk = order[i]
+        let ord: Ordering = match (row_find_prop(a, sk.tag), row_find_prop(b, sk.tag)) {
+            (.Some(x), .Some(y)) => cmp_mapi_prop(x, y)
+            (.Some(_), .None) => .Greater
+            (.None, .Some(_)) => .Less
+            (.None, .None) => .Equal
+        }
+        if !(ord is .Equal) {
+            if sk.dir == 0u32 { return ord }
+            return match ord {
+                .Less => .Greater
+                .Greater => .Less
+                .Equal => .Equal
+            }
+        }
+    }
+    .Equal
+}
+
+/// Stable merge/insertion sort of `rows` by `order` (preserving insertion order on ties).
+priv fn sort_rows_stable(mut rows: Vec<TableRow>, order: [SortKey]) {
+    let n = rows.len()
+    if n <= 1u64 || order.is_empty() { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            if cmp_rows_by_order(rows[j - 1u64], rows[j], order) is .Greater {
+                let tmp = clone_table_row(rows[j - 1u64])
+                rows.items[j - 1u64] = clone_table_row(rows[j])
+                rows.items[j] = move tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn view_compute_rows(state: Mapi32ExtState, v: TableViewObj) -> Vec<TableRow> {
+    let .Some(t) = state.tables.get_view(v.table_id) else { return [] }
+    let rows: Vec<TableRow> = if t.kind == TBLTYPE_DYNAMIC {
+        clone_table_rows(t.rows.view_of())
+    } else if t.kind == TBLTYPE_KEYSET {
+        let out: Vec<TableRow> = []
+        for i in 0u64..v.snapshot.len() {
+            if row_find_prop(v.snapshot[i], t.key_tag) is .Some(key) {
+                if rows_find_index(t.rows.view_of(), key) is .Some(idx) {
+                    out.push(clone_table_row(t.rows[idx]))
+                }
+            }
+        }
+        move out
+    } else {
+        clone_table_rows(v.snapshot.view_of())
+    }
+    let filtered: Vec<TableRow> = []
+    for i in 0u64..rows.len() {
+        if filter_accepts(v.filter, rows[i]) {
+            filtered.push(clone_table_row(rows[i]))
+        }
+    }
+    if !v.order.is_empty() {
+        sort_rows_stable(mut filtered, v.order.view_of())
+    }
+    filtered
+}
+
+priv fn view_create_for_table(
+    mut state: Mapi32ExtState,
+    tid: u32,
+    sort_va: u64,
+    callback_va: u64,
+    context: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(result_va) { return E_INVALIDARG }
+    if callback_va != 0u64 && !is_valid_fn_target(state, callback_va) { return E_INVALIDARG }
+    let order = match capture_sort_keys(sort_va) {
+        .Ok(k) => move k
+        .Err(e) => return e
+    }
+    let (table_va, snapshot, columns) = match state.tables.get_view(tid) {
+        .Some(t) => {
+            let snap: Vec<TableRow> = if t.kind == TBLTYPE_DYNAMIC { [] } else { clone_table_rows(t.rows.view_of()) }
+            (t.this_va, move snap, clone_u32s(t.columns.view_of()))
+        }
+        .None => return E_INVALIDARG
+    }
+    let vid = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_TABLE_VIEW, vid, VT_TABLE_VIEW_BASE) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = table_add_ref_by_id(mut state, tid)
+    state.views.insert(vid, TableViewObj {
+        refs: 1u32
+        this_va: va
+        table_id: tid
+        table_va
+        snapshot: move snapshot
+        callback: callback_va
+        context
+        columns: move columns
+        order: move order
+        filter: .All
+        position: 0u64
+        revision: 0u64
+        next_bk: 3u32
+        bookmarks: Map.new()
+    })
+    guest_wr_u64(result_va, va)
+    S_OK
+}
+
+@overflow(wrap)
+priv fn neg_u32(v: u32) -> u32 { 0u32 - v }
+
+priv fn sat_add_delta_u64(base: u64, delta: i32, limit: u64) -> u64 {
+    let raw = if delta >= 0i32 {
+        sat_add64(base, delta.cast_unsigned().to_u64())
+    } else {
+        sat_sub64(base, neg_u32(delta.cast_unsigned()).to_u64())
+    }
+    if raw > limit { limit } else { raw }
+}
+
+priv fn free_alloc_list(mut state: Mapi32ExtState, alloc: MapiAllocators, ptrs: [u64]) needs { Mapi32ExtHost } {
+    for i in 0u64..ptrs.len() {
+        alloc.free_buf(state, ptrs[i])
+    }
+}
+
+priv fn iprop_get_last_error_common(
+    h_res: i32,
+    ul_flags: u32,
+    lpp_error: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if lpp_error == 0u64 || h_res >= 0i32 || (ul_flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 {
+        return MAPI_E_INVALID_PARAMETER
+    }
+    write_null_out(lpp_error)
+    S_OK
+}
+
+priv fn dispatch_table_view(
+    mut state: Mapi32ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let this_va = a.rcx
+    let .Some(vid) = lookup_com_obj(state, this_va, KIND_TABLE_VIEW) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            // QueryInterface
+            let iid_va = a.rdx
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(E_POINTER) }
+            write_null_out(out_va)
+            if iid_va == 0u64 || !readable(iid_va, 16u64) { return hr_ret(E_INVALIDARG) }
+            let g = rd_guid(iid_va)
+            if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapitable()) {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(MAPI_E_NOT_FOUND) }
+            if v.refs == 0u32 {
+                state.views.insert(vid, move v)
+                return hr_ret(MAPI_E_NOT_FOUND)
+            }
+            v.refs = if v.refs == 0xFFFF_FFFFu32 { 0xFFFF_FFFFu32 } else { v.refs + 1u32 }
+            state.views.insert(vid, move v)
+            guest_wr_u64(out_va, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            // AddRef
+            let .Some(v) = state.views.remove(vid) else { return 0u64 }
+            let out_r: u32 = if v.refs == 0u32 {
+                0u32
+            } else if v.refs == 0xFFFF_FFFFu32 {
+                0u32
+            } else {
+                v.refs += 1u32
+                v.refs
+            }
+            state.views.insert(vid, move v)
+            out_r.to_u64()
+        }
+        2u64 => {
+            // Release
+            let .Some(v) = state.views.remove(vid) else { return 0u64 }
+            if v.refs == 0u32 {
+                state.views.insert(vid, move v)
+                return 0u64
+            }
+            if v.refs > 1u32 {
+                v.refs -= 1u32
+                let rem = v.refs
+                state.views.insert(vid, move v)
+                return rem.to_u64()
+            }
+            let cb = v.callback
+            let ctx = v.context
+            let tid = v.table_id
+            let tva = v.table_va
+            v.refs = 0u32
+            state.views.insert(vid, move v)
+            if cb != 0u64 && is_valid_fn_target(state, cb) {
+                let _ = Mapi32ExtHost.call_guest8(cb, ctx.to_u64(), tva, this_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            let _ = table_release_by_id(mut state, tid)
+            let _ = state.views.remove(vid)
+            free_com_obj(mut state, this_va)
+            0u64
+        }
+        3u64 => hr_ret(iprop_get_last_error_common(a.i32(1u64), a.u32(2u64), a.r9))
+        4u64 | 5u64 | 20u64 | 21u64 | 22u64 | 24u64 | 25u64 => hr_ret(MAPI_E_NO_SUPPORT)
+        6u64 => {
+            // GetStatus
+            let st_va = a.rdx
+            let kind_va = a.r8
+            if !out_u32_ok(st_va) || !out_u32_ok(kind_va) { return hr_ret(E_INVALIDARG) }
+            let kind: u32 = match state.views.get_view(vid) {
+                .Some(v) => match state.tables.get_view(v.table_id) {
+                    .Some(t) => t.kind
+                    .None => 0u32
+                }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_u32(st_va, 0u32)
+            guest_wr_u32(kind_va, kind)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            // SetColumns
+            let flags = a.u32(2u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let tags = match read_prop_tag_array(a.rdx) {
+                .Ok(t) => move t
+                .Err(e) => return hr_ret(e)
+            }
+            if validate_table_columns(tags.view_of()) is .Err(e) { return hr_ret(e) }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            v.columns = move tags
+            v.revision = wrap_add_u64(v.revision, 1u64)
+            state.views.insert(vid, move v)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            // QueryColumns
+            let flags = a.u32(1u64)
+            let out_va = a.r8
+            if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || !out_ptr_ok(out_va) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let alloc = match state.tables.get_view(v.table_id) {
+                .Some(t) => t.alloc
+                .None => { state.views.insert(vid, move v); return hr_ret(E_INVALIDARG) }
+            }
+            let cols: Vec<u32> = if flags == 1u32 {
+                let base_cols = match state.tables.get_view(v.table_id) {
+                    .Some(t) => clone_u32s(t.columns.view_of())
+                    .None => []
+                }
+                let unique: Set<u32> = Set.new()
+                for i in 0u64..base_cols.len() { let _ = unique.insert(base_cols[i]) }
+                let rows = view_compute_rows(state, v)
+                for i in 0u64..rows.len() {
+                    for j in 0u64..rows[i].props.len() {
+                        let tag = rows[i].props[j].tag
+                        if unique.insert(tag) { base_cols.push(tag) }
+                    }
+                }
+                move base_cols
+            } else {
+                clone_u32s(v.columns.view_of())
+            }
+            state.views.insert(vid, move v)
+            let buf = match alloc.tag_array(mut state, cols.view_of()) {
+                .Ok(p) => p
+                .Err(e) => return hr_ret(e)
+            }
+            guest_wr_u64(out_va, buf)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            // GetRowCount
+            let flags = a.u32(1u64)
+            let out_va = a.r8
+            if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || !out_u32_ok(out_va) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let cnt = view_compute_rows(state, v).len()
+            state.views.insert(vid, move v)
+            guest_wr_u32(out_va, cnt.to_u32())
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            // SeekRow
+            let bk = a.u32(1u64)
+            let delta = a.i32(2u64)
+            let moved_va = a.r9
+            if moved_va != 0u64 && !out_u32_ok(moved_va) { return hr_ret(E_INVALIDARG) }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let len = view_compute_rows(state, v).len()
+            let start = match view_bookmark_start(v, bk, len) {
+                .Ok(s) => s
+                .Err(e) => { state.views.insert(vid, move v); return hr_ret(e) }
+            }
+            let pos = sat_add_delta_u64(start, delta, len)
+            v.position = pos
+            v.revision = wrap_add_u64(v.revision, 1u64)
+            state.views.insert(vid, move v)
+            if moved_va != 0u64 {
+                let diff = wrap_sub_u64(pos, start)
+                guest_wr_u32(moved_va, low_u32(diff))
+            }
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            // SeekRowApprox
+            let num = a.u32(1u64).to_u64()
+            let den = a.u32(2u64).to_u64()
+            if den == 0u64 || num > den { return hr_ret(E_INVALIDARG) }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let len = view_compute_rows(state, v).len()
+            v.position = (len * num) / den
+            v.revision = wrap_add_u64(v.revision, 1u64)
+            state.views.insert(vid, move v)
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            // QueryPosition
+            let pos_va = a.rdx
+            let num_va = a.r8
+            let den_va = a.r9
+            if !out_u32_ok(pos_va) || !out_u32_ok(num_va) || !out_u32_ok(den_va) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let len = view_compute_rows(state, v).len()
+            let at = if v.position > len { len } else { v.position }
+            state.views.insert(vid, move v)
+            guest_wr_u32(pos_va, at.to_u32())
+            guest_wr_u32(num_va, at.to_u32())
+            guest_wr_u32(den_va, len.to_u32())
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            // FindRow
+            let raw_va = a.rdx
+            let origin = a.u32(2u64)
+            let flags = a.u32(3u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || raw_va == 0u64 {
+                return hr_ret(E_INVALIDARG)
+            }
+            let flt = match capture_view_filter(raw_va) {
+                .Ok(f) => move f
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let rows = view_compute_rows(state, v)
+            let start = match view_bookmark_start(v, origin, rows.len()) {
+                .Ok(s) => s
+                .Err(e) => { state.views.insert(vid, move v); return hr_ret(e) }
+            }
+            let found: Option<u64> = .None
+            if flags == 1u32 {
+                let i = start
+                while i > 0u64 {
+                    i -= 1u64
+                    if filter_accepts(flt, rows[i]) { found = .Some(i); break }
+                }
+            } else {
+                for i in start..rows.len() {
+                    if filter_accepts(flt, rows[i]) { found = .Some(i); break }
+                }
+            }
+            if found is .Some(idx) {
+                v.position = idx
+                v.revision = wrap_add_u64(v.revision, 1u64)
+                state.views.insert(vid, move v)
+                hr_ret(S_OK)
+            } else {
+                state.views.insert(vid, move v)
+                hr_ret(MAPI_E_NOT_FOUND)
+            }
+        }
+        14u64 => {
+            // Restrict
+            let flags = a.u32(2u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let flt = match capture_view_filter(a.rdx) {
+                .Ok(f) => move f
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            v.filter = move flt
+            v.position = 0u64
+            v.revision = wrap_add_u64(v.revision, 1u64)
+            v.bookmarks.clear()
+            state.views.insert(vid, move v)
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            // CreateBookmark
+            let out_va = a.rdx
+            if !out_u32_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let n = v.next_bk
+            let .Some(next) = checked_add32(n, 1u32) else {
+                state.views.insert(vid, move v)
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            v.next_bk = next
+            let pos = v.position
+            v.bookmarks.insert(n, pos)
+            state.views.insert(vid, move v)
+            guest_wr_u32(out_va, n)
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            // FreeBookmark
+            let bk = a.u32(1u64)
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            let ok = v.bookmarks.remove(bk).is_some()
+            state.views.insert(vid, move v)
+            hr_ret(if ok { S_OK } else { MAPI_E_INVALID_BOOKMARK })
+        }
+        17u64 => {
+            // SortTable
+            let flags = a.u32(2u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let keys = match capture_sort_keys(a.rdx) {
+                .Ok(k) => move k
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(v) = state.views.remove(vid) else { return hr_ret(E_INVALIDARG) }
+            v.order = move keys
+            v.position = 0u64
+            v.revision = wrap_add_u64(v.revision, 1u64)
+            v.bookmarks.clear()
+            state.views.insert(vid, move v)
+            hr_ret(S_OK)
+        }
+        18u64 => {
+            // QuerySortOrder
+            let out_va = a.rdx
+            if !out_ptr_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            let (tid, order) = match state.views.get_view(vid) {
+                .Some(v) => (v.table_id, clone_sort_keys(v.order.view_of()))
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let alloc = match state.tables.get_view(tid) {
+                .Some(t) => t.alloc
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            let buf = match alloc.allocate(mut state, 12u64 + order.len() * 8u64) {
+                .Ok(p) => p
+                .Err(e) => return hr_ret(e)
+            }
+            guest_wr_u32(buf, order.len().to_u32())
+            for i in 0u64..order.len() {
+                guest_wr_u32(buf + 12u64 + i * 8u64, order[i].tag)
+                guest_wr_u32(buf + 16u64 + i * 8u64, order[i].dir)
+            }
+            guest_wr_u64(out_va, buf)
+            hr_ret(S_OK)
+        }
+        19u64 => hr_ret(view_query_rows(mut state, vid, a.i32(1u64), a.u32(2u64), a.r9))
+        23u64 => {
+            // WaitForCompletion
+            let flags = a.u32(1u64)
+            let out_va = a.r9
+            if flags != 0u32 || !out_u32_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            guest_wr_u32(out_va, 0u32)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn view_query_rows(
+    mut state: Mapi32ExtState,
+    vid: u32,
+    requested: i32,
+    flags: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || !out_ptr_ok(result_va) {
+        return E_INVALIDARG
+    }
+    let .Some(v) = state.views.remove(vid) else { return E_INVALIDARG }
+    let alloc = match state.tables.get_view(v.table_id) {
+        .Some(t) => t.alloc
+        .None => { state.views.insert(vid, move v); return E_INVALIDARG }
+    }
+    let all_rows = view_compute_rows(state, v)
+    let len = all_rows.len()
+    let start = if v.position > len { len } else { v.position }
+    let next = sat_add_delta_u64(start, requested, len)
+    let slice_rows: Vec<TableRow> = []
+    if next < start {
+        let i = start
+        while i > next {
+            i -= 1u64
+            slice_rows.push(clone_table_row(all_rows[i]))
+        }
+    } else {
+        for i in start..next {
+            slice_rows.push(clone_table_row(all_rows[i]))
+        }
+    }
+    let columns = clone_u32s(v.columns.view_of())
+    let rev = v.revision
+    state.views.insert(vid, move v)
+
+    let per_row = SROW_SIZE + columns.len() * SPROP_VALUE_SIZE
+    let .Some(bytes) = checked_mul64(slice_rows.len(), per_row) else { return E_OUTOFMEMORY }
+    if bytes > VAL_LIMIT { return E_OUTOFMEMORY }
+    let root = match alloc.allocate(mut state, 8u64 + SROW_SIZE * slice_rows.len()) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    guest_wr_u32(root, slice_rows.len().to_u32())
+    let children: Vec<u64> = Vec.with_capacity(slice_rows.len())
+    let total = bytes
+    for i in 0u64..slice_rows.len() {
+        let child = match alloc.allocate(mut state, SPROP_VALUE_SIZE * columns.len()) {
+            .Ok(p) => p
+            .Err(e) => {
+                free_alloc_list(mut state, alloc, children.view_of())
+                alloc.free_buf(state, root)
+                return e
+            }
+        }
+        for j in 0u64..columns.len() {
+            let tag = columns[j]
+            let dst = child + j * SPROP_VALUE_SIZE
+            if tag == PT_NULL {
+                guest_zero(dst, SPROP_VALUE_SIZE)
+                guest_wr_u32(dst, PT_NULL)
+            } else if row_find_prop(slice_rows[i], tag) is .Some(p) {
+                total += p.data.len()
+                if total > VAL_LIMIT {
+                    alloc.free_buf(state, child)
+                    free_alloc_list(mut state, alloc, children.view_of())
+                    alloc.free_buf(state, root)
+                    return E_OUTOFMEMORY
+                }
+                if alloc.copy_prop_at(mut state, child, dst, p) is .Err(e) {
+                    alloc.free_buf(state, child)
+                    free_alloc_list(mut state, alloc, children.view_of())
+                    alloc.free_buf(state, root)
+                    return e
+                }
+            } else {
+                write_error_prop_at(dst, tag, MAPI_E_NOT_FOUND)
+            }
+        }
+        let row_out = root + 8u64 + i * SROW_SIZE
+        guest_wr_u32(row_out, 0u32)
+        guest_wr_u32(row_out + 4u64, columns.len().to_u32())
+        guest_wr_u64(row_out + 8u64, child)
+        children.push(child)
+    }
+
+    if flags == 0u32 {
+        let .Some(v2) = state.views.remove(vid) else {
+            free_alloc_list(mut state, alloc, children.view_of())
+            alloc.free_buf(state, root)
+            return MAPI_E_BUSY
+        }
+        if v2.revision != rev {
+            state.views.insert(vid, move v2)
+            free_alloc_list(mut state, alloc, children.view_of())
+            alloc.free_buf(state, root)
+            return MAPI_E_BUSY
+        }
+        v2.position = next
+        v2.revision = wrap_add_u64(v2.revision, 1u64)
+        state.views.insert(vid, move v2)
+    }
+    guest_wr_u64(result_va, root)
+    S_OK
+}

@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{mapi32,mapistub,winemapi}.rs
+// (EXTRA_EXPORTS / ORDINALS) and Wine 12.0-rc2 dlls/{mapi32,mapistub,winemapi}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// Export catalog, `DllRegistry` registration, VA/token helpers, and Win64 ABI
+/// dispatch for `win32_mapi32_ext` (Wave W5 slot `0x7B`, split `#846`,
+/// `sha256_12 = 1d836566fc00`).
+///
+/// Covers `305` `db/win32_apis.tsv` `real`+`partial` entries (`57` local `.FnPtr`
+/// + `248` `.Forward`, `0` `.DataPtr`, `0` omitted):
+/// - `mapi32.dll`: `54` local `.FnPtr` (`28` `real`, `26` `partial`, `52` fixed ordinals)
+/// - `mapistub.dll`: `2` local `.FnPtr` (`DllCanUnloadNow`@28, `DllGetClassObject`@27)
+///   + `242` `.Forward` -> `mapi32.dll` (`241` named + `1` ordinal-only `#8` strictly
+///   via `.Ordinal(8)`, `184` fixed ordinals total)
+/// - `winemapi.dll`: `1` local `.FnPtr` (`MAPIResolveName`) + `6` `.Forward` -> `mapi32.dll`
+///
+/// Every `match` has `<= 60` arms. All exports and vtable slots use integer/pointer
+/// arguments and returns only (max 12 args; zero XMM).
+namespace win32_mapi32_ext
+
+/// ASCII-sorted `mapi32.dll` local `.FnPtr` export names (slot IDs `0..54`).
+pub const MAPI32_EXPORT_NAMES: [str; 54] = [
+    "BMAPIAddress"
+    "BMAPIFindNext"
+    "BMAPIGetAddress"
+    "BMAPIGetReadMail"
+    "BMAPIReadMail"
+    "BMAPIResolveName"
+    "BMAPISaveMail"
+    "BMAPISendMail"
+    "BuildDisplayTable@40"
+    "CchOfEncoding@4"
+    "ChangeIdleRoutine@28"
+    "CloseIMsgSession@4"
+    "CreateTable@36"
+    "DeregisterIdleRoutine@4"
+    "EnableIdleRoutine@8"
+    "EncodeID@12"
+    "FBadRestriction@4"
+    "FBadRglpNameID@8"
+    "FBadSortOrderSet@4"
+    "FDecodeID@12"
+    "FtDivFtBogus@20"
+    "FtgRegisterIdleRoutine@20"
+    "GetAttribIMsgOnIStg@12"
+    "HrDispatchNotifications"
+    "HrDispatchNotifications@4"
+    "HrThisThreadAdviseSink"
+    "HrThisThreadAdviseSink@8"
+    "HrValidateParameters@8"
+    "MAPIDeinitIdle@0"
+    "MAPIFindNext"
+    "MAPIInitIdle@4"
+    "MAPIReadMail"
+    "MAPISaveMail"
+    "MapStorageSCode@4"
+    "OpenIMsgOnIStg@44"
+    "OpenIMsgSession@12"
+    "ScCopyNotifications@16"
+    "ScCountNotifications@12"
+    "ScCreateConversationIndex@16"
+    "ScMAPIXFromCMC"
+    "ScMAPIXFromSMAPI"
+    "ScRelocNotifications@20"
+    "SetAttribIMsgOnIStg@16"
+    "UNKOBJ_COFree@8"
+    "UNKOBJ_Free@8"
+    "UNKOBJ_FreeRows@8"
+    "UNKOBJ_ScAllocate@12"
+    "UNKOBJ_ScAllocateMore@16"
+    "UNKOBJ_ScCOAllocate@12"
+    "UNKOBJ_ScCOReallocate@12"
+    "UNKOBJ_ScSzFromIdsAlloc@20"
+    "WrapStoreEntryID@24"
+    "__CPPValidateParameters@8"
+    "__ValidateParameters@8"
+]
+
+/// Fixed PE32+ ordinals aligned with `MAPI32_EXPORT_NAMES` (`0` = no fixed ordinal).
+pub const MAPI32_EXPORT_ORDINALS: [u16; 54] = [
+    225u16, 224u16, 226u16, 223u16, 222u16, 228u16, 221u16, 220u16, 46u16,
+    206u16, 55u16, 197u16, 61u16, 54u16, 53u16, 204u16, 191u16, 178u16,
+    189u16, 205u16, 127u16, 52u16, 200u16, 0u16, 239u16, 0u16, 42u16,
+    241u16, 50u16, 214u16, 49u16, 213u16, 212u16, 201u16, 198u16, 196u16,
+    165u16, 164u16, 244u16, 202u16, 203u16, 166u16, 199u16, 162u16, 158u16,
+    159u16, 156u16, 157u16, 160u16, 161u16, 163u16, 73u16, 188u16, 187u16,
+]
+
+/// ASCII-sorted `mapistub.dll` local `.FnPtr` export names (slot IDs `54..56`).
+pub const MAPISTUB_EXPORT_NAMES: [str; 2] = [
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+]
+
+/// Fixed PE32+ ordinals aligned with `MAPISTUB_EXPORT_NAMES`.
+pub const MAPISTUB_EXPORT_ORDINALS: [u16; 2] = [28u16, 27u16]
+
+/// `winemapi.dll` local `.FnPtr` export name (slot ID `56`).
+pub const WINEMAPI_EXPORT_NAMES: [str; 1] = [
+    "MAPIResolveName"
+]
+
+/// Return the owning lowercase DLL name for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < MAPI32_EXPORT_COUNT { return .Some(DLL_MAPI32.clone()) }
+    if idx < MAPI32_EXPORT_COUNT + MAPISTUB_EXPORT_COUNT { return .Some(DLL_MAPISTUB.clone()) }
+    if idx < EXPORT_COUNT { return .Some(DLL_WINEMAPI.clone()) }
+    .None
+}
+
+/// Return the exact symbol name for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < MAPI32_EXPORT_COUNT { return .Some(MAPI32_EXPORT_NAMES[idx].clone()) }
+    let s_off = idx - MAPI32_EXPORT_COUNT
+    if s_off < MAPISTUB_EXPORT_COUNT { return .Some(MAPISTUB_EXPORT_NAMES[s_off].clone()) }
+    let w_off = s_off - MAPISTUB_EXPORT_COUNT
+    if w_off < WINEMAPI_EXPORT_COUNT { return .Some(WINEMAPI_EXPORT_NAMES[w_off].clone()) }
+    .None
+}
+
+/// Look up the local `.FnPtr` slot ID (`0..EXPORT_COUNT`) by `(dll, name)`.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if eq_ascii_ci(dll, DLL_MAPI32) {
+        for i in 0u64..MAPI32_EXPORT_COUNT {
+            if MAPI32_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    if eq_ascii_ci(dll, DLL_MAPISTUB) {
+        for i in 0u64..MAPISTUB_EXPORT_COUNT {
+            if MAPISTUB_EXPORT_NAMES[i] == name { return .Some((MAPI32_EXPORT_COUNT + i).to_u32()) }
+        }
+        return .None
+    }
+    if eq_ascii_ci(dll, DLL_WINEMAPI) {
+        for i in 0u64..WINEMAPI_EXPORT_COUNT {
+            if WINEMAPI_EXPORT_NAMES[i] == name {
+                return .Some((MAPI32_EXPORT_COUNT + MAPISTUB_EXPORT_COUNT + i).to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx < MAPI32_EXPORT_COUNT {
+        let ord = MAPI32_EXPORT_ORDINALS[idx]
+        return if ord == 0u16 { .None } else { .Some(ord) }
+    }
+    let s_off = idx - MAPI32_EXPORT_COUNT
+    if s_off < MAPISTUB_EXPORT_COUNT {
+        return .Some(MAPISTUB_EXPORT_ORDINALS[s_off])
+    }
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: Mapi32ExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable / callback slot (`0..VTABLE_SLOT_COUNT`) from `va`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_export_va(va: u64) -> bool { export_id_from_va(va).is_some() }
+pub fn is_vtable_va(va: u64) -> bool { vtable_slot_from_va(va).is_some() }
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_vtable_va(va) }
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves existing concrete / non-stub entries)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Validate `(base, stride)` and register all `57` local `.FnPtr` exports,
+/// `248` `.Forward` entries (`241` named `mapistub.dll` -> `mapi32.dll`,
+/// `1` ordinal-only `mapistub.dll!#8` strictly via `.Ordinal(8)` ->
+/// `mapi32.dll!.Ordinal(8)`, `6` named `winemapi.dll` -> `mapi32.dll`), and
+/// all `236` fixed PE32+ ordinals (`52` `mapi32.dll` + `184` `mapistub.dll`).
+/// Preserves existing 0-hop `.FnPtr`/`.DataPtr` (and non-stub for forwards)
+/// while upgrading `.WineStub`s.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { continue }
+        let .Some(name) = export_name_by_id(id) else { continue }
+        let va = base + i * stride
+        if has_direct_concrete(reg, dll, .Name(name.clone())) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, .Name(move name), .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            if has_direct_concrete(reg, dll, .Ordinal(ord)) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+
+    for i in 0u64..MAPISTUB_NAMED_FORWARD_COUNT {
+        let name = MAPISTUB_FORWARD_NAMES[i]
+        let ord = MAPISTUB_FORWARD_ORDINALS[i]
+        if has_direct_non_stub(reg, DLL_MAPISTUB, .Name(name.clone())) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(DLL_MAPISTUB, .Name(name.clone()), DLL_MAPI32, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+        if ord != 0u16 {
+            if has_direct_non_stub(reg, DLL_MAPISTUB, .Ordinal(ord)) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_forward(DLL_MAPISTUB, .Ordinal(ord), DLL_MAPI32, .Name(name.clone()))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+
+    // Ordinal-only `-noname` `#8`: strictly `.Ordinal(8)`, never `.Name("#8")`.
+    for i in 0u64..MAPISTUB_ORDINAL_ONLY_FORWARD_COUNT {
+        let ord = MAPISTUB_ORDINAL_ONLY_FORWARDS[i]
+        if has_direct_non_stub(reg, DLL_MAPISTUB, .Ordinal(ord)) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(DLL_MAPISTUB, .Ordinal(ord), DLL_MAPI32, .Ordinal(ord))
+            stats.fwd_added += 1u64
+            stats.ord_added += 1u64
+        }
+    }
+
+    for i in 0u64..WINEMAPI_FORWARD_COUNT {
+        let name = WINEMAPI_FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, DLL_WINEMAPI, .Name(name.clone())) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(DLL_WINEMAPI, .Name(name.clone()), DLL_MAPI32, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all exports, forwarders, and fixed ordinals at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    let .Ok(st) = try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) else {
+        return RegisterStats {}
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Primary export dispatch (57 arms <= 128)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut state: Mapi32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if state.destroyed { return .None }
+    match id {
+        0u32 => .Some(op_bmapi_address(mut state, a).to_u64())
+        1u32 => .Some(op_bmapi_find_next(mut state, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64)).to_u64())
+        2u32 => .Some(op_bmapi_get_address(mut state, a.u32(0u64), a.u32(1u64), a.r8).to_u64())
+        3u32 => .Some(op_bmapi_get_read_mail(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64())
+        4u32 => .Some(op_bmapi_read_mail(mut state, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64)).to_u64())
+        5u32 => .Some(op_bmapi_resolve_name(mut state, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        6u32 => .Some(op_bmapi_save_mail(mut state, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64)).to_u64())
+        7u32 => .Some(op_bmapi_send_mail(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64)).to_u64())
+        8u32 => .Some(hr_ret(op_build_display_table(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64), a.arg(9u64))))
+        9u32 => .Some(op_cch_of_encoding(a.u32(0u64)).to_u64())
+        10u32 => { op_change_idle_routine(mut state, a.rcx, a.rdx, a.r8, a.i16(3u64), a.u32(4u64), a.u16(5u64), a.u16(6u64)); .Some(0u64) }
+        11u32 => { op_close_imsg_session(mut state, a.rcx); .Some(0u64) }
+        12u32 => .Some(hr_ret(op_create_table(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64))))
+        13u32 => { op_deregister_idle_routine(mut state, a.rcx); .Some(0u64) }
+        14u32 => { op_enable_idle_routine(mut state, a.rcx, a.i32(1u64)); .Some(0u64) }
+        15u32 => { op_encode_id(a.rcx, a.u32(1u64), a.r8); .Some(0u64) }
+        16u32 => .Some(op_fbad_restriction(a.rcx).to_u64())
+        17u32 => .Some(bool_ret(op_fbad_rglp_name_id(a.rcx, a.u32(1u64))))
+        18u32 => .Some(op_fbad_sort_order_set(a.rcx).to_u64())
+        19u32 => .Some(bool_ret(op_fdecode_id(a.rcx, a.rdx, a.r8)))
+        20u32 => .Some(op_ft_div_ft_bogus(a.rcx, a.rdx, a.u32(2u64)))
+        21u32 => .Some(op_ftg_register_idle_routine(mut state, a.rcx, a.rdx, a.i16(2u64), a.u32(3u64), a.u16(4u64)))
+        22u32 => .Some(hr_ret(op_get_attrib_imsg_on_istg(mut state, a.rcx, a.rdx, a.r8)))
+        23u32 | 24u32 => .Some(hr_ret(op_hr_dispatch_notifications(mut state, a.u32(0u64))))
+        25u32 | 26u32 => .Some(hr_ret(op_hr_this_thread_advise_sink(mut state, a.rcx, a.rdx)))
+        27u32 => .Some(hr_ret(op_cpp_validate_parameters(state, a.u32(0u64), a.rdx)))
+        28u32 => { op_mapi_deinit_idle(mut state); .Some(0u64) }
+        29u32 => .Some(op_mapi_find_next(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64)).to_u64())
+        30u32 => .Some(hr_ret(op_mapi_init_idle(mut state, a.rcx)))
+        31u32 => .Some(op_mapi_read_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        32u32 => .Some(op_mapi_save_mail(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        33u32 => .Some(hr_ret(op_map_storage_scode(a.i32(0u64))))
+        34u32 => .Some(hr_ret(op_open_imsg_on_istg(mut state, a)))
+        35u32 => .Some(hr_ret(op_open_imsg_session(mut state, a.rcx, a.u32(1u64), a.r8)))
+        36u32 => .Some(hr_ret(op_sc_copy_notifications(a.i32(0u64), a.rdx, a.r8, a.r9)))
+        37u32 => .Some(hr_ret(op_sc_count_notifications(a.i32(0u64), a.rdx, a.r8)))
+        38u32 => .Some(hr_ret(op_sc_create_conversation_index(mut state, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        39u32 => .Some(hr_ret(op_sc_mapix_from_cmc(mut state, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
+        40u32 => .Some(hr_ret(op_sc_mapix_from_smapi(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        41u32 => .Some(hr_ret(op_sc_reloc_notifications(a.i32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
+        42u32 => .Some(hr_ret(op_set_attrib_imsg_on_istg(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        43u32 => { op_unkobj_co_free(a.rcx, a.rdx); .Some(0u64) }
+        44u32 => { op_unkobj_free(state, a.rcx, a.rdx); .Some(0u64) }
+        45u32 => { op_unkobj_free_rows(state, a.rcx, a.rdx); .Some(0u64) }
+        46u32 => .Some(hr_ret(op_unkobj_sc_allocate(mut state, a.rcx, a.u32(1u64), a.r8)))
+        47u32 => .Some(hr_ret(op_unkobj_sc_allocate_more(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        48u32 => .Some(hr_ret(op_unkobj_sc_co_allocate(a.rcx, a.u32(1u64), a.r8)))
+        49u32 => .Some(hr_ret(op_unkobj_sc_co_reallocate(a.rcx, a.u32(1u64), a.r8)))
+        50u32 => .Some(hr_ret(op_unkobj_sc_sz_from_ids_alloc(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))))
+        51u32 => .Some(hr_ret(op_wrap_store_entry_id(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        52u32 => .Some(hr_ret(op_cpp_validate_parameters(state, a.u32(0u64), a.rdx)))
+        53u32 => .Some(hr_ret(op_validate_parameters(state, a.u32(0u64), a.rdx)))
+        54u32 => .Some(hr_ret(op_mapistub_dll_can_unload_now()))
+        55u32 => .Some(hr_ret(op_mapistub_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        56u32 => .Some(op_winemapi_resolve_name(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: Mapi32ExtState,
+    vslot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if state.destroyed { return .None }
+    let s = vslot.to_u64()
+    if s < VT_TABLE_VIEW_BASE { return .Some(dispatch_table_data(mut state, s - VT_TABLE_DATA_BASE, a)) }
+    if s < VT_MESSAGE_BASE { return .Some(dispatch_table_view(mut state, s - VT_TABLE_VIEW_BASE, a)) }
+    if s < VT_SESSION_BASE { return .Some(dispatch_message(mut state, s - VT_MESSAGE_BASE, a)) }
+    if s < VT_ADVISE_WRAP_BASE { return .Some(dispatch_session(mut state, s - VT_SESSION_BASE, a)) }
+    if s < VT_WNDPROC_NOTIFY { return .Some(dispatch_advise_wrap(mut state, s - VT_ADVISE_WRAP_BASE, a)) }
+    if s == VT_WNDPROC_NOTIFY { return .Some(dispatch_notify_wndproc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)) }
+    if s == VT_DLGPROC_ADDRESS { return .Some(dispatch_address_dlgproc(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Uniform VA dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut state: Mapi32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vs) {
+        return dispatch_vtable_slot(mut state, vs, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vs) {
+            return dispatch_vtable_slot(mut state, vs, a)
+        }
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut state: Mapi32ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Mapi32ExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut state: Mapi32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut state: Mapi32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Mapi32ExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+pub fn dispatch_token(
+    mut state: Mapi32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+pub fn dispatch_token_with_host(
+    mut state: Mapi32ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+pub fn dispatch_by_id(
+    mut state: Mapi32ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Mapi32ExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+pub fn dispatch_by_name(
+    mut state: Mapi32ExtState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}

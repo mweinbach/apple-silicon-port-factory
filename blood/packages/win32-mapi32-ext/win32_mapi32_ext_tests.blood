@@ -1,0 +1,1476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_mapi32_ext` (Wave W5 slot `0x7B`):
+// dispatch-band contract, `DllRegistry` registration (incl. ordinal-only `#8`),
+// fail-closed `Mapi32ExtHost.Unavailable`, pure validators/codecs/notifications,
+// and stateful mock-host end-to-end flows across `mapi32.dll`, `mapistub.dll`,
+// and `winemapi.dll`. Adapted from Wine 11.23/12.0-rc2 dlls/{mapi32,mapistub,
+// winemapi}/ (LGPL-2.1-or-later). Copyright 1998 Justin Bradford, 2004 Jon
+// Griffiths, 2009 Owen Rudge for CodeWeavers, and the Wine project authors.
+namespace win32_mapi32_ext
+
+// ---------------------------------------------------------------------------
+// Guest-memory scratch arena & stateful mock `Mapi32ExtHost`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Scratch {
+    base: u64
+    len: u64
+    pos: u64
+}
+
+priv fn scratch_new(pages: u64) -> Scratch needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = pages * eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    Scratch { base, len, pos: 0u64 }
+}
+
+priv fn scratch_free(mut s: Scratch) needs { port_guest_mem.GuestMemSys } {
+    if s.base != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(s.base, s.len)
+        s.base = 0u64
+    }
+}
+
+priv fn scratch_alloc(mut s: Scratch, n: u64, align: u64) -> u64 {
+    let a = if align < 1u64 { 1u64 } else { align }
+    let rem = s.pos % a
+    let off = if rem == 0u64 { s.pos } else { s.pos + (a - rem) }
+    let sz = if n == 0u64 { 1u64 } else { n }
+    assert off + sz <= s.len
+    s.pos = off + sz
+    s.base + off
+}
+
+priv fn scratch_bytes(mut s: Scratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, data.len(), 1u64)
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    p
+}
+
+priv fn scratch_cstr(mut s: Scratch, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, text.len() + 1u64, 1u64)
+    for i in 0u64..text.len() {
+        port_guest_mem.GuestMemSys.wr_u8(p + i, text.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(p + text.len(), 0u8)
+    p
+}
+
+priv fn scratch_args(mut s: Scratch, rcx: u64, rdx: u64, r8: u64, r9: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    if extra.is_empty() {
+        return Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+    }
+    let rsp = scratch_alloc(mut s, 0x20u64 + extra.len() * 8u64, 8u64)
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    let .Ok(s) = try buf.to_str() else { return "" }
+    s
+}
+
+priv const MOCK_FN_ALLOC: u64 = 0x7000_1000u64
+priv const MOCK_FN_MORE: u64 = 0x7000_1010u64
+priv const MOCK_FN_FREE: u64 = 0x7000_1020u64
+priv const MOCK_FN_IDLE_1: u64 = 0x7000_1100u64
+priv const MOCK_FN_IDLE_2: u64 = 0x7000_1110u64
+priv const MOCK_FN_ADVISE_QI: u64 = 0x7000_1200u64
+priv const MOCK_FN_ADVISE_ADD: u64 = 0x7000_1210u64
+priv const MOCK_FN_ADVISE_REL: u64 = 0x7000_1220u64
+priv const MOCK_FN_ADVISE_NOTIFY: u64 = 0x7000_1230u64
+priv const MOCK_FN_STG_BASE: u64 = 0x7000_2000u64
+priv const MOCK_FN_STM_BASE: u64 = 0x7000_2100u64
+priv const MOCK_PROC_HEAP: u64 = 0x7000_9000u64
+priv const MOCK_NOTIFY_MSG: u32 = 0x8001u32
+
+priv struct MockStream {
+    data: Vec<u8>
+    pos: u64
+    refs: u32
+}
+
+priv struct MockState {
+    heap_base: u64
+    heap_len: u64
+    heap_pos: u64
+    heap_sizes: Map<u64, u64>
+    mapi_sizes: Map<u64, u64>
+    mapi_links: Map<u64, Vec<u64>>
+    bstr_lens: Map<u64, u32>
+    bstr_raw: Map<u64, u64>
+    sa_locks: Map<u64, u32>
+    watches: Map<u64, (u64, u64)>
+    next_watch: u64
+    init_count: u32
+    object_count: i32
+    tid: u64
+    last_error: u32
+    now_ft: u64
+    tick_ms: u32
+    intr_100ns: u64
+    last_input_ms: Option<u32>
+    guid: [u8; 16]
+    sys_time: HostSystemTime
+    mailbox: MailboxStore
+    idle_inited: bool
+    idle_due: Option<u64>
+    idle_busy: bool
+    idle_calls: Vec<u64>
+    next_hwnd: u64
+    notify_hwnds: Vec<u64>
+    posted_wakeups: u64
+    advise_refs: i32
+    advise_notifies: u64
+    advise_last_count: u32
+    advise_last_event: u32
+    advise_last_eid_len: u32
+    stg_streams: Map<str, Vec<u8>>
+    stg_refs: i32
+    stg_commits: u64
+    open_streams: Map<u64, MockStream>
+    interactive: bool
+    dlg_mode: u32
+    dlg_hwnd: u64
+    dlg_list_hwnd: u64
+    dlg_lparam: u64
+    dlg_items: Vec<u64>
+    dlg_selected: Vec<bool>
+    dlg_result: i64
+    str_res_a: str
+    str_res_w: str
+}
+
+priv fn mock_new() -> MockState needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = 64u64 * eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    MockState {
+        heap_base: base
+        heap_len: len
+        heap_pos: 16u64
+        heap_sizes: Map.new()
+        mapi_sizes: Map.new()
+        mapi_links: Map.new()
+        bstr_lens: Map.new()
+        bstr_raw: Map.new()
+        sa_locks: Map.new()
+        watches: Map.new()
+        next_watch: 10u64
+        init_count: 1u32
+        object_count: 0i32
+        tid: 101u64
+        last_error: 0u32
+        now_ft: 0x01DB_0000_1234_5678u64
+        tick_ms: 10_000u32
+        intr_100ns: 100_000_000u64
+        last_input_ms: .Some(5_000u32)
+        guid: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        sys_time: HostSystemTime { year: 2026u16, month: 5u16, day: 12u16, hour: 9u16, minute: 30u16 }
+        mailbox: MailboxStore.new()
+        idle_inited: false
+        idle_due: .None
+        idle_busy: false
+        idle_calls: []
+        next_hwnd: 0x4000u64
+        notify_hwnds: []
+        posted_wakeups: 0u64
+        advise_refs: 1i32
+        advise_notifies: 0u64
+        advise_last_count: 0u32
+        advise_last_event: 0u32
+        advise_last_eid_len: 0u32
+        stg_streams: Map.new()
+        stg_refs: 1i32
+        stg_commits: 0u64
+        open_streams: Map.new()
+        interactive: false
+        dlg_mode: 0u32
+        dlg_hwnd: 0x5000u64
+        dlg_list_hwnd: 0x5004u64
+        dlg_lparam: 0u64
+        dlg_items: []
+        dlg_selected: []
+        dlg_result: -1i64
+        str_res_a: "Hello"
+        str_res_w: "World"
+    }
+}
+
+priv fn mock_bump(mut m: MockState, n: u64, align: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let a = if align < 8u64 { 8u64 } else { align }
+    let rem = m.heap_pos % a
+    let off = if rem == 0u64 { m.heap_pos } else { m.heap_pos + (a - rem) }
+    let sz = if n == 0u64 { 1u64 } else { n }
+    if off + sz > m.heap_len { return 0u64 }
+    let p = m.heap_base + off
+    m.heap_pos = off + sz
+    if zero { port_guest_mem.GuestMemSys.zero(p, sz) }
+    m.heap_sizes.insert(p, n)
+    p
+}
+
+priv fn mock_mapi_alloc(mut m: MockState, cb: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = mock_bump(mut m, cb.to_u64(), 8u64, true)
+    if p != 0u64 {
+        m.mapi_sizes.insert(p, cb.to_u64())
+        m.mapi_links.insert(p, [])
+    }
+    p
+}
+
+priv fn mock_mapi_more(mut m: MockState, cb: u32, orig: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !m.mapi_links.contains(orig) { return 0u64 }
+    let p = mock_bump(mut m, cb.to_u64(), 8u64, true)
+    if p != 0u64 {
+        m.mapi_sizes.insert(p, cb.to_u64())
+        if m.mapi_links.remove(orig) is .Some(kids) {
+            kids.push(p)
+            m.mapi_links.insert(orig, move kids)
+        }
+    }
+    p
+}
+
+priv fn mock_mapi_free(mut m: MockState, root: u64) -> u32 {
+    if root == 0u64 { return 0u32 }
+    if !m.mapi_links.contains(root) { return MAPI_E_INVALID_PARAMETER.cast_unsigned() }
+    let _ = m.mapi_sizes.remove(root)
+    let _ = m.heap_sizes.remove(root)
+    if m.mapi_links.remove(root) is .Some(kids) {
+        for i in 0u64..kids.len() {
+            let _ = m.mapi_sizes.remove(kids[i])
+            let _ = m.heap_sizes.remove(kids[i])
+        }
+    }
+    0u32
+}
+
+priv fn mock_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        buf.push_byte((u & 0xFFu16).to_u8())
+        i += 1u64
+    }
+    let .Ok(s) = try buf.to_str() else { return "" }
+    s
+}
+
+priv fn mock_is_valid_fn(a: u64) -> bool {
+    a == MOCK_FN_ALLOC || a == MOCK_FN_MORE || a == MOCK_FN_FREE
+        || a == MOCK_FN_IDLE_1 || a == MOCK_FN_IDLE_2
+        || (a >= MOCK_FN_ADVISE_QI && a <= MOCK_FN_ADVISE_NOTIFY && ((a & 0xFu64) == 0u64))
+        || (a >= MOCK_FN_STG_BASE && a < MOCK_FN_STG_BASE + 20u64 * 16u64 && ((a & 0xFu64) == 0u64))
+        || (a >= MOCK_FN_STM_BASE && a < MOCK_FN_STM_BASE + 16u64 * 16u64 && ((a & 0xFu64) == 0u64))
+}
+
+priv fn mock_make_stream_obj(mut m: MockState, move data: Vec<u8>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = mock_bump(mut m, 16u64 * 8u64, 8u64, true)
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, MOCK_FN_STM_BASE + i * 16u64)
+    }
+    let obj = mock_bump(mut m, 16u64, 8u64, true)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    m.open_streams.insert(obj, MockStream { data: move data, pos: 0u64, refs: 1u32 })
+    obj
+}
+
+priv fn mock_make_storage_obj(mut m: MockState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = mock_bump(mut m, 20u64 * 8u64, 8u64, true)
+    for i in 0u64..20u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, MOCK_FN_STG_BASE + i * 16u64)
+    }
+    let obj = mock_bump(mut m, 16u64, 8u64, true)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn mock_make_advise_obj(mut m: MockState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = mock_bump(mut m, 4u64 * 8u64, 8u64, true)
+    port_guest_mem.GuestMemSys.wr_u64(vt, MOCK_FN_ADVISE_QI)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 8u64, MOCK_FN_ADVISE_ADD)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 16u64, MOCK_FN_ADVISE_REL)
+    port_guest_mem.GuestMemSys.wr_u64(vt + 24u64, MOCK_FN_ADVISE_NOTIFY)
+    let obj = mock_bump(mut m, 8u64, 8u64, true)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn mock_bstr_alloc_bytes(mut m: MockState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = mock_bump(mut m, 4u64 + data.len() + 2u64, 8u64, true)
+    if raw == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(raw, data.len().to_u32())
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(raw + 4u64, data, data.len())
+    }
+    let bstr = raw + 4u64
+    m.bstr_lens.insert(bstr, data.len().to_u32())
+    m.bstr_raw.insert(bstr, raw)
+    bstr
+}
+
+priv fn mock_bstr_alloc_str(mut m: MockState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let buf: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() { buf.push(text.byte(i)) }
+    mock_bstr_alloc_bytes(mut m, buf.view_of())
+}
+
+priv fn mock_bstr_ptr(mut sc: Scratch, bstr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut sc, 8u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(p, bstr)
+    p
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn destroy_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) needs { port_guest_mem.GuestMemSys } {
+    let (base, len) = std.sync.Shared.with_mutex(sh) { mut m => {
+        let b = m.heap_base
+        let l = m.heap_len
+        m.heap_base = 0u64
+        m.heap_len = 0u64
+        (b, l)
+    } }
+    std.sync.Shared.release_mutex(move sh)
+    if base != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Mapi32ExtHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn probe_memory(addr: u64, _len: u64, _write: bool) -> Option<bool> {
+        .Some(addr != 0u64 && addr >= 0x1000u64)
+    }
+    fn heap_size_any(ptr: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { m => m.heap_sizes.lookup(ptr) }
+    }
+    fn heap_size_process(ptr: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { m => m.heap_sizes.lookup(ptr) }
+    }
+    fn validate_function(addr: u64) -> bool { mock_is_valid_fn(addr) }
+
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if fn_va == MOCK_FN_ALLOC {
+                let p = mock_mapi_alloc(mut m, (a0 & 0xFFFF_FFFFu64).to_u32())
+                if a1 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a1, p) }
+                return .Some(if p != 0u64 { 0u64 } else { E_OUTOFMEMORY.cast_unsigned().to_u64() })
+            }
+            if fn_va == MOCK_FN_MORE {
+                let p = mock_mapi_more(mut m, (a0 & 0xFFFF_FFFFu64).to_u32(), a1)
+                if a2 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a2, p) }
+                return .Some(if p != 0u64 { 0u64 } else { E_OUTOFMEMORY.cast_unsigned().to_u64() })
+            }
+            if fn_va == MOCK_FN_FREE {
+                return .Some(mock_mapi_free(mut m, a0).to_u64())
+            }
+            if fn_va == MOCK_FN_IDLE_1 || fn_va == MOCK_FN_IDLE_2 {
+                m.idle_calls.push(a0)
+                return .Some(1u64)
+            }
+            if fn_va == MOCK_FN_ADVISE_ADD {
+                m.advise_refs += 1i32
+                return .Some(m.advise_refs.cast_unsigned().to_u64())
+            }
+            if fn_va == MOCK_FN_ADVISE_REL {
+                m.advise_refs -= 1i32
+                return .Some(m.advise_refs.cast_unsigned().to_u64())
+            }
+            if fn_va == MOCK_FN_ADVISE_NOTIFY {
+                m.advise_notifies += 1u64
+                m.advise_last_count = (a1 & 0xFFFF_FFFFu64).to_u32()
+                if m.advise_last_count > 0u32 && a2 != 0u64 {
+                    m.advise_last_event = port_guest_mem.GuestMemSys.rd_u32(a2)
+                    m.advise_last_eid_len = port_guest_mem.GuestMemSys.rd_u32(a2 + 8u64)
+                }
+                return .Some(0u64)
+            }
+            if fn_va >= MOCK_FN_STG_BASE && fn_va < MOCK_FN_STG_BASE + 20u64 * 16u64 {
+                let slot = (fn_va - MOCK_FN_STG_BASE) / 16u64
+                if slot == 1u64 { m.stg_refs += 1i32; return .Some(m.stg_refs.cast_unsigned().to_u64()) }
+                if slot == 2u64 { m.stg_refs -= 1i32; return .Some(m.stg_refs.cast_unsigned().to_u64()) }
+                if slot == 3u64 {
+                    let name = mock_read_wstr(a1)
+                    let stm = mock_make_stream_obj(mut m, [])
+                    m.stg_streams.insert(move name, [])
+                    port_guest_mem.GuestMemSys.wr_u64(_a5, stm)
+                    return .Some(0u64)
+                }
+                if slot == 4u64 {
+                    let name = mock_read_wstr(a1)
+                    let .Some(d) = m.stg_streams.get_view(name) else {
+                        return .Some(0x8003_0002u64)
+                    }
+                    let stm = mock_make_stream_obj(mut m, clone_bytes(d.view_of()))
+                    port_guest_mem.GuestMemSys.wr_u64(_a5, stm)
+                    return .Some(0u64)
+                }
+                if slot == 9u64 {
+                    m.stg_commits += 1u64
+                    return .Some(0u64)
+                }
+                if slot == 12u64 {
+                    let name = mock_read_wstr(a1)
+                    if m.stg_streams.remove(name).is_some() { return .Some(0u64) }
+                    return .Some(0x8003_0002u64)
+                }
+                if slot == 17u64 {
+                    if a1 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a1 + STATSTG_GRF_MODE_OFF, 2u32 | STGM_TRANSACTED) }
+                    return .Some(0u64)
+                }
+                return .Some(E_NOTIMPL.cast_unsigned().to_u64())
+            }
+            if fn_va >= MOCK_FN_STM_BASE && fn_va < MOCK_FN_STM_BASE + 256u64 {
+                let slot = (fn_va - MOCK_FN_STM_BASE) / 16u64
+                if slot == 1u64 { return .Some(2u64) }
+                if slot == 2u64 {
+                    let _ = m.open_streams.remove(a0)
+                    return .Some(0u64)
+                }
+                if slot == 3u64 {
+                    let .Some(st) = m.open_streams.remove(a0) else { return .Some(E_FAIL.cast_unsigned().to_u64()) }
+                    let want = a2 & 0xFFFF_FFFFu64
+                    let avail = if st.pos < st.data.len() { st.data.len() - st.pos } else { 0u64 }
+                    let take = if want < avail { want } else { avail }
+                    if take > 0u64 {
+                        port_guest_mem.GuestMemSys.write_from(a1, st.data.slice(st.pos, st.pos + take), take)
+                        st.pos += take
+                    }
+                    if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, take.to_u32()) }
+                    m.open_streams.insert(a0, move st)
+                    return .Some(0u64)
+                }
+                if slot == 4u64 {
+                    let .Some(st) = m.open_streams.remove(a0) else { return .Some(E_FAIL.cast_unsigned().to_u64()) }
+                    let n = a2 & 0xFFFF_FFFFu64
+                    for i in 0u64..n {
+                        st.data.push(port_guest_mem.GuestMemSys.rd_u8(a1 + i))
+                    }
+                    st.pos += n
+                    if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, n.to_u32()) }
+                    m.open_streams.insert(a0, move st)
+                    return .Some(0u64)
+                }
+                return .Some(E_NOTIMPL.cast_unsigned().to_u64())
+            }
+            .None
+        } }
+    }
+
+    fn get_process_heap() -> u64 { MOCK_PROC_HEAP }
+    fn heap_alloc(_h: u64, flags: u32, bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => mock_bump(mut m, bytes, 8u64, (flags & 8u32) != 0u32) }
+    }
+    fn heap_realloc(_h: u64, _flags: u32, ptr: u64, bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let old_sz = m.heap_sizes.lookup(ptr) ?? 0u64
+            let np = mock_bump(mut m, bytes, 8u64, true)
+            if np != 0u64 && ptr != 0u64 && old_sz > 0u64 {
+                let copy_n = if old_sz < bytes { old_sz } else { bytes }
+                for i in 0u64..copy_n {
+                    port_guest_mem.GuestMemSys.wr_u8(np + i, port_guest_mem.GuestMemSys.rd_u8(ptr + i))
+                }
+                let _ = m.heap_sizes.remove(ptr)
+            }
+            np
+        } }
+    }
+    fn heap_free(_h: u64, _flags: u32, ptr: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.heap_sizes.remove(ptr).is_some() }
+    }
+
+    fn classify_builtin_alloc(fn_va: u64) -> u32 {
+        if fn_va == MOCK_FN_ALLOC { return BUILTIN_ALLOC_BUFFER }
+        if fn_va == MOCK_FN_MORE { return BUILTIN_ALLOC_MORE }
+        if fn_va == MOCK_FN_FREE { return BUILTIN_ALLOC_FREE }
+        BUILTIN_ALLOC_NONE
+    }
+    fn mapi_alloc_buffer(cb: u32) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let p = mock_mapi_alloc(mut m, cb)
+            HostPtrResult { hr: if p != 0u64 { S_OK } else { MAPI_E_NOT_ENOUGH_MEMORY }, ptr: p }
+        } }
+    }
+    fn mapi_alloc_more(cb: u32, orig: u64) -> HostPtrResult {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let p = mock_mapi_more(mut m, cb, orig)
+            HostPtrResult { hr: if p != 0u64 { S_OK } else { MAPI_E_INVALID_PARAMETER }, ptr: p }
+        } }
+    }
+    fn mapi_free_buffer(ptr: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => mock_mapi_free(mut m, ptr) }
+    }
+    fn mapi_alloc_chain_bytes(root: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { m => {
+            let .Some(base) = m.mapi_sizes.lookup(root) else { return .None }
+            let total = base
+            if m.mapi_links.get_view(root) is .Some(kids) {
+                for i in 0u64..kids.len() {
+                    total += m.mapi_sizes.lookup(kids[i]) ?? 0u64
+                }
+            }
+            .Some(total)
+        } }
+    }
+    fn mapi_init_count() -> u32 { std.sync.Shared.with_mutex(sh) { m => m.init_count } }
+    fn adjust_object_count(delta: i32) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.object_count += delta } }
+    }
+    fn create_iprop_default() -> HostPtrResult {
+        HostPtrResult { hr: MAPI_E_NO_SUPPORT, ptr: 0u64 }
+    }
+    fn mapi_resolve_name(session: u64, ui: u64, name_va: u64, flags: u32, reserved: u32) -> HostPtrResult {
+        let out_va = std.sync.Shared.with_mutex(sh) { mut m => mock_bump(mut m, 8u64, 8u64, true) }
+        if out_va == 0u64 { return HostPtrResult { hr: MAPI_E_INSUFFICIENT_MEMORY.cast_signed(), ptr: 0u64 } }
+        let rc = std.sync.Shared.with_mutex(sh) { mut m => {
+            let _ = (session, ui, flags, reserved)
+            if name_va == 0u64 { return MAPI_E_FAILURE }
+            let raw: Vec<u8> = []
+            let i: u64 = 0u64
+            while i < 256u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(name_va + i)
+                if b == 0u8 { break }
+                raw.push(b)
+                i += 1u64
+            }
+            if raw.is_empty() { return MAPI_E_UNKNOWN_RECIPIENT }
+            let rec = mock_mapi_alloc(mut m, MAPI_RECIP_DESC_SIZE.to_u32())
+            let np = mock_mapi_more(mut m, (raw.len() + 1u64).to_u32(), rec)
+            let ap = mock_mapi_more(mut m, (raw.len() + 6u64).to_u32(), rec)
+            let ep = mock_mapi_more(mut m, 2u32, rec)
+            port_guest_mem.GuestMemSys.write_from(np, raw, raw.len())
+            let pref: [u8; 5] = [83u8, 77u8, 84u8, 80u8, 58u8]
+            port_guest_mem.GuestMemSys.write_from(ap, pref, 5u64)
+            port_guest_mem.GuestMemSys.write_from(ap + 5u64, raw, raw.len())
+            port_guest_mem.GuestMemSys.wr_u8(ep, 0xABu8)
+            port_guest_mem.GuestMemSys.wr_u8(ep + 1u64, 0xCDu8)
+            port_guest_mem.GuestMemSys.wr_u32(rec + 4u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(rec + 8u64, np)
+            port_guest_mem.GuestMemSys.wr_u64(rec + 16u64, ap)
+            port_guest_mem.GuestMemSys.wr_u32(rec + 24u64, 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(rec + 32u64, ep)
+            port_guest_mem.GuestMemSys.wr_u64(out_va, rec)
+            SUCCESS_SUCCESS
+        } }
+        HostPtrResult { hr: rc.cast_signed(), ptr: port_guest_mem.GuestMemSys.rd_u64(out_va) }
+    }
+
+    fn session_exists(session: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { m => m.mailbox.has_session(session) }
+    }
+    fn live_session_ids() -> Vec<u64> {
+        std.sync.Shared.with_mutex(sh) { m => m.mailbox.live_sessions() }
+    }
+    fn mailbox_save_draft(session: u64, existing_id: [u8], mail: StoredMail) -> HostSaveResult {
+        std.sync.Shared.with_mutex(sh) { mut m => m.mailbox.save_draft(session, existing_id, mail.clone_mail()) }
+    }
+    fn mailbox_find_next_id(session: u64, filter_type: [u8], seed_id: [u8], unread_only: bool) -> HostFindResult {
+        std.sync.Shared.with_mutex(sh) { m => m.mailbox.find_next(session, filter_type, seed_id, unread_only) }
+    }
+    fn mailbox_get_message(session: u64, msg_id: [u8]) -> HostReadResult {
+        std.sync.Shared.with_mutex(sh) { m => m.mailbox.get_message(session, msg_id) }
+    }
+    fn mailbox_clear_unread(session: u64, msg_id: [u8]) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.mailbox.clear_unread(session, msg_id) }
+    }
+    fn mailbox_delete_id(session: u64, msg_id: [u8]) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.mailbox.delete_id(session, msg_id) }
+    }
+    fn mailbox_budget_info(session: u64, existing_id: [u8]) -> HostBudgetResult {
+        std.sync.Shared.with_mutex(sh) { m => m.mailbox.budget_info(session, existing_id) }
+    }
+    fn mailbox_deliver_fanout(sender: u64, mail: StoredMail, addressed: [AddressedRecipient], targets: [u64]) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.mailbox.deliver_fanout(sender, mail, addressed, targets) }
+    }
+
+    fn now_filetime() -> Option<u64> { std.sync.Shared.with_mutex(sh) { m => .Some(m.now_ft) } }
+    fn get_system_time() -> Option<HostSystemTime> { std.sync.Shared.with_mutex(sh) { m => .Some(m.sys_time) } }
+    fn get_tick_count() -> u32 { std.sync.Shared.with_mutex(sh) { m => m.tick_ms } }
+    fn interrupt_time_100ns() -> u64 { std.sync.Shared.with_mutex(sh) { m => m.intr_100ns } }
+    fn last_input_time_ms() -> Option<u32> { std.sync.Shared.with_mutex(sh) { m => m.last_input_ms } }
+    fn new_guid() -> Option<[u8; 16]> { std.sync.Shared.with_mutex(sh) { m => .Some(m.guid) } }
+    fn current_thread_id() -> u64 { std.sync.Shared.with_mutex(sh) { m => m.tid } }
+    fn get_last_error() -> u32 { std.sync.Shared.with_mutex(sh) { m => m.last_error } }
+    fn set_last_error(code: u32) { std.sync.Shared.with_mutex(sh) { mut m => { m.last_error = code } } }
+    fn acp_to_utf16(bytes: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        .Some(move out)
+    }
+    fn utf16_to_acp(units: [u16]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { out.push((units[i] & 0xFFu16).to_u8()) }
+        .Some(move out)
+    }
+
+    fn sys_alloc_string_byte_len(src_va: u64, len: u32) -> u64 {
+        let n = len.to_u64()
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            buf.push(if src_va != 0u64 { port_guest_mem.GuestMemSys.rd_u8(src_va + i) } else { 0u8 })
+        }
+        std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_bytes(mut m, buf.view_of()) }
+    }
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> u64 {
+        let n = len.to_u64() * 2u64
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            buf.push(if src_va != 0u64 { port_guest_mem.GuestMemSys.rd_u8(src_va + i) } else { 0u8 })
+        }
+        std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_bytes(mut m, buf.view_of()) }
+    }
+    fn sys_free_string(bstr: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let _ = m.bstr_lens.remove(bstr)
+            if m.bstr_raw.remove(bstr) is .Some(raw) { let _ = m.heap_sizes.remove(raw) }
+        } }
+    }
+    fn sys_string_byte_len(bstr: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { m => m.bstr_lens.lookup(bstr) ?? 0u32 }
+    }
+    fn safe_array_access_data(psa: u64) -> HostPtrResult {
+        if psa == 0u64 { return HostPtrResult { hr: E_INVALIDARG, ptr: 0u64 } }
+        let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, locks)
+        let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+        HostPtrResult { hr: S_OK, ptr: data }
+    }
+    fn safe_array_unaccess_data(psa: u64) -> i32 {
+        if psa == 0u64 { return E_INVALIDARG }
+        let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64)
+        if locks > 0u32 { port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, locks - 1u32) }
+        S_OK
+    }
+    fn load_string_a(_h: u64, _id: u32, buf_va: u64, cap: i32) -> i32 {
+        if buf_va == 0u64 || cap <= 1i32 { return 0i32 }
+        std.sync.Shared.with_mutex(sh) { m => {
+            let s = m.str_res_a
+            let max_n = (cap - 1i32).cast_unsigned().to_u64()
+            let n = if s.len() < max_n { s.len() } else { max_n }
+            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u8(buf_va + i, s.byte(i)) }
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + n, 0u8)
+            n.to_u32().cast_signed()
+        } }
+    }
+    fn load_string_w(_h: u64, _id: u32, buf_va: u64, cap: i32) -> i32 {
+        if buf_va == 0u64 || cap <= 1i32 { return 0i32 }
+        std.sync.Shared.with_mutex(sh) { m => {
+            let s = m.str_res_w
+            let max_n = (cap - 1i32).cast_unsigned().to_u64()
+            let n = if s.len() < max_n { s.len() } else { max_n }
+            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(buf_va + i * 2u64, s.byte(i).to_u16()) }
+            port_guest_mem.GuestMemSys.wr_u16(buf_va + n * 2u64, 0u16)
+            n.to_u32().cast_signed()
+        } }
+    }
+
+    fn idle_init(_tid: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.idle_inited = true; true } }
+    }
+    fn idle_deinit() {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.idle_inited = false; m.idle_due = .None } }
+    }
+    fn idle_schedule(_tid: u64, due: Option<u64>) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.idle_due = due } }
+    }
+    fn queue_alive(_tid: u64) -> bool { true }
+    fn queue_is_busy_for_idle() -> bool { std.sync.Shared.with_mutex(sh) { m => m.idle_busy } }
+    fn has_pending_quit() -> bool { false }
+    fn has_pending_end_session() -> bool { false }
+    fn create_notify_window(_wp: u64) -> HostNotifyWindow {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let h = m.next_hwnd
+            m.next_hwnd += 4u64
+            m.notify_hwnds.push(h)
+            HostNotifyWindow { hr: S_OK, hwnd: h, wakeup_msg: MOCK_NOTIFY_MSG }
+        } }
+    }
+    fn destroy_window(hwnd: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let kept: Vec<u64> = []
+            for i in 0u64..m.notify_hwnds.len() {
+                if m.notify_hwnds[i] != hwnd { kept.push(m.notify_hwnds[i]) }
+            }
+            m.notify_hwnds = move kept
+        } }
+    }
+    fn post_thread_notify(_tid: u64, _hwnd: u64, _msg: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.posted_wakeups += 1u64; true } }
+    }
+    fn remove_posted_wakeup(_hwnd: u64, _msg: u32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+
+    fn is_interactive_or_modal_driver() -> bool { std.sync.Shared.with_mutex(sh) { m => m.interactive } }
+    fn is_native_interactive() -> bool { false }
+    fn validate_owner_window(hwnd: u64) -> HostOwnerResult {
+        if hwnd == 0u64 { .None } else { .Invalid(ERROR_INVALID_WINDOW_HANDLE) }
+    }
+    fn output_watch_acquire(addr: u64, len: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let w = m.next_watch
+            m.next_watch += 1u64
+            m.watches.insert(w, (addr, len))
+            w
+        } }
+    }
+    fn output_watch_commit_pair(
+        wi: u64, ia: u64, iv: u64, wc: u64, ca: u64, cv: u32,
+    ) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let a = m.watches.remove(wi)
+            let b = m.watches.remove(wc)
+            if a.is_none() || b.is_none() { return false }
+            port_guest_mem.GuestMemSys.wr_u64(ia, iv)
+            port_guest_mem.GuestMemSys.wr_u32(ca, cv)
+            true
+        } }
+    }
+    fn output_watch_release(w: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { let _ = m.watches.remove(w) } }
+    }
+    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, lp: u64) -> i64 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.dlg_lparam = lp
+            if m.dlg_mode == 1u32 { 2i64 } else { -1i64 }
+        } }
+    }
+    fn end_dialog(_h: u64, result: i64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.dlg_result = result } }
+    }
+    fn get_dlg_item(_h: u64, id: i32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { m => {
+            if id == IDC_ADDRESS_LIST { m.dlg_list_hwnd } else if id == IDOK { 0x5008u64 } else { 0u64 }
+        } }
+    }
+    fn send_dlg_item_message_w(_h: u64, id: i32, msg: u32, wp: u64, _lp: u64) -> i64 {
+        if id != IDC_ADDRESS_LIST { return 0i64 }
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if msg == LB_ADDSTRING {
+                let idx = m.dlg_items.len()
+                m.dlg_items.push(0u64)
+                m.dlg_selected.push(false)
+                return idx.cast_signed()
+            }
+            if msg == LB_SETITEMDATA {
+                if wp < m.dlg_items.len() { m.dlg_items.items[wp] = _lp; return 0i64 }
+                return -1i64
+            }
+            if msg == LB_GETITEMDATA {
+                if wp < m.dlg_items.len() { return m.dlg_items[wp].cast_signed() }
+                return -1i64
+            }
+            if msg == LB_GETCOUNT { return m.dlg_items.len().cast_signed() }
+            if msg == LB_SETSEL {
+                if _lp < m.dlg_selected.len() { m.dlg_selected.items[_lp] = wp != 0u64; return 0i64 }
+                return 0i64
+            }
+            if msg == LB_GETSEL {
+                if wp < m.dlg_selected.len() { return if m.dlg_selected[wp] { 1i64 } else { 0i64 } }
+                return -1i64
+            }
+            0i64
+        } }
+    }
+    fn is_window_enabled(_h: u64) -> bool { true }
+    fn set_focus(h: u64) -> u64 { h }
+    fn window_identity(h: u64) -> u64 { if h != 0u64 { h } else { 0u64 } }
+    fn window_is_visible_live(h: u64, expected_id: u64) -> bool { h != 0u64 && h == expected_id }
+    fn verify_system_listbox(_d: u64, l: u64, expected_id: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { m => {
+            if l == m.dlg_list_hwnd && (expected_id == 0u64 || expected_id == l) { l } else { 0u64 }
+        } }
+    }
+    fn window_is_native_control(h: u64) -> bool { h == 0x5008u64 }
+}
+
+priv fn write_safearray(mut sc: Scratch, elem_sz: u32, count: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let psa = scratch_alloc(mut sc, 48u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u16(psa, 1u16)           // cDims
+    port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, 0u16)   // fFeatures
+    port_guest_mem.GuestMemSys.wr_u32(psa + 4u64, elem_sz)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, 0u32)   // cLocks
+    port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, data_va)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 24u64, count) // rgsabound[0].cElements
+    port_guest_mem.GuestMemSys.wr_u32(psa + 28u64, 0u32)  // lLbound
+    let ppsa = scratch_alloc(mut sc, 8u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(ppsa, psa)
+    ppsa
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, status codes, sorting, and `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+test "status codes and dispatch band constants match Windows SDK" {
+    assert DISPATCH_BASE == 0xFFFF_4000_7B00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_7C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 57u64
+    assert FORWARD_COUNT == 248u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert LOCAL_FIXED_ORDINAL_COUNT == 54u64
+    assert TOTAL_FIXED_ORDINAL_COUNT == 236u64
+    assert EXPORT_DISPATCH_END < VTABLE_BASE
+    assert DISPATCH_END == VTABLE_END
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+
+    assert MAPI_E_NO_SUPPORT.cast_unsigned() == 0x8004_0102u32
+    assert MAPI_E_UNKNOWN_FLAGS.cast_unsigned() == 0x8004_0106u32
+    assert MAPI_E_INVALID_ENTRYID.cast_unsigned() == 0x8004_0107u32
+    assert MAPI_E_INVALID_OBJECT.cast_unsigned() == 0x8004_0108u32
+    assert MAPI_E_OBJECT_CHANGED.cast_unsigned() == 0x8004_0109u32
+    assert MAPI_E_BUSY.cast_unsigned() == 0x8004_010Bu32
+    assert MAPI_E_NOT_ENOUGH_DISK.cast_unsigned() == 0x8004_010Du32
+    assert MAPI_E_NOT_ENOUGH_RESOURCES.cast_unsigned() == 0x8004_010Eu32
+    assert MAPI_E_NOT_FOUND.cast_unsigned() == 0x8004_010Fu32
+    assert MAPI_E_LOGON_FAILED.cast_unsigned() == 0x8004_0111u32
+    assert MAPI_E_USER_CANCEL.cast_unsigned() == 0x8004_0113u32
+    assert MAPI_E_DISK_ERROR.cast_unsigned() == 0x8004_0116u32
+    assert MAPI_E_COMPUTED.cast_unsigned() == 0x8004_0118u32
+    assert MAPI_E_CORRUPT_DATA.cast_unsigned() == 0x8004_011Bu32
+    assert MAPI_E_BAD_VALUE.cast_unsigned() == 0x8004_0301u32
+    assert MAPI_E_INVALID_BOOKMARK.cast_unsigned() == 0x8004_0405u32
+    assert MAPI_E_COLLISION.cast_unsigned() == 0x8004_0604u32
+    assert MAPI_E_NOT_INITIALIZED.cast_unsigned() == 0x8004_0605u32
+    assert MAPI_W_ERRORS_RETURNED.cast_unsigned() == 0x0004_0380u32
+    assert PT_MV_I8 == 0x1014u32
+    assert PT_MV_BINARY == 0x1102u32
+}
+
+test "export tables are strictly sorted and round-trip with VA decoders" {
+    for i in 1u64..MAPI32_EXPORT_COUNT {
+        assert str_lt(MAPI32_EXPORT_NAMES[i - 1u64], MAPI32_EXPORT_NAMES[i])
+    }
+    assert str_lt(MAPISTUB_EXPORT_NAMES[0u64], MAPISTUB_EXPORT_NAMES[1u64])
+    for i in 1u64..MAPISTUB_NAMED_FORWARD_COUNT {
+        assert str_lt(MAPISTUB_FORWARD_NAMES[i - 1u64], MAPISTUB_FORWARD_NAMES[i])
+    }
+    for i in 1u64..WINEMAPI_FORWARD_COUNT {
+        assert str_lt(WINEMAPI_FORWARD_NAMES[i - 1u64], WINEMAPI_FORWARD_NAMES[i])
+    }
+
+    let local_ords: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(dll, name) == .Some(id)
+        let .Some(va) = export_va_by_id(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+        assert export_id_from_va(va + 1u64) == .None
+        assert is_export_va(va) && !is_vtable_va(va) && is_dispatch_va(va)
+        if ordinal_for_id(id).is_some() { local_ords += 1u64 }
+    }
+    assert local_ords == 54u64
+    assert export_id_by_name("MAPI32.DLL", "WrapStoreEntryID@24") == .Some(51u32)
+    assert export_id_by_name("MAPISTUB.DLL", "DllCanUnloadNow") == .Some(54u32)
+    assert export_id_by_name("WINEMAPI.DLL", "MAPIResolveName") == .Some(56u32)
+    assert export_dll_by_id(57u32).is_none()
+    assert export_name_by_id(57u32).is_none()
+    assert export_va_by_id(57u32).is_none()
+    assert ordinal_for_id(56u32).is_none()
+    assert ordinal_for_id(57u32).is_none()
+    assert vtable_slot_from_va(WNDPROC_NOTIFY_VA) == .Some(VT_WNDPROC_NOTIFY.to_u32())
+    assert vtable_slot_from_va(DLGPROC_ADDRESS_VA) == .Some(VT_DLGPROC_ADDRESS.to_u32())
+    assert is_vtable_va(VTABLE_BASE) && is_dispatch_va(VTABLE_BASE) && !is_export_va(VTABLE_BASE)
+    assert !is_dispatch_va(EXPORT_DISPATCH_END) && !is_dispatch_va(DISPATCH_END)
+}
+
+test "register_exports handles 57 fn, 248 fwd, 236 ord, ordinal-only #8, and idempotency" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 57u64
+    assert stats.fwd_added == 248u64
+    assert stats.ord_added == 236u64
+    assert stats.skipped_existing == 0u64
+
+    // Ordinal-only -noname #8: strictly .Ordinal(8), never .Name("#8").
+    assert reg.contains_direct(DLL_MAPISTUB, .Ordinal(8u16))
+    assert !reg.contains_direct(DLL_MAPISTUB, .Name("#8"))
+    assert !reg.contains_direct(DLL_MAPI32, .Name("#8"))
+    reg.register_export(DLL_MAPI32, .Ordinal(8u16), .FnPtr(0xFFFF_4000_7A00_0000u64))
+    let .Ok(res8) = try reg.resolve_detailed(DLL_MAPISTUB, .Ordinal(8u16)) else { assert false; return }
+    assert res8.hops == 1u64 && res8.target == .FnPtr(0xFFFF_4000_7A00_0000u64)
+
+    // mapistub local FnPtrs and forwards.
+    let .Ok(r_can) = try reg.resolve_detailed(DLL_MAPISTUB, .Name("DllCanUnloadNow")) else { assert false; return }
+    assert r_can.hops == 0u64 && r_can.target == .FnPtr(DISPATCH_BASE + 54u64 * 16u64)
+    let .Ok(r_wrap) = try reg.resolve_detailed(DLL_MAPISTUB, .Ordinal(73u16)) else { assert false; return }
+    assert r_wrap.hops == 1u64 && r_wrap.target == .FnPtr(DISPATCH_BASE + 51u64 * 16u64)
+    assert !reg.contains_direct(DLL_MAPISTUB, .Name("HrDispatchNotifications"))
+    assert reg.contains_direct(DLL_MAPISTUB, .Name("HrThisThreadAdviseSink"))
+
+    // winemapi local MAPIResolveName and forwarded MAPISaveMail.
+    let .Ok(r_wres) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPIResolveName")) else { assert false; return }
+    assert r_wres.hops == 0u64 && r_wres.target == .FnPtr(DISPATCH_BASE + 56u64 * 16u64)
+    let .Ok(r_wsave) = try reg.resolve_detailed(DLL_WINEMAPI, .Name("MAPISaveMail")) else { assert false; return }
+    assert r_wsave.hops == 1u64 && r_wsave.target == .FnPtr(DISPATCH_BASE + 32u64 * 16u64)
+
+    // Idempotent second call skips all 540 direct keys.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64 && stats2.fwd_added == 0u64 && stats2.ord_added == 0u64
+    assert stats2.skipped_existing == 540u64
+
+    // WineStub upgrade and existing FnPtr preservation.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_MAPI32, .Name("CchOfEncoding@4"), .WineStub { module: DLL_MAPI32.clone(), key: .Name("CchOfEncoding@4"), syscall: false })
+    reg2.register_export(DLL_MAPI32, .Name("MapStorageSCode@4"), .FnPtr(0x1234_5678u64))
+    let stats3 = register_exports(mut reg2)
+    assert stats3.fn_added == 56u64 && stats3.skipped_existing == 1u64
+    let .Ok(up) = try reg2.resolve_detailed(DLL_MAPI32, .Name("CchOfEncoding@4")) else { assert false; return }
+    assert up.target == .FnPtr(DISPATCH_BASE + 9u64 * 16u64)
+    let .Ok(kept) = try reg2.resolve_detailed(DLL_MAPI32, .Name("MapStorageSCode@4")) else { assert false; return }
+    assert kept.target == .FnPtr(0x1234_5678u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lifecycle, fail-closed `Unavailable`, and pure exports
+// ---------------------------------------------------------------------------
+
+test "state lifecycle, sealed vtable page, and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+    assert (try Mapi32ExtState.with_dispatch_base(0u64, 16u64)) is .Err(.NullDispatchBase)
+    assert (try Mapi32ExtState.with_dispatch_base(DISPATCH_BASE, 0u64)) is .Err(.ZeroDispatchStride)
+    assert (try Mapi32ExtState.with_dispatch_base(std.u64.MAX, 16u64)) is .Err(.DispatchOverflow)
+
+    let st = match try new() {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    assert !st.is_destroyed()
+    assert data_exports(st).is_empty()
+    assert st.live_object_count() == 0u64
+    assert port_guest_mem.GuestMemSys.rd_u64(st.static_page_va) == VTABLE_BASE
+    assert port_guest_mem.GuestMemSys.rd_u64(st.static_page_va + VT_WNDPROC_NOTIFY * 8u64) == WNDPROC_NOTIFY_VA
+
+    let r = dispatch_by_name(mut st, DLL_MAPI32, "CchOfEncoding@4", Win64Args { rcx: 5u64 })
+    assert r == .Some(9u64)
+    let rc_can = dispatch_by_name(mut st, DLL_MAPISTUB, "DllCanUnloadNow", Win64Args {})
+    assert rc_can == .Some(0u64)
+
+    st.destroy()
+    assert st.is_destroyed()
+    assert dispatch_va(mut st, DISPATCH_BASE + 9u64 * 16u64, Win64Args { rcx: 5u64 }).is_none()
+    st.destroy()
+    assert st.is_destroyed()
+    }
+}
+
+test "default Unavailable host fails closed without corrupting outputs" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(4u64)
+    defer scratch_free(mut sc)
+    let st = match try new() {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    defer st.destroy()
+
+    let out_sz = scratch_alloc(mut sc, 4u64, 1u64)
+    let out_ptr = scratch_alloc(mut sc, 8u64, 1u64)
+    port_guest_mem.GuestMemSys.wr_u32(out_sz, 0xCAFE_BABEu32)
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, 0xDEAD_BEEF_1234_5678u64)
+
+    // ScCreateConversationIndex
+    let r_ci = dispatch_by_name(mut st, DLL_MAPI32, "ScCreateConversationIndex@16", Win64Args { rcx: 0u64, rdx: 0u64, r8: out_sz, r9: out_ptr })
+    assert r_ci == .Some(MAPI_E_NOT_ENOUGH_MEMORY.cast_unsigned().to_u64()) || r_ci == .Some(MAPI_E_CALL_FAILED.cast_unsigned().to_u64())
+    assert port_guest_mem.GuestMemSys.rd_u32(out_sz) == 0xCAFE_BABEu32
+    assert port_guest_mem.GuestMemSys.rd_u64(out_ptr) == 0xDEAD_BEEF_1234_5678u64
+
+    // WrapStoreEntryID
+    let dll_name = scratch_cstr(mut sc, "pst.dll")
+    let inner = scratch_bytes(mut sc, [1u8, 2u8, 3u8, 4u8])
+    let a_wrap = scratch_args(mut sc, 0u64, dll_name, 4u64, inner, [out_sz, out_ptr])
+    let r_wrap = dispatch_by_name(mut st, DLL_MAPI32, "WrapStoreEntryID@24", a_wrap)
+    assert r_wrap != .Some(0u64)
+
+    // MAPIInitIdle, HrThisThreadAdviseSink, HrDispatchNotifications, ScMAPIXFromSMAPI
+    assert dispatch_by_name(mut st, DLL_MAPI32, "MAPIInitIdle@4", Win64Args {}) == .Some(1u64)
+    let r_disp = dispatch_by_name(mut st, DLL_MAPI32, "HrDispatchNotifications@4", Win64Args {})
+    assert r_disp == .Some(MAPI_E_NOT_INITIALIZED.cast_unsigned().to_u64())
+    let r_sm = dispatch_by_name(mut st, DLL_MAPI32, "ScMAPIXFromSMAPI", Win64Args { rcx: 1u64, r9: out_ptr })
+    assert r_sm != .Some(0u64)
+    }
+}
+
+test "pure codecs, arithmetic, storage scode, mapistub, and validators" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(4u64)
+    defer scratch_free(mut sc)
+    provide { Mapi32ExtHost.Unavailable } {
+        // CchOfEncoding / EncodeID / FDecodeID (45-byte-chunk uuencode codec)
+        assert op_cch_of_encoding(0u32) == 2u32
+        assert op_cch_of_encoding(3u32) == 6u32
+        assert op_cch_of_encoding(5u32) == 9u32
+        let src = scratch_bytes(mut sc, [0x0Au8, 0xBCu8, 0xFFu8])
+        let enc_buf = scratch_alloc(mut sc, 16u64, 1u64)
+        op_encode_id(src, 3u32, enc_buf)
+        assert port_guest_mem.GuestMemSys.rd_u8(enc_buf) == 0x23u8 // '#' = uu_enc(3)
+        let dst = scratch_alloc(mut sc, 8u64, 1u64)
+        let pcb = scratch_alloc(mut sc, 4u64, 1u64)
+        assert op_fdecode_id(enc_buf, dst, pcb) == TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(pcb) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u8(dst) == 0x0Au8
+        assert port_guest_mem.GuestMemSys.rd_u8(dst + 1u64) == 0xBCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(dst + 2u64) == 0xFFu8
+        let bad_ch = scratch_bytes(mut sc, [0x7Fu8, 0u8])
+        assert op_fdecode_id(bad_ch, dst, pcb) == FALSE
+
+        // FtDivFtBogus (upper 64 bits of u128 product with retail 32-bit half-shift)
+        assert op_ft_div_ft_bogus(0x1_0000_0000u64, 0x3_0000_0000u64, 0u32) == 3u64
+        assert op_ft_div_ft_bogus(0x8000_0000_0000_0000u64, 4u64, 1u32) == 1u64
+        assert op_ft_div_ft_bogus(100u64, 25u64, 0u32) == 0u64
+
+        // MapStorageSCode & mapistub DllGetClassObject
+        assert op_map_storage_scode(0i32) == 0i32
+        assert op_map_storage_scode(-0x7FFC_FFFEi32) == MAPI_E_NOT_FOUND
+        assert op_map_storage_scode(-0x7FFC_FFFBi32) == MAPI_E_NO_ACCESS
+        let ppv = scratch_alloc(mut sc, 8u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(ppv, 0x9999u64)
+        assert op_mapistub_dll_get_class_object(0u64, 0u64, ppv) == CLASS_E_CLASSNOTAVAILABLE
+        assert port_guest_mem.GuestMemSys.rd_u64(ppv) == 0u64
+        assert op_mapistub_dll_can_unload_now() == S_OK
+
+        // FBadRglpNameID
+        assert op_fbad_rglp_name_id(0u64, 1u32) == TRUE
+        let guid_va = scratch_alloc(mut sc, 16u64, 1u64)
+        let nid = scratch_alloc(mut sc, MAPINAMEID_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(nid, guid_va)
+        port_guest_mem.GuestMemSys.wr_u32(nid + 8u64, MNID_ID)
+        let nid_arr = scratch_alloc(mut sc, 8u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(nid_arr, nid)
+        assert op_fbad_rglp_name_id(nid_arr, 1u32) == FALSE
+        port_guest_mem.GuestMemSys.wr_u32(nid + 8u64, 99u32)
+        assert op_fbad_rglp_name_id(nid_arr, 1u32) == TRUE
+
+        // FBadSortOrderSet
+        let sos = scratch_alloc(mut sc, 32u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(sos, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 12u64, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 16u64, 0u32)
+        assert op_fbad_sort_order_set(sos) == 0u32
+        port_guest_mem.GuestMemSys.wr_u32(sos + 12u64, 0x3000_000Au32) // PT_ERROR invalid
+        assert op_fbad_sort_order_set(sos) == 1u32
+
+        // FBadRestriction cycle detection (RES_AND self-cycle)
+        let r0 = scratch_alloc(mut sc, RESTRICTION_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(r0, 0u32) // RES_AND
+        port_guest_mem.GuestMemSys.wr_u32(r0 + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(r0 + 16u64, r0)
+        assert op_fbad_restriction(r0) == 1u32
+        // Valid RES_EXIST
+        let re = scratch_alloc(mut sc, RESTRICTION_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(re, 8u32)
+        port_guest_mem.GuestMemSys.wr_u32(re + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(re + 12u64, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(re + 16u64, 0u32)
+        assert op_fbad_restriction(re) == 0u32
+
+        // ScCountNotifications / ScCopyNotifications / ScRelocNotifications (fnevObjectCreated = 4)
+        let notif = scratch_alloc(mut sc, NOTIF_RECORD_SIZE, 8u64)
+        let eid = scratch_bytes(mut sc, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+        port_guest_mem.GuestMemSys.wr_u32(notif, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(notif + 8u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(notif + 16u64, eid)
+        let n_sz = scratch_alloc(mut sc, 4u64, 1u64)
+        assert op_sc_count_notifications(1i32, notif, n_sz) == S_OK
+        let need = port_guest_mem.GuestMemSys.rd_u32(n_sz)
+        assert need >= NOTIF_RECORD_SIZE.to_u32() + 4u32
+        let copy_buf = scratch_alloc(mut sc, need.to_u64(), 8u64)
+        assert op_sc_copy_notifications(1i32, notif, copy_buf, n_sz) == S_OK
+        let copied_eid = port_guest_mem.GuestMemSys.rd_u64(copy_buf + 16u64)
+        assert copied_eid != eid && copied_eid >= copy_buf && copied_eid < copy_buf + need.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u8(copied_eid + 3u64) == 0x44u8
+        let reloc_buf = scratch_alloc(mut sc, need.to_u64(), 8u64)
+        for i in 0u64..need.to_u64() {
+            port_guest_mem.GuestMemSys.wr_u8(reloc_buf + i, port_guest_mem.GuestMemSys.rd_u8(copy_buf + i))
+        }
+        assert op_sc_reloc_notifications(1i32, reloc_buf, copy_buf, reloc_buf, n_sz) == S_OK
+        let rel_eid = port_guest_mem.GuestMemSys.rd_u64(reloc_buf + 16u64)
+        assert rel_eid == reloc_buf + (copied_eid - copy_buf)
+    }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stateful `MockHost` tests: simple_ops, UNKOBJ, tables, sessions
+// ---------------------------------------------------------------------------
+
+test "conversation index, wrap store entry id, winemapi resolve, and UNKOBJ" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(8u64)
+    defer scratch_free(mut sc)
+    let sh = std.sync.Shared.new_mutex(mock_new())
+    defer destroy_mock(move sh)
+    let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    provide { MockHost(sh.share()) } {
+        defer st.destroy_with_host()
+
+        // ScCreateConversationIndex: root (22 bytes) + child (27 bytes)
+        let sz_va = scratch_alloc(mut sc, 4u64, 1u64)
+        let p_va = scratch_alloc(mut sc, 8u64, 1u64)
+        assert op_sc_create_conversation_index(mut st, 0u32, 0u64, sz_va, p_va) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 22u32
+        let root_ci = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        assert port_guest_mem.GuestMemSys.rd_u8(root_ci) == 1u8
+        assert op_sc_create_conversation_index(mut st, 22u32, root_ci, sz_va, p_va) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 27u32
+        let child_ci = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        assert port_guest_mem.GuestMemSys.rd_u8(child_ci + 21u64) == 16u8
+
+        // WrapStoreEntryID (ANSI EMSMDB.DLL + public store entry ID, plus non-EMSMDB rejection)
+        let dll_bad = scratch_cstr(mut sc, "mspst32.dll")
+        let pub_eid = scratch_alloc(mut sc, 26u64, 1u64)
+        port_guest_mem.GuestMemSys.write_from(pub_eid + 4u64, STORE_PUBLIC_UID, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(pub_eid + 20u64, 6u32)
+        port_guest_mem.GuestMemSys.wr_u8(pub_eid + 24u64, 83u8)
+        port_guest_mem.GuestMemSys.wr_u8(pub_eid + 25u64, 0u8)
+        assert op_wrap_store_entry_id(0u32, dll_bad, 26u32, pub_eid, sz_va, p_va) == MAPI_E_NO_SUPPORT
+        let dll_va = scratch_cstr(mut sc, "emsmdb.dll")
+        assert op_wrap_store_entry_id(0u32, dll_va, 26u32, pub_eid, sz_va, p_va) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 36u32 + 26u32
+
+        // winemapi!MAPIResolveName preserves raw non-UTF-8 byte 0x8B and whitespace
+        let raw_name = scratch_bytes(mut sc, [32u8, 65u8, 0x8Bu8, 32u8, 0u8])
+        assert op_winemapi_resolve_name(1u64, 0u64, raw_name, 0u32, 0u32, p_va) == SUCCESS_SUCCESS
+        let rec = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        let np = port_guest_mem.GuestMemSys.rd_u64(rec + 8u64)
+        let ap = port_guest_mem.GuestMemSys.rd_u64(rec + 16u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(np + 2u64) == 0x8Bu8
+        assert port_guest_mem.GuestMemSys.rd_u8(ap) == 83u8 && port_guest_mem.GuestMemSys.rd_u8(ap + 5u64) == 32u8
+        assert port_guest_mem.GuestMemSys.rd_u8(ap + 7u64) == 0x8Bu8
+        let empty_name = scratch_bytes(mut sc, [0u8])
+        assert op_winemapi_resolve_name(1u64, 0u64, empty_name, 0u32, 0u32, p_va) == MAPI_E_FAILURE
+
+        // UNKOBJ_* allocator + CO allocator + SzFromIdsAlloc
+        let unkinst = scratch_alloc(mut sc, 64u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(unkinst + UNKINST_ALLOC_OFF, MOCK_FN_ALLOC)
+        port_guest_mem.GuestMemSys.wr_u64(unkinst + UNKINST_ALLOC_MORE_OFF, MOCK_FN_MORE)
+        port_guest_mem.GuestMemSys.wr_u64(unkinst + UNKINST_FREE_OFF, MOCK_FN_FREE)
+        port_guest_mem.GuestMemSys.wr_u64(unkinst + UNKINST_HINST_OFF, 0x1000_0000u64)
+        let unk = scratch_alloc(mut sc, 0x80u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(unk + UNKOBJ_UNKINST_OFF, unkinst)
+        port_guest_mem.GuestMemSys.wr_u64(unk + UNKOBJ_HEAP_OFF, MOCK_PROC_HEAP)
+        assert op_unkobj_sc_allocate(mut st, unk, 32u32, p_va) == S_OK
+        let b1 = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        assert b1 != 0u64
+        let p2_va = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_unkobj_sc_allocate_more(mut st, unk, 16u32, b1, p2_va) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(p2_va) != 0u64
+        op_unkobj_free(st, unk, b1)
+
+        assert op_unkobj_sc_co_allocate(unk, 8u32, p_va) == S_OK
+        let co1 = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        port_guest_mem.GuestMemSys.wr_u32(co1, 0x1122_3344u32)
+        assert op_unkobj_sc_co_reallocate(unk, 64u32, p_va) == S_OK
+        let co2 = port_guest_mem.GuestMemSys.rd_u64(p_va)
+        assert port_guest_mem.GuestMemSys.rd_u32(co2) == 0x1122_3344u32
+        op_unkobj_co_free(unk, co2)
+
+        assert op_unkobj_sc_sz_from_ids_alloc(mut st, unk, 100u32, 0u32, 64u32, p_va) == S_OK
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(p_va)) == "Hello"
+    }
+    }
+}
+
+test "ITableData, IMAPITable sorting/bookmarks/query, and IMAPISession" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(8u64)
+    defer scratch_free(mut sc)
+    let sh = std.sync.Shared.new_mutex(mock_new())
+    defer destroy_mock(move sh)
+    let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    provide { MockHost(sh.share()) } {
+        defer st.destroy_with_host()
+
+        // CreateTable with PR_ROWID key and PR_DISPLAY_NAME_A
+        let cols = scratch_alloc(mut sc, 12u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(cols, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(cols + 4u64, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(cols + 8u64, PR_DISPLAY_NAME_A)
+        let td_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_create_table(mut st, 0u64, MOCK_FN_ALLOC, MOCK_FN_MORE, MOCK_FN_FREE, 0u64, TBLTYPE_DYNAMIC, PR_ROWID, cols, td_out) == S_OK
+        let td = port_guest_mem.GuestMemSys.rd_u64(td_out)
+        assert td != 0u64
+
+        // Insert two rows: id=2 "Beta", id=1 "Alpha"
+        let s_beta = scratch_cstr(mut sc, "Beta")
+        let s_alpha = scratch_cstr(mut sc, "Alpha")
+        let p_arr1 = scratch_alloc(mut sc, 2u64 * SPROP_VALUE_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr1, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr1 + 8u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr1 + 24u64, PR_DISPLAY_NAME_A)
+        port_guest_mem.GuestMemSys.wr_u64(p_arr1 + 32u64, s_beta)
+        let row1 = scratch_alloc(mut sc, SROW_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(row1 + 4u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(row1 + 8u64, p_arr1)
+        assert dispatch_vtable_slot(mut st, 4u32, Win64Args { rcx: td, rdx: row1 }) == .Some(0u64) // HrModifyRow
+
+        let p_arr2 = scratch_alloc(mut sc, 2u64 * SPROP_VALUE_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr2, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr2 + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_arr2 + 24u64, PR_DISPLAY_NAME_A)
+        port_guest_mem.GuestMemSys.wr_u64(p_arr2 + 32u64, s_alpha)
+        let row2 = scratch_alloc(mut sc, SROW_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(row2 + 4u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(row2 + 8u64, p_arr2)
+        assert dispatch_vtable_slot(mut st, 4u32, Win64Args { rcx: td, rdx: row2 }) == .Some(0u64)
+
+        // HrGetView (slot 3) with sort ascending by PR_ROWID
+        let sos = scratch_alloc(mut sc, 20u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(sos, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 12u64, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(sos + 16u64, 0u32)
+        let view_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let a_gv = scratch_args(mut sc, td, sos, 0u64, 0u64, [view_out])
+        assert dispatch_vtable_slot(mut st, 3u32, a_gv) == .Some(0u64)
+        let vw = port_guest_mem.GuestMemSys.rd_u64(view_out)
+
+        // IMAPITable::GetRowCount (slot 12 + 9 = 21)
+        let cnt_out = scratch_alloc(mut sc, 4u64, 4u64)
+        assert dispatch_vtable_slot(mut st, (VT_TABLE_VIEW_BASE + 9u64).to_u32(), Win64Args { rcx: vw, rdx: 0u64, r8: cnt_out }) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_out) == 2u32
+
+        // IMAPITable::QueryRows (slot 12 + 19 = 31) -> first row is id=1 "Alpha"
+        let rs_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert dispatch_vtable_slot(mut st, (VT_TABLE_VIEW_BASE + 19u64).to_u32(), Win64Args { rcx: vw, rdx: 2u64, r8: 0u64, r9: rs_out }) == .Some(0u64)
+        let rs = port_guest_mem.GuestMemSys.rd_u64(rs_out)
+        assert port_guest_mem.GuestMemSys.rd_u32(rs) == 2u32
+        let first_props = port_guest_mem.GuestMemSys.rd_u64(rs + 16u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(first_props + 8u64) == 1u32
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(first_props + 32u64)) == "Alpha"
+
+        // Release view & table
+        let _ = dispatch_vtable_slot(mut st, (VT_TABLE_VIEW_BASE + 2u64).to_u32(), Win64Args { rcx: vw })
+        let _ = dispatch_vtable_slot(mut st, 2u32, Win64Args { rcx: td })
+
+        // ScMAPIXFromSMAPI -> IMAPISession::CompareEntryIDs (slot 10)
+        std.sync.Shared.with_mutex(sh) { mut m => m.mailbox.open_session(42u64) }
+        let sess_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_sc_mapix_from_smapi(mut st, 42u64, 0u32, 0u64, sess_out) == S_OK
+        let sess = port_guest_mem.GuestMemSys.rd_u64(sess_out)
+        assert sess != 0u64
+        let e1 = make_local_entry_id(1u32, 42u64)
+        let e1_va = scratch_bytes(mut sc, e1)
+        let cmp_out = scratch_alloc(mut sc, 4u64, 4u64)
+        let a_cmp = scratch_args(mut sc, sess, 28u64, e1_va, 28u64, [e1_va, 0u64, cmp_out])
+        assert dispatch_vtable_slot(mut st, (VT_SESSION_BASE + 10u64).to_u32(), a_cmp) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(cmp_out) == 1u32
+        let _ = dispatch_vtable_slot(mut st, (VT_SESSION_BASE + 2u64).to_u32(), Win64Args { rcx: sess })
+        // ScMAPIXFromCMC (same session 42) + BuildDisplayTable invalid-page guard + ValidateParameters
+        assert op_sc_mapix_from_cmc(mut st, 42u32, 0u32, 0u64, sess_out) == S_OK
+        let _ = dispatch_vtable_slot(mut st, (VT_SESSION_BASE + 2u64).to_u32(), Win64Args { rcx: port_guest_mem.GuestMemSys.rd_u64(sess_out) })
+        let dt_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_build_display_table(mut st, MOCK_FN_ALLOC, MOCK_FN_MORE, MOCK_FN_FREE, 0u64, 0u64, 0u32, 0u64, 0u32, dt_out, 0u64) == E_INVALIDARG
+        assert op_validate_parameters(st, 999u32, 0u64) == MAPI_E_INVALID_PARAMETER
+        assert op_cpp_validate_parameters(st, 999u32, 0u64) == MAPI_E_INVALID_PARAMETER
+    }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. IMessage on IStorage, idle engine, threaded advise sink, mailbox, BMAPI
+// ---------------------------------------------------------------------------
+
+test "IMessage on IStorage, idle scheduler, and threaded advise sink" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(8u64)
+    defer scratch_free(mut sc)
+    let sh = std.sync.Shared.new_mutex(mock_new())
+    defer destroy_mock(move sh)
+    let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    provide { MockHost(sh.share()) } {
+        defer st.destroy_with_host()
+
+        // OpenIMsgSession -> OpenIMsgOnIStg -> SetProps -> GetProps -> SetAttrib/GetAttrib -> CloseIMsgSession
+        let stg = std.sync.Shared.with_mutex(sh) { mut m => mock_make_storage_obj(mut m) }
+        let msess_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_open_imsg_session(mut st, stg, 0u32, msess_out) == S_OK
+        let msess = port_guest_mem.GuestMemSys.rd_u64(msess_out)
+        let msg_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let a_open = scratch_args(mut sc, msess, MOCK_FN_ALLOC, MOCK_FN_MORE, MOCK_FN_FREE, [stg, 0u64, stg, 0u64, 0u64, 0u64, msg_out])
+        assert op_open_imsg_on_istg(mut st, a_open) == S_OK
+        let msg = port_guest_mem.GuestMemSys.rd_u64(msg_out)
+
+        let pv = scratch_alloc(mut sc, SPROP_VALUE_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(pv, PR_ROWID)
+        port_guest_mem.GuestMemSys.wr_u32(pv + 8u64, 777u32)
+        // IMessage::SetProps (slot 38 + 8 = 46)
+        assert dispatch_vtable_slot(mut st, (VT_MESSAGE_BASE + 8u64).to_u32(), Win64Args { rcx: msg, rdx: 1u64, r8: pv, r9: 0u64 }) == .Some(0u64)
+        // SetAttribIMsgOnIStg / GetAttribIMsgOnIStg
+        let tags = scratch_alloc(mut sc, 8u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(tags, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(tags + 4u64, PR_ROWID)
+        let attr_in = scratch_alloc(mut sc, 8u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(attr_in, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(attr_in + 4u64, 5u32)
+        assert op_set_attrib_imsg_on_istg(mut st, msg, tags, attr_in, 0u64) == S_OK
+        let attr_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_get_attrib_imsg_on_istg(mut st, msg, tags, attr_out) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(port_guest_mem.GuestMemSys.rd_u64(attr_out) + 4u64) == 5u32
+        op_close_imsg_session(mut st, msess)
+
+        // Idle scheduler: register two FIROINTERVAL routines with different priorities
+        assert op_mapi_init_idle(mut st, 0u64) == S_OK
+        let ftg1 = op_ftg_register_idle_routine(mut st, MOCK_FN_IDLE_1, 11u64, 1i16, 10u32, FIROINTERVAL)
+        let ftg2 = op_ftg_register_idle_routine(mut st, MOCK_FN_IDLE_2, 22u64, 5i16, 10u32, FIROINTERVAL)
+        assert ftg1 != 0u64 && ftg2 != 0u64
+        std.sync.Shared.with_mutex(sh) { mut m => { m.intr_100ns += 2_000_000u64 } }
+        let _ = dispatch_idle_tick(mut st)
+        let _ = dispatch_idle_tick(mut st)
+        let calls = std.sync.Shared.with_mutex(sh) { m => m.idle_calls.clone() }
+        assert calls.len() == 2u64 && calls[0u64] == 22u64 && calls[1u64] == 11u64
+        op_deregister_idle_routine(mut st, ftg1)
+        op_deregister_idle_routine(mut st, ftg2)
+        op_mapi_deinit_idle(mut st)
+
+        // Threaded advise sink: wrap -> OnNotify -> HrDispatchNotifications -> on_mapi_uninitialize_last
+        let inner = std.sync.Shared.with_mutex(sh) { mut m => mock_make_advise_obj(mut m) }
+        let wrap_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_hr_this_thread_advise_sink(mut st, inner, wrap_out) == S_OK
+        let wrap = port_guest_mem.GuestMemSys.rd_u64(wrap_out)
+        let notif = scratch_alloc(mut sc, NOTIF_RECORD_SIZE, 8u64)
+        let eid = scratch_bytes(mut sc, [1u8, 2u8, 3u8])
+        port_guest_mem.GuestMemSys.wr_u32(notif, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(notif + 8u64, 3u32)
+        port_guest_mem.GuestMemSys.wr_u64(notif + 16u64, eid)
+        // IMAPIAdviseSink::OnNotify (slot 82 + 3 = 85)
+        assert dispatch_vtable_slot(mut st, (VT_ADVISE_WRAP_BASE + 3u64).to_u32(), Win64Args { rcx: wrap, rdx: 1u64, r8: notif }) == .Some(0u64)
+        assert std.sync.Shared.with_mutex(sh) { m => m.advise_notifies } == 0u64
+        assert op_hr_dispatch_notifications(mut st, 0u32) == S_OK
+        assert std.sync.Shared.with_mutex(sh) { m => m.advise_notifies == 1u64 && m.advise_last_count == 1u32 && m.advise_last_eid_len == 3u32 }
+        on_mapi_uninitialize_last(mut st)
+        assert std.sync.Shared.with_mutex(sh) { m => m.notify_hwnds.is_empty() }
+    }
+    }
+}
+
+test "MAPISaveMail/FindNext/ReadMail and BMAPI end-to-end" {
+    provide { port_guest_mem.GuestMemSys } {
+    let sc = scratch_new(8u64)
+    defer scratch_free(mut sc)
+    let sh = std.sync.Shared.new_mutex(mock_new())
+    defer destroy_mock(move sh)
+    std.sync.Shared.with_mutex(sh) { mut m => { m.mailbox.open_session(1u64); m.mailbox.open_session(2u64) } }
+    let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    provide { MockHost(sh.share()) } {
+        defer st.destroy_with_host()
+
+        // Simple MAPI save/find/read
+        let subj = scratch_cstr(mut sc, "Hi")
+        let note = scratch_cstr(mut sc, "Body")
+        let m_va = scratch_alloc(mut sc, MAPI_MESSAGE_SIZE, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(m_va + 8u64, subj)
+        port_guest_mem.GuestMemSys.wr_u64(m_va + 16u64, note)
+        port_guest_mem.GuestMemSys.wr_u32(m_va + 48u64, 1u32) // MAPI_UNREAD
+        let id_buf = scratch_alloc(mut sc, 64u64, 1u64)
+        assert op_mapi_save_mail(1u64, 0u64, m_va, 0u32, 0u32, id_buf) == SUCCESS_SUCCESS
+        let found_id = scratch_alloc(mut sc, 64u64, 1u64)
+        assert op_mapi_find_next(1u64, 0u64, 0u64, 0u64, 2u32, 0u32, found_id) == SUCCESS_SUCCESS // MAPI_UNREAD_ONLY
+        let read_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_mapi_read_mail(1u64, 0u64, found_id, 0u32, 0u32, read_out) == SUCCESS_SUCCESS
+        let rmsg = port_guest_mem.GuestMemSys.rd_u64(read_out)
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(rmsg + 8u64)) == "Hi"
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(rmsg + 16u64)) == "Body"
+
+        // BMAPISaveMail -> BMAPIFindNext -> BMAPIReadMail -> BMAPIGetReadMail
+        let vb_msg = scratch_alloc(mut sc, VB_MESSAGE_SIZE, 8u64)
+        let b_subj = std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_bytes(mut m, [86u8, 66u8]) } // "VB"
+        let b_note = std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_bytes(mut m, [79u8, 75u8]) } // "OK"
+        port_guest_mem.GuestMemSys.wr_u64(vb_msg + 8u64, b_subj)
+        port_guest_mem.GuestMemSys.wr_u64(vb_msg + 16u64, b_note)
+        let pp_id = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_bmapi_save_mail(mut st, 1u64, 0u32, vb_msg, 0u64, 0u64, 0u32, 0u32, pp_id) == SUCCESS_SUCCESS
+        let saved_bstr = port_guest_mem.GuestMemSys.rd_u64(pp_id)
+        assert saved_bstr != 0u64
+
+        let p_handle = scratch_alloc(mut sc, 8u64, 8u64)
+        let p_nr = scratch_alloc(mut sc, 4u64, 4u64)
+        let p_nf = scratch_alloc(mut sc, 4u64, 4u64)
+        assert op_bmapi_read_mail(mut st, p_handle, p_nr, p_nf, 1u64, 0u32, pp_id, 0u32, 0u32) == SUCCESS_SUCCESS
+        assert st.live_read_handle_count() == 1u64
+        let h_read = port_guest_mem.GuestMemSys.rd_u64(p_handle).to_u32()
+        let out_vb = scratch_alloc(mut sc, VB_MESSAGE_SIZE, 8u64)
+        assert op_bmapi_get_read_mail(mut st, h_read, out_vb, 0u64, 0u64, 0u64) == SUCCESS_SUCCESS
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(out_vb + 8u64)) == "VB"
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(out_vb + 16u64)) == "OK"
+        assert st.live_read_handle_count() == 0u64
+
+        // BMAPIFindNext finds saved message
+        let pp_found = scratch_alloc(mut sc, 8u64, 8u64)
+        assert op_bmapi_find_next(mut st, 1u64, 0u32, 0u64, 0u64, 0u32, 0u32, pp_found) == SUCCESS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_found) != 0u64
+
+        // BMAPIResolveName populates VB_RECIP (takes BSTR directly)
+        let b_alice = std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_str(mut m, "alice") }
+        let out_rec = scratch_alloc(mut sc, VB_RECIP_SIZE, 8u64)
+        assert op_bmapi_resolve_name(mut st, 1u64, 0u32, b_alice, 0u32, 0u32, out_rec) == SUCCESS_SUCCESS
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(out_rec + 8u64)) == "alice"
+        assert read_cstr_test(port_guest_mem.GuestMemSys.rd_u64(out_rec + 16u64)) == "SMTP:alice"
+
+        // BMAPISendMail validation (invalid session / unsupported flags / reserved)
+        assert op_bmapi_send_mail(0x1_0000_0000u64, 0u32, 0u64, 0u64, 0u64, 0u32, 0u32) == MAPI_E_INVALID_SESSION
+        assert op_bmapi_send_mail(1u64, 0u32, 0u64, 0u64, 0u64, 1u32, 0u32) == MAPI_E_NOT_SUPPORTED
+        assert op_bmapi_send_mail(1u64, 0u32, 0u64, 0u64, 0u64, 0u32, 1u32) == MAPI_E_FAILURE
+
+        // BMAPIAddress headless fail-closed -> MAPI_E_NOT_SUPPORTED + ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+        let p_info = scratch_alloc(mut sc, 8u64, 8u64)
+        let p_cnt = scratch_alloc(mut sc, 4u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cnt, 0u32)
+        let b_cap = std.sync.Shared.with_mutex(sh) { mut m => mock_bstr_alloc_str(mut m, "Pick") }
+        let pb_lbl = mock_bstr_ptr(mut sc, 0u64)
+        let a_addr = scratch_args(mut sc, p_info, 1u64, 0u64, mock_bstr_ptr(mut sc, b_cap), [1u64, pb_lbl, p_cnt, 0u64, 0u64, 0u64])
+        assert op_bmapi_address(mut st, a_addr) == MAPI_E_NOT_SUPPORTED
+        assert std.sync.Shared.with_mutex(sh) { m => m.last_error } == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+
+        // BMAPIGetAddress with cRecipients == 0 is a no-op; invalid handle with cRecipients > 0 fails
+        assert op_bmapi_get_address(mut st, 0x8000_0001u32, 0u32, 0u64) == SUCCESS_SUCCESS
+        let rec_arr = scratch_alloc(mut sc, VB_RECIP_SIZE, 8u64)
+        let ppsa_rec = write_safearray(mut sc, VB_RECIP_SIZE.to_u32(), 1u32, rec_arr)
+        assert op_bmapi_get_address(mut st, 0x8000_0001u32, 1u32, ppsa_rec) == MAPI_E_INVALID_RECIPS
+    }
+    }
+}

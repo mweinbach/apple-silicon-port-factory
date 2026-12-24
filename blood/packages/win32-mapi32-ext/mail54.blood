@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/mail54.rs.
+// Guest-local MAPI parameter validation (`__ValidateParameters@8`,
+// `__CPPValidateParameters@8`, `HrValidateParameters@8`).
+// Derived from Windows SDK `mapival.h` (`METHODS` 0..=137) and Wine 12.0-rc2
+// dlls/{mapi32,mapistub}/*.spec. Copyright 1998 Justin Bradford, 2004 Jon
+// Griffiths, 2009 Owen Rudge for CodeWeavers, and the Wine project authors.
+
+/// `mapival.h` parameter validators for methods `0..=137` (split into two
+/// `<= 70`-arm `match` blocks).
+namespace win32_mapi32_ext
+
+priv const METHOD_COUNT: u64 = 138u64
+priv const STREAM_SEEK_END: u32 = 2u32
+
+priv const METHOD_ARG_COUNTS: [u8; 138] = [
+    // 0..=13: IUnknown (0..=2), IMAPIProp (3..=13)
+    2u8, 0u8, 0u8, 3u8, 1u8, 4u8, 2u8, 5u8, 3u8, 2u8, 9u8, 7u8, 5u8, 4u8,
+    // 14..=36: IMAPITable
+    3u8, 3u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 2u8, 3u8, 3u8, 2u8, 1u8, 1u8, 2u8, 1u8, 3u8, 0u8, 6u8, 4u8, 3u8, 5u8, 4u8,
+    // 37..=41: IMAPIContainer
+    2u8, 2u8, 6u8, 3u8, 4u8,
+    // 42..=49: IABContainer (42..=45), IDistList (46..=49)
+    4u8, 4u8, 2u8, 4u8, 4u8, 4u8, 2u8, 4u8,
+    // 50..=60: IMAPIFolder
+    3u8, 6u8, 4u8, 6u8, 8u8, 5u8, 4u8, 4u8, 5u8, 2u8, 3u8,
+    // 61..=73: IMsgStore
+    5u8, 1u8, 6u8, 6u8, 4u8, 5u8, 2u8, 1u8, 3u8, 2u8, 2u8, 3u8, 1u8,
+    // 74..=81: IMessage
+    2u8, 4u8, 4u8, 4u8, 2u8, 2u8, 1u8, 1u8,
+    // 82..=83: IABProvider
+    1u8, 8u8,
+    // 84..=93: IABLogon
+    3u8, 1u8, 6u8, 6u8, 5u8, 1u8, 4u8, 7u8, 2u8, 3u8,
+    // 94..=95: IXPProvider
+    1u8, 6u8,
+    // 96..=107: IXPLogon
+    5u8, 3u8, 2u8, 1u8, 1u8, 4u8, 2u8, 1u8, 3u8, 4u8, 2u8, 4u8,
+    // 108..=111: IMSProvider
+    1u8, 12u8, 12u8, 6u8,
+    // 112..=118: IMSLogon
+    3u8, 1u8, 6u8, 6u8, 5u8, 1u8, 4u8,
+    // 119..=121: IMAPIControl
+    3u8, 2u8, 2u8,
+    // 122..=125: IMAPIStatus
+    2u8, 2u8, 3u8, 4u8,
+    // 126..=136: IStream
+    3u8, 3u8, 3u8, 1u8, 4u8, 1u8, 0u8, 3u8, 3u8, 2u8, 1u8,
+    // 137: IMAPIAdviseSink
+    2u8,
+]
+
+priv fn m54_slot(base: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(base + index * 8u64)
+}
+
+priv fn m54_bad_guid(addr: u64) -> bool needs { Mapi32ExtHost } { !readable(addr, 16u64) }
+priv fn m54_bad_opt_guid(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !readable(addr, 16u64) }
+
+priv fn m54_bad_guids(count: u32, addr: u64) -> bool needs { Mapi32ExtHost } {
+    if count == 0u32 { return false }
+    let .Some(bytes) = checked_mul64(count.to_u64(), 16u64) else { return true }
+    !readable(addr, bytes)
+}
+
+priv fn m54_bad_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost } { !writable(addr, 8u64) }
+priv fn m54_bad_opt_out_ptr(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 8u64) }
+priv fn m54_bad_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { !writable(addr, 4u64) }
+priv fn m54_bad_opt_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 4u64) }
+priv fn m54_bad_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { !readable(addr, 4u64) || !writable(addr, 4u64) }
+priv fn m54_bad_opt_in_out_u32(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && m54_bad_in_out_u32(addr) }
+priv fn m54_bad_opt_out_u64(addr: u64) -> bool needs { Mapi32ExtHost } { addr != 0u64 && !writable(addr, 8u64) }
+priv fn m54_bad_bytes(cb: u32, addr: u64) -> bool needs { Mapi32ExtHost } { cb != 0u32 && !readable(addr, cb.to_u64()) }
+
+priv fn m54_bad_req_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    addr == 0u64 || string_bytes(addr, unicode).is_none()
+}
+
+priv fn m54_bad_opt_str(addr: u64, unicode: bool) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    addr != 0u64 && string_bytes(addr, unicode).is_none()
+}
+
+priv fn m54_bad_unknown(
+    state: Mapi32ExtState,
+    obj: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(obj, 8u64) { return true }
+    let vtbl = guest_rd_u64(obj)
+    if !readable(vtbl, 24u64) { return true }
+    !is_valid_fn_target(state, guest_rd_u64(vtbl))
+}
+
+priv fn m54_bad_opt_unknown(
+    state: Mapi32ExtState,
+    obj: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    obj != 0u64 && m54_bad_unknown(state, obj)
+}
+
+priv fn m54_bad_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, 4u64) { return true }
+    let count = guest_rd_u32(addr).to_u64()
+    let .Some(bytes) = checked_mul64(count + 1u64, 4u64) else { return true }
+    !readable(addr, bytes)
+}
+
+priv fn m54_bad_opt_tag_array(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    addr != 0u64 && m54_bad_tag_array(addr)
+}
+
+priv fn m54_bad_column_set(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if m54_bad_tag_array(addr) { return true }
+    fbad_column_set(addr)
+}
+
+priv fn m54_bad_prop_tag_pp(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, 8u64) { return true }
+    m54_bad_opt_tag_array(guest_rd_u64(addr))
+}
+
+priv fn m54_bad_prop_value(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let tag = guest_rd_u32(addr)
+    if tag_type(tag).is_none() { return true }
+    let ty = prop_type(tag)
+    let val_va = addr + 8u64
+    if ty == PT_STRING8 { return string_bytes(guest_rd_u64(val_va), false).is_none() }
+    if ty == PT_UNICODE { return string_bytes(guest_rd_u64(val_va), true).is_none() }
+    if ty == PT_CLSID { return !readable(guest_rd_u64(val_va), 16u64) }
+    if ty == PT_BINARY { return m54_bad_bytes(guest_rd_u32(val_va), guest_rd_u64(val_va + 8u64)) }
+    if (ty & MV_FLAG) != 0u32 {
+        let count = guest_rd_u32(val_va).to_u64()
+        if count == 0u64 { return false }
+        let base = guest_rd_u64(val_va + 8u64)
+        let base_ty = ty & (0xFFFF_FFFFu32 ^ MV_FLAG) & (0xFFFF_FFFFu32 ^ MV_INSTANCE)
+        match base_ty {
+            PT_I2 => {
+                let .Some(b) = checked_mul64(count, 2u64) else { return true }
+                return !readable(base, b)
+            }
+            PT_LONG | PT_R4 => {
+                let .Some(b) = checked_mul64(count, 4u64) else { return true }
+                return !readable(base, b)
+            }
+            PT_I8 | PT_DOUBLE | PT_CURRENCY | PT_APPTIME | PT_SYSTIME => {
+                let .Some(b) = checked_mul64(count, 8u64) else { return true }
+                return !readable(base, b)
+            }
+            PT_CLSID => {
+                let .Some(b) = checked_mul64(count, 16u64) else { return true }
+                return !readable(base, b)
+            }
+            PT_STRING8 | PT_UNICODE => {
+                let .Some(b) = checked_mul64(count, 8u64) else { return true }
+                if !readable(base, b) { return true }
+                let wide = base_ty == PT_UNICODE
+                for i in 0u64..count {
+                    let s = guest_rd_u64(base + i * 8u64)
+                    if s == 0u64 || string_bytes(s, wide).is_none() { return true }
+                }
+                return false
+            }
+            PT_BINARY => {
+                let .Some(b) = checked_mul64(count, SBINARY_SIZE) else { return true }
+                if !readable(base, b) { return true }
+                for i in 0u64..count {
+                    let bin = base + i * SBINARY_SIZE
+                    if m54_bad_bytes(guest_rd_u32(bin), guest_rd_u64(bin + 8u64)) { return true }
+                }
+                return false
+            }
+            _ => return true
+        }
+    }
+    false
+}
+
+priv fn m54_bad_prop_vals(count: u32, addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if count == 0u32 { return false }
+    let n = count.to_u64()
+    let .Some(bytes) = checked_mul64(n, SPROP_VALUE_SIZE) else { return true }
+    if !readable(addr, bytes) { return true }
+    for i in 0u64..n {
+        if m54_bad_prop_value(addr + i * SPROP_VALUE_SIZE) { return true }
+    }
+    false
+}
+
+priv fn m54_bad_entry_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, 16u64) { return true }
+    let count = guest_rd_u32(addr).to_u64()
+    if count == 0u64 { return false }
+    let .Some(bytes) = checked_mul64(count, SBINARY_SIZE) else { return true }
+    let base = guest_rd_u64(addr + 8u64)
+    if !readable(base, bytes) { return true }
+    for i in 0u64..count {
+        let bin = base + i * SBINARY_SIZE
+        if m54_bad_bytes(guest_rd_u32(bin), guest_rd_u64(bin + 8u64)) { return true }
+    }
+    false
+}
+
+priv fn m54_bad_adr_list(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !readable(addr, 8u64) { return true }
+    let rows = guest_rd_u32(addr).to_u64()
+    let .Some(rb) = checked_mul64(rows, SROW_SIZE) else { return true }
+    let .Some(total) = checked_add64(rb, 8u64) else { return true }
+    if !readable(addr, total) { return true }
+    for i in 0u64..rows {
+        let row = addr + 8u64 + i * SROW_SIZE
+        if m54_bad_prop_vals(guest_rd_u32(row + 4u64), guest_rd_u64(row + 8u64)) { return true }
+    }
+    false
+}
+
+priv fn m54_bad_notifications(count: u32, addr: u64) -> bool needs { Mapi32ExtHost } {
+    if count == 0u32 { return false }
+    let .Some(bytes) = checked_mul64(count.to_u64(), NOTIF_RECORD_SIZE) else { return true }
+    !readable(addr, bytes)
+}
+
+priv fn m54_invalid_low(
+    state: Mapi32ExtState,
+    idx: u64,
+    args: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    match idx {
+        0u64 => m54_bad_guid(m54_slot(args, 0u64)) || m54_bad_out_ptr(m54_slot(args, 1u64))
+        1u64 | 2u64 | 4u64 | 16u64 | 27u64 | 31u64 | 62u64 => false
+        3u64 | 14u64 => m54_bad_out_ptr(m54_slot(args, 2u64))
+        5u64 => m54_bad_opt_tag_array(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 2u64)) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        6u64 | 19u64 | 37u64 | 38u64 | 67u64 => m54_bad_out_ptr(m54_slot(args, 1u64))
+        7u64 => fbad_prop_tag(low_u32(m54_slot(args, 0u64))) || m54_bad_guid(m54_slot(args, 1u64)) || m54_bad_out_ptr(m54_slot(args, 4u64))
+        8u64 => m54_bad_prop_vals(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_out_ptr(m54_slot(args, 2u64))
+        9u64 => m54_bad_tag_array(m54_slot(args, 0u64)) || m54_bad_opt_out_ptr(m54_slot(args, 1u64))
+        10u64 => m54_bad_guids(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_tag_array(m54_slot(args, 2u64)) || m54_bad_opt_unknown(state, m54_slot(args, 4u64)) || m54_bad_opt_guid(m54_slot(args, 5u64)) || !readable(m54_slot(args, 6u64), 8u64) || m54_bad_opt_out_ptr(m54_slot(args, 8u64))
+        11u64 => m54_bad_opt_tag_array(m54_slot(args, 0u64)) || m54_bad_opt_unknown(state, m54_slot(args, 2u64)) || m54_bad_opt_guid(m54_slot(args, 3u64)) || !readable(m54_slot(args, 4u64), 8u64) || m54_bad_opt_out_ptr(m54_slot(args, 6u64))
+        12u64 => m54_bad_prop_tag_pp(m54_slot(args, 0u64)) || m54_bad_opt_guid(m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 3u64)) || m54_bad_out_ptr(m54_slot(args, 4u64))
+        13u64 => {
+            let count = low_u32(m54_slot(args, 0u64))
+            (count != 0u32 && op_fbad_rglp_name_id(m54_slot(args, 1u64), count) != 0i32) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        }
+        15u64 => m54_bad_unknown(state, m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 2u64))
+        17u64 => m54_bad_out_u32(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 1u64))
+        18u64 => m54_bad_column_set(m54_slot(args, 0u64))
+        20u64 => m54_bad_out_u32(m54_slot(args, 1u64))
+        21u64 | 34u64 => m54_bad_opt_out_u32(m54_slot(args, 2u64))
+        22u64 => low_u32(m54_slot(args, 1u64)) == 0u32
+        23u64 => m54_bad_out_u32(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 2u64))
+        24u64 => op_fbad_restriction(m54_slot(args, 0u64)) != 0u32
+        25u64 => m54_slot(args, 0u64) != 0u64 && op_fbad_restriction(m54_slot(args, 0u64)) != 0u32
+        26u64 => m54_bad_out_u32(m54_slot(args, 0u64))
+        28u64 | 59u64 => op_fbad_sort_order_set(m54_slot(args, 0u64)) != 0u32
+        29u64 => m54_bad_out_ptr(m54_slot(args, 0u64))
+        30u64 => m54_bad_out_ptr(m54_slot(args, 2u64))
+        32u64 => {
+            let cb = low_u32(m54_slot(args, 0u64))
+            cb == 0u32 || !readable(m54_slot(args, 1u64), cb.to_u64()) || m54_bad_out_ptr(m54_slot(args, 4u64)) || m54_bad_opt_out_u32(m54_slot(args, 5u64))
+        }
+        33u64 => {
+            let cb = low_u32(m54_slot(args, 0u64))
+            cb == 0u32 || !readable(m54_slot(args, 1u64), cb.to_u64()) || m54_bad_opt_out_u32(m54_slot(args, 3u64))
+        }
+        35u64 => m54_bad_bytes(low_u32(m54_slot(args, 1u64)), m54_slot(args, 2u64)) || m54_bad_out_u32(m54_slot(args, 3u64)) || m54_bad_out_ptr(m54_slot(args, 4u64))
+        36u64 => {
+            let cb = low_u32(m54_slot(args, 1u64))
+            cb == 0u32 || !readable(m54_slot(args, 2u64), cb.to_u64()) || m54_bad_out_u32(m54_slot(args, 3u64))
+        }
+        39u64 | 64u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_guid(m54_slot(args, 2u64)) || m54_bad_out_u32(m54_slot(args, 4u64)) || m54_bad_out_ptr(m54_slot(args, 5u64))
+        40u64 => (m54_slot(args, 0u64) != 0u64 && op_fbad_restriction(m54_slot(args, 0u64)) != 0u32) || (m54_slot(args, 1u64) != 0u64 && m54_bad_entry_list(m54_slot(args, 1u64)))
+        41u64 => m54_bad_opt_out_ptr(m54_slot(args, 1u64)) || m54_bad_opt_out_ptr(m54_slot(args, 2u64)) || m54_bad_opt_out_u32(m54_slot(args, 3u64))
+        42u64 | 46u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        43u64 | 47u64 => m54_bad_entry_list(m54_slot(args, 0u64)) || m54_bad_opt_unknown(state, m54_slot(args, 2u64))
+        44u64 | 48u64 => m54_bad_entry_list(m54_slot(args, 0u64))
+        45u64 | 49u64 => m54_bad_opt_tag_array(m54_slot(args, 0u64)) || m54_bad_adr_list(m54_slot(args, 2u64)) || m54_bad_tag_array(m54_slot(args, 3u64))
+        50u64 => m54_bad_opt_guid(m54_slot(args, 0u64)) || m54_bad_out_ptr(m54_slot(args, 2u64))
+        51u64 => m54_bad_entry_list(m54_slot(args, 0u64)) || m54_bad_opt_guid(m54_slot(args, 1u64)) || !readable(m54_slot(args, 2u64), 8u64) || m54_bad_opt_unknown(state, m54_slot(args, 4u64))
+        52u64 => m54_bad_entry_list(m54_slot(args, 0u64)) || m54_bad_opt_unknown(state, m54_slot(args, 2u64))
+        53u64 => {
+            let wide = (low_u32(m54_slot(args, 4u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_req_str(m54_slot(args, 1u64), wide) || m54_bad_opt_str(m54_slot(args, 2u64), wide) || m54_bad_opt_guid(m54_slot(args, 3u64)) || m54_bad_out_ptr(m54_slot(args, 5u64))
+        }
+        54u64 => {
+            let wide = (low_u32(m54_slot(args, 7u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_guid(m54_slot(args, 2u64)) || !readable(m54_slot(args, 3u64), 8u64) || m54_bad_opt_str(m54_slot(args, 4u64), wide) || m54_bad_opt_unknown(state, m54_slot(args, 6u64))
+        }
+        55u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_unknown(state, m54_slot(args, 3u64))
+        56u64 => (m54_slot(args, 0u64) != 0u64 && m54_bad_entry_list(m54_slot(args, 0u64))) || m54_bad_opt_unknown(state, m54_slot(args, 2u64))
+        57u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 3u64))
+        58u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_out_u32(m54_slot(args, 4u64))
+        60u64 => m54_bad_opt_unknown(state, m54_slot(args, 1u64))
+        61u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_unknown(state, m54_slot(args, 3u64)) || m54_bad_out_u32(m54_slot(args, 4u64))
+        63u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_bytes(low_u32(m54_slot(args, 2u64)), m54_slot(args, 3u64)) || m54_bad_out_u32(m54_slot(args, 5u64))
+        65u64 => {
+            let wide = (low_u32(m54_slot(args, 1u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_opt_str(m54_slot(args, 0u64), wide) || m54_bad_bytes(low_u32(m54_slot(args, 2u64)), m54_slot(args, 3u64))
+        }
+        66u64 => {
+            let wide = (low_u32(m54_slot(args, 1u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_opt_str(m54_slot(args, 0u64), wide) || m54_bad_out_u32(m54_slot(args, 2u64)) || m54_bad_out_ptr(m54_slot(args, 3u64)) || m54_bad_opt_out_ptr(m54_slot(args, 4u64))
+        }
+        68u64 => m54_bad_opt_in_out_u32(m54_slot(args, 0u64))
+        69u64 => {
+            let cb = low_u32(m54_slot(args, 0u64))
+            cb == 0u32 || !readable(m54_slot(args, 1u64), cb.to_u64())
+        }
+        _ => true
+    }
+}
+
+priv fn m54_invalid_high(
+    state: Mapi32ExtState,
+    idx: u64,
+    args: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    match idx {
+        70u64 | 74u64 | 78u64 | 92u64 => m54_bad_out_ptr(m54_slot(args, 1u64))
+        71u64 => m54_bad_unknown(state, m54_slot(args, 0u64))
+        72u64 => {
+            let cb = low_u32(m54_slot(args, 1u64))
+            cb == 0u32 || !readable(m54_slot(args, 2u64), cb.to_u64())
+        }
+        73u64 => !readable(m54_slot(args, 0u64), NOTIF_RECORD_SIZE)
+        75u64 => m54_bad_opt_guid(m54_slot(args, 1u64)) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        76u64 => m54_bad_opt_guid(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 2u64)) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        77u64 => m54_bad_opt_unknown(state, m54_slot(args, 2u64))
+        79u64 => m54_bad_adr_list(m54_slot(args, 1u64))
+        80u64 | 81u64 | 85u64 | 89u64 | 99u64 | 100u64 | 106u64 | 117u64 | 120u64 | 122u64 | 123u64 | 129u64 | 131u64 | 132u64 | 133u64 | 134u64 => false
+        82u64 | 94u64 | 108u64 | 113u64 => m54_bad_in_out_u32(m54_slot(args, 0u64))
+        83u64 => {
+            let wide = (low_u32(m54_slot(args, 3u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_unknown(state, m54_slot(args, 0u64)) || m54_bad_opt_str(m54_slot(args, 2u64), wide) || m54_bad_opt_out_u32(m54_slot(args, 4u64)) || m54_bad_opt_out_ptr(m54_slot(args, 5u64)) || m54_bad_opt_out_ptr(m54_slot(args, 6u64)) || m54_bad_out_ptr(m54_slot(args, 7u64))
+        }
+        84u64 | 112u64 | 119u64 => m54_bad_out_ptr(m54_slot(args, 2u64))
+        86u64 | 114u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_opt_guid(m54_slot(args, 2u64)) || m54_bad_out_u32(m54_slot(args, 4u64)) || m54_bad_out_ptr(m54_slot(args, 5u64))
+        87u64 | 111u64 | 115u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_bytes(low_u32(m54_slot(args, 2u64)), m54_slot(args, 3u64)) || m54_bad_out_u32(m54_slot(args, 5u64))
+        88u64 | 116u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_unknown(state, m54_slot(args, 3u64)) || m54_bad_out_u32(m54_slot(args, 4u64))
+        90u64 | 105u64 | 118u64 => m54_bad_opt_guid(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 2u64)) || m54_bad_out_ptr(m54_slot(args, 3u64))
+        91u64 => m54_bad_bytes(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64)) || m54_bad_unknown(state, m54_slot(args, 3u64)) || m54_bad_opt_guid(m54_slot(args, 4u64)) || m54_bad_out_ptr(m54_slot(args, 5u64)) || m54_bad_opt_unknown(state, m54_slot(args, 6u64))
+        93u64 => m54_bad_opt_tag_array(m54_slot(args, 1u64)) || m54_bad_adr_list(m54_slot(args, 2u64))
+        95u64 => {
+            if m54_bad_unknown(state, m54_slot(args, 0u64)) || m54_bad_in_out_u32(m54_slot(args, 3u64)) {
+                true
+            } else {
+                let wide = (guest_rd_u32(m54_slot(args, 3u64)) & MAPI_UNICODE) != 0u32
+                m54_bad_opt_str(m54_slot(args, 2u64), wide) || m54_bad_opt_out_ptr(m54_slot(args, 4u64)) || m54_bad_out_ptr(m54_slot(args, 5u64))
+            }
+        }
+        96u64 => m54_bad_out_u32(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 1u64)) || m54_bad_out_ptr(m54_slot(args, 2u64)) || m54_bad_out_u32(m54_slot(args, 3u64)) || m54_bad_out_ptr(m54_slot(args, 4u64))
+        97u64 => m54_bad_out_u32(m54_slot(args, 0u64)) || m54_bad_out_u32(m54_slot(args, 1u64)) || m54_bad_out_ptr(m54_slot(args, 2u64))
+        98u64 => m54_bad_in_out_u32(m54_slot(args, 0u64)) || m54_bad_opt_out_ptr(m54_slot(args, 1u64))
+        101u64 => m54_bad_unknown(state, m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 2u64)) || m54_bad_out_u32(m54_slot(args, 3u64))
+        102u64 | 121u64 => m54_bad_out_u32(m54_slot(args, 1u64))
+        103u64 => m54_bad_out_u32(m54_slot(args, 0u64))
+        104u64 => m54_bad_unknown(state, m54_slot(args, 1u64)) || m54_bad_out_u32(m54_slot(args, 2u64))
+        107u64 | 125u64 => m54_bad_bytes(low_u32(m54_slot(args, 1u64)), m54_slot(args, 2u64))
+        109u64 => {
+            let wide = (low_u32(m54_slot(args, 5u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_unknown(state, m54_slot(args, 0u64)) || m54_bad_opt_str(m54_slot(args, 2u64), wide) || m54_bad_bytes(low_u32(m54_slot(args, 3u64)), m54_slot(args, 4u64)) || m54_bad_opt_guid(m54_slot(args, 6u64)) || m54_bad_opt_out_u32(m54_slot(args, 7u64)) || m54_bad_opt_out_ptr(m54_slot(args, 8u64)) || m54_bad_opt_out_ptr(m54_slot(args, 9u64)) || m54_bad_out_ptr(m54_slot(args, 10u64)) || m54_bad_out_ptr(m54_slot(args, 11u64))
+        }
+        110u64 => {
+            let wide = (low_u32(m54_slot(args, 5u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_unknown(state, m54_slot(args, 0u64)) || m54_bad_opt_str(m54_slot(args, 2u64), wide) || m54_bad_bytes(low_u32(m54_slot(args, 3u64)), m54_slot(args, 4u64)) || m54_bad_opt_guid(m54_slot(args, 6u64)) || m54_bad_bytes(low_u32(m54_slot(args, 7u64)), m54_slot(args, 8u64)) || m54_bad_opt_out_ptr(m54_slot(args, 9u64)) || m54_bad_out_ptr(m54_slot(args, 10u64)) || m54_bad_out_ptr(m54_slot(args, 11u64))
+        }
+        124u64 => {
+            let wide = (low_u32(m54_slot(args, 2u64)) & MAPI_UNICODE) != 0u32
+            m54_bad_opt_str(m54_slot(args, 0u64), wide) || m54_bad_opt_str(m54_slot(args, 1u64), wide)
+        }
+        126u64 => {
+            let cb = low_u32(m54_slot(args, 1u64))
+            (cb != 0u32 && !writable(m54_slot(args, 0u64), cb.to_u64())) || m54_bad_opt_out_u32(m54_slot(args, 2u64))
+        }
+        127u64 => {
+            let cb = low_u32(m54_slot(args, 1u64))
+            (cb != 0u32 && !readable(m54_slot(args, 0u64), cb.to_u64())) || m54_bad_opt_out_u32(m54_slot(args, 2u64))
+        }
+        128u64 => low_u32(m54_slot(args, 1u64)) > STREAM_SEEK_END || m54_bad_opt_out_u64(m54_slot(args, 2u64))
+        130u64 => m54_bad_unknown(state, m54_slot(args, 0u64)) || m54_bad_opt_out_u64(m54_slot(args, 2u64)) || m54_bad_opt_out_u64(m54_slot(args, 3u64))
+        135u64 => !writable(m54_slot(args, 0u64), STATSTG_SIZE)
+        136u64 => m54_bad_out_ptr(m54_slot(args, 0u64))
+        137u64 => m54_bad_notifications(low_u32(m54_slot(args, 0u64)), m54_slot(args, 1u64))
+        _ => true
+    }
+}
+
+priv fn validate_method_args(
+    state: Mapi32ExtState,
+    e_method: u32,
+    args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let idx = e_method.to_u64()
+    if idx >= METHOD_COUNT { return MAPI_E_INVALID_PARAMETER }
+    let argc = METHOD_ARG_COUNTS[idx].to_u64()
+    if argc == 0u64 { return S_OK }
+    if !readable(args_va, argc * 8u64) { return MAPI_E_INVALID_PARAMETER }
+    let bad = if idx < 70u64 {
+        m54_invalid_low(state, idx, args_va)
+    } else {
+        m54_invalid_high(state, idx, args_va)
+    }
+    if bad { MAPI_E_INVALID_PARAMETER } else { S_OK }
+}
+
+/// `__ValidateParameters@8` (ord 187).
+pub fn op_validate_parameters(
+    state: Mapi32ExtState,
+    e_method: u32,
+    pp_this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if e_method.to_u64() >= METHOD_COUNT { return MAPI_E_INVALID_PARAMETER }
+    if !readable(pp_this_va, 8u64) { return MAPI_E_INVALID_PARAMETER }
+    let this_obj = guest_rd_u64(pp_this_va)
+    if m54_bad_unknown(state, this_obj) { return MAPI_E_INVALID_PARAMETER }
+    let .Some(first_arg) = checked_add64(pp_this_va, 8u64) else { return MAPI_E_INVALID_PARAMETER }
+    validate_method_args(state, e_method, first_arg)
+}
+
+/// `__CPPValidateParameters@8` (ord 188) and `HrValidateParameters@8` (ord 241).
+pub fn op_cpp_validate_parameters(
+    state: Mapi32ExtState,
+    e_method: u32,
+    pp_first_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    validate_method_args(state, e_method, pp_first_va)
+}

@@ -1,0 +1,1004 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mapi32/message.rs and message/store.rs.
+// IMessage over an OLE structured storage object (MS-OXMSG 2.1-2.4).
+// Adapted from Wine 12.0-rc2 dlls/{mapi32,mapistub}/*.spec.
+// Copyright 1998 Justin Bradford, 2004 Jon Griffiths, 2009 Owen Rudge
+// for CodeWeavers, and the Wine project authors.
+
+/// `OpenIMsgSession@12`, `CloseIMsgSession@4`, `MapStorageSCode@4`,
+/// `OpenIMsgOnIStg@44`, `GetAttribIMsgOnIStg@12`, `SetAttribIMsgOnIStg@16`,
+/// `IMessage` (22 vtable slots), and MS-OXMSG stream load/save.
+namespace win32_mapi32_ext
+
+priv const MSG_NO_COMMIT: u32 = 1u32
+priv const MSG_MANDATORY: u32 = 1u32
+priv const MSG_READABLE: u32 = 2u32
+priv const MSG_WRITABLE: u32 = 4u32
+priv const MSG_NOT_PRESENT: u32 = 8u32
+priv const MSG_SUPPORT_MASK: u32 = 0x340D_0003u32
+priv const MSG_STORE_UNICODE_OK: u32 = 0x40000u32
+priv const MSG_FLAGS_TAG: u32 = 0x0E07_0003u32
+
+priv const STGM_READ_EXCLUSIVE: u32 = 0x10u32
+priv const STGM_CREATE_EXCLUSIVE: u32 = 0x1012u32
+priv const STGM_TRANSACTED: u32 = 0x10000u32
+priv const STG_MISSING: i32 = -0x7FFC_FFFEi32 // 0x8003_0002
+priv const STG_EXISTS: i32 = -0x7FFC_FFB0i32  // 0x8003_0050
+
+priv struct MessageItem {
+    prop: MapiProp
+    flags: u32
+}
+
+priv fn clone_msg_item(it: MessageItem) -> MessageItem {
+    MessageItem { prop: it.prop.clone_prop(), flags: it.flags }
+}
+
+priv fn clone_msg_props(m: Map<u32, MessageItem>) -> Map<u32, MessageItem> {
+    let out: Map<u32, MessageItem> = Map.new()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k, clone_msg_item(v))
+        }
+    }
+    out
+}
+
+priv fn sorted_u32_keys(m: Map<u32, MessageItem>) -> Vec<u32> {
+    let ks = clone_u32s(m.keys_view())
+    ks.sort()
+    ks
+}
+
+priv struct IMsgSessionObj {
+    malloc_va: u64
+    flags: u32
+    message_ids: Vec<u32>
+}
+
+priv struct MessageObj {
+    refs: u32
+    this_va: u64
+    alloc: MapiAllocators
+    flags: u32
+    active: bool
+    malloc_va: u64
+    storage_va: u64
+    properties: Map<u32, MessageItem>
+    streams: Set<u32>
+    writable: bool
+    saving: bool
+    callback: u64
+    caller_data: u32
+}
+
+priv fn msg_get_item(props: Map<u32, MessageItem>, tag: u32) -> Option<MessageItem> {
+    let .Some(it) = props.get_view(prop_id(tag)) else { return .None }
+    if it.prop.matches_tag(tag) { .Some(clone_msg_item(it)) } else { .None }
+}
+
+/// `MapStorageSCode@4` (ord 201).
+pub fn op_map_storage_scode(code: i32) -> i32 {
+    match code.cast_unsigned() {
+        0x8003_0001u32 => MAPI_E_NO_SUPPORT
+        0x8003_0002u32 | 0x8003_0003u32 => MAPI_E_NOT_FOUND
+        0x8003_0004u32 => MAPI_E_NOT_ENOUGH_RESOURCES
+        0x8003_0005u32 | 0x8003_0013u32 => MAPI_E_NO_ACCESS
+        0x8003_0006u32 | 0x8003_0102u32 => MAPI_E_INVALID_OBJECT
+        0x8003_0008u32 => E_OUTOFMEMORY
+        0x8003_0009u32 | 0x8003_0057u32 | 0x8003_00FCu32 => E_INVALIDARG
+        0x8003_0019u32 | 0x8003_001Du32 | 0x8003_001Eu32 => MAPI_E_DISK_ERROR
+        0x8003_0020u32 | 0x8003_0021u32 => MAPI_E_BUSY
+        0x8003_0050u32 => MAPI_E_COLLISION
+        0x8003_0070u32 => MAPI_E_NOT_ENOUGH_DISK
+        0x8003_00FBu32 | 0x8003_0109u32 => MAPI_E_CORRUPT_DATA
+        0x8003_00FFu32 => MAPI_E_UNKNOWN_FLAGS
+        0x8003_0101u32 => MAPI_E_OBJECT_CHANGED
+        _ => code
+    }
+}
+
+/// Cross-slice helper alias for `MapStorageSCode@4`.
+pub fn map_storage_scode(code: i32) -> i32 { op_map_storage_scode(code) }
+
+// ---------------------------------------------------------------------------
+// MS-OXMSG 2.1-2.4 storage helpers
+// ---------------------------------------------------------------------------
+
+priv fn msg_stream_name(tag: u32) -> Vec<u8> {
+    // "__substg1.0_XXXXXXXX" as UTF-16LE with NUL.
+    let ascii: Vec<u8> = Vec.with_capacity(20u64)
+    push_ascii_str(mut ascii, "__substg1.0_")
+    push_hex_u32_upper(mut ascii, tag)
+    let out: Vec<u8> = Vec.with_capacity(42u64)
+    for i in 0u64..ascii.len() {
+        out.push(ascii[i])
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+priv fn msg_terminator_len(tag: u32) -> u64 {
+    let ty = prop_type(tag)
+    if ty == PT_STRING8 { 1u64 } else if ty == PT_UNICODE { 2u64 } else { 0u64 }
+}
+
+priv fn msg_inline_size(tag: u32) -> Result<Option<u64>, i32> {
+    let ty = prop_type(tag)
+    if prop_id(tag) >= 0x8000u32 || ty == PT_ERROR || ty == PT_OBJECT {
+        return .Err(MAPI_E_NO_SUPPORT)
+    }
+    let fx = match prop_fixed_size(ty) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if fx is .Some(n) {
+        if n <= 8u64 { return .Ok(.Some(n)) }
+    }
+    .Ok(.None)
+}
+
+priv fn istg_open_child(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+    wide_z: [u8],
+    slot: u64,
+    mode: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let scratch = heap_alloc_zero(mut state, wide_z.len() + 8u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let out_va = scratch + wide_z.len()
+    guest_write_bytes(scratch, wide_z)
+    let res: Result<i32, i32> = if slot == 3u64 || slot == 5u64 {
+        com_call7(mut state, storage_va, slot, scratch, mode.to_u64(), 0u64, 0u64, out_va, 0u64, 0u64)
+    } else if slot == 4u64 {
+        com_call7(mut state, storage_va, slot, scratch, 0u64, mode.to_u64(), 0u64, out_va, 0u64, 0u64)
+    } else {
+        .Err(E_INVALIDARG)
+    }
+    let child_va = guest_rd_u64(out_va)
+    heap_free_raw(mut state, scratch)
+    if res is .Err(e) { return .Err(e) }
+    if com_method_ptr(state, child_va, 2u64) is .Err(e) { return .Err(e) }
+    if child_va == 0u64 { return .Err(E_POINTER) }
+    .Ok(child_va)
+}
+
+priv fn istg_read_stream(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+    wide_z: [u8],
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let strm = match istg_open_child(mut state, storage_va, wide_z, 4u64, STGM_READ_EXCLUSIVE) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let res = istream_read_all(mut state, strm)
+    com_release_va(strm)
+    res
+}
+
+priv fn istg_write_stream(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+    wide_z: [u8],
+    data: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let strm = match istg_open_child(mut state, storage_va, wide_z, 3u64, STGM_CREATE_EXCLUSIVE) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let res: Result<(), i32> = if data.is_empty() { .Ok(()) } else { istream_write_all(mut state, strm, data) }
+    com_release_va(strm)
+    res
+}
+
+priv fn istg_destroy_element(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+    wide_z: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let scratch = heap_alloc_zero(mut state, wide_z.len())
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_bytes(scratch, wide_z)
+    let res = com_call7(mut state, storage_va, 12u64, scratch, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    heap_free_raw(mut state, scratch)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => if e == STG_MISSING { .Ok(()) } else { .Err(e) }
+    }
+}
+
+priv struct LoadedStore {
+    properties: Map<u32, MessageItem>
+    streams: Set<u32>
+    writable: bool
+}
+
+priv fn msg_store_load(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+) -> Result<LoadedStore, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let stat_va = heap_alloc_zero(mut state, STATSTG_SIZE)
+    if stat_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let sres = com_call7(mut state, storage_va, 17u64, stat_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let grf_mode = guest_rd_u32(stat_va + STATSTG_GRF_MODE_OFF)
+    heap_free_raw(mut state, stat_va)
+    if sres is .Err(e) { return .Err(e) }
+    let access = grf_mode & 3u32
+    let is_writable = if access == 0u32 {
+        false
+    } else if access == 2u32 && (grf_mode & STGM_TRANSACTED) != 0u32 {
+        true
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+
+    let props_name = ascii_to_utf16_z_bytes("__properties_version1.0")
+    let props: Map<u32, MessageItem> = Map.new()
+    let streams: Set<u32> = Set.new()
+    let raw_res = istg_read_stream(mut state, storage_va, props_name.view_of())
+    match raw_res {
+        .Ok(raw) => {
+            let r = raw.view_of()
+            if r.len() < 32u64 || (r.len() % 16u64) != 0u64 || ((r.len() - 32u64) / 16u64) > 65535u64 {
+                return .Err(MAPI_E_CORRUPT_DATA)
+            }
+            for i in 16u64..24u64 {
+                if r[i] != 0u8 { return .Err(MAPI_E_NO_SUPPORT) }
+            }
+            let total = r.len()
+            let count = (r.len() - 32u64) / 16u64
+            for i in 0u64..count {
+                let off = 32u64 + i * 16u64
+                let tag = u32_le_at(r, off)
+                let flags = u32_le_at(r, off + 4u64) & 7u32
+                let inl = match msg_inline_size(tag) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let bytes: Vec<u8> = if inl is .Some(n) {
+                    let b: Vec<u8> = Vec.with_capacity(n)
+                    for j in 0u64..n { b.push(r[off + 8u64 + j]) }
+                    move b
+                } else {
+                    let n = u32_le_at(r, off + 8u64).to_u64()
+                    let end = msg_terminator_len(tag)
+                    total += n
+                    if total > VAL_LIMIT { return .Err(E_OUTOFMEMORY) }
+                    let sname = msg_stream_name(tag)
+                    let sdata = match istg_read_stream(mut state, storage_va, sname.view_of()) {
+                        .Ok(d) => move d
+                        .Err(e) => return .Err(e)
+                    }
+                    if end != 0u64 && sdata.is_empty() { return .Err(MAPI_E_BAD_VALUE) }
+                    if n != sdata.len() + end { return .Err(MAPI_E_CORRUPT_DATA) }
+                    for _ in 0u64..end { sdata.push(0u8) }
+                    let _ = streams.insert(tag)
+                    move sdata
+                }
+                let prop = match MapiProp.new(tag, move bytes) {
+                    .Ok(p) => move p
+                    .Err(e) => return .Err(e)
+                }
+                let pid = prop_id(tag)
+                if props.contains(pid) { return .Err(MAPI_E_CORRUPT_DATA) }
+                props.insert(pid, MessageItem { prop: move prop, flags })
+            }
+        }
+        .Err(e) => {
+            if !(e == STG_MISSING && is_writable) { return .Err(e) }
+        }
+    }
+    .Ok(LoadedStore { properties: move props, streams: move streams, writable: is_writable })
+}
+
+priv struct SavedStreamEntry {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv fn msg_store_save(
+    mut state: Mapi32ExtState,
+    storage_va: u64,
+    props: Map<u32, MessageItem>,
+    prev_streams: [u32],
+    commit: bool,
+) -> Result<Set<u32>, i32> needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let keys = sorted_u32_keys(props)
+    let body_len = 32u64 + 16u64 * keys.len()
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    for _ in 0u64..body_len { body.push(0u8) }
+    let total = body_len
+    let out_streams: Vec<SavedStreamEntry> = []
+    let new_set: Set<u32> = Set.new()
+
+    for i in 0u64..keys.len() {
+        let .Some(item) = props.get_view(keys[i]) else { continue }
+        let tag = item.prop.tag
+        let off = 32u64 + 16u64 * i
+        body.items[off] = (tag & 0xFFu32).to_u8()
+        body.items[off + 1u64] = ((tag >> 8u32) & 0xFFu32).to_u8()
+        body.items[off + 2u64] = ((tag >> 16u32) & 0xFFu32).to_u8()
+        body.items[off + 3u64] = ((tag >> 24u32) & 0xFFu32).to_u8()
+        body.items[off + 4u64] = (item.flags & 0xFFu32).to_u8()
+        body.items[off + 5u64] = ((item.flags >> 8u32) & 0xFFu32).to_u8()
+        body.items[off + 6u64] = ((item.flags >> 16u32) & 0xFFu32).to_u8()
+        body.items[off + 7u64] = ((item.flags >> 24u32) & 0xFFu32).to_u8()
+        let inl = match msg_inline_size(tag) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if inl is .Some(n) {
+            for j in 0u64..n { body.items[off + 8u64 + j] = item.prop.data[j] }
+        } else {
+            let n = item.prop.data.len()
+            let end = msg_terminator_len(tag)
+            if n == end && end != 0u64 { return .Err(MAPI_E_BAD_VALUE) }
+            total += n
+            if total > VAL_LIMIT { return .Err(E_OUTOFMEMORY) }
+            let n32 = n.to_u32()
+            body.items[off + 8u64] = (n32 & 0xFFu32).to_u8()
+            body.items[off + 9u64] = ((n32 >> 8u32) & 0xFFu32).to_u8()
+            body.items[off + 10u64] = ((n32 >> 16u32) & 0xFFu32).to_u8()
+            body.items[off + 11u64] = ((n32 >> 24u32) & 0xFFu32).to_u8()
+            let payload_len = n - end
+            let payload = clone_bytes(item.prop.data.view_of()[0u64..payload_len])
+            out_streams.push(SavedStreamEntry { tag, data: move payload })
+            let _ = new_set.insert(tag)
+        }
+    }
+
+    let named_w = ascii_to_utf16_z_bytes("__nameid_version1.0")
+    match istg_open_child(mut state, storage_va, named_w.view_of(), 5u64, 0x12u32) {
+        .Ok(mapping) => {
+            let empty: [u8; 0] = []
+            let init_tags: [u32; 3] = [0x0002_0102u32, 0x0003_0102u32, 0x0004_0102u32]
+            for i in 0u64..3u64 {
+                let sn = msg_stream_name(init_tags[i])
+                if istg_write_stream(mut state, mapping, sn.view_of(), empty) is .Err(e) {
+                    com_release_va(mapping)
+                    return .Err(e)
+                }
+            }
+            com_release_va(mapping)
+        }
+        .Err(e) => if e != STG_EXISTS { return .Err(e) }
+    }
+
+    for i in 0u64..out_streams.len() {
+        let sn = msg_stream_name(out_streams[i].tag)
+        if istg_write_stream(mut state, storage_va, sn.view_of(), out_streams[i].data.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    for i in 0u64..prev_streams.len() {
+        let old_tag = prev_streams[i]
+        if !new_set.contains(old_tag) {
+            let sn = msg_stream_name(old_tag)
+            if istg_destroy_element(mut state, storage_va, sn.view_of()) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+    let props_w = ascii_to_utf16_z_bytes("__properties_version1.0")
+    if istg_write_stream(mut state, storage_va, props_w.view_of(), body.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    if commit {
+        if com_call7(mut state, storage_va, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(move new_set)
+}
+
+// ---------------------------------------------------------------------------
+// Exported IMsg-on-IStg functions
+// ---------------------------------------------------------------------------
+
+/// `OpenIMsgSession@12` (ord 196).
+pub fn op_open_imsg_session(
+    mut state: Mapi32ExtState,
+    malloc_va: u64,
+    flags: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(result_va) || malloc_va == 0u64 { return E_INVALIDARG }
+    if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let retained = match com_retain_va(mut state, malloc_va) {
+        .Ok(p) => p
+        .Err(_) => return E_INVALIDARG
+    }
+    let sid = state.next_imsg_session
+    state.next_imsg_session = if sid == 0xFFFF_FFFEu32 { 1u32 } else { sid + 1u32 }
+    state.imsg_sessions.insert(sid, IMsgSessionObj {
+        malloc_va: retained
+        flags
+        message_ids: []
+    })
+    Mapi32ExtHost.adjust_object_count(1i32)
+    guest_wr_u64(result_va, sid.to_u64())
+    S_OK
+}
+
+/// `CloseIMsgSession@4` (ord 197).
+pub fn op_close_imsg_session(
+    mut state: Mapi32ExtState,
+    session_handle: u64,
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if session_handle == 0u64 || session_handle > 0xFFFF_FFFFu64 { return }
+    let sid = session_handle.to_u32()
+    let .Some(sess) = state.imsg_sessions.remove(sid) else { return }
+    let to_release: Vec<u64> = []
+    for i in 0u64..sess.message_ids.len() {
+        let mid = sess.message_ids[i]
+        if state.messages.remove(mid) is .Some(m) {
+            if m.active {
+                m.active = false
+                if m.storage_va != 0u64 { to_release.push(m.storage_va); m.storage_va = 0u64 }
+                if m.malloc_va != 0u64 { to_release.push(m.malloc_va); m.malloc_va = 0u64 }
+            }
+            state.messages.insert(mid, move m)
+        }
+    }
+    let sess_malloc = sess.malloc_va
+    for i in 0u64..to_release.len() {
+        com_release_va(to_release[i])
+    }
+    if sess_malloc != 0u64 { com_release_va(sess_malloc) }
+    Mapi32ExtHost.adjust_object_count(-1i32)
+}
+
+/// `OpenIMsgOnIStg@44` (ord 198, 11 Win64 arguments).
+pub fn op_open_imsg_on_istg(
+    mut state: Mapi32ExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let session_h = a.rcx
+    let alloc_fn = a.rdx
+    let more_fn = a.r8
+    let free_fn = a.r9
+    let malloc_va = a.arg(4u64)
+    let support_va = a.arg(5u64)
+    let storage_va = a.arg(6u64)
+    let callback_va = a.arg(7u64)
+    let caller_data = a.u32(8u64)
+    let raw_flags = a.u32(9u64)
+    let result_va = a.arg(10u64)
+
+    if !out_ptr_ok(result_va) || malloc_va == 0u64 || storage_va == 0u64 { return E_INVALIDARG }
+    write_null_out(result_va)
+    if (raw_flags & (0xFFFF_FFFFu32 ^ (MSG_NO_COMMIT | MAPI_UNICODE))) != 0u32 {
+        return MAPI_E_UNKNOWN_FLAGS
+    }
+    if support_va != 0u64 { return MAPI_E_NO_SUPPORT }
+    if callback_va != 0u64 && !is_valid_fn_target(state, callback_va) { return E_INVALIDARG }
+    let alloc = match MapiAllocators.new(state, alloc_fn, more_fn, free_fn) {
+        .Ok(al) => al
+        .Err(e) => return e
+    }
+    let has_sess = session_h != 0u64
+    let sess_id: u32 = 0u32
+    let sess_flags: u32 = 0u32
+    if has_sess {
+        if session_h > 0xFFFF_FFFFu64 { return E_INVALIDARG }
+        sess_id = session_h.to_u32()
+        let .Some(s) = state.imsg_sessions.get_view(sess_id) else { return E_INVALIDARG }
+        sess_flags = s.flags
+    }
+    let flags = raw_flags | sess_flags
+    let ret_malloc = match com_retain_va(mut state, malloc_va) {
+        .Ok(p) => p
+        .Err(_) => return E_INVALIDARG
+    }
+    let ret_storage = match com_retain_va(mut state, storage_va) {
+        .Ok(p) => p
+        .Err(_) => { com_release_va(ret_malloc); return E_INVALIDARG }
+    }
+    let loaded = match msg_store_load(mut state, ret_storage) {
+        .Ok(ls) => move ls
+        .Err(e) => {
+            com_release_va(ret_storage)
+            com_release_va(ret_malloc)
+            return op_map_storage_scode(e)
+        }
+    }
+    if (flags & MAPI_UNICODE) != 0u32 && loaded.writable {
+        let cur_mask: u32 = match msg_get_item(loaded.properties, MSG_SUPPORT_MASK) {
+            .Some(it) => if it.prop.data.len() >= 4u64 { u32_le_at(it.prop.data.view_of(), 0u64) } else { 0u32 }
+            .None => 0u32
+        }
+        let prop = make_prop_u32(MSG_SUPPORT_MASK, cur_mask | MSG_STORE_UNICODE_OK)
+        loaded.properties.insert(prop_id(MSG_SUPPORT_MASK), MessageItem { prop: move prop, flags: MSG_READABLE })
+    }
+    if has_sess && !state.imsg_sessions.contains(sess_id) {
+        com_release_va(ret_storage)
+        com_release_va(ret_malloc)
+        return MAPI_E_INVALID_OBJECT
+    }
+    let mid = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_MESSAGE, mid, VT_MESSAGE_BASE) else {
+        com_release_va(ret_storage)
+        com_release_va(ret_malloc)
+        return E_OUTOFMEMORY
+    }
+    state.messages.insert(mid, MessageObj {
+        refs: 1u32
+        this_va: va
+        alloc
+        flags
+        active: true
+        malloc_va: ret_malloc
+        storage_va: ret_storage
+        properties: move loaded.properties
+        streams: move loaded.streams
+        writable: loaded.writable
+        saving: false
+        callback: callback_va
+        caller_data
+    })
+    if has_sess {
+        if state.imsg_sessions.remove(sess_id) is .Some(s) {
+            s.message_ids.push(mid)
+            state.imsg_sessions.insert(sess_id, move s)
+        }
+    }
+    Mapi32ExtHost.adjust_object_count(1i32)
+    guest_wr_u64(result_va, va)
+    S_OK
+}
+
+priv fn lookup_active_msg(state: Mapi32ExtState, obj_va: u64) -> Result<u32, i32> {
+    let .Some(mid) = lookup_com_obj(state, obj_va, KIND_MESSAGE) else {
+        return .Err(MAPI_E_INVALID_OBJECT)
+    }
+    let .Some(m) = state.messages.get_view(mid) else { return .Err(MAPI_E_INVALID_OBJECT) }
+    if !m.active { return .Err(MAPI_E_INVALID_OBJECT) }
+    .Ok(mid)
+}
+
+/// `GetAttribIMsgOnIStg@12` (ord 200).
+pub fn op_get_attrib_imsg_on_istg(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+    req_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_ptr_ok(result_va) { return E_INVALIDARG }
+    let mid = match lookup_active_msg(state, obj_va) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let tags = match read_prop_tag_array(req_va) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let (alloc, attrs) = match state.messages.get_view(mid) {
+        .Some(m) => {
+            let out: Vec<u32> = Vec.with_capacity(tags.len())
+            for i in 0u64..tags.len() {
+                let fl = match msg_get_item(m.properties, tags[i]) {
+                    .Some(it) => it.flags
+                    .None => MSG_NOT_PRESENT
+                }
+                out.push(fl)
+            }
+            (m.alloc, move out)
+        }
+        .None => return MAPI_E_INVALID_OBJECT
+    }
+    let buf = match alloc.tag_array(mut state, attrs.view_of()) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    guest_wr_u64(result_va, buf)
+    S_OK
+}
+
+/// `SetAttribIMsgOnIStg@16` (ord 199).
+pub fn op_set_attrib_imsg_on_istg(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+    req_va: u64,
+    attrs_va: u64,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
+    let mid = match lookup_active_msg(state, obj_va) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let tags = match read_prop_tag_array(req_va) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let attrs = match read_prop_tag_array(attrs_va) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if tags.len() != attrs.len() { return E_INVALIDARG }
+    for i in 0u64..attrs.len() {
+        if (attrs[i] & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 { return E_INVALIDARG }
+    }
+    write_null_out(results_va)
+    let .Some(m) = state.messages.remove(mid) else { return MAPI_E_INVALID_OBJECT }
+    if !m.writable { state.messages.insert(mid, move m); return MAPI_E_NO_ACCESS }
+    if m.saving { state.messages.insert(mid, move m); return MAPI_E_BUSY }
+    let alloc = m.alloc
+    let problems: Vec<PropProblem> = []
+    for i in 0u64..tags.len() {
+        let tag = tags[i]
+        let pid = prop_id(tag)
+        if m.properties.remove(pid) is .Some(it) {
+            if it.prop.matches_tag(tag) {
+                it.flags = attrs[i]
+            } else {
+                problems.push(PropProblem { index: i.to_u32(), tag, scode: MAPI_E_NOT_FOUND })
+            }
+            m.properties.insert(pid, move it)
+        } else {
+            problems.push(PropProblem { index: i.to_u32(), tag, scode: MAPI_E_NOT_FOUND })
+        }
+    }
+    state.messages.insert(mid, move m)
+    alloc.finish_problems(mut state, problems.view_of(), results_va)
+}
+
+// ---------------------------------------------------------------------------
+// IMessage COM dispatch (22 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_message(
+    mut state: Mapi32ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    let this_va = a.rcx
+    let .Some(mid) = lookup_com_obj(state, this_va, KIND_MESSAGE) else {
+        return hr_ret(E_INVALIDARG)
+    }
+    match slot {
+        0u64 => {
+            // QueryInterface
+            let iid_va = a.rdx
+            let out_va = a.r8
+            if !out_ptr_ok(out_va) { return hr_ret(E_POINTER) }
+            write_null_out(out_va)
+            if iid_va == 0u64 || !readable(iid_va, 16u64) { return hr_ret(E_INVALIDARG) }
+            let g = rd_guid(iid_va)
+            if !guid_eq(g, guid_iunknown()) && !guid_eq(g, guid_imapiprop()) && !guid_eq(g, guid_imessage()) {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(m) = state.messages.remove(mid) else { return hr_ret(MAPI_E_INVALID_OBJECT) }
+            if m.refs == 0u32 || m.refs == 0xFFFF_FFFFu32 {
+                state.messages.insert(mid, move m)
+                return hr_ret(MAPI_E_INVALID_OBJECT)
+            }
+            m.refs += 1u32
+            state.messages.insert(mid, move m)
+            guest_wr_u64(out_va, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(m) = state.messages.remove(mid) else { return 0u64 }
+            let out_r: u32 = if m.refs == 0u32 || m.refs == 0xFFFF_FFFFu32 {
+                0u32
+            } else {
+                m.refs += 1u32
+                m.refs
+            }
+            state.messages.insert(mid, move m)
+            out_r.to_u64()
+        }
+        2u64 => {
+            let .Some(m) = state.messages.remove(mid) else { return 0u64 }
+            if m.refs == 0u32 { state.messages.insert(mid, move m); return 0u64 }
+            if m.refs > 1u32 {
+                m.refs -= 1u32
+                let rem = m.refs
+                state.messages.insert(mid, move m)
+                return rem.to_u64()
+            }
+            let stg = m.storage_va
+            let mal = m.malloc_va
+            let was_active = m.active
+            let cb = m.callback
+            let cdata = m.caller_data
+            m.refs = 0u32
+            m.active = false
+            m.storage_va = 0u64
+            m.malloc_va = 0u64
+            state.messages.insert(mid, move m)
+            if was_active {
+                if stg != 0u64 { com_release_va(stg) }
+                if mal != 0u64 { com_release_va(mal) }
+            }
+            if cb != 0u64 && is_valid_fn_target(state, cb) {
+                let _ = Mapi32ExtHost.call_guest8(cb, cdata.to_u64(), this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            let _ = state.messages.remove(mid)
+            free_com_obj(mut state, this_va)
+            Mapi32ExtHost.adjust_object_count(-1i32)
+            0u64
+        }
+        3u64 => hr_ret(iprop_get_last_error_common(a.i32(1u64), a.u32(2u64), a.r9))
+        4u64 => {
+            // SaveChanges
+            let flags = a.u32(1u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 || (flags & 3u32) == 3u32 {
+                return hr_ret(MAPI_E_UNKNOWN_FLAGS)
+            }
+            let .Some(m) = state.messages.remove(mid) else { return hr_ret(MAPI_E_INVALID_OBJECT) }
+            if !m.active { state.messages.insert(mid, move m); return hr_ret(MAPI_E_INVALID_OBJECT) }
+            if !m.writable { state.messages.insert(mid, move m); return hr_ret(MAPI_E_NO_ACCESS) }
+            if m.saving { state.messages.insert(mid, move m); return hr_ret(MAPI_E_BUSY) }
+            m.saving = true
+            let stg = m.storage_va
+            let snap_props = clone_msg_props(m.properties)
+            let snap_streams = clone_u32s(m.streams.items_view())
+            let commit = (m.flags & MSG_NO_COMMIT) == 0u32
+            state.messages.insert(mid, move m)
+            let sres = msg_store_save(mut state, stg, snap_props, snap_streams.view_of(), commit)
+            let .Some(m2) = state.messages.remove(mid) else { return hr_ret(MAPI_E_INVALID_OBJECT) }
+            m2.saving = false
+            match sres {
+                .Ok(new_set) => {
+                    m2.streams = move new_set
+                    m2.writable = (flags & 2u32) != 0u32
+                    state.messages.insert(mid, move m2)
+                    hr_ret(S_OK)
+                }
+                .Err(e) => {
+                    state.messages.insert(mid, move m2)
+                    hr_ret(op_map_storage_scode(e))
+                }
+            }
+        }
+        5u64 => hr_ret(msg_get_props(mut state, this_va, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        6u64 => {
+            // GetPropList
+            let flags = a.u32(1u64)
+            let out_va = a.r8
+            if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return hr_ret(MAPI_E_UNKNOWN_FLAGS) }
+            if !out_ptr_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            let amid = match lookup_active_msg(state, this_va) {
+                .Ok(id) => id
+                .Err(e) => return hr_ret(e)
+            }
+            let (alloc, tags) = match state.messages.get_view(amid) {
+                .Some(m) => {
+                    let ks = sorted_u32_keys(m.properties)
+                    let out: Vec<u32> = Vec.with_capacity(ks.len())
+                    for i in 0u64..ks.len() {
+                        if m.properties.get_view(ks[i]) is .Some(it) { out.push(it.prop.tag) }
+                    }
+                    (m.alloc, move out)
+                }
+                .None => return hr_ret(MAPI_E_INVALID_OBJECT)
+            }
+            let buf = match alloc.tag_array(mut state, tags.view_of()) {
+                .Ok(p) => p
+                .Err(e) => return hr_ret(e)
+            }
+            guest_wr_u64(out_va, buf)
+            hr_ret(S_OK)
+        }
+        7u64 => { write_null_out(a.arg(5u64)); hr_ret(MAPI_E_NO_SUPPORT) }
+        8u64 => hr_ret(msg_set_props(mut state, this_va, a.u32(1u64), a.r8, a.r9))
+        9u64 => hr_ret(msg_delete_props(mut state, this_va, a.rdx, a.r8))
+        10u64 => { write_null_out(a.arg(9u64)); hr_ret(MAPI_E_NO_SUPPORT) }
+        11u64 => { write_null_out(a.arg(7u64)); hr_ret(MAPI_E_NO_SUPPORT) }
+        12u64 => hr_ret(MAPI_E_NO_SUPPORT)
+        13u64 => { write_null_out(a.arg(4u64)); hr_ret(MAPI_E_NO_SUPPORT) }
+        14u64 | 18u64 => {
+            if !out_ptr_ok(a.r8) { return hr_ret(E_INVALIDARG) }
+            write_null_out(a.r8)
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        15u64 => {
+            let out_va = a.arg(4u64)
+            if !out_ptr_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            write_null_out(out_va)
+            hr_ret(MAPI_E_NOT_FOUND)
+        }
+        16u64 => {
+            let out_va = a.arg(4u64)
+            if !out_ptr_ok(out_va) { return hr_ret(E_INVALIDARG) }
+            write_null_out(out_va)
+            hr_ret(MAPI_E_NO_SUPPORT)
+        }
+        17u64 => hr_ret(MAPI_E_NOT_FOUND)
+        19u64 | 20u64 => hr_ret(MAPI_E_NO_SUPPORT)
+        21u64 => {
+            // SetReadFlag
+            let flags = a.u32(1u64)
+            if (flags & (0xFFFF_FFFFu32 ^ 5u32)) != 0u32 { return hr_ret(MAPI_E_NO_SUPPORT) }
+            let amid = match lookup_active_msg(state, this_va) {
+                .Ok(id) => id
+                .Err(e) => return hr_ret(e)
+            }
+            let .Some(m) = state.messages.remove(amid) else { return hr_ret(MAPI_E_INVALID_OBJECT) }
+            if !m.writable { state.messages.insert(amid, move m); return hr_ret(MAPI_E_NO_ACCESS) }
+            if m.saving { state.messages.insert(amid, move m); return hr_ret(MAPI_E_BUSY) }
+            let (attrs, cur): (u32, u32) = match msg_get_item(m.properties, MSG_FLAGS_TAG) {
+                .Some(it) => (it.flags, if it.prop.data.len() >= 4u64 { u32_le_at(it.prop.data.view_of(), 0u64) } else { 0u32 })
+                .None => (MSG_READABLE | MSG_WRITABLE, 0u32)
+            }
+            if (attrs & MSG_WRITABLE) == 0u32 {
+                state.messages.insert(amid, move m)
+                return hr_ret(MAPI_E_NO_ACCESS)
+            }
+            let bits = if (flags & 4u32) != 0u32 { cur & (0xFFFF_FFFFu32 ^ 1u32) } else { cur | 1u32 }
+            let prop = make_prop_u32(MSG_FLAGS_TAG, bits)
+            m.properties.insert(prop_id(MSG_FLAGS_TAG), MessageItem { prop: move prop, flags: attrs })
+            state.messages.insert(amid, move m)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv struct MsgPropSnap {
+    tag: u32
+    ok: bool
+    err_hr: i32
+    prop: MapiProp
+}
+
+priv fn msg_get_props(
+    mut state: Mapi32ExtState,
+    this_va: u64,
+    req_va: u64,
+    flags: u32,
+    count_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if !out_u32_ok(count_va) || !out_ptr_ok(result_va) { return E_INVALIDARG }
+    if (flags & (0xFFFF_FFFFu32 ^ MAPI_UNICODE)) != 0u32 { return MAPI_E_UNKNOWN_FLAGS }
+    let amid = match lookup_active_msg(state, this_va) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let has_req = req_va != 0u64
+    let wanted: Vec<u32> = if has_req {
+        match read_prop_tag_array(req_va) {
+            .Ok(t) => move t
+            .Err(e) => return e
+        }
+    } else {
+        []
+    }
+    let alloc = MapiAllocators.builtin()
+    let snaps: Vec<MsgPropSnap> = []
+    if state.messages.get_view(amid) is .Some(m) {
+        alloc = m.alloc
+        let list: Vec<u32> = if has_req {
+            move wanted
+        } else {
+            let ks = sorted_u32_keys(m.properties)
+            let out: Vec<u32> = Vec.with_capacity(ks.len())
+            for i in 0u64..ks.len() {
+                if m.properties.get_view(ks[i]) is .Some(it) { out.push(it.prop.tag) }
+            }
+            move out
+        }
+        for i in 0u64..list.len() {
+            let tag = list[i]
+            match msg_get_item(m.properties, tag) {
+                .None => snaps.push(MsgPropSnap { tag, ok: false, err_hr: MAPI_E_NOT_FOUND, prop: MapiProp { tag: 0u32, data: [] } })
+                .Some(it) => {
+                    if (it.flags & MSG_READABLE) == 0u32 {
+                        snaps.push(MsgPropSnap { tag, ok: false, err_hr: MAPI_E_NO_ACCESS, prop: MapiProp { tag: 0u32, data: [] } })
+                    } else {
+                        snaps.push(MsgPropSnap { tag, ok: true, err_hr: S_OK, prop: move it.prop })
+                    }
+                }
+            }
+        }
+    } else {
+        return MAPI_E_INVALID_OBJECT
+    }
+    let buf = match alloc.allocate(mut state, snaps.len() * SPROP_VALUE_SIZE) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let hr = S_OK
+    for i in 0u64..snaps.len() {
+        let dst = buf + i * SPROP_VALUE_SIZE
+        if snaps[i].ok {
+            if alloc.copy_prop_at(mut state, buf, dst, snaps[i].prop) is .Err(e) {
+                alloc.free_buf(state, buf)
+                return e
+            }
+        } else {
+            hr = MAPI_W_ERRORS_RETURNED
+            write_error_prop_at(dst, snaps[i].tag, snaps[i].err_hr)
+        }
+    }
+    guest_wr_u32(count_va, snaps.len().to_u32())
+    guest_wr_u64(result_va, buf)
+    hr
+}
+
+priv fn msg_set_props(
+    mut state: Mapi32ExtState,
+    this_va: u64,
+    count: u32,
+    values_va: u64,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
+    write_null_out(results_va)
+    let amid = match lookup_active_msg(state, this_va) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let values = match capture_prop_array(values_va, count) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    for i in 0u64..values.len() {
+        let t = values[i].tag
+        if prop_id(t) >= 0x8000u32 || prop_type(t) == PT_ERROR { return MAPI_E_NO_SUPPORT }
+    }
+    let .Some(m) = state.messages.remove(amid) else { return MAPI_E_INVALID_OBJECT }
+    if !m.writable { state.messages.insert(amid, move m); return MAPI_E_NO_ACCESS }
+    if m.saving { state.messages.insert(amid, move m); return MAPI_E_BUSY }
+    let alloc = m.alloc
+    let problems: Vec<PropProblem> = []
+    for i in 0u64..values.len() {
+        let prop = values[i].clone_prop()
+        let pid = prop_id(prop.tag)
+        let flags = match m.properties.get_view(pid) {
+            .Some(p) => p.flags
+            .None => MSG_READABLE | MSG_WRITABLE
+        }
+        if (flags & MSG_WRITABLE) == 0u32 {
+            problems.push(PropProblem { index: i.to_u32(), tag: prop.tag, scode: MAPI_E_NO_ACCESS })
+        } else {
+            m.properties.insert(pid, MessageItem { prop: move prop, flags })
+        }
+    }
+    state.messages.insert(amid, move m)
+    alloc.finish_problems(mut state, problems.view_of(), results_va)
+}
+
+priv fn msg_delete_props(
+    mut state: Mapi32ExtState,
+    this_va: u64,
+    req_va: u64,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+    if results_va != 0u64 && !out_ptr_ok(results_va) { return E_INVALIDARG }
+    write_null_out(results_va)
+    let amid = match lookup_active_msg(state, this_va) {
+        .Ok(id) => id
+        .Err(e) => return e
+    }
+    let tags = match read_prop_tag_array(req_va) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let .Some(m) = state.messages.remove(amid) else { return MAPI_E_INVALID_OBJECT }
+    if !m.writable { state.messages.insert(amid, move m); return MAPI_E_NO_ACCESS }
+    if m.saving { state.messages.insert(amid, move m); return MAPI_E_BUSY }
+    let alloc = m.alloc
+    let problems: Vec<PropProblem> = []
+    for i in 0u64..tags.len() {
+        let tag = tags[i]
+        if msg_get_item(m.properties, tag) is .Some(it) {
+            if (it.flags & (MSG_MANDATORY | MSG_WRITABLE)) != MSG_WRITABLE {
+                problems.push(PropProblem { index: i.to_u32(), tag, scode: MAPI_E_NO_ACCESS })
+            } else {
+                let _ = m.properties.remove(prop_id(tag))
+            }
+        }
+    }
+    state.messages.insert(amid, move m)
+    alloc.finish_problems(mut state, problems.view_of(), results_va)
+}
