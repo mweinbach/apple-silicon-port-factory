@@ -1,0 +1,1134 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/processor347.rs (Apple Silicon Port
+// Factory; retail-verified mf.dll!MFCreateMediaProcessor / CMFMediaProcessor
+// and CMFMediaProcessorStream COM implementation).
+
+/// `MFCreateMediaProcessor` and all 46 internal COM vtable slots (`0..46`
+/// relative to `VT_PROC_PRIMARY_BASE = 118`): `CMFMediaProcessor` primary (17),
+/// `IMFGetMultipleServiceProviders` (5), `IMFRateSupport` (6), `IMFRateControl`
+/// (5), `IMFTopologyNodeAttributeEditor` (4), and `CMFMediaProcessorStream` (9).
+namespace win32_mf_d
+
+// ---------------------------------------------------------------------------
+// Shared `CMFMediaProcessor` IUnknown helpers
+// ---------------------------------------------------------------------------
+
+priv fn proc_qi(
+    mut state: MfDState,
+    this: u64,
+    iface_slot: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if ppv == 0u64 { return E_INVALIDARG }
+    if !writable_guest_ptr(state, ppv) { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => {
+            port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let .Some(base) = proc_pin(mut state, this, iface_slot) else { return E_INVALIDARG }
+    let target: Option<u64> = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR
+        || iid == IID_IMFMEDIA_PROCESSOR || iid == IID_IMFMEDIA_PROCESSOR_EX
+    {
+        .Some(PROC_IFACE_PRIMARY)
+    } else if iid == IID_IMFGET_SERVICE || iid == IID_IMFGET_MULTIPLE_SERVICE_PROVIDERS {
+        .Some(PROC_IFACE_SERVICE)
+    } else if iid == IID_IMFRATE_SUPPORT {
+        .Some(PROC_IFACE_RATE_SUPPORT)
+    } else if iid == IID_IMFRATE_CONTROL {
+        .Some(PROC_IFACE_RATE_CONTROL)
+    } else if iid == IID_IMFTOPOLOGY_NODE_ATTRIBUTE_EDITOR {
+        .Some(PROC_IFACE_ATTR_EDITOR)
+    } else {
+        .None
+    }
+    let hr = match target {
+        .None => E_NOINTERFACE
+        .Some(slot) => {
+            match proc_add_ref_slot(mut state, base, slot) {
+                .Ok(ptr) => {
+                    port_guest_mem.GuestMemSys.wr_u64(ppv, ptr)
+                    S_OK
+                }
+                .Err(e) => e
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_add_ref(mut state: MfDState, this: u64, iface_slot: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_base_from_iface(this, iface_slot) else { return 0u32 }
+    if !proc_header_intact(state, base) { return 0u32 }
+    let .Some(obj) = state.proc_objs.remove(base) else { return 0u32 }
+    if obj.refs == 0u32 {
+        state.proc_objs.insert(base, move obj)
+        return 0u32
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.proc_objs.insert(base, move obj)
+    r
+}
+
+priv fn proc_release(mut state: MfDState, this: u64, iface_slot: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_base_from_iface(this, iface_slot) else { return 0u32 }
+    if !proc_header_intact(state, base) { return 0u32 }
+    proc_release_base(mut state, base)
+}
+
+// ---------------------------------------------------------------------------
+// Primary interface (`IMFMediaProcessorEx`, 17 slots, offset +0x00)
+// ---------------------------------------------------------------------------
+
+priv fn proc_get_event(
+    mut state: MfDState,
+    this: u64,
+    dw_flags: u32,
+    pp_event: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !writable_guest_ptr(state, pp_event) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_event, 0u64)
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = match proc_check_alive(mut state, base) {
+        .Err(e) => e
+        .Ok(_) => {
+            let eq = proc_event_queue(state, base)
+            let (ghr, ev) = com_call_out_ptr(mut state, eq, 3u64, dw_flags.to_u64())
+            if ghr < 0i32 {
+                if ev != 0u64 { let _ = com_call_release(mut state, ev) }
+                ghr
+            } else if write_guest_ptr_checked(state, pp_event, ev).is_err() {
+                let _ = com_call_release(mut state, ev)
+                E_POINTER
+            } else {
+                S_OK
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_begin_get_event(
+    mut state: MfDState,
+    this: u64,
+    p_callback: u64,
+    punk_state: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = if p_callback == 0u64 {
+        E_INVALIDARG
+    } else if !proc_validate_com_slots(p_callback, 4u64) {
+        E_POINTER
+    } else if punk_state != 0u64 && !proc_validate_com_slots(punk_state, 2u64) {
+        E_POINTER
+    } else {
+        match proc_check_alive(mut state, base) {
+            .Err(e) => e
+            .Ok(_) => {
+                let eq = proc_event_queue(state, base)
+                com_call_slot4(mut state, eq, 4u64, p_callback, punk_state, 0u64, 0u64)
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_end_get_event(
+    mut state: MfDState,
+    this: u64,
+    p_result: u64,
+    pp_event: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = if p_result == 0u64 || pp_event == 0u64 {
+        E_INVALIDARG
+    } else if !writable_guest_ptr(state, pp_event) {
+        E_POINTER
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(pp_event, 0u64)
+        if !proc_validate_com_slots(p_result, 7u64) {
+            E_POINTER
+        } else {
+            match proc_check_alive(mut state, base) {
+                .Err(e) => e
+                .Ok(_) => {
+                    let eq = proc_event_queue(state, base)
+                    let (ehr, ev) = com_call_out_ptr(mut state, eq, 5u64, p_result)
+                    if ehr < 0i32 {
+                        if ev != 0u64 { let _ = com_call_release(mut state, ev) }
+                        ehr
+                    } else if write_guest_ptr_checked(state, pp_event, ev).is_err() {
+                        let _ = com_call_release(mut state, ev)
+                        E_POINTER
+                    } else {
+                        S_OK
+                    }
+                }
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_queue_event(
+    mut state: MfDState,
+    this: u64,
+    met: u32,
+    guid_ext: u64,
+    hr_status: i32,
+    pv_value: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = match proc_check_alive(mut state, base) {
+        .Err(e) => e
+        .Ok(_) => {
+            let ext_res = read_guest_guid(guid_ext)
+            match ext_res {
+                .Err(e) => e
+                .Ok(ext) => {
+                    if pv_value != 0u64 && !readable_range(pv_value, PROPVARIANT_SIZE) {
+                        E_POINTER
+                    } else {
+                        let scratch = priv_alloc_zero(mut state, 40u64)
+                        if scratch == 0u64 {
+                            E_OUTOFMEMORY
+                        } else {
+                            guest_write_guid_raw(scratch, ext)
+                            let pv_arg = if pv_value == 0u64 {
+                                0u64
+                            } else {
+                                let bytes = guest_read_bytes_raw(pv_value, PROPVARIANT_SIZE)
+                                guest_write_bytes_raw(scratch + 16u64, bytes.view_of())
+                                scratch + 16u64
+                            }
+                            let eq = proc_event_queue(state, base)
+                            let qhr = com_call_slot4(
+                                mut state, eq, 7u64, met.to_u64(), scratch, hr_rax(hr_status), pv_arg,
+                            )
+                            priv_free(mut state, scratch)
+                            qhr
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_get_characteristics(
+    mut state: MfDState,
+    this: u64,
+    pdw_chars: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !writable_guest_bytes(state, pdw_chars, 4u64) { return E_POINTER }
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = match proc_check_alive(mut state, base) {
+        .Err(e) => e
+        .Ok(expected_gen) => {
+            let has_topo = state.proc_objs.get_view(base)
+                .map { move o => !o.shutdown && o.topology.is_some() } ?? false
+            if !has_topo {
+                if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { MF_E_UNEXPECTED }
+            } else {
+                match proc_clone_sources(mut state, base) {
+                    .Err(e) => e
+                    .Ok(srcs) => {
+                        let combined: u32 = 0u32
+                        let err: i32 = S_OK
+                        for i in 0u64..srcs.len() {
+                            let (chr, ch) = com_call_out_u32(mut state, srcs[i], 7u64)
+                            if chr < 0i32 {
+                                err = chr
+                                break
+                            }
+                            combined = combined | ch
+                        }
+                        proc_release_ptr_vec(mut state, srcs.view_of())
+                        if err < 0i32 {
+                            err
+                        } else if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+                            if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { MF_E_UNEXPECTED }
+                        } else if write_guest_u32_checked(state, pdw_chars, combined).is_err() {
+                            E_POINTER
+                        } else {
+                            S_OK
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_collect_source_streams(mut state: MfDState, base: u64) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let raw: Vec<u64> = []
+    if state.proc_objs.get_view(base) is .Some(obj) {
+        for i in 0u64..obj.streams.len() {
+            let sva = obj.streams[i].stream_va
+            if state.proc_streams.get_view(sva) is .Some(s) && s.source_stream_va != 0u64 {
+                raw.push(s.source_stream_va)
+            }
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        if proc_retain_com(mut state, raw[i]) is .Ok(p) { out.push(p) }
+    }
+    out
+}
+
+priv fn proc_stop(mut state: MfDState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = proc_stop_inner(mut state, base)
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_stop_inner(mut state: MfDState, base: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let expected_gen = match proc_check_alive(mut state, base) {
+        .Ok(g) => g
+        .Err(e) => return e
+    }
+    let ahr = proc_control_acquire(mut state, base, expected_gen)
+    if ahr < 0i32 { return ahr }
+    let src_streams = proc_collect_source_streams(mut state, base)
+    let op_hr: i32 = S_OK
+    match proc_clone_sources(mut state, base) {
+        .Err(e) if e == MF_E_SHUTDOWN => {
+            proc_release_ptr_vec(mut state, src_streams.view_of())
+            proc_control_release(mut state, base)
+            return MF_E_SHUTDOWN
+        }
+        .Err(e) if e == E_UNEXPECTED => {}
+        .Err(e) => op_hr = e
+        .Ok(srcs) => {
+            for i in 0u64..srcs.len() {
+                let shr = com_call_slot4(mut state, srcs[i], 10u64, 0u64, 0u64, 0u64, 0u64)
+                if shr < 0i32 {
+                    op_hr = shr
+                    break
+                }
+                let dhr = proc_drain_transition_event(mut state, srcs[i], ME_SOURCE_STOPPED)
+                if dhr < 0i32 {
+                    op_hr = dhr
+                    break
+                }
+            }
+            proc_release_ptr_vec(mut state, srcs.view_of())
+            if op_hr >= 0i32 {
+                for i in 0u64..src_streams.len() {
+                    let dhr = proc_drain_transition_event(mut state, src_streams[i], ME_STREAM_STOPPED)
+                    if dhr < 0i32 {
+                        op_hr = dhr
+                        break
+                    }
+                }
+            }
+        }
+    }
+    proc_release_ptr_vec(mut state, src_streams.view_of())
+    let cur_gen = match proc_check_alive(mut state, base) {
+        .Ok(g) => g
+        .Err(e) => {
+            proc_control_release(mut state, base)
+            return e
+        }
+    }
+    if cur_gen != expected_gen {
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    if op_hr >= 0i32 {
+        if state.proc_objs.remove(base) is .Some(_raw_obj) {
+        let obj = _raw_obj
+            obj.phase = .Stopped
+            obj.eop_queued = false
+            state.proc_objs.insert(base, move obj)
+        }
+    }
+    let eq = proc_event_queue(state, base)
+    let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STOPPED, op_hr)
+    proc_control_release(mut state, base)
+    S_OK
+}
+
+priv fn proc_pause(mut state: MfDState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = proc_pause_inner(mut state, base)
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_pause_inner(mut state: MfDState, base: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let expected_gen = match proc_check_alive(mut state, base) {
+        .Ok(g) => g
+        .Err(e) => return e
+    }
+    let ahr = proc_control_acquire(mut state, base, expected_gen)
+    if ahr < 0i32 { return ahr }
+    let phase = state.proc_objs.get_view(base).map { move o => o.phase } ?? .Stopped
+    if phase != .Started {
+        let eq = proc_event_queue(state, base)
+        let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_PAUSED, MF_E_INVALID_STATE_TRANSITION)
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    let src_streams = proc_collect_source_streams(mut state, base)
+    let op_hr: i32 = S_OK
+    match proc_clone_sources(mut state, base) {
+        .Err(e) if e == MF_E_SHUTDOWN => {
+            proc_release_ptr_vec(mut state, src_streams.view_of())
+            proc_control_release(mut state, base)
+            return MF_E_SHUTDOWN
+        }
+        .Err(e) if e == E_UNEXPECTED => {}
+        .Err(e) => op_hr = e
+        .Ok(srcs) => {
+            for i in 0u64..srcs.len() {
+                let phr = com_call_slot4(mut state, srcs[i], 11u64, 0u64, 0u64, 0u64, 0u64)
+                if phr < 0i32 {
+                    op_hr = phr
+                    break
+                }
+                let dhr = proc_drain_transition_event(mut state, srcs[i], ME_SOURCE_PAUSED)
+                if dhr < 0i32 {
+                    op_hr = dhr
+                    break
+                }
+            }
+            proc_release_ptr_vec(mut state, srcs.view_of())
+            if op_hr >= 0i32 {
+                for i in 0u64..src_streams.len() {
+                    let dhr = proc_drain_transition_event(mut state, src_streams[i], ME_STREAM_PAUSED)
+                    if dhr < 0i32 {
+                        op_hr = dhr
+                        break
+                    }
+                }
+            }
+        }
+    }
+    proc_release_ptr_vec(mut state, src_streams.view_of())
+    let cur_gen = match proc_check_alive(mut state, base) {
+        .Ok(g) => g
+        .Err(e) => {
+            proc_control_release(mut state, base)
+            return e
+        }
+    }
+    if cur_gen != expected_gen {
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    if op_hr >= 0i32 {
+        if state.proc_objs.remove(base) is .Some(_raw_obj) {
+        let obj = _raw_obj
+            obj.phase = .Paused
+            state.proc_objs.insert(base, move obj)
+        }
+    }
+    let eq = proc_event_queue(state, base)
+    let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_PAUSED, op_hr)
+    proc_control_release(mut state, base)
+    S_OK
+}
+
+priv fn proc_shutdown(mut state: MfDState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = match proc_check_alive(mut state, base) {
+        .Err(e) => e
+        .Ok(_) => {
+            proc_retire_internals(mut state, base)
+            S_OK
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_set_topology(mut state: MfDState, this: u64, p_topology: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = proc_set_topology_inner(mut state, base, p_topology)
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_set_topology_inner(mut state: MfDState, base: u64, p_topology: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if proc_check_alive(mut state, base) is .Err(e) { return e }
+    let new_topo: Option<ActiveTopology> = if p_topology == 0u64 {
+        .None
+    } else {
+        match proc_snapshot_topology(mut state, p_topology) {
+            .Ok(t) => .Some(move t)
+            .Err(hr) => return hr
+        }
+    }
+    if proc_check_alive(mut state, base).is_err() {
+        if new_topo is .Some(t) { proc_release_topology(mut state, t) }
+        return MF_E_SHUTDOWN
+    }
+    let new_topo_va = match new_topo {
+        .Some(t) => t.topology_va
+        .None => 0u64
+    }
+    let .Some(obj) = state.proc_objs.remove(base) else {
+        if new_topo is .Some(t) { proc_release_topology(mut state, t) }
+        return MF_E_SHUTDOWN
+    }
+    obj.generation = wrap_add64(obj.generation, 1u64)
+    let new_gen = obj.generation
+    obj.phase = .Stopped
+    obj.eop_queued = false
+    let old_topo = std.mem.replace(mut obj.topology, move new_topo)
+    let old_streams = std.mem.take(mut obj.streams)
+    let qm_raw = obj.quality_manager_va
+    state.proc_objs.insert(base, move obj)
+    let retained_topo: u64 = 0u64
+    if new_topo_va != 0u64 {
+        retained_topo = proc_retain_com(mut state, new_topo_va).ok() ?? 0u64
+    }
+    let retained_qm: u64 = 0u64
+    if qm_raw != 0u64 {
+        retained_qm = proc_retain_com(mut state, qm_raw).ok() ?? 0u64
+    }
+    proc_release_streams(mut state, old_streams.view_of())
+    if old_topo is .Some(ot) { proc_release_topology(mut state, ot) }
+    if retained_qm != 0u64 {
+        let _ = com_call_slot4(mut state, retained_qm, 3u64, retained_topo, 0u64, 0u64, 0u64)
+        let _ = com_call_release(mut state, retained_qm)
+    }
+    if proc_check_alive(mut state, base).ok() != .Some(new_gen) {
+        if retained_topo != 0u64 { let _ = com_call_release(mut state, retained_topo) }
+        return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+    }
+    if retained_topo != 0u64 {
+        let eq = proc_event_queue(state, base)
+        let _ = proc_queue_notify_presentation_time(mut state, eq)
+        let _ = proc_queue_event_unk(mut state, eq, ME_MEDIA_PROCESSOR_TOPOLOGY_SET, S_OK, retained_topo)
+        let _ = com_call_release(mut state, retained_topo)
+    }
+    S_OK
+}
+
+priv fn proc_force_end_topology(mut state: MfDState, this: u64, p_topology: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = proc_force_end_topology_inner(mut state, base, p_topology)
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_force_end_topology_inner(
+    mut state: MfDState,
+    base: u64,
+    p_topology: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if proc_check_alive(mut state, base) is .Err(e) { return e }
+    let query_id: Option<u64> = if p_topology == 0u64 {
+        .None
+    } else {
+        let t = match proc_call_qi_adopt(mut state, p_topology, IID_IMFTOPOLOGY) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let (ihr, tid) = com_call_out_u64(mut state, t, 33u64)
+        let _ = com_call_release(mut state, t)
+        if ihr < 0i32 { return ihr }
+        .Some(tid)
+    }
+    if proc_check_alive(mut state, base) is .Err(e) { return e }
+    let .Some(obj) = state.proc_objs.remove(base) else { return MF_E_SHUTDOWN }
+    let matches = match obj.topology {
+        .None => false
+        .Some(cur) => p_topology == 0u64 || cur.topology_va == p_topology || query_id == .Some(cur.topo_id)
+    }
+    if !matches {
+        state.proc_objs.insert(base, move obj)
+        return S_OK
+    }
+    obj.generation = wrap_add64(obj.generation, 1u64)
+    obj.phase = .Stopped
+    obj.eop_queued = false
+    let old_topo = std.mem.take(mut obj.topology)
+    let old_streams = std.mem.take(mut obj.streams)
+    state.proc_objs.insert(base, move obj)
+    proc_release_streams(mut state, old_streams.view_of())
+    if old_topo is .Some(ot) { proc_release_topology(mut state, ot) }
+    S_OK
+}
+
+priv fn proc_set_quality_manager(mut state: MfDState, this: u64, p_qm: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = match proc_check_alive(mut state, base) {
+        .Err(e) => e
+        .Ok(_) => {
+            let next_res: Result<u64, i32> = if p_qm == 0u64 {
+                .Ok(0u64)
+            } else {
+                proc_call_qi_adopt(mut state, p_qm, IID_IMFQUALITY_MANAGER)
+            }
+            match next_res {
+                .Err(e) => e
+                .Ok(next) => {
+                    if proc_check_alive(mut state, base).is_err() {
+                        if next != 0u64 { let _ = com_call_release(mut state, next) }
+                        MF_E_SHUTDOWN
+                    } else if state.proc_objs.remove(base) is .Some(_raw_obj) {
+        let obj = _raw_obj
+                        let old = obj.quality_manager_va
+                        obj.quality_manager_va = next
+                        state.proc_objs.insert(base, move obj)
+                        if old != 0u64 { let _ = com_call_release(mut state, old) }
+                        S_OK
+                    } else {
+                        if next != 0u64 { let _ = com_call_release(mut state, next) }
+                        MF_E_SHUTDOWN
+                    }
+                }
+            }
+        }
+    }
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_handle_format_invalidated(mut state: MfDState, this: u64, p_event: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else { return E_INVALIDARG }
+    let hr = proc_handle_format_invalidated_inner(mut state, base, p_event)
+    let _ = proc_release_base(mut state, base)
+    hr
+}
+
+priv fn proc_handle_format_invalidated_inner(
+    mut state: MfDState,
+    base: u64,
+    p_event: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if proc_check_alive(mut state, base) is .Err(e) { return e }
+    if p_event == 0u64 { return E_POINTER }
+    let ev_guard = match proc_retain_com(mut state, p_event) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if com_method_hr(p_event, 8u64).is_err() {
+        let _ = com_call_release(mut state, ev_guard)
+        return E_POINTER
+    }
+    if proc_check_alive(mut state, base) is .Err(e) {
+        let _ = com_call_release(mut state, ev_guard)
+        return e
+    }
+    let (topo_va, conn_ids, bound_srcs): (u64, Vec<u64>, Vec<u64>) = {
+        let .Some(obj) = state.proc_objs.get_view(base) else {
+            let _ = com_call_release(mut state, ev_guard)
+            return MF_E_SHUTDOWN
+        }
+        match obj.topology {
+            .None => (0u64, [], [])
+            .Some(t) => {
+                let cids: Vec<u64> = []
+                for i in 0u64..t.connected_source_node_ids.len() {
+                    cids.push(t.connected_source_node_ids[i])
+                }
+                let bs: Vec<u64> = []
+                for i in 0u64..t.sources.len() { bs.push(t.sources[i].source_va) }
+                (t.topology_va, move cids, move bs)
+            }
+        }
+    }
+    let ret_topo: u64 = 0u64
+    if topo_va != 0u64 {
+        ret_topo = proc_retain_com(mut state, topo_va).ok() ?? 0u64
+    }
+    let (ghr, out_node_id) = attr_get_u64(mut state, p_event, MF_EVENT_OUTPUT_NODE)
+    let _ = com_call_release(mut state, ev_guard)
+    if ghr < 0i32 || out_node_id == std.u64.MAX || ret_topo == 0u64 {
+        if ret_topo != 0u64 { let _ = com_call_release(mut state, ret_topo) }
+        return S_OK
+    }
+    let (nhr, node_raw) = com_call_out_ptr(mut state, ret_topo, 40u64, out_node_id)
+    let _ = com_call_release(mut state, ret_topo)
+    if nhr < 0i32 || node_raw == 0u64 {
+        if node_raw != 0u64 { let _ = com_call_release(mut state, node_raw) }
+        return if nhr < 0i32 { nhr } else { MF_E_NOT_FOUND }
+    }
+    if proc_adopt_com(node_raw).is_err() { return E_POINTER }
+    let src_node = match proc_find_connected_source_node(mut state, node_raw) {
+        .Ok(sn) => sn
+        .Err(e) => return e
+    }
+    let (idhr, src_node_id) = com_call_out_u64(mut state, src_node, 36u64)
+    if idhr < 0i32 || !u32_vec_contains(conn_ids.view_of(), src_node_id) {
+        let _ = com_call_release(mut state, src_node)
+        return if idhr < 0i32 { idhr } else { E_FAIL }
+    }
+    let has_bound = match proc_get_node_unk(mut state, src_node, MF_TOPONODE_SOURCE, IID_IMFMEDIA_SOURCE) {
+        .Some(sv) => {
+            let m = u32_vec_contains(bound_srcs.view_of(), sv)
+            let _ = com_call_release(mut state, sv)
+            m
+        }
+        .None => false
+    }
+    let _ = com_call_release(mut state, src_node)
+    if !has_bound { return E_FAIL }
+    if proc_check_alive(mut state, base).is_err() { return MF_E_SHUTDOWN }
+    S_OK
+}
+
+@derive(Copy, Eq, Show)
+priv struct StagedStreamEvent {
+    met: u32
+    stream_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StagedReplacement {
+    stream_va: u64
+    bound_ms: u64
+}
+
+priv fn proc_start_with_telemetry(
+    mut state: MfDState,
+    this: u64,
+    pguid_time_fmt: u64,
+    pvar_start: u64,
+    p_telemetry: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pvar_start == 0u64 { return E_INVALIDARG }
+    if !readable_range(pvar_start, PROPVARIANT_SIZE) { return E_POINTER }
+    let start_bytes = guest_read_bytes_raw(pvar_start, PROPVARIANT_SIZE)
+    let telem_guard: u64 = 0u64
+    if p_telemetry != 0u64 {
+        telem_guard = match proc_retain_com(mut state, p_telemetry) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    let time_fmt = if pguid_time_fmt == 0u64 {
+        GUID_ZERO
+    } else {
+        match read_guest_guid(pguid_time_fmt) {
+            .Ok(g) => g
+            .Err(hr) => {
+                if telem_guard != 0u64 { let _ = com_call_release(mut state, telem_guard) }
+                return hr
+            }
+        }
+    }
+    let vt = start_bytes[0u64].to_u16() | (start_bytes[1u64].to_u16() << 8u16)
+    let .Some(base) = proc_pin(mut state, this, PROC_IFACE_PRIMARY) else {
+        if telem_guard != 0u64 { let _ = com_call_release(mut state, telem_guard) }
+        return E_INVALIDARG
+    }
+    let hr = proc_start_inner(mut state, base, time_fmt, vt, start_bytes.view_of())
+    let _ = proc_release_base(mut state, base)
+    if telem_guard != 0u64 { let _ = com_call_release(mut state, telem_guard) }
+    hr
+}
+
+priv fn proc_start_inner(
+    mut state: MfDState,
+    base: u64,
+    time_fmt: Guid,
+    vt: u16,
+    start_bytes: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let expected_gen = match proc_check_alive(mut state, base) {
+        .Ok(g) => g
+        .Err(e) => return e
+    }
+    if time_fmt != GUID_ZERO { return MF_E_UNSUPPORTED_TIME_FORMAT }
+    if vt != VT_EMPTY && vt != VT_I8 { return MF_E_INVALIDTYPE }
+    let ahr = proc_control_acquire(mut state, base, expected_gen)
+    if ahr < 0i32 { return ahr }
+    let (proc_id, has_topo, src_pairs, routes) = {
+        let .Some(obj) = state.proc_objs.remove(base) else {
+            proc_control_release(mut state, base)
+            return MF_E_SHUTDOWN
+        }
+        if obj.shutdown || obj.generation != expected_gen {
+            state.proc_objs.insert(base, move obj)
+            proc_control_release(mut state, base)
+            return MF_E_SHUTDOWN
+        }
+        obj.phase = .Stopped
+        let pid = obj.id
+        let sp: Vec<BoundSource> = []
+        let rt: Vec<OutputRoute> = []
+        let ht = false
+        if obj.topology is .Some(t) {
+            ht = true
+            for i in 0u64..t.sources.len() { sp.push(t.sources[i]) }
+            for i in 0u64..t.outputs.len() { rt.push(t.outputs[i]) }
+        }
+        state.proc_objs.insert(base, move obj)
+        (pid, ht, move sp, move rt)
+    }
+    let eq = proc_event_queue(state, base)
+    if !has_topo {
+        let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, E_UNEXPECTED)
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    let vhr = proc_validate_routes(mut state, base, expected_gen)
+    if vhr < 0i32 {
+        if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+            let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, vhr)
+        }
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    let scratch = priv_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 {
+        proc_control_release(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    guest_write_bytes_raw(scratch + 16u64, start_bytes)
+    let drained: Vec<DrainedStream> = []
+    let started_time: Option<i64> = .None
+    for i in 0u64..src_pairs.len() {
+        if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+            priv_free(mut state, scratch)
+            proc_release_drained(mut state, drained.view_of())
+            proc_control_release(mut state, base)
+            return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+        }
+        let cur_src = src_pairs[i].source_va
+        let cur_pd = src_pairs[i].pd_va
+        if proc_retain_com(mut state, cur_src).is_err() {
+            priv_free(mut state, scratch)
+            proc_release_drained(mut state, drained.view_of())
+            proc_control_release(mut state, base)
+            return E_POINTER
+        }
+        if proc_retain_com(mut state, cur_pd).is_err() {
+            let _ = com_call_release(mut state, cur_src)
+            priv_free(mut state, scratch)
+            proc_release_drained(mut state, drained.view_of())
+            proc_control_release(mut state, base)
+            return E_POINTER
+        }
+        let shr = com_call_slot4(
+            mut state, cur_src, 9u64, cur_pd, scratch, scratch + 16u64, 0u64,
+        )
+        let _ = com_call_release(mut state, cur_pd)
+        if shr < 0i32 {
+            let _ = com_call_release(mut state, cur_src)
+            priv_free(mut state, scratch)
+            proc_release_drained(mut state, drained.view_of())
+            if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+                let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, shr)
+            }
+            proc_control_release(mut state, base)
+            return S_OK
+        }
+        let d_res = proc_drain_source_start(mut state, cur_src, mut drained)
+        let _ = com_call_release(mut state, cur_src)
+        match d_res {
+            .Err(dhr) => {
+                priv_free(mut state, scratch)
+                proc_release_drained(mut state, drained.view_of())
+                if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+                    let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, dhr)
+                }
+                proc_control_release(mut state, base)
+                return S_OK
+            }
+            .Ok(st) => {
+                if started_time.is_none() { started_time = st }
+            }
+        }
+    }
+    priv_free(mut state, scratch)
+    if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+        proc_release_drained(mut state, drained.view_of())
+        proc_control_release(mut state, base)
+        return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+    }
+    let resolved_ids: Vec<u64> = []
+    let resolved_ms: Vec<u64> = []
+    for i in 0u64..routes.len() {
+        let found: Option<u64> = .None
+        for j in 0u64..drained.len() {
+            if !drained[j].taken && drained[j].source_va == routes[i].source_va
+                && drained[j].stream_id == routes[i].stream_id
+            {
+                drained[j].taken = true
+                found = .Some(j)
+                break
+            }
+        }
+        let .Some(fi) = found else {
+            proc_release_ptr_vec(mut state, resolved_ms.view_of())
+            proc_release_drained(mut state, drained.view_of())
+            if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+                let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, MF_E_TOPO_MISSING_STREAM_DESCRIPTOR)
+            }
+            proc_control_release(mut state, base)
+            return S_OK
+        }
+        let ms_va = drained[fi].stream_va
+        let dhr = proc_drain_transition_event(mut state, ms_va, drained[fi].transition)
+        if dhr < 0i32 {
+            let _ = com_call_release(mut state, ms_va)
+            proc_release_ptr_vec(mut state, resolved_ms.view_of())
+            proc_release_drained(mut state, drained.view_of())
+            if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+                let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, dhr)
+            }
+            proc_control_release(mut state, base)
+            return S_OK
+        }
+        resolved_ids.push(routes[i].output_node_id)
+        resolved_ms.push(ms_va)
+    }
+    let leftover = false
+    for j in 0u64..drained.len() {
+        if !drained[j].taken { leftover = true }
+    }
+    proc_release_drained(mut state, drained.view_of())
+    if leftover {
+        proc_release_ptr_vec(mut state, resolved_ms.view_of())
+        if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+            let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, MF_E_TOPO_UNSUPPORTED)
+        }
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+        proc_release_ptr_vec(mut state, resolved_ms.view_of())
+        proc_control_release(mut state, base)
+        return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+    }
+    let vhr2 = proc_validate_routes(mut state, base, expected_gen)
+    if vhr2 < 0i32 {
+        proc_release_ptr_vec(mut state, resolved_ms.view_of())
+        if proc_check_alive(mut state, base).ok() == .Some(expected_gen) {
+            let _ = proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, vhr2)
+        }
+        proc_control_release(mut state, base)
+        return S_OK
+    }
+    let additions: Vec<ActiveStreamSlot> = []
+    let replacements: Vec<StagedReplacement> = []
+    let events: Vec<StagedStreamEvent> = []
+    let stage_err: i32 = S_OK
+    let stage_idx: u64 = 0u64
+    while stage_idx < resolved_ids.len() {
+        let onid = resolved_ids[stage_idx]
+        let bms = resolved_ms[stage_idx]
+        let existing: Option<u64> = {
+            let .Some(obj) = state.proc_objs.get_view(base) else {
+                stage_err = MF_E_SHUTDOWN
+                break
+            }
+            if obj.shutdown || obj.generation != expected_gen {
+                stage_err = if obj.shutdown { MF_E_SHUTDOWN } else { S_FALSE }
+                break
+            }
+            let f: Option<u64> = .None
+            for k in 0u64..obj.streams.len() {
+                if obj.streams[k].output_node_id == onid {
+                    f = .Some(obj.streams[k].stream_va)
+                    break
+                }
+            }
+            f
+        }
+        if existing is .Some(sva) {
+            if !proc_stream_pin(mut state, sva) {
+                stage_err = E_UNEXPECTED
+                break
+            }
+            replacements.push(StagedReplacement { stream_va: sva, bound_ms: bms })
+            events.push(StagedStreamEvent { met: ME_UPDATED_STREAM, stream_va: sva })
+            stage_idx += 1u64
+            continue
+        }
+        if state.proc_streams.len() >= PROC_MAX_LIVE_STREAMS || !ensure_vtables(mut state) {
+            stage_err = E_OUTOFMEMORY
+            break
+        }
+        let seq_raw = match MfDHost.mf_create_event_queue() {
+            .Ok(p) => p
+            .Err(ehr) => {
+                stage_err = ehr
+                break
+            }
+        }
+        if proc_adopt_com(seq_raw).is_err() {
+            stage_err = E_UNEXPECTED
+            break
+        }
+        let hdr = alloc_com_header(mut state, [state.vtables.proc_stream])
+        if hdr == 0u64 {
+            let _ = com_call_slot4(mut state, seq_raw, 9u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = com_call_release(mut state, seq_raw)
+            stage_err = E_OUTOFMEMORY
+            break
+        }
+        // Two refs: one for `additions` (ProcObj.streams), one for `events`.
+        state.proc_streams.insert(hdr, ProcStreamObj {
+            refs: 2u32
+            parent_va: base
+            parent_id: proc_id
+            topology_gen: expected_gen
+            output_node_id: onid
+            event_queue_va: seq_raw
+            shutdown: false
+            ended: false
+            in_flight: false
+            source_stream_va: bms
+        })
+        additions.push(ActiveStreamSlot { output_node_id: onid, stream_va: hdr })
+        events.push(StagedStreamEvent { met: ME_NEW_STREAM, stream_va: hdr })
+        stage_idx += 1u64
+    }
+    if stage_err != S_OK {
+        while stage_idx < resolved_ms.len() {
+            let _ = com_call_release(mut state, resolved_ms[stage_idx])
+            stage_idx += 1u64
+        }
+        for i in 0u64..replacements.len() {
+            let _ = com_call_release(mut state, replacements[i].bound_ms)
+        }
+        proc_release_streams(mut state, additions.view_of())
+        for i in 0u64..events.len() {
+            let _ = proc_stream_release_base(mut state, events[i].stream_va)
+        }
+        proc_control_release(mut state, base)
+        return if stage_err == S_FALSE { S_OK } else { stage_err }
+    }
+    if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+        for i in 0u64..replacements.len() {
+            let _ = com_call_release(mut state, replacements[i].bound_ms)
+        }
+        proc_release_streams(mut state, additions.view_of())
+        for i in 0u64..events.len() {
+            let _ = proc_stream_release_base(mut state, events[i].stream_va)
+        }
+        proc_control_release(mut state, base)
+        return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+    }
+    let retired_ms: Vec<u64> = []
+    for i in 0u64..replacements.len() {
+        let rep = replacements[i]
+        if state.proc_streams.remove(rep.stream_va) is .Some(_raw_s) {
+        let s = _raw_s
+            if s.source_stream_va != 0u64 { retired_ms.push(s.source_stream_va) }
+            s.ended = false
+            s.source_stream_va = rep.bound_ms
+            state.proc_streams.insert(rep.stream_va, s)
+        } else {
+            retired_ms.push(rep.bound_ms)
+        }
+    }
+    if state.proc_objs.remove(base) is .Some(_raw_obj) {
+        let obj = _raw_obj
+        for i in 0u64..additions.len() { obj.streams.push(additions[i]) }
+        obj.phase = .Started
+        obj.eop_queued = false
+        state.proc_objs.insert(base, move obj)
+    }
+    proc_release_ptr_vec(mut state, retired_ms.view_of())
+    let q_err: i32 = S_OK
+    let ev_i: u64 = 0u64
+    while ev_i < events.len() {
+        if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+            q_err = if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_FALSE }
+            break
+        }
+        let e = events[ev_i]
+        let qhr = proc_queue_event_unk(mut state, eq, e.met, S_OK, e.stream_va)
+        let _ = proc_stream_release_base(mut state, e.stream_va)
+        ev_i += 1u64
+        if qhr < 0i32 {
+            q_err = qhr
+            break
+        }
+    }
+    while ev_i < events.len() {
+        let _ = proc_stream_release_base(mut state, events[ev_i].stream_va)
+        ev_i += 1u64
+    }
+    if q_err != S_OK {
+        proc_control_release(mut state, base)
+        return if q_err == S_FALSE { S_OK } else { q_err }
+    }
+    if proc_check_alive(mut state, base).ok() != .Some(expected_gen) {
+        proc_control_release(mut state, base)
+        return if proc_is_retired(state, base) { MF_E_SHUTDOWN } else { S_OK }
+    }
+    let final_hr = match started_time {
+        .Some(ts) => proc_queue_event_i8(mut state, eq, ME_SOURCE_STARTED, S_OK, ts)
+        .None => proc_queue_event_empty(mut state, eq, ME_SOURCE_STARTED, S_OK)
+    }
+    proc_control_release(mut state, base)
+    final_hr
+}
+
+priv fn dispatch_proc_primary(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => hr_rax(proc_qi(mut state, a.rcx, PROC_IFACE_PRIMARY, a.rdx, a.r8))
+        1u64 => proc_add_ref(mut state, a.rcx, PROC_IFACE_PRIMARY).to_u64()
+        2u64 => proc_release(mut state, a.rcx, PROC_IFACE_PRIMARY).to_u64()
+        3u64 => hr_rax(proc_get_event(mut state, a.rcx, a.u32(1u64), a.r8))
+        4u64 => hr_rax(proc_begin_get_event(mut state, a.rcx, a.rdx, a.r8))
+        5u64 => hr_rax(proc_end_get_event(mut state, a.rcx, a.rdx, a.r8))
+        6u64 => hr_rax(proc_queue_event(mut state, a.rcx, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))
+        7u64 => hr_rax(proc_get_characteristics(mut state, a.rcx, a.rdx))
+        8u64 => hr_rax(proc_start_with_telemetry(mut state, a.rcx, a.rdx, a.r8, 0u64))
+        9u64 => hr_rax(proc_stop(mut state, a.rcx))
+        10u64 => hr_rax(proc_pause(mut state, a.rcx))
+        11u64 => hr_rax(proc_shutdown(mut state, a.rcx))
+        12u64 => hr_rax(proc_set_topology(mut state, a.rcx, a.rdx))
+        13u64 => hr_rax(proc_force_end_topology(mut state, a.rcx, a.rdx))
+        14u64 => hr_rax(proc_set_quality_manager(mut state, a.rcx, a.rdx))
+        15u64 => hr_rax(proc_handle_format_invalidated(mut state, a.rcx, a.rdx))
+        16u64 => hr_rax(proc_start_with_telemetry(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/mf.rs
+// (Wine 12.0-rc2 dlls/mf/mf.spec; locked 4-way split slot 0x36).
+// Copyright (C) 2015 Austin English and the Wine project authors.
+
+/// Exact 22 ASCII-sorted `mf.dll` export names (12 `real`, 10 `partial`,
+/// 0 ordinals, 0 `DataPtr`, 0 forwards) and `win32_abi_core.DllRegistry`
+/// registration for `win32_mf_d`.
+namespace win32_mf_d
+
+/// ASCII-sorted export names aligned with dense IDs `0..22`.
+pub const EXPORT_NAMES: [str; 22] = [
+    "AppendPropVariant"                       // 0: partial (media73)
+    "ConvertPropVariant"                      // 1: partial (media73)
+    "CopyPropertyStore"                       // 2: partial (media73)
+    "ExtractPropVariant"                      // 3: partial (media73)
+    "MFCreateCacheManager"                    // 4: partial (playlist440)
+    "MFCreateMediaProcessor"                  // 5: partial (processor347)
+    "MFCreatePMPHost"                         // 6: partial (pmp530)
+    "MFCreateRemoteDesktopPlugin"             // 7: partial (remote_desktop)
+    "MFCreateSAMIByteStreamPlugin"            // 8: partial (audio150)
+    "MFCreateSequencerSegmentOffset"          // 9: real (media_helpers)
+    "MFCreateSimpleTypeHandler"               // 10: real (media_helpers)
+    "MFCreateTopoLoader"                      // 11: real (topo_loader)
+    "MFCreateTranscodeProfile"                // 12: real (transcode)
+    "MFCreateTranscodeTopology"               // 13: real (transcode_topology)
+    "MFGetService"                            // 14: real (topo_loader)
+    "MFGetSupportedMimeTypes"                 // 15: real (source_resolver)
+    "MFGetSupportedSchemes"                   // 16: real (source_resolver)
+    "MFGetTopoNodeCurrentType"                // 17: real (topo_loader)
+    "MFReadSequencerSegmentOffset"            // 18: partial (media73)
+    "MFRequireProtectedEnvironment"           // 19: real (media_helpers)
+    "MFShutdownObject"                        // 20: real (topo_loader)
+    "MFTranscodeGetAudioOutputAvailableTypes" // 21: real (transcode)
+]
+
+/// Return the exact symbol name for dense slot `id` (`0..22`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense slot `id` (`0..22`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense slot `id` (Wine 12 `mf.spec` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..22`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` back into its dense ID (`0..22`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` lies on a primary export token or an internal COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+}
+
+/// Register all 22 `mf.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Returns the number of newly registered (or `.WineStub`-upgraded) names.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register all 22 `mf.dll` exports at `(base, stride)`. Skips any name already
+/// registered as a concrete `.FnPtr`, `.DataPtr`, or `.Forward` (preserving
+/// `win32_mf` and overrides), while upgrading `.WineStub` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        let name = EXPORT_NAMES[i]
+        let skip = if reg.contains_direct(MF_DLL, .Name(name.clone())) {
+            match try reg.resolve_name(MF_DLL, name) {
+                .Ok(.WineStub { .. }) => false
+                _ => true
+            }
+        } else {
+            false
+        }
+        if !skip {
+            reg.register_export(MF_DLL, .Name(name), .FnPtr(va))
+            added += 1u64
+        }
+    }
+    added
+}

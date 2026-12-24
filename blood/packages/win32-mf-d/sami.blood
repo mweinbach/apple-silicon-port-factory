@@ -1,0 +1,1238 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/audio150.rs (Apple Silicon Port Factory;
+// retail-verified mf.dll!MFCreateSAMIByteStreamPlugin / mfsrcsnk.dll 10.0.28000.3086).
+
+/// `MFCreateSAMIByteStreamPlugin` (`CSAMIByteStreamPlugin`, cancel cookie,
+/// open worker, `CSAMIMediaSource` [`IMFMediaSource` / `IMFGetService` /
+/// `IMFSAMIStyle`], and `CSAMIMediaStream`).
+namespace win32_mf_d
+
+priv const SAMI_MAX_PENDING_OPS: u64 = 256u64
+priv const SAMI_MAX_URL_CHARS: u64 = 32_768u64
+priv const SAMI_MAX_STYLE_CHARS: u64 = 4_096u64
+priv const SAMI_READ_CHUNK: u64 = 64u64 * 1024u64
+priv const SAMI_MAX_PROBE_BYTES: u64 = 6u64
+
+priv fn sami_is_own_object(state: MfDState, obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if obj == 0u64 { return false }
+    if state.sami_plugins.contains(obj) || state.sami_cookie_objs.contains(obj)
+        || state.sami_workers.contains(obj) || state.sami_source_aliases.contains(obj)
+        || state.sami_streams.contains(obj) || state.sami_outcomes.contains(obj)
+        || MfDHost.is_native_async_result(obj)
+    {
+        return true
+    }
+    if readable_range(obj, 8u64) {
+        let vt = port_guest_mem.GuestMemSys.rd_u64(obj)
+        if is_own_com_vtable_ptr(state, vt) { return true }
+    }
+    false
+}
+
+priv fn sami_validate_unk(obj: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let af = match com_method_hr(obj, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    if com_method_hr(obj, 2u64) is .Err(hr) { return .Err(hr) }
+    .Ok(af)
+}
+
+priv fn sami_validate_cb(state: MfDState, cb: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if cb == 0u64 { return .Err(E_POINTER) }
+    let af = match com_method_hr(cb, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    for s in 2u64..=4u64 {
+        if com_method_hr(cb, s) is .Err(hr) { return .Err(hr) }
+    }
+    if sami_is_own_object(state, cb) { return .Err(E_INVALIDARG) }
+    .Ok(af)
+}
+
+priv fn sami_queue_ev_var(mut state: MfDState, q: u64, met: u32, ext: Guid, status: i32, pv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let eg = priv_alloc(mut state, 16u64)
+    if eg == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(eg, ext)
+    let hr = com_call_slot4(mut state, q, 7u64, met.to_u64(), eg, status.cast_unsigned().to_u64(), pv_va)
+    priv_free(mut state, eg)
+    hr
+}
+
+priv fn sami_queue_ev_i8(mut state: MfDState, q: u64, met: u32, pos_hns: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let pv = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
+    if pv == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u16(pv, VT_I8)
+    port_guest_mem.GuestMemSys.wr_u64(pv + 8u64, pos_hns.cast_unsigned())
+    let hr = sami_queue_ev_var(mut state, q, met, GUID_ZERO, S_OK, pv)
+    priv_free(mut state, pv)
+    hr
+}
+
+priv fn sami_queue_ev_unk(mut state: MfDState, q: u64, met: u32, unk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let eg = priv_alloc_zero(mut state, 16u64)
+    if eg == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_slot4(mut state, q, 8u64, met.to_u64(), eg, S_OK.cast_unsigned().to_u64(), unk)
+    priv_free(mut state, eg)
+    hr
+}
+
+priv fn sami_src_headers_ok(state: MfDState, s: SamiSourceObj) -> bool needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    s.refs > 0u32
+        && header_matches(s.hdr_source, state.vtables.sami_source)
+        && header_matches(s.hdr_service, state.vtables.sami_service)
+        && header_matches(s.hdr_style, state.vtables.sami_style)
+}
+
+priv fn sami_src_expected_addr(s: SamiSourceObj, kind: u32) -> u64 {
+    if kind == 0u32 { s.hdr_source } else if kind == 1u32 { s.hdr_service } else { s.hdr_style }
+}
+
+priv fn sami_src_qi(mut state: MfDState, this: u64, kind: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !writable_guest_ptr(state, ppv) { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64); return hr }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return E_INVALIDARG }
+    let .Some(obj) = state.sami_sources.remove(primary) else { return E_INVALIDARG }
+    let ok_hdr = obj.refs > 0u32
+        && header_matches(obj.hdr_source, state.vtables.sami_source)
+        && header_matches(obj.hdr_service, state.vtables.sami_service)
+        && header_matches(obj.hdr_style, state.vtables.sami_style)
+        && this == (if kind == 0u32 { obj.hdr_source } else if kind == 1u32 { obj.hdr_service } else { obj.hdr_style })
+    if !ok_hdr { state.sami_sources.insert(primary, move obj); return E_INVALIDARG }
+    let out_ptr: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_SOURCE {
+        obj.hdr_source
+    } else if iid == IID_IMFGET_SERVICE {
+        obj.hdr_service
+    } else if iid == IID_IMFSAMI_STYLE {
+        obj.hdr_style
+    } else {
+        state.sami_sources.insert(primary, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refs == std.u32.MAX { state.sami_sources.insert(primary, move obj); return E_OUTOFMEMORY }
+    obj.refs += 1u32
+    state.sami_sources.insert(primary, move obj)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, out_ptr)
+    S_OK
+}
+
+priv fn sami_src_add_ref(mut state: MfDState, this: u64, kind: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return 0u32 }
+    let .Some(obj) = state.sami_sources.remove(primary) else { return 0u32 }
+    let exp = if kind == 0u32 { obj.hdr_source } else if kind == 1u32 { obj.hdr_service } else { obj.hdr_style }
+    let ok = obj.refs > 0u32 && this == exp
+        && header_matches(obj.hdr_source, state.vtables.sami_source)
+        && header_matches(obj.hdr_service, state.vtables.sami_service)
+        && header_matches(obj.hdr_style, state.vtables.sami_style)
+    if !ok { state.sami_sources.insert(primary, move obj); return 0u32 }
+    let next = sat_add32(obj.refs, 1u32)
+    obj.refs = next
+    state.sami_sources.insert(primary, move obj)
+    next
+}
+
+priv fn sami_src_release(mut state: MfDState, this: u64, kind: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return 0u32 }
+    let .Some(obj) = state.sami_sources.remove(primary) else { return 0u32 }
+    let exp = if kind == 0u32 { obj.hdr_source } else if kind == 1u32 { obj.hdr_service } else { obj.hdr_style }
+    let ok = obj.refs > 0u32 && this == exp
+        && header_matches(obj.hdr_source, state.vtables.sami_source)
+        && header_matches(obj.hdr_service, state.vtables.sami_service)
+        && header_matches(obj.hdr_style, state.vtables.sami_style)
+    if !ok { state.sami_sources.insert(primary, move obj); return 0u32 }
+    if obj.refs > 1u32 {
+        let next = obj.refs - 1u32
+        obj.refs = next
+        state.sami_sources.insert(primary, move obj)
+        return next
+    }
+    let _ = state.sami_source_aliases.remove(obj.hdr_source)
+    let _ = state.sami_source_aliases.remove(obj.hdr_service)
+    let _ = state.sami_source_aliases.remove(obj.hdr_style)
+    free_com_header(mut state, obj.hdr_source)
+    free_com_header(mut state, obj.hdr_service)
+    free_com_header(mut state, obj.hdr_style)
+    let _ = com_call_release(mut state, obj.descriptor_va)
+    let _ = com_call_release(mut state, obj.events_va)
+    for i in 0u64..obj.streams.len() {
+        let _ = com_call_release(mut state, obj.streams[i].descriptor_va)
+        let _ = com_call_release(mut state, obj.streams[i].events_va)
+    }
+    0u32
+}
+
+priv fn sami_seek_cue_index(sdef: SamiStreamDef, target_hns: i64) -> u64 {
+    if target_hns <= 0i64 || sdef.cues.is_empty() { return 0u64 }
+    let target_ms = target_hns.cast_unsigned() / HNS_PER_MS
+    let pos: u64 = 0u64
+    while pos < sdef.cues.len() && sdef.cues[pos].start_ms <= target_ms { pos += 1u64 }
+    if pos == 0u64 { 0u64 }
+    else if pos < sdef.cues.len() { pos - 1u64 }
+    else { sdef.cues.len() - 1u64 }
+}
+
+priv fn sami_ms_to_hns(ms: u64) -> i64 {
+    let u = sat_mul64(ms, HNS_PER_MS)
+    if u > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFi64 } else { u.cast_signed() }
+}
+
+priv fn sami_release_streams_rt(mut state: MfDState, xs: [SamiStreamRt]) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    for i in 0u64..xs.len() {
+        let _ = com_call_release(mut state, xs[i].descriptor_va)
+        let _ = com_call_release(mut state, xs[i].events_va)
+    }
+}
+
+priv fn sami_build_media_source(mut state: MfDState, parsed: ParsedSami) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let rts: Vec<SamiStreamRt> = []
+    let raw_sds: Vec<u64> = []
+    for i in 0u64..parsed.streams.len() {
+        let sdef = parsed.streams[i].clone()
+        let sid = i.to_u32()
+        let mt = match MfDHost.mf_create_media_type() {
+            .Ok(p) => p, .Err(hr) => { sami_release_streams_rt(mut state, rts.view_of()); return .Err(hr) }
+        }
+        let hr = attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_SAMI)
+        if hr >= 0i32 { hr = attr_set_u32(mut state, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32) }
+        let mt_arr = priv_alloc(mut state, 8u64)
+        if mt_arr == 0u64 { hr = E_OUTOFMEMORY }
+        if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(mt_arr, mt) }
+        let sd: u64 = if hr >= 0i32 {
+            match MfDHost.mf_create_stream_descriptor(sid, mt_arr, 1u32) {
+                .Ok(p) => p, .Err(e) => { hr = e; 0u64 }
+            }
+        } else { 0u64 }
+        priv_free(mut state, mt_arr)
+        if hr >= 0i32 {
+            let (hhr, handler) = com_call_out_ptr0(mut state, sd, 34u64)
+            if hhr < 0i32 || handler == 0u64 {
+                hr = if hhr < 0i32 { hhr } else { E_UNEXPECTED }
+            } else {
+                hr = com_call_slot(mut state, handler, 6u64, mt, 0u64, 0u64)
+                let _ = com_call_release(mut state, handler)
+            }
+        }
+        let _ = com_call_release(mut state, mt)
+        if hr >= 0i32 && sdef.lang is .Some(l) { hr = attr_set_string(mut state, sd, MF_SD_LANGUAGE, l) }
+        if hr >= 0i32 && sdef.friendly_name is .Some(n) { hr = attr_set_string(mut state, sd, MF_SD_SAMI_LANGUAGE, n) }
+        let ev: u64 = if hr >= 0i32 {
+            match MfDHost.mf_create_event_queue() { .Ok(p) => p, .Err(e) => { hr = e; 0u64 } }
+        } else { 0u64 }
+        if hr < 0i32 {
+            if ev != 0u64 { let _ = com_call_release(mut state, ev) }
+            if sd != 0u64 { let _ = com_call_release(mut state, sd) }
+            sami_release_streams_rt(mut state, rts.view_of())
+            return .Err(hr)
+        }
+        raw_sds.push(sd)
+        rts.push(SamiStreamRt {
+            id: sid, descriptor_va: sd, events_va: ev, selected: false, announced: false
+            cue_index: 0u64, discontinuity: false, eos: false
+        })
+    }
+    let sd_arr = priv_alloc(mut state, raw_sds.len() * 8u64)
+    if sd_arr == 0u64 { sami_release_streams_rt(mut state, rts.view_of()); return .Err(E_OUTOFMEMORY) }
+    for i in 0u64..raw_sds.len() { port_guest_mem.GuestMemSys.wr_u64(sd_arr + i * 8u64, raw_sds[i]) }
+    let pd_res = MfDHost.mf_create_presentation_descriptor(sd_arr, raw_sds.len().to_u32())
+    priv_free(mut state, sd_arr)
+    let pd = match pd_res { .Ok(p) => p, .Err(hr) => { sami_release_streams_rt(mut state, rts.view_of()); return .Err(hr) } }
+    let dur_hns = sami_ms_to_hns(parsed.duration_ms)
+    let hr = com_call_slot(mut state, pd, 35u64, 0u64, 0u64, 0u64)
+    if hr >= 0i32 { hr = attr_set_u64(mut state, pd, MF_PD_DURATION, dur_hns.cast_unsigned()) }
+    if hr >= 0i32 {
+        let blob = encode_sami_stylelist_blob(parsed.styles.view_of())
+        let kb = priv_alloc(mut state, 16u64 + blob.len())
+        if kb == 0u64 { hr = E_OUTOFMEMORY } else {
+            guest_write_guid_raw(kb, MF_PD_SAMI_STYLELIST)
+            guest_write_bytes_raw(kb + 16u64, blob.view_of())
+            hr = com_call_slot(mut state, pd, 26u64, kb, kb + 16u64, blob.len())
+            priv_free(mut state, kb)
+        }
+    }
+    let src_ev: u64 = if hr >= 0i32 {
+        match MfDHost.mf_create_event_queue() { .Ok(p) => p, .Err(e) => { hr = e; 0u64 } }
+    } else { 0u64 }
+    if hr < 0i32 {
+        let _ = com_call_release(mut state, pd)
+        sami_release_streams_rt(mut state, rts.view_of())
+        return .Err(hr)
+    }
+    if !ensure_vtables(mut state) {
+        let _ = com_call_release(mut state, src_ev); let _ = com_call_release(mut state, pd)
+        sami_release_streams_rt(mut state, rts.view_of())
+        return .Err(E_OUTOFMEMORY)
+    }
+    let h0 = alloc_com_header(mut state, [state.vtables.sami_source])
+    let h1 = alloc_com_header(mut state, [state.vtables.sami_service])
+    let h2 = alloc_com_header(mut state, [state.vtables.sami_style])
+    if h0 == 0u64 || h1 == 0u64 || h2 == 0u64 {
+        free_com_header(mut state, h0); free_com_header(mut state, h1); free_com_header(mut state, h2)
+        let _ = com_call_release(mut state, src_ev); let _ = com_call_release(mut state, pd)
+        sami_release_streams_rt(mut state, rts.view_of())
+        return .Err(E_OUTOFMEMORY)
+    }
+    let init_style: Option<u64> = if !parsed.styles.is_empty() { .Some(0u64) } else { .None }
+    state.sami_source_aliases.insert(h0, h0)
+    state.sami_source_aliases.insert(h1, h0)
+    state.sami_source_aliases.insert(h2, h0)
+    state.sami_sources.insert(h0, SamiSourceObj {
+        refs: 1u32, hdr_source: h0, hdr_service: h1, hdr_style: h2
+        parsed: parsed.clone(), duration_hns: dur_hns, descriptor_va: pd, events_va: src_ev
+        phase: .Stopped, selected_style: init_style, streams: move rts
+    })
+    .Ok(h0)
+}
+
+priv fn sami_read_and_open(mut state: MfDState, bs: u64, cookie_id: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if state.sami_cookies.get_cloned(cookie_id) is .Some(c) && c.cancelled {
+        return .Err(MF_E_OPERATION_CANCELLED)
+    }
+    let (chr, caps) = com_call_out_u32(mut state, bs, 3u64)
+    if chr < 0i32 { return .Err(chr) }
+    if (caps & MFBYTESTREAM_IS_READABLE) == 0u32 { return .Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE) }
+    if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 { return .Err(MF_E_BYTESTREAM_NOT_SEEKABLE) }
+    let (phr, saved_pos) = com_call_out_u64(mut state, bs, 6u64)
+    if phr < 0i32 { return .Err(phr) }
+    let read_res: Result<Vec<u8>, i32> = .Err(E_UNEXPECTED)
+    let shr0 = com_call_slot(mut state, bs, 7u64, 0u64, 0u64, 0u64)
+    if shr0 < 0i32 {
+        read_res = .Err(shr0)
+    } else {
+        let (lhr, total_len) = com_call_out_u64(mut state, bs, 4u64)
+        if lhr < 0i32 {
+            read_res = .Err(lhr)
+        } else if total_len < 6u64 {
+            read_res = .Err(MF_E_CANNOT_PARSE_BYTESTREAM)
+        } else if total_len > SAMI_MAX_FILE_BYTES {
+            read_res = .Err(MF_E_INVALID_FILE_FORMAT)
+        } else {
+            let chunk_va = priv_alloc(mut state, SAMI_READ_CHUNK + 8u64)
+            if chunk_va == 0u64 {
+                read_res = .Err(E_OUTOFMEMORY)
+            } else {
+                let raw: Vec<u8> = Vec.with_capacity(total_len)
+                let ok_read: i32 = S_OK
+                let sig_checked = false
+                while raw.len() < total_len {
+                    if state.sami_cookies.get_cloned(cookie_id) is .Some(c) && c.cancelled {
+                        ok_read = MF_E_OPERATION_CANCELLED; break
+                    }
+                    let rem = total_len - raw.len()
+                    let want = if !sig_checked && (6u64 - raw.len()) < SAMI_READ_CHUNK {
+                        6u64 - raw.len()
+                    } else if rem < SAMI_READ_CHUNK { rem } else { SAMI_READ_CHUNK }
+                    let rhr = com_call_slot(mut state, bs, 9u64, chunk_va + 8u64, want, chunk_va)
+                    let got = port_guest_mem.GuestMemSys.rd_u32(chunk_va).to_u64()
+                    if rhr < 0i32 { ok_read = rhr; break }
+                    if got > want { ok_read = MF_E_INVALID_FILE_FORMAT; break }
+                    if got == 0u64 {
+                        if !sig_checked { ok_read = MF_E_CANNOT_PARSE_BYTESTREAM }
+                        break
+                    }
+                    for i in 0u64..got { raw.push(port_guest_mem.GuestMemSys.rd_u8(chunk_va + 8u64 + i)) }
+                    if !sig_checked && raw.len() >= 6u64 {
+                        sig_checked = true
+                        let sig: [u8; 6] = [60u8, 83u8, 65u8, 77u8, 73u8, 62u8]
+                        let bad = false
+                        for i in 0u64..6u64 { if raw[i] != sig[i] { bad = true } }
+                        if bad { ok_read = MF_E_INVALID_FILE_FORMAT; break }
+                    }
+                }
+                priv_free(mut state, chunk_va)
+                read_res = if ok_read < 0i32 { .Err(ok_read) } else { .Ok(move raw) }
+            }
+        }
+    }
+    let _ = com_call_slot(mut state, bs, 7u64, saved_pos, 0u64, 0u64)
+    let raw = match read_res { .Ok(b) => b, .Err(hr) => return .Err(hr) }
+    if state.sami_cookies.get_cloned(cookie_id) is .Some(c) && c.cancelled {
+        return .Err(MF_E_OPERATION_CANCELLED)
+    }
+    let parsed = match parse_sami(raw.view_of()) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    if state.sami_cookies.get_cloned(cookie_id) is .Some(c) && c.cancelled {
+        return .Err(MF_E_OPERATION_CANCELLED)
+    }
+    sami_build_media_source(mut state, parsed)
+}
+
+priv fn sami_ev_get(mut state: MfDState, q: u64, flags: u32, pp_ev: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let (hr, ev) = com_call_out_ptr(mut state, q, 3u64, flags.to_u64())
+    if hr < 0i32 { return hr }
+    if write_guest_ptr_checked(state, pp_ev, ev) is .Err(_) {
+        let _ = com_call_release(mut state, ev); return E_POINTER
+    }
+    S_OK
+}
+
+priv fn sami_ev_begin(mut state: MfDState, q: u64, cb: u64, st: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let af = match sami_validate_cb(state, cb) { .Ok(f) => f, .Err(hr) => return hr }
+    let _ = invoke_target(mut state, af, [cb])
+    if sami_validate_cb(state, cb) is .Err(hr) { let _ = com_call_release(mut state, cb); return hr }
+    if st != 0u64 {
+        let saf = match sami_validate_unk(st) { .Ok(f) => f, .Err(hr) => { let _ = com_call_release(mut state, cb); return hr } }
+        let _ = invoke_target(mut state, saf, [st])
+        if sami_validate_unk(st) is .Err(hr) {
+            let _ = com_call_release(mut state, st); let _ = com_call_release(mut state, cb); return hr
+        }
+    }
+    let hr = com_call_slot(mut state, q, 4u64, cb, st, 0u64)
+    if st != 0u64 { let _ = com_call_release(mut state, st) }
+    let _ = com_call_release(mut state, cb)
+    hr
+}
+
+priv fn sami_ev_end(mut state: MfDState, q: u64, p_res: u64, pp_ev: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if p_res == 0u64 || !MfDHost.is_native_async_result(p_res) { return E_INVALIDARG }
+    let _ = com_call_add_ref(mut state, p_res)
+    if !MfDHost.is_native_async_result(p_res) { let _ = com_call_release(mut state, p_res); return E_INVALIDARG }
+    let (hr, ev) = com_call_out_ptr(mut state, q, 5u64, p_res)
+    let _ = com_call_release(mut state, p_res)
+    if hr < 0i32 { return hr }
+    if write_guest_ptr_checked(state, pp_ev, ev) is .Err(_) {
+        let _ = com_call_release(mut state, ev); return E_POINTER
+    }
+    S_OK
+}
+
+priv fn sami_src_start(mut state: MfDState, this: u64, p_pd: u64, p_fmt: u64, p_pos: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(primary) = state.sami_source_aliases.get_cloned(this) else { return E_INVALIDARG }
+    let .Some(obj) = state.sami_sources.remove(primary) else { return E_INVALIDARG }
+    let ok = sami_src_headers_ok(state, obj) && this == obj.hdr_source
+    let dur = obj.duration_hns
+    let expected_ids: Vec<u32> = Vec.with_capacity(obj.streams.len())
+    for i in 0u64..obj.streams.len() { expected_ids.push(obj.streams[i].id) }
+    let is_sd = obj.phase == .Shutdown
+    state.sami_sources.insert(primary, move obj)
+    if !ok { return E_INVALIDARG }
+    if p_pd == 0u64 || p_pos == 0u64 || !readable_range(p_pos, PROPVARIANT_SIZE) { return E_POINTER }
+    if p_fmt != 0u64 {
+        let fg = match read_guest_guid(p_fmt) { .Ok(g) => g, .Err(hr) => return hr }
+        if fg != GUID_ZERO { return MF_E_UNSUPPORTED_TIME_FORMAT }
+    }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(p_pos)
+    let target: Option<i64> = if vt == VT_EMPTY { .None }
+    else if vt == VT_I8 {
+        let ts = port_guest_mem.GuestMemSys.rd_u64(p_pos + 8u64).cast_signed()
+        if ts < 0i64 || ts > dur { return MF_E_INVALID_POSITION }
+        .Some(ts)
+    } else { return MF_E_INVALID_POSITION }
+    if is_sd { return MF_E_SHUTDOWN }
+    if sami_is_own_object(state, p_pd) { return E_INVALIDARG }
+    let (chr, cnt) = com_call_out_u32(mut state, p_pd, 33u64)
+    if chr < 0i32 { return chr }
+    if cnt.to_u64() != expected_ids.len() { return E_INVALIDARG }
+    let selected: Vec<bool> = []
+    let any_sel = false
+    for i in 0u64..cnt.to_u64() {
+        let sc = priv_alloc_zero(mut state, 16u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_slot(mut state, p_pd, 34u64, i, sc, sc + 8u64)
+        let fl = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
+        let sd = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        priv_free(mut state, sc)
+        if hr < 0i32 { return hr }
+        if sd == 0u64 { return E_INVALIDARG }
+        let (ihr, id) = com_call_out_u32(mut state, sd, 33u64)
+        let _ = com_call_release(mut state, sd)
+        if ihr < 0i32 { return ihr }
+        if id != expected_ids[i] { return MF_E_INVALIDSTREAMNUMBER }
+        selected.push(fl != 0i32)
+        if fl != 0i32 { any_sel = true }
+    }
+    if !any_sel { return MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED }
+    let .Some(o2) = state.sami_sources.remove(primary) else { return MF_E_SHUTDOWN }
+    if o2.phase == .Shutdown { state.sami_sources.insert(primary, move o2); return MF_E_SHUTDOWN }
+    let was_stopped = o2.phase == .Stopped
+    let current: i64 = match target {
+        .Some(t) => t
+        .None => if was_stopped { 0i64 } else {
+            let best: Option<i64> = .None
+            for i in 0u64..o2.streams.len() {
+                let st = o2.streams[i]
+                if st.selected && !st.eos && st.cue_index < o2.parsed.streams[i].cues.len() {
+                    let t = sami_ms_to_hns(o2.parsed.streams[i].cues[st.cue_index].start_ms)
+                    best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+                }
+            }
+            best ?? 0i64
+        }
+    }
+    let updates: Vec<(u64, bool, i64, u64)> = []
+    for i in 0u64..o2.streams.len() {
+        if !selected[i] { o2.streams[i].selected = false; continue }
+        if was_stopped || target.is_some() || !o2.streams[i].selected {
+            o2.streams[i].cue_index = sami_seek_cue_index(o2.parsed.streams[i].clone(), current)
+            o2.streams[i].discontinuity = true
+            o2.streams[i].eos = false
+        }
+        let ci = o2.streams[i].cue_index
+        let stime = if ci < o2.parsed.streams[i].cues.len() {
+            sami_ms_to_hns(o2.parsed.streams[i].cues[ci].start_ms)
+        } else { o2.duration_hns }
+        updates.push((i, !o2.streams[i].announced, stime, o2.streams[i].events_va))
+        o2.streams[i].selected = true
+        o2.streams[i].announced = true
+    }
+    let is_seek = !was_stopped && target.is_some()
+    let src_ev = o2.events_va
+    o2.phase = .Started
+    state.sami_sources.insert(primary, move o2)
+    for u in 0u64..updates.len() {
+        let (idx, is_new, stime, st_ev) = updates[u]
+        if sami_src_add_ref(mut state, primary, 0u32) == 0u32 { return MF_E_SHUTDOWN }
+        let sp = alloc_com_header(mut state, [state.vtables.sami_stream])
+        if sp == 0u64 { let _ = sami_src_release(mut state, primary, 0u32); return E_OUTOFMEMORY }
+        state.sami_streams.insert(sp, SamiStreamHandleObj { refs: 1u32, source_primary: primary, stream_index: idx })
+        let qhr = sami_queue_ev_unk(mut state, src_ev, if is_new { ME_NEW_STREAM } else { ME_UPDATED_STREAM }, sp)
+        let _ = sami_stream_release(mut state, sp)
+        if qhr < 0i32 { return qhr }
+        let shr = sami_queue_ev_i8(mut state, st_ev, if is_seek { ME_STREAM_SEEKED } else { ME_STREAM_STARTED }, stime)
+        if shr < 0i32 { return shr }
+    }
+    sami_queue_ev_i8(mut state, src_ev, if is_seek { ME_SOURCE_SEEKED } else { ME_SOURCE_STARTED }, current)
+}
+
+priv fn sami_stream_release(mut state: MfDState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !header_matches(this, state.vtables.sami_stream) { return 0u32 }
+    let .Some(h) = state.sami_streams.remove(this) else { return 0u32 }
+    if h.refs > 1u32 {
+        let next = h.refs - 1u32
+        state.sami_streams.insert(this, SamiStreamHandleObj { refs: next, source_primary: h.source_primary, stream_index: h.stream_index })
+        return next
+    }
+    free_com_header(mut state, this)
+    let _ = sami_src_release(mut state, h.source_primary, 0u32)
+    0u32
+}
+
+priv fn sami_stream_request_sample(mut state: MfDState, this: u64, p_token: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !header_matches(this, state.vtables.sami_stream) { return E_INVALIDARG }
+    let .Some(h) = state.sami_streams.get_cloned(this) else { return E_INVALIDARG }
+    if p_token != 0u64 {
+        let af = match sami_validate_unk(p_token) { .Ok(f) => f, .Err(hr) => return hr }
+        let _ = invoke_target(mut state, af, [p_token])
+        if sami_validate_unk(p_token) is .Err(hr) { let _ = com_call_release(mut state, p_token); return hr }
+    }
+    let .Some(obj) = state.sami_sources.remove(h.source_primary) else {
+        if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+        return MF_E_SHUTDOWN
+    }
+    let idx = h.stream_index
+    if obj.phase == .Shutdown {
+        state.sami_sources.insert(h.source_primary, move obj)
+        if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+        return MF_E_SHUTDOWN
+    }
+    if obj.phase != .Started || !obj.streams[idx].selected {
+        state.sami_sources.insert(h.source_primary, move obj)
+        if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+        return MF_E_MEDIA_SOURCE_WRONGSTATE
+    }
+    if obj.streams[idx].eos {
+        state.sami_sources.insert(h.source_primary, move obj)
+        if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+        return MF_E_END_OF_STREAM
+    }
+    let cue_len = obj.parsed.streams[idx].cues.len()
+    let st_ev = obj.streams[idx].events_va
+    let src_ev = obj.events_va
+    if obj.streams[idx].cue_index >= cue_len {
+        obj.streams[idx].eos = true
+        let all_eos = for i in 0u64..obj.streams.len() {
+            if obj.streams[i].selected && !obj.streams[i].eos { break false }
+        } else { true }
+        state.sami_sources.insert(h.source_primary, move obj)
+        if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+        let ehr = sami_queue_ev_var(mut state, st_ev, ME_END_OF_STREAM, GUID_ZERO, S_OK, 0u64)
+        if ehr < 0i32 || !all_eos { return ehr }
+        return sami_queue_ev_var(mut state, src_ev, ME_END_OF_PRESENTATION, GUID_ZERO, S_OK, 0u64)
+    }
+    let ci = obj.streams[idx].cue_index
+    let disc = obj.streams[idx].discontinuity
+    let style = obj.selected_style
+    obj.streams[idx].cue_index = ci + 1u64
+    obj.streams[idx].discontinuity = false
+    let payload = format_sami_sample(obj.parsed, idx, ci, style)
+    let start_ms = obj.parsed.streams[idx].cues[ci].start_ms
+    let dur_hns: i64 = if ci + 1u64 < cue_len && obj.parsed.streams[idx].cues[ci + 1u64].start_ms > start_ms {
+        sami_ms_to_hns(obj.parsed.streams[idx].cues[ci + 1u64].start_ms - start_ms)
+    } else { 0i64 }
+    let time_hns = sami_ms_to_hns(start_ms)
+    state.sami_sources.insert(h.source_primary, move obj)
+    let len = payload.len().to_u32()
+    let sample_res: Result<u64, i32> = match MfDHost.mf_create_memory_buffer(len) {
+        .Err(hr) => .Err(hr)
+        .Ok(buf) => {
+            let (lhr, dst) = com_call_out_ptr0(mut state, buf, 3u64)
+            if lhr < 0i32 || dst == 0u64 {
+                if dst == 0u64 && lhr >= 0i32 { let _ = com_call_slot(mut state, buf, 4u64, 0u64, 0u64, 0u64) }
+                let _ = com_call_release(mut state, buf)
+                .Err(if lhr < 0i32 { lhr } else { E_UNEXPECTED })
+            } else {
+                guest_write_bytes_raw(dst, payload.view_of())
+                let uhr = com_call_slot(mut state, buf, 4u64, 0u64, 0u64, 0u64)
+                let shr = if uhr >= 0i32 { com_call_slot(mut state, buf, 6u64, len.to_u64(), 0u64, 0u64) } else { uhr }
+                if shr < 0i32 {
+                    let _ = com_call_release(mut state, buf); .Err(shr)
+                } else {
+                    match MfDHost.mf_create_sample() {
+                        .Err(e) => { let _ = com_call_release(mut state, buf); .Err(e) }
+                        .Ok(s) => {
+                            let h0 = com_call_slot(mut state, s, 42u64, buf, 0u64, 0u64)
+                            let _ = com_call_release(mut state, buf)
+                            if h0 >= 0i32 { h0 = com_call_slot(mut state, s, 36u64, time_hns.cast_unsigned(), 0u64, 0u64) }
+                            if h0 >= 0i32 && dur_hns > 0i64 { h0 = com_call_slot(mut state, s, 38u64, dur_hns.cast_unsigned(), 0u64, 0u64) }
+                            if h0 >= 0i32 { h0 = attr_set_u32(mut state, s, MF_SAMPLE_EXT_CLEAN_POINT, 1u32) }
+                            if h0 >= 0i32 && disc { h0 = attr_set_u32(mut state, s, MF_SAMPLE_EXT_DISCONTINUITY, 1u32) }
+                            if h0 >= 0i32 && p_token != 0u64 { h0 = attr_set_unk(mut state, s, MF_SAMPLE_EXT_TOKEN, p_token) }
+                            if h0 < 0i32 { let _ = com_call_release(mut state, s); .Err(h0) } else { .Ok(s) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if p_token != 0u64 { let _ = com_call_release(mut state, p_token) }
+    let sample = match sample_res {
+        .Ok(s) => s
+        .Err(hr) => {
+            if state.sami_sources.remove(h.source_primary) is .Some(o2) {
+                if o2.streams[idx].cue_index > ci { o2.streams[idx].cue_index = ci }
+                state.sami_sources.insert(h.source_primary, move o2)
+            }
+            return hr
+        }
+    }
+    let alive = match state.sami_sources.remove(h.source_primary) {
+        .Some(o2) => {
+            let a = o2.phase != .Shutdown
+            state.sami_sources.insert(h.source_primary, move o2)
+            a
+        }
+        .None => false
+    }
+    if !alive { let _ = com_call_release(mut state, sample); return MF_E_SHUTDOWN }
+    let qhr = sami_queue_ev_unk(mut state, st_ev, ME_MEDIA_SAMPLE, sample)
+    let _ = com_call_release(mut state, sample)
+    qhr
+}
+
+priv fn sami_plugin_begin(mut state: MfDState, this: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let p_bs = a.rdx
+    let p_url = a.r8
+    let flags = a.u32(3u64)
+    let p_props = a.arg(4u64)
+    let pp_cookie = a.arg(5u64)
+    let p_cb = a.arg(6u64)
+    let p_st = a.arg(7u64)
+    if pp_cookie != 0u64 && write_guest_ptr_checked(state, pp_cookie, 0u64).is_err() { return E_POINTER }
+    if !header_matches(this, state.vtables.sami_plugin) { return E_INVALIDARG }
+    let .Some(plugin) = state.sami_plugins.get_cloned(this) else { return E_INVALIDARG }
+    if p_bs == 0u64 || p_cb == 0u64 { return E_POINTER }
+    let both_res = MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM
+    let both_ext = MF_RESOLUTION_IGNORE_EXTENSION | MF_RESOLUTION_KEEP_ALIVE
+    if (flags & both_res) == both_res || (flags & both_ext) == both_ext {
+        return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS
+    }
+    if (flags & both_res) != MF_RESOLUTION_MEDIASOURCE { return E_INVALIDARG }
+    if p_url != 0u64 {
+        let u = match read_terminated_wide_units(p_url, SAMI_MAX_URL_CHARS, E_INVALIDARG) { .Ok(v) => v, .Err(hr) => return hr }
+        let s = decode_utf16_lossy(u.view_of())
+        let uhr = sami_reject_network_url_hint(s)
+        if uhr < 0i32 { return uhr }
+    }
+    if sami_validate_cb(state, p_cb) is .Err(hr) { return hr }
+    if p_st != 0u64 && sami_validate_unk(p_st) is .Err(hr) { return hr }
+    if p_props != 0u64 && sami_validate_unk(p_props) is .Err(hr) { return hr }
+    if state.sami_pending_ops >= SAMI_MAX_PENDING_OPS { return E_OUTOFMEMORY }
+    if sami_is_own_object(state, p_bs) { return E_INVALIDARG }
+    let bs = match com_call_qi_adopt(mut state, p_bs, IID_IMFBYTE_STREAM) { .Ok(p) => p, .Err(hr) => return hr }
+    if sami_is_own_object(state, bs) { let _ = com_call_release(mut state, bs); return E_INVALIDARG }
+    let req_slots: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 6u64, 7u64, 9u64]
+    for i in 0u64..8u64 {
+        if com_method_hr(bs, req_slots[i]) is .Err(hr) { let _ = com_call_release(mut state, bs); return hr }
+    }
+    let cb_af = match sami_validate_cb(state, p_cb) { .Ok(f) => f, .Err(hr) => { let _ = com_call_release(mut state, bs); return hr } }
+    let _ = invoke_target(mut state, cb_af, [p_cb])
+    if p_st != 0u64 {
+        let st_af = match sami_validate_unk(p_st) {
+            .Ok(f) => f
+            .Err(hr) => { let _ = com_call_release(mut state, p_cb); let _ = com_call_release(mut state, bs); return hr }
+        }
+        let _ = invoke_target(mut state, st_af, [p_st])
+        if sami_validate_cb(state, p_cb) is .Err(hr) {
+            let _ = com_call_release(mut state, p_st); let _ = com_call_release(mut state, p_cb)
+            let _ = com_call_release(mut state, bs); return hr
+        }
+    }
+    let ar_res = MfDHost.mf_create_async_result(0u64, p_cb, p_st)
+    if p_st != 0u64 { let _ = com_call_release(mut state, p_st) }
+    let _ = com_call_release(mut state, p_cb)
+    let ar = match ar_res { .Ok(p) => p, .Err(hr) => { let _ = com_call_release(mut state, bs); return hr } }
+    let cookie_id = state.next_sami_cookie_id
+    state.next_sami_cookie_id += 1u64
+    state.sami_cookies.insert(cookie_id, SamiCookieState { owner_id: plugin.owner_id, cancelled: false })
+    let cookie_raw: u64 = 0u64
+    if pp_cookie != 0u64 {
+        cookie_raw = alloc_com_header(mut state, [state.vtables.sami_cookie])
+        if cookie_raw == 0u64 {
+            let _ = state.sami_cookies.remove(cookie_id)
+            let _ = com_call_release(mut state, ar); let _ = com_call_release(mut state, bs)
+            return E_OUTOFMEMORY
+        }
+        state.sami_cookie_objs.insert(cookie_raw, SamiCookieObj { refs: 1u32, cookie_id })
+        if write_guest_ptr_checked(state, pp_cookie, cookie_raw).is_err() {
+            let _ = state.sami_cookie_objs.remove(cookie_raw)
+            free_com_header(mut state, cookie_raw)
+            let _ = state.sami_cookies.remove(cookie_id)
+            let _ = com_call_release(mut state, ar); let _ = com_call_release(mut state, bs)
+            return E_POINTER
+        }
+    }
+    let worker = alloc_com_header(mut state, [state.vtables.sami_worker])
+    if worker == 0u64 {
+        if cookie_raw != 0u64 {
+            let _ = write_guest_ptr_checked(state, pp_cookie, 0u64)
+            let _ = state.sami_cookie_objs.remove(cookie_raw); free_com_header(mut state, cookie_raw)
+        }
+        let _ = state.sami_cookies.remove(cookie_id)
+        let _ = com_call_release(mut state, ar); let _ = com_call_release(mut state, bs)
+        return E_OUTOFMEMORY
+    }
+    state.sami_outcomes.insert(ar, SamiOutcomeObj { owner_id: plugin.owner_id, val: .Pending })
+    state.sami_pending_ops += 1u64
+    state.sami_workers.insert(worker, SamiWorkerObj { refs: 1u32, stream_va: bs, cookie_id, async_result_va: ar, has_permit: true })
+    let hr = MfDHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, worker, 0u64)
+    let still_pending = match state.sami_outcomes.get_cloned(ar) {
+        .Some(oo) => oo.val == .Pending
+        .None => false
+    }
+    let drop_local = if hr < 0i32 || !still_pending {
+        true
+    } else if state.sami_workers.get_cloned(worker) is .Some(w) {
+        w.refs > 1u32
+    } else {
+        false
+    }
+    if drop_local { let _ = sami_worker_release(mut state, worker) }
+    if hr < 0i32 {
+        let _ = state.sami_outcomes.remove(ar)
+        if cookie_raw != 0u64 {
+            let _ = write_guest_ptr_checked(state, pp_cookie, 0u64)
+            let _ = state.sami_cookie_objs.remove(cookie_raw); free_com_header(mut state, cookie_raw)
+        }
+        return hr
+    }
+    S_OK
+}
+
+priv fn sami_worker_release(mut state: MfDState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !header_matches(this, state.vtables.sami_worker) { return 0u32 }
+    let .Some(w) = state.sami_workers.remove(this) else { return 0u32 }
+    if w.refs > 1u32 {
+        let next = w.refs - 1u32
+        state.sami_workers.insert(this, SamiWorkerObj {
+            refs: next, stream_va: w.stream_va, cookie_id: w.cookie_id
+            async_result_va: w.async_result_va, has_permit: w.has_permit
+        })
+        return next
+    }
+    free_com_header(mut state, this)
+    if w.has_permit && state.sami_pending_ops > 0u64 { state.sami_pending_ops -= 1u64 }
+    let _ = com_call_release(mut state, w.stream_va)
+    let _ = com_call_release(mut state, w.async_result_va)
+    0u32
+}
+
+priv fn dispatch_sami_plugin(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match slot {
+        0u64 => {
+            if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.sami_plugin) { return hr_rax(E_INVALIDARG) }
+            let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFBYTE_STREAM_HANDLER {
+                state.sami_plugins.insert(a.rcx, SamiPluginObj { refs: sat_add32(p.refs, 1u32), owner_id: p.owner_id })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); hr_rax(S_OK)
+            } else { hr_rax(E_NOINTERFACE) }
+        }
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_plugin) { return 0u64 }
+            let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return 0u64 }
+            let n = sat_add32(p.refs, 1u32)
+            state.sami_plugins.insert(a.rcx, SamiPluginObj { refs: n, owner_id: p.owner_id })
+            n.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_plugin) { return 0u64 }
+            let .Some(p) = state.sami_plugins.remove(a.rcx) else { return 0u64 }
+            if p.refs > 1u32 {
+                let n = p.refs - 1u32
+                state.sami_plugins.insert(a.rcx, SamiPluginObj { refs: n, owner_id: p.owner_id })
+                return n.to_u64()
+            }
+            free_com_header(mut state, a.rcx); 0u64
+        }
+        3u64 => hr_rax(sami_plugin_begin(mut state, a.rcx, a))
+        4u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_plugin) { return hr_rax(E_INVALIDARG) }
+            let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if !writable_guest_bytes(state, a.r8, 4u64) || !writable_guest_ptr(state, a.r9) { return hr_rax(E_POINTER) }
+            if spans_overlap(a.r8, 4u64, a.r9, 8u64) { return hr_rax(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u32(a.r8, MF_OBJECT_INVALID)
+            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            if a.rdx == 0u64 { return hr_rax(E_POINTER) }
+            let .Some(outc) = state.sami_outcomes.get_cloned(a.rdx) else { return hr_rax(E_UNEXPECTED) }
+            if outc.owner_id != p.owner_id { return hr_rax(E_UNEXPECTED) }
+            let _ = state.sami_outcomes.remove(a.rdx)
+            match outc.val {
+                .Ok(src) => {
+                    port_guest_mem.GuestMemSys.wr_u32(a.r8, MF_OBJECT_MEDIASOURCE)
+                    port_guest_mem.GuestMemSys.wr_u64(a.r9, src)
+                    hr_rax(S_OK)
+                }
+                .Err(hr) => hr_rax(hr)
+                .Pending => hr_rax(MF_E_NOTACCEPTING)
+            }
+        }
+        5u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_plugin) { return hr_rax(E_INVALIDARG) }
+            let .Some(p) = state.sami_plugins.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_rax(E_POINTER) }
+            if !header_matches(a.rdx, state.vtables.sami_cookie) { return hr_rax(E_UNEXPECTED) }
+            let .Some(co) = state.sami_cookie_objs.get_cloned(a.rdx) else { return hr_rax(E_UNEXPECTED) }
+            let .Some(cs) = state.sami_cookies.get_cloned(co.cookie_id) else { return hr_rax(E_UNEXPECTED) }
+            if cs.owner_id != p.owner_id { return hr_rax(E_UNEXPECTED) }
+            state.sami_cookies.insert(co.cookie_id, SamiCookieState { owner_id: cs.owner_id, cancelled: true })
+            hr_rax(S_OK)
+        }
+        6u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_plugin) || !state.sami_plugins.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if !writable_guest_ptr(state, a.rdx) { return hr_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, SAMI_MAX_PROBE_BYTES)
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sami_source(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match slot {
+        0u64 => hr_rax(sami_src_qi(mut state, a.rcx, 0u32, a.rdx, a.r8))
+        1u64 => sami_src_add_ref(mut state, a.rcx, 0u32).to_u64()
+        2u64 => sami_src_release(mut state, a.rcx, 0u32).to_u64()
+        3u64 => {
+            if write_guest_ptr_checked(state, a.r8, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let q = o.events_va
+            state.sami_sources.insert(pr, move o)
+            hr_rax(sami_ev_get(mut state, q, a.u32(1u64), a.r8))
+        }
+        4u64 => {
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let q = o.events_va
+            state.sami_sources.insert(pr, move o)
+            hr_rax(sami_ev_begin(mut state, q, a.rdx, a.r8))
+        }
+        5u64 => {
+            if write_guest_ptr_checked(state, a.r8, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let q = o.events_va
+            state.sami_sources.insert(pr, move o)
+            hr_rax(sami_ev_end(mut state, q, a.rdx, a.r8))
+        }
+        6u64 => {
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let q = o.events_va
+            state.sami_sources.insert(pr, move o)
+            let ext = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => return hr_rax(hr) }
+            let pv = a.arg(4u64)
+            if pv != 0u64 && !readable_range(pv, PROPVARIANT_SIZE) { return hr_rax(E_POINTER) }
+            hr_rax(sami_queue_ev_var(mut state, q, a.u32(1u64), ext, a.i32(3u64), pv))
+        }
+        7u64 => {
+            if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let sd = o.phase == .Shutdown
+            state.sami_sources.insert(pr, move o)
+            if sd { return hr_rax(MF_E_SHUTDOWN) }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE)
+            hr_rax(S_OK)
+        }
+        8u64 => {
+            if write_guest_ptr_checked(state, a.rdx, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let sd = o.phase == .Shutdown
+            let desc = o.descriptor_va
+            state.sami_sources.insert(pr, move o)
+            if sd { return hr_rax(MF_E_SHUTDOWN) }
+            let (hr, clone) = com_call_out_ptr0(mut state, desc, 37u64)
+            if hr < 0i32 { return hr_rax(hr) }
+            if write_guest_ptr_checked(state, a.rdx, clone).is_err() {
+                let _ = com_call_release(mut state, clone); return hr_rax(E_POINTER)
+            }
+            hr_rax(S_OK)
+        }
+        9u64 => hr_rax(sami_src_start(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        10u64 | 11u64 => {
+            let is_pause = slot == 11u64
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            if o.phase == .Shutdown { state.sami_sources.insert(pr, move o); return hr_rax(MF_E_SHUTDOWN) }
+            if is_pause && o.phase != .Started { state.sami_sources.insert(pr, move o); return hr_rax(MF_E_INVALID_STATE_TRANSITION) }
+            o.phase = if is_pause { .Paused } else { .Stopped }
+            let evs: Vec<u64> = []
+            for i in 0u64..o.streams.len() { if o.streams[i].selected && o.streams[i].announced { evs.push(o.streams[i].events_va) } }
+            let src_ev = o.events_va
+            state.sami_sources.insert(pr, move o)
+            for i in 0u64..evs.len() {
+                let hr = sami_queue_ev_var(mut state, evs[i], if is_pause { ME_STREAM_PAUSED } else { ME_STREAM_STOPPED }, GUID_ZERO, S_OK, 0u64)
+                if hr < 0i32 { return hr_rax(hr) }
+            }
+            hr_rax(sami_queue_ev_var(mut state, src_ev, if is_pause { ME_SOURCE_PAUSED } else { ME_SOURCE_STOPPED }, GUID_ZERO, S_OK, 0u64))
+        }
+        12u64 => {
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            if o.phase == .Shutdown { state.sami_sources.insert(pr, move o); return hr_rax(MF_E_SHUTDOWN) }
+            o.phase = .Shutdown
+            let src_ev = o.events_va
+            let evs: Vec<u64> = []
+            for i in 0u64..o.streams.len() { evs.push(o.streams[i].events_va) }
+            state.sami_sources.insert(pr, move o)
+            let _ = com_call_slot(mut state, src_ev, 9u64, 0u64, 0u64, 0u64)
+            for i in 0u64..evs.len() { let _ = com_call_slot(mut state, evs[i], 9u64, 0u64, 0u64, 0u64) }
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sami_style(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match slot {
+        0u64 => hr_rax(sami_src_qi(mut state, a.rcx, 2u32, a.rdx, a.r8))
+        1u64 => sami_src_add_ref(mut state, a.rcx, 2u32).to_u64()
+        2u64 => sami_src_release(mut state, a.rcx, 2u32).to_u64()
+        3u64 => {
+            if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let c = o.parsed.styles.len().to_u32()
+            state.sami_sources.insert(pr, move o)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            hr_rax(S_OK)
+        }
+        4u64 => {
+            if !writable_guest_bytes(state, a.rdx, PROPVARIANT_SIZE) { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let names: Vec<str> = []
+            for i in 0u64..o.parsed.styles.len() { names.push(o.parsed.styles[i].friendly_name.clone()) }
+            state.sami_sources.insert(pr, move o)
+            let chr = prop_variant_clear_guest(mut state, a.rdx)
+            if chr < 0i32 { return hr_rax(chr) }
+            if names.is_empty() { return hr_rax(S_OK) }
+            hr_rax(write_string_vector_propvar(mut state, names.view_of(), a.rdx))
+        }
+        5u64 => {
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if !state.sami_sources.contains(pr) { return hr_rax(E_INVALIDARG) }
+            let u = match read_terminated_wide_units(a.rdx, SAMI_MAX_STYLE_CHARS, E_INVALIDARG) { .Ok(v) => v, .Err(hr) => return hr_rax(hr) }
+            let name = decode_utf16_lossy(u.view_of())
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            if name.is_empty() {
+                o.selected_style = .None
+            } else {
+                for i in 0u64..o.parsed.styles.len() {
+                    if o.parsed.styles[i].friendly_name == name { o.selected_style = .Some(i); break }
+                }
+            }
+            state.sami_sources.insert(pr, move o)
+            hr_rax(S_OK)
+        }
+        6u64 => {
+            if !writable_guest_ptr(state, a.rdx) { return hr_rax(E_POINTER) }
+            let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+            let txt: str = match o.selected_style {
+                .Some(idx) => if idx < o.parsed.styles.len() { o.parsed.styles[idx].friendly_name.clone() } else { "" }
+                .None => ""
+            }
+            state.sami_sources.insert(pr, move o)
+            let mem = match alloc_cotask_wide_str(mut state, txt) { .Ok(p) => p, .Err(hr) => return hr_rax(hr) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, mem)
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sami_stream(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match slot {
+        0u64 => {
+            if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.sami_stream) { return hr_rax(E_INVALIDARG) }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_STREAM {
+                state.sami_streams.insert(a.rcx, SamiStreamHandleObj { refs: sat_add32(h.refs, 1u32), source_primary: h.source_primary, stream_index: h.stream_index })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); hr_rax(S_OK)
+            } else { hr_rax(E_NOINTERFACE) }
+        }
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.sami_stream) { return 0u64 }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return 0u64 }
+            let n = sat_add32(h.refs, 1u32)
+            state.sami_streams.insert(a.rcx, SamiStreamHandleObj { refs: n, source_primary: h.source_primary, stream_index: h.stream_index })
+            n.to_u64()
+        }
+        2u64 => sami_stream_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if write_guest_ptr_checked(state, a.r8, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let q = o.streams[h.stream_index].events_va
+            state.sami_sources.insert(h.source_primary, move o)
+            hr_rax(sami_ev_get(mut state, q, a.u32(1u64), a.r8))
+        }
+        4u64 => {
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let q = o.streams[h.stream_index].events_va
+            state.sami_sources.insert(h.source_primary, move o)
+            hr_rax(sami_ev_begin(mut state, q, a.rdx, a.r8))
+        }
+        5u64 => {
+            if write_guest_ptr_checked(state, a.r8, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let q = o.streams[h.stream_index].events_va
+            state.sami_sources.insert(h.source_primary, move o)
+            hr_rax(sami_ev_end(mut state, q, a.rdx, a.r8))
+        }
+        6u64 => {
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let q = o.streams[h.stream_index].events_va
+            state.sami_sources.insert(h.source_primary, move o)
+            let ext = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => return hr_rax(hr) }
+            let pv = a.arg(4u64)
+            if pv != 0u64 && !readable_range(pv, PROPVARIANT_SIZE) { return hr_rax(E_POINTER) }
+            hr_rax(sami_queue_ev_var(mut state, q, a.u32(1u64), ext, a.i32(3u64), pv))
+        }
+        7u64 => {
+            if write_guest_ptr_checked(state, a.rdx, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let sd = o.phase == .Shutdown
+            state.sami_sources.insert(h.source_primary, move o)
+            if sd || sami_src_add_ref(mut state, h.source_primary, 0u32) == 0u32 { return hr_rax(MF_E_SHUTDOWN) }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, h.source_primary)
+            hr_rax(S_OK)
+        }
+        8u64 => {
+            if write_guest_ptr_checked(state, a.rdx, 0u64).is_err() { return hr_rax(E_POINTER) }
+            let .Some(h) = state.sami_streams.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let .Some(o) = state.sami_sources.remove(h.source_primary) else { return hr_rax(MF_E_SHUTDOWN) }
+            let sd = o.phase == .Shutdown
+            let desc = o.streams[h.stream_index].descriptor_va
+            state.sami_sources.insert(h.source_primary, move o)
+            if sd { return hr_rax(MF_E_SHUTDOWN) }
+            let _ = com_call_add_ref(mut state, desc)
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, desc)
+            hr_rax(S_OK)
+        }
+        9u64 => hr_rax(sami_stream_request_sample(mut state, a.rcx, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sami_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if slot < 7u64 { return dispatch_sami_plugin(mut state, slot, a) }
+    if slot < 10u64 {
+        let cs = slot - 7u64
+        if cs == 0u64 {
+            if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.sami_cookie) { return hr_rax(E_INVALIDARG) }
+            let .Some(co) = state.sami_cookie_objs.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN {
+                state.sami_cookie_objs.insert(a.rcx, SamiCookieObj { refs: sat_add32(co.refs, 1u32), cookie_id: co.cookie_id })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if cs == 1u64 {
+            if !header_matches(a.rcx, state.vtables.sami_cookie) { return 0u64 }
+            let .Some(co) = state.sami_cookie_objs.get_cloned(a.rcx) else { return 0u64 }
+            let n = sat_add32(co.refs, 1u32)
+            state.sami_cookie_objs.insert(a.rcx, SamiCookieObj { refs: n, cookie_id: co.cookie_id })
+            return n.to_u64()
+        }
+        if !header_matches(a.rcx, state.vtables.sami_cookie) { return 0u64 }
+        let .Some(co) = state.sami_cookie_objs.remove(a.rcx) else { return 0u64 }
+        if co.refs > 1u32 {
+            let n = co.refs - 1u32
+            state.sami_cookie_objs.insert(a.rcx, SamiCookieObj { refs: n, cookie_id: co.cookie_id })
+            return n.to_u64()
+        }
+        free_com_header(mut state, a.rcx)
+        return 0u64
+    }
+    if slot < 15u64 {
+        let ws = slot - 10u64
+        if ws == 0u64 {
+            if !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64); return hr_rax(hr) } }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.sami_worker) { return hr_rax(E_INVALIDARG) }
+            let .Some(w) = state.sami_workers.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFASYNC_CALLBACK {
+                state.sami_workers.insert(a.rcx, SamiWorkerObj {
+                    refs: sat_add32(w.refs, 1u32), stream_va: w.stream_va, cookie_id: w.cookie_id
+                    async_result_va: w.async_result_va, has_permit: w.has_permit
+                })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx); return hr_rax(S_OK)
+            }
+            return hr_rax(E_NOINTERFACE)
+        }
+        if ws == 1u64 {
+            if !header_matches(a.rcx, state.vtables.sami_worker) { return 0u64 }
+            let .Some(w) = state.sami_workers.get_cloned(a.rcx) else { return 0u64 }
+            let n = sat_add32(w.refs, 1u32)
+            state.sami_workers.insert(a.rcx, SamiWorkerObj {
+                refs: n, stream_va: w.stream_va, cookie_id: w.cookie_id
+                async_result_va: w.async_result_va, has_permit: w.has_permit
+            })
+            return n.to_u64()
+        }
+        if ws == 2u64 { return sami_worker_release(mut state, a.rcx).to_u64() }
+        if ws == 3u64 {
+            if a.rdx != 0u64 { let _ = write_guest_u32_checked(state, a.rdx, 0u32) }
+            if a.r8 != 0u64 { let _ = write_guest_u32_checked(state, a.r8, MFASYNC_CALLBACK_QUEUE_IO) }
+            return hr_rax(S_OK)
+        }
+        if !header_matches(a.rcx, state.vtables.sami_worker) { return hr_rax(E_INVALIDARG) }
+        let .Some(w) = state.sami_workers.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+        let res = sami_read_and_open(mut state, w.stream_va, w.cookie_id)
+        let (status, oval) = match res {
+            .Ok(s) => (S_OK, SamiOutcomeVal.Ok(s))
+            .Err(hr) => (hr, SamiOutcomeVal.Err(hr))
+        }
+        if state.sami_outcomes.get_cloned(w.async_result_va) is .Some(oo) {
+            state.sami_outcomes.insert(w.async_result_va, SamiOutcomeObj { owner_id: oo.owner_id, val: oval })
+        } else if res is .Ok(s) {
+            let _ = sami_src_release(mut state, s, 0u32)
+        }
+        let _ = com_call_slot(mut state, w.async_result_va, 5u64, status.cast_unsigned().to_u64(), 0u64, 0u64)
+        let _ = MfDHost.mf_invoke_callback(w.async_result_va)
+        return hr_rax(S_OK)
+    }
+    if slot < 28u64 { return dispatch_sami_source(mut state, slot - 15u64, a) }
+    if slot < 32u64 {
+        let gs = slot - 28u64
+        if gs == 0u64 { return hr_rax(sami_src_qi(mut state, a.rcx, 1u32, a.rdx, a.r8)) }
+        if gs == 1u64 { return sami_src_add_ref(mut state, a.rcx, 1u32).to_u64() }
+        if gs == 2u64 { return sami_src_release(mut state, a.rcx, 1u32).to_u64() }
+        if !writable_guest_ptr(state, a.r9) { return hr_rax(E_POINTER) }
+        let svc = match read_guest_guid(a.rdx) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hr_rax(hr) } }
+        let iid = match read_guest_guid(a.r8) { .Ok(g) => g, .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64); return hr_rax(hr) } }
+        port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+        let .Some(pr) = state.sami_source_aliases.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+        let .Some(o) = state.sami_sources.remove(pr) else { return hr_rax(E_INVALIDARG) }
+        let sd = o.phase == .Shutdown
+        let style_ptr = o.hdr_style
+        if sd || svc != MF_SAMI_SERVICE || iid != IID_IMFSAMI_STYLE {
+            state.sami_sources.insert(pr, move o)
+            return hr_rax(if sd { MF_E_SHUTDOWN } else if svc != MF_SAMI_SERVICE { MF_E_UNSUPPORTED_SERVICE } else { E_NOINTERFACE })
+        }
+        if o.refs == std.u32.MAX { state.sami_sources.insert(pr, move o); return hr_rax(E_OUTOFMEMORY) }
+        o.refs += 1u32
+        state.sami_sources.insert(pr, move o)
+        port_guest_mem.GuestMemSys.wr_u64(a.r9, style_ptr)
+        return hr_rax(S_OK)
+    }
+    if slot < 39u64 { return dispatch_sami_style(mut state, slot - 32u64, a) }
+    dispatch_sami_stream(mut state, slot - 39u64, a)
+}
+
+priv fn mf_create_sami_byte_stream_plugin(
+    mut state: MfDState,
+    riid: u64,
+    ppv_handler: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !writable_guest_ptr(state, ppv_handler) { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => { port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64); return hr }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+    if iid != IID_IUNKNOWN && iid != IID_IMFBYTE_STREAM_HANDLER { return E_NOINTERFACE }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let owner_id = state.next_sami_owner_id
+    state.next_sami_owner_id += 1u64
+    let base = alloc_com_header(mut state, [state.vtables.sami_plugin])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.sami_plugins.insert(base, SamiPluginObj { refs: 1u32, owner_id })
+    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, base)
+    S_OK
+}

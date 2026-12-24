@@ -1,0 +1,796 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/playlist440.rs (Apple Silicon Port Factory;
+// verified guest-local playlist cache manager for mf.dll!MFCreateCacheManager,
+// AMD64 Windows 10 10.0.14393.0 mfnetsrc.dll!MFCreateCacheManager RVA 0x1e2b0).
+
+/// `MFCreateCacheManager` (`NET::CPlaylistManager`: 11-slot primary vtable at
+/// `+0` + 8-slot `IPropertyStore` vtable at `+8`), `CUri::Parse` / `mms://`
+/// normalization, binary `NET::CPlaylistFile` parser, and `OwnedPropValue`.
+namespace win32_mf_d
+
+priv const PL_HEADER_MAGIC: [u8; 16] = [
+    0x88u8, 0x99u8, 0xEAu8, 0x28u8, 0x69u8, 0x5Fu8, 0x7Fu8, 0x4Eu8,
+    0x9Fu8, 0xEEu8, 0x3Cu8, 0x81u8, 0x52u8, 0x4Au8, 0xBCu8, 0x00u8
+]
+priv const PL_HEADER_MIN: u64 = 0x1Cu64
+priv const PL_ENTRY_SIZE: u64 = 0x1Cu64
+priv const PL_MAX_COMPLETE_ENTRIES: u64 = 20u64
+priv const PL_FLAG_COMPLETE: u32 = 0x10u32
+priv const PL_ENTRY_COMPLETE: u32 = 0x02u32
+priv const PL_ENTRY_NO_CACHE: u32 = 0x04u32
+priv const PL_ENTRY_HAS_GUID: u32 = 0x08u32
+priv const PL_MAX_MANAGERS: u64 = 512u64
+priv const PL_MAX_URL_CHARS: u64 = 4096u64
+priv const PL_MAX_HEADER_BYTES: u64 = PL_HEADER_MIN + 256u64
+priv const PL_MAX_LOAD_ENTRIES: u64 = 64u64
+priv const PL_MAX_BYTES: u64 = PL_MAX_HEADER_BYTES + PL_MAX_LOAD_ENTRIES * PL_ENTRY_SIZE
+priv const PL_MAX_PROPS: u64 = 256u64
+priv const PL_MAX_PROP_STR: u64 = 8192u64
+priv const PL_MAX_PROP_BLOB: u64 = 65_536u64
+
+priv fn pl_writable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost } {
+    if !writable_guest_bytes(state, addr, len) { return false }
+    if task_extent(state, addr) is .Some(sz) && sz < len { return false }
+    true
+}
+
+priv fn pl_readable(state: MfDState, addr: u64, len: u64) -> bool needs { MfDHost } {
+    if len == 0u64 { return true }
+    if !readable_range(addr, len) { return false }
+    if task_extent(state, addr) is .Some(sz) && sz < len { return false }
+    true
+}
+
+priv fn pl_header_intact(state: MfDState, base: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    header_matches(base, state.vtables.cache_mgr) && header_matches(base + 8u64, state.vtables.cache_ps)
+}
+
+priv fn pl_normalize_url(raw: str) -> Result<str, i32> {
+    if raw.is_empty() || raw.len() > PL_MAX_URL_CHARS { return .Err(E_INVALIDARG) }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return .Err(E_INVALIDARG) }
+    }
+    let colon: u64 = 0u64
+    let found_colon = for i in 0u64..raw.len() {
+        if raw.byte(i) == 58u8 {
+            colon = i
+            break true
+        }
+    } else { false }
+    if !found_colon || colon < 2u64 { return .Err(E_INVALIDARG) }
+    if !is_ascii_alpha(raw.byte(0u64)) { return .Err(E_INVALIDARG) }
+    for i in 1u64..colon {
+        let b = raw.byte(i)
+        if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 { return .Err(E_INVALIDARG) }
+    }
+    let scheme = raw[0u64..colon]
+    if ascii_eq_ci(scheme, "file") { return .Err(E_INVALIDARG) }
+    let max_slashes: u64 = if ascii_eq_ci(scheme, "http") || ascii_eq_ci(scheme, "https")
+        || ascii_eq_ci(scheme, "httpt") || ascii_eq_ci(scheme, "httpu")
+        || ascii_eq_ci(scheme, "rtsp") || ascii_eq_ci(scheme, "rtspt")
+        || ascii_eq_ci(scheme, "rtspu") || ascii_eq_ci(scheme, "mcast")
+        || ascii_eq_ci(scheme, "mms") || ascii_eq_ci(scheme, "mmst")
+        || ascii_eq_ci(scheme, "mmsu") || ascii_eq_ci(scheme, "httpd")
+        || ascii_eq_ci(scheme, "ms-winsoundevent") || ascii_eq_ci(scheme, "ftp")
+    {
+        2u64
+    } else {
+        3u64
+    }
+    let pos = colon + 1u64
+    let slashes: u64 = 0u64
+    while pos < raw.len() && (raw.byte(pos) == 47u8 || raw.byte(pos) == 92u8) {
+        slashes += 1u64
+        pos += 1u64
+    }
+    if slashes == 0u64 || slashes > max_slashes { return .Err(E_INVALIDARG) }
+    let rest_start = pos
+    let auth_end = raw.len()
+    let in_bracket = false
+    let port_colon: Option<u64> = .None
+    for i in rest_start..raw.len() {
+        let b = raw.byte(i)
+        if in_bracket {
+            if b == 91u8 { return .Err(E_INVALIDARG) }
+            if b == 93u8 { in_bracket = false }
+            continue
+        }
+        if b == 91u8 {
+            if i != rest_start { return .Err(E_INVALIDARG) }
+            in_bracket = true
+        } else if b == 64u8 {
+            return .Err(E_INVALIDARG)
+        } else if b == 58u8 {
+            if port_colon.is_some() { return .Err(E_INVALIDARG) }
+            port_colon = .Some(i)
+        } else if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    if in_bracket { return .Err(E_INVALIDARG) }
+    let host_end = match port_colon {
+        .Some(cp) => {
+            if cp + 1u64 >= auth_end { return .Err(E_INVALIDARG) }
+            let port_val: u64 = 0u64
+            for i in (cp + 1u64)..auth_end {
+                let b = raw.byte(i)
+                if !is_ascii_digit(b) { return .Err(E_INVALIDARG) }
+                port_val = port_val * 10u64 + (b - 48u8).to_u64()
+                if port_val > 65_535u64 { return .Err(E_INVALIDARG) }
+            }
+            cp
+        }
+        .None => auth_end
+    }
+    if host_end <= rest_start { return .Err(E_INVALIDARG) }
+    let host = raw[rest_start..host_end]
+    let path_str: str = ""
+    if auth_end < raw.len() && (raw.byte(auth_end) == 47u8 || raw.byte(auth_end) == 92u8) {
+        let ps = auth_end + 1u64
+        let pe = raw.len()
+        for i in ps..raw.len() {
+            let b = raw.byte(i)
+            if b == 63u8 || b == 35u8 { pe = i; break }
+        }
+        path_str = raw[ps..pe].clone()
+    }
+    let out = std.text.with_capacity(7u64 + host.len() + path_str.len())
+    out.push("mms://")
+    out.push(host)
+    std.text.push_byte(mut out, 47u8)
+    out.push(path_str)
+    .Ok(move out)
+}
+
+priv fn pl_format_entry_guid_url(hash: [u8]) -> str {
+    let out = std.text.with_capacity(46u64)
+    out.push("mms://")
+    for i in 0u64..20u64 {
+        let b = if i < hash.len() { hash[i] } else { 0u8 }
+        let hi = (b >> 4u8) & 0xFu8
+        let lo = b & 0xFu8
+        std.text.push_byte(mut out, if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        std.text.push_byte(mut out, if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out
+}
+
+priv fn pl_parse_bytes(bytes: [u8]) -> Option<(u32, Vec<PlaylistEntryState>)> {
+    if bytes.len() < PL_HEADER_MIN { return .None }
+    let cb_hdr = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    if cb_hdr < PL_HEADER_MIN || cb_hdr > PL_MAX_HEADER_BYTES { return .None }
+    for i in 0u64..16u64 {
+        if bytes[4u64 + i] != PL_HEADER_MAGIC[i] { return .None }
+    }
+    let flags = std.bytes.load_u32_le(bytes, 20u64)
+    let count = std.bytes.load_u32_le(bytes, 24u64).to_u64()
+    let extra = cb_hdr - PL_HEADER_MIN
+    if (extra & 1u64) != 0u64 || bytes.len() < cb_hdr || count > PL_MAX_LOAD_ENTRIES { return .None }
+    let .Some(eb) = checked_mul64(count, PL_ENTRY_SIZE) else { return .None }
+    let .Some(end) = checked_add64(cb_hdr, eb) else { return .None }
+    if bytes.len() < end { return .None }
+    let entries: Vec<PlaylistEntryState> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = cb_hdr + i * PL_ENTRY_SIZE
+        let seq = std.bytes.load_u32_le(bytes, base)
+        let ef = std.bytes.load_u32_le(bytes, base + 4u64)
+        let h: Vec<u8> = Vec.with_capacity(20u64)
+        for j in 0u64..20u64 { h.push(bytes[base + 8u64 + j]) }
+        entries.push(PlaylistEntryState {
+            seq, flags: ef, hash: move h, guid_name: .None
+            guid_view_va: 0u64, label_loaded: false, location_view_va: 0u64
+        })
+    }
+    .Some((flags, move entries))
+}
+
+priv fn pl_is_complete(flags: u32, entries: [PlaylistEntryState]) -> bool {
+    if (flags & PL_FLAG_COMPLETE) == 0u32 { return false }
+    let found = false
+    let start: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].seq == 1u32 { found = true; start = i; break }
+    }
+    if !found { return false }
+    for i in start..entries.len() {
+        if (entries[i].flags & PL_ENTRY_COMPLETE) == 0u32 { return false }
+    }
+    true
+}
+
+priv fn pl_drop_prop_val(mut state: MfDState, v: OwnedPropValue) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if v is .Com { ptr, watch, .. } {
+        if ptr != 0u64 {
+            if watch is .Some(w) {
+                if method_watch_target(w, 2u64) is .Ok(rf) {
+                    let _ = invoke_target(mut state, rf, [ptr])
+                }
+            }
+        }
+    }
+}
+
+priv fn pl_prop_from_guest(
+    mut state: MfDState,
+    pv_va: u64,
+) -> Result<OwnedPropValue, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pv_va == 0u64 || !pl_readable(state, pv_va, PROPVARIANT_SIZE) { return .Err(E_POINTER) }
+    let raw = guest_read_bytes_raw(pv_va, PROPVARIANT_SIZE)
+    let vt = std.bytes.load_u16_le(raw.view_of(), 0u64)
+    if vt == VT_EMPTY || vt == VT_NULL {
+        let clean: Vec<u8> = Vec.with_capacity(24u64)
+        for _ in 0u64..24u64 { clean.push(0u8) }
+        clean[0u64] = (vt & 0xFFu16).to_u8()
+        clean[1u64] = ((vt >> 8u16) & 0xFFu16).to_u8()
+        return .Ok(.Inline(move clean))
+    }
+    if vt == VT_I2 || vt == VT_I4 || vt == VT_R4 || vt == VT_R8 || vt == VT_CY || vt == VT_DATE
+        || vt == VT_ERROR || vt == VT_BOOL || vt == VT_I1 || vt == VT_UI1 || vt == VT_UI2
+        || vt == VT_UI4 || vt == VT_I8 || vt == VT_UI8 || vt == VT_INT || vt == VT_UINT
+        || vt == VT_FILETIME
+    {
+        for i in 2u64..8u64 { raw[i] = 0u8 }
+        for i in 16u64..24u64 { raw[i] = 0u8 }
+        return .Ok(.Inline(move raw))
+    }
+    if vt == VT_DECIMAL {
+        for i in 16u64..24u64 { raw[i] = 0u8 }
+        return .Ok(.Inline(move raw))
+    }
+    if vt == VT_LPSTR {
+        let p = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        if p == 0u64 { return .Ok(.LpStr(.None)) }
+        let b = match read_terminated_ansi_bytes(p, PL_MAX_PROP_STR, E_INVALIDARG) {
+            .Ok(v) => v, .Err(hr) => return .Err(hr)
+        }
+        return .Ok(.LpStr(.Some(move b)))
+    }
+    if vt == VT_LPWSTR {
+        let p = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        if p == 0u64 { return .Ok(.LpWStr(.None)) }
+        let u = match read_terminated_wide_units(p, PL_MAX_PROP_STR, E_INVALIDARG) {
+            .Ok(v) => v, .Err(hr) => return .Err(hr)
+        }
+        return .Ok(.LpWStr(.Some(move u)))
+    }
+    if vt == VT_CLSID {
+        let p = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        if p == 0u64 { return .Err(STG_E_INVALIDPARAMETER) }
+        if !pl_readable(state, p, GUID_SIZE) { return .Err(E_POINTER) }
+        return .Ok(.Clsid(guest_read_guid_raw(p)))
+    }
+    if vt == VT_BLOB {
+        let cb = std.bytes.load_u32_le(raw.view_of(), 8u64).to_u64()
+        let dp = std.bytes.load_u64_le(raw.view_of(), 16u64)
+        if cb > PL_MAX_PROP_BLOB { return .Err(E_OUTOFMEMORY) }
+        if cb == 0u64 { return .Ok(.Blob([])) }
+        if dp == 0u64 { return .Err(STG_E_INVALIDPARAMETER) }
+        if !pl_readable(state, dp, cb) { return .Err(E_POINTER) }
+        return .Ok(.Blob(guest_read_bytes_raw(dp, cb)))
+    }
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let p = std.bytes.load_u64_le(raw.view_of(), 8u64)
+        if p == 0u64 { return .Ok(.Com { vt, ptr: 0u64, watch: .None }) }
+        if overlaps_own_com_header(state, p, 8u64) { return .Err(E_INVALIDARG) }
+        let w = match method_watch_capture(p, [1u64, 2u64]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let af = match method_watch_target(w, 1u64) { .Ok(t) => t, .Err(hr) => return .Err(hr) }
+        if method_watch_target(w, 2u64) is .Err(hr) { return .Err(hr) }
+        let ar = ((invoke_target(mut state, af, [p]) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+        if ar == 0u32 { return .Err(E_INVALIDARG) }
+        if method_watch_target(w, 2u64) is .Err(hr) { return .Err(hr) }
+        return .Ok(.Com { vt, ptr: p, watch: .Some(move w) })
+    }
+    .Err(STG_E_INVALIDPARAMETER)
+}
+
+priv fn pl_publish_prop(
+    mut state: MfDState,
+    val: OwnedPropValue,
+    dst: u64,
+    out_gen: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match val {
+        .Inline(raw) => {
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                return E_POINTER
+            }
+            guest_write_bytes_raw(dst, raw.view_of())
+            S_OK
+        }
+        .LpStr(opt) => {
+            let ap: u64 = if opt is .Some(b) {
+                match alloc_cotask_ansi(mut state, b.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+            } else { 0u64 }
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                task_free(mut state, ap); return E_POINTER
+            }
+            let _ = guest_zero(dst, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(dst, VT_LPSTR)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            S_OK
+        }
+        .LpWStr(opt) => {
+            let ap: u64 = if opt is .Some(u) {
+                match alloc_cotask_wide_units(mut state, u.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+            } else { 0u64 }
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                task_free(mut state, ap); return E_POINTER
+            }
+            let _ = guest_zero(dst, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(dst, VT_LPWSTR)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            S_OK
+        }
+        .Clsid(g) => {
+            let ap = task_alloc(mut state, GUID_SIZE)
+            if ap == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(ap, g)
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                task_free(mut state, ap); return E_POINTER
+            }
+            let _ = guest_zero(dst, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(dst, VT_CLSID)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ap)
+            S_OK
+        }
+        .Blob(b) => {
+            let ap: u64 = if b.is_empty() { 0u64 } else {
+                let m = task_alloc(mut state, b.len())
+                if m == 0u64 { return E_OUTOFMEMORY }
+                guest_write_bytes_raw(m, b.view_of())
+                m
+            }
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                task_free(mut state, ap); return E_POINTER
+            }
+            let _ = guest_zero(dst, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(dst, VT_BLOB)
+            port_guest_mem.GuestMemSys.wr_u32(dst + 8u64, b.len().to_u32())
+            port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, ap)
+            S_OK
+        }
+        .Com { vt, ptr, watch } => {
+            let added = false
+            let w_keep: Option<MethodWatch> = .None
+            if ptr != 0u64 {
+                let .Some(w) = watch else { return E_INVALIDARG }
+                let af = match method_watch_target(w, 1u64) { .Ok(t) => t, .Err(hr) => return hr }
+                if method_watch_target(w, 2u64) is .Err(hr) { return hr }
+                let ar = ((invoke_target(mut state, af, [ptr]) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+                if ar == 0u32 { return E_INVALIDARG }
+                added = true
+                if method_watch_target(w, 2u64) is .Err(hr) { return hr }
+                w_keep = .Some(w.clone())
+            }
+            if !pl_writable(state, dst, PROPVARIANT_SIZE) || MfDHost.span_generation(dst, PROPVARIANT_SIZE) != out_gen {
+                if added && w_keep is .Some(w) {
+                    if method_watch_target(w, 2u64) is .Ok(rf) { let _ = invoke_target(mut state, rf, [ptr]) }
+                }
+                return E_POINTER
+            }
+            let _ = guest_zero(dst, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(dst, vt)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, ptr)
+            S_OK
+        }
+    }
+}
+
+priv fn pl_ensure_entry_label(
+    mut state: MfDState,
+    base: u64,
+    dw_seq: u32,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !pl_header_intact(state, base) { return .Err(E_INVALIDARG) }
+    let .Some(obj) = state.cache_managers.remove(base) else { return .Err(E_INVALIDARG) }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..obj.entries.len() {
+        if obj.entries[i].seq == dw_seq { found_idx = .Some(i); break }
+    }
+    let .Some(idx) = found_idx else {
+        state.cache_managers.insert(base, move obj)
+        return .Err(E_INVALIDARG)
+    }
+    if obj.entries[idx].label_loaded {
+        let gp = if obj.entries[idx].guid_view_va != 0u64 { obj.entries[idx].guid_view_va } else { obj.empty_view_va }
+        let lp = if obj.entries[idx].location_view_va != 0u64 { obj.entries[idx].location_view_va } else { obj.empty_view_va }
+        state.cache_managers.insert(base, move obj)
+        return .Ok((gp, lp))
+    }
+    if (obj.entries[idx].flags & PL_ENTRY_NO_CACHE) != 0u32 {
+        state.cache_managers.insert(base, move obj)
+        return .Err(MF_E_NET_NOCACHE)
+    }
+    let guid_url = match obj.entries[idx].guid_name.clone() {
+        .Some(s) => s
+        .None => {
+            if (obj.entries[idx].flags & PL_ENTRY_HAS_GUID) == 0u32 {
+                let g = match MfDHost.co_create_guid() {
+                    .Ok(v) => v
+                    .Err(hr) => { state.cache_managers.insert(base, move obj); return .Err(hr) }
+                }
+                let hb: Vec<u8> = [
+                    (g.d1 & 0xFFu32).to_u8(), ((g.d1 >> 8u32) & 0xFFu32).to_u8()
+                    ((g.d1 >> 16u32) & 0xFFu32).to_u8(), ((g.d1 >> 24u32) & 0xFFu32).to_u8()
+                    (g.d2 & 0xFFu16).to_u8(), ((g.d2 >> 8u16) & 0xFFu16).to_u8()
+                    (g.d3 & 0xFFu16).to_u8(), ((g.d3 >> 8u16) & 0xFFu16).to_u8()
+                    g.d4[0u64], g.d4[1u64], g.d4[2u64], g.d4[3u64]
+                    g.d4[4u64], g.d4[5u64], g.d4[6u64], g.d4[7u64]
+                    0u8, 0u8, 0u8, 0u8
+                ]
+                obj.entries[idx].hash = move hb
+                obj.entries[idx].flags = obj.entries[idx].flags | PL_ENTRY_HAS_GUID
+            }
+            let name = pl_format_entry_guid_url(obj.entries[idx].hash.view_of())
+            obj.entries[idx].guid_name = .Some(name.clone())
+            name
+        }
+    }
+    state.cache_managers.insert(base, move obj)
+    let snap = MfDHost.wininet_cache_snapshot(guid_url, 0u64)
+    let local_path = match snap {
+        .Found { local_path, .. } => {
+            if local_path.is_empty() {
+                if state.cache_managers.remove(base) is .Some(o2) {
+                    for i in 0u64..o2.entries.len() {
+                        if o2.entries[i].seq == dw_seq { o2.entries[i].flags = o2.entries[i].flags | PL_ENTRY_NO_CACHE }
+                    }
+                    state.cache_managers.insert(base, move o2)
+                }
+                return .Err(MF_E_NET_NOCACHE)
+            }
+            local_path
+        }
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND {
+                if state.cache_managers.remove(base) is .Some(o2) {
+                    for i in 0u64..o2.entries.len() {
+                        if o2.entries[i].seq == dw_seq { o2.entries[i].flags = o2.entries[i].flags | PL_ENTRY_NO_CACHE }
+                    }
+                    state.cache_managers.insert(base, move o2)
+                }
+                return .Err(MF_E_NET_NOCACHE)
+            }
+            return .Err(win32_hr(code))
+        }
+    }
+    let gv = match alloc_priv_wide_str(mut state, guid_url) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let lv = match alloc_priv_wide_str(mut state, local_path) {
+        .Ok(p) => p, .Err(hr) => { priv_free(mut state, gv); return .Err(hr) }
+    }
+    let .Some(o3) = state.cache_managers.remove(base) else {
+        priv_free(mut state, gv); priv_free(mut state, lv); return .Err(E_INVALIDARG)
+    }
+    let mut_res: Result<(u64, u64), i32> = .Err(E_INVALIDARG)
+    for i in 0u64..o3.entries.len() {
+        if o3.entries[i].seq == dw_seq {
+            if o3.entries[i].label_loaded {
+                priv_free(mut state, gv); priv_free(mut state, lv)
+                let eg = if o3.entries[i].guid_view_va != 0u64 { o3.entries[i].guid_view_va } else { o3.empty_view_va }
+                let el = if o3.entries[i].location_view_va != 0u64 { o3.entries[i].location_view_va } else { o3.empty_view_va }
+                mut_res = .Ok((eg, el))
+            } else {
+                o3.entries[i].guid_view_va = gv
+                o3.entries[i].location_view_va = lv
+                o3.entries[i].label_loaded = true
+                mut_res = .Ok((gv, lv))
+            }
+            break
+        }
+    }
+    if mut_res.is_err() { priv_free(mut state, gv); priv_free(mut state, lv) }
+    state.cache_managers.insert(base, move o3)
+    mut_res
+}
+
+priv fn pl_qi(mut state: MfDState, base: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !pl_writable(state, ppv, 8u64) { return E_POINTER }
+    let out_gen = MfDHost.span_generation(ppv, 8u64)
+    if !pl_readable(state, riid, GUID_SIZE) {
+        if pl_writable(state, ppv, 8u64) && MfDHost.span_generation(ppv, 8u64) == out_gen {
+            port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+        }
+        return E_POINTER
+    }
+    let iid = guest_read_guid_raw(riid)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    if !pl_header_intact(state, base) { return E_INVALIDARG }
+    let .Some(obj) = state.cache_managers.remove(base) else { return E_INVALIDARG }
+    let target: u64 = if iid == IID_IUNKNOWN { base }
+    else if iid == IID_IPROPERTY_STORE { base + 8u64 }
+    else { state.cache_managers.insert(base, move obj); return E_NOINTERFACE }
+    if obj.refs == std.u32.MAX { state.cache_managers.insert(base, move obj); return E_INVALIDARG }
+    obj.refs += 1u32
+    state.cache_managers.insert(base, move obj)
+    port_guest_mem.GuestMemSys.wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn pl_add_ref(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !pl_header_intact(state, base) { return 0u32 }
+    let .Some(obj) = state.cache_managers.remove(base) else { return 0u32 }
+    let next = sat_add32(obj.refs, 1u32)
+    obj.refs = next
+    state.cache_managers.insert(base, move obj)
+    next
+}
+
+priv fn pl_release(mut state: MfDState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !pl_header_intact(state, base) { return 0u32 }
+    let .Some(obj) = state.cache_managers.remove(base) else { return 0u32 }
+    if obj.refs > 1u32 {
+        let next = obj.refs - 1u32
+        obj.refs = next
+        state.cache_managers.insert(base, move obj)
+        return next
+    }
+    free_com_header(mut state, base)
+    priv_free(mut state, obj.playlist_location_va)
+    priv_free(mut state, obj.empty_view_va)
+    for i in 0u64..obj.retired_views.len() { priv_free(mut state, obj.retired_views[i]) }
+    for i in 0u64..obj.entries.len() {
+        priv_free(mut state, obj.entries[i].guid_view_va)
+        priv_free(mut state, obj.entries[i].location_view_va)
+    }
+    let props = move obj.properties
+    while props.len() > 0u64 {
+        let .Ok(pe) = (try props.pop()) else { break }
+        pl_drop_prop_val(mut state, pe.value)
+    }
+    0u32
+}
+
+priv fn dispatch_cache_mgr(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let base = a.rcx
+    match slot {
+        0u64 => hr_rax(pl_qi(mut state, base, a.rdx, a.r8))
+        1u64 => pl_add_ref(mut state, base).to_u64()
+        2u64 => pl_release(mut state, base).to_u64()
+        3u64 => {
+            if !pl_writable(state, a.rdx, 8u64) { return hr_rax(E_POINTER) }
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let p = if obj.playlist_location_va != 0u64 { obj.playlist_location_va } else { obj.empty_view_va }
+            state.cache_managers.insert(base, move obj)
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, p)
+            hr_rax(S_OK)
+        }
+        4u64 => {
+            if !pl_writable(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let c = obj.entries.len().to_u32()
+            state.cache_managers.insert(base, move obj)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            hr_rax(S_OK)
+        }
+        5u64 => {
+            if !pl_writable(state, a.r8, 8u64) { return hr_rax(E_POINTER) }
+            let gen = MfDHost.span_generation(a.r8, 8u64)
+            let (gp, _) = match pl_ensure_entry_label(mut state, base, a.u32(1u64)) {
+                .Ok(p) => p, .Err(hr) => return hr_rax(hr)
+            }
+            if !pl_writable(state, a.r8, 8u64) || MfDHost.span_generation(a.r8, 8u64) != gen { return hr_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, gp)
+            hr_rax(S_OK)
+        }
+        6u64 => {
+            if !pl_writable(state, a.r8, 8u64) { return hr_rax(E_POINTER) }
+            let gen = MfDHost.span_generation(a.r8, 8u64)
+            let (_, lp) = match pl_ensure_entry_label(mut state, base, a.u32(1u64)) {
+                .Ok(p) => p, .Err(hr) => return hr_rax(hr)
+            }
+            if !pl_writable(state, a.r8, 8u64) || MfDHost.span_generation(a.r8, 8u64) != gen { return hr_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, lp)
+            hr_rax(S_OK)
+        }
+        7u64 => {
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let seq = a.u32(1u64)
+            let res = E_INVALIDARG
+            for i in 0u64..obj.entries.len() {
+                if obj.entries[i].seq == seq {
+                    res = if obj.entries[i].label_loaded { E_NOTIMPL } else { E_FAIL }
+                    break
+                }
+            }
+            state.cache_managers.insert(base, move obj)
+            hr_rax(res)
+        }
+        8u64 | 9u64 => {
+            if !pl_header_intact(state, base) || !state.cache_managers.contains(base) { return hr_rax(E_INVALIDARG) }
+            hr_rax(E_NOTIMPL)
+        }
+        10u64 => {
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            if !obj.shutdown {
+                obj.shutdown = true
+                for i in 0u64..obj.entries.len() {
+                    if obj.entries[i].guid_view_va != 0u64 { obj.retired_views.push(obj.entries[i].guid_view_va) }
+                    if obj.entries[i].location_view_va != 0u64 { obj.retired_views.push(obj.entries[i].location_view_va) }
+                }
+                obj.entries.clear()
+            }
+            state.cache_managers.insert(base, move obj)
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_cache_ps(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let .Some(base) = checked_sub64(a.rcx, 8u64) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hr_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => hr_rax(pl_qi(mut state, base, a.rdx, a.r8))
+        1u64 => pl_add_ref(mut state, base).to_u64()
+        2u64 => pl_release(mut state, base).to_u64()
+        3u64 => {
+            if a.rdx == 0u64 { return hr_rax(E_INVALIDARG) }
+            if !pl_writable(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let c = obj.properties.len().to_u32()
+            state.cache_managers.insert(base, move obj)
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, c)
+            hr_rax(S_OK)
+        }
+        4u64 => {
+            if a.r8 == 0u64 || !pl_writable(state, a.r8, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= obj.properties.len() {
+                state.cache_managers.insert(base, move obj)
+                return hr_rax(MF_E_PROPERTY_NOT_FOUND)
+            }
+            let k = obj.properties[idx].key
+            state.cache_managers.insert(base, move obj)
+            guest_write_guid_raw(a.r8, k.fmtid)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 16u64, k.pid)
+            hr_rax(S_OK)
+        }
+        5u64 => {
+            if !pl_writable(state, a.r8, PROPVARIANT_SIZE) { return hr_rax(E_POINTER) }
+            let out_gen = MfDHost.span_generation(a.r8, PROPVARIANT_SIZE)
+            if !pl_readable(state, a.rdx, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
+            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: port_guest_mem.GuestMemSys.rd_u32(a.rdx + 16u64) }
+            if !pl_header_intact(state, base) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.cache_managers.remove(base) else { return hr_rax(E_INVALIDARG) }
+            let snap: Option<OwnedPropValue> = .None
+            for i in 0u64..obj.properties.len() {
+                if obj.properties[i].key == tk { snap = .Some(obj.properties[i].value.clone()); break }
+            }
+            state.cache_managers.insert(base, move obj)
+            let .Some(v) = snap else { return hr_rax(MF_E_PROPERTY_NOT_FOUND) }
+            hr_rax(pl_publish_prop(mut state, v, a.r8, out_gen))
+        }
+        6u64 => {
+            if !pl_readable(state, a.rdx, PROPERTYKEY_SIZE) { return hr_rax(E_POINTER) }
+            let tk = PropertyKey { fmtid: guest_read_guid_raw(a.rdx), pid: port_guest_mem.GuestMemSys.rd_u32(a.rdx + 16u64) }
+            if !pl_header_intact(state, base) || !state.cache_managers.contains(base) { return hr_rax(E_INVALIDARG) }
+            let nv = match pl_prop_from_guest(mut state, a.r8) { .Ok(v) => v, .Err(hr) => return hr_rax(hr) }
+            if !pl_header_intact(state, base) {
+                pl_drop_prop_val(mut state, nv)
+                return hr_rax(E_INVALIDARG)
+            }
+            let .Some(obj) = state.cache_managers.remove(base) else {
+                pl_drop_prop_val(mut state, nv)
+                return hr_rax(E_INVALIDARG)
+            }
+            let replaced: Option<OwnedPropValue> = .None
+            let found = for i in 0u64..obj.properties.len() {
+                if obj.properties[i].key == tk {
+                    let old = obj.properties[i].value.clone()
+                    obj.properties[i].value = nv.clone()
+                    replaced = .Some(move old)
+                    break true
+                }
+            } else { false }
+            if !found {
+                if obj.properties.len() >= PL_MAX_PROPS {
+                    state.cache_managers.insert(base, move obj)
+                    pl_drop_prop_val(mut state, nv)
+                    return hr_rax(E_OUTOFMEMORY)
+                }
+                obj.properties.push(CachePropertyEntry { key: tk, value: move nv })
+            }
+            state.cache_managers.insert(base, move obj)
+            if replaced is .Some(old) { pl_drop_prop_val(mut state, old) }
+            hr_rax(S_OK)
+        }
+        7u64 => {
+            if !pl_header_intact(state, base) || !state.cache_managers.contains(base) { return hr_rax(E_INVALIDARG) }
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_cache_vtable(mut state: MfDState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if slot < 11u64 { dispatch_cache_mgr(mut state, slot, a) } else { dispatch_cache_ps(mut state, slot - 11u64, a) }
+}
+
+priv fn mf_create_cache_manager(
+    mut state: MfDState,
+    psz_url: u64,
+    pp_mgr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !pl_writable(state, pp_mgr, 8u64) { return E_POINTER }
+    let out_gen = MfDHost.span_generation(pp_mgr, 8u64)
+    if psz_url == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+        return E_INVALIDARG
+    }
+    let units = match read_terminated_wide_units(psz_url, PL_MAX_URL_CHARS, E_INVALIDARG) {
+        .Ok(u) => u
+        .Err(hr) => {
+            port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_mgr, 0u64)
+    let url_str = match decode_utf16_strict(units.view_of()) { .Ok(s) => s, .Err(_) => return E_INVALIDARG }
+    let cache_key = match pl_normalize_url(url_str) { .Ok(k) => k, .Err(hr) => return hr }
+    if state.cache_managers.len() >= PL_MAX_MANAGERS { return E_OUTOFMEMORY }
+    let empty_va = match alloc_priv_wide_str(mut state, "") { .Ok(p) => p, .Err(hr) => return hr }
+    let loc_va: u64 = 0u64
+    let entries: Vec<PlaylistEntryState> = []
+    let res_hr: i32 = S_FALSE
+    match MfDHost.wininet_cache_snapshot(cache_key, PL_MAX_BYTES) {
+        .Found { local_path, bytes } => {
+            if !local_path.is_empty() {
+                loc_va = match alloc_priv_wide_str(mut state, local_path) {
+                    .Ok(p) => p, .Err(hr) => { priv_free(mut state, empty_va); return hr }
+                }
+                if pl_parse_bytes(bytes.view_of()) is .Some((flags, parsed_entries)) {
+                    let complete = parsed_entries.len() <= PL_MAX_COMPLETE_ENTRIES
+                        && pl_is_complete(flags, parsed_entries.view_of())
+                    entries = move parsed_entries
+                    res_hr = if complete { S_OK } else { S_FALSE }
+                }
+            }
+        }
+        .Err(code) => {
+            if code != ERROR_FILE_NOT_FOUND && code != ERROR_MORE_DATA && code != ERROR_INSUFFICIENT_BUFFER {
+                priv_free(mut state, empty_va)
+                return win32_hr(code)
+            }
+        }
+    }
+    if !ensure_vtables(mut state) {
+        priv_free(mut state, loc_va); priv_free(mut state, empty_va); return E_OUTOFMEMORY
+    }
+    let base = alloc_com_header(mut state, [state.vtables.cache_mgr, state.vtables.cache_ps])
+    if base == 0u64 {
+        priv_free(mut state, loc_va); priv_free(mut state, empty_va); return E_OUTOFMEMORY
+    }
+    if !pl_writable(state, pp_mgr, 8u64) || MfDHost.span_generation(pp_mgr, 8u64) != out_gen {
+        free_com_header(mut state, base)
+        priv_free(mut state, loc_va); priv_free(mut state, empty_va)
+        return E_POINTER
+    }
+    state.cache_managers.insert(base, CacheManagerObj {
+        refs: 1u32, shutdown: false, playlist_location_va: loc_va, empty_view_va: empty_va
+        retired_views: [], entries: move entries, properties: []
+    })
+    port_guest_mem.GuestMemSys.wr_u64(pp_mgr, base)
+    res_hr
+}

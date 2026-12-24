@@ -1,0 +1,1464 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/ unit tests and Wine 12.0-rc2
+// dlls/mf/tests/ (Copyright (C) 2014-2022 the Wine project authors).
+
+/// Comprehensive unit tests for `win32_mf_d` (slot `0x36`, 22 `mf.dll` exports).
+namespace win32_mf_d
+
+// ---------------------------------------------------------------------------
+// Test memory, ABI, and unified mock COM object helpers (no globals/TLS)
+// ---------------------------------------------------------------------------
+
+priv const T_BAD_VA: u64 = 0xBAD0_BAD0u64
+priv const T_SLOT_BASE: u64 = 0x5000_0100u64
+priv const T_SLOT_COUNT: u64 = 48u64
+priv const T_OBJ_SIZE: u64 = 256u64
+
+// Mock COM object kinds (stored at obj + 0x08).
+priv const K_EVENT_QUEUE: u64 = 1u64
+priv const K_MEDIA_EVENT: u64 = 2u64
+priv const K_COLLECTION: u64 = 3u64
+priv const K_MEDIA_TYPE: u64 = 4u64
+priv const K_MEM_BUF: u64 = 5u64
+priv const K_SAMPLE: u64 = 6u64
+priv const K_STREAM_DESC: u64 = 7u64
+priv const K_PRES_DESC: u64 = 8u64
+priv const K_ASYNC_RES: u64 = 9u64
+priv const K_TOPOLOGY: u64 = 10u64
+priv const K_TOPO_NODE: u64 = 11u64
+priv const K_MEDIA_SOURCE: u64 = 12u64
+priv const K_MEDIA_STREAM: u64 = 13u64
+priv const K_BYTE_STREAM: u64 = 14u64
+priv const K_PROP_STORE: u64 = 15u64
+priv const K_PMP_SERVER: u64 = 16u64
+priv const K_RATE_SVC: u64 = 17u64
+priv const K_GENERIC: u64 = 18u64
+priv const K_ASYNC_CB: u64 = 19u64
+priv const K_SINK_ACT: u64 = 20u64
+priv const K_ASF_INFO: u64 = 21u64
+priv const K_ASF_PROF: u64 = 22u64
+priv const K_ASF_CFG: u64 = 23u64
+priv const K_QM: u64 = 24u64
+priv const K_SEG_EXT: u64 = 25u64
+priv const K_SHUTDOWN: u64 = 26u64
+
+priv const T_GUID_A: Guid = Guid {
+    d1: 0x1122_3344u32, d2: 0x5566u16, d3: 0x7788u16
+    d4: [0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8]
+}
+priv const T_SUB_PCM: Guid = Guid {
+    d1: 0x0000_0001u32, d2: 0x0000u16, d3: 0x0010u16
+    d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+}
+
+priv fn t_rd(p: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(p + off)
+}
+
+priv fn t_wr(p: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(p + off, v)
+}
+
+priv fn t_alloc(mut st: MfDState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = priv_alloc_zero(mut st, n)
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_wide(mut st: MfDState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(p) = alloc_priv_wide_str(mut st, s) else {
+        assert(false)
+        return 0u64
+    }
+    p
+}
+
+priv fn t_read_wide(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(ptr + i * 2u64)
+        if ch == 0u16 { break }
+        units.push(ch)
+        i += 1u64
+    }
+    decode_utf16_lossy(units.view_of())
+}
+
+priv fn t_guid(mut st: MfDState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, 16u64)
+    guest_write_guid_raw(p, g)
+    p
+}
+
+priv fn t_arena_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = t_rd(cfg, 0x00u64)
+    let end = t_rd(cfg, 0x08u64)
+    let aligned = (bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    if cur == 0u64 || cur + aligned > end { return 0u64 }
+    t_wr(cfg, 0x00u64, cur + aligned)
+    port_guest_mem.GuestMemSys.zero(cur, aligned)
+    cur
+}
+
+priv fn t_new_obj(cfg: u64, kind: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = t_arena_alloc(cfg, T_OBJ_SIZE)
+    assert(obj != 0u64)
+    t_wr(obj, 0x00u64, t_rd(cfg, 0x10u64))
+    t_wr(obj, 0x08u64, kind)
+    t_wr(obj, 0x10u64, 1u64)
+    obj
+}
+
+priv fn t_make_cfg(mut st: MfDState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cfg = t_alloc(mut st, 0x400u64)
+    let arena = t_alloc(mut st, 65_536u64)
+    let vtbl = t_alloc(mut st, T_SLOT_COUNT * 8u64)
+    for i in 0u64..T_SLOT_COUNT {
+        t_wr(vtbl, i * 8u64, T_SLOT_BASE + i * 16u64)
+    }
+    t_wr(cfg, 0x00u64, arena)
+    t_wr(cfg, 0x08u64, arena + 65_536u64)
+    t_wr(cfg, 0x10u64, vtbl)
+    cfg
+}
+
+priv fn t_hr(raw: Option<u64>) -> i32 {
+    let .Some(v) = raw else {
+        assert(false)
+        return -1i32
+    }
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_call(mut st: MfDState, name: str, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    t_hr(dispatch_by_name_with_host(mut st, name, a))
+}
+
+priv fn t_vcall(mut st: MfDState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let raw = com_call_raw(mut st, obj, slot, extra)
+    if raw.is_none() { return -0x7FFF_0000 }
+    t_hr(raw)
+}
+
+priv fn t_vcall_u32(mut st: MfDState, obj: u64, slot: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let empty: [u64; 0] = []
+    let .Some(v) = com_call_raw(mut st, obj, slot, empty) else {
+        assert(false)
+        return 0u32
+    }
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+// Up to 5 (Guid, u64) attrs live at obj + 0x80 (each 24 bytes: +0 Guid, +16 val).
+priv fn t_attr_set(obj: u64, key: Guid, val: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..5u64 {
+        let p = obj + 0x80u64 + i * 24u64
+        let g = guest_read_guid_raw(p)
+        if g == GUID_ZERO || g == key {
+            guest_write_guid_raw(p, key)
+            t_wr(p, 16u64, val)
+            return
+        }
+    }
+}
+
+priv fn t_attr_get(obj: u64, key: Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..5u64 {
+        let p = obj + 0x80u64 + i * 24u64
+        let g = guest_read_guid_raw(p)
+        if g == key { return .Some(t_rd(p, 16u64)) }
+    }
+    .None
+}
+
+// Separate 2 GUID-valued attrs (major/subtype/container) at obj + 0x48 (32 bytes each).
+priv fn t_gattr_set(obj: u64, key: Guid, val: Guid) needs { port_guest_mem.GuestMemSys } {
+    if key == MF_MT_MAJOR_TYPE || key == MF_TRANSCODE_CONTAINERTYPE {
+        guest_write_guid_raw(obj + 0x48u64, val)
+    } else if key == MF_MT_SUBTYPE {
+        guest_write_guid_raw(obj + 0x58u64, val)
+    } else if key == MF_TRANSCODE_ENCODINGPROFILE {
+        guest_write_guid_raw(obj + 0x68u64, val)
+    }
+}
+
+priv fn t_gattr_get(obj: u64, key: Guid) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    let g = if key == MF_MT_MAJOR_TYPE || key == MF_TRANSCODE_CONTAINERTYPE {
+        guest_read_guid_raw(obj + 0x48u64)
+    } else if key == MF_MT_SUBTYPE {
+        guest_read_guid_raw(obj + 0x58u64)
+    } else if key == MF_TRANSCODE_ENCODINGPROFILE {
+        guest_read_guid_raw(obj + 0x68u64)
+    } else {
+        GUID_ZERO
+    }
+    if g == GUID_ZERO { .None } else { .Some(g) }
+}
+
+priv fn t_make_ev(cfg: u64, met: u32, status: i32, vt: u16, val: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let ev = t_new_obj(cfg, K_MEDIA_EVENT)
+    t_wr(ev, 0x18u64, met.to_u64())
+    t_wr(ev, 0x20u64, hr_rax(status))
+    t_wr(ev, 0x28u64, vt.to_u64())
+    t_wr(ev, 0x30u64, val)
+    ev
+}
+
+priv fn t_eq_push(eq: u64, ev: u64) needs { port_guest_mem.GuestMemSys } {
+    let w = t_rd(eq, 0x20u64)
+    if w < 12u64 {
+        t_wr(eq, 0x30u64 + w * 8u64, ev)
+        t_wr(eq, 0x20u64, w + 1u64)
+    }
+}
+
+priv fn t_eq_pop(eq: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let r = t_rd(eq, 0x18u64)
+    let w = t_rd(eq, 0x20u64)
+    if r >= w { return 0u64 }
+    let ev = t_rd(eq, 0x30u64 + r * 8u64)
+    t_wr(eq, 0x18u64, r + 1u64)
+    ev
+}
+
+priv fn t_dispatch_mock(cfg: u64, obj: u64, slot: u64, args: [u64], xmm: [u64; 4]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let kind = t_rd(obj, 0x08u64)
+    let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+    let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+    let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+    let a4 = if args.len() > 4u64 { args[4u64] } else { 0u64 }
+    if slot == 1u64 {
+        let r = t_rd(obj, 0x10u64) + 1u64
+        t_wr(obj, 0x10u64, r)
+        return r
+    }
+    if slot == 2u64 {
+        if kind == K_SEG_EXT { return 1u64 }
+        let r = t_rd(obj, 0x10u64)
+        let n = if r > 0u64 { r - 1u64 } else { 0u64 }
+        t_wr(obj, 0x10u64, n)
+        return n
+    }
+    if slot == 0u64 {
+        let iid = guest_read_guid_raw(a1)
+        let ok = iid == IID_IUNKNOWN
+            || (kind == K_TOPOLOGY && iid == IID_IMFTOPOLOGY)
+            || (kind == K_MEDIA_SOURCE && (iid == IID_IMFMEDIA_SOURCE || iid == IID_IMFGET_SERVICE || iid == IID_IMFMEDIA_EVENT_GENERATOR))
+            || (kind == K_MEDIA_STREAM && (iid == IID_IMFMEDIA_STREAM || iid == IID_IMFMEDIA_EVENT_GENERATOR))
+            || (kind == K_STREAM_DESC && iid == IID_IMFSTREAM_DESCRIPTOR)
+            || (kind == K_PRES_DESC && iid == IID_IMFPRESENTATION_DESCRIPTOR)
+            || (kind == K_SAMPLE && (iid == IID_IMFSAMPLE || iid == IID_IMFATTRIBUTES))
+            || (kind == K_QM && iid == IID_IMFQUALITY_MANAGER)
+            || (kind == K_SHUTDOWN && iid == IID_IMFSHUTDOWN)
+            || (kind == K_RATE_SVC && (iid == IID_IMFRATE_SUPPORT || iid == IID_IMFRATE_CONTROL))
+            || (kind == K_COLLECTION && iid == IID_IMFCOLLECTION)
+            || (kind == K_SINK_ACT && (iid == IID_IMFACTIVATE || iid == IID_IMFATTRIBUTES))
+            || (kind == K_MEDIA_TYPE && iid == IID_IMFATTRIBUTES)
+            || (kind == K_TOPO_NODE && iid == IID_IMFATTRIBUTES)
+            || (kind == K_MEDIA_EVENT && iid == IID_IMFATTRIBUTES)
+            || (kind == K_ASYNC_CB && iid == IID_IMFASYNC_CALLBACK)
+            || (kind == K_SEG_EXT && iid == CLSID_SEGMENT_OFFSET)
+            || (kind == K_BYTE_STREAM && iid == IID_IMFBYTE_STREAM)
+            || (kind == K_PROP_STORE && iid == IID_IPROPERTY_STORE)
+            || (kind == K_PMP_SERVER && iid == IID_IMFPMP_HOST)
+        if ok {
+            if kind != K_SEG_EXT { t_wr(obj, 0x10u64, t_rd(obj, 0x10u64) + 1u64) }
+            t_wr(a2, 0u64, obj)
+            return 0u64
+        }
+        t_wr(a2, 0u64, 0u64)
+        return hr_rax(E_NOINTERFACE)
+    }
+    if kind == K_EVENT_QUEUE {
+        if slot == 3u64 {
+            let ev = t_eq_pop(obj)
+            if ev == 0u64 { return hr_rax(MF_E_NO_EVENTS_AVAILABLE) }
+            t_wr(a2, 0u64, ev)
+            return 0u64
+        }
+        if slot == 6u64 {
+            t_eq_push(obj, a1)
+            return 0u64
+        }
+        if slot == 7u64 {
+            let vt: u16 = if a4 != 0u64 { port_guest_mem.GuestMemSys.rd_u16(a4) } else { VT_EMPTY }
+            let val: u64 = if a4 != 0u64 { t_rd(a4, 8u64) } else { 0u64 }
+            let ev = t_make_ev(cfg, a1.to_u32(), a3.to_u32().cast_signed(), vt, val)
+            t_eq_push(obj, ev)
+            return 0u64
+        }
+        if slot == 8u64 {
+            let ev = t_make_ev(cfg, a1.to_u32(), a3.to_u32().cast_signed(), VT_UNKNOWN, a4)
+            t_eq_push(obj, ev)
+            return 0u64
+        }
+        if slot == 9u64 {
+            t_wr(obj, 0x28u64, 1u64)
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_MEDIA_EVENT {
+        if slot == 8u64 {
+            let k = guest_read_guid_raw(a1)
+            if t_attr_get(obj, k) is .Some(v) { t_wr(a2, 0u64, v); return 0u64 }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 22u64 {
+            t_attr_set(obj, guest_read_guid_raw(a1), a2)
+            return 0u64
+        }
+        if slot == 33u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x18u64).to_u32()); return 0u64 }
+        if slot == 35u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x20u64).to_u32()); return 0u64 }
+        if slot == 36u64 {
+            port_guest_mem.GuestMemSys.zero(a1, PROPVARIANT_SIZE)
+            port_guest_mem.GuestMemSys.wr_u16(a1, t_rd(obj, 0x28u64).to_u16())
+            t_wr(a1, 8u64, t_rd(obj, 0x30u64))
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_COLLECTION {
+        if slot == 3u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x18u64).to_u32()); return 0u64 }
+        if slot == 4u64 { t_wr(a2, 0u64, t_rd(obj, 0x20u64 + a1 * 8u64)); return 0u64 }
+        if slot == 5u64 {
+            let c = t_rd(obj, 0x18u64)
+            t_wr(obj, 0x20u64 + c * 8u64, a1)
+            t_wr(obj, 0x18u64, c + 1u64)
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_MEM_BUF {
+        if slot == 3u64 {
+            t_wr(a1, 0u64, t_rd(obj, 0x18u64))
+            if a2 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a2, t_rd(obj, 0x20u64).to_u32()) }
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, t_rd(obj, 0x28u64).to_u32()) }
+            return 0u64
+        }
+        if slot == 6u64 { t_wr(obj, 0x28u64, a1); return 0u64 }
+        return 0u64
+    }
+    if kind == K_SAMPLE {
+        if slot == 21u64 { t_attr_set(obj, guest_read_guid_raw(a1), a2); return 0u64 }
+        if slot == 27u64 { t_attr_set(obj, guest_read_guid_raw(a1), a2); return 0u64 }
+        if slot == 35u64 || slot == 37u64 || slot == 42u64 { t_wr(obj, slot * 1u64, a1); return 0u64 }
+        return 0u64
+    }
+    if kind == K_STREAM_DESC {
+        if slot == 7u64 {
+            if t_attr_get(obj, guest_read_guid_raw(a1)) is .Some(v) {
+                port_guest_mem.GuestMemSys.wr_u32(a2, v.to_u32())
+                return 0u64
+            }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 33u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x18u64).to_u32()); return 0u64 }
+        if slot == 34u64 { t_wr(a1, 0u64, t_rd(obj, 0x20u64)); return 0u64 }
+        return 0u64
+    }
+    if kind == K_PRES_DESC {
+        if slot == 33u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x18u64).to_u32()); return 0u64 }
+        if slot == 34u64 {
+            let sel = t_rd(obj, 0x20u64)
+            port_guest_mem.GuestMemSys.wr_u32(a2, sel.to_u32())
+            t_wr(a3, 0u64, t_rd(obj, 0x28u64))
+            return 0u64
+        }
+        if slot == 35u64 { t_wr(obj, 0x20u64, 1u64); return 0u64 }
+        if slot == 36u64 { t_wr(obj, 0x20u64, 0u64); return 0u64 }
+        return 0u64
+    }
+    if kind == K_ASYNC_RES {
+        if slot == 3u64 { t_wr(a1, 0u64, t_rd(obj, 0x20u64)); return 0u64 }
+        if slot == 4u64 { return t_rd(obj, 0x28u64) }
+        if slot == 5u64 { t_wr(obj, 0x28u64, a1); return 0u64 }
+        if slot == 6u64 { t_wr(a1, 0u64, t_rd(obj, 0x18u64)); return 0u64 }
+        return 0u64
+    }
+    if kind == K_TOPOLOGY {
+        if slot == 21u64 { t_attr_set(obj, guest_read_guid_raw(a1), a2); return 0u64 }
+        if slot == 24u64 { t_gattr_set(obj, guest_read_guid_raw(a1), guest_read_guid_raw(a2)); return 0u64 }
+        if slot == 33u64 { t_wr(a1, 0u64, t_rd(obj, 0x18u64)); return 0u64 }
+        if slot == 34u64 {
+            let c = t_rd(obj, 0x20u64)
+            t_wr(obj, 0x28u64 + c * 8u64, a1)
+            t_wr(obj, 0x20u64, c + 1u64)
+            return 0u64
+        }
+        if slot == 36u64 { port_guest_mem.GuestMemSys.wr_u16(a1, t_rd(obj, 0x20u64).to_u16()); return 0u64 }
+        if slot == 37u64 { t_wr(a2, 0u64, t_rd(obj, 0x28u64 + a1 * 8u64)); return 0u64 }
+        if slot == 40u64 {
+            let c = t_rd(obj, 0x20u64)
+            for i in 0u64..c {
+                let n = t_rd(obj, 0x28u64 + i * 8u64)
+                if t_rd(n, 0x20u64) == a1 { t_wr(a2, 0u64, n); return 0u64 }
+            }
+            return hr_rax(MF_E_NOT_FOUND)
+        }
+        if slot == 41u64 { t_wr(a1, 0u64, t_rd(obj, 0x28u64 + 8u64)); return 0u64 }
+        if slot == 42u64 { return 0u64 }
+        return 0u64
+    }
+    if kind == K_TOPO_NODE {
+        // d0(+18)=type, d1(+20)=id, d2(+28)=in_cnt, d3(+30)=out_cnt, d4(+38)=up, d5(+40)=down, d6(+48)=obj
+        if slot == 7u64 {
+            if t_attr_get(obj, guest_read_guid_raw(a1)) is .Some(v) {
+                port_guest_mem.GuestMemSys.wr_u32(a2, v.to_u32())
+                return 0u64
+            }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 8u64 {
+            if t_attr_get(obj, guest_read_guid_raw(a1)) is .Some(v) { t_wr(a2, 0u64, v); return 0u64 }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 17u64 {
+            if t_attr_get(obj, guest_read_guid_raw(a1)) is .Some(v) { t_wr(a3, 0u64, v); return 0u64 }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 21u64 || slot == 22u64 || slot == 27u64 {
+            let k = guest_read_guid_raw(a1)
+            t_attr_set(obj, k, a2)
+            if k == MF_TOPONODE_MEDIASTOP { t_wr(cfg, 0x48u64, a2) }
+            return 0u64
+        }
+        if slot == 30u64 { return 0u64 }
+        if slot == 33u64 { t_wr(obj, 0x48u64, a1); return 0u64 }
+        if slot == 34u64 {
+            let o = t_rd(obj, 0x48u64)
+            t_wr(a1, 0u64, o)
+            return if o == 0u64 { hr_rax(E_FAIL) } else { 0u64 }
+        }
+        if slot == 35u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x18u64).to_u32()); return 0u64 }
+        if slot == 36u64 { t_wr(a1, 0u64, t_rd(obj, 0x20u64)); return 0u64 }
+        if slot == 37u64 { t_wr(obj, 0x20u64, a1); return 0u64 }
+        if slot == 38u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x28u64).to_u32()); return 0u64 }
+        if slot == 39u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x30u64).to_u32()); return 0u64 }
+        if slot == 40u64 {
+            // ConnectOutput(idx, down, in_idx)
+            t_wr(obj, 0x30u64, 1u64)
+            t_wr(obj, 0x40u64, a2)
+            t_wr(a2, 0x28u64, 1u64)
+            t_wr(a2, 0x38u64, obj)
+            return 0u64
+        }
+        if slot == 42u64 {
+            let u = t_rd(obj, 0x38u64)
+            if u == 0u64 { return hr_rax(MF_E_NOT_FOUND) }
+            t_wr(a2, 0u64, u)
+            port_guest_mem.GuestMemSys.wr_u32(a3, 0u32)
+            return 0u64
+        }
+        if slot == 43u64 {
+            let d = t_rd(obj, 0x40u64)
+            if d == 0u64 { return hr_rax(MF_E_NOT_FOUND) }
+            t_wr(a2, 0u64, d)
+            port_guest_mem.GuestMemSys.wr_u32(a3, 0u32)
+            return 0u64
+        }
+        if slot == 47u64 || slot == 48u64 { return 0u64 }
+        return 0u64
+    }
+    if kind == K_MEDIA_SOURCE {
+        // d0(+18)=eq, d1(+20)=pd, d2(+28)=stream, d3(+30)=rate_svc, d4(+38)=chars
+        let eq = t_rd(obj, 0x18u64)
+        if slot == 3u64 {
+            if a1 != MF_EVENT_FLAG_NO_WAIT.to_u64() && a3 != 0u64 {
+                let svc = guest_read_guid_raw(a1)
+                let iid = guest_read_guid_raw(a2)
+                if svc == MF_RATE_CONTROL_SERVICE && t_rd(obj, 0x30u64) != 0u64
+                    && (iid == IID_IMFRATE_SUPPORT || iid == IID_IMFRATE_CONTROL)
+                {
+                    t_wr(a3, 0u64, t_rd(obj, 0x30u64))
+                    return 0u64
+                }
+                if svc == T_GUID_A && iid == IID_IUNKNOWN && t_rd(cfg, 0x100u64) != 0u64 {
+                    t_wr(a3, 0u64, t_rd(cfg, 0x100u64))
+                    return 0u64
+                }
+                return hr_rax(MF_E_UNSUPPORTED_SERVICE)
+            }
+            let ev = t_eq_pop(eq)
+            if ev == 0u64 { return hr_rax(MF_E_NO_EVENTS_AVAILABLE) }
+            t_wr(a2, 0u64, ev)
+            return 0u64
+        }
+        if slot == 7u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x38u64).to_u32()); return 0u64 }
+        if slot == 8u64 { t_wr(a1, 0u64, t_rd(obj, 0x20u64)); return 0u64 }
+        if slot == 9u64 {
+            let ms = t_rd(obj, 0x28u64)
+            let seq = t_rd(ms, 0x18u64)
+            t_eq_push(eq, t_make_ev(cfg, ME_NEW_STREAM, S_OK, VT_UNKNOWN, ms))
+            t_eq_push(eq, t_make_ev(cfg, ME_SOURCE_STARTED, S_OK, VT_I8, 5000u64))
+            t_eq_push(seq, t_make_ev(cfg, ME_STREAM_STARTED, S_OK, VT_EMPTY, 0u64))
+            return 0u64
+        }
+        if slot == 10u64 {
+            let ms = t_rd(obj, 0x28u64)
+            let seq = t_rd(ms, 0x18u64)
+            t_eq_push(eq, t_make_ev(cfg, ME_SOURCE_STOPPED, S_OK, VT_EMPTY, 0u64))
+            t_eq_push(seq, t_make_ev(cfg, ME_STREAM_STOPPED, S_OK, VT_EMPTY, 0u64))
+            return 0u64
+        }
+        if slot == 11u64 {
+            let ms = t_rd(obj, 0x28u64)
+            let seq = t_rd(ms, 0x18u64)
+            t_eq_push(eq, t_make_ev(cfg, ME_SOURCE_PAUSED, S_OK, VT_EMPTY, 0u64))
+            t_eq_push(seq, t_make_ev(cfg, ME_STREAM_PAUSED, S_OK, VT_EMPTY, 0u64))
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_MEDIA_STREAM {
+        let eq = t_rd(obj, 0x18u64)
+        if slot == 3u64 {
+            let ev = t_eq_pop(eq)
+            if ev == 0u64 { return hr_rax(MF_E_NO_EVENTS_AVAILABLE) }
+            t_wr(a2, 0u64, ev)
+            return 0u64
+        }
+        if slot == 7u64 { t_wr(a1, 0u64, t_rd(obj, 0x20u64)); return 0u64 }
+        if slot == 8u64 { t_wr(a1, 0u64, t_rd(obj, 0x28u64)); return 0u64 }
+        if slot == 9u64 {
+            let smp = t_rd(obj, 0x30u64)
+            if smp != 0u64 {
+                t_wr(obj, 0x30u64, 0u64)
+                t_eq_push(eq, t_make_ev(cfg, ME_MEDIA_SAMPLE, S_OK, VT_UNKNOWN, smp))
+            } else {
+                t_eq_push(eq, t_make_ev(cfg, ME_END_OF_STREAM, S_OK, VT_EMPTY, 0u64))
+            }
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_BYTE_STREAM {
+        if slot == 3u64 {
+            port_guest_mem.GuestMemSys.wr_u32(a1, MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE)
+            return 0u64
+        }
+        if slot == 4u64 { t_wr(a1, 0u64, t_rd(cfg, 0xA8u64)); return 0u64 }
+        if slot == 7u64 { t_wr(obj, 0x18u64, a1); return 0u64 }
+        if slot == 9u64 {
+            let pos = t_rd(obj, 0x18u64)
+            let len = t_rd(cfg, 0xA8u64)
+            let src = t_rd(cfg, 0xA0u64)
+            let avail = if pos < len { len - pos } else { 0u64 }
+            let n = if a2 < avail { a2 } else { avail }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u8(a1 + i, port_guest_mem.GuestMemSys.rd_u8(src + pos + i))
+            }
+            t_wr(obj, 0x18u64, pos + n)
+            port_guest_mem.GuestMemSys.wr_u32(a3, n.to_u32())
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_MEDIA_TYPE || kind == K_SINK_ACT {
+        if slot == 7u64 {
+            if t_attr_get(obj, guest_read_guid_raw(a1)) is .Some(v) {
+                port_guest_mem.GuestMemSys.wr_u32(a2, v.to_u32())
+                return 0u64
+            }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 10u64 {
+            if t_gattr_get(obj, guest_read_guid_raw(a1)) is .Some(g) {
+                guest_write_guid_raw(a2, g)
+                return 0u64
+            }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 21u64 || slot == 22u64 || slot == 27u64 {
+            t_attr_set(obj, guest_read_guid_raw(a1), a2)
+            return 0u64
+        }
+        if slot == 24u64 {
+            t_gattr_set(obj, guest_read_guid_raw(a1), guest_read_guid_raw(a2))
+            return 0u64
+        }
+        if slot == 30u64 || slot == 31u64 { return 0u64 }
+        if slot == 33u64 {
+            if t_gattr_get(obj, MF_MT_MAJOR_TYPE) is .Some(g) {
+                guest_write_guid_raw(a1, g)
+                return 0u64
+            }
+            return hr_rax(MF_E_ATTRIBUTENOTFOUND)
+        }
+        if slot == 35u64 {
+            port_guest_mem.GuestMemSys.wr_u32(a2, MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES)
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_PMP_SERVER {
+        if slot == 3u64 { t_wr(cfg, 0x20u64, t_rd(cfg, 0x20u64) + 1u64); return 0u64 }
+        if slot == 4u64 { t_wr(cfg, 0x28u64, t_rd(cfg, 0x28u64) + 1u64); return 0u64 }
+        return 0u64
+    }
+    if kind == K_RATE_SVC {
+        if slot == 3u64 {
+            // SetRate (xmm2) or GetSlowestRate
+            let bits = (xmm[2u64] & 0xFFFF_FFFFu64)
+            if bits != 0u64 {
+                t_wr(cfg, 0x38u64, bits)
+                t_wr(cfg, 0x40u64, a1)
+            } else if a3 != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(a3, 0x3F00_0000u32)
+            }
+            return 0u64
+        }
+        if slot == 4u64 {
+            port_guest_mem.GuestMemSys.wr_u32(a3, 0x4000_0000u32)
+            return 0u64
+        }
+        if slot == 5u64 {
+            t_wr(cfg, 0x38u64, xmm[2u64] & 0xFFFF_FFFFu64)
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, 0x4000_0000u32) }
+            return if t_rd(cfg, 0xF0u64) == 0u64 { 0u64 } else { hr_rax(MF_E_UNSUPPORTED_RATE) }
+        }
+        return 0u64
+    }
+    if kind == K_PROP_STORE {
+        // d0(+18)=readonly, d1(+20)=count; 1 entry: key at +0x30 (20B), pv at +0x48 (24B)
+        if slot == 3u64 { port_guest_mem.GuestMemSys.wr_u32(a1, t_rd(obj, 0x20u64).to_u32()); return 0u64 }
+        if slot == 4u64 {
+            let b = guest_read_bytes_raw(obj + 0x30u64, PROPERTYKEY_SIZE)
+            guest_write_bytes_raw(a2, b.view_of())
+            return 0u64
+        }
+        if slot == 5u64 {
+            let b = guest_read_bytes_raw(obj + 0x48u64, PROPVARIANT_SIZE)
+            guest_write_bytes_raw(a2, b.view_of())
+            return 0u64
+        }
+        if slot == 6u64 {
+            if t_rd(obj, 0x18u64) != 0u64 { return hr_rax(MF_E_PROPERTY_READ_ONLY) }
+            let kb = guest_read_bytes_raw(a1, PROPERTYKEY_SIZE)
+            let vb = guest_read_bytes_raw(a2, PROPVARIANT_SIZE)
+            guest_write_bytes_raw(obj + 0x30u64, kb.view_of())
+            guest_write_bytes_raw(obj + 0x48u64, vb.view_of())
+            t_wr(obj, 0x20u64, 1u64)
+            return 0u64
+        }
+        return 0u64
+    }
+    if kind == K_QM && slot == 3u64 {
+        t_wr(cfg, 0xD8u64, a1)
+        return 0u64
+    }
+    if kind == K_SHUTDOWN && slot == 3u64 {
+        t_wr(cfg, 0x30u64, t_rd(cfg, 0x30u64) + 1u64)
+        return 0u64
+    }
+    0u64
+}
+
+priv layer MockMfHost(cfg: u64): MfDHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len) && addr != T_BAD_VA
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= T_SLOT_BASE && fn_va < T_SLOT_BASE + T_SLOT_COUNT * 16u64
+    }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 1u64 }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va < T_SLOT_BASE || fn_va >= T_SLOT_BASE + T_SLOT_COUNT * 16u64 || args.len() == 0u64 {
+            return .None
+        }
+        let slot = (fn_va - T_SLOT_BASE) / 16u64
+        .Some(t_dispatch_mock(cfg, args[0u64], slot, args, [0u64, 0u64, 0u64, 0u64]))
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm: [u64; 4]) -> Option<u64> {
+        if fn_va < T_SLOT_BASE || fn_va >= T_SLOT_BASE + T_SLOT_COUNT * 16u64 || args.len() == 0u64 {
+            return .None
+        }
+        let slot = (fn_va - T_SLOT_BASE) / 16u64
+        .Some(t_dispatch_mock(cfg, args[0u64], slot, args, xmm))
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string_len(_src_va: u64, _len: u32) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+    fn prop_variant_clear(_pv_va: u64) -> Option<i32> { .None }
+    fn variant_clear(_v_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn prop_variant_to_variant(_pv_va: u64, _v_va: u64) -> Option<i32> { .None }
+    fn clsid_from_string(_wide_z_va: u64) -> Option<Result<Guid, i32>> { .None }
+    fn co_create_guid() -> Result<Guid, i32> { .Ok(T_GUID_A) }
+    fn rtworkq_active_generation() -> Option<u64> {
+        let g = t_rd(cfg, 0x18u64)
+        if g == 0u64 { .None } else { .Some(g) }
+    }
+    fn is_native_async_result(ptr_va: u64) -> bool {
+        ptr_va != 0u64 && t_rd(ptr_va, 0x08u64) == K_ASYNC_RES
+    }
+    fn mf_create_collection() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_COLLECTION)) }
+    fn mf_create_media_type() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_MEDIA_TYPE)) }
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32> {
+        let o = t_new_obj(cfg, K_MEM_BUF)
+        let buf = t_arena_alloc(cfg, if max_len == 0u32 { 1u64 } else { max_len.to_u64() })
+        t_wr(o, 0x18u64, buf)
+        t_wr(o, 0x20u64, max_len.to_u64())
+        .Ok(o)
+    }
+    fn mf_create_sample() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_SAMPLE)) }
+    fn mf_create_event_queue() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_EVENT_QUEUE)) }
+    fn mf_create_media_event(met: u32, _ext: Guid, status: i32, _pv_va: u64) -> Result<u64, i32> {
+        .Ok(t_make_ev(cfg, met, status, VT_EMPTY, 0u64))
+    }
+    fn mf_create_stream_descriptor(stream_id: u32, _mts: u64, _cnt: u32) -> Result<u64, i32> {
+        let o = t_new_obj(cfg, K_STREAM_DESC)
+        t_wr(o, 0x18u64, stream_id.to_u64())
+        t_wr(o, 0x20u64, t_new_obj(cfg, K_MEDIA_TYPE))
+        .Ok(o)
+    }
+    fn mf_create_presentation_descriptor(descs_va: u64, count: u32) -> Result<u64, i32> {
+        let o = t_new_obj(cfg, K_PRES_DESC)
+        t_wr(o, 0x18u64, count.to_u64())
+        if count > 0u32 && descs_va != 0u64 { t_wr(o, 0x28u64, t_rd(descs_va, 0u64)) }
+        .Ok(o)
+    }
+    fn mf_create_async_result(obj_va: u64, _cb_va: u64, state_va: u64) -> Result<u64, i32> {
+        let o = t_new_obj(cfg, K_ASYNC_RES)
+        t_wr(o, 0x18u64, obj_va)
+        t_wr(o, 0x20u64, state_va)
+        t_wr(cfg, 0x68u64, o)
+        .Ok(o)
+    }
+    fn mf_invoke_callback(ar_va: u64) -> i32 {
+        t_wr(cfg, 0x50u64, t_rd(cfg, 0x50u64) + 1u64)
+        t_wr(cfg, 0x68u64, ar_va)
+        S_OK
+    }
+    fn mf_put_work_item(_queue: u32, cb_va: u64, state_va: u64) -> i32 {
+        t_wr(cfg, 0x58u64, cb_va)
+        t_wr(cfg, 0x60u64, state_va)
+        S_OK
+    }
+    fn mf_enum_ex(_cat: Guid, _flags: u32, _in_va: u64, _out_va: u64) -> MftEnumResult {
+        if t_rd(cfg, 0xB0u64) == 0u64 {
+            MftEnumResult { hr: S_OK, activates_va: 0u64, count: 0u32 }
+        } else {
+            let arr = t_arena_alloc(cfg, 8u64)
+            t_wr(arr, 0u64, t_rd(cfg, 0xB8u64))
+            MftEnumResult { hr: S_OK, activates_va: arr, count: 1u32 }
+        }
+    }
+    fn mf_create_topology() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_TOPOLOGY)) }
+    fn mf_create_topology_node(node_type: u32) -> Result<u64, i32> {
+        let o = t_new_obj(cfg, K_TOPO_NODE)
+        t_wr(o, 0x18u64, node_type.to_u64())
+        .Ok(o)
+    }
+    fn mf_create_transcode_sink_activate() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_SINK_ACT)) }
+    fn mf_create_asf_content_info() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_ASF_INFO)) }
+    fn mf_create_asf_profile() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_ASF_PROF)) }
+    fn mf_create_asf_media_sink_activate(_u: u64, _c: u64) -> Result<u64, i32> {
+        .Ok(t_new_obj(cfg, K_ASF_CFG))
+    }
+    fn mf_validate_asf_sink_profile(_c: u64) -> i32 { S_OK }
+    fn mf_create_source_resolver() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_GENERIC)) }
+    fn mf_create_audio_renderer_activate() -> Result<u64, i32> { .Ok(t_new_obj(cfg, K_GENERIC)) }
+    fn wininet_cache_snapshot(url: str, _max_bytes: u64) -> CacheSnapshotResult {
+        if url.starts_with("mms://1122") {
+            return .Found { local_path: r"C:\cache\entry0.wma", bytes: [] }
+        }
+        let mode = t_rd(cfg, 0x88u64)
+        if mode == 0u64 { return .Err(ERROR_FILE_NOT_FOUND) }
+        if mode == 2u64 { return .Err(5u32) }
+        let p = t_rd(cfg, 0x90u64)
+        let n = t_rd(cfg, 0x98u64)
+        .Found { local_path: r"C:\cache\pl.wsx", bytes: guest_read_bytes_raw(p, n) }
+    }
+    fn pmp_open_signaled_event(_name: str) -> Result<u64, i32> { .Ok(101u64) }
+    fn pmp_open_section(_name: str) -> Result<u64, i32> {
+        .Ok(if t_rd(cfg, 0x70u64) == 0u64 { 0u64 } else { 202u64 })
+    }
+    fn pmp_map_section_alias(_sid: u64, len: u64) -> SectionAliasResult {
+        .Mapped { alias_id: 303u64, va: t_rd(cfg, 0x108u64), len }
+    }
+    fn pmp_close_section_alias(_aid: u64) {
+        t_wr(cfg, 0x80u64, t_rd(cfg, 0x80u64) + 1u64)
+    }
+    fn pmp_open_or_create_event(_n: str, _m: bool, _i: bool) -> Result<u64, i32> { .Ok(102u64) }
+    fn pmp_open_or_create_semaphore(_n: str, _i: i32, _m: i32) -> Result<u64, i32> { .Ok(103u64) }
+    fn pmp_close_kernel_obj(_oid: u64) {
+        t_wr(cfg, 0x78u64, t_rd(cfg, 0x78u64) + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract: registration, band, sorting, disjointness, destroy, fail-closed
+// ---------------------------------------------------------------------------
+
+test "registration contract sorting band disjointness and errors" {
+    assert(ABI_VERSION == 1u32)
+    assert(EXPORT_COUNT == 22u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_3600_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == 0xFFFF_4000_3600_0160u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_COUNT == 164u64)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-register a concrete FnPtr override and a WineStub upgrade candidate.
+    reg.register_export(MF_DLL, .Name("MFShutdownObject"), .FnPtr(0x1234_5678u64))
+    reg.register_export(MF_DLL, .Name("MFGetService"), .WineStub { module: "mf.dll", key: .Name("MFGetService"), syscall: false })
+    // Existing win32-mf concrete exports must be disjoint.
+    let existing: [str; 5] = [
+        "MFCreateAudioRendererActivate"
+        "MFCreateMediaSession"
+        "MFCreateSourceResolver"
+        "MFCreateTopology"
+        "MFCreateTopologyNode"
+    ]
+    for i in 0u64..5u64 {
+        assert(export_id_by_name(existing[i]).is_none())
+    }
+    assert(register_exports(mut reg) == 21u64)
+    assert(register_exports(mut reg) == 0u64)
+    match try reg.resolve_name(MF_DLL, "MFShutdownObject") {
+        .Ok(.FnPtr(va)) => assert(va == 0x1234_5678u64)
+        _ => assert(false)
+    }
+    match try reg.resolve_name(MF_DLL, "MFGetService") {
+        .Ok(.FnPtr(va)) => assert(va == (export_token(14u32) ?? 0u64))
+        _ => assert(false)
+    }
+    let prev = ""
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = export_name_by_id(id) else { assert(false); break }
+        if i > 0u64 { assert(prev < nm) }
+        prev = nm.clone()
+        assert(export_id_by_name(nm) == .Some(id))
+        assert(ordinal_for_id(id).is_none())
+        let .Some(tok) = export_token(id) else { assert(false); break }
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+    }
+    assert(export_name_by_id(22u32).is_none())
+    assert(export_token(22u32).is_none())
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    let r2 = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut r2, 0u64, 16u64)) == .Err(.NullBase))
+    assert((try register_exports_at(mut r2, 0x1000u64, 0u64)) == .Err(.ZeroStride))
+    assert((try register_exports_at(mut r2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow))
+}
+
+test "lifecycle destroy idempotent and fail closed unavailable host" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    assert(!st.is_destroyed())
+    assert(data_exports(st).len() == 0u64)
+    let out = t_alloc(mut st, 8u64)
+    let a = Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)
+    let tok = export_token(5u32) ?? 0u64 // MFCreateMediaProcessor
+    assert(t_hr(dispatch_va(mut st, tok, a)) == E_NOTIMPL)
+    assert(t_hr(dispatch_token(mut st, tok, a)) == E_NOTIMPL)
+    assert(t_hr(dispatch_by_id(mut st, 5u32, a)) == E_NOTIMPL)
+    assert(t_hr(dispatch_by_name(mut st, "MFCreateMediaProcessor", a)) == E_NOTIMPL)
+    let ctx = win32_abi_core.Context.zeroed()
+    assert(t_hr(dispatch_context(mut st, tok, ctx)) == E_INVALIDARG)
+    assert(dispatch_by_id(mut st, 99u32, a).is_none())
+    assert(dispatch_va(mut st, 0x1234u64, a).is_none())
+    st.destroy()
+    assert(st.is_destroyed())
+    st.destroy()
+    assert(dispatch_va(mut st, tok, a).is_none())
+    assert(dispatch_by_id(mut st, 5u32, a).is_none())
+} }
+
+// ---------------------------------------------------------------------------
+// 2. Simple helpers (6 exports)
+// ---------------------------------------------------------------------------
+
+test "simple helpers rdp mth protected seg offset mime and schemes" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        // MFCreateRemoteDesktopPlugin
+        let out = t_alloc(mut st, 24u64)
+        assert(t_call(mut st, "MFCreateRemoteDesktopPlugin", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == E_POINTER)
+        assert(t_call(mut st, "MFCreateRemoteDesktopPlugin", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let rdp = t_rd(out, 0u64)
+        let topo = t_new_obj(cfg, K_TOPOLOGY)
+        let node = t_new_obj(cfg, K_TOPO_NODE)
+        t_wr(node, 0x18u64, MF_TOPOLOGY_OUTPUT_NODE.to_u64())
+        t_wr(topo, 0x20u64, 1u64)
+        t_wr(topo, 0x28u64, node)
+        assert(t_vcall(mut st, rdp, 3u64, [topo]) == S_OK)
+        assert(t_attr_get(topo, MF_TOPOLOGY_DXVA_MODE) == .Some(MFTOPOLOGY_DXVA_NONE.to_u64()))
+        assert(t_attr_get(topo, MF_TOPOLOGY_HARDWARE_MODE) == .Some(MFTOPOLOGY_HWMODE_SOFTWARE_ONLY.to_u64()))
+        assert(t_attr_get(node, MF_TOPONODE_D3DAWARE) == .Some(0u64))
+        assert(t_vcall_u32(mut st, rdp, 2u64) == 0u32)
+
+        // MFCreateSimpleTypeHandler
+        assert(t_call(mut st, "MFCreateSimpleTypeHandler", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let mth = t_rd(out, 0u64)
+        let mt = t_new_obj(cfg, K_MEDIA_TYPE)
+        t_gattr_set(mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
+        assert(t_vcall(mut st, mth, 6u64, [mt]) == S_OK)
+        let cnt = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, mth, 4u64, [cnt]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cnt) == 1u32)
+        let maj = t_alloc(mut st, 16u64)
+        assert(t_vcall(mut st, mth, 8u64, [maj]) == S_OK)
+        assert(guest_read_guid_raw(maj) == MF_MEDIA_TYPE_AUDIO)
+        assert(t_vcall(mut st, mth, 3u64, [mt, 0u64]) == S_OK)
+        assert(t_vcall_u32(mut st, mth, 2u64) == 0u32)
+
+        // MFRequireProtectedEnvironment
+        let pd = t_new_obj(cfg, K_PRES_DESC)
+        let sd = t_new_obj(cfg, K_STREAM_DESC)
+        t_wr(pd, 0x18u64, 1u64)
+        t_wr(pd, 0x20u64, 1u64)
+        t_wr(pd, 0x28u64, sd)
+        assert(t_call(mut st, "MFRequireProtectedEnvironment", Win64Args.from_regs(pd, 0u64, 0u64, 0u64, 0u64)) == S_FALSE)
+        t_attr_set(sd, MF_SD_PROTECTED, 1u64)
+        assert(t_call(mut st, "MFRequireProtectedEnvironment", Win64Args.from_regs(pd, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+        // MFCreateSequencerSegmentOffset + MFReadSequencerSegmentOffset (unaligned)
+        let unaligned_out = t_alloc(mut st, 32u64) + 3u64
+        assert(t_call(mut st, "MFCreateSequencerSegmentOffset", Win64Args.from_regs(42u64, 987654u64, unaligned_out, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(unaligned_out) == VT_UNKNOWN)
+        let seg = t_rd(unaligned_out, 8u64)
+        assert(st.read_segment_offset(seg) == .Some((42u32, 987654i64)))
+        let rid = t_alloc(mut st, 16u64) + 1u64
+        let roff = t_alloc(mut st, 16u64) + 1u64
+        assert(t_call(mut st, "MFReadSequencerSegmentOffset", Win64Args.from_regs(unaligned_out, rid, roff, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(rid) == 42u32)
+        assert(port_guest_mem.GuestMemSys.rd_u64(roff) == 987654u64)
+        assert(t_call(mut st, "MFReadSequencerSegmentOffset", Win64Args.from_regs(unaligned_out, rid, rid + 2u64, 0u64, 0u64)) == E_POINTER)
+        assert(t_vcall_u32(mut st, seg, 2u64) == 0u32)
+        // External CLSID_SEGMENT_OFFSET object
+        let ext_seg = t_new_obj(cfg, K_SEG_EXT)
+        port_guest_mem.GuestMemSys.wr_u32(ext_seg + 16u64, 7u32)
+        port_guest_mem.GuestMemSys.wr_u64(ext_seg + 24u64, 333u64)
+        t_wr(unaligned_out, 8u64, ext_seg)
+        assert(t_call(mut st, "MFReadSequencerSegmentOffset", Win64Args.from_regs(unaligned_out, rid, roff, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(rid) == 7u32)
+        assert(port_guest_mem.GuestMemSys.rd_u64(roff) == 333u64)
+
+        // MFGetSupportedMimeTypes & MFGetSupportedSchemes
+        let pv = t_alloc(mut st, PROPVARIANT_SIZE)
+        assert(t_call(mut st, "MFGetSupportedMimeTypes", Win64Args.from_regs(pv, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(pv) == (VT_VECTOR | VT_LPWSTR))
+        assert(port_guest_mem.GuestMemSys.rd_u32(pv + 8u64) == 12u32)
+        assert(prop_variant_clear_guest(mut st, pv) == S_OK)
+        assert(t_call(mut st, "MFGetSupportedSchemes", Win64Args.from_regs(pv, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(pv + 8u64) == 1u32)
+        let s0 = t_rd(t_rd(pv, 16u64), 0u64)
+        assert(t_read_wide(s0) == "file:")
+        assert(prop_variant_clear_guest(mut st, pv) == S_OK)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 3. media73 property helpers (4 exports; MFReadSequencerSegmentOffset above)
+// ---------------------------------------------------------------------------
+
+test "media73 copy extract append and convert propvariant" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        // CopyPropertyStore (normal + read-only ignored)
+        let src_ps = t_new_obj(cfg, K_PROP_STORE)
+        let dst_ps = t_new_obj(cfg, K_PROP_STORE)
+        let ro_ps = t_new_obj(cfg, K_PROP_STORE)
+        t_wr(ro_ps, 0x18u64, 1u64)
+        guest_write_guid_raw(src_ps + 0x30u64, T_GUID_A)
+        port_guest_mem.GuestMemSys.wr_u32(src_ps + 0x40u64, 9u32)
+        port_guest_mem.GuestMemSys.wr_u16(src_ps + 0x48u64, VT_UI4)
+        port_guest_mem.GuestMemSys.wr_u32(src_ps + 0x50u64, 0x1234u32)
+        t_wr(src_ps, 0x20u64, 1u64)
+        let gz = t_guid(mut st, GUID_ZERO)
+        assert(t_call(mut st, "CopyPropertyStore", Win64Args.from_regs(gz, dst_ps, src_ps, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(dst_ps + 0x50u64) == 0x1234u32)
+        assert(t_call(mut st, "CopyPropertyStore", Win64Args.from_regs(gz, ro_ps, src_ps, 0u64, 0u64)) == S_OK)
+
+        // ExtractPropVariant (unaligned UI4, BOOL 2 vs 4, EMPTY, BUFFERTOOSMALL)
+        let pv = t_alloc(mut st, PROPVARIANT_SIZE)
+        let dst = t_alloc(mut st, 32u64) + 1u64
+        let cb = t_alloc(mut st, 8u64) + 1u64
+        assert(t_call(mut st, "ExtractPropVariant", Win64Args.from_regs(pv, dst, cb, 0u64, 0u64)) == MF_E_PROPERTY_EMPTY)
+        port_guest_mem.GuestMemSys.wr_u16(pv, VT_UI4)
+        port_guest_mem.GuestMemSys.wr_u32(pv + 8u64, 0xCAFE_BABEu32)
+        port_guest_mem.GuestMemSys.wr_u32(cb, 2u32)
+        assert(t_call(mut st, "ExtractPropVariant", Win64Args.from_regs(pv, dst, cb, 0u64, 0u64)) == MF_E_BUFFERTOOSMALL)
+        port_guest_mem.GuestMemSys.wr_u32(cb, 4u32)
+        assert(t_call(mut st, "ExtractPropVariant", Win64Args.from_regs(pv, dst, cb, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(dst) == 0xCAFE_BABEu32)
+        port_guest_mem.GuestMemSys.wr_u16(pv, VT_BOOL)
+        port_guest_mem.GuestMemSys.wr_u16(pv + 8u64, VARIANT_TRUE)
+        port_guest_mem.GuestMemSys.wr_u32(cb, 4u32)
+        assert(t_call(mut st, "ExtractPropVariant", Win64Args.from_regs(pv, dst, cb, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(dst) == 1u32)
+
+        // AppendPropVariant (empty + scalar -> scalar; scalar + scalar -> 2-elem vector)
+        let pv_dst = t_alloc(mut st, PROPVARIANT_SIZE)
+        let pv_src = t_alloc(mut st, PROPVARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(pv_src, VT_UI4)
+        port_guest_mem.GuestMemSys.wr_u32(pv_src + 8u64, 10u32)
+        assert(t_call(mut st, "AppendPropVariant", Win64Args.from_regs(pv_dst, pv_src, 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(pv_dst) == VT_UI4)
+        assert(port_guest_mem.GuestMemSys.rd_u32(pv_dst + 8u64) == 10u32)
+        port_guest_mem.GuestMemSys.wr_u32(pv_src + 8u64, 20u32)
+        assert(t_call(mut st, "AppendPropVariant", Win64Args.from_regs(pv_dst, pv_src, 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(pv_dst) == (VT_VECTOR | VT_UI4))
+        assert(port_guest_mem.GuestMemSys.rd_u32(pv_dst + 8u64) == 2u32)
+        let arr = t_rd(pv_dst, 16u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(arr) == 10u32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(arr + 4u64) == 20u32)
+        assert(st.task_mem_free(arr))
+
+        // ConvertPropVariant (LPWSTR -> I4, I2 -> LPWSTR, LPWSTR -> CLSID, FILETIME <-> UI8)
+        let cpv = t_alloc(mut st, PROPVARIANT_SIZE)
+        let .Ok(ws) = alloc_cotask_wide_str(mut st, "-42") else { assert(false); return }
+        port_guest_mem.GuestMemSys.wr_u16(cpv, VT_LPWSTR)
+        t_wr(cpv, 8u64, ws)
+        assert(t_call(mut st, "ConvertPropVariant", Win64Args.from_regs(cpv, VT_I4.to_u64(), 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(cpv) == VT_I4)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cpv + 8u64).cast_signed() == -42i32)
+        port_guest_mem.GuestMemSys.zero(cpv, PROPVARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(cpv, VT_I2)
+        port_guest_mem.GuestMemSys.wr_u16(cpv + 8u64, 0xFFFEu16)
+        assert(t_call(mut st, "ConvertPropVariant", Win64Args.from_regs(cpv, VT_LPWSTR.to_u64(), 0u64, 0u64, 0u64)) == S_OK)
+        assert(t_read_wide(t_rd(cpv, 8u64)) == "-2")
+        assert(prop_variant_clear_guest(mut st, cpv) == S_OK)
+        port_guest_mem.GuestMemSys.wr_u16(cpv, VT_FILETIME)
+        t_wr(cpv, 8u64, 0x1111_2222_3333u64)
+        assert(t_call(mut st, "ConvertPropVariant", Win64Args.from_regs(cpv, VT_UI8.to_u64(), 0u64, 0u64, 0u64)) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(cpv) == VT_UI8)
+        assert(t_rd(cpv, 8u64) == 0x1111_2222_3333u64)
+        let .Ok(gs) = alloc_cotask_wide_str(mut st, "{11223344-5566-7788-99AA-BBCCDDEEFF01}") else { assert(false); return }
+        port_guest_mem.GuestMemSys.wr_u16(cpv, VT_LPWSTR)
+        t_wr(cpv, 8u64, gs)
+        assert(t_call(mut st, "ConvertPropVariant", Win64Args.from_regs(cpv, VT_CLSID.to_u64(), 0u64, 0u64, 0u64)) == S_OK)
+        assert(guest_read_guid_raw(t_rd(cpv, 8u64)) == T_GUID_A)
+        assert(prop_variant_clear_guest(mut st, cpv) == S_OK)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 4. topo_loader (4 exports) & transcode (3 exports)
+// ---------------------------------------------------------------------------
+
+test "topo loader and transcode exports" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        // MFGetService (E_NOINTERFACE -> MF_E_UNSUPPORTED_SERVICE)
+        let out = t_alloc(mut st, 8u64)
+        let ga = t_guid(mut st, T_GUID_A)
+        let gi = t_guid(mut st, IID_IUNKNOWN)
+        let gen = t_new_obj(cfg, K_GENERIC)
+        assert(t_call(mut st, "MFGetService", Win64Args.from_regs(gen, ga, gi, out, 0u64)) == MF_E_UNSUPPORTED_SERVICE)
+        let src = t_new_obj(cfg, K_MEDIA_SOURCE)
+        t_wr(cfg, 0x100u64, gen)
+        assert(t_call(mut st, "MFGetService", Win64Args.from_regs(src, ga, gi, out, 0u64)) == S_OK)
+        assert(t_rd(out, 0u64) == gen)
+
+        // MFShutdownObject
+        assert(t_call(mut st, "MFShutdownObject", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let sdo = t_new_obj(cfg, K_SHUTDOWN)
+        assert(t_call(mut st, "MFShutdownObject", Win64Args.from_regs(sdo, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        assert(t_rd(cfg, 0x30u64) == 1u64)
+
+        // MFGetTopoNodeCurrentType (source stream node & tee cycle depth guard)
+        let mth_out = t_alloc(mut st, 8u64)
+        assert(t_call(mut st, "MFCreateSimpleTypeHandler", Win64Args.from_regs(mth_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let mth = t_rd(mth_out, 0u64)
+        let mt = t_new_obj(cfg, K_MEDIA_TYPE)
+        t_gattr_set(mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
+        t_gattr_set(mt, MF_MT_SUBTYPE, T_SUB_PCM)
+        assert(t_vcall(mut st, mth, 6u64, [mt]) == S_OK)
+        let sd = t_new_obj(cfg, K_STREAM_DESC)
+        t_wr(sd, 0x18u64, 1u64)
+        t_wr(sd, 0x20u64, mth)
+        let snode = t_new_obj(cfg, K_TOPO_NODE)
+        t_wr(snode, 0x18u64, MF_TOPOLOGY_SOURCESTREAM_NODE.to_u64())
+        t_wr(snode, 0x20u64, 10u64)
+        t_attr_set(snode, MF_TOPONODE_STREAM_DESCRIPTOR, sd)
+        // Mock GetMediaTypeHandler does not AddRef mth, so retain one ref for the call.
+        assert(t_vcall_u32(mut st, mth, 1u64) == 2u32)
+        assert(t_call(mut st, "MFGetTopoNodeCurrentType", Win64Args.from_regs(snode, 0u64, 1u64, out, 0u64)) == S_OK)
+        assert(t_rd(out, 0u64) == mt)
+        let tee = t_new_obj(cfg, K_TOPO_NODE)
+        t_wr(tee, 0x18u64, MF_TOPOLOGY_TEE_NODE.to_u64())
+        t_wr(tee, 0x38u64, tee)
+        assert(t_call(mut st, "MFGetTopoNodeCurrentType", Win64Args.from_regs(tee, 0u64, 0u64, out, 0u64)) < 0i32)
+
+        // MFCreateTopoLoader (no source -> MF_E_TOPO_UNSUPPORTED; optional output -> INVALID_OPTIONAL_NODE)
+        assert(t_call(mut st, "MFCreateTopoLoader", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let tl = t_rd(out, 0u64)
+        let empty_topo = t_new_obj(cfg, K_TOPOLOGY)
+        let src_coll = t_new_obj(cfg, K_COLLECTION)
+        t_wr(empty_topo, 0x28u64 + 8u64, src_coll)
+        let full_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, tl, 3u64, [empty_topo, full_out, 0u64]) == MF_E_TOPO_UNSUPPORTED)
+        assert(t_vcall_u32(mut st, tl, 2u64) == 0u32)
+
+        // MFCreateTranscodeProfile
+        assert(t_call(mut st, "MFCreateTranscodeProfile", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let prof = t_rd(out, 0u64)
+        let c_attrs = t_new_obj(cfg, K_MEDIA_TYPE)
+        assert(t_vcall(mut st, prof, 7u64, [c_attrs]) == S_OK)
+        let got_a = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, prof, 8u64, [got_a]) == S_OK)
+        assert(t_rd(got_a, 0u64) != 0u64)
+
+        // MFTranscodeGetAudioOutputAvailableTypes (no matching MFT)
+        let sub_g = t_guid(mut st, T_SUB_PCM)
+        assert(t_call(mut st, "MFTranscodeGetAudioOutputAvailableTypes", Win64Args.from_regs(sub_g, 0u64, 0u64, out, 0u64)) == MF_E_TRANSCODE_NO_MATCHING_ENCODER)
+
+        // MFCreateTranscodeTopology (null checks, no container type, unsupported container)
+        assert(t_call(mut st, "MFCreateTranscodeTopology", Win64Args.from_regs(0u64, 0u64, 0u64, out, 0u64)) == E_POINTER)
+        let pd = t_new_obj(cfg, K_PRES_DESC)
+        t_wr(pd, 0x18u64, 1u64)
+        t_wr(pd, 0x20u64, 1u64)
+        t_wr(pd, 0x28u64, sd)
+        t_wr(src, 0x20u64, pd)
+        let out_file = t_wide(mut st, "out.mp3")
+        assert(t_call(mut st, "MFCreateTranscodeTopology", Win64Args.from_regs(src, out_file, prof, out, 0u64)) == MF_E_TRANSCODE_NO_CONTAINERTYPE)
+        t_gattr_set(c_attrs, MF_TRANSCODE_CONTAINERTYPE, T_GUID_A)
+        assert(t_call(mut st, "MFCreateTranscodeTopology", Win64Args.from_regs(src, out_file, prof, out, 0u64)) < 0i32)
+        assert(t_vcall(mut st, prof, 7u64, [c_attrs]) == S_OK)
+        assert(t_vcall_u32(mut st, prof, 2u64) == 0u32)
+        let _ = t_vcall_u32(mut st, mth, 2u64)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 5. PMPHost, CacheManager, and SAMIByteStreamPlugin (3 exports)
+// ---------------------------------------------------------------------------
+
+test "pmp host validation lock delegation and shutdown" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        let out = t_alloc(mut st, 8u64)
+        let srv = t_new_obj(cfg, K_PMP_SERVER)
+        let name = t_wide(mut st, "PmpTest")
+        let empty = t_wide(mut st, "")
+        let bad_surr = t_alloc(mut st, 4u64)
+        port_guest_mem.GuestMemSys.wr_u16(bad_surr, 0xD800u16)
+        assert(t_call(mut st, "MFCreatePMPHost", Win64Args.from_regs(srv, name, 0u64, 0u64, 0u64)) == E_POINTER)
+        assert(t_call(mut st, "MFCreatePMPHost", Win64Args.from_regs(0u64, name, out, 0u64, 0u64)) == E_INVALIDARG)
+        assert(t_call(mut st, "MFCreatePMPHost", Win64Args.from_regs(srv, empty, out, 0u64, 0u64)) == E_INVALIDARG)
+        assert(t_call(mut st, "MFCreatePMPHost", Win64Args.from_regs(srv, bad_surr, out, 0u64, 0u64)) == E_INVALIDARG)
+        t_wr(cfg, 0x70u64, 1u64)
+        let pmp_sec = t_alloc(mut st, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(pmp_sec + PMP_HEADER_TOTAL_OFFSET, 0x40u32)
+        t_wr(cfg, 0x108u64, pmp_sec)
+        assert(t_call(mut st, "MFCreatePMPHost", Win64Args.from_regs(srv, name, out, 0u64, 0u64)) == S_OK)
+        let host = t_rd(out, 0u64)
+        assert(t_vcall(mut st, host, 3u64, []) == S_OK)
+        assert(t_vcall(mut st, host, 4u64, []) == S_OK)
+        assert(t_rd(cfg, 0x20u64) == 1u64)
+        assert(t_rd(cfg, 0x28u64) == 1u64)
+        // GetService via QI +0
+        let g_gs = t_guid(mut st, IID_IMFGET_SERVICE)
+        let g_svc = t_guid(mut st, MF_PMP_SERVICE)
+        let g_ph = t_guid(mut st, IID_IMFPMP_HOST)
+        let gs_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, host, 0u64, [g_gs, gs_out]) == S_OK)
+        let gs = t_rd(gs_out, 0u64)
+        let ph2 = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, gs, 3u64, [g_svc, g_ph, ph2]) == S_OK)
+        assert(t_rd(ph2, 0u64) == host)
+        let _ = t_vcall_u32(mut st, host, 2u64)
+        let _ = t_vcall_u32(mut st, gs, 2u64)
+        // Shutdown (slot 6) & release
+        assert(t_vcall(mut st, host, 6u64, []) == S_OK)
+        assert(t_vcall(mut st, host, 3u64, []) == MF_E_SHUTDOWN)
+        assert(t_vcall_u32(mut st, host, 2u64) == 0u32)
+        assert(t_rd(cfg, 0x78u64) >= 3u64)
+        assert(t_rd(cfg, 0x80u64) == 2u64)
+    }
+    st.destroy()
+} }
+
+test "cache manager url normalization complete playlist and property store" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        let out = t_alloc(mut st, 8u64)
+        assert(t_call(mut st, "MFCreateCacheManager", Win64Args.from_regs(t_wide(mut st, "file:///c:/x"), out, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+        assert(t_call(mut st, "MFCreateCacheManager", Win64Args.from_regs(t_wide(mut st, "http://u:p@host/a"), out, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+        let url = t_wide(mut st, "http://example.com/list.asx")
+        assert(t_call(mut st, "MFCreateCacheManager", Win64Args.from_regs(url, out, 0u64, 0u64, 0u64)) == S_FALSE)
+        let m0 = t_rd(out, 0u64)
+        assert(t_vcall_u32(mut st, m0, 2u64) == 0u32)
+        // Build complete 1-entry playlist binary (0x1C header + 0x1C entry = 0x38 bytes)
+        let pl = t_alloc(mut st, 0x38u64)
+        port_guest_mem.GuestMemSys.wr_u32(pl, 0x1Cu32)
+        for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(pl + 4u64 + i, PL_HEADER_MAGIC[i]) }
+        port_guest_mem.GuestMemSys.wr_u32(pl + 20u64, PL_FLAG_COMPLETE)
+        port_guest_mem.GuestMemSys.wr_u32(pl + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(pl + 0x1Cu64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(pl + 0x20u64, PL_ENTRY_COMPLETE | PL_ENTRY_HAS_GUID)
+        port_guest_mem.GuestMemSys.wr_u8(pl + 0x24u64, 0x11u8)
+        port_guest_mem.GuestMemSys.wr_u8(pl + 0x25u64, 0x22u8)
+        t_wr(cfg, 0x88u64, 1u64)
+        t_wr(cfg, 0x90u64, pl)
+        t_wr(cfg, 0x98u64, 0x38u64)
+        assert(t_call(mut st, "MFCreateCacheManager", Win64Args.from_regs(url, out, 0u64, 0u64, 0u64)) == S_OK)
+        let mgr = t_rd(out, 0u64)
+        let cnt = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, mgr, 4u64, [cnt]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cnt) == 1u32)
+        assert(t_vcall(mut st, mgr, 7u64, [1u64]) == E_FAIL)
+        let gp = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, mgr, 5u64, [1u64, gp]) == S_OK)
+        assert(t_read_wide(t_rd(gp, 0u64)).starts_with("mms://1122"))
+        assert(t_vcall(mut st, mgr, 7u64, [1u64]) == E_NOTIMPL)
+        // IPropertyStore CRUD
+        let ps_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, mgr, 0u64, [t_guid(mut st, IID_IPROPERTY_STORE), ps_out]) == S_OK)
+        let ps = t_rd(ps_out, 0u64)
+        let pk = t_alloc(mut st, PROPERTYKEY_SIZE)
+        guest_write_guid_raw(pk, T_GUID_A)
+        port_guest_mem.GuestMemSys.wr_u32(pk + 16u64, 1u32)
+        let pv = t_alloc(mut st, PROPVARIANT_SIZE)
+        assert(t_vcall(mut st, ps, 5u64, [pk, pv]) == MF_E_PROPERTY_NOT_FOUND)
+        port_guest_mem.GuestMemSys.wr_u16(pv, VT_UI4)
+        port_guest_mem.GuestMemSys.wr_u32(pv + 8u64, 555u32)
+        assert(t_vcall(mut st, ps, 6u64, [pk, pv]) == S_OK)
+        port_guest_mem.GuestMemSys.zero(pv, PROPVARIANT_SIZE)
+        assert(t_vcall(mut st, ps, 5u64, [pk, pv]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(pv + 8u64) == 555u32)
+        assert(t_vcall(mut st, mgr, 10u64, []) == S_OK)
+        assert(t_vcall(mut st, mgr, 4u64, [cnt]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cnt) == 0u32)
+        let _ = t_vcall_u32(mut st, ps, 2u64)
+        assert(t_vcall_u32(mut st, mgr, 2u64) == 0u32)
+    }
+    st.destroy()
+} }
+
+test "sami byte stream plugin open style and sample lifecycle" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    provide { MockMfHost(cfg) } {
+        let out = t_alloc(mut st, 8u64)
+        let iid = t_guid(mut st, IID_IMFBYTE_STREAM_HANDLER)
+        assert(t_call(mut st, "MFCreateSAMIByteStreamPlugin", Win64Args.from_regs(iid, out, 0u64, 0u64, 0u64)) == S_OK)
+        let plug = t_rd(out, 0u64)
+        let maxb = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, plug, 6u64, [maxb]) == S_OK)
+        assert(t_rd(maxb, 0u64) == 6u64)
+        let bs = t_new_obj(cfg, K_BYTE_STREAM)
+        let sami_text = "<SAMI><HEAD><STYLE><!-- .EN { Name:English; lang:en-US; } --></STYLE></HEAD><BODY><SYNC Start=100><P Class=EN>Hello</P></SYNC></BODY></SAMI>"
+        let sbuf = t_alloc(mut st, sami_text.len())
+        for i in 0u64..sami_text.len() { port_guest_mem.GuestMemSys.wr_u8(sbuf + i, sami_text.byte(i)) }
+        t_wr(cfg, 0xA0u64, sbuf)
+        t_wr(cfg, 0xA8u64, sami_text.len())
+        let cb = t_new_obj(cfg, K_ASYNC_CB)
+        let cookie_out = t_alloc(mut st, 8u64)
+        // Reject mutually exclusive flags and network URL hint
+        assert(t_vcall(mut st, plug, 3u64, [bs, 0u64, 3u64, 0u64, cookie_out, cb, 0u64]) == MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS)
+        let bad_url = t_wide(mut st, "http://example.com/a.smi")
+        assert(t_vcall(mut st, plug, 3u64, [bs, bad_url, MF_RESOLUTION_MEDIASOURCE.to_u64(), 0u64, cookie_out, cb, 0u64]) == MF_E_UNSUPPORTED_SCHEME)
+        assert(t_vcall(mut st, plug, 3u64, [bs, 0u64, MF_RESOLUTION_MEDIASOURCE.to_u64(), 0u64, cookie_out, cb, 0u64]) == S_OK)
+        let worker = t_rd(cfg, 0x58u64)
+        assert(worker != 0u64)
+        assert(t_vcall(mut st, worker, 4u64, [0u64]) == S_OK)
+        let _ = t_vcall_u32(mut st, worker, 2u64)
+        let ar = t_rd(cfg, 0x68u64)
+        let otype = t_alloc(mut st, 4u64)
+        let sobj = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, plug, 4u64, [ar, otype, sobj]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(otype) == MF_OBJECT_MEDIASOURCE)
+        let msrc = t_rd(sobj, 0u64)
+        let gs_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, msrc, 0u64, [t_guid(mut st, IID_IMFGET_SERVICE), gs_out]) == S_OK)
+        let sgs = t_rd(gs_out, 0u64)
+        let sty_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, sgs, 3u64, [t_guid(mut st, MF_SAMI_SERVICE), t_guid(mut st, IID_IMFSAMI_STYLE), sty_out]) == S_OK)
+        let sty = t_rd(sty_out, 0u64)
+        let scnt = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, sty, 3u64, [scnt]) == S_OK)
+        let _ = t_vcall_u32(mut st, sty, 2u64)
+        let _ = t_vcall_u32(mut st, sgs, 2u64)
+        assert(t_vcall(mut st, msrc, 12u64, []) == S_OK)
+        let _ = t_vcall_u32(mut st, t_rd(cookie_out, 0u64), 2u64)
+        assert(t_vcall_u32(mut st, msrc, 2u64) == 0u32)
+        assert(t_vcall_u32(mut st, plug, 2u64) == 0u32)
+    }
+    st.destroy()
+} }
+
+// ---------------------------------------------------------------------------
+// 6. MFCreateMediaProcessor (full 5-iface + stream lifecycle + xmm2 rates)
+// ---------------------------------------------------------------------------
+
+test "media processor qi topology start sample rate xmm2 attrs and shutdown" { provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    let cfg = t_make_cfg(mut st)
+    t_wr(cfg, 0x18u64, 1u64) // active rtworkq generation
+    provide { MockMfHost(cfg) } {
+        let out = t_alloc(mut st, 8u64)
+        assert(t_call(mut st, "MFCreateMediaProcessor", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+        assert(t_call(mut st, "MFCreateMediaProcessor", Win64Args.from_regs(T_BAD_VA, 0u64, 0u64, 0u64, 0u64)) == E_POINTER)
+        assert(t_call(mut st, "MFCreateMediaProcessor", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        let proc = t_rd(out, 0u64)
+        assert(t_vcall(mut st, proc, 0u64, [t_guid(mut st, IID_IUNKNOWN), 0u64]) == E_INVALIDARG)
+        let chars = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, proc, 7u64, [chars]) == MF_E_UNEXPECTED)
+        // QI all secondary interfaces
+        let svc_p = t_alloc(mut st, 8u64)
+        let rs_p = t_alloc(mut st, 8u64)
+        let rc_p = t_alloc(mut st, 8u64)
+        let ae_p = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, proc, 0u64, [t_guid(mut st, IID_IMFGET_MULTIPLE_SERVICE_PROVIDERS), svc_p]) == S_OK)
+        assert(t_vcall(mut st, proc, 0u64, [t_guid(mut st, IID_IMFRATE_SUPPORT), rs_p]) == S_OK)
+        assert(t_vcall(mut st, proc, 0u64, [t_guid(mut st, IID_IMFRATE_CONTROL), rc_p]) == S_OK)
+        assert(t_vcall(mut st, proc, 0u64, [t_guid(mut st, IID_IMFTOPOLOGY_NODE_ATTRIBUTE_EDITOR), ae_p]) == S_OK)
+        let svc = t_rd(svc_p, 0u64)
+        let rs = t_rd(rs_p, 0u64)
+        let rc = t_rd(rc_p, 0u64)
+        let ae = t_rd(ae_p, 0u64)
+        // Null GetService -> MF_E_UNSUPPORTED_SERVICE
+        assert(t_vcall(mut st, svc, 3u64, [t_guid(mut st, MF_RATE_CONTROL_SERVICE), t_guid(mut st, IID_IMFRATE_SUPPORT), 0u64]) == MF_E_UNSUPPORTED_SERVICE)
+        // Build valid 1:1 source -> output topology
+        let src = t_new_obj(cfg, K_MEDIA_SOURCE)
+        let ms = t_new_obj(cfg, K_MEDIA_STREAM)
+        let sd = t_new_obj(cfg, K_STREAM_DESC)
+        let pd = t_new_obj(cfg, K_PRES_DESC)
+        let rate_svc = t_new_obj(cfg, K_RATE_SVC)
+        let smp = t_new_obj(cfg, K_SAMPLE)
+        t_wr(sd, 0x18u64, 1u64)
+        t_wr(src, 0x18u64, t_new_obj(cfg, K_EVENT_QUEUE))
+        t_wr(src, 0x20u64, pd)
+        t_wr(src, 0x28u64, ms)
+        t_wr(src, 0x30u64, rate_svc)
+        t_wr(src, 0x38u64, (MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE).to_u64())
+        t_wr(ms, 0x18u64, t_new_obj(cfg, K_EVENT_QUEUE))
+        t_wr(ms, 0x20u64, src)
+        t_wr(ms, 0x28u64, sd)
+        t_wr(ms, 0x30u64, smp)
+        let sn = t_new_obj(cfg, K_TOPO_NODE)
+        let on = t_new_obj(cfg, K_TOPO_NODE)
+        t_wr(sn, 0x18u64, MF_TOPOLOGY_SOURCESTREAM_NODE.to_u64())
+        t_wr(sn, 0x20u64, 100u64)
+        t_wr(sn, 0x30u64, 1u64)
+        t_wr(sn, 0x40u64, on)
+        t_attr_set(sn, MF_TOPONODE_SOURCE, src)
+        t_attr_set(sn, MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd)
+        t_attr_set(sn, MF_TOPONODE_STREAM_DESCRIPTOR, sd)
+        t_wr(on, 0x18u64, MF_TOPOLOGY_OUTPUT_NODE.to_u64())
+        t_wr(on, 0x20u64, 200u64)
+        t_wr(on, 0x28u64, 1u64)
+        t_wr(on, 0x38u64, sn)
+        let topo = t_new_obj(cfg, K_TOPOLOGY)
+        t_wr(topo, 0x18u64, 777u64)
+        t_wr(topo, 0x20u64, 2u64)
+        t_wr(topo, 0x28u64, sn)
+        t_wr(topo, 0x30u64, on)
+        let qm = t_new_obj(cfg, K_QM)
+        assert(t_vcall(mut st, proc, 14u64, [qm]) == S_OK)
+        assert(t_vcall(mut st, proc, 12u64, [topo, 0u64]) == S_OK)
+        assert(t_rd(cfg, 0xD8u64) == topo)
+        // Drain NotifyPresentationTime + TopologySet
+        let ev_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        assert(t_rd(t_rd(ev_out, 0u64), 0x18u64) == ME_SESSION_NOTIFY_PRESENTATION_TIME.to_u64())
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        assert(t_rd(t_rd(ev_out, 0u64), 0x18u64) == ME_MEDIA_PROCESSOR_TOPOLOGY_SET.to_u64())
+        // GetCharacteristics
+        assert(t_vcall(mut st, proc, 7u64, [chars]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(chars) == (MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE))
+        // GetMultipleServiceProviders (self-service -> 1-elem collection)
+        let coll_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, svc, 4u64, [t_guid(mut st, MF_RATE_CONTROL_SERVICE), t_guid(mut st, IID_IMFRATE_CONTROL), coll_out]) == S_OK)
+        assert(t_rd(t_rd(coll_out, 0u64), 0x18u64) == 1u64)
+        // Rate support & control with xmm2 f32 (2.0f = 0x4000_0000)
+        let nearest = t_alloc(mut st, 4u64)
+        let rs_fn = t_rd(t_rd(rs, 0u64), 5u64 * 8u64)
+        let rc_fn = t_rd(t_rd(rc, 0u64), 3u64 * 8u64)
+        let a_rs = Win64Args.from_host_call_xmm(rs, 0u64, 0u64, nearest, 0u64, [0u64, 0u64, 0x4000_0000u64, 0u64])
+        assert(t_hr(dispatch_va_with_host(mut st, rs_fn, a_rs)) == S_OK)
+        assert(t_rd(cfg, 0x38u64) == 0x4000_0000u64)
+        let a_rc = Win64Args.from_host_call_xmm(rc, 1u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0x4000_0000u64, 0u64])
+        assert(t_hr(dispatch_va_with_host(mut st, rc_fn, a_rc)) == S_OK)
+        let got_rate = t_alloc(mut st, 4u64)
+        let got_thin = t_alloc(mut st, 4u64)
+        assert(t_vcall(mut st, rc, 4u64, [got_thin, got_rate]) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(got_rate) == 0x4000_0000u32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(got_thin) == 1u32)
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        assert(t_rd(t_rd(ev_out, 0u64), 0x18u64) == ME_SOURCE_RATE_CHANGED.to_u64())
+        // UpdateNodeAttributes (wrong topo_id -> E_INVALIDARG; right topo_id sets MEDIASTOP)
+        let upd = t_alloc(mut st, 40u64)
+        t_wr(upd, 0u64, 100u64)
+        guest_write_guid_raw(upd + 8u64, MF_TOPONODE_MEDIASTOP)
+        port_guest_mem.GuestMemSys.wr_u32(upd + 24u64, MF_ATTRIBUTE_UINT64)
+        t_wr(upd, 32u64, 12345u64)
+        assert(t_vcall(mut st, ae, 3u64, [999u64, 1u64, upd]) == E_INVALIDARG)
+        assert(t_vcall(mut st, ae, 3u64, [777u64, 1u64, upd]) == S_OK)
+        assert(t_rd(cfg, 0x48u64) == 12345u64)
+        // HandleStreamSinkFormatInvalidated
+        let fmt_ev = t_new_obj(cfg, K_MEDIA_EVENT)
+        t_attr_set(fmt_ev, MF_EVENT_OUTPUT_NODE, 200u64)
+        assert(t_vcall(mut st, proc, 15u64, [fmt_ev, 0u64]) == S_OK)
+        // Start -> ME_NEW_STREAM + ME_SOURCE_STARTED (VT_I8 = 5000)
+        let start_pv = t_alloc(mut st, PROPVARIANT_SIZE)
+        assert(t_vcall(mut st, proc, 8u64, [0u64, start_pv]) == S_OK)
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        let ns_ev = t_rd(ev_out, 0u64)
+        assert(t_rd(ns_ev, 0x18u64) == ME_NEW_STREAM.to_u64())
+        let pstream = t_rd(ns_ev, 0x30u64)
+        // Mock QueueEventParamUnk does not AddRef pstream; take caller ref to inspect after Shutdown.
+        assert(t_vcall_u32(mut st, pstream, 1u64) == 2u32)
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        let ss_ev = t_rd(ev_out, 0u64)
+        assert(t_rd(ss_ev, 0x18u64) == ME_SOURCE_STARTED.to_u64())
+        assert(t_rd(ss_ev, 0x30u64) == 5000u64)
+        // Stream GetNodeId + RequestSample (sample then EOS -> EOP)
+        let nid_out = t_alloc(mut st, 8u64)
+        assert(t_vcall(mut st, pstream, 7u64, [nid_out]) == S_OK)
+        assert(t_rd(nid_out, 0u64) == 200u64)
+        assert(t_vcall(mut st, pstream, 8u64, [0u64]) == S_OK)
+        assert(t_vcall(mut st, pstream, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        assert(t_rd(t_rd(ev_out, 0u64), 0x18u64) == ME_MEDIA_SAMPLE.to_u64())
+        assert(t_vcall(mut st, pstream, 8u64, [0u64]) == S_OK)
+        assert(t_vcall(mut st, pstream, 8u64, [0u64]) == MF_E_MEDIAPROC_NOT_ACCEPTING)
+        assert(t_vcall(mut st, proc, 3u64, [MF_EVENT_FLAG_NO_WAIT.to_u64(), ev_out]) == S_OK)
+        assert(t_rd(t_rd(ev_out, 0u64), 0x18u64) == ME_END_OF_PRESENTATION.to_u64())
+        // Pause, Stop, Shutdown; BeginGetEvent null before shutdown -> E_INVALIDARG; GetNodeId after shutdown -> E_FAIL
+        assert(t_vcall(mut st, proc, 10u64, []) == S_OK)
+        assert(t_vcall(mut st, proc, 9u64, []) == S_OK)
+        assert(t_vcall(mut st, proc, 11u64, []) == S_OK)
+        assert(t_vcall(mut st, proc, 11u64, []) == MF_E_SHUTDOWN)
+        assert(t_vcall(mut st, proc, 4u64, [0u64, 0u64]) == E_INVALIDARG)
+        assert(t_vcall(mut st, pstream, 7u64, [0u64]) == E_FAIL)
+        let _ = t_vcall_u32(mut st, pstream, 2u64)
+        let _ = t_vcall_u32(mut st, ae, 2u64)
+        let _ = t_vcall_u32(mut st, rc, 2u64)
+        let _ = t_vcall_u32(mut st, rs, 2u64)
+        let _ = t_vcall_u32(mut st, svc, 2u64)
+        assert(t_vcall_u32(mut st, proc, 2u64) == 0u32)
+    }
+    st.destroy()
+} }

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/mf.rs
+// (Wine 12.0-rc2 dlls/mf/mf.spec; locked 4-way split slot 0x36).
+// Copyright (C) 2015 Austin English and the Wine project authors.
+
+/// Win64 GPR/XMM/stack ABI dispatcher for all 22 `mf.dll` exports owned by
+/// `win32_mf_d` plus the 164 internal COM vtable tokens (`COM_VTABLE_BASE..END`).
+namespace win32_mf_d
+
+priv fn dispatch_primary(
+    mut state: MfDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let hr = match id {
+        0u32 => mf_append_prop_variant(mut state, a.rcx, a.rdx)
+        1u32 => mf_convert_prop_variant(mut state, a.rcx, a.u16(1u64))
+        2u32 => mf_copy_property_store(mut state, a.rcx, a.rdx, a.r8)
+        3u32 => mf_extract_prop_variant(mut state, a.rcx, a.rdx, a.r8)
+        4u32 => mf_create_cache_manager(mut state, a.rcx, a.rdx)
+        5u32 => mf_create_media_processor(mut state, a.rcx)
+        6u32 => mf_create_pmp_host(mut state, a.rcx, a.rdx, a.r8)
+        7u32 => mf_create_remote_desktop_plugin(mut state, a.rcx)
+        8u32 => mf_create_sami_byte_stream_plugin(mut state, a.rcx, a.rdx)
+        9u32 => mf_create_sequencer_segment_offset(mut state, a.u32(0u64), a.rdx.cast_signed(), a.r8)
+        10u32 => mf_create_simple_type_handler(mut state, a.rcx)
+        11u32 => mf_create_topo_loader(mut state, a.rcx)
+        12u32 => mf_create_transcode_profile(mut state, a.rcx)
+        13u32 => mf_create_transcode_topology(mut state, a.rcx, a.rdx, a.r8, a.r9)
+        14u32 => mf_get_service(mut state, a.rcx, a.rdx, a.r8, a.r9)
+        15u32 => mf_get_supported_mime_types(mut state, a.rcx)
+        16u32 => mf_get_supported_schemes(mut state, a.rcx)
+        17u32 => mf_get_topo_node_current_type(mut state, a.rcx, a.u32(1u64), a.i32(2u64), a.r9)
+        18u32 => mf_read_sequencer_segment_offset(mut state, a.rcx, a.rdx, a.r8)
+        19u32 => mf_require_protected_environment(mut state, a.rcx)
+        20u32 => mf_shutdown_object(mut state, a.rcx)
+        21u32 => mf_transcode_get_audio_output_available_types(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)
+        _ => return .None
+    }
+    .Some(hr_rax(hr))
+}
+
+priv fn dispatch_com_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if state.destroyed { return .None }
+    if slot < 4u64 { return .Some(dispatch_rdp_vtable(mut state, slot, a)) }
+    if slot < 13u64 { return .Some(dispatch_simple_mth_vtable(mut state, slot - 4u64, a)) }
+    if slot < 16u64 { return .Some(dispatch_seg_offset_vtable(mut state, slot - 13u64, a)) }
+    if slot < 20u64 { return .Some(dispatch_topo_loader_vtable(mut state, slot - 16u64, a)) }
+    if slot < 29u64 { return .Some(dispatch_transcode_prof_vtable(mut state, slot - 20u64, a)) }
+    if slot < 50u64 { return .Some(dispatch_pmp_vtable(mut state, slot - 29u64, a)) }
+    if slot < 69u64 { return .Some(dispatch_cache_vtable(mut state, slot - 50u64, a)) }
+    if slot < 118u64 { return .Some(dispatch_sami_vtable(mut state, slot - 69u64, a)) }
+    if slot < 164u64 { return .Some(dispatch_proc_vtable(mut state, slot - 118u64, a)) }
+    .None
+}
+
+/// Dispatch a primary export by dense ID (`0..22`) with active `MfDHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: MfDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
+/// Dispatch a primary export by dense ID (`0..22`) with `MfDHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: MfDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfDHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)` or an internal
+/// COM vtable token with active `MfDHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, a)
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return dispatch_com_vtable(mut state, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)` or an internal
+/// COM vtable token with `MfDHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: MfDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfDHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`)
+/// or internal COM vtable token with active `MfDHost`.
+pub fn dispatch_va_with_host(
+    mut state: MfDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`)
+/// or internal COM vtable token with `MfDHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: MfDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfDHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token_with_host(
+    mut state: MfDState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut state: MfDState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with active `MfDHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: MfDState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name with `MfDHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: MfDState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfDHost.Unavailable } {
+        dispatch_by_name_with_host(mut state, name, a)
+    }
+}
+
+/// Dispatch a default-band VA from a `win32_abi_core.Context` (capturing `xmm0..xmm3`).
+pub fn dispatch_context_with_host(
+    mut state: MfDState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch a default-band VA from a `win32_abi_core.Context` with `MfDHost.Unavailable`.
+pub fn dispatch_context(
+    mut state: MfDState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}

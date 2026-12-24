@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/audio150.rs (Apple Silicon Port Factory;
+// bounded SAMI parser and caption formatter matching retail mfsrcsnk.dll
+// CSAMIInterpreter and CSAMIMediaSource).
+
+/// Pure bounded SAMI subtitle parser, CSS property helpers,
+/// `MF_PD_SAMI_STYLELIST` encoder, caption payload formatter, and URL hint
+/// validation for `MFCreateSAMIByteStreamPlugin`.
+namespace win32_mf_d
+
+priv const SAMI_MAX_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const SAMI_MAX_RULES: u64 = 256u64
+priv const SAMI_MAX_STYLES: u64 = 64u64
+priv const SAMI_MAX_STREAMS: u64 = 32u64
+priv const SAMI_MAX_CAPTIONS_PER_STREAM: u64 = 16_384u64
+priv const SAMI_MAX_SOURCES_PER_STREAM: u64 = 4_096u64
+priv const SAMI_MAX_SAMPLE_BYTES: u64 = 64u64 * 1024u64
+
+priv fn decode_utf8_lossy(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { return s }
+    let out = std.text.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            std.text.push_byte(mut out, b0)
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                i += 1u64
+            }
+        } else {
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn sami_reject_network_url_hint(url: str) -> i32 {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return S_OK }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return MF_E_UNSUPPORTED_SCHEME }
+    if trimmed.len() >= 5u64 && ascii_eq_ci(trimmed[0u64..5u64], "file:") {
+        let after = trimmed[5u64..trimmed.len()]
+        if after.starts_with("//") || after.starts_with("\\\\") {
+            let rest = after[2u64..after.len()]
+            let is_local_slash = rest.len() >= 2u64
+                && (rest.byte(0u64) == 47u8 || rest.byte(0u64) == 92u8)
+                && rest.byte(1u64) != 47u8 && rest.byte(1u64) != 92u8
+            let is_localhost = rest.len() >= 11u64
+                && ascii_eq_ci(rest[0u64..9u64], "localhost")
+                && (rest.byte(9u64) == 47u8 || rest.byte(9u64) == 92u8)
+                && rest.byte(10u64) != 47u8 && rest.byte(10u64) != 92u8
+            let is_drive = rest.len() >= 2u64 && is_ascii_alpha(rest.byte(0u64)) && rest.byte(1u64) == 58u8
+            if !is_local_slash && !is_localhost && !is_drive { return MF_E_UNSUPPORTED_SCHEME }
+        }
+        return S_OK
+    }
+    let is_drive = trimmed.len() >= 2u64 && is_ascii_alpha(trimmed.byte(0u64)) && trimmed.byte(1u64) == 58u8
+    if !is_drive {
+        for i in 0u64..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == 47u8 || b == 92u8 { break }
+            if b == 58u8 { return MF_E_UNSUPPORTED_SCHEME }
+        }
+    }
+    S_OK
+}
+
+priv fn find_ascii_ci(hay: str, needle: str, from: u64) -> Option<u64> {
+    let nl = needle.len()
+    let hl = hay.len()
+    if nl == 0u64 || from + nl > hl { return .None }
+    let i = from
+    while i + nl <= hl {
+        let ok = for j in 0u64..nl {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_byte_from(s: str, target: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_value_in_style(css: str, key: str) -> Option<str> {
+    let pos: u64 = 0u64
+    while pos < css.len() {
+        let end = find_byte_from(css, 59u8, pos) ?? css.len()
+        if find_byte_from(css, 58u8, pos) is .Some(cp) && cp < end {
+            let k = css[pos..cp].trim()
+            if ascii_eq_ci(k, key) {
+                let v = css[(cp + 1u64)..end].trim()
+                let vs: u64 = 0u64
+                let ve = v.len()
+                while vs < ve && (v.byte(vs) == 34u8 || v.byte(vs) == 39u8) { vs += 1u64 }
+                while ve > vs && (v.byte(ve - 1u64) == 34u8 || v.byte(ve - 1u64) == 39u8) { ve -= 1u64 }
+                let cleaned = v[vs..ve].trim()
+                if !cleaned.is_empty() { return .Some(cleaned) }
+            }
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0u64
+    let need_space = false
+    let wrote = false
+    while i < s.len() {
+        if is_ascii_ws(s.byte(i)) {
+            if wrote { need_space = true }
+            i += 1u64
+        } else {
+            if need_space { std.text.push_byte(mut out, 32u8); need_space = false }
+            let dec = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+            wrote = true
+        }
+    }
+    out
+}
+
+priv fn extract_tag_attr(attrs: str, want: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n = attrs.len()
+    while i < n {
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+        let ns = i
+        while i < n && !is_ascii_ws(attrs.byte(i)) && attrs.byte(i) != 61u8 && attrs.byte(i) != 62u8 {
+            i += 1u64
+        }
+        let name = attrs[ns..i]
+        while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+        if i < n && attrs.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && is_ascii_ws(attrs.byte(i)) { i += 1u64 }
+            if i >= n { break }
+            let val: str = if attrs.byte(i) == 34u8 || attrs.byte(i) == 39u8 {
+                let q = attrs.byte(i)
+                i += 1u64
+                let vs = i
+                while i < n && attrs.byte(i) != q { i += 1u64 }
+                let seg = attrs[vs..i].clone()
+                if i < n { i += 1u64 }
+                seg
+            } else {
+                let vs = i
+                while i < n && !is_ascii_ws(attrs.byte(i)) && attrs.byte(i) != 62u8 { i += 1u64 }
+                attrs[vs..i].clone()
+            }
+            if ascii_eq_ci(name, want) { return .Some(val.trim()) }
+        }
+    }
+    .None
+}
+
+priv fn sami_find_stream(streams: [SamiStreamDef], cls: str) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if ascii_eq_ci(streams[i].class_name, cls) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sami_find_style_sel(styles: [SamiStyleDef], sel: str) -> bool {
+    for i in 0u64..styles.len() {
+        if ascii_eq_ci(styles[i].selector, sel) { return true }
+    }
+    false
+}
+
+priv fn parse_style_block(
+    style_text: str,
+    mut base_p: str,
+    mut src_style: str,
+    mut styles: Vec<SamiStyleDef>,
+    mut streams: Vec<SamiStreamDef>,
+) {
+    let cleaned = style_text.trim()
+    let cs: u64 = if cleaned.starts_with("<!--") { 4u64 } else { 0u64 }
+    let ce: u64 = if cleaned.len() >= cs + 3u64 && cleaned.ends_with("-->") { cleaned.len() - 3u64 } else { cleaned.len() }
+    let i = cs
+    let rules: u64 = 0u64
+    while i < ce && rules < SAMI_MAX_RULES {
+        while i < ce && is_ascii_ws(cleaned.byte(i)) { i += 1u64 }
+        if i >= ce { break }
+        if i + 1u64 < ce && cleaned.byte(i) == 47u8 && cleaned.byte(i + 1u64) == 42u8 {
+            let .Some(end_c) = find_ascii_ci(cleaned, "*/", i + 2u64) else { break }
+            i = end_c + 2u64
+            continue
+        }
+        let .Some(ob) = find_byte_from(cleaned, 123u8, i) else { break }
+        if ob >= ce { break }
+        let sel = cleaned[i..ob].trim()
+        let .Some(cb) = find_byte_from(cleaned, 125u8, ob + 1u64) else { break }
+        if cb > ce { break }
+        let body = collapse_ws(cleaned[(ob + 1u64)..cb])
+        i = cb + 1u64
+        rules += 1u64
+        if sel.is_empty() { continue }
+        if ascii_eq_ci(sel, "P") {
+            base_p = body
+        } else if sel.byte(0u64) == 46u8 {
+            let cls = sel[1u64..sel.len()].trim()
+            if !cls.is_empty() && streams.len() < SAMI_MAX_STREAMS && sami_find_stream(streams.view_of(), cls).is_none() {
+                let lang = find_value_in_style(body, "lang")
+                let fname = find_value_in_style(body, "Name")
+                streams.push(SamiStreamDef {
+                    class_name: cls, css_body: body, lang: move lang, friendly_name: move fname
+                    cues: [], sources: []
+                })
+            }
+        } else if sel.byte(0u64) == 35u8 {
+            let id_name = sel[1u64..sel.len()].trim()
+            if ascii_eq_ci(id_name, "Source") {
+                src_style = body
+            } else if !id_name.is_empty() && styles.len() < SAMI_MAX_STYLES && !sami_find_style_sel(styles.view_of(), id_name) {
+                let fname = find_value_in_style(body, "Name") ?? id_name.clone()
+                styles.push(SamiStyleDef { selector: id_name, friendly_name: fname, css_body: body })
+            }
+        }
+    }
+}
+
+priv fn sort_cues_insertion(mut cues: Vec<SamiCue>) {
+    let i: u64 = 1u64
+    while i < cues.len() {
+        let j = i
+        while j > 0u64 && cues[j - 1u64].start_ms > cues[j].start_ms {
+            let a = cues[j - 1u64].clone()
+            let b = cues[j].clone()
+            cues[j - 1u64] = move b
+            cues[j] = move a
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn flush_sami_para(
+    mut active: bool,
+    stream_idx: u64,
+    is_source: bool,
+    start_ms: u64,
+    text: str,
+    mut streams: Vec<SamiStreamDef>,
+) {
+    if !active { return }
+    active = false
+    if stream_idx >= streams.len() { return }
+    let trimmed = text.trim()
+    if is_source {
+        if streams[stream_idx].sources.len() < SAMI_MAX_SOURCES_PER_STREAM {
+            streams[stream_idx].sources.push(SamiCue { start_ms, text: trimmed })
+        }
+    } else if streams[stream_idx].cues.len() < SAMI_MAX_CAPTIONS_PER_STREAM {
+        streams[stream_idx].cues.push(SamiCue { start_ms, text: trimmed })
+    }
+}
+
+priv fn parse_sami(raw: [u8]) -> Result<ParsedSami, i32> {
+    if raw.len() < 6u64 { return .Err(MF_E_CANNOT_PARSE_BYTESTREAM) }
+    let sig: [u8; 6] = [60u8, 83u8, 65u8, 77u8, 73u8, 62u8] // "<SAMI>"
+    for i in 0u64..6u64 {
+        if raw[i] != sig[i] { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    }
+    if raw.len() > SAMI_MAX_FILE_BYTES { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let text = decode_utf8_lossy(raw)
+    let base_p: str = ""
+    let src_style: str = ""
+    let styles: Vec<SamiStyleDef> = []
+    let streams: Vec<SamiStreamDef> = []
+    let scan: u64 = 0u64
+    while true {
+        let .Some(so) = find_ascii_ci(text, "<style", scan) else { break }
+        let .Some(te) = find_byte_from(text, 62u8, so) else { break }
+        let .Some(sc) = find_ascii_ci(text, "</style>", te + 1u64) else { break }
+        parse_style_block(text[(te + 1u64)..sc], mut base_p, mut src_style, mut styles, mut streams)
+        scan = sc + 8u64
+    }
+    let (bs, be) = match find_ascii_ci(text, "<body", 0u64) {
+        .Some(bo) => {
+            let .Some(gt) = find_byte_from(text, 62u8, bo) else { return .Err(MF_E_INVALID_FILE_FORMAT) }
+            let end = find_ascii_ci(text, "</body>", gt + 1u64) ?? text.len()
+            (gt + 1u64, end)
+        }
+        .None => {
+            let end = find_ascii_ci(text, "</sami>", 6u64) ?? text.len()
+            (6u64, end)
+        }
+    }
+    let pos = bs
+    let cur_sync: Option<u64> = .None
+    let max_sync: u64 = 0u64
+    let p_active = false
+    let p_stream: u64 = 0u64
+    let p_is_src = false
+    let p_start: u64 = 0u64
+    let p_text: str = ""
+    while pos < be {
+        if text.byte(pos) == 60u8 {
+            if pos + 4u64 <= be && text[pos..(pos + 4u64)] == "<!--" {
+                let .Some(ce) = find_ascii_ci(text, "-->", pos + 4u64) else { break }
+                pos = ce + 3u64
+                continue
+            }
+            let .Some(gt) = find_byte_from(text, 62u8, pos) else { break }
+            if gt >= be { break }
+            let raw_tag = text[(pos + 1u64)..gt]
+            pos = gt + 1u64
+            let tt = raw_tag.trim()
+            let is_close = tt.len() > 0u64 && tt.byte(0u64) == 47u8
+            let ns: u64 = 0u64
+            while ns < tt.len() && (tt.byte(ns) == 47u8 || is_ascii_ws(tt.byte(ns))) { ns += 1u64 }
+            let ne = ns
+            while ne < tt.len() && !is_ascii_ws(tt.byte(ne)) && tt.byte(ne) != 47u8 { ne += 1u64 }
+            let tname = tt[ns..ne]
+            let tattrs = tt[ne..tt.len()]
+            if !is_close && ascii_eq_ci(tname, "SYNC") {
+                flush_sami_para(mut p_active, p_stream, p_is_src, p_start, p_text, mut streams)
+                p_text = ""
+                if extract_tag_attr(tattrs, "Start") is .Some(ss) {
+                    let ms_opt: Option<u64> = try std.num.parse_u64(ss)
+                    if ms_opt is .Some(ms) {
+                        cur_sync = .Some(ms)
+                        if ms > max_sync { max_sync = ms }
+                    }
+                }
+            } else if is_close && ascii_eq_ci(tname, "SYNC") {
+                flush_sami_para(mut p_active, p_stream, p_is_src, p_start, p_text, mut streams)
+                p_text = ""
+            } else if !is_close && ascii_eq_ci(tname, "P") {
+                flush_sami_para(mut p_active, p_stream, p_is_src, p_start, p_text, mut streams)
+                p_text = ""
+                if cur_sync is .Some(ms) {
+                    let cls_opt = extract_tag_attr(tattrs, "Class")
+                    let id_opt = extract_tag_attr(tattrs, "ID")
+                    let is_src = id_opt is .Some(idv) && ascii_eq_ci(idv, "Source")
+                    let sidx_opt: Option<u64> = match cls_opt {
+                        .Some(cls) => match sami_find_stream(streams.view_of(), cls) {
+                            .Some(idx) => .Some(idx)
+                            .None => if streams.len() < SAMI_MAX_STREAMS {
+                                let idx = streams.len()
+                                streams.push(SamiStreamDef {
+                                    class_name: cls, css_body: "", lang: .None, friendly_name: .None
+                                    cues: [], sources: []
+                                })
+                                .Some(idx)
+                            } else { .None }
+                        }
+                        .None => {
+                            if streams.is_empty() {
+                                streams.push(SamiStreamDef {
+                                    class_name: "", css_body: "", lang: .None, friendly_name: .None
+                                    cues: [], sources: []
+                                })
+                            }
+                            .Some(0u64)
+                        }
+                    }
+                    if sidx_opt is .Some(sidx) {
+                        p_active = true
+                        p_stream = sidx
+                        p_is_src = is_src
+                        p_start = ms
+                    }
+                }
+            } else if is_close && ascii_eq_ci(tname, "P") {
+                flush_sami_para(mut p_active, p_stream, p_is_src, p_start, p_text, mut streams)
+                p_text = ""
+            } else if p_active {
+                if p_text.len() + raw_tag.len() + 2u64 <= SAMI_MAX_SAMPLE_BYTES {
+                    std.text.push_byte(mut p_text, 60u8)
+                    p_text.push(raw_tag)
+                    std.text.push_byte(mut p_text, 62u8)
+                }
+            }
+        } else {
+            let next_lt = match find_byte_from(text, 60u8, pos) {
+                .Some(p) => if p < be { p } else { be }
+                .None => be
+            }
+            if p_active && p_text.len() < SAMI_MAX_SAMPLE_BYTES {
+                let rem = SAMI_MAX_SAMPLE_BYTES - p_text.len()
+                let chunk_len = next_lt - pos
+                let take = if chunk_len < rem { chunk_len } else { rem }
+                let end = text.floor_char_boundary(pos + take)
+                if end > pos { p_text.push(text[pos..end]) }
+            }
+            pos = next_lt
+        }
+    }
+    flush_sami_para(mut p_active, p_stream, p_is_src, p_start, p_text, mut streams)
+    let non_empty: Vec<SamiStreamDef> = []
+    for i in 0u64..streams.len() {
+        if !streams[i].cues.is_empty() {
+            let s = streams[i].clone()
+            let cs = move s.cues
+            let ss = move s.sources
+            sort_cues_insertion(mut cs)
+            sort_cues_insertion(mut ss)
+            let last_ms = cs[cs.len() - 1u64].start_ms
+            if last_ms > max_sync { max_sync = last_ms }
+            non_empty.push(SamiStreamDef {
+                class_name: s.class_name, css_body: s.css_body
+                lang: move s.lang, friendly_name: move s.friendly_name
+                cues: move cs, sources: move ss
+            })
+        }
+    }
+    if non_empty.is_empty() { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    .Ok(ParsedSami {
+        base_p_style: base_p, source_style: src_style
+        styles: move styles, streams: move non_empty, duration_ms: max_sync
+    })
+}
+
+priv fn encode_sami_stylelist_blob(styles: [SamiStyleDef]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(styles.len().to_u32())
+    for i in 0u64..styles.len() {
+        let units = win32_rt_base.utf8_to_utf16_units(styles[i].friendly_name)
+        let cb = ((units.len() + 1u64) * 2u64).to_u32()
+        buf.push_u32_le(cb)
+        for j in 0u64..units.len() { buf.push_u16_le(units[j]) }
+        buf.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn format_sami_sample(
+    parsed: ParsedSami,
+    stream_idx: u64,
+    cue_idx: u64,
+    selected_style: Option<u64>,
+) -> Vec<u8> {
+    let stream = parsed.streams[stream_idx].clone()
+    let cue = stream.cues[cue_idx].clone()
+    let sel_css: str = match selected_style {
+        .Some(idx) => if idx < parsed.styles.len() { parsed.styles[idx].css_body.clone() } else { "" }
+        .None => ""
+    }
+    let out: str = ""
+    let si = stream.sources.len()
+    while si > 0u64 {
+        si -= 1u64
+        if stream.sources[si].start_ms <= cue.start_ms {
+            out.push("<P STYLE=\"")
+            out.push(parsed.base_p_style)
+            std.text.push_byte(mut out, 32u8)
+            out.push(stream.css_body)
+            std.text.push_byte(mut out, 32u8)
+            out.push(parsed.source_style)
+            out.push("\">")
+            out.push(stream.sources[si].text)
+            out.push("</P>")
+            break
+        }
+    }
+    out.push("<P STYLE=\"")
+    out.push(parsed.base_p_style)
+    std.text.push_byte(mut out, 32u8)
+    out.push(stream.css_body)
+    std.text.push_byte(mut out, 32u8)
+    out.push(sel_css)
+    out.push("\">")
+    out.push(cue.text)
+    out.push("</P>")
+    let raw = std.bytes.of_str(out)
+    let cap = if raw.len() >= SAMI_MAX_SAMPLE_BYTES { SAMI_MAX_SAMPLE_BYTES - 1u64 } else { raw.len() }
+    let res: Vec<u8> = Vec.with_capacity(cap + 1u64)
+    for i in 0u64..cap { res.push(raw[i]) }
+    res.push(0u8)
+    res
+}

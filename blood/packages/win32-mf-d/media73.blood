@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/media73.rs (Apple Silicon Port Factory;
+// retail-verified mf.dll -> mfcore.dll 10.0.26100.9818 helpers).
+
+/// `MFReadSequencerSegmentOffset`, `CopyPropertyStore`, `ExtractPropVariant`,
+/// `AppendPropVariant`, and `ConvertPropVariant`.
+namespace win32_mf_d
+
+priv const MAX_PROPVARIANT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_VECTOR_ELEMS: u64 = 65_536u64
+
+priv fn m73_bytes_u16(pv: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(pv, off)
+}
+
+priv fn m73_bytes_u32(pv: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(pv, off)
+}
+
+priv fn m73_bytes_u64(pv: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(pv, off)
+}
+
+priv fn m73_var_type_size(vt: u16) -> Result<u32, i32> {
+    let is_vec = (vt & VT_VECTOR) != 0u16
+    match vt & VT_TYPEMASK {
+        0u16 | 1u16 => .Ok(0u32)
+        16u16 | 17u16 => .Ok(1u32)
+        2u16 | 11u16 | 18u16 => .Ok(2u32)
+        3u16 | 4u16 | 10u16 | 19u16 | 22u16 | 23u16 => .Ok(4u32)
+        5u16 | 6u16 | 7u16 | 8u16 | 9u16 | 13u16 | 20u16 | 21u16 | 30u16 | 31u16 | 64u16 => .Ok(8u32)
+        65u16 => .Ok(16u32)
+        72u16 => .Ok(if is_vec { 16u32 } else { 8u32 })
+        _ => .Err(MF_E_PROPERTY_TYPE_NOT_ALLOWED)
+    }
+}
+
+priv fn m73_validate_owned_scalar(
+    state: MfDState,
+    pv: [u8],
+    owner_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let vt = m73_bytes_u16(pv, 0u64)
+    if (vt & VT_TYPEMASK) != vt { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    if m73_var_type_size(vt) is .Err(hr) { return hr }
+    let off = if vt == VT_BLOB { 16u64 } else { 8u64 }
+    let addr = m73_bytes_u64(pv, off)
+    if addr == 0u64 {
+        return if vt == VT_BLOB && m73_bytes_u32(pv, 8u64) != 0u32 { E_POINTER } else { S_OK }
+    }
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        return match com_method_hr(addr, 2u64) { .Ok(_) => S_OK, .Err(hr) => hr }
+    }
+    if vt == VT_BSTR {
+        let .Some(start) = checked_sub64(addr, 4u64) else { return E_POINTER }
+        let .Some(size) = heap_block_size(state, start) else { return E_INVALIDARG }
+        if size < 6u64 || size > MAX_PROPVARIANT_BYTES + 6u64 || !readable_range(start, size) {
+            return E_INVALIDARG
+        }
+        let n = port_guest_mem.GuestMemSys.rd_u32(start).to_u64()
+        if (n % 2u64) != 0u64 || n > size - 6u64 || port_guest_mem.GuestMemSys.rd_u16(addr + n) != 0u16 {
+            return E_INVALIDARG
+        }
+        if spans_overlap(start, size, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
+        return S_OK
+    }
+    if vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_BLOB || vt == VT_CLSID {
+        let .Some(size) = task_extent(state, addr) else { return E_INVALIDARG }
+        if size > MAX_PROPVARIANT_BYTES { return E_INVALIDARG }
+        if vt == VT_LPSTR {
+            if read_terminated_ansi_bytes(addr, size, E_POINTER) is .Err(_) { return E_POINTER }
+        } else if vt == VT_LPWSTR {
+            if read_terminated_wide_units(addr, size / 2u64, E_POINTER) is .Err(_) { return E_POINTER }
+        } else if vt == VT_CLSID {
+            if size < GUID_SIZE { return E_INVALIDARG }
+        } else if vt == VT_BLOB {
+            if m73_bytes_u32(pv, 8u64).to_u64() > size { return E_INVALIDARG }
+        }
+        if spans_overlap(addr, size, owner_va, PROPVARIANT_SIZE) { return E_INVALIDARG }
+    }
+    S_OK
+}
+
+priv fn m73_read_wide(ptr: u64) -> Result<Vec<u16>, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    read_terminated_wide_units(ptr, MAX_PROPVARIANT_BYTES / 2u64, E_POINTER)
+}
+
+priv fn m73_read_ansi(ptr: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    read_terminated_ansi_bytes(ptr, MAX_PROPVARIANT_BYTES, E_POINTER)
+}
+
+priv fn m73_invoke0(mut state: MfDState, obj: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let fn_va = match com_method_hr(obj, slot) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    .Ok(invoke_target(mut state, fn_va, [obj]) ?? 0u64)
+}
+
+priv fn m73_invoke_hr(mut state: MfDState, obj: u64, slot: u64, a1: u64, a2: u64, n: u64) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let fn_va = match com_method_hr(obj, slot) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    let raw = if n == 1u64 {
+        invoke_target(mut state, fn_va, [obj, a1])
+    } else {
+        invoke_target(mut state, fn_va, [obj, a1, a2])
+    }
+    let .Some(r) = raw else { return .Err(E_NOTIMPL) }
+    .Ok((r & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+// ---------------------------------------------------------------------------
+// 1. MFReadSequencerSegmentOffset
+// ---------------------------------------------------------------------------
+
+priv fn mf_read_sequencer_segment_offset(
+    mut state: MfDState,
+    pvar_va: u64,
+    pdw_id: u64,
+    phns_offset: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pvar_va == 0u64 || !readable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let pv = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
+    let vt = m73_bytes_u16(pv.view_of(), 0u64)
+    let punk = m73_bytes_u64(pv.view_of(), 8u64)
+    if vt != VT_UNKNOWN || punk == 0u64 { return E_INVALIDARG }
+    let (id, offset) = match own_segment_offset(state, punk) {
+        .Some(pair) => pair
+        .None => {
+            let sc = priv_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return E_OUTOFMEMORY }
+            guest_write_guid_raw(sc, CLSID_SEGMENT_OFFSET)
+            let qres = m73_invoke_hr(mut state, punk, 0u64, sc, sc + 16u64, 2u64)
+            let seg_obj = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            priv_free(mut state, sc)
+            let hr = match qres { .Ok(h) => h, .Err(e) => return e }
+            if hr < 0i32 { return hr }
+            if seg_obj == 0u64 || !readable_range(seg_obj, 0x20u64) {
+                if seg_obj != 0u64 { let _ = m73_invoke0(mut state, seg_obj, 2u64) }
+                return E_POINTER
+            }
+            let ob = guest_read_bytes_raw(seg_obj, 0x20u64)
+            let _ = m73_invoke0(mut state, seg_obj, 2u64)
+            (m73_bytes_u32(ob.view_of(), 0x10u64), m73_bytes_u64(ob.view_of(), 0x18u64).cast_signed())
+        }
+    }
+    if (pdw_id != 0u64 && phns_offset != 0u64 && spans_overlap(pdw_id, 4u64, phns_offset, 8u64))
+        || (pdw_id != 0u64 && !writable_range(pdw_id, 4u64))
+        || (phns_offset != 0u64 && !writable_range(phns_offset, 8u64))
+    {
+        return E_POINTER
+    }
+    if pdw_id != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pdw_id, id) }
+    if phns_offset != 0u64 { port_guest_mem.GuestMemSys.wr_u64(phns_offset, offset.cast_unsigned()) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 2. CopyPropertyStore
+// ---------------------------------------------------------------------------
+
+priv fn mf_copy_property_store(
+    mut state: MfDState,
+    guid_format_id: u64,
+    p_dest: u64,
+    p_src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if p_src == 0u64 || p_dest == 0u64 { return E_INVALIDARG }
+    let filter_guid = match read_guest_guid(guid_format_id) { .Ok(g) => g, .Err(hr) => return hr }
+    let sc = priv_alloc_zero(mut state, 80u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    // [0..4] count, [8..28] key, [32..56] pv, [56..80] owned copy
+    let cnt_res = m73_invoke_hr(mut state, p_src, 3u64, sc, 0u64, 1u64)
+    let count = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let cnt_hr = match cnt_res { .Ok(h) => h, .Err(e) => { priv_free(mut state, sc); return e } }
+    if cnt_hr < 0i32 { priv_free(mut state, sc); return cnt_hr }
+    if count.to_u64() > MAX_VECTOR_ELEMS { priv_free(mut state, sc); return E_INVALIDARG }
+    let copy_all = filter_guid == GUID_ZERO
+    let key_va = sc + 8u64
+    let pv_va = sc + 32u64
+    let owned_va = sc + 56u64
+    for i in 0u64..count.to_u64() {
+        let _ = guest_zero(key_va, PROPERTYKEY_SIZE)
+        let khr = match m73_invoke_hr(mut state, p_src, 4u64, i, key_va, 2u64) {
+            .Ok(h) => h, .Err(e) => { priv_free(mut state, sc); return e }
+        }
+        if khr < 0i32 { priv_free(mut state, sc); return khr }
+        if !copy_all && guest_read_guid_raw(key_va) != filter_guid { continue }
+        let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+        let ghr = match m73_invoke_hr(mut state, p_src, 5u64, key_va, pv_va, 2u64) {
+            .Ok(h) => h, .Err(e) => { priv_free(mut state, sc); return e }
+        }
+        if ghr < 0i32 { priv_free(mut state, sc); return ghr }
+        let pv_bytes = guest_read_bytes_raw(pv_va, PROPVARIANT_SIZE)
+        let vhr = m73_validate_owned_scalar(state, pv_bytes.view_of(), pv_va)
+        if vhr < 0i32 { priv_free(mut state, sc); return vhr }
+        guest_write_bytes_raw(owned_va, pv_bytes.view_of())
+        let set_hr = match m73_invoke_hr(mut state, p_dest, 6u64, key_va, pv_va, 2u64) {
+            .Ok(h) => h, .Err(e) => e
+        }
+        let _ = prop_variant_clear_guest(mut state, owned_va)
+        if set_hr < 0i32 && set_hr != MF_E_PROPERTY_READ_ONLY {
+            priv_free(mut state, sc)
+            return set_hr
+        }
+    }
+    priv_free(mut state, sc)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. ExtractPropVariant
+// ---------------------------------------------------------------------------
+
+priv fn mf_extract_prop_variant(
+    mut state: MfDState,
+    pvar_va: u64,
+    p_data: u64,
+    pcb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pvar_va == 0u64 || pcb_data == 0u64
+        || !readable_range(pvar_va, PROPVARIANT_SIZE) || !writable_range(pcb_data, 4u64)
+    {
+        return E_POINTER
+    }
+    let pv = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
+    let vt = m73_bytes_u16(pv.view_of(), 0u64)
+    if (vt & VT_VECTOR) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    if vt == VT_EMPTY { return MF_E_PROPERTY_EMPTY }
+    if (vt & VT_TYPEMASK) != vt || vt == VT_VARIANT { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    let base = vt & VT_TYPEMASK
+    let wide_cache: Vec<u16> = []
+    let ansi_cache: Vec<u8> = []
+    let needed: u32 = if base == VT_BSTR || base == VT_LPWSTR {
+        let u = match m73_read_wide(m73_bytes_u64(pv.view_of(), 8u64)) { .Ok(v) => v, .Err(hr) => return hr }
+        let .Some(wn) = checked_add64(u.len(), 1u64) else { return E_INVALIDARG }
+        let .Some(b) = checked_mul64(wn, 2u64) else { return E_INVALIDARG }
+        if b > std.u32.MAX.to_u64() { return E_INVALIDARG }
+        wide_cache = move u
+        b.to_u32()
+    } else if base == VT_LPSTR {
+        let b = match m73_read_ansi(m73_bytes_u64(pv.view_of(), 8u64)) { .Ok(v) => v, .Err(hr) => return hr }
+        let .Some(len) = checked_add64(b.len(), 1u64) else { return E_INVALIDARG }
+        if len > std.u32.MAX.to_u64() { return E_INVALIDARG }
+        ansi_cache = move b
+        len.to_u32()
+    } else if base == VT_BLOB {
+        m73_bytes_u32(pv.view_of(), 8u64)
+    } else if base == VT_CLSID {
+        GUID_SIZE.to_u32()
+    } else {
+        match m73_var_type_size(vt) { .Ok(sz) => sz, .Err(hr) => return hr }
+    }
+    let supplied = port_guest_mem.GuestMemSys.rd_u32(pcb_data)
+    if needed > supplied {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+        return MF_E_BUFFERTOOSMALL
+    }
+    if needed == 0u32 && vt >= 2u16 { return E_INVALIDARG }
+    let out_sz: u64 = if base == VT_BOOL && supplied == 4u32 { 4u64 } else { needed.to_u64() }
+    if spans_overlap(p_data, out_sz, pcb_data, 4u64) { return E_POINTER }
+    if base == VT_EMPTY || base == VT_NULL {
+        port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+        return S_OK
+    }
+    if base == VT_BOOL {
+        let raw_b = m73_bytes_u16(pv.view_of(), 8u64)
+        if supplied == 2u32 {
+            if p_data == 0u64 || !writable_range(p_data, 2u64) { return E_POINTER }
+            port_guest_mem.GuestMemSys.wr_u16(p_data, raw_b)
+        } else if supplied == 4u32 {
+            if p_data == 0u64 || !writable_range(p_data, 4u64) { return E_POINTER }
+            let wb: u32 = if raw_b == VARIANT_TRUE { 1u32 } else { 0u32 }
+            port_guest_mem.GuestMemSys.wr_u32(p_data, wb)
+        } else {
+            return E_UNEXPECTED
+        }
+    } else if base == VT_BSTR || base == VT_LPWSTR {
+        if p_data == 0u64 || !writable_range(p_data, needed.to_u64()) { return E_POINTER }
+        for i in 0u64..wide_cache.len() {
+            port_guest_mem.GuestMemSys.wr_u16(p_data + i * 2u64, wide_cache[i])
+        }
+        port_guest_mem.GuestMemSys.wr_u16(p_data + wide_cache.len() * 2u64, 0u16)
+    } else if base == VT_LPSTR {
+        if p_data == 0u64 || !writable_range(p_data, needed.to_u64()) { return E_POINTER }
+        guest_write_bytes_raw(p_data, ansi_cache.view_of())
+        port_guest_mem.GuestMemSys.wr_u8(p_data + ansi_cache.len(), 0u8)
+    } else if base == VT_BLOB {
+        let len = needed.to_u64()
+        if len > MAX_PROPVARIANT_BYTES { return E_INVALIDARG }
+        let bptr = m73_bytes_u64(pv.view_of(), 16u64)
+        if bptr == 0u64 || p_data == 0u64 || !readable_range(bptr, len) || !writable_range(p_data, len) {
+            return E_POINTER
+        }
+        let raw = guest_read_bytes_raw(bptr, len)
+        guest_write_bytes_raw(p_data, raw.view_of())
+    } else if base == VT_CLSID {
+        let gptr = m73_bytes_u64(pv.view_of(), 8u64)
+        if gptr == 0u64 || p_data == 0u64 || !readable_range(gptr, GUID_SIZE) || !writable_range(p_data, GUID_SIZE) {
+            return E_POINTER
+        }
+        let raw = guest_read_bytes_raw(gptr, GUID_SIZE)
+        guest_write_bytes_raw(p_data, raw.view_of())
+    } else if base == VT_UNKNOWN || base == VT_DISPATCH {
+        if p_data == 0u64 || !writable_range(p_data, 8u64) { return E_POINTER }
+        let obj = m73_bytes_u64(pv.view_of(), 8u64)
+        if obj != 0u64 {
+            if m73_invoke0(mut state, obj, 1u64) is .Err(hr) { return hr }
+        }
+        if !writable_range(pcb_data, 4u64) || !writable_range(p_data, 8u64) {
+            if obj != 0u64 { let _ = m73_invoke0(mut state, obj, 2u64) }
+            return E_POINTER
+        }
+        port_guest_mem.GuestMemSys.wr_u64(p_data, obj)
+    } else {
+        let len = needed.to_u64()
+        if p_data == 0u64 || !writable_range(p_data, len) { return E_POINTER }
+        for i in 0u64..len {
+            port_guest_mem.GuestMemSys.wr_u8(p_data + i, pv[8u64 + i])
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pcb_data, needed)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4. AppendPropVariant
+// ---------------------------------------------------------------------------
+
+priv fn m73_free_vec_elem(mut state: MfDState, base: u16, slot_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if base == VT_BSTR {
+        bstr_free_va(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va))
+    } else if base == VT_LPSTR || base == VT_LPWSTR {
+        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va))
+    } else if base == VT_BLOB {
+        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(slot_va + 8u64))
+    } else if base == VT_UNKNOWN || base == VT_DISPATCH {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+        if obj != 0u64 { let _ = m73_invoke0(mut state, obj, 2u64) }
+    } else if base == VT_VARIANT {
+        let _ = prop_variant_clear_guest(mut state, slot_va)
+    }
+}
+
+priv fn m73_clone_elem(
+    mut state: MfDState,
+    base: u16,
+    elem_size: u64,
+    src_is_vec: bool,
+    src_bytes: [u8],
+    src_off: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if base == VT_BSTR {
+        let sp = m73_bytes_u64(src_bytes, src_off)
+        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        let u = match m73_read_wide(sp) { .Ok(v) => v, .Err(hr) => return hr }
+        let b = match bstr_alloc_units(mut state, u.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+        port_guest_mem.GuestMemSys.wr_u64(dst_va, b)
+        return S_OK
+    }
+    if base == VT_LPWSTR {
+        let sp = m73_bytes_u64(src_bytes, src_off)
+        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        let u = match m73_read_wide(sp) { .Ok(v) => v, .Err(hr) => return hr }
+        let c = match alloc_cotask_wide_units(mut state, u.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+        port_guest_mem.GuestMemSys.wr_u64(dst_va, c)
+        return S_OK
+    }
+    if base == VT_LPSTR {
+        let sp = m73_bytes_u64(src_bytes, src_off)
+        if sp == 0u64 { port_guest_mem.GuestMemSys.wr_u64(dst_va, 0u64); return S_OK }
+        let b = match m73_read_ansi(sp) { .Ok(v) => v, .Err(hr) => return hr }
+        let c = match alloc_cotask_ansi(mut state, b.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+        port_guest_mem.GuestMemSys.wr_u64(dst_va, c)
+        return S_OK
+    }
+    if base == VT_BLOB {
+        let cb = m73_bytes_u32(src_bytes, src_off)
+        let dp = m73_bytes_u64(src_bytes, src_off + 8u64)
+        let len = cb.to_u64()
+        if len > MAX_PROPVARIANT_BYTES { return E_INVALIDARG }
+        if len > 0u64 && (dp == 0u64 || !readable_range(dp, len)) { return E_POINTER }
+        let copy = task_alloc(mut state, len)
+        if copy == 0u64 { return E_OUTOFMEMORY }
+        if len > 0u64 {
+            let raw = guest_read_bytes_raw(dp, len)
+            guest_write_bytes_raw(copy, raw.view_of())
+        }
+        port_guest_mem.GuestMemSys.wr_u32(dst_va, cb)
+        port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, copy)
+        return S_OK
+    }
+    if base == VT_CLSID {
+        if src_is_vec {
+            for i in 0u64..GUID_SIZE {
+                port_guest_mem.GuestMemSys.wr_u8(dst_va + i, src_bytes[src_off + i])
+            }
+        } else {
+            let gp = m73_bytes_u64(src_bytes, src_off)
+            if gp == 0u64 || !readable_range(gp, GUID_SIZE) { return E_POINTER }
+            let raw = guest_read_bytes_raw(gp, GUID_SIZE)
+            guest_write_bytes_raw(dst_va, raw.view_of())
+        }
+        return S_OK
+    }
+    if base == VT_UNKNOWN || base == VT_DISPATCH {
+        let obj = m73_bytes_u64(src_bytes, src_off)
+        if obj != 0u64 {
+            if m73_invoke0(mut state, obj, 1u64) is .Err(hr) { return hr }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(dst_va, obj)
+        return S_OK
+    }
+    for i in 0u64..elem_size {
+        port_guest_mem.GuestMemSys.wr_u8(dst_va + i, src_bytes[src_off + i])
+    }
+    S_OK
+}
+
+priv fn m73_is_nested_vec_base(base: u16) -> bool {
+    base == VT_BSTR || base == VT_LPSTR || base == VT_LPWSTR
+        || base == VT_UNKNOWN || base == VT_DISPATCH || base == VT_BLOB
+}
+
+priv fn mf_append_prop_variant(
+    mut state: MfDState,
+    pvar_dest: u64,
+    pvar_src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pvar_dest == 0u64 || pvar_src == 0u64
+        || spans_overlap(pvar_dest, PROPVARIANT_SIZE, pvar_src, PROPVARIANT_SIZE)
+        || !writable_range(pvar_dest, PROPVARIANT_SIZE)
+        || !readable_range(pvar_src, PROPVARIANT_SIZE)
+    {
+        return E_POINTER
+    }
+    let dst_pv = guest_read_bytes_raw(pvar_dest, PROPVARIANT_SIZE)
+    let src_pv = guest_read_bytes_raw(pvar_src, PROPVARIANT_SIZE)
+    let vt_dst = m73_bytes_u16(dst_pv.view_of(), 0u64)
+    let vt_src = m73_bytes_u16(src_pv.view_of(), 0u64)
+    let base_dst = vt_dst & VT_TYPEMASK
+    let base_src = vt_src & VT_TYPEMASK
+    if vt_src != VT_EMPTY && vt_dst != VT_EMPTY && base_src != base_dst {
+        return MF_E_PROPERTY_TYPE_NOT_SUPPORTED
+    }
+    if base_dst == VT_DECIMAL || base_src == VT_DECIMAL { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    let mask = VT_VECTOR | VT_TYPEMASK
+    if (vt_dst & (0xFFFFu16 ^ mask)) != 0u16 || (vt_src & (0xFFFFu16 ^ mask)) != 0u16 {
+        return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+    }
+    if vt_src == VT_EMPTY { return S_OK }
+    let dst_is_vec = (vt_dst & VT_VECTOR) != 0u16
+    let src_is_vec = (vt_src & VT_VECTOR) != 0u16
+    let c_dst: u32 = if vt_dst == VT_EMPTY { 0u32 } else if dst_is_vec { m73_bytes_u32(dst_pv.view_of(), 8u64) } else { 1u32 }
+    let c_src: u32 = if src_is_vec { m73_bytes_u32(src_pv.view_of(), 8u64) } else { 1u32 }
+    let elem_size: u64 = match m73_var_type_size(base_src | VT_VECTOR) {
+        .Ok(sz) => if sz > 0u32 { sz.to_u64() } else { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        .Err(hr) => return hr
+    }
+    let dst_elems_ptr = m73_bytes_u64(dst_pv.view_of(), 16u64)
+    let src_elems_ptr = m73_bytes_u64(src_pv.view_of(), 16u64)
+    if ((dst_is_vec || src_is_vec) && m73_is_nested_vec_base(base_src)) || (base_src == VT_BLOB && c_dst != 0u32) {
+        return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+    }
+    if !dst_is_vec {
+        let vhr = m73_validate_owned_scalar(state, dst_pv.view_of(), pvar_dest)
+        if vhr < 0i32 { return vhr }
+    } else if c_dst == 0u32 && dst_elems_ptr != 0u64 {
+        return E_INVALIDARG
+    }
+    if c_dst == 0u32 && c_src == 1u32 {
+        let out_va = priv_alloc_zero(mut state, PROPVARIANT_SIZE)
+        if out_va == 0u64 { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.wr_u16(out_va, base_src)
+        let hr = if base_src == VT_CLSID {
+            let gbytes = if src_is_vec {
+                if src_elems_ptr == 0u64 || !readable_range(src_elems_ptr, GUID_SIZE) {
+                    priv_free(mut state, out_va); return E_POINTER
+                }
+                guest_read_bytes_raw(src_elems_ptr, GUID_SIZE)
+            } else {
+                let gp = m73_bytes_u64(src_pv.view_of(), 8u64)
+                if gp == 0u64 || !readable_range(gp, GUID_SIZE) {
+                    priv_free(mut state, out_va); return E_POINTER
+                }
+                guest_read_bytes_raw(gp, GUID_SIZE)
+            }
+            let copy = task_alloc(mut state, GUID_SIZE)
+            if copy == 0u64 { priv_free(mut state, out_va); return E_OUTOFMEMORY }
+            guest_write_bytes_raw(copy, gbytes.view_of())
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, copy)
+            S_OK
+        } else if src_is_vec {
+            if src_elems_ptr == 0u64 || !readable_range(src_elems_ptr, elem_size) {
+                priv_free(mut state, out_va); return E_POINTER
+            }
+            let se = guest_read_bytes_raw(src_elems_ptr, elem_size)
+            m73_clone_elem(mut state, base_src, elem_size, true, se.view_of(), 0u64, out_va + 8u64)
+        } else {
+            m73_clone_elem(mut state, base_src, elem_size, false, src_pv.view_of(), 8u64, out_va + 8u64)
+        }
+        if hr < 0i32 { priv_free(mut state, out_va); return hr }
+        if !writable_range(pvar_dest, PROPVARIANT_SIZE) {
+            let _ = prop_variant_clear_guest(mut state, out_va)
+            priv_free(mut state, out_va)
+            return E_POINTER
+        }
+        let final_pv = guest_read_bytes_raw(out_va, PROPVARIANT_SIZE)
+        priv_free(mut state, out_va)
+        guest_write_bytes_raw(pvar_dest, final_pv.view_of())
+        return S_OK
+    }
+    if c_dst == 0u32 && c_src == 0u32 { return S_OK }
+    let .Ok(total) = (try std.u32.checked_add(c_dst, c_src)) else { return INTSAFE_E_ARITHMETIC_OVERFLOW }
+    let total_bytes = sat_mul64(total.to_u64(), elem_size)
+    if total_bytes > std.u32.MAX.to_u64() || total.to_u64() > MAX_VECTOR_ELEMS || total_bytes > MAX_PROPVARIANT_BYTES {
+        return INTSAFE_E_ARITHMETIC_OVERFLOW
+    }
+    let dst_bytes = c_dst.to_u64() * elem_size
+    let src_bytes = c_src.to_u64() * elem_size
+    if dst_is_vec && c_dst > 0u32 {
+        let .Some(sz) = task_extent(state, dst_elems_ptr) else { return E_INVALIDARG }
+        if sz < dst_bytes
+            || spans_overlap(dst_elems_ptr, sz, pvar_dest, PROPVARIANT_SIZE)
+            || spans_overlap(dst_elems_ptr, sz, pvar_src, PROPVARIANT_SIZE)
+            || (src_is_vec && spans_overlap(dst_elems_ptr, sz, src_elems_ptr, src_bytes))
+        {
+            return E_INVALIDARG
+        }
+    }
+    if src_is_vec && c_src > 0u32 && (src_elems_ptr == 0u64 || !readable_range(src_elems_ptr, src_bytes)) {
+        return E_POINTER
+    }
+    if !dst_is_vec && c_dst == 1u32 && base_dst == VT_CLSID {
+        let og = m73_bytes_u64(dst_pv.view_of(), 8u64)
+        if og == 0u64 || !readable_range(og, GUID_SIZE) { return E_POINTER }
+    }
+    let src_snap: Vec<u8> = if src_is_vec && src_bytes > 0u64 {
+        guest_read_bytes_raw(src_elems_ptr, src_bytes)
+    } else {
+        []
+    }
+    let new_buf = task_alloc(mut state, total_bytes)
+    if new_buf == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_zero(new_buf, total_bytes)
+    let cloned: u64 = 0u64
+    for i in 0u64..c_src.to_u64() {
+        let dst_slot = new_buf + (c_dst.to_u64() + i) * elem_size
+        let hr = if src_is_vec {
+            m73_clone_elem(mut state, base_src, elem_size, true, src_snap.view_of(), i * elem_size, dst_slot)
+        } else {
+            m73_clone_elem(mut state, base_src, elem_size, false, src_pv.view_of(), 8u64, dst_slot)
+        }
+        if hr < 0i32 {
+            for j in 0u64..cloned { m73_free_vec_elem(mut state, base_src, new_buf + (c_dst.to_u64() + j) * elem_size) }
+            task_free(mut state, new_buf)
+            return hr
+        }
+        cloned += 1u64
+    }
+    let old_free: u64 = 0u64
+    if c_dst > 0u32 {
+        if dst_is_vec {
+            if !readable_range(dst_elems_ptr, dst_bytes) {
+                for j in 0u64..cloned { m73_free_vec_elem(mut state, base_src, new_buf + (c_dst.to_u64() + j) * elem_size) }
+                task_free(mut state, new_buf)
+                return E_POINTER
+            }
+            let dr = guest_read_bytes_raw(dst_elems_ptr, dst_bytes)
+            guest_write_bytes_raw(new_buf, dr.view_of())
+            old_free = dst_elems_ptr
+        } else if base_dst == VT_CLSID {
+            let og = m73_bytes_u64(dst_pv.view_of(), 8u64)
+            if !readable_range(og, GUID_SIZE) {
+                for j in 0u64..cloned { m73_free_vec_elem(mut state, base_src, new_buf + (c_dst.to_u64() + j) * elem_size) }
+                task_free(mut state, new_buf)
+                return E_POINTER
+            }
+            let gb = guest_read_bytes_raw(og, GUID_SIZE)
+            guest_write_bytes_raw(new_buf, gb.view_of())
+            old_free = og
+        } else {
+            for i in 0u64..elem_size {
+                port_guest_mem.GuestMemSys.wr_u8(new_buf + i, dst_pv[8u64 + i])
+            }
+        }
+    }
+    if !writable_range(pvar_dest, PROPVARIANT_SIZE) {
+        for j in 0u64..cloned { m73_free_vec_elem(mut state, base_src, new_buf + (c_dst.to_u64() + j) * elem_size) }
+        task_free(mut state, new_buf)
+        return E_POINTER
+    }
+    let _ = guest_zero(pvar_dest, PROPVARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(pvar_dest, VT_VECTOR | base_src)
+    port_guest_mem.GuestMemSys.wr_u32(pvar_dest + 8u64, total)
+    port_guest_mem.GuestMemSys.wr_u64(pvar_dest + 16u64, new_buf)
+    task_free(mut state, old_free)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 5. ConvertPropVariant
+// ---------------------------------------------------------------------------
+
+priv fn is_signed_int_vt(vt: u16) -> bool {
+    vt == VT_I1 || vt == VT_I2 || vt == VT_I4 || vt == VT_I8 || vt == VT_INT
+}
+
+priv fn is_unsigned_int_vt(vt: u16) -> bool {
+    vt == VT_UI1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UI8 || vt == VT_UINT
+}
+
+priv fn is_integer_vt(vt: u16) -> bool {
+    is_signed_int_vt(vt) || is_unsigned_int_vt(vt)
+}
+
+@overflow(wrap)
+priv fn scan_wrapped_dec(s: str, start_in: u64) -> Option<u64> {
+    let i = start_in
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    if i >= s.len() { return .None }
+    let neg = false
+    if s.byte(i) == 45u8 { neg = true; i += 1u64 }
+    else if s.byte(i) == 43u8 { i += 1u64 }
+    let ds = i
+    let acc: u64 = 0u64
+    while i < s.len() && is_ascii_digit(s.byte(i)) {
+        acc = acc * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    if i == ds { return .None }
+    .Some(if neg { 0u64 - acc } else { acc })
+}
+
+priv fn parse_mf_u64(s: str) -> u64 {
+    if scan_wrapped_dec(s, 0u64) is .Some(v) { return v }
+    let i: u64 = 0u64
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    if i < s.len() && s.byte(i) == 40u8 {
+        if scan_wrapped_dec(s, i + 1u64) is .Some(v) { return v }
+    }
+    0u64
+}
+
+priv fn parse_mf_f64(s: str) -> f64 {
+    let i: u64 = 0u64
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    let tok_start = i
+    if i >= s.len() { return 0.0 }
+    if s.byte(i) == 43u8 || s.byte(i) == 45u8 { i += 1u64 }
+    let saw_digit = false
+    while i < s.len() && is_ascii_digit(s.byte(i)) { saw_digit = true; i += 1u64 }
+    if i < s.len() && s.byte(i) == 46u8 {
+        i += 1u64
+        while i < s.len() && is_ascii_digit(s.byte(i)) { saw_digit = true; i += 1u64 }
+    }
+    if !saw_digit { return 0.0 }
+    let end_base = i
+    if i < s.len() && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        let j = i + 1u64
+        if j < s.len() && (s.byte(j) == 43u8 || s.byte(j) == 45u8) { j += 1u64 }
+        let es = j
+        while j < s.len() && is_ascii_digit(s.byte(j)) { j += 1u64 }
+        if j > es { i = j } else { i = end_base }
+    }
+    let tok = s[tok_start..i]
+    (try std.num.parse_f64(tok)).ok() ?? 0.0
+}
+
+priv fn write_pv_scalar_u64(pvar_va: u64, vt: u16, val: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !writable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(pvar_va, vt)
+    port_guest_mem.GuestMemSys.wr_u64(pvar_va + 8u64, val)
+    S_OK
+}
+
+priv fn mf_convert_prop_variant(
+    mut state: MfDState,
+    pvar_va: u64,
+    vt: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pvar_va == 0u64 || !writable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    if (vt & VT_TYPEMASK) != vt { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    let pv = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
+    let cur_vt = m73_bytes_u16(pv.view_of(), 0u64)
+    if (cur_vt & VT_VECTOR) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    let vhr = m73_validate_owned_scalar(state, pv.view_of(), pvar_va)
+    if vhr < 0i32 { return vhr }
+    if (cur_vt & VT_TYPEMASK) == vt { return S_OK }
+    if cur_vt == VT_UNKNOWN || cur_vt == VT_DISPATCH || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_VARIANT {
+        return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+    }
+    if MfDHost.variant_change_type(pvar_va, pvar_va, VARIANT_NOVALUEPROP, vt) is .Some(vct_hr) && vct_hr >= 0i32 {
+        return S_OK
+    }
+    if !readable_range(pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let pv2 = guest_read_bytes_raw(pvar_va, PROPVARIANT_SIZE)
+    let cv = m73_bytes_u16(pv2.view_of(), 0u64)
+    let raw = m73_bytes_u64(pv2.view_of(), 8u64)
+    if is_integer_vt(vt) {
+        if is_integer_vt(cv) { return write_pv_scalar_u64(pvar_va, vt, raw) }
+        if cv == VT_FILETIME {
+            return if vt == VT_I8 || vt == VT_UI8 { write_pv_scalar_u64(pvar_va, vt, raw) } else { MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        }
+        if cv == VT_BSTR || cv == VT_LPWSTR {
+            let u = match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+            if u.is_empty() { return prop_variant_clear_guest(mut state, pvar_va) }
+            let parsed = parse_mf_u64(decode_utf16_lossy(u.view_of()))
+            let chr = prop_variant_clear_guest(mut state, pvar_va)
+            if chr < 0i32 { return chr }
+            return write_pv_scalar_u64(pvar_va, vt, parsed)
+        }
+        return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+    }
+    if vt == VT_R4 || vt == VT_R8 {
+        if cv != VT_BSTR && cv != VT_LPWSTR { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        let u = match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+        let fv = parse_mf_f64(decode_utf16_lossy(u.view_of()))
+        let chr = prop_variant_clear_guest(mut state, pvar_va)
+        if chr < 0i32 { return chr }
+        if vt == VT_R4 {
+            return write_pv_scalar_u64(pvar_va, VT_R4, std.f32.to_bits(fv.to_f32()).to_u64())
+        }
+        return write_pv_scalar_u64(pvar_va, VT_R8, std.f64.to_bits(fv))
+    }
+    if vt == VT_BOOL {
+        if cv != VT_BSTR && cv != VT_LPWSTR { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        let u = match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+        let txt = decode_utf16_lossy(u.view_of())
+        let bval: u16 = if ascii_eq_ci(txt, "0") || ascii_eq_ci(txt, "off") || ascii_eq_ci(txt, "no")
+            || ascii_eq_ci(txt, "n") || ascii_eq_ci(txt, "false") || ascii_eq_ci(txt, "f")
+        {
+            VARIANT_FALSE
+        } else if ascii_eq_ci(txt, "1") || ascii_eq_ci(txt, "on") || ascii_eq_ci(txt, "yes")
+            || ascii_eq_ci(txt, "y") || ascii_eq_ci(txt, "true") || ascii_eq_ci(txt, "t")
+        {
+            VARIANT_TRUE
+        } else {
+            return E_INVALIDARG
+        }
+        let chr = prop_variant_clear_guest(mut state, pvar_va)
+        if chr < 0i32 { return chr }
+        return write_pv_scalar_u64(pvar_va, VT_BOOL, bval.to_u64())
+    }
+    if vt == VT_LPWSTR {
+        let units: Vec<u16> = if cv == VT_BSTR {
+            match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+        } else if cv == VT_BLOB {
+            let cb = m73_bytes_u32(pv2.view_of(), 8u64).to_u64()
+            let bp = m73_bytes_u64(pv2.view_of(), 16u64)
+            if cb < 2u64 || cb > MAX_PROPVARIANT_BYTES || bp == 0u64 { return E_INVALIDARG }
+            if !readable_range(bp, cb) { return E_POINTER }
+            let br = guest_read_bytes_raw(bp, cb)
+            let parsed: Vec<u16> = []
+            let found_nul = for i in 0u64..(cb / 2u64) {
+                let ch = std.bytes.load_u16_le(br.view_of(), i * 2u64)
+                if ch == 0u16 { break true }
+                parsed.push(ch)
+            } else { false }
+            if !found_nul { return E_INVALIDARG }
+            parsed
+        } else if cv == VT_I1 || cv == VT_UI1 {
+            let ch = (raw & 0xFFu64).to_u16()
+            if ch == 0u16 { [] } else { [ch] }
+        } else if cv == VT_I2 || cv == VT_UI2 || cv == VT_I4 || cv == VT_INT
+            || cv == VT_UI4 || cv == VT_UINT || cv == VT_I8 || cv == VT_UI8
+        {
+            let s: str = ""
+            if cv == VT_I2 {
+                let v = (raw & 0xFFFFu64).to_i64()
+                std.text.push_i64(mut s, if v >= 32768i64 { v - 65536i64 } else { v })
+            }
+            else if cv == VT_UI2 { std.text.push_u64(mut s, raw & 0xFFFFu64) }
+            else if cv == VT_I4 || cv == VT_INT { std.text.push_i64(mut s, (raw & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()) }
+            else if cv == VT_UI4 || cv == VT_UINT { std.text.push_u64(mut s, raw & 0xFFFF_FFFFu64) }
+            else if cv == VT_I8 { std.text.push_i64(mut s, raw.cast_signed()) }
+            else { std.text.push_u64(mut s, raw) }
+            win32_rt_base.utf8_to_utf16_units(s)
+        } else {
+            return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+        }
+        let copy = match alloc_cotask_wide_units(mut state, units.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+        let chr = prop_variant_clear_guest(mut state, pvar_va)
+        if chr < 0i32 { task_free(mut state, copy); return chr }
+        let whr = write_pv_scalar_u64(pvar_va, VT_LPWSTR, copy)
+        if whr < 0i32 { task_free(mut state, copy) }
+        return whr
+    }
+    if vt == VT_FILETIME {
+        return if cv == VT_I8 || cv == VT_UI8 { write_pv_scalar_u64(pvar_va, VT_FILETIME, raw) } else { MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    }
+    if vt == VT_BLOB {
+        if cv != VT_LPWSTR { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        let u = match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+        let .Some(wn) = checked_add64(u.len(), 1u64) else { return E_OUTOFMEMORY }
+        let .Some(bl) = checked_mul64(wn, 2u64) else { return E_OUTOFMEMORY }
+        if bl > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+        let blob = task_alloc(mut state, bl)
+        if blob == 0u64 { return E_OUTOFMEMORY }
+        for i in 0u64..u.len() { port_guest_mem.GuestMemSys.wr_u16(blob + i * 2u64, u[i]) }
+        port_guest_mem.GuestMemSys.wr_u16(blob + u.len() * 2u64, 0u16)
+        let chr = prop_variant_clear_guest(mut state, pvar_va)
+        if chr < 0i32 { task_free(mut state, blob); return chr }
+        if !writable_range(pvar_va, PROPVARIANT_SIZE) { task_free(mut state, blob); return E_POINTER }
+        let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+        port_guest_mem.GuestMemSys.wr_u16(pvar_va, VT_BLOB)
+        port_guest_mem.GuestMemSys.wr_u32(pvar_va + 8u64, bl.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(pvar_va + 16u64, blob)
+        return S_OK
+    }
+    if vt == VT_CLSID {
+        if cv != VT_BSTR && cv != VT_LPWSTR { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        let u = match m73_read_wide(raw) { .Ok(v) => v, .Err(hr) => return hr }
+        let parsed_g: Result<Guid, i32> = match alloc_cotask_wide_units(mut state, u.view_of()) {
+            .Ok(tmp_w) => {
+                let hres = MfDHost.clsid_from_string(tmp_w)
+                task_free(mut state, tmp_w)
+                match hres {
+                    .Some(r) => r
+                    .None => match parse_braced_guid(decode_utf16_lossy(u.view_of())) {
+                        .Some(g) => .Ok(g)
+                        .None => .Err(CO_E_CLASSSTRING)
+                    }
+                }
+            }
+            .Err(hr) => return hr
+        }
+        let g = match parsed_g { .Ok(v) => v, .Err(hr) => return hr }
+        let copy = task_alloc(mut state, GUID_SIZE)
+        if copy == 0u64 { return E_OUTOFMEMORY }
+        guest_write_guid_raw(copy, g)
+        let chr = prop_variant_clear_guest(mut state, pvar_va)
+        if chr < 0i32 { task_free(mut state, copy); return chr }
+        let whr = write_pv_scalar_u64(pvar_va, VT_CLSID, copy)
+        if whr < 0i32 { task_free(mut state, copy) }
+        return whr
+    }
+    MF_E_PROPERTY_TYPE_NOT_ALLOWED
+}

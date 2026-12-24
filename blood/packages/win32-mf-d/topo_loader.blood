@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/topo_loader.rs (and
+// update_media_type_from_upstream from crates/win32-rt/src/misc/mf/source_reader.rs).
+// Adapted from Wine 11.23 / 12.0-rc2 dlls/mf/topology_loader.c and
+// dlls/mf/topology.c (Copyright 2017 Nikolay Sivov), dlls/mf/main.c
+// (Copyright (C) 2015 Austin English), and dlls/mfreadwrite/reader.c
+// (Copyright 2014 Austin English).
+
+/// `MFGetService`, `MFShutdownObject`, `MFGetTopoNodeCurrentType`, and
+/// `MFCreateTopoLoader` (`IMFTopoLoader`, 4 slots).
+namespace win32_mf_d
+
+priv const MAX_TEE_NODE_DEPTH: u64 = 32u64
+
+priv fn mf_get_service(
+    mut state: MfDState,
+    punk_object: u64,
+    guid_service: u64,
+    riid: u64,
+    ppv_object: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if ppv_object != 0u64 && writable_guest_ptr(state, ppv_object) {
+        port_guest_mem.GuestMemSys.wr_u64(ppv_object, 0u64)
+    }
+    if punk_object == 0u64 || ppv_object == 0u64 { return E_POINTER }
+    let svc = match read_guest_guid(guid_service) {
+        .Ok(g) => g
+        .Err(_) => return E_POINTER
+    }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(_) => return E_POINTER
+    }
+    let (hr, gs) = com_call_qi(mut state, punk_object, IID_IMFGET_SERVICE)
+    if hr < 0i32 || gs == 0u64 {
+        return if hr == E_NOINTERFACE { MF_E_UNSUPPORTED_SERVICE } else { hr }
+    }
+    let scratch = priv_alloc(mut state, 32u64)
+    if scratch == 0u64 {
+        let _ = com_call_release(mut state, gs)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(scratch, svc)
+    guest_write_guid_raw(scratch + 16u64, iid)
+    let ghr = com_call_slot(mut state, gs, 3u64, scratch, scratch + 16u64, ppv_object)
+    priv_free(mut state, scratch)
+    let _ = com_call_release(mut state, gs)
+    ghr
+}
+
+priv fn mf_shutdown_object(mut state: MfDState, p_unk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if p_unk == 0u64 { return S_OK }
+    let (hr, sd) = com_call_qi(mut state, p_unk, IID_IMFSHUTDOWN)
+    if hr >= 0i32 && sd != 0u64 {
+        let _ = com_call_slot(mut state, sd, 3u64, 0u64, 0u64, 0u64)
+        let _ = com_call_release(mut state, sd)
+    }
+    S_OK
+}
+
+priv fn get_node_type_hr(mut state: MfDState, node: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let (hr, nt) = com_call_out_u32(mut state, node, 35u64)
+    if hr < 0i32 { .Err(hr) } else { .Ok(nt) }
+}
+
+priv fn mf_get_topo_node_current_type(
+    mut state: MfDState,
+    p_node: u64,
+    dw_stream_index: u32,
+    f_output: i32,
+    pp_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    mf_get_topo_node_current_type_depth(mut state, p_node, dw_stream_index, f_output, pp_type, 0u64)
+}
+
+priv fn mf_get_topo_node_current_type_depth(
+    mut state: MfDState,
+    p_node: u64,
+    dw_stream_index: u32,
+    f_output: i32,
+    pp_type: u64,
+    depth: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pp_type == 0u64 || !writable_guest_ptr(state, pp_type) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_type, 0u64)
+    if p_node == 0u64 { return E_POINTER }
+    let node_type = match get_node_type_hr(mut state, p_node) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    if node_type == MF_TOPOLOGY_SOURCESTREAM_NODE {
+        if f_output == 0i32 { return E_INVALIDARG }
+        let (hr, sd) = attr_get_unk(mut state, p_node, MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFSTREAM_DESCRIPTOR)
+        if hr < 0i32 || sd == 0u64 { return hr }
+        let (hhr, handler) = com_call_out_ptr0(mut state, sd, 34u64)
+        let _ = com_call_release(mut state, sd)
+        if hhr < 0i32 || handler == 0u64 { return hhr }
+        let thr = com_call_slot(mut state, handler, 7u64, pp_type, 0u64, 0u64)
+        let _ = com_call_release(mut state, handler)
+        return thr
+    }
+    if node_type == MF_TOPOLOGY_OUTPUT_NODE {
+        if f_output != 0i32 { return E_INVALIDARG }
+        let (hr, obj) = com_call_out_ptr0(mut state, p_node, 34u64)
+        if hr < 0i32 || obj == 0u64 { return hr }
+        let (qhr, ss) = com_call_qi(mut state, obj, IID_IMFSTREAM_SINK)
+        let _ = com_call_release(mut state, obj)
+        if qhr < 0i32 || ss == 0u64 { return qhr }
+        let (hhr, handler) = com_call_out_ptr0(mut state, ss, 9u64)
+        let _ = com_call_release(mut state, ss)
+        if hhr < 0i32 || handler == 0u64 { return hhr }
+        let thr = com_call_slot(mut state, handler, 7u64, pp_type, 0u64, 0u64)
+        let _ = com_call_release(mut state, handler)
+        return thr
+    }
+    if node_type == MF_TOPOLOGY_TRANSFORM_NODE {
+        let (hr, obj) = com_call_out_ptr0(mut state, p_node, 34u64)
+        if hr < 0i32 || obj == 0u64 { return hr }
+        let (qhr, mft) = com_call_qi(mut state, obj, IID_IMFTRANSFORM)
+        let _ = com_call_release(mut state, obj)
+        if qhr < 0i32 || mft == 0u64 { return qhr }
+        let slot = if f_output != 0i32 { 18u64 } else { 17u64 }
+        let thr = com_call_slot(mut state, mft, slot, dw_stream_index.to_u64(), pp_type, 0u64)
+        let _ = com_call_release(mut state, mft)
+        return thr
+    }
+    if node_type == MF_TOPOLOGY_TEE_NODE {
+        if depth >= MAX_TEE_NODE_DEPTH { return MF_E_INVALIDREQUEST }
+        let scratch = priv_alloc_zero(mut state, 16u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_slot(mut state, p_node, 42u64, 0u64, scratch, scratch + 8u64)
+        let up = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        let up_idx = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+        priv_free(mut state, scratch)
+        if hr < 0i32 || up == 0u64 { return hr }
+        let res = mf_get_topo_node_current_type_depth(mut state, up, up_idx, 1i32, pp_type, depth + 1u64)
+        let _ = com_call_release(mut state, up)
+        return res
+    }
+    MF_E_INVALIDREQUEST
+}
+
+priv fn try_copy_attr_if_absent(mut state: MfDState, dst: u64, src: u64, key: Guid) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let scratch = priv_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 { return }
+    guest_write_guid_raw(scratch, key)
+    if com_call_slot(mut state, dst, 3u64, scratch, 0u64, 0u64) >= 0i32 {
+        priv_free(mut state, scratch)
+        return
+    }
+    let pv = scratch + 16u64
+    if com_call_slot(mut state, src, 3u64, scratch, pv, 0u64) >= 0i32 {
+        let _ = com_call_slot(mut state, dst, 18u64, scratch, pv, 0u64)
+        let _ = prop_variant_clear_guest(mut state, pv)
+    }
+    priv_free(mut state, scratch)
+}
+
+priv const COMMON_UPSTREAM_ATTRS: [Guid; 17] = [
+    MF_MT_FRAME_SIZE
+    MF_MT_FRAME_RATE
+    MF_MT_VIDEO_ROTATION
+    MF_MT_FIXED_SIZE_SAMPLES
+    MF_MT_PIXEL_ASPECT_RATIO
+    MF_MT_ALL_SAMPLES_INDEPENDENT
+    MF_MT_MINIMUM_DISPLAY_APERTURE
+    MF_MT_VIDEO_CHROMA_SITING
+    MF_MT_INTERLACE_MODE
+    MF_MT_TRANSFER_FUNCTION
+    MF_MT_VIDEO_PRIMARIES
+    MF_MT_YUV_MATRIX
+    MF_MT_VIDEO_NOMINAL_RANGE
+    MF_MT_AUDIO_NUM_CHANNELS
+    MF_MT_AUDIO_BITS_PER_SAMPLE
+    MF_MT_AUDIO_SAMPLES_PER_SECOND
+    MF_MT_DEFAULT_STRIDE
+]
+
+priv fn update_media_type_from_upstream(mut state: MfDState, dst: u64, src: u64) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    for i in 0u64..17u64 {
+        try_copy_attr_if_absent(mut state, dst, src, COMMON_UPSTREAM_ATTRS[i])
+    }
+}
+
+priv fn activate_object(mut state: MfDState, act: u64, iid: Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    guest_write_guid_raw(scratch, iid)
+    let hr = com_call_slot(mut state, act, 33u64, scratch, scratch + 16u64, 0u64)
+    let out = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    priv_free(mut state, scratch)
+    (hr, out)
+}
+
+priv fn resolve_node_object_and_attrs(mut state: MfDState, node: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let node_type = match get_node_type_hr(mut state, node) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    if node_type == MF_TOPOLOGY_SOURCESTREAM_NODE {
+        let (hr, _) = attr_get_u64(mut state, node, MF_TOPONODE_MEDIASTART)
+        if hr < 0i32 {
+            let _ = attr_set_u64(mut state, node, MF_TOPONODE_MEDIASTART, 0u64)
+        }
+        return S_OK
+    }
+    if node_type == MF_TOPOLOGY_OUTPUT_NODE {
+        let (mhr, method) = attr_get_u32(mut state, node, MF_TOPONODE_CONNECT_METHOD)
+        if mhr >= 0i32 && (method & MF_CONNECT_AS_OPTIONAL) != 0u32 {
+            return MF_E_TOPO_INVALID_OPTIONAL_NODE
+        }
+        let (shr, sid_raw) = attr_get_u32(mut state, node, MF_TOPONODE_STREAMID)
+        let stream_id = if shr < 0i32 {
+            let _ = attr_set_u32(mut state, node, MF_TOPONODE_STREAMID, 0u32)
+            0u32
+        } else {
+            sid_raw
+        }
+        let (ohr, obj) = com_call_out_ptr0(mut state, node, 34u64)
+        if ohr >= 0i32 && obj != 0u64 {
+            let (qhr, ss_check) = com_call_qi(mut state, obj, IID_IMFSTREAM_SINK)
+            if qhr >= 0i32 && ss_check != 0u64 {
+                let _ = com_call_release(mut state, ss_check)
+            } else {
+                let (ahr, act) = com_call_qi(mut state, obj, IID_IMFACTIVATE)
+                if ahr >= 0i32 && act != 0u64 {
+                    let ss: u64 = 0u64
+                    let (sink_hr, sink) = activate_object(mut state, act, IID_IMFMEDIA_SINK)
+                    if sink_hr >= 0i32 && sink != 0u64 {
+                        let (by_id_hr, ss1) = com_call_out_ptr(mut state, sink, 8u64, stream_id.to_u64())
+                        if by_id_hr >= 0i32 {
+                            ss = ss1
+                        } else {
+                            let (_, ss2) = com_call_out_ptr(mut state, sink, 7u64, 0u64)
+                            ss = ss2
+                        }
+                        let _ = com_call_release(mut state, sink)
+                    } else {
+                        let (_, ss3) = activate_object(mut state, act, IID_IMFSTREAM_SINK)
+                        ss = ss3
+                    }
+                    let _ = com_call_release(mut state, act)
+                    if ss != 0u64 {
+                        let _ = com_call_slot(mut state, node, 33u64, ss, 0u64, 0u64)
+                        let _ = com_call_release(mut state, ss)
+                    } else {
+                        let _ = com_call_release(mut state, obj)
+                        return MF_E_TOPO_CANNOT_CONNECT
+                    }
+                }
+            }
+            let _ = com_call_release(mut state, obj)
+        }
+        return S_OK
+    }
+    if node_type == MF_TOPOLOGY_TRANSFORM_NODE {
+        let (ohr, obj) = com_call_out_ptr0(mut state, node, 34u64)
+        if ohr >= 0i32 && obj != 0u64 {
+            let (qhr, mft_check) = com_call_qi(mut state, obj, IID_IMFTRANSFORM)
+            if qhr >= 0i32 && mft_check != 0u64 {
+                let _ = com_call_release(mut state, mft_check)
+            } else {
+                let (ahr, act) = com_call_qi(mut state, obj, IID_IMFACTIVATE)
+                if ahr >= 0i32 && act != 0u64 {
+                    let (mhr, mft) = activate_object(mut state, act, IID_IMFTRANSFORM)
+                    let _ = com_call_release(mut state, act)
+                    if mhr >= 0i32 && mft != 0u64 {
+                        let _ = com_call_slot(mut state, node, 33u64, mft, 0u64, 0u64)
+                        let _ = com_call_release(mut state, mft)
+                    } else {
+                        let _ = com_call_release(mut state, obj)
+                        return MF_E_TOPO_CANNOT_CONNECT
+                    }
+                }
+            }
+            let _ = com_call_release(mut state, obj)
+        }
+    }
+    S_OK
+}
+
+priv fn try_direct_connect(
+    mut state: MfDState,
+    up_mt: u64,
+    down_node: u64,
+    down_stream: u32,
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let down_type = match get_node_type_hr(mut state, down_node) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    if down_type == MF_TOPOLOGY_OUTPUT_NODE {
+        let (ohr, obj) = com_call_out_ptr0(mut state, down_node, 34u64)
+        if ohr < 0i32 || obj == 0u64 { return .Ok(true) }
+        let (qhr, ss) = com_call_qi(mut state, obj, IID_IMFSTREAM_SINK)
+        let _ = com_call_release(mut state, obj)
+        if qhr < 0i32 || ss == 0u64 { return .Ok(true) }
+        let (hhr, handler) = com_call_out_ptr0(mut state, ss, 9u64)
+        let _ = com_call_release(mut state, ss)
+        if hhr < 0i32 || handler == 0u64 { return .Ok(true) }
+        let sup = com_call_slot(mut state, handler, 3u64, up_mt, 0u64, 0u64)
+        if sup >= 0i32 {
+            let set_hr = com_call_slot(mut state, handler, 6u64, up_mt, 0u64, 0u64)
+            let _ = com_call_release(mut state, handler)
+            return .Ok(set_hr >= 0i32)
+        }
+        let _ = com_call_release(mut state, handler)
+        return .Ok(false)
+    }
+    if down_type == MF_TOPOLOGY_TRANSFORM_NODE {
+        let (ohr, obj) = com_call_out_ptr0(mut state, down_node, 34u64)
+        if ohr < 0i32 || obj == 0u64 { return .Ok(true) }
+        let (qhr, mft) = com_call_qi(mut state, obj, IID_IMFTRANSFORM)
+        let _ = com_call_release(mut state, obj)
+        if qhr < 0i32 || mft == 0u64 { return .Ok(true) }
+        let hr = com_call_slot(mut state, mft, 15u64, down_stream.to_u64(), up_mt, 0u64)
+        let _ = com_call_release(mut state, mft)
+        return .Ok(hr >= 0i32)
+    }
+    if down_type == MF_TOPOLOGY_TEE_NODE { return .Ok(true) }
+    .Ok(false)
+}
+
+priv fn try_insert_transform(
+    mut state: MfDState,
+    out_topo: u64,
+    up_node: u64,
+    up_stream: u32,
+    up_mt: u64,
+    down_node: u64,
+    down_stream: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let (mhr, method) = attr_get_u32(mut state, up_node, MF_TOPONODE_CONNECT_METHOD)
+    if mhr >= 0i32 && (method & (MF_CONNECT_ALLOW_CONVERTER | MF_CONNECT_ALLOW_DECODER)) == 0u32 {
+        return MF_E_TOPO_CANNOT_CONNECT
+    }
+    let info_va = priv_alloc_zero(mut state, 32u64)
+    if info_va == 0u64 { return E_OUTOFMEMORY }
+    let _ = com_call_slot(mut state, up_mt, 33u64, info_va, 0u64, 0u64)
+    let in_major = guest_read_guid_raw(info_va)
+    let in_sub = match attr_get_guid(mut state, up_mt, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(_) => GUID_ZERO
+    }
+    guest_write_guid_raw(info_va + 16u64, in_sub)
+    let cats: Vec<Guid> = if in_major == MF_MEDIA_TYPE_VIDEO {
+        [MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_PROCESSOR]
+    } else if in_major == MF_MEDIA_TYPE_AUDIO {
+        [MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_EFFECT]
+    } else {
+        [MFT_CATEGORY_OTHER]
+    }
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT
+    for ci in 0u64..cats.len() {
+        let er = MfDHost.mf_enum_ex(cats[ci], flags, info_va, 0u64)
+        if er.hr < 0i32 || er.activates_va == 0u64 { continue }
+        let chosen: u64 = 0u64
+        for i in 0u64..er.count.to_u64() {
+            let act = guest_rd_u64(er.activates_va + i * 8u64) ?? 0u64
+            if act == 0u64 { continue }
+            if chosen == 0u64 {
+                let (ahr, mft) = activate_object(mut state, act, IID_IMFTRANSFORM)
+                if ahr >= 0i32 && mft != 0u64 {
+                    if com_call_slot(mut state, mft, 15u64, 0u64, up_mt, 0u64) >= 0i32 {
+                        let oi: u32 = 0u32
+                        let connected = false
+                        while true {
+                            let cbuf = priv_alloc_zero(mut state, 8u64)
+                            if cbuf == 0u64 { break }
+                            let ghr = com_call_slot(mut state, mft, 14u64, 0u64, oi.to_u64(), cbuf)
+                            let cand = port_guest_mem.GuestMemSys.rd_u64(cbuf)
+                            priv_free(mut state, cbuf)
+                            if ghr < 0i32 || cand == 0u64 { break }
+                            update_media_type_from_upstream(mut state, cand, up_mt)
+                            let ok_test = com_call_slot(mut state, mft, 16u64, 0u64, cand, MFT_SET_TYPE_TEST_ONLY.to_u64()) >= 0i32
+                            let ok_dir = if ok_test {
+                                match try_direct_connect(mut state, cand, down_node, down_stream) {
+                                    .Ok(b) => b
+                                    .Err(_) => false
+                                }
+                            } else {
+                                false
+                            }
+                            if ok_dir && com_call_slot(mut state, mft, 16u64, 0u64, cand, 0u64) >= 0i32 {
+                                connected = true
+                                let _ = com_call_release(mut state, cand)
+                                break
+                            }
+                            let _ = com_call_release(mut state, cand)
+                            if oi == std.u32.MAX { break }
+                            oi += 1u32
+                        }
+                        if connected {
+                            chosen = mft
+                        } else {
+                            let _ = com_call_release(mut state, mft)
+                        }
+                    } else {
+                        let _ = com_call_release(mut state, mft)
+                    }
+                }
+            }
+            let _ = com_call_release(mut state, act)
+        }
+        task_free(mut state, er.activates_va)
+        if chosen != 0u64 {
+            priv_free(mut state, info_va)
+            let xnode = match MfDHost.mf_create_topology_node(MF_TOPOLOGY_TRANSFORM_NODE) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    let _ = com_call_release(mut state, chosen)
+                    return hr
+                }
+            }
+            let _ = com_call_slot(mut state, xnode, 33u64, chosen, 0u64, 0u64)
+            let _ = com_call_release(mut state, chosen)
+            let _ = com_call_slot(mut state, out_topo, 34u64, xnode, 0u64, 0u64)
+            let _ = com_call_slot(mut state, up_node, 41u64, up_stream.to_u64(), 0u64, 0u64)
+            let _ = com_call_slot(mut state, up_node, 40u64, up_stream.to_u64(), xnode, 0u64)
+            let _ = com_call_slot(mut state, xnode, 40u64, 0u64, down_node, down_stream.to_u64())
+            let _ = com_call_release(mut state, xnode)
+            return S_OK
+        }
+    }
+    priv_free(mut state, info_va)
+    MF_E_TOPO_CODEC_NOT_FOUND
+}
+
+priv fn release_va_list(mut state: MfDState, xs: [u64]) needs { port_guest_mem.GuestMemSys, MfDHost } {
+    for i in 0u64..xs.len() {
+        let _ = com_call_release(mut state, xs[i])
+    }
+}
+
+priv fn topo_loader_load(
+    mut state: MfDState,
+    this: u64,
+    p_input_topo: u64,
+    pp_output_topo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pp_output_topo == 0u64 || !writable_guest_ptr(state, pp_output_topo) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_output_topo, 0u64)
+    if !header_matches(this, state.vtables.topo_loader) || !state.topo_loaders.contains(this) || p_input_topo == 0u64 {
+        return E_POINTER
+    }
+    let out_topo = match MfDHost.mf_create_topology() {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let chr = com_call_slot(mut state, out_topo, 39u64, p_input_topo, 0u64, 0u64)
+    if chr < 0i32 {
+        let _ = com_call_release(mut state, out_topo)
+        return chr
+    }
+    let (nhr, node_count) = com_call_out_u16(mut state, out_topo, 36u64)
+    if nhr < 0i32 {
+        let _ = com_call_release(mut state, out_topo)
+        return nhr
+    }
+    let nodes: Vec<u64> = Vec.with_capacity(node_count.to_u64())
+    let has_source = false
+    for i in 0u64..node_count.to_u64() {
+        let (ghr, node) = com_call_out_ptr(mut state, out_topo, 37u64, i)
+        if ghr >= 0i32 && node != 0u64 {
+            if get_node_type_hr(mut state, node) is .Ok(t) && t == MF_TOPOLOGY_SOURCESTREAM_NODE {
+                has_source = true
+            }
+            nodes.push(node)
+        }
+    }
+    if !has_source {
+        release_va_list(mut state, nodes.view_of())
+        let _ = com_call_release(mut state, out_topo)
+        return MF_E_TOPO_UNSUPPORTED
+    }
+    for i in 0u64..nodes.len() {
+        let rhr = resolve_node_object_and_attrs(mut state, nodes[i])
+        if rhr < 0i32 {
+            release_va_list(mut state, nodes.view_of())
+            let _ = com_call_release(mut state, out_topo)
+            return rhr
+        }
+    }
+    for i in 0u64..nodes.len() {
+        let up_node = nodes[i]
+        let (_, out_count) = com_call_out_u32(mut state, up_node, 39u64)
+        for oi in 0u64..out_count.to_u64() {
+            let scratch = priv_alloc_zero(mut state, 16u64)
+            if scratch == 0u64 {
+                release_va_list(mut state, nodes.view_of())
+                let _ = com_call_release(mut state, out_topo)
+                return E_OUTOFMEMORY
+            }
+            let ohr = com_call_slot(mut state, up_node, 43u64, oi, scratch, scratch + 8u64)
+            let down_node = port_guest_mem.GuestMemSys.rd_u64(scratch)
+            let down_stream = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+            priv_free(mut state, scratch)
+            if ohr < 0i32 || down_node == 0u64 { continue }
+            let mt_buf = priv_alloc_zero(mut state, 8u64)
+            if mt_buf == 0u64 {
+                let _ = com_call_release(mut state, down_node)
+                release_va_list(mut state, nodes.view_of())
+                let _ = com_call_release(mut state, out_topo)
+                return E_OUTOFMEMORY
+            }
+            let mhr = mf_get_topo_node_current_type(mut state, up_node, oi.to_u32(), 1i32, mt_buf)
+            let up_mt = port_guest_mem.GuestMemSys.rd_u64(mt_buf)
+            priv_free(mut state, mt_buf)
+            if mhr >= 0i32 && up_mt != 0u64 {
+                let dir_res = try_direct_connect(mut state, up_mt, down_node, down_stream)
+                let edge_hr = match dir_res {
+                    .Ok(true) => S_OK
+                    .Ok(false) => try_insert_transform(mut state, out_topo, up_node, oi.to_u32(), up_mt, down_node, down_stream)
+                    .Err(ehr) => ehr
+                }
+                let _ = com_call_release(mut state, up_mt)
+                if edge_hr < 0i32 {
+                    let _ = com_call_release(mut state, down_node)
+                    release_va_list(mut state, nodes.view_of())
+                    let _ = com_call_release(mut state, out_topo)
+                    return edge_hr
+                }
+            }
+            let _ = com_call_release(mut state, down_node)
+        }
+    }
+    release_va_list(mut state, nodes.view_of())
+    port_guest_mem.GuestMemSys.wr_u64(pp_output_topo, out_topo)
+    S_OK
+}
+
+priv fn dispatch_topo_loader_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    return hr_rax(hr)
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.topo_loader) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.topo_loaders.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFTOPO_LOADER {
+                state.topo_loaders.insert(a.rcx, SimpleRefObj { refs: sat_add32(obj.refs, 1u32) })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hr_rax(S_OK)
+            } else {
+                hr_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.topo_loader) { return 0u64 }
+            let .Some(obj) = state.topo_loaders.get_cloned(a.rcx) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.topo_loaders.insert(a.rcx, SimpleRefObj { refs: next })
+            next.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.topo_loader) { return 0u64 }
+            let .Some(obj) = state.topo_loaders.remove(a.rcx) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.topo_loaders.insert(a.rcx, SimpleRefObj { refs: next })
+                return next.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            0u64
+        }
+        3u64 => hr_rax(topo_loader_load(mut state, a.rcx, a.rdx, a.r8))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_topo_loader(
+    mut state: MfDState,
+    pp_obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pp_obj == 0u64 || !writable_guest_ptr(state, pp_obj) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj, 0u64)
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.topo_loader])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.topo_loaders.insert(base, SimpleRefObj { refs: 1u32 })
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj, base)
+    S_OK
+}

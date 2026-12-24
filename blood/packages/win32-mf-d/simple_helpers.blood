@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{remote_desktop,media_helpers,source_resolver}.rs.
+// Portions adapted from Wine 12.0-rc2 dlls/mf/main.c (Copyright 2015 Austin English),
+// dlls/mf/topology.c (Copyright 2017 Nikolay Sivov), dlls/mfplat/main.c and
+// dlls/mfreadwrite/reader.c (Copyright 2014 Austin English), and
+// dlls/mf/scheme_handler.c (Copyright 2022 Nikolay Sivov for CodeWeavers).
+
+/// `MFCreateRemoteDesktopPlugin` (`IMFRemoteDesktopPlugin`),
+/// `MFCreateSimpleTypeHandler` (`IMFMediaTypeHandler`),
+/// `MFRequireProtectedEnvironment`, `MFCreateSequencerSegmentOffset`,
+/// `MFGetSupportedMimeTypes`, and `MFGetSupportedSchemes`.
+namespace win32_mf_d
+
+// ---------------------------------------------------------------------------
+// 1. MFCreateRemoteDesktopPlugin (IMFRemoteDesktopPlugin, 4 slots)
+// ---------------------------------------------------------------------------
+
+priv fn rdp_qi(
+    mut state: MfDState,
+    this: u64,
+    riid: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if !header_matches(this, state.vtables.rdp) { return E_INVALIDARG }
+    let .Some(obj) = state.rdp_objs.get_cloned(this) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IMFREMOTE_DESKTOP_PLUGIN {
+        let next = sat_add32(obj.refs, 1u32)
+        state.rdp_objs.insert(this, SimpleRefObj { refs: next })
+        port_guest_mem.GuestMemSys.wr_u64(out_va, this)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn rdp_update_topology(
+    mut state: MfDState,
+    this: u64,
+    p_topology: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if this == 0u64 || !header_matches(this, state.vtables.rdp) || !state.rdp_objs.contains(this) {
+        return E_INVALIDARG
+    }
+    if p_topology == 0u64 { return E_POINTER }
+    let topo = match com_call_qi_adopt(mut state, p_topology, IID_IMFTOPOLOGY) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let (chr, node_count) = com_call_out_u16(mut state, topo, 36u64)
+    if chr < 0i32 {
+        let _ = com_call_release(mut state, topo)
+        return chr
+    }
+    for i in 0u64..node_count.to_u64() {
+        let (nhr, node) = com_call_out_ptr(mut state, topo, 37u64, i)
+        if nhr < 0i32 || node == 0u64 {
+            if node != 0u64 { let _ = com_call_release(mut state, node) }
+            let _ = com_call_release(mut state, topo)
+            return if nhr < 0i32 { nhr } else { E_UNEXPECTED }
+        }
+        let (thr, node_type) = com_call_out_u32(mut state, node, 35u64)
+        if thr < 0i32 {
+            let _ = com_call_release(mut state, node)
+            let _ = com_call_release(mut state, topo)
+            return thr
+        }
+        if node_type == MF_TOPOLOGY_OUTPUT_NODE || node_type == MF_TOPOLOGY_TRANSFORM_NODE {
+            let shr = attr_set_u32(mut state, node, MF_TOPONODE_D3DAWARE, 0u32)
+            if shr < 0i32 {
+                let _ = com_call_release(mut state, node)
+                let _ = com_call_release(mut state, topo)
+                return shr
+            }
+        }
+        let _ = com_call_release(mut state, node)
+    }
+    let dhr = attr_set_u32(mut state, topo, MF_TOPOLOGY_DXVA_MODE, MFTOPOLOGY_DXVA_NONE)
+    if dhr < 0i32 {
+        let _ = com_call_release(mut state, topo)
+        return dhr
+    }
+    let hhr = attr_set_u32(mut state, topo, MF_TOPOLOGY_HARDWARE_MODE, MFTOPOLOGY_HWMODE_SOFTWARE_ONLY)
+    let _ = com_call_release(mut state, topo)
+    hhr
+}
+
+priv fn dispatch_rdp_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => hr_rax(rdp_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.rdp) { return 0u64 }
+            let .Some(obj) = state.rdp_objs.get_cloned(a.rcx) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.rdp_objs.insert(a.rcx, SimpleRefObj { refs: next })
+            next.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.rdp) { return 0u64 }
+            let .Some(obj) = state.rdp_objs.remove(a.rcx) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.rdp_objs.insert(a.rcx, SimpleRefObj { refs: next })
+                return next.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            0u64
+        }
+        3u64 => hr_rax(rdp_update_topology(mut state, a.rcx, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_remote_desktop_plugin(
+    mut state: MfDState,
+    pp_plugin: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pp_plugin == 0u64 || !writable_guest_ptr(state, pp_plugin) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_plugin, 0u64)
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.rdp])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.rdp_objs.insert(base, SimpleRefObj { refs: 1u32 })
+    port_guest_mem.GuestMemSys.wr_u64(pp_plugin, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 2. MFCreateSimpleTypeHandler (IMFMediaTypeHandler, 9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn mth_qi(
+    mut state: MfDState,
+    this: u64,
+    riid: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+            return hr
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if !header_matches(this, state.vtables.simple_mth) { return E_INVALIDARG }
+    let .Some(obj) = state.mth_objs.get_cloned(this) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_TYPE_HANDLER {
+        state.mth_objs.insert(this, SimpleMthObj { refs: sat_add32(obj.refs, 1u32), current_type_va: obj.current_type_va })
+        port_guest_mem.GuestMemSys.wr_u64(out_va, this)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn mth_supports(
+    mut state: MfDState,
+    this: u64,
+    candidate: u64,
+    closest: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if closest != 0u64 && writable_guest_ptr(state, closest) {
+        port_guest_mem.GuestMemSys.wr_u64(closest, 0u64)
+    }
+    if !header_matches(this, state.vtables.simple_mth) { return E_INVALIDARG }
+    let .Some(obj) = state.mth_objs.get_cloned(this) else { return E_INVALIDARG }
+    if obj.current_type_va == 0u64 { return MF_E_UNEXPECTED }
+    if candidate == 0u64 { return E_INVALIDARG }
+    let scratch = priv_alloc_zero(mut state, 4u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let cur = obj.current_type_va
+    let _ = com_call_add_ref(mut state, cur)
+    let hr = com_call_slot(mut state, cur, 35u64, candidate, scratch, 0u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    priv_free(mut state, scratch)
+    let _ = com_call_release(mut state, cur)
+    let required = MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES
+    if hr < 0i32 {
+        hr
+    } else if (flags & required) == required {
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+priv fn mth_current(
+    mut state: MfDState,
+    this: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    if !header_matches(this, state.vtables.simple_mth) { return E_INVALIDARG }
+    let .Some(obj) = state.mth_objs.get_cloned(this) else { return E_INVALIDARG }
+    if obj.current_type_va != 0u64 {
+        let cur = obj.current_type_va
+        let _ = com_call_add_ref(mut state, cur)
+        port_guest_mem.GuestMemSys.wr_u64(out_va, cur)
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    }
+    S_OK
+}
+
+priv fn mth_set(
+    mut state: MfDState,
+    this: u64,
+    media_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !header_matches(this, state.vtables.simple_mth) { return E_INVALIDARG }
+    if !state.mth_objs.contains(this) { return E_INVALIDARG }
+    if media_type != 0u64 {
+        let _ = com_call_add_ref(mut state, media_type)
+    }
+    let .Some(obj) = state.mth_objs.get_cloned(this) else {
+        if media_type != 0u64 { let _ = com_call_release(mut state, media_type) }
+        return E_INVALIDARG
+    }
+    let prev = obj.current_type_va
+    state.mth_objs.insert(this, SimpleMthObj { refs: obj.refs, current_type_va: media_type })
+    if prev != 0u64 {
+        let _ = com_call_release(mut state, prev)
+    }
+    S_OK
+}
+
+priv fn mth_major(
+    mut state: MfDState,
+    this: u64,
+    major_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !header_matches(this, state.vtables.simple_mth) { return E_INVALIDARG }
+    let .Some(obj) = state.mth_objs.get_cloned(this) else { return E_INVALIDARG }
+    if obj.current_type_va == 0u64 { return MF_E_NOT_INITIALIZED }
+    if major_va == 0u64 || !writable_guest_bytes(state, major_va, GUID_SIZE) { return E_POINTER }
+    let cur = obj.current_type_va
+    let _ = com_call_add_ref(mut state, cur)
+    let k = priv_alloc(mut state, GUID_SIZE)
+    if k == 0u64 {
+        let _ = com_call_release(mut state, cur)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(k, MF_MT_MAJOR_TYPE)
+    let hr = com_call_slot(mut state, cur, 10u64, k, major_va, 0u64)
+    priv_free(mut state, k)
+    let _ = com_call_release(mut state, cur)
+    hr
+}
+
+priv fn dispatch_simple_mth_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => hr_rax(mth_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.simple_mth) { return 0u64 }
+            let .Some(obj) = state.mth_objs.get_cloned(a.rcx) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.mth_objs.insert(a.rcx, SimpleMthObj { refs: next, current_type_va: obj.current_type_va })
+            next.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.simple_mth) { return 0u64 }
+            let .Some(obj) = state.mth_objs.remove(a.rcx) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.mth_objs.insert(a.rcx, SimpleMthObj { refs: next, current_type_va: obj.current_type_va })
+                return next.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            if obj.current_type_va != 0u64 {
+                let _ = com_call_release(mut state, obj.current_type_va)
+            }
+            0u64
+        }
+        3u64 => hr_rax(mth_supports(mut state, a.rcx, a.rdx, a.r8))
+        4u64 => {
+            if a.rdx == 0u64 || !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, 1u32)
+            hr_rax(S_OK)
+        }
+        5u64 => {
+            if a.u32(1u64) != 0u32 { return hr_rax(MF_E_NO_MORE_TYPES) }
+            hr_rax(mth_current(mut state, a.rcx, a.r8))
+        }
+        6u64 => hr_rax(mth_set(mut state, a.rcx, a.rdx))
+        7u64 => hr_rax(mth_current(mut state, a.rcx, a.rdx))
+        8u64 => hr_rax(mth_major(mut state, a.rcx, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_simple_type_handler(
+    mut state: MfDState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.simple_mth])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.mth_objs.insert(base, SimpleMthObj { refs: 1u32, current_type_va: 0u64 })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. MFRequireProtectedEnvironment
+// ---------------------------------------------------------------------------
+
+priv fn mf_require_protected_environment(
+    mut state: MfDState,
+    pd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if pd_va == 0u64 { return E_POINTER }
+    let (chr, count) = com_call_out_u32(mut state, pd_va, 33u64)
+    if chr < 0i32 { return chr }
+    for i in 0u64..count.to_u64() {
+        let scratch = priv_alloc_zero(mut state, 16u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_slot(mut state, pd_va, 34u64, i, scratch, scratch + 8u64)
+        let sd = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+        priv_free(mut state, scratch)
+        if hr < 0i32 {
+            if sd != 0u64 { let _ = com_call_release(mut state, sd) }
+            return hr
+        }
+        if sd == 0u64 { return E_UNEXPECTED }
+        let (phr, val) = attr_get_u32(mut state, sd, MF_SD_PROTECTED)
+        let _ = com_call_release(mut state, sd)
+        if phr >= 0i32 && val != 0u32 {
+            return S_OK
+        }
+    }
+    S_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// 4. MFCreateSequencerSegmentOffset (SegmentOffset IUnknown, 3 slots)
+// ---------------------------------------------------------------------------
+
+priv fn own_segment_offset(
+    state: MfDState,
+    punk_va: u64,
+) -> Option<(u32, i64)> needs { port_guest_mem.GuestMemSys } {
+    if punk_va == 0u64 || !state.vtables.initialized { return .None }
+    let .Some(obj) = state.seg_offsets.get_cloned(punk_va) else { return .None }
+    if guest_rd_u64(punk_va) != .Some(state.vtables.seg_offset) { return .None }
+    .Some((obj.id, obj.offset))
+}
+
+priv fn dispatch_seg_offset_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    return hr_rax(hr)
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.seg_offset) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.seg_offsets.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN {
+                state.seg_offsets.insert(a.rcx, SegOffsetObj {
+                    refs: sat_add32(obj.refs, 1u32), id: obj.id, offset: obj.offset
+                })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hr_rax(S_OK)
+            } else {
+                hr_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.seg_offset) { return 0u64 }
+            let .Some(obj) = state.seg_offsets.get_cloned(a.rcx) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.seg_offsets.insert(a.rcx, SegOffsetObj { refs: next, id: obj.id, offset: obj.offset })
+            next.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.seg_offset) { return 0u64 }
+            let .Some(obj) = state.seg_offsets.remove(a.rcx) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.seg_offsets.insert(a.rcx, SegOffsetObj { refs: next, id: obj.id, offset: obj.offset })
+                return next.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            0u64
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_sequencer_segment_offset(
+    mut state: MfDState,
+    id: u32,
+    offset: i64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_bytes(state, out_va, 16u64) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = priv_alloc_zero(mut state, 32u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(base, state.vtables.seg_offset)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x10u64, id)
+    port_guest_mem.GuestMemSys.wr_u64(base + 0x18u64, offset.cast_unsigned())
+    state.live_headers.insert(base, 32u64)
+    state.seg_offsets.insert(base, SegOffsetObj { refs: 1u32, id, offset })
+    port_guest_mem.GuestMemSys.wr_u16(out_va, VT_UNKNOWN)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 5. MFGetSupportedMimeTypes & MFGetSupportedSchemes (source_resolver.rs)
+// ---------------------------------------------------------------------------
+
+priv const BUILTIN_MIME_TYPES: [str; 12] = [
+    "audio/wav"
+    "audio/x-wav"
+    "audio/mpeg"
+    "audio/mp3"
+    "audio/aac"
+    "audio/aacp"
+    "video/x-msvideo"
+    "video/x-ms-asf"
+    "audio/mp4"
+    "video/mp4"
+    "audio/3gpp"
+    "video/3gpp"
+]
+
+priv const BUILTIN_SCHEMES: [str; 1] = ["file:"]
+
+priv fn mf_get_supported_mime_types(
+    mut state: MfDState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    write_string_vector_propvar(mut state, BUILTIN_MIME_TYPES, out_va)
+}
+
+priv fn mf_get_supported_schemes(
+    mut state: MfDState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    write_string_vector_propvar(mut state, BUILTIN_SCHEMES, out_va)
+}

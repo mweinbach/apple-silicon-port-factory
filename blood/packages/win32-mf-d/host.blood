@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/ submodules, with portions adapted
+// from Wine 11.23 / 12.0-rc2 dlls/mf/, dlls/mfplat/, and dlls/mfreadwrite/.
+// Copyright (C) 2014-2015 Austin English, Copyright 2017 Nikolay Sivov,
+// Copyright 2022 Nikolay Sivov for CodeWeavers, and the Wine project authors.
+
+/// Decoupled fail-closed host service contract (`MfDHost`, default
+/// `MfDHost.Unavailable`) bridging `win32_mf_d` to `port-runner`, `win32_mf`,
+/// sibling `mf` / `mfplat` / `mfasfsrcsnk` / `mfreadwrite` packages, `ole32`,
+/// `oleaut32`, `propsys`, `wininet`, `kernel32` named sync/section objects,
+/// `rtworkq` platform generation tracking, and Win64 guest COM invocation.
+namespace win32_mf_d
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result of reading a verified process-local WinINet URL cache entry.
+@derive(Eq, Show)
+pub enum CacheSnapshotResult {
+    Found { pub local_path: str, pub bytes: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of opening or creating a private kernel sync/section object handle.
+/// Handle IDs are opaque host-owned `u64` tokens (`0` = absent/none).
+@derive(Copy, Eq, Show)
+pub enum SectionAliasResult {
+    Mapped { pub alias_id: u64, pub va: u64, pub len: u64 }
+    Err(u32)
+}
+
+/// Outcome of `MfDHost.mf_enum_ex`: `activates` holds a `CoTaskMemAlloc`'d array
+/// of `count` retained `IMFActivate*` pointers (or `0` when `count == 0`).
+@derive(Copy, Eq, Show)
+pub struct MftEnumResult {
+    pub hr: i32
+    pub activates_va: u64
+    pub count: u32
+}
+
+/// Host hook service for `win32_mf_d`. Defaults to `MfDHost.Unavailable`.
+pub service MfDHost default MfDHost.Unavailable {
+    // Guest memory safety, generations & Win64 callback invocation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn span_generation(addr: u64, len: u64) -> u64
+    fn callback_generation(fn_va: u64) -> u64
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Invoke a Win64 guest function passing both integer registers/stack and
+    /// low 64 bits of `xmm0..xmm3` (required for `IMFRateSupport::IsRateSupported`
+    /// and `IMFRateControl::SetRate` `f32` argument in `xmm2`).
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm: [u64; 4]) -> Option<u64>
+
+    // Allocators (`ole32` CoTaskMem, process heap, `oleaut32` BSTR)
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn process_heap_size(ptr: u64) -> Option<u64>
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> HostPtrResult
+    fn sys_free_string(bstr_va: u64) -> bool
+
+    // `ole32` / `oleaut32` / `propsys` helpers
+    fn prop_variant_clear(pv_va: u64) -> Option<i32>
+    fn variant_clear(v_va: u64) -> Option<i32>
+    fn variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> Option<i32>
+    fn prop_variant_to_variant(pv_va: u64, v_va: u64) -> Option<i32>
+    fn clsid_from_string(wide_z_va: u64) -> Option<Result<Guid, i32>>
+    fn co_create_guid() -> Result<Guid, i32>
+
+    // `mfplat` / `rtworkq` / `mf` / `mfasfsrcsnk` factories
+    fn rtworkq_active_generation() -> Option<u64>
+    fn is_native_async_result(ptr_va: u64) -> bool
+    fn mf_create_collection() -> Result<u64, i32>
+    fn mf_create_media_type() -> Result<u64, i32>
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32>
+    fn mf_create_sample() -> Result<u64, i32>
+    fn mf_create_event_queue() -> Result<u64, i32>
+    fn mf_create_media_event(met: u32, ext: Guid, status: i32, pv_va: u64) -> Result<u64, i32>
+    fn mf_create_stream_descriptor(stream_id: u32, media_types_va: u64, count: u32) -> Result<u64, i32>
+    fn mf_create_presentation_descriptor(descs_va: u64, count: u32) -> Result<u64, i32>
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> Result<u64, i32>
+    fn mf_invoke_callback(async_result_va: u64) -> i32
+    /// Schedule `cb_va->Invoke(state_va)` on `queue`. If the host cannot
+    /// re-entrantly `AddRef` an internal `win32_mf_d` callback while `MfDState`
+    /// is borrowed, `win32_mf_d` retains one reference for the queued worker until
+    /// the host invokes and calls `Release` on it (or releases it on `hr < 0`).
+    fn mf_put_work_item(queue: u32, cb_va: u64, state_va: u64) -> i32
+    fn mf_enum_ex(category: Guid, flags: u32, in_info_va: u64, out_info_va: u64) -> MftEnumResult
+    fn mf_create_topology() -> Result<u64, i32>
+    fn mf_create_topology_node(node_type: u32) -> Result<u64, i32>
+    fn mf_create_transcode_sink_activate() -> Result<u64, i32>
+    fn mf_create_asf_content_info() -> Result<u64, i32>
+    fn mf_create_asf_profile() -> Result<u64, i32>
+    fn mf_create_asf_media_sink_activate(url_va: u64, content_info_va: u64) -> Result<u64, i32>
+    fn mf_validate_asf_sink_profile(content_info_va: u64) -> i32
+    fn mf_create_source_resolver() -> Result<u64, i32>
+    fn mf_create_audio_renderer_activate() -> Result<u64, i32>
+
+    // `wininet` guest-local URL cache snapshot (`playlist440`)
+    fn wininet_cache_snapshot(url: str, max_bytes: u64) -> CacheSnapshotResult
+
+    // Private kernel sync/section objects for `pmp530` queue opening
+    /// Open an existing named `Event` and return `Ok(obj_id)` iff already
+    /// signaled (zero-timeout `try_take`). Return `Err(hr)` on miss/wrong type/unsignaled.
+    fn pmp_open_signaled_event(name: str) -> Result<u64, i32>
+    /// Open an existing named pagefile section (`Ok(0)` when absent, `Err(hr)` on wrong type).
+    fn pmp_open_section(name: str) -> Result<u64, i32>
+    /// Map a private writable, non-executable alias of `section_id` with length `len`.
+    fn pmp_map_section_alias(section_id: u64, len: u64) -> SectionAliasResult
+    /// Unmap a previously mapped private section alias.
+    fn pmp_close_section_alias(alias_id: u64)
+    /// Open an existing named `Event` or create a new one atomically.
+    fn pmp_open_or_create_event(name: str, manual_reset: bool, initial_state: bool) -> Result<u64, i32>
+    /// Open an existing named `Semaphore` or create a new one atomically.
+    fn pmp_open_or_create_semaphore(name: str, initial_count: i32, max_count: i32) -> Result<u64, i32>
+    /// Release a private kernel object reference previously returned by `pmp_open_*`.
+    fn pmp_close_kernel_obj(obj_id: u64)
+}
+
+/// Fail-closed default `MfDHost` layer when no external host is wired.
+pub layer MfDHost.Unavailable: MfDHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(_fn_va: u64, _args: [u64], _xmm: [u64; 4]) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string_len(_src_va: u64, _len: u32) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+
+    fn prop_variant_clear(_pv_va: u64) -> Option<i32> { .None }
+    fn variant_clear(_v_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn prop_variant_to_variant(_pv_va: u64, _v_va: u64) -> Option<i32> { .None }
+    fn clsid_from_string(_wide_z_va: u64) -> Option<Result<Guid, i32>> { .None }
+    fn co_create_guid() -> Result<Guid, i32> { .Err(E_NOTIMPL) }
+
+    fn rtworkq_active_generation() -> Option<u64> { .None }
+    fn is_native_async_result(_ptr_va: u64) -> bool { false }
+    fn mf_create_collection() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_media_type() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_memory_buffer(_max_len: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_sample() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_event_queue() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_media_event(_met: u32, _ext: Guid, _status: i32, _pv_va: u64) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn mf_create_stream_descriptor(_stream_id: u32, _media_types_va: u64, _count: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn mf_create_presentation_descriptor(_descs_va: u64, _count: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn mf_invoke_callback(_async_result_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_put_work_item(_queue: u32, _cb_va: u64, _state_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_enum_ex(_category: Guid, _flags: u32, _in_info_va: u64, _out_info_va: u64) -> MftEnumResult {
+        MftEnumResult { hr: E_NOTIMPL, activates_va: 0u64, count: 0u32 }
+    }
+    fn mf_create_topology() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_topology_node(_node_type: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_transcode_sink_activate() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_asf_content_info() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_asf_profile() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_asf_media_sink_activate(_url_va: u64, _content_info_va: u64) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn mf_validate_asf_sink_profile(_content_info_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_source_resolver() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_audio_renderer_activate() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn wininet_cache_snapshot(_url: str, _max_bytes: u64) -> CacheSnapshotResult {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+
+    fn pmp_open_signaled_event(_name: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn pmp_open_section(_name: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn pmp_map_section_alias(_section_id: u64, _len: u64) -> SectionAliasResult {
+        .Err(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn pmp_close_section_alias(_alias_id: u64) {}
+    fn pmp_open_or_create_event(_name: str, _manual_reset: bool, _initial_state: bool) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn pmp_open_or_create_semaphore(_name: str, _initial_count: i32, _max_count: i32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn pmp_close_kernel_obj(_obj_id: u64) {}
+}

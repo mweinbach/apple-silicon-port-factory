@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf.rs and crates/win32-rt/src/misc/mf/
+// submodules, with portions adapted from Wine 11.23 / 12.0-rc2 dlls/mf/.
+// Copyright (C) 2014-2015 Austin English, Copyright 2017 Nikolay Sivov,
+// Copyright 2022 Nikolay Sivov for CodeWeavers, and the Wine project authors.
+
+/// Core state (`MfDState`), `Win64Args` (including `xmm0..xmm3` for mixed
+/// integer/float `IMFRateSupport::IsRateSupported` and `IMFRateControl::SetRate`),
+/// `RegisterError`, `MfDDataExport`, internal COM object records, and
+/// `new()` / `is_destroyed()` / `destroy()` / `data_exports()`.
+namespace win32_mf_d
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global data export descriptor (empty for `win32_mf_d`).
+@derive(Eq, Show)
+pub struct MfDDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame plus the low 64 IEEE-754 bits of `xmm0..xmm3`
+/// (`[rsp + 0x20]` = 5th arg at `HostCall`). 72 bytes; intentionally non-`Copy`.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm: [u64; 4],
+) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx, rdx, r8, r9, stack_args_va: sva,
+        xmm0: xmm[0u64], xmm1: xmm[1u64], xmm2: xmm[2u64], xmm3: xmm[3u64]
+    }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object records (owned by `MfDState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WatchedSlot {
+    slot: u64
+    target: u64
+    gen: u64
+}
+
+@derive(Eq, Show)
+priv struct MethodWatch {
+    ptr: u64
+    obj_gen: u64
+    vtbl: u64
+    vtbl_bytes: u64
+    vtbl_gen: u64
+    slots: Vec<WatchedSlot>
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimpleRefObj {
+    refs: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimpleMthObj {
+    refs: u32
+    current_type_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SegOffsetObj {
+    refs: u32
+    id: u32
+    offset: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct TranscodeProfileObj {
+    refs: u32
+    audio_va: u64
+    video_va: u64
+    container_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PmpQueueObj {
+    alias_id: u64
+    section_id: u64
+    header_id: u64
+    write_id: u64
+    read_id: u64
+}
+
+@derive(Eq, Show)
+priv struct PmpHostObj {
+    refs: u32
+    has_lock: bool
+    lock_watch: Option<MethodWatch>
+    queue: PmpQueueObj
+}
+
+@derive(Eq, Show)
+priv enum OwnedPropValue {
+    Inline(Vec<u8>)
+    LpStr(Option<Vec<u8>>)
+    LpWStr(Option<Vec<u16>>)
+    Clsid(Guid)
+    Blob(Vec<u8>)
+    Com { vt: u16, ptr: u64, watch: Option<MethodWatch> }
+}
+
+@derive(Eq, Show)
+priv struct CachePropertyEntry {
+    key: PropertyKey
+    value: OwnedPropValue
+}
+
+@derive(Eq, Show)
+priv struct PlaylistEntryState {
+    seq: u32
+    flags: u32
+    hash: Vec<u8>
+    guid_name: Option<str>
+    guid_view_va: u64
+    label_loaded: bool
+    location_view_va: u64
+}
+
+@derive(Eq, Show)
+priv struct CacheManagerObj {
+    refs: u32
+    shutdown: bool
+    playlist_location_va: u64
+    empty_view_va: u64
+    retired_views: Vec<u64>
+    entries: Vec<PlaylistEntryState>
+    properties: Vec<CachePropertyEntry>
+}
+
+@derive(Eq, Show)
+priv struct SamiStyleDef {
+    selector: str
+    friendly_name: str
+    css_body: str
+}
+
+@derive(Eq, Show)
+priv struct SamiCue {
+    start_ms: u64
+    text: str
+}
+
+@derive(Eq, Show)
+priv struct SamiStreamDef {
+    class_name: str
+    css_body: str
+    lang: Option<str>
+    friendly_name: Option<str>
+    cues: Vec<SamiCue>
+    sources: Vec<SamiCue>
+}
+
+@derive(Eq, Show)
+priv struct ParsedSami {
+    base_p_style: str
+    source_style: str
+    styles: Vec<SamiStyleDef>
+    streams: Vec<SamiStreamDef>
+    duration_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum SamiPhase {
+    Stopped
+    Started
+    Paused
+    Shutdown
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiStreamRt {
+    id: u32
+    descriptor_va: u64
+    events_va: u64
+    selected: bool
+    announced: bool
+    cue_index: u64
+    discontinuity: bool
+    eos: bool
+}
+
+@derive(Eq, Show)
+priv struct SamiSourceObj {
+    refs: u32
+    hdr_source: u64
+    hdr_service: u64
+    hdr_style: u64
+    parsed: ParsedSami
+    duration_hns: i64
+    descriptor_va: u64
+    events_va: u64
+    phase: SamiPhase
+    selected_style: Option<u64>
+    streams: Vec<SamiStreamRt>
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiStreamHandleObj {
+    refs: u32
+    source_primary: u64
+    stream_index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiPluginObj {
+    refs: u32
+    owner_id: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiCookieState {
+    owner_id: u64
+    cancelled: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiCookieObj {
+    refs: u32
+    cookie_id: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum SamiOutcomeVal {
+    Pending
+    Ok(u64)
+    Err(i32)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiOutcomeObj {
+    owner_id: u64
+    val: SamiOutcomeVal
+}
+
+@derive(Copy, Eq, Show)
+priv struct SamiWorkerObj {
+    refs: u32
+    stream_va: u64
+    cookie_id: u64
+    async_result_va: u64
+    has_permit: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProcPhase {
+    Stopped
+    Started
+    Paused
+}
+
+@derive(Copy, Eq, Show)
+priv struct BoundSource {
+    source_va: u64
+    pd_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OutputRoute {
+    output_node_id: u64
+    source_va: u64
+    stream_id: u32
+    source_node_va: u64
+    output_node_va: u64
+}
+
+@derive(Eq, Show)
+priv struct ActiveTopology {
+    topology_va: u64
+    topo_id: u64
+    sources: Vec<BoundSource>
+    service_providers: Vec<u64>
+    connected_source_node_ids: Vec<u64>
+    outputs: Vec<OutputRoute>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveStreamSlot {
+    output_node_id: u64
+    stream_va: u64
+}
+
+@derive(Eq, Show)
+priv struct ProcObj {
+    id: u64
+    refs: u32
+    platform_gen: Option<u64>
+    event_queue_va: u64
+    shutdown: bool
+    generation: u64
+    transitioning: bool
+    phase: ProcPhase
+    rate_bits: u32
+    thinned: bool
+    topology: Option<ActiveTopology>
+    quality_manager_va: u64
+    streams: Vec<ActiveStreamSlot>
+    eop_queued: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProcStreamObj {
+    refs: u32
+    parent_va: u64
+    parent_id: u64
+    topology_gen: u64
+    output_node_id: u64
+    event_queue_va: u64
+    shutdown: bool
+    ended: bool
+    in_flight: bool
+    source_stream_va: u64
+}
+
+priv struct ComVtables {
+    initialized: bool = false
+    rdp: u64 = 0u64
+    simple_mth: u64 = 0u64
+    seg_offset: u64 = 0u64
+    topo_loader: u64 = 0u64
+    transcode_prof: u64 = 0u64
+    pmp_service: u64 = 0u64
+    pmp_host: u64 = 0u64
+    cache_mgr: u64 = 0u64
+    cache_ps: u64 = 0u64
+    sami_plugin: u64 = 0u64
+    sami_cookie: u64 = 0u64
+    sami_worker: u64 = 0u64
+    sami_source: u64 = 0u64
+    sami_service: u64 = 0u64
+    sami_style: u64 = 0u64
+    sami_stream: u64 = 0u64
+    proc_primary: u64 = 0u64
+    proc_service: u64 = 0u64
+    proc_rate_sup: u64 = 0u64
+    proc_rate_ctl: u64 = 0u64
+    proc_attr_ed: u64 = 0u64
+    proc_stream: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_mf_d`. Zero TLS or global slots.
+pub struct MfDState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv bstr_ptrs: Map<u64, u64>
+    priv live_headers: Map<u64, u64>
+    priv vtables: ComVtables
+    priv rdp_objs: Map<u64, SimpleRefObj>
+    priv mth_objs: Map<u64, SimpleMthObj>
+    priv seg_offsets: Map<u64, SegOffsetObj>
+    priv topo_loaders: Map<u64, SimpleRefObj>
+    priv transcode_profiles: Map<u64, TranscodeProfileObj>
+    priv pmp_hosts: Map<u64, PmpHostObj>
+    priv cache_managers: Map<u64, CacheManagerObj>
+    priv next_sami_owner_id: u64
+    priv next_sami_cookie_id: u64
+    priv sami_pending_ops: u64
+    priv sami_plugins: Map<u64, SamiPluginObj>
+    priv sami_cookies: Map<u64, SamiCookieState>
+    priv sami_cookie_objs: Map<u64, SamiCookieObj>
+    priv sami_workers: Map<u64, SamiWorkerObj>
+    priv sami_outcomes: Map<u64, SamiOutcomeObj>
+    priv sami_sources: Map<u64, SamiSourceObj>
+    priv sami_source_aliases: Map<u64, u64>
+    priv sami_streams: Map<u64, SamiStreamHandleObj>
+    priv next_proc_id: u64
+    priv service_depth: u32
+    priv proc_objs: Map<u64, ProcObj>
+    priv proc_streams: Map<u64, ProcStreamObj>
+    priv destroyed: bool
+}
+
+/// Construct a fresh, empty `MfDState` (lazy guest heap, zero globals).
+pub fn MfDState.new() -> MfDState {
+    MfDState {
+        heaps: []
+        task_ptrs: Map.new()
+        bstr_ptrs: Map.new()
+        live_headers: Map.new()
+        vtables: ComVtables {}
+        rdp_objs: Map.new()
+        mth_objs: Map.new()
+        seg_offsets: Map.new()
+        topo_loaders: Map.new()
+        transcode_profiles: Map.new()
+        pmp_hosts: Map.new()
+        cache_managers: Map.new()
+        next_sami_owner_id: 1u64
+        next_sami_cookie_id: 1u64
+        sami_pending_ops: 0u64
+        sami_plugins: Map.new()
+        sami_cookies: Map.new()
+        sami_cookie_objs: Map.new()
+        sami_workers: Map.new()
+        sami_outcomes: Map.new()
+        sami_sources: Map.new()
+        sami_source_aliases: Map.new()
+        sami_streams: Map.new()
+        next_proc_id: 1u64
+        service_depth: 0u32
+        proc_objs: Map.new()
+        proc_streams: Map.new()
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor matching the uniform package contract.
+pub fn new() -> MfDState {
+    MfDState.new()
+}
+
+/// Return `true` after `.destroy()` has completed.
+pub fn MfDState.is_destroyed(state: MfDState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+/// Does not invoke guest `Release` callbacks during teardown.
+pub fn MfDState.destroy(mut state: MfDState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.task_ptrs.clear()
+    state.bstr_ptrs.clear()
+    state.live_headers.clear()
+    state.vtables = ComVtables {}
+    state.rdp_objs.clear()
+    state.mth_objs.clear()
+    state.seg_offsets.clear()
+    state.topo_loaders.clear()
+    state.transcode_profiles.clear()
+    state.pmp_hosts.clear()
+    state.cache_managers.clear()
+    state.sami_pending_ops = 0u64
+    state.sami_plugins.clear()
+    state.sami_cookies.clear()
+    state.sami_cookie_objs.clear()
+    state.sami_workers.clear()
+    state.sami_outcomes.clear()
+    state.sami_sources.clear()
+    state.sami_source_aliases.clear()
+    state.sami_streams.clear()
+    state.service_depth = 0u32
+    state.proc_objs.clear()
+    state.proc_streams.clear()
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Free a fallback `CoTaskMem` pointer allocated by this state when no host
+/// allocator was wired. Returns `true` if the pointer was owned by this state.
+pub fn MfDState.task_mem_free(mut state: MfDState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a fallback `BSTR` pointer allocated by this state when no host
+/// `SysAllocStringLen` was wired. Returns `true` if owned by this state.
+pub fn MfDState.bstr_free(mut state: MfDState, bstr_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if bstr_va == 0u64 || state.destroyed { return false }
+    if state.bstr_ptrs.remove(bstr_va) is .Some(raw_va) {
+        priv_free(mut state, raw_va)
+        return true
+    }
+    false
+}
+
+/// Read `(id, offset)` from a live `SegmentOffset` `IUnknown*` allocated by
+/// `MFCreateSequencerSegmentOffset` in this state (helper for sibling `0x33`
+/// sequencer interop via `port-runner`).
+pub fn MfDState.read_segment_offset(
+    state: MfDState,
+    punk_va: u64,
+) -> Option<(u32, i64)> needs { port_guest_mem.GuestMemSys } {
+    own_segment_offset(state, punk_va)
+}
+
+/// Return global `DataPtr` exports (`mf.dll` has none in this slice).
+pub fn data_exports(_state: MfDState) -> Vec<MfDDataExport> {
+    []
+}

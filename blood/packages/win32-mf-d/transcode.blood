@@ -1,0 +1,1214 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{transcode,transcode_topology}.rs.
+// Enumeration adapted from Wine 12.0-rc2 dlls/mf/main.c,
+// Copyright (C) 2015 Austin English.
+
+/// `MFCreateTranscodeProfile` (`IMFTranscodeProfile`, 9 slots),
+/// `MFTranscodeGetAudioOutputAvailableTypes`, and `MFCreateTranscodeTopology`.
+namespace win32_mf_d
+
+// ---------------------------------------------------------------------------
+// 1. MFCreateTranscodeProfile (IMFTranscodeProfile, 9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn tp_set_slot(
+    mut state: MfDState,
+    this: u64,
+    idx: u32,
+    attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if !header_matches(this, state.vtables.transcode_prof) || !state.transcode_profiles.contains(this) {
+        return E_INVALIDARG
+    }
+    if attrs != 0u64 {
+        let _ = com_call_add_ref(mut state, attrs)
+    }
+    let .Some(obj) = state.transcode_profiles.get_cloned(this) else {
+        if attrs != 0u64 { let _ = com_call_release(mut state, attrs) }
+        return E_INVALIDARG
+    }
+    let old = match idx {
+        0u32 => obj.audio_va
+        1u32 => obj.video_va
+        _ => obj.container_va
+    }
+    let next = TranscodeProfileObj {
+        refs: obj.refs
+        audio_va: if idx == 0u32 { attrs } else { obj.audio_va }
+        video_va: if idx == 1u32 { attrs } else { obj.video_va }
+        container_va: if idx == 2u32 { attrs } else { obj.container_va }
+    }
+    state.transcode_profiles.insert(this, next)
+    if old != 0u64 { let _ = com_call_release(mut state, old) }
+    S_OK
+}
+
+priv fn tp_get_slot(
+    mut state: MfDState,
+    this: u64,
+    idx: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    if !header_matches(this, state.vtables.transcode_prof) { return E_INVALIDARG }
+    let .Some(obj) = state.transcode_profiles.get_cloned(this) else { return E_INVALIDARG }
+    let v = match idx {
+        0u32 => obj.audio_va
+        1u32 => obj.video_va
+        _ => obj.container_va
+    }
+    if v != 0u64 { let _ = com_call_add_ref(mut state, v) }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, v)
+    S_OK
+}
+
+priv fn dispatch_transcode_prof_vtable(
+    mut state: MfDState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_guest_ptr(state, a.r8) { return hr_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    return hr_rax(hr)
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            if !header_matches(a.rcx, state.vtables.transcode_prof) { return hr_rax(E_INVALIDARG) }
+            let .Some(obj) = state.transcode_profiles.get_cloned(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFTRANSCODE_PROFILE {
+                state.transcode_profiles.insert(a.rcx, TranscodeProfileObj {
+                    refs: sat_add32(obj.refs, 1u32)
+                    audio_va: obj.audio_va, video_va: obj.video_va, container_va: obj.container_va
+                })
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hr_rax(S_OK)
+            } else {
+                hr_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            if !header_matches(a.rcx, state.vtables.transcode_prof) { return 0u64 }
+            let .Some(obj) = state.transcode_profiles.get_cloned(a.rcx) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.transcode_profiles.insert(a.rcx, TranscodeProfileObj {
+                refs: next, audio_va: obj.audio_va, video_va: obj.video_va, container_va: obj.container_va
+            })
+            next.to_u64()
+        }
+        2u64 => {
+            if !header_matches(a.rcx, state.vtables.transcode_prof) { return 0u64 }
+            let .Some(obj) = state.transcode_profiles.remove(a.rcx) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.transcode_profiles.insert(a.rcx, TranscodeProfileObj {
+                    refs: next, audio_va: obj.audio_va, video_va: obj.video_va, container_va: obj.container_va
+                })
+                return next.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            if obj.audio_va != 0u64 { let _ = com_call_release(mut state, obj.audio_va) }
+            if obj.video_va != 0u64 { let _ = com_call_release(mut state, obj.video_va) }
+            if obj.container_va != 0u64 { let _ = com_call_release(mut state, obj.container_va) }
+            0u64
+        }
+        3u64 => hr_rax(tp_set_slot(mut state, a.rcx, 0u32, a.rdx))
+        4u64 => hr_rax(tp_get_slot(mut state, a.rcx, 0u32, a.rdx))
+        5u64 => hr_rax(tp_set_slot(mut state, a.rcx, 1u32, a.rdx))
+        6u64 => hr_rax(tp_get_slot(mut state, a.rcx, 1u32, a.rdx))
+        7u64 => hr_rax(tp_set_slot(mut state, a.rcx, 2u32, a.rdx))
+        8u64 => hr_rax(tp_get_slot(mut state, a.rcx, 2u32, a.rdx))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mf_create_transcode_profile(
+    mut state: MfDState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.transcode_prof])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    state.transcode_profiles.insert(base, TranscodeProfileObj {
+        refs: 1u32, audio_va: 0u64, video_va: 0u64, container_va: 0u64
+    })
+    port_guest_mem.GuestMemSys.wr_u64(out_va, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 2. MFTranscodeGetAudioOutputAvailableTypes
+// ---------------------------------------------------------------------------
+
+priv fn first_audio_encoder(
+    mut state: MfDState,
+    subtype: Guid,
+    flags: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let filter = priv_alloc(mut state, 32u64)
+    if filter == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(filter, MF_MEDIA_TYPE_AUDIO)
+    guest_write_guid_raw(filter + 16u64, subtype)
+    let er = MfDHost.mf_enum_ex(MFT_CATEGORY_AUDIO_ENCODER, flags, 0u64, filter)
+    priv_free(mut state, filter)
+    if er.hr < 0i32 { return .Err(er.hr) }
+    if er.count == 0u32 {
+        task_free(mut state, er.activates_va)
+        return .Err(MF_E_TRANSCODE_NO_MATCHING_ENCODER)
+    }
+    if er.activates_va == 0u64 { return .Err(E_UNEXPECTED) }
+    let first = guest_rd_u64(er.activates_va) ?? 0u64
+    for i in 1u64..er.count.to_u64() {
+        let p = guest_rd_u64(er.activates_va + i * 8u64) ?? 0u64
+        if p != 0u64 { let _ = com_call_release(mut state, p) }
+    }
+    task_free(mut state, er.activates_va)
+    if first == 0u64 { .Err(E_UNEXPECTED) } else { .Ok(first) }
+}
+
+priv fn mf_transcode_get_audio_output_available_types(
+    mut state: MfDState,
+    subtype_va: u64,
+    flags: u32,
+    config_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va != 0u64 && writable_guest_ptr(state, out_va) {
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    }
+    if subtype_va == 0u64 || out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    let subtype = match read_guest_guid(subtype_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let activation = match first_audio_encoder(mut state, subtype, flags) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if config_va != 0u64 {
+        let chr = com_call_slot(mut state, config_va, 32u64, activation, 0u64, 0u64)
+        if chr < 0i32 {
+            let _ = com_call_release(mut state, activation)
+            return chr
+        }
+    }
+    let (ahr, encoder) = activate_object(mut state, activation, IID_IMFTRANSFORM)
+    let _ = com_call_release(mut state, activation)
+    if ahr < 0i32 || encoder == 0u64 { return if ahr < 0i32 { ahr } else { E_UNEXPECTED } }
+    let types = match MfDHost.mf_create_collection() {
+        .Ok(c) => c
+        .Err(hr) => {
+            let _ = mf_shutdown_object(mut state, encoder)
+            let _ = com_call_release(mut state, encoder)
+            return hr
+        }
+    }
+    let index: u32 = 0u32
+    let col_hr: i32 = S_OK
+    while true {
+        let tbuf = priv_alloc_zero(mut state, 8u64)
+        if tbuf == 0u64 { col_hr = E_OUTOFMEMORY; break }
+        let hr = com_call_slot(mut state, encoder, 14u64, 0u64, index.to_u64(), tbuf)
+        let ty = port_guest_mem.GuestMemSys.rd_u64(tbuf)
+        priv_free(mut state, tbuf)
+        if hr == MF_E_NO_MORE_TYPES || hr == S_FALSE {
+            if ty != 0u64 { let _ = com_call_release(mut state, ty) }
+            break
+        }
+        if hr < 0i32 || ty == 0u64 {
+            if ty != 0u64 { let _ = com_call_release(mut state, ty) }
+            col_hr = if hr < 0i32 { hr } else { E_UNEXPECTED }
+            break
+        }
+        let add_hr = com_call_slot(mut state, types, 5u64, ty, 0u64, 0u64)
+        let _ = com_call_release(mut state, ty)
+        if add_hr < 0i32 { col_hr = add_hr; break }
+        if index == std.u32.MAX { col_hr = E_UNEXPECTED; break }
+        index += 1u32
+    }
+    let _ = mf_shutdown_object(mut state, encoder)
+    let _ = com_call_release(mut state, encoder)
+    if col_hr < 0i32 {
+        let _ = com_call_release(mut state, types)
+        return col_hr
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, types)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. MFCreateTranscodeTopology (transcode_topology.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct EncSpec {
+    transform_va: u64
+    input_va: u64
+    output_va: u64
+    has_clsid: bool
+    clsid: Guid
+}
+
+@derive(Eq, Show)
+priv struct TcStream {
+    present: bool = false
+    descriptor_va: u64 = 0u64
+    input_va: u64 = 0u64
+    target_va: u64 = 0u64
+    has_encoder: bool = false
+    encoder: EncSpec = EncSpec {
+        transform_va: 0u64, input_va: 0u64, output_va: 0u64, has_clsid: false, clsid: GUID_ZERO
+    }
+}
+
+priv fn tc_stream_output(s: TcStream) -> u64 {
+    if s.has_encoder { s.encoder.output_va } else { s.target_va }
+}
+
+priv fn tc_release_stream(mut state: MfDState, s: TcStream, shutdown_enc: bool) needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if !s.present { return }
+    if s.has_encoder {
+        if shutdown_enc { let _ = mf_shutdown_object(mut state, s.encoder.transform_va) }
+        let _ = com_call_release(mut state, s.encoder.transform_va)
+        let _ = com_call_release(mut state, s.encoder.input_va)
+        let _ = com_call_release(mut state, s.encoder.output_va)
+    }
+    let _ = com_call_release(mut state, s.descriptor_va)
+    let _ = com_call_release(mut state, s.input_va)
+    let _ = com_call_release(mut state, s.target_va)
+}
+
+priv fn tc_get_opt_attr(mut state: MfDState, obj: u64, key: Guid, wide: bool) -> Result<Option<u64>, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let (hr, val) = if wide {
+        attr_get_u64(mut state, obj, key)
+    } else {
+        let (h, v32) = attr_get_u32(mut state, obj, key)
+        (h, v32.to_u64())
+    }
+    if hr == MF_E_ATTRIBUTENOTFOUND { return .Ok(.None) }
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(.Some(val))
+}
+
+priv fn tc_flag(mut state: MfDState, obj: u64, key: Guid) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match tc_get_opt_attr(mut state, obj, key, false) {
+        .Ok(.None) => .Ok(false)
+        .Ok(.Some(0u64)) => .Ok(false)
+        .Ok(.Some(1u64)) => .Ok(true)
+        .Ok(_) => .Err(MF_E_TRANSCODE_INVALID_PROFILE)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn tc_copy_type(mut state: MfDState, attrs: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let ty = match MfDHost.mf_create_media_type() {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = com_call_slot(mut state, attrs, 32u64, ty, 0u64, 0u64)
+    if hr < 0i32 {
+        let _ = com_call_release(mut state, ty)
+        return .Err(hr)
+    }
+    .Ok(ty)
+}
+
+priv fn tc_overlay_profile(mut state: MfDState, dst: u64, attrs: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let (chr, count) = com_call_out_u32(mut state, attrs, 30u64)
+    if chr < 0i32 { return chr }
+    for i in 0u64..count.to_u64() {
+        let scratch = priv_alloc_zero(mut state, 40u64)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_slot(mut state, attrs, 31u64, i, scratch, scratch + 16u64)
+        if hr < 0i32 { priv_free(mut state, scratch); return hr }
+        let key = guest_read_guid_raw(scratch)
+        let set_hr = if key == MF_TRANSCODE_DONOT_INSERT_ENCODER
+            || key == MF_TRANSCODE_ENCODINGPROFILE
+            || key == MF_TRANSCODE_QUALITYVSSPEED
+        {
+            S_OK
+        } else {
+            com_call_slot(mut state, dst, 18u64, scratch, scratch + 16u64, 0u64)
+        }
+        let clr_hr = prop_variant_clear_guest(mut state, scratch + 16u64)
+        priv_free(mut state, scratch)
+        if set_hr < 0i32 { return set_hr }
+        if clr_hr < 0i32 { return clr_hr }
+    }
+    S_OK
+}
+
+priv fn same_frame_rate(source: u64, target: u64) -> bool {
+    let a = source >> 32u64
+    let b = source & 0xFFFF_FFFFu64
+    let c = target >> 32u64
+    let d = target & 0xFFFF_FFFFu64
+    if b == 0u64 || d == 0u64 { return false }
+    let ad = a * d
+    let cb = c * b
+    let diff = if ad >= cb { ad - cb } else { cb - ad }
+    let prod = std.u64.mul_wide(diff, 1000u64)
+    prod.hi == 0u64 && prod.lo < (b * d)
+}
+
+priv fn tc_target_type(
+    mut state: MfDState,
+    major: Guid,
+    input: u64,
+    attrs: u64,
+    inherit: bool,
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let direct = if attrs != 0u64 {
+        match tc_flag(mut state, attrs, MF_TRANSCODE_DONOT_INSERT_ENCODER) {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        false
+    }
+    let target = if inherit || direct {
+        match tc_copy_type(mut state, input) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        match MfDHost.mf_create_media_type() {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if attrs != 0u64 {
+        let ohr = tc_overlay_profile(mut state, target, attrs)
+        if ohr < 0i32 {
+            let _ = com_call_release(mut state, target)
+            return .Err(ohr)
+        }
+    }
+    match attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE) {
+        .Ok(v) => {
+            if v != major {
+                let _ = com_call_release(mut state, target)
+                return .Err(MF_E_INVALIDMEDIATYPE)
+            }
+        }
+        .Err(hr) => {
+            if hr != MF_E_ATTRIBUTENOTFOUND {
+                let _ = com_call_release(mut state, target)
+                return .Err(MF_E_INVALIDMEDIATYPE)
+            }
+            let shr = attr_set_guid(mut state, target, MF_MT_MAJOR_TYPE, major)
+            if shr < 0i32 {
+                let _ = com_call_release(mut state, target)
+                return .Err(shr)
+            }
+        }
+    }
+    let subtype = match attr_get_guid(mut state, target, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(_) => {
+            let _ = com_call_release(mut state, target)
+            return .Err(MF_E_INVALIDMEDIATYPE)
+        }
+    }
+    if subtype == GUID_ZERO {
+        let _ = com_call_release(mut state, target)
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    if direct {
+        let in_sub = match attr_get_guid(mut state, input, MF_MT_SUBTYPE) {
+            .Ok(g) => g
+            .Err(hr) => {
+                let _ = com_call_release(mut state, target)
+                return .Err(hr)
+            }
+        }
+        if subtype != in_sub {
+            let _ = com_call_release(mut state, target)
+            return .Err(MF_E_INVALIDMEDIATYPE)
+        }
+        let cbuf = priv_alloc_zero(mut state, 4u64)
+        if cbuf == 0u64 {
+            let _ = com_call_release(mut state, target)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let cmphr = com_call_slot(mut state, target, 6u64, input, MF_ATTRIBUTES_MATCH_INTERSECTION.to_u64(), cbuf)
+        let compat = port_guest_mem.GuestMemSys.rd_u32(cbuf).cast_signed()
+        priv_free(mut state, cbuf)
+        if cmphr < 0i32 || compat == 0i32 {
+            let _ = com_call_release(mut state, target)
+            return .Err(if cmphr < 0i32 { cmphr } else { MF_E_INVALIDMEDIATYPE })
+        }
+    }
+    if major == MF_MEDIA_TYPE_VIDEO && !inherit && !direct {
+        match tc_get_opt_attr(mut state, target, MF_MT_INTERLACE_MODE, false) {
+            .Ok(.None) => {
+                let shr = attr_set_u32(mut state, target, MF_MT_INTERLACE_MODE, 2u32)
+                if shr < 0i32 {
+                    let _ = com_call_release(mut state, target)
+                    return .Err(shr)
+                }
+            }
+            .Ok(_) => {}
+            .Err(hr) => {
+                let _ = com_call_release(mut state, target)
+                return .Err(hr)
+            }
+        }
+        let src_fr = match tc_get_opt_attr(mut state, input, MF_MT_FRAME_RATE, true) {
+            .Ok(v) => v
+            .Err(hr) => { let _ = com_call_release(mut state, target); return .Err(hr) }
+        }
+        let req_fr = match tc_get_opt_attr(mut state, target, MF_MT_FRAME_RATE, true) {
+            .Ok(v) => v
+            .Err(hr) => { let _ = com_call_release(mut state, target); return .Err(hr) }
+        }
+        if src_fr is .Some(sf) && req_fr is .Some(rf) && same_frame_rate(sf, rf) {
+            let shr = attr_set_u64(mut state, target, MF_MT_FRAME_RATE, sf)
+            if shr < 0i32 { let _ = com_call_release(mut state, target); return .Err(shr) }
+        }
+    }
+    .Ok((target, direct))
+}
+
+priv fn tc_set_quality(mut state: MfDState, transform: u64, quality: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let codec = match com_call_qi_adopt(mut state, transform, IID_ICODEC_API) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let scratch = priv_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 { let _ = com_call_release(mut state, codec); return E_OUTOFMEMORY }
+    guest_write_guid_raw(scratch, MF_TRANSCODE_QUALITYVSSPEED)
+    port_guest_mem.GuestMemSys.wr_u16(scratch + 16u64, VT_UI4)
+    port_guest_mem.GuestMemSys.wr_u32(scratch + 24u64, quality)
+    let hr = com_call_slot(mut state, codec, 9u64, scratch, scratch + 16u64, 0u64)
+    priv_free(mut state, scratch)
+    let _ = com_call_release(mut state, codec)
+    if hr == S_FALSE { MF_E_TRANSCODE_NO_MATCHING_ENCODER } else { hr }
+}
+
+priv fn tc_set_available_input(mut state: MfDState, transform: u64, target: u64, source: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let major = match attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let keys: Vec<(Guid, bool)> = if major == MF_MEDIA_TYPE_VIDEO {
+        [
+            (MF_MT_FRAME_SIZE, true)
+            (MF_MT_FRAME_RATE, true)
+            (MF_MT_PIXEL_ASPECT_RATIO, true)
+            (MF_MT_INTERLACE_MODE, false)
+        ]
+    } else if major == MF_MEDIA_TYPE_AUDIO {
+        [
+            (MF_MT_AUDIO_NUM_CHANNELS, false)
+            (MF_MT_AUDIO_SAMPLES_PER_SECOND, false)
+            (MF_MT_AUDIO_CHANNEL_MASK, false)
+        ]
+    } else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let index: u32 = 0u32
+    while true {
+        let pbuf = priv_alloc_zero(mut state, 8u64)
+        if pbuf == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_slot(mut state, transform, 13u64, 0u64, index.to_u64(), pbuf)
+        let offered = port_guest_mem.GuestMemSys.rd_u64(pbuf)
+        priv_free(mut state, pbuf)
+        if hr == MF_E_NO_MORE_TYPES || hr == S_FALSE {
+            if offered != 0u64 { let _ = com_call_release(mut state, offered) }
+            break
+        }
+        if hr < 0i32 || offered == 0u64 {
+            if offered != 0u64 { let _ = com_call_release(mut state, offered) }
+            return if hr < 0i32 { hr } else { E_UNEXPECTED }
+        }
+        let ok_maj = match attr_get_guid(mut state, offered, MF_MT_MAJOR_TYPE) {
+            .Ok(g) => g == major
+            .Err(_) => false
+        }
+        if ok_maj {
+            let cand = match tc_copy_type(mut state, offered) {
+                .Ok(c) => c
+                .Err(ehr) => { let _ = com_call_release(mut state, offered); return ehr }
+            }
+            for ki in 0u64..keys.len() {
+                let (key, wide) = keys[ki]
+                match tc_get_opt_attr(mut state, cand, key, wide) {
+                    .Ok(.Some(_)) => continue
+                    .Ok(.None) => {}
+                    .Err(ehr) => {
+                        let _ = com_call_release(mut state, cand)
+                        let _ = com_call_release(mut state, offered)
+                        return ehr
+                    }
+                }
+                let hints: [u64; 2] = [target, source]
+                for hi in 0u64..2u64 {
+                    let h = hints[hi]
+                    if h == 0u64 { continue }
+                    if key == MF_MT_AUDIO_CHANNEL_MASK {
+                        let hc = match tc_get_opt_attr(mut state, h, MF_MT_AUDIO_NUM_CHANNELS, false) {
+                            .Ok(v) => v
+                            .Err(ehr) => {
+                                let _ = com_call_release(mut state, cand)
+                                let _ = com_call_release(mut state, offered)
+                                return ehr
+                            }
+                        }
+                        let cc = match tc_get_opt_attr(mut state, cand, MF_MT_AUDIO_NUM_CHANNELS, false) {
+                            .Ok(v) => v
+                            .Err(ehr) => {
+                                let _ = com_call_release(mut state, cand)
+                                let _ = com_call_release(mut state, offered)
+                                return ehr
+                            }
+                        }
+                        if hc != cc { continue }
+                    }
+                    match tc_get_opt_attr(mut state, h, key, wide) {
+                        .Ok(.Some(val)) => {
+                            let shr = if wide {
+                                attr_set_u64(mut state, cand, key, val)
+                            } else {
+                                attr_set_u32(mut state, cand, key, (val & 0xFFFF_FFFFu64).to_u32())
+                            }
+                            if shr < 0i32 {
+                                let _ = com_call_release(mut state, cand)
+                                let _ = com_call_release(mut state, offered)
+                                return shr
+                            }
+                            break
+                        }
+                        .Ok(.None) => {}
+                        .Err(ehr) => {
+                            let _ = com_call_release(mut state, cand)
+                            let _ = com_call_release(mut state, offered)
+                            return ehr
+                        }
+                    }
+                }
+            }
+            let ihr = com_call_slot(mut state, transform, 15u64, 0u64, cand, 0u64)
+            let _ = com_call_release(mut state, cand)
+            let _ = com_call_release(mut state, offered)
+            if ihr != MF_E_INVALIDMEDIATYPE && ihr != MF_E_INVALIDTYPE { return ihr }
+        } else {
+            let _ = com_call_release(mut state, offered)
+        }
+        if index == std.u32.MAX { break }
+        index += 1u32
+    }
+    MF_E_INVALIDMEDIATYPE
+}
+
+priv fn tc_set_encoder_input(mut state: MfDState, transform: u64, input: u64, target: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let hr = com_call_slot(mut state, transform, 15u64, 0u64, input, 0u64)
+    if hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_INVALIDTYPE { return hr }
+    tc_set_available_input(mut state, transform, target, input)
+}
+
+priv fn tc_configure_transform(
+    mut state: MfDState,
+    transform: u64,
+    input: u64,
+    target: u64,
+    quality: Option<u32>,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let (ahr, attrs) = com_call_out_ptr0(mut state, transform, 8u64)
+    if ahr >= 0i32 && attrs != 0u64 {
+        let is_async = match tc_flag(mut state, attrs, MF_TRANSFORM_ASYNC) {
+            .Ok(b) => b
+            .Err(hr) => { let _ = com_call_release(mut state, attrs); return .Err(hr) }
+        }
+        if is_async {
+            let uhr = attr_set_u32(mut state, attrs, MF_TRANSFORM_ASYNC_UNLOCK, 1u32)
+            if uhr < 0i32 { let _ = com_call_release(mut state, attrs); return .Err(uhr) }
+        }
+        let _ = com_call_release(mut state, attrs)
+    }
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let chr = com_call_slot(mut state, transform, 4u64, sc, sc + 4u64, 0u64)
+    let ins = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let outs = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64)
+    if chr < 0i32 { priv_free(mut state, sc); return .Err(chr) }
+    if ins != 1u32 || outs != 1u32 { priv_free(mut state, sc); return .Err(MF_E_TRANSCODE_NO_MATCHING_ENCODER) }
+    let id_hr = com_call_slot4(mut state, transform, 5u64, 1u64, sc + 8u64, 1u64, sc + 12u64)
+    let in_id = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+    let out_id = port_guest_mem.GuestMemSys.rd_u32(sc + 12u64)
+    priv_free(mut state, sc)
+    if id_hr != E_NOTIMPL {
+        if id_hr < 0i32 { return .Err(id_hr) }
+        if in_id != 0u32 || out_id != 0u32 { return .Err(MF_E_TRANSCODE_NO_MATCHING_ENCODER) }
+    }
+    if quality is .Some(q) {
+        let qhr = tc_set_quality(mut state, transform, q)
+        if qhr < 0i32 { return .Err(qhr) }
+    }
+    let ohr = com_call_slot(mut state, transform, 16u64, 0u64, target, 0u64)
+    if ohr == MF_E_TRANSFORM_TYPE_NOT_SET {
+        let ihr = tc_set_encoder_input(mut state, transform, input, target)
+        if ihr < 0i32 { return .Err(ihr) }
+        let ohr2 = com_call_slot(mut state, transform, 16u64, 0u64, target, 0u64)
+        if ohr2 < 0i32 { return .Err(ohr2) }
+    } else if ohr < 0i32 {
+        return .Err(ohr)
+    } else {
+        let ihr = tc_set_encoder_input(mut state, transform, input, target)
+        if ihr < 0i32 { return .Err(ihr) }
+    }
+    let (gi_hr, cur_in) = com_call_out_ptr(mut state, transform, 17u64, 0u64)
+    if gi_hr < 0i32 || cur_in == 0u64 { return .Err(if gi_hr < 0i32 { gi_hr } else { E_UNEXPECTED }) }
+    let (go_hr, cur_out) = com_call_out_ptr(mut state, transform, 18u64, 0u64)
+    if go_hr < 0i32 || cur_out == 0u64 {
+        let _ = com_call_release(mut state, cur_in)
+        return .Err(if go_hr < 0i32 { go_hr } else { E_UNEXPECTED })
+    }
+    let ok: Result<(), i32> = match (
+        attr_get_guid(mut state, cur_in, MF_MT_MAJOR_TYPE),
+        attr_get_guid(mut state, cur_in, MF_MT_SUBTYPE),
+        attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE),
+        attr_get_guid(mut state, target, MF_MT_SUBTYPE),
+        attr_get_guid(mut state, cur_out, MF_MT_MAJOR_TYPE),
+        attr_get_guid(mut state, cur_out, MF_MT_SUBTYPE),
+    ) {
+        (.Ok(im), .Ok(isub), .Ok(tm), .Ok(tsub), .Ok(om), .Ok(osub)) => {
+            if im != tm || isub == GUID_ZERO || om != tm || osub != tsub { .Err(MF_E_INVALIDMEDIATYPE) } else { .Ok(()) }
+        }
+        (.Err(e), _, _, _, _, _) => .Err(e)
+        (_, .Err(e), _, _, _, _) => .Err(e)
+        (_, _, .Err(e), _, _, _) => .Err(e)
+        (_, _, _, .Err(e), _, _) => .Err(e)
+        (_, _, _, _, .Err(e), _) => .Err(e)
+        (_, _, _, _, _, .Err(e)) => .Err(e)
+    }
+    if ok is .Err(e) {
+        let _ = com_call_release(mut state, cur_in)
+        let _ = com_call_release(mut state, cur_out)
+        return .Err(e)
+    }
+    .Ok((cur_in, cur_out))
+}
+
+priv fn tc_select_encoder(
+    mut state: MfDState,
+    input: u64,
+    target: u64,
+    hardware: bool,
+    quality: Option<u32>,
+) -> Result<EncSpec, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let major = match attr_get_guid(mut state, target, MF_MT_MAJOR_TYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let subtype = match attr_get_guid(mut state, target, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let cat = if major == MF_MEDIA_TYPE_AUDIO { MFT_CATEGORY_AUDIO_ENCODER } else { MFT_CATEGORY_VIDEO_ENCODER }
+    let hw_flag = if hardware { MFT_ENUM_FLAG_HARDWARE } else { 0u32 }
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | hw_flag
+        | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_TRANSCODE_ONLY | MFT_ENUM_FLAG_SORTANDFILTER
+    let filter = priv_alloc(mut state, 32u64)
+    if filter == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(filter, major)
+    guest_write_guid_raw(filter + 16u64, subtype)
+    let er = MfDHost.mf_enum_ex(cat, flags, 0u64, filter)
+    priv_free(mut state, filter)
+    if er.hr < 0i32 { return .Err(er.hr) }
+    if er.count != 0u32 && er.activates_va == 0u64 { return .Err(E_UNEXPECTED) }
+    let found: Result<EncSpec, i32> = .Err(MF_E_TRANSCODE_NO_MATCHING_ENCODER)
+    for i in 0u64..er.count.to_u64() {
+        let act = guest_rd_u64(er.activates_va + i * 8u64) ?? 0u64
+        if act == 0u64 { continue }
+        let skip = match found {
+            .Ok(_) => true
+            .Err(e) => e == E_OUTOFMEMORY
+        }
+        if !skip {
+            let (ahr, xform) = activate_object(mut state, act, IID_IMFTRANSFORM)
+            if ahr < 0i32 || xform == 0u64 {
+                if ahr == E_OUTOFMEMORY { found = .Err(E_OUTOFMEMORY) }
+            } else {
+                match tc_configure_transform(mut state, xform, input, target, quality) {
+                    .Ok((ci, co)) => {
+                        let (has_clsid, clsid) = match attr_get_guid(mut state, act, MFT_TRANSFORM_CLSID_ATTRIBUTE) {
+                            .Ok(g) => if g != GUID_ZERO { (true, g) } else { (false, GUID_ZERO) }
+                            .Err(_) => (false, GUID_ZERO)
+                        }
+                        found = .Ok(EncSpec { transform_va: xform, input_va: ci, output_va: co, has_clsid, clsid })
+                    }
+                    .Err(ehr) => {
+                        let _ = mf_shutdown_object(mut state, xform)
+                        let _ = com_call_release(mut state, xform)
+                        if ehr == E_OUTOFMEMORY { found = .Err(E_OUTOFMEMORY) }
+                    }
+                }
+            }
+        }
+        let _ = com_call_release(mut state, act)
+    }
+    task_free(mut state, er.activates_va)
+    found
+}
+
+priv fn tc_container_type(mut state: MfDState, container: u64) -> Result<Guid, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    match attr_get_guid(mut state, container, MF_TRANSCODE_CONTAINERTYPE) {
+        .Ok(k) => {
+            if k == MF_TRANSCODE_CONTAINER_MPEG4 || k == MF_TRANSCODE_CONTAINER_3GP
+                || k == MF_TRANSCODE_CONTAINER_MP3 || k == MF_TRANSCODE_CONTAINER_ASF
+            {
+                .Ok(k)
+            } else {
+                .Err(MF_E_TRANSCODE_INVALID_PROFILE)
+            }
+        }
+        .Err(hr) => if hr == MF_E_ATTRIBUTENOTFOUND {
+            .Err(MF_E_TRANSCODE_NO_CONTAINERTYPE)
+        } else {
+            .Err(MF_E_TRANSCODE_INVALID_PROFILE)
+        }
+    }
+}
+
+priv fn tc_add_node(mut state: MfDState, graph: u64, kind: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    let n = match MfDHost.mf_create_topology_node(kind) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = com_call_slot(mut state, graph, 34u64, n, 0u64, 0u64)
+    if hr < 0i32 { let _ = com_call_release(mut state, n); return .Err(hr) }
+    .Ok(n)
+}
+
+priv fn tc_add_stream_nodes(
+    mut state: MfDState,
+    s: TcStream,
+    graph: u64,
+    source: u64,
+    pd: u64,
+    sink: u64,
+    stream_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let upstream = match tc_add_node(mut state, graph, MF_TOPOLOGY_SOURCESTREAM_NODE) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let hr = attr_set_unk(mut state, upstream, MF_TOPONODE_SOURCE, source)
+    if hr >= 0i32 { hr = attr_set_unk(mut state, upstream, MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd) }
+    if hr >= 0i32 { hr = attr_set_unk(mut state, upstream, MF_TOPONODE_STREAM_DESCRIPTOR, s.descriptor_va) }
+    if hr >= 0i32 { hr = com_call_slot(mut state, upstream, 44u64, 0u64, s.input_va, 0u64) }
+    if hr < 0i32 { let _ = com_call_release(mut state, upstream); return hr }
+    if s.has_encoder {
+        let xform = match tc_add_node(mut state, graph, MF_TOPOLOGY_TRANSFORM_NODE) {
+            .Ok(p) => p
+            .Err(ehr) => { let _ = com_call_release(mut state, upstream); return ehr }
+        }
+        hr = com_call_slot(mut state, xform, 33u64, s.encoder.transform_va, 0u64, 0u64)
+        if hr >= 0i32 && s.encoder.has_clsid {
+            hr = attr_set_guid(mut state, xform, MF_TOPONODE_TRANSFORM_OBJECTID, s.encoder.clsid)
+        }
+        if hr >= 0i32 { hr = com_call_slot(mut state, xform, 46u64, 0u64, s.encoder.input_va, 0u64) }
+        if hr >= 0i32 { hr = com_call_slot(mut state, xform, 44u64, 0u64, s.encoder.output_va, 0u64) }
+        if hr >= 0i32 { hr = com_call_slot(mut state, upstream, 40u64, 0u64, xform, 0u64) }
+        let _ = com_call_release(mut state, upstream)
+        if hr < 0i32 { let _ = com_call_release(mut state, xform); return hr }
+        upstream = xform
+    }
+    hr = attr_set_u32(mut state, upstream, MF_TOPONODE_CONNECT_METHOD, MF_CONNECT_DIRECT)
+    if hr < 0i32 { let _ = com_call_release(mut state, upstream); return hr }
+    let out_node = match tc_add_node(mut state, graph, MF_TOPOLOGY_OUTPUT_NODE) {
+        .Ok(p) => p
+        .Err(ehr) => { let _ = com_call_release(mut state, upstream); return ehr }
+    }
+    hr = com_call_slot(mut state, out_node, 33u64, sink, 0u64, 0u64)
+    if hr >= 0i32 { hr = attr_set_u32(mut state, out_node, MF_TOPONODE_STREAMID, stream_id) }
+    if hr >= 0i32 { hr = com_call_slot(mut state, out_node, 46u64, 0u64, tc_stream_output(s), 0u64) }
+    if hr >= 0i32 { hr = com_call_slot(mut state, upstream, 40u64, 0u64, out_node, 0u64) }
+    let _ = com_call_release(mut state, out_node)
+    let _ = com_call_release(mut state, upstream)
+    hr
+}
+
+priv fn tc_configure_asf(
+    mut state: MfDState,
+    info: u64,
+    vs: TcStream,
+    vid: u32,
+    as_: TcStream,
+    aid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let prof = match MfDHost.mf_create_asf_profile() {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let items: [(bool, u64, u32); 2] = [
+        (vs.present, tc_stream_output(vs), vid)
+        (as_.present, tc_stream_output(as_), aid)
+    ]
+    for i in 0u64..2u64 {
+        let (present, out_mt, id) = items[i]
+        if !present { continue }
+        let (chr, cfg) = com_call_out_ptr(mut state, prof, 38u64, out_mt)
+        if chr < 0i32 || cfg == 0u64 {
+            let _ = com_call_release(mut state, prof)
+            return if chr < 0i32 { chr } else { E_UNEXPECTED }
+        }
+        let shr = com_call_slot(mut state, cfg, 35u64, id.to_u64(), 0u64, 0u64)
+        let ahr = if shr >= 0i32 { com_call_slot(mut state, prof, 36u64, cfg, 0u64, 0u64) } else { shr }
+        let _ = com_call_release(mut state, cfg)
+        if ahr < 0i32 { let _ = com_call_release(mut state, prof); return ahr }
+    }
+    let phr = com_call_slot(mut state, info, 7u64, prof, 0u64, 0u64)
+    let _ = com_call_release(mut state, prof)
+    if phr < 0i32 { return phr }
+    MfDHost.mf_validate_asf_sink_profile(info)
+}
+
+priv fn tc_configure_profile(
+    mut state: MfDState,
+    provider: u64,
+    vs: TcStream,
+    as_: TcStream,
+    container: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let abuf = priv_alloc_zero(mut state, 8u64)
+    if abuf == 0u64 { return E_OUTOFMEMORY }
+    let chr = mf_create_transcode_profile(mut state, abuf)
+    let adj = port_guest_mem.GuestMemSys.rd_u64(abuf)
+    priv_free(mut state, abuf)
+    if chr < 0i32 || adj == 0u64 { return if chr < 0i32 { chr } else { E_UNEXPECTED } }
+    let hr = com_call_slot(mut state, adj, 7u64, container, 0u64, 0u64)
+    if hr >= 0i32 && vs.present { hr = com_call_slot(mut state, adj, 5u64, tc_stream_output(vs), 0u64, 0u64) }
+    if hr >= 0i32 && as_.present { hr = com_call_slot(mut state, adj, 3u64, tc_stream_output(as_), 0u64, 0u64) }
+    if hr >= 0i32 { hr = com_call_slot(mut state, provider, 5u64, adj, 0u64, 0u64) }
+    let _ = com_call_release(mut state, adj)
+    hr
+}
+
+priv fn tc_has_attr(mut state: MfDState, attrs: u64, key: Guid) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys, MfDHost
+} {
+    if attrs == 0u64 { return .Ok(false) }
+    let sc = priv_alloc_zero(mut state, 20u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_slot(mut state, attrs, 4u64, sc, sc + 16u64, 0u64)
+    priv_free(mut state, sc)
+    if hr == MF_E_ATTRIBUTENOTFOUND { .Ok(false) } else if hr < 0i32 { .Err(hr) } else { .Ok(true) }
+}
+
+priv fn tc_configure_stream(
+    mut state: MfDState,
+    descriptor: u64,
+    handler: u64,
+    major: Guid,
+    attrs: u64,
+    inherit: bool,
+    hardware: bool,
+) -> Result<TcStream, i32> needs { port_guest_mem.GuestMemSys, MfDHost } {
+    let (ihr0, in0) = com_call_out_ptr0(mut state, handler, 7u64)
+    let input = if ihr0 == MF_E_NOT_INITIALIZED {
+        let (ihr1, in1) = com_call_out_ptr(mut state, handler, 5u64, 0u64)
+        if ihr1 < 0i32 || in1 == 0u64 { return .Err(if ihr1 < 0i32 { ihr1 } else { E_UNEXPECTED }) }
+        in1
+    } else if ihr0 < 0i32 || in0 == 0u64 {
+        return .Err(if ihr0 < 0i32 { ihr0 } else { E_UNEXPECTED })
+    } else {
+        in0
+    }
+    let (target, direct) = match tc_target_type(mut state, major, input, attrs, inherit) {
+        .Ok(pair) => pair
+        .Err(hr) => { let _ = com_call_release(mut state, input); return .Err(hr) }
+    }
+    let has_encoder = false
+    let enc = EncSpec { transform_va: 0u64, input_va: 0u64, output_va: 0u64, has_clsid: false, clsid: GUID_ZERO }
+    if !direct {
+        let quality: Option<u32> = if attrs != 0u64 {
+            match tc_get_opt_attr(mut state, attrs, MF_TRANSCODE_QUALITYVSSPEED, false) {
+                .Ok(.Some(v)) => {
+                    if v <= 100u64 { .Some(v.to_u32()) } else {
+                        let _ = com_call_release(mut state, target)
+                        let _ = com_call_release(mut state, input)
+                        return .Err(MF_E_TRANSCODE_INVALID_PROFILE)
+                    }
+                }
+                .Ok(.None) => .None
+                .Err(hr) => {
+                    let _ = com_call_release(mut state, target)
+                    let _ = com_call_release(mut state, input)
+                    return .Err(hr)
+                }
+            }
+        } else {
+            .None
+        }
+        match tc_select_encoder(mut state, input, target, hardware, quality) {
+            .Ok(e) => { has_encoder = true; enc = e }
+            .Err(hr) => {
+                let _ = com_call_release(mut state, target)
+                let _ = com_call_release(mut state, input)
+                return .Err(hr)
+            }
+        }
+    }
+    .Ok(TcStream { present: true, descriptor_va: descriptor, input_va: input, target_va: target, has_encoder, encoder: enc })
+}
+
+priv fn tc_cleanup(
+    mut state: MfDState,
+    source: u64,
+    profile: u64,
+    container: u64,
+    activation: u64,
+    cfg_obj: u64,
+    video: u64,
+    audio: u64,
+    pd: u64,
+    vs: TcStream,
+    as_: TcStream,
+    committed: bool,
+) needs { port_guest_mem.GuestMemSys, MfDHost } {
+    tc_release_stream(mut state, vs, !committed)
+    tc_release_stream(mut state, as_, !committed)
+    if pd != 0u64 { let _ = com_call_release(mut state, pd) }
+    if audio != 0u64 { let _ = com_call_release(mut state, audio) }
+    if video != 0u64 { let _ = com_call_release(mut state, video) }
+    if cfg_obj != 0u64 { let _ = com_call_release(mut state, cfg_obj) }
+    if activation != 0u64 { let _ = com_call_release(mut state, activation) }
+    if container != 0u64 { let _ = com_call_release(mut state, container) }
+    if profile != 0u64 { let _ = com_call_release(mut state, profile) }
+    if source != 0u64 { let _ = com_call_release(mut state, source) }
+}
+
+priv fn mf_create_transcode_topology(
+    mut state: MfDState,
+    src_in: u64,
+    name_va: u64,
+    prof_in: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfDHost } {
+    if out_va == 0u64 || !writable_guest_ptr(state, out_va) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    if name_va == 0u64 || src_in == 0u64 || prof_in == 0u64 { return E_POINTER }
+    let source = match com_call_qi_adopt(mut state, src_in, IID_IMFMEDIA_SOURCE) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let profile = match com_call_qi_adopt(mut state, prof_in, IID_IMFTRANSCODE_PROFILE) {
+        .Ok(p) => p
+        .Err(hr) => { let _ = com_call_release(mut state, source); return hr }
+    }
+    let (chr, container) = com_call_out_ptr0(mut state, profile, 8u64)
+    let vs = TcStream {}
+    let as_ = TcStream {}
+    if chr < 0i32 || container == 0u64 {
+        tc_cleanup(mut state, source, profile, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, vs, as_, false)
+        return if chr < 0i32 { chr } else { MF_E_TRANSCODE_NO_CONTAINERTYPE }
+    }
+    let kind = match tc_container_type(mut state, container) {
+        .Ok(k) => k
+        .Err(hr) => {
+            tc_cleanup(mut state, source, profile, container, 0u64, 0u64, 0u64, 0u64, 0u64, vs, as_, false)
+            return hr
+        }
+    }
+    let is_asf = kind == MF_TRANSCODE_CONTAINER_ASF
+    let activation: u64 = 0u64
+    let cfg_obj: u64 = 0u64
+    if is_asf {
+        let info = match MfDHost.mf_create_asf_content_info() {
+            .Ok(p) => p
+            .Err(hr) => {
+                tc_cleanup(mut state, source, profile, container, 0u64, 0u64, 0u64, 0u64, 0u64, vs, as_, false)
+                return hr
+            }
+        }
+        let act = match MfDHost.mf_create_asf_media_sink_activate(name_va, info) {
+            .Ok(p) => p
+            .Err(hr) => {
+                tc_cleanup(mut state, source, profile, container, 0u64, info, 0u64, 0u64, 0u64, vs, as_, false)
+                return hr
+            }
+        }
+        activation = act
+        cfg_obj = info
+    } else {
+        let act = match MfDHost.mf_create_transcode_sink_activate() {
+            .Ok(p) => p
+            .Err(hr) => {
+                tc_cleanup(mut state, source, profile, container, 0u64, 0u64, 0u64, 0u64, 0u64, vs, as_, false)
+                return hr
+            }
+        }
+        let prov = match com_call_qi_adopt(mut state, act, IID_IMFTRANSCODE_SINK_INFO_PROVIDER) {
+            .Ok(p) => p
+            .Err(hr) => {
+                tc_cleanup(mut state, source, profile, container, act, 0u64, 0u64, 0u64, 0u64, vs, as_, false)
+                return hr
+            }
+        }
+        let shr = com_call_slot(mut state, prov, 3u64, name_va, 0u64, 0u64)
+        if shr < 0i32 {
+            tc_cleanup(mut state, source, profile, container, act, prov, 0u64, 0u64, 0u64, vs, as_, false)
+            return shr
+        }
+        activation = act
+        cfg_obj = prov
+    }
+    let inherit = match tc_flag(mut state, container, MF_TRANSCODE_ADJUST_PROFILE_FLAGS) {
+        .Ok(b) => b
+        .Err(hr) => { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, 0u64, 0u64, 0u64, vs, as_, false); return hr }
+    }
+    let hardware = match tc_flag(mut state, container, MF_TRANSCODE_TOPOLOGYMODE) {
+        .Ok(b) => b
+        .Err(hr) => { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, 0u64, 0u64, 0u64, vs, as_, false); return hr }
+    }
+    let (vhr, video) = com_call_out_ptr0(mut state, profile, 6u64)
+    if vhr < 0i32 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, 0u64, 0u64, vs, as_, false); return vhr }
+    let (ahr, audio) = com_call_out_ptr0(mut state, profile, 4u64)
+    if ahr < 0i32 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, 0u64, vs, as_, false); return ahr }
+    if is_asf {
+        let ep_v = tc_has_attr(mut state, video, MF_TRANSCODE_ENCODINGPROFILE)
+        let ep_a = tc_has_attr(mut state, audio, MF_TRANSCODE_ENCODINGPROFILE)
+        let bad = match (ep_v, ep_a) {
+            (.Err(e), _) => e
+            (_, .Err(e)) => e
+            (.Ok(bv), .Ok(ba)) => if bv || ba { MF_E_TRANSCODE_INVALID_PROFILE } else { S_OK }
+        }
+        if bad < 0i32 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, 0u64, vs, as_, false); return bad }
+    }
+    let use_all = inherit && video == 0u64 && audio == 0u64
+    let (pd_hr, pd) = com_call_out_ptr0(mut state, source, 8u64)
+    if pd_hr < 0i32 || pd == 0u64 {
+        tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, 0u64, vs, as_, false)
+        return if pd_hr < 0i32 { pd_hr } else { E_UNEXPECTED }
+    }
+    let (cnt_hr, count) = com_call_out_u32(mut state, pd, 33u64)
+    if cnt_hr < 0i32 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false); return cnt_hr }
+    let any_selected = false
+    for i in 0u64..count.to_u64() {
+        let sc = priv_alloc_zero(mut state, 16u64)
+        if sc == 0u64 { tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false); return E_OUTOFMEMORY }
+        let ghr = com_call_slot(mut state, pd, 34u64, i, sc, sc + 8u64)
+        let sel = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
+        let desc = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        priv_free(mut state, sc)
+        if ghr < 0i32 || desc == 0u64 {
+            if desc != 0u64 { let _ = com_call_release(mut state, desc) }
+            tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+            return if ghr < 0i32 { ghr } else { E_UNEXPECTED }
+        }
+        if sel == 0i32 { let _ = com_call_release(mut state, desc); continue }
+        any_selected = true
+        let (hhr, handler) = com_call_out_ptr0(mut state, desc, 34u64)
+        if hhr < 0i32 || handler == 0u64 {
+            let _ = com_call_release(mut state, desc)
+            tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+            return if hhr < 0i32 { hhr } else { E_UNEXPECTED }
+        }
+        let mbuf = priv_alloc_zero(mut state, 16u64)
+        if mbuf == 0u64 {
+            let _ = com_call_release(mut state, handler)
+            let _ = com_call_release(mut state, desc)
+            tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+            return E_OUTOFMEMORY
+        }
+        let mhr = com_call_slot(mut state, handler, 8u64, mbuf, 0u64, 0u64)
+        let major = guest_read_guid_raw(mbuf)
+        priv_free(mut state, mbuf)
+        if mhr < 0i32 {
+            let _ = com_call_release(mut state, handler)
+            let _ = com_call_release(mut state, desc)
+            tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+            return mhr
+        }
+        let take_video = major == MF_MEDIA_TYPE_VIDEO && kind != MF_TRANSCODE_CONTAINER_MP3 && !vs.present && (use_all || video != 0u64)
+        let take_audio = major == MF_MEDIA_TYPE_AUDIO && !as_.present && (use_all || audio != 0u64)
+        if take_video || take_audio {
+            let sa = if take_video { video } else { audio }
+            let cfg_res = tc_configure_stream(mut state, desc, handler, major, sa, inherit, hardware)
+            let _ = com_call_release(mut state, handler)
+            match cfg_res {
+                .Ok(st) => {
+                    if take_video { vs = st } else { as_ = st }
+                }
+                .Err(ehr) => {
+                    let _ = com_call_release(mut state, desc)
+                    tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+                    return ehr
+                }
+            }
+        } else {
+            let _ = com_call_release(mut state, handler)
+            let _ = com_call_release(mut state, desc)
+            let dhr = com_call_slot(mut state, pd, 36u64, i, 0u64, 0u64)
+            if dhr < 0i32 {
+                tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+                return dhr
+            }
+        }
+    }
+    if !any_selected {
+        tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+        return MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED
+    }
+    if !vs.present && !as_.present {
+        tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+        return MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS
+    }
+    let vid: u32 = if vs.present { 1u32 } else { 0u32 }
+    let aid: u32 = if as_.present { 1u32 + vid } else { 0u32 }
+    let sink_hr = if is_asf {
+        tc_configure_asf(mut state, cfg_obj, vs, vid, as_, aid)
+    } else {
+        tc_configure_profile(mut state, cfg_obj, vs, as_, container)
+    }
+    if sink_hr < 0i32 {
+        tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+        return sink_hr
+    }
+    let graph = match MfDHost.mf_create_topology() {
+        .Ok(g) => g
+        .Err(hr) => {
+            tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+            return hr
+        }
+    }
+    let mut_hr = attr_set_u32(mut state, graph, MF_TOPOLOGY_HARDWARE_MODE, if hardware { 1u32 } else { 0u32 })
+    if mut_hr >= 0i32 && vs.present { mut_hr = tc_add_stream_nodes(mut state, vs, graph, source, pd, activation, vid) }
+    if mut_hr >= 0i32 && as_.present { mut_hr = tc_add_stream_nodes(mut state, as_, graph, source, pd, activation, aid) }
+    if mut_hr < 0i32 {
+        let _ = com_call_release(mut state, graph)
+        tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, false)
+        return mut_hr
+    }
+    tc_cleanup(mut state, source, profile, container, activation, cfg_obj, video, audio, pd, vs, as_, true)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, graph)
+    S_OK
+}
