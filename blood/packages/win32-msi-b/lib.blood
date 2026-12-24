@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{cache238,automation,
+// registration/{component,patch,source,usage,transaction,transforms,servicing,filelist}}.rs,
+// adapted from Wine 12.0-rc2 dlls/msi/. Copyright (C) 2002-2005 Mike McCormack,
+// 2004-2005 Aric Stewart, 2007 Misha Koshelev, 2010-2011 Hans Leidekker for
+// CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free `MsiBState` with lazy `GuestHeap`, idempotent `.destroy()`,
+/// per-thread enumeration cursors (keyed by thread ID — zero new TLS slots),
+/// feature-state cache, usage metrics, registration/transaction/transform/patch
+/// overlays, file-record array ownership, and Automation COM object tables.
+namespace win32_msi_b
+
+// ---------------------------------------------------------------------------
+// Internal record types stored inside `MsiBState`
+// ---------------------------------------------------------------------------
+
+priv struct FeatureCacheKey {
+    context: u32
+    sid: str
+    product: str
+    feature: str
+}
+
+priv struct FeatureCacheEntry {
+    key: FeatureCacheKey
+    state: i32
+    byte_charge: u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct FeatureUsage {
+    count: u32 = 0u32
+    has_date: bool = false
+    date: u16 = 0u16
+}
+
+priv struct CompQuery {
+    component: Option<str>
+    user: Option<str>
+    contexts: u32
+    extended: bool
+}
+
+priv struct CompItem {
+    guid: str
+    context: u32
+}
+
+priv struct CompCursor {
+    query: CompQuery
+    items: Vec<CompItem>
+    next: u32
+    probe: bool
+}
+
+priv struct PatchSearch {
+    product: Option<str>
+    sid: Option<str>
+    contexts: u32
+    filter: u32
+}
+
+priv struct PatchCursor {
+    search: PatchSearch
+    last_index: u32
+    probe: bool
+}
+
+priv struct SourceOwner {
+    patch: str
+    sid: str
+    managed: bool
+}
+
+priv struct SourceLocation {
+    name: str
+    root: u64
+    patch: Option<SourceOwner>
+}
+
+priv struct SourceCursor {
+    location: SourceLocation
+    flags: u32
+    next: u32
+}
+
+@derive(Eq)
+priv struct RegRawValue {
+    kind: u32
+    bytes: Vec<u8>
+}
+
+priv enum JournalUndo {
+    Value { name: str, before: Option<RegRawValue>, after: Option<RegRawValue> }
+    Created
+    Removed
+    Renamed(str)
+}
+
+priv struct JournalEntry {
+    hive: u64
+    path: str
+    undo: JournalUndo
+}
+
+priv struct Journal {
+    entries: Vec<JournalEntry>
+}
+
+@derive(Eq)
+priv struct TransformIdentity {
+    names: str
+    hashes: Vec<Vec<u8>>
+}
+
+priv struct CachedTransform {
+    base: Vec<u8>
+    identity: TransformIdentity
+    external: Map<u64, Vec<u8>>
+}
+
+@derive(Eq)
+priv struct PatchVersions {
+    advertised: Option<u32>
+    version: Option<u32>
+    major: Option<u32>
+    minor: Option<u32>
+    display: Option<str>
+}
+
+priv struct PatchRegEntry {
+    id: str
+    packed_id: str
+    path: str
+    hash: Vec<u8>
+    transforms: str
+    removable: bool
+    date: str
+    display: Option<str>
+    url: Option<str>
+}
+
+priv struct PatchOverlay {
+    cache: str
+    hash: Vec<u8>
+    transforms: TransformIdentity
+    original: PatchVersions
+    current: PatchVersions
+    entries: Vec<PatchRegEntry>
+    property: HostTable
+}
+
+/// Canonical string key `"<ctx>|<sid>|<packed_product>"` for instance maps.
+pub fn instance_key(ctx: u32, sid: str, code: str) -> str {
+    "${u32_to_dec(ctx)}|$sid|$code"
+}
+
+priv struct RegSnapshot {
+    revision: u64
+    patches: Map<str, PatchOverlay>
+    transforms: Map<str, CachedTransform>
+}
+
+priv struct MsiTransaction {
+    handle: u32
+    owner_event: u64
+    ui_level: u32
+    journal: Journal
+    prior_patches: Map<str, PatchOverlay>
+    prior_transforms: Map<str, CachedTransform>
+}
+
+@derive(Copy)
+priv struct FileRecordArray {
+    array_va: u64
+    live_count: u64
+}
+
+@derive(Copy, Eq)
+priv enum AutoKind {
+    Installer
+    Session
+    Database
+    View
+    Record
+    Summary
+    StringList
+}
+
+priv struct AutoObject {
+    kind: AutoKind
+    handle: u32
+    installer_va: u64
+    refs: u32
+    entries: Vec<str>
+}
+
+@derive(Copy)
+priv struct AutoEnum {
+    list_va: u64
+    pos: u64
+    refs: u32
+}
+
+/// Owned, global-free state for `win32_msi_b`.
+pub struct MsiBState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv destroyed: bool
+
+    // `cache238` bounded FIFO feature-state cache
+    priv cache_entries: Vec<FeatureCacheEntry>
+    priv cache_used_bytes: u64
+    priv reg_gen: u64
+    priv cfg_gen: u64
+    priv cache_reg_gen: u64
+    priv cache_cfg_gen: u64
+
+    // `registration/usage` per-feature usage metrics (key: `"<ctx>|<PRODUCT>|<feature>"`)
+    priv usage: Map<str, FeatureUsage>
+
+    // Per-thread enumeration cursors (zero new TLS slots)
+    priv comp_cursors: Map<u64, CompCursor>
+    priv client_cursors: Map<u64, CompCursor>
+    priv patch_cursors: Map<u64, PatchCursor>
+    priv source_cursors: Map<u64, SourceCursor>
+    priv disk_cursors: Map<u64, SourceCursor>
+
+    // `registration/transaction`, `transforms`, `servicing`
+    priv running_installation: bool
+    priv reg_revision: u64
+    priv patches: Map<str, PatchOverlay>
+    priv transforms: Map<str, CachedTransform>
+    priv active_tx: Option<MsiTransaction>
+    priv closed_tx_handles: Set<u32>
+
+    // `registration/filelist` contiguous `MSIHANDLE[]` array ownership
+    priv next_array_id: u64
+    priv file_arrays: Map<u64, FileRecordArray>
+    priv handle_to_array: Map<u32, u64>
+
+    // `automation` COM objects and lazy vtables
+    priv vt_dispatch: u64
+    priv vt_enum: u64
+    priv auto_objects: Map<u64, AutoObject>
+    priv auto_enums: Map<u64, AutoEnum>
+    priv active_auto_session: u32
+}
+
+pub fn MsiBState.new() -> MsiBState {
+    MsiBState {
+        heap: .None
+        destroyed: false
+        cache_entries: Vec.new()
+        cache_used_bytes: 0u64
+        reg_gen: 1u64
+        cfg_gen: 1u64
+        cache_reg_gen: 1u64
+        cache_cfg_gen: 1u64
+        usage: Map.new()
+        comp_cursors: Map.new()
+        client_cursors: Map.new()
+        patch_cursors: Map.new()
+        source_cursors: Map.new()
+        disk_cursors: Map.new()
+        running_installation: false
+        reg_revision: 0u64
+        patches: Map.new()
+        transforms: Map.new()
+        active_tx: .None
+        closed_tx_handles: Set.new()
+        next_array_id: 1u64
+        file_arrays: Map.new()
+        handle_to_array: Map.new()
+        vt_dispatch: 0u64
+        vt_enum: 0u64
+        auto_objects: Map.new()
+        auto_enums: Map.new()
+        active_auto_session: 0u32
+    }
+}
+
+pub fn new() -> MsiBState { MsiBState.new() }
+
+pub fn MsiBState.is_destroyed(state: MsiBState) -> bool { state.destroyed }
+
+pub fn MsiBState.destroy(mut state: MsiBState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.cache_entries.clear()
+    state.cache_used_bytes = 0u64
+    state.usage.clear()
+    state.comp_cursors.clear()
+    state.client_cursors.clear()
+    state.patch_cursors.clear()
+    state.source_cursors.clear()
+    state.disk_cursors.clear()
+    state.running_installation = false
+    state.patches.clear()
+    state.transforms.clear()
+    state.active_tx = .None
+    state.closed_tx_handles.clear()
+    state.file_arrays.clear()
+    state.handle_to_array.clear()
+    state.vt_dispatch = 0u64
+    state.vt_enum = 0u64
+    state.auto_objects.clear()
+    state.auto_enums.clear()
+    state.active_auto_session = 0u32
+    if std.mem.replace(mut state.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+pub fn MsiBState.destroy_with_host(mut state: MsiBState) needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if state.destroyed { return }
+    if std.mem.replace(mut state.active_tx, .None) is .Some(tx) {
+        let j = tx.journal
+        let _ = journal_rollback(mut j)
+        MsiBHost.close_event_handle(tx.owner_event)
+    }
+    let keys = state.auto_objects.keys_view()
+    let vas: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys { vas.push(k) }
+    for va in vas {
+        if state.auto_objects.remove(va) is .Some(obj) {
+            if obj.handle != 0u32 {
+                let _ = MsiBHost.msi_close_handle(obj.handle)
+            }
+        }
+    }
+    state.destroy()
+}
+
+pub fn data_exports(_state: MsiBState) -> Vec<MsiBDataExport> {
+    Vec.new()
+}
+
+/// Drop per-thread enumeration cursors when a guest thread exits.
+pub fn on_thread_exit(mut state: MsiBState, tid: u64) {
+    let _ = state.comp_cursors.remove(tid)
+    let _ = state.client_cursors.remove(tid)
+    let _ = state.patch_cursors.remove(tid)
+    let _ = state.source_cursors.remove(tid)
+    let _ = state.disk_cursors.remove(tid)
+}
+
+/// Lifecycle hook invoked by `MsiCloseHandle` so unfinished transactions are
+/// abandoned and `MsiGetPatchFileList` contiguous handle arrays are freed once
+/// the last record handle in the batch is closed.
+pub fn on_close_handle(mut state: MsiBState, handle: u32) needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if state.destroyed || handle == 0u32 { return }
+    let _ = state.closed_tx_handles.remove(handle)
+    if std.mem.replace(mut state.active_tx, .None) is .Some(tx) {
+        if tx.handle == handle {
+            state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+            state.patches = move tx.prior_patches
+            state.transforms = move tx.prior_transforms
+            let j = tx.journal
+            let _ = journal_rollback(mut j)
+            MsiBHost.close_event_handle(tx.owner_event)
+        } else {
+            state.active_tx = .Some(move tx)
+        }
+    }
+    if state.handle_to_array.remove(handle) is .Some(aid) {
+        if state.file_arrays.remove(aid) is .Some(arr) {
+            if arr.live_count <= 1u64 {
+                heap_free_raw(mut state, arr.array_va)
+            } else {
+                state.file_arrays.insert(aid, FileRecordArray {
+                    array_va: arr.array_va
+                    live_count: arr.live_count - 1u64
+                })
+            }
+        }
+    }
+}
+
+/// Purge cached patch/transform overlays for a removed user SID (`MsiDeleteUserData`).
+pub fn purge_user_sid(mut state: MsiBState, sid: str) {
+    let pkeys = state.patches.keys_view()
+    let drop_p: Vec<str> = Vec.new()
+    for k in pkeys {
+        if instance_key_sid_eq(k, sid) { drop_p.push(k.clone()) }
+    }
+    for k in drop_p { let _ = state.patches.remove(k) }
+
+    let tkeys = state.transforms.keys_view()
+    let drop_t: Vec<str> = Vec.new()
+    for k in tkeys {
+        if instance_key_sid_eq(k, sid) { drop_t.push(k.clone()) }
+    }
+    for k in drop_t { let _ = state.transforms.remove(k) }
+    state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+}
+
+priv fn instance_key_sid_eq(k: str, sid: str) -> bool {
+    let .Some((_, rest)) = split_once_byte(k, 124u8) else { return false }
+    let .Some((owner, _)) = split_once_byte(rest, 124u8) else { return false }
+    owner == sid
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` helpers & COM vtable initialization
+// ---------------------------------------------------------------------------
+
+pub fn heap_alloc_raw(mut state: MsiBState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let h = match std.mem.replace(mut state.heap, .None) {
+        .Some(existing) => move existing
+        .None => {
+            let .Ok(created) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+                return 0u64
+            }
+            move created
+        }
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let ptr = (try h.alloc(flags, sz)).ok() ?? 0u64
+    state.heap = .Some(move h)
+    ptr
+}
+
+pub fn heap_free_raw(mut state: MsiBState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed { return }
+    let .Some(h) = std.mem.replace(mut state.heap, .None) else { return }
+    let _ = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+}
+
+pub fn alloc_scratch_wide_z(mut state: MsiBState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = (units.len() + 1u64) * 2u64
+    let p = heap_alloc_raw(mut state, bytes, true)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { let _ = wr_u16(p + i * 2u64, units[i]) }
+    let _ = wr_u16(p + units.len() * 2u64, 0u16)
+    p
+}
+
+pub fn ensure_com_vtables(mut state: MsiBState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.vt_dispatch != 0u64 && state.vt_enum != 0u64 { return true }
+    let vd = heap_alloc_raw(mut state, 7u64 * 8u64, true)
+    if vd == 0u64 { return false }
+    let ve = heap_alloc_raw(mut state, 7u64 * 8u64, true)
+    if ve == 0u64 {
+        heap_free_raw(mut state, vd)
+        return false
+    }
+    for i in 0u64..7u64 {
+        let _ = wr_u64(vd + i * 8u64, COM_VTABLE_BASE + i * DISPATCH_STRIDE)
+        let _ = wr_u64(ve + i * 8u64, COM_VTABLE_BASE + (7u64 + i) * DISPATCH_STRIDE)
+    }
+    state.vt_dispatch = vd
+    state.vt_enum = ve
+    true
+}
+
+pub fn is_com_vtable_va(va: u64) -> bool {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return false }
+    ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Deep-clone helpers for snapshot/rollback structures
+// ---------------------------------------------------------------------------
+
+priv fn clone_field_val(v: HostFieldVal) -> HostFieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream => .Stream
+    }
+}
+
+priv fn clone_host_table(t: HostTable) -> HostTable {
+    let cols: Vec<HostColumn> = Vec.with_capacity(t.columns.len())
+    for i in 0u64..t.columns.len() {
+        cols.push(HostColumn { name: t.columns[i].name.clone(), is_key: t.columns[i].is_key })
+    }
+    let rows: Vec<Vec<HostFieldVal>> = Vec.with_capacity(t.rows.len())
+    for i in 0u64..t.rows.len() {
+        let r = t.rows[i].view_of()
+        let row: Vec<HostFieldVal> = Vec.with_capacity(r.len())
+        for j in 0u64..r.len() { row.push(clone_field_val(r[j])) }
+        rows.push(move row)
+    }
+    HostTable { columns: move cols, rows: move rows }
+}
+
+priv fn clone_transform_identity(id: TransformIdentity) -> TransformIdentity {
+    let hs: Vec<Vec<u8>> = Vec.with_capacity(id.hashes.len())
+    for i in 0u64..id.hashes.len() { hs.push(clone_bytes(id.hashes[i].view_of())) }
+    TransformIdentity { names: id.names.clone(), hashes: move hs }
+}
+
+priv fn clone_cached_transform(c: CachedTransform) -> CachedTransform {
+    let ext: Map<u64, Vec<u8>> = Map.new()
+    let ks = c.external.keys_view()
+    for k in ks {
+        if c.external.get_view(k) is .Some(v) {
+            ext.insert(k, clone_bytes(v.view_of()))
+        }
+    }
+    CachedTransform {
+        base: clone_bytes(c.base.view_of())
+        identity: clone_transform_identity(c.identity)
+        external: move ext
+    }
+}
+
+priv fn clone_patch_versions(v: PatchVersions) -> PatchVersions {
+    let d: Option<str> = match v.display {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    PatchVersions {
+        advertised: v.advertised
+        version: v.version
+        major: v.major
+        minor: v.minor
+        display: move d
+    }
+}
+
+priv fn clone_patch_reg_entry(e: PatchRegEntry) -> PatchRegEntry {
+    let disp: Option<str> = match e.display { .Some(s) => .Some(s.clone()), .None => .None }
+    let u: Option<str> = match e.url { .Some(s) => .Some(s.clone()), .None => .None }
+    PatchRegEntry {
+        id: e.id.clone()
+        packed_id: e.packed_id.clone()
+        path: e.path.clone()
+        hash: clone_bytes(e.hash.view_of())
+        transforms: e.transforms.clone()
+        removable: e.removable
+        date: e.date.clone()
+        display: move disp
+        url: move u
+    }
+}
+
+priv fn clone_patch_overlay(o: PatchOverlay) -> PatchOverlay {
+    let es: Vec<PatchRegEntry> = Vec.with_capacity(o.entries.len())
+    for i in 0u64..o.entries.len() { es.push(clone_patch_reg_entry(o.entries[i])) }
+    PatchOverlay {
+        cache: o.cache.clone()
+        hash: clone_bytes(o.hash.view_of())
+        transforms: clone_transform_identity(o.transforms)
+        original: clone_patch_versions(o.original)
+        current: clone_patch_versions(o.current)
+        entries: move es
+        property: clone_host_table(o.property)
+    }
+}
+
+priv fn clone_patches_map(m: Map<str, PatchOverlay>) -> Map<str, PatchOverlay> {
+    let out: Map<str, PatchOverlay> = Map.new()
+    let ks = m.keys_view()
+    for k in ks {
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), clone_patch_overlay(v))
+        }
+    }
+    move out
+}
+
+priv fn clone_transforms_map(m: Map<str, CachedTransform>) -> Map<str, CachedTransform> {
+    let out: Map<str, CachedTransform> = Map.new()
+    let ks = m.keys_view()
+    for k in ks {
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), clone_cached_transform(v))
+        }
+    }
+    move out
+}
+
+priv fn clone_source_location(loc: SourceLocation) -> SourceLocation {
+    let p: Option<SourceOwner> = match loc.patch {
+        .Some(o) => .Some(SourceOwner { patch: o.patch.clone(), sid: o.sid.clone(), managed: o.managed })
+        .None => .None
+    }
+    SourceLocation { name: loc.name.clone(), root: loc.root, patch: move p }
+}
+
+priv fn eq_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => if b is .Some(sb) { sa == sb } else { false }
+    }
+}
+
+priv fn eq_opt_raw_val(a: Option<RegRawValue>, b: Option<RegRawValue>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(va) => if b is .Some(vb) { va.kind == vb.kind && eq_bytes(va.bytes.view_of(), vb.bytes.view_of()) } else { false }
+    }
+}
+
+priv fn eq_comp_query(a: CompQuery, b: CompQuery) -> bool {
+    eq_opt_str(a.component, b.component) && eq_opt_str(a.user, b.user) && a.contexts == b.contexts && a.extended == b.extended
+}
+
+priv fn eq_patch_search(a: PatchSearch, b: PatchSearch) -> bool {
+    eq_opt_str(a.product, b.product) && eq_opt_str(a.sid, b.sid) && a.contexts == b.contexts && a.filter == b.filter
+}
+
+priv fn eq_source_location(a: SourceLocation, b: SourceLocation) -> bool {
+    if a.name != b.name || a.root != b.root { return false }
+    match a.patch {
+        .None => b.patch.is_none()
+        .Some(pa) => if b.patch is .Some(pb) { pa.patch == pb.patch && pa.sid == pb.sid && pa.managed == pb.managed } else { false }
+    }
+}

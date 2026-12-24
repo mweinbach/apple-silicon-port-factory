@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{legacy,legacy/rpc,legacy/action}.rs,
+// adapted from Wine 12.0-rc2 dlls/msi/{custom.c,winemsi.idl,msi.c,msi.spec} and
+// programs/msiexec/msiexec.c. Copyright (C) 2002-2005 Mike McCormack and 2005
+// Aric Stewart for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Wine-specific `IWineMsiRemote` custom-action RPC dispatch boundary
+/// (`__wine_msi_call_dll_function`) and legacy 1.0 cache-migration entry points
+/// (`Migrate10CachedPackagesA/W`).
+namespace win32_msi_b
+
+priv const RPC_GET_ACTION_INFO: u32 = 33u32
+priv const RPC_CLOSE_HANDLE: u32 = 34u32
+priv const RPC_MAX_UNITS: u64 = 32_768u64
+priv const ACTION_DLL_FILE: u32 = 17u32
+priv const ACTION_HIDE_TARGET: u32 = 0x2000u32
+
+pub struct RemoteAction {
+    pub name: str
+    pub kind: u32
+    pub dll: str
+    pub procedure: str
+    pub package: u32
+}
+
+priv fn ndr_dword(data: [u8], mut pos: u64) -> Result<u32, u32> {
+    let .Some(v) = slice_u32_le(data, pos) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn ndr_string(data: [u8], mut pos: u64, wide: bool) -> Result<Option<str>, u32> {
+    let referent = match ndr_dword(data, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if referent == 0u32 { return .Ok(.None) }
+    let cap = match ndr_dword(data, mut pos) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    let off = match ndr_dword(data, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let count = match ndr_dword(data, mut pos) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if off != 0u32 || count == 0u64 || count > cap || cap > RPC_MAX_UNITS {
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let unit_sz: u64 = if wide { 2u64 } else { 1u64 }
+    let byte_len = count * unit_sz
+    let pad = (4u64 - (byte_len % 4u64)) % 4u64
+    let .Some(end) = checked_add64(pos, byte_len) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    let .Some(padded_end) = checked_add64(end, pad) else { return .Err(RPC_X_BAD_STUB_DATA) }
+    if padded_end > data.len() { return .Err(RPC_X_BAD_STUB_DATA) }
+    let text = if wide {
+        let units: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            units.push(slice_u16_le(data, pos + i * 2u64) ?? 0u16)
+        }
+        let .Some(term) = units.try_pop() else { return .Err(RPC_X_BAD_STUB_DATA) }
+        if term != 0u16 { return .Err(RPC_X_BAD_STUB_DATA) }
+        let .Some(s) = utf16_units_to_str(units.view_of()) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        move s
+    } else {
+        if data[end - 1u64] != 0u8 { return .Err(RPC_X_BAD_STUB_DATA) }
+        let raw: Vec<u8> = Vec.with_capacity(count - 1u64)
+        for i in 0u64..(count - 1u64) { raw.push(data[pos + i]) }
+        let .Ok(s) = try std.text.from_utf8(raw) else { return .Err(RPC_X_BAD_STUB_DATA) }
+        move s
+    }
+    pos = padded_end
+    if str_contains_byte(text, 0u8) { return .Err(RPC_X_BAD_STUB_DATA) }
+    .Ok(.Some(move text))
+}
+
+/// Decode an NDR32 `IWineMsiRemote::GetActionInfo` response payload.
+pub fn decode_remote_action(data: [u8]) -> Result<RemoteAction, u32> {
+    let pos: u64 = 0u64
+    let name = match ndr_string(data, mut pos, true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let kind = match ndr_dword(data, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dll = match ndr_string(data, mut pos, true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let proc_name = match ndr_string(data, mut pos, false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let package = match ndr_dword(data, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let status = match ndr_dword(data, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if pos != data.len() { return .Err(RPC_X_BAD_STUB_DATA) }
+    if status != ERROR_SUCCESS { return .Err(status) }
+    if package == 0u32 { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(RemoteAction {
+        name: name ?? ""
+        kind
+        dll: dll ?? ""
+        procedure: proc_name ?? ""
+        package
+    })
+}
+
+priv fn action_component_guid(db_id: u32, info: RemoteAction) -> Result<str, u32> needs { MsiBHost } {
+    if (info.kind & (0xFFFF_FFFFu32 ^ ACTION_HIDE_TARGET)) != ACTION_DLL_FILE {
+        return .Err(ERROR_FUNCTION_NOT_CALLED)
+    }
+    let .Some(ca) = MsiBHost.msi_db_read_table(db_id, "CustomAction") else {
+        return .Err(ERROR_FUNCTION_NOT_CALLED)
+    }
+    let found_ca: Option<u64> = .None
+    for r in 0u64..ca.rows.len() {
+        if tbl_row_text(ca, r, "Action") is .Some(a) {
+            if a == info.name {
+                found_ca = .Some(r)
+                break
+            }
+        }
+    }
+    let .Some(ca_r) = found_ca else { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+    let ty = tbl_row_int(ca, ca_r, "Type") ?? -1i32
+    let tgt = tbl_row_text(ca, ca_r, "Target") ?? ""
+    if ty != info.kind.cast_signed() || tgt != info.procedure {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(src_key) = tbl_row_text(ca, ca_r, "Source") else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(ftbl) = MsiBHost.msi_db_read_table(db_id, "File") else { return .Err(ERROR_INVALID_DATA) }
+    let comp_id_name: Option<str> = .None
+    for r in 0u64..ftbl.rows.len() {
+        if tbl_row_text(ftbl, r, "File") is .Some(fk) {
+            if fk == src_key {
+                comp_id_name = tbl_row_text(ftbl, r, "Component_")
+                break
+            }
+        }
+    }
+    let .Some(cname) = comp_id_name else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(ctbl) = MsiBHost.msi_db_read_table(db_id, "Component") else { return .Err(ERROR_INVALID_DATA) }
+    for r in 0u64..ctbl.rows.len() {
+        if tbl_row_text(ctbl, r, "Component") is .Some(ck) {
+            if ck == cname {
+                let kp = tbl_row_text(ctbl, r, "KeyPath") ?? ""
+                let attrs = tbl_row_int(ctbl, r, "Attributes") ?? 0i32
+                if kp != src_key || (attrs & (4i32 | 32i32)) != 0i32 {
+                    return .Err(ERROR_FUNCTION_NOT_CALLED)
+                }
+                if tbl_row_text(ctbl, r, "ComponentId") is .Some(cid) {
+                    if is_valid_guid_braced(cid) { return .Ok(move cid) }
+                }
+                return .Err(ERROR_INVALID_DATA)
+            }
+        }
+    }
+    .Err(ERROR_INVALID_DATA)
+}
+
+priv fn execute_remote_action(pid: u32, info: RemoteAction) -> u32 needs { MsiBHost } {
+    if MsiBHost.current_process_id() != pid { return ERROR_INVALID_HANDLE }
+    if info.name.is_empty() || info.procedure.is_empty() || !str_is_ascii(info.procedure)
+        || !valid_cache_path(info.dll) || !str_ends_with_ci(info.dll, ".dll")
+    {
+        return ERROR_INVALID_DATA
+    }
+    let .Some(db_info) = MsiBHost.msi_install_db_info(info.package) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if !db_info.read_only { return ERROR_FUNCTION_NOT_CALLED }
+    let .Some(pkg_path) = db_info.path else { return ERROR_UNKNOWN_PRODUCT }
+    let .Some(product) = MsiBHost.msi_db_get_property(db_info.db_id, "ProductCode") else {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    if !is_valid_guid_braced(product) { return ERROR_UNKNOWN_PRODUCT }
+    let comp_guid = match action_component_guid(db_info.db_id, info) {
+        .Ok(g) => move g
+        .Err(e) => return e
+    }
+    let props = match reg_open_product(product) {
+        .Ok(m) => move m
+        .Err(e) => return e
+    }
+    let cached = props.get_cloned("LocalPackage") ?? props.get_cloned("ManagedLocalPackage") ?? ""
+    if cached.is_empty() || !valid_cache_path(cached) || !str_eq_ci(pkg_path, cached) {
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    match reg_component_path(product, comp_guid, .None, 7u32) {
+        .Ok((st, p)) => {
+            if st != INSTALLSTATE_LOCAL || !str_eq_ci(p, info.dll) { return ERROR_MOD_NOT_FOUND }
+        }
+        .Err(_) => return ERROR_MOD_NOT_FOUND
+    }
+    let (token, entry_va) = match MsiBHost.loader_acquire_mapped_export(info.dll, info.procedure) {
+        .Ok { token, entry_va } => (token, entry_va)
+        .Err(e) => return e
+    }
+    if !MsiBHost.has_guest_dispatcher() {
+        MsiBHost.loader_release_module(token)
+        return ERROR_FUNCTION_NOT_CALLED
+    }
+    let still_ok = if MsiBHost.msi_install_db_info(info.package) is .Some(cur) {
+        cur.db_id == db_info.db_id
+    } else {
+        false
+    }
+    if !still_ok {
+        MsiBHost.loader_release_module(token)
+        return ERROR_INVALID_HANDLE
+    }
+    let rc = MsiBHost.call_guest_custom_action(entry_va, info.package) ?? ERROR_FUNCTION_NOT_CALLED
+    MsiBHost.loader_release_module(token)
+    rc
+}
+
+pub fn wine_msi_call_dll_function(client_pid: u32, action_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if client_pid == 0u32 || action_va == 0u64 || !host_accessible(action_va, 16u64, false) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(id_bytes) = rd_bytes(action_va, 16u64) else { return ERROR_INVALID_PARAMETER }
+    let endpoint = "msi${u32_to_hex_lower(client_pid)}"
+    let listen_rc = MsiBHost.rpc_is_server_listening(endpoint)
+    if listen_rc != 0u32 { return listen_rc }
+    let resp = match MsiBHost.rpc_exchange_wine_msi(endpoint, RPC_GET_ACTION_INFO, id_bytes.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    let info = match decode_remote_action(resp.view_of()) {
+        .Ok(a) => move a
+        .Err(e) => return e
+    }
+    let status = execute_remote_action(client_pid, info)
+    let close_req = std.bytes.Bytes.with_capacity(4u64)
+    close_req.push_u32_le(info.package)
+    let close_vec = std.bytes.Bytes.into_vec(move close_req)
+    let closed = match MsiBHost.rpc_exchange_wine_msi(endpoint, RPC_CLOSE_HANDLE, close_vec.view_of()) {
+        .Ok(b) => {
+            if b.len() == 4u64 { slice_u32_le(b.view_of(), 0u64) ?? RPC_X_BAD_STUB_DATA }
+            else { RPC_X_BAD_STUB_DATA }
+        }
+        .Err(e) => e
+    }
+    if status == ERROR_SUCCESS { closed } else { status }
+}
+
+/// Inactive Windows Installer 5 compatibility entry points (`#235`, `#236`).
+pub fn migrate10_cached_packages() -> u32 { 0u32 }

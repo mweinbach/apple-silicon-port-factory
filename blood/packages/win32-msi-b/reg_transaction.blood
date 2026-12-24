@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/
+// {transaction,transaction/journal,transforms}.rs, adapted from Wine 12.0-rc2
+// dlls/msi/. Copyright (C) 2002-2005 Mike McCormack and 2004-2005 Aric Stewart
+// for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Multi-package transaction ownership (`MsiBeginTransaction{A,W}`,
+/// `MsiJoinTransaction`, `MsiEndTransaction`), reversible registry undo
+/// journal, and immutable cached transform store.
+namespace win32_msi_b
+
+priv const TX_CHAIN_EMBEDDED_UI: u32 = 1u32
+priv const TX_JOIN_EXISTING_UI: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// `transaction/journal.rs`
+// ---------------------------------------------------------------------------
+
+pub fn journal_new() -> Journal { Journal { entries: Vec.new() } }
+
+priv fn j_read_raw(key: u64, name: str) -> Result<Option<RegRawValue>, u32> needs { MsiBHost } {
+    match MsiBHost.reg_query_value(key, name) {
+        .Ok { kind, data } => {
+            if data.len() > MAX_REG_VALUE_BYTES { return .Err(ERROR_BAD_CONFIGURATION) }
+            .Ok(.Some(RegRawValue { kind, bytes: move data }))
+        }
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(e) }
+        }
+    }
+}
+
+priv fn j_write_raw(key: u64, name: str, val: Option<RegRawValue>) -> u32 needs { MsiBHost } {
+    match val {
+        .Some(v) => MsiBHost.reg_set_value(key, name, v.kind, v.bytes.view_of())
+        .None => MsiBHost.reg_delete_value(key, name)
+    }
+}
+
+priv fn j_open(hive: u64, path: str) -> Result<u64, u32> needs { MsiBHost } {
+    match reg_open_status(hive, path, 0x2011Bu32) {
+        .Ok(h) => .Ok(h)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn j_create(hive: u64, path: str) -> Result<(u64, bool), u32> needs { MsiBHost } {
+    match reg_create_inheriting(hive, path, 0x2011Bu32) {
+        .Ok { handle, created } => .Ok((handle, created))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn j_delete_empty(hive: u64, path: str) -> u32 needs { MsiBHost } {
+    let rej = MsiBHost.offline_reject_write()
+    if rej != ERROR_SUCCESS { return rej }
+    let kh = match j_open(hive, path) { .Ok(h) => h, .Err(e) => return e }
+    let info = MsiBHost.reg_query_info(kh)
+    MsiBHost.reg_close_key(kh)
+    if !info.ok { return ERROR_INSTALL_FAILURE }
+    if info.subkeys != 0u32 || info.values != 0u32 { return ERROR_INSTALL_FAILURE }
+    MsiBHost.reg_delete_key(hive, path)
+}
+
+priv fn j_clone_opt_raw(v: Option<RegRawValue>) -> Option<RegRawValue> {
+    match v {
+        .Some(r) => .Some(RegRawValue { kind: r.kind, bytes: clone_bytes(r.bytes.view_of()) })
+        .None => .None
+    }
+}
+
+pub fn journal_set(mut j: Journal, hive: u64, path: str, name: str, move after: Option<RegRawValue>) -> u32 needs { MsiBHost } {
+    if (hive != HKLM && hive != HKCU) || path.is_empty() || str_contains_byte(name, 0u8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if after is .Some(v) {
+        if v.bytes.len() > MAX_REG_VALUE_BYTES { return ERROR_INVALID_PARAMETER }
+    }
+    let kh = match j_open(hive, path) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e != ERROR_FILE_NOT_FOUND { return e }
+            if after.is_none() { return ERROR_SUCCESS }
+            for i in 0u64..path.len() {
+                if path.byte(i) == 92u8 {
+                    let prefix = path[0u64..i]
+                    let (ph, created) = match j_create(hive, prefix) { .Ok(v) => v, .Err(ce) => return ce }
+                    MsiBHost.reg_close_key(ph)
+                    if created {
+                        j.entries.push(JournalEntry { hive, path: prefix.clone(), undo: .Created })
+                    }
+                }
+            }
+            let (h, created) = match j_create(hive, path) { .Ok(v) => v, .Err(ce) => return ce }
+            if created {
+                j.entries.push(JournalEntry { hive, path: path.clone(), undo: .Created })
+            }
+            h
+        }
+    }
+    let before = match j_read_raw(kh, name) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.reg_close_key(kh)
+            return e
+        }
+    }
+    if !eq_opt_raw_val(before, after) {
+        let rc = j_write_raw(kh, name, after)
+        MsiBHost.reg_close_key(kh)
+        if rc != ERROR_SUCCESS { return rc }
+        j.entries.push(JournalEntry {
+            hive
+            path: path.clone()
+            undo: .Value { name: name.clone(), before: move before, after: move after }
+        })
+        return ERROR_SUCCESS
+    }
+    MsiBHost.reg_close_key(kh)
+    ERROR_SUCCESS
+}
+
+pub fn journal_text(mut j: Journal, hive: u64, path: str, name: str, text: str) -> u32 needs { MsiBHost } {
+    if str_contains_byte(text, 0u8) { return ERROR_BAD_CONFIGURATION }
+    let bytes = str_to_utf16le_z(text)
+    journal_set(mut j, hive, path, name, .Some(RegRawValue { kind: REG_SZ, bytes: move bytes }))
+}
+
+pub fn journal_multi(mut j: Journal, hive: u64, path: str, name: str, values: [str]) -> u32 needs { MsiBHost } {
+    if values.len() == 0u64 { return ERROR_BAD_CONFIGURATION }
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..values.len() {
+        if values[i].is_empty() || str_contains_byte(values[i], 0u8) { return ERROR_BAD_CONFIGURATION }
+        let u = str_to_utf16_units(values[i])
+        for k in 0u64..u.len() { buf.push_u16_le(u[k]) }
+        buf.push_u16_le(0u16)
+    }
+    buf.push_u16_le(0u16)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    journal_set(mut j, hive, path, name, .Some(RegRawValue { kind: REG_MULTI_SZ, bytes: move bytes }))
+}
+
+pub fn journal_dword(mut j: Journal, hive: u64, path: str, name: str, n: u32) -> u32 needs { MsiBHost } {
+    let buf = std.bytes.Bytes.with_capacity(4u64)
+    buf.push_u32_le(n)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    journal_set(mut j, hive, path, name, .Some(RegRawValue { kind: REG_DWORD, bytes: move bytes }))
+}
+
+pub fn journal_clear(mut j: Journal, hive: u64, path: str, name: str) -> u32 needs { MsiBHost } {
+    journal_set(mut j, hive, path, name, .None)
+}
+
+pub fn journal_remove_empty(mut j: Journal, hive: u64, path: str) -> u32 needs { MsiBHost } {
+    let rc = j_delete_empty(hive, path)
+    if rc != ERROR_SUCCESS { return rc }
+    j.entries.push(JournalEntry { hive, path: path.clone(), undo: .Removed })
+    ERROR_SUCCESS
+}
+
+pub fn journal_move_user(mut j: Journal, branch: str, from: str, to: str) -> u32 needs { MsiBHost } {
+    let rej = MsiBHost.offline_reject_write()
+    if rej != ERROR_SUCCESS { return rej }
+    if branch != "UserData" && branch != "Managed" { return ERROR_INVALID_PARAMETER }
+    if !from.starts_with("S-1-") || !to.starts_with("S-1-")
+        || from == LOCAL_SYSTEM || to == LOCAL_SYSTEM
+        || str_contains_byte(from, 92u8) || str_contains_byte(from, 47u8) || str_contains_byte(from, 0u8)
+        || str_contains_byte(to, 92u8) || str_contains_byte(to, 47u8) || str_contains_byte(to, 0u8)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let parent = "$INSTALLER_SUBKEY\\$branch"
+    let rc = MsiBHost.reg_rename_key(HKLM, "$parent\\$from", to)
+    if rc == ERROR_FILE_NOT_FOUND { return ERROR_SUCCESS }
+    if rc != ERROR_SUCCESS { return rc }
+    j.entries.push(JournalEntry { hive: HKLM, path: "$parent\\$to", undo: .Renamed(from.clone()) })
+    ERROR_SUCCESS
+}
+
+pub fn journal_rollback(mut j: Journal) -> u32 needs { MsiBHost } {
+    let result = ERROR_SUCCESS
+    let items = std.mem.replace(mut j.entries, Vec.new())
+    while items.try_pop() is .Some(entry) {
+        let rc = match entry.undo {
+            .Created => j_delete_empty(entry.hive, entry.path)
+            .Renamed(old) => MsiBHost.reg_rename_key(entry.hive, entry.path, old)
+            .Removed => match j_create(entry.hive, entry.path) {
+                .Ok((h, created)) => {
+                    MsiBHost.reg_close_key(h)
+                    if created { ERROR_SUCCESS } else { ERROR_INSTALL_FAILURE }
+                }
+                .Err(e) => e
+            }
+            .Value { name, before, after } => match j_open(entry.hive, entry.path) {
+                .Ok(kh) => {
+                    let cur_ok = match j_read_raw(kh, name) {
+                        .Ok(cur) => eq_opt_raw_val(cur, after)
+                        .Err(_) => false
+                    }
+                    let wr = if cur_ok { j_write_raw(kh, name, before) } else { ERROR_INSTALL_FAILURE }
+                    MsiBHost.reg_close_key(kh)
+                    wr
+                }
+                .Err(e) => e
+            }
+        }
+        if rc != ERROR_SUCCESS { result = ERROR_INSTALL_FAILURE }
+    }
+    let _ = j_clone_opt_raw(.None)
+    result
+}
+
+// ---------------------------------------------------------------------------
+// `transaction.rs`
+// ---------------------------------------------------------------------------
+
+pub fn tx_enter(mut state: MsiBState) -> u32 needs { MsiBHost } {
+    let allow = MsiBHost.offline_allow_install()
+    if allow != ERROR_SUCCESS { return allow }
+    if state.running_installation { return ERROR_INSTALL_ALREADY_RUNNING }
+    state.running_installation = true
+    ERROR_SUCCESS
+}
+
+pub fn tx_leave(mut state: MsiBState) {
+    state.running_installation = false
+}
+
+pub fn tx_snapshot(state: MsiBState) -> RegSnapshot {
+    RegSnapshot {
+        revision: state.reg_revision
+        patches: clone_patches_map(state.patches)
+        transforms: clone_transforms_map(state.transforms)
+    }
+}
+
+pub fn tx_commit_journal(
+    mut state: MsiBState,
+    move changes: Journal,
+    move patches: Map<str, PatchOverlay>,
+    move transforms: Map<str, CachedTransform>,
+) {
+    state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    if std.mem.replace(mut state.active_tx, .None) is .Some(tx) {
+        let out = std.mem.replace(mut tx.journal.entries, Vec.new())
+        let incoming = std.mem.replace(mut changes.entries, Vec.new())
+        let rev: Vec<JournalEntry> = Vec.with_capacity(incoming.len())
+        while incoming.try_pop() is .Some(e) { rev.push(move e) }
+        while rev.try_pop() is .Some(e) { out.push(move e) }
+        tx.journal.entries = move out
+        state.active_tx = .Some(move tx)
+    }
+    state.patches = move patches
+    state.transforms = move transforms
+}
+
+priv fn tx_policy_disabled(policy: str) -> Result<bool, u32> needs { MsiBHost } {
+    let hives: [u64; 2] = [HKLM, HKCU]
+    for i in 0u64..2u64 {
+        if reg_open_read(hives[i], POLICY_SUBKEY) is .Some(kh) {
+            let r = key_dword(kh, policy)
+            MsiBHost.reg_close_key(kh)
+            match r {
+                .Ok(.Some(1u32)) => return .Ok(true)
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+pub fn msi_begin_transaction(
+    mut state: MsiBState,
+    name_va: u64,
+    attrs: u32,
+    id_va: u64,
+    event_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if !input_writable(id_va, 4u64) || !input_writable(event_va, 8u64)
+        || (attrs & (0xFFFF_FFFFu32 ^ TX_CHAIN_EMBEDDED_UI)) != 0u32
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let name = match input_text(name_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let allow = MsiBHost.offline_allow_install()
+    if allow != ERROR_SUCCESS { return allow }
+    if state.running_installation || state.active_tx.is_some() {
+        return ERROR_INSTALL_ALREADY_RUNNING
+    }
+    match tx_policy_disabled("DisableRollback") {
+        .Ok(true) => return ERROR_ROLLBACK_DISABLED
+        .Ok(false) => {}
+        .Err(e) => return e
+    }
+    let owner_event = MsiBHost.create_manual_reset_event()
+    if owner_event == 0u64 { return ERROR_CALL_NOT_IMPLEMENTED }
+    let caller_event = MsiBHost.duplicate_event_handle(owner_event)
+    if caller_event == 0u64 {
+        MsiBHost.close_event_handle(owner_event)
+        return ERROR_CALL_NOT_IMPLEMENTED
+    }
+    let handle = MsiBHost.msi_alloc_transaction_handle()
+    if handle == 0u32 {
+        MsiBHost.close_event_handle(caller_event)
+        MsiBHost.close_event_handle(owner_event)
+        return ERROR_CALL_NOT_IMPLEMENTED
+    }
+    let tx = MsiTransaction {
+        handle
+        owner_event
+        ui_level: MsiBHost.get_ui_level()
+        journal: journal_new()
+        prior_patches: clone_patches_map(state.patches)
+        prior_transforms: clone_transforms_map(state.transforms)
+    }
+    state.active_tx = .Some(move tx)
+    state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    let _ = wr_u32(id_va, handle)
+    let _ = wr_u64(event_va, caller_event)
+    ERROR_SUCCESS
+}
+
+pub fn msi_join_transaction(
+    mut state: MsiBState,
+    handle: u32,
+    attrs: u32,
+    event_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let valid_attrs = TX_CHAIN_EMBEDDED_UI | TX_JOIN_EXISTING_UI
+    if !input_writable(event_va, 8u64) || (attrs & (0xFFFF_FFFFu32 ^ valid_attrs)) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(tx) = std.mem.replace(mut state.active_tx, .None) else {
+        return ERROR_INVALID_HANDLE_STATE
+    }
+    if tx.handle != handle {
+        state.active_tx = .Some(move tx)
+        return ERROR_INVALID_HANDLE_STATE
+    }
+    if state.running_installation {
+        state.active_tx = .Some(move tx)
+        return ERROR_INSTALL_ALREADY_RUNNING
+    }
+    let next = MsiBHost.duplicate_event_handle(tx.owner_event)
+    let ui = tx.ui_level
+    state.active_tx = .Some(move tx)
+    if next == 0u64 { return ERROR_CALL_NOT_IMPLEMENTED }
+    let _ = MsiBHost.set_ui_level(ui)
+    let _ = wr_u64(event_va, next)
+    ERROR_SUCCESS
+}
+
+pub fn msi_end_transaction(mut state: MsiBState, decision: u32) -> u32 needs { MsiBHost } {
+    if decision > 1u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(tx) = std.mem.replace(mut state.active_tx, .None) else {
+        return ERROR_ACCESS_DENIED
+    }
+    if state.running_installation {
+        state.active_tx = .Some(move tx)
+        return ERROR_INSTALL_ALREADY_RUNNING
+    }
+    let _ = state.closed_tx_handles.insert(tx.handle)
+    state.reg_revision = wrap_add_u64(state.reg_revision, 1u64)
+    MsiBHost.close_event_handle(tx.owner_event)
+    if decision == 0u32 {
+        state.patches = move tx.prior_patches
+        state.transforms = move tx.prior_transforms
+        let j = tx.journal
+        return journal_rollback(mut j)
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `transforms.rs`
+// ---------------------------------------------------------------------------
+
+pub fn transforms_registered(scope: RegScope, code: str) -> Result<str, u32> needs { MsiBHost } {
+    let .Some(pk) = scope_open_product(scope, code) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let r = key_text(pk, "Transforms")
+    MsiBHost.reg_close_key(pk)
+    match r {
+        .Ok(v) => .Ok(v ?? "")
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn transform_source_for(name: str, root: Option<str>, absolute: bool) -> Result<str, u32> needs { MsiBHost } {
+    if absolute && valid_cache_path(name) && !str_contains_byte(name, 37u8) {
+        return .Ok(name.clone())
+    }
+    if !absolute && valid_leaf(name) && !str_contains_byte(name, 37u8) {
+        if root is .Some(dir) {
+            if !str_contains_byte(dir, 37u8) {
+                return .Ok("${str_trim_end_slashes(dir)}\\$name")
+            }
+        }
+    }
+    .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+}
+
+priv fn capture_transforms(
+    db_id: u32,
+    bytes: [u8],
+    spec: str,
+    root: Option<str>,
+    mut budget: u64,
+    cached: Option<CachedTransform>,
+) -> Result<CachedTransform, u32> needs { MsiBHost } {
+    let .Some(base) = MsiBHost.sha256(bytes) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    if cached is .Some(old) {
+        if !eq_bytes(old.base.view_of(), base.view_of()) || old.identity.names != spec {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+    }
+    let list_s = spec.clone()
+    let absolute: Option<bool> = .None
+    if spec.len() > 0u64 {
+        let b0 = spec.byte(0u64)
+        if b0 == 64u8 { // '@'
+            list_s = spec[1u64..spec.len()].clone()
+            absolute = .Some(false)
+        } else if b0 == 124u8 { // '|'
+            list_s = spec[1u64..spec.len()].clone()
+            absolute = .Some(true)
+        }
+    }
+    let hashes: Vec<Vec<u8>> = Vec.new()
+    let external: Map<u64, Vec<u8>> = Map.new()
+    let entries = list_s.split(";")
+    for idx in 0u64..entries.len() {
+        if idx >= 256u64 { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        let entry = entries[idx]
+        let image: Vec<u8> = if entry.starts_with(":") {
+            let nm = entry[1u64..entry.len()]
+            let img = match stored_transform(bytes, nm, CLSID_CFB_DATABASE) {
+                .Ok(v) => move v
+                .Err(_) => return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+            }
+            if img.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+            budget -= img.len()
+            move img
+        } else {
+            let img = if cached is .Some(old) {
+                let .Some(data) = old.external.get_view(idx) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+                if data.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+                budget -= data.len()
+                clone_bytes(data.view_of())
+            } else {
+                let full = match absolute {
+                    .Some(b) => b
+                    .None => {
+                        let b = valid_cache_path(entry)
+                        absolute = .Some(b)
+                        b
+                    }
+                }
+                let r_opt: Option<str> = if root is .Some(r) { .Some(r.clone()) } else { .None }
+                let path = match transform_source_for(entry, r_opt, full) {
+                    .Ok(p) => move p
+                    .Err(e) => return .Err(e)
+                }
+                match package_bytes(path, mut budget, ERROR_INSTALL_TRANSFORM_FAILURE) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            external.insert(idx, clone_bytes(img.view_of()))
+            move img
+        }
+        let .Some(h) = MsiBHost.sha256(image.view_of()) else { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        if cached is .Some(old) {
+            if idx >= old.identity.hashes.len() || !eq_bytes(old.identity.hashes[idx].view_of(), h.view_of()) {
+                return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+            }
+        }
+        hashes.push(move h)
+        MsiBHost.msi_db_set_read_only(db_id, false)
+        let rc = MsiBHost.msi_db_apply_embedded(db_id, image.view_of(), 0i32)
+        if rc != ERROR_SUCCESS { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+    }
+    .Ok(CachedTransform {
+        base: move base
+        identity: TransformIdentity { names: spec.clone(), hashes: move hashes }
+        external: move external
+    })
+}
+
+pub fn transforms_advertise(
+    db_id: u32,
+    bytes: [u8],
+    spec: str,
+    root: str,
+    mut budget: u64,
+) -> Result<Option<CachedTransform>, u32> needs { MsiBHost } {
+    if spec.is_empty() { return .Ok(.None) }
+    match capture_transforms(db_id, bytes, spec, .Some(root.clone()), mut budget, .None) {
+        .Ok(saved) => if saved.external.len() == 0u64 { .Ok(.None) } else { .Ok(.Some(move saved)) }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn transforms_update(
+    before: Map<str, CachedTransform>,
+    key: str,
+    move next: Option<CachedTransform>,
+) -> Result<Map<str, CachedTransform>, u32> {
+    let .Some(tr) = next else {
+        if before.contains(key) { return .Err(ERROR_INSTALL_TRANSFORM_FAILURE) }
+        return .Ok(clone_transforms_map(before))
+    }
+    if before.get_view(key) is .Some(prev) {
+        if !eq_bytes(tr.base.view_of(), prev.base.view_of()) || tr.identity != prev.identity {
+            return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        }
+        return .Ok(clone_transforms_map(before))
+    }
+    let avail = MAX_MSI_BUDGET
+    let ks = before.keys_view()
+    for k in ks {
+        if before.get_view(k) is .Some(c) {
+            let eks = c.external.keys_view()
+            for ek in eks {
+                if c.external.get_view(ek) is .Some(item) {
+                    if item.len() > avail { return .Err(ERROR_OUTOFMEMORY) }
+                    avail -= item.len()
+                }
+            }
+        }
+    }
+    let teks = tr.external.keys_view()
+    for ek in teks {
+        if tr.external.get_view(ek) is .Some(item) {
+            if item.len() > avail { return .Err(ERROR_OUTOFMEMORY) }
+            avail -= item.len()
+        }
+    }
+    let after = clone_transforms_map(before)
+    after.insert(key.clone(), move tr)
+    .Ok(move after)
+}
+
+pub fn transforms_installed(
+    scope: RegScope,
+    code: str,
+    db_id: u32,
+    bytes: [u8],
+    mut budget: u64,
+    cached: Option<CachedTransform>,
+) -> Result<TransformIdentity, u32> needs { MsiBHost } {
+    let list = match transforms_registered(scope, code) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    if list.is_empty() {
+        return if cached.is_some() {
+            .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+        } else {
+            .Ok(TransformIdentity { names: "", hashes: Vec.new() })
+        }
+    }
+    let root: Option<str> = match reg_install_source(scope.sid, code) {
+        .Ok(v) => move v
+        .Err(_) => .None
+    }
+    match capture_transforms(db_id, bytes, list, root, mut budget, cached) {
+        .Ok(cap) => .Ok(move cap.identity)
+        .Err(e) => .Err(e)
+    }
+}

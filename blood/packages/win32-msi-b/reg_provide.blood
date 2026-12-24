@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/provide.rs, adapted
+// from Wine 12.0-rc2 dlls/msi/{msi.c,registry.c,assembly.c}.
+// Copyright (C) 2002-2005 Mike McCormack, 2005 Aric Stewart, and 2010 Hans
+// Leidekker for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Component, qualified component, descriptor, and assembly provision
+/// (`MsiProvideComponent{A,W}`, `MsiProvideComponentFromDescriptor{A,W}`,
+/// `MsiProvideQualifiedComponent{,Ex}{A,W}`, `MsiProvideAssembly{A,W}`).
+namespace win32_msi_b
+
+priv const PROV_DEFAULT: u32 = 0u32
+priv const PROV_EXISTING: u32 = 0xFFFF_FFFFu32       // -1
+priv const PROV_NODETECTION: u32 = 0xFFFF_FFFEu32    // -2
+priv const PROV_NO_SOURCE: u32 = 0xFFFF_FFFDu32      // -3
+priv const PROV_NODETECTION_ANY: u32 = 0xFFFF_FFFCu32 // -4
+
+priv fn resolve_advertised_target(units: [u16]) -> Result<(str, str, str, u64), u32> needs { MsiBHost } {
+    let parsed = match parse_descriptor_raw(units) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    if parsed.feature_elided {
+        let (feat, _) = match reg_feature_at(parsed.product, 0u32) {
+            .Ok(p) => move p
+            .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if str_utf16_len(feat) > 38u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        return .Ok((move parsed.product, move feat, move parsed.component, parsed.used))
+    }
+    let .Some(feat) = utf16_units_to_str(parsed.feature.view_of()) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok((move parsed.product, move feat, move parsed.component, parsed.used))
+}
+
+priv fn provide_resolve(product: str, feature_in: str, component: str, mode: u32) -> Result<str, u32> needs { MsiBHost } {
+    let .Some(prod_packed) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let requested: Option<str> = if component.is_empty() {
+        .None
+    } else {
+        let .Some(cp) = pack_guid(component) else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Some(move cp)
+    }
+    if feature_in.is_empty() || str_utf16_len(feature_in) > 38u64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let reinstall = mode != PROV_DEFAULT && mode != PROV_EXISTING && mode != PROV_NODETECTION && mode != PROV_NO_SOURCE
+    if reinstall && (mode & (0xFFFF_FFFFu32 ^ 0x7FFu32)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let current = MsiBHost.current_user_sid() ?? ""
+    let .Some(ctx) = reg_product_context_mum(current, prod_packed) else {
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    let user = if ctx == .Machine { LOCAL_SYSTEM.clone() } else { move current }
+    let (root, fpath) = ctx_key_path(ctx, user, "Features", prod_packed)
+    let .Some(fk) = reg_open_read(root, fpath) else { return .Err(ERROR_UNKNOWN_FEATURE) }
+    let keys = reg_user_product_open(user, prod_packed, "Features")
+    let missing = if mode == PROV_DEFAULT { ERROR_INSTALL_FAILURE } else { ERROR_FILE_NOT_FOUND }
+    let visited: Set<str> = Set.new()
+    let feature = feature_in.clone()
+    let result: Option<str> = .None
+    let err: Option<u32> = .None
+    loop {
+        if !visited.insert(str_to_upper_ascii(feature)) {
+            err = .Some(ERROR_BAD_CONFIGURATION)
+            break
+        }
+        let parent = match key_text(fk, feature) {
+            .Ok(.Some(p)) => move p
+            .Ok(.None) => {
+                err = .Some(ERROR_UNKNOWN_FEATURE)
+                break
+            }
+            .Err(e) => {
+                err = .Some(e)
+                break
+            }
+        }
+        if reinstall {
+            err = .Some(ERROR_INSTALL_FAILURE)
+            break
+        }
+        if parent.len() > 0u64 && parent.byte(0u64) == 6u8 {
+            err = .Some(missing)
+            break
+        }
+        let .Some(kk) = keys else {
+            err = .Some(missing)
+            break
+        }
+        let data = match key_text(kk, feature) {
+            .Ok(.Some(d)) => move d
+            .Ok(.None) => {
+                err = .Some(missing)
+                break
+            }
+            .Err(e) => {
+                err = .Some(e)
+                break
+            }
+        }
+        let raw_units = str_to_utf16_units(data)
+        let ids: Vec<u16> = Vec.new()
+        for i in 0u64..raw_units.len() {
+            if raw_units[i] == 2u16 { break }
+            ids.push(raw_units[i])
+        }
+        if (ids.len() % 20u64) != 0u64 {
+            err = .Some(ERROR_BAD_CONFIGURATION)
+            break
+        }
+        let found = false
+        let pos: u64 = 0u64
+        while pos < ids.len() {
+            let chunk: Vec<u16> = Vec.with_capacity(20u64)
+            for k in 0u64..20u64 { chunk.push(ids[pos + k]) }
+            let code_opt: Option<str> = if decode_b85_guid(chunk.view_of()) is .Some(g) {
+                pack_guid(g)
+            } else {
+                .None
+            }
+            let .Some(code) = code_opt else {
+                err = .Some(ERROR_BAD_CONFIGURATION)
+                break
+            }
+            let matches_req = match requested {
+                .Some(req) => req == code
+                .None => true
+            }
+            let selected = visited.len() == 1u64 && !found && matches_req
+            if !selected && mode != PROV_DEFAULT && mode != PROV_NO_SOURCE {
+                pos += 20u64
+                continue
+            }
+            let .Some(ck) = reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$user\\Components\\$code") else {
+                err = .Some(missing)
+                break
+            }
+            let sres = key_sized_text(ck, prod_packed)
+            MsiBHost.reg_close_key(ck)
+            let (path, size) = match sres {
+                .Ok(.Some(v)) => move v
+                .Ok(.None) => {
+                    err = .Some(missing)
+                    break
+                }
+                .Err(e) => {
+                    err = .Some(e)
+                    break
+                }
+            }
+            if size == 0u32 || path.is_empty() {
+                err = .Some(ERROR_INSTALL_NOTUSED)
+                break
+            }
+            if reg_is_source_path(path) {
+                err = .Some(ERROR_INSTALL_SOURCE_ABSENT)
+                break
+            }
+            if (mode == PROV_EXISTING || mode == PROV_DEFAULT) && !MsiBHost.installed_path_exists(path) {
+                err = .Some(missing)
+                break
+            }
+            if selected {
+                result = .Some(move path)
+                found = true
+            }
+            pos += 20u64
+        }
+        if err.is_some() { break }
+        if visited.len() == 1u64 && !found {
+            err = .Some(ERROR_UNKNOWN_COMPONENT)
+            break
+        }
+        if mode != PROV_DEFAULT || parent.is_empty() { break }
+        feature = move parent
+    }
+    MsiBHost.reg_close_key(fk)
+    if keys is .Some(kk) { MsiBHost.reg_close_key(kk) }
+    if err is .Some(e) { return .Err(e) }
+    match result {
+        .Some(p) => .Ok(move p)
+        .None => .Err(ERROR_UNKNOWN_COMPONENT)
+    }
+}
+
+priv fn provide_target(
+    mut state: MsiBState,
+    product: str,
+    feature: str,
+    component: str,
+    mode: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let path = match provide_resolve(product, feature, component, mode) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    let rc = reg_output(path, out_va, len_va, wide)
+    if rc != ERROR_SUCCESS { return rc }
+    let _ = record_feature_use(mut state, product, feature, mode)
+    ERROR_SUCCESS
+}
+
+pub fn msi_provide_component(
+    mut state: MsiBState,
+    prod_va: u64,
+    feat_va: u64,
+    comp_va: u64,
+    mode: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(comp) = read_text_opt(comp_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    if comp.is_empty() { return ERROR_INVALID_PARAMETER }
+    provide_target(mut state, prod, feat, comp, mode, out_va, len_va, wide)
+}
+
+pub fn msi_provide_component_from_descriptor(
+    mut state: MsiBState,
+    desc_va: u64,
+    out_va: u64,
+    len_va: u64,
+    args_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(val) = read_text_opt(desc_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
+    let all_units = str_to_utf16_units(val)
+    let take = std.num.min(all_units.len(), 79u64)
+    let units: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take { units.push(all_units[i]) }
+    let (prod, feat, comp, used) = match resolve_advertised_target(units.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let rc = provide_target(mut state, prod, feat, comp, PROV_DEFAULT, out_va, len_va, wide)
+    if rc != ERROR_SUCCESS { return rc }
+    if args_va != 0u64 {
+        let prefix_u: Vec<u16> = Vec.with_capacity(used)
+        for i in 0u64..used { prefix_u.push(units[i]) }
+        let prefix = utf16_units_to_str_lossy(prefix_u.view_of())
+        let off = if wide { str_utf16_len(prefix) } else { prefix.len() }
+        let _ = wr_u32(args_va, off.to_u32())
+    }
+    ERROR_SUCCESS
+}
+
+pub fn msi_provide_qualified_component_ex(
+    mut state: MsiBState,
+    group_va: u64,
+    qual_va: u64,
+    mode: u32,
+    prod_va: u64,
+    unused1: u32,
+    unused2: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if unused1 != 0u32 || unused2 != 0u32 || (out_va != 0u64 && len_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(group) = read_text_opt(group_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(qual) = read_text_opt(qual_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
+    let prod_opt = read_text_opt(prod_va, wide, 256u64)
+    if prod_opt is .Some(p) {
+        if !is_valid_guid_braced(p) { return ERROR_INVALID_PARAMETER }
+    }
+    let desc = match reg_qualifier_descriptor(group, qual, prod_opt) {
+        .Ok(d) => move d
+        .Err(e) => return e
+    }
+    let all_units = str_to_utf16_units(desc)
+    let take = std.num.min(all_units.len(), 79u64)
+    let units: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take { units.push(all_units[i]) }
+    let (prod, feat, comp, _) = match resolve_advertised_target(units.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    provide_target(mut state, prod, feat, comp, mode, out_va, len_va, wide)
+}
+
+pub fn msi_provide_assembly(
+    mut state: MsiBState,
+    name_va: u64,
+    app_va: u64,
+    mode: u32,
+    info: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(name) = read_text_opt(name_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let app = match read_text_opt(app_va, wide, 32_768u64) {
+        .None => "Global"
+        .Some(s) => {
+            if s.len() >= 3u64 && s.byte(1u64) == 58u8 && (s.byte(2u64) == 47u8 || s.byte(2u64) == 92u8) {
+                s.replace("/", "|").replace("\\", "|")
+            } else {
+                return ERROR_INVALID_PARAMETER
+            }
+        }
+    }
+    let kind = if info == 0u32 {
+        "Assemblies"
+    } else if info == 1u32 {
+        "Win32Assemblies"
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let failure = ERROR_UNKNOWN_COMPONENT
+    let modes: [RegContext; 2] = [.User, .Machine]
+    for mi in 0u64..2u64 {
+        let (root, path) = ctx_key_path(modes[mi], "", kind, app)
+        let .Some(kh) = reg_open_read(root, path) else { continue }
+        let mres = key_multi_text(kh, name)
+        MsiBHost.reg_close_key(kh)
+        let data_opt = match mres {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        let .Some(data) = data_opt else { continue }
+        if data.len() < 3u64 { return ERROR_BAD_CONFIGURATION }
+        // Iterate NUL-delimited items in reverse order (`rsplit`).
+        let items: Vec<(u64, u64)> = Vec.new()
+        let start: u64 = 0u64
+        let body_len = data.len() - 2u64
+        for i in 0u64..=body_len {
+            if i == body_len || data[i] == 0u16 {
+                items.push((start, i))
+                start = i + 1u64
+            }
+        }
+        let ri = items.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let (lo, hi) = items[ri]
+            let seg: Vec<u16> = Vec.with_capacity(hi - lo)
+            for k in lo..hi { seg.push(data[k]) }
+            let (prod, feat, comp, _) = match resolve_advertised_target(seg.view_of()) {
+                .Ok(v) => move v
+                .Err(_) => return ERROR_BAD_CONFIGURATION
+            }
+            if mode != PROV_NODETECTION_ANY {
+                return provide_target(mut state, prod, feat, comp, mode, out_va, len_va, wide)
+            }
+            let rc = provide_target(mut state, prod, feat, comp, PROV_NODETECTION, out_va, len_va, wide)
+            if rc == ERROR_UNKNOWN_PRODUCT || rc == ERROR_UNKNOWN_FEATURE
+                || rc == ERROR_UNKNOWN_COMPONENT || rc == ERROR_FILE_NOT_FOUND
+            {
+                failure = ERROR_FILE_NOT_FOUND
+            } else {
+                return rc
+            }
+        }
+    }
+    failure
+}

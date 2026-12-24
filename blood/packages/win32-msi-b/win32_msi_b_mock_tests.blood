@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Stateful in-memory mock `MsiBHost` and guest-memory helpers for `win32_msi_b` tests.
+
+namespace win32_msi_b
+
+priv struct MockRegKey {
+    values: Map<str, (str, u32, Vec<u8>)>
+}
+
+priv struct MockMsiHostState {
+    tid: u64
+    user_sid: Option<str>
+    sam_user: Option<str>
+    now: HostSystemTime
+    env: Map<str, str>
+    reg_keys: Map<str, MockRegKey>
+    reg_key_names: Map<str, str>
+    open_keys: Map<u64, str>
+    next_reg_handle: u64
+    next_event_handle: u64
+    closed_events: Vec<u64>
+    next_tx_handle: u32
+    next_file_rec: u32
+    closed_msi_handles: Vec<u32>
+    records: Map<u32, Vec<HostFieldVal>>
+    install_props: Map<str, str>
+    install_paths: Map<str, str>
+    valid_installs: Set<u32>
+    existing_paths: Set<str>
+    existing_files: Set<str>
+    archive_files: Map<str, Vec<u8>>
+    ui_level: u32
+    roots: Option<HostInstallerRoots>
+    created_installer_dirs: Vec<str>
+    bstr_cursor: u64
+    bstr_end: u64
+    bstr_freed: u64
+    allow_mock_sha256: bool
+    offline_active: bool
+    rpc_listening: bool
+    rpc_reply: Vec<u8>
+    maint_called: u64
+    last_error_code: Option<i32>
+}
+
+priv fn mock_state_new(bstr_base: u64, bstr_len: u64) -> MockMsiHostState {
+    MockMsiHostState {
+        tid: 1u64
+        user_sid: .Some("S-1-5-21-100-200-300-1001")
+        sam_user: .Some("Alice")
+        now: HostSystemTime { year: 2025u16, month: 6u16, day: 15u16 }
+        env: Map.new()
+        reg_keys: Map.new()
+        reg_key_names: Map.new()
+        open_keys: Map.new()
+        next_reg_handle: 0x1000u64
+        next_event_handle: 0x5000u64
+        closed_events: Vec.new()
+        next_tx_handle: 100u32
+        next_file_rec: 500u32
+        closed_msi_handles: Vec.new()
+        records: Map.new()
+        install_props: Map.new()
+        install_paths: Map.new()
+        valid_installs: Set.new()
+        existing_paths: Set.new()
+        existing_files: Set.new()
+        archive_files: Map.new()
+        ui_level: INSTALLUILEVEL_BASIC
+        roots: .Some(HostInstallerRoots {
+            drive_root: "/var/tmp/drive_c"
+            home_dir: "/home/tester"
+            default_root: "/home/tester/Translator"
+        })
+        created_installer_dirs: Vec.new()
+        bstr_cursor: bstr_base
+        bstr_end: bstr_base + bstr_len
+        bstr_freed: 0u64
+        allow_mock_sha256: true
+        offline_active: false
+        rpc_listening: false
+        rpc_reply: Vec.new()
+        maint_called: 0u64
+        last_error_code: .None
+    }
+}
+
+priv fn mock_release(move sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    let _ = (try port_guest_mem.zero(va, bytes)).is_ok()
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok() }
+}
+
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16_units(s)
+    for i in 0u64..units.len() { let _ = wr_u16(va + i * 2u64, units[i]) }
+    let _ = wr_u16(va + units.len() * 2u64, 0u16)
+}
+
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { let _ = wr_u8(va + i, s.byte(i)) }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_z_bounded(va, 4096u64)
+}
+
+priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_ansi_z_bounded(va, 4096u64)
+}
+
+priv fn t_wr_guid(va: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, g.d1)
+    let _ = wr_u16(va + 4u64, g.d2)
+    let _ = wr_u16(va + 6u64, g.d3)
+    for i in 0u64..8u64 { let _ = wr_u8(va + 8u64 + i, g.d4[i]) }
+}
+
+priv fn t_args(stack_va: u64, vals: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let rcx = if vals.len() > 0u64 { vals[0u64] } else { 0u64 }
+    let rdx = if vals.len() > 1u64 { vals[1u64] } else { 0u64 }
+    let r8 = if vals.len() > 2u64 { vals[2u64] } else { 0u64 }
+    let r9 = if vals.len() > 3u64 { vals[3u64] } else { 0u64 }
+    if vals.len() > 4u64 {
+        for i in 4u64..vals.len() {
+            let _ = wr_u64(stack_va + (i - 4u64) * 8u64, vals[i])
+        }
+    }
+    Win64Args.from_regs(rcx, rdx, r8, r9, stack_va)
+}
+
+priv fn t_call(
+    mut state: MsiBState,
+    stack_va: u64,
+    name: str,
+    vals: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let a = t_args(stack_va, vals)
+    let .Some(r) = dispatch_by_name_with_host(mut state, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_com_call(
+    mut state: MsiBState,
+    stack_va: u64,
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let vt = rd_u64(obj_va) ?? 0u64
+    let fn_va = rd_u64(vt + slot * 8u64) ?? 0u64
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for i in 0u64..extra.len() { all.push(extra[i]) }
+    let a = t_args(stack_va, all.view_of())
+    let .Some(r) = dispatch_va_with_host(mut state, fn_va, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_sz_bytes(s: str) -> Vec<u8> {
+    let units = str_to_utf16_units(s)
+    let out = utf16_units_to_le_bytes(units.view_of())
+    out.push(0u8)
+    out.push(0u8)
+    move out
+}
+
+priv fn t_multi_bytes(items: [str]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..items.len() {
+        let u = str_to_utf16_units(items[i])
+        let b = utf16_units_to_le_bytes(u.view_of())
+        for j in 0u64..b.len() { out.push(b[j]) }
+        out.push(0u8)
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out.push(0u8)
+    move out
+}
+
+priv fn t_dw_bytes(v: u32) -> Vec<u8> {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn t_own(s: str) -> str {
+    let o: str = ""
+    o.push(s)
+    move o
+}
+
+priv fn mock_trim_slashes(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && s.byte(a) == 92u8 { a += 1u64 }
+    while b > a && s.byte(b - 1u64) == 92u8 { b -= 1u64 }
+    let out: str = ""
+    if a < b { out.push(s[a..b]) }
+    move out
+}
+
+priv fn mock_hive_prefix(root: u64) -> Option<str> {
+    if root == HKLM { return .Some("HKLM") }
+    if root == HKCU { return .Some("HKCU") }
+    if root == 0x8000_0000u64 { return .Some("HKCR") }
+    if root == 0x8000_0003u64 { return .Some("HKU") }
+    if root == 0x8000_0005u64 { return .Some("HKCC") }
+    .None
+}
+
+priv fn mock_resolve_path(m: MockMsiHostState, root: u64, sub: str) -> Option<(str, str)> {
+    let clean = mock_trim_slashes(sub)
+    let base_raw: str = if mock_hive_prefix(root) is .Some(p) {
+        move p
+    } else if m.open_keys.get_view(root) is .Some(k) {
+        t_own(k)
+    } else {
+        return .None
+    }
+    let full: str = if clean.is_empty() { move base_raw } else { "$base_raw\\$clean" }
+    .Some((str_to_upper_ascii(full), move full))
+}
+
+priv fn mock_ensure_key(mut m: MockMsiHostState, full_raw: str) -> bool {
+    let norm = str_to_upper_ascii(full_raw)
+    if m.reg_keys.contains(norm) { return false }
+    let parts = full_raw.split("\\")
+    let cur: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { cur.push("\\") }
+        cur.push(parts[i])
+        let cn = str_to_upper_ascii(cur)
+        if !m.reg_keys.contains(cn) {
+            m.reg_keys.insert(cn.clone(), MockRegKey { values: Map.new() })
+            m.reg_key_names.insert(move cn, parts[i].clone())
+        }
+    }
+    true
+}
+
+priv fn mock_put_val(mut m: MockMsiHostState, hive: u64, path: str, name: str, kind: u32, move data: Vec<u8>) {
+    let .Some((norm, raw)) = mock_resolve_path(m, hive, path) else { return }
+    let _ = mock_ensure_key(mut m, raw)
+    let .Some(k) = m.reg_keys.remove(norm) else { return }
+    k.values.insert(str_to_upper_ascii(name), (name.clone(), kind, move data))
+    m.reg_keys.insert(move norm, move k)
+}
+
+priv fn mock_set_sz(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str, name: str, val: str) {
+    let data = t_sz_bytes(val)
+    std.sync.Shared.with_mutex(sh) { mut m => mock_put_val(mut m, hive, path, name, REG_SZ, move data) }
+}
+
+priv fn mock_set_dw(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str, name: str, val: u32) {
+    let data = t_dw_bytes(val)
+    std.sync.Shared.with_mutex(sh) { mut m => mock_put_val(mut m, hive, path, name, REG_DWORD, move data) }
+}
+
+priv fn mock_set_multi(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str, name: str, items: [str]) {
+    let data = t_multi_bytes(items)
+    std.sync.Shared.with_mutex(sh) { mut m => mock_put_val(mut m, hive, path, name, REG_MULTI_SZ, move data) }
+}
+
+priv fn mock_touch_key(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str) {
+    std.sync.Shared.with_mutex(sh) { mut m =>
+        if mock_resolve_path(m, hive, path) is .Some((_, raw)) {
+            let _ = mock_ensure_key(mut m, raw)
+        }
+    }
+}
+
+priv fn mock_key_exists(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str) -> bool {
+    std.sync.Shared.with_mutex(sh) { mut m =>
+        if mock_resolve_path(m, hive, path) is .Some((norm, _)) {
+            m.reg_keys.contains(norm)
+        } else {
+            false
+        }
+    }
+}
+
+priv fn mock_get_sz(sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>, hive: u64, path: str, name: str) -> Option<str> {
+    std.sync.Shared.with_mutex(sh) { mut m =>
+        let .Some((norm, _)) = mock_resolve_path(m, hive, path) else { return .None }
+        let .Some(k) = m.reg_keys.get_view(norm) else { return .None }
+        let .Some(entry) = k.values.get_view(str_to_upper_ascii(name)) else { return .None }
+        let .Some(u) = le_bytes_to_u16_units(entry.2.view_of()) else { return .None }
+        let n = u.len()
+        while n > 0u64 && u[n - 1u64] == 0u16 { n -= 1u64 }
+        utf16_units_to_str(u.view_of()[0u64..n])
+    }
+}
+
+@overflow(wrap)
+priv fn mock_fnv_step(acc: u64, b: u8) -> u64 {
+    (acc ^ b.to_u64()) * 1099511628211u64
+}
+
+priv fn mock_sha256_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let h = 14695981039346656037u64
+    for i in 0u64..data.len() { h = mock_fnv_step(h, data[i]) }
+    for i in 0u64..32u64 {
+        h = mock_fnv_step(h, i.to_u8())
+        out.push(((h >> 32u64) & 0xFFu64).to_u8())
+    }
+    move out
+}
+
+priv fn mock_direct_children(m: MockMsiHostState, parent_norm: str) -> Vec<str> {
+    let prefix = "$parent_norm\\"
+    let ks = m.reg_keys.keys_view()
+    let out: Vec<str> = Vec.new()
+    for k in ks {
+        if !k.starts_with(prefix) { continue }
+        let rest = k[prefix.len()..k.len()]
+        if str_contains_byte(rest, 92u8) { continue }
+        let disp: str = if m.reg_key_names.get_view(k) is .Some(n) { t_own(n) } else { t_own(rest) }
+        out.push(move disp)
+    }
+    out.sort_by { a, b =>
+        let c = cmp_ascii(str_to_upper_ascii(a), str_to_upper_ascii(b))
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }
+    move out
+}
+
+priv fn mock_clone_field(f: HostFieldVal) -> HostFieldVal {
+    match f {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream => .Stream
+    }
+}
+
+priv layer MockMsiHost(
+    move sh: std.sync.Shared<std.sync.Mutex<MockMsiHostState>>,
+): MsiBHost needs { port_guest_mem.GuestMemSys } {
+    defer mock_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return false }
+        if len == 0u64 { return true }
+        checked_add64(addr, len).is_some()
+    }
+    fn current_process_id() -> u32 { 42u32 }
+    fn current_thread_id() -> u64 { std.sync.Shared.with_mutex(sh) { mut m => m.tid } }
+    fn get_local_time() -> HostSystemTime { std.sync.Shared.with_mutex(sh) { mut m => m.now } }
+    fn get_env(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.env.get_view(str_to_upper_ascii(name)) is .Some(v) { .Some(t_own(v)) } else { .None }
+        }
+    }
+    fn set_env(name: str, value: str) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.env.insert(str_to_upper_ascii(name), value.clone())
+            true
+        }
+    }
+    fn expand_env(text: str) -> Option<str> { .Some(text.clone()) }
+    fn current_user_sid() -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.user_sid is .Some(s) { .Some(s.clone()) } else { .None }
+        }
+    }
+    fn canonicalize_sid(text: str) -> HostStrResult {
+        if text.starts_with("S-1-") && !str_contains_byte(text, 92u8) {
+            .Ok(str_to_upper_ascii(text))
+        } else {
+            .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    fn current_sam_username() -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.sam_user is .Some(s) { .Some(s.clone()) } else { .None }
+        }
+    }
+    fn sha256(data: [u8]) -> Option<Vec<u8>> {
+        let ok = std.sync.Shared.with_mutex(sh) { mut m => m.allow_mock_sha256 }
+        if ok { .Some(mock_sha256_bytes(data)) } else { .None }
+    }
+
+    fn offline_is_active() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.offline_active } }
+    fn offline_context_pin_acquire(_write: bool) -> u32 { ERROR_SUCCESS }
+    fn offline_context_pin_release() {}
+    fn offline_allow_install() -> u32 { ERROR_SUCCESS }
+    fn offline_reject_write() -> u32 { ERROR_SUCCESS }
+    fn offline_remap_installer_path(_path: str) -> Option<str> { .None }
+    fn offline_open_key(_root: u64, _path: str, _sam: u32) -> HostHandleResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn offline_create_key_inheriting(_root: u64, _path: str, _sam: u32) -> HostCreateKeyResult { .Err(ERROR_ACCESS_DENIED) }
+
+    fn reg_open_key(root: u64, path: str, _sam: u32) -> HostHandleResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some((norm, raw)) = mock_resolve_path(m, root, path) else { return .Err(ERROR_INVALID_HANDLE) }
+            if !m.reg_keys.contains(norm) { return .Err(ERROR_FILE_NOT_FOUND) }
+            let h = m.next_reg_handle
+            m.next_reg_handle += 4u64
+            m.open_keys.insert(h, move raw)
+            .Ok(h)
+        }
+    }
+    fn reg_create_key_inheriting(root: u64, path: str, _sam: u32) -> HostCreateKeyResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some((_, raw)) = mock_resolve_path(m, root, path) else { return .Err(ERROR_INVALID_HANDLE) }
+            let created = mock_ensure_key(mut m, raw)
+            let h = m.next_reg_handle
+            m.next_reg_handle += 4u64
+            m.open_keys.insert(h, move raw)
+            .Ok { handle: h, created }
+        }
+    }
+    fn reg_close_key(key: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => let _ = m.open_keys.remove(key) }
+    }
+    fn reg_query_value(key: u64, name: str) -> HostRegValue {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return .Err(ERROR_INVALID_HANDLE) }
+            let norm = str_to_upper_ascii(raw)
+            let .Some(k) = m.reg_keys.get_view(norm) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            let .Some(entry) = k.values.get_view(str_to_upper_ascii(name)) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            .Ok { kind: entry.1, data: clone_bytes(entry.2.view_of()) }
+        }
+    }
+    fn reg_set_value(key: u64, name: str, kind: u32, data: [u8]) -> u32 {
+        let copy = clone_bytes(data)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return ERROR_INVALID_HANDLE }
+            let norm = str_to_upper_ascii(raw)
+            let .Some(k) = m.reg_keys.remove(norm) else { return ERROR_FILE_NOT_FOUND }
+            k.values.insert(str_to_upper_ascii(name), (name.clone(), kind, move copy))
+            m.reg_keys.insert(move norm, move k)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_value(key: u64, name: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return ERROR_INVALID_HANDLE }
+            let norm = str_to_upper_ascii(raw)
+            let .Some(k) = m.reg_keys.remove(norm) else { return ERROR_FILE_NOT_FOUND }
+            let removed = k.values.remove(str_to_upper_ascii(name))
+            m.reg_keys.insert(move norm, move k)
+            if removed.is_some() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_delete_key(root: u64, path: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some((norm, _)) = mock_resolve_path(m, root, path) else { return ERROR_INVALID_HANDLE }
+            if !m.reg_keys.contains(norm) { return ERROR_FILE_NOT_FOUND }
+            let children = mock_direct_children(m, norm)
+            if !children.is_empty() { return ERROR_ACCESS_DENIED }
+            let _ = m.reg_keys.remove(norm)
+            let _ = m.reg_key_names.remove(norm)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_rename_key(root: u64, path: str, new_name: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some((old_norm, _)) = mock_resolve_path(m, root, path) else { return ERROR_INVALID_HANDLE }
+            if !m.reg_keys.contains(old_norm) { return ERROR_FILE_NOT_FOUND }
+            let last_bs: u64 = 0u64
+            for i in 0u64..old_norm.len() {
+                if old_norm.byte(i) == 92u8 { last_bs = i }
+            }
+            if last_bs == 0u64 { return ERROR_INVALID_PARAMETER }
+            let parent: str = ""
+            parent.push(old_norm[0u64..last_bs])
+            let new_norm = "$parent\\${str_to_upper_ascii(new_name)}"
+            if m.reg_keys.contains(new_norm) { return 183u32 } // ERROR_ALREADY_EXISTS
+            let old_prefix = "$old_norm\\"
+            let ks = m.reg_keys.keys_view()
+            let to_move: Vec<str> = Vec.new()
+            for k in ks {
+                if k == old_norm || k.starts_with(old_prefix) { to_move.push(k.clone()) }
+            }
+            for i in 0u64..to_move.len() {
+                let ok = to_move[i]
+                let suffix: str = ""
+                if ok.len() > old_norm.len() { suffix.push(ok[old_norm.len()..ok.len()]) }
+                let nk = "$new_norm$suffix"
+                if m.reg_keys.remove(ok) is .Some(v) { m.reg_keys.insert(nk.clone(), move v) }
+                if m.reg_key_names.remove(ok) is .Some(dn) {
+                    let ndn = if ok == old_norm { new_name.clone() } else { move dn }
+                    m.reg_key_names.insert(move nk, move ndn)
+                }
+            }
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_enum_key(key: u64, index: u32) -> HostStrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return .Err(ERROR_INVALID_HANDLE) }
+            let norm = str_to_upper_ascii(raw)
+            let children = mock_direct_children(m, norm)
+            let idx = index.to_u64()
+            if idx >= children.len() { return .Err(ERROR_NO_MORE_ITEMS) }
+            .Ok(children[idx].clone())
+        }
+    }
+    fn reg_enum_value(key: u64, index: u32) -> HostStrResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return .Err(ERROR_INVALID_HANDLE) }
+            let norm = str_to_upper_ascii(raw)
+            let .Some(k) = m.reg_keys.get_view(norm) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            let ks = k.values.keys_view()
+            let sorted: Vec<str> = Vec.with_capacity(ks.len())
+            for vk in ks { sorted.push(vk.clone()) }
+            sorted.sort_by { a, b =>
+                let c = cmp_ascii(a, b)
+                if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+            }
+            let idx = index.to_u64()
+            if idx >= sorted.len() { return .Err(ERROR_NO_MORE_ITEMS) }
+            let .Some(entry) = k.values.get_view(sorted[idx]) else { return .Err(ERROR_NO_MORE_ITEMS) }
+            .Ok(t_own(entry.0))
+        }
+    }
+    fn reg_query_info(key: u64) -> HostRegInfo {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(raw) = m.open_keys.get_cloned(key) else { return HostRegInfo {} }
+            let norm = str_to_upper_ascii(raw)
+            let .Some(k) = m.reg_keys.get_view(norm) else { return HostRegInfo {} }
+            let children = mock_direct_children(m, norm)
+            HostRegInfo { ok: true, class_name: "", subkeys: children.len().to_u32(), values: k.values.len().to_u32() }
+        }
+    }
+
+    fn installer_dir_roots() -> Option<HostInstallerRoots> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.roots is .Some(r) {
+                .Some(HostInstallerRoots {
+                    drive_root: r.drive_root.clone()
+                    home_dir: r.home_dir.clone()
+                    default_root: r.default_root.clone()
+                })
+            } else {
+                .None
+            }
+        }
+    }
+    fn verify_and_create_installer_dir(windows_dir: str, installer_leaf: str) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.created_installer_dirs.push("$windows_dir\\$installer_leaf")
+            true
+        }
+    }
+    fn installed_path_exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.existing_paths.contains(str_to_upper_ascii(path)) }
+    }
+    fn installed_file_exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.existing_files.contains(str_to_upper_ascii(path)) }
+    }
+    fn archive_read_file(folder: str, leaf: str, max_bytes: u64) -> HostBytesResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let key = str_to_upper_ascii("$folder\\$leaf")
+            let .Some(b) = m.archive_files.get_view(key) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            if b.len() > max_bytes { return .Err(ERROR_OUTOFMEMORY) }
+            .Ok(clone_bytes(b.view_of()))
+        }
+    }
+    fn get_file_attributes(path: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let u = str_to_upper_ascii(path)
+            if m.existing_files.contains(u) { 0x20u32 }
+            else if m.existing_paths.contains(u) { 0x10u32 }
+            else { INVALID_FILE_ATTRIBUTES }
+        }
+    }
+    fn get_file_size(path: str) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.archive_files.get_view(str_to_upper_ascii(path)) is .Some(b) { .Some(b.len()) } else { .None }
+        }
+    }
+
+    fn create_manual_reset_event() -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_event_handle
+            m.next_event_handle += 4u64
+            h
+        }
+    }
+    fn duplicate_event_handle(_event_handle: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_event_handle
+            m.next_event_handle += 4u64
+            h
+        }
+    }
+    fn close_event_handle(event_handle: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.closed_events.push(event_handle) }
+    }
+    fn get_ui_level() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.ui_level } }
+    fn set_ui_level(level: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let prev = m.ui_level
+            if level != INSTALLUILEVEL_NOCHANGE { m.ui_level = level }
+            prev
+        }
+    }
+    fn rpc_is_server_listening(_endpoint: str) -> u32 {
+        let ok = std.sync.Shared.with_mutex(sh) { mut m => m.rpc_listening }
+        if ok { ERROR_SUCCESS } else { RPC_S_SERVER_UNAVAILABLE }
+    }
+    fn rpc_exchange_wine_msi(_endpoint: str, _proc_num: u32, _payload: [u8]) -> HostBytesResult {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.rpc_listening { return .Err(RPC_S_SERVER_UNAVAILABLE) }
+            .Ok(clone_bytes(m.rpc_reply.view_of()))
+        }
+    }
+    fn loader_acquire_mapped_export(_dll_path: str, _proc_name: str) -> HostLoaderExport { .Err(ERROR_MOD_NOT_FOUND) }
+    fn loader_release_module(_token: u64) {}
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest_custom_action(_entry_va: u64, _h_install: u32) -> Option<u32> { .None }
+    fn sys_alloc_string_len(units: [u16]) -> u64 {
+        let byte_len = units.len() * 2u64
+        let total = (4u64 + byte_len + 2u64 + 7u64) & (0xFFFF_FFFF_FFFF_FFF8u64)
+        let base = std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.bstr_cursor == 0u64 || m.bstr_cursor + total > m.bstr_end { return 0u64 }
+            let p = m.bstr_cursor
+            m.bstr_cursor += total
+            p
+        }
+        if base == 0u64 { return 0u64 }
+        let _ = wr_u32(base, byte_len.to_u32())
+        let data = base + 4u64
+        for i in 0u64..units.len() { let _ = wr_u16(data + i * 2u64, units[i]) }
+        let _ = wr_u16(data + byte_len, 0u16)
+        data
+    }
+    fn sys_free_string(bstr: u64) {
+        if bstr != 0u64 {
+            std.sync.Shared.with_mutex(sh) { mut m => m.bstr_freed += 1u64 }
+        }
+    }
+    fn sys_string_byte_len(bstr: u64) -> u32 {
+        if bstr <= 4u64 { 0u32 } else { rd_u32(bstr - 4u64) ?? 0u32 }
+    }
+    fn variant_change_type_ex(_dst_va: u64, _src_va: u64, _lcid: u32, _flags: u16, _vt: u16) -> i32 { E_NOTIMPL }
+    fn variant_clear(var_va: u64) {
+        let vt = rd_u16(var_va) ?? 0u16
+        if vt == 8u16 {
+            let p = rd_u64(var_va + 8u64) ?? 0u64
+            if p != 0u64 { std.sync.Shared.with_mutex(sh) { mut m => m.bstr_freed += 1u64 } }
+        }
+        let _ = wr_u16(var_va, 0u16)
+        let _ = wr_u64(var_va + 8u64, 0u64)
+    }
+    fn dos_date_to_variant_time_bits(dos_date: u16) -> Option<u64> {
+        if dos_date == 0u16 { .None } else { .Some(0x40E6_0000_0000_0000u64 | dos_date.to_u64()) }
+    }
+    fn variant_time_bits_to_utc_filetime(_date_bits: u64) -> Option<u64> { .None }
+    fn utc_filetime_to_variant_time_bits(_ft: u64) -> Option<u64> { .None }
+    fn mb_to_wide_acp(bytes: [u8]) -> Option<Vec<u16>> {
+        let .Ok(s) = try std.text.from_utf8_slice(bytes) else { return .None }
+        .Some(str_to_utf16_units(s))
+    }
+
+    fn msi_is_handle_valid(h: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.records.contains(h) || m.valid_installs.contains(h) }
+    }
+    fn msi_close_handle(h: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.closed_msi_handles.push(h)
+            ERROR_SUCCESS
+        }
+    }
+    fn msi_alloc_transaction_handle() -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_tx_handle
+            m.next_tx_handle += 1u32
+            h
+        }
+    }
+    fn msi_alloc_file_record(_path: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let h = m.next_file_rec
+            m.next_file_rec += 1u32
+            h
+        }
+    }
+    fn msi_set_last_error_code(code: Option<i32>) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.last_error_code = code }
+    }
+    fn msi_get_record_fields(h_record: u32) -> Option<Vec<HostFieldVal>> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(fs) = m.records.get_view(h_record) else { return .None }
+            let out: Vec<HostFieldVal> = Vec.with_capacity(fs.len())
+            for i in 0u64..fs.len() { out.push(mock_clone_field(fs[i])) }
+            .Some(move out)
+        }
+    }
+    fn msi_install_exists(h_install: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.valid_installs.contains(h_install) }
+    }
+    fn msi_install_get_property(_h_install: u32, name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.install_props.get_view(name) is .Some(v) { .Some(t_own(v)) } else { .None }
+        }
+    }
+    fn msi_install_set_property(_h_install: u32, name: str, value: Option<str>) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if value is .Some(v) { m.install_props.insert(name.clone(), v.clone()) }
+            else { let _ = m.install_props.remove(name) }
+            ERROR_SUCCESS
+        }
+    }
+    fn msi_install_format_path(_h_install: u32, prefix: u8, token: str) -> Option<str> {
+        let p_ch: str = if prefix == 35u8 { "#" } else if prefix == 33u8 { "!" } else { "$" }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.install_paths.get_view("$p_ch$token") is .Some(v) { .Some(t_own(v)) } else { .None }
+        }
+    }
+    fn msi_install_ui_level(_h_install: u32) -> Option<u32> { .Some(INSTALLUILEVEL_BASIC) }
+    fn msi_install_db_info(_h_install: u32) -> Option<HostInstallDbInfo> { .None }
+    fn msi_db_open_bytes(_bytes: [u8], _is_patch: bool) -> u32 { 0u32 }
+    fn msi_db_close(_db_id: u32) {}
+    fn msi_db_clone_to_session(_db_id: u32) -> HostMsiHandleResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_db_set_read_only(_db_id: u32, _read_only: bool) {}
+    fn msi_db_get_property(_db_id: u32, _name: str) -> Option<str> { .None }
+    fn msi_db_get_all_properties(_db_id: u32) -> Vec<(str, str)> { Vec.new() }
+    fn msi_db_has_table(_db_id: u32, _table: str, _case_insensitive: bool) -> bool { false }
+    fn msi_db_populated_tables(_db_id: u32) -> Vec<str> { Vec.new() }
+    fn msi_db_read_table(_db_id: u32, _table: str) -> Option<HostTable> { .None }
+    fn msi_db_remove_table(_db_id: u32, _table: str) -> Option<HostTable> { .None }
+    fn msi_db_replace_table(_db_id: u32, _table: str, _data: HostTable) -> bool { false }
+    fn msi_db_get_summary_str(_db_id: u32, _pid: u32) -> Option<str> { .None }
+    fn msi_db_get_summary_int(_db_id: u32, _pid: u32) -> Option<i32> { .None }
+    fn msi_db_apply_embedded(_db_id: u32, _mst_bytes: [u8], _flags: i32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_patch_plan(_db_id: u32, _patch_images: Vec<Vec<u8>>) -> HostPatchPlan { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_patch_identity(_bytes: [u8]) -> HostPatchIdentity { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_evaluate_condition_props(_props: Vec<(str, str)>, _expr: str) -> i32 { -1i32 }
+    fn msi_evaluate_condition_handle(_h_install: u32, _expr: str) -> i32 { -1i32 }
+    fn msi_do_action(_h_install: u32, _action: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_advertised_features(_db_id: u32, _props: Vec<(str, str)>) -> HostPairsResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_maintenance_prepare(_h_install: u32, _kind: u8, _name: str, _arg: u32, _source: Option<str>) -> HostMaintenanceResult {
+        std.sync.Shared.with_mutex(sh) { mut m => m.maint_called += 1u64 }
+        .Ok(Vec.new())
+    }
+    fn msi_open_product(_product: str) -> HostMsiHandleResult { .Ok(777u32) }
+    fn msi_call_export(_name: str, _args: [u64]) -> Option<u64> { .None }
+    fn msi_view_automation_error(_h_view: u32) -> Option<str> { .None }
+    fn msi_enable_log_automation(_mode: str, _file: str) -> u32 { ERROR_SUCCESS }
+    fn msi_dll_version() -> Option<str> { .Some("5.0.19041.1") }
+}

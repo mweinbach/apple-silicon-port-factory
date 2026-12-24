@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/
+// {component,directory,sid_change}.rs, adapted from Wine 12.0-rc2 dlls/msi/
+// {registry.c,action.c,msi.c} and msipriv.h. Copyright (C) 2002-2005 Mike
+// McCormack and 2004-2005 Aric Stewart for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Installed component/client enumeration (`MsiEnumComponents{,Ex}{A,W}`,
+/// `MsiEnumClientsEx{A,W}`), installer directory verification
+/// (`MsiCreateAndVerifyInstallerDirectory`), and guest SID migration
+/// (`MsiNotifySidChange{A,W}`).
+namespace win32_msi_b
+
+priv const PERMANENT_COMPONENT_REF: str = "00000000000000000000000000000000"
+
+pub fn reg_client_codes(key: u64) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let out: Vec<str> = Vec.new()
+    let idx: u32 = 0u32
+    loop {
+        match key_value_name_max(key, idx, 39u64) {
+            .Ok(code) => {
+                if !code.is_empty() && code != PERMANENT_COMPONENT_REF {
+                    if !is_packed_guid(code) { return .Err(ERROR_BAD_CONFIGURATION) }
+                    out.push(move code)
+                }
+            }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { break }
+                if e == ERROR_MORE_DATA { return .Err(ERROR_BAD_CONFIGURATION) }
+                return .Err(e)
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    .Ok(move out)
+}
+
+pub fn reg_client_contexts(sid: str, product: str) -> Result<u32, u32> needs { MsiBHost } {
+    if sid == LOCAL_SYSTEM { return .Ok(4u32) }
+    let (mr, mp) = ctx_key_path(.Managed, sid, "Products", product)
+    let has_managed = if reg_open_read(mr, mp) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        true
+    } else {
+        false
+    }
+    let (ur, up) = ctx_key_path(.User, sid, "Products", product)
+    let has_user = if reg_open_read(ur, up) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        true
+    } else {
+        false
+    }
+    let mask: u32 = (if has_managed { 1u32 } else { 0u32 }) | (if has_user { 2u32 } else { 0u32 })
+    if mask == 0u32 {
+        if reg_user_product_open(sid, product, "InstallProperties") is .Some(ph) {
+            let mres = key_text(ph, "ManagedLocalPackage")
+            let ures = key_text(ph, "LocalPackage")
+            MsiBHost.reg_close_key(ph)
+            match mres {
+                .Ok(.Some(_)) => { mask = mask | 1u32 }
+                .Err(e) => return .Err(e)
+                _ => {}
+            }
+            match ures {
+                .Ok(.Some(_)) => { mask = mask | 2u32 }
+                .Err(e) => return .Err(e)
+                _ => {}
+            }
+        }
+    }
+    .Ok(if mask == 0u32 { 2u32 } else { mask })
+}
+
+priv fn comp_query_new(
+    component: Option<str>,
+    sid: Option<str>,
+    contexts: u32,
+    extended: bool,
+) -> Result<CompQuery, u32> needs { MsiBHost } {
+    let comp_packed: Option<str> = if component is .Some(id) {
+        let .Some(p) = pack_guid(id) else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Some(move p)
+    } else {
+        .None
+    }
+    let requested = match enumeration_user(sid, contexts) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let user: Option<str> = if (contexts & 3u32) == 0u32 {
+        .None
+    } else {
+        match ctx_resolve(2u32, requested) {
+            .Ok((_, u)) => .Some(move u)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(CompQuery { component: move comp_packed, user: move user, contexts, extended })
+}
+
+priv fn comp_query_add(q: CompQuery, mut items: Vec<CompItem>, code: str, mask: u32) -> Result<(), u32> {
+    let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+    for i in 0u64..3u64 {
+        let c = ctxs[i]
+        if (q.contexts & mask & c) == 0u32 { continue }
+        let .Some(guid) = unpack_guid(code) else { return .Err(ERROR_BAD_CONFIGURATION) }
+        items.push(CompItem { guid: move guid, context: c })
+        if !q.extended { break }
+    }
+    .Ok(())
+}
+
+priv fn comp_query_items(q: CompQuery) -> Result<Vec<CompItem>, u32> needs { MsiBHost } {
+    let items: Vec<CompItem> = Vec.new()
+    let sids: Vec<str> = Vec.new()
+    if q.user is .Some(u) { sids.push(u.clone()) }
+    if (q.contexts & 4u32) != 0u32 { sids.push(LOCAL_SYSTEM.clone()) }
+    for si in 0u64..sids.len() {
+        let sid = sids[si]
+        let .Some(comps_h) = reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$sid\\Components") else {
+            continue
+        }
+        if q.component is .Some(comp_code) {
+            let .Some(kh) = reg_open_read(comps_h, comp_code) else {
+                MsiBHost.reg_close_key(comps_h)
+                continue
+            }
+            MsiBHost.reg_close_key(comps_h)
+            let cres = reg_client_codes(kh)
+            MsiBHost.reg_close_key(kh)
+            let codes = match cres { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            for ci in 0u64..codes.len() {
+                let mask = match reg_client_contexts(sid, codes[ci]) {
+                    .Ok(m) => m
+                    .Err(e) => return .Err(e)
+                }
+                if comp_query_add(q, mut items, codes[ci], mask) is .Err(e) { return .Err(e) }
+            }
+            if !q.extended { break }
+            continue
+        }
+        let sres = key_packed_subkeys(comps_h)
+        let subkeys = match sres {
+            .Ok(v) => move v
+            .Err(e) => {
+                MsiBHost.reg_close_key(comps_h)
+                return .Err(e)
+            }
+        }
+        for ki in 0u64..subkeys.len() {
+            let code = subkeys[ki]
+            let mask: u32 = if sid == LOCAL_SYSTEM {
+                4u32
+            } else {
+                let .Some(kh) = reg_open_read(comps_h, code) else { continue }
+                let cres = reg_client_codes(kh)
+                MsiBHost.reg_close_key(kh)
+                let clients = match cres {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        MsiBHost.reg_close_key(comps_h)
+                        return .Err(e)
+                    }
+                }
+                let m: u32 = 0u32
+                for ci in 0u64..clients.len() {
+                    let cm = match reg_client_contexts(sid, clients[ci]) {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            MsiBHost.reg_close_key(comps_h)
+                            return .Err(e)
+                        }
+                    }
+                    m = m | cm
+                    if m == 3u32 { break }
+                }
+                if m == 0u32 { 2u32 } else { m }
+            }
+            if comp_query_add(q, mut items, code, mask) is .Err(e) {
+                MsiBHost.reg_close_key(comps_h)
+                return .Err(e)
+            }
+        }
+        MsiBHost.reg_close_key(comps_h)
+    }
+    if !q.extended && q.component.is_some() && items.is_empty() {
+        return .Err(ERROR_UNKNOWN_COMPONENT)
+    }
+    .Ok(move items)
+}
+
+pub fn reg_component_codes(component: Option<str>) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let q = match comp_query_new(component, .None, ALL_CONTEXTS, false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let items = match comp_query_items(q) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    for it in items {
+        if seen.insert(it.guid.clone()) { out.push(it.guid.clone()) }
+    }
+    .Ok(move out)
+}
+
+priv fn write_fixed_len_output(value: str, dst: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return }
+    write_fixed_z(dst, 39u64, value, wide)
+}
+
+priv fn enum_components_impl(
+    mut state: MsiBState,
+    has_component: bool,
+    comp_va: u64,
+    sid_va: u64,
+    contexts: u32,
+    index: u32,
+    code_va: u64,
+    ctx_va: u64,
+    owner_va: u64,
+    len_va: u64,
+    extended: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if (!extended && code_va == 0u64) || (owner_va != 0u64 && len_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let comp_opt: Option<str> = if has_component {
+        let .Some(s) = read_text_opt(comp_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+        .Some(move s)
+    } else {
+        .None
+    }
+    let sid_opt = read_text_opt(sid_va, wide, 512u64)
+    let query = match comp_query_new(comp_opt, sid_opt, contexts, extended) {
+        .Ok(q) => move q
+        .Err(e) => return e
+    }
+    let is_clients = query.component.is_some()
+    let tid = MsiBHost.current_thread_id()
+    let cursor = if index == 0u32 {
+        if is_clients { let _ = state.client_cursors.remove(tid) } else { let _ = state.comp_cursors.remove(tid) }
+        let items = match comp_query_items(query) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        CompCursor { query: move query, items: move items, next: 0u32, probe: false }
+    } else {
+        let existing = if is_clients { state.client_cursors.remove(tid) } else { state.comp_cursors.remove(tid) }
+        let .Some(c) = existing else { return ERROR_INVALID_PARAMETER }
+        let match_next = index == c.next
+        let match_probe = c.probe && (if checked_add32(index, 1u32) is .Some(p) { p == c.next } else { false })
+        if !eq_comp_query(c.query, query) || (!match_next && !match_probe) {
+            if is_clients { state.client_cursors.insert(tid, move c) } else { state.comp_cursors.insert(tid, move c) }
+            return ERROR_INVALID_PARAMETER
+        }
+        move c
+    }
+    let idx = index.to_u64()
+    if idx >= cursor.items.len() {
+        return ERROR_NO_MORE_ITEMS
+    }
+    let item_guid = cursor.items[idx].guid.clone()
+    let item_ctx = cursor.items[idx].context
+    let owner_sid = if item_ctx == 4u32 {
+        ""
+    } else if cursor.query.user is .Some(u) {
+        u.clone()
+    } else {
+        if is_clients { state.client_cursors.insert(tid, move cursor) } else { state.comp_cursors.insert(tid, move cursor) }
+        return ERROR_BAD_CONFIGURATION
+    }
+    if str_len_for_width(item_guid, wide) >= 39u64 {
+        if is_clients { state.client_cursors.insert(tid, move cursor) } else { state.comp_cursors.insert(tid, move cursor) }
+        return ERROR_MORE_DATA
+    }
+    write_fixed_len_output(item_guid, code_va, wide)
+    if ctx_va != 0u64 { let _ = wr_u32(ctx_va, item_ctx) }
+    let rc = reg_output(owner_sid, owner_va, len_va, wide)
+    if rc != ERROR_SUCCESS {
+        if is_clients { state.client_cursors.insert(tid, move cursor) } else { state.comp_cursors.insert(tid, move cursor) }
+        return rc
+    }
+    cursor.next = sat_add32(index, 1u32)
+    cursor.probe = owner_va == 0u64 && len_va != 0u64
+    if is_clients { state.client_cursors.insert(tid, move cursor) } else { state.comp_cursors.insert(tid, move cursor) }
+    ERROR_SUCCESS
+}
+
+priv fn str_len_for_width(s: str, wide: bool) -> u64 {
+    if wide { str_utf16_len(s) } else { s.len() }
+}
+
+pub fn msi_enum_components(mut state: MsiBState, index: u32, code_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    enum_components_impl(mut state, false, 0u64, 0u64, ALL_CONTEXTS, index, code_va, 0u64, 0u64, 0u64, false, wide)
+}
+
+pub fn msi_enum_components_ex(
+    mut state: MsiBState,
+    sid_va: u64,
+    ctx: u32,
+    index: u32,
+    code_va: u64,
+    out_ctx_va: u64,
+    owner_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    enum_components_impl(mut state, false, 0u64, sid_va, ctx, index, code_va, out_ctx_va, owner_va, len_va, true, wide)
+}
+
+pub fn msi_enum_clients_ex(
+    mut state: MsiBState,
+    comp_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    index: u32,
+    prod_va: u64,
+    out_ctx_va: u64,
+    owner_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    enum_components_impl(mut state, true, comp_va, sid_va, ctx, index, prod_va, out_ctx_va, owner_va, len_va, true, wide)
+}
+
+// ---------------------------------------------------------------------------
+// `directory.rs`: `MsiCreateAndVerifyInstallerDirectory`
+// ---------------------------------------------------------------------------
+
+priv fn posix_components(p: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if p.starts_with("/") { out.push("/") }
+    let segs = p.split("/")
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." { continue }
+        out.push(s.clone())
+    }
+    move out
+}
+
+priv fn posix_is_prefix(base: str, target: str) -> bool {
+    let bc = posix_components(base)
+    let tc = posix_components(target)
+    if bc.len() > tc.len() { return false }
+    for i in 0u64..bc.len() {
+        if !str_eq_ci(bc[i], tc[i]) { return false }
+    }
+    true
+}
+
+/// Pure component-wise policy gate matching `directory.rs::allowed_root`.
+pub fn installer_root_allowed(root: str, home: str, default_root: str) -> bool {
+    if !root.starts_with("/") { return false }
+    let rc = posix_components(root)
+    if rc.len() <= 1u64 { return false }
+    for i in 0u64..rc.len() {
+        if rc[i] == ".." { return false }
+    }
+    !posix_is_prefix(root, home)
+        && !posix_is_prefix(root, default_root)
+        && !posix_is_prefix(default_root, root)
+}
+
+pub fn msi_create_and_verify_installer_dir(reserved: u32) -> u32 needs { MsiBHost } {
+    if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let ok = if MsiBHost.installer_dir_roots() is .Some(roots) {
+        if installer_root_allowed(roots.drive_root, roots.home_dir, roots.default_root) {
+            MsiBHost.verify_and_create_installer_dir(WINDOWS_DIR, "Installer")
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    MsiBHost.offline_context_pin_release()
+    if ok { ERROR_SUCCESS } else { ERROR_FUNCTION_FAILED }
+}
+
+// ---------------------------------------------------------------------------
+// `sid_change.rs`: `MsiNotifySidChange{A,W}`
+// ---------------------------------------------------------------------------
+
+priv fn canonical_sid_arg(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let text = match input_text(va, wide) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    if text.len() > 255u64 || !str_starts_with_ci(text, "S-1-") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    match MsiBHost.canonicalize_sid(text) {
+        .Ok(val) => {
+            if val == LOCAL_SYSTEM { .Err(ERROR_INVALID_PARAMETER) } else { .Ok(move val) }
+        }
+        .Err(e) => {
+            if e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_OUTOFMEMORY {
+                .Err(ERROR_OUTOFMEMORY)
+            } else {
+                .Err(ERROR_INVALID_PARAMETER)
+            }
+        }
+    }
+}
+
+priv fn rewrite_instance_key_sid(k: str, from: str, to: str) -> str {
+    let .Some((ctx, rest)) = split_once_byte(k, 124u8) else { return k.clone() }
+    let .Some((owner, code)) = split_once_byte(rest, 124u8) else { return k.clone() }
+    let user = if owner == from { to } else { owner }
+    "$ctx|$user|$code"
+}
+
+priv fn move_patches_sid(before: Map<str, PatchOverlay>, from: str, to: str) -> Result<Map<str, PatchOverlay>, u32> {
+    let ks = before.keys_view()
+    let has_from = for k in ks {
+        if instance_key_sid_eq(k, from) { break true }
+    } else {
+        false
+    }
+    if !has_from { return .Ok(clone_patches_map(before)) }
+    let out: Map<str, PatchOverlay> = Map.new()
+    for k in ks {
+        if instance_key_sid_eq(k, to) { return .Err(ERROR_FUNCTION_FAILED) }
+        if before.get_view(k) is .Some(v) {
+            out.insert(rewrite_instance_key_sid(k, from, to), clone_patch_overlay(v))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn move_transforms_sid(before: Map<str, CachedTransform>, from: str, to: str) -> Result<Map<str, CachedTransform>, u32> {
+    let ks = before.keys_view()
+    let has_from = for k in ks {
+        if instance_key_sid_eq(k, from) { break true }
+    } else {
+        false
+    }
+    if !has_from { return .Ok(clone_transforms_map(before)) }
+    let out: Map<str, CachedTransform> = Map.new()
+    for k in ks {
+        if instance_key_sid_eq(k, to) { return .Err(ERROR_FUNCTION_FAILED) }
+        if before.get_view(k) is .Some(v) {
+            out.insert(rewrite_instance_key_sid(k, from, to), clone_cached_transform(v))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn notify_sid_change_inner(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match canonical_sid_arg(old_va, wide) {
+        .Err(e) => e
+        .Ok(from) => match canonical_sid_arg(new_va, wide) {
+            .Err(e) => e
+            .Ok(to) => {
+                if from == to {
+                    ERROR_SUCCESS
+                } else {
+                    let snap = tx_snapshot(state)
+                    let p_res = move_patches_sid(snap.patches, from, to)
+                    let t_res = move_transforms_sid(snap.transforms, from, to)
+                    match (p_res, t_res) {
+                        (.Ok(patches), .Ok(transforms)) => {
+                            let allow = MsiBHost.offline_allow_install()
+                            if allow != ERROR_SUCCESS {
+                                if allow == ERROR_OUTOFMEMORY || allow == ERROR_NOT_ENOUGH_MEMORY { ERROR_OUTOFMEMORY }
+                                else { ERROR_FUNCTION_FAILED }
+                            } else if snap.revision != state.reg_revision {
+                                ERROR_FUNCTION_FAILED
+                            } else {
+                                let j = journal_new()
+                                let r1 = journal_move_user(mut j, "UserData", from, to)
+                                let r2 = if r1 == ERROR_SUCCESS { journal_move_user(mut j, "Managed", from, to) } else { r1 }
+                                if r2 != ERROR_SUCCESS {
+                                    let _ = journal_rollback(mut j)
+                                    if r2 == ERROR_OUTOFMEMORY || r2 == ERROR_NOT_ENOUGH_MEMORY { ERROR_OUTOFMEMORY }
+                                    else { ERROR_FUNCTION_FAILED }
+                                } else {
+                                    tx_commit_journal(mut state, move j, move patches, move transforms)
+                                    ERROR_SUCCESS
+                                }
+                            }
+                        }
+                        (.Err(e), _) => if e == ERROR_OUTOFMEMORY { ERROR_OUTOFMEMORY } else { ERROR_FUNCTION_FAILED }
+                        (_, .Err(e)) => if e == ERROR_OUTOFMEMORY { ERROR_OUTOFMEMORY } else { ERROR_FUNCTION_FAILED }
+                    }
+                }
+            }
+        }
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_notify_sid_change(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let saved = get_last_error()
+    let rc = notify_sid_change_inner(mut state, old_va, new_va, wide)
+    set_last_error(saved)
+    rc
+}

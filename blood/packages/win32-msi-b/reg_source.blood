@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/{source,source/patches}.rs,
+// adapted from Wine 12.0-rc2 dlls/msi/source.c. Copyright (C) 2005 Aric Stewart
+// for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Windows Installer source-list APIs (all `26` `MsiSourceList*` exports) and
+/// patch source-only registration lifecycle.
+namespace win32_msi_b
+
+priv const SRC_PATCH_FLAG: u32 = 0x4000_0000u32
+priv const SRC_NETWORK: u32 = 1u32
+priv const SRC_URL: u32 = 2u32
+priv const SRC_MEDIA: u32 = 4u32
+priv const SRC_LAST: str = "LastUsedSource"
+
+priv fn src_entry_name(kind: u32, id: u32) -> str {
+    if kind == SRC_MEDIA { i32_to_dec(id.cast_signed()) } else { u32_to_dec(id) }
+}
+
+priv fn src_entry_id(kind: u32, name: str) -> Option<u32> {
+    let val = if kind == SRC_MEDIA {
+        let .Some(v) = parse_i32_strict(name) else { return .None }
+        v.cast_unsigned()
+    } else {
+        let .Some(v) = parse_u32_strict(name) else { return .None }
+        v
+    }
+    if (kind == SRC_MEDIA || val != 0u32) && src_entry_name(kind, val) == name {
+        .Some(val)
+    } else {
+        .None
+    }
+}
+
+priv fn src_open(root: u64, path: str, write: bool) -> Result<u64, u32> needs { MsiBHost } {
+    let sam = if write { 0x2001Fu32 } else { 0x20019u32 }
+    match reg_open_status(root, path, sam) {
+        .Ok(h) => .Ok(h)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn src_subkey(parent: u64, name: str, create: bool) -> Result<u64, u32> needs { MsiBHost } {
+    if !create { return src_open(parent, name, false) }
+    let rej = MsiBHost.offline_reject_write()
+    if rej != ERROR_SUCCESS { return .Err(rej) }
+    match MsiBHost.reg_create_key_inheriting(parent, name, 0x2001Fu32) {
+        .Ok { handle, created: _ } => .Ok(handle)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Return numbered source values sorted ascending by unsigned `u32` ID (matching Rust `BTreeMap<u32, String>`).
+priv fn src_numbered(key: u64, kind: u32) -> Result<Vec<(u32, str)>, u32> needs { MsiBHost } {
+    let out: Vec<(u32, str)> = Vec.new()
+    let idx: u32 = 0u32
+    loop {
+        match key_value_name_max(key, idx, 39u64) {
+            .Ok(nm) => {
+                if src_entry_id(kind, nm) is .Some(id) {
+                    let data = match key_text(key, nm) {
+                        .Ok(.Some(s)) => move s
+                        .Ok(.None) => return .Err(ERROR_BAD_CONFIGURATION)
+                        .Err(e) => return .Err(e)
+                    }
+                    out.push((id, move data))
+                }
+            }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { break }
+                if e != ERROR_MORE_DATA { return .Err(e) }
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    }
+    .Ok(move out)
+}
+
+priv fn src_numbered_get(items: [(u32, str)], id: u32) -> Option<str> {
+    for i in 0u64..items.len() {
+        if items[i].0 == id { return .Some(items[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn src_location_registration(mode: RegContext, user: str, code: str, is_patch: bool) -> SourceLocation {
+    let (root, name) = if is_patch {
+        if mode == .Machine {
+            (HKLM, "$INSTALLER_SUBKEY\\Patches\\$code")
+        } else {
+            ctx_key_path(.User, user, "Patches", code)
+        }
+    } else {
+        ctx_key_path(mode, user, "Products", code)
+    }
+    let owner: Option<SourceOwner> = if is_patch {
+        .Some(SourceOwner { patch: code.clone(), sid: user.clone(), managed: mode == .Managed })
+    } else {
+        .None
+    }
+    SourceLocation { name: move name, root, patch: move owner }
+}
+
+priv fn src_location_new(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> Result<SourceLocation, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(raw) = read_text_opt(code_va, wide, 256u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(code) = pack_guid(raw) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let req = read_text_opt(sid_va, wide, 512u64)
+    let (mode, user) = match ctx_resolve(ctx, req) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(src_location_registration(mode, user, code, (flags & SRC_PATCH_FLAG) != 0u32))
+}
+
+priv fn src_location_open(loc: SourceLocation, write: bool) -> Result<u64, u32> needs { MsiBHost } {
+    let prod = match src_open(loc.root, loc.name, false) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND {
+                return .Err(if loc.patch.is_some() { ERROR_UNKNOWN_PATCH } else { ERROR_UNKNOWN_PRODUCT })
+            }
+            return .Err(e)
+        }
+    }
+    let res = src_open(prod, "SourceList", write)
+    MsiBHost.reg_close_key(prod)
+    match res {
+        .Ok(h) => .Ok(h)
+        .Err(e) => .Err(if e == ERROR_FILE_NOT_FOUND { ERROR_BAD_CONFIGURATION } else { e })
+    }
+}
+
+priv fn src_location_open_for_add(loc: SourceLocation) -> Result<u64, u32> needs { MsiBHost } {
+    let rej = MsiBHost.offline_reject_write()
+    if rej != ERROR_SUCCESS { return .Err(rej) }
+    match src_location_open(loc, true) {
+        .Ok(h) => .Ok(h)
+        .Err(e) => {
+            if e == ERROR_UNKNOWN_PATCH {
+                match MsiBHost.reg_create_key_inheriting(loc.root, "${loc.name}\\SourceList", 0x2001Fu32) {
+                    .Ok { handle, created: _ } => .Ok(handle)
+                    .Err(ce) => .Err(ce)
+                }
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+priv fn src_kind(flags: u32) -> Result<(str, u8), u32> {
+    let k = flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)
+    if k == SRC_NETWORK { .Ok(("Net", 92u8)) }
+    else if k == SRC_URL { .Ok(("URL", 47u8)) }
+    else { .Err(ERROR_INVALID_PARAMETER) }
+}
+
+priv fn src_validate_flags(flags: u32) -> u32 {
+    if (flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)) != 0u32 { ERROR_INVALID_PARAMETER } else { ERROR_SUCCESS }
+}
+
+priv fn src_normalize(text: str, slash: u8) -> Result<str, u32> {
+    if text.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let out = text.clone()
+    if out.byte(out.len() - 1u64) != slash {
+        out.push(if slash == 92u8 { "\\" } else { "/" })
+    }
+    .Ok(move out)
+}
+
+priv fn src_same(a: str, b: str, slash: u8) -> bool {
+    if slash == 92u8 { str_eq_ci(a, b) } else { a == b }
+}
+
+priv enum LastChange {
+    Keep
+    Clear
+    Move(str)
+}
+
+priv fn compute_last_change(source: u64, slash: u8, old: [(u32, str)], list: [str]) -> Result<LastChange, u32> needs { MsiBHost } {
+    let prefix = if slash == 92u8 { "n;" } else { "u;" }
+    let raw_opt = match key_text(source, SRC_LAST) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let .Some(raw) = raw_opt else { return .Ok(.Keep) }
+    if !raw.starts_with(prefix) { return .Ok(.Keep) }
+    let .Some((idx_s, spelling)) = split_once_byte(raw[2u64..raw.len()], 59u8) else { return .Ok(.Keep) }
+    let .Some(idx) = parse_u32_strict(idx_s) else { return .Ok(.Keep) }
+    let .Ok(path) = src_normalize(spelling, slash) else { return .Ok(.Keep) }
+    let in_old = for i in 0u64..old.len() {
+        if src_same(old[i].1, path, slash) { break true }
+    } else {
+        false
+    }
+    if !in_old { return .Ok(.Keep) }
+    let pos: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if src_same(list[i], path, slash) {
+            pos = .Some(i)
+            break
+        }
+    }
+    match pos {
+        .Some(p) => {
+            if p + 1u64 == idx.to_u64() { .Ok(.Keep) }
+            else { .Ok(.Move("$prefix${u64_to_dec(p + 1u64)};$spelling")) }
+        }
+        .None => .Ok(.Clear)
+    }
+}
+
+priv fn src_modify(source: u64, flags: u32, value_in: str, index: u32, remove: bool) -> Result<u32, u32> needs { MsiBHost } {
+    let (branch, slash) = match src_kind(flags) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let value = match src_normalize(value_in, slash) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let key = if remove {
+        match src_open(source, branch, true) {
+            .Ok(k) => k
+            .Err(e) => return if e == ERROR_FILE_NOT_FOUND { .Ok(0u32) } else { .Err(e) }
+        }
+    } else {
+        match src_subkey(source, branch, true) {
+            .Ok(k) => k
+            .Err(e) => return .Err(e)
+        }
+    }
+    let kind_bits = flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)
+    let old = match src_numbered(key, kind_bits) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.reg_close_key(key)
+            return .Err(e)
+        }
+    }
+    let list: Vec<str> = Vec.with_capacity(old.len() + 1u64)
+    for i in 0u64..old.len() { list.push(old[i].1.clone()) }
+    let prior: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if src_same(list[i], value, slash) {
+            prior = .Some(i)
+            break
+        }
+    }
+    if remove && prior.is_none() {
+        MsiBHost.reg_close_key(key)
+        return .Ok(0u32)
+    }
+    let position: u64 = 0u64
+    let new_list: Vec<str> = Vec.new()
+    if !remove && index == 0u32 && prior is .Some(pi) {
+        position = pi
+        new_list = move list
+    } else {
+        let stripped: Vec<str> = Vec.with_capacity(list.len())
+        for i in 0u64..list.len() {
+            let skip = if prior is .Some(pi) { i == pi } else { false }
+            if !skip { stripped.push(list[i].clone()) }
+        }
+        let target_i = if index == 0u32 { stripped.len() } else { std.num.min((index - 1u32).to_u64(), stripped.len()) }
+        if remove {
+            new_list = move stripped
+        } else {
+            for i in 0u64..target_i { new_list.push(stripped[i].clone()) }
+            new_list.push(move value)
+            for i in target_i..stripped.len() { new_list.push(stripped[i].clone()) }
+        }
+        position = target_i
+    }
+    let last = match compute_last_change(source, slash, old.view_of(), new_list.view_of()) {
+        .Ok(lc) => move lc
+        .Err(e) => {
+            MsiBHost.reg_close_key(key)
+            return .Err(e)
+        }
+    }
+    for i in 0u64..new_list.len() {
+        let n = (i + 1u64).to_u32()
+        let unchanged = if src_numbered_get(old.view_of(), n) is .Some(prev) { prev == new_list[i] } else { false }
+        if !unchanged {
+            let rc = key_set_text(key, u32_to_dec(n), new_list[i], REG_EXPAND_SZ)
+            if rc != ERROR_SUCCESS {
+                MsiBHost.reg_close_key(key)
+                return .Err(rc)
+            }
+        }
+    }
+    for i in 0u64..old.len() {
+        let n = old[i].0
+        if n.to_u64() > new_list.len() {
+            let rc = key_delete_value_ok(key, u32_to_dec(n))
+            if rc != ERROR_SUCCESS {
+                MsiBHost.reg_close_key(key)
+                return .Err(rc)
+            }
+        }
+    }
+    MsiBHost.reg_close_key(key)
+    let lrc = match last {
+        .Keep => ERROR_SUCCESS
+        .Clear => key_delete_value_ok(source, SRC_LAST)
+        .Move(text) => key_set_text(source, SRC_LAST, text, REG_SZ)
+    }
+    if lrc != ERROR_SUCCESS { return .Err(lrc) }
+    .Ok((position + 1u64).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// `source/patches.rs`: retire unowned source-only patch on last removal
+// ---------------------------------------------------------------------------
+
+priv fn str_in_list_ci(name: str, allowed: [str]) -> bool {
+    for i in 0u64..allowed.len() {
+        if str_eq_ci(name, allowed[i]) { return true }
+    }
+    false
+}
+
+priv fn check_patch_key_shape(key: u64, children: [str], props: [str], numbered: Option<u32>) -> u32 needs { MsiBHost } {
+    let idx: u32 = 0u32
+    loop {
+        match key_value_name_max(key, idx, 39u64) {
+            .Ok(nm) => {
+                let is_num = if numbered is .Some(k) { src_entry_id(k, nm).is_some() } else { false }
+                if !str_in_list_ci(nm, props) && !is_num { return ERROR_BAD_CONFIGURATION }
+                match key_text(key, nm) {
+                    .Ok(.Some(_)) => {}
+                    .Ok(.None) => return ERROR_BAD_CONFIGURATION
+                    .Err(e) => return e
+                }
+            }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { break }
+                if e == ERROR_MORE_DATA { return ERROR_BAD_CONFIGURATION }
+                return e
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    let kidx: u32 = 0u32
+    loop {
+        match MsiBHost.reg_enum_key(key, kidx) {
+            .Ok(nm) => {
+                if str_utf16_len(nm) >= 32u64 { return ERROR_BAD_CONFIGURATION }
+                if !str_in_list_ci(nm, children) { return ERROR_BAD_CONFIGURATION }
+            }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { break }
+                if e == ERROR_MORE_DATA { return ERROR_BAD_CONFIGURATION }
+                return e
+            }
+        }
+        if kidx == std.u32.MAX { break }
+        kidx += 1u32
+    }
+    ERROR_SUCCESS
+}
+
+priv fn remove_unowned_patch(loc: SourceLocation, root: u64, flags: u32, source: Option<str>) -> Result<bool, u32> needs { MsiBHost } {
+    let rej = MsiBHost.offline_reject_write()
+    if rej != ERROR_SUCCESS { return .Err(rej) }
+    let .Some(owner) = loc.patch else { return .Ok(false) }
+    let removing_last = false
+    let branches: Vec<(u32, str, u64)> = Vec.new()
+    let kinds: [u32; 3] = [SRC_NETWORK, SRC_URL, SRC_MEDIA]
+    let bnames: [str; 3] = ["Net", "URL", "Media"]
+    let slashes: [u8; 3] = [92u8, 47u8, 92u8]
+    for bi in 0u64..3u64 {
+        let k = kinds[bi]
+        let bn = bnames[bi]
+        let sl = slashes[bi]
+        let kh = match src_open(root, bn, true) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { continue }
+                for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+                return .Err(e)
+            }
+        }
+        let entries = match src_numbered(kh, k) {
+            .Ok(v) => move v
+            .Err(e) => {
+                MsiBHost.reg_close_key(kh)
+                for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+                return .Err(e)
+            }
+        }
+        if !entries.is_empty() {
+            if (flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)) != k {
+                MsiBHost.reg_close_key(kh)
+                for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+                return .Ok(false)
+            }
+            if source is .Some(raw) {
+                let norm = match src_normalize(raw, sl) {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        MsiBHost.reg_close_key(kh)
+                        for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+                        return .Err(e)
+                    }
+                }
+                if entries.len() != 1u64 || !src_same(entries[0u64].1, norm, sl) {
+                    MsiBHost.reg_close_key(kh)
+                    for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+                    return .Ok(false)
+                }
+            }
+            removing_last = true
+        }
+        branches.push((k, bn.clone(), kh))
+    }
+    if !removing_last {
+        for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+        return .Ok(false)
+    }
+    match reg_patch_source_has_client(owner.sid, owner.patch) {
+        .Ok(true) => {
+            for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+            return .Ok(false)
+        }
+        .Ok(false) => {}
+        .Err(e) => {
+            for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+            return .Err(e)
+        }
+    }
+    let patch_k = match src_open(loc.root, loc.name, true) {
+        .Ok(h) => h
+        .Err(e) => {
+            for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+            return .Err(e)
+        }
+    }
+    let p_ch: Vec<str> = Vec.new()
+    p_ch.push("SourceList")
+    let empty_s: Vec<str> = Vec.new()
+    let r_ch: Vec<str> = Vec.new()
+    r_ch.push("Net")
+    r_ch.push("URL")
+    r_ch.push("Media")
+    let r_pr: Vec<str> = Vec.new()
+    r_pr.push("PackageName")
+    r_pr.push(SRC_LAST.clone())
+    let m_pr: Vec<str> = Vec.new()
+    m_pr.push("DiskPrompt")
+    m_pr.push("MediaPackage")
+    let chk = check_patch_key_shape(patch_k, p_ch.view_of(), empty_s.view_of(), .None)
+    if chk == ERROR_SUCCESS {
+        chk = check_patch_key_shape(root, r_ch.view_of(), r_pr.view_of(), .None)
+    }
+    for j in 0u64..branches.len() {
+        if chk != ERROR_SUCCESS { break }
+        let k = branches[j].0
+        let pr = if k == SRC_MEDIA { m_pr.view_of() } else { empty_s.view_of() }
+        chk = check_patch_key_shape(branches[j].2, empty_s.view_of(), pr, .Some(k))
+    }
+    for j in 0u64..branches.len() { MsiBHost.reg_close_key(branches[j].2) }
+    if chk != ERROR_SUCCESS {
+        MsiBHost.reg_close_key(patch_k)
+        return .Err(chk)
+    }
+    for j in 0u64..branches.len() {
+        let rc = MsiBHost.reg_delete_key(root, branches[j].1)
+        if rc != ERROR_SUCCESS {
+            MsiBHost.reg_close_key(patch_k)
+            return .Err(rc)
+        }
+    }
+    let rc1 = MsiBHost.reg_delete_key(patch_k, "SourceList")
+    MsiBHost.reg_close_key(patch_k)
+    if rc1 != ERROR_SUCCESS { return .Err(rc1) }
+    let rc2 = MsiBHost.reg_delete_key(loc.root, loc.name)
+    if rc2 != ERROR_SUCCESS { return .Err(rc2) }
+    .Ok(true)
+}
+
+priv fn check_src_cursor(mut state: MsiBState, loc: SourceLocation, flags: u32, index: u32) -> u32 needs { MsiBHost } {
+    let tid = MsiBHost.current_thread_id()
+    let is_media = (flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)) == SRC_MEDIA
+    if index == 0u32 {
+        if is_media { let _ = state.disk_cursors.remove(tid) } else { let _ = state.source_cursors.remove(tid) }
+        return ERROR_SUCCESS
+    }
+    let existing = if is_media { state.disk_cursors.remove(tid) } else { state.source_cursors.remove(tid) }
+    let .Some(c) = existing else { return ERROR_INVALID_PARAMETER }
+    let ok = eq_source_location(c.location, loc) && c.flags == flags && c.next == index
+    if is_media { state.disk_cursors.insert(tid, move c) } else { state.source_cursors.insert(tid, move c) }
+    if ok { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+}
+
+priv fn advance_src_cursor(mut state: MsiBState, loc: SourceLocation, flags: u32, index: u32) needs { MsiBHost } {
+    let tid = MsiBHost.current_thread_id()
+    let is_media = (flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)) == SRC_MEDIA
+    let c = SourceCursor { location: clone_source_location(loc), flags, next: sat_add32(index, 1u32) }
+    if is_media { state.disk_cursors.insert(tid, move c) } else { state.source_cursors.insert(tid, move c) }
+}
+
+priv fn clear_branch(source: u64, kind: u32) -> u32 needs { MsiBHost } {
+    let (branch, prefix) = if kind == SRC_NETWORK {
+        ("Net", "n;")
+    } else if kind == SRC_URL {
+        ("URL", "u;")
+    } else if kind == SRC_MEDIA {
+        ("Media", "m;")
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let current = match key_text(source, SRC_LAST) {
+        .Ok(.Some(v)) => v.starts_with(prefix)
+        .Ok(.None) => false
+        .Err(e) => return e
+    }
+    match src_open(source, branch, true) {
+        .Ok(kh) => {
+            let entries = match src_numbered(kh, kind) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    MsiBHost.reg_close_key(kh)
+                    return e
+                }
+            }
+            for i in 0u64..entries.len() {
+                let rc = key_delete_value_ok(kh, src_entry_name(kind, entries[i].0))
+                if rc != ERROR_SUCCESS {
+                    MsiBHost.reg_close_key(kh)
+                    return rc
+                }
+            }
+            MsiBHost.reg_close_key(kh)
+        }
+        .Err(e) => {
+            if e != ERROR_FILE_NOT_FOUND { return e }
+        }
+    }
+    if current { return key_delete_value_ok(source, SRC_LAST) }
+    ERROR_SUCCESS
+}
+
+priv fn legacy_src_location(product: str, account: str) -> Result<SourceLocation, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if account.is_empty() {
+        return .Ok(src_location_registration(.Machine, LOCAL_SYSTEM, code, false))
+    }
+    let .Some(current) = MsiBHost.current_sam_username() else { return .Err(ERROR_BAD_USERNAME) }
+    if !str_eq_ci(current, account) { return .Err(ERROR_BAD_USERNAME) }
+    let .Some(sid) = MsiBHost.current_user_sid() else { return .Err(ERROR_ACCESS_DENIED) }
+    let unmanaged = src_location_registration(.User, sid, code, false)
+    match src_open(HKCU, unmanaged.name, false) {
+        .Ok(h) => {
+            MsiBHost.reg_close_key(h)
+            .Ok(move unmanaged)
+        }
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND {
+                .Ok(src_location_registration(.Managed, sid, code, false))
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public dispatch targets (`26` `MsiSourceList*` exports)
+// ---------------------------------------------------------------------------
+
+pub fn msi_srclist_clear_all(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let acct = read_text_opt(user_va, wide, 512u64) ?? ""
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match legacy_src_location(prod, acct) {
+        .Ok(loc) => match src_location_open(loc, true) {
+            .Ok(root) => {
+                let r = clear_branch(root, SRC_NETWORK)
+                MsiBHost.reg_close_key(root)
+                r
+            }
+            .Err(e) => e
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_add_source(code_va: u64, user_va: u64, reserved: u32, src_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(val) = read_text_opt(src_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
+    if val.is_empty() || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let acct = read_text_opt(user_va, wide, 512u64) ?? ""
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match legacy_src_location(prod, acct) {
+        .Ok(loc) => match src_location_open(loc, true) {
+            .Ok(root) => {
+                let r = match src_modify(root, SRC_NETWORK, val, 0u32, false) {
+                    .Ok(_) => ERROR_SUCCESS
+                    .Err(e) => e
+                }
+                MsiBHost.reg_close_key(root)
+                r
+            }
+            .Err(e) => e
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_force_resolution(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let acct = read_text_opt(user_va, wide, 512u64) ?? ""
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match legacy_src_location(prod, acct) {
+        .Ok(loc) => match src_location_open(loc, true) {
+            .Ok(root) => {
+                let r = key_delete_value_ok(root, SRC_LAST)
+                MsiBHost.reg_close_key(root)
+                r
+            }
+            .Err(e) => e
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_clear_all_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let kind = flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)
+    if kind != SRC_NETWORK && kind != SRC_URL && kind != SRC_MEDIA { return ERROR_INVALID_PARAMETER }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match src_location_open(loc, true) {
+        .Ok(root) => {
+            let r = match remove_unowned_patch(loc, root, flags, .None) {
+                .Ok(true) => ERROR_SUCCESS
+                .Ok(false) => clear_branch(root, kind)
+                .Err(e) => e
+            }
+            MsiBHost.reg_close_key(root)
+            r
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+priv fn msi_srclist_edit_source(code_va: u64, sid_va: u64, ctx: u32, flags: u32, src_va: u64, index: u32, remove: bool, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if src_kind(flags) is .Err(e) { return e }
+    let .Some(val) = read_text_opt(src_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
+    if val.is_empty() { return ERROR_INVALID_PARAMETER }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let open_res = if remove { src_location_open(loc, true) } else { src_location_open_for_add(loc) }
+    let rc = match open_res {
+        .Ok(root) => {
+            let retired: Result<bool, u32> = if remove {
+                match remove_unowned_patch(loc, root, flags, .Some(val.clone())) {
+                    .Ok(b) => .Ok(b)
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                .Ok(false)
+            }
+            let r = match retired {
+                .Ok(true) => ERROR_SUCCESS
+                .Ok(false) => match src_modify(root, flags, val, index, remove) {
+                    .Ok(_) => ERROR_SUCCESS
+                    .Err(e) => e
+                }
+                .Err(e) => e
+            }
+            MsiBHost.reg_close_key(root)
+            r
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_enum_sources(
+    mut state: MsiBState,
+    code_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    flags: u32,
+    index: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let (branch, _) = match src_kind(flags) { .Ok(v) => move v, .Err(e) => return e }
+    if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let chk = check_src_cursor(mut state, loc, flags, index)
+    if chk != ERROR_SUCCESS { return chk }
+    let root = match src_location_open(loc, false) { .Ok(h) => h, .Err(e) => return e }
+    let kh = match src_subkey(root, branch, false) {
+        .Ok(h) => h
+        .Err(e) => {
+            MsiBHost.reg_close_key(root)
+            return if e == ERROR_FILE_NOT_FOUND { ERROR_NO_MORE_ITEMS } else { e }
+        }
+    }
+    MsiBHost.reg_close_key(root)
+    let .Some(one_based) = checked_add32(index, 1u32) else {
+        MsiBHost.reg_close_key(kh)
+        return ERROR_NO_MORE_ITEMS
+    }
+    let tres = key_text(kh, u32_to_dec(one_based))
+    MsiBHost.reg_close_key(kh)
+    let val = match tres {
+        .Ok(.Some(v)) => move v
+        .Ok(.None) => return ERROR_NO_MORE_ITEMS
+        .Err(e) => return e
+    }
+    let rc = reg_output(val, out_va, len_va, wide)
+    if rc == ERROR_SUCCESS && (out_va != 0u64 || len_va == 0u64) {
+        advance_src_cursor(mut state, loc, flags, index)
+    }
+    rc
+}
+
+pub fn msi_srclist_get_info(
+    code_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    flags: u32,
+    prop_va: u64,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let vr = src_validate_flags(flags)
+    if vr != ERROR_SUCCESS { return vr }
+    if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(name) = read_text_opt(prop_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let root = match src_location_open(loc, false) { .Ok(h) => h, .Err(e) => return e }
+    let text = if name == "PackageName" {
+        match key_text(root, name) {
+            .Ok(v) => v ?? ""
+            .Err(e) => {
+                MsiBHost.reg_close_key(root)
+                return e
+            }
+        }
+    } else if name == "MediaPackagePath" || name == "DiskPrompt" {
+        let vname = if name == "MediaPackagePath" { "MediaPackage" } else { "DiskPrompt" }
+        match src_subkey(root, "Media", false) {
+            .Ok(mk) => {
+                let r = key_text(mk, vname)
+                MsiBHost.reg_close_key(mk)
+                match r {
+                    .Ok(v) => v ?? ""
+                    .Err(e) => {
+                        MsiBHost.reg_close_key(root)
+                        return e
+                    }
+                }
+            }
+            .Err(e) => {
+                if e == ERROR_FILE_NOT_FOUND { "" } else {
+                    MsiBHost.reg_close_key(root)
+                    return e
+                }
+            }
+        }
+    } else if name == SRC_LAST || name == "LastUsedType" {
+        let raw = match key_text(root, SRC_LAST) {
+            .Ok(v) => v ?? ""
+            .Err(e) => {
+                MsiBHost.reg_close_key(root)
+                return e
+            }
+        }
+        let (ty, rest1) = match split_once_byte(raw, 59u8) {
+            .Some(p) => move p
+            .None => (move raw, "")
+        }
+        let path = match split_once_byte(rest1, 59u8) {
+            .Some((_, p)) => move p
+            .None => ""
+        }
+        if name == SRC_LAST {
+            move path
+        } else if ty == "n" || ty == "u" || ty == "m" {
+            move ty
+        } else {
+            ""
+        }
+    } else {
+        MsiBHost.reg_close_key(root)
+        return ERROR_UNKNOWN_PROPERTY
+    }
+    MsiBHost.reg_close_key(root)
+    reg_output(text, out_va, len_va, wide)
+}
+
+pub fn msi_srclist_set_info(
+    code_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    flags: u32,
+    prop_va: u64,
+    val_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(name) = read_text_opt(prop_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(value) = read_text_opt(val_va, wide, 32_768u64) else { return ERROR_UNKNOWN_PROPERTY }
+    if name == SRC_LAST {
+        if src_kind(flags) is .Err(e) { return e }
+    } else {
+        let vr = src_validate_flags(flags)
+        if vr != ERROR_SUCCESS { return vr }
+    }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match src_location_open(loc, true) {
+        .Ok(root) => {
+            let r = if name == "PackageName" {
+                key_set_text(root, name, value, REG_SZ)
+            } else if name == "MediaPackagePath" || name == "DiskPrompt" {
+                let vname = if name == "MediaPackagePath" { "MediaPackage" } else { "DiskPrompt" }
+                match src_subkey(root, "Media", true) {
+                    .Ok(mk) => {
+                        let sr = key_set_text(mk, vname, value, REG_SZ)
+                        MsiBHost.reg_close_key(mk)
+                        sr
+                    }
+                    .Err(e) => e
+                }
+            } else if name == SRC_LAST {
+                match src_modify(root, flags, value, 0u32, false) {
+                    .Ok(n) => {
+                        let tag = if (flags & SRC_NETWORK) != 0u32 { "n" } else { "u" }
+                        key_set_text(root, SRC_LAST, "$tag;${u32_to_dec(n)};$value", REG_SZ)
+                    }
+                    .Err(e) => e
+                }
+            } else {
+                ERROR_UNKNOWN_PROPERTY
+            }
+            MsiBHost.reg_close_key(root)
+            r
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_force_resolution_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let vr = src_validate_flags(flags)
+    if vr != ERROR_SUCCESS { return vr }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let rc = match src_location_open(loc, true) {
+        .Ok(root) => {
+            let r = key_delete_value_ok(root, SRC_LAST)
+            MsiBHost.reg_close_key(root)
+            r
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+priv fn msi_srclist_edit_media(
+    code_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    flags: u32,
+    disk: u32,
+    label_va: u64,
+    prompt_va: u64,
+    remove: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let vr = src_validate_flags(flags)
+    if vr != ERROR_SUCCESS { return vr }
+    let label = read_text_opt(label_va, wide, 32_768u64)
+    let prompt = read_text_opt(prompt_va, wide, 32_768u64)
+    if label is .Some(s) {
+        if s.is_empty() { return ERROR_INVALID_PARAMETER }
+    }
+    if prompt is .Some(s) {
+        if s.is_empty() { return ERROR_INVALID_PARAMETER }
+    }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let pin = MsiBHost.offline_context_pin_acquire(true)
+    if pin != ERROR_SUCCESS { return pin }
+    let name = src_entry_name(SRC_MEDIA, disk)
+    let rc = match src_location_open(loc, true) {
+        .Ok(root) => {
+            let r = if remove {
+                match src_open(root, "Media", true) {
+                    .Ok(mk) => {
+                        let exists = match key_text(mk, name) {
+                            .Ok(v) => v.is_some()
+                            .Err(e) => {
+                                MsiBHost.reg_close_key(mk)
+                                MsiBHost.reg_close_key(root)
+                                MsiBHost.offline_context_pin_release()
+                                return e
+                            }
+                        }
+                        let current = exists && match key_text(root, SRC_LAST) {
+                            .Ok(.Some(s)) => s.starts_with("m;$name;")
+                            .Ok(.None) => false
+                            .Err(e) => {
+                                MsiBHost.reg_close_key(mk)
+                                MsiBHost.reg_close_key(root)
+                                MsiBHost.offline_context_pin_release()
+                                return e
+                            }
+                        }
+                        let dr = key_delete_value_ok(mk, name)
+                        MsiBHost.reg_close_key(mk)
+                        if dr == ERROR_SUCCESS && current { key_delete_value_ok(root, SRC_LAST) } else { dr }
+                    }
+                    .Err(e) => if e == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { e }
+                }
+            } else {
+                let ls = label ?? ""
+                let ps = prompt ?? ""
+                match src_subkey(root, "Media", true) {
+                    .Ok(mk) => {
+                        let sr = key_set_text(mk, name, "$ls;$ps", REG_SZ)
+                        MsiBHost.reg_close_key(mk)
+                        sr
+                    }
+                    .Err(e) => e
+                }
+            }
+            MsiBHost.reg_close_key(root)
+            r
+        }
+        .Err(e) => e
+    }
+    MsiBHost.offline_context_pin_release()
+    rc
+}
+
+pub fn msi_srclist_enum_media_disks(
+    mut state: MsiBState,
+    code_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    flags: u32,
+    index: u32,
+    disk_va: u64,
+    label_va: u64,
+    label_len_va: u64,
+    prompt_va: u64,
+    prompt_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let vr = src_validate_flags(flags)
+    if vr != ERROR_SUCCESS { return vr }
+    if (label_va != 0u64 && label_len_va == 0u64) || (prompt_va != 0u64 && prompt_len_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
+    let mflags = flags | SRC_MEDIA
+    let chk = check_src_cursor(mut state, loc, mflags, index)
+    if chk != ERROR_SUCCESS { return chk }
+    let root = match src_location_open(loc, false) { .Ok(h) => h, .Err(e) => return e }
+    let mk = match src_subkey(root, "Media", false) {
+        .Ok(h) => h
+        .Err(e) => {
+            MsiBHost.reg_close_key(root)
+            return if e == ERROR_FILE_NOT_FOUND { ERROR_NO_MORE_ITEMS } else { e }
+        }
+    }
+    MsiBHost.reg_close_key(root)
+    let vals = match src_numbered(mk, SRC_MEDIA) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.reg_close_key(mk)
+            return e
+        }
+    }
+    MsiBHost.reg_close_key(mk)
+    let idx = index.to_u64()
+    if idx >= vals.len() { return ERROR_NO_MORE_ITEMS }
+    let id = vals[idx].0
+    let (a, b) = match split_once_byte(vals[idx].1, 59u8) {
+        .Some(p) => move p
+        .None => (vals[idx].1.clone(), "")
+    }
+    if disk_va != 0u64 { let _ = wr_u32(disk_va, id) }
+    let r1 = reg_output(a, label_va, label_len_va, wide)
+    let r2 = reg_output(b, prompt_va, prompt_len_va, wide)
+    let rc = if r1 != ERROR_SUCCESS { r1 } else { r2 }
+    let advance = label_va != 0u64 || prompt_va != 0u64 || (label_len_va == 0u64 && prompt_len_va == 0u64)
+    if rc == ERROR_SUCCESS && advance {
+        advance_src_cursor(mut state, loc, mflags, index)
+    }
+    rc
+}

@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{cache238,format,execution}.rs and
+// msi.rs (MsiFormatRecordA/W), adapted from Wine 12.0-rc2 dlls/msi/
+// {format.c,tests/format.c,action.c,msi.c}. Copyright (C) 2002-2005 Mike
+// McCormack and 2005 Aric Stewart for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Guest-local bounded FIFO feature-state cache (`cache238`), MSI `Formatted`
+/// record string renderer (`format.rs`, `MsiFormatRecord{A,W}`), and
+/// registration-only servicing sequence planner (`execution.rs`).
+namespace win32_msi_b
+
+// ---------------------------------------------------------------------------
+// Shared `HostTable` lookup helpers
+// ---------------------------------------------------------------------------
+
+pub fn tbl_col_index(t: HostTable, name: str) -> Option<u64> {
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn tbl_row_text(t: HostTable, row_idx: u64, col_name: str) -> Option<str> {
+    let .Some(ci) = tbl_col_index(t, col_name) else { return .None }
+    if row_idx >= t.rows.len() { return .None }
+    let row = t.rows[row_idx].view_of()
+    if ci >= row.len() { return .None }
+    if row[ci] is .Str(s) {
+        if s.is_empty() { return .None }
+        return .Some(s.clone())
+    }
+    .None
+}
+
+pub fn tbl_row_required(t: HostTable, row_idx: u64, col_name: str) -> Result<str, u32> {
+    match tbl_row_text(t, row_idx, col_name) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_INSTALL_PACKAGE_INVALID)
+    }
+}
+
+pub fn tbl_row_int(t: HostTable, row_idx: u64, col_name: str) -> Option<i32> {
+    let .Some(ci) = tbl_col_index(t, col_name) else { return .None }
+    if row_idx >= t.rows.len() { return .None }
+    let row = t.rows[row_idx].view_of()
+    if ci >= row.len() { return .None }
+    if row[ci] is .Int(n) { return .Some(n) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `cache238`: bounded FIFO feature-state cache (`4096` bytes / `64` entries)
+// ---------------------------------------------------------------------------
+
+pub const MAX_CACHE_BYTES: u64 = 4096u64
+pub const MAX_CACHE_ENTRIES: u64 = 64u64
+pub const CACHE_ENTRY_BASE_BYTES: u64 = 0x4Au64
+
+priv fn cache_key_eq(a: FeatureCacheKey, b: FeatureCacheKey) -> bool {
+    a.context == b.context && a.sid == b.sid && a.product == b.product && a.feature == b.feature
+}
+
+priv fn cache_entry_charge(feature: str) -> u64 {
+    let units = str_utf16_len(feature)
+    sat_add64(CACHE_ENTRY_BASE_BYTES, sat_add64(units, units))
+}
+
+priv fn is_cacheable_state(st: i32) -> bool {
+    st == INSTALLSTATE_ADVERTISED
+        || st == INSTALLSTATE_ABSENT
+        || st == INSTALLSTATE_LOCAL
+        || st == INSTALLSTATE_SOURCE
+        || st == INSTALLSTATE_DEFAULT
+}
+
+priv fn cache_sync_gens(mut state: MsiBState) {
+    if state.cache_reg_gen != state.reg_gen || state.cache_cfg_gen != state.cfg_gen {
+        state.cache_entries.clear()
+        state.cache_used_bytes = 0u64
+        state.cache_reg_gen = state.reg_gen
+        state.cache_cfg_gen = state.cfg_gen
+    }
+}
+
+pub fn msi_registry_generation(state: MsiBState) -> u64 { state.reg_gen }
+pub fn msi_config_generation(state: MsiBState) -> u64 { state.cfg_gen }
+pub fn cache_metrics(state: MsiBState) -> (u64, u64) { (state.cache_entries.len(), state.cache_used_bytes) }
+
+/// Bump the MSI registry generation counter after any guest registry write.
+pub fn note_msi_registry_write(mut state: MsiBState) {
+    state.reg_gen = wrap_add_u64(state.reg_gen, 1u64)
+}
+
+/// Bump the MSI registry generation counter when `HKCR`/`HKCU`/`HKLM`/`HKU` is remapped.
+pub fn note_msi_registry_override(mut state: MsiBState, root: u64) {
+    let hi = root >> 32u64
+    let lo = low_u32(root)
+    if (hi == 0u64 || hi == 0xFFFF_FFFFu64)
+        && (lo == 0x8000_0000u32 || lo == 0x8000_0001u32 || lo == 0x8000_0002u32 || lo == 0x8000_0003u32)
+    {
+        state.reg_gen = wrap_add_u64(state.reg_gen, 1u64)
+    }
+}
+
+/// Clear the feature-state cache and advance the MSI configuration generation.
+pub fn note_msi_config_change(mut state: MsiBState) {
+    state.cfg_gen = wrap_add_u64(state.cfg_gen, 1u64)
+    state.cache_entries.clear()
+    state.cache_used_bytes = 0u64
+    state.cache_reg_gen = state.reg_gen
+    state.cache_cfg_gen = state.cfg_gen
+}
+
+priv fn cache_lookup(mut state: MsiBState, ctx: u32, sid: str, product: str, feature: str) -> Option<i32> {
+    if cache_entry_charge(feature) > MAX_CACHE_BYTES { return .None }
+    cache_sync_gens(mut state)
+    let key = FeatureCacheKey {
+        context: ctx
+        sid: str_to_upper_ascii(sid)
+        product: str_to_upper_ascii(product)
+        feature: str_to_lower_ascii(feature)
+    }
+    let i = state.cache_entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cache_key_eq(state.cache_entries[i].key, key) {
+            return .Some(state.cache_entries[i].state)
+        }
+    }
+    .None
+}
+
+priv fn cache_store_if_fresh(
+    mut state: MsiBState,
+    ctx: u32,
+    sid: str,
+    product: str,
+    feature: str,
+    val: i32,
+    snap_reg: u64,
+    snap_cfg: u64,
+) {
+    if !is_cacheable_state(val) { return }
+    if state.reg_gen != snap_reg || state.cfg_gen != snap_cfg { return }
+    let charge = cache_entry_charge(feature)
+    if charge > MAX_CACHE_BYTES { return }
+    cache_sync_gens(mut state)
+    let key = FeatureCacheKey {
+        context: ctx
+        sid: str_to_upper_ascii(sid)
+        product: str_to_upper_ascii(product)
+        feature: str_to_lower_ascii(feature)
+    }
+    // Remove existing matching entry (if any) and rebuild FIFO ring.
+    let kept: Vec<FeatureCacheEntry> = Vec.with_capacity(state.cache_entries.len() + 1u64)
+    let used: u64 = 0u64
+    let old = std.mem.replace(mut state.cache_entries, Vec.new())
+    let rev_old: Vec<FeatureCacheEntry> = Vec.with_capacity(old.len())
+    while old.try_pop() is .Some(e) { rev_old.push(move e) }
+    while rev_old.try_pop() is .Some(e) {
+        if !cache_key_eq(e.key, key) {
+            used = sat_add64(used, e.byte_charge)
+            kept.push(move e)
+        }
+    }
+    // Evict oldest entries from index 0 while over byte or count cap.
+    let drop_n: u64 = 0u64
+    while drop_n < kept.len()
+        && (sat_add64(used, charge) > MAX_CACHE_BYTES || (kept.len() - drop_n) >= MAX_CACHE_ENTRIES)
+    {
+        used = sat_sub64(used, kept[drop_n].byte_charge)
+        drop_n += 1u64
+    }
+    let final_entries: Vec<FeatureCacheEntry> = Vec.with_capacity((kept.len() - drop_n) + 1u64)
+    let rev_kept: Vec<FeatureCacheEntry> = Vec.with_capacity(kept.len())
+    while kept.try_pop() is .Some(e) { rev_kept.push(move e) }
+    let idx: u64 = 0u64
+    while rev_kept.try_pop() is .Some(e) {
+        if idx >= drop_n { final_entries.push(move e) }
+        idx += 1u64
+    }
+    used = sat_add64(used, charge)
+    final_entries.push(FeatureCacheEntry { key: move key, state: val, byte_charge: charge })
+    state.cache_entries = move final_entries
+    state.cache_used_bytes = used
+}
+
+/// `VOID WINAPI MsiInvalidateFeatureCache(VOID)` (ord `#191`). Preserves `LastError`.
+pub fn msi_invalidate_feature_cache(mut state: MsiBState) {
+    note_msi_config_change(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// `format.rs`: MSI `Formatted` string engine (`MsiFormatRecord{A,W}`)
+// ---------------------------------------------------------------------------
+
+priv const FMT_MAX_NESTING: u64 = 64u64
+priv const FMT_MAX_RESULT: u64 = 16u64 * 1024u64 * 1024u64
+priv const FMT_MAX_WORK: u64 = FMT_MAX_RESULT * 4u64
+
+priv struct FmtFrame {
+    opener: u8
+    value: std.bytes.Bytes
+    substituted: bool
+    missing: bool
+    literal: bool
+    nonnumeric: bool
+}
+
+priv fn fmt_frame_new(opener: u8) -> FmtFrame {
+    FmtFrame {
+        opener
+        value: std.bytes.Bytes.new()
+        substituted: false
+        missing: false
+        literal: false
+        nonnumeric: false
+    }
+}
+
+priv fn fmt_append(mut f: FmtFrame, text: str, mut budget: u64) -> Result<(), u32> {
+    let n = text.len()
+    if n > budget { return .Err(ERROR_OUTOFMEMORY) }
+    budget -= n
+    if n > FMT_MAX_RESULT - f.value.len() { return .Err(ERROR_OUTOFMEMORY) }
+    f.value.push_str(text)
+    .Ok(())
+}
+
+priv fn fmt_literal_marker(mut f: FmtFrame, token: str, mut budget: u64) -> Result<(), u32> {
+    f.literal = true
+    f.nonnumeric = true
+    if fmt_append(mut f, "[", mut budget) is .Err(e) { return .Err(e) }
+    if fmt_append(mut f, token, mut budget) is .Err(e) { return .Err(e) }
+    fmt_append(mut f, "]", mut budget)
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fmt_resolve(
+    mut f: FmtFrame,
+    marker: FmtFrame,
+    fields: [Option<str>],
+    h_install: Option<u32>,
+    mut budget: u64,
+) -> Result<(), u32> needs { MsiBHost } {
+    let token = (try marker.value.to_str()).ok() ?? ""
+    let is_num = is_all_ascii_digits(token)
+    if token.is_empty() || (is_num && marker.nonnumeric) {
+        return fmt_literal_marker(mut f, token, mut budget)
+    }
+    if is_num && fields.len() > 0u64 {
+        let val: Option<str> = .None
+        let parsed_idx: Option<u64> = try std.num.parse_u64(token)
+        if parsed_idx is .Some(idx) {
+            if idx < fields.len() {
+                if fields[idx] is .Some(s) { val = .Some(s.clone()) }
+            }
+        }
+        if val is .Some(s) {
+            f.substituted = true
+            return fmt_append(mut f, s, mut budget)
+        }
+        f.missing = true
+        return .Ok(())
+    }
+    let .Some(inst) = h_install else {
+        return fmt_literal_marker(mut f, token, mut budget)
+    }
+    f.nonnumeric = true
+    let b0 = token.byte(0u64)
+    let tail: str = ""
+    if token.len() > 1u64 { tail.push(token[1u64..token.len()]) }
+    let resolved: Option<str> = if b0 == 37u8 { // '%'
+        MsiBHost.get_env(tail)
+    } else if b0 == 35u8 || b0 == 33u8 || b0 == 36u8 { // '#', '!', '$'
+        MsiBHost.msi_install_format_path(inst, b0, tail)
+    } else if b0 == 126u8 && token == "~" {
+        .Some("\0")
+    } else {
+        MsiBHost.msi_install_get_property(inst, token)
+    }
+    if resolved is .Some(s) {
+        f.substituted = true
+        fmt_append(mut f, s, mut budget)
+    } else {
+        f.missing = true
+        .Ok(())
+    }
+}
+
+priv fn fmt_group(mut f: FmtFrame, body: FmtFrame, nested: bool, mut budget: u64) -> Result<(), u32> {
+    f.nonnumeric = true
+    let text = (try body.value.to_str()).ok() ?? ""
+    if text.is_empty() || (body.missing && !body.literal) {
+        return .Ok(())
+    }
+    if text.starts_with("{") && text.ends_with("}") && body.literal {
+        return .Ok(())
+    }
+    if !nested && body.substituted && !body.literal {
+        fmt_append(mut f, text, mut budget)
+    } else {
+        f.literal = true
+        if fmt_append(mut f, "{", mut budget) is .Err(e) { return .Err(e) }
+        if fmt_append(mut f, text, mut budget) is .Err(e) { return .Err(e) }
+        fmt_append(mut f, "}", mut budget)
+    }
+}
+
+priv fn find_special_byte(s: str, start: u64) -> u64 {
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 { return i }
+    }
+    s.len()
+}
+
+pub fn fmt_render(
+    source: str,
+    h_install: Option<u32>,
+    fields: [Option<str>],
+    mut budget: u64,
+) -> Result<str, u32> needs { MsiBHost } {
+    let stack: Vec<FmtFrame> = Vec.new()
+    let current = fmt_frame_new(0u8)
+    let pos: u64 = 0u64
+    let groups: u64 = 0u64
+    let has_inst = h_install.is_some()
+    while pos < source.len() {
+        let next = find_special_byte(source, pos)
+        if next != pos {
+            if fmt_append(mut current, source[pos..next], mut budget) is .Err(e) { return .Err(e) }
+            pos = next
+            continue
+        }
+        // Check `[\x...]` escape sequence.
+        if pos + 2u64 < source.len() && source.byte(pos) == 91u8 && source.byte(pos + 1u64) == 92u8 {
+            let dec = std.text.decode_char(source, pos + 2u64)
+            let char_end = pos + 2u64 + dec.len
+            if char_end <= source.len() {
+                let close: Option<u64> = .None
+                for k in char_end..source.len() {
+                    if source.byte(k) == 93u8 {
+                        close = .Some(k)
+                        break
+                    }
+                }
+                if close is .Some(end_idx) {
+                    current.nonnumeric = true
+                    if has_inst {
+                        if fmt_append(mut current, source[(pos + 2u64)..char_end], mut budget) is .Err(e) {
+                            return .Err(e)
+                        }
+                    } else {
+                        current.literal = true
+                        if fmt_append(mut current, source[pos..(end_idx + 1u64)], mut budget) is .Err(e) {
+                            return .Err(e)
+                        }
+                    }
+                    pos = end_idx + 1u64
+                    continue
+                }
+            }
+        }
+        let ch = source.byte(pos)
+        if ch == 91u8 || ch == 123u8 {
+            if stack.len() >= FMT_MAX_NESTING { return .Err(ERROR_OUTOFMEMORY) }
+            if ch == 123u8 { groups += 1u64 }
+            stack.push(move current)
+            current = fmt_frame_new(ch)
+        } else if ch == 93u8 && current.opener == 91u8 {
+            let .Some(parent) = stack.try_pop() else { return .Err(ERROR_FUNCTION_FAILED) }
+            if fmt_resolve(mut parent, current, fields, h_install, mut budget) is .Err(e) {
+                return .Err(e)
+            }
+            current = move parent
+        } else if ch == 125u8 && current.opener == 123u8 {
+            groups -= 1u64
+            let .Some(parent) = stack.try_pop() else { return .Err(ERROR_FUNCTION_FAILED) }
+            if fmt_group(mut parent, current, groups != 0u64, mut budget) is .Err(e) {
+                return .Err(e)
+            }
+            current = move parent
+        } else {
+            if fmt_append(mut current, source[pos..(pos + 1u64)], mut budget) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        pos += 1u64
+    }
+    while stack.try_pop() is .Some(parent) {
+        if current.opener == 91u8 {
+            if source.len() > FMT_MAX_RESULT || source.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+            budget -= source.len()
+            return .Ok(source.clone())
+        }
+        let tail = (try current.value.to_str()).ok() ?? ""
+        if fmt_append(mut parent, "{", mut budget) is .Err(e) { return .Err(e) }
+        if fmt_append(mut parent, tail, mut budget) is .Err(e) { return .Err(e) }
+        current = move parent
+    }
+    .Ok((try current.value.to_str()).ok() ?? "")
+}
+
+/// Format an MSI record (`fields[0]` = template) with optional install handle.
+pub fn format_msi_record_text(
+    h_install: Option<u32>,
+    rec_fields: [HostFieldVal],
+) -> Result<str, u32> needs { MsiBHost } {
+    let tmpl = if rec_fields.len() > 0u64 {
+        match rec_fields[0u64] {
+            .Str(s) => s.clone()
+            .Int(n) => i32_to_dec(n)
+            _ => ""
+        }
+    } else {
+        ""
+    }
+    if tmpl.is_empty() && rec_fields.len() > 1u64 {
+        let tb = std.bytes.Bytes.new()
+        for i in 1u64..rec_fields.len() {
+            tb.push_u64(i)
+            tb.push_str(": [")
+            tb.push_u64(i)
+            tb.push_str("] ")
+        }
+        tmpl = (try tb.to_str()).ok() ?? ""
+    }
+    let budget = FMT_MAX_WORK
+    let rendered: Vec<Option<str>> = Vec.with_capacity(rec_fields.len())
+    rendered.push(.Some(tmpl.clone()))
+    let empty_fields: Vec<Option<str>> = Vec.new()
+    for i in 1u64..rec_fields.len() {
+        let item: Option<str> = match rec_fields[i] {
+            .Int(n) => .Some(i32_to_dec(n))
+            .Str(s) => {
+                if h_install.is_some() && (str_contains_byte(s, 91u8) || str_contains_byte(s, 123u8)) {
+                    match fmt_render(s, h_install, empty_fields.view_of(), mut budget) {
+                        .Ok(t) => if t.is_empty() { .None } else { .Some(move t) }
+                        .Err(e) => return .Err(e)
+                    }
+                } else if !s.is_empty() {
+                    .Some(s.clone())
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        rendered.push(move item)
+    }
+    fmt_render(tmpl, h_install, rendered.view_of(), mut budget)
+}
+
+pub fn msi_format_record(
+    h_install: u32,
+    h_record: u32,
+    buf_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(rec) = MsiBHost.msi_get_record_fields(h_record) else {
+        return ERROR_INVALID_HANDLE
+    }
+    let inst: Option<u32> = if h_install != 0u32 && MsiBHost.msi_install_exists(h_install) {
+        .Some(h_install)
+    } else {
+        .None
+    }
+    let text = match format_msi_record_text(inst, rec.view_of()) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    write_msi_string(text, buf_va, len_va, wide)
+}
+
+// ---------------------------------------------------------------------------
+// `execution.rs`: registration-only servicing sequence planner
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+pub struct ExecSchedule {
+    pub components: bool = false
+    pub features: bool = false
+    pub product: bool = false
+}
+
+priv struct ExecStep {
+    position: i32
+    name: str
+    condition: str
+}
+
+priv fn resource_tables_populated(name: str, tables: Set<str>) -> Option<bool> {
+    match name {
+        "WriteRegistryValues" => .Some(tables.contains("registry"))
+        "RemoveRegistryValues" => .Some(tables.contains("registry") || tables.contains("removeregistry"))
+        "MoveFiles" => .Some(tables.contains("movefiles"))
+        "DuplicateFiles" => .Some(tables.contains("duplicatefile"))
+        "RemoveDuplicateFiles" => .Some(tables.contains("duplicatefile"))
+        "CreateShortcuts" => .Some(tables.contains("shortcut"))
+        "RemoveShortcuts" => .Some(tables.contains("shortcut"))
+        "RegisterClassInfo" => .Some(tables.contains("class"))
+        "UnregisterClassInfo" => .Some(tables.contains("class"))
+        "RegisterExtensionInfo" => .Some(tables.contains("extension"))
+        "UnregisterExtensionInfo" => .Some(tables.contains("extension"))
+        "RegisterMIMEInfo" => .Some(tables.contains("mime"))
+        "UnregisterMIMEInfo" => .Some(tables.contains("mime"))
+        "RegisterProgIdInfo" => .Some(tables.contains("progid"))
+        "UnregisterProgIdInfo" => .Some(tables.contains("progid"))
+        "RegisterTypeLibraries" => .Some(tables.contains("typelib"))
+        "UnregisterTypeLibraries" => .Some(tables.contains("typelib"))
+        "PublishComponents" => .Some(tables.contains("publishcomponent"))
+        "UnpublishComponents" => .Some(tables.contains("publishcomponent"))
+        "RegisterFonts" => .Some(tables.contains("font"))
+        "UnregisterFonts" => .Some(tables.contains("font"))
+        "InstallODBC" => .Some(tables.contains("odbcdriver") || tables.contains("odbcdatasource") || tables.contains("odbctranslator"))
+        "RemoveODBC" => .Some(tables.contains("odbcdriver") || tables.contains("odbcdatasource") || tables.contains("odbctranslator"))
+        "MsiPublishAssemblies" => .Some(tables.contains("msiassembly"))
+        "MsiUnpublishAssemblies" => .Some(tables.contains("msiassembly"))
+        "InstallServices" => .Some(tables.contains("serviceinstall"))
+        "StartServices" => .Some(tables.contains("servicecontrol"))
+        "StopServices" => .Some(tables.contains("servicecontrol"))
+        "DeleteServices" => .Some(tables.contains("servicecontrol"))
+        "WriteEnvironmentStrings" => .Some(tables.contains("environment"))
+        "RemoveEnvironmentStrings" => .Some(tables.contains("environment"))
+        "SelfRegModules" => .Some(tables.contains("selfreg"))
+        "SelfUnregModules" => .Some(tables.contains("selfreg"))
+        "WriteIniValues" => .Some(tables.contains("inifile"))
+        "RemoveIniValues" => .Some(tables.contains("inifile") || tables.contains("removeinifile"))
+        "CreateFolders" => .Some(tables.contains("createfolder"))
+        "RemoveFolders" => .Some(tables.contains("createfolder"))
+        "PatchFiles" => .Some(tables.contains("patch"))
+        "RemoveFiles" => .Some(tables.contains("removefile"))
+        "RemoveExistingProducts" => .Some(tables.contains("upgrade"))
+        _ => .None
+    }
+}
+
+priv fn any_resource_table_populated(tables: Set<str>) -> bool {
+    tables.contains("registry") || tables.contains("removeregistry") || tables.contains("movefiles")
+        || tables.contains("duplicatefile") || tables.contains("shortcut") || tables.contains("class")
+        || tables.contains("extension") || tables.contains("mime") || tables.contains("progid")
+        || tables.contains("typelib") || tables.contains("publishcomponent") || tables.contains("font")
+        || tables.contains("odbcdriver") || tables.contains("odbcdatasource") || tables.contains("odbctranslator")
+        || tables.contains("msiassembly") || tables.contains("serviceinstall") || tables.contains("servicecontrol")
+        || tables.contains("environment") || tables.contains("selfreg") || tables.contains("inifile")
+        || tables.contains("removeinifile") || tables.contains("createfolder") || tables.contains("patch")
+        || tables.contains("removefile") || tables.contains("upgrade") || tables.contains("appid")
+        || tables.contains("icon") || tables.contains("verb") || tables.contains("isolatedcomponent")
+}
+
+priv fn read_sequence_table(db_id: u32, table_name: str) -> Result<Option<Vec<ExecStep>>, u32> needs { MsiBHost } {
+    if !MsiBHost.msi_db_has_table(db_id, table_name, true) { return .Ok(.None) }
+    let actions: Vec<ExecStep> = Vec.new()
+    let names: Set<str> = Set.new()
+    if MsiBHost.msi_db_read_table(db_id, table_name) is .Some(tbl) {
+        for r in 0u64..tbl.rows.len() {
+            let seq = tbl_row_int(tbl, r, "Sequence") ?? 0i32
+            if seq <= 0i32 && seq != -1i32 { continue }
+            let name = match tbl_row_required(tbl, r, "Action") {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if !names.insert(name.clone()) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            let cond = tbl_row_text(tbl, r, "Condition") ?? ""
+            let pos = if seq == -1i32 { std.i32.MAX } else { seq }
+            actions.push(ExecStep { position: pos, name: move name, condition: move cond })
+        }
+    }
+    actions.sort_by { a, b =>
+        if a.position < b.position { .Less }
+        else if a.position > b.position { .Greater }
+        else { .Equal }
+    }
+    .Ok(.Some(move actions))
+}
+
+priv fn exec_run_action(h: u32, name: str) -> Result<(), u32> needs { MsiBHost } {
+    let rc = MsiBHost.msi_do_action(h, name)
+    if rc == ERROR_SUCCESS { .Ok(()) } else { .Err(rc) }
+}
+
+priv fn exec_step_active(h: u32, cond: str) -> Result<bool, u32> needs { MsiBHost } {
+    let rc = MsiBHost.msi_evaluate_condition_handle(h, cond)
+    if rc == MSICONDITION_TRUE || rc == MSICONDITION_NONE { .Ok(true) }
+    else if rc == MSICONDITION_FALSE { .Ok(false) }
+    else { .Err(ERROR_FUNCTION_FAILED) }
+}
+
+priv fn exec_session_action(h: u32, name: str, assignments: Set<str>) -> Result<(), u32> needs { MsiBHost } {
+    let ok = match name {
+        "CostInitialize" => true
+        "FileCost" => true
+        "CostFinalize" => true
+        "LaunchConditions" => true
+        "InstallValidate" => true
+        "ResolveSource" => true
+        "FindRelatedProducts" => true
+        "AppSearch" => true
+        "CCPSearch" => true
+        "RMCCPSearch" => true
+        "MigrateFeatureStates" => true
+        _ => assignments.contains(name)
+    }
+    if ok { exec_run_action(h, name) } else { .Err(ERROR_FUNCTION_NOT_CALLED) }
+}
+
+priv fn exec_execute_seq(
+    h: u32,
+    execute: Option<Vec<ExecStep>>,
+    tables: Set<str>,
+    assignments: Set<str>,
+    patch: bool,
+) -> Result<ExecSchedule, u32> needs { MsiBHost } {
+    let .Some(actions) = execute else {
+        if tables.contains("launchcondition") {
+            if exec_run_action(h, "LaunchConditions") is .Err(e) { return .Err(e) }
+        }
+        if !patch {
+            if any_resource_table_populated(tables) { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+            if exec_run_action(h, "CostInitialize") is .Err(e) { return .Err(e) }
+            if exec_run_action(h, "FileCost") is .Err(e) { return .Err(e) }
+            if exec_run_action(h, "CostFinalize") is .Err(e) { return .Err(e) }
+        }
+        return .Ok(ExecSchedule { components: true, features: true, product: true })
+    }
+    let result = ExecSchedule {}
+    let initialized = false
+    let finalized = false
+    for i in 0u64..actions.len() {
+        let active = match exec_step_active(h, actions[i].condition) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if !active { continue }
+        let name = actions[i].name
+        if name == "InstallInitialize" {
+            if initialized || finalized { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            initialized = true
+        } else if name == "InstallFinalize" {
+            if !initialized || finalized { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            finalized = true
+        } else if name == "ProcessComponents" || name == "PublishFeatures"
+            || name == "RegisterProduct" || name == "PublishProduct"
+            || name == "UnpublishFeatures" || name == "InstallFiles"
+        {
+            if !initialized || finalized { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            if name == "ProcessComponents" {
+                if !patch || !tables.contains("component") { result.components = true }
+                else { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+            } else if name == "PublishFeatures" || name == "UnpublishFeatures" {
+                if !patch || !tables.contains("feature") { result.features = true }
+                else { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+            } else if name == "RegisterProduct" || name == "PublishProduct" {
+                if !tables.contains("icon") { result.product = true }
+                else { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+            } else if name == "InstallFiles" {
+                if patch && tables.contains("file") { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+            }
+        } else if resource_tables_populated(name, tables) is .Some(pop) {
+            if pop { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+        } else {
+            if exec_session_action(h, name, assignments) is .Err(e) { return .Err(e) }
+        }
+    }
+    if initialized != finalized { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    .Ok(result)
+}
+
+pub fn execution_schedule(h: u32, patch: bool) -> Result<ExecSchedule, u32> needs { MsiBHost } {
+    let .Some(info) = MsiBHost.msi_install_db_info(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    let ui_level = MsiBHost.msi_install_ui_level(h) ?? INSTALLUILEVEL_NONE
+    let base_ui = ui_level & 7u32
+    let ui: Option<Vec<ExecStep>> = if base_ui == INSTALLUILEVEL_NONE || base_ui == INSTALLUILEVEL_BASIC {
+        .None
+    } else {
+        match read_sequence_table(info.db_id, "InstallUISequence") {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let execute = match read_sequence_table(info.db_id, "InstallExecuteSequence") {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let assignments: Set<str> = Set.new()
+    if MsiBHost.msi_db_read_table(info.db_id, "CustomAction") is .Some(ca) {
+        for r in 0u64..ca.rows.len() {
+            if tbl_row_int(ca, r, "Type") is .Some(kind) {
+                let base_kind = kind.cast_unsigned() & (0xFFFF_FFFFu32 ^ 0x2000u32)
+                if base_kind == 35u32 || base_kind == 51u32 {
+                    if tbl_row_text(ca, r, "Action") is .Some(nm) {
+                        let _ = assignments.insert(move nm)
+                    }
+                }
+            }
+        }
+    }
+    let tables: Set<str> = Set.new()
+    let pop_list = MsiBHost.msi_db_populated_tables(info.db_id)
+    for t in pop_list { let _ = tables.insert(str_to_lower_ascii(t)) }
+    let .Some(ui_steps) = ui else {
+        return exec_execute_seq(h, execute, tables, assignments, patch)
+    }
+    let exec_holder = move execute
+    let out: Option<ExecSchedule> = .None
+    for i in 0u64..ui_steps.len() {
+        let active = match exec_step_active(h, ui_steps[i].condition) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if !active { continue }
+        if ui_steps[i].name == "ExecuteAction" {
+            let taken = std.mem.replace(mut exec_holder, .None)
+            match exec_execute_seq(h, taken, tables, assignments, patch) {
+                .Ok(s) => { out = .Some(s) }
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            if exec_session_action(h, ui_steps[i].name, assignments) is .Err(e) { return .Err(e) }
+        }
+    }
+    match out {
+        .Some(s) => .Ok(s)
+        .None => .Err(ERROR_FUNCTION_NOT_CALLED)
+    }
+}

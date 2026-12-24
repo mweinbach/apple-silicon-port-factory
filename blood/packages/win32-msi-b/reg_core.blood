@@ -1,0 +1,786 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{registration,registration/product}.rs
+// and msi.rs (MsiEnumFeaturesA/W, MsiEnumProductsExA/W), adapted from Wine
+// 12.0-rc2 dlls/msi/{msi.c,registry.c,action.c} and include/msi.h.
+// Copyright (C) 2002-2005 Mike McCormack and 2004-2005 Aric Stewart for
+// CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Core MSI registry helpers (`RegKey`, `RegContext`, `RegScope`),
+/// `MsiGetProductCode{A,W}`, `MsiEnumFeatures{A,W}`, `MsiEnumProductsEx{A,W}`,
+/// and shared product/feature/related-product queries.
+namespace win32_msi_b
+
+// ---------------------------------------------------------------------------
+// Registry key wrapper (delegates through offline-aware `MsiBHost`)
+// ---------------------------------------------------------------------------
+
+pub fn reg_open_read(root: u64, path: str) -> Option<u64> needs { MsiBHost } {
+    if MsiBHost.offline_is_active() {
+        match MsiBHost.offline_open_key(root, path, 0x20119u32) {
+            .Ok(h) => .Some(h)
+            .Err(_) => .None
+        }
+    } else {
+        match MsiBHost.reg_open_key(root, path, 0x20119u32) {
+            .Ok(h) => .Some(h)
+            .Err(_) => .None
+        }
+    }
+}
+
+pub fn reg_open_status(root: u64, path: str, sam: u32) -> HostHandleResult needs { MsiBHost } {
+    if MsiBHost.offline_is_active() {
+        MsiBHost.offline_open_key(root, path, sam)
+    } else {
+        MsiBHost.reg_open_key(root, path, sam)
+    }
+}
+
+pub fn reg_create_inheriting(root: u64, path: str, sam: u32) -> HostCreateKeyResult needs { MsiBHost } {
+    if MsiBHost.offline_is_active() {
+        MsiBHost.offline_create_key_inheriting(root, path, sam)
+    } else {
+        MsiBHost.reg_create_key_inheriting(root, path, sam)
+    }
+}
+
+priv fn key_wide_value(key: u64, name: str, allow_sz: bool, allow_expand: bool, allow_multi: bool) -> Result<Option<Vec<u16>>, u32> needs { MsiBHost } {
+    let (kind, data) = match MsiBHost.reg_query_value(key, name) {
+        .Ok { kind, data } => (kind, move data)
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND { return .Ok(.None) }
+            return .Err(e)
+        }
+    }
+    let ok_type = (allow_sz && kind == REG_SZ)
+        || (allow_expand && kind == REG_EXPAND_SZ)
+        || (allow_multi && kind == REG_MULTI_SZ)
+    if !ok_type || (data.len() % 2u64) != 0u64 || data.len() > MAX_REG_VALUE_BYTES {
+        return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    match le_bytes_to_u16_units(data.view_of()) {
+        .Some(u) => .Ok(.Some(move u))
+        .None => .Err(ERROR_BAD_CONFIGURATION)
+    }
+}
+
+/// Read `REG_MULTI_SZ` keeping its trailing `[0, 0]` terminator.
+pub fn key_multi_text(key: u64, name: str) -> Result<Option<Vec<u16>>, u32> needs { MsiBHost } {
+    let opt = match key_wide_value(key, name, false, false, true) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(data) = opt else { return .Ok(.None) }
+    if data.len() < 2u64 { return .Err(ERROR_BAD_CONFIGURATION) }
+    let end: Option<u64> = .None
+    for i in 0u64..(data.len() - 1u64) {
+        if data[i] == 0u16 && data[i + 1u64] == 0u16 {
+            end = .Some(i)
+            break
+        }
+    }
+    let .Some(e) = end else { return .Err(ERROR_BAD_CONFIGURATION) }
+    if e != 0u64 && data[0u64] == 0u16 { return .Err(ERROR_BAD_CONFIGURATION) }
+    for i in (e + 2u64)..data.len() {
+        if data[i] != 0u16 { return .Err(ERROR_BAD_CONFIGURATION) }
+    }
+    let out: Vec<u16> = Vec.with_capacity(e + 2u64)
+    for i in 0u64..(e + 2u64) { out.push(data[i]) }
+    .Ok(.Some(move out))
+}
+
+pub fn key_sized_text(key: u64, name: str) -> Result<Option<(str, u32)>, u32> needs { MsiBHost } {
+    let opt = match key_wide_value(key, name, true, true, false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(data) = opt else { return .Ok(.None) }
+    let n = data.len()
+    for i in 0u64..data.len() {
+        if data[i] == 0u16 {
+            n = i
+            break
+        }
+    }
+    for i in n..data.len() {
+        if data[i] != 0u16 { return .Err(ERROR_BAD_CONFIGURATION) }
+    }
+    let prefix: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { prefix.push(data[i]) }
+    let .Some(text) = utf16_units_to_str(prefix.view_of()) else {
+        return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    .Ok(.Some((move text, (data.len() * 2u64).to_u32())))
+}
+
+pub fn key_text(key: u64, name: str) -> Result<Option<str>, u32> needs { MsiBHost } {
+    match key_sized_text(key, name) {
+        .Ok(.Some((s, _))) => .Ok(.Some(move s))
+        .Ok(.None) => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn key_dword(key: u64, name: str) -> Result<Option<u32>, u32> needs { MsiBHost } {
+    match MsiBHost.reg_query_value(key, name) {
+        .Ok { kind, data } => {
+            if kind == REG_DWORD && data.len() == 4u64 {
+                if slice_u32_le(data.view_of(), 0u64) is .Some(v) {
+                    return .Ok(.Some(v))
+                }
+            }
+            .Err(ERROR_BAD_CONFIGURATION)
+        }
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(ERROR_BAD_CONFIGURATION) }
+        }
+    }
+}
+
+pub fn key_set_text(key: u64, name: str, text: str, kind: u32) -> u32 needs { MsiBHost } {
+    let raw = str_to_utf16le_z(text)
+    if raw.len() > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+    MsiBHost.reg_set_value(key, name, kind, raw.view_of())
+}
+
+pub fn key_delete_value_ok(key: u64, name: str) -> u32 needs { MsiBHost } {
+    let rc = MsiBHost.reg_delete_value(key, name)
+    if rc == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { rc }
+}
+
+pub fn key_value_name_max(key: u64, index: u32, max_units: u64) -> Result<str, u32> needs { MsiBHost } {
+    match MsiBHost.reg_enum_value(key, index) {
+        .Ok(s) => {
+            if str_utf16_len(s) >= max_units { return .Err(ERROR_MORE_DATA) }
+            .Ok(move s)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn key_packed_subkeys(key: u64) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let out: Vec<str> = Vec.new()
+    let idx: u32 = 0u32
+    loop {
+        match MsiBHost.reg_enum_key(key, idx) {
+            .Ok(nm) => {
+                if is_packed_guid(nm) { out.push(move nm) }
+            }
+            .Err(e) => {
+                if e == ERROR_NO_MORE_ITEMS { break }
+                if e != ERROR_MORE_DATA { return .Err(e) }
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// `RegContext` & `RegScope`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum RegContext {
+    Managed
+    Machine
+    User
+}
+
+pub fn ctx_key_path(mode: RegContext, user: str, kind: str, code: str) -> (u64, str) {
+    let tail: str = if code.is_empty() { "" } else { "\\$code" }
+    match mode {
+        .Managed => (HKLM, "$INSTALLER_SUBKEY\\Managed\\$user\\Installer\\$kind$tail")
+        .Machine => (HKLM, "Software\\Classes\\Installer\\$kind$tail")
+        .User => (HKCU, "Software\\Microsoft\\Installer\\$kind$tail")
+    }
+}
+
+pub fn ctx_resolve(context: u32, requested: Option<str>) -> Result<(RegContext, str), u32> needs { MsiBHost } {
+    if requested is .Some(s) {
+        if str_eq_ci(s, LOCAL_SYSTEM) { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    if context == 4u32 && requested.is_none() {
+        return .Ok((.Machine, LOCAL_SYSTEM.clone()))
+    }
+    if context == 1u32 || context == 2u32 {
+        let .Some(cur) = MsiBHost.current_user_sid() else { return .Err(ERROR_ACCESS_DENIED) }
+        if requested is .Some(s) {
+            if !str_eq_ci(cur, s) { return .Err(ERROR_ACCESS_DENIED) }
+        }
+        let mode = if context == 1u32 { RegContext.Managed } else { RegContext.User }
+        return .Ok((mode, move cur))
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+pub fn enumeration_user(user: Option<str>, contexts: u32) -> Result<Option<str>, u32> {
+    if contexts == 0u32 || (contexts & (0xFFFF_FFFFu32 ^ ALL_CONTEXTS)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if contexts == 4u32 && user.is_some() { return .Err(ERROR_INVALID_PARAMETER) }
+    if user is .Some(s) {
+        if str_eq_ci(s, LOCAL_SYSTEM) { return .Err(ERROR_INVALID_PARAMETER) }
+        if str_eq_ci(s, "S-1-1-0") { return .Ok(.None) }
+        return .Ok(.Some(s.clone()))
+    }
+    .Ok(.None)
+}
+
+/// Product lookup order used by `component_product` and `Features`: Managed, Machine, User.
+pub fn find_product_context_mmu(user: str, product: str) -> Option<RegContext> needs { MsiBHost } {
+    let modes: [RegContext; 3] = [.Managed, .Machine, .User]
+    for i in 0u64..3u64 {
+        let m = modes[i]
+        if user.is_empty() && m != .Machine { continue }
+        let (root, path) = ctx_key_path(m, user, "Products", product)
+        if reg_open_read(root, path) is .Some(h) {
+            MsiBHost.reg_close_key(h)
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+pub struct RegScope {
+    pub mode: RegContext
+    pub context: u32
+    pub sid: str
+}
+
+pub fn scope_new(context: u32, requested: Option<str>) -> Result<RegScope, u32> needs { MsiBHost } {
+    match ctx_resolve(context, requested) {
+        .Ok((mode, sid)) => .Ok(RegScope { mode, context, sid: move sid })
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn scope_clone(s: RegScope) -> RegScope {
+    RegScope { mode: s.mode, context: s.context, sid: s.sid.clone() }
+}
+
+pub fn scope_open_product(s: RegScope, code: str) -> Option<u64> needs { MsiBHost } {
+    let (root, path) = ctx_key_path(s.mode, s.sid, "Products", code)
+    reg_open_read(root, path)
+}
+
+pub fn scope_open_props(s: RegScope, code: str) -> Option<u64> needs { MsiBHost } {
+    reg_user_product_open(s.sid, code, "InstallProperties")
+}
+
+pub fn scope_cache_name(s: RegScope) -> str {
+    if s.mode == .Managed { "ManagedLocalPackage" } else { "LocalPackage" }
+}
+
+pub fn scope_locate(code: str) -> Result<RegScope, u32> needs { MsiBHost } {
+    let cur = MsiBHost.current_user_sid() ?? ""
+    let .Some(mode) = reg_product_context_mum(cur, code) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    match mode {
+        .Managed => .Ok(RegScope { mode, context: 1u32, sid: move cur })
+        .User => .Ok(RegScope { mode, context: 2u32, sid: move cur })
+        .Machine => .Ok(RegScope { mode, context: 4u32, sid: LOCAL_SYSTEM.clone() })
+    }
+}
+
+/// Collect matching `(RegScope, packed_product_code)` in `[1, 2, 4]` context order.
+pub fn collect_scoped_products(
+    requested: Option<str>,
+    user: Option<str>,
+    contexts: u32,
+) -> Result<Vec<(RegScope, str)>, u32> needs { MsiBHost } {
+    let norm_user = match enumeration_user(user, contexts) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(RegScope, str)> = Vec.new()
+    let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+    for ci in 0u64..3u64 {
+        let ctx = ctxs[ci]
+        if (contexts & ctx) == 0u32 { continue }
+        let req_u: Option<str> = if ctx == 4u32 {
+            .None
+        } else if norm_user is .Some(u) {
+            .Some(u.clone())
+        } else {
+            .None
+        }
+        let scope = match scope_new(ctx, req_u) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if requested is .Some(prod) {
+            if scope_open_product(scope, prod) is .Some(h) {
+                MsiBHost.reg_close_key(h)
+                out.push((scope_clone(scope), prod.clone()))
+            }
+            continue
+        }
+        let .Some(prods_h) = scope_open_product(scope, "") else { continue }
+        let codes_res = key_packed_subkeys(prods_h)
+        MsiBHost.reg_close_key(prods_h)
+        let codes = match codes_res {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for code in codes {
+            out.push((scope_clone(scope), code.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Enumerate products sorted by descending context (`4`, `2`, `1`), stable within group.
+pub fn reg_products(
+    filter: Option<str>,
+    sid: Option<str>,
+    contexts: u32,
+) -> Result<Vec<(str, u32, str)>, u32> needs { MsiBHost } {
+    let code: Option<str> = if filter is .Some(f) {
+        let .Some(p) = pack_guid(f) else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Some(move p)
+    } else {
+        .None
+    }
+    let scoped = match collect_scoped_products(code, sid, contexts) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(str, u32, str)> = Vec.with_capacity(scoped.len())
+    let order: [u32; 3] = [4u32, 2u32, 1u32]
+    for oi in 0u64..3u64 {
+        let target_ctx = order[oi]
+        for i in 0u64..scoped.len() {
+            if scoped[i].0.context != target_ctx { continue }
+            let .Some(prod) = unpack_guid(scoped[i].1) else { return .Err(ERROR_BAD_CONFIGURATION) }
+            let u = if target_ctx == 4u32 { "" } else { scoped[i].0.sid.clone() }
+            out.push((move prod, target_ctx, move u))
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn reg_related_products(upgrade: str) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(upgrade) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    let (r1, p1) = (HKLM, "$INSTALLER_SUBKEY\\UpgradeCodes\\$code")
+    let (r2, p2) = ctx_key_path(.Machine, "", "UpgradeCodes", code)
+    let (r3, p3) = ctx_key_path(.User, "", "UpgradeCodes", code)
+    let roots: [u64; 3] = [r1, r2, r3]
+    let paths: Vec<str> = Vec.new()
+    paths.push(move p1)
+    paths.push(move p2)
+    paths.push(move p3)
+    for bi in 0u64..3u64 {
+        let .Some(kh) = reg_open_read(roots[bi], paths[bi]) else { continue }
+        let idx: u32 = 0u32
+        loop {
+            match key_value_name_max(kh, idx, 39u64) {
+                .Ok(nm) => {
+                    if !nm.is_empty() {
+                        let .Some(prod) = unpack_guid(nm) else {
+                            MsiBHost.reg_close_key(kh)
+                            return .Err(ERROR_BAD_CONFIGURATION)
+                        }
+                        if seen.insert(prod.clone()) { out.push(move prod) }
+                    }
+                }
+                .Err(e) => {
+                    if e == ERROR_NO_MORE_ITEMS { break }
+                    MsiBHost.reg_close_key(kh)
+                    if e == ERROR_MORE_DATA { return .Err(ERROR_BAD_CONFIGURATION) }
+                    return .Err(e)
+                }
+            }
+            if idx == std.u32.MAX { break }
+            idx += 1u32
+        }
+        MsiBHost.reg_close_key(kh)
+    }
+    .Ok(move out)
+}
+
+priv fn product_val(key: u64, name: str) -> Result<str, u32> needs { MsiBHost } {
+    match key_text(key, name) {
+        .Ok(.None) => .Ok("")
+        .Ok(.Some(text)) => {
+            if name == "PackageCode" {
+                match unpack_guid(text) {
+                    .Some(g) => .Ok(move g)
+                    .None => .Err(ERROR_BAD_CONFIGURATION)
+                }
+            } else {
+                .Ok(move text)
+            }
+        }
+        .Err(e) => {
+            if e == ERROR_BAD_CONFIGURATION {
+                match key_dword(key, name) {
+                    .Ok(.Some(n)) => .Ok(u32_to_dec(n))
+                    .Ok(.None) => .Err(ERROR_BAD_CONFIGURATION)
+                    .Err(de) => .Err(de)
+                }
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+pub fn reg_product_property(
+    product: str,
+    sid: Option<str>,
+    context: Option<u32>,
+    name: str,
+) -> Result<str, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if context.is_some() && name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let scope = match context {
+        .Some(c) => match scope_new(c, sid) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+        .None => match scope_locate(code) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    }
+    let registered = scope_open_product(scope, code)
+    let props = scope_open_props(scope, code)
+    if registered.is_none() && props.is_none() { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let installed_name: Option<str> = match name {
+        "InstalledProductName" => .Some("DisplayName")
+        "VersionString" => .Some("DisplayVersion")
+        "InstalledLanguage" => .Some("Language")
+        "LocalPackage" => .Some(scope_cache_name(scope))
+        "HelpLink" => .Some("HelpLink")
+        "HelpTelephone" => .Some("HelpTelephone")
+        "InstallDate" => .Some("InstallDate")
+        "InstallLocation" => .Some("InstallLocation")
+        "InstallSource" => .Some("InstallSource")
+        "Publisher" => .Some("Publisher")
+        "URLInfoAbout" => .Some("URLInfoAbout")
+        "URLUpdateInfo" => .Some("URLUpdateInfo")
+        "VersionMinor" => .Some("VersionMinor")
+        "VersionMajor" => .Some("VersionMajor")
+        "ProductID" => .Some("ProductID")
+        "RegCompany" => .Some("RegCompany")
+        "RegOwner" => .Some("RegOwner")
+        "InstanceType" => if context.is_some() { .Some("InstanceType") } else { .None }
+        _ => .None
+    }
+    if context.is_some() && (name == "State" || installed_name.is_some()) {
+        let cache: Option<str> = if props is .Some(ph) {
+            match key_text(ph, scope_cache_name(scope)) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    close_opt_key_pair(registered, props)
+                    return .Err(e)
+                }
+            }
+        } else {
+            .None
+        }
+        if name == "State" && cache.is_some() {
+            close_opt_key_pair(registered, props)
+            return .Ok(i32_to_dec(INSTALLSTATE_DEFAULT))
+        }
+        if cache.is_none() {
+            let no_reg = registered.is_none()
+            close_opt_key_pair(registered, props)
+            if no_reg { return .Err(ERROR_UNKNOWN_PRODUCT) }
+            if name == "State" { return .Ok(i32_to_dec(INSTALLSTATE_ADVERTISED)) }
+            return .Err(ERROR_UNKNOWN_PROPERTY)
+        }
+        if name == "LocalPackage" {
+            close_opt_key_pair(registered, props)
+            return match cache { .Some(c) => .Ok(move c), .None => .Err(ERROR_UNKNOWN_PROPERTY) }
+        }
+    }
+    if installed_name is .Some(kn) {
+        let res: Result<str, u32> = if props is .Some(ph) { product_val(ph, kn) } else { .Err(ERROR_UNKNOWN_PROPERTY) }
+        close_opt_key_pair(registered, props)
+        return move res
+    }
+    let .Some(rk) = registered else {
+        close_opt_key_pair(registered, props)
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    let res: Result<str, u32> = if name == "AssignmentType" {
+        product_val(rk, "Assignment")
+    } else if name == "PackageName" {
+        if reg_open_read(rk, "SourceList") is .Some(sh) {
+            let r = product_val(sh, "PackageName")
+            MsiBHost.reg_close_key(sh)
+            move r
+        } else {
+            .Err(ERROR_UNKNOWN_PRODUCT)
+        }
+    } else if name == "InstanceType" || name == "Transforms" || name == "Language"
+        || name == "ProductName" || name == "PackageCode" || name == "Version"
+        || name == "ProductIcon" || name == "AuthorizedLUAApp"
+    {
+        product_val(rk, name)
+    } else {
+        .Err(ERROR_UNKNOWN_PROPERTY)
+    }
+    close_opt_key_pair(registered, props)
+    move res
+}
+
+pub fn reg_open_product(product: str) -> Result<Map<str, str>, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let scope = match scope_locate(code) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let .Some(ph) = scope_open_props(scope, code) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let cname = scope_cache_name(scope)
+    let tres = key_text(ph, cname)
+    MsiBHost.reg_close_key(ph)
+    let .Some(cached) = (match tres { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    if cached.is_empty() { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let m: Map<str, str> = Map.new()
+    m.insert("ProductCode", str_to_upper_ascii(product))
+    m.insert(cname, move cached)
+    .Ok(move m)
+}
+
+// ---------------------------------------------------------------------------
+// Component -> Product & Feature enumeration (`registration.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn reg_component_product(component: str) -> Result<str, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(component) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let user = MsiBHost.current_user_sid() ?? ""
+    let kh: Option<u64> = if !user.is_empty() {
+        reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$user\\Components\\$code")
+    } else {
+        .None
+    }
+    if kh.is_none() {
+        kh = reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Components\\$code")
+    }
+    let .Some(h) = kh else { return .Err(ERROR_UNKNOWN_COMPONENT) }
+    let cres = reg_client_codes(h)
+    MsiBHost.reg_close_key(h)
+    let clients = match cres { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if clients.is_empty() { return .Err(ERROR_UNKNOWN_COMPONENT) }
+    for i in 0u64..clients.len() {
+        if clients.len() == 1u64 || find_product_context_mmu(user, clients[i]).is_some() {
+            return match unpack_guid(clients[i]) {
+                .Some(g) => .Ok(move g)
+                .None => .Err(ERROR_BAD_CONFIGURATION)
+            }
+        }
+    }
+    .Err(ERROR_INSTALL_FAILURE)
+}
+
+pub fn msi_get_product_code(comp_va: u64, prod_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if comp_va == 0u64 || prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let comp = read_text_opt(comp_va, wide, 39u64) ?? ""
+    match reg_component_product(comp) {
+        .Ok(code) => {
+            write_fixed_z(prod_va, 39u64, code, wide)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn read_feature_entry(names_key: Option<u64>, root: u64, parents_path: str, index: u32) -> Result<(str, str), u32> needs { MsiBHost } {
+    let .Some(nk) = names_key else { return .Err(ERROR_NO_MORE_ITEMS) }
+    let name = match key_value_name_max(nk, index, 39u64) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let parent = match reg_open_status(root, parents_path, 0x20119u32) {
+        .Ok(pk) => {
+            let q = MsiBHost.reg_query_value(pk, name)
+            MsiBHost.reg_close_key(pk)
+            match q {
+                .Ok { kind, data } => {
+                    if kind != REG_SZ { return .Err(ERROR_UNSUPPORTED_TYPE) }
+                    let units = le_bytes_to_u16_units(data.view_of()) ?? Vec.new()
+                    let n = units.len()
+                    for i in 0u64..units.len() {
+                        if units[i] == 0u16 {
+                            n = i
+                            break
+                        }
+                    }
+                    let slice: Vec<u16> = Vec.with_capacity(n)
+                    for i in 0u64..n { slice.push(units[i]) }
+                    let txt = utf16_units_to_str_lossy(slice.view_of())
+                    if txt.len() > 0u64 && txt.byte(0u64) == 6u8 {
+                        txt[1u64..txt.len()].clone()
+                    } else {
+                        move txt
+                    }
+                }
+                .Err(e) => {
+                    if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND { "" }
+                    else { return .Err(e) }
+                }
+            }
+        }
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND { "" }
+            else { return .Err(e) }
+        }
+    }
+    if str_utf16_len(parent) > 38u64 { return .Err(ERROR_MORE_DATA) }
+    .Ok((move name, move parent))
+}
+
+priv fn open_feature_list(product: str) -> Result<(Option<u64>, u64, str), u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let user = MsiBHost.current_user_sid() ?? ""
+    let .Some(ctx) = find_product_context_mmu(user, code) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let sid = if ctx == .Machine { LOCAL_SYSTEM.clone() } else { user.clone() }
+    let path = "$INSTALLER_SUBKEY\\UserData\\$sid\\Products\\$code\\Features"
+    let (root, parents) = ctx_key_path(ctx, user, "Features", code)
+    let names = reg_open_read(HKLM, path)
+    if names.is_none() {
+        if reg_user_product_open(sid, code, "InstallProperties") is .Some(ph) {
+            MsiBHost.reg_close_key(ph)
+        } else {
+            names = reg_open_read(root, parents)
+        }
+    }
+    .Ok((names, root, move parents))
+}
+
+priv fn close_opt_key_pair(a: Option<u64>, b: Option<u64>) needs { MsiBHost } {
+    if a is .Some(h) { MsiBHost.reg_close_key(h) }
+    if b is .Some(h) { MsiBHost.reg_close_key(h) }
+}
+
+pub fn reg_feature_at(product: str, index: u32) -> Result<(str, str), u32> needs { MsiBHost } {
+    let pin = MsiBHost.offline_context_pin_acquire(false)
+    if pin != ERROR_SUCCESS { return .Err(pin) }
+    let res: Result<(str, str), u32> = match open_feature_list(product) {
+        .Ok((names, root, parents)) => {
+            let r = read_feature_entry(names, root, parents, index)
+            if names is .Some(h) { MsiBHost.reg_close_key(h) }
+            move r
+        }
+        .Err(e) => .Err(e)
+    }
+    MsiBHost.offline_context_pin_release()
+    move res
+}
+
+pub fn reg_features_all(product: str) -> Result<Vec<(str, str)>, u32> needs { MsiBHost } {
+    let pin = MsiBHost.offline_context_pin_acquire(false)
+    if pin != ERROR_SUCCESS { return .Err(pin) }
+    let res: Result<Vec<(str, str)>, u32> = match open_feature_list(product) {
+        .Ok((names, root, parents)) => {
+            let out: Vec<(str, str)> = Vec.new()
+            let err: Option<u32> = .None
+            let idx: u32 = 0u32
+            loop {
+                match read_feature_entry(names, root, parents, idx) {
+                    .Ok(p) => out.push(move p)
+                    .Err(e) => {
+                        if e != ERROR_NO_MORE_ITEMS { err = .Some(e) }
+                        break
+                    }
+                }
+                if idx == std.u32.MAX { break }
+                idx += 1u32
+            }
+            if names is .Some(h) { MsiBHost.reg_close_key(h) }
+            match err {
+                .Some(e) => .Err(e)
+                .None => .Ok(move out)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+    MsiBHost.offline_context_pin_release()
+    move res
+}
+
+pub fn reg_sole_feature(product: str) -> Result<str, u32> needs { MsiBHost } {
+    let pin = MsiBHost.offline_context_pin_acquire(false)
+    if pin != ERROR_SUCCESS { return .Err(pin) }
+    let res: Result<str, u32> = match open_feature_list(product) {
+        .Ok((names, root, parents)) => {
+            let adv = reg_open_read(root, parents)
+            let chosen: Option<str> = .None
+            let err: Option<u32> = .None
+            let pair: [Option<u64>; 2] = [names, adv]
+            for i in 0u64..2u64 {
+                let .Some(kh) = pair[i] else { continue }
+                let cur = match key_value_name_max(kh, 0u32, 39u64) {
+                    .Ok(s) => move s
+                    .Err(e) => {
+                        if e == ERROR_NO_MORE_ITEMS { continue }
+                        err = .Some(e)
+                        break
+                    }
+                }
+                let second = key_value_name_max(kh, 1u32, 39u64)
+                let has_second = match second {
+                    .Err(e) => e != ERROR_NO_MORE_ITEMS
+                    .Ok(_) => true
+                }
+                let differs = if chosen is .Some(prev) { !str_eq_ci(prev, cur) } else { false }
+                if has_second || differs {
+                    err = .Some(ERROR_INVALID_PARAMETER)
+                    break
+                }
+                chosen = .Some(move cur)
+            }
+            if names is .Some(h) { MsiBHost.reg_close_key(h) }
+            if adv is .Some(h) { MsiBHost.reg_close_key(h) }
+            if err is .Some(e) {
+                .Err(e)
+            } else if chosen is .Some(c) {
+                .Ok(move c)
+            } else {
+                .Err(ERROR_INVALID_PARAMETER)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+    MsiBHost.offline_context_pin_release()
+    move res
+}
+
+pub fn msi_enum_features(prod_va: u64, index: u32, feat_va: u64, parent_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || feat_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let prod = read_text_opt(prod_va, wide, 39u64) ?? ""
+    match reg_feature_at(prod, index) {
+        .Ok((name, parent_name)) => {
+            if !wide && (name.len() > 38u64 || (parent_va != 0u64 && parent_name.len() > 38u64)) {
+                return ERROR_MORE_DATA
+            }
+            write_fixed_z(feat_va, 39u64, name, wide)
+            write_fixed_z(parent_va, 39u64, parent_name, wide)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn msi_enum_products_ex(
+    prod_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    index: u32,
+    out_prod_va: u64,
+    out_ctx_va: u64,
+    out_sid_va: u64,
+    out_sid_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if out_sid_va != 0u64 && out_sid_len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let filter = read_text_opt(prod_va, wide, 256u64)
+    let user = read_text_opt(sid_va, wide, 512u64)
+    let list = match reg_products(filter, user, ctx) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let idx = index.to_u64()
+    if idx >= list.len() { return ERROR_NO_MORE_ITEMS }
+    if out_prod_va != 0u64 { write_fixed_z(out_prod_va, 39u64, list[idx].0, wide) }
+    if out_ctx_va != 0u64 { let _ = wr_u32(out_ctx_va, list[idx].1) }
+    write_msi_string(list[idx].2, out_sid_va, out_sid_len_va, wide)
+}

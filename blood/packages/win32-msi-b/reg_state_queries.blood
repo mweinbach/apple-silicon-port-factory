@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/{state,queries,usage}.rs
+// and msi.rs (MsiGetComponentPathExA/W, MsiLocateComponentA/W,
+// MsiQueryFeatureStateExA/W), adapted from Wine 12.0-rc2 dlls/msi/
+// {msi.c,registry.c}. Copyright (C) 2002-2005 Mike McCormack and 2005 Aric
+// Stewart for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Product/feature/component state queries, elevation & published component
+/// qualifier queries, and feature usage tracking.
+namespace win32_msi_b
+
+priv const INSTALLMODE_NODETECTION: u32 = 0xFFFF_FFFEu32 // (-2i32) as u32
+
+pub fn reg_user_product_open(user: str, code: str, branch: str) -> Option<u64> needs { MsiBHost } {
+    reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$user\\Products\\$code\\$branch")
+}
+
+pub fn reg_component_key_open(user: str, code: str) -> Option<u64> needs { MsiBHost } {
+    reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\$user\\Components\\$code")
+}
+
+pub fn reg_registered_open(mode: RegContext, user: str, kind: str, product: str) -> Option<u64> needs { MsiBHost } {
+    let (root, path) = ctx_key_path(mode, user, kind, product)
+    reg_open_read(root, path)
+}
+
+/// Product lookup order used by `state`/`queries`/`product::Scope::locate`: Managed, User, Machine.
+pub fn reg_product_context_mum(current: str, code: str) -> Option<RegContext> needs { MsiBHost } {
+    let modes: [RegContext; 3] = [.Managed, .User, .Machine]
+    for i in 0u64..3u64 {
+        let m = modes[i]
+        if current.is_empty() && m != .Machine { continue }
+        if reg_registered_open(m, current, "Products", code) is .Some(h) {
+            MsiBHost.reg_close_key(h)
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+priv fn has_windows_installer_val(key: u64) -> Option<u32> needs { MsiBHost } {
+    match key_dword(key, "WindowsInstaller") {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn reg_product_state(product: str) -> i32 needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return INSTALLSTATE_INVALIDARG }
+    let cur = MsiBHost.current_user_sid() ?? ""
+    let mode = reg_product_context_mum(cur, code)
+    let sid = if mode is .Some(.Machine) { LOCAL_SYSTEM.clone() } else { move cur }
+    let props = reg_user_product_open(sid, code, "InstallProperties")
+    if mode.is_none() {
+        if props is .Some(h) {
+            MsiBHost.reg_close_key(h)
+            return INSTALLSTATE_ABSENT
+        }
+        return INSTALLSTATE_UNKNOWN
+    }
+    let .Some(ph) = props else { return INSTALLSTATE_ADVERTISED }
+    let wi = has_windows_installer_val(ph)
+    MsiBHost.reg_close_key(ph)
+    match wi {
+        .Some(0u32) => INSTALLSTATE_UNKNOWN
+        .Some(_) => INSTALLSTATE_DEFAULT
+        .None => INSTALLSTATE_ADVERTISED
+    }
+}
+
+pub fn reg_is_source_path(path: str) -> bool {
+    path.len() > 2u64
+        && is_ascii_digit(path.byte(0u64))
+        && is_ascii_digit(path.byte(1u64))
+        && path.byte(2u64) != 58u8
+}
+
+pub fn reg_install_source(sid: str, code: str) -> Result<Option<str>, u32> needs { MsiBHost } {
+    let .Some(kh) = reg_user_product_open(sid, code, "InstallProperties") else { return .Ok(.None) }
+    let tres = key_text(kh, "InstallSource")
+    MsiBHost.reg_close_key(kh)
+    let .Some(dir) = (match tres { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Ok(.None)
+    }
+    if dir.is_empty() { return .Ok(.None) }
+    let root = dir.replace("/", "\\")
+    if !root.ends_with("\\") { root.push("\\") }
+    if str_contains_byte(root, 37u8) || !valid_cache_path("${root}media") {
+        return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    .Ok(.Some(move root))
+}
+
+priv fn read_feature_state_uncached(mode: RegContext, user: str, code: str, feature: str) -> Result<i32, u32> needs { MsiBHost } {
+    let .Some(fk) = reg_registered_open(mode, user, "Features", code) else {
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    let pres = key_text(fk, feature)
+    MsiBHost.reg_close_key(fk)
+    let .Some(parent) = (match pres { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Err(ERROR_UNKNOWN_FEATURE)
+    }
+    if parent.len() > 0u64 && parent.byte(0u64) == 6u8 { return .Ok(INSTALLSTATE_ABSENT) }
+    let .Some(dk) = reg_user_product_open(user, code, "Features") else {
+        return .Ok(INSTALLSTATE_ADVERTISED)
+    }
+    let cres = key_text(dk, feature)
+    MsiBHost.reg_close_key(dk)
+    let .Some(comps) = (match cres { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Ok(INSTALLSTATE_ADVERTISED)
+    }
+    let raw_units = str_to_utf16_units(comps)
+    let units: Vec<u16> = Vec.new()
+    for i in 0u64..raw_units.len() {
+        if raw_units[i] == 2u16 { break }
+        units.push(raw_units[i])
+    }
+    let is_src = false
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    while pos < units.len() {
+        let take = std.num.min(20u64, units.len() - pos)
+        let chunk: Vec<u16> = Vec.with_capacity(take)
+        for k in 0u64..take { chunk.push(units[pos + k]) }
+        let .Some(guid) = decode_b85_guid(chunk.view_of()) else {
+            if idx == 0u64 { return .Err(ERROR_BAD_CONFIGURATION) }
+            break
+        }
+        let .Some(comp_packed) = pack_guid(guid) else { return .Err(ERROR_BAD_CONFIGURATION) }
+        let .Some(ck) = reg_component_key_open(user, comp_packed) else {
+            return .Ok(INSTALLSTATE_ADVERTISED)
+        }
+        let ptres = key_text(ck, code)
+        MsiBHost.reg_close_key(ck)
+        let .Some(path) = (match ptres { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+            return .Ok(INSTALLSTATE_ADVERTISED)
+        }
+        if reg_is_source_path(path) { is_src = true }
+        pos += 20u64
+        idx += 1u64
+    }
+    .Ok(if is_src { INSTALLSTATE_SOURCE } else { INSTALLSTATE_LOCAL })
+}
+
+pub fn reg_feature_state(
+    mut state: MsiBState,
+    product: str,
+    sid: Option<str>,
+    ctx: u32,
+    feature: str,
+) -> Result<i32, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let (mode, user) = match ctx_resolve(ctx, sid) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let pin = MsiBHost.offline_context_pin_acquire(false)
+    if pin != ERROR_SUCCESS { return .Err(pin) }
+    let res = if cache_lookup(mut state, ctx, user, code, feature) is .Some(hit) {
+        .Ok(hit)
+    } else {
+        let snap_r = state.reg_gen
+        let snap_c = state.cfg_gen
+        let computed = read_feature_state_uncached(mode, user, code, feature)
+        if computed is .Ok(val) {
+            cache_store_if_fresh(mut state, ctx, user, code, feature, val, snap_r, snap_c)
+        }
+        computed
+    }
+    MsiBHost.offline_context_pin_release()
+    res
+}
+
+priv fn reg_component_registration_inner(
+    product: str,
+    component: str,
+    sid: Option<str>,
+    context: u32,
+) -> Result<(bool, str, str), i32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(INSTALLSTATE_INVALIDARG) }
+    let .Some(comp) = pack_guid(component) else { return .Err(INSTALLSTATE_INVALIDARG) }
+    let req_sid = match enumeration_user(sid, context) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(INSTALLSTATE_INVALIDARG)
+    }
+    let user: Option<str> = if (context & 3u32) != 0u32 { MsiBHost.current_user_sid() } else { .None }
+    if req_sid is .Some(rs) {
+        let matches_cur = if user is .Some(u) { str_eq_ci(u, rs) } else { false }
+        if !matches_cur { return .Err(INSTALLSTATE_UNKNOWN) }
+    }
+    let cands: Vec<str> = Vec.new()
+    if (context & 4u32) != 0u32 { cands.push(LOCAL_SYSTEM.clone()) }
+    if user is .Some(u) { cands.push(u.clone()) }
+    for i in 0u64..cands.len() {
+        let cand = cands[i]
+        let .Some(ck) = reg_component_key_open(cand, comp) else { continue }
+        let tres = key_text(ck, code)
+        MsiBHost.reg_close_key(ck)
+        let .Some(path) = (match tres { .Ok(v) => move v, .Err(_) => return .Err(INSTALLSTATE_BADCONFIG) }) else {
+            continue
+        }
+        if cand != LOCAL_SYSTEM && (context & 3u32) != 3u32 {
+            let mask = match reg_client_contexts(cand, code) {
+                .Ok(m) => m
+                .Err(_) => return .Err(INSTALLSTATE_BADCONFIG)
+            }
+            if (mask & context) == 0u32 { continue }
+        }
+        let has_prod = if cand == LOCAL_SYSTEM {
+            if reg_registered_open(.Machine, cand, "Products", code) is .Some(h) {
+                MsiBHost.reg_close_key(h)
+                true
+            } else {
+                false
+            }
+        } else {
+            let m1 = if reg_registered_open(.Managed, cand, "Products", code) is .Some(h) {
+                MsiBHost.reg_close_key(h)
+                true
+            } else {
+                false
+            }
+            let m2 = if !m1 {
+                if reg_registered_open(.User, cand, "Products", code) is .Some(h) {
+                    MsiBHost.reg_close_key(h)
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            m1 || m2
+        }
+        let installed = has_prod || if reg_user_product_open(cand, code, "InstallProperties") is .Some(ph) {
+            let ok = has_windows_installer_val(ph).is_some()
+            MsiBHost.reg_close_key(ph)
+            ok
+        } else {
+            false
+        }
+        return .Ok((installed, move path, cand.clone()))
+    }
+    .Err(INSTALLSTATE_UNKNOWN)
+}
+
+pub fn reg_component_registration(
+    product: str,
+    component: str,
+    sid: Option<str>,
+    context: u32,
+) -> Result<(bool, str), i32> needs { MsiBHost } {
+    match reg_component_registration_inner(product, component, sid, context) {
+        .Ok((inst, path, _)) => .Ok((inst, move path))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn reg_component_path(
+    product: str,
+    component: str,
+    sid: Option<str>,
+    context: u32,
+) -> Result<(i32, str), i32> needs { MsiBHost } {
+    let (installed, path, owner) = match reg_component_registration_inner(product, component, sid, context) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if installed && reg_is_source_path(path) {
+        let .Some(code) = pack_guid(product) else { return .Err(INSTALLSTATE_INVALIDARG) }
+        let root = match reg_install_source(owner, code) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => return .Err(INSTALLSTATE_SOURCEABSENT)
+            .Err(_) => return .Err(INSTALLSTATE_BADCONFIG)
+        }
+        let tail = path[2u64..path.len()]
+        let suffix = if tail.starts_with("\\") { tail[1u64..tail.len()] } else { tail }
+        let full = "$root$suffix"
+        if str_contains_byte(full, 37u8) || !valid_cache_path(full) {
+            return .Err(INSTALLSTATE_BADCONFIG)
+        }
+        let st = if MsiBHost.installed_file_exists(full) { INSTALLSTATE_SOURCE } else { INSTALLSTATE_SOURCEABSENT }
+        return .Ok((st, move full))
+    }
+    let present = installed && MsiBHost.installed_path_exists(path)
+    .Ok((if present { INSTALLSTATE_LOCAL } else { INSTALLSTATE_ABSENT }, move path))
+}
+
+pub fn msi_get_component_path_ex(
+    prod_va: u64,
+    comp_va: u64,
+    user_va: u64,
+    ctx: u32,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || comp_va == 0u64 || (out_va != 0u64 && size_va == 0u64) {
+        return INSTALLSTATE_INVALIDARG
+    }
+    let prod = read_text_opt(prod_va, wide, 256u64) ?? ""
+    let comp = read_text_opt(comp_va, wide, 256u64) ?? ""
+    let user = read_text_opt(user_va, wide, 512u64)
+    match reg_component_path(prod, comp, user, ctx) {
+        .Ok((st, path)) => {
+            let rc = write_msi_string(path, out_va, size_va, wide)
+            if rc == ERROR_SUCCESS { st }
+            else if rc == ERROR_MORE_DATA { INSTALLSTATE_MOREDATA }
+            else { INSTALLSTATE_INVALIDARG }
+        }
+        .Err(st) => st
+    }
+}
+
+pub fn msi_locate_component(comp_va: u64, out_va: u64, size_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if comp_va == 0u64 { return INSTALLSTATE_INVALIDARG }
+    let comp = read_text_opt(comp_va, wide, 39u64) ?? ""
+    match reg_component_product(comp) {
+        .Ok(prod) => {
+            if out_va != 0u64 && size_va == 0u64 { return INSTALLSTATE_INVALIDARG }
+            let comp_full = read_text_opt(comp_va, wide, 256u64) ?? ""
+            match reg_component_path(prod, comp_full, .None, ALL_CONTEXTS) {
+                .Ok((st, path)) => {
+                    let rc = write_msi_string(path, out_va, size_va, wide)
+                    if rc == ERROR_SUCCESS { st }
+                    else if rc == ERROR_MORE_DATA { INSTALLSTATE_MOREDATA }
+                    else { INSTALLSTATE_INVALIDARG }
+                }
+                .Err(st) => st
+            }
+        }
+        .Err(e) => if e == ERROR_INVALID_PARAMETER { INSTALLSTATE_INVALIDARG } else { INSTALLSTATE_UNKNOWN }
+    }
+}
+
+pub fn msi_query_component_state(
+    prod_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    comp_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(prod_s) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(code) = pack_guid(prod_s) else { return ERROR_INVALID_PARAMETER }
+    let .Some(comp_s) = read_text_opt(comp_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let sid = read_text_opt(sid_va, wide, 512u64)
+    let (mode, user) = match ctx_resolve(ctx, sid) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let pkg_name = if ctx == 1u32 { "ManagedLocalPackage" } else { "LocalPackage" }
+    let installed = if reg_user_product_open(user, code, "InstallProperties") is .Some(ph) {
+        let r = key_text(ph, pkg_name)
+        MsiBHost.reg_close_key(ph)
+        match r {
+            .Ok(v) => v.is_some()
+            .Err(e) => return e
+        }
+    } else {
+        false
+    }
+    if !installed {
+        if reg_registered_open(mode, user, "Products", code) is .Some(h) {
+            MsiBHost.reg_close_key(h)
+        } else {
+            return ERROR_UNKNOWN_PRODUCT
+        }
+        let _ = wr_i32(out_va, INSTALLSTATE_UNKNOWN)
+        return ERROR_UNKNOWN_COMPONENT
+    }
+    let _ = wr_i32(out_va, INSTALLSTATE_UNKNOWN)
+    let .Some(comp_packed) = pack_guid(comp_s) else { return ERROR_UNKNOWN_COMPONENT }
+    let .Some(ck) = reg_component_key_open(user, comp_packed) else { return ERROR_UNKNOWN_COMPONENT }
+    let sres = key_sized_text(ck, code)
+    MsiBHost.reg_close_key(ck)
+    let .Some((path, size)) = (match sres { .Ok(v) => move v, .Err(e) => return e }) else {
+        return ERROR_UNKNOWN_COMPONENT
+    }
+    let st = if size == 0u32 {
+        INSTALLSTATE_NOTUSED
+    } else if reg_is_source_path(path) {
+        INSTALLSTATE_SOURCE
+    } else {
+        INSTALLSTATE_LOCAL
+    }
+    let _ = wr_i32(out_va, st)
+    ERROR_SUCCESS
+}
+
+pub fn msi_query_feature_state_ex(
+    mut state: MsiBState,
+    prod_va: u64,
+    sid_va: u64,
+    ctx: u32,
+    feat_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if prod_va == 0u64 || feat_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let prod = if wide { read_wide_z_bounded(prod_va, 1024u64) } else { read_ansi_z_bounded(prod_va, 128u64) }
+    let sid = read_text_opt(sid_va, wide, 256u64)
+    let feat = if wide { read_wide_z_bounded(feat_va, 1024u64) } else { read_ansi_z_bounded(feat_va, 256u64) }
+    match reg_feature_state(mut state, prod, sid, ctx, feat) {
+        .Ok(st) => {
+            let _ = wr_i32(out_va, st)
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            if e == ERROR_BAD_CONFIGURATION { let _ = wr_i32(out_va, INSTALLSTATE_BADCONFIG) }
+            e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `queries.rs`: `MsiIsProductElevated{A,W}`, `MsiEnumComponentQualifiers{A,W}`
+// ---------------------------------------------------------------------------
+
+pub fn msi_is_product_elevated(prod_va: u64, result_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if result_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(ps) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(code) = pack_guid(ps) else { return ERROR_INVALID_PARAMETER }
+    let cur = MsiBHost.current_user_sid() ?? ""
+    let .Some(mode) = reg_product_context_mum(cur, code) else { return ERROR_UNKNOWN_PRODUCT }
+    let elev = if mode == .Machine || mode == .Managed { WIN32_TRUE } else { WIN32_FALSE }
+    let _ = wr_i32(result_va, elev)
+    ERROR_SUCCESS
+}
+
+priv fn qualifier_key_open(group: str) -> Result<u64, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(group) else { return .Err(ERROR_UNKNOWN_COMPONENT) }
+    let modes: [RegContext; 2] = [.User, .Machine]
+    for i in 0u64..2u64 {
+        let (root, path) = ctx_key_path(modes[i], "", "Components", code)
+        if reg_open_read(root, path) is .Some(h) { return .Ok(h) }
+    }
+    .Err(ERROR_UNKNOWN_COMPONENT)
+}
+
+priv fn read_advertisement(key: u64, qualifier: str, product: Option<str>) -> Result<(Vec<u16>, u64), u32> needs { MsiBHost } {
+    let .Some(list) = (match key_multi_text(key, qualifier) { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Err(ERROR_INDEX_ABSENT)
+    }
+    if list.len() == 2u64 { return .Err(ERROR_BAD_CONFIGURATION) }
+    let pos: u64 = 0u64
+    while pos < list.len() {
+        let end = pos
+        while end < list.len() && list[end] != 0u16 { end += 1u64 }
+        if end == pos { break }
+        let item: Vec<u16> = Vec.with_capacity(end - pos)
+        for k in pos..end { item.push(list[k]) }
+        if product is .Some(req) {
+            let .Some(code) = decode_b85_guid(item.view_of()) else { return .Err(ERROR_BAD_CONFIGURATION) }
+            if !str_eq_ci(req, code) {
+                pos = end + 1u64
+                continue
+            }
+        }
+        // `MsiDecomposeDescriptorW` with null feature pointer scans up to 79 units.
+        let scan_n = std.num.min(item.len(), 79u64)
+        let scan: Vec<u16> = Vec.with_capacity(scan_n)
+        for k in 0u64..scan_n { scan.push(item[k]) }
+        let parsed = match parse_descriptor_raw(scan.view_of()) {
+            .Ok(d) => move d
+            .Err(_) => return .Err(ERROR_BAD_CONFIGURATION)
+        }
+        if parsed.used > item.len() { return .Err(ERROR_BAD_CONFIGURATION) }
+        return .Ok((move item, parsed.used))
+    }
+    .Err(ERROR_INDEX_ABSENT)
+}
+
+pub fn reg_qualifier_descriptor(group: str, qualifier: str, product: Option<str>) -> Result<str, u32> needs { MsiBHost } {
+    if product is .Some(p) {
+        if !is_valid_guid_braced(p) { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    let kh = match qualifier_key_open(group) { .Ok(h) => h, .Err(e) => return .Err(e) }
+    let ares = read_advertisement(kh, qualifier, product)
+    MsiBHost.reg_close_key(kh)
+    let (data, _) = match ares { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    match utf16_units_to_str(data.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_BAD_CONFIGURATION)
+    }
+}
+
+priv fn read_qualifier_at(key: u64, index: u32) -> Result<(str, str), u32> needs { MsiBHost } {
+    let name = match key_value_name_max(key, index, 16_384u64) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let (data, used) = match read_advertisement(key, name, .None) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let tail: Vec<u16> = Vec.with_capacity(data.len() - used)
+    for k in used..data.len() { tail.push(data[k]) }
+    let .Some(app) = utf16_units_to_str(tail.view_of()) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    .Ok((move name, move app))
+}
+
+pub fn reg_qualifiers_all(group: str) -> Result<Vec<(str, str)>, u32> needs { MsiBHost } {
+    let kh = match qualifier_key_open(group) { .Ok(h) => h, .Err(e) => return .Err(e) }
+    let out: Vec<(str, str)> = Vec.new()
+    let err: Option<u32> = .None
+    let idx: u32 = 0u32
+    loop {
+        match read_qualifier_at(kh, idx) {
+            .Ok(p) => out.push(move p)
+            .Err(e) => {
+                if e != ERROR_NO_MORE_ITEMS { err = .Some(e) }
+                break
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    MsiBHost.reg_close_key(kh)
+    match err {
+        .Some(e) => .Err(e)
+        .None => .Ok(move out)
+    }
+}
+
+pub fn msi_enum_component_qualifiers(
+    group_va: u64,
+    index: u32,
+    qual_va: u64,
+    qual_len_va: u64,
+    app_va: u64,
+    app_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if qual_len_va == 0u64 || (app_va != 0u64 && app_len_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(group) = read_text_opt(group_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let kh = match qualifier_key_open(group) { .Ok(h) => h, .Err(e) => return e }
+    let qres = read_qualifier_at(kh, index)
+    MsiBHost.reg_close_key(kh)
+    let (name, suffix) = match qres { .Ok(v) => move v, .Err(e) => return e }
+    // Both size pointers are updated even when the first buffer is short.
+    let first = reg_output(name, qual_va, qual_len_va, wide)
+    let second = reg_output(suffix, app_va, app_len_va, wide)
+    if first != ERROR_SUCCESS { first } else { second }
+}
+
+// ---------------------------------------------------------------------------
+// `usage.rs`: `MsiUseFeature{,Ex}{A,W}`, `MsiGetFeatureUsage{A,W}`
+// ---------------------------------------------------------------------------
+
+pub fn dos_date_from_systime(t: HostSystemTime) -> Option<u16> {
+    if t.year < 1980u16 || t.year > 2107u16 { return .None }
+    .Some(((t.year - 1980u16) << 9u16) | (t.month << 5u16) | t.day)
+}
+
+priv fn usage_lookup(mut state: MsiBState, product: str, name: str) -> Result<(str, i32), i32> needs { MsiBHost } {
+    if !is_valid_guid_braced(product) { return .Err(INSTALLSTATE_INVALIDARG) }
+    let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+    for i in 0u64..3u64 {
+        let ctx = ctxs[i]
+        match reg_feature_state(mut state, product, .None, ctx, name) {
+            .Ok(st) => {
+                let key = "${u32_to_dec(ctx)}|${str_to_upper_ascii(product)}|${str_to_lower_ascii(name)}"
+                return .Ok((move key, st))
+            }
+            .Err(e) => {
+                if e == ERROR_BAD_CONFIGURATION { return .Err(INSTALLSTATE_BADCONFIG) }
+            }
+        }
+    }
+    .Err(INSTALLSTATE_UNKNOWN)
+}
+
+pub fn record_feature_use(mut state: MsiBState, product: str, feature: str, mode: u32) -> i32 needs { MsiBHost } {
+    let (key, st) = match usage_lookup(mut state, product, feature) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if mode != INSTALLMODE_NODETECTION && (st == INSTALLSTATE_LOCAL || st == INSTALLSTATE_SOURCE) {
+        let today = MsiBHost.get_local_time()
+        let prev = state.usage.lookup(key) ?? FeatureUsage {}
+        let next_count = sat_add32(prev.count, 1u32)
+        let dd = dos_date_from_systime(today)
+        let updated = match dd {
+            .Some(d) => FeatureUsage { count: next_count, has_date: true, date: d }
+            .None => FeatureUsage { count: next_count, has_date: false, date: 0u16 }
+        }
+        state.usage.insert(move key, updated)
+    }
+    st
+}
+
+pub fn msi_use_feature_ex(
+    mut state: MsiBState,
+    prod_va: u64,
+    feat_va: u64,
+    mode: u32,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if reserved != 0u32 || (mode != 0u32 && mode != INSTALLMODE_NODETECTION) {
+        return INSTALLSTATE_INVALIDARG
+    }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
+    let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
+    record_feature_use(mut state, prod, feat, mode)
+}
+
+pub fn msi_get_feature_usage(
+    mut state: MsiBState,
+    prod_va: u64,
+    feat_va: u64,
+    count_va: u64,
+    date_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if count_va == 0u64 || date_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INSTALL_FAILURE }
+    let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return ERROR_INSTALL_FAILURE }
+    let (key, _) = match usage_lookup(mut state, prod, feat) {
+        .Ok(v) => move v
+        .Err(st) => {
+            if st == INSTALLSTATE_BADCONFIG { return ERROR_BAD_CONFIGURATION }
+            return ERROR_INSTALL_FAILURE
+        }
+    }
+    let .Some(u) = state.usage.lookup(key) else { return ERROR_INSTALL_FAILURE }
+    if !u.has_date { return ERROR_INSTALL_FAILURE }
+    let _ = wr_u32(count_va, u.count)
+    let _ = wr_u16(date_va, u.date)
+    ERROR_SUCCESS
+}

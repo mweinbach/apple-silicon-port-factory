@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/patch.rs, adapted
+// from Wine 12.0-rc2 dlls/msi/{msi.c,registry.c,action.c} and include/msi.h.
+// Copyright (C) 2002-2005 Mike McCormack and 2004-2005 Aric Stewart for
+// CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Read-only patch registration queries and enumeration
+/// (`MsiGetPatchInfo{,Ex}{A,W}`, `MsiEnumPatches{,Ex}{A,W}`).
+namespace win32_msi_b
+
+priv const PATCHSTATE_APPLIED: u32 = 1u32
+priv const PATCHSTATE_SUPERSEDED: u32 = 2u32
+priv const PATCHSTATE_OBSOLETED: u32 = 4u32
+priv const PATCHSTATE_REGISTERED: u32 = 8u32
+priv const PATCHSTATE_ALL: u32 = 15u32
+
+pub fn scope_open_cached_patch(s: RegScope, patch: str) -> Option<u64> needs { MsiBHost } {
+    reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\${s.sid}\\Patches\\$patch")
+}
+
+pub fn scope_open_patch_assoc(s: RegScope, product: str, patch: str) -> Option<u64> needs { MsiBHost } {
+    reg_user_product_open(s.sid, product, "Patches\\$patch")
+}
+
+priv fn scope_patch_property(s: RegScope, product: str, patch: str, attr: str) -> Result<str, u32> needs { MsiBHost } {
+    let .Some(ph) = scope_open_props(s, product) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    MsiBHost.reg_close_key(ph)
+    let .Some(applied) = scope_open_patch_assoc(s, product, patch) else { return .Err(ERROR_UNKNOWN_PATCH) }
+    if attr == "Transforms" {
+        MsiBHost.reg_close_key(applied)
+        let .Some(prod_k) = scope_open_product(s, product) else { return .Err(ERROR_UNKNOWN_PATCH) }
+        let pk_opt = reg_open_read(prod_k, "Patches")
+        MsiBHost.reg_close_key(prod_k)
+        let .Some(pk) = pk_opt else { return .Err(ERROR_UNKNOWN_PATCH) }
+        let r = key_text(pk, patch)
+        MsiBHost.reg_close_key(pk)
+        return match r {
+            .Ok(v) => .Ok(v ?? "")
+            .Err(e) => .Err(e)
+        }
+    }
+    let .Some(data) = scope_open_cached_patch(s, patch) else {
+        MsiBHost.reg_close_key(applied)
+        return .Err(ERROR_UNKNOWN_PATCH)
+    }
+    let (use_data, vname): (bool, str) = match attr {
+        "LocalPackage" => (true, scope_cache_name(s))
+        "InstallDate" => (false, "Installed")
+        "Uninstallable" => (false, "Uninstallable")
+        "State" => (false, "State")
+        "DisplayName" => (false, "DisplayName")
+        "MoreInfoURL" => (false, "MoreInfoURL")
+        _ => {
+            MsiBHost.reg_close_key(data)
+            MsiBHost.reg_close_key(applied)
+            return .Err(ERROR_UNKNOWN_PROPERTY)
+        }
+    }
+    let target_k = if use_data { data } else { applied }
+    let res: Result<str, u32> = match key_text(target_k, vname) {
+        .Ok(v) => .Ok(v ?? "")
+        .Err(e) => {
+            if e == ERROR_BAD_CONFIGURATION && (vname == "State" || vname == "Uninstallable") {
+                match key_dword(target_k, vname) {
+                    .Ok(.Some(n)) => .Ok(u32_to_dec(n))
+                    .Ok(.None) => .Err(ERROR_BAD_CONFIGURATION)
+                    .Err(de) => .Err(de)
+                }
+            } else {
+                .Err(e)
+            }
+        }
+    }
+    MsiBHost.reg_close_key(data)
+    MsiBHost.reg_close_key(applied)
+    move res
+}
+
+pub fn reg_patch_codes(key_opt: Option<u64>, name: str) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let .Some(key) = key_opt else { return .Ok(Vec.new()) }
+    let .Some(data) = (match key_multi_text(key, name) { .Ok(v) => move v, .Err(e) => return .Err(e) }) else {
+        return .Ok(Vec.new())
+    }
+    if data.len() == 2u64 { return .Ok(Vec.new()) }
+    let out: Vec<str> = Vec.new()
+    let body_len = data.len() - 2u64
+    let start: u64 = 0u64
+    for i in 0u64..=body_len {
+        if i == body_len || data[i] == 0u16 {
+            let seg: Vec<u16> = Vec.with_capacity(i - start)
+            for k in start..i { seg.push(data[k]) }
+            let code = str_to_upper_ascii(utf16_units_to_str_lossy(seg.view_of()))
+            if !is_packed_guid(code) { return .Err(ERROR_BAD_CONFIGURATION) }
+            out.push(move code)
+            start = i + 1u64
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn collect_scope_patches(
+    s: RegScope,
+    code: str,
+    filter: u32,
+    extended: bool,
+) -> Result<Vec<(str, Option<str>)>, u32> needs { MsiBHost } {
+    let published: Option<u64> = if scope_open_product(s, code) is .Some(pk) {
+        let p = reg_open_read(pk, "Patches")
+        MsiBHost.reg_close_key(pk)
+        p
+    } else {
+        .None
+    }
+    let data = reg_user_product_open(s.sid, code, "Patches")
+    let list_res = reg_patch_codes(published, "Patches")
+    let list = match list_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            if published is .Some(h) { MsiBHost.reg_close_key(h) }
+            if data is .Some(h) { MsiBHost.reg_close_key(h) }
+            return .Err(e)
+        }
+    }
+    let pub_count = list.len()
+    if extended {
+        match reg_patch_codes(data, "AllPatches") {
+            .Ok(extra) => {
+                for x in extra { list.push(x.clone()) }
+            }
+            .Err(e) => {
+                if published is .Some(h) { MsiBHost.reg_close_key(h) }
+                if data is .Some(h) { MsiBHost.reg_close_key(h) }
+                return .Err(e)
+            }
+        }
+    }
+    let out: Vec<(str, Option<str>)> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let err: Option<u32> = .None
+    for pos in 0u64..list.len() {
+        let patch = list[pos]
+        let transforms: Option<str> = if published is .Some(pk) {
+            match key_text(pk, patch) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    err = .Some(e)
+                    break
+                }
+            }
+        } else {
+            .None
+        }
+        if (pos < pub_count && transforms.is_none()) || !seen.insert(patch.clone()) {
+            continue
+        }
+        let st: u32 = if scope_open_patch_assoc(s, code, patch) is .Some(ak) {
+            let dres = key_dword(ak, "State")
+            MsiBHost.reg_close_key(ak)
+            match dres {
+                .Ok(.Some(v)) => {
+                    if v == PATCHSTATE_APPLIED || v == PATCHSTATE_SUPERSEDED
+                        || v == PATCHSTATE_OBSOLETED || v == PATCHSTATE_REGISTERED
+                    {
+                        v
+                    } else {
+                        err = .Some(ERROR_BAD_CONFIGURATION)
+                        break
+                    }
+                }
+                .Ok(.None) => {
+                    if s.context == 4u32 { continue }
+                    err = .Some(ERROR_BAD_CONFIGURATION)
+                    break
+                }
+                .Err(e) => {
+                    err = .Some(e)
+                    break
+                }
+            }
+        } else {
+            let has_legacy = pos < pub_count && (s.context != 2u32 || if scope_open_cached_patch(s, patch) is .Some(ch) {
+                MsiBHost.reg_close_key(ch)
+                true
+            } else {
+                false
+            })
+            if has_legacy { PATCHSTATE_APPLIED } else { continue }
+        }
+        if (st & filter) != 0u32 {
+            out.push((patch.clone(), move transforms))
+        }
+    }
+    if published is .Some(h) { MsiBHost.reg_close_key(h) }
+    if data is .Some(h) { MsiBHost.reg_close_key(h) }
+    match err {
+        .Some(e) => .Err(e)
+        .None => .Ok(move out)
+    }
+}
+
+pub fn reg_patch_source_has_client(sid: str, patch: str) -> Result<bool, u32> needs { MsiBHost } {
+    let user: Option<str> = if sid == LOCAL_SYSTEM { .None } else { .Some(sid.clone()) }
+    let ctxs = if sid == LOCAL_SYSTEM { 4u32 } else { 3u32 }
+    let scoped = match collect_scoped_products(.None, user, ctxs) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..scoped.len() {
+        let ps = match collect_scope_patches(scoped[i].0, scoped[i].1, PATCHSTATE_APPLIED, true) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for j in 0u64..ps.len() {
+            if str_eq_ci(ps[j].0, patch) { return .Ok(true) }
+        }
+    }
+    let base = "$INSTALLER_SUBKEY\\UserData\\$sid"
+    if reg_open_read(HKLM, "$base\\Patches\\$patch") is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    if reg_open_read(HKLM, "$base\\Products") is .Some(pk) {
+        let sres = key_packed_subkeys(pk)
+        MsiBHost.reg_close_key(pk)
+        let prods = match sres { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        for i in 0u64..prods.len() {
+            if reg_user_product_open(sid, prods[i], "Patches\\$patch") is .Some(h) {
+                MsiBHost.reg_close_key(h)
+                return .Err(ERROR_BAD_CONFIGURATION)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+pub fn reg_patches_applied_for(product: str, sid: Option<str>, context: u32) -> Result<Vec<(str, str)>, u32> needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let scope = match scope_new(context, sid) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let has_prod = if scope_open_product(scope, code) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        true
+    } else {
+        false
+    }
+    let has_props = if scope_open_props(scope, code) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        true
+    } else {
+        false
+    }
+    if !has_prod && !has_props { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let applied = match collect_scope_patches(scope, code, PATCHSTATE_APPLIED, true) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let result: Vec<(str, str)> = Vec.new()
+    let known: Set<str> = Set.new()
+    for i in 0u64..applied.len() {
+        let p = applied[i].0
+        let _ = known.insert(p.clone())
+        let .Some(ch) = scope_open_cached_patch(scope, p) else { return .Err(ERROR_UNKNOWN_PATCH) }
+        let tres = key_text(ch, scope_cache_name(scope))
+        MsiBHost.reg_close_key(ch)
+        let path_opt = match tres { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        let .Some(path) = path_opt else { return .Err(ERROR_UNKNOWN_PATCH) }
+        if path.is_empty() { return .Err(ERROR_UNKNOWN_PATCH) }
+        let .Some(guid) = unpack_guid(p) else { return .Err(ERROR_BAD_CONFIGURATION) }
+        result.push((move guid, move path))
+    }
+    let data = reg_user_product_open(scope.sid, code, "Patches")
+    if data is .Some(branch) {
+        let sres = key_packed_subkeys(branch)
+        let items = match sres {
+            .Ok(v) => move v
+            .Err(e) => {
+                MsiBHost.reg_close_key(branch)
+                return .Err(e)
+            }
+        }
+        for i in 0u64..items.len() {
+            let p = str_to_upper_ascii(items[i])
+            if !known.insert(p.clone()) { continue }
+            let .Some(ah) = reg_open_read(branch, p) else {
+                MsiBHost.reg_close_key(branch)
+                return .Err(ERROR_BAD_CONFIGURATION)
+            }
+            let dres = key_dword(ah, "State")
+            MsiBHost.reg_close_key(ah)
+            let ok_st = match dres {
+                .Ok(.Some(v)) => v == PATCHSTATE_SUPERSEDED || v == PATCHSTATE_OBSOLETED || v == PATCHSTATE_REGISTERED
+                .Ok(.None) => false
+                .Err(e) => {
+                    MsiBHost.reg_close_key(branch)
+                    return .Err(e)
+                }
+            }
+            if !ok_st {
+                MsiBHost.reg_close_key(branch)
+                return .Err(ERROR_BAD_CONFIGURATION)
+            }
+        }
+    }
+    let published: Option<u64> = if scope_open_product(scope, code) is .Some(pk) {
+        let p = reg_open_read(pk, "Patches")
+        MsiBHost.reg_close_key(pk)
+        p
+    } else {
+        .None
+    }
+    let c1 = reg_patch_codes(data, "AllPatches")
+    let c2 = reg_patch_codes(published, "Patches")
+    if data is .Some(h) { MsiBHost.reg_close_key(h) }
+    if published is .Some(h) { MsiBHost.reg_close_key(h) }
+    match c1 {
+        .Ok(v) => {
+            for i in 0u64..v.len() {
+                if !known.contains(v[i]) { return .Err(ERROR_BAD_CONFIGURATION) }
+            }
+        }
+        .Err(e) => return .Err(e)
+    }
+    match c2 {
+        .Ok(v) => {
+            for i in 0u64..v.len() {
+                if !known.contains(v[i]) { return .Err(ERROR_BAD_CONFIGURATION) }
+            }
+        }
+        .Err(e) => return .Err(e)
+    }
+    .Ok(move result)
+}
+
+pub fn reg_patches_all(product: str) -> Result<Vec<(str, str)>, u32> needs { MsiBHost } {
+    let .Some(prod) = pack_guid(product) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let scoped = match collect_scoped_products(.Some(move prod), .None, ALL_CONTEXTS) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if scoped.is_empty() { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0u64..scoped.len() {
+        let ps = match collect_scope_patches(scoped[i].0, scoped[i].1, PATCHSTATE_APPLIED, true) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for p in ps {
+            if seen.insert(p.0.clone()) {
+                let .Some(id) = unpack_guid(p.0) else { return .Err(ERROR_BAD_CONFIGURATION) }
+                let tr: str = if p.1 is .Some(s) { s.clone() } else { "" }
+                out.push((move id, move tr))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv struct PatchEntry {
+    patch: str
+    product: str
+    context: u32
+    sid: str
+    transforms: Option<str>
+}
+
+priv fn patch_search_find(q: PatchSearch, index: u32, extended: bool) -> Result<PatchEntry, u32> needs { MsiBHost } {
+    let prod_opt: Option<str> = if q.product is .Some(p) { .Some(p.clone()) } else { .None }
+    let sid_opt: Option<str> = if q.sid is .Some(s) { .Some(s.clone()) } else { .None }
+    let scoped = match collect_scoped_products(prod_opt, sid_opt, q.contexts) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let rem = index
+    for i in 0u64..scoped.len() {
+        let ps = match collect_scope_patches(scoped[i].0, scoped[i].1, q.filter, extended) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for p in ps {
+            if rem != 0u32 {
+                rem -= 1u32
+                continue
+            }
+            let .Some(pg) = unpack_guid(p.0) else { return .Err(ERROR_BAD_CONFIGURATION) }
+            let .Some(cg) = unpack_guid(scoped[i].1) else { return .Err(ERROR_BAD_CONFIGURATION) }
+            let u = if scoped[i].0.context == 4u32 { "" } else { scoped[i].0.sid.clone() }
+            return .Ok(PatchEntry {
+                patch: move pg
+                product: move cg
+                context: scoped[i].0.context
+                sid: move u
+                transforms: if p.1 is .Some(s) { .Some(s.clone()) } else { .None }
+            })
+        }
+    }
+    if !extended && scoped.is_empty() {
+        .Err(ERROR_UNKNOWN_PRODUCT)
+    } else {
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+}
+
+priv fn msi_get_patch_info(
+    patch_va: u64,
+    attr_va: u64,
+    out_va: u64,
+    len_va: u64,
+    has_target: bool,
+    prod_va: u64,
+    sid_va: u64,
+    context: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(patch_s) = read_text_opt(patch_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(patch) = pack_guid(patch_s) else { return ERROR_INVALID_PARAMETER }
+    let .Some(attr) = read_text_opt(attr_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let val = if has_target {
+        let .Some(prod_s) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+        let .Some(prod) = pack_guid(prod_s) else { return ERROR_INVALID_PARAMETER }
+        let sid = read_text_opt(sid_va, wide, 512u64)
+        let scope = match scope_new(context, sid) { .Ok(s) => move s, .Err(e) => return e }
+        match scope_patch_property(scope, prod, patch, attr) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+    } else {
+        if attr != "LocalPackage" { return ERROR_UNKNOWN_PROPERTY }
+        let scoped = match collect_scoped_products(.None, .None, ALL_CONTEXTS) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        let found: Option<str> = .None
+        for i in 0u64..scoped.len() {
+            match scope_patch_property(scoped[i].0, scoped[i].1, patch, attr) {
+                .Ok(v) => {
+                    found = .Some(move v)
+                    break
+                }
+                .Err(e) => {
+                    if e != ERROR_UNKNOWN_PRODUCT && e != ERROR_UNKNOWN_PATCH { return e }
+                }
+            }
+        }
+        let .Some(v) = found else { return ERROR_UNKNOWN_PRODUCT }
+        move v
+    }
+    patch_output(val, out_va, len_va, wide, has_target)
+}
+
+pub fn msi_enum_patches(
+    prod_va: u64,
+    index: u32,
+    patch_va: u64,
+    transforms_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if patch_va == 0u64 || transforms_va == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(ps) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(prod) = pack_guid(ps) else { return ERROR_INVALID_PARAMETER }
+    let q = PatchSearch { product: .Some(move prod), sid: .None, contexts: ALL_CONTEXTS, filter: PATCHSTATE_ALL }
+    let entry = match patch_search_find(q, index, false) {
+        .Ok(e) => move e
+        .Err(e) => return e
+    }
+    let .Some(text) = entry.transforms else { return ERROR_BAD_CONFIGURATION }
+    write_fixed_z(patch_va, 39u64, entry.patch, wide)
+    // Preserve caller's input capacity on success; update required count on ERROR_MORE_DATA.
+    let saved_cap = rd_u32(len_va) ?? 0u32
+    let rc = patch_output(text, transforms_va, len_va, wide, false)
+    if rc == ERROR_SUCCESS {
+        let _ = wr_u32(len_va, saved_cap)
+    }
+    rc
+}
+
+pub fn msi_enum_patches_ex(
+    mut state: MsiBState,
+    prod_va: u64,
+    sid_va: u64,
+    contexts: u32,
+    filter: u32,
+    index: u32,
+    patch_va: u64,
+    target_va: u64,
+    target_ctx_va: u64,
+    target_sid_va: u64,
+    sid_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if filter == 0u32 || (filter & (0xFFFF_FFFFu32 ^ PATCHSTATE_ALL)) != 0u32
+        || (target_sid_va != 0u64 && sid_len_va == 0u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let prod_opt: Option<str> = if prod_va != 0u64 {
+        let ps = read_text_opt(prod_va, wide, 256u64) ?? ""
+        let .Some(p) = pack_guid(ps) else { return ERROR_INVALID_PARAMETER }
+        .Some(move p)
+    } else {
+        .None
+    }
+    let sid_opt = read_text_opt(sid_va, wide, 512u64)
+    let query = PatchSearch { product: move prod_opt, sid: move sid_opt, contexts, filter }
+    let tid = MsiBHost.current_thread_id()
+    if index == 0u32 {
+        let _ = state.patch_cursors.remove(tid)
+    } else {
+        let .Some(cur) = state.patch_cursors.remove(tid) else { return ERROR_INVALID_PARAMETER }
+        let match_next = if checked_add32(cur.last_index, 1u32) is .Some(n) { n == index } else { false }
+        let match_probe = cur.probe && cur.last_index == index
+        let ok = eq_patch_search(cur.search, query) && (match_next || match_probe)
+        state.patch_cursors.insert(tid, move cur)
+        if !ok { return ERROR_INVALID_PARAMETER }
+    }
+    let entry = match patch_search_find(query, index, true) {
+        .Ok(e) => move e
+        .Err(e) => {
+            let _ = state.patch_cursors.remove(tid)
+            return e
+        }
+    }
+    if patch_va != 0u64 { write_fixed_z(patch_va, 39u64, entry.patch, wide) }
+    if target_va != 0u64 { write_fixed_z(target_va, 39u64, entry.product, wide) }
+    if target_ctx_va != 0u64 { let _ = wr_u32(target_ctx_va, entry.context) }
+    let rc = patch_output(entry.sid, target_sid_va, sid_len_va, wide, true)
+    if rc != ERROR_SUCCESS { return rc }
+    state.patch_cursors.insert(tid, PatchCursor {
+        search: move query
+        last_index: index
+        probe: target_sid_va == 0u64 && sid_len_va != 0u64
+    })
+    ERROR_SUCCESS
+}

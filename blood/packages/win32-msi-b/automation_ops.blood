@@ -1,0 +1,1220 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/automation/
+// {lists,registry,operations}.rs, adapted from Wine 12.0-rc2 dlls/msi/
+// {automation.c,msiserver.idl,tests/automation.c}.
+// Copyright (C) 2007 Misha Koshelev and Mike McCormack for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `StringList` + `IEnumVARIANT`, `Installer.RegistryValue` / `Environment`,
+/// and `Installer` / `Session` / `Database` / `View` / `Record` / `Summary`
+/// Automation dispatch operations.
+namespace win32_msi_b
+
+// ---------------------------------------------------------------------------
+// `IEnumVARIANT` (7 vtable slots at `COM_VTABLE_BASE + (7..14) * 16`)
+// ---------------------------------------------------------------------------
+
+priv fn auto_enum_new(mut state: MsiBState, list_va: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_com_vtables(mut state) { return 0u64 }
+    let va = heap_alloc_raw(mut state, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    let _ = auto_obj_add_ref(mut state, list_va)
+    let _ = wr_u64(va, state.vt_enum)
+    state.auto_enums.insert(va, AutoEnum { list_va, pos, refs: 1u32 })
+    va
+}
+
+pub fn auto_enum_add_ref(mut state: MsiBState, this_va: u64) -> u32 {
+    let .Some(e) = state.auto_enums.remove(this_va) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.auto_enums.insert(this_va, move e)
+    next
+}
+
+pub fn auto_enum_release(mut state: MsiBState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let .Some(e) = state.auto_enums.remove(this_va) else { return 0u32 }
+    if e.refs > 1u32 {
+        let next = e.refs - 1u32
+        e.refs = next
+        state.auto_enums.insert(this_va, move e)
+        return next
+    }
+    let lv = e.list_va
+    heap_free_raw(mut state, this_va)
+    if lv != 0u64 { let _ = auto_obj_release(mut state, lv) }
+    0u32
+}
+
+pub fn auto_enum_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if auto_check(out_va, 1u64, 8u64, true) != S_OK { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if auto_check(riid_va, 1u64, 16u64, false) != S_OK { return E_POINTER }
+    if !state.auto_enums.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ENUM_VARIANT {
+        let _ = auto_enum_add_ref(mut state, this_va)
+        let _ = wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+pub fn auto_enum_next(mut state: MsiBState, this_va: u64, count: u32, out_va: u64, fetched_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if !state.auto_enums.contains(this_va) { return E_INVALIDARG }
+    if fetched_va != 0u64 {
+        if auto_check(fetched_va, 1u64, 4u64, true) != S_OK { return E_POINTER }
+        let _ = wr_u32(fetched_va, 0u32)
+    }
+    let cnt = count.to_u64()
+    if cnt > 0u64 && auto_check(out_va, cnt, 24u64, true) != S_OK { return E_POINTER }
+    let .Some(en) = state.auto_enums.remove(this_va) else { return E_INVALIDARG }
+    let items: Vec<str> = if state.auto_objects.get_view(en.list_va) is .Some(obj) {
+        let v: Vec<str> = Vec.with_capacity(obj.entries.len())
+        for i in 0u64..obj.entries.len() { v.push(obj.entries[i].clone()) }
+        move v
+    } else {
+        Vec.new()
+    }
+    let rem = sat_sub64(items.len(), en.pos)
+    let n = std.num.min(cnt, rem)
+    for i in 0u64..n {
+        let u = str_to_utf16_units(items[en.pos + i])
+        let hr = auto_output_store(mut state, .Text(move u), out_va + i * 24u64)
+        if hr != S_OK {
+            for k in 0u64..i { MsiBHost.variant_clear(out_va + k * 24u64) }
+            state.auto_enums.insert(this_va, move en)
+            return hr
+        }
+    }
+    en.pos += n
+    state.auto_enums.insert(this_va, move en)
+    if fetched_va != 0u64 { let _ = wr_u32(fetched_va, n.to_u32()) }
+    if n == cnt { S_OK } else { S_FALSE }
+}
+
+pub fn auto_enum_skip(mut state: MsiBState, this_va: u64, count: u32) -> i32 {
+    let .Some(en) = state.auto_enums.remove(this_va) else { return E_INVALIDARG }
+    let len: u64 = if state.auto_objects.get_view(en.list_va) is .Some(o) { o.entries.len() } else { 0u64 }
+    let n = std.num.min(count.to_u64(), sat_sub64(len, en.pos))
+    en.pos += n
+    state.auto_enums.insert(this_va, move en)
+    if n == count.to_u64() { S_OK } else { S_FALSE }
+}
+
+pub fn auto_enum_reset(mut state: MsiBState, this_va: u64) -> i32 {
+    let .Some(en) = state.auto_enums.remove(this_va) else { return E_INVALIDARG }
+    en.pos = 0u64
+    state.auto_enums.insert(this_va, move en)
+    S_OK
+}
+
+pub fn auto_enum_clone(mut state: MsiBState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if auto_check(out_va, 1u64, 8u64, true) != S_OK { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let info: Option<(u64, u64)> = if state.auto_enums.get_view(this_va) is .Some(e) { .Some((e.list_va, e.pos)) } else { .None }
+    let .Some((lv, pos)) = info else { return E_INVALIDARG }
+    let dup = auto_enum_new(mut state, lv, pos)
+    if dup == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(out_va, dup)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `automation/lists.rs` & `automation/registry.rs`
+// ---------------------------------------------------------------------------
+
+priv fn auto_lists_lookup(mut state: MsiBState, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 23i32 || id == 33i32 || id == 34i32 || id == 36i32 || id == 39i32 {
+        let group = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let pairs_r = if id == 23i32 || id == 36i32 {
+            reg_features_all(group)
+        } else if id == 33i32 || id == 34i32 {
+            reg_qualifiers_all(group)
+        } else {
+            reg_patches_all(group)
+        }
+        let pairs = match pairs_r { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+        if id == 23i32 || id == 33i32 {
+            let key = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+            for i in 0u64..pairs.len() {
+                if str_eq_ci(pairs[i].0, key) {
+                    return .Ok(.Text(str_to_utf16_units(pairs[i].1)))
+                }
+            }
+            return .Err(DISP_E_EXCEPTION)
+        }
+        let out: Vec<str> = Vec.with_capacity(pairs.len())
+        for i in 0u64..pairs.len() { out.push(pairs[i].0.clone()) }
+        let va = auto_alloc_entries(mut state, .StringList, 0u32, 0u64, move out)
+        return if va == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Object(va)) }
+    }
+    let entries: Vec<str> = if id == 35i32 {
+        let prods = match reg_products(.None, .None, ALL_CONTEXTS) { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+        let seen: Set<str> = Set.new()
+        let v: Vec<str> = Vec.new()
+        for p in prods { if seen.insert(p.0.clone()) { v.push(p.0.clone()) } }
+        move v
+    } else if id == 37i32 {
+        match reg_component_codes(.None) { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+    } else if id == 38i32 {
+        let c = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        match reg_component_codes(.Some(move c)) { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+    } else if id == 40i32 {
+        let u = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        match reg_related_products(u) { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+    } else {
+        return .Err(DISP_E_MEMBERNOTFOUND)
+    }
+    let va = auto_alloc_entries(mut state, .StringList, 0u32, 0u64, move entries)
+    if va == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Object(va)) }
+}
+
+priv fn auto_list_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == -4i32 {
+        let ev = auto_enum_new(mut state, this_va, 0u64)
+        return if ev == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Enumerator(ev)) }
+    }
+    if id == 0i32 {
+        let idx_i = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if idx_i < 0i32 { return .Err(DISP_E_BADINDEX) }
+        let idx = idx_i.to_u64()
+        let .Some(obj) = state.auto_objects.get_view(this_va) else { return .Err(DISP_E_BADINDEX) }
+        if idx >= obj.entries.len() { return .Err(DISP_E_BADINDEX) }
+        return .Ok(.Text(str_to_utf16_units(obj.entries[idx])))
+    }
+    if id == 1i32 {
+        let .Some(obj) = state.auto_objects.get_view(this_va) else { return .Err(E_OUTOFMEMORY) }
+        if obj.entries.len() > std.i32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+        return .Ok(.Number(obj.entries.len().to_i32()))
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_env(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let name = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+    if name.is_empty() || str_contains_byte(name, 61u8) { return .Err(DISP_E_EXCEPTION) }
+    if args.put {
+        let val = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        if !MsiBHost.set_env(name, val) { return .Err(DISP_E_EXCEPTION) }
+        .Ok(.Void)
+    } else {
+        let val = MsiBHost.get_env(name) ?? ""
+        .Ok(.Text(str_to_utf16_units(val)))
+    }
+}
+
+priv fn auto_decode_reg_value(kind: u32, bytes: [u8]) -> Result<AutoOutput, i32> needs { MsiBHost } {
+    if kind == REG_NONE { return .Ok(.Void) }
+    if (kind == REG_SZ || kind == REG_EXPAND_SZ || kind == REG_MULTI_SZ) && (bytes.len() % 2u64) == 0u64 {
+        let .Some(units) = le_bytes_to_u16_units(bytes) else { return .Err(DISP_E_BADINDEX) }
+        while units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+            let _ = units.try_pop()
+        }
+        if kind == REG_MULTI_SZ {
+            for i in 0u64..units.len() {
+                if units[i] == 0u16 { units[i] = 10u16 }
+            }
+        }
+        if kind == REG_EXPAND_SZ {
+            if units.len() >= 32_767u64 { return .Err(DISP_E_BADINDEX) }
+            for i in 0u64..units.len() { if units[i] == 0u16 { return .Err(DISP_E_BADINDEX) } }
+            let .Some(s) = utf16_units_to_str(units.view_of()) else { return .Err(DISP_E_BADINDEX) }
+            let .Some(exp) = MsiBHost.expand_env(s) else { return .Err(DISP_E_BADINDEX) }
+            let eu = str_to_utf16_units(exp)
+            if eu.len() >= 32_767u64 { return .Err(DISP_E_BADINDEX) }
+            return .Ok(.Text(move eu))
+        }
+        return .Ok(.Text(move units))
+    }
+    if kind == REG_DWORD {
+        if bytes.len() != 4u64 { return .Err(DISP_E_BADINDEX) }
+        let v = slice_u32_le(bytes, 0u64) ?? 0u32
+        return .Ok(.Number(v.cast_signed()))
+    }
+    if kind == REG_BINARY { return .Ok(.Text(str_to_utf16_units("(REG_BINARY)"))) }
+    if kind == REG_QWORD { return .Ok(.Text(str_to_utf16_units("(REG_??)"))) }
+    .Err(DISP_E_BADINDEX)
+}
+
+priv fn auto_reg_read(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if args_vt(args, 0u64) == VT_BSTR { return .Err(DISP_E_BADINDEX) }
+    let raw_root = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
+    let root: u64 = if raw_root <= 6u32 { (raw_root | 0x8000_0000u32).to_u64() }
+        else if raw_root >= 0x8000_0000u32 && raw_root <= 0x8000_0006u32 { raw_root.to_u64() }
+        else { return .Err(DISP_E_BADINDEX) }
+    let subkey = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+    let kh = match MsiBHost.reg_open_key(root, subkey, 0x20019u32) {
+        .Ok(h) => h
+        .Err(_) => {
+            if args_vt(args, 2u64) == VT_EMPTY { return .Ok(.Bool(false)) }
+            return .Err(DISP_E_BADINDEX)
+        }
+    }
+    let vt2 = args_vt(args, 2u64)
+    if vt2 == VT_EMPTY {
+        MsiBHost.reg_close_key(kh)
+        return .Ok(.Bool(true))
+    }
+    if vt2 == VT_BSTR {
+        let vname = match args_text_str(mut state, args, 2u64) {
+            .Ok(s) => move s
+            .Err(hr) => { MsiBHost.reg_close_key(kh); return .Err(hr) }
+        }
+        let q = MsiBHost.reg_query_value(kh, vname)
+        MsiBHost.reg_close_key(kh)
+        return match q {
+            .Ok { kind, data } => {
+                if data.len() > 16u64 * 1024u64 * 1024u64 { .Err(E_OUTOFMEMORY) }
+                else { auto_decode_reg_value(kind, data.view_of()) }
+            }
+            .Err(_) => .Err(DISP_E_BADINDEX)
+        }
+    }
+    let sel = match args_int(mut state, args, 2u64) {
+        .Ok(v) => v
+        .Err(hr) => { MsiBHost.reg_close_key(kh); return .Err(hr) }
+    }
+    let res: Result<AutoOutput, i32> = if sel > 0i32 {
+        match MsiBHost.reg_enum_value(kh, (sel - 1i32).cast_unsigned()) {
+            .Ok(s) => if str_utf16_len(s) < 32_768u64 { .Ok(.Text(str_to_utf16_units(s))) } else { .Err(DISP_E_BADINDEX) }
+            .Err(e) => if e == ERROR_NO_MORE_ITEMS { .Ok(.Void) } else { .Err(DISP_E_BADINDEX) }
+        }
+    } else if sel < 0i32 {
+        match MsiBHost.reg_enum_key(kh, if sel == std.i32.MIN { 0x7FFF_FFFFu32 } else { (0i32 - sel - 1i32).cast_unsigned() }) {
+            .Ok(s) => if str_utf16_len(s) < 32_768u64 { .Ok(.Text(str_to_utf16_units(s))) } else { .Err(DISP_E_BADINDEX) }
+            .Err(e) => if e == ERROR_NO_MORE_ITEMS { .Ok(.Void) } else { .Err(DISP_E_BADINDEX) }
+        }
+    } else {
+        let info = MsiBHost.reg_query_info(kh)
+        if info.ok && str_utf16_len(info.class_name) < 32_768u64 { .Ok(.Text(str_to_utf16_units(info.class_name))) }
+        else { .Err(DISP_E_BADINDEX) }
+    }
+    MsiBHost.reg_close_key(kh)
+    move res
+}
+
+// ---------------------------------------------------------------------------
+// `automation/operations.rs`
+// ---------------------------------------------------------------------------
+
+priv fn auto_ok(status: u32) -> Result<(), i32> {
+    if status == ERROR_SUCCESS { .Ok(()) } else { .Err(DISP_E_EXCEPTION) }
+}
+
+priv fn auto_done(status: u32) -> Result<AutoOutput, i32> {
+    if status == ERROR_SUCCESS { .Ok(.Void) } else { .Err(DISP_E_EXCEPTION) }
+}
+
+priv fn auto_wrap_obj(mut state: MsiBState, kind: AutoKind, h: u32) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys } {
+    if h == 0u32 { return .Err(DISP_E_EXCEPTION) }
+    let va = auto_alloc(mut state, kind, h, 0u64)
+    if va == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Object(va)) }
+}
+
+priv fn auto_action_code(status: u32) -> Result<AutoOutput, i32> {
+    let r = match status {
+        1626u32 => 0i32
+        0u32 => 1i32
+        1602u32 => 2i32
+        1603u32 => 3i32
+        1604u32 => 4i32
+        234u32 => 5i32
+        1609u32 => 6i32
+        13u32 => 7i32
+        _ => return .Err(DISP_E_EXCEPTION)
+    }
+    .Ok(.Number(r))
+}
+
+priv fn host_call_u32(name: str, args: [u64]) -> Result<u32, i32> needs { MsiBHost } {
+    match MsiBHost.msi_call_export(name, args) {
+        .Some(v) => .Ok(low_u32(v))
+        .None => .Err(DISP_E_EXCEPTION)
+    }
+}
+
+/// Invoke an MSI wide string getter via `MsiBHost.msi_call_export`, placing `(buf_va, len_va)` at the last two positions.
+priv fn host_call_wstr(mut state: MsiBState, name: str, prefix: [u64]) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let cap: u64 = 128u64
+    let buf_va = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+    if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let len_va = buf_va + cap * 2u64
+    let _ = wr_u32(len_va, cap.to_u32())
+    let call_args: Vec<u64> = Vec.with_capacity(prefix.len() + 2u64)
+    for i in 0u64..prefix.len() { call_args.push(prefix[i]) }
+    call_args.push(buf_va)
+    call_args.push(len_va)
+    let st = match host_call_u32(name, call_args.view_of()) {
+        .Ok(v) => v
+        .Err(hr) => { heap_free_raw(mut state, buf_va); return .Err(hr) }
+    }
+    if st == ERROR_MORE_DATA {
+        let need = (rd_u32(len_va) ?? 0u32).to_u64() + 1u64
+        heap_free_raw(mut state, buf_va)
+        if need > 16u64 * 1024u64 * 1024u64 { return .Err(E_OUTOFMEMORY) }
+        cap = need
+        buf_va = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+        if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        len_va = buf_va + cap * 2u64
+        let _ = wr_u32(len_va, cap.to_u32())
+        call_args[prefix.len()] = buf_va
+        call_args[prefix.len() + 1u64] = len_va
+        st = match host_call_u32(name, call_args.view_of()) {
+            .Ok(v) => v
+            .Err(hr) => { heap_free_raw(mut state, buf_va); return .Err(hr) }
+        }
+    }
+    let out_n = (rd_u32(len_va) ?? 0u32).to_u64()
+    if st != ERROR_SUCCESS || out_n >= cap {
+        heap_free_raw(mut state, buf_va)
+        return .Err(DISP_E_EXCEPTION)
+    }
+    let units: Vec<u16> = Vec.with_capacity(out_n)
+    for i in 0u64..out_n { units.push(rd_u16(buf_va + i * 2u64) ?? 0u16) }
+    heap_free_raw(mut state, buf_va)
+    .Ok(.Text(move units))
+}
+
+priv fn auto_open_summary(mut state: MsiBState, db_h: u32, file_va: u64, count_i: i32) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if count_i < 0i32 { return .Err(DISP_E_EXCEPTION) }
+    let out_va = heap_alloc_raw(mut state, 4u64, true)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let ca: [u64; 4] = [db_h.to_u64(), file_va, count_i.to_u64(), out_va]
+    let st = host_call_u32("MsiGetSummaryInformationW", ca)
+    let si = rd_u32(out_va) ?? 0u32
+    heap_free_raw(mut state, out_va)
+    if st is .Err(hr) { return .Err(hr) }
+    let rc = st.ok() ?? ERROR_FUNCTION_FAILED
+    if auto_ok(rc) is .Err(hr) { return .Err(hr) }
+    auto_wrap_obj(mut state, .Summary, si)
+}
+
+priv fn auto_installer(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 1i32 {
+        let n = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let ca: [u64; 1] = [n.cast_unsigned().to_u64()]
+        let h = match host_call_u32("MsiCreateRecord", ca) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return auto_wrap_obj(mut state, .Record, h)
+    }
+    if id == 2i32 || id == 3i32 {
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let st_r: Result<u32, i32> = if id == 2i32 {
+            let vt0 = args_vt(args, 0u64)
+            let p_u: Vec<u16> = if vt0 == VT_BSTR {
+                match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => { heap_free_raw(mut state, out_va); return .Err(hr) } }
+            } else if vt0 == VT_DISPATCH {
+                let dh = match args_handle(state, args, 0u64, .Database, false) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, out_va); return .Err(hr) } }
+                str_to_utf16_units("#${u32_to_dec(dh)}")
+            } else {
+                heap_free_raw(mut state, out_va)
+                return .Err(args_mismatch(args, 0u64))
+            }
+            let opts = match args_opt_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, out_va); return .Err(hr) } }
+            let p_va = alloc_scratch_wide_z(mut state, p_u.view_of())
+            if p_va == 0u64 { heap_free_raw(mut state, out_va); return .Err(E_OUTOFMEMORY) }
+            let ca: [u64; 3] = [p_va, opts.cast_unsigned().to_u64(), out_va]
+            let r = host_call_u32("MsiOpenPackageExW", ca)
+            heap_free_raw(mut state, p_va)
+            r
+        } else {
+            let p_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => { heap_free_raw(mut state, out_va); return .Err(hr) } }
+            let p_va = alloc_scratch_wide_z(mut state, p_u.view_of())
+            if p_va == 0u64 { heap_free_raw(mut state, out_va); return .Err(E_OUTOFMEMORY) }
+            let ca: [u64; 2] = [p_va, out_va]
+            let r = host_call_u32("MsiOpenProductW", ca)
+            heap_free_raw(mut state, p_va)
+            r
+        }
+        let h = rd_u32(out_va) ?? 0u32
+        heap_free_raw(mut state, out_va)
+        let st = match st_r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        if state.active_auto_session != 0u32 {
+            let _ = MsiBHost.msi_close_handle(h)
+            return .Err(DISP_E_EXCEPTION)
+        }
+        state.active_auto_session = h
+        let va = auto_alloc(mut state, .Session, h, this_va)
+        if va == 0u64 {
+            state.active_auto_session = 0u32
+            let _ = MsiBHost.msi_close_handle(h)
+            return .Err(E_OUTOFMEMORY)
+        }
+        return .Ok(.Object(va))
+    }
+    if id == 4i32 {
+        let nm_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let mode_va: u64 = 0u64
+        let free_mode = false
+        if args_vt(args, 1u64) == VT_BSTR {
+            let m_u = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+            mode_va = alloc_scratch_wide_z(mut state, m_u.view_of())
+            if mode_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+            free_mode = true
+        } else {
+            let mi = match args_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+            if mi < 0i32 || mi > 65535i32 { return .Err(DISP_E_EXCEPTION) }
+            mode_va = mi.to_u64()
+        }
+        let nm_va = alloc_scratch_wide_z(mut state, nm_u.view_of())
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if nm_va == 0u64 || out_va == 0u64 {
+            if free_mode { heap_free_raw(mut state, mode_va) }
+            heap_free_raw(mut state, nm_va)
+            heap_free_raw(mut state, out_va)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let ca: [u64; 3] = [nm_va, mode_va, out_va]
+        let st_r = host_call_u32("MsiOpenDatabaseW", ca)
+        let h = rd_u32(out_va) ?? 0u32
+        if free_mode { heap_free_raw(mut state, mode_va) }
+        heap_free_raw(mut state, nm_va)
+        heap_free_raw(mut state, out_va)
+        let st = match st_r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return auto_wrap_obj(mut state, .Database, h)
+    }
+    if id == 5i32 {
+        let p_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let cnt = match args_opt_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let p_va = alloc_scratch_wide_z(mut state, p_u.view_of())
+        if p_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let r = auto_open_summary(mut state, 0u32, p_va, cnt)
+        heap_free_raw(mut state, p_va)
+        return move r
+    }
+    if id == 6i32 {
+        if args.put {
+            let lvl = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
+            if MsiBHost.set_ui_level(lvl) == INSTALLUILEVEL_NOCHANGE { return .Err(DISP_E_EXCEPTION) }
+            return .Ok(.Void)
+        }
+        return .Ok(.Number(MsiBHost.set_ui_level(INSTALLUILEVEL_NOCHANGE).cast_signed()))
+    }
+    if id == 7i32 {
+        let mode_s = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let file_s = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        return auto_done(MsiBHost.msi_enable_log_automation(mode_s, file_s))
+    }
+    if id == 9i32 {
+        let .Some(ver) = MsiBHost.msi_dll_version() else { return .Err(DISP_E_EXCEPTION) }
+        return .Ok(.Text(str_to_utf16_units(ver)))
+    }
+    if id == 10i32 {
+        let ca: Vec<u64> = Vec.new()
+        let h = match host_call_u32("MsiGetLastErrorRecord", ca.view_of()) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return if h == 0u32 { .Ok(.Object(0u64)) } else { auto_wrap_obj(mut state, .Record, h) }
+    }
+    if id == 11i32 { return auto_reg_read(mut state, args) }
+    if id == 12i32 { return auto_env(mut state, args) }
+    if id == 13i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        return .Ok(.Number(MsiBHost.get_file_attributes(p).cast_signed()))
+    }
+    if id == 15i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let .Some(sz) = MsiBHost.get_file_size(p) else { return .Err(DISP_E_EXCEPTION) }
+        if sz > std.i32.MAX.to_u64() { return .Err(DISP_E_EXCEPTION) }
+        return .Ok(.Number(sz.to_i32()))
+    }
+    if id == 16i32 {
+        let f_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let want_lang = if !args_absent(args, 1u64) {
+            match args_bool(mut state, args, 1u64) { .Ok(b) => b, .Err(hr) => return .Err(hr) }
+        } else {
+            false
+        }
+        let f_va = alloc_scratch_wide_z(mut state, f_u.view_of())
+        let cap: u64 = 128u64
+        let buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+        if f_va == 0u64 || buf == 0u64 {
+            heap_free_raw(mut state, f_va)
+            heap_free_raw(mut state, buf)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let lva = buf + cap * 2u64
+        let _ = wr_u32(lva, cap.to_u32())
+        let ca: [u64; 5] = if want_lang { [f_va, 0u64, 0u64, buf, lva] } else { [f_va, buf, lva, 0u64, 0u64] }
+        let st_r = host_call_u32("MsiGetFileVersionW", ca)
+        if st_r is .Ok(ERROR_MORE_DATA) {
+            let need = (rd_u32(lva) ?? 0u32).to_u64() + 1u64
+            heap_free_raw(mut state, buf)
+            if need > 16u64 * 1024u64 * 1024u64 {
+                heap_free_raw(mut state, f_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+            cap = need
+            buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+            if buf == 0u64 {
+                heap_free_raw(mut state, f_va)
+                return .Err(E_OUTOFMEMORY)
+            }
+            lva = buf + cap * 2u64
+            let _ = wr_u32(lva, cap.to_u32())
+            let ca2: [u64; 5] = if want_lang { [f_va, 0u64, 0u64, buf, lva] } else { [f_va, buf, lva, 0u64, 0u64] }
+            st_r = host_call_u32("MsiGetFileVersionW", ca2)
+        }
+        let n = (rd_u32(lva) ?? 0u32).to_u64()
+        let out_r: Result<AutoOutput, i32> = match st_r {
+            .Ok(0u32) => {
+                if n >= cap {
+                    .Err(DISP_E_EXCEPTION)
+                } else {
+                    let u: Vec<u16> = Vec.with_capacity(n)
+                    for i in 0u64..n { u.push(rd_u16(buf + i * 2u64) ?? 0u16) }
+                    .Ok(.Text(move u))
+                }
+            }
+            _ => .Err(DISP_E_EXCEPTION)
+        }
+        heap_free_raw(mut state, f_va)
+        heap_free_raw(mut state, buf)
+        return move out_r
+    }
+    if id == 17i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        return .Ok(.Number(reg_product_state(p)))
+    }
+    if id == 18i32 || id == 41i32 {
+        let c_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let a_u = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let c_va = alloc_scratch_wide_z(mut state, c_u.view_of())
+        let a_va = alloc_scratch_wide_z(mut state, a_u.view_of())
+        if c_va == 0u64 || a_va == 0u64 {
+            heap_free_raw(mut state, c_va)
+            heap_free_raw(mut state, a_va)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let r = if id == 18i32 {
+            let pf: [u64; 2] = [c_va, a_va]
+            host_call_wstr(mut state, "MsiGetProductInfoW", pf)
+        } else {
+            let cap: u64 = 128u64
+            let buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+            let res: Result<AutoOutput, i32> = if buf == 0u64 {
+                .Err(E_OUTOFMEMORY)
+            } else {
+                let lva = buf + cap * 2u64
+                let _ = wr_u32(lva, cap.to_u32())
+                let st = msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
+                if st == ERROR_MORE_DATA {
+                    let need = (rd_u32(lva) ?? 0u32).to_u64() + 1u64
+                    heap_free_raw(mut state, buf)
+                    buf = 0u64
+                    if need <= 16u64 * 1024u64 * 1024u64 {
+                        cap = need
+                        buf = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
+                        if buf != 0u64 {
+                            lva = buf + cap * 2u64
+                            let _ = wr_u32(lva, cap.to_u32())
+                            st = msi_get_patch_info(c_va, a_va, buf, lva, false, 0u64, 0u64, 0u32, true)
+                        }
+                    }
+                }
+                if buf == 0u64 {
+                    .Err(E_OUTOFMEMORY)
+                } else {
+                    let n = (rd_u32(lva) ?? 0u32).to_u64()
+                    if st == ERROR_SUCCESS && n < cap {
+                        let u: Vec<u16> = Vec.with_capacity(n)
+                        for i in 0u64..n { u.push(rd_u16(buf + i * 2u64) ?? 0u16) }
+                        .Ok(.Text(move u))
+                    } else {
+                        .Err(DISP_E_EXCEPTION)
+                    }
+                }
+            }
+            heap_free_raw(mut state, buf)
+            move res
+        }
+        heap_free_raw(mut state, c_va)
+        heap_free_raw(mut state, a_va)
+        return move r
+    }
+    if id == 23i32 || (id >= 33i32 && id <= 40i32) { return auto_lists_lookup(mut state, id, args) }
+    if id == 24i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let f = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let st = match usage_lookup(mut state, p, f) { .Ok((_, v)) => v, .Err(e) => e }
+        return .Ok(.Number(st))
+    }
+    if id == 25i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let f = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let mode = match args_int(mut state, args, 2u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if mode != -2i32 || record_feature_use(mut state, p, f, mode.cast_unsigned()) < 0i32 {
+            return .Err(DISP_E_EXCEPTION)
+        }
+        return .Ok(.Void)
+    }
+    if id == 26i32 || id == 27i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let f = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let (key, _) = match usage_lookup(mut state, p, f) { .Ok(v) => move v, .Err(_) => return .Err(DISP_E_EXCEPTION) }
+        let .Some(u) = state.usage.lookup(key) else { return .Err(DISP_E_EXCEPTION) }
+        if !u.has_date { return .Err(DISP_E_EXCEPTION) }
+        if id == 26i32 { return .Ok(.Number(u.count.cast_signed())) }
+        let .Some(bits) = MsiBHost.dos_date_to_variant_time_bits(u.date) else { return .Err(DISP_E_EXCEPTION) }
+        return .Ok(.DateBits(bits))
+    }
+    if id == 31i32 {
+        let p = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let c = match args_text_str(mut state, args, 1u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        return match reg_component_path(p, c, .None, ALL_CONTEXTS) {
+            .Ok((st, path)) => {
+                if st == INSTALLSTATE_LOCAL || st == INSTALLSTATE_SOURCE { .Ok(.Text(str_to_utf16_units(path))) }
+                else { .Err(DISP_E_EXCEPTION) }
+            }
+            .Err(_) => .Err(DISP_E_EXCEPTION)
+        }
+    }
+    if id == 46i32 || id == 47i32 {
+        let p_u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let p_va = alloc_scratch_wide_z(mut state, p_u.view_of())
+        let buf = heap_alloc_raw(mut state, 256u64, true)
+        if p_va == 0u64 || buf == 0u64 {
+            heap_free_raw(mut state, p_va)
+            heap_free_raw(mut state, buf)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let res: Result<AutoOutput, i32> = if id == 46i32 {
+            let ca: [u64; 4] = [p_va, buf, buf + 80u64, buf + 160u64]
+            let st_r = host_call_u32("MsiGetShortcutTargetW", ca)
+            match st_r {
+                .Ok(0u32) => {
+                    let cr: [u64; 1] = [3u64]
+                    let rh = host_call_u32("MsiCreateRecord", cr).ok() ?? 0u32
+                    if rh == 0u32 {
+                        .Err(DISP_E_EXCEPTION)
+                    } else {
+                        let ok = true
+                        for f in 1u64..4u64 {
+                            let sa: [u64; 3] = [rh.to_u64(), f, buf + (f - 1u64) * 80u64]
+                            if (host_call_u32("MsiRecordSetStringW", sa).ok() ?? 1u32) != 0u32 { ok = false }
+                        }
+                        if ok { auto_wrap_obj(mut state, .Record, rh) } else { let _ = MsiBHost.msi_close_handle(rh); .Err(DISP_E_EXCEPTION) }
+                    }
+                }
+                _ => .Err(DISP_E_EXCEPTION)
+            }
+        } else {
+            let opts = match args_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, p_va); heap_free_raw(mut state, buf); return .Err(hr) } }
+            let _ = wr_u32(buf, 20u32)
+            let ca: [u64; 3] = [p_va, opts.cast_unsigned().to_u64(), buf]
+            match host_call_u32("MsiGetFileHashW", ca) {
+                .Ok(0u32) => {
+                    let cr: [u64; 1] = [4u64]
+                    let rh = host_call_u32("MsiCreateRecord", cr).ok() ?? 0u32
+                    if rh == 0u32 {
+                        .Err(DISP_E_EXCEPTION)
+                    } else {
+                        let ok = true
+                        for f in 1u64..5u64 {
+                            let dw = (rd_u32(buf + f * 4u64) ?? 0u32).to_u64()
+                            let sa: [u64; 3] = [rh.to_u64(), f, dw]
+                            if (host_call_u32("MsiRecordSetInteger", sa).ok() ?? 1u32) != 0u32 { ok = false }
+                        }
+                        if ok { auto_wrap_obj(mut state, .Record, rh) } else { let _ = MsiBHost.msi_close_handle(rh); .Err(DISP_E_EXCEPTION) }
+                    }
+                }
+                _ => .Err(DISP_E_EXCEPTION)
+            }
+        }
+        heap_free_raw(mut state, p_va)
+        heap_free_raw(mut state, buf)
+        return move res
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_record(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 0i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiRecordGetFieldCount", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 1i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+        if args.put {
+            let u = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+            let va = alloc_scratch_wide_z(mut state, u.view_of())
+            if va == 0u64 { return .Err(E_OUTOFMEMORY) }
+            let ca: [u64; 3] = [h.to_u64(), f, va]
+            let r = host_call_u32("MsiRecordSetStringW", ca)
+            heap_free_raw(mut state, va)
+            return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let pf: [u64; 2] = [h.to_u64(), f]
+        return host_call_wstr(mut state, "MsiRecordGetStringW", pf)
+    }
+    if id == 2i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+        if args.put {
+            let v = match args_int(mut state, args, 1u64) { .Ok(x) => x.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+            let ca: [u64; 3] = [h.to_u64(), f, v]
+            return match host_call_u32("MsiRecordSetInteger", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let ca: [u64; 2] = [h.to_u64(), f]
+        return match host_call_u32("MsiRecordGetInteger", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 3i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+        let u = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let va = alloc_scratch_wide_z(mut state, u.view_of())
+        if va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 3] = [h.to_u64(), f, va]
+        let r = host_call_u32("MsiRecordSetStreamW", ca)
+        heap_free_raw(mut state, va)
+        return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 4i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
+        let length = match args_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let fmt = match args_int(mut state, args, 2u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if fmt < 0i32 || fmt > 3i32 || length < 0i32 || (fmt == 0i32 && (length < 1i32 || length > 4i32)) {
+            return .Err(DISP_E_EXCEPTION)
+        }
+        let fc_a: [u64; 1] = [h.to_u64()]
+        let fc = match host_call_u32("MsiRecordGetFieldCount", fc_a) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let in_a: [u64; 2] = [h.to_u64(), f.to_u64()]
+        let is_null = match host_call_u32("MsiRecordIsNull", in_a) { .Ok(v) => v != 0u32, .Err(hr) => return .Err(hr) }
+        if f > fc || is_null { return .Ok(.Void) }
+        let lva = heap_alloc_raw(mut state, 4u64, true)
+        if lva == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let pa: [u64; 4] = [h.to_u64(), f.to_u64(), 0u64, lva]
+        let pst = host_call_u32("MsiRecordReadStream", pa).ok() ?? 1u32
+        let avail = rd_u32(lva) ?? 0u32
+        if pst != 0u32 { heap_free_raw(mut state, lva); return .Err(DISP_E_EXCEPTION) }
+        let n = std.num.min(avail, length.cast_unsigned()).to_u64()
+        if n > 32u64 * 1024u64 * 1024u64 { heap_free_raw(mut state, lva); return .Err(E_OUTOFMEMORY) }
+        let bva = heap_alloc_raw(mut state, n + 1u64, true)
+        if bva == 0u64 { heap_free_raw(mut state, lva); return .Err(E_OUTOFMEMORY) }
+        let _ = wr_u32(lva, n.to_u32())
+        let ra: [u64; 4] = [h.to_u64(), f.to_u64(), bva, lva]
+        let rst = host_call_u32("MsiRecordReadStream", ra).ok() ?? 1u32
+        let got = std.num.min((rd_u32(lva) ?? 0u32).to_u64(), n)
+        let raw = rd_bytes(bva, got) ?? Vec.new()
+        heap_free_raw(mut state, bva)
+        heap_free_raw(mut state, lva)
+        if rst != 0u32 { return .Err(DISP_E_EXCEPTION) }
+        if fmt == 0i32 {
+            let v: u32 = 0u32
+            for i in 0u64..std.num.min(raw.len(), 4u64) { v = v | (raw[i].to_u32() << (i * 8u64).to_u32()) }
+            return .Ok(.Number(v.cast_signed()))
+        }
+        if fmt == 1i32 {
+            let u: Vec<u16> = Vec.with_capacity(raw.len())
+            for i in 0u64..raw.len() { u.push(raw[i].to_u16()) }
+            return .Ok(.Text(move u))
+        }
+        if fmt == 2i32 {
+            let .Some(u) = MsiBHost.mb_to_wide_acp(raw.view_of()) else { return .Err(DISP_E_EXCEPTION) }
+            return .Ok(.Text(move u))
+        }
+        let pairs = raw.len() / 2u64
+        let u: Vec<u16> = Vec.with_capacity(pairs)
+        for i in 0u64..pairs { u.push(slice_u16_le(raw.view_of(), i * 2u64) ?? 0u16) }
+        return .Ok(.Text(move u))
+    }
+    if id == 5i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+        let ca: [u64; 2] = [h.to_u64(), f]
+        return match host_call_u32("MsiRecordDataSize", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 6i32 {
+        let f = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned().to_u64(), .Err(hr) => return .Err(hr) }
+        let ca: [u64; 2] = [h.to_u64(), f]
+        return match host_call_u32("MsiRecordIsNull", ca) { .Ok(v) => .Ok(.Bool(v != 0u32)), .Err(hr) => .Err(hr) }
+    }
+    if id == 7i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiRecordClearData", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 8i32 {
+        let .Some(rec) = MsiBHost.msi_get_record_fields(h) else { return .Err(DISP_E_EXCEPTION) }
+        return match format_msi_record_text(.None, rec.view_of()) {
+            .Ok(s) => .Ok(.Text(str_to_utf16_units(s)))
+            .Err(_) => .Err(DISP_E_EXCEPTION)
+        }
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_database(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 1i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiGetDatabaseState", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 2i32 {
+        let cnt = match args_opt_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return auto_open_summary(mut state, h, 0u64, cnt)
+    }
+    if id == 3i32 || id == 5i32 {
+        let u = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let s_va = alloc_scratch_wide_z(mut state, u.view_of())
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if s_va == 0u64 || out_va == 0u64 { heap_free_raw(mut state, s_va); heap_free_raw(mut state, out_va); return .Err(E_OUTOFMEMORY) }
+        let fn_nm = if id == 3i32 { "MsiDatabaseOpenViewW" } else { "MsiDatabaseGetPrimaryKeysW" }
+        let ca: [u64; 3] = [h.to_u64(), s_va, out_va]
+        let st_r = host_call_u32(fn_nm, ca)
+        let vh = rd_u32(out_va) ?? 0u32
+        heap_free_raw(mut state, s_va)
+        heap_free_raw(mut state, out_va)
+        let st = match st_r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return auto_wrap_obj(mut state, if id == 3i32 { .View } else { .Record }, vh)
+    }
+    if id == 4i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiDatabaseCommit", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 6i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let u1 = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        let v1 = alloc_scratch_wide_z(mut state, u1.view_of())
+        if v0 == 0u64 || v1 == 0u64 { heap_free_raw(mut state, v0); heap_free_raw(mut state, v1); return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 3] = [h.to_u64(), v0, v1]
+        let r = host_call_u32("MsiDatabaseImportW", ca)
+        heap_free_raw(mut state, v0)
+        heap_free_raw(mut state, v1)
+        return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 7i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let u1 = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let u2 = match args_text_units(mut state, args, 2u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        let v1 = alloc_scratch_wide_z(mut state, u1.view_of())
+        let v2 = alloc_scratch_wide_z(mut state, u2.view_of())
+        if v0 == 0u64 || v1 == 0u64 || v2 == 0u64 { heap_free_raw(mut state, v0); heap_free_raw(mut state, v1); heap_free_raw(mut state, v2); return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 4] = [h.to_u64(), v0, v1, v2]
+        let r = host_call_u32("MsiDatabaseExportW", ca)
+        heap_free_raw(mut state, v0)
+        heap_free_raw(mut state, v1)
+        heap_free_raw(mut state, v2)
+        return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 8i32 || id == 9i32 {
+        let other = match args_handle(state, args, 0u64, .Database, false) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let u1 = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v1 = alloc_scratch_wide_z(mut state, u1.view_of())
+        if v1 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let r = if id == 8i32 {
+            let ca: [u64; 3] = [h.to_u64(), other.to_u64(), v1]
+            host_call_u32("MsiDatabaseMergeW", ca)
+        } else {
+            let ca: [u64; 5] = [h.to_u64(), other.to_u64(), v1, 0u64, 0u64]
+            host_call_u32("MsiDatabaseGenerateTransformW", ca)
+        }
+        heap_free_raw(mut state, v1)
+        let st = match r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if id == 8i32 { return auto_done(st) }
+        if st == ERROR_SUCCESS { return .Ok(.Bool(true)) }
+        if st == ERROR_NO_DATA { return .Ok(.Bool(false)) }
+        return .Err(DISP_E_EXCEPTION)
+    }
+    if id == 10i32 || id == 12i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        if v0 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        if id == 10i32 {
+            let cond = match args_opt_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, v0); return .Err(hr) } }
+            let ca: [u64; 3] = [h.to_u64(), v0, cond.cast_unsigned().to_u64()]
+            let r = host_call_u32("MsiDatabaseApplyTransformW", ca)
+            heap_free_raw(mut state, v0)
+            return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let ca: [u64; 2] = [h.to_u64(), v0]
+        let r = host_call_u32("MsiDatabaseIsTablePersistentW", ca)
+        heap_free_raw(mut state, v0)
+        return match r { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 13i32 {
+        let ref_h = match args_handle(state, args, 0u64, .Database, false) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let u1 = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let ec = match args_int(mut state, args, 2u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let val = match args_int(mut state, args, 3u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let v1 = alloc_scratch_wide_z(mut state, u1.view_of())
+        if v1 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 5] = [h.to_u64(), ref_h.to_u64(), v1, ec.cast_unsigned().to_u64(), val.cast_unsigned().to_u64()]
+        let r = host_call_u32("MsiCreateTransformSummaryInfoW", ca)
+        heap_free_raw(mut state, v1)
+        return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_view(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 1i32 {
+        let rh = match args_handle(state, args, 0u64, .Record, true) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let ca: [u64; 2] = [h.to_u64(), rh.to_u64()]
+        return match host_call_u32("MsiViewExecute", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 2i32 || id == 5i32 {
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let st_r = if id == 2i32 {
+            let ca: [u64; 2] = [h.to_u64(), out_va]
+            host_call_u32("MsiViewFetch", ca)
+        } else {
+            let info = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, out_va); return .Err(hr) } }
+            let ca: [u64; 3] = [h.to_u64(), info.cast_unsigned().to_u64(), out_va]
+            host_call_u32("MsiViewGetColumnInfo", ca)
+        }
+        let rh = rd_u32(out_va) ?? 0u32
+        heap_free_raw(mut state, out_va)
+        let st = match st_r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if id == 2i32 && st == ERROR_NO_MORE_ITEMS { return .Ok(.Object(0u64)) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return auto_wrap_obj(mut state, .Record, rh)
+    }
+    if id == 3i32 {
+        let mode = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let rh = match args_handle(state, args, 1u64, .Record, false) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let ca: [u64; 3] = [h.to_u64(), mode.cast_unsigned().to_u64(), rh.to_u64()]
+        return match host_call_u32("MsiViewModify", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 4i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiViewClose", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 6i32 {
+        let .Some(s) = MsiBHost.msi_view_automation_error(h) else { return .Err(DISP_E_EXCEPTION) }
+        return .Ok(.Text(str_to_utf16_units(s)))
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_session(mut state: MsiBState, h: u32, inst_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 1i32 {
+        let _ = auto_obj_add_ref(mut state, inst_va)
+        return .Ok(.Object(inst_va))
+    }
+    if id == 2i32 || id == 21i32 || id == 6i32 || id == 7i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        if v0 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        if args.put && (id == 2i32 || id == 7i32) {
+            let u1 = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => { heap_free_raw(mut state, v0); return .Err(hr) } }
+            let v1 = alloc_scratch_wide_z(mut state, u1.view_of())
+            if v1 == 0u64 { heap_free_raw(mut state, v0); return .Err(E_OUTOFMEMORY) }
+            let fn_nm = if id == 2i32 { "MsiSetPropertyW" } else { "MsiSetTargetPathW" }
+            let ca: [u64; 3] = [h.to_u64(), v0, v1]
+            let r = host_call_u32(fn_nm, ca)
+            heap_free_raw(mut state, v0)
+            heap_free_raw(mut state, v1)
+            return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let fn_nm = if id == 2i32 { "MsiGetPropertyW" }
+            else if id == 21i32 { "MsiGetProductPropertyW" }
+            else if id == 6i32 { "MsiGetSourcePathW" }
+            else { "MsiGetTargetPathW" }
+        let pf: [u64; 2] = [h.to_u64(), v0]
+        let r = host_call_wstr(mut state, fn_nm, pf)
+        heap_free_raw(mut state, v0)
+        return move r
+    }
+    if id == 3i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiGetLanguage", ca) { .Ok(v) => .Ok(.Number((v & 0xFFFFu32).to_i32())), .Err(hr) => .Err(hr) }
+    }
+    if id == 4i32 {
+        let flag = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if args.put {
+            let b = match args_bool(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+            let ca: [u64; 3] = [h.to_u64(), flag.cast_unsigned().to_u64(), if b { 1u64 } else { 0u64 }]
+            return match host_call_u32("MsiSetMode", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let ca: [u64; 2] = [h.to_u64(), flag.cast_unsigned().to_u64()]
+        return match host_call_u32("MsiGetMode", ca) { .Ok(v) => .Ok(.Bool(v != 0u32)), .Err(hr) => .Err(hr) }
+    }
+    if id == 5i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        let dh = match host_call_u32("MsiGetActiveDatabase", ca) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return auto_wrap_obj(mut state, .Database, dh)
+    }
+    if id == 8i32 || id == 9i32 || id == 10i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        if v0 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        if id == 8i32 {
+            let ca: [u64; 2] = [h.to_u64(), v0]
+            let r = host_call_u32("MsiDoActionW", ca)
+            heap_free_raw(mut state, v0)
+            return match r { .Ok(st) => auto_action_code(st), .Err(hr) => .Err(hr) }
+        }
+        if id == 9i32 {
+            let mode = match args_opt_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, v0); return .Err(hr) } }
+            let ca: [u64; 3] = [h.to_u64(), v0, mode.cast_unsigned().to_u64()]
+            let r = host_call_u32("MsiSequenceW", ca)
+            heap_free_raw(mut state, v0)
+            return match r { .Ok(st) => auto_action_code(st), .Err(hr) => .Err(hr) }
+        }
+        let ca: [u64; 2] = [h.to_u64(), v0]
+        let r = host_call_u32("MsiEvaluateConditionW", ca)
+        heap_free_raw(mut state, v0)
+        return match r { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
+    }
+    if id == 11i32 {
+        let rh = match args_handle(state, args, 0u64, .Record, false) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let .Some(rec) = MsiBHost.msi_get_record_fields(rh) else { return .Err(DISP_E_EXCEPTION) }
+        let inst_opt: Option<u32> = if MsiBHost.msi_install_exists(h) { .Some(h) } else { .None }
+        return match format_msi_record_text(inst_opt, rec.view_of()) {
+            .Ok(s) => .Ok(.Text(str_to_utf16_units(s)))
+            .Err(_) => .Err(DISP_E_EXCEPTION)
+        }
+    }
+    if id == 13i32 || id == 14i32 || id == 17i32 || id == 18i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        if v0 == 0u64 { return .Err(E_OUTOFMEMORY) }
+        if args.put && (id == 14i32 || id == 18i32) {
+            let st_v = match args_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, v0); return .Err(hr) } }
+            let fn_nm = if id == 14i32 { "MsiSetFeatureStateW" } else { "MsiSetComponentStateW" }
+            let ca: [u64; 3] = [h.to_u64(), v0, st_v.cast_unsigned().to_u64()]
+            let r = host_call_u32(fn_nm, ca)
+            heap_free_raw(mut state, v0)
+            return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+        }
+        let out_va = heap_alloc_raw(mut state, 8u64, true)
+        if out_va == 0u64 { heap_free_raw(mut state, v0); return .Err(E_OUTOFMEMORY) }
+        let fn_nm = if id < 17i32 { "MsiGetFeatureStateW" } else { "MsiGetComponentStateW" }
+        let ca: [u64; 4] = [h.to_u64(), v0, out_va, out_va + 4u64]
+        let r = host_call_u32(fn_nm, ca)
+        let cur = rd_i32(out_va) ?? 0i32
+        let req = rd_i32(out_va + 4u64) ?? 0i32
+        heap_free_raw(mut state, v0)
+        heap_free_raw(mut state, out_va)
+        let st = match r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return .Ok(.Number(if id == 13i32 || id == 17i32 { cur } else { req }))
+    }
+    if id == 15i32 || id == 16i32 {
+        let u0 = match args_text_units(mut state, args, 0u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let v0 = alloc_scratch_wide_z(mut state, u0.view_of())
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if v0 == 0u64 || out_va == 0u64 { heap_free_raw(mut state, v0); heap_free_raw(mut state, out_va); return .Err(E_OUTOFMEMORY) }
+        let r = if id == 15i32 {
+            let ca: [u64; 3] = [h.to_u64(), v0, out_va]
+            host_call_u32("MsiGetFeatureValidStatesW", ca)
+        } else {
+            let ct = match args_int(mut state, args, 1u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, v0); heap_free_raw(mut state, out_va); return .Err(hr) } }
+            let cs = match args_int(mut state, args, 2u64) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, v0); heap_free_raw(mut state, out_va); return .Err(hr) } }
+            let ca: [u64; 5] = [h.to_u64(), v0, ct.cast_unsigned().to_u64(), cs.cast_unsigned().to_u64(), out_va]
+            host_call_u32("MsiGetFeatureCostW", ca)
+        }
+        let val = rd_i32(out_va) ?? 0i32
+        heap_free_raw(mut state, v0)
+        heap_free_raw(mut state, out_va)
+        let st = match r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return .Ok(.Number(val))
+    }
+    if id == 19i32 {
+        let lvl = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let ca: [u64; 2] = [h.to_u64(), lvl.cast_unsigned().to_u64()]
+        return match host_call_u32("MsiSetInstallLevel", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    if id == 20i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiVerifyDiskSpace", ca) {
+            .Ok(0u32) => .Ok(.Bool(true))
+            .Ok(112u32) => .Ok(.Bool(false))
+            _ => .Err(DISP_E_EXCEPTION)
+        }
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+priv fn auto_summary(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if id == 1i32 {
+        let pid = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
+        if args.put {
+            let vt1 = args_vt(args, 1u64)
+            if vt1 == VT_I2 || vt1 == VT_I4 {
+                let v = match args_int(mut state, args, 1u64) { .Ok(x) => x, .Err(hr) => return .Err(hr) }
+                let ca: [u64; 6] = [h.to_u64(), pid.to_u64(), vt1.to_u64(), v.cast_unsigned().to_u64(), 0u64, 0u64]
+                return match host_call_u32("MsiSummaryInfoSetPropertyW", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+            }
+            if vt1 == VT_BSTR {
+                let u = match args_text_units(mut state, args, 1u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+                let va = alloc_scratch_wide_z(mut state, u.view_of())
+                if va == 0u64 { return .Err(E_OUTOFMEMORY) }
+                let ca: [u64; 6] = [h.to_u64(), pid.to_u64(), 30u64, 0u64, 0u64, va]
+                let r = host_call_u32("MsiSummaryInfoSetPropertyW", ca)
+                heap_free_raw(mut state, va)
+                return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+            }
+            if vt1 == VT_DATE {
+                let bits = match args_date_bits(args, 1u64) { .Ok(b) => b, .Err(hr) => return .Err(hr) }
+                let .Some(ft) = MsiBHost.variant_time_bits_to_utc_filetime(bits) else { return .Err(DISP_E_EXCEPTION) }
+                let fva = heap_alloc_raw(mut state, 8u64, true)
+                if fva == 0u64 { return .Err(E_OUTOFMEMORY) }
+                let _ = wr_u64(fva, ft)
+                let ca: [u64; 6] = [h.to_u64(), pid.to_u64(), 64u64, 0u64, fva, 0u64]
+                let r = host_call_u32("MsiSummaryInfoSetPropertyW", ca)
+                heap_free_raw(mut state, fva)
+                return match r { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+            }
+            return .Err(args_mismatch(args, 1u64))
+        }
+        let buf = heap_alloc_raw(mut state, 16u64, true)
+        if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 7] = [h.to_u64(), pid.to_u64(), buf, buf + 4u64, buf + 8u64, 0u64, 0u64]
+        let st_r = host_call_u32("MsiSummaryInfoGetPropertyW", ca)
+        let ty = rd_u32(buf) ?? 0u32
+        let num = rd_i32(buf + 4u64) ?? 0i32
+        let ft = rd_u64(buf + 8u64) ?? 0u64
+        heap_free_raw(mut state, buf)
+        let st = match st_r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        if ty == 0u32 { return .Ok(.Void) }
+        if ty == 2u32 || ty == 3u32 { return .Ok(.Number(num)) }
+        if ty == 30u32 || ty == 31u32 {
+            let pf: [u64; 5] = [h.to_u64(), pid.to_u64(), 0u64, 0u64, 0u64]
+            return host_call_wstr(mut state, "MsiSummaryInfoGetPropertyW", pf)
+        }
+        if ty == 64u32 {
+            let .Some(bits) = MsiBHost.utc_filetime_to_variant_time_bits(ft) else { return .Err(DISP_E_EXCEPTION) }
+            return .Ok(.DateBits(bits))
+        }
+        return .Err(DISP_E_EXCEPTION)
+    }
+    if id == 2i32 {
+        let out_va = heap_alloc_raw(mut state, 4u64, true)
+        if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let ca: [u64; 2] = [h.to_u64(), out_va]
+        let r = host_call_u32("MsiSummaryInfoGetPropertyCount", ca)
+        let cnt = rd_u32(out_va) ?? 0u32
+        heap_free_raw(mut state, out_va)
+        let st = match r { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if auto_ok(st) is .Err(hr) { return .Err(hr) }
+        return .Ok(.Number(cnt.cast_signed()))
+    }
+    if id == 3i32 {
+        let ca: [u64; 1] = [h.to_u64()]
+        return match host_call_u32("MsiSummaryInfoPersist", ca) { .Ok(st) => auto_done(st), .Err(hr) => .Err(hr) }
+    }
+    .Err(DISP_E_MEMBERNOTFOUND)
+}
+
+pub fn auto_ops_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let info: Option<(AutoKind, u32, u64)> = if state.auto_objects.get_view(this_va) is .Some(o) {
+        .Some((o.kind, o.handle, o.installer_va))
+    } else {
+        .None
+    }
+    let .Some((kind, h, inst_va)) = info else { return .Err(E_INVALIDARG) }
+    if h != 0u32 && !MsiBHost.msi_is_handle_valid(h) { return .Err(DISP_E_EXCEPTION) }
+    match kind {
+        .Installer => auto_installer(mut state, this_va, id, args)
+        .Session => auto_session(mut state, h, inst_va, id, args)
+        .Database => auto_database(mut state, h, id, args)
+        .View => auto_view(mut state, h, id, args)
+        .Record => auto_record(mut state, h, id, args)
+        .Summary => auto_summary(mut state, h, id, args)
+        .StringList => auto_list_run(mut state, this_va, id, args)
+    }
+}

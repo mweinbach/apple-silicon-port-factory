@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Native unit & integration tests for `win32_msi_b` (slot 0x59, 113 msi.dll exports).
+
+namespace win32_msi_b
+
+priv const T_PROD_1: str = "{12345678-9ABC-DEF0-1234-56789ABCDEF0}"
+priv const T_PROD_2: str = "{AABBCCDD-EEFF-0011-2233-445566778899}"
+priv const T_COMP_1: str = "{11111111-2222-3333-4444-555555555555}"
+priv const T_COMP_2: str = "{66666666-7777-8888-9999-AAAAAAAAAAAA}"
+priv const T_QUAL_1: str = "{99998888-7777-6666-5555-444433332222}"
+priv const T_PATCH_1: str = "{FEDCBA98-7654-3210-FEDC-BA9876543210}"
+priv const T_SID_1: str = "S-1-5-21-100-200-300-1001"
+priv const T_SID_2: str = "S-1-5-21-100-200-300-2002"
+
+priv fn t_pack(g: str) -> str {
+    let .Some(p) = pack_guid(g) else { assert false; return "" }
+    move p
+}
+
+priv fn t_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn t_push_ndr_wstr(mut b: Vec<u8>, s: str) {
+    let units = str_to_utf16_units(s)
+    let cnt = (units.len() + 1u64).to_u32()
+    t_push_u32(mut b, cnt)
+    t_push_u32(mut b, 0u32)
+    t_push_u32(mut b, cnt)
+    for i in 0u64..units.len() {
+        b.push((units[i] & 0xFFu16).to_u8())
+        b.push((units[i] >> 8u16).to_u8())
+    }
+    b.push(0u8)
+    b.push(0u8)
+    while (b.len() % 4u64) != 0u64 { b.push(0u8) }
+}
+
+priv fn t_push_ndr_astr(mut b: Vec<u8>, s: str) {
+    let cnt = (s.len() + 1u64).to_u32()
+    t_push_u32(mut b, cnt)
+    t_push_u32(mut b, 0u32)
+    t_push_u32(mut b, cnt)
+    for i in 0u64..s.len() { b.push(s.byte(i)) }
+    b.push(0u8)
+    while (b.len() % 4u64) != 0u64 { b.push(0u8) }
+}
+
+test "registration_contract_and_ordinals" {
+    assert DISPATCH_BASE == 0xFFFF_4000_5900_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 113u64
+    assert FIXED_ORDINAL_COUNT == 112u64
+    assert DISPATCH_END == DISPATCH_BASE + 113u64 * 16u64
+    assert COM_VTABLE_BASE == DISPATCH_BASE + 0x0001_0000u64
+    assert COM_VTABLE_COUNT == 14u64
+    assert COM_VTABLE_END < DISPATCH_BAND_END
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert data_exports(st).is_empty()
+        st.destroy()
+        st.destroy() // idempotent
+    }
+
+    // Clean registry receives 113 named + 112 fixed ordinal = 225 direct entries.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
+
+    let inserted = register_exports(mut reg)?
+    assert inserted == 225u64
+    assert register_exports(mut reg)? == 0u64
+
+    let ord_seen: Set<u16> = Set.new()
+    let unnumbered: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(nm) = export_name_by_id(id) else { assert false; return }
+        if i > 0u64 { assert cmp_ascii(EXPORT_NAMES[i - 1u64], nm) < 0i32 }
+        assert export_id_by_name(nm) == .Some(id)
+        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_va_by_id(id) == .Some(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert (reg.resolve_name("msi.dll", nm)?) == .FnPtr(va)
+        match ordinal_for_id(id) {
+            .Some(ord) => {
+                assert ord_seen.insert(ord)
+                assert export_id_by_ordinal(ord) == .Some(id)
+                assert (reg.resolve_ordinal("msi.dll", ord)?) == .FnPtr(va)
+            }
+            .None => {
+                assert nm == "__wine_msi_call_dll_function"
+                unnumbered += 1u64
+            }
+        }
+    }
+    assert unnumbered == 1u64
+    assert ordinal_exports().len() == 112u64
+    assert export_name_by_id(113u32).is_none()
+    assert export_id_by_name("MsiOpenDatabaseW").is_none()
+    assert export_id_by_ordinal(0u16).is_none()
+    assert is_dispatch_va(COM_VTABLE_BASE)
+    assert is_dispatch_va(COM_VTABLE_END - 16u64)
+    assert !is_dispatch_va(COM_VTABLE_END)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    // Preservation of existing concrete FnPtr and upgrade of WineStub/Forward.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export("msi.dll", .Name("MsiFormatRecordW"), .FnPtr(0xFFFF_1234_0000_0000u64))
+    reg2.register_export(
+        "msi.dll",
+        .Name("MsiGetProductCodeW"),
+        .WineStub { module: "msi.dll", key: .Name("MsiGetProductCodeW"), syscall: false },
+    )
+    reg2.register_export("msi.dll", .Ordinal(191u16), .Forward { dll: "other.dll", key: .Name("X") })
+    let ins2 = register_exports(mut reg2)?
+    assert ins2 == 224u64
+    assert (reg2.resolve_name("msi.dll", "MsiFormatRecordW")?) == .FnPtr(0xFFFF_1234_0000_0000u64)
+    let .Some(pc_id) = export_id_by_name("MsiGetProductCodeW") else { assert false; return }
+    assert (reg2.resolve_name("msi.dll", "MsiGetProductCodeW")?) == .FnPtr(DISPATCH_BASE + pc_id.to_u64() * 16u64)
+    let .Some(inv_id) = export_id_by_name("MsiInvalidateFeatureCache") else { assert false; return }
+    assert ordinal_for_id(inv_id) == .Some(191u16)
+    assert (reg2.resolve_ordinal("msi.dll", 191u16)?) == .FnPtr(DISPATCH_BASE + inv_id.to_u64() * 16u64)
+}
+
+test "fail_closed_and_post_destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(0x1000u64)
+        defer t_free(page, 0x1000u64)
+        let st = MsiBState.new()
+        let a0 = Win64Args {}
+        assert dispatch_by_name(mut st, "Migrate10CachedPackagesA", a0) == .Some(0u64)
+        assert dispatch_by_name(mut st, "Migrate10CachedPackagesW", a0) == .Some(0u64)
+        // __wine_msi_call_dll_function with unavailable RPC fails closed (not 0).
+        let guid_va = page + 0x10u64
+        t_wr_guid(guid_va, IID_IUNKNOWN)
+        let a_rpc = Win64Args.from_regs(guid_va, 0u64, 0u64, 0u64, 0u64)
+        let .Some(rpc_rc) = dispatch_by_name(mut st, "__wine_msi_call_dll_function", a_rpc) else { assert false; return }
+        assert rpc_rc != 0u64
+        // MsiGetProductCodeW with unknown component fails closed.
+        let comp_va = page + 0x100u64
+        let out_va = page + 0x200u64
+        t_wr_w(comp_va, T_COMP_1)
+        let a_pc = Win64Args.from_regs(comp_va, out_va, 0u64, 0u64, 0u64)
+        assert dispatch_by_name(mut st, "MsiGetProductCodeW", a_pc) == .Some(ERROR_UNKNOWN_COMPONENT.to_u64())
+        // MsiInvalidateFeatureCache preserves LastError.
+        set_last_error(0xBEEFu32)
+        assert dispatch_by_name(mut st, "MsiInvalidateFeatureCache", a0) == .Some(0u64)
+        assert get_last_error() == 0xBEEFu32
+        // Post-destroy dispatch returns .None for both exports and COM slots.
+        st.destroy()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, a0).is_none()
+        assert dispatch_token(mut st, COM_VTABLE_BASE, a0).is_none()
+        assert dispatch_by_name(mut st, "Migrate10CachedPackagesW", a0).is_none()
+    }
+}
+
+test "pure_codecs_and_parsers" {
+    assert b85_alphabet().len() == 85u64
+    let packed = t_pack(T_PROD_1)
+    assert packed == "87654321CBA90FED21436587A9CBED0F"
+    assert unpack_guid(packed) == .Some(T_PROD_1)
+    assert pack_guid("not-a-guid").is_none()
+    assert unpack_guid("short").is_none()
+
+    // Base-85 MSI descriptor GUID round-trip.
+    let .Some(b85_p) = encode_b85_guid(T_PROD_1) else { assert false; return }
+    assert b85_p.len() == 20u64
+    let b85_u = str_to_utf16_units(b85_p)
+    assert decode_b85_guid(b85_u.view_of()) == .Some(T_PROD_1)
+    let .Some(b85_c) = encode_b85_guid(T_COMP_1) else { assert false; return }
+
+    let desc_full = "${b85_p}MainFeature>${b85_c}"
+    let df_u = str_to_utf16_units(desc_full)
+    let .Ok(pd) = parse_descriptor_raw(df_u.view_of()) else { assert false; return }
+    assert pd.product == T_PROD_1
+    assert utf16_units_to_str(pd.feature.view_of()) == .Some("MainFeature")
+    assert pd.component == T_COMP_1
+    assert !pd.feature_elided
+    assert pd.used == df_u.len()
+
+    let desc_elided = "$b85_p>$b85_c"
+    let de_u = str_to_utf16_units(desc_elided)
+    let .Ok(pe) = parse_descriptor_raw(de_u.view_of()) else { assert false; return }
+    assert pe.feature_elided
+    assert pe.component == T_COMP_1
+    let .Ok(pnc) = parse_descriptor_raw(str_to_utf16_units("$b85_p<").view_of()) else { assert false; return }
+    assert pnc.feature_elided && pnc.component.is_empty() && pnc.used == 21u64
+    assert parse_descriptor_raw(str_to_utf16_units("short").view_of()).is_err()
+
+    assert valid_leaf("app.msi")
+    assert !valid_leaf("")
+    assert !valid_leaf(".")
+    assert !valid_leaf("..")
+    assert !valid_leaf("a\\b")
+    assert !valid_leaf("a/b")
+    assert valid_absolute("C:\\Windows\\Installer\\1.msi")
+    assert !valid_absolute("C:\\")
+    assert !valid_absolute("relative.msi")
+
+    assert parse_msi_version("1.2.3") == .Some([1u16, 2u16, 3u16])
+    assert parse_msi_version("1.2.3.4") == .Some([1u16, 2u16, 3u16])
+    assert parse_msi_version("1.2") == .Some([1u16, 2u16, 0u16])
+    assert parse_msi_version("256.0.0").is_none()
+    assert parse_msi_version("bad").is_none()
+
+    assert dos_date_from_systime(HostSystemTime { year: 2025u16, month: 6u16, day: 15u16 }).is_some()
+    assert dos_date_from_systime(HostSystemTime { year: 1979u16, month: 1u16, day: 1u16 }).is_none()
+
+    assert installer_root_allowed("/var/tmp/drive_c", "/home/tester", "/home/tester/Translator")
+    assert !installer_root_allowed("/", "/home/tester", "/home/tester/Translator")
+    assert !installer_root_allowed("/home", "/home/tester", "/home/tester/Translator")
+    assert !installer_root_allowed("/home/tester/Translator", "/home/tester", "/home/tester/Translator")
+    assert !installer_root_allowed("/home/tester/Translator/sub", "/home/tester", "/home/tester/Translator")
+    assert !installer_root_allowed("/var/tmp/../drive_c", "/home/tester", "/home/tester/Translator")
+
+    // Servicing parsers.
+    let .Ok(l1) = servicing_parse_list("a.msp;b.msp", false) else { assert false; return }
+    assert l1.len() == 2u64 && l1[0u64] == "a.msp" && l1[1u64] == "b.msp"
+    assert servicing_parse_list("a.msp;b.msp", true).is_err()
+    assert servicing_parse_list("", false).is_err()
+    let .Ok(am) = servicing_parse_assignments("FOO=bar BAZ=\"hi there\" EMPTY=") else { assert false; return }
+    assert am.get_cloned("FOO") == .Some("bar")
+    assert am.get_cloned("BAZ") == .Some("hi there")
+    assert am.get_cloned("EMPTY") == .Some("")
+    assert servicing_parse_properties(.Some("PATCH=x.msp"), false).is_err()
+    assert servicing_parse_properties(.Some("REINSTALL=ALL"), false).is_ok()
+
+    // NDR32 remote action decoder.
+    let ndr: Vec<u8> = Vec.new()
+    t_push_u32(mut ndr, 1u32) // non-null action ptr
+    t_push_ndr_wstr(mut ndr, "MyAction")
+    t_push_u32(mut ndr, ACTION_DLL_FILE)
+    t_push_u32(mut ndr, 1u32) // non-null dll ptr
+    t_push_ndr_wstr(mut ndr, "C:\\ca.dll")
+    t_push_u32(mut ndr, 1u32) // non-null proc ptr
+    t_push_ndr_astr(mut ndr, "Entry")
+    t_push_u32(mut ndr, 7u32) // package handle
+    t_push_u32(mut ndr, 0u32) // status ERROR_SUCCESS
+    let .Ok(ra) = decode_remote_action(ndr.view_of()) else { assert false; return }
+    assert ra.name == "MyAction" && ra.dll == "C:\\ca.dll" && ra.procedure == "Entry" && ra.package == 7u32
+    assert decode_remote_action(ndr.view_of()[0u64..ndr.len() - 1u64]).is_err()
+    ndr.push(0u8)
+    assert decode_remote_action(ndr.view_of()).is_err()
+}
+
+test "cache238_fifo_and_invalidation" {
+    provide { port_guest_mem.GuestMemSys } {
+    let st = new()
+    defer st.destroy()
+    let g_reg = st.reg_gen
+    let g_cfg = st.cfg_gen
+    cache_store_if_fresh(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatA", INSTALLSTATE_LOCAL, g_reg, g_cfg)
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "prod", "FEATA") == .Some(INSTALLSTATE_LOCAL)
+    // Mid-flight stale generation must not store.
+    note_msi_registry_write(mut st)
+    cache_store_if_fresh(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatA", INSTALLSTATE_ABSENT, g_reg, g_cfg)
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatA").is_none()
+    // Store after write succeeds; HKCC override does not flush, HKLM does.
+    let g2 = st.reg_gen
+    let c2 = st.cfg_gen
+    cache_store_if_fresh(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatB", INSTALLSTATE_SOURCE, g2, c2)
+    note_msi_registry_override(mut st, 0x8000_0005u64) // HKCC
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatB") == .Some(INSTALLSTATE_SOURCE)
+    note_msi_registry_override(mut st, HKLM)
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "PROD", "FeatB").is_none()
+    // Bounded 4096-byte FIFO eviction (0x4A base + 2*3 = 80B for "F19".."F69" -> 51 entries = 4080B).
+    let g3 = st.reg_gen
+    let c3 = st.cfg_gen
+    for i in 0u64..70u64 {
+        cache_store_if_fresh(mut st, 4u32, LOCAL_SYSTEM, "P", "F$i", INSTALLSTATE_LOCAL, g3, c3)
+    }
+    assert st.cache_entries.len() == 51u64 && st.cache_used_bytes == 4080u64
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "P", "F18").is_none()
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "P", "F19") == .Some(INSTALLSTATE_LOCAL)
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "P", "F69") == .Some(INSTALLSTATE_LOCAL)
+    msi_invalidate_feature_cache(mut st)
+    assert cache_lookup(mut st, 4u32, LOCAL_SYSTEM, "P", "F69").is_none()
+    }
+}
+
+test "format_record_and_unaligned_buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(0x4000u64)
+        defer t_free(page, 0x4000u64)
+        let sh = std.sync.Shared.new_mutex(mock_state_new(0u64, 0u64))
+        let sh_h = sh.share()
+        defer mock_release(move sh)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.valid_installs.insert(10u32)
+            m.install_props.insert("APP", "Demo")
+            m.env.insert("ENVX", "42")
+            m.install_paths.insert("#f1", "C:\\app\\f1.txt")
+            m.records.insert(20u32, [.Str("Hi [1], [02], [APP], [%ENVX], [#f1], [\\[]ok[\\]], {[1]}{[MISSING]}"), .Str("Bob"), .Int(7i32)])
+            m.records.insert(21u32, [.Str("a[~]b")])
+            m.records.insert(22u32, [.Str("[[1]]"), .Str("2"), .Str("nested")])
+        }
+        provide { MockMsiHost(move sh_h) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let stk = page + 0x3800u64
+            // Unaligned odd destination buffer and odd length pointer.
+            let out_va = page + 0x101u64
+            let len_va = page + 0x803u64
+            let _ = wr_u32(len_va, 4u32)
+            let rc_small = t_call(mut st, stk, "MsiFormatRecordW", [10u64, 20u64, out_va, len_va])
+            assert rc_small == ERROR_MORE_DATA.to_u64()
+            let need = rd_u32(len_va) ?? 0u32
+            assert need > 4u32
+            let _ = wr_u32(len_va, need + 1u32)
+            assert t_call(mut st, stk, "MsiFormatRecordW", [10u64, 20u64, out_va, len_va]) == 0u64
+            assert t_rd_w(out_va) == "Hi Bob, 7, Demo, 42, C:\\app\\f1.txt, [ok], Bob"
+            // Nested [[1]] -> nested via ANSI variant.
+            let _ = wr_u32(len_va, 64u32)
+            assert t_call(mut st, stk, "MsiFormatRecordA", [10u64, 22u64, out_va, len_va]) == 0u64
+            assert t_rd_a(out_va) == "nested"
+            // Embedded [~] -> NUL in output.
+            let _ = wr_u32(len_va, 16u32)
+            assert t_call(mut st, stk, "MsiFormatRecordA", [10u64, 21u64, out_va, len_va]) == 0u64
+            assert (rd_u32(len_va) ?? 0u32) == 3u32
+            assert (rd_u8(out_va) ?? 0u8) == 97u8 && (rd_u8(out_va + 1u64) ?? 1u8) == 0u8 && (rd_u8(out_va + 2u64) ?? 0u8) == 98u8
+        }
+    }
+}
+
+test "registration_queries_components_and_sid_change" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(0x8000u64)
+        defer t_free(page, 0x8000u64)
+        let sh = std.sync.Shared.new_mutex(mock_state_new(0u64, 0u64))
+        let sh_h = sh.share()
+        defer mock_release(move sh)
+        let pp1 = t_pack(T_PROD_1)
+        let pc1 = t_pack(T_COMP_1)
+        let pq1 = t_pack(T_QUAL_1)
+        let .Some(b85_p1) = encode_b85_guid(T_PROD_1) else { assert false; return }
+        let .Some(b85_c1) = encode_b85_guid(T_COMP_1) else { assert false; return }
+        // Seed machine-installed product + component + feature + qualifier + permanent component client.
+        mock_touch_key(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1")
+        mock_set_sz(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1", "ProductName", "TestApp")
+        mock_set_dw(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1", "Assignment", 1u32)
+        mock_set_sz(sh, HKLM, "Software\\Classes\\Installer\\Features\\$pp1", "Main", "")
+        mock_set_sz(sh, HKLM, "Software\\Classes\\Installer\\Features\\$pp1", "Sub", "Main")
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\InstallProperties", "LocalPackage", "C:\\Windows\\Installer\\1.msi")
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\Features", "Main", b85_c1)
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\Features", "Sub", "${b85_c1}\u{0002}Main")
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Components\\$pc1", pp1, "C:\\Program Files\\Test\\app.exe")
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Components\\$pc1", "00000000000000000000000000000000", "C:\\perm.dll")
+        mock_set_multi(sh, HKLM, "Software\\Classes\\Installer\\Components\\$pq1", "en-US", ["${b85_p1}Main>$b85_c1"])
+        // Seed user-owned key for SID migration test.
+        mock_touch_key(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$T_SID_1\\Products")
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.existing_files.insert("C:\\PROGRAM FILES\\TEST\\APP.EXE")
+            let _ = m.existing_paths.insert("C:\\PROGRAM FILES\\TEST\\APP.EXE")
+        }
+        provide { MockMsiHost(move sh_h) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let stk = page + 0x7000u64
+            let s1 = page + 0x100u64
+            let s2 = page + 0x300u64
+            let out1 = page + 0x500u64
+            let out2 = page + 0x900u64
+            let dw1 = page + 0xD00u64
+            let dw2 = page + 0xD10u64
+
+            // MsiGetProductCodeW / A
+            t_wr_w(s1, T_COMP_1)
+            assert t_call(mut st, stk, "MsiGetProductCodeW", [s1, out1]) == 0u64
+            assert t_rd_w(out1) == T_PROD_1
+            t_wr_a(s1, T_COMP_1)
+            assert t_call(mut st, stk, "MsiGetProductCodeA", [s1, out1]) == 0u64
+            assert t_rd_a(out1) == T_PROD_1
+
+            // MsiEnumProductsExW
+            let _ = wr_u32(dw2, 64u32)
+            assert t_call(mut st, stk, "MsiEnumProductsExW", [0u64, 0u64, ALL_CONTEXTS.to_u64(), 0u64, out1, dw1, out2, dw2]) == 0u64
+            assert t_rd_w(out1) == T_PROD_1
+            assert (rd_u32(dw1) ?? 0u32) == 4u32
+            assert t_call(mut st, stk, "MsiEnumProductsExW", [0u64, 0u64, ALL_CONTEXTS.to_u64(), 1u64, out1, dw1, out2, dw2]) == ERROR_NO_MORE_ITEMS.to_u64()
+
+            // MsiEnumFeaturesW (sorted: Main, Sub)
+            t_wr_w(s1, T_PROD_1)
+            assert t_call(mut st, stk, "MsiEnumFeaturesW", [s1, 0u64, out1, out2]) == 0u64
+            assert t_rd_w(out1) == "Main" && t_rd_w(out2) == ""
+            assert t_call(mut st, stk, "MsiEnumFeaturesW", [s1, 1u64, out1, out2]) == 0u64
+            assert t_rd_w(out1) == "Sub" && t_rd_w(out2) == "Main"
+            assert t_call(mut st, stk, "MsiEnumFeaturesW", [s1, 2u64, out1, out2]) == ERROR_NO_MORE_ITEMS.to_u64()
+
+            // MsiGetComponentPathExW & MsiLocateComponentW
+            t_wr_w(s1, T_PROD_1)
+            t_wr_w(s2, T_COMP_1)
+            let _ = wr_u32(dw1, 128u32)
+            let cp_st = low_u32(t_call(mut st, stk, "MsiGetComponentPathExW", [s1, s2, 0u64, 4u64, out1, dw1])).cast_signed()
+            assert cp_st == INSTALLSTATE_LOCAL
+            assert t_rd_w(out1) == "C:\\Program Files\\Test\\app.exe"
+            let _ = wr_u32(dw1, 128u32)
+            let lc_st = low_u32(t_call(mut st, stk, "MsiLocateComponentW", [s2, out1, dw1])).cast_signed()
+            assert lc_st == INSTALLSTATE_LOCAL
+
+            // MsiQueryComponentStateW & MsiQueryFeatureStateExW & MsiIsProductElevatedW
+            assert t_call(mut st, stk, "MsiQueryComponentStateW", [s1, 0u64, 4u64, s2, dw1]) == 0u64
+            assert (rd_i32(dw1) ?? 0i32) == INSTALLSTATE_LOCAL
+            t_wr_w(s2, "Main")
+            assert t_call(mut st, stk, "MsiQueryFeatureStateExW", [s1, 0u64, 4u64, s2, dw1]) == 0u64
+            assert (rd_i32(dw1) ?? 0i32) == INSTALLSTATE_LOCAL
+            assert t_call(mut st, stk, "MsiIsProductElevatedW", [s1, dw1]) == 0u64
+            assert (rd_u32(dw1) ?? 0u32) == 1u32
+
+            // MsiUseFeatureW & MsiGetFeatureUsageW
+            let uf = low_u32(t_call(mut st, stk, "MsiUseFeatureW", [s1, s2])).cast_signed()
+            assert uf == INSTALLSTATE_LOCAL
+            assert t_call(mut st, stk, "MsiGetFeatureUsageW", [s1, s2, dw1, dw2]) == 0u64
+            assert (rd_u32(dw1) ?? 0u32) == 1u32 && (rd_u16(dw2) ?? 0u16) != 0u16
+
+            // MsiEnumComponentQualifiersW & MsiProvideQualifiedComponentExW
+            t_wr_w(s1, T_QUAL_1)
+            let _ = wr_u32(dw1, 64u32)
+            let _ = wr_u32(dw2, 64u32)
+            assert t_call(mut st, stk, "MsiEnumComponentQualifiersW", [s1, 0u64, out1, dw1, out2, dw2]) == 0u64
+            assert t_rd_w(out1) == "en-US"
+            t_wr_w(s2, "en-US")
+            let _ = wr_u32(dw1, 128u32)
+            let prc = t_call(mut st, stk, "MsiProvideQualifiedComponentExW", [s1, s2, 0xFFFF_FFFEu64, 0u64, 0u64, 0u64, out1, dw1])
+            assert prc == 0u64 && t_rd_w(out1) == "C:\\Program Files\\Test\\app.exe"
+
+            // MsiEnumComponentsExW & MsiEnumClientsExW (permanent 0000... ignored)
+            let _ = wr_u32(dw2, 64u32)
+            assert t_call(mut st, stk, "MsiEnumComponentsExW", [0u64, 4u64, 0u64, out1, dw1, out2, dw2]) == 0u64
+            assert t_rd_w(out1) == T_COMP_1
+            t_wr_w(s1, T_COMP_1)
+            let _ = wr_u32(dw2, 64u32)
+            assert t_call(mut st, stk, "MsiEnumClientsExW", [s1, 0u64, 4u64, 0u64, out1, dw1, out2, dw2]) == 0u64
+            assert t_rd_w(out1) == T_PROD_1
+            assert t_call(mut st, stk, "MsiEnumClientsExW", [s1, 0u64, 4u64, 1u64, out1, dw1, out2, dw2]) == ERROR_NO_MORE_ITEMS.to_u64()
+            on_thread_exit(mut st, 1u64)
+
+            // MsiCreateAndVerifyInstallerDirectory
+            assert t_call(mut st, stk, "MsiCreateAndVerifyInstallerDirectory", [0u64]) == 0u64
+            assert t_call(mut st, stk, "MsiCreateAndVerifyInstallerDirectory", [1u64]) == ERROR_INVALID_PARAMETER.to_u64()
+
+            // MsiNotifySidChangeW moves UserData\<sid> and preserves LastError.
+            set_last_error(0x1234u32)
+            t_wr_w(s1, T_SID_1)
+            t_wr_w(s2, T_SID_2)
+            assert t_call(mut st, stk, "MsiNotifySidChangeW", [s1, s2]) == 0u64
+            assert get_last_error() == 0x1234u32
+            assert !mock_key_exists(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$T_SID_1")
+            assert mock_key_exists(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$T_SID_2\\Products")
+            purge_user_sid(mut st, T_SID_2)
+        }
+    }
+}
+
+test "source_list_and_patches_and_transactions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(0x8000u64)
+        defer t_free(page, 0x8000u64)
+        let sh = std.sync.Shared.new_mutex(mock_state_new(0u64, 0u64))
+        let sh_h = sh.share()
+        defer mock_release(move sh)
+        let pp1 = t_pack(T_PROD_1)
+        let ppa = t_pack(T_PATCH_1)
+        mock_touch_key(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1")
+        mock_touch_key(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\InstallProperties")
+        mock_set_sz(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1\\SourceList", "PackageName", "app.msi")
+        mock_set_multi(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1\\Patches", "Patches", [ppa.clone()])
+        mock_set_sz(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1\\Patches", ppa, ":t1.mst")
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Patches\\$ppa", "LocalPackage", "C:\\Windows\\Installer\\p.msp")
+        mock_set_dw(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\Patches\\$ppa", "State", 1u32)
+        mock_set_sz(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\Patches\\$ppa", "DisplayName", "Fix1")
+        mock_set_multi(sh, HKLM, "$INSTALLER_SUBKEY\\UserData\\$LOCAL_SYSTEM\\Products\\$pp1\\Patches", "AllPatches", [ppa.clone()])
+
+        provide { MockMsiHost(move sh_h) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let stk = page + 0x7000u64
+            let s1 = page + 0x100u64
+            let s2 = page + 0x300u64
+            let s3 = page + 0x500u64
+            let out1 = page + 0x700u64
+            let out2 = page + 0xB00u64
+            let dw1 = page + 0xF00u64
+            let dw2 = page + 0xF10u64
+            let dw3 = page + 0xF20u64
+
+            // MsiSourceListAddSourceExW / EnumSourcesW / AddMediaDiskW (incl. u32::MAX -> "-1") / ClearSourceW
+            t_wr_w(s1, T_PROD_1)
+            t_wr_w(s2, "C:\\SrcA\\")
+            assert t_call(mut st, stk, "MsiSourceListAddSourceExW", [s1, 0u64, 4u64, 1u64, s2, 0u64]) == 0u64
+            t_wr_w(s2, "C:\\SrcB\\")
+            assert t_call(mut st, stk, "MsiSourceListAddSourceExW", [s1, 0u64, 4u64, 1u64, s2, 1u64]) == 0u64
+            let _ = wr_u32(dw1, 128u32)
+            assert t_call(mut st, stk, "MsiSourceListEnumSourcesW", [s1, 0u64, 4u64, 1u64, 0u64, out1, dw1]) == 0u64
+            assert t_rd_w(out1) == "C:\\SrcB\\"
+            t_wr_w(s2, "DiskOne")
+            t_wr_w(s3, "VOL1")
+            assert t_call(mut st, stk, "MsiSourceListAddMediaDiskW", [s1, 0u64, 4u64, 0u64, 0xFFFF_FFFFu64, s3, s2]) == 0u64
+            assert mock_get_sz(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1\\SourceList\\Media", "-1").is_some()
+            let _ = wr_u32(dw2, 64u32)
+            let _ = wr_u32(dw3, 64u32)
+            assert t_call(mut st, stk, "MsiSourceListEnumMediaDisksW", [s1, 0u64, 4u64, 0u64, 0u64, dw1, out1, dw2, out2, dw3]) == 0u64
+            assert (rd_u32(dw1) ?? 0u32) == 0xFFFF_FFFFu32
+            t_wr_w(s2, "PackageName")
+            let _ = wr_u32(dw1, 64u32)
+            assert t_call(mut st, stk, "MsiSourceListGetInfoW", [s1, 0u64, 4u64, 0u64, s2, out1, dw1]) == 0u64
+            assert t_rd_w(out1) == "app.msi"
+            t_wr_w(s3, "new.msi")
+            assert t_call(mut st, stk, "MsiSourceListSetInfoW", [s1, 0u64, 4u64, 0u64, s2, s3]) == 0u64
+            assert t_call(mut st, stk, "MsiSourceListForceResolutionExW", [s1, 0u64, 4u64, 0u64]) == 0u64
+            assert t_call(mut st, stk, "MsiSourceListClearAllExW", [s1, 0u64, 4u64, 1u64]) == 0u64
+            assert t_call(mut st, stk, "MsiSourceListClearMediaDiskW", [s1, 0u64, 4u64, 0u64, 0xFFFF_FFFFu64]) == 0u64
+
+            // MsiGetPatchInfoW / ExW / MsiEnumPatchesW (preserves capacity on success!) / ExW
+            t_wr_w(s1, T_PATCH_1)
+            t_wr_w(s2, "LocalPackage")
+            let _ = wr_u32(dw1, 128u32)
+            assert t_call(mut st, stk, "MsiGetPatchInfoW", [s1, s2, out1, dw1]) == 0u64
+            assert t_rd_w(out1) == "C:\\Windows\\Installer\\p.msp"
+            t_wr_w(s2, "DisplayName")
+            t_wr_w(s3, T_PROD_1)
+            let _ = wr_u32(dw1, 128u32)
+            assert t_call(mut st, stk, "MsiGetPatchInfoExW", [s1, s3, 0u64, 4u64, s2, out1, dw1]) == 0u64
+            assert t_rd_w(out1) == "Fix1"
+            let _ = wr_u32(dw1, 64u32)
+            assert t_call(mut st, stk, "MsiEnumPatchesW", [s3, 0u64, out1, out2, dw1]) == 0u64
+            assert t_rd_w(out1) == T_PATCH_1 && t_rd_w(out2) == ":t1.mst"
+            assert (rd_u32(dw1) ?? 0u32) == 64u32 // capacity preserved
+            let _ = wr_u32(dw2, 64u32)
+            assert t_call(mut st, stk, "MsiEnumPatchesExW", [s3, 0u64, 4u64, 1u64, 0u64, out1, s1, dw1, out2, dw2]) == 0u64
+            assert t_rd_w(out1) == T_PATCH_1
+
+            // Transaction begin / join / rollback via journal & abandonment via on_close_handle.
+            t_wr_w(s1, "TxOne")
+            let htx_va = page + 0xF40u64
+            let hev_va = page + 0xF50u64
+            assert t_call(mut st, stk, "MsiBeginTransactionW", [s1, 0u64, htx_va, hev_va]) == 0u64
+            let htx = rd_u32(htx_va) ?? 0u32
+            assert htx != 0u32
+            // Second nested transaction is rejected.
+            assert t_call(mut st, stk, "MsiBeginTransactionW", [s1, 0u64, htx_va, hev_va]) != 0u64
+            assert t_call(mut st, stk, "MsiJoinTransaction", [htx.to_u64(), 0u64, hev_va]) == 0u64
+            // Record a journaled registry write and commit with rollback (0 = rollback, 1 = commit).
+            let j = journal_new()
+            assert journal_text(mut j, HKLM, "Software\\TxTest", "Val", "temp") == 0u32
+            let snap = tx_snapshot(st)
+            tx_commit_journal(mut st, move j, move snap.patches, move snap.transforms)
+            assert mock_get_sz(sh, HKLM, "Software\\TxTest", "Val") == .Some("temp")
+            assert t_call(mut st, stk, "MsiEndTransaction", [0u64]) == 0u64
+            assert mock_get_sz(sh, HKLM, "Software\\TxTest", "Val").is_none()
+
+            // Abandonment via on_close_handle.
+            assert t_call(mut st, stk, "MsiBeginTransactionW", [s1, 0u64, htx_va, hev_va]) == 0u64
+            let htx2 = rd_u32(htx_va) ?? 0u32
+            on_close_handle(mut st, htx2)
+            assert st.active_tx.is_none()
+        }
+    }
+}
+
+test "cfb_stored_transform_and_table_detection" {
+    // Build a real MS-CFB patch containing a child transform storage and compressed `_Tables`.
+    let cf = ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())?
+    cf.set_storage_clsid("/", ms_cfb.Uuid.from_bytes_le(CLSID_CFB_PATCH))?
+    cf.create_storage("/T1")?
+    cf.set_storage_clsid("/T1", ms_cfb.Uuid.from_bytes_le(CLSID_CFB_TRANSFORM))?
+    cf.write_new_stream("/T1/Data", [1u8, 2u8, 3u8, 4u8])?
+    // Encode `_Tables` (indices: _=63, T=29, a=36, b=37, l=47, e=40, s=54):
+    // 0x4840, 0x3800 + 63 + 29*64 = 0x3F7F, 0x3800 + 36 + 37*64 = 0x4164,
+    // 0x3800 + 47 + 40*64 = 0x422F, 0x4800 + 54 = 0x4836.
+    let tables_units: [u16; 5] = [0x4840u16, 0x3F7Fu16, 0x4164u16, 0x422Fu16, 0x4836u16]
+    let .Some(tables_name) = utf16_units_to_str(tables_units) else { assert false; return }
+    cf.write_new_stream("/$tables_name", [9u8])?
+    cf.flush()?
+    let bytes = ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move cf))
+
+    assert cfb_has_table_stream(bytes.view_of(), "_Tables")
+    assert !cfb_has_table_stream(bytes.view_of(), "_Columns")
+    let .Ok(mst) = embedded_transform(bytes.view_of(), "T1") else { assert false; return }
+    let mst_cf = ms_cfb.CompoundFile.open(ms_cfb.Slice.new(mst.view_of()))?
+    assert eq_u8_arr16(mst_cf.root_entry().clsid().to_bytes_le(), CLSID_CFB_TRANSFORM)
+    assert (try mst_cf.entry("/Data")).is_ok()
+    assert embedded_transform(bytes.view_of(), "Missing").is_err()
+    assert stored_transform(bytes.view_of(), "T1", CLSID_CFB_DATABASE).is_err()
+}
+
+test "advertise_script_and_automation_com" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(0x1_0000u64)
+        defer t_free(page, 0x1_0000u64)
+        let sh = std.sync.Shared.new_mutex(mock_state_new(page + 0x8000u64, 0x4000u64))
+        let sh_h = sh.share()
+        defer mock_release(move sh)
+        let pp1 = t_pack(T_PROD_1)
+        mock_touch_key(sh, HKLM, "Software\\Classes\\Installer\\Products\\$pp1")
+        mock_set_sz(sh, HKLM, "Software\\Demo", "Greeting", "Hello")
+        std.sync.Shared.with_mutex(sh) { mut m => m.env.insert("FOO_AUTO", "bar") }
+
+        provide { MockMsiHost(move sh_h) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let stk = page + 0xF000u64
+            let s1 = page + 0x100u64
+            t_wr_w(s1, "")
+            assert t_call(mut st, stk, "MsiAdvertiseScriptW", [s1, 0u64, 0u64, 0u64]) != 0u64
+            assert t_call(mut st, stk, "MsiProcessAdvertiseScriptW", [0u64, 0u64, 0u64, 0u64, 0u64]) == ERROR_INVALID_PARAMETER.to_u64()
+            // MsiGetPatchFileListW rejects overlapping output pointers.
+            let p_va = page + 0x200u64
+            let cnt_va = page + 0x300u64
+            t_wr_w(s1, "C:\\a.msi")
+            assert t_call(mut st, stk, "MsiGetPatchFileListW", [s1, s1, cnt_va, cnt_va]) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, stk, "MsiGetPatchFileListW", [s1, 0u64, cnt_va, p_va]) == ERROR_INVALID_PARAMETER.to_u64()
+
+            // Automation Installer COM lifecycle & IDispatch.
+            assert !automation_busy(st)
+            let inst = new_automation_installer(mut st)
+            assert inst != 0u64 && automation_busy(st)
+            let iid_va = page + 0x400u64
+            let ppv_va = page + 0x420u64
+            t_wr_guid(iid_va, IID_IDISPATCH)
+            assert t_com_call(mut st, stk, inst, 0u64, [iid_va, ppv_va]) == 0u64
+            assert (rd_u64(ppv_va) ?? 0u64) == inst
+            assert t_com_call(mut st, stk, inst, 2u64, []) == 1u64 // Release extra ref
+            let tic_va = page + 0x430u64
+            assert t_com_call(mut st, stk, inst, 3u64, [tic_va]) == 0u64
+            assert (rd_u32(tic_va) ?? 1u32) == 0u32
+
+            // GetIDsOfNames("Products") and Invoke -> StringList -> Count & _NewEnum -> IEnumVARIANT.
+            let nm_va = page + 0x500u64
+            let rgsz_va = page + 0x540u64
+            let dispid_va = page + 0x550u64
+            let zero_iid = page + 0x560u64
+            t_wr_w(nm_va, "Products")
+            let _ = wr_u64(rgsz_va, nm_va)
+            assert t_com_call(mut st, stk, inst, 5u64, [zero_iid, rgsz_va, 1u64, 0u64, dispid_va]) == 0u64
+            let dp_products = (rd_i32(dispid_va) ?? 0i32).cast_unsigned().to_u64()
+            let params_va = page + 0x600u64
+            let res_va = page + 0x640u64
+            let _ = wr_u64(params_va, 0u64)
+            let _ = wr_u64(params_va + 8u64, 0u64)
+            let _ = wr_u32(params_va + 16u64, 0u32)
+            let _ = wr_u32(params_va + 20u64, 0u32)
+            assert t_com_call(mut st, stk, inst, 6u64, [dp_products, zero_iid, 0u64, AUTO_GET.to_u64(), params_va, res_va, 0u64, 0u64]) == 0u64
+            assert (rd_u16(res_va) ?? 0u16) == VT_DISPATCH
+            let list_va = rd_u64(res_va + 8u64) ?? 0u64
+            assert list_va != 0u64
+
+            // StringList.Count
+            t_wr_w(nm_va, "Count")
+            assert t_com_call(mut st, stk, list_va, 5u64, [zero_iid, rgsz_va, 1u64, 0u64, dispid_va]) == 0u64
+            let dp_cnt = (rd_i32(dispid_va) ?? 0i32).cast_unsigned().to_u64()
+            assert t_com_call(mut st, stk, list_va, 6u64, [dp_cnt, zero_iid, 0u64, AUTO_GET.to_u64(), params_va, res_va, 0u64, 0u64]) == 0u64
+            assert (rd_u16(res_va) ?? 0u16) == VT_I4 && (rd_i32(res_va + 8u64) ?? 0i32) == 1i32
+
+            // StringList._NewEnum (DISPID_NEWENUM = -4)
+            assert t_com_call(mut st, stk, list_va, 6u64, [0xFFFF_FFFCu64, zero_iid, 0u64, AUTO_GET.to_u64(), params_va, res_va, 0u64, 0u64]) == 0u64
+            assert (rd_u16(res_va) ?? 0u16) == VT_UNKNOWN
+            let enum_va = rd_u64(res_va + 8u64) ?? 0u64
+            assert enum_va != 0u64
+            let elem_va = page + 0x700u64
+            let fetched_va = page + 0x740u64
+            assert t_com_call(mut st, stk, enum_va, 3u64, [1u64, elem_va, fetched_va]) == 0u64
+            assert (rd_u32(fetched_va) ?? 0u32) == 1u32
+            assert (rd_u16(elem_va) ?? 0u16) == VT_BSTR
+            assert t_rd_w(rd_u64(elem_va + 8u64) ?? 0u64) == T_PROD_1
+            assert t_com_call(mut st, stk, enum_va, 3u64, [1u64, elem_va, fetched_va]) == 1u64 // S_FALSE
+            assert t_com_call(mut st, stk, enum_va, 5u64, []) == 0u64 // Reset
+            assert t_com_call(mut st, stk, enum_va, 2u64, []) == 0u64 // Release enum
+            assert t_com_call(mut st, stk, list_va, 2u64, []) == 0u64 // Release list
+            assert t_com_call(mut st, stk, inst, 2u64, []) == 0u64 // Release installer
+            assert !automation_busy(st)
+        }
+    }
+}

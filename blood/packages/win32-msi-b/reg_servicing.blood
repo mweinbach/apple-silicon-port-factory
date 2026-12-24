@@ -1,0 +1,1145 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/
+// {servicing,servicing/{arguments,registry,transform}}.rs, adapted from Wine
+// 12.0-rc2 dlls/msi/{msi.c,action.c,patch.c,tests/patch.c}.
+// Copyright (C) 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, and 2010-2011
+// Hans Leidekker for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Guest-only metadata patch servicing (`MsiApplyPatch{A,W}`,
+/// `MsiApplyMultiplePatches{A,W}`, `MsiRemovePatches{A,W}`), command-line
+/// property parsing, patch registry journaling, MSP projection, and the
+/// `servicing_opened` overlay hook for `MsiOpenProduct`.
+namespace win32_msi_b
+
+priv const SRV_SINGLE_INSTANCE: i32 = 2i32
+
+// ---------------------------------------------------------------------------
+// `servicing/arguments.rs`
+// ---------------------------------------------------------------------------
+
+pub fn servicing_parse_list(raw: str, single: bool) -> Result<Vec<str>, u32> {
+    if raw.is_empty() || (single && str_contains_byte(raw, 59u8)) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let parts = raw.split(";")
+    let out: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        let item = str_trim_spaces(parts[i])
+        if item.is_empty() { return .Err(ERROR_INVALID_NAME) }
+        if out.len() >= MAX_PATCHES { return .Err(ERROR_OUTOFMEMORY) }
+        out.push(move item)
+    }
+    .Ok(move out)
+}
+
+pub fn servicing_parse_assignments(line: str) -> Result<Map<str, str>, u32> {
+    let values: Map<str, str> = Map.new()
+    let pos: u64 = 0u64
+    let n = line.len()
+    while pos < n {
+        while pos < n && is_ascii_ws(line.byte(pos)) { pos += 1u64 }
+        if pos >= n { break }
+        let nb = std.bytes.Bytes.new()
+        while pos < n {
+            let b = line.byte(pos)
+            if b == 95u8 || is_ascii_alnum(b) || b == 46u8 {
+                nb.push_byte(to_upper_ascii_byte(b))
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        let name = (try nb.to_str()).ok() ?? ""
+        if name.is_empty() || name.len() > 72u64 { return .Err(ERROR_INVALID_COMMAND_LINE) }
+        let b0 = name.byte(0u64)
+        if b0 != 95u8 && !is_ascii_upper(b0) { return .Err(ERROR_INVALID_COMMAND_LINE) }
+        while pos < n && is_ascii_ws(line.byte(pos)) { pos += 1u64 }
+        if pos >= n || line.byte(pos) != 61u8 { return .Err(ERROR_INVALID_COMMAND_LINE) }
+        pos += 1u64
+        while pos < n && is_ascii_ws(line.byte(pos)) { pos += 1u64 }
+        let vb = std.bytes.Bytes.new()
+        let quoted = false
+        while pos < n {
+            let dec = std.text.decode_char(line, pos)
+            let b = line.byte(pos)
+            if b == 34u8 {
+                if quoted && pos + 1u64 < n && line.byte(pos + 1u64) == 34u8 {
+                    vb.push_byte(34u8)
+                    pos += 2u64
+                } else {
+                    quoted = !quoted
+                    pos += 1u64
+                }
+            } else if is_ascii_ws(b) && !quoted {
+                pos += 1u64
+                break
+            } else {
+                vb.push_str(line[pos..(pos + dec.len)])
+                pos += dec.len
+            }
+        }
+        if quoted { return .Err(ERROR_INVALID_COMMAND_LINE) }
+        let val = (try vb.to_str()).ok() ?? ""
+        values.insert(move name, move val)
+    }
+    .Ok(move values)
+}
+
+priv fn is_reinstallmode_chars(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let c = to_lower_ascii_byte(s.byte(i))
+        if c != 112u8 && c != 111u8 && c != 101u8 && c != 100u8
+            && c != 99u8 && c != 117u8 && c != 109u8 && c != 115u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_disallowed_patch_prop(k: str) -> bool {
+    match k {
+        "REINSTALL" => true
+        "REINSTALLMODE" => true
+        "REBOOT" => true
+        "PATCH" => true
+        "MSIPATCHREMOVE" => true
+        "TRANSFORMS" => true
+        "ADDLOCAL" => true
+        "ADDSOURCE" => true
+        "ADDDEFAULT" => true
+        "ADVERTISE" => true
+        "REMOVE" => true
+        "ACTION" => true
+        "ALLUSERS" => true
+        "MSIINSTALLPERUSER" => true
+        "TARGETDIR" => true
+        "ROOTDRIVE" => true
+        "INSTALLLEVEL" => true
+        "DISABLEADVTSHORTCUTS" => true
+        _ => false
+    }
+}
+
+pub fn servicing_parse_properties(input: Option<str>, multiple: bool) -> Result<Map<str, str>, u32> {
+    let .Some(line) = input else { return .Ok(Map.new()) }
+    if multiple && str_trim_ascii_ws(line).is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let values = match servicing_parse_assignments(line) { .Ok(m) => move m, .Err(e) => return .Err(e) }
+    if multiple { let _ = values.remove("PATCH") }
+    let ks = values.keys_view()
+    for k in ks {
+        let v = values.get_cloned(k) ?? ""
+        if k == "REINSTALL" && v == "ALL" { continue }
+        if k == "REINSTALLMODE" && is_reinstallmode_chars(v) { continue }
+        if k == "REBOOT" {
+            let vu = str_to_upper_ascii(v)
+            if vu == "R" || vu == "S" || vu == "REALLYSUPPRESS" || vu == "SUPPRESS" { continue }
+        }
+        if is_disallowed_patch_prop(k) { return .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED) }
+    }
+    .Ok(move values)
+}
+
+// ---------------------------------------------------------------------------
+// `servicing/transform.rs`
+// ---------------------------------------------------------------------------
+
+priv struct PatchPkg {
+    id: str
+    products: Vec<str>
+    path: str
+    bytes: Vec<u8>
+    hash: Vec<u8>
+    removable: bool
+    display: Option<str>
+    url: Option<str>
+}
+
+priv fn clone_patch_pkg(p: PatchPkg) -> PatchPkg {
+    let prods: Vec<str> = Vec.with_capacity(p.products.len())
+    for i in 0u64..p.products.len() { prods.push(p.products[i].clone()) }
+    let d: Option<str> = if p.display is .Some(s) { .Some(s.clone()) } else { .None }
+    let u: Option<str> = if p.url is .Some(s) { .Some(s.clone()) } else { .None }
+    PatchPkg {
+        id: p.id.clone()
+        products: move prods
+        path: p.path.clone()
+        bytes: clone_bytes(p.bytes.view_of())
+        hash: clone_bytes(p.hash.view_of())
+        removable: p.removable
+        display: move d
+        url: move u
+    }
+}
+
+priv fn srv_digest(bytes: [u8]) -> Result<Vec<u8>, u32> needs { MsiBHost } {
+    match MsiBHost.sha256(bytes) {
+        .Some(h) => .Ok(move h)
+        .None => .Err(ERROR_PATCH_PACKAGE_UNSUPPORTED)
+    }
+}
+
+priv fn patch_pkg_load(name: str, mut budget: u64) -> Result<PatchPkg, u32> needs { MsiBHost } {
+    let bytes = match package_bytes(name, mut budget, ERROR_PATCH_PACKAGE_OPEN_FAILED) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let (id, products) = match MsiBHost.msi_patch_identity(bytes.view_of()) {
+        .Ok { id, products } => (move id, move products)
+        .Err(e) => return .Err(e)
+    }
+    let meta: Map<str, str> = Map.new()
+    let pdb_id = MsiBHost.msi_db_open_bytes(bytes.view_of(), true)
+    if pdb_id != 0u32 {
+        if MsiBHost.msi_db_has_table(pdb_id, "MsiPatchMetadata", true) {
+            if MsiBHost.msi_db_read_table(pdb_id, "MsiPatchMetadata") is .Some(tbl) {
+                for r in 0u64..tbl.rows.len() {
+                    if tbl_row_text(tbl, r, "Company").is_some() { continue }
+                    let .Some(k) = tbl_row_text(tbl, r, "Property") else {
+                        MsiBHost.msi_db_close(pdb_id)
+                        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+                    }
+                    let .Some(v) = tbl_row_text(tbl, r, "Value") else {
+                        MsiBHost.msi_db_close(pdb_id)
+                        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+                    }
+                    if meta.contains(k) {
+                        MsiBHost.msi_db_close(pdb_id)
+                        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+                    }
+                    meta.insert(move k, move v)
+                }
+            }
+        }
+        MsiBHost.msi_db_close(pdb_id)
+    } else if cfb_has_table_stream(bytes.view_of(), "_Tables") {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let removable = match meta.get_view("AllowRemoval") {
+        .Some(s) => {
+            if s == "1" { true }
+            else if s == "0" { false }
+            else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        }
+        .None => false
+    }
+    let hash = match srv_digest(bytes.view_of()) { .Ok(h) => move h, .Err(e) => return .Err(e) }
+    let display = meta.remove("DisplayName")
+    let url = meta.remove("MoreInfoURL")
+    .Ok(PatchPkg { id: move id, products: move products, path: name.clone(), bytes: move bytes, hash: move hash, removable, display: move display, url: move url })
+}
+
+priv fn srv_edit_mst(db_id: u32, image: [u8]) -> u32 needs { MsiBHost } {
+    let props = match summary_of_bytes(image) { .Ok(m) => move m, .Err(e) => return e }
+    let flags: i32 = match props.get_view(16u32) {
+        .Some(.Int(n)) => {
+            if (n & 0xFFC0i32) != 0i32 { return ERROR_PATCH_PACKAGE_INVALID }
+            n & 0x3Fi32
+        }
+        .None => 0i32
+        _ => return ERROR_PATCH_PACKAGE_INVALID
+    }
+    if MsiBHost.msi_db_apply_embedded(db_id, image, flags | 0x100i32) != ERROR_SUCCESS {
+        return ERROR_PATCH_PACKAGE_INVALID
+    }
+    let .Some(view) = MsiBHost.msi_db_remove_table(db_id, "_TransformView") else {
+        return ERROR_PATCH_PACKAGE_INVALID
+    }
+    for r in 0u64..view.rows.len() {
+        let row = view.rows[r].view_of()
+        if row.len() != 5u64 { return ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        let .Str(table) = row[0u64] else { return ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        let .Str(column) = row[1u64] else { return ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        let .Str(key) = row[2u64] else { return ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        let ok_col = column == "INSERT" || column == "Value" || column == "DELETE"
+        let ok_key = key == "ProductVersion" || key == "PATCHNEWPACKAGECODE"
+            || key == "PATCHNEWSUMMARYCOMMENTS" || key == "PATCHNEWSUMMARYSUBJECT"
+        if table != "Property" || !ok_col || !ok_key {
+            return ERROR_PATCH_PACKAGE_UNSUPPORTED
+        }
+    }
+    if MsiBHost.msi_db_apply_embedded(db_id, image, flags) != ERROR_SUCCESS {
+        return ERROR_PATCH_PACKAGE_INVALID
+    }
+    ERROR_SUCCESS
+}
+
+priv fn srv_project(
+    db_id: u32,
+    packages: [PatchPkg],
+    retained: u64,
+    removing: bool,
+) -> Result<Vec<(u64, str)>, u32> needs { MsiBHost } {
+    if packages.len() > MAX_PATCHES { return .Err(ERROR_OUTOFMEMORY) }
+    if MsiBHost.msi_db_has_table(db_id, "_TransformView", true) { return .Err(ERROR_BAD_CONFIGURATION) }
+    let inputs: Vec<Vec<u8>> = Vec.with_capacity(packages.len())
+    for i in 0u64..packages.len() { inputs.push(clone_bytes(packages[i].bytes.view_of())) }
+    let order = match MsiBHost.msi_patch_plan(db_id, inputs) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if order.len() < retained { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+    for pos in 0u64..retained {
+        if order[pos].0 != pos { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+    }
+    if removing && order.len() != packages.len() { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+    if order.is_empty() { return .Ok(move order) }
+    MsiBHost.msi_db_set_read_only(db_id, false)
+    for oi in 0u64..order.len() {
+        let idx = order[oi].0
+        let nm = order[oi].1
+        if idx >= packages.len() { return .Err(ERROR_PATCH_NO_SEQUENCE) }
+        let pkg = packages[idx]
+        let vrc = verify_patch_pair(pkg.bytes.view_of(), nm, .Some(pkg.id.clone()))
+        if vrc != ERROR_SUCCESS { return .Err(vrc) }
+        let subs: Vec<str> = Vec.new()
+        subs.push(nm.clone())
+        subs.push("#$nm")
+        for si in 0u64..2u64 {
+            let mst = match embedded_transform(pkg.bytes.view_of(), subs[si]) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let erc = srv_edit_mst(db_id, mst.view_of())
+            if erc != ERROR_SUCCESS { return .Err(erc) }
+        }
+        let .Some(ver) = MsiBHost.msi_db_get_property(db_id, "ProductVersion") else {
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+        if parse_msi_version(ver).is_none() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    }
+    MsiBHost.msi_db_set_read_only(db_id, true)
+    .Ok(move order)
+}
+
+// ---------------------------------------------------------------------------
+// `servicing/registry.rs`
+// ---------------------------------------------------------------------------
+
+priv fn versions_read(scope: RegScope, code: str) -> Result<PatchVersions, u32> needs { MsiBHost } {
+    let .Some(pub_k) = scope_open_product(scope, code) else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let .Some(props) = scope_open_props(scope, code) else {
+        MsiBHost.reg_close_key(pub_k)
+        return .Err(ERROR_UNKNOWN_PRODUCT)
+    }
+    let chk = key_wide_value(props, "DisplayVersion", true, false, false)
+    let adv_r = key_dword(pub_k, "Version")
+    let ver_r = key_dword(props, "Version")
+    let maj_r = key_dword(props, "VersionMajor")
+    let min_r = key_dword(props, "VersionMinor")
+    let disp_r = key_text(props, "DisplayVersion")
+    MsiBHost.reg_close_key(pub_k)
+    MsiBHost.reg_close_key(props)
+    if chk is .Err(e) { return .Err(e) }
+    let adv = match adv_r { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ver = match ver_r { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let maj = match maj_r { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let min = match min_r { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let disp = match disp_r { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    .Ok(PatchVersions { advertised: adv, version: ver, major: maj, minor: min, display: move disp })
+}
+
+priv fn versions_from_str(ver: str) -> Result<PatchVersions, u32> {
+    let .Some(p) = parse_msi_version(ver) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let packed_v = (p[0u64].to_u32() << 24u32) | (p[1u64].to_u32() << 16u32) | p[2u64].to_u32()
+    .Ok(PatchVersions {
+        advertised: .Some(packed_v)
+        version: .Some(packed_v)
+        major: .Some(p[0u64].to_u32())
+        minor: .Some(p[1u64].to_u32())
+        display: .Some(ver.clone())
+    })
+}
+
+priv fn versions_write(v: PatchVersions, mut j: Journal, scope: RegScope, code: str) -> u32 needs { MsiBHost } {
+    let (hive, product) = ctx_key_path(scope.mode, scope.sid, "Products", code)
+    let props = "$INSTALLER_SUBKEY\\UserData\\${scope.sid}\\Products\\$code\\InstallProperties"
+    let rc = match v.advertised { .Some(n) => journal_dword(mut j, hive, product, "Version", n), .None => journal_clear(mut j, hive, product, "Version") }
+    if rc == ERROR_SUCCESS { rc = match v.version { .Some(n) => journal_dword(mut j, HKLM, props, "Version", n), .None => journal_clear(mut j, HKLM, props, "Version") } }
+    if rc == ERROR_SUCCESS { rc = match v.major { .Some(n) => journal_dword(mut j, HKLM, props, "VersionMajor", n), .None => journal_clear(mut j, HKLM, props, "VersionMajor") } }
+    if rc == ERROR_SUCCESS { rc = match v.minor { .Some(n) => journal_dword(mut j, HKLM, props, "VersionMinor", n), .None => journal_clear(mut j, HKLM, props, "VersionMinor") } }
+    if rc == ERROR_SUCCESS { rc = match v.display { .Some(t) => journal_text(mut j, HKLM, props, "DisplayVersion", t), .None => journal_clear(mut j, HKLM, props, "DisplayVersion") } }
+    rc
+}
+
+priv struct SrvBranches {
+    hive: u64
+    list: str
+    assocs: str
+    cache: str
+}
+
+priv fn srv_branches(scope: RegScope, code: str) -> SrvBranches {
+    let (hive, product) = ctx_key_path(scope.mode, scope.sid, "Products", code)
+    let data = "$INSTALLER_SUBKEY\\UserData\\${scope.sid}"
+    SrvBranches {
+        hive
+        list: "$product\\Patches"
+        assocs: "$data\\Products\\$code\\Patches"
+        cache: "$data\\Patches"
+    }
+}
+
+priv fn eq_str_vecs(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn srv_reg_check(scope: RegScope, code: str, prev: Option<PatchOverlay>) -> u32 needs { MsiBHost } {
+    let b = srv_branches(scope, code)
+    let list_k = reg_open_read(b.hive, b.list)
+    let all_k = reg_open_read(HKLM, b.assocs)
+    let .Some(old) = prev else {
+        if list_k.is_some() || all_k.is_some() {
+            let r1 = reg_patch_codes(list_k, "Patches")
+            let r2 = reg_patch_codes(all_k, "AllPatches")
+            if list_k is .Some(h) { MsiBHost.reg_close_key(h) }
+            if all_k is .Some(h) { MsiBHost.reg_close_key(h) }
+            let v1 = match r1 { .Ok(v) => move v, .Err(e) => return e }
+            let v2 = match r2 { .Ok(v) => move v, .Err(e) => return e }
+            if !eq_str_vecs(v1.view_of(), v2.view_of()) { return ERROR_BAD_CONFIGURATION }
+            return ERROR_PATCH_PACKAGE_UNSUPPORTED
+        }
+        return ERROR_SUCCESS
+    }
+    let .Some(lk) = list_k else {
+        if all_k is .Some(h) { MsiBHost.reg_close_key(h) }
+        return ERROR_BAD_CONFIGURATION
+    }
+    let .Some(ak) = all_k else {
+        MsiBHost.reg_close_key(lk)
+        return ERROR_BAD_CONFIGURATION
+    }
+    let ids: Vec<str> = Vec.with_capacity(old.entries.len())
+    for i in 0u64..old.entries.len() { ids.push(old.entries[i].packed_id.clone()) }
+    let r1 = reg_patch_codes(.Some(lk), "Patches")
+    let r2 = reg_patch_codes(.Some(ak), "AllPatches")
+    MsiBHost.reg_close_key(ak)
+    let v1 = match r1 { .Ok(v) => move v, .Err(e) => { MsiBHost.reg_close_key(lk); return e } }
+    let v2 = match r2 { .Ok(v) => move v, .Err(e) => { MsiBHost.reg_close_key(lk); return e } }
+    let cur_v = match versions_read(scope, code) { .Ok(v) => move v, .Err(e) => { MsiBHost.reg_close_key(lk); return e } }
+    if !eq_str_vecs(v1.view_of(), ids.view_of()) || !eq_str_vecs(v2.view_of(), ids.view_of()) || cur_v != old.current {
+        MsiBHost.reg_close_key(lk)
+        return ERROR_BAD_CONFIGURATION
+    }
+    for i in 0u64..old.entries.len() {
+        let e = old.entries[i]
+        let .Some(inst) = scope_open_patch_assoc(scope, code, e.packed_id) else { MsiBHost.reg_close_key(lk); return ERROR_BAD_CONFIGURATION }
+        let .Some(ck) = scope_open_cached_patch(scope, e.packed_id) else { MsiBHost.reg_close_key(inst); MsiBHost.reg_close_key(lk); return ERROR_BAD_CONFIGURATION }
+        let st_r = key_dword(inst, "State")
+        let un_r = key_dword(inst, "Uninstallable")
+        let dt_r = key_text(inst, "Installed")
+        let dp_r = key_text(inst, "DisplayName")
+        let ur_r = key_text(inst, "MoreInfoURL")
+        let cp_r = key_text(ck, scope_cache_name(scope))
+        let lt_r = key_text(lk, e.packed_id)
+        MsiBHost.reg_close_key(inst)
+        MsiBHost.reg_close_key(ck)
+        let rem_u: u32 = if e.removable { 1u32 } else { 0u32 }
+        let ok = (match st_r { .Ok(.Some(1u32)) => true, .Err(err) => { MsiBHost.reg_close_key(lk); return err }, _ => false })
+            && (match un_r { .Ok(.Some(v)) => v == rem_u, .Err(err) => { MsiBHost.reg_close_key(lk); return err }, _ => false })
+            && (match dt_r { .Ok(v) => eq_opt_str(v, .Some(e.date.clone())), .Err(err) => { MsiBHost.reg_close_key(lk); return err } })
+            && (match dp_r { .Ok(v) => eq_opt_str(v, e.display), .Err(err) => { MsiBHost.reg_close_key(lk); return err } })
+            && (match ur_r { .Ok(v) => eq_opt_str(v, e.url), .Err(err) => { MsiBHost.reg_close_key(lk); return err } })
+            && (match cp_r { .Ok(v) => eq_opt_str(v, .Some(e.path.clone())), .Err(err) => { MsiBHost.reg_close_key(lk); return err } })
+            && (match lt_r { .Ok(v) => eq_opt_str(v, .Some(e.transforms.clone())), .Err(err) => { MsiBHost.reg_close_key(lk); return err } })
+        if !ok { MsiBHost.reg_close_key(lk); return ERROR_BAD_CONFIGURATION }
+    }
+    MsiBHost.reg_close_key(lk)
+    ERROR_SUCCESS
+}
+
+priv struct SrvChange {
+    scope: RegScope
+    code: str
+    cache: str
+    transforms: str
+    previous: Option<PatchOverlay>
+    next: Option<PatchOverlay>
+    expected: PatchVersions
+}
+
+priv fn srv_build_caches(store: Map<str, PatchOverlay>) -> Map<str, (str, Vec<u8>)> {
+    let out: Map<str, (str, Vec<u8>)> = Map.new()
+    let ks = store.keys_view()
+    for k in ks {
+        let .Some((ctx_s, rest)) = split_once_byte(k, 124u8) else { continue }
+        let .Some((sid, _)) = split_once_byte(rest, 124u8) else { continue }
+        if store.get_view(k) is .Some(ov) {
+            for i in 0u64..ov.entries.len() {
+                let p = ov.entries[i]
+                out.insert("$ctx_s|$sid|${p.packed_id}", (p.path.clone(), clone_bytes(p.hash.view_of())))
+            }
+        }
+    }
+    move out
+}
+
+priv fn srv_entry_add(
+    e: PatchRegEntry,
+    mut j: Journal,
+    b: SrvBranches,
+    scope: RegScope,
+    mut caches: Map<str, (str, Vec<u8>)>,
+) -> u32 needs { MsiBHost } {
+    let id = e.packed_id
+    let inst = "${b.assocs}\\$id"
+    let cache_k = "${b.cache}\\$id"
+    if reg_open_read(HKLM, inst) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        return ERROR_BAD_CONFIGURATION
+    }
+    let ik = instance_key(scope.context, scope.sid, id)
+    let open_c = reg_open_read(HKLM, cache_k)
+    let has_mem = caches.contains(ik)
+    if open_c is .Some(kh) {
+        let kr = key_text(kh, scope_cache_name(scope))
+        MsiBHost.reg_close_key(kh)
+        let kpath = match kr { .Ok(v) => move v, .Err(err) => return err }
+        if has_mem {
+            let .Some(mv) = caches.get_view(ik) else { return ERROR_BAD_CONFIGURATION }
+            if mv.0 != e.path || !eq_bytes(mv.1.view_of(), e.hash.view_of()) || !eq_opt_str(kpath, .Some(mv.0.clone())) {
+                return ERROR_BAD_CONFIGURATION
+            }
+        } else {
+            if !eq_opt_str(kpath, .Some(e.path.clone())) { return ERROR_BAD_CONFIGURATION }
+            return ERROR_PATCH_PACKAGE_UNSUPPORTED
+        }
+    } else if has_mem {
+        return ERROR_BAD_CONFIGURATION
+    } else {
+        let rc0 = journal_text(mut j, HKLM, cache_k, scope_cache_name(scope), e.path)
+        if rc0 != ERROR_SUCCESS { return rc0 }
+        caches.insert(move ik, (e.path.clone(), clone_bytes(e.hash.view_of())))
+    }
+    let rc = journal_text(mut j, b.hive, b.list, id, e.transforms)
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, HKLM, inst, "State", 1u32) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, HKLM, inst, "Uninstallable", if e.removable { 1u32 } else { 0u32 }) }
+    if rc == ERROR_SUCCESS { rc = journal_text(mut j, HKLM, inst, "Installed", e.date) }
+    if rc == ERROR_SUCCESS && e.display is .Some(d) { rc = journal_text(mut j, HKLM, inst, "DisplayName", d) }
+    if rc == ERROR_SUCCESS && e.url is .Some(u) { rc = journal_text(mut j, HKLM, inst, "MoreInfoURL", u) }
+    rc
+}
+
+priv fn srv_entry_remove(e: PatchRegEntry, mut j: Journal, b: SrvBranches, scope: RegScope) -> u32 needs { MsiBHost } {
+    let id = e.packed_id
+    let inst = "${b.assocs}\\$id"
+    let rc = journal_clear(mut j, b.hive, b.list, id)
+    let names: [str; 5] = ["State", "Uninstallable", "Installed", "DisplayName", "MoreInfoURL"]
+    for i in 0u64..5u64 {
+        if rc != ERROR_SUCCESS { break }
+        rc = journal_clear(mut j, HKLM, inst, names[i])
+    }
+    if rc == ERROR_SUCCESS { rc = journal_remove_empty(mut j, HKLM, inst) }
+    if rc != ERROR_SUCCESS { return rc }
+    if reg_open_read(HKLM, "$INSTALLER_SUBKEY\\UserData\\${scope.sid}\\Products") is .Some(pk) {
+        let sres = key_packed_subkeys(pk)
+        MsiBHost.reg_close_key(pk)
+        let prods = match sres { .Ok(v) => move v, .Err(err) => return err }
+        for i in 0u64..prods.len() {
+            if scope_open_patch_assoc(scope, prods[i], id) is .Some(ah) {
+                MsiBHost.reg_close_key(ah)
+                return ERROR_SUCCESS
+            }
+        }
+    }
+    let cache_k = "${b.cache}\\$id"
+    let rc2 = journal_clear(mut j, HKLM, cache_k, scope_cache_name(scope))
+    if rc2 == ERROR_SUCCESS { rc2 = journal_remove_empty(mut j, HKLM, cache_k) }
+    rc2
+}
+
+priv fn srv_publish_change(ch: SrvChange, mut j: Journal, mut caches: Map<str, (str, Vec<u8>)>) -> u32 needs { MsiBHost } {
+    let .Some(pk) = scope_open_props(ch.scope, ch.code) else { return ERROR_UNKNOWN_PRODUCT }
+    let cp_r = key_text(pk, scope_cache_name(ch.scope))
+    MsiBHost.reg_close_key(pk)
+    let cp = match cp_r { .Ok(v) => move v, .Err(e) => return e }
+    let tr = match transforms_registered(ch.scope, ch.code) { .Ok(s) => move s, .Err(e) => return e }
+    let vr = match versions_read(ch.scope, ch.code) { .Ok(v) => move v, .Err(e) => return e }
+    if !eq_opt_str(cp, .Some(ch.cache.clone())) || tr != ch.transforms || vr != ch.expected {
+        return ERROR_BAD_CONFIGURATION
+    }
+    let prev_clone: Option<PatchOverlay> = if ch.previous is .Some(o) { .Some(clone_patch_overlay(o)) } else { .None }
+    let chk = srv_reg_check(ch.scope, ch.code, prev_clone)
+    if chk != ERROR_SUCCESS { return chk }
+    let b = srv_branches(ch.scope, ch.code)
+    let old_entries: Vec<PatchRegEntry> = if ch.previous is .Some(o) {
+        let v: Vec<PatchRegEntry> = Vec.new()
+        for i in 0u64..o.entries.len() { v.push(clone_patch_reg_entry(o.entries[i])) }
+        move v
+    } else {
+        Vec.new()
+    }
+    let new_entries: Vec<PatchRegEntry> = if ch.next is .Some(o) {
+        let v: Vec<PatchRegEntry> = Vec.new()
+        for i in 0u64..o.entries.len() { v.push(clone_patch_reg_entry(o.entries[i])) }
+        move v
+    } else {
+        Vec.new()
+    }
+    for i in 0u64..old_entries.len() {
+        let kept = for k in 0u64..new_entries.len() {
+            if new_entries[k].id == old_entries[i].id { break true }
+        } else {
+            false
+        }
+        if !kept {
+            let rc = srv_entry_remove(old_entries[i], mut j, b, ch.scope)
+            if rc != ERROR_SUCCESS { return rc }
+        }
+    }
+    for i in 0u64..new_entries.len() {
+        let existed = for k in 0u64..old_entries.len() {
+            if old_entries[k].id == new_entries[i].id { break true }
+        } else {
+            false
+        }
+        if !existed {
+            let rc = srv_entry_add(new_entries[i], mut j, b, ch.scope, mut caches)
+            if rc != ERROR_SUCCESS { return rc }
+        }
+    }
+    if ch.next is .Some(next) {
+        let ids: Vec<str> = Vec.with_capacity(new_entries.len())
+        for i in 0u64..new_entries.len() { ids.push(new_entries[i].packed_id.clone()) }
+        let rc = journal_multi(mut j, b.hive, b.list, "Patches", ids.view_of())
+        if rc == ERROR_SUCCESS { rc = journal_multi(mut j, HKLM, b.assocs, "AllPatches", ids.view_of()) }
+        if rc == ERROR_SUCCESS { rc = versions_write(next.current, mut j, ch.scope, ch.code) }
+        rc
+    } else {
+        let rc = journal_clear(mut j, b.hive, b.list, "Patches")
+        if rc == ERROR_SUCCESS { rc = journal_clear(mut j, HKLM, b.assocs, "AllPatches") }
+        if rc == ERROR_SUCCESS { rc = journal_remove_empty(mut j, b.hive, b.list) }
+        if rc == ERROR_SUCCESS { rc = journal_remove_empty(mut j, HKLM, b.assocs) }
+        if rc != ERROR_SUCCESS { return rc }
+        let .Some(prev) = ch.previous else { return ERROR_UNKNOWN_PATCH }
+        versions_write(prev.original, mut j, ch.scope, ch.code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `servicing.rs`: policy, `opened`, `apply`, `remove`
+// ---------------------------------------------------------------------------
+
+priv fn srv_policy(removing: bool) -> u32 needs { MsiBHost } {
+    let .Some(kh) = reg_open_read(HKLM, POLICY_SUBKEY) else { return ERROR_SUCCESS }
+    let name = if removing { "DisablePatchUninstall" } else { "DisablePatch" }
+    let err_code = if removing { ERROR_PATCH_REMOVAL_DISALLOWED } else { ERROR_PATCH_PACKAGE_REJECTED }
+    let r = key_dword(kh, name)
+    MsiBHost.reg_close_key(kh)
+    match r {
+        .Ok(.Some(1u32)) => err_code
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+/// Apply persisted product transforms and session-local patch `Property` overlay
+/// when `MsiOpenProduct` opens `db_id` from raw image `bytes`.
+pub fn servicing_opened(state: MsiBState, product: str, cache: str, db_id: u32, bytes: [u8]) -> u32 needs { MsiBHost } {
+    let .Some(code) = pack_guid(product) else { return ERROR_INVALID_PARAMETER }
+    let scope = match scope_locate(code) { .Ok(s) => move s, .Err(e) => return e }
+    let key = instance_key(scope.context, scope.sid, code)
+    let has_app = state.patches.contains(key)
+    let has_cached = state.transforms.contains(key)
+    let reg_tr = match transforms_registered(scope, code) { .Ok(s) => move s, .Err(e) => return e }
+    if !has_app && !has_cached && reg_tr.is_empty() { return ERROR_SUCCESS }
+    if bytes.len() > MAX_MSI_BUDGET { return ERROR_OUTOFMEMORY }
+    let budget = MAX_MSI_BUDGET - bytes.len()
+    let cached_opt: Option<CachedTransform> = if state.transforms.get_view(key) is .Some(c) {
+        .Some(clone_cached_transform(c))
+    } else {
+        .None
+    }
+    let identity = match transforms_installed(scope, code, db_id, bytes, mut budget, cached_opt) {
+        .Ok(id) => move id
+        .Err(e) => return e
+    }
+    if !has_app { return ERROR_SUCCESS }
+    let .Some(app) = state.patches.get_view(key) else { return ERROR_SUCCESS }
+    let dig = match srv_digest(bytes) { .Ok(h) => move h, .Err(e) => return e }
+    if cache != app.cache || !eq_bytes(dig.view_of(), app.hash.view_of()) || identity != app.transforms {
+        return ERROR_BAD_CONFIGURATION
+    }
+    let chk = srv_reg_check(scope, code, .Some(clone_patch_overlay(app)))
+    if chk != ERROR_SUCCESS { return chk }
+    if !MsiBHost.msi_db_replace_table(db_id, "Property", clone_host_table(app.property)) {
+        return ERROR_BAD_CONFIGURATION
+    }
+    ERROR_SUCCESS
+}
+
+priv fn srv_run_actions(db_id: u32, props: Map<str, str>, removals: Map<str, Option<Vec<u8>>>) -> u32 needs { MsiBHost } {
+    let ks = props.keys_view()
+    for k in ks {
+        let builtin = k == "REINSTALL" || k == "REINSTALLMODE" || k == "REBOOT" || k == "PATCH" || k == "MSIPATCHREMOVE"
+        if !builtin && MsiBHost.msi_db_get_property(db_id, k).is_none() {
+            return ERROR_PATCH_PACKAGE_UNSUPPORTED
+        }
+    }
+    if props.contains("REINSTALL") {
+        let check_t: [str; 4] = ["File", "Component", "Registry", "Shortcut"]
+        for i in 0u64..4u64 {
+            if adv_has_rows(db_id, check_t[i]) { return ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        }
+    }
+    if !MsiBHost.msi_db_has_table(db_id, "InstallUISequence", true)
+        && !MsiBHost.msi_db_has_table(db_id, "InstallExecuteSequence", true)
+        && !MsiBHost.msi_db_has_table(db_id, "LaunchCondition", true)
+    {
+        return ERROR_SUCCESS
+    }
+    let h = match MsiBHost.msi_db_clone_to_session(db_id) { .Ok(v) => v, .Err(e) => return e }
+    for k in ks {
+        let v = props.get_cloned(k) ?? ""
+        let opt_v: Option<str> = if v.is_empty() { .None } else { .Some(move v) }
+        let sr = MsiBHost.msi_install_set_property(h, k, opt_v)
+        if sr != ERROR_SUCCESS {
+            let _ = MsiBHost.msi_close_handle(h)
+            return sr
+        }
+    }
+    if removals.len() > 0u64 {
+        let rks = removals.keys_view()
+        let ids: Vec<str> = Vec.with_capacity(rks.len())
+        for rk in rks { ids.push(rk.clone()) }
+        ids.sort_by { a, b =>
+            let c = cmp_ascii(a, b)
+            if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+        }
+        let joined = std.text.join(ids, ";")
+        let sr = MsiBHost.msi_install_set_property(h, "MsiPatchRemovalList", .Some(move joined))
+        if sr != ERROR_SUCCESS {
+            let _ = MsiBHost.msi_close_handle(h)
+            return sr
+        }
+    }
+    let res = execution_schedule(h, true)
+    let _ = MsiBHost.msi_close_handle(h)
+    let removing = removals.len() > 0u64
+    match res {
+        .Ok(sched) => {
+            if sched.product { ERROR_SUCCESS }
+            else if removing { ERROR_PATCH_REMOVAL_UNSUPPORTED }
+            else { ERROR_PATCH_PACKAGE_UNSUPPORTED }
+        }
+        .Err(e) => {
+            if e == ERROR_FUNCTION_NOT_CALLED {
+                if removing { ERROR_PATCH_REMOVAL_UNSUPPORTED } else { ERROR_PATCH_PACKAGE_UNSUPPORTED }
+            } else {
+                e
+            }
+        }
+    }
+}
+
+priv fn srv_prepare_target(
+    scope: RegScope,
+    code: str,
+    cache: str,
+    previous: Option<PatchOverlay>,
+    cached_tr: Option<CachedTransform>,
+    additions: [PatchPkg],
+    removals: Map<str, Option<Vec<u8>>>,
+    props: Map<str, str>,
+    mut budget: u64,
+) -> Result<Option<SrvChange>, u32> needs { MsiBHost } {
+    let removing = removals.len() > 0u64
+    if removing {
+        let rks = removals.keys_view()
+        for id in rks {
+            let .Some(pk_id) = pack_guid(id) else { return .Err(ERROR_INVALID_PARAMETER) }
+            let .Some(ak) = scope_open_patch_assoc(scope, code, pk_id) else { return .Err(ERROR_UNKNOWN_PATCH) }
+            let st_r = key_dword(ak, "State")
+            let un_r = key_dword(ak, "Uninstallable")
+            let un_t: Result<Option<str>, u32> = if un_r is .Err(ERROR_BAD_CONFIGURATION) { key_text(ak, "Uninstallable") } else { .Ok(.None) }
+            MsiBHost.reg_close_key(ak)
+            let is_applied = match st_r { .Ok(.Some(1u32)) => true, .Err(e) => return .Err(e), _ => false }
+            if !is_applied { return .Err(ERROR_UNKNOWN_PATCH) }
+            let removable = match un_r {
+                .Ok(v) => v == .Some(1u32)
+                .Err(ERROR_BAD_CONFIGURATION) => match un_t { .Ok(.Some(s)) => s == "1", .Err(e) => return .Err(e), _ => false }
+                .Err(e) => return .Err(e)
+            }
+            if !removable { return .Err(ERROR_PATCH_REMOVAL_UNSUPPORTED) }
+            let .Some(prev) = previous else { return .Err(ERROR_PATCH_REMOVAL_UNSUPPORTED) }
+            let found_idx: Option<u64> = .None
+            for i in 0u64..prev.entries.len() {
+                if prev.entries[i].id == id { found_idx = .Some(i); break }
+            }
+            let .Some(fi) = found_idx else { return .Err(ERROR_PATCH_REMOVAL_UNSUPPORTED) }
+            if !prev.entries[fi].removable { return .Err(ERROR_PATCH_REMOVAL_UNSUPPORTED) }
+            if removals.get_view(id) is .Some(.Some(h)) {
+                if !eq_bytes(h.view_of(), prev.entries[fi].hash.view_of()) { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+            }
+        }
+    }
+    let prev_chk: Option<PatchOverlay> = if previous is .Some(o) { .Some(clone_patch_overlay(o)) } else { .None }
+    let chk = srv_reg_check(scope, code, prev_chk)
+    if chk != ERROR_SUCCESS { return .Err(chk) }
+    let expected = match versions_read(scope, code) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let original = if previous is .Some(p) { clone_patch_versions(p.original) } else { clone_patch_versions(expected) }
+    let bytes = match package_bytes(cache, mut budget, ERROR_INSTALL_PACKAGE_OPEN_FAILED) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let hash = match srv_digest(bytes.view_of()) { .Ok(h) => move h, .Err(e) => return .Err(e) }
+    if previous is .Some(p) {
+        if !eq_bytes(p.hash.view_of(), hash.view_of()) || p.cache != cache { return .Err(ERROR_BAD_CONFIGURATION) }
+    }
+    let db_id = MsiBHost.msi_db_open_bytes(bytes.view_of(), false)
+    if db_id == 0u32 { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let tr_id = match transforms_installed(scope, code, db_id, bytes.view_of(), mut budget, cached_tr) {
+        .Ok(id) => move id
+        .Err(e) => { MsiBHost.msi_db_close(db_id); return .Err(e) }
+    }
+    if previous is .Some(p) {
+        if p.transforms != tr_id { MsiBHost.msi_db_close(db_id); return .Err(ERROR_BAD_CONFIGURATION) }
+    }
+    let tr_names = tr_id.names.clone()
+    let db_pc: Option<str> = if MsiBHost.msi_db_get_property(db_id, "ProductCode") is .Some(s) { pack_guid(s) } else { .None }
+    if !eq_opt_str(db_pc, .Some(code.clone())) { MsiBHost.msi_db_close(db_id); return .Err(ERROR_BAD_CONFIGURATION) }
+    let .Some(base_ver) = MsiBHost.msi_db_get_property(db_id, "ProductVersion") else {
+        MsiBHost.msi_db_close(db_id)
+        return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+    }
+    let inputs: Vec<PatchPkg> = Vec.new()
+    let entries: Vec<PatchRegEntry> = Vec.new()
+    if previous is .Some(p) {
+        for i in 0u64..p.entries.len() {
+            let pe = p.entries[i]
+            if removals.contains(pe.id) { continue }
+            let loaded = match patch_pkg_load(pe.path, mut budget) {
+                .Ok(v) => move v
+                .Err(e) => { MsiBHost.msi_db_close(db_id); return .Err(e) }
+            }
+            if loaded.id != pe.id || !eq_bytes(loaded.hash.view_of(), pe.hash.view_of()) {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_BAD_CONFIGURATION)
+            }
+            inputs.push(move loaded)
+            entries.push(clone_patch_reg_entry(pe))
+        }
+    }
+    let retained = inputs.len()
+    for i in 0u64..additions.len() {
+        let pkg = additions[i]
+        let dup_idx: Option<u64> = .None
+        for k in 0u64..inputs.len() { if inputs[k].id == pkg.id { dup_idx = .Some(k); break } }
+        if dup_idx is .Some(di) {
+            if !eq_bytes(inputs[di].hash.view_of(), pkg.hash.view_of()) {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_PATCH_NO_SEQUENCE)
+            }
+            continue
+        }
+        inputs.push(clone_patch_pkg(pkg))
+    }
+    let order = match srv_project(db_id, inputs.view_of(), retained, removing) {
+        .Ok(o) => move o
+        .Err(e) => { MsiBHost.msi_db_close(db_id); return .Err(e) }
+    }
+    let today = MsiBHost.get_local_time()
+    let date_s = "${format_padded_u32(today.year.to_u32(), 4u64)}${format_padded_u32(today.month.to_u32(), 2u64)}${format_padded_u32(today.day.to_u32(), 2u64)}"
+    for n in 0u64..order.len() {
+        let idx = order[n].0
+        let nm = order[n].1
+        if n < retained {
+            if entries[n].transforms != ":$nm;:#$nm" {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_PATCH_NO_SEQUENCE)
+            }
+        } else {
+            let p = inputs[idx]
+            let .Some(pk_id) = pack_guid(p.id) else {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_PATCH_PACKAGE_INVALID)
+            }
+            let disp: Option<str> = if p.display is .Some(s) { .Some(s.clone()) } else { .None }
+            let url: Option<str> = if p.url is .Some(s) { .Some(s.clone()) } else { .None }
+            entries.push(PatchRegEntry {
+                id: p.id.clone()
+                packed_id: move pk_id
+                path: p.path.clone()
+                hash: clone_bytes(p.hash.view_of())
+                transforms: ":$nm;:#$nm"
+                removable: p.removable
+                date: date_s.clone()
+                display: move disp
+                url: move url
+            })
+        }
+    }
+    if !removing && entries.len() == retained {
+        MsiBHost.msi_db_close(db_id)
+        return .Ok(.None)
+    }
+    let arc = srv_run_actions(db_id, props, removals)
+    if arc != ERROR_SUCCESS {
+        MsiBHost.msi_db_close(db_id)
+        return .Err(arc)
+    }
+    let next_ov: Option<PatchOverlay> = if entries.is_empty() {
+        .None
+    } else {
+        let .Some(ver) = MsiBHost.msi_db_get_property(db_id, "ProductVersion") else {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+        let .Some(prop_tbl) = MsiBHost.msi_db_remove_table(db_id, "Property") else {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+        let current = if ver == base_ver {
+            clone_patch_versions(original)
+        } else {
+            match versions_from_str(ver) {
+                .Ok(v) => move v
+                .Err(e) => { MsiBHost.msi_db_close(db_id); return .Err(e) }
+            }
+        }
+        .Some(PatchOverlay {
+            cache: cache.clone()
+            hash: move hash
+            transforms: move tr_id
+            original: move original
+            current: move current
+            entries: move entries
+            property: move prop_tbl
+        })
+    }
+    MsiBHost.msi_db_close(db_id)
+    let prev_out: Option<PatchOverlay> = if previous is .Some(o) { .Some(clone_patch_overlay(o)) } else { .None }
+    .Ok(.Some(SrvChange {
+        scope: scope_clone(scope)
+        code: code.clone()
+        cache: cache.clone()
+        transforms: move tr_names
+        previous: move prev_out
+        next: move next_ov
+        expected: move expected
+    }))
+}
+
+priv fn srv_commit(mut state: MsiBState, move before: RegSnapshot, move changes: Vec<SrvChange>, removing: bool) -> u32 needs { MsiBHost } {
+    let allow = MsiBHost.offline_allow_install()
+    if allow != ERROR_SUCCESS { return allow }
+    if before.revision != state.reg_revision { return ERROR_INSTALL_ALREADY_RUNNING }
+    let next_patches = clone_patches_map(before.patches)
+    for i in 0u64..changes.len() {
+        let k = instance_key(changes[i].scope.context, changes[i].scope.sid, changes[i].code)
+        match changes[i].next {
+            .Some(ov) => next_patches.insert(move k, clone_patch_overlay(ov))
+            .None => { let _ = next_patches.remove(k) }
+        }
+    }
+    let caches = srv_build_caches(before.patches)
+    let j = journal_new()
+    let rc = srv_policy(removing)
+    for i in 0u64..changes.len() {
+        if rc != ERROR_SUCCESS { break }
+        rc = srv_publish_change(changes[i], mut j, mut caches)
+    }
+    if rc != ERROR_SUCCESS {
+        let rb = journal_rollback(mut j)
+        return if rb != ERROR_SUCCESS { rb } else { rc }
+    }
+    tx_commit_journal(mut state, move j, move next_patches, move before.transforms)
+    ERROR_SUCCESS
+}
+
+priv fn msi_apply_patch(
+    mut state: MsiBState,
+    paths_va: u64,
+    install_va: u64,
+    kind: i32,
+    cmd_va: u64,
+    multiple: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let raw = match input_text(paths_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let paths = match servicing_parse_list(raw, !multiple) { .Ok(v) => move v, .Err(e) => return e }
+    let target = match input_optional(install_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let requested: Option<str> = .None
+    let network: Option<str> = .None
+    if kind == 0i32 && target.is_none() {
+        // machine/all-products target
+    } else if kind == 1i32 && !multiple && target is .Some(f) && !f.is_empty() {
+        network = .Some(f.clone())
+    } else if kind == SRV_SINGLE_INSTANCE && target is .Some(id) && is_valid_guid_braced(id) {
+        requested = .Some(id.clone())
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let cmd_opt = match input_optional(cmd_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let props = match servicing_parse_properties(cmd_opt, multiple) { .Ok(m) => move m, .Err(e) => return e }
+    let paths_copy: Vec<str> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() { paths_copy.push(paths[i].clone()) }
+    props.insert("PATCH", std.text.join(paths_copy, ";"))
+    let prc = srv_policy(false)
+    if prc != ERROR_SUCCESS { return prc }
+    let erc = tx_enter(mut state)
+    if erc != ERROR_SUCCESS { return erc }
+    let before = tx_snapshot(state)
+    let budget = MAX_MSI_BUDGET
+    let pkgs: Vec<PatchPkg> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        match patch_pkg_load(paths[i], mut budget) {
+            .Ok(p) => pkgs.push(move p)
+            .Err(e) => { tx_leave(mut state); return e }
+        }
+    }
+    if network is .Some(net_path) {
+        let rc = match package_bytes(net_path, mut budget, ERROR_INSTALL_PACKAGE_OPEN_FAILED) {
+            .Err(e) => e
+            .Ok(nbytes) => {
+                let db_id = MsiBHost.msi_db_open_bytes(nbytes.view_of(), false)
+                if db_id == 0u32 {
+                    ERROR_INSTALL_PACKAGE_INVALID
+                } else {
+                    let in_vec: Vec<Vec<u8>> = Vec.with_capacity(pkgs.len())
+                    for i in 0u64..pkgs.len() { in_vec.push(clone_bytes(pkgs[i].bytes.view_of())) }
+                    let plan_r = MsiBHost.msi_patch_plan(db_id, in_vec)
+                    let wc = MsiBHost.msi_db_get_summary_int(db_id, 15u32) ?? 0i32
+                    MsiBHost.msi_db_close(db_id)
+                    match plan_r {
+                        .Err(e) => e
+                        .Ok(plan) => {
+                            if plan.is_empty() { ERROR_PATCH_TARGET_NOT_FOUND }
+                            else if (wc & 4i32) != 0i32 { ERROR_PATCH_PACKAGE_UNSUPPORTED }
+                            else { ERROR_PATCH_TARGET_NOT_FOUND }
+                        }
+                    }
+                }
+            }
+        }
+        tx_leave(mut state)
+        return rc
+    }
+    let req_copy: Option<str> = if requested is .Some(s) { .Some(s.clone()) } else { .None }
+    let prod_list = match reg_products(req_copy, .None, ALL_CONTEXTS) {
+        .Ok(v) => move v
+        .Err(e) => { tx_leave(mut state); return e }
+    }
+    let changes: Vec<SrvChange> = Vec.new()
+    let installed = false
+    let reapplied = false
+    let empty_rem: Map<str, Option<Vec<u8>>> = Map.new()
+    for i in 0u64..prod_list.len() {
+        let prod = prod_list[i].0
+        let ctx = prod_list[i].1
+        let .Some(code) = pack_guid(prod) else { tx_leave(mut state); return ERROR_INVALID_PARAMETER }
+        let scope = match scope_new(ctx, .None) { .Ok(s) => move s, .Err(e) => { tx_leave(mut state); return e } }
+        let .Some(pk) = scope_open_props(scope, code) else { continue }
+        let cr = key_text(pk, scope_cache_name(scope))
+        MsiBHost.reg_close_key(pk)
+        let .Some(cache) = (match cr { .Ok(v) => move v, .Err(e) => { tx_leave(mut state); return e } }) else { continue }
+        if cache.is_empty() { continue }
+        installed = true
+        let cands: Vec<PatchPkg> = Vec.new()
+        for pi in 0u64..pkgs.len() {
+            let matches_p = for ti in 0u64..pkgs[pi].products.len() {
+                if pkgs[pi].products[ti] == prod { break true }
+            } else {
+                false
+            }
+            if matches_p { cands.push(clone_patch_pkg(pkgs[pi])) }
+        }
+        if cands.is_empty() { continue }
+        let ik = instance_key(ctx, scope.sid, code)
+        let prev_ov: Option<PatchOverlay> = if before.patches.get_view(ik) is .Some(o) { .Some(clone_patch_overlay(o)) } else { .None }
+        let prev_tr: Option<CachedTransform> = if before.transforms.get_view(ik) is .Some(t) { .Some(clone_cached_transform(t)) } else { .None }
+        if prev_ov is .Some(old) {
+            for ei in 0u64..old.entries.len() {
+                for ci in 0u64..cands.len() {
+                    if eq_bytes(old.entries[ei].hash.view_of(), cands[ci].hash.view_of()) { reapplied = true }
+                }
+            }
+        }
+        match srv_prepare_target(scope, code, cache, prev_ov, prev_tr, cands.view_of(), empty_rem, props, mut budget) {
+            .Ok(.Some(ch)) => changes.push(move ch)
+            .Ok(.None) => {}
+            .Err(e) => { tx_leave(mut state); return e }
+        }
+    }
+    let final_rc = if changes.is_empty() {
+        if multiple || reapplied { ERROR_SUCCESS }
+        else if requested.is_some() && !installed { ERROR_UNKNOWN_PRODUCT }
+        else { ERROR_PATCH_TARGET_NOT_FOUND }
+    } else {
+        srv_commit(mut state, move before, move changes, false)
+    }
+    tx_leave(mut state)
+    final_rc
+}
+
+pub fn msi_remove_patches(
+    mut state: MsiBState,
+    list_va: u64,
+    prod_va: u64,
+    kind: i32,
+    cmd_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let product = match input_text(prod_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let raw = match input_text(list_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let tokens = match servicing_parse_list(raw, false) { .Ok(v) => move v, .Err(e) => return e }
+    if kind != SRV_SINGLE_INSTANCE || !is_valid_guid_braced(product) { return ERROR_INVALID_PARAMETER }
+    let cmd_opt = match input_optional(cmd_va, wide) { .Ok(v) => move v, .Err(e) => return e }
+    let props = match servicing_parse_properties(cmd_opt, false) { .Ok(m) => move m, .Err(e) => return e }
+    let tok_copy: Vec<str> = Vec.with_capacity(tokens.len())
+    for i in 0u64..tokens.len() { tok_copy.push(tokens[i].clone()) }
+    props.insert("MSIPATCHREMOVE", std.text.join(tok_copy, ";"))
+    let prc = srv_policy(true)
+    if prc != ERROR_SUCCESS { return prc }
+    let erc = tx_enter(mut state)
+    if erc != ERROR_SUCCESS { return erc }
+    let before = tx_snapshot(state)
+    let prod_list = match reg_products(.Some(product.clone()), .None, ALL_CONTEXTS) {
+        .Ok(v) => move v
+        .Err(e) => { tx_leave(mut state); return e }
+    }
+    let found_ctx: Option<(RegScope, str, str)> = .None
+    for i in 0u64..prod_list.len() {
+        let ctx = prod_list[i].1
+        let .Some(code) = pack_guid(product) else { tx_leave(mut state); return ERROR_INVALID_PARAMETER }
+        let scope = match scope_new(ctx, .None) { .Ok(s) => move s, .Err(e) => { tx_leave(mut state); return e } }
+        let .Some(pk) = scope_open_props(scope, code) else { continue }
+        let cr = key_text(pk, scope_cache_name(scope))
+        MsiBHost.reg_close_key(pk)
+        let .Some(cache) = (match cr { .Ok(v) => move v, .Err(e) => { tx_leave(mut state); return e } }) else { continue }
+        if !cache.is_empty() {
+            found_ctx = .Some((move scope, move code, move cache))
+            break
+        }
+    }
+    let .Some((scope, code, cache)) = found_ctx else {
+        tx_leave(mut state)
+        return ERROR_UNKNOWN_PRODUCT
+    }
+    let ids: Map<str, Option<Vec<u8>>> = Map.new()
+    let budget = MAX_MSI_BUDGET
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        let (id, h_opt): (str, Option<Vec<u8>>) = if is_valid_guid_braced(tok) {
+            (str_to_upper_ascii(tok), .None)
+        } else {
+            if !valid_cache_path(tok) { tx_leave(mut state); return ERROR_INVALID_PARAMETER }
+            let pkg = match patch_pkg_load(tok, mut budget) {
+                .Ok(p) => move p
+                .Err(e) => { tx_leave(mut state); return e }
+            }
+            (move pkg.id, .Some(move pkg.hash))
+        }
+        if ids.contains(id) { tx_leave(mut state); return ERROR_INVALID_PARAMETER }
+        ids.insert(move id, move h_opt)
+    }
+    let ik = instance_key(scope.context, scope.sid, code)
+    let prev_ov: Option<PatchOverlay> = if before.patches.get_view(ik) is .Some(o) { .Some(clone_patch_overlay(o)) } else { .None }
+    let prev_tr: Option<CachedTransform> = if before.transforms.get_view(ik) is .Some(t) { .Some(clone_cached_transform(t)) } else { .None }
+    let empty_add: Vec<PatchPkg> = Vec.new()
+    let final_rc = match srv_prepare_target(scope, code, cache, prev_ov, prev_tr, empty_add.view_of(), ids, props, mut budget) {
+        .Ok(.Some(ch)) => {
+            let v: Vec<SrvChange> = Vec.new()
+            v.push(move ch)
+            srv_commit(mut state, move before, move v, true)
+        }
+        .Ok(.None) => ERROR_UNKNOWN_PATCH
+        .Err(e) => e
+    }
+    tx_leave(mut state)
+    final_rc
+}

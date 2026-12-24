@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled host callback service for `win32_msi_b`.
+
+/// Decoupled host service bridging `win32_msi_b` to sibling runtime packages
+/// (`win32-msi`, `win32-msi-core`, `win32-msi-c`, `win32-registry`,
+/// `win32-kernel32*`, `win32-user-gdi-advapi`, `win32-secur32`, `win32-rpcrt4*`,
+/// `win32-oleaut32*`, `win32-bcrypt`, VFS, and `port-runner` loader/guest-call
+/// dispatch).
+///
+/// The default `MsiBHost.Unavailable` layer is strictly fail-closed and never
+/// fabricates success for unwired cross-package operations.
+namespace win32_msi_b
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day: u16 = 0u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostHandleResult {
+    Ok(u64)
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostCreateKeyResult {
+    Ok { pub handle: u64, pub created: bool }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum HostRegValue {
+    Ok { pub kind: u32, pub data: Vec<u8> }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub struct HostRegInfo {
+    pub ok: bool = false
+    pub class_name: str = ""
+    pub subkeys: u32 = 0u32
+    pub values: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub enum HostStrResult {
+    Ok(str)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub struct HostInstallerRoots {
+    pub drive_root: str
+    pub home_dir: str
+    pub default_root: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostLoaderExport {
+    Ok { pub token: u64, pub entry_va: u64 }
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostMsiHandleResult {
+    Ok(u32)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum HostFieldVal {
+    Null
+    Int(i32)
+    Str(str)
+    Stream
+}
+
+@derive(Eq, Show)
+pub struct HostColumn {
+    pub name: str
+    pub is_key: bool
+}
+
+@derive(Eq, Show)
+pub struct HostTable {
+    pub columns: Vec<HostColumn>
+    pub rows: Vec<Vec<HostFieldVal>>
+}
+
+@derive(Eq, Show)
+pub struct HostInstallDbInfo {
+    pub db_id: u32
+    pub read_only: bool
+    pub path: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum HostPatchPlan {
+    Ok(Vec<(u64, str)>)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum HostPatchIdentity {
+    Ok { pub id: str, pub products: Vec<str> }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum HostPairsResult {
+    Ok(Vec<(str, str)>)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub struct HostPublication {
+    pub name: str
+    pub parent: str
+    pub data: Option<str>
+    pub paths: Vec<(str, str)>
+    pub remove_sources: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum HostMaintenanceResult {
+    Ok(Vec<HostPublication>)
+    Err(u32)
+}
+
+/// Decoupled host service contract for `win32_msi_b`.
+pub service MsiBHost default MsiBHost.Unavailable {
+    // 1. Memory probe, process/thread identity, time, environment, crypto
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u64
+    fn get_local_time() -> HostSystemTime
+    fn get_env(name: str) -> Option<str>
+    fn set_env(name: str, value: str) -> bool
+    fn expand_env(text: str) -> Option<str>
+    fn current_user_sid() -> Option<str>
+    fn canonicalize_sid(text: str) -> HostStrResult
+    fn current_sam_username() -> Option<str>
+    fn sha256(data: [u8]) -> Option<Vec<u8>>
+
+    // 2. Offline servicing context (`win32-msi-c` / `install137`)
+    fn offline_is_active() -> bool
+    fn offline_context_pin_acquire(write: bool) -> u32
+    fn offline_context_pin_release()
+    fn offline_allow_install() -> u32
+    fn offline_reject_write() -> u32
+    fn offline_remap_installer_path(path: str) -> Option<str>
+    fn offline_open_key(root: u64, path: str, sam: u32) -> HostHandleResult
+    fn offline_create_key_inheriting(root: u64, path: str, sam: u32) -> HostCreateKeyResult
+
+    // 3. Registry (`advapi32` / `win32-registry`)
+    fn reg_open_key(root: u64, path: str, sam: u32) -> HostHandleResult
+    fn reg_create_key_inheriting(root: u64, path: str, sam: u32) -> HostCreateKeyResult
+    fn reg_close_key(key: u64)
+    fn reg_query_value(key: u64, name: str) -> HostRegValue
+    fn reg_set_value(key: u64, name: str, kind: u32, data: [u8]) -> u32
+    fn reg_delete_value(key: u64, name: str) -> u32
+    fn reg_delete_key(root: u64, path: str) -> u32
+    fn reg_rename_key(root: u64, path: str, new_name: str) -> u32
+    fn reg_enum_key(key: u64, index: u32) -> HostStrResult
+    fn reg_enum_value(key: u64, index: u32) -> HostStrResult
+    fn reg_query_info(key: u64) -> HostRegInfo
+
+    // 4. Guest filesystem / VFS
+    fn installer_dir_roots() -> Option<HostInstallerRoots>
+    fn verify_and_create_installer_dir(windows_dir: str, installer_leaf: str) -> bool
+    fn installed_path_exists(path: str) -> bool
+    fn installed_file_exists(path: str) -> bool
+    fn archive_read_file(folder: str, leaf: str, max_bytes: u64) -> HostBytesResult
+    fn get_file_attributes(path: str) -> u32
+    fn get_file_size(path: str) -> Option<u64>
+
+    // 5. Events, UI level, RPC (`ncalrpc`), loader, guest execution, OLEAUT32
+    fn create_manual_reset_event() -> u64
+    fn duplicate_event_handle(event_handle: u64) -> u64
+    fn close_event_handle(event_handle: u64)
+    fn get_ui_level() -> u32
+    fn set_ui_level(level: u32) -> u32
+    fn rpc_is_server_listening(endpoint: str) -> u32
+    fn rpc_exchange_wine_msi(endpoint: str, proc_num: u32, payload: [u8]) -> HostBytesResult
+    fn loader_acquire_mapped_export(dll_path: str, proc_name: str) -> HostLoaderExport
+    fn loader_release_module(token: u64)
+    fn has_guest_dispatcher() -> bool
+    fn call_guest_custom_action(entry_va: u64, h_install: u32) -> Option<u32>
+    fn sys_alloc_string_len(units: [u16]) -> u64
+    fn sys_free_string(bstr: u64)
+    fn sys_string_byte_len(bstr: u64) -> u32
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, lcid: u32, flags: u16, vt: u16) -> i32
+    fn variant_clear(var_va: u64)
+    fn dos_date_to_variant_time_bits(dos_date: u16) -> Option<u64>
+    fn variant_time_bits_to_utc_filetime(date_bits: u64) -> Option<u64>
+    fn utc_filetime_to_variant_time_bits(ft: u64) -> Option<u64>
+    fn mb_to_wide_acp(bytes: [u8]) -> Option<Vec<u16>>
+
+    // 6. Sibling MSI core (`win32-msi` / `win32-msi-core` / `win32-msi-c`)
+    fn msi_is_handle_valid(h: u32) -> bool
+    fn msi_close_handle(h: u32) -> u32
+    fn msi_alloc_transaction_handle() -> u32
+    fn msi_alloc_file_record(path: str) -> u32
+    fn msi_set_last_error_code(code: Option<i32>)
+    fn msi_get_record_fields(h_record: u32) -> Option<Vec<HostFieldVal>>
+    fn msi_install_exists(h_install: u32) -> bool
+    fn msi_install_get_property(h_install: u32, name: str) -> Option<str>
+    fn msi_install_set_property(h_install: u32, name: str, value: Option<str>) -> u32
+    fn msi_install_format_path(h_install: u32, prefix: u8, token: str) -> Option<str>
+    fn msi_install_ui_level(h_install: u32) -> Option<u32>
+    fn msi_install_db_info(h_install: u32) -> Option<HostInstallDbInfo>
+    fn msi_db_open_bytes(bytes: [u8], is_patch: bool) -> u32
+    fn msi_db_close(db_id: u32)
+    fn msi_db_clone_to_session(db_id: u32) -> HostMsiHandleResult
+    fn msi_db_set_read_only(db_id: u32, read_only: bool)
+    fn msi_db_get_property(db_id: u32, name: str) -> Option<str>
+    fn msi_db_get_all_properties(db_id: u32) -> Vec<(str, str)>
+    fn msi_db_has_table(db_id: u32, table: str, case_insensitive: bool) -> bool
+    fn msi_db_populated_tables(db_id: u32) -> Vec<str>
+    fn msi_db_read_table(db_id: u32, table: str) -> Option<HostTable>
+    fn msi_db_remove_table(db_id: u32, table: str) -> Option<HostTable>
+    fn msi_db_replace_table(db_id: u32, table: str, data: HostTable) -> bool
+    fn msi_db_get_summary_str(db_id: u32, pid: u32) -> Option<str>
+    fn msi_db_get_summary_int(db_id: u32, pid: u32) -> Option<i32>
+    fn msi_db_apply_embedded(db_id: u32, mst_bytes: [u8], flags: i32) -> u32
+    fn msi_patch_plan(db_id: u32, patch_images: Vec<Vec<u8>>) -> HostPatchPlan
+    fn msi_patch_identity(bytes: [u8]) -> HostPatchIdentity
+    fn msi_evaluate_condition_props(props: Vec<(str, str)>, expr: str) -> i32
+    fn msi_evaluate_condition_handle(h_install: u32, expr: str) -> i32
+    fn msi_do_action(h_install: u32, action: str) -> u32
+    fn msi_advertised_features(db_id: u32, props: Vec<(str, str)>) -> HostPairsResult
+    /// `kind`: `0`=Configure, `1`=Reinstall, `2`=Component, `3`=File.
+    fn msi_maintenance_prepare(h_install: u32, kind: u8, name: str, arg: u32, source: Option<str>) -> HostMaintenanceResult
+    fn msi_open_product(product: str) -> HostMsiHandleResult
+    fn msi_call_export(name: str, args: [u64]) -> Option<u64>
+    fn msi_view_automation_error(h_view: u32) -> Option<str>
+    fn msi_enable_log_automation(mode: str, file: str) -> u32
+    fn msi_dll_version() -> Option<str>
+}
+
+/// Fail-closed default layer when no runtime host is wired.
+pub layer MsiBHost.Unavailable: MsiBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return false }
+        if len == 0u64 { return true }
+        checked_add64(addr, len).is_some()
+    }
+    fn current_process_id() -> u32 { 0u32 }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn get_local_time() -> HostSystemTime { HostSystemTime {} }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn set_env(_name: str, _value: str) -> bool { false }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn current_user_sid() -> Option<str> { .None }
+    fn canonicalize_sid(_text: str) -> HostStrResult { .Err(ERROR_INVALID_PARAMETER) }
+    fn current_sam_username() -> Option<str> { .None }
+    fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
+
+    fn offline_is_active() -> bool { false }
+    fn offline_context_pin_acquire(_write: bool) -> u32 { ERROR_SUCCESS }
+    fn offline_context_pin_release() {}
+    fn offline_allow_install() -> u32 { ERROR_SUCCESS }
+    fn offline_reject_write() -> u32 { ERROR_SUCCESS }
+    fn offline_remap_installer_path(_path: str) -> Option<str> { .None }
+    fn offline_open_key(_root: u64, _path: str, _sam: u32) -> HostHandleResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn offline_create_key_inheriting(_root: u64, _path: str, _sam: u32) -> HostCreateKeyResult { .Err(ERROR_ACCESS_DENIED) }
+
+    fn reg_open_key(_root: u64, _path: str, _sam: u32) -> HostHandleResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_create_key_inheriting(_root: u64, _path: str, _sam: u32) -> HostCreateKeyResult { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_close_key(_key: u64) {}
+    fn reg_query_value(_key: u64, _name: str) -> HostRegValue { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_set_value(_key: u64, _name: str, _kind: u32, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_key(_root: u64, _path: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_rename_key(_root: u64, _path: str, _new_name: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_key(_key: u64, _index: u32) -> HostStrResult { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_enum_value(_key: u64, _index: u32) -> HostStrResult { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_query_info(_key: u64) -> HostRegInfo { HostRegInfo {} }
+
+    fn installer_dir_roots() -> Option<HostInstallerRoots> { .None }
+    fn verify_and_create_installer_dir(_windows_dir: str, _installer_leaf: str) -> bool { false }
+    fn installed_path_exists(_path: str) -> bool { false }
+    fn installed_file_exists(_path: str) -> bool { false }
+    fn archive_read_file(_folder: str, _leaf: str, _max_bytes: u64) -> HostBytesResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn get_file_attributes(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn get_file_size(_path: str) -> Option<u64> { .None }
+
+    fn create_manual_reset_event() -> u64 { 0u64 }
+    fn duplicate_event_handle(_event_handle: u64) -> u64 { 0u64 }
+    fn close_event_handle(_event_handle: u64) {}
+    fn get_ui_level() -> u32 { INSTALLUILEVEL_NONE }
+    fn set_ui_level(_level: u32) -> u32 { INSTALLUILEVEL_NOCHANGE }
+    fn rpc_is_server_listening(_endpoint: str) -> u32 { RPC_S_SERVER_UNAVAILABLE }
+    fn rpc_exchange_wine_msi(_endpoint: str, _proc_num: u32, _payload: [u8]) -> HostBytesResult { .Err(RPC_S_SERVER_UNAVAILABLE) }
+    fn loader_acquire_mapped_export(_dll_path: str, _proc_name: str) -> HostLoaderExport { .Err(ERROR_MOD_NOT_FOUND) }
+    fn loader_release_module(_token: u64) {}
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest_custom_action(_entry_va: u64, _h_install: u32) -> Option<u32> { .None }
+    fn sys_alloc_string_len(_units: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+    fn sys_string_byte_len(_bstr: u64) -> u32 { 0u32 }
+    fn variant_change_type_ex(_dst_va: u64, _src_va: u64, _lcid: u32, _flags: u16, _vt: u16) -> i32 { E_NOTIMPL }
+    fn variant_clear(_var_va: u64) {}
+    fn dos_date_to_variant_time_bits(_dos_date: u16) -> Option<u64> { .None }
+    fn variant_time_bits_to_utc_filetime(_date_bits: u64) -> Option<u64> { .None }
+    fn utc_filetime_to_variant_time_bits(_ft: u64) -> Option<u64> { .None }
+    fn mb_to_wide_acp(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+
+    fn msi_is_handle_valid(_h: u32) -> bool { false }
+    fn msi_close_handle(_h: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn msi_alloc_transaction_handle() -> u32 { 0u32 }
+    fn msi_alloc_file_record(_path: str) -> u32 { 0u32 }
+    fn msi_set_last_error_code(_code: Option<i32>) {}
+    fn msi_get_record_fields(_h_record: u32) -> Option<Vec<HostFieldVal>> { .None }
+    fn msi_install_exists(_h_install: u32) -> bool { false }
+    fn msi_install_get_property(_h_install: u32, _name: str) -> Option<str> { .None }
+    fn msi_install_set_property(_h_install: u32, _name: str, _value: Option<str>) -> u32 { ERROR_INVALID_HANDLE }
+    fn msi_install_format_path(_h_install: u32, _prefix: u8, _token: str) -> Option<str> { .None }
+    fn msi_install_ui_level(_h_install: u32) -> Option<u32> { .None }
+    fn msi_install_db_info(_h_install: u32) -> Option<HostInstallDbInfo> { .None }
+    fn msi_db_open_bytes(_bytes: [u8], _is_patch: bool) -> u32 { 0u32 }
+    fn msi_db_close(_db_id: u32) {}
+    fn msi_db_clone_to_session(_db_id: u32) -> HostMsiHandleResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_db_set_read_only(_db_id: u32, _read_only: bool) {}
+    fn msi_db_get_property(_db_id: u32, _name: str) -> Option<str> { .None }
+    fn msi_db_get_all_properties(_db_id: u32) -> Vec<(str, str)> { Vec.new() }
+    fn msi_db_has_table(_db_id: u32, _table: str, _case_insensitive: bool) -> bool { false }
+    fn msi_db_populated_tables(_db_id: u32) -> Vec<str> { Vec.new() }
+    fn msi_db_read_table(_db_id: u32, _table: str) -> Option<HostTable> { .None }
+    fn msi_db_remove_table(_db_id: u32, _table: str) -> Option<HostTable> { .None }
+    fn msi_db_replace_table(_db_id: u32, _table: str, _data: HostTable) -> bool { false }
+    fn msi_db_get_summary_str(_db_id: u32, _pid: u32) -> Option<str> { .None }
+    fn msi_db_get_summary_int(_db_id: u32, _pid: u32) -> Option<i32> { .None }
+    fn msi_db_apply_embedded(_db_id: u32, _mst_bytes: [u8], _flags: i32) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_patch_plan(_db_id: u32, _patch_images: Vec<Vec<u8>>) -> HostPatchPlan { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_patch_identity(_bytes: [u8]) -> HostPatchIdentity { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_evaluate_condition_props(_props: Vec<(str, str)>, _expr: str) -> i32 { -1i32 }
+    fn msi_evaluate_condition_handle(_h_install: u32, _expr: str) -> i32 { -1i32 }
+    fn msi_do_action(_h_install: u32, _action: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_advertised_features(_db_id: u32, _props: Vec<(str, str)>) -> HostPairsResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_maintenance_prepare(_h_install: u32, _kind: u8, _name: str, _arg: u32, _source: Option<str>) -> HostMaintenanceResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_open_product(_product: str) -> HostMsiHandleResult { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn msi_call_export(_name: str, _args: [u64]) -> Option<u64> { .None }
+    fn msi_view_automation_error(_h_view: u32) -> Option<str> { .None }
+    fn msi_enable_log_automation(_mode: str, _file: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn msi_dll_version() -> Option<str> { .None }
+}

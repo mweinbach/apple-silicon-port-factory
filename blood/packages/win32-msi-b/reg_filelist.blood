@@ -1,0 +1,839 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/
+// {filelist,filelist/changes}.rs, adapted from Wine 12.0-rc2 dlls/msi/
+// {patch.c,tests/patch.c}. Copyright (C) 2004-2005 Aric Stewart and 2010-2011
+// Hans Leidekker for CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Embedded MS-CFB transform extraction (`stored_transform` / `embedded_transform`),
+/// validated package byte loading, patch file-change resolution, and
+/// `MsiGetPatchFileList{A,W}`.
+namespace win32_msi_b
+
+priv const MAX_TRANSFORM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const SUMMARY_STREAM_NAME: str = "\u{0005}SummaryInformation"
+
+priv fn valid_storage_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if str_utf16_len(name) > 31u64 { return false }
+    !str_contains_byte(name, 47u8) && !str_contains_byte(name, 92u8)
+        && !str_contains_byte(name, 58u8) && !str_contains_byte(name, 0u8)
+}
+
+/// Materialize a flat `.mst` CFB from a direct child storage of an `.msi`/`.msp`.
+pub fn stored_transform(bytes: [u8], name: str, expected_root: [u8; 16]) -> Result<Vec<u8>, u32> {
+    if !valid_storage_name(name) { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let .Ok(cf) = try ms_cfb.CompoundFile.open(ms_cfb.Slice.new(bytes)) else {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    if !eq_u8_arr16(cf.root_entry().clsid().to_bytes_le(), expected_root) {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let storage_path = "/$name"
+    let .Ok(entry) = try cf.entry(storage_path) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    if !entry.is_storage() || !eq_u8_arr16(entry.clsid().to_bytes_le(), CLSID_CFB_TRANSFORM) {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let .Ok(image) = try ms_cfb.CompoundFile.create(ms_cfb.Buffer.new()) else {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    if (try image.set_storage_clsid("/", ms_cfb.Uuid.from_bytes_le(CLSID_CFB_TRANSFORM))).is_err() {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let .Ok(children) = try cf.read_storage(storage_path) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    let budget = std.num.min(MAX_TRANSFORM_BYTES, bytes.len())
+    let names: Vec<(str, str, u64)> = Vec.new()
+    for i in 0u64..children.len() {
+        let ch = children[i]
+        if ch.is_storage() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        let cn: str = ""
+        cn.push(ch.name())
+        let cp: str = ""
+        cp.push(ch.path())
+        let cl = ch.len()
+        if !ch.is_stream() || !valid_storage_name(cn) || names.len() >= 4096u64 {
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+        if cl > budget { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+        budget -= cl
+        names.push((move cn, move cp, cl))
+    }
+    if names.is_empty() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    for i in 0u64..names.len() {
+        let cn = names[i].0.clone()
+        let cp = names[i].1.clone()
+        let cl = names[i].2
+        let buf: Vec<u8> = Vec.with_capacity(cl)
+        for _ in 0u64..cl { buf.push(0u8) }
+        if cl > 0u64 {
+            let .Ok(stream) = try cf.open_stream(cp) else { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+            if (try stream.read_exact(mut buf.items.slice_mut(0u64, cl))).is_err() {
+                return .Err(ERROR_PATCH_PACKAGE_INVALID)
+            }
+        }
+        let dst_path: str = "/"
+        dst_path.push(cn)
+        if (try image.write_new_stream(dst_path, buf.view_of())).is_err() {
+            return .Err(ERROR_PATCH_PACKAGE_INVALID)
+        }
+    }
+    if (try image.flush()).is_err() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    .Ok(ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move image)))
+}
+
+pub fn embedded_transform(bytes: [u8], name: str) -> Result<Vec<u8>, u32> {
+    stored_transform(bytes, name, CLSID_CFB_PATCH)
+}
+
+priv const MSI_STREAM_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+
+priv fn decode_msi_stream_name(name: str) -> Option<(bool, str)> {
+    let units = str_to_utf16_units(name)
+    let is_table = units.len() > 0u64 && units[0u64] == 0x4840u16
+    let start: u64 = if is_table { 1u64 } else { 0u64 }
+    let out: Vec<u16> = Vec.new()
+    for i in start..units.len() {
+        let ch = units[i]
+        if ch == 0u16 { return .None }
+        if ch >= 0x3800u16 && ch <= 0x47FFu16 {
+            let pair = (ch - 0x3800u16).to_u64()
+            out.push(MSI_STREAM_ALPHABET.byte(pair & 63u64).to_u16())
+            out.push(MSI_STREAM_ALPHABET.byte(pair >> 6u64).to_u16())
+        } else if ch >= 0x4800u16 && ch <= 0x483Fu16 {
+            out.push(MSI_STREAM_ALPHABET.byte((ch - 0x4800u16).to_u64()).to_u16())
+        } else {
+            out.push(ch)
+        }
+    }
+    let .Some(decoded) = utf16_units_to_str(out.view_of()) else { return .None }
+    if decoded.is_empty() { return .None }
+    .Some((is_table, move decoded))
+}
+
+pub fn cfb_has_table_stream(bytes: [u8], table_name: str) -> bool {
+    let .Ok(cf) = try ms_cfb.CompoundFile.open(ms_cfb.Slice.new(bytes)) else { return false }
+    let entries = cf.read_root_storage()
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !e.is_stream() { continue }
+        if decode_msi_stream_name(e.name()) is .Some((is_table, decoded)) {
+            if is_table && decoded == table_name { return true }
+        }
+    }
+    false
+}
+
+pub fn summary_of_bytes(bytes: [u8]) -> Result<Map<u32, SummaryVal>, u32> {
+    let .Ok(cf) = try ms_cfb.CompoundFile.open(ms_cfb.Slice.new(bytes)) else {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let .Ok(stream) = try cf.open_stream("/$SUMMARY_STREAM_NAME") else {
+        return .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+    let raw: Vec<u8> = Vec.new()
+    if (try stream.read_to_end(mut raw)).is_err() { return .Err(ERROR_PATCH_PACKAGE_INVALID) }
+    match parse_summary_stream(raw.view_of()) {
+        .Some(m) => .Ok(move m)
+        .None => .Err(ERROR_PATCH_PACKAGE_INVALID)
+    }
+}
+
+pub fn verify_patch_pair(bytes: [u8], name: str, expected: Option<str>) -> u32 {
+    let props = match summary_of_bytes(bytes) { .Ok(m) => move m, .Err(e) => return e }
+    let list_s = match props.get_view(8u32) {
+        .Some(.Str(s)) => s.clone()
+        _ => return ERROR_PATCH_PACKAGE_INVALID
+    }
+    if expected is .Some(exp) {
+        let rev = match props.get_view(9u32) {
+            .Some(.Str(s)) => s.clone()
+            _ => return ERROR_PATCH_PACKAGE_INVALID
+        }
+        if rev.len() < 38u64 || !str_eq_ci(rev[0u64..38u64], exp) {
+            return ERROR_BAD_CONFIGURATION
+        }
+    }
+    let parts = list_s.split(";")
+    let primary = ":$name"
+    let companion = ":#$name"
+    for i in 0u64..parts.len() {
+        if parts[i] == primary {
+            if i + 1u64 < parts.len() && parts[i + 1u64] == companion {
+                return ERROR_SUCCESS
+            }
+            return ERROR_PATCH_PACKAGE_INVALID
+        }
+    }
+    ERROR_PATCH_PACKAGE_INVALID
+}
+
+pub fn valid_cache_path(name: str) -> bool needs { MsiBHost } {
+    if !valid_absolute(name) { return false }
+    if !str_contains_byte(name, 37u8) { return true }
+    match MsiBHost.expand_env(name) {
+        .Some(expanded) => expanded == name
+        .None => false
+    }
+}
+
+pub fn package_bytes(filename_in: str, mut budget: u64, err_code: u32) -> Result<Vec<u8>, u32> needs { MsiBHost } {
+    let pin = MsiBHost.offline_context_pin_acquire(false)
+    if pin != ERROR_SUCCESS { return .Err(pin) }
+    let filename = if MsiBHost.offline_is_active() {
+        let .Some(mapped) = MsiBHost.offline_remap_installer_path(filename_in) else {
+            MsiBHost.offline_context_pin_release()
+            return .Err(err_code)
+        }
+        move mapped
+    } else {
+        filename_in.clone()
+    }
+    let ok = valid_cache_path(filename) && MsiBHost.installed_path_exists(filename)
+    if !ok {
+        MsiBHost.offline_context_pin_release()
+        return .Err(err_code)
+    }
+    let .Some((dir, leaf)) = rsplit_once_slash(filename) else {
+        MsiBHost.offline_context_pin_release()
+        return .Err(err_code)
+    }
+    let r = MsiBHost.archive_read_file("$dir\\", leaf, budget)
+    MsiBHost.offline_context_pin_release()
+    match r {
+        .Ok(data) => {
+            if data.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+            budget -= data.len()
+            .Ok(move data)
+        }
+        .Err(e) => .Err(if e == ERROR_OUTOFMEMORY { ERROR_OUTOFMEMORY } else { err_code })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `filelist/changes.rs`: `_TransformView` diffing and destination resolution
+// ---------------------------------------------------------------------------
+
+priv fn is_msi_ident_file(s: str) -> bool {
+    if s.is_empty() || s.len() > 72u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != 46u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+priv struct IndexedTable {
+    tbl: HostTable
+    by_key: Map<str, u64>
+}
+
+priv fn index_table(db_id: u32, name: str) -> Result<IndexedTable, u32> needs { MsiBHost } {
+    let .Some(tbl) = MsiBHost.msi_db_read_table(db_id, name) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    let .Some(key_col) = tbl_col_index(tbl, name) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    let key_count: u64 = 0u64
+    for i in 0u64..tbl.columns.len() {
+        if tbl.columns[i].is_key { key_count += 1u64 }
+    }
+    if !tbl.columns[key_col].is_key || key_count != 1u64 { return .Err(ERROR_BAD_CONFIGURATION) }
+    let by_key: Map<str, u64> = Map.new()
+    for r in 0u64..tbl.rows.len() {
+        let row = tbl.rows[r].view_of()
+        if key_col >= row.len() { return .Err(ERROR_BAD_CONFIGURATION) }
+        if row[key_col] is .Str(id) {
+            if id.is_empty() || by_key.contains(id) { return .Err(ERROR_BAD_CONFIGURATION) }
+            by_key.insert(id.clone(), r)
+        } else {
+            return .Err(ERROR_BAD_CONFIGURATION)
+        }
+    }
+    .Ok(IndexedTable { tbl: move tbl, by_key: move by_key })
+}
+
+priv fn idx_field(it: IndexedTable, key: str, col: str) -> Result<HostFieldVal, u32> {
+    let .Some(ci) = tbl_col_index(it.tbl, col) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    let .Some(ri) = it.by_key.lookup(key) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    let row = it.tbl.rows[ri].view_of()
+    if ci >= row.len() { return .Err(ERROR_BAD_CONFIGURATION) }
+    .Ok(clone_field_val(row[ci]))
+}
+
+priv fn idx_text(it: IndexedTable, key: str, col: str) -> Result<str, u32> {
+    match idx_field(it, key, col) {
+        .Ok(.Str(v)) => if v.is_empty() { .Err(ERROR_BAD_CONFIGURATION) } else { .Ok(move v) }
+        _ => .Err(ERROR_BAD_CONFIGURATION)
+    }
+}
+
+priv fn idx_file_component(comps: IndexedTable, comp: str) -> Result<bool, u32> {
+    match idx_field(comps, comp, "Attributes") {
+        .Ok(.Int(a)) => .Ok((a & (1i32 | 4i32 | 32i32)) == 0i32)
+        _ => .Err(ERROR_BAD_CONFIGURATION)
+    }
+}
+
+priv fn idx_file_names(files: IndexedTable, id: str) -> Result<(str, str), u32> {
+    let name = match idx_text(files, id, "FileName") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let (short_n, long_n) = match split_once_byte(name, 124u8) {
+        .Some(p) => move p
+        .None => (name.clone(), name.clone())
+    }
+    if !valid_leaf(short_n) || !valid_leaf(long_n) { return .Err(ERROR_BAD_CONFIGURATION) }
+    .Ok((move short_n, move long_n))
+}
+
+priv struct FileDest {
+    key: Option<str>
+    registered: str
+    short_names: bool
+}
+
+priv fn resolve_dest(
+    product: str,
+    context: u32,
+    comp: str,
+    files: IndexedTable,
+    comps: IndexedTable,
+    default_short: bool,
+) -> Result<FileDest, u32> needs { MsiBHost } {
+    let is_fc = match idx_file_component(comps, comp) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    if !is_fc { return .Err(ERROR_FUNCTION_FAILED) }
+    let code = match idx_text(comps, comp, "ComponentId") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let (installed, path) = match reg_component_registration(product, code, .None, context) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(ERROR_UNKNOWN_COMPONENT)
+    }
+    if !installed { return .Err(ERROR_UNKNOWN_COMPONENT) }
+    let registered = path.replace("/", "\\")
+    let use_short = default_short
+    let kp = match idx_field(comps, comp, "KeyPath") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let key_id: Option<str> = match kp {
+        .Null => {
+            if !registered.ends_with("\\") { return .Err(ERROR_BAD_CONFIGURATION) }
+            .None
+        }
+        .Str(id) => {
+            let fc = match idx_text(files, id, "Component_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            if fc != comp || !valid_absolute(registered) { return .Err(ERROR_BAD_CONFIGURATION) }
+            let (alias, nm) = match idx_file_names(files, id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let leaf = match rsplit_once_byte(registered, 92u8) {
+                .Some((_, l)) => move l
+                .None => registered.clone()
+            }
+            if !str_eq_ci(leaf, nm) && !str_eq_ci(leaf, alias) { return .Err(ERROR_BAD_CONFIGURATION) }
+            if !str_eq_ci(alias, nm) { use_short = str_eq_ci(leaf, alias) }
+            .Some(move id)
+        }
+        _ => return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    .Ok(FileDest { key: move key_id, registered: move registered, short_names: use_short })
+}
+
+priv fn dest_path_for(d: FileDest, id: str, files: IndexedTable) -> Result<str, u32> {
+    if d.key is .Some(k) {
+        if k == id { return .Ok(d.registered.clone()) }
+    }
+    let .Some((dir, _)) = rsplit_once_byte(d.registered, 92u8) else { return .Err(ERROR_BAD_CONFIGURATION) }
+    let (alias, nm) = match idx_file_names(files, id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let chosen = if d.short_names { move alias } else { move nm }
+    let res = "$dir\\$chosen"
+    if !valid_absolute(res) { return .Err(ERROR_BAD_CONFIGURATION) }
+    .Ok(move res)
+}
+
+priv fn inspect_transform_view(
+    db_id: u32,
+    view: HostTable,
+    mut changed_files: Set<str>,
+    mut added_comps: Set<str>,
+) -> u32 needs { MsiBHost } {
+    let comp_rows: Set<str> = Set.new()
+    let dir_rows: Set<str> = Set.new()
+    for r in 0u64..view.rows.len() {
+        let row = view.rows[r].view_of()
+        if row.len() != 5u64 { return ERROR_PATCH_PACKAGE_INVALID }
+        let .Str(table_raw) = row[0u64] else { return ERROR_PATCH_PACKAGE_INVALID }
+        let .Str(col_raw) = row[1u64] else { return ERROR_PATCH_PACKAGE_INVALID }
+        let table = str_to_upper_ascii(table_raw)
+        let column = str_to_upper_ascii(col_raw)
+        let differs = row[4u64] != row[3u64]
+        let old_is_null = row[4u64] is .Null
+        if table == "MOVEFILE" || table == "DUPLICATEFILE" || table == "REMOVEFILE" {
+            return ERROR_FUNCTION_FAILED
+        }
+        if table == "COMPONENT" || table == "DIRECTORY" {
+            if column == "DROP" || column == "DELETE" || (!old_is_null && differs) {
+                return ERROR_FUNCTION_FAILED
+            }
+            if differs || column == "INSERT" {
+                let .Str(id) = row[2u64] else { return ERROR_FUNCTION_FAILED }
+                if id.is_empty() || id.len() > 72u64 { return ERROR_PATCH_PACKAGE_INVALID }
+                if table == "COMPONENT" { let _ = comp_rows.insert(id.clone()) }
+                else { let _ = dir_rows.insert(id.clone()) }
+            }
+            continue
+        }
+        if table != "FILE" && table != "MSIFILEHASH" && table != "PATCH" { continue }
+        if column == "DROP" || column == "DELETE" { return ERROR_FUNCTION_FAILED }
+        let id = match row[2u64] {
+            .Str(s) => s.clone()
+            .Null => continue
+            _ => return ERROR_PATCH_PACKAGE_INVALID
+        }
+        if table == "FILE" && (column == "FILENAME" || column == "COMPONENT_") && !old_is_null && differs {
+            return ERROR_FUNCTION_FAILED
+        }
+        if !differs && column != "INSERT" { continue }
+        let file_key = if table == "PATCH" {
+            let .Some((nm, seq_s)) = split_once_byte(id, 9u8) else { return ERROR_PATCH_PACKAGE_INVALID }
+            let .Some(seq) = parse_i32_strict(seq_s) else { return ERROR_PATCH_PACKAGE_INVALID }
+            if seq <= 0i32 { return ERROR_PATCH_PACKAGE_INVALID }
+            move nm
+        } else {
+            move id
+        }
+        if !is_msi_ident_file(file_key) { return ERROR_PATCH_PACKAGE_INVALID }
+        let _ = changed_files.insert(move file_key)
+        if changed_files.len() > 131_072u64 { return ERROR_OUTOFMEMORY }
+    }
+    if comp_rows.len() > 0u64 {
+        let prior = match index_table(db_id, "Component") { .Ok(t) => move t, .Err(e) => return e }
+        let ks = comp_rows.items_view()
+        for id in ks {
+            if prior.by_key.contains(id) { return ERROR_FUNCTION_FAILED }
+            let _ = added_comps.insert(id.clone())
+            if added_comps.len() > 131_072u64 { return ERROR_OUTOFMEMORY }
+        }
+    }
+    if dir_rows.len() > 0u64 {
+        let prior = match index_table(db_id, "Directory") { .Ok(t) => move t, .Err(e) => return e }
+        let ks = dir_rows.items_view()
+        for id in ks {
+            if prior.by_key.contains(id) { return ERROR_FUNCTION_FAILED }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn resolve_changed_paths(
+    db_id: u32,
+    product: str,
+    context: u32,
+    changed_files: Set<str>,
+    added_comps: Set<str>,
+) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    if changed_files.len() == 0u64 { return .Ok(Vec.new()) }
+    let file_ids: Vec<str> = Vec.with_capacity(changed_files.len())
+    let raw_ids = changed_files.items_view()
+    for id in raw_ids { file_ids.push(id.clone()) }
+    file_ids.sort_by { a, b =>
+        let c = cmp_ascii(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }
+    let files = match index_table(db_id, "File") { .Ok(t) => move t, .Err(e) => return .Err(e) }
+    let comps = match index_table(db_id, "Component") { .Ok(t) => move t, .Err(e) => return .Err(e) }
+    let short_prop = if MsiBHost.msi_db_get_property(db_id, "SHORTFILENAMES") is .Some(v) { !v.is_empty() } else { false }
+    let checked: Set<str> = Set.new()
+    let dests: Map<str, FileDest> = Map.new()
+    let inherited: Map<str, Option<FileDest>> = Map.new()
+    let budget: u64 = 32u64 * 1024u64 * 1024u64
+    for i in 0u64..file_ids.len() {
+        let comp = match idx_text(files, file_ids[i], "Component_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+        if !checked.insert(comp.clone()) { continue }
+        if added_comps.contains(comp) {
+            let is_fc = match idx_file_component(comps, comp) { .Ok(b) => b, .Err(e) => return .Err(e) }
+            let opt_bit = match idx_field(comps, comp, "Attributes") {
+                .Ok(.Int(a)) => (a & 2i32) != 0i32
+                _ => return .Err(ERROR_BAD_CONFIGURATION)
+            }
+            let cond_null = match idx_field(comps, comp, "Condition") {
+                .Ok(.Null) => true
+                .Ok(_) => false
+                .Err(e) => return .Err(e)
+            }
+            if !is_fc || opt_bit || !cond_null { return .Err(ERROR_FUNCTION_FAILED) }
+            let cid = match idx_text(comps, comp, "ComponentId") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let reg_unknown = match reg_component_registration(product, cid, .None, context) {
+                .Err(st) => st == INSTALLSTATE_UNKNOWN
+                .Ok(_) => false
+            }
+            if !reg_unknown { return .Err(ERROR_BAD_CONFIGURATION) }
+            match idx_field(comps, comp, "KeyPath") {
+                .Ok(.Null) => {}
+                .Ok(.Str(kid)) => {
+                    let kfc = match idx_text(files, kid, "Component_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+                    if kfc != comp { return .Err(ERROR_BAD_CONFIGURATION) }
+                    if idx_file_names(files, kid) is .Err(e) { return .Err(e) }
+                }
+                _ => return .Err(ERROR_BAD_CONFIGURATION)
+            }
+            let dir = match idx_text(comps, comp, "Directory_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            if !inherited.contains(dir) { inherited.insert(move dir, .None) }
+        } else {
+            let d = match resolve_dest(product, context, comp, files, comps, short_prop) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if d.registered.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+            budget -= d.registered.len()
+            dests.insert(move comp, move d)
+        }
+    }
+    if inherited.len() > 0u64 {
+        let dirs = match index_table(db_id, "Directory") { .Ok(t) => move t, .Err(e) => return .Err(e) }
+        let iks = inherited.keys_view()
+        for dk in iks {
+            if !dirs.by_key.contains(dk) { return .Err(ERROR_BAD_CONFIGURATION) }
+        }
+        let cks = comps.by_key.keys_view()
+        for comp in cks {
+            if added_comps.contains(comp) { continue }
+            let dir = match idx_text(comps, comp, "Directory_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            if !inherited.contains(dir) { continue }
+            let is_fc = match idx_file_component(comps, comp) { .Ok(b) => b, .Err(e) => return .Err(e) }
+            let has_cid = match idx_field(comps, comp, "ComponentId") {
+                .Ok(.Null) => false
+                .Ok(_) => true
+                .Err(e) => return .Err(e)
+            }
+            if !is_fc || !has_cid { continue }
+            let d = if dests.get_view(comp) is .Some(ex) {
+                let ek: Option<str> = if ex.key is .Some(s) { .Some(s.clone()) } else { .None }
+                FileDest { key: move ek, registered: ex.registered.clone(), short_names: ex.short_names }
+            } else {
+                match resolve_dest(product, context, comp, files, comps, short_prop) {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        if e == ERROR_UNKNOWN_COMPONENT { continue }
+                        return .Err(e)
+                    }
+                }
+            }
+            let .Some((parent, _)) = rsplit_once_byte(d.registered, 92u8) else { return .Err(ERROR_BAD_CONFIGURATION) }
+            let anchor_dir = "$parent\\"
+            let prev = inherited.remove(dir) ?? .None
+            match prev {
+                .Some(ex) => {
+                    if !str_eq_ci(ex.registered, anchor_dir) || d.short_names != ex.short_names {
+                        return .Err(ERROR_FUNCTION_FAILED)
+                    }
+                    let chosen = if cmp_ascii(anchor_dir, ex.registered) < 0i32 { move anchor_dir } else { ex.registered.clone() }
+                    inherited.insert(move dir, .Some(FileDest { key: .None, registered: move chosen, short_names: ex.short_names }))
+                }
+                .None => {
+                    if anchor_dir.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+                    budget -= anchor_dir.len()
+                    inherited.insert(move dir, .Some(FileDest { key: .None, registered: move anchor_dir, short_names: d.short_names }))
+                }
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..file_ids.len() {
+        let comp = match idx_text(files, file_ids[i], "Component_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+        let d_opt: Option<FileDest> = if dests.get_view(comp) is .Some(ex) {
+            let ek: Option<str> = if ex.key is .Some(s) { .Some(s.clone()) } else { .None }
+            .Some(FileDest { key: move ek, registered: ex.registered.clone(), short_names: ex.short_names })
+        } else {
+            let dir = match idx_text(comps, comp, "Directory_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            match inherited.get_view(dir) {
+                .Some(.Some(ex)) => .Some(FileDest { key: .None, registered: ex.registered.clone(), short_names: ex.short_names })
+                _ => .None
+            }
+        }
+        let .Some(dest) = d_opt else { return .Err(ERROR_UNKNOWN_COMPONENT) }
+        let path = match dest_path_for(dest, file_ids[i], files) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+        if path.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+        budget -= path.len()
+        if seen.insert(str_to_upper_ascii(path)) { out.push(move path) }
+    }
+    .Ok(move out)
+}
+
+priv fn apply_patch_mst(
+    db_id: u32,
+    mst: [u8],
+    record_changes: bool,
+    mut changed_files: Set<str>,
+    mut added_comps: Set<str>,
+) -> u32 needs { MsiBHost } {
+    let props = match summary_of_bytes(mst) { .Ok(m) => move m, .Err(e) => return e }
+    let flags: i32 = match props.get_view(16u32) {
+        .Some(.Int(n)) => {
+            if (n & 0xFFC0i32) != 0i32 { return ERROR_PATCH_PACKAGE_INVALID }
+            n & 0x3Fi32
+        }
+        .None => 0i32
+        _ => return ERROR_PATCH_PACKAGE_INVALID
+    }
+    if record_changes {
+        let rc = MsiBHost.msi_db_apply_embedded(db_id, mst, flags | 0x100i32)
+        if rc != ERROR_SUCCESS { return rc }
+        let .Some(view) = MsiBHost.msi_db_remove_table(db_id, "_TransformView") else {
+            return ERROR_PATCH_PACKAGE_INVALID
+        }
+        let irc = inspect_transform_view(db_id, view, mut changed_files, mut added_comps)
+        if irc != ERROR_SUCCESS { return irc }
+    }
+    MsiBHost.msi_db_apply_embedded(db_id, mst, flags)
+}
+
+priv fn db_matches_product(db_id: u32, product: str) -> bool needs { MsiBHost } {
+    if MsiBHost.msi_db_get_property(db_id, "ProductCode") is .Some(code) {
+        return str_eq_ci(code, product)
+    }
+    false
+}
+
+priv fn compute_patch_file_paths(product: str, patches: [str]) -> Result<Vec<str>, u32> needs { MsiBHost } {
+    let order: [u32; 3] = [2u32, 1u32, 4u32]
+    let found_inst: Option<(u32, str)> = .None
+    for i in 0u64..3u64 {
+        let c = order[i]
+        match reg_product_property(product, .None, .Some(c), "LocalPackage") {
+            .Ok(p) => {
+                found_inst = .Some((c, move p))
+                break
+            }
+            .Err(e) => {
+                if e != ERROR_UNKNOWN_PRODUCT && e != ERROR_UNKNOWN_PROPERTY { return .Err(e) }
+            }
+        }
+    }
+    let .Some((context, cache)) = found_inst else { return .Err(ERROR_UNKNOWN_PRODUCT) }
+    let transforms = match reg_product_property(product, .None, .Some(context), "Transforms") {
+        .Ok(s) => move s
+        .Err(e) => if e == ERROR_UNKNOWN_PRODUCT || e == ERROR_UNKNOWN_PROPERTY { "" } else { return .Err(e) }
+    }
+    let budget = MAX_MSI_BUDGET
+    let base_bytes = match package_bytes(cache, mut budget, ERROR_INSTALL_PACKAGE_OPEN_FAILED) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let db_id = MsiBHost.msi_db_open_bytes(base_bytes.view_of(), false)
+    if db_id == 0u32 { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let dummy_f: Set<str> = Set.new()
+    let dummy_c: Set<str> = Set.new()
+    if !db_matches_product(db_id, product) || MsiBHost.msi_db_has_table(db_id, "_TransformView", true) {
+        MsiBHost.msi_db_close(db_id)
+        return .Err(ERROR_BAD_CONFIGURATION)
+    }
+    MsiBHost.msi_db_set_read_only(db_id, false)
+    if !transforms.is_empty() {
+        let parts = transforms.split(";")
+        for i in 0u64..parts.len() {
+            if i >= MAX_PATCHES {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_OUTOFMEMORY)
+            }
+            let entry = parts[i]
+            if !entry.starts_with(":") {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+            let img = match stored_transform(base_bytes.view_of(), entry[1u64..entry.len()], CLSID_CFB_DATABASE) {
+                .Ok(v) => move v
+                .Err(_) => {
+                    MsiBHost.msi_db_close(db_id)
+                    return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+                }
+            }
+            if apply_patch_mst(db_id, img.view_of(), false, mut dummy_f, mut dummy_c) != ERROR_SUCCESS {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_INSTALL_TRANSFORM_FAILURE)
+            }
+            if !db_matches_product(db_id, product) {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+        }
+    }
+    let cached = match reg_patches_applied_for(product, .None, context) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(e)
+        }
+    }
+    if sat_add64(cached.len(), patches.len()) > MAX_PATCHES {
+        MsiBHost.msi_db_close(db_id)
+        return .Err(ERROR_OUTOFMEMORY)
+    }
+    let inputs: Vec<Vec<u8>> = Vec.with_capacity(cached.len() + patches.len())
+    for i in 0u64..cached.len() {
+        match package_bytes(cached[i].1, mut budget, ERROR_PATCH_PACKAGE_OPEN_FAILED) {
+            .Ok(b) => inputs.push(move b)
+            .Err(e) => {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(e)
+            }
+        }
+    }
+    for i in 0u64..patches.len() {
+        match package_bytes(patches[i], mut budget, ERROR_PATCH_PACKAGE_OPEN_FAILED) {
+            .Ok(b) => inputs.push(move b)
+            .Err(e) => {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(e)
+            }
+        }
+    }
+    let inputs_copy: Vec<Vec<u8>> = Vec.with_capacity(inputs.len())
+    for i in 0u64..inputs.len() { inputs_copy.push(clone_bytes(inputs[i].view_of())) }
+    let plan = match MsiBHost.msi_patch_plan(db_id, inputs_copy) {
+        .Ok(p) => move p
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(e)
+        }
+    }
+    let bad_plan = plan.len() != inputs.len()
+    if !bad_plan {
+        for i in 0u64..cached.len() {
+            if plan[i].0 >= cached.len() {
+                bad_plan = true
+                break
+            }
+        }
+    }
+    if bad_plan {
+        MsiBHost.msi_db_close(db_id)
+        return .Err(ERROR_PATCH_NO_SEQUENCE)
+    }
+    let changed_files: Set<str> = Set.new()
+    let added_comps: Set<str> = Set.new()
+    for i in 0u64..plan.len() {
+        let idx = plan[i].0
+        let nm = plan[i].1
+        if idx >= inputs.len() {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(ERROR_PATCH_NO_SEQUENCE)
+        }
+        let exp: Option<str> = if idx < cached.len() { .Some(cached[idx].0.clone()) } else { .None }
+        let is_new = exp.is_none()
+        let vrc = verify_patch_pair(inputs[idx].view_of(), nm, exp)
+        if vrc != ERROR_SUCCESS {
+            MsiBHost.msi_db_close(db_id)
+            return .Err(vrc)
+        }
+        let subs: Vec<str> = Vec.new()
+        subs.push(nm.clone())
+        subs.push("#$nm")
+        for si in 0u64..2u64 {
+            let mst = match embedded_transform(inputs[idx].view_of(), subs[si]) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    MsiBHost.msi_db_close(db_id)
+                    return .Err(e)
+                }
+            }
+            let arc = apply_patch_mst(db_id, mst.view_of(), is_new, mut changed_files, mut added_comps)
+            if arc != ERROR_SUCCESS {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(arc)
+            }
+            if !db_matches_product(db_id, product) {
+                MsiBHost.msi_db_close(db_id)
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+        }
+    }
+    let out = resolve_changed_paths(db_id, product, context, changed_files, added_comps)
+    MsiBHost.msi_db_close(db_id)
+    move out
+}
+
+pub fn msi_get_patch_file_list(
+    mut state: MsiBState,
+    prod_va: u64,
+    patches_va: u64,
+    count_va: u64,
+    records_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let err: u32 = ERROR_SUCCESS
+    let overlap = count_va < sat_add64(records_va, 8u64) && records_va < sat_add64(count_va, 4u64)
+    if count_va == 0u64 || records_va == 0u64 || !host_accessible(count_va, 4u64, true)
+        || !host_accessible(records_va, 8u64, true) || overlap
+    {
+        err = ERROR_INVALID_PARAMETER
+    } else {
+        match read_terminated_input(prod_va, wide, 39u64) {
+            .Err(e) => { err = e }
+            .Ok(product) => {
+                if !is_valid_guid_braced(product) {
+                    err = ERROR_INVALID_PARAMETER
+                } else {
+                    match read_terminated_input(patches_va, wide, 32_768u64) {
+                        .Err(e) => { err = e }
+                        .Ok(list_s) => {
+                            let raw_parts = list_s.split(";")
+                            let patches: Vec<str> = Vec.with_capacity(raw_parts.len())
+                            let valid = raw_parts.len() <= MAX_PATCHES
+                            for i in 0u64..raw_parts.len() {
+                                let t = str_trim_ascii_ws(raw_parts[i])
+                                if !valid_absolute(t) { valid = false }
+                                patches.push(move t)
+                            }
+                            if !valid {
+                                err = ERROR_INVALID_PARAMETER
+                            } else {
+                                match compute_patch_file_paths(product, patches.view_of()) {
+                                    .Err(e) => { err = e }
+                                    .Ok(paths) => {
+                                        if paths.len() > std.u32.MAX.to_u64() {
+                                            err = ERROR_OUTOFMEMORY
+                                        } else if paths.is_empty() {
+                                            let _ = wr_u64(records_va, 0u64)
+                                            let _ = wr_u32(count_va, 0u32)
+                                        } else {
+                                            let arr_va = heap_alloc_raw(mut state, paths.len() * 4u64, true)
+                                            if arr_va == 0u64 {
+                                                err = ERROR_OUTOFMEMORY
+                                            } else {
+                                                let handles: Vec<u32> = Vec.with_capacity(paths.len())
+                                                let alloc_ok = for i in 0u64..paths.len() {
+                                                    let h = MsiBHost.msi_alloc_file_record(paths[i])
+                                                    if h == 0u32 { break false }
+                                                    handles.push(h)
+                                                    let _ = wr_u32(arr_va + i * 4u64, h)
+                                                } else {
+                                                    true
+                                                }
+                                                if !alloc_ok {
+                                                    for i in 0u64..handles.len() {
+                                                        let _ = MsiBHost.msi_close_handle(handles[i])
+                                                    }
+                                                    heap_free_raw(mut state, arr_va)
+                                                    err = ERROR_CALL_NOT_IMPLEMENTED
+                                                } else {
+                                                    let aid = state.next_array_id
+                                                    state.next_array_id = wrap_add_u64(aid, 1u64)
+                                                    state.file_arrays.insert(aid, FileRecordArray {
+                                                        array_va: arr_va
+                                                        live_count: handles.len()
+                                                    })
+                                                    for i in 0u64..handles.len() {
+                                                        state.handle_to_array.insert(handles[i], aid)
+                                                    }
+                                                    let _ = wr_u64(records_va, arr_va)
+                                                    let _ = wr_u32(count_va, handles.len().to_u32())
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if err == ERROR_SUCCESS {
+        MsiBHost.msi_set_last_error_code(.None)
+        ERROR_SUCCESS
+    } else {
+        MsiBHost.msi_set_last_error_code(.Some(err.cast_signed()))
+        if err == ERROR_INVALID_PARAMETER { ERROR_INVALID_PARAMETER } else { ERROR_FUNCTION_FAILED }
+    }
+}

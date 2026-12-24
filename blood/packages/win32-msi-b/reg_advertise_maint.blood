@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/registration/
+// {advertise,advertise/components,maintenance}.rs, adapted from Wine 12.0-rc2
+// dlls/msi/{action.c,registry.c,msi.c} and include/msi.h.
+// Copyright (C) 2002-2005 Mike McCormack and 2004-2005 Aric Stewart for
+// CodeWeavers. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Product/script advertisement (`MsiAdvertiseProduct{,Ex}{A,W}`,
+/// `MsiAdvertiseScript{A,W}`, `MsiProcessAdvertiseScript{A,W}`) and feature
+/// maintenance (`MsiCollectUserInfo{A,W}`, `MsiConfigureFeature{A,W}`,
+/// `MsiReinstallFeature{A,W}`, `MsiInstallMissingComponent{A,W}`,
+/// `MsiInstallMissingFile{A,W}`).
+namespace win32_msi_b
+
+priv const ADV_INSTANCE: u32 = 1u32
+priv const ADV_SCRIPTFLAGS: u32 = 0x001u32 | 0x004u32 | 0x008u32 | 0x020u32 | 0x040u32 | 0x080u32 | 0x100u32
+
+priv fn map_to_pairs(m: Map<str, str>) -> Vec<(str, str)> {
+    let ks = m.keys_view()
+    let out: Vec<(str, str)> = Vec.with_capacity(ks.len())
+    for k in ks {
+        if m.get_cloned(k) is .Some(v) { out.push((k.clone(), move v)) }
+    }
+    move out
+}
+
+priv fn adv_selected(props: Map<str, str>, expr: Option<str>) -> Result<bool, u32> needs { MsiBHost } {
+    let e = expr ?? ""
+    let rc = MsiBHost.msi_evaluate_condition_props(map_to_pairs(props), e)
+    if rc == MSICONDITION_NONE || rc == MSICONDITION_TRUE { .Ok(true) }
+    else if rc == MSICONDITION_FALSE { .Ok(false) }
+    else { .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+}
+
+priv fn adv_has_rows(db_id: u32, table: str) -> bool needs { MsiBHost } {
+    if MsiBHost.msi_db_read_table(db_id, table) is .Some(t) {
+        return t.rows.len() > 0u64
+    }
+    false
+}
+
+priv fn is_valid_adv_action(name: str) -> bool {
+    match name {
+        "PublishProduct" => true
+        "PublishFeatures" => true
+        "CostInitialize" => true
+        "CostFinalize" => true
+        "InstallValidate" => true
+        "InstallInitialize" => true
+        "InstallFinalize" => true
+        "CreateShortcuts" => true
+        "MsiPublishAssemblies" => true
+        "PublishComponents" => true
+        "RegisterClassInfo" => true
+        "RegisterExtensionInfo" => true
+        "RegisterMIMEInfo" => true
+        "RegisterProgIdInfo" => true
+        _ => false
+    }
+}
+
+priv fn adv_validate_actions(db_id: u32, props: Map<str, str>) -> Result<bool, u32> needs { MsiBHost } {
+    let fallback = !MsiBHost.msi_db_has_table(db_id, "AdvtExecuteSequence", true)
+    let active: Set<str> = Set.new()
+    if MsiBHost.msi_db_read_table(db_id, "AdvtExecuteSequence") is .Some(tbl) {
+        for r in 0u64..tbl.rows.len() {
+            let seq = tbl_row_int(tbl, r, "Sequence") ?? 0i32
+            if seq <= 0i32 { continue }
+            let cond_ok = match adv_selected(props, tbl_row_text(tbl, r, "Condition")) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            if !cond_ok { continue }
+            let action = match tbl_row_required(tbl, r, "Action") {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if !is_valid_adv_action(action) || !active.insert(move action) {
+                return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+            }
+        }
+    }
+    let run_pp = fallback || active.contains("PublishProduct")
+    let run_pf = fallback || active.contains("PublishFeatures")
+    if !run_pp || (!run_pf && adv_has_rows(db_id, "Feature")) {
+        return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+    }
+    let act_names: [str; 6] = [
+        "CreateShortcuts",
+        "RegisterClassInfo",
+        "RegisterExtensionInfo",
+        "RegisterMIMEInfo",
+        "RegisterProgIdInfo",
+        "MsiPublishAssemblies",
+    ]
+    let tbl_names: [str; 6] = [
+        "Shortcut",
+        "Class",
+        "Extension",
+        "MIME",
+        "ProgId",
+        "MsiAssembly",
+    ]
+    for i in 0u64..6u64 {
+        if (fallback || active.contains(act_names[i])) && adv_has_rows(db_id, tbl_names[i]) {
+            return .Err(ERROR_FUNCTION_NOT_CALLED)
+        }
+    }
+    if props.get_view("ARPPRODUCTICON") is .Some(icon) {
+        if !icon.is_empty() { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+    }
+    .Ok(fallback || active.contains("PublishComponents"))
+}
+
+priv fn adv_media(db_id: u32) -> Result<Vec<(i32, str)>, u32> needs { MsiBHost } {
+    let seen: Set<i32> = Set.new()
+    let out: Vec<(i32, str)> = Vec.new()
+    if MsiBHost.msi_db_read_table(db_id, "Media") is .Some(tbl) {
+        for r in 0u64..tbl.rows.len() {
+            let .Some(id) = tbl_row_int(tbl, r, "DiskId") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            if id <= 0i32 || !seen.insert(id) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            let label = tbl_row_text(tbl, r, "VolumeLabel") ?? ""
+            let prompt = tbl_row_text(tbl, r, "DiskPrompt") ?? ""
+            if str_contains_byte(label, 59u8) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            out.push((id, "$label;$prompt"))
+        }
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    .Ok(move out)
+}
+
+priv struct QualifiedPub {
+    group: str
+    qualifier: str
+    descriptor: str
+}
+
+priv fn adv_collect_qualifiers(
+    db_id: u32,
+    props: Map<str, str>,
+    features: [(str, str)],
+) -> Result<Vec<QualifiedPub>, u32> needs { MsiBHost } {
+    let .Some(pcode) = props.get_cloned("ProductCode") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let .Some(product_b85) = encode_b85_guid(pcode) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+    let active: Map<str, bool> = Map.new()
+    for i in 0u64..features.len() {
+        let par = features[i].1
+        let is_active = par.len() == 0u64 || par.byte(0u64) != 6u8
+        active.insert(features[i].0.clone(), is_active)
+    }
+    let comps: Map<str, (str, bool)> = Map.new()
+    if MsiBHost.msi_db_read_table(db_id, "Component") is .Some(ctbl) {
+        for r in 0u64..ctbl.rows.len() {
+            let key = match tbl_row_required(ctbl, r, "Component") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let enabled = match adv_selected(props, tbl_row_text(ctbl, r, "Condition")) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            let suffix = match tbl_row_text(ctbl, r, "ComponentId") {
+                .Some(cid) => {
+                    let .Some(enc) = encode_b85_guid(cid) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                    ">$enc"
+                }
+                .None => "<"
+            }
+            if comps.contains(key) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            comps.insert(move key, (move suffix, enabled))
+        }
+    }
+    let out: Vec<QualifiedPub> = Vec.new()
+    if MsiBHost.msi_db_read_table(db_id, "PublishComponent") is .Some(ptbl) {
+        for r in 0u64..ptbl.rows.len() {
+            let feat = match tbl_row_required(ptbl, r, "Feature_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let ckey = match tbl_row_required(ptbl, r, "Component_") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let .Some(cinfo) = comps.get_view(ckey) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            let .Some(feat_act) = active.lookup(feat) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            if !cinfo.1 || !feat_act { continue }
+            let raw_grp = match tbl_row_required(ptbl, r, "ComponentId") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let .Some(group) = pack_guid(raw_grp) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+            let qual = match tbl_row_required(ptbl, r, "Qualifier") { .Ok(s) => move s, .Err(e) => return .Err(e) }
+            let app = tbl_row_text(ptbl, r, "AppData") ?? ""
+            let desc = "$product_b85$feat${cinfo.0}$app"
+            if str_utf16_len(qual) >= 16384u64 || str_contains_byte(desc, 0u8) {
+                return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+            }
+            out.push(QualifiedPub { group: move group, qualifier: move qual, descriptor: move desc })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn adv_initial_properties(db_id: u32) -> Map<str, str> needs { MsiBHost } {
+    let props: Map<str, str> = Map.new()
+    props.insert("VersionMsi", "5.00")
+    props.insert("VersionNT", "1000")
+    props.insert("VersionNT64", "1000")
+    let all = MsiBHost.msi_db_get_all_properties(db_id)
+    for p in all { props.insert(p.0.clone(), p.1.clone()) }
+    let _ = props.remove("Installed")
+    move props
+}
+
+priv fn adv_req_prop(db_id: u32, key: str) -> Result<str, u32> needs { MsiBHost } {
+    match MsiBHost.msi_db_get_property(db_id, key) {
+        .Some(s) => if s.is_empty() { .Err(ERROR_INSTALL_PACKAGE_INVALID) } else { .Ok(move s) }
+        .None => .Err(ERROR_INSTALL_PACKAGE_INVALID)
+    }
+}
+
+priv fn advertise_product_inner(
+    mut state: MsiBState,
+    filename: str,
+    context: u32,
+    transforms: str,
+    language: u16,
+    options: u32,
+) -> u32 needs { MsiBHost } {
+    let snap = tx_snapshot(state)
+    let scope = match scope_new(context, .None) { .Ok(s) => move s, .Err(e) => return e }
+    let budget = MAX_MSI_BUDGET
+    let bytes = match package_bytes(filename, mut budget, ERROR_INSTALL_PACKAGE_OPEN_FAILED) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let .Some((dir, leaf)) = rsplit_once_byte(filename, 92u8) else { return ERROR_INSTALL_PACKAGE_OPEN_FAILED }
+    let db_id = MsiBHost.msi_db_open_bytes(bytes.view_of(), false)
+    if db_id == 0u32 { return ERROR_INSTALL_PACKAGE_INVALID }
+    let orig_opt: Option<str> = if MsiBHost.msi_db_get_property(db_id, "ProductCode") is .Some(s) { pack_guid(s) } else { .None }
+    let .Some(original) = orig_opt else {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_PACKAGE_INVALID
+    }
+    let pkg_opt: Option<str> = if MsiBHost.msi_db_get_summary_str(db_id, 9u32) is .Some(s) { pack_guid(s) } else { .None }
+    let .Some(pkg_code) = pkg_opt else {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_PACKAGE_INVALID
+    }
+    let images = match transforms_advertise(db_id, bytes.view_of(), transforms, dir, mut budget) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let prod_raw = match adv_req_prop(db_id, "ProductCode") {
+        .Ok(s) => move s
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let .Some(product) = pack_guid(prod_raw) else {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_PACKAGE_INVALID
+    }
+    if (product != original) != (options == ADV_INSTANCE) {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_TRANSFORM_FAILURE
+    }
+    let name = match adv_req_prop(db_id, "ProductName") {
+        .Ok(s) => move s
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let ver_str = match adv_req_prop(db_id, "ProductVersion") {
+        .Ok(s) => move s
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let .Some(vparts) = parse_msi_version(ver_str) else {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_PACKAGE_INVALID
+    }
+    let version = (vparts[0u64].to_u32() << 24u32) | (vparts[1u64].to_u32() << 16u32) | vparts[2u64].to_u32()
+    let lang_str = match adv_req_prop(db_id, "ProductLanguage") {
+        .Ok(s) => move s
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let .Some(lang) = parse_u16_strict(lang_str) else {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_PACKAGE_INVALID
+    }
+    if language != 0u16 && lang != 0u16 && language != lang {
+        MsiBHost.msi_db_close(db_id)
+        return ERROR_INSTALL_LANGUAGE_UNSUPPORTED
+    }
+    let upgrade: Option<str> = if MsiBHost.msi_db_get_property(db_id, "UpgradeCode") is .Some(u) {
+        let .Some(up) = pack_guid(u) else {
+            MsiBHost.msi_db_close(db_id)
+            return ERROR_INSTALL_PACKAGE_INVALID
+        }
+        .Some(move up)
+    } else {
+        .None
+    }
+    let props = adv_initial_properties(db_id)
+    props.insert("ACTION", "ADVERTISE")
+    props.insert("ADVERTISE", "ALL")
+    props.insert("SourceDir", "$dir\\")
+    if context == 4u32 { props.insert("ALLUSERS", "1") } else { let _ = props.remove("ALLUSERS") }
+    let pub_comps = match adv_validate_actions(db_id, props) {
+        .Ok(b) => b
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let features = match MsiBHost.msi_advertised_features(db_id, map_to_pairs(props)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    let qualifiers = if pub_comps && adv_has_rows(db_id, "PublishComponent") {
+        match adv_collect_qualifiers(db_id, props, features.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => {
+                MsiBHost.msi_db_close(db_id)
+                return e
+            }
+        }
+    } else {
+        Vec.new()
+    }
+    let media = match adv_media(db_id) {
+        .Ok(v) => move v
+        .Err(e) => {
+            MsiBHost.msi_db_close(db_id)
+            return e
+        }
+    }
+    MsiBHost.msi_db_close(db_id)
+
+    let ikey = instance_key(context, scope.sid, product)
+    let cache = match transforms_update(snap.transforms, ikey, move images) {
+        .Ok(m) => move m
+        .Err(e) => return e
+    }
+    let allow = MsiBHost.offline_allow_install()
+    if allow != ERROR_SUCCESS { return allow }
+    if snap.revision != state.reg_revision { return ERROR_INSTALL_ALREADY_RUNNING }
+    if scope_open_props(scope, product) is .Some(h) {
+        MsiBHost.reg_close_key(h)
+        return ERROR_PRODUCT_VERSION
+    }
+    let current = MsiBHost.current_user_sid() ?? ""
+    let modes: [RegContext; 3] = [.Machine, .Managed, .User]
+    for mi in 0u64..3u64 {
+        let (hive, key) = ctx_key_path(modes[mi], current, "Products", product)
+        if reg_open_read(hive, key) is .Some(ex) {
+            let tr = key_text(ex, "Transforms")
+            let pc = key_text(ex, "PackageCode")
+            let vr = key_dword(ex, "Version")
+            MsiBHost.reg_close_key(ex)
+            let ex_tr = match tr { .Ok(v) => v ?? "", .Err(e) => return e }
+            if !str_eq_ci(ex_tr, transforms) { return ERROR_INSTALL_TRANSFORM_FAILURE }
+            let ex_pc = match pc { .Ok(v) => move v, .Err(e) => return e }
+            let ex_vr = match vr { .Ok(v) => v, .Err(e) => return e }
+            let pc_ok = if ex_pc is .Some(s) { s == pkg_code } else { false }
+            let vr_ok = if ex_vr is .Some(v) { v == version } else { false }
+            if !pc_ok || !vr_ok { return ERROR_PRODUCT_VERSION }
+        }
+    }
+    let (root, path) = ctx_key_path(scope.mode, scope.sid, "Products", product)
+    let (froot, fpath) = ctx_key_path(scope.mode, scope.sid, "Features", product)
+    let source = "$path\\SourceList"
+    let j = journal_new()
+    let rc = journal_text(mut j, root, path, "ProductName", name)
+    if rc == ERROR_SUCCESS { rc = journal_text(mut j, root, path, "PackageCode", pkg_code) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, root, path, "Language", lang.to_u32()) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, root, path, "Version", version) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, root, path, "Assignment", if context == 4u32 { 1u32 } else { 0u32 }) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, root, path, "InstanceType", options) }
+    if rc == ERROR_SUCCESS { rc = journal_dword(mut j, root, path, "AuthorizedLUAApp", 0u32) }
+    if rc == ERROR_SUCCESS && !transforms.is_empty() { rc = journal_text(mut j, root, path, "Transforms", transforms) }
+    if rc == ERROR_SUCCESS { rc = journal_text(mut j, root, source, "PackageName", leaf) }
+    if rc == ERROR_SUCCESS { rc = journal_text(mut j, root, source, "LastUsedSource", "n;1;$dir\\") }
+    if rc == ERROR_SUCCESS { rc = journal_text(mut j, root, "$source\\Net", "1", "$dir\\") }
+    for i in 0u64..media.len() {
+        if rc != ERROR_SUCCESS { break }
+        rc = journal_text(mut j, root, "$source\\Media", i32_to_dec(media[i].0), media[i].1)
+    }
+    for i in 0u64..features.len() {
+        if rc != ERROR_SUCCESS { break }
+        rc = journal_text(mut j, froot, fpath, features[i].0, features[i].1)
+    }
+    for i in 0u64..qualifiers.len() {
+        if rc != ERROR_SUCCESS { break }
+        let q = qualifiers[i]
+        let (qhive, qpath) = ctx_key_path(scope.mode, scope.sid, "Components", q.group)
+        let items: Vec<str> = Vec.new()
+        if reg_open_read(qhive, qpath) is .Some(qkh) {
+            let mres = key_multi_text(qkh, q.qualifier)
+            MsiBHost.reg_close_key(qkh)
+            match mres {
+                .Ok(.Some(ex)) => {
+                    let pos: u64 = 0u64
+                    while pos < ex.len() {
+                        let end = pos
+                        while end < ex.len() && ex[end] != 0u16 { end += 1u64 }
+                        if end == pos { break }
+                        let seg: Vec<u16> = Vec.with_capacity(end - pos)
+                        for k in pos..end { seg.push(ex[k]) }
+                        let .Some(txt) = utf16_units_to_str(seg.view_of()) else {
+                            rc = ERROR_BAD_CONFIGURATION
+                            break
+                        }
+                        if txt != q.descriptor { items.push(move txt) }
+                        pos = end + 1u64
+                    }
+                }
+                .Err(e) => { rc = e }
+                _ => {}
+            }
+        }
+        if rc == ERROR_SUCCESS {
+            items.push(q.descriptor.clone())
+            rc = journal_multi(mut j, qhive, qpath, q.qualifier, items.view_of())
+        }
+    }
+    if rc == ERROR_SUCCESS && upgrade is .Some(up) {
+        let (uhive, upath) = ctx_key_path(scope.mode, scope.sid, "UpgradeCodes", up)
+        rc = journal_text(mut j, uhive, upath, product, "")
+    }
+    if rc != ERROR_SUCCESS {
+        let rb = journal_rollback(mut j)
+        return if rb != ERROR_SUCCESS { rb } else { rc }
+    }
+    tx_commit_journal(mut state, move j, move snap.patches, move cache)
+    ERROR_SUCCESS
+}
+
+pub fn msi_advertise_product_ex(
+    mut state: MsiBState,
+    pkg_va: u64,
+    script_va: u64,
+    transforms_va: u64,
+    language: u16,
+    platform: u32,
+    options: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let raw_fn = match input_text(pkg_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let filename = raw_fn.replace("/", "\\")
+    let transforms = match input_optional(transforms_va, wide) { .Ok(v) => v ?? "", .Err(e) => return e }
+    let bad_plat = script_va != 0u64 && platform != 0u32 && platform != 1u32 && platform != 2u32 && platform != 4u32
+    if filename.is_empty() || (options & (0xFFFF_FFFFu32 ^ ADV_INSTANCE)) != 0u32
+        || (options == ADV_INSTANCE && transforms.is_empty()) || bad_plat
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let context = if script_va == 0u64 {
+        4u32
+    } else if script_va == 1u64 {
+        2u32
+    } else {
+        match input_text(script_va, wide) {
+            .Ok(s) => return if s.is_empty() { ERROR_INVALID_PARAMETER } else { ERROR_CALL_NOT_IMPLEMENTED }
+            .Err(e) => return e
+        }
+    }
+    let enter_rc = tx_enter(mut state)
+    if enter_rc != ERROR_SUCCESS { return enter_rc }
+    let rc = advertise_product_inner(mut state, filename, context, transforms, language, options)
+    tx_leave(mut state)
+    rc
+}
+
+priv fn adv_script_policy(file_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ ADV_SCRIPTFLAGS)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    let s = match input_text(file_va, wide) { .Ok(v) => move v, .Err(_) => return ERROR_INVALID_PARAMETER }
+    if s.is_empty() { return ERROR_INVALID_PARAMETER }
+    let sid = MsiBHost.current_user_sid() ?? ""
+    if sid != LOCAL_SYSTEM { return ERROR_ACCESS_DENIED }
+    ERROR_CALL_NOT_IMPLEMENTED
+}
+
+pub fn msi_advertise_script(script_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    adv_script_policy(script_va, flags, wide)
+}
+
+pub fn msi_process_advertise_script(script_va: u64, icons_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    if input_optional(icons_va, wide).is_err() { return ERROR_INVALID_PARAMETER }
+    adv_script_policy(script_va, 0u32, wide)
+}
+
+// ---------------------------------------------------------------------------
+// `maintenance.rs`: 10 exports
+// ---------------------------------------------------------------------------
+
+priv struct MaintSession {
+    snap: RegSnapshot
+    id: u32
+    scope: RegScope
+    product: str
+    cache: str
+    source: Option<str>
+    transforms: str
+}
+
+priv fn maint_open(state: MsiBState, name: str) -> Result<MaintSession, u32> needs { MsiBHost } {
+    let .Some(product) = pack_guid(name) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let snap = tx_snapshot(state)
+    let scope = match scope_locate(product) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let cache = match reg_product_property(name, .None, .Some(scope.context), "LocalPackage") {
+        .Ok(p) => move p
+        .Err(e) => return .Err(if e == ERROR_UNKNOWN_PROPERTY { ERROR_UNKNOWN_PRODUCT } else { e })
+    }
+    if !valid_cache_path(cache) { return .Err(ERROR_INSTALL_PACKAGE_OPEN_FAILED) }
+    let transforms = match transforms_registered(scope, product) { .Ok(s) => move s, .Err(e) => return .Err(e) }
+    let id = match MsiBHost.msi_open_product(name) { .Ok(h) => h, .Err(e) => return .Err(e) }
+    let source: Option<str> = match reg_install_source(scope.sid, product) { .Ok(v) => move v, .Err(_) => .None }
+    .Ok(MaintSession { snap: move snap, id, scope: move scope, product: move product, cache: move cache, source: move source, transforms: move transforms })
+}
+
+priv fn maint_verify(s: MaintSession) -> u32 needs { MsiBHost } {
+    let .Some(inst) = scope_open_props(s.scope, s.product) else { return ERROR_UNKNOWN_PRODUCT }
+    let tr_res = transforms_registered(s.scope, s.product)
+    let c_res = key_text(inst, scope_cache_name(s.scope))
+    MsiBHost.reg_close_key(inst)
+    let tr = match tr_res { .Ok(v) => move v, .Err(e) => return e }
+    let c = match c_res { .Ok(v) => move v, .Err(e) => return e }
+    let c_ok = if c is .Some(p) { p == s.cache } else { false }
+    if tr != s.transforms || !c_ok { ERROR_BAD_CONFIGURATION } else { ERROR_SUCCESS }
+}
+
+priv fn run_maintenance(mut state: MsiBState, prod_va: u64, kind: u8, name: str, arg: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let prod_name = match input_text(prod_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let erc = tx_enter(mut state)
+    if erc != ERROR_SUCCESS { return erc }
+    let sess = match maint_open(state, prod_name) {
+        .Ok(s) => move s
+        .Err(e) => {
+            tx_leave(mut state)
+            return e
+        }
+    }
+    let src_opt: Option<str> = if sess.source is .Some(s) { .Some(s.clone()) } else { .None }
+    let changes_res = MsiBHost.msi_maintenance_prepare(sess.id, kind, name, arg, src_opt)
+    let rc = match changes_res {
+        .Err(e) => e
+        .Ok(changes) => {
+            let allow = MsiBHost.offline_allow_install()
+            if allow != ERROR_SUCCESS {
+                allow
+            } else if sess.snap.revision != state.reg_revision {
+                ERROR_INSTALL_ALREADY_RUNNING
+            } else {
+                let vr = maint_verify(sess)
+                let cur_src: Option<str> = match reg_install_source(sess.scope.sid, sess.product) { .Ok(v) => move v, .Err(_) => .None }
+                if vr != ERROR_SUCCESS {
+                    vr
+                } else if !eq_opt_str(sess.source, cur_src) {
+                    ERROR_BAD_CONFIGURATION
+                } else {
+                    let (root, features_path) = ctx_key_path(sess.scope.mode, sess.scope.sid, "Features", sess.product)
+                    let base = "$INSTALLER_SUBKEY\\UserData\\${sess.scope.sid}"
+                    let data_path = "$base\\Products\\${sess.product}\\Features"
+                    let j = journal_new()
+                    let jrc = ERROR_SUCCESS
+                    for ci in 0u64..changes.len() {
+                        if jrc != ERROR_SUCCESS { break }
+                        let ch = changes[ci]
+                        for ri in 0u64..ch.remove_sources.len() {
+                            if jrc != ERROR_SUCCESS { break }
+                            let .Some(ckey) = pack_guid(ch.remove_sources[ri]) else { jrc = ERROR_BAD_CONFIGURATION; break }
+                            let target = "$base\\Components\\$ckey"
+                            let .Some(cur_k) = reg_open_read(HKLM, target) else { jrc = ERROR_BAD_CONFIGURATION; break }
+                            let pt = key_text(cur_k, sess.product)
+                            let is_src = match pt { .Ok(.Some(p)) => reg_is_source_path(p), _ => false }
+                            if !is_src {
+                                MsiBHost.reg_close_key(cur_k)
+                                jrc = ERROR_BAD_CONFIGURATION
+                                break
+                            }
+                            jrc = journal_clear(mut j, HKLM, target, sess.product)
+                            let empty = match key_value_name_max(cur_k, 0u32, 39u64) {
+                                .Err(e) => e == ERROR_NO_MORE_ITEMS
+                                .Ok(_) => false
+                            }
+                            MsiBHost.reg_close_key(cur_k)
+                            if jrc == ERROR_SUCCESS && empty { jrc = journal_remove_empty(mut j, HKLM, target) }
+                        }
+                        for pi in 0u64..ch.paths.len() {
+                            if jrc != ERROR_SUCCESS { break }
+                            let .Some(ckey) = pack_guid(ch.paths[pi].0) else { jrc = ERROR_BAD_CONFIGURATION; break }
+                            let path = ch.paths[pi].1
+                            let target = "$base\\Components\\$ckey"
+                            if reg_open_read(HKLM, target) is .Some(ex_k) {
+                                let old_r = key_text(ex_k, sess.product)
+                                MsiBHost.reg_close_key(ex_k)
+                                match old_r {
+                                    .Ok(.Some(old)) => if !str_eq_ci(old, path) { jrc = ERROR_BAD_CONFIGURATION }
+                                    .Err(e) => { jrc = e }
+                                    .Ok(.None) => {}
+                                }
+                            }
+                            if jrc == ERROR_SUCCESS { jrc = journal_text(mut j, HKLM, target, sess.product, path) }
+                        }
+                        if jrc == ERROR_SUCCESS { jrc = journal_text(mut j, root, features_path, ch.name, ch.parent) }
+                        if jrc == ERROR_SUCCESS {
+                            match ch.data {
+                                .Some(val) => { jrc = journal_text(mut j, HKLM, data_path, ch.name, val) }
+                                .None => { jrc = journal_clear(mut j, HKLM, data_path, ch.name) }
+                            }
+                        }
+                    }
+                    if jrc != ERROR_SUCCESS {
+                        let rb = journal_rollback(mut j)
+                        if rb != ERROR_SUCCESS { rb } else { jrc }
+                    } else {
+                        tx_commit_journal(mut state, move j, move sess.snap.patches, move sess.snap.transforms)
+                        ERROR_SUCCESS
+                    }
+                }
+            }
+        }
+    }
+    let _ = MsiBHost.msi_close_handle(sess.id)
+    tx_leave(mut state)
+    rc
+}
+
+pub fn msi_collect_user_info(mut state: MsiBState, prod_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let prod_name = match input_text(prod_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    let erc = tx_enter(mut state)
+    if erc != ERROR_SUCCESS { return erc }
+    let sess = match maint_open(state, prod_name) {
+        .Ok(s) => move s
+        .Err(_) => {
+            tx_leave(mut state)
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let rc = MsiBHost.msi_do_action(sess.id, "FirstRun")
+    let out_rc = if rc != ERROR_SUCCESS {
+        rc
+    } else if !MsiBHost.msi_install_exists(sess.id) {
+        ERROR_INVALID_HANDLE
+    } else {
+        let pnames: [str; 3] = ["USERNAME", "COMPANYNAME", "ProductID"]
+        let rnames: [str; 3] = ["RegOwner", "RegCompany", "ProductID"]
+        let vals: Vec<(str, str)> = Vec.new()
+        for i in 0u64..3u64 {
+            if MsiBHost.msi_install_get_property(sess.id, pnames[i]) is .Some(v) {
+                if !v.is_empty() { vals.push((rnames[i].clone(), move v)) }
+            }
+        }
+        if vals.is_empty() {
+            ERROR_INSTALL_FAILURE
+        } else {
+            let allow = MsiBHost.offline_allow_install()
+            if allow != ERROR_SUCCESS {
+                allow
+            } else if sess.snap.revision != state.reg_revision {
+                ERROR_INSTALL_ALREADY_RUNNING
+            } else {
+                let vr = maint_verify(sess)
+                if vr != ERROR_SUCCESS {
+                    vr
+                } else {
+                    let props_path = "$INSTALLER_SUBKEY\\UserData\\${sess.scope.sid}\\Products\\${sess.product}\\InstallProperties"
+                    let j = journal_new()
+                    let jrc = ERROR_SUCCESS
+                    for i in 0u64..vals.len() {
+                        if jrc != ERROR_SUCCESS { break }
+                        jrc = journal_text(mut j, HKLM, props_path, vals[i].0, vals[i].1)
+                    }
+                    if jrc != ERROR_SUCCESS {
+                        let rb = journal_rollback(mut j)
+                        if rb != ERROR_SUCCESS { rb } else { jrc }
+                    } else {
+                        tx_commit_journal(mut state, move j, move sess.snap.patches, move sess.snap.transforms)
+                        ERROR_SUCCESS
+                    }
+                }
+            }
+        }
+    }
+    let _ = MsiBHost.msi_close_handle(sess.id)
+    tx_leave(mut state)
+    out_rc
+}
+
+pub fn msi_configure_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let feat = match input_text(feat_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if feat.is_empty() || st < INSTALLSTATE_ADVERTISED || st > INSTALLSTATE_DEFAULT {
+        return ERROR_INVALID_PARAMETER
+    }
+    run_maintenance(mut state, prod_va, 0u8, feat, st.cast_unsigned(), wide)
+}
+
+pub fn msi_reinstall_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, mode: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let feat = match input_text(feat_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if feat.is_empty() || (mode & (0xFFFF_FFFFu32 ^ 0x7FFu32)) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    run_maintenance(mut state, prod_va, 1u8, feat, mode, wide)
+}
+
+pub fn msi_install_missing_component(mut state: MsiBState, prod_va: u64, comp_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let code = match input_text(comp_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if !is_valid_guid_braced(code) || (st != INSTALLSTATE_LOCAL && st != INSTALLSTATE_SOURCE && st != INSTALLSTATE_DEFAULT) {
+        return ERROR_INVALID_PARAMETER
+    }
+    run_maintenance(mut state, prod_va, 2u8, code, st.cast_unsigned(), wide)
+}
+
+pub fn msi_install_missing_file(mut state: MsiBState, prod_va: u64, file_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    let file = match input_text(file_va, wide) { .Ok(s) => move s, .Err(e) => return e }
+    if file.is_empty() { return ERROR_INVALID_PARAMETER }
+    run_maintenance(mut state, prod_va, 3u8, file, 0u32, wide)
+}
