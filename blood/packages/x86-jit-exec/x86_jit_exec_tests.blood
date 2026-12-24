@@ -655,10 +655,11 @@ test "parity mxcsr bailout x87 sse41 bailout and fault codes" {
             assert out_i == std.f64.to_bits(42.0f64) && out_j == out_i
             assert_cpu_arch_eq(ci, cj)
             assert ci.jx.x87_state == 0u64 && cj.jx.x87_state == 0u64
-            // `pshufb` and `pextrd` now compile directly in `x86_jit`; only the 4 x87 ops bail out.
-            assert eng_j.last_jit_stats().jit_insns == 5u64
-            assert eng_j.last_jit_stats().interp_insns == 4u64
-            assert eng_j.last_jit_stats().bailouts == 4u64
+            // `fld`/`fmulp`/`fstp`, `pshufb`, and `pextrd` now all compile directly in `x86_jit`;
+            // 1 initial runtime bailout at `fld` lazily attaches `x87_state` before re-entering JIT.
+            assert eng_j.last_jit_stats().jit_insns == 9u64
+            assert eng_j.last_jit_stats().interp_insns == 0u64
+            assert eng_j.last_jit_stats().bailouts == 1u64
 
             // `faddp` / `fcomip` + `blendvps` / `roundss` parity across JIT-to-interp bailouts.
             let p_ext2 = code_pg + 0x240u64

@@ -3,10 +3,10 @@
 /// directly (zero duplicated scanner logic).
 ///
 /// Mirrors `crates/port-factory/src/doctor.rs` while reporting structured
-/// `DoctorCheck` records and explicit `CheckStatus.Skipped { reason }` entries
-/// for catalogs whose canonical generators are not yet ported to Blood
-/// (`db/isa_coverage.tsv`), plus `docs/stub-backlog.md`
-/// parity using `factory_catalogs.stub_inventory.render_stub_backlog_md`.
+/// `DoctorCheck` records, verifying `db/isa_coverage.tsv` schema, `ops_db`
+/// families, and every `Arm64` mnemonic against live `x86_jit` lowering, plus
+/// `docs/stub-backlog.md` parity using
+/// `factory_catalogs.stub_inventory.render_stub_backlog_md`.
 namespace factory_doctor.doctor
 
 /// Marker opening the generated catalog totals block in `docs/STATUS.md`.
@@ -15,6 +15,8 @@ pub const COUNTS_START: str = "<!-- opsdb:catalog -->"
 pub const COUNTS_END: str = "<!-- /opsdb:catalog -->"
 
 priv const ISA_COVERAGE_HDR: str = "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason"
+priv const ISA_COVERAGE_MIN_ROWS: u64 = 7000
+priv const ISA_COVERAGE_MAX_REPORTED_MISSING: u64 = 16
 priv const MAX_SAMPLE_DIFFS: u64 = 6
 
 /// Status of an individual doctor check.
@@ -597,8 +599,50 @@ priv fn count_tabs(s: str, from: u64, to: u64) -> u64 {
     count
 }
 
-priv fn check_isa_coverage_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs } {
-    let missing_reason = "file absent; isa_coverage::analyze_isa_coverage requires iced_x86 and the ARM64 lowerer (not yet ported to Blood)"
+priv fn isa_fail(move msg: str) -> DoctorCheck {
+    DoctorCheck {
+        name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
+        status: .Failed, detail: "",
+        message: move msg, fix_cmd: "cargo opsdb -- isa-coverage --sync",
+        fix_path: .None, expected_bytes: .None, blocking: true,
+    }
+}
+
+priv fn is_canonical_isa_exclusion(reason: str) -> bool {
+    match reason {
+        "non_instruction" | "mode16_32_only" | "d3now"
+        | "xop_tbm" | "knights_mvex" | "privileged_vmx_sgx" => true
+        _ => false
+    }
+}
+
+priv fn is_canonical_isa_lowering(lowering: str) -> bool {
+    match lowering {
+        "Arm64" | "FastInterpreter" | "MmxDispatch"
+        | "GenericDispatch" | "Boundary" | "Excluded" => true
+        _ => false
+    }
+}
+
+priv fn is_canonical_isa_encoding(encoding: str) -> bool {
+    match encoding {
+        "Legacy" | "VEX" | "EVEX" => true
+        _ => false
+    }
+}
+
+priv fn is_canonical_isa_variant(variant: str) -> bool {
+    match variant {
+        "reg" | "mem" | "excluded" => true
+        _ => false
+    }
+}
+
+priv fn check_isa_coverage_tsv(
+    abs_path: str,
+    ops_records: [factory_catalogs.ops_db.OpRecord],
+) -> DoctorCheck needs { std.sys.Fs } {
+    let missing_reason = "file absent; full iced_x86::Code db/isa_coverage.tsv generation requires cargo opsdb -- isa-coverage --sync"
     let text = try {
         std.sys.Fs.read_text(abs_path)?
     } catch {
@@ -611,22 +655,10 @@ priv fn check_isa_coverage_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs 
                     fix_path: .None, expected_bytes: .None, blocking: false,
                 }
             }
-            return DoctorCheck {
-                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
-                status: .Failed, detail: "",
-                message: "reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}",
-                fix_cmd: "cargo opsdb -- isa-coverage --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
+            return isa_fail("reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}")
         }
         std.Malformed { .. } => {
-            return DoctorCheck {
-                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
-                status: .Failed, detail: "",
-                message: "$abs_path is not valid UTF-8",
-                fix_cmd: "cargo opsdb -- isa-coverage --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
+            return isa_fail("$abs_path is not valid UTF-8")
         }
     }
     let n = text.len()
@@ -634,42 +666,177 @@ priv fn check_isa_coverage_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs 
     let first_end = if first_nl > 0 && text.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
     let hdr: view str = text[0..first_end]
     if n == 0 || hdr != ISA_COVERAGE_HDR {
-        return DoctorCheck {
-            name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
-            status: .Failed, detail: "",
-            message: "$abs_path has invalid canonical header",
-            fix_cmd: "cargo opsdb -- isa-coverage --sync",
-            fix_path: .None, expected_bytes: .None, blocking: true,
-        }
+        return isa_fail("$abs_path has invalid canonical header")
     }
+
+    let ops_ids: Set<str> = Set.new()
+    for r in ops_records {
+        let _ = ops_ids.insert_str_view(r.id)
+    }
+    let seen_keys: Set<str> = Set.new()
+    let seen_arm64_names: Set<str> = Set.new()
+    let seen_ops_families: Set<str> = Set.new()
+    let missing_arm64: Vec<str> = []
+    let unknown_arm64: Vec<str> = []
+    let verified_arm64: u64 = 0
+    let inline_arm64: u64 = 0
+    let trampoline_arm64: u64 = 0
+    let arm64_forms: u64 = 0
+    let excluded_forms: u64 = 0
+    let uncataloged_forms: u64 = 0
+
     let pos = if first_nl < n { first_nl + 1 } else { n }
     let rows: u64 = 0
     while pos < n {
         let nl = std.text.find_byte_in(text, pos, n, '\n')
         let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
-        let tabs = count_tabs(text, pos, end)
-        if tabs != 8 {
-            let line_no = rows + 2
-            let cols = tabs + 1
-            return DoctorCheck {
-                name: "isa_coverage.tsv", label: "ISA Coverage", ok: false,
-                status: .Failed, detail: "",
-                message: "$abs_path line $line_no has $cols column(s), expected 9",
-                fix_cmd: "cargo opsdb -- isa-coverage --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
+        let line_no = rows + 2
+
+        let tabs: [u64; 8] = [0u64; 8]
+        let cur = pos
+        for ti in 0u64..8u64 {
+            let t = std.text.find_byte_in(text, cur, end, '\t')
+            if t >= end {
+                let cols = ti + 1
+                return isa_fail("$abs_path line $line_no has $cols column(s), expected 9")
+            }
+            tabs[ti] = t
+            cur = t + 1
+        }
+        let extra = std.text.find_byte_in(text, cur, end, '\t')
+        if extra < end {
+            let cols = 10 + count_tabs(text, extra + 1, end)
+            return isa_fail("$abs_path line $line_no has $cols column(s), expected 9")
+        }
+
+        let code: view str = text[pos..tabs[0]]
+        let variant: view str = text[tabs[0] + 1..tabs[1]]
+        let mnemonic: view str = text[tabs[1] + 1..tabs[2]]
+        let encoding: view str = text[tabs[2] + 1..tabs[3]]
+        let catalog_family: view str = text[tabs[4] + 1..tabs[5]]
+        let lowering: view str = text[tabs[5] + 1..tabs[6]]
+        let advertised: view str = text[tabs[6] + 1..tabs[7]]
+        let exclusion_reason: view str = text[tabs[7] + 1..end]
+
+        if code.is_empty() {
+            return isa_fail("$abs_path line $line_no has empty code column")
+        }
+        if !is_canonical_isa_variant(variant) {
+            return isa_fail("$abs_path line $line_no has invalid variant '$variant'")
+        }
+        let key_view: view str = text[pos..tabs[1]]
+        if !seen_keys.insert_str_view(key_view) {
+            return isa_fail("$abs_path line $line_no has duplicate (code, variant) key ('$code', '$variant')")
+        }
+        if mnemonic.is_empty() {
+            return isa_fail("$abs_path line $line_no has empty mnemonic column")
+        }
+        if !is_canonical_isa_lowering(lowering) {
+            return isa_fail("$abs_path line $line_no has invalid lowering '$lowering'")
+        }
+        if advertised != "0" && advertised != "1" {
+            return isa_fail("$abs_path line $line_no has invalid advertised flag '$advertised'")
+        }
+
+        let is_excluded = lowering == "Excluded"
+        if is_excluded {
+            if !is_canonical_isa_exclusion(exclusion_reason) {
+                return isa_fail("$abs_path line $line_no has invalid exclusion_reason '$exclusion_reason'")
+            }
+            if !catalog_family.is_empty() && catalog_family != "-" {
+                return isa_fail("$abs_path line $line_no excluded row has unexpected catalog_family '$catalog_family'")
+            }
+            excluded_forms += 1
+        } else {
+            if !exclusion_reason.is_empty() {
+                return isa_fail("$abs_path line $line_no non-excluded row has exclusion_reason '$exclusion_reason'")
+            }
+            if !is_canonical_isa_encoding(encoding) {
+                return isa_fail("$abs_path line $line_no has invalid encoding '$encoding'")
+            }
+            if catalog_family.is_empty() {
+                return isa_fail("$abs_path line $line_no non-excluded row has empty catalog_family")
+            }
+            if catalog_family == "UNCATALOGED" {
+                uncataloged_forms += 1
+            } else if catalog_family != "-" {
+                if !ops_ids.contains_str(catalog_family) {
+                    return isa_fail("$abs_path line $line_no references unknown ops_db catalog_family '$catalog_family'")
+                }
+                let _ = seen_ops_families.insert_str_view(catalog_family)
             }
         }
+
+        if lowering == "Arm64" {
+            arm64_forms += 1
+            if seen_arm64_names.insert_str_view(mnemonic) {
+                match x86_ir.Mnemonic.from_name(mnemonic) {
+                    .Some(mn) if mn.is_valid() => {
+                        if x86_jit.can_lower_mnemonic(mn) {
+                            verified_arm64 += 1
+                            if x86_jit.is_helper_trampoline_mnemonic(mn) {
+                                trampoline_arm64 += 1
+                            } else {
+                                inline_arm64 += 1
+                            }
+                        } else {
+                            missing_arm64.push(mnemonic.to_owned())
+                        }
+                    }
+                    _ => unknown_arm64.push(mnemonic.to_owned())
+                }
+            }
+        }
+
         rows += 1
         pos = if nl < n { nl + 1 } else { n }
     }
-    let reason = "canonical generator isa_coverage::analyze_isa_coverage requires iced_x86 and the ARM64 lowerer (not yet ported to Blood); structural header and 9-column schema verified ($rows forms)"
+
+    if !unknown_arm64.is_empty() {
+        unknown_arm64.sort()
+        let b = std.text.Builder.new()
+        b.push_str("$abs_path lists ${unknown_arm64.len()} unknown Arm64 mnemonic(s) not in x86_ir.Mnemonic: ")
+        let shown = std.num.min(unknown_arm64.len(), ISA_COVERAGE_MAX_REPORTED_MISSING)
+        for i in 0..shown {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(unknown_arm64[i])
+        }
+        if unknown_arm64.len() > shown {
+            b.push_str(", ... (${unknown_arm64.len()} total)")
+        }
+        return isa_fail(b.finish())
+    }
+    if !missing_arm64.is_empty() {
+        missing_arm64.sort()
+        let total_arm64 = verified_arm64 + missing_arm64.len()
+        let b = std.text.Builder.new()
+        b.push_str("$abs_path has ${missing_arm64.len()}/$total_arm64 Arm64 mnemonic(s) returning false from x86_jit.can_lower_mnemonic: ")
+        let shown = std.num.min(missing_arm64.len(), ISA_COVERAGE_MAX_REPORTED_MISSING)
+        for i in 0..shown {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(missing_arm64[i])
+        }
+        if missing_arm64.len() > shown {
+            b.push_str(", ... (${missing_arm64.len()} total)")
+        }
+        return isa_fail(b.finish())
+    }
+    if rows < ISA_COVERAGE_MIN_ROWS {
+        return isa_fail("$abs_path has $rows data row(s), expected >= $ISA_COVERAGE_MIN_ROWS")
+    }
+
+    let total_arm64 = verified_arm64
+    let included_forms = rows - excluded_forms
+    let fam_count = seen_ops_families.len()
+    let detail = "$verified_arm64/$total_arm64 Arm64 mnemonics verified ($inline_arm64 inline, $trampoline_arm64 trampoline), $rows forms valid ($arm64_forms Arm64, $included_forms included, $excluded_forms excluded, $fam_count ops_db families, $uncataloged_forms uncataloged)"
+    let msg = "$detail; schema/ops_db/x86_jit checked live in Blood (full iced_x86::Code regen via cargo opsdb -- isa-coverage --sync)"
     DoctorCheck {
         name: "isa_coverage.tsv"
         label: "ISA Coverage"
         ok: true
-        status: .Skipped { reason: reason.clone() }
-        detail: "$rows forms (schema only)"
-        message: move reason
+        status: .Ok
+        detail: move detail
+        message: move msg
         fix_cmd: "cargo opsdb -- isa-coverage --sync"
         fix_path: .None
         expected_bytes: .None
@@ -1063,8 +1230,8 @@ pub fn check_catalogs(
         }
     }
 
-    // 10. db/isa_coverage.tsv (generator requires iced_x86 + ARM64 lowerer; schema verified + Skipped)
-    checks.push(check_isa_coverage_tsv(std.path.join(db_dir, "isa_coverage.tsv")))
+    // 10. db/isa_coverage.tsv (schema, ops_db families, and live x86_jit Arm64 mnemonic check)
+    checks.push(check_isa_coverage_tsv(std.path.join(db_dir, "isa_coverage.tsv"), ops_records))
 
     DoctorReport { checks: move checks, catalog_errors: move catalog_errors }
 }

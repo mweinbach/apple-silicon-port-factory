@@ -744,6 +744,8 @@ pub struct LoadedAot {
     priv is_pinned_val: bool
     priv enter_stub_addr: u64
     priv fast_thunk_base: u64 = 0u64
+    priv ext_stub_base: u64 = 0u64
+    priv ext_stub_offs_val: x86_jit.ExtStubBankOffsets
     priv stub_offs_val: x86_jit.StubBankOffsets
     priv bank_bases: Vec<u64>
     priv block_index: Map<u64, u64>
@@ -1260,10 +1262,13 @@ priv fn load_image_impl(
     // Assemble embedded real stub-bank code for pinned or unpinned `use_stubs` images;
     // legacy images keep the external-trampoline `StubBindings` path. For pinned images,
     // also stamp the PIC `APFT` fast-thunk table at bank 0 `+STATIC_FAST_THUNK_BANK_OFF`
-    // (`1024`), ending strictly `<= STATIC_FAST_THUNK_END_OFF` (`4080`).
+    // (`1024`) and the additive `ExtPinnedStubBank` at `+EXT_STUB_BANK_OFF` (`3456`),
+    // ending strictly `<= EXT_STUB_BANK_END_OFF` (`4080`) with zero overlap.
     let use_embedded_stubs = false
     let has_fast_thunks = false
+    let has_ext_stubs = false
     let stub_offs_val = x86_jit.StubBankOffsets.default()
+    let ext_stub_offs_val = x86_jit.ExtStubBankOffsets.default()
     let stub_page_buf: Vec<u8> = []
     let bank0_stub_page_buf: Vec<u8> = []
     let planned_stubs: Vec<PlannedStub> = []
@@ -1286,9 +1291,33 @@ priv fn load_image_impl(
         {
             fail .StubOverlap { index: 0u64, word_off: x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32 }
         }
+        let ext_off_b = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+        let ext_end_b = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+        if (ext_off_b & 3u64) != 0u64 || (ext_end_b & 3u64) != 0u64 || ext_off_b > ext_end_b {
+            fail .StubOverlap { index: x86_jit.EXT_STUB_SPILL_XMM, word_off: x86_jit.EXT_STUB_BANK_OFF / 4u32 }
+        }
+        let ext_off_w = ext_off_b / aot_format.CODE_WORD_BYTES
+        let ext_end_w = ext_end_b / aot_format.CODE_WORD_BYTES
+        let ext_asm = a64_encode.Asm.new(aot_format.BUILD_VBASE + ext_off_b, x86_jit.EXT_STUB_BANK_MAX_WORDS)
+        let ext_offs = x86_jit.emit_ext_pinned_stub_bank_into(mut ext_asm)
+        if ext_asm.overflow() {
+            fail .Jit(.AssemblerOverflow)
+        }
+        let ext_words = ext_asm.into_words()
+        if ext_words.is_empty()
+            || sb_img.words.len() > ext_off_w
+            || ft_off_w + ft_words.len() > ext_off_w
+            || ext_off_w + ext_words.len() > ext_end_w
+            || ext_end_w * aot_format.CODE_WORD_BYTES > aot_format.AOT_STUBS_BYTES
+        {
+            fail .StubOverlap { index: x86_jit.EXT_STUB_SPILL_XMM, word_off: x86_jit.EXT_STUB_BANK_OFF / 4u32 }
+        }
         bank0_stub_page_buf = build_stub_page_with_words(sb_img.words.view_of())
         stamp_words_into_stub_page(mut bank0_stub_page_buf, ft_off_w, ft_words.view_of())
+        stamp_words_into_stub_page(mut bank0_stub_page_buf, ext_off_w, ext_words.view_of())
+        ext_stub_offs_val = ext_offs
         has_fast_thunks = true
+        has_ext_stubs = true
         use_embedded_stubs = true
     } else if has_shared_stub_knobs {
         let sb_img = try {
@@ -1562,6 +1591,11 @@ priv fn load_image_impl(
     } else {
         0u64
     }
+    let ext_stub_base: u64 = if has_ext_stubs && !bank_bases.is_empty() {
+        bank_bases[0u64] + x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    } else {
+        0u64
+    }
 
     let block_dead: Vec<u8> = Vec.filled(block_count, BLOCK_STATE_ALIVE_U8)
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
@@ -1576,6 +1610,8 @@ priv fn load_image_impl(
         is_pinned_val: is_pinned
         enter_stub_addr
         fast_thunk_base
+        ext_stub_base
+        ext_stub_offs_val
         stub_offs_val
         bank_bases: move bank_bases
         block_index: move idx_map
@@ -1873,6 +1909,28 @@ pub fn LoadedAot.fast_thunk_code_base(loaded: LoadedAot) -> u64 {
     }
 }
 
+/// Return the host VA of bank 0's additive `ExtPinnedStubBank`
+/// (`bank0_base + x86_jit.EXT_STUB_BANK_OFF`, i.e. `+3456`), or `0` when
+/// unpinned, unstamped, or destroyed.
+pub fn LoadedAot.ext_stub_bank_base(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed || !loaded.is_pinned_val {
+        0u64
+    } else {
+        loaded.ext_stub_base
+    }
+}
+
+/// Return the `x86_jit.ExtPinnedStubBank` handle stamped into bank 0
+/// (`ExtPinnedStubBank.empty()` when unpinned, unstamped, or destroyed),
+/// ready to bind into a thread-private `x86_jit.StubRuntime` via `bind_ext_pinned_bank`.
+pub fn LoadedAot.ext_pinned_stub_bank(loaded: LoadedAot) -> x86_jit.ExtPinnedStubBank {
+    if loaded.destroyed || !loaded.is_pinned_val || loaded.ext_stub_base == 0u64 {
+        x86_jit.ExtPinnedStubBank.empty()
+    } else {
+        x86_jit.ExtPinnedStubBank.from_offsets(loaded.ext_stub_base, loaded.ext_stub_offs_val)
+    }
+}
+
 /// Return bank 0's 18-slot `aot_format.STUB_*` address table (all zeros when destroyed).
 pub fn LoadedAot.stub_bank_addrs(loaded: LoadedAot) -> [u64; 18] {
     if loaded.destroyed || loaded.bank_stubs.is_empty() {
@@ -1909,6 +1967,8 @@ pub fn LoadedAot.destroy(
     loaded.is_pinned_val = false
     loaded.enter_stub_addr = 0u64
     loaded.fast_thunk_base = 0u64
+    loaded.ext_stub_base = 0u64
+    loaded.ext_stub_offs_val = x86_jit.ExtStubBankOffsets.default()
     loaded.bank_bases.clear()
     loaded.block_index = Map.new()
     loaded.blocks.clear()

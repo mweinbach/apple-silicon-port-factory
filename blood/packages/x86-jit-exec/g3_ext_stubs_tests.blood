@@ -1,0 +1,334 @@
+/// Wave G3 unit tests for `x86_jit_exec`: dynamic & bank-0 `ExtPinnedStubBank`
+/// stamping/binding, `to_full_stub_table`, `host_fpcr` initialization,
+/// `set_sys_helpers` / `set_avx512_helper`, `set_pin_ymm_hi` (`enter_ymm`),
+/// and `[bank0 + 3456, bank0 + 4080)` trap-PC recognition.
+namespace x86_jit_exec
+
+priv fn g3_emit_words(
+    mut arena: x86_exec.JitArena,
+    words: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError, port_guest_mem.MemError } {
+    let nbytes = words.len() * 4u64
+    let addr = arena.alloc_aligned(nbytes, 4u64)?
+    let raw: Vec<u8> = Vec.with_capacity(nbytes)
+    for w in words {
+        push_u32_le(mut raw, w)
+    }
+    let write_err: Option<port_guest_mem.MemError> = .None
+    x86_exec.with_writable(addr, nbytes) { =>
+        match (try port_guest_mem.write_from(addr, raw.view_of())) {
+            .Ok(_) => {}
+            .Err(e) => { write_err = .Some(e) }
+        }
+    }
+    if write_err is .Some(e) {
+        fail e
+    }
+    addr
+}
+
+test "JitExecState ext stub defaults, host_fpcr init, sys_helpers, pin_ymm_hi, and trap PCs" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        defer assert_tls_eq(before)
+
+        // 1. Default getters and misaligned pointer guards (no MAP_JIT needed).
+        let def_st = JitExecState.new()
+        assert !def_st.pin_ymm_hi()
+        assert def_st.sys_helpers() == 0u64
+        assert def_st.avx512_helper() == 0u64
+        assert !def_st.ext_pinned_stub_bank().is_valid()
+        let empty_tbl = def_st.to_full_stub_table()
+        for i in 0u64..18u64 {
+            assert empty_tbl[i] == 0u64
+        }
+        def_st.set_sys_helpers(0x1001u64)
+        def_st.set_avx512_helper(0x2002u64)
+        assert def_st.sys_helpers() == 0u64
+        assert def_st.avx512_helper() == 0u64
+        def_st.set_sys_helpers(0x1000u64)
+        def_st.set_avx512_helper(0x2004u64)
+        assert def_st.sys_helpers() == 0x1000u64
+        assert def_st.avx512_helper() == 0x2004u64
+        def_st.set_sys_helpers(0u64)
+        def_st.set_avx512_helper(0u64)
+        assert def_st.sys_helpers() == 0u64
+        assert def_st.avx512_helper() == 0u64
+        def_st.release()
+
+        if !ensure_jit_or_skip() {
+            return
+        }
+
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        // Set RMode = RP (bit 22) so `active_fpcr` is guaranteed non-zero on ARM64
+        // and distinct from guest `MXCSR = 0x3F80` (RM = bits 23:22 = 0b10).
+        port_guest_mem.write_fpcr(orig_fpcr ^ (1u64 << 22u64))
+        let active_fpcr = port_guest_mem.read_fpcr()
+        if active_fpcr == 0u64 {
+            port_guest_mem.write_fpcr(1u64 << 22u64)
+            active_fpcr = port_guest_mem.read_fpcr()
+        }
+        defer port_guest_mem.write_fpcr(orig_fpcr)
+        assert active_fpcr != 0u64
+
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (bank_pg, bank_len) = alloc_rw_page()?
+        let (legacy_pg, legacy_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let helper_arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try helper_arena.destroy()
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(bank_pg, bank_len)
+            let _ = try port_guest_mem.vm_free(legacy_pg, legacy_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+        }
+
+        // `mov eax, 7; ret`
+        let p_ret7 = code_pg
+        port_guest_mem.write_from(p_ret7, [0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        // `cpuid; ret`
+        let p_cpuid = code_pg + 0x40u64
+        port_guest_mem.write_from(p_cpuid, [0x0Fu8, 0xA2u8, 0xC3u8])?
+        // AVX2 256-bit `vmovdqu ymm0,[rdi]; vmovdqu ymm1,[rdi+0x20]; vpaddd ymm2,ymm0,ymm1;
+        // vpxor xmm0,xmm0,xmm0; vmovdqu [rdi+0x40],ymm2; ret`
+        let p_ymm = code_pg + 0x80u64
+        port_guest_mem.write_from(p_ymm, [
+            0xC5u8, 0xFEu8, 0x6Fu8, 0x07u8,
+            0xC5u8, 0xFEu8, 0x6Fu8, 0x4Fu8, 0x20u8,
+            0xC5u8, 0xFDu8, 0xFEu8, 0xD1u8,
+            0xC5u8, 0xF9u8, 0xEFu8, 0xC0u8,
+            0xC5u8, 0xFEu8, 0x7Fu8, 0x57u8, 0x40u8,
+            0xC3u8,
+        ])?
+
+        // `sys_fn(cpu: x0, op_id: x1) -> 1`:
+        //   movz x9, #0xBEEF; str x9, [x0, #0]; str x1, [x0, #8];
+        //   mrs x10, fpcr; str x10, [x0, #16]; movz x0, #1; ret
+        let sys_fn = g3_emit_words(mut helper_arena, [
+            0xD297_DDE9u32,
+            0xF900_0009u32,
+            0xF900_0401u32,
+            0xD53B_440Au32,
+            0xF900_080Au32,
+            0xD280_0020u32,
+            0xD65F_03C0u32,
+        ])?
+
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+
+        // 2. Unpinned (`hw_fpcr == false`) initializes `cpu.jx.host_fpcr` from `read_fpcr()`.
+        let u_st = JitExecState.new()
+        let u_obs = u_st.share()
+        defer u_obs.release()
+        provide { JitRunnerLive(move u_st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert c.jx.host_fpcr == 0u64
+            assert eng.call_guest_jit_no_hooks(mut c, p_ret7, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 7u64, .. }
+            assert c.jx.host_fpcr == active_fpcr
+            // Non-zero `host_fpcr` is preserved when already set by caller.
+            let custom_fpcr = active_fpcr | (1u64 << 23u64)
+            c.jx.host_fpcr = custom_fpcr
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, p_ret7, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 7u64, .. }
+            assert c.jx.host_fpcr == custom_fpcr
+        }
+
+        // 3. Pinned (`hw_fpcr == true`): `ExtPinnedStubBank` stamped & bound, `to_full_stub_table`,
+        //    `host_fpcr` init + delivery to `sys_helpers` under altered guest `MXCSR`, and `pin_ymm_hi`.
+        let st = JitExecState.new_tuned(0u32, DEFAULT_IC_CAPACITY)
+        let obs = st.share()
+        defer obs.release()
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+
+            let c = x86_cpu.Cpu.new()
+            c.jx.mxcsr = 0x3F80u32 // RM, distinct from `active_fpcr`
+            c.jx.host_fpcr = 0u64
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, p_ret7, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 7u64, .. }
+            assert c.jx.host_fpcr == active_fpcr
+            assert port_guest_mem.read_fpcr() == active_fpcr
+
+            let ext = obs.ext_pinned_stub_bank()
+            assert ext.is_valid()
+            assert ext.enter_ymm() != 0u64
+            let full = obs.to_full_stub_table()
+            for i in 0u64..18u64 {
+                assert full[i] != 0u64
+            }
+            assert full[x86_jit.EXT_STUB_SPILL_XMM] == ext.spill_xmm()
+            assert full[x86_jit.EXT_STUB_SPILL_XMM_FULL] == ext.spill_xmm_full()
+            assert full[x86_jit.EXT_STUB_PLAIN_CALL] == ext.plain_call()
+            assert full[x86_jit.EXT_STUB_PLAIN_CALL_XMM] == ext.plain_call_xmm()
+            assert full[x86_jit.EXT_STUB_AVX512_HELPER] == ext.avx512_helper()
+            assert full[x86_jit.EXT_STUB_SYS_HELPER] == ext.sys_helper()
+            std.sync.Shared.with_mutex(obs.inner) { slot =>
+                let ctx_va = slot.stub_rt.ctx_addr()
+                assert ctx_va != 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctx_va + x86_jit.STUB_CTX_OFF_STUB_SPILL_XMM) == ext.spill_xmm()
+                assert port_guest_mem.GuestMemSys.rd_u64(ctx_va + x86_jit.STUB_CTX_OFF_STUB_SYS_HELPER) == ext.sys_helper()
+                assert port_guest_mem.GuestMemSys.rd_u64(ctx_va + x86_jit.STUB_CTX_OFF_STUB_ENTER_YMM) == ext.enter_ymm()
+                assert pc_in_pinned_stub_prologue_or_restore(slot, 0u64, ext.enter_ymm())
+                assert !pc_in_pinned_stub_prologue_or_restore(slot, 0u64, ext.spill_xmm())
+            }
+
+            // `set_sys_helpers` executes `sys_fn` with true `host_fpcr` active even when guest `MXCSR = 0x3F80`.
+            obs.set_sys_helpers(sys_fn)
+            let cc = x86_cpu.Cpu.new()
+            cc.jx.mxcsr = 0x3F80u32
+            cc.jx.host_fpcr = 0u64
+            cc.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cc, p_cpuid, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 0xBEEFu64, .. }
+            assert cc.gpr[x86_cpu.GPR_RCX] == x86_jit.SYS_OP_CPUID
+            assert cc.gpr[x86_cpu.GPR_RDX] == active_fpcr
+            assert cc.jx.host_fpcr == active_fpcr
+            assert cc.jx.sys_helpers == 0u64
+            assert port_guest_mem.read_fpcr() == active_fpcr
+
+            // Clearing `sys_helpers` restores default clean bailout to `x86_interp`.
+            obs.set_sys_helpers(0u64)
+            let cc2 = x86_cpu.Cpu.new()
+            cc2.write_gpr(.RAX, 0u64)
+            cc2.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cc2, p_cpuid, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: r_interp, .. } && r_interp != 0xBEEFu64
+
+            // `set_pin_ymm_hi(true)` routes through `ext.enter_ymm()` and preserves `ymm_hi[0..7]`.
+            for k in 0u64..8u64 {
+                port_guest_mem.wr_u32(data_pg + k * 4u64, (k + 1u64).to_u32())?
+                port_guest_mem.wr_u32(data_pg + 0x20u64 + k * 4u64, ((k + 1u64) * 10u64).to_u32())?
+            }
+            obs.set_pin_ymm_hi(true)
+            assert obs.pin_ymm_hi()
+            let cy = x86_cpu.Cpu.new()
+            cy.write_gpr(.RDI, data_pg)
+            cy.write_gpr(.RSP, rsp_top)
+            cy.ymm_hi_set(0u8, 0xAAAA_BBBBu64, 0xCCCC_DDDDu64)
+            cy.ymm_hi_set(3u8, 0x1111_2222u64, 0x3333_4444u64)
+            assert eng.call_guest_jit_no_hooks(mut cy, p_ymm, x86_exec.GuestArgs.empty(), 32u64)?
+                is .Returned { .. }
+            for k in 0u64..8u64 {
+                assert port_guest_mem.rd_u32(data_pg + 0x40u64 + k * 4u64)? == ((k + 1u64) * 11u64).to_u32()
+            }
+            assert cy.ymm_hi_get(0u8) == (0u64, 0u64)
+            assert cy.ymm_hi_get(3u8) == (0x1111_2222u64, 0x3333_4444u64)
+            assert cy.ymm_hi_get(2u8) == (0x0000_0042_0000_0037u64, 0x0000_0058_0000_004Du64)
+            obs.set_pin_ymm_hi(false)
+            assert !obs.pin_ymm_hi()
+        }
+
+        // 4. Bank-0 stamped `ExtPinnedStubBank` PC recognition (`[bank0 + 3456, bank0 + 4080)`)
+        //    and zero-`MAP_JIT` `ensure_stub_rt_rw_locked` binding/clearing.
+        let sft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        let sft_min = sft_off + (2u64 + x86_jit.FAST_THUNK_COUNT.to_u64()) * 4u64
+        let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+        let ext_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+        let ext_img = x86_jit.emit_ext_pinned_stub_bank_words(bank_pg + ext_off)?
+        port_guest_mem.wr_u32(bank_pg + sft_off, x86_jit.STATIC_FAST_THUNK_MAGIC)?
+        port_guest_mem.wr_u32(bank_pg + sft_off + 4u64, x86_jit.FAST_THUNK_COUNT)?
+        for i in 0u64..ext_img.words.len() {
+            port_guest_mem.wr_u32(bank_pg + ext_off + i * 4u64, ext_img.words[i])?
+        }
+
+        let fake_gva = 0x0000_7FFE_DEAD_BEEFu64
+        let caller_rip = p_ret7 + 5u64 // mapped `ret` (1 insn, 1 byte)
+        let caller_host = g3_emit_words(mut helper_arena, [0xD503_201Fu32, 0xD503_201Fu32, 0xD503_201Fu32, 0xD65F_03C0u32])?
+        let trap_st = JitExecState.new_tuned(0u32, DEFAULT_IC_CAPACITY)
+        defer trap_st.release()
+        trap_st.set_aot_only(true)
+        let aot_tbl = AotCodeTable.new()
+        defer aot_tbl.release()
+        assert aot_tbl.insert_batch([(caller_rip, AotBlockEntry {
+            host_addr: caller_host
+            chain_addr: caller_host
+            insn_count: 1u32
+            guest_bytes: 1u32
+            is_pinned: true
+            enter_addr: bank_pg
+            host_bytes: 16u32
+        })]) == 1u64
+        trap_st.set_aot_table(aot_tbl.share())
+
+        let trap_pg_res = alloc_rw_page()?
+        let trap_pg = trap_pg_res.0
+        let trap_pg_len = trap_pg_res.1
+        defer { let _ = try port_guest_mem.vm_free(trap_pg, trap_pg_len) }
+        port_guest_mem.wr_u64(trap_pg + 16u64 * 8u64, fake_gva)?
+        port_guest_mem.wr_u64(trap_pg + 30u64 * 8u64, caller_host + 4u64)?
+        port_guest_mem.wr_u64(trap_pg + x86_jit.PINNED_CPU_REG.to_u64() * 8u64, cpu_pg)?
+        port_guest_mem.wr_u64(trap_pg + x86_jit.PINNED_BUDGET_REG.to_u64() * 8u64, 16u64 << 3u64)?
+        port_guest_mem.wr_u64(trap_pg + x86_jit.PINNED_GPR_MAP[0u64].to_u64() * 8u64, 0xBAD0_BAD0u64)?
+
+        provide { ExecTrap.Off } {
+            let dc = x86_exec.DecodeCache.new()
+            let hooks = x86_exec.HookRegistry.new()
+            std.sync.Shared.with_mutex(trap_st.inner) { mut slot =>
+                // `APFT` slice still matches fast thunk; `[3456..4080)` is excluded from fast thunks
+                // and recognized as `ExtPinnedStubBank`.
+                assert find_fast_thunk_by_pc(slot, bank_pg + sft_min, 0u64, bank_pg, 0u64, trap_pg) == .Some(fake_gva)
+                assert find_fast_thunk_by_pc(slot, bank_pg + ext_off, 0u64, bank_pg, 0u64, trap_pg).is_none()
+                assert find_fast_thunk_by_pc(slot, bank_pg + ext_end - 4u64, 0u64, bank_pg, 0u64, trap_pg).is_none()
+                assert find_ext_stub_bank_by_pc(slot, bank_pg + ext_off, 0u64, bank_pg, 0u64) is .Some(eb0) && eb0.base == bank_pg + ext_off
+                assert find_ext_stub_bank_by_pc(slot, bank_pg + ext_end - 4u64, 0u64, bank_pg, 0u64).is_some()
+                assert find_ext_stub_bank_by_pc(slot, bank_pg + ext_off - 4u64, 0u64, bank_pg, 0u64).is_none()
+                assert find_ext_stub_bank_by_pc(slot, bank_pg + ext_end, 0u64, bank_pg, 0u64).is_none()
+
+                // `recover_jit_hw_fault` at `bank_pg + ext_off` uses `lr - 4` (`caller_rip`), not `x16` (`fake_gva`).
+                let rcpu = x86_cpu.Cpu.new()
+                rcpu.write_gpr(.RAX, 0x1111u64)
+                let _ = (try x86_exec.write_cpu_raw(cpu_pg, rcpu)).is_ok()
+                let in_buf = true
+                let fstats = x86_exec.JitBurstStats.zero()
+                let out1 = recover_jit_hw_fault(
+                    mut slot, trap_pg, 4096u64, cpu_pg, mut rcpu, mut in_buf,
+                    0u64, 0u64, 0u64, 0x9999u64, bank_pg, bank_pg, true, 16u64,
+                    x86_jit.JitOptions.new_pinned(), true, aot_tbl, hooks, mut dc,
+                    port_signals.SIGSEGV, 0x10u64, 0u32, bank_pg + ext_off, false, false, mut fstats,
+                )
+                assert out1 is .MemFault { rip: r1, .. } && r1 == caller_rip
+
+                // `recover_jit_hw_fault` inside bank-0 `enter_ymm` does not overwrite `cpu.gpr[0]`.
+                let ey_pc = bank_pg + ext_off + ext_img.offs.enter_ymm.to_u64() * 4u64
+                let rcpu2 = x86_cpu.Cpu.new()
+                rcpu2.write_gpr(.RAX, 0x2222u64)
+                let _ = (try x86_exec.write_cpu_raw(cpu_pg, rcpu2)).is_ok()
+                let in_buf2 = true
+                let fstats2 = x86_exec.JitBurstStats.zero()
+                let out2 = recover_jit_hw_fault(
+                    mut slot, trap_pg, 4096u64, cpu_pg, mut rcpu2, mut in_buf2,
+                    0u64, 0u64, 0u64, 0x8888u64, bank_pg, bank_pg, true, 16u64,
+                    x86_jit.JitOptions.new_pinned(), true, aot_tbl, hooks, mut dc,
+                    port_signals.SIGSEGV, 0x10u64, 0u32, ey_pc, false, false, mut fstats2,
+                )
+                assert out2 is .MemFault { rip: r2, .. } && r2 == 0x8888u64
+                assert rcpu2.gpr[x86_cpu.GPR_RAX] == 0x2222u64
+
+                // Zero-`MAP_JIT` `ensure_stub_rt_rw_locked` binds bank-0 `ExtPinnedStubBank` and clears on legacy bank.
+                let .Ok(ctx1) = ensure_stub_rt_rw_locked(mut slot, bank_pg) else {
+                    assert false
+                    return
+                }
+                assert port_guest_mem.GuestMemSys.rd_u64(ctx1 + x86_jit.STUB_CTX_OFF_STUB_ENTER_YMM) == ey_pc
+                let .Ok(ctx2) = ensure_stub_rt_rw_locked(mut slot, legacy_pg) else {
+                    assert false
+                    return
+                }
+                assert port_guest_mem.GuestMemSys.rd_u64(ctx2 + x86_jit.STUB_CTX_OFF_STUB_ENTER_YMM) == 0u64
+            }
+        }
+    }
+}

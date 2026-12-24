@@ -1646,6 +1646,13 @@ priv fn pc_in_pinned_stub_prologue_or_restore(
             return true
         }
     }
+    for ext in slot.ext_pinned_stub_banks {
+        let ey = ext.enter_ymm()
+        let ey_end = ext.base + ext.byte_len()
+        if ey != 0u64 && clean_pc >= ey && clean_pc < ey_end {
+            return true
+        }
+    }
     false
 }
 
@@ -1664,6 +1671,73 @@ priv fn static_fast_thunk_hdr_bytes_for_count(count: u32) -> Option<u64> {
     }
     if count == STATIC_FAST_THUNK_LEGACY_COUNT {
         return .Some(((2u32 + STATIC_FAST_THUNK_LEGACY_COUNT) * 4u32).to_u64())
+    }
+    .None
+}
+
+priv fn ext_stub_bank_at_base(
+    base: u64,
+    trap_buf: u64,
+) -> Option<x86_jit.ExtPinnedStubBank> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    let ext_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+    if base == 0u64 || (base & 3u64) != 0u64 || base > std.u64.MAX - ext_end {
+        return .None
+    }
+    let .Ok(img) = try x86_jit.emit_ext_pinned_stub_bank_words(0u64) else {
+        return .None
+    }
+    let n = img.words.len()
+    let ey_idx = img.offs.enter_ymm.to_u64()
+    if n < 2u64 || ey_idx >= n || ext_off + n * 4u64 > ext_end {
+        return .None
+    }
+    let ext_base = base + ext_off
+    if read_u32_maybe_trapped(trap_buf, ext_base) == .Some(img.words[0u64])
+        && read_u32_maybe_trapped(trap_buf, ext_base + 4u64) == .Some(img.words[1u64])
+        && read_u32_maybe_trapped(trap_buf, ext_base + ey_idx * 4u64) == .Some(img.words[ey_idx])
+    {
+        .Some(x86_jit.ExtPinnedStubBank.from_offsets(ext_base, img.offs))
+    } else {
+        .None
+    }
+}
+
+priv fn find_ext_stub_bank_by_pc(
+    slot: JitExecInner,
+    clean_pc: u64,
+    trap_buf: u64,
+    aot_enter_va: u64,
+    enter_va: u64,
+) -> Option<x86_jit.ExtPinnedStubBank> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if (clean_pc & 3u64) != 0u64 {
+        return .None
+    }
+    for ext in slot.ext_pinned_stub_banks {
+        if ext.is_valid() && clean_pc >= ext.base && clean_pc < ext.base + ext.byte_len() {
+            return .Some(ext)
+        }
+    }
+    let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    let ext_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+    if aot_enter_va != 0u64
+        && aot_enter_va <= std.u64.MAX - ext_end
+        && clean_pc >= aot_enter_va + ext_off
+        && clean_pc < aot_enter_va + ext_end
+    {
+        if ext_stub_bank_at_base(aot_enter_va, trap_buf) is .Some(ext) {
+            return .Some(ext)
+        }
+    }
+    if enter_va != 0u64
+        && enter_va != aot_enter_va
+        && enter_va <= std.u64.MAX - ext_end
+        && clean_pc >= enter_va + ext_off
+        && clean_pc < enter_va + ext_end
+    {
+        if ext_stub_bank_at_base(enter_va, trap_buf) is .Some(ext) {
+            return .Some(ext)
+        }
     }
     .None
 }
@@ -1693,7 +1767,17 @@ priv fn static_fast_thunk_bank_contains(
     if hdr_bytes >= end_off - bank_off {
         return false
     }
-    clean_pc >= base + bank_off + hdr_bytes
+    if clean_pc < base + bank_off + hdr_bytes {
+        return false
+    }
+    // Exclude `[base + EXT_STUB_BANK_OFF, base + EXT_STUB_BANK_END_OFF)` when bank 0
+    // carries a stamped `ExtPinnedStubBank` so faults inside it never misread `x16`
+    // as a fast-thunk `guest_va`.
+    let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    if clean_pc >= base + ext_off && ext_stub_bank_at_base(base, trap_buf).is_some() {
+        return false
+    }
+    true
 }
 
 priv fn find_fast_thunk_by_pc(
@@ -2667,10 +2751,31 @@ priv fn recover_jit_hw_fault(
     let clean_pc = pc & port_signals.VA_MASK_48
     let cpsr = port_guest_mem.GuestMemSys.rd_u64(regs_va + 33u64 * 8u64)
 
+    let eff_aot_enter = if aot_enter_va != 0u64 {
+        aot_enter_va
+    } else if slot.has_aot {
+        aot.enter_addr()
+    } else {
+        0u64
+    }
+    let ext_hit: Option<x86_jit.ExtPinnedStubBank> = if blk_is_pinned {
+        find_ext_stub_bank_by_pc(slot, clean_pc, trap_buf, eff_aot_enter, enter_va)
+    } else {
+        .None
+    }
+    let in_enter_ymm = match ext_hit {
+        .Some(ext) => {
+            let ey = ext.enter_ymm()
+            ey != 0u64 && clean_pc >= ey && clean_pc < ext.base + ext.byte_len()
+        }
+        .None => false
+    }
+
     let snap_xcpu = port_guest_mem.GuestMemSys.rd_u64(regs_va + x86_jit.PINNED_CPU_REG.to_u64() * 8u64)
     let snap_xbud = port_guest_mem.GuestMemSys.rd_u64(regs_va + x86_jit.PINNED_BUDGET_REG.to_u64() * 8u64)
     let pinned_live = blk_is_pinned
         && snap_xcpu == cpu_buf_addr
+        && !in_enter_ymm
         && !pc_in_pinned_stub_prologue_or_restore(slot, enter_va, clean_pc)
 
     if pinned_live {
@@ -2693,23 +2798,29 @@ priv fn recover_jit_hw_fault(
     }
 
     // Reverse-locate the faulting block (supports multi-block direct/indirect chaining).
+    // Faults inside a stamped `ExtPinnedStubBank` (`[bank0 + 3456, bank0 + 4080)` or
+    // dynamic JIT ext bank) resolve via `x30` (`lr - 4`, the caller's `blr` site) rather
+    // than falling through to `find_fast_thunk_by_pc`; `enter_ymm` keeps `entry_rip`.
     let guest_rip = entry_rip
     let trace_opt: Option<x86_jit.BlockPcTrace> = .None
     let matched_insn_count: u32 = 0u32
-    let eff_aot_enter = if aot_enter_va != 0u64 {
-        aot_enter_va
-    } else if slot.has_aot {
-        aot.enter_addr()
+    let lookup_pc = if ext_hit.is_some() {
+        if in_enter_ymm {
+            0u64
+        } else {
+            let lr = port_guest_mem.GuestMemSys.rd_u64(regs_va + 30u64 * 8u64) & port_signals.VA_MASK_48
+            if lr >= 4u64 && (lr & 3u64) == 0u64 { lr - 4u64 } else { 0u64 }
+        }
     } else {
-        0u64
+        clean_pc
     }
-    if slot.cache.find_block_by_host_pc(clean_pc) is .Some(m) {
+    if lookup_pc != 0u64 && slot.cache.find_block_by_host_pc(lookup_pc) is .Some(m) {
         guest_rip = m.entry_rip
         matched_insn_count = m.insn_count
         if trace_matched_block_pc(
             slot, trap_buf, page_sz, m.entry_rip, m.host_addr, m.host_bytes,
             m.guest_bytes, m.insn_count, m.is_pinned, false, m.guarded_indirect_call,
-            eff_opts, use_stubs, hooks, clean_pc, mut decode_cache,
+            eff_opts, use_stubs, hooks, lookup_pc, mut decode_cache,
         ) is .Some((tr, bic)) {
             trace_opt = .Some(tr)
             if matched_insn_count == 0u32 {
@@ -2717,16 +2828,17 @@ priv fn recover_jit_hw_fault(
             }
         }
     } else if blk_is_pinned
+        && ext_hit.is_none()
         && find_fast_thunk_by_pc(slot, clean_pc, trap_buf, eff_aot_enter, enter_va, regs_va) is .Some(ft_va)
     {
         guest_rip = ft_va
-    } else if slot.has_aot && aot_find_block_by_host_pc(aot, clean_pc) is .Some((arip, aent)) {
+    } else if lookup_pc != 0u64 && slot.has_aot && aot_find_block_by_host_pc(aot, lookup_pc) is .Some((arip, aent)) {
         guest_rip = arip
         matched_insn_count = aent.insn_count
         if trace_matched_block_pc(
             slot, trap_buf, page_sz, arip, aent.host_addr, aent.host_bytes,
             aent.guest_bytes, aent.insn_count, aent.is_pinned, true, !aent.unguarded_ind_call,
-            eff_opts, true, hooks, clean_pc, mut decode_cache,
+            eff_opts, true, hooks, lookup_pc, mut decode_cache,
         ) is .Some((tr, bic)) {
             trace_opt = .Some(tr)
             if matched_insn_count == 0u32 {

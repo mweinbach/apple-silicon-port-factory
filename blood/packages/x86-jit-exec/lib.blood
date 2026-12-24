@@ -1162,6 +1162,7 @@ priv struct JitExecInner {
     stub_banks: Vec<x86_jit.StubBank>
     last_stub_slab_count: u64
     pinned_stub_banks: Vec<x86_jit.PinnedStubBank>
+    ext_pinned_stub_banks: Vec<x86_jit.ExtPinnedStubBank>
     last_pinned_slab_count: u64
     stub_rt: x86_jit.StubRuntime
     stub_rt_dirty: bool
@@ -1169,6 +1170,9 @@ priv struct JitExecInner {
     stub_rt_is_pinned: bool
     stub_probe_cell: u64
     stub_bank_bound_base: u64
+    ext_stub_bank_bound_base: u64
+    sys_helpers_ptr: u64
+    avx512_helper_ptr: u64
     has_aot_external_links: bool
     // Phase 1E zero-spill inline host fast thunks (pinned ABI).
     fast_thunks: Map<u64, x86_jit.FastThunkKind>
@@ -1284,6 +1288,7 @@ priv fn state_with_ic_capacity(
             stub_banks: []
             last_stub_slab_count: 0u64
             pinned_stub_banks: []
+            ext_pinned_stub_banks: []
             last_pinned_slab_count: 0u64
             stub_rt: x86_jit.StubRuntime.empty()
             stub_rt_dirty: false
@@ -1291,6 +1296,9 @@ priv fn state_with_ic_capacity(
             stub_rt_is_pinned: false
             stub_probe_cell: 0u64
             stub_bank_bound_base: 0u64
+            ext_stub_bank_bound_base: 0u64
+            sys_helpers_ptr: 0u64
+            avx512_helper_ptr: 0u64
             has_aot_external_links: false
             fast_thunks: Map.new()
             fast_thunk_vas: []
@@ -1497,6 +1505,90 @@ pub fn JitExecState.restore_host_fpcr(state: JitExecState) needs { port_guest_me
 pub fn JitExecState.cpu_feats(state: JitExecState) -> u32 {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.cfg.opts.cpu_feats
+    }
+}
+
+/// Set (or clear with `0`) the zero-reloc `sys_helpers` host callback installed into
+/// `cpu.jx.sys_helpers` while executing compiled JIT/AOT bursts (`fn(cpu, op_id, arg0, arg1) -> u64`).
+/// Ignores misaligned non-zero addresses. Defaults to `0` (clean runtime bailout or caller-supplied).
+pub fn JitExecState.set_sys_helpers(state: JitExecState, ptr: u64) {
+    if ptr != 0u64 && (ptr & 3u64) != 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.sys_helpers_ptr = ptr
+    }
+}
+
+/// Return the configured `sys_helpers` host callback pointer (`0` if unset).
+pub fn JitExecState.sys_helpers(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.sys_helpers_ptr
+    }
+}
+
+/// Set (or clear with `0`) the zero-reloc `avx512_helper` host callback installed into
+/// `cpu.jx.avx512_helper` while executing compiled JIT/AOT bursts (`fn(cpu, avx512_state, meta, ip) -> u64`).
+/// Ignores misaligned non-zero addresses. Defaults to `0` (clean runtime bailout or caller-supplied).
+pub fn JitExecState.set_avx512_helper(state: JitExecState, ptr: u64) {
+    if ptr != 0u64 && (ptr & 3u64) != 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.avx512_helper_ptr = ptr
+    }
+}
+
+/// Return the configured `avx512_helper` host callback pointer (`0` if unset).
+pub fn JitExecState.avx512_helper(state: JitExecState) -> u64 {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.avx512_helper_ptr
+    }
+}
+
+/// Enable or disable live pinning of `ymm_hi[0..7]` in ARM64 `v8..v15` for newly compiled
+/// pinned dynamic JIT blocks (routing entry through `ExtPinnedStubBank.enter_ymm()` so host
+/// 128-bit `q8..q15` are preserved). Defaults to `false`. Schedules a cache reset if flipped
+/// while blocks are already cached.
+pub fn JitExecState.set_pin_ymm_hi(state: JitExecState, enabled: bool) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.cfg.opts.pin_ymm_hi != enabled {
+            slot.cfg.opts.pin_ymm_hi = enabled
+            if !slot.cache.is_empty() {
+                slot.ic_table_reset_needed = true
+                bump_fast_gen(mut slot)
+            }
+        }
+    }
+}
+
+/// Return whether live `ymm_hi[0..7]` register pinning (`v8..v15`) is enabled on `state`.
+pub fn JitExecState.pin_ymm_hi(state: JitExecState) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.cfg.opts.pin_ymm_hi
+    }
+}
+
+/// Return the latest emitted dynamic `ExtPinnedStubBank` (or `ExtPinnedStubBank.empty()`
+/// when no pinned stub bank has been emitted yet).
+pub fn JitExecState.ext_pinned_stub_bank(state: JitExecState) -> x86_jit.ExtPinnedStubBank {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        latest_ext_pinned_stub_bank(slot)
+    }
+}
+
+/// Return the combined 18-slot pinned stub table (`0..=11` in `StubKind` order from the
+/// latest `PinnedStubBank`, `12..=17` in `ExtStubKind` order from the matching
+/// `ExtPinnedStubBank`), or all zeros if no dynamic pinned stub bank has been emitted yet.
+pub fn JitExecState.to_full_stub_table(state: JitExecState) -> [u64; 18] {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if slot.pinned_stub_banks.is_empty() {
+            [0u64; 18]
+        } else {
+            let pb = slot.pinned_stub_banks[slot.pinned_stub_banks.len() - 1u64]
+            let ext = latest_ext_pinned_stub_bank(slot)
+            pb.to_full_stub_table(ext)
+        }
     }
 }
 
@@ -1768,6 +1860,7 @@ priv fn destroy_stub_rt_locked(mut slot: JitExecInner) needs { port_guest_mem.Gu
     slot.stub_rt_clean = true
     slot.stub_rt_is_pinned = false
     slot.stub_bank_bound_base = 0u64
+    slot.ext_stub_bank_bound_base = 0u64
     slot.fast_thunks_in_rt = false
     slot.static_fast_thunks_in_rt = false
     slot.fast_thunk_cfg_dirty = true
@@ -1921,6 +2014,7 @@ priv fn clear_locked_with_mem(
     slot.stub_banks.clear()
     slot.last_stub_slab_count = 0u64
     slot.pinned_stub_banks.clear()
+    slot.ext_pinned_stub_banks.clear()
     slot.last_pinned_slab_count = 0u64
     slot.stub_probe_cell = 0u64
     slot.has_aot_external_links = false
@@ -2243,9 +2337,42 @@ priv fn ensure_stub_rt_locked(
     if slot.stub_bank_bound_base != bank.base || slot.stub_rt_is_pinned {
         slot.stub_rt.bind_bank(bank)
         slot.stub_bank_bound_base = bank.base
+        slot.ext_stub_bank_bound_base = 0u64
         slot.stub_rt_is_pinned = false
     }
     .Ok(slot.stub_rt.ctx_addr())
+}
+
+priv fn latest_ext_pinned_stub_bank(slot: JitExecInner) -> x86_jit.ExtPinnedStubBank {
+    if slot.ext_pinned_stub_banks.is_empty() {
+        x86_jit.ExtPinnedStubBank.empty()
+    } else {
+        slot.ext_pinned_stub_banks[slot.ext_pinned_stub_banks.len() - 1u64]
+    }
+}
+
+priv fn emit_pinned_stub_bank_pair_locked(
+    mut slot: JitExecInner,
+    mut arena: x86_exec.JitArena,
+) -> Result<x86_jit.PinnedStubBank, x86_exec.ExecError> needs { port_guest_mem.GuestMemSys } {
+    let bank = match (try x86_jit.emit_pinned_stub_bank(mut arena)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(map_jit_err(e))
+    }
+    let ext = match (try x86_jit.emit_ext_pinned_stub_bank(mut arena)) {
+        .Ok(eb) => eb
+        .Err(e) => return .Err(map_jit_err(e))
+    }
+    slot.pinned_stub_banks.push(bank)
+    slot.ext_pinned_stub_banks.push(ext)
+    slot.last_pinned_slab_count = arena.slab_count()
+    if slot.stub_rt.is_allocated() && slot.stub_rt_is_pinned {
+        slot.stub_rt.bind_pinned_bank(bank)
+        slot.stub_bank_bound_base = bank.base
+        slot.stub_rt.bind_ext_pinned_bank(ext)
+        slot.ext_stub_bank_bound_base = ext.base
+    }
+    .Ok(bank)
 }
 
 priv fn ensure_pinned_stub_bank_locked(
@@ -2253,21 +2380,13 @@ priv fn ensure_pinned_stub_bank_locked(
     mut arena: x86_exec.JitArena,
 ) -> Result<x86_jit.PinnedStubBank, x86_exec.ExecError> needs { port_guest_mem.GuestMemSys } {
     let sc = arena.slab_count()
-    if !slot.pinned_stub_banks.is_empty() && sc == slot.last_pinned_slab_count {
+    if !slot.pinned_stub_banks.is_empty()
+        && !slot.ext_pinned_stub_banks.is_empty()
+        && sc == slot.last_pinned_slab_count
+    {
         return .Ok(slot.pinned_stub_banks[slot.pinned_stub_banks.len() - 1u64])
     }
-    match (try x86_jit.emit_pinned_stub_bank(mut arena)) {
-        .Ok(bank) => {
-            slot.pinned_stub_banks.push(bank)
-            slot.last_pinned_slab_count = arena.slab_count()
-            if slot.stub_rt.is_allocated() && slot.stub_rt_is_pinned {
-                slot.stub_rt.bind_pinned_bank(bank)
-                slot.stub_bank_bound_base = bank.base
-            }
-            .Ok(bank)
-        }
-        .Err(e) => .Err(map_jit_err(e))
-    }
+    emit_pinned_stub_bank_pair_locked(mut slot, mut arena)
 }
 
 priv fn ensure_pinned_stub_rt_locked(
@@ -2290,10 +2409,12 @@ priv fn ensure_pinned_stub_rt_locked(
         slot.stub_rt_clean = true
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
+        slot.ext_stub_bank_bound_base = 0u64
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
+        slot.ext_stub_bank_bound_base = 0u64
     }
     let bank = match ensure_pinned_stub_bank_locked(mut slot, mut arena) {
         .Ok(b) => b
@@ -2303,13 +2424,46 @@ priv fn ensure_pinned_stub_rt_locked(
         slot.stub_rt.bind_pinned_bank(bank)
         slot.stub_bank_bound_base = bank.base
     }
+    let ext = latest_ext_pinned_stub_bank(slot)
+    if ext.is_valid() && slot.ext_stub_bank_bound_base != ext.base {
+        slot.stub_rt.bind_ext_pinned_bank(ext)
+        slot.ext_stub_bank_bound_base = ext.base
+    }
     .Ok(slot.stub_rt.ctx_addr())
+}
+
+/// Inspect a page-aligned AOT bank 0 base for a stamped `ExtPinnedStubBank` at
+/// `+EXT_STUB_BANK_OFF` (`3456`) by matching its position-independent prologue words.
+priv fn probe_ext_stub_bank_rw(bank0_base: u64) -> Option<x86_jit.ExtPinnedStubBank> needs { port_guest_mem.GuestMemSys } {
+    let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    let ext_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+    if bank0_base == 0u64 || (bank0_base & 4095u64) != 0u64 || bank0_base > std.u64.MAX - ext_end {
+        return .None
+    }
+    let .Ok(img) = try x86_jit.emit_ext_pinned_stub_bank_words(0u64) else {
+        return .None
+    }
+    let n = img.words.len()
+    let ey_idx = img.offs.enter_ymm.to_u64()
+    if n < 2u64 || ey_idx >= n || ext_off + n * 4u64 > ext_end {
+        return .None
+    }
+    let ext_base = bank0_base + ext_off
+    if port_guest_mem.GuestMemSys.rd_u32(ext_base) == img.words[0u64]
+        && port_guest_mem.GuestMemSys.rd_u32(ext_base + 4u64) == img.words[1u64]
+        && port_guest_mem.GuestMemSys.rd_u32(ext_base + ey_idx * 4u64) == img.words[ey_idx]
+    {
+        .Some(x86_jit.ExtPinnedStubBank.from_offsets(ext_base, img.offs))
+    } else {
+        .None
+    }
 }
 
 /// Allocate (or reuse) the thread-private `PROT_RW` `StubRuntime` (`StubCtx` +
 /// 64 KiB `ic_table` + 64 KiB shadow RAS + 2-way `jit_table`) for `--aot-only`
 /// pinned AOT execution with **zero** `MAP_JIT` allocation. Binds the 12 indirect
-/// pinned-stub VAs from `aot_enter_va` using pure offset calculation.
+/// pinned-stub VAs from `aot_enter_va` using pure offset calculation, plus any
+/// stamped `ExtPinnedStubBank` at bank 0 `+EXT_STUB_BANK_OFF` (`3456`).
 priv fn ensure_stub_rt_rw_locked(
     mut slot: JitExecInner,
     aot_enter_va: u64,
@@ -2329,19 +2483,32 @@ priv fn ensure_stub_rt_rw_locked(
         slot.stub_rt_clean = true
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
+        slot.ext_stub_bank_bound_base = 0u64
         slot.static_fast_thunks_in_rt = false
         slot.fast_thunk_cfg_dirty = true
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
+        slot.ext_stub_bank_bound_base = 0u64
     }
     if aot_enter_va != 0u64 && slot.stub_bank_bound_base != aot_enter_va {
         if (try x86_jit.emit_pinned_stub_bank_words(0u64)) is .Ok(img) {
             let enter_byte_off = img.offs.enter.to_u64() * 4u64
             if aot_enter_va >= enter_byte_off {
-                let bank = x86_jit.PinnedStubBank.from_offsets(aot_enter_va - enter_byte_off, img.offs)
+                let bank0_base = aot_enter_va - enter_byte_off
+                let bank = x86_jit.PinnedStubBank.from_offsets(bank0_base, img.offs)
                 slot.stub_rt.bind_pinned_bank(bank)
+                match probe_ext_stub_bank_rw(bank0_base) {
+                    .Some(ext) => {
+                        slot.stub_rt.bind_ext_pinned_bank(ext)
+                        slot.ext_stub_bank_bound_base = ext.base
+                    }
+                    .None => {
+                        slot.stub_rt.bind_ext_pinned_bank(x86_jit.ExtPinnedStubBank.empty())
+                        slot.ext_stub_bank_bound_base = 0u64
+                    }
+                }
             }
         }
         slot.stub_bank_bound_base = aot_enter_va
@@ -2604,11 +2771,7 @@ priv fn compile_slice_with_pinned_stubs(
         .Err(.BranchOutOfRange) => {}
         .Err(e) => return .Error(map_jit_err(e))
     }
-    if (try x86_jit.emit_pinned_stub_bank(mut arena)) is .Ok(bank2) {
-        slot.pinned_stub_banks.push(bank2)
-        slot.last_pinned_slab_count = arena.slab_count()
-        slot.stub_rt.bind_pinned_bank(bank2)
-        slot.stub_bank_bound_base = bank2.base
+    if emit_pinned_stub_bank_pair_locked(mut slot, mut arena) is .Ok(bank2) {
         slot.stub_rt_is_pinned = true
         match (try x86_jit.emit_block_with_pinned_stubs(mut blk, sites.view_of(), bank2, mut arena)) {
             .Ok(_) => return .Compiled {
@@ -3221,9 +3384,10 @@ priv fn run_burst_locked(
     let has_hooks = !hooks.is_empty()
     let use_pinned = !slot.aot_only && eff_opts.pin_regs && eff_opts.use_stubs
     eff_opts.pin_regs = use_pinned
+    eff_opts.pin_ymm_hi = use_pinned && eff_opts.pin_ymm_hi
     let aot_pinned = aot_active && aot.is_pinned()
     let aot_enter_va: u64 = if aot_active { aot.enter_addr() } else { 0u64 }
-    let aot_abi_matches = aot_active && (aot_pinned == use_pinned)
+    let aot_abi_matches = aot_active && (aot_pinned == use_pinned) && !eff_opts.pin_ymm_hi
     let use_stubs = !slot.aot_only && eff_opts.use_stubs && (slot.cache.enable_chaining || use_pinned)
     let use_ic = !use_stubs && !slot.aot_only && slot.enable_ext && slot.cache.enable_chaining && slot.ic_capacity > 0u32
     let jit_ft_active = use_pinned && use_stubs && !slot.fast_thunk_vas.is_empty()
@@ -3698,9 +3862,24 @@ priv fn run_burst_locked(
                     slot.last_fpcr = host_fpcr
                     slot.last_fpcr_valid = true
                 }
+                if cpu.jx.host_fpcr == 0u64 {
+                    cpu.jx.host_fpcr = host_fpcr
+                }
                 let want = (host_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
                     | x86_cpu.mxcsr_to_fpcr(cpu.jx.mxcsr, slot.has_afp)
                 set_fpcr_cached(mut slot, want)
+            } else if cpu.jx.host_fpcr == 0u64 {
+                cpu.jx.host_fpcr = if host_fpcr_loaded {
+                    host_fpcr
+                } else {
+                    port_guest_mem.read_fpcr()
+                }
+            }
+            if slot.sys_helpers_ptr != 0u64 {
+                cpu.jx.sys_helpers = slot.sys_helpers_ptr
+            }
+            if slot.avx512_helper_ptr != 0u64 {
+                cpu.jx.avx512_helper = slot.avx512_helper_ptr
             }
             saved_ic = cpu.jx.ic_table
             saved_ctx = cpu.jx.ctx_entry
@@ -3836,6 +4015,17 @@ priv fn run_burst_locked(
                         return .Error { err: e, stats }
                     }
                 }
+            }
+            if !blk_is_aot && eff_opts.pin_ymm_hi {
+                let ext = latest_ext_pinned_stub_bank(slot)
+                if stub_ctx_in_buf == 0u64 || !ext.is_valid() || ext.enter_ymm() == 0u64 {
+                    if force_frozen_tsc {
+                        port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_TSC_MODE, saved_tsc_mode)
+                    }
+                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                    return .Error { err: .JitUnavailable, stats }
+                }
+                enter_va = ext.enter_ymm()
             }
             used_enter_va = enter_va
             call_block_pinned_maybe_trapped(trap_buf, enter_va, host_addr, cpu_buf_addr, remaining, mut call_frame)
@@ -4013,6 +4203,10 @@ priv fn run_state_burst(
     hooks: x86_exec.HookRegistry,
 ) -> x86_exec.JitBurstOutcome needs { port_guest_mem.GuestMemSys, ExecTrap } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        let saved_sys_helpers = cpu.jx.sys_helpers
+        let saved_avx512_helper = cpu.jx.avx512_helper
+        let override_sys_helpers = slot.sys_helpers_ptr != 0u64
+        let override_avx512_helper = slot.avx512_helper_ptr != 0u64
         let saved_fpcr: u64 = 0u64
         let host_fpcr_loaded = false
         let pin_mode = slot.pin_fpcr
@@ -4034,6 +4228,12 @@ priv fn run_state_burst(
             mut host_fpcr_loaded,
             state.aot,
         )
+        if override_sys_helpers {
+            cpu.jx.sys_helpers = saved_sys_helpers
+        }
+        if override_avx512_helper {
+            cpu.jx.avx512_helper = saved_avx512_helper
+        }
         if host_fpcr_loaded {
             let can_keep_pinned = pin_mode && match out {
                 .Stopped { stop: .Returned | .StepLimit | .Step, .. } => true

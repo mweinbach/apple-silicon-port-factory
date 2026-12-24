@@ -186,9 +186,106 @@ test "doctor verifies live repository catalogs with zero drift" {
         }
 
         assert report.find_check("shader_formats.tsv") is .Some(sf) && sf.status is .Ok && sf.detail.contains("15 formats")
-        assert report.find_check("isa_coverage.tsv") is .Some(ic) && ic.status is .Skipped { reason } && reason.contains("7999 forms")
-        assert report.passed_count() == 10
-        assert report.skipped_count() == 1
+        assert report.find_check("isa_coverage.tsv") is .Some(ic)
+            && ic.status is .Ok
+            && ic.ok
+            && !ic.blocking
+            && ic.detail.contains("942/942 Arm64 mnemonics verified (905 inline, 37 trampoline)")
+            && ic.detail.contains("7999 forms valid")
+            && ic.message.contains("cargo opsdb -- isa-coverage --sync")
+        assert report.passed_count() == 11
+        assert report.skipped_count() == 0
         assert report.failed_count() == 0
+    }
+}
+
+test "isa_coverage check verifies live db and rejects synthetic defects" {
+    let ops = factory_catalogs.ops_db.ops_catalog()
+    let live_raw = ""
+    provide { std.sys.SystemFs } {
+        let live = check_isa_coverage_tsv("../db/isa_coverage.tsv", ops)
+        std.r#test.assert_msg(live.status is .Ok && live.ok, "expected live ISA Coverage Ok, got: ${live.message}")
+        assert live.detail.contains("942/942 Arm64 mnemonics verified (905 inline, 37 trampoline)")
+        assert live.detail.contains("7999 forms valid")
+        assert live.detail.contains("3674 Arm64")
+        assert live.detail.contains("7080 included")
+        assert live.detail.contains("919 excluded")
+        assert live.detail.contains("56 ops_db families")
+        assert live.detail.contains("1868 uncataloged")
+        assert live.message.contains("cargo opsdb -- isa-coverage --sync")
+        live_raw = std.sys.Fs.read_text("../db/isa_coverage.tsv")?
+    }
+
+    provide { std.sys.MemFs } {
+        // 1. Full-size copy passes; appending a fake `Arm64` `syscall` row fails naming `syscall`.
+        write_txt("/isa/ok.tsv", live_raw)?
+        let r_ok = check_isa_coverage_tsv("/isa/ok.tsv", ops)
+        assert r_ok.status is .Ok && r_ok.ok
+
+        let with_syscall = live_raw.clone()
+        with_syscall.push("Syscall_fake\treg\tsyscall\tLegacy\tSYSCALL\tTRAP_OR_BOUNDARY\tArm64\t1\t\n")
+        write_txt("/isa/fake_syscall.tsv", with_syscall)?
+        let r_sys = check_isa_coverage_tsv("/isa/fake_syscall.tsv", ops)
+        assert r_sys.status is .Failed && !r_sys.ok && r_sys.message.contains("syscall") && r_sys.message.contains("can_lower_mnemonic")
+
+        // 2. Small synthetic TSV also reports fake `Arm64` `syscall` before row-count floor.
+        write_txt("/isa/small_sys.tsv", "$ISA_COVERAGE_HDR\nSyscall_fake\treg\tsyscall\tLegacy\tSYSCALL\tTRAP_OR_BOUNDARY\tArm64\t1\t\n")?
+        let r_small_sys = check_isa_coverage_tsv("/isa/small_sys.tsv", ops)
+        assert r_small_sys.status is .Failed && r_small_sys.message.contains("syscall")
+
+        // 3. Unknown `Arm64` mnemonic not in `x86_ir.Mnemonic`.
+        write_txt("/isa/unknown_mn.tsv", "$ISA_COVERAGE_HDR\nFake_op\treg\tnot_a_real_insn\tLegacy\tX64\tGP_NOP\tArm64\t1\t\n")?
+        let r_unk = check_isa_coverage_tsv("/isa/unknown_mn.tsv", ops)
+        assert r_unk.status is .Failed && r_unk.message.contains("not_a_real_insn")
+
+        // 4. Invalid header.
+        write_txt("/isa/bad_hdr.tsv", "code\tvariant\tmnemonic\n")?
+        let r_hdr = check_isa_coverage_tsv("/isa/bad_hdr.tsv", ops)
+        assert r_hdr.status is .Failed && r_hdr.message.contains("header")
+
+        // 5. Invalid, missing, or stray `exclusion_reason`.
+        write_txt("/isa/bad_excl.tsv", "$ISA_COVERAGE_HDR\nPfadd_mm\texcluded\tpfadd\t\t\t\tExcluded\t0\tbogus_bucket\n")?
+        let r_be = check_isa_coverage_tsv("/isa/bad_excl.tsv", ops)
+        assert r_be.status is .Failed && r_be.message.contains("bogus_bucket")
+
+        write_txt("/isa/empty_excl.tsv", "$ISA_COVERAGE_HDR\nPfadd_mm\texcluded\tpfadd\t\t\t\tExcluded\t0\t\n")?
+        let r_ee = check_isa_coverage_tsv("/isa/empty_excl.tsv", ops)
+        assert r_ee.status is .Failed && r_ee.message.contains("exclusion_reason")
+
+        write_txt("/isa/stray_excl.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\td3now\n")?
+        let r_se = check_isa_coverage_tsv("/isa/stray_excl.tsv", ops)
+        assert r_se.status is .Failed && r_se.message.contains("exclusion_reason")
+
+        // 6. Unknown `ops_db` `catalog_family`.
+        write_txt("/isa/bad_fam.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tNO_SUCH_FAMILY\tArm64\t1\t\n")?
+        let r_fam = check_isa_coverage_tsv("/isa/bad_fam.tsv", ops)
+        assert r_fam.status is .Failed && r_fam.message.contains("NO_SUCH_FAMILY")
+
+        // 7. Duplicate `(code, variant)` key.
+        write_txt("/isa/dup.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\t\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\t\n")?
+        let r_dup = check_isa_coverage_tsv("/isa/dup.tsv", ops)
+        assert r_dup.status is .Failed && r_dup.message.contains("duplicate")
+
+        // 8. Invalid `lowering` / `advertised` / too many columns.
+        write_txt("/isa/bad_low.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tBogus\t1\t\n")?
+        let r_low = check_isa_coverage_tsv("/isa/bad_low.tsv", ops)
+        assert r_low.status is .Failed && r_low.message.contains("lowering")
+
+        write_txt("/isa/bad_adv.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t2\t\n")?
+        let r_adv = check_isa_coverage_tsv("/isa/bad_adv.tsv", ops)
+        assert r_adv.status is .Failed && r_adv.message.contains("advertised")
+
+        write_txt("/isa/extra_col.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\t\textra\n")?
+        let r_ec = check_isa_coverage_tsv("/isa/extra_col.tsv", ops)
+        assert r_ec.status is .Failed && r_ec.message.contains("10 column")
+
+        // 9. Empty or truncated TSV fails the minimum row-count guard.
+        write_txt("/isa/empty.tsv", "$ISA_COVERAGE_HDR\n")?
+        let r_empty = check_isa_coverage_tsv("/isa/empty.tsv", ops)
+        assert r_empty.status is .Failed && r_empty.message.contains("0 data row")
+
+        write_txt("/isa/trunc.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\t\nPfadd_mm\texcluded\tpfadd\t\t\t\tExcluded\t0\td3now\n")?
+        let r_trunc = check_isa_coverage_tsv("/isa/trunc.tsv", ops)
+        assert r_trunc.status is .Failed && r_trunc.message.contains("expected >= 7000")
     }
 }

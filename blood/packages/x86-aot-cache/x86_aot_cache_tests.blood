@@ -506,11 +506,13 @@ test "prewarm discovers entry export pdata and honestly records skips without ab
     let pd_fn: [u8; 6] = [0xB8u8, 30u8, 0u8, 0u8, 0u8, 0xC3u8]
     for i in 0u64..pd_fn.len() { text[0x20u64 + i] = pd_fn[i] }
 
-    // 0x1030 (explicit): `cpuid` (0x0F 0xA2 — decodes, JIT bails out), followed by `mov eax, 40; ret`
+    // 0x1030 (explicit): `xtest` (0x0F 0x01 0xD6 — decodes with `flow == .Next`, JIT bails out),
+    // followed by `mov eax, 40; ret` at 0x1033 (exercises `continue_after_bailout`).
     text[0x30u64] = 0x0Fu8
-    text[0x31u64] = 0xA2u8
-    let after_cpuid: [u8; 6] = [0xB8u8, 40u8, 0u8, 0u8, 0u8, 0xC3u8]
-    for i in 0u64..after_cpuid.len() { text[0x32u64 + i] = after_cpuid[i] }
+    text[0x31u64] = 0x01u8
+    text[0x32u64] = 0xD6u8
+    let after_xtest: [u8; 6] = [0xB8u8, 40u8, 0u8, 0u8, 0u8, 0xC3u8]
+    for i in 0u64..after_xtest.len() { text[0x33u64 + i] = after_xtest[i] }
 
     // 0x1040 (explicit): invalid opcode `0x06` (PUSH ES, invalid in 64-bit mode)
     text[0x40u64] = 0x06u8
@@ -535,7 +537,7 @@ test "prewarm discovers entry export pdata and honestly records skips without ab
         0x1026u32,
     )?
     let extra: [u64; 5] = [
-        base + 0x1030u64, // cpuid
+        base + 0x1030u64, // xtest
         base + 0x1040u64, // invalid 0x06
         base + 0x1050u64, // jmp -> 0x1060
         base + 0x1058u64, // middle block
@@ -549,7 +551,7 @@ test "prewarm discovers entry export pdata and honestly records skips without ab
     assert res.stats.roots_pdata == 1u64
     assert res.stats.pdata_functions == 1u64
     assert res.stats.roots_explicit == 5u64
-    // Compiled blocks: 0x1000, 0x1010, 0x1020, 0x1032 (after cpuid), 0x1050, 0x1058, 0x1060 = 7.
+    // Compiled blocks: 0x1000, 0x1010, 0x1020, 0x1033 (after xtest), 0x1050, 0x1058, 0x1060 = 7.
     assert res.stats.blocks_compiled == 7u64
     assert res.stats.blocks_skipped == 3u64
     assert res.stats.skipped_bailout == 1u64
@@ -561,13 +563,13 @@ test "prewarm discovers entry export pdata and honestly records skips without ab
     assert res.image.blocks_sorted
     assert res.image.is_valid()
 
-    // Verify exact skip records include cpuid bailout, invalid opcode decode, and .rdata skip.
-    let saw_cpuid = false
+    // Verify exact skip records include xtest bailout, invalid opcode decode, and .rdata skip.
+    let saw_xtest = false
     let saw_decode = false
     let saw_oob = false
     for s in res.skipped {
-        if s.rip == base + 0x1030u64 && s.reason == .Bailout(.UnsupportedMnemonic { mnemonic: .Cpuid }) {
-            saw_cpuid = true
+        if s.rip == base + 0x1030u64 && s.reason == .Bailout(.UnsupportedMnemonic { mnemonic: .Xtest }) {
+            saw_xtest = true
         }
         if s.rip == base + 0x1040u64 && s.reason is .Decode(_) {
             saw_decode = true
@@ -576,7 +578,7 @@ test "prewarm discovers entry export pdata and honestly records skips without ab
             saw_oob = true
         }
     }
-    assert saw_cpuid && saw_decode && saw_oob
+    assert saw_xtest && saw_decode && saw_oob
 
     // Verify serialized v9 bytes decode cleanly and reverse-map via `block_at_offset`.
     let dec = aot_format.decode(res.bytes.view_of())?
@@ -778,11 +780,12 @@ test "end to end prewarm save reload wx load and execute matches x86_interp with
         assert acpu.gpr[x86_cpu.GPR_RAX] == 150u64
         assert port_guest_mem.rd_u64(data_pg + 8u64)? == 150u64
 
-        // Mixed AOT + `cpuid` fallback execution matches `x86_interp`.
+        // Mixed AOT + `xtest` fallback execution matches `x86_interp` (`cpuid` is now lowered
+        // in `x86_jit`, while `syscall` terminates with `.Syscall` instead of resuming block 2).
         let mixed: Vec<u8> = []
-        push_bytes(mut mixed, [0x48u8, 0x31u8, 0xC0u8])       // xor rax, rax
-        push_bytes(mut mixed, [0x48u8, 0x31u8, 0xC9u8])       // xor rcx, rcx
-        push_bytes(mut mixed, [0x0Fu8, 0xA2u8])               // cpuid (skipped by prewarm)
+        push_bytes(mut mixed, [0x48u8, 0x31u8, 0xC0u8])         // xor rax, rax
+        push_bytes(mut mixed, [0x48u8, 0x31u8, 0xC9u8])         // xor rcx, rcx
+        push_bytes(mut mixed, [0x0Fu8, 0x01u8, 0xD6u8])         // xtest (skipped by prewarm)
         push_bytes(mut mixed, [0x48u8, 0x83u8, 0xC0u8, 0x05u8]) // add rax, 5
         mixed.push(0xC3u8)                                    // ret
         port_guest_mem.write_from(code_pg, mixed.view_of())?
@@ -2624,9 +2627,10 @@ test "parallel prewarm is byte identical across threads 1 and 4 and packs 12 KiB
         let off = i * 16u64
         roots.push(base + off)
         if i % 37u64 == 0u64 {
-            // `cpuid` bailout
+            // `xtest` bailout (`cpuid` is now lowered in `x86_jit`)
             code[off] = 0x0Fu8
-            code[off + 1u64] = 0xA2u8
+            code[off + 1u64] = 0x01u8
+            code[off + 2u64] = 0xD6u8
         } else if i % 53u64 == 0u64 {
             // invalid 64-bit opcode
             code[off] = 0x06u8
@@ -4401,4 +4405,80 @@ test "jumptable discovers scaled-slot computed jump tables like MSVC memcpy and 
     let res = prewarm_pe_bytes("memcpy_jt", buf.view_of(), .Mapped, .None, no_roots, PrewarmOptions.default())?
     assert res.stats.jump_tables_discovered == 3u64
     assert res.stats.jump_table_targets == 7u64
+}
+
+test "pinned AOT loader stamps ExtPinnedStubBank in bank 0 without overlap and exposes ext_stub_bank_base" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let base: u64 = 0x1_4000_9000u64
+        let code: [u8; 6] = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        let no_roots: [u64; 0] = []
+        let po_pin = PrewarmOptions.default()
+        po_pin.jit = runner_aot_jit_opts()
+        let pre_pin = prewarm_code("ext_pin", code, base, no_roots, po_pin)?
+        let pre_unpin = prewarm_code("ext_unpin", code, base, no_roots, PrewarmOptions.default())?
+
+        let l_std = load_bytes(pre_pin.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        let bank0 = l_std.region_base()
+        let ext_base = l_std.ext_stub_bank_base()
+        assert ext_base == bank0 + x86_jit.EXT_STUB_BANK_OFF.to_u64()
+        assert ext_base == bank0 + 3456u64
+        let ext = l_std.ext_pinned_stub_bank()
+        assert ext.is_valid()
+        assert ext.base == ext_base
+        assert ext.enter_ymm() > ext_base
+
+        let pb_img = x86_jit.emit_pinned_stub_bank_words(bank0)?
+        let pb = l_std.pinned_stub_bank(0u64)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words(pb)
+        let ext_img = x86_jit.emit_ext_pinned_stub_bank_words(ext_base)?
+        let pb_end = pb_img.words.len() * 4u64
+        let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        let ft_end = ft_off + ft_words.len() * 4u64
+        let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+        let ext_bytes = ext_img.words.len() * 4u64
+        let ext_end = ext_off + ext_bytes
+        let bank_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+        assert pb_end <= ft_off
+        assert ft_end <= ext_off
+        assert ext_end <= bank_end
+        assert bank_end == 4080u64
+        assert ext.byte_len() == ext_bytes
+
+        // `APFT` header remains intact and every stamped `ExtPinnedStubBank` word matches.
+        assert port_guest_mem.rd_u32(bank0 + ft_off)? == x86_jit.STATIC_FAST_THUNK_MAGIC
+        for i in 0u64..ext_img.words.len() {
+            assert port_guest_mem.rd_u32(ext_base + i * 4u64)? == ext_img.words[i]
+        }
+        // Gap before `ext` (last word) and trailing guard bytes through `AOT_STUBS_BYTES` stay trap words.
+        assert port_guest_mem.rd_u32(ext_base - 4u64)? == ARM64_BRK_UNBOUND
+        assert port_guest_mem.rd_u32(bank0 + ext_end)? == ARM64_BRK_UNBOUND
+        assert port_guest_mem.rd_u32(bank0 + bank_end)? == ARM64_BRK_UNBOUND
+        assert port_guest_mem.rd_u32(bank0 + aot_format.AOT_STUBS_BYTES - 4u64)? == ARM64_BRK_UNBOUND
+
+        // `destroy()` clears both accessors.
+        l_std.destroy()?
+        assert l_std.ext_stub_bank_base() == 0u64
+        assert !l_std.ext_pinned_stub_bank().is_valid()
+
+        // Zero-copy mapped load also stamps `ExtPinnedStubBank` in bank 0.
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_ext_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(tmp.path())?
+        let p = store.save_prewarmed(pre_pin)?
+        let l_zc = store.load_file_zero_copy(p, StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_zc.destroy() }
+        let zc_ext = l_zc.ext_stub_bank_base()
+        assert zc_ext == l_zc.region_base() + ext_off
+        assert l_zc.ext_pinned_stub_bank().is_valid()
+        assert port_guest_mem.rd_u32(zc_ext)? == ext_img.words[0u64]
+
+        // Unpinned image does not stamp `ExtPinnedStubBank`.
+        let l_unpin = load_bytes(pre_unpin.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_unpin.destroy() }
+        assert l_unpin.ext_stub_bank_base() == 0u64
+        assert !l_unpin.ext_pinned_stub_bank().is_valid()
+    }
 }
