@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs and submodules (accounts,
+// browser_stats, config, debug_output, netconfig, replstate, schedule,
+// security_helpers, server, transports, user_set, uses), plus dsrole.rs and
+// netutils/names52.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/netapi32/, dlls/netutils/, dlls/wkscli/,
+// dlls/dsrole/: Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk,
+// 2003 Juan Lang, 2005-2006 Paul Vriens, 2006 Robert Reif, 2011 Louis Lenders,
+// 2013 Hans Leidekker for CodeWeavers, 2020 Dmitry Timoshkov, 2026 Alistair
+// Leslie-Hughes and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host hook service (`NetApi32CoreHost`) and fail-closed default
+/// layer (`NetApi32CoreHost.Unavailable`) bridging `win32_netapi32_core` to
+/// guest memory probes, runtime identity/clock/drives, shared `NetApiBuffer*`
+/// heap allocation, `debugstr` / `vDbgPrintEx`, guest registry and SCM, SAM,
+/// security/privilege (`advapi32`/`ntdll`), `mstask`, `mpr::uses`, and sibling
+/// slice queries (`I_BrowserQueryEmulatedDomains`, `NetServerAliasEnum`,
+/// `I_NetServerSetServiceBits*`, `NetWkstaStatisticsGet`).
+namespace win32_netapi32_core
+
+/// Win32 / NetAPI error code returned by `NetApi32CoreHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostErr {
+    pub code: u32
+}
+
+/// Construct a `HostErr` from a Win32 / `NET_API_STATUS` code.
+pub fn HostErr.of(code: u32) -> HostErr {
+    HostErr { code }
+}
+
+/// `NTSTATUS` returned by NT-status `NetApi32CoreHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostNtStatus {
+    pub status: i32
+}
+
+/// Construct a `HostNtStatus` from an `NTSTATUS` value.
+pub fn HostNtStatus.of(status: i32) -> HostNtStatus {
+    HostNtStatus { status }
+}
+
+/// Result of querying `NetApi32CoreHost.local_system_time`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSystemTime {
+    pub valid: bool = false
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Running `LanmanServer` guest SCM observation.
+@derive(Copy, Default, Eq, Show)
+pub struct HostServerRun {
+    pub start_secs: u32 = 0u32
+    pub permission_errors: u32 = 0u32
+}
+
+/// Registry value returned by `NetApi32CoreHost.reg_query_value`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Named registry value returned by `NetApi32CoreHost.reg_enum_values`.
+@derive(Eq, Show)
+pub struct HostRegNamedValue {
+    pub name: str
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Active guest Win32 service record returned by `NetApi32CoreHost.enum_active_services`.
+@derive(Eq, Show)
+pub struct HostServiceStatus {
+    pub name: str
+    pub display_name: str
+    pub current_state: u32
+    pub controls_accepted: u32
+    pub win32_exit_code: u32
+    pub service_specific_exit_code: u32
+    pub check_point: u32
+    pub wait_hint: u32
+    pub process_id: u32
+}
+
+/// Emulated browser domain row supplied by sibling `win32_netapi32_b` (`directory.rs`).
+@derive(Eq, Show)
+pub struct HostEmulatedDomain {
+    pub domain: str
+    pub server: str
+    pub role: u32
+}
+
+/// SAM RID/name/SID-type pair.
+@derive(Eq, Show)
+pub struct HostSamRidName {
+    pub rid: u32
+    pub name: str
+    pub sid_type: u32
+}
+
+/// SAM global group summary.
+@derive(Eq, Show)
+pub struct HostSamGroup {
+    pub rid: u32
+    pub name: str
+    pub comment: str
+}
+
+/// SAM local alias summary.
+@derive(Eq, Show)
+pub struct HostSamAlias {
+    pub rid: u32
+    pub name: str
+    pub comment: str
+}
+
+/// SAM group membership entry (`GROUP_MEMBERSHIP`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostSamGroupMembership {
+    pub rid: u32 = 0u32
+    pub attributes: u32 = 0u32
+}
+
+/// SAM user record projection (never contains password material).
+@derive(Eq, Show)
+pub struct HostSamUser {
+    pub rid: u32
+    pub name: str
+    pub full_name: str
+    pub admin_comment: str
+    pub user_comment: str
+    pub primary_group_id: u32
+    pub user_account_control: u32
+    pub home_dir: str
+    pub home_drive: str
+    pub script_path: str
+    pub profile: str
+}
+
+/// Validated ACE entry forwarded from `NetpCreateSecurityObject`.
+@derive(Eq, Show)
+pub struct HostAce {
+    pub ace_type: u8
+    pub inherit_flags: u8
+    pub ace_flags: u8
+    pub mask: u32
+    pub sid: Vec<u8>
+}
+
+/// AT schedule job record bridged to `mstask`.
+@derive(Eq, Show)
+pub struct HostAtJob {
+    pub job_id: u32
+    pub job_time: u64
+    pub days_of_month: u32
+    pub days_of_week: u8
+    pub flags: u8
+    pub command: str
+}
+
+/// Outbound `NetUse` mapping bridged to `mpr::uses`.
+@derive(Eq, Show)
+pub struct HostUseMapping {
+    pub local: str
+    pub remote: str
+    pub assignment: u32
+    pub count: u32
+    pub user: str
+    pub domain: str
+}
+
+/// External OS/runtime integration contract for `win32_netapi32_core`.
+///
+/// Defaults to `NetApi32CoreHost.Unavailable`, which fails closed on all
+/// host-backed queries and mutations.
+pub service NetApi32CoreHost default NetApi32CoreHost.Unavailable {
+    /// Probe whether `[addr, addr + len)` is accessible for read or write.
+    fn check_memory(addr: u64, len: u64, write: bool) -> bool
+    /// Configured guest computer name (empty falls back to `"WORKSTATION"`).
+    fn computer_name() -> str
+    /// Configured guest workgroup name (empty falls back to `"WORKGROUP"`).
+    fn workgroup() -> str
+    /// Guest process UID used to derive the current user RID (`1000 + uid`).
+    fn current_uid() -> u32
+    /// Current guest thread ID used to key `NetpGetPrivilege` stacks inside `NetApi32CoreState`.
+    fn current_thread_id() -> u64
+    /// Whether the caller holds `iphlpapi::admin::can_write()` (Administrators).
+    fn can_write() -> bool
+    /// Whether the caller is in Administrators or `BUILTIN\Server Operators` (`S-1-5-32-549`).
+    fn is_server_operator() -> bool
+    /// Bitmask of logical guest drives (`GetLogicalDrives() & 0x03FF_FFFF`).
+    fn logical_drives_mask() -> u32
+
+    /// Current UTC wall time as Windows `FILETIME` (100-ns ticks since 1601-01-01); `0` = unavailable.
+    fn now_filetime() -> u64
+    /// Monotonic guest uptime in milliseconds (`GetTickCount`).
+    fn tick_count() -> u32
+    /// Minutes west of UTC at `unix_secs` (negative east of UTC; `-1` if unknown).
+    fn local_tz_west_minutes(unix_secs: u64) -> i32
+    /// Current local `SYSTEMTIME` for `NetScheduleJob*` (`valid == false` if unavailable).
+    fn local_system_time() -> HostSystemTime
+
+    /// Allocate `bytes` from the shared `NetApiBuffer*` / process heap.
+    /// Returns `.None` when unwired (falls back to `NetApi32CoreState`'s lazy `GuestHeap`),
+    /// `.Some(0)` on OOM, or `.Some(va)` on success.
+    fn netapi_alloc(bytes: u32) -> Option<u64>
+    /// Free a buffer previously allocated via `netapi_alloc`. Returns `true` if owned/freed.
+    fn netapi_free(ptr: u64) -> bool
+
+    /// Emit one sanitized diagnostic line (`NetpHexDump`, `NetpDbgDisplayServerInfo`).
+    fn debug_print_line(line: str)
+    /// Forward `NetpDbgPrint` formatted call to `ntdll!vDbgPrintEx`.
+    fn vdbg_print_ex(component_id: u32, level: u32, fmt_va: u64, va_args: [u64]) -> i32
+
+    /// Registry bridge (`HKLM\<subkey>`).
+    fn reg_open_hklm(subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_create_hklm(subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_close(hkey: u64)
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue fails { HostErr }
+    fn reg_enum_values(hkey: u64) -> Vec<HostRegNamedValue> fails { HostErr }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+
+    /// SCM, `advapi32`, and sibling-slice service/browse bridges.
+    fn guest_service_bits() -> u32
+    fn legacy_server_service_bits() -> u32
+    fn guest_server_run(record_perm_err: bool) -> Option<HostServerRun>
+    fn enum_active_services() -> Vec<HostServiceStatus> fails { HostErr }
+    fn outbound_trust_names() -> Vec<Vec<u16>>
+    fn query_emulated_domains() -> Vec<HostEmulatedDomain>
+    fn query_server_aliases() -> Vec<str>
+    fn wksta_statistics_get(server_va: u64, level: u32, options: u32, out_buf_va: u64) -> u32
+
+    /// Read/write SAM bridge (`samlib`).
+    fn sam_replica_source() -> str fails { HostErr }
+    fn sam_enum_users() -> Vec<HostSamRidName> fails { HostErr }
+    fn sam_enum_groups() -> Vec<HostSamGroup> fails { HostErr }
+    fn sam_enum_aliases(builtin: bool) -> Vec<HostSamAlias> fails { HostErr }
+    fn sam_query_user(rid: u32, include_detail: bool) -> HostSamUser fails { HostErr }
+    fn sam_lookup_id(builtin: bool, rid: u32) -> HostSamRidName fails { HostErr }
+    fn sam_get_group_members(group_rid: u32) -> Vec<HostSamGroupMembership> fails { HostErr }
+    fn sam_get_user_groups(user_rid: u32) -> Vec<HostSamGroupMembership> fails { HostErr }
+    fn sam_get_alias_membership(builtin: bool, sids: [Vec<u8>]) -> Vec<u32> fails { HostErr }
+    fn sam_get_alias_members(builtin: bool, alias_rid: u32) -> Vec<Vec<u8>> fails { HostErr }
+    fn sam_create_group(name: str, comment: str) -> u32 fails { HostErr }
+    fn sam_set_group_name(group_rid: u32, name: str) fails { HostErr }
+    fn sam_set_group_comment(group_rid: u32, comment: str) fails { HostErr }
+    fn sam_delete_group(group_rid: u32) fails { HostErr }
+    fn sam_add_member_to_group(group_rid: u32, user_rid: u32, attrs: u32) fails { HostErr }
+    fn sam_remove_member_from_group(group_rid: u32, user_rid: u32) fails { HostErr }
+
+    /// Security descriptor and token privilege bridges (`advapi32` / `ntdll`).
+    fn get_file_security(path_va: u64, info: u32) -> Vec<u8> fails { HostErr }
+    fn set_file_security(path_va: u64, info: u32, sd_va: u64) -> u32
+    fn create_security_object(
+        aces: [HostAce],
+        owner_sid: Option<Vec<u8>>,
+        group_sid: Option<Vec<u8>>,
+        generic_mapping: [u32; 4],
+    ) -> u64 fails { HostNtStatus }
+    fn delete_security_object(sd_ptr_va: u64) -> i32
+    fn access_check_thread_token(
+        sd_va: u64,
+        desired_access: u32,
+        generic_mapping: [u32; 4],
+    ) -> i32
+    fn enable_thread_privileges(privs: [u32]) -> (u64, bool) fails { HostErr }
+    fn release_thread_privileges(frame_id: u64, installed_self: bool)
+    fn ntstatus_to_dos_error(status: i32) -> u32
+
+    /// AT scheduler bridge (`mstask`).
+    fn mstask_job_add(
+        job_time: u64,
+        days_of_month: u32,
+        days_of_week: u8,
+        flags: u8,
+        command: str,
+    ) -> u32 fails { HostErr }
+    fn mstask_job_del(first: u32, last: u32) -> u32
+    fn mstask_job_get_info(id: u32) -> HostAtJob fails { HostErr }
+    fn mstask_job_enum() -> Vec<HostAtJob> fails { HostErr }
+
+    /// Outbound connection redirector bridge (`mpr::uses`).
+    fn use_add(local: str, remote: str, assignment: u32, user: Option<str>) -> u32
+    fn use_del(name: str, force: u32) -> u32
+    fn use_mappings(only_name: Option<str>) -> Vec<HostUseMapping>
+}
+
+/// Fail-closed default `NetApi32CoreHost` layer when no host layer is wired.
+pub layer NetApi32CoreHost.Unavailable: NetApi32CoreHost {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn computer_name() -> str { DEFAULT_COMPUTER_NAME }
+    fn workgroup() -> str { DEFAULT_WORKGROUP }
+    fn current_uid() -> u32 { 0u32 }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn can_write() -> bool { false }
+    fn is_server_operator() -> bool { false }
+    fn logical_drives_mask() -> u32 { 0u32 }
+
+    fn now_filetime() -> u64 { 0u64 }
+    fn tick_count() -> u32 { 0u32 }
+    fn local_tz_west_minutes(_unix_secs: u64) -> i32 { -1i32 }
+    fn local_system_time() -> HostSystemTime { HostSystemTime.default() }
+
+    fn netapi_alloc(_bytes: u32) -> Option<u64> { .None }
+    fn netapi_free(_ptr: u64) -> bool { false }
+
+    fn debug_print_line(_line: str) {}
+    fn vdbg_print_ex(_component_id: u32, _level: u32, _fmt_va: u64, _va_args: [u64]) -> i32 {
+        STATUS_NOT_IMPLEMENTED
+    }
+
+    fn reg_open_hklm(_subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_hklm(_subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_enum_values(_hkey: u64) -> Vec<HostRegNamedValue> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn guest_service_bits() -> u32 { 0u32 }
+    fn legacy_server_service_bits() -> u32 { 0u32 }
+    fn guest_server_run(_record_perm_err: bool) -> Option<HostServerRun> { .None }
+    fn enum_active_services() -> Vec<HostServiceStatus> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn outbound_trust_names() -> Vec<Vec<u16>> { Vec.new() }
+    fn query_emulated_domains() -> Vec<HostEmulatedDomain> { Vec.new() }
+    fn query_server_aliases() -> Vec<str> { Vec.new() }
+    fn wksta_statistics_get(_server_va: u64, _level: u32, _options: u32, _out_buf_va: u64) -> u32 {
+        NERR_WKSTA_NOT_STARTED
+    }
+
+    fn sam_replica_source() -> str fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_enum_users() -> Vec<HostSamRidName> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_enum_groups() -> Vec<HostSamGroup> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_enum_aliases(_builtin: bool) -> Vec<HostSamAlias> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_query_user(_rid: u32, _include_detail: bool) -> HostSamUser fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_lookup_id(_builtin: bool, _rid: u32) -> HostSamRidName fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_get_group_members(_group_rid: u32) -> Vec<HostSamGroupMembership> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_get_user_groups(_user_rid: u32) -> Vec<HostSamGroupMembership> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_get_alias_membership(_builtin: bool, _sids: [Vec<u8>]) -> Vec<u32> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_get_alias_members(_builtin: bool, _alias_rid: u32) -> Vec<Vec<u8>> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_create_group(_name: str, _comment: str) -> u32 fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_set_group_name(_group_rid: u32, _name: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_set_group_comment(_group_rid: u32, _comment: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_delete_group(_group_rid: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_add_member_to_group(_group_rid: u32, _user_rid: u32, _attrs: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn sam_remove_member_from_group(_group_rid: u32, _user_rid: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+
+    fn get_file_security(_path_va: u64, _info: u32) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn set_file_security(_path_va: u64, _info: u32, _sd_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn create_security_object(
+        _aces: [HostAce],
+        _owner_sid: Option<Vec<u8>>,
+        _group_sid: Option<Vec<u8>>,
+        _generic_mapping: [u32; 4],
+    ) -> u64 fails { HostNtStatus } {
+        fail HostNtStatus.of(STATUS_NOT_IMPLEMENTED)
+    }
+    fn delete_security_object(_sd_ptr_va: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+    fn access_check_thread_token(
+        _sd_va: u64,
+        _desired_access: u32,
+        _generic_mapping: [u32; 4],
+    ) -> i32 {
+        STATUS_NO_TOKEN
+    }
+    fn enable_thread_privileges(_privs: [u32]) -> (u64, bool) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn release_thread_privileges(_frame_id: u64, _installed_self: bool) {}
+    fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
+
+    fn mstask_job_add(
+        _job_time: u64,
+        _days_of_month: u32,
+        _days_of_week: u8,
+        _flags: u8,
+        _command: str,
+    ) -> u32 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn mstask_job_del(_first: u32, _last: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn mstask_job_get_info(_id: u32) -> HostAtJob fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn mstask_job_enum() -> Vec<HostAtJob> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+
+    fn use_add(_local: str, _remote: str, _assignment: u32, _user: Option<str>) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn use_del(_name: str, _force: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn use_mappings(_only_name: Option<str>) -> Vec<HostUseMapping> { Vec.new() }
+}

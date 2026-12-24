@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32/replstate.rs.
+// Upstream references: MinGW-w64 public-domain lmrepl.h, lmcons.h, lmerr.h,
+// winerror.h; Wine 12.0-rc2 dlls/netapi32/netapi32.spec (Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local LAN Manager Directory Replicator metadata (`NetRepl*`, 15
+/// exports). Import directories always report `REPL_STATE_NEVER_REPLICATED`,
+/// `NULL` master name, and `rpid1_last_update_time == 0`.
+namespace win32_netapi32_core
+
+priv const REPL_ROLE_EXPORT: u32 = 1u32
+priv const REPL_ROLE_IMPORT: u32 = 2u32
+priv const REPL_ROLE_BOTH: u32 = 3u32
+priv const REPL_INTERVAL_INFOLEVEL: u32 = 1000u32
+priv const REPL_PULSE_INFOLEVEL: u32 = 1001u32
+priv const REPL_GUARDTIME_INFOLEVEL: u32 = 1002u32
+priv const REPL_RANDOM_INFOLEVEL: u32 = 1003u32
+priv const REPL_INTEGRITY_FILE: u32 = 1u32
+priv const REPL_INTEGRITY_TREE: u32 = 2u32
+priv const REPL_EXTENT_FILE: u32 = 1u32
+priv const REPL_EXTENT_TREE: u32 = 2u32
+priv const REPL_EXPORT_INTEGRITY_INFOLEVEL: u32 = 1000u32
+priv const REPL_EXPORT_EXTENT_INFOLEVEL: u32 = 1001u32
+priv const REPL_UNLOCK_NOFORCE: u32 = 0u32
+priv const REPL_UNLOCK_FORCE: u32 = 1u32
+priv const REPL_STATE_NEVER_REPLICATED: u32 = 3u32
+
+priv const MAX_REPL_PATH: u64 = 260u64
+priv const MAX_REPL_DIRNAME: u64 = 255u64
+priv const MAX_REPL_LIST_LEN: u64 = 4096u64
+priv const MAX_REPL_USERNAME: u64 = 256u64
+
+priv fn valid_repl_role(r: u32) -> bool {
+    r == REPL_ROLE_EXPORT || r == REPL_ROLE_IMPORT || r == REPL_ROLE_BOTH
+}
+priv fn valid_repl_interval(v: u32) -> bool { v >= 1u32 && v <= 60u32 }
+priv fn valid_repl_pulse(v: u32) -> bool { v >= 1u32 && v <= 10u32 }
+priv fn valid_repl_guardtime(g: u32, interval: u32) -> bool { g <= interval / 2u32 }
+priv fn valid_repl_random(v: u32) -> bool { v >= 1u32 && v <= 120u32 }
+priv fn valid_repl_integrity(v: u32) -> bool { v == REPL_INTEGRITY_FILE || v == REPL_INTEGRITY_TREE }
+priv fn valid_repl_extent(v: u32) -> bool { v == REPL_EXTENT_FILE || v == REPL_EXTENT_TREE }
+
+priv fn has_dot_dot_segment(s: str) -> bool {
+    let n = s.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let start = pos
+        while pos < n && s.byte(pos) != 92u8 && s.byte(pos) != 47u8 { pos += 1u64 }
+        if (pos - start) == 2u64 && s.byte(start) == 46u8 && s.byte(start + 1u64) == 46u8 {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+priv fn read_repl_opt_path(
+    va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let .Ok(text) = read_storage_wide(va) else { return .None }
+    if win32_rt_base.utf16_code_unit_len(text) > MAX_REPL_PATH
+        || has_control_chars(text)
+        || has_dot_dot_segment(text)
+    {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn read_repl_opt_text(
+    va: u64,
+    limit: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let .Ok(text) = read_storage_wide(va) else { return .None }
+    if win32_rt_base.utf16_code_unit_len(text) > limit || has_control_chars(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn read_repl_dirname(
+    va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Ok(name) = read_storage_wide(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let units = win32_rt_base.utf16_code_unit_len(name)
+    if units == 0u64 || units > MAX_REPL_DIRNAME || name == "." || name == ".." || has_control_chars(name) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        // \ / : * ? " < > |
+        if b == 92u8 || b == 47u8 || b == 58u8 || b == 42u8 || b == 63u8
+            || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8
+        {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Ok(name)
+}
+
+priv fn export_level_width(level: u32) -> Result<u64, u32> {
+    match level {
+        0u32 => .Ok(8u64)
+        1u32 => .Ok(16u64)
+        2u32 => .Ok(24u64)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn import_level_width(level: u32) -> Result<u64, u32> {
+    match level {
+        0u32 => .Ok(8u64)
+        1u32 => .Ok(40u64)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn pack_repl_config(
+    mut state: NetApi32CoreState,
+    cfg: ReplConfig,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let width: u64 = 64u64
+    let .Some(t1) = checked_add(width, wstr_bytes(cfg.exportpath)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(t2) = checked_add(t1, wstr_bytes(cfg.exportlist)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(t3) = checked_add(t2, wstr_bytes(cfg.importpath)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(t4) = checked_add(t3, wstr_bytes(cfg.importlist)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(total) = checked_add(t4, wstr_bytes(cfg.logonusername)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let p = NetBufPacker.alloc(mut state, total, width)?
+    let ep = p.push_wstr(cfg.exportpath)
+    let el = p.push_wstr(cfg.exportlist)
+    let ip = p.push_wstr(cfg.importpath)
+    let il = p.push_wstr(cfg.importlist)
+    let lu = p.push_wstr(cfg.logonusername)
+    p.w_u32(0u64, cfg.role)
+    p.w_u64(8u64, ep)
+    p.w_u64(16u64, el)
+    p.w_u64(24u64, ip)
+    p.w_u64(32u64, il)
+    p.w_u64(40u64, lu)
+    p.w_u32(48u64, cfg.interval)
+    p.w_u32(52u64, cfg.pulse)
+    p.w_u32(56u64, cfg.guardtime)
+    p.w_u32(60u64, cfg.random)
+    p.finish(mut state)
+}
+
+priv fn pack_export_rows(
+    mut state: NetApi32CoreState,
+    rows: [ExportDirRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let width = export_level_width(level)?
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..rows.len() {
+        let .Some(needed) = checked_add(width, wstr_bytes(rows[i].dirname)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(next) = checked_add(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = NetBufPacker.alloc(mut state, bytes, count * width)?
+    for i in 0u64..count {
+        let r_idx = start + i
+        let off = i * width
+        let dn = p.push_wstr(rows[r_idx].dirname)
+        p.w_u64(off, dn)
+        if level >= 1u32 {
+            p.w_u32(off + 8u64, rows[r_idx].integrity)
+            p.w_u32(off + 12u64, rows[r_idx].extent)
+        }
+        if level == 2u32 {
+            p.w_u32(off + 16u64, rows[r_idx].lockcount)
+            p.w_u32(off + 20u64, rows[r_idx].locktime)
+        }
+    }
+    let ptr = p.finish(mut state)?
+    .Ok((ptr, count))
+}
+
+priv fn pack_import_rows(
+    mut state: NetApi32CoreState,
+    rows: [ImportDirRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let width = import_level_width(level)?
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..rows.len() {
+        let .Some(needed) = checked_add(width, wstr_bytes(rows[i].dirname)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(next) = checked_add(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = NetBufPacker.alloc(mut state, bytes, count * width)?
+    for i in 0u64..count {
+        let r_idx = start + i
+        let off = i * width
+        let dn = p.push_wstr(rows[r_idx].dirname)
+        p.w_u64(off, dn)
+        if level == 1u32 {
+            p.w_u32(off + 8u64, REPL_STATE_NEVER_REPLICATED)
+            p.w_u64(off + 16u64, 0u64)
+            p.w_u32(off + 24u64, 0u32)
+            p.w_u32(off + 28u64, rows[r_idx].lockcount)
+            p.w_u32(off + 32u64, rows[r_idx].locktime)
+        }
+    }
+    let ptr = p.finish(mut state)?
+    .Ok((ptr, count))
+}
+
+priv fn clone_repl_cfg(c: ReplConfig) -> ReplConfig {
+    ReplConfig {
+        role: c.role
+        exportpath: c.exportpath.clone()
+        exportlist: c.exportlist.clone()
+        importpath: c.importpath.clone()
+        importlist: c.importlist.clone()
+        logonusername: c.logonusername.clone()
+        interval: c.interval
+        pulse: c.pulse
+        guardtime: c.guardtime
+        random: c.random
+    }
+}
+
+priv fn clone_export_dirs(rows: [ExportDirRecord]) -> Vec<ExportDirRecord> {
+    let out: Vec<ExportDirRecord> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(ExportDirRecord {
+            dirname: rows[i].dirname.clone()
+            integrity: rows[i].integrity
+            extent: rows[i].extent
+            lockcount: rows[i].lockcount
+            locktime: rows[i].locktime
+        })
+    }
+    out
+}
+
+priv fn clone_import_dirs(rows: [ImportDirRecord]) -> Vec<ImportDirRecord> {
+    let out: Vec<ImportDirRecord> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(ImportDirRecord {
+            dirname: rows[i].dirname.clone()
+            lockcount: rows[i].lockcount
+            locktime: rows[i].locktime
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Global replicator config
+// ---------------------------------------------------------------------------
+
+pub fn api_net_repl_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let cfg = clone_repl_cfg(state.repl_cfg)
+    match pack_repl_config(mut state, cfg) {
+        .Ok(ptr) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_repl_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 && level != REPL_INTERVAL_INFOLEVEL && level != REPL_PULSE_INFOLEVEL
+        && level != REPL_GUARDTIME_INFOLEVEL && level != REPL_RANDOM_INFOLEVEL
+    {
+        return ERROR_INVALID_LEVEL
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let next = clone_repl_cfg(state.repl_cfg)
+    if level == 0u32 {
+        if !mem_readable(buf_va, 64u64) { return ERROR_INVALID_PARAMETER }
+        let role = guest_read_u32(buf_va) ?? 0u32
+        if !valid_repl_role(role) { return parameter_error(parm_err_va, 1u32) }
+        let .Some(ep) = read_repl_opt_path(guest_read_u64(buf_va + 8u64) ?? 0u64) else {
+            return parameter_error(parm_err_va, 2u32)
+        }
+        let .Some(el) = read_repl_opt_text(guest_read_u64(buf_va + 16u64) ?? 0u64, MAX_REPL_LIST_LEN) else {
+            return parameter_error(parm_err_va, 3u32)
+        }
+        let .Some(ip) = read_repl_opt_path(guest_read_u64(buf_va + 24u64) ?? 0u64) else {
+            return parameter_error(parm_err_va, 4u32)
+        }
+        let .Some(il) = read_repl_opt_text(guest_read_u64(buf_va + 32u64) ?? 0u64, MAX_REPL_LIST_LEN) else {
+            return parameter_error(parm_err_va, 5u32)
+        }
+        let .Some(lu) = read_repl_opt_text(guest_read_u64(buf_va + 40u64) ?? 0u64, MAX_REPL_USERNAME) else {
+            return parameter_error(parm_err_va, 6u32)
+        }
+        let interval = guest_read_u32(buf_va + 48u64) ?? 0u32
+        let pulse = guest_read_u32(buf_va + 52u64) ?? 0u32
+        let guardtime = guest_read_u32(buf_va + 56u64) ?? 0u32
+        let random = guest_read_u32(buf_va + 60u64) ?? 0u32
+        if !valid_repl_interval(interval) { return parameter_error(parm_err_va, 7u32) }
+        if !valid_repl_pulse(pulse) { return parameter_error(parm_err_va, 8u32) }
+        if !valid_repl_guardtime(guardtime, interval) { return parameter_error(parm_err_va, 9u32) }
+        if !valid_repl_random(random) { return parameter_error(parm_err_va, 10u32) }
+        next.role = role
+        next.exportpath = ep
+        next.exportlist = el
+        next.importpath = ip
+        next.importlist = il
+        next.logonusername = lu
+        next.interval = interval
+        next.pulse = pulse
+        next.guardtime = guardtime
+        next.random = random
+    } else {
+        if !mem_readable(buf_va, 4u64) { return ERROR_INVALID_PARAMETER }
+        let val = guest_read_u32(buf_va) ?? 0u32
+        if level == REPL_INTERVAL_INFOLEVEL {
+            if !valid_repl_interval(val) || !valid_repl_guardtime(next.guardtime, val) {
+                return parameter_error(parm_err_va, 7u32)
+            }
+            next.interval = val
+        } else if level == REPL_PULSE_INFOLEVEL {
+            if !valid_repl_pulse(val) { return parameter_error(parm_err_va, 8u32) }
+            next.pulse = val
+        } else if level == REPL_GUARDTIME_INFOLEVEL {
+            if !valid_repl_guardtime(val, next.interval) { return parameter_error(parm_err_va, 9u32) }
+            next.guardtime = val
+        } else {
+            if !valid_repl_random(val) { return parameter_error(parm_err_va, 10u32) }
+            next.random = val
+        }
+    }
+    state.repl_cfg = next
+    NERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Export directories
+// ---------------------------------------------------------------------------
+
+priv fn find_export_dir(rows: [ExportDirRecord], name: str) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if eq_wupper(rows[i].dirname, name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn api_net_repl_export_dir_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    if !mem_readable(buf_va, 16u64) { return ERROR_INVALID_PARAMETER }
+    let dn_va = guest_read_u64(buf_va) ?? 0u64
+    let integrity = guest_read_u32(buf_va + 8u64) ?? 0u32
+    let extent = guest_read_u32(buf_va + 12u64) ?? 0u32
+    let .Ok(dirname) = read_repl_dirname(dn_va) else { return parameter_error(parm_err_va, 1u32) }
+    if !valid_repl_integrity(integrity) { return parameter_error(parm_err_va, 2u32) }
+    if !valid_repl_extent(extent) { return parameter_error(parm_err_va, 3u32) }
+    if find_export_dir(state.repl_export_dirs.view_of(), dirname).is_some() {
+        return ERROR_ALREADY_EXISTS
+    }
+    state.repl_export_dirs.push(ExportDirRecord { dirname, integrity, extent, lockcount: 0u32, locktime: 0u32 })
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_export_dir_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let _ = state.repl_export_dirs.try_remove(pos)
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_export_dir_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if export_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let rows = clone_export_dirs(state.repl_export_dirs.view_of())
+    if rows.len() > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    if start >= rows.len() {
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let remaining = low_u32(rows.len() - start)
+    let (packed, count) = match pack_export_rows(mut state, rows.view_of(), start, level, prefmaxlen) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if count == 0u64 {
+        let _ = guest_write_u32(total_va, remaining)
+        return ERROR_MORE_DATA
+    }
+    let more = count < (rows.len() - start)
+    let _ = guest_write_u64(buf_va, packed)
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, remaining)
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_net_repl_export_dir_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if export_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let one: Vec<ExportDirRecord> = Vec.with_capacity(1u64)
+    one.push(ExportDirRecord {
+        dirname: state.repl_export_dirs[pos].dirname.clone()
+        integrity: state.repl_export_dirs[pos].integrity
+        extent: state.repl_export_dirs[pos].extent
+        lockcount: state.repl_export_dirs[pos].lockcount
+        locktime: state.repl_export_dirs[pos].locktime
+    })
+    match pack_export_rows(mut state, one.view_of(), 0u64, level, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, 1u64)) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_repl_export_dir_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if level != 1u32 && level != REPL_EXPORT_INTEGRITY_INFOLEVEL && level != REPL_EXPORT_EXTENT_INFOLEVEL {
+        return ERROR_INVALID_LEVEL
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let new_int: Option<u32> = .None
+    let new_ext: Option<u32> = .None
+    if level == 1u32 {
+        if !mem_readable(buf_va, 16u64) { return ERROR_INVALID_PARAMETER }
+        let iv = guest_read_u32(buf_va + 8u64) ?? 0u32
+        let ev = guest_read_u32(buf_va + 12u64) ?? 0u32
+        if !valid_repl_integrity(iv) { return parameter_error(parm_err_va, 2u32) }
+        if !valid_repl_extent(ev) { return parameter_error(parm_err_va, 3u32) }
+        new_int = .Some(iv)
+        new_ext = .Some(ev)
+    } else if level == REPL_EXPORT_INTEGRITY_INFOLEVEL {
+        if !mem_readable(buf_va, 4u64) { return ERROR_INVALID_PARAMETER }
+        let iv = guest_read_u32(buf_va) ?? 0u32
+        if !valid_repl_integrity(iv) { return parameter_error(parm_err_va, 2u32) }
+        new_int = .Some(iv)
+    } else {
+        if !mem_readable(buf_va, 4u64) { return ERROR_INVALID_PARAMETER }
+        let ev = guest_read_u32(buf_va) ?? 0u32
+        if !valid_repl_extent(ev) { return parameter_error(parm_err_va, 3u32) }
+        new_ext = .Some(ev)
+    }
+    let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    if new_int is .Some(iv) { state.repl_export_dirs[pos].integrity = iv }
+    if new_ext is .Some(ev) { state.repl_export_dirs[pos].extent = ev }
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_export_dir_lock(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let cur = state.repl_export_dirs[pos].lockcount
+    if cur == std.u32.MAX { return ERROR_INVALID_PARAMETER }
+    if cur == 0u32 { state.repl_export_dirs[pos].locktime = current_unix_seconds() }
+    state.repl_export_dirs[pos].lockcount = cur + 1u32
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_export_dir_unlock(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+    unlockforce: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if unlockforce != REPL_UNLOCK_NOFORCE && unlockforce != REPL_UNLOCK_FORCE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let cur = state.repl_export_dirs[pos].lockcount
+    if cur == 0u32 { return ERROR_NOT_LOCKED }
+    if unlockforce == REPL_UNLOCK_FORCE || cur == 1u32 {
+        state.repl_export_dirs[pos].lockcount = 0u32
+        state.repl_export_dirs[pos].locktime = 0u32
+    } else {
+        state.repl_export_dirs[pos].lockcount = cur - 1u32
+    }
+    NERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Import directories
+// ---------------------------------------------------------------------------
+
+priv fn find_import_dir(rows: [ImportDirRecord], name: str) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if eq_wupper(rows[i].dirname, name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn api_net_repl_import_dir_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    if !mem_readable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let dn_va = guest_read_u64(buf_va) ?? 0u64
+    let .Ok(dirname) = read_repl_dirname(dn_va) else { return parameter_error(parm_err_va, 1u32) }
+    if find_import_dir(state.repl_import_dirs.view_of(), dirname).is_some() {
+        return ERROR_ALREADY_EXISTS
+    }
+    state.repl_import_dirs.push(ImportDirRecord { dirname, lockcount: 0u32, locktime: 0u32 })
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_import_dir_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let _ = state.repl_import_dirs.try_remove(pos)
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_import_dir_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if import_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let rows = clone_import_dirs(state.repl_import_dirs.view_of())
+    if rows.len() > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    if start >= rows.len() {
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let remaining = low_u32(rows.len() - start)
+    let (packed, count) = match pack_import_rows(mut state, rows.view_of(), start, level, prefmaxlen) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if count == 0u64 {
+        let _ = guest_write_u32(total_va, remaining)
+        return ERROR_MORE_DATA
+    }
+    let more = count < (rows.len() - start)
+    let _ = guest_write_u64(buf_va, packed)
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, remaining)
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_net_repl_import_dir_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if import_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let one: Vec<ImportDirRecord> = Vec.with_capacity(1u64)
+    one.push(ImportDirRecord {
+        dirname: state.repl_import_dirs[pos].dirname.clone()
+        lockcount: state.repl_import_dirs[pos].lockcount
+        locktime: state.repl_import_dirs[pos].locktime
+    })
+    match pack_import_rows(mut state, one.view_of(), 0u64, level, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, 1u64)) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_repl_import_dir_lock(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let cur = state.repl_import_dirs[pos].lockcount
+    if cur == std.u32.MAX { return ERROR_INVALID_PARAMETER }
+    if cur == 0u32 { state.repl_import_dirs[pos].locktime = current_unix_seconds() }
+    state.repl_import_dirs[pos].lockcount = cur + 1u32
+    NERR_SUCCESS
+}
+
+pub fn api_net_repl_import_dir_unlock(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    dirname_va: u64,
+    unlockforce: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if unlockforce != REPL_UNLOCK_NOFORCE && unlockforce != REPL_UNLOCK_FORCE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
+        return NERR_UNKNOWN_DEV_DIR
+    }
+    let cur = state.repl_import_dirs[pos].lockcount
+    if cur == 0u32 { return ERROR_NOT_LOCKED }
+    if unlockforce == REPL_UNLOCK_FORCE || cur == 1u32 {
+        state.repl_import_dirs[pos].lockcount = 0u32
+        state.repl_import_dirs[pos].locktime = 0u32
+    } else {
+        state.repl_import_dirs[pos].lockcount = cur - 1u32
+    }
+    NERR_SUCCESS
+}

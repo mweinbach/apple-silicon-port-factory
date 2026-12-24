@@ -1,0 +1,1025 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs, netapi32/{shares,server,config}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/netapi32/netapi32.c, include/{lmshare,lmserver,lmwksta}.h:
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local share metadata (`NetShareAdd`/`Check`/`Del`/`DelEx`/`DelSticky`/
+/// `EnumSticky`/`GetInfo`/`SetInfo`), inbound SMB read-only queries
+/// (`NetFile*`, `NetConnectionEnum`, `NetSession*`), server/workstation
+/// queries and config (`NetServerGetInfo`, `NetServerSetInfo`,
+/// `NetServerDiskEnum`, `NetServerEnum`, `NetServerEnumEx`, `NetWkstaSetInfo`,
+/// `NetWkstaUserEnum`, `NetWkstaUserSetInfo`).
+namespace win32_netapi32_core
+
+priv const SHARE_NETNAME_PARMNUM: u32 = 1u32
+priv const SHARE_TYPE_PARMNUM: u32 = 3u32
+priv const SHARE_REMARK_PARMNUM: u32 = 4u32
+priv const SHARE_PATH_PARMNUM: u32 = 8u32
+priv const LM20_MAXCOMMENTSZ: u64 = 48u64
+
+@derive(Copy, Eq, Show)
+priv enum ShareScope {
+    Missing
+    Unscoped
+    Named
+}
+
+priv fn read_share_scope(buf_va: u64) -> ShareScope needs { port_guest_mem.GuestMemSys } {
+    let ptr = guest_read_u64(buf_va + 56u64) ?? 0u64
+    if ptr == 0u64 { return .Missing }
+    let u = read_wide_units_z(ptr, 2u64)
+    if u.len() == 1u64 && u[0] == 42u16 { .Unscoped } else { .Named }
+}
+
+priv fn share_has_descriptor(level: u32, buf_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let off: u64 = if level == 502u32 { 64u64 } else if level == 503u32 { 72u64 } else { return false }
+    (guest_read_u64(buf_va + off) ?? 0u64) != 0u64
+}
+
+priv fn share_level_width(level: u32, single: bool) -> Result<u64, u32> {
+    match level {
+        0u32 => .Ok(8u64)
+        1u32 => .Ok(24u64)
+        2u32 => .Ok(56u64)
+        501u32 => .Ok(32u64)
+        502u32 => .Ok(72u64)
+        503u32 => .Ok(80u64)
+        1005u32 if single => .Ok(4u64)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn share_row_bytes(level: u32, width: u64, share: ShareRecord) -> u64 {
+    if level == 1005u32 { return width }
+    let sz = width + wstr_bytes(share.netname)
+    if level != 0u32 { sz += wstr_bytes(share.remark) }
+    if (level == 2u32 || level == 502u32 || level == 503u32) && !share.path.is_empty() {
+        sz += wstr_bytes(share.path)
+    }
+    if level == 503u32 { sz += wstr_bytes("*") }
+    sz
+}
+
+priv fn pack_share_rows(
+    mut state: NetApi32CoreState,
+    rows: [ShareRecord],
+    level: u32,
+    width: u64,
+    prefmaxlen: u32,
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0u64..rows.len() {
+        let .Some(next) = checked_add(bytes, share_row_bytes(level, width, rows[i])) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u32)) }
+    let p = NetBufPacker.alloc(mut state, bytes, count * width)?
+    for i in 0u64..count {
+        let off = i * width
+        if level == 1005u32 {
+            p.w_u32(off, 0u32)
+            continue
+        }
+        let nn = p.push_wstr(rows[i].netname)
+        p.w_u64(off, nn)
+        if level == 0u32 { continue }
+        p.w_u32(off + 8u64, rows[i].share_type & ~STYPE_CLUSTER_BITS)
+        let rem = p.push_wstr(rows[i].remark)
+        p.w_u64(off + 16u64, rem)
+        if level == 1u32 { continue }
+        if level == 501u32 {
+            p.w_u32(off + 24u64, 0u32)
+            continue
+        }
+        let path_ptr: u64 = if rows[i].path.is_empty() { 0u64 } else { p.push_wstr(rows[i].path) }
+        p.w_u32(off + 24u64, 0u32)
+        p.w_u32(off + 28u64, rows[i].max_uses)
+        p.w_u32(off + 32u64, rows[i].current_uses)
+        p.w_u64(off + 40u64, path_ptr)
+        p.w_u64(off + 48u64, 0u64)
+        if level == 502u32 {
+            p.w_u32(off + 56u64, 0u32)
+            p.w_u64(off + 64u64, 0u64)
+        } else if level == 503u32 {
+            let star = p.push_wstr("*")
+            p.w_u64(off + 56u64, star)
+            p.w_u32(off + 64u64, 0u32)
+            p.w_u64(off + 72u64, 0u64)
+        }
+    }
+    let ptr = p.finish(mut state)?
+    .Ok((ptr, low_u32(count)))
+}
+
+priv fn clone_share(s: ShareRecord) -> ShareRecord {
+    ShareRecord {
+        guest_created: s.guest_created
+        persistent: s.persistent
+        netname: s.netname.clone()
+        share_type: s.share_type
+        remark: s.remark.clone()
+        max_uses: s.max_uses
+        current_uses: s.current_uses
+        path: s.path.clone()
+    }
+}
+
+priv fn find_share(shares: [ShareRecord], name: str) -> Option<u64> {
+    for i in 0u64..shares.len() {
+        if eq_wupper(shares[i].netname, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_dot_or_dotdot_seg(s: str) -> bool {
+    let n = s.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let start = pos
+        while pos < n && s.byte(pos) != 92u8 && s.byte(pos) != 47u8 { pos += 1u64 }
+        let len = pos - start
+        if (len == 1u64 && s.byte(start) == 46u8)
+            || (len == 2u64 && s.byte(start) == 46u8 && s.byte(start + 1u64) == 46u8)
+        {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+priv fn read_share_input(
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> Result<ShareRecord, u32> needs { port_guest_mem.GuestMemSys } {
+    if level != 2u32 && level != 502u32 && level != 503u32 { return .Err(ERROR_INVALID_LEVEL) }
+    if share_has_descriptor(level, buf_va) { return .Err(ERROR_NOT_SUPPORTED) }
+    if level == 503u32 && read_share_scope(buf_va) == .Named { return .Err(ERROR_NOT_SUPPORTED) }
+    let name_va = guest_read_u64(buf_va) ?? 0u64
+    let .Ok(units) = checked_name(name_va, NAMETYPE_SHARE) else {
+        return .Err(parameter_error(parm_err_va, SHARE_NETNAME_PARMNUM))
+    }
+    let .Some(netname) = units_to_str_strict(units.view_of()) else {
+        return .Err(parameter_error(parm_err_va, SHARE_NETNAME_PARMNUM))
+    }
+    if ascii_eq_ci(netname, "pipe") || ascii_eq_ci(netname, "mailslot") {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let share_type = (guest_read_u32(buf_va + 8u64) ?? 0u32) & ~STYPE_CLUSTER_BITS
+    if (share_type & ~(STYPE_SPECIAL | STYPE_TEMPORARY | 3u32)) != 0u32 {
+        return .Err(parameter_error(parm_err_va, SHARE_TYPE_PARMNUM))
+    }
+    let remark_va = guest_read_u64(buf_va + 16u64) ?? 0u64
+    let remark = checked_comment(remark_va, LM20_MAXCOMMENTSZ, parm_err_va, SHARE_REMARK_PARMNUM)?
+    let path_va = guest_read_u64(buf_va + 40u64) ?? 0u64
+    let punits = read_wide_units_z(path_va, DEFAULT_MAX_STR_LEN)
+    let .Some(path) = units_to_str_strict(punits.view_of()) else {
+        return .Err(parameter_error(parm_err_va, SHARE_PATH_PARMNUM))
+    }
+    let empty_path = ascii_eq_ci(netname, r"IPC$") || ascii_eq_ci(netname, r"ADMIN$")
+    let disk = (share_type & 0xFFu32) == STYPE_DISKTREE
+    let absolute = path.len() >= 3u64
+        && is_ascii_alpha(path.byte(0))
+        && path.byte(1) == 58u8
+        && path.byte(2) == 92u8
+    if (empty_path && path_va != 0u64)
+        || (!empty_path && (path.is_empty() || (disk && !absolute)))
+        || punits.len() == DEFAULT_MAX_STR_LEN
+        || has_dot_or_dotdot_seg(path)
+    {
+        return .Err(parameter_error(parm_err_va, SHARE_PATH_PARMNUM))
+    }
+    let max_uses = guest_read_u32(buf_va + 28u64) ?? 0u32
+    .Ok(ShareRecord {
+        guest_created: true
+        persistent: (share_type & STYPE_TEMPORARY) == 0u32
+        netname
+        share_type
+        remark
+        max_uses
+        current_uses: 0u32
+        path
+    })
+}
+
+pub fn api_net_share_check(
+    state: NetApi32CoreState,
+    server_va: u64,
+    device_va: u64,
+    share_type_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if device_va == 0u64 || share_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let input = read_wide_z_lossy(device_va, DEFAULT_MAX_STR_LEN)
+    let name = trim_end_backslashes(input)
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let is_drive = name.len() == 2u64 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58u8
+    for i in 0u64..state.shares.len() {
+        let cand = trim_end_backslashes(state.shares[i].path)
+        let matched = eq_wupper(cand, name)
+            || (is_drive && cand.len() >= 3u64 && cand.byte(2) == 92u8
+                && ascii_eq_ci(cand[0u64..2u64].clone(), name))
+        if matched {
+            let _ = guest_write_u32(share_type_va, state.shares[i].share_type & ~STYPE_CLUSTER_BITS)
+            return NERR_SUCCESS
+        }
+    }
+    NERR_DEVICE_NOT_SHARED
+}
+
+pub fn api_net_share_enum_sticky(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let width = match share_level_width(level, false) {
+        .Ok(w) => w
+        .Err(e) => return e
+    }
+    let start: u64 = if resume_va == 0u64 { 0u64 } else { (guest_read_u32(resume_va) ?? 0u32).to_u64() }
+    if state.shares.len() > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let rows: Vec<ShareRecord> = Vec.new()
+    let seen: u64 = 0u64
+    for i in 0u64..state.shares.len() {
+        if !state.shares[i].persistent { continue }
+        if seen >= start { rows.push(clone_share(state.shares[i])) }
+        seen += 1u64
+    }
+    let (base, count) = match pack_share_rows(mut state, rows.view_of(), level, width, prefmaxlen) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let total = low_u32(rows.len())
+    let _ = guest_write_u64(buf_va, base)
+    let _ = guest_write_u32(entries_va, count)
+    let _ = guest_write_u32(total_va, total)
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if count < total { low_u32(start) + count } else { 0u32 })
+    }
+    if count < total { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_net_share_del_sticky(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    name_va: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_storage_wide(name_va) else { return ERROR_INVALID_PARAMETER }
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    for i in 0u64..state.shares.len() {
+        if state.shares[i].persistent && eq_wupper(state.shares[i].netname, name) {
+            state.shares[i].persistent = false
+            return NERR_SUCCESS
+        }
+    }
+    NERR_NET_NAME_NOT_FOUND
+}
+
+pub fn api_net_share_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    netname_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let target = read_wide_z_lossy(netname_va, DEFAULT_MAX_STR_LEN)
+    if target.is_empty() { return ERROR_INVALID_PARAMETER }
+    let width = match share_level_width(level, true) {
+        .Ok(w) => w
+        .Err(e) => return e
+    }
+    let .Some(pos) = find_share(state.shares.view_of(), target) else { return NERR_NET_NAME_NOT_FOUND }
+    let one: Vec<ShareRecord> = Vec.with_capacity(1u64)
+    one.push(clone_share(state.shares[pos]))
+    match pack_share_rows(mut state, one.view_of(), level, width, MAX_PREFERRED_LENGTH) {
+        .Ok((base, 1u32)) => {
+            let _ = guest_write_u64(buf_va, base)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_share_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let record = match read_share_input(level, buf_va, parm_err_va) {
+        .Ok(r) => r
+        .Err(e) => return e
+    }
+    if find_share(state.shares.view_of(), record.netname).is_some() { return NERR_DUPLICATE_SHARE }
+    state.shares.push(move record)
+    NERR_SUCCESS
+}
+
+pub fn api_net_share_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    netname_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
+    if netname_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(netname_va, DEFAULT_MAX_STR_LEN)
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let has_rem = false
+    let rem_va: u64 = 0u64
+    let has_uses = false
+    let new_uses: u32 = 0u32
+    if level == 1u32 {
+        has_rem = true
+        rem_va = guest_read_u64(buf_va + 16u64) ?? 0u64
+    } else if level == 2u32 || level == 502u32 || level == 503u32 {
+        if share_has_descriptor(level, buf_va) { return ERROR_NOT_SUPPORTED }
+        if level == 503u32 && read_share_scope(buf_va) == .Named { return ERROR_NOT_SUPPORTED }
+        has_rem = true
+        rem_va = guest_read_u64(buf_va + 16u64) ?? 0u64
+        has_uses = true
+        new_uses = guest_read_u32(buf_va + 28u64) ?? 0u32
+    } else if level == 1004u32 {
+        has_rem = true
+        rem_va = guest_read_u64(buf_va) ?? 0u64
+    } else if level == 1006u32 {
+        has_uses = true
+        new_uses = guest_read_u32(buf_va) ?? 0u32
+    } else if level == 1005u32 || level == 1501u32 {
+        return ERROR_NOT_SUPPORTED
+    } else {
+        return ERROR_INVALID_LEVEL
+    }
+    let remark_val: Option<str> = if has_rem {
+        match checked_comment(rem_va, LM20_MAXCOMMENTSZ, parm_err_va, SHARE_REMARK_PARMNUM) {
+            .Ok(v) => .Some(v)
+            .Err(e) => return e
+        }
+    } else {
+        .None
+    }
+    let .Some(pos) = find_share(state.shares.view_of(), name) else { return NERR_NET_NAME_NOT_FOUND }
+    if !state.shares[pos].guest_created || (state.shares[pos].share_type & STYPE_SPECIAL) != 0u32 {
+        return ERROR_ACCESS_DENIED
+    }
+    if remark_val is .Some(v) { state.shares[pos].remark = v }
+    if has_uses { state.shares[pos].max_uses = new_uses }
+    NERR_SUCCESS
+}
+
+priv fn delete_share(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    netname_va: u64,
+    scoped_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let units = read_wide_units_z(netname_va, 81u64)
+    if units.len() == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(target) = units_to_str_strict(units.view_of()) else { return ERROR_INVALID_PARAMETER }
+    if scoped_buf_va != 0u64 && read_share_scope(scoped_buf_va) != .Unscoped {
+        return NERR_NET_NAME_NOT_FOUND
+    }
+    let .Some(pos) = find_share(state.shares.view_of(), target) else { return NERR_NET_NAME_NOT_FOUND }
+    if !state.shares[pos].guest_created { return ERROR_ACCESS_DENIED }
+    let _ = state.shares.try_remove(pos)
+    NERR_SUCCESS
+}
+
+pub fn api_net_share_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    netname_va: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    delete_share(mut state, server_va, netname_va, 0u64)
+}
+
+pub fn api_net_share_del_ex(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if level != 0u32 && level != 1u32 && level != 2u32 && level != 502u32 && level != 503u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name_va = guest_read_u64(buf_va) ?? 0u64
+    delete_share(mut state, server_va, name_va, if level == 503u32 { buf_va } else { 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Inbound SMB queries (`server.rs` + `NetSessionEnum`)
+// ---------------------------------------------------------------------------
+
+pub fn has_active_share_uses(state: NetApi32CoreState) -> bool {
+    for i in 0u64..state.shares.len() {
+        if state.shares[i].current_uses != 0u32 { return true }
+    }
+    false
+}
+
+priv fn read_smb_qualifier(
+    va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return .Ok("") }
+    match read_term_wide_text(va, 1024u64) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn init_smb_page(
+    buf_va: u64,
+    count_va: u64,
+    total_va: u64,
+    resume_va: u64,
+    resume_size: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64)
+        || !mem_writable(count_va, 4u64)
+        || !mem_writable(total_va, 4u64)
+        || (resume_va != 0u64 && !mem_writable(resume_va, resume_size))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(count_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    .Ok(())
+}
+
+pub fn api_net_file_enum(
+    state: NetApi32CoreState,
+    server_va: u64,
+    base_va: u64,
+    user_va: u64,
+    level: u32,
+    buf_va: u64,
+    count_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_smb_page(buf_va, count_va, total_va, resume_va, 8u64) is .Err(e) { return e }
+    if level != 2u32 && level != 3u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    if read_smb_qualifier(base_va).is_err() || read_smb_qualifier(user_va).is_err() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if has_active_share_uses(state) { return ERROR_NOT_SUPPORTED }
+    if resume_va != 0u64 { let _ = guest_write_u64(resume_va, 0u64) }
+    NERR_SUCCESS
+}
+
+pub fn api_net_file_get_info(
+    state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if level != 2u32 && level != 3u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    if has_active_share_uses(state) { ERROR_NOT_SUPPORTED } else { ERROR_FILE_NOT_FOUND }
+}
+
+pub fn api_net_file_close(
+    state: NetApi32CoreState,
+    server_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    if has_active_share_uses(state) { ERROR_NOT_SUPPORTED } else { ERROR_FILE_NOT_FOUND }
+}
+
+pub fn api_net_connection_enum(
+    state: NetApi32CoreState,
+    server_va: u64,
+    name_va: u64,
+    level: u32,
+    buf_va: u64,
+    count_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_smb_page(buf_va, count_va, total_va, resume_va, 4u64) is .Err(e) { return e }
+    if level > 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_smb_qualifier(name_va) else { return ERROR_INVALID_PARAMETER }
+    if name.is_empty() || name == "\\\\" { return ERROR_INVALID_PARAMETER }
+    if has_active_share_uses(state) { return ERROR_NOT_SUPPORTED }
+    if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+    NERR_SUCCESS
+}
+
+priv fn missing_session(
+    state: NetApi32CoreState,
+    server_va: u64,
+    client_va: u64,
+    user_va: u64,
+    can_omit: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(client) = read_smb_qualifier(client_va) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(user) = read_smb_qualifier(user_va) else { return ERROR_INVALID_PARAMETER }
+    if !can_omit && (client.is_empty() || user.is_empty()) { return ERROR_INVALID_PARAMETER }
+    if !client.is_empty() && (!client.starts_with("\\\\") || client.len() == 2u64) {
+        return NERR_INVALID_COMPUTER
+    }
+    if has_active_share_uses(state) { return ERROR_NOT_SUPPORTED }
+    if !client.is_empty() {
+        NERR_CLIENT_NAME_NOT_FOUND
+    } else if !user.is_empty() {
+        NERR_USER_NOT_FOUND
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn api_net_session_get_info(
+    state: NetApi32CoreState,
+    server_va: u64,
+    client_va: u64,
+    user_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if level != 0u32 && level != 1u32 && level != 2u32 && level != 10u32 && level != 502u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    missing_session(state, server_va, client_va, user_va, false)
+}
+
+pub fn api_net_session_del(
+    state: NetApi32CoreState,
+    server_va: u64,
+    client_va: u64,
+    user_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    missing_session(state, server_va, client_va, user_va, true)
+}
+
+pub fn api_net_session_enum(
+    state: NetApi32CoreState,
+    server_va: u64,
+    unc_client_va: u64,
+    username_va: u64,
+    level: u32,
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va != 0u64 { let _ = guest_write_u64(buf_va, 0u64) }
+    if entries_va != 0u64 { let _ = guest_write_u32(entries_va, 0u32) }
+    if total_va != 0u64 { let _ = guest_write_u32(total_va, 0u32) }
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 && level != 1u32 && level != 2u32 && level != 10u32 && level != 502u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    if validate_servername(server_va) != .Ok(true) { return NERR_INVALID_COMPUTER }
+    let client = read_wide_units_z(unc_client_va, 1024u64)
+    if client.len() > 0u64 && (client.len() < 2u64 || client[0] != 92u16 || client[1] != 92u16) {
+        return NERR_INVALID_COMPUTER
+    }
+    let user = read_wide_units_z(username_va, 1024u64)
+    if client.len() == 1024u64 || user.len() == 1024u64 { return ERROR_INVALID_PARAMETER }
+    let resume = if resume_va == 0u64 { 0u32 } else { guest_read_u32(resume_va) ?? 0u32 }
+    if has_active_share_uses(state) { return ERROR_NOT_SUPPORTED }
+    if resume != 0u32 { return NERR_SUCCESS }
+    if client.len() > 0u64 {
+        NERR_CLIENT_NAME_NOT_FOUND
+    } else if user.len() > 0u64 {
+        NERR_USER_NOT_FOUND
+    } else {
+        NERR_SUCCESS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server / Workstation info & config (`netapi32.rs` + `config.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn combined_server_type_bits() -> u32 needs { NetApi32CoreHost } {
+    SV_TYPE_WORKSTATION | SV_TYPE_NT
+        | NetApi32CoreHost.guest_service_bits()
+        | NetApi32CoreHost.legacy_server_service_bits()
+}
+
+pub fn api_net_server_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_INVALID_LEVEL
+        .Err(e) => return e
+    }
+    let comp = host_computer_name()
+    if level == 100u32 {
+        let hdr: u64 = 16u64
+        let p = match NetBufPacker.alloc(mut state, hdr + wstr_bytes(comp), hdr) {
+            .Ok(pk) => pk
+            .Err(e) => return e
+        }
+        let nm = p.push_wstr(comp)
+        p.w_u32(0u64, PLATFORM_ID_NT)
+        p.w_u64(8u64, nm)
+        p.publish(mut state, buf_va)
+    } else if level == 101u32 || level == 102u32 {
+        let comment = state.server_cfg.comment.clone()
+        let userpath = state.server_cfg.userpath.clone()
+        let users = state.server_cfg.users
+        let disc = state.server_cfg.disc
+        let hidden = state.server_cfg.hidden
+        let announce = state.server_cfg.announce
+        let anndelta = state.server_cfg.anndelta
+        let hdr: u64 = if level == 101u32 { 40u64 } else { 72u64 }
+        let total = hdr + wstr_bytes(comp) + wstr_bytes(comment)
+            + (if level == 102u32 { wstr_bytes(userpath) } else { 0u64 })
+        let p = match NetBufPacker.alloc(mut state, total, hdr) {
+            .Ok(pk) => pk
+            .Err(e) => return e
+        }
+        let nm = p.push_wstr(comp)
+        let cm = p.push_wstr(comment)
+        p.w_u32(0u64, PLATFORM_ID_NT)
+        p.w_u64(8u64, nm)
+        p.w_u32(16u64, WIN_VER_MAJOR)
+        p.w_u32(20u64, WIN_VER_MINOR)
+        p.w_u32(24u64, combined_server_type_bits())
+        p.w_u64(32u64, cm)
+        if level == 102u32 {
+            let up = p.push_wstr(userpath)
+            p.w_u32(40u64, users)
+            p.w_i32(44u64, disc)
+            p.w_i32(48u64, hidden)
+            p.w_u32(52u64, announce)
+            p.w_u32(56u64, anndelta)
+            p.w_u32(60u64, 0u32)
+            p.w_u64(64u64, up)
+        }
+        p.publish(mut state, buf_va)
+    } else {
+        ERROR_INVALID_LEVEL
+    }
+}
+
+pub fn api_net_server_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if level != 101u32 && level != 102u32 && level != 1005u32 && level != 1107u32
+        && level != 1010u32 && level != 1016u32 && level != 1017u32 && level != 1018u32
+    {
+        return ERROR_INVALID_LEVEL
+    }
+    if buf_va == 0u64 || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64)) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    if !NetApi32CoreHost.is_server_operator() {
+        let _ = NetApi32CoreHost.guest_server_run(true)
+        return ERROR_ACCESS_DENIED
+    }
+    let comment = state.server_cfg.comment.clone()
+    let users = state.server_cfg.users
+    let disc = state.server_cfg.disc
+    let hidden = state.server_cfg.hidden
+    let announce = state.server_cfg.announce
+    let anndelta = state.server_cfg.anndelta
+    let userpath = state.server_cfg.userpath.clone()
+    if level == 101u32 {
+        if !mem_readable(buf_va, 40u64) { return parameter_error(parm_err_va, 0u32) }
+        let .Ok(c) = read_storage_wide(guest_read_u64(buf_va + 32u64) ?? 0u64) else {
+            return parameter_error(parm_err_va, 5u32)
+        }
+        comment = c
+    } else if level == 102u32 {
+        if !mem_readable(buf_va, 72u64) { return parameter_error(parm_err_va, 0u32) }
+        let .Ok(c) = read_storage_wide(guest_read_u64(buf_va + 32u64) ?? 0u64) else {
+            return parameter_error(parm_err_va, 5u32)
+        }
+        comment = c
+        users = guest_read_u32(buf_va + 40u64) ?? 0u32
+        disc = (guest_read_u32(buf_va + 44u64) ?? 0u32).cast_signed()
+        hidden = (guest_read_u32(buf_va + 48u64) ?? 0u32).cast_signed()
+        announce = guest_read_u32(buf_va + 52u64) ?? 0u32
+        anndelta = guest_read_u32(buf_va + 56u64) ?? 0u32
+        let .Ok(up) = read_storage_wide(guest_read_u64(buf_va + 64u64) ?? 0u64) else {
+            return parameter_error(parm_err_va, 112u32)
+        }
+        userpath = up
+    } else if level == 1005u32 {
+        if !mem_readable(buf_va, 8u64) { return parameter_error(parm_err_va, 5u32) }
+        let .Ok(c) = read_storage_wide(guest_read_u64(buf_va) ?? 0u64) else {
+            return parameter_error(parm_err_va, 5u32)
+        }
+        comment = c
+    } else {
+        if !mem_readable(buf_va, 4u64) {
+            let f: u32 = match level {
+                1107u32 => 107u32
+                1010u32 => 10u32
+                1016u32 => 16u32
+                1017u32 => 17u32
+                _ => 18u32
+            }
+            return parameter_error(parm_err_va, f)
+        }
+        let v = guest_read_u32(buf_va) ?? 0u32
+        if level == 1107u32 { users = v }
+        else if level == 1010u32 { disc = v.cast_signed() }
+        else if level == 1016u32 { hidden = v.cast_signed() }
+        else if level == 1017u32 { announce = v }
+        else { anndelta = v }
+    }
+    if users == 0u32 { return parameter_error(parm_err_va, 107u32) }
+    if disc == 0i32 { return parameter_error(parm_err_va, 10u32) }
+    if hidden != 0i32 && hidden != 1i32 { return parameter_error(parm_err_va, 16u32) }
+    if announce < 1u32 || announce > 65535u32 { return parameter_error(parm_err_va, 17u32) }
+    if anndelta > 65535u32 { return parameter_error(parm_err_va, 18u32) }
+    if users > 20u32 { users = 20u32 }
+    state.server_cfg = ServerConfig { comment, users, disc, hidden, announce, anndelta, userpath }
+    NERR_SUCCESS
+}
+
+pub fn api_net_server_disk_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_NOT_SUPPORTED
+        .Err(e) => return e
+    }
+    let mask = NetApi32CoreHost.logical_drives_mask() & 0x03FF_FFFFu32
+    let start = if resume_va == 0u64 { 0u32 } else { guest_read_u32(resume_va) ?? 0u32 }
+    let letters: Vec<u16> = Vec.new()
+    let seen: u32 = 0u32
+    for i in 0u32..26u32 {
+        if (mask & (1u32 << i)) != 0u32 {
+            if seen >= start { letters.push((65u32 + i).to_u16()) }
+            seen += 1u32
+        }
+    }
+    let count = low_u32(letters.len())
+    if count != 0u32 {
+        let raw = std.bytes.Bytes.with_capacity((3u64 * letters.len() + 1u64) * 2u64)
+        for i in 0u64..letters.len() {
+            raw.push_u16_le(letters[i])
+            raw.push_u16_le(58u16)
+            raw.push_u16_le(0u16)
+        }
+        raw.push_u16_le(0u16)
+        match alloc_bytes_buf(mut state, raw.view_of()) {
+            .Ok(ptr) => { let _ = guest_write_u64(buf_va, ptr) }
+            .Err(e) => return e
+        }
+    }
+    let _ = guest_write_u32(entries_va, count)
+    let _ = guest_write_u32(total_va, count)
+    if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+    NERR_SUCCESS
+}
+
+pub fn api_net_server_enum(
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va != 0u64 { let _ = guest_write_u64(buf_va, 0u64) }
+    if entries_va != 0u64 { let _ = guest_write_u32(entries_va, 0u32) }
+    if total_va != 0u64 { let _ = guest_write_u32(total_va, 0u32) }
+    ERROR_NO_BROWSER_SERVERS_FOUND
+}
+
+pub fn api_net_wksta_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if (level != 502u32 && level != 1013u32 && level != 1018u32 && level != 1046u32)
+        || buf_va == 0u64
+        || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(e) { return e }
+    if !NetApi32CoreHost.can_write() { return ERROR_ACCESS_DENIED }
+    let next = state.wksta_cfg
+    if level == 502u32 {
+        if !mem_readable(buf_va, 140u64) { return parameter_error(parm_err_va, 0u32) }
+        next.keep = guest_read_u32(buf_va + 12u64) ?? 0u32
+        next.commands = guest_read_u32(buf_va + 16u64) ?? 0u32
+        next.timeout = guest_read_u32(buf_va + 20u64) ?? 0u32
+        next.dormant = guest_read_u32(buf_va + 56u64) ?? 0u32
+    } else {
+        if !mem_readable(buf_va, 4u64) {
+            let f: u32 = if level == 1013u32 { 13u32 } else if level == 1018u32 { 18u32 } else { 46u32 }
+            return parameter_error(parm_err_va, f)
+        }
+        let v = guest_read_u32(buf_va) ?? 0u32
+        if level == 1013u32 { next.keep = v }
+        else if level == 1018u32 { next.timeout = v }
+        else { next.dormant = v }
+    }
+    if next.keep < 1u32 || next.keep > 65535u32 { return parameter_error(parm_err_va, 13u32) }
+    if next.commands < 50u32 || next.commands > 65535u32 { return parameter_error(parm_err_va, 0u32) }
+    if next.timeout < 60u32 || next.timeout > 65535u32 { return parameter_error(parm_err_va, 18u32) }
+    if next.dormant == 0u32 { return parameter_error(parm_err_va, 46u32) }
+    state.wksta_cfg = next
+    NERR_SUCCESS
+}
+
+priv fn normalize_domains(names: str) -> Result<str, u32> {
+    let parts: Vec<str> = Vec.new()
+    let n = names.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && names.byte(pos) == 32u8 { pos += 1u64 }
+        let start = pos
+        while pos < n && names.byte(pos) != 32u8 { pos += 1u64 }
+        if pos > start {
+            let tok = names[start..pos].clone()
+            let _ = checked_name_str(tok, NAMETYPE_DOMAIN)?
+            parts.push(move tok)
+        }
+    }
+    .Ok(std.text.join(parts, " "))
+}
+
+pub fn api_net_wksta_user_set_info(
+    mut state: NetApi32CoreState,
+    reserved_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if reserved_va != 0u64 || buf_va == 0u64
+        || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let dom_va: u64 = if level == 1u32 {
+        if !mem_readable(buf_va, 32u64) { return ERROR_INVALID_PARAMETER }
+        guest_read_u64(buf_va + 16u64) ?? 0u64
+    } else if level == 1101u32 {
+        if !mem_readable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+        guest_read_u64(buf_va) ?? 0u64
+    } else {
+        return ERROR_INVALID_LEVEL
+    }
+    if !NetApi32CoreHost.can_write() { return ERROR_ACCESS_DENIED }
+    if dom_va != 0u64 {
+        let .Ok(raw) = read_storage_wide(dom_va) else { return parameter_error(parm_err_va, 101u32) }
+        match normalize_domains(raw) {
+            .Ok(list) => { state.oth_domains = list }
+            .Err(_) => return parameter_error(parm_err_va, 101u32)
+        }
+    }
+    NERR_SUCCESS
+}
+
+pub fn api_net_wksta_user_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if level != 0u32 && level != 1u32 { return ERROR_INVALID_LEVEL }
+    if resume_va != 0u64 && (guest_read_u32(resume_va) ?? 0u32) > 0u32 {
+        let _ = guest_write_u32(resume_va, 0u32)
+        return NERR_SUCCESS
+    }
+    let name = match sam_current_user_name() {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let computer = host_computer_name()
+    let domains = state.oth_domains.clone()
+    let header: u64 = if level == 0u32 { 8u64 } else { 32u64 }
+    let size = header + if level == 0u32 {
+        wstr_bytes(name)
+    } else {
+        wstr_bytes(name) + 2u64 * wstr_bytes(computer) + wstr_bytes(domains)
+    }
+    if size > prefmaxlen.to_u64() {
+        let _ = guest_write_u32(total_va, 1u32)
+        return ERROR_MORE_DATA
+    }
+    let p = match NetBufPacker.alloc(mut state, size, header) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    let un = p.push_wstr(name)
+    p.w_u64(0u64, un)
+    if level == 1u32 {
+        let ld = p.push_wstr(computer)
+        let od = p.push_wstr(domains)
+        let ls = p.push_wstr(computer)
+        p.w_u64(8u64, ld)
+        p.w_u64(16u64, od)
+        p.w_u64(24u64, ls)
+    }
+    let status = p.publish(mut state, buf_va)
+    if status == NERR_SUCCESS {
+        let _ = guest_write_u32(entries_va, 1u32)
+        let _ = guest_write_u32(total_va, 1u32)
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+    }
+    status
+}

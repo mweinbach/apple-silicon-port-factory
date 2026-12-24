@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32/browser_stats.rs.
+// Upstream references: OpenNT lmbrowsr.h, MinGW-w64 lmserver.h / lmstats.h,
+// [MS-BRWSA], [MS-SRVS], Wine 12.0-rc2 dlls/netapi32/netapi32.spec (Wine
+// project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Computer Browser enumeration, other-domains discovery, browser
+/// statistics, and internal `LanmanServer` statistics (`I_BrowserQueryOtherDomains`,
+/// `I_BrowserServerEnum`, `I_BrowserQueryStatistics`, `I_BrowserResetStatistics`,
+/// `NetBrowserStatisticsGet`, plus `net_server_statistics_get`).
+namespace win32_netapi32_core
+
+priv const BROWSER_ROLE_PDC: u32 = 0x0000_0001u32
+priv const BROWSER_ROLE_BDC: u32 = 0x0000_0002u32
+
+priv struct BrowseEntry {
+    pub name: str
+    pub sv_type: u32
+    pub comment: str
+}
+
+priv struct TransportServerRow {
+    pub transport: str
+    pub server_name: str
+    pub domain: str
+}
+
+priv fn ensure_browser_stats(mut state: NetApi32CoreState) needs { NetApi32CoreHost } {
+    if !state.browser_stats_inited {
+        state.browser_stats.statistics_start_time = NetApi32CoreHost.now_filetime().cast_signed()
+        state.browser_stats_inited = true
+    }
+}
+
+priv fn sat_inc_u32(v: u32) -> u32 {
+    if v == std.u32.MAX { v } else { v + 1u32 }
+}
+
+priv fn push_unique_name(mut list: Vec<str>, cand: str) {
+    if cand.is_empty() { return }
+    for i in 0u64..list.len() {
+        if eq_wupper(list[i], cand) { return }
+    }
+    list.push(cand.clone())
+}
+
+priv fn push_unique_browse_entry(mut entries: Vec<BrowseEntry>, name: str, sv_type: u32, comment: str) {
+    if name.is_empty() { return }
+    for i in 0u64..entries.len() {
+        if eq_wupper(entries[i].name, name) {
+            entries[i].sv_type |= sv_type
+            if entries[i].comment.is_empty() && !comment.is_empty() {
+                entries[i].comment = comment.clone()
+            }
+            return
+        }
+    }
+    entries.push(BrowseEntry { name: name.clone(), sv_type, comment: comment.clone() })
+}
+
+priv fn decode_netbios_server_name(bytes: [u8]) -> str {
+    let take = if bytes.len() < 15u64 { bytes.len() } else { 15u64 }
+    let end = take
+    while end > 0u64 && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 0u8) {
+        end -= 1u64
+    }
+    let units: Vec<u16> = Vec.with_capacity(end)
+    for i in 0u64..end { units.push(bytes[i].to_u16()) }
+    units_to_str_lossy(units.view_of()).trim()
+}
+
+priv fn collect_other_domains(
+    state: NetApi32CoreState,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let out: Vec<str> = Vec.new()
+    let doms = state.oth_domains
+    let pos: u64 = 0u64
+    while pos < doms.len() {
+        while pos < doms.len() && doms.byte(pos) == 32u8 { pos += 1u64 }
+        let start = pos
+        while pos < doms.len() && doms.byte(pos) != 32u8 { pos += 1u64 }
+        if pos > start { push_unique_name(mut out, doms[start..pos].clone()) }
+    }
+    let saved = get_err()
+    if (try NetApi32CoreHost.reg_open_hklm("System\\CurrentControlSet\\Services\\LanmanWorkstation\\Parameters", KEY_QUERY_VALUE)) is .Ok(hkey) {
+        if (try NetApi32CoreHost.reg_query_value(hkey, "OtherDomains")) is .Ok(rv) {
+            if rv.reg_type == REG_MULTI_SZ && (rv.data.len() & 1u64) == 0u64 {
+                let dlen = rv.data.len()
+                let is_term = (dlen == 2u64 && rv.data[0] == 0u8 && rv.data[1] == 0u8)
+                    || (dlen >= 4u64 && rv.data[dlen - 4u64] == 0u8 && rv.data[dlen - 3u64] == 0u8
+                        && rv.data[dlen - 2u64] == 0u8 && rv.data[dlen - 1u64] == 0u8)
+                if is_term {
+                    let off: u64 = 0u64
+                    while off < dlen {
+                        let first = std.bytes.load_u16_le(rv.data.view_of(), off)
+                        if first == 0u16 { break }
+                        let units: Vec<u16> = Vec.new()
+                        while off < dlen {
+                            let u = std.bytes.load_u16_le(rv.data.view_of(), off)
+                            off += 2u64
+                            if u == 0u16 { break }
+                            units.push(u)
+                        }
+                        if units_to_str_strict(units.view_of()) is .Some(name) {
+                            let trimmed = name.trim()
+                            if !trimmed.is_empty() && checked_name_str(trimmed, NAMETYPE_DOMAIN).is_ok() {
+                                push_unique_name(mut out, trimmed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        NetApi32CoreHost.reg_close(hkey)
+    }
+    set_err(saved)
+    out
+}
+
+priv fn collect_server_transports_for_browse(
+    state: NetApi32CoreState,
+) -> Vec<TransportServerRow> needs { NetApi32CoreHost } {
+    let out: Vec<TransportServerRow> = Vec.with_capacity(state.server_transports.len())
+    let wg = current_workgroup(state)
+    let host = host_computer_name()
+    for i in 0u64..state.server_transports.len() {
+        let tname = state.server_transports[i].transport_name.clone()
+        let dom = if state.server_transports[i].domain.is_empty() {
+            wg.clone()
+        } else {
+            state.server_transports[i].domain.clone()
+        }
+        let sname = if state.server_transports[i].transport_address.len() > 0u64
+            && state.server_transports[i].transport_address.len() <= 256u64
+        {
+            decode_netbios_server_name(state.server_transports[i].transport_address.view_of())
+        } else {
+            host.clone()
+        }
+        if !tname.is_empty() && !sname.is_empty() {
+            out.push(TransportServerRow { transport: tname, server_name: sname, domain: dom })
+        }
+    }
+    out
+}
+
+priv fn pack_server_entries(
+    mut state: NetApi32CoreState,
+    entries: [BrowseEntry],
+    level: u32,
+    prefmaxlen: u32,
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+    start: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if start >= entries.len() {
+        let _ = guest_write_u64(buf_va, 0u64)
+        let _ = guest_write_u32(entries_va, 0u32)
+        let _ = guest_write_u32(total_va, 0u32)
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let fixed: u64 = if level == 100u32 { 16u64 } else if level == 101u32 { 40u64 } else { return ERROR_INVALID_LEVEL }
+    let limit = if prefmaxlen == MAX_PREFERRED_LENGTH { std.u64.MAX } else { prefmaxlen.to_u64() }
+    let used: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..entries.len() {
+        let .Some(c1) = checked_add(fixed, wstr_bytes(entries[i].name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let cost = if level == 101u32 {
+            let .Some(c2) = checked_add(c1, wstr_bytes(entries[i].comment)) else { return ERROR_NOT_ENOUGH_MEMORY }
+            c2
+        } else {
+            c1
+        }
+        let .Some(next) = checked_add(used, cost) else { return ERROR_NOT_ENOUGH_MEMORY }
+        if next > limit { break }
+        used = next
+        count += 1u64
+    }
+    let remaining = low_u32(entries.len() - start)
+    if count == 0u64 {
+        let _ = guest_write_u64(buf_va, 0u64)
+        let _ = guest_write_u32(entries_va, 0u32)
+        let _ = guest_write_u32(total_va, remaining)
+        return NERR_BUF_TOO_SMALL
+    }
+    let .Some(hdr) = checked_mul(fixed, count) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let p = match NetBufPacker.alloc(mut state, used, hdr) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    for i in 0u64..count {
+        let r = start + i
+        let off = i * fixed
+        let nm = p.push_wstr(entries[r].name)
+        p.w_u32(off, PLATFORM_ID_NT)
+        p.w_u64(off + 8u64, nm)
+        if level == 101u32 {
+            let cm = p.push_wstr(entries[r].comment)
+            p.w_u32(off + 16u64, WIN_VER_MAJOR)
+            p.w_u32(off + 20u64, WIN_VER_MINOR)
+            p.w_u32(off + 24u64, entries[r].sv_type)
+            p.w_u64(off + 32u64, cm)
+        }
+    }
+    let status = p.publish(mut state, buf_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, remaining)
+    let more = start + count < entries.len()
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_i_browser_query_other_domains(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) || !mem_writable(entries_va, 4u64) || !mem_writable(total_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    if local_request(server_va) is .Err(e) { return e }
+    let domains = collect_other_domains(state)
+    ensure_browser_stats(mut state)
+    state.browser_stats.number_of_other_enumerations = sat_inc_u32(state.browser_stats.number_of_other_enumerations)
+    if domains.len() == 0u64 { return NERR_SUCCESS }
+    let entries: Vec<BrowseEntry> = Vec.with_capacity(domains.len())
+    for i in 0u64..domains.len() {
+        entries.push(BrowseEntry { name: domains[i].clone(), sv_type: SV_TYPE_DOMAIN_ENUM, comment: "" })
+    }
+    pack_server_entries(mut state, entries.view_of(), 100u32, MAX_PREFERRED_LENGTH, buf_va, entries_va, total_va, 0u64, 0u64)
+}
+
+pub fn api_i_browser_server_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    transport_va: u64,
+    client_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    server_type: u32,
+    domain_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if level != 100u32 && level != 101u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let transport_filter: str = if transport_va == 0u64 {
+        ""
+    } else {
+        let .Ok(t) = read_storage_wide(transport_va) else { return ERROR_INVALID_PARAMETER }
+        if win32_rt_base.utf16_code_unit_len(t) > 260u64 || has_control_chars(t) {
+            return ERROR_INVALID_PARAMETER
+        }
+        t
+    }
+    if client_va != 0u64 {
+        let .Ok(c) = read_storage_wide(client_va) else { return ERROR_INVALID_PARAMETER }
+        if win32_rt_base.utf16_code_unit_len(c) > 260u64 || has_control_chars(c) {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let domain_filter: str = if domain_va == 0u64 {
+        ""
+    } else {
+        let .Ok(d) = read_storage_wide(domain_va) else { return ERROR_INVALID_PARAMETER }
+        if !d.is_empty() {
+            if checked_name_str(d, NAMETYPE_DOMAIN) is .Err(e) { return e }
+        }
+        d
+    }
+    if server_type == 0u32 { return ERROR_INVALID_PARAMETER }
+    let is_domain_enum = (server_type & SV_TYPE_DOMAIN_ENUM) != 0u32 && server_type != SV_TYPE_ALL
+    if is_domain_enum {
+        if (server_type & ~(SV_TYPE_DOMAIN_ENUM | SV_TYPE_LOCAL_LIST_ONLY)) != 0u32 {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !domain_filter.is_empty() { return ERROR_INVALID_PARAMETER }
+    }
+    let transports = collect_server_transports_for_browse(state)
+    if !transport_filter.is_empty() {
+        let has_t = for i in 0u64..transports.len() {
+            if eq_wupper(transports[i].transport, transport_filter) { break true }
+        } else { false }
+        if !has_t { return NERR_NET_NAME_NOT_FOUND }
+    }
+    let entries: Vec<BrowseEntry> = Vec.new()
+    let local_wg = current_workgroup(state)
+    let local_host = host_computer_name()
+    ensure_browser_stats(mut state)
+    if is_domain_enum {
+        state.browser_stats.number_of_domain_enumerations = sat_inc_u32(state.browser_stats.number_of_domain_enumerations)
+        if transport_filter.is_empty() {
+            push_unique_browse_entry(mut entries, local_wg, SV_TYPE_DOMAIN_ENUM, local_host)
+            let emus = NetApi32CoreHost.query_emulated_domains()
+            for i in 0u64..emus.len() {
+                push_unique_browse_entry(mut entries, emus[i].domain, SV_TYPE_DOMAIN_ENUM, emus[i].server)
+            }
+            for i in 0u64..transports.len() {
+                push_unique_browse_entry(mut entries, transports[i].domain, SV_TYPE_DOMAIN_ENUM, transports[i].server_name)
+            }
+            let others = collect_other_domains(state)
+            for i in 0u64..others.len() {
+                push_unique_browse_entry(mut entries, others[i], SV_TYPE_DOMAIN_ENUM, "")
+            }
+        } else {
+            for i in 0u64..transports.len() {
+                if eq_wupper(transports[i].transport, transport_filter) {
+                    push_unique_browse_entry(mut entries, transports[i].domain, SV_TYPE_DOMAIN_ENUM, transports[i].server_name)
+                }
+            }
+        }
+    } else {
+        state.browser_stats.number_of_server_enumerations = sat_inc_u32(state.browser_stats.number_of_server_enumerations)
+        let target_domain = if domain_filter.is_empty() { local_wg.clone() } else { domain_filter }
+        let primary_bits = combined_server_type_bits()
+        let legacy_bits = NetApi32CoreHost.legacy_server_service_bits()
+        let hidden = state.server_cfg.hidden
+        let comment = state.server_cfg.comment.clone()
+        if hidden == 0i32 && eq_wupper(local_wg, target_domain) {
+            let include_local = if transport_filter.is_empty() {
+                true
+            } else {
+                for i in 0u64..transports.len() {
+                    if eq_wupper(transports[i].transport, transport_filter)
+                        && eq_wupper(transports[i].server_name, local_host)
+                    {
+                        break true
+                    }
+                } else { false }
+            }
+            if include_local {
+                push_unique_browse_entry(mut entries, local_host, primary_bits, comment)
+            }
+        }
+        if transport_filter.is_empty() {
+            let emus = NetApi32CoreHost.query_emulated_domains()
+            for i in 0u64..emus.len() {
+                if eq_wupper(emus[i].domain, target_domain) && !emus[i].server.is_empty() {
+                    let bits = SV_TYPE_SERVER | SV_TYPE_NT
+                    if (emus[i].role & BROWSER_ROLE_PDC) != 0u32 { bits |= SV_TYPE_DOMAIN_CTRL }
+                    if (emus[i].role & BROWSER_ROLE_BDC) != 0u32 { bits |= SV_TYPE_DOMAIN_BAKCTRL }
+                    push_unique_browse_entry(mut entries, emus[i].server, bits, "")
+                }
+            }
+            if eq_wupper(local_wg, target_domain) && hidden == 0i32 {
+                let aliases = NetApi32CoreHost.query_server_aliases()
+                for i in 0u64..aliases.len() {
+                    push_unique_browse_entry(mut entries, aliases[i], primary_bits, comment)
+                }
+            }
+        }
+        for i in 0u64..transports.len() {
+            if !transport_filter.is_empty() && !eq_wupper(transports[i].transport, transport_filter) {
+                continue
+            }
+            if eq_wupper(transports[i].domain, target_domain) {
+                let bits = if eq_wupper(transports[i].server_name, local_host) {
+                    primary_bits
+                } else {
+                    SV_TYPE_SERVER | SV_TYPE_NT | legacy_bits
+                }
+                push_unique_browse_entry(mut entries, transports[i].server_name, bits, "")
+            }
+        }
+        let mask = if server_type == SV_TYPE_ALL { std.u32.MAX } else { server_type & ~SV_TYPE_LOCAL_LIST_ONLY }
+        let filtered: Vec<BrowseEntry> = Vec.new()
+        for i in 0u64..entries.len() {
+            if (entries[i].sv_type & mask) != 0u32 {
+                filtered.push(BrowseEntry {
+                    name: entries[i].name.clone()
+                    sv_type: entries[i].sv_type
+                    comment: entries[i].comment.clone()
+                })
+            }
+        }
+        entries = move filtered
+    }
+    pack_server_entries(mut state, entries.view_of(), level, prefmaxlen, buf_va, entries_va, total_va, resume_va, start)
+}
+
+pub fn api_i_browser_query_statistics(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    stats_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(stats_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(stats_va, 0u64)
+    if local_request(server_va) is .Err(e) { return e }
+    ensure_browser_stats(mut state)
+    let s = state.browser_stats
+    let p = match NetBufPacker.alloc(mut state, 96u64, 96u64) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    p.w_i64(0u64, s.statistics_start_time)
+    p.w_i64(8u64, s.number_of_server_announcements)
+    p.w_i64(16u64, s.number_of_domain_announcements)
+    p.w_u32(24u64, s.number_of_election_packets)
+    p.w_u32(28u64, s.number_of_mailslot_writes)
+    p.w_u32(32u64, s.number_of_get_browser_server_list_requests)
+    p.w_u32(36u64, s.number_of_server_enumerations)
+    p.w_u32(40u64, s.number_of_domain_enumerations)
+    p.w_u32(44u64, s.number_of_other_enumerations)
+    p.w_u32(48u64, s.number_of_missed_server_announcements)
+    p.w_u32(52u64, s.number_of_missed_mailslot_datagrams)
+    p.w_u32(56u64, s.number_of_missed_get_browser_server_list_requests)
+    p.w_u32(60u64, s.number_of_failed_server_announce_allocations)
+    p.w_u32(64u64, s.number_of_failed_mailslot_allocations)
+    p.w_u32(68u64, s.number_of_failed_mailslot_receives)
+    p.w_u32(72u64, s.number_of_failed_mailslot_writes)
+    p.w_u32(76u64, s.number_of_failed_mailslot_opens)
+    p.w_u32(80u64, s.number_of_duplicate_master_announcements)
+    p.w_i64(88u64, s.number_of_illegal_datagrams)
+    p.publish(mut state, stats_va)
+}
+
+pub fn api_i_browser_reset_statistics(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    if !NetApi32CoreHost.is_server_operator() { return ERROR_ACCESS_DENIED }
+    state.browser_stats = BrowserStatistics.default()
+    state.browser_stats.statistics_start_time = NetApi32CoreHost.now_filetime().cast_signed()
+    state.browser_stats_inited = true
+    NERR_SUCCESS
+}
+
+pub fn api_net_browser_statistics_get(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if level != 100u32 && level != 101u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    ensure_browser_stats(mut state)
+    let s = state.browser_stats
+    let bytes: u64 = if level == 100u32 { 48u64 } else { 88u64 }
+    let p = match NetBufPacker.alloc(mut state, bytes, bytes) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    p.w_i64(0u64, s.statistics_start_time)
+    p.w_i64(8u64, s.number_of_server_announcements)
+    p.w_i64(16u64, s.number_of_domain_announcements)
+    p.w_u32(24u64, s.number_of_election_packets)
+    p.w_u32(28u64, s.number_of_mailslot_writes)
+    p.w_u32(32u64, s.number_of_get_browser_server_list_requests)
+    p.w_i64(40u64, s.number_of_illegal_datagrams)
+    if level == 101u32 {
+        p.w_u32(48u64, s.number_of_missed_server_announcements)
+        p.w_u32(52u64, s.number_of_missed_mailslot_datagrams)
+        p.w_u32(56u64, s.number_of_missed_get_browser_server_list_requests)
+        p.w_u32(60u64, s.number_of_failed_server_announce_allocations)
+        p.w_u32(64u64, s.number_of_failed_mailslot_allocations)
+        p.w_u32(68u64, s.number_of_failed_mailslot_receives)
+        p.w_u32(72u64, s.number_of_failed_mailslot_writes)
+        p.w_u32(76u64, s.number_of_failed_mailslot_opens)
+        p.w_u32(80u64, s.number_of_duplicate_master_announcements)
+    }
+    p.publish(mut state, buf_va)
+}
+
+/// Internal helper shared with `NetStatisticsGet` (and `pub` for W5 `srvcli`).
+pub fn net_server_statistics_get(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    options: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    if options != 0u32 { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    if !NetApi32CoreHost.is_server_operator() { return ERROR_ACCESS_DENIED }
+    let .Some(run) = NetApi32CoreHost.guest_server_run(false) else {
+        return NERR_SERVER_NOT_STARTED
+    }
+    if has_active_share_uses(state) { return ERROR_NOT_SUPPORTED }
+    let p = match NetBufPacker.alloc(mut state, 68u64, 68u64) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    p.w_u32(0u64, run.start_secs)
+    p.w_u32(32u64, run.permission_errors)
+    p.publish(mut state, buf_va)
+}

@@ -1,0 +1,1494 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs (Wine 11.23 / 12.0-rc2
+// dlls/netapi32/{netapi32.c,netapi32.spec,tests/apibuf.c,tests/access.c,tests/ds.c},
+// dlls/netutils/{main.c,netutils.spec}, include/{lmaccess,lmshare,lmerr}.h).
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`NetApi32CoreState`), dispatch band constants (Wave W4 slot
+/// `0x5B`), Win32/NetAPI constants, Win64 argument reader, owned `NetBufPacker`,
+/// unaligned-safe (`align 1`) guest-memory/string helpers, and shared SID and
+/// server-name validation helpers for `win32_netapi32_core`.
+///
+/// All mutable state lives inside caller-owned `NetApi32CoreState` with an
+/// idempotent `.destroy()` / `.destroy_with_host()`. Zero new TLS or global
+/// slots are used, and zero `*_TAG: u64` top-byte constants are defined.
+namespace win32_netapi32_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const NETAPI32_DLL: str = "netapi32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W4 slot `0x5B`, 16 MiB band
+/// `[0xFFFF_4000_5B00_0000, 0xFFFF_4000_5C00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5B00_0000u64
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `netapi32.dll` exports registered by this package (`164`).
+pub const EXPORT_COUNT: u64 = 164u64
+/// Exclusive upper bound of the default synthetic dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports (`0`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+pub const DEFAULT_COMPUTER_NAME: str = "WORKSTATION"
+pub const DEFAULT_WORKGROUP: str = "WORKGROUP"
+pub const DEFAULT_LANROOT: str = "C:\\Windows"
+pub const DEFAULT_USERPATH: str = "C:\\Users"
+pub const WIN_VER_MAJOR: u32 = 10u32
+pub const WIN_VER_MINOR: u32 = 0u32
+pub const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000u64
+pub const SYSTEM_TIME_INCREMENT: u32 = 156_250u32
+
+// Monotonic 0x00 top-byte local handle base for `NetpOpenConfigData`.
+priv const CONFIG_HANDLE_BASE: u64 = 0x0000_4E43_0000_0001u64
+priv const CONFIG_HANDLE_STEP: u64 = 4u64
+priv const MAX_CONFIG_HANDLE_ID: u32 = 0x3FFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// NetAPI / Win32 / NTSTATUS / HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const NERR_SUCCESS: u32 = 0u32
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_REM_NOT_LIST: u32 = 51u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_BAD_NET_NAME: u32 = 67u32
+pub const ERROR_INVALID_PASSWORD: u32 = 86u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_INVALID_LEVEL: u32 = 124u32
+pub const ERROR_NOT_LOCKED: u32 = 158u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066u32
+pub const ERROR_INVALID_COMPUTERNAME: u32 = 1210u32
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERROR_NO_LOGON_SERVERS: u32 = 1311u32
+pub const ERROR_PASSWORD_RESTRICTION: u32 = 1325u32
+pub const ERROR_NONE_MAPPED: u32 = 1332u32
+pub const ERROR_INVALID_SID: u32 = 1337u32
+pub const ERROR_NO_SUCH_DOMAIN: u32 = 1355u32
+pub const ERROR_NO_SUCH_ALIAS: u32 = 1376u32
+pub const ERROR_MEMBER_NOT_IN_ALIAS: u32 = 1377u32
+pub const ERROR_MEMBER_IN_ALIAS: u32 = 1378u32
+pub const ERROR_ALIAS_EXISTS: u32 = 1379u32
+pub const ERROR_NO_SUCH_MEMBER: u32 = 1387u32
+pub const ERROR_INVALID_MEMBER: u32 = 1388u32
+pub const ERROR_NO_BROWSER_SERVERS_FOUND: u32 = 6118u32
+pub const DNS_ERROR_NON_RFC_NAME: u32 = 9556u32
+pub const DNS_ERROR_INVALID_NAME_CHAR: u32 = 9560u32
+pub const RPC_E_REMOTE_DISABLED: u32 = 0x8001_011Cu32
+
+pub const NERR_BASE: u32 = 2100u32
+pub const NERR_NO_NETWORK_RESOURCE: u32 = 2105u32
+pub const NERR_SERVER_NOT_STARTED: u32 = 2114u32
+pub const NERR_UNKNOWN_DEV_DIR: u32 = 2116u32
+pub const NERR_DUPLICATE_SHARE: u32 = 2118u32
+pub const NERR_BUF_TOO_SMALL: u32 = 2123u32
+pub const NERR_NETWORK_ERROR: u32 = 2136u32
+pub const NERR_WKSTA_NOT_STARTED: u32 = 2138u32
+pub const NERR_INTERNAL_ERROR: u32 = 2140u32
+pub const NERR_CFG_COMP_NOT_FOUND: u32 = 2146u32
+pub const NERR_CFG_PARAM_NOT_FOUND: u32 = 2147u32
+pub const NERR_SERVICE_NOT_INSTALLED: u32 = 2184u32
+pub const NERR_BAD_SERVICE_NAME: u32 = 2185u32
+pub const NERR_BAD_USERNAME: u32 = 2202u32
+pub const NERR_GROUP_NOT_FOUND: u32 = 2220u32
+pub const NERR_USER_NOT_FOUND: u32 = 2221u32
+pub const NERR_GROUP_EXISTS: u32 = 2223u32
+pub const NERR_USER_EXISTS: u32 = 2224u32
+pub const NERR_SPE_GROUP_OP: u32 = 2234u32
+pub const NERR_USER_IN_GROUP: u32 = 2236u32
+pub const NERR_USER_NOT_IN_GROUP: u32 = 2237u32
+pub const NERR_PASSWORD_TOO_SHORT: u32 = 2245u32
+pub const NERR_LAST_ADMIN: u32 = 2252u32
+pub const NERR_USE_NOT_FOUND: u32 = 2250u32
+pub const NERR_BAD_ASG_TYPE: u32 = 2251u32
+pub const NERR_NAME_NOT_FOUND: u32 = 2273u32
+pub const NERR_ALREADY_EXISTS: u32 = 2276u32
+pub const NERR_TOO_MANY_NAMES: u32 = 2277u32
+pub const NERR_DEL_COMPUTER_NAME: u32 = 2278u32
+pub const NERR_NOT_LOCAL_NAME: u32 = 2285u32
+pub const NERR_DUPLICATE_NAME: u32 = 2297u32
+pub const NERR_DELETE_LATER: u32 = 2298u32
+pub const NERR_NET_NAME_NOT_FOUND: u32 = 2310u32
+pub const NERR_DEVICE_NOT_SHARED: u32 = 2311u32
+pub const NERR_CLIENT_NAME_NOT_FOUND: u32 = 2312u32
+pub const NERR_INVALID_COMPUTER: u32 = 2351u32
+pub const NERR_TOO_MANY_ENTRIES: u32 = 2362u32
+pub const NERR_DC_NOT_FOUND: u32 = 2453u32
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32.cast_signed()
+pub const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32.cast_signed()
+pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32.cast_signed()
+pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32.cast_signed()
+pub const STATUS_NO_MEMORY: i32 = 0xC000_0017u32.cast_signed()
+pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32.cast_signed()
+pub const STATUS_INVALID_SID: i32 = 0xC000_0078u32.cast_signed()
+pub const STATUS_NO_TOKEN: i32 = 0xC000_007Cu32.cast_signed()
+pub const STATUS_ALLOTTED_SPACE_EXCEEDED: i32 = 0xC000_0099u32.cast_signed()
+pub const STATUS_INVALID_COMPUTER_NAME: i32 = 0xC000_0122u32.cast_signed()
+
+pub const S_OK_I32: i32 = 0i32
+pub const E_INVALIDARG_I32: i32 = 0x8007_0057u32.cast_signed()
+
+pub const MAX_PREFERRED_LENGTH: u32 = 0xFFFF_FFFFu32
+pub const PLATFORM_ID_NT: u32 = 500u32
+pub const LM20_UNLEN: u64 = 20u64
+pub const PWLEN: u64 = 256u64
+pub const MAXCOMMENTSZ: u64 = 256u64
+
+pub const USER_PRIV_GUEST: u32 = 0u32
+pub const USER_PRIV_USER: u32 = 1u32
+pub const USER_PRIV_ADMIN: u32 = 2u32
+
+pub const UF_SCRIPT: u32 = 0x0000_0001u32
+pub const UF_ACCOUNTDISABLE: u32 = 0x0000_0002u32
+pub const UF_NORMAL_ACCOUNT: u32 = 0x0000_0200u32
+pub const UF_WORKSTATION_TRUST_ACCOUNT: u32 = 0x0000_1000u32
+pub const UF_SERVER_TRUST_ACCOUNT: u32 = 0x0000_2000u32
+pub const UF_DONT_EXPIRE_PASSWD: u32 = 0x0001_0000u32
+
+pub const SAM_USER_ACCOUNT_DISABLED: u32 = 0x0000_0001u32
+pub const SAM_USER_NORMAL_ACCOUNT: u32 = 0x0000_0010u32
+pub const SAM_USER_WORKSTATION_TRUST_ACCOUNT: u32 = 0x0000_0080u32
+pub const SAM_USER_SERVER_TRUST_ACCOUNT: u32 = 0x0000_0100u32
+pub const SAM_USER_DONT_EXPIRE_PASSWORD: u32 = 0x0000_0200u32
+pub const SID_TYPE_USER: u32 = 1u32
+pub const DOMAIN_USER_RID_GUEST: u32 = 501u32
+pub const DOMAIN_GROUP_RID_USERS: u32 = 513u32
+pub const DOMAIN_ALIAS_RID_ADMINS: u32 = 544u32
+pub const GROUP_ATTRIBUTES: u32 = 0x07u32
+
+pub const SV_TYPE_WORKSTATION: u32 = 0x0000_0001u32
+pub const SV_TYPE_SERVER: u32 = 0x0000_0002u32
+pub const SV_TYPE_DOMAIN_CTRL: u32 = 0x0000_0008u32
+pub const SV_TYPE_DOMAIN_BAKCTRL: u32 = 0x0000_0010u32
+pub const SV_TYPE_NT: u32 = 0x0000_1000u32
+pub const SV_TYPE_LOCAL_LIST_ONLY: u32 = 0x4000_0000u32
+pub const SV_TYPE_DOMAIN_ENUM: u32 = 0x8000_0000u32
+pub const SV_TYPE_ALL: u32 = 0xFFFF_FFFFu32
+
+pub const STYPE_DISKTREE: u32 = 0u32
+pub const STYPE_IPC: u32 = 3u32
+pub const STYPE_CLUSTER_BITS: u32 = 0x0E00_0000u32
+pub const STYPE_TEMPORARY: u32 = 0x4000_0000u32
+pub const STYPE_SPECIAL: u32 = 0x8000_0000u32
+pub const SHI_USES_UNLIMITED: u32 = 0xFFFF_FFFFu32
+
+pub const NAMETYPE_USER: u32 = 1u32
+pub const NAMETYPE_GROUP: u32 = 3u32
+pub const NAMETYPE_COMPUTER: u32 = 4u32
+pub const NAMETYPE_EVENT: u32 = 5u32
+pub const NAMETYPE_DOMAIN: u32 = 6u32
+pub const NAMETYPE_SERVICE: u32 = 7u32
+pub const NAMETYPE_NET: u32 = 8u32
+pub const NAMETYPE_SHARE: u32 = 9u32
+pub const NAMETYPE_MESSAGE: u32 = 10u32
+pub const NAMETYPE_MESSAGEDEST: u32 = 11u32
+pub const NAME_LM2: u32 = 0x8000_0000u32
+pub const NAME_ALREADY_CANONICAL: u32 = 1u32
+
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// Public ABI types
+// ---------------------------------------------------------------------------
+
+/// Data export descriptor (this package exports `0` `DataPtr` symbols).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Alias matching `HostCall` convention (`Win64Args.from_host_call`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return 0u64 }
+    let .Ok(off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(a.rsp, off)) else { return 0u64 }
+    guest_read_u64(addr) ?? 0u64
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` registers, `4+` stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+/// Read zero-based Win64 argument `index` truncated to `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read zero-based Win64 argument `index` truncated to `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records (strictly owned inside `NetApi32CoreState`)
+// ---------------------------------------------------------------------------
+
+pub struct UserRecord {
+    pub name: str
+    pub password: str
+    pub full_name: str
+    pub comment: str
+    pub usr_comment: str
+    pub home_dir: str
+    pub script_path: str
+    pub profile: str
+    pub home_drive: str
+    pub priv_level: u32
+    pub flags: u32
+    pub password_age: u32
+    pub rid: u32
+    pub primary_group: u32
+    pub groups: Vec<u32>
+}
+
+pub struct LocalGroupRecord {
+    pub name: str
+    pub comment: str
+    pub members: Vec<u32>
+}
+
+pub struct ShareRecord {
+    pub guest_created: bool
+    pub persistent: bool
+    pub netname: str
+    pub share_type: u32
+    pub remark: str
+    pub max_uses: u32
+    pub current_uses: u32
+    pub path: str
+}
+
+pub struct ServerConfig {
+    pub comment: str
+    pub users: u32
+    pub disc: i32
+    pub hidden: i32
+    pub announce: u32
+    pub anndelta: u32
+    pub userpath: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct WkstaConfig {
+    pub keep: u32
+    pub commands: u32
+    pub timeout: u32
+    pub dormant: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct UserModals {
+    pub min_passwd_len: u32
+    pub max_passwd_age: u32
+    pub min_passwd_age: u32
+    pub force_logoff: u32
+    pub password_hist_len: u32
+    pub lockout_duration: u32
+    pub lockout_observation_window: u32
+    pub lockout_threshold: u32
+}
+
+@derive(Default, Eq, Show)
+pub struct BrowserStatistics {
+    pub statistics_start_time: i64 = 0i64
+    pub number_of_server_announcements: i64 = 0i64
+    pub number_of_domain_announcements: i64 = 0i64
+    pub number_of_election_packets: u32 = 0u32
+    pub number_of_mailslot_writes: u32 = 0u32
+    pub number_of_get_browser_server_list_requests: u32 = 0u32
+    pub number_of_server_enumerations: u32 = 0u32
+    pub number_of_domain_enumerations: u32 = 0u32
+    pub number_of_other_enumerations: u32 = 0u32
+    pub number_of_missed_server_announcements: u32 = 0u32
+    pub number_of_missed_mailslot_datagrams: u32 = 0u32
+    pub number_of_missed_get_browser_server_list_requests: u32 = 0u32
+    pub number_of_failed_server_announce_allocations: u32 = 0u32
+    pub number_of_failed_mailslot_allocations: u32 = 0u32
+    pub number_of_failed_mailslot_receives: u32 = 0u32
+    pub number_of_failed_mailslot_writes: u32 = 0u32
+    pub number_of_failed_mailslot_opens: u32 = 0u32
+    pub number_of_duplicate_master_announcements: u32 = 0u32
+    pub number_of_illegal_datagrams: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConfigSection {
+    pub hkey: u64
+    pub read_only: bool
+}
+
+pub struct ReplConfig {
+    pub role: u32
+    pub exportpath: str
+    pub exportlist: str
+    pub importpath: str
+    pub importlist: str
+    pub logonusername: str
+    pub interval: u32
+    pub pulse: u32
+    pub guardtime: u32
+    pub random: u32
+}
+
+pub struct ExportDirRecord {
+    pub dirname: str
+    pub integrity: u32
+    pub extent: u32
+    pub lockcount: u32
+    pub locktime: u32
+}
+
+pub struct ImportDirRecord {
+    pub dirname: str
+    pub lockcount: u32
+    pub locktime: u32
+}
+
+pub struct ServerTransportRecord {
+    pub transport_name: str
+    pub transport_address: Vec<u8>
+    pub network_address: str
+    pub domain: str
+}
+
+pub struct WkstaTransportRecord {
+    pub quality_of_service: u32
+    pub transport_name: str
+    pub transport_address: str
+    pub wan_ish: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrivFrame {
+    pub frame_id: u64
+    pub installed_self: bool
+}
+
+priv fn default_shares() -> Vec<ShareRecord> {
+    let out: Vec<ShareRecord> = Vec.with_capacity(2u64)
+    out.push(ShareRecord {
+        guest_created: false
+        persistent: false
+        netname: r"IPC$"
+        share_type: STYPE_IPC | STYPE_SPECIAL
+        remark: "Remote IPC"
+        max_uses: SHI_USES_UNLIMITED
+        current_uses: 0u32
+        path: ""
+    })
+    out.push(ShareRecord {
+        guest_created: false
+        persistent: false
+        netname: r"C$"
+        share_type: STYPE_DISKTREE | STYPE_SPECIAL
+        remark: "Default share"
+        max_uses: SHI_USES_UNLIMITED
+        current_uses: 0u32
+        path: "C:\\"
+    })
+    out
+}
+
+priv fn default_server_cfg() -> ServerConfig {
+    ServerConfig {
+        comment: ""
+        users: 20u32
+        disc: 15i32
+        hidden: 0i32
+        announce: 240u32
+        anndelta: 3000u32
+        userpath: DEFAULT_USERPATH
+    }
+}
+
+priv fn default_wksta_cfg() -> WkstaConfig {
+    WkstaConfig { keep: 600u32, commands: 50u32, timeout: 60u32, dormant: 1023u32 }
+}
+
+priv fn default_user_modals() -> UserModals {
+    UserModals {
+        min_passwd_len: 0u32
+        max_passwd_age: 42u32 * 86_400u32
+        min_passwd_age: 0u32
+        force_logoff: 0xFFFF_FFFFu32
+        password_hist_len: 0u32
+        lockout_duration: 1800u32
+        lockout_observation_window: 1800u32
+        lockout_threshold: 0u32
+    }
+}
+
+priv fn default_repl_cfg() -> ReplConfig {
+    ReplConfig {
+        role: 2u32
+        exportpath: "C:\\Windows\\System32\\Repl\\Export"
+        exportlist: ""
+        importpath: "C:\\Windows\\System32\\Repl\\Import"
+        importlist: ""
+        logonusername: ""
+        interval: 5u32
+        pulse: 3u32
+        guardtime: 2u32
+        random: 60u32
+    }
+}
+
+/// Owned, global-free subsystem state for `win32_netapi32_core`.
+pub struct NetApi32CoreState {
+    pub destroyed: bool
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub local_ptrs: Set<u64>
+    pub workgroup_override: Option<str>
+    pub next_user_rid: u32
+    pub added_users: Vec<UserRecord>
+    pub added_groups: Vec<LocalGroupRecord>
+    pub shares: Vec<ShareRecord>
+    pub server_cfg: ServerConfig
+    pub wksta_cfg: WkstaConfig
+    pub oth_domains: str
+    pub user_modals: UserModals
+    pub browser_stats: BrowserStatistics
+    pub browser_stats_inited: bool
+    pub message_names: Vec<str>
+    pub next_config_id: u32
+    pub config_sections: Map<u64, ConfigSection>
+    pub repl_cfg: ReplConfig
+    pub repl_export_dirs: Vec<ExportDirRecord>
+    pub repl_import_dirs: Vec<ImportDirRecord>
+    pub server_transports: Vec<ServerTransportRecord>
+    pub wksta_transports: Vec<WkstaTransportRecord>
+    pub privilege_frames: Map<u64, Vec<PrivFrame>>
+}
+
+/// Construct a fresh `NetApi32CoreState` with standard default shares and configs.
+pub fn NetApi32CoreState.new() -> NetApi32CoreState {
+    NetApi32CoreState {
+        destroyed: false
+        heap: .None
+        local_ptrs: Set.new()
+        workgroup_override: .None
+        next_user_rid: 0x4000_0000u32
+        added_users: Vec.new()
+        added_groups: Vec.new()
+        shares: default_shares()
+        server_cfg: default_server_cfg()
+        wksta_cfg: default_wksta_cfg()
+        oth_domains: ""
+        user_modals: default_user_modals()
+        browser_stats: BrowserStatistics.default()
+        browser_stats_inited: false
+        message_names: Vec.new()
+        next_config_id: 0u32
+        config_sections: Map.new()
+        repl_cfg: default_repl_cfg()
+        repl_export_dirs: Vec.new()
+        repl_import_dirs: Vec.new()
+        server_transports: Vec.new()
+        wksta_transports: Vec.new()
+        privilege_frames: Map.new()
+    }
+}
+
+/// Release open host handles (registry config keys, privilege frames), destroy
+/// the lazy local `GuestHeap`, and mark `state` destroyed (idempotent).
+pub fn NetApi32CoreState.destroy_with_host(
+    mut state: NetApi32CoreState,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if state.destroyed { return }
+    let cfg_keys: Vec<u64> = Vec.new()
+    for k in state.config_sections.keys_view() {
+        cfg_keys.push(k)
+    }
+    for k in cfg_keys {
+        if state.config_sections.remove(k) is .Some(sec) {
+            NetApi32CoreHost.reg_close(sec.hkey)
+        }
+    }
+    let tids: Vec<u64> = Vec.new()
+    for tid in state.privilege_frames.keys_view() {
+        tids.push(tid)
+    }
+    for tid in tids {
+        if state.privilege_frames.remove(tid) is .Some(stack) {
+            while stack.try_pop() is .Some(fr) {
+                NetApi32CoreHost.release_thread_privileges(fr.frame_id, fr.installed_self)
+            }
+        }
+    }
+    state.destroy()
+}
+
+/// Release the lazy local `GuestHeap` and clear all owned tables (idempotent).
+pub fn NetApi32CoreState.destroy(
+    mut state: NetApi32CoreState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    let prev = std.mem.replace(mut state.heap, .None)
+    if move prev is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.local_ptrs = Set.new()
+    state.workgroup_override = .None
+    state.added_users.clear()
+    state.added_groups.clear()
+    state.shares.clear()
+    state.oth_domains = ""
+    state.message_names.clear()
+    state.config_sections = Map.new()
+    state.repl_export_dirs.clear()
+    state.repl_import_dirs.clear()
+    state.server_transports.clear()
+    state.wksta_transports.clear()
+    state.privilege_frames = Map.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has run.
+pub fn NetApi32CoreState.is_destroyed(state: NetApi32CoreState) -> bool {
+    state.destroyed
+}
+
+/// Allocate a local `NetpOpenConfigData` handle (`0x00` top byte).
+pub fn alloc_config_handle(mut state: NetApi32CoreState) -> Option<u64> {
+    if state.next_config_id >= MAX_CONFIG_HANDLE_ID { return .None }
+    let id = state.next_config_id
+    state.next_config_id += 1u32
+    .Some(CONFIG_HANDLE_BASE + id.to_u64() * CONFIG_HANDLE_STEP)
+}
+
+/// Update the workgroup override mirrored from sibling `workstation.rs` or host.
+pub fn set_workgroup_override(mut state: NetApi32CoreState, move name: Option<str>) {
+    state.workgroup_override = move name
+}
+
+/// Cross-slice helper for `port_runner` / `win32_system_misc`: release a buffer
+/// allocated from this package's fallback `GuestHeap`. Returns `true` if freed.
+pub fn try_free_buffer(
+    mut state: NetApi32CoreState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || !state.local_ptrs.contains(ptr) {
+        return false
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let .Some(h) = move prev else { return false }
+    let ok = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+    if ok {
+        let _ = state.local_ptrs.remove(ptr)
+    }
+    ok
+}
+
+priv fn local_heap_alloc(
+    mut state: NetApi32CoreState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let h = match move prev {
+        .Some(existing) => move existing
+        .None => match (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) {
+            .Ok(fresh) => move fresh
+            .Err(_) => return .None
+        }
+    }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let res = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)).ok()
+    state.heap = .Some(move h)
+    if res is .Some(p) {
+        let _ = state.local_ptrs.insert(p)
+        return .Some(p)
+    }
+    .None
+}
+
+/// Allocate `bytes` via `NetApi32CoreHost.netapi_alloc`, falling back to
+/// `state`'s lazy `GuestHeap` when the host hook is unwired (`.None`).
+pub fn netapi_alloc(
+    mut state: NetApi32CoreState,
+    bytes: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match NetApi32CoreHost.netapi_alloc(bytes) {
+        .Some(p) => if p == 0u64 { .Err(ERROR_NOT_ENOUGH_MEMORY) } else { .Ok(p) }
+        .None => match local_heap_alloc(mut state, bytes.to_u64()) {
+            .Some(p) => .Ok(p)
+            .None => .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+}
+
+/// Free a buffer via `state`'s fallback heap or `NetApi32CoreHost.netapi_free`.
+pub fn netapi_free(
+    mut state: NetApi32CoreState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if ptr == 0u64 { return }
+    if try_free_buffer(mut state, ptr) { return }
+    let _ = NetApi32CoreHost.netapi_free(ptr)
+}
+
+/// Allocate a `NetApiBuffer` containing `data` copied verbatim.
+pub fn alloc_bytes_buf(
+    mut state: NetApi32CoreState,
+    data: [u8],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if data.len() > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let base = netapi_alloc(mut state, low_u32(data.len()))?
+    if data.len() > 0u64 && !guest_write_exact(base, data) {
+        netapi_free(mut state, base)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    .Ok(base)
+}
+
+/// Allocate a NUL-terminated UTF-16LE string buffer and store its VA into `out_va`.
+pub fn allocate_name(
+    mut state: NetApi32CoreState,
+    value: str,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(value)
+    match alloc_bytes_buf(mut state, enc.view_of()) {
+        .Ok(ptr) => {
+            let _ = guest_write_u64(out_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-allocation NetAPI struct + trailing payload packer (`NetBufPacker`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NetBufPacker {
+    pub base: u64
+    pub capacity: u64
+    pub cursor: Option<u64>
+}
+
+pub fn NetBufPacker.alloc(
+    mut state: NetApi32CoreState,
+    total_bytes: u64,
+    header_bytes: u64,
+) -> Result<NetBufPacker, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if header_bytes > total_bytes { return .Err(ERROR_INVALID_PARAMETER) }
+    if total_bytes > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let base = netapi_alloc(mut state, low_u32(total_bytes))?
+    if total_bytes > 0u64 {
+        port_guest_mem.GuestMemSys.zero(base, total_bytes)
+    }
+    .Ok(NetBufPacker { base, capacity: total_bytes, cursor: .Some(header_bytes) })
+}
+
+pub fn NetBufPacker.reserve(mut p: NetBufPacker, len: u64) -> Option<u64> {
+    let .Some(start) = p.cursor else { return .None }
+    let .Ok(end) = (try port_bytes.checked_add_u64(start, len)) else {
+        p.cursor = .None
+        return .None
+    }
+    if end > p.capacity {
+        p.cursor = .None
+        return .None
+    }
+    p.cursor = .Some(end)
+    .Some(p.base + start)
+}
+
+pub fn NetBufPacker.push_wstr(
+    mut p: NetBufPacker,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let .Some(ptr) = p.reserve(enc.len()) else { return 0u64 }
+    if !guest_write_exact(ptr, enc.view_of()) {
+        p.cursor = .None
+        return 0u64
+    }
+    ptr
+}
+
+pub fn NetBufPacker.push_bytes(
+    mut p: NetBufPacker,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = p.reserve(bytes.len()) else { return 0u64 }
+    if bytes.len() > 0u64 && !guest_write_exact(ptr, bytes) {
+        p.cursor = .None
+        return 0u64
+    }
+    ptr
+}
+
+pub fn NetBufPacker.w_u32(p: NetBufPacker, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u32(p.base + off, v)
+}
+
+pub fn NetBufPacker.w_i32(p: NetBufPacker, off: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u32(p.base + off, v.cast_unsigned())
+}
+
+pub fn NetBufPacker.w_u64(p: NetBufPacker, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(p.base + off, v)
+}
+
+pub fn NetBufPacker.w_i64(p: NetBufPacker, off: u64, v: i64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(p.base + off, v.cast_unsigned())
+}
+
+pub fn NetBufPacker.finish(
+    mut p: NetBufPacker,
+    mut state: NetApi32CoreState,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let ok = match p.cursor {
+        .Some(c) => c == p.capacity
+        .None => false
+    }
+    let ptr = p.base
+    p.base = 0u64
+    if !ok {
+        netapi_free(mut state, ptr)
+        return .Err(NERR_INTERNAL_ERROR)
+    }
+    .Ok(ptr)
+}
+
+pub fn NetBufPacker.publish(
+    mut p: NetBufPacker,
+    mut state: NetApi32CoreState,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match p.finish(mut state) {
+        .Ok(ptr) => {
+            let _ = guest_write_u64(out_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_write_u64(out_va, 0u64)
+            e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, error, and unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+pub fn get_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn set_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+pub fn mem_readable(addr: u64, len: u64) -> bool needs { NetApi32CoreHost } {
+    if len == 0u64 { return true }
+    checked_va_span(addr, len) && NetApi32CoreHost.check_memory(addr, len, false)
+}
+
+pub fn mem_writable(addr: u64, len: u64) -> bool needs { NetApi32CoreHost } {
+    if len == 0u64 { return true }
+    checked_va_span(addr, len) && NetApi32CoreHost.check_memory(addr, len, true)
+}
+
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 { return true }
+    if !checked_va_span(va, dst.len()) { return false }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !checked_va_span(va, src.len()) { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+pub fn guest_read_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 1] = [0u8; 1]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(buf[0])
+}
+
+pub fn guest_write_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 1] = [v]
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u16_le(buf, 0u64))
+}
+
+pub fn guest_write_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u32_le(buf, 0u64))
+}
+
+pub fn guest_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_bytes_vec(
+    va: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !checked_va_span(va, len) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.resize_u8(len, 0u8)
+    if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn guest_read_bytes_checked(
+    va: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !mem_readable(va, len) { return .None }
+    guest_read_bytes_vec(va, len)
+}
+
+/// Read up to `max_units` UTF-16LE code units stopping at `0` (excluding NUL).
+/// Matches `crate::strings::read_wide_units_z` (NULL returns empty; stops at `max_units`).
+pub fn read_wide_units_z(
+    va: u64,
+    max_units: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if va == 0u64 || max_units == 0u64 { return out }
+    for i in 0u64..max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { break }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, off)) else { break }
+        let .Some(u) = guest_read_u16(addr) else { break }
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    out
+}
+
+/// Read a NUL-terminated UTF-16LE string strictly with page-by-page readability probes.
+/// Returns `.Err(ERROR_NOACCESS)` on null/unreadable or `.Err(ERROR_INSUFFICIENT_BUFFER)` if
+/// no NUL is found within `max_units` units (inclusive of NUL when reading bytes).
+pub fn read_term_wide_units(
+    va: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u16> = Vec.new()
+    let last_page: u64 = std.u64.MAX
+    for i in 0u64..max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .Err(ERROR_NOACCESS) }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, off)) else { return .Err(ERROR_NOACCESS) }
+        let page = addr >> 12u64
+        if page != last_page || ((addr + 1u64) >> 12u64) != page {
+            if !mem_readable(addr, 2u64) { return .Err(ERROR_NOACCESS) }
+            last_page = page
+        }
+        let .Some(u) = guest_read_u16(addr) else { return .Err(ERROR_NOACCESS) }
+        if u == 0u16 { return .Ok(out) }
+        out.push(u)
+    }
+    .Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+/// Read a NUL-terminated byte string strictly with page-by-page readability probes.
+pub fn read_term_bytes(
+    va: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u8> = Vec.new()
+    let last_page: u64 = std.u64.MAX
+    for i in 0u64..max_bytes {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, i)) else { return .Err(ERROR_NOACCESS) }
+        let page = addr >> 12u64
+        if page != last_page {
+            if !mem_readable(addr, 1u64) { return .Err(ERROR_NOACCESS) }
+            last_page = page
+        }
+        let .Some(b) = guest_read_u8(addr) else { return .Err(ERROR_NOACCESS) }
+        if b == 0u8 { return .Ok(out) }
+        out.push(b)
+    }
+    .Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+/// Encode UTF-16 units to UTF-16LE bytes and decode strictly as UTF-8.
+pub fn units_to_str_strict(units: [u16]) -> Option<str> {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+/// Encode UTF-16 units to UTF-16LE bytes and decode lossily as UTF-8.
+pub fn units_to_str_lossy(units: [u16]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).unwrap_or("")
+}
+
+/// Read lossy UTF-16LE string up to `max_units` (NULL -> `""`).
+pub fn read_wide_z_lossy(
+    va: u64,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys } {
+    let units = read_wide_units_z(va, max_units)
+    units_to_str_lossy(units.view_of())
+}
+
+/// Read `mswsock::storage::string(ptr, true)`: NULL -> `Ok("")`, unreadable/unterminated -> `Err`,
+/// lossy UTF-16 decoding (matches `read_terminated_text`).
+pub fn read_storage_wide(
+    va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return .Ok("") }
+    let units = read_term_wide_units(va, DEFAULT_MAX_STR_LEN + 1u64)?
+    .Ok(units_to_str_lossy(units.view_of()))
+}
+
+/// Read `read_terminated_text(va, true, limit)` (NULL -> `Err(ERROR_NOACCESS)`).
+pub fn read_term_wide_text(
+    va: u64,
+    limit: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let units = read_term_wide_units(va, limit)?
+    .Ok(units_to_str_lossy(units.view_of()))
+}
+
+/// Write `units` plus a trailing `0u16` unaligned-safely at `va`.
+pub fn write_wide_units_z(
+    va: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    raw.push_u16_le(0u16)
+    guest_write_exact(va, raw.view_of())
+}
+
+pub fn wstr_bytes(s: str) -> u64 {
+    (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+}
+
+pub fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    win32_rt_base.ascii_eq_ignore_case(a, b)
+}
+
+pub fn compare_str_lex(a: str, b: str) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+}
+
+/// Compare two strings by single-code-unit BMP `wupper` ordering (matches `accounts::compare`).
+pub fn compare_wupper(a: str, b: str) -> Ordering {
+    let ua = win32_rt_base.utf8_to_utf16_units(a)
+    let ub = win32_rt_base.utf8_to_utf16_units(b)
+    let la = ua.len()
+    let lb = ub.len()
+    let n = if la < lb { la } else { lb }
+    for i in 0u64..n {
+        let ca = wupper(ua[i])
+        let cb = wupper(ub[i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+}
+
+pub fn eq_wupper(a: str, b: str) -> bool {
+    compare_wupper(a, b) == .Equal
+}
+
+pub fn compare_units(a: [u16], b: [u16]) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+}
+
+pub fn units_eq(a: [u16], b: [u16]) -> bool {
+    compare_units(a, b) == .Equal
+}
+
+pub fn has_control_chars(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 { return true }
+    }
+    false
+}
+
+pub fn contains_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+pub fn trim_end_backslashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 92u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+pub fn to_ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        b.push_byte(ascii_lower_u8(s.byte(i)))
+    }
+    (try b.to_str()).unwrap_or("")
+}
+
+pub fn to_wupper_str(s: str) -> str {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for u in mut units {
+        u = wupper(u)
+    }
+    units_to_str_lossy(units.view_of())
+}
+
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// SID, computer/workgroup, server-name, and parameter helpers
+// ---------------------------------------------------------------------------
+
+pub fn host_computer_name() -> str needs { NetApi32CoreHost } {
+    let cfg = NetApi32CoreHost.computer_name()
+    if !cfg.is_empty() { cfg } else { DEFAULT_COMPUTER_NAME }
+}
+
+pub fn current_workgroup(state: NetApi32CoreState) -> str needs { NetApi32CoreHost } {
+    match state.workgroup_override {
+        .Some(wg) => wg.clone()
+        .None => {
+            let h = NetApi32CoreHost.workgroup()
+            if !h.is_empty() { h } else { DEFAULT_WORKGROUP }
+        }
+    }
+}
+
+/// Build `S-1-5-21-1000-2000-3000-<rid>` (28 bytes).
+pub fn make_user_sid(rid: u32) -> [u8; 28] {
+    let sid: [u8; 28] = [0u8; 28]
+    sid[0] = 1u8
+    sid[1] = 5u8
+    sid[7] = 5u8
+    std.bytes.store_u32_le_slice(mut sid, 8u64, 21u32)
+    std.bytes.store_u32_le_slice(mut sid, 12u64, 1000u32)
+    std.bytes.store_u32_le_slice(mut sid, 16u64, 2000u32)
+    std.bytes.store_u32_le_slice(mut sid, 20u64, 3000u32)
+    std.bytes.store_u32_le_slice(mut sid, 24u64, rid)
+    sid
+}
+
+/// Build `S-1-5-21-1000-2000-3000-<rid>` as `Vec<u8>`.
+pub fn make_user_sid_vec(rid: u32) -> Vec<u8> {
+    let arr = make_user_sid(rid)
+    let out: Vec<u8> = Vec.with_capacity(28u64)
+    out.push_bytes(arr)
+    out
+}
+
+/// Build `S-1-5-21-1000-2000-3000` (24 bytes).
+pub fn make_domain_sid() -> [u8; 24] {
+    let sid: [u8; 24] = [0u8; 24]
+    sid[0] = 1u8
+    sid[1] = 4u8
+    sid[7] = 5u8
+    std.bytes.store_u32_le_slice(mut sid, 8u64, 21u32)
+    std.bytes.store_u32_le_slice(mut sid, 12u64, 1000u32)
+    std.bytes.store_u32_le_slice(mut sid, 16u64, 2000u32)
+    std.bytes.store_u32_le_slice(mut sid, 20u64, 3000u32)
+    sid
+}
+
+/// `BUILTIN` domain SID `S-1-5-32` (12 bytes).
+pub fn builtin_sid() -> [u8; 12] {
+    [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8]
+}
+
+pub fn local_server_name(input: str, local: str) -> Result<bool, u32> {
+    if input.is_empty() { return .Ok(true) }
+    if input.starts_with("\\") && !input.starts_with("\\\\") {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let bare = if input.starts_with("\\\\") { input[2u64..input.len()].clone() } else { input.clone() }
+    if bare.is_empty() || win32_rt_base.utf16_code_unit_len(bare) > 260u64 {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let is_loc = eq_wupper(bare, local)
+        || ascii_eq_ci(bare, "localhost")
+        || bare == "."
+        || bare == "127.0.0.1"
+    .Ok(is_loc)
+}
+
+pub fn validate_servername(
+    server_va: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if server_va == 0u64 { return .Ok(true) }
+    let raw = read_wide_units_z(server_va, 263u64)
+    let .Some(name) = units_to_str_strict(raw.view_of()) else {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    local_server_name(name, host_computer_name())
+}
+
+pub fn local_request(
+    server_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let .Ok(name) = read_storage_wide(server_va) else {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    match local_server_name(name, host_computer_name()) {
+        .Ok(true) => .Ok(())
+        .Ok(false) => .Err(NERR_INVALID_COMPUTER)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn parameter_error(
+    out_va: u64,
+    field: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_write_u32(out_va, field)
+    }
+    ERROR_INVALID_PARAMETER
+}
+
+pub fn checked_comment(
+    comment_va: u64,
+    limit: u64,
+    parm_err_va: u64,
+    field: u32,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let units = read_wide_units_z(comment_va, limit + 1u64)
+    if units.len() > limit {
+        return .Err(parameter_error(parm_err_va, field))
+    }
+    let .Some(s) = units_to_str_strict(units.view_of()) else {
+        return .Err(parameter_error(parm_err_va, field))
+    }
+    .Ok(s)
+}
+
+/// Map `NTSTATUS` to `NET_API_STATUS` (matches `helpers.rs::NetpNtStatusToApiStatus`).
+pub fn ntstatus_to_api_status(status: i32) -> u32 needs { NetApi32CoreHost } {
+    let raw = status.cast_unsigned()
+    match raw {
+        0x0000_0000u32 => NERR_SUCCESS
+        0x0000_0105u32 => ERROR_MORE_DATA
+        0xC000_0023u32 => NERR_BUF_TOO_SMALL
+        0xC000_0063u32 => NERR_USER_EXISTS
+        0xC000_0064u32 => NERR_USER_NOT_FOUND
+        0xC000_0065u32 => NERR_GROUP_EXISTS
+        0xC000_0066u32 => NERR_GROUP_NOT_FOUND
+        0xC000_0067u32 => NERR_USER_IN_GROUP
+        0xC000_0068u32 => NERR_USER_NOT_IN_GROUP
+        0xC000_0069u32 => NERR_LAST_ADMIN
+        0xC000_006Au32 => ERROR_INVALID_PASSWORD
+        0xC000_006Bu32 | 0xC000_006Cu32 => NERR_PASSWORD_TOO_SHORT
+        0xC000_00DFu32 => ERROR_NO_SUCH_DOMAIN
+        0xC000_0122u32 => NERR_INVALID_COMPUTER
+        0xC000_0151u32 => ERROR_ALIAS_EXISTS
+        0xC000_0152u32 => ERROR_NO_SUCH_ALIAS
+        0xC000_0153u32 => ERROR_MEMBER_IN_ALIAS
+        0xC000_0154u32 => ERROR_MEMBER_NOT_IN_ALIAS
+        0xC000_015Du32 => ERROR_NO_LOGON_SERVERS
+        _ => {
+            let dos = NetApi32CoreHost.ntstatus_to_dos_error(status)
+            if dos == ERROR_MR_MID_NOT_FOUND && raw != 0xC000_013Du32 {
+                NERR_INTERNAL_ERROR
+            } else {
+                dos
+            }
+        }
+    }
+}
+
+/// Minimal fallback `RtlNtStatusToDosErrorNoTeb` used when `NetApi32CoreHost.Unavailable`.
+pub fn fallback_ntstatus_to_dos(status: i32) -> u32 {
+    match status.cast_unsigned() {
+        0x0000_0000u32 => ERROR_SUCCESS
+        0xC000_0002u32 => 120u32
+        0xC000_0005u32 => ERROR_NOACCESS
+        0xC000_0008u32 => ERROR_INVALID_HANDLE
+        0xC000_000Du32 => ERROR_INVALID_PARAMETER
+        0xC000_0017u32 => ERROR_NOT_ENOUGH_MEMORY
+        0xC000_0022u32 => ERROR_ACCESS_DENIED
+        0xC000_0061u32 => ERROR_PRIVILEGE_NOT_HELD
+        0xC000_0078u32 => ERROR_INVALID_SID
+        0xC000_007Cu32 => ERROR_NO_TOKEN
+        _ => ERROR_MR_MID_NOT_FOUND
+    }
+}
+
+/// Return current Unix seconds `>= 1` from `NetApi32CoreHost.now_filetime()`.
+pub fn current_unix_seconds() -> u32 needs { NetApi32CoreHost } {
+    let ft = NetApi32CoreHost.now_filetime()
+    if ft <= EPOCH_DIFF_100NS { return 1u32 }
+    let secs = (ft - EPOCH_DIFF_100NS) / 10_000_000u64
+    if secs == 0u64 {
+        1u32
+    } else if secs > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        low_u32(secs)
+    }
+}
+
+pub fn hex_nibble_lower(v: u8) -> u8 {
+    let n = v & 0x0Fu8
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+pub fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(hex_nibble_lower(v >> 4u8))
+    out.push_byte(hex_nibble_lower(v))
+}
+
+pub fn push_hex_u64_fixed(mut out: std.bytes.Bytes, v: u64) {
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(hex_nibble_lower(low_u8(v >> (i * 4u64))))
+    }
+}
+
+pub fn push_hex_u64_min(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let started = false
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        let nib = low_u8(v >> (i * 4u64)) & 0x0Fu8
+        if nib != 0u8 || started {
+            started = true
+            out.push_byte(hex_nibble_lower(nib))
+        }
+    }
+}
+
+pub fn parse_u32_radix(digits: str, radix: u32) -> Option<u32> {
+    if digits.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let r = radix.to_u64()
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if d >= r { return .None }
+        acc = acc * r + d
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(low_u32(acc))
+}
+
+pub fn validate_enum_outs_u32(
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(buf_va, 8u64)
+        || !mem_writable(entries_va, 4u64)
+        || !mem_writable(total_va, 4u64)
+        || (resume_va != 0u64 && !mem_writable(resume_va, 4u64))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let start: u64 = if resume_va == 0u64 {
+        0u64
+    } else {
+        (guest_read_u32(resume_va) ?? 0u32).to_u64()
+    }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    .Ok(start)
+}
+
+pub fn split_once_backslash(s: str) -> Option<(str, str)> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 92u8 {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+pub fn is_valid_utf16_bytes(data: [u8]) -> Option<str> {
+    if (data.len() & 1u64) != 0u64 { return .None }
+    let units: Vec<u16> = Vec.with_capacity(data.len() >> 1u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let u = std.bytes.load_u16_le(data, i)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 2u64
+    }
+    units_to_str_strict(units.view_of())
+}

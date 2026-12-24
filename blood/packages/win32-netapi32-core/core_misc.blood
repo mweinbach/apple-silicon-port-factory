@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs and dsrole.rs (Wine 11.23 /
+// 12.0-rc2 dlls/netapi32/{netapi32.c,netbios.c,netapi32.spec}, dlls/netutils/,
+// dlls/dsrole/, include/{lmaccess,lmcons,lmerr,nb30,dsrole}.h).
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Buffer/string allocation helpers, `NetRemoteTOD`, `NetRemoteComputerSupports`,
+/// `NetStatisticsGet`, `NetValidatePasswordPolicy*`, `Net*AadJoinInformation`,
+/// `DsRole*`, standalone DC/trust discovery, `NetEnumerateTrustedDomains`,
+/// `NetpGetComputerName`, `NetpInitOemString`, `NetpNetBiosStatusToApiStatus`,
+/// and `NetpTStrArrayEntryCount`.
+namespace win32_netapi32_core
+
+priv const DSROLE_PRIMARY_DOMAIN_INFO_BASIC: u32 = 1u32
+priv const DSROLE_UPGRADE_STATUS: u32 = 2u32
+priv const DSROLE_OPERATION_STATE: u32 = 3u32
+priv const DSROLE_ROLE_STANDALONE_WORKSTATION: u32 = 0u32
+priv const DSROLE_SERVER_UNKNOWN: u32 = 0u32
+priv const DSROLE_OPERATION_IDLE: u32 = 0u32
+
+priv const SUPPORTS_UNICODE: u32 = 0x10u32
+priv const SUPPORTS_LOCAL: u32 = 0x20u32
+
+priv const TIME_OF_DAY_INFO_SIZE: u32 = 48u32
+priv const NET_VALIDATE_OUTPUT_ARG_SIZE: u32 = 48u32
+
+// ---------------------------------------------------------------------------
+// Buffer & string allocation helpers
+// ---------------------------------------------------------------------------
+
+pub fn api_netapip_buffer_allocate(
+    mut state: NetApi32CoreState,
+    byte_count: u32,
+    out_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if out_buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match netapi_alloc(mut state, byte_count) {
+        .Ok(p) => {
+            let _ = guest_write_u64(out_buf_va, p)
+            NERR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_write_u64(out_buf_va, 0u64)
+            e
+        }
+    }
+}
+
+/// `NetpAllocWStrFromStr(oem: LPCSTR) -> LPWSTR` (UTF-8 -> UTF-16LE).
+pub fn api_netp_alloc_wstr_from_str(
+    mut state: NetApi32CoreState,
+    oem_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if oem_va == 0u64 { return 0u64 }
+    let .Ok(raw) = read_term_bytes(oem_va, 0xFFFFu64) else { return 0u64 }
+    if raw.len() > 0xFFFEu64 { return 0u64 }
+    let text = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s
+        .Err(_) => {
+            let units: Vec<u16> = Vec.with_capacity(raw.len())
+            for i in 0u64..raw.len() { units.push(raw[i].to_u16()) }
+            units_to_str_lossy(units.view_of())
+        }
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    if enc.len() > 0x1_0000u64 { return 0u64 }
+    alloc_bytes_buf(mut state, enc.view_of()).ok() ?? 0u64
+}
+
+/// `NetpAllocStrFromWStr(unicode: LPCWSTR) -> LPSTR` (UTF-16LE -> UTF-8).
+pub fn api_netp_alloc_str_from_wstr(
+    mut state: NetApi32CoreState,
+    unicode_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if unicode_va == 0u64 { return 0u64 }
+    let .Ok(units) = read_term_wide_units(unicode_va, 0x8000u64) else { return 0u64 }
+    if units.len() * 2u64 > 0xFFFEu64 { return 0u64 }
+    let text = units_to_str_lossy(units.view_of())
+    if text.len() > 0xFFFEu64 { return 0u64 }
+    let raw = std.bytes.of_str(text)
+    raw.push(0u8)
+    alloc_bytes_buf(mut state, raw.view_of()).ok() ?? 0u64
+}
+
+/// `NetpAllocWStrFromWStr(unicode: LPCWSTR) -> LPWSTR` (raw code-unit copy).
+pub fn api_netp_alloc_wstr_from_wstr(
+    mut state: NetApi32CoreState,
+    unicode_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if unicode_va == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    let found = false
+    while len < DEFAULT_MAX_STR_LEN {
+        let .Some(u) = guest_read_u16(unicode_va + len * 2u64) else { return 0u64 }
+        if u == 0u16 {
+            found = true
+            break
+        }
+        len += 1u64
+    }
+    if !found { return 0u64 }
+    let bytes = (len + 1u64) * 2u64
+    if bytes > std.u32.MAX.to_u64() { return 0u64 }
+    let .Some(raw) = guest_read_bytes_vec(unicode_va, bytes) else { return 0u64 }
+    alloc_bytes_buf(mut state, raw.view_of()).ok() ?? 0u64
+}
+
+/// `NetpTStrArrayEntryCount(array: LPCWSTR) -> DWORD`.
+pub fn api_netp_tstr_array_entry_count(
+    array_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if array_va == 0u64 { return 0u32 }
+    let count: u32 = 0u32
+    let start_of_entry = true
+    for i in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(u) = guest_read_u16(array_va + i * 2u64) else { return 0u32 }
+        let nul = u == 0u16
+        if nul {
+            if start_of_entry { return count }
+            count += 1u32
+        }
+        start_of_entry = nul
+    }
+    0u32
+}
+
+pub fn api_netp_get_computer_name(
+    mut state: NetApi32CoreState,
+    buffer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buffer_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    allocate_name(mut state, host_computer_name(), buffer_va)
+}
+
+/// `NetpInitOemString(dest: *mut ANSI_STRING, source: LPCSTR)` (`RtlInitAnsiString`).
+pub fn api_netp_init_oem_string(
+    dest_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if dest_va == 0u64 { return }
+    if src_va == 0u64 {
+        let _ = guest_write_u16(dest_va, 0u16)
+        let _ = guest_write_u16(dest_va + 2u64, 0u16)
+        let _ = guest_write_u32(dest_va + 4u64, 0u32)
+        let _ = guest_write_u64(dest_va + 8u64, 0u64)
+        return
+    }
+    let len: u64 = 0u64
+    while len < 0xFFFEu64 {
+        let .Some(b) = guest_read_u8(src_va + len) else { break }
+        if b == 0u8 { break }
+        len += 1u64
+    }
+    let l16 = low_u16(len)
+    let _ = guest_write_u16(dest_va, l16)
+    let _ = guest_write_u16(dest_va + 2u64, l16 + 1u16)
+    let _ = guest_write_u32(dest_va + 4u64, 0u32)
+    let _ = guest_write_u64(dest_va + 8u64, src_va)
+}
+
+/// `NetpNetBiosStatusToApiStatus(nb_status: DWORD) -> DWORD`.
+pub fn api_netp_netbios_status_to_api_status(nb_status: u32) -> u32 {
+    match nb_status {
+        0x00u32 => NERR_SUCCESS
+        0x09u32 => NERR_NO_NETWORK_RESOURCE
+        0x0Du32 => NERR_ALREADY_EXISTS
+        0x0Eu32 => NERR_TOO_MANY_NAMES
+        0x0Fu32 => NERR_DELETE_LATER
+        0x12u32 => ERROR_REM_NOT_LIST
+        0x14u32 => NERR_NAME_NOT_FOUND
+        0x15u32 | 0x17u32 => ERROR_INVALID_PARAMETER
+        0x16u32 | 0x19u32 => NERR_DUPLICATE_NAME
+        _ => NERR_NETWORK_ERROR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote support, TOD, statistics, password policy, AAD, DsRole, DC discovery
+// ---------------------------------------------------------------------------
+
+pub fn api_net_remote_computer_supports(
+    server_va: u64,
+    options_wanted: u32,
+    options_supported_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if options_wanted == 0u32 || options_supported_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_NOT_SUPPORTED
+        .Err(e) => return e
+    }
+    let requested = if (options_wanted & SUPPORTS_LOCAL) != 0u32 {
+        options_wanted | SUPPORTS_UNICODE
+    } else {
+        options_wanted
+    }
+    let _ = guest_write_u32(options_supported_va, requested & SUPPORTS_UNICODE)
+    NERR_SUCCESS
+}
+
+/// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 -> `(year, month, day)`.
+priv fn civil_from_days(days_since_epoch: u64) -> (u32, u32, u32) {
+    let z = days_since_epoch.cast_signed() + 719_468i64
+    let era = z / 146_097i64
+    let doe = (z - era * 146_097i64).cast_unsigned()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.cast_signed() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+    (year.cast_unsigned().to_u32(), low_u32(m), low_u32(d))
+}
+
+pub fn api_net_remote_tod(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if bufptr_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(bufptr_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_NO_BROWSER_SERVERS_FOUND
+        .Err(e) => return e
+    }
+    let ft = NetApi32CoreHost.now_filetime()
+    if ft < EPOCH_DIFF_100NS { return ERROR_INVALID_DATA }
+    let ticks = ft - EPOCH_DIFF_100NS
+    let elapsed_u64 = ticks / 10_000_000u64
+    if elapsed_u64 > std.u32.MAX.to_u64() { return ERROR_INVALID_DATA }
+    let elapsed = low_u32(elapsed_u64)
+    let uptime = NetApi32CoreHost.tick_count()
+    let days = elapsed_u64 / 86_400u64
+    let sod = elapsed_u64 % 86_400u64
+    let hours = low_u32(sod / 3600u64)
+    let mins = low_u32((sod % 3600u64) / 60u64)
+    let secs = low_u32(sod % 60u64)
+    let hunds = low_u32((ticks % 10_000_000u64) / 100_000u64)
+    let weekday = low_u32((days + 4u64) % 7u64) // 1970-01-01 was Thursday (4)
+    let (year, month, day) = civil_from_days(days)
+    let west = NetApi32CoreHost.local_tz_west_minutes(elapsed_u64)
+    let tinterval = SYSTEM_TIME_INCREMENT / 1_000u32
+    let p = match NetBufPacker.alloc(mut state, TIME_OF_DAY_INFO_SIZE.to_u64(), TIME_OF_DAY_INFO_SIZE.to_u64()) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    p.w_u32(0u64, elapsed)
+    p.w_u32(4u64, uptime)
+    p.w_u32(8u64, hours)
+    p.w_u32(12u64, mins)
+    p.w_u32(16u64, secs)
+    p.w_u32(20u64, hunds)
+    p.w_i32(24u64, west)
+    p.w_u32(28u64, tinterval)
+    p.w_u32(32u64, day)
+    p.w_u32(36u64, month)
+    p.w_u32(40u64, year)
+    p.w_u32(44u64, weekday)
+    p.publish(mut state, bufptr_va)
+}
+
+pub fn api_net_statistics_get(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    service_va: u64,
+    level: u32,
+    options: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if bufptr_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(bufptr_va, 0u64)
+    if service_va == 0u64 || options != 0u32 { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let svc = read_wide_z_lossy(service_va, 128u64)
+    if ascii_eq_ci(svc, "LanmanWorkstation") {
+        NetApi32CoreHost.wksta_statistics_get(server_va, level, options, bufptr_va)
+    } else if ascii_eq_ci(svc, "LanmanServer") {
+        if NetApi32CoreHost.guest_server_run(false).is_none() {
+            return NERR_SERVER_NOT_STARTED
+        }
+        net_server_statistics_get(mut state, server_va, level, options, bufptr_va)
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn api_net_validate_password_policy(
+    mut state: NetApi32CoreState,
+    output_arg_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if output_arg_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match netapi_alloc(mut state, NET_VALIDATE_OUTPUT_ARG_SIZE) {
+        .Ok(raw) => {
+            port_guest_mem.GuestMemSys.zero(raw, NET_VALIDATE_OUTPUT_ARG_SIZE.to_u64())
+            let _ = guest_write_u64(output_arg_va, raw)
+            NERR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_write_u64(output_arg_va, 0u64)
+            e
+        }
+    }
+}
+
+pub fn api_net_validate_password_policy_free(
+    mut state: NetApi32CoreState,
+    output_arg_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if output_arg_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ptr = guest_read_u64(output_arg_va) ?? 0u64
+    if ptr != 0u64 {
+        netapi_free(mut state, ptr)
+        let _ = guest_write_u64(output_arg_va, 0u64)
+    }
+    NERR_SUCCESS
+}
+
+pub fn api_ds_role_get_primary_domain_information(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    info_level: u32,
+    buffer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buffer_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buffer_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_BAD_NETPATH
+        .Err(e) => return e
+    }
+    if info_level == DSROLE_PRIMARY_DOMAIN_INFO_BASIC {
+        let wg = current_workgroup(state)
+        let hdr: u64 = 48u64
+        let total = hdr + wstr_bytes(wg)
+        let p = match NetBufPacker.alloc(mut state, total, hdr) {
+            .Ok(pk) => pk
+            .Err(_) => return ERROR_OUTOFMEMORY
+        }
+        let flat = p.push_wstr(wg)
+        p.w_u32(0u64, DSROLE_ROLE_STANDALONE_WORKSTATION)
+        p.w_u32(4u64, 0u32)
+        p.w_u64(8u64, flat)
+        p.w_u64(16u64, 0u64)
+        p.w_u64(24u64, 0u64)
+        p.publish(mut state, buffer_va)
+    } else if info_level == DSROLE_UPGRADE_STATUS {
+        let p = match NetBufPacker.alloc(mut state, 8u64, 8u64) {
+            .Ok(pk) => pk
+            .Err(_) => return ERROR_OUTOFMEMORY
+        }
+        p.w_u32(0u64, 0u32)
+        p.w_u32(4u64, DSROLE_SERVER_UNKNOWN)
+        p.publish(mut state, buffer_va)
+    } else if info_level == DSROLE_OPERATION_STATE {
+        let p = match NetBufPacker.alloc(mut state, 4u64, 4u64) {
+            .Ok(pk) => pk
+            .Err(_) => return ERROR_OUTOFMEMORY
+        }
+        p.w_u32(0u64, DSROLE_OPERATION_IDLE)
+        p.publish(mut state, buffer_va)
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn api_ds_role_free_memory(
+    mut state: NetApi32CoreState,
+    buffer_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    netapi_free(mut state, buffer_va)
+}
+
+pub fn api_net_get_dc_name(bufptr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if bufptr_va != 0u64 { let _ = guest_write_u64(bufptr_va, 0u64) }
+    NERR_DC_NOT_FOUND
+}
+
+pub fn api_net_get_any_dc_name(bufptr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if bufptr_va != 0u64 { let _ = guest_write_u64(bufptr_va, 0u64) }
+    ERROR_NO_SUCH_DOMAIN
+}
+
+pub fn api_ds_get_dc_name(dc_info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dc_info_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(dc_info_va, 0u64)
+    ERROR_NO_SUCH_DOMAIN
+}
+
+pub fn api_net_enumerate_trusted_domains(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    names_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if names_va == 0u64 || !mem_writable(names_va, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(names_va, 0u64)
+    if server_va != 0u64 && local_request(server_va).is_err() {
+        return STATUS_INVALID_COMPUTER_NAME
+    }
+    let domains = NetApi32CoreHost.outbound_trust_names()
+    let units: u64 = 1u64
+    for i in 0u64..domains.len() {
+        let .Some(next) = checked_add(units, domains[i].len() + 1u64) else { return STATUS_NO_MEMORY }
+        units = next
+    }
+    if units < 2u64 { units = 2u64 }
+    let .Some(bytes) = checked_mul(units, 2u64) else { return STATUS_NO_MEMORY }
+    if bytes > std.u32.MAX.to_u64() { return STATUS_NO_MEMORY }
+    let raw = std.bytes.Bytes.with_capacity(bytes)
+    for i in 0u64..domains.len() {
+        for j in 0u64..domains[i].len() {
+            raw.push_u16_le(domains[i][j])
+        }
+        raw.push_u16_le(0u16)
+    }
+    raw.push_u16_le(0u16)
+    if domains.len() == 0u64 { raw.push_u16_le(0u16) }
+    match alloc_bytes_buf(mut state, raw.view_of()) {
+        .Ok(ptr) => {
+            let _ = guest_write_u64(names_va, ptr)
+            STATUS_SUCCESS
+        }
+        .Err(_) => STATUS_NO_MEMORY
+    }
+}
+
+pub fn api_ds_enumerate_domain_trusts(
+    domains_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if domains_va != 0u64 { let _ = guest_write_u64(domains_va, 0u64) }
+    if count_va != 0u64 { let _ = guest_write_u32(count_va, 0u32) }
+    ERROR_NO_LOGON_SERVERS
+}
+
+pub fn api_net_get_aad_join_information(
+    join_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if join_info_va == 0u64 { return E_INVALIDARG_I32 }
+    let _ = guest_write_u64(join_info_va, 0u64)
+    S_OK_I32
+}
+
+pub fn api_net_free_aad_join_information(
+    mut state: NetApi32CoreState,
+    join_info_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    netapi_free(mut state, join_info_va)
+}

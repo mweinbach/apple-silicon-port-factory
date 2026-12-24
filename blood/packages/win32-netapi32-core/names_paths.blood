@@ -1,0 +1,1152 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs, netapi32/{names,paths,lists}.rs,
+// crates/win32-rt/src/misc/netutils/names52.rs, and dnsapi.rs (`dns_validate_name_units`).
+// Upstream Wine 11.23 / 12.0-rc2 dlls/netapi32/, dlls/netutils/, dlls/wkscli/:
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// LAN Manager lexical name/path/list validation, canonicalization, and
+/// comparison (`NetpwName*`, `I_NetName*`, `NetpwPath*`, `I_NetPath*`,
+/// `NetpIsUncComputerNameValid`, `I_NetListCanonicalize`, `NetpIsRemote`,
+/// and `NetValidateName`).
+namespace win32_netapi32_core
+
+pub const ITYPE_UNC: u32 = 4096u32
+priv const ITYPE_WILDCARD: u32 = 1u32
+priv const ITYPE_UNC_WILDCARD_PATH: u32 = ITYPE_UNC | ITYPE_WILDCARD
+pub const ITYPE_UNC_COMPUTER: u32 = 4144u32
+priv const ITYPE_UNC_WILDCARD: u32 = 4145u32
+priv const ITYPE_RELATIVE: u32 = 8192u32
+priv const ITYPE_ROOTED: u32 = 8194u32
+priv const ITYPE_ABSOLUTE: u32 = 8198u32
+priv const ITYPE_DEVICE_DISK: u32 = 16384u32
+priv const ITYPE_DEVICE_LPT: u32 = 16400u32
+priv const ITYPE_DEVICE_COM: u32 = 16416u32
+
+priv const U16_SLASH: u16 = 92u16      // '\\'
+priv const U16_UNIX_SLASH: u16 = 47u16 // '/'
+priv const U16_DOT: u16 = 46u16        // '.'
+priv const U16_COLON: u16 = 58u16      // ':'
+priv const U16_STAR: u16 = 42u16       // '*'
+priv const U16_QUESTION: u16 = 63u16   // '?'
+priv const U16_SPACE: u16 = 32u16      // ' '
+priv const U16_QUOTE: u16 = 34u16      // '"'
+priv const U16_COMMA: u16 = 44u16      // ','
+priv const U16_SEMI: u16 = 59u16       // ';'
+priv const MAX_LM_PATH: u64 = 260u64
+
+priv const LIST_MULTI_SZ: u32 = 0x100u32
+priv const LIST_API: u32 = 0x200u32
+priv const LIST_SEARCH_PATH: u32 = 0x300u32
+priv const LIST_CANONICALIZE: u32 = 0x400u32
+priv const LIST_MULTIPLE: u32 = 0x800u32
+priv const LIST_PATH_KIND: u32 = 0xFFu32
+
+priv const ISLOCAL: u32 = 0u32
+priv const ISREMOTE: u32 = 0xFFFF_FFFFu32
+priv const NIRFLAG_LOCAL_CANON: u32 = 1u32
+priv const MAX_REMOTE_INPUT_UNITS: u64 = 263u64
+priv const NET_SETUP_DNS_MACHINE: i32 = 5i32
+
+// ---------------------------------------------------------------------------
+// Name validation & canonicalization (`names.rs` + `netapi32.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_invalid_lm_name_ascii(b: u8) -> bool {
+    // "\"/\\[]:|<>+=;,?"
+    b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8 || b == 58u8
+        || b == 124u8 || b == 60u8 || b == 62u8 || b == 43u8 || b == 61u8
+        || b == 59u8 || b == 44u8 || b == 63u8
+}
+
+pub fn name_limit(kind: u32, legacy: bool) -> Result<u64, u32> {
+    match kind {
+        1u32 | 3u32 => .Ok(if legacy { 20u64 } else { 256u64 })
+        4u32 => .Ok(if legacy { 15u64 } else { 259u64 })
+        5u32 => .Ok(16u64)
+        6u32 | 13u32 => .Ok(15u64)
+        7u32 => .Ok(if legacy { 15u64 } else { 80u64 })
+        8u32 | 10u32 | 11u32 => .Ok(259u64)
+        9u32 => .Ok(if legacy { 12u64 } else { 80u64 })
+        2u32 | 12u32 => .Err(ERROR_NOT_SUPPORTED)
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn checked_name_units(units: [u16], kind: u32) -> Result<(), u32> {
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        2u32 | 12u32 => return .Err(ERROR_NOT_SUPPORTED)
+        4u32 | 8u32 | 11u32 => 260u64
+        5u32 => 16u64
+        6u32 | 10u32 | 13u32 => 15u64
+        7u32 | 9u32 => 80u64
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if units.len() > limit { return .Err(ERROR_INVALID_NAME) }
+    let all_sp_dot = true
+    let has_star = false
+    let has_space = false
+    let has_star_before_last = false
+    let n = units.len()
+    for i in 0u64..n {
+        let u = units[i]
+        if u != U16_SPACE && u != U16_DOT { all_sp_dot = false }
+        if u < 32u16 || (u < 128u16 && is_invalid_lm_name_ascii(u.to_u8())) {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        if u == U16_STAR {
+            has_star = true
+            if i + 1u64 < n { has_star_before_last = true }
+        }
+        if u == U16_SPACE { has_space = true }
+    }
+    if all_sp_dot { return .Err(ERROR_INVALID_NAME) }
+    if kind == NAMETYPE_COMPUTER {
+        if units[0] == U16_SPACE || units[n - 1u64] == U16_SPACE || has_star {
+            return .Err(ERROR_INVALID_NAME)
+        }
+    } else if kind == NAMETYPE_DOMAIN {
+        if has_star || has_space { return .Err(ERROR_INVALID_NAME) }
+    } else if kind == NAMETYPE_MESSAGEDEST {
+        if has_star_before_last || (n == limit && units[n - 1u64] != U16_STAR) {
+            return .Err(ERROR_INVALID_NAME)
+        }
+    }
+    .Ok(())
+}
+
+pub fn checked_name_str(s: str, kind: u32) -> Result<Vec<u16>, u32> {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    checked_name_units(units.view_of(), kind)?
+    .Ok(units)
+}
+
+pub fn checked_name(
+    name_va: u64,
+    kind: u32,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        2u32 | 12u32 => return .Err(ERROR_NOT_SUPPORTED)
+        4u32 | 8u32 | 11u32 => 260u64
+        5u32 => 16u64
+        6u32 | 10u32 | 13u32 => 15u64
+        7u32 | 9u32 => 80u64
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let units = read_wide_units_z(name_va, limit + 1u64)
+    checked_name_units(units.view_of(), kind)?
+    .Ok(units)
+}
+
+pub fn checked_alias(
+    name_va: u64,
+    parm_err_va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(units) = checked_name(name_va, NAMETYPE_GROUP) else {
+        return .Err(parameter_error(parm_err_va, 1u32))
+    }
+    for i in 0u64..units.len() {
+        if units[i] == U16_STAR { return .Err(parameter_error(parm_err_va, 1u32)) }
+    }
+    if units.len() > 0u64 && units[units.len() - 1u64] == U16_DOT {
+        return .Err(parameter_error(parm_err_va, 1u32))
+    }
+    let .Some(text) = units_to_str_strict(units.view_of()) else {
+        return .Err(parameter_error(parm_err_va, 1u32))
+    }
+    .Ok(text)
+}
+
+pub fn checked_alias_str(
+    s: str,
+    parm_err_va: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    if checked_name_units(units.view_of(), NAMETYPE_GROUP).is_err() {
+        return .Err(parameter_error(parm_err_va, 1u32))
+    }
+    for i in 0u64..units.len() {
+        if units[i] == U16_STAR { return .Err(parameter_error(parm_err_va, 1u32)) }
+    }
+    if units.len() > 0u64 && units[units.len() - 1u64] == U16_DOT {
+        return .Err(parameter_error(parm_err_va, 1u32))
+    }
+    .Ok(s.clone())
+}
+
+pub fn canonicalize_name_units(
+    source: [u16],
+    kind: u32,
+    legacy: bool,
+) -> Result<(Vec<u16>, u64), u32> {
+    let maximum = name_limit(kind, legacy)?
+    checked_name_units(source, kind)?
+    let take = if source.len() < maximum { source.len() } else { maximum }
+    let upper = legacy || kind == 5u32 || kind == 8u32 || kind == 10u32 || kind == 11u32
+    let out: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(if upper { wupper(source[i]) } else { source[i] })
+    }
+    .Ok((out, maximum))
+}
+
+pub fn api_netpw_name_canonicalize(
+    name_va: u64,
+    out_va: u64,
+    bytes: u32,
+    kind: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if (flags & ~(NAME_LM2 | 1u32)) != 0u32
+        || bytes > 64_000u32
+        || name_va == 0u64
+        || (out_va == 0u64 && bytes != 0u32)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let legacy = (flags & NAME_LM2) != 0u32
+    if name_limit(kind, legacy) is .Err(e) { return e }
+    let .Ok(source) = read_storage_wide(name_va) else { return ERROR_INVALID_NAME }
+    let src_units = win32_rt_base.utf8_to_utf16_units(source)
+    let (units, maximum) = match canonicalize_name_units(src_units.view_of(), kind, legacy) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    let required = if (flags & 1u32) != 0u32 { maximum } else { units.len() }
+    if (bytes.to_u64() / 2u64) <= required { return NERR_BUF_TOO_SMALL }
+    let .Ok(need_bytes) = (try port_bytes.checked_mul_u64(units.len() + 1u64, 2u64)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !mem_writable(out_va, need_bytes) { return ERROR_INVALID_PARAMETER }
+    let _ = write_wide_units_z(out_va, units.view_of())
+    NERR_SUCCESS
+}
+
+pub fn api_i_net_name_canonicalize(
+    server_va: u64,
+    name_va: u64,
+    out_va: u64,
+    bytes: u32,
+    kind: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    api_netpw_name_canonicalize(name_va, out_va, bytes, kind, flags)
+}
+
+pub fn api_netpw_name_validate(
+    name_va: u64,
+    kind: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    match checked_name(name_va, kind) {
+        .Ok(_) => NERR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+pub fn api_i_net_name_validate(
+    server_va: u64,
+    name_va: u64,
+    kind: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => api_netpw_name_validate(name_va, kind, flags)
+        .Ok(false) => NERR_INVALID_COMPUTER
+        .Err(e) => e
+    }
+}
+
+priv fn name_compare_key(
+    name_units: [u16],
+    kind: u32,
+    legacy: bool,
+    already_canonical: bool,
+) -> Result<Vec<u16>, u32> {
+    checked_name_units(name_units, kind)?
+    let take = if !already_canonical {
+        let lim = name_limit(kind, legacy)?
+        if name_units.len() < lim { name_units.len() } else { lim }
+    } else {
+        name_units.len()
+    }
+    let fold = !(already_canonical && legacy && (kind == NAMETYPE_MESSAGE || kind == NAMETYPE_MESSAGEDEST))
+    let out: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(if fold { wupper(name_units[i]) } else { name_units[i] })
+    }
+    .Ok(out)
+}
+
+pub fn name_compare_units(a: [u16], b: [u16], kind: u32, flags: u32) -> i32 {
+    if (flags & ~(NAME_LM2 | NAME_ALREADY_CANONICAL)) != 0u32 {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let legacy = (flags & NAME_LM2) != 0u32
+    let canon = (flags & NAME_ALREADY_CANONICAL) != 0u32
+    let left = match name_compare_key(a, kind, legacy, canon) {
+        .Ok(v) => v
+        .Err(ERROR_NOT_SUPPORTED) => return ERROR_NOT_SUPPORTED.cast_signed()
+        .Err(_) => return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let right = match name_compare_key(b, kind, legacy, canon) {
+        .Ok(v) => v
+        .Err(ERROR_NOT_SUPPORTED) => return ERROR_NOT_SUPPORTED.cast_signed()
+        .Err(_) => return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    match compare_units(left.view_of(), right.view_of()) {
+        .Less => -1i32
+        .Equal => 0i32
+        .Greater => 1i32
+    }
+}
+
+pub fn api_netpw_name_compare(
+    name1_va: u64,
+    name2_va: u64,
+    kind: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (flags & ~(NAME_LM2 | NAME_ALREADY_CANONICAL)) != 0u32 {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let u1 = match checked_name(name1_va, kind) {
+        .Ok(v) => v
+        .Err(ERROR_NOT_SUPPORTED) => return ERROR_NOT_SUPPORTED.cast_signed()
+        .Err(_) => return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let u2 = match checked_name(name2_va, kind) {
+        .Ok(v) => v
+        .Err(ERROR_NOT_SUPPORTED) => return ERROR_NOT_SUPPORTED.cast_signed()
+        .Err(_) => return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    name_compare_units(u1.view_of(), u2.view_of(), kind, flags)
+}
+
+pub fn api_i_net_name_compare(
+    server_va: u64,
+    name1_va: u64,
+    name2_va: u64,
+    kind: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => api_netpw_name_compare(name1_va, name2_va, kind, flags)
+        .Ok(false) => NERR_INVALID_COMPUTER.cast_signed()
+        .Err(e) => e.cast_signed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path grammar & canonicalization (`paths.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn units_slice(src: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(if end > start { end - start } else { 0u64 })
+    let i = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_drive_units(p: [u16], off: u64) -> bool {
+    if p.len() < off + 2u64 { return false }
+    let c = p[off]
+    p[off + 1u64] == U16_COLON && c < 128u16 && is_ascii_alpha(c.to_u8())
+}
+
+priv fn prefix_is_ascii_upper(p: [u16], off: u64, lit: str) -> bool {
+    let n = lit.len()
+    if p.len() < off + n { return false }
+    for i in 0u64..n {
+        if wupper(p[off + i]) != lit.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn port_type_at(p: [u16], off: u64) -> Option<u32> {
+    let end = p.len()
+    if end > off && p[end - 1u64] == U16_COLON {
+        end -= 1u64
+    }
+    if end < off || (end - off) != 4u64 { return .None }
+    let d = p[off + 3u64]
+    if d < 49u16 || d > 57u16 { return .None } // '1'..='9'
+    if prefix_is_ascii_upper(p, off, "COM") { return .Some(ITYPE_DEVICE_COM) }
+    if prefix_is_ascii_upper(p, off, "LPT") { return .Some(ITYPE_DEVICE_LPT) }
+    .None
+}
+
+priv fn is_invalid_path_ascii(b: u8) -> bool {
+    // "\"[]:+|<>=;,"
+    b == 34u8 || b == 91u8 || b == 93u8 || b == 58u8 || b == 43u8 || b == 124u8
+        || b == 60u8 || b == 62u8 || b == 61u8 || b == 59u8 || b == 44u8
+}
+
+priv fn valid_path_components(p: [u16]) -> bool {
+    if port_type_at(p, 0u64).is_some()
+        || (prefix_is_ascii_upper(p, 0u64, "\\DEV\\") && port_type_at(p, 5u64).is_some())
+    {
+        return true
+    }
+    let off: u64 = if p.len() >= 4u64
+        && p[0] == U16_SLASH
+        && p[1] == U16_SLASH
+        && p[2] == U16_DOT
+        && p[3] == U16_SLASH
+    {
+        4u64
+    } else {
+        0u64
+    }
+    if is_drive_units(p, off) { off += 2u64 }
+    let part_len: u64 = 0u64
+    let i = off
+    while i < p.len() {
+        let u = p[i]
+        if u == U16_SLASH || u == U16_UNIX_SLASH {
+            part_len = 0u64
+        } else {
+            part_len += 1u64
+            if part_len >= 255u64 { return false }
+            if u < 32u16 || (u < 128u16 && is_invalid_path_ascii(u.to_u8())) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wildcard_flag(p: [u16], start: u64, end: u64) -> u32 {
+    let i = start
+    while i < end {
+        if p[i] == U16_STAR || p[i] == U16_QUESTION { return ITYPE_WILDCARD }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn classify_path_units(p: [u16]) -> Result<u32, u32> {
+    let n = p.len()
+    if n == 0u64 || n > MAX_LM_PATH || !valid_path_components(p) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    if n >= 2u64 && p[0] == U16_SLASH && p[1] == U16_SLASH {
+        if n >= 4u64 && p[2] == U16_DOT && p[3] == U16_SLASH {
+            return .Ok(ITYPE_ABSOLUTE | wildcard_flag(p, 4u64, n))
+        }
+        if n == 3u64 && p[2] == U16_STAR {
+            return .Ok(ITYPE_UNC_WILDCARD)
+        }
+        let sep = n
+        for i in 2u64..n {
+            if p[i] == U16_SLASH {
+                sep = i
+                break
+            }
+        }
+        let host_len = sep - 2u64
+        if host_len == 0u64 || (host_len == 1u64 && p[2] == U16_DOT) || wildcard_flag(p, 2u64, sep) != 0u32 {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        if sep == n { return .Ok(ITYPE_UNC_COMPUTER) }
+        let tail_start = sep + 1u64
+        if tail_start >= n || p[n - 1u64] == U16_SLASH {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        return .Ok(ITYPE_UNC | wildcard_flag(p, tail_start, n))
+    }
+    if p[0] == U16_SLASH {
+        if prefix_is_ascii_upper(p, 0u64, "\\DEV\\") {
+            return match port_type_at(p, 5u64) {
+                .Some(k) => .Ok(k)
+                .None => .Err(ERROR_INVALID_NAME)
+            }
+        }
+        if n == 4u64 && prefix_is_ascii_upper(p, 0u64, "\\DEV") {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        return .Ok(ITYPE_ROOTED | wildcard_flag(p, 0u64, n))
+    }
+    if is_drive_units(p, 0u64) {
+        return .Ok(if n == 2u64 { ITYPE_DEVICE_DISK } else { ITYPE_ABSOLUTE | wildcard_flag(p, 0u64, n) })
+    }
+    match port_type_at(p, 0u64) {
+        .Some(k) => .Ok(k)
+        .None => .Ok(ITYPE_RELATIVE | wildcard_flag(p, 0u64, n))
+    }
+}
+
+priv fn is_bad_dos_ascii(b: u8) -> bool {
+    // " +=,;[]:"
+    b == 32u8 || b == 43u8 || b == 61u8 || b == 44u8 || b == 59u8 || b == 91u8 || b == 93u8 || b == 58u8
+}
+
+priv fn check_dos_path(p: [u16], kind: u32) -> Result<(), u32> {
+    if p.len() > 128u64 { return .Err(ERROR_INVALID_NAME) }
+    for i in 0u64..p.len() {
+        if p[i] > 127u16 { return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    if kind == ITYPE_DEVICE_DISK || kind == ITYPE_DEVICE_COM || kind == ITYPE_DEVICE_LPT
+        || kind == ITYPE_UNC_COMPUTER || kind == ITYPE_UNC_WILDCARD
+    {
+        return .Ok(())
+    }
+    let off: u64 = if is_drive_units(p, 0u64) { 2u64 } else { 0u64 }
+    let skip: u64 = if kind == ITYPE_UNC || kind == ITYPE_UNC_WILDCARD_PATH { 3u64 } else { 0u64 }
+    let part_idx: u64 = 0u64
+    let pos = off
+    while pos <= p.len() {
+        let start = pos
+        while pos < p.len() && p[pos] != U16_SLASH && p[pos] != U16_UNIX_SLASH {
+            pos += 1u64
+        }
+        let end = pos
+        pos += 1u64
+        let cur_idx = part_idx
+        part_idx += 1u64
+        if cur_idx < skip { continue }
+        let plen = end - start
+        if plen == 0u64
+            || (plen == 1u64 && p[start] == U16_DOT)
+            || (plen == 2u64 && p[start] == U16_DOT && p[start + 1u64] == U16_DOT)
+        {
+            continue
+        }
+        let dot_count: u64 = 0u64
+        let first_dot = end
+        for i in start..end {
+            let u = p[i]
+            if is_bad_dos_ascii(u.to_u8()) { return .Err(ERROR_INVALID_NAME) }
+            if u == U16_DOT {
+                if dot_count == 0u64 { first_dot = i }
+                dot_count += 1u64
+            }
+        }
+        if dot_count > 1u64 { return .Err(ERROR_INVALID_NAME) }
+        let stem_len = first_dot - start
+        if stem_len == 0u64 || stem_len > 8u64 { return .Err(ERROR_INVALID_NAME) }
+        if dot_count == 1u64 {
+            let ext_len = end - (first_dot + 1u64)
+            if ext_len == 0u64 || ext_len > 3u64 { return .Err(ERROR_INVALID_NAME) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn path_type_units(units: [u16], flags: u32) -> Result<u32, u32> {
+    if flags > 1u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if units.len() == 0u64 || units.len() > MAX_LM_PATH { return .Err(ERROR_INVALID_NAME) }
+    let kind = classify_path_units(units)?
+    if flags == 1u32 {
+        check_dos_path(units, kind)?
+    }
+    .Ok(kind)
+}
+
+priv fn read_path_units(
+    path_va: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let units = read_wide_units_z(path_va, MAX_LM_PATH + 1u64)
+    if units.len() == 0u64 || units.len() > MAX_LM_PATH {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    .Ok(units)
+}
+
+priv fn is_dot_dot(p: [u16], s: u64, e: u64) -> bool {
+    (e - s) == 2u64 && p[s] == U16_DOT && p[s + 1u64] == U16_DOT
+}
+
+priv fn normalize_path_units(p: [u16]) -> Vec<u16> {
+    let n = p.len()
+    let (root_len, fixed_components): (u64, u64) = if n >= 2u64 && p[0] == U16_SLASH && p[1] == U16_SLASH {
+        (2u64, 2u64)
+    } else if p[0] == U16_SLASH {
+        (1u64, 0u64)
+    } else if is_drive_units(p, 0u64) {
+        (if n >= 3u64 && p[2] == U16_SLASH { 3u64 } else { 2u64 }, 0u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let rooted = root_len > 0u64 && p[root_len - 1u64] == U16_SLASH
+    let spans: Vec<(u64, u64)> = Vec.new()
+    let pos = root_len
+    while pos <= n {
+        let start = pos
+        while pos < n && p[pos] != U16_SLASH { pos += 1u64 }
+        let end = pos
+        pos += 1u64
+        if end == start { continue }
+        if spans.len() < fixed_components {
+            spans.push((start, end))
+        } else if (end - start) == 1u64 && p[start] == U16_DOT {
+            continue
+        } else if is_dot_dot(p, start, end) {
+            if spans.len() > fixed_components {
+                let last = spans[spans.len() - 1u64]
+                if !is_dot_dot(p, last.0, last.1) {
+                    let _ = spans.try_pop()
+                } else if !rooted {
+                    spans.push((start, end))
+                }
+            } else if !rooted {
+                spans.push((start, end))
+            }
+        } else {
+            spans.push((start, end))
+        }
+    }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..root_len { out.push(p[i]) }
+    for idx in 0u64..spans.len() {
+        if idx != 0u64 { out.push(U16_SLASH) }
+        let sp = spans[idx]
+        let j = sp.0
+        while j < sp.1 {
+            out.push(p[j])
+            j += 1u64
+        }
+    }
+    if out.len() == 0u64 { out.push(U16_DOT) }
+    out
+}
+
+pub fn canonicalize_path_units(
+    path: [u16],
+    prefix: [u16],
+    hint: u32,
+) -> Result<(Vec<u16>, u32), u32> {
+    if path.len() == 0u64 || path.len() > MAX_LM_PATH { return .Err(ERROR_INVALID_NAME) }
+    let kind = classify_path_units(path)?
+    if hint != 0u32 && hint != kind { return .Err(ERROR_INVALID_PARAMETER) }
+    let full: Vec<u16> = Vec.new()
+    if prefix.len() > 0u64 {
+        let _ = classify_path_units(prefix)?
+        for i in 0u64..prefix.len() { full.push(prefix[i]) }
+        let last = full[full.len() - 1u64]
+        if last != U16_SLASH && last != U16_UNIX_SLASH {
+            full.push(U16_SLASH)
+        }
+    }
+    for i in 0u64..path.len() { full.push(path[i]) }
+    for i in 0u64..full.len() {
+        if full[i] == U16_UNIX_SLASH { full[i] = U16_SLASH }
+    }
+    let out = normalize_path_units(full.view_of())
+    let result_type = classify_path_units(out.view_of())?
+    if result_type == ITYPE_DEVICE_DISK || result_type == ITYPE_DEVICE_LPT || result_type == ITYPE_DEVICE_COM {
+        for ch in mut out { ch = wupper(ch) }
+        if result_type != ITYPE_DEVICE_DISK && out.len() > 0u64 && out[out.len() - 1u64] == U16_COLON {
+            let _ = out.try_pop()
+        }
+    }
+    .Ok((out, result_type))
+}
+
+pub fn api_netp_is_unc_computer_name_valid(
+    computer_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(units) = read_path_units(computer_va) else { return 0u32 }
+    match path_type_units(units.view_of(), 0u32) {
+        .Ok(k) => if k != ITYPE_UNC_COMPUTER { return 0u32 }
+        .Err(_) => return 0u32
+    }
+    let rest = units_slice(units.view_of(), 2u64, units.len())
+    if checked_name_units(rest.view_of(), NAMETYPE_COMPUTER).is_ok() { 1u32 } else { 0u32 }
+}
+
+pub fn api_netpw_path_type(
+    name_va: u64,
+    path_type_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if path_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if flags > 1u32 { return ERROR_INVALID_PARAMETER }
+    let units = match read_path_units(name_va) {
+        .Ok(u) => u
+        .Err(e) => return e
+    }
+    match path_type_units(units.view_of(), flags) {
+        .Ok(kind) => {
+            let _ = guest_write_u32(path_type_va, kind)
+            NERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn api_i_net_path_type(
+    server_va: u64,
+    name_va: u64,
+    path_type_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => api_netpw_path_type(name_va, path_type_va, flags)
+        .Ok(false) => NERR_INVALID_COMPUTER
+        .Err(e) => e
+    }
+}
+
+pub fn api_netpw_path_canonicalize(
+    name_va: u64,
+    out_va: u64,
+    out_bytes: u32,
+    prefix_va: u64,
+    path_type_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if path_type_va == 0u64 || (out_va == 0u64 && out_bytes != 0u32) || out_bytes > 64_000u32 || flags != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let path = match read_path_units(name_va) {
+        .Ok(u) => u
+        .Err(e) => return e
+    }
+    let prefix: Vec<u16> = if prefix_va == 0u64 { Vec.new() } else { read_wide_units_z(prefix_va, MAX_LM_PATH + 1u64) }
+    let hint = guest_read_u32(path_type_va) ?? 0u32
+    let (canonical, new_type) = match canonicalize_path_units(path.view_of(), prefix.view_of(), hint) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    if (out_bytes.to_u64() / 2u64) <= canonical.len() { return NERR_BUF_TOO_SMALL }
+    let _ = write_wide_units_z(out_va, canonical.view_of())
+    let _ = guest_write_u32(path_type_va, new_type)
+    NERR_SUCCESS
+}
+
+pub fn api_i_net_path_canonicalize(
+    server_va: u64,
+    name_va: u64,
+    out_va: u64,
+    out_bytes: u32,
+    prefix_va: u64,
+    path_type_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => api_netpw_path_canonicalize(name_va, out_va, out_bytes, prefix_va, path_type_va, flags)
+        .Ok(false) => NERR_INVALID_COMPUTER
+        .Err(e) => e
+    }
+}
+
+pub fn api_netpw_path_compare(
+    name1_va: u64,
+    name2_va: u64,
+    _path_type: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let a = match read_path_units(name1_va) {
+        .Ok(u) => u
+        .Err(e) => return e.cast_signed()
+    }
+    let b = match read_path_units(name2_va) {
+        .Ok(u) => u
+        .Err(e) => return e.cast_signed()
+    }
+    let empty: Vec<u16> = Vec.new()
+    if flags == 0u32 {
+        let (left, lk) = match canonicalize_path_units(a.view_of(), empty.view_of(), 0u32) {
+            .Ok(p) => p
+            .Err(e) => return e.cast_signed()
+        }
+        let (right, rk) = match canonicalize_path_units(b.view_of(), empty.view_of(), 0u32) {
+            .Ok(p) => p
+            .Err(e) => return e.cast_signed()
+        }
+        if lk != rk { return 1i32 }
+        match compare_units(left.view_of(), right.view_of()) {
+            .Less => -1i32
+            .Equal => 0i32
+            .Greater => 1i32
+        }
+    } else if flags == 1u32 {
+        match compare_units(a.view_of(), b.view_of()) {
+            .Less => -1i32
+            .Equal => 0i32
+            .Greater => 1i32
+        }
+    } else {
+        ERROR_INVALID_PARAMETER.cast_signed()
+    }
+}
+
+pub fn api_i_net_path_compare(
+    server_va: u64,
+    name1_va: u64,
+    name2_va: u64,
+    path_type: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    match validate_servername(server_va) {
+        .Ok(true) => api_netpw_path_compare(name1_va, name2_va, path_type, flags)
+        .Ok(false) => NERR_INVALID_COMPUTER.cast_signed()
+        .Err(e) => e.cast_signed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// List canonicalization (`lists.rs`: `I_NetListCanonicalize`)
+// ---------------------------------------------------------------------------
+
+priv fn units_contains(s: [u16], target: u16) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] == target { return true }
+    }
+    false
+}
+
+priv fn parse_list_entries(
+    source_va: u64,
+    sep_va: u64,
+    multiple: bool,
+) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let delims: Vec<u16> = if sep_va == 0u64 {
+        Vec.new()
+    } else {
+        match read_term_wide_units(sep_va, DEFAULT_MAX_STR_LEN + 1u64) {
+            .Ok(u) => u
+            .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let entries: Vec<Vec<u16>> = Vec.new()
+    if delims.len() == 0u64 {
+        let offset: u64 = 0u64
+        while true {
+            if offset > DEFAULT_MAX_STR_LEN { return .Err(ERROR_INVALID_PARAMETER) }
+            let .Ok(addr) = (try port_bytes.checked_add_u64(source_va, offset * 2u64)) else {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            let .Ok(entry) = read_term_wide_units(addr, (DEFAULT_MAX_STR_LEN - offset) + 1u64) else {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            if entry.len() == 0u64 { return .Ok(entries) }
+            offset += entry.len() + 1u64
+            entries.push(move entry)
+        }
+    }
+    let .Ok(input) = read_term_wide_units(source_va, DEFAULT_MAX_STR_LEN + 1u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        if units_contains(delims.view_of(), input[pos]) {
+            if !multiple { return .Err(ERROR_INVALID_PARAMETER) }
+            pos += 1u64
+            continue
+        }
+        let quoted = input[pos] == U16_QUOTE
+        if quoted { pos += 1u64 }
+        let start = pos
+        if quoted {
+            while pos < n && input[pos] != U16_QUOTE { pos += 1u64 }
+            if pos == n || pos == start { return .Err(ERROR_INVALID_PARAMETER) }
+        } else {
+            while pos < n && !units_contains(delims.view_of(), input[pos]) { pos += 1u64 }
+        }
+        entries.push(units_slice(input.view_of(), start, pos))
+        if quoted { pos += 1u64 }
+        if pos < n {
+            if !units_contains(delims.view_of(), input[pos]) {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            pos += 1u64
+            if pos == n && !multiple { return .Err(ERROR_INVALID_PARAMETER) }
+        }
+    }
+    .Ok(entries)
+}
+
+pub fn netpw_list_canonicalize(
+    source_va: u64,
+    sep_va: u64,
+    out_va: u64,
+    bytes: u32,
+    count_va: u64,
+    types_va: u64,
+    type_cap: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(count_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u32(count_va, 0u32)
+    if source_va == 0u64 || (flags & ~(NAME_LM2 | 0xFFFu32)) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let separator: u16 = match flags & 0x300u32 {
+        0x100u32 => 0u16
+        0x200u32 => U16_COMMA
+        0x300u32 => U16_SEMI
+        _ => return ERROR_INVALID_PARAMETER
+    }
+    let kind = flags & LIST_PATH_KIND
+    let normalize = (flags & LIST_CANONICALIZE) != 0u32
+    let entries = match parse_list_entries(source_va, sep_va, (flags & LIST_MULTIPLE) != 0u32) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let output: Vec<u16> = Vec.new()
+    let kinds: Vec<u32> = Vec.new()
+    let total: u32 = 0u32
+    let capacity = bytes.to_u64() / 2u64
+    let empty: Vec<u16> = Vec.new()
+    for i in 0u64..entries.len() {
+        let value = entries[i].clone()
+        if kind != 0u32 {
+            if kind == LIST_PATH_KIND {
+                if kinds.len() >= type_cap.to_u64() { return NERR_TOO_MANY_ENTRIES }
+                if normalize {
+                    let (norm, ty) = match canonicalize_path_units(value.view_of(), empty.view_of(), 0u32) {
+                        .Ok(p) => p
+                        .Err(e) => return e
+                    }
+                    kinds.push(ty)
+                    value = norm
+                } else {
+                    match path_type_units(value.view_of(), 0u32) {
+                        .Ok(ty) => kinds.push(ty)
+                        .Err(e) => return e
+                    }
+                }
+            } else if normalize {
+                let (norm, _) = match canonicalize_name_units(value.view_of(), kind, false) {
+                    .Ok(p) => p
+                    .Err(e) => return e
+                }
+                value = norm
+            } else {
+                if checked_name_units(value.view_of(), kind) is .Err(e) { return e }
+            }
+        }
+        let quote = separator != 0u16 && units_contains(value.view_of(), separator)
+        let extra: u64 = 1u64 + (if quote { 2u64 } else { 0u64 })
+        if output.len() + value.len() + extra > capacity { return NERR_BUF_TOO_SMALL }
+        if quote { output.push(U16_QUOTE) }
+        for j in 0u64..value.len() { output.push(value[j]) }
+        if quote { output.push(U16_QUOTE) }
+        output.push(separator)
+        total += 1u32
+    }
+    if separator == 0u16 || output.len() == 0u64 {
+        output.push(0u16)
+    } else {
+        output[output.len() - 1u64] = 0u16
+    }
+    if output.len() > capacity { return NERR_BUF_TOO_SMALL }
+    if !mem_writable(out_va, output.len() * 2u64) { return ERROR_INVALID_PARAMETER }
+    if kinds.len() > 0u64 && !mem_writable(types_va, kinds.len() * 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    for i in 0u64..output.len() {
+        let _ = guest_write_u16(out_va + i * 2u64, output[i])
+    }
+    for i in 0u64..kinds.len() {
+        let _ = guest_write_u32(types_va + i * 4u64, kinds[i])
+    }
+    let _ = guest_write_u32(count_va, total)
+    NERR_SUCCESS
+}
+
+pub fn api_i_net_list_canonicalize(
+    server_va: u64,
+    source_va: u64,
+    sep_va: u64,
+    out_va: u64,
+    bytes: u32,
+    count_va: u64,
+    types_va: u64,
+    type_cap: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_request(server_va) is .Err(e) { return e }
+    netpw_list_canonicalize(source_va, sep_va, out_va, bytes, count_va, types_va, type_cap, flags)
+}
+
+// ---------------------------------------------------------------------------
+// `NetpIsRemote` (`crates/win32-rt/src/misc/netutils/names52.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_remote_write_outputs(
+    local_or_remote_va: u64,
+    result_flag: u32,
+    canon_va: u64,
+    canon_len: u32,
+    canon_bare: [u16],
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if !mem_writable(local_or_remote_va, 4u64) { return ERROR_NOACCESS }
+    if canon_va == 0u64 {
+        return if guest_write_u32(local_or_remote_va, result_flag) { NERR_SUCCESS } else { ERROR_NOACCESS }
+    }
+    let needed_units = canon_bare.len() + 3u64
+    if canon_len.to_u64() < needed_units {
+        if !guest_write_u32(local_or_remote_va, result_flag) { return ERROR_NOACCESS }
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(out_bytes) = checked_mul(needed_units, 2u64) else { return ERROR_INVALID_PARAMETER }
+    if !mem_writable(canon_va, out_bytes) { return ERROR_NOACCESS }
+    if !guest_write_u32(local_or_remote_va, result_flag) { return ERROR_NOACCESS }
+    let buf = std.bytes.Bytes.with_capacity(out_bytes)
+    buf.push_u16_le(U16_SLASH)
+    buf.push_u16_le(U16_SLASH)
+    for i in 0u64..canon_bare.len() { buf.push_u16_le(canon_bare[i]) }
+    buf.push_u16_le(0u16)
+    if !guest_write_exact(canon_va, buf.view_of()) { return ERROR_NOACCESS }
+    NERR_SUCCESS
+}
+
+priv fn local_comp_units_for_is_remote() -> Vec<u16> needs { NetApi32CoreHost } {
+    let cfg = NetApi32CoreHost.computer_name()
+    let bare = if cfg.starts_with("\\\\") { cfg[2u64..cfg.len()].clone() } else { cfg }
+    let name = if bare.is_empty() { DEFAULT_COMPUTER_NAME } else { bare }
+    win32_rt_base.utf8_to_utf16_units(name)
+}
+
+pub fn api_netp_is_remote(
+    computer_name_va: u64,
+    local_or_remote_va: u64,
+    canon_va: u64,
+    canon_len: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if local_or_remote_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let raw_opt: Option<Vec<u16>> = if computer_name_va == 0u64 {
+        .None
+    } else {
+        let res = read_term_wide_units(computer_name_va, MAX_REMOTE_INPUT_UNITS)
+        if res is .Err(e) {
+            return if e == ERROR_NOACCESS { ERROR_NOACCESS } else { ERROR_INVALID_NAME }
+        }
+        match move res {
+            .Ok(u) => if u.len() == 0u64 { .None } else { .Some(u.clone()) }
+            .Err(_) => .None
+        }
+    }
+    let .Some(raw_units) = raw_opt else {
+        if canon_va == 0u64 || (flags & NIRFLAG_LOCAL_CANON) == 0u32 {
+            if !mem_writable(local_or_remote_va, 4u64) { return ERROR_NOACCESS }
+            return if guest_write_u32(local_or_remote_va, ISLOCAL) { NERR_SUCCESS } else { ERROR_NOACCESS }
+        }
+        let loc = local_comp_units_for_is_remote()
+        let (loc_canon, _) = match canonicalize_name_units(loc.view_of(), NAMETYPE_COMPUTER, false) {
+            .Ok(p) => p
+            .Err(e) => return e
+        }
+        return is_remote_write_outputs(local_or_remote_va, ISLOCAL, canon_va, canon_len, loc_canon.view_of())
+    }
+    let stripped = if raw_units.len() > 2u64
+        && (raw_units[0] == U16_SLASH || raw_units[0] == U16_UNIX_SLASH)
+        && (raw_units[1] == U16_SLASH || raw_units[1] == U16_UNIX_SLASH)
+    {
+        units_slice(raw_units.view_of(), 2u64, raw_units.len())
+    } else {
+        raw_units
+    }
+    let (in_canon, _) = match canonicalize_name_units(stripped.view_of(), NAMETYPE_COMPUTER, false) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let loc = local_comp_units_for_is_remote()
+    let (loc_canon, _) = match canonicalize_name_units(loc.view_of(), NAMETYPE_COMPUTER, false) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let cmp = name_compare_units(in_canon.view_of(), loc_canon.view_of(), NAMETYPE_COMPUTER, NAME_ALREADY_CANONICAL)
+    let flag = if cmp == 0i32 { ISLOCAL } else { ISREMOTE }
+    is_remote_write_outputs(local_or_remote_va, flag, canon_va, canon_len, in_canon.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `NetValidateName` (`netapi32.rs` + `dnsapi.rs::dns_validate_name_units`)
+// ---------------------------------------------------------------------------
+
+priv fn is_dns_invalid_ascii(b: u8) -> bool {
+    // "{|}~[\\]^':;<=>?@!\"#$%&`()+/,"
+    (b >= 123u8 && b <= 126u8) || (b >= 91u8 && b <= 94u8) || b == 39u8
+        || (b >= 58u8 && b <= 64u8) || (b >= 33u8 && b <= 38u8) || b == 96u8
+        || b == 40u8 || b == 41u8 || b == 43u8 || b == 47u8 || b == 44u8
+}
+
+priv fn dns_validate_hostname_full(units: [u16]) -> u32 {
+    let n = units.len()
+    let has_extended = false
+    let has_underscore = false
+    let has_space = false
+    let has_invalid = false
+    let has_asterisk = false
+    let has_dot_dot = false
+    let has_long_label = false
+    let label_len: u32 = 0u32
+    for i in 0u64..n {
+        let ch = units[i]
+        if ch == U16_DOT {
+            label_len = 0u32
+            if i + 1u64 < n && units[i + 1u64] == U16_DOT { has_dot_dot = true }
+        } else {
+            if label_len > 62u32 { has_long_label = true }
+            label_len += 1u32
+        }
+        if ch <= 127u16 && is_dns_invalid_ascii(ch.to_u8()) {
+            has_invalid = true
+        } else if ch > 127u16 {
+            has_extended = true
+        } else if ch == U16_SPACE {
+            has_space = true
+        } else if ch == 95u16 {
+            has_underscore = true
+        } else if ch == U16_STAR {
+            has_asterisk = true
+        }
+    }
+    let bare_len = if n > 0u64 && units[n - 1u64] == U16_DOT { n - 1u64 } else { n }
+    if n == 0u64 || bare_len > 253u64 || has_long_label || has_dot_dot || (units[0] == U16_DOT && n > 1u64) {
+        return ERROR_INVALID_NAME
+    }
+    if has_extended || has_underscore { return DNS_ERROR_NON_RFC_NAME }
+    if has_space || has_invalid || has_asterisk { return DNS_ERROR_INVALID_NAME_CHAR }
+    ERROR_SUCCESS
+}
+
+pub fn api_net_validate_name(
+    server_va: u64,
+    name_va: u64,
+    account_va: u64,
+    password_va: u64,
+    name_type: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if name_va == 0u64 || name_type < 1i32 || name_type > NET_SETUP_DNS_MACHINE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if name_type != NET_SETUP_DNS_MACHINE || account_va != 0u64 || password_va != 0u64 {
+        return ERROR_NOT_SUPPORTED
+    }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return RPC_E_REMOTE_DISABLED
+        .Err(_) => return ERROR_INVALID_COMPUTERNAME
+    }
+    let units = read_wide_units_z(name_va, 256u64)
+    if units.len() > 255u64 || (units.len() > 0u64 && units[0] == U16_DOT) {
+        return ERROR_INVALID_NAME
+    }
+    let has_del = false
+    for i in 0u64..units.len() {
+        if units[i] < 32u16 { return ERROR_INVALID_NAME }
+        if units[i] == 0x7Fu16 { has_del = true }
+    }
+    let status = dns_validate_hostname_full(units.view_of())
+    if status == 0u32 && has_del { return DNS_ERROR_NON_RFC_NAME }
+    status
+}

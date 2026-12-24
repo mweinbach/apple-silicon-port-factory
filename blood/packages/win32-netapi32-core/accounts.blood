@@ -1,0 +1,1386 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs and netapi32/accounts.rs.
+// Upstream Wine 11.23 / 12.0-rc2 include/lmaccess.h and
+// dlls/netapi32/tests/access.c, Copyright 2002 Andriy Palamarchuk and the Wine
+// project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Account views of the in-process SAM (bridged via `NetApi32CoreHost`) merged
+/// with `NetApi32CoreState`'s process-local users and aliases, plus display,
+/// user/group/localgroup query/lifecycle, and `NetUserModalsGet` exports.
+namespace win32_netapi32_core
+
+pub struct AccountRow {
+    pub name: str
+    pub comment: str
+    pub full_name: str
+    pub id: u32
+    pub flags: u32
+    pub sid: Vec<u8>
+}
+
+pub fn empty_account_row() -> AccountRow {
+    AccountRow { name: "", comment: "", full_name: "", id: 0u32, flags: 0u32, sid: Vec.new() }
+}
+
+pub fn clone_account_row(r: AccountRow) -> AccountRow {
+    AccountRow {
+        name: r.name.clone()
+        comment: r.comment.clone()
+        full_name: r.full_name.clone()
+        id: r.id
+        flags: r.flags
+        sid: r.sid.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccountLayout {
+    AliasSid
+    AliasName
+    Name
+    NameComment
+    GroupId
+    GroupSid
+    Member
+    DisplayUser
+    DisplayMachine
+    DisplayGroup
+}
+
+priv fn layout_header(l: AccountLayout) -> u64 {
+    match l {
+        .Name | .AliasSid => 8u64
+        .AliasName => 24u64
+        .NameComment => 16u64
+        .GroupId => 24u64
+        .GroupSid => 32u64
+        .Member => 16u64
+        .DisplayUser => 40u64
+        .DisplayMachine | .DisplayGroup => 32u64
+    }
+}
+
+priv fn layout_group(level: u32) -> Result<AccountLayout, u32> {
+    match level {
+        0u32 => .Ok(.Name)
+        1u32 => .Ok(.NameComment)
+        2u32 => .Ok(.GroupId)
+        3u32 => .Ok(.GroupSid)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn layout_alias(level: u32) -> Result<AccountLayout, u32> {
+    match level {
+        0u32 => .Ok(.Name)
+        1u32 => .Ok(.NameComment)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn layout_member(level: u32) -> Result<AccountLayout, u32> {
+    match level {
+        0u32 => .Ok(.Name)
+        1u32 => .Ok(.Member)
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+pub fn pack_account_rows(
+    mut state: NetApi32CoreState,
+    layout: AccountLayout,
+    rows: [AccountRow],
+    start: u64,
+    max_bytes: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let header = layout_header(layout)
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    let sid_bytes: u64 = 0u64
+    let lim = max_bytes.to_u64()
+    for i in start..rows.len() {
+        let sid_size: u64 = match layout {
+            .GroupSid => 28u64
+            .AliasSid | .AliasName => rows[i].sid.len()
+            _ => 0u64
+        }
+        let sz = header + sid_size
+        if layout != .AliasSid { sz += wstr_bytes(rows[i].name) }
+        if layout != .Name && layout != .Member && layout != .AliasSid && layout != .AliasName {
+            sz += wstr_bytes(rows[i].comment)
+        }
+        if layout == .DisplayUser { sz += wstr_bytes(rows[i].full_name) }
+        if sz > lim - bytes { break }
+        sid_bytes += sid_size
+        bytes += sz
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let base_idx: u32 = if layout == .DisplayUser || layout == .DisplayMachine || layout == .DisplayGroup {
+        if start > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let b = low_u32(start)
+        if count > (std.u32.MAX - b).to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        b
+    } else {
+        0u32
+    }
+    let cursor = count * header
+    let p = NetBufPacker.alloc(mut state, bytes, cursor + sid_bytes)?
+    for i in 0u64..count {
+        let r = start + i
+        let off = i * header
+        let name_ptr: u64 = if layout == .AliasSid { 0u64 } else { p.push_wstr(rows[r].name) }
+        let next_idx = base_idx + low_u32(i) + 1u32
+        match layout {
+            .AliasSid | .AliasName => {
+                let sid_va = p.base + cursor
+                if rows[r].sid.len() > 0u64 {
+                    let _ = guest_write_exact(sid_va, rows[r].sid.view_of())
+                    cursor += rows[r].sid.len()
+                }
+                if layout == .AliasSid {
+                    p.w_u64(off, sid_va)
+                } else {
+                    p.w_u64(off, sid_va)
+                    p.w_u32(off + 8u64, rows[r].flags)
+                    p.w_u64(off + 16u64, name_ptr)
+                }
+            }
+            .Name => { p.w_u64(off, name_ptr) }
+            .NameComment => {
+                let cp = p.push_wstr(rows[r].comment)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+            }
+            .GroupId => {
+                let cp = p.push_wstr(rows[r].comment)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+                p.w_u32(off + 16u64, rows[r].id)
+                p.w_u32(off + 20u64, rows[r].flags)
+            }
+            .GroupSid => {
+                let sid_va = p.base + cursor
+                let sid_arr = make_user_sid(rows[r].id)
+                let _ = guest_write_exact(sid_va, sid_arr)
+                cursor += 28u64
+                let cp = p.push_wstr(rows[r].comment)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+                p.w_u64(off + 16u64, sid_va)
+                p.w_u32(off + 24u64, rows[r].flags)
+            }
+            .Member => {
+                p.w_u64(off, name_ptr)
+                p.w_u32(off + 8u64, rows[r].flags)
+            }
+            .DisplayUser => {
+                let cp = p.push_wstr(rows[r].comment)
+                let fp = p.push_wstr(rows[r].full_name)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+                p.w_u32(off + 16u64, rows[r].flags)
+                p.w_u64(off + 24u64, fp)
+                p.w_u32(off + 32u64, rows[r].id)
+                p.w_u32(off + 36u64, next_idx)
+            }
+            .DisplayMachine => {
+                let cp = p.push_wstr(rows[r].comment)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+                p.w_u32(off + 16u64, rows[r].flags)
+                p.w_u32(off + 20u64, rows[r].id)
+                p.w_u32(off + 24u64, next_idx)
+            }
+            .DisplayGroup => {
+                let cp = p.push_wstr(rows[r].comment)
+                p.w_u64(off, name_ptr)
+                p.w_u64(off + 8u64, cp)
+                p.w_u32(off + 16u64, rows[r].id)
+                p.w_u32(off + 20u64, rows[r].flags)
+                p.w_u32(off + 24u64, next_idx)
+            }
+        }
+    }
+    let ptr = p.finish(mut state)?
+    .Ok((ptr, count))
+}
+
+// ---------------------------------------------------------------------------
+// SAM snapshot helpers
+// ---------------------------------------------------------------------------
+
+priv fn sam_display_flags(control: u32) -> u32 {
+    let flags = UF_SCRIPT
+    if (control & SAM_USER_ACCOUNT_DISABLED) != 0u32 { flags |= UF_ACCOUNTDISABLE }
+    if (control & SAM_USER_NORMAL_ACCOUNT) != 0u32 { flags |= UF_NORMAL_ACCOUNT }
+    if (control & SAM_USER_DONT_EXPIRE_PASSWORD) != 0u32 { flags |= UF_DONT_EXPIRE_PASSWD }
+    if (control & SAM_USER_WORKSTATION_TRUST_ACCOUNT) != 0u32 { flags |= UF_WORKSTATION_TRUST_ACCOUNT }
+    if (control & SAM_USER_SERVER_TRUST_ACCOUNT) != 0u32 { flags |= UF_SERVER_TRUST_ACCOUNT }
+    flags
+}
+
+pub fn sam_current_user_name() -> Result<str, u32> needs { NetApi32CoreHost } {
+    let uid = NetApi32CoreHost.current_uid()
+    let rid = if uid > std.u32.MAX - 1000u32 { std.u32.MAX } else { 1000u32 + uid }
+    match (try NetApi32CoreHost.sam_lookup_id(false, rid)) {
+        .Ok(info) => if info.sid_type == SID_TYPE_USER { .Ok(info.name) } else { .Err(NERR_USER_NOT_FOUND) }
+        .Err(e) => if e.code == ERROR_NONE_MAPPED { .Err(NERR_USER_NOT_FOUND) } else { .Err(e.code) }
+    }
+}
+
+pub fn find_rid_by_name(items: [HostSamRidName], name: str) -> Option<u32> {
+    for i in 0u64..items.len() {
+        if eq_wupper(items[i].name, name) { return .Some(items[i].rid) }
+    }
+    .None
+}
+
+pub fn find_group_by_name(items: [HostSamGroup], name: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if eq_wupper(items[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn sam_alias_exists(name: str) -> Result<bool, u32> needs { NetApi32CoreHost } {
+    let b_list = match (try NetApi32CoreHost.sam_enum_aliases(true)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..b_list.len() {
+        if eq_wupper(b_list[i].name, name) { return .Ok(true) }
+    }
+    let d_list = match (try NetApi32CoreHost.sam_enum_aliases(false)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..d_list.len() {
+        if eq_wupper(d_list[i].name, name) { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+pub fn check_new_alias_sam(name: str) -> Result<(), u32> needs { NetApi32CoreHost } {
+    let d_aliases = match (try NetApi32CoreHost.sam_enum_aliases(false)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..d_aliases.len() {
+        if eq_wupper(d_aliases[i].name, name) { return .Err(ERROR_ALIAS_EXISTS) }
+    }
+    let groups = match (try NetApi32CoreHost.sam_enum_groups()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..groups.len() {
+        if eq_wupper(groups[i].name, name) { return .Err(NERR_GROUP_EXISTS) }
+    }
+    let users = match (try NetApi32CoreHost.sam_enum_users()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    if find_rid_by_name(users.view_of(), name).is_some() { return .Err(NERR_USER_EXISTS) }
+    let b_aliases = match (try NetApi32CoreHost.sam_enum_aliases(true)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..b_aliases.len() {
+        if eq_wupper(b_aliases[i].name, name) { return .Err(ERROR_ALIAS_EXISTS) }
+    }
+    .Ok(())
+}
+
+pub fn check_local_alias(state: NetApi32CoreState, name: str, has_except: bool, except_idx: u64) -> Result<(), u32> {
+    for i in 0u64..state.added_groups.len() {
+        if (!has_except || i != except_idx) && eq_wupper(state.added_groups[i].name, name) {
+            return .Err(ERROR_ALIAS_EXISTS)
+        }
+    }
+    for i in 0u64..state.added_users.len() {
+        if eq_wupper(state.added_users[i].name, name) { return .Err(NERR_USER_EXISTS) }
+    }
+    .Ok(())
+}
+
+priv fn fetch_groups_rows() -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let groups = match (try NetApi32CoreHost.sam_enum_groups()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let out: Vec<AccountRow> = Vec.with_capacity(groups.len())
+    for i in 0u64..groups.len() {
+        out.push(AccountRow {
+            name: groups[i].name.clone()
+            comment: groups[i].comment.clone()
+            full_name: ""
+            id: groups[i].rid
+            flags: GROUP_ATTRIBUTES
+            sid: Vec.new()
+        })
+    }
+    .Ok(out)
+}
+
+priv fn fetch_group_members_rows(
+    state: NetApi32CoreState,
+    group_name: str,
+) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let groups = match (try NetApi32CoreHost.sam_enum_groups()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let .Some(gpos) = find_group_by_name(groups.view_of(), group_name) else {
+        return .Err(NERR_GROUP_NOT_FOUND)
+    }
+    let gid = groups[gpos].rid
+    let members = match (try NetApi32CoreHost.sam_get_group_members(gid)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let rows: Vec<AccountRow> = Vec.new()
+    for i in 0u64..members.len() {
+        match (try NetApi32CoreHost.sam_lookup_id(false, members[i].rid)) {
+            .Ok(info) => {
+                if info.sid_type == SID_TYPE_USER {
+                    rows.push(AccountRow {
+                        name: info.name
+                        comment: ""
+                        full_name: ""
+                        id: members[i].rid
+                        flags: members[i].attributes
+                        sid: Vec.new()
+                    })
+                }
+            }
+            .Err(e) => {
+                if e.code != ERROR_NONE_MAPPED { return .Err(e.code) }
+            }
+        }
+    }
+    for i in 0u64..state.added_users.len() {
+        let in_g = for j in 0u64..state.added_users[i].groups.len() {
+            if state.added_users[i].groups[j] == gid { break true }
+        } else { false }
+        if !in_g { continue }
+        let dup = for k in 0u64..rows.len() {
+            if eq_wupper(rows[k].name, state.added_users[i].name) { break true }
+        } else { false }
+        if !dup {
+            rows.push(AccountRow {
+                name: state.added_users[i].name.clone()
+                comment: ""
+                full_name: ""
+                id: state.added_users[i].rid
+                flags: GROUP_ATTRIBUTES
+                sid: Vec.new()
+            })
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn fetch_aliases_rows(state: NetApi32CoreState, level: u32) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let rows: Vec<AccountRow> = Vec.new()
+    let b_list = match (try NetApi32CoreHost.sam_enum_aliases(true)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..b_list.len() {
+        rows.push(AccountRow {
+            name: b_list[i].name.clone()
+            comment: if level == 1u32 { b_list[i].comment.clone() } else { "" }
+            full_name: ""
+            id: b_list[i].rid
+            flags: 0u32
+            sid: Vec.new()
+        })
+    }
+    let d_list = match (try NetApi32CoreHost.sam_enum_aliases(false)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    for i in 0u64..d_list.len() {
+        rows.push(AccountRow {
+            name: d_list[i].name.clone()
+            comment: if level == 1u32 { d_list[i].comment.clone() } else { "" }
+            full_name: ""
+            id: d_list[i].rid
+            flags: 0u32
+            sid: Vec.new()
+        })
+    }
+    for i in 0u64..state.added_groups.len() {
+        let dup = for k in 0u64..rows.len() {
+            if eq_wupper(rows[k].name, state.added_groups[i].name) { break true }
+        } else { false }
+        if !dup {
+            rows.push(AccountRow {
+                name: state.added_groups[i].name.clone()
+                comment: state.added_groups[i].comment.clone()
+                full_name: ""
+                id: 0u32
+                flags: 0u32
+                sid: Vec.new()
+            })
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn sid_matches_prefix(sid: [u8], prefix: [u8]) -> bool {
+    if sid.len() != prefix.len() + 4u64 { return false }
+    for i in 2u64..prefix.len() {
+        if sid[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn fetch_alias_members_rows(
+    state: NetApi32CoreState,
+    name: str,
+    level: u32,
+) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let b_list = match (try NetApi32CoreHost.sam_enum_aliases(true)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let found_builtin: Option<u32> = .None
+    for i in 0u64..b_list.len() {
+        if eq_wupper(b_list[i].name, name) {
+            found_builtin = .Some(b_list[i].rid)
+            break
+        }
+    }
+    let d_list = match (try NetApi32CoreHost.sam_enum_aliases(false)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let found_domain: Option<u32> = .None
+    if found_builtin.is_none() {
+        for i in 0u64..d_list.len() {
+            if eq_wupper(d_list[i].name, name) {
+                found_domain = .Some(d_list[i].rid)
+                break
+            }
+        }
+    }
+    let machine = host_computer_name()
+    if found_builtin.is_none() && found_domain.is_none() {
+        let local_pos: Option<u64> = .None
+        for i in 0u64..state.added_groups.len() {
+            if eq_wupper(state.added_groups[i].name, name) {
+                local_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = local_pos else { return .Err(ERROR_NO_SUCH_ALIAS) }
+        let out: Vec<AccountRow> = Vec.new()
+        for i in 0u64..state.added_groups[pos].members.len() {
+            let rid = state.added_groups[pos].members[i]
+            let row = AccountRow {
+                name: ""
+                comment: ""
+                full_name: ""
+                id: rid
+                flags: 0u32
+                sid: make_user_sid_vec(rid)
+            }
+            if level != 0u32 {
+                let local_user_name: Option<str> = .None
+                for u in 0u64..state.added_users.len() {
+                    if state.added_users[u].rid == rid {
+                        local_user_name = .Some(state.added_users[u].name.clone())
+                        break
+                    }
+                }
+                let (acct, kind): (str, u32) = match local_user_name {
+                    .Some(un) => (un, SID_TYPE_USER)
+                    .None => match (try NetApi32CoreHost.sam_lookup_id(false, rid)) {
+                        .Ok(info) => (info.name, info.sid_type)
+                        .Err(e) => return .Err(e.code)
+                    }
+                }
+                row.name = if level == 1u32 { acct } else { "${machine}\\${acct}" }
+                row.flags = kind
+            }
+            out.push(move row)
+        }
+        return .Ok(out)
+    }
+    let (is_builtin, aid): (bool, u32) = match found_builtin {
+        .Some(r) => (true, r)
+        .None => match found_domain {
+            .Some(r) => (false, r)
+            .None => return .Err(ERROR_NO_SUCH_ALIAS)
+        }
+    }
+    let sids = match (try NetApi32CoreHost.sam_get_alias_members(is_builtin, aid)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let dom_sid = make_domain_sid()
+    let bi_sid = builtin_sid()
+    let rows: Vec<AccountRow> = Vec.new()
+    for i in 0u64..sids.len() {
+        let s = sids[i].clone()
+        if s.len() < 8u64 || s[0] != 1u8 || s[1] > 15u8 || s.len() != (8u64 + s[1].to_u64() * 4u64) {
+            return .Err(NERR_INTERNAL_ERROR)
+        }
+        let row = AccountRow { name: "", comment: "", full_name: "", id: 0u32, flags: 0u32, sid: s }
+        if level != 0u32 {
+            let (cat_bi, prefix): (bool, str) = if sid_matches_prefix(row.sid.view_of(), dom_sid) {
+                (false, machine.clone())
+            } else if sid_matches_prefix(row.sid.view_of(), bi_sid) {
+                (true, "BUILTIN")
+            } else {
+                return .Err(ERROR_NONE_MAPPED)
+            }
+            let rid = std.bytes.load_u32_le(row.sid.view_of(), row.sid.len() - 4u64)
+            let info = match (try NetApi32CoreHost.sam_lookup_id(cat_bi, rid)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.code)
+            }
+            row.flags = info.sid_type
+            row.name = if level == 1u32 { info.name } else { "${prefix}\\${info.name}" }
+        }
+        rows.push(move row)
+    }
+    .Ok(rows)
+}
+
+priv fn fetch_user_groups_rows(
+    state: NetApi32CoreState,
+    raw_name: str,
+    is_local: bool,
+    flags: u32,
+) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    if is_local && (flags & ~1u32) != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let name: str = if is_local {
+        match split_once_backslash(raw_name) {
+            .Some((dom, acct)) => {
+                if dom != "." && !eq_wupper(dom, host_computer_name()) {
+                    return .Err(NERR_DC_NOT_FOUND)
+                }
+                acct
+            }
+            .None => raw_name.clone()
+        }
+    } else {
+        raw_name.clone()
+    }
+    let users = match (try NetApi32CoreHost.sam_enum_users()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let sids: Vec<Vec<u8>> = Vec.new()
+    let group_rids: Vec<(u32, u32)> = Vec.new()
+    match find_rid_by_name(users.view_of(), name) {
+        .Some(id) => {
+            sids.push(make_user_sid_vec(id))
+            if !(is_local && flags == 0u32) {
+                let gms = match (try NetApi32CoreHost.sam_get_user_groups(id)) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e.code)
+                }
+                for i in 0u64..gms.len() { group_rids.push((gms[i].rid, gms[i].attributes)) }
+            }
+        }
+        .None => {
+            let found_u: Option<u64> = .None
+            for i in 0u64..state.added_users.len() {
+                if eq_wupper(state.added_users[i].name, name) {
+                    found_u = .Some(i)
+                    break
+                }
+            }
+            let .Some(up) = found_u else { return .Err(NERR_USER_NOT_FOUND) }
+            sids.push(make_user_sid_vec(state.added_users[up].rid))
+            for i in 0u64..state.added_users[up].groups.len() {
+                group_rids.push((state.added_users[up].groups[i], GROUP_ATTRIBUTES))
+            }
+        }
+    }
+    let rows: Vec<AccountRow> = Vec.new()
+    if is_local {
+        if (flags & 1u32) != 0u32 {
+            for i in 0u64..group_rids.len() { sids.push(make_user_sid_vec(group_rids[i].0)) }
+        }
+        let b_ids = match (try NetApi32CoreHost.sam_get_alias_membership(true, sids.view_of())) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e.code)
+        }
+        for i in 0u64..b_ids.len() {
+            let info = match (try NetApi32CoreHost.sam_lookup_id(true, b_ids[i])) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.code)
+            }
+            rows.push(AccountRow { name: info.name, comment: "", full_name: "", id: b_ids[i], flags: 0u32, sid: Vec.new() })
+        }
+        let d_ids = match (try NetApi32CoreHost.sam_get_alias_membership(false, sids.view_of())) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e.code)
+        }
+        for i in 0u64..d_ids.len() {
+            let info = match (try NetApi32CoreHost.sam_lookup_id(false, d_ids[i])) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.code)
+            }
+            rows.push(AccountRow { name: info.name, comment: "", full_name: "", id: d_ids[i], flags: 0u32, sid: Vec.new() })
+        }
+        for i in 0u64..state.added_groups.len() {
+            let hit = false
+            for m in 0u64..state.added_groups[i].members.len() {
+                let msid = make_user_sid(state.added_groups[i].members[m])
+                for s in 0u64..sids.len() {
+                    if sids[s].len() == 28u64 {
+                        let same = for b in 0u64..28u64 {
+                            if sids[s][b] != msid[b] { break false }
+                        } else { true }
+                        if same {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if hit { break }
+            }
+            if hit {
+                rows.push(AccountRow { name: state.added_groups[i].name.clone(), comment: "", full_name: "", id: 0u32, flags: 0u32, sid: Vec.new() })
+            }
+        }
+    } else {
+        for i in 0u64..group_rids.len() {
+            let info = match (try NetApi32CoreHost.sam_lookup_id(false, group_rids[i].0)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.code)
+            }
+            rows.push(AccountRow { name: info.name, comment: "", full_name: "", id: group_rids[i].0, flags: group_rids[i].1, sid: Vec.new() })
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn fetch_display_users(state: NetApi32CoreState, mask: u32) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let users = match (try NetApi32CoreHost.sam_enum_users()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let rows: Vec<AccountRow> = Vec.new()
+    for i in 0u64..users.len() {
+        let u = match (try NetApi32CoreHost.sam_query_user(users[i].rid, false)) {
+            .Ok(v) => v
+            .Err(e) => {
+                if e.code == NERR_USER_NOT_FOUND { continue }
+                return .Err(e.code)
+            }
+        }
+        let fl = sam_display_flags(u.user_account_control)
+        if (fl & mask) != 0u32 {
+            rows.push(AccountRow {
+                name: u.name
+                comment: u.admin_comment
+                full_name: u.full_name
+                id: u.rid
+                flags: fl
+                sid: Vec.new()
+            })
+        }
+    }
+    for i in 0u64..state.added_users.len() {
+        let fl = state.added_users[i].flags
+        if (fl & mask) == 0u32 { continue }
+        let dup = for k in 0u64..rows.len() {
+            if eq_wupper(rows[k].name, state.added_users[i].name) { break true }
+        } else { false }
+        if !dup {
+            rows.push(AccountRow {
+                name: state.added_users[i].name.clone()
+                comment: state.added_users[i].comment.clone()
+                full_name: state.added_users[i].full_name.clone()
+                id: state.added_users[i].rid
+                flags: fl
+                sid: Vec.new()
+            })
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn sort_account_rows(mut rows: Vec<AccountRow>) {
+    // Simple insertion sort by BMP `compare_wupper` (account tables are small).
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && compare_wupper(rows[j].name, rows[j - 1u64].name) == .Less {
+            rows.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn fetch_display_rows(state: NetApi32CoreState, level: u32) -> Result<Vec<AccountRow>, u32> needs { NetApi32CoreHost } {
+    let rows = if level == 1u32 {
+        fetch_display_users(state, UF_NORMAL_ACCOUNT)?
+    } else if level == 2u32 {
+        fetch_display_users(state, UF_WORKSTATION_TRUST_ACCOUNT | UF_SERVER_TRUST_ACCOUNT)?
+    } else if level == 3u32 {
+        fetch_groups_rows()?
+    } else {
+        return .Err(ERROR_INVALID_LEVEL)
+    }
+    sort_account_rows(mut rows)
+    .Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Exported account query & basic user/localgroup APIs
+// ---------------------------------------------------------------------------
+
+priv fn finish_account_enum(
+    mut state: NetApi32CoreState,
+    layout: AccountLayout,
+    rows: [AccountRow],
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start: u64 = if resume_va == 0u64 { 0u64 } else { guest_read_u64(resume_va) ?? 0u64 }
+    let eff_start = if start > rows.len() { rows.len() } else { start }
+    let rem = rows.len() - eff_start
+    if rem > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let (buffer, count) = match pack_account_rows(mut state, layout, rows, eff_start, prefmaxlen) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64(buf_va, buffer)
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, low_u32(rem))
+    let more = count < rem
+    if resume_va != 0u64 {
+        let _ = guest_write_u64(resume_va, if more { eff_start + count } else { 0u64 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+priv fn init_acct_enum(
+    server_va: u64,
+    buf_va: u64,
+    entries_va: u64,
+    total_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    match validate_servername(server_va) {
+        .Ok(true) => .Ok(())
+        .Ok(false) => .Err(NERR_INVALID_COMPUTER)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn api_net_group_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let layout = match layout_group(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    let groups = match fetch_groups_rows() {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let one: Vec<AccountRow> = Vec.with_capacity(1u64)
+    for i in 0u64..groups.len() {
+        if eq_wupper(groups[i].name, name) {
+            one.push(clone_account_row(groups[i]))
+            break
+        }
+    }
+    if one.len() == 0u64 { return NERR_GROUP_NOT_FOUND }
+    match pack_account_rows(mut state, layout, one.view_of(), 0u64, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, 1u64)) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_group_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    let layout = match layout_group(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let rows = match fetch_groups_rows() {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, layout, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, resume_va)
+}
+
+pub fn api_net_group_get_users(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    let layout = match layout_member(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    if group_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    let rows = match fetch_group_members_rows(state, name) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, layout, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, resume_va)
+}
+
+pub fn api_net_user_get_groups(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    user_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    let layout = match layout_member(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    if user_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(user_va, DEFAULT_MAX_STR_LEN)
+    let rows = match fetch_user_groups_rows(state, name, false, 0u32) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, layout, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, 0u64)
+}
+
+pub fn api_net_user_get_local_groups(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    user_va: u64,
+    level: u32,
+    flags: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if user_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(user_va, DEFAULT_MAX_STR_LEN)
+    let rows = match fetch_user_groups_rows(state, name, true, flags) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, .Name, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, 0u64)
+}
+
+pub fn api_net_local_group_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    let layout = match layout_alias(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let rows = match fetch_aliases_rows(state, level) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, layout, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, resume_va)
+}
+
+pub fn api_net_local_group_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let layout = match layout_alias(level) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let rows = match fetch_aliases_rows(state, level) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    let one: Vec<AccountRow> = Vec.with_capacity(1u64)
+    for i in 0u64..rows.len() {
+        if eq_wupper(rows[i].name, name) {
+            one.push(clone_account_row(rows[i]))
+            break
+        }
+    }
+    if one.len() == 0u64 { return NERR_GROUP_NOT_FOUND }
+    match pack_account_rows(mut state, layout, one.view_of(), 0u64, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, 1u64)) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_local_group_get_members(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
+    let layout: AccountLayout = match level {
+        0u32 => .AliasSid
+        1u32 | 2u32 => .AliasName
+        3u32 => .Name
+        _ => return ERROR_INVALID_LEVEL
+    }
+    if group_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    let rows = match fetch_alias_members_rows(state, name, level) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    finish_account_enum(mut state, layout, rows.view_of(), buf_va, prefmaxlen, entries_va, total_va, resume_va)
+}
+
+pub fn api_net_get_display_information_index(
+    state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    prefix_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if prefix_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let rows = match fetch_display_rows(state, level) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let prefix = read_wide_z_lossy(prefix_va, DEFAULT_MAX_STR_LEN)
+    let start: u64 = 0u64
+    while start < rows.len() && compare_wupper(rows[start].name, prefix) == .Less {
+        start += 1u64
+    }
+    if start == rows.len() { return ERROR_NO_MORE_ITEMS }
+    if start > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_write_u32(index_va, low_u32(start))
+    NERR_SUCCESS
+}
+
+pub fn api_net_query_display_information(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    index: u32,
+    entries_requested: u32,
+    prefmaxlen: u32,
+    returned_va: u64,
+    sorted_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if returned_va == 0u64 || sorted_buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u32(returned_va, 0u32)
+    let _ = guest_write_u64(sorted_buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_ACCESS_DENIED
+        .Err(e) => return e
+    }
+    let layout: AccountLayout = match level {
+        1u32 => .DisplayUser
+        2u32 => .DisplayMachine
+        3u32 => .DisplayGroup
+        _ => return ERROR_INVALID_LEVEL
+    }
+    let rows = match fetch_display_rows(state, level) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let start = index.to_u64()
+    if start >= rows.len() || entries_requested == 0u32 { return NERR_SUCCESS }
+    let cap_req = if entries_requested < 100u32 { entries_requested.to_u64() } else { 100u64 }
+    let avail = rows.len() - start
+    let limit = if avail < cap_req { avail } else { cap_req }
+    let page: Vec<AccountRow> = Vec.with_capacity(limit)
+    for i in 0u64..limit { page.push(clone_account_row(rows[start + i])) }
+    // Pass `start` via slice copy: pack_account_rows uses `start` as both slice start and display base.
+    // Pad head with empty rows is unnecessary; pack directly using a small helper.
+    let (buf, count) = match pack_display_page(mut state, layout, page.view_of(), start, prefmaxlen) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64(sorted_buf_va, buf)
+    let _ = guest_write_u32(returned_va, low_u32(count))
+    if start + count < rows.len() { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+priv fn pack_display_page(
+    mut state: NetApi32CoreState,
+    layout: AccountLayout,
+    rows: [AccountRow],
+    base_start: u64,
+    max_bytes: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if base_start > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let (ptr, count) = pack_account_rows(mut state, layout, rows, 0u64, max_bytes)?
+    if count > 0u64 && base_start > 0u64 {
+        let base_u32 = low_u32(base_start)
+        if count > (std.u32.MAX - base_u32).to_u64() {
+            netapi_free(mut state, ptr)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let header = layout_header(layout)
+        let idx_off: u64 = if layout == .DisplayUser { 36u64 } else { 24u64 }
+        for i in 0u64..count {
+            let _ = guest_write_u32(ptr + i * header + idx_off, base_u32 + low_u32(i) + 1u32)
+        }
+    }
+    .Ok((ptr, count))
+}
+
+pub fn api_net_user_modals_get(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if level == 0u32 || level == 3u32 {
+        return get_user_modals(mut state, level, buf_va)
+    } else if level == 1u32 {
+        let primary = match (try NetApi32CoreHost.sam_replica_source()) {
+            .Ok(s) => s
+            .Err(e) => return e.code
+        }
+        let hdr: u64 = 16u64
+        let p = match NetBufPacker.alloc(mut state, hdr + wstr_bytes(primary), hdr) {
+            .Ok(pk) => pk
+            .Err(e) => return e
+        }
+        let pp = p.push_wstr(primary)
+        p.w_u32(0u64, 0u32) // UAS_ROLE_STANDALONE
+        p.w_u64(8u64, pp)
+        p.publish(mut state, buf_va)
+    } else if level == 2u32 {
+        let domain = host_computer_name()
+        let sid = make_domain_sid()
+        let hdr: u64 = 16u64
+        let total = hdr + 24u64 + wstr_bytes(domain)
+        let p = match NetBufPacker.alloc(mut state, total, hdr) {
+            .Ok(pk) => pk
+            .Err(e) => return e
+        }
+        let sp = p.push_bytes(sid)
+        let dp = p.push_wstr(domain)
+        p.w_u64(0u64, dp)
+        p.w_u64(8u64, sp)
+        p.publish(mut state, buf_va)
+    } else {
+        ERROR_INVALID_LEVEL
+    }
+}
+
+pub fn api_net_user_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if level < 1u32 || level > 4u32 { return ERROR_INVALID_LEVEL }
+    let name_va = guest_read_u64(buf_va) ?? 0u64
+    if name_va == 0u64 { return NERR_BAD_USERNAME }
+    let name = read_wide_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    if name.is_empty() || name.len() > LM20_UNLEN { return NERR_BAD_USERNAME }
+    let pw_va = guest_read_u64(buf_va + 8u64) ?? 0u64
+    let password: str = if pw_va == 0u64 {
+        ""
+    } else {
+        let pw = read_wide_z_lossy(pw_va, DEFAULT_MAX_STR_LEN)
+        if pw.len() > PWLEN { return NERR_PASSWORD_TOO_SHORT }
+        pw
+    }
+    let pw_age = guest_read_u32(buf_va + 16u64) ?? 0u32
+    let priv_level = guest_read_u32(buf_va + 20u64) ?? 0u32
+    let home_va = guest_read_u64(buf_va + 24u64) ?? 0u64
+    let home_dir = if home_va == 0u64 { "" } else { read_wide_z_lossy(home_va, DEFAULT_MAX_STR_LEN) }
+    let comment_va = guest_read_u64(buf_va + 32u64) ?? 0u64
+    let comment = if comment_va == 0u64 { "" } else { read_wide_z_lossy(comment_va, DEFAULT_MAX_STR_LEN) }
+    let flags_in = guest_read_u32(buf_va + 40u64) ?? 0u32
+    let script_va = guest_read_u64(buf_va + 48u64) ?? 0u64
+    let script_path = if script_va == 0u64 { "" } else { read_wide_z_lossy(script_va, DEFAULT_MAX_STR_LEN) }
+    if check_new_alias_sam(name) is .Err(e) { return e }
+    if check_local_alias(state, name, false, 0u64) is .Err(e) { return e }
+    let rid = state.next_user_rid
+    if rid == std.u32.MAX { return ERROR_NOT_ENOUGH_MEMORY }
+    state.next_user_rid = rid + 1u32
+    let groups: Vec<u32> = Vec.with_capacity(1u64)
+    groups.push(DOMAIN_GROUP_RID_USERS)
+    state.added_users.push(UserRecord {
+        name
+        password
+        full_name: ""
+        comment
+        usr_comment: ""
+        home_dir
+        script_path
+        profile: ""
+        home_drive: ""
+        priv_level
+        flags: if flags_in == 0u32 { UF_NORMAL_ACCOUNT | UF_SCRIPT } else { flags_in }
+        password_age: pw_age
+        rid
+        primary_group: DOMAIN_GROUP_RID_USERS
+        groups
+    })
+    NERR_SUCCESS
+}
+
+pub fn api_net_user_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    user_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if user_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(user_va, DEFAULT_MAX_STR_LEN)
+    let found: Option<u64> = .None
+    for i in 0u64..state.added_users.len() {
+        if ascii_eq_ci(state.added_users[i].name, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return NERR_USER_NOT_FOUND }
+    let rid = state.added_users[pos].rid
+    let _ = state.added_users.try_remove(pos)
+    for grp in mut state.added_groups {
+        let kept: Vec<u32> = Vec.new()
+        for j in 0u64..grp.members.len() {
+            if grp.members[j] != rid {
+                kept.push(grp.members[j])
+            }
+        }
+        grp.members = move kept
+    }
+    NERR_SUCCESS
+}
+
+pub fn api_net_user_change_password(
+    mut state: NetApi32CoreState,
+    user_va: u64,
+    old_pw_va: u64,
+    new_pw_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_va == 0u64 || old_pw_va == 0u64 || new_pw_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(user_va, DEFAULT_MAX_STR_LEN)
+    let old_pw = read_wide_z_lossy(old_pw_va, DEFAULT_MAX_STR_LEN)
+    let new_pw = read_wide_z_lossy(new_pw_va, DEFAULT_MAX_STR_LEN)
+    let found: Option<u64> = .None
+    for i in 0u64..state.added_users.len() {
+        if ascii_eq_ci(state.added_users[i].name, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return NERR_USER_NOT_FOUND }
+    if state.added_users[pos].password != old_pw { return ERROR_INVALID_PASSWORD }
+    if new_pw.len() > PWLEN { return ERROR_PASSWORD_RESTRICTION }
+    state.added_users[pos].password = new_pw
+    NERR_SUCCESS
+}
+
+pub fn api_net_local_group_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if level != 0u32 && level != 1u32 { return ERROR_INVALID_LEVEL }
+    let name = match checked_alias(guest_read_u64(buf_va) ?? 0u64, parm_err_va) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let comment: str = if level == 1u32 {
+        match checked_comment(guest_read_u64(buf_va + 8u64) ?? 0u64, MAXCOMMENTSZ, parm_err_va, 2u32) {
+            .Ok(c) => c
+            .Err(e) => return e
+        }
+    } else {
+        ""
+    }
+    if check_new_alias_sam(name) is .Err(e) { return e }
+    if check_local_alias(state, name, false, 0u64) is .Err(e) { return e }
+    state.added_groups.push(LocalGroupRecord { name, comment, members: Vec.new() })
+    NERR_SUCCESS
+}
+
+pub fn api_net_local_group_set_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
+    if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    match sam_alias_exists(name) {
+        .Ok(true) => return ERROR_ACCESS_DENIED
+        .Ok(false) => {}
+        .Err(e) => return e
+    }
+    let change: str = if level == 0u32 {
+        match checked_alias(guest_read_u64(buf_va) ?? 0u64, parm_err_va) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+    } else if level == 1u32 || level == 1002u32 {
+        let ptr_off: u64 = if level == 1u32 { 8u64 } else { 0u64 }
+        match checked_comment(guest_read_u64(buf_va + ptr_off) ?? 0u64, MAXCOMMENTSZ, parm_err_va, 2u32) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+    } else {
+        return ERROR_INVALID_LEVEL
+    }
+    if level == 0u32 {
+        if check_new_alias_sam(change) is .Err(e) { return e }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..state.added_groups.len() {
+        if eq_wupper(state.added_groups[i].name, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return ERROR_NO_SUCH_ALIAS }
+    if level == 0u32 {
+        if check_local_alias(state, change, true, pos) is .Err(e) { return e }
+        state.added_groups[pos].name = change
+    } else {
+        state.added_groups[pos].comment = change
+    }
+    NERR_SUCCESS
+}
+
+pub fn api_net_local_group_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    group_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if group_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let name = read_wide_z_lossy(group_va, DEFAULT_MAX_STR_LEN)
+    for i in 0u64..state.added_groups.len() {
+        if eq_wupper(state.added_groups[i].name, name) {
+            let _ = state.added_groups.try_remove(i)
+            return NERR_SUCCESS
+        }
+    }
+    NERR_GROUP_NOT_FOUND
+}

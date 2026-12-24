@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32/{security_helpers,debug_output,site124}.rs
+// and crates/win32-rt/src/misc/netapi32.rs (`NetpDeleteSecurityObject`).
+// Upstream references: OpenNT secobj.h/netlib.h/netlibnt.h/netdebug.h,
+// MinGW-w64 public-domain lmserver.h/dsgetdc.h, Wine 12.0-rc2
+// dlls/netapi32/netapi32.spec (Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local NetAPI security/privilege helpers (`NetpGetFileSecurity`,
+/// `NetpSetFileSecurity`, `NetpCreateSecurityObject`, `NetpDeleteSecurityObject`,
+/// `NetpAccessCheck`, `NetpGetPrivilege`, `NetpReleasePrivilege`), diagnostic
+/// debug output (`NetpDbgPrint`, `NetpHexDump`, `NetpDbgDisplayServerInfo`),
+/// and Active Directory subnet syntax validation (`DsValidateSubnetName`,
+/// `DsValidateSubnetNameA`, `DsValidateSubnetNameW`).
+namespace win32_netapi32_core
+
+priv const MAX_ACE_DATA_ENTRIES: u64 = 4096u64
+priv const MAX_PRIVILEGE_REQUESTS: u64 = 64u64
+priv const HEX_ROW_BYTES: u64 = 16u64
+priv const MAX_HEX_DUMP_BYTES: u64 = 65_536u64
+priv const MAX_DISPLAY_WCHARS: u64 = 512u64
+priv const MAX_SUBNET_UNITS: u64 = 138u64 // 0x8A including NUL
+
+// ---------------------------------------------------------------------------
+// Security & privilege helpers (`security_helpers.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn read_guest_sid(
+    ptr_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if ptr_va == 0u64 { return .Err(STATUS_INVALID_SID) }
+    let .Some(hdr) = guest_read_bytes_checked(ptr_va, 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if hdr[0] != 1u8 || hdr[1] > 15u8 { return .Err(STATUS_INVALID_SID) }
+    let len = 8u64 + hdr[1].to_u64() * 4u64
+    let .Some(sid) = guest_read_bytes_checked(ptr_va, len) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok(sid)
+}
+
+priv fn read_generic_mapping(
+    ptr_va: u64,
+) -> Result<[u32; 4], i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if ptr_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(raw) = guest_read_bytes_checked(ptr_va, 16u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok([
+        std.bytes.load_u32_le(raw.view_of(), 0u64),
+        std.bytes.load_u32_le(raw.view_of(), 4u64),
+        std.bytes.load_u32_le(raw.view_of(), 8u64),
+        std.bytes.load_u32_le(raw.view_of(), 12u64),
+    ])
+}
+
+pub fn api_netp_get_file_security(
+    mut state: NetApi32CoreState,
+    file_name_va: u64,
+    req_info: u32,
+    out_sd_va: u64,
+    out_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if out_sd_va == 0u64 || out_len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_writable(out_sd_va, 8u64) || !mem_writable(out_len_va, 4u64) { return ERROR_NOACCESS }
+    let _ = guest_write_u64(out_sd_va, 0u64)
+    let _ = guest_write_u32(out_len_va, 0u32)
+    if file_name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let saved = get_err()
+    let data = match (try NetApi32CoreHost.get_file_security(file_name_va, req_info)) {
+        .Ok(b) => b
+        .Err(e) => {
+            set_err(saved)
+            return e.code
+        }
+    }
+    if data.len() == 0u64 {
+        set_err(saved)
+        return ERROR_GEN_FAILURE
+    }
+    match alloc_bytes_buf(mut state, data.view_of()) {
+        .Ok(buf) => {
+            set_err(saved)
+            let _ = guest_write_u64(out_sd_va, buf)
+            let _ = guest_write_u32(out_len_va, low_u32(data.len()))
+            NERR_SUCCESS
+        }
+        .Err(e) => {
+            set_err(saved)
+            e
+        }
+    }
+}
+
+pub fn api_netp_set_file_security(
+    file_name_va: u64,
+    sec_info: u32,
+    sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if file_name_va == 0u64 || sd_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let saved = get_err()
+    let rc = NetApi32CoreHost.set_file_security(file_name_va, sec_info, sd_va)
+    set_err(saved)
+    rc
+}
+
+pub fn api_netp_create_security_object(
+    ace_data_va: u64,
+    ace_count: u32,
+    owner_sid_va: u64,
+    group_sid_va: u64,
+    generic_map_va: u64,
+    out_sd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if out_sd_va == 0u64 || generic_map_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !mem_writable(out_sd_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let mapping = match read_generic_mapping(generic_map_va) {
+        .Ok(m) => m
+        .Err(st) => return st
+    }
+    let count = ace_count.to_u64()
+    if count > MAX_ACE_DATA_ENTRIES || (count > 0u64 && ace_data_va == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if count > 0u64 && !mem_readable(ace_data_va, count * 16u64) { return STATUS_ACCESS_VIOLATION }
+    let owner: Option<Vec<u8>> = if owner_sid_va == 0u64 {
+        .None
+    } else {
+        match read_guest_sid(owner_sid_va) {
+            .Ok(s) => .Some(s)
+            .Err(st) => return st
+        }
+    }
+    let group: Option<Vec<u8>> = if group_sid_va == 0u64 {
+        .None
+    } else {
+        match read_guest_sid(group_sid_va) {
+            .Ok(s) => .Some(s)
+            .Err(st) => return st
+        }
+    }
+    let aces: Vec<HostAce> = Vec.with_capacity(count)
+    let dacl_len: u64 = 8u64
+    let sacl_len: u64 = 8u64
+    for i in 0u64..count {
+        let .Some(entry) = guest_read_bytes_checked(ace_data_va + i * 16u64, 16u64) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let ace_type = entry[0]
+        let inherit_flags = entry[1]
+        let ace_flags = entry[2]
+        let mask = std.bytes.load_u32_le(entry.view_of(), 4u64)
+        let sid_slot = std.bytes.load_u64_le(entry.view_of(), 8u64)
+        if ace_type > 2u8 { return STATUS_INVALID_PARAMETER }
+        if sid_slot == 0u64 { return STATUS_INVALID_PARAMETER }
+        let .Some(sp_bytes) = guest_read_bytes_checked(sid_slot, 8u64) else { return STATUS_ACCESS_VIOLATION }
+        let sid_ptr = std.bytes.load_u64_le(sp_bytes.view_of(), 0u64)
+        let sid = match read_guest_sid(sid_ptr) {
+            .Ok(s) => s
+            .Err(st) => return st
+        }
+        if ace_type == 2u8 {
+            sacl_len += 8u64 + sid.len()
+            if sacl_len > 0xFFFFu64 { return STATUS_ALLOTTED_SPACE_EXCEEDED }
+        } else {
+            dacl_len += 8u64 + sid.len()
+            if dacl_len > 0xFFFFu64 { return STATUS_ALLOTTED_SPACE_EXCEEDED }
+        }
+        aces.push(HostAce { ace_type, inherit_flags, ace_flags, mask, sid })
+    }
+    match (try NetApi32CoreHost.create_security_object(aces.view_of(), owner, group, mapping)) {
+        .Ok(sd_ptr) => {
+            let _ = guest_write_u64(out_sd_va, sd_ptr)
+            STATUS_SUCCESS
+        }
+        .Err(e) => e.status
+    }
+}
+
+pub fn api_netp_delete_security_object(
+    sd_ptr_va: u64,
+) -> i32 needs { NetApi32CoreHost } {
+    NetApi32CoreHost.delete_security_object(sd_ptr_va)
+}
+
+pub fn api_netp_access_check(
+    sd_va: u64,
+    desired_access: u32,
+    generic_map_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if sd_va == 0u64 || generic_map_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let mapping = match read_generic_mapping(generic_map_va) {
+        .Ok(m) => m
+        .Err(st) => return ntstatus_to_api_status(st)
+    }
+    let st = NetApi32CoreHost.access_check_thread_token(sd_va, desired_access, mapping)
+    if st == STATUS_SUCCESS { NERR_SUCCESS } else { ntstatus_to_api_status(st) }
+}
+
+pub fn api_netp_get_privilege(
+    mut state: NetApi32CoreState,
+    num_privs: u32,
+    privs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let count = num_privs.to_u64()
+    if count == 0u64 || count > MAX_PRIVILEGE_REQUESTS || privs_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(raw) = guest_read_bytes_checked(privs_va, count * 4u64) else { return ERROR_NOACCESS }
+    let reqs: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count { reqs.push(std.bytes.load_u32_le(raw.view_of(), i * 4u64)) }
+    let (frame_id, installed_self) = match (try NetApi32CoreHost.enable_thread_privileges(reqs.view_of())) {
+        .Ok(pair) => pair
+        .Err(e) => return e.code
+    }
+    let tid = NetApi32CoreHost.current_thread_id()
+    let stack = match state.privilege_frames.remove(tid) {
+        .Some(v) => v
+        .None => Vec.new()
+    }
+    stack.push(PrivFrame { frame_id, installed_self })
+    state.privilege_frames.insert(tid, move stack)
+    NERR_SUCCESS
+}
+
+pub fn api_netp_release_privilege(
+    mut state: NetApi32CoreState,
+) -> u32 needs { NetApi32CoreHost } {
+    let tid = NetApi32CoreHost.current_thread_id()
+    if state.privilege_frames.remove(tid) is .Some(stack) {
+        if stack.try_pop() is .Some(fr) {
+            NetApi32CoreHost.release_thread_privileges(fr.frame_id, fr.installed_self)
+        }
+        if stack.len() > 0u64 {
+            state.privilege_frames.insert(tid, move stack)
+        }
+    }
+    NERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic debug output (`debug_output.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_line_text(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let ch = text.byte(i)
+        if ch < 0x20u8 || ch == 0x7Fu8 {
+            b.push_str("\\u{")
+            push_hex_u8(mut b, ch)
+            b.push_byte(125u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    (try b.to_str()).unwrap_or("")
+}
+
+priv fn read_display_wide_opt(
+    va: u64,
+) -> str needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if va == 0u64 { return "(null)" }
+    match read_term_wide_text(va, MAX_DISPLAY_WCHARS) {
+        .Ok(s) => sanitize_line_text(s)
+        .Err(_) => "<unreadable>"
+    }
+}
+
+priv fn format_hex_row(addr: u64, bytes: [u8]) -> str {
+    let line = std.bytes.Bytes.with_capacity(96u64)
+    push_hex_u64_fixed(mut line, addr)
+    line.push_str(": ")
+    for i in 0u64..HEX_ROW_BYTES {
+        if i < bytes.len() {
+            push_hex_u8(mut line, bytes[i])
+        } else {
+            line.push_str("  ")
+        }
+        if i == 7u64 && bytes.len() > 8u64 {
+            line.push_byte(45u8) // '-'
+        } else if i + 1u64 < HEX_ROW_BYTES {
+            line.push_byte(32u8)
+        }
+    }
+    line.push_str("  ")
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        line.push_byte(if c >= 0x20u8 && c <= 0x7Eu8 { c } else { 46u8 })
+    }
+    (try line.to_str()).unwrap_or("")
+}
+
+pub fn api_netp_hex_dump(
+    start_va: u64,
+    bytes_to_dump: u32,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let saved = get_err()
+    if start_va == 0u64 || bytes_to_dump == 0u32 {
+        set_err(saved)
+        return
+    }
+    let requested = bytes_to_dump.to_u64()
+    let limit = if requested < MAX_HEX_DUMP_BYTES { requested } else { MAX_HEX_DUMP_BYTES }
+    let dumped: u64 = 0u64
+    while dumped < limit {
+        let .Some(cur) = checked_add(start_va, dumped) else { break }
+        let rem = limit - dumped
+        let chunk = if rem < HEX_ROW_BYTES { rem } else { HEX_ROW_BYTES }
+        let .Some(row) = guest_read_bytes_checked(cur, chunk) else {
+            let msg = std.bytes.Bytes.new()
+            msg.push_str("NetpHexDump: unreadable buffer at 0x")
+            push_hex_u64_min(mut msg, cur)
+            NetApi32CoreHost.debug_print_line((try msg.to_str()).unwrap_or(""))
+            break
+        }
+        NetApi32CoreHost.debug_print_line(format_hex_row(cur, row.view_of()))
+        dumped += chunk
+    }
+    if dumped == limit && requested > limit {
+        NetApi32CoreHost.debug_print_line("NetpHexDump: truncated after ${limit} of ${requested} bytes")
+    }
+    set_err(saved)
+}
+
+priv fn unreadable_sv_line(level: u32, info_va: u64) -> str {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("server info (level ")
+    msg.push_u64(level.to_u64())
+    msg.push_str("): unreadable buffer at 0x")
+    push_hex_u64_min(mut msg, info_va)
+    (try msg.to_str()).unwrap_or("")
+}
+
+pub fn api_netp_dbg_display_server_info(
+    level: u32,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let saved = get_err()
+    if info_va == 0u64 {
+        NetApi32CoreHost.debug_print_line("server info (level ${level}): (null)")
+        set_err(saved)
+        return
+    }
+    if level == 100u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 16u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let pid = std.bytes.load_u32_le(b.view_of(), 0u64)
+        let name = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 8u64))
+        NetApi32CoreHost.debug_print_line("server info (level 100): platform_id=${pid} name=${name}")
+    } else if level == 101u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 40u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let pid = std.bytes.load_u32_le(b.view_of(), 0u64)
+        let name = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 8u64))
+        let maj = std.bytes.load_u32_le(b.view_of(), 16u64)
+        let min = std.bytes.load_u32_le(b.view_of(), 20u64)
+        let ty = std.bytes.load_u32_le(b.view_of(), 24u64)
+        let cmt = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 32u64))
+        let hb = std.bytes.Bytes.new()
+        push_hex_u64_min(mut hb, ty.to_u64())
+        let ty_hex = (try hb.to_str()).unwrap_or("0")
+        NetApi32CoreHost.debug_print_line("server info (level 101): platform_id=${pid} name=${name} version=${maj}.${min} type=0x${ty_hex} comment=${cmt}")
+    } else if level == 102u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 72u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let pid = std.bytes.load_u32_le(b.view_of(), 0u64)
+        let name = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 8u64))
+        let maj = std.bytes.load_u32_le(b.view_of(), 16u64)
+        let min = std.bytes.load_u32_le(b.view_of(), 20u64)
+        let ty = std.bytes.load_u32_le(b.view_of(), 24u64)
+        let cmt = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 32u64))
+        let users = std.bytes.load_u32_le(b.view_of(), 40u64)
+        let disc = std.bytes.load_u32_le(b.view_of(), 44u64).cast_signed()
+        let hidden = std.bytes.load_u32_le(b.view_of(), 48u64).cast_signed()
+        let ann = std.bytes.load_u32_le(b.view_of(), 52u64)
+        let annd = std.bytes.load_u32_le(b.view_of(), 56u64)
+        let lic = std.bytes.load_u32_le(b.view_of(), 60u64)
+        let up = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 64u64))
+        let hb = std.bytes.Bytes.new()
+        push_hex_u64_min(mut hb, ty.to_u64())
+        let ty_hex = (try hb.to_str()).unwrap_or("0")
+        NetApi32CoreHost.debug_print_line("server info (level 102): platform_id=${pid} name=${name} version=${maj}.${min} type=0x${ty_hex} comment=${cmt} users=${users} disc=${disc} hidden=${hidden} announce=${ann} anndelta=${annd} licenses=${lic} userpath=${up}")
+    } else if level == 402u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 144u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let alerts = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 16u64))
+        let sec = std.bytes.load_u32_le(b.view_of(), 24u64)
+        let na = std.bytes.load_u32_le(b.view_of(), 28u64)
+        let lm = std.bytes.load_u32_le(b.view_of(), 32u64)
+        let guest = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 40u64))
+        let conns = std.bytes.load_u32_le(b.view_of(), 60u64)
+        let sh = std.bytes.load_u32_le(b.view_of(), 64u64)
+        let of = std.bytes.load_u32_le(b.view_of(), 68u64)
+        let heur = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 136u64))
+        let hb = std.bytes.Bytes.new()
+        push_hex_u64_min(mut hb, lm.to_u64())
+        let lm_hex = (try hb.to_str()).unwrap_or("0")
+        NetApi32CoreHost.debug_print_line("server info (level 402): security=${sec} numadmin=${na} lanmask=0x${lm_hex} connections=${conns} shares=${sh} openfiles=${of} alerts=${alerts} guestacct=${guest} heuristics=${heur}")
+    } else if level == 403u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 160u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let alerts = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 16u64))
+        let sec = std.bytes.load_u32_le(b.view_of(), 24u64)
+        let na = std.bytes.load_u32_le(b.view_of(), 28u64)
+        let guest = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 40u64))
+        let ae = std.bytes.load_u32_le(b.view_of(), 144u64)
+        let ap = std.bytes.load_u32_le(b.view_of(), 148u64)
+        let apath = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 152u64))
+        let hb = std.bytes.Bytes.new()
+        push_hex_u64_min(mut hb, ae.to_u64())
+        let ae_hex = (try hb.to_str()).unwrap_or("0")
+        NetApi32CoreHost.debug_print_line("server info (level 403): security=${sec} numadmin=${na} auditedevents=0x${ae_hex} autoprofile=${ap} alerts=${alerts} guestacct=${guest} autopath=${apath}")
+    } else if level == 502u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 72u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let so = std.bytes.load_u32_le(b.view_of(), 0u64)
+        let sv = std.bytes.load_u32_le(b.view_of(), 4u64)
+        let sr = std.bytes.load_u32_le(b.view_of(), 12u64)
+        let iw = std.bytes.load_u32_le(b.view_of(), 16u64)
+        let mw = std.bytes.load_u32_le(b.view_of(), 20u64)
+        let su = std.bytes.load_u32_le(b.view_of(), 36u64)
+        let sc = std.bytes.load_u32_le(b.view_of(), 40u64)
+        let la = std.bytes.load_u32_le(b.view_of(), 68u64).cast_signed()
+        NetApi32CoreHost.debug_print_line("server info (level 502): sessopens=${so} sessvcs=${sv} sizreqbuf=${sr} initworkitems=${iw} maxworkitems=${mw} sessusers=${su} sessconns=${sc} lmannounce=${la}")
+    } else if level == 503u32 {
+        let .Some(b) = guest_read_bytes_checked(info_va, 176u64) else {
+            NetApi32CoreHost.debug_print_line(unreadable_sv_line(level, info_va))
+            set_err(saved)
+            return
+        }
+        let so = std.bytes.load_u32_le(b.view_of(), 0u64)
+        let mw = std.bytes.load_u32_le(b.view_of(), 20u64)
+        let dom = read_display_wide_opt(std.bytes.load_u64_le(b.view_of(), 72u64))
+        let mm = std.bytes.load_u32_le(b.view_of(), 132u64)
+        let eo = std.bytes.load_u32_le(b.view_of(), 144u64).cast_signed()
+        let er = std.bytes.load_u32_le(b.view_of(), 156u64).cast_signed()
+        let minf = std.bytes.load_u32_le(b.view_of(), 164u64)
+        let maxf = std.bytes.load_u32_le(b.view_of(), 168u64)
+        NetApi32CoreHost.debug_print_line("server info (level 503): domain=${dom} sessopens=${so} maxworkitems=${mw} maxmpxct=${mm} enableoplocks=${eo} enableraw=${er} minfreeconnections=${minf} maxfreeconnections=${maxf}")
+    } else {
+        NetApi32CoreHost.debug_print_line("server info (level ${level}): unsupported level")
+    }
+    set_err(saved)
+}
+
+pub fn api_netp_dbg_print(
+    args: Win64Args,
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let saved = get_err()
+    let fmt_va = args.rcx
+    if fmt_va == 0u64 || !mem_readable(fmt_va, 1u64) {
+        set_err(saved)
+        return
+    }
+    let va_list: [u64; 16] = [
+        args.rdx,
+        args.r8,
+        args.r9,
+        args.arg(4u64),
+        args.arg(5u64),
+        args.arg(6u64),
+        args.arg(7u64),
+        args.arg(8u64),
+        args.arg(9u64),
+        args.arg(10u64),
+        args.arg(11u64),
+        args.arg(12u64),
+        args.arg(13u64),
+        args.arg(14u64),
+        args.arg(15u64),
+        args.arg(16u64),
+    ]
+    let _ = NetApi32CoreHost.vdbg_print_ex(0u32, 0u32, fmt_va, va_list)
+    set_err(saved)
+}
+
+// ---------------------------------------------------------------------------
+// Active Directory subnet validation (`site124.rs`: `DsValidateSubnetName*`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_canonical_bit_count(input: [u8], start: u64, end: u64, max_bits: u32) -> Option<u32> {
+    let len = end - start
+    if len == 0u64 || len > 3u64 { return .None }
+    if input[start] == 48u8 { return .None } // no leading zero or "0"
+    let val: u32 = 0u32
+    for i in start..end {
+        let b = input[i]
+        if !is_ascii_digit(b) { return .None }
+        val = val * 10u32 + (b - 48u8).to_u32()
+    }
+    if val >= 1u32 && val <= max_bits { .Some(val) } else { .None }
+}
+
+priv fn parse_strict_ipv4(input: [u8], start: u64, end: u64) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    let pos = start
+    for oct in 0u64..4u64 {
+        let seg_start = pos
+        while pos < end && input[pos] != 46u8 { pos += 1u64 }
+        let seg_len = pos - seg_start
+        if seg_len == 0u64 || seg_len > 3u64 { return .None }
+        if seg_len > 1u64 && input[seg_start] == 48u8 { return .None }
+        let v: u32 = 0u32
+        for i in seg_start..pos {
+            let b = input[i]
+            if !is_ascii_digit(b) { return .None }
+            v = v * 10u32 + (b - 48u8).to_u32()
+        }
+        if v > 255u32 { return .None }
+        out[oct] = v.to_u8()
+        if oct < 3u64 {
+            if pos >= end || input[pos] != 46u8 { return .None }
+            pos += 1u64
+        } else if pos != end {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_hex_u16(input: [u8], start: u64, end: u64) -> Option<u16> {
+    let len = end - start
+    if len == 0u64 || len > 4u64 { return .None }
+    let v: u32 = 0u32
+    for i in start..end {
+        let b = input[i]
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else {
+            return .None
+        }
+        v = (v << 4u32) | d
+    }
+    .Some(low_u16(v.to_u64()))
+}
+
+priv fn parse_ipv6_words(input: [u8], start: u64, end: u64) -> Option<[u16; 8]> {
+    if start >= end { return .None }
+    let left: Vec<u16> = Vec.with_capacity(8u64)
+    let right: Vec<u16> = Vec.with_capacity(8u64)
+    let saw_dc = false
+    let pos = start
+    if pos + 1u64 < end && input[pos] == 58u8 && input[pos + 1u64] == 58u8 {
+        saw_dc = true
+        pos += 2u64
+    } else if input[pos] == 58u8 {
+        return .None
+    }
+    while pos < end {
+        let tok_start = pos
+        let has_dot = false
+        while pos < end && input[pos] != 58u8 {
+            if input[pos] == 46u8 { has_dot = true }
+            pos += 1u64
+        }
+        if tok_start == pos { return .None }
+        if has_dot {
+            if pos != end { return .None }
+            let .Some(v4) = parse_strict_ipv4(input, tok_start, pos) else { return .None }
+            let hi = (v4[0].to_u16() << 8u16) | v4[1].to_u16()
+            let lo = (v4[2].to_u16() << 8u16) | v4[3].to_u16()
+            if saw_dc {
+                right.push(hi)
+                right.push(lo)
+            } else {
+                left.push(hi)
+                left.push(lo)
+            }
+            break
+        }
+        let .Some(w) = parse_hex_u16(input, tok_start, pos) else { return .None }
+        if saw_dc { right.push(w) } else { left.push(w) }
+        if pos == end { break }
+        if pos + 1u64 < end && input[pos + 1u64] == 58u8 {
+            if saw_dc { return .None }
+            saw_dc = true
+            pos += 2u64
+        } else {
+            pos += 1u64
+            if pos == end { return .None }
+        }
+    }
+    let words: [u16; 8] = [0u16; 8]
+    if saw_dc {
+        if left.len() + right.len() > 7u64 { return .None }
+        for i in 0u64..left.len() { words[i] = left[i] }
+        let rbase = 8u64 - right.len()
+        for i in 0u64..right.len() { words[rbase + i] = right[i] }
+    } else {
+        if left.len() != 8u64 { return .None }
+        for i in 0u64..8u64 { words[i] = left[i] }
+    }
+    .Some(words)
+}
+
+priv fn format_canonical_ipv6(w: [u16; 8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    let is_v4_mapped = w[0] == 0u16 && w[1] == 0u16 && w[2] == 0u16 && w[3] == 0u16 && w[4] == 0u16 && w[5] == 0xFFFFu16
+    if is_v4_mapped {
+        b.push_str("::ffff:")
+        b.push_u64((w[6] >> 8u16).to_u64())
+        b.push_byte(46u8)
+        b.push_u64((w[6] & 0xFFu16).to_u64())
+        b.push_byte(46u8)
+        b.push_u64((w[7] >> 8u16).to_u64())
+        b.push_byte(46u8)
+        b.push_u64((w[7] & 0xFFu16).to_u64())
+        return (try b.to_str()).unwrap_or("")
+    }
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if w[i] == 0u16 {
+            let s = i
+            while i < 8u64 && w[i] == 0u16 { i += 1u64 }
+            let len = i - s
+            if len >= 2u64 && len > best_len {
+                best_start = s
+                best_len = len
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        if best_len >= 2u64 && idx == best_start {
+            b.push_str("::")
+            idx += best_len
+            continue
+        }
+        if idx > 0u64 && !(best_len >= 2u64 && idx == best_start + best_len) {
+            b.push_byte(58u8)
+        }
+        push_hex_u64_min(mut b, w[idx].to_u64())
+        idx += 1u64
+    }
+    (try b.to_str()).unwrap_or("")
+}
+
+priv fn validate_ascii_subnet(input: [u8]) -> u32 {
+    let n = input.len()
+    if n == 0u64 || n >= MAX_SUBNET_UNITS { return ERROR_INVALID_NAME }
+    let slash = n
+    let is_v6 = false
+    for i in 0u64..n {
+        if input[i] == 47u8 && slash == n { slash = i }
+        if input[i] == 58u8 { is_v6 = true }
+    }
+    if slash == 0u64 || slash == n { return ERROR_INVALID_NAME }
+    let max_bits: u32 = if is_v6 { 128u32 } else { 32u32 }
+    let .Some(bit_count) = parse_canonical_bit_count(input, slash + 1u64, n, max_bits) else {
+        return ERROR_INVALID_NAME
+    }
+    if !is_v6 {
+        let .Some(ip4) = parse_strict_ipv4(input, 0u64, slash) else { return ERROR_INVALID_NAME }
+        let addr_be = (ip4[0].to_u32() << 24u32) | (ip4[1].to_u32() << 16u32)
+            | (ip4[2].to_u32() << 8u32) | ip4[3].to_u32()
+        let mask_be: u32 = if bit_count == 32u32 { 0xFFFF_FFFFu32 } else { 0xFFFF_FFFFu32 << (32u32 - bit_count) }
+        if (addr_be & ~mask_be) != 0u32 || addr_be == 0u32 || addr_be == mask_be {
+            return ERROR_INVALID_NAME
+        }
+        ERROR_SUCCESS
+    } else {
+        let .Some(words) = parse_ipv6_words(input, 0u64, slash) else { return ERROR_INVALID_NAME }
+        let canon = format_canonical_ipv6(words)
+        if canon.len() != slash { return ERROR_INVALID_NAME }
+        for i in 0u64..slash {
+            if ascii_lower_u8(input[i]) != ascii_lower_u8(canon.byte(i)) {
+                return ERROR_INVALID_NAME
+            }
+        }
+        let byte_idx = (bit_count >> 3u32).to_u64()
+        let rem_bits = (bit_count & 7u32).to_u8()
+        if rem_bits != 0u8 {
+            let w = words[byte_idx >> 1u64]
+            let bval = if (byte_idx & 1u64) == 0u64 { (w >> 8u16).to_u8() } else { (w & 0xFFu16).to_u8() }
+            if (bval << rem_bits) != 0u8 { return ERROR_INVALID_NAME }
+            byte_idx += 1u64
+        }
+        while byte_idx < 16u64 {
+            let w = words[byte_idx >> 1u64]
+            let bval = if (byte_idx & 1u64) == 0u64 { (w >> 8u16).to_u8() } else { (w & 0xFFu16).to_u8() }
+            if bval != 0u8 { return ERROR_INVALID_NAME }
+            byte_idx += 1u64
+        }
+        ERROR_SUCCESS
+    }
+}
+
+pub fn api_ds_validate_subnet_name_w(
+    subnet_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let saved = get_err()
+    if subnet_va == 0u64 {
+        set_err(saved)
+        return ERROR_INVALID_NAME
+    }
+    let units = match read_term_wide_units(subnet_va, MAX_SUBNET_UNITS) {
+        .Ok(u) => u
+        .Err(ERROR_NOT_ENOUGH_MEMORY) => {
+            set_err(saved)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        .Err(_) => {
+            set_err(saved)
+            return ERROR_INVALID_NAME
+        }
+    }
+    if units.len() >= MAX_SUBNET_UNITS {
+        set_err(saved)
+        return ERROR_INVALID_NAME
+    }
+    let ascii: Vec<u8> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        if units[i] > 0x7Fu16 {
+            set_err(saved)
+            return ERROR_INVALID_NAME
+        }
+        ascii.push(units[i].to_u8())
+    }
+    let rc = validate_ascii_subnet(ascii.view_of())
+    set_err(saved)
+    rc
+}
+
+pub fn api_ds_validate_subnet_name_a(
+    subnet_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let saved = get_err()
+    if subnet_va == 0u64 {
+        set_err(saved)
+        return ERROR_INVALID_NAME
+    }
+    let raw = match read_term_bytes(subnet_va, MAX_SUBNET_UNITS) {
+        .Ok(b) => b
+        .Err(ERROR_NOT_ENOUGH_MEMORY) => {
+            set_err(saved)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        .Err(_) => {
+            set_err(saved)
+            return ERROR_INVALID_NAME
+        }
+    }
+    if raw.len() >= MAX_SUBNET_UNITS {
+        set_err(saved)
+        return ERROR_INVALID_NAME
+    }
+    for i in 0u64..raw.len() {
+        if raw[i] > 0x7Fu8 {
+            set_err(saved)
+            return ERROR_INVALID_NAME
+        }
+    }
+    let rc = validate_ascii_subnet(raw.view_of())
+    set_err(saved)
+    rc
+}

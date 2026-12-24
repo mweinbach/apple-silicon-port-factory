@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32/transports.rs.
+// Upstream references: MinGW-w64 public-domain lmserver.h, lmwksta.h,
+// lmuseflg.h, lmerr.h, lmcons.h; Wine 12.0-rc2 dlls/{netapi32,srvcli,wkscli}/*.spec
+// (Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local guest server/workstation transport catalogs and emulated
+/// server computer-name bindings (`NetServerTransportAdd`, `AddEx`, `Del`,
+/// `Enum`, `NetServerComputerNameAdd`, `Del`, `NetWkstaTransportAdd`, `Del`,
+/// `Enum`).
+namespace win32_netapi32_core
+
+priv const SVTI2_VALID_FLAGS: u32 = 0x0000_0002u32 | 0x0000_0004u32 | 0x0000_0008u32 | 0x0000_0010u32
+priv const TRANSPORT_NAME_PARMNUM: u32 = 202u32
+priv const PARM_ERROR_UNKNOWN: u32 = 0xFFFF_FFFFu32
+priv const NETBIOS_NAME_LEN: u64 = 16u64
+priv const MAX_TRANSPORT_NAME_LEN: u64 = 260u64
+priv const MAX_TRANSPORT_ADDR_BYTES: u64 = 256u64
+priv const MAX_TRANSPORTS: u64 = 256u64
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn encode_netbios_computer_name(name: str) -> Result<Vec<u8>, u32> {
+    let units = checked_name_str(name, NAMETYPE_COMPUTER)?
+    if units.len() == 0u64 || units.len() > (NETBIOS_NAME_LEN - 1u64) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let out: Vec<u8> = Vec.with_capacity(NETBIOS_NAME_LEN)
+    out.resize_u8(NETBIOS_NAME_LEN, 32u8)
+    for i in 0u64..units.len() {
+        let up = wupper(units[i])
+        if up > 0x7Fu16 { return .Err(ERROR_INVALID_NAME) }
+        out[i] = up.to_u8()
+    }
+    .Ok(out)
+}
+
+priv fn default_host_netbios_address() -> Vec<u8> needs { NetApi32CoreHost } {
+    let host = host_computer_name()
+    match encode_netbios_computer_name(host) {
+        .Ok(v) => v
+        .Err(_) => {
+            let out: Vec<u8> = Vec.with_capacity(NETBIOS_NAME_LEN)
+            out.resize_u8(NETBIOS_NAME_LEN, 32u8)
+            let take = if host.len() < (NETBIOS_NAME_LEN - 1u64) { host.len() } else { NETBIOS_NAME_LEN - 1u64 }
+            for i in 0u64..take {
+                out[i] = ascii_upper_u8(host.byte(i))
+            }
+            out
+        }
+    }
+}
+
+priv fn read_server_transport_common(
+    state: NetApi32CoreState,
+    tname_va: u64,
+    taddr_va: u64,
+    taddr_len: u32,
+    naddr_va: u64,
+    has_domain: bool,
+    dom_va: u64,
+    flags: u32,
+) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if (flags & ~SVTI2_VALID_FLAGS) != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if tname_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Ok(transport_name) = read_storage_wide(tname_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if transport_name.is_empty() || win32_rt_base.utf16_code_unit_len(transport_name) > MAX_TRANSPORT_NAME_LEN {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let transport_address: Vec<u8> = if taddr_len == 0u32 {
+        if taddr_va != 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        default_host_netbios_address()
+    } else {
+        if taddr_va == 0u64 || taddr_len.to_u64() > MAX_TRANSPORT_ADDR_BYTES {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(b) = guest_read_bytes_checked(taddr_va, taddr_len.to_u64()) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        b
+    }
+    let network_address: str = if naddr_va == 0u64 {
+        ""
+    } else {
+        let .Ok(s) = read_storage_wide(naddr_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if win32_rt_base.utf16_code_unit_len(s) > MAX_TRANSPORT_NAME_LEN {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        s
+    }
+    let domain: str = if has_domain && dom_va != 0u64 {
+        let .Ok(s) = read_storage_wide(dom_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if s.is_empty() {
+            current_workgroup(state)
+        } else {
+            if checked_name_str(s, NAMETYPE_DOMAIN).is_err() { return .Err(ERROR_INVALID_NAME) }
+            s
+        }
+    } else {
+        current_workgroup(state)
+    }
+    .Ok(ServerTransportRecord { transport_name, transport_address, network_address, domain })
+}
+
+priv fn parse_server_transport_input(
+    state: NetApi32CoreState,
+    level: u32,
+    buf_va: u64,
+) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let need: u64 = match level {
+        0u32 => 40u64
+        1u32 => 48u64
+        2u32 => 56u64
+        3u32 => 312u64
+        _ => return .Err(ERROR_INVALID_LEVEL)
+    }
+    if !mem_readable(buf_va, need) { return .Err(ERROR_INVALID_PARAMETER) }
+    let tname = guest_read_u64(buf_va + 8u64) ?? 0u64
+    let taddr = guest_read_u64(buf_va + 16u64) ?? 0u64
+    let tlen = guest_read_u32(buf_va + 24u64) ?? 0u32
+    let naddr = guest_read_u64(buf_va + 32u64) ?? 0u64
+    let has_dom = level >= 1u32
+    let dom = if has_dom { guest_read_u64(buf_va + 40u64) ?? 0u64 } else { 0u64 }
+    let flags = if level >= 2u32 { guest_read_u32(buf_va + 48u64) ?? 0u32 } else { 0u32 }
+    if level == 3u32 {
+        let pwlen = guest_read_u32(buf_va + 52u64) ?? 0u32
+        if pwlen > 256u32 { return .Err(ERROR_INVALID_PARAMETER) }
+        if pwlen != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    read_server_transport_common(state, tname, taddr, tlen, naddr, has_dom, dom, flags)
+}
+
+priv fn insert_server_transport(
+    mut state: NetApi32CoreState,
+    move record: ServerTransportRecord,
+) -> u32 {
+    for i in 0u64..state.server_transports.len() {
+        if eq_wupper(state.server_transports[i].transport_name, record.transport_name)
+            && bytes_eq(state.server_transports[i].transport_address.view_of(), record.transport_address.view_of())
+        {
+            return NERR_DUPLICATE_NAME
+        }
+    }
+    if state.server_transports.len() >= MAX_TRANSPORTS { return ERROR_NOT_ENOUGH_MEMORY }
+    state.server_transports.push(move record)
+    NERR_SUCCESS
+}
+
+pub fn api_net_server_transport_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    match parse_server_transport_input(state, 0u32, buf_va) {
+        .Ok(rec) => insert_server_transport(mut state, move rec)
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_server_transport_add_ex(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if level > 3u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    match parse_server_transport_input(state, level, buf_va) {
+        .Ok(rec) => insert_server_transport(mut state, move rec)
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_server_transport_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if level > 1u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    let need: u64 = if level == 0u32 { 40u64 } else { 48u64 }
+    if !mem_readable(buf_va, need) { return ERROR_INVALID_PARAMETER }
+    let dom_filter: Option<str> = if level == 1u32 {
+        let dv = guest_read_u64(buf_va + 40u64) ?? 0u64
+        if dv == 0u64 {
+            .None
+        } else {
+            let .Ok(s) = read_storage_wide(dv) else { return ERROR_INVALID_PARAMETER }
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+    } else {
+        .None
+    }
+    let tname = guest_read_u64(buf_va + 8u64) ?? 0u64
+    let taddr = guest_read_u64(buf_va + 16u64) ?? 0u64
+    let tlen = guest_read_u32(buf_va + 24u64) ?? 0u32
+    let naddr = guest_read_u64(buf_va + 32u64) ?? 0u64
+    let .Ok(rec) = read_server_transport_common(state, tname, taddr, tlen, naddr, false, 0u64, 0u32) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..state.server_transports.len() {
+        let dom_ok = match dom_filter {
+            .None => true
+            .Some(d) => eq_wupper(state.server_transports[i].domain, d)
+        }
+        if dom_ok
+            && eq_wupper(state.server_transports[i].transport_name, rec.transport_name)
+            && bytes_eq(state.server_transports[i].transport_address.view_of(), rec.transport_address.view_of())
+        {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return NERR_NET_NAME_NOT_FOUND }
+    let _ = state.server_transports.try_remove(pos)
+    NERR_SUCCESS
+}
+
+pub fn clone_server_transports(rows: [ServerTransportRecord]) -> Vec<ServerTransportRecord> {
+    let out: Vec<ServerTransportRecord> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        out.push(ServerTransportRecord {
+            transport_name: rows[i].transport_name.clone()
+            transport_address: rows[i].transport_address.clone()
+            network_address: rows[i].network_address.clone()
+            domain: rows[i].domain.clone()
+        })
+    }
+    out
+}
+
+pub fn api_net_server_transport_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if level > 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let rows = clone_server_transports(state.server_transports.view_of())
+    if start >= rows.len() {
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let remaining = low_u32(rows.len() - start)
+    let width: u64 = if level == 0u32 { 40u64 } else { 48u64 }
+    let total_bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..rows.len() {
+        let .Some(e1) = checked_add(width, wstr_bytes(rows[i].transport_name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(e2) = checked_add(e1, wstr_bytes(rows[i].network_address)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(e3) = checked_add(e2, rows[i].transport_address.len()) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let eb = if level == 1u32 {
+            let .Some(e4) = checked_add(e3, wstr_bytes(rows[i].domain)) else { return ERROR_NOT_ENOUGH_MEMORY }
+            e4
+        } else {
+            e3
+        }
+        let .Some(next) = checked_add(total_bytes, eb) else { return ERROR_NOT_ENOUGH_MEMORY }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        total_bytes = next
+        count += 1u64
+    }
+    if count == 0u64 {
+        let _ = guest_write_u32(total_va, remaining)
+        return NERR_BUF_TOO_SMALL
+    }
+    let p = match NetBufPacker.alloc(mut state, total_bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    // Pack all UTF-16 strings before raw transport-address byte slices.
+    let ptrs: Vec<(u64, u64, u64)> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let r_idx = start + i
+        let tn = p.push_wstr(rows[r_idx].transport_name)
+        let na = p.push_wstr(rows[r_idx].network_address)
+        let dm = if level == 1u32 { p.push_wstr(rows[r_idx].domain) } else { 0u64 }
+        ptrs.push((tn, na, dm))
+    }
+    for i in 0u64..count {
+        let r_idx = start + i
+        let off = i * width
+        let taddr_ptr = if rows[r_idx].transport_address.len() == 0u64 {
+            0u64
+        } else {
+            p.push_bytes(rows[r_idx].transport_address.view_of())
+        }
+        p.w_u32(off, 0u32)
+        p.w_u64(off + 8u64, ptrs[i].0)
+        p.w_u64(off + 16u64, taddr_ptr)
+        p.w_u32(off + 24u64, low_u32(rows[r_idx].transport_address.len()))
+        p.w_u64(off + 32u64, ptrs[i].1)
+        if level == 1u32 {
+            p.w_u64(off + 40u64, ptrs[i].2)
+        }
+    }
+    let status = p.publish(mut state, buf_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, remaining)
+    let more = start + count < rows.len()
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_net_server_computer_name_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    emu_domain_va: u64,
+    emu_server_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if emu_server_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(emulated) = read_storage_wide(emu_server_va) else { return ERROR_INVALID_PARAMETER }
+    if emulated.is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Ok(target_addr) = encode_netbios_computer_name(emulated) else { return ERROR_INVALID_PARAMETER }
+    let domain: str = if emu_domain_va == 0u64 {
+        current_workgroup(state)
+    } else {
+        let .Ok(s) = read_storage_wide(emu_domain_va) else { return ERROR_INVALID_PARAMETER }
+        if s.is_empty() {
+            current_workgroup(state)
+        } else {
+            if checked_name_str(s, NAMETYPE_DOMAIN).is_err() { return ERROR_INVALID_PARAMETER }
+            s
+        }
+    }
+    let uniq: Vec<(str, str)> = Vec.new()
+    for i in 0u64..state.server_transports.len() {
+        let seen = for j in 0u64..uniq.len() {
+            if eq_wupper(uniq[j].0, state.server_transports[i].transport_name) { break true }
+        } else { false }
+        if !seen {
+            uniq.push((state.server_transports[i].transport_name.clone(), state.server_transports[i].network_address.clone()))
+        }
+    }
+    if uniq.len() == 0u64 { return NERR_NET_NAME_NOT_FOUND }
+    let to_add: Vec<ServerTransportRecord> = Vec.new()
+    for i in 0u64..uniq.len() {
+        let already = for j in 0u64..state.server_transports.len() {
+            if eq_wupper(state.server_transports[j].transport_name, uniq[i].0)
+                && bytes_eq(state.server_transports[j].transport_address.view_of(), target_addr.view_of())
+            {
+                break true
+            }
+        } else { false }
+        if !already {
+            to_add.push(ServerTransportRecord {
+                transport_name: uniq[i].0.clone()
+                transport_address: target_addr.clone()
+                network_address: uniq[i].1.clone()
+                domain: domain.clone()
+            })
+        }
+    }
+    if to_add.len() == 0u64 { return NERR_DUPLICATE_NAME }
+    if state.server_transports.len() + to_add.len() > MAX_TRANSPORTS {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    for i in 0u64..to_add.len() {
+        state.server_transports.push(ServerTransportRecord {
+            transport_name: to_add[i].transport_name.clone()
+            transport_address: to_add[i].transport_address.clone()
+            network_address: to_add[i].network_address.clone()
+            domain: to_add[i].domain.clone()
+        })
+    }
+    NERR_SUCCESS
+}
+
+pub fn api_net_server_computer_name_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    emu_server_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if emu_server_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(emulated) = read_storage_wide(emu_server_va) else { return ERROR_INVALID_PARAMETER }
+    if emulated.is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Ok(target_addr) = encode_netbios_computer_name(emulated) else { return ERROR_INVALID_PARAMETER }
+    let def_addr = default_host_netbios_address()
+    if bytes_eq(target_addr.view_of(), def_addr.view_of()) { return ERROR_INVALID_PARAMETER }
+    let kept: Vec<ServerTransportRecord> = Vec.with_capacity(state.server_transports.len())
+    let before = state.server_transports.len()
+    for i in 0u64..before {
+        if !bytes_eq(state.server_transports[i].transport_address.view_of(), target_addr.view_of()) {
+            kept.push(ServerTransportRecord {
+                transport_name: state.server_transports[i].transport_name.clone()
+                transport_address: state.server_transports[i].transport_address.clone()
+                network_address: state.server_transports[i].network_address.clone()
+                domain: state.server_transports[i].domain.clone()
+            })
+        }
+    }
+    if kept.len() == before { return NERR_NET_NAME_NOT_FOUND }
+    state.server_transports = move kept
+    NERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Workstation transports
+// ---------------------------------------------------------------------------
+
+pub fn api_net_wksta_transport_add(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 { return parameter_error(parm_err_va, PARM_ERROR_UNKNOWN) }
+    if local_request(server_va) is .Err(e) { return e }
+    if !mem_readable(buf_va, 32u64) { return parameter_error(parm_err_va, PARM_ERROR_UNKNOWN) }
+    let qos = guest_read_u32(buf_va) ?? 0u32
+    let tname_va = guest_read_u64(buf_va + 8u64) ?? 0u64
+    let taddr_va = guest_read_u64(buf_va + 16u64) ?? 0u64
+    let wan = (guest_read_u32(buf_va + 24u64) ?? 0u32) != 0u32
+    if tname_va == 0u64 { return parameter_error(parm_err_va, TRANSPORT_NAME_PARMNUM) }
+    let .Ok(transport_name) = read_storage_wide(tname_va) else {
+        return parameter_error(parm_err_va, TRANSPORT_NAME_PARMNUM)
+    }
+    if transport_name.is_empty() || win32_rt_base.utf16_code_unit_len(transport_name) > MAX_TRANSPORT_NAME_LEN {
+        return parameter_error(parm_err_va, TRANSPORT_NAME_PARMNUM)
+    }
+    let transport_address: str = if taddr_va == 0u64 {
+        ""
+    } else {
+        let .Ok(s) = read_storage_wide(taddr_va) else {
+            return parameter_error(parm_err_va, PARM_ERROR_UNKNOWN)
+        }
+        if win32_rt_base.utf16_code_unit_len(s) > MAX_TRANSPORT_NAME_LEN {
+            return parameter_error(parm_err_va, PARM_ERROR_UNKNOWN)
+        }
+        s
+    }
+    for i in 0u64..state.wksta_transports.len() {
+        if eq_wupper(state.wksta_transports[i].transport_name, transport_name) {
+            return ERROR_ALREADY_EXISTS
+        }
+    }
+    if state.wksta_transports.len() >= MAX_TRANSPORTS { return ERROR_NOT_ENOUGH_MEMORY }
+    state.wksta_transports.push(WkstaTransportRecord {
+        quality_of_service: qos
+        transport_name
+        transport_address
+        wan_ish: wan
+    })
+    NERR_SUCCESS
+}
+
+pub fn api_net_wksta_transport_del(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    tname_va: u64,
+    ucond: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if ucond > 2u32 || tname_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(e) { return e }
+    let .Ok(name) = read_storage_wide(tname_va) else { return ERROR_INVALID_PARAMETER }
+    if name.is_empty() || win32_rt_base.utf16_code_unit_len(name) > MAX_TRANSPORT_NAME_LEN {
+        return ERROR_INVALID_PARAMETER
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..state.wksta_transports.len() {
+        if eq_wupper(state.wksta_transports[i].transport_name, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return NERR_USE_NOT_FOUND }
+    let _ = state.wksta_transports.try_remove(pos)
+    NERR_SUCCESS
+}
+
+pub fn api_net_wksta_transport_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(e) { return e }
+    let rows: Vec<WkstaTransportRecord> = Vec.with_capacity(state.wksta_transports.len())
+    for i in 0u64..state.wksta_transports.len() {
+        rows.push(WkstaTransportRecord {
+            quality_of_service: state.wksta_transports[i].quality_of_service
+            transport_name: state.wksta_transports[i].transport_name.clone()
+            transport_address: state.wksta_transports[i].transport_address.clone()
+            wan_ish: state.wksta_transports[i].wan_ish
+        })
+    }
+    if start >= rows.len() {
+        if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let remaining = low_u32(rows.len() - start)
+    let width: u64 = 32u64
+    let total_bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..rows.len() {
+        let .Some(e1) = checked_add(width, wstr_bytes(rows[i].transport_name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(e2) = checked_add(e1, wstr_bytes(rows[i].transport_address)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(next) = checked_add(total_bytes, e2) else { return ERROR_NOT_ENOUGH_MEMORY }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        total_bytes = next
+        count += 1u64
+    }
+    if count == 0u64 {
+        let _ = guest_write_u32(total_va, remaining)
+        return NERR_BUF_TOO_SMALL
+    }
+    let p = match NetBufPacker.alloc(mut state, total_bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    for i in 0u64..count {
+        let r_idx = start + i
+        let off = i * width
+        let tn = p.push_wstr(rows[r_idx].transport_name)
+        let ta = p.push_wstr(rows[r_idx].transport_address)
+        p.w_u32(off, rows[r_idx].quality_of_service)
+        p.w_u32(off + 4u64, 0u32)
+        p.w_u64(off + 8u64, tn)
+        p.w_u64(off + 16u64, ta)
+        p.w_u32(off + 24u64, if rows[r_idx].wan_ish { 1u32 } else { 0u32 })
+    }
+    let status = p.publish(mut state, buf_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let _ = guest_write_u32(total_va, remaining)
+    let more = start + count < rows.len()
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
