@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/directmanipulation.rs.
+// Adapted from Wine 11.23 dlls/directmanipulation/ and
+// include/directmanipulation.idl (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `directmanipulation.dll` part 1: constants, matrix helpers,
+/// `IDirectManipulationUpdateManager` (6 slots), dual-interface
+/// `IDirectManipulationPrimaryContent` (12 slots, incl. 3 XMM `f32` methods) +
+/// `IDirectManipulationContent` (11 slots), and DLL exports.
+namespace win32_t3_gaming_1
+
+pub const DIRECTMANIPULATION_BUILDING: u32 = 0u32
+pub const DIRECTMANIPULATION_ENABLED: u32 = 1u32
+pub const DIRECTMANIPULATION_DISABLED: u32 = 2u32
+pub const DIRECTMANIPULATION_RUNNING: u32 = 3u32
+pub const DIRECTMANIPULATION_INERTIA: u32 = 4u32
+pub const DIRECTMANIPULATION_READY: u32 = 5u32
+pub const DIRECTMANIPULATION_SUSPENDED: u32 = 6u32
+
+@derive(Copy, Eq, Show)
+priv struct Mat3x2 {
+    m0: f32
+    m1: f32
+    m2: f32
+    m3: f32
+    m4: f32
+    m5: f32
+}
+
+priv fn mat3x2_identity() -> Mat3x2 {
+    Mat3x2 { m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 1.0f32, m4: 0.0f32, m5: 0.0f32 }
+}
+
+priv fn read_matrix6(ptr: u64, count: u32) -> Result<Mat3x2, i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    if count != 6u32 { return .Err(E_INVALIDARG) }
+    if !can_access(ptr, 24u64, false) { return .Err(E_POINTER) }
+    let m0 = guest_rd_f32(ptr + 0u64)
+    let m1 = guest_rd_f32(ptr + 4u64)
+    let m2 = guest_rd_f32(ptr + 8u64)
+    let m3 = guest_rd_f32(ptr + 12u64)
+    let m4 = guest_rd_f32(ptr + 16u64)
+    let m5 = guest_rd_f32(ptr + 20u64)
+    if !f32_is_finite(m0) || !f32_is_finite(m1) || !f32_is_finite(m2)
+        || !f32_is_finite(m3) || !f32_is_finite(m4) || !f32_is_finite(m5)
+    {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(Mat3x2 { m0, m1, m2, m3, m4, m5 })
+}
+
+priv fn write_matrix6(ptr: u64, count: u32, m: Mat3x2) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ptr == 0u64 { return E_POINTER }
+    if count != 6u32 { return E_INVALIDARG }
+    if !can_access(ptr, 24u64, true) { return E_POINTER }
+    guest_wr_f32(ptr + 0u64, m.m0)
+    guest_wr_f32(ptr + 4u64, m.m1)
+    guest_wr_f32(ptr + 8u64, m.m2)
+    guest_wr_f32(ptr + 12u64, m.m3)
+    guest_wr_f32(ptr + 16u64, m.m4)
+    guest_wr_f32(ptr + 20u64, m.m5)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDirectManipulationUpdateManager (6 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DmWaitCallback {
+    handle: u64
+    handler: u64
+}
+
+priv struct DmUpdateMgrObj {
+    va: u64
+    refs: u32
+    callbacks: Map<u32, DmWaitCallback>
+}
+
+priv fn create_dm_update_mgr(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_DM_UPDATE_MGR, id, VT_DM_UPDATE_MGR_BASE) else { return .None }
+    state.dm_update_mgrs.insert(id, DmUpdateMgrObj { va, refs: 1u32, callbacks: Map.new() })
+    inc_mod_live(mut state, MOD_DM)
+    .Some(va)
+}
+
+priv fn dm_um_release(
+    mut state: Gaming1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_UPDATE_MGR) else { return 0u32 }
+    let .Some(obj) = state.dm_update_mgrs.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let hs: Vec<u64> = []
+        for cb in obj.callbacks.values_view() { hs.push(cb.handler) }
+        free_com_obj(mut state, obj.va)
+        dec_mod_live(mut state, MOD_DM)
+        for i in 0u64..hs.len() { com_call_release(mut state, hs[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dm_update_mgrs.insert(id, move obj)
+    r
+}
+
+priv fn dispatch_dm_update_mgr(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_UPDATE_MGR) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDM_UPDATE_MANAGER { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.dm_update_mgrs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let va = obj.va
+            state.dm_update_mgrs.insert(id, move obj)
+            guest_wr_u64(a.r8, va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_UPDATE_MGR) else { return 0u64 }
+            let .Some(obj) = state.dm_update_mgrs.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.dm_update_mgrs.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => dm_um_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_UPDATE_MGR) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(E_INVALIDARG) }
+            if a.r9 == 0u64 || !can_access(a.r9, 4u64, true) { return hr_ret(E_POINTER) }
+            com_call_add_ref(mut state, a.r8)
+            let cookie = next_dm_cookie(mut state)
+            let .Some(obj) = state.dm_update_mgrs.remove(id) else {
+                com_call_release(mut state, a.r8)
+                return hr_ret(E_INVALIDARG)
+            }
+            obj.callbacks.insert(cookie, DmWaitCallback { handle: a.rdx, handler: a.r8 })
+            state.dm_update_mgrs.insert(id, move obj)
+            guest_wr_u32(a.r9, cookie)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_UPDATE_MGR) else { return hr_ret(E_INVALIDARG) }
+            let cookie = a.u32(1u64)
+            if cookie == 0u32 { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_update_mgrs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let removed = obj.callbacks.remove(cookie)
+            state.dm_update_mgrs.insert(id, move obj)
+            if removed is .Some(cb) {
+                com_call_release(mut state, cb.handler)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(E_INVALIDARG)
+            }
+        }
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_UPDATE_MGR) else { return hr_ret(E_INVALIDARG) }
+            let hs: Vec<u64> = []
+            if state.dm_update_mgrs.get_view(id) is .Some(obj) {
+                for cb in obj.callbacks.values_view() { hs.push(cb.handler) }
+            }
+            for i in 0u64..hs.len() { com_call_add_ref(mut state, hs[i]) }
+            for i in 0u64..hs.len() {
+                let _ = com_call_slot3(mut state, hs[i], 3u64, 0u64, 0u64, 0u64)
+                com_call_release(mut state, hs[i])
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PrimaryContent (dual-interface: PrimaryContent + Content)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DmSnapInterval {
+    interval: f32
+    offset: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct DmSnapCoord {
+    coordinate: u32
+    origin: f32
+}
+
+priv struct DmPrimaryObj {
+    base_va: u64
+    refs: u32
+    viewport_va: u64
+    content_rect: Rect
+    output_transform: Mat3x2
+    content_transform: Mat3x2
+    zoom_min: f32
+    zoom_max: f32
+    horiz_align: u32
+    vert_align: u32
+    snap_intervals: Map<u32, DmSnapInterval>
+    snap_points: Map<u32, Vec<f32>>
+    snap_types: Map<u32, u32>
+    snap_coords: Map<u32, DmSnapCoord>
+    has_tag: bool
+    tag_obj: u64
+    tag_id: u32
+}
+
+priv fn create_dm_primary(
+    mut state: Gaming1State,
+    viewport_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(base_va) = alloc_dual_com_obj(
+        mut state,
+        KIND_DM_PRIMARY,
+        KIND_DM_CONTENT,
+        id,
+        VT_DM_PRIMARY_BASE,
+        VT_DM_CONTENT_BASE,
+    ) else { return .None }
+    let obj = DmPrimaryObj {
+        base_va
+        refs: 1u32
+        viewport_va
+        content_rect: Rect.default()
+        output_transform: mat3x2_identity()
+        content_transform: mat3x2_identity()
+        zoom_min: 0.1f32
+        zoom_max: 10.0f32
+        horiz_align: 0u32
+        vert_align: 0u32
+        snap_intervals: Map.new()
+        snap_points: Map.new()
+        snap_types: Map.new()
+        snap_coords: Map.new()
+        has_tag: false
+        tag_obj: 0u64
+        tag_id: 0u32
+    }
+    state.dm_primaries.insert(id, move obj)
+    inc_mod_live(mut state, MOD_DM)
+    .Some(base_va)
+}
+
+priv fn dm_primary_qi(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(obj) = state.dm_primaries.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IDM_PRIMARY_CONTENT {
+        obj.base_va
+    } else if iid == IID_IDM_CONTENT {
+        obj.base_va + 8u64
+    } else {
+        state.dm_primaries.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.dm_primaries.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn dm_primary_add_ref(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dm_primaries.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.dm_primaries.insert(id, move obj)
+    r
+}
+
+priv fn dm_primary_release(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dm_primaries.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let tag_obj = obj.tag_obj
+        free_dual_com_obj(mut state, obj.base_va)
+        dec_mod_live(mut state, MOD_DM)
+        if tag_obj != 0u64 { com_call_release(mut state, tag_obj) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dm_primaries.insert(id, move obj)
+    r
+}
+
+priv fn dispatch_dm_primary(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dm_primary_qi(mut state, a.rcx, KIND_DM_PRIMARY, a.rdx, a.r8))
+        1u64 => dm_primary_add_ref(mut state, a.rcx, KIND_DM_PRIMARY).to_u64()
+        2u64 => dm_primary_release(mut state, a.rcx, KIND_DM_PRIMARY).to_u64()
+        3u64 => {
+            // SetSnapInterval(this, motion: u32, interval: f32 [XMM2], offset: f32 [XMM3])
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let interval = a.f32(2u64)
+            let offset = a.f32(3u64)
+            if !f32_is_finite(interval) || interval < 0.0f32 || !f32_is_finite(offset) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.snap_intervals.insert(a.u32(1u64), DmSnapInterval { interval, offset })
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let count = a.u32(3u64).to_u64()
+            if count > 0u64 && (a.r8 == 0u64 || !can_access(a.r8, sat_mul64(count, 4u64), false)) {
+                return hr_ret(E_POINTER)
+            }
+            let pts: Vec<f32> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                let v = guest_rd_f32(a.r8 + i * 4u64)
+                if !f32_is_finite(v) { return hr_ret(E_INVALIDARG) }
+                pts.push(v)
+            }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.snap_points.insert(a.u32(1u64), move pts)
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.snap_types.insert(a.u32(1u64), a.u32(2u64))
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            // SetSnapCoordinate(this, motion: u32, coord: u32, origin: f32 [XMM3])
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let origin = a.f32(3u64)
+            if !f32_is_finite(origin) { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.snap_coords.insert(a.u32(1u64), DmSnapCoord { coordinate: a.u32(2u64), origin })
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            // SetZoomBoundaries(this, min: f32 [XMM1], max: f32 [XMM2])
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let lo = a.f32(1u64)
+            let hi = a.f32(2u64)
+            if !f32_is_finite(lo) || !f32_is_finite(hi) || lo <= 0.0f32 || hi < lo {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.zoom_min = lo
+            obj.zoom_max = hi
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.horiz_align = a.u32(1u64)
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.vert_align = a.u32(1u64)
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            let m = match state.dm_primaries.get_view(id) { .Some(o) => o.output_transform, .None => return hr_ret(E_INVALIDARG) }
+            hr_ret(write_matrix6(a.rdx, a.u32(2u64), m))
+        }
+        11u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_PRIMARY) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 || !can_access(a.rdx, 4u64, true) || !can_access(a.r8, 4u64, true) {
+                return hr_ret(E_POINTER)
+            }
+            let r = match state.dm_primaries.get_view(id) { .Some(o) => o.content_rect, .None => return hr_ret(E_INVALIDARG) }
+            let cx = (r.left.to_i64() + r.right.to_i64()).to_f32() * 0.5f32
+            let cy = (r.top.to_i64() + r.bottom.to_i64()).to_f32() * 0.5f32
+            guest_wr_f32(a.rdx, cx)
+            guest_wr_f32(a.r8, cy)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dm_content(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dm_primary_qi(mut state, a.rcx, KIND_DM_CONTENT, a.rdx, a.r8))
+        1u64 => dm_primary_add_ref(mut state, a.rcx, KIND_DM_CONTENT).to_u64()
+        2u64 => dm_primary_release(mut state, a.rcx, KIND_DM_CONTENT).to_u64()
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, true) { return hr_ret(E_POINTER) }
+            let r = match state.dm_primaries.get_view(id) { .Some(o) => o.content_rect, .None => return hr_ret(E_INVALIDARG) }
+            write_rect(a.rdx, r)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, false) { return hr_ret(E_POINTER) }
+            let r = read_rect(a.rdx)
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.content_rect = r
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            let vp = match state.dm_primaries.get_view(id) { .Some(o) => o.viewport_va, .None => return hr_ret(E_INVALIDARG) }
+            if vp == 0u64 { return hr_ret(E_FAIL) }
+            hr_ret(com_call_qi(mut state, vp, a.rdx, a.r8))
+        }
+        6u64 => {
+            if a.r8 != 0u64 { write_null_out(a.r8) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            let (has, raw, tid) = match state.dm_primaries.get_view(id) {
+                .Some(o) => (o.has_tag, o.tag_obj, o.tag_id)
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if !has { return hr_ret(E_FAIL) }
+            if a.r9 != 0u64 && can_access(a.r9, 4u64, true) { guest_wr_u32(a.r9, tid) }
+            if a.r8 != 0u64 && raw != 0u64 {
+                return hr_ret(com_call_qi(mut state, raw, a.rdx, a.r8))
+            }
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { com_call_add_ref(mut state, a.rdx) }
+            let .Some(obj) = state.dm_primaries.remove(id) else {
+                if a.rdx != 0u64 { com_call_release(mut state, a.rdx) }
+                return hr_ret(E_INVALIDARG)
+            }
+            let old = obj.tag_obj
+            obj.has_tag = true
+            obj.tag_obj = a.rdx
+            obj.tag_id = a.u32(2u64)
+            state.dm_primaries.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            let m = match state.dm_primaries.get_view(id) { .Some(o) => o.output_transform, .None => return hr_ret(E_INVALIDARG) }
+            hr_ret(write_matrix6(a.rdx, a.u32(2u64), m))
+        }
+        9u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            let m = match state.dm_primaries.get_view(id) { .Some(o) => o.content_transform, .None => return hr_ret(E_INVALIDARG) }
+            hr_ret(write_matrix6(a.rdx, a.u32(2u64), m))
+        }
+        10u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_CONTENT) else { return hr_ret(E_INVALIDARG) }
+            let m = match read_matrix6(a.rdx, a.u32(2u64)) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(obj) = state.dm_primaries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.content_transform = m
+            obj.output_transform = m
+            state.dm_primaries.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DLL Exports (`directmanipulation.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn op_dm_dll_get_class_object(
+    mut state: Gaming1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid_opt(rclsid) else { return E_POINTER }
+    let cls = if clsid == CLSID_DM_MANAGER || clsid == CLSID_DM_SHARED_MANAGER {
+        CLS_DM_MANAGER
+    } else if clsid == CLSID_DM_COMPOSITOR {
+        CLS_DM_COMPOSITOR
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    create_class_factory(mut state, MOD_DM, cls, false, riid, ppv)
+}
+
+priv fn op_dm_dll_get_activation_factory(
+    _acid: u64,
+    factory_ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if factory_ppv == 0u64 { return E_POINTER }
+    write_null_out(factory_ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}

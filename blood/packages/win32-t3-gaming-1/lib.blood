@@ -1,0 +1,831 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{directmanipulation,dpnaddr,dpnet,
+// dpnhupnp,dpnhpast,dpnlobby,dpwsockx,gameux,hid,rtscom,xinput1_3,xinput1_4,
+// xinputuap}.rs. Adapted from Wine 11.23/12.0-rc2 (LGPL-2.1-or-later).
+// Copyright 2006 Kevin Koltzau, 2008 Andrew Fenn, 2015-2018 Aric Stewart,
+// 2021 Rémi Bernon, 2025 Brendan Shanks for CodeWeavers, and the Wine project
+// authors.
+
+/// Owned `Gaming1State` container, sealed `PROT_READ` synthetic COM vtable /
+/// callback page, object-face directory, idempotent `.destroy()` /
+/// `.destroy_with_host()` lifecycle, unaligned-safe `port_guest_mem` (`align 1`)
+/// helpers, UTF-16/ANSI/GUID/IPv4 utilities, and internal+external COM invoke
+/// helpers for `win32_t3_gaming_1` (Wave W5 slot `0x9C`).
+namespace win32_t3_gaming_1
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+    base_va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ClassFactoryObj {
+    va: u64
+    refs: u32
+    module_id: u32
+    class_id: u32
+    counts_live: bool
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct Rect {
+    left: i32 = 0i32
+    top: i32 = 0i32
+    right: i32 = 0i32
+    bottom: i32 = 0i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct HidConfigCookie {
+    unique_id: u64
+    cookie: u64
+}
+
+/// Owned, global-free runtime state backing all 12 DLLs and synthetic COM /
+/// DirectPlay callback objects in `win32_t3_gaming_1`.
+pub struct Gaming1State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_obj_id: u32
+    priv next_dm_cookie: u32
+    priv dm_frame_seq: u64
+    priv next_nathelp_reg: u32
+    priv next_hid_cookie: u64
+    // Per-DLL live-object and server-lock counters for `DllCanUnloadNow`.
+    priv dpnh_live: u32
+    priv dpnh_locks: u32
+    priv dpnet_live: u32
+    priv dpnet_locks: u32
+    priv gameux_live: u32
+    priv gameux_locks: u32
+    priv rts_live: u32
+    priv rts_locks: u32
+    priv dm_live: u32
+    priv dm_locks: u32
+    // Guest interface pointer -> COM face map.
+    priv objects: Map<u64, ComFace>
+    // Shared `IClassFactory` store.
+    priv factories: Map<u32, ClassFactoryObj>
+    // `dpnhupnp` store.
+    priv dpnh_objs: Map<u32, NatHelpObj>
+    // `dpnet` stores.
+    priv dp8_addrs: Map<u32, Dp8AddressObj>
+    priv dp8_nodes: Map<u32, Dp8NodeObj>
+    priv dp8_lobbies: Map<u32, Dp8LobbyObj>
+    priv dp8_pools: Map<u32, Dp8ThreadPoolObj>
+    // `gameux` stores.
+    priv gameux_games: Map<Guid, GameRecord>
+    priv gameux_stats_store: Map<str, GameStatsData>
+    priv game_explorers: Map<u32, GameExplorerObj>
+    priv game_stats_objs: Map<u32, GameStatisticsObj>
+    priv game_stats_mgrs: Map<u32, GameStatisticsMgrObj>
+    // `rtscom` store.
+    priv rts_objs: Map<u32, RtsObj>
+    // `directmanipulation` stores.
+    priv dm_update_mgrs: Map<u32, DmUpdateMgrObj>
+    priv dm_primaries: Map<u32, DmPrimaryObj>
+    priv dm_viewports: Map<u32, DmViewportObj>
+    priv dm_managers: Map<u32, DmManagerObj>
+    priv dm_compositors: Map<u32, DmCompositorObj>
+    // Per-handle `HidD_GetConfiguration` / `HidD_SetConfiguration` opaque cookies.
+    priv hid_cookies: Map<u64, HidConfigCookie>
+    priv destroyed: bool
+}
+
+/// Construct a `Gaming1State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn new() -> Gaming1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Gaming1State.new()?
+}
+
+/// Construct a `Gaming1State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Gaming1State.new() -> Gaming1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Gaming1State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `Gaming1State` whose sealed `PROT_READ` vtable page embeds
+/// dispatch tokens rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Gaming1State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Gaming1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+    }
+    if init_res is .Err(e) {
+        if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+        fail .Memory(e)
+    }
+    if (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)) is .Err(e) {
+        if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+        fail .Memory(e)
+    }
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            if (try port_guest_mem.vm_free(page_va, page_len)) is .Err(_) {}
+            fail .Heap(e)
+        }
+    }
+
+    Gaming1State {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        next_obj_id: 1u32
+        next_dm_cookie: 1u32
+        dm_frame_seq: 1u64
+        next_nathelp_reg: FIRST_NATHELP_REG_ID
+        next_hid_cookie: 1u64
+        dpnh_live: 0u32
+        dpnh_locks: 0u32
+        dpnet_live: 0u32
+        dpnet_locks: 0u32
+        gameux_live: 0u32
+        gameux_locks: 0u32
+        rts_live: 0u32
+        rts_locks: 0u32
+        dm_live: 0u32
+        dm_locks: 0u32
+        objects: Map.new()
+        factories: Map.new()
+        dpnh_objs: Map.new()
+        dp8_addrs: Map.new()
+        dp8_nodes: Map.new()
+        dp8_lobbies: Map.new()
+        dp8_pools: Map.new()
+        gameux_games: Map.new()
+        gameux_stats_store: Map.new()
+        game_explorers: Map.new()
+        game_stats_objs: Map.new()
+        game_stats_mgrs: Map.new()
+        rts_objs: Map.new()
+        dm_update_mgrs: Map.new()
+        dm_primaries: Map.new()
+        dm_viewports: Map.new()
+        dm_managers: Map.new()
+        dm_compositors: Map.new()
+        hid_cookies: Map.new()
+        destroyed: false
+    }
+}
+
+pub fn Gaming1State.is_destroyed(state: Gaming1State) -> bool { state.destroyed }
+pub fn Gaming1State.live_face_count(state: Gaming1State) -> u64 { state.objects.len() }
+
+/// Evict any cached `HidD_GetConfiguration` cookie when a HID handle closes.
+pub fn Gaming1State.notify_hid_handle_closed(mut state: Gaming1State, handle: u64) {
+    let _ = state.hid_cookies.remove(handle)
+}
+
+priv fn collect_external_release(state: Gaming1State, ptr: u64, mut out: Vec<u64>) {
+    if ptr != 0u64 && !state.objects.contains(ptr) {
+        out.push(ptr)
+    }
+}
+
+/// Release all retained external COM pointers via `Gaming1Host`, then clear
+/// all internal state, unmap the sealed vtable page, and destroy the owned
+/// `GuestHeap`. Idempotent.
+pub fn Gaming1State.destroy_with_host(
+    mut state: Gaming1State,
+) needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if state.destroyed { return }
+    let release_list: Vec<u64> = []
+    for r in state.rts_objs.values_view() {
+        for p in r.sync_plugins.view_of() { collect_external_release(state, p, mut release_list) }
+        for p in r.async_plugins.view_of() { collect_external_release(state, p, mut release_list) }
+        collect_external_release(state, r.child_rts, mut release_list)
+        collect_external_release(state, r.single_tablet, mut release_list)
+    }
+    for u in state.dm_update_mgrs.values_view() {
+        for cb in u.callbacks.values_view() {
+            collect_external_release(state, cb.handler, mut release_list)
+        }
+    }
+    for p in state.dm_primaries.values_view() {
+        collect_external_release(state, p.tag_obj, mut release_list)
+    }
+    for v in state.dm_viewports.values_view() {
+        collect_external_release(state, v.tag_obj, mut release_list)
+        for h in v.event_handlers.values_view() {
+            collect_external_release(state, h.handler, mut release_list)
+        }
+        for b in v.behaviors.values_view() {
+            collect_external_release(state, b, mut release_list)
+        }
+        for c in v.extra_contents.view_of() {
+            collect_external_release(state, c, mut release_list)
+        }
+    }
+    for m in state.dm_managers.values_view() {
+        collect_external_release(state, m.update_manager, mut release_list)
+    }
+    for c in state.dm_compositors.values_view() {
+        collect_external_release(state, c.update_manager, mut release_list)
+        for it in c.contents.view_of() {
+            collect_external_release(state, it, mut release_list)
+        }
+    }
+    // Clear state before invoking external Release callbacks.
+    clear_all_tables(mut state)
+    state.destroyed = true
+    for i in 0u64..release_list.len() {
+        com_release_external_va(release_list[i])
+    }
+    release_backing_mem(mut state)
+}
+
+/// Clear all tracked state, unmap the sealed vtable page, and destroy the owned
+/// `GuestHeap` without invoking external callbacks. Idempotent.
+pub fn Gaming1State.destroy(mut state: Gaming1State) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    clear_all_tables(mut state)
+    release_backing_mem(mut state)
+}
+
+priv fn clear_all_tables(mut state: Gaming1State) {
+    state.objects.clear()
+    state.factories.clear()
+    state.dpnh_objs.clear()
+    state.dp8_addrs.clear()
+    state.dp8_nodes.clear()
+    state.dp8_lobbies.clear()
+    state.dp8_pools.clear()
+    state.gameux_games.clear()
+    state.gameux_stats_store.clear()
+    state.game_explorers.clear()
+    state.game_stats_objs.clear()
+    state.game_stats_mgrs.clear()
+    state.rts_objs.clear()
+    state.dm_update_mgrs.clear()
+    state.dm_primaries.clear()
+    state.dm_viewports.clear()
+    state.dm_managers.clear()
+    state.dm_compositors.clear()
+    state.hid_cookies.clear()
+    state.dpnh_live = 0u32
+    state.dpnh_locks = 0u32
+    state.dpnet_live = 0u32
+    state.dpnet_locks = 0u32
+    state.gameux_live = 0u32
+    state.gameux_locks = 0u32
+    state.rts_live = 0u32
+    state.rts_locks = 0u32
+    state.dm_live = 0u32
+    state.dm_locks = 0u32
+}
+
+priv fn release_backing_mem(mut state: Gaming1State) needs { port_guest_mem.GuestMemSys } {
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        if (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)) is .Err(_) {}
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    if (try state.heap.destroy()) is .Err(_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL live object / server lock counters & COM face allocation
+// ---------------------------------------------------------------------------
+
+priv fn inc_mod_live(mut state: Gaming1State, mod_id: u32) {
+    match mod_id {
+        MOD_DPNH => state.dpnh_live = sat_add32(state.dpnh_live, 1u32)
+        MOD_DPNET => state.dpnet_live = sat_add32(state.dpnet_live, 1u32)
+        MOD_GAMEUX => state.gameux_live = sat_add32(state.gameux_live, 1u32)
+        MOD_RTS => state.rts_live = sat_add32(state.rts_live, 1u32)
+        MOD_DM => state.dm_live = sat_add32(state.dm_live, 1u32)
+        _ => {}
+    }
+}
+
+priv fn dec_mod_live(mut state: Gaming1State, mod_id: u32) {
+    match mod_id {
+        MOD_DPNH => state.dpnh_live = sat_sub32(state.dpnh_live, 1u32)
+        MOD_DPNET => state.dpnet_live = sat_sub32(state.dpnet_live, 1u32)
+        MOD_GAMEUX => state.gameux_live = sat_sub32(state.gameux_live, 1u32)
+        MOD_RTS => state.rts_live = sat_sub32(state.rts_live, 1u32)
+        MOD_DM => state.dm_live = sat_sub32(state.dm_live, 1u32)
+        _ => {}
+    }
+}
+
+priv fn adj_mod_lock(mut state: Gaming1State, mod_id: u32, lock: bool) {
+    match mod_id {
+        MOD_DPNH => state.dpnh_locks = if lock { sat_add32(state.dpnh_locks, 1u32) } else { sat_sub32(state.dpnh_locks, 1u32) }
+        MOD_DPNET => state.dpnet_locks = if lock { sat_add32(state.dpnet_locks, 1u32) } else { sat_sub32(state.dpnet_locks, 1u32) }
+        MOD_GAMEUX => state.gameux_locks = if lock { sat_add32(state.gameux_locks, 1u32) } else { sat_sub32(state.gameux_locks, 1u32) }
+        MOD_RTS => state.rts_locks = if lock { sat_add32(state.rts_locks, 1u32) } else { sat_sub32(state.rts_locks, 1u32) }
+        MOD_DM => state.dm_locks = if lock { sat_add32(state.dm_locks, 1u32) } else { sat_sub32(state.dm_locks, 1u32) }
+        _ => {}
+    }
+}
+
+priv fn can_unload_hr(live: u32, locks: u32) -> i32 {
+    if live == 0u32 && locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn next_obj_id(mut state: Gaming1State) -> u32 {
+    let id = state.next_obj_id
+    state.next_obj_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn next_dm_cookie(mut state: Gaming1State) -> u32 {
+    let c = state.next_dm_cookie
+    state.next_dm_cookie = if c == 0xFFFF_FFFEu32 { 1u32 } else { c + 1u32 }
+    c
+}
+
+priv fn vtbl_va(state: Gaming1State, slot_base: u64) -> u64 {
+    state.static_page_va + slot_base * 8u64
+}
+
+priv fn callback_token_va(state: Gaming1State, vslot: u64) -> u64 {
+    state.dispatch_base + (VTABLE_BASE_INDEX + vslot) * state.dispatch_stride
+}
+
+priv fn heap_alloc_zero(mut state: Gaming1State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Ok(p) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz) else { return 0u64 }
+    p
+}
+
+priv fn heap_free_raw(mut state: Gaming1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed && ptr != 0u64 {
+        if (try state.heap.free(ptr)) is .Err(_) {}
+    }
+}
+
+priv fn alloc_com_obj(
+    mut state: Gaming1State,
+    kind: u32,
+    id: u32,
+    vtbl_base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut state, 8u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(va, vtbl_va(state, vtbl_base))
+    state.objects.insert(va, ComFace { kind, id, base_va: va })
+    .Some(va)
+}
+
+priv fn alloc_dual_com_obj(
+    mut state: Gaming1State,
+    kind0: u32,
+    kind1: u32,
+    id: u32,
+    vtbl0: u64,
+    vtbl1: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut state, 16u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(va, vtbl_va(state, vtbl0))
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, vtbl_va(state, vtbl1))
+    state.objects.insert(va, ComFace { kind: kind0, id, base_va: va })
+    state.objects.insert(va + 8u64, ComFace { kind: kind1, id, base_va: va })
+    .Some(va)
+}
+
+priv fn free_com_obj(mut state: Gaming1State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let _ = state.objects.remove(va)
+    heap_free_raw(mut state, va)
+}
+
+priv fn free_dual_com_obj(mut state: Gaming1State, base_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    let _ = state.objects.remove(base_va)
+    let _ = state.objects.remove(base_va + 8u64)
+    heap_free_raw(mut state, base_va)
+}
+
+priv fn lookup_obj_id(state: Gaming1State, va: u64, kind: u32) -> Option<u32> {
+    if va == 0u64 { return .None }
+    let .Some(f) = state.objects.lookup(va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f.id)
+}
+
+// ---------------------------------------------------------------------------
+// Internal + external COM invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn com_call_external(
+    unk: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 || !can_access(unk, 8u64, false) { return .None }
+    let vtbl = guest_rd_u64(unk)
+    if vtbl == 0u64 { return .None }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry_va) = checked_add64(vtbl, off) else { return .None }
+    if !can_access(entry_va, 8u64, false) { return .None }
+    let fn_va = guest_rd_u64(entry_va)
+    if fn_va == 0u64 { return .None }
+    Gaming1Host.call_guest8(fn_va, unk, a1, a2, a3, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_release_external_va(unk: u64) needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let _ = com_call_external(unk, 2u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_dispatch_internal(
+    mut state: Gaming1State,
+    unk: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 || !state.objects.contains(unk) { return .None }
+    let vtbl = guest_rd_u64(unk)
+    if vtbl == 0u64 { return .None }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry_va) = checked_add64(vtbl, off) else { return .None }
+    let fn_va = guest_rd_u64(entry_va)
+    let args = Win64Args.from_host_call(unk, a1, a2, a3, 0u64)
+    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, fn_va, args)
+}
+
+priv fn com_call_qi(
+    mut state: Gaming1State,
+    unk: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 {
+        write_null_out(ppv_va)
+        return E_INVALIDARG
+    }
+    if com_dispatch_internal(mut state, unk, 0u64, riid_va, ppv_va, 0u64) is .Some(r) {
+        return low_u32(r).cast_signed()
+    }
+    if com_call_external(unk, 0u64, riid_va, ppv_va, 0u64) is .Some(r) {
+        return low_u32(r).cast_signed()
+    }
+    write_null_out(ppv_va)
+    E_NOINTERFACE
+}
+
+priv fn com_call_add_ref(
+    mut state: Gaming1State,
+    unk: u64,
+) needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 { return }
+    if com_dispatch_internal(mut state, unk, 1u64, 0u64, 0u64, 0u64) is .Some(_) {
+        return
+    }
+    let _ = com_call_external(unk, 1u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_call_release(
+    mut state: Gaming1State,
+    unk: u64,
+) needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 { return }
+    if com_dispatch_internal(mut state, unk, 2u64, 0u64, 0u64, 0u64) is .Some(_) {
+        return
+    }
+    let _ = com_call_external(unk, 2u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_call_slot3(
+    mut state: Gaming1State,
+    unk: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if unk == 0u64 { return .None }
+    if com_dispatch_internal(mut state, unk, slot, a1, a2, a3) is .Some(r) {
+        return .Some(r)
+    }
+    com_call_external(unk, slot, a1, a2, a3)
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, scalar helpers, and unaligned-safe guest memory
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn sat_add32(a: u32, b: u32) -> u32 {
+    if a > 0xFFFF_FFFFu32 - b { 0xFFFF_FFFFu32 } else { a + b }
+}
+
+priv fn sat_sub32(a: u32, b: u32) -> u32 {
+    if a <= b { 0u32 } else { a - b }
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+@overflow(wrap)
+priv fn wrap_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+priv fn low_u32(v: u64) -> u32 { (v & LOW_U32_MASK).to_u32() }
+priv fn hr_ret(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+priv fn bool_ret(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+priv fn f32_is_finite(v: f32) -> bool {
+    (std.f32.to_bits(v) & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { Gaming1Host } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    Gaming1Host.probe_inaccessible(addr, len, write).is_none()
+}
+
+priv fn guest_rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+priv fn guest_rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+priv fn guest_rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+priv fn guest_rd_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+}
+priv fn guest_rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+priv fn guest_rd_f32(addr: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+priv fn guest_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+priv fn guest_wr_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v.cast_unsigned())
+}
+priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+priv fn guest_wr_f32(addr: u64, v: f32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(v))
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && valid_span_raw(addr, len) {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let n = if rem > 4096u64 { 4096u64 } else { rem }
+        port_guest_mem.GuestMemSys.read_into(addr + off, mut tmp, n)
+        for i in 0u64..n { out.push_byte(tmp[i]) }
+        off += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn guest_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(addr, data, data.len())
+    }
+}
+
+priv fn write_null_out(out_va: u64) needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if out_va != 0u64 && can_access(out_va, 8u64, true) {
+        guest_wr_u64(out_va, 0u64)
+    }
+}
+
+priv fn read_guid_opt(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if addr == 0u64 || !can_access(addr, 16u64, false) { return .None }
+    let lo = guest_rd_u64(addr)
+    let hi = guest_rd_u64(addr + 8u64)
+    .Some(Guid { lo, hi })
+}
+
+priv fn write_guid(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, g.lo)
+    guest_wr_u64(addr + 8u64, g.hi)
+}
+
+priv fn read_rect(addr: u64) -> Rect needs { port_guest_mem.GuestMemSys } {
+    Rect {
+        left: guest_rd_i32(addr)
+        top: guest_rd_i32(addr + 4u64)
+        right: guest_rd_i32(addr + 8u64)
+        bottom: guest_rd_i32(addr + 12u64)
+    }
+}
+
+priv fn write_rect(addr: u64, r: Rect) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_i32(addr, r.left)
+    guest_wr_i32(addr + 4u64, r.top)
+    guest_wr_i32(addr + 8u64, r.right)
+    guest_wr_i32(addr + 12u64, r.bottom)
+}
+
+priv fn read_wide_z_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, MAX_GUEST_STR_UNITS)).ok()
+}
+
+priv fn read_ansi_z_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+priv fn alloc_cotask_wide(text: str) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    let ptr = Gaming1Host.co_task_mem_alloc(encoded.len())
+    if ptr == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_bytes(ptr, encoded.view_of())
+    .Ok(ptr)
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn vec_insert_u64(v: Vec<u64>, idx: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(v.len() + 1u64)
+    for i in 0u64..idx { out.push(v[i]) }
+    out.push(val)
+    for i in idx..v.len() { out.push(v[i]) }
+    move out
+}
+
+priv fn vec_remove_u64(v: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(if v.len() > 0u64 { v.len() - 1u64 } else { 0u64 })
+    for i in 0u64..idx { out.push(v[i]) }
+    for i in (idx + 1u64)..v.len() { out.push(v[i]) }
+    move out
+}
+
+priv fn vec_contains_u32(v: [u32], target: u32) -> bool {
+    for x in v {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn vec_remove_all_u32(v: Vec<u32>, target: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..v.len() {
+        if v[i] != target { out.push(v[i]) }
+    }
+    move out
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn clone_guids(src: [Guid]) -> Vec<Guid> {
+    let out: Vec<Guid> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn hex_upper_nib(n: u8) -> u8 {
+    let v = n & 0x0Fu8
+    if v < 10u8 { 0x30u8 + v } else { 0x41u8 + (v - 10u8) }
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(hex_upper_nib(b >> 4u8))
+    out.push_byte(hex_upper_nib(b & 0x0Fu8))
+}
+
+priv fn parse_hex_nib(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some(b - 0x30u8) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some(b - 0x41u8 + 10u8) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some(b - 0x61u8 + 10u8) }
+    .None
+}
+
+priv fn parse_hex_u32(s: str, off: u64, len: u64) -> Option<u32> {
+    let acc: u32 = 0u32
+    for i in 0u64..len {
+        let .Some(d) = parse_hex_nib(s.byte(off + i)) else { return .None }
+        acc = (acc << 4u32) | d.to_u32()
+    }
+    .Some(acc)
+}

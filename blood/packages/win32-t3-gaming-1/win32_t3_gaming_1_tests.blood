@@ -1,0 +1,1153 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_t3_gaming_1` (Wave W5 slot `0x9C`):
+// dispatch-band contract, `DllRegistry` registration (owned + companion XInput
+// fixed ordinals, concrete preservation, stub/forward upgrades), lifecycle and
+// sealed `PROT_READ` vtable page, fail-closed `Gaming1Host.Unavailable`, and
+// end-to-end stateful mock-host flows across all 12 DLLs and 62 exports.
+// Adapted from Wine 11.23/12.0-rc2 (LGPL-2.1-or-later). Copyright 2006 Kevin
+// Koltzau, 2008 Andrew Fenn, 2015-2018 Aric Stewart, 2021 Rémi Bernon,
+// 2025 Brendan Shanks for CodeWeavers, and the Wine project authors.
+namespace win32_t3_gaming_1
+
+// ---------------------------------------------------------------------------
+// Guest-memory scratch arena & stateful mock `Gaming1Host`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Scratch {
+    base: u64
+    len: u64
+    pos: u64
+}
+
+priv fn scratch_new(pages: u64) -> Scratch needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = pages * eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    Scratch { base, len, pos: 0u64 }
+}
+
+priv fn scratch_free(mut s: Scratch) needs { port_guest_mem.GuestMemSys } {
+    if s.base != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(s.base, s.len)
+        s.base = 0u64
+    }
+}
+
+priv fn scratch_alloc(mut s: Scratch, n: u64, align: u64) -> u64 {
+    let a = if align < 1u64 { 1u64 } else { align }
+    let rem = s.pos % a
+    let off = if rem == 0u64 { s.pos } else { s.pos + (a - rem) }
+    let sz = if n == 0u64 { 1u64 } else { n }
+    assert off + sz <= s.len
+    s.pos = off + sz
+    s.base + off
+}
+
+priv fn scratch_guid(mut s: Scratch, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, 16u64, 1u64)
+    write_guid(p, g)
+    p
+}
+
+priv fn scratch_wide(mut s: Scratch, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    scratch_bytes(mut s, encoded.view_of())
+}
+
+priv fn scratch_bytes(mut s: Scratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, data.len(), 1u64)
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    p
+}
+
+priv fn scratch_args(
+    mut s: Scratch,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    if extra.is_empty() {
+        return Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    }
+    let rsp = scratch_alloc(mut s, 0x20u64 + extra.len() * 8u64, 8u64)
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+priv fn call_exp(
+    mut st: Gaming1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
+    let .Some(va) = export_va_by_id(id) else { assert false; return 0u64 }
+    let .Some(res) = dispatch_va_with_host(mut st, va, a) else { assert false; return 0u64 }
+    res
+}
+
+priv fn call_vt(
+    mut st: Gaming1State,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let .Some(res) = dispatch_va_with_host(mut st, fn_va, a) else { assert false; return 0u64 }
+    res
+}
+
+priv fn must_hr(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn read_last_error_test() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn make_ext_com(
+    mut sc: Scratch,
+    qi: u64,
+    add_ref: u64,
+    release: u64,
+    slot3: u64,
+    slot13: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = scratch_alloc(mut sc, 16u64 * 8u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 0u64, qi)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 8u64, add_ref)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 16u64, release)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 24u64, slot3)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 13u64 * 8u64, slot13)
+    let obj = scratch_alloc(mut sc, 8u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    obj
+}
+
+priv const FN_EXT_ADD: u64 = 0x7100_0010u64
+priv const FN_EXT_REL: u64 = 0x7100_0020u64
+priv const FN_DM_STATUS: u64 = 0x7100_0030u64
+priv const FN_DPWS_SET_SP_DATA: u64 = 0x7100_0040u64
+priv const FN_I8042_INSERT: u64 = 0x7100_0050u64
+
+priv struct MockState {
+    heap_base: u64
+    heap_len: u64
+    heap_pos: u64
+    freed: u64
+    guid_seq: u32
+    disabled_tls_calls: Vec<u64>
+    bad_lo: u64
+    bad_hi: u64
+    ext_refs: i32
+    dm_status_calls: u64
+    dm_last_new: u32
+    dm_last_prev: u32
+    dpws_sp_data_calls: u64
+    dpws_sp_port: u16
+    scan_codes: Vec<u8>
+    xinput_slots: Map<u32, XInputSlotInfo>
+    xinput_caps: Map<u32, XInputCapsExInfo>
+    hid_info: Map<u64, HidHandleInfo>
+    hid_bufs: Map<u64, u32>
+    hid_flushes: u64
+    hid_strings: Map<u8, str>
+    hid_phys: Result<Vec<u8>, u32>
+    hid_genre: Result<Vec<u8>, u32>
+    hid_preparsed: Map<u64, Vec<u8>>
+    hid_raw_preparsed: Map<u64, Vec<u8>>
+    hid_has_raw: bool
+}
+
+priv fn mock_new() -> MockState needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = 4u64 * eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    MockState {
+        heap_base: base
+        heap_len: len
+        heap_pos: 0u64
+        freed: 0u64
+        guid_seq: 1u32
+        disabled_tls_calls: []
+        bad_lo: 0u64
+        bad_hi: 0u64
+        ext_refs: 0i32
+        dm_status_calls: 0u64
+        dm_last_new: 0u32
+        dm_last_prev: 0u32
+        dpws_sp_data_calls: 0u64
+        dpws_sp_port: 0u16
+        scan_codes: []
+        xinput_slots: Map.new()
+        xinput_caps: Map.new()
+        hid_info: Map.new()
+        hid_bufs: Map.new()
+        hid_flushes: 0u64
+        hid_strings: Map.new()
+        hid_phys: .Err(ERROR_NOT_SUPPORTED)
+        hid_genre: .Err(ERROR_NOT_SUPPORTED)
+        hid_preparsed: Map.new()
+        hid_raw_preparsed: Map.new()
+        hid_has_raw: false
+    }
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn destroy_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) needs { port_guest_mem.GuestMemSys } {
+    let (base, len) = std.sync.Shared.with_mutex(sh) { mut m => {
+        let b = m.heap_base
+        let l = m.heap_len
+        m.heap_base = 0u64
+        m.heap_len = 0u64
+        (b, l)
+    } }
+    std.sync.Shared.release_mutex(move sh)
+    if base != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Gaming1Host needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn probe_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
+        if addr < 0x1000u64 { return .Some(addr) }
+        std.sync.Shared.with_mutex(sh) { m => {
+            if m.bad_lo < m.bad_hi && len > 0u64 {
+                let end = addr + len
+                if addr < m.bad_hi && end > m.bad_lo {
+                    return .Some(if addr > m.bad_lo { addr } else { m.bad_lo })
+                }
+            }
+            .None
+        } }
+    }
+
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if fn_va == FN_EXT_ADD {
+                m.ext_refs += 1i32
+                return .Some(m.ext_refs.cast_unsigned().to_u64())
+            }
+            if fn_va == FN_EXT_REL {
+                m.ext_refs -= 1i32
+                return .Some(m.ext_refs.cast_unsigned().to_u64())
+            }
+            if fn_va == FN_DM_STATUS {
+                m.dm_status_calls += 1u64
+                m.dm_last_new = low_u32(a2)
+                m.dm_last_prev = low_u32(a3)
+                return .Some(0u64)
+            }
+            if fn_va == FN_DPWS_SET_SP_DATA {
+                m.dpws_sp_data_calls += 1u64
+                if a1 != 0u64 {
+                    m.dpws_sp_port = port_guest_mem.GuestMemSys.rd_u16(a1 + 4u64)
+                }
+                return .Some(0u64)
+            }
+            if fn_va == FN_I8042_INSERT {
+                let _ = a0
+                for i in 0u64..a2 {
+                    m.scan_codes.push(port_guest_mem.GuestMemSys.rd_u8(a1 + i))
+                }
+                return .Some(1u64)
+            }
+            .None
+        } }
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let sz = if bytes == 0u64 { 1u64 } else { bytes }
+            let aligned = (sz + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+            if m.heap_pos + aligned > m.heap_len { return 0u64 }
+            let p = m.heap_base + m.heap_pos
+            m.heap_pos += aligned
+            port_guest_mem.GuestMemSys.zero(p, aligned)
+            p
+        } }
+    }
+
+    fn co_task_mem_free(ptr: u64) {
+        if ptr != 0u64 {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.freed += 1u64 } }
+        }
+    }
+
+    fn new_guid() -> Option<[u8; 16]> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let n = m.guid_seq
+            m.guid_seq += 1u32
+            let g = Guid.from_parts(0x11223300u32 + n, 0x4455u16, 0x6677u16, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+            .Some(g.to_le_bytes())
+        } }
+    }
+
+    fn disable_thread_library_calls(instance: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.disabled_tls_calls.push(instance) } }
+    }
+
+    fn xinput_get_state_ex(user_index: u32) -> Option<XInputSlotInfo> {
+        std.sync.Shared.with_mutex(sh) { m => m.xinput_slots.lookup(user_index) }
+    }
+
+    fn xinput_get_capabilities_ex(user_index: u32) -> Option<XInputCapsExInfo> {
+        std.sync.Shared.with_mutex(sh) { m => m.xinput_caps.lookup(user_index) }
+    }
+
+    fn hid_handle_info(handle: u64) -> HidHandleInfo {
+        std.sync.Shared.with_mutex(sh) { m => {
+            m.hid_info.lookup(handle) ?? HidHandleInfo { kind: .Invalid, unique_id: 0u64 }
+        } }
+    }
+
+    fn hid_flush_queue(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !(m.hid_info.contains(handle)) { return false }
+            m.hid_flushes += 1u64
+            true
+        } }
+    }
+
+    fn hid_get_num_input_buffers(handle: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex(sh) { m => m.hid_bufs.lookup(handle) }
+    }
+
+    fn hid_set_num_input_buffers(handle: u64, count: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.hid_info.contains(handle) { return false }
+            m.hid_bufs.insert(handle, count)
+            true
+        } }
+    }
+
+    fn hid_get_indexed_string(_handle: u64, index: u8) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { m => m.hid_strings.lookup(index) }
+    }
+
+    fn hid_get_physical_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        std.sync.Shared.with_mutex(sh) { m => match m.hid_phys {
+            .Ok(v) => .Ok(clone_bytes(v.view_of()))
+            .Err(e) => .Err(e)
+        } }
+    }
+
+    fn hid_get_ms_genre_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        std.sync.Shared.with_mutex(sh) { m => match m.hid_genre {
+            .Ok(v) => .Ok(clone_bytes(v.view_of()))
+            .Err(e) => .Err(e)
+        } }
+    }
+
+    fn hid_preparsed_descriptor(pp: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { m => match m.hid_preparsed.get_view(pp) {
+            .Some(v) => .Some(clone_bytes(v.view_of()))
+            .None => .None
+        } }
+    }
+
+    fn hid_has_raw_preparsed() -> bool {
+        std.sync.Shared.with_mutex(sh) { m => m.hid_has_raw }
+    }
+
+    fn hid_raw_preparsed_descriptor(token: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { m => match m.hid_raw_preparsed.get_view(token) {
+            .Some(v) => .Some(clone_bytes(v.view_of()))
+            .None => .None
+        } }
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, catalog sorting, VA round-trips, and registration
+// ---------------------------------------------------------------------------
+
+test "band constants, sorted catalog, and VA decoders" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_9C00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_9D00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert EXPORT_COUNT == 62u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert OWNED_FIXED_ORDINAL_COUNT == 10u64
+    assert COMPANION_XINPUT_ORDINAL_COUNT == 21u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 8u64
+    assert VTABLE_SLOT_COUNT == 345u64
+    assert (FIRST_NATHELP_REG_ID.to_u64() >> 56u64) == 0u64
+
+    let ord_count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(dll, name) == .Some(id)
+        let .Some(va) = export_va_by_id(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+        assert is_export_va(va) && is_dispatch_va(va) && !is_vtable_va(va)
+        assert export_id_from_va(va + 1u64).is_none()
+        if ordinal_for_id(id).is_some() { ord_count += 1u64 }
+        if i > 0u64 && EXPORT_DLLS[i] == EXPORT_DLLS[i - 1u64] {
+            assert str_lt(EXPORT_NAMES[i - 1u64], EXPORT_NAMES[i])
+        }
+    }
+    assert ord_count == 10u64
+    assert export_dll_by_id(62u32).is_none()
+    assert export_name_by_id(62u32).is_none()
+    assert ordinal_for_id(62u32).is_none()
+    assert export_va_by_id(62u32).is_none()
+    assert vtable_slot_from_va(VTABLE_BASE) == .Some(0u32)
+    assert vtable_slot_from_va(VA_DM_PRIMARY_SET_SNAP_INTERVAL) == .Some((VT_DM_PRIMARY_BASE + 3u64).to_u32())
+    assert vtable_slot_from_va(VA_DM_VIEWPORT_ZOOM_TO_RECT) == .Some((VT_DM_VIEWPORT_BASE + 13u64).to_u32())
+    assert vtable_slot_from_va(VTABLE_END).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+}
+
+test "register_exports preserves concrete entries, upgrades stubs/forwards, backfills XInput ordinals" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+    // Empty registry: 62 owned fn + 10 owned fixed ordinals, 0 dangling companion ordinals.
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 62u64
+    assert s1.data_added == 0u64
+    assert s1.fwd_added == 0u64
+    assert s1.ord_added == 10u64
+    assert s1.skipped_existing == 0u64
+    assert !reg.contains_direct(DLL_XINPUT1_3, .Name("#100"))
+    assert !reg.contains_direct(DLL_XINPUT1_4, .Name("#108"))
+    assert !reg.contains_direct(DLL_XINPUT1_3, .Ordinal(3u16))
+
+    // Idempotent second call.
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64 && s2.ord_added == 0u64 && s2.skipped_existing == 72u64
+
+    // Pre-populated simulated `win32_input` + sentinels (DataPtr, WineStub, Forward).
+    let r2 = win32_abi_core.DllRegistry.new()
+    let xi_base: u64 = 0xFFFF_4000_0500_0000u64
+    let xi13_names: [str; 7] = [
+        "XInputGetState", "XInputSetState", "XInputGetCapabilities", "XInputEnable",
+        "XInputGetDSoundAudioDeviceGuids", "XInputGetBatteryInformation", "XInputGetKeystroke",
+    ]
+    for i in 0u64..7u64 {
+        r2.register_export(DLL_XINPUT1_3, .Name(xi13_names[i].clone()), .FnPtr(xi_base + i * 16u64))
+    }
+    r2.register_export(DLL_XINPUT1_3, .Ordinal(2u16), .FnPtr(xi_base))
+    r2.register_export(DLL_XINPUT1_3, .Ordinal(100u16), .FnPtr(xi_base + 0x100u64))
+
+    let xi14_names: [str; 7] = [
+        "XInputGetState", "XInputSetState", "XInputGetCapabilities", "XInputEnable",
+        "XInputGetBatteryInformation", "XInputGetKeystroke", "XInputGetAudioDeviceIds",
+    ]
+    for i in 0u64..7u64 {
+        r2.register_export(DLL_XINPUT1_4, .Name(xi14_names[i].clone()), .FnPtr(xi_base + 0x200u64 + i * 16u64))
+    }
+    r2.register_export(DLL_XINPUT1_4, .Ordinal(2u16), .FnPtr(xi_base + 0x200u64))
+    r2.register_export(DLL_XINPUT1_4, .Ordinal(100u16), .FnPtr(xi_base + 0x300u64))
+
+    for i in 0u64..7u64 {
+        r2.register_export(DLL_XINPUTUAP, .Name(xi14_names[i].clone()), .FnPtr(xi_base + 0x400u64 + i * 16u64))
+    }
+    r2.register_export(DLL_XINPUTUAP, .Ordinal(2u16), .FnPtr(xi_base + 0x400u64))
+    r2.register_export(DLL_XINPUTUAP, .Ordinal(100u16), .FnPtr(xi_base + 0x500u64))
+
+    // Concrete DataPtr preserved; WineStub & Forward upgraded.
+    let sentinel_data: u64 = 0x1234_5678u64
+    r2.register_export(DLL_HID, .Name("HidD_Hello"), .DataPtr(sentinel_data))
+    r2.register_export(DLL_GAMEUX, .Name("GameUxShimW"), .WineStub { module: DLL_GAMEUX.clone(), key: .Name("GameUxShimW"), syscall: false })
+    r2.register_forward(DLL_DPNADDR, .Name("DirectPlay8AddressCreate"), DLL_DPNET, .Name("DirectPlay8Create"))
+
+    let s3 = register_exports(mut r2)
+    assert s3.fn_added == 61u64
+    // 8 owned ordinals (xinput1_3!#100 & xinput1_4!#100 preserved) + 18 companion XInput ordinals.
+    assert s3.ord_added == 26u64
+    // 1 DataPtr + 2 (#100) + 3 (#2) = 6 skipped.
+    assert s3.skipped_existing == 6u64
+
+    let .Ok(d_res) = try r2.resolve_detailed(DLL_HID, .Name("HidD_Hello")) else { assert false; return }
+    assert d_res.hops == 0u64 && d_res.target == .DataPtr(sentinel_data)
+    let .Ok(g_res) = try r2.resolve_detailed(DLL_GAMEUX, .Name("GameUxShimW")) else { assert false; return }
+    assert g_res.hops == 0u64 && (g_res.target is .FnPtr(_))
+    let .Ok(a_res) = try r2.resolve_detailed(DLL_DPNADDR, .Name("DirectPlay8AddressCreate")) else { assert false; return }
+    assert a_res.hops == 0u64 && a_res.target == .FnPtr(DISPATCH_BASE + 6u64 * 16u64)
+    let .Ok(o100) = try r2.resolve_detailed(DLL_XINPUT1_3, .Ordinal(100u16)) else { assert false; return }
+    assert o100.hops == 0u64 && o100.target == .FnPtr(xi_base + 0x100u64)
+    let .Ok(o3) = try r2.resolve_detailed(DLL_XINPUT1_3, .Ordinal(3u16)) else { assert false; return }
+    assert o3.hops == 0u64 && o3.target == .FnPtr(xi_base + 16u64)
+    let .Ok(o10) = try r2.resolve_detailed(DLL_XINPUT1_4, .Ordinal(10u16)) else { assert false; return }
+    assert o10.hops == 0u64 && o10.target == .FnPtr(xi_base + 0x200u64 + 6u64 * 16u64)
+    let .Ok(uap7) = try r2.resolve_detailed(DLL_XINPUTUAP, .Ordinal(7u16)) else { assert false; return }
+    assert uap7.hops == 0u64 && uap7.target == .FnPtr(xi_base + 0x400u64)
+    let .Ok(uap2) = try r2.resolve_detailed(DLL_XINPUTUAP, .Ordinal(2u16)) else { assert false; return }
+    assert uap2.hops == 0u64 && uap2.target == .FnPtr(xi_base + 0x400u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. State lifecycle & fail-closed `Gaming1Host.Unavailable`
+// ---------------------------------------------------------------------------
+
+test "state lifecycle, sealed vtable page, and fail-closed Unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try Gaming1State.with_dispatch_base(0u64, 16u64)) is .Err(.NullDispatchBase)
+        assert (try Gaming1State.with_dispatch_base(DISPATCH_BASE, 0u64)) is .Err(.ZeroDispatchStride)
+        assert (try Gaming1State.with_dispatch_base(std.u64.MAX, 16u64)) is .Err(.DispatchOverflow)
+
+        let sc = scratch_new(4u64)
+        defer scratch_free(mut sc)
+        let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert st.live_face_count() == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(st.static_page_va) == VTABLE_BASE
+        assert port_guest_mem.GuestMemSys.rd_u64(st.static_page_va + (VT_DM_VIEWPORT_BASE + 13u64) * 8u64) == VA_DM_VIEWPORT_ZOOM_TO_RECT
+
+        // XInput fail-closed
+        let xi_buf = scratch_alloc(mut sc, 32u64, 1u64)
+        assert dispatch_by_name(mut st, DLL_XINPUT1_3, "XInputGetStateEx", Win64Args.from_host_call(0u64, xi_buf, 0u64, 0u64, 0u64)) == .Some(ERROR_DEVICE_NOT_CONNECTED.to_u64())
+        assert dispatch_by_name(mut st, DLL_XINPUT1_4, "XInputGetCapabilitiesEx", Win64Args.from_host_call(0u64, 0u64, 1u64, xi_buf, 0u64)) == .Some(ERROR_DEVICE_NOT_CONNECTED.to_u64())
+
+        // HID fail-closed
+        assert dispatch_by_name(mut st, DLL_HID, "HidD_FlushQueue", Win64Args.from_host_call(0x100u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert read_last_error_test() == ERROR_INVALID_HANDLE
+        let rep = scratch_alloc(mut sc, 8u64, 1u64)
+        let a_init = scratch_args(mut sc, 0u64, 0u64, 0x5555u64, rep, [8u64])
+        assert dispatch_by_name(mut st, DLL_HID, "HidP_InitializeReportForID", a_init) == .Some(hr_ret(HIDP_STATUS_INVALID_PREPARSED_DATA))
+
+        // I8042: empty succeeds, non-empty fails closed with STATUS_NOT_IMPLEMENTED
+        let usages = scratch_alloc(mut sc, 4u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u16(usages, 0x04u16)
+        let mods = scratch_alloc(mut sc, 4u64, 1u64)
+        let a_empty = scratch_args(mut sc, usages, 0u64, 1u64, mods, [FN_I8042_INSERT, 0u64])
+        assert dispatch_by_name(mut st, DLL_HID, "HidP_TranslateUsagesToI8042ScanCodes", a_empty) == .Some(hr_ret(HIDP_STATUS_SUCCESS))
+        let a_one = scratch_args(mut sc, usages, 1u64, 1u64, mods, [FN_I8042_INSERT, 0u64])
+        assert dispatch_by_name(mut st, DLL_HID, "HidP_TranslateUsagesToI8042ScanCodes", a_one) == .Some(hr_ret(STATUS_NOT_IMPLEMENTED))
+
+        // gameux / rtscom fail-closed on new_guid / co_task_mem_alloc
+        let clsid_ge = scratch_guid(mut sc, CLSID_GAME_EXPLORER)
+        let iid_cf = scratch_guid(mut sc, IID_ICLASS_FACTORY)
+        let iid_ge = scratch_guid(mut sc, IID_IGAME_EXPLORER)
+        let ppv = scratch_alloc(mut sc, 8u64, 1u64)
+        assert dispatch_by_name(mut st, DLL_GAMEUX, "DllGetClassObject", Win64Args.from_host_call(clsid_ge, iid_cf, ppv, 0u64, 0u64)) == .Some(hr_ret(S_OK))
+        let cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let cf_vt = port_guest_mem.GuestMemSys.rd_u64(cf)
+        assert dispatch_va(mut st, port_guest_mem.GuestMemSys.rd_u64(cf_vt + 24u64), Win64Args.from_host_call(cf, 0u64, iid_ge, ppv, 0u64)) == .Some(hr_ret(S_OK))
+        let ge = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let ge_vt = port_guest_mem.GuestMemSys.rd_u64(ge)
+        let gdf = scratch_wide(mut sc, "C:\\game.exe")
+        let dir = scratch_wide(mut sc, "C:\\")
+        let zero_g = scratch_guid(mut sc, GUID_ZERO)
+        let a_add = scratch_args(mut sc, ge, gdf, dir, 2u64, [zero_g])
+        assert dispatch_va(mut st, port_guest_mem.GuestMemSys.rd_u64(ge_vt + 24u64), a_add) == .Some(hr_ret(E_FAIL))
+
+        // Idempotent destroy
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `directmanipulation.dll` (incl. all 4 XMM `f32` COM methods)
+// ---------------------------------------------------------------------------
+
+test "directmanipulation lifecycle, dual interfaces, callbacks, and 4 XMM f32 slots" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(8u64)
+        defer scratch_free(mut sc)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        defer destroy_mock(move sh)
+        let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        provide { MockHost(sh.share()) } {
+            defer st.destroy_with_host()
+
+            let ppv = scratch_alloc(mut sc, 8u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllRegisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllUnregisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "InitializeDManipHook", Win64Args {})) == FALSE
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllGetActivationFactory", Win64Args.from_host_call(0u64, ppv, 0u64, 0u64, 0u64))) == CLASS_E_CLASSNOTAVAILABLE
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllCanUnloadNow", Win64Args {})) == S_OK
+
+            let clsid_mgr = scratch_guid(mut sc, CLSID_DM_MANAGER)
+            let iid_cf = scratch_guid(mut sc, IID_ICLASS_FACTORY)
+            let iid_mgr2 = scratch_guid(mut sc, IID_IDM_MANAGER2)
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllGetClassObject", Win64Args.from_host_call(clsid_mgr, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf, 4u64, Win64Args.from_host_call(cf, 1u64, 0u64, 0u64, 0u64))) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllCanUnloadNow", Win64Args {})) == S_FALSE
+            assert must_hr(call_vt(mut st, cf, 3u64, Win64Args.from_host_call(cf, 0u64, iid_mgr2, ppv, 0u64))) == S_OK
+            let mgr = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf, 4u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let _ = call_vt(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+
+            // GetUpdateManager (slot 7), CreateViewport (slot 8)
+            let iid_um = scratch_guid(mut sc, IID_IDM_UPDATE_MANAGER)
+            assert must_hr(call_vt(mut st, mgr, 7u64, Win64Args.from_host_call(mgr, iid_um, ppv, 0u64, 0u64))) == S_OK
+            let um = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, um, 5u64, Win64Args.from_host_call(um, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, um, 2u64, Win64Args.from_host_call(um, 0u64, 0u64, 0u64, 0u64))
+
+            let iid_vp2 = scratch_guid(mut sc, IID_IDM_VIEWPORT2)
+            let a_cvp = scratch_args(mut sc, mgr, 0u64, 0x1001u64, iid_vp2, [ppv])
+            assert must_hr(call_vt(mut st, mgr, 8u64, a_cvp)) == S_OK
+            let vp = port_guest_mem.GuestMemSys.rd_u64(ppv)
+
+            // Unaligned SetViewportRect (slot 12): [0, 0, 200, 100]
+            let rc_va = scratch_alloc(mut sc, 17u64, 1u64) + 1u64
+            guest_wr_i32(rc_va + 0u64, 0i32)
+            guest_wr_i32(rc_va + 4u64, 0i32)
+            guest_wr_i32(rc_va + 8u64, 200i32)
+            guest_wr_i32(rc_va + 12u64, 100i32)
+            assert must_hr(call_vt(mut st, vp, 12u64, Win64Args.from_host_call(vp, rc_va, 0u64, 0u64, 0u64))) == S_OK
+
+            // AddEventHandler (slot 25) + Enable (slot 3) fires status callback
+            let handler = make_ext_com(mut sc, 0u64, FN_EXT_ADD, FN_EXT_REL, FN_DM_STATUS, 0u64)
+            let cookie_va = scratch_alloc(mut sc, 4u64, 1u64)
+            assert must_hr(call_vt(mut st, vp, 25u64, Win64Args.from_host_call(vp, 0x1001u64, handler, cookie_va, 0u64))) == S_OK
+            assert must_hr(call_vt(mut st, vp, 3u64, Win64Args.from_host_call(vp, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let scalls = std.sync.Shared.with_mutex(sh) { m => (m.dm_status_calls, m.dm_last_new, m.dm_last_prev) }
+            assert scalls.0 >= 1u64 && scalls.1 == DIRECTMANIPULATION_READY
+
+            // XMM slot 4: ZoomToRect (slot 13): left=10, top=20, right=60, bottom=70, animate=0
+            let rsp_z = scratch_alloc(mut sc, 0x38u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(rsp_z + 0x20u64, std.f32.to_bits(70.0f32).to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(rsp_z + 0x28u64, 0u64)
+            let a_zoom = Win64Args.from_host_call_f32(vp, 0u64, 0u64, 0u64, rsp_z, 0.0f32, 10.0f32, 20.0f32, 60.0f32)
+            assert must_hr(call_vt(mut st, vp, 13u64, a_zoom)) == S_OK
+            let a_bad_z = Win64Args.from_host_call_f32(vp, 0u64, 0u64, 0u64, rsp_z, 0.0f32, 60.0f32, 20.0f32, 10.0f32)
+            assert must_hr(call_vt(mut st, vp, 13u64, a_bad_z)) == E_INVALIDARG
+
+            // GetPrimaryContent (slot 16) -> 3 XMM methods
+            let iid_pri = scratch_guid(mut sc, IID_IDM_PRIMARY_CONTENT)
+            let iid_cnt = scratch_guid(mut sc, IID_IDM_CONTENT)
+            assert must_hr(call_vt(mut st, vp, 16u64, Win64Args.from_host_call(vp, iid_pri, ppv, 0u64, 0u64))) == S_OK
+            let pri = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, pri, 3u64, Win64Args.from_host_call_f32(pri, 1u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, 16.0f32, 2.0f32))) == S_OK
+            assert must_hr(call_vt(mut st, pri, 3u64, Win64Args.from_host_call_f32(pri, 1u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, -1.0f32, 0.0f32))) == E_INVALIDARG
+            assert must_hr(call_vt(mut st, pri, 6u64, Win64Args.from_host_call_f32(pri, 1u64, 2u64, 0u64, 0u64, 0.0f32, 0.0f32, 0.0f32, 4.5f32))) == S_OK
+            assert must_hr(call_vt(mut st, pri, 7u64, Win64Args.from_host_call_f32(pri, 0u64, 0u64, 0u64, 0u64, 0.0f32, 0.5f32, 4.0f32, 0.0f32))) == S_OK
+            assert must_hr(call_vt(mut st, pri, 7u64, Win64Args.from_host_call_f32(pri, 0u64, 0u64, 0u64, 0u64, 0.0f32, 4.0f32, 0.5f32, 0.0f32))) == E_INVALIDARG
+            assert must_hr(call_vt(mut st, pri, 0u64, Win64Args.from_host_call(pri, iid_cnt, ppv, 0u64, 0u64))) == S_OK
+            let cnt = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert cnt != pri
+            let _ = call_vt(mut st, cnt, 2u64, Win64Args.from_host_call(cnt, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, pri, 2u64, Win64Args.from_host_call(pri, 0u64, 0u64, 0u64, 0u64))
+
+            // Compositor + FrameInfoProvider dual-interface QI
+            let clsid_cmp = scratch_guid(mut sc, CLSID_DM_COMPOSITOR)
+            let iid_cmp = scratch_guid(mut sc, IID_IDM_COMPOSITOR2)
+            let iid_fip = scratch_guid(mut sc, IID_IDM_FRAME_INFO_PROVIDER)
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllGetClassObject", Win64Args.from_host_call(clsid_cmp, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf2 = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf2, 3u64, Win64Args.from_host_call(cf2, 0u64, iid_cmp, ppv, 0u64))) == S_OK
+            let cmp = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cmp, 0u64, Win64Args.from_host_call(cmp, iid_fip, ppv, 0u64, 0u64))) == S_OK
+            let fip = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, fip, 2u64, Win64Args.from_host_call(fip, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cmp, 2u64, Win64Args.from_host_call(cmp, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf2, 2u64, Win64Args.from_host_call(cf2, 0u64, 0u64, 0u64, 0u64))
+
+            let _ = call_vt(mut st, vp, 2u64, Win64Args.from_host_call(vp, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, mgr, 2u64, Win64Args.from_host_call(mgr, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_DIRECTMANIPULATION, "DllCanUnloadNow", Win64Args {})) == S_OK
+        }
+        assert std.sync.Shared.with_mutex(sh) { m => m.ext_refs } == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `dpnaddr`, `dpnet`, `dpnlobby`, `dpnhupnp`, and `dpwsockx`
+// ---------------------------------------------------------------------------
+
+test "DirectPlay8, dpnhupnp, and dpwsockx end-to-end" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(8u64)
+        defer scratch_free(mut sc)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        defer destroy_mock(move sh)
+        let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        provide { MockHost(sh.share()) } {
+            defer st.destroy_with_host()
+
+            let ppv = scratch_alloc(mut sc, 8u64, 1u64)
+            let iid_cf = scratch_guid(mut sc, IID_ICLASS_FACTORY)
+
+            // dpnaddr -> IDirectPlay8Address URL round-trip + IP dual interface
+            let iid_addr = scratch_guid(mut sc, IID_IDP8_ADDRESS)
+            let iid_ip = scratch_guid(mut sc, IID_IDP8_ADDRESS_IP)
+            assert must_hr(call_exp(mut st, DLL_DPNADDR, "DirectPlay8AddressCreate", Win64Args.from_host_call(iid_addr, ppv, 0u64, 0u64, 0u64))) == DPN_OK
+            let addr = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, addr, 0u64, Win64Args.from_host_call(addr, iid_ip, ppv, 0u64, 0u64))) == S_OK
+            let aip = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let host_w = scratch_wide(mut sc, "127.0.0.1")
+            // BuildAddress (slot 4 on IP)
+            assert must_hr(call_vt(mut st, aip, 4u64, Win64Args.from_host_call(aip, host_w, 2302u64, 0u64, 0u64))) == DPN_OK
+            let url_len = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(url_len, 256u32)
+            let url_buf = scratch_alloc(mut sc, 512u64, 1u64)
+            assert must_hr(call_vt(mut st, addr, 9u64, Win64Args.from_host_call(addr, url_buf, url_len, 0u64, 0u64))) == DPN_OK
+            let url = read_wide_z_opt(url_buf) ?? ""
+            assert url.contains("127.0.0.1") && url.contains("2302")
+            let _ = call_vt(mut st, aip, 2u64, Win64Args.from_host_call(aip, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, addr, 2u64, Win64Args.from_host_call(addr, 0u64, 0u64, 0u64, 0u64))
+
+            // dpnet -> Peer + Client + Server + ThreadPool + DllGetClassObject
+            let iid_peer = scratch_guid(mut sc, IID_IDP8_PEER)
+            assert must_hr(call_exp(mut st, DLL_DPNET, "DirectPlay8Create", Win64Args.from_host_call(iid_peer, ppv, 0u64, 0u64, 0u64))) == DPN_OK
+            let peer = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, peer, 3u64, Win64Args.from_host_call(peer, 0u64, 0x1000u64, 0u64, 0u64))) == DPN_OK
+            assert must_hr(call_vt(mut st, peer, 24u64, Win64Args.from_host_call(peer, 0u64, 0u64, 0u64, 0u64))) == DPN_OK
+            let _ = call_vt(mut st, peer, 2u64, Win64Args.from_host_call(peer, 0u64, 0u64, 0u64, 0u64))
+
+            // dpnlobby -> LobbiedApplication
+            let iid_la = scratch_guid(mut sc, IID_IDP8_LOBBIED_APP)
+            assert must_hr(call_exp(mut st, DLL_DPNLOBBY, "DirectPlay8LobbyCreate", Win64Args.from_host_call(iid_la, ppv, 0u64, 0u64, 0u64))) == DPN_OK
+            let la = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, la, 2u64, Win64Args.from_host_call(la, 0u64, 0u64, 0u64, 0u64))
+
+            let clsid_tp = scratch_guid(mut sc, CLSID_DP8_THREADPOOL)
+            let iid_tp = scratch_guid(mut sc, IID_IDP8_THREADPOOL)
+            assert must_hr(call_exp(mut st, DLL_DPNET, "DllGetClassObject", Win64Args.from_host_call(clsid_tp, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf_tp = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf_tp, 3u64, Win64Args.from_host_call(cf_tp, 0u64, iid_tp, ppv, 0u64))) == S_OK
+            let tp = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, tp, 2u64, Win64Args.from_host_call(tp, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf_tp, 2u64, Win64Args.from_host_call(cf_tp, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_DPNET, "DllRegisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DPNET, "DllUnregisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DPNET, "DllCanUnloadNow", Win64Args {})) == S_OK
+
+            // dpnhupnp: rejects CLSID_DPNH_PAST, accepts CLSID_DPNH_UPNP
+            let clsid_past = scratch_guid(mut sc, CLSID_DPNH_PAST)
+            let clsid_upnp = scratch_guid(mut sc, CLSID_DPNH_UPNP)
+            let iid_nh = scratch_guid(mut sc, IID_IDPNH)
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DllGetClassObject", Win64Args.from_host_call(clsid_past, iid_cf, ppv, 0u64, 0u64))) == CLASS_E_CLASSNOTAVAILABLE
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DllGetClassObject", Win64Args.from_host_call(clsid_upnp, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf_nh = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, cf_nh, 2u64, Win64Args.from_host_call(cf_nh, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DirectPlayNATHelpCreate", Win64Args.from_host_call(iid_nh, ppv, 0u64, 0u64, 0u64))) == DPNH_OK
+            let nh = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, nh, 3u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64))) == DPNH_OK
+            assert must_hr(call_vt(mut st, nh, 3u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64))) == DPNHERR_ALREADYINITIALIZED
+            let sa = scratch_bytes(mut sc, [2u8, 0u8, 0x08u8, 0xFEu8, 127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+            let hreg_va = scratch_alloc(mut sc, 8u64, 1u64)
+            let a_reg = scratch_args(mut sc, nh, sa, 16u64, 1u64, [3600u64, hreg_va, 0u64])
+            assert must_hr(call_vt(mut st, nh, 6u64, a_reg)) == DPNH_OK
+            let hreg = port_guest_mem.GuestMemSys.rd_u64(hreg_va)
+            assert hreg == FIRST_NATHELP_REG_ID.to_u64() && (hreg >> 56u64) == 0u64
+            assert must_hr(call_vt(mut st, nh, 8u64, Win64Args.from_host_call(nh, hreg, 0u64, 0u64, 0u64))) == DPNH_OK
+            assert must_hr(call_vt(mut st, nh, 4u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64))) == DPNH_OK
+            let _ = call_vt(mut st, nh, 2u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DllRegisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DllUnregisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DPNHUPNP, "DllCanUnloadNow", Win64Args {})) == S_OK
+
+            // dpwsockx: SPInit + SetSPData + GetEnumPort + BuildIPMessageHeader
+            let cbs = scratch_alloc(mut sc, 256u64, 8u64)
+            let isp = make_ext_com(mut sc, 0u64, FN_EXT_ADD, FN_EXT_REL, 0u64, FN_DPWS_SET_SP_DATA)
+            let g_tcp = scratch_guid(mut sc, DPSPGUID_TCPIP)
+            let init_d = scratch_alloc(mut sc, 64u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(init_d + 0u64, cbs)
+            port_guest_mem.GuestMemSys.wr_u64(init_d + 8u64, isp)
+            port_guest_mem.GuestMemSys.wr_u64(init_d + 24u64, g_tcp)
+            assert must_hr(call_exp(mut st, DLL_DPWSOCKX, "SPInit", Win64Args.from_host_call(init_d, 0u64, 0u64, 0u64, 0u64))) == DP_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(init_d + 40u64) == 20u32
+            assert std.sync.Shared.with_mutex(sh) { m => (m.dpws_sp_data_calls, m.dpws_sp_port) } == (1u64, 47624u16)
+            assert call_exp(mut st, DLL_DPWSOCKX, "DPWS_GetEnumPort", Win64Args {}) == 47624u64
+            let port_va = scratch_alloc(mut sc, 2u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_DPWSOCKX, "DPWS_GetEnumPort", Win64Args.from_host_call(0u64, port_va, 0u64, 0u64, 0u64))) == DP_OK
+            assert port_guest_mem.GuestMemSys.rd_u16(port_va) == 47624u16
+            let hdr = scratch_alloc(mut sc, 20u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_DPWSOCKX, "DPWS_BuildIPMessageHeader", Win64Args.from_host_call(hdr, 64u64, 0u64, sa, 0u64))) == TRUE
+            assert (port_guest_mem.GuestMemSys.rd_u32(hdr) & 0x000F_FFFFu32) == 64u32
+            assert must_hr(call_exp(mut st, DLL_DPWSOCKX, "DllCanUnloadNow", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_DPWSOCKX, "DllGetClassObject", Win64Args.from_host_call(0u64, 0u64, ppv, 0u64, 0u64))) == CLASS_E_CLASSNOTAVAILABLE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `gameux`, `rtscom`, and `xinput1_3` / `xinput1_4` / `xinputuap`
+// ---------------------------------------------------------------------------
+
+test "gameux, rtscom, and xinput extensions end-to-end" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(8u64)
+        defer scratch_free(mut sc)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        defer destroy_mock(move sh)
+        let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        provide { MockHost(sh.share()) } {
+            defer st.destroy_with_host()
+
+            let ppv = scratch_alloc(mut sc, 8u64, 1u64)
+            let iid_cf = scratch_guid(mut sc, IID_ICLASS_FACTORY)
+
+            // gameux
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "GameUxShimW", Win64Args {})) == E_NOTIMPL
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "DllRegisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "DllUnregisterServer", Win64Args {})) == S_OK
+            let clsid_ge = scratch_guid(mut sc, CLSID_GAME_EXPLORER)
+            let iid_ge = scratch_guid(mut sc, IID_IGAME_EXPLORER)
+            let iid_ge2 = scratch_guid(mut sc, IID_IGAME_EXPLORER2)
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "DllGetClassObject", Win64Args.from_host_call(clsid_ge, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf, 3u64, Win64Args.from_host_call(cf, 0u64, iid_ge, ppv, 0u64))) == S_OK
+            let ge = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let gdf = scratch_wide(mut sc, "C:\\g.exe")
+            let dir = scratch_wide(mut sc, "C:\\")
+            let inst = scratch_guid(mut sc, GUID_ZERO)
+            assert must_hr(call_vt(mut st, ge, 3u64, scratch_args(mut sc, ge, gdf, dir, 2u64, [inst]))) == S_OK
+            assert read_guid_opt(inst) != .Some(GUID_ZERO)
+            assert must_hr(call_vt(mut st, ge, 0u64, Win64Args.from_host_call(ge, iid_ge2, ppv, 0u64, 0u64))) == S_OK
+            let ge2 = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let _ = call_vt(mut st, ge2, 4u64, Win64Args.from_host_call(ge2, gdf, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, ge2, 2u64, Win64Args.from_host_call(ge2, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, ge, 2u64, Win64Args.from_host_call(ge, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+
+            let clsid_gs = scratch_guid(mut sc, CLSID_GAME_STATISTICS)
+            let iid_gsm = scratch_guid(mut sc, IID_IGAME_STATISTICS_MGR)
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "DllGetClassObject", Win64Args.from_host_call(clsid_gs, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf_gs = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf_gs, 3u64, Win64Args.from_host_call(cf_gs, 0u64, iid_gsm, ppv, 0u64))) == S_OK
+            let gsm = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let open_t = scratch_alloc(mut sc, 4u64, 1u64)
+            assert must_hr(call_vt(mut st, gsm, 3u64, scratch_args(mut sc, gsm, gdf, 0u64, open_t, [ppv]))) == S_OK
+            let gs = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let title_w = scratch_wide(mut sc, "Combat")
+            assert must_hr(call_vt(mut st, gs, 8u64, Win64Args.from_host_call(gs, 0u64, title_w, 0u64, 0u64))) == S_OK
+            let out_s = scratch_alloc(mut sc, 8u64, 1u64)
+            assert must_hr(call_vt(mut st, gs, 9u64, Win64Args.from_host_call(gs, 0u64, out_s, 0u64, 0u64))) == S_OK
+            assert (read_wide_z_opt(port_guest_mem.GuestMemSys.rd_u64(out_s)) ?? "") == "Combat"
+            assert must_hr(call_vt(mut st, gs, 12u64, Win64Args.from_host_call(gs, 0u64, 0u64, 0u64, 0u64))) == S_OK
+            let _ = call_vt(mut st, gs, 2u64, Win64Args.from_host_call(gs, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, gsm, 2u64, Win64Args.from_host_call(gsm, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf_gs, 2u64, Win64Args.from_host_call(cf_gs, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_GAMEUX, "DllCanUnloadNow", Win64Args {})) == S_OK
+
+            // rtscom
+            assert must_hr(call_exp(mut st, DLL_RTSCOM, "DllRegisterServer", Win64Args {})) == S_OK
+            assert must_hr(call_exp(mut st, DLL_RTSCOM, "DllUnregisterServer", Win64Args {})) == S_OK
+            let clsid_rts = scratch_guid(mut sc, CLSID_REAL_TIME_STYLUS)
+            let iid_rts = scratch_guid(mut sc, IID_IREAL_TIME_STYLUS)
+            assert must_hr(call_exp(mut st, DLL_RTSCOM, "DllGetClassObject", Win64Args.from_host_call(clsid_rts, iid_cf, ppv, 0u64, 0u64))) == S_OK
+            let cf_r = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            assert must_hr(call_vt(mut st, cf_r, 3u64, Win64Args.from_host_call(cf_r, 0u64, iid_rts, ppv, 0u64))) == S_OK
+            let rts = port_guest_mem.GuestMemSys.rd_u64(ppv)
+            let plug = make_ext_com(mut sc, 0u64, FN_EXT_ADD, FN_EXT_REL, 0u64, 0u64)
+            assert must_hr(call_vt(mut st, rts, 9u64, Win64Args.from_host_call(rts, 0u64, plug, 0u64, 0u64))) == S_OK
+            let cnt_va = scratch_alloc(mut sc, 4u64, 1u64)
+            assert must_hr(call_vt(mut st, rts, 13u64, Win64Args.from_host_call(rts, cnt_va, 0u64, 0u64, 0u64))) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 1u32
+            let tcid_cnt = scratch_alloc(mut sc, 4u64, 1u64)
+            let tcid_ptr = scratch_alloc(mut sc, 8u64, 1u64)
+            assert must_hr(call_vt(mut st, rts, 28u64, Win64Args.from_host_call(rts, tcid_cnt, tcid_ptr, 0u64, 0u64))) == S_OK
+            let _ = call_vt(mut st, rts, 2u64, Win64Args.from_host_call(rts, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf_r, 2u64, Win64Args.from_host_call(cf_r, 0u64, 0u64, 0u64, 0u64))
+            assert must_hr(call_exp(mut st, DLL_RTSCOM, "DllCanUnloadNow", Win64Args {})) == S_OK
+
+            // XInput: DllMain + XInputGetStateEx (Guide + signed thumbs) + XInputGetCapabilitiesEx
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.xinput_slots.insert(0u32, XInputSlotInfo {
+                    packet_number: 42u32
+                    gamepad: XInputGamepad {
+                        buttons: 0x0401u16
+                        left_trigger: 128u8
+                        right_trigger: 255u8
+                        thumb_lx: -1234i16
+                        thumb_ly: 32767i16
+                        thumb_rx: -32768i16
+                        thumb_ry: 0i16
+                    }
+                })
+                m.xinput_caps.insert(0u32, XInputCapsExInfo {
+                    dev_type: 1u8
+                    sub_type: 1u8
+                    flags: 4u16
+                    gamepad: XInputGamepad {}
+                    vib_left: 65535u16
+                    vib_right: 65535u16
+                    vendor_id: 0x054Cu16
+                    product_id: 0x0CE6u16
+                    version_number: 0x0100u16
+                })
+            } }
+            assert must_hr(call_exp(mut st, DLL_XINPUT1_3, "DllMain", Win64Args.from_host_call(0xA001u64, 1u64, 0u64, 0u64, 0u64))) == TRUE
+            assert must_hr(call_exp(mut st, DLL_XINPUT1_4, "DllMain", Win64Args.from_host_call(0xA002u64, 0u64, 0u64, 0u64, 0u64))) == TRUE
+            assert must_hr(call_exp(mut st, DLL_XINPUTUAP, "DllMain", Win64Args.from_host_call(0xA003u64, 1u64, 0u64, 0u64, 0u64))) == TRUE
+            assert std.sync.Shared.with_mutex(sh) { m => m.disabled_tls_calls.len() } == 2u64
+
+            let st_va = scratch_alloc(mut sc, 17u64, 1u64) + 1u64
+            assert call_exp(mut st, DLL_XINPUT1_3, "XInputGetStateEx", Win64Args.from_host_call(0u64, st_va, 0u64, 0u64, 0u64)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(st_va) == 42u32
+            assert port_guest_mem.GuestMemSys.rd_u16(st_va + 4u64) == 0x0401u16
+            assert port_guest_mem.GuestMemSys.rd_u16(st_va + 8u64) == (-1234i32).cast_unsigned().to_u16()
+            assert call_exp(mut st, DLL_XINPUT1_4, "XInputGetStateEx", Win64Args.from_host_call(0u64, st_va, 0u64, 0u64, 0u64)) == 0u64
+
+            let cap_va = scratch_alloc(mut sc, 32u64, 1u64)
+            for i in 26u64..32u64 { port_guest_mem.GuestMemSys.wr_u8(cap_va + i, 0xA5u8) }
+            assert call_exp(mut st, DLL_XINPUT1_4, "XInputGetCapabilitiesEx", Win64Args.from_host_call(0u64, 0u64, 1u64, cap_va, 0u64)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u16(cap_va + 20u64) == 0x054Cu16
+            assert port_guest_mem.GuestMemSys.rd_u16(cap_va + 22u64) == 0x0CE6u16
+            assert port_guest_mem.GuestMemSys.rd_u16(cap_va + 24u64) == 0x0100u16
+            for i in 26u64..32u64 { assert port_guest_mem.GuestMemSys.rd_u8(cap_va + i) == 0xA5u8 }
+        }
+        assert std.sync.Shared.with_mutex(sh) { m => m.ext_refs } == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `hid.dll` (all 9 `HidD_*` + all 15 `HidP_*` + `hid_usb` + scale math)
+// ---------------------------------------------------------------------------
+
+priv fn sample_hid_descriptor() -> Vec<u8> {
+    // Report ID 0 (no Report ID item):
+    // - Usage Page (Button 0x09), Usage 1..4, Log 0..1, Size 1, Count 4, Input (Var)
+    // - Padding 4 bits
+    // - Usage Page (Generic Desktop 0x01), Usage X (0x30), Log 0..255, Phys -100..100, Size 8, Count 1, Input (Var)
+    // - Usage Y (0x31), Size 8, Count 2 (value array), Input (Var)
+    // - Unknown global 0xC5 0x5A + repeated button array Usage 5 (page 0x09), Size 1, Count 3, Input (Var) + pad 5 bits
+    let d: [u8; 63] = [
+        0x05u8, 0x01u8, 0x09u8, 0x04u8, 0xA1u8, 0x01u8,
+        0x05u8, 0x09u8, 0x19u8, 0x01u8, 0x29u8, 0x04u8,
+        0x15u8, 0x00u8, 0x25u8, 0x01u8, 0x75u8, 0x01u8, 0x95u8, 0x04u8, 0x81u8, 0x02u8,
+        0x75u8, 0x04u8, 0x95u8, 0x01u8, 0x81u8, 0x03u8,
+        0x05u8, 0x01u8, 0x09u8, 0x30u8, 0x15u8, 0x00u8, 0x26u8, 0xFFu8, 0x00u8,
+        0x35u8, 0x9Cu8, 0x45u8, 0x64u8, 0x75u8, 0x08u8, 0x95u8, 0x01u8, 0x81u8, 0x02u8,
+        0x09u8, 0x31u8, 0x95u8, 0x02u8, 0x81u8, 0x02u8,
+        0x05u8, 0x09u8, 0xC5u8, 0x5Au8, 0x09u8, 0x05u8, 0x25u8, 0x01u8, 0x75u8, 0x01u8,
+    ]
+    let out: Vec<u8> = Vec.with_capacity(72u64)
+    for i in 0u64..63u64 { out.push(d[i]) }
+    out.push(0x95u8)
+    out.push(0x03u8)
+    out.push(0x91u8)
+    out.push(0x02u8)
+    out.push(0x75u8)
+    out.push(0x05u8)
+    out.push(0x95u8)
+    out.push(0x01u8)
+    out.push(0x91u8)
+    out.push(0x03u8)
+    out.push(0xC0u8)
+    out
+}
+
+test "hid_usb helpers and hid_scale_phys_to_logical rounding" {
+    let slots = HidUsbStringSlots {
+        bluetooth: false
+        i_manufacturer: 1u8
+        manufacturer: .Some("Acme")
+        i_product: 2u8
+        product: .Some("Pad")
+        i_serial: 3u8
+        serial: .Some("SN")
+        i_interface: 0u8
+        interface_name: .None
+    }
+    assert hid_select_usb_indexed_string(slots, 0u8).is_none()
+    assert hid_select_usb_indexed_string(slots, 2u8) == .Some("Pad")
+    assert hid_select_usb_indexed_string(slots, 9u8).is_none()
+    let desc: [u8; 12] = [12u8, 0x21u8, 0x11u8, 0x01u8, 0u8, 2u8, 0x22u8, 0x20u8, 0x00u8, 0x23u8, 0x12u8, 0x00u8]
+    assert hid_validate_class_physical_entry(desc) == .Ok(0x0012u16)
+    let dir: [u8; 3] = [1u8, 0x05u8, 0x00u8]
+    assert hid_validate_physical_directory(dir, 16u32) == .Ok(5u16)
+    assert hid_validate_physical_directory(dir, 2u32).is_err()
+
+    // Half away from zero & large out-of-range pspan == 1 wraparound.
+    assert hid_scale_phys_to_logical(0i32, -100i32, 100i32, 0i32, 255i32) == 128i32
+    assert hid_scale_phys_to_logical(10i32, 0i32, 1i32, 0i32, 100i32) == 1000i32
+}
+
+test "HidD_* and HidP_* end-to-end incl. raw preparsed, aliasing, and i8042" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(8u64)
+        defer scratch_free(mut sc)
+        let pre_bad = scratch_alloc(mut sc, 16u64, 16u64)
+        let bad_base = scratch_alloc(mut sc, 16u64, 16u64)
+        assert pre_bad + 16u64 == bad_base
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        defer destroy_mock(move sh)
+        let h: u64 = 0x44u64
+        let pp: u64 = 0x5000_0001u64
+        let raw_tok: u64 = 0xBEEF_0001u64
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.bad_lo = bad_base
+            m.bad_hi = bad_base + 16u64
+            m.hid_info.insert(h, HidHandleInfo { kind: .Connected, unique_id: 1u64 })
+            m.hid_bufs.insert(h, 32u32)
+            m.hid_strings.insert(2u8, "Gamepad")
+            m.hid_phys = .Ok([0x10u8, 0x00u8, 0x01u8])
+            m.hid_genre = .Ok([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+            m.hid_preparsed.insert(pp, sample_hid_descriptor())
+            m.hid_raw_preparsed.insert(raw_tok, sample_hid_descriptor())
+            m.hid_has_raw = true
+        } }
+        let st = match try new() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        provide { MockHost(sh.share()) } {
+            defer st.destroy_with_host()
+
+            // HidD_Hello
+            assert call_exp(mut st, DLL_HID, "HidD_Hello", Win64Args {}) == 7u64
+            let hbuf = scratch_alloc(mut sc, 8u64, 1u64)
+            assert call_exp(mut st, DLL_HID, "HidD_Hello", Win64Args.from_host_call(hbuf, 7u64, 0u64, 0u64, 0u64)) == 7u64
+            assert port_guest_mem.GuestMemSys.rd_u8(hbuf) == 0x48u8
+
+            // HidD_FlushQueue / GetNumInputBuffers / SetNumInputBuffers
+            assert call_exp(mut st, DLL_HID, "HidD_FlushQueue", Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == 1u64
+            let nbuf = scratch_alloc(mut sc, 4u64, 1u64)
+            assert call_exp(mut st, DLL_HID, "HidD_GetNumInputBuffers", Win64Args.from_host_call(h, nbuf, 0u64, 0u64, 0u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(nbuf) == 32u32
+            assert call_exp(mut st, DLL_HID, "HidD_SetNumInputBuffers", Win64Args.from_host_call(h, 64u64, 0u64, 0u64, 0u64)) == 1u64
+            assert call_exp(mut st, DLL_HID, "HidD_GetNumInputBuffers", Win64Args.from_host_call(h, nbuf, 0u64, 0u64, 0u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(nbuf) == 64u32
+
+            // HidD_GetConfiguration / SetConfiguration + cookie reuse rejection
+            let cfg = scratch_alloc(mut sc, 16u64, 1u64)
+            assert call_exp(mut st, DLL_HID, "HidD_GetConfiguration", Win64Args.from_host_call(h, cfg, 16u64, 0u64, 0u64)) == 1u64
+            port_guest_mem.GuestMemSys.wr_u32(cfg + 12u64, 48u32)
+            assert call_exp(mut st, DLL_HID, "HidD_SetConfiguration", Win64Args.from_host_call(h, cfg, 16u64, 0u64, 0u64)) == 1u64
+            std.sync.Shared.with_mutex(sh) { mut m => { m.hid_info.insert(h, HidHandleInfo { kind: .Connected, unique_id: 2u64 }) } }
+            assert call_exp(mut st, DLL_HID, "HidD_SetConfiguration", Win64Args.from_host_call(h, cfg, 16u64, 0u64, 0u64)) == 0u64
+            st.notify_hid_handle_closed(h)
+
+            // HidD_GetIndexedString / GetPhysicalDescriptor / GetMsGenreDescriptor
+            let sbuf = scratch_alloc(mut sc, 32u64, 1u64)
+            assert call_exp(mut st, DLL_HID, "HidD_GetIndexedString", Win64Args.from_host_call(h, 2u64, sbuf, 32u64, 0u64)) == 1u64
+            assert (read_wide_z_opt(sbuf) ?? "") == "Gamepad"
+            let pbuf = scratch_alloc(mut sc, 8u64, 1u64)
+            assert call_exp(mut st, DLL_HID, "HidD_GetPhysicalDescriptor", Win64Args.from_host_call(h, pbuf, 8u64, 0u64, 0u64)) == 1u64
+            assert call_exp(mut st, DLL_HID, "HidD_GetMsGenreDescriptor", Win64Args.from_host_call(h, pbuf, 8u64, 0u64, 0u64)) == 1u64
+
+            // Raw "HidP RAW" preparsed token resolution
+            let raw_pp = scratch_alloc(mut sc, 16u64, 1u64)
+            let magic: [u8; 8] = [0x48u8, 0x69u8, 0x64u8, 0x50u8, 0x20u8, 0x52u8, 0x41u8, 0x57u8]
+            port_guest_mem.GuestMemSys.write_from(raw_pp, magic, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(raw_pp + 8u64, raw_tok)
+            assert call_exp(mut st, DLL_HID, "HidP_MaxDataListLength", Win64Args.from_host_call(0u64, raw_pp, 0u64, 0u64, 0u64)) >= 6u64
+
+            // HidP_InitializeReportForID (input report length 5: id + 1 btn + 1 X + 2 Y)
+            let rep = scratch_alloc(mut sc, 8u64, 1u64)
+            for i in 0u64..5u64 { port_guest_mem.GuestMemSys.wr_u8(rep + i, 0xFFu8) }
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_InitializeReportForID", scratch_args(mut sc, 0u64, 0u64, pp, rep, [5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(rep) == 0u8
+
+            // HidP_SetUsages / HidP_UnsetUsages
+            let ulist = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u16(ulist, 1u16)
+            port_guest_mem.GuestMemSys.wr_u16(ulist + 2u64, 3u16)
+            let ulen = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 2u32)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetUsages", scratch_args(mut sc, 0u64, 9u64, 0u64, ulist, [ulen, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(rep + 1u64) == 0x05u8
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_UnsetUsages", scratch_args(mut sc, 0u64, 9u64, 0u64, ulist, [ulen, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(rep + 1u64) == 0x00u8
+
+            // HidP_SetUsageValue / HidP_SetScaledUsageValue
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetUsageValue", scratch_args(mut sc, 0u64, 1u64, 0u64, 0x30u64, [200u64, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(rep + 2u64) == 200u8
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetScaledUsageValue", scratch_args(mut sc, 0u64, 1u64, 0u64, 0x30u64, [0u64, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(rep + 2u64) == 128u8
+
+            // HidP_SetUsageValueArray / HidP_GetUsageValueArray
+            let arr_in = scratch_bytes(mut sc, [0x12u8, 0x34u8])
+            let arr_out = scratch_alloc(mut sc, 2u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetUsageValueArray", scratch_args(mut sc, 0u64, 1u64, 0u64, 0x31u64, [arr_in, 2u64, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_GetUsageValueArray", scratch_args(mut sc, 0u64, 1u64, 0u64, 0x31u64, [arr_out, 2u64, pp, rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(arr_out) == 0x12u8 && port_guest_mem.GuestMemSys.rd_u8(arr_out + 1u64) == 0x34u8
+
+            // HidP_SetButtonArray / HidP_GetButtonArray (Output report, rejects Input, atomic rollback)
+            let orep = scratch_alloc(mut sc, 4u64, 1u64)
+            let b_bad = scratch_alloc(mut sc, 8u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u16(b_bad + 0u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u8(b_bad + 2u64, 1u8)
+            port_guest_mem.GuestMemSys.wr_u16(b_bad + 4u64, 99u16)
+            port_guest_mem.GuestMemSys.wr_u8(b_bad + 6u64, 1u8)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetButtonArray", scratch_args(mut sc, 0u64, 9u64, 0u64, 5u64, [b_bad, 1u64, pp, orep, 2u64]))) == HIDP_STATUS_INVALID_REPORT_TYPE
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetButtonArray", scratch_args(mut sc, 1u64, 9u64, 0u64, 5u64, [b_bad, 2u64, pp, orep, 2u64]))) == HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE
+            assert port_guest_mem.GuestMemSys.rd_u8(orep + 1u64) == 0u8
+            port_guest_mem.GuestMemSys.wr_u16(b_bad + 4u64, 2u16)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetButtonArray", scratch_args(mut sc, 1u64, 9u64, 0u64, 5u64, [b_bad, 2u64, pp, orep, 2u64]))) == HIDP_STATUS_SUCCESS
+            let b_out = scratch_alloc(mut sc, 12u64, 1u64)
+            let b_cnt = scratch_alloc(mut sc, 2u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u16(b_cnt, 3u16)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_GetButtonArray", scratch_args(mut sc, 1u64, 9u64, 0u64, 5u64, [b_out, b_cnt, pp, orep, 2u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u16(b_cnt) == 2u16
+
+            // HidP_GetExtendedAttributes (unknown global 0xC5 0x5A on Output button array data_index 0)
+            let ext_len = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(ext_len, 64u32)
+            let ext_buf = scratch_alloc(mut sc, 64u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_GetExtendedAttributes", scratch_args(mut sc, 1u64, 0u64, pp, ext_buf, [ext_len]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(ext_buf) == 1u8
+
+            // HidP_GetData / HidP_SetData
+            let dlen = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(dlen, 16u32)
+            let dbuf = scratch_alloc(mut sc, 128u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_GetData", scratch_args(mut sc, 0u64, dbuf, dlen, pp, [rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(dlen) >= 1u32
+            let dset = scratch_alloc(mut sc, 8u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u16(dset, 0u16)
+            port_guest_mem.GuestMemSys.wr_u8(dset + 4u64, 1u8)
+            port_guest_mem.GuestMemSys.wr_u32(dlen, 1u32)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_SetData", scratch_args(mut sc, 0u64, dset, dlen, pp, [rep, 5u64]))) == HIDP_STATUS_SUCCESS
+            assert (port_guest_mem.GuestMemSys.rd_u8(rep + 1u64) & 1u8) == 1u8
+
+            // HidP_UsageListDifference: aliasing (breaks == prev) & early NUL
+            let p_ul = scratch_bytes(mut sc, [1u8, 0u8, 2u8, 0u8, 0u8, 0u8])
+            let c_ul = scratch_bytes(mut sc, [2u8, 0u8, 3u8, 0u8, 0u8, 0u8])
+            let m_ul = scratch_alloc(mut sc, 6u64, 1u64)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_UsageListDifference", scratch_args(mut sc, p_ul, c_ul, p_ul, m_ul, [3u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u16(p_ul) == 1u16 && port_guest_mem.GuestMemSys.rd_u16(p_ul + 2u64) == 0u16
+            assert port_guest_mem.GuestMemSys.rd_u16(m_ul) == 3u16 && port_guest_mem.GuestMemSys.rd_u16(m_ul + 2u64) == 0u16
+            let bad_ul = bad_base - 4u64
+            port_guest_mem.GuestMemSys.wr_u16(bad_ul, 4u16)
+            port_guest_mem.GuestMemSys.wr_u16(bad_ul + 2u64, 0u16)
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_UsageListDifference", scratch_args(mut sc, bad_ul, bad_ul, scratch_alloc(mut sc, 16u64, 1u64), scratch_alloc(mut sc, 16u64, 1u64), [8u64]))) == HIDP_STATUS_SUCCESS
+
+            // HidP_TranslateUsagesToI8042ScanCodes: 'A' (0x04), Ctrl+Break, Alt+PrtSc
+            let mods = scratch_alloc(mut sc, 4u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u32(mods, 0u32)
+            let k_a = scratch_bytes(mut sc, [0x04u8, 0u8])
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_TranslateUsagesToI8042ScanCodes", scratch_args(mut sc, k_a, 1u64, 1u64, mods, [FN_I8042_INSERT, 0u64]))) == HIDP_STATUS_SUCCESS
+            assert std.sync.Shared.with_mutex(sh) { m => m.scan_codes.len() == 1u64 && m.scan_codes[0] == 0x1Eu8 }
+            let k_ctrl = scratch_bytes(mut sc, [0xE0u8, 0u8, 0x48u8, 0u8])
+            assert must_hr(call_exp(mut st, DLL_HID, "HidP_TranslateUsagesToI8042ScanCodes", scratch_args(mut sc, k_ctrl, 2u64, 1u64, mods, [FN_I8042_INSERT, 0u64]))) == HIDP_STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(mods) != 0u32
+        }
+    }
+}

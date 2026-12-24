@@ -1,0 +1,1035 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/hid.rs.
+// Adapted from Wine 11.23/12.0-rc2 dlls/hid/{hidd.c,hidp.c,hid.spec}
+// (LGPL-2.1-or-later). Copyright 2006 Kevin Koltzau, 2015 Aric Stewart,
+// and the Wine project authors.
+
+/// The 24 `hid.dll` exports not yet registered by `win32_input`:
+/// - `HidD_*` (9): `HidD_FlushQueue`, `HidD_GetConfiguration`,
+///   `HidD_GetIndexedString`, `HidD_GetMsGenreDescriptor`,
+///   `HidD_GetNumInputBuffers`, `HidD_GetPhysicalDescriptor`, `HidD_Hello`,
+///   `HidD_SetConfiguration`, `HidD_SetNumInputBuffers`.
+/// - `HidP_*` (15): `HidP_GetButtonArray`, `HidP_GetData`,
+///   `HidP_GetExtendedAttributes`, `HidP_GetUsageValueArray`,
+///   `HidP_InitializeReportForID`, `HidP_MaxDataListLength`,
+///   `HidP_SetButtonArray`, `HidP_SetData`, `HidP_SetScaledUsageValue`,
+///   `HidP_SetUsageValue`, `HidP_SetUsageValueArray`, `HidP_SetUsages`,
+///   `HidP_TranslateUsagesToI8042ScanCodes`, `HidP_UnsetUsages`,
+///   `HidP_UsageListDifference`.
+namespace win32_t3_gaming_1
+
+priv const HIDD_CONFIG_SIZE: u32 = 16u32
+priv const HIDD_DRIVER_CONFIG_SIZE: u32 = 8u32
+priv const HIDD_MAX_STRING_BYTES: u32 = 4093u32
+priv const HIDD_MIN_BUFFERS: u32 = 2u32
+priv const HIDD_MAX_BUFFERS: u32 = 512u32
+priv const MAX_HID_USAGE_LIST_LEN: u32 = 65_536u32
+
+// ---------------------------------------------------------------------------
+// Preparsed data resolution via `Gaming1Host`
+// ---------------------------------------------------------------------------
+
+priv fn is_raw_preparsed_magic(hdr: [u8]) -> bool {
+    // "HidP RAW"
+    hdr.len() >= 16u64
+        && hdr[0] == 0x48u8 && hdr[1] == 0x69u8 && hdr[2] == 0x64u8 && hdr[3] == 0x50u8
+        && hdr[4] == 0x20u8 && hdr[5] == 0x52u8 && hdr[6] == 0x41u8 && hdr[7] == 0x57u8
+}
+
+priv fn resolve_preparsed(pp: u64) -> Option<HidCaps> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pp == 0u64 { return .None }
+    if Gaming1Host.hid_preparsed_descriptor(pp) is .Some(raw) {
+        return hid_parse_descriptor(raw.view_of())
+    }
+    if pp < 0x10000u64 || !Gaming1Host.hid_has_raw_preparsed() || !can_access(pp, 16u64, false) {
+        return .None
+    }
+    let hdr = guest_read_bytes(pp, 16u64)
+    if !is_raw_preparsed_magic(hdr.view_of()) { return .None }
+    let token = std.bytes.load_u64_le(hdr.view_of(), 8u64)
+    let .Some(raw) = Gaming1Host.hid_raw_preparsed_descriptor(token) else { return .None }
+    hid_parse_descriptor(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `HidD_*` (9 exports)
+// ---------------------------------------------------------------------------
+
+priv fn op_hidd_flush_queue(h: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if h == 0u64 || !Gaming1Host.hid_flush_queue(h) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    1u64
+}
+
+priv fn op_hidd_get_num_input_buffers(h: u64, n_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(count) = Gaming1Host.hid_get_num_input_buffers(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if n_ptr == 0u64 || !can_access(n_ptr, 4u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    guest_wr_u32(n_ptr, count)
+    1u64
+}
+
+priv fn hidd_resize_buffers(h: u64, n: u32) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if n < HIDD_MIN_BUFFERS || n > HIDD_MAX_BUFFERS {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !Gaming1Host.hid_set_num_input_buffers(h, n) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    1u64
+}
+
+priv fn op_hidd_set_num_input_buffers(h: u64, n: u32) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let info = Gaming1Host.hid_handle_info(h)
+    if info.kind is .Invalid {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    hidd_resize_buffers(h, n)
+}
+
+priv fn op_hidd_get_configuration(
+    mut state: Gaming1State,
+    h: u64,
+    cfg_ptr: u64,
+    length: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let info = Gaming1Host.hid_handle_info(h)
+    if info.kind is .Invalid {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if cfg_ptr == 0u64 || length < HIDD_CONFIG_SIZE || !can_access(cfg_ptr, HIDD_CONFIG_SIZE.to_u64(), true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(ring_sz) = Gaming1Host.hid_get_num_input_buffers(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let cookie = if state.hid_cookies.lookup(h) is .Some(existing) && existing.unique_id == info.unique_id {
+        existing.cookie
+    } else {
+        let c = state.next_hid_cookie
+        state.next_hid_cookie = if c == 0xFFFF_FFFF_FFFF_FFFEu64 { 1u64 } else { c + 1u64 }
+        state.hid_cookies.insert(h, HidConfigCookie { unique_id: info.unique_id, cookie: c })
+        c
+    }
+    guest_wr_u64(cfg_ptr + 0u64, cookie)
+    guest_wr_u32(cfg_ptr + 8u64, HIDD_DRIVER_CONFIG_SIZE)
+    guest_wr_u32(cfg_ptr + 12u64, ring_sz)
+    1u64
+}
+
+priv fn op_hidd_set_configuration(
+    state: Gaming1State,
+    h: u64,
+    cfg_ptr: u64,
+    length: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let info = Gaming1Host.hid_handle_info(h)
+    if info.kind is .Invalid {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if cfg_ptr == 0u64 || length < HIDD_CONFIG_SIZE || !can_access(cfg_ptr, HIDD_CONFIG_SIZE.to_u64(), false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cookie = guest_rd_u64(cfg_ptr + 0u64)
+    let size = guest_rd_u32(cfg_ptr + 8u64)
+    let ring_sz = guest_rd_u32(cfg_ptr + 12u64)
+    let .Some(expected) = state.hid_cookies.lookup(h) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if cookie == 0u64 || expected.unique_id != info.unique_id || cookie != expected.cookie || size != HIDD_DRIVER_CONFIG_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    hidd_resize_buffers(h, ring_sz)
+}
+
+priv fn str_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn op_hidd_get_indexed_string(
+    h: u64,
+    index: u32,
+    buf: u64,
+    bytes: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let info = Gaming1Host.hid_handle_info(h)
+    match info.kind {
+        .Invalid => { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+        .Disconnected => { set_last_error(ERROR_DEVICE_NOT_CONNECTED); return 0u64 }
+        .Connected => {}
+    }
+    if buf == 0u64 || bytes < 2u32 {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    if bytes > HIDD_MAX_STRING_BYTES || index == 0u32 || index > 255u32 {
+        set_last_error(ERROR_GEN_FAILURE)
+        return 0u64
+    }
+    let label = Gaming1Host.hid_get_indexed_string(h, index.to_u8())
+    if !(Gaming1Host.hid_handle_info(h).kind is .Connected) {
+        set_last_error(ERROR_DEVICE_NOT_CONNECTED)
+        return 0u64
+    }
+    let .Some(s) = label else {
+        set_last_error(ERROR_GEN_FAILURE)
+        return 0u64
+    }
+    if s.is_empty() || str_has_nul(s) {
+        set_last_error(ERROR_GEN_FAILURE)
+        return 0u64
+    }
+    let cap_units = (bytes / 2u32).to_u64()
+    let encoded = win32_rt_base.utf8_to_utf16le_z(s)
+    let req_units = encoded.len() >> 1u64
+    if req_units > cap_units {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    if !can_access(buf, encoded.len(), true) {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    guest_write_bytes(buf, encoded.view_of())
+    1u64
+}
+
+priv fn hidd_optional_descriptor(
+    h: u64,
+    buf: u64,
+    bytes: u32,
+    physical: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match Gaming1Host.hid_handle_info(h).kind {
+        .Invalid => { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+        .Disconnected => { set_last_error(ERROR_DEVICE_NOT_CONNECTED); return 0u64 }
+        .Connected => {}
+    }
+    if buf == 0u64 {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    let minimum: u64 = if physical { 3u64 } else { 1u64 }
+    if bytes.to_u64() < minimum {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    if !can_access(buf, minimum, true) {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    let res = if physical {
+        Gaming1Host.hid_get_physical_descriptor(h, bytes)
+    } else {
+        Gaming1Host.hid_get_ms_genre_descriptor(h, bytes)
+    }
+    if !(Gaming1Host.hid_handle_info(h).kind is .Connected) {
+        set_last_error(ERROR_DEVICE_NOT_CONNECTED)
+        return 0u64
+    }
+    let data = match res {
+        .Ok(d) => move d
+        .Err(e) => { set_last_error(e); return 0u64 }
+    }
+    if data.len() < minimum || (physical && (data.len() % 2u64) == 0u64) {
+        set_last_error(ERROR_INVALID_DATA)
+        return 0u64
+    }
+    if data.len() > bytes.to_u64() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    if !can_access(buf, data.len(), true) {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    guest_write_bytes(buf, data.view_of())
+    1u64
+}
+
+priv fn op_hidd_hello(buf: u64, buf_len: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let hello: [u8; 7] = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x0Au8, 0x00u8] // "Hello\n\0"
+    if buf == 0u64 {
+        if buf_len > 0u32 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        return 7u32
+    }
+    let n = if buf_len < 7u32 { buf_len.to_u64() } else { 7u64 }
+    if n > 0u64 && valid_span_raw(buf, n) {
+        guest_write_bytes(buf, hello[0u64..n])
+    }
+    7u32
+}
+
+// ---------------------------------------------------------------------------
+// `HidP_*` (14 exports; `HidP_TranslateUsagesToI8042ScanCodes` in `hid_keyboard`)
+// ---------------------------------------------------------------------------
+
+/// Read a zero-delimited `USAGE` (`u16`) list up to `length`, stopping at an
+/// early zero without crossing into an inaccessible page.
+priv fn hid_read_usage_list(
+    list: u64,
+    length: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if list == 0u64 || length > MAX_HID_USAGE_LIST_LEN { return .None }
+    let bytes = length.to_u64() * 2u64
+    if !valid_span_raw(list, bytes) { return .None }
+    let readable = match Gaming1Host.probe_inaccessible(list, bytes, false) {
+        .None => bytes
+        .Some(bad) => if bad <= list { 0u64 } else { bad - list }
+    }
+    let max_items = readable / 2u64
+    let out: Vec<u16> = []
+    for i in 0u64..max_items {
+        let u = guest_rd_u16(list + i * 2u64)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+    }
+    if readable == bytes { .Some(move out) } else { .None }
+}
+
+priv fn hid_write_diff(
+    from: [u16],
+    other: [u16],
+    out_va: u64,
+    length: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let present: Set<u16> = Set.new()
+    for i in 0u64..other.len() { let _ = present.insert(other[i]) }
+    let written: u64 = 0u64
+    for i in 0u64..from.len() {
+        let u = from[i]
+        if !present.contains(u) {
+            guest_wr_u16(out_va + written * 2u64, u)
+            written += 1u64
+        }
+    }
+    if written < length {
+        guest_zero(out_va + written * 2u64, (length - written) * 2u64)
+    }
+}
+
+priv fn op_hidp_usage_list_difference(
+    prev_va: u64,
+    cur_va: u64,
+    breaks_va: u64,
+    makes_va: u64,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if length == 0u32 { return HIDP_STATUS_SUCCESS }
+    if length > MAX_HID_USAGE_LIST_LEN { return STATUS_INVALID_PARAMETER }
+    let bytes = length.to_u64() * 2u64
+    if prev_va == 0u64 || cur_va == 0u64 || breaks_va == 0u64 || makes_va == 0u64
+        || !can_access(breaks_va, bytes, true) || !can_access(makes_va, bytes, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(prev) = hid_read_usage_list(prev_va, length) else { return STATUS_INVALID_PARAMETER }
+    let .Some(cur) = hid_read_usage_list(cur_va, length) else { return STATUS_INVALID_PARAMETER }
+    hid_write_diff(prev.view_of(), cur.view_of(), breaks_va, length.to_u64())
+    hid_write_diff(cur.view_of(), prev.view_of(), makes_va, length.to_u64())
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn op_hidp_get_extended_attributes(
+    ty: u32,
+    data_index: u16,
+    pp: u64,
+    attrs_va: u64,
+    length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let t = ty.to_u64()
+    if t > HIDP_FEATURE { return HIDP_STATUS_INVALID_REPORT_TYPE }
+    if length_va == 0u64 || !can_access(length_va, 4u64, true) { return HIDP_STATUS_BUFFER_TOO_SMALL }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let found_tokens: Option<Vec<HidUnknownGlobal>> = .None
+    let vs = hid_values_of(caps, t)
+    for i in 0u64..vs.len() {
+        if data_index >= vs[i].data_index_min && data_index <= vs[i].data_index_max {
+            found_tokens = .Some(clone_unknown_globals(vs[i].unknown_globals.view_of()))
+            break
+        }
+    }
+    if found_tokens.is_none() {
+        let bs = hid_buttons_of(caps, t)
+        for i in 0u64..bs.len() {
+            if data_index >= bs[i].data_index_min && data_index <= bs[i].data_index_max {
+                found_tokens = .Some(clone_unknown_globals(bs[i].unknown_globals.view_of()))
+                break
+            }
+        }
+    }
+    let .Some(tokens) = found_tokens else { return HIDP_STATUS_DATA_INDEX_NOT_FOUND }
+    let raw_req = 12u64 + tokens.len() * 8u64
+    let required = if raw_req < 16u64 { 16u64 } else { raw_req }
+    let capacity = guest_rd_u32(length_va).to_u64()
+    guest_wr_u32(length_va, low_u32(required))
+    let copy_len = if capacity < required { capacity } else { required }
+    if attrs_va == 0u64 || !can_access(attrs_va, copy_len, true) { return HIDP_STATUS_BUFFER_TOO_SMALL }
+    let encoded: [u8; 44] = [0u8; 44] // 12 + 4 * 8
+    encoded[0] = tokens.len().to_u8()
+    if !tokens.is_empty() && capacity >= 12u64 {
+        std.bytes.store_u64_le_slice(mut encoded, 4u64, attrs_va + 12u64)
+    }
+    for i in 0u64..tokens.len() {
+        if i >= 4u64 { break }
+        let off = 12u64 + i * 8u64
+        encoded[off] = tokens[i].prefix
+        std.bytes.store_u32_le_slice(mut encoded, off + 4u64, tokens[i].payload)
+    }
+    guest_write_bytes(attrs_va, encoded[0u64..copy_len])
+    if capacity < required { HIDP_STATUS_BUFFER_TOO_SMALL } else { HIDP_STATUS_SUCCESS }
+}
+
+priv fn op_hidp_initialize_report_for_id(
+    ty: u32,
+    report_id: u8,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let exists = false
+    let bs = hid_buttons_of(caps, t)
+    for i in 0u64..bs.len() {
+        if bs[i].report_id == report_id && hid_cap_has_usage(bs[i]) { exists = true; break }
+    }
+    if !exists {
+        let vs = hid_values_of(caps, t)
+        for i in 0u64..vs.len() {
+            if vs[i].report_id == report_id && hid_cap_has_usage(vs[i]) { exists = true; break }
+        }
+    }
+    if !exists { return HIDP_STATUS_REPORT_DOES_NOT_EXIST }
+    guest_zero(report_va, report_len.to_u64())
+    guest_wr_u8(report_va, report_id)
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn op_hidp_max_data_list_length(
+    ty: u32,
+    pp: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let t = ty.to_u64()
+    if t > HIDP_FEATURE { return 0u32 }
+    let .Some(caps) = resolve_preparsed(pp) else { return 0u32 }
+    let total: u32 = 0u32
+    let bs = hid_buttons_of(caps, t)
+    for i in 0u64..bs.len() {
+        if hid_cap_has_usage(bs[i]) { total = sat_add32(total, bs[i].report_count.to_u32()) }
+    }
+    let vs = hid_values_of(caps, t)
+    for i in 0u64..vs.len() {
+        if hid_cap_has_usage(vs[i]) {
+            let add: u32 = if vs[i].is_range { (vs[i].usage_max - vs[i].usage_min).to_u32() + 1u32 } else { 1u32 }
+            total = sat_add32(total, add)
+        }
+    }
+    total
+}
+
+priv fn hid_find_button_array(
+    ty: u32,
+    page: u16,
+    collection: u16,
+    usage: u16,
+    pp: u64,
+    report_va: u64,
+    length: u32,
+    writable: bool,
+) -> Result<(u64, u16), i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let t = ty.to_u64()
+    if t > HIDP_FEATURE { return .Err(HIDP_STATUS_INVALID_REPORT_TYPE) }
+    let .Some(caps) = resolve_preparsed(pp) else { return .Err(HIDP_STATUS_INVALID_PREPARSED_DATA) }
+    if caps.report_len[t] == 0u16 { return .Err(HIDP_STATUS_REPORT_DOES_NOT_EXIST) }
+    let _ = match hid_validate_report(caps, ty, length) { .Ok(v) => v, .Err(st) => return .Err(st) }
+    if report_va == 0u64 || !can_access(report_va, length.to_u64(), writable) {
+        return .Err(HIDP_STATUS_INVALID_REPORT_LENGTH)
+    }
+    let rid = guest_rd_u8(report_va)
+    let status = HIDP_STATUS_USAGE_NOT_FOUND
+    let bs = hid_buttons_of(caps, t)
+    for i in 0u64..bs.len() {
+        if !hid_cap_matches(bs[i], page, collection, usage) { continue }
+        if bs[i].report_id != rid {
+            if status == HIDP_STATUS_USAGE_NOT_FOUND { status = HIDP_STATUS_INCOMPATIBLE_REPORT_ID }
+            continue
+        }
+        if bs[i].is_range || bs[i].is_array || bs[i].bit_size != 1u16 || bs[i].report_count <= 1u16 {
+            status = HIDP_STATUS_NOT_BUTTON_ARRAY
+            continue
+        }
+        let start = hid_cap_origin(bs[i])
+        if start + bs[i].report_count.to_u64() > length.to_u64() * 8u64 {
+            return .Err(HIDP_STATUS_INVALID_REPORT_LENGTH)
+        }
+        return .Ok((start, bs[i].report_count))
+    }
+    let vs = hid_values_of(caps, t)
+    for i in 0u64..vs.len() {
+        if !hid_cap_matches(vs[i], page, collection, usage) { continue }
+        if vs[i].report_id != rid {
+            if status == HIDP_STATUS_USAGE_NOT_FOUND { status = HIDP_STATUS_INCOMPATIBLE_REPORT_ID }
+            continue
+        }
+        status = HIDP_STATUS_NOT_BUTTON_ARRAY
+    }
+    .Err(status)
+}
+
+priv fn op_hidp_get_button_array(
+    ty: u32,
+    page: u16,
+    collection: u16,
+    usage: u16,
+    data_va: u64,
+    count_va: u64,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if count_va == 0u64 || !can_access(count_va, 2u64, true) { return HIDP_STATUS_BUFFER_TOO_SMALL }
+    let (start, fields) = match hid_find_button_array(ty, page, collection, usage, pp, report_va, report_len, false) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let capacity = guest_rd_u16(count_va).to_u64()
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let active: Vec<u16> = []
+    for idx in 0u64..fields.to_u64() {
+        let bit = start + idx
+        if (rep[bit / 8u64] & (1u8 << (bit & 7u64).to_u8())) != 0u8 {
+            active.push(idx.to_u16())
+        }
+    }
+    guest_wr_u16(count_va, low_u32(active.len()).to_u16())
+    let need_bytes = active.len() * 4u64
+    if active.len() > capacity || (!active.is_empty() && data_va == 0u64) || !can_access(data_va, need_bytes, true) {
+        return HIDP_STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0u64..active.len() {
+        let item = data_va + i * 4u64
+        guest_wr_u16(item, active[i])
+        guest_wr_u8(item + 2u64, 1u8)
+    }
+    HIDP_STATUS_SUCCESS
+}
+
+@derive(Copy, Eq, Show)
+priv struct BtnArrayUpdate {
+    bit: u64
+    on: bool
+}
+
+priv fn op_hidp_set_button_array(
+    ty: u32,
+    page: u16,
+    collection: u16,
+    usage: u16,
+    data_va: u64,
+    count: u16,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ty != HIDP_OUTPUT.to_u32() && ty != HIDP_FEATURE.to_u32() {
+        return HIDP_STATUS_INVALID_REPORT_TYPE
+    }
+    let cnt = count.to_u64()
+    if cnt != 0u64 && (data_va == 0u64 || !can_access(data_va, cnt * 4u64, false)) {
+        return HIDP_STATUS_BUFFER_TOO_SMALL
+    }
+    let (start, fields) = match hid_find_button_array(ty, page, collection, usage, pp, report_va, report_len, true) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let updates: Vec<BtnArrayUpdate> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let item = data_va + i * 4u64
+        let idx = guest_rd_u16(item)
+        if idx >= fields { return HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE }
+        updates.push(BtnArrayUpdate { bit: start + idx.to_u64(), on: guest_rd_u8(item + 2u64) != 0u8 })
+    }
+    for i in 0u64..updates.len() {
+        let u = updates[i]
+        let bva = report_va + u.bit / 8u64
+        let mask = 1u8 << (u.bit & 7u64).to_u8()
+        let cur = guest_rd_u8(bva)
+        guest_wr_u8(bva, if u.on { cur | mask } else { cur & (mask ^ 0xFFu8) })
+    }
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn hid_find_value_cap_idx(
+    vs: [HidCap],
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    report_id: u8,
+    require_array: bool,
+) -> Result<u64, i32> {
+    let incompatible = false
+    for i in 0u64..vs.len() {
+        if !hid_cap_matches(vs[i], usage_page, link_collection, usage) { continue }
+        if vs[i].report_id != report_id { incompatible = true; continue }
+        if require_array && (vs[i].is_range || vs[i].report_count <= 1u16) {
+            return .Err(HIDP_STATUS_NOT_VALUE_ARRAY)
+        }
+        return .Ok(i)
+    }
+    .Err(if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND })
+}
+
+priv fn hid_ceil_bytes(bits: u64) -> u64 {
+    if bits == 0u64 { 0u64 } else { (bits - 1u64) / 8u64 + 1u64 }
+}
+
+priv fn op_hidp_get_usage_value_array(
+    ty: u32,
+    page: u16,
+    link: u16,
+    usage: u16,
+    dst_va: u64,
+    dst_len: u16,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), false) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let vs = hid_values_of(caps, t)
+    let idx = match hid_find_value_cap_idx(vs.view_of(), page, link, usage, rep[0], true) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let bit_count = vs[idx].bit_size.to_u64() * vs[idx].report_count.to_u64()
+    if hid_ceil_bytes(bit_count) > dst_len.to_u64() || dst_va == 0u64 || !can_access(dst_va, dst_len.to_u64(), true) {
+        return HIDP_STATUS_BUFFER_TOO_SMALL
+    }
+    let dst: Vec<u8> = Vec.filled(dst_len.to_u64(), 0u8)
+    hid_extract_bits(rep.view_of(), hid_cap_origin(vs[idx]), bit_count, mut dst.view_of_mut())
+    guest_write_bytes(dst_va, dst.view_of())
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn op_hidp_set_usage_value_array(
+    ty: u32,
+    page: u16,
+    link: u16,
+    usage: u16,
+    src_va: u64,
+    src_len: u16,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let vs = hid_values_of(caps, t)
+    let idx = match hid_find_value_cap_idx(vs.view_of(), page, link, usage, rep[0], true) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let bit_count = vs[idx].bit_size.to_u64() * vs[idx].report_count.to_u64()
+    if hid_ceil_bytes(bit_count) > src_len.to_u64() || src_va == 0u64 || !can_access(src_va, src_len.to_u64(), false) {
+        return HIDP_STATUS_BUFFER_TOO_SMALL
+    }
+    let src = guest_read_bytes(src_va, src_len.to_u64())
+    hid_insert_bits(mut rep.view_of_mut(), hid_cap_origin(vs[idx]), bit_count, src.view_of())
+    guest_write_bytes(report_va, rep.view_of())
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn op_hidp_set_usage_value(
+    ty: u32,
+    page: u16,
+    link: u16,
+    usage: u16,
+    value: u32,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+    scaled: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let vs = hid_values_of(caps, t)
+    let idx = match hid_find_value_cap_idx(vs.view_of(), page, link, usage, rep[0], false) {
+        .Ok(v) => v
+        .Err(st) => return st
+    }
+    let lmin = vs[idx].logical_min
+    let lmax = vs[idx].logical_max
+    let pmin = vs[idx].physical_min
+    let pmax = vs[idx].physical_max
+    if scaled && (lmin > lmax || pmin > pmax) { return HIDP_STATUS_BAD_LOG_PHY_VALUES }
+    let bit_count = vs[idx].bit_size.to_u64()
+    if hid_ceil_bytes(bit_count) > 4u64 { return HIDP_STATUS_BUFFER_TOO_SMALL }
+    let raw_to_write = if !scaled {
+        value
+    } else if pmin == 0i32 && pmax == 0i32 {
+        value
+    } else if pmin == pmax {
+        return HIDP_STATUS_BAD_LOG_PHY_VALUES
+    } else {
+        hid_scale_phys_to_logical(value.cast_signed(), pmin, pmax, lmin, lmax).cast_unsigned()
+    }
+    let bit_off = hid_cap_origin(vs[idx]) + (usage - vs[idx].usage_min).to_u64() * bit_count
+    hid_insert_u32(mut rep.view_of_mut(), bit_off, bit_count, raw_to_write)
+    guest_write_bytes(report_va, rep.view_of())
+    HIDP_STATUS_SUCCESS
+}
+
+priv fn op_hidp_set_or_unset_usages(
+    ty: u32,
+    page: u16,
+    link: u16,
+    list_va: u64,
+    len_va: u64,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+    is_set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if len_va == 0u64 || !can_access(len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let count = guest_rd_u32(len_va).to_u64()
+    if count > 0u64 && (list_va == 0u64 || !can_access(list_va, sat_mul64(count, 2u64), false)) {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let rid = rep[0]
+    let bs = hid_buttons_of(caps, t)
+    let any_pressed = false
+    for i in 0u64..count {
+        let u = guest_rd_u16(list_va + i * 2u64)
+        let incompatible = false
+        let found: Option<u64> = .None
+        for j in 0u64..bs.len() {
+            if !hid_cap_matches(bs[j], page, link, u) { continue }
+            if bs[j].report_id != rid { incompatible = true; continue }
+            found = .Some(j)
+            break
+        }
+        let .Some(ci) = found else {
+            guest_write_bytes(report_va, rep.view_of())
+            guest_wr_u32(len_va, low_u32(i))
+            return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND }
+        }
+        let origin = hid_cap_origin(bs[ci])
+        if bs[ci].is_array {
+            let ebits = bs[ci].bit_size.to_u64()
+            let selector = bs[ci].array_index_min + (u - bs[ci].usage_min).to_u32()
+            let slots = bs[ci].report_count.to_u64()
+            if is_set {
+                let placed = for s in 0u64..slots {
+                    if hid_extract_u32(rep.view_of(), origin + s * ebits, ebits) == 0u32 {
+                        hid_insert_u32(mut rep.view_of_mut(), origin + s * ebits, ebits, selector)
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !placed {
+                    guest_write_bytes(report_va, rep.view_of())
+                    guest_wr_u32(len_va, low_u32(i))
+                    return HIDP_STATUS_BUFFER_TOO_SMALL
+                }
+            } else {
+                for s in 0u64..slots {
+                    if hid_extract_u32(rep.view_of(), origin + s * ebits, ebits) == selector {
+                        hid_insert_u32(mut rep.view_of_mut(), origin + s * ebits, ebits, 0u32)
+                        any_pressed = true
+                        break
+                    }
+                }
+            }
+        } else {
+            let bit = origin + (u - bs[ci].usage_min).to_u64()
+            let bi = bit / 8u64
+            if bi < rep.len() {
+                let mask = 1u8 << (bit & 7u64).to_u8()
+                if is_set {
+                    rep[bi] = rep[bi] | mask
+                } else if (rep[bi] & mask) != 0u8 {
+                    any_pressed = true
+                    rep[bi] = rep[bi] & (mask ^ 0xFFu8)
+                }
+            }
+        }
+    }
+    guest_write_bytes(report_va, rep.view_of())
+    if !is_set && count > 0u64 && !any_pressed {
+        HIDP_STATUS_BUTTON_NOT_PRESSED
+    } else {
+        HIDP_STATUS_SUCCESS
+    }
+}
+
+priv fn op_hidp_get_data(
+    ty: u32,
+    data_list_va: u64,
+    data_len_va: u64,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if data_len_va == 0u64 || !can_access(data_len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), false) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let room = guest_rd_u32(data_len_va).to_u64()
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let rid = rep[0]
+    let matched_any = false
+    let incompatible = false
+    // Pack `(data_index: u16, raw_val: u32)` as `(di << 32) | raw_val` for sorting by `di`.
+    let items: Vec<u64> = []
+    let bs = hid_buttons_of(caps, t)
+    for i in 0u64..bs.len() {
+        if !hid_cap_has_usage(bs[i]) { continue }
+        if bs[i].report_id != rid { incompatible = true; continue }
+        matched_any = true
+        if bs[i].bit_size == 0u16 { continue }
+        let origin = hid_cap_origin(bs[i])
+        if bs[i].is_array {
+            let ebits = bs[i].bit_size.to_u64()
+            for s in 0u64..bs[i].report_count.to_u64() {
+                let sel = hid_extract_u32(rep.view_of(), origin + s * ebits, ebits)
+                if sel != 0u32 && sel >= bs[i].array_index_min && sel <= bs[i].array_index_max {
+                    let delta = (sel - bs[i].array_index_min).to_u16()
+                    let di = wrap_add_u16(bs[i].data_index_min, delta)
+                    items.push((di.to_u64() << 32u64) | 1u64)
+                }
+            }
+        } else {
+            let cnt = (bs[i].usage_max - bs[i].usage_min).to_u64() + 1u64
+            for k in 0u64..cnt {
+                let bit = origin + k
+                let bi = bit / 8u64
+                if bi < rep.len() && (rep[bi] & (1u8 << (bit & 7u64).to_u8())) != 0u8 {
+                    let di = wrap_add_u16(bs[i].data_index_min, k.to_u16())
+                    items.push((di.to_u64() << 32u64) | 1u64)
+                }
+            }
+        }
+    }
+    let vs = hid_values_of(caps, t)
+    for i in 0u64..vs.len() {
+        if !hid_cap_has_usage(vs[i]) { continue }
+        if vs[i].report_id != rid { incompatible = true; continue }
+        matched_any = true
+        let bc = vs[i].bit_size.to_u64()
+        if bc == 0u64 { continue }
+        if vs[i].is_range {
+            if hid_ceil_bytes(bc) > 4u64 { return HIDP_STATUS_BUFFER_TOO_SMALL }
+            let origin = hid_cap_origin(vs[i])
+            let cnt = (vs[i].usage_max - vs[i].usage_min).to_u64() + 1u64
+            for k in 0u64..cnt {
+                let val = hid_extract_u32(rep.view_of(), origin + k * bc, bc)
+                let di = wrap_add_u16(vs[i].data_index_min, k.to_u16())
+                items.push((di.to_u64() << 32u64) | val.to_u64())
+            }
+        } else if vs[i].report_count == 1u16 {
+            if hid_ceil_bytes(bc) > 4u64 { return HIDP_STATUS_BUFFER_TOO_SMALL }
+            let val = hid_extract_u32(rep.view_of(), hid_cap_origin(vs[i]), bc)
+            items.push((vs[i].data_index_min.to_u64() << 32u64) | val.to_u64())
+        }
+    }
+    if !matched_any {
+        guest_wr_u32(data_len_va, 0u32)
+        return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND }
+    }
+    items.sort()
+    guest_wr_u32(data_len_va, low_u32(items.len()))
+    let to_write = if data_list_va == 0u64 { 0u64 } else if items.len() < room { items.len() } else { room }
+    if to_write > 0u64 && !can_access(data_list_va, to_write * 8u64, true) {
+        return HIDP_STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0u64..to_write {
+        let packed = items[i]
+        let dst = data_list_va + i * 8u64
+        guest_wr_u16(dst + 0u64, ((packed >> 32u64) & 0xFFFFu64).to_u16())
+        guest_wr_u16(dst + 2u64, 0u16)
+        guest_wr_u32(dst + 4u64, low_u32(packed))
+    }
+    if items.len() > room || (data_list_va == 0u64 && !items.is_empty()) {
+        HIDP_STATUS_BUFFER_TOO_SMALL
+    } else {
+        HIDP_STATUS_SUCCESS
+    }
+}
+
+priv fn op_hidp_set_data(
+    ty: u32,
+    data_list_va: u64,
+    data_len_va: u64,
+    pp: u64,
+    report_va: u64,
+    report_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if data_len_va == 0u64 || !can_access(data_len_va, 4u64, true) { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    if report_va == 0u64 || report_len == 0u32 || !can_access(report_va, report_len.to_u64(), true) {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH
+    }
+    let count = guest_rd_u32(data_len_va).to_u64()
+    if count > 0u64 && (data_list_va == 0u64 || !can_access(data_list_va, sat_mul64(count, 8u64), false)) {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA
+    }
+    let .Some(caps) = resolve_preparsed(pp) else { return HIDP_STATUS_INVALID_PREPARSED_DATA }
+    let t = match hid_validate_report(caps, ty, report_len) { .Ok(v) => v, .Err(st) => return st }
+    if count == 0u64 {
+        guest_wr_u32(data_len_va, 0u32)
+        return HIDP_STATUS_REPORT_DOES_NOT_EXIST
+    }
+    let rep = guest_read_bytes(report_va, report_len.to_u64())
+    let rid = rep[0]
+    let bs = hid_buttons_of(caps, t)
+    let vs = hid_values_of(caps, t)
+    for i in 0u64..count {
+        let ent = data_list_va + i * 8u64
+        let di = guest_rd_u16(ent + 0u64)
+        let raw_val = guest_rd_u32(ent + 4u64)
+        let on = guest_rd_u8(ent + 4u64) != 0u8
+        let incompatible = false
+        let found_btn: Option<u64> = .None
+        for j in 0u64..bs.len() {
+            if !hid_cap_has_usage(bs[j]) || di < bs[j].data_index_min || di > bs[j].data_index_max { continue }
+            if bs[j].report_id != rid { incompatible = true; continue }
+            found_btn = .Some(j)
+            break
+        }
+        if found_btn is .Some(ci) {
+            let origin = hid_cap_origin(bs[ci])
+            if bs[ci].is_array {
+                let ebits = bs[ci].bit_size.to_u64()
+                let lookup = bs[ci].array_index_min + (di - bs[ci].data_index_min).to_u32()
+                let slots = bs[ci].report_count.to_u64()
+                if raw_val != 0u32 {
+                    let placed = for s in 0u64..slots {
+                        if hid_extract_u32(rep.view_of(), origin + s * ebits, ebits) == 0u32 {
+                            hid_insert_u32(mut rep.view_of_mut(), origin + s * ebits, ebits, lookup)
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !placed {
+                        guest_write_bytes(report_va, rep.view_of())
+                        guest_wr_u32(data_len_va, low_u32(i))
+                        return HIDP_STATUS_BUFFER_TOO_SMALL
+                    }
+                } else {
+                    let fs: Option<u64> = for s in 0u64..slots {
+                        if hid_extract_u32(rep.view_of(), origin + s * ebits, ebits) == lookup { break .Some(s) }
+                    } else {
+                        .None
+                    }
+                    let .Some(slot) = fs else {
+                        guest_write_bytes(report_va, rep.view_of())
+                        guest_wr_u32(data_len_va, low_u32(i))
+                        return HIDP_STATUS_BUTTON_NOT_PRESSED
+                    }
+                    if slots > 1u64 {
+                        for s in slot..(slots - 1u64) {
+                            let nxt = hid_extract_u32(rep.view_of(), origin + (s + 1u64) * ebits, ebits)
+                            hid_insert_u32(mut rep.view_of_mut(), origin + s * ebits, ebits, nxt)
+                        }
+                    }
+                    if slots > 0u64 {
+                        hid_insert_u32(mut rep.view_of_mut(), origin + (slots - 1u64) * ebits, ebits, 0u32)
+                    }
+                }
+            } else {
+                let bit = origin + (di - bs[ci].data_index_min).to_u64()
+                let bi = bit / 8u64
+                if bi < rep.len() {
+                    let mask = 1u8 << (bit & 7u64).to_u8()
+                    if on {
+                        rep[bi] = rep[bi] | mask
+                    } else if (rep[bi] & mask) == 0u8 {
+                        guest_write_bytes(report_va, rep.view_of())
+                        guest_wr_u32(data_len_va, low_u32(i))
+                        return HIDP_STATUS_BUTTON_NOT_PRESSED
+                    } else {
+                        rep[bi] = rep[bi] & (mask ^ 0xFFu8)
+                    }
+                }
+            }
+            continue
+        }
+        let found_val: Option<u64> = .None
+        for j in 0u64..vs.len() {
+            if !hid_cap_has_usage(vs[j]) || di < vs[j].data_index_min || di > vs[j].data_index_max { continue }
+            if vs[j].report_id != rid { incompatible = true; continue }
+            found_val = .Some(j)
+            break
+        }
+        if found_val is .Some(ci) {
+            if !vs[ci].is_range && vs[ci].report_count > 1u16 {
+                guest_write_bytes(report_va, rep.view_of())
+                guest_wr_u32(data_len_va, low_u32(i))
+                return HIDP_STATUS_IS_VALUE_ARRAY
+            }
+            let bc = vs[ci].bit_size.to_u64()
+            if hid_ceil_bytes(bc) > 4u64 {
+                guest_write_bytes(report_va, rep.view_of())
+                guest_wr_u32(data_len_va, low_u32(i))
+                return HIDP_STATUS_BUFFER_TOO_SMALL
+            }
+            let boff = hid_cap_origin(vs[ci]) + (di - vs[ci].data_index_min).to_u64() * bc
+            hid_insert_u32(mut rep.view_of_mut(), boff, bc, raw_val)
+        } else {
+            guest_write_bytes(report_va, rep.view_of())
+            guest_wr_u32(data_len_va, low_u32(i))
+            return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_DATA_INDEX_NOT_FOUND }
+        }
+    }
+    guest_write_bytes(report_va, rep.view_of())
+    guest_wr_u32(data_len_va, low_u32(count))
+    HIDP_STATUS_SUCCESS
+}

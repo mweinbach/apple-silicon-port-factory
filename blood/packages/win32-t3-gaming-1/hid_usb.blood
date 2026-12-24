@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room pure helpers in crates/win32-rt/src/misc/hid/indexed.rs
+// and crates/win32-rt/src/misc/hid/physical.rs (excluding platform IOKit FFI).
+// References: USB HID 1.11 sections 6.2.1, 6.2.3, and 7.1.1; Windows SDK hidsdi.h.
+
+/// Pure USB HID string-index selector and USB HID 1.11 physical descriptor
+/// header validators shared with host `Gaming1Host` implementations.
+namespace win32_t3_gaming_1
+
+/// Standard USB descriptor indices and optional interface string for one device.
+@derive(Eq, Show)
+pub struct HidUsbStringSlots {
+    pub bluetooth: bool
+    pub i_manufacturer: u8
+    pub manufacturer: Option<str>
+    pub i_product: u8
+    pub product: Option<str>
+    pub i_serial: u8
+    pub serial: Option<str>
+    pub i_interface: u8
+    pub interface_name: Option<str>
+}
+
+/// Match a 1-based USB string index against the device's declared descriptor
+/// indices (never guessing `1, 2, 3`). Returns `.None` for Bluetooth devices or
+/// index `0`. Interface strings take precedence on composite HID functions.
+pub fn hid_select_usb_indexed_string(slots: HidUsbStringSlots, index: u8) -> Option<str> {
+    if slots.bluetooth || index == 0u8 { return .None }
+    if slots.i_interface == index {
+        if slots.interface_name is .Some(name) { return .Some(name.clone()) }
+    }
+    if slots.i_manufacturer == index {
+        if slots.manufacturer is .Some(m) { return .Some(m.clone()) }
+    }
+    if slots.i_product == index {
+        if slots.product is .Some(p) { return .Some(p.clone()) }
+    }
+    if slots.i_serial == index {
+        if slots.serial is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Validate a USB HID 1.11 class descriptor (`bDescriptorType == 0x21`) and
+/// verify it advertises exactly one physical descriptor (`0x23`) of length `>= 3`.
+/// Returns `.Ok(advertised_len)` or `.Err(win32_error)`.
+pub fn hid_validate_class_physical_entry(hid_desc: [u8]) -> Result<u16, u32> {
+    let n = hid_desc.len()
+    if n < 9u64
+        || n != hid_desc[0].to_u64()
+        || hid_desc[1] != 0x21u8
+        || n != 6u64 + 3u64 * hid_desc[5].to_u64()
+        || hid_desc[6] != 0x22u8
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let found = false
+    let found_len: u16 = 0u16
+    let off: u64 = 9u64
+    while off + 3u64 <= n {
+        if hid_desc[off] == 0x23u8 {
+            let dlen = std.bytes.load_u16_le(hid_desc, off + 1u64)
+            if dlen < 3u16 { return .Err(ERROR_INVALID_DATA) }
+            if found { return .Err(ERROR_NOT_SUPPORTED) }
+            found = true
+            found_len = dlen
+        }
+        off += 3u64
+    }
+    if !found { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(found_len)
+}
+
+/// Validate a 3-byte USB HID physical descriptor set 0 directory header and
+/// enforce an unambiguous single set fitting within `capacity` bytes.
+pub fn hid_validate_physical_directory(header: [u8], capacity: u32) -> Result<u16, u32> {
+    if header.len() != 3u64 { return .Err(ERROR_INVALID_DATA) }
+    if header[0] != 1u8 { return .Err(ERROR_NOT_SUPPORTED) }
+    let len = std.bytes.load_u16_le(header, 1u64)
+    // One `bPhysicalInfo` byte plus one or more 2-byte designator/flags pairs.
+    if len < 3u16 || (len % 2u16) == 0u16 { return .Err(ERROR_INVALID_DATA) }
+    if len.to_u32() > capacity { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    .Ok(len)
+}

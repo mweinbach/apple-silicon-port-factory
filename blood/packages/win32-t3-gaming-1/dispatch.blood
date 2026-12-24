@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{directmanipulation,dpnaddr,dpnet,
+// dpnhupnp,dpnhpast,dpnlobby,dpwsockx,gameux,hid,rtscom,xinput1_3,xinput1_4,
+// xinputuap}.rs and Wine 11.23/12.0-rc2 dlls/*/*.spec (LGPL-2.1-or-later).
+// Copyright 2006 Kevin Koltzau, 2008 Andrew Fenn, 2015-2018 Aric Stewart,
+// 2021 Rémi Bernon, 2025 Brendan Shanks for CodeWeavers, and the Wine project
+// authors.
+
+/// Shared `IClassFactory`, export catalog, `DllRegistry` registration, VA/token
+/// helpers, and Win64 ABI dispatch for `win32_t3_gaming_1` (Wave W5 slot `0x9C`).
+///
+/// Covers all `62` remaining `db/win32_apis.tsv` `impl` (`real`+`partial`)
+/// exports across 12 DLLs (`0` `.DataPtr`, `0` omitted, `0` overlap with
+/// `win32_input`):
+/// - `directmanipulation.dll`: `6`
+/// - `dpnaddr.dll`: `1`
+/// - `dpnet.dll`: `5`
+/// - `dpnhupnp.dll`: `5`
+/// - `dpnlobby.dll`: `1`
+/// - `dpwsockx.dll`: `5` (`3` fixed ordinals: `1`, `3`, `4`)
+/// - `gameux.dll`: `5` (`1` fixed ordinal: `1`)
+/// - `hid.dll`: `24` (other `22` live in `win32_input`)
+/// - `rtscom.dll`: `4`
+/// - `xinput1_3.dll`: `2` (`2` fixed ordinals: `1`, `100`; other `7` in `win32_input`)
+/// - `xinput1_4.dll`: `3` (`3` fixed ordinals: `1`, `100`, `108`; other `7` in `win32_input`)
+/// - `xinputuap.dll`: `1` (`1` fixed ordinal: `1`; other `7` in `win32_input`)
+///
+/// Also exposes `XINPUT_COMPANION_ORDINALS` (`21` fixed-ordinal entries for the
+/// `21` `win32_input`-owned named XInput exports) so `register_exports_at`
+/// backfills missing `.Ordinal(N)` aliases to the already-registered concrete
+/// `.FnPtr` when `win32_input` is pre-registered, while adding zero dangling
+/// entries on an empty registry and preserving all existing concrete
+/// `.FnPtr`/`.DataPtr` entries (including `xinput1_3!#2`, `xinput1_3!#100`,
+/// `xinput1_4!#2`, `xinput1_4!#100`, and `xinputuap!#2`).
+///
+/// Every `match` has `<= 63` arms (`<= 128`). Zero top-level exports take XMM
+/// arguments; zero entry points return XMM. Four `directmanipulation.dll` COM
+/// vtable slots read scalar `f32` lanes from `Win64Args` (`XMM1..XMM3`, plus
+/// `[rsp + 0x20]` for `ZoomToRect`).
+namespace win32_t3_gaming_1
+
+// ---------------------------------------------------------------------------
+// Shared `IClassFactory` (5 vtable slots at `VT_CLASS_FACTORY_BASE`)
+// ---------------------------------------------------------------------------
+
+priv fn cf_null_riid_hr(module_id: u32) -> i32 {
+    if module_id == MOD_RTS || module_id == MOD_DPNH { E_INVALIDARG } else { E_POINTER }
+}
+
+priv fn create_class_factory(
+    mut state: Gaming1State,
+    module_id: u32,
+    class_id: u32,
+    counts_live: bool,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid) else { return cf_null_riid_hr(module_id) }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return E_NOINTERFACE }
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_CLASS_FACTORY, id, VT_CLASS_FACTORY_BASE) else {
+        return E_OUTOFMEMORY
+    }
+    state.factories.insert(id, ClassFactoryObj { va, refs: 1u32, module_id, class_id, counts_live })
+    if counts_live { inc_mod_live(mut state, module_id) }
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn dispatch_class_factory(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_CLASS_FACTORY) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(obj) = state.factories.lookup(id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else {
+                return hr_ret(cf_null_riid_hr(obj.module_id))
+            }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return hr_ret(E_NOINTERFACE) }
+            let next_refs = sat_add32(obj.refs, 1u32)
+            state.factories.insert(id, ClassFactoryObj {
+                va: obj.va
+                refs: next_refs
+                module_id: obj.module_id
+                class_id: obj.class_id
+                counts_live: obj.counts_live
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_CLASS_FACTORY) else { return 0u64 }
+            let .Some(obj) = state.factories.remove(id) else { return 0u64 }
+            let next_refs = sat_add32(obj.refs, 1u32)
+            state.factories.insert(id, ClassFactoryObj {
+                va: obj.va
+                refs: next_refs
+                module_id: obj.module_id
+                class_id: obj.class_id
+                counts_live: obj.counts_live
+            })
+            next_refs.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_CLASS_FACTORY) else { return 0u64 }
+            let .Some(obj) = state.factories.remove(id) else { return 0u64 }
+            let next_refs = sat_sub32(obj.refs, 1u32)
+            if next_refs == 0u32 {
+                free_com_obj(mut state, obj.va)
+                if obj.counts_live { dec_mod_live(mut state, obj.module_id) }
+            } else {
+                state.factories.insert(id, ClassFactoryObj {
+                    va: obj.va
+                    refs: next_refs
+                    module_id: obj.module_id
+                    class_id: obj.class_id
+                    counts_live: obj.counts_live
+                })
+            }
+            next_refs.to_u64()
+        }
+        3u64 => {
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r9)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_CLASS_FACTORY) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(obj) = state.factories.lookup(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            let hr = match obj.class_id {
+                CLS_DPNH_UPNP => create_nathelp_instance(mut state, a.r8, a.r9)
+                CLS_DP8_PEER
+                | CLS_DP8_CLIENT
+                | CLS_DP8_SERVER
+                | CLS_DP8_ADDRESS
+                | CLS_DP8_LOBBIED_APP
+                | CLS_DP8_LOBBY_CLIENT
+                | CLS_DP8_THREADPOOL => create_dp8_object(mut state, obj.class_id, a.r8, a.r9)
+                CLS_GAME_EXPLORER | CLS_GAME_STATS => {
+                    create_gameux_instance(mut state, obj.class_id, a.r8, a.r9)
+                }
+                CLS_RTS => create_rts_instance(mut state, a.r8, a.r9)
+                CLS_DM_MANAGER | CLS_DM_COMPOSITOR => {
+                    create_dm_instance(mut state, obj.class_id, a.r8, a.r9)
+                }
+                _ => CLASS_E_CLASSNOTAVAILABLE
+            }
+            hr_ret(hr)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_CLASS_FACTORY) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(obj) = state.factories.lookup(id) else { return hr_ret(E_INVALIDARG) }
+            adj_mod_lock(mut state, obj.module_id, a.i32(1u64) != 0i32)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary export catalog (`62` concrete `.FnPtr` exports, sorted per DLL)
+// ---------------------------------------------------------------------------
+
+/// Owning lowercase canonical DLL name for each slot ID `0..EXPORT_COUNT`.
+pub const EXPORT_DLLS: [str; 62] = [
+    // 0..6 directmanipulation.dll
+    DLL_DIRECTMANIPULATION, DLL_DIRECTMANIPULATION, DLL_DIRECTMANIPULATION,
+    DLL_DIRECTMANIPULATION, DLL_DIRECTMANIPULATION, DLL_DIRECTMANIPULATION,
+    // 6 dpnaddr.dll
+    DLL_DPNADDR,
+    // 7..12 dpnet.dll
+    DLL_DPNET, DLL_DPNET, DLL_DPNET, DLL_DPNET, DLL_DPNET,
+    // 12..17 dpnhupnp.dll
+    DLL_DPNHUPNP, DLL_DPNHUPNP, DLL_DPNHUPNP, DLL_DPNHUPNP, DLL_DPNHUPNP,
+    // 17 dpnlobby.dll
+    DLL_DPNLOBBY,
+    // 18..23 dpwsockx.dll
+    DLL_DPWSOCKX, DLL_DPWSOCKX, DLL_DPWSOCKX, DLL_DPWSOCKX, DLL_DPWSOCKX,
+    // 23..28 gameux.dll
+    DLL_GAMEUX, DLL_GAMEUX, DLL_GAMEUX, DLL_GAMEUX, DLL_GAMEUX,
+    // 28..52 hid.dll
+    DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID,
+    DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID,
+    DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID,
+    DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID, DLL_HID,
+    // 52..56 rtscom.dll
+    DLL_RTSCOM, DLL_RTSCOM, DLL_RTSCOM, DLL_RTSCOM,
+    // 56..58 xinput1_3.dll
+    DLL_XINPUT1_3, DLL_XINPUT1_3,
+    // 58..61 xinput1_4.dll
+    DLL_XINPUT1_4, DLL_XINPUT1_4, DLL_XINPUT1_4,
+    // 61 xinputuap.dll
+    DLL_XINPUTUAP,
+]
+
+/// Exact export symbol names aligned with `EXPORT_DLLS` (ASCII-sorted per DLL).
+pub const EXPORT_NAMES: [str; 62] = [
+    // 0..6 directmanipulation.dll
+    "DllCanUnloadNow"
+    "DllGetActivationFactory"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    "InitializeDManipHook"
+    // 6 dpnaddr.dll
+    "DirectPlay8AddressCreate"
+    // 7..12 dpnet.dll
+    "DirectPlay8Create"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    // 12..17 dpnhupnp.dll
+    "DirectPlayNATHelpCreate"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    // 17 dpnlobby.dll
+    "DirectPlay8LobbyCreate"
+    // 18..23 dpwsockx.dll
+    "DPWS_BuildIPMessageHeader"
+    "DPWS_GetEnumPort"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "SPInit"
+    // 23..28 gameux.dll
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    "GameUxShimW"
+    // 28..52 hid.dll
+    "HidD_FlushQueue"
+    "HidD_GetConfiguration"
+    "HidD_GetIndexedString"
+    "HidD_GetMsGenreDescriptor"
+    "HidD_GetNumInputBuffers"
+    "HidD_GetPhysicalDescriptor"
+    "HidD_Hello"
+    "HidD_SetConfiguration"
+    "HidD_SetNumInputBuffers"
+    "HidP_GetButtonArray"
+    "HidP_GetData"
+    "HidP_GetExtendedAttributes"
+    "HidP_GetUsageValueArray"
+    "HidP_InitializeReportForID"
+    "HidP_MaxDataListLength"
+    "HidP_SetButtonArray"
+    "HidP_SetData"
+    "HidP_SetScaledUsageValue"
+    "HidP_SetUsageValue"
+    "HidP_SetUsageValueArray"
+    "HidP_SetUsages"
+    "HidP_TranslateUsagesToI8042ScanCodes"
+    "HidP_UnsetUsages"
+    "HidP_UsageListDifference"
+    // 52..56 rtscom.dll
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    // 56..58 xinput1_3.dll
+    "DllMain"
+    "XInputGetStateEx"
+    // 58..61 xinput1_4.dll
+    "DllMain"
+    "XInputGetCapabilitiesEx"
+    "XInputGetStateEx"
+    // 61 xinputuap.dll
+    "DllMain"
+]
+
+/// Fixed PE32+ ordinals aligned with `EXPORT_NAMES` (`0` = no fixed ordinal).
+pub const EXPORT_ORDINALS: [u16; 62] = [
+    // 0..6 directmanipulation.dll
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    // 6 dpnaddr.dll
+    0u16,
+    // 7..12 dpnet.dll
+    0u16, 0u16, 0u16, 0u16, 0u16,
+    // 12..17 dpnhupnp.dll
+    0u16, 0u16, 0u16, 0u16, 0u16,
+    // 17 dpnlobby.dll
+    0u16,
+    // 18..23 dpwsockx.dll
+    4u16, 3u16, 0u16, 0u16, 1u16,
+    // 23..28 gameux.dll
+    0u16, 0u16, 0u16, 0u16, 1u16,
+    // 28..52 hid.dll
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    // 52..56 rtscom.dll
+    0u16, 0u16, 0u16, 0u16,
+    // 56..58 xinput1_3.dll
+    1u16, 100u16,
+    // 58..61 xinput1_4.dll
+    1u16, 108u16, 100u16,
+    // 61 xinputuap.dll
+    1u16,
+]
+
+/// Fixed-ordinal descriptor for a companion `win32_input`-owned named XInput export.
+@derive(Eq, Show)
+pub struct CompanionOrdinal {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+}
+
+/// All `21` fixed PE32+ ordinals belonging to `win32_input`-owned named XInput
+/// exports across `xinput1_3.dll`, `xinput1_4.dll`, and `xinputuap.dll`
+/// (verified against `db/win32_apis.tsv` and Wine 12.0-rc2 `xinput*.spec`).
+///
+/// `win32_input` only binds `.Ordinal(2)` (and `.Ordinal(100)`), omitting the
+/// remaining `18` fixed ordinals. `register_xinput_companion_ordinals` binds
+/// any missing `.Ordinal(N)` directly to the already-registered concrete
+/// `.FnPtr` for `(dll, .Name(name))`, preserving existing concrete entries.
+pub const XINPUT_COMPANION_ORDINALS: [CompanionOrdinal; 21] = [
+    // xinput1_3.dll (7)
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 2u16, name: "XInputGetState" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 3u16, name: "XInputSetState" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 4u16, name: "XInputGetCapabilities" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 5u16, name: "XInputEnable" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 6u16, name: "XInputGetDSoundAudioDeviceGuids" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 7u16, name: "XInputGetBatteryInformation" }
+    CompanionOrdinal { dll: DLL_XINPUT1_3, ordinal: 8u16, name: "XInputGetKeystroke" }
+    // xinput1_4.dll (7)
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 2u16, name: "XInputGetState" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 3u16, name: "XInputSetState" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 4u16, name: "XInputGetCapabilities" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 5u16, name: "XInputEnable" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 7u16, name: "XInputGetBatteryInformation" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 8u16, name: "XInputGetKeystroke" }
+    CompanionOrdinal { dll: DLL_XINPUT1_4, ordinal: 10u16, name: "XInputGetAudioDeviceIds" }
+    // xinputuap.dll (7; note win32_input currently binds #2 to XInputGetState instead of XInputEnable)
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 2u16, name: "XInputEnable" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 3u16, name: "XInputGetAudioDeviceIds" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 4u16, name: "XInputGetBatteryInformation" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 5u16, name: "XInputGetCapabilities" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 6u16, name: "XInputGetKeystroke" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 7u16, name: "XInputGetState" }
+    CompanionOrdinal { dll: DLL_XINPUTUAP, ordinal: 8u16, name: "XInputSetState" }
+]
+
+// ---------------------------------------------------------------------------
+// Uniform catalog & VA/token helpers
+// ---------------------------------------------------------------------------
+
+/// Return the owning lowercase DLL name for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_DLLS[idx].clone())
+}
+
+/// Return the exact symbol name for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local `.FnPtr` slot ID (`0..EXPORT_COUNT`) by `(dll, name)`.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if eq_ascii_ci(dll, EXPORT_DLLS[i]) && EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: Gaming1State) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for local `.FnPtr` slot ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable / callback slot (`0..VTABLE_SLOT_COUNT`) from `va`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable / callback slot from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_export_va(va: u64) -> bool { export_id_from_va(va).is_some() }
+pub fn is_vtable_va(va: u64) -> bool { vtable_slot_from_va(va).is_some() }
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_vtable_va(va) }
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves existing concrete `.FnPtr`/`.DataPtr`,
+// upgrades `.WineStub` and `.Forward`)
+// ---------------------------------------------------------------------------
+
+priv fn direct_concrete_fn_va(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> Option<u64> {
+    if !reg.contains_direct(dll, key) { return .None }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return .None }
+    if res.hops != 0u64 { return .None }
+    match res.target {
+        .FnPtr(va) => .Some(va)
+        _ => .None
+    }
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Backfill missing fixed `.Ordinal(N)` aliases for `win32_input`-owned named
+/// XInput exports when the target `(dll, .Name(name))` is already directly
+/// registered as a concrete `.FnPtr` in `reg`. Existing direct `.FnPtr` /
+/// `.DataPtr` ordinals are preserved; absent / `.WineStub` / `.Forward`
+/// ordinals are upgraded directly to the target `.FnPtr` (0-hop). When the
+/// named export is absent from `reg`, nothing is written (zero dangling aliases).
+pub fn register_xinput_companion_ordinals(
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats {
+    let stats = RegisterStats {}
+    for i in 0u64..COMPANION_XINPUT_ORDINAL_COUNT {
+        let entry = XINPUT_COMPANION_ORDINALS[i]
+        let .Some(target_va) = direct_concrete_fn_va(reg, entry.dll, .Name(entry.name.clone())) else {
+            continue
+        }
+        if has_direct_concrete(reg, entry.dll, .Ordinal(entry.ordinal)) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(entry.dll, .Ordinal(entry.ordinal), .FnPtr(target_va))
+            stats.ord_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Validate `(base, stride)` and register all `62` owned `.FnPtr` exports, all
+/// `10` owned fixed PE32+ ordinals (strictly via `.Ordinal(N)`), and any
+/// applicable companion XInput ordinals whose target `.Name` is already
+/// concrete in `reg`. Preserves existing 0-hop `.FnPtr`/`.DataPtr` entries and
+/// upgrades `.WineStub` and `.Forward` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { continue }
+        let .Some(name) = export_name_by_id(id) else { continue }
+        let va = base + i * stride
+        if has_direct_concrete(reg, dll, .Name(name.clone())) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, .Name(move name), .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            if has_direct_concrete(reg, dll, .Ordinal(ord)) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+    let comp = register_xinput_companion_ordinals(mut reg)
+    stats.ord_added += comp.ord_added
+    stats.skipped_existing += comp.skipped_existing
+    stats
+}
+
+/// Register all owned exports and fixed ordinals at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    let .Ok(st) = try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) else {
+        return RegisterStats {}
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Primary export dispatch (62 arms <= 128)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut state: Gaming1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if state.destroyed { return .None }
+    match id {
+        // directmanipulation.dll (0..6)
+        0u32 => .Some(hr_ret(can_unload_hr(state.dm_live, state.dm_locks)))
+        1u32 => .Some(hr_ret(op_dm_dll_get_activation_factory(a.rcx, a.rdx)))
+        2u32 => .Some(hr_ret(op_dm_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        3u32 | 4u32 => .Some(hr_ret(S_OK))
+        5u32 => .Some(hr_ret(FALSE))
+        // dpnaddr.dll (6), dpnet.dll!DirectPlay8Create (7), dpnlobby.dll (17)
+        6u32 | 7u32 | 17u32 => .Some(hr_ret(op_dpnet_create(mut state, a.rcx, a.rdx, a.r8)))
+        // dpnet.dll (8..12)
+        8u32 => .Some(hr_ret(can_unload_hr(state.dpnet_live, state.dpnet_locks)))
+        9u32 => .Some(hr_ret(op_dpnet_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        10u32 | 11u32 => .Some(hr_ret(S_OK))
+        // dpnhupnp.dll (12..17)
+        12u32 => .Some(hr_ret(create_nathelp_instance(mut state, a.rcx, a.rdx)))
+        13u32 => .Some(hr_ret(can_unload_hr(state.dpnh_live, state.dpnh_locks)))
+        14u32 => .Some(hr_ret(op_dpnh_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        15u32 | 16u32 => .Some(hr_ret(S_OK))
+        // dpwsockx.dll (18..23)
+        18u32 => .Some(hr_ret(op_dpws_build_ip_message_header(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))
+        19u32 => .Some(hr_ret(op_dpws_get_enum_port(a.rcx, a.rdx)))
+        20u32 => .Some(hr_ret(S_OK))
+        21u32 => .Some(hr_ret(op_dpws_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        22u32 => .Some(hr_ret(op_dpws_sp_init(mut state, a.rcx)))
+        // gameux.dll (23..28)
+        23u32 => .Some(hr_ret(can_unload_hr(state.gameux_live, state.gameux_locks)))
+        24u32 => .Some(hr_ret(op_gameux_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        25u32 | 26u32 => .Some(hr_ret(S_OK))
+        27u32 => .Some(hr_ret(E_NOTIMPL))
+        // hid.dll (28..52)
+        28u32 => .Some(op_hidd_flush_queue(a.rcx))
+        29u32 => .Some(op_hidd_get_configuration(mut state, a.rcx, a.rdx, a.u32(2u64)))
+        30u32 => .Some(op_hidd_get_indexed_string(a.rcx, a.u32(1u64), a.r8, a.u32(3u64)))
+        31u32 => .Some(hidd_optional_descriptor(a.rcx, a.rdx, a.u32(2u64), false))
+        32u32 => .Some(op_hidd_get_num_input_buffers(a.rcx, a.rdx))
+        33u32 => .Some(hidd_optional_descriptor(a.rcx, a.rdx, a.u32(2u64), true))
+        34u32 => .Some(op_hidd_hello(a.rcx, a.u32(1u64)).to_u64())
+        35u32 => .Some(op_hidd_set_configuration(state, a.rcx, a.rdx, a.u32(2u64)))
+        36u32 => .Some(op_hidd_set_num_input_buffers(a.rcx, a.u32(1u64)))
+        37u32 => .Some(hr_ret(op_hidp_get_button_array(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        38u32 => .Some(hr_ret(op_hidp_get_data(
+            a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        39u32 => .Some(hr_ret(op_hidp_get_extended_attributes(
+            a.u32(0u64), a.u16(1u64), a.r8, a.r9, a.arg(4u64),
+        )))
+        40u32 => .Some(hr_ret(op_hidp_get_usage_value_array(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        41u32 => .Some(hr_ret(op_hidp_initialize_report_for_id(
+            a.u32(0u64), a.u8(1u64), a.r8, a.r9, a.u32(4u64),
+        )))
+        42u32 => .Some(op_hidp_max_data_list_length(a.u32(0u64), a.rdx).to_u64())
+        43u32 => .Some(hr_ret(op_hidp_set_button_array(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        44u32 => .Some(hr_ret(op_hidp_set_data(
+            a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64),
+        )))
+        45u32 => .Some(hr_ret(op_hidp_set_usage_value(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), true,
+        )))
+        46u32 => .Some(hr_ret(op_hidp_set_usage_value(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false,
+        )))
+        47u32 => .Some(hr_ret(op_hidp_set_usage_value_array(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.u16(3u64),
+            a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        48u32 => .Some(hr_ret(op_hidp_set_or_unset_usages(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.r9,
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), true,
+        )))
+        49u32 => .Some(hr_ret(hid_translate_usages_to_i8042(
+            mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        50u32 => .Some(hr_ret(op_hidp_set_or_unset_usages(
+            a.u32(0u64), a.u16(1u64), a.u16(2u64), a.r9,
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false,
+        )))
+        51u32 => .Some(hr_ret(op_hidp_usage_list_difference(
+            a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64),
+        )))
+        // rtscom.dll (52..56)
+        52u32 => .Some(hr_ret(can_unload_hr(state.rts_live, state.rts_locks)))
+        53u32 => .Some(hr_ret(op_rts_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        54u32 | 55u32 => .Some(hr_ret(S_OK))
+        // xinput1_3.dll (56..58), xinput1_4.dll (58..61), xinputuap.dll (61)
+        56u32 | 58u32 | 61u32 => .Some(hr_ret(op_xinput_dll_main(a.rcx, a.u32(1u64))))
+        57u32 | 60u32 => .Some(op_xinput_get_state_ex(a.u32(0u64), a.rdx).to_u64())
+        59u32 => .Some(op_xinput_get_capabilities_ex(
+            a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9,
+        ).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: Gaming1State,
+    vslot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if state.destroyed { return .None }
+    let s = vslot.to_u64()
+    if s < VT_DPNH_BASE { return .Some(dispatch_class_factory(mut state, s - VT_CLASS_FACTORY_BASE, a)) }
+    if s < VT_DP8_ADDR_BASE { return .Some(dispatch_dpnh(mut state, s - VT_DPNH_BASE, a)) }
+    if s < VT_DP8_ADDR_IP_BASE { return .Some(dispatch_dp8_addr(mut state, s - VT_DP8_ADDR_BASE, a)) }
+    if s < VT_DP8_PEER_BASE { return .Some(dispatch_dp8_addr_ip(mut state, s - VT_DP8_ADDR_IP_BASE, a)) }
+    if s < VT_DP8_CLIENT_BASE { return .Some(dispatch_dp8_peer(mut state, s - VT_DP8_PEER_BASE, a)) }
+    if s < VT_DP8_SERVER_BASE { return .Some(dispatch_dp8_client(mut state, s - VT_DP8_CLIENT_BASE, a)) }
+    if s < VT_DP8_LOBBIED_APP_BASE { return .Some(dispatch_dp8_server(mut state, s - VT_DP8_SERVER_BASE, a)) }
+    if s < VT_DP8_LOBBY_CLIENT_BASE { return .Some(dispatch_dp8_lobbied_app(mut state, s - VT_DP8_LOBBIED_APP_BASE, a)) }
+    if s < VT_DP8_THREADPOOL_BASE { return .Some(dispatch_dp8_lobby_client(mut state, s - VT_DP8_LOBBY_CLIENT_BASE, a)) }
+    if s < VT_GAME_EXPLORER_BASE { return .Some(dispatch_dp8_threadpool(mut state, s - VT_DP8_THREADPOOL_BASE, a)) }
+    if s < VT_GAME_EXPLORER2_BASE { return .Some(dispatch_game_explorer1(mut state, s - VT_GAME_EXPLORER_BASE, a)) }
+    if s < VT_GAME_STATS_BASE { return .Some(dispatch_game_explorer2(mut state, s - VT_GAME_EXPLORER2_BASE, a)) }
+    if s < VT_GAME_STATS_MGR_BASE { return .Some(dispatch_game_stats(mut state, s - VT_GAME_STATS_BASE, a)) }
+    if s < VT_RTS_BASE { return .Some(dispatch_game_stats_mgr(mut state, s - VT_GAME_STATS_MGR_BASE, a)) }
+    if s < VT_DM_UPDATE_MGR_BASE { return .Some(dispatch_rts(mut state, s - VT_RTS_BASE, a)) }
+    if s < VT_DM_PRIMARY_BASE { return .Some(dispatch_dm_update_mgr(mut state, s - VT_DM_UPDATE_MGR_BASE, a)) }
+    if s < VT_DM_CONTENT_BASE { return .Some(dispatch_dm_primary(mut state, s - VT_DM_PRIMARY_BASE, a)) }
+    if s < VT_DM_VIEWPORT_BASE { return .Some(dispatch_dm_content(mut state, s - VT_DM_CONTENT_BASE, a)) }
+    if s < VT_DM_MANAGER_BASE { return .Some(dispatch_dm_viewport(mut state, s - VT_DM_VIEWPORT_BASE, a)) }
+    if s < VT_DM_COMPOSITOR_BASE { return .Some(dispatch_dm_manager(mut state, s - VT_DM_MANAGER_BASE, a)) }
+    if s < VT_DM_PROVIDER_BASE { return .Some(dispatch_dm_compositor(mut state, s - VT_DM_COMPOSITOR_BASE, a)) }
+    if s < VT_DPWS_CB_BASE { return .Some(dispatch_dm_provider(mut state, s - VT_DM_PROVIDER_BASE, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_dpws_callback(s - VT_DPWS_CB_BASE, a)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Uniform VA dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut state: Gaming1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vs) {
+        return dispatch_vtable_slot(mut state, vs, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vs) {
+            return dispatch_vtable_slot(mut state, vs, a)
+        }
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut state: Gaming1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming1Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut state: Gaming1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut state: Gaming1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming1Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+pub fn dispatch_token(
+    mut state: Gaming1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+pub fn dispatch_token_with_host(
+    mut state: Gaming1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+pub fn dispatch_by_id(
+    mut state: Gaming1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming1Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+pub fn dispatch_by_name(
+    mut state: Gaming1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}

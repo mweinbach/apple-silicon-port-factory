@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dpwsockx.rs.
+// Adapted from Wine 11.23 dlls/dpwsockx/ and include/wine/dplaysp.h
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `dpwsockx.dll`: DirectPlay Winsock TCP/IP Service Provider (`SPInit` @ 1,
+/// `DPWS_GetEnumPort` @ 3, `DPWS_BuildIPMessageHeader` @ 4, `DllGetClassObject`,
+/// `DllCanUnloadNow`, plus 19 synthetic `DPSP_SPCALLBACKS` entries).
+namespace win32_t3_gaming_1
+
+pub const DPWS_DEFAULT_ENUM_PORT: u16 = 47_624u16
+pub const DPSP_MSG_TOKEN_REMOTE: u32 = 0xFAB0_0000u32
+pub const DPSP_MSG_TOKEN_FORWARDED: u32 = 0xCAB0_0000u32
+pub const DPSP_MSG_TOKEN_SERVER: u32 = 0xBAB0_0000u32
+
+priv const DPGETCAPS_GUARANTEED: u32 = 0x0000_0001u32
+priv const DPCAPS_GUARANTEEDOPTIMIZED: u32 = 0x0000_0020u32
+priv const DPCAPS_GUARANTEEDSUPPORTED: u32 = 0x0000_0040u32
+priv const DPSET_LOCAL: u32 = 0x0000_0001u32
+priv const DPWS_CAPS_SIZE: u32 = 40u32
+priv const DPWS_MSG_HEADER_SIZE: u32 = 20u32
+priv const DPWS_SP_CALLBACKS_SIZE: u64 = 184u64 // 8 + 22 * 8
+priv const DPWS_SP_INIT_DATA_SIZE: u64 = 64u64
+priv const DPWS_LOCAL_STATE_SIZE: u64 = 8u64
+
+// Offsets inside `DPSP_SPCALLBACKS` (8-byte aligned on Win64).
+priv const CB_OFF_ENUM_SESSIONS: u64 = 8u64
+priv const CB_OFF_REPLY: u64 = 16u64
+priv const CB_OFF_SEND: u64 = 24u64
+priv const CB_OFF_ADD_PLAYER_TO_GROUP: u64 = 32u64
+priv const CB_OFF_CLOSE: u64 = 40u64
+priv const CB_OFF_CREATE_GROUP: u64 = 48u64
+priv const CB_OFF_CREATE_PLAYER: u64 = 56u64
+priv const CB_OFF_DELETE_GROUP: u64 = 64u64
+priv const CB_OFF_DELETE_PLAYER: u64 = 72u64
+priv const CB_OFF_GET_ADDRESS: u64 = 80u64
+priv const CB_OFF_GET_CAPS: u64 = 88u64
+priv const CB_OFF_OPEN: u64 = 96u64
+priv const CB_OFF_REMOVE_PLAYER_FROM_GROUP: u64 = 104u64
+priv const CB_OFF_SEND_TO_GROUP: u64 = 112u64
+priv const CB_OFF_SHUTDOWN: u64 = 120u64
+priv const CB_OFF_CLOSE_EX: u64 = 128u64
+priv const CB_OFF_SHUTDOWN_EX: u64 = 136u64
+priv const CB_OFF_GET_ADDRESS_CHOICES: u64 = 144u64
+priv const CB_OFF_SEND_EX: u64 = 152u64
+priv const CB_OFF_SEND_TO_GROUP_EX: u64 = 160u64
+priv const CB_OFF_CANCEL: u64 = 168u64
+priv const CB_OFF_GET_MESSAGE_QUEUE: u64 = 176u64
+
+// Dense callback indices `0..19` relative to `VT_DPWS_CB_BASE`.
+priv const DPWS_CB_ENUM_SESSIONS: u64 = 0u64
+priv const DPWS_CB_REPLY: u64 = 1u64
+priv const DPWS_CB_SEND: u64 = 2u64
+priv const DPWS_CB_ADD_PLAYER_TO_GROUP: u64 = 3u64
+priv const DPWS_CB_CREATE_GROUP: u64 = 4u64
+priv const DPWS_CB_CREATE_PLAYER: u64 = 5u64
+priv const DPWS_CB_DELETE_GROUP: u64 = 6u64
+priv const DPWS_CB_DELETE_PLAYER: u64 = 7u64
+priv const DPWS_CB_GET_ADDRESS: u64 = 8u64
+priv const DPWS_CB_GET_CAPS: u64 = 9u64
+priv const DPWS_CB_OPEN: u64 = 10u64
+priv const DPWS_CB_REMOVE_PLAYER_FROM_GROUP: u64 = 11u64
+priv const DPWS_CB_CLOSE_EX: u64 = 12u64
+priv const DPWS_CB_SHUTDOWN_EX: u64 = 13u64
+priv const DPWS_CB_GET_ADDRESS_CHOICES: u64 = 14u64
+priv const DPWS_CB_SEND_EX: u64 = 15u64
+priv const DPWS_CB_SEND_TO_GROUP_EX: u64 = 16u64
+priv const DPWS_CB_CANCEL: u64 = 17u64
+priv const DPWS_CB_GET_MESSAGE_QUEUE: u64 = 18u64
+
+priv fn dpws_get_caps(data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if data_va == 0u64 || !can_access(data_va, 32u64, false) {
+        return DPERR_INVALIDPARAMS
+    }
+    let lp_caps = guest_rd_u64(data_va + 8u64)
+    let dw_flags = guest_rd_u32(data_va + 16u64)
+    if lp_caps == 0u64 || !can_access(lp_caps, DPWS_CAPS_SIZE.to_u64(), true) {
+        return DPERR_INVALIDPARAMS
+    }
+    let guaranteed = (dw_flags & DPGETCAPS_GUARANTEED) != 0u32
+    guest_wr_u32(lp_caps + 0u64, DPWS_CAPS_SIZE)
+    guest_wr_u32(lp_caps + 4u64, DPCAPS_GUARANTEEDSUPPORTED | DPCAPS_GUARANTEEDOPTIMIZED)
+    guest_wr_u32(lp_caps + 8u64, if guaranteed { 1_048_547u32 } else { 65_479u32 })
+    guest_wr_u32(lp_caps + 12u64, 0u32)
+    guest_wr_u32(lp_caps + 16u64, if guaranteed { 64u32 } else { 65_536u32 })
+    guest_wr_u32(lp_caps + 20u64, 0u32)
+    guest_wr_u32(lp_caps + 24u64, 500u32)
+    guest_wr_u32(lp_caps + 28u64, 65_536u32)
+    guest_wr_u32(lp_caps + 32u64, DPWS_MSG_HEADER_SIZE)
+    guest_wr_u32(lp_caps + 36u64, 5_000u32)
+    DP_OK
+}
+
+priv fn dispatch_dpws_callback(slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let hr = match slot {
+        DPWS_CB_ENUM_SESSIONS
+        | DPWS_CB_REPLY
+        | DPWS_CB_SEND
+        | DPWS_CB_ADD_PLAYER_TO_GROUP
+        | DPWS_CB_CREATE_GROUP
+        | DPWS_CB_CREATE_PLAYER
+        | DPWS_CB_DELETE_GROUP
+        | DPWS_CB_DELETE_PLAYER
+        | DPWS_CB_OPEN
+        | DPWS_CB_REMOVE_PLAYER_FROM_GROUP
+        | DPWS_CB_CLOSE_EX
+        | DPWS_CB_SHUTDOWN_EX
+        | DPWS_CB_SEND_EX
+        | DPWS_CB_SEND_TO_GROUP_EX => DP_OK
+        DPWS_CB_GET_ADDRESS
+        | DPWS_CB_GET_ADDRESS_CHOICES
+        | DPWS_CB_CANCEL
+        | DPWS_CB_GET_MESSAGE_QUEUE => DPERR_UNSUPPORTED
+        DPWS_CB_GET_CAPS => dpws_get_caps(a.rcx)
+        _ => DPERR_UNSUPPORTED
+    }
+    hr_ret(hr)
+}
+
+priv fn dpws_cb_va(state: Gaming1State, idx: u64) -> u64 {
+    callback_token_va(state, VT_DPWS_CB_BASE + idx)
+}
+
+priv fn op_dpws_sp_init(
+    mut state: Gaming1State,
+    lpsp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if lpsp_data == 0u64 || !can_access(lpsp_data, DPWS_SP_INIT_DATA_SIZE, true) {
+        return DPERR_INVALIDPARAMS
+    }
+    let lp_cb = guest_rd_u64(lpsp_data + 0u64)
+    let lp_isp = guest_rd_u64(lpsp_data + 8u64)
+    let lp_guid = guest_rd_u64(lpsp_data + 24u64)
+    let .Some(sp_guid) = read_guid_opt(lp_guid) else { return DPERR_INVALIDPARAMS }
+    if sp_guid != DPSPGUID_TCPIP {
+        return DPERR_UNAVAILABLE
+    }
+    if lp_cb == 0u64 || !can_access(lp_cb, DPWS_SP_CALLBACKS_SIZE, true) {
+        return DPERR_INVALIDPARAMS
+    }
+
+    guest_wr_u64(lp_cb + CB_OFF_ENUM_SESSIONS, dpws_cb_va(state, DPWS_CB_ENUM_SESSIONS))
+    guest_wr_u64(lp_cb + CB_OFF_REPLY, dpws_cb_va(state, DPWS_CB_REPLY))
+    guest_wr_u64(lp_cb + CB_OFF_SEND, dpws_cb_va(state, DPWS_CB_SEND))
+    guest_wr_u64(lp_cb + CB_OFF_ADD_PLAYER_TO_GROUP, dpws_cb_va(state, DPWS_CB_ADD_PLAYER_TO_GROUP))
+    guest_wr_u64(lp_cb + CB_OFF_CLOSE, 0u64)
+    guest_wr_u64(lp_cb + CB_OFF_CREATE_GROUP, dpws_cb_va(state, DPWS_CB_CREATE_GROUP))
+    guest_wr_u64(lp_cb + CB_OFF_CREATE_PLAYER, dpws_cb_va(state, DPWS_CB_CREATE_PLAYER))
+    guest_wr_u64(lp_cb + CB_OFF_DELETE_GROUP, dpws_cb_va(state, DPWS_CB_DELETE_GROUP))
+    guest_wr_u64(lp_cb + CB_OFF_DELETE_PLAYER, dpws_cb_va(state, DPWS_CB_DELETE_PLAYER))
+    guest_wr_u64(lp_cb + CB_OFF_GET_ADDRESS, dpws_cb_va(state, DPWS_CB_GET_ADDRESS))
+    guest_wr_u64(lp_cb + CB_OFF_GET_CAPS, dpws_cb_va(state, DPWS_CB_GET_CAPS))
+    guest_wr_u64(lp_cb + CB_OFF_OPEN, dpws_cb_va(state, DPWS_CB_OPEN))
+    guest_wr_u64(lp_cb + CB_OFF_REMOVE_PLAYER_FROM_GROUP, dpws_cb_va(state, DPWS_CB_REMOVE_PLAYER_FROM_GROUP))
+    guest_wr_u64(lp_cb + CB_OFF_SEND_TO_GROUP, 0u64)
+    guest_wr_u64(lp_cb + CB_OFF_SHUTDOWN, 0u64)
+    guest_wr_u64(lp_cb + CB_OFF_CLOSE_EX, dpws_cb_va(state, DPWS_CB_CLOSE_EX))
+    guest_wr_u64(lp_cb + CB_OFF_SHUTDOWN_EX, dpws_cb_va(state, DPWS_CB_SHUTDOWN_EX))
+    guest_wr_u64(lp_cb + CB_OFF_GET_ADDRESS_CHOICES, dpws_cb_va(state, DPWS_CB_GET_ADDRESS_CHOICES))
+    guest_wr_u64(lp_cb + CB_OFF_SEND_EX, dpws_cb_va(state, DPWS_CB_SEND_EX))
+    guest_wr_u64(lp_cb + CB_OFF_SEND_TO_GROUP_EX, dpws_cb_va(state, DPWS_CB_SEND_TO_GROUP_EX))
+    guest_wr_u64(lp_cb + CB_OFF_CANCEL, dpws_cb_va(state, DPWS_CB_CANCEL))
+    guest_wr_u64(lp_cb + CB_OFF_GET_MESSAGE_QUEUE, dpws_cb_va(state, DPWS_CB_GET_MESSAGE_QUEUE))
+
+    // `dwSPHeaderSize` sits at offset 40 in `SPINITDATA`.
+    guest_wr_u32(lpsp_data + 40u64, DPWS_MSG_HEADER_SIZE)
+
+    if lp_isp != 0u64 {
+        let local_va = heap_alloc_zero(mut state, DPWS_LOCAL_STATE_SIZE)
+        if local_va != 0u64 {
+            guest_wr_u32(local_va + 0u64, 1u32)
+            guest_wr_u16(local_va + 4u64, DPWS_DEFAULT_ENUM_PORT)
+            guest_wr_u16(local_va + 6u64, 0u16)
+            // `IDirectPlaySP::SetSPData` is vtable slot 13.
+            let _ = com_call_slot3(mut state, lp_isp, 13u64, local_va, DPWS_LOCAL_STATE_SIZE, DPSET_LOCAL.to_u64())
+            heap_free_raw(mut state, local_va)
+        }
+    }
+    DP_OK
+}
+
+priv fn op_dpws_get_enum_port(
+    _unused: u64,
+    out_port: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if out_port != 0u64 {
+        if !can_access(out_port, 2u64, true) { return DPERR_INVALIDPARAMS }
+        guest_wr_u16(out_port, DPWS_DEFAULT_ENUM_PORT)
+        DP_OK
+    } else {
+        DPWS_DEFAULT_ENUM_PORT.to_i32()
+    }
+}
+
+priv fn op_dpws_build_ip_message_header(
+    out_header: u64,
+    msg_size: u32,
+    token: u32,
+    sock_addr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if out_header == 0u64 || !can_access(out_header, DPWS_MSG_HEADER_SIZE.to_u64(), true) {
+        return FALSE
+    }
+    let effective = if (token & 0xFFF0_0000u32) == 0u32 {
+        DPSP_MSG_TOKEN_REMOTE
+    } else {
+        token & 0xFFF0_0000u32
+    }
+    guest_wr_u32(out_header, (msg_size & 0x000F_FFFFu32) | effective)
+    if sock_addr != 0u64 && can_access(sock_addr, 16u64, false) {
+        let sa = guest_read_bytes(sock_addr, 16u64)
+        guest_write_bytes(out_header + 4u64, sa.view_of())
+    } else {
+        guest_zero(out_header + 4u64, 16u64)
+    }
+    TRUE
+}
+
+priv fn op_dpws_dll_get_class_object(
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}

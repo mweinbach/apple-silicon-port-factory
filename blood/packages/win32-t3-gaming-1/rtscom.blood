@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/rtscom.rs.
+// Adapted from Wine 11.23 dlls/rtscom/ and include/rtscom.idl
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `rtscom.dll`: Tablet PC RealTimeStylus COM server (`CLSID_RealTimeStylus`,
+/// `IRealTimeStylus` 34 slots, `IClassFactory`, `DllGetClassObject`,
+/// `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`).
+namespace win32_t3_gaming_1
+
+priv const PROPERTY_UNITS_DEFAULT: u32 = 0u32
+priv const PROPERTY_UNITS_CENTIMETERS: u32 = 2u32
+priv const STYLUS_QUEUE_SYNC: u32 = 1u32
+priv const STYLUS_QUEUE_ASYNC_IMMEDIATE: u32 = 2u32
+priv const STYLUS_QUEUE_ASYNC: u32 = 3u32
+priv const VIRTUAL_TABLET_CONTEXT_ID: u32 = 1u32
+priv const PACKET_PROPERTY_SIZE: u64 = 32u64
+
+priv struct CustomStylusItem {
+    queue: u32
+    guid: Guid
+    data: Vec<u8>
+}
+
+priv struct RtsObj {
+    va: u64
+    refs: u32
+    enabled: bool
+    hwnd: u64
+    input_rect: Rect
+    sync_plugins: Vec<u64>
+    async_plugins: Vec<u64>
+    child_rts: u64
+    all_tablets_mode: bool
+    use_mouse_for_input: bool
+    single_tablet: u64
+    custom_queue: Vec<CustomStylusItem>
+    desired_packet_props: Vec<Guid>
+}
+
+priv fn create_rts_obj(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_RTS, id, VT_RTS_BASE) else { return .None }
+    let props: Vec<Guid> = [
+        GUID_PACKETPROPERTY_X
+        GUID_PACKETPROPERTY_Y
+        GUID_PACKETPROPERTY_PRESSURE
+    ]
+    let obj = RtsObj {
+        va
+        refs: 1u32
+        enabled: false
+        hwnd: 0u64
+        input_rect: Rect.default()
+        sync_plugins: []
+        async_plugins: []
+        child_rts: 0u64
+        all_tablets_mode: true
+        use_mouse_for_input: false
+        single_tablet: 0u64
+        custom_queue: []
+        desired_packet_props: move props
+    }
+    state.rts_objs.insert(id, move obj)
+    inc_mod_live(mut state, MOD_RTS)
+    .Some(va)
+}
+
+priv fn create_rts_instance(
+    mut state: Gaming1State,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if riid == 0u64 { return E_INVALIDARG }
+    let .Some(va) = create_rts_obj(mut state) else { return E_OUTOFMEMORY }
+    let hr = rts_qi(mut state, va, riid, ppv)
+    let _ = rts_release(mut state, va)
+    hr
+}
+
+priv fn op_rts_dll_get_class_object(
+    mut state: Gaming1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_REAL_TIME_STYLUS { return CLASS_E_CLASSNOTAVAILABLE }
+    create_class_factory(mut state, MOD_RTS, CLS_RTS, true, riid, ppv)
+}
+
+priv fn rts_qi(
+    mut state: Gaming1State,
+    this_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid) else { return E_INVALIDARG }
+    if iid != IID_IUNKNOWN && iid != IID_IREAL_TIME_STYLUS { return E_NOINTERFACE }
+    let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let va = obj.va
+    state.rts_objs.insert(id, move obj)
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn rts_add_ref(mut state: Gaming1State, this_va: u64) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return 0u32 }
+    let .Some(obj) = state.rts_objs.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.rts_objs.insert(id, move obj)
+    r
+}
+
+priv fn rts_release(
+    mut state: Gaming1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return 0u32 }
+    let .Some(obj) = state.rts_objs.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let syncs = clone_u64s(obj.sync_plugins.view_of())
+        let asyncs = clone_u64s(obj.async_plugins.view_of())
+        let child = obj.child_rts
+        let tablet = obj.single_tablet
+        free_com_obj(mut state, obj.va)
+        dec_mod_live(mut state, MOD_RTS)
+        for i in 0u64..syncs.len() { com_call_release(mut state, syncs[i]) }
+        for i in 0u64..asyncs.len() { com_call_release(mut state, asyncs[i]) }
+        if child != 0u64 { com_call_release(mut state, child) }
+        if tablet != 0u64 { com_call_release(mut state, tablet) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.rts_objs.insert(id, move obj)
+    r
+}
+
+priv fn rts_add_plugin(
+    mut state: Gaming1State,
+    this_va: u64,
+    is_sync: bool,
+    index: u32,
+    plugin: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if plugin == 0u64 { return E_INVALIDARG }
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    com_call_add_ref(mut state, plugin)
+    let .Some(obj) = state.rts_objs.remove(id) else {
+        com_call_release(mut state, plugin)
+        return E_INVALIDARG
+    }
+    let idx = index.to_u64()
+    let len = if is_sync { obj.sync_plugins.len() } else { obj.async_plugins.len() }
+    if idx > len {
+        state.rts_objs.insert(id, move obj)
+        com_call_release(mut state, plugin)
+        return E_INVALIDARG
+    }
+    if is_sync {
+        obj.sync_plugins = vec_insert_u64(obj.sync_plugins, idx, plugin)
+    } else {
+        obj.async_plugins = vec_insert_u64(obj.async_plugins, idx, plugin)
+    }
+    state.rts_objs.insert(id, move obj)
+    S_OK
+}
+
+priv fn rts_remove_plugin(
+    mut state: Gaming1State,
+    this_va: u64,
+    is_sync: bool,
+    index: u32,
+    ppi_plugin: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+    let idx = index.to_u64()
+    let removed = if is_sync {
+        if idx >= obj.sync_plugins.len() {
+            state.rts_objs.insert(id, move obj)
+            return E_INVALIDARG
+        }
+        let p = obj.sync_plugins[idx]
+        obj.sync_plugins = vec_remove_u64(obj.sync_plugins, idx)
+        p
+    } else {
+        if idx >= obj.async_plugins.len() {
+            state.rts_objs.insert(id, move obj)
+            return E_INVALIDARG
+        }
+        let p = obj.async_plugins[idx]
+        obj.async_plugins = vec_remove_u64(obj.async_plugins, idx)
+        p
+    }
+    state.rts_objs.insert(id, move obj)
+    if ppi_plugin != 0u64 && can_access(ppi_plugin, 8u64, true) {
+        // Transfer the retained ref directly (equivalent to AddRef + Release).
+        guest_wr_u64(ppi_plugin, removed)
+    } else {
+        com_call_release(mut state, removed)
+    }
+    S_OK
+}
+
+priv fn rts_remove_all_plugins(
+    mut state: Gaming1State,
+    this_va: u64,
+    is_sync: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+    let old = if is_sync {
+        std.mem.replace(mut obj.sync_plugins, [])
+    } else {
+        std.mem.replace(mut obj.async_plugins, [])
+    }
+    state.rts_objs.insert(id, move obj)
+    for i in 0u64..old.len() { com_call_release(mut state, old[i]) }
+    S_OK
+}
+
+priv fn rts_get_plugin(
+    mut state: Gaming1State,
+    this_va: u64,
+    is_sync: bool,
+    index: u32,
+    ppi_plugin: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppi_plugin == 0u64 { return E_POINTER }
+    write_null_out(ppi_plugin)
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
+    let idx = index.to_u64()
+    let p = if is_sync {
+        if idx >= obj.sync_plugins.len() { return E_INVALIDARG }
+        obj.sync_plugins[idx]
+    } else {
+        if idx >= obj.async_plugins.len() { return E_INVALIDARG }
+        obj.async_plugins[idx]
+    }
+    com_call_add_ref(mut state, p)
+    guest_wr_u64(ppi_plugin, p)
+    S_OK
+}
+
+priv fn rts_get_plugin_count(
+    state: Gaming1State,
+    this_va: u64,
+    is_sync: bool,
+    pc_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pc_out == 0u64 || !can_access(pc_out, 4u64, true) { return E_POINTER }
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
+    let n = if is_sync { obj.sync_plugins.len() } else { obj.async_plugins.len() }
+    guest_wr_u32(pc_out, low_u32(n))
+    S_OK
+}
+
+priv fn rts_get_all_tcids(
+    state: Gaming1State,
+    this_va: u64,
+    pc_count: u64,
+    pp_tcids: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pc_count == 0u64 || pp_tcids == 0u64 { return E_POINTER }
+    write_null_out(pp_tcids)
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
+    if !obj.enabled {
+        guest_wr_u32(pc_count, 0u32)
+        return S_OK
+    }
+    let buf = Gaming1Host.co_task_mem_alloc(4u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u32(buf, VIRTUAL_TABLET_CONTEXT_ID)
+    guest_wr_u32(pc_count, 1u32)
+    guest_wr_u64(pp_tcids, buf)
+    S_OK
+}
+
+priv fn rts_get_desired_packet_desc(
+    state: Gaming1State,
+    this_va: u64,
+    pc_props: u64,
+    pp_guids: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pc_props == 0u64 || pp_guids == 0u64 { return E_POINTER }
+    write_null_out(pp_guids)
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
+    let props = clone_guids(obj.desired_packet_props.view_of())
+    if props.is_empty() {
+        guest_wr_u32(pc_props, 0u32)
+        return S_OK
+    }
+    let buf = Gaming1Host.co_task_mem_alloc(props.len() * 16u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..props.len() { write_guid(buf + i * 16u64, props[i]) }
+    guest_wr_u32(pc_props, low_u32(props.len()))
+    guest_wr_u64(pp_guids, buf)
+    S_OK
+}
+
+priv fn rts_get_packet_desc_data(
+    state: Gaming1State,
+    this_va: u64,
+    pf_scale_x: u64,
+    pf_scale_y: u64,
+    pc_props: u64,
+    pp_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pc_props == 0u64 || pp_props == 0u64 { return E_POINTER }
+    write_null_out(pp_props)
+    if pf_scale_x != 0u64 && can_access(pf_scale_x, 4u64, true) { guest_wr_f32(pf_scale_x, 1.0f32) }
+    if pf_scale_y != 0u64 && can_access(pf_scale_y, 4u64, true) { guest_wr_f32(pf_scale_y, 1.0f32) }
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.get_view(id) else { return E_INVALIDARG }
+    let props = clone_guids(obj.desired_packet_props.view_of())
+    if props.is_empty() {
+        guest_wr_u32(pc_props, 0u32)
+        return S_OK
+    }
+    let buf = Gaming1Host.co_task_mem_alloc(props.len() * PACKET_PROPERTY_SIZE)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..props.len() {
+        let g = props[i]
+        let dst = buf + i * PACKET_PROPERTY_SIZE
+        write_guid(dst, g)
+        if g == GUID_PACKETPROPERTY_X || g == GUID_PACKETPROPERTY_Y {
+            guest_wr_i32(dst + 16u64, 0i32)
+            guest_wr_i32(dst + 20u64, 32_767i32)
+            guest_wr_u32(dst + 24u64, PROPERTY_UNITS_CENTIMETERS)
+            guest_wr_f32(dst + 28u64, 1000.0f32)
+        } else {
+            guest_wr_i32(dst + 16u64, 0i32)
+            guest_wr_i32(dst + 20u64, 1024i32)
+            guest_wr_u32(dst + 24u64, PROPERTY_UNITS_DEFAULT)
+            guest_wr_f32(dst + 28u64, 1.0f32)
+        }
+    }
+    guest_wr_u32(pc_props, low_u32(props.len()))
+    guest_wr_u64(pp_props, buf)
+    S_OK
+}
+
+priv fn rts_add_custom_data(
+    mut state: Gaming1State,
+    this_va: u64,
+    sq: u32,
+    p_guid: u64,
+    cb_data: u32,
+    pb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if p_guid == 0u64 || (cb_data > 0u32 && pb_data == 0u64) || cb_data > 0x7FFFu32 {
+        return E_INVALIDARG
+    }
+    if sq != STYLUS_QUEUE_SYNC && sq != STYLUS_QUEUE_ASYNC_IMMEDIATE && sq != STYLUS_QUEUE_ASYNC {
+        return E_INVALIDARG
+    }
+    let .Some(g) = read_guid_opt(p_guid) else { return E_INVALIDARG }
+    if cb_data > 0u32 && !can_access(pb_data, cb_data.to_u64(), false) { return E_INVALIDARG }
+    let data = if cb_data > 0u32 { guest_read_bytes(pb_data, cb_data.to_u64()) } else { [] }
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_RTS) else { return E_INVALIDARG }
+    let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+    obj.custom_queue.push(CustomStylusItem { queue: sq, guid: g, data: move data })
+    state.rts_objs.insert(id, move obj)
+    S_OK
+}
+
+priv fn dispatch_rts_tail(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        19u64 => {
+            if a.rdx == 0u64 { return E_POINTER }
+            write_null_out(a.rdx)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let child = match state.rts_objs.get_view(id) { .Some(o) => o.child_rts, .None => return E_INVALIDARG }
+            if child != 0u64 { com_call_add_ref(mut state, child); guest_wr_u64(a.rdx, child) }
+            S_OK
+        }
+        20u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            if a.rdx != 0u64 { com_call_add_ref(mut state, a.rdx) }
+            let .Some(obj) = state.rts_objs.remove(id) else {
+                if a.rdx != 0u64 { com_call_release(mut state, a.rdx) }
+                return E_INVALIDARG
+            }
+            let old = obj.child_rts
+            obj.child_rts = a.rdx
+            state.rts_objs.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            S_OK
+        }
+        21u64 => rts_add_custom_data(mut state, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))
+        22u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+            obj.custom_queue.clear()
+            state.rts_objs.insert(id, move obj)
+            S_OK
+        }
+        23u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+            obj.all_tablets_mode = true
+            obj.use_mouse_for_input = a.i32(1u64) != FALSE
+            let old = obj.single_tablet
+            obj.single_tablet = 0u64
+            state.rts_objs.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            S_OK
+        }
+        24u64 => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            com_call_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.rts_objs.remove(id) else {
+                com_call_release(mut state, a.rdx)
+                return E_INVALIDARG
+            }
+            obj.all_tablets_mode = false
+            let old = obj.single_tablet
+            obj.single_tablet = a.rdx
+            state.rts_objs.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            S_OK
+        }
+        25u64 => {
+            if a.rdx == 0u64 { return E_POINTER }
+            write_null_out(a.rdx)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let tab = match state.rts_objs.get_view(id) { .Some(o) => o.single_tablet, .None => return E_INVALIDARG }
+            if tab == 0u64 { return E_INVALIDARG }
+            com_call_add_ref(mut state, tab)
+            guest_wr_u64(a.rdx, tab)
+            S_OK
+        }
+        26u64 => {
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return E_POINTER }
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            guest_wr_u32(a.r8, VIRTUAL_TABLET_CONTEXT_ID)
+            S_OK
+        }
+        27u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            write_null_out(a.r8)
+            if a.u32(1u64) != VIRTUAL_TABLET_CONTEXT_ID { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let tab = match state.rts_objs.get_view(id) { .Some(o) => o.single_tablet, .None => return E_INVALIDARG }
+            if tab == 0u64 { return E_NOTIMPL }
+            com_call_add_ref(mut state, tab)
+            guest_wr_u64(a.r8, tab)
+            S_OK
+        }
+        28u64 => rts_get_all_tcids(state, a.rcx, a.rdx, a.r8)
+        29u64 => { write_null_out(a.rdx); E_NOTIMPL }
+        30u64 => { write_null_out(a.r8); E_NOTIMPL }
+        31u64 => {
+            let cnt = a.u32(1u64)
+            if cnt > 32u32 || (cnt > 0u32 && (a.r8 == 0u64 || !can_access(a.r8, cnt.to_u64() * 16u64, false))) {
+                return E_INVALIDARG
+            }
+            let props: Vec<Guid> = Vec.with_capacity(cnt.to_u64())
+            for i in 0u64..cnt.to_u64() {
+                props.push(read_guid_opt(a.r8 + i * 16u64) ?? GUID_ZERO)
+            }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return E_INVALIDARG }
+            let .Some(obj) = state.rts_objs.remove(id) else { return E_INVALIDARG }
+            obj.desired_packet_props = move props
+            state.rts_objs.insert(id, move obj)
+            S_OK
+        }
+        32u64 => rts_get_desired_packet_desc(state, a.rcx, a.rdx, a.r8)
+        33u64 => rts_get_packet_desc_data(state, a.rcx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dispatch_rts(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if slot >= 19u64 { return hr_ret(dispatch_rts_tail(mut state, slot, a)) }
+    match slot {
+        0u64 => hr_ret(rts_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => rts_add_ref(mut state, a.rcx).to_u64()
+        2u64 => rts_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if a.rdx == 0u64 || !can_access(a.rdx, 4u64, true) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let en = match state.rts_objs.get_view(id) { .Some(o) => o.enabled, .None => return hr_ret(E_INVALIDARG) }
+            guest_wr_i32(a.rdx, if en { TRUE } else { FALSE })
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.rts_objs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.enabled = a.i32(1u64) != FALSE
+            state.rts_objs.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 || !can_access(a.rdx, 8u64, true) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let h = match state.rts_objs.get_view(id) { .Some(o) => o.hwnd, .None => return hr_ret(E_INVALIDARG) }
+            guest_wr_u64(a.rdx, h)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.rts_objs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.hwnd = a.rdx
+            state.rts_objs.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, true) { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let rc = match state.rts_objs.get_view(id) { .Some(o) => o.input_rect, .None => return hr_ret(E_INVALIDARG) }
+            write_rect(a.rdx, rc)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, false) { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_RTS) else { return hr_ret(E_INVALIDARG) }
+            let rc = read_rect(a.rdx)
+            let .Some(obj) = state.rts_objs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.input_rect = rc
+            state.rts_objs.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        9u64 => hr_ret(rts_add_plugin(mut state, a.rcx, true, a.u32(1u64), a.r8))
+        10u64 => hr_ret(rts_remove_plugin(mut state, a.rcx, true, a.u32(1u64), a.r8))
+        11u64 => hr_ret(rts_remove_all_plugins(mut state, a.rcx, true))
+        12u64 => hr_ret(rts_get_plugin(mut state, a.rcx, true, a.u32(1u64), a.r8))
+        13u64 => hr_ret(rts_get_plugin_count(state, a.rcx, true, a.rdx))
+        14u64 => hr_ret(rts_add_plugin(mut state, a.rcx, false, a.u32(1u64), a.r8))
+        15u64 => hr_ret(rts_remove_plugin(mut state, a.rcx, false, a.u32(1u64), a.r8))
+        16u64 => hr_ret(rts_remove_all_plugins(mut state, a.rcx, false))
+        17u64 => hr_ret(rts_get_plugin(mut state, a.rcx, false, a.u32(1u64), a.r8))
+        18u64 => hr_ret(rts_get_plugin_count(state, a.rcx, false, a.rdx))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/directmanipulation.rs.
+// Adapted from Wine 11.23 dlls/directmanipulation/ and
+// include/directmanipulation.idl (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `directmanipulation.dll` part 2: `IDirectManipulationViewport2` (34 slots,
+/// incl. `ZoomToRect` XMM1..XMM3 + stack `f32`), `IDirectManipulationManager2`
+/// (11 slots), dual-interface `IDirectManipulationCompositor2` (8 slots) +
+/// `IDirectManipulationFrameInfoProvider` (4 slots).
+namespace win32_t3_gaming_1
+
+@derive(Copy, Eq, Show)
+priv struct DmEventHandler {
+    window: u64
+    handler: u64
+}
+
+priv struct DmViewportObj {
+    va: u64
+    refs: u32
+    status: u32
+    rect: Rect
+    viewport_transform: Mat3x2
+    display_transform: Mat3x2
+    options: u32
+    configurations: Set<u32>
+    active_configuration: u32
+    manual_gesture: u32
+    chaining: u32
+    input_mode: u32
+    update_mode: u32
+    contacts: Set<u32>
+    has_tag: bool
+    tag_obj: u64
+    tag_id: u32
+    event_handlers: Map<u32, DmEventHandler>
+    behaviors: Map<u32, u64>
+    extra_contents: Vec<u64>
+    primary: u64
+}
+
+priv fn create_dm_viewport(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_DM_VIEWPORT, id, VT_DM_VIEWPORT_BASE) else { return .None }
+    let obj = DmViewportObj {
+        va
+        refs: 1u32
+        status: DIRECTMANIPULATION_BUILDING
+        rect: Rect.default()
+        viewport_transform: mat3x2_identity()
+        display_transform: mat3x2_identity()
+        options: 0u32
+        configurations: Set.new()
+        active_configuration: 0u32
+        manual_gesture: 0u32
+        chaining: 0u32
+        input_mode: 0u32
+        update_mode: 0u32
+        contacts: Set.new()
+        has_tag: false
+        tag_obj: 0u64
+        tag_id: 0u32
+        event_handlers: Map.new()
+        behaviors: Map.new()
+        extra_contents: []
+        primary: 0u64
+    }
+    state.dm_viewports.insert(id, move obj)
+    inc_mod_live(mut state, MOD_DM)
+    .Some(va)
+}
+
+priv fn dm_vp_release(
+    mut state: Gaming1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_VIEWPORT) else { return 0u32 }
+    let .Some(obj) = state.dm_viewports.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let primary = obj.primary
+        if primary != 0u64 {
+            if lookup_obj_id(state, primary, KIND_DM_PRIMARY) is .Some(pid) {
+                if state.dm_primaries.remove(pid) is .Some(pobj) {
+                    pobj.viewport_va = 0u64
+                    state.dm_primaries.insert(pid, move pobj)
+                }
+            }
+        }
+        let rels: Vec<u64> = []
+        if obj.tag_obj != 0u64 { rels.push(obj.tag_obj) }
+        for h in obj.event_handlers.values_view() { rels.push(h.handler) }
+        for b in obj.behaviors.values_view() { rels.push(b) }
+        for c in obj.extra_contents.view_of() { rels.push(c) }
+        if primary != 0u64 { rels.push(primary) }
+        free_com_obj(mut state, obj.va)
+        dec_mod_live(mut state, MOD_DM)
+        for i in 0u64..rels.len() { com_call_release(mut state, rels[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dm_viewports.insert(id, move obj)
+    r
+}
+
+priv fn dm_vp_transition(
+    mut state: Gaming1State,
+    this_va: u64,
+    new_status: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+    let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+    let prev = obj.status
+    obj.status = new_status
+    if prev == new_status {
+        state.dm_viewports.insert(id, move obj)
+        return S_OK
+    }
+    let hs: Vec<u64> = []
+    for h in obj.event_handlers.values_view() { hs.push(h.handler) }
+    state.dm_viewports.insert(id, move obj)
+    for i in 0u64..hs.len() { com_call_add_ref(mut state, hs[i]) }
+    for i in 0u64..hs.len() {
+        let _ = com_call_slot3(mut state, hs[i], 3u64, this_va, new_status.to_u64(), prev.to_u64())
+        com_call_release(mut state, hs[i])
+    }
+    S_OK
+}
+
+priv fn dm_vp_zoom_to_rect(
+    mut state: Gaming1State,
+    this_va: u64,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+    if !f32_is_finite(left) || !f32_is_finite(top) || !f32_is_finite(right) || !f32_is_finite(bottom)
+        || right <= left || bottom <= top
+    {
+        return E_INVALIDARG
+    }
+    let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+    let vp_w = (obj.rect.right.to_i64() - obj.rect.left.to_i64()).to_f32()
+    let vp_h = (obj.rect.bottom.to_i64() - obj.rect.top.to_i64()).to_f32()
+    if vp_w > 0.0f32 && vp_h > 0.0f32 {
+        let sx = vp_w / (right - left)
+        let sy = vp_h / (bottom - top)
+        let s = if sx < sy { sx } else { sy }
+        obj.viewport_transform = Mat3x2 { m0: s, m1: 0.0f32, m2: 0.0f32, m3: s, m4: -left * s, m5: -top * s }
+    }
+    state.dm_viewports.insert(id, move obj)
+    S_OK
+}
+
+priv fn dispatch_dm_viewport_tail(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        17u64 => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            com_call_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.dm_viewports.remove(id) else {
+                com_call_release(mut state, a.rdx)
+                return E_INVALIDARG
+            }
+            obj.extra_contents.push(a.rdx)
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        18u64 => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let found_idx: Option<u64> = for i in 0u64..obj.extra_contents.len() {
+                if obj.extra_contents[i] == a.rdx { break .Some(i) }
+            } else {
+                .None
+            }
+            let removed = 0u64
+            if found_idx is .Some(idx) {
+                removed = obj.extra_contents[idx]
+                obj.extra_contents = vec_remove_u64(obj.extra_contents, idx)
+            }
+            state.dm_viewports.insert(id, move obj)
+            if removed != 0u64 { com_call_release(mut state, removed) }
+            S_OK
+        }
+        19u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            obj.options = a.u32(1u64)
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        20u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let _ = obj.configurations.insert(a.u32(1u64))
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        21u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let _ = obj.configurations.remove(a.u32(1u64))
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        22u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let cfg = a.u32(1u64)
+            let _ = obj.configurations.insert(cfg)
+            obj.active_configuration = cfg
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        23u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            obj.manual_gesture = a.u32(1u64)
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        24u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            obj.chaining = a.u32(1u64)
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        25u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            if a.r9 == 0u64 || !can_access(a.r9, 4u64, true) { return E_POINTER }
+            com_call_add_ref(mut state, a.r8)
+            let cookie = next_dm_cookie(mut state)
+            let .Some(obj) = state.dm_viewports.remove(id) else {
+                com_call_release(mut state, a.r8)
+                return E_INVALIDARG
+            }
+            obj.event_handlers.insert(cookie, DmEventHandler { window: a.rdx, handler: a.r8 })
+            state.dm_viewports.insert(id, move obj)
+            guest_wr_u32(a.r9, cookie)
+            S_OK
+        }
+        26u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let cookie = a.u32(1u64)
+            if cookie == 0u32 { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let rem = obj.event_handlers.remove(cookie)
+            state.dm_viewports.insert(id, move obj)
+            if rem is .Some(h) { com_call_release(mut state, h.handler); S_OK } else { E_INVALIDARG }
+        }
+        27u64 => {
+            let mode = a.u32(1u64)
+            if mode > 1u32 { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            obj.input_mode = mode
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        28u64 => {
+            let mode = a.u32(1u64)
+            if mode > 1u32 { return E_INVALIDARG }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            obj.update_mode = mode
+            state.dm_viewports.insert(id, move obj)
+            S_OK
+        }
+        29u64 => dm_vp_transition(mut state, a.rcx, DIRECTMANIPULATION_READY)
+        30u64 => {
+            let hr = dm_vp_transition(mut state, a.rcx, DIRECTMANIPULATION_DISABLED)
+            if hr != S_OK { return hr }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return S_OK }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return S_OK }
+            obj.contacts.clear()
+            let rels: Vec<u64> = []
+            for h in obj.event_handlers.values_view() { rels.push(h.handler) }
+            for b in obj.behaviors.values_view() { rels.push(b) }
+            for c in obj.extra_contents.view_of() { rels.push(c) }
+            obj.event_handlers.clear()
+            obj.behaviors.clear()
+            obj.extra_contents.clear()
+            state.dm_viewports.insert(id, move obj)
+            for i in 0u64..rels.len() { com_call_release(mut state, rels[i]) }
+            S_OK
+        }
+        31u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return E_POINTER }
+            com_call_add_ref(mut state, a.rdx)
+            let cookie = next_dm_cookie(mut state)
+            let .Some(obj) = state.dm_viewports.remove(id) else {
+                com_call_release(mut state, a.rdx)
+                return E_INVALIDARG
+            }
+            obj.behaviors.insert(cookie, a.rdx)
+            state.dm_viewports.insert(id, move obj)
+            guest_wr_u32(a.r8, cookie)
+            S_OK
+        }
+        32u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let cookie = a.u32(1u64)
+            if cookie == 0u32 { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let rem = obj.behaviors.remove(cookie)
+            state.dm_viewports.insert(id, move obj)
+            if rem is .Some(b) { com_call_release(mut state, b); S_OK } else { E_INVALIDARG }
+        }
+        33u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return E_INVALIDARG }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return E_INVALIDARG }
+            let rels: Vec<u64> = []
+            for b in obj.behaviors.values_view() { rels.push(b) }
+            obj.behaviors.clear()
+            state.dm_viewports.insert(id, move obj)
+            for i in 0u64..rels.len() { com_call_release(mut state, rels[i]) }
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dispatch_dm_viewport(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if slot >= 17u64 { return hr_ret(dispatch_dm_viewport_tail(mut state, slot, a)) }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDM_VIEWPORT && iid != IID_IDM_VIEWPORT2 {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let va = obj.va
+            state.dm_viewports.insert(id, move obj)
+            guest_wr_u64(a.r8, va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return 0u64 }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.dm_viewports.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => dm_vp_release(mut state, a.rcx).to_u64()
+        3u64 => hr_ret(dm_vp_transition(mut state, a.rcx, DIRECTMANIPULATION_READY))
+        4u64 => hr_ret(dm_vp_transition(mut state, a.rcx, DIRECTMANIPULATION_DISABLED))
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let _ = obj.contacts.insert(a.u32(1u64))
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let _ = obj.contacts.remove(a.u32(1u64))
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.contacts.clear()
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 4u64, true) { return hr_ret(E_POINTER) }
+            let st = match state.dm_viewports.get_view(id) { .Some(o) => o.status, .None => return hr_ret(E_INVALIDARG) }
+            guest_wr_u32(a.rdx, st)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if a.r8 != 0u64 { write_null_out(a.r8) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let (has, raw, tid) = match state.dm_viewports.get_view(id) {
+                .Some(o) => (o.has_tag, o.tag_obj, o.tag_id)
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            if !has { return hr_ret(E_FAIL) }
+            if a.r9 != 0u64 && can_access(a.r9, 4u64, true) { guest_wr_u32(a.r9, tid) }
+            if a.r8 != 0u64 && raw != 0u64 {
+                return hr_ret(com_call_qi(mut state, raw, a.rdx, a.r8))
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { com_call_add_ref(mut state, a.rdx) }
+            let .Some(obj) = state.dm_viewports.remove(id) else {
+                if a.rdx != 0u64 { com_call_release(mut state, a.rdx) }
+                return hr_ret(E_INVALIDARG)
+            }
+            let old = obj.tag_obj
+            obj.has_tag = true
+            obj.tag_obj = a.rdx
+            obj.tag_id = a.u32(2u64)
+            state.dm_viewports.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, true) { return hr_ret(E_POINTER) }
+            let r = match state.dm_viewports.get_view(id) { .Some(o) => o.rect, .None => return hr_ret(E_INVALIDARG) }
+            write_rect(a.rdx, r)
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, false) { return hr_ret(E_POINTER) }
+            let r = read_rect(a.rdx)
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.rect = r
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            // ZoomToRect(this, l [XMM1], t [XMM2], r [XMM3], b [rsp+0x20], animate [rsp+0x28])
+            hr_ret(dm_vp_zoom_to_rect(mut state, a.rcx, a.f32(1u64), a.f32(2u64), a.f32(3u64), a.f32(4u64)))
+        }
+        14u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let m = match read_matrix6(a.rdx, a.u32(2u64)) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.viewport_transform = m
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        15u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let m = match read_matrix6(a.rdx, a.u32(2u64)) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.display_transform = m
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_VIEWPORT) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_viewports.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let prim = obj.primary
+            if prim == 0u64 {
+                let .Some(p) = create_dm_primary(mut state, obj.va) else {
+                    state.dm_viewports.insert(id, move obj)
+                    return hr_ret(E_OUTOFMEMORY)
+                }
+                prim = p
+                obj.primary = p
+            }
+            state.dm_viewports.insert(id, move obj)
+            hr_ret(com_call_qi(mut state, prim, a.rdx, a.r8))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDirectManipulationManager2 (11 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DmHitTestTarget {
+    hittest: u64
+    hit_type: u32
+}
+
+priv struct DmManagerObj {
+    va: u64
+    refs: u32
+    update_manager: u64
+    active_windows: Set<u64>
+    hit_test_targets: Map<u64, DmHitTestTarget>
+}
+
+priv fn create_dm_manager(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_DM_MANAGER, id, VT_DM_MANAGER_BASE) else { return .None }
+    state.dm_managers.insert(id, DmManagerObj {
+        va
+        refs: 1u32
+        update_manager: 0u64
+        active_windows: Set.new()
+        hit_test_targets: Map.new()
+    })
+    inc_mod_live(mut state, MOD_DM)
+    .Some(va)
+}
+
+priv fn dispatch_dm_manager(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDM_MANAGER && iid != IID_IDM_MANAGER2 {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(obj) = state.dm_managers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let va = obj.va
+            state.dm_managers.insert(id, move obj)
+            guest_wr_u64(a.r8, va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return 0u64 }
+            let .Some(obj) = state.dm_managers.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.dm_managers.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return 0u64 }
+            let .Some(obj) = state.dm_managers.remove(id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                let um = obj.update_manager
+                free_com_obj(mut state, obj.va)
+                dec_mod_live(mut state, MOD_DM)
+                if um != 0u64 { com_call_release(mut state, um) }
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.dm_managers.insert(id, move obj)
+            r.to_u64()
+        }
+        3u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_managers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let _ = obj.active_windows.insert(a.rdx)
+            state.dm_managers.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_managers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let _ = obj.active_windows.remove(a.rdx)
+            state.dm_managers.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_managers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            obj.hit_test_targets.insert(a.rdx, DmHitTestTarget { hittest: a.r8, hit_type: a.u32(3u64) })
+            state.dm_managers.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if lookup_obj_id(state, a.rcx, KIND_DM_MANAGER).is_none() { return hr_ret(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(E_POINTER) }
+            guest_wr_i32(a.r8, FALSE)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_MANAGER) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDM_UPDATE_MANAGER { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.dm_managers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let um = obj.update_manager
+            if um == 0u64 {
+                let .Some(u) = create_dm_update_mgr(mut state) else {
+                    state.dm_managers.insert(id, move obj)
+                    return hr_ret(E_OUTOFMEMORY)
+                }
+                um = u
+                obj.update_manager = u
+            }
+            state.dm_managers.insert(id, move obj)
+            com_call_add_ref(mut state, um)
+            guest_wr_u64(a.r8, um)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let out_va = a.arg(4u64)
+            if out_va == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(out_va)
+            if lookup_obj_id(state, a.rcx, KIND_DM_MANAGER).is_none() { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.r9) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDM_VIEWPORT && iid != IID_IDM_VIEWPORT2 {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(vp) = create_dm_viewport(mut state) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(out_va, vp)
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            write_null_out(a.arg(4u64))
+            if lookup_obj_id(state, a.rcx, KIND_DM_MANAGER).is_none() { hr_ret(E_INVALIDARG) } else { hr_ret(E_NOTIMPL) }
+        }
+        10u64 => {
+            write_null_out(a.r9)
+            if lookup_obj_id(state, a.rcx, KIND_DM_MANAGER).is_none() { hr_ret(E_INVALIDARG) } else { hr_ret(E_NOTIMPL) }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DCompManipulationCompositor (Compositor2 + FrameInfoProvider)
+// ---------------------------------------------------------------------------
+
+priv struct DmCompositorObj {
+    base_va: u64
+    refs: u32
+    update_manager: u64
+    contents: Vec<u64>
+}
+
+priv fn create_dm_compositor(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(base_va) = alloc_dual_com_obj(
+        mut state,
+        KIND_DM_COMPOSITOR,
+        KIND_DM_PROVIDER,
+        id,
+        VT_DM_COMPOSITOR_BASE,
+        VT_DM_PROVIDER_BASE,
+    ) else { return .None }
+    state.dm_compositors.insert(id, DmCompositorObj {
+        base_va
+        refs: 1u32
+        update_manager: 0u64
+        contents: []
+    })
+    inc_mod_live(mut state, MOD_DM)
+    .Some(base_va)
+}
+
+priv fn dm_comp_qi(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(obj) = state.dm_compositors.remove(id) else { return E_INVALIDARG }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IDM_COMPOSITOR || iid == IID_IDM_COMPOSITOR2 {
+        obj.base_va
+    } else if iid == IID_IDM_FRAME_INFO_PROVIDER {
+        obj.base_va + 8u64
+    } else {
+        state.dm_compositors.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.dm_compositors.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn dm_comp_add_ref(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dm_compositors.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.dm_compositors.insert(id, move obj)
+    r
+}
+
+priv fn dm_comp_release(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dm_compositors.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let um = obj.update_manager
+        let cs = clone_u64s(obj.contents.view_of())
+        free_dual_com_obj(mut state, obj.base_va)
+        dec_mod_live(mut state, MOD_DM)
+        if um != 0u64 { com_call_release(mut state, um) }
+        for i in 0u64..cs.len() { com_call_release(mut state, cs[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dm_compositors.insert(id, move obj)
+    r
+}
+
+priv fn dispatch_dm_compositor(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dm_comp_qi(mut state, a.rcx, KIND_DM_COMPOSITOR, a.rdx, a.r8))
+        1u64 => dm_comp_add_ref(mut state, a.rcx, KIND_DM_COMPOSITOR).to_u64()
+        2u64 => dm_comp_release(mut state, a.rcx, KIND_DM_COMPOSITOR).to_u64()
+        3u64 | 7u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_COMPOSITOR) else { return hr_ret(E_INVALIDARG) }
+            com_call_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.dm_compositors.remove(id) else {
+                com_call_release(mut state, a.rdx)
+                return hr_ret(E_INVALIDARG)
+            }
+            obj.contents.push(a.rdx)
+            state.dm_compositors.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_COMPOSITOR) else { return hr_ret(E_INVALIDARG) }
+            let .Some(obj) = state.dm_compositors.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let found_idx: Option<u64> = for i in 0u64..obj.contents.len() {
+                if obj.contents[i] == a.rdx { break .Some(i) }
+            } else {
+                .None
+            }
+            let rem = 0u64
+            if found_idx is .Some(idx) {
+                rem = obj.contents[idx]
+                obj.contents = vec_remove_u64(obj.contents, idx)
+            }
+            state.dm_compositors.insert(id, move obj)
+            if rem != 0u64 { com_call_release(mut state, rem) }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DM_COMPOSITOR) else { return hr_ret(E_INVALIDARG) }
+            com_call_add_ref(mut state, a.rdx)
+            let .Some(obj) = state.dm_compositors.remove(id) else {
+                com_call_release(mut state, a.rdx)
+                return hr_ret(E_INVALIDARG)
+            }
+            let old = obj.update_manager
+            obj.update_manager = a.rdx
+            state.dm_compositors.insert(id, move obj)
+            if old != 0u64 { com_call_release(mut state, old) }
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if lookup_obj_id(state, a.rcx, KIND_DM_COMPOSITOR).is_none() { hr_ret(E_INVALIDARG) } else { hr_ret(S_OK) }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dm_provider(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dm_comp_qi(mut state, a.rcx, KIND_DM_PROVIDER, a.rdx, a.r8))
+        1u64 => dm_comp_add_ref(mut state, a.rcx, KIND_DM_PROVIDER).to_u64()
+        2u64 => dm_comp_release(mut state, a.rcx, KIND_DM_PROVIDER).to_u64()
+        3u64 => {
+            if lookup_obj_id(state, a.rcx, KIND_DM_PROVIDER).is_none() { return hr_ret(E_INVALIDARG) }
+            let seq = state.dm_frame_seq
+            state.dm_frame_seq = sat_add64(seq, 1u64)
+            let t = sat_mul64(seq, 16_666_667u64)
+            if a.rdx != 0u64 && can_access(a.rdx, 8u64, true) { guest_wr_u64(a.rdx, t) }
+            if a.r8 != 0u64 && can_access(a.r8, 8u64, true) { guest_wr_u64(a.r8, sat_add64(t, 4_000_000u64)) }
+            if a.r9 != 0u64 && can_access(a.r9, 8u64, true) { guest_wr_u64(a.r9, sat_add64(t, 8_000_000u64)) }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn create_dm_instance(
+    mut state: Gaming1State,
+    class_id: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let va = if class_id == CLS_DM_MANAGER {
+        let .Some(v) = create_dm_manager(mut state) else { return E_OUTOFMEMORY }
+        v
+    } else {
+        let .Some(v) = create_dm_compositor(mut state) else { return E_OUTOFMEMORY }
+        v
+    }
+    let hr = com_call_qi(mut state, va, riid, ppv)
+    com_call_release(mut state, va)
+    hr
+}

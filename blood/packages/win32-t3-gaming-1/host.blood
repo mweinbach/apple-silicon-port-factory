@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{directmanipulation,dpnet,dpnhpast,
+// dpwsockx,gameux,hid,rtscom,xinput1_4}.rs. Adapted from Wine 11.23/12.0-rc2
+// (LGPL-2.1-or-later). Copyright 2006 Kevin Koltzau, 2008 Andrew Fenn,
+// 2015-2018 Aric Stewart, 2021 Rémi Bernon, 2025 Brendan Shanks for
+// CodeWeavers, and the Wine project authors.
+
+/// Decoupled host hook service (`Gaming1Host`) and DTOs connecting
+/// `win32_t3_gaming_1` to `port-runner`, `win32_input`, `win32_ole32`,
+/// `win32_kernel32`, and guest callback execution without FFI, capabilities,
+/// or dependency cycles.
+///
+/// The default `Gaming1Host.Unavailable` layer fails closed for every external
+/// operation (never fabricating allocations, GUIDs, controllers, or HID
+/// descriptors).
+namespace win32_t3_gaming_1
+
+/// `XINPUT_GAMEPAD` snapshot (12 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputGamepad {
+    pub buttons: u16 = 0u16
+    pub left_trigger: u8 = 0u8
+    pub right_trigger: u8 = 0u8
+    pub thumb_lx: i16 = 0i16
+    pub thumb_ly: i16 = 0i16
+    pub thumb_rx: i16 = 0i16
+    pub thumb_ry: i16 = 0i16
+}
+
+/// Snapshot of a connected XInput user slot (`0..4`) for `XInputGetStateEx`.
+/// Preserves `XINPUT_GAMEPAD_GUIDE` (`0x0400`).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputSlotInfo {
+    pub packet_number: u32 = 0u32
+    pub gamepad: XInputGamepad
+}
+
+/// Snapshot of a connected XInput user slot for `XInputGetCapabilitiesEx`.
+@derive(Copy, Default, Eq, Show)
+pub struct XInputCapsExInfo {
+    pub dev_type: u8 = 1u8
+    pub sub_type: u8 = 1u8
+    pub flags: u16 = 0u16
+    pub gamepad: XInputGamepad
+    pub vib_left: u16 = 0u16
+    pub vib_right: u16 = 0u16
+    pub vendor_id: u16 = 0x045Eu16
+    pub product_id: u16 = 0x028Eu16
+    pub version_number: u16 = 0u16
+}
+
+/// Connection state of a Win32 HID device handle.
+@derive(Copy, Eq, Show)
+pub enum HidHandleKind {
+    Invalid
+    Connected
+    Disconnected
+}
+
+/// Identity and connection status of a Win32 HID handle.
+/// `unique_id` distinguishes distinct open file objects across handle reuse so
+/// `HidD_GetConfiguration` / `HidD_SetConfiguration` cookies cannot alias.
+@derive(Copy, Eq, Show)
+pub struct HidHandleInfo {
+    pub kind: HidHandleKind
+    pub unique_id: u64
+}
+
+/// Optional host hooks connecting `win32_t3_gaming_1` to sibling subsystems.
+pub service Gaming1Host default Gaming1Host.Unavailable {
+    /// Return `.Some(bad_va)` if `[addr, addr + len)` contains an inaccessible
+    /// byte for read (`!write`) or write (`write`), or `.None` if fully
+    /// accessible (or if the host does not enforce an address map).
+    fn probe_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64>
+
+    /// Invoke a Win64 guest function pointer `fn_va` with up to 8 integer/pointer
+    /// arguments. Returns `.None` when guest callback execution is unavailable.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    /// Allocate `bytes` from the COM task allocator (`ole32!CoTaskMemAlloc`).
+    /// Returns `0` on failure / when unavailable.
+    fn co_task_mem_alloc(bytes: u64) -> u64
+
+    /// Free a pointer returned by `co_task_mem_alloc` (`ole32!CoTaskMemFree`).
+    fn co_task_mem_free(ptr: u64)
+
+    /// Generate a fresh 128-bit GUID in Windows little-endian wire layout.
+    /// Returns `.None` when unavailable (callers fail closed).
+    fn new_guid() -> Option<[u8; 16]>
+
+    /// Opt out of `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH` notifications for
+    /// `instance` (called by `xinput*.dll!DllMain` on `DLL_PROCESS_ATTACH`).
+    fn disable_thread_library_calls(instance: u64)
+
+    /// Poll a connected XInput slot (`0..4`) with `XINPUT_GAMEPAD_GUIDE` intact.
+    /// Returns `.None` when disconnected or unavailable.
+    fn xinput_get_state_ex(user_index: u32) -> Option<XInputSlotInfo>
+
+    /// Query extended capabilities for a connected XInput slot (`0..4`).
+    /// Returns `.None` when disconnected or unavailable.
+    fn xinput_get_capabilities_ex(user_index: u32) -> Option<XInputCapsExInfo>
+
+    /// Inspect whether `handle` is a live HID file handle and its connection state.
+    fn hid_handle_info(handle: u64) -> HidHandleInfo
+
+    /// Flush all queued unread input reports on HID handle `handle`.
+    /// Returns `true` on success, `false` if invalid/unavailable.
+    fn hid_flush_queue(handle: u64) -> bool
+
+    /// Return the configured input report ring size (`2..=512`) for `handle`.
+    fn hid_get_num_input_buffers(handle: u64) -> Option<u32>
+
+    /// Update the input report ring size (`2..=512`, already range-checked) for
+    /// `handle`, discarding oldest queued entries beyond `count`.
+    fn hid_set_num_input_buffers(handle: u64, count: u32) -> bool
+
+    /// Resolve a USB string descriptor by 1-based `index` (`1..=255`) for `handle`.
+    fn hid_get_indexed_string(handle: u64, index: u8) -> Option<str>
+
+    /// Fetch the optional HID physical descriptor (at most `capacity` bytes).
+    /// Returns `.Err(win32_error)` on failure (default `ERROR_NOT_SUPPORTED`).
+    fn hid_get_physical_descriptor(handle: u64, capacity: u32) -> Result<Vec<u8>, u32>
+
+    /// Fetch the optional opaque MS OS 1.0 Genre descriptor.
+    /// Returns `.Err(win32_error)` on failure (default `ERROR_NOT_SUPPORTED`).
+    fn hid_get_ms_genre_descriptor(handle: u64, capacity: u32) -> Result<Vec<u8>, u32>
+
+    /// Resolve an opaque `PHIDP_PREPARSED_DATA` handle (e.g. `win32_input`'s
+    /// `'P'`-tagged handle) to its raw USB HID report descriptor bytes.
+    fn hid_preparsed_descriptor(pp: u64) -> Option<Vec<u8>>
+
+    /// Return `true` iff the host tracks flat `"HidP RAW"` `RIDI_PREPARSEDDATA`
+    /// tokens (prevents dereferencing opaque handles when no raw map exists).
+    fn hid_has_raw_preparsed() -> bool
+
+    /// Resolve an 8-byte `"HidP RAW"` token to its raw USB HID report descriptor.
+    fn hid_raw_preparsed_descriptor(token: u64) -> Option<Vec<u8>>
+}
+
+/// Fail-closed default `Gaming1Host` layer used by `dispatch_va`.
+pub layer Gaming1Host.Unavailable: Gaming1Host {
+    fn probe_inaccessible(_addr: u64, _len: u64, _write: bool) -> Option<u64> { .None }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) {}
+    fn new_guid() -> Option<[u8; 16]> { .None }
+    fn disable_thread_library_calls(_instance: u64) {}
+    fn xinput_get_state_ex(_user_index: u32) -> Option<XInputSlotInfo> { .None }
+    fn xinput_get_capabilities_ex(_user_index: u32) -> Option<XInputCapsExInfo> { .None }
+    fn hid_handle_info(_handle: u64) -> HidHandleInfo {
+        HidHandleInfo { kind: .Invalid, unique_id: 0u64 }
+    }
+    fn hid_flush_queue(_handle: u64) -> bool { false }
+    fn hid_get_num_input_buffers(_handle: u64) -> Option<u32> { .None }
+    fn hid_set_num_input_buffers(_handle: u64, _count: u32) -> bool { false }
+    fn hid_get_indexed_string(_handle: u64, _index: u8) -> Option<str> { .None }
+    fn hid_get_physical_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn hid_get_ms_genre_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn hid_preparsed_descriptor(_pp: u64) -> Option<Vec<u8>> { .None }
+    fn hid_has_raw_preparsed() -> bool { false }
+    fn hid_raw_preparsed_descriptor(_token: u64) -> Option<Vec<u8>> { .None }
+}

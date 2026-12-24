@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{directmanipulation,dpnaddr,dpnet,
+// dpnhupnp,dpnhpast,dpnlobby,dpwsockx,gameux,hid,rtscom,xinput1_3,xinput1_4,
+// xinputuap}.rs. Adapted from Wine 11.23/12.0-rc2 dlls/* and include/{dplay8,
+// dpaddr,dplobby8,dpnathlp,wine/dplaysp,xinput}.h, include/{directmanipulation,
+// gameux,rtscom}.idl (LGPL-2.1-or-later). Copyright 2006 Kevin Koltzau,
+// 2008 Andrew Fenn, 2015-2018 Aric Stewart, 2021 Rémi Bernon,
+// 2025 Brendan Shanks for CodeWeavers, and the Wine project authors.
+
+/// Public ABI constants, dispatch-band bounds, canonical DLL keys, status codes,
+/// COM CLSIDs/IIDs, synthetic vtable/callback slot bases, and uniform contract
+/// value types (`Guid`, `DataExport`, `StateError`, `RegisterError`,
+/// `RegisterStats`, `Win64Args`) for `win32_t3_gaming_1` (Wave W5 slot `0x9C`).
+namespace win32_t3_gaming_1
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Canonical lowercase DLL keys (verified against `port_manifest.dll_map` and
+// `db/win32_apis.tsv`; none of these 12 DLLs are remapped by `canonical_dll`).
+// ---------------------------------------------------------------------------
+
+pub const DLL_DIRECTMANIPULATION: str = "directmanipulation.dll"
+pub const DLL_DPNADDR: str = "dpnaddr.dll"
+pub const DLL_DPNET: str = "dpnet.dll"
+pub const DLL_DPNHUPNP: str = "dpnhupnp.dll"
+pub const DLL_DPNLOBBY: str = "dpnlobby.dll"
+pub const DLL_DPWSOCKX: str = "dpwsockx.dll"
+pub const DLL_GAMEUX: str = "gameux.dll"
+pub const DLL_HID: str = "hid.dll"
+pub const DLL_RTSCOM: str = "rtscom.dll"
+pub const DLL_XINPUT1_3: str = "xinput1_3.dll"
+pub const DLL_XINPUT1_4: str = "xinput1_4.dll"
+pub const DLL_XINPUTUAP: str = "xinputuap.dll"
+
+/// Built-in DLL names owned by this slice not yet in `port_runner`'s
+/// `BUILTIN_DLL_NAMES` (the other 4 — `hid.dll`, `xinput1_3.dll`,
+/// `xinput1_4.dll`, `xinputuap.dll` — are already registered there).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 8] = [
+    "directmanipulation.dll"
+    "dpnaddr.dll"
+    "dpnet.dll"
+    "dpnhupnp.dll"
+    "dpnlobby.dll"
+    "dpwsockx.dll"
+    "gameux.dll"
+    "rtscom.dll"
+]
+
+// ---------------------------------------------------------------------------
+// Reserved Wave W5 slot `0x9C` dispatch band (16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Reserved synthetic dispatch VA base (slot `0x9C`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9C00_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x9C` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_9D00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` exports owned by this slice (`0..62`).
+pub const EXPORT_COUNT: u64 = 62u64
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of owned fixed PE32+ ordinals across the 62 local `.FnPtr` exports
+/// (`3` dpwsockx + `1` gameux + `2` xinput1_3 + `3` xinput1_4 + `1` xinputuap).
+pub const OWNED_FIXED_ORDINAL_COUNT: u64 = 10u64
+/// Number of companion fixed-ordinal entries for the 21 `win32_input`-owned
+/// named XInput exports across `xinput1_3`, `xinput1_4`, and `xinputuap`.
+pub const COMPANION_XINPUT_ORDINAL_COUNT: u64 = 21u64
+
+/// Exclusive upper bound of primary local `.FnPtr` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting slot index for synthetic COM vtable and SP callback tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+/// Starting VA of synthetic COM vtable and SP callback tokens.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Contiguous synthetic vtable / callback slot bases (`0..VTABLE_SLOT_COUNT`, 345 total).
+pub const VT_CLASS_FACTORY_BASE: u64 = 0u64      // IClassFactory (5)
+pub const VT_DPNH_BASE: u64 = 5u64               // IDirectPlayNATHelp (13)
+pub const VT_DP8_ADDR_BASE: u64 = 18u64          // IDirectPlay8Address (22)
+pub const VT_DP8_ADDR_IP_BASE: u64 = 40u64       // IDirectPlay8AddressIP (9)
+pub const VT_DP8_PEER_BASE: u64 = 49u64          // IDirectPlay8Peer (37)
+pub const VT_DP8_CLIENT_BASE: u64 = 86u64        // IDirectPlay8Client (22)
+pub const VT_DP8_SERVER_BASE: u64 = 108u64       // IDirectPlay8Server (34)
+pub const VT_DP8_LOBBIED_APP_BASE: u64 = 142u64  // IDirectPlay8LobbiedApplication (12)
+pub const VT_DP8_LOBBY_CLIENT_BASE: u64 = 154u64 // IDirectPlay8LobbyClient (11)
+pub const VT_DP8_THREADPOOL_BASE: u64 = 165u64   // IDirectPlay8ThreadPool (8)
+pub const VT_GAME_EXPLORER_BASE: u64 = 173u64    // IGameExplorer (7)
+pub const VT_GAME_EXPLORER2_BASE: u64 = 180u64   // IGameExplorer2 (6)
+pub const VT_GAME_STATS_BASE: u64 = 186u64       // IGameStatistics (15)
+pub const VT_GAME_STATS_MGR_BASE: u64 = 201u64   // IGameStatisticsMgr (5)
+pub const VT_RTS_BASE: u64 = 206u64              // IRealTimeStylus (34)
+pub const VT_DM_UPDATE_MGR_BASE: u64 = 240u64    // IDirectManipulationUpdateManager (6)
+pub const VT_DM_PRIMARY_BASE: u64 = 246u64       // IDirectManipulationPrimaryContent (12)
+pub const VT_DM_CONTENT_BASE: u64 = 258u64       // IDirectManipulationContent (11)
+pub const VT_DM_VIEWPORT_BASE: u64 = 269u64      // IDirectManipulationViewport2 (34)
+pub const VT_DM_MANAGER_BASE: u64 = 303u64       // IDirectManipulationManager2 (11)
+pub const VT_DM_COMPOSITOR_BASE: u64 = 314u64    // IDirectManipulationCompositor2 (8)
+pub const VT_DM_PROVIDER_BASE: u64 = 322u64      // IDirectManipulationFrameInfoProvider (4)
+pub const VT_DPWS_CB_BASE: u64 = 326u64          // dpwsockx DPSP_SPCALLBACKS (19)
+
+/// Total synthetic COM vtable + SP callback slots.
+pub const VTABLE_SLOT_COUNT: u64 = 345u64
+/// Exclusive upper bound token index across exports and vtable/callback slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of all active synthetic dispatch tokens in slot `0x9C`.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of synthetic COM vtable/callback tokens.
+pub const VTABLE_END: u64 = DISPATCH_END
+
+/// Minimum byte count reserved on the sealed `PROT_READ` static vtable page (`345 * 8`).
+priv const STATIC_PAGE_MIN_BYTES: u64 = VTABLE_SLOT_COUNT * 8u64
+
+/// The 4 `directmanipulation.dll` COM vtable tokens taking Win64 `f32` XMM
+/// arguments (zero top-level exports take XMM; zero entry points return XMM):
+/// - `SetSnapInterval(this, motion: u32, interval: f32 [XMM2], offset: f32 [XMM3])`
+/// - `SetSnapCoordinate(this, motion: u32, coord: u32, origin: f32 [XMM3])`
+/// - `SetZoomBoundaries(this, min: f32 [XMM1], max: f32 [XMM2])`
+/// - `ZoomToRect(this, l: f32 [XMM1], t: f32 [XMM2], r: f32 [XMM3], b: f32 [rsp+0x20], anim: BOOL [rsp+0x28])`
+pub const VA_DM_PRIMARY_SET_SNAP_INTERVAL: u64 = VTABLE_BASE + ((VT_DM_PRIMARY_BASE + 3u64) * DISPATCH_STRIDE)
+pub const VA_DM_PRIMARY_SET_SNAP_COORDINATE: u64 = VTABLE_BASE + ((VT_DM_PRIMARY_BASE + 6u64) * DISPATCH_STRIDE)
+pub const VA_DM_PRIMARY_SET_ZOOM_BOUNDARIES: u64 = VTABLE_BASE + ((VT_DM_PRIMARY_BASE + 7u64) * DISPATCH_STRIDE)
+pub const VA_DM_VIEWPORT_ZOOM_TO_RECT: u64 = VTABLE_BASE + ((VT_DM_VIEWPORT_BASE + 13u64) * DISPATCH_STRIDE)
+
+// Dense `u32` internal COM object face discriminants (zero top-byte tag constants).
+priv const KIND_CLASS_FACTORY: u32 = 1u32
+priv const KIND_DPNH: u32 = 2u32
+priv const KIND_DP8_ADDR: u32 = 3u32
+priv const KIND_DP8_ADDR_IP: u32 = 4u32
+priv const KIND_DP8_PEER: u32 = 5u32
+priv const KIND_DP8_CLIENT: u32 = 6u32
+priv const KIND_DP8_SERVER: u32 = 7u32
+priv const KIND_DP8_LOBBIED_APP: u32 = 8u32
+priv const KIND_DP8_LOBBY_CLIENT: u32 = 9u32
+priv const KIND_DP8_THREADPOOL: u32 = 10u32
+priv const KIND_GAME_EXPLORER_1: u32 = 11u32
+priv const KIND_GAME_EXPLORER_2: u32 = 12u32
+priv const KIND_GAME_STATS: u32 = 13u32
+priv const KIND_GAME_STATS_MGR: u32 = 14u32
+priv const KIND_RTS: u32 = 15u32
+priv const KIND_DM_UPDATE_MGR: u32 = 16u32
+priv const KIND_DM_PRIMARY: u32 = 17u32
+priv const KIND_DM_CONTENT: u32 = 18u32
+priv const KIND_DM_VIEWPORT: u32 = 19u32
+priv const KIND_DM_MANAGER: u32 = 20u32
+priv const KIND_DM_COMPOSITOR: u32 = 21u32
+priv const KIND_DM_PROVIDER: u32 = 22u32
+
+// Class-factory module identifiers for per-DLL `DllCanUnloadNow` lock/object tracking.
+priv const MOD_DPNH: u32 = 1u32
+priv const MOD_DPNET: u32 = 2u32
+priv const MOD_GAMEUX: u32 = 3u32
+priv const MOD_RTS: u32 = 4u32
+priv const MOD_DM: u32 = 5u32
+
+// Class-factory concrete class identifiers.
+priv const CLS_DPNH_UPNP: u32 = 1u32
+priv const CLS_DP8_PEER: u32 = 2u32
+priv const CLS_DP8_CLIENT: u32 = 3u32
+priv const CLS_DP8_SERVER: u32 = 4u32
+priv const CLS_DP8_ADDRESS: u32 = 5u32
+priv const CLS_DP8_LOBBIED_APP: u32 = 6u32
+priv const CLS_DP8_LOBBY_CLIENT: u32 = 7u32
+priv const CLS_DP8_THREADPOOL: u32 = 8u32
+priv const CLS_GAME_EXPLORER: u32 = 9u32
+priv const CLS_GAME_STATS: u32 = 10u32
+priv const CLS_RTS: u32 = 11u32
+priv const CLS_DM_MANAGER: u32 = 12u32
+priv const CLS_DM_COMPOSITOR: u32 = 13u32
+
+/// Starting dense `u32` registration handle ID for `IDirectPlayNATHelp::RegisterPorts`
+/// (top byte `0x00` when widened to `u64`).
+priv const FIRST_NATHELP_REG_ID: u32 = 0x4E48_0001u32
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (past shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const MAX_GUEST_STR_UNITS: u64 = 32_768u64
+priv const MAX_GUEST_CSTR_BYTES: u64 = 65_536u64
+priv const MAX_BLOB_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Win32 / COM / NTSTATUS / HIDP / DirectPlay status codes
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8FFFEi32 // 0x80070002
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_BAD_ARGUMENTS: u32 = win32_abi_core.ERROR_BAD_ARGUMENTS
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFFFFFEi32 // 0xC0000002
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFFFFF3i32 // 0xC000000D
+
+// `HIDP_STATUS_*` (hidpi.h)
+pub const HIDP_STATUS_SUCCESS: i32 = 0x00110000i32
+pub const HIDP_STATUS_INVALID_PREPARSED_DATA: i32 = -0x3FEEFFFFi32
+pub const HIDP_STATUS_INVALID_REPORT_TYPE: i32 = -0x3FEEFFFEi32
+pub const HIDP_STATUS_INVALID_REPORT_LENGTH: i32 = -0x3FEEFFFDi32
+pub const HIDP_STATUS_USAGE_NOT_FOUND: i32 = -0x3FEEFFFCi32
+pub const HIDP_STATUS_VALUE_OUT_OF_RANGE: i32 = -0x3FEEFFFBi32
+pub const HIDP_STATUS_BAD_LOG_PHY_VALUES: i32 = -0x3FEEFFFAi32
+pub const HIDP_STATUS_BUFFER_TOO_SMALL: i32 = -0x3FEEFFF9i32
+pub const HIDP_STATUS_INTERNAL_ERROR: i32 = -0x3FEEFFF8i32
+pub const HIDP_STATUS_I8042_TRANS_UNKNOWN: i32 = -0x3FEEFFF7i32
+pub const HIDP_STATUS_INCOMPATIBLE_REPORT_ID: i32 = -0x3FEEFFF6i32
+pub const HIDP_STATUS_NOT_VALUE_ARRAY: i32 = -0x3FEEFFF5i32
+pub const HIDP_STATUS_IS_VALUE_ARRAY: i32 = -0x3FEEFFF4i32
+pub const HIDP_STATUS_DATA_INDEX_NOT_FOUND: i32 = -0x3FEEFFF3i32
+pub const HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE: i32 = -0x3FEEFFF2i32
+pub const HIDP_STATUS_BUTTON_NOT_PRESSED: i32 = -0x3FEEFFF1i32
+pub const HIDP_STATUS_REPORT_DOES_NOT_EXIST: i32 = -0x3FEEFFF0i32
+pub const HIDP_STATUS_NOT_BUTTON_ARRAY: i32 = -0x3FEEFFDFi32
+
+// DirectPlay 4 (`dpwsockx.dll`)
+pub const DP_OK: i32 = S_OK
+pub const DPERR_INVALIDPARAMS: i32 = E_INVALIDARG
+pub const DPERR_UNSUPPORTED: i32 = E_NOTIMPL
+pub const DPERR_BUFFERTOOSMALL: i32 = -0x7788FFE2i32
+pub const DPERR_UNAVAILABLE: i32 = -0x7788FF06i32
+
+// DirectPlay NAT Helper (`dpnhupnp.dll`)
+pub const DPNH_OK: i32 = S_OK
+pub const DPNHERR_GENERIC: i32 = E_FAIL
+pub const DPNHERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DPNHERR_INVALIDPOINTER: i32 = E_POINTER
+pub const DPNHERR_ALREADYINITIALIZED: i32 = -0x7FEA0FF0i32
+pub const DPNHERR_BUFFERTOOSMALL: i32 = -0x7FEA0FE0i32
+pub const DPNHERR_INVALIDFLAGS: i32 = -0x7FEA0FD0i32
+pub const DPNHERR_INVALIDOBJECT: i32 = -0x7FEA0FC0i32
+pub const DPNHERR_NOMAPPING: i32 = -0x7FEA0FB0i32
+pub const DPNHERR_NOTINITIALIZED: i32 = -0x7FEA0F90i32
+
+// DirectPlay 8 (`dpnet.dll`)
+pub const DPN_OK: i32 = S_OK
+pub const DPNSUCCESS_EQUAL: i32 = 0x00158005i32
+pub const DPNSUCCESS_NOTEQUAL: i32 = 0x0015800Ai32
+pub const DPNSUCCESS_PENDING: i32 = 0x0015800Ei32
+pub const DPNERR_GENERIC: i32 = E_FAIL
+pub const DPNERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DPNERR_UNSUPPORTED: i32 = E_NOTIMPL
+pub const DPNERR_INVALIDPOINTER: i32 = E_POINTER
+pub const DPNERR_ALREADYINITIALIZED: i32 = -0x7FEA7F80i32
+pub const DPNERR_BUFFERTOOSMALL: i32 = -0x7FEA7F00i32
+pub const DPNERR_DOESNOTEXIST: i32 = -0x7FEA7E80i32
+pub const DPNERR_HOSTING: i32 = -0x7FEA7DB0i32
+pub const DPNERR_INVALIDFLAGS: i32 = -0x7FEA7CC0i32
+pub const DPNERR_INVALIDGROUP: i32 = -0x7FEA7CB0i32
+pub const DPNERR_INVALIDOBJECT: i32 = -0x7FEA7C00i32
+pub const DPNERR_INVALIDPLAYER: i32 = -0x7FEA7BE0i32
+pub const DPNERR_INVALIDURL: i32 = -0x7FEA7BB0i32
+pub const DPNERR_NOCONNECTION: i32 = -0x7FEA7B80i32
+pub const DPNERR_NOMOREADDRESSCOMPONENTS: i32 = -0x7FEA7B00i32
+pub const DPNERR_UNINITIALIZED: i32 = -0x7FEA79C0i32
+
+// ---------------------------------------------------------------------------
+// 128-bit Windows GUID stored in exact little-endian wire layout `(lo, hi)`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const GUID_ZERO: Guid = Guid { lo: 0u64, hi: 0u64 }
+
+pub fn Guid.from_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
+    let lo = d1.to_u64() | (d2.to_u64() << 32u64) | (d3.to_u64() << 48u64)
+    let hi = d4[0].to_u64()
+        | (d4[1].to_u64() << 8u64)
+        | (d4[2].to_u64() << 16u64)
+        | (d4[3].to_u64() << 24u64)
+        | (d4[4].to_u64() << 32u64)
+        | (d4[5].to_u64() << 40u64)
+        | (d4[6].to_u64() << 48u64)
+        | (d4[7].to_u64() << 56u64)
+    Guid { lo, hi }
+}
+
+pub fn Guid.from_le_bytes(b: [u8; 16]) -> Guid {
+    let lo = std.bytes.load_u64_le(b, 0u64)
+    let hi = std.bytes.load_u64_le(b, 8u64)
+    Guid { lo, hi }
+}
+
+pub fn Guid.to_le_bytes(g: Guid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0u64, g.lo)
+    std.bytes.store_u64_le_slice(mut out, 8u64, g.hi)
+    out
+}
+
+pub fn Guid.is_zero(g: Guid) -> bool {
+    g.lo == 0u64 && g.hi == 0u64
+}
+
+pub const IID_IUNKNOWN: Guid = Guid { lo: 0x0000000000000000u64, hi: 0x46000000000000C0u64 }
+pub const IID_ICLASS_FACTORY: Guid = Guid { lo: 0x0000000000000001u64, hi: 0x46000000000000C0u64 }
+pub const DPSPGUID_TCPIP: Guid = Guid { lo: 0x11CF857736E95EE0u64, hi: 0x824E53C780000C96u64 }
+pub const DPAID_SERVICEPROVIDER: Guid = Guid { lo: 0x11CFE0AF07D916C0u64, hi: 0x5E4205C9A0004E9Cu64 }
+pub const DPAID_INET: Guid = Guid { lo: 0x11CFE0AFC4A54DA0u64, hi: 0x5E4205C9A0004E9Cu64 }
+pub const DPAID_INETPORT: Guid = Guid { lo: 0x11D18EA5E4524541u64, hi: 0x1114B0976000968Au64 }
+pub const CLSID_DPNH_PAST: Guid = Guid { lo: 0x477C16A1963AB779u64, hi: 0xF73819715ECB6DA3u64 }
+pub const CLSID_DPNH_UPNP: Guid = Guid { lo: 0x4D4268C1B9C2E9C4u64, hi: 0xD62A98266AE7A1A7u64 }
+pub const IID_IDPNH: Guid = Guid { lo: 0x4A2F2278154940B6u64, hi: 0x03F631F4A99B0191u64 }
+pub const CLSID_DP8_PEER: Guid = Guid { lo: 0x4458375E286F484Du64, hi: 0x6A0AF8E238B172A2u64 }
+pub const CLSID_DP8_CLIENT: Guid = Guid { lo: 0x429F5ABA743F1DC6u64, hi: 0xC23D25034DC5DF8Bu64 }
+pub const CLSID_DP8_SERVER: Guid = Guid { lo: 0x43D76830DA825E1Bu64, hi: 0xA25629D85A0B5D83u64 }
+pub const CLSID_DP8_ADDRESS: Guid = Guid { lo: 0x4BC5A3CA934A9523u64, hi: 0x2194975DD9D6A0ADu64 }
+pub const CLSID_DP8_LOBBIED_APP: Guid = Guid { lo: 0x43CA6B3B667955ADu64, hi: 0x7FFFBAB569BC49B9u64 }
+pub const CLSID_DP8_LOBBY_CLIENT: Guid = Guid { lo: 0x45AF70B63B2B6775u64, hi: 0xF35995C609A2EA8Du64 }
+pub const CLSID_DP8_THREADPOOL: Guid = Guid { lo: 0x4B346153FC47060Eu64, hi: 0x3C7FEB21418E75B9u64 }
+pub const IID_IDP8_PEER: Guid = Guid { lo: 0x11D3241B5102DACFu64, hi: 0x1114B0976000A7AEu64 }
+pub const IID_IDP8_CLIENT: Guid = Guid { lo: 0x11D3241B5102DACDu64, hi: 0x1114B0976000A7AEu64 }
+pub const IID_IDP8_SERVER: Guid = Guid { lo: 0x11D3241B5102DACEu64, hi: 0x1114B0976000A7AEu64 }
+pub const IID_IDP8_ADDRESS: Guid = Guid { lo: 0x4C8A406383783300u64, hi: 0x31EB7F0A8382B39Du64 }
+pub const IID_IDP8_ADDRESS_IP: Guid = Guid { lo: 0x430B2BADE5A0E990u64, hi: 0x58DE75CF42A1DA87u64 }
+pub const IID_IDP8_LOBBIED_APP: Guid = Guid { lo: 0x11D3016C819074A3u64, hi: 0x1114B097600014AEu64 }
+pub const IID_IDP8_LOBBY_CLIENT: Guid = Guid { lo: 0x11D3016C819074A2u64, hi: 0x1114B097600014AEu64 }
+pub const IID_IDP8_THREADPOOL: Guid = Guid { lo: 0x4A0D4A460D22EE73u64, hi: 0x2564664D5B04B289u64 }
+pub const CLSID_DP8SP_TCPIP: Guid = Guid { lo: 0x11D2628DEBFE7BA0u64, hi: 0x1114B09760000FAEu64 }
+pub const CLSID_DP8SP_IPX: Guid = Guid { lo: 0x11D2628D53934290u64, hi: 0x1114B09760000FAEu64 }
+pub const DP8_DEFAULT_ADAPTER: Guid = Guid { lo: 0xDADED3C04CE725F6u64, hi: 0x9942BC65F9116FBAu64 }
+pub const CLSID_GAME_EXPLORER: Guid = Guid { lo: 0x4D6F30349A5EA990u64, hi: 0xBC2210C6F3012891u64 }
+pub const CLSID_GAME_STATISTICS: Guid = Guid { lo: 0x4961C0DCDBC85A2Cu64, hi: 0xD41AC1628BD2E2B6u64 }
+pub const IID_IGAME_EXPLORER: Guid = Guid { lo: 0x49B3D728E7B2FB72u64, hi: 0x9E34F1F5EB18F2A5u64 }
+pub const IID_IGAME_EXPLORER2: Guid = Guid { lo: 0x450DA1ED86874AA7u64, hi: 0xF3FFB2209EB8EBA7u64 }
+pub const IID_IGAME_STATISTICS: Guid = Guid { lo: 0x42AE04A03887C9CAu64, hi: 0x451172C7A65F4CBCu64 }
+pub const IID_IGAME_STATISTICS_MGR: Guid = Guid { lo: 0x407DE70EAFF3EA11u64, hi: 0xE21CC412E635DD95u64 }
+pub const CLSID_REAL_TIME_STYLUS: Guid = Guid { lo: 0x43CEF998E26B366Du64, hi: 0xB03244906DCB6F83u64 }
+pub const IID_IREAL_TIME_STYLUS: Guid = Guid { lo: 0x4A7B3144A8BB5D22u64, hi: 0x3A51BE164AF3CD93u64 }
+pub const GUID_PACKETPROPERTY_X: Guid = Guid { lo: 0x4BA052C0598A6A8Fu64, hi: 0x61A5117435AFAF93u64 }
+pub const GUID_PACKETPROPERTY_Y: Guid = Guid { lo: 0x449804E0B53F9F75u64, hi: 0x11905ABB0DC3EEA7u64 }
+pub const GUID_PACKETPROPERTY_PRESSURE: Guid = Guid { lo: 0x4E18F9F47307502Du64, hi: 0x55013916302CF2B3u64 }
+pub const CLSID_DM_MANAGER: Guid = Guid { lo: 0x4F75365054E211B6u64, hi: 0xC5E1989535FA3483u64 }
+pub const CLSID_DM_SHARED_MANAGER: Guid = Guid { lo: 0x4B5777CC99793286u64, hi: 0xB59F6F4F353BDB96u64 }
+pub const CLSID_DM_COMPOSITOR: Guid = Guid { lo: 0x43ACA08A79DEA627u64, hi: 0x269129B90069F58Eu64 }
+pub const IID_IDM_FRAME_INFO_PROVIDER: Guid = Guid { lo: 0x4C016F4CFB759DBAu64, hi: 0xF90759A0C8194E87u64 }
+pub const IID_IDM_MANAGER: Guid = Guid { lo: 0x416370C7FBF5D3B4u64, hi: 0xBC6F0D666F5A2293u64 }
+pub const IID_IDM_MANAGER2: Guid = Guid { lo: 0x484C3D16FA1005E9u64, hi: 0x4EEC561EB662C9BFu64 }
+pub const IID_IDM_CONTENT: Guid = Guid { lo: 0x442B3D89B89962CBu64, hi: 0x169F0FFA985058BBu64 }
+pub const IID_IDM_PRIMARY_CONTENT: Guid = Guid { lo: 0x46251698C12851E4u64, hi: 0x0B6318ECA37CB1B9u64 }
+pub const IID_IDM_UPDATE_MANAGER: Guid = Guid { lo: 0x46E7BE34B0AE62FDu64, hi: 0xCCB9CBFA61D3AA9Cu64 }
+pub const IID_IDM_COMPOSITOR: Guid = Guid { lo: 0x4EFA0387537A0825u64, hi: 0x7E5A081FEB712FB6u64 }
+pub const IID_IDM_COMPOSITOR2: Guid = Guid { lo: 0x43CBF1CBD38C7822u64, hi: 0x2E417A760CACB9B4u64 }
+pub const IID_IDM_VIEWPORT: Guid = Guid { lo: 0x48BD60A028B85A3Du64, hi: 0x6D3AEAD9E85CA19Bu64 }
+pub const IID_IDM_VIEWPORT2: Guid = Guid { lo: 0x438561E1923CCAACu64, hi: 0x2A8889F17A0126B7u64 }
+
+// ---------------------------------------------------------------------------
+// Uniform contract value types & `Win64Args` (with XMM0..XMM3 `f32` lanes)
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a `.DataPtr` export (empty for `win32_t3_gaming_1`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `Gaming1State.new` / `.with_dispatch_base`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counters returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Win64 argument snapshot supporting integer/pointer registers (`rcx..r9`),
+/// shadow-space stack arguments (`[rsp + 0x20 + k * 8]`), and scalar `f32`
+/// register lanes (`xmm0_bits..xmm3_bits`) required by 4 `directmanipulation`
+/// COM vtable methods. All entry points return in `rax` (zero XMM returns).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0_bits: u32 = 0u32
+    pub xmm1_bits: u32 = 0u32
+    pub xmm2_bits: u32 = 0u32
+    pub xmm3_bits: u32 = 0u32
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: 0u32
+        xmm1_bits: 0u32
+        xmm2_bits: 0u32
+        xmm3_bits: 0u32
+    }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: low_u32(xmm0)
+        xmm1_bits: low_u32(xmm1)
+        xmm2_bits: low_u32(xmm2)
+        xmm3_bits: low_u32(xmm3)
+    }
+}
+
+pub fn Win64Args.from_host_call_f32(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: f32,
+    xmm1: f32,
+    xmm2: f32,
+    xmm3: f32,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: std.f32.to_bits(xmm0)
+        xmm1_bits: std.f32.to_bits(xmm1)
+        xmm2_bits: std.f32.to_bits(xmm2)
+        xmm3_bits: std.f32.to_bits(xmm3)
+    }
+}
+
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        frame.gpr[0],
+        frame.gpr[1],
+        frame.gpr[2],
+        frame.gpr[3],
+        rsp,
+        frame.xmm[0],
+        frame.xmm[2],
+        frame.xmm[4],
+        frame.xmm[6],
+    )
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        ctx.xmm(0u64).low,
+        ctx.xmm(1u64).low,
+        ctx.xmm(2u64).low,
+        ctx.xmm(3u64).low,
+    )
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return 0u64 }
+            let .Some(va) = checked_add64(a.rsp, disp) else { return 0u64 }
+            if !valid_span_raw(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits = match index {
+        0u64 => a.xmm0_bits
+        1u64 => a.xmm1_bits
+        2u64 => a.xmm2_bits
+        3u64 => a.xmm3_bits
+        _ => a.u32(index)
+    }
+    std.f32.from_bits(bits)
+}

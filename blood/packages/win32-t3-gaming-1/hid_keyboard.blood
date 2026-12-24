@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository source crates/win32-rt/src/misc/hid/keyboard.rs.
+// References: WDK HidP_TranslateUsagesToI8042ScanCodes and Microsoft's
+// "Keyboard Input Overview" scan-code Set 1 table for usage page 0x07.
+
+/// Translation of HID keyboard-page (0x07) usages to PS/2 Scan Code Set 1.
+namespace win32_t3_gaming_1
+
+priv const I8042_CTRL_MASK: u32 = (1u32 << 0u32) | (1u32 << 4u32)
+priv const I8042_ALT_MASK: u32 = (1u32 << 2u32) | (1u32 << 6u32)
+
+// High byte holds the optional 0xE0 prefix. Pause (0x48) is handled separately
+// because its 0xE1 sequence already encodes the break.
+priv const I8042_STANDARD: [u16; 116] = [
+    // 0x00..0x0F
+    0u16, 0xFFu16, 0u16, 0u16, 0x1Eu16, 0x30u16, 0x2Eu16, 0x20u16,
+    0x12u16, 0x21u16, 0x22u16, 0x23u16, 0x17u16, 0x24u16, 0x25u16, 0x26u16,
+    // 0x10..0x1F
+    0x32u16, 0x31u16, 0x18u16, 0x19u16, 0x10u16, 0x13u16, 0x1Fu16, 0x14u16,
+    0x16u16, 0x2Fu16, 0x11u16, 0x2Du16, 0x15u16, 0x2Cu16, 0x02u16, 0x03u16,
+    // 0x20..0x2F
+    0x04u16, 0x05u16, 0x06u16, 0x07u16, 0x08u16, 0x09u16, 0x0Au16, 0x0Bu16,
+    0x1Cu16, 0x01u16, 0x0Eu16, 0x0Fu16, 0x39u16, 0x0Cu16, 0x0Du16, 0x1Au16,
+    // 0x30..0x3F
+    0x1Bu16, 0x2Bu16, 0x2Bu16, 0x27u16, 0x28u16, 0x29u16, 0x33u16, 0x34u16,
+    0x35u16, 0x3Au16, 0x3Bu16, 0x3Cu16, 0x3Du16, 0x3Eu16, 0x3Fu16, 0x40u16,
+    // 0x40..0x4F
+    0x41u16, 0x42u16, 0x43u16, 0x44u16, 0x57u16, 0x58u16, 0xE037u16, 0x46u16,
+    0u16, 0xE052u16, 0xE047u16, 0xE049u16, 0xE053u16, 0xE04Fu16, 0xE051u16, 0xE04Du16,
+    // 0x50..0x5F
+    0xE04Bu16, 0xE050u16, 0xE048u16, 0x45u16, 0xE035u16, 0x37u16, 0x4Au16, 0x4Eu16,
+    0xE01Cu16, 0x4Fu16, 0x50u16, 0x51u16, 0x4Bu16, 0x4Cu16, 0x4Du16, 0x47u16,
+    // 0x60..0x6F
+    0x48u16, 0x49u16, 0x52u16, 0x53u16, 0x56u16, 0xE05Du16, 0xE05Eu16, 0x59u16,
+    0x64u16, 0x65u16, 0x66u16, 0x67u16, 0x68u16, 0x69u16, 0x6Au16, 0x6Bu16,
+    // 0x70..0x73
+    0x6Cu16, 0x6Du16, 0x6Eu16, 0x76u16,
+]
+
+priv const I8042_INTL: [u16; 6] = [0x73u16, 0x70u16, 0x7Du16, 0x79u16, 0x7Bu16, 0x5Cu16]
+priv const I8042_LANG: [u16; 5] = [0x72u16, 0x71u16, 0x78u16, 0x77u16, 0x76u16]
+priv const I8042_MODS: [u16; 8] = [
+    0x1Du16, 0x2Au16, 0x38u16, 0xE05Bu16, 0xE01Du16, 0x36u16, 0xE038u16, 0xE05Cu16,
+]
+
+priv fn i8042_make_code(usage: u16, modifiers: u32) -> Option<u16> {
+    let code = if usage == 0x46u16 && (modifiers & I8042_ALT_MASK) != 0u32 {
+        0x54u16 // Alt+PrintScreen -> SysRq
+    } else if usage == 0x85u16 {
+        0x7Eu16 // Keypad comma
+    } else if usage >= 0x87u16 && usage <= 0x8Cu16 {
+        I8042_INTL[(usage - 0x87u16).to_u64()]
+    } else if usage >= 0x90u16 && usage <= 0x94u16 {
+        I8042_LANG[(usage - 0x90u16).to_u64()]
+    } else if usage >= 0xE0u16 && usage <= 0xE7u16 {
+        I8042_MODS[(usage - 0xE0u16).to_u64()]
+    } else if usage.to_u64() < 116u64 {
+        I8042_STANDARD[usage.to_u64()]
+    } else {
+        0u16
+    }
+    if code != 0u16 { .Some(code) } else { .None }
+}
+
+priv fn i8042_modifier_mask(usage: u16) -> u32 {
+    if usage >= 0xE0u16 && usage <= 0xE7u16 {
+        1u32 << (usage - 0xE0u16).to_u32()
+    } else if usage == 0x39u16 {
+        1u32 << 8u32
+    } else if usage == 0x47u16 {
+        1u32 << 9u32
+    } else if usage == 0x53u16 {
+        1u32 << 10u32
+    } else {
+        0u32
+    }
+}
+
+priv fn i8042_emit(
+    scratch_va: u64,
+    insert_codes: u64,
+    context: u64,
+    bytes: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    guest_write_bytes(scratch_va, bytes)
+    Gaming1Host.call_guest8(insert_codes, context, scratch_va, bytes.len(), 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn hid_translate_usages_to_i8042(
+    mut state: Gaming1State,
+    changed: u64,
+    length: u32,
+    action: u32,
+    modifiers: u64,
+    insert_codes: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if length == 0u32 { return HIDP_STATUS_SUCCESS }
+    if action > 1u32 || changed == 0u64 || modifiers == 0u64 || insert_codes == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !can_access(modifiers, 4u64, true) { return STATUS_INVALID_PARAMETER }
+    let .Some(usages) = hid_read_usage_list(changed, length) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let scratch_va = heap_alloc_zero(mut state, 8u64)
+    if scratch_va == 0u64 { return HIDP_STATUS_INTERNAL_ERROR }
+
+    let make = action == 1u32
+    let status = HIDP_STATUS_SUCCESS
+    for i in 0u64..usages.len() {
+        let usage = usages[i]
+        let cur_mods = guest_rd_u32(modifiers)
+        if usage == 0x48u16 {
+            if make {
+                if (cur_mods & I8042_CTRL_MASK) != 0u32 {
+                    let seq: [u8; 4] = [0xE0u8, 0x46u8, 0xE0u8, 0xC6u8]
+                    if !i8042_emit(scratch_va, insert_codes, context, seq) {
+                        status = STATUS_NOT_IMPLEMENTED
+                        break
+                    }
+                } else {
+                    let s1: [u8; 3] = [0xE1u8, 0x1Du8, 0x45u8]
+                    let s2: [u8; 3] = [0xE1u8, 0x9Du8, 0xC5u8]
+                    if !i8042_emit(scratch_va, insert_codes, context, s1)
+                        || !i8042_emit(scratch_va, insert_codes, context, s2)
+                    {
+                        status = STATUS_NOT_IMPLEMENTED
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        let .Some(code) = i8042_make_code(usage, cur_mods) else {
+            status = HIDP_STATUS_I8042_TRANS_UNKNOWN
+            break
+        }
+        // LANG1/LANG2 emit a release only; ErrorRollOver (1) has no break.
+        if (make && (usage == 0x90u16 || usage == 0x91u16)) || (!make && usage == 1u16) {
+            continue
+        }
+        let mask = i8042_modifier_mask(usage)
+        if mask != 0u32 {
+            guest_wr_u32(modifiers, if make { cur_mods | mask } else { cur_mods & (mask ^ 0xFFFF_FFFFu32) })
+        }
+        let prefix = ((code >> 8u16) & 0xFFu16).to_u8()
+        let raw_scan = (code & 0xFFu16).to_u8()
+        let scan = if make { raw_scan } else { raw_scan | 0x80u8 }
+        let ok = if prefix == 0u8 {
+            let b1: [u8; 1] = [scan]
+            i8042_emit(scratch_va, insert_codes, context, b1)
+        } else {
+            let b2: [u8; 2] = [prefix, scan]
+            i8042_emit(scratch_va, insert_codes, context, b2)
+        }
+        if !ok {
+            status = STATUS_NOT_IMPLEMENTED
+            break
+        }
+    }
+    heap_free_raw(mut state, scratch_va)
+    status
+}

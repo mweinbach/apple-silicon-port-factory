@@ -1,0 +1,871 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dpnet.rs (plus DP4 GUIDs from dplayx.rs).
+// Adapted from Wine 11.23 dlls/dpnet/, include/dplay8.h, and include/dpaddr.h
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `dpnet.dll` part 1: shared service-provider enumeration, `x-directplay:/`
+/// URL formatting/parsing, dual-interface `IDirectPlay8Address` (22 slots) +
+/// `IDirectPlay8AddressIP` (9 slots), and DP4 address import.
+namespace win32_t3_gaming_1
+
+pub const DPNA_DATATYPE_STRING: u32 = 1u32
+pub const DPNA_DATATYPE_DWORD: u32 = 2u32
+pub const DPNA_DATATYPE_GUID: u32 = 3u32
+pub const DPNA_DATATYPE_BINARY: u32 = 4u32
+pub const DPNA_DATATYPE_STRING_ANSI: u32 = 5u32
+
+priv const DPN_SP_INFO_SIZE: u64 = 48u64
+priv const DPN_SOCKADDR_IN_SIZE: u64 = 16u64
+
+@derive(Eq, Show)
+priv enum AddrCompValue {
+    StringW(str)
+    StringA(str)
+    Dword(u32)
+    GuidVal(Guid)
+    Binary(Vec<u8>)
+}
+
+priv struct AddrComponent {
+    name: str
+    value: AddrCompValue
+}
+
+priv struct Dp8AddressObj {
+    base_va: u64
+    refs: u32
+    components: Vec<AddrComponent>
+    user_data: Vec<u8>
+}
+
+priv fn clone_comp_value(v: view AddrCompValue) -> AddrCompValue {
+    match v {
+        .StringW(s) => .StringW(s.clone())
+        .StringA(s) => .StringA(s.clone())
+        .Dword(d) => .Dword(d)
+        .GuidVal(g) => .GuidVal(g)
+        .Binary(b) => .Binary(clone_bytes(b.view_of()))
+    }
+}
+
+priv fn clone_components(cs: [AddrComponent]) -> Vec<AddrComponent> {
+    let out: Vec<AddrComponent> = Vec.with_capacity(cs.len())
+    for i in 0u64..cs.len() {
+        out.push(AddrComponent {
+            name: cs[i].name.clone()
+            value: clone_comp_value(cs[i].value)
+        })
+    }
+    move out
+}
+
+priv fn comp_value_eq(a: view AddrCompValue, b: view AddrCompValue) -> bool {
+    match a {
+        .StringW(sa) => if b is .StringW(sb) { sa == sb } else { false }
+        .StringA(sa) => if b is .StringA(sb) { sa == sb } else { false }
+        .Dword(da) => if b is .Dword(db) { da == db } else { false }
+        .GuidVal(ga) => if b is .GuidVal(gb) { ga == gb } else { false }
+        .Binary(ba) => if b is .Binary(bb) { bytes_eq(ba.view_of(), bb.view_of()) } else { false }
+    }
+}
+
+priv fn components_eq(a: [AddrComponent], b: [AddrComponent]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].name != b[i].name || !comp_value_eq(a[i].value, b[i].value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn addr_set_comp(mut cs: Vec<AddrComponent>, name: str, move val: AddrCompValue) {
+    for i in 0u64..cs.len() {
+        if eq_ascii_ci(cs[i].name, name) {
+            cs[i].value = move val
+            return
+        }
+    }
+    cs.push(AddrComponent { name: name.clone(), value: move val })
+}
+
+priv fn addr_find_comp(cs: [AddrComponent], name: str) -> Option<u64> {
+    for i in 0u64..cs.len() {
+        if eq_ascii_ci(cs[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn addr_get_guid(cs: [AddrComponent], name: str) -> Option<Guid> {
+    let .Some(idx) = addr_find_comp(cs, name) else { return .None }
+    match cs[idx].value {
+        .GuidVal(g) => .Some(g)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared SP enumeration & GUID/URL/IPv4 helpers
+// ---------------------------------------------------------------------------
+
+priv fn dp8_enum_sp_impl(
+    pguid_sp: u64,
+    p_info_buf: u64,
+    pcb_enum_data: u64,
+    pc_returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pcb_enum_data == 0u64 || pc_returned == 0u64 { return DPNERR_INVALIDPOINTER }
+    if !can_access(pcb_enum_data, 4u64, true) || !can_access(pc_returned, 4u64, true) {
+        return DPNERR_INVALIDPOINTER
+    }
+    let (entry_guid, name_str) = match read_guid_opt(pguid_sp) {
+        .None => (CLSID_DP8SP_TCPIP, "DirectPlay8 TCP/IP Service Provider")
+        .Some(g) => {
+            if g == CLSID_DP8SP_TCPIP {
+                (DP8_DEFAULT_ADAPTER, "Local Area Connection - IPv4")
+            } else {
+                return DPNERR_DOESNOTEXIST
+            }
+        }
+    }
+    let name_bytes = win32_rt_base.utf8_to_utf16le_z(name_str)
+    let needed = DPN_SP_INFO_SIZE + name_bytes.len()
+    let cap = guest_rd_u32(pcb_enum_data).to_u64()
+    guest_wr_u32(pcb_enum_data, low_u32(needed))
+    guest_wr_u32(pc_returned, 1u32)
+    if cap < needed { return DPNERR_BUFFERTOOSMALL }
+    if p_info_buf == 0u64 || !can_access(p_info_buf, needed, true) { return DPNERR_INVALIDPOINTER }
+    let name_ptr = p_info_buf + DPN_SP_INFO_SIZE
+    guest_write_bytes(name_ptr, name_bytes.view_of())
+    guest_wr_u32(p_info_buf + 0u64, 0u32)
+    write_guid(p_info_buf + 4u64, entry_guid)
+    guest_wr_u32(p_info_buf + 20u64, 0u32)
+    guest_wr_u64(p_info_buf + 24u64, name_ptr)
+    guest_wr_u64(p_info_buf + 32u64, 0u64)
+    guest_wr_u32(p_info_buf + 40u64, 0u32)
+    guest_wr_u32(p_info_buf + 44u64, 0u32)
+    DPN_OK
+}
+
+priv fn push_guid_escaped(mut out: std.bytes.Bytes, g: Guid) {
+    let b = g.to_le_bytes()
+    out.push_str("%7B")
+    push_hex_u8(mut out, b[3]); push_hex_u8(mut out, b[2])
+    push_hex_u8(mut out, b[1]); push_hex_u8(mut out, b[0])
+    out.push_byte('-')
+    push_hex_u8(mut out, b[5]); push_hex_u8(mut out, b[4])
+    out.push_byte('-')
+    push_hex_u8(mut out, b[7]); push_hex_u8(mut out, b[6])
+    out.push_byte('-')
+    push_hex_u8(mut out, b[8]); push_hex_u8(mut out, b[9])
+    out.push_byte('-')
+    for i in 10u64..16u64 { push_hex_u8(mut out, b[i]) }
+    out.push_str("%7D")
+}
+
+priv fn parse_guid_str(raw: str) -> Option<Guid> {
+    let t = raw.trim()
+    let start: u64 = if t.starts_with("{") { 1u64 } else { 0u64 }
+    let end: u64 = if t.ends_with("}") && t.len() > start { t.len() - 1u64 } else { t.len() }
+    if end - start != 36u64 { return .None }
+    if t.byte(start + 8u64) != '-' || t.byte(start + 13u64) != '-'
+        || t.byte(start + 18u64) != '-' || t.byte(start + 23u64) != '-'
+    {
+        return .None
+    }
+    let .Some(d1) = parse_hex_u32(t, start + 0u64, 8u64) else { return .None }
+    let .Some(d2) = parse_hex_u32(t, start + 9u64, 4u64) else { return .None }
+    let .Some(d3) = parse_hex_u32(t, start + 14u64, 4u64) else { return .None }
+    let .Some(b0) = parse_hex_u32(t, start + 19u64, 2u64) else { return .None }
+    let .Some(b1) = parse_hex_u32(t, start + 21u64, 2u64) else { return .None }
+    let d4: [u8; 8] = [b0.to_u8(), b1.to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..6u64 {
+        let .Some(bx) = parse_hex_u32(t, start + 24u64 + i * 2u64, 2u64) else { return .None }
+        d4[2u64 + i] = bx.to_u8()
+    }
+    .Some(Guid.from_parts(d1, d2.to_u16(), d3.to_u16(), d4))
+}
+
+priv fn percent_decode_bytes(s: str, from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0u64 })
+    let i = from
+    while i < to {
+        let ch = s.byte(i)
+        if ch == '%' && i + 2u64 < to {
+            if parse_hex_nib(s.byte(i + 1u64)) is .Some(hi) {
+                if parse_hex_nib(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn str_slice_lossy(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0u64 })
+    for i in from..to { out.push_byte(s.byte(i)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn find_byte_range(s: str, from: u64, to: u64, needle: u8) -> Option<u64> {
+    for i in from..to {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let octs: [u8; 4] = [0u8; 4]
+    let pos: u64 = 0u64
+    let n = s.len()
+    for k in 0u64..4u64 {
+        let end = if k < 3u64 {
+            let .Some(dot) = find_byte_range(s, pos, n, '.') else { return .None }
+            dot
+        } else {
+            if find_byte_range(s, pos, n, '.').is_some() { return .None }
+            n
+        }
+        if end == pos || end - pos > 3u64 { return .None }
+        let val: u32 = 0u32
+        for i in pos..end {
+            let b = s.byte(i)
+            if b < 0x30u8 || b > 0x39u8 { return .None }
+            val = val * 10u32 + (b - 0x30u8).to_u32()
+        }
+        if val > 255u32 { return .None }
+        octs[k] = val.to_u8()
+        pos = end + 1u64
+    }
+    .Some(octs)
+}
+
+priv fn addr_build_url(cs: [AddrComponent], ud: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("x-directplay:/")
+    for i in 0u64..cs.len() {
+        if i > 0u64 { out.push_byte(';') }
+        out.push_str(cs[i].name)
+        out.push_byte('=')
+        match cs[i].value {
+            .GuidVal(g) => push_guid_escaped(mut out, g)
+            .StringW(s) | .StringA(s) => out.push_str(s)
+            .Dword(d) => out.push_u64(d.to_u64())
+            .Binary(b) => {
+                for j in 0u64..b.len() {
+                    out.push_byte('%')
+                    push_hex_u8(mut out, b[j])
+                }
+            }
+        }
+    }
+    if !ud.is_empty() {
+        out.push_byte('#')
+        for j in 0u64..ud.len() {
+            out.push_byte('%')
+            push_hex_u8(mut out, ud[j])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn addr_parse_url(url: str) -> Result<(Vec<AddrComponent>, Vec<u8>), i32> {
+    let prefix = "x-directplay:/"
+    let plen = prefix.len()
+    if url.len() < plen { return .Err(DPNERR_INVALIDURL) }
+    for i in 0u64..plen {
+        if ascii_lower_byte(url.byte(i)) != prefix.byte(i) {
+            return .Err(DPNERR_INVALIDURL)
+        }
+    }
+    let body_end = find_byte_range(url, plen, url.len(), '#') ?? url.len()
+    let cs: Vec<AddrComponent> = []
+    let pos = plen
+    while pos < body_end {
+        let seg_end = find_byte_range(url, pos, body_end, ';') ?? body_end
+        if seg_end > pos {
+            let .Some(eq_pos) = find_byte_range(url, pos, seg_end, '=') else {
+                return .Err(DPNERR_INVALIDURL)
+            }
+            let k = str_slice_lossy(url, pos, eq_pos)
+            let raw_dec = percent_decode_bytes(url, eq_pos + 1u64, seg_end)
+            let decoded = std.text.from_utf8_lossy(raw_dec.view_of())
+            let val: AddrCompValue = if eq_ascii_ci(k, "provider")
+                || eq_ascii_ci(k, "device")
+                || eq_ascii_ci(k, "applicationinstance")
+                || eq_ascii_ci(k, "program")
+            {
+                if parse_guid_str(decoded) is .Some(g) {
+                    .GuidVal(g)
+                } else if eq_ascii_ci(decoded, "IP") {
+                    .GuidVal(CLSID_DP8SP_TCPIP)
+                } else if eq_ascii_ci(decoded, "IPX") {
+                    .GuidVal(CLSID_DP8SP_IPX)
+                } else {
+                    .StringW(move decoded)
+                }
+            } else if eq_ascii_ci(k, "port")
+                || eq_ascii_ci(k, "baud")
+                || eq_ascii_ci(k, "traversalmode")
+            {
+                if parse_u32_decimal(decoded) is .Some(n) {
+                    .Dword(n)
+                } else {
+                    .StringW(move decoded)
+                }
+            } else {
+                .StringW(move decoded)
+            }
+            addr_set_comp(mut cs, k, move val)
+        }
+        pos = seg_end + 1u64
+    }
+    let ud: Vec<u8> = if body_end < url.len() {
+        percent_decode_bytes(url, body_end + 1u64, url.len())
+    } else {
+        []
+    }
+    .Ok((move cs, move ud))
+}
+
+priv fn write_comp_value(
+    val: view AddrCompValue,
+    buf: u64,
+    psize: u64,
+    ptype: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let (dtype, bytes): (u32, Vec<u8>) = match val {
+        .StringW(s) => (DPNA_DATATYPE_STRING, win32_rt_base.utf8_to_utf16le_z(s))
+        .StringA(s) => {
+            let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+            b.push_str(s)
+            b.push_byte(0u8)
+            (DPNA_DATATYPE_STRING_ANSI, std.bytes.Bytes.into_vec(move b))
+        }
+        .Dword(d) => {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u32_le(d)
+            (DPNA_DATATYPE_DWORD, std.bytes.Bytes.into_vec(move b))
+        }
+        .GuidVal(g) => {
+            let raw = g.to_le_bytes()
+            (DPNA_DATATYPE_GUID, clone_bytes(raw))
+        }
+        .Binary(b) => (DPNA_DATATYPE_BINARY, clone_bytes(b.view_of()))
+    }
+    if ptype != 0u64 && can_access(ptype, 4u64, true) { guest_wr_u32(ptype, dtype) }
+    let cap = guest_rd_u32(psize).to_u64()
+    guest_wr_u32(psize, low_u32(bytes.len()))
+    if buf == 0u64 || cap < bytes.len() || !can_access(buf, bytes.len(), true) {
+        return DPNERR_BUFFERTOOSMALL
+    }
+    guest_write_bytes(buf, bytes.view_of())
+    DPN_OK
+}
+
+// ---------------------------------------------------------------------------
+// Dp8AddressObj lifetime & dispatch
+// ---------------------------------------------------------------------------
+
+priv fn create_dp8_address_obj(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(base_va) = alloc_dual_com_obj(
+        mut state,
+        KIND_DP8_ADDR,
+        KIND_DP8_ADDR_IP,
+        id,
+        VT_DP8_ADDR_BASE,
+        VT_DP8_ADDR_IP_BASE,
+    ) else { return .None }
+    state.dp8_addrs.insert(id, Dp8AddressObj { base_va, refs: 1u32, components: [], user_data: [] })
+    inc_mod_live(mut state, MOD_DPNET)
+    .Some(base_va)
+}
+
+priv fn create_dp8_loopback_address(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = create_dp8_address_obj(mut state) else { return .None }
+    if lookup_obj_id(state, va, KIND_DP8_ADDR) is .Some(id) {
+        if state.dp8_addrs.remove(id) is .Some(obj) {
+            addr_set_comp(mut obj.components, "provider", .GuidVal(CLSID_DP8SP_TCPIP))
+            addr_set_comp(mut obj.components, "hostname", .StringW("127.0.0.1"))
+            state.dp8_addrs.insert(id, move obj)
+        }
+    }
+    .Some(va)
+}
+
+priv fn dp8_addr_qi(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let out_va = if iid == IID_IUNKNOWN || iid == IID_IDP8_ADDRESS {
+        obj.base_va
+    } else if iid == IID_IDP8_ADDRESS_IP {
+        obj.base_va + 8u64
+    } else {
+        state.dp8_addrs.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.dp8_addrs.insert(id, move obj)
+    guest_wr_u64(ppv, out_va)
+    DPN_OK
+}
+
+priv fn dp8_addr_add_ref(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.dp8_addrs.insert(id, move obj)
+    r
+}
+
+priv fn dp8_addr_release(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_dual_com_obj(mut state, obj.base_va)
+        dec_mod_live(mut state, MOD_DPNET)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dp8_addrs.insert(id, move obj)
+    r
+}
+
+priv fn dp8_addr_add_component(
+    mut state: Gaming1State,
+    this_va: u64,
+    name_va: u64,
+    data_va: u64,
+    sz: u32,
+    dtype: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DP8_ADDR) else { return DPNERR_INVALIDOBJECT }
+    if name_va == 0u64 || data_va == 0u64 { return DPNERR_INVALIDPOINTER }
+    let key = read_wide_z_opt(name_va) ?? ""
+    let val: AddrCompValue = match dtype {
+        DPNA_DATATYPE_STRING => {
+            if sz < 2u32 || (sz & 1u32) != 0u32 { return DPNERR_INVALIDPARAM }
+            .StringW(read_wide_z_opt(data_va) ?? "")
+        }
+        DPNA_DATATYPE_STRING_ANSI => {
+            if sz == 0u32 { return DPNERR_INVALIDPARAM }
+            .StringA(read_ansi_z_opt(data_va) ?? "")
+        }
+        DPNA_DATATYPE_DWORD => {
+            if sz != 4u32 || !can_access(data_va, 4u64, false) { return DPNERR_INVALIDPARAM }
+            .Dword(guest_rd_u32(data_va))
+        }
+        DPNA_DATATYPE_GUID => {
+            if sz != 16u32 { return DPNERR_INVALIDPARAM }
+            let .Some(g) = read_guid_opt(data_va) else { return DPNERR_INVALIDPOINTER }
+            .GuidVal(g)
+        }
+        DPNA_DATATYPE_BINARY => {
+            let n = if sz.to_u64() > MAX_BLOB_BYTES { MAX_BLOB_BYTES } else { sz.to_u64() }
+            if n > 0u64 && !can_access(data_va, n, false) { return DPNERR_INVALIDPOINTER }
+            .Binary(if n > 0u64 { guest_read_bytes(data_va, n) } else { [] })
+        }
+        _ => return DPNERR_INVALIDPARAM
+    }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return DPNERR_INVALIDOBJECT }
+    addr_set_comp(mut obj.components, key, move val)
+    state.dp8_addrs.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dp8_addr_build_from_dp4(
+    mut state: Gaming1State,
+    this_va: u64,
+    data_va: u64,
+    sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DP8_ADDR) else { return DPNERR_INVALIDOBJECT }
+    if data_va == 0u64 || sz < 20u32 { return DPNERR_INVALIDPARAM }
+    let n = if sz.to_u64() > MAX_BLOB_BYTES { MAX_BLOB_BYTES } else { sz.to_u64() }
+    if !can_access(data_va, n, false) { return DPNERR_INVALIDPOINTER }
+    let blob = guest_read_bytes(data_va, n)
+    let bv = blob.view_of()
+    let cs: Vec<AddrComponent> = []
+    let off: u64 = 0u64
+    while off + 20u64 <= bv.len() {
+        let g = Guid { lo: std.bytes.load_u64_le(bv, off), hi: std.bytes.load_u64_le(bv, off + 8u64) }
+        let csz = std.bytes.load_u32_le(bv, off + 16u64).to_u64()
+        off += 20u64
+        if csz > bv.len() - off { break }
+        if g == DPAID_SERVICEPROVIDER && csz >= 16u64 {
+            let sp = Guid { lo: std.bytes.load_u64_le(bv, off), hi: std.bytes.load_u64_le(bv, off + 8u64) }
+            let mapped = if sp == DPSPGUID_TCPIP { CLSID_DP8SP_TCPIP } else { sp }
+            addr_set_comp(mut cs, "provider", .GuidVal(mapped))
+        } else if g == DPAID_INET {
+            let end = for k in 0u64..csz {
+                if bv[off + k] == 0u8 { break k }
+            } else {
+                csz
+            }
+            let host = std.text.from_utf8_lossy(bv[off..(off + end)])
+            addr_set_comp(mut cs, "hostname", .StringW(move host))
+        } else if g == DPAID_INETPORT && csz >= 2u64 {
+            let port = std.bytes.load_u16_le(bv, off).to_u32()
+            addr_set_comp(mut cs, "port", .Dword(port))
+        }
+        off += csz
+    }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return DPNERR_INVALIDOBJECT }
+    obj.components = move cs
+    state.dp8_addrs.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dp8_addr_set_url(mut state: Gaming1State, this_va: u64, url_opt: Option<str>) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, KIND_DP8_ADDR) else { return DPNERR_INVALIDOBJECT }
+    let .Some(url) = url_opt else { return DPNERR_INVALIDPOINTER }
+    let (cs, ud) = match addr_parse_url(url) { .Ok(v) => v, .Err(hr) => return hr }
+    let .Some(obj) = state.dp8_addrs.remove(id) else { return DPNERR_INVALIDOBJECT }
+    obj.components = move cs
+    obj.user_data = move ud
+    state.dp8_addrs.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dispatch_dp8_addr(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dp8_addr_qi(mut state, a.rcx, KIND_DP8_ADDR, a.rdx, a.r8))
+        1u64 => dp8_addr_add_ref(mut state, a.rcx, KIND_DP8_ADDR).to_u64()
+        2u64 => dp8_addr_release(mut state, a.rcx, KIND_DP8_ADDR).to_u64()
+        3u64 => hr_ret(dp8_addr_set_url(mut state, a.rcx, if a.rdx == 0u64 { .None } else { .Some(read_wide_z_opt(a.rdx) ?? "") }))
+        4u64 => hr_ret(dp8_addr_set_url(mut state, a.rcx, if a.rdx == 0u64 { .None } else { .Some(read_ansi_z_opt(a.rdx) ?? "") }))
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let (cs, ud) = match state.dp8_addrs.get_view(id) {
+                .Some(o) => (clone_components(o.components.view_of()), clone_bytes(o.user_data.view_of()))
+                .None => return hr_ret(DPNERR_INVALIDOBJECT)
+            }
+            let .Some(dup_va) = create_dp8_address_obj(mut state) else { return hr_ret(E_OUTOFMEMORY) }
+            if lookup_obj_id(state, dup_va, KIND_DP8_ADDR) is .Some(did) {
+                if state.dp8_addrs.remove(did) is .Some(dobj) {
+                    dobj.components = move cs
+                    dobj.user_data = move ud
+                    state.dp8_addrs.insert(did, move dobj)
+                }
+            }
+            guest_wr_u64(a.rdx, dup_va)
+            hr_ret(DPN_OK)
+        }
+        6u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(oid) = lookup_obj_id(state, a.rdx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDPARAM) }
+            if id == oid { return hr_ret(DPN_OK) }
+            let (cs, ud) = match state.dp8_addrs.get_view(oid) {
+                .Some(o) => (clone_components(o.components.view_of()), clone_bytes(o.user_data.view_of()))
+                .None => return hr_ret(DPNERR_INVALIDPARAM)
+            }
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.components = move cs
+            obj.user_data = move ud
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(oid) = lookup_obj_id(state, a.rdx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDPARAM) }
+            if id == oid { return hr_ret(DPNSUCCESS_EQUAL) }
+            let .Some(oa) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(ob) = state.dp8_addrs.get_view(oid) else { return hr_ret(DPNERR_INVALIDPARAM) }
+            let eq = bytes_eq(oa.user_data.view_of(), ob.user_data.view_of())
+                && components_eq(oa.components.view_of(), ob.components.view_of())
+            hr_ret(if eq { DPNSUCCESS_EQUAL } else { DPNSUCCESS_NOTEQUAL })
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.components.clear()
+            obj.user_data.clear()
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        9u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let cap = guest_rd_u32(a.r8).to_u64()
+            if a.rdx == 0u64 && cap != 0u64 { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let url = match state.dp8_addrs.get_view(id) {
+                .Some(o) => addr_build_url(o.components.view_of(), o.user_data.view_of())
+                .None => return hr_ret(DPNERR_INVALIDOBJECT)
+            }
+            let wide = win32_rt_base.utf8_to_utf16le_z(url)
+            let units = wide.len() >> 1u64
+            guest_wr_u32(a.r8, low_u32(units))
+            if a.rdx == 0u64 || cap < units || !can_access(a.rdx, wide.len(), true) { return hr_ret(DPNERR_BUFFERTOOSMALL) }
+            guest_write_bytes(a.rdx, wide.view_of())
+            hr_ret(DPN_OK)
+        }
+        10u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let cap = guest_rd_u32(a.r8).to_u64()
+            if a.rdx == 0u64 && cap != 0u64 { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let url = match state.dp8_addrs.get_view(id) {
+                .Some(o) => addr_build_url(o.components.view_of(), o.user_data.view_of())
+                .None => return hr_ret(DPNERR_INVALIDOBJECT)
+            }
+            let needed = url.len() + 1u64
+            guest_wr_u32(a.r8, low_u32(needed))
+            if a.rdx == 0u64 || cap < needed || !can_access(a.rdx, needed, true) { return hr_ret(DPNERR_BUFFERTOOSMALL) }
+            let raw = std.bytes.of_str(url)
+            guest_write_bytes(a.rdx, raw.view_of())
+            guest_wr_u8(a.rdx + url.len(), 0u8)
+            hr_ret(DPN_OK)
+        }
+        11u64 | 19u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 16u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let key = if slot == 11u64 { "provider" } else { "device" }
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(g) = addr_get_guid(obj.components.view_of(), key) else { return hr_ret(DPNERR_DOESNOTEXIST) }
+            write_guid(a.rdx, g)
+            hr_ret(DPN_OK)
+        }
+        12u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if obj.user_data.is_empty() { return hr_ret(DPNERR_DOESNOTEXIST) }
+            let cap = guest_rd_u32(a.r8).to_u64()
+            let need = obj.user_data.len()
+            guest_wr_u32(a.r8, low_u32(need))
+            if a.rdx == 0u64 || cap < need || !can_access(a.rdx, need, true) { return hr_ret(DPNERR_BUFFERTOOSMALL) }
+            guest_write_bytes(a.rdx, obj.user_data.view_of())
+            hr_ret(DPN_OK)
+        }
+        13u64 | 20u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(g) = read_guid_opt(a.rdx) else { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let key = if slot == 13u64 { "provider" } else { "device" }
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            addr_set_comp(mut obj.components, key, .GuidVal(g))
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        14u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let sz = a.u32(2u64).to_u64()
+            let v: Vec<u8> = if sz > 0u64 {
+                if a.rdx == 0u64 { return hr_ret(DPNERR_INVALIDPOINTER) }
+                let n = if sz > MAX_BLOB_BYTES { MAX_BLOB_BYTES } else { sz }
+                if !can_access(a.rdx, n, false) { return hr_ret(DPNERR_INVALIDPOINTER) }
+                guest_read_bytes(a.rdx, n)
+            } else {
+                []
+            }
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.user_data = move v
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        15u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || !can_access(a.rdx, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let n = match state.dp8_addrs.get_view(id) { .Some(o) => o.components.len(), .None => return hr_ret(DPNERR_INVALIDOBJECT) }
+            guest_wr_u32(a.rdx, low_u32(n))
+            hr_ret(DPN_OK)
+        }
+        16u64 => {
+            let ptype = a.arg(4u64)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || a.r9 == 0u64 || ptype == 0u64 || !can_access(a.r9, 4u64, true) {
+                return hr_ret(DPNERR_INVALIDPOINTER)
+            }
+            let key = read_wide_z_opt(a.rdx) ?? ""
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(idx) = addr_find_comp(obj.components.view_of(), key) else { return hr_ret(DPNERR_DOESNOTEXIST) }
+            hr_ret(write_comp_value(obj.components[idx].value, a.r8, a.r9, ptype))
+        }
+        17u64 => {
+            let buf = a.arg(4u64)
+            let psize = a.arg(5u64)
+            let ptype = a.arg(6u64)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r9 == 0u64 || psize == 0u64 || ptype == 0u64 || !can_access(a.r9, 4u64, true) || !can_access(psize, 4u64, true) {
+                return hr_ret(DPNERR_INVALIDPOINTER)
+            }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if idx >= obj.components.len() { return hr_ret(DPNERR_NOMOREADDRESSCOMPONENTS) }
+            let nw = win32_rt_base.utf8_to_utf16le_z(obj.components[idx].name)
+            let n_units = nw.len() >> 1u64
+            let n_cap = guest_rd_u32(a.r9).to_u64()
+            guest_wr_u32(a.r9, low_u32(n_units))
+            let name_small = a.r8 == 0u64 || n_cap < n_units || !can_access(a.r8, nw.len(), true)
+            if !name_small { guest_write_bytes(a.r8, nw.view_of()) }
+            let vhr = write_comp_value(obj.components[idx].value, buf, psize, ptype)
+            hr_ret(if name_small || vhr == DPNERR_BUFFERTOOSMALL { DPNERR_BUFFERTOOSMALL } else { vhr })
+        }
+        18u64 => hr_ret(dp8_addr_add_component(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64)))
+        21u64 => hr_ret(dp8_addr_build_from_dp4(mut state, a.rcx, a.rdx, a.u32(2u64)))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dp8_addr_ip(
+    mut state: Gaming1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => hr_ret(dp8_addr_qi(mut state, a.rcx, KIND_DP8_ADDR_IP, a.rdx, a.r8))
+        1u64 => dp8_addr_add_ref(mut state, a.rcx, KIND_DP8_ADDR_IP).to_u64()
+        2u64 => dp8_addr_release(mut state, a.rcx, KIND_DP8_ADDR_IP).to_u64()
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || !can_access(a.rdx, DPN_SOCKADDR_IN_SIZE, false) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let port = ((guest_rd_u8(a.rdx + 2u64).to_u32()) << 8u32) | guest_rd_u8(a.rdx + 3u64).to_u32()
+            let hb = std.bytes.Bytes.new()
+            hb.push_u64(guest_rd_u8(a.rdx + 4u64).to_u64()); hb.push_byte('.')
+            hb.push_u64(guest_rd_u8(a.rdx + 5u64).to_u64()); hb.push_byte('.')
+            hb.push_u64(guest_rd_u8(a.rdx + 6u64).to_u64()); hb.push_byte('.')
+            hb.push_u64(guest_rd_u8(a.rdx + 7u64).to_u64())
+            let host = std.text.from_utf8_lossy(hb.view_of())
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.components.clear()
+            addr_set_comp(mut obj.components, "provider", .GuidVal(CLSID_DP8SP_TCPIP))
+            addr_set_comp(mut obj.components, "hostname", .StringW(move host))
+            if port != 0u32 { addr_set_comp(mut obj.components, "port", .Dword(port)) }
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let host = read_wide_z_opt(a.rdx) ?? ""
+            let port = a.u16(2u64).to_u32()
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.components.clear()
+            addr_set_comp(mut obj.components, "provider", .GuidVal(CLSID_DP8SP_TCPIP))
+            addr_set_comp(mut obj.components, "hostname", .StringW(move host))
+            if port != 0u32 { addr_set_comp(mut obj.components, "port", .Dword(port)) }
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let adapter = read_guid_opt(a.rdx)
+            let port = a.u16(2u64).to_u32()
+            let .Some(obj) = state.dp8_addrs.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.components.clear()
+            addr_set_comp(mut obj.components, "provider", .GuidVal(CLSID_DP8SP_TCPIP))
+            if adapter is .Some(g) { addr_set_comp(mut obj.components, "device", .GuidVal(g)) }
+            if port != 0u32 { addr_set_comp(mut obj.components, "port", .Dword(port)) }
+            state.dp8_addrs.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        6u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let cap = guest_rd_u32(a.r8).to_u64()
+            guest_wr_u32(a.r8, DPN_SOCKADDR_IN_SIZE.to_u32())
+            if a.rdx == 0u64 || cap < DPN_SOCKADDR_IN_SIZE || !can_access(a.rdx, DPN_SOCKADDR_IN_SIZE, true) {
+                return hr_ret(DPNERR_BUFFERTOOSMALL)
+            }
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let port: u16 = if addr_find_comp(obj.components.view_of(), "port") is .Some(pi) {
+                match obj.components[pi].value { .Dword(p) => (p & 0xFFFFu32).to_u16(), _ => 0u16 }
+            } else {
+                0u16
+            }
+            let ip: [u8; 4] = if addr_find_comp(obj.components.view_of(), "hostname") is .Some(hi) {
+                match obj.components[hi].value {
+                    .StringW(h) | .StringA(h) => parse_ipv4(h) ?? [127u8, 0u8, 0u8, 1u8]
+                    _ => [0u8, 0u8, 0u8, 0u8]
+                }
+            } else {
+                [0u8, 0u8, 0u8, 0u8]
+            }
+            guest_wr_u16(a.rdx + 0u64, 2u16)
+            guest_wr_u8(a.rdx + 2u64, ((port >> 8u16) & 0xFFu16).to_u8())
+            guest_wr_u8(a.rdx + 3u64, (port & 0xFFu16).to_u8())
+            guest_write_bytes(a.rdx + 4u64, ip)
+            guest_zero(a.rdx + 8u64, 8u64)
+            hr_ret(DPN_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || a.r8 == 0u64 || !can_access(a.rdx, 16u64, true) || !can_access(a.r8, 2u64, true) {
+                return hr_ret(DPNERR_INVALIDPOINTER)
+            }
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            write_guid(a.rdx, addr_get_guid(obj.components.view_of(), "device") ?? DP8_DEFAULT_ADAPTER)
+            let port: u16 = if addr_find_comp(obj.components.view_of(), "port") is .Some(pi) {
+                match obj.components[pi].value { .Dword(p) => (p & 0xFFFFu32).to_u16(), _ => 0u16 }
+            } else {
+                0u16
+            }
+            guest_wr_u16(a.r8, port)
+            hr_ret(DPN_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_ADDR_IP) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || a.r9 == 0u64 || !can_access(a.r8, 4u64, true) || !can_access(a.r9, 2u64, true) {
+                return hr_ret(DPNERR_INVALIDPOINTER)
+            }
+            let .Some(obj) = state.dp8_addrs.get_view(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(hi) = addr_find_comp(obj.components.view_of(), "hostname") else { return hr_ret(DPNERR_DOESNOTEXIST) }
+            let host = match obj.components[hi].value {
+                .StringW(h) | .StringA(h) => h.clone()
+                _ => return hr_ret(DPNERR_DOESNOTEXIST)
+            }
+            let port: u16 = if addr_find_comp(obj.components.view_of(), "port") is .Some(pi) {
+                match obj.components[pi].value { .Dword(p) => (p & 0xFFFFu32).to_u16(), _ => 0u16 }
+            } else {
+                0u16
+            }
+            guest_wr_u16(a.r9, port)
+            let wide = win32_rt_base.utf8_to_utf16le_z(host)
+            let units = wide.len() >> 1u64
+            let cap = guest_rd_u32(a.r8).to_u64()
+            guest_wr_u32(a.r8, low_u32(units))
+            if a.rdx == 0u64 || cap < units || !can_access(a.rdx, wide.len(), true) { return hr_ret(DPNERR_BUFFERTOOSMALL) }
+            guest_write_bytes(a.rdx, wide.view_of())
+            hr_ret(DPN_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

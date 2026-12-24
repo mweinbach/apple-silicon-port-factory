@@ -1,0 +1,1139 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dpnet,dpnaddr,dpnlobby}.rs.
+// Adapted from Wine 11.23/12.0-rc2 dlls/{dpnet,dpnaddr,dpnlobby}/,
+// include/dplay8.h, and include/dplobby8.h (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `dpnet.dll` / `dpnaddr.dll` / `dpnlobby.dll` part 2: shared session core
+/// (`IDirectPlay8Peer` 37, `Client` 22, `Server` 34), lobby
+/// (`IDirectPlay8LobbiedApplication` 12, `LobbyClient` 11), `ThreadPool` (8),
+/// factory creation, and `DirectPlay8Create` / `DirectPlay8AddressCreate` /
+/// `DirectPlay8LobbyCreate` / `DllGetClassObject` exports.
+namespace win32_t3_gaming_1
+
+priv const DPNENUM_PLAYERS: u32 = 0x0001u32
+priv const DPNENUM_GROUPS: u32 = 0x0010u32
+priv const DPNINFO_NAME: u32 = 0x0001u32
+priv const DPNINFO_DATA: u32 = 0x0002u32
+priv const DPNPLAYER_LOCAL: u32 = 0x0002u32
+priv const DPNPLAYER_HOST: u32 = 0x0004u32
+
+priv const DPN_APP_DESC_SIZE: u64 = 96u64
+priv const DPN_CAPS_SIZE: u32 = 20u32
+priv const DPN_SP_CAPS_SIZE: u32 = 36u32
+priv const DPN_PLAYER_INFO_SIZE: u64 = 32u64
+priv const DPN_GROUP_INFO_SIZE: u64 = 32u64
+priv const DPN_CONN_INFO_SIZE: u32 = 92u32
+
+priv struct Dp8AppDesc {
+    flags: u32
+    guid_instance: Guid
+    guid_application: Guid
+    max_players: u32
+    session_name: str
+    password: str
+    reserved: Vec<u8>
+    app_reserved: Vec<u8>
+}
+
+priv struct Dp8Group {
+    name: str
+    data: Vec<u8>
+    flags: u32
+    ctx: u64
+    members: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Dp8Caps {
+    dw_size: u32
+    dw_flags: u32
+    connect_timeout: u32
+    connect_retries: u32
+    timeout_keep_alive: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct Dp8SpCaps {
+    dw_size: u32
+    dw_flags: u32
+    num_threads: u32
+    default_enum_count: u32
+    default_enum_retry_ms: u32
+    default_enum_timeout_ms: u32
+    max_enum_payload: u32
+    buffers_per_thread: u32
+    system_buffer_size: u32
+}
+
+priv struct Dp8NodeObj {
+    va: u64
+    refs: u32
+    kind: u32
+    iid: Guid
+    initialized: bool
+    hosting: bool
+    user_ctx: u64
+    msg_handler: u64
+    init_flags: u32
+    local_name: str
+    local_data: Vec<u8>
+    local_ctx: u64
+    local_id: u32
+    caps: Dp8Caps
+    sp_caps: Dp8SpCaps
+    app_desc: Option<Dp8AppDesc>
+    next_id: u32
+    groups: Map<u32, Dp8Group>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Dp8LobbyObj {
+    va: u64
+    refs: u32
+    kind: u32
+    iid: Guid
+    initialized: bool
+    available: bool
+    status: u32
+    handler: u64
+    ctx: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct Dp8ThreadPoolObj {
+    va: u64
+    refs: u32
+    initialized: bool
+    thread_count: u32
+    handler: u64
+    ctx: u64
+}
+
+priv fn read_capped_blob(ptr: u64, sz: u32) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if sz == 0u32 || ptr == 0u64 { return [] }
+    let n = if sz.to_u64() > MAX_BLOB_BYTES { MAX_BLOB_BYTES } else { sz.to_u64() }
+    if !can_access(ptr, n, false) { return [] }
+    guest_read_bytes(ptr, n)
+}
+
+priv fn read_dp8_app_desc(p: u64) -> Result<Dp8AppDesc, i32> needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if p == 0u64 || !can_access(p, DPN_APP_DESC_SIZE, false) { return .Err(DPNERR_INVALIDPOINTER) }
+    if guest_rd_u32(p) != DPN_APP_DESC_SIZE.to_u32() { return .Err(DPNERR_INVALIDPARAM) }
+    let flags = guest_rd_u32(p + 4u64)
+    let raw_inst = read_guid_opt(p + 8u64) ?? GUID_ZERO
+    let guid_app = read_guid_opt(p + 24u64) ?? GUID_ZERO
+    let max_players = guest_rd_u32(p + 40u64)
+    let sname_va = guest_rd_u64(p + 48u64)
+    let pwd_va = guest_rd_u64(p + 56u64)
+    let res_va = guest_rd_u64(p + 64u64)
+    let res_sz = guest_rd_u32(p + 72u64)
+    let ares_va = guest_rd_u64(p + 80u64)
+    let ares_sz = guest_rd_u32(p + 88u64)
+    let inst = if raw_inst.is_zero() {
+        let .Some(b) = Gaming1Host.new_guid() else { return .Err(DPNERR_GENERIC) }
+        Guid.from_le_bytes(b)
+    } else {
+        raw_inst
+    }
+    .Ok(Dp8AppDesc {
+        flags
+        guid_instance: inst
+        guid_application: guid_app
+        max_players
+        session_name: read_wide_z_opt(sname_va) ?? ""
+        password: read_wide_z_opt(pwd_va) ?? ""
+        reserved: read_capped_blob(res_va, res_sz)
+        app_reserved: read_capped_blob(ares_va, ares_sz)
+    })
+}
+
+priv fn write_dp8_app_desc(
+    d: view Dp8AppDesc,
+    cur_players: u32,
+    buf: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if psz == 0u64 || !can_access(psz, 4u64, true) { return DPNERR_INVALIDPOINTER }
+    let nw = win32_rt_base.utf8_to_utf16le_z(d.session_name)
+    let pw = win32_rt_base.utf8_to_utf16le_z(d.password)
+    let needed = DPN_APP_DESC_SIZE + nw.len() + pw.len() + d.reserved.len() + d.app_reserved.len()
+    let cap = guest_rd_u32(psz).to_u64()
+    guest_wr_u32(psz, low_u32(needed))
+    if buf == 0u64 || cap < needed || !can_access(buf, needed, true) { return DPNERR_BUFFERTOOSMALL }
+    let np = buf + DPN_APP_DESC_SIZE
+    let pp = np + nw.len()
+    let rp = pp + pw.len()
+    let arp = rp + d.reserved.len()
+    guest_write_bytes(np, nw.view_of())
+    guest_write_bytes(pp, pw.view_of())
+    if !d.reserved.is_empty() { guest_write_bytes(rp, d.reserved.view_of()) }
+    if !d.app_reserved.is_empty() { guest_write_bytes(arp, d.app_reserved.view_of()) }
+    guest_wr_u32(buf + 0u64, DPN_APP_DESC_SIZE.to_u32())
+    guest_wr_u32(buf + 4u64, d.flags)
+    write_guid(buf + 8u64, d.guid_instance)
+    write_guid(buf + 24u64, d.guid_application)
+    guest_wr_u32(buf + 40u64, d.max_players)
+    guest_wr_u32(buf + 44u64, cur_players)
+    guest_wr_u64(buf + 48u64, np)
+    guest_wr_u64(buf + 56u64, pp)
+    guest_wr_u64(buf + 64u64, if d.reserved.is_empty() { 0u64 } else { rp })
+    guest_wr_u32(buf + 72u64, low_u32(d.reserved.len()))
+    guest_wr_u32(buf + 76u64, 0u32)
+    guest_wr_u64(buf + 80u64, if d.app_reserved.is_empty() { 0u64 } else { arp })
+    guest_wr_u32(buf + 88u64, low_u32(d.app_reserved.len()))
+    guest_wr_u32(buf + 92u64, 0u32)
+    DPN_OK
+}
+
+priv fn write_dp8_name_data_info(
+    hdr_sz: u64,
+    name: str,
+    data: [u8],
+    tail_flags: u32,
+    buf: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if psz == 0u64 || !can_access(psz, 4u64, true) { return DPNERR_INVALIDPOINTER }
+    let nw = win32_rt_base.utf8_to_utf16le_z(name)
+    let needed = hdr_sz + nw.len() + data.len()
+    let cap = guest_rd_u32(psz).to_u64()
+    guest_wr_u32(psz, low_u32(needed))
+    if buf == 0u64 || cap < needed || !can_access(buf, needed, true) { return DPNERR_BUFFERTOOSMALL }
+    let np = buf + hdr_sz
+    let dp = np + nw.len()
+    guest_write_bytes(np, nw.view_of())
+    if !data.is_empty() { guest_write_bytes(dp, data) }
+    guest_wr_u32(buf + 0u64, hdr_sz.to_u32())
+    guest_wr_u32(buf + 4u64, DPNINFO_NAME | DPNINFO_DATA)
+    guest_wr_u64(buf + 8u64, np)
+    guest_wr_u64(buf + 16u64, if data.is_empty() { 0u64 } else { dp })
+    guest_wr_u32(buf + 24u64, low_u32(data.len()))
+    guest_wr_u32(buf + 28u64, tail_flags)
+    DPN_OK
+}
+
+priv fn create_dp8_node(
+    mut state: Gaming1State,
+    kind: u32,
+    iid: Guid,
+    vtbl_base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, kind, id, vtbl_base) else { return .None }
+    let obj = Dp8NodeObj {
+        va
+        refs: 1u32
+        kind
+        iid
+        initialized: false
+        hosting: false
+        user_ctx: 0u64
+        msg_handler: 0u64
+        init_flags: 0u32
+        local_name: ""
+        local_data: []
+        local_ctx: 0u64
+        local_id: 1u32
+        caps: Dp8Caps {
+            dw_size: DPN_CAPS_SIZE
+            dw_flags: 0u32
+            connect_timeout: 200u32
+            connect_retries: 14u32
+            timeout_keep_alive: 25_000u32
+        }
+        sp_caps: Dp8SpCaps {
+            dw_size: DPN_SP_CAPS_SIZE
+            dw_flags: 0x0Fu32
+            num_threads: 3u32
+            default_enum_count: 5u32
+            default_enum_retry_ms: 1500u32
+            default_enum_timeout_ms: 1500u32
+            max_enum_payload: 983u32
+            buffers_per_thread: 1u32
+            system_buffer_size: 0x10000u32
+        }
+        app_desc: .None
+        next_id: 100u32
+        groups: Map.new()
+    }
+    state.dp8_nodes.insert(id, move obj)
+    inc_mod_live(mut state, MOD_DPNET)
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// Shared node method helpers
+// ---------------------------------------------------------------------------
+
+priv fn dp8_node_qi(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if ppv == 0u64 { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    if iid != IID_IUNKNOWN && iid != obj.iid {
+        state.dp8_nodes.insert(id, move obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let va = obj.va
+    state.dp8_nodes.insert(id, move obj)
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn dp8_node_add_ref(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.dp8_nodes.insert(id, move obj)
+    r
+}
+
+priv fn dp8_node_release(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_obj(mut state, obj.va)
+        dec_mod_live(mut state, MOD_DPNET)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dp8_nodes.insert(id, move obj)
+    r
+}
+
+priv fn dp8_node_init(mut state: Gaming1State, this_va: u64, kind: u32, ctx: u64, pfn: u64, fl: u32) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if pfn == 0u64 { return DPNERR_INVALIDPARAM }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if obj.initialized {
+        DPNERR_ALREADYINITIALIZED
+    } else {
+        obj.initialized = true
+        obj.user_ctx = ctx
+        obj.msg_handler = pfn
+        obj.init_flags = fl
+        DPN_OK
+    }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_host(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    app_desc_va: u64,
+    player_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let desc = match read_dp8_app_desc(app_desc_va) { .Ok(d) => move d, .Err(hr) => return hr }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNERR_UNINITIALIZED
+    } else if obj.hosting {
+        DPNERR_HOSTING
+    } else {
+        obj.app_desc = .Some(move desc)
+        obj.local_ctx = player_ctx
+        obj.hosting = true
+        DPN_OK
+    }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_get_app_desc(
+    state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    buf: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    let .Some(desc) = obj.app_desc else { return DPNERR_NOCONNECTION }
+    write_dp8_app_desc(desc, 1u32, buf, psz)
+}
+
+priv fn dp8_node_set_app_desc(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    pad: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let desc = match read_dp8_app_desc(pad) { .Ok(d) => move d, .Err(hr) => return hr }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNERR_UNINITIALIZED
+    } else {
+        obj.app_desc = .Some(move desc)
+        DPN_OK
+    }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_set_local_info(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    info_va: u64,
+    ph_async: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if info_va == 0u64 || !can_access(info_va, DPN_PLAYER_INFO_SIZE, false) { return DPNERR_INVALIDPOINTER }
+    if guest_rd_u32(info_va) != DPN_PLAYER_INFO_SIZE.to_u32() { return DPNERR_INVALIDPARAM }
+    let flags = guest_rd_u32(info_va + 4u64)
+    let name_va = guest_rd_u64(info_va + 8u64)
+    let data_va = guest_rd_u64(info_va + 16u64)
+    let data_sz = guest_rd_u32(info_va + 24u64)
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    if (flags & DPNINFO_NAME) != 0u32 { obj.local_name = read_wide_z_opt(name_va) ?? "" }
+    if (flags & DPNINFO_DATA) != 0u32 { obj.local_data = read_capped_blob(data_va, data_sz) }
+    state.dp8_nodes.insert(id, move obj)
+    if ph_async != 0u64 && can_access(ph_async, 4u64, true) { guest_wr_u32(ph_async, 0u32) }
+    DPN_OK
+}
+
+priv fn dp8_node_get_peer_info(
+    state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    dpnid: u32,
+    buf: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    if dpnid != obj.local_id && dpnid != 0u32 { return DPNERR_INVALIDPLAYER }
+    let pf = DPNPLAYER_LOCAL | (if obj.hosting { DPNPLAYER_HOST } else { 0u32 })
+    write_dp8_name_data_info(DPN_PLAYER_INFO_SIZE, obj.local_name, obj.local_data.view_of(), pf, buf, psz)
+}
+
+priv fn dp8_node_create_group(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    info_va: u64,
+    group_ctx: u64,
+    ph_async: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if info_va == 0u64 || !can_access(info_va, DPN_GROUP_INFO_SIZE, false) { return DPNERR_INVALIDPOINTER }
+    let name = read_wide_z_opt(guest_rd_u64(info_va + 8u64)) ?? ""
+    let data = read_capped_blob(guest_rd_u64(info_va + 16u64), guest_rd_u32(info_va + 24u64))
+    let gflags = guest_rd_u32(info_va + 28u64)
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let gid = obj.next_id
+    let nxt = wrap_add_u32(gid, 1u32)
+    obj.next_id = if nxt < 100u32 { 100u32 } else { nxt }
+    obj.groups.insert(gid, Dp8Group { name: move name, data: move data, flags: gflags, ctx: group_ctx, members: [] })
+    state.dp8_nodes.insert(id, move obj)
+    if ph_async != 0u64 && can_access(ph_async, 4u64, true) { guest_wr_u32(ph_async, gid) }
+    DPN_OK
+}
+
+priv fn dp8_node_destroy_group(mut state: Gaming1State, this_va: u64, kind: u32, gid: u32) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if obj.groups.remove(gid).is_some() { DPN_OK } else { DPNERR_INVALIDGROUP }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_group_member(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    gid: u32,
+    pid: u32,
+    add: bool,
+) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if obj.groups.remove(gid) is .Some(g) {
+        if add {
+            if !vec_contains_u32(g.members.view_of(), pid) { g.members.push(pid) }
+        } else {
+            g.members = vec_remove_all_u32(g.members, pid)
+        }
+        obj.groups.insert(gid, move g)
+        DPN_OK
+    } else {
+        DPNERR_INVALIDGROUP
+    }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_set_group_info(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    gid: u32,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if info_va == 0u64 || !can_access(info_va, DPN_GROUP_INFO_SIZE, false) { return DPNERR_INVALIDPOINTER }
+    let flags = guest_rd_u32(info_va + 4u64)
+    let name_va = guest_rd_u64(info_va + 8u64)
+    let data_va = guest_rd_u64(info_va + 16u64)
+    let data_sz = guest_rd_u32(info_va + 24u64)
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    let hr = if obj.groups.remove(gid) is .Some(g) {
+        if (flags & DPNINFO_NAME) != 0u32 { g.name = read_wide_z_opt(name_va) ?? "" }
+        if (flags & DPNINFO_DATA) != 0u32 { g.data = read_capped_blob(data_va, data_sz) }
+        obj.groups.insert(gid, move g)
+        DPN_OK
+    } else {
+        DPNERR_INVALIDGROUP
+    }
+    state.dp8_nodes.insert(id, move obj)
+    hr
+}
+
+priv fn dp8_node_get_group_info(
+    state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    gid: u32,
+    buf: u64,
+    psz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    let .Some(g) = obj.groups.get_view(gid) else { return DPNERR_INVALIDGROUP }
+    write_dp8_name_data_info(DPN_GROUP_INFO_SIZE, g.name, g.data.view_of(), g.flags, buf, psz)
+}
+
+priv fn dp8_write_dpnid_list(ids: [u32], out: u64, pcnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if pcnt == 0u64 || !can_access(pcnt, 4u64, true) { return DPNERR_INVALIDPOINTER }
+    let cap = guest_rd_u32(pcnt).to_u64()
+    guest_wr_u32(pcnt, low_u32(ids.len()))
+    if cap < ids.len() { return DPNERR_BUFFERTOOSMALL }
+    if !ids.is_empty() {
+        if out == 0u64 || !can_access(out, ids.len() * 4u64, true) { return DPNERR_INVALIDPOINTER }
+        for i in 0u64..ids.len() { guest_wr_u32(out + i * 4u64, ids[i]) }
+    }
+    DPN_OK
+}
+
+priv fn dp8_node_enum_pg(
+    state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    out: u64,
+    pcnt: u64,
+    fl: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if pcnt == 0u64 { return DPNERR_INVALIDPOINTER }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    let ids: Vec<u32> = []
+    if (fl & DPNENUM_PLAYERS) != 0u32 && obj.hosting { ids.push(obj.local_id) }
+    if (fl & DPNENUM_GROUPS) != 0u32 {
+        let gids: Vec<u32> = []
+        let ks = obj.groups.keys_view()
+        for i in 0u64..ks.len() { gids.push(ks[i]) }
+        gids.sort()
+        for i in 0u64..gids.len() { ids.push(gids[i]) }
+    }
+    dp8_write_dpnid_list(ids.view_of(), out, pcnt)
+}
+
+priv fn dp8_node_enum_gm(
+    state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    gid: u32,
+    out: u64,
+    pcnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if pcnt == 0u64 { return DPNERR_INVALIDPOINTER }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    let .Some(g) = obj.groups.get_view(gid) else { return DPNERR_INVALIDGROUP }
+    dp8_write_dpnid_list(g.members.view_of(), out, pcnt)
+}
+
+priv fn dp8_node_get_local_addrs(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    out: u64,
+    pcnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if lookup_obj_id(state, this_va, kind).is_none() { return DPNERR_INVALIDOBJECT }
+    if pcnt == 0u64 || !can_access(pcnt, 4u64, true) { return DPNERR_INVALIDPOINTER }
+    let cap = guest_rd_u32(pcnt)
+    guest_wr_u32(pcnt, 1u32)
+    if out == 0u64 || cap < 1u32 || !can_access(out, 8u64, true) { return DPNERR_BUFFERTOOSMALL }
+    let .Some(addr) = create_dp8_loopback_address(mut state) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out, addr)
+    DPN_OK
+}
+
+priv fn dp8_node_get_peer_addr(
+    mut state: Gaming1State,
+    this_va: u64,
+    kind: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if lookup_obj_id(state, this_va, kind).is_none() { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, 8u64, true) { return DPNERR_INVALIDPOINTER }
+    let .Some(addr) = create_dp8_loopback_address(mut state) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out, addr)
+    DPN_OK
+}
+
+priv fn dp8_node_close(mut state: Gaming1State, this_va: u64, kind: u32) -> i32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    obj.initialized = false
+    obj.hosting = false
+    obj.app_desc = .None
+    obj.groups.clear()
+    state.dp8_nodes.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dp8_node_get_caps(state: Gaming1State, this_va: u64, kind: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, DPN_CAPS_SIZE.to_u64(), true) { return DPNERR_INVALIDPOINTER }
+    if guest_rd_u32(out) != DPN_CAPS_SIZE { return DPNERR_INVALIDPARAM }
+    let c = match state.dp8_nodes.get_view(id) { .Some(o) => o.caps, .None => return DPNERR_INVALIDOBJECT }
+    guest_wr_u32(out + 0u64, c.dw_size)
+    guest_wr_u32(out + 4u64, c.dw_flags)
+    guest_wr_u32(out + 8u64, c.connect_timeout)
+    guest_wr_u32(out + 12u64, c.connect_retries)
+    guest_wr_u32(out + 16u64, c.timeout_keep_alive)
+    DPN_OK
+}
+
+priv fn dp8_node_set_caps(mut state: Gaming1State, this_va: u64, kind: u32, inp: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if inp == 0u64 || !can_access(inp, DPN_CAPS_SIZE.to_u64(), false) { return DPNERR_INVALIDPOINTER }
+    let sz = guest_rd_u32(inp)
+    if sz != DPN_CAPS_SIZE { return DPNERR_INVALIDPARAM }
+    let c = Dp8Caps {
+        dw_size: sz
+        dw_flags: guest_rd_u32(inp + 4u64)
+        connect_timeout: guest_rd_u32(inp + 8u64)
+        connect_retries: guest_rd_u32(inp + 12u64)
+        timeout_keep_alive: guest_rd_u32(inp + 16u64)
+    }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    obj.caps = c
+    state.dp8_nodes.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dp8_node_get_sp_caps(state: Gaming1State, this_va: u64, kind: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, DPN_SP_CAPS_SIZE.to_u64(), true) { return DPNERR_INVALIDPOINTER }
+    if guest_rd_u32(out) != DPN_SP_CAPS_SIZE { return DPNERR_INVALIDPARAM }
+    let c = match state.dp8_nodes.get_view(id) { .Some(o) => o.sp_caps, .None => return DPNERR_INVALIDOBJECT }
+    guest_wr_u32(out + 0u64, c.dw_size)
+    guest_wr_u32(out + 4u64, c.dw_flags)
+    guest_wr_u32(out + 8u64, c.num_threads)
+    guest_wr_u32(out + 12u64, c.default_enum_count)
+    guest_wr_u32(out + 16u64, c.default_enum_retry_ms)
+    guest_wr_u32(out + 20u64, c.default_enum_timeout_ms)
+    guest_wr_u32(out + 24u64, c.max_enum_payload)
+    guest_wr_u32(out + 28u64, c.buffers_per_thread)
+    guest_wr_u32(out + 32u64, c.system_buffer_size)
+    DPN_OK
+}
+
+priv fn dp8_node_set_sp_caps(mut state: Gaming1State, this_va: u64, kind: u32, inp: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if inp == 0u64 || !can_access(inp, DPN_SP_CAPS_SIZE.to_u64(), false) { return DPNERR_INVALIDPOINTER }
+    let sz = guest_rd_u32(inp)
+    if sz != DPN_SP_CAPS_SIZE { return DPNERR_INVALIDPARAM }
+    let c = Dp8SpCaps {
+        dw_size: sz
+        dw_flags: guest_rd_u32(inp + 4u64)
+        num_threads: guest_rd_u32(inp + 8u64)
+        default_enum_count: guest_rd_u32(inp + 12u64)
+        default_enum_retry_ms: guest_rd_u32(inp + 16u64)
+        default_enum_timeout_ms: guest_rd_u32(inp + 20u64)
+        max_enum_payload: guest_rd_u32(inp + 24u64)
+        buffers_per_thread: guest_rd_u32(inp + 28u64)
+        system_buffer_size: guest_rd_u32(inp + 32u64)
+    }
+    let .Some(obj) = state.dp8_nodes.remove(id) else { return DPNERR_INVALIDOBJECT }
+    obj.sp_caps = c
+    state.dp8_nodes.insert(id, move obj)
+    DPN_OK
+}
+
+priv fn dp8_node_get_conn_info(state: Gaming1State, this_va: u64, kind: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if lookup_obj_id(state, this_va, kind).is_none() { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, DPN_CONN_INFO_SIZE.to_u64(), true) { return DPNERR_INVALIDPOINTER }
+    if guest_rd_u32(out) != DPN_CONN_INFO_SIZE { return DPNERR_INVALIDPARAM }
+    guest_zero(out, DPN_CONN_INFO_SIZE.to_u64())
+    guest_wr_u32(out + 0u64, DPN_CONN_INFO_SIZE)
+    guest_wr_u32(out + 4u64, 1u32)
+    guest_wr_u32(out + 8u64, 100_000_000u32)
+    guest_wr_u32(out + 12u64, 100_000_000u32)
+    DPN_OK
+}
+
+priv fn dp8_node_get_sq_info(state: Gaming1State, this_va: u64, kind: u32, pmsgs: u64, pbytes: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if lookup_obj_id(state, this_va, kind).is_none() { return DPNERR_INVALIDOBJECT }
+    if pmsgs != 0u64 && can_access(pmsgs, 4u64, true) { guest_wr_u32(pmsgs, 0u32) }
+    if pbytes != 0u64 && can_access(pbytes, 4u64, true) { guest_wr_u32(pbytes, 0u32) }
+    DPN_OK
+}
+
+priv fn dp8_node_get_player_ctx(state: Gaming1State, this_va: u64, kind: u32, pid: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, 8u64, true) { return DPNERR_INVALIDPOINTER }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    if pid != obj.local_id { return DPNERR_INVALIDPLAYER }
+    guest_wr_u64(out, obj.local_ctx)
+    DPN_OK
+}
+
+priv fn dp8_node_get_group_ctx(state: Gaming1State, this_va: u64, kind: u32, gid: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if out == 0u64 || !can_access(out, 8u64, true) { return DPNERR_INVALIDPOINTER }
+    let .Some(obj) = state.dp8_nodes.get_view(id) else { return DPNERR_INVALIDOBJECT }
+    let .Some(g) = obj.groups.get_view(gid) else { return DPNERR_INVALIDGROUP }
+    guest_wr_u64(out, g.ctx)
+    DPN_OK
+}
+
+priv fn dp8_check_node_hr(state: Gaming1State, this_va: u64, kind: u32, hr: i32) -> i32 {
+    if lookup_obj_id(state, this_va, kind).is_some() { hr } else { DPNERR_INVALIDOBJECT }
+}
+
+priv fn dispatch_dp8_peer(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let k = KIND_DP8_PEER
+    match slot {
+        0u64 => hr_ret(dp8_node_qi(mut state, a.rcx, k, a.rdx, a.r8))
+        1u64 => dp8_node_add_ref(mut state, a.rcx, k).to_u64()
+        2u64 => dp8_node_release(mut state, a.rcx, k).to_u64()
+        3u64 => hr_ret(dp8_node_init(mut state, a.rcx, k, a.rdx, a.r8, a.u32(3u64)))
+        4u64 => hr_ret(if lookup_obj_id(state, a.rcx, k).is_none() { DPNERR_INVALIDOBJECT } else { dp8_enum_sp_impl(a.rdx, a.r9, a.arg(4u64), a.arg(5u64)) })
+        5u64 | 27u64 | 35u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPN_OK))
+        6u64 | 7u64 | 25u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_NOCONNECTION))
+        8u64 => hr_ret(dp8_node_get_sq_info(state, a.rcx, k, a.r8, a.r9))
+        9u64 => hr_ret(dp8_node_host(mut state, a.rcx, k, a.rdx, a.arg(6u64)))
+        10u64 => hr_ret(dp8_node_get_app_desc(state, a.rcx, k, a.rdx, a.r8))
+        11u64 => hr_ret(dp8_node_set_app_desc(mut state, a.rcx, k, a.rdx))
+        12u64 => hr_ret(dp8_node_create_group(mut state, a.rcx, k, a.rdx, a.r8, a.arg(4u64)))
+        13u64 => hr_ret(dp8_node_destroy_group(mut state, a.rcx, k, a.u32(1u64)))
+        14u64 => hr_ret(dp8_node_group_member(mut state, a.rcx, k, a.u32(1u64), a.u32(2u64), true))
+        15u64 => hr_ret(dp8_node_group_member(mut state, a.rcx, k, a.u32(1u64), a.u32(2u64), false))
+        16u64 => hr_ret(dp8_node_set_group_info(mut state, a.rcx, k, a.u32(1u64), a.r8))
+        17u64 => hr_ret(dp8_node_get_group_info(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        18u64 => hr_ret(dp8_node_enum_pg(state, a.rcx, k, a.rdx, a.r8, a.u32(3u64)))
+        19u64 => hr_ret(dp8_node_enum_gm(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        20u64 => hr_ret(dp8_node_set_local_info(mut state, a.rcx, k, a.rdx, a.r9))
+        21u64 => hr_ret(dp8_node_get_peer_info(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        22u64 => hr_ret(dp8_node_get_peer_addr(mut state, a.rcx, k, a.r8))
+        23u64 => hr_ret(dp8_node_get_local_addrs(mut state, a.rcx, k, a.rdx, a.r8))
+        24u64 => hr_ret(dp8_node_close(mut state, a.rcx, k))
+        26u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_INVALIDPLAYER))
+        28u64 => hr_ret(dp8_node_get_player_ctx(state, a.rcx, k, a.u32(1u64), a.r8))
+        29u64 => hr_ret(dp8_node_get_group_ctx(state, a.rcx, k, a.u32(1u64), a.r8))
+        30u64 => hr_ret(dp8_node_get_caps(state, a.rcx, k, a.rdx))
+        31u64 => hr_ret(dp8_node_set_caps(mut state, a.rcx, k, a.rdx))
+        32u64 => hr_ret(dp8_node_set_sp_caps(mut state, a.rcx, k, a.r8))
+        33u64 => hr_ret(dp8_node_get_sp_caps(state, a.rcx, k, a.r8))
+        34u64 => hr_ret(dp8_node_get_conn_info(state, a.rcx, k, a.r8))
+        36u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_nodes.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.hosting = false
+            state.dp8_nodes.insert(id, move obj)
+            hr_ret(DPN_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dp8_client(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let k = KIND_DP8_CLIENT
+    match slot {
+        0u64 => hr_ret(dp8_node_qi(mut state, a.rcx, k, a.rdx, a.r8))
+        1u64 => dp8_node_add_ref(mut state, a.rcx, k).to_u64()
+        2u64 => dp8_node_release(mut state, a.rcx, k).to_u64()
+        3u64 => hr_ret(dp8_node_init(mut state, a.rcx, k, a.rdx, a.r8, a.u32(3u64)))
+        4u64 => hr_ret(if lookup_obj_id(state, a.rcx, k).is_none() { DPNERR_INVALIDOBJECT } else { dp8_enum_sp_impl(a.rdx, a.r9, a.arg(4u64), a.arg(5u64)) })
+        5u64 | 7u64 | 8u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_NOCONNECTION))
+        6u64 | 15u64 | 21u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPN_OK))
+        9u64 => hr_ret(dp8_node_get_sq_info(state, a.rcx, k, a.rdx, a.r8))
+        10u64 => hr_ret(dp8_node_get_app_desc(state, a.rcx, k, a.rdx, a.r8))
+        11u64 => hr_ret(dp8_node_set_local_info(mut state, a.rcx, k, a.rdx, a.r9))
+        12u64 => hr_ret(dp8_node_get_peer_info(state, a.rcx, k, 0u32, a.rdx, a.r8))
+        13u64 => hr_ret(dp8_node_get_peer_addr(mut state, a.rcx, k, a.rdx))
+        14u64 => hr_ret(dp8_node_close(mut state, a.rcx, k))
+        16u64 => hr_ret(dp8_node_get_caps(state, a.rcx, k, a.rdx))
+        17u64 => hr_ret(dp8_node_set_caps(mut state, a.rcx, k, a.rdx))
+        18u64 => hr_ret(dp8_node_set_sp_caps(mut state, a.rcx, k, a.r8))
+        19u64 => hr_ret(dp8_node_get_sp_caps(state, a.rcx, k, a.r8))
+        20u64 => hr_ret(dp8_node_get_conn_info(state, a.rcx, k, a.rdx))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dp8_server(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let k = KIND_DP8_SERVER
+    match slot {
+        0u64 => hr_ret(dp8_node_qi(mut state, a.rcx, k, a.rdx, a.r8))
+        1u64 => dp8_node_add_ref(mut state, a.rcx, k).to_u64()
+        2u64 => dp8_node_release(mut state, a.rcx, k).to_u64()
+        3u64 => hr_ret(dp8_node_init(mut state, a.rcx, k, a.rdx, a.r8, a.u32(3u64)))
+        4u64 => hr_ret(if lookup_obj_id(state, a.rcx, k).is_none() { DPNERR_INVALIDOBJECT } else { dp8_enum_sp_impl(a.rdx, a.r9, a.arg(4u64), a.arg(5u64)) })
+        5u64 | 25u64 | 33u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPN_OK))
+        6u64 => hr_ret(dp8_node_get_sq_info(state, a.rcx, k, a.r8, a.r9))
+        7u64 => hr_ret(dp8_node_get_app_desc(state, a.rcx, k, a.rdx, a.r8))
+        8u64 => hr_ret(dp8_node_set_local_info(mut state, a.rcx, k, a.rdx, a.r9))
+        9u64 => hr_ret(dp8_node_get_peer_info(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        10u64 => hr_ret(dp8_node_get_peer_addr(mut state, a.rcx, k, a.r8))
+        11u64 => hr_ret(dp8_node_get_local_addrs(mut state, a.rcx, k, a.rdx, a.r8))
+        12u64 => hr_ret(dp8_node_set_app_desc(mut state, a.rcx, k, a.rdx))
+        13u64 => hr_ret(dp8_node_host(mut state, a.rcx, k, a.rdx, a.arg(6u64)))
+        14u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_NOCONNECTION))
+        15u64 => hr_ret(dp8_node_create_group(mut state, a.rcx, k, a.rdx, a.r8, a.arg(4u64)))
+        16u64 => hr_ret(dp8_node_destroy_group(mut state, a.rcx, k, a.u32(1u64)))
+        17u64 => hr_ret(dp8_node_group_member(mut state, a.rcx, k, a.u32(1u64), a.u32(2u64), true))
+        18u64 => hr_ret(dp8_node_group_member(mut state, a.rcx, k, a.u32(1u64), a.u32(2u64), false))
+        19u64 => hr_ret(dp8_node_set_group_info(mut state, a.rcx, k, a.u32(1u64), a.r8))
+        20u64 => hr_ret(dp8_node_get_group_info(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        21u64 => hr_ret(dp8_node_enum_pg(state, a.rcx, k, a.rdx, a.r8, a.u32(3u64)))
+        22u64 => hr_ret(dp8_node_enum_gm(state, a.rcx, k, a.u32(1u64), a.r8, a.r9))
+        23u64 => hr_ret(dp8_node_close(mut state, a.rcx, k))
+        24u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_INVALIDPLAYER))
+        26u64 => hr_ret(dp8_node_get_player_ctx(state, a.rcx, k, a.u32(1u64), a.r8))
+        27u64 => hr_ret(dp8_node_get_group_ctx(state, a.rcx, k, a.u32(1u64), a.r8))
+        28u64 => hr_ret(dp8_node_get_caps(state, a.rcx, k, a.rdx))
+        29u64 => hr_ret(dp8_node_set_caps(mut state, a.rcx, k, a.rdx))
+        30u64 => hr_ret(dp8_node_set_sp_caps(mut state, a.rcx, k, a.r8))
+        31u64 => hr_ret(dp8_node_get_sp_caps(state, a.rcx, k, a.r8))
+        32u64 => hr_ret(dp8_node_get_conn_info(state, a.rcx, k, a.r8))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LobbiedApplication (12), LobbyClient (11), ThreadPool (8)
+// ---------------------------------------------------------------------------
+
+priv fn create_dp8_lobby(mut state: Gaming1State, kind: u32, iid: Guid, vtbl: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, kind, id, vtbl) else { return .None }
+    state.dp8_lobbies.insert(id, Dp8LobbyObj {
+        va, refs: 1u32, kind, iid, initialized: false, available: false, status: 0u32, handler: 0u64, ctx: 0u64
+    })
+    inc_mod_live(mut state, MOD_DPNET)
+    .Some(va)
+}
+
+priv fn dp8_lobby_qi(mut state: Gaming1State, this_va: u64, kind: u32, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    write_null_out(ppv)
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return DPNERR_INVALIDOBJECT }
+    if ppv == 0u64 { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
+    let .Some(obj) = state.dp8_lobbies.remove(id) else { return DPNERR_INVALIDOBJECT }
+    if iid != IID_IUNKNOWN && iid != obj.iid {
+        state.dp8_lobbies.insert(id, obj)
+        return E_NOINTERFACE
+    }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let va = obj.va
+    state.dp8_lobbies.insert(id, obj)
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn dp8_lobby_add_ref(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_lobbies.remove(id) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.dp8_lobbies.insert(id, obj)
+    r
+}
+
+priv fn dp8_lobby_release(mut state: Gaming1State, this_va: u64, kind: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_obj_id(state, this_va, kind) else { return 0u32 }
+    let .Some(obj) = state.dp8_lobbies.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        free_com_obj(mut state, obj.va)
+        dec_mod_live(mut state, MOD_DPNET)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.dp8_lobbies.insert(id, obj)
+    r
+}
+
+priv fn dispatch_dp8_lobbied_app(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let k = KIND_DP8_LOBBIED_APP
+    match slot {
+        0u64 => hr_ret(dp8_lobby_qi(mut state, a.rcx, k, a.rdx, a.r8))
+        1u64 => dp8_lobby_add_ref(mut state, a.rcx, k).to_u64()
+        2u64 => dp8_lobby_release(mut state, a.rcx, k).to_u64()
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 { return hr_ret(DPNERR_INVALIDPARAM) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.initialized = true; obj.ctx = a.rdx; obj.handler = a.r8
+            state.dp8_lobbies.insert(id, obj)
+            if a.r9 != 0u64 && can_access(a.r9, 4u64, true) { guest_wr_u32(a.r9, 0u32) }
+            hr_ret(DPN_OK)
+        }
+        4u64 | 5u64 | 11u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPN_OK))
+        6u64 | 10u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_NOCONNECTION))
+        7u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.available = a.i32(1u64) != 0i32
+            state.dp8_lobbies.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.status = a.u32(2u64)
+            state.dp8_lobbies.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        9u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.initialized = false
+            state.dp8_lobbies.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dp8_lobby_client(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let k = KIND_DP8_LOBBY_CLIENT
+    match slot {
+        0u64 => hr_ret(dp8_lobby_qi(mut state, a.rcx, k, a.rdx, a.r8))
+        1u64 => dp8_lobby_add_ref(mut state, a.rcx, k).to_u64()
+        2u64 => dp8_lobby_release(mut state, a.rcx, k).to_u64()
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 { return hr_ret(DPNERR_INVALIDPARAM) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.initialized = true; obj.ctx = a.rdx; obj.handler = a.r8
+            state.dp8_lobbies.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        4u64 => {
+            if lookup_obj_id(state, a.rcx, k).is_none() { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let pitems = a.arg(4u64)
+            if a.r9 == 0u64 || pitems == 0u64 || !can_access(a.r9, 4u64, true) || !can_access(pitems, 4u64, true) {
+                return hr_ret(DPNERR_INVALIDPOINTER)
+            }
+            guest_wr_u32(a.r9, 0u32)
+            guest_wr_u32(pitems, 0u32)
+            hr_ret(DPN_OK)
+        }
+        5u64 | 6u64 | 9u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPNERR_NOCONNECTION))
+        7u64 | 10u64 => hr_ret(dp8_check_node_hr(state, a.rcx, k, DPN_OK))
+        8u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, k) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_lobbies.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.initialized = false
+            state.dp8_lobbies.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn create_dp8_threadpool(mut state: Gaming1State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = next_obj_id(mut state)
+    let .Some(va) = alloc_com_obj(mut state, KIND_DP8_THREADPOOL, id, VT_DP8_THREADPOOL_BASE) else { return .None }
+    state.dp8_pools.insert(id, Dp8ThreadPoolObj { va, refs: 1u32, initialized: false, thread_count: 1u32, handler: 0u64, ctx: 0u64 })
+    inc_mod_live(mut state, MOD_DPNET)
+    .Some(va)
+}
+
+priv fn dispatch_dp8_threadpool(mut state: Gaming1State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IDP8_THREADPOOL { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let va = obj.va
+            state.dp8_pools.insert(id, obj)
+            guest_wr_u64(a.r8, va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return 0u64 }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return 0u64 }
+            obj.refs = sat_add32(obj.refs, 1u32)
+            let r = obj.refs
+            state.dp8_pools.insert(id, obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return 0u64 }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_obj(mut state, obj.va)
+                dec_mod_live(mut state, MOD_DPNET)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.dp8_pools.insert(id, obj)
+            r.to_u64()
+        }
+        3u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let hr = if obj.initialized {
+                DPNERR_ALREADYINITIALIZED
+            } else {
+                obj.initialized = true; obj.ctx = a.rdx; obj.handler = a.r8
+                DPN_OK
+            }
+            state.dp8_pools.insert(id, obj)
+            hr_ret(hr)
+        }
+        4u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.initialized = false
+            state.dp8_pools.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        5u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 || !can_access(a.r8, 4u64, true) { return hr_ret(DPNERR_INVALIDPOINTER) }
+            let tc = match state.dp8_pools.get_view(id) { .Some(o) => o.thread_count, .None => return hr_ret(DPNERR_INVALIDOBJECT) }
+            guest_wr_u32(a.r8, tc)
+            hr_ret(DPN_OK)
+        }
+        6u64 => {
+            let .Some(id) = lookup_obj_id(state, a.rcx, KIND_DP8_THREADPOOL) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            let .Some(obj) = state.dp8_pools.remove(id) else { return hr_ret(DPNERR_INVALIDOBJECT) }
+            obj.thread_count = a.u32(2u64)
+            state.dp8_pools.insert(id, obj)
+            hr_ret(DPN_OK)
+        }
+        7u64 => hr_ret(dp8_check_node_hr(state, a.rcx, KIND_DP8_THREADPOOL, DPN_OK))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object creation & DLL exports (`dpnet`, `dpnaddr`, `dpnlobby`)
+// ---------------------------------------------------------------------------
+
+priv fn create_dp8_object(
+    mut state: Gaming1State,
+    class_id: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let raw_va: Option<u64> = match class_id {
+        CLS_DP8_ADDRESS => create_dp8_address_obj(mut state)
+        CLS_DP8_PEER => create_dp8_node(mut state, KIND_DP8_PEER, IID_IDP8_PEER, VT_DP8_PEER_BASE)
+        CLS_DP8_CLIENT => create_dp8_node(mut state, KIND_DP8_CLIENT, IID_IDP8_CLIENT, VT_DP8_CLIENT_BASE)
+        CLS_DP8_SERVER => create_dp8_node(mut state, KIND_DP8_SERVER, IID_IDP8_SERVER, VT_DP8_SERVER_BASE)
+        CLS_DP8_LOBBIED_APP => create_dp8_lobby(mut state, KIND_DP8_LOBBIED_APP, IID_IDP8_LOBBIED_APP, VT_DP8_LOBBIED_APP_BASE)
+        CLS_DP8_LOBBY_CLIENT => create_dp8_lobby(mut state, KIND_DP8_LOBBY_CLIENT, IID_IDP8_LOBBY_CLIENT, VT_DP8_LOBBY_CLIENT_BASE)
+        CLS_DP8_THREADPOOL => create_dp8_threadpool(mut state)
+        _ => .None
+    }
+    let .Some(va) = raw_va else { return E_OUTOFMEMORY }
+    let hr = com_call_qi(mut state, va, riid, ppv)
+    com_call_release(mut state, va)
+    hr
+}
+
+priv fn create_dp8_by_guid(
+    mut state: Gaming1State,
+    class_id: u32,
+    target_iid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    let gva = heap_alloc_zero(mut state, 16u64)
+    if gva == 0u64 { return E_OUTOFMEMORY }
+    write_guid(gva, target_iid)
+    let hr = create_dp8_object(mut state, class_id, gva, ppv)
+    heap_free_raw(mut state, gva)
+    hr
+}
+
+priv fn op_dpnet_create(
+    mut state: Gaming1State,
+    lp_guid: u64,
+    ppv_int: u64,
+    punk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv_int == 0u64 { return E_POINTER }
+    write_null_out(ppv_int)
+    if punk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(id) = read_guid_opt(lp_guid) else { return E_INVALIDARG }
+    if id == IID_IDP8_CLIENT || id == CLSID_DP8_CLIENT {
+        create_dp8_by_guid(mut state, CLS_DP8_CLIENT, IID_IDP8_CLIENT, ppv_int)
+    } else if id == IID_IDP8_SERVER || id == CLSID_DP8_SERVER {
+        create_dp8_by_guid(mut state, CLS_DP8_SERVER, IID_IDP8_SERVER, ppv_int)
+    } else if id == IID_IDP8_PEER || id == CLSID_DP8_PEER {
+        create_dp8_by_guid(mut state, CLS_DP8_PEER, IID_IDP8_PEER, ppv_int)
+    } else if id == IID_IDP8_ADDRESS || id == CLSID_DP8_ADDRESS {
+        create_dp8_by_guid(mut state, CLS_DP8_ADDRESS, IID_IDP8_ADDRESS, ppv_int)
+    } else if id == IID_IDP8_ADDRESS_IP {
+        create_dp8_by_guid(mut state, CLS_DP8_ADDRESS, IID_IDP8_ADDRESS_IP, ppv_int)
+    } else if id == IID_IDP8_LOBBIED_APP || id == CLSID_DP8_LOBBIED_APP {
+        create_dp8_by_guid(mut state, CLS_DP8_LOBBIED_APP, IID_IDP8_LOBBIED_APP, ppv_int)
+    } else if id == IID_IDP8_LOBBY_CLIENT || id == CLSID_DP8_LOBBY_CLIENT {
+        create_dp8_by_guid(mut state, CLS_DP8_LOBBY_CLIENT, IID_IDP8_LOBBY_CLIENT, ppv_int)
+    } else if id == IID_IDP8_THREADPOOL || id == CLSID_DP8_THREADPOOL {
+        create_dp8_by_guid(mut state, CLS_DP8_THREADPOOL, IID_IDP8_THREADPOOL, ppv_int)
+    } else {
+        E_INVALIDARG
+    }
+}
+
+priv fn op_dpnet_dll_get_class_object(
+    mut state: Gaming1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid_opt(rclsid) else { return E_INVALIDARG }
+    let cls = if clsid == CLSID_DP8_PEER { CLS_DP8_PEER }
+        else if clsid == CLSID_DP8_CLIENT { CLS_DP8_CLIENT }
+        else if clsid == CLSID_DP8_SERVER { CLS_DP8_SERVER }
+        else if clsid == CLSID_DP8_ADDRESS { CLS_DP8_ADDRESS }
+        else if clsid == CLSID_DP8_LOBBIED_APP { CLS_DP8_LOBBIED_APP }
+        else if clsid == CLSID_DP8_LOBBY_CLIENT { CLS_DP8_LOBBY_CLIENT }
+        else if clsid == CLSID_DP8_THREADPOOL { CLS_DP8_THREADPOOL }
+        else { return CLASS_E_CLASSNOTAVAILABLE }
+    create_class_factory(mut state, MOD_DPNET, cls, false, riid, ppv)
+}
