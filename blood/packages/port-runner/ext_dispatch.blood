@@ -17,18 +17,42 @@ priv enum TakeLazy<T> {
     Ready(T)
 }
 
+priv const LAZY_UNINIT: u8 = 0u8
+priv const LAZY_READY: u8 = 1u8
+priv const LAZY_BUSY: u8 = 2u8
+
+/// Heap-backed storage inside `LazyCell<T>`: `val` is a 0-or-1-element `Vec<T>`
+/// (24-byte `buf<T>` matching `std.Box<T>`'s layout, plus native `mut val[0]`
+/// in-place mutation since `std.Box<T>` exposes no `view_mut` in Blood 0.0.20).
+/// Keeps `T` at a stable heap address so in-place dispatch mutates `val[0]`
+/// with zero struct `memmove` and zero heap allocation.
+priv struct LazyInner<T> {
+    state: u8
+    owner: u64
+    val: Vec<T>
+}
+
 /// Lazily-initialized state slot (mutex boxed once at startup to keep
 /// `RunnerInner` compact under Blood 0.0.20 `Shared.with` checks) paired with
 /// a reusable `WakeBucket` (zero heap allocation on `put_lazy` / `notify_one`,
 /// zero 50 us polling).
 priv struct LazyCell<T> {
-    mu: std.sync.Shared<std.sync.Mutex<LazySlot<T>>>
+    mu: std.sync.Shared<std.sync.Mutex<LazyInner<T>>>
     wake: WakeBucket
 }
 
 priv fn new_lazy_cell<T: std.Portable + std.Storable>(move init: LazySlot<T>) -> LazyCell<T> {
-    LazyCell {
-        mu: std.sync.Shared.new_mutex(move init)
+    let inner: LazyInner<T> = match move init {
+        .Uninit => LazyInner<T> { state: LAZY_UNINIT, owner: 0u64, val: [] }
+        .Busy(owner) => LazyInner<T> { state: LAZY_BUSY, owner, val: [] }
+        .Ready(v) => {
+            let box_v: Vec<T> = Vec.with_capacity(1u64)
+            box_v.push(move v)
+            LazyInner<T> { state: LAZY_READY, owner: 0u64, val: move box_v }
+        }
+    }
+    LazyCell<T> {
+        mu: std.sync.Shared.new_mutex(move inner)
         wake: new_wake_bucket()
     }
 }
@@ -39,26 +63,39 @@ priv fn close_lazy_cell<T: std.Portable + std.Storable>(move cell: LazyCell<T>) 
     close_wake_bucket(move wake)
 }
 
+priv fn pop_owned_lazy_val<T: std.Storable>(move slot: Vec<T>) -> Option<T> {
+    (try slot.pop()).ok()
+}
+
 priv fn take_lazy_once<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<TakeLazy<T>> needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
+    let (tag, taken): (u8, Vec<T>) = std.sync.Shared.with_mutex(cell.mu) { mut inner =>
         let raw_tid = port_guest_mem.thr_self_id()
         let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
-        match std.mem.replace(mut slot, .Uninit) {
-            .Uninit => {
-                slot = .Busy(self_tid)
-                .Some(.Init)
-            }
-            .Busy(owner) => {
-                slot = .Busy(owner)
-                if owner == self_tid { .Some(.Busy) } else { .None }
-            }
-            .Ready(v) => {
-                slot = .Busy(self_tid)
-                .Some(.Ready(move v))
-            }
+        if inner.state == LAZY_UNINIT {
+            inner.state = LAZY_BUSY
+            inner.owner = self_tid
+            (1u8, Vec<T>.new())
+        } else if inner.state == LAZY_BUSY {
+            (if inner.owner == self_tid { 2u8 } else { 0u8 }, Vec<T>.new())
+        } else {
+            let owned = std.mem.replace(mut inner.val, Vec<T>.new())
+            inner.state = LAZY_BUSY
+            inner.owner = self_tid
+            (3u8, move owned)
         }
+    }
+    if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(.Init)
+    } else if tag == 2u8 {
+        .Some(.Busy)
+    } else if pop_owned_lazy_val(move taken) is .Some(v) {
+        .Some(.Ready(move v))
+    } else {
+        .Some(.Init)
     }
 }
 
@@ -87,10 +124,27 @@ priv fn put_lazy_staged<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
     staged: view std.sync.Mutex<LazySlot<T>>,
 ) {
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
-        slot = staged.with { mut src => std.mem.replace(mut src, .Uninit) }
+    std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        match (staged.with { mut src => std.mem.replace(mut src, .Uninit) }) {
+            .Ready(v) => {
+                inner.val = Vec.with_capacity(1u64)
+                inner.val.push(move v)
+                inner.state = LAZY_READY
+                inner.owner = 0u64
+            }
+            .Busy(owner) => {
+                inner.val.clear()
+                inner.state = LAZY_BUSY
+                inner.owner = owner
+            }
+            .Uninit => {
+                inner.val.clear()
+                inner.state = LAZY_UNINIT
+                inner.owner = 0u64
+            }
+        }
     }
-    wake_bucket_notify_one_key(cell.wake, 0u64)
+    let _ = wake_bucket_notify_one_key(cell.wake, 0u64)
 }
 
 priv fn put_lazy_with<T: std.Portable + std.Storable>(
@@ -108,39 +162,49 @@ priv fn put_lazy<T: std.Portable + std.Storable>(
     move val: T,
 ) {
     let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
-        slot = staged.with { mut src => std.mem.replace(mut src, .Uninit) }
-    }
+    put_lazy_staged(cell, staged)
     let _ = std.sync.Mutex.into_inner(move staged)
-    wake_bucket_notify_one_key(cell.wake, 0u64)
 }
 
 priv fn release_lazy_uninit<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) {
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
-        slot = .Uninit
+    std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        inner.val.clear()
+        inner.state = LAZY_UNINIT
+        inner.owner = 0u64
     }
-    wake_bucket_notify_one_key(cell.wake, 0u64)
+    let _ = wake_bucket_notify_one_key(cell.wake, 0u64)
 }
 
 priv fn take_lazy_if_ready_once<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<Option<T>> needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
-        let raw_tid = port_guest_mem.thr_self_id()
-        let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
-        match std.mem.replace(mut slot, .Uninit) {
-            .Uninit => .Some(.None)
-            .Busy(owner) => {
-                slot = .Busy(owner)
-                if owner == self_tid { .Some(.None) } else { .None }
-            }
-            .Ready(v) => {
-                slot = .Busy(self_tid)
-                .Some(.Some(move v))
+    let (tag, taken): (u8, Vec<T>) = std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        if inner.state == LAZY_UNINIT {
+            (1u8, Vec<T>.new())
+        } else {
+            let raw_tid = port_guest_mem.thr_self_id()
+            let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+            if inner.state == LAZY_BUSY {
+                (if inner.owner == self_tid { 1u8 } else { 0u8 }, Vec<T>.new())
+            } else {
+                let owned = std.mem.replace(mut inner.val, Vec<T>.new())
+                inner.state = LAZY_BUSY
+                inner.owner = self_tid
+                (2u8, move owned)
             }
         }
+    }
+    if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(.None)
+    } else if pop_owned_lazy_val(move taken) is .Some(v) {
+        .Some(.Some(move v))
+    } else {
+        release_lazy_uninit(cell)
+        .Some(.None)
     }
 }
 
@@ -185,12 +249,18 @@ priv fn try_free_crypt_extra_local(
 priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<T> {
-    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
-        match std.mem.replace(mut slot, .Uninit) {
-            .Ready(v) => .Some(move v)
-            _ => .None
+    let taken: Vec<T> = std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        let is_ready = inner.state == LAZY_READY
+        inner.state = LAZY_UNINIT
+        inner.owner = 0u64
+        if is_ready {
+            std.mem.replace(mut inner.val, Vec<T>.new())
+        } else {
+            inner.val.clear()
+            Vec<T>.new()
         }
     }
+    pop_owned_lazy_val(move taken)
 }
 
 priv fn open_shared_d3d12_com_state(sdk_version_va: u64) -> Option<win32_d3d12_com.D3d12ComState> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
@@ -233,6 +303,86 @@ priv fn open_shared_d3d12_com_state(sdk_version_va: u64) -> Option<win32_d3d12_c
         st.sdk_version_va = sdk_version_va
     }
     .Some(move st)
+}
+
+priv enum D3d12InPlaceOutcome {
+    Done { res: Option<u64>, err_msg: str }
+    Uninit
+    Busy
+    Wait
+}
+
+priv fn try_dispatch_d3d12_va_once(
+    cell: view LazyCell<win32_d3d12_com.D3d12ComState>,
+    va: u64,
+    args: win32_d3d12_com.Win64Args,
+    trace: bool,
+) -> D3d12InPlaceOutcome needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(cell.mu) { mut inner =>
+        if inner.state == LAZY_READY && !inner.val.is_empty() {
+            let res = win32_d3d12_com.dispatch_va(mut inner.val[0], va, args)
+            let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
+            let err_msg = if trace && is_err && !inner.val[0].last_error_msg.is_empty() {
+                let m = inner.val[0].last_error_msg.clone()
+                inner.val[0].last_error_msg = ""
+                m
+            } else {
+                ""
+            }
+            return .Done { res, err_msg }
+        }
+        if inner.state == LAZY_UNINIT {
+            return .Uninit
+        }
+        let raw_tid = port_guest_mem.thr_self_id()
+        let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+        if inner.owner == self_tid { .Busy } else { .Wait }
+    }
+}
+
+/// Dispatch a non-reentrant `win32_d3d12_com.dispatch_va` call directly against the
+/// heap-resident `D3d12ComState` inside `ri.ext.d3d12.mu` (zero struct `memmove`,
+/// zero staging `Mutex.new`, zero `thr_self_id` / `wake_bucket` on the common path).
+priv fn dispatch_d3d12_va_inplace(
+    h: RunnerHandle,
+    va: u64,
+    args: win32_d3d12_com.Win64Args,
+    trace: bool,
+) -> Option<(Option<u64>, str)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let spins: u32 = 0u32
+    loop {
+        let seen_epoch = if spins >= 24u32 {
+            std.sync.Shared.with(h.inner) { ri_h => wake_bucket_load_epoch(ri_h.ext.d3d12.wake) }
+        } else {
+            0u64
+        }
+        let out = std.sync.Shared.with(h.inner) { ri_h =>
+            try_dispatch_d3d12_va_once(ri_h.ext.d3d12, va, args, trace)
+        }
+        match move out {
+            .Done { res, err_msg } => return .Some((res, move err_msg))
+            .Uninit => {
+                let .Some(st) = take_or_init_d3d12_com(h) else { return .None }
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+                spins = 0u32
+            }
+            .Busy => return .None
+            .Wait => {
+                if spins < 16u32 {
+                    port_guest_mem.fence(.Acquire)
+                    spins += 1u32
+                } else if spins < 24u32 {
+                    let _ = win32_ntdll.nt_yield_execution()
+                    spins += 1u32
+                } else {
+                    std.sync.Shared.with(h.inner) { ri_h =>
+                        wake_bucket_wait_key(ri_h.ext.d3d12.wake, 0u64, seen_epoch, WAKE_FALLBACK_NS)
+                    }
+                    ()
+                }
+            }
+        }
+    }
 }
 
 priv fn take_or_init_d3d12_com(
@@ -399,10 +549,37 @@ priv fn wake_fence_watcher(h: RunnerHandle) needs { port_metal4.Metal4Ffi } {
 
 priv fn signal_nt_event(h: RunnerHandle, event_handle: u64) needs { port_guest_mem.GuestMemSys } {
     if event_handle == 0u64 { return }
+    let wake_opt: Option<u32> = with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) {
+            let manual = match nt.handles.get(event_handle) {
+                .Some(.Event(ev)) => ev.is_manual_reset()
+                _ => true
+            }
+            let st = win32_ntdll.nt_set_event(nt, event_handle, 0u64)
+            let w = if st >= 0i32 {
+                if manual { SYNC_WAKE_ALL } else { 1u32 }
+            } else {
+                SYNC_WAKE_NONE
+            }
+            .Some(w)
+        } else {
+            .None
+        }
+    }
+    if wake_opt is .Some(w) {
+        dispatch_sync_wake(h, event_handle, w)
+        return
+    }
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
-        let _ = win32_ntdll.nt_set_event(nt, event_handle, 0u64)
+        let manual = match nt.handles.get(event_handle) {
+            .Some(.Event(ev)) => ev.is_manual_reset()
+            _ => true
+        }
+        let st = win32_ntdll.nt_set_event(nt, event_handle, 0u64)
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-        notify_sync_handle(h, event_handle)
+        if st >= 0i32 {
+            dispatch_sync_wake(h, event_handle, if manual { SYNC_WAKE_ALL } else { 1u32 })
+        }
     }
 }
 
@@ -1156,7 +1333,27 @@ priv fn collect_fast_leaf_histogram(h: RunnerHandle) -> Vec<(str, u64)> {
     out
 }
 
+priv fn format_d3d12_summary_line(inner: LazyInner<win32_d3d12_com.D3d12ComState>) -> str {
+    if inner.state == LAZY_READY && !inner.val.is_empty() {
+        match inner.val[0].backend {
+            .Some(be) => {
+                let ds = be.dev.stats()
+                let cs = be.cmd.stats()
+                let ps = be.psos.stats()
+                "res=${ds.resources} heaps=${ds.heaps} desc_heaps=${ds.desc_heaps} fences=${ds.fences} sc=${ds.swapchains} q=${cs.queues} alloc=${cs.allocators} cl=${cs.cmdlists} rs=${ps.root_sig_count}(+${ps.root_sig_hits}) gfx_pso=${ps.graphics_pso_count}(+${ps.graphics_pso_hits}) cs_pso=${ps.compute_pso_count}(+${ps.compute_pso_hits})"
+            }
+            .None => "no-backend"
+        }
+    } else {
+        "uninit"
+    }
+}
+
 priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
+    emit_gpu_and_call_summary_mode(h, false)
+}
+
+priv fn emit_gpu_and_call_summary_mode(h: RunnerHandle, nonblocking: bool) needs { OutputSink } {
     let (verbose, trace, execs, pso_ok, pso_err, pres_calls) = std.sync.Shared.with(h.inner) { ri =>
         (
             ri.atomics.verbose.load(.Acquire) != 0u32,
@@ -1170,7 +1367,18 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
     let show = verbose || trace
     if !show { return }
     let counts: Vec<(u64, u64)> = if trace {
-        with_call_counts(h) { mut cc =>
+        if nonblocking {
+            std.sync.Shared.with(h.inner) { ri =>
+                ri.call_counts.try_with { mut cc =>
+                    let pairs: Vec<(u64, u64)> = []
+                    for k in cc.keys_view() {
+                        if cc.lookup(k) is .Some(c) { pairs.push((c, k)) }
+                    }
+                    pairs
+                } ?? []
+            }
+        } else {
+            with_call_counts(h) { mut cc =>
                 let pairs: Vec<(u64, u64)> = []
                 for k in cc.keys_view() {
                     if cc.lookup(k) is .Some(c) {
@@ -1179,45 +1387,67 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
                 }
                 pairs
             }
+        }
     } else {
         []
     }
     let dxgi_pres: u32 = std.sync.Shared.with(h.inner) { ri =>
-        std.sync.Shared.with_mutex(ri.ext.dxgi.mu) { mut slot =>
-            match slot {
-                .Ready(st) => st.global_presents
-                _ => 0u32
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.dxgi.mu) { mut inner =>
+                if inner.state == LAZY_READY && !inner.val.is_empty() { inner.val[0].global_presents } else { 0u32 }
+            } ?? 0u32
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.dxgi.mu) { mut inner =>
+                if inner.state == LAZY_READY && !inner.val.is_empty() { inner.val[0].global_presents } else { 0u32 }
             }
         }
     }
     let audio_init: bool = std.sync.Shared.with(h.inner) { ri =>
-        std.sync.Shared.with_mutex(ri.ext.audio.mu) { mut slot => slot is .Ready(_) }
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.audio.mu) { mut inner => inner.state == LAZY_READY } ?? false
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.audio.mu) { mut inner => inner.state == LAZY_READY }
+        }
     }
     let d3d_line: str = std.sync.Shared.with(h.inner) { ri =>
-        std.sync.Shared.with_mutex(ri.ext.d3d12.mu) { mut slot =>
-            match slot {
-                .Ready(st) => match st.backend {
-                    .Some(be) => {
-                        let ds = be.dev.stats()
-                        let cs = be.cmd.stats()
-                        let ps = be.psos.stats()
-                        "res=${ds.resources} heaps=${ds.heaps} desc_heaps=${ds.desc_heaps} fences=${ds.fences} sc=${ds.swapchains} q=${cs.queues} alloc=${cs.allocators} cl=${cs.cmdlists} rs=${ps.root_sig_count}(+${ps.root_sig_hits}) gfx_pso=${ps.graphics_pso_count}(+${ps.graphics_pso_hits}) cs_pso=${ps.compute_pso_count}(+${ps.compute_pso_hits})"
-                    }
-                    .None => "no-backend"
-                }
-                _ => "uninit"
-            }
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.d3d12.mu) { mut inner => format_d3d12_summary_line(inner) } ?? "busy"
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.d3d12.mu) { mut inner => format_d3d12_summary_line(inner) }
         }
     }
     let (st_hits, st_misses) = std.sync.Shared.with(h.inner) { ri =>
-        std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses) }
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses) } ?? (0u64, 0u64)
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses) }
+        }
     }
-    let (arc_hits, lo_ms, lib_ms, pso_ms, max_ms) = with_fence_waits(h) { mut q =>
+    let (arc_hits, lo_ms, lib_ms, pso_ms, max_ms) = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.ext.fence_waits.try_with { mut q =>
+                (q.pso_archive_hits, q.pso_lower_ns / 1_000_000u64, q.pso_lib_ns / 1_000_000u64, q.pso_build_ns / 1_000_000u64, q.pso_max_ms)
+            } ?? (0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    } else {
+        with_fence_waits(h) { mut q =>
             (q.pso_archive_hits, q.pso_lower_ns / 1_000_000u64, q.pso_lib_ns / 1_000_000u64, q.pso_build_ns / 1_000_000u64, q.pso_max_ms)
         }
+    }
     emit_stderr_line("[gpu-summary] dxgi_presents=$dxgi_pres present_calls=$pres_calls exec_lists=$execs pso_ok=$pso_ok pso_err=$pso_err stage=${st_hits}/${st_misses} arc_hits=$arc_hits pso_t=${lo_ms}/${lib_ms}/${pso_ms}ms(max=$max_ms) audio_init=$audio_init $d3d_line")
     if trace {
-        let com_logs: Vec<str> = with_meta(h) { mut m =>
+        let com_logs: Vec<str> = if nonblocking {
+            std.sync.Shared.with(h.inner) { ri =>
+                ri.meta.try_with { mut m =>
+                    let out: Vec<str> = []
+                    for k in m.gpu_err_logged.items_view() {
+                        if k.starts_with("com:") { out.push(k.clone()) }
+                    }
+                    out
+                } ?? []
+            }
+        } else {
+            with_meta(h) { mut m =>
                 let out: Vec<str> = []
                 for k in m.gpu_err_logged.items_view() {
                     if k.starts_with("com:") {
@@ -1226,6 +1456,7 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
                 }
                 out
             }
+        }
         for line in com_logs {
             emit_stderr_line("[$line]")
         }
@@ -1264,6 +1495,7 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
 
 priv fn destroy_ext_states(
     e: ExtStates,
+    is_timeout: bool,
 ) needs {
     port_guest_mem.GuestMemSys,
     port_metal4.Metal4Ffi,
@@ -1327,8 +1559,12 @@ priv fn destroy_ext_states(
             q.wake_sem = port_metal4.Semaphore.null()
         }
     }
-    let _ = (try d3d12_pipeline.flush_pso_archive()).is_ok()
-    shutdown_pso_cache_compact()
+    if is_timeout {
+        shutdown_pso_cache_nonblocking()
+    } else {
+        let _ = (try d3d12_pipeline.flush_pso_archive()).is_ok()
+        shutdown_pso_cache_compact()
+    }
     std.sync.Shared.with_mutex(e.stage_cache) { mut sc => sc.close() }
     e.mixers.with { mut m => destroy_mixer_streams(mut m) }
     if take_lazy_opt(e.audio_com) is .Some(st) { destroy_audio_com(mut st) }
@@ -1815,16 +2051,16 @@ priv layer RunnerShellHostHook(
     }
 
     fn mirror_icon(hicon: u64) -> Option<u64> {
-        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) } else { return .None }
-        let out = win32_user_gdi_advapi.mirror_icon_handle(mut uga.gdi32, hicon)
-        put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else { return .None }
+        let out = win32_user_gdi_advapi.mirror_icon_handle(mut uga[0].gdi32, hicon)
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
         out
     }
 
     fn destroy_icon(hicon: u64) {
-        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-            let _ = win32_user_gdi_advapi.destroy_icon(mut uga.gdi32, hicon)
-            put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let _ = win32_user_gdi_advapi.destroy_icon(mut uga[0].gdi32, hicon)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
         }
     }
 }
@@ -2716,6 +2952,7 @@ priv fn close_dxgi_waitable(
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
         let _ = win32_ntdll.nt_close(mut nt, ev)
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        invalidate_sync_cache(h)
         notify_sync_handle(h, ev)
     }
     true
@@ -2955,9 +3192,10 @@ priv fn dispatch_ext_dxgi(
         maybe_resize_host_window(h, rz.hwnd, rz.width, rz.height)
         if rz.hwnd != 0u64 {
             let lparam = (rz.width & 0xFFFFu32).to_u64() | ((rz.height & 0xFFFFu32).to_u64() << 16u32)
-            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, rz.hwnd, 0x0005u32, 0u64, lparam)
-                put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, rz.hwnd, 0x0005u32, 0u64, lparam)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                notify_uga_msg_wake(h)
             }
         }
     }
@@ -3014,50 +3252,20 @@ priv fn dispatch_ext_d3d12(
     if va == win32_d3d12_com.com_slot_va(.Device, 47u64) {
         return dispatch_d3d12_create_pso_unlocked(h, va, .Stream, rcx, rdx, r8, r9, cpu.rip)
     }
-    let .Some(st) = take_or_init_d3d12_com(h) else {
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
-    }
     let args = win32_d3d12_com.Win64Args.from_host_call_xmm(
         rcx, rdx, r8, r9, rsp,
         low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
     )
     let trace = meta_trace_gpu(h)
-    let is_pso = va == win32_d3d12_com.com_slot_va(.Device, 10u64)
-        || va == win32_d3d12_com.com_slot_va(.Device, 11u64)
-        || va == win32_d3d12_com.com_slot_va(.Device, 47u64)
-    let pso_t0 = if trace && is_pso { std.sys.Clock.now() } else { 0u64 }
-    let res = win32_d3d12_com.dispatch_va(mut st, va, args)
-    let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
-    let err_msg = if trace && is_err && !st.last_error_msg.is_empty() {
-        let m = st.last_error_msg.clone()
-        st.last_error_msg = ""
-        m
-    } else {
-        ""
+    let .Some((res, err_msg)) = dispatch_d3d12_va_inplace(h, va, args, trace) else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
     }
-    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
     if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
         wake_fence_watcher(h)
     }
     if trace {
-        let is_exec = va == win32_d3d12_com.com_slot_va(.Queue, 10u64)
-        if is_exec {
+        if va == win32_d3d12_com.com_slot_va(.Queue, 10u64) {
             std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.gpu_exec_lists.fetch_add(1u64, .Relaxed) }
-        }
-        if is_pso {
-            let ok = res is .Some(0u64)
-            let cnt = std.sync.Shared.with(h.inner) { ri =>
-                if ok {
-                    let _ = ri.atomics.gpu_pso_ok.fetch_add(1u64, .Relaxed)
-                } else {
-                    let _ = ri.atomics.gpu_pso_err.fetch_add(1u64, .Relaxed)
-                }
-                ri.atomics.gpu_pso_ok.load(.Relaxed) + ri.atomics.gpu_pso_err.load(.Relaxed)
-            }
-            let elapsed_ms = (std.sys.Clock.now() - pso_t0) / 1_000_000u64
-            if elapsed_ms >= 100u64 {
-                emit_stderr_line("[gpu-pso] #$cnt kind=stream ${elapsed_ms}ms ok=$ok")
-            }
         }
         if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
             let msg_part = if err_msg.is_empty() { "" } else { "msg=\"$err_msg\" " }

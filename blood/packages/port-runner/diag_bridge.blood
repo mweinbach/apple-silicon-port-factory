@@ -176,23 +176,27 @@ priv fn apply_live_ctl_actions(
     for act in actions {
         match act {
             .Key { vk, down, ch, .. } => {
-                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    win32_user_gdi_advapi.record_key_event(mut uga, (vk & 0xFFu32).to_u8(), down)
+                if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    win32_user_gdi_advapi.record_key_event(mut uga[0], (vk & 0xFFu32).to_u8(), down)
                     let target = hwnd
                     let msg: u32 = if down { 0x0100u32 } else { 0x0101u32 }
                     if target != 0u64 {
-                        let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, target, msg, (vk & 0xFFu32).to_u64(), 0u64)
+                        let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, msg, (vk & 0xFFu32).to_u64(), 0u64)
                         if down && ch != 0u16 {
-                            let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, target, 0x0102u32, ch.to_u64(), 0u64)
+                            let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x0102u32, ch.to_u64(), 0u64)
                         }
                     }
-                    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+                    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    if target != 0u64 {
+                        notify_uga_msg_wake(h)
+                    }
                 }
             }
             .MouseMoveRel { dx, dy } => {
-                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-                    let _ = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga, hwnd, dx.to_i32(), dy.to_i32(), 0u16, 0u16)
-                    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+                if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    let _ = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], hwnd, dx.to_i32(), dy.to_i32(), 0u16, 0u16)
+                    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    notify_uga_msg_wake(h)
                 }
             }
             .DumpBreakdown => {
@@ -365,15 +369,63 @@ priv fn finalize_and_write_diag_reports(
     fast_leaf: [(str, u64)],
     emit_json_stdout: bool,
 ) needs { std.sys.Fs, std.sys.Clock, OutputSink } {
+    finalize_and_write_diag_reports_mode(
+        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false,
+    )
+}
+
+priv fn finalize_and_write_diag_reports_mode(
+    h: RunnerHandle,
+    report_json_path: Option<str>,
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    steps: u64,
+    host_calls: u64,
+    unresolved: [str],
+    mod_count: u64,
+    fast_leaf: [(str, u64)],
+    emit_json_stdout: bool,
+    nonblocking: bool,
+) needs { std.sys.Fs, std.sys.Clock, OutputSink } {
     let now = std.sys.Clock.now()
-    let boot = with_meta(h) { mut m => m.boot_ns }
+    let boot = std.sync.Shared.with(h.inner) { ri => ri.atomics.boot_ns }
     let elapsed_ms = if now >= boot { (now - boot) / 1_000_000u64 } else { 0u64 }
-    let (sm, tb) = with_aot_rt(h) { mut rt => (rt.static_mods, rt.total_blocks) }
+    let (sm, tb) = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.aot_rt.try_with { mut rt => (rt.static_mods, rt.total_blocks) } ?? (0u64, 0u64)
+        }
+    } else {
+        with_aot_rt(h) { mut rt => (rt.static_mods, rt.total_blocks) }
+    }
     let (pso_ok, pso_err) = std.sync.Shared.with(h.inner) { ri =>
         (ri.atomics.gpu_pso_ok.load(.Relaxed), ri.atomics.gpu_pso_err.load(.Relaxed))
     }
-    let pso_hits = with_fence_waits(h) { mut q => q.pso_archive_hits }
-    let ds_opt: Option<DiagState> = with_diag(h) { mut slot => std.mem.take(mut slot) }
+    let pso_hits = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            ri.ext.fence_waits.try_with { mut q => q.pso_archive_hits } ?? 0u64
+        }
+    } else {
+        with_fence_waits(h) { mut q => q.pso_archive_hits }
+    }
+    let (st_hits, st_misses, st_disk_hits) = std.sync.Shared.with(h.inner) { ri =>
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses, sc.disk_hits) } ?? (0u64, 0u64, 0u64)
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses, sc.disk_hits) }
+        }
+    }
+    let tier1_compiles = if st_misses >= st_disk_hits { st_misses - st_disk_hits } else { 0u64 }
+    let ds_opt: Option<DiagState> = if nonblocking {
+        std.sync.Shared.with(h.inner) { ri =>
+            match (ri.ext.diag.try_with { mut slot => std.mem.take(mut slot) }) {
+                .Some(inner) => move inner
+                .None => .None
+            }
+        }
+    } else {
+        with_diag(h) { mut slot => std.mem.take(mut slot) }
+    }
     if move ds_opt is .Some(ds) {
         let rep = move ds.pipeline.boot_report
         rep.set_exit_code(exit_code.to_i32())
@@ -388,6 +440,8 @@ priv fn finalize_and_write_diag_reports(
         rep.pso_compiled = pso_ok
         rep.pso_failures = pso_err
         rep.pso_cache_hits = pso_hits
+        rep.tier1_cache_hits = st_hits
+        rep.tier1_compiles = tier1_compiles
         for u in unresolved {
             let _ = rep.record_unresolved_import(u)
         }

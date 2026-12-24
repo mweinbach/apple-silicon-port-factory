@@ -426,16 +426,21 @@ priv fn pump_host_events_on_main(
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     collect_host_events_on_main(h, mut pending, mut pending_extras)
     if pending.is_empty() && pending_extras.is_empty() { return }
-    if std.sync.Shared.with(h.inner, { ri_h => try_take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+    if std.sync.Shared.with(h.inner, { ri_h => try_take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
         let ex_batch = std.mem.replace(mut pending_extras, [])
-        apply_host_event_extras(mut uga, ex_batch.view_of())
-        let no_legacy = win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga)
+        apply_host_event_extras(mut uga[0], ex_batch.view_of())
+        let no_legacy = win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0])
         let batch = std.mem.replace(mut pending, [])
+        let posted = false
         for m in move batch {
             if no_legacy && is_legacy_mouse_msg(m.1) { continue }
-            let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, m.0, m.1, m.2, m.3)
+            let _ = win32_user_gdi_advapi.post_message_w(mut uga[0].user32, m.0, m.1, m.2, m.3)
+            posted = true
         }
-        put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        if posted {
+            notify_uga_msg_wake(h)
+        }
     }
 }
 

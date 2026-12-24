@@ -93,6 +93,17 @@ priv const DEC_ERR_UNSUPPORTED: u64 = 4u64
 priv const DEC_ERR_INVALID_MODRM: u64 = 5u64
 priv const DEC_ERR_INVALID_LOCK: u64 = 6u64
 
+/// Process-exit hook wired only from `main.blood` so `--timeout-secs` can exit
+/// promptly via `std.os.exit` when detached workers remain blocked in `MTL4Compiler`,
+/// while in-process tests inherit `RunnerFastExitNone` and return `RunOutput`.
+pub shareable service RunnerFastExit default RunnerFastExitNone {
+    fn exit_now(code: u8)
+}
+
+pub layer RunnerFastExitNone: RunnerFastExit {
+    fn exit_now(_code: u8) {}
+}
+
 /// Anchors the internal `@c_fn("aspf_runner_burst")` trampoline passed to
 /// `port_signals.with_fault_trap`. Zero external C symbols or C sources.
 pub shareable extern service RunnerSyms {
@@ -981,6 +992,8 @@ priv struct SharedMeta {
     tp_group_inflight: Map<u64, u64>
     wait_buf_va: u64
     wait_buf_len: u64
+    sync_cache_va: u64
+    sync_cache_len: u64
     host_windows: Map<u64, u64>
     win_to_hwnd: Map<u64, u64>
     host_window_layers: Map<u64, u64>
@@ -1053,7 +1066,7 @@ priv struct RunnerInner {
     crt: std.sync.Mutex<Option<win32_crt.CrtState>>
     crt_files: std.sync.Mutex<CrtFileTable>
     winmm: std.sync.Mutex<Option<win32_winmm.WinmmState>>
-    uga: std.sync.Mutex<Option<win32_user_gdi_advapi.UserGdiAdvapiState>>
+    uga: std.sync.Mutex<Vec<win32_user_gdi_advapi.UserGdiAdvapiState>>
     ws2: std.sync.Mutex<Option<win32_ws2.Ws2State>>
     reg_state: std.sync.Mutex<Option<win32_registry.RegistryState>>
     com: std.sync.Mutex<Option<win32_com_shell.ComShellState>>
@@ -1069,6 +1082,7 @@ priv struct RunnerInner {
     sync_wakes: std.sync.Shared<WakeBucket256>
     sync_global_wake: WakeBucket
     exit_wake: WakeBucket
+    uga_msg_wake: WakeBucket
     slot_wakes: WakeBucket9
     last_code_gen: std.sync.Atomic<u64>
     code_inv: std.sync.Mutex<CodeInvRing>
@@ -1108,7 +1122,7 @@ priv fn new_runner_handle(
         crt: std.sync.Mutex.new(move crt)
         crt_files: std.sync.Mutex.new(move crt_files)
         winmm: std.sync.Mutex.new(move winmm)
-        uga: std.sync.Mutex.new(move uga)
+        uga: std.sync.Mutex.new(opt_into_boxed_vec(move uga))
         ws2: std.sync.Mutex.new(move ws2)
         reg_state: std.sync.Mutex.new(move reg_state)
         com: std.sync.Mutex.new(move com)
@@ -1124,6 +1138,7 @@ priv fn new_runner_handle(
         sync_wakes: new_wake_table_256()
         sync_global_wake: new_wake_bucket()
         exit_wake: new_wake_bucket()
+        uga_msg_wake: new_wake_bucket()
         slot_wakes: new_slot_wakes()
         last_code_gen: std.sync.Atomic.new(init_code_gen)
         code_inv: std.sync.Mutex.new(new_code_inv_ring(init_code_gen))
@@ -1142,12 +1157,13 @@ priv fn close_runner_inner(move r: RunnerInner) {
     let RunnerInner {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
         jit_engines, aot_table, aot_rt, mapper, meta, call_counts, atomics: _,
-        cv_wakes, sync_wakes, sync_global_wake, exit_wake, slot_wakes,
+        cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
         last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, spawn_tx,
     } = r
     let _ = std.sync.Mutex.into_inner(move code_inv)
     std.sync.Sink.release(move spawn_tx)
     close_slot_wakes(move slot_wakes)
+    close_wake_bucket(move uga_msg_wake)
     close_wake_bucket(move exit_wake)
     close_wake_bucket(move sync_global_wake)
     close_wake_table_256(move sync_wakes)
@@ -1256,7 +1272,7 @@ priv fn with_winmm_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_winmm
     std.sync.Shared.with(h.inner) { ri => ri.winmm.with(f) }
 }
 
-priv fn with_uga_slot<R: ?Discard>(h: RunnerHandle, f: |mut Option<win32_user_gdi_advapi.UserGdiAdvapiState>| -> R from { f }) -> R {
+priv fn with_uga_slot<R: ?Discard>(h: RunnerHandle, f: |mut Vec<win32_user_gdi_advapi.UserGdiAdvapiState>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.uga.with(f) }
 }
 
@@ -1297,7 +1313,8 @@ priv fn destroy_runner_state(
         }
     }
     // 1b. Extended 25 packages (idempotent, only lazily created states are destroyed).
-    std.sync.Shared.with(h.inner) { ri => destroy_ext_states(ri.ext) }
+    let is_to = is_timeout_exit(h)
+    std.sync.Shared.with(h.inner) { ri => destroy_ext_states(ri.ext, is_to) }
     // 1c. Unmap VFS-backed CRT `_iobuf` slabs and scratch pages before `nt.destroy()`.
     destroy_crt_files(h)
     destroy_all_host_windows(h)
@@ -1313,7 +1330,7 @@ priv fn destroy_runner_state(
         }
     }
     with_uga_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(st) {
+        if (try slot.pop()) is .Ok(st) {
             st.destroy()
         }
     }
@@ -1370,6 +1387,11 @@ priv fn destroy_runner_state(
             let _ = (try port_guest_mem.vm_free(meta.wait_buf_va, meta.wait_buf_len)).is_ok()
             meta.wait_buf_va = 0u64
             meta.wait_buf_len = 0u64
+        }
+        if meta.sync_cache_va != 0u64 && meta.sync_cache_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.sync_cache_va, meta.sync_cache_len)).is_ok()
+            meta.sync_cache_va = 0u64
+            meta.sync_cache_len = 0u64
         }
         for wp in meta.wine_stub_pages {
             if wp.0 != 0u64 && wp.1 != 0u64 {
@@ -2641,10 +2663,8 @@ priv layer RunnerExternalHandleHook(
             return false
         }
         with_uga_slot(h) { mut slot =>
-            if std.mem.take(mut slot) is .Some(st) {
-                let closed = route_external_close(mut st, handle)
-                slot = .Some(move st)
-                return closed
+            if !slot.is_empty() {
+                return route_external_close(mut slot[0], handle)
             }
             false
         }
@@ -2657,12 +2677,23 @@ priv layer RunnerEventSignaler(
     defer close_runner_handle(move h)
 
     fn signal_event(h_event: u64) {
-        with_nt_slot(h) { mut slot =>
+        let wake = with_nt_slot(h) { mut slot =>
             if slot is .Some(nt) {
-                let _ = win32_ntdll.nt_set_event(nt, h_event, 0u64)
+                let manual = match nt.handles.get(h_event) {
+                    .Some(.Event(ev)) => ev.is_manual_reset()
+                    _ => true
+                }
+                let st = win32_ntdll.nt_set_event(nt, h_event, 0u64)
+                if st >= 0i32 {
+                    if manual { SYNC_WAKE_ALL } else { 1u32 }
+                } else {
+                    SYNC_WAKE_NONE
+                }
+            } else {
+                SYNC_WAKE_NONE
             }
         }
-        notify_sync_handle(h, h_event)
+        dispatch_sync_wake(h, h_event, wake)
     }
 
     fn event_state_slot(h_event: u64) -> u64 {
@@ -3707,8 +3738,33 @@ priv fn dispatch_ntdll_call(
         emit_stderr_line("error: re-entrant ntdll.dll!$name while NtdllState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll!$name" })
     }
+    let nt_sync_meta: (bool, bool, bool) = if id == win32_ntdll.EXP_NT_SET_EVENT || id == win32_ntdll.EXP_NT_PULSE_EVENT {
+        let manual = match nt.handles.get(args.arg(0u64)) {
+            .Some(.Event(ev)) => ev.is_manual_reset()
+            _ => true
+        }
+        (manual, false, false)
+    } else if id == win32_ntdll.EXP_NT_RELEASE_MUTANT {
+        let last_rec = match nt.handles.get(args.arg(0u64)) {
+            .Some(.Mutant(mtx)) => match (try mtx.recursion_count()) {
+                .Ok(rec) => rec <= 1u32
+                .Err(_) => true
+            }
+            _ => false
+        }
+        (false, last_rec, false)
+    } else if id == win32_ntdll.EXP_NT_CLOSE {
+        (false, false, is_sync_wait_obj(nt, args.arg(0u64)))
+    } else if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && (args.u32(6u64) & 1u32) != 0u32 {
+        (false, false, is_sync_wait_obj(nt, args.arg(1u64)))
+    } else {
+        (false, false, false)
+    }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, args)
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if nt_sync_meta.2 {
+        invalidate_sync_cache(h)
+    }
     if id == win32_ntdll.EXP_NT_PROTECT_VIRTUAL_MEMORY {
         if outcome is .Return(0u32) {
             let new_prot = args.u32(3u64) & 0xFFu32
@@ -3732,13 +3788,25 @@ priv fn dispatch_ntdll_call(
     {
         notify_lock_all(h, args.arg(0u64))
     }
-    if id == win32_ntdll.EXP_NT_SET_EVENT
-        || id == win32_ntdll.EXP_NT_RESET_EVENT
-        || id == win32_ntdll.EXP_NT_CLEAR_EVENT
-        || id == win32_ntdll.EXP_NT_PULSE_EVENT
-        || id == win32_ntdll.EXP_NT_RELEASE_MUTANT
-        || id == win32_ntdll.EXP_NT_RELEASE_SEMAPHORE
-        || id == win32_ntdll.EXP_NT_SET_TIMER
+    let nt_ok = match outcome {
+        .Return(v) => v.cast_signed() >= 0i32
+        .Return64(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed() >= 0i32
+        _ => false
+    }
+    if id == win32_ntdll.EXP_NT_SET_EVENT || id == win32_ntdll.EXP_NT_PULSE_EVENT {
+        if nt_ok {
+            dispatch_sync_wake(h, args.arg(0u64), if nt_sync_meta.0 { SYNC_WAKE_ALL } else { 1u32 })
+        }
+    } else if id == win32_ntdll.EXP_NT_RELEASE_MUTANT {
+        if nt_ok && nt_sync_meta.1 {
+            notify_sync_handle_one(h, args.arg(0u64))
+        }
+    } else if id == win32_ntdll.EXP_NT_RELEASE_SEMAPHORE {
+        let rel = args.i32(1u64)
+        if nt_ok && rel > 0i32 {
+            notify_sync_handle_count(h, args.arg(0u64), rel.cast_unsigned())
+        }
+    } else if id == win32_ntdll.EXP_NT_SET_TIMER
         || id == win32_ntdll.EXP_NT_CANCEL_TIMER
         || id == win32_ntdll.EXP_NT_CLOSE
     {
@@ -4523,6 +4591,7 @@ priv fn dispatch_kernel32_call_body(
             put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll DuplicateHandle" })
         }
+        let dup_closed_sync = (args.u32(6u64) & 1u32) != 0u32 && is_sync_wait_obj(nt, args.arg(1u64))
         let dup_res = win32_kernel32.duplicate_handle_checked(
             mut k32, mut nt,
             args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64),
@@ -4532,6 +4601,9 @@ priv fn dispatch_kernel32_call_body(
         let dst_is_cur = win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if dup_closed_sync {
+            invalidate_sync_cache(h)
+        }
         match dup_res {
             .Handled(v) => return .Continue { rax: v.to_u64() }
             .ExternalSource { source_handle, target_handle_va, close_source, .. } => {
@@ -4580,10 +4652,10 @@ priv fn dispatch_kernel32_call_body(
         || id == win32_kernel32.EXP_RELEASE_MUTEX
         || id == win32_kernel32.EXP_RELEASE_SEMAPHORE
     {
-        let .Some(rc) = dispatch_k32_nt_sync_inplace(h, id, args) else {
+        let .Some((rc, wake)) = dispatch_k32_nt_sync_inplace(h, id, args) else {
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 nt-op #$id" })
         }
-        notify_sync_handle(h, args.arg(0u64))
+        dispatch_sync_wake(h, args.arg(0u64), wake)
         return .Continue { rax: rc.to_u64() }
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE
@@ -4594,6 +4666,7 @@ priv fn dispatch_kernel32_call_body(
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 nt-op #$id" })
         }
         let closed_nt = false
+        let closed_sync = false
         let res: DispatchAction = if id == win32_kernel32.EXP_CLOSE_HANDLE {
             let hobj = args.arg(0u64)
             if win32_kernel32.is_k32_owned_handle(hobj) {
@@ -4606,6 +4679,7 @@ priv fn dispatch_kernel32_call_body(
                 return .Continue { rax: ok }
             }
             closed_nt = true
+            closed_sync = is_sync_wait_obj(nt, hobj)
             .Continue { rax: win32_kernel32.close_handle(mut nt, hobj).to_u64() }
         } else if id == win32_kernel32.EXP_EXIT_PROCESS {
             let code = args.u32(0u64)
@@ -4624,6 +4698,9 @@ priv fn dispatch_kernel32_call_body(
             }
         }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if closed_sync {
+            invalidate_sync_cache(h)
+        }
         if closed_nt {
             notify_sync_handle(h, args.arg(0u64))
         }
@@ -5259,6 +5336,129 @@ priv fn dispatch_crt_call_body(
     apply_crt_outcome(h, mut cpu, id, res.outcome)
 }
 
+priv fn is_uga_msg_posting_export(id: u32) -> bool {
+    id == win32_user_gdi_advapi.EXPORT_POST_MESSAGE_W
+        || id == win32_user_gdi_advapi.EXPORT_POST_MESSAGE_A
+        || id == win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW
+        || id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 34u32
+        || id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 35u32
+        || id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 80u32
+        || id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 81u32
+}
+
+priv fn uga_needs_inline_main_pump(h: RunnerHandle) -> bool needs { win32_window.WindowAppkitFfi } {
+    if !win32_window.is_main_thread() {
+        return false
+    }
+    with_meta(h) { mut m =>
+        m.windowed && !m.host_windows.is_empty() && !m.win_pump_active
+    }
+}
+
+/// Probe `user32` message queue directly inside `ri.uga` (zero `UserGdiAdvapiState`
+/// `memmove`, zero `Mutex.new` staging, zero `notify_slot_wake`). Falls back to
+/// `take_boxed_slot_mt` only when inline main-thread AppKit pumping is required or
+/// another thread temporarily owns `SLOT_UGA`.
+priv fn peek_uga_message_inplace(
+    h: RunnerHandle,
+    id: u32,
+    msg_va: u64,
+    hwnd: u64,
+    f_min: u32,
+    f_max: u32,
+) -> Option<(i32, bool)> needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if uga_needs_inline_main_pump(h) {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return .None
+        }
+        maybe_pump_host_events(h, mut uga[0])
+        let got = if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
+            win32_user_gdi_advapi.peek_message_a(mut uga[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+        } else {
+            win32_user_gdi_advapi.peek_message_w(mut uga[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+        }
+        let bad_hwnd = got == 0i32 && hwnd != 0u64 && uga[0].user32.get_window(hwnd).is_none()
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        return .Some((got, bad_hwnd))
+    }
+    let direct: Option<(i32, bool)> = with_uga_slot(h) { mut slot =>
+        if slot.is_empty() {
+            return .None
+        }
+        let got = if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
+            win32_user_gdi_advapi.peek_message_a(mut slot[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+        } else {
+            win32_user_gdi_advapi.peek_message_w(mut slot[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+        }
+        let bad_hwnd = got == 0i32 && hwnd != 0u64 && slot[0].user32.get_window(hwnd).is_none()
+        .Some((got, bad_hwnd))
+    }
+    if direct.is_some() {
+        return direct
+    }
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return .None
+    }
+    let got = if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
+        win32_user_gdi_advapi.peek_message_a(mut uga[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+    } else {
+        win32_user_gdi_advapi.peek_message_w(mut uga[0].user32, msg_va, hwnd, f_min, f_max, win32_user_gdi_advapi.PM_REMOVE)
+    }
+    let bad_hwnd = got == 0i32 && hwnd != 0u64 && uga[0].user32.get_window(hwnd).is_none()
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    .Some((got, bad_hwnd))
+}
+
+priv fn dispatch_uga_get_message(
+    h: RunnerHandle,
+    id: u32,
+    msg_va: u64,
+    hwnd: u64,
+    f_min: u32,
+    f_max: u32,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_window.WindowAppkitFfi } {
+    if msg_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: std.u64.MAX }
+    }
+    loop {
+        let seen_epoch = load_uga_msg_epoch(h)
+        let .Some((got, bad_hwnd)) = peek_uga_message_inplace(h, id, msg_va, hwnd, f_min, f_max) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant GetMessage" })
+        }
+        if got != 0i32 {
+            let msg_id = (try port_guest_mem.rd_u32(msg_va + win32_user_gdi_advapi.MSG_OFF_MESSAGE)).ok() ?? 0u32
+            return .Continue { rax: if msg_id == win32_user_gdi_advapi.WM_QUIT { 0u64 } else { 1u64 } }
+        }
+        if bad_hwnd {
+            win32_rt_base.tls_set_last_error(1400u32)
+            return .Continue { rax: std.u64.MAX }
+        }
+        if is_process_exiting(h) {
+            return .Continue { rax: 0u64 }
+        }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in GetMessage" })
+                .Exiting => .Continue { rax: 0u64 }
+                .Done(v) => .Continue { rax: v.to_u64() }
+            }
+        }
+        let wait_ns = if uga_needs_inline_main_pump(h) { UGA_MSG_WINDOWED_POLL_NS } else { WAKE_FALLBACK_NS }
+        let (has_dl, dl_ns) = std.sync.Shared.with(h.inner) { ri => (ri.atomics.has_deadline, ri.atomics.deadline_ns) }
+        if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns {
+                mark_process_exiting(h)
+                return .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in GetMessage" })
+            }
+            wait_ns = std.num.min(wait_ns, dl_ns - now)
+        }
+        wait_uga_msg_wake(h, seen_epoch, wait_ns)
+    }
+}
+
 priv fn dispatch_uga_call(
     h: RunnerHandle,
     id: u32,
@@ -5324,8 +5524,8 @@ priv fn dispatch_uga_call(
             return .Continue { rax: 0u64 }
         }
         let wndproc_va: u64 = with_uga_slot(h) { mut slot =>
-            if slot is .Some(st) {
-                return win32_user_gdi_advapi.effective_wndproc(st, msg.hwnd)
+            if !slot.is_empty() {
+                return win32_user_gdi_advapi.effective_wndproc(slot[0], msg.hwnd)
             }
             0u64
         }
@@ -5349,15 +5549,15 @@ priv fn dispatch_uga_call(
         || id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W
     {
         let vp: u64 = with_uga_slot(h) { mut slot =>
-            if slot is .Some(st) { win32_user_gdi_advapi.effective_wndproc(st, rcx) } else { 0u64 }
+            if !slot.is_empty() { win32_user_gdi_advapi.effective_wndproc(slot[0], rcx) } else { 0u64 }
         }
         return .Continue { rax: if vp != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(vp, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) } else { 0u64 } }
     }
     if id == win32_user_gdi_advapi.EXPORT_ENUM_DISPLAY_MONITORS {
         if r8 == 0u64 { return .Continue { rax: 0u64 } }
         let (mons, dw, dh) = with_uga_slot(h) { mut slot =>
-            if slot is .Some(st) {
-                (win32_user_gdi_advapi.get_monitors(st), st.display.width, st.display.height)
+            if !slot.is_empty() {
+                (win32_user_gdi_advapi.get_monitors(slot[0]), slot[0].display.width, slot[0].display.height)
             } else {
                 let empty_mons: Vec<win32_user_gdi_advapi.MonitorDesc> = []
                 (move empty_mons, 1920u32, 1080u32)
@@ -5401,59 +5601,7 @@ priv fn dispatch_uga_call(
         return .Continue { rax: 1u64 }
     }
     if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_W || id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
-        if rcx == 0u64 {
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
-            return .Continue { rax: std.u64.MAX }
-        }
-        let f_min = (r8 & 0xFFFF_FFFFu64).to_u32()
-        let f_max = (r9 & 0xFFFF_FFFFu64).to_u32()
-        loop {
-            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant GetMessage" })
-            }
-            maybe_pump_host_events(h, mut uga)
-            let got = if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
-                win32_user_gdi_advapi.peek_message_a(
-                    mut uga.user32,
-                    rcx,
-                    rdx,
-                    f_min,
-                    f_max,
-                    win32_user_gdi_advapi.PM_REMOVE,
-                )
-            } else {
-                win32_user_gdi_advapi.peek_message_w(
-                    mut uga.user32,
-                    rcx,
-                    rdx,
-                    f_min,
-                    f_max,
-                    win32_user_gdi_advapi.PM_REMOVE,
-                )
-            }
-            let bad_hwnd = got == 0i32 && rdx != 0u64 && uga.user32.get_window(rdx).is_none()
-            put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
-            if got != 0i32 {
-                let msg_id = (try port_guest_mem.rd_u32(rcx + win32_user_gdi_advapi.MSG_OFF_MESSAGE)).ok() ?? 0u32
-                return .Continue { rax: if msg_id == win32_user_gdi_advapi.WM_QUIT { 0u64 } else { 1u64 } }
-            }
-            if bad_hwnd {
-                win32_rt_base.tls_set_last_error(1400u32)
-                return .Continue { rax: std.u64.MAX }
-            }
-            if is_process_exiting(h) {
-                return .Continue { rax: 0u64 }
-            }
-            let abort = check_wait_abort(h)
-            if !(abort is .None) {
-                return match wait_abort_result(abort) {
-                    .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in GetMessage" })
-                    .Exiting => .Continue { rax: 0u64 }
-                    .Done(v) => .Continue { rax: v.to_u64() }
-                }
-            }
-            sleep_brief_ns(200_000u64)
-        }
+        return dispatch_uga_get_message(h, id, rcx, rdx, (r8 & 0xFFFF_FFFFu64).to_u32(), (r9 & 0xFFFF_FFFFu64).to_u32())
     }
     if id == win32_user_gdi_advapi.EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX {
         let count = (rcx & 0xFFFF_FFFFu64).to_u32()
@@ -5490,25 +5638,25 @@ priv fn dispatch_uga_call(
         sync_clipboard_on_open(h)
     }
     let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
-    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant user/gdi/advapi #$id" })
     }
     if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W
         || id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_A
     {
-        maybe_pump_host_events(h, mut uga)
+        maybe_pump_host_events(h, mut uga[0])
     }
     if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && (meta_is_verbose(h) || meta_trace_gpu(h)) {
         let cls_s = if rdx > 0xFFFFu64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 128u64)).ok() ?? "" } else { "#$rdx" }
         let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
         emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
     }
-    let res = win32_user_gdi_advapi.dispatch_by_id(mut uga, id, uga_args)
+    let res = win32_user_gdi_advapi.dispatch_by_id(mut uga[0], id, uga_args)
     let created_sz: Option<(u32, u32)> = if (id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W
         || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A)
     {
         if res is .Some(v) && v != 0u64 {
-            if uga.user32.get_window(v) is .Some(wr) && wr.width > 0i32 && wr.height > 0i32 {
+            if uga[0].user32.get_window(v) is .Some(wr) && wr.width > 0i32 && wr.height > 0i32 {
                 .Some((wr.width.cast_unsigned(), wr.height.cast_unsigned()))
             } else {
                 .None
@@ -5519,7 +5667,10 @@ priv fn dispatch_uga_call(
     } else {
         .None
     }
-    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    if is_uga_msg_posting_export(id) {
+        notify_uga_msg_wake(h)
+    }
     match res {
         .Some(v) => {
             if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && v != 0u64 {
@@ -7569,9 +7720,12 @@ priv fn handle_syscall_stop(
         dispatch_syscall_remove_iocp(h, r10, rdx, r8, r9, arg5)
     } else if ssn == 0x000Au32 {
         if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
-            let st = win32_ntdll.nt_release_semaphore(nt, r10, (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed(), r8)
+            let rel = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let st = win32_ntdll.nt_release_semaphore(nt, r10, rel, r8)
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-            notify_sync_handle(h, r10)
+            if st >= 0i32 && rel > 0i32 {
+                notify_sync_handle_count(h, r10, rel.cast_unsigned())
+            }
             st.cast_unsigned().to_u64()
         } else {
             0xC000_0001u64
@@ -9224,6 +9378,8 @@ priv fn make_empty_meta(
         tp_group_inflight: Map.new()
         wait_buf_va: 0u64
         wait_buf_len: 0u64
+        sync_cache_va: 0u64
+        sync_cache_len: 0u64
         host_windows: Map.new()
         win_to_hwnd: Map.new()
         host_window_layers: Map.new()
@@ -9542,12 +9698,86 @@ priv fn exec_mode_label(jit_enabled: bool, aot_enabled: bool, aot_only: bool) ->
     if aot_only { "aot-only" } else if jit_enabled && aot_enabled { "jit+aot" } else if jit_enabled { "jit" } else { "interp" }
 }
 
+priv fn try_sync_meta_for_timeout_report(
+    ri: RunnerInner,
+    steps_used: u64,
+    host_calls: u64,
+    gpu_exec: u64,
+    gpu_pso_ok: u64,
+    gpu_pso_err: u64,
+    gpu_presents: u64,
+) -> Vec<str> {
+    ri.meta.try_with { mut m =>
+        m.limits.steps_used = 0u64
+        m.limits.record_steps(steps_used)
+        m.host_calls = host_calls
+        m.gpu_exec_lists = gpu_exec
+        m.gpu_pso_ok = gpu_pso_ok
+        m.gpu_pso_err = gpu_pso_err
+        m.gpu_presents = gpu_presents
+        m.unresolved_labels.clone()
+    } ?? []
+}
+
+/// Flush `.aot` session marker, `--report-json`, and `[gpu-summary]`/`[top-call]`
+/// without blocking on locks held by detached worker threads (e.g. inside `MTL4Compiler`),
+/// prior to calling `RunnerFastExit.exit_now(EXIT_TIMEOUT)`.
+priv fn emit_timeout_fast_exit_reports(
+    handle: RunnerHandle,
+    report_json_path: Option<str>,
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    mod_count: u64,
+    json_out: bool,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
+    finalize_aot_session_clean(handle)
+    let steps_used = load_steps_used(handle)
+    let host_calls = load_host_calls(handle)
+    let (gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents) = std.sync.Shared.with(handle.inner) { ri =>
+        (
+            ri.atomics.gpu_exec_lists.load(.Acquire),
+            ri.atomics.gpu_pso_ok.load(.Acquire),
+            ri.atomics.gpu_pso_err.load(.Acquire),
+            ri.atomics.gpu_presents.load(.Acquire),
+        )
+    }
+    let labels: Vec<str> = std.sync.Shared.with(handle.inner) { ri =>
+        try_sync_meta_for_timeout_report(ri, steps_used, host_calls, gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents)
+    }
+    let fast_leaf = collect_fast_leaf_histogram(handle)
+    finalize_and_write_diag_reports_mode(
+        handle,
+        report_json_path,
+        pe_path,
+        exit_code,
+        stop_reason,
+        steps_used,
+        host_calls,
+        labels.view_of(),
+        mod_count,
+        fast_leaf.view_of(),
+        json_out,
+        true,
+    )
+    emit_gpu_and_call_summary_mode(handle, true)
+}
+
 /// Execute a parsed `RunnerConfig` against an explicit `RunnerEnv`.
 /// Streams stdout/stderr through `OutputSink` and returns `RunOutput` metadata.
 pub fn run_config(
     cfg: RunnerConfig,
     env_in: RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
+    provide { RunnerFastExitNone } {
+        run_config_inner(cfg, env_in)
+    }
+}
+
+priv fn run_config_inner(
+    cfg: RunnerConfig,
+    env_in: RunnerEnv,
+) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks, RunnerFastExit } {
     let env = env_in.clone()
     let verbose = cfg.verbose
     let in_bundle = env.bundle_contents.is_some()
@@ -10538,12 +10768,27 @@ pub fn run_config(
             mark_process_exiting(handle)
             wake_fence_watcher(handle)
             std.sync.Shared.with(handle.inner) { ri => std.sync.Sink.close(ri.spawn_tx) }
+            if env.allow_fast_timeout_exit
+                && cfg.timeout_secs.is_some()
+                && main_res.0 == EXIT_TIMEOUT
+                && main_res.1.starts_with("timeout")
+            {
+                if !wait_spawner_done_bounded(handle, TIMEOUT_JOIN_GRACE_NS) {
+                    emit_timeout_fast_exit_reports(
+                        handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
+                    )
+                    RunnerFastExit.exit_now(EXIT_TIMEOUT)
+                }
+            }
             std.tasks.Task.join_ok(move spawner_task)
             main_res
     }
     close_and_drop_spawn_ch(move spawn_ch)
     final_code = run_res.0
     final_reason = run_res.1
+    if final_code == EXIT_TIMEOUT {
+        mark_timeout_exit(handle)
+    }
     if final_code != EXIT_FAULT {
         finalize_aot_session_clean(handle)
     }
@@ -10599,7 +10844,7 @@ pub fn run_config(
 pub fn run_args_streaming(
     args: [str],
     env: RunnerEnv,
-) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
+) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks, RunnerFastExit } {
     match (try parse_args(args)) {
         .Err(CliError { message }) => {
             emit_stderr_line("error: $message")
@@ -10614,6 +10859,6 @@ pub fn run_args_streaming(
             emit_stdout(format_version())
             RunOutput.with_code(EXIT_OK, "version")
         }
-        .Ok(.Run(cfg)) => run_config(cfg, env)
+        .Ok(.Run(cfg)) => run_config_inner(cfg, env)
     }
 }

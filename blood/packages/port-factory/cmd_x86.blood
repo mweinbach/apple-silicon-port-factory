@@ -827,12 +827,27 @@ priv fn cmd_verify_x86(
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
+priv struct PcMapBaseOverride {
+    module: str
+    banks: Vec<(u64, u64)>
+    explicit_banks: bool = false
+}
+
+priv const PCMAP_STUB_PAGE_BYTES: u64 = 0x1000u64
+
+@derive(Eq, Show)
+priv enum PcMapAddrHit {
+    Code { module: str, rva: u64, len: u8 }
+    StubBank { module: str, bank_idx: u64 }
+}
+
+@derive(Eq, Show)
 priv struct PcMapArgs {
     target: str
     offsets: Vec<u64>
     sample_file: Option<str>
     module_filter: Option<str>
-    base_overrides: Vec<(str, u64)> = []
+    base_overrides: Vec<PcMapBaseOverride> = []
 }
 
 priv fn pcmap_module_matches_spec(pm_module: str, spec_lower: str) -> bool {
@@ -882,54 +897,136 @@ priv fn parse_pcmap_hex_at(raw: [u8], start: u64) -> Option<(u64, u64)> {
     .Some((val, i))
 }
 
-priv fn lookup_addr_with_bases(
-    loaded: [(str, x86_aot_cache.PcMap)],
-    base_overrides: [(str, u64)],
+priv fn lookup_in_pcmap_bank(
+    bank: x86_aot_cache.PcMapBank,
+    flat_off: u64,
+) -> Option<(u64, u8)> {
+    let recs = bank.records.view_of()
+    if recs.is_empty() || flat_off > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let target = flat_off.to_u32()
+    let lo: u64 = 0u64
+    let hi = recs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if recs[mid].native_off <= target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let rec = recs[lo - 1u64]
+    if rec.insn_len == 0u8 {
+        .None
+    } else {
+        .Some((rec.guest_rva, rec.insn_len))
+    }
+}
+
+priv fn lookup_addr_in_pcmap_override(
+    pm: x86_aot_cache.PcMap,
+    ov: PcMapBaseOverride,
     addr: u64,
-) -> Option<(str, u64, u8)> {
-    let best_found = false
-    let best_base: u64 = 0u64
-    let best_mod: str = ""
-    let best_rva: u64 = 0u64
-    let best_len: u8 = 0u8
-    for ov in base_overrides {
-        let base = ov.1
+) -> Option<(u64, PcMapAddrHit)> {
+    let use_per_bank = ov.explicit_banks || ov.banks.len() > 1u64
+    if !use_per_bank {
+        if ov.banks.is_empty() {
+            return .None
+        }
+        let base = ov.banks[0].1
         if addr < base {
-            continue
+            return .None
         }
         let off = addr - base
         if off > std.u32.MAX.to_u64() {
+            return .None
+        }
+        if x86_aot_cache.lookup_guest_rva(pm, off) is .Some((rva, ilen)) {
+            return .Some((base, .Code { module: pm.module.clone(), rva, len: ilen }))
+        }
+        if !pm.banks.is_empty() && off < PCMAP_STUB_PAGE_BYTES {
+            return .Some((base, .StubBank { module: pm.module.clone(), bank_idx: 0u64 }))
+        }
+        return .None
+    }
+    let best_found = false
+    let best_base: u64 = 0u64
+    let best_hit: Option<PcMapAddrHit> = .None
+    let n_banks = pm.banks.len()
+    for entry in ov.banks {
+        let bi = entry.0
+        let rt_base = entry.1
+        if addr < rt_base || bi >= n_banks {
             continue
         }
-        if best_found && base < best_base {
-            continue
-        }
-        for pair in loaded {
-            if !pcmap_module_matches_spec(pair.1.module, ov.0) {
+        let delta = addr - rt_base
+        let bank = pm.banks[bi]
+        let bank_off = bank.bank_off.to_u64()
+        if bi + 1u64 < n_banks {
+            let next_off = pm.banks[bi + 1u64].bank_off.to_u64()
+            if next_off <= bank_off || delta >= next_off - bank_off {
                 continue
             }
-            if x86_aot_cache.lookup_guest_rva(pair.1, off) is .Some((rva, ilen)) {
-                best_found = true
-                best_base = base
-                best_mod = pair.1.module.clone()
-                best_rva = rva
-                best_len = ilen
-                break
-            }
+        }
+        if delta > std.u32.MAX.to_u64() || bank_off > std.u32.MAX.to_u64() - delta {
+            continue
+        }
+        if best_found && rt_base < best_base {
+            continue
+        }
+        let flat_off = bank_off + delta
+        if lookup_in_pcmap_bank(bank, flat_off) is .Some((rva, ilen)) {
+            best_found = true
+            best_base = rt_base
+            best_hit = .Some(.Code { module: pm.module.clone(), rva, len: ilen })
+        } else if delta < PCMAP_STUB_PAGE_BYTES {
+            best_found = true
+            best_base = rt_base
+            best_hit = .Some(.StubBank { module: pm.module.clone(), bank_idx: bi })
         }
     }
-    if best_found {
-        .Some((move best_mod, best_rva, best_len))
+    if best_hit is .Some(h) {
+        .Some((best_base, move h))
     } else {
         .None
     }
 }
 
+priv fn lookup_addr_with_bases(
+    loaded: [(str, x86_aot_cache.PcMap)],
+    base_overrides: [PcMapBaseOverride],
+    addr: u64,
+) -> Option<PcMapAddrHit> {
+    let best_found = false
+    let best_base: u64 = 0u64
+    let best_hit: Option<PcMapAddrHit> = .None
+    for ov in base_overrides {
+        for pair in loaded {
+            if !pcmap_module_matches_spec(pair.1.module, ov.module) {
+                continue
+            }
+            if lookup_addr_in_pcmap_override(pair.1, ov, addr) is .Some((rt_base, hit)) {
+                if !best_found || rt_base >= best_base {
+                    best_found = true
+                    best_base = rt_base
+                    best_hit = .Some(move hit)
+                }
+                break
+            }
+        }
+    }
+    best_hit
+}
+
 priv fn resolve_sample_line_with_bases(
     loaded: [(str, x86_aot_cache.PcMap)],
-    base_overrides: [(str, u64)],
+    base_overrides: [PcMapBaseOverride],
     line: str,
-) -> Option<(str, u64, u8)> {
+) -> Option<PcMapAddrHit> {
     let raw: [u8] = line
     let i: u64 = 0u64
     while i + 2u64 <= raw.len() {
@@ -950,7 +1047,7 @@ priv fn resolve_sample_line_with_bases(
 
 priv fn resolve_sample_with_bases(
     loaded: [(str, x86_aot_cache.PcMap)],
-    base_overrides: [(str, u64)],
+    base_overrides: [PcMapBaseOverride],
     sample_text: str,
 ) -> str {
     if sample_text.is_empty() {
@@ -968,21 +1065,30 @@ priv fn resolve_sample_with_bases(
     let ends_nl = sample_text.ends_with("\n")
     for li in 0u64..lines.len() {
         let line = lines[li]
-        if resolve_sample_line_with_bases(loaded, base_overrides, line) is .Some((mod_name, rva, ilen)) {
-            out.push_str(line)
-            out.push_str(" [")
-            out.push_str(mod_name)
-            out.push_str("+0x")
-            let rva_s: str = ""
-            std.text.push_hex_u64(mut rva_s, rva, 1u64)
-            out.push_str(rva_s)
-            out.push_str(" len=$ilen]")
-        } else {
-            let cur = line.clone()
-            for pair in loaded {
-                cur = x86_aot_cache.resolve_sample_text(pair.1, cur)
+        match resolve_sample_line_with_bases(loaded, base_overrides, line) {
+            .Some(.Code { module: mod_name, rva, len: ilen }) => {
+                out.push_str(line)
+                out.push_str(" [")
+                out.push_str(mod_name)
+                out.push_str("+0x")
+                let rva_s: str = ""
+                std.text.push_hex_u64(mut rva_s, rva, 1u64)
+                out.push_str(rva_s)
+                out.push_str(" len=$ilen]")
             }
-            out.push_str(cur)
+            .Some(.StubBank { module: mod_name, bank_idx }) => {
+                out.push_str(line)
+                out.push_str(" ")
+                out.push_str(mod_name)
+                out.push_str(" [stub-bank-$bank_idx]")
+            }
+            .None => {
+                let cur = line.clone()
+                for pair in loaded {
+                    cur = x86_aot_cache.resolve_sample_text(pair.1, cur)
+                }
+                out.push_str(cur)
+            }
         }
         if li + 1u64 < lines.len() || ends_nl {
             out.push_byte('\n')

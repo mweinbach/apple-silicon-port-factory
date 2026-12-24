@@ -217,9 +217,13 @@ priv fn dispatch_ws2_call(
     }
     if id == WS2_ID_WSA_CLOSE_EVENT && !is_ws2_standalone_event(rcx) {
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Continue { rax: 0u64 } }
+        let was_sync = is_sync_wait_obj(nt, rcx)
         let ok = win32_kernel32.close_handle(mut nt, rcx)
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-        if ok != 0u32 { notify_sync_handle(h, rcx) }
+        if ok != 0u32 {
+            if was_sync { invalidate_sync_cache(h) }
+            notify_sync_handle(h, rcx)
+        }
         return .Continue { rax: ok.to_u64() }
     }
     if id == WS2_ID_WSA_SET_EVENT && !is_ws2_standalone_event(rcx) {

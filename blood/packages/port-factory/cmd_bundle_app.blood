@@ -25,6 +25,7 @@ priv struct BundleAppArgs {
     no_sign: bool
     prewarm_aot: bool
     static_aot: bool
+    aot_dir: Option<str> = .None
     aot_max_blocks: Option<u64>
     aot_threads: Option<u32>
     aot_opt: bool
@@ -466,6 +467,67 @@ priv fn build_static_aot_link_args(
     ]
 }
 
+priv fn validate_bundle_aot_dir(
+    cmd_label: str,
+    raw_dir: str,
+    static_aot: bool,
+    out_norm: str,
+) -> str needs { std.sys.Fs } fails { CmdError } {
+    if static_aot {
+        fail usage_error("$cmd_label: --aot-dir cannot be combined with --static-aot (disk-AOT mode only)")
+    }
+    if raw_dir.is_empty() || factory_doctor.contains_nul(raw_dir) {
+        fail usage_error("$cmd_label: invalid --aot-dir path")
+    }
+    let resolved = resolve_cli_read_path(raw_dir)
+    if !port_manifest.is_directory(resolved) {
+        fail usage_error("$cmd_label: --aot-dir directory not found: '$raw_dir'")
+    }
+    let canon = resolve_or_norm(resolved)
+    if path_is_same_or_under(canon, out_norm) || path_is_same_or_under(out_norm, canon) {
+        fail usage_error("$cmd_label: --aot-dir '$canon' and --out '$out_norm' must not overlap")
+    }
+    let .Ok(entries) = try std.sys.Fs.list(canon) else {
+        fail usage_error("$cmd_label: failed to read --aot-dir '$raw_dir'")
+    }
+    let found: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with(".") || !e.name.ends_with(".aot") { continue }
+        let fp = std.path.join(canon, e.name)
+        if (try std.sys.Fs.lstat(fp)) is .Ok(st) && st.kind == .File && st.len > 0u64 {
+            found += 1u64
+        }
+    }
+    if found == 0u64 {
+        fail usage_error("$cmd_label: --aot-dir '$raw_dir' contains no non-empty .aot files")
+    }
+    canon
+}
+
+priv fn copy_aot_files_from_dir(
+    cmd_label: str,
+    src_dir: str,
+    aot_dst: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let .Ok(entries) = try std.sys.Fs.list(src_dir) else {
+        fail runtime_error("$cmd_label: failed to list --aot-dir '$src_dir'")
+    }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    let copied: u64 = 0u64
+    for fname in names {
+        if fname.starts_with(".") || !fname.ends_with(".aot") { continue }
+        let src_aot = std.path.join(src_dir, fname)
+        let .Ok(st) = try std.sys.Fs.lstat(src_aot) else { continue }
+        if st.kind != .File || st.len == 0u64 { continue }
+        let dst_aot = std.path.join(aot_dst, fname)
+        copy_file_cow(src_aot, dst_aot, "copy $fname")?
+        copied += 1u64
+    }
+    copied
+}
+
 priv fn cmd_bundle_app(
     opts: GlobalOptions,
     a: BundleAppArgs,
@@ -501,6 +563,10 @@ priv fn cmd_bundle_app(
     }
     if src_is_dir && (path_is_same_or_under(src_canon, out_norm) || path_is_same_or_under(out_norm, src_canon)) {
         fail usage_error("$cmd_label: --out '$out_norm' and source '$src_canon' must not overlap")
+    }
+    let prewarmed_aot_src: Option<str> = match a.aot_dir {
+        .Some(raw_dir) => .Some(validate_bundle_aot_dir(cmd_label, raw_dir, a.static_aot, out_norm)?)
+        .None => .None
     }
 
     let runner_bin = resolve_runner_binary(a.runner_path)?
@@ -673,7 +739,9 @@ priv fn cmd_bundle_app(
     let resolved_aot_flags = x86_aot_cache.RunnerAotFlags {}
     let resolved_static_exe_base: Option<str> = .None
     let sign_id = a.sign_identity.clone() ?? "-"
-    if a.prewarm_aot {
+    if prewarmed_aot_src is .Some(ad_src) {
+        aot_files_count = copy_aot_files_from_dir(cmd_label, ad_src, aot_dst)?
+    } else if a.prewarm_aot {
         let env_threads = resolve_env_aot_threads()?
         resolved_aot_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
         let explicit_lse2: Option<bool> = if a.aot_lse2 {
@@ -868,7 +936,7 @@ priv fn cmd_bundle_app(
     let total_pruned = entries_pruned + symlinks_pruned
 
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(28)
+        let d = factory_json.JsonObj.with_capacity(29)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
@@ -876,6 +944,7 @@ priv fn cmd_bundle_app(
         d.str("exe", exe_rel)
         d.bool("game_mode", a.game_mode)
         d.bool("static_aot", a.static_aot)
+        d.opt_str("aot_dir", a.aot_dir)
         d.opt_str("static_exe_base", resolved_static_exe_base)
         match resolved_aot_threads {
             .Some(n) => d.u64("aot_threads", n.to_u64())
@@ -912,6 +981,8 @@ priv fn cmd_bundle_app(
             .Some(base) => b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit, exe_base=$base)")
             .None => b.push_line("  AOT mode     : static ($static_dylib_count libaot_*.dylib, zero allow-jit)")
         }
+    } else if prewarmed_aot_src.is_some() {
+        b.push_line("  AOT mode     : prewarmed disk cache ($aot_files_count .aot file(s) in Resources/AotCache)")
     } else if a.prewarm_aot {
         b.push_line("  AOT mode     : disk cache ($aot_files_count .aot file(s) in Resources/AotCache)")
     } else {

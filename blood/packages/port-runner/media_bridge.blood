@@ -676,9 +676,9 @@ priv fn sync_host_monitors_on_main(
             device_name: "\\\\.\\DISPLAY${i + 1u64}"
         })
     }
-    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-        win32_user_gdi_advapi.set_monitors(mut uga, move descs)
-        put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+    if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+        win32_user_gdi_advapi.set_monitors(mut uga[0], move descs)
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
     }
 }
 
@@ -709,12 +709,12 @@ priv fn lookup_hdc_hwnd(h: RunnerHandle, hdc: u64) -> u64 {
 priv fn apply_host_win_ops_on_main(
     h: RunnerHandle,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
-    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => try_take_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
+    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => try_take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
         return
     }
-    let ops = win32_user_gdi_advapi.drain_host_win_ops(mut uga)
-    let clip_out = win32_user_gdi_advapi.take_clipboard_to_host(mut uga)
-    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+    let ops = win32_user_gdi_advapi.drain_host_win_ops(mut uga[0])
+    let clip_out = win32_user_gdi_advapi.take_clipboard_to_host(mut uga[0])
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
     if clip_out is .Some(txt) {
         if txt.is_empty() {
             let _ = (try win32_window.clipboard_clear()).is_ok()
@@ -777,9 +777,9 @@ priv fn sync_clipboard_from_host_on_main(
     h: RunnerHandle,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     let text = (try win32_window.clipboard_get_utf8()).ok() ?? .None
-    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
-        win32_user_gdi_advapi.sync_clipboard_from_host(mut uga, text)
-        put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+    if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+        win32_user_gdi_advapi.sync_clipboard_from_host(mut uga[0], text)
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
     }
 }
 

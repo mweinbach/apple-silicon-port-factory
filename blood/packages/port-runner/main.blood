@@ -12,6 +12,12 @@ priv layer StdioOutputSink: OutputSink needs { std.sys.Stdio } {
     }
 }
 
+priv layer RunnerFastExitLive: RunnerFastExit needs { std.sys.ProcSys } {
+    fn exit_now(code: u8) {
+        std.sys.ProcSys._exit(code.to_i32())
+    }
+}
+
 /// Wire host capabilities and all required FFI/callback `extern service`s,
 /// parse CLI arguments, run the guest PE32+, flush output, and return exit code.
 pub fn main() -> u8 {
@@ -21,6 +27,7 @@ pub fn main() -> u8 {
         std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.tasks.PoolTasks,
+        std.sys.ProcSys,
         port_guest_mem.GuestMemSys,
         port_signals.SignalSyms,
         x86_jit_exec.JitExecSyms,
@@ -37,6 +44,7 @@ pub fn main() -> u8 {
         win32_input.InputMacosFfi,
         bink2_vt.VideoToolbox,
         RunnerSyms,
+        RunnerFastExitLive,
         StdioOutputSink,
     } {
         let pool = port_metal4.pool_push()
@@ -46,6 +54,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let env = RunnerEnv.from_host()
         env.allow_base_reexec = true
+        env.allow_fast_timeout_exit = true
         env.net_online = match read_opt_env("PORT_NET_OFFLINE") {
             .Some(v) => !(parse_env_bool(v) ?? false)
             .None => true

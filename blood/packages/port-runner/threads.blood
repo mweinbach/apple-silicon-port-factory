@@ -29,6 +29,20 @@ priv const WAKE_BUCKET_COUNT: u64 = 256u64
 priv const WAKE_BUCKET_MASK: u64 = 255u64
 priv const WAKE_FALLBACK_NS: u64 = 15_000_000u64
 priv const WAKE_FREE_CAP: u64 = 16u64
+priv const UGA_MSG_WINDOWED_POLL_NS: u64 = 4_000_000u64
+priv const TIMEOUT_JOIN_GRACE_NS: u64 = 250_000_000u64
+priv const SYNC_WAKE_NONE: u32 = 0u32
+priv const SYNC_WAKE_ALL: u32 = std.u32.MAX
+priv const SYNC_KIND_EVENT_AUTO: u8 = 1u8
+priv const SYNC_KIND_EVENT_MANUAL: u8 = 2u8
+priv const SYNC_KIND_SEMAPHORE: u8 = 3u8
+priv const SYNC_KIND_MUTANT: u8 = 4u8
+priv const SYNC_CACHE_SLOTS: u64 = 512u64
+priv const SYNC_CACHE_MASK: u64 = SYNC_CACHE_SLOTS - 1u64
+priv const SYNC_CACHE_STRIDE: u64 = 32u64
+priv const SYNC_CACHE_BYTES: u64 = SYNC_CACHE_SLOTS * SYNC_CACHE_STRIDE
+priv const SYNC_CACHE_ADDR_MAX: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+priv const SYNC_MULTI_BUCKET_MASK: u64 = 63u64
 priv const FAST_LEAF_K32_COUNT: u64 = 19u64
 priv const FAST_LEAF_CRT_COUNT: u64 = 61u64
 
@@ -132,6 +146,11 @@ priv struct RunnerAtomics {
     gpu_pso_err: std.sync.Atomic<u64>
     gpu_presents: std.sync.Atomic<u64>
     sync_multi_waiters: std.sync.Atomic<u32>
+    sync_multi_buckets: [[std.sync.Atomic<u32>; 8]; 8]
+    sync_close_gen: std.sync.Atomic<u64>
+    sync_cache_va: std.sync.Atomic<u64>
+    spawner_done: std.sync.Atomic<u32>
+    timeout_exit: std.sync.Atomic<u32>
     lock_waiters: std.sync.Atomic<u32>
     wait_scratch_va: std.sync.Atomic<u64>
     fast_k32_counts: [[std.sync.Atomic<u64>; 8]; 3]
@@ -195,6 +214,32 @@ priv fn new_atomic_u64_64() -> [[std.sync.Atomic<u64>; 8]; 8] {
     ]
 }
 
+priv fn new_atomic_u32_8() -> [std.sync.Atomic<u32>; 8] {
+    [
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+        std.sync.Atomic.new(0u32),
+    ]
+}
+
+priv fn new_atomic_u32_64() -> [[std.sync.Atomic<u32>; 8]; 8] {
+    [
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+        new_atomic_u32_8(),
+    ]
+}
+
 priv fn bool_to_u32(b: bool) -> u32 {
     if b { 1u32 } else { 0u32 }
 }
@@ -240,6 +285,11 @@ priv fn new_runner_atomics(
         gpu_pso_err: std.sync.Atomic.new(meta.gpu_pso_err)
         gpu_presents: std.sync.Atomic.new(meta.gpu_presents)
         sync_multi_waiters: std.sync.Atomic.new(0u32)
+        sync_multi_buckets: new_atomic_u32_64()
+        sync_close_gen: std.sync.Atomic.new(1u64)
+        sync_cache_va: std.sync.Atomic.new(0u64)
+        spawner_done: std.sync.Atomic.new(0u32)
+        timeout_exit: std.sync.Atomic.new(0u32)
         lock_waiters: std.sync.Atomic.new(0u32)
         wait_scratch_va: std.sync.Atomic.new(0u64)
         fast_k32_counts: new_atomic_u64_24()
@@ -434,7 +484,11 @@ priv fn wake_table_wait_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u6
 }
 
 priv fn wake_table_notify_one_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64) {
-    std.sync.Shared.with(t) { v => wake_bucket_notify_one_key(wake_bucket_256_get(v, idx), key) }
+    std.sync.Shared.with(t) { v => let _ = wake_bucket_notify_one_key(wake_bucket_256_get(v, idx), key) }
+}
+
+priv fn wake_table_notify_count_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64, count: u32) {
+    std.sync.Shared.with(t) { v => let _ = wake_bucket_notify_count_key(wake_bucket_256_get(v, idx), key, count) }
 }
 
 priv fn wake_table_notify_all_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64) {
@@ -528,10 +582,10 @@ priv fn wake_bucket_wait_key(b: WakeBucket, key: u64, seen_epoch: u64, timeout_n
     }
 }
 
-priv fn wake_bucket_notify_one_key(b: WakeBucket, key: u64) {
+priv fn wake_bucket_notify_one_key(b: WakeBucket, key: u64) -> bool {
     let _ = b.epoch.fetch_add(1u64, .SeqCst)
     if b.waiters.load(.SeqCst) == 0u32 {
-        return
+        return false
     }
     let hit: Option<std.sync.Shared<std.sync.Semaphore>> = b.mu.with { mut st =>
         let i: u64 = 0u64
@@ -550,9 +604,66 @@ priv fn wake_bucket_notify_one_key(b: WakeBucket, key: u64) {
         .None
     }
     match move hit {
-        .Some(s) => wake_bucket_signal_sem(move s)
+        .Some(s) => {
+            wake_bucket_signal_sem(move s)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn wake_bucket_notify_count_key(b: WakeBucket, key: u64, count: u32) -> u32 {
+    if count == 0u32 {
+        return 0u32
+    }
+    if count == 1u32 {
+        return if wake_bucket_notify_one_key(b, key) { 1u32 } else { 0u32 }
+    }
+    let _ = b.epoch.fetch_add(1u64, .SeqCst)
+    if b.waiters.load(.SeqCst) == 0u32 {
+        return 0u32
+    }
+    let batch: WakeBatch = b.mu.with { mut st =>
+        let first: Option<std.sync.Shared<std.sync.Semaphore>> = .None
+        let rest: Vec<std.sync.Shared<std.sync.Semaphore>> = Vec.new_linear()
+        let popped: u32 = 0u32
+        let i: u64 = 0u64
+        while popped < count && i < st.queue.len_linear() {
+            if st.queue.view_linear()[i].key == key {
+                if (try st.queue.remove(i)) is .Ok(w) {
+                    let WakeWaiter { id: _, key: _, sem: qsem } = w
+                    match move first {
+                        .None => first = .Some(move qsem)
+                        .Some(prev) => {
+                            first = .Some(move prev)
+                            rest.push_linear(move qsem)
+                        }
+                    }
+                    popped += 1u32
+                } else {
+                    break
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        if popped > 0u32 {
+            let _ = b.waiters.fetch_sub(popped, .SeqCst)
+        }
+        WakeBatch { first: move first, rest: move rest }
+    }
+    let WakeBatch { first, rest } = batch
+    let woke: u32 = 0u32
+    match move first {
+        .Some(s) => {
+            wake_bucket_signal_sem(move s)
+            woke += 1u32
+        }
         .None => {}
     }
+    woke += rest.len_linear().to_u32()
+    rest.drain_with { move s => wake_bucket_signal_sem(move s) }
+    woke
 }
 
 priv fn wake_bucket_notify_all_key(b: WakeBucket, key: u64) {
@@ -794,12 +905,24 @@ priv fn wait_sync_handle(h: RunnerHandle, handle: u64, seen_epoch: u64, timeout_
     std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.sync_wakes, idx, handle, seen_epoch, timeout_ns) }
 }
 
-priv fn enter_sync_multi_wait(h: RunnerHandle) {
-    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.sync_multi_waiters.fetch_add(1u32, .SeqCst) }
+priv fn enter_sync_multi_handles(h: RunnerHandle, handles: [u64]) {
+    std.sync.Shared.with(h.inner) { ri =>
+        for th in handles {
+            let ms = sync_bucket_idx(th) & SYNC_MULTI_BUCKET_MASK
+            let _ = ri.atomics.sync_multi_buckets[ms >> 3u32][ms & 7u64].fetch_add(1u32, .SeqCst)
+        }
+        let _ = ri.atomics.sync_multi_waiters.fetch_add(1u32, .SeqCst)
+    }
 }
 
-priv fn leave_sync_multi_wait(h: RunnerHandle) {
-    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.sync_multi_waiters.fetch_sub(1u32, .SeqCst) }
+priv fn leave_sync_multi_handles(h: RunnerHandle, handles: [u64]) {
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.sync_multi_waiters.fetch_sub(1u32, .SeqCst)
+        for th in handles {
+            let ms = sync_bucket_idx(th) & SYNC_MULTI_BUCKET_MASK
+            let _ = ri.atomics.sync_multi_buckets[ms >> 3u32][ms & 7u64].fetch_sub(1u32, .SeqCst)
+        }
+    }
 }
 
 priv fn load_sync_global_epoch(h: RunnerHandle) -> u64 {
@@ -828,26 +951,131 @@ priv fn wait_exit_wake(h: RunnerHandle, seen_epoch: u64, timeout_ns: u64) {
     }
 }
 
-/// Wake waiters parked on the specific sync object `handle` (plus `sync_global_wake`
-/// only when at least one `WaitForMultipleObjects` or alertable `Sleep` is active).
-priv fn notify_sync_handle(h: RunnerHandle, handle: u64) {
-    let idx = sync_bucket_idx(handle)
+priv fn load_uga_msg_epoch(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => wake_bucket_load_epoch(ri.uga_msg_wake) }
+}
+
+priv fn notify_uga_msg_wake(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri => wake_bucket_notify_all(ri.uga_msg_wake) }
+}
+
+priv fn wait_uga_msg_wake(h: RunnerHandle, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || is_process_exiting(h) {
+        return
+    }
     std.sync.Shared.with(h.inner) { ri =>
-        wake_table_notify_all_key(ri.sync_wakes, idx, handle)
-        if ri.atomics.sync_multi_waiters.load(.SeqCst) != 0u32 {
+        wake_bucket_wait_key(ri.uga_msg_wake, 0u64, seen_epoch, timeout_ns)
+    }
+}
+
+priv fn mark_spawner_done(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.spawner_done.store(1u32, .Release)
+        wake_bucket_notify_all(ri.exit_wake)
+    }
+}
+
+priv fn wait_spawner_done_bounded(h: RunnerHandle, max_ns: u64) -> bool needs { std.sys.Clock } {
+    if std.sync.Shared.with(h.inner, { ri => ri.atomics.spawner_done.load(.Acquire) != 0u32 }) {
+        return true
+    }
+    if max_ns == 0u64 {
+        return false
+    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), max_ns)
+    loop {
+        let (done, epoch) = std.sync.Shared.with(h.inner) { ri =>
+            (ri.atomics.spawner_done.load(.Acquire) != 0u32, wake_bucket_load_epoch(ri.exit_wake))
+        }
+        if done {
+            return true
+        }
+        if std.sync.Shared.with(h.inner, { ri => ri.atomics.spawner_done.load(.Acquire) != 0u32 }) {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let rem = std.num.min(deadline - now, WAKE_FALLBACK_NS)
+        std.sync.Shared.with(h.inner) { ri =>
+            wake_bucket_wait_key(ri.exit_wake, 0u64, epoch, rem)
+        }
+        continue
+    }
+}
+
+priv fn mark_timeout_exit(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.timeout_exit.store(1u32, .Release) }
+}
+
+priv fn is_timeout_exit(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.timeout_exit.load(.Acquire) != 0u32 }
+}
+
+priv fn notify_sync_multi_if_waiting(ri: RunnerInner, idx: u64) {
+    if ri.atomics.sync_multi_waiters.load(.SeqCst) != 0u32 {
+        let ms = idx & SYNC_MULTI_BUCKET_MASK
+        if ri.atomics.sync_multi_buckets[ms >> 3u32][ms & 7u64].load(.SeqCst) != 0u32 {
             wake_bucket_notify_all(ri.sync_global_wake)
         }
     }
 }
 
+/// Wake all waiters parked on the specific sync object `handle` (used for manual-reset
+/// events, timers, `CloseHandle`/`NtClose`, and thread/process exit), plus `sync_global_wake`
+/// only when a `WaitForMultipleObjects` waiter is watching a handle in the same bucket.
+priv fn notify_sync_handle(h: RunnerHandle, handle: u64) {
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_table_notify_all_key(ri.sync_wakes, idx, handle)
+        notify_sync_multi_if_waiting(ri, idx)
+    }
+}
+
+/// Wake at most one waiter parked on `handle` (auto-reset `SetEvent`, `ReleaseMutex`).
+priv fn notify_sync_handle_one(h: RunnerHandle, handle: u64) {
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_table_notify_one_key(ri.sync_wakes, idx, handle)
+        notify_sync_multi_if_waiting(ri, idx)
+    }
+}
+
+/// Wake up to `count` waiters parked on `handle` (`ReleaseSemaphore` / `NtReleaseSemaphore`).
+priv fn notify_sync_handle_count(h: RunnerHandle, handle: u64, count: u32) {
+    if count == 0u32 { return }
+    if count == 1u32 {
+        notify_sync_handle_one(h, handle)
+        return
+    }
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_table_notify_count_key(ri.sync_wakes, idx, handle, count)
+        notify_sync_multi_if_waiting(ri, idx)
+    }
+}
+
+priv fn dispatch_sync_wake(h: RunnerHandle, handle: u64, wake_count: u32) {
+    if wake_count == SYNC_WAKE_NONE {
+        return
+    }
+    if wake_count == SYNC_WAKE_ALL {
+        notify_sync_handle(h, handle)
+    } else {
+        notify_sync_handle_count(h, handle, wake_count)
+    }
+}
+
 /// Wake every parked waiter across all 256 CV and 256 sync buckets, plus global
-/// multi-wait and exit buckets (used on process exit, destroy, and APC delivery).
+/// multi-wait, exit, and `GetMessage` buckets (used on process exit, destroy, and APC delivery).
 priv fn broadcast_all_sync_buckets(h: RunnerHandle) {
     std.sync.Shared.with(h.inner) { ri =>
         wake_table_broadcast_all(ri.cv_wakes)
         wake_table_broadcast_all(ri.sync_wakes)
         wake_bucket_notify_all(ri.sync_global_wake)
         wake_bucket_notify_all(ri.exit_wake)
+        wake_bucket_notify_all(ri.uga_msg_wake)
     }
 }
 
@@ -945,6 +1173,177 @@ priv fn set_thread_active_rsp(h: RunnerHandle, rsp: u64) needs { port_guest_mem.
             .None => m.active_rsp = rsp
         }
     }
+}
+
+priv fn ensure_sync_cache_va(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cached = std.sync.Shared.with(h.inner) { ri => ri.atomics.sync_cache_va.load(.Acquire) }
+    if cached != 0u64 {
+        return cached
+    }
+    let ps = host_page_bytes()
+    let sz = std.num.max(ps, SYNC_CACHE_BYTES)
+    let va = with_meta(h) { mut m =>
+        if m.sync_cache_va == 0u64 {
+            if (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)) is .Ok(nva) {
+                let _ = (try port_guest_mem.zero(nva, sz)).is_ok()
+                m.sync_cache_va = nva
+                m.sync_cache_len = sz
+            }
+        }
+        m.sync_cache_va
+    }
+    if va != 0u64 {
+        std.sync.Shared.with(h.inner) { ri => ri.atomics.sync_cache_va.store(va, .Release) }
+    }
+    va
+}
+
+priv fn invalidate_sync_cache(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.sync_close_gen.fetch_add(1u64, .SeqCst)
+    }
+}
+
+priv fn is_sync_wait_obj(nt: win32_ntdll.NtdllState, handle: u64) -> bool {
+    match nt.handles.get(handle) {
+        .Some(.Event(_)) | .Some(.Mutant(_)) | .Some(.Semaphore(_)) => true
+        _ => false
+    }
+}
+
+priv fn sync_cache_slot_addr(base: u64, handle: u64) -> u64 {
+    let idx = ((handle >> 2u32) ^ (handle >> 11u32)) & SYNC_CACHE_MASK
+    base + idx * SYNC_CACHE_STRIDE
+}
+
+/// Lock-free seqlock lookup of a cached `(kind, backing_addr)` for `handle`.
+/// Backing `SyncPool` slabs are bump-allocated and never unmapped until
+/// `destroy_runner_state` (after all workers exit); `sync_close_gen` invalidates
+/// stale entries in O(1) whenever any sync handle is closed.
+priv fn sync_cache_lookup(h: RunnerHandle, handle: u64) -> Option<(u8, u64)> needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 {
+        return .None
+    }
+    let (base, g0) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.sync_cache_va.load(.Acquire), ri.atomics.sync_close_gen.load(.Acquire))
+    }
+    if base == 0u64 {
+        return .None
+    }
+    let slot = sync_cache_slot_addr(base, handle)
+    let .Ok(s1) = try port_guest_mem.atomic_load_u64(slot, .Acquire) else { return .None }
+    if (s1 & 1u64) != 0u64 {
+        return .None
+    }
+    let .Ok(g) = try port_guest_mem.atomic_load_u64(slot + 8u64, .Relaxed) else { return .None }
+    let .Ok(hv) = try port_guest_mem.atomic_load_u64(slot + 16u64, .Relaxed) else { return .None }
+    let .Ok(pk) = try port_guest_mem.atomic_load_u64(slot + 24u64, .Relaxed) else { return .None }
+    port_guest_mem.fence(.Acquire)
+    let .Ok(s2) = try port_guest_mem.atomic_load_u64(slot, .Acquire) else { return .None }
+    if s1 != s2 || g != g0 || hv != handle || pk == 0u64 {
+        return .None
+    }
+    let kind = (pk >> 56u32).to_u8()
+    let addr = pk & SYNC_CACHE_ADDR_MAX
+    if kind == 0u8 || addr == 0u64 {
+        return .None
+    }
+    .Some((kind, addr))
+}
+
+/// Publish a single-writer seqlock entry while `ri.nt` mutex is held.
+priv fn sync_cache_insert_locked(
+    base: u64,
+    gen: u64,
+    handle: u64,
+    kind: u8,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || handle == 0u64 || kind == 0u8 || addr == 0u64 || addr > SYNC_CACHE_ADDR_MAX {
+        return
+    }
+    let slot = sync_cache_slot_addr(base, handle)
+    let cur = (try port_guest_mem.atomic_load_u64(slot, .Relaxed)).ok() ?? 0u64
+    let odd = std.u64.wrapping_add(cur, 1u64)
+    let even = std.u64.wrapping_add(cur, 2u64)
+    let packed = (kind.to_u64() << 56u32) | addr
+    let _ = (try port_guest_mem.atomic_store_u64(slot, odd, .Relaxed)).is_ok()
+    port_guest_mem.fence(.SeqCst)
+    let _ = (try port_guest_mem.atomic_store_u64(slot + 8u64, gen, .Relaxed)).is_ok()
+    let _ = (try port_guest_mem.atomic_store_u64(slot + 16u64, handle, .Relaxed)).is_ok()
+    let _ = (try port_guest_mem.atomic_store_u64(slot + 24u64, packed, .Relaxed)).is_ok()
+    let _ = (try port_guest_mem.atomic_store_u64(slot, even, .Release)).is_ok()
+}
+
+priv fn opt_into_boxed_vec<T>(move v: Option<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    if move v is .Some(x) {
+        out = Vec.with_capacity(1u64)
+        out.push(move x)
+    }
+    out
+}
+
+/// Take a heap-boxed (`Vec<T>` of length 1, 24-byte move, zero `T` `memmove`) slot out
+/// of its mutex so callers can invoke guest callbacks without holding the slot lock.
+priv fn take_boxed_slot_mt<T: std.Portable + std.Storable>(
+    h: RunnerHandle,
+    slot_idx: u64,
+    cell: view std.sync.Mutex<Vec<T>>,
+) -> Option<Vec<T>> needs { port_guest_mem.GuestMemSys } {
+    let self_tid = current_nt_tid_u64()
+    loop {
+        let gen = load_slot_gen(h, slot_idx)
+        let got: Vec<T> = cell.with { mut slot =>
+            if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
+        }
+        if !got.is_empty() {
+            store_slot_owner(h, slot_idx, self_tid)
+            return .Some(move got)
+        }
+        if is_destroying(h) || load_slot_owner(h, slot_idx) == self_tid {
+            return .None
+        }
+        wait_slot_wake(h, slot_idx, gen, SLOT_WAIT_MAX_NS)
+    }
+}
+
+priv fn try_take_boxed_slot_mt<T: std.Portable + std.Storable>(
+    h: RunnerHandle,
+    slot_idx: u64,
+    cell: view std.sync.Mutex<Vec<T>>,
+) -> Option<Vec<T>> needs { port_guest_mem.GuestMemSys } {
+    let self_tid = current_nt_tid_u64()
+    let got: Vec<T> = cell.with { mut slot =>
+        if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
+    }
+    if !got.is_empty() {
+        store_slot_owner(h, slot_idx, self_tid)
+        return .Some(move got)
+    }
+    .None
+}
+
+priv fn put_boxed_slot_staged<T: std.Portable + std.Storable>(
+    cell: view std.sync.Mutex<Vec<T>>,
+    staged: view std.sync.Mutex<Vec<T>>,
+) {
+    cell.with { mut slot =>
+        slot = staged.with { mut src => std.mem.replace(mut src, []) }
+    }
+}
+
+priv fn put_boxed_slot_with<T: std.Portable + std.Storable>(
+    h: RunnerHandle,
+    slot_idx: u64,
+    move val: Vec<T>,
+    apply: |RunnerInner, view std.sync.Mutex<Vec<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(move val)
+    store_slot_owner(h, slot_idx, 0u64)
+    std.sync.Shared.with(h.inner) { ri => apply(ri, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    notify_slot_wake(h, slot_idx)
 }
 
 priv fn take_slot_mt<T: std.Portable + std.Storable>(
@@ -1258,36 +1657,119 @@ priv fn check_current_thread_apc_inplace(h: RunnerHandle) -> Option<bool> needs 
     }
 }
 
+priv fn ensure_nt_tid(mut cached_tid: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cached_tid == 0u64 {
+        cached_tid = current_nt_tid_u64()
+    }
+    cached_tid
+}
+
+priv fn try_wait_sync_fast(
+    kind: u8,
+    addr: u64,
+    mut cached_tid: u64,
+) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
+    if kind == SYNC_KIND_EVENT_AUTO {
+        let ev = win32_rt_base.Event { addr, reset_mode: .Auto }
+        if (try ev.try_wait()).ok() ?? false { .Ready(0u32) } else { .Busy }
+    } else if kind == SYNC_KIND_EVENT_MANUAL {
+        let ev = win32_rt_base.Event { addr, reset_mode: .Manual }
+        if (try ev.try_wait()).ok() ?? false { .Ready(0u32) } else { .Busy }
+    } else if kind == SYNC_KIND_SEMAPHORE {
+        let sem = win32_rt_base.Semaphore { addr }
+        if (try sem.try_acquire()).ok() ?? false { .Ready(0u32) } else { .Busy }
+    } else {
+        let tid = ensure_nt_tid(mut cached_tid)
+        let mtx = win32_rt_base.Mutex { addr }
+        match mtx.try_acquire_as(tid) {
+            .Object0(_) => .Ready(0u32)
+            .Abandoned(_) => .Ready(WAIT_ABANDONED_0_U32)
+            .Timeout => .Busy
+            .Failed => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+        }
+    }
+}
+
+priv fn load_sync_close_gen(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.sync_close_gen.load(.Acquire) }
+}
+
+priv fn wait_single_on_nt_state(
+    nt: win32_ntdll.NtdllState,
+    gen: u64,
+    cache_va: u64,
+    target_h: u64,
+    cached_tid: u64,
+) -> (WaitProbe, bool) needs { port_guest_mem.GuestMemSys } {
+    match nt.handles.get(target_h) {
+        .Some(.Event(ev)) => {
+            let k = if ev.is_manual_reset() { SYNC_KIND_EVENT_MANUAL } else { SYNC_KIND_EVENT_AUTO }
+            sync_cache_insert_locked(cache_va, gen, target_h, k, ev.addr)
+            let p = if (try ev.try_wait()).ok() ?? false { WaitProbe.Ready(0u32) } else { WaitProbe.Busy }
+            (p, false)
+        }
+        .Some(.Mutant(mtx)) => {
+            sync_cache_insert_locked(cache_va, gen, target_h, SYNC_KIND_MUTANT, mtx.addr)
+            if cached_tid == 0u64 {
+                (WaitProbe.Busy, true)
+            } else {
+                let p = match mtx.try_acquire_as(cached_tid) {
+                    .Object0(_) => WaitProbe.Ready(0u32)
+                    .Abandoned(_) => WaitProbe.Ready(WAIT_ABANDONED_0_U32)
+                    .Timeout => WaitProbe.Busy
+                    .Failed => WaitProbe.NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                }
+                (p, false)
+            }
+        }
+        .Some(.Semaphore(sem)) => {
+            sync_cache_insert_locked(cache_va, gen, target_h, SYNC_KIND_SEMAPHORE, sem.addr)
+            let p = if (try sem.try_acquire()).ok() ?? false { WaitProbe.Ready(0u32) } else { WaitProbe.Busy }
+            (p, false)
+        }
+        .Some(.Timer(_)) => (WaitProbe.NeedNtCall, false)
+        .Some(.File(_)) | .Some(.Section(_)) => (WaitProbe.NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH), false)
+        .None => (WaitProbe.NtError(win32_ntdll.STATUS_INVALID_HANDLE), false)
+    }
+}
+
 /// Borrow `h.nt` in place (read-only on `NtdllState`; zero `std.mem.take` copy)
-/// to poll a single non-timer sync object (`Event`, `Mutant`, `Semaphore`).
+/// to poll a single non-timer sync object (`Event`, `Mutant`, `Semaphore`) and
+/// populate the lock-free `sync_cache` for subsequent calls.
 priv fn try_wait_single_borrowed(
     h: RunnerHandle,
     target_h: u64,
-    nt_tid: u64,
+    mut cached_tid: u64,
+    cache_va: u64,
 ) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
-    with_nt_slot(h) { mut slot =>
+    let tid_snap = cached_tid
+    let (res, tid_needed): (WaitProbe, bool) = with_nt_slot(h) { mut slot =>
         if slot is .Some(nt) {
-            match nt.handles.get(target_h) {
-                .Some(.Event(ev)) => {
-                    if (try ev.try_wait()).ok() ?? false { .Ready(0u32) } else { .Busy }
-                }
-                .Some(.Mutant(mtx)) => match mtx.try_acquire_as(nt_tid) {
-                    .Object0(_) => .Ready(0u32)
-                    .Abandoned(_) => .Ready(WAIT_ABANDONED_0_U32)
-                    .Timeout => .Busy
-                    .Failed => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
-                }
-                .Some(.Semaphore(sem)) => {
-                    if (try sem.try_acquire()).ok() ?? false { .Ready(0u32) } else { .Busy }
-                }
-                .Some(.Timer(_)) => .NeedNtCall
-                .Some(.File(_)) | .Some(.Section(_)) => .NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH)
-                .None => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
-            }
+            let gen = load_sync_close_gen(h)
+            wait_single_on_nt_state(nt, gen, cache_va, target_h, tid_snap)
         } else {
-            .SlotBusy
+            (WaitProbe.SlotBusy, false)
         }
     }
+    if tid_needed {
+        let tid = ensure_nt_tid(mut cached_tid)
+        return with_nt_slot(h) { mut slot =>
+            if slot is .Some(nt) {
+                match nt.handles.get(target_h) {
+                    .Some(.Mutant(mtx)) => match mtx.try_acquire_as(tid) {
+                        .Object0(_) => .Ready(0u32)
+                        .Abandoned(_) => .Ready(WAIT_ABANDONED_0_U32)
+                        .Timeout => .Busy
+                        .Failed => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                    }
+                    _ => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                }
+            } else {
+                .SlotBusy
+            }
+        }
+    }
+    res
 }
 
 /// Fallback for timer handles using the pre-allocated zero-timeout VA inside `h.nt`
@@ -1398,40 +1880,150 @@ priv fn try_wait_multiple_nt_mut(
     }
 }
 
-/// Execute a non-blocking, read-borrowed `h.nt` sync-signaling export (`SetEvent`,
-/// `ResetEvent`, `PulseEvent`, `ReleaseMutex`, `ReleaseSemaphore`) without moving
-/// `NtdllState` out of its mutex. Returns `.None` on shutdown or self-re-entrancy.
+priv fn try_signal_sync_fast(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    if id == win32_kernel32.EXP_PULSE_EVENT || id == win32_kernel32.EXP_RELEASE_MUTEX {
+        return .None
+    }
+    let handle = args.arg(0u64)
+    let .Some((kind, addr)) = sync_cache_lookup(h, handle) else {
+        return .None
+    }
+    if id == win32_kernel32.EXP_SET_EVENT {
+        if kind != SYNC_KIND_EVENT_AUTO && kind != SYNC_KIND_EVENT_MANUAL {
+            return .None
+        }
+        let mode: win32_rt_base.EventReset = if kind == SYNC_KIND_EVENT_MANUAL { .Manual } else { .Auto }
+        let ev = win32_rt_base.Event { addr, reset_mode: mode }
+        if (try ev.set()).is_ok() {
+            let wake = if kind == SYNC_KIND_EVENT_MANUAL { SYNC_WAKE_ALL } else { 1u32 }
+            return .Some((1u32, wake))
+        }
+        return .None
+    }
+    if id == win32_kernel32.EXP_RESET_EVENT {
+        if kind != SYNC_KIND_EVENT_AUTO && kind != SYNC_KIND_EVENT_MANUAL {
+            return .None
+        }
+        let mode: win32_rt_base.EventReset = if kind == SYNC_KIND_EVENT_MANUAL { .Manual } else { .Auto }
+        let ev = win32_rt_base.Event { addr, reset_mode: mode }
+        if (try ev.reset()).is_ok() {
+            return .Some((1u32, SYNC_WAKE_NONE))
+        }
+        return .None
+    }
+    let rel_count = args.i32(1u64)
+    if rel_count <= 0i32 || kind != SYNC_KIND_SEMAPHORE {
+        return .None
+    }
+    let sem = win32_rt_base.Semaphore { addr }
+    let .Ok(prev) = try sem.release(rel_count.cast_unsigned()) else {
+        return .None
+    }
+    let prev_va = args.arg(2u64)
+    if prev_va != 0u64 && prev_va <= std.u64.MAX - 4u64 {
+        let _ = (try port_guest_mem.wr_u32(prev_va, prev)).is_ok()
+    }
+    .Some((1u32, rel_count.cast_unsigned()))
+}
+
+priv fn k32_nt_sync_on_state(
+    nt: win32_ntdll.NtdllState,
+    cgen: u64,
+    cache_va: u64,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
+    let handle = args.arg(0u64)
+    if id == win32_kernel32.EXP_SET_EVENT || id == win32_kernel32.EXP_PULSE_EVENT {
+        let manual = false
+        if nt.handles.get(handle) is .Some(.Event(ev)) {
+            manual = ev.is_manual_reset()
+            let k = if manual { SYNC_KIND_EVENT_MANUAL } else { SYNC_KIND_EVENT_AUTO }
+            sync_cache_insert_locked(cache_va, cgen, handle, k, ev.addr)
+        }
+        let v = if id == win32_kernel32.EXP_SET_EVENT {
+            win32_kernel32.set_event(nt, handle)
+        } else {
+            win32_kernel32.pulse_event(nt, handle)
+        }
+        let wake = if v != 0u32 {
+            if manual { SYNC_WAKE_ALL } else { 1u32 }
+        } else {
+            SYNC_WAKE_NONE
+        }
+        return (v, wake)
+    }
+    if id == win32_kernel32.EXP_RESET_EVENT {
+        if nt.handles.get(handle) is .Some(.Event(ev)) {
+            let k = if ev.is_manual_reset() { SYNC_KIND_EVENT_MANUAL } else { SYNC_KIND_EVENT_AUTO }
+            sync_cache_insert_locked(cache_va, cgen, handle, k, ev.addr)
+        }
+        return (win32_kernel32.reset_event(nt, handle), SYNC_WAKE_NONE)
+    }
+    if id == win32_kernel32.EXP_RELEASE_MUTEX {
+        let last_rec = true
+        if nt.handles.get(handle) is .Some(.Mutant(mtx)) {
+            sync_cache_insert_locked(cache_va, cgen, handle, SYNC_KIND_MUTANT, mtx.addr)
+            if (try mtx.recursion_count()) is .Ok(rec) && rec > 1u32 {
+                last_rec = false
+            }
+        }
+        let v = win32_kernel32.release_mutex(nt, handle)
+        let wake = if v != 0u32 && last_rec { 1u32 } else { SYNC_WAKE_NONE }
+        return (v, wake)
+    }
+    if nt.handles.get(handle) is .Some(.Semaphore(sem)) {
+        sync_cache_insert_locked(cache_va, cgen, handle, SYNC_KIND_SEMAPHORE, sem.addr)
+    }
+    let rel = args.i32(1u64)
+    let v = win32_kernel32.release_semaphore(nt, handle, rel, args.arg(2u64))
+    let wake = if v != 0u32 && rel > 0i32 { rel.cast_unsigned() } else { SYNC_WAKE_NONE }
+    (v, wake)
+}
+
+priv fn try_k32_nt_sync_once(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+    cache_va: u64,
+) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) {
+            let cgen = load_sync_close_gen(h)
+            .Some(k32_nt_sync_on_state(nt, cgen, cache_va, id, args))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Execute a non-blocking `h.nt` sync-signaling export (`SetEvent`, `ResetEvent`,
+/// `PulseEvent`, `ReleaseMutex`, `ReleaseSemaphore`) lock-free on `sync_cache` hit
+/// (or read-borrowed in place on `h.nt` on miss). Returns `.Some((rc, wake_count))`
+/// where `wake_count` is `0` (no wake), `1..` (exact waiter count), or `SYNC_WAKE_ALL`,
+/// or `.None` on shutdown / self-re-entrancy.
 priv fn dispatch_k32_nt_sync_inplace(
     h: RunnerHandle,
     id: u32,
     args: win32_ntdll.Win64Args,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    let self_tid = current_nt_tid_u64()
+) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    if try_signal_sync_fast(h, id, args) is .Some(fast) {
+        return .Some(fast)
+    }
+    let cache_va = ensure_sync_cache_va(h)
+    let self_tid: u64 = 0u64
     let backoff_ns = SLOT_WAIT_INIT_NS
     loop {
         let gen = load_slot_gen(h, SLOT_NT)
-        let res_opt: Option<u32> = with_nt_slot(h) { mut slot =>
-            if slot is .Some(nt) {
-                let v = if id == win32_kernel32.EXP_SET_EVENT {
-                    win32_kernel32.set_event(nt, args.arg(0u64))
-                } else if id == win32_kernel32.EXP_RESET_EVENT {
-                    win32_kernel32.reset_event(nt, args.arg(0u64))
-                } else if id == win32_kernel32.EXP_PULSE_EVENT {
-                    win32_kernel32.pulse_event(nt, args.arg(0u64))
-                } else if id == win32_kernel32.EXP_RELEASE_MUTEX {
-                    win32_kernel32.release_mutex(nt, args.arg(0u64))
-                } else {
-                    win32_kernel32.release_semaphore(nt, args.arg(0u64), args.i32(1u64), args.arg(2u64))
-                }
-                .Some(v)
-            } else {
-                .None
-            }
+        if try_k32_nt_sync_once(h, id, args, cache_va) is .Some(pair) {
+            return .Some(pair)
         }
-        if res_opt is .Some(v) {
-            return .Some(v)
-        }
-        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == self_tid {
+        let tid = ensure_nt_tid(mut self_tid)
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
             return .None
         }
         wait_slot_wake(h, SLOT_NT, gen, backoff_ns)
@@ -1451,7 +2043,26 @@ priv fn wait_single_unlocked(
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return .Done(WAIT_FAILED_U32)
     }
-    let nt_tid = current_nt_tid_u64()
+    let nt_tid: u64 = 0u64
+    let abort0 = check_wait_abort(h)
+    if !(abort0 is .None) {
+        return wait_abort_result(abort0)
+    }
+    // Fast uncontended / zero-timeout probe bypassing `with_nt_slot` and the
+    // `SeqCst` `sync_wakes` epoch load when `target_h` is cached.
+    if !has_wsa_events(h) {
+        if sync_cache_lookup(h, target_h) is .Some((fk, faddr)) {
+            match try_wait_sync_fast(fk, faddr, mut nt_tid) {
+                .Ready(rc) => return .Done(rc)
+                .Busy => {
+                    if timeout_ms == 0u32 && alertable == 0u32 {
+                        return .Done(WAIT_TIMEOUT_U32)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
@@ -1459,12 +2070,13 @@ priv fn wait_single_unlocked(
     let poll_step_ns = WAIT_POLL_INIT_NS
     let slot_backoff_ns = SLOT_WAIT_INIT_NS
     let scratch_va: u64 = 0u64
+    let cache_va: u64 = 0u64
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        let seen_epoch = load_sync_handle_epoch(h, target_h)
+        let seen_epoch = if timeout_ms != 0u32 { load_sync_handle_epoch(h, target_h) } else { 0u64 }
         poll_ws2_event_selects(h)
         let apc_ready = if alertable != 0u32 {
             let .Some(p) = check_current_thread_apc_inplace(h) else {
@@ -1474,8 +2086,16 @@ priv fn wait_single_unlocked(
         } else {
             false
         }
-        let nt_gen = load_slot_gen(h, SLOT_NT)
-        let probe = try_wait_single_borrowed(h, target_h, nt_tid)
+        let nt_gen: u64 = 0u64
+        let probe: WaitProbe = if sync_cache_lookup(h, target_h) is .Some((ck, caddr)) {
+            try_wait_sync_fast(ck, caddr, mut nt_tid)
+        } else {
+            if cache_va == 0u64 {
+                cache_va = ensure_sync_cache_va(h)
+            }
+            nt_gen = load_slot_gen(h, SLOT_NT)
+            try_wait_single_borrowed(h, target_h, mut nt_tid, cache_va)
+        }
         if probe is .NeedNtCall {
             if scratch_va == 0u64 {
                 scratch_va = ensure_wait_scratch_va(h)
@@ -1495,7 +2115,8 @@ priv fn wait_single_unlocked(
                 return .Done(WAIT_FAILED_U32)
             }
             .SlotBusy => {
-                if is_destroying(h) || load_slot_owner(h, SLOT_NT) == nt_tid {
+                let tid = ensure_nt_tid(mut nt_tid)
+                if is_destroying(h) || load_slot_owner(h, SLOT_NT) == tid {
                     return .Done(WAIT_FAILED_U32)
                 }
                 wait_slot_wake(h, SLOT_NT, nt_gen, slot_backoff_ns)
@@ -1567,8 +2188,8 @@ priv fn wait_multiple_unlocked(
     let poll_step_ns = WAIT_POLL_INIT_NS
     let slot_backoff_ns = SLOT_WAIT_INIT_NS
     let scratch_va: u64 = 0u64
-    enter_sync_multi_wait(h)
-    defer leave_sync_multi_wait(h)
+    enter_sync_multi_handles(h, translated.view_of())
+    defer leave_sync_multi_handles(h, translated.view_of())
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
@@ -1669,14 +2290,6 @@ priv fn sleep_unlocked(
         return .Done(0u32)
     }
     let is_alertable = alertable != 0u32
-    if is_alertable {
-        enter_sync_multi_wait(h)
-    }
-    defer {
-        if is_alertable {
-            leave_sync_multi_wait(h)
-        }
-    }
     let start_ns = std.sys.Clock.now()
     let has_deadline = ms != INFINITE_MS
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(ms.to_u64(), 1_000_000u64))
@@ -2184,6 +2797,7 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
             let _ = win32_ntdll.nt_close(mut nt, de)
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            invalidate_sync_cache(h)
             notify_sync_handle(h, de)
             if re != 0u64 { notify_sync_handle(h, re) }
         }
@@ -2565,13 +3179,24 @@ priv fn finish_guest_thread(
     }
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
         let _ = win32_ntdll.nt_set_event(nt, done_event, 0u64)
+        let closed_any = false
         if cleanup_events is .Some((de, re)) {
             let _ = win32_ntdll.nt_close(mut nt, de)
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
+            closed_any = true
         }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if closed_any {
+            invalidate_sync_cache(h)
+        }
         notify_sync_handle(h, done_event)
     }
+}
+
+priv fn finish_spawner_handle_mutex(move m: std.sync.Mutex<RunnerHandle>) {
+    let h = std.sync.Mutex.into_inner(move m)
+    mark_spawner_done(h)
+    close_runner_handle(move h)
 }
 
 priv fn run_thread_spawner(
@@ -2580,7 +3205,7 @@ priv fn run_thread_spawner(
     rx: std.sync.Channel<SpawnMsg>,
 ) needs { RunnerHostServices, std.tasks.Tasks } {
     let h_mu = std.sync.Mutex.new(move h)
-    defer close_runner_handle_mutex(move h_mu)
+    defer finish_spawner_handle_mutex(move h_mu)
     let ch_mu = std.sync.Mutex.new(move crt_heap)
     defer close_crt_heap_mutex(move ch_mu)
     let work_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
