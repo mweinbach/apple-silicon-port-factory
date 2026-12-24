@@ -331,3 +331,36 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `win32-rt` change.
 - [ ] Update `db/progress.tsv` and `db/throws.tsv` via `tools/fndb.sh sync` whenever hand-decompiled
       functions in `aw2-game` change.
+
+---
+
+## Blood `0.0.20` Workspace (`blood/`)
+
+- [x] Embed `port-dll-tables` (`7,916` versioned forwards + `4,585` Wine 12 rows via
+      `tools/gen_blood_dll_tables.py`), add clean-room `win32-wldap32` and `win32-steam` (`123`
+      packages total), and enforce `blood/packages/` LGPL scope in `scripts/audit_repo_hygiene.sh`
+      `[10/10]` (allowlisting only the 6 `port-manifest` files).
+- [x] Land pinned GPR/XMM ABI (`new_pinned()`, 241-word `PinnedStubBank`, 64 KiB RAS/IC, inline
+      `AOT_PROBE`), unified `x86-jit` (`450` lowered mnemonics), zero-copy `mmap` `.aot` v9 +
+      deterministic parallel prewarm + lock-free `ProbeTab`, opt-in `--aot-opt` region/counted-loop
+      translator, trapped pinned JIT recovery (`call_jit_trapped_with_state` + fault-PC tracing),
+      32-byte `FastOp` block arena + opt-in `PORT_INTERP_LOOPS`, opt-in `PORT_JIT_LSE2=1` with
+      lock-free `MAP_JIT` 16 B self-patching islands (default `false`), and the `RunnerAtomics`
+      wait-slot convoy fix.
+- [x] Wire zero-`MAP_JIT` static AOT v7 (`PortStaticExeBase` in `Info.plist`,
+      `_port_static_aot_host_xfer` GOT veneer, and the 402-word PIC `APFT` fast-thunk table at bank
+      0 `+1024..2632` for the `19` `kernel32` + `7` `ntdll` inline fast thunks) and standalone
+      `tools/blood_guest_corpus.py` (`os` `24/24` across `interp`/`jit`/`aot`/`aot` +
+      `PORT_AOT_OPT=1`; `stubs` `1/1` [`965/965` rows]).
+- [ ] Close the remaining Blood guest corpus export tail (`tools/blood_guest_corpus.py`): `abi`
+      (`0/25`, incl. `__CxxFrameHandler3`, `__RTtypeid`, `__RTDynamicCast`, `msvcp90`) and `wine`
+      (`0/100` sample, `91` `ERROR_PROC_NOT_FOUND` on deep Rust-only Win32 exports).
+- [ ] Implement `user32.dll!RegisterClassA` in `blood/packages/win32-user-gdi-advapi` (and track a
+      swapchain-clear fixture if needed alongside `crates/port-loader/tests/d3d12/triangle_compute.c`).
+- [ ] Link a single-binary static `libport_runner.a` (macOS/iOS) once `blood` `--emit staticlib`
+      supports `-l`/`-framework` passthrough, removing the `Contents/Frameworks/libaot_*.dylib`
+      workaround.
+- [ ] Investigate `Static.app` warm-`MTL4Archive` headless `lib` latency spike (`126`–`163` PSOs
+      `> 1,000 ms`, `max 4,372–4,528 ms` on `6a`/`6a2` vs `0` slow PSOs in `--window` and cold-PSO)
+      and `Static.app` present-count variance vs disk `.aot` (plus single-worker bailouts in
+      `--aot-only`).

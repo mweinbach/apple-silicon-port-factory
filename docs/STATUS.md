@@ -116,71 +116,115 @@ An incremental Blood `0.0.20` rewrite workspace lives alongside `crates/` under
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood):
 
-- **Scale & checks:** **`120` packages** (`1,049` `.blood` files / `722,077` LOC + `23` native
-  `.c`/`.h`/`.m`/`.S` files / `20,977` LOC = **`743,054` LOC** total, plus
-  `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
-  `blood lint` `ok: 0 lint findings`, **`1,565 / 1,565`** `blood test` passing (`0` failed/skipped/refused;
-  all `1,565` executed fresh on `v0.0.20` store format `30`), `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped
-  without `--doctor`), and **`0 High / 0 Med / 0 Low`** open audit findings.
+- **Scale & checks:** **`123` packages** (`120` libraries + `3` executables; `1,101` `.blood` files /
+  `826,746` LOC + `25` native `.c`/`.h`/`.m`/`.S` files / `26,134` LOC = **`852,880` LOC** total,
+  plus `blood/packages/wwise-vorbis/gen_codebooks.py`), including embedded `port-dll-tables`
+  (`7,916` versioned forward rows across `59` DLLs + `4,585` Wine 12 rows across `96` DLLs),
+  `win32-wldap32`, and `win32-steam`. Verified on `t3/swarm-blood-port-cleanup` (`7d362b4be`):
+  `blood check --all-errors` `ok: check`, `blood lint` `ok: 0 lint findings`, **`1,799` total Blood
+  tests** (`1,787 / 1,787` full run passed on `bdb5927a5` + `245 / 245` across all 7 subsequently
+  modified packages incl. `+12` new tests; `0` failed/skipped/refused; **`76 / 76`**
+  `packages/x86-verify` under `X86_VERIFY_REQUIRE_JIT=1 X86_JIT_EXT_REQUIRE_JIT=1`),
+  `gen_blood_dll_tables.py --check` and `gen_blood_codegen_hash.py --check` (`rc=0`),
+  `port-factory doctor --repo .` **`10 ok, 0 failed/drifted, 1 skipped`**,
+  `scripts/audit_repo_hygiene.sh` **`[10/10]`** pass (`[7/10]` skipped without `--doctor`; `[10/10]`
+  enforces `blood/packages/` LGPL scope allowlisting only the 6 `port-manifest` files, keeping all
+  `win32-*` strictly clean-room MIT/Apache-2.0), and `otool -L` Apple-only on all three release
+  binaries.
 - **CPU / ISA, JIT & AOT:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2,
   AVX/AVX2/FMA3/F16C/BMI1/2 (all 351 VEX ops wired), EVEX/AVX-512, VEX opmask (`k0..k7`), and
   AMD XOP `vprot{b,w,d,q}` with a zero-allocation packed fast-scan decoder (zero Zydis).
-  `x86-jit` / `x86-jit-ext` / `x86-jit-exec` add per-worker JIT, `hw_fpcr` `MXCSR` support (all 8
-  `FTZ == DAZ` modes without bailing out; mixed `FTZ != DAZ` still bails cleanly to `x86_interp`),
-  `GS:` TEB addressing, legacy SSE aliases (`movapd`/`movdqa`/`movupd`/`movdqu`/`comiss`/`comisd`),
-  baseline 128/256-bit VEX/AVX lowering (`lower_vex.blood`), a `65,536`-slot `FastBlockSlot` cache,
-  `x86-verify` Tier-2 curated corpus **`194 / 207`** passed / `13` skipped / `0` diverged, and a
-  shared `AotCodeTable` + `--aot-only` zero-`MAP_JIT` mode. `port-mapper` probes a deterministic
-  FNV-1a-seeded high-VA window (`[0x90_0000_0000, 0xF0_0000_0000)`, above XNU's reserved carveout)
-  when a module's preferred base is occupied so offline AOT keys match across runs; `x86-aot-cache`
-  leaves cross-bank `> ±128 MiB` direct links on their fallback exit stub when `strict_link_range`
-  is `false`. Offline prewarm uses baseline `x86_jit` (so `x86_jit_ext` packed-SSE/atomic/IC blocks
-  fall back to `x86_interp` under `--aot-only` or compile lazily under `--jit`).
-- **3 standalone ARM64 binaries** (`--release --opt 3 --lto thin`): `port-runner 0.2.0 (blood)`
-  (`13.4 MiB` / `14,038,259` B; all **40** non-base `win32-*` packages wired incl. `D3D12`
-  `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, live CoreAudio WASAPI
-  `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}`, `win32-window`
-  AppKit/`CAMetalLayer` host, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache,
-  MSVC SEH/FH4 unwind dispatch, offline `--prewarm-aot` / `--emit-static-o` / `--aot-only`, signed
-  `Contents/Frameworks/libaot_*.dylib` static descriptor loading via `_port_static_aot_register_desc`,
-  and `.app` bundle auto-discovery via `_NSGetExecutablePath` with read-only bundle containment and
-  per-app container isolation), `port-factory 0.1.0 (blood)` (`8.9 MiB` / `9,349,075` B; `51` live /
-  `38` honest `rc=2` commands; `bundle-app` and `steam-convert <src> --format app` for APFS CoW
-  macOS `.app` bundling, offline AOT or `--static-aot` dylib linking, zero-`*.mtl4a` check,
+  `x86-jit` / `x86-jit-ext` / `x86-jit-exec` provide permanent GPR/XMM pinning
+  (`JitOptions.new_pinned()`), a 241-word `PinnedStubBank` + 64 KiB 2-way IC / 64 KiB shadow RAS +
+  inline `AOT_PROBE`, a unified `x86-jit` emitter covering **`450`** JIT-lowered `x86_ir` mnemonics
+  (`+273`; `x86-jit-ext` layers over the same emitter), `hw_fpcr` `MXCSR` support (`FTZ == DAZ`;
+  mixed `FTZ != DAZ` bails cleanly to `x86_interp`), `GS:` TEB addressing, **`19` `kernel32` + `7`
+  `ntdll`** zero-spill inline fast thunks (`PORT_FAST_THUNKS`, default on when not verbose; plus a
+  402-word / `1,608` B zero-`MAP_JIT` PIC `APFT` table embedded in static AOT v7 bank 0 at
+  `+1024..2632`), opt-in Phase 3 optimizing region/counted-loop translation (`--aot-opt` /
+  `PORT_AOT_OPT=1`), zero-copy `mmap` `.aot` v9 (reads v5–v9; `AOT_CODEGEN_VERSION = 6`) +
+  deterministic parallel prewarm (`--aot-threads`) + lock-free flat `ProbeTab` + v7 static AOT
+  (`StaticAotModuleDesc`, 136 B, `PortStaticExeBase` in `Info.plist`, `_port_static_aot_host_xfer`
+  GOT veneer), opt-in `PORT_JIT_LSE2=1` with lock-free `MAP_JIT` 16 B self-patching exact-TSO
+  islands (default `false`), trapped pinned JIT recovery (`call_jit_trapped_with_state` +
+  `opt_region`/`opt_loops` fault-PC tracing), a 32-byte `FastOp` block arena + opt-in
+  `PORT_INTERP_LOOPS` loop kernels in `x86-exec`, and a 32-core `RunnerAtomics` wait-slot convoy fix
+  in `port-runner`. `x86-verify` Tier-2 curated corpus is **`201 / 207`** passed / `6` skipped / `0`
+  diverged (up from `194 / 207`). `port-mapper` probes a deterministic FNV-1a-seeded high-VA window
+  (`[0x90_0000_0000, 0xF0_0000_0000)`) when a module's preferred base is occupied so offline AOT
+  keys match across runs.
+- **3 standalone ARM64 binaries** (`--release --opt 3 --lto thin`, Apple-only `otool -L`):
+  `port-runner 0.2.0 (blood)` (`16.1 MiB` / `16,857,049` B; all **42** non-base `win32-*` packages
+  wired incl. `win32-wldap32` and `win32-steam`, embedded `port-dll-tables`, `226` builtin DLLs /
+  `18,256` entries, `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, live
+  CoreAudio WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}`,
+  `win32-window` AppKit/`CAMetalLayer` host, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive`
+  disk cache, MSVC SEH/FH4 unwind dispatch, offline `--prewarm-aot` / `--aot-opt` / `--aot-lse2` /
+  `--emit-static-o` / `--aot-only`, signed `Contents/Frameworks/libaot_*.dylib` v7 static
+  descriptors, and `.app` bundle auto-discovery via `_NSGetExecutablePath` with read-only bundle
+  containment and per-app container isolation), `port-factory 0.1.0 (blood)` (`9.6 MiB` /
+  `10,110,986` B; **`52`** live / **`38`** honest `rc=2` commands; `bundle-app` and
+  `steam-convert <src> --format app` for APFS CoW macOS `.app` bundling, offline AOT or
+  `--static-aot` dylib linking with `PortStaticExeBase` in `Info.plist`, zero-`*.mtl4a` check,
   inside-out `codesign`, and `bundle-verify`; `doctor --repo .` `10 ok, 0 failed/drifted, 1 skipped`),
-  and `d3d12-replay 0.2.0` (`4.2 MiB` / `4,454,871` B; Tier-2 Metal 4 replay `60/82` trace calls,
-  `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`). Note: `blood build --emit staticlib`
-  rejects packages with `-l`/`-framework` flags in `0.0.20`, so macOS static AOT uses signed
+  and `d3d12-replay 0.2.0` (`4.2 MiB` / `4,455,052` B; Tier-2 Metal 4 replay `60/82` trace calls,
+  `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`). Note: `blood 0.0.20`
+  `--emit staticlib` rejects packages with `-l`/`-framework` flags, so macOS static AOT keeps signed
   `Contents/Frameworks/libaot_*.dylib` rather than a single static-linked `libport_runner.a` (iOS
   single-binary static linkage remains gated on `staticlib` framework passthrough).
-- **Guest, shader, `.app` bundle & Metal 4 status:** **`10 / 10`** unmodified
-  `crates/port-loader/tests/os_guests/*.c` passing in both `InterpOnly` and `--jit`, plus
-  `d3d12_sc.exe` passing under `MTL_DEBUG_LAYER=1` (`rgba=(64,128,192,255)`, `0` validation errors)
-  and `mt_jit.exe` passing under `--jit`. Clean-env standalone `.app` launches from `/` passed
-  `bundle-verify` and post-launch `codesign --verify --deep --strict` for both disk-`.aot`
-  (`D3D12Smoke.app`, `6,960` blocks, `97` `aot_hits`, `cached=0`) and `--static-aot`
-  (`D3D12Static.app`, zero `allow-jit`, `libaot_d3d12_sc_exe.dylib`, `static=1 disk=0`, `97`
-  `aot_hits`, `cached=0`). On **Alan Wake 2** (Apple M3 Ultra, macOS 27.3, `Metal.xctoolchain`
-  `metal` present):
-  - **Warm CLI `--jit` (75s, `PORT_AUDIO=1 PORT_TRACE_GPU=1`, warm `MTL4Archive`):**
-    `45.6B` steps (`608M steps/s`, `9.7×` over the `62.8M steps/s` baseline), first `DXGI Present #1`
-    at `9.04s`, live 44.1 kHz CoreAudio (`init`/`start` `hr=0x0`), `Present #6` at `22.17s`,
-    `645` presents (`3,237` `ExecuteCommandLists`, `1,089` PSOs, **`0` PSO errors**, `1,086/1,089`
-    archive hits), `99.28%` JIT on the main thread, steady state `#150..#630` at `11.0 FPS`, clean
-    `rc=124` timeout exit.
-  - **Standalone `Alan Wake 2.app` (disk `.aot` + JIT, all 23 mapped modules deterministically
-    relocated, `4,106,485` blocks / `1.5G` in `Resources/AotCache`, `0` `*.mtl4a`, launched from `/`
-    with clean env):** `612` DXGI presents in 60s (`real 61.74s`, `99.71%` AOT/JIT on the main
-    thread, `326.2M` `aot_hits`, `178/178` archive hits, `0` PSO errors, live CoreAudio, `rc=124`);
-    30s `--window` (`AppKit` + `CAMetalLayer` + CoreAudio) rendered `184` presents (`real 30.99s`,
-    `99.67%` AOT/JIT, `259.8M` `aot_hits`, `177/177` archive hits, `0` PSO errors, `rc=124`).
-  - **Standalone `Alan Wake 2 Static.app` (`--static-aot`, `23` `Contents/Frameworks/libaot_*.dylib`,
-    `4,106,485` blocks, zero `allow-jit` / zero `MAP_JIT`, `9/9` `bundle-verify --no-symlinks`
-    checks):** loaded `static=23 disk=0`, auto-enabled `--aot-only`, reached live CoreAudio and
-    `5` DXGI presents in 45s (`real 45.13s`, `243.1M` `aot_hits`, `cached=0`, `bailouts=0`,
-    `34/34` archive hits, `0` PSO errors, `rc=124`).
+- **Guest corpora (`tools/blood_guest_corpus.py`, clean env) & D3D12:**
+  - `os`: **`24 / 24`** passing across `interp`, `jit`, `aot`, and `aot` + `PORT_AOT_OPT=1`
+    (forwarded directly via `PASSTHROUGH_ENV_KEYS`).
+  - `stubs`: **`1 / 1`** (`965 / 965` rows: `693` stub + `272` syscall) in `interp` and `jit`.
+  - D3D12 (`MTL_DEBUG_LAYER=1`, `0` validation errors): tracked
+    `crates/port-loader/tests/d3d12/triangle_compute.c` passes in `--jit --no-aot` and
+    `--prewarm-aot` + `--aot`, plus a synthetic `RegisterClassExW` `IDXGISwapChain3` 64×64 swapchain
+    clear (`rgba=(64,128,192,255)`). *(Note: `d3d12_sc.exe` is not tracked in the repo, and
+    `user32.dll!RegisterClassA` remains unimplemented.)*
+  - Honest remaining tail: `abi` **`0 / 25`** (`interp`; missing `ucrtbase.dll!__CxxFrameHandler3`,
+    `msvcrt.dll!__RTtypeid`, `vcruntime140.dll!__RTDynamicCast`, `msvcp90`, unhandled SEH/C++
+    `exit 125`, and remaining assertion/exit buckets) and `wine` **`0 / 100`** sample (`interp`;
+    `91` `ERROR_PROC_NOT_FOUND` on deep Rust-only Win32 exports, `3` `LoadLibrary` `126`, `4` error
+    `182`, `2` error `0`).
+- **Verified Alan Wake 2 metrics** (Apple Silicon, `Metal.xctoolchain` `metal` present, `rc=124`
+  timeout exits, `audio_init=true`, `0` PSO errors):
+  - **Mapped `--no-run` & `--ops-report` (`7d362b4be`):** mapped `--no-run` loads `56` modules with
+    `0` unresolved imports (`0.08s`); builtin-only `--ops-report --no-run --report-json` resolves
+    `613 / 1088` imports (`475` unresolved across 14 unmapped on-disk DLLs, matching JSON
+    `475 == 475`).
+  - **CLI `--jit --no-aot` `PORT_JIT_LSE2` A/B (`bdb5927a5`):** 15s warm `LSE2=0` `2,977.2M steps/s`
+    (`0` signals) vs `LSE2=1` `3,020.9M steps/s` (`2,752` signals — a **647.7×** drop from the prior
+    `1,782,541` `SIGBUS` storm; `5,675` in 60s); 60s warm `LSE2=0` `1,497.1M steps/s` / `444`
+    presents (`526` part-cold, `IPC 2.60`, `0` signals) vs `LSE2=1` `1,400.2M steps/s` / `523`
+    presents (`IPC 2.36`, `5,675` signals). `PORT_JIT_LSE2` stays opt-in (`false` default).
+  - **Disk `.aot` + JIT bundle (`bdb5927a5` vs prior baseline):** `23` modules (`4,315,402` blocks),
+    `912M` (`955.8 MB`, down from `1.5G` prior baseline), `alanwake2.exe` `386.0 MiB` (`404.7 MB`,
+    down from `693 MB`). 45s cold-PSO headless: **`1,895.6M steps/s`**, **`374`** presents
+    (`8.31 FPS`, `391/0/0` PSO ok/err/arc, `0` signals); 20s warm-PSO `--window`:
+    **`3,309.9M steps/s`**, **`379`** presents (`18.95 FPS`, `IPC 3.25`, `504/0/390` PSO, `0`
+    signals). *(Prior baseline: `612` presents in 60s warm-PSO headless and `184` in 30s warm-PSO
+    `--window`.)*
+  - **`--aot-opt` disk `.aot` (`7d362b4be`):** `14.64s` parallel prewarm (`16` threads, `23`
+    modules, `4,315,402` blocks, `1.29 GiB` / `1.387 GB`); 30s cold-PSO headless (auto-loaded with
+    `PORT_AOT_OPT` unset): **`3,098.1M steps/s`**, **`370`** presents (`12.33 FPS`, `1,089` PSOs
+    compiled, `0` signals).
+  - **Zero-`MAP_JIT` `--static-aot` bundle (`7d362b4be` vs baselines):** no `allow-jit` entitlement,
+    `23` `Contents/Frameworks/libaot_*.dylib`, `616.8 MiB` (`alanwake2.exe` `263.3 MiB`),
+    auto-attaching `23 / 23` via `PortStaticExeBase` in `Info.plist` (`bundle-verify` `10/10` and
+    `codesign --verify --deep --strict` `rc=0` before/after launch after stripping 14 pre-existing
+    dangling/escaping source symlinks from the `.app` copy and re-signing). 45s warm-PSO headless:
+    **`2,746.1M steps/s`** (`123.57B` steps), **`174`** presents (`6a2`; **`8`** on `6a` at
+    `2,880.1M steps/s`), `5.82M` `host_calls`, `1.87M` `ic_miss`, `0` signals (vs pre-PIC-thunk
+    `bdb5927a5` `--static-exe-base` baseline: `21.97B` steps, `11` presents, `81.0M` `host_calls`,
+    `35.2M` `ic_miss`; prior baseline: `5` presents in 45s). 20s warm-PSO `--window`:
+    **`3,903.7–3,916.9M steps/s`** (`IPC 3.84–3.86`, **`5`** presents, `0` signals).
+  - **Open perf caveats:** headless warm-`MTL4Archive` PSO hits in `Static.app` (`6a`/`6a2`)
+    exhibited a `lib` latency spike (`126`–`163` PSOs `> 1,000 ms`, `max 4,372–4,528 ms`, vs `0`
+    slow PSOs in `--window` and `lib_max=3 ms` in cold-PSO `--aot-opt`), and `Static.app` present
+    counts varied vs disk `.aot` (`8` / `174` in 45s headless vs `374` cold-PSO disk `.aot`; `5` in
+    20s `--window` vs `379`).
 
-See [`blood/README.md`](../blood/README.md) for the full 120-package index, build commands,
+See [`blood/README.md`](../blood/README.md) for the full 123-package index, build commands,
 slot/VA-band/handle-tag invariants, and FFI rules.
 
 ---

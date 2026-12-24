@@ -12,7 +12,7 @@ blood/
   data/
     versioned_forwards.tsv # extracted versioned DLL forwarders (tools/gen_win32_forwards.py)
   packages/
-    <name>/                # 120 universal Blood library or app packages
+    <name>/                # 123 universal Blood library or app packages
       native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.20 rejects `../`)
 ```
 
@@ -20,20 +20,21 @@ blood/
 
 ## 1. Snapshot & Scope
 
-Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores;
-`1,073` tracked files under `blood/packages/`):
+Verified on `t3/swarm-blood-port-cleanup` (`7d362b4be`, excluding gitignored `.blood/` stores;
+`1,127` tracked files under `blood/packages/`):
 
 | Metric | Value |
 |---|---|
-| Packages (`blood/packages/*`) | **`120`** (`117` libraries + `3` standalone executables) |
-| `.blood` source files | **`1,049`** files (`722,077` LOC) |
-| Native companion files (`.c`/`.h`/`.m`/`.S`) | **`23`** files (`20,977` LOC) |
-| Grand total (`.blood` + native) | **`1,072`** files (`743,054` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
+| Packages (`blood/packages/*`) | **`123`** (`120` libraries + `3` standalone executables) |
+| `.blood` source files | **`1,101`** files (`826,746` LOC) |
+| Native companion files (`.c`/`.h`/`.m`/`.S`) | **`25`** files (`26,134` LOC) |
+| Grand total (`.blood` + native) | **`1,126`** files (`852,880` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
-| `blood test` | **`1,565 / 1,565`** passed (`0` failed, `0` skipped, `0` refused; `1,565` executed fresh on `v0.0.20` store format `30`) |
+| `blood test` | **`1,799`** workspace tests (`1,787 / 1,787` full run passed on `bdb5927a5` + `245 / 245` across all 7 subsequently modified packages incl. `+12` new tests on `7d362b4be`; `0` failed, `0` skipped, `0` refused) |
+| `x86-verify` (JIT required) | **`76 / 76`** passed (`X86_VERIFY_REQUIRE_JIT=1 X86_JIT_EXT_REQUIRE_JIT=1`) |
+| Codegen digest & DLL table generators | `gen_blood_codegen_hash.py --check` & `gen_blood_dll_tables.py --check` (`rc=0`) |
 | `scripts/audit_repo_hygiene.sh` | **`[10/10]` `PASSED`** (`[7/10]` skipped without `--doctor`) |
-| Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
 - **Kept outside Blood:** `games/` (including Alan Wake 2 lifted shards and per-game profiles),
   `macos/ASPF` (SwiftUI launcher), and `ios/PortHost` (Swift iOS host). The Rust `crates/` tree
@@ -43,7 +44,7 @@ Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores
 
 ---
 
-## 2. Package Directory Index (`120` Packages)
+## 2. Package Directory Index (`123` Packages)
 
 Library packages use `snake_case` `name` in `package.blood` matching their `namespace` (e.g.
 `port-bytes` → `port_bytes`); standalone apps use `kebab-case`.
@@ -51,7 +52,7 @@ Library packages use `snake_case` `name` in `package.blood` matching their `name
 | Subsystem | Count | Packages (`blood/packages/<name>`) |
 |---|---:|---|
 | Standalone executables | 3 | `d3d12-replay`, `port-factory`, `port-runner` |
-| Core formats & primitives | 6 | `aot-format`, `ms-cfb`, `pe-image`, `port-bytes`, `port-manifest`, `trace-format` |
+| Core formats & primitives | 7 | `aot-format`, `ms-cfb`, `pe-image`, `port-bytes`, `port-dll-tables`, `port-manifest`, `trace-format` |
 | Loader, signals & host shims | 6 | `port-builtin-pe`, `port-guest-mem`, `port-loader-diag`, `port-mapper`, `port-signals`, `port-zlib` |
 | CPU, x86-64 translation & execution | 17 | `a64-encode`, `x86-aot-cache`, `x86-audit`, `x86-avx`, `x86-avx512`, `x86-cpu`, `x86-decode-ext`, `x86-decode-mini`, `x86-eh`, `x86-exec`, `x86-interp`, `x86-ir`, `x86-jit`, `x86-jit-exec`, `x86-jit-ext`, `x86-verify`, `x86-x87-sse` |
 | Factory & packaging libraries | 7 | `factory-bundle`, `factory-catalogs`, `factory-doctor`, `factory-ios-sign`, `factory-json`, `factory-report`, `factory-store` |
@@ -60,11 +61,11 @@ Library packages use `snake_case` `name` in `package.blood` matching their `name
 | Audio & video codecs | 6 | `bink2-codec`, `bink2-vt`, `wwise-dsp`, `wwise-engine`, `wwise-format`, `wwise-vorbis` |
 | Win32 shared base | 2 | `win32-abi-core`, `win32-rt-base` |
 | Win32 core (wired in `port-runner`) | 8 | `win32-com-shell`, `win32-crt`, `win32-kernel32`, `win32-ntdll`, `win32-registry`, `win32-user-gdi-advapi`, `win32-winmm`, `win32-ws2` |
-| Win32 extended (wired in `port-runner`) | 25 | `win32-audio`, `win32-bcrypt`, `win32-bink2`, `win32-cabinet`, `win32-crypt-extra`, `win32-crypt32`, `win32-d2d`, `win32-d3dcompiler`, `win32-d3dx`, `win32-dbghelp-imm`, `win32-dinput`, `win32-dsound`, `win32-gdiplus`, `win32-gpu-vendor`, `win32-input`, `win32-media-extra`, `win32-mf`, `win32-msi`, `win32-msvcp`, `win32-net`, `win32-setupapi`, `win32-shell-misc`, `win32-system-misc`, `win32-vcomp`, `win32-xaudio2` |
+| Win32 extended (wired in `port-runner`) | 27 | `win32-audio`, `win32-bcrypt`, `win32-bink2`, `win32-cabinet`, `win32-crypt-extra`, `win32-crypt32`, `win32-d2d`, `win32-d3dcompiler`, `win32-d3dx`, `win32-dbghelp-imm`, `win32-dinput`, `win32-dsound`, `win32-gdiplus`, `win32-gpu-vendor`, `win32-input`, `win32-media-extra`, `win32-mf`, `win32-msi`, `win32-msvcp`, `win32-net`, `win32-setupapi`, `win32-shell-misc`, `win32-steam`, `win32-system-misc`, `win32-vcomp`, `win32-wldap32`, `win32-xaudio2` |
 | Win32 GPU shims (wired in `port-runner`) | 6 | `win32-d3d11`, `win32-d3d12-com`, `win32-d3d9`, `win32-dxgi`, `win32-opengl32`, `win32-vulkan` |
 | Win32 AppKit host (wired in `port-runner`, opt-in `--window`) | 1 | `win32-window` |
 
-*(42 `win32-*` packages total: `2` shared base + `40` wired in `port-runner` + `0` omitted.)*
+*(44 `win32-*` packages total: `2` shared base + `42` wired in `port-runner` + `0` omitted.)*
 
 ---
 
@@ -84,9 +85,9 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
-| `port-runner 0.2.0 (blood)` | `13.4 MiB` (`14,038,259` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims incl. `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache, and `win32-d3d12-com` synchronous PSO dedup + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `221` builtin DLLs with `blood/data/versioned_forwards.tsv` [`7,916` rows] and `db/wine12_exports.tsv` [`4,585` rows], incl. `msvcp140_codecvt_ids.dll`, `rpcrt4.dll` UUIDs, RSA-2048 `BCrypt`, `CLSID_MMDeviceEnumerator` / `CLSID_DirectInput8`, and WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}` live CoreAudio), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS (including late dynamic DLL TLS) + per-worker `x86-jit-exec` + deterministic relocated PE bases (`[0x90_0000_0000, 0xF0_0000_0000)` above XNU's reserved carveout), MSVC SEH/FH4 unwind dispatch, `hw_fpcr` `MXCSR` support (`FTZ == DAZ`), `GS:` TEB addressing, baseline 128/256-bit VEX/AVX JIT lowering (`lower_vex.blood`), leaf kernel32/CRT inline fast paths, `v8_jitless`, `65,536`-slot `FastBlockSlot` cache, **offline AOT** (`--prewarm-aot`, `--emit-static-o`, `--aot-only`, shared `AotCodeTable`, signed `Contents/Frameworks/libaot_*.dylib` static descriptor registry), and **`.app` bundle auto-discovery** via `_NSGetExecutablePath` with read-only bundle containment and container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
-| `port-factory 0.1.0 (blood)` | `8.9 MiB` (`9,349,075` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`51`** live canonical commands, **`38`** honest `rc=2` unimplemented commands; includes real macOS `.app` packaging via `bundle-app` (and `steam-convert <src> --format app`) with APFS CoW cloning (`cp -cR`), embedded forward/export TSVs, offline AOT prewarming (or `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), zero-`*.mtl4a` enforcement, inside-out `codesign`, and `bundle-verify` (verifying paired static AOT symbols in both the main executable and `Frameworks/libaot_*.dylib`); defaults static scans to `x86-decode-ext` packed fast-scan LUTs, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
-| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2 MiB` (`4,454,871` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+| `port-runner 0.2.0 (blood)` | `16.1 MiB` (`16,857,049` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **42** non-base `win32-*` packages (8 core + 27 extended incl. clean-room `win32-wldap32` and `win32-steam` + 6 Metal 4–backed GPU shims incl. `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache, and `win32-d3d12-com` synchronous PSO dedup + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `226` builtin DLLs / `18,256` entries with embedded `port-dll-tables` from `blood/data/versioned_forwards.tsv` [`7,916` rows, `59` DLLs] and `db/wine12_exports.tsv` [`4,585` rows, `96` DLLs], incl. `msvcp140_codecvt_ids.dll`, `rpcrt4.dll` UUIDs, RSA-2048 `BCrypt`, `CLSID_MMDeviceEnumerator` / `CLSID_DirectInput8`, and WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}` live CoreAudio), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS (including late dynamic DLL TLS) + `RunnerAtomics` wait-slot convoy fix + per-worker `x86-jit-exec` + deterministic relocated PE bases (`[0x90_0000_0000, 0xF0_0000_0000)` above XNU's reserved carveout), MSVC SEH/FH4 unwind dispatch, permanent GPR/XMM pinning (`new_pinned()`), 241-word `PinnedStubBank` + 64 KiB RAS/IC + inline `AOT_PROBE`, unified `x86-jit` emitter (`450` lowered `x86_ir` mnemonics, `hw_fpcr` `MXCSR`, `GS:` TEB), 19 `kernel32` + 7 `ntdll` zero-spill inline fast thunks (`PORT_FAST_THUNKS`), trapped pinned JIT recovery (`call_jit_trapped_with_state`), 32-byte `FastOp` block arena + opt-in `PORT_INTERP_LOOPS`, opt-in `PORT_JIT_LSE2=1` with lock-free `MAP_JIT` 16 B self-patching islands, `v8_jitless`, **offline AOT** (`--prewarm-aot`, `--aot-opt`, `--aot-lse2`, `--emit-static-o`, `--aot-only`, zero-copy `mmap` `.aot` v9, lock-free `ProbeTab`, signed `Contents/Frameworks/libaot_*.dylib` v7 static descriptors with `PortStaticExeBase`), and **`.app` bundle auto-discovery** via `_NSGetExecutablePath` with read-only bundle containment and container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
+| `port-factory 0.1.0 (blood)` | `9.6 MiB` (`10,110,986` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`52`** live canonical commands, **`38`** honest `rc=2` unimplemented commands; includes real macOS `.app` packaging via `bundle-app` (and `steam-convert <src> --format app`) with APFS CoW cloning (`cp -cR`), embedded forward/export TSVs, deterministic parallel offline AOT prewarming (`--aot-opt`, `--aot-lse2`, or `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit` and `PortStaticExeBase` in `Info.plist`), zero-`*.mtl4a` enforcement, inside-out `codesign`, and `bundle-verify` (verifying paired static AOT symbols in both the main executable and `Frameworks/libaot_*.dylib`); defaults static scans to `x86-decode-ext` packed fast-scan LUTs, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
+| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2 MiB` (`4,455,052` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
 ### AOT caching, static `.aot.o` dylibs & macOS `.app` bundling
 
@@ -117,20 +118,51 @@ Build a self-contained macOS `.app` bundle using `port-factory bundle-app` (or `
   `[0x90_0000_0000, 0xF0_0000_0000)` so offline AOT keys match across every run.
 - **Static AOT packaging (`0.0.20` limitation):** `blood build port_runner.main --emit staticlib`
   currently fails in Blood `0.0.20` because static archives cannot embed `-l`/`-framework` link
-  flags. On macOS, `--static-aot` links each `.aot.o` (with `chain_entry_offset = 16`) via
-  `xcrun clang -arch arm64 -dynamiclib -Wl,-U,_port_static_aot_register_desc` into signed
-  `Contents/Frameworks/libaot_<stem>.dylib`, which `port-runner` `dlopen`s so `__mod_init_func`
-  registers its `StaticAotModuleDesc` into `port-guest-mem` (zero `MAP_JIT`). Single-binary
-  static-linked iOS `libport_runner.a` awaits `blood` `staticlib` framework passthrough or an
-  external `clang` link pass.
-- **Offline prewarm scope:** `x86-aot-cache` prewarm currently invokes baseline
-  `x86_jit.compile_block_outcome` (with `hw_fpcr`, `gs_teb`, and `lower_vex.blood`). Blocks
-  requiring `x86_jit_ext` (packed SSE, atomics, bit-manip, inline caches) execute via `x86_interp`
-  in strict `--aot-only` mode, or compile lazily via `x86_jit_ext` when `--jit` is enabled.
+  flags. On macOS, `--static-aot` emits v7 `StaticAotModuleDesc` objects (`136` bytes, appending
+  128-bit `codegen_hash_lo`/`hi`) and links each `.aot.o` via
+  `xcrun clang -arch arm64 -dynamiclib -Wl,-U,_port_static_aot_register_desc -Wl,-U,_port_static_aot_host_xfer`
+  into signed `Contents/Frameworks/libaot_<stem>.dylib`, which `port-runner` `dlopen`s so
+  `__mod_init_func` registers its descriptor into `port-guest-mem` (zero `MAP_JIT`). Pinned v7
+  descriptors use `chain_entry_offset = 0` (entered via `PinnedStubBank.enter`; unpinned images keep
+  `chain_entry_offset = 16`), place a 3-word `x16` GOT veneer for `_port_static_aot_host_xfer` at
+  byte `4080` of each 4096-byte stub bank, and embed a zero-`MAP_JIT` 402-word (`1,608` B) `APFT`
+  PIC fast-thunk table at bank 0 `+1024..2632` (past `PinnedStubBank`'s 241 words, strictly before
+  `+4080`). `bundle-app` also persists `PortStaticExeBase` in `Info.plist` alongside
+  `PortStaticAOTModules` so `port-runner` maps large `.exe` images at their compiled base
+  automatically without `--static-exe-base`. Single-binary static-linked iOS `libport_runner.a`
+  awaits `blood` `staticlib` framework passthrough or an external `clang` link pass.
+- **Offline prewarm scope:** `x86-aot-cache` emits `.aot` v9 (reads v5–v9 via zero-copy `mmap`,
+  `AOT_CODEGEN_VERSION = 6`) using `x86_jit`'s unified pinned emitter (`450` lowered `x86_ir`
+  mnemonics, unifying `atomic`, `bit_cmov`, `neon_sse`, and `lower_vex.blood`; `x86-jit-ext` layers
+  over the same emitter) with deterministic parallel prewarm (`--aot-threads`). Remaining
+  unsupported blocks execute via `x86_interp` (or the 32-byte `FastOp` block arena).
+- **Key AOT/JIT/interpreter flags, env vars & helper scripts:**
+  - `--aot-opt` / `PORT_AOT_OPT=1` — opt-in Phase 3 optimizing region and counted-loop AOT
+    translator (default off; bundled `--aot-opt` `.aot` files are auto-loaded even when
+    `PORT_AOT_OPT` is unset).
+  - `--aot-lse2` / `PORT_AOT_LSE2=1` — opt-in LSE2 TSO AOT codegen (default off).
+  - `PORT_JIT_LSE2` — default `false`; opt-in (`=1`) on `LSE2 + LRCPC2` hosts with `port_signals`
+    installed, using lock-free `MAP_JIT` 16 B self-patching exact-TSO islands on misaligned traps.
+  - `PORT_FAST_THUNKS` — default on (unless `-v`/`--verbose`); enables zero-spill inline pinned fast
+    thunks for `19` `kernel32` + `7` `ntdll` exports (backed by the embedded PIC `APFT` table in
+    static AOT bank 0 under `--aot-only`).
+  - `PORT_INTERP_LOOPS` — default off; opt-in (`=1`) data-only `FastOp` loop kernel optimizer in
+    `x86-exec`.
+  - `PORT_AOT=0|1|2` — `0` disables `.aot` loading, `1` loads cached `.aot` files, `2` loads and
+    enables background-worker AOT mode (use `--aot-only` / `PORT_AOT_ONLY=1` for AOT + interp only).
+  - `tools/gen_blood_codegen_hash.py` (`python3 -B ... --check`) — regenerates/verifies the 128-bit
+    SHA-256 codegen digest in `blood/packages/x86-aot-cache/codegen_digest.blood` (`57` files).
+  - `tools/gen_blood_dll_tables.py` (`python3 -B ... --check`) — regenerates/verifies
+    `blood/packages/port-dll-tables/{versioned_forwards_data,wine12_exports_data}.blood` from
+    `blood/data/versioned_forwards.tsv` (`7,916` rows, `59` DLLs) and `db/wine12_exports.tsv`
+    (`4,585` rows, `96` DLLs).
+  - `tools/blood_guest_corpus.py` — standalone stdlib-only runner for Rust's headless Win64 guest
+    corpus suites (`os`, `stubs`, `abi`, `wine`) against Blood's `port-runner` (forwards
+    `PORT_AOT_OPT` through `PASSTHROUGH_ENV_KEYS`).
 
 ### `port-runner` windowing, GPU smoke & `os_guests` status
 
-All **40** non-base `win32-*` packages are wired into `port-runner` (`0` omitted). **`win32-window`**
+All **42** non-base `win32-*` packages are wired into `port-runner` (`0` omitted). **`win32-window`**
 (AppKit `native/window_appkit.m`, 0 DLL exports) is enabled lazily only when `--window` or
 `PORT_HEADLESS=0` is passed; headless mode is the default and invokes zero `WindowAppkitFfi` calls
 at runtime (`RunnerDxgiSurfaceHook` and `RunnerVulkanSurfaceHook` fall back to headless surfaces,
@@ -159,6 +191,11 @@ parity with `0` diffs):
 | `module` | `0` (`0.03s`) | `0` (`0.04s`) | `PASS module` |
 | `win32_bindings` | `0` (`0.02s`) | `0` (`0.02s`) | `PASS win32_bindings` |
 | `win32_services` | `0` (`0.02s`) | `0` (`0.02s`) | `PASS win32_services` |
+
+Through `tools/blood_guest_corpus.py` (clean env), the expanded `os` suite passes **`24 / 24`**
+across `interp`, `jit`, `aot`, and `aot` + `PORT_AOT_OPT=1`, and `stubs` passes **`1 / 1`**
+(`965 / 965` rows) in `interp` and `jit` (see [`docs/STATUS.md`](../docs/STATUS.md) for D3D12
+results and the remaining `abi` / `wine` export tail).
 
 ---
 
@@ -432,15 +469,16 @@ Package {
   prefixes, and whitelisting the intentional `win32-window` `0x57` alias below).
 - `[10/10]`: scans `blood/packages/` (skipping `.blood/`) for `LGPL`, `LGPL-2.1`,
   `Wine project authors`, `CodeWeavers`, and `Julliard` headers, allowing only the 6
-  `port-manifest` files listed under [§11 Licensing](#11-licensing) (and ignoring negated
-  clean-room disclaimer comments such as `no LGPL` and `Zero Wine/LGPL`).
-- **Additional audited invariants (zero hits across all 120 non-test, non-comment packages):**
-  zero production `std.crypto` / `pkg/tls` (Apple `libSystem` `CommonCrypto`/`arc4random_buf` and
-  `Security.framework` only), clean-room `MIT OR Apache-2.0` `win32-*` (see
-  [§11 Licensing](#11-licensing)), strict W^X (`PROT_RWX = 7` is
-  defined only as a constant in `port-guest-mem/lib.blood:25`, never passed), unaligned
-  `port_guest_mem` access only (zero `Ptr.read` / `MutPtr.write`), and zero `@derive(Copy)` structs
-  `> 64` bytes.
+  `port-manifest` files listed under [§11 Licensing](#11-licensing) (keeping all `win32-*` packages
+  strictly clean-room `MIT OR Apache-2.0`, and ignoring negated clean-room disclaimer comments such
+  as `no LGPL` and `Zero Wine/LGPL`).
+- **Additional audited invariants (zero hits across all `123` non-test, non-comment packages):**
+  zero production `std.crypto` / `pkg/tls` imports (Apple `libSystem` `CommonCrypto`/`arc4random_buf`
+  and `Security.framework` only), clean-room `MIT OR Apache-2.0` `win32-*` (see
+  [§11 Licensing](#11-licensing)), strict W^X (`PROT_RWX = 7` is defined only as a constant in
+  `port-guest-mem/lib.blood:28`, and `VM_PROT_RWX = 7` in `factory-bundle/static_aot.blood:87` is
+  used solely in `MH_OBJECT` `LC_SEGMENT_64` header fields — never passed to `mmap`/`mprotect`),
+  and unaligned `port_guest_mem` access only (zero `Ptr.read` / `MutPtr.write` calls).
 
 ### Fast `_Thread_local` slots (`port_guest_mem`, `0..31`)
 
@@ -507,7 +545,7 @@ Reserved non-guest range: `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)` (`BAN
   `0xFFFF_5704_0000_0000` (`win32-user-gdi-advapi`), `0xFFFF_5705_0000_0000` (`win32-ws2`),
   `0xFFFF_5706_0000_0000` (`win32-registry`), `0xFFFF_5707_0000_0000` (`win32-com-shell`).
 - **Trap sentinel:** `TRAP_HANDLER_VA = 0xFFFF_57FF_0000_0000`.
-- **Extended 25 bands (unique top 40 bits, `>= 16 MiB` apart, ASCII-mnemonic prefixes):**
+- **Extended 27 bands (unique top 40 bits, `>= 16 MiB` apart, ASCII-mnemonic prefixes):**
   `0xFFFF_4155_4400_0000` (`win32-audio`), `0xFFFF_4243_5200_0000` (`win32-bcrypt`),
   `0xFFFF_4249_4B00_0000` (`win32-bink2`), `0xFFFF_4333_3200_0000` (`win32-crypt32`),
   `0xFFFF_4341_4200_0000` (`win32-cabinet`), `0xFFFF_4352_5800_0000` (`win32-crypt-extra`),
@@ -518,8 +556,9 @@ Reserved non-guest range: `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)` (`BAN
   `0xFFFF_4D45_5800_0000` (`win32-media-extra`), `0xFFFF_4D46_5000_0000` (`win32-mf`),
   `0xFFFF_4D53_4900_0000` (`win32-msi`), `0xFFFF_4D53_5600_0000` (`win32-msvcp`),
   `0xFFFF_4E45_5400_0000` (`win32-net`), `0xFFFF_5345_5400_0000` (`win32-setupapi`),
-  `0xFFFF_5348_4D00_0000` (`win32-shell-misc`), `0xFFFF_5359_4D00_0000` (`win32-system-misc`),
-  `0xFFFF_5643_4D00_0000` (`win32-vcomp`), `0xFFFF_5841_3200_0000` (`win32-xaudio2`),
+  `0xFFFF_5348_4D00_0000` (`win32-shell-misc`), `0xFFFF_5354_4D00_0000` (`win32-steam`),
+  `0xFFFF_5359_4D00_0000` (`win32-system-misc`), `0xFFFF_5643_4D00_0000` (`win32-vcomp`),
+  `0xFFFF_574C_4400_0000` (`win32-wldap32`), `0xFFFF_5841_3200_0000` (`win32-xaudio2`),
   `0xFFFF_5849_4E00_0000` (`win32-input`).
 - **6 GPU shim bands (unique top 40 bits, `>= 16 MiB` apart):**
   `0xFFFF_4431_3100_0000` (`win32-d3d11`), `0xFFFF_4433_3900_0000` (`win32-d3d9`),
@@ -528,14 +567,16 @@ Reserved non-guest range: `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)` (`BAN
 
 ### Top-byte handle tags (`<< 56`, `blood/packages/win32-*/`)
 
-All 41 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/10]` (`38` distinct non-zero top
-bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is excluded; `0x39`
-`'9'` is reserved in `port-runner` as `THREAD_HANDLE_TAG`):
+All 52 tag constants checked by `scripts/audit_repo_hygiene.sh` `[9/10]` (`51` primary + `1`
+intentional `ASPF_WIN_TAG_WINDOW` alias; `49` distinct non-zero top bytes, `0` collisions; `0x00` is
+untagged kernel/`SOCKET` handles and `0xFF` is excluded; `0x39` `'9'` is reserved in `port-runner`
+as `THREAD_HANDLE_TAG`):
 
 | Top byte | ASCII | Package | Constant(s) |
 |---:|:---:|---|---|
 | `0x10` | — | `win32-bcrypt` | `BC_TAG_HASH` (`0x1ULL << 60`, `native/bcrypt_apple.c`) |
 | `0x20` | — | `win32-bcrypt` | `BC_TAG_CIPHER` (`0x2ULL << 60`, `native/bcrypt_apple.c`) |
+| `0x30` | `'0'` | `win32-bcrypt` | `BC_TAG_RSA` (`0x3ULL << 60`, `native/bcrypt_apple.c`) |
 | `0x31` | `'1'` | `win32-crypt-extra` | `HCRYPTPROV_TAG` |
 | `0x32` | `'2'` | `win32-bink2` | `BINK_HANDLE_TAG` |
 | `0x33` | `'3'` | `win32-crypt-extra` | `HCRYPTHASH_TAG` |
@@ -571,6 +612,16 @@ bytes, `0` collisions; `0x00` is untagged kernel/`SOCKET` handles and `0xFF` is 
 | `0x58` | `'X'` | `win32-shell-misc` | `THEME_HANDLE_TAG` |
 | `0x59` | `'Y'` | `win32-kernel32` | `FILE_MAP_HANDLE_TAG` |
 | `0x5A` | `'Z'` | `win32-kernel32` | `HGLOBAL_HANDLE_TAG` |
+| `0x62` | `'b'` | `win32-user-gdi-advapi` | `HBRUSH_HANDLE_TAG` |
+| `0x63` | `'c'` | `win32-crypt-extra` | `HSSPI_CRED_TAG` |
+| `0x65` | `'e'` | `win32-crypt32` | `HCERTENGINE_TAG` |
+| `0x6B` | `'k'` | `win32-kernel32` | `K32_EXT_HANDLE_TAG` |
+| `0x6C` | `'l'` | `win32-wldap32` | `LDAP_HANDLE_TAG` |
+| `0x6D` | `'m'` | `win32-crypt32` | `HCRYPTMSG_TAG` |
+| `0x70` | `'p'` | `win32-user-gdi-advapi` | `HPEN_HANDLE_TAG` |
+| `0x73` | `'s'` | `win32-steam` | `STEAM_LIB_HANDLE_TAG` |
+| `0x77` | `'w'` | `win32-ws2` | `WSA_EVENT_HANDLE_TAG` |
+| `0x78` | `'x'` | `win32-crypt-extra` | `HSSPI_CTX_TAG` |
 | `0x80` | — | `win32-ws2` | `WS2_TAG_OP` (`1ULL << 63`, `native/ws2_posix.c`) |
 
 *(Note: in `port-runner`, `ExternalHandleHook.try_close` routes only `'T'`/`0x54` token handles so `CloseHandle` never touches `HDC`, `HKEY`, `HWND`, or `SOCKET`.)*
@@ -652,7 +703,8 @@ terms):
   `(MIT OR Apache-2.0) AND LGPL-2.1-or-later` license. `d3d12-replay` does not depend on
   `port-manifest` and remains `MIT OR Apache-2.0`.
 - **`db/wine12_exports.tsv`:** pure tabular `(module, symbol, ordinal, route, target)` metadata
-  (`4,585` rows, parsed by `port-manifest/wine.blood`), not Wine source code.
+  (`4,585` rows, parsed by `port-manifest/wine.blood` and embedded into `port-dll-tables` alongside
+  `blood/data/versioned_forwards.tsv` via `tools/gen_blood_dll_tables.py`), not Wine source code.
 - **Automated check:** `scripts/audit_repo_hygiene.sh` `[10/10]` verifies that no file in
   `blood/packages/` outside those 6 allowlisted `port-manifest` files contains an `LGPL` /
   `LGPL-2.1` / `Wine project authors` / `CodeWeavers` / `Julliard` header.
