@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_pif,wine_recent}.rs,
+// adapted from Wine 12.0-rc2 programs/winevdm/winevdm.c (Copyright 2003 Alexandre
+// Julliard) and dlls/shell32/shellord.c (Copyright 1997 Marcus Meissner).
+// Copyright (C) 1997 Marcus Meissner, 2003 Alexandre Julliard, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win32 PIF property manager (`PifMgr_OpenProperties` `#9`, `PifMgr_GetProperties`
+/// `#10`, `PifMgr_SetProperties` `#11`, `PifMgr_CloseProperties` `#13`) and
+/// current-user RecentDocs MRU (`SHAddToRecentDocs`).
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// PIF property manager (`wine_pif.rs`)
+// ---------------------------------------------------------------------------
+
+priv const PIF_STANDARD: u64 = 0x171u64
+priv const PIF_RECORD: u64 = 22u64
+priv const PIF_LIMIT: u64 = 0x7FFFu64
+priv const PIFEX_NAME: str = "MICROSOFT PIFEX"
+
+priv fn pifex_bytes() -> Vec<u8> {
+    std.bytes.of_str(PIFEX_NAME)
+}
+
+pub fn pif_parse(input: [u8]) -> Result<Vec<PifBlock>, u32> {
+    if input.len() < PIF_STANDARD || input.len() > PIF_LIMIT {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let pifex = pifex_bytes()
+    let base: Vec<u8> = Vec.with_capacity(PIF_STANDARD)
+    for i in 0u64..PIF_STANDARD { base.push(input[i]) }
+    let result: Vec<PifBlock> = [PifBlock { name: pifex.clone(), bytes: move base }]
+    if input.len() == PIF_STANDARD {
+        return .Ok(move result)
+    }
+    let used: Vec<bool> = Vec.with_capacity(input.len())
+    for i in 0u64..input.len() { used.push(i < PIF_STANDARD) }
+    let pos = PIF_STANDARD
+    while true {
+        let .Some(head_end) = checked_add64(pos, PIF_RECORD) else { return .Err(ERR_INVALID_DATA) }
+        if head_end > input.len() { return .Err(ERR_INVALID_DATA) }
+        for i in pos..head_end {
+            if used[i] { return .Err(ERR_INVALID_DATA) }
+            used[i] = true
+        }
+        let nlen: u64 = 16u64
+        for i in 0u64..16u64 {
+            if input[pos + i] == 0u8 { nlen = i; break }
+        }
+        let name: Vec<u8> = Vec.with_capacity(nlen)
+        for i in 0u64..nlen { name.push(input[pos + i]) }
+        let .Some(next_u16) = slice_u16_le(input, pos + 16u64) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(start_u16) = slice_u16_le(input, pos + 18u64) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(size_u16) = slice_u16_le(input, pos + 20u64) else { return .Err(ERR_INVALID_DATA) }
+        let next = next_u16.to_u64()
+        let start = start_u16.to_u64()
+        let size = size_u16.to_u64()
+        if pos == PIF_STANDARD {
+            if !bytes_eq(name, pifex) || start != 0u64 || size != PIF_STANDARD {
+                return .Err(ERR_INVALID_DATA)
+            }
+        } else if !name.is_empty() {
+            if size == 0u64 { return .Err(ERR_INVALID_DATA) }
+            for e in result.view_of() {
+                if bytes_eq_ignore_ascii_case(e.name, name) {
+                    return .Err(ERR_INVALID_DATA)
+                }
+            }
+            let .Some(end) = checked_add64(start, size) else { return .Err(ERR_INVALID_DATA) }
+            if end > input.len() { return .Err(ERR_INVALID_DATA) }
+            for i in start..end {
+                if used[i] { return .Err(ERR_INVALID_DATA) }
+                used[i] = true
+            }
+            let payload: Vec<u8> = Vec.with_capacity(size)
+            for i in start..end { payload.push(input[i]) }
+            result.push(PifBlock { name: move name, bytes: move payload })
+        }
+        if next == 0xFFFFu64 { break }
+        pos = next
+    }
+    .Ok(move result)
+}
+
+pub fn pif_encode(blocks: [PifBlock]) -> Result<Vec<u8>, u32> {
+    if blocks.len() == 0u64 { return .Err(ERR_INVALID_DATA) }
+    let pifex = pifex_bytes()
+    if !bytes_eq(blocks[0u64].name, pifex) || blocks[0u64].bytes.len() != PIF_STANDARD {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let data: Vec<u8> = []
+    push_bytes(mut data, blocks[0u64].bytes)
+    for idx in 0u64..blocks.len() {
+        let start = data.len()
+        let b_len = blocks[idx].bytes.len()
+        let n_len = blocks[idx].name.len()
+        let extra = if idx == 0u64 { 0u64 } else { b_len }
+        let .Some(end1) = checked_add64(start, PIF_RECORD) else { return .Err(ERR_INVALID_DATA) }
+        let .Some(end) = checked_add64(end1, extra) else { return .Err(ERR_INVALID_DATA) }
+        if end > PIF_LIMIT || n_len > 16u64 || n_len == 0u64 || b_len == 0u64 {
+            return .Err(ERR_INVALID_DATA)
+        }
+        for i in 0u64..16u64 {
+            data.push(if i < n_len { blocks[idx].name[i] } else { 0u8 })
+        }
+        let next = if idx + 1u64 == blocks.len() { 0xFFFFu16 } else { low_u16(end) }
+        let offset = if idx == 0u64 { 0u16 } else { low_u16(start + PIF_RECORD) }
+        push_u16_le(mut data, next)
+        push_u16_le(mut data, offset)
+        push_u16_le(mut data, low_u16(b_len))
+        if idx != 0u64 {
+            push_bytes(mut data, blocks[idx].bytes)
+        }
+    }
+    .Ok(move data)
+}
+
+priv fn pif_defaults(app: Option<str>) -> Result<Vec<PifBlock>, u32> {
+    let primary: Vec<u8> = Vec.with_capacity(PIF_STANDARD)
+    for _ in 0u64..PIF_STANDARD { primary.push(0u8) }
+    if app is .Some(a) {
+        if !str_is_ascii(a) || a.len() >= 63u64 { return .Err(ERR_NOT_SUPPORTED) }
+        let title = match str_rfind_byte(a, 92u8) {
+            .Some(idx) => str_slice_owned(a, idx + 1u64, a.len())
+            .None => a.clone()
+        }
+        for i in 2u64..32u64 { primary[i] = 32u8 }
+        let tlen = min64(title.len(), 30u64)
+        for i in 0u64..tlen { primary[2u64 + i] = title.byte(i) }
+        for i in 0u64..a.len() { primary[0x24u64 + i] = a.byte(i) }
+    }
+    let sum: u8 = 0u8
+    for i in 2u64..PIF_STANDARD { sum = wrap_add8(sum, primary[i]) }
+    primary[1u64] = sum
+    .Ok([PifBlock { name: pifex_bytes(), bytes: move primary }])
+}
+
+priv fn pif_read_path_opt(va: u64) -> Result<Option<str>, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if va == 0u64 { return .Ok(.None) }
+    let raw = match read_text(va, true, 260u64) {
+        .Ok(s) => s.replace("/", r"\")
+        .Err(e) => return .Err(e)
+    }
+    if raw.is_empty() || raw.contains("%") || is_unc_path(raw) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let abs = resolve_absolute(raw)
+    if !is_valid_mutation_path(abs) || str_utf16_len(abs) >= 260u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    .Ok(.Some(move abs))
+}
+
+priv fn pif_open_inner(app_va: u64, pif_va: u64, inf: u32, options: u32) -> Result<PifProperties, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if inf != 0u32 && inf != 0xFFFF_FFFFu32 { return .Err(ERR_NOT_SUPPORTED) }
+    if (options & (0x8000u32 ^ 0xFFFF_FFFFu32)) != 0u32 || (app_va == 0u64 && pif_va == 0u64) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let app = match pif_read_path_opt(app_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let pif_opt = match pif_read_path_opt(pif_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let file = match pif_opt {
+        .Some(explicit) => move explicit
+        .None => {
+            let .Some(a) = app else { return .Err(ERR_INVALID_PARAMETER) }
+            let stem = match str_rsplit_once_byte(a, 46u8) {
+                .Some((before, ext)) => if !ext.contains(r"\") { move before } else { a.clone() }
+                .None => a.clone()
+            }
+            let s = stem
+            s.push(".pif")
+            move s
+        }
+    }
+    if !str_ends_with_ascii_ci(file, ".pif") || str_utf16_len(file) >= 260u64 {
+        return .Err(ERR_INVALID_NAME)
+    }
+    let source = match Shell32CHost.read_guest_file_optional(file, PIF_LIMIT) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let exists = source.is_some()
+    let blocks = match move source {
+        .Some(data) => match pif_parse(data) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        .None => match pif_defaults(app) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(PifProperties { file: move file, blocks: move blocks, exists, dirty: false })
+}
+
+pub fn pif_mgr_open_properties(
+    mut state: Shell32CState,
+    app: u64,
+    pif: u64,
+    inf: u32,
+    options: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let props = match pif_open_inner(app, pif, inf, options) {
+        .Ok(p) => move p
+        .Err(e) => { set_last_error(e); return 0u64 }
+    }
+    if state.pif_open.len() >= 1024u64 || state.pif_next_id == 0xFFFF_FFFFu32 {
+        set_last_error(ERR_TOO_MANY_OPEN_FILES)
+        return 0u64
+    }
+    let id = state.pif_next_id
+    state.pif_next_id += 1u32
+    let handle = PIF_HANDLE_PREFIX | id.to_u64()
+    if state.pif_open.contains(handle) {
+        set_last_error(ERR_TOO_MANY_OPEN_FILES)
+        return 0u64
+    }
+    state.pif_open.insert(handle, move props)
+    handle
+}
+
+priv fn pif_group_name(group: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if group <= 0xFFFFu64 { return .Err(ERR_NOT_SUPPORTED) }
+    let bytes = match checked_u8_units(group, 17u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if bytes.is_empty() || bytes.len() > 16u64 { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok(move bytes)
+}
+
+pub fn pif_mgr_get_properties(
+    state: Shell32CState,
+    handle: u64,
+    group: u64,
+    output: u64,
+    bytes: i32,
+    options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if bytes < 0i32 || options != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(props) = state.pif_open.get_view(handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    if group == 0u64 {
+        let idx = bytes.cast_unsigned().to_u64()
+        if idx >= props.blocks.len() { return 0i32 }
+        if !writable(output, 16u64, 1u64) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        let n = props.blocks[idx].name.len()
+        for i in 0u64..16u64 {
+            let b = if i < n { props.blocks[idx].name[i] } else { 0u8 }
+            let _ = wr_u8(output + i, b)
+        }
+        return low_u32(props.blocks[idx].bytes.len()).cast_signed()
+    }
+    let name = match pif_group_name(group) {
+        .Ok(n) => move n
+        .Err(e) => { set_last_error(e); return 0i32 }
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..props.blocks.len() {
+        if bytes_eq_ignore_ascii_case(props.blocks[i].name, name) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else {
+        set_last_error(ERR_FILE_NOT_FOUND)
+        return 0i32
+    }
+    let len = props.blocks[fi].bytes.len()
+    if bytes > 0i32 {
+        if bytes.cast_unsigned().to_u64() < len {
+            set_last_error(ERR_INSUFFICIENT_BUFFER)
+            return 0i32
+        }
+        if !writable(output, len, 1u64) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        let _ = write_bytes_slice(output, props.blocks[fi].bytes)
+    }
+    low_u32(len).cast_signed()
+}
+
+pub fn pif_mgr_set_properties(
+    mut state: Shell32CState,
+    handle: u64,
+    group: u64,
+    input: u64,
+    bytes: i32,
+    options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if bytes <= 0i32 || options != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let len = bytes.cast_unsigned().to_u64()
+    if len > PIF_LIMIT || !readable(input, len, 1u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let name = match pif_group_name(group) {
+        .Ok(n) => move n
+        .Err(e) => { set_last_error(e); return 0i32 }
+    }
+    if bytes_eq_ignore_ascii_case(name, pifex_bytes()) {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let .Some(data) = read_bytes_vec(input, len) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Some(props) = state.pif_open.remove(handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0i32
+    }
+    let clone_blocks: Vec<PifBlock> = Vec.with_capacity(props.blocks.len() + 1u64)
+    let matched = false
+    let unchanged = false
+    for i in 0u64..props.blocks.len() {
+        let bn = props.blocks[i].name.clone()
+        let bb = props.blocks[i].bytes.clone()
+        if !matched && bytes_eq_ignore_ascii_case(bn, name) {
+            matched = true
+            if bytes_eq(bb, data) {
+                unchanged = true
+                clone_blocks.push(PifBlock { name: move bn, bytes: move bb })
+            } else {
+                clone_blocks.push(PifBlock { name: move bn, bytes: data.clone() })
+            }
+        } else {
+            clone_blocks.push(PifBlock { name: move bn, bytes: move bb })
+        }
+    }
+    if unchanged {
+        state.pif_open.insert(handle, move props)
+        return bytes
+    }
+    if !matched {
+        clone_blocks.push(PifBlock { name: move name, bytes: move data })
+    }
+    if pif_encode(clone_blocks).is_err() {
+        state.pif_open.insert(handle, move props)
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    props.blocks = move clone_blocks
+    props.dirty = true
+    state.pif_open.insert(handle, move props)
+    bytes
+}
+
+pub fn pif_mgr_close_properties(mut state: Shell32CState, handle: u64, options: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if (options & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return handle
+    }
+    let .Some(props) = state.pif_open.remove(handle) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return handle
+    }
+    let created: Option<str> = .None
+    if options == 0u32 && props.dirty {
+        if props.exists {
+            state.pif_open.insert(handle, move props)
+            set_last_error(ERR_NOT_SUPPORTED)
+            return handle
+        }
+        let encoded = match pif_encode(props.blocks) {
+            .Ok(d) => move d
+            .Err(e) => {
+                state.pif_open.insert(handle, move props)
+                set_last_error(e)
+                return handle
+            }
+        }
+        let .Some(folder) = path_parent_win(props.file) else {
+            state.pif_open.insert(handle, move props)
+            set_last_error(ERR_INVALID_PARAMETER)
+            return handle
+        }
+        match Shell32CHost.write_new_guest_file(folder, props.file, encoded) {
+            .Ok(_) => created = .Some(props.file.clone())
+            .Err(e) => {
+                state.pif_open.insert(handle, move props)
+                set_last_error(e)
+                return handle
+            }
+        }
+    }
+    if created is .Some(p) {
+        Shell32CHost.sh_change_notify_created(p, false)
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// RecentDocs MRU (`wine_recent.rs`)
+// ---------------------------------------------------------------------------
+
+priv const POLICIES_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+priv const RECENT_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs"
+priv const RECENT_ORDER: str = "MRUList"
+priv const RECENT_MAX_ITEMS: u64 = 15u64
+
+priv struct RecentEntry {
+    pub slot: u8
+    pub data: Vec<u8>
+}
+
+priv fn recent_malformed() -> i32 {
+    hresult_from_win32(ERR_INVALID_DATA)
+}
+
+priv fn recent_policy(name: str) -> Result<Option<u32>, i32> needs { Shell32CHost } {
+    let roots: [u64; 2] = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+    for i in 0u64..2u64 {
+        match Shell32CHost.reg_get_value(roots[i], .Some(POLICIES_KEY.clone()), .Some(name.clone()), 24u32) {
+            .Ok((_, bytes)) => {
+                if bytes.len() == 4u64 {
+                    return .Ok(slice_u32_le(bytes, 0u64))
+                }
+                return .Err(recent_malformed())
+            }
+            .Err(code) => {
+                if code != ERR_FILE_NOT_FOUND && code != ERR_PATH_NOT_FOUND {
+                    return .Err(hresult_from_win32(code))
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn recent_reg_get(name: str, types: u32) -> Result<Option<Vec<u8>>, i32> needs { Shell32CHost } {
+    match Shell32CHost.reg_get_value(HKEY_CURRENT_USER, .Some(RECENT_KEY.clone()), .Some(name.clone()), types) {
+        .Ok((_, bytes)) => {
+            if bytes.len() <= 2048u64 { .Ok(.Some(move bytes)) } else { .Err(recent_malformed()) }
+        }
+        .Err(code) => {
+            if code == ERR_FILE_NOT_FOUND || code == ERR_PATH_NOT_FOUND {
+                .Ok(.None)
+            } else {
+                .Err(hresult_from_win32(code))
+            }
+        }
+    }
+}
+
+priv fn recent_reg_delete(name: str) -> Result<(), i32> needs { Shell32CHost } {
+    let code = Shell32CHost.reg_delete_key_value(HKEY_CURRENT_USER, RECENT_KEY, name)
+    if code == 0u32 || code == ERR_FILE_NOT_FOUND || code == ERR_PATH_NOT_FOUND {
+        .Ok(())
+    } else {
+        .Err(hresult_from_win32(code))
+    }
+}
+
+pub fn recent_encode_record(document: str, shortcut: str) -> Result<Vec<u8>, i32> {
+    let len_u64 = 13u64 + shortcut.len()
+    if len_u64 > 0xFFFFu64 { return .Err(E_INVALIDARG) }
+    let data: Vec<u8> = []
+    for i in 0u64..document.len() { data.push(document.byte(i)) }
+    data.push(0u8)
+    push_u16_le(mut data, low_u16(len_u64))
+    data.push(0x30u8)
+    data.push(0u8)
+    for _ in 0u64..10u64 { data.push(0u8) }
+    for i in 0u64..shortcut.len() { data.push(shortcut.byte(i)) }
+    for _ in 0u64..4u64 { data.push(0u8) }
+    if data.len() > 2048u64 { return .Err(E_INVALIDARG) }
+    .Ok(move data)
+}
+
+pub fn recent_decode_record(data: [u8]) -> Option<(str, str)> {
+    let nul_opt: Option<u64> = .None
+    for i in 0u64..data.len() {
+        if data[i] == 0u8 { nul_opt = .Some(i); break }
+    }
+    let .Some(end) = nul_opt else { return .None }
+    let doc_bytes: Vec<u8> = []
+    for i in 0u64..end { doc_bytes.push(data[i]) }
+    let .Ok(doc) = (try std.text.from_utf8(doc_bytes)) else { return .None }
+    let tail_off = end + 1u64
+    if tail_off + 2u64 > data.len() { return .None }
+    let tail_len = data.len() - tail_off
+    let .Some(size_u16) = slice_u16_le(data, tail_off) else { return .None }
+    let size = size_u16.to_u64()
+    if size < 14u64 || tail_len != 2u64 + size + 3u64 { return .None }
+    if data[tail_off + 2u64] != 0x30u8 { return .None }
+    for i in 0u64..4u64 {
+        if data[data.len() - 4u64 + i] != 0u8 { return .None }
+    }
+    let sc_bytes: Vec<u8> = []
+    for i in (tail_off + 14u64)..(data.len() - 4u64) { sc_bytes.push(data[i]) }
+    let .Ok(shortcut) = (try std.text.from_utf8(sc_bytes)) else { return .None }
+    if !is_local_component(doc) || !is_local_component(shortcut)
+        || !str_ends_with_ascii_ci(shortcut, ".lnk") {
+        return .None
+    }
+    .Some((move doc, move shortcut))
+}
+
+priv fn slot_name(slot: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(slot)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn recent_load() -> Result<Vec<RecentEntry>, i32> needs { Shell32CHost } {
+    let order = match recent_reg_get(RECENT_ORDER, 2u32) {
+        .Ok(.Some(v)) => move v
+        .Ok(.None) => return .Ok([])
+        .Err(hr) => return .Err(hr)
+    }
+    if order.len() < 2u64 || (order.len() & 1u64) != 0u64 || order.len() > 54u64 {
+        return .Err(recent_malformed())
+    }
+    if order[order.len() - 2u64] != 0u8 || order[order.len() - 1u64] != 0u8 {
+        return .Err(recent_malformed())
+    }
+    let entries: Vec<RecentEntry> = []
+    let pos: u64 = 0u64
+    while pos + 2u64 < order.len() {
+        let slot = order[pos]
+        if !ascii_is_lower(slot) || order[pos + 1u64] != 0u8 {
+            return .Err(recent_malformed())
+        }
+        for e in entries.view_of() {
+            if e.slot == slot { return .Err(recent_malformed()) }
+        }
+        let data = match recent_reg_get(slot_name(slot), 8u32) {
+            .Ok(.Some(d)) => move d
+            .Ok(.None) => return .Err(recent_malformed())
+            .Err(hr) => return .Err(hr)
+        }
+        if recent_decode_record(data).is_none() { return .Err(recent_malformed()) }
+        entries.push(RecentEntry { slot, data: move data })
+        pos += 2u64
+    }
+    .Ok(move entries)
+}
+
+priv fn recent_clear(entries: [RecentEntry]) -> Result<(), i32> needs { Shell32CHost } {
+    let .Ok(_) = recent_reg_delete(RECENT_ORDER) else { return recent_reg_delete(RECENT_ORDER) }
+    for i in 0u64..entries.len() {
+        if recent_reg_delete(slot_name(entries[i].slot)) is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn recent_publish(entries: [RecentEntry], leaf: str, link: str, limit: u64) -> Result<(), i32> needs {
+    Shell32CHost
+} {
+    let dup_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if recent_decode_record(entries[i].data) is .Some((name, _)) {
+            if ascii_eq_ignore_case(name, leaf) { dup_idx = .Some(i); break }
+        }
+    }
+    let prior_idx: Option<u64> = match dup_idx {
+        .Some(i) => .Some(i)
+        .None => if entries.len() >= limit && entries.len() > 0u64 { .Some(entries.len() - 1u64) } else { .None }
+    }
+    let slot: u8 = match prior_idx {
+        .Some(i) => entries[i].slot
+        .None => {
+            let found: u8 = 0u8
+            let c: u8 = 97u8 // 'a'
+            while c <= 122u8 {
+                let used = for i in 0u64..entries.len() {
+                    if entries[i].slot == c { break true }
+                } else { false }
+                if !used {
+                    match recent_reg_get(slot_name(c), 8u32) {
+                        .Ok(.None) => { found = c; break }
+                        .Ok(.Some(_)) => {}
+                        .Err(hr) => return .Err(hr)
+                    }
+                }
+                c += 1u8
+            }
+            if found == 0u8 { return .Err(E_FAIL) }
+            found
+        }
+    }
+    let order_slots: Vec<u8> = [slot]
+    for i in 0u64..entries.len() {
+        if order_slots.len() >= limit { break }
+        if entries[i].slot != slot { order_slots.push(entries[i].slot) }
+    }
+    let wide: Vec<u8> = []
+    for i in 0u64..order_slots.len() {
+        wide.push(order_slots[i])
+        wide.push(0u8)
+    }
+    wide.push(0u8)
+    wide.push(0u8)
+    let rec = match recent_encode_record(leaf, link) {
+        .Ok(r) => move r
+        .Err(hr) => return .Err(hr)
+    }
+    let key = slot_name(slot)
+    let rc1 = Shell32CHost.reg_set_key_value(HKEY_CURRENT_USER, RECENT_KEY, key, 3u32, rec)
+    if rc1 != 0u32 { return .Err(hresult_from_win32(rc1)) }
+    let rc2 = Shell32CHost.reg_set_key_value(HKEY_CURRENT_USER, RECENT_KEY, RECENT_ORDER, 1u32, wide)
+    if rc2 != 0u32 {
+        match prior_idx {
+            .Some(pi) => {
+                let _ = Shell32CHost.reg_set_key_value(HKEY_CURRENT_USER, RECENT_KEY, key, 3u32, entries[pi].data)
+            }
+            .None => {
+                let _ = recent_reg_delete(key)
+            }
+        }
+        return .Err(hresult_from_win32(rc2))
+    }
+    for i in 0u64..entries.len() {
+        let keep = for j in 0u64..order_slots.len() {
+            if order_slots[j] == entries[i].slot { break true }
+        } else { false }
+        if !keep {
+            if recent_reg_delete(slot_name(entries[i].slot)) is .Err(hr) { return .Err(hr) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn recent_is_excluded_ext(ext: str) -> bool {
+    let e = str_to_ascii_lower(ext)
+    e == "exe" || e == "dll" || e == "lnk" || e == "url" || e == "com"
+        || e == "bat" || e == "cmd" || e == "scr" || e == "pif"
+}
+
+priv fn recent_document(state: Shell32CState, kind: u32, payload: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let obj = if kind == 4u32 || kind == 5u32 || kind == 7u32 {
+        if !readable(payload, 16u64, 1u64) { return .Err(E_INVALIDARG) }
+        let .Some(app_va) = rd_u64(payload + 8u64) else { return .Err(E_INVALIDARG) }
+        let app_id = match read_text(app_va, true, 129u64) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(hresult_from_win32(e))
+        }
+        if app_id.is_empty() || app_id.trim() != app_id { return .Err(E_INVALIDARG) }
+        for i in 0u64..app_id.len() {
+            let c = app_id.byte(i)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+                return .Err(E_INVALIDARG)
+            }
+        }
+        rd_u64(payload) ?? 0u64
+    } else {
+        payload
+    }
+    if kind == 1u32 || kind == 5u32 {
+        let .Some(pb) = read_pidl_checked(obj, 0x10_0000u64) else { return .Err(E_INVALIDARG) }
+        return match decode_pidl_bytes_to_path(pb) {
+            .Some(p) => .Ok(move p)
+            .None => .Err(E_INVALIDARG)
+        }
+    }
+    if kind == 2u32 || kind == 3u32 {
+        return match read_text(obj, kind == 3u32, 260u64) {
+            .Ok(s) => .Ok(move s)
+            .Err(e) => .Err(hresult_from_win32(e))
+        }
+    }
+    if kind == 4u32 || kind == 6u32 || kind == 7u32 || kind == 8u32 {
+        if com_read_method(state, obj, 0u64).is_none()
+            || com_read_method(state, obj, 1u64).is_none()
+            || com_read_method(state, obj, 2u64).is_none() {
+            return .Err(E_INVALIDARG)
+        }
+        if kind == 6u32 || kind == 7u32 {
+            return .Err(hresult_from_win32(ERR_NOT_SUPPORTED))
+        }
+        let pidl_va = match Shell32CHost.sh_get_idlist_from_object(obj) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let pb = read_pidl_checked(pidl_va, 0x10_0000u64)
+        Shell32CHost.il_free(pidl_va)
+        let .Some(bytes) = move pb else { return .Err(E_INVALIDARG) }
+        return match decode_pidl_bytes_to_path(bytes) {
+            .Some(p) => .Ok(move p)
+            .None => .Err(E_INVALIDARG)
+        }
+    }
+    .Err(hresult_from_win32(ERR_INVALID_FLAGS))
+}
+
+priv fn recent_update(state: Shell32CState, kind: u32, payload: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    match recent_policy("NoRecentDocsHistory") {
+        .Ok(.Some(v)) => if v != 0u32 { return .Ok(.None) }
+        .Ok(.None) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    if payload == 0u64 {
+        let entries = match recent_load() {
+            .Ok(e) => move e
+            .Err(hr) => return .Err(hr)
+        }
+        if recent_clear(entries) is .Err(hr) { return .Err(hr) }
+        return .Ok(.None)
+    }
+    let name = match recent_document(state, kind, payload) {
+        .Ok(n) => move n
+        .Err(hr) => return .Err(hr)
+    }
+    match recent_policy("NoRecentDocsHistory") {
+        .Ok(.Some(v)) => if v != 0u32 { return .Ok(.None) }
+        .Ok(.None) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    let info = match Shell32CHost.recent_doc_info(name) {
+        .Ok(i) => move i
+        .Err(e) => return .Err(hresult_from_win32(e))
+    }
+    let leaf = match str_rfind_byte(info.canonical_name, 92u8) {
+        .Some(idx) => str_slice_owned(info.canonical_name, idx + 1u64, info.canonical_name.len())
+        .None => info.canonical_name.clone()
+    }
+    let ext = match str_rsplit_once_byte(leaf, 46u8) {
+        .Some((_, e)) => move e
+        .None => ""
+    }
+    if info.is_dir || recent_is_excluded_ext(ext) {
+        return .Ok(.None)
+    }
+    let limit = match recent_policy("MaxRecentDocs") {
+        .Ok(.Some(v)) => min64(v.to_u64(), RECENT_MAX_ITEMS)
+        .Ok(.None) => RECENT_MAX_ITEMS
+        .Err(hr) => return .Err(hr)
+    }
+    if limit == 0u64 { return .Ok(.None) }
+    let entries = match recent_load() {
+        .Ok(e) => move e
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(folder) = Shell32CHost.current_shell_folder(8i32) else { return .Err(E_FAIL) }
+    let (link, created) = match Shell32CHost.create_recent_link(folder, info.canonical_name, leaf) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    if recent_publish(entries, leaf, link, limit) is .Err(hr) { return .Err(hr) }
+    .Ok(move created)
+}
+
+pub fn sh_add_to_recent_docs(state: Shell32CState, kind: u32, payload: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    match recent_update(state, kind, payload) {
+        .Ok(.Some(created)) => Shell32CHost.sh_change_notify_created(created, false)
+        .Ok(.None) => {}
+        .Err(hr) => set_last_error(hr_to_win32(hr, ERR_INVALID_DATA))
+    }
+}

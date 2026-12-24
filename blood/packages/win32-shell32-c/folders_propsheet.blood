@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_folders,wine_propsheet}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/{shlfolder,folders,shellord}.c
+// and include/shlobj.h.
+// Copyright (C) 1997 Marcus Meissner, 1998, 1999, 2002 Juergen Schmied,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Folder custom settings (`SHGetSetFolderCustomSettings` `#709`), localized
+/// shell names (`SHGetLocalizedName`, `SHSetLocalizedName`,
+/// `SHRemoveLocalizedName`), internal `folder_icon_metadata` /
+/// `localized_display_name`, and property sheet extension arrays
+/// (`SHCreatePropSheetExtArray` `#168`, `#194` `SHCreatePropSheetExtArrayEx`,
+/// `SHDestroyPropSheetExtArray` `#169`, `SHAddFromPropSheetExtArray` `#167`,
+/// `SHReplaceFromPropSheetExtArray` `#170`).
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// Folder custom settings & localized names (`wine_folders.rs`)
+// ---------------------------------------------------------------------------
+
+priv const FCS_READ: u32 = 1u32
+priv const FCS_FORCEWRITE: u32 = 2u32
+priv const FCS_WRITE: u32 = 3u32
+priv const FCSM_INFOTIP: u32 = 0x04u32
+priv const FCSM_CLSID: u32 = 0x08u32
+priv const FCSM_ICONFILE: u32 = 0x10u32
+priv const SHELL_CLASS_INFO: str = ".ShellClassInfo"
+priv const MAX_INI_SECTION: u64 = 32_768u64
+priv const FCS_STRUCT_SIZE: u64 = 104u64
+priv const PROFILE_FLAGS: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+priv const FOLDER_FLAGS: u32 = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM
+
+priv struct IniEntry {
+    pub key: str
+    pub value: Option<str>
+}
+
+priv struct IniSection {
+    pub entries: Vec<IniEntry>
+    pub units: u64
+    pub original: Vec<u16>
+}
+
+priv fn folder_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        return str_slice_owned(t, 1u64, t.len() - 1u64)
+    }
+    move t
+}
+
+priv fn folder_check_attrs(path: str, directory: bool) -> Result<u32, i32> needs { Shell32CHost } {
+    let attrs = match Shell32CHost.get_file_attributes(path) {
+        .Ok(a) => a
+        .Err(e) => return .Err(if e == 0u32 { E_FAIL } else { hresult_from_win32(e) })
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+        || is_dir != directory
+        || (!directory && (attrs & FILE_ATTRIBUTE_READONLY) != 0u32) {
+        return .Err(hresult_from_win32(ERR_ACCESS_DENIED))
+    }
+    .Ok(attrs)
+}
+
+priv fn folder_mark(path: str, directory: bool) -> Result<(), i32> needs { Shell32CHost } {
+    if Shell32CHost.checked_host_stat(path, true) is .Err(e) {
+        return .Err(hresult_from_win32(e))
+    }
+    let old = match folder_check_attrs(path, directory) {
+        .Ok(a) => a
+        .Err(hr) => return .Err(hr)
+    }
+    if directory && (old & FOLDER_FLAGS) != 0u32 {
+        return .Ok(())
+    }
+    let flags = if directory { FILE_ATTRIBUTE_SYSTEM } else { PROFILE_FLAGS }
+    let wanted = (old & (FILE_ATTRIBUTE_NORMAL ^ 0xFFFF_FFFFu32)) | flags
+    if wanted == old { return .Ok(()) }
+    if Shell32CHost.set_file_attributes(path, wanted) is .Err(e) {
+        return .Err(if e == 0u32 { E_FAIL } else { hresult_from_win32(e) })
+    }
+    let stored = match folder_check_attrs(path, directory) {
+        .Ok(a) => a
+        .Err(hr) => return .Err(hr)
+    }
+    let mask = PROFILE_FLAGS | FOLDER_FLAGS | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE
+    if ((stored ^ wanted) & mask) != 0u32 {
+        return .Err(hresult_from_win32(ERR_NOT_SUPPORTED))
+    }
+    .Ok(())
+}
+
+priv fn ini_check_profile(filename: str, write: bool) -> Result<(), i32> needs { Shell32CHost } {
+    let st = match Shell32CHost.checked_host_stat(filename, write) {
+        .Ok(s) => s
+        .Err(e) => return .Err(hresult_from_win32(e))
+    }
+    if !st.exists { return .Ok(()) }
+    if !st.is_file || st.is_symlink {
+        return .Err(hresult_from_win32(ERR_ACCESS_DENIED))
+    }
+    if write {
+        if st.nlink != 1u64 { return .Err(hresult_from_win32(ERR_ACCESS_DENIED)) }
+        if folder_check_attrs(filename, false) is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn ini_section_from_list(list: str) -> Result<IniSection, i32> {
+    let units = str_utf16_len(list)
+    if units >= MAX_INI_SECTION - 2u64 {
+        return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+    }
+    let entries: Vec<IniEntry> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= list.len() {
+        let at_end = i == list.len()
+        if at_end || list.byte(i) == 0u8 {
+            if i > start {
+                let line = str_slice_owned(list, start, i)
+                match str_split_once_byte(line, 61u8) {
+                    .Some((k, v)) => entries.push(IniEntry { key: move k, value: .Some(move v) })
+                    .None => entries.push(IniEntry { key: move line, value: .None })
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(IniSection { entries: move entries, units, original: [] })
+}
+
+priv fn ini_section_read(filename: str, name: str) -> Result<IniSection, i32> needs { Shell32CHost } {
+    if ini_check_profile(filename, false) is .Err(hr) { return .Err(hr) }
+    let buf = match Shell32CHost.get_private_profile_section(name, filename, low_u32(MAX_INI_SECTION)) {
+        .Ok(u) => move u
+        .Err(e) => {
+            if e == 0u32 || e == ERR_FILE_NOT_FOUND {
+                []
+            } else {
+                return .Err(hresult_from_win32(e))
+            }
+        }
+    }
+    if buf.len() >= MAX_INI_SECTION - 2u64 {
+        return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+    }
+    let .Some(list) = utf16_units_to_str(buf) else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    let sec = match ini_section_from_list(list) {
+        .Ok(s) => move s
+        .Err(hr) => return .Err(hr)
+    }
+    sec.original = move buf
+    .Ok(move sec)
+}
+
+priv fn ini_key_matches(left: str, right: str) -> bool {
+    ascii_eq_ignore_case(left, right) || str_to_lower_case(left) == str_to_lower_case(right)
+}
+
+priv fn ini_find_entry(sec: IniSection, key: str) -> Option<(str, Option<str>)> {
+    for i in 0u64..sec.entries.len() {
+        if ini_key_matches(sec.entries[i].key, key) {
+            return .Some((sec.entries[i].key.clone(), sec.entries[i].value.clone()))
+        }
+    }
+    .None
+}
+
+priv fn ini_find_value(sec: IniSection, key: str) -> Option<str> {
+    match ini_find_entry(sec, key) {
+        .Some((_, v)) => move v
+        .None => .None
+    }
+}
+
+priv fn ini_entry_units(key: str, value: Option<str>) -> u64 {
+    match value {
+        .Some(v) => str_utf16_len(key) + 1u64 + str_utf16_len(v) + 1u64
+        .None => str_utf16_len(key) + 1u64
+    }
+}
+
+priv fn ini_section_write(
+    sec: IniSection,
+    filename: str,
+    name: str,
+    changes: Vec<(str, Option<str>)>,
+) -> Result<(), i32> needs { Shell32CHost } {
+    if changes.is_empty() { return .Ok(()) }
+    let units = sec.units
+    for i in 0u64..changes.len() {
+        let key = changes[i].0.clone()
+        let val = changes[i].1.clone()
+        let (spelling, old) = match ini_find_entry(sec, key) {
+            .Some((k, v)) => (k.clone(), ini_entry_units(k, v))
+            .None => (key.clone(), 0u64)
+        }
+        let added = match val {
+            .Some(v) => ini_entry_units(spelling, .Some(v))
+            .None => 0u64
+        }
+        let .Some(sub) = checked_sub64(units, old) else {
+            return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+        }
+        let .Some(next) = checked_add64(sub, added) else {
+            return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+        }
+        if next >= MAX_INI_SECTION - 2u64 {
+            return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+        }
+        units = next
+    }
+    let activating = for i in 0u64..changes.len() {
+        if changes[i].1.is_some() { break true }
+    } else { false }
+    for i in 0u64..changes.len() {
+        if ini_check_profile(filename, true) is .Err(hr) { return .Err(hr) }
+        if Shell32CHost.write_private_profile_string(
+            name,
+            changes[i].0,
+            changes[i].1.clone(),
+            filename,
+        ) is .Err(e) {
+            return .Err(if e == 0u32 { E_FAIL } else { hresult_from_win32(e) })
+        }
+        Shell32CHost.profile498_invalidate(filename)
+    }
+    if folder_mark(filename, false) is .Err(hr) { return .Err(hr) }
+    if activating {
+        let suffix = "desktop.ini"
+        if !filename.ends_with(suffix) { return .Err(E_INVALIDARG) }
+        let raw_parent = str_slice_owned(filename, 0u64, filename.len() - suffix.len())
+        let parent = resolve_absolute(raw_parent)
+        if folder_mark(parent, true) is .Err(hr) { return .Err(hr) }
+    }
+    .Ok(())
+}
+
+priv fn ini_section_icon(sec: IniSection) -> Result<(str, i32), i32> {
+    if ini_find_value(sec, "IconResource") is .Some(res) {
+        if str_rsplit_once_byte(res, 44u8) is .Some((file, idx_s)) {
+            if parse_i32_strict(idx_s) is .Some(idx) {
+                return .Ok((folder_unquote(file), idx))
+            }
+        }
+        return .Ok((folder_unquote(res), 0i32))
+    }
+    let .Some(path) = ini_find_value(sec, "IconFile") else { return .Err(E_FAIL) }
+    let idx_str = ini_find_value(sec, "IconIndex") ?? "0"
+    let .Some(idx) = parse_i32_strict(idx_str) else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    .Ok((folder_unquote(path), idx))
+}
+
+priv fn fcs_read_input(ptr: u64, chars: u32) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let limit = if chars == 0u32 { MAX_INI_SECTION } else { min64(chars.to_u64(), MAX_INI_SECTION) }
+    let units = match checked_u16_units(ptr, limit) {
+        .Ok(u) => move u
+        .Err(e) => return .Err(hresult_from_win32(e))
+    }
+    if units.len() == MAX_INI_SECTION {
+        return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+    }
+    let .Some(val) = utf16_units_to_str(units) else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    if str_has_cr_lf(val) { return .Err(E_INVALIDARG) }
+    .Ok(move val)
+}
+
+priv fn fcs_check_out(ptr: u64, chars: u32, value: str) -> Result<(), i32> needs { Shell32CHost } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let len = str_utf16_len(value)
+    if len >= chars.to_u64() { return .Err(hresult_from_win32(ERR_INSUFFICIENT_BUFFER)) }
+    if !writable(ptr, len + 1u64, 2u64) { return .Err(E_POINTER) }
+    .Ok(())
+}
+
+/// `#709` `SHGetSetFolderCustomSettings(LPSHFOLDERCUSTOMSETTINGS pfcs, PCWSTR pszPath, DWORD dwReadWrite)`.
+/// Win64 `SHFOLDERCUSTOMSETTINGS` (104 bytes, pack(8)):
+/// +0 dwSize, +4 dwMask, +8 pvid, +16 pszWebViewTemplate, +24 cchWebViewTemplate,
+/// +32 pszWebViewTemplateVersion, +40 pszInfoTip, +48 cchInfoTip, +56 pclsid,
+/// +64 dwFlags, +72 pszIconFile, +80 cchIconFile, +84 iIconIndex, +88 pszLogo, +96 cchLogo.
+pub fn sh_get_set_folder_custom_settings(settings_va: u64, path_va: u64, action: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if settings_va == 0u64 || path_va == 0u64 { return E_FAIL }
+    if !readable(settings_va, 1u64, 4u64) { return E_POINTER }
+    let sz = (rd_u32(settings_va) ?? 0u32).to_u64()
+    if sz != FCS_STRUCT_SIZE || (action != FCS_READ && action != FCS_FORCEWRITE && action != FCS_WRITE) {
+        return E_INVALIDARG
+    }
+    if !readable(settings_va, FCS_STRUCT_SIZE, 1u64) { return E_POINTER }
+    let mask = rd_u32(settings_va + 4u64) ?? 0u32
+    if mask == 0u32 { return E_INVALIDARG }
+    if (mask & ((FCSM_INFOTIP | FCSM_CLSID | FCSM_ICONFILE) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return hresult_from_win32(ERR_NOT_SUPPORTED)
+    }
+    let dir_raw = match read_path_w(path_va) {
+        .Ok(s) => move s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    if dir_raw.is_empty() { return E_INVALIDARG }
+    let dir = resolve_absolute(dir_raw)
+    let trimmed = str_trim_end_byte(dir, 92u8)
+    let filename = trimmed.clone()
+    filename.push(r"\desktop.ini")
+    if str_utf16_len(filename) >= MAX_PATH_CHARS {
+        return hresult_from_win32(ERR_FILENAME_EXCED_RANGE)
+    }
+    let attrs = match Shell32CHost.get_file_attributes(dir) {
+        .Ok(a) => a
+        .Err(e) => return if e == 0u32 { E_FAIL } else { hresult_from_win32(e) }
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        return hresult_from_win32(ERR_DIRECTORY)
+    }
+    let has_info = (mask & FCSM_INFOTIP) != 0u32
+    let info_ptr = rd_u64(settings_va + 40u64) ?? 0u64
+    let info_cch = rd_u32(settings_va + 48u64) ?? 0u32
+    let has_icon = (mask & FCSM_ICONFILE) != 0u32
+    let icon_ptr = rd_u64(settings_va + 72u64) ?? 0u64
+    let icon_cch = rd_u32(settings_va + 80u64) ?? 0u32
+    let has_clsid = (mask & FCSM_CLSID) != 0u32
+    let clsid_ptr = rd_u64(settings_va + 56u64) ?? 0u64
+    if has_clsid && clsid_ptr == 0u64 { return E_INVALIDARG }
+
+    let existing = match ini_section_read(filename, SHELL_CLASS_INFO) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if action == FCS_READ {
+        let tip_val: Option<str> = .None
+        if has_info {
+            let .Some(v) = ini_find_value(existing, "InfoTip") else { return E_FAIL }
+            if fcs_check_out(info_ptr, info_cch, v) is .Err(hr) { return hr }
+            tip_val = .Some(move v)
+        }
+        let icon_val: Option<(str, i32)> = .None
+        if has_icon {
+            let (nm, idx) = match ini_section_icon(existing) {
+                .Ok(p) => move p
+                .Err(hr) => return hr
+            }
+            if fcs_check_out(icon_ptr, icon_cch, nm) is .Err(hr) { return hr }
+            if !writable(settings_va + 84u64, 1u64, 4u64) { return E_POINTER }
+            icon_val = .Some((move nm, idx))
+        }
+        if has_clsid {
+            let .Some(v) = ini_find_value(existing, "CLSID") else { return E_FAIL }
+            let .Some(g) = parse_guid_braced(v) else { return hresult_from_win32(ERR_INVALID_DATA) }
+            if !writable(clsid_ptr, 16u64, 1u64) { return E_POINTER }
+            let _ = write_guid(clsid_ptr, g)
+        }
+        if tip_val is .Some(v) {
+            let _ = write_wide_trunc(info_ptr, info_cch.to_u64(), v)
+        }
+        if icon_val is .Some((nm, idx)) {
+            let _ = write_wide_trunc(icon_ptr, icon_cch.to_u64(), nm)
+            let _ = wr_i32(settings_va + 84u64, idx)
+        }
+        Shell32CHost.profile498_record(filename, existing.original)
+        return S_OK
+    }
+
+    let force = action == FCS_FORCEWRITE
+    let changes: Vec<(str, Option<str>)> = []
+    if has_info && (force || ini_find_value(existing, "InfoTip").is_none()) {
+        let v = match fcs_read_input(info_ptr, info_cch) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        changes.push(("InfoTip", .Some(move v)))
+    }
+    if has_clsid && (force || ini_find_value(existing, "CLSID").is_none()) {
+        if !readable(clsid_ptr, 16u64, 1u64) { return E_POINTER }
+        let .Some(g) = read_guid(clsid_ptr) else { return E_POINTER }
+        changes.push(("CLSID", .Some(format_guid_braced(g))))
+    }
+    if has_icon && (force || (ini_find_value(existing, "IconResource").is_none()
+        && ini_find_value(existing, "IconFile").is_none())) {
+        let nm = match fcs_read_input(icon_ptr, icon_cch) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        let idx = rd_i32(settings_va + 84u64) ?? 0i32
+        let res = if idx != 0i32 || nm.contains(",") {
+            let s = nm.clone()
+            s.push(",")
+            s.push(format_i64(idx.to_i64()))
+            move s
+        } else {
+            nm.clone()
+        }
+        changes.push(("IconResource", .Some(move res)))
+        if ini_find_value(existing, "IconFile").is_some() {
+            changes.push(("IconFile", .Some(move nm)))
+            changes.push(("IconIndex", .Some(format_i64(idx.to_i64()))))
+        }
+    }
+    match ini_section_write(existing, filename, SHELL_CLASS_INFO, changes) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv struct LocalizedEntry {
+    pub ini: str
+    pub section: str
+    pub key: str
+}
+
+priv fn locate_localized_entry(raw_path: str) -> Result<LocalizedEntry, i32> needs { Shell32CHost } {
+    let p = raw_path.replace("/", r"\")
+    if !is_absolute_drive_path(p) && !is_unc_path(p) {
+        return .Err(E_INVALIDARG)
+    }
+    let abs = resolve_absolute(p)
+    let attrs = match Shell32CHost.get_file_attributes(abs) {
+        .Ok(a) => a
+        .Err(e) => return .Err(if e == 0u32 { E_FAIL } else { hresult_from_win32(e) })
+    }
+    let parent: str = ""
+    let section: str = ""
+    let key: str = ""
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+        parent = str_trim_end_byte(abs, 92u8)
+        section = SHELL_CLASS_INFO
+        key = "LocalizedResourceName"
+    } else {
+        let .Some((dir, name)) = str_rsplit_once_byte(abs, 92u8) else { return .Err(E_INVALIDARG) }
+        if name.is_empty() || name.trim() != name || name.starts_with(";")
+            || name.starts_with("[") || str_has_cr_lf(name) || name.contains("=") {
+            return .Err(hresult_from_win32(ERR_INVALID_NAME))
+        }
+        parent = move dir
+        section = "LocalizedFileNames"
+        key = move name
+    }
+    let ini = parent
+    ini.push(r"\desktop.ini")
+    if str_utf16_len(ini) >= MAX_PATH_CHARS {
+        return .Err(hresult_from_win32(ERR_FILENAME_EXCED_RANGE))
+    }
+    .Ok(LocalizedEntry { ini: move ini, section: move section, key: move key })
+}
+
+pub fn parse_localized_resource_parts(value: str) -> Result<(str, i32), i32> {
+    if !value.starts_with("@") { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+    let body = str_slice_owned(value, 1u64, value.len())
+    let .Some((module, locator)) = str_rsplit_once_byte(body, 44u8) else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    if module.is_empty() || module.starts_with("{") {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    let num_str = match str_split_once_byte(locator, 59u8) {
+        .Some((n, suffix)) => {
+            if !suffix.starts_with("v") { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+            let ver = str_slice_owned(suffix, 1u64, suffix.len())
+            let .Some(v) = parse_u64_strict(ver) else { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+            if v > 0xFFFF_FFFFu64 { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+            move n
+        }
+        .None => move locator
+    }
+    let .Some(signed_id) = parse_i32_strict(num_str) else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    if signed_id == (-2147483647i32 - 1i32) { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+    let neg = -signed_id
+    if neg <= 0i32 { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+    .Ok((move module, neg))
+}
+
+pub fn sh_get_localized_name(path_va: u64, module_va: u64, chars: u32, res_id_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if module_va == 0u64 || res_id_va == 0u64 || chars == 0u32 { return E_INVALIDARG }
+    let p = match read_path_w(path_va) {
+        .Ok(s) => move s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    let entry = match locate_localized_entry(p) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    let sec = match ini_section_read(entry.ini, entry.section) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(resource) = ini_find_value(sec, entry.key) else {
+        return hresult_from_win32(ERR_FILE_NOT_FOUND)
+    }
+    let (name, id) = match parse_localized_resource_parts(resource) {
+        .Ok(parts) => move parts
+        .Err(hr) => return hr
+    }
+    if fcs_check_out(module_va, chars, name) is .Err(hr) { return hr }
+    if !writable(res_id_va, 1u64, 4u64) { return E_POINTER }
+    let _ = write_wide_trunc(module_va, chars.to_u64(), name)
+    let _ = wr_i32(res_id_va, id)
+    S_OK
+}
+
+pub fn sh_set_localized_name(path_va: u64, module_va: u64, res_id: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let module = match read_path_w(module_va) {
+        .Ok(s) => move s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    if res_id <= 0i32 || module.is_empty() || module.starts_with("@")
+        || module.starts_with("{") || str_has_cr_lf(module) {
+        return E_INVALIDARG
+    }
+    let p = match read_path_w(path_va) {
+        .Ok(s) => move s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    let entry = match locate_localized_entry(p) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    let sec = match ini_section_read(entry.ini, entry.section) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let resource: str = "@"
+    resource.push(module)
+    resource.push(",-")
+    resource.push(format_i64(res_id.to_i64()))
+    match ini_section_write(sec, entry.ini, entry.section, [(entry.key, .Some(move resource))]) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+pub fn sh_remove_localized_name(path_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let p = match read_path_w(path_va) {
+        .Ok(s) => move s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    let entry = match locate_localized_entry(p) {
+        .Ok(e) => move e
+        .Err(hr) => return hr
+    }
+    let sec = match ini_section_read(entry.ini, entry.section) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if ini_find_value(sec, entry.key).is_none() {
+        return hresult_from_win32(ERR_FILE_NOT_FOUND)
+    }
+    match ini_section_write(sec, entry.ini, entry.section, [(entry.key, .None)]) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+/// Cross-package helper matching `wine_folders::folder_icon_metadata`.
+pub fn folder_icon_metadata_from_bytes(bytes: [u8]) -> (Option<(str, i32)>, Option<str>, Option<str>) needs {
+    Shell32CHost
+} {
+    let .Some(list) = Shell32CHost.parse_ini_section_bytes(bytes, SHELL_CLASS_INFO) else {
+        return (.None, .None, .None)
+    }
+    let .Ok(sec) = ini_section_from_list(list) else {
+        return (.None, .None, .None)
+    }
+    if ini_find_entry(sec, "IconResource").is_some() || ini_find_entry(sec, "IconFile").is_some() {
+        let icon: Option<(str, i32)> = match ini_section_icon(sec) {
+            .Ok((nm, idx)) => if nm.is_empty() { .None } else { .Some((move nm, idx)) }
+            .Err(_) => .None
+        }
+        return (move icon, .None, .None)
+    }
+    (
+        .None,
+        ini_find_value(sec, "CLSID"),
+        ini_find_value(sec, "CLSID2"),
+    )
+}
+
+/// Cross-package helper matching `wine_folders::localized_display_name` (used by `SIGDN_NORMALDISPLAY`).
+pub fn localized_display_name(path: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !Shell32CHost.has_loader() { return .None }
+    let saved = get_last_error()
+    let out = localized_display_name_inner(path)
+    set_last_error(saved)
+    move out
+}
+
+priv fn localized_display_name_inner(path: str) -> Option<str> needs { Shell32CHost } {
+    let .Ok(entry) = locate_localized_entry(path) else { return .None }
+    if !Shell32CHost.host_file_is_regular(entry.ini) { return .None }
+    let .Ok(sec) = ini_section_read(entry.ini, entry.section) else { return .None }
+    let .Some(val) = ini_find_value(sec, entry.key) else { return .None }
+    if parse_localized_resource_parts(val).is_err() { return .None }
+    let .Some(loaded) = Shell32CHost.sh_load_indirect_string(val) else { return .None }
+    let ulen = str_utf16_len(loaded)
+    if ulen == 0u64 || ulen >= MAX_PATH_CHARS - 1u64 { return .None }
+    .Some(move loaded)
+}
+
+// ---------------------------------------------------------------------------
+// Property sheet extension arrays (`wine_propsheet.rs`)
+// ---------------------------------------------------------------------------
+
+priv const CLSCTX_INPROC_SERVER: u32 = 1u32
+priv const KEY_ENUMERATE_SUB_KEYS: u32 = 8u32
+priv const KEY_ALL_READ: u32 = 0x20019u32
+
+priv fn psxa_handler_class(key: u64, name: str) -> Option<[u8; 16]> needs { Shell32CHost } {
+    if Shell32CHost.clsid_from_string(name) is .Some(g) {
+        return .Some(g)
+    }
+    let .Ok((ty, bytes)) = Shell32CHost.reg_get_value(key, .Some(name.clone()), .None, 6u32) else {
+        return .None
+    }
+    if (ty != 1u32 && ty != 2u32) || (bytes.len() & 1u64) != 0u64 || bytes.len() > 78u64 {
+        return .None
+    }
+    let units: Vec<u16> = []
+    let pos: u64 = 0u64
+    while pos + 1u64 < bytes.len() && units.len() < 38u64 {
+        let .Some(u) = slice_u16_le(bytes, pos) else { break }
+        if u == 0u16 { break }
+        units.push(u)
+        pos += 2u64
+    }
+    let .Some(text) = utf16_units_to_str(units) else { return .None }
+    Shell32CHost.clsid_from_string(text)
+}
+
+priv fn psxa_activate(
+    mut state: Shell32CState,
+    clsid: [u8; 16],
+    root: u64,
+    data: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Ok(pages) = Shell32CHost.co_create_instance(clsid, CLSCTX_INPROC_SERVER, IID_ISHELL_PROP_SHEET_EXT) else {
+        return .None
+    }
+    if pages == 0u64 || com_read_method(state, pages, 2u64).is_none() { return .None }
+    let init = match com_qi_ptr(mut state, pages, IID_ISHELL_EXT_INIT) {
+        .Ok(p) => p
+        .Err(_) => {
+            com_release_ptr(mut state, pages)
+            return .None
+        }
+    }
+    let hr_res = com_call_slot(mut state, init, 3u64, 0u64, data, root)
+    com_release_ptr(mut state, init)
+    let .Some(ret) = hr_res else {
+        com_release_ptr(mut state, pages)
+        return .None
+    }
+    if low_u32(ret).cast_signed() < 0i32 {
+        com_release_ptr(mut state, pages)
+        return .None
+    }
+    .Some(pages)
+}
+
+/// `#168` `SHCreatePropSheetExtArray`.
+pub fn sh_create_prop_sheet_ext_array(
+    mut state: Shell32CState,
+    root: u64,
+    sub: u64,
+    maximum: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    sh_create_prop_sheet_ext_array_ex(mut state, root, sub, maximum, 0u64)
+}
+
+/// `#194` `SHCreatePropSheetExtArrayEx`.
+pub fn sh_create_prop_sheet_ext_array_ex(
+    mut state: Shell32CState,
+    root: u64,
+    sub_va: u64,
+    maximum: u32,
+    data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if maximum == 0u32 { return 0u64 }
+    let sub: Option<str> = if sub_va == 0u64 {
+        .None
+    } else {
+        let .Ok(u) = checked_u16_units(sub_va, DEFAULT_MAX_STR_LEN) else { return 0u64 }
+        let .Some(s) = utf16_units_to_str(u) else { return 0u64 }
+        .Some(move s)
+    }
+    let .Ok(base) = Shell32CHost.reg_open_key(root, sub, KEY_ALL_READ) else { return 0u64 }
+    let hkey_res = Shell32CHost.reg_open_key(base, .Some(r"shellex\PropertySheetHandlers"), KEY_ENUMERATE_SUB_KEYS)
+    if base != root { Shell32CHost.reg_close_key(base) }
+    let .Ok(hkey) = hkey_res else { return 0u64 }
+
+    let pages: Vec<u64> = []
+    let idx: u32 = 0u32
+    while true {
+        match Shell32CHost.reg_enum_key(hkey, idx) {
+            .Ok(name) => {
+                if str_utf16_len(name) < 64u64 {
+                    if psxa_handler_class(hkey, name) is .Some(clsid) {
+                        if psxa_activate(mut state, clsid, root, data) is .Some(ext) {
+                            pages.push(ext)
+                            if pages.len() == maximum.to_u64() { break }
+                        }
+                    }
+                }
+            }
+            .Err(code) => {
+                if code == ERR_MORE_DATA {
+                    // skip overlong subkey name
+                } else if code == ERR_NO_MORE_ITEMS {
+                    break
+                } else {
+                    Shell32CHost.reg_close_key(hkey)
+                    for p in pages { com_release_ptr(mut state, p) }
+                    return 0u64
+                }
+            }
+        }
+        if idx == 0xFFFF_FFFFu32 { break }
+        idx += 1u32
+    }
+    Shell32CHost.reg_close_key(hkey)
+    let id = state.psxa_next_id
+    state.psxa_next_id = wrap_add32(state.psxa_next_id, 1u32)
+    if id == 0u32 {
+        for p in pages { com_release_ptr(mut state, p) }
+        return 0u64
+    }
+    let handle = PSXA_HANDLE_PREFIX | id.to_u64()
+    state.psxa_arrays.insert(handle, PropSheetArray { extensions: move pages, refs: 1u32 })
+    handle
+}
+
+priv fn psxa_release_array(mut state: Shell32CState, handle: u64, exts: Vec<u64>, rem_refs: u32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let _ = handle
+    if rem_refs == 0u32 {
+        for p in exts { com_release_ptr(mut state, p) }
+    }
+}
+
+/// `#169` `SHDestroyPropSheetExtArray`.
+pub fn sh_destroy_prop_sheet_ext_array(mut state: Shell32CState, array: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(arr) = state.psxa_arrays.remove(array) else { return }
+    let next = sat_sub32(arr.refs, 1u32)
+    psxa_release_array(mut state, array, arr.extensions, next)
+}
+
+pub fn propsheet_relay(mut state: Shell32CState, page: u64, token: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(call) = state.psxa_calls.remove(token) else { return WIN32_FALSE }
+    if call.is_replace && call.claimed {
+        state.psxa_calls.insert(token, move call)
+        return WIN32_FALSE
+    }
+    let cb = call.callback
+    let param = call.parameter
+    if call.is_replace { call.claimed = true }
+    state.psxa_calls.insert(token, move call)
+
+    let accepted = match invoke_fn7(mut state, cb, page, param, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed() != WIN32_FALSE
+        .None => false
+    }
+    if state.psxa_calls.remove(token) is .Some(c2) {
+        let updated = c2
+        if accepted {
+            updated.accepted = sat_add32(updated.accepted, 1u32)
+        } else {
+            updated.claimed = false
+        }
+        state.psxa_calls.insert(token, updated)
+    }
+    if accepted { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn psxa_collect_pages(
+    mut state: Shell32CState,
+    array: u64,
+    replace: Option<u32>,
+    callback: u64,
+    parameter: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if callback == 0u64 { return 0u32 }
+    let snapshot: Vec<u64> = []
+    if state.psxa_arrays.get_view(array) is .Some(arr) {
+        for i in 0u64..arr.extensions.len() { snapshot.push(arr.extensions[i]) }
+    } else {
+        return 0u32
+    }
+    // Retain each extension across reentrant AddPages/ReplacePage in case caller destroys the array.
+    for p in snapshot { let _ = com_add_ref_ptr(mut state, p) }
+    let proc_va = vtable_token(CB_PROPSHEET_RELAY)
+    let total: u32 = 0u32
+    for i in 0u64..snapshot.len() {
+        let ext = snapshot[i]
+        let cid = state.psxa_next_id
+        state.psxa_next_id = wrap_add32(state.psxa_next_id, 1u32)
+        if state.psxa_next_id == 0u32 { state.psxa_next_id = 1u32 }
+        let token = PSXA_CALL_PREFIX | cid.to_u64()
+        state.psxa_calls.insert(token, PropSheetCall {
+            callback
+            parameter
+            is_replace: replace.is_some()
+            claimed: false
+            accepted: 0u32
+        })
+        match replace {
+            .Some(pid) => {
+                let _ = com_call_slot(mut state, ext, 4u64, pid.to_u64(), proc_va, token)
+            }
+            .None => {
+                let _ = com_call_slot(mut state, ext, 3u64, proc_va, token, 0u64)
+            }
+        }
+        if state.psxa_calls.remove(token) is .Some(done_call) {
+            total = sat_add32(total, done_call.accepted)
+        }
+    }
+    for p in snapshot { com_release_ptr(mut state, p) }
+    total
+}
+
+/// `#167` `SHAddFromPropSheetExtArray`.
+pub fn sh_add_from_prop_sheet_ext_array(
+    mut state: Shell32CState,
+    array: u64,
+    callback: u64,
+    parameter: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    psxa_collect_pages(mut state, array, .None, callback, parameter)
+}
+
+/// `#170` `SHReplaceFromPropSheetExtArray`.
+pub fn sh_replace_from_prop_sheet_ext_array(
+    mut state: Shell32CState,
+    array: u64,
+    page_id: u32,
+    callback: u64,
+    parameter: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    psxa_collect_pages(mut state, array, .Some(page_id), callback, parameter)
+}

@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs,
+// crates/win32-rt/src/misc/shell32/wine_dialog.rs, and
+// crates/win32-rt/src/misc/comctl32/drawing.rs (adapted from Wine 12.0-rc2
+// dlls/shell32/pidl.c and dlls/comctl32/imagelist.c).
+// Copyright (C) 1997 Marcus Meissner, 1998-2002 Juergen Schmied,
+// and the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 `DLGTEMPLATE` builder, unaligned-safe PIDL codec, and Porter-Duff
+/// straight-alpha BGRA pixel blending for `win32_shell32_c`.
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// Win64 `DLGTEMPLATE` builder (mirrors `wine_dialog.rs`)
+// ---------------------------------------------------------------------------
+
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_BORDER: u32 = 0x0080_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_VSCROLL: u32 = 0x0020_0000u32
+pub const WS_HSCROLL: u32 = 0x0010_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const DS_MODALFRAME: u32 = 0x0000_0080u32
+pub const BS_DEFPUSHBUTTON: u32 = 0x0001u32
+pub const ES_AUTOHSCROLL: u32 = 0x0080u32
+pub const ES_NUMBER: u32 = 0x2000u32
+pub const SS_CENTER: u32 = 0x0001u32
+pub const SS_ICON: u32 = 0x0003u32
+pub const SS_NOTIFY: u32 = 0x0100u32
+pub const SS_CENTERIMAGE: u32 = 0x0200u32
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_NOTIFY: u32 = 0x004Eu32
+pub const WM_SETICON: u32 = 0x0080u32
+pub const EM_LIMITTEXT: u32 = 0x00C5u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_HSCROLL: u32 = 0x0114u32
+pub const WM_VSCROLL: u32 = 0x0115u32
+pub const STM_SETICON: u32 = 0x0170u32
+pub const BN_CLICKED: u32 = 0u32
+
+pub struct DlgLayout {
+    pub data: Vec<u8>
+    pub count: u16
+}
+
+pub fn DlgLayout.new(title: str, x: u16, y: u16, width: u16, height: u16) -> DlgLayout {
+    let data: Vec<u8> = []
+    push_u32_le(mut data, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME)
+    push_u32_le(mut data, 0u32)
+    push_u16_le(mut data, 0u16)
+    push_u16_le(mut data, x)
+    push_u16_le(mut data, y)
+    push_u16_le(mut data, width)
+    push_u16_le(mut data, height)
+    push_u16_le(mut data, 0u16)
+    push_u16_le(mut data, 0u16)
+    let tw = str_to_utf16le_z(title)
+    push_bytes(mut data, tw)
+    DlgLayout { data: move data, count: 0u16 }
+}
+
+pub fn DlgLayout.control(
+    mut l: DlgLayout,
+    class_atom: u16,
+    id: i32,
+    style: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    text: str,
+) {
+    let pad = align_up4(l.data.len()) - l.data.len()
+    for _ in 0u64..pad {
+        l.data.push(0u8)
+    }
+    push_u32_le(mut l.data, WS_CHILD | WS_VISIBLE | style)
+    push_u32_le(mut l.data, 0u32)
+    push_u16_le(mut l.data, x)
+    push_u16_le(mut l.data, y)
+    push_u16_le(mut l.data, w)
+    push_u16_le(mut l.data, h)
+    push_u16_le(mut l.data, (id.cast_unsigned() & 0xFFFFu32).to_u16())
+    push_u16_le(mut l.data, 0xFFFFu16)
+    push_u16_le(mut l.data, class_atom)
+    let tw = str_to_utf16le_z(text)
+    push_bytes(mut l.data, tw)
+    push_u16_le(mut l.data, 0u16)
+    l.count += 1u16
+    l.data[8u64] = (l.count & 0xFFu16).to_u8()
+    l.data[9u64] = ((l.count >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn DlgLayout.label(mut l: DlgLayout, id: i32, x: u16, y: u16, w: u16, h: u16, text: str) {
+    l.control(0x82u16, id, 0u32, x, y, w, h, text)
+}
+
+pub fn DlgLayout.edit(mut l: DlgLayout, id: i32, x: u16, y: u16, w: u16, h: u16, text: str) {
+    l.control(0x81u16, id, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, x, y, w, h, text)
+}
+
+pub fn DlgLayout.button(mut l: DlgLayout, id: i32, x: u16, y: u16, w: u16, h: u16, text: str) {
+    let extra = if id == IDOK { BS_DEFPUSHBUTTON } else { 0u32 }
+    l.control(0x80u16, id, WS_TABSTOP | extra, x, y, w, h, text)
+}
+
+pub fn valid_owner_hwnd(owner: u64) -> bool needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if owner != 0u64 && !Shell32CHost.is_window(owner) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// PIDL helpers (mirrors `shell32.rs` `PT_*` / `BEEF0004` format)
+// ---------------------------------------------------------------------------
+
+pub const PT_GUID: u8 = 0x1Fu8
+pub const PT_DRIVE1: u8 = 0x2Fu8
+pub const PT_FOLDER: u8 = 0x31u8
+pub const PT_VALUE: u8 = 0x32u8
+pub const PT_UNICODE_FLAG: u8 = 0x04u8
+pub const PIDL_BEEF0004: u32 = 0xBEEF_0004u32
+
+pub fn validate_idlist_bytes(items: [u8]) -> bool {
+    if items.len() < 2u64 { return false }
+    let pos: u64 = 0u64
+    while pos + 2u64 < items.len() {
+        let .Some(cb_u16) = slice_u16_le(items, pos) else { return false }
+        let cb = cb_u16.to_u64()
+        if cb < 2u64 { return false }
+        let .Some(next) = checked_add64(pos, cb) else { return false }
+        let .Some(need) = checked_add64(next, 2u64) else { return false }
+        if need > items.len() { return false }
+        pos = next
+    }
+    pos + 2u64 == items.len() && items[pos] == 0u8 && items[pos + 1u64] == 0u8
+}
+
+pub fn read_pidl_checked(va: u64, max_bytes: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if va == 0u64 { return .None }
+    let heap_ext = Shell32CHost.heap_size(va)
+    let out: Vec<u8> = []
+    let off: u64 = 0u64
+    while true {
+        let .Some(hdr_end) = checked_add64(off, 2u64) else { return .None }
+        if hdr_end > max_bytes { return .None }
+        if heap_ext is .Some(ext) {
+            if hdr_end > ext { return .None }
+        }
+        let .Some(addr) = checked_add64(va, off) else { return .None }
+        if checked_add64(addr, 2u64).is_none() || !Shell32CHost.is_accessible(addr, 2u64, false) {
+            return .None
+        }
+        let .Some(cb_u16) = rd_u16(addr) else { return .None }
+        let cb = cb_u16.to_u64()
+        if cb == 0u64 {
+            out.push(0u8)
+            out.push(0u8)
+            break
+        }
+        if cb < 2u64 { return .None }
+        let .Some(item_end) = checked_add64(off, cb) else { return .None }
+        let .Some(with_term) = checked_add64(item_end, 2u64) else { return .None }
+        if with_term > max_bytes { return .None }
+        if heap_ext is .Some(ext) {
+            if item_end > ext { return .None }
+        }
+        if checked_add64(addr, cb).is_none() || !Shell32CHost.is_accessible(addr, cb, false) {
+            return .None
+        }
+        let old_len = out.len()
+        for i in 0u64..cb {
+            let .Some(b) = rd_u8(addr + i) else { return .None }
+            out.push(b)
+        }
+        if slice_u16_le(out, old_len) != .Some(cb_u16) { return .None }
+        off = item_end
+    }
+    if !validate_idlist_bytes(out) { return .None }
+    .Some(move out)
+}
+
+pub fn pidl_byte_len(va: u64, max_bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    match read_pidl_checked(va, max_bytes) {
+        .Some(b) => b.len()
+        .None => 0u64
+    }
+}
+
+pub fn pidl_last_item_range(pidl: [u8]) -> Option<(u64, u64)> {
+    let pos: u64 = 0u64
+    let last_start: u64 = 0u64
+    let last_len: u64 = 0u64
+    let has_last = false
+    while true {
+        let .Some(cb_u16) = slice_u16_le(pidl, pos) else { return .None }
+        let cb = cb_u16.to_u64()
+        if cb == 0u64 {
+            return if has_last { .Some((last_start, last_len)) } else { .None }
+        }
+        if cb < 3u64 { return .None }
+        let .Some(next) = checked_add64(pos, cb) else { return .None }
+        if next > pidl.len() { return .None }
+        last_start = pos
+        last_len = cb
+        has_last = true
+        pos = next
+    }
+    .None
+}
+
+pub fn append_pidl_guid_item(mut out: Vec<u8>, guid: [u8; 16]) {
+    push_u16_le(mut out, 20u16)
+    out.push(PT_GUID)
+    out.push(0u8)
+    for i in 0u64..16u64 {
+        out.push(guid[i])
+    }
+}
+
+pub fn decode_pidl_item_fs_name(item: [u8]) -> Option<str> {
+    if item.len() < 15u64 { return .None }
+    let ty = item[2u64]
+    if item.len() >= 22u64 {
+        let .Some(ext_off_u16) = slice_u16_le(item, item.len() - 2u64) else { return .None }
+        let ext_off = ext_off_u16.to_u64()
+        if ext_off >= 14u64 && ext_off + 20u64 <= item.len() - 2u64 {
+            if slice_u32_le(item, ext_off + 4u64) == .Some(PIDL_BEEF0004) {
+                let units: Vec<u16> = []
+                let pos = ext_off + 20u64
+                while pos + 1u64 < item.len() - 2u64 {
+                    let .Some(u) = slice_u16_le(item, pos) else { break }
+                    if u == 0u16 { break }
+                    units.push(u)
+                    pos += 2u64
+                }
+                if !units.is_empty() {
+                    if utf16_units_to_str(units) is .Some(s) {
+                        return .Some(move s)
+                    }
+                }
+            }
+        }
+    }
+    if (ty & PT_UNICODE_FLAG) != 0u8 {
+        let units: Vec<u16> = []
+        let pos: u64 = 14u64
+        while pos + 1u64 < item.len() {
+            let .Some(u) = slice_u16_le(item, pos) else { break }
+            if u == 0u16 { break }
+            units.push(u)
+            pos += 2u64
+        }
+        return utf16_units_to_str(units)
+    }
+    let bytes: Vec<u8> = []
+    let pos: u64 = 14u64
+    while pos < item.len() {
+        let b = item[pos]
+        if b == 0u8 { break }
+        bytes.push(b)
+        pos += 1u64
+    }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+pub fn decode_pidl_bytes_to_path(pidl: [u8]) -> Option<str> {
+    if !validate_idlist_bytes(pidl) || pidl.len() <= 2u64 { return .None }
+    let pos: u64 = 0u64
+    let first = true
+    let out = std.bytes.Bytes.new()
+    let has_drive = false
+    while pos + 2u64 <= pidl.len() {
+        let .Some(cb_u16) = slice_u16_le(pidl, pos) else { return .None }
+        let cb = cb_u16.to_u64()
+        if cb == 0u64 { break }
+        if cb < 3u64 || pos + cb > pidl.len() { return .None }
+        let item = pidl[pos..pos + cb]
+        let ty = item[2u64]
+        if first && ty == PT_GUID && cb >= 20u64 {
+            let is_mycomp = for i in 0u64..16u64 {
+                if item[4u64 + i] != CLSID_MY_COMPUTER[i] { break false }
+            } else { true }
+            if is_mycomp {
+                first = false
+                pos += cb
+                continue
+            }
+            return .None
+        }
+        first = false
+        if (ty & 0x70u8) == 0x20u8 && cb >= 6u64 && !has_drive {
+            let d = item[3u64]
+            if ascii_is_alpha(d) && item[4u64] == 58u8 {
+                out.push_byte(ascii_to_upper(d))
+                out.push_str(r":\")
+                has_drive = true
+                pos += cb
+                continue
+            }
+            return .None
+        }
+        if (ty & 0x70u8) == 0x30u8 {
+            let .Some(name) = decode_pidl_item_fs_name(item) else { return .None }
+            if name.is_empty() { return .None }
+            if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 92u8 {
+                out.push_byte(92u8)
+            }
+            out.push_str(name)
+            pos += cb
+            continue
+        }
+        return .None
+    }
+    if out.len() == 0u64 { return .None }
+    (try out.to_str()).ok()
+}
+
+pub fn build_pidl_bytes_for_path(path: str, is_dir: bool) -> Option<Vec<u8>> {
+    let norm = path.replace("/", r"\")
+    if !is_absolute_drive_path(norm) { return .None }
+    let out: Vec<u8> = []
+    append_pidl_guid_item(mut out, CLSID_MY_COMPUTER)
+    // PT_DRIVE1 item: 25 bytes (2 cb + 1 type + "X:\" + padding).
+    push_u16_le(mut out, 25u16)
+    out.push(PT_DRIVE1)
+    out.push(ascii_to_upper(norm.byte(0u64)))
+    out.push(58u8)
+    out.push(92u8)
+    for _ in 0u64..19u64 {
+        out.push(0u8)
+    }
+    let rest = str_slice_owned(norm, 3u64, norm.len())
+    let parts = rest.split(r"\")
+    let non_empty: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { non_empty.push(p.clone()) }
+    }
+    for idx in 0u64..non_empty.len() {
+        let seg = non_empty[idx].clone()
+        let is_last = idx + 1u64 == non_empty.len()
+        let ty = if !is_last || is_dir { PT_FOLDER } else { PT_VALUE }
+        let wide = str_to_utf16le_z(seg)
+        let ascii_ok = str_is_ascii(seg)
+        let item: Vec<u8> = []
+        push_u16_le(mut item, 0u16)
+        item.push(ty)
+        item.push(0u8)
+        for _ in 0u64..10u64 { item.push(0u8) } // size, date, time, attrs
+        if ascii_ok {
+            for i in 0u64..seg.len() { item.push(seg.byte(i)) }
+            item.push(0u8)
+        } else {
+            item.push(63u8)
+            item.push(0u8)
+        }
+        if (item.len() & 1u64) != 0u64 { item.push(0u8) }
+        let ext_off = item.len()
+        let ext_size = 20u64 + wide.len()
+        push_u16_le(mut item, ext_size.to_u16())
+        push_u16_le(mut item, 3u16) // version
+        push_u32_le(mut item, PIDL_BEEF0004)
+        for _ in 0u64..12u64 { item.push(0u8) }
+        push_bytes(mut item, wide)
+        push_u16_le(mut item, ext_off.to_u16())
+        if item.len() > 0xFFFFu64 { return .None }
+        item[0u64] = (item.len() & 0xFFu64).to_u8()
+        item[1u64] = ((item.len() >> 8u64) & 0xFFu64).to_u8()
+        push_bytes(mut out, item)
+    }
+    push_u16_le(mut out, 0u16)
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Porter-Duff straight-alpha BGRA pixel blending (mirrors `comctl32/drawing.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn blend_pixel_bgra(mut dest: Vec<u8>, off: u64, sb: u8, sg: u8, sr: u8, sa: u8) {
+    let source = sa.to_u32() * 255u32
+    if source == 0u32 { return }
+    let da = dest[off + 3u64].to_u32()
+    let bg = da * (255u32 - sa.to_u32())
+    let alpha = source + bg
+    if alpha == 0u32 { return }
+    dest[off] = ((sb.to_u32() * source + dest[off].to_u32() * bg + alpha / 2u32) / alpha).to_u8()
+    dest[off + 1u64] = ((sg.to_u32() * source + dest[off + 1u64].to_u32() * bg + alpha / 2u32) / alpha).to_u8()
+    dest[off + 2u64] = ((sr.to_u32() * source + dest[off + 2u64].to_u32() * bg + alpha / 2u32) / alpha).to_u8()
+    dest[off + 3u64] = ((alpha + 127u32) / 255u32).to_u8()
+}
+
+pub fn cmp_ascii(a: str, b: str) -> i32 {
+    let n = min64(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+pub fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 { wrap_sub_i32(0i32, v) } else { v }
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let d = a.to_i64() - b.to_i64()
+    if d < -2147483648i64 || d > 2147483647i64 { .None } else { .Some(d.to_i32()) }
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2147483647i64 { 2147483647i32 }
+    else if s < -2147483648i64 { -2147483647i32 - 1i32 }
+    else { s.to_i32() }
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let d = a.to_i64() - b.to_i64()
+    if d > 2147483647i64 { 2147483647i32 }
+    else if d < -2147483648i64 { -2147483647i32 - 1i32 }
+    else { d.to_i32() }
+}

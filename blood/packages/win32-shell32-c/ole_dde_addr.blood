@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{ole_text,wine_dde,wine_address}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/shellstring.c (Copyright 2000 Juergen Schmied),
+// dlls/shell32/dde.c (Copyright 2004 Robert Shearman), and include/shellapi.h.
+// Copyright (C) 2000 Juergen Schmied, 2004 Robert Shearman, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Anonymous OLE text helpers (`#78`, `#79`, `#96`, `#163`), read-only shell
+/// DDE service (`#188` `ShellDDEInit`), and network address edit control
+/// (`InitNetworkAddressControl`, `msctls_netaddress`).
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// Anonymous OLE text helpers (`#78`, `#79`, `#96`, `#163`)
+// ---------------------------------------------------------------------------
+
+priv fn ole_write_text(dst: u64, src: u64, limit: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let units: Vec<u16> = if limit == 0u64 {
+        []
+    } else {
+        let cap = min64(limit, DEFAULT_MAX_STR_LEN)
+        let .Ok(u) = checked_u16_units(src, cap) else { return WIN32_FALSE }
+        if u.len() == DEFAULT_MAX_STR_LEN && limit > u.len() {
+            return WIN32_FALSE
+        }
+        move u
+    }
+    if !accessible(dst, units.len() + 1u64, 2u64, true) {
+        return WIN32_FALSE
+    }
+    if !write_wide_units_z(dst, units) {
+        return WIN32_FALSE
+    }
+    low_u32(units.len()).cast_signed()
+}
+
+/// `#78` `OleStrToStrN` and `#79` `StrToOleStrN` (Win64 selects the wide branch).
+/// Returns the number of UTF-16 code units copied (without NUL), preserving surrogates.
+pub fn ole_text_copy_n(dst: u64, capacity: i32, src: u64, _input_count: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if capacity == 0i32 {
+        let .Ok(u) = checked_u16_units(dst, DEFAULT_MAX_STR_LEN) else { return WIN32_FALSE }
+        if u.len() < DEFAULT_MAX_STR_LEN {
+            return low_u32(u.len()).cast_signed()
+        }
+        return WIN32_FALSE
+    }
+    let lim = capacity.cast_unsigned().to_u64() - 1u64
+    ole_write_text(dst, src, lim)
+}
+
+/// `#163` `StrToOleStr` (unbounded copy up to `DEFAULT_MAX_STR_LEN`).
+pub fn ole_text_copy(dst: u64, src: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    ole_write_text(dst, src, std.u64.MAX)
+}
+
+/// `#96` `StrRetToStrN` legacy wrapper over `StrRetToBufW`.
+pub fn ole_text_strret(dst: u64, capacity: u32, src: u64, pidl: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !accessible(src, 4u64, 1u64, false)
+        || (capacity != 0u32 && !accessible(dst, 1u64, 2u64, true)) {
+        return WIN32_FALSE
+    }
+    let .Some(kind) = rd_u32(src) else { return WIN32_FALSE }
+    let hr = Shell32CHost.str_ret_to_buf_w(src, pidl, dst, capacity)
+    if hr == S_OK || hr == hresult_from_win32(ERR_INSUFFICIENT_BUFFER) || kind > 2u32 {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell DDE service (`#188` `ShellDDEInit`)
+// ---------------------------------------------------------------------------
+
+priv const XTYP_CONNECT: u32 = 0x1062u32
+priv const XTYP_REQUEST: u32 = 0x20B0u32
+priv const CF_TEXT: u32 = 1u32
+priv const DDE_READ_ONLY: u32 = 0x0001_C000u32 // CBF_FAIL_ADVISES | EXECUTES | POKES
+priv const DDE_MAX_GROUPS_BYTES: u64 = 1024u64 * 1024u64
+
+pub fn dde_groups_payload(dir: str) -> Option<Vec<u8>> needs { Shell32CHost } {
+    match Shell32CHost.checked_host_stat(dir, false) {
+        .Ok(st) => {
+            if !st.exists { return .Some([0u8]) }
+            if !st.is_dir || st.is_symlink { return .None }
+        }
+        .Err(code) => {
+            if code == ERR_PATH_NOT_FOUND || code == ERR_FILE_NOT_FOUND {
+                return .Some([0u8])
+            }
+            return .None
+        }
+    }
+    let dirs = match Shell32CHost.list_dir_subdirs(dir) {
+        .Ok(v) => move v
+        .Err(code) => {
+            if code == ERR_FILE_NOT_FOUND || code == ERR_NO_MORE_FILES {
+                return .Some([0u8])
+            }
+            return .None
+        }
+    }
+    let bytes: Vec<u8> = []
+    for name in dirs {
+        if is_local_component(name) {
+            if bytes.len() + name.len() + 3u64 > DDE_MAX_GROUPS_BYTES {
+                return .None
+            }
+            for i in 0u64..name.len() { bytes.push(name.byte(i)) }
+            bytes.push(13u8)
+            bytes.push(10u8)
+        }
+    }
+    bytes.push(0u8)
+    .Some(move bytes)
+}
+
+pub fn dde_service_callback(id: u32, kind: u32, first: u64, second: u64) -> u64 needs {
+    Shell32CHost
+} {
+    // Note: format is checked in `dde_service_callback_fmt`; thunk passes `a0=type, a1=fmt, a3=hsz1, a4=hsz2`
+    // In PFNCALLBACK(uType, uFmt, hconv, hsz1, hsz2, hdata, dwData1, dwData2), host passes id=0 when
+    // calling via raw Win64 thunk; expose `dde_service_dispatch` for explicit instance IDs.
+    dde_service_dispatch(0u32, id, kind, first, second)
+}
+
+pub fn dde_service_dispatch(id: u32, kind: u32, format: u32, first: u64, second: u64) -> u64 needs {
+    Shell32CHost
+} {
+    if kind != XTYP_CONNECT && kind != XTYP_REQUEST { return 0u64 }
+    let .Some(t_raw) = Shell32CHost.dde_query_string(id, first) else { return 0u64 }
+    let .Some(i_raw) = Shell32CHost.dde_query_string(id, second) else { return 0u64 }
+    let topic = str_to_ascii_lower(t_raw)
+    let item = str_to_ascii_lower(i_raw)
+    if kind == XTYP_CONNECT {
+        let ok = (topic == "progman" && (item == "progman" || item == "appproperties"))
+            || (topic == "shell" && (item == "folders" || item == "appproperties"))
+        return if ok { 1u64 } else { 0u64 }
+    }
+    if format != CF_TEXT || topic != "progman" { return 0u64 }
+    let data: Vec<u8> = if item == "groups" {
+        let .Some(dir) = Shell32CHost.current_shell_folder(2i32) else { return 0u64 }
+        let .Some(list) = dde_groups_payload(dir) else { return 0u64 }
+        move list
+    } else if item == "progman" {
+        [13u8, 10u8, 0u8]
+    } else {
+        return 0u64
+    }
+    Shell32CHost.dde_create_data(id, data, second, format)
+}
+
+/// `#188` `ShellDDEInit(BOOL bInit)`.
+pub fn shell_dde_init(mut state: Shell32CState, start: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let tid = Shell32CHost.current_tid()
+    if !state.dde_changing_tids.insert(tid) {
+        set_last_error(ERR_BUSY)
+        return
+    }
+    let existing = state.dde_service_by_tid.get_cloned(tid)
+    if start != WIN32_FALSE && existing.is_none() {
+        match Shell32CHost.dde_init_service(vtable_token(CB_DDE_CALLBACK), DDE_READ_ONLY) {
+            .Ok(id) => state.dde_service_by_tid.insert(tid, id)
+            .Err(code) => set_last_error(code)
+        }
+    } else if start == WIN32_FALSE {
+        if existing is .Some(id) {
+            if Shell32CHost.dde_uninit(id) {
+                let _ = state.dde_service_by_tid.remove(tid)
+            } else {
+                set_last_error(ERR_BUSY)
+            }
+        }
+    }
+    let _ = state.dde_changing_tids.remove(tid)
+}
+
+// ---------------------------------------------------------------------------
+// Network address edit control (`InitNetworkAddressControl`)
+// ---------------------------------------------------------------------------
+
+priv const NETADDR_CLASS_NAME: str = "msctls_netaddress"
+priv const NCM_GETADDRESS: u32 = 0x0401u32
+priv const NCM_SETALLOWTYPE: u32 = 0x0402u32
+priv const NCM_GETALLOWTYPE: u32 = 0x0403u32
+priv const NCM_DISPLAYERRORTIP: u32 = 0x0404u32
+priv const NET_STRING_MASK: u32 = 0x03FFu32
+priv const NETADDR_INFO_SIZE: u64 = 528u64
+priv const NC_ADDRESS_SIZE: u64 = 16u64
+priv const EM_SHOWBALLOONTIP: u32 = 0x1503u32
+
+pub fn init_network_address_control(mut state: Shell32CState) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let proc_va = vtable_token(CB_NETWORK_WNDPROC)
+    match Shell32CHost.register_netaddr_class(proc_va, state.netaddr_class_id) {
+        .Ok(cid) => {
+            state.netaddr_class_id = .Some(cid)
+            WIN32_TRUE
+        }
+        .Err(code) => {
+            if code != 0u32 { set_last_error(code) }
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn netaddr_get_address(hwnd: u64, mask: u32, output: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !readable(output, NC_ADDRESS_SIZE, 1u64) || !writable(output, NC_ADDRESS_SIZE, 1u64) {
+        return E_INVALIDARG
+    }
+    let .Some(text) = Shell32CHost.get_window_text_units(hwnd, 264u32) else { return E_INVALIDARG }
+    if text.is_empty() { return S_FALSE }
+    if text.len() >= 263u64 { return E_INVALIDARG }
+    for i in 0u64..text.len() {
+        if text[i] == 0u16 { return E_INVALIDARG }
+    }
+    if !readable(output, NC_ADDRESS_SIZE, 1u64) || !writable(output, NC_ADDRESS_SIZE, 1u64) {
+        return E_INVALIDARG
+    }
+    let .Some(info) = rd_u64(output) else { return E_INVALIDARG }
+    if !writable(info, NETADDR_INFO_SIZE, 1u64) {
+        return hresult_from_win32(ERR_INSUFFICIENT_BUFFER)
+    }
+    if ranges_overlap(info, NETADDR_INFO_SIZE, output, NC_ADDRESS_SIZE) {
+        return E_INVALIDARG
+    }
+    match Shell32CHost.parse_network_string(text, mask) {
+        .Ok((parsed, port, raw_prefix)) => {
+            if parsed.len() < NETADDR_INFO_SIZE { return E_FAIL }
+            let prefix = if parsed[0u64] == 1u8 { 0u8 } else { raw_prefix }
+            if !write_bytes_slice(info, parsed[0u64..NETADDR_INFO_SIZE]) { return E_FAIL }
+            let _ = wr_u16(output + 8u64, port)
+            let _ = wr_u8(output + 10u64, prefix)
+            S_OK
+        }
+        .Err(code) => hresult_from_win32(code)
+    }
+}
+
+priv fn netaddr_show_error(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let title = str_to_utf16le_z("Invalid network address")
+    let text = str_to_utf16le_z("Enter a network address of an allowed type.")
+    let total = 32u64 + title.len() + text.len()
+    let .Ok(buf) = (try port_guest_mem.vm_alloc(0u64, max64(total, 4096u64), port_guest_mem.PROT_RW, false)) else {
+        return E_FAIL
+    }
+    let title_va = buf + 32u64
+    let text_va = title_va + title.len()
+    let _ = write_bytes_slice(title_va, title)
+    let _ = write_bytes_slice(text_va, text)
+    let _ = wr_u32(buf, 32u32)
+    let _ = wr_u32(buf + 4u64, 0u32)
+    let _ = wr_u64(buf + 8u64, title_va)
+    let _ = wr_u64(buf + 16u64, text_va)
+    let _ = wr_i32(buf + 24u64, 3i32) // TTI_ERROR
+    let res = Shell32CHost.send_message_w(hwnd, EM_SHOWBALLOONTIP, 0u64, buf)
+    let _ = (try port_guest_mem.vm_free(buf, max64(total, 4096u64))).is_ok()
+    if res != 0i64 { S_OK } else { E_FAIL }
+}
+
+pub fn network_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if msg < NCM_GETADDRESS || msg > NCM_DISPLAYERRORTIP {
+        return Shell32CHost.edit_wndproc(hwnd, msg, wp, i64_to_u64(lp))
+    }
+    let .Some(wnd) = Shell32CHost.window_info(hwnd) else { return E_INVALIDARG.to_i64() }
+    if wnd.tid != Shell32CHost.current_tid()
+        || !ascii_eq_ignore_case(wnd.class_name, NETADDR_CLASS_NAME)
+        || wnd.wnd_extra < 4i32 {
+        return E_INVALIDARG.to_i64()
+    }
+    let idx = wnd.wnd_extra - 4i32
+    if msg == NCM_SETALLOWTYPE {
+        let mask = low_u32(wp)
+        if mask == 0u32 || (mask & (NET_STRING_MASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+            return E_INVALIDARG.to_i64()
+        }
+        let _ = Shell32CHost.set_window_long_w(hwnd, idx, mask.cast_signed())
+        if Shell32CHost.get_window_long_w(hwnd, idx).cast_unsigned() == mask {
+            return S_OK.to_i64()
+        }
+        return E_FAIL.to_i64()
+    }
+    if msg == NCM_GETALLOWTYPE {
+        return Shell32CHost.get_window_long_w(hwnd, idx).cast_unsigned().to_u64().cast_signed()
+    }
+    if msg == NCM_GETADDRESS {
+        let mask = Shell32CHost.get_window_long_w(hwnd, idx).cast_unsigned()
+        return netaddr_get_address(hwnd, mask, i64_to_u64(lp)).to_i64()
+    }
+    netaddr_show_error(hwnd).to_i64()
+}

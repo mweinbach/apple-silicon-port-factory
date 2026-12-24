@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_icons.rs (adapted from
+// Wine 12.0-rc2 dlls/shell32/{iconcache,shellord}.c and include/shlobj.h).
+// Copyright (C) 1997-1998 Marcus Meissner, 1998-2000 Juergen Schmied,
+// 2003 Alexandre Julliard, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IShellIconOverlayIdentifier` discovery/query and `DAD_*` drag-and-drop
+/// image exports (`#129`, `#130`, `#131`, `#132`, `#134`, `#136`, `#137`,
+/// `#177`) for `win32_shell32_c`.
+namespace win32_shell32_c
+
+priv const OVERLAY_REG_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers"
+priv const LAST_OVERLAY_SLOT: i32 = 15i32
+priv const DRAG_POINTS: u64 = 3u64
+
+// ---------------------------------------------------------------------------
+// IShellIconOverlayIdentifier discovery & query
+// ---------------------------------------------------------------------------
+
+priv fn overlay_next_slot(providers: [OverlayProvider]) -> i32 {
+    let mx: i32 = 4i32
+    for i in 0u64..providers.len() {
+        if providers[i].slot > mx { mx = providers[i].slot }
+    }
+    mx + 1i32
+}
+
+priv fn overlay_classes() -> Vec<[u8; 16]> needs { Shell32CHost } {
+    let out: Vec<[u8; 16]> = []
+    let .Ok(key) = Shell32CHost.reg_open_key(HKEY_LOCAL_MACHINE, .Some(OVERLAY_REG_KEY), 0x20019u32) else {
+        return move out
+    }
+    let idx: u32 = 0u32
+    while true {
+        match Shell32CHost.reg_enum_key(key, idx) {
+            .Ok(name) => {
+                if icon_registry_text(key, name, "") is .Some(id_str) {
+                    if handlers_class_id(id_str) is .Some(cls) {
+                        let dup = for i in 0u64..out.len() {
+                            if guid_eq(out[i], cls) { break true }
+                        } else { false }
+                        if !dup { out.push(cls) }
+                    }
+                }
+            }
+            .Err(code) if code == ERR_MORE_DATA => {}
+            .Err(_) => break
+        }
+        if idx == 0xFFFF_FFFFu32 { break }
+        idx += 1u32
+    }
+    Shell32CHost.reg_close_key(key)
+    move out
+}
+
+priv fn overlay_location(mut state: Shell32CState, obj_va: u64) -> Option<(str, CacheKey)> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if com_read_method(state, obj_va, 4u64).is_none() { return .None }
+    let pbuf = internal_alloc(mut state, MAX_PATH_CHARS * 2u64)
+    let pidx = internal_alloc(mut state, 4u64)
+    let pflg = internal_alloc(mut state, 4u64)
+    if pbuf == 0u64 || pidx == 0u64 || pflg == 0u64 {
+        internal_free(mut state, pbuf)
+        internal_free(mut state, pidx)
+        internal_free(mut state, pflg)
+        return .None
+    }
+    for i in 0u64..MAX_PATH_CHARS { let _ = wr_u16(pbuf + i * 2u64, 0xFFFFu16) }
+    let res = com_call_slot6(mut state, obj_va, 4u64, pbuf, MAX_PATH_CHARS, pidx, pflg, 0u64, 0u64)
+    let index = rd_i32(pidx) ?? 0i32
+    let flags = rd_u32(pflg) ?? 0u32
+    let units: Vec<u16> = []
+    let has_nul = for i in 0u64..MAX_PATH_CHARS {
+        let u = rd_u16(pbuf + i * 2u64) ?? 0xFFFFu16
+        if u == 0u16 { break true }
+        units.push(u)
+    } else { false }
+    internal_free(mut state, pbuf)
+    internal_free(mut state, pidx)
+    internal_free(mut state, pflg)
+    let .Some(rv) = res else { return .None }
+    let hr = low_u32(rv).cast_signed()
+    if hr != S_OK || (flags & 1u32) == 0u32 || (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || !has_nul { return .None }
+    if (flags & 2u32) == 0u32 { index = 0i32 }
+    let .Some(file) = utf16_units_to_str(units) else { return .None }
+    if file.is_empty() { return .None }
+    let key = cache_key_new(file, index, icon_style_plain(), false)
+    .Some((move file, move key))
+}
+
+pub fn overlay_provider_still_live(state: Shell32CState, pid: u64) -> bool {
+    let .Some(imgs) = state.images else { return false }
+    for i in 0u64..imgs.providers.len() {
+        if imgs.providers[i].id == pid { return true }
+    }
+    false
+}
+
+pub fn ensure_overlays(mut state: Shell32CState) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(imgs) = std.mem.take(mut state.images) else { return }
+    if !imgs.pending || imgs.scanning || overlay_next_slot(imgs.providers) > LAST_OVERLAY_SLOT {
+        if imgs.pending && !imgs.scanning { imgs.pending = false }
+        state.images = .Some(move imgs)
+        return
+    }
+    imgs.pending = false
+    imgs.scanning = true
+    let epoch = imgs.epoch
+    let handles = imgs.handles
+    state.images = .Some(move imgs)
+
+    let classes = overlay_classes()
+    for ci in 0u64..classes.len() {
+        let cls = classes[ci]
+        let stop = false
+        let skip = false
+        if state.images is .Some(iv) {
+            if iv.epoch != epoch || overlay_next_slot(iv.providers) > LAST_OVERLAY_SLOT {
+                stop = true
+            } else {
+                for pi in 0u64..iv.providers.len() {
+                    if guid_eq(iv.providers[pi].class_id, cls) {
+                        skip = true
+                        break
+                    }
+                }
+            }
+        } else { stop = true }
+        if stop { break }
+        if skip { continue }
+        let .Ok(raw) = Shell32CHost.sh_co_create_instance(cls, IID_ISHELL_ICON_OVERLAY_IDENTIFIER) else {
+            continue
+        }
+        if raw == 0u64 || com_read_method(state, raw, 2u64).is_none() { continue }
+        if com_read_method(state, raw, 3u64).is_none() || com_read_method(state, raw, 5u64).is_none() {
+            com_release_ptr(mut state, raw)
+            continue
+        }
+        let .Some((path, key)) = overlay_location(mut state, raw) else {
+            com_release_ptr(mut state, raw)
+            continue
+        }
+        let ppri = internal_alloc(mut state, 4u64)
+        if ppri == 0u64 {
+            com_release_ptr(mut state, raw)
+            continue
+        }
+        let _ = wr_i32(ppri, -1i32)
+        let pr_res = com_call_slot(mut state, raw, 5u64, ppri, 0u64, 0u64)
+        let pri = rd_i32(ppri) ?? -1i32
+        internal_free(mut state, ppri)
+        let pr_ok = match pr_res {
+            .Some(v) => low_u32(v).cast_signed() == S_OK
+            .None => false
+        }
+        if !pr_ok || pri < 0i32 || pri > 100i32 {
+            com_release_ptr(mut state, raw)
+            continue
+        }
+        let .Some(icons) = images_prepare_file(handles, path, cache_key_clone(key)) else {
+            com_release_ptr(mut state, raw)
+            continue
+        }
+        let kept = false
+        let epoch_mismatch = false
+        if std.mem.take(mut state.images) is .Some(im2) {
+            if im2.epoch != epoch {
+                epoch_mismatch = true
+            } else {
+                let existing: Option<(i32, i32)> = .None
+                for pi in 0u64..im2.providers.len() {
+                    if cache_key_eq(im2.providers[pi].key, key) {
+                        existing = .Some((im2.providers[pi].cell, im2.providers[pi].slot))
+                        break
+                    }
+                }
+                let cell_slot: Option<(i32, i32)> = match existing {
+                    .Some(cs) => .Some(cs)
+                    .None => {
+                        let sl = overlay_next_slot(im2.providers)
+                        let elen = im2.entries.len()
+                        let has_dup = false
+                        let hk = ImageEntry.Handler(cache_key_clone(key))
+                        for ei in 0u64..elen {
+                            if image_entry_eq(im2.entries[ei], hk) {
+                                has_dup = true
+                                break
+                            }
+                        }
+                        if !has_dup && elen <= 0x7FFF_FFFFu64
+                            && Shell32CHost.imagelist_publish_batch(im2.handles, icons, elen, elen, .Some(sl)) {
+                            im2.entries.push(move hk)
+                            .Some((elen.to_i32(), sl))
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                if cell_slot is .Some((cell, slot)) {
+                    let pid = state.next_overlay_provider_id
+                    state.next_overlay_provider_id += 1u64
+                    let prov = OverlayProvider {
+                        id: pid
+                        class_id: cls
+                        object: raw
+                        key: move key
+                        priority: pri
+                        slot
+                        cell
+                    }
+                    let old_provs = std.mem.take(mut im2.providers)
+                    let rev: Vec<OverlayProvider> = Vec.with_capacity(old_provs.len())
+                    while !old_provs.is_empty() {
+                        let .Ok(op) = (try old_provs.pop()) else { break }
+                        rev.push(move op)
+                    }
+                    let inserted = false
+                    let new_provs: Vec<OverlayProvider> = Vec.with_capacity(rev.len() + 1u64)
+                    while !rev.is_empty() {
+                        let .Ok(op) = (try rev.pop()) else { break }
+                        if !inserted && op.priority > pri {
+                            new_provs.push(OverlayProvider {
+                                id: prov.id
+                                class_id: prov.class_id
+                                object: prov.object
+                                key: cache_key_clone(prov.key)
+                                priority: prov.priority
+                                slot: prov.slot
+                                cell: prov.cell
+                            })
+                            inserted = true
+                        }
+                        new_provs.push(move op)
+                    }
+                    if !inserted { new_provs.push(move prov) }
+                    im2.providers = move new_provs
+                    kept = true
+                }
+            }
+            state.images = .Some(move im2)
+        }
+        destroy_icon_array(icons)
+        if !kept { com_release_ptr(mut state, raw) }
+        if epoch_mismatch { break }
+    }
+    if std.mem.take(mut state.images) is .Some(im3) {
+        im3.scanning = false
+        state.images = .Some(move im3)
+    }
+}
+
+pub fn overlay_membership(
+    mut state: Shell32CState,
+    path: str,
+    attrs: u32,
+) -> Option<(u64, i32, i32)> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let tid = Shell32CHost.current_tid()
+    if !state.in_membership_tids.insert(tid) { return .None }
+    ensure_overlays(mut state)
+    let snap: Vec<(u64, u64, CacheKey, i32, i32)> = []
+    if state.images is .Some(imgs) {
+        for i in 0u64..imgs.providers.len() {
+            snap.push((
+                imgs.providers[i].id,
+                imgs.providers[i].object,
+                cache_key_clone(imgs.providers[i].key),
+                imgs.providers[i].slot,
+                imgs.providers[i].cell,
+            ))
+        }
+    }
+    let abs_va = alloc_scratch_wide(mut state, resolve_absolute(path))
+    let chosen: Option<(u64, i32, i32)> = .None
+    if abs_va != 0u64 {
+        for i in 0u64..snap.len() {
+            let pid = snap[i].0
+            let obj = snap[i].1
+            let slot = snap[i].3
+            let cell = snap[i].4
+            if !overlay_provider_still_live(state, pid) { continue }
+            let is_mem = match com_call_slot(mut state, obj, 3u64, abs_va, attrs.to_u64(), 0u64) {
+                .Some(v) => low_u32(v).cast_signed() == S_OK
+                .None => false
+            }
+            if !is_mem { continue }
+            if overlay_location(mut state, obj) is .Some((_, k2)) {
+                if cache_key_eq(k2, snap[i].2) && overlay_provider_still_live(state, pid) {
+                    chosen = .Some((pid, slot, cell))
+                    break
+                }
+            }
+        }
+        internal_free(mut state, abs_va)
+    }
+    let _ = state.in_membership_tids.remove(tid)
+    chosen
+}
+
+pub fn sh_load_nonloaded_icon_overlay_identifiers(mut state: Shell32CState) -> i32 {
+    if std.mem.take(mut state.images) is .Some(imgs) {
+        imgs.pending = true
+        state.images = .Some(move imgs)
+    }
+    S_OK
+}
+
+pub fn sh_get_icon_overlay_index(
+    mut state: Shell32CState,
+    file_va: u64,
+    wide: bool,
+    index: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let name_opt: Option<str> = if file_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = read_icon_path(file_va, wide, MAX_PATH_CHARS) else { return -1i32 }
+        .Some(move s)
+    }
+    if ensure_system_images(mut state).is_none() { return -1i32 }
+    ensure_overlays(mut state)
+    let .Some(name) = name_opt else {
+        return match overlay_from_id(index) {
+            .Some(ov) => overlay_slot(ov)
+            .None => -1i32
+        }
+    }
+    let norm = name.replace("/", r"\")
+    if (ascii_eq_ignore_case(name, "shell32.dll") || ascii_eq_ignore_case(norm, SHELL_DLL_PATH))
+        && builtin_icon_index(index) == builtin_icon_index(-30i32) {
+        return overlay_slot(OVERLAY_LINK)
+    }
+    let key = cache_key_new(name, index, icon_style_plain(), false)
+    if state.images is .Some(imgs) {
+        for i in 0u64..imgs.providers.len() {
+            if cache_key_eq(imgs.providers[i].key, key) { return imgs.providers[i].slot }
+        }
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// DAD_* drag-and-drop image exports (#129, #130, #131, #132, #134, #136, #137, #177)
+// ---------------------------------------------------------------------------
+
+priv fn scroll_pos_read(hwnd: u64, vertical: bool, rows: bool) -> Option<i32> needs { Shell32CHost } {
+    if !Shell32CHost.is_window(hwnd) { return .None }
+    if rows {
+        let top = Shell32CHost.send_message_w(hwnd, 0x018Eu32, 0u64, 0u64)
+        if top >= 0i64 { .Some(top.to_i32()) } else { .None }
+    } else {
+        Shell32CHost.get_scroll_pos(hwnd, vertical)
+    }
+}
+
+priv fn scroll_line(hwnd: u64, vertical: bool, forward: bool) -> bool needs { Shell32CHost } {
+    let .Some(win) = Shell32CHost.window_info(hwnd) else { return false }
+    let bit = if vertical { WS_VSCROLL } else { WS_HSCROLL }
+    if (win.style & bit) == 0u32 { return false }
+    let rows = (ascii_eq_ignore_case(win.class_name, "ListBox")
+        || ascii_eq_ignore_case(win.class_name, "ComboLBox"))
+        && (vertical || (win.style & 0x0200u32) != 0u32)
+    let .Some(before) = scroll_pos_read(hwnd, vertical, rows) else { return false }
+    let msg = if vertical { WM_VSCROLL } else { WM_HSCROLL }
+    let _ = Shell32CHost.send_message_w(hwnd, msg, if forward { 1u64 } else { 0u64 }, 0u64)
+    match scroll_pos_read(hwnd, vertical, rows) {
+        .Some(after) => after != before
+        .None => false
+    }
+}
+
+/// `#129` `DAD_AutoScroll`.
+pub fn dad_auto_scroll(hwnd: u64, samples_va: u64, now_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !Shell32CHost.is_window(hwnd)
+        || !icon_accessible(samples_va, 48u64, 1u64, false)
+        || !icon_accessible(samples_va, 48u64, 1u64, true)
+        || !icon_accessible(now_va, 8u64, 1u64, false) {
+        return WIN32_FALSE
+    }
+    let .Some(pt) = read_point(now_va) else { return WIN32_FALSE }
+    let next_i = rd_i32(samples_va) ?? -1i32
+    if next_i < 0i32 || next_i.to_u64() >= DRAG_POINTS { return WIN32_FALSE }
+    let slot = next_i.to_u64()
+    let time = Shell32CHost.get_tick_count()
+    let _ = write_point(samples_va + 12u64 + slot * 8u64, pt)
+    let _ = wr_u32(samples_va + 36u64 + slot * 4u64, time)
+    let next_slot = ((slot + 1u64) % DRAG_POINTS).to_i32()
+    let _ = wr_i32(samples_va, next_slot)
+    if slot + 1u64 == DRAG_POINTS { let _ = wr_i32(samples_va + 8u64, WIN32_TRUE) }
+    let full = rd_i32(samples_va + 8u64) ?? 0i32
+    let .Some(rect) = Shell32CHost.get_client_rect(hwnd) else { return WIN32_FALSE }
+    if full == 0i32 || pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom {
+        return WIN32_FALSE
+    }
+    let moved = false
+    let hm = min_i32(Shell32CHost.get_system_metrics(21i32), (rect.right - rect.left) / 2i32)
+    if pt.x < rect.left + hm || pt.x >= rect.right - hm {
+        if scroll_line(hwnd, false, pt.x >= rect.right - hm) { moved = true }
+    }
+    let vm = min_i32(Shell32CHost.get_system_metrics(20i32), (rect.bottom - rect.top) / 2i32)
+    if pt.y < rect.top + vm || pt.y >= rect.bottom - vm {
+        if scroll_line(hwnd, true, pt.y >= rect.bottom - vm) { moved = true }
+    }
+    if moved
+        && icon_accessible(samples_va, 48u64, 1u64, false)
+        && icon_accessible(samples_va, 48u64, 1u64, true)
+        && rd_i32(samples_va) == .Some(next_slot)
+        && rd_u32(samples_va + 36u64 + slot * 4u64) == .Some(time)
+        && read_point(samples_va + 12u64 + slot * 8u64) == .Some(pt) {
+        let _ = wr_u32(samples_va + 4u64, time)
+    }
+    if moved { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn refresh_drag(mut state: Shell32CState) -> Option<ShellDragState> needs { Shell32CHost } {
+    if state.drag is .Some(d) {
+        if !Shell32CHost.drag_is_active(d.token) {
+            state.drag = .None
+            return .None
+        }
+        return .Some(d)
+    }
+    .None
+}
+
+/// `#136` `DAD_SetDragImage`.
+pub fn dad_set_drag_image(mut state: Shell32CState, list_va: u64, offset_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let tid = Shell32CHost.current_tid()
+    let cur = refresh_drag(mut state)
+    if list_va == std.u64.MAX {
+        if offset_va != 0u64 { return WIN32_FALSE }
+        let .Some(d) = cur else { return WIN32_FALSE }
+        if d.owner_tid != tid { return WIN32_FALSE }
+        state.drag = .None
+        return if Shell32CHost.drag_end(d.token) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if list_va == 0u64 || cur.is_some() { return WIN32_FALSE }
+    let hot = if offset_va == 0u64 {
+        ShellPoint {}
+    } else if icon_accessible(offset_va, 8u64, 1u64, false) {
+        read_point(offset_va) ?? ShellPoint {}
+    } else {
+        return WIN32_FALSE
+    }
+    let .Some(token) = Shell32CHost.drag_begin(list_va, 0i32, hot.x, hot.y) else { return WIN32_FALSE }
+    if refresh_drag(mut state).is_some() || !Shell32CHost.drag_is_active(token) {
+        let _ = Shell32CHost.drag_end(token)
+        return WIN32_FALSE
+    }
+    state.drag = .Some(ShellDragState { token, owner_tid: tid, has_target: false, target_hwnd: 0u64 })
+    WIN32_TRUE
+}
+
+/// `#131` `DAD_DragEnterEx`.
+pub fn dad_drag_enter_ex(mut state: Shell32CState, hwnd: u64, start: u64) -> i32 needs { Shell32CHost } {
+    let .Some(d) = refresh_drag(mut state) else { return WIN32_FALSE }
+    if d.owner_tid != Shell32CHost.current_tid() || d.has_target
+        || (hwnd != 0u64 && !Shell32CHost.is_window(hwnd)) {
+        return WIN32_FALSE
+    }
+    let p = unpack_point(start)
+    if !Shell32CHost.drag_update(d.token, 0u32, hwnd, p.x, p.y) { return WIN32_FALSE }
+    d.has_target = true
+    d.target_hwnd = hwnd
+    state.drag = .Some(d)
+    WIN32_TRUE
+}
+
+/// `#130` `DAD_DragEnter`.
+pub fn dad_drag_enter(mut state: Shell32CState, hwnd: u64) -> i32 needs { Shell32CHost } {
+    let .Some(pt) = Shell32CHost.get_cursor_pos() else { return WIN32_FALSE }
+    let local = if hwnd == 0u64 {
+        pt
+    } else {
+        let .Some(r) = Shell32CHost.get_window_rect(hwnd) else { return WIN32_FALSE }
+        let .Some(lx) = checked_sub_i32(pt.x, r.left) else { return WIN32_FALSE }
+        let .Some(ly) = checked_sub_i32(pt.y, r.top) else { return WIN32_FALSE }
+        ShellPoint { x: lx, y: ly }
+    }
+    dad_drag_enter_ex(mut state, hwnd, pack_point(local))
+}
+
+/// `#134` `DAD_DragMove`.
+pub fn dad_drag_move(mut state: Shell32CState, point: u64) -> i32 needs { Shell32CHost } {
+    let .Some(d) = refresh_drag(mut state) else { return WIN32_FALSE }
+    if d.owner_tid != Shell32CHost.current_tid() { return WIN32_FALSE }
+    let p = unpack_point(point)
+    if Shell32CHost.drag_update(d.token, 1u32, 0u64, p.x, p.y) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `#137` `DAD_ShowDragImage`.
+pub fn dad_show_drag_image(mut state: Shell32CState, show: i32) -> i32 needs { Shell32CHost } {
+    let .Some(d) = refresh_drag(mut state) else { return WIN32_FALSE }
+    if d.owner_tid != Shell32CHost.current_tid() || !d.has_target { return WIN32_FALSE }
+    if Shell32CHost.drag_update(d.token, 2u32, 0u64, if show != 0i32 { 1i32 } else { 0i32 }, 0i32) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `#132` `DAD_DragLeave`.
+pub fn dad_drag_leave(mut state: Shell32CState) -> i32 needs { Shell32CHost } {
+    let .Some(d) = refresh_drag(mut state) else { return WIN32_FALSE }
+    if d.owner_tid != Shell32CHost.current_tid() || !d.has_target { return WIN32_FALSE }
+    if !Shell32CHost.drag_update(d.token, 3u32, 0u64, 0i32, 0i32) { return WIN32_FALSE }
+    d.has_target = false
+    d.target_hwnd = 0u64
+    state.drag = .Some(d)
+    WIN32_TRUE
+}
+
+/// `#177` `DAD_SetDragImageFromListView`.
+pub fn dad_set_drag_image_from_list_view(
+    mut state: Shell32CState,
+    hwnd_lv: u64,
+    pt_offset: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if hwnd_lv == 0u64 || !Shell32CHost.is_window(hwnd_lv) { return WIN32_FALSE }
+    let item = Shell32CHost.send_message_w(hwnd_lv, 0x100Cu32, std.u64.MAX, 2u64)
+    if item < 0i64 {
+        item = Shell32CHost.send_message_w(hwnd_lv, 0x100Cu32, std.u64.MAX, 1u64)
+    }
+    if item < 0i64 { return WIN32_FALSE }
+    let orig_va = internal_alloc(mut state, 8u64)
+    let hot_va = internal_alloc(mut state, 8u64)
+    if orig_va == 0u64 || hot_va == 0u64 {
+        internal_free(mut state, orig_va)
+        internal_free(mut state, hot_va)
+        return WIN32_FALSE
+    }
+    let himl = Shell32CHost.send_message_w(hwnd_lv, 0x1021u32, item.cast_unsigned(), orig_va).cast_unsigned()
+    let origin = read_point(orig_va) ?? ShellPoint {}
+    internal_free(mut state, orig_va)
+    if himl == 0u64 {
+        internal_free(mut state, hot_va)
+        return WIN32_FALSE
+    }
+    let req = unpack_point(pt_offset)
+    let _ = write_point(hot_va, ShellPoint { x: wrap_sub_i32(req.x, origin.x), y: wrap_sub_i32(req.y, origin.y) })
+    let ok = dad_set_drag_image(mut state, himl, hot_va)
+    internal_free(mut state, hot_va)
+    Shell32CHost.imagelist_destroy(himl)
+    ok
+}

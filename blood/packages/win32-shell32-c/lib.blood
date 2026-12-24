@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/ submodules (adapted from
+// Wine 12.0-rc2 dlls/shell32 and programs/winevdm).
+// Copyright (C) 1993-2026 the Wine project authors; 1997-1998 Marcus Meissner,
+// 1998-2002 Juergen Schmied, 2003 Alexandre Julliard, 2004 Robert Shearman,
+// 2005 Mike McCormack, 2008 Vincent Povirk for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `Shell32CState` (zero new TLS or process-global slots), lazy
+/// `GuestHeap` management, guest-visible COM vtable / object stub allocation,
+/// internal thunk dispatch (split into `<= 128` arm bands), self-dispatching
+/// COM invocation helpers, and idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_shell32_c
+
+@derive(Default, Eq, Show)
+pub struct ComVtables {
+    pub initialized: bool = false
+    pub enum_items: u64 = 0u64
+    pub item_array: u64 = 0u64
+    pub sl_link_w: u64 = 0u64
+    pub sl_link_a: u64 = 0u64
+    pub sl_data_list: u64 = 0u64
+    pub sl_persist_stream: u64 = 0u64
+    pub sl_persist_file: u64 = 0u64
+    pub def_ext_init: u64 = 0u64
+    pub def_ext_w: u64 = 0u64
+    pub def_ext_a: u64 = 0u64
+    pub file_ext_w: u64 = 0u64
+    pub file_ext_a: u64 = 0u64
+    pub file_pfile: u64 = 0u64
+    pub runnable_task: u64 = 0u64
+}
+
+pub struct PifBlock {
+    pub name: Vec<u8>
+    pub bytes: Vec<u8>
+}
+
+pub struct PifProperties {
+    pub file: str
+    pub blocks: Vec<PifBlock>
+    pub exists: bool
+    pub dirty: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaitEntry {
+    pub event_id: u64
+    pub cancel_id: u64
+    pub handle: u64
+    pub ref_count: u32
+}
+
+pub struct PropSheetArray {
+    pub extensions: Vec<u64>
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PropSheetCall {
+    pub callback: u64
+    pub parameter: u64
+    pub is_replace: bool
+    pub claimed: bool
+    pub accepted: u32
+}
+
+pub struct ItemArrayObj {
+    pub refs: u32
+    pub items: Vec<u64>
+}
+
+pub struct EnumItemsObj {
+    pub refs: u32
+    pub items: Vec<u64>
+    pub position: u64
+}
+
+pub struct ShellLinkData {
+    pub dirty: bool
+    pub revision: u64
+    pub flags: u32
+    pub file_attributes: u32
+    pub times: [u8; 24]
+    pub file_size: u32
+    pub icon_index: i32
+    pub show_cmd: i32
+    pub hotkey: u16
+    pub idlist: Option<Vec<u8>>
+    pub link_info: Option<Vec<u8>>
+    pub description: Option<str>
+    pub relative_path: Option<str>
+    pub working_dir: Option<str>
+    pub arguments: Option<str>
+    pub icon_location: Option<str>
+    pub path: Option<str>
+    pub cur_file: Option<str>
+    pub extra_blocks: Vec<Vec<u8>>
+}
+
+pub struct ShellLinkObj {
+    pub refs: u32
+    pub active_ops: u64
+    pub live: bool
+    pub data: ShellLinkData
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct IconPair {
+    pub large: u64 = 0u64
+    pub small: u64 = 0u64
+    pub refs: u32 = 1u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct IconLocationEntry {
+    pub index: i32
+}
+
+pub struct DefaultExtractRequest {
+    pub name: str
+    pub index: i32
+    pub size: u32
+    pub want_large: bool
+    pub want_small: bool
+    pub list_id: u32
+}
+
+pub struct DefaultExtractObj {
+    pub refs: u32
+    pub flags: u32
+    pub loc0: Option<(str, i32)>
+    pub loc1: Option<(str, i32)>
+    pub loc2: Option<(str, i32)>
+    pub loc3: Option<(str, i32)>
+    pub cache: Option<DefaultExtractRequest>
+    pub generation: u64
+}
+
+pub enum FileIconSource {
+    File { pub path: str, pub directory: bool }
+    Shell(i32)
+}
+
+pub struct FileExtractObj {
+    pub refs: u32
+    pub source: FileIconSource
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct IconStyle {
+    pub document: bool = false
+    pub shield: bool = false
+}
+
+pub struct CacheKey {
+    pub path: str
+    pub index: i32
+    pub style: IconStyle
+    pub shortcut: bool
+}
+
+pub enum ExtractedIdentity {
+    Item(Vec<u8>)
+    Handler { pub class_id: [u8; 16], pub file: str, pub request: u32 }
+}
+
+pub enum ExtractedToken {
+    File(str)
+    Opaque { pub wide: bool, pub raw: Vec<u16> }
+}
+
+pub enum ImageEntry {
+    File(CacheKey)
+    Metadata(CacheKey)
+    Overlay(u8)
+    Handler(CacheKey)
+    Extracted {
+        pub identity: ExtractedIdentity
+        pub token: ExtractedToken
+        pub index: i32
+        pub style: IconStyle
+        pub shortcut: bool
+    }
+}
+
+pub struct OverlayProvider {
+    pub id: u64
+    pub class_id: [u8; 16]
+    pub object: u64
+    pub key: CacheKey
+    pub priority: i32
+    pub slot: i32
+    pub cell: i32
+}
+
+pub struct ShellImagesState {
+    pub handles: [u64; 5]
+    pub entries: Vec<ImageEntry>
+    pub providers: Vec<OverlayProvider>
+    pub pending: bool
+    pub scanning: bool
+    pub epoch: u64
+    pub published: bool
+}
+
+pub struct IconTaskObj {
+    pub refs: u32
+    pub pidl: Vec<u8>
+    pub extractor: u64
+    pub wide: bool
+    pub shortcut: bool
+    pub flags: u32
+    pub separate: bool
+    pub callback: u64
+    pub data: u64
+    pub hint: u64
+    pub phase: u32
+    pub worker_tid: Option<u32>
+    pub notifying: bool
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ShellDragState {
+    pub token: u64 = 0u64
+    pub owner_tid: u32 = 0u32
+    pub has_target: bool = false
+    pub target_hwnd: u64 = 0u64
+}
+
+pub enum PromptKind {
+    Notice { pub icon: u64 }
+    Run { pub owner: u64, pub directory: Option<str>, pub icon: u64, pub flags: u32, pub active: bool }
+}
+
+pub struct ActivePrompt {
+    pub token: u64
+    pub hwnd: u64
+    pub kind: PromptKind
+}
+
+pub struct PickerState {
+    pub token: u64
+    pub hwnd: u64
+    pub file: str
+    pub first: u64
+    pub count: u64
+    pub icons: [u64; 12]
+    pub selection: Option<u64>
+    pub result: Option<(str, i32)>
+    pub initial: i32
+    pub capacity: u64
+    pub require_native: bool
+    pub busy: bool
+}
+
+/// Complete owned runtime state for `win32_shell32_c` (`new()` is zero-alloc
+/// and infallible; call `destroy()` or `destroy_with_host()` on teardown).
+pub struct Shell32CState {
+    pub destroyed: bool
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub vtables: ComVtables
+    pub dde_service_by_tid: Map<u32, u32>
+    pub dde_changing_tids: Set<u32>
+    pub netaddr_class_id: Option<u64>
+    pub pif_next_id: u32
+    pub pif_open: Map<u64, PifProperties>
+    pub open_files: Map<str, WaitEntry>
+    pub psxa_next_id: u32
+    pub psxa_arrays: Map<u64, PropSheetArray>
+    pub psxa_calls: Map<u64, PropSheetCall>
+    pub cpl_depth_by_tid: Map<u32, u32>
+    pub item_arrays: Map<u64, ItemArrayObj>
+    pub enum_items: Map<u64, EnumItemsObj>
+    pub shell_links: Map<u64, ShellLinkObj>
+    pub retired_shell_links: Map<u64, ShellLinkObj>
+    pub icon_lists_next: u32
+    pub icon_lists: Map<u32, IconPair>
+    pub default_extractors: Map<u64, DefaultExtractObj>
+    pub file_extractors: Map<u64, FileExtractObj>
+    pub icon_tasks: Map<u64, IconTaskObj>
+    pub images: Option<ShellImagesState>
+    pub next_overlay_provider_id: u64
+    pub in_handler_tids: Set<u32>
+    pub in_update_tids: Set<u32>
+    pub in_membership_tids: Set<u32>
+    pub drag: Option<ShellDragState>
+    pub next_prompt_token: u64
+    pub active_prompts: Vec<ActivePrompt>
+    pub next_picker_token: u64
+    pub active_pickers: Vec<PickerState>
+}
+
+pub fn Shell32CState.new() -> Shell32CState {
+    Shell32CState {
+        destroyed: false
+        heap: .None
+        vtables: ComVtables {}
+        dde_service_by_tid: Map.new()
+        dde_changing_tids: Set.new()
+        netaddr_class_id: .None
+        pif_next_id: 1u32
+        pif_open: Map.new()
+        open_files: Map.new()
+        psxa_next_id: 1u32
+        psxa_arrays: Map.new()
+        psxa_calls: Map.new()
+        cpl_depth_by_tid: Map.new()
+        item_arrays: Map.new()
+        enum_items: Map.new()
+        shell_links: Map.new()
+        retired_shell_links: Map.new()
+        icon_lists_next: 1u32
+        icon_lists: Map.new()
+        default_extractors: Map.new()
+        file_extractors: Map.new()
+        icon_tasks: Map.new()
+        images: .None
+        next_overlay_provider_id: 1u64
+        in_handler_tids: Set.new()
+        in_update_tids: Set.new()
+        in_membership_tids: Set.new()
+        drag: .None
+        next_prompt_token: 1u64
+        active_prompts: []
+        next_picker_token: 1u64
+        active_pickers: []
+    }
+}
+
+/// Idempotent teardown without invoking external host callbacks.
+pub fn Shell32CState.destroy(mut state: Shell32CState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.vtables = ComVtables {}
+    state.dde_service_by_tid.clear()
+    state.dde_changing_tids.clear()
+    state.netaddr_class_id = .None
+    state.pif_open.clear()
+    state.open_files.clear()
+    state.psxa_arrays.clear()
+    state.psxa_calls.clear()
+    state.cpl_depth_by_tid.clear()
+    state.item_arrays.clear()
+    state.enum_items.clear()
+    state.shell_links.clear()
+    state.retired_shell_links.clear()
+    state.icon_lists.clear()
+    state.default_extractors.clear()
+    state.file_extractors.clear()
+    state.icon_tasks.clear()
+    state.images = .None
+    state.in_handler_tids.clear()
+    state.in_update_tids.clear()
+    state.in_membership_tids.clear()
+    state.drag = .None
+    state.active_prompts.clear()
+    state.active_pickers.clear()
+    state.destroyed = true
+}
+
+/// Idempotent teardown that also releases host-owned DDE instances, event
+/// handles, icon pairs, and system image lists before freeing the `GuestHeap`.
+pub fn Shell32CState.destroy_with_host(mut state: Shell32CState) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if state.destroyed { return }
+    let dde_ids: Vec<u32> = []
+    for k in state.dde_service_by_tid.keys_view() {
+        if state.dde_service_by_tid.get_cloned(k) is .Some(id) { dde_ids.push(id) }
+    }
+    state.dde_service_by_tid.clear()
+    for id in dde_ids {
+        let _ = Shell32CHost.dde_uninit(id)
+    }
+    let wait_keys: Vec<str> = []
+    for k in state.open_files.keys_view() { wait_keys.push(k.clone()) }
+    for k in wait_keys {
+        if state.open_files.remove(k) is .Some(entry) {
+            Shell32CHost.set_event_by_id(entry.cancel_id)
+            if Shell32CHost.event_object_id(entry.handle) == .Some(entry.event_id) {
+                Shell32CHost.close_handle(entry.handle)
+            }
+        }
+    }
+    let il_keys: Vec<u32> = []
+    for k in state.icon_lists.keys_view() { il_keys.push(k) }
+    for k in il_keys {
+        if state.icon_lists.remove(k) is .Some(pair) {
+            if pair.large != 0u64 { Shell32CHost.destroy_icon(pair.large) }
+            if pair.small != 0u64 { Shell32CHost.destroy_icon(pair.small) }
+        }
+    }
+    if std.mem.take(mut state.images) is .Some(imgs) {
+        for i in 0u64..5u64 {
+            if imgs.handles[i] != 0u64 { Shell32CHost.imagelist_destroy(imgs.handles[i]) }
+        }
+    }
+    if state.drag is .Some(d) {
+        let _ = Shell32CHost.drag_end(d.token)
+        state.drag = .None
+    }
+    state.destroy()
+}
+
+/// `win32_shell32_c` exposes zero `DataPtr` exports.
+pub fn data_exports(_state: Shell32CState) -> Vec<Shell32CDataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Internal GuestHeap, scratch allocation, and COM vtable setup
+// ---------------------------------------------------------------------------
+
+pub fn is_com_vtable_va(va: u64) -> bool {
+    va >= COM_VTABLE_BASE
+        && va < COM_VTABLE_END
+        && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+pub fn vtable_token(slot: u64) -> u64 {
+    COM_VTABLE_BASE + slot * DISPATCH_STRIDE
+}
+
+priv fn ensure_heap(mut state: Shell32CState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.heap.is_some() { return true }
+    let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return false }
+    state.heap = .Some(move h)
+    true
+}
+
+pub fn internal_alloc(mut state: Shell32CState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_heap(mut state) { return 0u64 }
+    let .Some(h) = std.mem.take(mut state.heap) else { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let res = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)
+    state.heap = .Some(move h)
+    match res {
+        .Ok(va) => va
+        .Err(_) => 0u64
+    }
+}
+
+pub fn internal_free(mut state: Shell32CState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let .Some(h) = std.mem.take(mut state.heap) else { return }
+    let _ = (try h.free(va)).is_ok()
+    state.heap = .Some(move h)
+}
+
+pub fn alloc_cotask_bytes(mut _state: Shell32CState, data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let va = Shell32CHost.cotask_alloc(data.len())
+    if va == 0u64 { return 0u64 }
+    if !write_bytes_slice(va, data) {
+        Shell32CHost.cotask_free(va)
+        return 0u64
+    }
+    va
+}
+
+pub fn alloc_cotask_wide(s: str) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let raw = str_to_utf16le_z(s)
+    let va = Shell32CHost.cotask_alloc(raw.len())
+    if va == 0u64 { return 0u64 }
+    if !write_bytes_slice(va, raw) {
+        Shell32CHost.cotask_free(va)
+        return 0u64
+    }
+    va
+}
+
+pub fn alloc_scratch_wide(mut state: Shell32CState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = str_to_utf16le_z(s)
+    let va = internal_alloc(mut state, raw.len())
+    if va != 0u64 {
+        let _ = write_bytes_slice(va, raw)
+    }
+    va
+}
+
+pub fn alloc_scratch_bytes(mut state: Shell32CState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = internal_alloc(mut state, data.len())
+    if va != 0u64 {
+        let _ = write_bytes_slice(va, data)
+    }
+    va
+}
+
+pub fn alloc_scratch_guid(mut state: Shell32CState, g: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = internal_alloc(mut state, 16u64)
+    if va != 0u64 {
+        let _ = write_guid(va, g)
+    }
+    va
+}
+
+priv fn alloc_vtable(mut state: Shell32CState, base_slot: u64, count: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = internal_alloc(mut state, count * 8u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        let _ = wr_u64(p + i * 8u64, vtable_token(base_slot + i))
+    }
+    p
+}
+
+pub fn ensure_vtables(mut state: Shell32CState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let v_ei = alloc_vtable(mut state, VT_ENUM_ITEMS_BASE, 7u64)
+    let v_ia = alloc_vtable(mut state, VT_ITEM_ARRAY_BASE, 10u64)
+    let v_sw = alloc_vtable(mut state, VT_SL_LINK_W_BASE, 21u64)
+    let v_sa = alloc_vtable(mut state, VT_SL_LINK_A_BASE, 21u64)
+    let v_sd = alloc_vtable(mut state, VT_SL_DATALIST_BASE, 8u64)
+    let v_ps = alloc_vtable(mut state, VT_SL_PSTREAM_BASE, 8u64)
+    let v_pf = alloc_vtable(mut state, VT_SL_PFILE_BASE, 9u64)
+    let v_di = alloc_vtable(mut state, VT_DEF_INIT_BASE, 9u64)
+    let v_dw = alloc_vtable(mut state, VT_DEF_EXT_W_BASE, 5u64)
+    let v_da = alloc_vtable(mut state, VT_DEF_EXT_A_BASE, 5u64)
+    let v_fw = alloc_vtable(mut state, VT_FILE_EXT_W_BASE, 5u64)
+    let v_fa = alloc_vtable(mut state, VT_FILE_EXT_A_BASE, 5u64)
+    let v_fp = alloc_vtable(mut state, VT_FILE_PFILE_BASE, 9u64)
+    let v_rt = alloc_vtable(mut state, VT_RUNNABLE_BASE, 8u64)
+    if v_ei == 0u64 || v_ia == 0u64 || v_sw == 0u64 || v_sa == 0u64 || v_sd == 0u64
+        || v_ps == 0u64 || v_pf == 0u64 || v_di == 0u64 || v_dw == 0u64 || v_da == 0u64
+        || v_fw == 0u64 || v_fa == 0u64 || v_fp == 0u64 || v_rt == 0u64 {
+        return false
+    }
+    state.vtables = ComVtables {
+        initialized: true
+        enum_items: v_ei
+        item_array: v_ia
+        sl_link_w: v_sw
+        sl_link_a: v_sa
+        sl_data_list: v_sd
+        sl_persist_stream: v_ps
+        sl_persist_file: v_pf
+        def_ext_init: v_di
+        def_ext_w: v_dw
+        def_ext_a: v_da
+        file_ext_w: v_fw
+        file_ext_a: v_fa
+        file_pfile: v_fp
+        runnable_task: v_rt
+    }
+    true
+}
+
+/// Read COM vtable slot `slot` of `obj_va`, returning `fn_va` iff readable and
+/// either an internal `win32_shell32_c` thunk or host-validated callable.
+pub fn com_read_method(state: Shell32CState, obj_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if obj_va <= 0xFFFFu64 { return .None }
+    let is_ours = is_owned_com_iface(state, obj_va)
+    if !is_ours && !accessible(obj_va, 1u64, 8u64, false) { return .None }
+    let .Some(vtbl) = rd_u64(obj_va) else { return .None }
+    if vtbl <= 0xFFFFu64 { return .None }
+    let .Some(need) = checked_mul64(slot + 1u64, 8u64) else { return .None }
+    if !is_ours && !accessible(vtbl, need, 1u64, false) { return .None }
+    let .Some(fn_va) = rd_u64(vtbl + slot * 8u64) else { return .None }
+    if is_com_vtable_va(fn_va) || is_fn_callable(fn_va) {
+        .Some(fn_va)
+    } else {
+        .None
+    }
+}
+
+pub fn is_fn_callable(fn_va: u64) -> bool needs { Shell32CHost } {
+    if is_com_vtable_va(fn_va) { return true }
+    fn_va > 0xFFFFu64 && Shell32CHost.is_callable(fn_va)
+}
+
+pub fn is_owned_com_iface(state: Shell32CState, va: u64) -> bool {
+    if va == 0u64 { return false }
+    if state.item_arrays.contains(va) || state.enum_items.contains(va)
+        || state.icon_tasks.contains(va) {
+        return true
+    }
+    if state.shell_links.contains(va) || state.shell_links.contains(sat_sub64(va, 8u64))
+        || state.shell_links.contains(sat_sub64(va, 16u64))
+        || state.shell_links.contains(sat_sub64(va, 24u64))
+        || state.shell_links.contains(sat_sub64(va, 32u64)) {
+        return true
+    }
+    if state.default_extractors.contains(va)
+        || state.default_extractors.contains(sat_sub64(va, 8u64))
+        || state.default_extractors.contains(sat_sub64(va, 16u64)) {
+        return true
+    }
+    state.file_extractors.contains(va)
+        || state.file_extractors.contains(sat_sub64(va, 8u64))
+        || state.file_extractors.contains(sat_sub64(va, 16u64))
+}
+
+/// Invoke `fn_va` with up to 7 Win64 integer/pointer args, self-dispatching
+/// directly when `fn_va` lies inside `COM_VTABLE_BASE..COM_VTABLE_END`.
+pub fn invoke_fn7(
+    mut state: Shell32CState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if is_com_vtable_va(fn_va) {
+        let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable_direct(mut state, slot, a0, a1, a2, a3, a4, a5, a6))
+    }
+    Shell32CHost.call_guest(fn_va, a0, a1, a2, a3, a4, a5, a6)
+}
+
+pub fn com_call_slot(
+    mut state: Shell32CState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(fn_va) = com_read_method(state, obj_va, slot) else { return .None }
+    invoke_fn7(mut state, fn_va, obj_va, a1, a2, a3, 0u64, 0u64, 0u64)
+}
+
+pub fn com_call_slot6(
+    mut state: Shell32CState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(fn_va) = com_read_method(state, obj_va, slot) else { return .None }
+    invoke_fn7(mut state, fn_va, obj_va, a1, a2, a3, a4, a5, a6)
+}
+
+pub fn com_add_ref_ptr(mut state: Shell32CState, obj_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if com_read_method(state, obj_va, 2u64).is_none() { return false }
+    let .Some(fn_va) = com_read_method(state, obj_va, 1u64) else { return false }
+    invoke_fn7(mut state, fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+pub fn com_release_ptr(mut state: Shell32CState, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if obj_va == 0u64 { return }
+    if com_read_method(state, obj_va, 2u64) is .Some(fn_va) {
+        let _ = invoke_fn7(mut state, fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+pub fn com_qi_ptr(
+    mut state: Shell32CState,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(qi_fn) = com_read_method(state, obj_va, 0u64) else { return .Err(E_FAIL) }
+    let iid_va = alloc_scratch_guid(mut state, iid)
+    let out_va = internal_alloc(mut state, 8u64)
+    if iid_va == 0u64 || out_va == 0u64 {
+        internal_free(mut state, iid_va)
+        internal_free(mut state, out_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = invoke_fn7(mut state, qi_fn, obj_va, iid_va, out_va, 0u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64(out_va) ?? 0u64
+    internal_free(mut state, iid_va)
+    internal_free(mut state, out_va)
+    let .Some(ret) = res else { return .Err(E_FAIL) }
+    let hr = low_u32(ret).cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if raw == 0u64 || com_read_method(state, raw, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+    .Ok(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable / callback thunk dispatcher (split <= 128 arms each)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vt_band_0(
+    mut state: Shell32CState,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if slot < 7u64 { return dispatch_enum_items_slot(mut state, slot, a0, a1, a2, a3) }
+    if slot < 17u64 { return dispatch_item_array_slot(mut state, slot - 7u64, a0, a1, a2, a3, a4) }
+    if slot < 38u64 { return dispatch_sl_link_slot(mut state, 0u8, slot - 17u64, a0, a1, a2, a3, a4) }
+    if slot < 59u64 { return dispatch_sl_link_slot(mut state, 1u8, slot - 38u64, a0, a1, a2, a3, a4) }
+    if slot < 67u64 { return dispatch_sl_datalist_slot(mut state, slot - 59u64, a0, a1, a2) }
+    dispatch_sl_pstream_slot(mut state, slot - 67u64, a0, a1, a2)
+}
+
+priv fn dispatch_vt_band_1(
+    mut state: Shell32CState,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if slot < 84u64 { return dispatch_sl_pfile_slot(mut state, slot - 75u64, a0, a1, a2) }
+    if slot < 93u64 { return dispatch_def_init_slot(mut state, slot - 84u64, a0, a1, a2) }
+    if slot < 98u64 { return dispatch_def_extract_slot(mut state, true, slot - 93u64, a0, a1, a2, a3, a4, a5) }
+    if slot < 103u64 { return dispatch_def_extract_slot(mut state, false, slot - 98u64, a0, a1, a2, a3, a4, a5) }
+    if slot < 108u64 { return dispatch_file_extract_slot(mut state, true, slot - 103u64, a0, a1, a2, a3, a4, a5) }
+    if slot < 113u64 { return dispatch_file_extract_slot(mut state, false, slot - 108u64, a0, a1, a2, a3, a4, a5) }
+    if slot < 122u64 { return dispatch_file_pfile_slot(mut state, slot - 113u64, a0, a1, a2) }
+    if slot < 130u64 { return dispatch_runnable_task_slot(mut state, slot - 122u64, a0, a1, a2) }
+    match slot {
+        130u64 => i64_to_u64(network_wndproc(a0, low_u32(a1), a2, u64_to_i64(a3)))
+        131u64 => i32_to_u64(propsheet_relay(mut state, a0, a1))
+        132u64 => i32_to_u64(add_printer_prop_sheet_page(a0, a1))
+        133u64 => i64_to_u64(prompt_dialog_proc(mut state, a0, low_u32(a1), a2, u64_to_i64(a3)))
+        134u64 => i64_to_u64(picker_dialog_proc(mut state, a0, low_u32(a1), a2, u64_to_i64(a3)))
+        135u64 => dde_service_callback(low_u32(a0), low_u32(a1), a3, a4)
+        _ => 0u64
+    }
+}
+
+pub fn dispatch_com_vtable_direct(
+    mut state: Shell32CState,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    _a6: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if state.destroyed { return 0u64 }
+    if slot < 75u64 {
+        dispatch_vt_band_0(mut state, slot, a0, a1, a2, a3, a4)
+    } else {
+        dispatch_vt_band_1(mut state, slot, a0, a1, a2, a3, a4, a5)
+    }
+}
+
+pub fn dispatch_com_vtable(
+    mut state: Shell32CState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    dispatch_com_vtable_direct(
+        mut state,
+        slot,
+        a.rcx,
+        a.rdx,
+        a.r8,
+        a.r9,
+        a.arg(4u64),
+        a.arg(5u64),
+        a.arg(6u64),
+    )
+}

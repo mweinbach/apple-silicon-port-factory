@@ -1,0 +1,1073 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_icons.rs and
+// crates/win32-rt/src/misc/shell32/wine_icons/default.rs (adapted from
+// Wine 12.0-rc2 dlls/shell32/{iconcache,folders,shellord}.c and shobjidl.idl).
+// Copyright (C) 1997-1998 Marcus Meissner, 1998-2000 Juergen Schmied,
+// 2003 Alexandre Julliard, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `FreeIconList`, `SHCreateDefaultExtractIcon` (helper, `windows_storage.dll`
+/// only), `SHCreateFileExtractIconW` (`#743`), `pidl_extractor`,
+/// `SHMapPIDLToSystemImageListIndex` (`#77`), `SHMapIDListToImageListIndexAsync`
+/// (`#148`) + `IRunnableTask`, icon overlay discovery/query, and `DAD_*`
+/// drag-and-drop image exports.
+namespace win32_shell32_c
+
+priv const DEF_OUTPUT_FLAGS: u32 = GIL_SIMULATEDOC
+    | GIL_PERINSTANCE
+    | GIL_PERCLASS
+    | GIL_NOTFILENAME
+    | GIL_DONTCACHE
+    | GIL_SHIELD
+    | GIL_FORCENOSHIELD
+
+priv const TASK_IDLE: u32 = 0u32
+priv const TASK_RUNNING: u32 = 1u32
+priv const TASK_SUSPENDED: u32 = 2u32
+priv const TASK_PENDING: u32 = 3u32
+priv const TASK_FINISHED: u32 = 4u32
+
+
+// ---------------------------------------------------------------------------
+// FreeIconList & SHCreateDefaultExtractIcon
+// ---------------------------------------------------------------------------
+
+priv fn icon_list_insert(mut state: Shell32CState, large: u64, small: u64) -> Option<u32> {
+    if state.icon_lists_next == 0u32 { return .None }
+    let id = state.icon_lists_next
+    state.icon_lists_next = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
+    state.icon_lists.insert(id, IconPair { large, small, refs: 1u32 })
+    .Some(id)
+}
+
+priv fn icon_list_release(mut state: Shell32CState, id: u32) -> bool needs { Shell32CHost } {
+    let .Some(pair) = state.icon_lists.remove(id) else { return false }
+    if pair.large != 0u64 { Shell32CHost.destroy_icon(pair.large) }
+    if pair.small != 0u64 { Shell32CHost.destroy_icon(pair.small) }
+    true
+}
+
+pub fn free_icon_list(mut state: Shell32CState, handle: u32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if handle != 0u32 && !icon_list_release(mut state, handle) {
+        set_last_error(ERR_INVALID_HANDLE)
+    }
+}
+
+priv fn def_invalidate(mut state: Shell32CState, mut obj: DefaultExtractObj) needs { Shell32CHost } {
+    obj.generation = wrap_add64(obj.generation, 1u64)
+    if std.mem.take(mut obj.cache) is .Some(req) {
+        let _ = icon_list_release(mut state, req.list_id)
+    }
+}
+
+priv fn def_selected(obj: DefaultExtractObj, flags: u32) -> Option<(str, i32)> {
+    let chosen: Option<(str, i32)> = if (flags & GIL_DEFAULTICON) != 0u32 {
+        match obj.loc3 {
+            .Some((s, i)) => .Some((s.clone(), i))
+            .None => .None
+        }
+    } else if (flags & GIL_FORSHORTCUT) != 0u32 {
+        match obj.loc2 {
+            .Some((s, i)) => .Some((s.clone(), i))
+            .None => .None
+        }
+    } else if (flags & GIL_OPENICON) != 0u32 {
+        match obj.loc1 {
+            .Some((s, i)) => .Some((s.clone(), i))
+            .None => .None
+        }
+    } else {
+        match obj.loc0 {
+            .Some((s, i)) => .Some((s.clone(), i))
+            .None => .None
+        }
+    }
+    if chosen.is_some() { return move chosen }
+    if obj.loc0 is .Some((s, i)) { return .Some((s.clone(), i)) }
+    if obj.loc3 is .Some((s, i)) { return .Some((s.clone(), i)) }
+    .None
+}
+
+priv fn def_owner(iface: u64, off: u64) -> Option<u64> {
+    if iface == 0u64 { .None } else { checked_sub64(iface, off) }
+}
+
+priv fn def_qi(
+    mut state: Shell32CState,
+    iface: u64,
+    off: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let .Some(base) = def_owner(iface, off) else { return E_POINTER }
+    if !icon_accessible(iid_va, 16u64, 1u64, false) { return E_POINTER }
+    let .Some(iid) = read_guid(iid_va) else { return E_POINTER }
+    let target: Option<u64> = if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IDEFAULT_EXTRACT_ICON_INIT) {
+        .Some(base)
+    } else if guid_eq(iid, IID_IEXTRACT_ICON_W) {
+        .Some(base + 8u64)
+    } else if guid_eq(iid, IID_IEXTRACT_ICON_A) {
+        .Some(base + 16u64)
+    } else {
+        .None
+    }
+    let .Some(t) = target else { return E_NOINTERFACE }
+    let .Some(obj) = state.default_extractors.remove(base) else { return E_POINTER }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.default_extractors.insert(base, move obj)
+    let _ = wr_u64(out_va, t)
+    S_OK
+}
+
+priv fn def_add_ref(mut state: Shell32CState, iface: u64, off: u64) -> u32 {
+    let .Some(base) = def_owner(iface, off) else { return 0u32 }
+    let .Some(obj) = state.default_extractors.remove(base) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.default_extractors.insert(base, move obj)
+    r
+}
+
+priv fn def_release(mut state: Shell32CState, iface: u64, off: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = def_owner(iface, off) else { return 0u32 }
+    let .Some(obj) = state.default_extractors.remove(base) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        def_invalidate(mut state, mut obj)
+        internal_free(mut state, base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.default_extractors.insert(base, move obj)
+    r
+}
+
+priv fn def_assign(mut state: Shell32CState, base: u64, kind: u8, move name: str, index: i32) -> i32 needs {
+    Shell32CHost
+} {
+    if name.is_empty() { return E_INVALIDARG }
+    let .Some(obj) = state.default_extractors.remove(base) else { return E_POINTER }
+    match kind {
+        0u8 => obj.loc0 = .Some((move name, index))
+        1u8 => obj.loc1 = .Some((move name, index))
+        2u8 => obj.loc2 = .Some((move name, index))
+        _ => obj.loc3 = .Some((move name, index))
+    }
+    def_invalidate(mut state, mut obj)
+    state.default_extractors.insert(base, move obj)
+    S_OK
+}
+
+pub fn dispatch_def_init_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => i32_to_u64(def_qi(mut state, this, 0u64, a1, a2))
+        1u64 => def_add_ref(mut state, this, 0u64).to_u64()
+        2u64 => def_release(mut state, this, 0u64).to_u64()
+        3u64 => {
+            let val = low_u32(a1)
+            if (val & (DEF_OUTPUT_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32
+                || ((val & GIL_PERCLASS) != 0u32 && (val & GIL_PERINSTANCE) != 0u32)
+                || ((val & GIL_SHIELD) != 0u32 && (val & GIL_FORCENOSHIELD) != 0u32) {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            let .Some(obj) = state.default_extractors.remove(this) else { return i32_to_u64(E_POINTER) }
+            obj.flags = val
+            def_invalidate(mut state, mut obj)
+            state.default_extractors.insert(this, move obj)
+            i32_to_u64(S_OK)
+        }
+        4u64 => {
+            if a1 == 0u64 { return i32_to_u64(E_INVALIDARG) }
+            let .Some(val) = icon_registry_text(a1, "DefaultIcon", "") else {
+                return i32_to_u64(hresult_from_win32(ERR_FILE_NOT_FOUND))
+            }
+            let .Some((name, idx)) = split_icon_location(val) else { return i32_to_u64(E_INVALIDARG) }
+            i32_to_u64(def_assign(mut state, this, 0u8, move name, idx))
+        }
+        5u64 | 6u64 | 7u64 | 8u64 => {
+            let .Some(name) = read_icon_path(a1, true, 32_768u64) else { return i32_to_u64(E_INVALIDARG) }
+            i32_to_u64(def_assign(mut state, this, (slot - 5u64).to_u8(), move name, low_u32(a2).cast_signed()))
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+priv fn def_extract_copies(pair: IconPair, large_va: u64, small_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let first: u64 = 0u64
+    let second: u64 = 0u64
+    if large_va != 0u64 {
+        first = Shell32CHost.copy_icon(pair.large)
+        if first == 0u64 { return E_FAIL }
+    }
+    if small_va != 0u64 {
+        second = Shell32CHost.copy_icon(pair.small)
+        if second == 0u64 {
+            if first != 0u64 { Shell32CHost.destroy_icon(first) }
+            return E_FAIL
+        }
+    }
+    if large_va != 0u64 { let _ = wr_u64(large_va, first) }
+    if small_va != 0u64 { let _ = wr_u64(small_va, second) }
+    S_OK
+}
+
+priv fn def_extract(
+    mut state: Shell32CState,
+    base: u64,
+    wide: bool,
+    file_va: u64,
+    index: i32,
+    large_va: u64,
+    small_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if (large_va == 0u64 && small_va == 0u64) || !separate_icon_outputs(large_va, small_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let .Some(name) = read_icon_path(file_va, wide, 32_768u64) else { return E_INVALIDARG }
+    if name.is_empty() { return E_INVALIDARG }
+    let want_l = large_va != 0u64
+    let want_s = small_va != 0u64
+    let .Some(obj) = state.default_extractors.remove(base) else { return E_POINTER }
+    let gen = obj.generation
+    let flags = obj.flags
+    let cached_pair: Option<IconPair> = if obj.cache is .Some(c) {
+        if c.name == name && c.index == index && c.size == size
+            && c.want_large == want_l && c.want_small == want_s {
+            state.icon_lists.get_cloned(c.list_id)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    state.default_extractors.insert(base, move obj)
+    if cached_pair is .Some(pair) {
+        return def_extract_copies(pair, large_va, small_va)
+    }
+    let cacheable = (flags & GIL_DONTCACHE) == 0u32 && ascii_eq_ignore_case(name, SHELL_DLL_PATH)
+    if !cacheable {
+        return sh_def_extract_icon_str(name, index, flags, large_va, small_va, size)
+    }
+    let l_va = if want_l { internal_alloc(mut state, 8u64) } else { 0u64 }
+    let s_va = if want_s { internal_alloc(mut state, 8u64) } else { 0u64 }
+    if (want_l && l_va == 0u64) || (want_s && s_va == 0u64) {
+        internal_free(mut state, l_va)
+        internal_free(mut state, s_va)
+        return E_OUTOFMEMORY
+    }
+    let hr = sh_def_extract_icon_str(name, index, flags, l_va, s_va, size)
+    let lh = if want_l { rd_u64(l_va) ?? 0u64 } else { 0u64 }
+    let sh = if want_s { rd_u64(s_va) ?? 0u64 } else { 0u64 }
+    internal_free(mut state, l_va)
+    internal_free(mut state, s_va)
+    if hr != S_OK {
+        if lh != 0u64 { Shell32CHost.destroy_icon(lh) }
+        if sh != 0u64 { Shell32CHost.destroy_icon(sh) }
+        return hr
+    }
+    let .Some(list_id) = icon_list_insert(mut state, lh, sh) else {
+        if lh != 0u64 { Shell32CHost.destroy_icon(lh) }
+        if sh != 0u64 { Shell32CHost.destroy_icon(sh) }
+        return E_OUTOFMEMORY
+    }
+    let pair = IconPair { large: lh, small: sh, refs: 1u32 }
+    let stored = false
+    if state.default_extractors.remove(base) is .Some(o2) {
+        if o2.generation == gen {
+            if std.mem.take(mut o2.cache) is .Some(old) {
+                let _ = icon_list_release(mut state, old.list_id)
+            }
+            o2.cache = .Some(DefaultExtractRequest {
+                name: name.clone()
+                index
+                size
+                want_large: want_l
+                want_small: want_s
+                list_id
+            })
+            stored = true
+        }
+        state.default_extractors.insert(base, move o2)
+    }
+    let out_hr = def_extract_copies(pair, large_va, small_va)
+    if !stored {
+        let _ = icon_list_release(mut state, list_id)
+    }
+    out_hr
+}
+
+pub fn dispatch_def_extract_slot(
+    mut state: Shell32CState,
+    wide: bool,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let off = if wide { 8u64 } else { 16u64 }
+    match slot {
+        0u64 => i32_to_u64(def_qi(mut state, this, off, a1, a2))
+        1u64 => def_add_ref(mut state, this, off).to_u64()
+        2u64 => def_release(mut state, this, off).to_u64()
+        3u64 => {
+            let .Some(base) = def_owner(this, off) else { return i32_to_u64(E_POINTER) }
+            if a2 == 0u64 || !icon_accessible(a4, 1u64, 4u64, true) || !optional_icon_out(a5, 4u64) {
+                return i32_to_u64(E_POINTER)
+            }
+            let .Some(obj) = state.default_extractors.remove(base) else { return i32_to_u64(E_POINTER) }
+            let sel = def_selected(obj, low_u32(a1))
+            let oflags = obj.flags
+            state.default_extractors.insert(base, move obj)
+            let .Some((path, id)) = sel else { return i32_to_u64(S_FALSE) }
+            let cap = low_u32(a3).to_u64()
+            let bytes = icon_path_bytes(path, wide)
+            if bytes > cap * (if wide { 2u64 } else { 1u64 }) {
+                return i32_to_u64(hresult_from_win32(ERR_INSUFFICIENT_BUFFER))
+            }
+            if ranges_overlap(a2, bytes, a4, 4u64)
+                || ranges_overlap(a2, bytes, a5, 4u64)
+                || ranges_overlap(a4, 4u64, a5, 4u64) {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            if !write_icon_path(a2, wide, cap, path) { return i32_to_u64(E_POINTER) }
+            let _ = wr_i32(a4, id)
+            if a5 != 0u64 { let _ = wr_u32(a5, oflags) }
+            i32_to_u64(S_OK)
+        }
+        4u64 => {
+            let .Some(base) = def_owner(this, off) else { return i32_to_u64(E_POINTER) }
+            i32_to_u64(def_extract(mut state, base, wide, a1, low_u32(a2).cast_signed(), a3, a4, low_u32(a5)))
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+/// Cross-package helper (`windows_storage.dll` only — NOT registered on `shell32.dll`).
+pub fn sh_create_default_extract_icon(
+    mut state: Shell32CState,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    if !icon_accessible(iid_va, 16u64, 1u64, false) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = internal_alloc(mut state, 24u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(base, state.vtables.def_ext_init)
+    let _ = wr_u64(base + 8u64, state.vtables.def_ext_w)
+    let _ = wr_u64(base + 16u64, state.vtables.def_ext_a)
+    state.default_extractors.insert(
+        base,
+        DefaultExtractObj {
+            refs: 1u32
+            flags: 0u32
+            loc0: .None
+            loc1: .None
+            loc2: .None
+            loc3: .None
+            cache: .None
+            generation: 0u64
+        },
+    )
+    let hr = def_qi(mut state, base, 0u64, iid_va, out_va)
+    let _ = def_release(mut state, base, 0u64)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// SHCreateFileExtractIconW (#743) & pidl_extractor (3-face stub)
+// ---------------------------------------------------------------------------
+
+priv fn file_source_from_wide(file_va: u64, attrs_in: u32) -> Option<FileIconSource> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(name) = read_icon_path(file_va, true, 32_768u64) else { return .None }
+    if name.is_empty() { return .None }
+    let path = resolve_absolute(name)
+    let attrs = if attrs_in == 0u32 || attrs_in == INVALID_FILE_ATTRIBUTES {
+        Shell32CHost.get_file_attributes(path).ok() ?? INVALID_FILE_ATTRIBUTES
+    } else {
+        attrs_in
+    }
+    let directory = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    .Some(.File { path: move path, directory })
+}
+
+priv fn file_source_clone(s: FileIconSource) -> FileIconSource {
+    match s {
+        .File { path, directory } => .File { path: path.clone(), directory }
+        .Shell(id) => .Shell(id)
+    }
+}
+
+priv fn fext_qi(mut state: Shell32CState, iface: u64, off: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let .Some(base) = def_owner(iface, off) else { return E_POINTER }
+    if !icon_accessible(iid_va, 16u64, 1u64, false) { return E_POINTER }
+    let .Some(iid) = read_guid(iid_va) else { return E_POINTER }
+    let target: Option<u64> = if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IEXTRACT_ICON_W) {
+        .Some(base)
+    } else if guid_eq(iid, IID_IEXTRACT_ICON_A) {
+        .Some(base + 8u64)
+    } else if guid_eq(iid, IID_IPERSIST) || guid_eq(iid, IID_IPERSIST_FILE) {
+        .Some(base + 16u64)
+    } else {
+        .None
+    }
+    let .Some(t) = target else { return E_NOINTERFACE }
+    let .Some(obj) = state.file_extractors.remove(base) else { return E_POINTER }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    state.file_extractors.insert(base, move obj)
+    let _ = wr_u64(out_va, t)
+    S_OK
+}
+
+priv fn fext_add_ref(mut state: Shell32CState, iface: u64, off: u64) -> u32 {
+    let .Some(base) = def_owner(iface, off) else { return 0u32 }
+    let .Some(obj) = state.file_extractors.remove(base) else { return 0u32 }
+    obj.refs = sat_add32(obj.refs, 1u32)
+    let r = obj.refs
+    state.file_extractors.insert(base, move obj)
+    r
+}
+
+priv fn fext_release(mut state: Shell32CState, iface: u64, off: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(base) = def_owner(iface, off) else { return 0u32 }
+    let .Some(obj) = state.file_extractors.remove(base) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        internal_free(mut state, base)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.file_extractors.insert(base, move obj)
+    r
+}
+
+pub fn dispatch_file_extract_slot(
+    mut state: Shell32CState,
+    wide: bool,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let off = if wide { 0u64 } else { 8u64 }
+    match slot {
+        0u64 => i32_to_u64(fext_qi(mut state, this, off, a1, a2))
+        1u64 => fext_add_ref(mut state, this, off).to_u64()
+        2u64 => fext_release(mut state, this, off).to_u64()
+        3u64 => {
+            let .Some(base) = def_owner(this, off) else { return i32_to_u64(E_POINTER) }
+            if a2 == 0u64 || !icon_accessible(a4, 1u64, 4u64, true) || !optional_icon_out(a5, 4u64) {
+                return i32_to_u64(E_POINTER)
+            }
+            let .Some(obj) = state.file_extractors.remove(base) else { return i32_to_u64(E_POINTER) }
+            let src = file_source_clone(obj.source)
+            state.file_extractors.insert(base, move obj)
+            let flags = low_u32(a1)
+            let ((file, id), metadata) = match src {
+                .Shell(sid) => ((SHELL_DLL_PATH.clone(), -sid), false)
+                .File { path, directory } => selected_location(
+                    path,
+                    directory,
+                    (flags & GIL_OPENICON) != 0u32,
+                    (flags & GIL_DEFAULTICON) == 0u32,
+                )
+            }
+            let is_dir_src = match src {
+                .File { directory, .. } => directory
+                .Shell(_) => false
+            }
+            let custom_folder = metadata && is_dir_src
+            let span = icon_path_bytes(file, wide)
+            let units = if wide { span / 2u64 } else { span }
+            let cap = low_u32(a3).to_u64()
+            if units > cap { return i32_to_u64(hresult_from_win32(ERR_INSUFFICIENT_BUFFER)) }
+            if ranges_overlap(a2, span, a4, 4u64)
+                || ranges_overlap(a2, span, a5, 4u64)
+                || ranges_overlap(a4, 4u64, a5, 4u64) {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            if !write_icon_path(a2, wide, cap, file) { return i32_to_u64(E_POINTER) }
+            let _ = wr_i32(a4, id)
+            if a5 != 0u64 { let _ = wr_u32(a5, if custom_folder { GIL_PERINSTANCE } else { 0u32 }) }
+            i32_to_u64(S_OK)
+        }
+        4u64 => {
+            let is_meta = if def_owner(this, off) is .Some(base) {
+                if state.file_extractors.get_view(base) is .Some(obj) {
+                    match obj.source {
+                        .File { path, directory } => directory || links_is_link(path)
+                        .Shell(_) => false
+                    }
+                } else { false }
+            } else { false }
+            let idx = low_u32(a2).cast_signed()
+            let sz = low_u32(a5)
+            let hr = if is_meta {
+                links_extract(a1, wide, idx, a3, a4, sz)
+            } else if wide {
+                sh_def_extract_icon_w(a1, idx, 0u32, a3, a4, sz)
+            } else {
+                sh_def_extract_icon_a(a1, idx, 0u32, a3, a4, sz)
+            }
+            i32_to_u64(hr)
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_file_pfile_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => i32_to_u64(fext_qi(mut state, this, 16u64, a1, a2))
+        1u64 => fext_add_ref(mut state, this, 16u64).to_u64()
+        2u64 => fext_release(mut state, this, 16u64).to_u64()
+        3u64 => {
+            if this == 0u64 || !icon_accessible(a1, 16u64, 1u64, true) { return i32_to_u64(E_POINTER) }
+            let _ = write_guid(a1, GUID_ZERO)
+            i32_to_u64(S_OK)
+        }
+        4u64 => i32_to_u64(if this == 0u64 { E_POINTER } else { S_FALSE })
+        5u64 => {
+            let .Some(base) = def_owner(this, 16u64) else { return i32_to_u64(E_POINTER) }
+            if a1 == 0u64 { return i32_to_u64(E_POINTER) }
+            let mode = low_u32(a2)
+            if (mode & (0x73u32 ^ 0xFFFF_FFFFu32)) != 0u32 || (mode & 0x70u32) > 0x40u32 || (mode & 3u32) == 3u32 {
+                return i32_to_u64(STG_E_INVALIDFLAG)
+            }
+            if (mode & 3u32) != 0u32 { return i32_to_u64(STG_E_ACCESSDENIED) }
+            let .Some(src) = file_source_from_wide(a1, 0u32) else { return i32_to_u64(E_INVALIDARG) }
+            let .Some(obj) = state.file_extractors.remove(base) else { return i32_to_u64(E_POINTER) }
+            obj.source = move src
+            state.file_extractors.insert(base, move obj)
+            i32_to_u64(S_OK)
+        }
+        6u64 => i32_to_u64(STG_E_ACCESSDENIED)
+        7u64 => i32_to_u64(E_UNEXPECTED)
+        8u64 => {
+            let .Some(base) = def_owner(this, 16u64) else { return i32_to_u64(E_POINTER) }
+            if !icon_accessible(a1, 1u64, 8u64, true) { return i32_to_u64(E_POINTER) }
+            let .Some(obj) = state.file_extractors.get_view(base) else { return i32_to_u64(E_POINTER) }
+            let (file, res) = match obj.source {
+                .File { path, .. } => (path.clone(), S_OK)
+                .Shell(_) => ("*.ico", S_FALSE)
+            }
+            let copy = alloc_cotask_wide(file)
+            let _ = wr_u64(a1, copy)
+            i32_to_u64(if copy == 0u64 { E_OUTOFMEMORY } else { res })
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+priv fn make_file_extractor(
+    mut state: Shell32CState,
+    move source: FileIconSource,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = internal_alloc(mut state, 24u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(base, state.vtables.file_ext_w)
+    let _ = wr_u64(base + 8u64, state.vtables.file_ext_a)
+    let _ = wr_u64(base + 16u64, state.vtables.file_pfile)
+    state.file_extractors.insert(base, FileExtractObj { refs: 1u32, source: move source })
+    let hr = fext_qi(mut state, base, 0u64, iid_va, out_va)
+    let _ = fext_release(mut state, base, 0u64)
+    hr
+}
+
+/// `#743` `SHCreateFileExtractIconW`.
+pub fn sh_create_file_extract_icon_w(
+    mut state: Shell32CState,
+    file_va: u64,
+    attrs: u32,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let .Some(src) = file_source_from_wide(file_va, attrs) else { return E_INVALIDARG }
+    make_file_extractor(mut state, move src, iid_va, out_va)
+}
+
+/// Cross-package helper backing `IShellFolder::GetUIObjectOf` for `IExtractIcon*`.
+pub fn pidl_extractor(
+    mut state: Shell32CState,
+    pidl: [u8],
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !icon_accessible(out_va, 1u64, 8u64, true) { return E_POINTER }
+    let _ = wr_u64(out_va, 0u64)
+    let src: FileIconSource = if pidl.len() == 2u64 && pidl[0u64] == 0u8 && pidl[1u64] == 0u8 {
+        .Shell(35i32)
+    } else {
+        let .Some((st, ln)) = pidl_last_item_range(pidl) else { return E_INVALIDARG }
+        let item = pidl[st..st + ln]
+        let is_mycomp = item[2u64] == PT_GUID && ln >= 20u64
+        if is_mycomp {
+            for i in 0u64..16u64 {
+                if item[4u64 + i] != CLSID_MY_COMPUTER[i] {
+                    is_mycomp = false
+                    break
+                }
+            }
+        }
+        if is_mycomp {
+            .Shell(16i32)
+        } else {
+            let .Some(path) = decode_pidl_bytes_to_path(pidl) else { return E_NOINTERFACE }
+            let directory = item[2u64] != PT_VALUE && item[2u64] != 0x36u8
+            .File { path: move path, directory }
+        }
+    }
+    make_file_extractor(mut state, move src, iid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// SHMapPIDLToSystemImageListIndex (#77) & Async (#148) + IRunnableTask
+// ---------------------------------------------------------------------------
+
+pub struct ItemIconReq {
+    pub pidl: Vec<u8>
+    pub extractor: u64
+    pub wide: bool
+    pub shortcut: bool
+}
+
+priv fn item_icon_request(
+    mut state: Shell32CState,
+    folder_va: u64,
+    pidl_va: u64,
+) -> Result<ItemIconReq, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if com_read_method(state, folder_va, 10u64).is_none() { return .Err(E_POINTER) }
+    let .Some(bytes) = read_pidl_checked(pidl_va, 0x10_0000u64) else { return .Err(E_INVALIDARG) }
+    let shortcut = false
+    if pidl_last_item_range(bytes) is .Some((st, ln)) {
+        let item = bytes[st..st + ln]
+        if item[2u64] == PT_VALUE || item[2u64] == 0x36u8 {
+            if decode_pidl_item_fs_name(item) is .Some(name) {
+                shortcut = links_is_link(name)
+            }
+        }
+    }
+    for pass in 0u64..2u64 {
+        let wide = pass == 0u64
+        let iid = if wide { IID_IEXTRACT_ICON_W } else { IID_IEXTRACT_ICON_A }
+        let pbuf = alloc_scratch_bytes(mut state, bytes)
+        let pcopy = internal_alloc(mut state, 8u64)
+        let piid = alloc_scratch_guid(mut state, iid)
+        let pout = internal_alloc(mut state, 8u64)
+        if pbuf == 0u64 || pcopy == 0u64 || piid == 0u64 || pout == 0u64 {
+            internal_free(mut state, pbuf)
+            internal_free(mut state, pcopy)
+            internal_free(mut state, piid)
+            internal_free(mut state, pout)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let _ = wr_u64(pcopy, pbuf)
+        let res = com_call_slot6(mut state, folder_va, 10u64, 0u64, 1u64, pcopy, piid, 0u64, pout)
+        let raw = rd_u64(pout) ?? 0u64
+        internal_free(mut state, pbuf)
+        internal_free(mut state, pcopy)
+        internal_free(mut state, piid)
+        internal_free(mut state, pout)
+        let .Some(rv) = res else { return .Err(E_FAIL) }
+        let hr = low_u32(rv).cast_signed()
+        if hr == E_NOINTERFACE && wide { continue }
+        if hr < 0i32 { return .Err(hr) }
+        if raw == 0u64 || com_read_method(state, raw, 2u64).is_none() { return .Err(E_NOINTERFACE) }
+        if com_read_method(state, raw, 3u64).is_none() {
+            com_release_ptr(mut state, raw)
+            return .Err(E_NOINTERFACE)
+        }
+        return .Ok(ItemIconReq { pidl: move bytes, extractor: raw, wide, shortcut })
+    }
+    .Err(E_NOINTERFACE)
+}
+
+priv fn item_icon_indices(
+    mut state: Shell32CState,
+    pidl: [u8],
+    extractor: u64,
+    wide: bool,
+    shortcut: bool,
+    flags: u32,
+    separate: bool,
+) -> Result<(i32, i32), i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if separate {
+        let normal = match handlers_item_index(mut state, pidl, extractor, wide, shortcut, flags & (GIL_OPENICON ^ 0xFFFF_FFFFu32)) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let open = match handlers_item_index(mut state, pidl, extractor, wide, shortcut, flags | GIL_OPENICON) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        .Ok((normal, open))
+    } else {
+        match handlers_item_index(mut state, pidl, extractor, wide, shortcut, flags) {
+            .Ok(v) => .Ok((v, -1i32))
+            .Err(hr) => .Err(hr)
+        }
+    }
+}
+
+/// `#77` `SHMapPIDLToSystemImageListIndex`.
+pub fn sh_map_pidl_to_system_image_list_index(
+    mut state: Shell32CState,
+    folder_va: u64,
+    pidl_va: u64,
+    large_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !optional_icon_out(large_va, 4u64) { return -1i32 }
+    let idx = match item_icon_request(mut state, folder_va, pidl_va) {
+        .Ok(req) => {
+            let r = handlers_item_index(mut state, req.pidl, req.extractor, req.wide, req.shortcut, 0u32)
+            com_release_ptr(mut state, req.extractor)
+            r.ok() ?? -1i32
+        }
+        .Err(_) => -1i32
+    }
+    if large_va != 0u64 && icon_accessible(large_va, 1u64, 4u64, true) {
+        let _ = wr_i32(large_va, idx)
+    }
+    idx
+}
+
+priv fn task_add_ref(mut state: Shell32CState, this: u64) -> u32 {
+    let .Some(t) = state.icon_tasks.remove(this) else { return 0u32 }
+    t.refs = sat_add32(t.refs, 1u32)
+    let r = t.refs
+    state.icon_tasks.insert(this, move t)
+    r
+}
+
+priv fn task_release(mut state: Shell32CState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(t) = state.icon_tasks.remove(this) else { return 0u32 }
+    if t.refs <= 1u32 {
+        let ext = t.extractor
+        internal_free(mut state, this)
+        com_release_ptr(mut state, ext)
+        return 0u32
+    }
+    t.refs -= 1u32
+    let r = t.refs
+    state.icon_tasks.insert(this, move t)
+    r
+}
+
+priv fn task_execute(mut state: Shell32CState, this: u64, resume: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if this == 0u64 || !state.icon_tasks.contains(this) { return E_POINTER }
+    let _ = task_add_ref(mut state, this)
+    let tid = Shell32CHost.current_tid()
+    let .Some(t) = state.icon_tasks.remove(this) else { return E_POINTER }
+    if resume && t.phase != TASK_SUSPENDED {
+        state.icon_tasks.insert(this, move t)
+        let _ = task_release(mut state, this)
+        return E_FAIL
+    }
+    if t.phase == TASK_FINISHED {
+        state.icon_tasks.insert(this, move t)
+        let _ = task_release(mut state, this)
+        return S_OK
+    }
+    if t.phase == TASK_SUSPENDED && !resume {
+        state.icon_tasks.insert(this, move t)
+        let _ = task_release(mut state, this)
+        return E_PENDING
+    }
+    if t.worker_tid.is_some() {
+        let hr = if resume {
+            t.phase = TASK_RUNNING
+            S_OK
+        } else {
+            E_PENDING
+        }
+        state.icon_tasks.insert(this, move t)
+        let _ = task_release(mut state, this)
+        return hr
+    }
+    t.worker_tid = .Some(tid)
+    t.phase = TASK_RUNNING
+    let pidl = clone_bytes(t.pidl)
+    let ext = t.extractor
+    let wide = t.wide
+    let shortcut = t.shortcut
+    let flags = t.flags & (GIL_ASYNC ^ 0xFFFF_FFFFu32)
+    let separate = t.separate
+    let cb = t.callback
+    let data = t.data
+    let hint = t.hint
+    state.icon_tasks.insert(this, move t)
+
+    let (normal, open) = item_icon_indices(mut state, pidl, ext, wide, shortcut, flags, separate).ok()
+        ?? (-1i32, -1i32)
+
+    let should_notify = false
+    if state.icon_tasks.remove(this) is .Some(t2) {
+        if t2.phase == TASK_RUNNING {
+            t2.notifying = true
+            should_notify = true
+        }
+        state.icon_tasks.insert(this, move t2)
+    }
+    if should_notify {
+        if is_fn_callable(cb) {
+            let pva = alloc_scratch_bytes(mut state, pidl)
+            if pva != 0u64 {
+                let _ = invoke_fn7(
+                    mut state,
+                    cb,
+                    pva,
+                    data,
+                    hint,
+                    normal.cast_unsigned().to_u64(),
+                    open.cast_unsigned().to_u64(),
+                    0u64,
+                    0u64,
+                )
+                internal_free(mut state, pva)
+            }
+        }
+        if state.icon_tasks.remove(this) is .Some(t3) {
+            t3.notifying = false
+            state.icon_tasks.insert(this, move t3)
+        }
+    }
+    let hr = S_OK
+    if state.icon_tasks.remove(this) is .Some(t4) {
+        t4.worker_tid = .None
+        if t4.phase == TASK_SUSPENDED {
+            hr = E_PENDING
+        } else {
+            t4.phase = TASK_FINISHED
+        }
+        state.icon_tasks.insert(this, move t4)
+    }
+    let _ = task_release(mut state, this)
+    hr
+}
+
+pub fn dispatch_runnable_task_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => {
+            if !icon_accessible(a2, 1u64, 8u64, true) || !icon_accessible(a1, 16u64, 1u64, false) {
+                return i32_to_u64(E_POINTER)
+            }
+            let _ = wr_u64(a2, 0u64)
+            let .Some(iid) = read_guid(a1) else { return i32_to_u64(E_POINTER) }
+            if !state.icon_tasks.contains(this) { return i32_to_u64(E_POINTER) }
+            if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IRUNNABLE_TASK) {
+                let _ = task_add_ref(mut state, this)
+                let _ = wr_u64(a2, this)
+                i32_to_u64(S_OK)
+            } else {
+                i32_to_u64(E_NOINTERFACE)
+            }
+        }
+        1u64 => task_add_ref(mut state, this).to_u64()
+        2u64 => task_release(mut state, this).to_u64()
+        3u64 => i32_to_u64(task_execute(mut state, this, false))
+        4u64 => {
+            let .Some(t) = state.icon_tasks.remove(this) else { return i32_to_u64(E_POINTER) }
+            if t.phase == TASK_FINISHED {
+                state.icon_tasks.insert(this, move t)
+                return i32_to_u64(S_FALSE)
+            }
+            if t.worker_tid.is_none() {
+                t.phase = TASK_FINISHED
+            } else {
+                t.phase = TASK_PENDING
+            }
+            state.icon_tasks.insert(this, move t)
+            i32_to_u64(S_OK)
+        }
+        5u64 => {
+            let .Some(t) = state.icon_tasks.remove(this) else { return i32_to_u64(E_POINTER) }
+            let hr = if t.notifying || (t.phase != TASK_IDLE && t.phase != TASK_RUNNING) {
+                E_FAIL
+            } else {
+                t.phase = TASK_SUSPENDED
+                S_OK
+            }
+            state.icon_tasks.insert(this, move t)
+            i32_to_u64(hr)
+        }
+        6u64 => i32_to_u64(task_execute(mut state, this, true))
+        7u64 => {
+            if state.icon_tasks.get_view(this) is .Some(t) { t.phase.to_u64() } else { TASK_IDLE.to_u64() }
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+/// `#148` `SHMapIDListToImageListIndexAsync`.
+pub fn sh_map_idlist_to_image_list_index_async(
+    mut state: Shell32CState,
+    scheduler_va: u64,
+    folder_va: u64,
+    pidl_va: u64,
+    flags: u32,
+    callback: u64,
+    data: u64,
+    hint: u64,
+    index_va: u64,
+    selected_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !icon_accessible(index_va, 1u64, 4u64, true) || !optional_icon_out(selected_va, 4u64) {
+        return E_POINTER
+    }
+    let allowed = GIL_OPENICON | GIL_FORSHELL | GIL_ASYNC | GIL_DEFAULTICON | GIL_FORSHORTCUT
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || ranges_overlap(index_va, 4u64, selected_va, 4u64) {
+        return E_INVALIDARG
+    }
+    let req = match item_icon_request(mut state, folder_va, pidl_va) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let separate = selected_va != 0u64
+    let res = item_icon_indices(mut state, req.pidl, req.extractor, req.wide, req.shortcut, flags, separate)
+    let status = S_OK
+    let normal: i32 = 0i32
+    let open: i32 = 0i32
+    match res {
+        .Ok((n, o)) => {
+            com_release_ptr(mut state, req.extractor)
+            normal = n
+            open = o
+        }
+        .Err(hr) if hr == E_PENDING && (flags & GIL_ASYNC) != 0u32 => {
+            if !is_fn_callable(callback) || com_read_method(state, scheduler_va, 3u64).is_none() {
+                com_release_ptr(mut state, req.extractor)
+                return E_INVALIDARG
+            }
+            let tmp_flags = (flags | GIL_DEFAULTICON) & (GIL_ASYNC ^ 0xFFFF_FFFFu32)
+            match item_icon_indices(mut state, req.pidl, req.extractor, req.wide, req.shortcut, tmp_flags, separate) {
+                .Ok((n, o)) => {
+                    normal = n
+                    open = o
+                }
+                .Err(_) => {
+                    if ensure_system_images(mut state).is_none() {
+                        com_release_ptr(mut state, req.extractor)
+                        return E_OUTOFMEMORY
+                    }
+                    normal = 0i32
+                    open = 0i32
+                }
+            }
+            if !ensure_vtables(mut state) {
+                com_release_ptr(mut state, req.extractor)
+                return E_OUTOFMEMORY
+            }
+            let task_va = internal_alloc(mut state, 8u64)
+            let gz_va = alloc_scratch_guid(mut state, GUID_ZERO)
+            if task_va == 0u64 || gz_va == 0u64 {
+                internal_free(mut state, task_va)
+                internal_free(mut state, gz_va)
+                com_release_ptr(mut state, req.extractor)
+                return E_OUTOFMEMORY
+            }
+            let _ = wr_u64(task_va, state.vtables.runnable_task)
+            state.icon_tasks.insert(
+                task_va,
+                IconTaskObj {
+                    refs: 1u32
+                    pidl: move req.pidl
+                    extractor: req.extractor
+                    wide: req.wide
+                    shortcut: req.shortcut
+                    flags
+                    separate
+                    callback
+                    data
+                    hint
+                    phase: TASK_IDLE
+                    worker_tid: .None
+                    notifying: false
+                },
+            )
+            let add_res = com_call_slot6(
+                mut state,
+                scheduler_va,
+                3u64,
+                task_va,
+                gz_va,
+                std.u64.MAX,
+                0x1000_0000u64,
+                0u64,
+                0u64,
+            )
+            internal_free(mut state, gz_va)
+            let completed = if state.icon_tasks.get_view(task_va) is .Some(tv) {
+                tv.phase == TASK_FINISHED
+            } else { false }
+            let refs = task_release(mut state, task_va)
+            let st_hr = match add_res {
+                .Some(v) => low_u32(v).cast_signed()
+                .None => E_FAIL
+            }
+            if st_hr < 0i32 && st_hr != E_PENDING { return st_hr }
+            if st_hr != S_OK || (refs == 0u32 && !completed) { return E_FAIL }
+            status = E_PENDING
+        }
+        .Err(hr) => {
+            com_release_ptr(mut state, req.extractor)
+            return if hr == E_PENDING { E_FAIL } else { hr }
+        }
+    }
+    if !icon_accessible(index_va, 1u64, 4u64, true) || !optional_icon_out(selected_va, 4u64) {
+        return E_POINTER
+    }
+    let _ = wr_i32(index_va, normal)
+    if separate { let _ = wr_i32(selected_va, open) }
+    status
+}
+

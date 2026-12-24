@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/cpl390.rs
+// (`shell32.dll` `Control_RunDLLAsUserW`, retail x64 ABI & `CPlApplet` protocol).
+// Copyright (C) 2026 Port Factory contributors; see THIRD_PARTY_NOTICES.md.
+
+/// `shell32.dll!Control_RunDLLAsUserW`: command-line parser, strict explicit
+/// local `C:\*.cpl` validator, static AMD64 PE32+ DLL verification via
+/// `pe_image`, and full `CPlApplet` lifecycle (`CPL_INIT`, `CPL_GETCOUNT`,
+/// `CPL_INQUIRE`, `CPL_NEWINQUIRE`, `CPL_SETUP`, `CPL_STARTWPARMSW/A`,
+/// `CPL_DBLCLK`, `CPL_STOP`, `CPL_EXIT`).
+namespace win32_shell32_c
+
+priv const CPL_APPLET_EXPORT: str = "CPlApplet"
+priv const CPL_INIT: u32 = 1u32
+priv const CPL_GETCOUNT: u32 = 2u32
+priv const CPL_INQUIRE: u32 = 3u32
+priv const CPL_DBLCLK: u32 = 5u32
+priv const CPL_STOP: u32 = 6u32
+priv const CPL_EXIT: u32 = 7u32
+priv const CPL_NEWINQUIRE: u32 = 8u32
+priv const CPL_STARTWPARMSA: u32 = 9u32
+priv const CPL_STARTWPARMSW: u32 = 10u32
+priv const CPL_SETUP: u32 = 200u32
+
+priv const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+priv const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+priv const WC_NO_BEST_FIT_CHARS: u32 = 0x400u32
+
+priv const CPL_MAX_CMDLINE: u64 = 32_768u64
+priv const CPL_MAX_SECTIONS: u64 = 96u64
+priv const CPL_MAX_EXPORTS: u32 = 65_536u32
+priv const CPL_MAX_APPLETS: u64 = 64u64
+priv const CPL_MAX_REENTRY: u32 = 8u32
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const CPLINFO_SIZE: u64 = 0x14u64
+priv const NEWCPLINFOA_SIZE: u64 = 0xFCu64
+priv const NEWCPLINFOW_SIZE: u64 = 0x1DCu64
+
+@derive(Eq, Show)
+pub struct ParsedCplCmdLine {
+    pub cpl_path: str
+    pub applet_spec: str
+    pub params: Option<str>
+}
+
+priv struct AppletEntry {
+    pub index: u64
+    pub name: str
+    pub l_data: i64
+}
+
+pub fn cpl_strip_mnemonic(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38u8 {
+            if i + 1u64 < s.len() {
+                b.push_byte(s.byte(i + 1u64))
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            b.push_byte(c)
+            i += 1u64
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn cpl_find_delim(s: str, space_or_comma: bool) -> Option<u64> {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 44u8 || (space_or_comma && c == 32u8) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cpl_extract_token(input: str, space_or_comma: bool) -> Result<(str, Option<str>), u32> {
+    let trimmed = str_trim_start_spaces(input)
+    if trimmed.is_empty() { return .Ok(("", .None)) }
+    if trimmed.starts_with("\"") {
+        let rest = str_slice_owned(trimmed, 1u64, trimmed.len())
+        let .Some(end_q) = str_find_byte(rest, 34u8) else { return .Err(ERR_INVALID_NAME) }
+        let token = str_slice_owned(rest, 0u64, end_q)
+        let after = str_slice_owned(rest, end_q + 1u64, rest.len())
+        let next: Option<str> = match cpl_find_delim(after, space_or_comma) {
+            .Some(pos) => .Some(str_slice_owned(after, pos + 1u64, after.len()))
+            .None => .None
+        }
+        return .Ok((move token, move next))
+    }
+    match cpl_find_delim(trimmed, space_or_comma) {
+        .Some(pos) => .Ok((
+            str_slice_owned(trimmed, 0u64, pos),
+            .Some(str_slice_owned(trimmed, pos + 1u64, trimmed.len())),
+        ))
+        .None => .Ok((move trimmed, .None))
+    }
+}
+
+pub fn parse_cpl_cmdline(cmd: str) -> Result<ParsedCplCmdLine, u32> {
+    if str_has_ctrl_byte(cmd) { return .Err(ERR_INVALID_PARAMETER) }
+    let (cpl_path, rest1) = match cpl_extract_token(cmd, true) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if cpl_path.is_empty() { return .Err(ERR_INVALID_PARAMETER) }
+    let (applet_spec, params) = match move rest1 {
+        .Some(r1) => {
+            let (raw_applet, rest2) = match cpl_extract_token(r1, false) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            (cpl_strip_mnemonic(raw_applet), move rest2)
+        }
+        .None => {
+            let none_s: Option<str> = .None
+            ("", none_s)
+        }
+    }
+    .Ok(ParsedCplCmdLine { cpl_path: move cpl_path, applet_spec: move applet_spec, params: move params })
+}
+
+pub fn validate_explicit_cpl_path(path: str) -> Result<(), u32> {
+    if path.is_empty() || path.len() > MAX_PATH_CHARS || str_has_ctrl_byte(path) {
+        return .Err(ERR_INVALID_NAME)
+    }
+    if is_unc_path(path) || path.starts_with("//") || path.starts_with(r"\??\")
+        || is_dos_device_name(str_to_ascii_upper(path)) {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    if path.len() < 4u64
+        || (path.byte(0u64) != 67u8 && path.byte(0u64) != 99u8)
+        || path.byte(1u64) != 58u8
+        || path.byte(2u64) != 92u8 {
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    let tail = str_slice_owned(path, 3u64, path.len())
+    if tail.contains(":") || tail.contains("/") { return .Err(ERR_INVALID_NAME) }
+    let parts = tail.split(r"\")
+    let last: str = ""
+    for p in parts {
+        if !is_local_component(p) { return .Err(ERR_INVALID_NAME) }
+        last = p.clone()
+    }
+    if last.len() <= 4u64 || !str_ends_with_ascii_ci(last, ".cpl") {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    .Ok(())
+}
+
+priv fn pe_span_ok(pe: pe_image.Pe, rva: u32, len: u32) -> bool {
+    let .Some(sec) = pe.section_for_rva(rva) else { return false }
+    let end = rva.to_u64() + len.to_u64()
+    if end > 0xFFFF_FFFFu64 { return false }
+    let sec_limit = if sec.raw_size < sec.mem_size() { sec.raw_size } else { sec.mem_size() }
+    let sec_end = sec.rva.to_u64() + sec_limit.to_u64()
+    if end > sec_end || end > pe.headers.size_of_image.to_u64() { return false }
+    (try pe.bytes_at(rva, len.to_u64())).is_ok()
+}
+
+/// Static PE32+ AMD64 verification returning the verified `CPlApplet` RVA.
+pub fn inspect_cpl_pe_bytes(bytes: [u8]) -> Result<u32, u32> {
+    let .Ok(pe) = (try pe_image.Pe.parse(bytes)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    if pe.headers.machine != IMAGE_FILE_MACHINE_AMD64
+        || !pe.headers.is_dll()
+        || pe.sections.is_empty()
+        || pe.sections.len() > CPL_MAX_SECTIONS {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    let dir = pe.headers.dir(0u64)
+    if dir.rva == 0u32 { return .Err(ERR_PROC_NOT_FOUND) }
+    let dir_end_u64 = dir.rva.to_u64() + dir.size.to_u64()
+    if dir.size < 40u32 || dir_end_u64 > pe.headers.size_of_image.to_u64() {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    if !pe_span_ok(pe, dir.rva, dir.size) { return .Err(ERR_BAD_EXE_FORMAT) }
+
+    let .Ok(dll_name_rva) = (try pe.u32_at(dir.rva + 12u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    if dll_name_rva != 0u32 {
+        let .Some(noff) = pe.rva_to_offset(dll_name_rva) else { return .Err(ERR_BAD_EXE_FORMAT) }
+        if noff >= bytes.len() { return .Err(ERR_BAD_EXE_FORMAT) }
+        let nlen_opt: Option<u64> = .None
+        let lim = min64(bytes.len() - noff, 256u64)
+        for k in 0u64..lim {
+            if bytes[noff + k] == 0u8 { nlen_opt = .Some(k); break }
+        }
+        let .Some(nlen) = nlen_opt else { return .Err(ERR_BAD_EXE_FORMAT) }
+        if !pe_span_ok(pe, dll_name_rva, low_u32(nlen + 1u64)) { return .Err(ERR_BAD_EXE_FORMAT) }
+        let nv: Vec<u8> = []
+        for k in 0u64..nlen { nv.push(bytes[noff + k]) }
+        if (try std.text.from_utf8(nv)).ok() is .Some(dname) {
+            if ascii_eq_ignore_case(path_basename(dname), "shell32.dll") {
+                return .Err(ERR_BAD_EXE_FORMAT)
+            }
+        }
+    }
+
+    let .Ok(n_funcs) = (try pe.u32_at(dir.rva + 20u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let .Ok(n_names) = (try pe.u32_at(dir.rva + 24u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    if n_funcs > CPL_MAX_EXPORTS || n_names > CPL_MAX_EXPORTS { return .Err(ERR_BAD_EXE_FORMAT) }
+    if n_funcs == 0u32 || n_names == 0u32 { return .Err(ERR_PROC_NOT_FOUND) }
+    let .Ok(functions) = (try pe.u32_at(dir.rva + 28u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let .Ok(names) = (try pe.u32_at(dir.rva + 32u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let .Ok(ordinals) = (try pe.u32_at(dir.rva + 36u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+    let fb = n_funcs.to_u64() * 4u64
+    let nb = n_names.to_u64() * 4u64
+    let ob = n_names.to_u64() * 2u64
+    if fb > 0xFFFF_FFFFu64 || nb > 0xFFFF_FFFFu64 || ob > 0xFFFF_FFFFu64 {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+    if !pe_span_ok(pe, functions, low_u32(fb))
+        || !pe_span_ok(pe, names, low_u32(nb))
+        || !pe_span_ok(pe, ordinals, low_u32(ob)) {
+        return .Err(ERR_BAD_EXE_FORMAT)
+    }
+
+    let target_bytes = std.bytes.of_str(CPL_APPLET_EXPORT)
+    let found_rva: Option<u32> = .None
+    for i in 0u32..n_names {
+        let .Ok(ord_u16) = (try pe.u16_at(ordinals + i * 2u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+        let ord_idx = ord_u16.to_u32()
+        if ord_idx >= n_funcs { return .Err(ERR_BAD_EXE_FORMAT) }
+        let .Ok(name_rva) = (try pe.u32_at(names + i * 4u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+        let .Some(noff) = pe.rva_to_offset(name_rva) else { return .Err(ERR_BAD_EXE_FORMAT) }
+        if noff >= bytes.len() { return .Err(ERR_BAD_EXE_FORMAT) }
+        let nlen_opt: Option<u64> = .None
+        let lim = min64(bytes.len() - noff, 256u64)
+        for k in 0u64..lim {
+            if bytes[noff + k] == 0u8 { nlen_opt = .Some(k); break }
+        }
+        let .Some(nlen) = nlen_opt else { return .Err(ERR_BAD_EXE_FORMAT) }
+        if !pe_span_ok(pe, name_rva, low_u32(nlen + 1u64)) { return .Err(ERR_BAD_EXE_FORMAT) }
+        if nlen != target_bytes.len() { continue }
+        let matched = for k in 0u64..nlen {
+            if bytes[noff + k] != target_bytes[k] { break false }
+        } else { true }
+        if !matched { continue }
+        if found_rva.is_some() { return .Err(ERR_BAD_EXE_FORMAT) }
+        let .Ok(func_rva) = (try pe.u32_at(functions + ord_idx * 4u32)) else { return .Err(ERR_BAD_EXE_FORMAT) }
+        let is_forward = func_rva >= dir.rva && func_rva.to_u64() < dir_end_u64
+        let is_exec = match pe.section_for_rva(func_rva) {
+            .Some(sec) => sec.is_exec()
+            .None => false
+        }
+        if func_rva != 0u32 && !is_forward && pe_span_ok(pe, func_rva, 1u32) && is_exec {
+            found_rva = .Some(func_rva)
+        } else {
+            return .Err(ERR_PROC_NOT_FOUND)
+        }
+    }
+    match found_rva {
+        .Some(r) => .Ok(r)
+        .None => .Err(ERR_PROC_NOT_FOUND)
+    }
+}
+
+priv fn cpl_owner_valid(hwnd: u64, initial_id: Option<u64>) -> bool needs { Shell32CHost } {
+    if hwnd == 0u64 { return true }
+    let .Some(want) = initial_id else { return false }
+    let .Some(now) = Shell32CHost.window_info(hwnd) else { return false }
+    now.identity == want && !now.destroying
+}
+
+priv fn cpl_proc_valid(hmod: u64, proc_va: u64, expected_rva: u32) -> bool needs { Shell32CHost } {
+    if proc_va == 0u64 || !Shell32CHost.is_cpl_module_live(hmod) { return false }
+    if checked_add64(hmod, expected_rva.to_u64()) != .Some(proc_va) { return false }
+    if !Shell32CHost.is_callable(proc_va)
+        || !Shell32CHost.is_guest_pe_code(proc_va)
+        || !Shell32CHost.is_validated_callback_target(proc_va) {
+        return false
+    }
+    Shell32CHost.module_from_address(proc_va) == .Some(hmod)
+}
+
+priv fn cpl_revalidate_and_call(
+    hwnd: u64,
+    owner_id: Option<u64>,
+    hmod: u64,
+    proc_va: u64,
+    expected_rva: u32,
+    msg: u32,
+    lp1: i64,
+    lp2: i64,
+) -> Result<i32, u32> needs { Shell32CHost } {
+    if hwnd != 0u64 && !cpl_owner_valid(hwnd, owner_id) {
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if !cpl_proc_valid(hmod, proc_va, expected_rva) {
+        return .Err(ERR_PROC_NOT_FOUND)
+    }
+    let res = Shell32CHost.call_guest(
+        proc_va,
+        hwnd,
+        msg.to_u64(),
+        i64_to_u64(lp1),
+        i64_to_u64(lp2),
+        0u64,
+        0u64,
+        0u64,
+    )
+    match res {
+        .Some(v) => .Ok(low_u32(v).cast_signed())
+        .None => .Err(ERR_NOT_SUPPORTED)
+    }
+}
+
+priv fn cpl_resolve_name(hmod: u64, id_name: i32, fallback: str) -> str needs { Shell32CHost } {
+    if id_name <= 0i32 || !Shell32CHost.is_cpl_module_live(hmod) { return fallback.clone() }
+    if Shell32CHost.load_string_w(hmod, id_name.cast_unsigned()) is .Some(res) {
+        if fallback.is_empty() || res.starts_with(fallback) { return move res }
+    }
+    fallback.clone()
+}
+
+priv fn cpl_select_applet(entries: [AppletEntry], spec: str) -> Option<u64> {
+    if entries.len() == 0u64 { return .None }
+    if spec.is_empty() { return .Some(0u64) }
+    if spec.starts_with("@") {
+        let rest = str_slice_owned(spec, 1u64, spec.len())
+        let .Some(idx) = parse_u64_strict(rest) else { return .None }
+        return if idx < entries.len() { .Some(idx) } else { .None }
+    }
+    let needle = str_to_lower_case(spec)
+    for i in 0u64..entries.len() {
+        if !entries[i].name.is_empty() && str_to_lower_case(entries[i].name) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cpl_teardown(hmod: u64, proc_va: u64, expected_rva: u32, inquired: [AppletEntry]) needs {
+    Shell32CHost
+} {
+    for i in 0u64..inquired.len() {
+        if !cpl_proc_valid(hmod, proc_va, expected_rva) { return }
+        let _ = Shell32CHost.call_guest(
+            proc_va,
+            0u64,
+            CPL_STOP.to_u64(),
+            inquired[i].index,
+            i64_to_u64(inquired[i].l_data),
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    if cpl_proc_valid(hmod, proc_va, expected_rva) {
+        let _ = Shell32CHost.call_guest(proc_va, 0u64, CPL_EXIT.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+/// `Control_RunDLLAsUserW(HWND hwnd, HINSTANCE hinst, LPCWSTR pszCmdLine, INT nCmdShow)`.
+pub fn control_run_dll_as_user_w(
+    mut state: Shell32CState,
+    hwnd: u64,
+    cmd_line: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let tid = Shell32CHost.current_tid()
+    let depth = state.cpl_depth_by_tid.get_cloned(tid) ?? 0u32
+    if depth >= CPL_MAX_REENTRY {
+        set_last_error(ERR_NOT_ENOUGH_QUOTA)
+        return WIN32_FALSE
+    }
+    state.cpl_depth_by_tid.insert(tid, depth + 1u32)
+    let ret = control_run_dll_inner(mut state, hwnd, cmd_line)
+    let cur = state.cpl_depth_by_tid.get_cloned(tid) ?? 1u32
+    if cur <= 1u32 {
+        let _ = state.cpl_depth_by_tid.remove(tid)
+    } else {
+        state.cpl_depth_by_tid.insert(tid, cur - 1u32)
+    }
+    ret
+}
+
+priv fn control_run_dll_inner(
+    mut state: Shell32CState,
+    hwnd: u64,
+    cmd_line: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let owner_id: Option<u64> = if hwnd != 0u64 {
+        match Shell32CHost.window_info(hwnd) {
+            .Some(w) => if w.destroying { .None } else { .Some(w.identity) }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if hwnd != 0u64 && owner_id.is_none() {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if cmd_line == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cmd_str = match read_text(cmd_line, true, CPL_MAX_CMDLINE) {
+        .Ok(s) => move s
+        .Err(code) => { set_last_error(code); return WIN32_FALSE }
+    }
+    let parsed = match parse_cpl_cmdline(cmd_str) {
+        .Ok(p) => move p
+        .Err(code) => { set_last_error(code); return WIN32_FALSE }
+    }
+    if validate_explicit_cpl_path(parsed.cpl_path) is .Err(code) {
+        set_last_error(code)
+        return WIN32_FALSE
+    }
+    let com_ok = Shell32CHost.co_initialize_ex(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) >= 0i32
+    let res = cpl_execute_verified(mut state, hwnd, owner_id, parsed)
+    if com_ok { Shell32CHost.co_uninitialize() }
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => { set_last_error(code); WIN32_FALSE }
+    }
+}
+
+priv fn cpl_execute_verified(
+    mut state: Shell32CState,
+    hwnd: u64,
+    owner_id: Option<u64>,
+    parsed: ParsedCplCmdLine,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !Shell32CHost.has_loader() { return .Err(ERR_MOD_NOT_FOUND) }
+    let pinned = match Shell32CHost.pin_and_read_cpl(parsed.cpl_path) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if validate_explicit_cpl_path(pinned.resolved_path) is .Err(e) {
+        Shell32CHost.release_cpl_pin(pinned.pin_id)
+        return .Err(e)
+    }
+    let expected_rva = match inspect_cpl_pe_bytes(pinned.bytes) {
+        .Ok(r) => r
+        .Err(e) => {
+            Shell32CHost.release_cpl_pin(pinned.pin_id)
+            return .Err(e)
+        }
+    }
+    let load_res = Shell32CHost.load_verified_cpl(pinned.pin_id, pinned.resolved_path, pinned.bytes)
+    Shell32CHost.release_cpl_pin(pinned.pin_id)
+    let hmod = match load_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let run_res = cpl_run_loaded(mut state, hwnd, owner_id, hmod, expected_rva, parsed)
+    if Shell32CHost.is_cpl_module_live(hmod) {
+        Shell32CHost.free_library(hmod)
+    }
+    run_res
+}
+
+priv fn cpl_run_loaded(
+    mut state: Shell32CState,
+    hwnd: u64,
+    owner_id: Option<u64>,
+    hmod: u64,
+    expected_rva: u32,
+    parsed: ParsedCplCmdLine,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let proc_va = Shell32CHost.get_proc_address(hmod, CPL_APPLET_EXPORT)
+    if !cpl_proc_valid(hmod, proc_va, expected_rva) { return .Err(ERR_PROC_NOT_FOUND) }
+    let init_res = match cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_INIT, 0i64, 0i64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if init_res == 0i32 { return .Err(ERR_DLL_INIT_FAILED) }
+
+    let inquired: Vec<AppletEntry> = []
+    let outcome = cpl_inquire_and_launch(
+        mut state, hwnd, owner_id, hmod, proc_va, expected_rva, parsed, mut inquired,
+    )
+    cpl_teardown(hmod, proc_va, expected_rva, inquired)
+    outcome
+}
+
+priv fn cpl_inquire_and_launch(
+    mut state: Shell32CState,
+    hwnd: u64,
+    owner_id: Option<u64>,
+    hmod: u64,
+    proc_va: u64,
+    expected_rva: u32,
+    parsed: ParsedCplCmdLine,
+    mut inquired: Vec<AppletEntry>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let count_raw = match cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_GETCOUNT, 0i64, 0i64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if count_raw <= 0i32 || count_raw.cast_unsigned().to_u64() > CPL_MAX_APPLETS {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let count = count_raw.cast_unsigned().to_u64()
+    let cpl_buf = internal_alloc(mut state, CPLINFO_SIZE)
+    let new_buf = internal_alloc(mut state, NEWCPLINFOW_SIZE)
+    if cpl_buf == 0u64 || new_buf == 0u64 {
+        internal_free(mut state, cpl_buf)
+        internal_free(mut state, new_buf)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let err: Option<u32> = .None
+    for idx in 0u64..count {
+        let _ = mem_zero(cpl_buf, CPLINFO_SIZE)
+        if cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_INQUIRE, idx.cast_signed(), cpl_buf.cast_signed()) is .Err(e) {
+            err = .Some(e); break
+        }
+        let _ = mem_zero(new_buf, NEWCPLINFOW_SIZE)
+        if cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_NEWINQUIRE, idx.cast_signed(), new_buf.cast_signed()) is .Err(e) {
+            err = .Some(e); break
+        }
+        let id_name = rd_i32(cpl_buf + 4u64) ?? 0i32
+        let cpl_ldata = (rd_u64(cpl_buf + 12u64) ?? 0u64).cast_signed()
+        let dw_size = (rd_u32(new_buf) ?? 0u32).to_u64()
+        let raw_name: str = ""
+        let l_data: i64 = cpl_ldata
+        if dw_size == NEWCPLINFOW_SIZE {
+            l_data = (rd_u64(new_buf + 12u64) ?? 0u64).cast_signed()
+            let units: Vec<u16> = []
+            for k in 0u64..32u64 {
+                let u = rd_u16(new_buf + 28u64 + k * 2u64) ?? 0u16
+                if u == 0u16 { break }
+                units.push(u)
+            }
+            raw_name = cpl_resolve_name(hmod, id_name, utf16_units_to_str_lossy(units))
+        } else if dw_size == NEWCPLINFOA_SIZE {
+            l_data = (rd_u64(new_buf + 12u64) ?? 0u64).cast_signed()
+            let bytes: Vec<u8> = []
+            for k in 0u64..32u64 {
+                let b = rd_u8(new_buf + 28u64 + k) ?? 0u8
+                if b == 0u8 { break }
+                bytes.push(b)
+            }
+            let fb = if bytes.is_empty() {
+                ""
+            } else {
+                match Shell32CHost.mb_to_wide(bytes, 0u32) {
+                    .Ok(w) => utf16_units_to_str_lossy(w)
+                    .Err(_) => ""
+                }
+            }
+            raw_name = cpl_resolve_name(hmod, id_name, fb)
+        } else {
+            raw_name = if id_name > 0i32 && Shell32CHost.is_cpl_module_live(hmod) {
+                Shell32CHost.load_string_w(hmod, id_name.cast_unsigned()) ?? ""
+            } else {
+                ""
+            }
+        }
+        inquired.push(AppletEntry { index: idx, name: cpl_strip_mnemonic(raw_name), l_data })
+    }
+    internal_free(mut state, cpl_buf)
+    internal_free(mut state, new_buf)
+    if err is .Some(e) { return .Err(e) }
+
+    if !parsed.applet_spec.is_empty() && !parsed.applet_spec.starts_with("@") {
+        if parsed.params is .Some(ps) {
+            if ascii_eq_ignore_case(ps, "Setup") {
+                if cpl_revalidate_and_call(0u64, owner_id, hmod, proc_va, expected_rva, CPL_SETUP, 0i64, 0i64) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    let .Some(sel_idx) = cpl_select_applet(inquired, parsed.applet_spec) else {
+        return .Err(ERR_NOT_FOUND)
+    }
+    let app_index = inquired[sel_idx].index.cast_signed()
+    let app_ldata = inquired[sel_idx].l_data
+
+    let handled = false
+    if parsed.params is .Some(ps) {
+        let pw_va = alloc_scratch_wide(mut state, ps)
+        let rw = cpl_revalidate_and_call(hwnd, owner_id, hmod, proc_va, expected_rva, CPL_STARTWPARMSW, app_index, pw_va.cast_signed())
+        internal_free(mut state, pw_va)
+        match rw {
+            .Ok(v) => if v != 0i32 { handled = true }
+            .Err(e) => return .Err(e)
+        }
+        if !handled {
+            if hwnd != 0u64 && !cpl_owner_valid(hwnd, owner_id) {
+                return .Err(ERR_INVALID_WINDOW_HANDLE)
+            }
+            if !cpl_proc_valid(hmod, proc_va, expected_rva) {
+                return .Err(ERR_PROC_NOT_FOUND)
+            }
+            let units = str_to_utf16_units(ps)
+            if Shell32CHost.wide_to_mb(units, WC_NO_BEST_FIT_CHARS) is .Ok(mb) {
+                mb.push(0u8)
+                let pa_va = alloc_scratch_bytes(mut state, mb)
+                let ra = cpl_revalidate_and_call(hwnd, owner_id, hmod, proc_va, expected_rva, CPL_STARTWPARMSA, app_index, pa_va.cast_signed())
+                internal_free(mut state, pa_va)
+                match ra {
+                    .Ok(v) => if v != 0i32 { handled = true }
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    if !handled {
+        if cpl_revalidate_and_call(hwnd, owner_id, hmod, proc_va, expected_rva, CPL_DBLCLK, app_index, app_ldata) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}

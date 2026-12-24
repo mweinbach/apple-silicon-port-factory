@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/shlink124.rs (real CLSID_ShellLink
+// COM object, MS-SHLLINK codec, and Windows 2000 SP4 shell32.dll #187/#206-#208).
+// Copyright (C) 1997 Marcus Meissner, 1998-2002 Juergen Schmied,
+// 2005 Mike McCormack, the Wine project authors, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_ShellLink` binary `MS-SHLLINK` serialization/deserialization, checked
+/// unaligned `DATABLOCK_HEADER` snapshotting, 5-face object creation/pinning
+/// with `active_ops` + `retired_shell_links` reclamation, and `IUnknown`.
+namespace win32_shell32_c
+
+pub const SL_FACE_LINK_W: u8 = 0u8
+pub const SL_FACE_LINK_A: u8 = 1u8
+pub const SL_FACE_DATALIST: u8 = 2u8
+pub const SL_FACE_PSTREAM: u8 = 3u8
+pub const SL_FACE_PFILE: u8 = 4u8
+
+pub const SL_DATABLOCK_HDR_SIZE: u64 = 8u64
+pub const SL_CONTAINER_SIG: u32 = 0xFFFF_FFFFu32
+pub const SL_MAX_DATA_BLOCK_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const SL_MAX_LINK_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const SL_MAX_TEXT_CHARS: u64 = 32_768u64
+pub const SL_MAX_EXTRA_BLOCKS: u64 = 4096u64
+pub const SL_MAX_PIDL_BYTES: u64 = 0x10_0000u64
+
+pub const SL_HEADER_SIZE: u64 = 0x4Cu64
+pub const SLDF_HAS_ID_LIST: u32 = 0x0000_0001u32
+pub const SLDF_HAS_LINK_INFO: u32 = 0x0000_0002u32
+pub const SLDF_HAS_NAME: u32 = 0x0000_0004u32
+pub const SLDF_HAS_RELPATH: u32 = 0x0000_0008u32
+pub const SLDF_HAS_WORKINGDIR: u32 = 0x0000_0010u32
+pub const SLDF_HAS_ARGS: u32 = 0x0000_0020u32
+pub const SLDF_HAS_ICONLOCATION: u32 = 0x0000_0040u32
+pub const SLDF_UNICODE: u32 = 0x0000_0080u32
+pub const SLDF_STRUCTURAL_MASK: u32 = 0x0000_00FFu32
+
+pub const SL_SW_SHOWNORMAL: i32 = 1i32
+pub const SL_LMEM_ZEROINIT: u32 = 0x0040u32
+pub const SL_SHGDN_FORPARSING: u32 = 0x8000u32
+pub const SL_INTERNET_MAX_URL_LENGTH: u64 = 0x824u64
+pub const SL_WIN32_FIND_DATAA_SIZE: u64 = 320u64
+pub const SL_WIN32_FIND_DATAW_SIZE: u64 = 592u64
+
+pub fn ShellLinkData.default() -> ShellLinkData {
+    ShellLinkData {
+        dirty: false
+        revision: 1u64
+        flags: 0u32
+        file_attributes: 0u32
+        times: [0u8; 24]
+        file_size: 0u32
+        icon_index: 0i32
+        show_cmd: SL_SW_SHOWNORMAL
+        hotkey: 0u16
+        idlist: .None
+        link_info: .None
+        description: .None
+        relative_path: .None
+        working_dir: .None
+        arguments: .None
+        icon_location: .None
+        path: .None
+        cur_file: .None
+        extra_blocks: []
+    }
+}
+
+pub fn sl_bump_revision(mut d: ShellLinkData) {
+    let next = wrap_add64(d.revision, 1u64)
+    d.revision = if next == 0u64 { 1u64 } else { next }
+}
+
+pub fn sl_mark_dirty(mut d: ShellLinkData) {
+    d.dirty = true
+    sl_bump_revision(mut d)
+}
+
+pub fn sl_effective_path(d: ShellLinkData) -> Option<str> {
+    if d.path is .Some(p) {
+        if !p.is_empty() { return .Some(p.clone()) }
+    }
+    if d.idlist is .Some(raw) {
+        if decode_pidl_bytes_to_path(raw) is .Some(p) {
+            if !p.is_empty() { return .Some(move p) }
+        }
+    }
+    .None
+}
+
+pub fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    move out
+}
+
+pub fn clone_u16_vec(data: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    move out
+}
+
+pub fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn clone_opt_bytes(o: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match o {
+        .Some(b) => .Some(clone_bytes(b))
+        .None => .None
+    }
+}
+
+pub fn sl_snapshot_data_block(va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if va == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable(va, SL_DATABLOCK_HDR_SIZE, 1u64) { return .Err(E_POINTER) }
+    let .Some(cb_u32) = rd_u32(va) else { return .Err(E_POINTER) }
+    let .Some(sig) = rd_u32(va + 4u64) else { return .Err(E_POINTER) }
+    let cb = cb_u32.to_u64()
+    if cb < SL_DATABLOCK_HDR_SIZE || cb > SL_MAX_DATA_BLOCK_BYTES || sig == SL_CONTAINER_SIG {
+        return .Err(E_INVALIDARG)
+    }
+    if !readable(va, cb, 1u64) { return .Err(E_POINTER) }
+    let .Some(out) = read_bytes_vec(va, cb) else { return .Err(E_POINTER) }
+    if slice_u32_le(out, 0u64) != .Some(cb_u32) || slice_u32_le(out, 4u64) != .Some(sig) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move out)
+}
+
+pub fn sl_read_optional_wide(va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if va == 0u64 { return .Ok(.None) }
+    let units = match checked_u16_units(va, SL_MAX_TEXT_CHARS) {
+        .Ok(u) => move u
+        .Err(code) => {
+            return if code == ERR_NOACCESS { .Err(E_POINTER) } else { .Err(E_INVALIDARG) }
+        }
+    }
+    if units.len() == SL_MAX_TEXT_CHARS { return .Err(E_INVALIDARG) }
+    match utf16_units_to_str(units) {
+        .Some(s) => .Ok(.Some(move s))
+        .None => .Err(hresult_from_win32(ERR_NO_UNICODE_TRANSLATION))
+    }
+}
+
+pub fn sl_read_optional_ansi(va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if va == 0u64 { return .Ok(.None) }
+    let bytes = match checked_u8_units(va, SL_MAX_TEXT_CHARS) {
+        .Ok(b) => move b
+        .Err(code) => {
+            return if code == ERR_NOACCESS { .Err(E_POINTER) } else { .Err(E_INVALIDARG) }
+        }
+    }
+    if bytes.len() == SL_MAX_TEXT_CHARS { return .Err(E_INVALIDARG) }
+    if bytes.is_empty() { return .Ok(.Some("")) }
+    let wide = match Shell32CHost.mb_to_wide(bytes, 0u32) {
+        .Ok(w) => move w
+        .Err(code) => {
+            if code == ERR_NOT_SUPPORTED {
+                match (try std.text.from_utf8(bytes)).ok() {
+                    .Some(s) => return .Ok(.Some(move s))
+                    .None => return .Err(hresult_from_win32(ERR_NO_UNICODE_TRANSLATION))
+                }
+            }
+            return .Err(hresult_from_win32(code))
+        }
+    }
+    match utf16_units_to_str(wide) {
+        .Some(s) => .Ok(.Some(move s))
+        .None => .Err(hresult_from_win32(ERR_NO_UNICODE_TRANSLATION))
+    }
+}
+
+pub fn sl_write_ansi_trunc(text: str, dst: u64, cap: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let units = str_to_utf16_units(text)
+    if Shell32CHost.wide_to_mb(units, 0u32) is .Ok(mb) {
+        let take = min64(mb.len(), cap - 1u64)
+        for i in 0u64..take {
+            let _ = wr_u8(dst + i, mb[i])
+        }
+        let _ = wr_u8(dst + take, 0u8)
+        return
+    }
+    let _ = write_ansi_trunc(dst, cap, text)
+}
+
+pub fn sl_copy_optional_out(val: Option<str>, wide: bool, dst: u64, cch: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if dst == 0u64 || cch <= 0i32 { return E_INVALIDARG }
+    let cap = cch.cast_unsigned().to_u64()
+    let elem = if wide { 2u64 } else { 1u64 }
+    if !writable(dst, cap, elem) { return E_POINTER }
+    let text = match val {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    if wide {
+        let _ = write_wide_trunc(dst, cap, text)
+    } else {
+        sl_write_ansi_trunc(text, dst, cap)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Bounded MS-SHLLINK slice and COM `IStream` reader / encoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_string_data(raw: [u8], wide: bool) -> Result<str, i32> needs { Shell32CHost } {
+    if wide {
+        let n = raw.len() / 2u64
+        let units: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let .Some(u) = slice_u16_le(raw, i * 2u64) else { return .Err(E_FAIL) }
+            units.push(u)
+        }
+        if !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+            let _ = (try units.pop()).is_ok()
+        }
+        return match utf16_units_to_str(units) {
+            .Some(s) => .Ok(move s)
+            .None => .Err(E_FAIL)
+        }
+    }
+    let end = if !raw.is_empty() && raw[raw.len() - 1u64] == 0u8 { raw.len() - 1u64 } else { raw.len() }
+    if end == 0u64 { return .Ok("") }
+    let trimmed = raw[0u64..end]
+    match Shell32CHost.mb_to_wide(trimmed, 0u32) {
+        .Ok(w) => match utf16_units_to_str(w) {
+            .Some(s) => .Ok(move s)
+            .None => .Err(E_FAIL)
+        }
+        .Err(code) => {
+            if code == ERR_NOT_SUPPORTED {
+                match (try std.text.from_utf8_slice(trimmed)).ok() {
+                    .Some(s) => return .Ok(move s)
+                    .None => return .Err(E_FAIL)
+                }
+            }
+            .Err(hresult_from_win32(code))
+        }
+    }
+}
+
+priv fn slice_take(data: [u8], mut pos: u64, n: u64) -> Result<Vec<u8>, i32> {
+    let .Some(end) = checked_add64(pos, n) else { return .Err(STG_E_READFAULT) }
+    if end > data.len() { return .Err(STG_E_READFAULT) }
+    let out = clone_bytes(data[pos..end])
+    pos = end
+    .Ok(move out)
+}
+
+pub fn read_ms_shllink_slice(data: [u8]) -> Result<ShellLinkData, i32> needs { Shell32CHost } {
+    if data.len() < SL_HEADER_SIZE { return .Err(STG_E_READFAULT) }
+    if slice_u32_le(data, 0u64) != .Some(SL_HEADER_SIZE.to_u32()) { return .Err(E_FAIL) }
+    for i in 0u64..16u64 {
+        if data[4u64 + i] != CLSID_SHELL_LINK[i] { return .Err(E_FAIL) }
+    }
+    let flags = slice_u32_le(data, 20u64) ?? 0u32
+    let d = ShellLinkData.default()
+    d.flags = flags
+    d.file_attributes = slice_u32_le(data, 24u64) ?? 0u32
+    for i in 0u64..24u64 {
+        d.times[i] = data[28u64 + i]
+    }
+    d.file_size = slice_u32_le(data, 52u64) ?? 0u32
+    d.icon_index = (slice_u32_le(data, 56u64) ?? 0u32).cast_signed()
+    d.show_cmd = (slice_u32_le(data, 60u64) ?? 0u32).cast_signed()
+    d.hotkey = slice_u16_le(data, 64u64) ?? 0u16
+    let pos = SL_HEADER_SIZE
+
+    if (flags & SLDF_HAS_ID_LIST) != 0u32 {
+        let .Some(len_u16) = slice_u16_le(data, pos) else { return .Err(STG_E_READFAULT) }
+        pos += 2u64
+        let len = len_u16.to_u64()
+        if len < 2u64 { return .Err(E_FAIL) }
+        let idlist = match slice_take(data, mut pos, len) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if !validate_idlist_bytes(idlist) { return .Err(E_FAIL) }
+        d.idlist = .Some(move idlist)
+    }
+    if (flags & SLDF_HAS_LINK_INFO) != 0u32 {
+        let .Some(len_u32) = slice_u32_le(data, pos) else { return .Err(STG_E_READFAULT) }
+        let len = len_u32.to_u64()
+        if len < 0x1Cu64 { return .Err(E_FAIL) }
+        if len > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        let info = match slice_take(data, mut pos, len) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let hdr_sz = (slice_u32_le(info, 4u64) ?? 0u32).to_u64()
+        if hdr_sz > len || (hdr_sz != 0x1Cu64 && hdr_sz < 0x24u64) { return .Err(E_FAIL) }
+        d.link_info = .Some(move info)
+    }
+    let wide = (flags & SLDF_UNICODE) != 0u32
+    let bits: [u32; 5] = [SLDF_HAS_NAME, SLDF_HAS_RELPATH, SLDF_HAS_WORKINGDIR, SLDF_HAS_ARGS, SLDF_HAS_ICONLOCATION]
+    for bi in 0u64..5u64 {
+        let bit = bits[bi]
+        if (flags & bit) == 0u32 { continue }
+        let .Some(cnt_u16) = slice_u16_le(data, pos) else { return .Err(STG_E_READFAULT) }
+        pos += 2u64
+        let cnt = cnt_u16.to_u64()
+        if cnt > SL_MAX_TEXT_CHARS { return .Err(E_FAIL) }
+        let blen = if wide { cnt * 2u64 } else { cnt }
+        if blen > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        let raw = match slice_take(data, mut pos, blen) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let text = match decode_string_data(raw, wide) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+        match bi {
+            0u64 => d.description = .Some(move text)
+            1u64 => d.relative_path = .Some(move text)
+            2u64 => d.working_dir = .Some(move text)
+            3u64 => d.arguments = .Some(move text)
+            _ => d.icon_location = .Some(move text)
+        }
+    }
+    while pos < data.len() {
+        let .Some(bsz_u32) = slice_u32_le(data, pos) else { return .Err(STG_E_READFAULT) }
+        let bsz = bsz_u32.to_u64()
+        if bsz < 4u64 { break }
+        if bsz < SL_DATABLOCK_HDR_SIZE { return .Err(E_FAIL) }
+        if bsz > SL_MAX_LINK_BYTES || d.extra_blocks.len() >= SL_MAX_EXTRA_BLOCKS {
+            return .Err(STG_E_READFAULT)
+        }
+        let blk = match slice_take(data, mut pos, bsz) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if slice_u32_le(blk, 4u64) == .Some(SL_CONTAINER_SIG) { return .Err(E_FAIL) }
+        d.extra_blocks.push(move blk)
+    }
+    .Ok(move d)
+}
+
+priv fn stream_read_exact(
+    mut state: Shell32CState,
+    stream_va: u64,
+    buf_va: u64,
+    got_va: u64,
+    mut total_read: u64,
+    want: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(end_tot) = checked_add64(total_read, want) else { return .Err(STG_E_READFAULT) }
+    if end_tot > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let req = min64(want - out.len(), 0x4000u64)
+        let _ = wr_u32(got_va, 0u32)
+        let .Some(ret) = com_call_slot(mut state, stream_va, 3u64, buf_va, req, got_va) else {
+            return .Err(E_FAIL)
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 { return .Err(hr) }
+        let n = (rd_u32(got_va) ?? 0u32).to_u64()
+        if n == 0u64 || n > req { return .Err(STG_E_READFAULT) }
+        total_read += n
+        if total_read > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        for i in 0u64..n {
+            let .Some(b) = rd_u8(buf_va + i) else { return .Err(STG_E_READFAULT) }
+            out.push(b)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn stream_try_read_u32(
+    mut state: Shell32CState,
+    stream_va: u64,
+    buf_va: u64,
+    got_va: u64,
+    mut total_read: u64,
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let raw: [u8; 4] = [0u8; 4]
+    let filled: u64 = 0u64
+    while filled < 4u64 {
+        let req = 4u64 - filled
+        let _ = wr_u32(got_va, 0u32)
+        let .Some(ret) = com_call_slot(mut state, stream_va, 3u64, buf_va, req, got_va) else {
+            return .Err(E_FAIL)
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 { return .Err(hr) }
+        let n = (rd_u32(got_va) ?? 0u32).to_u64()
+        if n > req { return .Err(STG_E_READFAULT) }
+        if n == 0u64 {
+            return if filled == 0u64 { .Ok(.None) } else { .Err(STG_E_READFAULT) }
+        }
+        let .Some(nt) = checked_add64(total_read, n) else { return .Err(STG_E_READFAULT) }
+        if nt > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        total_read = nt
+        for i in 0u64..n {
+            let .Some(b) = rd_u8(buf_va + i) else { return .Err(STG_E_READFAULT) }
+            raw[filled + i] = b
+        }
+        filled += n
+    }
+    let v = raw[0u64].to_u32()
+        | (raw[1u64].to_u32() << 8u32)
+        | (raw[2u64].to_u32() << 16u32)
+        | (raw[3u64].to_u32() << 24u32)
+    .Ok(.Some(v))
+}
+
+priv fn read_ms_shllink_stream_inner(
+    mut state: Shell32CState,
+    stream_va: u64,
+    buf_va: u64,
+    got_va: u64,
+) -> Result<ShellLinkData, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let total: u64 = 0u64
+    let hdr = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, SL_HEADER_SIZE) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    if slice_u32_le(hdr, 0u64) != .Some(SL_HEADER_SIZE.to_u32()) { return .Err(E_FAIL) }
+    for i in 0u64..16u64 {
+        if hdr[4u64 + i] != CLSID_SHELL_LINK[i] { return .Err(E_FAIL) }
+    }
+    let flags = slice_u32_le(hdr, 20u64) ?? 0u32
+    let d = ShellLinkData.default()
+    d.flags = flags
+    d.file_attributes = slice_u32_le(hdr, 24u64) ?? 0u32
+    for i in 0u64..24u64 { d.times[i] = hdr[28u64 + i] }
+    d.file_size = slice_u32_le(hdr, 52u64) ?? 0u32
+    d.icon_index = (slice_u32_le(hdr, 56u64) ?? 0u32).cast_signed()
+    d.show_cmd = (slice_u32_le(hdr, 60u64) ?? 0u32).cast_signed()
+    d.hotkey = slice_u16_le(hdr, 64u64) ?? 0u16
+
+    if (flags & SLDF_HAS_ID_LIST) != 0u32 {
+        let lb = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, 2u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let len = (slice_u16_le(lb, 0u64) ?? 0u16).to_u64()
+        if len < 2u64 { return .Err(E_FAIL) }
+        let idlist = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, len) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if !validate_idlist_bytes(idlist) { return .Err(E_FAIL) }
+        d.idlist = .Some(move idlist)
+    }
+    if (flags & SLDF_HAS_LINK_INFO) != 0u32 {
+        let lb = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let len = (slice_u32_le(lb, 0u64) ?? 0u32).to_u64()
+        if len < 0x1Cu64 { return .Err(E_FAIL) }
+        if len > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        let rest = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, len - 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let info = move lb
+        push_bytes(mut info, rest)
+        let hdr_sz = (slice_u32_le(info, 4u64) ?? 0u32).to_u64()
+        if hdr_sz > len || (hdr_sz != 0x1Cu64 && hdr_sz < 0x24u64) { return .Err(E_FAIL) }
+        d.link_info = .Some(move info)
+    }
+    let wide = (flags & SLDF_UNICODE) != 0u32
+    let bits: [u32; 5] = [SLDF_HAS_NAME, SLDF_HAS_RELPATH, SLDF_HAS_WORKINGDIR, SLDF_HAS_ARGS, SLDF_HAS_ICONLOCATION]
+    for bi in 0u64..5u64 {
+        if (flags & bits[bi]) == 0u32 { continue }
+        let cb = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, 2u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let cnt = (slice_u16_le(cb, 0u64) ?? 0u16).to_u64()
+        if cnt > SL_MAX_TEXT_CHARS { return .Err(E_FAIL) }
+        let blen = if wide { cnt * 2u64 } else { cnt }
+        let raw = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, blen) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let text = match decode_string_data(raw, wide) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+        match bi {
+            0u64 => d.description = .Some(move text)
+            1u64 => d.relative_path = .Some(move text)
+            2u64 => d.working_dir = .Some(move text)
+            3u64 => d.arguments = .Some(move text)
+            _ => d.icon_location = .Some(move text)
+        }
+    }
+    while true {
+        let maybe_sz = match stream_try_read_u32(mut state, stream_va, buf_va, got_va, mut total) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(bsz_u32) = maybe_sz else { break }
+        let bsz = bsz_u32.to_u64()
+        if bsz < 4u64 { break }
+        if bsz < SL_DATABLOCK_HDR_SIZE { return .Err(E_FAIL) }
+        if bsz > SL_MAX_LINK_BYTES || d.extra_blocks.len() >= SL_MAX_EXTRA_BLOCKS {
+            return .Err(STG_E_READFAULT)
+        }
+        let rest = match stream_read_exact(mut state, stream_va, buf_va, got_va, mut total, bsz - 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let blk: Vec<u8> = Vec.with_capacity(bsz)
+        push_u32_le(mut blk, bsz_u32)
+        push_bytes(mut blk, rest)
+        if slice_u32_le(blk, 4u64) == .Some(SL_CONTAINER_SIG) { return .Err(E_FAIL) }
+        d.extra_blocks.push(move blk)
+    }
+    .Ok(move d)
+}
+
+pub fn read_ms_shllink_stream(mut state: Shell32CState, stream_va: u64) -> Result<ShellLinkData, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let buf_va = internal_alloc(mut state, 0x4000u64)
+    let got_va = internal_alloc(mut state, 4u64)
+    if buf_va == 0u64 || got_va == 0u64 {
+        internal_free(mut state, buf_va)
+        internal_free(mut state, got_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = read_ms_shllink_stream_inner(mut state, stream_va, buf_va, got_va)
+    internal_free(mut state, buf_va)
+    internal_free(mut state, got_va)
+    move res
+}
+
+priv fn push_bounded_sl(mut out: Vec<u8>, bytes: [u8]) -> Result<(), i32> {
+    let .Some(next) = checked_add64(out.len(), bytes.len()) else { return .Err(STG_E_MEDIUMFULL) }
+    if next > SL_MAX_LINK_BYTES { return .Err(STG_E_MEDIUMFULL) }
+    push_bytes(mut out, bytes)
+    .Ok(())
+}
+
+priv fn encode_sl_string_wide(mut out: Vec<u8>, s: str) -> Result<(), i32> {
+    let units = str_to_utf16_units(s)
+    if units.len() > SL_MAX_TEXT_CHARS || units.len() > 0xFFFFu64 { return .Err(E_FAIL) }
+    let .Some(blen) = checked_mul64(units.len(), 2u64) else { return .Err(STG_E_MEDIUMFULL) }
+    let .Some(need) = checked_add64(out.len() + 2u64, blen) else { return .Err(STG_E_MEDIUMFULL) }
+    if need > SL_MAX_LINK_BYTES { return .Err(STG_E_MEDIUMFULL) }
+    push_u16_le(mut out, units.len().to_u16())
+    for i in 0u64..units.len() {
+        push_u16_le(mut out, units[i])
+    }
+    .Ok(())
+}
+
+pub fn encode_ms_shllink(d: ShellLinkData) -> Result<Vec<u8>, i32> {
+    let structural: u32 = 0u32
+    if d.idlist.is_some() { structural |= SLDF_HAS_ID_LIST }
+    if d.link_info.is_some() { structural |= SLDF_HAS_LINK_INFO }
+    if d.description.is_some() { structural |= SLDF_HAS_NAME | SLDF_UNICODE }
+    if d.relative_path.is_some() { structural |= SLDF_HAS_RELPATH | SLDF_UNICODE }
+    if d.working_dir.is_some() { structural |= SLDF_HAS_WORKINGDIR | SLDF_UNICODE }
+    if d.arguments.is_some() { structural |= SLDF_HAS_ARGS | SLDF_UNICODE }
+    if d.icon_location.is_some() { structural |= SLDF_HAS_ICONLOCATION | SLDF_UNICODE }
+    let flags = (d.flags & (SLDF_STRUCTURAL_MASK ^ 0xFFFF_FFFFu32)) | structural
+
+    let out: Vec<u8> = Vec.with_capacity(SL_HEADER_SIZE)
+    push_u32_le(mut out, SL_HEADER_SIZE.to_u32())
+    for i in 0u64..16u64 { out.push(CLSID_SHELL_LINK[i]) }
+    push_u32_le(mut out, flags)
+    push_u32_le(mut out, d.file_attributes)
+    for i in 0u64..24u64 { out.push(d.times[i]) }
+    push_u32_le(mut out, d.file_size)
+    push_u32_le(mut out, d.icon_index.cast_unsigned())
+    push_u32_le(mut out, d.show_cmd.cast_unsigned())
+    push_u16_le(mut out, d.hotkey)
+    for _ in 0u64..10u64 { out.push(0u8) }
+
+    if d.idlist is .Some(idlist) {
+        if idlist.len() > 0xFFFFu64 { return .Err(E_FAIL) }
+        if out.len() + 2u64 > SL_MAX_LINK_BYTES { return .Err(STG_E_MEDIUMFULL) }
+        push_u16_le(mut out, idlist.len().to_u16())
+        if push_bounded_sl(mut out, idlist) is .Err(hr) { return .Err(hr) }
+    }
+    if d.link_info is .Some(info) {
+        if push_bounded_sl(mut out, info) is .Err(hr) { return .Err(hr) }
+    }
+    if d.description is .Some(s) {
+        if encode_sl_string_wide(mut out, s) is .Err(hr) { return .Err(hr) }
+    }
+    if d.relative_path is .Some(s) {
+        if encode_sl_string_wide(mut out, s) is .Err(hr) { return .Err(hr) }
+    }
+    if d.working_dir is .Some(s) {
+        if encode_sl_string_wide(mut out, s) is .Err(hr) { return .Err(hr) }
+    }
+    if d.arguments is .Some(s) {
+        if encode_sl_string_wide(mut out, s) is .Err(hr) { return .Err(hr) }
+    }
+    if d.icon_location is .Some(s) {
+        if encode_sl_string_wide(mut out, s) is .Err(hr) { return .Err(hr) }
+    }
+    for i in 0u64..d.extra_blocks.len() {
+        if push_bounded_sl(mut out, d.extra_blocks[i]) is .Err(hr) { return .Err(hr) }
+    }
+    let term: [u8; 4] = [0u8; 4]
+    if push_bounded_sl(mut out, term) is .Err(hr) { return .Err(hr) }
+    .Ok(move out)
+}
+
+pub fn write_all_to_stream(mut state: Shell32CState, stream_va: u64, data: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if data.is_empty() { return S_OK }
+    let buf_va = internal_alloc(mut state, min64(data.len(), 0x4000u64))
+    let wr_va = internal_alloc(mut state, 4u64)
+    if buf_va == 0u64 || wr_va == 0u64 {
+        internal_free(mut state, buf_va)
+        internal_free(mut state, wr_va)
+        return E_OUTOFMEMORY
+    }
+    let off: u64 = 0u64
+    let status = S_OK
+    while off < data.len() {
+        let chunk = min64(data.len() - off, 0x4000u64)
+        for i in 0u64..chunk {
+            let _ = wr_u8(buf_va + i, data[off + i])
+        }
+        let _ = wr_u32(wr_va, 0u32)
+        let .Some(ret) = com_call_slot(mut state, stream_va, 4u64, buf_va, chunk, wr_va) else {
+            status = E_FAIL
+            break
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 {
+            status = hr
+            break
+        }
+        let n = (rd_u32(wr_va) ?? 0u32).to_u64()
+        if n == 0u64 || n > chunk {
+            status = STG_E_WRITEFAULT
+            break
+        }
+        off += n
+    }
+    internal_free(mut state, buf_va)
+    internal_free(mut state, wr_va)
+    status
+}
+
+// ---------------------------------------------------------------------------
+// 5-face CLSID_ShellLink registry, operation pins, and IUnknown
+// ---------------------------------------------------------------------------
+
+pub fn sl_face_offset(face: u8) -> u64 {
+    match face {
+        0u8 => 0u64
+        1u8 => 8u64
+        2u8 => 16u64
+        3u8 => 24u64
+        _ => 32u64
+    }
+}
+
+priv fn sl_face_vtbl(state: Shell32CState, face: u8) -> u64 {
+    match face {
+        0u8 => state.vtables.sl_link_w
+        1u8 => state.vtables.sl_link_a
+        2u8 => state.vtables.sl_data_list
+        3u8 => state.vtables.sl_persist_stream
+        _ => state.vtables.sl_persist_file
+    }
+}
+
+pub fn sl_create(mut state: Shell32CState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let base = internal_alloc(mut state, 40u64)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if state.shell_links.contains(base) || state.retired_shell_links.contains(base) {
+        internal_free(mut state, base)
+        return .Err(E_UNEXPECTED)
+    }
+    let _ = wr_u64(base, state.vtables.sl_link_w)
+    let _ = wr_u64(base + 8u64, state.vtables.sl_link_a)
+    let _ = wr_u64(base + 16u64, state.vtables.sl_data_list)
+    let _ = wr_u64(base + 24u64, state.vtables.sl_persist_stream)
+    let _ = wr_u64(base + 32u64, state.vtables.sl_persist_file)
+    state.shell_links.insert(
+        base,
+        ShellLinkObj {
+            refs: 1u32
+            active_ops: 0u64
+            live: true
+            data: ShellLinkData.default()
+        },
+    )
+    .Ok(base)
+}
+
+pub fn sl_pin(mut state: Shell32CState, this: u64, face: u8) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if this == 0u64 { return .None }
+    let off = sl_face_offset(face)
+    let .Some(base) = checked_sub64(this, off) else { return .None }
+    let expected_vtbl = sl_face_vtbl(state, face)
+    if expected_vtbl == 0u64 { return .None }
+    let .Some(obj) = state.shell_links.remove(base) else { return .None }
+    if obj.refs == 0u32 {
+        state.shell_links.insert(base, move obj)
+        return .None
+    }
+    let ok = rd_u64(this) == .Some(expected_vtbl)
+    if ok {
+        obj.active_ops += 1u64
+    }
+    state.shell_links.insert(base, move obj)
+    if ok { .Some(base) } else { .None }
+}
+
+pub fn sl_unpin(mut state: Shell32CState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.shell_links.remove(base) is .Some(obj) {
+        obj.active_ops = sat_sub64(obj.active_ops, 1u64)
+        state.shell_links.insert(base, move obj)
+        return
+    }
+    if state.retired_shell_links.remove(base) is .Some(obj) {
+        obj.active_ops = sat_sub64(obj.active_ops, 1u64)
+        if !obj.live && obj.active_ops == 0u64 {
+            internal_free(mut state, base)
+        } else {
+            state.retired_shell_links.insert(base, move obj)
+        }
+    }
+}
+
+pub fn sl_take_obj(mut state: Shell32CState, base: u64) -> Option<(bool, ShellLinkObj)> {
+    if state.shell_links.remove(base) is .Some(obj) {
+        return .Some((true, move obj))
+    }
+    if state.retired_shell_links.remove(base) is .Some(obj) {
+        return .Some((false, move obj))
+    }
+    .None
+}
+
+pub fn sl_put_obj(mut state: Shell32CState, base: u64, in_live: bool, move obj: ShellLinkObj) {
+    if in_live {
+        state.shell_links.insert(base, move obj)
+    } else {
+        state.retired_shell_links.insert(base, move obj)
+    }
+}
+
+pub fn sl_qi(
+    mut state: Shell32CState,
+    this: u64,
+    face: u8,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if ppv_va == 0u64 || !writable(ppv_va, 1u64, 8u64) { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    if riid_va == 0u64 || !readable(riid_va, 16u64, 1u64) { return E_POINTER }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let target_face: Option<u8> = if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_ISHELL_LINK_W) {
+        .Some(SL_FACE_LINK_W)
+    } else if guid_eq(iid, IID_ISHELL_LINK_A) {
+        .Some(SL_FACE_LINK_A)
+    } else if guid_eq(iid, IID_ISHELL_LINK_DATA_LIST) {
+        .Some(SL_FACE_DATALIST)
+    } else if guid_eq(iid, IID_IPERSIST) || guid_eq(iid, IID_IPERSIST_STREAM) {
+        .Some(SL_FACE_PSTREAM)
+    } else if guid_eq(iid, IID_IPERSIST_FILE) {
+        .Some(SL_FACE_PFILE)
+    } else {
+        .None
+    }
+    let .Some(tf) = target_face else {
+        sl_unpin(mut state, base)
+        return E_NOINTERFACE
+    }
+    let .Some(obj) = state.shell_links.remove(base) else {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if obj.refs == 0u32 {
+        state.shell_links.insert(base, move obj)
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if obj.refs == 0xFFFF_FFFFu32 {
+        state.shell_links.insert(base, move obj)
+        sl_unpin(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    obj.refs += 1u32
+    state.shell_links.insert(base, move obj)
+    let _ = wr_u64(ppv_va, base + sl_face_offset(tf))
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+pub fn sl_add_ref(mut state: Shell32CState, this: u64, face: u8) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return 0u32 }
+    let res = if state.shell_links.remove(base) is .Some(obj) {
+        if obj.refs != 0u32 {
+            obj.refs = sat_add32(obj.refs, 1u32)
+        }
+        let r = obj.refs
+        state.shell_links.insert(base, move obj)
+        r
+    } else {
+        0u32
+    }
+    sl_unpin(mut state, base)
+    res
+}
+
+pub fn sl_release(mut state: Shell32CState, this: u64, face: u8) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return 0u32 }
+    let rem = if state.shell_links.remove(base) is .Some(obj) {
+        if obj.refs == 0u32 {
+            state.shell_links.insert(base, move obj)
+            0u32
+        } else if obj.refs == 1u32 {
+            obj.refs = 0u32
+            obj.live = false
+            state.retired_shell_links.insert(base, move obj)
+            0u32
+        } else {
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.shell_links.insert(base, move obj)
+            r
+        }
+    } else {
+        0u32
+    }
+    sl_unpin(mut state, base)
+    rem
+}
+
+/// Returns `true` when `clsid` is `CLSID_ShellLink` (`{00021401-0000-0000-c000-000000000046}`).
+pub fn is_shell_link_class(clsid: [u8; 16]) -> bool {
+    guid_eq(clsid, CLSID_SHELL_LINK)
+}
+
+/// Creates a `CLSID_ShellLink` COM object supporting `IShellLinkW`, `IShellLinkA`,
+/// `IShellLinkDataList`, `IPersistStream`, and `IPersistFile`.
+pub fn create_shell_link_instance(
+    mut state: Shell32CState,
+    clsid: [u8; 16],
+    iid: [u8; 16],
+    outer: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !guid_eq(clsid, CLSID_SHELL_LINK) { return .None }
+    if out_va == 0u64 || !writable(out_va, 1u64, 8u64) { return .Some(E_POINTER) }
+    let _ = wr_u64(out_va, 0u64)
+    if outer != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    let base = match sl_create(mut state) {
+        .Ok(b) => b
+        .Err(hr) => return .Some(hr)
+    }
+    let iid_va = alloc_scratch_guid(mut state, iid)
+    if iid_va == 0u64 {
+        let _ = sl_release(mut state, base, SL_FACE_LINK_W)
+        return .Some(E_OUTOFMEMORY)
+    }
+    let hr = sl_qi(mut state, base, SL_FACE_LINK_W, iid_va, out_va)
+    internal_free(mut state, iid_va)
+    let _ = sl_release(mut state, base, SL_FACE_LINK_W)
+    .Some(hr)
+}

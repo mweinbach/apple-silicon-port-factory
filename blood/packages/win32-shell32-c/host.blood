@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/ cross-module integration points.
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host callback service (`Shell32CHost`) bridging `win32_shell32_c`
+/// to sibling packages (`win32-kernel32`, `win32-user-gdi-advapi`, `win32-registry`,
+/// `win32-com-shell`, `win32-ole32-*`, `win32-shlwapi-*`, `win32-comctl32-ext`,
+/// `win32-shell32-core`, `win32-shell32-b`, `win32-window`, `winspool`, `iphlpapi`,
+/// and `port-runner` guest callback execution / PE loading).
+///
+/// The default `Shell32CHost.Unavailable` layer is strictly fail-closed and
+/// never fabricates success for unimplemented cross-package operations.
+namespace win32_shell32_c
+
+@derive(Eq, Show)
+pub struct HostWindowInfo {
+    pub identity: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub class_name: str = ""
+    pub wnd_extra: i32 = 0i32
+    pub style: u32 = 0u32
+    pub destroying: bool = false
+    pub native_control: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileStat {
+    pub exists: bool = false
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub nlink: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct HostIconFrame {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+    pub mask: Vec<u8>
+    pub depth: u16
+}
+
+@derive(Eq)
+pub struct RecycleBinEntry {
+    pub name: str
+    pub payload_is_dir: bool
+    pub payload_size: u64
+    /// `.Some((meta_file_len, first_28_bytes))` for a valid `$I` regular file,
+    /// or `.None` when missing / non-regular / hard-linked / protected.
+    pub meta_header: Option<(u64, [u8; 28])>
+}
+
+@derive(Eq, Show)
+pub struct SpoolerPrinter {
+    pub name: str
+    pub driver_name: str
+    pub port_name: str
+    pub attributes: u32
+    pub status: u32
+    pub paper_size: i16
+    pub orientation: i16
+    pub copies: i16
+    pub color: i16
+    pub duplex: i16
+}
+
+@derive(Eq, Show)
+pub struct SpoolerJob {
+    pub id: u32
+    pub printer_name: str
+    pub document: str
+    pub status: u32
+    pub pages_printed: u32
+    pub total_pages: u32
+}
+
+@derive(Eq, Show)
+pub struct SpoolerSnapshot {
+    pub default_printer: Option<str>
+    pub printers: Vec<SpoolerPrinter>
+    pub jobs: Vec<SpoolerJob>
+}
+
+@derive(Eq, Show)
+pub struct CplPinnedFile {
+    pub pin_id: u64
+    pub resolved_path: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct RecentDocInfo {
+    pub canonical_name: str
+    pub is_dir: bool
+}
+
+/// Decoupled host service for `win32_shell32_c` (`default Shell32CHost.Unavailable`).
+pub service Shell32CHost default Shell32CHost.Unavailable {
+    // Guest VM memory probes, heap/COM allocators, and Win64 guest callbacks
+    fn is_accessible(va: u64, len: u64, write: bool) -> bool
+    fn heap_size(va: u64) -> Option<u64>
+    fn is_callable(fn_va: u64) -> bool
+    fn is_guest_pe_code(fn_va: u64) -> bool
+    fn is_validated_callback_target(fn_va: u64) -> bool
+    fn call_guest(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> Option<u64>
+    fn cotask_alloc(bytes: u64) -> u64
+    fn cotask_free(va: u64)
+    fn local_alloc(flags: u32, bytes: u64) -> u64
+    fn local_free(va: u64)
+    fn global_lock_info(hmem: u64) -> Option<(u64, u64)>
+    fn global_unlock(hmem: u64)
+    fn sh_lock_shared_waitop(hmem: u64, pid: u32) -> Result<(u64, u64), u32>
+    fn sh_unlock_shared(view_va: u64)
+
+    // Process, thread, metrics, time, sync events, and verified CPL loader
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn get_tick_count() -> u32
+    fn get_version() -> u32
+    fn get_system_metrics(index: i32) -> i32
+    fn get_sys_color(index: i32) -> u32
+    fn is_process_dpi_aware() -> bool
+    fn has_loader() -> bool
+    /// Returns `(guest_handle, unique_event_object_id)` for an auto-reset event.
+    fn create_auto_event() -> Option<(u64, u64)>
+    /// Returns `unique_event_object_id` for a manual-reset internal wake event.
+    fn create_manual_wake_event() -> Option<u64>
+    fn event_object_id(handle: u64) -> Option<u64>
+    fn set_event_by_id(obj_id: u64)
+    fn insert_event_handle(obj_id: u64) -> u64
+    fn close_handle(handle: u64)
+    /// `0` = `event_id` signaled, `1` = `cancel_id` signaled, `0x102` = timeout, `0xFFFF_FFFF` = fail.
+    fn wait_for_event_or_cancel(event_id: u64, cancel_id: u64, timeout_ms: u32) -> u32
+    fn pin_and_read_cpl(path: str) -> Result<CplPinnedFile, u32>
+    fn load_verified_cpl(pin_id: u64, resolved_path: str, bytes: [u8]) -> Result<u64, u32>
+    fn release_cpl_pin(pin_id: u64)
+    fn free_library(hmod: u64)
+    fn is_cpl_module_live(hmod: u64) -> bool
+    fn get_proc_address(hmod: u64, name: str) -> u64
+    fn module_from_address(va: u64) -> Option<u64>
+    fn load_string_w(hmod: u64, id: u32) -> Option<str>
+
+    // Codepage, paths, VFS, profiles, recycle bin, and SID
+    fn mb_to_wide(bytes: [u8], flags: u32) -> Result<Vec<u16>, u32>
+    fn wide_to_mb(units: [u16], flags: u32) -> Result<Vec<u8>, u32>
+    fn cwd() -> Option<str>
+    fn absolute_path(path: str) -> Option<str>
+    fn normalize_path(path: str) -> Option<str>
+    fn get_short_path_w(path: str) -> Option<str>
+    fn get_short_path_a(bytes: [u8]) -> Option<Vec<u8>>
+    fn she_get_dir_w(drive1: u32) -> Result<str, u32>
+    fn she_change_dir_ex_w(dir: str) -> u32
+    fn get_file_attributes(path: str) -> Result<u32, u32>
+    fn set_file_attributes(path: str, attrs: u32) -> Result<(), u32>
+    fn get_drive_type(root: str) -> u32
+    fn drive_type(idx: i32) -> u32
+    fn is_net_drive(idx: i32) -> bool
+    fn checked_host_stat(path: str, write: bool) -> Result<HostFileStat, u32>
+    fn host_file_is_regular(path: str) -> bool
+    fn list_dir_subdirs(dir: str) -> Result<Vec<str>, u32>
+    fn read_local_guest_file(path: str, max_bytes: u64, require_single_link: bool) -> Result<Vec<u8>, u32>
+    fn read_guest_file_optional(path: str, max_bytes: u64) -> Result<Option<Vec<u8>>, u32>
+    fn open_and_read_file_stgm(path: str, access: u32, share: u32, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn stage_write_file(path: str, data: [u8]) -> Result<(), u32>
+    fn write_new_guest_file(folder: str, path: str, data: [u8]) -> Result<(), u32>
+    fn list_local_drive_mounts() -> Vec<u8>
+    /// `.Ok(.None)` = no `$Recycle.Bin/<sid>` folder; `.Ok(.Some(entries))` = directory entries; `.Err(hr)`.
+    fn open_recycle_bin_entries(letter: u8, sid: str) -> Result<Option<Vec<RecycleBinEntry>>, i32>
+    fn get_private_profile_section(section: str, filename: str, max_units: u32) -> Result<Vec<u16>, u32>
+    fn write_private_profile_string(section: str, key: str, value: Option<str>, filename: str) -> Result<(), u32>
+    fn profile498_record(filename: str, units: [u16])
+    fn profile498_invalidate(filename: str)
+    fn current_user_sid() -> Option<str>
+    fn parse_ini_section_bytes(bytes: [u8], section: str) -> Option<str>
+
+    // Registry, COM, shlwapi, and sibling shell32 operations
+    fn reg_open_key(root: u64, sub: Option<str>, access: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_enum_key(hkey: u64, index: u32) -> Result<str, u32>
+    fn reg_get_value(root: u64, sub: Option<str>, name: Option<str>, rrf_flags: u32) -> Result<(u32, Vec<u8>), u32>
+    fn reg_set_key_value(root: u64, sub: str, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_key_value(root: u64, sub: str, name: str) -> u32
+    fn co_initialize_ex(flags: u32) -> i32
+    fn co_uninitialize()
+    fn ole_initialize() -> i32
+    fn ole_uninitialize()
+    fn co_create_instance(clsid: [u8; 16], clsctx: u32, iid: [u8; 16]) -> Result<u64, i32>
+    fn sh_co_create_instance(clsid: [u8; 16], iid: [u8; 16]) -> Result<u64, i32>
+    fn clsid_from_string(text: str) -> Option<[u8; 16]>
+    fn sh_create_stream_on_file_read(path: str) -> Result<u64, i32>
+    fn sh_create_item_from_parsing_name(path: str, iid: [u8; 16]) -> Result<u64, i32>
+    fn sh_create_shell_item(parent_va: u64, folder_va: u64, child_va: u64) -> Result<u64, i32>
+    fn sh_get_idlist_from_object(obj_va: u64) -> Result<u64, i32>
+    fn sh_bind_to_parent(pidl_bytes: [u8], iid: [u8; 16]) -> Result<(u64, u64), i32>
+    fn cidl_data_create_from_id_array(pidl_bytes: [u8]) -> Result<u64, i32>
+    fn sh_get_special_folder_path(csidl: i32) -> Option<str>
+    fn current_shell_folder(csidl: i32) -> Option<str>
+    fn sh_browse_for_folder(owner: u64, flags: u32) -> Option<str>
+    fn sh_change_notify(event_id: u32, flags: u32, item1_pidl: [u8], item2_pidl: [u8])
+    fn sh_change_notify_created(path: str, is_dir: bool)
+    fn shell_execute_w(owner: u64, verb: Option<str>, file: str, dir: Option<str>, show: i32) -> u64
+    fn recent_doc_info(name: str) -> Result<RecentDocInfo, u32>
+    fn create_recent_link(folder: str, canonical_name: str, leaf: str) -> Result<(str, Option<str>), i32>
+    fn sh_load_indirect_string(source: str) -> Option<str>
+    fn str_ret_to_buf_w(strret_va: u64, pidl_va: u64, dst_va: u64, cap: u32) -> i32
+    fn str_ret_to_buf_w_local(strret_va: u64, pidl_bytes: [u8], child_off: u64) -> Option<Vec<u16>>
+    fn il_free(pidl_va: u64)
+    fn publish_system_images(handles: [u64; 5], count: u64)
+
+    // User32, DDE, IPHLPAPI, spooler, icons, and comctl32 image lists
+    fn is_window(hwnd: u64) -> bool
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo>
+    fn get_client_rect(hwnd: u64) -> Option<ShellRect>
+    fn get_window_rect(hwnd: u64) -> Option<ShellRect>
+    fn get_cursor_pos() -> Option<ShellPoint>
+    fn get_window_long_w(hwnd: u64, idx: i32) -> i32
+    fn set_window_long_w(hwnd: u64, idx: i32, val: i32) -> i32
+    fn get_window_text_units(hwnd: u64, max_units: u32) -> Option<Vec<u16>>
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64
+    fn get_scroll_pos(hwnd: u64, vertical: bool) -> Option<i32>
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn set_dlg_item_text_w(hwnd: u64, id: i32, text: str)
+    fn enable_window(hwnd: u64, enable: bool)
+    fn end_dialog(hwnd: u64, result: i64)
+    fn is_interactive_desktop() -> bool
+    fn is_macos_active() -> bool
+    fn is_main_thread() -> bool
+    fn is_single_surface_mode() -> bool
+    fn dialog_box_indirect_w(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64
+    fn register_netaddr_class(proc_va: u64, prev_class_id: Option<u64>) -> Result<u64, u32>
+    fn edit_wndproc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64
+    fn parse_network_string(text_units: [u16], mask: u32) -> Result<(Vec<u8>, u16, u8), u32>
+    fn dde_init_service(cb_va: u64, flags: u32) -> Result<u32, u32>
+    fn dde_uninit(id: u32) -> bool
+    fn dde_query_string(id: u32, hsz: u64) -> Option<str>
+    fn dde_create_data(id: u32, data: [u8], item: u64, fmt: u32) -> u64
+    fn spooler_snapshot() -> Option<SpoolerSnapshot>
+    fn private_extract_icons_w(
+        file: str,
+        index: i32,
+        cx: i32,
+        cy: i32,
+        want_icons: bool,
+        want_ids: bool,
+        count: u32,
+        flags: u32,
+    ) -> (u32, Vec<u64>, Vec<u32>)
+    fn private_extract_icon_ex(
+        file: str,
+        index: i32,
+        wide: bool,
+        want_large: bool,
+        want_small: bool,
+        count: u32,
+    ) -> (u32, Vec<u64>, Vec<u64>)
+    fn file_icon_from_bytes(name: str, file_bytes: [u8], index: i32, w: i32, h: i32) -> u64
+    fn icon_group_index(file: str, res_id: i32) -> Option<u32>
+    fn icon_group_by_image(file: str, image_id: u16, w: i32, h: i32) -> Option<u32>
+    fn icon_previews(file: str, first: u64, count: u64) -> Vec<u64>
+    fn load_icon_id(id: u32) -> u64
+    fn create_icon(w: i32, h: i32, and_mask: [u8], color_bgra: [u8]) -> u64
+    fn copy_icon(h: u64) -> u64
+    fn copy_icon_resized(h: u64, w: i32, h2: i32) -> u64
+    fn destroy_icon(h: u64)
+    fn icon_dimensions(h: u64, icon_only: bool) -> Option<(u32, u32)>
+    fn icon_frame(h: u64) -> Option<HostIconFrame>
+    fn imagelist_create(w: i32, h: i32, flags: u32, initial: i32, grow: i32) -> u64
+    fn imagelist_destroy(h: u64)
+    fn imagelist_get_icon_size(h: u64) -> Option<(i32, i32)>
+    fn imagelist_get_icon(h: u64, idx: i32) -> u64
+    fn imagelist_qi(h: u64, iid: [u8; 16]) -> Result<u64, i32>
+    fn imagelist_set_overlays(handles: [u64; 5], pos: i32, slot: i32) -> bool
+    fn imagelist_publish_batch(
+        handles: [u64; 5],
+        icons: [u64; 5],
+        expected_len: u64,
+        slot: u64,
+        overlay: Option<i32>,
+    ) -> bool
+    fn imagelist_swap_contents(dst: [u64; 5], src: [u64; 5]) -> bool
+    fn drag_begin(himl: u64, idx: i32, hx: i32, hy: i32) -> Option<u64>
+    fn drag_is_active(token: u64) -> bool
+    fn drag_end(token: u64) -> bool
+    /// `action`: `0` = Enter, `1` = Move, `2` = Show (`x != 0`), `3` = Leave.
+    fn drag_update(token: u64, action: u32, hwnd: u64, x: i32, y: i32) -> bool
+}
+
+/// Strictly fail-closed default host layer. Never fabricates success.
+pub layer Shell32CHost.Unavailable : Shell32CHost {
+    fn is_accessible(_va: u64, _len: u64, _write: bool) -> bool { false }
+    fn heap_size(_va: u64) -> Option<u64> { .None }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn is_guest_pe_code(_fn_va: u64) -> bool { false }
+    fn is_validated_callback_target(_fn_va: u64) -> bool { false }
+    fn call_guest(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> { .None }
+    fn cotask_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn cotask_free(_va: u64) {}
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn local_free(_va: u64) {}
+    fn global_lock_info(_hmem: u64) -> Option<(u64, u64)> { .None }
+    fn global_unlock(_hmem: u64) {}
+    fn sh_lock_shared_waitop(_hmem: u64, _pid: u32) -> Result<(u64, u64), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn sh_unlock_shared(_view_va: u64) {}
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn get_version() -> u32 { 0u32 }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn is_process_dpi_aware() -> bool { false }
+    fn has_loader() -> bool { false }
+    fn create_auto_event() -> Option<(u64, u64)> { .None }
+    fn create_manual_wake_event() -> Option<u64> { .None }
+    fn event_object_id(_handle: u64) -> Option<u64> { .None }
+    fn set_event_by_id(_obj_id: u64) {}
+    fn insert_event_handle(_obj_id: u64) -> u64 { 0u64 }
+    fn close_handle(_handle: u64) {}
+    fn wait_for_event_or_cancel(_event_id: u64, _cancel_id: u64, _timeout_ms: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn pin_and_read_cpl(_path: str) -> Result<CplPinnedFile, u32> { .Err(ERR_MOD_NOT_FOUND) }
+    fn load_verified_cpl(_pin_id: u64, _resolved_path: str, _bytes: [u8]) -> Result<u64, u32> { .Err(ERR_MOD_NOT_FOUND) }
+    fn release_cpl_pin(_pin_id: u64) {}
+    fn free_library(_hmod: u64) {}
+    fn is_cpl_module_live(_hmod: u64) -> bool { false }
+    fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
+    fn module_from_address(_va: u64) -> Option<u64> { .None }
+    fn load_string_w(_hmod: u64, _id: u32) -> Option<str> { .None }
+
+    fn mb_to_wide(_bytes: [u8], _flags: u32) -> Result<Vec<u16>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn wide_to_mb(_units: [u16], _flags: u32) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn cwd() -> Option<str> { .None }
+    fn absolute_path(_path: str) -> Option<str> { .None }
+    fn normalize_path(_path: str) -> Option<str> { .None }
+    fn get_short_path_w(_path: str) -> Option<str> { .None }
+    fn get_short_path_a(_bytes: [u8]) -> Option<Vec<u8>> { .None }
+    fn she_get_dir_w(_drive1: u32) -> Result<str, u32> { .Err(ERR_INVALID_DRIVE) }
+    fn she_change_dir_ex_w(_dir: str) -> u32 { ERR_NOT_SUPPORTED }
+    fn get_file_attributes(_path: str) -> Result<u32, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn set_file_attributes(_path: str, _attrs: u32) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn get_drive_type(_root: str) -> u32 { 1u32 }
+    fn drive_type(_idx: i32) -> u32 { 1u32 }
+    fn is_net_drive(_idx: i32) -> bool { false }
+    fn checked_host_stat(_path: str, _write: bool) -> Result<HostFileStat, u32> { .Err(ERR_PATH_NOT_FOUND) }
+    fn host_file_is_regular(_path: str) -> bool { false }
+    fn list_dir_subdirs(_dir: str) -> Result<Vec<str>, u32> { .Err(ERR_PATH_NOT_FOUND) }
+    fn read_local_guest_file(_path: str, _max_bytes: u64, _req: bool) -> Result<Vec<u8>, u32> { .Err(ERR_ACCESS_DENIED) }
+    fn read_guest_file_optional(_path: str, _max_bytes: u64) -> Result<Option<Vec<u8>>, u32> { .Err(ERR_PATH_NOT_FOUND) }
+    fn open_and_read_file_stgm(_path: str, _access: u32, _share: u32, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn stage_write_file(_path: str, _data: [u8]) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn write_new_guest_file(_folder: str, _path: str, _data: [u8]) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn list_local_drive_mounts() -> Vec<u8> { [] }
+    fn open_recycle_bin_entries(_letter: u8, _sid: str) -> Result<Option<Vec<RecycleBinEntry>>, i32> {
+        .Err(hresult_from_win32(ERR_PATH_NOT_FOUND))
+    }
+    fn get_private_profile_section(_section: str, _filename: str, _max_units: u32) -> Result<Vec<u16>, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn write_private_profile_string(_section: str, _key: str, _value: Option<str>, _filename: str) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn profile498_record(_filename: str, _units: [u16]) {}
+    fn profile498_invalidate(_filename: str) {}
+    fn current_user_sid() -> Option<str> { .None }
+    fn parse_ini_section_bytes(_bytes: [u8], _section: str) -> Option<str> { .None }
+
+    fn reg_open_key(_root: u64, _sub: Option<str>, _access: u32) -> Result<u64, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_enum_key(_hkey: u64, _index: u32) -> Result<str, u32> { .Err(ERR_NO_MORE_ITEMS) }
+    fn reg_get_value(_root: u64, _sub: Option<str>, _name: Option<str>, _rrf_flags: u32) -> Result<(u32, Vec<u8>), u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn reg_set_key_value(_root: u64, _sub: str, _name: str, _reg_type: u32, _data: [u8]) -> u32 { ERR_NOT_SUPPORTED }
+    fn reg_delete_key_value(_root: u64, _sub: str, _name: str) -> u32 { ERR_NOT_SUPPORTED }
+    fn co_initialize_ex(_flags: u32) -> i32 { E_NOTIMPL }
+    fn co_uninitialize() {}
+    fn ole_initialize() -> i32 { E_NOTIMPL }
+    fn ole_uninitialize() {}
+    fn co_create_instance(_clsid: [u8; 16], _clsctx: u32, _iid: [u8; 16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_co_create_instance(_clsid: [u8; 16], _iid: [u8; 16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn clsid_from_string(text: str) -> Option<[u8; 16]> { parse_guid_braced(text) }
+    fn sh_create_stream_on_file_read(_path: str) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_item_from_parsing_name(_path: str, _iid: [u8; 16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_create_shell_item(_parent_va: u64, _folder_va: u64, _child_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_idlist_from_object(_obj_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_bind_to_parent(_pidl_bytes: [u8], _iid: [u8; 16]) -> Result<(u64, u64), i32> { .Err(E_NOTIMPL) }
+    fn cidl_data_create_from_id_array(_pidl_bytes: [u8]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn sh_get_special_folder_path(_csidl: i32) -> Option<str> { .None }
+    fn current_shell_folder(_csidl: i32) -> Option<str> { .None }
+    fn sh_browse_for_folder(_owner: u64, _flags: u32) -> Option<str> { .None }
+    fn sh_change_notify(_event_id: u32, _flags: u32, _item1: [u8], _item2: [u8]) {}
+    fn sh_change_notify_created(_path: str, _is_dir: bool) {}
+    fn shell_execute_w(_owner: u64, _verb: Option<str>, _file: str, _dir: Option<str>, _show: i32) -> u64 { 31u64 }
+    fn recent_doc_info(_name: str) -> Result<RecentDocInfo, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn create_recent_link(_folder: str, _canonical: str, _leaf: str) -> Result<(str, Option<str>), i32> { .Err(E_NOTIMPL) }
+    fn sh_load_indirect_string(_source: str) -> Option<str> { .None }
+    fn str_ret_to_buf_w(_strret_va: u64, _pidl_va: u64, _dst_va: u64, _cap: u32) -> i32 { E_NOTIMPL }
+    fn str_ret_to_buf_w_local(_strret_va: u64, _pidl_bytes: [u8], _child_off: u64) -> Option<Vec<u16>> { .None }
+    fn il_free(_pidl_va: u64) {}
+    fn publish_system_images(_handles: [u64; 5], _count: u64) {}
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn window_info(_hwnd: u64) -> Option<HostWindowInfo> { .None }
+    fn get_client_rect(_hwnd: u64) -> Option<ShellRect> { .None }
+    fn get_window_rect(_hwnd: u64) -> Option<ShellRect> { .None }
+    fn get_cursor_pos() -> Option<ShellPoint> { .None }
+    fn get_window_long_w(_hwnd: u64, _idx: i32) -> i32 { 0i32 }
+    fn set_window_long_w(_hwnd: u64, _idx: i32, _val: i32) -> i32 { 0i32 }
+    fn get_window_text_units(_hwnd: u64, _max_units: u32) -> Option<Vec<u16>> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn get_scroll_pos(_hwnd: u64, _vertical: bool) -> Option<i32> { .None }
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text_w(_hwnd: u64, _id: i32, _text: str) {}
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn end_dialog(_hwnd: u64, _result: i64) {}
+    fn is_interactive_desktop() -> bool { false }
+    fn is_macos_active() -> bool { false }
+    fn is_main_thread() -> bool { false }
+    fn is_single_surface_mode() -> bool { false }
+    fn dialog_box_indirect_w(_template: [u8], _owner: u64, _proc_va: u64, _init_param: i64) -> i64 { -1i64 }
+    fn register_netaddr_class(_proc_va: u64, _prev: Option<u64>) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn edit_wndproc(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn parse_network_string(_text_units: [u16], _mask: u32) -> Result<(Vec<u8>, u16, u8), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn dde_init_service(_cb_va: u64, _flags: u32) -> Result<u32, u32> { .Err(ERR_DLL_INIT_FAILED) }
+    fn dde_uninit(_id: u32) -> bool { false }
+    fn dde_query_string(_id: u32, _hsz: u64) -> Option<str> { .None }
+    fn dde_create_data(_id: u32, _data: [u8], _item: u64, _fmt: u32) -> u64 { 0u64 }
+    fn spooler_snapshot() -> Option<SpoolerSnapshot> { .None }
+    fn private_extract_icons_w(
+        _file: str, _index: i32, _cx: i32, _cy: i32, _wi: bool, _wid: bool, _count: u32, _flags: u32,
+    ) -> (u32, Vec<u64>, Vec<u32>) { (0xFFFF_FFFFu32, [], []) }
+    fn private_extract_icon_ex(
+        _file: str, _index: i32, _wide: bool, _wl: bool, _ws: bool, _count: u32,
+    ) -> (u32, Vec<u64>, Vec<u64>) { (0xFFFF_FFFFu32, [], []) }
+    fn file_icon_from_bytes(_name: str, _bytes: [u8], _index: i32, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn icon_group_index(_file: str, _res_id: i32) -> Option<u32> { .None }
+    fn icon_group_by_image(_file: str, _image_id: u16, _w: i32, _h: i32) -> Option<u32> { .None }
+    fn icon_previews(_file: str, _first: u64, _count: u64) -> Vec<u64> { [] }
+    fn load_icon_id(_id: u32) -> u64 { 0u64 }
+    fn create_icon(_w: i32, _h: i32, _and_mask: [u8], _color_bgra: [u8]) -> u64 { 0u64 }
+    fn copy_icon(_h: u64) -> u64 { 0u64 }
+    fn copy_icon_resized(_h: u64, _w: i32, _h2: i32) -> u64 { 0u64 }
+    fn destroy_icon(_h: u64) {}
+    fn icon_dimensions(_h: u64, _icon_only: bool) -> Option<(u32, u32)> { .None }
+    fn icon_frame(_h: u64) -> Option<HostIconFrame> { .None }
+    fn imagelist_create(_w: i32, _h: i32, _flags: u32, _initial: i32, _grow: i32) -> u64 { 0u64 }
+    fn imagelist_destroy(_h: u64) {}
+    fn imagelist_get_icon_size(_h: u64) -> Option<(i32, i32)> { .None }
+    fn imagelist_get_icon(_h: u64, _idx: i32) -> u64 { 0u64 }
+    fn imagelist_qi(_h: u64, _iid: [u8; 16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn imagelist_set_overlays(_handles: [u64; 5], _pos: i32, _slot: i32) -> bool { false }
+    fn imagelist_publish_batch(_handles: [u64; 5], _icons: [u64; 5], _elen: u64, _slot: u64, _ov: Option<i32>) -> bool { false }
+    fn imagelist_swap_contents(_dst: [u64; 5], _src: [u64; 5]) -> bool { false }
+    fn drag_begin(_himl: u64, _idx: i32, _hx: i32, _hy: i32) -> Option<u64> { .None }
+    fn drag_is_active(_token: u64) -> bool { false }
+    fn drag_end(_token: u64) -> bool { false }
+    fn drag_update(_token: u64, _action: u32, _hwnd: u64, _x: i32, _y: i32) -> bool { false }
+}

@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_volumes,wine_open}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/{recyclebin,shellord,shlfileop}.c
+// and include/{shellapi,shlobj}.h.
+// Copyright (C) 1997 Marcus Meissner, 1998 Juergen Schmied, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-volume shell services (`SHFormatDrive`, `SHIsFileAvailableOffline`,
+/// `SHQueryRecycleBinA/W`, `SHEmptyRecycleBinA/W`, `SHUpdateRecycleBinIcon`)
+/// and file-open wait operations (`#97` `SHWaitForFileToOpen`,
+/// `#103` `SignalFileOpen`, `#648` `SHWaitOp_Operate`).
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// Guest-volume shell services (`wine_volumes.rs`)
+// ---------------------------------------------------------------------------
+
+priv const SHFMT_ERROR: u32 = 0xFFFF_FFFFu32
+priv const SHFMT_NOFORMAT: u32 = 0xFFFF_FFFDu32
+priv const RB_INFO_SIZE: u64 = 24u64
+priv const SHCNE_UPDATEITEM: u32 = 0x2000u32
+
+pub fn sh_format_drive(owner: u64, drive: u32, _format: u32, options: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if owner == 0u64 || drive >= 26u32 || (options & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return SHFMT_ERROR
+    }
+    if !valid_owner_hwnd(owner) {
+        return SHFMT_ERROR
+    }
+    if Shell32CHost.drive_type(drive.cast_signed()) == 1u32 {
+        set_last_error(ERR_INVALID_DRIVE)
+    } else {
+        set_last_error(ERR_NOT_SUPPORTED)
+    }
+    SHFMT_NOFORMAT
+}
+
+pub fn sh_is_file_available_offline(name_va: u64, status_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if status_va != 0u64 && !writable(status_va, 1u64, 4u64) {
+        return E_POINTER
+    }
+    let raw = match read_text(name_va, true, 32_768u64) {
+        .Ok(s) => s.replace("/", r"\")
+        .Err(_) => return E_INVALIDARG
+    }
+    if raw.is_empty() || has_wildcard_or_invalid_chars(raw) {
+        return E_INVALIDARG
+    }
+    let remote = if is_unc_path(raw) {
+        unc_has_server_and_share(raw)
+    } else {
+        match path_drive_letter(raw) {
+            .Some(letter) => {
+                raw.len() > 2u64
+                    && is_valid_mutation_path(raw)
+                    && Shell32CHost.is_net_drive((letter - 65u8).to_i32())
+            }
+            .None => false
+        }
+    }
+    if remote { E_FAIL } else { E_INVALIDARG }
+}
+
+pub fn validate_recycle_meta_header(
+    payload_is_dir: bool,
+    payload_size: u64,
+    meta_len: u64,
+    header: [u8; 28],
+) -> Result<u64, i32> {
+    if meta_len < 28u64 { return .Err(hresult_from_win32(ERR_ACCESS_DENIED)) }
+    let .Some(version) = slice_u64_le(header, 0u64) else { return .Err(E_FAIL) }
+    let .Some(size) = slice_u64_le(header, 8u64) else { return .Err(E_FAIL) }
+    let .Some(count_u32) = slice_u32_le(header, 24u64) else { return .Err(E_FAIL) }
+    let count = count_u32.to_u64()
+    if version == 1u64 {
+        if meta_len != 544u64 { return .Err(hresult_from_win32(ERR_INVALID_DATA)) }
+    } else if version == 2u64 {
+        if count < 1u64 || count > 32_768u64 || meta_len != 28u64 + 2u64 * count {
+            return .Err(hresult_from_win32(ERR_INVALID_DATA))
+        }
+    } else {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    if !payload_is_dir && payload_size != size {
+        return .Err(hresult_from_win32(ERR_INVALID_DATA))
+    }
+    .Ok(size)
+}
+
+priv fn recycle_inspect_drive(
+    letter: u8,
+    sid: str,
+    empty_op: bool,
+    mut total_size: u64,
+    mut total_items: u64,
+) -> Result<(), i32> needs { Shell32CHost } {
+    if Shell32CHost.is_net_drive((letter - 65u8).to_i32()) {
+        return .Err(hresult_from_win32(ERR_NOT_SUPPORTED))
+    }
+    let entries = match Shell32CHost.open_recycle_bin_entries(letter, sid) {
+        .Ok(.Some(v)) => move v
+        .Ok(.None) => return .Ok(())
+        .Err(hr) => return .Err(hr)
+    }
+    for e in entries {
+        if !e.name.starts_with("$$R") || e.name.len() <= 2u64 {
+            continue
+        }
+        if empty_op {
+            return .Err(hresult_from_win32(ERR_ACCESS_DENIED))
+        }
+        let .Some((meta_len, hdr)) = e.meta_header else {
+            return .Err(hresult_from_win32(ERR_ACCESS_DENIED))
+        }
+        let sz = match validate_recycle_meta_header(e.payload_is_dir, e.payload_size, meta_len, hdr) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(ni) = checked_add64(total_items, 1u64) else { return .Err(E_FAIL) }
+        let .Some(ns) = checked_add64(total_size, sz) else { return .Err(E_FAIL) }
+        total_items = ni
+        total_size = ns
+    }
+    .Ok(())
+}
+
+priv fn recycle_totals(root_va: u64, wide: bool, empty_op: bool) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let name = if root_va == 0u64 {
+        ""
+    } else {
+        match read_text(root_va, wide, 260u64) {
+            .Ok(s) => s.replace("/", r"\")
+            .Err(e) => return .Err(hresult_from_win32(e))
+        }
+    }
+    let .Some(sid) = Shell32CHost.current_user_sid() else { return .Err(E_FAIL) }
+    let total_size: u64 = 0u64
+    let total_items: u64 = 0u64
+    if name.is_empty() {
+        let mounts = Shell32CHost.list_local_drive_mounts()
+        let found = false
+        for raw_letter in mounts {
+            let letter = ascii_to_upper(raw_letter)
+            if letter < 65u8 || letter > 90u8 { continue }
+            if Shell32CHost.is_net_drive((letter - 65u8).to_i32()) { continue }
+            if recycle_inspect_drive(letter, sid, empty_op, mut total_size, mut total_items) is .Err(hr) {
+                return .Err(hr)
+            }
+            found = true
+        }
+        if !found { return .Err(hresult_from_win32(ERR_INVALID_DRIVE)) }
+    } else {
+        let .Some(letter) = path_drive_letter(name) else { return .Err(E_INVALIDARG) }
+        if name.len() > 2u64 && !is_valid_mutation_path(name) { return .Err(E_INVALIDARG) }
+        if recycle_inspect_drive(letter, sid, empty_op, mut total_size, mut total_items) is .Err(hr) {
+            return .Err(hr)
+        }
+    }
+    .Ok((total_size, total_items))
+}
+
+pub fn sh_query_recycle_bin(root_va: u64, wide: bool, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !readable(out_va, RB_INFO_SIZE, 1u64) || !writable(out_va, RB_INFO_SIZE, 1u64) {
+        return E_INVALIDARG
+    }
+    if rd_u32(out_va) != .Some(24u32) {
+        return E_INVALIDARG
+    }
+    match recycle_totals(root_va, wide, false) {
+        .Ok((sz, items)) => {
+            let _ = wr_u64(out_va + 8u64, sz)
+            let _ = wr_u64(out_va + 16u64, items)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn sh_empty_recycle_bin(owner: u64, root_va: u64, wide: bool, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if (flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if !valid_owner_hwnd(owner) { return hresult_from_win32(ERR_INVALID_WINDOW_HANDLE) }
+    match recycle_totals(root_va, wide, true) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+pub fn sh_update_recycle_bin_icon() -> i32 needs { Shell32CHost } {
+    let pidl: Vec<u8> = Vec.with_capacity(22u64)
+    append_pidl_guid_item(mut pidl, CLSID_RECYCLE_BIN)
+    pidl.push(0u8)
+    pidl.push(0u8)
+    Shell32CHost.sh_change_notify(SHCNE_UPDATEITEM, 0u32, pidl, [])
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// File-open wait operations (`wine_open.rs`: `#97`, `#103`, `#648`)
+// ---------------------------------------------------------------------------
+
+priv const WOPO_CREATE: u32 = 1u32
+priv const WOPO_DEC: u32 = 2u32
+priv const WOPO_INC: u32 = 4u32
+priv const WOPO_SIGNAL: u32 = 8u32
+priv const WOPO_ALL: u32 = WOPO_CREATE | WOPO_DEC | WOPO_INC | WOPO_SIGNAL
+priv const MAX_PENDING_WAITS: u64 = 4096u64
+priv const WAITOP_HEVENT_OFFSET: u64 = 0x0Cu64
+priv const WAITOP_IDL_OFFSET: u64 = 0x14u64
+priv const WAITOP_MIN_SIZE: u64 = 0x18u64
+priv const WAITOP_MAX_PIDL_BYTES: u64 = 0x1_0000u64
+
+pub fn parse_inline_pidl(bytes: [u8]) -> Option<Vec<u8>> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(cb_u16) = slice_u16_le(bytes, pos) else { return .None }
+        let cb = cb_u16.to_u64()
+        if cb == 0u64 {
+            let total = pos + 2u64
+            if total > WAITOP_MAX_PIDL_BYTES { return .None }
+            let out: Vec<u8> = Vec.with_capacity(total)
+            for i in 0u64..total { out.push(bytes[i]) }
+            return .Some(move out)
+        }
+        if cb < 2u64 { return .None }
+        let .Some(next) = checked_add64(pos, cb) else { return .None }
+        if next > WAITOP_MAX_PIDL_BYTES || next > bytes.len() { return .None }
+        pos = next
+    }
+    .None
+}
+
+priv fn wait_file_key_from_bytes(data: [u8]) -> Option<str> needs { Shell32CHost } {
+    let .Some(name) = decode_pidl_bytes_to_path(data) else { return .None }
+    if name.len() <= 3u64 || str_utf16_len(name) >= MAX_PATH_CHARS { return .None }
+    let norm = Shell32CHost.normalize_path(name) ?? name
+    .Some(str_to_lower_case(norm))
+}
+
+priv fn wait_create_entry() -> Result<WaitEntry, u32> needs { Shell32CHost } {
+    let .Some((handle, event_id)) = Shell32CHost.create_auto_event() else {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if handle == 0u64 || handle > 0xFFFF_FFFFu64 {
+        if handle != 0u64 { Shell32CHost.close_handle(handle) }
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let .Some(cancel_id) = Shell32CHost.create_manual_wake_event() else {
+        Shell32CHost.close_handle(handle)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    .Ok(WaitEntry { event_id, cancel_id, handle, ref_count: 0u32 })
+}
+
+priv fn wait_ensure_live_handle(mut entry: WaitEntry) -> Result<u32, u32> needs { Shell32CHost } {
+    if Shell32CHost.event_object_id(entry.handle) == .Some(entry.event_id) {
+        if entry.handle <= 0xFFFF_FFFFu64 {
+            return .Ok(low_u32(entry.handle))
+        }
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let fresh = Shell32CHost.insert_event_handle(entry.event_id)
+    if fresh == 0u64 || fresh > 0xFFFF_FFFFu64 {
+        if fresh != 0u64 { Shell32CHost.close_handle(fresh) }
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    entry.handle = fresh
+    .Ok(low_u32(fresh))
+}
+
+priv fn wait_finish_removed(entry: WaitEntry) needs { Shell32CHost } {
+    Shell32CHost.set_event_by_id(entry.cancel_id)
+    if Shell32CHost.event_object_id(entry.handle) == .Some(entry.event_id) {
+        Shell32CHost.close_handle(entry.handle)
+    }
+}
+
+/// `#103` `SignalFileOpen(LPCITEMIDLIST pidl)`.
+pub fn signal_file_open(state: Shell32CState, pidl: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(pb) = read_pidl_checked(pidl, WAITOP_MAX_PIDL_BYTES) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(key) = wait_file_key_from_bytes(pb) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(entry) = state.open_files.get_view_str(key) else {
+        set_last_error(ERR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    Shell32CHost.set_event_by_id(entry.event_id)
+    WIN32_TRUE
+}
+
+/// `#97` `SHWaitForFileToOpen(LPCITEMIDLIST pidl, DWORD dwFlags, DWORD dwTimeout)`.
+pub fn sh_wait_for_file_to_open(
+    mut state: Shell32CState,
+    pidl: u64,
+    flags: u32,
+    timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if flags == 0u32 || (flags & ((WOPO_CREATE | WOPO_DEC | WOPO_INC) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let .Some(pb) = read_pidl_checked(pidl, WAITOP_MAX_PIDL_BYTES) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(key) = wait_file_key_from_bytes(pb) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let event_id: u64 = 0u64
+    let cancel_id: u64 = 0u64
+    if state.open_files.get_view_str(key) is .Some(existing) {
+        event_id = existing.event_id
+        cancel_id = existing.cancel_id
+    } else if (flags & WOPO_CREATE) != 0u32 {
+        if state.open_files.len() >= MAX_PENDING_WAITS {
+            set_last_error(ERR_NOT_ENOUGH_QUOTA)
+            return WIN32_FALSE
+        }
+        let entry = match wait_create_entry() {
+            .Ok(e) => move e
+            .Err(code) => { set_last_error(code); return WIN32_FALSE }
+        }
+        event_id = entry.event_id
+        cancel_id = entry.cancel_id
+        state.open_files.insert(key.clone(), move entry)
+    } else {
+        set_last_error(ERR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+
+    // 0 = true, 1 = not found/cancelled, 2 = timeout
+    let outcome: u8 = if (flags & WOPO_INC) == 0u32 {
+        0u8
+    } else {
+        let wr = Shell32CHost.wait_for_event_or_cancel(event_id, cancel_id, timeout)
+        if wr == 0u32 {
+            0u8
+        } else if wr == 1u32 {
+            if Shell32CHost.wait_for_event_or_cancel(event_id, 0u64, 0u32) == 0u32 {
+                0u8
+            } else {
+                1u8
+            }
+        } else if wr == 0x0102u32 {
+            2u8
+        } else {
+            1u8
+        }
+    }
+
+    if (flags & WOPO_DEC) != 0u32 {
+        if state.open_files.remove(key) is .Some(entry) {
+            let e = entry
+            if e.event_id == event_id && e.cancel_id == cancel_id {
+                if e.ref_count > 1u32 {
+                    e.ref_count -= 1u32
+                    state.open_files.insert(key.clone(), e)
+                } else {
+                    wait_finish_removed(e)
+                }
+            } else {
+                state.open_files.insert(key.clone(), e)
+            }
+        }
+    }
+
+    if outcome == 0u8 { return WIN32_TRUE }
+    if outcome == 2u8 {
+        set_last_error(ERR_TIMEOUT)
+    } else {
+        set_last_error(ERR_NOT_FOUND)
+    }
+    WIN32_FALSE
+}
+
+/// `#648` `SHWaitOp_Operate(HANDLE hMem, DWORD dwProcId)`.
+pub fn sh_wait_op_operate(mut state: Shell32CState, h_mem: u64, dw_proc_id: u32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if h_mem == 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return
+    }
+    let pid = Shell32CHost.current_pid()
+    if dw_proc_id == 0u32 || dw_proc_id != pid {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let (base, payload_len) = match Shell32CHost.sh_lock_shared_waitop(h_mem, dw_proc_id) {
+        .Ok(v) => v
+        .Err(code) => { set_last_error(code); return }
+    }
+    if payload_len < WAITOP_MIN_SIZE || payload_len > WAITOP_MIN_SIZE + WAITOP_MAX_PIDL_BYTES {
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_DATA)
+        return
+    }
+    let .Some(snapshot) = read_bytes_vec(base, payload_len) else {
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_DATA)
+        return
+    }
+    let cb_size = (slice_u32_le(snapshot, 0u64) ?? 0u32).to_u64()
+    let dw_options = slice_u32_le(snapshot, 4u64) ?? 0u32
+    if cb_size != payload_len {
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_DATA)
+        return
+    }
+    if (dw_options & (WOPO_ALL ^ 0xFFFF_FFFFu32)) != 0u32 {
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_FLAGS)
+        return
+    }
+    let .Some(pidl_bytes) = parse_inline_pidl(snapshot[WAITOP_IDL_OFFSET..cb_size]) else {
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_DATA)
+        return
+    }
+    let .Some(key) = wait_file_key_from_bytes(pidl_bytes) else {
+        let _ = wr_u32(base + WAITOP_HEVENT_OFFSET, 0u32)
+        Shell32CHost.sh_unlock_shared(base)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+
+    let out_handle: u32 = 0u32
+    let err_code: Option<u32> = .None
+    if !state.open_files.contains_str(key) && (dw_options & WOPO_CREATE) != 0u32 {
+        if state.open_files.len() >= MAX_PENDING_WAITS {
+            err_code = .Some(ERR_NOT_ENOUGH_QUOTA)
+        } else {
+            match wait_create_entry() {
+                .Ok(entry) => state.open_files.insert(key.clone(), move entry)
+                .Err(code) => err_code = .Some(code)
+            }
+        }
+    }
+    if err_code.is_none() {
+        if state.open_files.remove(key) is .Some(entry) {
+            let e = entry
+            if (dw_options & WOPO_INC) != 0u32 {
+                e.ref_count = sat_add32(e.ref_count, 1u32)
+            }
+            if (dw_options & WOPO_SIGNAL) != 0u32 {
+                Shell32CHost.set_event_by_id(e.event_id)
+            }
+            if (dw_options & WOPO_DEC) != 0u32 {
+                e.ref_count = sat_sub32(e.ref_count, 1u32)
+            }
+            if (dw_options & WOPO_CREATE) == 0u32 && e.ref_count == 0u32 {
+                wait_finish_removed(e)
+                out_handle = 0u32
+            } else {
+                match wait_ensure_live_handle(mut e) {
+                    .Ok(h) => out_handle = h
+                    .Err(code) => {
+                        out_handle = 0u32
+                        err_code = .Some(code)
+                    }
+                }
+                state.open_files.insert(key.clone(), e)
+            }
+        }
+    }
+    let _ = wr_u32(base + WAITOP_HEVENT_OFFSET, out_handle)
+    Shell32CHost.sh_unlock_shared(base)
+    if err_code is .Some(code) { set_last_error(code) }
+}

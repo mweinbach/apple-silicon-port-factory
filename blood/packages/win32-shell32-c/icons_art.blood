@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_icons.rs (adapted from
+// Wine 12.0-rc2 dlls/shell32/{iconcache,shell32_main}.c, shresdef.h, shell32.rc).
+// Copyright (C) 1997-1998 Marcus Meissner, 1998-2000 Juergen Schmied,
+// 2003 Alexandre Julliard, and the Wine project authors.
+// The built-in shell vector drawings are original to this runtime; no icon
+// assets are taken from Wine or a Windows installation.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Built-in `shell32.dll` icon catalog (`191` sorted resource IDs), procedural
+/// 32x32 vector artwork, stock/printer resource selectors, and BGRA compositing
+/// / decoration helpers for `win32_shell32_c`.
+namespace win32_shell32_c
+
+pub const GIL_OPENICON: u32 = 1u32
+pub const GIL_FORSHELL: u32 = 2u32
+pub const GIL_ASYNC: u32 = 0x20u32
+pub const GIL_DEFAULTICON: u32 = 0x40u32
+pub const GIL_FORSHORTCUT: u32 = 0x80u32
+pub const GIL_SIMULATEDOC: u32 = 1u32
+pub const GIL_PERINSTANCE: u32 = 2u32
+pub const GIL_PERCLASS: u32 = 4u32
+pub const GIL_NOTFILENAME: u32 = 8u32
+pub const GIL_DONTCACHE: u32 = 0x10u32
+pub const GIL_SHIELD: u32 = 0x200u32
+pub const GIL_FORCENOSHIELD: u32 = 0x400u32
+
+pub const SHGFI_ICON: u32 = 0x100u32
+pub const SHGFI_ICONLOCATION: u32 = 0x1000u32
+pub const SHGFI_SYSICONINDEX: u32 = 0x4000u32
+pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10u32
+pub const SHGFI_SMALLICON: u32 = 1u32
+pub const SHGFI_OPENICON: u32 = 2u32
+pub const SHGFI_SHELLICONSIZE: u32 = 4u32
+pub const SHGFI_ADDOVERLAYS: u32 = 0x20u32
+pub const SHGFI_OVERLAYINDEX: u32 = 0x40u32
+pub const SHGFI_LINKOVERLAY: u32 = 0x8000u32
+pub const SHGFI_SELECTED: u32 = 0x10000u32
+
+pub const OVERLAY_SHARE: u8 = 0u8
+pub const OVERLAY_LINK: u8 = 1u8
+pub const OVERLAY_SLOW_FILE: u8 = 2u8
+pub const OVERLAY_DEFAULT: u8 = 3u8
+pub const BUILTIN_ICON_COUNT: u64 = 191u64
+
+pub const BUILTIN_ICONS: [u16; 191] = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16, 16u16,
+    17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16,
+    33u16, 34u16, 35u16, 36u16, 37u16, 38u16, 39u16, 40u16, 41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16, 48u16,
+    49u16, 50u16, 51u16, 52u16, 53u16, 54u16, 133u16, 134u16, 135u16, 137u16, 138u16, 139u16, 140u16, 141u16, 142u16, 143u16,
+    144u16, 145u16, 146u16, 147u16, 148u16, 151u16, 152u16, 153u16, 154u16, 155u16, 156u16, 157u16, 160u16, 161u16, 165u16, 166u16,
+    167u16, 168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16, 176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16,
+    183u16, 184u16, 185u16, 186u16, 187u16, 191u16, 192u16, 193u16, 194u16, 196u16, 197u16, 198u16, 199u16, 200u16, 210u16, 220u16,
+    221u16, 222u16, 223u16, 224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 232u16, 233u16, 234u16, 235u16, 236u16,
+    237u16, 238u16, 239u16, 240u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 251u16, 252u16, 254u16, 258u16, 260u16,
+    261u16, 262u16, 263u16, 264u16, 266u16, 267u16, 269u16, 271u16, 272u16, 273u16, 276u16, 279u16, 281u16, 289u16, 291u16, 292u16,
+    293u16, 294u16, 295u16, 296u16, 297u16, 298u16, 302u16, 304u16, 311u16, 312u16, 313u16, 318u16, 319u16, 320u16, 321u16, 322u16,
+    323u16, 324u16, 325u16, 326u16, 327u16, 328u16, 329u16, 330u16, 331u16, 337u16, 338u16, 512u16, 1001u16, 8240u16, 16747u16,
+]
+
+priv fn bsearch_builtin(id: u16) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = BUILTIN_ICON_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = BUILTIN_ICONS[mid]
+        if v == id { return .Some(mid) }
+        if v < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn builtin_icon_index(index: i32) -> Option<u64> {
+    if index < 0i32 {
+        let mag = wrap_neg32(index.cast_unsigned())
+        if mag > 0xFFFFu32 { return .None }
+        bsearch_builtin(mag.to_u16())
+    } else {
+        let idx = index.cast_unsigned().to_u64()
+        if idx < BUILTIN_ICON_COUNT { .Some(idx) } else { .None }
+    }
+}
+
+pub fn icon_style_plain() -> IconStyle {
+    IconStyle { document: false, shield: false }
+}
+
+pub fn icon_style_from_gil(flags: u32) -> IconStyle {
+    IconStyle {
+        document: (flags & GIL_SIMULATEDOC) != 0u32
+        shield: (flags & (GIL_SHIELD | GIL_FORCENOSHIELD)) == GIL_SHIELD
+    }
+}
+
+pub fn overlay_from_id(index: i32) -> Option<u8> {
+    match index {
+        0x0FFF_FFFFi32 => .Some(OVERLAY_SHARE)
+        0x0FFF_FFFEi32 => .Some(OVERLAY_LINK)
+        0x0FFF_FFFDi32 | -3i32 => .Some(OVERLAY_SLOW_FILE)
+        0x0FFF_FFFCi32 | -4i32 => .Some(OVERLAY_DEFAULT)
+        _ => .None
+    }
+}
+
+pub fn overlay_slot(ov: u8) -> i32 {
+    ov.to_i32() + 1i32
+}
+
+pub fn overlay_pixel(ov: u8, x: i32, y_in: i32) -> u32 {
+    let y = y_in - 18i32
+    if x < 0i32 || x >= 14i32 || y < 0i32 || y >= 14i32 { return 0u32 }
+    let paper = 0xFFFF_FFFFu32
+    let blue = 0xFF27_6FBEu32
+    let green = 0xFF24_8657u32
+    let dx = x - 7i32
+    let dy = y - 7i32
+    let d = dx * dx + dy * dy
+    match ov {
+        1u8 => {
+            if (x >= 5i32 && x < 12i32 && y >= 2i32 && y < 9i32 && x >= y + 3i32)
+                || (x >= 2i32 && x < 11i32 && abs_i32(x + y - 13i32) <= 1i32) {
+                blue
+            } else {
+                paper
+            }
+        }
+        0u8 => {
+            let hx = x - 5i32
+            let hy = y - 4i32
+            let sy = y - 12i32
+            let head = hx * hx + hy * hy <= 5i32
+            let shoulders = hx * hx + sy * sy <= 20i32
+            let gx = x - 10i32
+            let gy = y - 5i32
+            if head || shoulders {
+                blue
+            } else if gx * gx + gy * gy <= 4i32 || gx * gx + sy * sy <= 12i32 {
+                green
+            } else {
+                paper
+            }
+        }
+        2u8 => {
+            if d > 49i32 {
+                0u32
+            } else if d >= 32i32
+                || (x == 7i32 && y >= 3i32 && y <= 7i32)
+                || (y == 7i32 && x >= 7i32 && x <= 11i32) {
+                blue
+            } else {
+                paper
+            }
+        }
+        _ => {
+            if d > 49i32 {
+                0u32
+            } else if (x >= 3i32 && x <= 6i32 && abs_i32(y - x - 3i32) <= 1i32)
+                || (x >= 6i32 && x <= 11i32 && abs_i32(x + y - 15i32) <= 1i32) {
+                paper
+            } else {
+                green
+            }
+        }
+    }
+}
+
+priv fn sp_rect(x: i32, y: i32, l: i32, t: i32, r: i32, b: i32) -> bool {
+    x >= l && x < r && y >= t && y < b
+}
+
+priv fn sp_disk(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
+    let dx = x - cx
+    let dy = y - cy
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn sp_line(a: i32, b: i32) -> bool {
+    abs_i32(a - b) <= 1i32
+}
+
+priv fn canonical_shell_icon_id(id: u16) -> u16 {
+    if id == 2u16 || id == 133u16 || id == 151u16 || id == 152u16
+        || (id >= 154u16 && id <= 157u16) || id == 178u16 || id == 223u16 { return 1u16 }
+    if id == 25u16 || id == 153u16 || id == 160u16
+        || (id >= 182u16 && id <= 185u16) || id == 328u16 { return 3u16 }
+    if id == 34u16 || (id >= 37u16 && id <= 39u16) || id == 43u16 || id == 138u16
+        || id == 172u16 || id == 174u16 || id == 176u16 || id == 210u16 || id == 258u16
+        || id == 264u16 || id == 267u16 || id == 319u16 || id == 326u16 { return 4u16 }
+    if id == 20u16 || id == 29u16 || id == 31u16 || id == 186u16 || id == 187u16 { return 5u16 }
+    if id == 7u16 || id == 8u16 || id == 229u16 || id == 230u16
+        || id == 233u16 || id == 234u16 || id == 312u16 || id == 313u16 { return 6u16 }
+    if id == 54u16 || id == 166u16 || id == 167u16 { return 9u16 }
+    if id == 291u16 { return 12u16 }
+    if id == 179u16 || id == 193u16 || id == 239u16 || id == 244u16 || id == 247u16
+        || id == 251u16 || id == 273u16 || id == 276u16 || id == 512u16 { return 14u16 }
+    if id == 18u16 || id == 19u16 || id == 175u16 { return 15u16 }
+    if id == 180u16 || id == 181u16 || id == 8240u16 { return 16u16 }
+    if (id >= 139u16 && id <= 141u16) || (id >= 196u16 && id <= 199u16)
+        || id == 245u16 || id == 252u16 || id == 272u16 || id == 311u16 { return 17u16 }
+    if id == 327u16 { return 21u16 }
+    if id == 36u16 || id == 137u16 || id == 177u16 || id == 321u16 || id == 330u16 { return 22u16 }
+    if id == 46u16 || id == 134u16 || id == 135u16 || id == 281u16 || id == 323u16 || id == 337u16 { return 23u16 }
+    if id == 263u16 || id == 289u16 || id == 324u16 { return 24u16 }
+    if id == 331u16 { return 27u16 }
+    if id == 49u16 || id == 221u16 || id == 329u16 { return 28u16 }
+    if id == 192u16 { return 33u16 }
+    if id == 42u16 || id == 171u16 { return 40u16 }
+    if id == 222u16 || id == 228u16 || id == 260u16 || id == 266u16
+        || (id >= 292u16 && id <= 298u16) || id == 302u16 || id == 304u16
+        || id == 318u16 || id == 320u16 { return 41u16 }
+    if id == 173u16 || id == 322u16 { return 44u16 }
+    if id == 325u16 { return 45u16 }
+    if id == 148u16 || id == 271u16 { return 47u16 }
+    if id == 194u16 { return 48u16 }
+    if (id >= 50u16 && id <= 53u16) || id == 231u16 || id == 232u16 { return 0u16 }
+    if id == 143u16 || id == 144u16 || id == 191u16 || id == 254u16 { return 142u16 }
+    if id == 145u16 || id == 146u16 || id == 161u16 || id == 261u16 || id == 262u16 { return 240u16 }
+    if id == 147u16 { return 242u16 }
+    if id == 165u16 { return 243u16 }
+    if id == 338u16 { return 200u16 }
+    if id == 269u16 || id == 279u16 { return 220u16 }
+    if id == 227u16 { return 224u16 }
+    if id >= 236u16 && id <= 238u16 { return 235u16 }
+    id
+}
+
+pub fn shell_pixel(raw_id: u16, x: i32, y: i32) -> u32 {
+    let ink = 0xFF29_4461u32
+    let paper = 0xFFF7_FBFFu32
+    let blue = 0xFF27_6FBEu32
+    let sky = 0xFF80_CAFEu32
+    let gold = 0xFFFF_CE54u32
+    let amber = 0xFFCB_7D0Eu32
+    let grey = 0xFFA8_BDD0u32
+    let red = 0xFFCC_373Cu32
+    let green = 0xFF24_8657u32
+    let u = abs_i32(x - 16i32)
+    let v = abs_i32(y - 16i32)
+    let id = canonical_shell_icon_id(raw_id)
+    if id == 0u16 { return 0u32 }
+    if id == 1u16 || id == 21u16 {
+        if id == 21u16 && sp_disk(x, y, 22i32, 22i32, 9i32) {
+            if !sp_disk(x, y, 22i32, 22i32, 7i32) { return blue }
+            return if sp_rect(x, y, 21i32, 17i32, 23i32, 23i32)
+                || sp_rect(x, y, 22i32, 21i32, 27i32, 23i32) { ink } else { paper }
+        }
+        if !sp_rect(x, y, 5i32, 2i32, 27i32, 30i32) || x - y > 16i32 { return 0u32 }
+        if x >= 17i32 && y < 12i32 { return blue }
+        if !sp_rect(x, y, 7i32, 4i32, 25i32, 28i32) { return ink }
+        if sp_rect(x, y, 10i32, 14i32, 22i32, 16i32)
+            || sp_rect(x, y, 10i32, 18i32, 22i32, 20i32)
+            || sp_rect(x, y, 10i32, 22i32, 18i32, 24i32) { return blue }
+        return paper
+    }
+    if id == 3u16 {
+        if !sp_rect(x, y, 2i32, 4i32, 30i32, 28i32) { return 0u32 }
+        if sp_rect(x, y, 5i32, 6i32, 8i32, 9i32) || sp_rect(x, y, 10i32, 6i32, 13i32, 9i32) { return paper }
+        if sp_rect(x, y, 4i32, 11i32, 28i32, 26i32) {
+            if sp_rect(x, y, 8i32, 14i32, 24i32, 16i32) || sp_rect(x, y, 8i32, 18i32, 20i32, 20i32) {
+                return grey
+            }
+            return paper
+        }
+        return blue
+    }
+    if id == 4u16 || id == 5u16 {
+        let open = id == 5u16
+        if open && y >= 12i32 && y < 27i32 && 3i32 * x + y >= 33i32 && 3i32 * x + y < 105i32 { return gold }
+        if !sp_rect(x, y, 2i32, 8i32, 28i32, 27i32) && !sp_rect(x, y, 2i32, 5i32, 13i32, 8i32) { return 0u32 }
+        if open && sp_rect(x, y, 5i32, 10i32, 25i32, 22i32) { return paper }
+        if y < 11i32 || open { return amber }
+        return gold
+    }
+    if id == 6u16 {
+        if !sp_rect(x, y, 4i32, 3i32, 28i32, 29i32) || x - y > 20i32 { return 0u32 }
+        if sp_rect(x, y, 9i32, 3i32, 21i32, 13i32) {
+            return if sp_rect(x, y, 16i32, 5i32, 19i32, 11i32) { ink } else { grey }
+        }
+        if sp_rect(x, y, 8i32, 17i32, 24i32, 29i32) {
+            return if sp_rect(x, y, 11i32, 20i32, 21i32, 22i32) { grey } else { paper }
+        }
+        return blue
+    }
+    if id >= 9u16 && id <= 13u16 {
+        if !sp_rect(x, y, 2i32, 6i32, 30i32, 26i32) || u * 4i32 > y + 39i32 { return 0u32 }
+        if y < 17i32 { return grey }
+        if id == 12u16 && sp_rect(x, y, 5i32, 19i32, 22i32, 21i32) { return paper }
+        if (id == 10u16 || id == 11u16) && sp_rect(x, y, 5i32, 19i32, 12i32, 24i32) {
+            return if id == 11u16 { red } else { sky }
+        }
+        if sp_disk(x, y, 25i32, 21i32, 1i32) { return gold }
+        return ink
+    }
+    if id == 14u16 {
+        if !sp_disk(x, y, 16i32, 16i32, 13i32) { return 0u32 }
+        if !sp_disk(x, y, 16i32, 16i32, 11i32) || v <= 1i32 || abs_i32(u * u * 4i32 + v * v - 120i32) <= 35i32 {
+            return blue
+        }
+        return sky
+    }
+    if id == 15u16 {
+        if sp_rect(x, y, 15i32, 11i32, 17i32, 16i32)
+            || sp_rect(x, y, 8i32, 15i32, 25i32, 17i32)
+            || (abs_i32(u - 8i32) < 2i32 && v < 6i32) { return ink }
+        if sp_rect(x, y, 10i32, 3i32, 22i32, 12i32)
+            || sp_rect(x, y, 2i32, 20i32, 14i32, 29i32)
+            || sp_rect(x, y, 18i32, 20i32, 30i32, 29i32) { return blue }
+        return 0u32
+    }
+    if id == 16u16 || id == 35u16 {
+        if sp_rect(x, y, 5i32, 6i32, 27i32, 20i32) { return sky }
+        if sp_rect(x, y, 2i32, 3i32, 30i32, 23i32)
+            || sp_rect(x, y, 14i32, 23i32, 18i32, 27i32)
+            || sp_rect(x, y, 8i32, 26i32, 24i32, 29i32) { return ink }
+        return 0u32
+    }
+    if id == 17u16 || (id >= 168u16 && id <= 170u16) {
+        if id != 17u16 && sp_disk(x, y, 23i32, 23i32, 8i32) {
+            return if (x < 22i32 && x >= 17i32 && sp_line(y, x + 5i32))
+                || (x >= 22i32 && sp_line(x + y, 49i32)) { paper } else { green }
+        }
+        if sp_rect(x, y, 8i32, 18i32, 24i32, 30i32) || sp_rect(x, y, 8i32, 2i32, 24i32, 10i32) {
+            if x == 8i32 || x == 23i32 || y == 2i32 || y == 29i32
+                || sp_rect(x, y, 11i32, 22i32, 21i32, 24i32) { return blue }
+            return paper
+        }
+        if sp_disk(x, y, 25i32, 13i32, 1i32) { return gold }
+        if sp_rect(x, y, 2i32, 10i32, 30i32, 23i32) { return ink }
+        return 0u32
+    }
+    shell_pixel_rest(id, x, y, u, v)
+}
+
+priv fn shell_pixel_rest(id: u16, x: i32, y: i32, u: i32, v: i32) -> u32 {
+    let ink = 0xFF29_4461u32
+    let paper = 0xFFF7_FBFFu32
+    let blue = 0xFF27_6FBEu32
+    let sky = 0xFF80_CAFEu32
+    let gold = 0xFFFF_CE54u32
+    let amber = 0xFFCB_7D0Eu32
+    let grey = 0xFFA8_BDD0u32
+    let red = 0xFFCC_373Cu32
+    let green = 0xFF24_8657u32
+    match id {
+        22u16 => {
+            if sp_disk(x, y, 16i32, 16i32, 5i32) { return 0u32 }
+            if sp_disk(x, y, 16i32, 16i32, 11i32)
+                || (u <= 3i32 && v <= 14i32)
+                || (v <= 3i32 && u <= 14i32)
+                || (abs_i32(u - v) <= 3i32 && u + v <= 20i32) { blue } else { 0u32 }
+        }
+        23u16 => {
+            if sp_disk(x, y, 12i32, 12i32, 7i32) { return sky }
+            if sp_disk(x, y, 12i32, 12i32, 10i32)
+                || (sp_rect(x, y, 17i32, 17i32, 30i32, 30i32) && abs_i32(x - y) <= 2i32) { ink } else { 0u32 }
+        }
+        24u16 | 1001u16 => {
+            if !sp_disk(x, y, 16i32, 16i32, 13i32) { return 0u32 }
+            let q = (sp_disk(x, y, 16i32, 12i32, 6i32) && !sp_disk(x, y, 16i32, 12i32, 3i32)
+                && (x > 15i32 || y < 13i32)) || sp_rect(x, y, 14i32, 16i32, 18i32, 20i32)
+            let info = sp_disk(x, y, 16i32, 9i32, 2i32)
+                || sp_rect(x, y, 14i32, 14i32, 18i32, 22i32)
+                || sp_rect(x, y, 12i32, 22i32, 20i32, 25i32)
+            if (id == 24u16 && (q || sp_disk(x, y, 16i32, 24i32, 2i32)))
+                || (id == 1001u16 && info) { paper } else { blue }
+        }
+        26u16 => if sp_disk(x, y, 16i32, 16i32, 13i32) && !sp_disk(x, y, 21i32, 11i32, 12i32) { gold } else { 0u32 }
+        27u16 => if (y < 19i32 && y >= 5i32 && u < y - 4i32) || sp_rect(x, y, 3i32, 22i32, 30i32, 26i32) { blue } else { 0u32 }
+        28u16 => if sp_rect(x, y, 14i32, 2i32, 18i32, 17i32)
+            || (sp_disk(x, y, 16i32, 17i32, 12i32) && !sp_disk(x, y, 16i32, 17i32, 8i32)
+                && (u > 4i32 || y > 15i32)) { red } else { 0u32 }
+        30u16 => overlay_pixel(OVERLAY_LINK, x, y)
+        32u16 | 33u16 | 142u16 => {
+            if id == 142u16 && sp_rect(x, y, 15i32, 15i32, 29i32, 31i32) {
+                return if !sp_rect(x, y, 17i32, 17i32, 27i32, 29i32)
+                    || (sp_rect(x, y, 19i32, 21i32, 25i32, 26i32) && y % 3i32 == 0i32) { blue } else { paper }
+            }
+            if sp_rect(x, y, 4i32, 6i32, 28i32, 10i32) || sp_rect(x, y, 12i32, 3i32, 20i32, 6i32) { return ink }
+            if !sp_rect(x, y, 6i32, 11i32, 26i32, 29i32) { return 0u32 }
+            if id == 33u16 && sp_rect(x, y, 8i32, 13i32, 24i32, 27i32) { return green }
+            if sp_rect(x, y, 9i32, 12i32, 23i32, 26i32) && u != 3i32 { return paper }
+            grey
+        }
+        40u16 => if sp_rect(x, y, 3i32, 4i32, 29i32, 28i32) && (y - 4i32) % 8i32 < 5i32 { blue } else { 0u32 }
+        41u16 => {
+            if sp_disk(x, y, 16i32, 16i32, 3i32) || !sp_disk(x, y, 16i32, 16i32, 13i32) { return 0u32 }
+            if sp_disk(x, y, 16i32, 16i32, 6i32) || sp_line(u, v) { sky } else { grey }
+        }
+        44u16 => if (y > 1i32 && y <= 21i32 && u * 2i32 < y)
+            || (y >= 12i32 && y < 25i32 && u + y - 12i32 <= 14i32)
+            || (y > 19i32 && y < 29i32 && u < 10i32 && y - u < 22i32) { gold } else { 0u32 }
+        45u16 => {
+            if sp_rect(x, y, 12i32, 14i32, 29i32, 18i32) || (x >= 20i32 && x + v <= 29i32) { return red }
+            if sp_rect(x, y, 3i32, 4i32, 17i32, 28i32) && !sp_rect(x, y, 6i32, 7i32, 17i32, 25i32) { ink } else { 0u32 }
+        }
+        47u16 => if (sp_disk(x, y, 16i32, 16i32, 12i32) && !sp_disk(x, y, 16i32, 16i32, 8i32)
+            && (x > 16i32 || y < 16i32))
+            || (sp_rect(x, y, 8i32, 4i32, 17i32, 16i32) && x + y > 18i32) { blue } else { 0u32 }
+        48u16 => {
+            if sp_rect(x, y, 6i32, 13i32, 26i32, 29i32) {
+                return if sp_disk(x, y, 16i32, 20i32, 2i32)
+                    || sp_rect(x, y, 15i32, 20i32, 17i32, 25i32) { ink } else { gold }
+            }
+            if sp_disk(x, y, 16i32, 11i32, 8i32) && !sp_disk(x, y, 16i32, 11i32, 5i32) { ink } else { 0u32 }
+        }
+        200u16 | 240u16 => {
+            if !sp_disk(x, y, 16i32, 16i32, 13i32) { return 0u32 }
+            if id == 200u16 {
+                if sp_disk(x, y, 16i32, 16i32, 9i32) && !sp_line(x, y) { return paper }
+            } else if u + v <= 13i32 && sp_line(u, v) {
+                return paper
+            }
+            red
+        }
+        220u16 => {
+            if sp_disk(x, y, 11i32, 10i32, 6i32) || (sp_disk(x, y, 11i32, 26i32, 9i32) && y < 28i32) { return blue }
+            if sp_disk(x, y, 22i32, 11i32, 5i32) || (sp_disk(x, y, 22i32, 25i32, 8i32) && y < 28i32) { green } else { 0u32 }
+        }
+        224u16 => {
+            if !sp_rect(x, y, 2i32, 5i32, 30i32, 27i32) { return 0u32 }
+            if !(x >= 6i32 && x < 26i32) && y % 5i32 < 3i32 { return paper }
+            if sp_rect(x, y, 7i32, 8i32, 25i32, 24i32) {
+                return if x >= 12i32 && x + 2i32 * v <= 22i32 { paper } else { blue }
+            }
+            ink
+        }
+        225u16 => {
+            let s = 4i32 * y + x
+            if sp_rect(x, y, 10i32, 7i32, 13i32, 24i32)
+                || sp_rect(x, y, 23i32, 4i32, 26i32, 21i32)
+                || (sp_rect(x, y, 10i32, 4i32, 26i32, 12i32) && s >= 36i32 && s < 57i32)
+                || sp_disk(x, y, 8i32, 24i32, 5i32)
+                || sp_disk(x, y, 21i32, 21i32, 5i32) { blue } else { 0u32 }
+        }
+        226u16 => {
+            if !sp_rect(x, y, 2i32, 4i32, 30i32, 28i32) { return 0u32 }
+            if !sp_rect(x, y, 4i32, 6i32, 28i32, 26i32) { return ink }
+            if sp_disk(x, y, 21i32, 11i32, 3i32) { return gold }
+            if y >= 14i32 + abs_i32(x - 10i32) || y >= 17i32 + abs_i32(x - 21i32) { green } else { sky }
+        }
+        235u16 => {
+            if sp_rect(x, y, 7i32, 3i32, 25i32, 20i32) {
+                if !sp_rect(x, y, 9i32, 5i32, 23i32, 20i32)
+                    || (sp_rect(x, y, 11i32, 8i32, 21i32, 15i32) && y % 4i32 < 2i32) { return blue }
+                return paper
+            }
+            if sp_rect(x, y, 2i32, 12i32, 30i32, 28i32) {
+                if y <= 19i32 { amber } else { gold }
+            } else {
+                0u32
+            }
+        }
+        241u16 => if (u <= 1i32 && v <= 13i32) || (v <= 1i32 && u <= 13i32)
+            || (u + v <= 15i32 && (u >= 9i32 || v >= 9i32)) { blue } else { 0u32 }
+        242u16 => {
+            if x + y >= 26i32 && x + y < 36i32 && x - y <= 21i32 && y - x <= 24i32 {
+                return if x - y > 14i32 { red } else { gold }
+            }
+            if sp_rect(x, y, 4i32, 27i32, 28i32, 30i32) { ink } else { 0u32 }
+        }
+        243u16 => {
+            if sp_rect(x, y, 11i32, 9i32, 29i32, 30i32) {
+                return if !sp_rect(x, y, 13i32, 11i32, 27i32, 28i32)
+                    || (sp_rect(x, y, 16i32, 14i32, 24i32, 24i32) && y % 4i32 < 2i32) { blue } else { paper }
+            }
+            if sp_rect(x, y, 3i32, 2i32, 21i32, 23i32) {
+                if sp_rect(x, y, 5i32, 4i32, 19i32, 21i32) { paper } else { ink }
+            } else {
+                0u32
+            }
+        }
+        246u16 => if x >= 7i32 && x + 2i32 * v <= 29i32 { green } else { 0u32 }
+        16747u16 => {
+            if y < 3i32 || y >= 30i32 || u > 12i32 || y + u > 30i32 { return 0u32 }
+            if (x < 16i32) == (y < 16i32) { blue } else { gold }
+        }
+        _ => 0u32
+    }
+}
+
+pub fn stock_resource(id: i32) -> Option<i32> {
+    if (id >= 0i32 && id <= 13i32) || (id >= 15i32 && id <= 17i32)
+        || id == 22i32 || id == 23i32 || id == 29i32 || id == 31i32
+        || id == 32i32 || id == 40i32 || id == 47i32 {
+        return .Some(id + 1i32)
+    }
+    match id {
+        50i32 => .Some(140i32)
+        51i32 => .Some(267i32)
+        52i32 => .Some(17i32)
+        53i32 => .Some(199i32)
+        54i32 => .Some(141i32)
+        58i32 => .Some(54i32)
+        59i32 => .Some(291i32)
+        60i32 => .Some(222i32)
+        61i32 => .Some(297i32)
+        62i32 => .Some(318i32)
+        63i32 => .Some(298i32)
+        64i32 => .Some(304i32)
+        66i32 => .Some(296i32)
+        67i32 => .Some(295i32)
+        68i32 => .Some(266i32)
+        70i32 => .Some(294i32)
+        71i32 => .Some(225i32)
+        72i32 => .Some(226i32)
+        73i32 => .Some(224i32)
+        74i32 => .Some(227i32)
+        77i32 => .Some(16747i32)
+        79i32 => .Some(1001i32)
+        80i32 => .Some(200i32)
+        83i32 => .Some(242i32)
+        84i32 => .Some(240i32)
+        94i32 => .Some(16i32)
+        96i32 => .Some(220i32)
+        103i32 => .Some(175i32)
+        104i32 => .Some(14i32)
+        106i32 => .Some(22i32)
+        _ => .None
+    }
+}
+
+pub fn printer_resource(attributes: u32, port: str, is_default: bool) -> i32 {
+    let network = (attributes & 0x0010u32) != 0u32
+    if (attributes & 0x4000u32) != 0u32 {
+        return if !network && !is_default { 196i32 }
+            else if !network && is_default { 197i32 }
+            else if network && is_default { 198i32 }
+            else { 199i32 }
+    }
+    if network {
+        if is_default { 169i32 } else { 140i32 }
+    } else if ascii_eq_ignore_case(port, "FILE:") || ascii_eq_ignore_case(port, "PORTPROMPT:") {
+        if is_default { 170i32 } else { 141i32 }
+    } else if is_default {
+        168i32
+    } else {
+        17i32
+    }
+}
+
+pub fn icon_from_bgra(width: u64, height: u64, pixels: [u8]) -> u64 needs { Shell32CHost } {
+    let stride = div_ceil64(width, 16u64) * 2u64
+    let and_len = stride * height
+    let and_mask: Vec<u8> = Vec.with_capacity(and_len)
+    for _ in 0u64..and_len { and_mask.push(0u8) }
+    let count = width * height
+    for i in 0u64..count {
+        if pixels[i * 4u64 + 3u64] < 128u8 {
+            let x = i % width
+            let off = (i / width) * stride + x / 8u64
+            let bit = (0x80u32 >> (x % 8u64).to_u32()).to_u8()
+            and_mask[off] = and_mask[off] | bit
+        }
+    }
+    Shell32CHost.create_icon(width.to_i32(), height.to_i32(), and_mask, pixels)
+}
+
+pub fn draw_shell_icon(id: u16, width: i32, height: i32) -> u64 needs { Shell32CHost } {
+    if bsearch_builtin(id).is_none() { return 0u64 }
+    if width < 1i32 || width > 1024i32 || height < 1i32 || height > 1024i32 { return 0u64 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let color: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in 0u64..h {
+        let sy = ((2i32 * y.to_i32() + 1i32) * 16i32) / height
+        for x in 0u64..w {
+            let sx = ((2i32 * x.to_i32() + 1i32) * 16i32) / width
+            push_u32_le(mut color, shell_pixel(id, sx, sy))
+        }
+    }
+    icon_from_bgra(w, h, color)
+}
+
+pub fn draw_overlay_icon(ov: u8, width: i32, height: i32) -> u64 needs { Shell32CHost } {
+    if width < 1i32 || width > 1024i32 || height < 1i32 || height > 1024i32 { return 0u64 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let color: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in 0u64..h {
+        let sy = ((2i32 * y.to_i32() + 1i32) * 16i32) / height
+        for x in 0u64..w {
+            let sx = ((2i32 * x.to_i32() + 1i32) * 16i32) / width
+            push_u32_le(mut color, overlay_pixel(ov, sx, sy))
+        }
+    }
+    icon_from_bgra(w, h, color)
+}
+
+pub fn destroy_icon_array(icons: [u64; 5]) needs { Shell32CHost } {
+    for i in 0u64..5u64 {
+        if icons[i] != 0u64 { Shell32CHost.destroy_icon(icons[i]) }
+    }
+}
+
+pub fn icon_pixels(handle: u64) -> Option<(u64, u64, Vec<u8>)> needs { Shell32CHost } {
+    let .Some(frame) = Shell32CHost.icon_frame(handle) else { return .None }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let .Some(wh) = checked_mul64(w, h) else { return .None }
+    let .Some(need) = checked_mul64(wh, 4u64) else { return .None }
+    if w == 0u64 || h == 0u64 || frame.pixels.len() != need { return .None }
+    let pixels = move frame.pixels
+    if frame.depth != 32u16 {
+        let stride = div_ceil64(w, 16u64) * 2u64
+        if frame.mask.len() != stride * h { return .None }
+        for i in 0u64..wh {
+            let x = i % w
+            let bit = (0x80u32 >> (x % 8u64).to_u32()).to_u8()
+            let transparent = (frame.mask[(i / w) * stride + x / 8u64] & bit) != 0u8
+            pixels[i * 4u64 + 3u64] = if transparent { 0u8 } else { 255u8 }
+        }
+    }
+    .Some((w, h, move pixels))
+}
+
+pub fn composite_icon(base: u64, overlay_in: u64) -> Option<u64> needs { Shell32CHost } {
+    let overlay = overlay_in
+    let .Some((w, h, dest)) = icon_pixels(base) else {
+        if overlay != 0u64 { Shell32CHost.destroy_icon(overlay) }
+        return .None
+    }
+    let .Some(odims) = Shell32CHost.icon_dimensions(overlay, false) else {
+        if overlay != 0u64 { Shell32CHost.destroy_icon(overlay) }
+        return .None
+    }
+    if odims.0.to_u64() != w || odims.1.to_u64() != h {
+        let resized = Shell32CHost.copy_icon_resized(overlay, w.to_i32(), h.to_i32())
+        Shell32CHost.destroy_icon(overlay)
+        overlay = resized
+    }
+    let src_opt = icon_pixels(overlay)
+    if overlay != 0u64 { Shell32CHost.destroy_icon(overlay) }
+    let .Some((ow, oh, src)) = src_opt else { return .None }
+    if ow != w || oh != h { return .None }
+    let count = w * h
+    for i in 0u64..count {
+        let off = i * 4u64
+        blend_pixel_bgra(mut dest, off, src[off], src[off + 1u64], src[off + 2u64], src[off + 3u64])
+    }
+    let res = icon_from_bgra(w, h, dest)
+    if res == 0u64 { .None } else { .Some(res) }
+}
+
+pub fn shield_pixel(x: u64, y: u64, w: u64, h: u64) -> u32 {
+    let cx = if w == 16u64 { 10u64 } else { div_ceil64(w, 2u64) }
+    let cy = if h == 16u64 { 10u64 } else { div_ceil64(h, 2u64) }
+    let left = w - cx
+    let top = h - cy
+    if x < left || y < top { return 0u32 }
+    let sx = ((2u64 * (x - left) + 1u64) * 16u64) / cx
+    let sy = ((2u64 * (y - top) + 1u64) * 16u64) / cy
+    shell_pixel(16747u16, sx.to_i32(), sy.to_i32())
+}
+
+pub fn decorate_icon(mut handle: u64, style: IconStyle, flags: u32) -> bool needs { Shell32CHost } {
+    if !style.document && !style.shield && (flags & (SHGFI_LINKOVERLAY | SHGFI_SELECTED)) == 0u32 {
+        return true
+    }
+    let .Some((w, h, original)) = icon_pixels(handle) else { return false }
+    let highlight = if (flags & SHGFI_SELECTED) != 0u32 { Shell32CHost.get_sys_color(13i32) } else { 0u32 }
+    let pixels = clone_bytes(original)
+    let count = w * h
+    for i in 0u64..count {
+        let off = i * 4u64
+        let x = i % w
+        let y = i / w
+        let u = ((2u64 * x + 1u64) * 16u64) / w
+        let v = ((2u64 * y + 1u64) * 16u64) / h
+        if style.document {
+            let p = shell_pixel(1u16, u.to_i32(), v.to_i32())
+            pixels[off] = (p & 0xFFu32).to_u8()
+            pixels[off + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+            pixels[off + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+            pixels[off + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+            if u >= 8u64 && u < 24u64 && v >= 10u64 && v < 26u64 {
+                let sx = ((2u64 * x + 1u64) * 16u64 - 8u64 * w) / 16u64
+                let sy = ((2u64 * y + 1u64) * 16u64 - 10u64 * h) / 16u64
+                let st = (sy * w + sx) * 4u64
+                blend_pixel_bgra(mut pixels, off, original[st], original[st + 1u64], original[st + 2u64], original[st + 3u64])
+            }
+        }
+        if style.shield {
+            let sp = shield_pixel(x, y, w, h)
+            blend_pixel_bgra(
+                mut pixels,
+                off,
+                (sp & 0xFFu32).to_u8(),
+                ((sp >> 8u32) & 0xFFu32).to_u8(),
+                ((sp >> 16u32) & 0xFFu32).to_u8(),
+                ((sp >> 24u32) & 0xFFu32).to_u8(),
+            )
+        }
+        if (flags & SHGFI_LINKOVERLAY) != 0u32 {
+            let arrow = overlay_pixel(OVERLAY_LINK, u.to_i32(), v.to_i32())
+            if arrow != 0u32 {
+                pixels[off] = (arrow & 0xFFu32).to_u8()
+                pixels[off + 1u64] = ((arrow >> 8u32) & 0xFFu32).to_u8()
+                pixels[off + 2u64] = ((arrow >> 16u32) & 0xFFu32).to_u8()
+                pixels[off + 3u64] = ((arrow >> 24u32) & 0xFFu32).to_u8()
+            }
+        }
+        if (flags & SHGFI_SELECTED) != 0u32 && pixels[off + 3u64] != 0u8 {
+            for c in 0u64..3u64 {
+                let hc = ((highlight >> ((2u64 - c) * 8u64).to_u32()) & 0xFFu32).to_u16()
+                pixels[off + c] = ((pixels[off + c].to_u16() + hc) / 2u16).to_u8()
+            }
+        }
+    }
+    let composed = icon_from_bgra(w, h, pixels)
+    if composed == 0u64 { return false }
+    Shell32CHost.destroy_icon(handle)
+    handle = composed
+    true
+}
+
+/// Cross-package helper matching `wine_icons::extract_builtin_icons` (called by
+/// `user32` only when `shell32.dll` is absent from the VFS).
+pub fn extract_builtin_icons(
+    index: i32,
+    cx: i32,
+    cy: i32,
+    out_va: u64,
+    ids_va: u64,
+    count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if out_va == 0u64 && ids_va == 0u64 { return BUILTIN_ICON_COUNT.to_u32() }
+    let pair = (cx.cast_unsigned() >> 16u32) != 0u32 && (cy.cast_unsigned() >> 16u32) != 0u32
+    if count == 0u32 || (pair && (count & 1u32) != 0u32) { return 0u32 }
+    if (flags & ((0x02u32 | 0x10u32 | 0x40u32) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let .Some(start) = builtin_icon_index(index) else {
+        if ids_va != 0u64 && icon_accessible(ids_va, 1u64, 4u64, true) {
+            let _ = wr_u32(ids_va, 0xFFFF_FFFFu32)
+        }
+        return 0u32
+    }
+    let per_group = if pair { 2u64 } else { 1u64 }
+    let n = min64(count.to_u64(), (BUILTIN_ICON_COUNT - start) * per_group)
+    if (out_va != 0u64 && !icon_accessible(out_va, n, 8u64, true))
+        || (ids_va != 0u64 && !icon_accessible(ids_va, n, 4u64, true))
+        || ranges_overlap(out_va, n * 8u64, ids_va, n * 4u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let ws: [i32; 2] = [0i32, 0i32]
+    let hs: [i32; 2] = [0i32, 0i32]
+    let bytes: u64 = 0u64
+    for s in 0u64..per_group {
+        let shift = (s * 16u64).to_u32()
+        let w = ((cx.cast_unsigned() >> shift) & 0xFFFFu32).cast_signed()
+        let h = ((cy.cast_unsigned() >> shift) & 0xFFFFu32).cast_signed()
+        if w == 0i32 { w = Shell32CHost.get_system_metrics(11i32) }
+        if h == 0i32 { h = Shell32CHost.get_system_metrics(12i32) }
+        if w < 1i32 || w > 1024i32 || h < 1i32 || h > 1024i32 {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        ws[s] = w
+        hs[s] = h
+        bytes += (w.to_u64() * 4u64 + div_ceil64(w.to_u64(), 16u64) * 2u64) * h.to_u64()
+    }
+    let budget: u64 = 80u64 * 1024u64 * 1024u64
+    let first: u64 = 0u64
+    while first < n {
+        let id = BUILTIN_ICONS[start + first / per_group]
+        let made: [u64; 2] = [0u64, 0u64]
+        if out_va != 0u64 {
+            if bytes > budget {
+                set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                return first.to_u32()
+            }
+            budget -= bytes
+            for s in 0u64..per_group {
+                let h = draw_shell_icon(id, ws[s], hs[s])
+                if h == 0u64 {
+                    if made[0u64] != 0u64 { Shell32CHost.destroy_icon(made[0u64]) }
+                    return first.to_u32()
+                }
+                made[s] = h
+            }
+        }
+        for i in 0u64..per_group {
+            if out_va != 0u64 { let _ = wr_u64(out_va + (first + i) * 8u64, made[i]) }
+            if ids_va != 0u64 { let _ = wr_u32(ids_va + (first + i) * 4u64, id.to_u32()) }
+        }
+        first += per_group
+    }
+    n.to_u32()
+}

@@ -1,0 +1,1325 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/{wine_print,wine_prompts,retail}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/dialogs.c (Copyright 2000 Juergen Schmied)
+// and dlls/shell32/shell32_main.c (Copyright 1998 Marcus Meissner and Juergen Schmied),
+// plus retail x64 shell32.dll / Windows.Storage.dll ABI contracts.
+// Copyright (C) 1998 Marcus Meissner, 1998, 2000 Juergen Schmied, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Printer commands (`SHInvokePrinterCommandA/W`, `printer_help`), shell prompts
+/// (`ShellAboutA/W`, `RestartDialog` `#59`, `#730` `RestartDialogEx`,
+/// `#60` `ExitWindowsDialog`, `LogoffWindowsDialog` `#54`, `SHOpenWithDialog`,
+/// `OpenAs_RunDLL/A/W`, `#61` `RunFileDlgAW`), and retail exports
+/// (`#69` `SHGetNetResource`, `DragQueryFileAorW`, `DragQueryInfo` `#76`,
+/// `SheSetCurDrive`, `PrintersGetCommand_RunDLL/A/W`,
+/// `Printers_AddPrinterPropPages` `#212`).
+namespace win32_shell32_c
+
+// ---------------------------------------------------------------------------
+// Printer commands (`wine_print.rs`)
+// ---------------------------------------------------------------------------
+
+priv const JOB_STATUS_DELETED: u32 = 0x0100u32
+priv const PRINTER_ATTRIBUTE_NETWORK: u32 = 0x0010u32
+
+priv fn spooler_count_jobs(snap: SpoolerSnapshot, printer_name: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..snap.jobs.len() {
+        if ascii_eq_ignore_case(snap.jobs[i].printer_name, printer_name)
+            && (snap.jobs[i].status & JOB_STATUS_DELETED) == 0u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn spooler_printers_summary() -> str needs { Shell32CHost } {
+    let .Some(snap) = Shell32CHost.spooler_snapshot() else {
+        return "No printers are installed."
+    }
+    if snap.printers.is_empty() { return "No printers are installed." }
+    let rows: Vec<str> = []
+    let hdr: str = "Installed printers    "
+    hdr.push(format_u64(snap.printers.len()))
+    rows.push(move hdr)
+    let lim = min64(snap.printers.len(), 8u64)
+    for i in 0u64..lim {
+        let p = snap.printers[i].name.clone()
+        let is_def = match snap.default_printer {
+            .Some(d) => ascii_eq_ignore_case(d, p)
+            .None => false
+        }
+        let line = p.clone()
+        if is_def { line.push(" (default)") }
+        line.push("    Jobs    ")
+        line.push(format_u64(spooler_count_jobs(snap, p)))
+        rows.push(move line)
+    }
+    std.text.join(rows, "\r\n")
+}
+
+priv fn spooler_printer_sheet(action: u32, name: str) -> Result<(str, str), u32> needs { Shell32CHost } {
+    if name.is_empty() || name.contains(",") { return .Err(ERR_INVALID_PRINTER_NAME) }
+    let .Some(snap) = Shell32CHost.spooler_snapshot() else { return .Err(ERR_INVALID_PRINTER_NAME) }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..snap.printers.len() {
+        if ascii_eq_ignore_case(snap.printers[i].name, name) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = found_idx else { return .Err(ERR_INVALID_PRINTER_NAME) }
+    let attrs = snap.printers[pi].attributes
+    if action == 5u32 && (attrs & PRINTER_ATTRIBUTE_NETWORK) == 0u32 {
+        return .Err(ERR_INVALID_PRINTER_NAME)
+    }
+    let title = snap.printers[pi].name.clone()
+    let jobs = spooler_count_jobs(snap, title)
+    if action == 0u32 || action == 5u32 {
+        let rows: Vec<str> = []
+        let h: str = "Print queue    "
+        h.push(format_u64(jobs))
+        h.push(" jobs")
+        rows.push(move h)
+        let shown: u64 = 0u64
+        for i in 0u64..snap.jobs.len() {
+            if shown >= 8u64 { break }
+            if ascii_eq_ignore_case(snap.jobs[i].printer_name, title)
+                && (snap.jobs[i].status & JOB_STATUS_DELETED) == 0u32 {
+                let row = format_u64(snap.jobs[i].id.to_u64())
+                row.push("    ")
+                row.push(snap.jobs[i].document.clone())
+                row.push("    ")
+                row.push(format_u64(snap.jobs[i].pages_printed.to_u64()))
+                row.push(" of ")
+                row.push(format_u64(snap.jobs[i].total_pages.to_u64()))
+                row.push(" pages")
+                rows.push(move row)
+                shown += 1u64
+            }
+        }
+        return .Ok((move title, std.text.join(rows, "\r\n")))
+    }
+    if action == 1u32 {
+        let body: str = "Printer    "
+        body.push(title)
+        body.push("\r\nDriver    ")
+        body.push(snap.printers[pi].driver_name)
+        body.push("\r\nPort    ")
+        body.push(snap.printers[pi].port_name)
+        body.push("\r\nStatus    ")
+        body.push(format_hex_u32(snap.printers[pi].status))
+        body.push("\r\nJobs    ")
+        body.push(format_u64(jobs))
+        return .Ok((move title, move body))
+    }
+    if action == 6u32 {
+        let body: str = "Printing defaults\r\nPaper size    "
+        body.push(format_i64(snap.printers[pi].paper_size.to_i64()))
+        body.push("\r\nOrientation    ")
+        body.push(format_i64(snap.printers[pi].orientation.to_i64()))
+        body.push("\r\nCopies    ")
+        body.push(format_i64(snap.printers[pi].copies.to_i64()))
+        body.push("\r\nColor    ")
+        body.push(format_i64(snap.printers[pi].color.to_i64()))
+        body.push("\r\nDuplex    ")
+        body.push(format_i64(snap.printers[pi].duplex.to_i64()))
+        return .Ok((move title, move body))
+    }
+    .Err(ERR_NOT_SUPPORTED)
+}
+
+pub fn sh_invoke_printer_command_str(
+    mut state: Shell32CState,
+    owner: u64,
+    action: u32,
+    name: str,
+    second: Option<str>,
+    second_was_atom: bool,
+    modal: i32,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return .Ok(WIN32_FALSE) }
+    if action > 7u32 { return .Err(ERR_INVALID_PARAMETER) }
+    if name.trim().is_empty() { return .Err(ERR_INVALID_PRINTER_NAME) }
+    if action == 1u32 {
+        if second_was_atom { return .Err(ERR_NOT_SUPPORTED) }
+        if second is .Some(page) {
+            if !ascii_eq_ignore_case(page, "General") { return .Err(ERR_NOT_SUPPORTED) }
+        }
+    }
+    if action == 3u32 && second.is_none() && !second_was_atom {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if action == 2u32 || action == 3u32 || action == 4u32 || action == 7u32 || modal == WIN32_FALSE {
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    let (title, message) = match spooler_printer_sheet(action, name) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if prompt_notice(mut state, owner, title, message, 0u64) {
+        .Ok(WIN32_TRUE)
+    } else {
+        .Ok(WIN32_FALSE)
+    }
+}
+
+pub fn sh_invoke_printer_command(
+    mut state: Shell32CState,
+    owner: u64,
+    action: u32,
+    first_va: u64,
+    second_va: u64,
+    modal: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return WIN32_FALSE }
+    if action > 7u32 || first_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let name = match read_text(first_va, wide, 1024u64) {
+        .Ok(s) => move s
+        .Err(e) => { set_last_error(e); return WIN32_FALSE }
+    }
+    let second_atom = second_va != 0u64 && second_va <= 0xFFFFu64
+    let second: Option<str> = if action == 1u32 && second_va > 0xFFFFu64 {
+        match read_text(second_va, wide, 260u64) {
+            .Ok(s) => .Some(move s)
+            .Err(e) => { set_last_error(e); return WIN32_FALSE }
+        }
+    } else if action == 3u32 && second_va != 0u64 {
+        .Some("")
+    } else {
+        .None
+    }
+    match sh_invoke_printer_command_str(mut state, owner, action, name, second, second_atom, modal) {
+        .Ok(r) => r
+        .Err(e) => { set_last_error(e); WIN32_FALSE }
+    }
+}
+
+/// Cross-package helper matching `wine_print::help` (called by `SHHelpShortcuts_RunDLL*`).
+pub fn printer_help(mut state: Shell32CState, owner: u64, line_va: u64, wide: bool, show: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !valid_owner_hwnd(owner) { return 0u32 }
+    if line_va == 0u64 || show > 11u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let text = match read_text(line_va, wide, 260u64) {
+        .Ok(s) => move s
+        .Err(e) => { set_last_error(e); return 0u32 }
+    }
+    let cmd = text.trim()
+    if ascii_eq_ignore_case(cmd, "PrintersFolder") {
+        let snapshot = spooler_printers_summary()
+        if show == 0u32 {
+            set_last_error(ERR_NOT_SUPPORTED)
+        } else if prompt_notice(mut state, owner, "Printers", snapshot, 0u64) {
+            set_last_error(0u32)
+        }
+    } else if ascii_eq_ignore_case(cmd, "AddPrinter") {
+        set_last_error(ERR_NOT_SUPPORTED)
+    } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Shell prompts (`wine_prompts.rs`)
+// ---------------------------------------------------------------------------
+
+priv const RUN_CMD_FIELD: i32 = 110i32
+priv const RUN_BROWSE: i32 = 111i32
+priv const RUN_MESSAGE: i32 = 112i32
+priv const RFD_NOBROWSE: u32 = 0x01u32
+priv const RFD_NODEFAULT: u32 = 0x02u32
+priv const RFD_NOLABEL: u32 = 0x08u32
+priv const RFN_VALIDATE: i32 = -510i32
+
+priv fn run_prompt_dialog(
+    mut state: Shell32CState,
+    owner: u64,
+    layout: DlgLayout,
+    move kind: PromptKind,
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return -1i64 }
+    if !Shell32CHost.is_interactive_desktop() {
+        set_last_error(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return -1i64
+    }
+    let token = state.next_prompt_token
+    state.next_prompt_token = wrap_add64(state.next_prompt_token, 1u64)
+    state.active_prompts.push(ActivePrompt { token, hwnd: 0u64, kind: move kind })
+    let rc = Shell32CHost.dialog_box_indirect_w(
+        layout.data,
+        owner,
+        vtable_token(CB_DIALOG_PROC),
+        token.cast_signed(),
+    )
+    let old = std.mem.take(mut state.active_prompts)
+    let rev: Vec<ActivePrompt> = []
+    while !old.is_empty() {
+        let .Ok(item) = (try old.pop()) else { break }
+        if item.token != token { rev.push(move item) }
+    }
+    let keep: Vec<ActivePrompt> = Vec.with_capacity(rev.len())
+    while !rev.is_empty() {
+        let .Ok(item) = (try rev.pop()) else { break }
+        keep.push(move item)
+    }
+    state.active_prompts = move keep
+    rc
+}
+
+pub fn prompt_notice(
+    mut state: Shell32CState,
+    owner: u64,
+    title: str,
+    text: str,
+    icon: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let layout = DlgLayout.new(title, 32u16, 28u16, 300u16, 158u16)
+    let indent: u16 = if icon != 0u64 {
+        layout.control(0x82u16, 100i32, SS_ICON, 10u16, 10u16, 30u16, 30u16, "")
+        48u16
+    } else {
+        10u16
+    }
+    let escaped = text.replace("&", "&&")
+    layout.label(101i32, indent, 10u16, 290u16 - indent, 110u16, escaped)
+    layout.button(IDOK, 232u16, 130u16, 58u16, 18u16, "OK")
+    run_prompt_dialog(mut state, owner, layout, .Notice { icon }) > 0i64
+}
+
+pub fn format_about_text(app: str, more: Option<str>, version: u32) -> (str, str) {
+    let (name, product) = match str_split_once_byte(app, 35u8) {
+        .Some((n, p)) => (move n, move p)
+        .None => (app.clone(), app.clone())
+    }
+    let title: str = if name.is_empty() {
+        "About"
+    } else {
+        let t: str = "About "
+        t.push(name)
+        move t
+    }
+    let body = product
+    body.push("\r\n\r\nWindows ")
+    body.push(format_u64((version & 0xFFu32).to_u64()))
+    body.push(".")
+    body.push(format_u64(((version >> 8u32) & 0xFFu32).to_u64()))
+    body.push(" (Build ")
+    body.push(format_u64((version >> 16u32).to_u64()))
+    body.push(")")
+    if more is .Some(extra) {
+        if !extra.is_empty() {
+            body.push("\r\n\r\n")
+            body.push(extra)
+        }
+    }
+    (move title, move body)
+}
+
+pub fn shell_about(
+    mut state: Shell32CState,
+    owner: u64,
+    app_va: u64,
+    other_va: u64,
+    icon_in: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return WIN32_FALSE }
+    let app = match read_optional_text(app_va, wide) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => "Windows"
+        .Err(e) => { set_last_error(e); return WIN32_FALSE }
+    }
+    let extra = match read_optional_text(other_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => { set_last_error(e); return WIN32_FALSE }
+    }
+    let (title, body) = format_about_text(app, extra, Shell32CHost.get_version())
+    let icon = if icon_in == 0u64 { Shell32CHost.load_icon_id(32517u32) } else { icon_in }
+    if prompt_notice(mut state, owner, title, body, icon) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn deny_session(owner: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if valid_owner_hwnd(owner) {
+        set_last_error(ERR_ACCESS_DENIED)
+    }
+    0i32
+}
+
+/// `#730` `RestartDialogEx`.
+pub fn restart_dialog_ex(owner: u64, prompt_va: u64, _flags: u32, _reason: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if read_optional_text(prompt_va, true) is .Err(e) {
+        set_last_error(e)
+        return 0i32
+    }
+    deny_session(owner)
+}
+
+/// `#59` `RestartDialog`.
+pub fn restart_dialog(owner: u64, prompt_va: u64, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    restart_dialog_ex(owner, prompt_va, flags, 0u32)
+}
+
+/// `#60` `ExitWindowsDialog`.
+pub fn exit_windows_dialog(owner: u64) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let _ = deny_session(owner)
+}
+
+/// `#54` `LogoffWindowsDialog`.
+pub fn logoff_windows_dialog(owner: u64) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    deny_session(owner)
+}
+
+priv fn open_with_inner(
+    mut state: Shell32CState,
+    owner: u64,
+    file: str,
+    description: Option<str>,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return hresult_from_win32(get_last_error()) }
+    if file.is_empty() || (flags & (0xEFu32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if (flags & 4u32) != 0u32 {
+        let ret = Shell32CHost.shell_execute_w(owner, .Some("openas"), file, .None, 1i32)
+        return if ret > 32u64 { S_OK } else { hresult_from_win32(ERR_NO_ASSOCIATION) }
+    }
+    let target = match description {
+        .Some(d) => if d.is_empty() { file.clone() } else { d.clone() }
+        .None => file.clone()
+    }
+    let text: str = "Default applications\r\n\r\n"
+    text.push(target)
+    text.push("\r\n\r\nUse Settings to change the default application for this type of file. This session cannot change defaults from Open With.")
+    if prompt_notice(mut state, owner, "Open With", text, 0u64) {
+        S_OK
+    } else if Shell32CHost.is_interactive_desktop() {
+        hresult_from_win32(ERR_CANCELLED)
+    } else {
+        hresult_from_win32(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+}
+
+pub fn sh_open_with_dialog(mut state: Shell32CState, owner: u64, input_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if !readable(input_va, 24u64, 1u64) { return E_INVALIDARG }
+    let name_va = rd_u64(input_va) ?? 0u64
+    let desc_va = rd_u64(input_va + 8u64) ?? 0u64
+    let flags = rd_u32(input_va + 16u64) ?? 0u32
+    let file = match read_text(name_va, true, 32_768u64) {
+        .Ok(s) => move s
+        .Err(_) => return E_INVALIDARG
+    }
+    let desc = match read_optional_text(desc_va, true) {
+        .Ok(s) => move s
+        .Err(_) => return E_INVALIDARG
+    }
+    open_with_inner(mut state, owner, file, desc, flags)
+}
+
+pub fn open_as_run_dll(mut state: Shell32CState, owner: u64, cmd_va: u64, wide: bool) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let input = match read_text(cmd_va, wide, 32_768u64) {
+        .Ok(s) => move s
+        .Err(e) => { set_last_error(e); return }
+    }
+    let path = input.trim()
+    let file = if path.len() >= 2u64 && path.starts_with("\"") && path.ends_with("\"") {
+        str_slice_owned(path, 1u64, path.len() - 1u64)
+    } else {
+        move path
+    }
+    let hr = open_with_inner(mut state, owner, file, .None, 4u32)
+    if hr < 0i32 { set_last_error(hr.cast_unsigned() & 0xFFFFu32) }
+}
+
+pub fn parent_of_command(value: str) -> Option<str> {
+    let s = value.trim()
+    if s.is_empty() { return .None }
+    let target = if s.starts_with("\"") {
+        let rest = str_slice_owned(s, 1u64, s.len())
+        match str_find_byte(rest, 34u8) {
+            .Some(q) => str_slice_owned(rest, 0u64, q)
+            .None => move rest
+        }
+    } else {
+        let end = s.len()
+        for i in 0u64..s.len() {
+            let c = s.byte(i)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { end = i; break }
+        }
+        str_slice_owned(s, 0u64, end)
+    }
+    let lbs = str_rfind_byte(target, 92u8)
+    let lfs = str_rfind_byte(target, 47u8)
+    let at_opt: Option<u64> = match (lbs, lfs) {
+        (.Some(a), .Some(b)) => .Some(max64(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    let .Some(at) = at_opt else { return .None }
+    let end = if at == 2u64 && target.len() >= 2u64 && target.byte(1u64) == 58u8 { 3u64 } else { at }
+    .Some(str_slice_owned(target, 0u64, end))
+}
+
+priv fn reg_read_sz(root: u64, sub: str, name: Option<str>) -> Option<str> needs { Shell32CHost } {
+    let .Ok((_, bytes)) = Shell32CHost.reg_get_value(root, .Some(sub.clone()), name, 2u32) else {
+        return .None
+    }
+    if (bytes.len() & 1u64) != 0u64 { return .None }
+    let units: Vec<u16> = []
+    let pos: u64 = 0u64
+    while pos + 1u64 < bytes.len() {
+        let .Some(u) = slice_u16_le(bytes, pos) else { break }
+        if u == 0u16 { break }
+        units.push(u)
+        pos += 2u64
+    }
+    utf16_units_to_str(units)
+}
+
+priv fn run_last_command() -> Option<str> needs { Shell32CHost } {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+    let .Some(mru) = reg_read_sz(HKEY_CURRENT_USER, key, .Some("MRUList")) else { return .None }
+    if mru.is_empty() { return .None }
+    let slot = mru.byte(0u64)
+    if !ascii_is_lower(slot) { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(slot)
+    let .Ok(sname) = (try b.to_str()) else { return .None }
+    let .Some(val) = reg_read_sz(HKEY_CURRENT_USER, key, .Some(move sname)) else { return .None }
+    if val.ends_with(r"\1") {
+        .Some(str_slice_owned(val, 0u64, val.len() - 2u64))
+    } else {
+        .Some(move val)
+    }
+}
+
+priv fn run_submit(mut state: Shell32CState, hwnd: u64, owner: u64, dir_opt: Option<str>) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let edit = Shell32CHost.get_dlg_item(hwnd, RUN_CMD_FIELD)
+    let units_opt: Option<Vec<u16>> = if edit != 0u64 { Shell32CHost.get_window_text_units(edit, 32_768u32) } else { .None }
+    let input = match move units_opt {
+        .Some(u) => utf16_units_to_str(u) ?? ""
+        .None => ""
+    }
+    if input.trim().is_empty() {
+        Shell32CHost.set_dlg_item_text_w(hwnd, RUN_MESSAGE, "Enter a file or folder name.")
+        return
+    }
+    let directory: Option<str> = match dir_opt {
+        .Some(d) => .Some(d.clone())
+        .None => parent_of_command(input)
+    }
+    if owner != 0u64 {
+        let .Some(ow) = Shell32CHost.window_info(owner) else { return }
+        if ow.tid != Shell32CHost.current_tid() {
+            Shell32CHost.set_dlg_item_text_w(hwnd, RUN_MESSAGE, "The owner is on a different thread.")
+            return
+        }
+        let cmd_va = alloc_scratch_wide(mut state, input)
+        let dir_va = match directory {
+            .Some(d) => alloc_scratch_wide(mut state, d)
+            .None => 0u64
+        }
+        let nm_va = internal_alloc(mut state, 48u64)
+        let res: i64 = 0i64
+        if nm_va != 0u64 {
+            let _ = wr_u64(nm_va, hwnd)
+            let _ = wr_u64(nm_va + 8u64, 0u64)
+            let _ = wr_i32(nm_va + 16u64, RFN_VALIDATE)
+            let _ = wr_u32(nm_va + 20u64, 0u32)
+            let _ = wr_u64(nm_va + 24u64, cmd_va)
+            let _ = wr_u64(nm_va + 32u64, dir_va)
+            let _ = wr_i32(nm_va + 40u64, 1i32)
+            res = Shell32CHost.send_message_w(owner, WM_NOTIFY, 0u64, nm_va)
+        }
+        internal_free(mut state, nm_va)
+        internal_free(mut state, cmd_va)
+        internal_free(mut state, dir_va)
+        if res == 1i64 {
+            Shell32CHost.end_dialog(hwnd, 0i64)
+            return
+        }
+        if res != 0i64 { return }
+    }
+    if !Shell32CHost.is_window(hwnd) { return }
+    let ret = Shell32CHost.shell_execute_w(hwnd, .None, input, directory, 1i32)
+    if ret <= 32u64 {
+        Shell32CHost.set_dlg_item_text_w(hwnd, RUN_MESSAGE, "Starting a program is unavailable in this session.")
+    } else {
+        Shell32CHost.end_dialog(hwnd, 1i64)
+    }
+}
+
+pub fn prompt_dialog_proc(
+    mut state: Shell32CState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if hwnd == 0u64 { return 0i64 }
+    let idx_opt: Option<u64> = .None
+    if msg == WM_INITDIALOG {
+        if state.active_prompts.len() > 0u64 {
+            let last = state.active_prompts.len() - 1u64
+            if state.active_prompts[last].token == i64_to_u64(lp)
+                && state.active_prompts[last].hwnd == 0u64 {
+                state.active_prompts[last].hwnd = hwnd
+                idx_opt = .Some(last)
+            }
+        }
+        if idx_opt.is_some() && Shell32CHost.is_interactive_desktop() {
+            let ok = Shell32CHost.get_dlg_item(hwnd, IDOK)
+            let ok_native = match Shell32CHost.window_info(ok) {
+                .Some(w) => w.native_control
+                .None => false
+            }
+            if !ok_native {
+                set_last_error(ERR_NOT_SUPPORTED)
+                Shell32CHost.end_dialog(hwnd, 0i64)
+                return 1i64
+            }
+        }
+    } else {
+        let i = state.active_prompts.len()
+        while i > 0u64 {
+            i -= 1u64
+            if state.active_prompts[i].hwnd == hwnd { idx_opt = .Some(i); break }
+        }
+    }
+    let .Some(idx) = idx_opt else { return 0i64 }
+    let token = state.active_prompts[idx].token
+    let is_notice = false
+    let r_owner: u64 = 0u64
+    let r_dir: Option<str> = .None
+    let r_icon: u64 = 0u64
+    let r_flags: u32 = 0u32
+    let r_active = false
+    match state.active_prompts[idx].kind {
+        .Notice { icon } => {
+            is_notice = true
+            r_icon = icon
+        }
+        .Run { owner, directory, icon, flags, active } => {
+            r_owner = owner
+            r_dir = directory.clone()
+            r_icon = icon
+            r_flags = flags
+            r_active = active
+        }
+    }
+    if is_notice {
+        if msg == WM_INITDIALOG {
+            if r_icon != 0u64 {
+                let _ = Shell32CHost.send_message_w(hwnd, WM_SETICON, 1u64, r_icon)
+                let item = Shell32CHost.get_dlg_item(hwnd, 100i32)
+                let _ = Shell32CHost.send_message_w(item, STM_SETICON, r_icon, 0u64)
+            }
+            return 1i64
+        }
+        if msg == WM_CLOSE {
+            Shell32CHost.end_dialog(hwnd, IDCANCEL.to_i64())
+            return 1i64
+        }
+        if msg == WM_COMMAND && (wp == 1u64 || wp == 2u64) {
+            Shell32CHost.end_dialog(hwnd, wp.cast_signed())
+            return 1i64
+        }
+        return 0i64
+    }
+    if msg == WM_INITDIALOG {
+        if r_icon != 0u64 {
+            let _ = Shell32CHost.send_message_w(hwnd, WM_SETICON, 1u64, r_icon)
+        }
+        let edit = Shell32CHost.get_dlg_item(hwnd, RUN_CMD_FIELD)
+        let _ = Shell32CHost.send_message_w(edit, EM_LIMITTEXT, 32_767u64, 0u64)
+        return 1i64
+    }
+    if msg == WM_CLOSE || (msg == WM_COMMAND && wp == 2u64) {
+        Shell32CHost.end_dialog(hwnd, 0i64)
+        return 1i64
+    }
+    if msg == WM_COMMAND && (wp == 1u64 || wp == 111u64) {
+        if !r_active {
+            state.active_prompts[idx].kind = .Run {
+                owner: r_owner, directory: r_dir.clone(), icon: r_icon, flags: r_flags, active: true
+            }
+            if wp == 1u64 {
+                run_submit(mut state, hwnd, r_owner, r_dir)
+            } else if (r_flags & RFD_NOBROWSE) == 0u32 {
+                if Shell32CHost.sh_browse_for_folder(hwnd, 0x4000u32) is .Some(chosen) {
+                    Shell32CHost.set_dlg_item_text_w(hwnd, RUN_CMD_FIELD, chosen)
+                }
+            }
+            for j in 0u64..state.active_prompts.len() {
+                if state.active_prompts[j].token == token {
+                    state.active_prompts[j].kind = .Run {
+                        owner: r_owner, directory: r_dir.clone(), icon: r_icon, flags: r_flags, active: false
+                    }
+                    break
+                }
+            }
+        }
+        return 1i64
+    }
+    0i64
+}
+
+/// `#61` `RunFileDlgAW`.
+pub fn run_file_dlg_aw(
+    mut state: Shell32CState,
+    owner: u64,
+    icon: u64,
+    dir_va: u64,
+    title_va: u64,
+    desc_va: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !valid_owner_hwnd(owner) { return }
+    if (flags & (0x2Fu32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return
+    }
+    let directory = match read_optional_text(dir_va, true) {
+        .Ok(v) => move v
+        .Err(_) => { set_last_error(ERR_INVALID_PARAMETER); return }
+    }
+    let title = match read_optional_text(title_va, true) {
+        .Ok(v) => move v
+        .Err(_) => { set_last_error(ERR_INVALID_PARAMETER); return }
+    }
+    let description = match read_optional_text(desc_va, true) {
+        .Ok(v) => move v
+        .Err(_) => { set_last_error(ERR_INVALID_PARAMETER); return }
+    }
+    let layout = DlgLayout.new(title ?? "Run", 32u16, 28u16, 286u16, 126u16)
+    layout.label(
+        100i32,
+        10u16,
+        10u16,
+        266u16,
+        28u16,
+        description ?? "Type the name of a program, folder, or document to open.",
+    )
+    if (flags & RFD_NOLABEL) == 0u32 {
+        layout.label(101i32, 10u16, 40u16, 36u16, 16u16, "&Open:")
+    }
+    let initial = if (flags & RFD_NODEFAULT) == 0u32 {
+        run_last_command() ?? ""
+    } else {
+        ""
+    }
+    layout.edit(RUN_CMD_FIELD, 48u16, 38u16, 228u16, 16u16, initial)
+    layout.label(RUN_MESSAGE, 10u16, 60u16, 266u16, 26u16, "")
+    layout.button(IDOK, 92u16, 98u16, 56u16, 18u16, "OK")
+    layout.button(IDCANCEL, 152u16, 98u16, 56u16, 18u16, "Cancel")
+    if (flags & RFD_NOBROWSE) == 0u32 {
+        layout.button(RUN_BROWSE, 212u16, 98u16, 64u16, 18u16, "Browse...")
+    }
+    let _ = run_prompt_dialog(
+        mut state,
+        owner,
+        layout,
+        .Run { owner, directory: move directory, icon, flags, active: false },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Retail exports (`retail.rs`)
+// ---------------------------------------------------------------------------
+
+priv const NETRESOURCEW_SIZE: u64 = 0x30u64
+priv const NRESARRAY_FIRST_OFFSET: u64 = 0x08u64
+priv const NETRESOURCEW_REMOTE_OFFSET: u64 = 0x18u64
+priv const NETRESOURCEW_PROVIDER_OFFSET: u64 = 0x28u64
+priv const DRAGINFO_SIZE: u64 = 0x20u64
+priv const DROPFILES_WIN16_SIZE: u64 = 8u64
+priv const DROPFILES_WIN32_SIZE: u64 = 20u64
+priv const PSH_MIN_SIZE: u64 = 0x40u64
+priv const PSH_NPAGES_OFFSET: u64 = 0x28u64
+priv const PSH_PHPAGE_OFFSET: u64 = 0x38u64
+priv const MAX_PRINTER_PROP_PAGES: u32 = 0x20u32
+
+priv fn view_rd_u8(base: u64, size: u64, off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if off >= size { return .None }
+    rd_u8(base + off)
+}
+
+priv fn view_rd_u16(base: u64, size: u64, off: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > size { return .None }
+    rd_u16(base + off)
+}
+
+priv fn view_rd_u32(base: u64, size: u64, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > size { return .None }
+    rd_u32(base + off)
+}
+
+priv fn view_rd_u64(base: u64, size: u64, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(end) = checked_add64(off, 8u64) else { return .None }
+    if end > size { return .None }
+    rd_u64(base + off)
+}
+
+priv fn read_hglobal_wide_z(base: u64, size: u64, offset: u64) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if offset >= size { return .None }
+    let pos = offset
+    let units: Vec<u16> = []
+    while true {
+        let .Some(u) = view_rd_u16(base, size, pos) else { return .None }
+        if u == 0u16 { return .Some(move units) }
+        units.push(u)
+        pos += 2u64
+    }
+    .None
+}
+
+/// `#69` `SHGetNetResource(HANDLE hnres, UINT iItem, LPNETRESOURCEW pnres, UINT cbMax)`.
+pub fn sh_get_net_resource(hnres: u64, i_item: u32, pnres: u64, cb_max: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some((base, size)) = Shell32CHost.global_lock_info(hnres) else { return 0u32 }
+    let res = sh_get_net_resource_locked(base, size, i_item, pnres, cb_max)
+    Shell32CHost.global_unlock(hnres)
+    res
+}
+
+priv fn sh_get_net_resource_locked(base: u64, size: u64, i_item: u32, pnres: u64, cb_max: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(c_items) = view_rd_u32(base, size, 0u64) else { return 0u32 }
+    if i_item == 0xFFFF_FFFFu32 { return c_items }
+    if i_item >= c_items { return 0u32 }
+    let .Some(mul) = checked_mul64(i_item.to_u64(), NETRESOURCEW_SIZE) else { return 0u32 }
+    let .Some(entry_off) = checked_add64(mul, NRESARRAY_FIRST_OFFSET) else { return 0u32 }
+    let .Some(entry_end) = checked_add64(entry_off, NETRESOURCEW_SIZE) else { return 0u32 }
+    if entry_end > size { return 0u32 }
+    let cb = cb_max.to_u64()
+    if pnres == 0u64 || cb < NETRESOURCEW_SIZE || !Shell32CHost.is_accessible(pnres, cb, true) {
+        return 0u32
+    }
+    let .Some(raw_remote_off) = view_rd_u64(base, size, entry_off + NETRESOURCEW_REMOTE_OFFSET) else { return 0u32 }
+    let .Some(raw_provider_off) = view_rd_u64(base, size, entry_off + NETRESOURCEW_PROVIDER_OFFSET) else { return 0u32 }
+    let rem_wchars = (cb - NETRESOURCEW_SIZE) / 2u64
+    let provider: Option<Vec<u16>> = .None
+    if raw_provider_off != 0u64 {
+        let .Some(u) = read_hglobal_wide_z(base, size, raw_provider_off) else { return 0u32 }
+        if u.len() + 1u64 > rem_wchars { return 0u32 }
+        rem_wchars -= u.len() + 1u64
+        provider = .Some(move u)
+    }
+    let remote: Option<Vec<u16>> = .None
+    if raw_remote_off != 0u64 {
+        let .Some(u) = read_hglobal_wide_z(base, size, raw_remote_off) else { return 0u32 }
+        if u.len() + 1u64 > rem_wchars { return 0u32 }
+        remote = .Some(move u)
+    }
+    if !mem_move(pnres, base + entry_off, NETRESOURCEW_SIZE) { return 0u32 }
+    let dst_off = NETRESOURCEW_SIZE
+    if provider is .Some(u) {
+        let dst = pnres + dst_off
+        let _ = wr_u64(pnres + NETRESOURCEW_PROVIDER_OFFSET, dst)
+        let _ = write_wide_units_z(dst, u)
+        dst_off += (u.len() + 1u64) * 2u64
+    }
+    if remote is .Some(u) {
+        let dst = pnres + dst_off
+        let _ = wr_u64(pnres + NETRESOURCEW_REMOTE_OFFSET, dst)
+        let _ = write_wide_units_z(dst, u)
+    }
+    1u32
+}
+
+priv enum DropEntry {
+    Count(u32)
+    Wide(Vec<u16>)
+    Ansi(Vec<u8>)
+}
+
+priv fn parse_drop_header(base: u64, size: u64) -> Option<(u64, bool, bool)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if size >= DROPFILES_WIN16_SIZE && view_rd_u16(base, size, 0u64) == .Some(8u16) {
+        return .Some((DROPFILES_WIN16_SIZE, false, true))
+    }
+    if size < DROPFILES_WIN32_SIZE { return .None }
+    let .Some(off_u32) = view_rd_u32(base, size, 0u64) else { return .None }
+    let off = off_u32.to_u64()
+    if off < DROPFILES_WIN32_SIZE || off >= size { return .None }
+    let .Some(fw) = view_rd_u32(base, size, 16u64) else { return .None }
+    .Some((off, fw != 0u32, false))
+}
+
+priv fn query_drop_entry(base: u64, size: u64, index: u32) -> Option<DropEntry> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some((pos, is_wide, _)) = parse_drop_header(base, size) else { return .None }
+    let stride: u64 = if is_wide { 2u64 } else { 1u64 }
+    let count: u32 = 0u32
+    while true {
+        let start = pos
+        while true {
+            let unit: u16 = if is_wide {
+                let .Some(u) = view_rd_u16(base, size, pos) else { return .None }
+                u
+            } else {
+                let .Some(b) = view_rd_u8(base, size, pos) else { return .None }
+                b.to_u16()
+            }
+            if unit == 0u16 { break }
+            pos += stride
+        }
+        if start == pos {
+            return if index == 0xFFFF_FFFFu32 { .Some(.Count(count)) } else { .None }
+        }
+        if count == index {
+            if is_wide {
+                let len = (pos - start) / 2u64
+                let units: Vec<u16> = Vec.with_capacity(len)
+                for i in 0u64..len {
+                    let .Some(u) = view_rd_u16(base, size, start + i * 2u64) else { return .None }
+                    units.push(u)
+                }
+                return .Some(.Wide(move units))
+            } else {
+                let len = pos - start
+                let bytes: Vec<u8> = Vec.with_capacity(len)
+                for i in 0u64..len {
+                    let .Some(b) = view_rd_u8(base, size, start + i) else { return .None }
+                    bytes.push(b)
+                }
+                return .Some(.Ansi(move bytes))
+            }
+        }
+        pos += stride
+        if count == 0xFFFF_FFFFu32 { return .None }
+        count += 1u32
+    }
+    .None
+}
+
+priv fn write_drop_ansi(out_va: u64, cch: u32, bytes: [u8]) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if bytes.len() == 0u64 { return 0u32 }
+    if out_va == 0u64 || cch == 0u32 { return low_u32(bytes.len()) }
+    if !Shell32CHost.is_accessible(out_va, cch.to_u64(), true) { return 0u32 }
+    let n = min64(bytes.len(), cch.to_u64() - 1u64)
+    for i in 0u64..n { let _ = wr_u8(out_va + i, bytes[i]) }
+    let _ = wr_u8(out_va + n, 0u8)
+    low_u32(n)
+}
+
+priv fn write_drop_wide(out_va: u64, cch: u32, units: [u16]) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if units.len() == 0u64 { return 0u32 }
+    if out_va == 0u64 || cch == 0u32 { return low_u32(units.len()) }
+    let .Some(cap_bytes) = checked_mul64(cch.to_u64(), 2u64) else { return 0u32 }
+    if !Shell32CHost.is_accessible(out_va, cap_bytes, true) { return 0u32 }
+    let n = min64(units.len(), cch.to_u64() - 1u64)
+    for i in 0u64..n { let _ = wr_u16(out_va + i * 2u64, units[i]) }
+    let _ = wr_u16(out_va + n * 2u64, 0u16)
+    low_u32(n)
+}
+
+/// `DragQueryFileAorW`.
+pub fn drag_query_file_a_or_w(
+    hdrop: u64,
+    i_file: u32,
+    out_va: u64,
+    cch: u32,
+    f_ansi: i32,
+    f_shorten: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some((base, size)) = Shell32CHost.global_lock_info(hdrop) else { return 0u32 }
+    let entry = query_drop_entry(base, size, i_file)
+    let ret: u32 = match move entry {
+        .Some(.Count(n)) => n
+        .Some(.Wide(units)) => {
+            if f_shorten != WIN32_FALSE && units.len() < MAX_PATH_CHARS {
+                if utf16_units_to_str(units) is .Some(s) {
+                    if Shell32CHost.get_short_path_w(s) is .Some(short_s) {
+                        let su = str_to_utf16_units(short_s)
+                        if su.len() > 0u64 && su.len() < MAX_PATH_CHARS { units = move su }
+                    }
+                }
+            }
+            if f_ansi != WIN32_FALSE {
+                match Shell32CHost.wide_to_mb(units, 0u32) {
+                    .Ok(mb) => write_drop_ansi(out_va, cch, mb)
+                    .Err(_) => 0u32
+                }
+            } else {
+                write_drop_wide(out_va, cch, units)
+            }
+        }
+        .Some(.Ansi(bytes)) => {
+            if f_shorten != WIN32_FALSE && bytes.len() < MAX_PATH_CHARS {
+                if Shell32CHost.get_short_path_a(bytes) is .Some(sb) {
+                    if sb.len() > 0u64 && sb.len() < MAX_PATH_CHARS { bytes = move sb }
+                }
+            }
+            if f_ansi != WIN32_FALSE {
+                write_drop_ansi(out_va, cch, bytes)
+            } else {
+                match Shell32CHost.mb_to_wide(bytes, 0u32) {
+                    .Ok(u) => write_drop_wide(out_va, cch, u)
+                    .Err(_) => 0u32
+                }
+            }
+        }
+        .None => 0u32
+    }
+    Shell32CHost.global_unlock(hdrop)
+    ret
+}
+
+priv fn scan_double_nul_wide(base: u64, size: u64, offset: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let pos = offset
+    while true {
+        let .Some(a) = view_rd_u16(base, size, pos) else { return .None }
+        if a == 0u16 {
+            let .Some(b) = view_rd_u16(base, size, pos + 2u64) else { return .None }
+            if b == 0u16 { return .Some((pos - offset) + 4u64) }
+        }
+        pos += 2u64
+    }
+    .None
+}
+
+priv fn scan_double_nul_ansi(base: u64, size: u64, offset: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let pos = offset
+    while true {
+        let .Some(a) = view_rd_u8(base, size, pos) else { return .None }
+        if a == 0u8 {
+            let .Some(b) = view_rd_u8(base, size, pos + 1u64) else { return .None }
+            if b == 0u8 { return .Some((pos - offset) + 2u64) }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+/// `#76` `DragQueryInfo`.
+pub fn drag_query_info(hdrop: u64, lpdi: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if hdrop == 0u64 || lpdi == 0u64 || !Shell32CHost.is_accessible(lpdi, DRAGINFO_SIZE, true) {
+        return WIN32_FALSE
+    }
+    if rd_u32(lpdi) != .Some(32u32) { return WIN32_FALSE }
+    let _ = wr_u64(lpdi + 0x10u64, 0u64)
+    let .Some((base, size)) = Shell32CHost.global_lock_info(hdrop) else { return WIN32_FALSE }
+    let ok = drag_query_info_locked(base, size, lpdi)
+    Shell32CHost.global_unlock(hdrop)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn drag_query_info_locked(base: u64, size: u64, lpdi: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some((offset, is_wide, is_win16)) = parse_drop_header(base, size) else { return false }
+    let pt_x: i32 = 0i32
+    let pt_y: i32 = 0i32
+    let f_nc: u32 = 0u32
+    if is_win16 {
+        let .Some(x) = view_rd_u16(base, size, 2u64) else { return false }
+        let .Some(y) = view_rd_u16(base, size, 4u64) else { return false }
+        let .Some(nc) = view_rd_u16(base, size, 6u64) else { return false }
+        pt_x = if x >= 0x8000u16 { x.to_i32() - 0x10000i32 } else { x.to_i32() }
+        pt_y = if y >= 0x8000u16 { y.to_i32() - 0x10000i32 } else { y.to_i32() }
+        f_nc = nc.to_u32()
+    } else {
+        let .Some(x) = view_rd_u32(base, size, 4u64) else { return false }
+        let .Some(y) = view_rd_u32(base, size, 8u64) else { return false }
+        let .Some(nc) = view_rd_u32(base, size, 12u64) else { return false }
+        pt_x = x.cast_signed()
+        pt_y = y.cast_signed()
+        f_nc = nc
+    }
+    let _ = wr_i32(lpdi + 0x04u64, pt_x)
+    let _ = wr_i32(lpdi + 0x08u64, pt_y)
+    let _ = wr_u32(lpdi + 0x0Cu64, f_nc)
+    let _ = wr_u32(lpdi + 0x18u64, 0u32)
+    let allocated: u64 = if is_wide {
+        let .Some(total) = scan_double_nul_wide(base, size, offset) else { return false }
+        let dst = Shell32CHost.cotask_alloc(total)
+        if dst == 0u64 { return false }
+        let _ = mem_move(dst, base + offset, total)
+        dst
+    } else {
+        let .Some(total_ansi) = scan_double_nul_ansi(base, size, offset) else { return false }
+        let .Some(raw) = read_bytes_vec(base + offset, total_ansi) else { return false }
+        let .Ok(wide) = Shell32CHost.mb_to_wide(raw, 0u32) else { return false }
+        let .Some(total_bytes) = checked_mul64(wide.len(), 2u64) else { return false }
+        let dst = Shell32CHost.cotask_alloc(total_bytes)
+        if dst == 0u64 { return false }
+        for i in 0u64..wide.len() { let _ = wr_u16(dst + i * 2u64, wide[i]) }
+        dst
+    }
+    let _ = wr_u64(lpdi + 0x10u64, allocated)
+    true
+}
+
+/// `SheSetCurDrive(int iDrive)` (0 = A: .. 25 = Z:).
+pub fn she_set_cur_drive(i_drive: i32) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if i_drive < 0i32 || i_drive >= 26i32 {
+        set_last_error(ERR_INVALID_DRIVE)
+        return ERR_INVALID_DRIVE
+    }
+    let target = (65u32 + i_drive.cast_unsigned()).to_u8()
+    if Shell32CHost.cwd() is .Some(cur) {
+        if cur.len() >= 2u64 && ascii_to_upper(cur.byte(0u64)) == target && cur.byte(1u64) == 58u8 {
+            return ERR_SUCCESS
+        }
+    }
+    let dir = match Shell32CHost.she_get_dir_w(i_drive.cast_unsigned() + 1u32) {
+        .Ok(d) => move d
+        .Err(rc) => return rc
+    }
+    Shell32CHost.she_change_dir_ex_w(dir)
+}
+
+priv fn parse_str_to_int_w(units: [u16]) -> i32 {
+    let i: u64 = 0u64
+    while i < units.len() && (units[i] == 0x20u16 || (units[i] >= 0x09u16 && units[i] <= 0x0Du16)) {
+        i += 1u64
+    }
+    let neg = false
+    if i < units.len() {
+        if units[i] == 45u16 { neg = true; i += 1u64 }
+        else if units[i] == 43u16 { i += 1u64 }
+    }
+    let acc: u32 = 0u32
+    while i < units.len() && units[i] >= 48u16 && units[i] <= 57u16 {
+        acc = wrap_add32(wrap_mul32(acc, 10u32), (units[i] - 48u16).to_u32())
+        i += 1u64
+    }
+    if neg { wrap_neg32(acc).cast_signed() } else { acc.cast_signed() }
+}
+
+priv fn find_u16(units: [u16], start: u64, needle: u16) -> Option<u64> {
+    for i in start..units.len() {
+        if units[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// `PrintersGetCommand_RunDLLW`.
+pub fn printers_get_command_run_dll_w(
+    mut state: Shell32CState,
+    hwnd: u64,
+    cmd_line: u64,
+) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if cmd_line == 0u64 { return }
+    let units = match checked_u16_units(cmd_line, 32_768u64) {
+        .Ok(u) => move u
+        .Err(e) => { set_last_error(e); return }
+    }
+    if units.len() == 32_768u64 {
+        set_last_error(ERR_FILENAME_EXCED_RANGE)
+        return
+    }
+    let .Some(c1) = find_u16(units, 0u64, 44u16) else { return }
+    if !Shell32CHost.is_accessible(cmd_line + c1 * 2u64, 2u64, true) {
+        set_last_error(ERR_NOACCESS); return
+    }
+    let _ = wr_u16(cmd_line + c1 * 2u64, 0u16)
+    let action = parse_str_to_int_w(units[0u64..c1])
+
+    let .Some(c2) = find_u16(units, c1 + 1u64, 44u16) else { return }
+    if !Shell32CHost.is_accessible(cmd_line + c2 * 2u64, 2u64, true) {
+        set_last_error(ERR_NOACCESS); return
+    }
+    let _ = wr_u16(cmd_line + c2 * 2u64, 0u16)
+    let len1 = parse_str_to_int_w(units[c1 + 1u64..c2])
+
+    let .Some(c3) = find_u16(units, c2 + 1u64, 44u16) else { return }
+    if !Shell32CHost.is_accessible(cmd_line + c3 * 2u64, 2u64, true) {
+        set_last_error(ERR_NOACCESS); return
+    }
+    let _ = wr_u16(cmd_line + c3 * 2u64, 0u16)
+    let len2 = parse_str_to_int_w(units[c2 + 1u64..c3])
+
+    if len1 < 0i32 || len2 < 0i32 { return }
+    let payload_off = c3 + 1u64
+    let actual_len = units.len() - payload_off
+    let len1_u = len1.cast_unsigned().to_u64()
+    let len2_u = len2.cast_unsigned().to_u64()
+    let expected = if len2_u != 0u64 {
+        let .Some(v) = checked_add64(len1_u, len2_u + 1u64) else { return }
+        v
+    } else {
+        len1_u
+    }
+    if actual_len != expected { return }
+    let sep_idx = payload_off + len1_u
+    if !Shell32CHost.is_accessible(cmd_line + sep_idx * 2u64, 2u64, true) {
+        set_last_error(ERR_NOACCESS); return
+    }
+    let _ = wr_u16(cmd_line + sep_idx * 2u64, 0u16)
+
+    let name_opt = utf16_units_to_str(units[payload_off..sep_idx])
+    let .Some(name) = move name_opt else { set_last_error(ERR_NO_UNICODE_TRANSLATION); return }
+    let sec_opt: Option<str> = if len2_u != 0u64 {
+        let .Some(s) = utf16_units_to_str(units[sep_idx + 1u64..units.len()]) else {
+            set_last_error(ERR_NO_UNICODE_TRANSLATION); return
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
+    if sh_invoke_printer_command_str(
+        mut state,
+        hwnd,
+        action.cast_unsigned(),
+        name,
+        sec_opt,
+        false,
+        WIN32_TRUE,
+    ) is .Err(e) {
+        set_last_error(e)
+    }
+}
+
+/// `PrintersGetCommand_RunDLLA` and alias `PrintersGetCommand_RunDLL`.
+pub fn printers_get_command_run_dll_a(
+    mut state: Shell32CState,
+    hwnd: u64,
+    cmd_line: u64,
+) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let ole_hr = Shell32CHost.ole_initialize()
+    if cmd_line != 0u64 {
+        if checked_u8_units(cmd_line, 32_768u64) is .Ok(raw) {
+            if raw.len() < 32_768u64 {
+                if Shell32CHost.mb_to_wide(raw, 0u32) is .Ok(wide) {
+                    let scratch = internal_alloc(mut state, (wide.len() + 1u64) * 2u64)
+                    if scratch != 0u64 {
+                        let _ = write_wide_units_z(scratch, wide)
+                        printers_get_command_run_dll_w(mut state, hwnd, scratch)
+                        internal_free(mut state, scratch)
+                    }
+                }
+            }
+        }
+    }
+    if ole_hr >= 0i32 { Shell32CHost.ole_uninitialize() }
+}
+
+pub fn add_printer_prop_sheet_page(page: u64, lpsh: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if lpsh == 0u64 || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) {
+        return WIN32_FALSE
+    }
+    let n_pages = rd_u32(lpsh + PSH_NPAGES_OFFSET) ?? 0u32
+    if n_pages >= MAX_PRINTER_PROP_PAGES { return WIN32_FALSE }
+    let phpage = rd_u64(lpsh + PSH_PHPAGE_OFFSET) ?? 0u64
+    if phpage == 0u64 { return WIN32_FALSE }
+    let .Some(slot) = checked_add64(phpage, n_pages.to_u64() * 8u64) else { return WIN32_FALSE }
+    if !Shell32CHost.is_accessible(slot, 8u64, true) { return WIN32_FALSE }
+    let _ = wr_u64(slot, page)
+    let _ = wr_u32(lpsh + PSH_NPAGES_OFFSET, n_pages + 1u32)
+    WIN32_TRUE
+}
+
+priv fn build_printer_pidl(name: str) -> Option<Vec<u8>> {
+    let wide = str_to_utf16le_z(name)
+    let item_len = 4u64 + wide.len()
+    if item_len > 0xFFFFu64 { return .None }
+    let pidl: Vec<u8> = Vec.with_capacity(item_len + 2u64)
+    push_u16_le(mut pidl, low_u16(item_len))
+    pidl.push(0x32u8)
+    pidl.push(0x00u8)
+    push_bytes(mut pidl, wide)
+    push_u16_le(mut pidl, 0u16)
+    .Some(move pidl)
+}
+
+/// `#212` `Printers_AddPrinterPropPages`.
+pub fn printers_add_printer_prop_pages(
+    mut state: Shell32CState,
+    printer_name_va: u64,
+    lpsh: u64,
+) needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if printer_name_va == 0u64 || lpsh == 0u64
+        || !Shell32CHost.is_accessible(lpsh, PSH_MIN_SIZE, true) {
+        return
+    }
+    if (rd_u32(lpsh) ?? 0u32).to_u64() < PSH_MIN_SIZE { return }
+    let .Ok(name) = read_text(printer_name_va, true, 1024u64) else { return }
+    if name.trim().is_empty() { return }
+    let .Ok(hkey) = Shell32CHost.reg_open_key(HKEY_CLASSES_ROOT, .Some("Printers"), 1u32) else { return }
+    if hkey == 0u64 { return }
+    let canonical: Option<str> = match Shell32CHost.spooler_snapshot() {
+        .Some(snap) => {
+            let found: Option<str> = .None
+            for i in 0u64..snap.printers.len() {
+                if ascii_eq_ignore_case(snap.printers[i].name, name) {
+                    found = .Some(snap.printers[i].name.clone())
+                    break
+                }
+            }
+            move found
+        }
+        .None => .None
+    }
+    let .Some(cname) = move canonical else {
+        Shell32CHost.reg_close_key(hkey)
+        return
+    }
+    let .Some(pidl) = build_printer_pidl(cname) else {
+        Shell32CHost.reg_close_key(hkey)
+        return
+    }
+    let data_obj = match Shell32CHost.cidl_data_create_from_id_array(pidl) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    if data_obj != 0u64 {
+        let hpsxa = sh_create_prop_sheet_ext_array_ex(
+            mut state,
+            hkey,
+            0u64,
+            MAX_PRINTER_PROP_PAGES,
+            data_obj,
+        )
+        if hpsxa != 0u64 {
+            let _ = sh_add_from_prop_sheet_ext_array(
+                mut state,
+                hpsxa,
+                vtable_token(CB_PRINTER_ADD_PAGE),
+                lpsh,
+            )
+            sh_destroy_prop_sheet_ext_array(mut state, hpsxa)
+        }
+        com_release_ptr(mut state, data_obj)
+    }
+    Shell32CHost.reg_close_key(hkey)
+}

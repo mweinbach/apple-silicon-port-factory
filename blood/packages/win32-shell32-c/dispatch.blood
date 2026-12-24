@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs (slot 0x1B Win64 ABI dispatch
+// for all 95 `win32_shell32_c` `shell32.dll` `FnPtr` exports).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 `HostCall` dispatch entry points for `win32_shell32_c` (`95` arms,
+/// strictly `<= 128`, plus forwarding for `COM_VTABLE_BASE..COM_VTABLE_END`
+/// internal COM vtable / callback thunks).
+namespace win32_shell32_c
+
+/// Dispatch a `win32_shell32_c` export by slot ID (`0..95`).
+/// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: Shell32CState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    match id {
+        0u32 => .Some(i32_to_u64(control_run_dll_as_user_w(mut state, a.rcx, a.r8))) // Control_RunDLLAsUserW
+        1u32 => .Some(i32_to_u64(dad_auto_scroll(a.rcx, a.rdx, a.r8))) // DAD_AutoScroll@129
+        2u32 => .Some(i32_to_u64(dad_drag_enter_ex(mut state, a.rcx, a.rdx))) // DAD_DragEnterEx@131
+        3u32 => .Some(i32_to_u64(dad_drag_leave(mut state))) // DAD_DragLeave@132
+        4u32 => .Some(i32_to_u64(dad_drag_move(mut state, a.rcx))) // DAD_DragMove@134
+        5u32 => .Some(i32_to_u64(dad_set_drag_image(mut state, a.rcx, a.rdx))) // DAD_SetDragImage@136
+        6u32 => .Some(i32_to_u64(dad_set_drag_image_from_list_view(mut state, a.rcx, a.rdx))) // DAD_SetDragImageFromListView@177
+        7u32 => .Some(i32_to_u64(dad_show_drag_image(mut state, low_u32(a.rcx).cast_signed()))) // DAD_ShowDragImage@137
+        8u32 => .Some(drag_query_file_a_or_w(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg_i32(4u64), a.arg_i32(5u64)).to_u64()) // DragQueryFileAorW
+        9u32 => .Some(i32_to_u64(drag_query_info(a.rcx, a.rdx))) // DragQueryInfo@76
+        10u32 => .Some(duplicate_icon(a.rdx)) // DuplicateIcon
+        11u32 => .Some(extract_associated_icon(a.rdx, false, a.r8, 0u64)) // ExtractAssociatedIconA
+        12u32 => .Some(extract_associated_icon(a.rdx, false, a.r8, a.r9)) // ExtractAssociatedIconExA
+        13u32 => .Some(extract_associated_icon(a.rdx, true, a.r8, a.r9)) // ExtractAssociatedIconExW
+        14u32 => .Some(extract_associated_icon(a.rdx, true, a.r8, 0u64)) // ExtractAssociatedIconW
+        15u32 => .Some(extract_icon_ex_a(a.rcx, low_u32(a.rdx).cast_signed(), a.r8, a.r9, a.arg_u32(4u64)).to_u64()) // ExtractIconEx
+        16u32 => {
+            free_icon_list(mut state, low_u32(a.rcx))
+            .Some(0u64)
+        } // FreeIconList
+        17u32 => .Some(i32_to_u64(il_get_pseudo_name_w(mut state, a.rcx, low_u32(a.rdx).cast_signed(), a.r8))) // ILGetPseudoNameW@187
+        18u32 => .Some(i32_to_u64(init_network_address_control(mut state))) // InitNetworkAddressControl
+        19u32 => .Some(i32_to_u64(link_add_extra_data_section(mut state, a.rcx, a.rdx))) // Link_AddExtraDataSection@206
+        20u32 => .Some(link_read_extra_data_section(mut state, a.rcx, low_u32(a.rdx))) // Link_ReadExtraDataSection@207
+        21u32 => .Some(i32_to_u64(link_remove_extra_data_section(mut state, a.rcx, low_u32(a.rdx)))) // Link_RemoveExtraDataSection@208
+        22u32 => .Some(i32_to_u64(logoff_windows_dialog(a.rcx))) // LogoffWindowsDialog@54
+        23u32 => {
+            open_as_run_dll(mut state, a.rcx, a.r8, false)
+            .Some(0u64)
+        } // OpenAs_RunDLL
+        24u32 => {
+            open_as_run_dll(mut state, a.rcx, a.r8, false)
+            .Some(0u64)
+        } // OpenAs_RunDLLA
+        25u32 => {
+            open_as_run_dll(mut state, a.rcx, a.r8, true)
+            .Some(0u64)
+        } // OpenAs_RunDLLW
+        26u32 => .Some(i32_to_u64(pick_icon_dlg(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9))) // PickIconDlg@62
+        27u32 => .Some(pif_mgr_close_properties(mut state, a.rcx, low_u32(a.rdx))) // PifMgr_CloseProperties@13
+        28u32 => .Some(i32_to_u64(pif_mgr_get_properties(state, a.rcx, a.rdx, a.r8, low_u32(a.r9).cast_signed(), a.arg_u32(4u64)))) // PifMgr_GetProperties@10
+        29u32 => .Some(pif_mgr_open_properties(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))) // PifMgr_OpenProperties@9
+        30u32 => .Some(i32_to_u64(pif_mgr_set_properties(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9).cast_signed(), a.arg_u32(4u64)))) // PifMgr_SetProperties@11
+        31u32 => {
+            printer_load_icons_w(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        } // Printer_LoadIconsW@205
+        32u32 => {
+            printers_get_command_run_dll_a(mut state, a.rcx, a.r8)
+            .Some(0u64)
+        } // PrintersGetCommand_RunDLL
+        33u32 => {
+            printers_get_command_run_dll_a(mut state, a.rcx, a.r8)
+            .Some(0u64)
+        } // PrintersGetCommand_RunDLLA
+        34u32 => {
+            printers_get_command_run_dll_w(mut state, a.rcx, a.r8)
+            .Some(0u64)
+        } // PrintersGetCommand_RunDLLW
+        35u32 => {
+            printers_add_printer_prop_pages(mut state, a.rcx, a.rdx)
+            .Some(0u64)
+        } // Printers_AddPrinterPropPages@212
+        36u32 => .Some(i32_to_u64(restart_dialog(a.rcx, a.rdx, low_u32(a.r8)))) // RestartDialog@59
+        37u32 => .Some(sh_add_from_prop_sheet_ext_array(mut state, a.rcx, a.rdx, a.r8).to_u64()) // SHAddFromPropSheetExtArray@167
+        38u32 => {
+            sh_add_to_recent_docs(state, low_u32(a.rcx), a.rdx)
+            .Some(0u64)
+        } // SHAddToRecentDocs
+        39u32 => .Some(i32_to_u64(sh_create_file_extract_icon_w(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))) // SHCreateFileExtractIconW@743
+        40u32 => .Some(i32_to_u64(sh_create_item_with_parent(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // SHCreateItemWithParent
+        41u32 => .Some(sh_create_prop_sheet_ext_array(mut state, a.rcx, a.rdx, low_u32(a.r8))) // SHCreatePropSheetExtArray@168
+        42u32 => .Some(i32_to_u64(sh_create_shell_item_array(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))) // SHCreateShellItemArray
+        43u32 => .Some(i32_to_u64(sh_create_shell_item_array_from_idlists(mut state, low_u32(a.rcx), a.rdx, a.r8))) // SHCreateShellItemArrayFromIDLists
+        44u32 => .Some(i32_to_u64(sh_create_shell_item_array_from_shell_item(mut state, a.rcx, a.rdx, a.r8))) // SHCreateShellItemArrayFromShellItem
+        45u32 => .Some(i32_to_u64(sh_def_extract_icon_a(a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), a.r9, a.arg(4u64), a.arg_u32(5u64)))) // SHDefExtractIconA@3
+        46u32 => .Some(i32_to_u64(sh_def_extract_icon_w(a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8), a.r9, a.arg(4u64), a.arg_u32(5u64)))) // SHDefExtractIconW@6
+        47u32 => {
+            sh_destroy_prop_sheet_ext_array(mut state, a.rcx)
+            .Some(0u64)
+        } // SHDestroyPropSheetExtArray@169
+        48u32 => .Some(i32_to_u64(sh_empty_recycle_bin(a.rcx, a.rdx, false, low_u32(a.r8)))) // SHEmptyRecycleBinA
+        49u32 => .Some(i32_to_u64(sh_empty_recycle_bin(a.rcx, a.rdx, true, low_u32(a.r8)))) // SHEmptyRecycleBinW
+        50u32 => .Some(sh_format_drive(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9)).to_u64()) // SHFormatDrive
+        51u32 => .Some(i32_to_u64(sh_get_icon_overlay_index(mut state, a.rcx, false, low_u32(a.rdx).cast_signed()))) // SHGetIconOverlayIndexA
+        52u32 => .Some(i32_to_u64(sh_get_icon_overlay_index(mut state, a.rcx, true, low_u32(a.rdx).cast_signed()))) // SHGetIconOverlayIndexW
+        53u32 => .Some(i32_to_u64(sh_get_image_list(mut state, low_u32(a.rcx).cast_signed(), a.rdx, a.r8))) // SHGetImageList@727
+        54u32 => .Some(i32_to_u64(sh_get_localized_name(a.rcx, a.rdx, low_u32(a.r8), a.r9))) // SHGetLocalizedName
+        55u32 => .Some(i32_to_u64(sh_get_set_folder_custom_settings(a.rcx, a.rdx, low_u32(a.r8)))) // SHGetSetFolderCustomSettings@709
+        56u32 => .Some(i32_to_u64(sh_get_stock_icon_info(mut state, low_u32(a.rcx).cast_signed(), low_u32(a.rdx), a.r8))) // SHGetStockIconInfo
+        57u32 => .Some(i32_to_u64(sh_handle_update_image(mut state, a.rcx))) // SHHandleUpdateImage@193
+        58u32 => .Some(i32_to_u64(sh_invoke_printer_command(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg_i32(4u64), false))) // SHInvokePrinterCommandA
+        59u32 => .Some(i32_to_u64(sh_invoke_printer_command(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg_i32(4u64), true))) // SHInvokePrinterCommandW
+        60u32 => .Some(i32_to_u64(sh_is_file_available_offline(a.rcx, a.rdx))) // SHIsFileAvailableOffline
+        61u32 => .Some(i32_to_u64(sh_load_nonloaded_icon_overlay_identifiers(mut state))) // SHLoadNonloadedIconOverlayIdentifiers
+        62u32 => .Some(i32_to_u64(sh_map_pidl_to_system_image_list_index(mut state, a.rcx, a.rdx, a.r8))) // SHMapPIDLToSystemImageListIndex@77
+        63u32 => .Some(i32_to_u64(sh_open_with_dialog(mut state, a.rcx, a.rdx))) // SHOpenWithDialog
+        64u32 => .Some(i32_to_u64(sh_query_recycle_bin(a.rcx, false, a.rdx))) // SHQueryRecycleBinA
+        65u32 => .Some(i32_to_u64(sh_query_recycle_bin(a.rcx, true, a.rdx))) // SHQueryRecycleBinW
+        66u32 => .Some(i32_to_u64(sh_remove_localized_name(a.rcx))) // SHRemoveLocalizedName
+        67u32 => .Some(sh_replace_from_prop_sheet_ext_array(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64()) // SHReplaceFromPropSheetExtArray@170
+        68u32 => .Some(i32_to_u64(sh_set_localized_name(a.rcx, a.rdx, low_u32(a.r8).cast_signed()))) // SHSetLocalizedName
+        69u32 => {
+            sh_update_image(mut state, a.rcx, false, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed())
+            .Some(0u64)
+        } // SHUpdateImageA@191
+        70u32 => {
+            sh_update_image(mut state, a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed())
+            .Some(0u64)
+        } // SHUpdateImageW@192
+        71u32 => .Some(i32_to_u64(sh_update_recycle_bin_icon())) // SHUpdateRecycleBinIcon
+        72u32 => {
+            sh_wait_op_operate(mut state, a.rcx, low_u32(a.rdx))
+            .Some(0u64)
+        } // SHWaitOp_Operate@648
+        73u32 => .Some(she_set_cur_drive(low_u32(a.rcx).cast_signed()).to_u64()) // SheSetCurDrive
+        74u32 => .Some(i32_to_u64(shell_about(mut state, a.rcx, a.rdx, a.r8, a.r9, false))) // ShellAboutA
+        75u32 => .Some(i32_to_u64(shell_about(mut state, a.rcx, a.rdx, a.r8, a.r9, true))) // ShellAboutW
+        76u32 => .Some(i32_to_u64(shell_get_cached_image_index(mut state, a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8)))) // Shell_GetCachedImageIndex@72
+        77u32 => .Some(i32_to_u64(shell_get_cached_image_index(mut state, a.rcx, false, low_u32(a.rdx).cast_signed(), low_u32(a.r8)))) // Shell_GetCachedImageIndexA
+        78u32 => .Some(i32_to_u64(shell_get_cached_image_index(mut state, a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8)))) // Shell_GetCachedImageIndexW
+        79u32 => .Some(i32_to_u64(shell_get_image_lists(mut state, a.rcx, a.rdx))) // Shell_GetImageLists@71
+        80u32 => .Some(i32_to_u64(signal_file_open(state, a.rcx))) // SignalFileOpen@103
+        81u32 => {
+            exit_windows_dialog(a.rcx)
+            .Some(0u64)
+        } // #60 ExitWindowsDialog
+        82u32 => {
+            run_file_dlg_aw(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg_u32(5u64))
+            .Some(0u64)
+        } // #61 RunFileDlgAW
+        83u32 => .Some(sh_get_net_resource(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64()) // #69 SHGetNetResource
+        84u32 => .Some(i32_to_u64(ole_text_copy_n(a.rcx, low_u32(a.rdx).cast_signed(), a.r8, low_u32(a.r9).cast_signed()))) // #78 ole_text::copy_n
+        85u32 => .Some(i32_to_u64(ole_text_copy_n(a.rcx, low_u32(a.rdx).cast_signed(), a.r8, low_u32(a.r9).cast_signed()))) // #79 ole_text::copy_n
+        86u32 => .Some(i32_to_u64(ole_text_strret(a.rcx, low_u32(a.rdx), a.r8, a.r9))) // #96 ole_text::strret
+        87u32 => .Some(i32_to_u64(sh_wait_for_file_to_open(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8)))) // #97 SHWaitForFileToOpen
+        88u32 => .Some(i32_to_u64(dad_drag_enter(mut state, a.rcx))) // #130 DAD_DragEnter
+        89u32 => .Some(i32_to_u64(sh_map_idlist_to_image_list_index_async(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))) // #148 SHMapIDListToImageListIndexAsync
+        90u32 => .Some(i32_to_u64(ole_text_copy(a.rcx, a.rdx))) // #163 ole_text::copy
+        91u32 => {
+            shell_dde_init(mut state, low_u32(a.rcx).cast_signed())
+            .Some(0u64)
+        } // #188 ShellDDEInit
+        92u32 => .Some(sh_create_prop_sheet_ext_array_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // #194 SHCreatePropSheetExtArrayEx
+        93u32 => .Some(i32_to_u64(file_icon_init(mut state, low_u32(a.rcx).cast_signed()))) // #660 FileIconInit
+        94u32 => .Some(i32_to_u64(restart_dialog_ex(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))) // #730 RestartDialogEx
+        _ => .None
+    }
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` with `Shell32CHost`.
+pub fn dispatch_at_with_host(
+    mut state: Shell32CState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, args)
+    }
+    if base == DISPATCH_BASE && stride == DISPATCH_STRIDE && is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable(mut state, slot, args))
+    }
+    .None
+}
+
+/// Dispatch a default-band synthetic VA (export slot or internal COM vtable /
+/// callback thunk) with `Shell32CHost`.
+pub fn dispatch_va_with_host(
+    mut state: Shell32CState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    dispatch_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Dispatch a default-band synthetic VA under fail-closed `Shell32CHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Shell32CState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Shell32CHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Convenience alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: Shell32CState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, args)
+}
+
+/// Convenience alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: Shell32CState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    dispatch_va_with_host(mut state, va, args)
+}
+
+/// Dispatch a named export (`0..81`) with `Shell32CHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: Shell32CState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch a named export (`0..81`) under fail-closed `Shell32CHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: Shell32CState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Shell32CHost.Unavailable } {
+        dispatch_by_name_with_host(mut state, name, args)
+    }
+}

@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/shlink124.rs (IShellLinkW/A,
+// IShellLinkDataList, IPersistStream, IPersistFile, and Win2000 SP4 shell32.dll
+// #187 ILGetPseudoNameW and #206-#208 Link_*ExtraDataSection).
+// Copyright (C) 1997 Marcus Meissner, 1998-2002 Juergen Schmied,
+// 2005 Mike McCormack, the Wine project authors, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CLSID_ShellLink` vtable slot dispatchers and exported `#187` / `#206–#208`
+/// entry points for `win32_shell32_c`.
+namespace win32_shell32_c
+
+priv const SL_GENERIC_READ: u32 = 0x8000_0000u32
+priv const SL_GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const SL_FILE_SHARE_READ: u32 = 0x0000_0001u32
+priv const SL_FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+priv const SL_FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+priv const SL_STGM_READWRITE: u32 = 0x0000_0002u32
+priv const SL_STGM_SHARE_EXCLUSIVE: u32 = 0x0000_0010u32
+priv const SL_STGM_SHARE_DENY_WRITE: u32 = 0x0000_0020u32
+priv const SL_STGM_SHARE_DENY_READ: u32 = 0x0000_0030u32
+priv const SL_STGM_SHARE_DENY_NONE: u32 = 0x0000_0040u32
+priv const SL_STGM_CREATE: u32 = 0x0000_1000u32
+priv const SL_STGM_TRANSACTED: u32 = 0x0001_0000u32
+priv const SL_STGM_CONVERT: u32 = 0x0002_0000u32
+priv const SL_STGM_DELETEONRELEASE: u32 = 0x0400_0000u32
+
+priv fn sl_read_str_arg(va: u64, wide: bool) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if wide { sl_read_optional_wide(va) } else { sl_read_optional_ansi(va) }
+}
+
+priv fn sl_write_find_data_hdr(
+    pfd: u64,
+    size: u64,
+    attrs: u32,
+    times: [u8; 24],
+    fsize: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = mem_zero(pfd, size)
+    let _ = wr_u32(pfd, attrs)
+    for i in 0u64..24u64 {
+        let _ = wr_u8(pfd + 4u64 + i, times[i])
+    }
+    let _ = wr_u32(pfd + 32u64, fsize)
+}
+
+priv fn sl_get_path(
+    mut state: Shell32CState,
+    this: u64,
+    face: u8,
+    psz_file: u64,
+    cch: i32,
+    pfd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let wide = face == SL_FACE_LINK_W
+    if psz_file == 0u64 || cch <= 0i32 {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    let cap = cch.cast_unsigned().to_u64()
+    let elem = if wide { 2u64 } else { 1u64 }
+    let .Some(fbytes) = checked_mul64(cap, elem) else {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if !writable(psz_file, cap, elem) {
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    let fd_sz = if wide { SL_WIN32_FIND_DATAW_SIZE } else { SL_WIN32_FIND_DATAA_SIZE }
+    if pfd != 0u64 {
+        if !writable(pfd, fd_sz, 1u64) {
+            sl_unpin(mut state, base)
+            return E_POINTER
+        }
+        if ranges_overlap(psz_file, fbytes, pfd, fd_sz) {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+    }
+    let .Some((in_live, obj)) = sl_take_obj(mut state, base) else {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    let path = sl_effective_path(obj.data)
+    let attrs = obj.data.file_attributes
+    let times = obj.data.times
+    let fsize = obj.data.file_size
+    sl_put_obj(mut state, base, in_live, move obj)
+    if pfd != 0u64 {
+        sl_write_find_data_hdr(pfd, fd_sz, attrs, times, fsize)
+    }
+    let has = path.is_some()
+    let text = match path {
+        .Some(s) => move s
+        .None => ""
+    }
+    if wide {
+        let _ = write_wide_trunc(psz_file, cap, text)
+    } else {
+        sl_write_ansi_trunc(text, psz_file, cap)
+    }
+    sl_unpin(mut state, base)
+    if has { S_OK } else { S_FALSE }
+}
+
+priv fn sl_get_id_list(mut state: Shell32CState, this: u64, face: u8, ppidl: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    if ppidl == 0u64 || !writable(ppidl, 1u64, 8u64) {
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    let _ = wr_u64(ppidl, 0u64)
+    let bytes: Option<Vec<u8>> = if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        let b = clone_opt_bytes(obj.data.idlist)
+        sl_put_obj(mut state, base, il, move obj)
+        move b
+    } else {
+        .None
+    }
+    let .Some(raw) = bytes else {
+        sl_unpin(mut state, base)
+        return S_FALSE
+    }
+    let alloc = alloc_cotask_bytes(mut state, raw)
+    if alloc == 0u64 {
+        sl_unpin(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    if !writable(ppidl, 1u64, 8u64) {
+        Shell32CHost.il_free(alloc)
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    let _ = wr_u64(ppidl, alloc)
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+priv fn sl_set_id_list(mut state: Shell32CState, this: u64, face: u8, pidl: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let parsed: Option<Vec<u8>> = if pidl == 0u64 {
+        .None
+    } else {
+        let .Some(b) = read_pidl_checked(pidl, SL_MAX_PIDL_BYTES) else {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+        if b.len() > 0xFFFFu64 {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+        .Some(move b)
+    }
+    let path: Option<str> = match parsed {
+        .Some(b) => decode_pidl_bytes_to_path(b)
+        .None => .None
+    }
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        obj.data.idlist = move parsed
+        obj.data.path = move path
+        sl_mark_dirty(mut obj.data)
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+priv fn sl_get_text_field(
+    mut state: Shell32CState,
+    this: u64,
+    face: u8,
+    which: u8,
+    dst: u64,
+    cch: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let val: Option<str> = if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        let v = match which {
+            0u8 => clone_opt_str(obj.data.description)
+            1u8 => clone_opt_str(obj.data.working_dir)
+            _ => clone_opt_str(obj.data.arguments)
+        }
+        sl_put_obj(mut state, base, il, move obj)
+        move v
+    } else {
+        .None
+    }
+    let hr = sl_copy_optional_out(val, face == SL_FACE_LINK_W, dst, cch)
+    sl_unpin(mut state, base)
+    hr
+}
+
+priv fn sl_set_text_field(
+    mut state: Shell32CState,
+    this: u64,
+    face: u8,
+    which: u8,
+    va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let val = match sl_read_str_arg(va, face == SL_FACE_LINK_W) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        match which {
+            0u8 => obj.data.description = move val
+            1u8 => obj.data.working_dir = move val
+            2u8 => obj.data.arguments = move val
+            _ => obj.data.relative_path = move val
+        }
+        sl_mark_dirty(mut obj.data)
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+priv fn sl_get_icon_loc(
+    mut state: Shell32CState,
+    this: u64,
+    face: u8,
+    buf: u64,
+    cch: i32,
+    pi_icon: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let wide = face == SL_FACE_LINK_W
+    if buf == 0u64 || cch <= 0i32 {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    let cap = cch.cast_unsigned().to_u64()
+    let elem = if wide { 2u64 } else { 1u64 }
+    let .Some(bbytes) = checked_mul64(cap, elem) else {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if !writable(buf, cap, elem) {
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    if pi_icon != 0u64 {
+        if !writable(pi_icon, 1u64, 4u64) {
+            sl_unpin(mut state, base)
+            return E_POINTER
+        }
+        if ranges_overlap(buf, bbytes, pi_icon, 4u64) {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+    }
+    let val: Option<str> = .None
+    let idx: i32 = 0i32
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        val = clone_opt_str(obj.data.icon_location)
+        idx = obj.data.icon_index
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let text = match val {
+        .Some(s) => move s
+        .None => ""
+    }
+    if wide {
+        let _ = write_wide_trunc(buf, cap, text)
+    } else {
+        sl_write_ansi_trunc(text, buf, cap)
+    }
+    if pi_icon != 0u64 {
+        let _ = wr_i32(pi_icon, idx)
+    }
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+priv fn sl_resolve(mut state: Shell32CState, this: u64, face: u8) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let target: Option<str> = if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        let t = sl_effective_path(obj.data)
+        sl_put_obj(mut state, base, il, move obj)
+        move t
+    } else {
+        .None
+    }
+    let .Some(path) = target else {
+        sl_unpin(mut state, base)
+        return S_FALSE
+    }
+    let hr = match Shell32CHost.get_file_attributes(path) {
+        .Ok(_) => S_OK
+        .Err(code) => hresult_from_win32(code)
+    }
+    sl_unpin(mut state, base)
+    hr
+}
+
+pub fn dispatch_sl_link_slot(
+    mut state: Shell32CState,
+    face: u8,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    _a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let wide = face == SL_FACE_LINK_W
+    match slot {
+        0u64 => i32_to_u64(sl_qi(mut state, this, face, a1, a2))
+        1u64 => sl_add_ref(mut state, this, face).to_u64()
+        2u64 => sl_release(mut state, this, face).to_u64()
+        3u64 => i32_to_u64(sl_get_path(mut state, this, face, a1, low_u32(a2).cast_signed(), a3))
+        4u64 => i32_to_u64(sl_get_id_list(mut state, this, face, a1))
+        5u64 => i32_to_u64(sl_set_id_list(mut state, this, face, a1))
+        6u64 => i32_to_u64(sl_get_text_field(mut state, this, face, 0u8, a1, low_u32(a2).cast_signed()))
+        7u64 => i32_to_u64(sl_set_text_field(mut state, this, face, 0u8, a1))
+        8u64 => i32_to_u64(sl_get_text_field(mut state, this, face, 1u8, a1, low_u32(a2).cast_signed()))
+        9u64 => i32_to_u64(sl_set_text_field(mut state, this, face, 1u8, a1))
+        10u64 => i32_to_u64(sl_get_text_field(mut state, this, face, 2u8, a1, low_u32(a2).cast_signed()))
+        11u64 => i32_to_u64(sl_set_text_field(mut state, this, face, 2u8, a1))
+        12u64 => {
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            if a1 == 0u64 || !writable(a1, 1u64, 2u64) {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let hk: u16 = 0u16
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                hk = obj.data.hotkey
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            let _ = wr_u16(a1, hk)
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        13u64 => {
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                obj.data.hotkey = low_u16(a1)
+                sl_mark_dirty(mut obj.data)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        14u64 => {
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            if a1 == 0u64 || !writable(a1, 1u64, 4u64) {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let cmd = SL_SW_SHOWNORMAL
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                cmd = obj.data.show_cmd
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            let _ = wr_i32(a1, cmd)
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        15u64 => {
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                obj.data.show_cmd = low_u32(a1).cast_signed()
+                sl_mark_dirty(mut obj.data)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        16u64 => i32_to_u64(sl_get_icon_loc(mut state, this, face, a1, low_u32(a2).cast_signed(), a3))
+        17u64 => {
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            let val = match sl_read_str_arg(a1, wide) {
+                .Ok(v) => move v
+                .Err(hr) => {
+                    sl_unpin(mut state, base)
+                    return i32_to_u64(hr)
+                }
+            }
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                obj.data.icon_location = move val
+                obj.data.icon_index = low_u32(a2).cast_signed()
+                sl_mark_dirty(mut obj.data)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        18u64 => i32_to_u64(sl_set_text_field(mut state, this, face, 3u8, a1))
+        19u64 => i32_to_u64(sl_resolve(mut state, this, face))
+        20u64 => {
+            let val = match sl_read_str_arg(a1, wide) {
+                .Ok(v) => move v
+                .Err(hr) => return i32_to_u64(hr)
+            }
+            let .Some(base) = sl_pin(mut state, this, face) else { return i32_to_u64(E_INVALIDARG) }
+            let idlist: Option<Vec<u8>> = match val {
+                .Some(s) => if !s.is_empty() { build_pidl_bytes_for_path(s, false) } else { .None }
+                .None => .None
+            }
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                obj.data.path = move val
+                obj.data.idlist = move idlist
+                sl_mark_dirty(mut obj.data)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IShellLinkDataList (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn sldl_copy_data_block(
+    mut state: Shell32CState,
+    this: u64,
+    sig: u32,
+    pp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else { return E_INVALIDARG }
+    if pp_data == 0u64 || !writable(pp_data, 1u64, 8u64) {
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    let _ = wr_u64(pp_data, 0u64)
+    if sig == SL_CONTAINER_SIG {
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    let found: Option<Vec<u8>> = .None
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        for i in 0u64..obj.data.extra_blocks.len() {
+            let blk = obj.data.extra_blocks[i].view_of()
+            if blk.len() >= SL_DATABLOCK_HDR_SIZE && slice_u32_le(blk, 4u64) == .Some(sig) {
+                found = .Some(clone_bytes(blk))
+                break
+            }
+        }
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let .Some(bytes) = found else {
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    let copy = Shell32CHost.local_alloc(SL_LMEM_ZEROINIT, bytes.len())
+    if copy == 0u64 {
+        sl_unpin(mut state, base)
+        return E_OUTOFMEMORY
+    }
+    let _ = write_bytes_slice(copy, bytes)
+    if !writable(pp_data, 1u64, 8u64) {
+        Shell32CHost.local_free(copy)
+        sl_unpin(mut state, base)
+        return E_POINTER
+    }
+    let _ = wr_u64(pp_data, copy)
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+pub fn dispatch_sl_datalist_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_DATALIST, a1, a2))
+        1u64 => sl_add_ref(mut state, this, SL_FACE_DATALIST).to_u64()
+        2u64 => sl_release(mut state, this, SL_FACE_DATALIST).to_u64()
+        3u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            let blk = match sl_snapshot_data_block(a1) {
+                .Ok(b) => move b
+                .Err(hr) => {
+                    sl_unpin(mut state, base)
+                    return i32_to_u64(hr)
+                }
+            }
+            let hr = E_INVALIDARG
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                if obj.data.extra_blocks.len() >= SL_MAX_EXTRA_BLOCKS {
+                    hr = E_OUTOFMEMORY
+                } else {
+                    obj.data.extra_blocks.push(move blk)
+                    sl_mark_dirty(mut obj.data)
+                    hr = S_OK
+                }
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(hr)
+        }
+        4u64 => i32_to_u64(sldl_copy_data_block(mut state, this, low_u32(a1), a2))
+        5u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            let sig = low_u32(a1)
+            if sig == SL_CONTAINER_SIG {
+                sl_unpin(mut state, base)
+                return i32_to_u64(S_FALSE)
+            }
+            let hr = S_FALSE
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                let old = std.mem.take(mut obj.data.extra_blocks)
+                let rev: Vec<Vec<u8>> = []
+                while !old.is_empty() {
+                    let .Ok(b) = (try old.pop()) else { break }
+                    rev.push(move b)
+                }
+                let kept: Vec<Vec<u8>> = []
+                let removed = false
+                while !rev.is_empty() {
+                    let .Ok(b) = (try rev.pop()) else { break }
+                    if !removed && b.len() >= SL_DATABLOCK_HDR_SIZE
+                        && slice_u32_le(b, 4u64) == .Some(sig) {
+                        removed = true
+                    } else {
+                        kept.push(move b)
+                    }
+                }
+                obj.data.extra_blocks = move kept
+                if removed {
+                    sl_mark_dirty(mut obj.data)
+                    hr = S_OK
+                }
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(hr)
+        }
+        6u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            if a1 == 0u64 || !writable(a1, 1u64, 4u64) {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let flags: u32 = 0u32
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                flags = obj.data.flags
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            let _ = wr_u32(a1, flags)
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        7u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_DATALIST) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            let nf = low_u32(a1)
+            let hr = S_FALSE
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                if obj.data.flags != nf {
+                    obj.data.flags = nf
+                    sl_mark_dirty(mut obj.data)
+                    hr = S_OK
+                }
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(hr)
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPersistStream (8 slots) and IPersistFile (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn sl_get_class_id(mut state: Shell32CState, this: u64, face: u8, pclsid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let hr = if pclsid == 0u64 || !writable(pclsid, 16u64, 1u64) {
+        E_POINTER
+    } else {
+        let _ = write_guid(pclsid, CLSID_SHELL_LINK)
+        S_OK
+    }
+    sl_unpin(mut state, base)
+    hr
+}
+
+priv fn sl_is_dirty(mut state: Shell32CState, this: u64, face: u8) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(base) = sl_pin(mut state, this, face) else { return E_INVALIDARG }
+    let dirty = false
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        dirty = obj.data.dirty
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    sl_unpin(mut state, base)
+    if dirty { S_OK } else { S_FALSE }
+}
+
+priv fn slps_load(mut state: Shell32CState, this: u64, pstm: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, SL_FACE_PSTREAM) else { return E_INVALIDARG }
+    if pstm == 0u64 {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if !com_add_ref_ptr(mut state, pstm) {
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    if com_read_method(state, pstm, 3u64).is_none() {
+        com_release_ptr(mut state, pstm)
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    let start_rev: u64 = 0u64
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        start_rev = obj.data.revision
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let parsed_res = read_ms_shllink_stream(mut state, pstm)
+    com_release_ptr(mut state, pstm)
+    let parsed = match parsed_res {
+        .Ok(d) => move d
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    let hr = E_UNEXPECTED
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        if obj.live && obj.data.revision == start_rev {
+            let next_rev = wrap_add64(start_rev, 1u64)
+            parsed.revision = if next_rev == 0u64 { 1u64 } else { next_rev }
+            obj.data = move parsed
+            hr = S_OK
+        }
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    sl_unpin(mut state, base)
+    hr
+}
+
+priv fn slps_save(mut state: Shell32CState, this: u64, pstm: u64, clear_dirty: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, SL_FACE_PSTREAM) else { return E_INVALIDARG }
+    if pstm == 0u64 {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if !com_add_ref_ptr(mut state, pstm) {
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    if com_read_method(state, pstm, 4u64).is_none() {
+        com_release_ptr(mut state, pstm)
+        sl_unpin(mut state, base)
+        return E_FAIL
+    }
+    let enc_res: Result<Vec<u8>, i32> = .Err(E_INVALIDARG)
+    let saved_rev: u64 = 0u64
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        saved_rev = obj.data.revision
+        enc_res = encode_ms_shllink(obj.data)
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let encoded = match enc_res {
+        .Ok(b) => move b
+        .Err(hr) => {
+            com_release_ptr(mut state, pstm)
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    let hr = write_all_to_stream(mut state, pstm, encoded)
+    com_release_ptr(mut state, pstm)
+    if hr < 0i32 {
+        sl_unpin(mut state, base)
+        return hr
+    }
+    if clear_dirty != 0i32 {
+        if sl_take_obj(mut state, base) is .Some((il, obj)) {
+            if obj.live && obj.data.revision == saved_rev {
+                obj.data.dirty = false
+            }
+            sl_put_obj(mut state, base, il, move obj)
+        }
+    }
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+pub fn dispatch_sl_pstream_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_PSTREAM, a1, a2))
+        1u64 => sl_add_ref(mut state, this, SL_FACE_PSTREAM).to_u64()
+        2u64 => sl_release(mut state, this, SL_FACE_PSTREAM).to_u64()
+        3u64 => i32_to_u64(sl_get_class_id(mut state, this, SL_FACE_PSTREAM, a1))
+        4u64 => i32_to_u64(sl_is_dirty(mut state, this, SL_FACE_PSTREAM))
+        5u64 => i32_to_u64(slps_load(mut state, this, a1))
+        6u64 => i32_to_u64(slps_save(mut state, this, a1, low_u32(a2).cast_signed()))
+        7u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_PSTREAM) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            if a1 == 0u64 || !writable(a1, 1u64, 8u64) {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let enc: Result<Vec<u8>, i32> = .Err(E_INVALIDARG)
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                enc = encode_ms_shllink(obj.data)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            let hr = match enc {
+                .Ok(b) => {
+                    if !writable(a1, 1u64, 8u64) {
+                        E_POINTER
+                    } else {
+                        let _ = wr_u64(a1, b.len())
+                        S_OK
+                    }
+                }
+                .Err(e) => e
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(hr)
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+pub fn sl_load_open_params(dw_mode: u32) -> Result<(u32, u32), i32> {
+    if (dw_mode & 0x0000_000Fu32) > SL_STGM_READWRITE
+        || (dw_mode & (SL_STGM_CREATE | SL_STGM_TRANSACTED | SL_STGM_CONVERT | SL_STGM_DELETEONRELEASE)) != 0u32 {
+        return .Err(STG_E_INVALIDFLAG)
+    }
+    let access = if (dw_mode & 0x0000_000Fu32) != 0u32 {
+        SL_GENERIC_READ | SL_GENERIC_WRITE
+    } else {
+        SL_GENERIC_READ
+    }
+    let share = match dw_mode & 0x0000_00F0u32 {
+        0u32 | SL_STGM_SHARE_DENY_WRITE => SL_FILE_SHARE_READ | SL_FILE_SHARE_DELETE
+        SL_STGM_SHARE_EXCLUSIVE => 0u32
+        SL_STGM_SHARE_DENY_READ => SL_FILE_SHARE_WRITE | SL_FILE_SHARE_DELETE
+        SL_STGM_SHARE_DENY_NONE => SL_FILE_SHARE_READ | SL_FILE_SHARE_WRITE | SL_FILE_SHARE_DELETE
+        _ => return .Err(STG_E_INVALIDFLAG)
+    }
+    .Ok((access, share))
+}
+
+priv fn slpf_load(mut state: Shell32CState, this: u64, fname_va: u64, dw_mode: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else { return E_INVALIDARG }
+    let path = match sl_read_optional_wide(fname_va) {
+        .Ok(.Some(p)) if !p.is_empty() => move p
+        .Ok(_) => {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    let (access, share) = match sl_load_open_params(dw_mode) {
+        .Ok(v) => v
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    let start_rev: u64 = 0u64
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        start_rev = obj.data.revision
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let data = match Shell32CHost.open_and_read_file_stgm(path, access, share, SL_MAX_LINK_BYTES + 1u64) {
+        .Ok(b) => move b
+        .Err(code) => {
+            sl_unpin(mut state, base)
+            return if code == ERR_INVALID_DATA { STG_E_READFAULT } else { hresult_from_win32(code) }
+        }
+    }
+    if data.len() > SL_MAX_LINK_BYTES {
+        sl_unpin(mut state, base)
+        return STG_E_READFAULT
+    }
+    let parsed = match read_ms_shllink_slice(data) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    parsed.cur_file = .Some(move path)
+    let hr = E_UNEXPECTED
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        if obj.live && obj.data.revision == start_rev {
+            let next_rev = wrap_add64(start_rev, 1u64)
+            parsed.revision = if next_rev == 0u64 { 1u64 } else { next_rev }
+            obj.data = move parsed
+            hr = S_OK
+        }
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    sl_unpin(mut state, base)
+    hr
+}
+
+priv fn slpf_save(mut state: Shell32CState, this: u64, fname_va: u64, f_remember: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else { return E_INVALIDARG }
+    let explicit = match sl_read_optional_wide(fname_va) {
+        .Ok(.Some(p)) if p.is_empty() => {
+            sl_unpin(mut state, base)
+            return E_INVALIDARG
+        }
+        .Ok(v) => move v
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    let has_explicit = explicit.is_some()
+    let target_opt: Option<str> = .None
+    let enc_res: Result<Vec<u8>, i32> = .Err(E_INVALIDARG)
+    let saved_rev: u64 = 0u64
+    if sl_take_obj(mut state, base) is .Some((il, obj)) {
+        target_opt = match explicit {
+            .Some(p) => .Some(p.clone())
+            .None => clone_opt_str(obj.data.cur_file)
+        }
+        saved_rev = obj.data.revision
+        if target_opt.is_some() {
+            enc_res = encode_ms_shllink(obj.data)
+        }
+        sl_put_obj(mut state, base, il, move obj)
+    }
+    let .Some(target_path) = target_opt else {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    if target_path.is_empty() {
+        sl_unpin(mut state, base)
+        return E_INVALIDARG
+    }
+    let encoded = match enc_res {
+        .Ok(b) => move b
+        .Err(hr) => {
+            sl_unpin(mut state, base)
+            return hr
+        }
+    }
+    if Shell32CHost.stage_write_file(target_path, encoded) is .Err(code) {
+        sl_unpin(mut state, base)
+        return hresult_from_win32(code)
+    }
+    if f_remember != 0i32 || !has_explicit {
+        if sl_take_obj(mut state, base) is .Some((il, obj)) {
+            if obj.live && obj.data.revision == saved_rev {
+                if f_remember != 0i32 {
+                    obj.data.cur_file = .Some(move target_path)
+                }
+                obj.data.dirty = false
+            }
+            sl_put_obj(mut state, base, il, move obj)
+        }
+    }
+    sl_unpin(mut state, base)
+    S_OK
+}
+
+pub fn dispatch_sl_pfile_slot(
+    mut state: Shell32CState,
+    slot: u64,
+    this: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    match slot {
+        0u64 => i32_to_u64(sl_qi(mut state, this, SL_FACE_PFILE, a1, a2))
+        1u64 => sl_add_ref(mut state, this, SL_FACE_PFILE).to_u64()
+        2u64 => sl_release(mut state, this, SL_FACE_PFILE).to_u64()
+        3u64 => i32_to_u64(sl_get_class_id(mut state, this, SL_FACE_PFILE, a1))
+        4u64 => i32_to_u64(sl_is_dirty(mut state, this, SL_FACE_PFILE))
+        5u64 => i32_to_u64(slpf_load(mut state, this, a1, low_u32(a2)))
+        6u64 => i32_to_u64(slpf_save(mut state, this, a1, low_u32(a2).cast_signed()))
+        7u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            let explicit = match sl_read_optional_wide(a1) {
+                .Ok(.Some(p)) if p.is_empty() => {
+                    sl_unpin(mut state, base)
+                    return i32_to_u64(E_INVALIDARG)
+                }
+                .Ok(v) => move v
+                .Err(hr) => {
+                    sl_unpin(mut state, base)
+                    return i32_to_u64(hr)
+                }
+            }
+            if explicit is .Some(p) {
+                if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                    obj.data.cur_file = .Some(move p)
+                    sl_bump_revision(mut obj.data)
+                    sl_put_obj(mut state, base, il, move obj)
+                }
+            }
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        8u64 => {
+            let .Some(base) = sl_pin(mut state, this, SL_FACE_PFILE) else {
+                return i32_to_u64(E_INVALIDARG)
+            }
+            if a1 == 0u64 || !writable(a1, 1u64, 8u64) {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let _ = wr_u64(a1, 0u64)
+            let cur: Option<str> = .None
+            if sl_take_obj(mut state, base) is .Some((il, obj)) {
+                cur = clone_opt_str(obj.data.cur_file)
+                sl_put_obj(mut state, base, il, move obj)
+            }
+            let .Some(path) = cur else {
+                sl_unpin(mut state, base)
+                return i32_to_u64(S_FALSE)
+            }
+            let buf = alloc_cotask_wide(path)
+            if buf == 0u64 {
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_OUTOFMEMORY)
+            }
+            if !writable(a1, 1u64, 8u64) {
+                Shell32CHost.cotask_free(buf)
+                sl_unpin(mut state, base)
+                return i32_to_u64(E_POINTER)
+            }
+            let _ = wr_u64(a1, buf)
+            sl_unpin(mut state, base)
+            i32_to_u64(S_OK)
+        }
+        _ => i32_to_u64(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported shell32.dll entry points (#187, #206, #207, #208)
+// ---------------------------------------------------------------------------
+
+priv fn query_data_list(mut state: Shell32CState, psl: u64, required_slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    if psl == 0u64 { return .None }
+    let .Ok(dl) = com_qi_ptr(mut state, psl, IID_ISHELL_LINK_DATA_LIST) else { return .None }
+    if com_read_method(state, dl, required_slot).is_none() {
+        com_release_ptr(mut state, dl)
+        return .None
+    }
+    .Some(dl)
+}
+
+/// `#206` `Link_AddExtraDataSection(psl, pData)`.
+pub fn link_add_extra_data_section(mut state: Shell32CState, psl: u64, data_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Ok(blk) = sl_snapshot_data_block(data_va) else { return WIN32_FALSE }
+    let .Some(dl) = query_data_list(mut state, psl, 3u64) else { return WIN32_FALSE }
+    let blk_va = alloc_scratch_bytes(mut state, blk)
+    if blk_va == 0u64 {
+        com_release_ptr(mut state, dl)
+        return WIN32_FALSE
+    }
+    let res = com_call_slot(mut state, dl, 3u64, blk_va, 0u64, 0u64)
+    internal_free(mut state, blk_va)
+    com_release_ptr(mut state, dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() >= 0i32 { WIN32_TRUE } else { WIN32_FALSE }
+        .None => WIN32_FALSE
+    }
+}
+
+/// `#207` `Link_ReadExtraDataSection(psl, dwSig)`.
+pub fn link_read_extra_data_section(mut state: Shell32CState, psl: u64, sig: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(dl) = query_data_list(mut state, psl, 4u64) else { return 0u64 }
+    let out_va = internal_alloc(mut state, 8u64)
+    if out_va == 0u64 {
+        com_release_ptr(mut state, dl)
+        return 0u64
+    }
+    let res = com_call_slot(mut state, dl, 4u64, sig.to_u64(), out_va, 0u64)
+    let ptr = rd_u64(out_va) ?? 0u64
+    internal_free(mut state, out_va)
+    com_release_ptr(mut state, dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() >= 0i32 { ptr } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+/// `#208` `Link_RemoveExtraDataSection(psl, dwSig)`.
+pub fn link_remove_extra_data_section(mut state: Shell32CState, psl: u64, sig: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost
+} {
+    let .Some(dl) = query_data_list(mut state, psl, 5u64) else { return WIN32_FALSE }
+    let res = com_call_slot(mut state, dl, 5u64, sig.to_u64(), 0u64, 0u64)
+    com_release_ptr(mut state, dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() == S_OK { WIN32_TRUE } else { WIN32_FALSE }
+        .None => WIN32_FALSE
+    }
+}
+
+priv fn resolve_pidl_parsing_name(
+    mut state: Shell32CState,
+    pidl_bytes: [u8],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Ok((parent, child_off)) = Shell32CHost.sh_bind_to_parent(pidl_bytes, IID_ISHELL_FOLDER) else {
+        return .None
+    }
+    if parent == 0u64 || com_read_method(state, parent, 2u64).is_none() { return .None }
+    let .Some(child_end) = checked_add64(child_off, 2u64) else {
+        com_release_ptr(mut state, parent)
+        return .None
+    }
+    if child_end > pidl_bytes.len() {
+        com_release_ptr(mut state, parent)
+        return .None
+    }
+    let pidl_va = alloc_scratch_bytes(mut state, pidl_bytes)
+    let strret_va = internal_alloc(mut state, 272u64)
+    if pidl_va == 0u64 || strret_va == 0u64 {
+        internal_free(mut state, pidl_va)
+        internal_free(mut state, strret_va)
+        com_release_ptr(mut state, parent)
+        return .None
+    }
+    let res = com_call_slot(
+        mut state,
+        parent,
+        11u64,
+        pidl_va + child_off,
+        SL_SHGDN_FORPARSING.to_u64(),
+        strret_va,
+    )
+    com_release_ptr(mut state, parent)
+    let units: Option<Vec<u16>> = match res {
+        .Some(v) if low_u32(v).cast_signed() >= 0i32 => {
+            Shell32CHost.str_ret_to_buf_w_local(strret_va, pidl_bytes, child_off)
+        }
+        _ => .None
+    }
+    internal_free(mut state, pidl_va)
+    internal_free(mut state, strret_va)
+    match units {
+        .Some(u) => {
+            let trimmed: Vec<u16> = []
+            let limit = min64(u.len(), SL_INTERNET_MAX_URL_LENGTH)
+            for i in 0u64..limit {
+                if u[i] == 0u16 { break }
+                trimmed.push(u[i])
+            }
+            .Some(move trimmed)
+        }
+        .None => .None
+    }
+}
+
+/// `#187` `ILGetPseudoNameW(pidl, csidl, pszOut, iUnused)`.
+pub fn il_get_pseudo_name_w(
+    mut state: Shell32CState,
+    pidl_va: u64,
+    csidl: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if pidl_va == 0u64 || out_va == 0u64 || !writable(out_va, 1u64, 2u64) { return WIN32_FALSE }
+    let .Some(pidl_bytes) = read_pidl_checked(pidl_va, SL_MAX_PIDL_BYTES) else { return WIN32_FALSE }
+    let folder = Shell32CHost.sh_get_special_folder_path(csidl) ?? ""
+    let folder_len = str_utf16_len(folder)
+    let .Some(name_units) = resolve_pidl_parsing_name(mut state, pidl_bytes) else {
+        return WIN32_FALSE
+    }
+    let name_str = utf16_units_to_str_lossy(name_units)
+    let common = if folder_len > 0u64 { path_common_prefix_w(folder, name_str) } else { 0u64 }
+    let formatted: Vec<u16> = if common > 0u64 && common == folder_len && common <= name_units.len() {
+        let prefix = "%csidl${format_i64(csidl.to_i64())}%"
+        let units = str_to_utf16_units(prefix)
+        for i in common..name_units.len() {
+            units.push(name_units[i])
+        }
+        move units
+    } else {
+        move name_units
+    }
+    let .Some(needed) = checked_add64(formatted.len(), 1u64) else { return WIN32_FALSE }
+    if !writable(out_va, needed, 2u64) { return WIN32_FALSE }
+    if write_wide_units_z(out_va, formatted) { WIN32_TRUE } else { WIN32_FALSE }
+}

@@ -1,0 +1,1369 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_icons/{handlers,links,picker}.rs
+// (adapted from Wine 12.0-rc2 dlls/shell32/{iconcache,shell32_main,folders,shlfolder,
+// shelllink,dialogs}.c and include/shlobj.h).
+// Copyright (C) 1997 Marcus Meissner, 1998-2002 Juergen Schmied,
+// 2005 Mike McCormack, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Registered shell icon handlers (`handlers_*`), read-only `.lnk` /
+/// `desktop.ini` icon location lookup (`links_*`), and `PickIconDlg` (`#62`).
+namespace win32_shell32_c
+
+priv const LNK_HEADER: u64 = 0x4Cu64
+priv const LNK_MAX_SIZE: u64 = 1024u64 * 1024u64
+priv const LNK_HAS_TARGET_IDLIST: u32 = 1u32
+priv const LNK_HAS_LINK_INFO: u32 = 2u32
+priv const LNK_HAS_ICON_LOCATION: u32 = 0x40u32
+priv const LNK_IS_UNICODE: u32 = 0x80u32
+priv const LNK_HAS_EXP_ICON: u32 = 0x4000u32
+
+priv const PK_FILE: i32 = 100i32
+priv const PK_LOAD: i32 = 101i32
+priv const PK_PREVIOUS: i32 = 102i32
+priv const PK_NEXT: i32 = 103i32
+priv const PK_RANGE: i32 = 104i32
+priv const PK_SELECTED: i32 = 105i32
+priv const PK_INDEX: i32 = 106i32
+priv const PK_SHOW: i32 = 107i32
+priv const PK_STATUS: i32 = 108i32
+priv const PK_PREVIEW: i32 = 200i32
+priv const PK_CHOOSE: i32 = 300i32
+priv const PK_PAGE: u64 = 12u64
+priv const PK_MAX_UNITS: u64 = 32_768u64
+
+// ---------------------------------------------------------------------------
+// Registered icon handlers (mirrors `wine_icons/handlers.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct HandlerLoc {
+    raw: Vec<u16>
+    wide: bool
+    name: str
+    index: i32
+    flags: u32
+}
+
+pub struct HandlerSelection {
+    pub file: str
+    pub group: i32
+    pub style: IconStyle
+    pub extracted: Option<(i32, ImageEntry)>
+    pub epoch: Option<u64>
+}
+
+pub fn handlers_class_id(value: str) -> Option<[u8; 16]> needs { Shell32CHost } {
+    let t = value.trim()
+    if t.len() != 38u64 || !t.starts_with("{") || !t.ends_with("}") { return .None }
+    let .Some(cls) = Shell32CHost.clsid_from_string(t) else { return .None }
+    if guid_is_zero(cls) { .None } else { .Some(cls) }
+}
+
+priv fn registered_handler_class(path: str) -> Option<[u8; 16]> needs { Shell32CHost } {
+    let .Some(cls) = class_for_path(path) else { return .None }
+    if cls.contains(r"\") || cls.contains("/") { return .None }
+    let .Some(val) = icon_registry_text(HKEY_CLASSES_ROOT, "${cls}\\DefaultIcon", "") else { return .None }
+    let tr = val.trim()
+    if tr != "%1" && tr != "\"%1\"" { return .None }
+    let .Some(id) = icon_registry_text(HKEY_CLASSES_ROOT, "${cls}\\shellex\\IconHandler", "") else {
+        return .None
+    }
+    handlers_class_id(id)
+}
+
+priv fn hloc_get(
+    mut state: Shell32CState,
+    obj_va: u64,
+    wide: bool,
+    request: u32,
+) -> Result<Option<HandlerLoc>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if com_read_method(state, obj_va, 3u64).is_none() { return .Err(E_NOINTERFACE) }
+    let pbuf = internal_alloc(mut state, MAX_PATH_CHARS * 2u64)
+    let pidx = internal_alloc(mut state, 4u64)
+    let pflg = internal_alloc(mut state, 4u64)
+    if pbuf == 0u64 || pidx == 0u64 || pflg == 0u64 {
+        internal_free(mut state, pbuf)
+        internal_free(mut state, pidx)
+        internal_free(mut state, pflg)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = com_call_slot6(mut state, obj_va, 3u64, request.to_u64(), pbuf, MAX_PATH_CHARS, pidx, pflg, 0u64)
+    let index = rd_i32(pidx) ?? 0i32
+    let flags = rd_u32(pflg) ?? 0u32
+    let raw: Vec<u16> = Vec.with_capacity(MAX_PATH_CHARS)
+    for i in 0u64..MAX_PATH_CHARS { raw.push(rd_u16(pbuf + i * 2u64) ?? 0u16) }
+    let name_opt: Option<str> = if (flags & GIL_NOTFILENAME) == 0u32 {
+        read_icon_path(pbuf, wide, MAX_PATH_CHARS)
+    } else {
+        .Some("")
+    }
+    internal_free(mut state, pbuf)
+    internal_free(mut state, pidx)
+    internal_free(mut state, pflg)
+    let .Some(rv) = res else { return .Err(E_FAIL) }
+    let hr = low_u32(rv).cast_signed()
+    if hr == S_FALSE { return .Ok(.None) }
+    if hr != S_OK { return .Err(if hr < 0i32 { hr } else { E_FAIL }) }
+    let .Some(name) = name_opt else { return .Err(E_FAIL) }
+    if (flags & GIL_NOTFILENAME) == 0u32 && name.is_empty() { return .Err(E_FAIL) }
+    .Ok(.Some(HandlerLoc { raw: move raw, wide, name: move name, index, flags }))
+}
+
+priv fn hloc_check_indexable(flags: u32) -> Result<(), i32> {
+    if (flags & GIL_DONTCACHE) != 0u32 { return .Err(E_NOTIMPL) }
+    if (flags & (GIL_SHIELD | GIL_FORCENOSHIELD)) == (GIL_SHIELD | GIL_FORCENOSHIELD) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(())
+}
+
+priv fn hloc_entry(loc: HandlerLoc, move identity: ExtractedIdentity, shortcut: bool) -> ImageEntry {
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let tok = if opaque {
+        ExtractedToken.Opaque { wide: loc.wide, raw: clone_u16_vec(loc.raw) }
+    } else {
+        ExtractedToken.File(loc.name.clone())
+    }
+    .Extracted {
+        identity: move identity
+        token: move tok
+        index: loc.index
+        style: icon_style_from_gil(loc.flags)
+        shortcut
+    }
+}
+
+priv fn hloc_draw(
+    mut state: Shell32CState,
+    handles: [u64; 5],
+    loc: HandlerLoc,
+    extractor: u64,
+    shortcut: bool,
+    epoch: u64,
+) -> Result<Option<[u64; 5]>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let .Some(sizes) = images_dimensions(handles) else { return .Err(E_FAIL) }
+    let icons: [u64; 5] = [0u64; 5]
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let style = icon_style_from_gil(loc.flags)
+    for i in 0u64..ICON_LIST_COUNT {
+        let w = sizes[i].0
+        let h = sizes[i].1
+        let dup: Option<u64> = .None
+        for p in 0u64..i {
+            if sizes[p].0 == w && sizes[p].1 == h {
+                dup = .Some(p)
+                break
+            }
+        }
+        if dup is .Some(p) {
+            let c = Shell32CHost.copy_icon(icons[p])
+            if c == 0u64 {
+                destroy_icon_array(icons)
+                return .Err(E_OUTOFMEMORY)
+            }
+            icons[i] = c
+            continue
+        }
+        if images_epoch(state) != epoch {
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        if com_read_method(state, extractor, 4u64).is_none() {
+            destroy_icon_array(icons)
+            return .Err(E_NOINTERFACE)
+        }
+        let ptok = internal_alloc(mut state, MAX_PATH_CHARS * 2u64)
+        let ph = internal_alloc(mut state, 8u64)
+        if ptok == 0u64 || ph == 0u64 {
+            internal_free(mut state, ptok)
+            internal_free(mut state, ph)
+            destroy_icon_array(icons)
+            return .Err(E_OUTOFMEMORY)
+        }
+        for k in 0u64..min64(loc.raw.len(), MAX_PATH_CHARS) {
+            let _ = wr_u16(ptok + k * 2u64, loc.raw[k])
+        }
+        let res = com_call_slot6(
+            mut state,
+            extractor,
+            4u64,
+            ptok,
+            loc.index.cast_unsigned().to_u64(),
+            ph,
+            0u64,
+            w.cast_unsigned().to_u64(),
+            0u64,
+        )
+        let handle = rd_u64(ph) ?? 0u64
+        internal_free(mut state, ptok)
+        internal_free(mut state, ph)
+        let .Some(rv) = res else {
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        let hr = low_u32(rv).cast_signed()
+        if hr == S_FALSE && !opaque && i == 0u64 {
+            destroy_icon_array(icons)
+            return .Ok(.None)
+        }
+        if hr != S_OK {
+            destroy_icon_array(icons)
+            return .Err(if hr < 0i32 { hr } else { E_FAIL })
+        }
+        let .Some(dims) = Shell32CHost.icon_dimensions(handle, true) else {
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        let img = handle
+        if dims.0 != w.cast_unsigned() || dims.1 != h.cast_unsigned() {
+            let r = Shell32CHost.copy_icon_resized(img, w, h)
+            Shell32CHost.destroy_icon(img)
+            img = r
+        }
+        let fx = if shortcut { SHGFI_LINKOVERLAY } else { 0u32 }
+        if img == 0u64 || !decorate_icon(mut img, style, fx) {
+            if img != 0u64 { Shell32CHost.destroy_icon(img) }
+            destroy_icon_array(icons)
+            return .Err(E_FAIL)
+        }
+        icons[i] = img
+    }
+    .Ok(.Some(icons))
+}
+
+priv fn hloc_materialize(
+    mut state: Shell32CState,
+    handles: [u64; 5],
+    loc: HandlerLoc,
+    extractor: u64,
+    move identity: ExtractedIdentity,
+    shortcut: bool,
+    epoch: u64,
+) -> Result<Option<(i32, ImageEntry)>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let key = hloc_entry(loc, move identity, shortcut)
+    let ordinary: Option<CacheKey> = if !opaque {
+        .Some(cache_key_new(loc.name, loc.index, icon_style_from_gil(loc.flags), shortcut))
+    } else {
+        .None
+    }
+    if images_epoch(state) != epoch { return .Err(E_FAIL) }
+    if images_find_entry(state, key) is .Some((pos, _)) {
+        return .Ok(.Some((pos.to_i32(), move key)))
+    }
+    if ordinary is .Some(ord) {
+        if state.images is .Some(imgs) {
+            for i in 0u64..imgs.entries.len() {
+                if image_entry_file_key(imgs.entries[i]) is .Some(fk) {
+                    if cache_key_eq(fk, ord) { return .Ok(.None) }
+                }
+            }
+        }
+    }
+    let icons = match hloc_draw(mut state, handles, loc, extractor, shortcut, epoch) {
+        .Ok(.Some(ic)) => ic
+        .Ok(.None) => return .Ok(.None)
+        .Err(hr) => return .Err(hr)
+    }
+    if images_epoch(state) != epoch {
+        destroy_icon_array(icons)
+        return .Err(E_FAIL)
+    }
+    let idx_opt = images_append(mut state, image_entry_clone(key), icons, .None)
+    destroy_icon_array(icons)
+    match idx_opt {
+        .Some(pos) => .Ok(.Some((pos, move key)))
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn handlers_item_index(
+    mut state: Shell32CState,
+    pidl: [u8],
+    extractor: u64,
+    wide: bool,
+    item_shortcut: bool,
+    request_in: u32,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let shortcut = item_shortcut || (request_in & GIL_FORSHORTCUT) != 0u32
+    let request = request_in | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
+    let epoch = images_epoch(state)
+    let loc_opt = match hloc_get(mut state, extractor, wide, request) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(handles) = ensure_system_images(mut state) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(loc) = loc_opt else {
+        return match images_resolve_file(mut state, SHELL_DLL_PATH, 0i32, icon_style_plain(), shortcut) {
+            .Some(pos) => .Ok(pos)
+            .None => .Err(E_FAIL)
+        }
+    }
+    if hloc_check_indexable(loc.flags) is .Err(hr) { return .Err(hr) }
+    let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+    let style = icon_style_from_gil(loc.flags)
+    if !opaque {
+        if item_shortcut || (loc.flags & GIL_PERINSTANCE) != 0u32 {
+            return match links_resolve(mut state, handles, loc.name, loc.index, style, shortcut) {
+                .Some((pos, _)) => .Ok(pos)
+                .None => .Err(E_FAIL)
+            }
+        }
+        return match images_resolve_file(mut state, loc.name, loc.index, style, shortcut) {
+            .Some(pos) => .Ok(pos)
+            .None => .Err(E_FAIL)
+        }
+    }
+    match hloc_materialize(mut state, handles, loc, extractor, .Item(clone_bytes(pidl)), shortcut, epoch) {
+        .Ok(.Some((pos, _))) => .Ok(pos)
+        .Ok(.None) => .Err(E_FAIL)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn handler_activate(
+    mut state: Shell32CState,
+    cls: [u8; 16],
+    path: str,
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let init_obj: u64 = 0u64
+    let init_iid = IID_IPERSIST_FILE
+    match Shell32CHost.sh_co_create_instance(cls, IID_IPERSIST_FILE) {
+        .Ok(p) => {
+            if p == 0u64 || com_read_method(state, p, 2u64).is_none() { return .Err(E_FAIL) }
+            init_obj = p
+        }
+        .Err(hr) if hr == E_NOINTERFACE => {
+            let .Ok(unk) = Shell32CHost.sh_co_create_instance(cls, IID_IUNKNOWN) else { return .Err(E_FAIL) }
+            if unk == 0u64 || com_read_method(state, unk, 2u64).is_none() { return .Err(E_FAIL) }
+            let cands: [[u8; 16]; 3] = [IID_INIT_WITH_STREAM, IID_INIT_WITH_ITEM, IID_INIT_WITH_FILE]
+            let found = for ci in 0u64..3u64 {
+                match com_qi_ptr(mut state, unk, cands[ci]) {
+                    .Ok(o) => {
+                        init_obj = o
+                        init_iid = cands[ci]
+                        break true
+                    }
+                    .Err(e) if e == E_NOINTERFACE => continue
+                    .Err(e) => {
+                        com_release_ptr(mut state, unk)
+                        return .Err(e)
+                    }
+                }
+            } else { false }
+            com_release_ptr(mut state, unk)
+            if !found { return .Err(E_NOINTERFACE) }
+        }
+        .Err(hr) => return .Err(hr)
+    }
+    let slot = if guid_eq(init_iid, IID_IPERSIST_FILE) { 5u64 } else { 3u64 }
+    if com_read_method(state, init_obj, slot).is_none() {
+        com_release_ptr(mut state, init_obj)
+        return .Err(E_NOINTERFACE)
+    }
+    let input_obj: u64 = 0u64
+    let path_va: u64 = 0u64
+    let arg: u64 = 0u64
+    if guid_eq(init_iid, IID_INIT_WITH_STREAM) {
+        match Shell32CHost.sh_create_stream_on_file_read(path) {
+            .Ok(s) => {
+                if s == 0u64 || com_read_method(state, s, 2u64).is_none() {
+                    com_release_ptr(mut state, init_obj)
+                    return .Err(E_FAIL)
+                }
+                input_obj = s
+                arg = s
+            }
+            .Err(hr) => {
+                com_release_ptr(mut state, init_obj)
+                return .Err(hr)
+            }
+        }
+    } else if guid_eq(init_iid, IID_INIT_WITH_ITEM) {
+        match Shell32CHost.sh_create_item_from_parsing_name(path, IID_ISHELL_ITEM) {
+            .Ok(it) => {
+                if it == 0u64 || com_read_method(state, it, 2u64).is_none() {
+                    com_release_ptr(mut state, init_obj)
+                    return .Err(E_FAIL)
+                }
+                input_obj = it
+                arg = it
+            }
+            .Err(hr) => {
+                com_release_ptr(mut state, init_obj)
+                return .Err(hr)
+            }
+        }
+    } else {
+        path_va = alloc_scratch_wide(mut state, path)
+        if path_va == 0u64 {
+            com_release_ptr(mut state, init_obj)
+            return .Err(E_OUTOFMEMORY)
+        }
+        arg = path_va
+    }
+    let init_res = com_call_slot(mut state, init_obj, slot, arg, 0u64, 0u64)
+    if input_obj != 0u64 { com_release_ptr(mut state, input_obj) }
+    if path_va != 0u64 { internal_free(mut state, path_va) }
+    let init_hr = match init_res {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    if init_hr != S_OK {
+        com_release_ptr(mut state, init_obj)
+        return .Err(if init_hr < 0i32 { init_hr } else { E_FAIL })
+    }
+    let out = match com_qi_ptr(mut state, init_obj, IID_IEXTRACT_ICON_W) {
+        .Ok(o) => .Ok((o, true))
+        .Err(e) if e == E_NOINTERFACE => match com_qi_ptr(mut state, init_obj, IID_IEXTRACT_ICON_A) {
+            .Ok(o) => .Ok((o, false))
+            .Err(e2) => .Err(e2)
+        }
+        .Err(e) => .Err(e)
+    }
+    com_release_ptr(mut state, init_obj)
+    out
+}
+
+pub fn extracted_token_matches_update(tok: ExtractedToken, name: str, opaque: bool) -> bool {
+    match tok {
+        .File(f) => !opaque && str_to_lower_case(f) == str_to_lower_case(name)
+        .Opaque { wide, raw } if opaque => {
+            if wide {
+                let units = str_to_utf16_units(name)
+                if raw.len() <= units.len() { return false }
+                for i in 0u64..units.len() {
+                    if raw[i] != units[i] { return false }
+                }
+                raw[units.len()] == 0u16
+            } else {
+                let need = name.len() + 1u64
+                if raw.len() * 2u64 < need { return false }
+                for i in 0u64..need {
+                    let u = raw[i / 2u64]
+                    let b = if (i & 1u64) == 0u64 { (u & 0xFFu16).to_u8() } else { ((u >> 8u16) & 0xFFu16).to_u8() }
+                    let exp = if i == name.len() { 0u8 } else { name.byte(i) }
+                    if b != exp { return false }
+                }
+                true
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn handlers_refresh(
+    mut state: Shell32CState,
+    handles: [u64; 5],
+    original: ImageEntry,
+    epoch: u64,
+) -> Option<[u64; 5]> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let cls: [u8; 16] = GUID_ZERO
+    let file = ""
+    let request: u32 = 0u32
+    let shortcut = false
+    match original {
+        .Extracted { identity: .Handler { class_id, file: f, request: r }, shortcut: sc, .. } => {
+            cls = class_id
+            file = f.clone()
+            request = r
+            shortcut = sc
+        }
+        _ => return .None
+    }
+    let tid = Shell32CHost.current_tid()
+    if !state.in_handler_tids.insert(tid) { return .None }
+    let out: Option<[u64; 5]> = .None
+    let attrs = Shell32CHost.get_file_attributes(file).ok() ?? INVALID_FILE_ATTRIBUTES
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        if registered_handler_class(file) is .Some(rc) {
+            if guid_eq(rc, cls) {
+                if handler_activate(mut state, cls, file) is .Ok((ext, wide)) {
+                    if hloc_get(mut state, ext, wide, request) is .Ok(.Some(loc)) {
+                        if hloc_check_indexable(loc.flags).is_ok() {
+                            let id = ExtractedIdentity.Handler { class_id: cls, file: file.clone(), request }
+                            let ent = hloc_entry(loc, move id, shortcut)
+                            if image_entry_eq(ent, original) {
+                                if hloc_draw(mut state, handles, loc, ext, shortcut, epoch) is .Ok(.Some(ic)) {
+                                    out = .Some(ic)
+                                }
+                            }
+                        }
+                    }
+                    com_release_ptr(mut state, ext)
+                }
+            }
+        }
+    }
+    let _ = state.in_handler_tids.remove(tid)
+    if out is .Some(ic) {
+        if registered_handler_class(file) is .Some(rc2) {
+            if guid_eq(rc2, cls) { return .Some(ic) }
+        }
+        destroy_icon_array(ic)
+    }
+    .None
+}
+
+pub fn selection_position(
+    mut state: Shell32CState,
+    sel: HandlerSelection,
+    shortcut: bool,
+) -> Option<(i32, ImageEntry)> needs { Shell32CHost } {
+    if sel.epoch is .Some(ep) {
+        if ep != images_epoch(state) { return .None }
+    }
+    let (pos, key) = match sel.extracted {
+        .Some((p, k)) => (p, image_entry_clone(k))
+        .None => {
+            let .Some(p) = images_resolve_file(mut state, sel.file, sel.group, sel.style, shortcut) else {
+                return .None
+            }
+            (p, ImageEntry.File(cache_key_new(sel.file, sel.group, sel.style, shortcut)))
+        }
+    }
+    if pos < 0i32 { return .None }
+    let .Some((cur, ep2)) = images_get_entry(state, pos.to_u64()) else { return .None }
+    if !image_entry_eq(cur, key) { return .None }
+    if sel.epoch is .Some(ep) {
+        if ep != ep2 { return .None }
+    }
+    .Some((pos, move key))
+}
+
+priv fn handlers_select_file(
+    mut state: Shell32CState,
+    path: str,
+    directory: bool,
+    flags: u32,
+    shortcut: bool,
+) -> Option<HandlerSelection> needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let tid = Shell32CHost.current_tid()
+    let opened = (flags & SHGFI_OPENICON) != 0u32
+    let inspect = (flags & SHGFI_USEFILEATTRIBUTES) == 0u32 && !state.in_handler_tids.contains(tid)
+    let cls_opt: Option<[u8; 16]> = if inspect && !directory { registered_handler_class(path) } else { .None }
+    let .Some(cls) = cls_opt else {
+        let ((file, group), metadata) = selected_location(path, directory, opened, inspect)
+        let ext_opt: Option<(i32, ImageEntry)> = if metadata && (flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+            let .Some(handles) = ensure_system_images(mut state) else { return .None }
+            let .Some(r) = links_resolve(
+                mut state,
+                handles,
+                file,
+                group,
+                icon_style_plain(),
+                shortcut && (flags & SHGFI_OVERLAYINDEX) == 0u32,
+            ) else { return .None }
+            .Some(move r)
+        } else {
+            .None
+        }
+        return .Some(HandlerSelection {
+            file: move file
+            group
+            style: icon_style_plain()
+            extracted: move ext_opt
+            epoch: .None
+        })
+    }
+    let _ = state.in_handler_tids.insert(tid)
+    let epoch = images_epoch(state)
+    let abs = resolve_absolute(path)
+    let out: Option<HandlerSelection> = .None
+    if handler_activate(mut state, cls, abs) is .Ok((obj, wide)) {
+        let req = (if opened { GIL_OPENICON } else { 0u32 }) | (if shortcut { GIL_FORSHORTCUT } else { 0u32 })
+        match hloc_get(mut state, obj, wide, req) {
+            .Ok(.None) => {
+                let (ff, fg) = file_location(abs, directory, opened, false)
+                out = .Some(HandlerSelection { file: move ff, group: fg, style: icon_style_plain(), extracted: .None, epoch: .None })
+            }
+            .Ok(.Some(loc)) => {
+                let opaque = (loc.flags & GIL_NOTFILENAME) != 0u32
+                if !(opaque && (flags & SHGFI_ICONLOCATION) != 0u32) {
+                    let style = icon_style_from_gil(loc.flags)
+                    let lname = loc.name.clone()
+                    let lidx = loc.index
+                    let ok_mat = true
+                    let mat_opt: Option<(i32, ImageEntry)> = .None
+                    if (flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+                        if ensure_system_images(mut state) is .Some(handles) {
+                            let id = ExtractedIdentity.Handler { class_id: cls, file: abs.clone(), request: req }
+                            match hloc_materialize(
+                                mut state,
+                                handles,
+                                loc,
+                                obj,
+                                move id,
+                                shortcut && (flags & SHGFI_OVERLAYINDEX) == 0u32,
+                                epoch,
+                            ) {
+                                .Ok(v) => mat_opt = move v
+                                .Err(_) => ok_mat = false
+                            }
+                        } else { ok_mat = false }
+                    }
+                    if ok_mat {
+                        out = .Some(HandlerSelection {
+                            file: move lname
+                            group: lidx
+                            style
+                            extracted: move mat_opt
+                            epoch: .Some(epoch)
+                        })
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        com_release_ptr(mut state, obj)
+    }
+    let _ = state.in_handler_tids.remove(tid)
+    if state.images.is_some() && images_epoch(state) != epoch { return .None }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Read-only .lnk & desktop.ini icon locations (mirrors `wine_icons/links.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn links_is_link(name: str) -> bool {
+    str_ends_with_ascii_ci(name, ".lnk")
+}
+
+priv fn links_decode_field(bytes: [u8], wide: bool, terminated: bool) -> Option<str> {
+    let units: Vec<u16> = []
+    if wide {
+        if (bytes.len() & 1u64) != 0u64 || bytes.len() > 2u64 * MAX_PATH_CHARS { return .None }
+        let n = bytes.len() / 2u64
+        for i in 0u64..n { units.push(slice_u16_le(bytes, i * 2u64) ?? 0u16) }
+    } else {
+        if bytes.len() > MAX_PATH_CHARS { return .None }
+        let slice_len = bytes.len()
+        if terminated {
+            let found = for i in 0u64..bytes.len() {
+                if bytes[i] == 0u8 {
+                    slice_len = i + 1u64
+                    break true
+                }
+            } else { false }
+            if !found { return .None }
+        }
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes[0u64..slice_len])) else { return .None }
+        units = str_to_utf16_units(s)
+    }
+    if terminated {
+        let cut: Option<u64> = .None
+        for i in 0u64..units.len() {
+            if units[i] == 0u16 {
+                cut = .Some(i)
+                break
+            }
+        }
+        let .Some(c) = cut else { return .None }
+        let trimmed: Vec<u16> = Vec.with_capacity(c)
+        for i in 0u64..c { trimmed.push(units[i]) }
+        units = move trimmed
+    } else if !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+        let _ = (try units.pop()).is_ok()
+    }
+    if units.len() >= MAX_PATH_CHARS { return .None }
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 { return .None }
+    }
+    utf16_units_to_str(units)
+}
+
+pub fn links_parse_lnk_icon(bytes: [u8]) -> Option<(str, i32)> {
+    if bytes.len() < LNK_HEADER || bytes.len() > LNK_MAX_SIZE { return .None }
+    if slice_u32_le(bytes, 0u64) != .Some(LNK_HEADER.to_u32()) { return .None }
+    for i in 0u64..16u64 {
+        if bytes[4u64 + i] != CLSID_SHELL_LINK[i] { return .None }
+    }
+    let flags = slice_u32_le(bytes, 20u64) ?? 0u32
+    if (flags & (LNK_HAS_ICON_LOCATION | LNK_HAS_EXP_ICON)) == 0u32 { return .None }
+    let index = (slice_u32_le(bytes, 56u64) ?? 0u32).cast_signed()
+    let pos = LNK_HEADER
+    if (flags & LNK_HAS_TARGET_IDLIST) != 0u32 {
+        let .Some(lu) = slice_u16_le(bytes, pos) else { return .None }
+        pos += 2u64
+        let len = lu.to_u64()
+        if pos + len > bytes.len() || !validate_idlist_bytes(bytes[pos..pos + len]) { return .None }
+        pos += len
+    }
+    if (flags & LNK_HAS_LINK_INFO) != 0u32 {
+        let .Some(lu) = slice_u32_le(bytes, pos) else { return .None }
+        let len = lu.to_u64()
+        if len < 0x1Cu64 || pos + len > bytes.len() { return .None }
+        let hdr = (slice_u32_le(bytes, pos + 4u64) ?? 0u32).to_u64()
+        if hdr > len || (hdr != 0x1Cu64 && hdr < 0x24u64) { return .None }
+        pos += len
+    }
+    let wide = (flags & LNK_IS_UNICODE) != 0u32
+    let icon: Option<str> = .None
+    let bits: [u32; 5] = [4u32, 8u32, 16u32, 32u32, LNK_HAS_ICON_LOCATION]
+    for bi in 0u64..5u64 {
+        let bit = bits[bi]
+        if (flags & bit) == 0u32 { continue }
+        let .Some(cu) = slice_u16_le(bytes, pos) else { return .None }
+        pos += 2u64
+        let n = cu.to_u64() * (if wide { 2u64 } else { 1u64 })
+        if pos + n > bytes.len() { return .None }
+        if bit == LNK_HAS_ICON_LOCATION {
+            let .Some(dec) = links_decode_field(bytes[pos..pos + n], wide, false) else { return .None }
+            icon = .Some(move dec)
+        }
+        pos += n
+    }
+    let env_icon: Option<str> = .None
+    while true {
+        let .Some(lu) = slice_u32_le(bytes, pos) else { return .None }
+        let len = lu.to_u64()
+        if len == 0u64 {
+            if bytes.len() - pos != 4u64 { return .None }
+            break
+        }
+        if len < 8u64 || pos + len > bytes.len() { return .None }
+        let sig = slice_u32_le(bytes, pos + 4u64) ?? 0u32
+        if sig == 0xA000_0007u32 && (flags & LNK_HAS_EXP_ICON) != 0u32 {
+            if len != 0x314u64 || env_icon.is_some() { return .None }
+            let .Some(u16s) = links_decode_field(bytes[pos + 268u64..pos + len], true, true) else { return .None }
+            if u16s.is_empty() {
+                let .Some(ans) = links_decode_field(bytes[pos + 8u64..pos + 268u64], false, true) else { return .None }
+                env_icon = .Some(move ans)
+            } else {
+                env_icon = .Some(move u16s)
+            }
+        }
+        pos += len
+    }
+    let chosen = match icon {
+        .Some(s) if !s.is_empty() => move s
+        _ => match env_icon {
+            .Some(s) if !s.is_empty() => move s
+            _ => return .None
+        }
+    }
+    .Some((move chosen, index))
+}
+
+priv fn links_valid_component(s: str) -> bool {
+    if !is_local_component(s) || str_utf16_len(s) > 255u64 || s.contains("%") { return false }
+    let stem = match str_split_once_byte(s, 46u8) {
+        .Some((st, _)) => str_to_ascii_upper(str_trim_end_byte(st, 32u8))
+        .None => str_to_ascii_upper(str_trim_end_byte(s, 32u8))
+    }
+    if stem.len() == 4u64 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.byte(3u64) == 48u8 {
+        return false
+    }
+    true
+}
+
+priv fn links_local_name(name: str) -> bool {
+    if !is_absolute_drive_path(name) { return false }
+    let rest = str_slice_owned(name, 3u64, name.len())
+    let parts = rest.split(r"\")
+    for p in parts {
+        if !links_valid_component(p) { return false }
+    }
+    true
+}
+
+priv fn links_icon_name(value: str) -> Option<str> {
+    let name = value.replace("/", r"\")
+    if str_starts_with_ascii_ci(name, "%SystemRoot%") && name.len() > 12u64 && name.byte(12u64) == 92u8 {
+        name = "${WINDOWS_DIR}${str_slice_owned(name, 12u64, name.len())}"
+    } else if str_starts_with_ascii_ci(name, "%windir%") && name.len() > 8u64 && name.byte(8u64) == 92u8 {
+        name = "${WINDOWS_DIR}${str_slice_owned(name, 8u64, name.len())}"
+    }
+    if ascii_eq_ignore_case(name, "shell32.dll") {
+        name = SHELL_DLL_PATH.clone()
+    }
+    let .Some((_, ext_raw)) = str_rsplit_once_byte(name, 46u8) else { return .None }
+    let ext = str_to_ascii_lower(ext_raw)
+    if links_local_name(name) && str_utf16_len(name) < MAX_PATH_CHARS
+        && (ext == "ico" || ext == "exe" || ext == "dll" || ext == "icl" || ext == "scr" || ext == "cpl") {
+        .Some(move name)
+    } else {
+        .None
+    }
+}
+
+priv fn links_source_name(path: str) -> Option<str> needs { Shell32CHost } {
+    let name = path.replace("/", r"\")
+    if !links_local_name(name) {
+        let parts = name.split(r"\")
+        for p in parts {
+            if !links_valid_component(p) { return .None }
+        }
+        name = resolve_absolute(name)
+    }
+    if links_local_name(name) { .Some(move name) } else { .None }
+}
+
+priv enum LinksLibrary {
+    Disk { name: str, bytes: Vec<u8> }
+    Builtin
+}
+
+priv fn links_open_library(raw_name: str) -> Option<LinksLibrary> needs { Shell32CHost } {
+    let .Some(name) = links_icon_name(raw_name) else { return .None }
+    let is_shell = ascii_eq_ignore_case(name, SHELL_DLL_PATH)
+    match Shell32CHost.read_local_guest_file(name, 16u64 * 1024u64 * 1024u64, true) {
+        .Ok(bytes) => .Some(.Disk { name: name.clone(), bytes: clone_bytes(bytes) })
+        .Err(code) => {
+            if (code == ERR_FILE_NOT_FOUND || code == ERR_PATH_NOT_FOUND) && is_shell {
+                .Some(.Builtin)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn links_lib_icon(lib: LinksLibrary, index: i32, w: i32, h: i32) -> Option<u64> needs { Shell32CHost } {
+    let handle = match lib {
+        .Disk { name, bytes } => Shell32CHost.file_icon_from_bytes(name, bytes, index, w, h)
+        .Builtin => {
+            let .Some(pos) = builtin_icon_index(index) else { return .None }
+            draw_shell_icon(BUILTIN_ICONS[pos], w, h)
+        }
+    }
+    if handle != 0u64 { .Some(handle) } else { .None }
+}
+
+priv fn links_folder_class_location(class_str: str) -> Option<(str, i32)> needs { Shell32CHost } {
+    let .Some(id) = handlers_class_id(class_str) else { return .None }
+    let guid = format_guid_braced(id)
+    for pass in 0u64..2u64 {
+        let key = if pass == 0u64 { "${guid}\\DefaultIcon" } else { "CLSID\\${guid}\\DefaultIcon" }
+        let .Some(raw) = icon_registry_string(HKEY_CLASSES_ROOT, key, "", 0x1000_0006u32) else { continue }
+        let .Some((val, idx)) = split_icon_location(raw) else { return .None }
+        let .Some(file) = links_icon_name(val) else { return .None }
+        if links_open_library(file).is_none() { return .None }
+        return .Some((move file, idx))
+    }
+    .None
+}
+
+pub fn links_folder_location(path: str) -> Option<(str, i32)> needs { Shell32CHost } {
+    let .Some(dir) = links_source_name(str_trim_end_slashes(path)) else { return .None }
+    let attrs = Shell32CHost.get_file_attributes(dir).ok() ?? INVALID_FILE_ATTRIBUTES
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+        || (attrs & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY)) == 0u32 {
+        return .None
+    }
+    let .Ok(bytes) = Shell32CHost.read_local_guest_file("${dir}\\desktop.ini", 65_536u64, true) else {
+        return .None
+    }
+    let (icon_opt, cls1, cls2) = folder_icon_metadata_from_bytes(bytes)
+    let .Some((raw, idx)) = icon_opt else {
+        if cls1 is .Some(c1) {
+            if links_folder_class_location(c1) is .Some(r) { return .Some(move r) }
+        }
+        if cls2 is .Some(c2) {
+            return links_folder_class_location(c2)
+        }
+        return .None
+    }
+    let name = raw.replace("/", r"\")
+    let file = if name.starts_with("%") || links_local_name(name) {
+        let .Some(f) = links_icon_name(name) else { return .None }
+        move f
+    } else {
+        let suffix = if name.starts_with(r".\") { str_slice_owned(name, 2u64, name.len()) } else { move name }
+        let parts = suffix.split(r"\")
+        for p in parts {
+            if !links_valid_component(p) { return .None }
+        }
+        let .Some(f) = links_icon_name("${dir}\\${suffix}") else { return .None }
+        move f
+    }
+    if links_open_library(file).is_none() { return .None }
+    .Some((move file, idx))
+}
+
+pub fn links_location(path: str) -> Option<(str, i32)> needs { Shell32CHost } {
+    let .Some(name) = links_source_name(path) else { return .None }
+    if !links_is_link(name) { return .None }
+    let .Ok(bytes) = Shell32CHost.read_local_guest_file(name, LNK_MAX_SIZE + 1u64, true) else { return .None }
+    if bytes.len() < LNK_HEADER || bytes.len() > LNK_MAX_SIZE { return .None }
+    let .Some((icon_raw, idx)) = links_parse_lnk_icon(bytes) else { return .None }
+    let .Some(icon) = links_icon_name(icon_raw) else { return .None }
+    if links_open_library(icon).is_none() { return .None }
+    .Some((move icon, idx))
+}
+
+priv fn links_prepare_with_lib(
+    handles: [u64; 5],
+    lib: LinksLibrary,
+    key: CacheKey,
+) -> Option<[u64; 5]> needs { Shell32CHost } {
+    let .Some(sizes) = images_dimensions(handles) else { return .None }
+    let icons: [u64; 5] = [0u64; 5]
+    for i in 0u64..ICON_LIST_COUNT {
+        let w = sizes[i].0
+        let h = sizes[i].1
+        let dup: Option<u64> = .None
+        for p in 0u64..i {
+            if sizes[p].0 == w && sizes[p].1 == h {
+                dup = .Some(p)
+                break
+            }
+        }
+        if dup is .Some(p) {
+            let c = Shell32CHost.copy_icon(icons[p])
+            if c == 0u64 {
+                destroy_icon_array(icons)
+                return .None
+            }
+            icons[i] = c
+            continue
+        }
+        let .Some(img) = links_lib_icon(lib, key.index, w, h) else {
+            destroy_icon_array(icons)
+            return .None
+        }
+        let fx = if key.shortcut { SHGFI_LINKOVERLAY } else { 0u32 }
+        if !decorate_icon(mut img, key.style, fx) {
+            Shell32CHost.destroy_icon(img)
+            destroy_icon_array(icons)
+            return .None
+        }
+        icons[i] = img
+    }
+    .Some(icons)
+}
+
+pub fn links_prepare(handles: [u64; 5], file: str, key: CacheKey) -> Option<[u64; 5]> needs { Shell32CHost } {
+    let .Some(lib) = links_open_library(file) else { return .None }
+    links_prepare_with_lib(handles, lib, key)
+}
+
+pub fn links_resolve(
+    mut state: Shell32CState,
+    handles: [u64; 5],
+    file: str,
+    index: i32,
+    style: IconStyle,
+    shortcut: bool,
+) -> Option<(i32, ImageEntry)> needs { Shell32CHost } {
+    let .Some(lib) = links_open_library(file) else { return .None }
+    let key = cache_key_new(file, index, style, shortcut)
+    let entry = ImageEntry.Metadata(cache_key_clone(key))
+    if images_find_entry(state, entry) is .Some((pos, _)) {
+        return .Some((pos.to_i32(), move entry))
+    }
+    let epoch = images_epoch(state)
+    let .Some(icons) = links_prepare_with_lib(handles, lib, key) else { return .None }
+    if images_epoch(state) != epoch {
+        destroy_icon_array(icons)
+        return .None
+    }
+    let pos_opt = images_append(mut state, image_entry_clone(entry), icons, .None)
+    destroy_icon_array(icons)
+    match pos_opt {
+        .Some(pos) => .Some((pos, move entry))
+        .None => .None
+    }
+}
+
+pub fn links_extract(
+    file_va: u64,
+    wide: bool,
+    index: i32,
+    large_va: u64,
+    small_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if !separate_icon_outputs(large_va, small_va, 8u64) { return E_INVALIDARG }
+    let .Some(name) = read_icon_path(file_va, wide, MAX_PATH_CHARS) else { return E_FAIL }
+    let .Some(lib) = links_open_library(name) else { return E_FAIL }
+    let (lo, hi) = icon_pair_sizes(size)
+    let big: u64 = 0u64
+    let little: u64 = 0u64
+    if large_va != 0u64 || small_va == 0u64 {
+        let .Some(ic) = links_lib_icon(lib, index, lo, lo) else { return E_FAIL }
+        big = ic
+    }
+    if small_va != 0u64 {
+        let .Some(ic) = links_lib_icon(lib, index, hi, hi) else {
+            if big != 0u64 { Shell32CHost.destroy_icon(big) }
+            return E_FAIL
+        }
+        little = ic
+    }
+    if large_va != 0u64 { let _ = wr_u64(large_va, big) }
+    else if big != 0u64 { Shell32CHost.destroy_icon(big) }
+    if small_va != 0u64 { let _ = wr_u64(small_va, little) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// PickIconDlg (#62, mirrors `wine_icons/picker.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn picker_template() -> Vec<u8> {
+    let field = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL
+    let icon = SS_ICON | SS_CENTERIMAGE
+    let l = DlgLayout.new("Choose an icon", 36u16, 30u16, 318u16, 207u16)
+    l.label(400i32, 10u16, 7u16, 296u16, 12u16, "Icon file (ICO, EXE or DLL)")
+    l.edit(PK_FILE, 10u16, 21u16, 249u16, 16u16, "")
+    l.button(PK_LOAD, 264u16, 20u16, 44u16, 18u16, "&Load")
+    l.button(PK_PREVIOUS, 10u16, 43u16, 58u16, 17u16, "&Previous")
+    l.control(0x82u16, PK_RANGE, SS_CENTER, 71u16, 46u16, 175u16, 13u16, "")
+    l.button(PK_NEXT, 250u16, 43u16, 58u16, 17u16, "&Next")
+    for i in 0u64..PK_PAGE {
+        let iu = i.to_u16()
+        let x = 10u16 + 50u16 * (iu % 6u16)
+        let y = 65u16 + 46u16 * (iu / 6u16)
+        l.control(0x82u16, PK_PREVIEW + i.to_i32(), icon | SS_NOTIFY, x + 10u16, y, 26u16, 24u16, "")
+        l.button(PK_CHOOSE + i.to_i32(), x, y + 24u16, 46u16, 16u16, "")
+    }
+    l.control(0x82u16, PK_SELECTED, icon, 10u16, 160u16, 31u16, 28u16, "")
+    l.label(401i32, 46u16, 166u16, 51u16, 13u16, "Icon index")
+    l.control(0x81u16, PK_INDEX, field | ES_NUMBER, 98u16, 164u16, 44u16, 16u16, "")
+    l.button(PK_SHOW, 146u16, 163u16, 43u16, 18u16, "&Show")
+    l.button(IDOK, 204u16, 163u16, 49u16, 18u16, "OK")
+    l.button(IDCANCEL, 258u16, 163u16, 50u16, 18u16, "Cancel")
+    l.label(PK_STATUS, 46u16, 186u16, 262u16, 15u16, "")
+    move l.data
+}
+
+priv fn pk_field(hwnd: u64, control: i32, limit: u64) -> Option<str> needs { Shell32CHost } {
+    let child = Shell32CHost.get_dlg_item(hwnd, control)
+    if child == 0u64 { return .None }
+    let .Some(units) = Shell32CHost.get_window_text_units(child, limit.to_u32()) else { return .None }
+    if units.is_empty() || units.len() >= limit { return .None }
+    utf16_units_to_str(units)
+}
+
+priv fn pk_enable(hwnd: u64, id: i32, enabled: bool) needs { Shell32CHost } {
+    let c = Shell32CHost.get_dlg_item(hwnd, id)
+    if c != 0u64 { Shell32CHost.enable_window(c, enabled) }
+}
+
+priv fn pk_set_image(hwnd: u64, id: i32, icon: u64) needs { Shell32CHost } {
+    let c = Shell32CHost.get_dlg_item(hwnd, id)
+    if c != 0u64 { let _ = Shell32CHost.send_message_w(c, STM_SETICON, icon, 0u64) }
+}
+
+priv fn pk_choose(mut st: PickerState, hwnd: u64, index: u64) -> bool needs { Shell32CHost } {
+    if index >= st.count {
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "Enter an icon index in the available range.")
+        return false
+    }
+    if index < st.first || index >= st.first + PK_PAGE {
+        pk_show_page(mut st, hwnd, index)
+        return st.selection == .Some(index) && str_utf16_len(st.file) < st.capacity
+    }
+    let handle = st.icons[index - st.first]
+    if handle == 0u64 || Shell32CHost.icon_dimensions(handle, false).is_none() {
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "This icon could not be read.")
+        return false
+    }
+    st.selection = .Some(index)
+    let is_str = format_u64(index)
+    Shell32CHost.set_dlg_item_text_w(hwnd, PK_INDEX, is_str)
+    pk_set_image(hwnd, PK_SELECTED, handle)
+    let fits = str_utf16_len(st.file) < st.capacity
+    pk_enable(hwnd, IDOK, fits)
+    if fits {
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "Selected icon ${is_str}")
+    } else {
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "This path is too long for the calling application.")
+    }
+    fits
+}
+
+priv fn pk_show_page(mut st: PickerState, hwnd: u64, choice: u64) needs { Shell32CHost } {
+    st.first = (choice / PK_PAGE) * PK_PAGE
+    let end = min64(st.first + PK_PAGE, st.count)
+    let handles: [u64; 12] = [0u64; 12]
+    if st.first < end {
+        let prev = Shell32CHost.icon_previews(st.file, st.first, end - st.first)
+        for i in 0u64..min64(prev.len(), PK_PAGE) { handles[i] = prev[i] }
+        for i in PK_PAGE..prev.len() {
+            if prev[i] != 0u64 { Shell32CHost.destroy_icon(prev[i]) }
+        }
+    }
+    pk_set_image(hwnd, PK_SELECTED, 0u64)
+    st.selection = .None
+    for i in 0u64..PK_PAGE {
+        let id = PK_CHOOSE + i.to_i32()
+        let h = handles[i]
+        pk_set_image(hwnd, PK_PREVIEW + i.to_i32(), h)
+        pk_enable(hwnd, id, h != 0u64)
+        Shell32CHost.set_dlg_item_text_w(hwnd, id, if h == 0u64 { "" } else { format_u64(st.first + i) })
+    }
+    let old = st.icons
+    st.icons = handles
+    for i in 0u64..PK_PAGE {
+        if old[i] != 0u64 { Shell32CHost.destroy_icon(old[i]) }
+    }
+    pk_enable(hwnd, PK_PREVIOUS, st.first > 0u64)
+    pk_enable(hwnd, PK_NEXT, end < st.count)
+    pk_enable(hwnd, PK_SHOW, st.count > 0u64)
+    let range = if st.count == 0u64 {
+        "No icons"
+    } else {
+        "Icons ${format_u64(st.first)}–${format_u64(end - 1u64)} of ${format_u64(st.count)}"
+    }
+    Shell32CHost.set_dlg_item_text_w(hwnd, PK_RANGE, range)
+    let sel: Option<u64> = .None
+    let n = choice
+    while n < end {
+        if st.icons[n - st.first] != 0u64 {
+            sel = .Some(n)
+            break
+        }
+        n += 1u64
+    }
+    if sel.is_none() {
+        let m = st.first
+        while m < choice && m < end {
+            if st.icons[m - st.first] != 0u64 {
+                sel = .Some(m)
+                break
+            }
+            m += 1u64
+        }
+    }
+    if sel is .Some(idx) {
+        let _ = pk_choose(mut st, hwnd, idx)
+    } else {
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_INDEX, "")
+        Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "No readable icons here. Try a different file or page.")
+        pk_enable(hwnd, IDOK, false)
+    }
+}
+
+priv fn pk_load(mut st: PickerState, hwnd: u64, initial: i32) needs { Shell32CHost } {
+    st.file = pk_field(hwnd, PK_FILE, PK_MAX_UNITS) ?? ""
+    st.count = 0u64
+    if !st.file.is_empty() {
+        let (total, _, _) = Shell32CHost.private_extract_icons_w(st.file, 0i32, 0i32, 0i32, false, false, 0u32, 0u32)
+        if total <= 0x7FFF_FFFFu32 { st.count = total.to_u64() }
+    }
+    let choice = if initial < 0i32 {
+        (Shell32CHost.icon_group_index(st.file, initial) ?? 0u32).to_u64()
+    } else if initial.to_u64() >= st.count {
+        0u64
+    } else {
+        initial.to_u64()
+    }
+    pk_show_page(mut st, hwnd, choice)
+}
+
+priv fn pk_usable(hwnd: u64, id: i32, require_native: bool) -> bool needs { Shell32CHost } {
+    let child = Shell32CHost.get_dlg_item(hwnd, id)
+    if child == 0u64 { return false }
+    if !require_native { return true }
+    match Shell32CHost.window_info(child) {
+        .Some(w) => w.native_control
+        .None => false
+    }
+}
+
+priv fn pk_command(mut st: PickerState, hwnd: u64, id: i32) -> bool needs { Shell32CHost } {
+    if id == IDCANCEL {
+        st.result = .None
+        Shell32CHost.end_dialog(hwnd, 0i64)
+        return true
+    }
+    let cur_file = pk_field(hwnd, PK_FILE, PK_MAX_UNITS) ?? ""
+    if id == PK_LOAD || cur_file != st.file {
+        pk_load(mut st, hwnd, 0i32)
+        return true
+    }
+    if id == PK_PREVIOUS {
+        if st.first > 0u64 { pk_show_page(mut st, hwnd, st.first - PK_PAGE) }
+        return true
+    }
+    if id == PK_NEXT {
+        if st.first + PK_PAGE < st.count { pk_show_page(mut st, hwnd, st.first + PK_PAGE) }
+        return true
+    }
+    if id == PK_SHOW || id == IDOK {
+        let idx_opt: Option<u64> = match pk_field(hwnd, PK_INDEX, 11u64) {
+            .Some(s) => parse_u64_strict(s)
+            .None => .None
+        }
+        let .Some(idx) = idx_opt else {
+            Shell32CHost.set_dlg_item_text_w(hwnd, PK_STATUS, "Enter a valid icon index.")
+            return true
+        }
+        if pk_choose(mut st, hwnd, idx) && id == IDOK {
+            st.result = .Some((st.file.clone(), idx.to_i32()))
+            Shell32CHost.end_dialog(hwnd, 1i64)
+        }
+        return true
+    }
+    if id >= PK_CHOOSE && id < PK_CHOOSE + PK_PAGE.to_i32() {
+        let _ = pk_choose(mut st, hwnd, st.first + (id - PK_CHOOSE).to_u64())
+        return true
+    }
+    if id >= PK_PREVIEW && id < PK_PREVIEW + PK_PAGE.to_i32() {
+        let _ = pk_choose(mut st, hwnd, st.first + (id - PK_PREVIEW).to_u64())
+        return true
+    }
+    false
+}
+
+priv fn take_picker_by_index(mut state: Shell32CState, target_idx: u64) -> Option<PickerState> {
+    if target_idx >= state.active_pickers.len() { return .None }
+    let old = std.mem.take(mut state.active_pickers)
+    let out: Option<PickerState> = .None
+    let rev: Vec<PickerState> = Vec.with_capacity(old.len() - 1u64)
+    while !old.is_empty() {
+        let cur_idx = old.len() - 1u64
+        let .Ok(p) = (try old.pop()) else { break }
+        if cur_idx == target_idx { out = .Some(move p) } else { rev.push(move p) }
+    }
+    let rest: Vec<PickerState> = Vec.with_capacity(rev.len())
+    while !rev.is_empty() {
+        let .Ok(p) = (try rev.pop()) else { break }
+        rest.push(move p)
+    }
+    state.active_pickers = move rest
+    move out
+}
+
+pub fn picker_dialog_proc(
+    mut state: Shell32CState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    if hwnd == 0u64 || (msg != WM_INITDIALOG && msg != WM_COMMAND && msg != WM_CLOSE) { return 0i64 }
+    let found_idx: Option<u64> = .None
+    if msg == WM_INITDIALOG {
+        if lp <= 0i64 || state.active_pickers.is_empty() { return 0i64 }
+        let last = state.active_pickers.len() - 1u64
+        if state.active_pickers[last].token == lp.cast_unsigned() && state.active_pickers[last].hwnd == 0u64 {
+            found_idx = .Some(last)
+        }
+    } else {
+        let i = state.active_pickers.len()
+        while i > 0u64 {
+            i -= 1u64
+            if state.active_pickers[i].hwnd == hwnd {
+                found_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = found_idx else { return 0i64 }
+    if state.active_pickers[idx].busy { return 1i64 }
+    let .Some(st) = take_picker_by_index(mut state, idx) else { return 0i64 }
+    if msg == WM_INITDIALOG { st.hwnd = hwnd }
+    st.busy = true
+    let handled = if msg == WM_INITDIALOG {
+        let fixed: [i32; 9] = [PK_FILE, PK_LOAD, PK_PREVIOUS, PK_NEXT, PK_SELECTED, PK_INDEX, PK_SHOW, IDOK, IDCANCEL]
+        let ok = for fi in 0u64..9u64 {
+            if !pk_usable(hwnd, fixed[fi], st.require_native) { break false }
+        } else { true }
+        if ok {
+            for pi in 0u64..PK_PAGE {
+                if !pk_usable(hwnd, PK_PREVIEW + pi.to_i32(), st.require_native)
+                    || !pk_usable(hwnd, PK_CHOOSE + pi.to_i32(), st.require_native) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if !ok {
+            set_last_error(ERR_NOT_SUPPORTED)
+            Shell32CHost.end_dialog(hwnd, 0i64)
+        } else {
+            let _ = Shell32CHost.send_message_w(Shell32CHost.get_dlg_item(hwnd, PK_FILE), EM_LIMITTEXT, PK_MAX_UNITS - 1u64, 0u64)
+            let _ = Shell32CHost.send_message_w(Shell32CHost.get_dlg_item(hwnd, PK_INDEX), EM_LIMITTEXT, 10u64, 0u64)
+            Shell32CHost.set_dlg_item_text_w(hwnd, PK_FILE, st.file)
+            pk_load(mut st, hwnd, st.initial)
+        }
+        true
+    } else if msg == WM_CLOSE {
+        pk_command(mut st, hwnd, IDCANCEL)
+    } else if ((wp >> 16u64) & 0xFFFFu64).to_u32() == BN_CLICKED {
+        pk_command(mut st, hwnd, (wp & 0xFFFFu64).to_i32())
+    } else {
+        false
+    }
+    st.busy = false
+    state.active_pickers.push(move st)
+    if handled { 1i64 } else { 0i64 }
+}
+
+/// `#62` `PickIconDlg`.
+pub fn pick_icon_dlg(
+    mut state: Shell32CState,
+    owner: u64,
+    path_va: u64,
+    cap_in: u32,
+    index_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost } {
+    let capacity = min64(cap_in.to_u64(), PK_MAX_UNITS)
+    let .Some(file) = read_icon_path(path_va, true, capacity) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if !icon_accessible(path_va, 1u64, 2u64, true)
+        || !optional_icon_out(index_va, 4u64)
+        || (index_va != 0u64 && !icon_accessible(index_va, 1u64, 4u64, false)) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if !valid_owner_hwnd(owner) { return 0i32 }
+    if !Shell32CHost.is_macos_active() || Shell32CHost.is_main_thread() || Shell32CHost.is_single_surface_mode() {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0i32
+    }
+    if file.is_empty() { file = SHELL_DLL_PATH.clone() }
+    let initial = if index_va == 0u64 { 0i32 } else { rd_i32(index_va) ?? 0i32 }
+    let token = state.next_picker_token
+    state.next_picker_token += 1u64
+    state.active_pickers.push(PickerState {
+        token
+        hwnd: 0u64
+        file: move file
+        first: 0u64
+        count: 0u64
+        icons: [0u64; 12]
+        selection: .None
+        result: .None
+        initial
+        capacity
+        require_native: true
+        busy: false
+    })
+    let layout = picker_template()
+    let status = Shell32CHost.dialog_box_indirect_w(layout, owner, vtable_token(CB_PICKER_PROC), token.cast_signed())
+    let result: Option<(str, i32)> = .None
+    let pos: Option<u64> = .None
+    for i in 0u64..state.active_pickers.len() {
+        if state.active_pickers[i].token == token {
+            pos = .Some(i)
+            break
+        }
+    }
+    if pos is .Some(pi) {
+        if take_picker_by_index(mut state, pi) is .Some(st) {
+            result = move st.result
+            for i in 0u64..PK_PAGE {
+                if st.icons[i] != 0u64 { Shell32CHost.destroy_icon(st.icons[i]) }
+            }
+        }
+    }
+    if status != 1i64 { return 0i32 }
+    let .Some((out_file, ordinal)) = result else { return 0i32 }
+    let bytes = icon_path_bytes(out_file, true)
+    if ranges_overlap(path_va, bytes, index_va, 4u64)
+        || !optional_icon_out(index_va, 4u64)
+        || !write_icon_path(path_va, true, capacity, out_file) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if index_va != 0u64 { let _ = wr_i32(index_va, ordinal) }
+    1i32
+}
