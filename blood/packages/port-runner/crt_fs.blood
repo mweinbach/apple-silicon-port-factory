@@ -114,7 +114,7 @@ priv fn new_crt_file_table() -> CrtFileTable {
 /// Unmap all lazily allocated `_iobuf` slabs and scratch pages during runner teardown.
 /// Open `kernel32` file handles are released by `NtdllState.destroy()` immediately after.
 priv fn destroy_crt_files(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         for slab in tbl.iob_slabs {
             if slab.0 != 0u64 && slab.1 != 0u64 {
                 let _ = (try port_guest_mem.vm_free(slab.0, slab.1)).is_ok()
@@ -199,9 +199,9 @@ priv fn last_win32_errno() -> i32 needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn set_runner_errno(h: RunnerHandle, code: i32) needs { port_guest_mem.GuestMemSys } {
-    if take_slot_mt(h, SLOT_CRT, h.crt) is .Some(crt) {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let _ = win32_crt.crt_set_errno(mut crt, code)
-        put_slot_mt(h, SLOT_CRT, h.crt, move crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     }
 }
 
@@ -243,7 +243,7 @@ priv fn is_managed_stream(h: RunnerHandle, stream_va: u64) -> bool {
     if stream_va == 0u64 {
         return false
     }
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         tbl.streams.contains(stream_va)
     }
 }
@@ -362,7 +362,7 @@ priv fn open_fd_internal(
 ) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
     let access: u32 = (if readable { W32_GENERIC_READ } else { 0u32 })
         | (if writable { W32_GENERIC_WRITE } else { 0u32 })
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 {
             return (-1i32, win32_crt.ENOMEM)
@@ -370,9 +370,9 @@ priv fn open_fd_internal(
         if !stage_wstr(scratch + CRT_SCRATCH_P1, path) {
             return (-1i32, win32_crt.EINVAL)
         }
-        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i32, win32_crt.EIO) }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             return (-1i32, win32_crt.EIO)
         }
         let kh = win32_kernel32.create_file_w(
@@ -390,16 +390,16 @@ priv fn open_fd_internal(
         if kh != W32_INVALID_HANDLE && append {
             let _ = win32_kernel32.set_file_pointer_ex(mut k32, mut nt, kh, 0i64, scratch + CRT_SCRATCH_OUT, W32_FILE_END)
         }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         if kh == W32_INVALID_HANDLE {
             return (-1i32, err)
         }
         let fd = alloc_free_fd(tbl)
         if fd < 0i32 {
-            if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt2) {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt2) {
                 let _ = win32_kernel32.close_handle(mut nt2, kh)
-                put_slot_mt(h, SLOT_NT, h.nt, move nt2)
+                put_slot_with(h, SLOT_NT, move nt2) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             }
             return (-1i32, win32_crt.ENOMEM)
         }
@@ -412,7 +412,7 @@ priv fn open_fd_internal(
 }
 
 priv fn wrap_fd_as_stream(h: RunnerHandle, fd: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         if !tbl.fds.contains(fd) {
             return 0u64
         }
@@ -446,10 +446,10 @@ priv fn close_fd_locked(
         tbl.opens.insert(oid, next)
         return (0i32, 0i32)
     }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return (-1i32, win32_crt.EIO) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
     let ok = win32_kernel32.close_handle(mut nt, of.k32_handle)
     let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     if ok == 0u32 { (-1i32, err) } else { (0i32, 0i32) }
 }
 
@@ -468,9 +468,9 @@ priv fn fd_read_locked(
     if !of.readable { return (-1i64, win32_crt.EBADF) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i64, win32_crt.EIO) }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return (-1i64, win32_crt.EIO)
     }
     let total: u64 = 0u64
@@ -489,8 +489,8 @@ priv fn fd_read_locked(
         total += got
         if got < chunk { break }
     }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if err != 0i32 && total == 0u64 { (-1i64, err) } else { (total.cast_signed(), 0i32) }
 }
 
@@ -523,9 +523,9 @@ priv fn fd_write_locked(
     if !of.writable { return (-1i64, win32_crt.EBADF) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i64, win32_crt.EIO) }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return (-1i64, win32_crt.EIO)
     }
     if of.append {
@@ -547,8 +547,8 @@ priv fn fd_write_locked(
         total += wrote
         if wrote < chunk { break }
     }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if err != 0i32 && total == 0u64 { (-1i64, err) } else { (total.cast_signed(), 0i32) }
 }
 
@@ -564,16 +564,16 @@ priv fn fd_seek_locked(
     let .Some(of) = tbl.opens.lookup(oid) else { return (-1i64, win32_crt.EBADF) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i64, win32_crt.EIO) }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return (-1i64, win32_crt.EIO)
     }
     port_guest_mem.GuestMemSys.wr_u64(scratch + CRT_SCRATCH_OUT, 0u64)
     let ok = win32_kernel32.set_file_pointer_ex(mut k32, mut nt, of.k32_handle, offset, scratch + CRT_SCRATCH_OUT, origin)
     let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if ok == 0u32 {
         (-1i64, err)
     } else {
@@ -590,16 +590,16 @@ priv fn fd_size_locked(
     let .Some(of) = tbl.opens.lookup(oid) else { return (-1i64, win32_crt.EBADF) }
     let scratch = ensure_crt_scratch(mut tbl)
     if scratch == 0u64 { return (-1i64, win32_crt.ENOMEM) }
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i64, win32_crt.EIO) }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i64, win32_crt.EIO) }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return (-1i64, win32_crt.EIO)
     }
     port_guest_mem.GuestMemSys.wr_u64(scratch + CRT_SCRATCH_OUT, 0u64)
     let ok = win32_kernel32.get_file_size_ex(mut k32, nt, of.k32_handle, scratch + CRT_SCRATCH_OUT)
     let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if ok == 0u32 {
         (-1i64, err)
     } else {
@@ -613,7 +613,7 @@ priv fn stream_write_host_bytes(
     data: [u8],
 ) -> (bool, i32) needs { RunnerHostServices, RunnerBaseLayers } {
     if data.is_empty() { return (true, 0i32) }
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         let .Some(st) = tbl.streams.lookup(stream_va) else { return (false, win32_crt.EBADF) }
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return (false, win32_crt.ENOMEM) }
@@ -651,7 +651,7 @@ priv fn do_fopen(
     if fd < 0i32 { return (0u64, err) }
     let fp = wrap_fd_as_stream(h, fd)
     if fp == 0u64 {
-        let _ = std.sync.Shared.with_mutex(h.crt_files) { mut tbl => close_fd_locked(h, mut tbl, fd) }
+        let _ = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
         return (0u64, win32_crt.ENOMEM)
     }
     (fp, 0i32)
@@ -678,14 +678,14 @@ priv fn do_path_stat(
     if out_va == 0u64 { return (-1i32, win32_crt.EINVAL) }
     let .Some(path) = read_guest_path_str(path_va, enc) else { return (-1i32, win32_crt.EINVAL) }
     if path.is_empty() { return (-1i32, win32_crt.ENOENT) }
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
         if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return (-1i32, win32_crt.EIO) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
         let ok = win32_kernel32.get_file_attributes_ex_w(nt, scratch + CRT_SCRATCH_P1, 0u32, scratch + CRT_SCRATCH_OUT)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 { return (-1i32, err) }
         let b = scratch + CRT_SCRATCH_OUT
         let attrs = port_guest_mem.GuestMemSys.rd_u32(b + 0u64)
@@ -706,20 +706,20 @@ priv fn do_fd_stat(
     layout: StatLayout,
 ) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
     if out_va == 0u64 { return (-1i32, win32_crt.EINVAL) }
-    std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+    with_crt_files(h) { mut tbl =>
         let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF) }
         let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF) }
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
-        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return (-1i32, win32_crt.EIO) }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return (-1i32, win32_crt.EIO) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             return (-1i32, win32_crt.EIO)
         }
         let ok = win32_kernel32.get_file_information_by_handle(mut k32, nt, of.k32_handle, scratch + CRT_SCRATCH_OUT)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         if ok == 0u32 { return (-1i32, err) }
         let b = scratch + CRT_SCRATCH_OUT
         let attrs = port_guest_mem.GuestMemSys.rd_u32(b + 0u64)
@@ -802,14 +802,14 @@ priv fn try_dispatch_crt_fs(
 
     // Low-level FD operations.
     if id == win32_crt.EXP_CLOSE_FD {
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             close_fd_locked(h, mut tbl, args.i32(0u64))
         }
         if rc < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(rc))
     }
     if id == win32_crt.EXP_READ_FD {
-        let (n, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (n, err) = with_crt_files(h) { mut tbl =>
             fd_read_locked(h, mut tbl, args.i32(0u64), args.rdx, args.u32(2u64).to_u64())
         }
         if n < 0i64 {
@@ -819,7 +819,7 @@ priv fn try_dispatch_crt_fs(
         return .Some(rax_i32(n.to_i32()))
     }
     if id == win32_crt.EXP_WRITE_FD {
-        let (n, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (n, err) = with_crt_files(h) { mut tbl =>
             fd_write_locked(h, mut tbl, args.i32(0u64), args.rdx, args.u32(2u64).to_u64())
         }
         if n < 0i64 {
@@ -829,14 +829,14 @@ priv fn try_dispatch_crt_fs(
         return .Some(rax_i32(n.to_i32()))
     }
     if id == win32_crt.EXP_LSEEKI64 {
-        let (pos, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (pos, err) = with_crt_files(h) { mut tbl =>
             fd_seek_locked(h, mut tbl, args.i32(0u64), args.rdx.cast_signed(), args.u32(2u64))
         }
         if pos < 0i64 { set_runner_errno(h, err) }
         return .Some(pos.cast_unsigned())
     }
     if id == win32_crt.EXP_LSEEK {
-        let (pos, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (pos, err) = with_crt_files(h) { mut tbl =>
             fd_seek_locked(h, mut tbl, args.i32(0u64), args.i32(1u64).to_i64(), args.u32(2u64))
         }
         if pos < 0i64 {
@@ -846,7 +846,7 @@ priv fn try_dispatch_crt_fs(
         return .Some(rax_i32(pos.to_i32()))
     }
     if id == win32_crt.EXP_FILELENGTHI64 {
-        let (sz, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (sz, err) = with_crt_files(h) { mut tbl =>
             fd_size_locked(h, mut tbl, args.i32(0u64))
         }
         if sz < 0i64 { set_runner_errno(h, err) }
@@ -854,7 +854,7 @@ priv fn try_dispatch_crt_fs(
     }
     if id == win32_crt.EXP_GET_OSFHANDLE {
         let fd = args.i32(0u64)
-        let kh = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let kh = with_crt_files(h) { mut tbl =>
             let .Some(oid) = tbl.fds.lookup(fd) else { return W32_INVALID_HANDLE }
             let .Some(of) = tbl.opens.lookup(oid) else { return W32_INVALID_HANDLE }
             of.k32_handle
@@ -864,7 +864,7 @@ priv fn try_dispatch_crt_fs(
     }
     if id == win32_crt.EXP_COMMIT_FD {
         let fd = args.i32(0u64)
-        let ok = (fd >= 0i32 && fd <= 2i32) || std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let ok = (fd >= 0i32 && fd <= 2i32) || with_crt_files(h) { mut tbl =>
             tbl.fds.contains(fd)
         }
         if !ok {
@@ -875,7 +875,7 @@ priv fn try_dispatch_crt_fs(
     }
     if id == win32_crt.EXP_EOF_FD {
         let fd = args.i32(0u64)
-        let (res, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (res, err) = with_crt_files(h) { mut tbl =>
             let (pos, e1) = fd_seek_locked(h, mut tbl, fd, 0i64, W32_FILE_CURRENT)
             if pos < 0i64 { return (-1i32, e1) }
             let (sz, e2) = fd_size_locked(h, mut tbl, fd)
@@ -887,7 +887,7 @@ priv fn try_dispatch_crt_fs(
     }
     if id == win32_crt.EXP_DUP {
         let fd = args.i32(0u64)
-        let (nfd, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (nfd, err) = with_crt_files(h) { mut tbl =>
             let .Some(oid) = tbl.fds.lookup(fd) else { return (-1i32, win32_crt.EBADF) }
             let .Some(of) = tbl.opens.lookup(oid) else { return (-1i32, win32_crt.EBADF) }
             let dst = alloc_free_fd(tbl)
@@ -904,7 +904,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_DUP2 {
         let src = args.i32(0u64)
         let dst = args.i32(1u64)
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             if dst < 0i32 || dst >= CRT_MAX_FD_DUP2 { return (-1i32, win32_crt.EBADF) }
             let .Some(oid) = tbl.fds.lookup(src) else { return (-1i32, win32_crt.EBADF) }
             if src == dst { return (0i32, 0i32) }
@@ -959,14 +959,14 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
-            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return (-1i32, win32_crt.EIO) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
             let attrs = win32_kernel32.get_file_attributes_w(nt, scratch + CRT_SCRATCH_P1)
             let e = if attrs == W32_INVALID_ATTRS { last_win32_errno() } else { 0i32 }
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if attrs == W32_INVALID_ATTRS { return (-1i32, e) }
             if (mode & 2i32) != 0i32 && (attrs & W32_ATTR_READONLY) != 0u32 && (attrs & W32_ATTR_DIRECTORY) == 0u32 {
                 return (-1i32, win32_crt.EACCES)
@@ -977,13 +977,13 @@ priv fn try_dispatch_crt_fs(
         return .Some(rax_i32(rc))
     }
     if id == win32_crt.EXP_WCHDIR {
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
         }
         let ok = win32_kernel32.set_current_directory_w(mut nt, args.rcx)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 {
             set_runner_errno(h, err)
             return .Some(rax_i32(-1i32))
@@ -993,12 +993,12 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_WGETCWD {
         let buf = args.rcx
         let maxlen = args.i32(1u64)
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(0u64)
         }
         let need = win32_kernel32.get_current_directory_w(nt, 0u32, 0u64)
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if need == 0u32 {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(0u64)
@@ -1028,12 +1028,12 @@ priv fn try_dispatch_crt_fs(
             }
             cap_u = maxlen.to_u64()
         }
-        let .Some(nt2) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        let .Some(nt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(0u64)
         }
         let wrote = win32_kernel32.get_current_directory_w(nt2, cap_u.to_u32(), dst)
-        put_slot_mt(h, SLOT_NT, h.nt, move nt2)
+        put_slot_with(h, SLOT_NT, move nt2) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if wrote == 0u32 || wrote.to_u64() >= cap_u {
             set_runner_errno(h, win32_crt.ERANGE)
             return .Some(0u64)
@@ -1041,13 +1041,13 @@ priv fn try_dispatch_crt_fs(
         return .Some(dst)
     }
     if id == win32_crt.EXP_WMKDIR {
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
         }
         let ok = win32_kernel32.create_directory_w(nt, args.rcx, 0u64)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 {
             set_runner_errno(h, err)
             return .Some(rax_i32(-1i32))
@@ -1055,13 +1055,13 @@ priv fn try_dispatch_crt_fs(
         return .Some(0u64)
     }
     if id == win32_crt.EXP_WRMDIR {
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
         }
         let ok = win32_kernel32.remove_directory_w(nt, args.rcx)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 {
             set_runner_errno(h, err)
             return .Some(rax_i32(-1i32))
@@ -1074,14 +1074,14 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
-            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return (-1i32, win32_crt.EIO) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
             let ok = win32_kernel32.delete_file_w(nt, scratch + CRT_SCRATCH_P1)
             let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
         }
         if rc < 0i32 { set_runner_errno(h, err) }
@@ -1097,16 +1097,16 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, src) || !stage_wstr(scratch + CRT_SCRATCH_P2, dst) {
                 return (-1i32, win32_crt.EINVAL)
             }
-            let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return (-1i32, win32_crt.EIO) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
             let ok = win32_kernel32.move_file_ex_w(nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, 0u32)
             let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
         }
         if rc < 0i32 { set_runner_errno(h, err) }
@@ -1117,7 +1117,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FCLOSE {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.remove(fp) else { return (-1i32, win32_crt.EBADF) }
             tbl.free_iobs.push(fp)
             close_fd_locked(h, mut tbl, st.fd)
@@ -1128,7 +1128,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FILENO {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let fd = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let fd = with_crt_files(h) { mut tbl =>
             match tbl.streams.lookup(fp) {
                 .Some(st) => st.fd
                 .None => -1i32
@@ -1139,7 +1139,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FEOF {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let v = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let v = with_crt_files(h) { mut tbl =>
             match tbl.streams.lookup(fp) {
                 .Some(st) => if st.eof { 1u64 } else { 0u64 }
                 .None => 0u64
@@ -1150,7 +1150,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FERROR {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let v = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let v = with_crt_files(h) { mut tbl =>
             match tbl.streams.lookup(fp) {
                 .Some(st) => if st.err { 1u64 } else { 0u64 }
                 .None => 0u64
@@ -1161,7 +1161,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_CLEARERR {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
                 let ns = st
                 ns.eof = false
@@ -1193,7 +1193,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(0u64)
         }
-        let (items, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (items, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (0u64, win32_crt.EBADF) }
             let got: u64 = 0u64
             let dst = ptr
@@ -1243,7 +1243,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(0u64)
         }
-        let (items, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (items, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (0u64, win32_crt.EBADF) }
             let (n, e) = fd_write_locked(h, mut tbl, st.fd, ptr, total)
             if n < 0i64 || n.cast_unsigned() < total {
@@ -1261,7 +1261,7 @@ priv fn try_dispatch_crt_fs(
         if !is_managed_stream(h, fp) { return .None }
         let off = if id == win32_crt.EXP_FSEEKI64 { args.rdx.cast_signed() } else { args.i32(1u64).to_i64() }
         let origin = args.u32(2u64)
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i32, win32_crt.EBADF) }
             let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, off, origin)
             if pos < 0i64 { return (-1i32, e) }
@@ -1278,7 +1278,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_REWIND {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
                 let _ = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_BEGIN)
                 let ns = st
@@ -1294,7 +1294,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FTELL || id == win32_crt.EXP_FTELLI64 {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let (pos, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (pos, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
@@ -1315,7 +1315,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (pos, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (pos, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
@@ -1337,7 +1337,7 @@ priv fn try_dispatch_crt_fs(
             return .Some(rax_i32(-1i32))
         }
         let target = port_guest_mem.GuestMemSys.rd_u64(pos_va).cast_signed()
-        let (rc, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (rc, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i32, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, target, W32_FILE_BEGIN)
             if p < 0i64 { return (-1i32, e) }
@@ -1354,7 +1354,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FGETC || id == win32_crt.EXP_GETC {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let ch = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let ch = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return -1i32 }
             if st.unget >= 0i32 {
                 let c = st.unget
@@ -1382,7 +1382,7 @@ priv fn try_dispatch_crt_fs(
         if !is_managed_stream(h, fp) { return .None }
         if ch < 0i32 { return .Some(rax_i32(-1i32)) }
         let b = ch & 0xFFi32
-        std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
                 let ns = st
                 ns.unget = b
@@ -1395,7 +1395,7 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_FGETWC {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let wc = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let wc = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return W32_WEOF }
             if st.unget_w >= 0i32 {
                 let c = (st.unget_w & 0xFFFFi32).cast_unsigned()
@@ -1422,7 +1422,7 @@ priv fn try_dispatch_crt_fs(
         let fp = args.rdx
         if !is_managed_stream(h, fp) { return .None }
         if wc == 0xFFFFu16 { return .Some(W32_WEOF.to_u64()) }
-        std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
                 let ns = st
                 ns.unget_w = wc.to_i32()
@@ -1454,7 +1454,7 @@ priv fn try_dispatch_crt_fs(
         }
         let len = win32_crt.crt_strlen(s_va)
         if len == 0u64 { return .Some(0u64) }
-        let (n, err) = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let (n, err) = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             fd_write_locked(h, mut tbl, st.fd, s_va, len)
         }
@@ -1471,7 +1471,7 @@ priv fn try_dispatch_crt_fs(
         if !is_managed_stream(h, fp) { return .None }
         if buf == 0u64 || n_cap <= 0i32 { return .Some(0u64) }
         let max_ch = (n_cap - 1i32).to_u64()
-        let ok = std.sync.Shared.with_mutex(h.crt_files) { mut tbl =>
+        let ok = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return false }
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return false }
@@ -1525,9 +1525,9 @@ priv fn try_dispatch_crt_fs(
         } else {
             win32_crt.PrintfArgs.from_va_list(args.arg(4u64))
         }
-        let .Some(crt) = take_slot_mt(h, SLOT_CRT, h.crt) else { return .Some(rax_i32(-1i32)) }
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .Some(rax_i32(-1i32)) }
         let rendered_opt = win32_crt.format_printf_for_host(mut crt, fmt_va, mut cur, opts)
-        put_slot_mt(h, SLOT_CRT, h.crt, move crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         let .Some(rendered) = rendered_opt else { return .Some(rax_i32(-1i32)) }
         let (ok, err) = stream_write_host_bytes(h, fp, rendered.view_of())
         if !ok {
@@ -1539,9 +1539,9 @@ priv fn try_dispatch_crt_fs(
     if id == win32_crt.EXP_STDIO_COMMON_VFWPRINTF {
         let fp = args.rdx
         if !is_managed_stream(h, fp) { return .None }
-        let .Some(crt) = take_slot_mt(h, SLOT_CRT, h.crt) else { return .Some(rax_i32(-1i32)) }
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .Some(rax_i32(-1i32)) }
         let rendered_opt = win32_crt.format_wprintf_bytes(mut crt, args.r8, args.arg(4u64), args.rcx)
-        put_slot_mt(h, SLOT_CRT, h.crt, move crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         let .Some(rendered) = rendered_opt else { return .Some(rax_i32(-1i32)) }
         let (ok, err) = stream_write_host_bytes(h, fp, rendered.view_of())
         if !ok {

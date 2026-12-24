@@ -19,12 +19,18 @@ priv const STILL_ACTIVE_U32: u32 = 259u32
 priv const ERROR_TIMEOUT_U32: u32 = 1460u32
 priv const CV_LOCKMODE_SHARED: u32 = 1u32
 priv const WAIT_SLICE_MS: u32 = 25u32
-priv const WAIT_FALLBACK_INIT_NS: u64 = 1_000_000u64
-priv const WAIT_FALLBACK_MAX_NS: u64 = 4_000_000u64
+priv const WAIT_FALLBACK_INIT_NS: u64 = 15_000_000u64
+priv const WAIT_FALLBACK_MAX_NS: u64 = 15_000_000u64
 priv const WAIT_POLL_INIT_NS: u64 = 100_000u64
 priv const WAIT_POLL_MAX_NS: u64 = 500_000u64
-priv const SLOT_WAIT_INIT_NS: u64 = 100_000u64
-priv const SLOT_WAIT_MAX_NS: u64 = 2_000_000u64
+priv const SLOT_WAIT_INIT_NS: u64 = 15_000_000u64
+priv const SLOT_WAIT_MAX_NS: u64 = 15_000_000u64
+priv const WAKE_BUCKET_COUNT: u64 = 256u64
+priv const WAKE_BUCKET_MASK: u64 = 255u64
+priv const WAKE_FALLBACK_NS: u64 = 15_000_000u64
+priv const WAKE_FREE_CAP: u64 = 16u64
+priv const FAST_LEAF_K32_COUNT: u64 = 19u64
+priv const FAST_LEAF_CRT_COUNT: u64 = 61u64
 
 priv const SLOT_COUNT: u64 = 9u64
 priv const SLOT_NT: u64 = 0u64
@@ -92,24 +98,53 @@ priv fn sleep_brief_ns(ns: u64) {
     wf.close()
 }
 
-/// Lock-free atomic state shared across all `RunnerHandle` clones so hot wait,
-/// slot ownership, exit, WSA-event, and per-burst CPU-count reads never lock `h.meta`.
+/// Lock-free atomic and immutable state shared inline inside `RunnerInner` so hot
+/// burst, host-call, wait, slot ownership, exit, WSA-event, and fast-leaf paths
+/// never lock `meta`.
 priv struct RunnerAtomics {
     slot_owners: [std.sync.Atomic<u64>; 9]
     slot_gen: [std.sync.Atomic<u64>; 9]
-    slot_waiters: [std.sync.Atomic<u64>; 9]
     destroying: std.sync.Atomic<u64>
     process_exiting: std.sync.Atomic<u64>
     wsa_events_count: std.sync.Atomic<u64>
     steps_used: std.sync.Atomic<u64>
-    sync_seq: std.sync.Atomic<u64>
-    sync_waiters: std.sync.Atomic<u64>
+    host_calls: std.sync.Atomic<u64>
+    pending_stop_flag: std.sync.Atomic<u32>
+    trace_gpu: std.sync.Atomic<u32>
+    verbose: std.sync.Atomic<u32>
+    jit_enabled: std.sync.Atomic<u32>
+    aot_only: std.sync.Atomic<u32>
+    fast_thunks_enabled: std.sync.Atomic<u32>
+    static_fast_thunk_code_base: std.sync.Atomic<u64>
+    kuser_last_refresh_ns: std.sync.Atomic<u64>
+    hooks_len: std.sync.Atomic<u64>
+    leaf_k32_len: std.sync.Atomic<u64>
+    leaf_crt_len: std.sync.Atomic<u64>
+    d3d12_thunks_len: std.sync.Atomic<u64>
+    fast_thunk_entries_len: std.sync.Atomic<u64>
+    thunk_gen: std.sync.Atomic<u64>
+    vfs_gen: std.sync.Atomic<u64>
+    hook_buf_va: std.sync.Atomic<u64>
+    hook_buf_len: std.sync.Atomic<u64>
+    hook_dirty: std.sync.Atomic<u32>
+    gpu_exec_lists: std.sync.Atomic<u64>
+    gpu_pso_ok: std.sync.Atomic<u64>
+    gpu_pso_err: std.sync.Atomic<u64>
+    gpu_presents: std.sync.Atomic<u64>
+    sync_multi_waiters: std.sync.Atomic<u32>
     wait_scratch_va: std.sync.Atomic<u64>
+    fast_k32_counts: [[std.sync.Atomic<u64>; 8]; 3]
+    fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 8]
     cpu_count: u32
     interp_loops: bool
     max_steps: u64
     has_deadline: bool
     deadline_ns: u64
+    burst_steps: u64
+    boot_ns: u64
+    kuser_va: u64
+    kuser_is_direct: bool
+    guest_pid: std.sync.Atomic<u32>
 }
 
 priv fn new_atomic_u64_9() -> [std.sync.Atomic<u64>; 9] {
@@ -126,124 +161,463 @@ priv fn new_atomic_u64_9() -> [std.sync.Atomic<u64>; 9] {
     ]
 }
 
+priv fn new_atomic_u64_8() -> [std.sync.Atomic<u64>; 8] {
+    [
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+    ]
+}
+
+priv fn new_atomic_u64_24() -> [[std.sync.Atomic<u64>; 8]; 3] {
+    [new_atomic_u64_8(), new_atomic_u64_8(), new_atomic_u64_8()]
+}
+
+priv fn new_atomic_u64_64() -> [[std.sync.Atomic<u64>; 8]; 8] {
+    [
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+        new_atomic_u64_8(),
+    ]
+}
+
+priv fn bool_to_u32(b: bool) -> u32 {
+    if b { 1u32 } else { 0u32 }
+}
+
 priv fn new_runner_atomics(
     cpu_count: u32,
     interp_loops: bool,
     limits: RunLimits,
-) -> std.sync.Shared<RunnerAtomics> {
+    meta: SharedMeta,
+) -> RunnerAtomics {
     let (has_dl, dl_ns): (bool, u64) = match limits.deadline_ns {
         .Some(v) => (true, v)
         .None => (false, 0u64)
     }
-    std.sync.Shared.new(RunnerAtomics {
+    RunnerAtomics {
         slot_owners: new_atomic_u64_9()
         slot_gen: new_atomic_u64_9()
-        slot_waiters: new_atomic_u64_9()
         destroying: std.sync.Atomic.new(0u64)
         process_exiting: std.sync.Atomic.new(0u64)
         wsa_events_count: std.sync.Atomic.new(0u64)
         steps_used: std.sync.Atomic.new(limits.steps_used)
-        sync_seq: std.sync.Atomic.new(0u64)
-        sync_waiters: std.sync.Atomic.new(0u64)
+        host_calls: std.sync.Atomic.new(meta.host_calls)
+        pending_stop_flag: std.sync.Atomic.new(0u32)
+        trace_gpu: std.sync.Atomic.new(bool_to_u32(meta.trace_gpu))
+        verbose: std.sync.Atomic.new(bool_to_u32(meta.verbose))
+        jit_enabled: std.sync.Atomic.new(bool_to_u32(meta.jit_enabled))
+        aot_only: std.sync.Atomic.new(bool_to_u32(meta.aot_only))
+        fast_thunks_enabled: std.sync.Atomic.new(bool_to_u32(meta.fast_thunks_enabled))
+        static_fast_thunk_code_base: std.sync.Atomic.new(meta.static_fast_thunk_code_base)
+        kuser_last_refresh_ns: std.sync.Atomic.new(meta.kuser_last_refresh_ns)
+        hooks_len: std.sync.Atomic.new(meta.hook_vas.len())
+        leaf_k32_len: std.sync.Atomic.new(meta.leaf_k32_thunks.len())
+        leaf_crt_len: std.sync.Atomic.new(meta.leaf_crt_thunks.len())
+        d3d12_thunks_len: std.sync.Atomic.new(meta.d3d12_thunks.len())
+        fast_thunk_entries_len: std.sync.Atomic.new(meta.fast_thunk_entries.len())
+        thunk_gen: std.sync.Atomic.new(1u64)
+        vfs_gen: std.sync.Atomic.new(1u64)
+        hook_buf_va: std.sync.Atomic.new(meta.hook_buf_va)
+        hook_buf_len: std.sync.Atomic.new(meta.hook_buf_len)
+        hook_dirty: std.sync.Atomic.new(bool_to_u32(meta.hook_dirty))
+        gpu_exec_lists: std.sync.Atomic.new(meta.gpu_exec_lists)
+        gpu_pso_ok: std.sync.Atomic.new(meta.gpu_pso_ok)
+        gpu_pso_err: std.sync.Atomic.new(meta.gpu_pso_err)
+        gpu_presents: std.sync.Atomic.new(meta.gpu_presents)
+        sync_multi_waiters: std.sync.Atomic.new(0u32)
         wait_scratch_va: std.sync.Atomic.new(0u64)
+        fast_k32_counts: new_atomic_u64_24()
+        fast_crt_counts: new_atomic_u64_64()
         cpu_count
         interp_loops
         max_steps: limits.max_steps
         has_deadline: has_dl
         deadline_ns: dl_ns
-    })
-}
-
-/// Per-slot epoch `WaitFlag` cells (strict leaf locks: never nest any other mutex
-/// while holding one of these cells).
-priv linear struct SlotWakes {
-    w0: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w1: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w2: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w3: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w4: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w5: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w6: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w7: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-    w8: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
-}
-
-priv fn new_wake_cell() -> std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>> {
-    let empty: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
-    std.sync.Shared.new_mutex(move empty)
-}
-
-priv fn close_wait_flag_shared(move f: std.sync.Shared<std.sync.WaitFlag>) {
-    std.sync.Shared.release_with(move f) { move wf => wf.close() }
-}
-
-priv fn close_wait_flag_opt(move opt: Option<std.sync.Shared<std.sync.WaitFlag>>) {
-    match move opt {
-        .Some(f) => close_wait_flag_shared(move f)
-        .None => {}
+        burst_steps: limits.burst_steps
+        boot_ns: meta.boot_ns
+        kuser_va: meta.kuser_va
+        kuser_is_direct: meta.kuser_is_direct
+        guest_pid: std.sync.Atomic.new(meta.guest_pid)
     }
 }
 
-priv fn close_wake_cell(
-    move cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
-) {
-    std.sync.Shared.release_mutex_with(move cell) { move opt => close_wait_flag_opt(move opt) }
+priv linear struct WakeWaiter {
+    id: u64
+    key: u64
+    sem: std.sync.Shared<std.sync.Semaphore>
 }
 
-priv fn new_slot_wakes() -> SlotWakes {
-    SlotWakes {
-        w0: new_wake_cell()
-        w1: new_wake_cell()
-        w2: new_wake_cell()
-        w3: new_wake_cell()
-        w4: new_wake_cell()
-        w5: new_wake_cell()
-        w6: new_wake_cell()
-        w7: new_wake_cell()
-        w8: new_wake_cell()
+priv linear struct WakeTicket {
+    id: u64
+    sem: std.sync.Shared<std.sync.Semaphore>
+}
+
+priv linear struct WakeBatch {
+    first: Option<std.sync.Shared<std.sync.Semaphore>>
+    rest: Vec<std.sync.Shared<std.sync.Semaphore>>
+}
+
+priv linear struct WakeBucketState {
+    next_id: u64
+    queue: Vec<WakeWaiter>
+    free: Vec<std.sync.Shared<std.sync.Semaphore>>
+}
+
+/// Reusable, allocation-free-on-notify epoch + waiter queue backed by pooled
+/// `std.sync.Semaphore`s. Strict leaf lock: never acquire another mutex or
+/// release a semaphore while holding `mu`.
+priv struct WakeBucket {
+    epoch: std.sync.Atomic<u64>
+    waiters: std.sync.Atomic<u32>
+    mu: std.sync.Mutex<WakeBucketState>
+}
+
+priv fn new_wake_bucket() -> WakeBucket {
+    WakeBucket {
+        epoch: std.sync.Atomic.new(0u64)
+        waiters: std.sync.Atomic.new(0u32)
+        mu: std.sync.Mutex.new(WakeBucketState {
+            next_id: 1u64
+            queue: Vec.new_linear()
+            free: Vec.new_linear()
+        })
     }
 }
 
-priv fn share_slot_wakes(sw: SlotWakes) -> SlotWakes {
-    SlotWakes {
-        w0: std.sync.Shared.share(sw.w0)
-        w1: std.sync.Shared.share(sw.w1)
-        w2: std.sync.Shared.share(sw.w2)
-        w3: std.sync.Shared.share(sw.w3)
-        w4: std.sync.Shared.share(sw.w4)
-        w5: std.sync.Shared.share(sw.w5)
-        w6: std.sync.Shared.share(sw.w6)
-        w7: std.sync.Shared.share(sw.w7)
-        w8: std.sync.Shared.share(sw.w8)
+priv fn close_wake_bucket(move b: WakeBucket) {
+    let WakeBucket { epoch: _, waiters: _, mu } = b
+    let st = std.sync.Mutex.into_inner(move mu)
+    let WakeBucketState { next_id: _, queue, free } = st
+    queue.drain_with { move w =>
+        let WakeWaiter { id: _, key: _, sem } = w
+        std.sync.Shared.release(move sem)
+    }
+    free.drain_with { move s => std.sync.Shared.release(move s) }
+}
+
+priv struct WakeBucket9 {
+    b0: WakeBucket, b1: WakeBucket, b2: WakeBucket
+    b3: WakeBucket, b4: WakeBucket, b5: WakeBucket
+    b6: WakeBucket, b7: WakeBucket, b8: WakeBucket
+}
+
+priv fn new_wake_bucket_9() -> WakeBucket9 {
+    WakeBucket9 {
+        b0: new_wake_bucket(), b1: new_wake_bucket(), b2: new_wake_bucket()
+        b3: new_wake_bucket(), b4: new_wake_bucket(), b5: new_wake_bucket()
+        b6: new_wake_bucket(), b7: new_wake_bucket(), b8: new_wake_bucket()
     }
 }
 
-priv fn close_slot_wakes(move sw: SlotWakes) {
-    let SlotWakes { w0, w1, w2, w3, w4, w5, w6, w7, w8 } = sw
-    close_wake_cell(move w8)
-    close_wake_cell(move w7)
-    close_wake_cell(move w6)
-    close_wake_cell(move w5)
-    close_wake_cell(move w4)
-    close_wake_cell(move w3)
-    close_wake_cell(move w2)
-    close_wake_cell(move w1)
-    close_wake_cell(move w0)
+priv fn close_wake_bucket_9(move v: WakeBucket9) {
+    let WakeBucket9 { b0, b1, b2, b3, b4, b5, b6, b7, b8 } = v
+    close_wake_bucket(move b0); close_wake_bucket(move b1); close_wake_bucket(move b2)
+    close_wake_bucket(move b3); close_wake_bucket(move b4); close_wake_bucket(move b5)
+    close_wake_bucket(move b6); close_wake_bucket(move b7); close_wake_bucket(move b8)
 }
 
-priv fn notify_wake_cell(
-    cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
-) {
-    let old = std.sync.Shared.with_mutex(cell) { mut slot =>
-        std.mem.replace(mut slot, .None)
+priv fn wake_bucket_9_get(v: view WakeBucket9, idx: u64) -> view WakeBucket {
+    match idx {
+        0u64 => v.b0, 1u64 => v.b1, 2u64 => v.b2
+        3u64 => v.b3, 4u64 => v.b4, 5u64 => v.b5
+        6u64 => v.b6, 7u64 => v.b7, _ => v.b8
     }
-    match move old {
-        .Some(f) => {
-            std.sync.Shared.with(f) { wf => wf.notify_all() }
-            close_wait_flag_shared(move f)
+}
+
+priv struct WakeBucket16 {
+    b0: WakeBucket, b1: WakeBucket, b2: WakeBucket, b3: WakeBucket
+    b4: WakeBucket, b5: WakeBucket, b6: WakeBucket, b7: WakeBucket
+    b8: WakeBucket, b9: WakeBucket, b10: WakeBucket, b11: WakeBucket
+    b12: WakeBucket, b13: WakeBucket, b14: WakeBucket, b15: WakeBucket
+}
+
+priv fn new_wake_bucket_16() -> WakeBucket16 {
+    WakeBucket16 {
+        b0: new_wake_bucket(), b1: new_wake_bucket(), b2: new_wake_bucket(), b3: new_wake_bucket()
+        b4: new_wake_bucket(), b5: new_wake_bucket(), b6: new_wake_bucket(), b7: new_wake_bucket()
+        b8: new_wake_bucket(), b9: new_wake_bucket(), b10: new_wake_bucket(), b11: new_wake_bucket()
+        b12: new_wake_bucket(), b13: new_wake_bucket(), b14: new_wake_bucket(), b15: new_wake_bucket()
+    }
+}
+
+priv fn close_wake_bucket_16(move v: WakeBucket16) {
+    let WakeBucket16 { b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 } = v
+    close_wake_bucket(move b0); close_wake_bucket(move b1); close_wake_bucket(move b2); close_wake_bucket(move b3)
+    close_wake_bucket(move b4); close_wake_bucket(move b5); close_wake_bucket(move b6); close_wake_bucket(move b7)
+    close_wake_bucket(move b8); close_wake_bucket(move b9); close_wake_bucket(move b10); close_wake_bucket(move b11)
+    close_wake_bucket(move b12); close_wake_bucket(move b13); close_wake_bucket(move b14); close_wake_bucket(move b15)
+}
+
+priv fn wake_bucket_16_get(v: view WakeBucket16, idx: u64) -> view WakeBucket {
+    match idx {
+        0u64 => v.b0, 1u64 => v.b1, 2u64 => v.b2, 3u64 => v.b3
+        4u64 => v.b4, 5u64 => v.b5, 6u64 => v.b6, 7u64 => v.b7
+        8u64 => v.b8, 9u64 => v.b9, 10u64 => v.b10, 11u64 => v.b11
+        12u64 => v.b12, 13u64 => v.b13, 14u64 => v.b14, _ => v.b15
+    }
+}
+
+priv struct WakeBucket256 {
+    r0: WakeBucket16, r1: WakeBucket16, r2: WakeBucket16, r3: WakeBucket16
+    r4: WakeBucket16, r5: WakeBucket16, r6: WakeBucket16, r7: WakeBucket16
+    r8: WakeBucket16, r9: WakeBucket16, r10: WakeBucket16, r11: WakeBucket16
+    r12: WakeBucket16, r13: WakeBucket16, r14: WakeBucket16, r15: WakeBucket16
+}
+
+priv fn new_wake_bucket_256() -> WakeBucket256 {
+    WakeBucket256 {
+        r0: new_wake_bucket_16(), r1: new_wake_bucket_16(), r2: new_wake_bucket_16(), r3: new_wake_bucket_16()
+        r4: new_wake_bucket_16(), r5: new_wake_bucket_16(), r6: new_wake_bucket_16(), r7: new_wake_bucket_16()
+        r8: new_wake_bucket_16(), r9: new_wake_bucket_16(), r10: new_wake_bucket_16(), r11: new_wake_bucket_16()
+        r12: new_wake_bucket_16(), r13: new_wake_bucket_16(), r14: new_wake_bucket_16(), r15: new_wake_bucket_16()
+    }
+}
+
+priv fn close_wake_bucket_256(move v: WakeBucket256) {
+    let WakeBucket256 { r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15 } = v
+    close_wake_bucket_16(move r0); close_wake_bucket_16(move r1); close_wake_bucket_16(move r2); close_wake_bucket_16(move r3)
+    close_wake_bucket_16(move r4); close_wake_bucket_16(move r5); close_wake_bucket_16(move r6); close_wake_bucket_16(move r7)
+    close_wake_bucket_16(move r8); close_wake_bucket_16(move r9); close_wake_bucket_16(move r10); close_wake_bucket_16(move r11)
+    close_wake_bucket_16(move r12); close_wake_bucket_16(move r13); close_wake_bucket_16(move r14); close_wake_bucket_16(move r15)
+}
+
+priv fn wake_bucket_256_row(v: view WakeBucket256, hi: u64) -> view WakeBucket16 {
+    match hi {
+        0u64 => v.r0, 1u64 => v.r1, 2u64 => v.r2, 3u64 => v.r3
+        4u64 => v.r4, 5u64 => v.r5, 6u64 => v.r6, 7u64 => v.r7
+        8u64 => v.r8, 9u64 => v.r9, 10u64 => v.r10, 11u64 => v.r11
+        12u64 => v.r12, 13u64 => v.r13, 14u64 => v.r14, _ => v.r15
+    }
+}
+
+priv fn wake_bucket_256_get(v: view WakeBucket256, idx: u64) -> view WakeBucket {
+    wake_bucket_16_get(wake_bucket_256_row(v, (idx >> 4u32) & 15u64), idx & 15u64)
+}
+
+priv fn new_wake_table_256() -> std.sync.Shared<WakeBucket256> {
+    std.sync.Shared.new(new_wake_bucket_256())
+}
+
+priv fn close_wake_table_256(move t: std.sync.Shared<WakeBucket256>) {
+    std.sync.Shared.release_with(move t) { move v => close_wake_bucket_256(move v) }
+}
+
+priv fn wake_table_load_epoch(t: std.sync.Shared<WakeBucket256>, idx: u64) -> u64 {
+    std.sync.Shared.with(t) { v => wake_bucket_load_epoch(wake_bucket_256_get(v, idx)) }
+}
+
+priv fn wake_table_wait_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64, seen_epoch: u64, timeout_ns: u64) {
+    std.sync.Shared.with(t) { v => wake_bucket_wait_key(wake_bucket_256_get(v, idx), key, seen_epoch, timeout_ns) }
+}
+
+priv fn wake_table_notify_one_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64) {
+    std.sync.Shared.with(t) { v => wake_bucket_notify_one_key(wake_bucket_256_get(v, idx), key) }
+}
+
+priv fn wake_table_notify_all_key(t: std.sync.Shared<WakeBucket256>, idx: u64, key: u64) {
+    std.sync.Shared.with(t) { v => wake_bucket_notify_all_key(wake_bucket_256_get(v, idx), key) }
+}
+
+priv fn wake_table_broadcast_all(t: std.sync.Shared<WakeBucket256>) {
+    std.sync.Shared.with(t) { v =>
+        let i: u64 = 0u64
+        while i < WAKE_BUCKET_COUNT {
+            wake_bucket_notify_all(wake_bucket_256_get(v, i))
+            i += 1u64
         }
+    }
+}
+
+priv fn wake_bucket_load_epoch(b: WakeBucket) -> u64 {
+    b.epoch.load(.SeqCst)
+}
+
+priv fn wake_bucket_signal_sem(move s: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(s) { sem => sem.release(1u64) }
+    std.sync.Shared.release(move s)
+}
+
+priv fn wake_bucket_wait_key(b: WakeBucket, key: u64, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || b.epoch.load(.Acquire) != seen_epoch {
+        return
+    }
+    let ticket_opt: Option<WakeTicket> = b.mu.with { mut st =>
+        let _ = b.waiters.fetch_add(1u32, .SeqCst)
+        if b.epoch.load(.SeqCst) != seen_epoch {
+            let _ = b.waiters.fetch_sub(1u32, .SeqCst)
+            return .None
+        }
+        let sem = match (try st.free.pop_linear()) {
+            .Ok(reused) => move reused
+            .Err(_) => std.sync.Shared.new(std.sync.Semaphore.new(0u64))
+        }
+        std.sync.Shared.with(sem) { s => while s.try_acquire_one() {} }
+        let id = st.next_id
+        st.next_id += 1u64
+        let my_sem = std.sync.Shared.share(sem)
+        st.queue.push_linear(WakeWaiter { id, key, sem: move sem })
+        .Some(WakeTicket { id, sem: move my_sem })
+    }
+    let .Some(ticket) = move ticket_opt else { return }
+    let WakeTicket { id: ticket_id, sem: my_sem } = ticket
+    let clamped_ns = std.num.min(timeout_ns, std.i64.MAX.cast_unsigned())
+    let woke = std.sync.Shared.with(my_sem) { s => s.acquire_timeout(1u64, std.time.nanos(clamped_ns)) }
+    let staged = std.sync.Mutex.new(Option<std.sync.Shared<std.sync.Semaphore>>.Some(move my_sem))
+    let dropped_qsem: Option<std.sync.Shared<std.sync.Semaphore>> = b.mu.with { mut st =>
+        let can_recycle = woke
+        let qdrop: Option<std.sync.Shared<std.sync.Semaphore>> = .None
+        if !woke {
+            let i: u64 = 0u64
+            let n = st.queue.len_linear()
+            while i < n {
+                if st.queue.view_linear()[i].id == ticket_id {
+                    if (try st.queue.swap_remove(i)) is .Ok(w) {
+                        let WakeWaiter { id: _, key: _, sem: qsem } = w
+                        match move qdrop {
+                            .None => qdrop = .Some(move qsem)
+                            .Some(prev) => {
+                                qdrop = .Some(move prev)
+                                std.sync.Shared.release(move qsem)
+                            }
+                        }
+                        let _ = b.waiters.fetch_sub(1u32, .SeqCst)
+                        can_recycle = true
+                    }
+                    break
+                }
+                i += 1u64
+            }
+        }
+        if can_recycle && st.free.len_linear() < WAKE_FREE_CAP {
+            if (staged.with { mut slot => std.mem.replace(mut slot, .None) }) is .Some(rec) {
+                st.free.push_linear(move rec)
+            }
+        }
+        move qdrop
+    }
+    match move dropped_qsem {
+        .Some(qs) => std.sync.Shared.release(move qs)
         .None => {}
     }
+    match std.sync.Mutex.into_inner(move staged) {
+        .Some(leftover) => std.sync.Shared.release(move leftover)
+        .None => {}
+    }
+}
+
+priv fn wake_bucket_notify_one_key(b: WakeBucket, key: u64) {
+    let _ = b.epoch.fetch_add(1u64, .SeqCst)
+    if b.waiters.load(.SeqCst) == 0u32 {
+        return
+    }
+    let hit: Option<std.sync.Shared<std.sync.Semaphore>> = b.mu.with { mut st =>
+        let i: u64 = 0u64
+        let n = st.queue.len_linear()
+        while i < n {
+            if st.queue.view_linear()[i].key == key {
+                if (try st.queue.remove(i)) is .Ok(w) {
+                    let WakeWaiter { id: _, key: _, sem: qsem } = w
+                    let _ = b.waiters.fetch_sub(1u32, .SeqCst)
+                    return .Some(move qsem)
+                }
+                return .None
+            }
+            i += 1u64
+        }
+        .None
+    }
+    match move hit {
+        .Some(s) => wake_bucket_signal_sem(move s)
+        .None => {}
+    }
+}
+
+priv fn wake_bucket_notify_all_key(b: WakeBucket, key: u64) {
+    let _ = b.epoch.fetch_add(1u64, .SeqCst)
+    if b.waiters.load(.SeqCst) == 0u32 {
+        return
+    }
+    let batch: WakeBatch = b.mu.with { mut st =>
+        let first: Option<std.sync.Shared<std.sync.Semaphore>> = .None
+        let rest: Vec<std.sync.Shared<std.sync.Semaphore>> = Vec.new_linear()
+        let popped: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.queue.len_linear() {
+            if st.queue.view_linear()[i].key == key {
+                if (try st.queue.swap_remove(i)) is .Ok(w) {
+                    let WakeWaiter { id: _, key: _, sem: qsem } = w
+                    match move first {
+                        .None => first = .Some(move qsem)
+                        .Some(prev) => {
+                            first = .Some(move prev)
+                            rest.push_linear(move qsem)
+                        }
+                    }
+                    popped += 1u32
+                } else {
+                    break
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        if popped > 0u32 {
+            let _ = b.waiters.fetch_sub(popped, .SeqCst)
+        }
+        WakeBatch { first: move first, rest: move rest }
+    }
+    let WakeBatch { first, rest } = batch
+    match move first {
+        .Some(s) => wake_bucket_signal_sem(move s)
+        .None => {}
+    }
+    rest.drain_with { move s => wake_bucket_signal_sem(move s) }
+}
+
+priv fn wake_bucket_notify_all(b: WakeBucket) {
+    let _ = b.epoch.fetch_add(1u64, .SeqCst)
+    if b.waiters.load(.SeqCst) == 0u32 {
+        return
+    }
+    let all: Vec<WakeWaiter> = b.mu.with { mut st =>
+        let popped = st.queue.len_linear().to_u32()
+        if popped == 0u32 {
+            return Vec.new_linear()
+        }
+        let _ = b.waiters.fetch_sub(popped, .SeqCst)
+        std.mem.replace(mut st.queue, Vec.new_linear())
+    }
+    all.drain_with { move w =>
+        let WakeWaiter { id: _, key: _, sem } = w
+        wake_bucket_signal_sem(move sem)
+    }
+}
+
+priv fn cv_bucket_idx(cv_va: u64) -> u64 {
+    (cv_va >> 3u32) & WAKE_BUCKET_MASK
+}
+
+priv fn sync_bucket_idx(handle: u64) -> u64 {
+    (handle >> 2u32) & WAKE_BUCKET_MASK
+}
+
+priv fn new_slot_wakes() -> WakeBucket9 {
+    new_wake_bucket_9()
+}
+
+priv fn close_slot_wakes(move sw: WakeBucket9) {
+    close_wake_bucket_9(move sw)
 }
 
 priv fn current_nt_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -252,121 +626,185 @@ priv fn current_nt_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn is_process_exiting(h: RunnerHandle) -> bool {
-    std.sync.Shared.with(h.atomics) { a => a.process_exiting.load(.Acquire) != 0u64 }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.process_exiting.load(.Acquire) != 0u64 }
 }
 
 priv fn mark_process_exiting(h: RunnerHandle) {
-    std.sync.Shared.with(h.atomics) { a => a.process_exiting.store(1u64, .SeqCst) }
-    notify_sync_change(h)
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.process_exiting.store(1u64, .SeqCst) }
+    broadcast_all_sync_buckets(h)
 }
 
 priv fn is_destroying(h: RunnerHandle) -> bool {
-    std.sync.Shared.with(h.atomics) { a => a.destroying.load(.Acquire) != 0u64 }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.destroying.load(.Acquire) != 0u64 }
 }
 
 priv fn mark_destroying(h: RunnerHandle) {
-    std.sync.Shared.with(h.atomics) { a =>
-        a.destroying.store(1u64, .SeqCst)
-        a.process_exiting.store(1u64, .SeqCst)
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.destroying.store(1u64, .SeqCst)
+        ri.atomics.process_exiting.store(1u64, .SeqCst)
     }
-    notify_sync_change(h)
+    broadcast_all_sync_buckets(h)
     notify_all_slot_wakes(h)
 }
 
 priv fn runner_cpu_count(h: RunnerHandle) -> u32 {
-    std.sync.Shared.with(h.atomics) { a => a.cpu_count }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.cpu_count }
 }
 
 priv fn runner_interp_loops(h: RunnerHandle) -> bool {
-    std.sync.Shared.with(h.atomics) { a => a.interp_loops }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.interp_loops }
 }
 
-priv fn store_steps_used(h: RunnerHandle, total: u64) {
-    std.sync.Shared.with(h.atomics) { a => a.steps_used.store(total, .Release) }
+priv fn load_steps_used(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.steps_used.load(.Acquire) }
+}
+
+priv fn add_host_calls(h: RunnerHandle, n: u64) {
+    if n == 0u64 { return }
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.host_calls.fetch_add(n, .Relaxed) }
+}
+
+priv fn load_host_calls(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.host_calls.load(.Acquire) }
+}
+
+priv fn load_vfs_gen(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.vfs_gen.load(.Acquire) }
+}
+
+priv fn bump_vfs_gen(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.vfs_gen.fetch_add(1u64, .Release) }
+}
+
+priv fn runner_try_send_spawn(h: RunnerHandle, msg: SpawnMsg) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.spawn_tx.try_send(msg).is_ok() }
 }
 
 priv fn load_slot_owner(h: RunnerHandle, slot_idx: u64) -> u64 {
-    std.sync.Shared.with(h.atomics) { a => a.slot_owners[slot_idx].load(.Acquire) }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.slot_owners[slot_idx].load(.Acquire) }
 }
 
 priv fn store_slot_owner(h: RunnerHandle, slot_idx: u64, owner: u64) {
-    std.sync.Shared.with(h.atomics) { a => a.slot_owners[slot_idx].store(owner, .Release) }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.slot_owners[slot_idx].store(owner, .Release) }
 }
 
 priv fn load_slot_gen(h: RunnerHandle, slot_idx: u64) -> u64 {
-    std.sync.Shared.with(h.atomics) { a => a.slot_gen[slot_idx].load(.Acquire) }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.slot_gen[slot_idx].load(.Acquire) }
 }
 
 priv fn has_wsa_events(h: RunnerHandle) -> bool {
-    std.sync.Shared.with(h.atomics) { a => a.wsa_events_count.load(.Acquire) != 0u64 }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.wsa_events_count.load(.Acquire) != 0u64 }
 }
 
 priv fn set_wsa_events_count(h: RunnerHandle, count: u64) {
-    std.sync.Shared.with(h.atomics) { a => a.wsa_events_count.store(count, .Release) }
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.wsa_events_count.store(count, .Release) }
 }
 
-priv fn load_sync_seq(h: RunnerHandle) -> u64 {
-    std.sync.Shared.with(h.atomics) { a => a.sync_seq.load(.Acquire) }
+priv fn load_cv_epoch(h: RunnerHandle, cv_va: u64) -> u64 {
+    let idx = cv_bucket_idx(cv_va)
+    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.cv_wakes, idx) }
 }
 
-/// Bump `sync_seq` and wake any waiters parked in `wait_sync_change`.
-/// Fast path when no waiter is parked performs zero mutex or kernel calls.
-priv fn notify_sync_change(h: RunnerHandle) {
-    let waiters = std.sync.Shared.with(h.atomics) { a =>
-        let _ = a.sync_seq.fetch_add(1u64, .SeqCst)
-        a.sync_waiters.load(.SeqCst)
-    }
-    if waiters != 0u64 {
-        notify_wake_cell(h.sync_wake)
-    }
-}
-
-priv fn wait_sync_change(h: RunnerHandle, seen_seq: u64, timeout_ns: u64) {
-    if timeout_ns == 0u64 || load_sync_seq(h) != seen_seq || is_process_exiting(h) {
+priv fn wait_cv_bucket(h: RunnerHandle, cv_va: u64, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || is_process_exiting(h) {
         return
     }
-    std.sync.Shared.with(h.atomics) { a => let _ = a.sync_waiters.fetch_add(1u64, .SeqCst) }
-    defer std.sync.Shared.with(h.atomics) { a => let _ = a.sync_waiters.fetch_sub(1u64, .SeqCst) }
-    let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(h.sync_wake) { mut slot =>
-        if load_sync_seq(h) != seen_seq || is_process_exiting(h) {
-            return .None
-        }
-        if slot is .Some(existing) {
-            return .Some(std.sync.Shared.share(existing))
-        }
-        let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let cloned = std.sync.Shared.share(fresh)
-        let prev = std.mem.replace(mut slot, .Some(move fresh))
-        close_wait_flag_opt(move prev)
-        .Some(move cloned)
+    let idx = cv_bucket_idx(cv_va)
+    std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.cv_wakes, idx, cv_va, seen_epoch, timeout_ns) }
+}
+
+priv fn notify_cv_one(h: RunnerHandle, cv_va: u64) {
+    if cv_va == 0u64 { return }
+    let idx = cv_bucket_idx(cv_va)
+    std.sync.Shared.with(h.inner) { ri => wake_table_notify_one_key(ri.cv_wakes, idx, cv_va) }
+}
+
+priv fn notify_cv_all(h: RunnerHandle, cv_va: u64) {
+    if cv_va == 0u64 { return }
+    let idx = cv_bucket_idx(cv_va)
+    std.sync.Shared.with(h.inner) { ri => wake_table_notify_all_key(ri.cv_wakes, idx, cv_va) }
+}
+
+priv fn load_sync_handle_epoch(h: RunnerHandle, handle: u64) -> u64 {
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.sync_wakes, idx) }
+}
+
+priv fn wait_sync_handle(h: RunnerHandle, handle: u64, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || is_process_exiting(h) {
+        return
     }
-    match move flag_opt {
-        .Some(f) => {
-            let _ = std.sync.Shared.with(f) { wf => wf.wait_timeout(timeout_ns) }
-            close_wait_flag_shared(move f)
-        }
-        .None => {}
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri => wake_table_wait_key(ri.sync_wakes, idx, handle, seen_epoch, timeout_ns) }
+}
+
+priv fn enter_sync_multi_wait(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.sync_multi_waiters.fetch_add(1u32, .SeqCst) }
+}
+
+priv fn leave_sync_multi_wait(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.sync_multi_waiters.fetch_sub(1u32, .SeqCst) }
+}
+
+priv fn load_sync_global_epoch(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => wake_bucket_load_epoch(ri.sync_global_wake) }
+}
+
+priv fn wait_sync_global(h: RunnerHandle, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || is_process_exiting(h) {
+        return
     }
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_bucket_wait_key(ri.sync_global_wake, 0u64, seen_epoch, timeout_ns)
+    }
+}
+
+priv fn load_exit_epoch(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => wake_bucket_load_epoch(ri.exit_wake) }
+}
+
+priv fn wait_exit_wake(h: RunnerHandle, seen_epoch: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || is_process_exiting(h) {
+        return
+    }
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_bucket_wait_key(ri.exit_wake, 0u64, seen_epoch, timeout_ns)
+    }
+}
+
+/// Wake waiters parked on the specific sync object `handle` (plus `sync_global_wake`
+/// only when at least one `WaitForMultipleObjects` or alertable `Sleep` is active).
+priv fn notify_sync_handle(h: RunnerHandle, handle: u64) {
+    let idx = sync_bucket_idx(handle)
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_table_notify_all_key(ri.sync_wakes, idx, handle)
+        if ri.atomics.sync_multi_waiters.load(.SeqCst) != 0u32 {
+            wake_bucket_notify_all(ri.sync_global_wake)
+        }
+    }
+}
+
+/// Wake every parked waiter across all 256 CV and 256 sync buckets, plus global
+/// multi-wait and exit buckets (used on process exit, destroy, and APC delivery).
+priv fn broadcast_all_sync_buckets(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri =>
+        wake_table_broadcast_all(ri.cv_wakes)
+        wake_table_broadcast_all(ri.sync_wakes)
+        wake_bucket_notify_all(ri.sync_global_wake)
+        wake_bucket_notify_all(ri.exit_wake)
+    }
+}
+
+/// Broadcast a sync-state change to all waiters (for `QueueUserAPC` and tests).
+priv fn notify_sync_change(h: RunnerHandle) {
+    broadcast_all_sync_buckets(h)
 }
 
 priv fn notify_slot_wake(h: RunnerHandle, slot_idx: u64) {
-    let waiters = std.sync.Shared.with(h.atomics) { a =>
-        let _ = a.slot_gen[slot_idx].fetch_add(1u64, .SeqCst)
-        a.slot_waiters[slot_idx].load(.SeqCst)
-    }
-    if waiters == 0u64 {
-        return
-    }
-    match slot_idx {
-        0u64 => notify_wake_cell(h.slot_wakes.w0)
-        1u64 => notify_wake_cell(h.slot_wakes.w1)
-        2u64 => notify_wake_cell(h.slot_wakes.w2)
-        3u64 => notify_wake_cell(h.slot_wakes.w3)
-        4u64 => notify_wake_cell(h.slot_wakes.w4)
-        5u64 => notify_wake_cell(h.slot_wakes.w5)
-        6u64 => notify_wake_cell(h.slot_wakes.w6)
-        7u64 => notify_wake_cell(h.slot_wakes.w7)
-        _ => notify_wake_cell(h.slot_wakes.w8)
+    let idx = if slot_idx < SLOT_COUNT { slot_idx } else { SLOT_COUNT - 1u64 }
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.slot_gen[idx].fetch_add(1u64, .SeqCst)
+        wake_bucket_notify_all_key(wake_bucket_9_get(ri.slot_wakes, idx), 0u64)
     }
 }
 
@@ -378,50 +816,17 @@ priv fn notify_all_slot_wakes(h: RunnerHandle) {
     }
 }
 
-priv fn acquire_slot_wake_flag(
-    h: RunnerHandle,
-    slot_idx: u64,
-    seen_gen: u64,
-    cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
-) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
-    std.sync.Shared.with_mutex(cell) { mut slot =>
-        if load_slot_gen(h, slot_idx) != seen_gen || is_destroying(h) {
-            return .None
-        }
-        if slot is .Some(existing) {
-            return .Some(std.sync.Shared.share(existing))
-        }
-        let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let cloned = std.sync.Shared.share(fresh)
-        let prev = std.mem.replace(mut slot, .Some(move fresh))
-        close_wait_flag_opt(move prev)
-        .Some(move cloned)
-    }
-}
-
 priv fn wait_slot_wake(h: RunnerHandle, slot_idx: u64, seen_gen: u64, timeout_ns: u64) {
     if timeout_ns == 0u64 || load_slot_gen(h, slot_idx) != seen_gen || is_destroying(h) {
         return
     }
-    std.sync.Shared.with(h.atomics) { a => let _ = a.slot_waiters[slot_idx].fetch_add(1u64, .SeqCst) }
-    defer std.sync.Shared.with(h.atomics) { a => let _ = a.slot_waiters[slot_idx].fetch_sub(1u64, .SeqCst) }
-    let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = match slot_idx {
-        0u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w0)
-        1u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w1)
-        2u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w2)
-        3u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w3)
-        4u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w4)
-        5u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w5)
-        6u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w6)
-        7u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w7)
-        _ => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w8)
-    }
-    match move flag_opt {
-        .Some(f) => {
-            let _ = std.sync.Shared.with(f) { wf => wf.wait_timeout(timeout_ns) }
-            close_wait_flag_shared(move f)
+    let idx = if slot_idx < SLOT_COUNT { slot_idx } else { SLOT_COUNT - 1u64 }
+    std.sync.Shared.with(h.inner) { ri =>
+        let seen_epoch = wake_bucket_load_epoch(wake_bucket_9_get(ri.slot_wakes, idx))
+        if ri.atomics.slot_gen[idx].load(.SeqCst) != seen_gen || ri.atomics.destroying.load(.Acquire) != 0u64 {
+            return
         }
-        .None => {}
+        wake_bucket_wait_key(wake_bucket_9_get(ri.slot_wakes, idx), 0u64, seen_epoch, timeout_ns)
     }
 }
 
@@ -429,30 +834,33 @@ priv fn wait_slot_wake(h: RunnerHandle, slot_idx: u64, seen_gen: u64, timeout_ns
 /// a shared RW page whose `[0..8)` holds a permanent `0u64` zero-timeout `LARGE_INTEGER`
 /// and whose `[8..520)` holds translated handles while `h.nt` is locked.
 priv fn ensure_wait_scratch_va(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let cached = std.sync.Shared.with(h.atomics) { a => a.wait_scratch_va.load(.Acquire) }
+    let cached = std.sync.Shared.with(h.inner) { ri => ri.atomics.wait_scratch_va.load(.Acquire) }
     if cached != 0u64 {
         return cached
     }
     let ps = host_page_bytes()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let va = with_meta(h) { mut m =>
         if m.wait_buf_va == 0u64 {
-            if (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) is .Ok(va) {
-                port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
-                m.wait_buf_va = va
+            if (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) is .Ok(nva) {
+                port_guest_mem.GuestMemSys.wr_u64(nva, 0u64)
+                m.wait_buf_va = nva
                 m.wait_buf_len = ps
             }
         }
-        let va = m.wait_buf_va
-        if va != 0u64 {
-            std.sync.Shared.with(h.atomics) { a => a.wait_scratch_va.store(va, .Release) }
-        }
-        va
+        m.wait_buf_va
     }
+    if va != 0u64 {
+        std.sync.Shared.with(h.inner) { ri => ri.atomics.wait_scratch_va.store(va, .Release) }
+    }
+    va
 }
 
-priv fn get_thread_frame(h: RunnerHandle) -> ThreadFrame needs { port_guest_mem.GuestMemSys } {
+priv fn get_thread_frame(h: RunnerHandle) -> ThreadFrame needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.get_frame() is .Some(f) {
+        return f
+    }
     let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         match m.thread_frames.get_cloned(os_tid) {
             .Some(f) => f
             .None => ThreadFrame {
@@ -466,9 +874,12 @@ priv fn get_thread_frame(h: RunnerHandle) -> ThreadFrame needs { port_guest_mem.
     }
 }
 
-priv fn set_thread_active_rsp(h: RunnerHandle, rsp: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn set_thread_active_rsp(h: RunnerHandle, rsp: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.set_active_rsp(rsp) {
+        return
+    }
     let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         match m.thread_frames.get_cloned(os_tid) {
             .Some(f) => {
                 let nf = f
@@ -483,13 +894,12 @@ priv fn set_thread_active_rsp(h: RunnerHandle, rsp: u64) needs { port_guest_mem.
 priv fn take_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
+    cell: view std.sync.Mutex<Option<T>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
     let self_tid = current_nt_tid_u64()
-    let backoff_ns = SLOT_WAIT_INIT_NS
     loop {
         let gen = load_slot_gen(h, slot_idx)
-        let got = std.sync.Shared.with_mutex(cell) { mut slot =>
+        let got = cell.with { mut slot =>
             std.mem.take(mut slot)
         }
         if got is .Some(v) {
@@ -499,20 +909,17 @@ priv fn take_slot_mt<T: std.Portable + std.Storable>(
         if is_destroying(h) || load_slot_owner(h, slot_idx) == self_tid {
             return .None
         }
-        wait_slot_wake(h, slot_idx, gen, backoff_ns)
-        if backoff_ns < SLOT_WAIT_MAX_NS {
-            backoff_ns = std.num.min(backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
-        }
+        wait_slot_wake(h, slot_idx, gen, SLOT_WAIT_MAX_NS)
     }
 }
 
 priv fn try_take_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
+    cell: view std.sync.Mutex<Option<T>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
     let self_tid = current_nt_tid_u64()
-    let got = std.sync.Shared.with_mutex(cell) { mut slot =>
+    let got = cell.with { mut slot =>
         std.mem.take(mut slot)
     }
     if got is .Some(v) {
@@ -522,10 +929,32 @@ priv fn try_take_slot_mt<T: std.Portable + std.Storable>(
     .None
 }
 
+priv fn put_slot_staged<T: std.Portable + std.Storable>(
+    cell: view std.sync.Mutex<Option<T>>,
+    staged: view std.sync.Mutex<Option<T>>,
+) {
+    cell.with { mut slot =>
+        slot = staged.with { mut src => std.mem.take(mut src) }
+    }
+}
+
+priv fn put_slot_with<T: std.Portable + std.Storable>(
+    h: RunnerHandle,
+    slot_idx: u64,
+    move val: T,
+    apply: |RunnerInner, view std.sync.Mutex<Option<T>>| -> () from { apply },
+) {
+    let staged = std.sync.Mutex.new(Option<T>.Some(move val))
+    store_slot_owner(h, slot_idx, 0u64)
+    std.sync.Shared.with(h.inner) { ri => apply(ri, staged) }
+    let _ = std.sync.Mutex.into_inner(move staged)
+    notify_slot_wake(h, slot_idx)
+}
+
 priv fn put_slot_mt<T: std.Portable + std.Storable>(
     h: RunnerHandle,
     slot_idx: u64,
-    cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
+    cell: view std.sync.Mutex<Option<T>>,
     move val: T,
 ) {
     store_slot_owner(h, slot_idx, 0u64)
@@ -594,9 +1023,9 @@ priv fn alloc_guest_thread_env(
 }
 
 priv fn collect_dll_thread_entries(h: RunnerHandle, reverse: bool) -> Vec<(u64, u64)> {
-    let disabled = std.sync.Shared.with_mutex(h.meta) { mut m => m.disabled_thread_notify.clone() }
+    let disabled = with_meta(h) { mut m => m.disabled_thread_notify.clone() }
     let out: Vec<(u64, u64)> = []
-    std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+    with_mapper(h) { mut slot =>
         if slot is .Some(m) {
             let mods = m.modules()
             for i in 0u64..mods.len() {
@@ -638,7 +1067,7 @@ priv fn resolve_wait_handle(h: RunnerHandle, raw_h: u64) -> Option<u64> {
     if !is_thread_handle(raw_h) {
         return .Some(raw_h)
     }
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         match m.threads.get_cloned(raw_h) {
             .Some(info) => .Some(info.done_event)
             .None => .None
@@ -661,14 +1090,20 @@ priv enum WaitResult {
 }
 
 priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock } {
-    let (steps, max_steps, has_dl, dl_ns) = std.sync.Shared.with(h.atomics) { a =>
-        (a.steps_used.load(.Acquire), a.max_steps, a.has_deadline, a.deadline_ns)
+    let (steps, max_steps, has_dl, dl_ns, exiting) = std.sync.Shared.with(h.inner) { ri =>
+        (
+            ri.atomics.steps_used.load(.Acquire),
+            ri.atomics.max_steps,
+            ri.atomics.has_deadline,
+            ri.atomics.deadline_ns,
+            ri.atomics.process_exiting.load(.Acquire) != 0u64,
+        )
     }
     if steps >= max_steps || (has_dl && std.sys.Clock.now() >= dl_ns) {
         mark_process_exiting(h)
         return .Timeout
     }
-    if is_process_exiting(h) {
+    if exiting {
         return .Exiting
     }
     .None
@@ -689,9 +1124,9 @@ priv fn deliver_pending_apcs(
     let tid = win32_kernel32.get_current_thread_id()
     let delivered = false
     loop {
-        let item: Option<(u64, u64)> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        let item: Option<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
             let popped = win32_kernel32.pop_thread_apc(mut k32, tid)
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             popped
         } else {
             .None
@@ -731,7 +1166,7 @@ priv fn set_last_error_from_ntstatus(status: i32) needs { port_guest_mem.GuestMe
 /// to check whether `tid` has a pending user-mode APC.
 priv fn probe_current_thread_apc_once(h: RunnerHandle) -> ApcProbe needs { port_guest_mem.GuestMemSys } {
     let tid = win32_kernel32.get_current_thread_id()
-    std.sync.Shared.with_mutex(h.k32) { mut slot =>
+    with_k32_slot(h) { mut slot =>
         if slot is .Some(k32) {
             if win32_kernel32.has_pending_apc(k32, tid) { .Pending } else { .None }
         } else {
@@ -771,7 +1206,7 @@ priv fn try_wait_single_borrowed(
     target_h: u64,
     nt_tid: u64,
 ) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+    with_nt_slot(h) { mut slot =>
         if slot is .Some(nt) {
             match nt.handles.get(target_h) {
                 .Some(.Event(ev)) => {
@@ -805,18 +1240,18 @@ priv fn try_wait_single_nt_mut(
     zero_va: u64,
 ) -> WaitProbe needs { RunnerHostServices } {
     let al: u8 = if alertable != 0u32 { 1u8 } else { 0u8 }
-    std.sync.Shared.with_mutex(h.nt) { mut slot =>
-        let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
-        let st = provide { RunnerRuntimeClock } {
-            win32_ntdll.nt_wait_for_single_object(mut nt, target_h, al, zero_va)
-        }
-        slot = .Some(move nt)
-        if st < 0 {
-            .NtError(st)
-        } else if st == win32_ntdll.STATUS_TIMEOUT {
-            .BusyTimer
-        } else {
-            .Ready(st.cast_unsigned())
+    provide { RunnerRuntimeClock } {
+        with_nt_slot(h) { mut slot =>
+            let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
+            let st = win32_ntdll.nt_wait_for_single_object(mut nt, target_h, al, zero_va)
+            slot = .Some(move nt)
+            if st < 0 {
+                .NtError(st)
+            } else if st == win32_ntdll.STATUS_TIMEOUT {
+                .BusyTimer
+            } else {
+                .Ready(st.cast_unsigned())
+            }
         }
     }
 }
@@ -828,7 +1263,7 @@ priv fn try_wait_multiple_any_borrowed(
     translated: [u64],
     nt_tid: u64,
 ) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+    with_nt_slot(h) { mut slot =>
         if slot is .Some(nt) {
             let n = translated.len()
             for i in 0u64..n {
@@ -880,26 +1315,26 @@ priv fn try_wait_multiple_nt_mut(
     let wait_type = if wait_all != 0u32 { win32_ntdll.WAIT_ALL } else { win32_ntdll.WAIT_ANY }
     let buf_va = scratch_va + 8u64
     let n = translated.len()
-    std.sync.Shared.with_mutex(h.nt) { mut slot =>
-        let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
-        let has_timer = false
-        for i in 0u64..n {
-            let th = translated[i]
-            if nt.handles.kind_of(th) == .Some(.Timer) {
-                has_timer = true
+    provide { RunnerRuntimeClock } {
+        with_nt_slot(h) { mut slot =>
+            let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
+            let has_timer = false
+            for i in 0u64..n {
+                let th = translated[i]
+                if nt.handles.kind_of(th) == .Some(.Timer) {
+                    has_timer = true
+                }
+                port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, th)
             }
-            port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, th)
-        }
-        let st = provide { RunnerRuntimeClock } {
-            win32_ntdll.nt_wait_for_multiple_objects(mut nt, n.to_u32(), buf_va, wait_type, al, scratch_va)
-        }
-        slot = .Some(move nt)
-        if st < 0 {
-            .NtError(st)
-        } else if st == win32_ntdll.STATUS_TIMEOUT {
-            if has_timer { .BusyTimer } else { .Busy }
-        } else {
-            .Ready(st.cast_unsigned())
+            let st = win32_ntdll.nt_wait_for_multiple_objects(mut nt, n.to_u32(), buf_va, wait_type, al, scratch_va)
+            slot = .Some(move nt)
+            if st < 0 {
+                .NtError(st)
+            } else if st == win32_ntdll.STATUS_TIMEOUT {
+                if has_timer { .BusyTimer } else { .Busy }
+            } else {
+                .Ready(st.cast_unsigned())
+            }
         }
     }
 }
@@ -916,7 +1351,7 @@ priv fn dispatch_k32_nt_sync_inplace(
     let backoff_ns = SLOT_WAIT_INIT_NS
     loop {
         let gen = load_slot_gen(h, SLOT_NT)
-        let res_opt: Option<u32> = std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        let res_opt: Option<u32> = with_nt_slot(h) { mut slot =>
             if slot is .Some(nt) {
                 let v = if id == win32_kernel32.EXP_SET_EVENT {
                     win32_kernel32.set_event(nt, args.arg(0u64))
@@ -970,7 +1405,7 @@ priv fn wait_single_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        let seen_seq = load_sync_seq(h)
+        let seen_epoch = load_sync_handle_epoch(h, target_h)
         poll_ws2_event_selects(h)
         let apc_ready = if alertable != 0u32 {
             let .Some(p) = check_current_thread_apc_inplace(h) else {
@@ -1030,8 +1465,8 @@ priv fn wait_single_unlocked(
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
-        wait_sync_change(h, seen_seq, sleep_ns)
-        if load_sync_seq(h) != seen_seq {
+        wait_sync_handle(h, target_h, seen_epoch, sleep_ns)
+        if load_sync_handle_epoch(h, target_h) != seen_epoch {
             step_ns = WAIT_FALLBACK_INIT_NS
             poll_step_ns = WAIT_POLL_INIT_NS
         } else if need_short_poll {
@@ -1073,12 +1508,14 @@ priv fn wait_multiple_unlocked(
     let poll_step_ns = WAIT_POLL_INIT_NS
     let slot_backoff_ns = SLOT_WAIT_INIT_NS
     let scratch_va: u64 = 0u64
+    enter_sync_multi_wait(h)
+    defer leave_sync_multi_wait(h)
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        let seen_seq = load_sync_seq(h)
+        let seen_seq = load_sync_global_epoch(h)
         poll_ws2_event_selects(h)
         let apc_ready = if alertable != 0u32 {
             let .Some(p) = check_current_thread_apc_inplace(h) else {
@@ -1142,8 +1579,8 @@ priv fn wait_multiple_unlocked(
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
-        wait_sync_change(h, seen_seq, sleep_ns)
-        if load_sync_seq(h) != seen_seq {
+        wait_sync_global(h, seen_seq, sleep_ns)
+        if load_sync_global_epoch(h) != seen_seq {
             step_ns = WAIT_FALLBACK_INIT_NS
             poll_step_ns = WAIT_POLL_INIT_NS
         } else if need_short_poll {
@@ -1172,6 +1609,15 @@ priv fn sleep_unlocked(
         let _ = win32_ntdll.nt_yield_execution()
         return .Done(0u32)
     }
+    let is_alertable = alertable != 0u32
+    if is_alertable {
+        enter_sync_multi_wait(h)
+    }
+    defer {
+        if is_alertable {
+            leave_sync_multi_wait(h)
+        }
+    }
     let start_ns = std.sys.Clock.now()
     let has_deadline = ms != INFINITE_MS
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(ms.to_u64(), 1_000_000u64))
@@ -1180,11 +1626,11 @@ priv fn sleep_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        let seen_seq = load_sync_seq(h)
-        if alertable != 0u32 && has_current_thread_apc(h) {
+        let seen_epoch = if is_alertable { load_sync_global_epoch(h) } else { load_exit_epoch(h) }
+        if is_alertable && has_current_thread_apc(h) {
             return .Done(win32_kernel32.WAIT_IO_COMPLETION)
         }
-        let slice_ns: u64 = WAIT_FALLBACK_MAX_NS
+        let slice_ns: u64 = WAKE_FALLBACK_NS
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
@@ -1192,7 +1638,11 @@ priv fn sleep_unlocked(
             }
             slice_ns = std.num.min(slice_ns, deadline_ns - now)
         }
-        wait_sync_change(h, seen_seq, slice_ns)
+        if is_alertable {
+            wait_sync_global(h, seen_epoch, slice_ns)
+        } else {
+            wait_exit_wake(h, seen_epoch, slice_ns)
+        }
     }
 }
 
@@ -1209,7 +1659,6 @@ priv fn wait_cv_seq(
     let start_ns = if has_deadline { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
     let spins: u32 = 0u32
-    let step_ns: u64 = 150_000u64
     loop {
         let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
             return .Some(false)
@@ -1230,7 +1679,17 @@ priv fn wait_cv_seq(
             port_guest_mem.fence(.Acquire)
             spins += 1u32
         } else {
-            let sleep_ns = step_ns
+            let seen_epoch = load_cv_epoch(h, cv_va)
+            let .Ok(recheck) = (try port_guest_mem.atomic_load_u64(cv_va, .SeqCst)) else {
+                return .Some(false)
+            }
+            if recheck != seq {
+                return .Some(true)
+            }
+            if !(check_wait_abort(h) is .None) {
+                return .None
+            }
+            let sleep_ns = WAKE_FALLBACK_NS
             if has_deadline {
                 let now = std.sys.Clock.now()
                 if now >= deadline_ns {
@@ -1238,10 +1697,7 @@ priv fn wait_cv_seq(
                 }
                 sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
             }
-            sleep_brief_ns(sleep_ns)
-            if step_ns < 500_000u64 {
-                step_ns = std.num.min(step_ns * 2u64, 500_000u64)
-            }
+            wait_cv_bucket(h, cv_va, seen_epoch, sleep_ns)
         }
     }
 }
@@ -1383,7 +1839,7 @@ priv fn wait_tp_work_inflight(h: RunnerHandle, pwk: u64) {
     if pwk == 0u64 { return }
     loop {
         if is_process_exiting(h) { return }
-        let cnt = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let cnt = with_meta(h) { mut m =>
             m.tp_work_inflight.get_cloned(pwk) ?? 0u64
         }
         if cnt == 0u64 { return }
@@ -1395,7 +1851,7 @@ priv fn wait_tp_group_inflight(h: RunnerHandle, group: u64) {
     if group == 0u64 { return }
     loop {
         if is_process_exiting(h) { return }
-        let cnt = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let cnt = with_meta(h) { mut m =>
             m.tp_group_inflight.get_cloned(group) ?? 0u64
         }
         if cnt == 0u64 { return }
@@ -1407,13 +1863,13 @@ priv fn spawn_guest_thread(
     h: RunnerHandle,
     req: win32_kernel32.SpawnThreadRequest,
 ) -> u64 needs { RunnerHostServices, OutputSink } {
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
         if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] SLOT_K32 busy") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] SLOT_NT busy") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
@@ -1425,15 +1881,15 @@ priv fn spawn_guest_thread(
     } else {
         0u64
     }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if done_event == 0u64 || (suspended && resume_event == 0u64) {
         if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] create_event_w failed") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
 
-    let (handle, tid) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let (handle, tid) = with_meta(h) { mut m =>
         let seq = m.next_thread_seq
         m.next_thread_seq += 1u64
         let th = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
@@ -1455,13 +1911,13 @@ priv fn spawn_guest_thread(
     if req.thread_id_out_va != 0u64 {
         let _ = (try port_guest_mem.wr_u32(req.thread_id_out_va, tid)).is_ok()
     }
-    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
-        let pid = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let pid = with_meta(h) { mut m =>
             if m.teb_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS).to_u32() } else { 0x1000u32 }
         }
         win32_kernel32.register_thread_handle_tid(mut k32, handle, tid)
         win32_kernel32.register_snapshot_thread(mut k32, tid, pid, 0i32)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     }
     let msg = SpawnMsg.Thread {
         handle
@@ -1475,15 +1931,14 @@ priv fn spawn_guest_thread(
         inherited_tref: 0u64
         inherited_pref: 0u64
     }
-    match h.spawn_tx.try_send(msg) {
-        .Ok(_) => handle
-        .Err(_) => {
-            let n_thr = std.sync.Shared.with_mutex(h.meta) { mut m => m.threads.len() }
-            if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] spawn_tx.try_send failed (threads=$n_thr)") }
-            let _ = close_thread_handle(h, handle)
-            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
-            0u64
-        }
+    if runner_try_send_spawn(h, msg) {
+        handle
+    } else {
+        let n_thr = with_meta(h) { mut m => m.threads.len() }
+        if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] spawn_tx.try_send failed (threads=$n_thr)") }
+        let _ = close_thread_handle(h, handle)
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        0u64
     }
 }
 
@@ -1502,16 +1957,16 @@ priv fn spawn_shell_guest_thread(
     inherited_tref: u64,
     inherited_pref: u64,
 ) -> ShellSpawnResult needs { RunnerHostServices } {
-    let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { return .NotDispatched }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .NotDispatched }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return .NotDispatched
     }
     let done_event = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
-    put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if done_event == 0u64 { return .NotDispatched }
-    let (handle, tid) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let (handle, tid) = with_meta(h) { mut m =>
         let seq = m.next_thread_seq
         m.next_thread_seq += 1u64
         let th = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
@@ -1530,13 +1985,13 @@ priv fn spawn_shell_guest_thread(
         })
         (th, assigned_tid)
     }
-    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
-        let pid = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let pid = with_meta(h) { mut m =>
             if m.teb_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS).to_u32() } else { 0x1000u32 }
         }
         win32_kernel32.register_thread_handle_tid(mut k32, handle, tid)
         win32_kernel32.register_snapshot_thread(mut k32, tid, pid, 0i32)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     }
     let msg = SpawnMsg.Thread {
         handle
@@ -1550,12 +2005,12 @@ priv fn spawn_shell_guest_thread(
         inherited_tref
         inherited_pref
     }
-    if h.spawn_tx.try_send(msg).is_err() {
+    if !runner_try_send_spawn(h, msg) {
         let _ = close_thread_handle(h, handle)
         return .NotDispatched
     }
     loop {
-        let status = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let status = with_meta(h) { mut m =>
             match m.threads.get_cloned(handle) {
                 .Some(info) => info.sync_done
                 .None => 2u8
@@ -1575,7 +2030,7 @@ priv fn spawn_shell_guest_thread(
 }
 
 priv fn set_thread_sync_done(h: RunnerHandle, handle: u64, status: u8) {
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         if m.threads.get_cloned(handle) is .Some(info) {
             let ni = info
             ni.sync_done = status
@@ -1588,7 +2043,7 @@ priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_m
     if tid == win32_kernel32.get_current_thread_id() {
         return win32_kernel32.CURRENT_THREAD_HANDLE
     }
-    let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let found = with_meta(h) { mut m =>
         let keys = m.threads.keys()
         let hit: u64 = 0u64
         for th in keys {
@@ -1611,7 +2066,7 @@ priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_m
 priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let unreg_k32 = false
     let cleanup_events: Option<(u64, u64)> = .None
-    let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let found = with_meta(h) { mut m =>
         match m.threads.get_cloned(th) {
             .Some(info) => {
                 if info.refcount > 1u32 {
@@ -1639,17 +2094,18 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
         return 0u32
     }
     if unreg_k32 {
-        if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
             win32_kernel32.unregister_thread_handle_tid(mut k32, th)
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         }
     }
     if cleanup_events is .Some((de, re)) {
-        if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
             let _ = win32_ntdll.nt_close(mut nt, de)
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
-            notify_sync_change(h)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            notify_sync_handle(h, de)
+            if re != 0u64 { notify_sync_handle(h, re) }
         }
     }
     1u32
@@ -1660,7 +2116,7 @@ priv fn get_thread_exit_code(h: RunnerHandle, th: u64, out_va: u64) -> u32 needs
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u32
     }
-    let code_opt: Option<u32> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let code_opt: Option<u32> = with_meta(h) { mut m =>
         match m.threads.get_cloned(th) {
             .Some(info) => .Some(if info.exited { info.exit_code } else { STILL_ACTIVE_U32 })
             .None => .None
@@ -1679,7 +2135,7 @@ priv fn get_thread_exit_code(h: RunnerHandle, th: u64, out_va: u64) -> u32 needs
 
 priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let resume_ev: u64 = 0u64
-    let prev_opt: Option<u32> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let prev_opt: Option<u32> = with_meta(h) { mut m =>
         match m.threads.get_cloned(th) {
             .Some(info) => {
                 let prev = info.suspend_count
@@ -1701,10 +2157,10 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
         return 0xFFFF_FFFFu32
     }
     if resume_ev != 0u64 {
-        if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
             let _ = win32_ntdll.nt_set_event(nt, resume_ev, 0u64)
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
-            notify_sync_change(h)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            notify_sync_handle(h, resume_ev)
         }
     }
     prev
@@ -1722,11 +2178,11 @@ priv fn run_worker_task(
         return
     }
     let _ = (try port_signals.install_altstack(0u64)).is_ok()
-    let main_teb = std.sync.Shared.with_mutex(h.meta) { mut m => m.teb_va }
+    let main_teb = with_meta(h) { mut m => m.teb_va }
     let (tid, req_stack): (u32, u64) = match msg {
         .Thread { tid, stack_size, .. } => (tid, stack_size)
         .TpWork { .. } => {
-            let t = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            let t = with_meta(h) { mut m =>
                 let v = m.next_tid
                 m.next_tid += 1u32
                 v
@@ -1740,7 +2196,7 @@ priv fn run_worker_task(
         match msg {
             .Thread { handle, done_event, .. } => finish_guest_thread(h, handle, done_event, 1u32)
             .TpWork { pwk, group, .. } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                with_meta(h) { mut m =>
                     dec_inflight(mut m.tp_work_inflight, pwk)
                     dec_inflight(mut m.tp_group_inflight, group)
                 }
@@ -1750,11 +2206,11 @@ priv fn run_worker_task(
         return
     }
     let os_tid = port_guest_mem.thr_self_id()
-    let tls_ok = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+    let tls_ok = with_mapper(h) { mut slot =>
         if std.mem.take(mut slot) is .Some(m) {
             let ok = (try m.attach_thread_tls(teb_va)).is_ok()
             if ok {
-                std.sync.Shared.with_mutex(h.meta) { mut meta =>
+                with_meta(h) { mut meta =>
                     meta.thread_frames.insert(os_tid, ThreadFrame {
                         teb_va
                         stack_limit
@@ -1776,7 +2232,7 @@ priv fn run_worker_task(
         match msg {
             .Thread { handle, done_event, .. } => finish_guest_thread(h, handle, done_event, 1u32)
             .TpWork { pwk, group, .. } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                with_meta(h) { mut m =>
                     dec_inflight(mut m.tp_work_inflight, pwk)
                     dec_inflight(mut m.tp_group_inflight, group)
                 }
@@ -1792,7 +2248,7 @@ priv fn run_worker_task(
     defer {
         win32_rt_base.tls_set_teb(prev_teb)
         win32_rt_base.tls_set_last_error(prev_err)
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
+        with_meta(h) { mut m =>
             let _ = m.thread_frames.remove(os_tid)
             let _ = m.eh_raise_ctx_vas.remove(os_tid)
             let _ = m.eh_fault_depth.remove(os_tid)
@@ -1801,14 +2257,20 @@ priv fn run_worker_task(
         eh_free_temp_unwind_page(h)
         // Wait for any in-progress `attach_tls_to_all_live_threads` (which holds
         // `h.mapper` while populating live TEBs) before unmapping `teb_va`.
-        std.sync.Shared.with_mutex(h.mapper) { _ => {} }
+        with_mapper(h) { _ => {} }
         let _ = (try port_guest_mem.vm_free(teb_va, teb_bytes)).is_ok()
         let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
     }
 
-    let (jit_enabled, use_lse2, aot_only, aot_enabled, verbose, trace_gpu) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        (m.jit_enabled, m.jit_lse2, m.aot_only, m.aot_enabled, m.verbose, m.trace_gpu)
+    let (jit_enabled, aot_only, verbose, trace_gpu) = std.sync.Shared.with(h.inner) { ri =>
+        (
+            ri.atomics.jit_enabled.load(.Acquire) != 0u32,
+            ri.atomics.aot_only.load(.Acquire) != 0u32,
+            ri.atomics.verbose.load(.Acquire) != 0u32,
+            ri.atomics.trace_gpu.load(.Acquire) != 0u32,
+        )
     }
+    let (use_lse2, aot_enabled) = with_meta(h) { mut m => (m.jit_lse2, m.aot_enabled) }
     provide {
         RunnerRuntimeClock,
         RunnerStdioSink,
@@ -1819,6 +2281,7 @@ priv fn run_worker_task(
         RunnerEventSignaler(share_runner_handle(h)),
         RunnerComRegistry(share_runner_handle(h)),
         RunnerChainHooks(share_runner_handle(h)),
+        RunnerThreadLocalLive(new_thread_local_state(teb_va, stack_limit, stack_base, true)),
     } {
         if jit_enabled || aot_only {
             let (ic_cap, decode_cap): (u32, u64) = match msg {
@@ -1830,7 +2293,7 @@ priv fn run_worker_task(
                 w_jit.set_aot_only(true)
             }
             if aot_enabled {
-                w_jit.set_aot_table(h.aot_table.share())
+                w_jit.set_aot_table(with_aot_table(h) { mut tbl => tbl.share() })
             }
             let ft_cfg = configure_runner_jit_fast_thunks(h, w_jit, aot_only)
             let w_obs = w_jit.share()
@@ -1942,12 +2405,12 @@ priv fn run_worker_body(
             }
             // Drain FLS exit destructors, unregister TEB/Toolhelp32 thread, and clear
             // pending APCs before signaling `done_event` (unlocked across callbacks).
-            let fls_cbs: Vec<(u64, u64)> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+            let fls_cbs: Vec<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
                 let cbs = win32_kernel32.take_fls_exit_callbacks(mut k32, tid.to_u64())
                 win32_kernel32.unregister_teb(mut k32, teb_va)
                 win32_kernel32.clear_thread_apcs(mut k32, tid)
                 win32_kernel32.unregister_snapshot_thread(mut k32, tid)
-                put_slot_mt(h, SLOT_K32, h.k32, move k32)
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                 cbs
             } else {
                 []
@@ -1963,7 +2426,7 @@ priv fn run_worker_body(
         }
         .TpWork { cb, ctx, pwk, group } => {
             defer {
-                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                with_meta(h) { mut m =>
                     dec_inflight(mut m.tp_work_inflight, pwk)
                     dec_inflight(mut m.tp_group_inflight, group)
                 }
@@ -1986,7 +2449,7 @@ priv fn finish_guest_thread(
     let cleanup_events: Option<(u64, u64)> = .None
     let exited_tid: Option<u32> = .None
     let remove_handle_tid = false
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         if m.threads.get_cloned(handle) is .Some(info) {
             exited_tid = .Some(info.tid)
             if info.closed {
@@ -2002,7 +2465,7 @@ priv fn finish_guest_thread(
         }
     }
     if remove_handle_tid || exited_tid.is_some() {
-        if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
             if remove_handle_tid {
                 win32_kernel32.unregister_thread_handle_tid(mut k32, handle)
             }
@@ -2011,17 +2474,17 @@ priv fn finish_guest_thread(
                 win32_kernel32.clear_thread_apcs(mut k32, t)
                 win32_kernel32.clear_thread_priority(mut k32, t)
             }
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         }
     }
-    if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
         let _ = win32_ntdll.nt_set_event(nt, done_event, 0u64)
         if cleanup_events is .Some((de, re)) {
             let _ = win32_ntdll.nt_close(mut nt, de)
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
         }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        notify_sync_change(h)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        notify_sync_handle(h, done_event)
     }
 }
 

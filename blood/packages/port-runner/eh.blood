@@ -31,7 +31,7 @@ priv enum EhCallbackResult {
 
 priv fn eh_push_bridge(h: RunnerHandle, ctx_va: u64) needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         let stack = m.eh_raise_ctx_vas.remove(os_tid) ?? []
         stack.push(ctx_va)
         m.eh_raise_ctx_vas.insert(os_tid, move stack)
@@ -40,7 +40,7 @@ priv fn eh_push_bridge(h: RunnerHandle, ctx_va: u64) needs { port_guest_mem.Gues
 
 priv fn eh_pop_bridge(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         if m.eh_raise_ctx_vas.remove(os_tid) is .Some(stack) {
             if !stack.is_empty() {
                 let _ = (try stack.pop()).is_ok()
@@ -54,7 +54,7 @@ priv fn eh_pop_bridge(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
 
 priv fn eh_snapshot_bridges(h: RunnerHandle) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
+    with_meta(h) { mut m =>
         match m.eh_raise_ctx_vas.get_view(os_tid) {
             .Some(v) => {
                 let out: Vec<u64> = Vec.with_capacity(v.len())
@@ -70,7 +70,7 @@ priv fn eh_snapshot_bridges(h: RunnerHandle) -> Vec<u64> needs { port_guest_mem.
 
 priv fn eh_store_temp_unwind_page(h: RunnerHandle, va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
-    let prev = std.sync.Shared.with_mutex(h.meta) { mut m =>
+    let prev = with_meta(h) { mut m =>
         let old = m.eh_unwind_pages.remove(os_tid)
         m.eh_unwind_pages.insert(os_tid, (va, len))
         old
@@ -82,7 +82,7 @@ priv fn eh_store_temp_unwind_page(h: RunnerHandle, va: u64, len: u64) needs { po
 
 priv fn eh_free_temp_unwind_page(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
     let os_tid = port_guest_mem.thr_self_id()
-    let prev = std.sync.Shared.with_mutex(h.meta) { mut m => m.eh_unwind_pages.remove(os_tid) }
+    let prev = with_meta(h) { mut m => m.eh_unwind_pages.remove(os_tid) }
     if prev is .Some(p) {
         let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
     }
@@ -100,16 +100,16 @@ priv fn invoke_guest_callback_eh(
         return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "null EH handler" } }
     }
     let tf = get_thread_frame(h)
-    let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+    let depth = with_meta(h) { mut m => m.callback_depth }
     if depth >= MAX_CALLBACK_DEPTH {
         return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "EH callback depth exceeded" } }
     }
     let .Some(cb_rsp) = callback_entry_rsp(tf.active_rsp, tf.stack_limit, tf.stack_base) else {
         return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "EH callback RSP outside stack" } }
     }
-    std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
     defer {
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
+        with_meta(h) { mut m =>
             if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
         }
     }
@@ -134,7 +134,7 @@ priv fn eh_lookup_fn(
     RunnerBaseLayers,
     x86_eh.GuestDispatch,
 } {
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .None }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .None }
     let lookup_pc = pc
     let rf_va = win32_ntdll.rtl_lookup_function_entry(mut nt, pc, img_base_out_va, hist_va)
     if rf_va == 0u64 && pc > 1u64 {
@@ -144,7 +144,7 @@ priv fn eh_lookup_fn(
             lookup_pc = pc - 1u64
         }
     }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     if rf_va != 0u64 {
         let img_base = port_guest_mem.GuestMemSys.rd_u64(img_base_out_va)
         let .Ok(rf) = try x86_eh.read_runtime_function_raw(rf_va) else { return .None }
@@ -152,7 +152,7 @@ priv fn eh_lookup_fn(
     }
     // Fallback directly to `ImageMapper` `.pdata` in case `sync_mapper_artifacts`
     // raced with a concurrent `SLOT_NT` holder when a DLL was loaded.
-    let mapped: Option<(u64, u64, pe_image.RuntimeFunction)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+    let mapped: Option<(u64, u64, pe_image.RuntimeFunction)> = with_mapper(h) { mut slot =>
         let out: Option<(u64, u64, pe_image.RuntimeFunction)> = .None
         if slot is .Some(m) {
             if m.lookup_function_entry(pc) is .Some(hit) {
@@ -234,9 +234,9 @@ priv fn run_vch_handlers(
     h: RunnerHandle,
     exc_ptrs_va: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let vch_list: Vec<u64> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+    let vch_list: Vec<u64> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
         let v = win32_kernel32.vch_handlers(k32)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         v
     } else {
         []
@@ -427,7 +427,7 @@ priv fn dispatch_guest_exception_at(
 
     // Mirror `ntdll!KiUserExceptionDispatcher`: invoke `Wow64PrepareForException`
     // before walking frame-based SEH handlers when the `.mrdata` slot is populated.
-    let wow64_slot = std.sync.Shared.with_mutex(h.meta) { mut m => m.wow64_prepare_slot }
+    let wow64_slot = with_meta(h) { mut m => m.wow64_prepare_slot }
     if wow64_slot is .Some(slot_va) && slot_va != 0u64 {
         let prep_va = port_guest_mem.GuestMemSys.rd_u64(slot_va)
         if prep_va != 0u64 {
@@ -448,9 +448,9 @@ priv fn dispatch_guest_exception_at(
 
     // Invoke registered Vectored Exception Handlers (VEH) in order BEFORE walking
     // frame-based SEH handlers, releasing `SLOT_K32` before calling guest code.
-    let veh_list: Vec<u64> = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
+    let veh_list: Vec<u64> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
         let v = win32_kernel32.veh_handlers(k32)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         v
     } else {
         []

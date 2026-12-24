@@ -911,20 +911,84 @@ pub fn build_ops_report_with_list(pe_path: str, pe_bytes: [u8], reg: win32_abi_c
     let decoded_insns: u64 = 0u64
     let decode_errors: u64 = 0u64
     let mn_seen = Vec.zeroed_u8(x86_ir.MNEMONIC_COUNT)
-    for sec in pe.sections {
-        if !sec.is_exec() || sec.raw_size == 0u32 {
+    // Build sorted, non-overlapping code ranges from `.pdata` when available
+    // (avoiding embedded jump tables / read-only data in `.text`), or fall back
+    // to executable sections, matching Rust `scanner.rs`.
+    let ranges: Vec<(u32, u32)> = []
+    let pdata = (try pe.runtime_functions()).ok() ?? []
+    if !pdata.is_empty() {
+        for rf in pdata {
+            if rf.end_rva > rf.begin_rva {
+                ranges.push((rf.begin_rva, rf.end_rva))
+            }
+        }
+    } else {
+        for sec in pe.sections {
+            if !sec.is_exec() || sec.raw_size == 0u32 {
+                continue
+            }
+            let clamped = if sec.virtual_size > 0u32 {
+                std.num.min(sec.raw_size, sec.virtual_size)
+            } else {
+                sec.raw_size
+            }
+            if clamped > 0u32 {
+                ranges.push((sec.rva, std.u32.saturating_add(sec.rva, clamped)))
+            }
+        }
+    }
+    ranges.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let last_end: u32 = 0u32
+    for rng in ranges {
+        let start = if rng.0 > last_end { rng.0 } else { last_end }
+        if rng.1 <= start {
             continue
         }
-        let off = sec.raw_offset.to_u64()
-        let len = sec.raw_size.to_u64()
-        if off >= pe_bytes.len() {
+        last_end = rng.1
+        if (try std.u64.checked_add(pe.headers.image_base, start.to_u64())) is .Err(_) {
             continue
         }
-        let end = std.num.min(std.u64.saturating_add(off, len), pe_bytes.len())
+        // Clamp each range to its containing section's `min(raw_size, virtual_size)`.
+        let sec_found = false
+        let off: u64 = 0u64
+        let end: u64 = 0u64
+        for sec in pe.sections {
+            if sec.raw_size == 0u32 {
+                continue
+            }
+            let clamped = if sec.virtual_size > 0u32 {
+                std.num.min(sec.raw_size, sec.virtual_size)
+            } else {
+                sec.raw_size
+            }
+            let sec_end = std.u32.saturating_add(sec.rva, clamped)
+            if start >= sec.rva && start < sec_end {
+                let r_end = std.num.min(rng.1, sec_end)
+                off = std.u64.saturating_add(sec.raw_offset.to_u64(), (start - sec.rva).to_u64())
+                let raw_end = std.u64.saturating_add(sec.raw_offset.to_u64(), (r_end - sec.rva).to_u64())
+                if off < pe_bytes.len() {
+                    end = std.num.min(raw_end, pe_bytes.len())
+                    sec_found = off < end
+                }
+                break
+            }
+        }
+        if !sec_found {
+            continue
+        }
         let pos = off
-        if (try std.u64.checked_add(pe.headers.image_base, sec.rva.to_u64())) is .Err(_) {
-            continue
-        }
         while pos < end {
             let packed = x86_decode_ext.decode_scan_fast(pe_bytes, pos, end)
             if packed != 0u64 {

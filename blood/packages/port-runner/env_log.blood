@@ -561,6 +561,36 @@ pub fn format_report_json(
     out
 }
 
+/// Serialize a `schema_version: 1` JSON run report including optional
+/// `fast_leaf_calls` histogram entries when non-empty.
+pub fn format_report_json_with_fast_leaf(
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    steps: u64,
+    host_calls: u64,
+    unresolved: [str],
+    modules_loaded: u64,
+    fast_leaf: [(str, u64)],
+) -> str {
+    let base = format_report_json(pe_path, exit_code, stop_reason, steps, host_calls, unresolved, modules_loaded)
+    if fast_leaf.is_empty() || base.len() < 2u64 {
+        return base
+    }
+    let out: str = base[0u64..base.len() - 2u64].clone()
+    out.push(",\"fast_leaf_calls\":[")
+    for i in 0u64..fast_leaf.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"name\":")
+        push_json_escaped(mut out, fast_leaf[i].0)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, fast_leaf[i].1)
+        out.push("}")
+    }
+    out.push("]}\n")
+    out
+}
+
 /// Write a JSON report string to `path`, logging any I/O error to stderr.
 pub fn write_report_json_file(path: str, json: str) needs { std.sys.Fs, OutputSink } {
     try {

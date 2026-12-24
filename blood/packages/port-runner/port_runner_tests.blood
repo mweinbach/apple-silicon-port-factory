@@ -2021,29 +2021,25 @@ priv fn make_test_runner_handle(
     let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, true, false, limits)
     let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
     let spawn_tx = spawn_ch.sink()
-    let handle = RunnerHandle {
-        nt: std.sync.Shared.new_mutex(.Some(move nt_state))
-        k32: std.sync.Shared.new_mutex(.Some(move k32_state))
-        crt: std.sync.Shared.new_mutex(.Some(move crt_state))
-        crt_files: std.sync.Shared.new_mutex(new_crt_file_table())
-        winmm: std.sync.Shared.new_mutex(.Some(win32_winmm.WinmmState.new()))
-        uga: std.sync.Shared.new_mutex(.Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()))
-        ws2: std.sync.Shared.new_mutex(.Some(win32_ws2.Ws2State.new()))
-        reg_state: std.sync.Shared.new_mutex(.Some(win32_registry.RegistryState.new()))
-        com: std.sync.Shared.new_mutex(.Some(move com_state))
-        ext: new_ext_states(.None)
-        jit_engines: std.sync.Shared.new_mutex(Map.new())
-        aot_table: x86_jit_exec.AotCodeTable.new()
-        aot_rt: std.sync.Shared.new_mutex(new_aot_runtime(false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None))
-        mapper: std.sync.Shared.new_mutex(.Some(move mapper))
-        meta: std.sync.Shared.new_mutex(move meta)
-        atomics: new_runner_atomics(cpu_count, interp_loops, limits)
-        sync_wake: new_wake_cell()
-        slot_wakes: new_slot_wakes()
-        last_code_gen: std.sync.Shared.new_atomic(win32_ntdll.code_gen())
-        tls_alloc_mask_lo: std.sync.Shared.new_atomic(0u64)
-        spawn_tx: move spawn_tx
-    }
+    let handle = new_runner_handle(
+        .Some(move nt_state),
+        .Some(move k32_state),
+        .Some(move crt_state),
+        new_crt_file_table(),
+        .Some(win32_winmm.WinmmState.new()),
+        .Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()),
+        .Some(win32_ws2.Ws2State.new()),
+        .Some(win32_registry.RegistryState.new()),
+        .Some(move com_state),
+        new_ext_states(.None),
+        new_aot_runtime(false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
+        .Some(move mapper),
+        move meta,
+        cpu_count,
+        interp_loops,
+        limits,
+        move spawn_tx,
+    )
     (move handle, move spawn_ch)
 }
 
@@ -2202,9 +2198,9 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
         }
 
         // Create a manual-reset event + a synthetic thread entry with a non-zero priority.
-        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { assert false; return }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { assert false; return }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             assert false
             return
         }
@@ -2216,10 +2212,10 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
         win32_kernel32.register_thread_handle_tid(mut k32, synth_th, synth_tid)
         assert win32_kernel32.set_thread_priority(mut k32, synth_th, 2i32) == 1u32
         assert win32_kernel32.get_thread_priority(k32, synth_th) == 2i32
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
 
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
+        with_meta(h) { mut m =>
             m.threads.insert(synth_th, GuestThreadInfo {
                 done_event: done_ev
                 resume_event: 0u64
@@ -2234,9 +2230,9 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
         }
         finish_guest_thread(h, synth_th, done_ev, 7u32)
         // Re-check priority cleared back to default (0) even while `synth_th` stays open (refcount=1).
-        let .Some(k32_chk) = take_slot_mt(h, SLOT_K32, h.k32) else { assert false; return }
+        let .Some(k32_chk) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { assert false; return }
         assert win32_kernel32.get_thread_priority(k32_chk, synth_th) == 0i32
-        put_slot_mt(h, SLOT_K32, h.k32, move k32_chk)
+        put_slot_with(h, SLOT_K32, move k32_chk) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
 
         provide { RunnerEventSignaler(share_runner_handle(h)) } {
             // Immediate timeout and `done_ev` already signaled.
@@ -2252,9 +2248,9 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
             assert wait_multiple_unlocked(h, 2u32, hpage, 1u32, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
 
             // Same-thread re-entrancy when `SLOT_NT` is already taken fails fast (no deadlock).
-            let .Some(nt_held) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            let .Some(nt_held) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { assert false; return }
             assert wait_single_unlocked(h, ev, 50u32, 0u32) == .Done(WAIT_FAILED_U32)
-            put_slot_mt(h, SLOT_NT, h.nt, move nt_held)
+            put_slot_with(h, SLOT_NT, move nt_held) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         }
 
         // 16 concurrent waiters wake cleanly after SLOT_NT is temporarily held and `ev` is signaled.
@@ -2280,13 +2276,13 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
                 sleep_brief_ns(100_000u64)
             }
             // Hold `SLOT_NT` briefly while waiters are active to exercise `.SlotBusy` handoff.
-            let .Some(nt_tmp) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            let .Some(nt_tmp) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { assert false; return }
             sleep_brief_ns(2_000_000u64)
-            put_slot_mt(h, SLOT_NT, h.nt, move nt_tmp)
+            put_slot_with(h, SLOT_NT, move nt_tmp) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             // Signal event and wake all parked waiters.
-            let .Some(nt_sig) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            let .Some(nt_sig) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { assert false; return }
             let _ = win32_kernel32.set_event(nt_sig, ev)
-            put_slot_mt(h, SLOT_NT, h.nt, move nt_sig)
+            put_slot_with(h, SLOT_NT, move nt_sig) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             notify_sync_change(h)
             tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
         }
@@ -3294,10 +3290,10 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
 
         // Only records when `added > 0`, and keeps the first recorded non-zero base.
         assert !record_static_fast_thunk_code_base(h, base_a, 0u64)
-        assert std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base } == 0u64
+        assert with_meta(h) { mut m => m.static_fast_thunk_code_base } == 0u64
         assert record_static_fast_thunk_code_base(h, base_a, 2u64)
         assert !record_static_fast_thunk_code_base(h, base_b, 5u64)
-        assert std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base } == base_a
+        assert with_meta(h) { mut m => m.static_fast_thunk_code_base } == base_a
 
         let alias_va: u64 = 0xFFFF_8F00_0000_0010u64
         let lazy_va: u64 = 0xFFFF_8F00_0000_0020u64
@@ -3305,13 +3301,14 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
         let exp_freq = if raw_freq == 0u64 { 1u64 } else { raw_freq }
 
         // 2. `PORT_FAST_THUNKS=0` skips cleanly without dereferencing `static_fast_thunk_code_base` or allocating `MAP_JIT`.
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
+        with_meta(h) { mut m =>
             m.aot_only = true
             m.fast_thunks_enabled = false
             m.guest_pid = 0x1337u32
             m.static_fast_thunk_code_base = base_a
             m.fast_thunk_entries = [(alias_va, .GetCurrentThreadId)]
         }
+        sync_runner_meta_flags_to_atomics(h)
         let log_off = std.sync.Shared.new_mutex(TestJitObsLog {})
         defer std.sync.Shared.release_mutex(move log_off)
         provide { TestJitObsRecorder(std.sync.Shared.share(log_off)) } {
@@ -3334,10 +3331,11 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
         }
 
         // 3. `aot_only` with `static_fast_thunk_code_base == 0` or invalid header skips cleanly without `MAP_JIT`.
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
+        with_meta(h) { mut m =>
             m.fast_thunks_enabled = true
             m.static_fast_thunk_code_base = 0u64
         }
+        sync_runner_meta_flags_to_atomics(h)
         let log_zero = std.sync.Shared.new_mutex(TestJitObsLog {})
         defer std.sync.Shared.release_mutex(move log_zero)
         provide { TestJitObsRecorder(std.sync.Shared.share(log_zero)) } {
@@ -3348,7 +3346,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             assert l.jit_regs.is_empty() && l.static_regs.is_empty()
         }
 
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = bad_bank0 }
+        with_meta(h) { mut m => m.static_fast_thunk_code_base = bad_bank0 }
+        sync_runner_meta_flags_to_atomics(h)
         let log_bad = std.sync.Shared.new_mutex(TestJitObsLog {})
         defer std.sync.Shared.release_mutex(move log_bad)
         provide { TestJitObsRecorder(std.sync.Shared.share(log_bad)) } {
@@ -3361,7 +3360,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
 
         // 4. `aot_only` with valid `rw_bank0` registers 19 k32 + 7 ntdll + alias via `register_static_fast_thunk`
         //    (zero `register_fast_thunk`, zero `MAP_JIT`, exact `#408` ntdll exclusions, pid/qpc_freq/tls_mask=0).
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+        with_meta(h) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+        sync_runner_meta_flags_to_atomics(h)
         let log_on = std.sync.Shared.new_mutex(TestJitObsLog {})
         defer std.sync.Shared.release_mutex(move log_on)
         provide { TestJitObsRecorder(std.sync.Shared.share(log_on)) } {
@@ -3424,8 +3424,9 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             assert eng_rw.jit.capacity_bytes() == 0u64 && eng_rw.jit.slab_count() == 0u64
 
             // 5. Late `static_fast_thunk_code_base` capture, lazy `ft_delta`, and TLS mask sync.
-            std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = 0u64 }
-            std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.store(1u64 << 3u64, .Release) }
+            with_meta(h) { mut m => m.static_fast_thunk_code_base = 0u64 }
+            sync_runner_meta_flags_to_atomics(h)
+            std.sync.Shared.with(h.inner) { ri => ri.tls_alloc_mask_lo.store(1u64 << 3u64, .Release) }
             let log_late = std.sync.Shared.new_mutex(TestJitObsLog {})
             defer std.sync.Shared.release_mutex(move log_late)
             provide { TestJitObsRecorder(std.sync.Shared.share(log_late)) } {
@@ -3446,10 +3447,12 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
                 defer { let _ = (try slot.eng.destroy_jit()).is_ok() }
                 sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 1u64, 0u64)
                 assert !slot.ft.enabled
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+                with_meta(h) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+                sync_runner_meta_flags_to_atomics(h)
                 sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 1u64, rw_bank0)
                 assert slot.ft.enabled && slot.ft.synced == 1u64 && slot.ft.static_base == rw_bank0
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.fast_thunk_entries.push((lazy_va, .GetLastError)) }
+                with_meta(h) { mut m => m.fast_thunk_entries.push((lazy_va, .GetLastError)) }
+                sync_runner_meta_flags_to_atomics(h)
                 slot.teb_tls_registered = 0x1000u64
                 sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 2u64, rw_bank0)
                 assert slot.ft.synced == 2u64 && slot.fast_thunk_tls_mask_synced == (1u64 << 3u64)
@@ -3507,12 +3510,13 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             let tbl_hold = tbl.share()
             defer tbl_hold.release()
 
-            std.sync.Shared.with_mutex(h.meta) { mut m =>
+            with_meta(h) { mut m =>
                 m.static_fast_thunk_code_base = rx_bank0
                 m.fast_thunks_enabled = true
                 m.guest_pid = 0x1337u32
                 m.fast_thunk_entries = [(alias_va, .GetCurrentThreadId)]
             }
+            sync_runner_meta_flags_to_atomics(h)
             let st_exec = make_runner_jit_state(true, 2048u32, false)
             st_exec.set_aot_only(true)
             st_exec.set_aot_table(move tbl)
@@ -3614,4 +3618,442 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave G1 hot-path regression tests (P0.1, P0.2, P0.3, P0.6, P2.1)
+// ---------------------------------------------------------------------------
+
+priv fn wake_bucket_waiters_test(b: WakeBucket) -> u32 {
+    b.waiters.load(.Acquire)
+}
+
+priv fn wake_table_waiters_test(t: std.sync.Shared<WakeBucket256>, idx: u64) -> u32 {
+    std.sync.Shared.with(t) { v => wake_bucket_waiters_test(wake_bucket_256_get(v, idx)) }
+}
+
+priv fn cv_waiter_count_test(h: RunnerHandle, cv_va: u64) -> u32 {
+    let idx = cv_bucket_idx(cv_va)
+    std.sync.Shared.with(h.inner) { ri => wake_table_waiters_test(ri.cv_wakes, idx) }
+}
+
+priv fn wait_until_u32_eq(
+    h: RunnerHandle,
+    cv_va: u64,
+    want: u32,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000u64)
+    while cv_waiter_count_test(h, cv_va) < want {
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        sleep_brief_ns(100_000u64)
+    }
+    true
+}
+
+priv fn wait_until_atomic_eq(
+    a: std.sync.Shared<std.sync.Atomic<u64>>,
+    want: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000u64)
+    while (std.sync.Shared.with(a) { x => x.load(.Acquire) }) < want {
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        sleep_brief_ns(100_000u64)
+    }
+    true
+}
+
+priv fn cv_bucket_wait_worker(
+    move h: RunnerHandle,
+    cv_va: u64,
+    seen_epoch: u64,
+    move woke_cnt: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    defer close_runner_handle(move h)
+    defer std.sync.Shared.release_atomic(move woke_cnt)
+    wait_cv_bucket(h, cv_va, seen_epoch, 5_000_000_000u64)
+    std.sync.Shared.with(woke_cnt) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+}
+
+priv fn cv_seq_wait_worker(
+    move h: RunnerHandle,
+    cv_va: u64,
+    seq: u64,
+    timeout_ms: u32,
+    move ok_cnt: std.sync.Shared<std.sync.Atomic<u64>>,
+    move abort_cnt: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    defer close_runner_handle(move h)
+    defer std.sync.Shared.release_atomic(move ok_cnt)
+    defer std.sync.Shared.release_atomic(move abort_cnt)
+    match wait_cv_seq(h, cv_va, seq, timeout_ms) {
+        .Some(true) => std.sync.Shared.with(ok_cnt) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        .None => std.sync.Shared.with(abort_cnt) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        .Some(false) => {}
+    }
+}
+
+priv fn release_lazy_u64_shared(move s: std.sync.Shared<LazyCell<u64>>) {
+    std.sync.Shared.release_with(move s) { move c => close_lazy_cell(move c) }
+}
+
+priv fn lazy_inc_worker(
+    move cell: std.sync.Shared<LazyCell<u64>>,
+    iters: u64,
+    move bad_busy: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { port_guest_mem.GuestMemSys } {
+    defer release_lazy_u64_shared(move cell)
+    defer std.sync.Shared.release_atomic(move bad_busy)
+    let i: u64 = 0u64
+    while i < iters {
+        let taken = std.sync.Shared.with(cell) { c => take_lazy(c) }
+        match taken {
+            .Init => std.sync.Shared.with(cell) { c => put_lazy(c, 1u64) }
+            .Ready(v) => std.sync.Shared.with(cell) { c => put_lazy(c, v + 1u64) }
+            .Busy => {
+                std.sync.Shared.with(bad_busy) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+                return
+            }
+        }
+        i += 1u64
+    }
+}
+
+test "hashed CV wake bucket: 16-waiter wake-one, wake-all, collision isolation, and shutdown" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-cv-bucket-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 4u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let page = port_guest_mem.vm_alloc(0u64, host_page_bytes(), port_guest_mem.PROT_RW, false)?
+        let cv1 = page + 0x100u64
+        let cv2 = cv1 + WAKE_BUCKET_COUNT * 8u64 // collides with cv1 in (va >> 3) & 255
+        let cv3 = page + 0x110u64
+        let cv4 = page + 0x120u64
+        assert cv_bucket_idx(cv1) == cv_bucket_idx(cv2)
+
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle_mutex(move h_mu)
+
+        // 1. Exact single-waiter wake then wake-all across 16 parked waiters.
+        let n_waiters: u64 = 16u64
+        let woke1 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move woke1)
+        let ep1 = load_cv_epoch(h, cv1)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..n_waiters {
+                let t = fork {
+                    let wh = h_mu.with { inner => share_runner_handle(inner) }
+                    let ws = std.sync.Shared.share(woke1)
+                    cv_bucket_wait_worker(move wh, cv1, ep1, move ws)
+                }
+                tasks.push_linear(move t)
+            }
+            assert wait_until_u32_eq(h, cv1, n_waiters.to_u32())
+            notify_cv_one(h, cv1)
+            assert wait_until_atomic_eq(woke1, 1u64)
+            sleep_brief_ns(5_000_000u64)
+            assert (std.sync.Shared.with(woke1) { a => a.load(.Acquire) }) == 1u64
+            notify_cv_one(h, cv1)
+            assert wait_until_atomic_eq(woke1, 2u64)
+            sleep_brief_ns(5_000_000u64)
+            assert (std.sync.Shared.with(woke1) { a => a.load(.Acquire) }) == 2u64
+            notify_cv_all(h, cv1)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert (std.sync.Shared.with(woke1) { a => a.load(.Acquire) }) == n_waiters
+
+        // 2. Hash-bucket collision isolation: waking cv1 must not wake cv2.
+        let hit_a = std.sync.Shared.new_atomic(0u64)
+        let hit_b = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hit_a)
+        defer std.sync.Shared.release_atomic(move hit_b)
+        let ep_col = load_cv_epoch(h, cv1)
+        scope {
+            let ta = fork {
+                let wh = h_mu.with { inner => share_runner_handle(inner) }
+                let sa = std.sync.Shared.share(hit_a)
+                cv_bucket_wait_worker(move wh, cv1, ep_col, move sa)
+            }
+            let tb = fork {
+                let wh = h_mu.with { inner => share_runner_handle(inner) }
+                let sb = std.sync.Shared.share(hit_b)
+                cv_bucket_wait_worker(move wh, cv2, ep_col, move sb)
+            }
+            assert wait_until_u32_eq(h, cv1, 2u32)
+            notify_cv_one(h, cv1)
+            assert wait_until_atomic_eq(hit_a, 1u64)
+            sleep_brief_ns(5_000_000u64)
+            assert (std.sync.Shared.with(hit_b) { a => a.load(.Acquire) }) == 0u64
+            notify_cv_one(h, cv2)
+            std.tasks.Task.join_ok(move ta)
+            std.tasks.Task.join_ok(move tb)
+        }
+        assert (std.sync.Shared.with(hit_b) { a => a.load(.Acquire) }) == 1u64
+
+        // 3. `wait_cv_seq` with `WakeConditionVariable` + `WakeAllConditionVariable`.
+        win32_kernel32.initialize_condition_variable(cv3)
+        let ok3 = std.sync.Shared.new_atomic(0u64)
+        let ab3 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ok3)
+        defer std.sync.Shared.release_atomic(move ab3)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..n_waiters {
+                let t = fork {
+                    let wh = h_mu.with { inner => share_runner_handle(inner) }
+                    let os = std.sync.Shared.share(ok3)
+                    let abs = std.sync.Shared.share(ab3)
+                    cv_seq_wait_worker(move wh, cv3, 0u64, 5_000u32, move os, move abs)
+                }
+                tasks.push_linear(move t)
+            }
+            assert wait_until_u32_eq(h, cv3, n_waiters.to_u32())
+            win32_kernel32.wake_condition_variable(cv3)
+            notify_cv_one(h, cv3)
+            win32_kernel32.wake_all_condition_variable(cv3)
+            notify_cv_all(h, cv3)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert (std.sync.Shared.with(ok3) { a => a.load(.Acquire) }) == n_waiters
+        assert (std.sync.Shared.with(ab3) { a => a.load(.Acquire) }) == 0u64
+
+        // 4. Shutdown broadcast wakes all 16 infinite-timeout waiters without deadlock.
+        win32_kernel32.initialize_condition_variable(cv4)
+        let ok4 = std.sync.Shared.new_atomic(0u64)
+        let ab4 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ok4)
+        defer std.sync.Shared.release_atomic(move ab4)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..n_waiters {
+                let t = fork {
+                    let wh = h_mu.with { inner => share_runner_handle(inner) }
+                    let os = std.sync.Shared.share(ok4)
+                    let abs = std.sync.Shared.share(ab4)
+                    cv_seq_wait_worker(move wh, cv4, 0u64, INFINITE_MS, move os, move abs)
+                }
+                tasks.push_linear(move t)
+            }
+            assert wait_until_u32_eq(h, cv4, n_waiters.to_u32())
+            mark_process_exiting(h)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert (std.sync.Shared.with(ok4) { a => a.load(.Acquire) }) == 0u64
+        assert (std.sync.Shared.with(ab4) { a => a.load(.Acquire) }) == n_waiters
+    }
+}
+
+test "LazyCell concurrent take_lazy/put_lazy contention completes without deadlock" {
+    provide {
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+    } {
+        let cell = std.sync.Shared.new(new_lazy_cell(LazySlot<u64>.Uninit))
+        defer release_lazy_u64_shared(move cell)
+        // Verify uninit -> re-entrant Busy -> release_lazy_uninit reset.
+        assert std.sync.Shared.with(cell) { c => take_lazy(c) } is .Init
+        assert std.sync.Shared.with(cell) { c => take_lazy(c) } is .Busy
+        std.sync.Shared.with(cell) { c => release_lazy_uninit(c) }
+
+        let bad_busy = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move bad_busy)
+        let n_workers: u64 = 8u64
+        let iters: u64 = 100u64
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..n_workers {
+                let t = fork {
+                    let cs = std.sync.Shared.share(cell)
+                    let bs = std.sync.Shared.share(bad_busy)
+                    lazy_inc_worker(move cs, iters, move bs)
+                }
+                tasks.push_linear(move t)
+            }
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert (std.sync.Shared.with(bad_busy) { a => a.load(.Acquire) }) == 0u64
+        let final_val = std.sync.Shared.with(cell) { c => take_lazy_opt(c) }
+        assert final_val == .Some(n_workers * iters)
+    }
+}
+
+test "RunnerAtomics visibility, single-Shared RunnerHandle, fast-leaf histogram, and dynamic fast-thunk count" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-atomics-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        assert std.sync.Shared.strong_count(h.inner) == 1u64
+        let h2 = share_runner_handle(h)
+        defer close_runner_handle(move h2)
+        assert std.sync.Shared.strong_count(h.inner) == 2u64
+
+        // `pending_stop` write-once, visibility across handles, and clear.
+        assert meta_get_pending(h2) is .None
+        meta_set_pending_if_none(h, .Exit { code: 7u32, reason: "stop-test" })
+        assert meta_get_pending(h2) is .Exit { code: 7u32, reason: "stop-test" }
+        meta_set_pending_if_none(h, .Fault { exit_code: 9u8, reason: "ignored" })
+        assert meta_get_pending(h2) is .Exit { code: 7u32, reason: "stop-test" }
+        meta_clear_pending(h2)
+        assert meta_get_pending(h) is .None
+
+        // `trace_gpu`, `host_calls`, and `steps_used` atomic visibility.
+        assert !meta_trace_gpu(h2)
+        set_runner_trace_gpu(h, true)
+        assert meta_trace_gpu(h2)
+        set_runner_trace_gpu(h2, false)
+        assert !meta_trace_gpu(h)
+        add_host_calls(h, 42u64)
+        assert load_host_calls(h2) == 42u64
+        record_runner_steps(h2, 123u64)
+        assert load_steps_used(h) == 123u64
+
+        // Atomic fast-leaf histogram + JSON field formatting.
+        for _ in 0u64..3u64 {
+            record_fast_leaf_k32(h, win32_kernel32.EXP_GET_LAST_ERROR)
+        }
+        for _ in 0u64..5u64 {
+            record_fast_leaf_crt(h2, win32_crt.EXP_MEMCPY)
+        }
+        let hist = collect_fast_leaf_histogram(h)
+        assert hist.len() == 2u64
+        assert hist[0].1 == 5u64 && hist[0].0.ends_with("[fast-leaf]")
+        assert hist[1].1 == 3u64 && hist[1].0.ends_with("[fast-leaf]")
+        let js = format_report_json_with_fast_leaf("app.exe", 0u8, "exit", 123u64, 42u64, [], 1u64, hist.view_of())
+        assert js.contains("\"fast_leaf_calls\":")
+
+        // Dynamic `FAST_THUNK_COUNT` sizing (#458).
+        let (addrs, any) = resolve_static_fast_thunk_addrs(0u64)
+        assert !any && addrs.len() == x86_jit.FAST_THUNK_COUNT.to_u64()
+        let empty_addrs: [u64] = []
+        assert static_fast_thunk_addr_for(empty_addrs, .GetLastError) == 0u64
+    }
+}
+
+test "ops-report filters .text scan to sorted non-overlapping .pdata ranges clamped to section size" {
+    let reg = win32_abi_core.DllRegistry.new()
+    // Offset 0..2: `nop; ret` (2 insns), offset 4..5: `ret` (1 insn),
+    // offset 16..32: `0x06` (PUSH ES, invalid in x86-64 mode).
+    let code: Vec<u8> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        code.push(0x06u8)
+    }
+    code[0] = 0x90u8
+    code[1] = 0xC3u8
+    code[4] = 0xC3u8
+    let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [], [])
+
+    // Without `.pdata`, linear sweep scans the invalid `0x06` bytes.
+    let (rep_no_pdata, _) = build_ops_report("nopdata.exe", pe_bytes.view_of(), reg)
+    assert !rep_no_pdata.contains("decode_errors=0")
+
+    // With unsorted, overlapping `.pdata` entries covering only [0..2) and [4..5),
+    // embedded `0x06` garbage outside `.pdata` is ignored.
+    let pd_off = TEST_RODATA_RVA.to_u64()
+    wr32(mut pe_bytes, pd_off + 0u64, TEST_TEXT_RVA + 4u32)
+    wr32(mut pe_bytes, pd_off + 4u64, TEST_TEXT_RVA + 5u32)
+    wr32(mut pe_bytes, pd_off + 8u64, 0u32)
+    wr32(mut pe_bytes, pd_off + 12u64, TEST_TEXT_RVA + 0u32)
+    wr32(mut pe_bytes, pd_off + 16u64, TEST_TEXT_RVA + 2u32)
+    wr32(mut pe_bytes, pd_off + 20u64, 0u32)
+    wr32(mut pe_bytes, pd_off + 24u64, TEST_TEXT_RVA + 0u32)
+    wr32(mut pe_bytes, pd_off + 28u64, TEST_TEXT_RVA + 1u32)
+    wr32(mut pe_bytes, pd_off + 32u64, 0u32)
+    // IMAGE_DIRECTORY_ENTRY_EXCEPTION (index 3) at opt (0x98) + 112 + 24 = 0x120.
+    wr32(mut pe_bytes, 0x120u64, TEST_RODATA_RVA)
+    wr32(mut pe_bytes, 0x124u64, 36u32)
+    let (rep_pdata, _) = build_ops_report("withpdata.exe", pe_bytes.view_of(), reg)
+    assert rep_pdata.contains("decoded_instructions: 3 (")
+    assert rep_pdata.contains("decode_errors=0")
+
+    // `.pdata` range extending past `.text` `min(raw_size, virtual_size)` is clamped.
+    wr32(mut pe_bytes, 0x188u64 + 8u64, 2u32) // .text VirtualSize = 2
+    wr32(mut pe_bytes, pd_off + 0u64, TEST_TEXT_RVA)
+    wr32(mut pe_bytes, pd_off + 4u64, TEST_TEXT_RVA + 32u32)
+    wr32(mut pe_bytes, pd_off + 8u64, 0u32)
+    wr32(mut pe_bytes, 0x124u64, 12u32)
+    let (rep_clamped, _) = build_ops_report("clamped.exe", pe_bytes.view_of(), reg)
+    assert rep_clamped.contains("decoded_instructions: 2 (")
+    assert rep_clamped.contains("decode_errors=0")
+}
+
+test "AOT prewarm filter skips mode=builtin, disabled, and aliased-to-builtin DLLs" {
+    let manifest_toml = """
+        name = "test-app"
+        exe = "test.exe"
+        builtin_overrides = "legacy_mw.dll=builtin,guest_mw.dll=guest,dead_mw.dll=disabled"
+        [dlls]
+        "custom_mw.dll" = "builtin"
+        "alias_mw.dll" = "alias:custom_mw.dll"
+        "strict_mw.dll" = "guest-only"
+    """
+    let manifest = port_manifest.manifest.GameManifest.parse(manifest_toml)
+    let routing = manifest.routing_table([], .None)
+    let empty_skip: Set<str> = Set.new()
+
+    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "custom_mw.dll")
+    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "CUSTOM_MW.DLL")
+    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "legacy_mw.dll")
+    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "alias_mw.dll")
+    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "dead_mw.dll")
+    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "guest_mw.dll")
+    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "strict_mw.dll")
+    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "plain_app.dll")
+    // Main executable (`is_dll = false`) is never skipped as a builtin DLL override.
+    assert !should_skip_aot_prewarm_module(routing, empty_skip, false, false, false, true, "custom_mw.dll")
+    // When builtin overrides are globally disabled (`"0"`), guest DLL is prewarmed.
+    let routing_off = manifest.routing_table([], .Some("0"))
+    assert !should_skip_aot_prewarm_module(routing_off, empty_skip, true, false, false, true, "custom_mw.dll")
 }

@@ -386,10 +386,10 @@ priv fn release_client_handle(mut st: AudioComState, client_handle: u64) -> bool
 priv fn take_or_init_audio(
     h: RunnerHandle,
 ) -> Option<win32_audio.AudioState> needs { port_guest_mem.GuestMemSys, win32_audio.CoreAudioSys } {
-    match take_lazy(h.ext.audio) {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.audio) }) {
         .Ready(s) => .Some(move s)
         .Init => {
-            let live = std.sync.Shared.with_mutex(h.meta) { mut m => m.live_audio }
+            let live = with_meta(h) { mut m => m.live_audio }
             let s = if live {
                 win32_audio.AudioState.new_from_host(false)
             } else {
@@ -404,7 +404,7 @@ priv fn take_or_init_audio(
 priv fn take_or_init_audio_com(
     h: RunnerHandle,
 ) -> Option<AudioComState> needs { port_guest_mem.GuestMemSys } {
-    match take_lazy(h.ext.audio_com) {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.audio_com) }) {
         .Ready(s) => .Some(move s)
         .Init => .Some(new_audio_com_state())
         .Busy => .None
@@ -420,9 +420,9 @@ priv fn u32_lo(v: u64) -> u32 {
 }
 
 priv fn co_task_mem_alloc_runner(h: RunnerHandle, cb: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let .Some(cs) = take_slot_mt(h, SLOT_COM, h.com) else { return 0u64 }
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else { return 0u64 }
     let ptr = win32_com_shell.co_task_mem_alloc(mut cs, cb)
-    put_slot_mt(h, SLOT_COM, h.com, move cs)
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
     ptr
 }
 
@@ -466,12 +466,12 @@ priv fn resolve_nt_event_slot(h: RunnerHandle, event_handle: u64) -> u64 needs {
     if event_handle == 0u64 {
         return 0u64
     }
-    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return 0u64 }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return 0u64 }
     let addr = match nt.handles.get(event_handle) {
         .Some(.Event(ev)) => ev.addr
         _ => 0u64
     }
-    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     addr
 }
 
@@ -493,7 +493,7 @@ priv fn create_mm_enumerator_com(
     let .Some(ast) = take_or_init_audio(h) else {
         return .Err(.Fail)
     }
-    put_lazy(h.ext.audio, move ast)
+    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
     let .Some(cst) = take_or_init_audio_com(h) else {
         return .Err(.Fail)
     }
@@ -504,7 +504,7 @@ priv fn create_mm_enumerator_com(
         device: .None
         devices: []
     })
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     match res {
         .Some(va) => .Ok(va)
         .None => .Err(.OutOfMemory)
@@ -522,7 +522,7 @@ priv fn create_audio_class_factory_com(
         device: .None
         devices: []
     })
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     res
 }
 
@@ -557,7 +557,7 @@ priv fn read_audio_obj_device(h: RunnerHandle, this_va: u64) -> Option<win32_aud
         }
         .None => .None
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     dev
 }
 
@@ -571,7 +571,7 @@ priv fn read_audio_obj_client(
         .Some(obj) if obj.kind == expected && obj.client_handle != 0u64 => .Some(obj.client_handle)
         _ => .None
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     ch
 }
 
@@ -586,7 +586,7 @@ priv fn audio_com_addref(h: RunnerHandle, this_va: u64) -> DispatchAction needs 
         }
         .None => 0u32
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     .Continue { rax: next.to_u64() }
 }
 
@@ -616,11 +616,11 @@ priv fn audio_com_release(
             rem = 0u32
         }
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     if close_ch != 0u64 {
         if take_or_init_audio(h) is .Some(ast) {
             let _ = ast.close_client(close_ch)
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
         }
     }
     .Continue { rax: rem.to_u64() }
@@ -711,7 +711,7 @@ priv fn audio_com_query_interface(
     } else {
         hr = win32_abi_core.E_INVALIDARG
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     if hr == win32_abi_core.S_OK {
         let _ = (try port_guest_mem.wr_u64(ppv_va, out_va)).is_ok()
     }
@@ -732,7 +732,7 @@ priv fn dispatch_mm_enumerator(
             if (try port_guest_mem.wr_u64(r9, 0u64)) is .Err(_) { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let list_res = try ast.enumerator.enum_audio_endpoints(u32_lo(rdx), u32_lo(r8))
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let devs = match move list_res {
                 .Ok(v) => move v
                 .Err(e) => return hr_ret(e.raw)
@@ -745,7 +745,7 @@ priv fn dispatch_mm_enumerator(
                 device: .None
                 devices: move devs
             })
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r9, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -756,7 +756,7 @@ priv fn dispatch_mm_enumerator(
             if (try port_guest_mem.wr_u64(r9, 0u64)) is .Err(_) { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let dev_res = try ast.enumerator.get_default_audio_endpoint(u32_lo(rdx), u32_lo(r8))
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let dev = match move dev_res {
                 .Ok(d) => move d
                 .Err(e) => return hr_ret(e.raw)
@@ -769,7 +769,7 @@ priv fn dispatch_mm_enumerator(
                 device: .Some(move dev)
                 devices: []
             })
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r9, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -780,7 +780,7 @@ priv fn dispatch_mm_enumerator(
             if (try port_guest_mem.wr_u64(r8, 0u64)) is .Err(_) { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let dev_res = try ast.enumerator.get_device_guest(rdx)
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let dev = match move dev_res {
                 .Ok(d) => move d
                 .Err(e) => return hr_ret(e.raw)
@@ -793,7 +793,7 @@ priv fn dispatch_mm_enumerator(
                 device: .Some(move dev)
                 devices: []
             })
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -812,7 +812,7 @@ priv fn dispatch_mm_enumerator(
             if !present {
                 cst.notify_callbacks.push(rdx)
             }
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             hr_ret(win32_abi_core.S_OK)
         }
         // UnregisterEndpointNotificationCallback(pClient)
@@ -830,7 +830,7 @@ priv fn dispatch_mm_enumerator(
                 }
             }
             cst.notify_callbacks = move keep
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             if found { hr_ret(win32_abi_core.S_OK) } else { hr_ret(win32_audio.E_NOTFOUND) }
         }
         _ => hr_ret(win32_abi_core.E_NOTIMPL)
@@ -853,7 +853,7 @@ priv fn dispatch_mm_collection(
                 .Some(obj) if obj.kind == .Collection => .Some(obj.devices.len().to_u32())
                 _ => .None
             }
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(cnt) = cnt_opt else { return hr_ret(win32_abi_core.E_INVALIDARG) }
             let _ = (try port_guest_mem.wr_u32(rdx, cnt)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -878,7 +878,7 @@ priv fn dispatch_mm_collection(
                 })
                 .None => .None
             }
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_INVALIDARG) }
             let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -918,7 +918,7 @@ priv fn dispatch_mm_device(
                     device: .Some(dev.dup())
                     devices: []
                 })
-                put_lazy(h.ext.audio_com, move cst)
+                put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
                 let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
                 let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
                 if meta_trace_gpu(h) {
@@ -937,7 +937,7 @@ priv fn dispatch_mm_device(
             }
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let ch_res = try ast.create_client(dev.dup())
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let ch = match ch_res {
                 .Ok(c) => c
                 .Err(e) => return hr_ret(e.raw)
@@ -945,7 +945,7 @@ priv fn dispatch_mm_device(
             let .Some(cst) = take_or_init_audio_com(h) else {
                 if take_or_init_audio(h) is .Some(ast2) {
                     let _ = ast2.close_client(ch)
-                    put_lazy(h.ext.audio, move ast2)
+                    put_lazy_with(h, move ast2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 }
                 return hr_ret(win32_abi_core.E_FAIL)
             }
@@ -960,11 +960,11 @@ priv fn dispatch_mm_device(
             if va_opt.is_none() {
                 let _ = release_client_handle(mut cst, ch)
             }
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else {
                 if take_or_init_audio(h) is .Some(ast2) {
                     let _ = ast2.close_client(ch)
-                    put_lazy(h.ext.audio, move ast2)
+                    put_lazy_with(h, move ast2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 }
                 return hr_ret(win32_abi_core.E_OUTOFMEMORY)
             }
@@ -993,7 +993,7 @@ priv fn dispatch_mm_device(
                 device: .Some(dev.dup())
                 devices: []
             })
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -1114,7 +1114,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => (c.client_format().rate, c.client_format().channels, !c.is_headless())
                 .None => (0u32, 0u16, false)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             if meta_trace_gpu(h) {
                 emit_stderr_line("[audio] init hr=${win32_abi_core.format_hex_u64(hr.cast_unsigned().to_u64())} rate=$rate ch=$channels flags=${win32_abi_core.format_hex_u64(u32_lo(r8).to_u64())} buf_hns=${r9.cast_signed()} live=$live")
             }
@@ -1131,7 +1131,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => .Err(win32_abi_core.E_HANDLE)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             match res {
                 .Ok(n) => {
                     let _ = (try port_guest_mem.wr_u32(rdx, n)).is_ok()
@@ -1151,7 +1151,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => .Err(win32_abi_core.E_HANDLE)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             match res {
                 .Ok(n) => {
                     let _ = (try port_guest_mem.wr_u64(rdx, n.cast_unsigned())).is_ok()
@@ -1171,7 +1171,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => .Err(win32_abi_core.E_HANDLE)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             match res {
                 .Ok(n) => {
                     let _ = (try port_guest_mem.wr_u32(rdx, n)).is_ok()
@@ -1201,7 +1201,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => c.is_format_supported(share_mode, fmt)
                 .None => win32_audio.FormatSupport.Unsupported(win32_abi_core.E_HANDLE)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             match sup {
                 .Exact => hr_ret(win32_abi_core.S_OK)
                 .Closest(best) => {
@@ -1224,7 +1224,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => .Some(c.get_mix_format())
                 .None => .None
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let .Some(fmt) = fmt_opt else { return hr_ret(win32_abi_core.E_HANDLE) }
             let (ptr, _) = alloc_cotask_waveformat(h, fmt)
             if ptr == 0u64 { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
@@ -1239,7 +1239,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => .Some(c.get_device_period())
                 .None => .None
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let .Some((def_p, min_p)) = per_opt else { return hr_ret(win32_abi_core.E_HANDLE) }
             if rdx != 0u64 { let _ = (try port_guest_mem.wr_u64(rdx, def_p.cast_unsigned())).is_ok() }
             if r8 != 0u64 { let _ = (try port_guest_mem.wr_u64(r8, min_p.cast_unsigned())).is_ok() }
@@ -1253,7 +1253,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => c.is_headless()
                 .None => false
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             if hr == win32_abi_core.S_OK && headless {
                 notify_headless_audio_started(h)
             }
@@ -1266,14 +1266,14 @@ priv fn dispatch_audio_client(
         11u64 => {
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let hr = ast.client_stop(ch)
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             hr_ret(hr)
         }
         // Reset()
         12u64 => {
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let hr = ast.client_reset(ch)
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             hr_ret(hr)
         }
         // SetEventHandle(eventHandle)
@@ -1282,7 +1282,7 @@ priv fn dispatch_audio_client(
             if slot_va == 0u64 { return hr_ret(win32_abi_core.E_INVALIDARG) }
             let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let hr = ast.client_set_event_handle(ch, slot_va)
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             hr_ret(hr)
         }
         // GetService(riid, ppv)
@@ -1299,7 +1299,7 @@ priv fn dispatch_audio_client(
                     .Some(c) => .Some(c.session_guid())
                     .None => .None
                 }
-                put_lazy(h.ext.audio, move ast)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 let .Some(guid) = sguid else { return hr_ret(win32_abi_core.E_HANDLE) }
                 let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                 let dev_id = match cst.objects.get_view(this_va) {
@@ -1318,7 +1318,7 @@ priv fn dispatch_audio_client(
                     device: .None
                     devices: []
                 })
-                put_lazy(h.ext.audio_com, move cst)
+                put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
                 let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
                 let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
                 return hr_ret(win32_abi_core.S_OK)
@@ -1346,7 +1346,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => false
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             if !initialized {
                 return hr_ret(win32_audio.AUDCLNT_E_NOT_INITIALIZED)
             }
@@ -1362,7 +1362,7 @@ priv fn dispatch_audio_client(
             if va_opt.is_none() {
                 let _ = release_client_handle(mut cst, ch)
             }
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r8, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -1408,7 +1408,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => .Err(win32_abi_core.E_HANDLE)
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let .Ok((df, ff, mn, mx)) = res else {
                 return hr_ret(match res { .Err(e) => e, .Ok(_) => win32_abi_core.E_FAIL })
             }
@@ -1433,7 +1433,7 @@ priv fn dispatch_audio_client(
                 }
                 .None => .None
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             let .Some((fmt, df)) = res else { return hr_ret(win32_abi_core.E_HANDLE) }
             let (ptr, _) = alloc_cotask_waveformat(h, fmt)
             if ptr == 0u64 { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
@@ -1462,7 +1462,7 @@ priv fn dispatch_audio_client(
                 .Some(c) => !c.is_headless()
                 .None => false
             }
-            put_lazy(h.ext.audio, move ast)
+            put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
             if meta_trace_gpu(h) {
                 emit_stderr_line("[audio] init-shared hr=${win32_abi_core.format_hex_u64(hr.cast_unsigned().to_u64())} rate=${fmt.rate} ch=${fmt.channels} frames=$frames flags=${win32_abi_core.format_hex_u64(u32_lo(rdx).to_u64())} live=$live")
             }
@@ -1517,7 +1517,7 @@ priv fn dispatch_audio_com(
                     if (try port_guest_mem.wr_u64(r8, 0u64)) is .Err(_) { return hr_ret(win32_abi_core.E_POINTER) }
                     let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                     let res = try ast.client_get_buffer(ch, u32_lo(rdx))
-                    put_lazy(h.ext.audio, move ast)
+                    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                     match res {
                         .Ok(ptr) => {
                             let _ = (try port_guest_mem.wr_u64(r8, ptr)).is_ok()
@@ -1530,7 +1530,7 @@ priv fn dispatch_audio_com(
                 4u64 => {
                     let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                     let hr = ast.client_release_buffer(ch, u32_lo(rdx), u32_lo(r8))
-                    put_lazy(h.ext.audio, move ast)
+                    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                     hr_ret(hr)
                 }
                 _ => hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1552,7 +1552,7 @@ priv fn dispatch_audio_com(
                         }
                         .None => .Err(win32_abi_core.E_HANDLE)
                     }
-                    put_lazy(h.ext.audio, move ast)
+                    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                     match res {
                         .Ok(f) => {
                             let _ = (try port_guest_mem.wr_u64(rdx, f)).is_ok()
@@ -1568,7 +1568,7 @@ priv fn dispatch_audio_com(
                         .Some(c) => win32_audio.AudioClock.get_position_guest(c, rdx, r8)
                         .None => win32_abi_core.E_HANDLE
                     }
-                    put_lazy(h.ext.audio, move ast)
+                    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                     hr_ret(hr)
                 }
                 // GetCharacteristics(pdwCharacteristics)
@@ -1605,7 +1605,7 @@ priv fn dispatch_audio_com(
                 4u64 => {
                     let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                     let hr = ast.lock_server(u32_lo(rdx) != 0u32)
-                    put_lazy(h.ext.audio, move ast)
+                    put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                     hr_ret(hr)
                 }
                 _ => hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1633,7 +1633,7 @@ priv fn take_audio_trace_activate(h: RunnerHandle) -> u32 needs { port_guest_mem
         cst.trace_activates += 1u32
     }
     let n = cst.trace_activates
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     n
 }
 
@@ -1643,7 +1643,7 @@ priv fn take_audio_trace_call(h: RunnerHandle) -> u32 needs { port_guest_mem.Gue
         cst.trace_calls += 1u32
     }
     let n = cst.trace_calls
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     n
 }
 
@@ -1735,7 +1735,7 @@ priv fn dispatch_simple_volume(
         .Some(obj) if obj.kind == .SimpleVolume => .Some((obj.client_handle, obj.session_id))
         _ => .None
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     let .Some((ch, sid)) = ref_info else { return hr_ret(win32_abi_core.E_INVALIDARG) }
     if ch != 0u64 {
         match slot {
@@ -1751,7 +1751,7 @@ priv fn dispatch_simple_volume(
                 let level = std.f32.from_bits(x1_bits)
                 let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                 let hr = ast.client_set_master_volume(ch, level, ctx)
-                put_lazy(h.ext.audio, move ast)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 return hr_ret(hr)
             }
             4u64 => {
@@ -1760,7 +1760,7 @@ priv fn dispatch_simple_volume(
                     .Some(c) => win32_audio.SimpleAudioVolume.get_master_volume_guest(c, rdx)
                     .None => win32_abi_core.E_HANDLE
                 }
-                put_lazy(h.ext.audio, move ast)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 return hr_ret(hr)
             }
             5u64 => {
@@ -1774,7 +1774,7 @@ priv fn dispatch_simple_volume(
                 }
                 let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
                 let hr = ast.client_set_mute(ch, u32_lo(rdx) != 0u32, ctx)
-                put_lazy(h.ext.audio, move ast)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 return hr_ret(hr)
             }
             6u64 => {
@@ -1783,7 +1783,7 @@ priv fn dispatch_simple_volume(
                     .Some(c) => win32_audio.SimpleAudioVolume.get_mute_guest(c, rdx)
                     .None => win32_abi_core.E_HANDLE
                 }
-                put_lazy(h.ext.audio, move ast)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
                 return hr_ret(hr)
             }
             _ => return hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1793,7 +1793,7 @@ priv fn dispatch_simple_volume(
     let idx = sid - 1u64
     let .Some(cst2) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
     if idx >= cst2.sessions.len() {
-        put_lazy(h.ext.audio_com, move cst2)
+        put_lazy_with(h, move cst2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
         return hr_ret(win32_abi_core.E_INVALIDARG)
     }
     let hr = match slot {
@@ -1829,7 +1829,7 @@ priv fn dispatch_simple_volume(
         }
         _ => win32_abi_core.E_NOTIMPL
     }
-    put_lazy(h.ext.audio_com, move cst2)
+    put_lazy_with(h, move cst2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     hr_ret(hr)
 }
 
@@ -1867,7 +1867,7 @@ priv fn dispatch_session_manager(
                 device: .None
                 devices: []
             })
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
             let _ = (try port_guest_mem.wr_u64(r9, va)).is_ok()
             hr_ret(win32_abi_core.S_OK)
@@ -1882,14 +1882,14 @@ priv fn dispatch_session_manager(
             if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             push_unique_u64(mut cst.mgr_notifs, rdx)
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             hr_ret(win32_abi_core.S_OK)
         }
         7u64 => {
             if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let _ = remove_u64(mut cst.mgr_notifs, rdx)
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             hr_ret(win32_abi_core.S_OK)
         }
         // RegisterDuckNotification(sessionID, duckNotification)
@@ -1897,7 +1897,7 @@ priv fn dispatch_session_manager(
             if r8 == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             push_unique_u64(mut cst.duck_notifs, r8)
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             hr_ret(win32_abi_core.S_OK)
         }
         // UnregisterDuckNotification(duckNotification)
@@ -1905,7 +1905,7 @@ priv fn dispatch_session_manager(
             if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
             let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
             let _ = remove_u64(mut cst.duck_notifs, rdx)
-            put_lazy(h.ext.audio_com, move cst)
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
             hr_ret(win32_abi_core.S_OK)
         }
         _ => hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1924,7 +1924,7 @@ priv fn dispatch_session_control(
         _ => 0u64
     }
     if sid == 0u64 || sid - 1u64 >= cst.sessions.len() {
-        put_lazy(h.ext.audio_com, move cst)
+        put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
         return hr_ret(win32_abi_core.E_INVALIDARG)
     }
     let idx = sid - 1u64
@@ -1937,7 +1937,7 @@ priv fn dispatch_session_control(
             12u64 => "${s.device_id}|session"
             _ => "${s.device_id}|session|1"
         }
-        put_lazy(h.ext.audio_com, move cst)
+        put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
         if rdx == 0u64 { return hr_ret(win32_abi_core.E_POINTER) }
         let ptr = alloc_cotask_wstr(h, text)
         if ptr == 0u64 { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
@@ -2008,6 +2008,6 @@ priv fn dispatch_session_control(
         16u64 => win32_abi_core.S_OK
         _ => win32_abi_core.E_NOTIMPL
     }
-    put_lazy(h.ext.audio_com, move cst)
+    put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
     hr_ret(hr)
 }
