@@ -1,0 +1,940 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_fmod_openal_ext` (slot `0x88`: 197 `fmod.dll` + 28 `openal32.dll`).
+
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Test helpers & deterministic mock `FmodOpenAlExtHost`
+// ---------------------------------------------------------------------------
+
+priv struct MockHostState {
+    files: Map<str, Vec<u8>>
+    devices: Vec<HostAudioDevice>
+    version_tag: Option<u32>
+    fail_init_code: Option<i32>
+    active_notifies: u32
+    cur_ctx: u64
+    valid_dev: u64
+    last_al_err: i32
+    last_alc_err: i32
+    last_alc_err_dev: u64
+    buf_id: u32
+    buf_freq: i32
+    buf_bits: i32
+    buf_ch: i32
+    buf_size: i32
+    src_id: u32
+    src_pos: Vec3
+    listener_gain: f32
+    listener_pos: Vec3
+    listener_orient: AlOrientation
+    doppler_factor: f64
+    speed_of_sound: f64
+    distance_model: f64
+    remote_doppler_vel: Option<f32>
+    accept_remote_doppler: bool
+    procs: Map<str, u64>
+}
+
+priv fn mock_new() -> MockHostState {
+    MockHostState {
+        files: Map.new()
+        devices: []
+        version_tag: .None
+        fail_init_code: .None
+        active_notifies: 0u32
+        cur_ctx: 0u64
+        valid_dev: 0u64
+        last_al_err: AL_NO_ERROR
+        last_alc_err: ALC_NO_ERROR
+        last_alc_err_dev: 0u64
+        buf_id: 0u32
+        buf_freq: 44_100
+        buf_bits: 16
+        buf_ch: 2
+        buf_size: 400
+        src_id: 0u32
+        src_pos: Vec3.default()
+        listener_gain: 1.0f32
+        listener_pos: Vec3.default()
+        listener_orient: AlOrientation.default()
+        doppler_factor: 1.5f64
+        speed_of_sound: 343.3f64
+        distance_model: 0xD002u32.to_f64()
+        remote_doppler_vel: .None
+        accept_remote_doppler: false
+        procs: Map.new()
+    }
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv fn latch_al(mut s: MockHostState, err: i32) {
+    if s.last_al_err == AL_NO_ERROR { s.last_al_err = err }
+}
+
+priv layer MockHost(move shared: std.sync.Shared<std.sync.Mutex<MockHostState>>): FmodOpenAlExtHost {
+    defer release_mock(move shared)
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn read_file(path: str) -> Result<Vec<u8>, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.files.get_view_str(path) {
+                .Some(v) => .Ok(slice_to_vec(v.view_of(), 0u64, v.len()))
+                .None => .Err(FMOD_ERR_FILE_NOTFOUND)
+            }
+        }
+    }
+    fn output_devices() -> Vec<HostAudioDevice> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let out: Vec<HostAudioDevice> = []
+            for i in 0u64..s.devices.len() {
+                out.push(HostAudioDevice {
+                    name: s.devices[i].name.clone()
+                    uid: s.devices[i].uid.clone()
+                    rate: s.devices[i].rate
+                    channels: s.devices[i].channels
+                })
+            }
+            out
+        }
+    }
+    fn fmod_version_tag() -> Option<u32> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.version_tag }
+    }
+    fn on_fmod_output_init(_sys: u64, _ot: u32, _drv: i32) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.fail_init_code {
+                .Some(e) => .Err(e)
+                .None => .Ok(())
+            }
+        }
+    }
+    fn notify_fmod_active(active: bool) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if active { s.active_notifies += 1u32 }
+        }
+    }
+    fn al_current_context() -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.cur_ctx }
+    }
+    fn al_is_valid_device(device: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => device != 0u64 && device == s.valid_dev }
+    }
+    fn al_set_error(err: i32) {
+        std.sync.Shared.with_mutex(shared) { mut s => latch_al(mut s, err) }
+    }
+    fn alc_set_error(device: u64, err: i32) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.last_alc_err == ALC_NO_ERROR {
+                s.last_alc_err = err
+                s.last_alc_err_dev = device
+            }
+        }
+    }
+    fn al_is_buffer(buffer: u32) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.cur_ctx != 0u64 && buffer != 0u32 && buffer == s.buf_id }
+    }
+    fn al_get_buffer_i(buffer: u32, param: i32) -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.cur_ctx == 0u64 { return .Err(AL_INVALID_OPERATION) }
+            if buffer == 0u32 || buffer != s.buf_id { return .Err(AL_INVALID_NAME) }
+            match param {
+                0x2001 => .Ok(s.buf_freq)
+                0x2002 => .Ok(s.buf_bits)
+                0x2003 => .Ok(s.buf_ch)
+                0x2004 => .Ok(s.buf_size)
+                _ => .Err(AL_INVALID_ENUM)
+            }
+        }
+    }
+    fn al_source_set_3f(source: u32, param: i32, v1: f32, v2: f32, v3: f32) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.cur_ctx == 0u64 { latch_al(mut s, AL_INVALID_OPERATION); return }
+            if source != s.src_id { latch_al(mut s, AL_INVALID_NAME); return }
+            if param == AL_POSITION { s.src_pos = Vec3.new(v1, v2, v3) }
+            else { latch_al(mut s, AL_INVALID_ENUM) }
+        }
+    }
+    fn al_source_get_3f(source: u32, param: i32) -> Result<Vec3, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.cur_ctx == 0u64 { return .Err(AL_INVALID_OPERATION) }
+            if source != s.src_id { return .Err(AL_INVALID_NAME) }
+            if param == AL_POSITION { .Ok(s.src_pos) } else { .Err(AL_INVALID_ENUM) }
+        }
+    }
+    fn al_listener_set_f(param: i32, value: f32) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if param != AL_GAIN { latch_al(mut s, AL_INVALID_ENUM); return }
+            if value < 0.0f32 { latch_al(mut s, AL_INVALID_VALUE); return }
+            s.listener_gain = value
+        }
+    }
+    fn al_listener_set_3f(param: i32, v1: f32, v2: f32, v3: f32) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if param == AL_POSITION { s.listener_pos = Vec3.new(v1, v2, v3) }
+            else { latch_al(mut s, AL_INVALID_ENUM) }
+        }
+    }
+    fn al_listener_set_orientation(at_v: Vec3, up_v: Vec3) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.listener_orient = AlOrientation { at: at_v, up: up_v }
+        }
+    }
+    fn al_listener_get_f(param: i32) -> Result<f32, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if param == AL_GAIN { .Ok(s.listener_gain) } else { .Err(AL_INVALID_ENUM) }
+        }
+    }
+    fn al_listener_get_3f(param: i32) -> Result<Vec3, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if param == AL_POSITION { .Ok(s.listener_pos) } else { .Err(AL_INVALID_ENUM) }
+        }
+    }
+    fn al_listener_get_orientation() -> Result<AlOrientation, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s => .Ok(s.listener_orient) }
+    }
+    fn al_get_global_f64(param: i32) -> Result<f64, i32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.cur_ctx == 0u64 { return .Err(AL_INVALID_OPERATION) }
+            match param {
+                0xC000 => .Ok(s.doppler_factor)
+                0xC001 => .Ok(match s.remote_doppler_vel { .Some(v) => v.to_f64(), .None => 1.0f64 })
+                0xC003 => .Ok(s.speed_of_sound)
+                0xD000 => .Ok(s.distance_model)
+                _ => .Err(AL_INVALID_ENUM)
+            }
+        }
+    }
+    fn al_set_doppler_velocity(_ctx: u64, value: f32) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.accept_remote_doppler {
+                s.remote_doppler_vel = .Some(value)
+                true
+            } else {
+                false
+            }
+        }
+    }
+    fn al_lookup_proc(name: str) -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.procs.get_cloned_str(name) ?? 0u64
+        }
+    }
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    guest_write_ansi_z(va, text.len() + 1u64, text)
+}
+
+priv fn wr_stack(rsp: u64, slot_k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + slot_k * 8u64, val)
+}
+
+priv fn call_i32(mut st: FmodOpenAlExtState, name: str, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    let .Some(res) = dispatch_by_name_with_host(mut st, name, a) else { return -999 }
+    assert !res.returns_xmm0
+    low_u32(res.rax).cast_signed()
+}
+
+priv fn push_chunk(mut b: std.bytes.Bytes, tag: str, payload: [u8]) {
+    b.push_str(tag)
+    b.push_u32_le(low_u32(payload.len()))
+    b.push_bytes(payload)
+    if (payload.len() & 1u64) != 0u64 { b.push_byte(0u8) }
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(low_u32(raw.len()))
+    b.push_bytes(raw.view_of())
+}
+
+priv fn build_wav_pcm16(rate: u32, channels: u16, samples: [i16]) -> Vec<u8> {
+    let fmt = std.bytes.Bytes.new()
+    fmt.push_u16_le(1u16)
+    fmt.push_u16_le(channels)
+    fmt.push_u32_le(rate)
+    let ba = channels * 2u16
+    fmt.push_u32_le(rate * ba.to_u32())
+    fmt.push_u16_le(ba)
+    fmt.push_u16_le(16u16)
+
+    let data = std.bytes.Bytes.new()
+    for s in samples { data.push_u16_le((s.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()) }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("WAVE")
+    push_chunk(mut body, "fmt ", fmt.view_of())
+    push_chunk(mut body, "data", data.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(low_u32(body.len()))
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_fsb5_pcm16(name0: str, name1: str, s0: [i16], s1: [i16]) -> Vec<u8> {
+    let d0_len = s0.len() * 2u64
+    let d0_pad = (16u64 - (d0_len % 16u64)) % 16u64
+    let d1_off = d0_len + d0_pad
+    let data = std.bytes.Bytes.new()
+    for x in s0 { data.push_u16_le((x.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()) }
+    for _ in 0u64..d0_pad { data.push_byte(0u8) }
+    for x in s1 { data.push_u16_le((x.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()) }
+
+    // freq_idx=9 -> 48000 Hz, ch_bits=0 -> mono, data_off in 16-byte units
+    let sh = std.bytes.Bytes.new()
+    let h0 = (9u64 << 1u64) | (s0.len() << 34u64)
+    let h1 = (9u64 << 1u64) | ((d1_off / 16u64) << 7u64) | (s1.len() << 34u64)
+    sh.push_u64_le(h0)
+    sh.push_u64_le(h1)
+
+    let nt = std.bytes.Bytes.new()
+    let off0 = 8u32
+    let off1 = 8u32 + low_u32(name0.len() + 1u64)
+    nt.push_u32_le(off0)
+    nt.push_u32_le(off1)
+    nt.push_str(name0)
+    nt.push_byte(0u8)
+    nt.push_str(name1)
+    nt.push_byte(0u8)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("FSB5")
+    out.push_u32_le(1u32) // version 1 -> 60-byte header
+    out.push_u32_le(2u32)
+    out.push_u32_le(low_u32(sh.len()))
+    out.push_u32_le(low_u32(nt.len()))
+    out.push_u32_le(low_u32(data.len()))
+    out.push_u32_le(FSB5_MODE_PCM16)
+    for _ in 28u64..60u64 { out.push_byte(0u8) }
+    out.push_bytes(sh.view_of())
+    out.push_bytes(nt.view_of())
+    out.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_fsb5_single_fadpcm(nibble_val: u8) -> Vec<u8> {
+    let blk = std.bytes.Bytes.new()
+    blk.push_u32_le(0u32) // coef_idx 0 -> [0, 0]
+    blk.push_u32_le(0x2222_2222u32) // raw_shift=2 -> shift=20 -> residual = signext(nib) << 8
+    blk.push_u16_le(0u16)
+    blk.push_u16_le(0u16)
+    let nib = (nibble_val & 0x0Fu8).to_u32()
+    let word = nib | (nib << 4u32) | (nib << 8u32) | (nib << 12u32)
+        | (nib << 16u32) | (nib << 20u32) | (nib << 24u32) | (nib << 28u32)
+    for _ in 0u64..32u64 { blk.push_u32_le(word) }
+
+    let sh = (9u64 << 1u64) | (8u64 << 34u64) // 8 frames, 48kHz mono
+    let out = std.bytes.Bytes.new()
+    out.push_str("FSB5")
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(8u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(low_u32(blk.len()))
+    out.push_u32_le(FSB5_MODE_FADPCM)
+    for _ in 28u64..60u64 { out.push_byte(0u8) }
+    out.push_u64_le(sh)
+    out.push_bytes(blk.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// All 60 OpenAL exports owned by sibling `win32-dsound/dispatch.blood`.
+priv const DSOUND_OPENAL_EXPORTS: [str; 60] = [
+    "alcOpenDevice", "alcCloseDevice", "alcCreateContext", "alcMakeContextCurrent",
+    "alcProcessContext", "alcSuspendContext", "alcDestroyContext", "alcGetCurrentContext",
+    "alcGetContextsDevice", "alcGetError", "alcIsExtensionPresent", "alcGetEnumValue",
+    "alcGetString", "alcGetIntegerv",
+    "alEnable", "alDisable", "alIsEnabled", "alGetError", "alGetString", "alGetInteger",
+    "alGetFloat", "alIsExtensionPresent", "alGetEnumValue", "alDistanceModel",
+    "alDopplerFactor", "alSpeedOfSound", "alListenerf", "alListener3f", "alListenerfv",
+    "alGetListenerf", "alGetListener3f", "alGetListenerfv", "alGenBuffers", "alDeleteBuffers",
+    "alIsBuffer", "alBufferData", "alGetBufferi", "alGenSources", "alDeleteSources",
+    "alIsSource", "alSourcef", "alSource3f", "alSourcefv", "alSourcei", "alSourceiv",
+    "alGetSourcef", "alGetSource3f", "alGetSourcefv", "alGetSourcei", "alGetSourceiv",
+    "alSourcePlay", "alSourcePlayv", "alSourceStop", "alSourceStopv", "alSourceRewind",
+    "alSourceRewindv", "alSourcePause", "alSourcePausev", "alSourceQueueBuffers",
+    "alSourceUnqueueBuffers",
+]
+
+// ---------------------------------------------------------------------------
+// 1. Export tables, sorting, zero overlap, and DllRegistry registration
+// ---------------------------------------------------------------------------
+
+test "export tables sorted unique and disjoint from win32-dsound" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 225u64
+    assert FMOD_EXPORT_COUNT == 197u64
+    assert OPENAL_EXPORT_COUNT == 28u64
+    assert DISPATCH_END == DISPATCH_BASE + 225u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+
+    for i in 1u64..FMOD_EXPORT_COUNT {
+        assert std.text.cmp(FMOD_EXPORT_NAMES[i - 1u64], FMOD_EXPORT_NAMES[i]) == .Less
+    }
+    for i in 1u64..OPENAL_EXPORT_COUNT {
+        assert std.text.cmp(OPENAL_EXPORT_NAMES[i - 1u64], OPENAL_EXPORT_NAMES[i]) == .Less
+    }
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let .Some(va) = export_va(i) else { assert false; break }
+        assert va == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(va) == .Some(i)
+        assert is_dispatch_va(va)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_dll_by_id(0u64) == .Some("fmod.dll")
+    assert export_dll_by_id(196u64) == .Some("fmod.dll")
+    assert export_dll_by_id(197u64) == .Some("openal32.dll")
+    assert export_dll_by_id(224u64) == .Some("openal32.dll")
+    assert export_dll_by_id(225u64).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    for existing in DSOUND_OPENAL_EXPORTS {
+        assert export_id_by_name(existing).is_none()
+    }
+    assert export_id_by_dll_name("fmodstudio64.dll", "FMOD_Studio_System_Create").is_some()
+    assert export_id_by_dll_name("soft_oal.dll", "alGetDouble").is_some()
+}
+
+test "register_exports preserves concrete and upgrades stubs and forwards" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let pinned_fn = 0xFFFF_4453_4E00_1230u64
+    let pinned_data = 0x0000_0001_0000_2000u64
+    reg.register_export("openal32.dll", .Name("alSourcef"), .FnPtr(pinned_fn))
+    reg.register_export("openal32.dll", .Name("alGetDouble"), .FnPtr(pinned_fn))
+    reg.register_export("fmod.dll", .Name("FMOD_System_Create"), .DataPtr(pinned_data))
+    reg.register_export(
+        "fmod.dll",
+        .Name("FMOD_System_Init"),
+        .WineStub { module: "fmod.dll", key: .Name("FMOD_System_Init"), syscall: false },
+    )
+    reg.register_forward("openal32.dll", .Name("alBufferf"), "missing.dll", .Name("alBufferf"))
+
+    // Atomic error validation
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+    assert (try reg.resolve_name("fmod.dll", "FMOD_System_Close")).is_err()
+
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 223u64
+    assert s1.skipped_existing == 2u64
+    assert s1.fwd_added == 0u64
+
+    assert (try reg.resolve_name("openal32.dll", "alSourcef")) == .Ok(.FnPtr(pinned_fn))
+    assert (try reg.resolve_name("openal32.dll", "alGetDouble")) == .Ok(.FnPtr(pinned_fn))
+    assert (try reg.resolve_name("fmod.dll", "FMOD_System_Create")) == .Ok(.DataPtr(pinned_data))
+    let .Some(init_id) = export_id_by_name("FMOD_System_Init") else { assert false; return }
+    assert (try reg.resolve_name("fmod64.dll", "FMOD_System_Init")) == .Ok(.FnPtr(DISPATCH_BASE + init_id * 16u64))
+    let .Some(bf_id) = export_id_by_name("alBufferf") else { assert false; return }
+    assert (try reg.resolve_name("openal32.dll", "alBufferf")) == .Ok(.FnPtr(DISPATCH_BASE + bf_id * 16u64))
+
+    // Idempotent second call
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64
+    assert s2.skipped_existing == 225u64
+
+    let ss = register_soft_oal_exports(mut reg)
+    assert ss.fn_added == 28u64
+    assert ss.skipped_existing == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. FMOD Core lifecycle, XMM args, WAV/RAW/Lock/Unlock, FSB5, Mixer
+// ---------------------------------------------------------------------------
+
+test "fmod core system drivers lock unlock wav and mixer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok() }
+
+        let ms = mock_new()
+        ms.version_tag = .Some(0x0002_0210u32)
+        ms.devices.push(HostAudioDevice { name: "TestOut", uid: "uid-0", rate: 48_000u32, channels: 2u32 })
+        let wav_bytes = build_wav_pcm16(48_000u32, 1u16, [16_384i16, 16_384i16, -16_384i16, 0i16])
+        ms.files.insert("sfx\\beep.wav", move wav_bytes)
+        let shared = std.sync.Shared.new_mutex(move ms)
+
+        let st = new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        let rsp = page + 0x2000u64
+
+        provide { MockHost(shared.share()) } {
+            let sys_out = page + 0x10u64
+            assert call_i32(mut st, "FMOD_System_Create", Win64Args.from_host_call(sys_out, FMOD_VERSION.to_u64(), 0u64, 0u64, rsp)) == FMOD_OK
+            let sys = guest_rd_u64(sys_out) ?? 0u64
+            assert sys != 0u64 && (sys >> 56u64) == 0u64
+
+            let ver_out = page + 0x20u64
+            assert call_i32(mut st, "FMOD_System_GetVersion", Win64Args.from_host_call(sys, ver_out, 0u64, 0u64, rsp)) == FMOD_OK
+            assert guest_rd_u32(ver_out) == .Some(0x0002_0210u32)
+
+            let nd_out = page + 0x24u64
+            assert call_i32(mut st, "FMOD_System_GetNumDrivers", Win64Args.from_host_call(sys, nd_out, 0u64, 0u64, rsp)) == FMOD_OK
+            assert guest_rd_i32(nd_out) == .Some(1)
+
+            // 8-arg FMOD_System_GetDriverInfo (unaligned outputs)
+            let name_out = page + 0x31u64
+            let guid_out = page + 0x51u64
+            let rate_out = page + 0x71u64
+            let sm_out = page + 0x75u64
+            let ch_out = page + 0x79u64
+            wr_stack(rsp, 0u64, guid_out)
+            wr_stack(rsp, 1u64, rate_out)
+            wr_stack(rsp, 2u64, sm_out)
+            wr_stack(rsp, 3u64, ch_out)
+            assert call_i32(mut st, "FMOD_System_GetDriverInfo", Win64Args.from_host_call(sys, 0u64, name_out, 16u64, rsp)) == FMOD_OK
+            assert guest_rd_cstr_opt(name_out) == .Some("TestOut")
+            assert guest_rd_i32(rate_out) == .Some(48_000)
+            assert guest_rd_u32(sm_out) == .Some(FMOD_SPEAKERMODE_STEREO)
+            assert guest_rd_i32(ch_out) == .Some(2)
+
+            // XMM1/2/3 FMOD_System_Set3DSettings
+            assert call_i32(mut st, "FMOD_System_Set3DSettings", Win64Args.from_host_call_f32(sys, 0u64, 0u64, 0u64, rsp, 0.0f32, 1.0f32, 0.0f32, 1.0f32)) == FMOD_ERR_INVALID_FLOAT
+            assert call_i32(mut st, "FMOD_System_Set3DSettings", Win64Args.from_host_call_f32(sys, 0u64, 0u64, 0u64, rsp, 0.0f32, 2.0f32, 0.5f32, 1.5f32)) == FMOD_OK
+
+            assert call_i32(mut st, "FMOD_System_SetOutput", Win64Args.from_host_call(sys, FMOD_OUTPUTTYPE_NOSOUND_NRT.to_u64(), 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_System_Init", Win64Args.from_host_call(sys, 4u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_System_Init", Win64Args.from_host_call(sys, 4u64, 0u64, 0u64, rsp)) == FMOD_ERR_INITIALIZED
+
+            // VFS WAV load + PlaySound + pan + mix
+            let path_va = page + 0x100u64
+            wr_cstr(path_va, "sfx\\beep.wav")
+            let snd_out = page + 0x140u64
+            wr_stack(rsp, 0u64, snd_out)
+            assert call_i32(mut st, "FMOD_System_CreateSound", Win64Args.from_host_call(sys, path_va, FMOD_DEFAULT.to_u64(), 0u64, rsp)) == FMOD_OK
+            let snd = guest_rd_u64(snd_out) ?? 0u64
+            assert snd != 0u64
+
+            let chan_out = page + 0x148u64
+            wr_stack(rsp, 0u64, chan_out)
+            assert call_i32(mut st, "FMOD_System_PlaySound", Win64Args.from_host_call(sys, snd, 0u64, 0u64, rsp)) == FMOD_OK
+            let ch = guest_rd_u64(chan_out) ?? 0u64
+            assert ch != 0u64
+            assert has_active_voices(st)
+            assert call_i32(mut st, "FMOD_Channel_SetVolume", Win64Args.from_host_call_f32(ch, 0u64, 0u64, 0u64, rsp, 0.0f32, 0.5f32, 0.0f32, 0.0f32)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_Channel_SetPan", Win64Args.from_host_call_f32(ch, 0u64, 0u64, 0u64, rsp, 0.0f32, -1.0f32, 0.0f32, 0.0f32)) == FMOD_OK
+
+            let mix_buf: Vec<f32> = Vec.filled(8u64, 0.0f32)
+            assert mix_system_frames(mut st, sys, mut mix_buf.view_of_mut()) == .Ok(4u64)
+            assert approx(mix_buf[0], 0.25f32, 0.001f32)
+            assert approx(mix_buf[1], 0.0f32, 0.001f32)
+            assert approx(mix_buf[4], -0.25f32, 0.001f32)
+            assert mixed_frames(st, sys) == 4u64
+
+            // OPENUSER + Lock wraparound + Unlock
+            let ex_va = page + 0x200u64
+            let _ = guest_wr_i32(ex_va, 24)
+            let _ = guest_wr_u32(ex_va + 4u64, 8u32)
+            let _ = guest_wr_u32(ex_va + 8u64, 0u32)
+            let _ = guest_wr_i32(ex_va + 12u64, 1)
+            let _ = guest_wr_i32(ex_va + 16u64, 48_000)
+            let _ = guest_wr_u32(ex_va + 20u64, FMOD_SOUND_FORMAT_PCM16)
+            let usnd_out = page + 0x220u64
+            wr_stack(rsp, 0u64, usnd_out)
+            assert call_i32(mut st, "FMOD_System_CreateSound", Win64Args.from_host_call(sys, 0u64, FMOD_OPENUSER.to_u64(), ex_va, rsp)) == FMOD_OK
+            let usnd = guest_rd_u64(usnd_out) ?? 0u64
+
+            let p1o = page + 0x230u64
+            let p2o = page + 0x238u64
+            let l1o = page + 0x240u64
+            let l2o = page + 0x244u64
+            wr_stack(rsp, 0u64, p2o)
+            wr_stack(rsp, 1u64, l1o)
+            wr_stack(rsp, 2u64, l2o)
+            assert call_i32(mut st, "FMOD_Sound_Lock", Win64Args.from_host_call(usnd, 6u64, 4u64, p1o, rsp)) == FMOD_OK
+            let p1 = guest_rd_u64(p1o) ?? 0u64
+            let p2 = guest_rd_u64(p2o) ?? 0u64
+            assert guest_rd_u32(l1o) == .Some(2u32)
+            assert guest_rd_u32(l2o) == .Some(2u32)
+            assert p1 == p2 + 6u64
+            assert call_i32(mut st, "FMOD_Sound_Lock", Win64Args.from_host_call(usnd, 0u64, 2u64, p1o, rsp)) == FMOD_ERR_ALREADY_LOCKED
+            assert (try port_guest_mem.wr_u16(p2, 16_384u16)).is_ok()
+            wr_stack(rsp, 0u64, 2u64)
+            assert call_i32(mut st, "FMOD_Sound_Unlock", Win64Args.from_host_call(usnd, p1, p2, 2u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_Sound_Unlock", Win64Args.from_host_call(usnd, p1, p2, 2u64, rsp)) == FMOD_ERR_NOT_LOCKED
+            assert st.live_heap_blocks() == 0u64
+
+            // ChannelGroup hierarchy & cycle rejection
+            let g1o = page + 0x260u64
+            let g2o = page + 0x268u64
+            assert call_i32(mut st, "FMOD_System_CreateChannelGroup", Win64Args.from_host_call(sys, 0u64, g1o, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_System_CreateChannelGroup", Win64Args.from_host_call(sys, 0u64, g2o, 0u64, rsp)) == FMOD_OK
+            let g1 = guest_rd_u64(g1o) ?? 0u64
+            let g2 = guest_rd_u64(g2o) ?? 0u64
+            assert call_i32(mut st, "FMOD_ChannelGroup_AddGroup", Win64Args.from_host_call(g1, g2, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_ChannelGroup_AddGroup", Win64Args.from_host_call(g2, g1, 0u64, 0u64, rsp)) == FMOD_ERR_INVALID_PARAM
+            assert call_i32(mut st, "FMOD_ChannelGroup_Release", Win64Args.from_host_call(g1, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_System_Release", Win64Args.from_host_call(sys, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+        }
+
+        // Fail-closed under Unavailable (missing file, 0 drivers, default version)
+        let sys_out2 = page + 0x300u64
+        let .Some(r_cr) = dispatch_by_name(mut st, "FMOD_System_Create", Win64Args.from_host_call(sys_out2, FMOD_VERSION.to_u64(), 0u64, 0u64, rsp)) else {
+            assert false
+            return
+        }
+        assert r_cr.rax == 0u64
+        let sys2 = guest_rd_u64(sys_out2) ?? 0u64
+        let v2_out = page + 0x308u64
+        let _ = dispatch_by_name(mut st, "FMOD_System_GetVersion", Win64Args.from_host_call(sys2, v2_out, 0u64, 0u64, rsp))
+        assert guest_rd_u32(v2_out) == .Some(FMOD_VERSION)
+        let nd2 = page + 0x30Cu64
+        let _ = dispatch_by_name(mut st, "FMOD_System_GetNumDrivers", Win64Args.from_host_call(sys2, nd2, 0u64, 0u64, rsp))
+        assert guest_rd_i32(nd2) == .Some(0)
+        wr_cstr(page + 0x320u64, "sfx\\beep.wav")
+        wr_stack(rsp, 0u64, page + 0x340u64)
+        let .Some(r_nf) = dispatch_by_name(mut st, "FMOD_System_CreateSound", Win64Args.from_host_call(sys2, page + 0x320u64, 0u64, 0u64, rsp)) else {
+            assert false
+            return
+        }
+        assert low_u32(r_nf.rax).cast_signed() == FMOD_ERR_FILE_NOTFOUND
+
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.teardown_error_count() == 0u32
+        release_mock(move shared)
+    }
+}
+
+test "fmod fsb5 subsounds and fadpcm negative nibbles" {
+    let fsb_bytes = build_fsb5_pcm16("one", "two", [8192i16, -8192i16], [16384i16, 16384i16, 16384i16])
+    let .Ok(parsed) = parse_fsb5(fsb_bytes.view_of()) else { assert false; return }
+    assert parsed.samples.len() == 2u64
+    assert parsed.samples[0].name == "one"
+    assert parsed.samples[1].name == "two"
+    assert approx(parsed.samples[0].samples[0], 0.25f32, 0.001f32)
+    assert approx(parsed.samples[0].samples[1], -0.25f32, 0.001f32)
+
+    // FADPCM nibble 0xF == -1 -> residual = -256 -> (-256 + 32) >> 6 = -4 -> -4 / 32768
+    let fad_bytes = build_fsb5_single_fadpcm(0x0Fu8)
+    let .Ok(fp) = parse_fsb5(fad_bytes.view_of()) else { assert false; return }
+    assert fp.samples.len() == 1u64
+    assert fp.samples[0].num_frames == 8u64
+    assert fp.samples[0].samples[0] < 0.0f32
+    assert approx(fp.samples[0].samples[0], -4.0f32 / 32_768.0f32, 0.0001f32)
+}
+
+// ---------------------------------------------------------------------------
+// 3. FMOD Studio banks, events, params (56-byte desc + interned C str), VCA
+// ---------------------------------------------------------------------------
+
+test "fmod studio fev bank events params bus vca and unload" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok() }
+
+        let bank_guid = FmodGuid.parse_str("{11111111-2222-3333-4444-555555555555}") ?? FmodGuid.zero()
+        let bus_guid = FmodGuid.parse_str("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}") ?? FmodGuid.zero()
+        let vca_guid = FmodGuid.parse_str("{99999999-8888-7777-6666-555555555555}") ?? FmodGuid.zero()
+        let ev_guid = FmodGuid.parse_str("{12345678-1234-1234-1234-123456789abc}") ?? FmodGuid.zero()
+
+        let bnki = std.bytes.Bytes.new()
+        bnki.push_bytes(bank_guid.to_le_bytes())
+
+        let buss = std.bytes.Bytes.new()
+        buss.push_u32_le(1u32)
+        buss.push_bytes(bus_guid.to_le_bytes())
+        buss.push_bytes(FmodGuid.zero().to_le_bytes())
+        buss.push_u32_le(std.f32.to_bits(0.5f32))
+        buss.push_u32_le(0u32)
+        push_len_str(mut buss, "bus:/SFX")
+
+        let vcas = std.bytes.Bytes.new()
+        vcas.push_u32_le(1u32)
+        vcas.push_bytes(vca_guid.to_le_bytes())
+        vcas.push_u32_le(std.f32.to_bits(0.5f32))
+        push_len_str(mut vcas, "vca:/Main")
+        vcas.push_u32_le(1u32)
+        vcas.push_bytes(bus_guid.to_le_bytes())
+        vcas.push_u32_le(0u32)
+
+        let evnt = std.bytes.Bytes.new()
+        evnt.push_u32_le(1u32)
+        evnt.push_bytes(ev_guid.to_le_bytes())
+        evnt.push_bytes(bus_guid.to_le_bytes())
+        evnt.push_u32_le(0u32) // sample_index 0
+        evnt.push_u32_le(0x03u32) // 3D | oneshot
+        evnt.push_u32_le(std.f32.to_bits(1.0f32))
+        evnt.push_u32_le(std.f32.to_bits(1.0f32))
+        evnt.push_u32_le(std.f32.to_bits(1.0f32))
+        evnt.push_u32_le(std.f32.to_bits(50.0f32))
+        evnt.push_u32_le(0u32)
+        push_len_str(mut evnt, "event:/Jump")
+
+        let parm = std.bytes.Bytes.new()
+        parm.push_u32_le(1u32)
+        parm.push_bytes(ev_guid.to_le_bytes())
+        parm.push_u64_le(0x0000_0002_0000_0001u64)
+        parm.push_u32_le(std.f32.to_bits(0.0f32))
+        parm.push_u32_le(std.f32.to_bits(10.0f32))
+        parm.push_u32_le(std.f32.to_bits(2.5f32))
+        parm.push_u32_le(0u32)
+        parm.push_u32_le(FMOD_STUDIO_PARAMETER_GAME_CONTROLLED)
+        push_len_str(mut parm, "Intensity")
+
+        let fsb = build_fsb5_pcm16("jump", "idle", [16_384i16, 16_384i16, 16_384i16, 16_384i16], [0i16])
+
+        let body = std.bytes.Bytes.new()
+        body.push_str("FEV ")
+        push_chunk(mut body, "BNKI", bnki.view_of())
+        push_chunk(mut body, "BUSS", buss.view_of())
+        push_chunk(mut body, "VCAS", vcas.view_of())
+        push_chunk(mut body, "EVNT", evnt.view_of())
+        push_chunk(mut body, "PARM", parm.view_of())
+        push_chunk(mut body, "SND ", fsb.view_of())
+
+        let bank_bytes = std.bytes.Bytes.new()
+        bank_bytes.push_str("RIFF")
+        bank_bytes.push_u32_le(low_u32(body.len()))
+        bank_bytes.push_bytes(body.view_of())
+
+        let bank_va = page + 0x1000u64
+        let _ = (try port_guest_mem.write_from(bank_va, bank_bytes.view_of())).is_ok()
+        let rsp = page + 0x3000u64
+
+        let st = new()
+        provide { FmodOpenAlExtHost.Unavailable } {
+            // ParseID
+            let gid_str = page + 0x10u64
+            let gid_out = page + 0x50u64
+            wr_cstr(gid_str, "{11111111-2222-3333-4444-555555555555}")
+            assert call_i32(mut st, "FMOD_Studio_ParseID", Win64Args.from_host_call(gid_str, gid_out, 0u64, 0u64, rsp)) == FMOD_OK
+            assert guest_rd_guid(gid_out) == .Some(bank_guid)
+
+            let ss_out = page + 0x80u64
+            assert call_i32(mut st, "FMOD_Studio_System_Create", Win64Args.from_host_call(ss_out, FMOD_VERSION.to_u64(), 0u64, 0u64, rsp)) == FMOD_OK
+            let ss = guest_rd_u64(ss_out) ?? 0u64
+            wr_stack(rsp, 0u64, 0u64)
+            assert call_i32(mut st, "FMOD_Studio_System_Initialize", Win64Args.from_host_call(ss, 32u64, 0u64, 0u64, rsp)) == FMOD_OK
+
+            let bk_out = page + 0x88u64
+            wr_stack(rsp, 0u64, FMOD_STUDIO_LOAD_BANK_NORMAL.to_u64())
+            wr_stack(rsp, 1u64, bk_out)
+            assert call_i32(mut st, "FMOD_Studio_System_LoadBankMemory", Win64Args.from_host_call(ss, bank_va, bank_bytes.len(), FMOD_STUDIO_LOAD_MEMORY.to_u64(), rsp)) == FMOD_OK
+            let bk = guest_rd_u64(bk_out) ?? 0u64
+            assert bk != 0u64
+            assert call_i32(mut st, "FMOD_Studio_System_LoadBankMemory", Win64Args.from_host_call(ss, bank_va, bank_bytes.len(), FMOD_STUDIO_LOAD_MEMORY.to_u64(), rsp)) == FMOD_ERR_EVENT_ALREADY_LOADED
+
+            // GetEvent + size-query GetPath + GetParameterDescriptionByIndex (56 B)
+            let ev_path = page + 0xA0u64
+            wr_cstr(ev_path, "event:/Jump")
+            let ev_out = page + 0xC0u64
+            assert call_i32(mut st, "FMOD_Studio_System_GetEvent", Win64Args.from_host_call(ss, ev_path, ev_out, 0u64, rsp)) == FMOD_OK
+            let ev = guest_rd_u64(ev_out) ?? 0u64
+
+            let ret_len = page + 0xC8u64
+            assert call_i32(mut st, "FMOD_Studio_EventDescription_GetPath", Win64Args.from_host_call(ev, 0u64, 0u64, ret_len, rsp)) == FMOD_OK
+            assert guest_rd_i32(ret_len) == .Some(12)
+            assert call_i32(mut st, "FMOD_Studio_EventDescription_GetPath", Win64Args.from_host_call(ev, page + 0xD0u64, 5u64, ret_len, rsp)) == FMOD_ERR_TRUNCATED
+            assert guest_rd_cstr_opt(page + 0xD0u64) == .Some("even")
+
+            let pd_va = page + 0x101u64 // intentionally unaligned
+            assert call_i32(mut st, "FMOD_Studio_EventDescription_GetParameterDescriptionByIndex", Win64Args.from_host_call(ev, 0u64, pd_va, 0u64, rsp)) == FMOD_OK
+            let pname_va = guest_rd_u64(pd_va) ?? 0u64
+            assert guest_rd_cstr_opt(pname_va) == .Some("Intensity")
+            assert guest_rd_u32(pd_va + 8u64) == .Some(1u32)
+            assert guest_rd_u32(pd_va + 12u64) == .Some(2u32)
+            assert approx(guest_rd_f32(pd_va + 24u64) ?? 0.0f32, 2.5f32, 0.001f32)
+
+            // Instance + SetParameterByID (XMM2) + VCA/Bus final volume (0.5 * 0.5 = 0.25)
+            let inst_out = page + 0x160u64
+            assert call_i32(mut st, "FMOD_Studio_EventDescription_CreateInstance", Win64Args.from_host_call(ev, inst_out, 0u64, 0u64, rsp)) == FMOD_OK
+            let inst = guest_rd_u64(inst_out) ?? 0u64
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_SetParameterByID", Win64Args.from_host_call_f32(inst, 0x0000_0002_0000_0001u64, 0u64, 0u64, rsp, 0.0f32, 0.0f32, 99.0f32, 0.0f32)) == FMOD_OK
+            let pv = page + 0x168u64
+            let pfv = page + 0x16Cu64
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_GetParameterByID", Win64Args.from_host_call(inst, 0x0000_0002_0000_0001u64, pv, pfv, rsp)) == FMOD_OK
+            assert approx(guest_rd_f32(pv) ?? 0.0f32, 10.0f32, 0.001f32)
+
+            let iv = page + 0x170u64
+            let ifv = page + 0x174u64
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_GetVolume", Win64Args.from_host_call(inst, iv, ifv, 0u64, rsp)) == FMOD_OK
+            assert approx(guest_rd_f32(iv) ?? 0.0f32, 1.0f32, 0.001f32)
+            assert approx(guest_rd_f32(ifv) ?? 0.0f32, 0.25f32, 0.001f32)
+
+            // Start -> Release (fire-and-forget orphan) -> mix -> Update reaps orphan
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_Start", Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_Release", Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_Studio_EventInstance_IsValid", Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, rsp)) == 0
+            assert has_active_voices(st)
+            let out_f32: Vec<f32> = Vec.filled(8u64, 0.0f32)
+            assert render_interleaved_f32(mut st, mut out_f32.view_of_mut(), 4u32) == 4u32
+            assert approx(out_f32[0], 0.125f32, 0.001f32)
+            assert call_i32(mut st, "FMOD_Studio_System_Update", Win64Args.from_host_call(ss, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert !has_active_voices(st)
+
+            assert call_i32(mut st, "FMOD_Studio_Bank_Unload", Win64Args.from_host_call(bk, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+            assert call_i32(mut st, "FMOD_Studio_EventDescription_IsValid", Win64Args.from_host_call(ev, 0u64, 0u64, 0u64, rsp)) == 0
+            assert call_i32(mut st, "FMOD_Studio_System_Release", Win64Args.from_host_call(ss, 0u64, 0u64, 0u64, rsp)) == FMOD_OK
+        }
+        st.destroy()
+        assert st.teardown_error_count() == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. OpenAL 1.1 companion 28 exports (fail-closed + mock win32-dsound host)
+// ---------------------------------------------------------------------------
+
+test "openal ext 28 exports fail closed and delegate via host with xmm0 f64" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok() }
+        let rsp = page + 0x1000u64
+        let st = new()
+
+        // Fail-closed under Unavailable
+        let .Some(r_b) = dispatch_by_name(mut st, "alGetBoolean", Win64Args.from_host_call(AL_DOPPLER_FACTOR.to_u64(), 0u64, 0u64, 0u64, rsp)) else {
+            assert false
+            return
+        }
+        assert r_b.rax == 0u64 && !r_b.returns_xmm0
+        let .Some(r_d0) = dispatch_by_name(mut st, "alGetDouble", Win64Args.from_host_call(AL_DOPPLER_FACTOR.to_u64(), 0u64, 0u64, 0u64, rsp)) else {
+            assert false
+            return
+        }
+        assert r_d0.returns_xmm0 && r_d0.xmm0 == std.f64.to_bits(0.0f64)
+
+        let ms = mock_new()
+        ms.cur_ctx = 0x1000u64
+        ms.valid_dev = 0x2000u64
+        ms.buf_id = 7u32
+        ms.src_id = 9u32
+        ms.procs.insert("alSourcef", 0xFFFF_4453_4E00_0330u64)
+        ms.procs.insert("alcOpenDevice", 0xFFFF_4453_4E00_00B0u64)
+        let shared = std.sync.Shared.new_mutex(move ms)
+
+        provide { MockHost(shared.share()) } {
+            // Buffer setter validation order (INVALID_NAME -> INVALID_VALUE -> INVALID_ENUM)
+            let _ = dispatch_by_name_with_host(mut st, "alBufferi", Win64Args.from_host_call(0u64, 0x2001u64, 1u64, 0u64, rsp))
+            assert std.sync.Shared.with_mutex(shared) { mut s => let e = s.last_al_err; s.last_al_err = 0; e } == AL_INVALID_NAME
+            let _ = dispatch_by_name_with_host(mut st, "alBufferiv", Win64Args.from_host_call(7u64, 0x2001u64, 0u64, 0u64, rsp))
+            assert std.sync.Shared.with_mutex(shared) { mut s => let e = s.last_al_err; s.last_al_err = 0; e } == AL_INVALID_VALUE
+            wr_stack(rsp, 0u64, std.f32.to_bits(3.0f32).to_u64())
+            let _ = dispatch_by_name_with_host(mut st, "alBuffer3f", Win64Args.from_host_call_f32(7u64, 0x2001u64, 0u64, 0u64, rsp, 0.0f32, 0.0f32, 1.0f32, 2.0f32))
+            assert std.sync.Shared.with_mutex(shared) { mut s => let e = s.last_al_err; s.last_al_err = 0; e } == AL_INVALID_ENUM
+
+            // Buffer getters
+            let _ = dispatch_by_name_with_host(mut st, "alGetBufferf", Win64Args.from_host_call(7u64, AL_FREQUENCY.to_u64(), page + 0x10u64, 0u64, rsp))
+            assert approx(guest_rd_f32(page + 0x10u64) ?? 0.0f32, 44_100.0f32, 0.01f32)
+            let _ = dispatch_by_name_with_host(mut st, "alGetBufferiv", Win64Args.from_host_call(7u64, AL_SIZE.to_u64(), page + 0x14u64, 0u64, rsp))
+            assert guest_rd_i32(page + 0x14u64) == .Some(400)
+
+            // Source3i / GetSource3i
+            wr_stack(rsp, 0u64, 30u64)
+            let _ = dispatch_by_name_with_host(mut st, "alSource3i", Win64Args.from_host_call(9u64, AL_POSITION.to_u64(), 10u64, 20u64, rsp))
+            wr_stack(rsp, 0u64, page + 0x28u64)
+            let _ = dispatch_by_name_with_host(mut st, "alGetSource3i", Win64Args.from_host_call(9u64, AL_POSITION.to_u64(), page + 0x20u64, page + 0x24u64, rsp))
+            assert guest_rd_i32(page + 0x20u64) == .Some(10)
+            assert guest_rd_i32(page + 0x24u64) == .Some(20)
+            assert guest_rd_i32(page + 0x28u64) == .Some(30)
+
+            // Listeneri / 3i / iv
+            let _ = dispatch_by_name_with_host(mut st, "alListeneri", Win64Args.from_host_call(AL_GAIN.to_u64(), 2u64, 0u64, 0u64, rsp))
+            let _ = dispatch_by_name_with_host(mut st, "alGetListeneri", Win64Args.from_host_call(AL_GAIN.to_u64(), page + 0x30u64, 0u64, 0u64, rsp))
+            assert guest_rd_i32(page + 0x30u64) == .Some(2)
+            let _ = dispatch_by_name_with_host(mut st, "alListener3i", Win64Args.from_host_call(AL_POSITION.to_u64(), 4u64, 5u64, 6u64, rsp))
+            let _ = dispatch_by_name_with_host(mut st, "alGetListener3i", Win64Args.from_host_call(AL_POSITION.to_u64(), page + 0x34u64, page + 0x38u64, page + 0x3Cu64, rsp))
+            assert guest_rd_i32(page + 0x34u64) == .Some(4)
+            assert guest_rd_i32(page + 0x38u64) == .Some(5)
+            assert guest_rd_i32(page + 0x3Cu64) == .Some(6)
+            for k in 0u64..6u64 { let _ = guest_wr_i32(page + 0x40u64 + k * 4u64, (k + 1u64).to_u32().cast_signed()) }
+            let _ = dispatch_by_name_with_host(mut st, "alListeneriv", Win64Args.from_host_call(AL_ORIENTATION.to_u64(), page + 0x40u64, 0u64, 0u64, rsp))
+            let _ = dispatch_by_name_with_host(mut st, "alGetListeneriv", Win64Args.from_host_call(AL_ORIENTATION.to_u64(), page + 0x60u64, 0u64, 0u64, rsp))
+            assert guest_rd_i32(page + 0x60u64 + 20u64) == .Some(6)
+
+            // alDopplerVelocity (XMM0) + alGetDouble (XMM0 f64 via va, context, frame)
+            let _ = dispatch_by_name_with_host(mut st, "alDopplerVelocity", Win64Args.from_host_call_f32(0u64, 0u64, 0u64, 0u64, rsp, 2.5f32, 0.0f32, 0.0f32, 0.0f32))
+            let .Some(gd_id) = export_id_by_name("alGetDouble") else { assert false; return }
+            let gd_va = DISPATCH_BASE + gd_id * DISPATCH_STRIDE
+            let .Some(gd_res) = dispatch_va_with_host(mut st, gd_va, Win64Args.from_host_call(AL_DOPPLER_VELOCITY.to_u64(), 0u64, 0u64, 0u64, rsp)) else {
+                assert false
+                return
+            }
+            assert gd_res.returns_xmm0 && std.f64.from_bits(gd_res.xmm0) == 2.5f64
+
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = AL_SPEED_OF_SOUND.to_u64()
+            ctx.gpr[win32_abi_core.RSP] = rsp
+            assert dispatch_context_with_host(mut st, gd_va, mut ctx)
+            assert std.f64.from_bits(ctx.xmm(0u64).low) == 343.3f64
+
+            let frame = port_guest_mem.CallFrame.zero()
+            frame.gpr[0] = AL_DOPPLER_FACTOR.to_u64()
+            assert dispatch_frame_with_host(mut st, gd_va, rsp, mut frame)
+            assert std.f64.from_bits(frame.xmm[0]) == 1.5f64 && frame.xmm[1] == 0u64
+
+            // alGetDoublev / alGetFloatv / alGetIntegerv / alGetBooleanv
+            let _ = dispatch_by_name_with_host(mut st, "alGetDoublev", Win64Args.from_host_call(AL_SPEED_OF_SOUND.to_u64(), page + 0x80u64, 0u64, 0u64, rsp))
+            assert (try port_guest_mem.rd_f64(page + 0x80u64)) == .Ok(343.3f64)
+            let _ = dispatch_by_name_with_host(mut st, "alGetFloatv", Win64Args.from_host_call(AL_DOPPLER_VELOCITY.to_u64(), page + 0x88u64, 0u64, 0u64, rsp))
+            assert approx(guest_rd_f32(page + 0x88u64) ?? 0.0f32, 2.5f32, 0.001f32)
+            let _ = dispatch_by_name_with_host(mut st, "alGetIntegerv", Win64Args.from_host_call(AL_DISTANCE_MODEL.to_u64(), page + 0x8Cu64, 0u64, 0u64, rsp))
+            assert guest_rd_i32(page + 0x8Cu64) == .Some(0xD002)
+            let _ = dispatch_by_name_with_host(mut st, "alGetBooleanv", Win64Args.from_host_call(AL_DOPPLER_FACTOR.to_u64(), page + 0x90u64, 0u64, 0u64, rsp))
+            assert (try port_guest_mem.rd_u8(page + 0x90u64)) == .Ok(AL_TRUE)
+
+            // Reject invalid alDopplerVelocity <= 0 and verify context cleanup
+            let _ = dispatch_by_name_with_host(mut st, "alDopplerVelocity", Win64Args.from_host_call_f32(0u64, 0u64, 0u64, 0u64, rsp, -1.0f32, 0.0f32, 0.0f32, 0.0f32))
+            assert std.sync.Shared.with_mutex(shared) { mut s => let e = s.last_al_err; s.last_al_err = 0; e } == AL_INVALID_VALUE
+            notify_openal_context_destroyed(mut st, 0x1000u64)
+
+            // alGetProcAddress / alcGetProcAddress
+            let fn_va = page + 0xA0u64
+            wr_cstr(fn_va, "alSourcef")
+            let .Some(rp1) = dispatch_by_name_with_host(mut st, "alGetProcAddress", Win64Args.from_host_call(fn_va, 0u64, 0u64, 0u64, rsp)) else {
+                assert false
+                return
+            }
+            assert rp1.rax == 0xFFFF_4453_4E00_0330u64
+
+            wr_cstr(fn_va, "alcOpenDevice")
+            let .Some(rp2) = dispatch_by_name_with_host(mut st, "alcGetProcAddress", Win64Args.from_host_call(0x2000u64, fn_va, 0u64, 0u64, rsp)) else {
+                assert false
+                return
+            }
+            assert rp2.rax == 0xFFFF_4453_4E00_00B0u64
+            let .Some(rp_bad) = dispatch_by_name_with_host(mut st, "alcGetProcAddress", Win64Args.from_host_call(0x9999u64, fn_va, 0u64, 0u64, rsp)) else {
+                assert false
+                return
+            }
+            assert rp_bad.rax == 0u64
+            assert std.sync.Shared.with_mutex(shared) { mut s => let e = s.last_alc_err; s.last_alc_err = 0; e } == ALC_INVALID_DEVICE
+        }
+        st.destroy()
+        assert st.teardown_error_count() == 0u32
+        release_mock(move shared)
+    }
+}

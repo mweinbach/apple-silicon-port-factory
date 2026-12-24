@@ -1,0 +1,1401 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/studio.rs.
+
+/// FMOD Studio EventDescription, EventInstance, Bus, and VCA routines (`fmod.dll`).
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// FMOD Studio — EventDescription
+// ---------------------------------------------------------------------------
+
+pub fn fmod_studio_event_desc_is_valid(st: FmodOpenAlExtState, event_desc: u64) -> i32 {
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return 0 }
+    match st.studios.get_view(sid) {
+        .Some(s) => if s.events.contains(event_desc) { 1 } else { 0 }
+        .None => 0
+    }
+}
+
+pub fn fmod_studio_event_desc_get_id(st: FmodOpenAlExtState, event_desc: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_guid(id_out, ev.guid)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_path(
+    st: FmodOpenAlExtState,
+    event_desc: u64,
+    path_out: u64,
+    size: i32,
+    retrieved_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    write_studio_path(s.event_path_resolved(ev), path_out, size, retrieved_out)
+}
+
+pub fn fmod_studio_event_desc_get_param_desc_count(st: FmodOpenAlExtState, event_desc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, low_u32(ev.parameters.len()).cast_signed())
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_param_desc_by_index(
+    mut st: FmodOpenAlExtState,
+    event_desc: u64,
+    index: i32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index < 0 || out == 0u64 || !guest_span_ok(out, FMOD_PARAM_DESC_SIZE) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let idx = index.cast_unsigned().to_u64()
+    let def_opt: Option<StudioParameterDef> = match st.studios.get_view(sid) {
+        .None => return FMOD_ERR_INVALID_HANDLE
+        .Some(s) => match s.events.get_view(event_desc) {
+            .None => return FMOD_ERR_INVALID_HANDLE
+            .Some(ev) => if idx < ev.parameters.len() { .Some(clone_param_def(ev.parameters[idx])) } else { .None }
+        }
+    }
+    let .Some(def) = move def_opt else { return FMOD_ERR_INVALID_PARAM }
+    if guest_wr_param_desc(mut st, out, def) { FMOD_OK } else { FMOD_ERR_MEMORY }
+}
+
+pub fn fmod_studio_event_desc_get_param_desc_by_name(
+    mut st: FmodOpenAlExtState,
+    event_desc: u64,
+    name_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || out == 0u64 || !guest_span_ok(out, FMOD_PARAM_DESC_SIZE) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(target) = guest_rd_cstr_opt(name_va) else { return FMOD_ERR_INVALID_PARAM }
+    let key = ascii_to_lower(target)
+    let def_opt: Option<StudioParameterDef> = .None
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    for i in 0u64..ev.parameters.len() {
+        if std.text.eq_ignore_ascii_case(ev.parameters[i].name, target) {
+            def_opt = .Some(clone_param_def(ev.parameters[i]))
+            break
+        }
+    }
+    if def_opt.is_none() {
+        if s.global_param_defs.get_view_str(key) is .Some(d) {
+            def_opt = .Some(clone_param_def(d))
+        }
+    }
+    let .Some(def) = move def_opt else { return FMOD_ERR_EVENT_NOTFOUND }
+    if guest_wr_param_desc(mut st, out, def) { FMOD_OK } else { FMOD_ERR_MEMORY }
+}
+
+pub fn fmod_studio_event_desc_get_param_desc_by_id(
+    mut st: FmodOpenAlExtState,
+    event_desc: u64,
+    id_raw: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, FMOD_PARAM_DESC_SIZE) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let pid = FmodStudioParameterId.from_u64(id_raw)
+    let def_opt: Option<StudioParameterDef> = .None
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    for i in 0u64..ev.parameters.len() {
+        if ev.parameters[i].id == pid {
+            def_opt = .Some(clone_param_def(ev.parameters[i]))
+            break
+        }
+    }
+    if def_opt.is_none() {
+        if s.global_param_id_to_key.get_cloned(pid) is .Some(key) {
+            if s.global_param_defs.get_view_str(key) is .Some(d) {
+                def_opt = .Some(clone_param_def(d))
+            }
+        }
+    }
+    let .Some(def) = move def_opt else { return FMOD_ERR_EVENT_NOTFOUND }
+    if guest_wr_param_desc(mut st, out, def) { FMOD_OK } else { FMOD_ERR_MEMORY }
+}
+
+pub fn fmod_studio_event_desc_get_length(st: FmodOpenAlExtState, event_desc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, ev.length_ms)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_min_max_distance(
+    st: FmodOpenAlExtState,
+    event_desc: u64,
+    min_out: u64,
+    max_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_f32(min_out, ev.min_distance)
+    guest_wr_opt_f32(max_out, ev.max_distance)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_sound_size(st: FmodOpenAlExtState, event_desc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, ev.sound_size)
+    FMOD_OK
+}
+
+priv fn event_desc_get_flag(st: FmodOpenAlExtState, event_desc: u64, out: u64, which: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let flag = match which {
+        0u32 => ev.is_snapshot
+        1u32 => ev.is_oneshot
+        2u32 => ev.is_stream
+        3u32 => ev.is_3d
+        _ => ev.has_sustain_point
+    }
+    let _ = guest_wr_i32(out, if flag { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_is_snapshot(st: FmodOpenAlExtState, d: u64, o: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    event_desc_get_flag(st, d, o, 0u32)
+}
+
+pub fn fmod_studio_event_desc_is_oneshot(st: FmodOpenAlExtState, d: u64, o: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    event_desc_get_flag(st, d, o, 1u32)
+}
+
+pub fn fmod_studio_event_desc_is_stream(st: FmodOpenAlExtState, d: u64, o: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    event_desc_get_flag(st, d, o, 2u32)
+}
+
+pub fn fmod_studio_event_desc_is_3d(st: FmodOpenAlExtState, d: u64, o: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    event_desc_get_flag(st, d, o, 3u32)
+}
+
+pub fn fmod_studio_event_desc_has_sustain_point(st: FmodOpenAlExtState, d: u64, o: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    event_desc_get_flag(st, d, o, 4u32)
+}
+
+pub fn fmod_studio_event_desc_create_instance(
+    mut st: FmodOpenAlExtState,
+    event_desc: u64,
+    instance_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_opt_u64(instance_out, 0u64)
+    if instance_out == 0u64 || !guest_span_ok(instance_out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(event_desc) else { return FMOD_ERR_INVALID_HANDLE }
+    let inst_handle = alloc_handle(mut st)
+    let cg_id = alloc_handle(mut st)
+    if inst_handle == 0u64 || cg_id == 0u64 { return FMOD_ERR_MEMORY }
+
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let core_id = s.core_id
+    let .Some(mixer) = st.systems.remove(core_id) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let .Some(ev) = s.events.get_view(event_desc) else {
+        st.systems.insert(core_id, move mixer)
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let parent_cg = s.resolve_event_bus_cg(ev.bus_guid, mixer.master_group_id)
+    let ev_vca = s.event_vca_multiplier(ev.guid)
+    let ev_guid = ev.guid
+    let bank_handle = ev.bank_handle
+    let ev_min = ev.min_distance
+    let ev_max = ev.max_distance
+    let ev_3d = ev.is_3d
+    let ev_one = ev.is_oneshot
+    let ev_dvol = ev.default_volume
+    let ev_dpitch = ev.default_pitch
+    let cg_name = if ev.path.is_empty() { fmt_handle_uid("event:", inst_handle, "") } else { ev.path.clone() }
+    let sample_opt: Option<SampleRef> = match ev.sample {
+        .Some(sr) => .Some(clone_sample_ref(mut mixer, sr))
+        .None => .None
+    }
+    let param_defs: Map<str, StudioParameterDef> = Map.new()
+    let param_id_to_key: Map<FmodStudioParameterId, str> = Map.new()
+    let param_values: Map<str, f32> = Map.new()
+    for i in 0u64..ev.parameters.len() {
+        let p = clone_param_def(ev.parameters[i])
+        let key = ascii_to_lower(p.name)
+        param_id_to_key.insert(p.id, key.clone())
+        param_values.insert(key.clone(), p.default_value)
+        param_defs.insert(move key, move p)
+    }
+    let props: [f32; 6] = [-1.0f32, -1.0f32, -1.0f32, ev_min, ev_max, -1.0f32]
+
+    mixer.groups.insert(
+        cg_id,
+        ChannelGroup {
+            name: move cg_name
+            parent: .Some(parent_cg)
+            volume: ev_dvol * ev_vca
+            mute: false
+            paused: false
+            pitch: ev_dpitch
+        },
+    )
+    s.instances.insert(
+        inst_handle,
+        StudioEventInstance {
+            desc_handle: event_desc
+            event_guid: ev_guid
+            bank_handle
+            channel_group_id: cg_id
+            channel_id: .None
+            volume: 1.0f32
+            pitch: 1.0f32
+            paused: false
+            state: FMOD_STUDIO_PLAYBACK_STOPPED
+            attributes_3d: Fmod3DAttributes.default_attrs()
+            min_distance: ev_min
+            max_distance: ev_max
+            timeline_ms: 0
+            reverb_levels: [0.0f32; 4]
+            properties: props
+            param_defs: move param_defs
+            param_id_to_key: move param_id_to_key
+            param_values: move param_values
+            sample: move sample_opt
+            is_3d: ev_3d
+            is_oneshot: ev_one
+            desc_default_volume: ev_dvol
+            desc_default_pitch: ev_dpitch
+        },
+    )
+    if s.events.remove(event_desc) is .Some(ev_mut) {
+        ev_mut.instances.push(inst_handle)
+        s.events.insert(event_desc, move ev_mut)
+    }
+    st.systems.insert(core_id, move mixer)
+    st.studios.insert(sid, move s)
+    st.instance_to_studio.insert(inst_handle, sid)
+    st.group_to_sys.insert(cg_id, core_id)
+    let _ = guest_wr_u64(instance_out, inst_handle)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_instance_count(st: FmodOpenAlExtState, d: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, low_u32(ev.instances.len()).cast_signed())
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_get_instance_list(
+    st: FmodOpenAlExtState,
+    d: u64,
+    array_out: u64,
+    capacity: i32,
+    count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.event_to_studio.get_cloned(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(d) else { return FMOD_ERR_INVALID_HANDLE }
+    write_handle_list(ev.instances.view_of(), array_out, capacity, count_out)
+}
+
+priv fn event_desc_set_sample_state(mut st: FmodOpenAlExtState, d: u64, new_state: u32) -> i32 {
+    let .Some(sid) = st.event_to_studio.get_cloned(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.remove(d) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ev.sample_loading_state = new_state
+    s.events.insert(d, move ev)
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_load_sample_data(mut st: FmodOpenAlExtState, d: u64) -> i32 {
+    event_desc_set_sample_state(mut st, d, FMOD_STUDIO_LOADING_STATE_LOADED)
+}
+
+pub fn fmod_studio_event_desc_unload_sample_data(mut st: FmodOpenAlExtState, d: u64) -> i32 {
+    event_desc_set_sample_state(mut st, d, FMOD_STUDIO_LOADING_STATE_UNLOADED)
+}
+
+pub fn fmod_studio_event_desc_get_sample_loading_state(st: FmodOpenAlExtState, d: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.event_to_studio.get_cloned(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u32(out, ev.sample_loading_state)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_desc_release_all_instances(mut st: FmodOpenAlExtState, d: u64) -> i32 {
+    let .Some(sid) = st.event_to_studio.get_cloned(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ev) = s.events.get_view(d) else { return FMOD_ERR_INVALID_HANDLE }
+    let ids: Vec<u64> = []
+    for ih in ev.instances { ids.push(ih) }
+    for ih in ids {
+        let _ = fmod_studio_event_instance_release(mut st, ih)
+    }
+    FMOD_OK
+}
+
+// ---------------------------------------------------------------------------
+// FMOD Studio — EventInstance
+// ---------------------------------------------------------------------------
+
+pub fn fmod_studio_event_instance_is_valid(st: FmodOpenAlExtState, instance: u64) -> i32 {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return 0 }
+    match st.studios.get_view(sid) {
+        .Some(s) => if s.instances.contains(instance) { 1 } else { 0 }
+        .None => 0
+    }
+}
+
+pub fn fmod_studio_event_instance_get_description(st: FmodOpenAlExtState, instance: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u64(out, inst.desc_handle)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_volume(mut st: FmodOpenAlExtState, instance: u64, volume: f32) -> i32 {
+    if !std.f32.is_finite(volume) || volume < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.volume = volume
+    let cg_id = inst.channel_group_id
+    let ev_guid = inst.event_guid
+    let desc_vol = inst.desc_default_volume
+    s.instances.insert(instance, move inst)
+    let ev_vca = s.event_vca_multiplier(ev_guid)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.volume = volume * desc_vol * ev_vca
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_volume(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    vol_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let final_vol = match st.systems.get_view(s.core_id) {
+        .Some(mixer) => resolve_group_chain(mixer.groups, inst.channel_group_id).volume
+        .None => inst.volume
+    }
+    guest_wr_opt_f32(vol_out, inst.volume)
+    guest_wr_opt_f32(final_out, final_vol)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_pitch(mut st: FmodOpenAlExtState, instance: u64, pitch: f32) -> i32 {
+    if !std.f32.is_finite(pitch) || pitch < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.pitch = pitch
+    let cg_id = inst.channel_group_id
+    let desc_pitch = inst.desc_default_pitch
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.pitch = std.f32.max(pitch * desc_pitch, 0.0f32)
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_pitch(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    pitch_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let final_pitch = match st.systems.get_view(s.core_id) {
+        .Some(mixer) => resolve_group_chain(mixer.groups, inst.channel_group_id).pitch
+        .None => inst.pitch
+    }
+    guest_wr_opt_f32(pitch_out, inst.pitch)
+    guest_wr_opt_f32(final_out, final_pitch)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_3d_attributes(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    attrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(attrs) = guest_rd_3d_attrs(attrs_va) else { return FMOD_ERR_INVALID_PARAM }
+    if !attrs.is_finite() { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.attributes_3d = attrs
+    let cid_opt = inst.channel_id
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if cid_opt is .Some(cid) {
+        if st.systems.remove(core_id) is .Some(mixer) {
+            if mixer.channels.remove(cid) is .Some(ch) {
+                ch.pos_3d = attrs.position
+                ch.vel_3d = attrs.velocity
+                mixer.channels.insert(cid, move ch)
+            }
+            st.systems.insert(core_id, move mixer)
+        }
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_3d_attributes(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    attrs_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if attrs_out == 0u64 || !guest_span_ok(attrs_out, FMOD_3D_ATTRS_SIZE) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_3d_attrs(attrs_out, inst.attributes_3d)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_paused(mut st: FmodOpenAlExtState, instance: u64, paused: i32) -> i32 needs { FmodOpenAlExtHost } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.paused = paused != 0
+    let cg_id = inst.channel_group_id
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.paused = paused != 0
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    if paused == 0 && has_active_voices(st) { FmodOpenAlExtHost.notify_fmod_active(true) }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_paused(st: FmodOpenAlExtState, instance: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if inst.paused { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_start(mut st: FmodOpenAlExtState, instance: u64) -> i32 needs { FmodOpenAlExtHost } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let core_id = s.core_id
+    let .Some(mixer) = st.systems.remove(core_id) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if !mixer.initialized {
+        st.systems.insert(core_id, move mixer)
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_STUDIO_UNINITIALIZED
+    }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.systems.insert(core_id, move mixer)
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.channel_id is .Some(prev_cid) {
+        inst.channel_id = .None
+        if mixer.channels.remove(prev_cid) is .Some(ch) {
+            sample_buf_release(mut mixer, ch.sample_buf_id)
+        }
+        let _ = st.channel_to_sys.remove(prev_cid)
+    }
+    let new_cid_opt: Option<u64> = .None
+    if inst.sample is .Some(smp) {
+        if smp.num_frames > 0u64 && smp.channels > 0u32 {
+            let active: u64 = 0u64
+            for c in mixer.channels.values_view() {
+                if !c.stopped { active += 1u64 }
+            }
+            if active >= mixer.max_channels {
+                s.instances.insert(instance, move inst)
+                st.systems.insert(core_id, move mixer)
+                st.studios.insert(sid, move s)
+                return FMOD_ERR_TOOMANYCHANNELS
+            }
+            let cid = alloc_handle(mut st)
+            if cid == 0u64 {
+                s.instances.insert(instance, move inst)
+                st.systems.insert(core_id, move mixer)
+                st.studios.insert(sid, move s)
+                return FMOD_ERR_MEMORY
+            }
+            let looping = !inst.is_oneshot || smp.has_loop
+            let mode = (if inst.is_3d { FMOD_3D } else { FMOD_2D })
+                | (if looping { FMOD_LOOP_NORMAL } else { FMOD_LOOP_OFF })
+            let loop_count = if looping { -1 } else { 0 }
+            let frame_bytes = smp.channels.to_u64() * max_u64((smp.bits_per_sample / 8u32).to_u64(), 1u64)
+            let start_frame = if inst.timeline_ms > 0 {
+                std.f64.clamp(
+                    inst.timeline_ms.to_f64() * smp.sample_rate.to_f64() / 1000.0f64,
+                    0.0f64,
+                    smp.num_frames.to_f64(),
+                )
+            } else {
+                0.0f64
+            }
+            let ls = if smp.has_loop { smp.loop_start } else { 0u64 }
+            let le = if smp.has_loop { smp.loop_end } else { smp.num_frames }
+            sample_buf_retain(mut mixer, smp.buf_id)
+            mixer.channels.insert(
+                cid,
+                Channel {
+                    sound_id: 0u64
+                    group_id: inst.channel_group_id
+                    sample_buf_id: smp.buf_id
+                    sound_channels: smp.channels.to_u64()
+                    sound_sample_rate: smp.sample_rate
+                    sound_frame_bytes: frame_bytes
+                    num_frames: smp.num_frames
+                    loop_start: ls
+                    loop_end: le
+                    play_pos: start_frame
+                    frequency: smp.sample_rate.to_f32()
+                    pitch: 1.0f32
+                    volume: 1.0f32
+                    pan: 0.0f32
+                    mute: false
+                    paused: false
+                    stopped: false
+                    mode
+                    loop_count
+                    loops_remaining: loop_count
+                    pos_3d: inst.attributes_3d.position
+                    vel_3d: inst.attributes_3d.velocity
+                    min_distance: inst.min_distance
+                    max_distance: inst.max_distance
+                },
+            )
+            inst.channel_id = .Some(cid)
+            new_cid_opt = .Some(cid)
+        }
+    }
+    inst.state = FMOD_STUDIO_PLAYBACK_PLAYING
+    s.instances.insert(instance, move inst)
+    st.systems.insert(core_id, move mixer)
+    st.studios.insert(sid, move s)
+    if new_cid_opt is .Some(cid) {
+        st.channel_to_sys.insert(cid, core_id)
+        FmodOpenAlExtHost.notify_fmod_active(true)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_stop(mut st: FmodOpenAlExtState, instance: u64, mode: u32) -> i32 {
+    if mode != FMOD_STUDIO_STOP_ALLOWFADEOUT && mode != FMOD_STUDIO_STOP_IMMEDIATE {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.state = FMOD_STUDIO_PLAYBACK_STOPPED
+    let cid_opt = inst.channel_id
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if cid_opt is .Some(cid) {
+        if st.systems.remove(core_id) is .Some(mixer) {
+            if mixer.channels.remove(cid) is .Some(ch) {
+                ch.stopped = true
+                mixer.channels.insert(cid, move ch)
+            }
+            st.systems.insert(core_id, move mixer)
+        }
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_timeline_position(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.channel_id is .Some(cid) {
+        if st.systems.get_view(s.core_id) is .Some(mixer) {
+            if mixer.channels.get_view(cid) is .Some(ch) {
+                let sr = max_u64(ch.sound_sample_rate.to_u64(), 1u64).to_f64()
+                inst.timeline_ms = f64_to_i32_sat(std.f64.max(ch.play_pos, 0.0f64) * 1000.0f64 / sr)
+            }
+        }
+    }
+    let pos_ms = inst.timeline_ms
+    s.instances.insert(instance, move inst)
+    st.studios.insert(sid, move s)
+    let _ = guest_wr_i32(out, pos_ms)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_timeline_position(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    position: i32,
+) -> i32 {
+    if position < 0 { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.timeline_ms = position
+    let cid_opt = inst.channel_id
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if cid_opt is .Some(cid) {
+        if st.systems.remove(core_id) is .Some(mixer) {
+            if mixer.channels.remove(cid) is .Some(ch) {
+                ch.play_pos = std.f64.clamp(
+                    position.to_f64() * ch.sound_sample_rate.to_f64() / 1000.0f64,
+                    0.0f64,
+                    ch.num_frames.to_f64(),
+                )
+                mixer.channels.insert(cid, move ch)
+            }
+            st.systems.insert(core_id, move mixer)
+        }
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_playback_state(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.state == FMOD_STUDIO_PLAYBACK_PLAYING {
+        if inst.channel_id is .Some(cid) {
+            let finished = match st.systems.get_view(s.core_id) {
+                .Some(mixer) => match mixer.channels.get_view(cid) {
+                    .Some(c) => c.stopped
+                    .None => true
+                }
+                .None => true
+            }
+            if finished { inst.state = FMOD_STUDIO_PLAYBACK_STOPPED }
+        }
+    }
+    let st_val = inst.state
+    s.instances.insert(instance, move inst)
+    st.studios.insert(sid, move s)
+    let _ = guest_wr_u32(out, st_val)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_channel_group(st: FmodOpenAlExtState, instance: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u64(out, inst.channel_group_id)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_release(mut st: FmodOpenAlExtState, instance: u64) -> i32 {
+    let .Some(sid) = st.instance_to_studio.remove(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if s.events.remove(inst.desc_handle) is .Some(ev) {
+        ev.instances = vec_u64_remove_all(ev.instances, instance)
+        s.events.insert(inst.desc_handle, move ev)
+    }
+    let core_id = s.core_id
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if inst.sample is .Some(sr) { sample_buf_release(mut mixer, sr.buf_id) }
+        let still_playing = match inst.channel_id {
+            .Some(cid) => match mixer.channels.get_view(cid) {
+                .Some(ch) => !ch.stopped
+                .None => false
+            }
+            .None => false
+        }
+        if still_playing {
+            if inst.channel_id is .Some(cid) {
+                s.orphans.push(OrphanInstance {
+                    bank_handle: inst.bank_handle
+                    channel_group_id: inst.channel_group_id
+                    channel_id: cid
+                })
+            }
+        } else {
+            if inst.channel_id is .Some(cid) {
+                if mixer.channels.remove(cid) is .Some(ch) {
+                    sample_buf_release(mut mixer, ch.sample_buf_id)
+                }
+                let _ = st.channel_to_sys.remove(cid)
+            }
+            let _ = mixer.groups.remove(inst.channel_group_id)
+            let _ = st.group_to_sys.remove(inst.channel_group_id)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_is_virtual(st: FmodOpenAlExtState, instance: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    if !s.instances.contains(instance) { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, 0)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_param_by_name(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    name_va: u64,
+    value: f32,
+    _ignoreseekspeed: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return FMOD_ERR_INVALID_PARAM }
+    if !std.f32.is_finite(value) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(raw) = guest_rd_cstr_opt(name_va) else { return FMOD_ERR_INVALID_PARAM }
+    let key = ascii_to_lower(raw)
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.param_defs.get_view_str(key) is .Some(def) {
+        let clamped = if def.maximum > def.minimum { std.f32.clamp(value, def.minimum, def.maximum) } else { value }
+        inst.param_values.insert(move key, clamped)
+        s.instances.insert(instance, move inst)
+        st.studios.insert(sid, move s)
+        return FMOD_OK
+    }
+    s.instances.insert(instance, move inst)
+    if s.global_param_defs.get_view_str(key) is .Some(def) {
+        let clamped = if def.maximum > def.minimum { std.f32.clamp(value, def.minimum, def.maximum) } else { value }
+        s.global_param_values.insert(move key, clamped)
+        st.studios.insert(sid, move s)
+        return FMOD_OK
+    }
+    st.studios.insert(sid, move s)
+    FMOD_ERR_EVENT_NOTFOUND
+}
+
+pub fn fmod_studio_event_instance_get_param_by_name(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    name_va: u64,
+    val_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(raw) = guest_rd_cstr_opt(name_va) else { return FMOD_ERR_INVALID_PARAM }
+    let key = ascii_to_lower(raw)
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    if inst.param_defs.get_view_str(key) is .Some(def) {
+        let set_val = inst.param_values.get_cloned_str(key) ?? def.default_value
+        let final_val = if def.param_type == FMOD_STUDIO_PARAMETER_AUTOMATIC_DISTANCE {
+            let d = s.compute_listener_distance(inst.attributes_3d.position)
+            if def.maximum > def.minimum { std.f32.clamp(d, def.minimum, def.maximum) } else { d }
+        } else {
+            set_val
+        }
+        guest_wr_opt_f32(val_out, set_val)
+        guest_wr_opt_f32(final_out, final_val)
+        return FMOD_OK
+    }
+    if s.global_param_values.get_cloned_str(key) is .Some(val) {
+        guest_wr_opt_f32(val_out, val)
+        guest_wr_opt_f32(final_out, val)
+        return FMOD_OK
+    }
+    FMOD_ERR_EVENT_NOTFOUND
+}
+
+pub fn fmod_studio_event_instance_set_param_by_id(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    id_raw: u64,
+    value: f32,
+    _ignoreseekspeed: i32,
+) -> i32 {
+    if !std.f32.is_finite(value) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let pid = FmodStudioParameterId.from_u64(id_raw)
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.param_id_to_key.get_cloned(pid) is .Some(key) {
+        if inst.param_defs.get_view_str(key) is .Some(def) {
+            let clamped = if def.maximum > def.minimum { std.f32.clamp(value, def.minimum, def.maximum) } else { value }
+            inst.param_values.insert(move key, clamped)
+            s.instances.insert(instance, move inst)
+            st.studios.insert(sid, move s)
+            return FMOD_OK
+        }
+    }
+    s.instances.insert(instance, move inst)
+    if s.global_param_id_to_key.get_cloned(pid) is .Some(key) {
+        if s.global_param_defs.get_view_str(key) is .Some(def) {
+            let clamped = if def.maximum > def.minimum { std.f32.clamp(value, def.minimum, def.maximum) } else { value }
+            s.global_param_values.insert(move key, clamped)
+            st.studios.insert(sid, move s)
+            return FMOD_OK
+        }
+    }
+    st.studios.insert(sid, move s)
+    FMOD_ERR_EVENT_NOTFOUND
+}
+
+pub fn fmod_studio_event_instance_get_param_by_id(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    id_raw: u64,
+    val_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let pid = FmodStudioParameterId.from_u64(id_raw)
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    if inst.param_id_to_key.get_cloned(pid) is .Some(key) {
+        if inst.param_defs.get_view_str(key) is .Some(def) {
+            let set_val = inst.param_values.get_cloned_str(key) ?? def.default_value
+            let final_val = if def.param_type == FMOD_STUDIO_PARAMETER_AUTOMATIC_DISTANCE {
+                let d = s.compute_listener_distance(inst.attributes_3d.position)
+                if def.maximum > def.minimum { std.f32.clamp(d, def.minimum, def.maximum) } else { d }
+            } else {
+                set_val
+            }
+            guest_wr_opt_f32(val_out, set_val)
+            guest_wr_opt_f32(final_out, final_val)
+            return FMOD_OK
+        }
+    }
+    if s.global_param_id_to_key.get_cloned(pid) is .Some(key) {
+        if s.global_param_values.get_cloned_str(key) is .Some(val) {
+            guest_wr_opt_f32(val_out, val)
+            guest_wr_opt_f32(final_out, val)
+            return FMOD_OK
+        }
+    }
+    FMOD_ERR_EVENT_NOTFOUND
+}
+
+pub fn fmod_studio_event_instance_get_min_max_distance(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    min_out: u64,
+    max_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_f32(min_out, inst.min_distance)
+    guest_wr_opt_f32(max_out, inst.max_distance)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_property(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    index: u32,
+    value: f32,
+) -> i32 {
+    if index >= FMOD_STUDIO_EVENT_PROPERTY_MAX { return FMOD_ERR_INVALID_PARAM }
+    if !std.f32.is_finite(value) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.properties[index.to_u64()] = value
+    let update_dist = false
+    if index == FMOD_STUDIO_EVENT_PROPERTY_MINIMUM_DISTANCE && value >= 0.0f32 {
+        inst.min_distance = value
+        if inst.max_distance < inst.min_distance { inst.max_distance = inst.min_distance }
+        update_dist = true
+    } else if index == FMOD_STUDIO_EVENT_PROPERTY_MAXIMUM_DISTANCE && value >= 0.0f32 {
+        inst.max_distance = std.f32.max(value, inst.min_distance)
+        update_dist = true
+    }
+    let cid_opt = inst.channel_id
+    let min_d = inst.min_distance
+    let max_d = inst.max_distance
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if update_dist {
+        if cid_opt is .Some(cid) {
+            if st.systems.remove(core_id) is .Some(mixer) {
+                if mixer.channels.remove(cid) is .Some(ch) {
+                    ch.min_distance = min_d
+                    ch.max_distance = max_d
+                    mixer.channels.insert(cid, move ch)
+                }
+                st.systems.insert(core_id, move mixer)
+            }
+        }
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_property(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    index: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index >= FMOD_STUDIO_EVENT_PROPERTY_MAX || out == 0u64 || !guest_span_ok(out, 4u64) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, inst.properties[index.to_u64()])
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_set_reverb_level(
+    mut st: FmodOpenAlExtState,
+    instance: u64,
+    index: i32,
+    reverb: f32,
+) -> i32 {
+    if index < 0 || index >= 4 { return FMOD_ERR_INVALID_PARAM }
+    if !std.f32.is_finite(reverb) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    inst.reverb_levels[index.cast_unsigned().to_u64()] = reverb
+    s.instances.insert(instance, move inst)
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_get_reverb_level(
+    st: FmodOpenAlExtState,
+    instance: u64,
+    index: i32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index < 0 || index >= 4 || out == 0u64 || !guest_span_ok(out, 4u64) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.get_view(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, inst.reverb_levels[index.cast_unsigned().to_u64()])
+    FMOD_OK
+}
+
+pub fn fmod_studio_event_instance_key_off(mut st: FmodOpenAlExtState, instance: u64) -> i32 {
+    let .Some(sid) = st.instance_to_studio.get_cloned(instance) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(inst) = s.instances.remove(instance) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if inst.state == FMOD_STUDIO_PLAYBACK_SUSTAINING { inst.state = FMOD_STUDIO_PLAYBACK_PLAYING }
+    let cid_opt = inst.channel_id
+    s.instances.insert(instance, move inst)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if cid_opt is .Some(cid) {
+        if st.systems.remove(core_id) is .Some(mixer) {
+            if mixer.channels.remove(cid) is .Some(ch) {
+                ch.loop_count = 0
+                ch.loops_remaining = 0
+                let loop_bits = FMOD_LOOP_NORMAL | FMOD_LOOP_BIDI
+                ch.mode = (ch.mode & (loop_bits ^ std.u32.MAX)) | FMOD_LOOP_OFF
+                mixer.channels.insert(cid, move ch)
+            }
+            st.systems.insert(core_id, move mixer)
+        }
+    }
+    FMOD_OK
+}
+
+// ---------------------------------------------------------------------------
+// FMOD Studio — Bus
+// ---------------------------------------------------------------------------
+
+pub fn fmod_studio_bus_is_valid(st: FmodOpenAlExtState, bus: u64) -> i32 {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return 0 }
+    match st.studios.get_view(sid) {
+        .Some(s) => if s.buses.contains(bus) { 1 } else { 0 }
+        .None => 0
+    }
+}
+
+pub fn fmod_studio_bus_get_id(st: FmodOpenAlExtState, bus: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_guid(id_out, b.guid)
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_get_path(
+    st: FmodOpenAlExtState,
+    bus: u64,
+    path_out: u64,
+    size: i32,
+    retrieved_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    write_studio_path(s.bus_path_resolved(b), path_out, size, retrieved_out)
+}
+
+pub fn fmod_studio_bus_set_volume(mut st: FmodOpenAlExtState, bus: u64, volume: f32) -> i32 {
+    if !std.f32.is_finite(volume) || volume < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.remove(bus) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    b.volume = volume
+    let cg_id = b.channel_group_id
+    let bus_guid = b.guid
+    s.buses.insert(bus, move b)
+    let vca_mult = s.bus_vca_multiplier(bus_guid)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.volume = volume * vca_mult
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_get_volume(
+    st: FmodOpenAlExtState,
+    bus: u64,
+    vol_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let final_vol = match st.systems.get_view(s.core_id) {
+        .Some(mixer) => resolve_group_chain(mixer.groups, b.channel_group_id).volume
+        .None => b.volume
+    }
+    guest_wr_opt_f32(vol_out, b.volume)
+    guest_wr_opt_f32(final_out, final_vol)
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_set_paused(mut st: FmodOpenAlExtState, bus: u64, paused: i32) -> i32 needs { FmodOpenAlExtHost } {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.remove(bus) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    b.paused = paused != 0
+    let cg_id = b.channel_group_id
+    s.buses.insert(bus, move b)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.paused = paused != 0
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    if paused == 0 && has_active_voices(st) { FmodOpenAlExtHost.notify_fmod_active(true) }
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_get_paused(st: FmodOpenAlExtState, bus: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if b.paused { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_set_mute(mut st: FmodOpenAlExtState, bus: u64, mute: i32) -> i32 {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.remove(bus) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    b.mute = mute != 0
+    let cg_id = b.channel_group_id
+    s.buses.insert(bus, move b)
+    let core_id = s.core_id
+    st.studios.insert(sid, move s)
+    if st.systems.remove(core_id) is .Some(mixer) {
+        if mixer.groups.remove(cg_id) is .Some(cg) {
+            cg.mute = mute != 0
+            mixer.groups.insert(cg_id, move cg)
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_get_mute(st: FmodOpenAlExtState, bus: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if b.mute { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_stop_all_events(mut st: FmodOpenAlExtState, bus: u64, mode: u32) -> i32 {
+    if mode != FMOD_STUDIO_STOP_ALLOWFADEOUT && mode != FMOD_STUDIO_STOP_IMMEDIATE {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let bus_cg_opt: Option<u64> = match s.buses.get_view(bus) {
+        .Some(b) => .Some(b.channel_group_id)
+        .None => .None
+    }
+    let .Some(bus_cg) = bus_cg_opt else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let core_id = s.core_id
+    if st.systems.remove(core_id) is .Some(mixer) {
+        let affected: Vec<u64> = []
+        for gid in mixer.groups.keys_view() {
+            if group_has_ancestor(mixer.groups, gid, bus_cg) { affected.push(gid) }
+        }
+        let cids: Vec<u64> = []
+        for cid in mixer.channels.keys_view() { cids.push(cid) }
+        for cid in cids {
+            let hit = match mixer.channels.get_view(cid) {
+                .Some(ch) => vec_u64_contains(affected.view_of(), ch.group_id)
+                .None => false
+            }
+            if hit {
+                if mixer.channels.remove(cid) is .Some(ch) {
+                    ch.stopped = true
+                    mixer.channels.insert(cid, move ch)
+                }
+            }
+        }
+        let iids: Vec<u64> = []
+        for iid in s.instances.keys_view() { iids.push(iid) }
+        for iid in iids {
+            let hit = match s.instances.get_view(iid) {
+                .Some(inst) => vec_u64_contains(affected.view_of(), inst.channel_group_id)
+                .None => false
+            }
+            if hit {
+                if s.instances.remove(iid) is .Some(inst) {
+                    inst.state = FMOD_STUDIO_PLAYBACK_STOPPED
+                    s.instances.insert(iid, move inst)
+                }
+            }
+        }
+        st.systems.insert(core_id, move mixer)
+    }
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+priv fn bus_set_locked(mut st: FmodOpenAlExtState, bus: u64, locked: bool) -> i32 {
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.remove(bus) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    b.locked_group = locked
+    s.buses.insert(bus, move b)
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+pub fn fmod_studio_bus_lock_channel_group(mut st: FmodOpenAlExtState, bus: u64) -> i32 {
+    bus_set_locked(mut st, bus, true)
+}
+
+pub fn fmod_studio_bus_unlock_channel_group(mut st: FmodOpenAlExtState, bus: u64) -> i32 {
+    bus_set_locked(mut st, bus, false)
+}
+
+pub fn fmod_studio_bus_get_channel_group(st: FmodOpenAlExtState, bus: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.bus_to_studio.get_cloned(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(b) = s.buses.get_view(bus) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u64(out, b.channel_group_id)
+    FMOD_OK
+}
+
+// ---------------------------------------------------------------------------
+// FMOD Studio — VCA
+// ---------------------------------------------------------------------------
+
+pub fn fmod_studio_vca_is_valid(st: FmodOpenAlExtState, vca: u64) -> i32 {
+    let .Some(sid) = st.vca_to_studio.get_cloned(vca) else { return 0 }
+    match st.studios.get_view(sid) {
+        .Some(s) => if s.vcas.contains(vca) { 1 } else { 0 }
+        .None => 0
+    }
+}
+
+pub fn fmod_studio_vca_get_id(st: FmodOpenAlExtState, vca: u64, id_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id_out == 0u64 || !guest_span_ok(id_out, FMOD_GUID_SIZE) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sid) = st.vca_to_studio.get_cloned(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(v) = s.vcas.get_view(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_guid(id_out, v.guid)
+    FMOD_OK
+}
+
+pub fn fmod_studio_vca_get_path(
+    st: FmodOpenAlExtState,
+    vca: u64,
+    path_out: u64,
+    size: i32,
+    retrieved_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.vca_to_studio.get_cloned(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(v) = s.vcas.get_view(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    write_studio_path(s.vca_path_resolved(v), path_out, size, retrieved_out)
+}
+
+pub fn fmod_studio_vca_set_volume(mut st: FmodOpenAlExtState, vca: u64, volume: f32) -> i32 {
+    if !std.f32.is_finite(volume) || volume < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sid) = st.vca_to_studio.get_cloned(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.remove(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(v) = s.vcas.remove(vca) else {
+        st.studios.insert(sid, move s)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    v.volume = volume
+    s.vcas.insert(vca, move v)
+    let core_id = s.core_id
+    if st.systems.remove(core_id) is .Some(mixer) {
+        s.sync_bus_and_instance_gains(mut mixer)
+        st.systems.insert(core_id, move mixer)
+    }
+    st.studios.insert(sid, move s)
+    FMOD_OK
+}
+
+pub fn fmod_studio_vca_get_volume(
+    st: FmodOpenAlExtState,
+    vca: u64,
+    vol_out: u64,
+    final_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = st.vca_to_studio.get_cloned(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(s) = st.studios.get_view(sid) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(v) = s.vcas.get_view(vca) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_f32(vol_out, v.volume)
+    guest_wr_opt_f32(final_out, v.volume)
+    FMOD_OK
+}

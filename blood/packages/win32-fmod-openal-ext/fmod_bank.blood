@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/bank.rs.
+
+/// Pure-Blood FMOD Studio `.bank` (RIFF `FEV `) and standalone `FSB5` bank parser.
+namespace win32_fmod_openal_ext
+
+/// Studio parameter definition parsed from a `PARM` chunk or stored on an event/system.
+pub struct StudioParameterDef {
+    pub name: str
+    pub id: FmodStudioParameterId
+    pub guid: FmodGuid
+    pub minimum: f32
+    pub maximum: f32
+    pub default_value: f32
+    pub param_type: u32
+    pub flags: u32
+}
+
+pub fn clone_param_def(p: StudioParameterDef) -> StudioParameterDef {
+    StudioParameterDef {
+        name: p.name.clone()
+        id: p.id
+        guid: p.guid
+        minimum: p.minimum
+        maximum: p.maximum
+        default_value: p.default_value
+        param_type: p.param_type
+        flags: p.flags
+    }
+}
+
+pub struct ParsedBus {
+    pub guid: FmodGuid
+    pub parent_guid: Option<FmodGuid>
+    pub path: str
+    pub default_volume: f32
+    pub mute: bool
+    pub paused: bool
+}
+
+pub struct ParsedVca {
+    pub guid: FmodGuid
+    pub path: str
+    pub default_volume: f32
+    pub target_bus_guids: Vec<FmodGuid>
+    pub target_event_guids: Vec<FmodGuid>
+}
+
+pub struct ParsedEvent {
+    pub guid: FmodGuid
+    pub bus_guid: Option<FmodGuid>
+    pub path: str
+    pub sample_index: Option<u64>
+    pub is_3d: bool
+    pub is_oneshot: bool
+    pub is_stream: bool
+    pub is_snapshot: bool
+    pub default_volume: f32
+    pub default_pitch: f32
+    pub min_distance: f32
+    pub max_distance: f32
+    pub length_ms: i32
+    pub parameters: Vec<StudioParameterDef>
+}
+
+pub struct GuidPathEntry {
+    pub guid: FmodGuid
+    pub path: str
+}
+
+pub struct ParsedBank {
+    pub guid: FmodGuid
+    pub has_explicit_guid: bool
+    pub path: str
+    pub strings: Vec<GuidPathEntry>
+    pub samples: Vec<DecodedSampleData>
+    pub buses: Vec<ParsedBus>
+    pub vcas: Vec<ParsedVca>
+    pub events: Vec<ParsedEvent>
+    pub global_params: Vec<StudioParameterDef>
+}
+
+/// Deterministic 128-bit UUIDv5-shaped GUID derived from `uid` via dual FNV-1a.
+@overflow(wrap)
+pub fn guid_from_uid(uid: str) -> [u8; 16] {
+    let h1: u64 = 0xcbf2_9ce4_8422_2325u64
+    let h2: u64 = 0x8422_2325_cbf2_9ce4u64
+    let prime: u64 = 0x0000_0100_0000_01b3u64
+    let n = uid.len()
+    for i in 0u64..n {
+        let b = uid.byte(i).to_u64()
+        h1 = (h1 ^ b) * prime
+        h2 = (h2 * prime) ^ b
+    }
+    let g: [u8; 16] = [
+        (h1 & 0xFFu64).to_u8(),
+        ((h1 >> 8u64) & 0xFFu64).to_u8(),
+        ((h1 >> 16u64) & 0xFFu64).to_u8(),
+        ((h1 >> 24u64) & 0xFFu64).to_u8(),
+        ((h1 >> 32u64) & 0xFFu64).to_u8(),
+        ((h1 >> 40u64) & 0xFFu64).to_u8(),
+        ((h1 >> 48u64) & 0xFFu64).to_u8(),
+        ((((h1 >> 56u64) & 0xFFu64).to_u8()) & 0x0Fu8) | 0x50u8,
+        (((h2 & 0xFFu64).to_u8()) & 0x3Fu8) | 0x80u8,
+        ((h2 >> 8u64) & 0xFFu64).to_u8(),
+        ((h2 >> 16u64) & 0xFFu64).to_u8(),
+        ((h2 >> 24u64) & 0xFFu64).to_u8(),
+        ((h2 >> 32u64) & 0xFFu64).to_u8(),
+        ((h2 >> 40u64) & 0xFFu64).to_u8(),
+        ((h2 >> 48u64) & 0xFFu64).to_u8(),
+        ((h2 >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    g
+}
+
+priv fn rd_guid_bounded(b: [u8], off: u64, limit: u64) -> Option<FmodGuid> {
+    let .Some(end) = checked_add_u64(off, 16u64) else { return .None }
+    if end > limit || end > b.len() { return .None }
+    let arr: [u8; 16] = [
+        b[off], b[off + 1u64], b[off + 2u64], b[off + 3u64],
+        b[off + 4u64], b[off + 5u64], b[off + 6u64], b[off + 7u64],
+        b[off + 8u64], b[off + 9u64], b[off + 10u64], b[off + 11u64],
+        b[off + 12u64], b[off + 13u64], b[off + 14u64], b[off + 15u64],
+    ]
+    .Some(FmodGuid.from_le_bytes(arr))
+}
+
+priv fn rd_u32_bounded(b: [u8], off: u64, limit: u64) -> Option<u32> {
+    let .Some(end) = checked_add_u64(off, 4u64) else { return .None }
+    if end > limit || end > b.len() { return .None }
+    .Some(std.bytes.load_u32_le(b, off))
+}
+
+priv fn rd_u64_bounded(b: [u8], off: u64, limit: u64) -> Option<u64> {
+    let .Some(end) = checked_add_u64(off, 8u64) else { return .None }
+    if end > limit || end > b.len() { return .None }
+    .Some(std.bytes.load_u64_le(b, off))
+}
+
+priv fn rd_f32_bounded(b: [u8], off: u64, limit: u64) -> Option<f32> {
+    match rd_u32_bounded(b, off, limit) {
+        .Some(v) => .Some(std.f32.from_bits(v))
+        .None => .None
+    }
+}
+
+priv fn rd_len_string(b: [u8], mut off: u64, limit: u64) -> Option<str> {
+    let .Some(raw_len) = rd_u32_bounded(b, off, limit) else { return .None }
+    off += 4u64
+    let len = raw_len.to_u64()
+    let .Some(end) = checked_add_u64(off, len) else { return .None }
+    if end > limit || end > b.len() { return .None }
+    let trim_end = if len > 0u64 && b[end - 1u64] == 0u8 { end - 1u64 } else { end }
+    let raw = slice_to_vec(b, off, trim_end)
+    off = end
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+@derive(Copy)
+priv struct TrieNode {
+    parent: i32
+    guid_idx: i32
+    str_off: u64
+    str_len: u64
+}
+
+@derive(Copy)
+priv struct ByteSpan {
+    start: u64
+    end: u64
+}
+
+priv fn parse_radix_trie_strings(
+    b: [u8],
+    start: u64,
+    limit: u64,
+    mut out: Vec<GuidPathEntry>,
+) -> bool {
+    let .Some(gc_raw) = rd_u32_bounded(b, start, limit) else { return false }
+    let .Some(nc_raw) = rd_u32_bounded(b, start + 4u64, limit) else { return false }
+    let .Some(ps_raw) = rd_u32_bounded(b, start + 8u64, limit) else { return false }
+    let guid_count = gc_raw.to_u64()
+    let node_count = nc_raw.to_u64()
+    let pool_size = ps_raw.to_u64()
+
+    let guids_off = start + 12u64
+    let .Some(guids_bytes) = checked_mul_u64(guid_count, 16u64) else { return false }
+    let .Some(nodes_off) = checked_add_u64(guids_off, guids_bytes) else { return false }
+    let .Some(nodes_bytes) = checked_mul_u64(node_count, 16u64) else { return false }
+    let .Some(pool_off) = checked_add_u64(nodes_off, nodes_bytes) else { return false }
+    let .Some(pool_end) = checked_add_u64(pool_off, pool_size) else { return false }
+    if pool_end > limit { return false }
+
+    let guids: Vec<FmodGuid> = Vec.with_capacity(guid_count)
+    for i in 0u64..guid_count {
+        let .Some(g) = rd_guid_bounded(b, guids_off + i * 16u64, limit) else { return false }
+        guids.push(g)
+    }
+    let nodes: Vec<TrieNode> = Vec.with_capacity(node_count)
+    for i in 0u64..node_count {
+        let base = nodes_off + i * 16u64
+        let .Some(p) = rd_u32_bounded(b, base, limit) else { return false }
+        let .Some(gi) = rd_u32_bounded(b, base + 4u64, limit) else { return false }
+        let .Some(so) = rd_u32_bounded(b, base + 8u64, limit) else { return false }
+        let .Some(sl) = rd_u32_bounded(b, base + 12u64, limit) else { return false }
+        nodes.push(TrieNode {
+            parent: p.cast_signed()
+            guid_idx: gi.cast_signed()
+            str_off: so.to_u64()
+            str_len: sl.to_u64()
+        })
+    }
+
+    for idx in 0u64..node_count {
+        let node = nodes[idx]
+        if node.guid_idx < 0 || node.guid_idx.cast_unsigned().to_u64() >= guids.len() {
+            continue
+        }
+        let parts: Vec<ByteSpan> = []
+        let cur = idx.to_u32().cast_signed()
+        let hops: u64 = 0u64
+        while cur >= 0 && cur.cast_unsigned().to_u64() < node_count && hops < 128u64 {
+            hops += 1u64
+            let n = nodes[cur.cast_unsigned().to_u64()]
+            if n.str_len > 0u64 {
+                if checked_add_u64(n.str_off, n.str_len) is .Some(end_rel) {
+                    if end_rel <= pool_size {
+                        parts.push(ByteSpan { start: pool_off + n.str_off, end: pool_off + end_rel })
+                    }
+                } else {
+                    break
+                }
+            }
+            cur = n.parent
+        }
+        let full = std.bytes.Bytes.new()
+        let pi = parts.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            let sp = parts[pi]
+            for k in sp.start..sp.end {
+                full.push_byte(b[k])
+            }
+        }
+        if !full.is_empty() {
+            let path = std.text.from_utf8_lossy(full.view_of())
+            out.push(GuidPathEntry { guid: guids[node.guid_idx.cast_unsigned().to_u64()], path: move path })
+        }
+    }
+    true
+}
+
+priv fn parse_offset_pool_strings(
+    b: [u8],
+    start: u64,
+    limit: u64,
+    mut out: Vec<GuidPathEntry>,
+) -> bool {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return false }
+    let count = c_raw.to_u64()
+    let .Some(table_bytes) = checked_mul_u64(count, 20u64) else { return false }
+    let .Some(pool_off) = checked_add_u64(start + 4u64, table_bytes) else { return false }
+    if pool_off > limit { return false }
+    let pool_len = limit - pool_off
+    for i in 0u64..count {
+        let base = start + 4u64 + i * 20u64
+        let .Some(guid) = rd_guid_bounded(b, base, limit) else { return false }
+        let .Some(str_off) = rd_u32_bounded(b, base + 16u64, limit) else { return false }
+        let off = str_off.to_u64()
+        if off >= pool_len { return false }
+        let path = cstr_lossy_from_slice(b, pool_off + off, limit)
+        out.push(GuidPathEntry { guid, path: move path })
+    }
+    true
+}
+
+priv fn parse_inline_strings(
+    b: [u8],
+    start: u64,
+    limit: u64,
+    mut out: Vec<GuidPathEntry>,
+) -> bool {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return false }
+    let count = c_raw.to_u64()
+    let .Some(min_bytes) = checked_mul_u64(count, 20u64) else { return false }
+    if start + 4u64 + min_bytes > limit { return false }
+    let off = start + 4u64
+    let entries: Vec<GuidPathEntry> = Vec.with_capacity(min_u64(count, 4096u64))
+    for _ in 0u64..count {
+        let .Some(guid) = rd_guid_bounded(b, off, limit) else { return false }
+        off += 16u64
+        let .Some(path) = rd_len_string(b, mut off, limit) else { return false }
+        entries.push(GuidPathEntry { guid, path: move path })
+    }
+    for e in move entries {
+        out.push(move e)
+    }
+    true
+}
+
+priv fn parse_strt_chunk(
+    b: [u8],
+    start: u64,
+    limit: u64,
+    mut out: Vec<GuidPathEntry>,
+) -> bool {
+    let .Some(table_type) = rd_u32_bounded(b, start, limit) else { return false }
+    match table_type {
+        0u32 => parse_inline_strings(b, start + 4u64, limit, mut out)
+        1u32 => parse_radix_trie_strings(b, start + 4u64, limit, mut out)
+        2u32 => parse_offset_pool_strings(b, start + 4u64, limit, mut out)
+        _ => parse_inline_strings(b, start, limit, mut out) || parse_offset_pool_strings(b, start, limit, mut out)
+    }
+}
+
+priv fn parse_buss_chunk(b: [u8], start: u64, limit: u64, mut out: Vec<ParsedBus>) -> Result<(), i32> {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return .Err(FMOD_ERR_FORMAT) }
+    let count = c_raw.to_u64()
+    let .Some(min_bytes) = checked_mul_u64(count, 44u64) else { return .Err(FMOD_ERR_FORMAT) }
+    if start + 4u64 + min_bytes > limit { return .Err(FMOD_ERR_FORMAT) }
+    let off = start + 4u64
+    for _ in 0u64..count {
+        let .Some(guid) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(parent_raw) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(dv) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(flags) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(path) = rd_len_string(b, mut off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        out.push(ParsedBus {
+            guid
+            parent_guid: if parent_raw.is_zero() { .None } else { .Some(parent_raw) }
+            path: move path
+            default_volume: if std.f32.is_finite(dv) { dv } else { 1.0f32 }
+            mute: (flags & 1u32) != 0u32
+            paused: (flags & 2u32) != 0u32
+        })
+    }
+    .Ok(())
+}
+
+priv fn parse_vcas_chunk(b: [u8], start: u64, limit: u64, mut out: Vec<ParsedVca>) -> Result<(), i32> {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return .Err(FMOD_ERR_FORMAT) }
+    let count = c_raw.to_u64()
+    let .Some(min_bytes) = checked_mul_u64(count, 32u64) else { return .Err(FMOD_ERR_FORMAT) }
+    if start + 4u64 + min_bytes > limit { return .Err(FMOD_ERR_FORMAT) }
+    let off = start + 4u64
+    for _ in 0u64..count {
+        let .Some(guid) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(dv) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(path) = rd_len_string(b, mut off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        let .Some(bc_raw) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let bus_count = bc_raw.to_u64()
+        let .Some(bb) = checked_mul_u64(bus_count, 16u64) else { return .Err(FMOD_ERR_FORMAT) }
+        let .Some(be) = checked_add_u64(off, bb) else { return .Err(FMOD_ERR_FORMAT) }
+        if be > limit { return .Err(FMOD_ERR_FORMAT) }
+        let target_bus_guids: Vec<FmodGuid> = Vec.with_capacity(min_u64(bus_count, 256u64))
+        for _ in 0u64..bus_count {
+            let .Some(g) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+            off += 16u64
+            target_bus_guids.push(g)
+        }
+        let .Some(ec_raw) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let ev_count = ec_raw.to_u64()
+        let .Some(eb) = checked_mul_u64(ev_count, 16u64) else { return .Err(FMOD_ERR_FORMAT) }
+        let .Some(ee) = checked_add_u64(off, eb) else { return .Err(FMOD_ERR_FORMAT) }
+        if ee > limit { return .Err(FMOD_ERR_FORMAT) }
+        let target_event_guids: Vec<FmodGuid> = Vec.with_capacity(min_u64(ev_count, 256u64))
+        for _ in 0u64..ev_count {
+            let .Some(g) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+            off += 16u64
+            target_event_guids.push(g)
+        }
+        out.push(ParsedVca {
+            guid
+            path: move path
+            default_volume: if std.f32.is_finite(dv) { dv } else { 1.0f32 }
+            target_bus_guids: move target_bus_guids
+            target_event_guids: move target_event_guids
+        })
+    }
+    .Ok(())
+}
+
+priv fn parse_evnt_chunk(b: [u8], start: u64, limit: u64, mut out: Vec<ParsedEvent>) -> Result<(), i32> {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return .Err(FMOD_ERR_FORMAT) }
+    let count = c_raw.to_u64()
+    let .Some(min_bytes) = checked_mul_u64(count, 64u64) else { return .Err(FMOD_ERR_FORMAT) }
+    if start + 4u64 + min_bytes > limit { return .Err(FMOD_ERR_FORMAT) }
+    let off = start + 4u64
+    for _ in 0u64..count {
+        let .Some(guid) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(bus_raw) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(sample_idx) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(flags) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(dv) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(dp) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(md) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(xd) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(lms) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(path) = rd_len_string(b, mut off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+
+        let min_d = if std.f32.is_finite(md) && md >= 0.0f32 { md } else { 1.0f32 }
+        let raw_min_floor = if md > 0.0f32 { md } else { 0.0f32 }
+        let max_d = if std.f32.is_finite(xd) && xd >= raw_min_floor { xd } else { 20.0f32 }
+        out.push(ParsedEvent {
+            guid
+            bus_guid: if bus_raw.is_zero() { .None } else { .Some(bus_raw) }
+            path: move path
+            sample_index: if sample_idx == std.u32.MAX { .None } else { .Some(sample_idx.to_u64()) }
+            is_3d: (flags & 0x01u32) != 0u32
+            is_oneshot: (flags & 0x02u32) != 0u32
+            is_stream: (flags & 0x04u32) != 0u32
+            is_snapshot: (flags & 0x08u32) != 0u32
+            default_volume: if std.f32.is_finite(dv) { dv } else { 1.0f32 }
+            default_pitch: if std.f32.is_finite(dp) && dp > 0.0f32 { dp } else { 1.0f32 }
+            min_distance: min_d
+            max_distance: max_d
+            length_ms: lms.cast_signed()
+            parameters: []
+        })
+    }
+    .Ok(())
+}
+
+priv struct RawParamEntry {
+    owner: FmodGuid
+    def: StudioParameterDef
+}
+
+priv fn parse_parm_chunk(b: [u8], start: u64, limit: u64, mut out: Vec<RawParamEntry>) -> Result<(), i32> {
+    let .Some(c_raw) = rd_u32_bounded(b, start, limit) else { return .Err(FMOD_ERR_FORMAT) }
+    let count = c_raw.to_u64()
+    let .Some(min_bytes) = checked_mul_u64(count, 48u64) else { return .Err(FMOD_ERR_FORMAT) }
+    if start + 4u64 + min_bytes > limit { return .Err(FMOD_ERR_FORMAT) }
+    let off = start + 4u64
+    for _ in 0u64..count {
+        let .Some(owner) = rd_guid_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 16u64
+        let .Some(pid_raw) = rd_u64_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 8u64
+        let pid = FmodStudioParameterId.from_u64(pid_raw)
+        let .Some(mn) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(mx) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(dv) = rd_f32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(flags) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(param_type) = rd_u32_bounded(b, off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        off += 4u64
+        let .Some(name) = rd_len_string(b, mut off, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        let pguid = FmodGuid.from_le_bytes(guid_from_uid(fmt_param_uid(name, pid.data1, pid.data2)))
+        out.push(RawParamEntry {
+            owner
+            def: StudioParameterDef {
+                name: move name
+                id: pid
+                guid: pguid
+                minimum: if std.f32.is_finite(mn) { mn } else { 0.0f32 }
+                maximum: if std.f32.is_finite(mx) { mx } else { 1.0f32 }
+                default_value: if std.f32.is_finite(dv) { dv } else { 0.0f32 }
+                param_type
+                flags
+            }
+        })
+    }
+    .Ok(())
+}
+
+priv fn parse_embedded_fsb5_chunk(
+    b: [u8],
+    start: u64,
+    limit: u64,
+    mut samples_out: Vec<DecodedSampleData>,
+) -> Result<(), i32> {
+    let off = start
+    let found_any = false
+    while off + 4u64 <= limit {
+        if slice_eq4(b, off, 'F', 'S', 'B', '5') {
+            let sub = slice_to_vec(b, off, limit)
+            let fsb = match parse_fsb5(sub.view_of()) {
+                .Ok(f) => move f
+                .Err(e) => return .Err(e)
+            }
+            for s in move fsb.samples {
+                samples_out.push(move s)
+            }
+            found_any = true
+            let step = max_u64(fsb.total_bytes, 4u64)
+            off = sat_add_u64(off, step)
+        } else {
+            off += 1u64
+        }
+    }
+    if !found_any && (limit - start) >= 4u64 {
+        return .Err(FMOD_ERR_FORMAT)
+    }
+    .Ok(())
+}
+
+priv struct FevWalkState {
+    recognized_chunks: u64
+    bank_guid: FmodGuid
+    has_explicit_guid: bool
+    strings: Vec<GuidPathEntry>
+    samples: Vec<DecodedSampleData>
+    buses: Vec<ParsedBus>
+    vcas: Vec<ParsedVca>
+    events: Vec<ParsedEvent>
+    raw_params: Vec<RawParamEntry>
+}
+
+priv fn walk_fev_chunks(b: [u8], start: u64, limit: u64, mut st: FevWalkState, depth: u64) -> Result<(), i32> {
+    if depth > 16u64 { return .Err(FMOD_ERR_FORMAT) }
+    let pos = start
+    while pos < limit {
+        if pos + 8u64 > limit { return .Err(FMOD_ERR_FORMAT) }
+        let c0 = b[pos]
+        let c1 = b[pos + 1u64]
+        let c2 = b[pos + 2u64]
+        let c3 = b[pos + 3u64]
+        let .Some(cs_raw) = rd_u32_bounded(b, pos + 4u64, limit) else { return .Err(FMOD_ERR_FORMAT) }
+        let chunk_size = cs_raw.to_u64()
+        pos += 8u64
+        let .Some(payload_end) = checked_add_u64(pos, chunk_size) else { return .Err(FMOD_ERR_FORMAT) }
+        if payload_end > limit { return .Err(FMOD_ERR_FORMAT) }
+
+        if c0 == 'F' && c1 == 'M' && c2 == 'T' && c3 == ' ' {
+            if chunk_size < 4u64 { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'L' && c1 == 'I' && c2 == 'S' && c3 == 'T' {
+            if chunk_size < 4u64 { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+            if walk_fev_chunks(b, pos + 4u64, payload_end, mut st, depth + 1u64) is .Err(e) {
+                return .Err(e)
+            }
+        } else if c0 == 'B' && c1 == 'N' && c2 == 'K' && c3 == 'I' {
+            if chunk_size < 16u64 { return .Err(FMOD_ERR_FORMAT) }
+            if rd_guid_bounded(b, pos, payload_end) is .Some(g) {
+                if !g.is_zero() {
+                    st.bank_guid = g
+                    st.has_explicit_guid = true
+                }
+            }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'S' && c1 == 'T' && c2 == 'R' && c3 == 'T' {
+            if !parse_strt_chunk(b, pos, payload_end, mut st.strings) { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'S' && c1 == 'T' && c2 == 'R' && c3 == 'R' {
+            if !parse_radix_trie_strings(b, pos, payload_end, mut st.strings) { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'S' && c1 == 'T' && c2 == 'R' && c3 == 'I' {
+            if !parse_offset_pool_strings(b, pos, payload_end, mut st.strings) { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'G' && c1 == 'U' && c2 == 'I' && c3 == 'D' {
+            if !parse_inline_strings(b, pos, payload_end, mut st.strings) { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'B' && c1 == 'U' && c2 == 'S' && c3 == 'S' {
+            if parse_buss_chunk(b, pos, payload_end, mut st.buses) is .Err(e) { return .Err(e) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'V' && c1 == 'C' && c2 == 'A' && c3 == 'S' {
+            if parse_vcas_chunk(b, pos, payload_end, mut st.vcas) is .Err(e) { return .Err(e) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'E' && c1 == 'V' && c2 == 'N' && c3 == 'T' {
+            if parse_evnt_chunk(b, pos, payload_end, mut st.events) is .Err(e) { return .Err(e) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'P' && c1 == 'A' && c2 == 'R' && c3 == 'M' {
+            if parse_parm_chunk(b, pos, payload_end, mut st.raw_params) is .Err(e) { return .Err(e) }
+            st.recognized_chunks += 1u64
+        } else if c0 == 'S' && c1 == 'N' && c2 == 'D' && c3 == 'H' {
+            if chunk_size < 4u64 { return .Err(FMOD_ERR_FORMAT) }
+            st.recognized_chunks += 1u64
+        } else if (c0 == 'S' && c1 == 'N' && c2 == 'D' && (c3 == ' ' || c3 == 'A'))
+            || (c0 == 'F' && c1 == 'S' && c2 == 'B' && c3 == '5')
+        {
+            if parse_embedded_fsb5_chunk(b, pos, payload_end, mut st.samples) is .Err(e) { return .Err(e) }
+            st.recognized_chunks += 1u64
+        }
+
+        let padded = sat_add_u64(chunk_size, chunk_size & 1u64)
+        pos = min_u64(sat_add_u64(pos, padded), limit)
+    }
+    .Ok(())
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == '/' {
+        i += 1u64
+    }
+    s[i..n]
+}
+
+priv fn path_leaf(s: str) -> str {
+    let n = s.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '/' {
+            return s[i + 1u64..n]
+        }
+    }
+    s.clone()
+}
+
+priv fn sample_length_ms(num_frames: u64, sample_rate: u32) -> i32 {
+    let sr = if sample_rate == 0u32 { 1u64 } else { sample_rate.to_u64() }
+    low_u32(sat_mul_u64(num_frames, 1000u64) / sr).cast_signed()
+}
+
+priv fn make_sample_event_path(name: str, idx: u64) -> str {
+    if name.is_empty() {
+        "event:/sample_$idx"
+    } else if name.starts_with("event:/") {
+        name.clone()
+    } else {
+        "event:/${trim_leading_slashes(name)}"
+    }
+}
+
+pub fn parse_studio_bank(bytes: [u8], source_path: str) -> Result<ParsedBank, i32> {
+    if slice_eq4(bytes, 0u64, 'F', 'S', 'B', '5') {
+        let fsb = match parse_fsb5(bytes) {
+            .Ok(f) => move f
+            .Err(e) => return .Err(e)
+        }
+        if fsb.samples.is_empty() { return .Err(FMOD_ERR_FORMAT) }
+        let bank_path = if source_path.is_empty() { "bank:/FSB5" } else { source_path.clone() }
+        let strings: Vec<GuidPathEntry> = Vec.with_capacity(fsb.samples.len())
+        let events: Vec<ParsedEvent> = Vec.with_capacity(fsb.samples.len())
+        for i in 0u64..fsb.samples.len() {
+            let ev_path = make_sample_event_path(fsb.samples[i].name, i)
+            let ev_guid = FmodGuid.from_le_bytes(guid_from_uid(ev_path))
+            let length_ms = sample_length_ms(fsb.samples[i].num_frames, fsb.samples[i].sample_rate)
+            let oneshot = !fsb.samples[i].has_loop
+            strings.push(GuidPathEntry { guid: ev_guid, path: ev_path.clone() })
+            events.push(ParsedEvent {
+                guid: ev_guid
+                bus_guid: .None
+                path: move ev_path
+                sample_index: .Some(i)
+                is_3d: false
+                is_oneshot: oneshot
+                is_stream: false
+                is_snapshot: false
+                default_volume: 1.0f32
+                default_pitch: 1.0f32
+                min_distance: 1.0f32
+                max_distance: 20.0f32
+                length_ms
+                parameters: []
+            })
+        }
+        return .Ok(ParsedBank {
+            guid: FmodGuid.zero()
+            has_explicit_guid: false
+            path: move bank_path
+            strings: move strings
+            samples: move fsb.samples
+            buses: []
+            vcas: []
+            events: move events
+            global_params: []
+        })
+    }
+
+    if bytes.len() < 12u64
+        || !slice_eq4(bytes, 0u64, 'R', 'I', 'F', 'F')
+        || !slice_eq4(bytes, 8u64, 'F', 'E', 'V', ' ')
+    {
+        return .Err(FMOD_ERR_FORMAT)
+    }
+    let .Some(rs_raw) = slice_u32_le(bytes, 4u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let riff_size = rs_raw.to_u64()
+    let .Some(container_end) = checked_add_u64(8u64, riff_size) else { return .Err(FMOD_ERR_FORMAT) }
+    if riff_size < 4u64 || container_end > bytes.len() { return .Err(FMOD_ERR_FORMAT) }
+
+    let st = FevWalkState {
+        recognized_chunks: 0u64
+        bank_guid: FmodGuid.zero()
+        has_explicit_guid: false
+        strings: []
+        samples: []
+        buses: []
+        vcas: []
+        events: []
+        raw_params: []
+    }
+    if walk_fev_chunks(bytes, 12u64, container_end, mut st, 0u64) is .Err(e) {
+        return .Err(e)
+    }
+    if st.recognized_chunks == 0u64 { return .Err(FMOD_ERR_FORMAT) }
+
+    let local_g2p: Map<FmodGuid, str> = Map.new()
+    for i in 0u64..st.strings.len() {
+        local_g2p.insert(st.strings[i].guid, st.strings[i].path.clone())
+    }
+
+    let bank_path = source_path.clone()
+    if st.has_explicit_guid {
+        if local_g2p.get_cloned(st.bank_guid) is .Some(p) {
+            bank_path = move p
+        }
+    } else {
+        for i in 0u64..st.strings.len() {
+            if ascii_to_lower(st.strings[i].path).starts_with("bank:/") {
+                bank_path = st.strings[i].path.clone()
+                break
+            }
+        }
+    }
+
+    for i in 0u64..st.buses.len() {
+        if st.buses[i].path.is_empty() {
+            if local_g2p.get_cloned(st.buses[i].guid) is .Some(p) {
+                st.buses[i].path = move p
+            }
+        }
+    }
+    for i in 0u64..st.vcas.len() {
+        if st.vcas[i].path.is_empty() {
+            if local_g2p.get_cloned(st.vcas[i].guid) is .Some(p) {
+                st.vcas[i].path = move p
+            }
+        }
+    }
+    for i in 0u64..st.events.len() {
+        if st.events[i].path.is_empty() {
+            if local_g2p.get_cloned(st.events[i].guid) is .Some(p) {
+                st.events[i].path = move p
+            }
+        }
+    }
+
+    let global_params: Vec<StudioParameterDef> = []
+    for rp in move st.raw_params {
+        if rp.owner.is_zero() || (rp.def.flags & FMOD_STUDIO_PARAMETER_GLOBAL) != 0u32 {
+            global_params.push(move rp.def)
+        } else {
+            let target_idx: Option<u64> = .None
+            for i in 0u64..st.events.len() {
+                if st.events[i].guid == rp.owner {
+                    target_idx = .Some(i)
+                    break
+                }
+            }
+            if target_idx is .Some(i) {
+                st.events[i].parameters.push(move rp.def)
+            } else {
+                global_params.push(move rp.def)
+            }
+        }
+    }
+
+    if st.events.is_empty() && !st.samples.is_empty() {
+        let matched: Vec<GuidPathEntry> = []
+        for i in 0u64..st.strings.len() {
+            if ascii_to_lower(st.strings[i].path).starts_with("event:/") {
+                matched.push(GuidPathEntry { guid: st.strings[i].guid, path: st.strings[i].path.clone() })
+            }
+        }
+        if !matched.is_empty() {
+            for idx in 0u64..matched.len() {
+                let leaf = path_leaf(matched[idx].path)
+                let si_opt: Option<u64> = .None
+                for si in 0u64..st.samples.len() {
+                    if !st.samples[si].name.is_empty()
+                        && std.text.eq_ignore_ascii_case(st.samples[si].name, leaf)
+                    {
+                        si_opt = .Some(si)
+                        break
+                    }
+                }
+                if si_opt.is_none() && idx < st.samples.len() {
+                    si_opt = .Some(idx)
+                }
+                let length_ms = match si_opt {
+                    .Some(si) => sample_length_ms(st.samples[si].num_frames, st.samples[si].sample_rate)
+                    .None => 0
+                }
+                st.events.push(ParsedEvent {
+                    guid: matched[idx].guid
+                    bus_guid: .None
+                    path: matched[idx].path.clone()
+                    sample_index: si_opt
+                    is_3d: false
+                    is_oneshot: true
+                    is_stream: false
+                    is_snapshot: false
+                    default_volume: 1.0f32
+                    default_pitch: 1.0f32
+                    min_distance: 1.0f32
+                    max_distance: 20.0f32
+                    length_ms
+                    parameters: []
+                })
+            }
+        } else {
+            for i in 0u64..st.samples.len() {
+                let path = make_sample_event_path(st.samples[i].name, i)
+                let guid = FmodGuid.from_le_bytes(guid_from_uid(path))
+                let length_ms = sample_length_ms(st.samples[i].num_frames, st.samples[i].sample_rate)
+                let oneshot = !st.samples[i].has_loop
+                st.strings.push(GuidPathEntry { guid, path: path.clone() })
+                st.events.push(ParsedEvent {
+                    guid
+                    bus_guid: .None
+                    path: move path
+                    sample_index: .Some(i)
+                    is_3d: false
+                    is_oneshot: oneshot
+                    is_stream: false
+                    is_snapshot: false
+                    default_volume: 1.0f32
+                    default_pitch: 1.0f32
+                    min_distance: 1.0f32
+                    max_distance: 20.0f32
+                    length_ms
+                    parameters: []
+                })
+            }
+        }
+    }
+
+    .Ok(ParsedBank {
+        guid: st.bank_guid
+        has_explicit_guid: st.has_explicit_guid
+        path: move bank_path
+        strings: move st.strings
+        samples: move st.samples
+        buses: move st.buses
+        vcas: move st.vcas
+        events: move st.events
+        global_params: move global_params
+    })
+}

@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/core.rs.
+
+/// FMOD Core 2.02 Playback, Channel, and ChannelGroup implementation routines (`fmod.dll`).
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// FMOD Core — Playback & Channel
+// ---------------------------------------------------------------------------
+
+pub fn fmod_system_play_sound(
+    mut st: FmodOpenAlExtState,
+    system: u64,
+    sound: u64,
+    channelgroup: u64,
+    paused: i32,
+    channel_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    guest_wr_opt_u64(channel_out, 0u64)
+    if !st.systems.contains(system) { return FMOD_ERR_INVALID_HANDLE }
+    let channel_id = alloc_handle(mut st)
+    if channel_id == 0u64 { return FMOD_ERR_MEMORY }
+
+    let .Some(sys) = st.systems.remove(system) else { return FMOD_ERR_INVALID_HANDLE }
+    if !sys.initialized {
+        st.systems.insert(system, move sys)
+        return FMOD_ERR_UNINITIALIZED
+    }
+    let target_group = if channelgroup == 0u64 {
+        sys.master_group_id
+    } else if sys.groups.contains(channelgroup) {
+        channelgroup
+    } else {
+        st.systems.insert(system, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let active_count: u64 = 0u64
+    for c in sys.channels.values_view() {
+        if !c.stopped { active_count += 1u64 }
+    }
+    if active_count >= sys.max_channels {
+        st.systems.insert(system, move sys)
+        return FMOD_ERR_TOOMANYCHANNELS
+    }
+    let .Some(s) = sys.sounds.get_view(sound) else {
+        st.systems.insert(system, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let buf_id = s.sample_buf_id
+    let sch = s.channels.to_u64()
+    let ssr = s.sample_rate
+    let frame_bytes = sch * max_u64((s.bits_per_sample / 8u32).to_u64(), 1u64)
+    let nframes = s.num_frames
+    let ls = s.loop_start
+    let le = s.loop_end
+    let df = s.default_frequency
+    let smode = s.mode
+    let lc = s.loop_count
+    let min_d = s.min_distance
+    let max_d = s.max_distance
+
+    sample_buf_retain(mut sys, buf_id)
+    sys.channels.insert(
+        channel_id,
+        Channel {
+            sound_id: sound
+            group_id: target_group
+            sample_buf_id: buf_id
+            sound_channels: sch
+            sound_sample_rate: ssr
+            sound_frame_bytes: frame_bytes
+            num_frames: nframes
+            loop_start: ls
+            loop_end: le
+            play_pos: 0.0f64
+            frequency: df
+            pitch: 1.0f32
+            volume: 1.0f32
+            pan: 0.0f32
+            mute: false
+            paused: paused != 0
+            stopped: false
+            mode: smode
+            loop_count: lc
+            loops_remaining: lc
+            pos_3d: Vec3.default()
+            vel_3d: Vec3.default()
+            min_distance: min_d
+            max_distance: max_d
+        },
+    )
+    st.systems.insert(system, move sys)
+    st.channel_to_sys.insert(channel_id, system)
+    guest_wr_opt_u64(channel_out, channel_id)
+    if paused == 0 {
+        FmodOpenAlExtHost.notify_fmod_active(true)
+    }
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_paused(mut st: FmodOpenAlExtState, channel: u64, paused: i32) -> i32 needs { FmodOpenAlExtHost } {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.paused = paused != 0
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    if paused == 0 { FmodOpenAlExtHost.notify_fmod_active(true) }
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_paused(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if ch.paused { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_volume(mut st: FmodOpenAlExtState, channel: u64, volume: f32) -> i32 {
+    if !std.f32.is_finite(volume) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.volume = volume
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_volume(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, ch.volume)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_pitch(mut st: FmodOpenAlExtState, channel: u64, pitch: f32) -> i32 {
+    if !std.f32.is_finite(pitch) || pitch < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.pitch = pitch
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_pitch(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, ch.pitch)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_pan(mut st: FmodOpenAlExtState, channel: u64, pan: f32) -> i32 {
+    if !std.f32.is_finite(pan) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.pan = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_mute(mut st: FmodOpenAlExtState, channel: u64, mute: i32) -> i32 {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.mute = mute != 0
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_mute(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if ch.mute { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_mode(mut st: FmodOpenAlExtState, channel: u64, mode: u32) -> i32 {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.mode = mode
+    if (mode & FMOD_LOOP_OFF) != 0u32 {
+        ch.loop_count = 0
+        ch.loops_remaining = 0
+    } else if (mode & (FMOD_LOOP_NORMAL | FMOD_LOOP_BIDI)) != 0u32 && ch.loops_remaining == 0 {
+        ch.loop_count = -1
+        ch.loops_remaining = -1
+    }
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_mode(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u32(out, ch.mode)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_3d_attributes(
+    mut st: FmodOpenAlExtState,
+    channel: u64,
+    pos_va: u64,
+    vel_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let p_opt: Option<Vec3> = if pos_va != 0u64 { guest_rd_vec3(pos_va) } else { .None }
+    let v_opt: Option<Vec3> = if vel_va != 0u64 { guest_rd_vec3(vel_va) } else { .None }
+    if (pos_va != 0u64 && p_opt.is_none()) || (vel_va != 0u64 && v_opt.is_none()) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    if p_opt is .Some(v) && !v.is_finite() { return FMOD_ERR_INVALID_FLOAT }
+    if v_opt is .Some(v) && !v.is_finite() { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if p_opt is .Some(v) { ch.pos_3d = v }
+    if v_opt is .Some(v) { ch.vel_3d = v }
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_3d_attributes(
+    st: FmodOpenAlExtState,
+    channel: u64,
+    pos_out: u64,
+    vel_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_vec3(pos_out, ch.pos_3d)
+    guest_wr_opt_vec3(vel_out, ch.vel_3d)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_3d_min_max_distance(
+    mut st: FmodOpenAlExtState,
+    channel: u64,
+    min_d: f32,
+    max_d: f32,
+) -> i32 {
+    if !std.f32.is_finite(min_d) || !std.f32.is_finite(max_d) || min_d < 0.0f32 || max_d < min_d {
+        return FMOD_ERR_INVALID_FLOAT
+    }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.min_distance = min_d
+    ch.max_distance = max_d
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_3d_min_max_distance(
+    st: FmodOpenAlExtState,
+    channel: u64,
+    min_out: u64,
+    max_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_wr_opt_f32(min_out, ch.min_distance)
+    guest_wr_opt_f32(max_out, ch.max_distance)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_frequency(mut st: FmodOpenAlExtState, channel: u64, freq: f32) -> i32 {
+    if !std.f32.is_finite(freq) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.frequency = freq
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_frequency(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, ch.frequency)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_loop_count(mut st: FmodOpenAlExtState, channel: u64, loopcount: i32) -> i32 {
+    if loopcount < -1 { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.loop_count = loopcount
+    ch.loops_remaining = loopcount
+    let loop_bits = FMOD_LOOP_NORMAL | FMOD_LOOP_BIDI
+    if loopcount == 0 {
+        ch.mode = (ch.mode & (loop_bits ^ std.u32.MAX)) | FMOD_LOOP_OFF
+    } else if (ch.mode & FMOD_LOOP_BIDI) == 0u32 {
+        ch.mode = (ch.mode & (FMOD_LOOP_OFF ^ std.u32.MAX)) | FMOD_LOOP_NORMAL
+    }
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_loop_count(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, ch.loop_count)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_position(mut st: FmodOpenAlExtState, channel: u64, position: u32, postype: u32) -> i32 {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let frame = match postype {
+        2u32 => position.to_u64()
+        1u32 => sat_mul_u64(position.to_u64(), ch.sound_sample_rate.to_u64()) / 1000u64
+        4u32 => position.to_u64() / max_u64(ch.sound_frame_bytes, 1u64)
+        _ => {
+            sys.channels.insert(channel, move ch)
+            st.systems.insert(sys_id, move sys)
+            return FMOD_ERR_INVALID_PARAM
+        }
+    }
+    if frame > ch.num_frames {
+        sys.channels.insert(channel, move ch)
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_POSITION
+    }
+    ch.play_pos = frame.to_f64()
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_position(
+    st: FmodOpenAlExtState,
+    channel: u64,
+    out: u64,
+    postype: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let cur_frame = min_u64(std.f64.floor(std.f64.max(ch.play_pos, 0.0f64)).to_u64(), ch.num_frames)
+    let val: u32 = match postype {
+        2u32 => low_u32(cur_frame)
+        1u32 => low_u32(sat_mul_u64(cur_frame, 1000u64) / max_u64(ch.sound_sample_rate.to_u64(), 1u64))
+        4u32 => low_u32(cur_frame * ch.sound_frame_bytes)
+        _ => return FMOD_ERR_INVALID_PARAM
+    }
+    let _ = guest_wr_u32(out, val)
+    FMOD_OK
+}
+
+pub fn fmod_channel_is_playing(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let .Some(sys) = st.systems.get_view(sys_id) else {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let .Some(ch) = sys.channels.get_view(channel) else {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let _ = guest_wr_i32(out, if ch.stopped { 0 } else { 1 })
+    FMOD_OK
+}
+
+pub fn fmod_channel_stop(mut st: FmodOpenAlExtState, channel: u64) -> i32 {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.stopped = true
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_set_channel_group(mut st: FmodOpenAlExtState, channel: u64, group: u64) -> i32 {
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let target_group = if group == 0u64 {
+        sys.master_group_id
+    } else if sys.groups.contains(group) {
+        group
+    } else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let .Some(ch) = sys.channels.remove(channel) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    ch.group_id = target_group
+    sys.channels.insert(channel, move ch)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_get_channel_group(st: FmodOpenAlExtState, channel: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.channel_to_sys.get_cloned(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(ch) = sys.channels.get_view(channel) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u64(out, ch.group_id)
+    FMOD_OK
+}
+
+// ---------------------------------------------------------------------------
+// FMOD Core — ChannelGroup
+// ---------------------------------------------------------------------------
+
+pub fn fmod_channel_group_set_volume(mut st: FmodOpenAlExtState, group: u64, volume: f32) -> i32 {
+    if !std.f32.is_finite(volume) { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.remove(group) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    g.volume = volume
+    sys.groups.insert(group, move g)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_volume(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, g.volume)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_set_mute(mut st: FmodOpenAlExtState, group: u64, mute: i32) -> i32 {
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.remove(group) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    g.mute = mute != 0
+    sys.groups.insert(group, move g)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_mute(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if g.mute { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_set_paused(mut st: FmodOpenAlExtState, group: u64, paused: i32) -> i32 needs { FmodOpenAlExtHost } {
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.remove(group) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    g.paused = paused != 0
+    sys.groups.insert(group, move g)
+    st.systems.insert(sys_id, move sys)
+    if paused == 0 && has_active_voices(st) { FmodOpenAlExtHost.notify_fmod_active(true) }
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_paused(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_i32(out, if g.paused { 1 } else { 0 })
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_set_pitch(mut st: FmodOpenAlExtState, group: u64, pitch: f32) -> i32 {
+    if !std.f32.is_finite(pitch) || pitch < 0.0f32 { return FMOD_ERR_INVALID_FLOAT }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.remove(group) else {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    g.pitch = pitch
+    sys.groups.insert(group, move g)
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_pitch(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_f32(out, g.pitch)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_stop(mut st: FmodOpenAlExtState, group: u64) -> i32 {
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    if !sys.groups.contains(group) {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let affected: Vec<u64> = []
+    for gid in sys.groups.keys_view() {
+        if group_has_ancestor(sys.groups, gid, group) { affected.push(gid) }
+    }
+    let cids: Vec<u64> = []
+    for cid in sys.channels.keys_view() { cids.push(cid) }
+    for cid in cids {
+        let hit = match sys.channels.get_view(cid) {
+            .Some(ch) => vec_u64_contains(affected.view_of(), ch.group_id)
+            .None => false
+        }
+        if hit {
+            if sys.channels.remove(cid) is .Some(ch) {
+                ch.stopped = true
+                sys.channels.insert(cid, move ch)
+            }
+        }
+    }
+    st.systems.insert(sys_id, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_add_group(
+    mut st: FmodOpenAlExtState,
+    parent_group: u64,
+    child_group: u64,
+    _propagatedspclock: i32,
+    connection_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_opt_u64(connection_out, 0u64)
+    let .Some(psys) = st.group_to_sys.get_cloned(parent_group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(csys) = st.group_to_sys.get_cloned(child_group) else { return FMOD_ERR_INVALID_HANDLE }
+    if psys != csys { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys) = st.systems.remove(psys) else { return FMOD_ERR_INVALID_HANDLE }
+    if parent_group == child_group || child_group == sys.master_group_id {
+        st.systems.insert(psys, move sys)
+        return FMOD_ERR_INVALID_PARAM
+    }
+    if !sys.groups.contains(parent_group) || !sys.groups.contains(child_group) {
+        st.systems.insert(psys, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if group_has_ancestor(sys.groups, parent_group, child_group) {
+        st.systems.insert(psys, move sys)
+        return FMOD_ERR_INVALID_PARAM
+    }
+    if sys.groups.remove(child_group) is .Some(child) {
+        child.parent = .Some(parent_group)
+        sys.groups.insert(child_group, move child)
+    }
+    st.systems.insert(psys, move sys)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_release(mut st: FmodOpenAlExtState, group: u64) -> i32 {
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.remove(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    if group == sys.master_group_id {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_PARAM
+    }
+    if sys.groups.remove(group).is_none() {
+        st.systems.insert(sys_id, move sys)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let master_id = sys.master_group_id
+    let gids: Vec<u64> = []
+    for gid in sys.groups.keys_view() { gids.push(gid) }
+    for gid in gids {
+        let reparent = match sys.groups.get_view(gid) {
+            .Some(g) => g.parent == .Some(group)
+            .None => false
+        }
+        if reparent {
+            if sys.groups.remove(gid) is .Some(g) {
+                g.parent = .Some(master_id)
+                sys.groups.insert(gid, move g)
+            }
+        }
+    }
+    let cids: Vec<u64> = []
+    for cid in sys.channels.keys_view() { cids.push(cid) }
+    for cid in cids {
+        let reparent = match sys.channels.get_view(cid) {
+            .Some(ch) => ch.group_id == group
+            .None => false
+        }
+        if reparent {
+            if sys.channels.remove(cid) is .Some(ch) {
+                ch.group_id = master_id
+                sys.channels.insert(cid, move ch)
+            }
+        }
+    }
+    st.systems.insert(sys_id, move sys)
+    let _ = st.group_to_sys.remove(group)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_parent_group(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 8u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let _ = guest_wr_u64(out, g.parent ?? 0u64)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_get_name(st: FmodOpenAlExtState, group: u64, out: u64, namelen: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || namelen <= 0 { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(sys) = st.systems.get_view(sys_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(g) = sys.groups.get_view(group) else { return FMOD_ERR_INVALID_HANDLE }
+    guest_write_ansi_z(out, namelen.cast_unsigned().to_u64(), g.name)
+    FMOD_OK
+}
+
+pub fn fmod_channel_group_is_playing(st: FmodOpenAlExtState, group: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || !guest_span_ok(out, 4u64) { return FMOD_ERR_INVALID_PARAM }
+    let .Some(sys_id) = st.group_to_sys.get_cloned(group) else {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let .Some(sys) = st.systems.get_view(sys_id) else {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    if !sys.groups.contains(group) {
+        let _ = guest_wr_i32(out, 0)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let playing = for ch in sys.channels.values_view() {
+        if !ch.stopped && group_has_ancestor(sys.groups, ch.group_id, group) {
+            break true
+        }
+    } else {
+        false
+    }
+    let _ = guest_wr_i32(out, if playing { 1 } else { 0 })
+    FMOD_OK
+}

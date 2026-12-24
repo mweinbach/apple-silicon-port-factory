@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod.rs, crates/win32-rt/src/misc/fmod/core.rs,
+// crates/win32-rt/src/misc/fmod/studio.rs, and crates/win32-rt/src/misc/openal32.rs.
+
+/// Owned `FmodOpenAlExtState` (with idempotent `.destroy()`), fail-closed
+/// `pub service FmodOpenAlExtHost` (default `FmodOpenAlExtHost.Unavailable`),
+/// dense `u32` opaque handle allocator, lazy `PROT_RW` `win32_rt_base.GuestHeap`
+/// with interned NUL-terminated parameter-name C strings, and unaligned-safe
+/// `port_guest_mem` (`align 1`) readers and writers for `win32_fmod_openal_ext`.
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Public ABI helpers
+// ---------------------------------------------------------------------------
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_fmod_openal_ext`).
+pub fn data_exports(_st: FmodOpenAlExtState) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`FmodOpenAlExtHost`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_fmod_openal_ext` to `port-runner`:
+/// - Guest memory accessibility probes (`is_accessible`).
+/// - FMOD Core/Studio VFS file reads (`read_file`), audio driver enumeration
+///   (`output_devices`), optional version tag override (`fmod_version_tag`),
+///   output init notification (`on_fmod_output_init`), and active-voice wakeup
+///   (`notify_fmod_active`).
+/// - Sibling `win32_dsound` OpenAL 1.1 state handoff and `DllRegistry` lookup
+///   for the 28 companion `openal32.dll` exports (`al_*`, `alc_set_error`).
+///
+/// The default `FmodOpenAlExtHost.Unavailable` layer fails closed without
+/// touching the host filesystem, fabricating audio devices, or faking a live
+/// OpenAL context.
+pub service FmodOpenAlExtHost default FmodOpenAlExtHost.Unavailable {
+    /// Return `true` iff guest span `[addr, addr + len)` is mapped/accessible.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Read a guest-resolved audio or `.bank` file path from the VFS.
+    /// Returns `.None` when not found, or `.Some(.Err(FMOD_ERR_*))` on I/O error.
+    fn read_file(path: str) -> Result<Vec<u8>, i32>
+    /// Enumerate host audio output devices in FMOD driver-index order.
+    fn output_devices() -> Vec<HostAudioDevice>
+    /// Optional middleware-manifest version override for `FMOD_System_GetVersion`.
+    fn fmod_version_tag() -> Option<u32>
+    /// Called when `FMOD_System_Init` transitions a system to initialized.
+    /// Return `.Ok(())` to proceed with the pull-based software mixer, or
+    /// `.Err(FMOD_ERR_*)` (e.g. `FMOD_ERR_OUTPUT_INIT`) to fail initialization.
+    fn on_fmod_output_init(system_id: u64, output_type: u32, driver_id: i32) -> Result<(), i32>
+    /// Notify the host mixer pump when FMOD starts having active playing channels.
+    fn notify_fmod_active(active: bool)
+
+    // Sibling `win32_dsound` OpenAL 1.1 handoff (zero direct `win32_dsound` dep).
+    /// Return the active OpenAL context handle VA (`0` if none is current).
+    fn al_current_context() -> u64
+    /// Return `true` iff `device` is a live non-zero `ALCdevice*` in `win32_dsound`.
+    fn al_is_valid_device(device: u64) -> bool
+    /// Latch an OpenAL error on the current context (first-error-wins).
+    fn al_set_error(err: i32)
+    /// Latch an ALC error on `device` (or global ALC error when `device == 0`).
+    fn alc_set_error(device: u64, err: i32)
+    /// Return `true` iff `buffer != 0` is a live buffer on the current context's device.
+    fn al_is_buffer(buffer: u32) -> bool
+    /// Query `AL_FREQUENCY` / `AL_BITS` / `AL_CHANNELS` / `AL_SIZE` on `buffer`.
+    fn al_get_buffer_i(buffer: u32, param: i32) -> Result<i32, i32>
+    /// Set a 3-float vector property on `source` (`win32_dsound.al_source3f`).
+    fn al_source_set_3f(source: u32, param: i32, v1: f32, v2: f32, v3: f32)
+    /// Get a 3-float vector property on `source` (`win32_dsound.al_get_source3f`).
+    fn al_source_get_3f(source: u32, param: i32) -> Result<Vec3, i32>
+    /// Set a scalar float listener property (`win32_dsound.al_listenerf`).
+    fn al_listener_set_f(param: i32, value: f32)
+    /// Set a 3-float listener property (`win32_dsound.al_listener3f`).
+    fn al_listener_set_3f(param: i32, v1: f32, v2: f32, v3: f32)
+    /// Set the 6-float listener orientation `(at, up)`.
+    fn al_listener_set_orientation(at_v: Vec3, up_v: Vec3)
+    /// Get a scalar float listener property (`win32_dsound.al_get_listenerf`).
+    fn al_listener_get_f(param: i32) -> Result<f32, i32>
+    /// Get a 3-float listener property (`win32_dsound.al_get_listener3f`).
+    fn al_listener_get_3f(param: i32) -> Result<Vec3, i32>
+    /// Get the 6-float listener orientation `(at, up)`.
+    fn al_listener_get_orientation() -> Result<AlOrientation, i32>
+    /// Query a global OpenAL state parameter (`AL_DOPPLER_FACTOR`,
+    /// `AL_DOPPLER_VELOCITY`, `AL_SPEED_OF_SOUND`, `AL_DISTANCE_MODEL`) as `f64`.
+    fn al_get_global_f64(param: i32) -> Result<f64, i32>
+    /// Store `AL_DOPPLER_VELOCITY` directly on `ctx` in the sibling runtime if
+    /// supported. Return `true` if stored remotely, or `false` to retain it in
+    /// `FmodOpenAlExtState`'s per-context side map.
+    fn al_set_doppler_velocity(ctx: u64, value: f32) -> bool
+    /// Resolve an `openal32.dll` symbol name to its registered Win64 dispatch VA
+    /// (`0` if not found).
+    fn al_lookup_proc(name: str) -> u64
+}
+
+/// Default fail-closed `FmodOpenAlExtHost` layer.
+pub layer FmodOpenAlExtHost.Unavailable: FmodOpenAlExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn read_file(_path: str) -> Result<Vec<u8>, i32> { .Err(FMOD_ERR_FILE_NOTFOUND) }
+    fn output_devices() -> Vec<HostAudioDevice> { [] }
+    fn fmod_version_tag() -> Option<u32> { .None }
+    fn on_fmod_output_init(_system_id: u64, _output_type: u32, _driver_id: i32) -> Result<(), i32> {
+        .Ok(())
+    }
+    fn notify_fmod_active(_active: bool) {}
+
+    fn al_current_context() -> u64 { 0u64 }
+    fn al_is_valid_device(_device: u64) -> bool { false }
+    fn al_set_error(_err: i32) {}
+    fn alc_set_error(_device: u64, _err: i32) {}
+    fn al_is_buffer(_buffer: u32) -> bool { false }
+    fn al_get_buffer_i(_buffer: u32, _param: i32) -> Result<i32, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_source_set_3f(_source: u32, _param: i32, _v1: f32, _v2: f32, _v3: f32) {}
+    fn al_source_get_3f(_source: u32, _param: i32) -> Result<Vec3, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_listener_set_f(_param: i32, _value: f32) {}
+    fn al_listener_set_3f(_param: i32, _v1: f32, _v2: f32, _v3: f32) {}
+    fn al_listener_set_orientation(_at_v: Vec3, _up_v: Vec3) {}
+    fn al_listener_get_f(_param: i32) -> Result<f32, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_listener_get_3f(_param: i32) -> Result<Vec3, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_listener_get_orientation() -> Result<AlOrientation, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_get_global_f64(_param: i32) -> Result<f64, i32> { .Err(AL_INVALID_OPERATION) }
+    fn al_set_doppler_velocity(_ctx: u64, _value: f32) -> bool { false }
+    fn al_lookup_proc(_name: str) -> u64 { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`FmodOpenAlExtState`)
+// ---------------------------------------------------------------------------
+
+/// Caller-owned runtime state for `win32_fmod_openal_ext`.
+///
+/// Claims zero TLS or process-global slots. All guest-visible buffers
+/// (`FMOD_Sound_Lock` `PROT_RW` staging blocks and interned
+/// `FMOD_STUDIO_PARAMETER_DESCRIPTION.name` C strings) live inside a lazily
+/// created `win32_rt_base.GuestHeap` and are unmapped on `.destroy()`.
+pub struct FmodOpenAlExtState {
+    pub destroyed: bool
+    priv next_handle_id: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv interned_strs: Map<str, u64>
+    priv teardown_errors: u32
+    priv systems: Map<u64, FmodSystem>
+    priv system_order: Vec<u64>
+    priv sound_to_sys: Map<u64, u64>
+    priv group_to_sys: Map<u64, u64>
+    priv channel_to_sys: Map<u64, u64>
+    priv studios: Map<u64, StudioSystem>
+    priv bank_to_studio: Map<u64, u64>
+    priv event_to_studio: Map<u64, u64>
+    priv instance_to_studio: Map<u64, u64>
+    priv bus_to_studio: Map<u64, u64>
+    priv vca_to_studio: Map<u64, u64>
+    priv al_doppler_velocity: Map<u64, f32>
+}
+
+/// Construct a fresh `FmodOpenAlExtState` (lazy guest-heap allocation).
+pub fn FmodOpenAlExtState.new() -> FmodOpenAlExtState {
+    FmodOpenAlExtState {
+        destroyed: false
+        next_handle_id: FIRST_HANDLE_ID
+        heap: .None
+        interned_strs: Map.new()
+        teardown_errors: 0u32
+        systems: Map.new()
+        system_order: []
+        sound_to_sys: Map.new()
+        group_to_sys: Map.new()
+        channel_to_sys: Map.new()
+        studios: Map.new()
+        bank_to_studio: Map.new()
+        event_to_studio: Map.new()
+        instance_to_studio: Map.new()
+        bus_to_studio: Map.new()
+        vca_to_studio: Map.new()
+        al_doppler_velocity: Map.new()
+    }
+}
+
+/// Top-level convenience constructor forwarding to `FmodOpenAlExtState.new()`.
+pub fn new() -> FmodOpenAlExtState {
+    FmodOpenAlExtState.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called on `st`.
+pub fn FmodOpenAlExtState.is_destroyed(st: FmodOpenAlExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the count of `GuestHeap` teardown errors encountered on `st`.
+pub fn FmodOpenAlExtState.teardown_error_count(st: FmodOpenAlExtState) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the number of live guest-heap blocks currently owned by `st`.
+pub fn FmodOpenAlExtState.live_heap_blocks(mut st: FmodOpenAlExtState) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+/// Return the number of live FMOD Core systems currently tracked by `st`.
+pub fn FmodOpenAlExtState.live_system_count(st: FmodOpenAlExtState) -> u64 {
+    st.systems.len()
+}
+
+/// Return the number of live FMOD Studio systems currently tracked by `st`.
+pub fn FmodOpenAlExtState.live_studio_count(st: FmodOpenAlExtState) -> u64 {
+    st.studios.len()
+}
+
+/// Idempotently release all FMOD Core/Studio state, side-table OpenAL context
+/// entries, and the lazily created `PROT_RW` `GuestHeap`.
+pub fn FmodOpenAlExtState.destroy(mut st: FmodOpenAlExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.systems = Map.new()
+    st.system_order = []
+    st.sound_to_sys = Map.new()
+    st.group_to_sys = Map.new()
+    st.channel_to_sys = Map.new()
+    st.studios = Map.new()
+    st.bank_to_studio = Map.new()
+    st.event_to_studio = Map.new()
+    st.instance_to_studio = Map.new()
+    st.bus_to_studio = Map.new()
+    st.vca_to_studio = Map.new()
+    st.al_doppler_velocity = Map.new()
+    st.interned_strs = Map.new()
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+    }
+}
+
+/// Remove any fallback `AL_DOPPLER_VELOCITY` entry recorded for a destroyed
+/// `win32_dsound` OpenAL context VA.
+pub fn notify_openal_context_destroyed(mut st: FmodOpenAlExtState, ctx_va: u64) {
+    let _ = st.al_doppler_velocity.remove(ctx_va)
+}
+
+/// Allocate the next unique dense `u32` handle ID widened to `u64` (top byte
+/// `0x00`), or `0` if `st` is destroyed or the ID space is exhausted.
+pub fn alloc_handle(mut st: FmodOpenAlExtState) -> u64 {
+    if st.destroyed || st.next_handle_id >= MAX_HANDLE_ID {
+        return 0u64
+    }
+    let id = st.next_handle_id
+    st.next_handle_id = id + 1u32
+    id.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `PROT_RW` `GuestHeap` and interned C-string pool
+// ---------------------------------------------------------------------------
+
+pub fn heap_alloc(mut st: FmodOpenAlExtState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || size == 0u64 { return 0u64 }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(h) => move h
+        .None => {
+            let ps = port_guest_mem.page_size()
+            let init_sz = if ps < 4096u64 { 4096u64 } else { ps }
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, init_sz, 0u64)) else {
+                return 0u64
+            }
+            move h
+        }
+    }
+    let va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)) {
+        .Ok(ptr) => ptr
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move heap)
+    va
+}
+
+pub fn heap_free(mut st: FmodOpenAlExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    if (try heap.free(va)) is .Err(_) {
+        st.teardown_errors += 1u32
+    }
+    st.heap = .Some(move heap)
+}
+
+pub fn intern_guest_cstr(mut st: FmodOpenAlExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.interned_strs.get_cloned_str(text) is .Some(va) {
+        return va
+    }
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add_u64(raw.len(), 1u64) else { return 0u64 }
+    let va = heap_alloc(mut st, need)
+    if va == 0u64 { return 0u64 }
+    if raw.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = (try port_guest_mem.wr_u8(va + raw.len(), 0u8)).is_ok()
+    st.interned_strs.insert(text.clone(), va)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len - 1u64).is_some()
+}
+
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { FmodOpenAlExtHost } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    FmodOpenAlExtHost.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_f64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_opt_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u64(addr, v) }
+}
+
+pub fn guest_wr_opt_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u32(addr, v) }
+}
+
+pub fn guest_wr_opt_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_i32(addr, v) }
+}
+
+pub fn guest_wr_opt_f32(addr: u64, v: f32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_f32(addr, v) }
+}
+
+pub fn guest_rd_bytes_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_ok(addr, len, false) { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_rd_cstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+pub fn guest_write_ansi_z(addr: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || cap == 0u64 || !guest_span_ok(addr, cap) { return }
+    let _ = (try win32_rt_base.write_cstr_u8_trunc(addr, cap, text)).is_ok()
+}
+
+pub fn guest_rd_vec3(addr: u64) -> Option<Vec3> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, FMOD_VECTOR_SIZE) { return .None }
+    let .Some(x) = guest_rd_f32(addr) else { return .None }
+    let .Some(y) = guest_rd_f32(addr + 4u64) else { return .None }
+    let .Some(z) = guest_rd_f32(addr + 8u64) else { return .None }
+    .Some(Vec3 { x, y, z })
+}
+
+pub fn guest_wr_vec3(addr: u64, v: Vec3) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, FMOD_VECTOR_SIZE) { return false }
+    guest_wr_f32(addr, v.x) && guest_wr_f32(addr + 4u64, v.y) && guest_wr_f32(addr + 8u64, v.z)
+}
+
+pub fn guest_wr_opt_vec3(addr: u64, v: Vec3) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_vec3(addr, v) }
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<FmodGuid> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, FMOD_GUID_SIZE) { return .None }
+    let buf: Vec<u8> = Vec.filled(16u64, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    let arr: [u8; 16] = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]
+    .Some(FmodGuid.from_le_bytes(arr))
+}
+
+pub fn guest_wr_guid(addr: u64, g: FmodGuid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, FMOD_GUID_SIZE) { return false }
+    let arr = g.to_le_bytes()
+    (try port_guest_mem.write_from(addr, arr)).is_ok()
+}
+
+pub fn guest_wr_opt_guid(addr: u64, g: FmodGuid) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_guid(addr, g) }
+}
+
+pub fn guest_rd_3d_attrs(addr: u64) -> Option<Fmod3DAttributes> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, FMOD_3D_ATTRS_SIZE) { return .None }
+    let .Some(position) = guest_rd_vec3(addr) else { return .None }
+    let .Some(velocity) = guest_rd_vec3(addr + 12u64) else { return .None }
+    let .Some(forward) = guest_rd_vec3(addr + 24u64) else { return .None }
+    let .Some(up) = guest_rd_vec3(addr + 36u64) else { return .None }
+    .Some(Fmod3DAttributes { position, velocity, forward, up })
+}
+
+pub fn guest_wr_opt_3d_attrs(addr: u64, a: Fmod3DAttributes) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, FMOD_3D_ATTRS_SIZE) { return }
+    let _ = guest_wr_vec3(addr, a.position)
+    let _ = guest_wr_vec3(addr + 12u64, a.velocity)
+    let _ = guest_wr_vec3(addr + 24u64, a.forward)
+    let _ = guest_wr_vec3(addr + 36u64, a.up)
+}
+
+/// Write a Win64 56-byte `FMOD_STUDIO_PARAMETER_DESCRIPTION` unaligned to `addr`.
+pub fn guest_wr_param_desc(
+    mut st: FmodOpenAlExtState,
+    addr: u64,
+    def: StudioParameterDef,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, FMOD_PARAM_DESC_SIZE) { return false }
+    let name_va = intern_guest_cstr(mut st, def.name)
+    if name_va == 0u64 { return false }
+    let ok = guest_wr_u64(addr, name_va)
+        && guest_wr_u32(addr + 8u64, def.id.data1)
+        && guest_wr_u32(addr + 12u64, def.id.data2)
+        && guest_wr_f32(addr + 16u64, def.minimum)
+        && guest_wr_f32(addr + 20u64, def.maximum)
+        && guest_wr_f32(addr + 24u64, def.default_value)
+        && guest_wr_u32(addr + 28u64, def.param_type)
+        && guest_wr_u32(addr + 32u64, def.flags)
+        && guest_wr_guid(addr + 36u64, def.guid)
+        && guest_wr_u32(addr + 52u64, 0u32)
+    ok
+}

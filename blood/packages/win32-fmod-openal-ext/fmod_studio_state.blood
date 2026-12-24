@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/studio.rs.
+
+/// FMOD Studio runtime state structures, path/handle-list serialization,
+/// string-table rebuilding, bus/VCA gain propagation, and bank load/unload.
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Path normalization & output helpers
+// ---------------------------------------------------------------------------
+
+pub fn normalize_studio_path(path: str) -> str {
+    let lower = ascii_to_lower(path.trim())
+    if lower.is_empty() || lower == "bus:/" { return lower }
+    let end = lower.len()
+    while end > 0u64 && lower.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    lower[0u64..end].clone()
+}
+
+pub fn write_studio_path(
+    src: str,
+    path_out: u64,
+    size: i32,
+    retrieved_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed = low_u32(sat_add_u64(src.len(), 1u64)).cast_signed()
+    guest_wr_opt_i32(retrieved_out, needed)
+    if size < 0 { return FMOD_ERR_INVALID_PARAM }
+    if path_out == 0u64 {
+        if size == 0 && retrieved_out != 0u64 { return FMOD_OK }
+        return FMOD_ERR_INVALID_PARAM
+    }
+    if size == 0 { return FMOD_ERR_TRUNCATED }
+    let cap = size.cast_unsigned().to_u64()
+    guest_write_ansi_z(path_out, cap, src)
+    if cap < sat_add_u64(src.len(), 1u64) { FMOD_ERR_TRUNCATED } else { FMOD_OK }
+}
+
+pub fn write_handle_list(
+    items: [u64],
+    array_out: u64,
+    capacity: i32,
+    count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if capacity < 0 || (capacity > 0 && array_out == 0u64) {
+        return FMOD_ERR_INVALID_PARAM
+    }
+    let n = min_u64(items.len(), capacity.cast_unsigned().to_u64())
+    for i in 0u64..n {
+        let .Some(addr) = checked_add_u64(array_out, i * 8u64) else { return FMOD_ERR_INVALID_PARAM }
+        let _ = guest_wr_u64(addr, items[i])
+    }
+    guest_wr_opt_i32(count_out, low_u32(n).cast_signed())
+    FMOD_OK
+}
+
+// ---------------------------------------------------------------------------
+// Studio state records (> 64 B omit Copy)
+// ---------------------------------------------------------------------------
+
+pub struct StudioListener {
+    pub attributes: Fmod3DAttributes
+    pub attenuation_pos: Option<Vec3>
+    pub weight: f32
+}
+
+pub fn StudioListener.default_listener() -> StudioListener {
+    StudioListener {
+        attributes: Fmod3DAttributes.default_attrs()
+        attenuation_pos: .None
+        weight: 1.0f32
+    }
+}
+
+pub struct StudioBank {
+    pub guid: FmodGuid
+    pub has_explicit_guid: bool
+    pub path: str
+    pub loading_state: u32
+    pub sample_loading_state: u32
+    pub strings: Vec<GuidPathEntry>
+    pub event_handles: Vec<u64>
+    pub bus_handles: Vec<u64>
+    pub vca_handles: Vec<u64>
+}
+
+pub struct StudioBus {
+    pub guid: FmodGuid
+    pub path: str
+    pub parent_guid: Option<FmodGuid>
+    pub channel_group_id: u64
+    pub volume: f32
+    pub mute: bool
+    pub paused: bool
+    pub locked_group: bool
+    pub is_master: bool
+    pub ref_banks: Vec<u64>
+}
+
+pub struct StudioVca {
+    pub guid: FmodGuid
+    pub path: str
+    pub volume: f32
+    pub target_bus_guids: Vec<FmodGuid>
+    pub target_event_guids: Vec<FmodGuid>
+    pub ref_banks: Vec<u64>
+}
+
+pub struct StudioEventDesc {
+    pub bank_handle: u64
+    pub guid: FmodGuid
+    pub path: str
+    pub bus_guid: Option<FmodGuid>
+    pub sample: Option<SampleRef>
+    pub is_3d: bool
+    pub is_oneshot: bool
+    pub is_stream: bool
+    pub is_snapshot: bool
+    pub has_sustain_point: bool
+    pub default_volume: f32
+    pub default_pitch: f32
+    pub min_distance: f32
+    pub max_distance: f32
+    pub sound_size: f32
+    pub length_ms: i32
+    pub parameters: Vec<StudioParameterDef>
+    pub sample_loading_state: u32
+    pub instances: Vec<u64>
+}
+
+pub struct StudioEventInstance {
+    pub desc_handle: u64
+    pub event_guid: FmodGuid
+    pub bank_handle: u64
+    pub channel_group_id: u64
+    pub channel_id: Option<u64>
+    pub volume: f32
+    pub pitch: f32
+    pub paused: bool
+    pub state: u32
+    pub attributes_3d: Fmod3DAttributes
+    pub min_distance: f32
+    pub max_distance: f32
+    pub timeline_ms: i32
+    pub reverb_levels: [f32; 4]
+    pub properties: [f32; 6]
+    pub param_defs: Map<str, StudioParameterDef>
+    pub param_id_to_key: Map<FmodStudioParameterId, str>
+    pub param_values: Map<str, f32>
+    pub sample: Option<SampleRef>
+    pub is_3d: bool
+    pub is_oneshot: bool
+    pub desc_default_volume: f32
+    pub desc_default_pitch: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrphanInstance {
+    pub bank_handle: u64
+    pub channel_group_id: u64
+    pub channel_id: u64
+}
+
+pub struct StudioSystem {
+    pub core_id: u64
+    pub master_bus_handle: u64
+    pub master_bus_guid: FmodGuid
+    pub num_listeners: u64
+    pub listeners: Vec<StudioListener>
+    pub banks: Map<u64, StudioBank>
+    pub bank_order: Vec<u64>
+    pub bank_by_guid: Map<FmodGuid, u64>
+    pub events: Map<u64, StudioEventDesc>
+    pub event_by_guid: Map<FmodGuid, u64>
+    pub instances: Map<u64, StudioEventInstance>
+    pub orphans: Vec<OrphanInstance>
+    pub buses: Map<u64, StudioBus>
+    pub bus_by_guid: Map<FmodGuid, u64>
+    pub vcas: Map<u64, StudioVca>
+    pub vca_by_guid: Map<FmodGuid, u64>
+    pub path_to_guid: Map<str, FmodGuid>
+    pub guid_to_path: Map<FmodGuid, str>
+    pub global_param_defs: Map<str, StudioParameterDef>
+    pub global_param_id_to_key: Map<FmodStudioParameterId, str>
+    pub global_param_values: Map<str, f32>
+}
+
+pub fn StudioSystem.new(core_id: u64, master_bus_handle: u64, master_group_id: u64) -> StudioSystem {
+    let master_guid = FmodGuid.from_le_bytes(guid_from_uid("bus:/"))
+    let buses: Map<u64, StudioBus> = Map.new()
+    buses.insert(
+        master_bus_handle,
+        StudioBus {
+            guid: master_guid
+            path: "bus:/"
+            parent_guid: .None
+            channel_group_id: master_group_id
+            volume: 1.0f32
+            mute: false
+            paused: false
+            locked_group: false
+            is_master: true
+            ref_banks: []
+        },
+    )
+    let bus_by_guid: Map<FmodGuid, u64> = Map.new()
+    bus_by_guid.insert(master_guid, master_bus_handle)
+    let path_to_guid: Map<str, FmodGuid> = Map.new()
+    path_to_guid.insert("bus:/", master_guid)
+    path_to_guid.insert("", master_guid)
+    let guid_to_path: Map<FmodGuid, str> = Map.new()
+    guid_to_path.insert(master_guid, "bus:/")
+    let listeners: Vec<StudioListener> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        listeners.push(StudioListener.default_listener())
+    }
+    StudioSystem {
+        core_id
+        master_bus_handle
+        master_bus_guid: master_guid
+        num_listeners: 1u64
+        listeners: move listeners
+        banks: Map.new()
+        bank_order: []
+        bank_by_guid: Map.new()
+        events: Map.new()
+        event_by_guid: Map.new()
+        instances: Map.new()
+        orphans: []
+        buses: move buses
+        bus_by_guid: move bus_by_guid
+        vcas: Map.new()
+        vca_by_guid: Map.new()
+        path_to_guid: move path_to_guid
+        guid_to_path: move guid_to_path
+        global_param_defs: Map.new()
+        global_param_id_to_key: Map.new()
+        global_param_values: Map.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String maps, VCA multipliers, and parent relinking
+// ---------------------------------------------------------------------------
+
+priv fn insert_if_missing_p2g(mut m: Map<str, FmodGuid>, path: str, guid: FmodGuid) {
+    let norm = normalize_studio_path(path)
+    if !m.contains_str(norm) { m.insert(move norm, guid) }
+}
+
+priv fn insert_if_missing_g2p(mut m: Map<FmodGuid, str>, guid: FmodGuid, path: str) {
+    if !m.contains(guid) { m.insert(guid, path.clone()) }
+}
+
+pub fn StudioSystem.rebuild_string_maps(mut s: StudioSystem) {
+    s.path_to_guid = Map.new()
+    s.guid_to_path = Map.new()
+    s.path_to_guid.insert("bus:/", s.master_bus_guid)
+    s.path_to_guid.insert("", s.master_bus_guid)
+    s.guid_to_path.insert(s.master_bus_guid, "bus:/")
+
+    for bid in s.bank_order {
+        if s.banks.get_view(bid) is .Some(bank) {
+            for i in 0u64..bank.strings.len() {
+                let p = bank.strings[i].path
+                if !p.is_empty() {
+                    let g = bank.strings[i].guid
+                    s.path_to_guid.insert(normalize_studio_path(p), g)
+                    s.guid_to_path.insert(g, p.clone())
+                }
+            }
+        }
+    }
+    for bus in s.buses.values_view() {
+        if !bus.path.is_empty() {
+            insert_if_missing_p2g(mut s.path_to_guid, bus.path, bus.guid)
+            insert_if_missing_g2p(mut s.guid_to_path, bus.guid, bus.path)
+        }
+    }
+    for vca in s.vcas.values_view() {
+        if !vca.path.is_empty() {
+            insert_if_missing_p2g(mut s.path_to_guid, vca.path, vca.guid)
+            insert_if_missing_g2p(mut s.guid_to_path, vca.guid, vca.path)
+        }
+    }
+    for ev in s.events.values_view() {
+        if !ev.path.is_empty() {
+            insert_if_missing_p2g(mut s.path_to_guid, ev.path, ev.guid)
+            insert_if_missing_g2p(mut s.guid_to_path, ev.guid, ev.path)
+        }
+    }
+}
+
+pub fn StudioSystem.resolve_path_or_guid(s: StudioSystem, path_or_id: str) -> Option<FmodGuid> {
+    if FmodGuid.parse_str(path_or_id) is .Some(g) { return .Some(g) }
+    let norm = normalize_studio_path(path_or_id)
+    s.path_to_guid.get_cloned_str(norm)
+}
+
+pub fn StudioSystem.bus_vca_multiplier(s: StudioSystem, bus_guid: FmodGuid) -> f32 {
+    let mult = 1.0f32
+    for vca in s.vcas.values_view() {
+        if vec_guid_contains(vca.target_bus_guids.view_of(), bus_guid) {
+            mult = mult * vca.volume
+        }
+    }
+    mult
+}
+
+pub fn StudioSystem.event_vca_multiplier(s: StudioSystem, event_guid: FmodGuid) -> f32 {
+    let mult = 1.0f32
+    for vca in s.vcas.values_view() {
+        if vec_guid_contains(vca.target_event_guids.view_of(), event_guid) {
+            mult = mult * vca.volume
+        }
+    }
+    mult
+}
+
+pub fn StudioSystem.sync_bus_and_instance_gains(s: StudioSystem, mut mixer: FmodSystem) {
+    for bus in s.buses.values_view() {
+        let vca_mult = s.bus_vca_multiplier(bus.guid)
+        if mixer.groups.remove(bus.channel_group_id) is .Some(cg) {
+            cg.volume = bus.volume * vca_mult
+            cg.mute = bus.mute
+            cg.paused = bus.paused
+            mixer.groups.insert(bus.channel_group_id, move cg)
+        }
+    }
+    for inst in s.instances.values_view() {
+        let ev_vca = s.event_vca_multiplier(inst.event_guid)
+        if mixer.groups.remove(inst.channel_group_id) is .Some(cg) {
+            cg.volume = inst.volume * inst.desc_default_volume * ev_vca
+            cg.pitch = std.f32.max(inst.pitch * inst.desc_default_pitch, 0.0f32)
+            cg.paused = inst.paused
+            mixer.groups.insert(inst.channel_group_id, move cg)
+        }
+    }
+}
+
+priv fn rsplit_slash_prefix(norm: str) -> Option<str> {
+    let i = norm.len()
+    while i > 0u64 {
+        i -= 1u64
+        if norm.byte(i) == '/' {
+            return .Some(norm[0u64..i].clone())
+        }
+    }
+    .None
+}
+
+pub fn StudioSystem.relink_bus_parents(s: StudioSystem, mut mixer: FmodSystem) {
+    let master_cg = mixer.master_group_id
+    for bus in s.buses.values_view() {
+        if bus.is_master { continue }
+        let parent_cg_opt: Option<u64> = .None
+        if bus.parent_guid is .Some(pg) {
+            if s.bus_by_guid.get_cloned(pg) is .Some(bh) {
+                if s.buses.get_view(bh) is .Some(pb) {
+                    parent_cg_opt = .Some(pb.channel_group_id)
+                }
+            }
+        }
+        if parent_cg_opt.is_none() && !bus.path.is_empty() {
+            let norm = normalize_studio_path(bus.path)
+            if rsplit_slash_prefix(norm) is .Some(prefix) {
+                if prefix == "bus:" || prefix.is_empty() {
+                    parent_cg_opt = .Some(master_cg)
+                } else {
+                    for b in s.buses.values_view() {
+                        if normalize_studio_path(b.path) == prefix {
+                            parent_cg_opt = .Some(b.channel_group_id)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let parent_cg = parent_cg_opt ?? master_cg
+        if parent_cg != bus.channel_group_id
+            && !group_has_ancestor(mixer.groups, parent_cg, bus.channel_group_id)
+        {
+            if mixer.groups.remove(bus.channel_group_id) is .Some(cg) {
+                cg.parent = .Some(parent_cg)
+                mixer.groups.insert(bus.channel_group_id, move cg)
+            }
+        }
+    }
+}
+
+pub fn StudioSystem.resolve_event_bus_cg(s: StudioSystem, bus_guid: Option<FmodGuid>, master_cg: u64) -> u64 {
+    let .Some(bg) = bus_guid else { return master_cg }
+    let .Some(bh) = s.bus_by_guid.get_cloned(bg) else { return master_cg }
+    match s.buses.get_view(bh) {
+        .Some(b) => b.channel_group_id
+        .None => master_cg
+    }
+}
+
+pub fn StudioSystem.compute_listener_distance(s: StudioSystem, pos: Vec3) -> f32 {
+    let l0 = s.listeners[0]
+    let lp = l0.attenuation_pos ?? l0.attributes.position
+    pos.sub(lp).length()
+}
+
+pub fn StudioSystem.bank_path_resolved(s: StudioSystem, b: StudioBank) -> str {
+    if !b.path.is_empty() { return b.path.clone() }
+    s.guid_to_path.get_cloned(b.guid) ?? ""
+}
+
+pub fn StudioSystem.event_path_resolved(s: StudioSystem, ev: StudioEventDesc) -> str {
+    if !ev.path.is_empty() { return ev.path.clone() }
+    s.guid_to_path.get_cloned(ev.guid) ?? ""
+}
+
+pub fn StudioSystem.bus_path_resolved(s: StudioSystem, b: StudioBus) -> str {
+    if !b.path.is_empty() { return b.path.clone() }
+    s.guid_to_path.get_cloned(b.guid) ?? ""
+}
+
+pub fn StudioSystem.vca_path_resolved(s: StudioSystem, v: StudioVca) -> str {
+    if !v.path.is_empty() { return v.path.clone() }
+    s.guid_to_path.get_cloned(v.guid) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Bank load & unload
+// ---------------------------------------------------------------------------
+
+priv fn backfill_missing_paths(mut studio: StudioSystem) {
+    let ev_ids: Vec<u64> = []
+    for k in studio.events.keys_view() { ev_ids.push(k) }
+    for id in ev_ids {
+        let g_opt: Option<FmodGuid> = match studio.events.get_view(id) {
+            .Some(ev) => if ev.path.is_empty() { .Some(ev.guid) } else { .None }
+            .None => .None
+        }
+        if g_opt is .Some(g) {
+            if studio.guid_to_path.get_cloned(g) is .Some(p) {
+                if studio.events.remove(id) is .Some(ev) {
+                    ev.path = move p
+                    studio.events.insert(id, move ev)
+                }
+            }
+        }
+    }
+    let bus_ids: Vec<u64> = []
+    for k in studio.buses.keys_view() { bus_ids.push(k) }
+    for id in bus_ids {
+        let g_opt: Option<FmodGuid> = match studio.buses.get_view(id) {
+            .Some(b) => if b.path.is_empty() { .Some(b.guid) } else { .None }
+            .None => .None
+        }
+        if g_opt is .Some(g) {
+            if studio.guid_to_path.get_cloned(g) is .Some(p) {
+                if studio.buses.remove(id) is .Some(b) {
+                    b.path = move p
+                    studio.buses.insert(id, move b)
+                }
+            }
+        }
+    }
+    let vca_ids: Vec<u64> = []
+    for k in studio.vcas.keys_view() { vca_ids.push(k) }
+    for id in vca_ids {
+        let g_opt: Option<FmodGuid> = match studio.vcas.get_view(id) {
+            .Some(v) => if v.path.is_empty() { .Some(v.guid) } else { .None }
+            .None => .None
+        }
+        if g_opt is .Some(g) {
+            if studio.guid_to_path.get_cloned(g) is .Some(p) {
+                if studio.vcas.remove(id) is .Some(v) {
+                    v.path = move p
+                    studio.vcas.insert(id, move v)
+                }
+            }
+        }
+    }
+}
+
+pub fn load_parsed_bank_into_studio(
+    mut st: FmodOpenAlExtState,
+    studio_id: u64,
+    move parsed: ParsedBank,
+) -> Result<u64, i32> {
+    let .Some(studio) = st.studios.remove(studio_id) else { return .Err(FMOD_ERR_INVALID_HANDLE) }
+    let core_id = studio.core_id
+    if parsed.has_explicit_guid && studio.bank_by_guid.contains(parsed.guid) {
+        st.studios.insert(studio_id, move studio)
+        return .Err(FMOD_ERR_EVENT_ALREADY_LOADED)
+    }
+    let bank_handle = alloc_handle(mut st)
+    if bank_handle == 0u64 {
+        st.studios.insert(studio_id, move studio)
+        return .Err(FMOD_ERR_MEMORY)
+    }
+    let .Some(mixer) = st.systems.remove(core_id) else {
+        st.studios.insert(studio_id, move studio)
+        return .Err(FMOD_ERR_INVALID_HANDLE)
+    }
+
+    let bank_guid = if parsed.has_explicit_guid {
+        parsed.guid
+    } else {
+        FmodGuid.from_le_bytes(guid_from_uid(fmt_handle_uid("bank:", bank_handle, ":${parsed.path}")))
+    }
+
+    // 1) Merge this bank's string entries first so paths resolve cross-bank.
+    for i in 0u64..parsed.strings.len() {
+        let p = parsed.strings[i].path
+        if !p.is_empty() {
+            let g = parsed.strings[i].guid
+            studio.path_to_guid.insert(normalize_studio_path(p), g)
+            studio.guid_to_path.insert(g, p.clone())
+        }
+    }
+    backfill_missing_paths(mut studio)
+
+    // 2) Register buses from BUSS chunks.
+    let bank_bus_handles: Vec<u64> = []
+    let new_bus_handles: Vec<u64> = []
+    let new_group_handles: Vec<u64> = []
+    for pb in move parsed.buses {
+        let resolved_path = if !pb.path.is_empty() {
+            move pb.path
+        } else {
+            studio.guid_to_path.get_cloned(pb.guid) ?? ""
+        }
+        let norm = normalize_studio_path(resolved_path)
+        if norm == "bus:/" {
+            let mh = studio.master_bus_handle
+            if !pb.guid.is_zero() { studio.bus_by_guid.insert(pb.guid, mh) }
+            if studio.buses.remove(mh) is .Some(mb) {
+                mb.volume = pb.default_volume
+                mb.mute = pb.mute
+                mb.paused = pb.paused
+                if !vec_u64_contains(mb.ref_banks.view_of(), bank_handle) {
+                    mb.ref_banks.push(bank_handle)
+                }
+                studio.buses.insert(mh, move mb)
+            }
+            bank_bus_handles.push(mh)
+        } else if studio.bus_by_guid.get_cloned(pb.guid) is .Some(existing_h) {
+            if studio.buses.remove(existing_h) is .Some(b) {
+                if b.path.is_empty() && !resolved_path.is_empty() { b.path = move resolved_path }
+                if b.parent_guid.is_none() { b.parent_guid = pb.parent_guid }
+                if !vec_u64_contains(b.ref_banks.view_of(), bank_handle) {
+                    b.ref_banks.push(bank_handle)
+                }
+                studio.buses.insert(existing_h, move b)
+            }
+            bank_bus_handles.push(existing_h)
+        } else {
+            let bh = alloc_handle(mut st)
+            let cg_id = alloc_handle(mut st)
+            if bh == 0u64 || cg_id == 0u64 {
+                st.systems.insert(core_id, move mixer)
+                st.studios.insert(studio_id, move studio)
+                return .Err(FMOD_ERR_MEMORY)
+            }
+            let master_cg = mixer.master_group_id
+            let cg_name = if resolved_path.is_empty() {
+                fmt_handle_uid("bus:", bh, "")
+            } else {
+                resolved_path.clone()
+            }
+            mixer.groups.insert(
+                cg_id,
+                ChannelGroup {
+                    name: move cg_name
+                    parent: .Some(master_cg)
+                    volume: pb.default_volume
+                    mute: pb.mute
+                    paused: pb.paused
+                    pitch: 1.0f32
+                },
+            )
+            new_group_handles.push(cg_id)
+            studio.buses.insert(
+                bh,
+                StudioBus {
+                    guid: pb.guid
+                    path: move resolved_path
+                    parent_guid: pb.parent_guid
+                    channel_group_id: cg_id
+                    volume: pb.default_volume
+                    mute: pb.mute
+                    paused: pb.paused
+                    locked_group: false
+                    is_master: false
+                    ref_banks: [bank_handle]
+                },
+            )
+            studio.bus_by_guid.insert(pb.guid, bh)
+            new_bus_handles.push(bh)
+            bank_bus_handles.push(bh)
+        }
+    }
+    studio.relink_bus_parents(mut mixer)
+
+    // 3) Register VCAs from VCAS chunks.
+    let bank_vca_handles: Vec<u64> = []
+    let new_vca_handles: Vec<u64> = []
+    for pv in move parsed.vcas {
+        let resolved_path = if !pv.path.is_empty() {
+            move pv.path
+        } else {
+            studio.guid_to_path.get_cloned(pv.guid) ?? ""
+        }
+        if studio.vca_by_guid.get_cloned(pv.guid) is .Some(existing_h) {
+            if studio.vcas.remove(existing_h) is .Some(v) {
+                if v.path.is_empty() && !resolved_path.is_empty() { v.path = move resolved_path }
+                for bg in pv.target_bus_guids {
+                    if !vec_guid_contains(v.target_bus_guids.view_of(), bg) {
+                        v.target_bus_guids.push(bg)
+                    }
+                }
+                for eg in pv.target_event_guids {
+                    if !vec_guid_contains(v.target_event_guids.view_of(), eg) {
+                        v.target_event_guids.push(eg)
+                    }
+                }
+                if !vec_u64_contains(v.ref_banks.view_of(), bank_handle) {
+                    v.ref_banks.push(bank_handle)
+                }
+                studio.vcas.insert(existing_h, move v)
+            }
+            bank_vca_handles.push(existing_h)
+        } else {
+            let vh = alloc_handle(mut st)
+            if vh == 0u64 {
+                st.systems.insert(core_id, move mixer)
+                st.studios.insert(studio_id, move studio)
+                return .Err(FMOD_ERR_MEMORY)
+            }
+            studio.vcas.insert(
+                vh,
+                StudioVca {
+                    guid: pv.guid
+                    path: move resolved_path
+                    volume: pv.default_volume
+                    target_bus_guids: move pv.target_bus_guids
+                    target_event_guids: move pv.target_event_guids
+                    ref_banks: [bank_handle]
+                },
+            )
+            studio.vca_by_guid.insert(pv.guid, vh)
+            new_vca_handles.push(vh)
+            bank_vca_handles.push(vh)
+        }
+    }
+
+    // 4) Register global parameters.
+    for gp in move parsed.global_params {
+        let key = ascii_to_lower(gp.name)
+        let def_val = gp.default_value
+        studio.global_param_id_to_key.insert(gp.id, key.clone())
+        if !studio.global_param_values.contains_str(key) {
+            studio.global_param_values.insert(key.clone(), def_val)
+        }
+        studio.global_param_defs.insert(move key, move gp)
+    }
+
+    // 5) Store embedded samples once into `mixer.sample_bufs` and create events.
+    let sample_refs: Vec<SampleRef> = Vec.with_capacity(parsed.samples.len())
+    for smp in move parsed.samples {
+        sample_refs.push(store_decoded_sample(mut mixer, move smp))
+    }
+
+    let bank_event_handles: Vec<u64> = []
+    let new_event_handles: Vec<u64> = []
+    for pe in move parsed.events {
+        let resolved_path = if !pe.path.is_empty() {
+            move pe.path
+        } else {
+            studio.guid_to_path.get_cloned(pe.guid) ?? ""
+        }
+        let sample_opt: Option<SampleRef> = match pe.sample_index {
+            .Some(idx) if idx < sample_refs.len() => .Some(clone_sample_ref(mut mixer, sample_refs[idx]))
+            _ => .None
+        }
+        let length_ms = if pe.length_ms > 0 {
+            pe.length_ms
+        } else if sample_opt is .Some(ref_s) {
+            let sr = max_u64(ref_s.sample_rate.to_u64(), 1u64)
+            low_u32(sat_mul_u64(ref_s.num_frames, 1000u64) / sr).cast_signed()
+        } else {
+            0
+        }
+        let eh = alloc_handle(mut st)
+        if eh == 0u64 {
+            if sample_opt is .Some(sr) { sample_buf_release(mut mixer, sr.buf_id) }
+            for sr in move sample_refs { sample_buf_release(mut mixer, sr.buf_id) }
+            st.systems.insert(core_id, move mixer)
+            st.studios.insert(studio_id, move studio)
+            return .Err(FMOD_ERR_MEMORY)
+        }
+        studio.events.insert(
+            eh,
+            StudioEventDesc {
+                bank_handle
+                guid: pe.guid
+                path: move resolved_path
+                bus_guid: pe.bus_guid
+                sample: move sample_opt
+                is_3d: pe.is_3d
+                is_oneshot: pe.is_oneshot
+                is_stream: pe.is_stream
+                is_snapshot: pe.is_snapshot
+                has_sustain_point: false
+                default_volume: pe.default_volume
+                default_pitch: pe.default_pitch
+                min_distance: pe.min_distance
+                max_distance: pe.max_distance
+                sound_size: 0.0f32
+                length_ms
+                parameters: move pe.parameters
+                sample_loading_state: FMOD_STUDIO_LOADING_STATE_LOADED
+                instances: []
+            },
+        )
+        studio.event_by_guid.insert(pe.guid, eh)
+        new_event_handles.push(eh)
+        bank_event_handles.push(eh)
+    }
+    for sr in move sample_refs {
+        sample_buf_release(mut mixer, sr.buf_id)
+    }
+
+    // 6) Record the bank itself.
+    let bank_path = if !parsed.path.is_empty() {
+        move parsed.path
+    } else {
+        studio.guid_to_path.get_cloned(bank_guid) ?? ""
+    }
+    studio.banks.insert(
+        bank_handle,
+        StudioBank {
+            guid: bank_guid
+            has_explicit_guid: parsed.has_explicit_guid
+            path: move bank_path
+            loading_state: FMOD_STUDIO_LOADING_STATE_LOADED
+            sample_loading_state: FMOD_STUDIO_LOADING_STATE_LOADED
+            strings: move parsed.strings
+            event_handles: move bank_event_handles
+            bus_handles: move bank_bus_handles
+            vca_handles: move bank_vca_handles
+        },
+    )
+    studio.bank_order.push(bank_handle)
+    studio.bank_by_guid.insert(bank_guid, bank_handle)
+    studio.rebuild_string_maps()
+    studio.sync_bus_and_instance_gains(mut mixer)
+
+    st.systems.insert(core_id, move mixer)
+    st.studios.insert(studio_id, move studio)
+    st.bank_to_studio.insert(bank_handle, studio_id)
+    for eh in new_event_handles { st.event_to_studio.insert(eh, studio_id) }
+    for bh in new_bus_handles { st.bus_to_studio.insert(bh, studio_id) }
+    for vh in new_vca_handles { st.vca_to_studio.insert(vh, studio_id) }
+    for cg in new_group_handles { st.group_to_sys.insert(cg, core_id) }
+    .Ok(bank_handle)
+}
+
+priv fn remove_guid_values_matching(mut m: Map<FmodGuid, u64>, target: u64) {
+    let dead: Vec<FmodGuid> = []
+    for k in m.keys_view() {
+        if m.get_cloned(k) == .Some(target) { dead.push(k) }
+    }
+    for k in dead { let _ = m.remove(k) }
+}
+
+pub fn unload_bank_impl(mut st: FmodOpenAlExtState, studio_id: u64, bank_handle: u64) -> i32 {
+    let .Some(studio) = st.studios.remove(studio_id) else { return FMOD_ERR_INVALID_HANDLE }
+    let .Some(bank) = studio.banks.remove(bank_handle) else {
+        st.studios.insert(studio_id, move studio)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+    let core_id = studio.core_id
+    let .Some(mixer) = st.systems.remove(core_id) else {
+        st.studios.insert(studio_id, move studio)
+        return FMOD_ERR_INVALID_HANDLE
+    }
+
+    studio.bank_order = vec_u64_remove_all(studio.bank_order, bank_handle)
+    if bank.has_explicit_guid || studio.bank_by_guid.get_cloned(bank.guid) == .Some(bank_handle) {
+        let _ = studio.bank_by_guid.remove(bank.guid)
+    }
+
+    let inst_ids: Vec<u64> = []
+    for id in studio.instances.keys_view() {
+        if studio.instances.get_view(id) is .Some(inst) && inst.bank_handle == bank_handle {
+            inst_ids.push(id)
+        }
+    }
+    for id in inst_ids {
+        if studio.instances.remove(id) is .Some(inst) {
+            let _ = st.instance_to_studio.remove(id)
+            if inst.sample is .Some(sr) { sample_buf_release(mut mixer, sr.buf_id) }
+            if inst.channel_id is .Some(cid) {
+                if mixer.channels.remove(cid) is .Some(ch) {
+                    sample_buf_release(mut mixer, ch.sample_buf_id)
+                }
+                let _ = st.channel_to_sys.remove(cid)
+            }
+            let _ = mixer.groups.remove(inst.channel_group_id)
+            let _ = st.group_to_sys.remove(inst.channel_group_id)
+        }
+    }
+
+    let kept_orphans: Vec<OrphanInstance> = []
+    let old_orphans = std.mem.replace(mut studio.orphans, [])
+    for orph in move old_orphans {
+        if orph.bank_handle == bank_handle {
+            if mixer.channels.remove(orph.channel_id) is .Some(ch) {
+                sample_buf_release(mut mixer, ch.sample_buf_id)
+            }
+            let _ = mixer.groups.remove(orph.channel_group_id)
+            let _ = st.channel_to_sys.remove(orph.channel_id)
+            let _ = st.group_to_sys.remove(orph.channel_group_id)
+        } else {
+            kept_orphans.push(orph)
+        }
+    }
+    studio.orphans = move kept_orphans
+
+    for eh in bank.event_handles {
+        if studio.events.remove(eh) is .Some(ev) {
+            if ev.sample is .Some(sr) { sample_buf_release(mut mixer, sr.buf_id) }
+            if studio.event_by_guid.get_cloned(ev.guid) == .Some(eh) {
+                let _ = studio.event_by_guid.remove(ev.guid)
+            }
+            let _ = st.event_to_studio.remove(eh)
+        }
+    }
+
+    let master_cg = mixer.master_group_id
+    for bh in bank.bus_handles {
+        let remove_bus = false
+        if studio.buses.remove(bh) is .Some(b) {
+            b.ref_banks = vec_u64_remove_all(b.ref_banks, bank_handle)
+            remove_bus = !b.is_master && b.ref_banks.is_empty()
+            studio.buses.insert(bh, move b)
+        }
+        if remove_bus {
+            if studio.buses.remove(bh) is .Some(b) {
+                remove_guid_values_matching(mut studio.bus_by_guid, bh)
+                let dead_cg = b.channel_group_id
+                let _ = mixer.groups.remove(dead_cg)
+                let gids: Vec<u64> = []
+                for gid in mixer.groups.keys_view() { gids.push(gid) }
+                for gid in gids {
+                    let rep = match mixer.groups.get_view(gid) {
+                        .Some(g) => g.parent == .Some(dead_cg)
+                        .None => false
+                    }
+                    if rep {
+                        if mixer.groups.remove(gid) is .Some(g) {
+                            g.parent = .Some(master_cg)
+                            mixer.groups.insert(gid, move g)
+                        }
+                    }
+                }
+                let _ = st.bus_to_studio.remove(bh)
+                let _ = st.group_to_sys.remove(dead_cg)
+            }
+        }
+    }
+
+    for vh in bank.vca_handles {
+        let remove_vca = false
+        if studio.vcas.remove(vh) is .Some(v) {
+            v.ref_banks = vec_u64_remove_all(v.ref_banks, bank_handle)
+            remove_vca = v.ref_banks.is_empty()
+            studio.vcas.insert(vh, move v)
+        }
+        if remove_vca {
+            let _ = studio.vcas.remove(vh)
+            remove_guid_values_matching(mut studio.vca_by_guid, vh)
+            let _ = st.vca_to_studio.remove(vh)
+        }
+    }
+
+    studio.rebuild_string_maps()
+    studio.relink_bus_parents(mut mixer)
+    studio.sync_bus_and_instance_gains(mut mixer)
+    st.systems.insert(core_id, move mixer)
+    st.studios.insert(studio_id, move studio)
+    let _ = st.bank_to_studio.remove(bank_handle)
+    FMOD_OK
+}

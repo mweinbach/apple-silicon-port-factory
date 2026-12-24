@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/core.rs,
+// crates/win32-rt/src/misc/openal32/state.rs, and crates/win32-rt/src/audio/format.rs.
+
+/// ABI constants, FMOD 2.02 and OpenAL 1.1 enumerations, uniform dispatch-band
+/// layout (slot `0x88`), value types (`Vec3`, `FmodGuid`, `Fmod3DAttributes`,
+/// `FmodStudioParameterId`, `FmodCreateSoundExInfoHeader`, `AlOrientation`,
+/// `HostAudioDevice`), `Win64Args` (with `XMM0..XMM3` `f32` lanes),
+/// `DispatchResult` (with full 64-bit `XMM0` return support for `alGetDouble`),
+/// and scalar / ASCII / checked-arithmetic helpers for `win32_fmod_openal_ext`.
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Package contract and synthetic dispatch band (slot 0x88, 16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name for FMOD Core and FMOD Studio exports
+/// (`fmod64.dll`, `fmodstudio.dll`, and `fmodstudio64.dll` map here in
+/// `port_manifest.dll_map.canonical_dll`).
+pub const FMOD_DLL: str = "fmod.dll"
+
+/// Canonical lowercase DLL name for OpenAL 1.1 extension exports.
+pub const OPENAL_DLL: str = "openal32.dll"
+
+/// Optional alias DLL name also populated directly by sibling `win32_dsound`
+/// (not registered by `register_exports`; see `register_soft_oal_exports`).
+pub const SOFT_OAL_DLL: str = "soft_oal.dll"
+
+/// Default synthetic dispatch base (Wave W5 slot `0x88`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8800_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `.FnPtr` exports registered on `fmod.dll` (`0..197`).
+pub const FMOD_EXPORT_COUNT: u64 = 197u64
+
+/// Number of concrete `.FnPtr` exports registered on `openal32.dll` (`197..225`).
+pub const OPENAL_EXPORT_COUNT: u64 = 28u64
+
+/// Total concrete `.FnPtr` exports (`197` + `28` = `225`).
+pub const EXPORT_COUNT: u64 = 225u64
+
+/// Exclusive upper bound of the exported-function dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exclusive upper limit of the 16 MiB slot `0x88` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_8900_0000u64
+
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Number of fixed-ordinal exports (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (past shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Default FMOD software mixer output sample rate (48 kHz).
+pub const MIX_RATE: u32 = 48_000u32
+
+/// Default FMOD software mixer output channel count (stereo interleaved).
+pub const MIX_CHANNELS: u32 = 2u32
+
+/// Maximum guest buffer length copied from a single sound/bank memory call (256 MiB).
+pub const MAX_GUEST_AUDIO_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Maximum narrow C-string byte scan length when reading guest paths/names.
+pub const MAX_GUEST_CSTR_BYTES: u64 = 4096u64
+
+/// Win64 byte size of `FMOD_STUDIO_PARAMETER_DESCRIPTION` (incl. 4-byte tail pad).
+pub const FMOD_PARAM_DESC_SIZE: u64 = 56u64
+
+/// Win64 byte size of `FMOD_3D_ATTRIBUTES` (4 x `Vec3`).
+pub const FMOD_3D_ATTRS_SIZE: u64 = 48u64
+
+/// Win64 byte size of `FMOD_VECTOR`.
+pub const FMOD_VECTOR_SIZE: u64 = 12u64
+
+/// Win64 byte size of `FMOD_GUID`.
+pub const FMOD_GUID_SIZE: u64 = 16u64
+
+/// `sqrt(1 / 2)` used for surround-to-stereo downmixing.
+pub const FRAC_1_SQRT_2: f32 = 0.707_106_77f32
+
+/// Starting dense `u32` opaque handle ID (top byte `0x00` when widened to `u64`).
+pub const FIRST_HANDLE_ID: u32 = 0x0100_0001u32
+
+/// Maximum dense `u32` opaque handle ID before refusing further allocations.
+pub const MAX_HANDLE_ID: u32 = 0xFFFF_FFFEu32
+
+// ---------------------------------------------------------------------------
+// FMOD 2.02 constants
+// ---------------------------------------------------------------------------
+
+/// FMOD Core API version reported by `FMOD_System_GetVersion` (2.02.00).
+pub const FMOD_VERSION: u32 = 0x0002_0200u32
+
+// FMOD_RESULT
+pub const FMOD_OK: i32 = 0
+pub const FMOD_ERR_FILE_BAD: i32 = 13
+pub const FMOD_ERR_FILE_EOF: i32 = 16
+pub const FMOD_ERR_FILE_NOTFOUND: i32 = 18
+pub const FMOD_ERR_FORMAT: i32 = 19
+pub const FMOD_ERR_INITIALIZED: i32 = 27
+pub const FMOD_ERR_INVALID_FLOAT: i32 = 29
+pub const FMOD_ERR_INVALID_HANDLE: i32 = 30
+pub const FMOD_ERR_INVALID_PARAM: i32 = 31
+pub const FMOD_ERR_INVALID_POSITION: i32 = 32
+pub const FMOD_ERR_MEMORY: i32 = 38
+pub const FMOD_ERR_OUTPUT_INIT: i32 = 51
+pub const FMOD_ERR_TOOMANYCHANNELS: i32 = 64
+pub const FMOD_ERR_TRUNCATED: i32 = 65
+pub const FMOD_ERR_UNINITIALIZED: i32 = 67
+pub const FMOD_ERR_EVENT_ALREADY_LOADED: i32 = 70
+pub const FMOD_ERR_EVENT_NOTFOUND: i32 = 74
+pub const FMOD_ERR_STUDIO_UNINITIALIZED: i32 = 75
+pub const FMOD_ERR_STUDIO_NOT_LOADED: i32 = 76
+pub const FMOD_ERR_INVALID_STRING: i32 = 77
+pub const FMOD_ERR_ALREADY_LOCKED: i32 = 78
+pub const FMOD_ERR_NOT_LOCKED: i32 = 79
+
+// FMOD_MODE
+pub const FMOD_DEFAULT: u32 = 0x0000_0000u32
+pub const FMOD_LOOP_OFF: u32 = 0x0000_0001u32
+pub const FMOD_LOOP_NORMAL: u32 = 0x0000_0002u32
+pub const FMOD_LOOP_BIDI: u32 = 0x0000_0004u32
+pub const FMOD_2D: u32 = 0x0000_0008u32
+pub const FMOD_3D: u32 = 0x0000_0010u32
+pub const FMOD_CREATESTREAM: u32 = 0x0000_0080u32
+pub const FMOD_OPENUSER: u32 = 0x0000_0400u32
+pub const FMOD_OPENMEMORY: u32 = 0x0000_0800u32
+pub const FMOD_OPENRAW: u32 = 0x0000_1000u32
+pub const FMOD_3D_HEADRELATIVE: u32 = 0x0004_0000u32
+pub const FMOD_3D_WORLDRELATIVE: u32 = 0x0008_0000u32
+pub const FMOD_3D_INVERSEROLLOFF: u32 = 0x0010_0000u32
+pub const FMOD_3D_LINEARROLLOFF: u32 = 0x0020_0000u32
+pub const FMOD_3D_LINEARSQUAREROLLOFF: u32 = 0x0040_0000u32
+pub const FMOD_OPENMEMORY_POINT: u32 = 0x1000_0000u32
+
+// FMOD_SOUND_TYPE
+pub const FMOD_SOUND_TYPE_UNKNOWN: u32 = 0u32
+pub const FMOD_SOUND_TYPE_FSB: u32 = 5u32
+pub const FMOD_SOUND_TYPE_RAW: u32 = 12u32
+pub const FMOD_SOUND_TYPE_USER: u32 = 14u32
+pub const FMOD_SOUND_TYPE_WAV: u32 = 15u32
+
+// FMOD_SOUND_FORMAT
+pub const FMOD_SOUND_FORMAT_NONE: u32 = 0u32
+pub const FMOD_SOUND_FORMAT_PCM8: u32 = 1u32
+pub const FMOD_SOUND_FORMAT_PCM16: u32 = 2u32
+pub const FMOD_SOUND_FORMAT_PCM24: u32 = 3u32
+pub const FMOD_SOUND_FORMAT_PCM32: u32 = 4u32
+pub const FMOD_SOUND_FORMAT_PCMFLOAT: u32 = 5u32
+
+// FMOD_SPEAKERMODE
+pub const FMOD_SPEAKERMODE_DEFAULT: u32 = 0u32
+pub const FMOD_SPEAKERMODE_RAW: u32 = 1u32
+pub const FMOD_SPEAKERMODE_MONO: u32 = 2u32
+pub const FMOD_SPEAKERMODE_STEREO: u32 = 3u32
+pub const FMOD_SPEAKERMODE_QUAD: u32 = 4u32
+pub const FMOD_SPEAKERMODE_SURROUND: u32 = 5u32
+pub const FMOD_SPEAKERMODE_5POINT1: u32 = 6u32
+pub const FMOD_SPEAKERMODE_7POINT1: u32 = 7u32
+
+// FMOD_TIMEUNIT
+pub const FMOD_TIMEUNIT_MS: u32 = 0x0000_0001u32
+pub const FMOD_TIMEUNIT_PCM: u32 = 0x0000_0002u32
+pub const FMOD_TIMEUNIT_PCMBYTES: u32 = 0x0000_0004u32
+pub const FMOD_TIMEUNIT_RAWBYTES: u32 = 0x0000_0008u32
+
+// FMOD_OUTPUTTYPE
+pub const FMOD_OUTPUTTYPE_AUTODETECT: u32 = 0u32
+pub const FMOD_OUTPUTTYPE_UNKNOWN: u32 = 1u32
+pub const FMOD_OUTPUTTYPE_NOSOUND: u32 = 2u32
+pub const FMOD_OUTPUTTYPE_WAVWRITER: u32 = 3u32
+pub const FMOD_OUTPUTTYPE_NOSOUND_NRT: u32 = 4u32
+pub const FMOD_OUTPUTTYPE_WAVWRITER_NRT: u32 = 5u32
+pub const FMOD_OUTPUTTYPE_WASAPI: u32 = 6u32
+pub const FMOD_OUTPUTTYPE_COREAUDIO: u32 = 10u32
+
+// FMOD_STUDIO_LOADING_STATE
+pub const FMOD_STUDIO_LOADING_STATE_UNLOADING: u32 = 0u32
+pub const FMOD_STUDIO_LOADING_STATE_UNLOADED: u32 = 1u32
+pub const FMOD_STUDIO_LOADING_STATE_LOADING: u32 = 2u32
+pub const FMOD_STUDIO_LOADING_STATE_LOADED: u32 = 3u32
+pub const FMOD_STUDIO_LOADING_STATE_ERROR: u32 = 4u32
+
+// FMOD_STUDIO_PLAYBACK_STATE
+pub const FMOD_STUDIO_PLAYBACK_PLAYING: u32 = 0u32
+pub const FMOD_STUDIO_PLAYBACK_SUSTAINING: u32 = 1u32
+pub const FMOD_STUDIO_PLAYBACK_STOPPED: u32 = 2u32
+pub const FMOD_STUDIO_PLAYBACK_STARTING: u32 = 3u32
+pub const FMOD_STUDIO_PLAYBACK_STOPPING: u32 = 4u32
+
+// FMOD_STUDIO_STOP_MODE
+pub const FMOD_STUDIO_STOP_ALLOWFADEOUT: u32 = 0u32
+pub const FMOD_STUDIO_STOP_IMMEDIATE: u32 = 1u32
+
+// FMOD_STUDIO_LOAD_MEMORY_MODE
+pub const FMOD_STUDIO_LOAD_MEMORY: u32 = 0u32
+pub const FMOD_STUDIO_LOAD_MEMORY_POINT: u32 = 1u32
+
+// FMOD_STUDIO_LOAD_BANK_FLAGS
+pub const FMOD_STUDIO_LOAD_BANK_NORMAL: u32 = 0x0000_0000u32
+pub const FMOD_STUDIO_LOAD_BANK_NONBLOCKING: u32 = 0x0000_0001u32
+pub const FMOD_STUDIO_LOAD_BANK_DECOMPRESS_SAMPLES: u32 = 0x0000_0002u32
+pub const FMOD_STUDIO_LOAD_BANK_UNENCRYPTED: u32 = 0x0000_0004u32
+
+// FMOD_STUDIO_EVENT_PROPERTY
+pub const FMOD_STUDIO_EVENT_PROPERTY_CHANNELPRIORITY: u32 = 0u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_SCHEDULE_DELAY: u32 = 1u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_SCHEDULE_LOOKAHEAD: u32 = 2u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_MINIMUM_DISTANCE: u32 = 3u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_MAXIMUM_DISTANCE: u32 = 4u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_COOLDOWN: u32 = 5u32
+pub const FMOD_STUDIO_EVENT_PROPERTY_MAX: u32 = 6u32
+
+// FMOD_STUDIO_PARAMETER_TYPE
+pub const FMOD_STUDIO_PARAMETER_GAME_CONTROLLED: u32 = 0u32
+pub const FMOD_STUDIO_PARAMETER_AUTOMATIC_DISTANCE: u32 = 1u32
+
+// FMOD_STUDIO_PARAMETER_FLAGS
+pub const FMOD_STUDIO_PARAMETER_READONLY: u32 = 0x0000_0001u32
+pub const FMOD_STUDIO_PARAMETER_AUTOMATIC: u32 = 0x0000_0002u32
+pub const FMOD_STUDIO_PARAMETER_GLOBAL: u32 = 0x0000_0004u32
+pub const FMOD_STUDIO_PARAMETER_DISCRETE: u32 = 0x0000_0008u32
+pub const FMOD_STUDIO_PARAMETER_LABELED: u32 = 0x0000_0010u32
+
+// ---------------------------------------------------------------------------
+// OpenAL 1.1 constants used by the 28 companion exports
+// ---------------------------------------------------------------------------
+
+pub const AL_FALSE: u8 = 0u8
+pub const AL_TRUE: u8 = 1u8
+pub const AL_NONE: i32 = 0
+
+pub const AL_POSITION: i32 = 0x1004
+pub const AL_DIRECTION: i32 = 0x1005
+pub const AL_VELOCITY: i32 = 0x1006
+pub const AL_GAIN: i32 = 0x100A
+pub const AL_ORIENTATION: i32 = 0x100F
+
+pub const AL_FREQUENCY: i32 = 0x2001
+pub const AL_BITS: i32 = 0x2002
+pub const AL_CHANNELS: i32 = 0x2003
+pub const AL_SIZE: i32 = 0x2004
+
+pub const AL_NO_ERROR: i32 = 0
+pub const AL_INVALID_NAME: i32 = 0xA001
+pub const AL_INVALID_ENUM: i32 = 0xA002
+pub const AL_INVALID_VALUE: i32 = 0xA003
+pub const AL_INVALID_OPERATION: i32 = 0xA004
+pub const AL_OUT_OF_MEMORY: i32 = 0xA005
+
+pub const AL_DOPPLER_FACTOR: i32 = 0xC000
+pub const AL_DOPPLER_VELOCITY: i32 = 0xC001
+pub const AL_SPEED_OF_SOUND: i32 = 0xC003
+pub const AL_DISTANCE_MODEL: i32 = 0xD000
+
+pub const ALC_NO_ERROR: i32 = 0
+pub const ALC_INVALID_DEVICE: i32 = 0xA001
+pub const ALC_INVALID_CONTEXT: i32 = 0xA002
+pub const ALC_INVALID_ENUM: i32 = 0xA003
+pub const ALC_INVALID_VALUE: i32 = 0xA004
+
+// ---------------------------------------------------------------------------
+// ABI value types (all Copy structs strictly <= 64 bytes)
+// ---------------------------------------------------------------------------
+
+/// 3-component `f32` vector (`FMOD_VECTOR` / OpenAL 3-tuple, 12 bytes).
+@derive(Copy, Default, Show)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.length(v: Vec3) -> f32 {
+    let sq = v.dot(v)
+    if !std.f32.is_finite(sq) || sq <= 0.0f32 {
+        return 0.0f32
+    }
+    let len = std.f32.sqrt(sq)
+    if std.f32.is_finite(len) { len } else { 0.0f32 }
+}
+
+pub fn Vec3.normalize_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    let len = v.length()
+    if len <= 1.0e-6f32 {
+        return fallback
+    }
+    let out = Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+    if out.is_finite() { out } else { fallback }
+}
+
+/// OpenAL listener orientation `(at, up)` pair (24 bytes).
+@derive(Copy, Default, Show)
+pub struct AlOrientation {
+    pub at: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: -1.0f32 }
+    pub up: Vec3 = Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+}
+
+/// 16-byte `FMOD_GUID` (`data1: u32`, `data2: u16`, `data3: u16`, `data4: [u8; 8]`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FmodGuid {
+    pub data1: u32 = 0u32
+    pub data2: u16 = 0u16
+    pub data3: u16 = 0u16
+    pub data4: [u8; 8] = [0u8; 8]
+}
+
+pub fn FmodGuid.zero() -> FmodGuid {
+    FmodGuid.default()
+}
+
+pub fn FmodGuid.is_zero(g: FmodGuid) -> bool {
+    g == FmodGuid.zero()
+}
+
+pub fn FmodGuid.from_le_bytes(b: [u8; 16]) -> FmodGuid {
+    let d1 = b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+    let d2 = b[4].to_u16() | (b[5].to_u16() << 8u16)
+    let d3 = b[6].to_u16() | (b[7].to_u16() << 8u16)
+    FmodGuid {
+        data1: d1
+        data2: d2
+        data3: d3
+        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    }
+}
+
+pub fn FmodGuid.to_le_bytes(g: FmodGuid) -> [u8; 16] {
+    [
+        (g.data1 & 0xFFu32).to_u8(),
+        ((g.data1 >> 8u32) & 0xFFu32).to_u8(),
+        ((g.data1 >> 16u32) & 0xFFu32).to_u8(),
+        ((g.data1 >> 24u32) & 0xFFu32).to_u8(),
+        (g.data2 & 0xFFu16).to_u8(),
+        ((g.data2 >> 8u16) & 0xFFu16).to_u8(),
+        (g.data3 & 0xFFu16).to_u8(),
+        ((g.data3 >> 8u16) & 0xFFu16).to_u8(),
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    ]
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn parse_hex_u32(s: str, off: u64, digits: u64) -> Option<u32> {
+    if off + digits > s.len() { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..digits {
+        let .Some(d) = hex_nibble(s.byte(off + i)) else { return .None }
+        acc = (acc << 4u32) | d.to_u32()
+    }
+    .Some(acc)
+}
+
+/// Parse `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` into an `FmodGuid`.
+pub fn FmodGuid.parse_str(s: str) -> Option<FmodGuid> {
+    let t = s.trim()
+    if t.len() != 38u64 { return .None }
+    if t.byte(0u64) != '{' || t.byte(37u64) != '}' { return .None }
+    if t.byte(9u64) != '-' || t.byte(14u64) != '-' || t.byte(19u64) != '-' || t.byte(24u64) != '-' {
+        return .None
+    }
+    let .Some(d1) = parse_hex_u32(t, 1u64, 8u64) else { return .None }
+    let .Some(d2) = parse_hex_u32(t, 10u64, 4u64) else { return .None }
+    let .Some(d3) = parse_hex_u32(t, 15u64, 4u64) else { return .None }
+    let .Some(b0) = parse_hex_u32(t, 20u64, 2u64) else { return .None }
+    let .Some(b1) = parse_hex_u32(t, 22u64, 2u64) else { return .None }
+    let d4: [u8; 8] = [b0.to_u8(), b1.to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..6u64 {
+        let .Some(bv) = parse_hex_u32(t, 25u64 + i * 2u64, 2u64) else { return .None }
+        d4[2u64 + i] = bv.to_u8()
+    }
+    .Some(FmodGuid { data1: d1, data2: d2.to_u16(), data3: d3.to_u16(), data4: d4 })
+}
+
+/// 48-byte `FMOD_3D_ATTRIBUTES` (position, velocity, forward, up).
+@derive(Copy, Show)
+pub struct Fmod3DAttributes {
+    pub position: Vec3
+    pub velocity: Vec3
+    pub forward: Vec3
+    pub up: Vec3
+}
+
+pub fn Fmod3DAttributes.default_attrs() -> Fmod3DAttributes {
+    Fmod3DAttributes {
+        position: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        velocity: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        forward: Vec3.new(0.0f32, 0.0f32, 1.0f32)
+        up: Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+pub fn Fmod3DAttributes.is_finite(a: Fmod3DAttributes) -> bool {
+    a.position.is_finite() && a.velocity.is_finite() && a.forward.is_finite() && a.up.is_finite()
+}
+
+/// 8-byte `FMOD_STUDIO_PARAMETER_ID` passed by value in a single Win64 GPR.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FmodStudioParameterId {
+    pub data1: u32 = 0u32
+    pub data2: u32 = 0u32
+}
+
+pub fn FmodStudioParameterId.from_u64(raw: u64) -> FmodStudioParameterId {
+    FmodStudioParameterId {
+        data1: low_u32(raw)
+        data2: low_u32(raw >> 32u64)
+    }
+}
+
+pub fn FmodStudioParameterId.to_u64(id: FmodStudioParameterId) -> u64 {
+    id.data1.to_u64() | (id.data2.to_u64() << 32u64)
+}
+
+/// First 24 bytes of Win64 `FMOD_CREATESOUNDEXINFO`.
+@derive(Copy, Default, Eq, Show)
+pub struct FmodCreateSoundExInfoHeader {
+    pub cbsize: i32 = 0
+    pub length: u32 = 0u32
+    pub fileoffset: u32 = 0u32
+    pub numchannels: i32 = 0
+    pub defaultfrequency: i32 = 0
+    pub format: u32 = 0u32
+}
+
+/// Host audio output device descriptor returned by `FmodOpenAlExtHost.output_devices`.
+@derive(Default, Eq, Show)
+pub struct HostAudioDevice {
+    pub name: str = ""
+    pub uid: str = ""
+    pub rate: u32 = MIX_RATE
+    pub channels: u32 = MIX_CHANNELS
+}
+
+// ---------------------------------------------------------------------------
+// Uniform registration and Win64 dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` on invalid dispatch-range parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `win32_fmod_openal_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer, stack, and low-32-bit `XMM0..XMM3` arguments (56 bytes <= 64).
+///
+/// None of the 225 exports in `win32_fmod_openal_ext` take `f64` input
+/// parameters; all 23 floating-point inputs use single-precision `f32` in the
+/// low 32 bits of `XMM0..XMM3` (or `[rsp + 0x20 + k * 8]` for stack slot `4 + k`,
+/// specifically `v3` of `alBuffer3f`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+    pub xmm0_bits: u32 = 0u32
+    pub xmm1_bits: u32 = 0u32
+    pub xmm2_bits: u32 = 0u32
+    pub xmm3_bits: u32 = 0u32
+}
+
+/// Construct zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` for integer/pointer calls (`xmm0..xmm3` default to `0`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0_bits: 0u32, xmm1_bits: 0u32, xmm2_bits: 0u32, xmm3_bits: 0u32 }
+}
+
+/// Construct `Win64Args` from `HostCall` GPRs and low-64-bit `XMM0..XMM3` lanes.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: low_u32(xmm0)
+        xmm1_bits: low_u32(xmm1)
+        xmm2_bits: low_u32(xmm2)
+        xmm3_bits: low_u32(xmm3)
+    }
+}
+
+/// Construct `Win64Args` with explicit `f32` values for `XMM0..XMM3`.
+pub fn Win64Args.from_host_call_f32(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: f32,
+    xmm1: f32,
+    xmm2: f32,
+    xmm3: f32,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: std.f32.to_bits(xmm0)
+        xmm1_bits: std.f32.to_bits(xmm1)
+        xmm2_bits: std.f32.to_bits(xmm2)
+        xmm3_bits: std.f32.to_bits(xmm3)
+    }
+}
+
+/// Construct `Win64Args` from a `port_guest_mem.CallFrame` (`xmm` holds `q0..q3` `(lo, hi)`).
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        frame.gpr[0],
+        frame.gpr[1],
+        frame.gpr[2],
+        frame.gpr[3],
+        rsp,
+        frame.xmm[0],
+        frame.xmm[2],
+        frame.xmm[4],
+        frame.xmm[6],
+    )
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        ctx.xmm(0u64).low,
+        ctx.xmm(1u64).low,
+        ctx.xmm(2u64).low,
+        ctx.xmm(3u64).low,
+    )
+}
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0..=3` regs, `>= 4` stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+/// Read the low 32 bits of argument `index` as unsigned `u32`.
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of argument `index` as signed `i32`.
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+/// Read an `f32` argument at 0-based `index` (`xmm0..xmm3` for `0..=3`, stack for `>= 4`).
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits = match index {
+        0u64 => a.xmm0_bits
+        1u64 => a.xmm1_bits
+        2u64 => a.xmm2_bits
+        3u64 => a.xmm3_bits
+        _ => a.u32_arg(index)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 bytes).
+///
+/// Matches `port_runner`'s `finish_xmm_result(rax, xmm0, returns_xmm0)` helper:
+/// `alGetDouble` sets `returns_xmm0 = true` with its full 64-bit IEEE-754 `f64`
+/// bits in `xmm0` (`rax = 0`); all other 224 exports return in `rax` with
+/// `returns_xmm0 = false`.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn ret_void() -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_u8(v: u8) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn ret_f64(v: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, checked-arithmetic, rounding, and ASCII helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn f32_round_to_i32(v: f32) -> i32 {
+    if std.f32.is_nan(v) { return 0 }
+    std.f32.round(v).to_i32_sat()
+}
+
+pub fn f64_to_i32_sat(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0 }
+    v.to_i32_sat()
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn push_hex_u32_lower(mut out: std.bytes.Bytes, val: u32) {
+    if val == 0u32 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 8] = [0u8; 8]
+    let len: u64 = 0u64
+    let v = val
+    while v != 0u32 {
+        let nib = (v & 0xFu32).to_u8()
+        digits[len] = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        len += 1u64
+        v = v >> 4u32
+    }
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(digits[len])
+    }
+}
+
+pub fn fmt_param_uid(name: str, data1: u32, data2: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len() + 26u64)
+    b.push_str("param:")
+    b.push_str(name)
+    b.push_byte(':')
+    push_hex_u32_lower(mut b, data1)
+    b.push_byte(':')
+    push_hex_u32_lower(mut b, data2)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn fmt_handle_uid(prefix: str, handle: u64, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len() + 20u64)
+    b.push_str(prefix)
+    b.push_str("0x")
+    let hi = low_u32(handle >> 32u64)
+    let lo = low_u32(handle)
+    if hi != 0u32 {
+        push_hex_u32_lower(mut b, hi)
+        for i in 0u64..8u64 {
+            let shift = (7u64 - i).to_u32() * 4u32
+            let nib = ((lo >> shift) & 0xFu32).to_u8()
+            b.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+        }
+    } else {
+        push_hex_u32_lower(mut b, lo)
+    }
+    b.push_str(suffix)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn vec_u64_contains(xs: [u64], target: u64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+pub fn vec_u64_remove_all(xs: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        if x != target { out.push(x) }
+    }
+    out
+}
+
+pub fn vec_guid_contains(xs: [FmodGuid], target: FmodGuid) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}

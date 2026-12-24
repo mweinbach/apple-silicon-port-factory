@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/fmod/dsp.rs and crates/win32-rt/src/audio/format.rs.
+
+/// Pure-Blood PCM (8/16/24/32-bit, IEEE `f32`), RIFF/WAV (including
+/// `WAVE_FORMAT_EXTENSIBLE`), and FSB5 (PCM, IMA-ADPCM, FADPCM) decoders plus
+/// reference-counted `SampleBuf` storage helpers for FMOD Core and Studio.
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Slice little-endian readers
+// ---------------------------------------------------------------------------
+
+pub fn slice_u16_le(b: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add_u64(off, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(std.bytes.load_u16_le(b, off))
+}
+
+pub fn slice_u32_le(b: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add_u64(off, 4u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(std.bytes.load_u32_le(b, off))
+}
+
+pub fn slice_u64_le(b: [u8], off: u64) -> Option<u64> {
+    let .Some(end) = checked_add_u64(off, 8u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(std.bytes.load_u64_le(b, off))
+}
+
+pub fn slice_i32_le(b: [u8], off: u64) -> Option<i32> {
+    match slice_u32_le(b, off) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn slice_f32_le(b: [u8], off: u64) -> Option<f32> {
+    match slice_u32_le(b, off) {
+        .Some(v) => .Some(std.f32.from_bits(v))
+        .None => .None
+    }
+}
+
+pub fn slice_eq4(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    let .Some(end) = checked_add_u64(off, 4u64) else { return false }
+    if end > b.len() { return false }
+    b[off] == c0 && b[off + 1u64] == c1 && b[off + 2u64] == c2 && b[off + 3u64] == c3
+}
+
+pub fn slice_eq16(b: [u8], off: u64, expected: [u8; 16]) -> bool {
+    let .Some(end) = checked_add_u64(off, 16u64) else { return false }
+    if end > b.len() { return false }
+    for i in 0u64..16u64 {
+        if b[off + i] != expected[i] { return false }
+    }
+    true
+}
+
+pub fn slice_to_vec(b: [u8], start: u64, end: u64) -> Vec<u8> {
+    if end <= start || start >= b.len() { return [] }
+    let e = min_u64(end, b.len())
+    let n = e - start
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b[start + i])
+    }
+    out
+}
+
+pub fn cstr_lossy_from_slice(b: [u8], start: u64, limit: u64) -> str {
+    let e = min_u64(limit, b.len())
+    if start >= e { return "" }
+    let cur = start
+    while cur < e && b[cur] != 0u8 {
+        cur += 1u64
+    }
+    if cur == start { return "" }
+    let tmp = slice_to_vec(b, start, cur)
+    std.text.from_utf8_lossy(tmp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// PCM decoding (PCM8/16/24/32/FLOAT -> normalized interleaved f32)
+// ---------------------------------------------------------------------------
+
+pub fn format_bits_and_bytes(format: u32) -> Option<(u32, u64)> {
+    match format {
+        1u32 => .Some((8u32, 1u64))
+        2u32 => .Some((16u32, 2u64))
+        3u32 => .Some((24u32, 3u64))
+        4u32 => .Some((32u32, 4u64))
+        5u32 => .Some((32u32, 4u64))
+        _ => .None
+    }
+}
+
+priv fn sign_extend_u16(v: u16) -> i32 {
+    let x = v.to_u32()
+    if x >= 0x8000u32 { (x | 0xFFFF_0000u32).cast_signed() } else { x.cast_signed() }
+}
+
+pub fn decode_pcm_to_f32(raw: [u8], format: u32) -> Option<Vec<f32>> {
+    let .Some((_, bps)) = format_bits_and_bytes(format) else { return .None }
+    let count = raw.len() / bps
+    let out: Vec<f32> = Vec.with_capacity(count)
+    match format {
+        1u32 => {
+            for i in 0u64..count {
+                out.push((raw[i].to_f32() - 128.0f32) / 128.0f32)
+            }
+        }
+        2u32 => {
+            for i in 0u64..count {
+                let s = sign_extend_u16(std.bytes.load_u16_le(raw, i * 2u64))
+                out.push(s.to_f32() / 32_768.0f32)
+            }
+        }
+        3u32 => {
+            for i in 0u64..count {
+                let o = i * 3u64
+                let packed = (raw[o].to_u32() << 8u32)
+                    | (raw[o + 1u64].to_u32() << 16u32)
+                    | (raw[o + 2u64].to_u32() << 24u32)
+                let s = packed.cast_signed() >> 8
+                out.push(s.to_f32() / 8_388_608.0f32)
+            }
+        }
+        4u32 => {
+            for i in 0u64..count {
+                let s = std.bytes.load_u32_le(raw, i * 4u64).cast_signed()
+                out.push(s.to_f32() / 2_147_483_648.0f32)
+            }
+        }
+        5u32 => {
+            for i in 0u64..count {
+                let v = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))
+                out.push(if std.f32.is_finite(v) { v } else { 0.0f32 })
+            }
+        }
+        _ => return .None
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RIFF/WAV parser
+// ---------------------------------------------------------------------------
+
+pub struct DecodedWav {
+    pub format: u32
+    pub channels: u32
+    pub sample_rate: u32
+    pub bits_per_sample: u32
+    pub raw_pcm: Vec<u8>
+}
+
+priv const WAV_SUBTYPE_PCM: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+    0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+]
+
+priv const WAV_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+    0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+]
+
+pub fn parse_wav(bytes: [u8]) -> Result<DecodedWav, i32> {
+    if bytes.len() < 12u64
+        || !slice_eq4(bytes, 0u64, 'R', 'I', 'F', 'F')
+        || !slice_eq4(bytes, 8u64, 'W', 'A', 'V', 'E')
+    {
+        return .Err(FMOD_ERR_FORMAT)
+    }
+
+    let has_fmt = false
+    let fmt_code: u32 = FMOD_SOUND_FORMAT_NONE
+    let fmt_channels: u32 = 0u32
+    let fmt_rate: u32 = 0u32
+    let fmt_bits: u32 = 0u32
+
+    let has_data = false
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let is_fmt = slice_eq4(bytes, pos, 'f', 'm', 't', ' ')
+        let is_data = slice_eq4(bytes, pos, 'd', 'a', 't', 'a')
+        let chunk_size = (slice_u32_le(bytes, pos + 4u64) ?? 0u32).to_u64()
+        pos += 8u64
+        let payload_end = min_u64(sat_add_u64(pos, chunk_size), bytes.len())
+        let payload_len = payload_end - pos
+
+        if is_fmt {
+            if payload_len < 16u64 { return .Err(FMOD_ERR_FORMAT) }
+            let .Some(af_raw) = slice_u16_le(bytes, pos) else { return .Err(FMOD_ERR_FORMAT) }
+            let .Some(ch_raw) = slice_u16_le(bytes, pos + 2u64) else { return .Err(FMOD_ERR_FORMAT) }
+            let .Some(sr) = slice_u32_le(bytes, pos + 4u64) else { return .Err(FMOD_ERR_FORMAT) }
+            let .Some(bits_raw) = slice_u16_le(bytes, pos + 14u64) else { return .Err(FMOD_ERR_FORMAT) }
+            let audio_format = af_raw
+            let channels = ch_raw.to_u32()
+            let bits = bits_raw.to_u32()
+
+            if audio_format == 0xFFFEu16 {
+                if payload_len < 40u64 { return .Err(FMOD_ERR_FORMAT) }
+                if slice_eq16(bytes, pos + 24u64, WAV_SUBTYPE_PCM) {
+                    audio_format = 1u16
+                } else if slice_eq16(bytes, pos + 24u64, WAV_SUBTYPE_IEEE_FLOAT) {
+                    audio_format = 3u16
+                } else {
+                    return .Err(FMOD_ERR_FORMAT)
+                }
+            }
+
+            let fmod_fmt = match (audio_format, bits) {
+                (1u16, 8u32) => FMOD_SOUND_FORMAT_PCM8
+                (1u16, 16u32) => FMOD_SOUND_FORMAT_PCM16
+                (1u16, 24u32) => FMOD_SOUND_FORMAT_PCM24
+                (1u16, 32u32) => FMOD_SOUND_FORMAT_PCM32
+                (3u16, 32u32) => FMOD_SOUND_FORMAT_PCMFLOAT
+                _ => return .Err(FMOD_ERR_FORMAT)
+            }
+            if channels == 0u32 || channels > 32u32 || sr == 0u32 {
+                return .Err(FMOD_ERR_FORMAT)
+            }
+            has_fmt = true
+            fmt_code = fmod_fmt
+            fmt_channels = channels
+            fmt_rate = sr
+            fmt_bits = bits
+        } else if is_data {
+            has_data = true
+            data_start = pos
+            data_end = payload_end
+        }
+
+        let padded = sat_add_u64(chunk_size, chunk_size & 1u64)
+        let .Some(next) = checked_add_u64(pos, padded) else { break }
+        if next > bytes.len() { break }
+        pos = next
+    }
+
+    if !has_fmt || !has_data { return .Err(FMOD_ERR_FORMAT) }
+    let .Some((_, bps)) = format_bits_and_bytes(fmt_code) else { return .Err(FMOD_ERR_FORMAT) }
+    let frame_bytes = fmt_channels.to_u64() * bps
+    if frame_bytes == 0u64 { return .Err(FMOD_ERR_FORMAT) }
+    let raw_len = data_end - data_start
+    let valid_len = (raw_len / frame_bytes) * frame_bytes
+    .Ok(DecodedWav {
+        format: fmt_code
+        channels: fmt_channels
+        sample_rate: fmt_rate
+        bits_per_sample: fmt_bits
+        raw_pcm: slice_to_vec(bytes, data_start, data_start + valid_len)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FSB5 parser & audio decoders (PCM8/16/24/32, Float, IMA-ADPCM, FADPCM)
+// ---------------------------------------------------------------------------
+
+pub const FSB5_MODE_PCM8: u32 = 1u32
+pub const FSB5_MODE_PCM16: u32 = 2u32
+pub const FSB5_MODE_PCM24: u32 = 3u32
+pub const FSB5_MODE_PCM32: u32 = 4u32
+pub const FSB5_MODE_PCMFLOAT: u32 = 5u32
+pub const FSB5_MODE_IMAADPCM: u32 = 7u32
+pub const FSB5_MODE_FADPCM: u32 = 16u32
+
+priv const FSB5_CHUNK_CHANNELS: u32 = 1u32
+priv const FSB5_CHUNK_FREQUENCY: u32 = 2u32
+priv const FSB5_CHUNK_LOOP: u32 = 3u32
+
+priv const FSB5_SAMPLE_RATES: [u32; 16] = [
+    4_000u32, 8_000u32, 11_000u32, 11_025u32, 16_000u32, 22_050u32, 24_000u32, 32_000u32,
+    44_100u32, 48_000u32, 96_000u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+]
+
+priv const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+priv const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+priv const FADPCM_COEFS: [[i32; 2]; 8] = [
+    [0, 0],
+    [60, 0],
+    [122, 60],
+    [115, 52],
+    [98, 55],
+    [0, 0],
+    [0, 0],
+    [0, 0],
+]
+
+/// Decoded audio sample metadata plus decoded interleaved `f32` PCM.
+pub struct DecodedSampleData {
+    pub name: str
+    pub channels: u32
+    pub sample_rate: u32
+    pub num_frames: u64
+    pub loop_start: u64
+    pub loop_end: u64
+    pub has_loop: bool
+    pub samples: Vec<f32>
+    pub fmod_format: u32
+    pub bits_per_sample: u32
+    pub raw_pcm: Vec<u8>
+}
+
+/// Lightweight handle referencing an entry in `FmodSystem.sample_bufs`.
+pub struct SampleRef {
+    pub name: str
+    pub channels: u32
+    pub sample_rate: u32
+    pub num_frames: u64
+    pub loop_start: u64
+    pub loop_end: u64
+    pub has_loop: bool
+    pub buf_id: u32
+    pub fmod_format: u32
+    pub bits_per_sample: u32
+    pub raw_pcm: Vec<u8>
+}
+
+/// Reference-counted decoded interleaved `f32` PCM buffer inside `FmodSystem`.
+pub struct SampleBuf {
+    pub refs: u32
+    pub data: Vec<f32>
+}
+
+pub struct ParsedFsb5 {
+    pub total_bytes: u64
+    pub samples: Vec<DecodedSampleData>
+}
+
+priv fn decode_ima_nibble(nibble: u8, mut predictor: i32, mut step_index: i32) -> f32 {
+    let idx = clamp_i32(step_index, 0, 88).cast_unsigned().to_u64()
+    let step = IMA_STEP_TABLE[idx]
+    let diff = step >> 3
+    if (nibble & 1u8) != 0u8 { diff += step >> 2 }
+    if (nibble & 2u8) != 0u8 { diff += step >> 1 }
+    if (nibble & 4u8) != 0u8 { diff += step }
+    if (nibble & 8u8) != 0u8 {
+        predictor -= diff
+    } else {
+        predictor += diff
+    }
+    predictor = clamp_i32(predictor, -32_768, 32_767)
+    step_index = clamp_i32(step_index + IMA_INDEX_TABLE[(nibble & 0x0Fu8).to_u64()], 0, 88)
+    predictor.to_f32() / 32_768.0f32
+}
+
+/// Decode FMOD FSB5 IMA-ADPCM (`36 * channels` bytes per 64-frame block).
+pub fn decode_fsb5_ima_adpcm(
+    bytes: [u8],
+    data_start: u64,
+    data_end: u64,
+    channels: u64,
+    num_frames: u64,
+) -> Vec<f32> {
+    if channels == 0u64 || num_frames == 0u64 || data_end <= data_start { return [] }
+    let data_len = data_end - data_start
+    let block_bytes = 36u64 * channels
+    let total_blocks = data_len / block_bytes
+    let target_samples = min_u64(sat_mul_u64(num_frames, channels), sat_mul_u64(total_blocks * 64u64, channels))
+    let out: Vec<f32> = Vec.with_capacity(target_samples)
+    let predictors: Vec<i32> = Vec.filled(channels, 0)
+    let step_indices: Vec<i32> = Vec.filled(channels, 0)
+    let sub_buf: Vec<f32> = Vec.filled(8u64 * channels, 0.0f32)
+
+    for b in 0u64..total_blocks {
+        let blk = data_start + b * block_bytes
+        for c in 0u64..channels {
+            let hdr = blk + c * 4u64
+            predictors[c] = sign_extend_u16(std.bytes.load_u16_le(bytes, hdr))
+            step_indices[c] = clamp_i32(bytes[hdr + 2u64].to_u32().cast_signed(), 0, 88)
+        }
+        let data_off = blk + 4u64 * channels
+        for _sub in 0u64..8u64 {
+            for c in 0u64..channels {
+                let pred = predictors[c]
+                let sidx = step_indices[c]
+                for byte_idx in 0u64..4u64 {
+                    let byte = bytes[data_off + byte_idx]
+                    let s0 = decode_ima_nibble(byte & 0x0Fu8, mut pred, mut sidx)
+                    let s1 = decode_ima_nibble((byte >> 4u8) & 0x0Fu8, mut pred, mut sidx)
+                    sub_buf[(byte_idx * 2u64) * channels + c] = s0
+                    sub_buf[(byte_idx * 2u64 + 1u64) * channels + c] = s1
+                }
+                predictors[c] = pred
+                step_indices[c] = sidx
+                data_off += 4u64
+            }
+            for f in 0u64..8u64 {
+                if out.len() >= target_samples { return out }
+                let row = f * channels
+                for c in 0u64..channels {
+                    out.push(sub_buf[row + c])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode FMOD FADPCM (4-bit ADPCM, `140 * channels` bytes per 256-frame block).
+pub fn decode_fsb5_fadpcm(
+    bytes: [u8],
+    data_start: u64,
+    data_end: u64,
+    channels: u64,
+    num_frames: u64,
+) -> Vec<f32> {
+    if channels == 0u64 || num_frames == 0u64 || data_end <= data_start { return [] }
+    let frame_bytes: u64 = 140u64
+    let frame_samples: u64 = 256u64
+    let data_len = data_end - data_start
+    let block_bytes = frame_bytes * channels
+    let total_blocks = data_len / block_bytes
+    let target_samples = min_u64(sat_mul_u64(num_frames, channels), sat_mul_u64(total_blocks * frame_samples, channels))
+    let out: Vec<f32> = Vec.with_capacity(target_samples)
+    let ch_decoded: Vec<f32> = Vec.filled(frame_samples * channels, 0.0f32)
+
+    for b in 0u64..total_blocks {
+        let blk = data_start + b * block_bytes
+        for c in 0u64..channels {
+            let fb = blk + c * frame_bytes
+            let coefs = std.bytes.load_u32_le(bytes, fb)
+            let shifts = std.bytes.load_u32_le(bytes, fb + 4u64)
+            let hist1 = sign_extend_u16(std.bytes.load_u16_le(bytes, fb + 8u64))
+            let hist2 = sign_extend_u16(std.bytes.load_u16_le(bytes, fb + 10u64))
+
+            let sample_idx: u64 = 0u64
+            for sec in 0u64..8u64 {
+                let sh4 = sec.to_u32() * 4u32
+                let coef_idx = ((coefs >> sh4) & 0x07u32).to_u64()
+                let raw_shift = (shifts >> sh4) & 0x0Fu32
+                let shift = if raw_shift >= 22u32 { 0u32 } else { 22u32 - raw_shift }
+                let coef1 = FADPCM_COEFS[coef_idx][0]
+                let coef2 = FADPCM_COEFS[coef_idx][1]
+
+                for w in 0u64..4u64 {
+                    let nibbles = std.bytes.load_u32_le(bytes, fb + 12u64 + sec * 16u64 + w * 4u64)
+                    for k in 0u64..8u64 {
+                        let nib = (nibbles >> (k.to_u32() * 4u32)) & 0x0Fu32
+                        let residual = (nib << 28u32).cast_signed() >> shift.cast_signed()
+                        let s = clamp_i32((residual - hist2 * coef2 + hist1 * coef1 + 32) >> 6, -32_768, 32_767)
+                        hist2 = hist1
+                        hist1 = s
+                        ch_decoded[sample_idx * channels + c] = s.to_f32() / 32_768.0f32
+                        sample_idx += 1u64
+                    }
+                }
+            }
+        }
+        let rem_frames = sat_sub_u64(target_samples / channels, out.len() / channels)
+        let take_frames = min_u64(rem_frames, frame_samples)
+        let take_samples = take_frames * channels
+        for i in 0u64..take_samples {
+            out.push(ch_decoded[i])
+        }
+        if out.len() >= target_samples { break }
+    }
+    out
+}
+
+priv fn f32_samples_to_le_bytes(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 4u64)
+    for s in samples {
+        out.push_u32_le(std.f32.to_bits(s))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct RawFsbSampleMeta {
+    channels: u32
+    sample_rate: u32
+    data_offset: u64
+    num_frames: u64
+    loop_start: u64
+    loop_end: u64
+    has_loop: bool
+}
+
+pub fn parse_fsb5(bytes: [u8]) -> Result<ParsedFsb5, i32> {
+    if bytes.len() < 28u64 || !slice_eq4(bytes, 0u64, 'F', 'S', 'B', '5') {
+        return .Err(FMOD_ERR_FORMAT)
+    }
+    let .Some(version) = slice_u32_le(bytes, 4u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let header_size: u64 = match version {
+        0u32 => 64u64
+        1u32 => 60u64
+        _ => return .Err(FMOD_ERR_FORMAT)
+    }
+    if bytes.len() < header_size { return .Err(FMOD_ERR_FORMAT) }
+
+    let .Some(ns_raw) = slice_u32_le(bytes, 8u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let .Some(sh_raw) = slice_u32_le(bytes, 12u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let .Some(nt_raw) = slice_u32_le(bytes, 16u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let .Some(ds_raw) = slice_u32_le(bytes, 20u64) else { return .Err(FMOD_ERR_FORMAT) }
+    let .Some(mode) = slice_u32_le(bytes, 24u64) else { return .Err(FMOD_ERR_FORMAT) }
+
+    let num_samples = ns_raw.to_u64()
+    let sample_headers_size = sh_raw.to_u64()
+    let name_table_size = nt_raw.to_u64()
+    let data_size = ds_raw.to_u64()
+
+    let sh_start = header_size
+    let .Some(sh_end) = checked_add_u64(sh_start, sample_headers_size) else { return .Err(FMOD_ERR_FORMAT) }
+    let nt_start = sh_end
+    let .Some(nt_end) = checked_add_u64(nt_start, name_table_size) else { return .Err(FMOD_ERR_FORMAT) }
+    let data_start = nt_end
+    let .Some(data_end) = checked_add_u64(data_start, data_size) else { return .Err(FMOD_ERR_FORMAT) }
+    if data_end > bytes.len() { return .Err(FMOD_ERR_FORMAT) }
+    let .Some(min_sh) = checked_mul_u64(num_samples, 8u64) else { return .Err(FMOD_ERR_FORMAT) }
+    if min_sh > sample_headers_size { return .Err(FMOD_ERR_FORMAT) }
+
+    let sh_pos = sh_start
+    let metas: Vec<RawFsbSampleMeta> = Vec.with_capacity(min_u64(num_samples, 4096u64))
+
+    for _ in 0u64..num_samples {
+        let .Some(raw) = slice_u64_le(bytes, sh_pos) else { return .Err(FMOD_ERR_FORMAT) }
+        sh_pos += 8u64
+        if sh_pos > sh_end { return .Err(FMOD_ERR_FORMAT) }
+
+        let more_chunks = (raw & 1u64) != 0u64
+        let freq_idx = (raw >> 1u64) & 0x0Fu64
+        let ch_bits = (raw >> 5u64) & 0x03u64
+        let .Some(data_offset) = checked_mul_u64((raw >> 7u64) & 0x07FF_FFFFu64, 16u64) else {
+            return .Err(FMOD_ERR_FORMAT)
+        }
+        let num_frames = (raw >> 34u64) & 0x3FFF_FFFFu64
+
+        let sample_rate = FSB5_SAMPLE_RATES[freq_idx]
+        let channels: u32 = match ch_bits {
+            0u64 => 1u32
+            1u64 => 2u32
+            2u64 => 6u32
+            _ => 8u32
+        }
+        let loop_start: u64 = 0u64
+        let loop_end: u64 = num_frames
+        let has_loop = false
+
+        while more_chunks {
+            if sh_pos + 4u64 > sh_end { return .Err(FMOD_ERR_FORMAT) }
+            let .Some(chdr) = slice_u32_le(bytes, sh_pos) else { return .Err(FMOD_ERR_FORMAT) }
+            sh_pos += 4u64
+            more_chunks = (chdr & 1u32) != 0u32
+            let csize = ((chdr >> 1u32) & 0x00FF_FFFFu32).to_u64()
+            let ctype = (chdr >> 25u32) & 0x7Fu32
+            let .Some(cend) = checked_add_u64(sh_pos, csize) else { return .Err(FMOD_ERR_FORMAT) }
+            if cend > sh_end { return .Err(FMOD_ERR_FORMAT) }
+            if ctype == FSB5_CHUNK_CHANNELS && csize >= 1u64 {
+                channels = bytes[sh_pos].to_u32()
+            } else if ctype == FSB5_CHUNK_FREQUENCY && csize >= 4u64 {
+                sample_rate = slice_u32_le(bytes, sh_pos) ?? sample_rate
+            } else if ctype == FSB5_CHUNK_LOOP && csize >= 8u64 {
+                loop_start = (slice_u32_le(bytes, sh_pos) ?? 0u32).to_u64()
+                loop_end = (slice_u32_le(bytes, sh_pos + 4u64) ?? 0u32).to_u64()
+                has_loop = true
+            }
+            sh_pos = cend
+        }
+
+        if channels == 0u32 || channels > 32u32 || sample_rate == 0u32 || data_offset > data_size {
+            return .Err(FMOD_ERR_FORMAT)
+        }
+        metas.push(RawFsbSampleMeta { channels, sample_rate, data_offset, num_frames, loop_start, loop_end, has_loop })
+    }
+
+    let names: Vec<str> = Vec.with_capacity(num_samples)
+    if name_table_size > 0u64 {
+        let .Some(table_bytes) = checked_mul_u64(num_samples, 4u64) else { return .Err(FMOD_ERR_FORMAT) }
+        if table_bytes > name_table_size { return .Err(FMOD_ERR_FORMAT) }
+        for i in 0u64..num_samples {
+            let off = (slice_u32_le(bytes, nt_start + i * 4u64) ?? std.u32.MAX).to_u64()
+            if off < name_table_size {
+                names.push(cstr_lossy_from_slice(bytes, nt_start + off, nt_end))
+            } else {
+                names.push("")
+            }
+        }
+    } else {
+        for _ in 0u64..num_samples {
+            names.push("")
+        }
+    }
+
+    let decoded_samples: Vec<DecodedSampleData> = Vec.with_capacity(num_samples)
+    for i in 0u64..num_samples {
+        let meta = metas[i]
+        let start = meta.data_offset
+        let end = if i + 1u64 < num_samples && metas[i + 1u64].data_offset >= start {
+            metas[i + 1u64].data_offset
+        } else {
+            data_size
+        }
+        if end > data_size || end < start { return .Err(FMOD_ERR_FORMAT) }
+        let ch = meta.channels.to_u64()
+        let abs_start = data_start + start
+        let abs_end = data_start + end
+
+        let fmod_format: u32 = FMOD_SOUND_FORMAT_PCMFLOAT
+        let bits_per_sample: u32 = 32u32
+        let decoded_f32: Vec<f32> = []
+        let raw_pcm: Vec<u8> = []
+
+        if mode == FSB5_MODE_PCM8
+            || mode == FSB5_MODE_PCM16
+            || mode == FSB5_MODE_PCM24
+            || mode == FSB5_MODE_PCM32
+            || mode == FSB5_MODE_PCMFLOAT
+        {
+            let .Some((bits, bps)) = format_bits_and_bytes(mode) else { return .Err(FMOD_ERR_FORMAT) }
+            let expected_bytes = sat_mul_u64(sat_mul_u64(meta.num_frames, ch), bps)
+            let frame_bytes = ch * bps
+            let usable = (min_u64(abs_end - abs_start, expected_bytes) / frame_bytes) * frame_bytes
+            let pcm_vec = slice_to_vec(bytes, abs_start, abs_start + usable)
+            let .Some(dec) = decode_pcm_to_f32(pcm_vec.view_of(), mode) else { return .Err(FMOD_ERR_FORMAT) }
+            fmod_format = mode
+            bits_per_sample = bits
+            decoded_f32 = move dec
+            raw_pcm = move pcm_vec
+        } else if mode == FSB5_MODE_IMAADPCM {
+            let dec = decode_fsb5_ima_adpcm(bytes, abs_start, abs_end, ch, meta.num_frames)
+            raw_pcm = f32_samples_to_le_bytes(dec.view_of())
+            decoded_f32 = move dec
+        } else if mode == FSB5_MODE_FADPCM {
+            let dec = decode_fsb5_fadpcm(bytes, abs_start, abs_end, ch, meta.num_frames)
+            raw_pcm = f32_samples_to_le_bytes(dec.view_of())
+            decoded_f32 = move dec
+        } else {
+            return .Err(FMOD_ERR_FORMAT)
+        }
+
+        let actual_frames = decoded_f32.len() / ch
+        let has_loop = false
+        let loop_start: u64 = 0u64
+        let loop_end: u64 = actual_frames
+        if meta.has_loop && actual_frames > 0u64 {
+            let ls = min_u64(meta.loop_start, actual_frames)
+            let le = min_u64(sat_add_u64(meta.loop_end, 1u64), actual_frames)
+            if le > ls {
+                has_loop = true
+                loop_start = ls
+                loop_end = le
+            }
+        }
+        decoded_samples.push(DecodedSampleData {
+            name: names[i].clone()
+            channels: meta.channels
+            sample_rate: meta.sample_rate
+            num_frames: actual_frames
+            loop_start
+            loop_end
+            has_loop
+            samples: move decoded_f32
+            fmod_format
+            bits_per_sample
+            raw_pcm: move raw_pcm
+        })
+    }
+
+    .Ok(ParsedFsb5 { total_bytes: data_end, samples: move decoded_samples })
+}
+
+// ---------------------------------------------------------------------------
+// Reference-counted sample-buffer table helpers (per `FmodSystem`)
+// ---------------------------------------------------------------------------
+
+pub fn sample_buf_insert(mut sys: FmodSystem, move data: Vec<f32>) -> u32 {
+    if data.is_empty() { return 0u32 }
+    let id = sys.next_buf_id
+    sys.next_buf_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    sys.sample_bufs.insert(id, SampleBuf { refs: 1u32, data: move data })
+    id
+}
+
+pub fn sample_buf_retain(mut sys: FmodSystem, buf_id: u32) {
+    if buf_id == 0u32 { return }
+    if sys.sample_bufs.remove(buf_id) is .Some(entry) {
+        if entry.refs < std.u32.MAX {
+            entry.refs += 1u32
+        }
+        sys.sample_bufs.insert(buf_id, move entry)
+    }
+}
+
+pub fn sample_buf_release(mut sys: FmodSystem, buf_id: u32) {
+    if buf_id == 0u32 { return }
+    if sys.sample_bufs.remove(buf_id) is .Some(entry) {
+        if entry.refs > 1u32 {
+            entry.refs -= 1u32
+            sys.sample_bufs.insert(buf_id, move entry)
+        }
+    }
+}
+
+pub fn clone_sample_ref(mut sys: FmodSystem, s: SampleRef) -> SampleRef {
+    sample_buf_retain(mut sys, s.buf_id)
+    SampleRef {
+        name: s.name.clone()
+        channels: s.channels
+        sample_rate: s.sample_rate
+        num_frames: s.num_frames
+        loop_start: s.loop_start
+        loop_end: s.loop_end
+        has_loop: s.has_loop
+        buf_id: s.buf_id
+        fmod_format: s.fmod_format
+        bits_per_sample: s.bits_per_sample
+        raw_pcm: slice_to_vec(s.raw_pcm.view_of(), 0u64, s.raw_pcm.len())
+    }
+}
+
+pub fn store_decoded_sample(mut sys: FmodSystem, move d: DecodedSampleData) -> SampleRef {
+    let buf_id = sample_buf_insert(mut sys, move d.samples)
+    SampleRef {
+        name: move d.name
+        channels: d.channels
+        sample_rate: d.sample_rate
+        num_frames: d.num_frames
+        loop_start: d.loop_start
+        loop_end: d.loop_end
+        has_loop: d.has_loop
+        buf_id
+        fmod_format: d.fmod_format
+        bits_per_sample: d.bits_per_sample
+        raw_pcm: move d.raw_pcm
+    }
+}

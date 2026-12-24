@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/openal32.rs and crates/win32-rt/src/misc/openal32/state.rs.
+
+/// The 28 companion `openal32.dll` exports extending `win32_dsound` (`60` -> `88`,
+/// zero overlap), delegated to the sibling `win32_dsound` OpenAL 1.1 runtime via
+/// the fail-closed `FmodOpenAlExtHost` service (keeping `win32_fmod_openal_ext`
+/// a strict leaf package).
+namespace win32_fmod_openal_ext
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn al_buffer_set_invalid(buffer: u32, _param: i32, ptr_null: bool) needs { FmodOpenAlExtHost } {
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if buffer == 0u32 || !FmodOpenAlExtHost.al_is_buffer(buffer) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_NAME)
+        return
+    }
+    if ptr_null {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    FmodOpenAlExtHost.al_set_error(AL_INVALID_ENUM)
+}
+
+priv fn al_query_global_f64(st: FmodOpenAlExtState, param: i32) -> Result<f64, i32> needs { FmodOpenAlExtHost } {
+    let ctx = FmodOpenAlExtHost.al_current_context()
+    if ctx == 0u64 { return .Err(AL_INVALID_OPERATION) }
+    if param == AL_DOPPLER_VELOCITY {
+        if st.al_doppler_velocity.get_cloned(ctx) is .Some(v) {
+            return .Ok(v.to_f64())
+        }
+        return match FmodOpenAlExtHost.al_get_global_f64(param) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Ok(1.0f64)
+        }
+    }
+    if param == AL_DOPPLER_FACTOR || param == AL_SPEED_OF_SOUND || param == AL_DISTANCE_MODEL {
+        return FmodOpenAlExtHost.al_get_global_f64(param)
+    }
+    .Err(AL_INVALID_ENUM)
+}
+
+priv fn al_rd_i32_at(base: u64, index: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = checked_add_u64(base, index * 4u64) else { return .None }
+    guest_rd_i32(addr)
+}
+
+priv fn al_wr_i32_at(base: u64, index: u64, val: i32) needs { port_guest_mem.GuestMemSys } {
+    if checked_add_u64(base, index * 4u64) is .Some(addr) {
+        let _ = guest_wr_i32(addr, val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer API (11 exports)
+// ---------------------------------------------------------------------------
+
+pub fn oal_buffer_f(buffer: u32, param: i32, _value: f32) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, false)
+}
+
+pub fn oal_buffer_3f(buffer: u32, param: i32, _v1: f32, _v2: f32, _v3: f32) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, false)
+}
+
+pub fn oal_buffer_fv(buffer: u32, param: i32, values_va: u64) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, values_va == 0u64)
+}
+
+pub fn oal_buffer_i(buffer: u32, param: i32, _value: i32) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, false)
+}
+
+pub fn oal_buffer_3i(buffer: u32, param: i32, _v1: i32, _v2: i32, _v3: i32) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, false)
+}
+
+pub fn oal_buffer_iv(buffer: u32, param: i32, values_va: u64) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, values_va == 0u64)
+}
+
+pub fn oal_get_buffer_f(buffer: u32, param: i32, value_out: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if value_out == 0u64 || !guest_span_ok(value_out, 4u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if buffer == 0u32 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_NAME)
+        return
+    }
+    match FmodOpenAlExtHost.al_get_buffer_i(buffer, param) {
+        .Ok(v) => { let _ = guest_wr_f32(value_out, v.to_f32()) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_buffer_fv(buffer: u32, param: i32, values_out: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    oal_get_buffer_f(buffer, param, values_out)
+}
+
+pub fn oal_get_buffer_3f(buffer: u32, param: i32, v1: u64, v2: u64, v3: u64) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, v1 == 0u64 || v2 == 0u64 || v3 == 0u64)
+}
+
+pub fn oal_get_buffer_3i(buffer: u32, param: i32, v1: u64, v2: u64, v3: u64) needs { FmodOpenAlExtHost } {
+    al_buffer_set_invalid(buffer, param, v1 == 0u64 || v2 == 0u64 || v3 == 0u64)
+}
+
+pub fn oal_get_buffer_iv(buffer: u32, param: i32, values_out: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if values_out == 0u64 || !guest_span_ok(values_out, 4u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if buffer == 0u32 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_NAME)
+        return
+    }
+    match FmodOpenAlExtHost.al_get_buffer_i(buffer, param) {
+        .Ok(v) => { let _ = guest_wr_i32(values_out, v) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source API (2 exports)
+// ---------------------------------------------------------------------------
+
+pub fn oal_source_3i(source: u32, param: i32, v1: i32, v2: i32, v3: i32) needs { FmodOpenAlExtHost } {
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    FmodOpenAlExtHost.al_source_set_3f(source, param, v1.to_f32(), v2.to_f32(), v3.to_f32())
+}
+
+pub fn oal_get_source_3i(
+    source: u32,
+    param: i32,
+    v1_out: u64,
+    v2_out: u64,
+    v3_out: u64,
+) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if v1_out == 0u64 || v2_out == 0u64 || v3_out == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    match FmodOpenAlExtHost.al_source_get_3f(source, param) {
+        .Ok(v) => {
+            let _ = guest_wr_i32(v1_out, f32_round_to_i32(v.x))
+            let _ = guest_wr_i32(v2_out, f32_round_to_i32(v.y))
+            let _ = guest_wr_i32(v3_out, f32_round_to_i32(v.z))
+        }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Listener API (6 exports)
+// ---------------------------------------------------------------------------
+
+pub fn oal_listener_i(param: i32, value: i32) needs { FmodOpenAlExtHost } {
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    FmodOpenAlExtHost.al_listener_set_f(param, value.to_f32())
+}
+
+pub fn oal_listener_3i(param: i32, v1: i32, v2: i32, v3: i32) needs { FmodOpenAlExtHost } {
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    FmodOpenAlExtHost.al_listener_set_3f(param, v1.to_f32(), v2.to_f32(), v3.to_f32())
+}
+
+pub fn oal_listener_iv(param: i32, values_va: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if values_va == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if param == AL_POSITION || param == AL_VELOCITY {
+        let .Some(x) = al_rd_i32_at(values_va, 0u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(y) = al_rd_i32_at(values_va, 1u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(z) = al_rd_i32_at(values_va, 2u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        FmodOpenAlExtHost.al_listener_set_3f(param, x.to_f32(), y.to_f32(), z.to_f32())
+    } else if param == AL_ORIENTATION {
+        let .Some(ax) = al_rd_i32_at(values_va, 0u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(ay) = al_rd_i32_at(values_va, 1u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(az) = al_rd_i32_at(values_va, 2u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(ux) = al_rd_i32_at(values_va, 3u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(uy) = al_rd_i32_at(values_va, 4u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        let .Some(uz) = al_rd_i32_at(values_va, 5u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        FmodOpenAlExtHost.al_listener_set_orientation(
+            Vec3.new(ax.to_f32(), ay.to_f32(), az.to_f32()),
+            Vec3.new(ux.to_f32(), uy.to_f32(), uz.to_f32()),
+        )
+    } else {
+        let .Some(v) = al_rd_i32_at(values_va, 0u64) else { FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE); return }
+        FmodOpenAlExtHost.al_listener_set_f(param, v.to_f32())
+    }
+}
+
+pub fn oal_get_listener_i(param: i32, value_out: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if value_out == 0u64 || !guest_span_ok(value_out, 4u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if param != AL_GAIN {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_ENUM)
+        return
+    }
+    match FmodOpenAlExtHost.al_listener_get_f(AL_GAIN) {
+        .Ok(g) => { let _ = guest_wr_i32(value_out, f32_round_to_i32(g)) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_listener_3i(
+    param: i32,
+    v1_out: u64,
+    v2_out: u64,
+    v3_out: u64,
+) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if v1_out == 0u64 || v2_out == 0u64 || v3_out == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if param != AL_POSITION && param != AL_VELOCITY {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_ENUM)
+        return
+    }
+    match FmodOpenAlExtHost.al_listener_get_3f(param) {
+        .Ok(v) => {
+            let _ = guest_wr_i32(v1_out, f32_round_to_i32(v.x))
+            let _ = guest_wr_i32(v2_out, f32_round_to_i32(v.y))
+            let _ = guest_wr_i32(v3_out, f32_round_to_i32(v.z))
+        }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_listener_iv(param: i32, values_out: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if values_out == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_current_context() == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if param == AL_GAIN {
+        match FmodOpenAlExtHost.al_listener_get_f(AL_GAIN) {
+            .Ok(g) => { let _ = guest_wr_i32(values_out, f32_round_to_i32(g)) }
+            .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+        }
+    } else if param == AL_POSITION || param == AL_VELOCITY {
+        match FmodOpenAlExtHost.al_listener_get_3f(param) {
+            .Ok(v) => {
+                al_wr_i32_at(values_out, 0u64, f32_round_to_i32(v.x))
+                al_wr_i32_at(values_out, 1u64, f32_round_to_i32(v.y))
+                al_wr_i32_at(values_out, 2u64, f32_round_to_i32(v.z))
+            }
+            .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+        }
+    } else if param == AL_ORIENTATION {
+        match FmodOpenAlExtHost.al_listener_get_orientation() {
+            .Ok(o) => {
+                al_wr_i32_at(values_out, 0u64, f32_round_to_i32(o.at.x))
+                al_wr_i32_at(values_out, 1u64, f32_round_to_i32(o.at.y))
+                al_wr_i32_at(values_out, 2u64, f32_round_to_i32(o.at.z))
+                al_wr_i32_at(values_out, 3u64, f32_round_to_i32(o.up.x))
+                al_wr_i32_at(values_out, 4u64, f32_round_to_i32(o.up.y))
+                al_wr_i32_at(values_out, 5u64, f32_round_to_i32(o.up.z))
+            }
+            .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+        }
+    } else {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_ENUM)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global state & proc lookup (9 exports)
+// ---------------------------------------------------------------------------
+
+pub fn oal_doppler_velocity(mut st: FmodOpenAlExtState, value: f32) needs { FmodOpenAlExtHost } {
+    let ctx = FmodOpenAlExtHost.al_current_context()
+    if ctx == 0u64 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_OPERATION)
+        return
+    }
+    if !std.f32.is_finite(value) || value <= 0.0f32 {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    if FmodOpenAlExtHost.al_set_doppler_velocity(ctx, value) {
+        let _ = st.al_doppler_velocity.remove(ctx)
+    } else if !st.destroyed {
+        st.al_doppler_velocity.insert(ctx, value)
+    }
+}
+
+pub fn oal_get_boolean(st: FmodOpenAlExtState, param: i32) -> u8 needs { FmodOpenAlExtHost } {
+    match al_query_global_f64(st, param) {
+        .Ok(v) => if v != 0.0f64 { AL_TRUE } else { AL_FALSE }
+        .Err(e) => { FmodOpenAlExtHost.al_set_error(e); AL_FALSE }
+    }
+}
+
+pub fn oal_get_double(st: FmodOpenAlExtState, param: i32) -> f64 needs { FmodOpenAlExtHost } {
+    match al_query_global_f64(st, param) {
+        .Ok(v) => v
+        .Err(e) => { FmodOpenAlExtHost.al_set_error(e); 0.0f64 }
+    }
+}
+
+pub fn oal_get_boolean_v(st: FmodOpenAlExtState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if out_va == 0u64 || !guest_span_ok(out_va, 1u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    match al_query_global_f64(st, param) {
+        .Ok(v) => { let _ = guest_wr_u8(out_va, if v != 0.0f64 { AL_TRUE } else { AL_FALSE }) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_integer_v(st: FmodOpenAlExtState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if out_va == 0u64 || !guest_span_ok(out_va, 4u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    match al_query_global_f64(st, param) {
+        .Ok(v) => { let _ = guest_wr_i32(out_va, f64_to_i32_sat(v)) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_float_v(st: FmodOpenAlExtState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if out_va == 0u64 || !guest_span_ok(out_va, 4u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    match al_query_global_f64(st, param) {
+        .Ok(v) => { let _ = guest_wr_f32(out_va, v.to_f32()) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_double_v(st: FmodOpenAlExtState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    if out_va == 0u64 || !guest_span_ok(out_va, 8u64) {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return
+    }
+    match al_query_global_f64(st, param) {
+        .Ok(v) => { let _ = guest_wr_f64(out_va, v) }
+        .Err(e) => FmodOpenAlExtHost.al_set_error(e)
+    }
+}
+
+pub fn oal_get_proc_address(fname_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    let .Some(name) = guest_rd_cstr_opt(fname_va) else {
+        FmodOpenAlExtHost.al_set_error(AL_INVALID_VALUE)
+        return 0u64
+    }
+    FmodOpenAlExtHost.al_lookup_proc(name)
+}
+
+pub fn oalc_get_proc_address(device: u64, funcname_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, FmodOpenAlExtHost } {
+    let .Some(name) = guest_rd_cstr_opt(funcname_va) else {
+        FmodOpenAlExtHost.alc_set_error(device, ALC_INVALID_VALUE)
+        return 0u64
+    }
+    if device != 0u64 && !FmodOpenAlExtHost.al_is_valid_device(device) {
+        FmodOpenAlExtHost.alc_set_error(0u64, ALC_INVALID_DEVICE)
+        return 0u64
+    }
+    FmodOpenAlExtHost.al_lookup_proc(name)
+}
