@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ktmw32.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/ktmw32/ktmw32_main.c:
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `ktmw32.dll`: Win64 ABI entry points and dispatcher (41 `impl` exports:
+/// 8 `real` + 33 `partial`; 3 `stub` rows `PrivPropagationComplete`,
+/// `PrivPropagationFailed`, `PrivRegisterProtocolAddressInformation` excluded).
+namespace win32_t3_dev_stor_2
+
+priv const KTM_MAX_STR: u64 = 32_768u64
+
+priv fn ktm_finish(rc: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rc == ERROR_SUCCESS {
+        1u64
+    } else {
+        set_last_error(rc)
+        0u64
+    }
+}
+
+priv fn ktm_read_opt_clock(va: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { .None } else { guest_rd_i64(va) }
+}
+
+priv fn ktm_sa_inherit(sa_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if sa_va == 0u64 { return false }
+    (guest_rd_i32(sa_va + 16u64) ?? 0i32) != 0i32
+}
+
+priv fn ktm_create_transaction(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if a.rdx != 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    ktm_priv_create_transaction(
+        mut st, a.rcx, 0u64, low_u32(a.r8), low_u32(a.r9), a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64),
+    )
+}
+
+priv fn ktm_open_transaction(mut st: DevStor2State, uow_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if uow_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(uow) = read_guid(uow_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return INVALID_HANDLE_VALUE
+    }
+    let found: Option<u32> = .None
+    if st.ktm_uow_registry.lookup(uow) is .Some(tx_id) {
+        if st.ktm_txs.contains(tx_id) {
+            found = .Some(tx_id)
+        } else {
+            let _ = st.ktm_uow_registry.remove(uow)
+        }
+    }
+    let .Some(tx_id) = found else {
+        set_last_error(ERROR_TRANSACTION_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    ktm_retain_tx(mut st, tx_id)
+    match ktm_insert_handle(mut st, KTM_KIND_TX, tx_id, false) {
+        .Some(h) => h
+        .None => {
+            ktm_release_tx(mut st, tx_id)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+priv fn ktm_commit_tx(mut st: DevStor2State, h: u64, sync: bool) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if is_invalid_handle(h) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if ktm_lookup_handle(st, h, KTM_KIND_TX) is .Some(tx_id) {
+        return ktm_finish(ktm_initiate_commit(mut st, tx_id, sync))
+    }
+    let status = DevStor2Host.nt_commit_transaction(h, sync)
+    if status == STATUS_SUCCESS {
+        1u64
+    } else {
+        set_last_error(ntstatus_to_win32(status))
+        0u64
+    }
+}
+
+priv fn ktm_rollback_tx(mut st: DevStor2State, h: u64, sync: bool) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(tx_id) = ktm_lookup_handle(st, h, KTM_KIND_TX) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    ktm_finish(ktm_initiate_rollback(mut st, tx_id, sync))
+}
+
+priv fn ktm_get_tx_info(st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tx_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TX) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(tx) = st.ktm_txs.get_view(tx_id) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, tx.outcome) }
+    if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, tx.isolation_level) }
+    if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, tx.isolation_flags) }
+    let timeout_va = a.arg(4u64)
+    if timeout_va != 0u64 { let _ = guest_wr_u32(timeout_va, tx.timeout_ms) }
+    let buf_len = a.u32_arg(5u64)
+    let desc_va = a.arg(6u64)
+    if desc_va != 0u64 {
+        let w = win32_rt_base.utf8_to_utf16le_z(tx.description)
+        let needed = w.len().to_u32()
+        if buf_len < needed {
+            let max_chars = (buf_len / 2u32).to_u64()
+            if max_chars > 0u64 {
+                let src_chars = if w.len() >= 2u64 { (w.len() / 2u64) - 1u64 } else { 0u64 }
+                let copy_n = min_u64(max_chars - 1u64, src_chars)
+                if copy_n > 0u64 {
+                    let sub = w.slice(0u64, copy_n * 2u64)
+                    let _ = guest_write_slice(desc_va, sub.view_of())
+                }
+                let _ = guest_wr_u16(desc_va + copy_n * 2u64, 0u16)
+            }
+            set_last_error(ERROR_BUFFER_OVERFLOW)
+            return 0u64
+        }
+        let _ = guest_write_slice(desc_va, w.view_of())
+    }
+    1u64
+}
+
+priv fn ktm_set_tx_info(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tx_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TX) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let desc_va = a.arg(4u64)
+    let new_desc: Option<str> = if desc_va != 0u64 {
+        .Some(take_chars(read_wide_z_opt(desc_va, KTM_MAX_STR) ?? "", MAX_TRANSACTION_DESCRIPTION_LENGTH))
+    } else {
+        .None
+    }
+    let .Some(tx) = st.ktm_txs.remove(tx_id) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if tx.outcome != TRANSACTION_OUTCOME_UNDETERMINED {
+        let err = if tx.outcome == TRANSACTION_OUTCOME_COMMITTED {
+            ERROR_TRANSACTION_ALREADY_COMMITTED
+        } else {
+            ERROR_TRANSACTION_ALREADY_ABORTED
+        }
+        st.ktm_txs.insert(tx_id, move tx)
+        set_last_error(err)
+        return 0u64
+    }
+    tx.isolation_level = low_u32(a.rdx)
+    tx.isolation_flags = low_u32(a.r8)
+    let timeout = low_u32(a.r9)
+    if timeout != 0u32 { tx.timeout_ms = timeout }
+    if new_desc is .Some(d) { tx.description = d.clone() }
+    st.ktm_txs.insert(tx_id, move tx)
+    1u64
+}
+
+priv fn ktm_get_tx_id(st: DevStor2State, h: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(tx_id) = ktm_lookup_handle(st, h, KTM_KIND_TX) else {
+        set_last_error(ERROR_INVALID_HANDLE); return 0u64
+    }
+    let .Some(tx) = st.ktm_txs.get_view(tx_id) else {
+        set_last_error(ERROR_INVALID_HANDLE); return 0u64
+    }
+    let _ = write_guid(out, tx.uow)
+    1u64
+}
+
+priv fn ktm_op_create_tm(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let log_name: Option<str> = if a.rdx == 0u64 {
+        .None
+    } else {
+        .Some(read_wide_z_opt(a.rdx, KTM_MAX_STR) ?? "")
+    }
+    let inherit = ktm_sa_inherit(a.rcx)
+    match ktm_create_tm(mut st, move log_name, low_u32(a.r8), low_u32(a.r9)) {
+        .Ok(tm_id) => match ktm_insert_handle(mut st, KTM_KIND_TM, tm_id, inherit) {
+            .Some(h) => h
+            .None => {
+                ktm_release_tm(mut st, tm_id)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                INVALID_HANDLE_VALUE
+            }
+        }
+        .Err(e) => { set_last_error(e); INVALID_HANDLE_VALUE }
+    }
+}
+
+priv fn ktm_op_open_tm(mut st: DevStor2State, log_va: u64, open_opts: u32) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if log_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE }
+    let name = read_wide_z_opt(log_va, KTM_MAX_STR) ?? ""
+    match ktm_open_tm_by_log(mut st, name, open_opts) {
+        .Ok(tm_id) => match ktm_insert_handle(mut st, KTM_KIND_TM, tm_id, false) {
+            .Some(h) => h
+            .None => {
+                ktm_release_tm(mut st, tm_id)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                INVALID_HANDLE_VALUE
+            }
+        }
+        .Err(e) => { set_last_error(e); INVALID_HANDLE_VALUE }
+    }
+}
+
+priv fn ktm_op_open_tm_by_id(mut st: DevStor2State, id_va: u64, open_opts: u32) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if id_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE }
+    let .Some(gid) = read_guid(id_va) else { set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE }
+    match ktm_open_tm_by_id(mut st, gid, open_opts) {
+        .Ok(tm_id) => match ktm_insert_handle(mut st, KTM_KIND_TM, tm_id, false) {
+            .Some(h) => h
+            .None => {
+                ktm_release_tm(mut st, tm_id)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                INVALID_HANDLE_VALUE
+            }
+        }
+        .Err(e) => { set_last_error(e); INVALID_HANDLE_VALUE }
+    }
+}
+
+priv fn ktm_op_get_tm_id(st: DevStor2State, h: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(tm_id) = ktm_lookup_handle(st, h, KTM_KIND_TM) else { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+    let .Some(tm) = st.ktm_tms.get_view(tm_id) else { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+    let _ = write_guid(out, tm.id)
+    1u64
+}
+
+priv fn ktm_op_get_tm_clock(st: DevStor2State, h: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let .Some(tm_id) = ktm_lookup_handle(st, h, KTM_KIND_TM) else { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+    let _ = guest_wr_i64(out, ktm_tm_current_clock(st, tm_id))
+    1u64
+}
+
+priv fn ktm_op_create_rm(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if a.rdx == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE }
+    let .Some(tm_id) = ktm_lookup_handle(st, a.r9, KTM_KIND_TM) else {
+        set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE
+    }
+    let .Some(rm_guid) = read_guid(a.rdx) else { set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE }
+    let desc_va = a.arg(4u64)
+    let desc = if desc_va == 0u64 {
+        ""
+    } else {
+        take_chars(read_wide_z_opt(desc_va, KTM_MAX_STR) ?? "", MAX_RESOURCEMANAGER_DESCRIPTION_LENGTH)
+    }
+    let inherit = ktm_sa_inherit(a.rcx)
+    match ktm_create_rm(mut st, tm_id, rm_guid, low_u32(a.r8), move desc) {
+        .Ok(rm_id) => match ktm_insert_handle(mut st, KTM_KIND_RM, rm_id, inherit) {
+            .Some(h) => h
+            .None => {
+                ktm_release_rm(mut st, rm_id)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                INVALID_HANDLE_VALUE
+            }
+        }
+        .Err(e) => { set_last_error(e); INVALID_HANDLE_VALUE }
+    }
+}
+
+priv fn ktm_op_open_rm(mut st: DevStor2State, tm_h: u64, rm_guid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if rm_guid_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE }
+    let .Some(tm_id) = ktm_lookup_handle(st, tm_h, KTM_KIND_TM) else {
+        set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE
+    }
+    let .Some(gid) = read_guid(rm_guid_va) else { set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE }
+    let .Some(rm_id) = ktm_open_rm(mut st, tm_id, gid) else {
+        set_last_error(ERROR_RESOURCEMANAGER_NOT_FOUND); return INVALID_HANDLE_VALUE
+    }
+    match ktm_insert_handle(mut st, KTM_KIND_RM, rm_id, false) {
+        .Some(h) => h
+        .None => {
+            ktm_release_rm(mut st, rm_id)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+priv fn ktm_op_create_en(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(rm_id) = ktm_lookup_handle(st, a.rdx, KTM_KIND_RM) else {
+        set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE
+    }
+    let .Some(tx_id) = ktm_lookup_handle(st, a.r8, KTM_KIND_TX) else {
+        set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE
+    }
+    let inherit = ktm_sa_inherit(a.rcx)
+    match ktm_create_enlistment(mut st, rm_id, tx_id, low_u32(a.r9), a.u32_arg(4u64), a.arg(5u64)) {
+        .Ok(en_id) => match ktm_insert_handle(mut st, KTM_KIND_EN, en_id, inherit) {
+            .Some(h) => h
+            .None => {
+                ktm_release_en(mut st, en_id)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                INVALID_HANDLE_VALUE
+            }
+        }
+        .Err(e) => { set_last_error(e); INVALID_HANDLE_VALUE }
+    }
+}
+
+priv fn ktm_op_open_en(mut st: DevStor2State, rm_h: u64, en_guid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if en_guid_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE }
+    let .Some(rm_id) = ktm_lookup_handle(st, rm_h, KTM_KIND_RM) else {
+        set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE
+    }
+    let .Some(gid) = read_guid(en_guid_va) else { set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE }
+    let .Some(en_id) = ktm_open_enlistment(mut st, rm_id, gid) else {
+        set_last_error(ERROR_ENLISTMENT_NOT_FOUND); return INVALID_HANDLE_VALUE
+    }
+    match ktm_insert_handle(mut st, KTM_KIND_EN, en_id, false) {
+        .Some(h) => h
+        .None => {
+            ktm_release_en(mut st, en_id)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub fn dispatch_ktmw32(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    match local_id {
+        0u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_commit_complete(mut st, en_id, ktm_read_opt_clock(a.rdx)))
+        }
+        1u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_superior_phase(mut st, en_id, ktm_read_opt_clock(a.rdx), 2u32))
+        }
+        2u64 => ktm_commit_tx(mut st, a.rcx, true)
+        3u64 => ktm_commit_tx(mut st, a.rcx, false)
+        4u64 => ktm_op_create_en(mut st, a)
+        5u64 => ktm_op_create_rm(mut st, a)
+        6u64 => ktm_create_transaction(mut st, a)
+        7u64 => ktm_op_create_tm(mut st, a)
+        8u64 => ktm_op_get_tm_clock(st, a.rcx, a.rdx)
+        9u64 => {
+            if a.rdx == 0u64 { return ktm_finish(ERROR_INVALID_PARAMETER) }
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            let .Some(en) = st.ktm_ens.get_view(en_id) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            let _ = write_guid(a.rdx, en.id)
+            1u64
+        }
+        10u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_get_recovery_info(st, en_id, low_u32(a.rdx), a.r8, a.r9))
+        }
+        11u64 => {
+            if a.rdx == 0u64 { return ktm_finish(ERROR_INVALID_PARAMETER) }
+            let .Some(rm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_RM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_rm_get_notification_sync(mut st, rm_id, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64)))
+        }
+        12u64 => {
+            let ov = a.arg(4u64)
+            if a.rdx == 0u64 || ov == 0u64 { return ktm_finish(ERROR_INVALID_PARAMETER) }
+            let .Some(rm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_RM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_rm_get_notification_async(mut st, a.rcx, rm_id, a.rdx, low_u32(a.r8), a.r9, ov))
+        }
+        13u64 => ktm_get_tx_id(st, a.rcx, a.rdx)
+        14u64 => ktm_get_tx_info(st, a)
+        15u64 => ktm_op_get_tm_id(st, a.rcx, a.rdx)
+        16u64 => ktm_op_open_en(mut st, a.rdx, a.r8)
+        17u64 => ktm_op_open_rm(mut st, a.rdx, a.r8)
+        18u64 => ktm_open_transaction(mut st, a.rdx)
+        19u64 => ktm_op_open_tm(mut st, a.rcx, low_u32(a.r8))
+        20u64 => ktm_op_open_tm_by_id(mut st, a.rcx, low_u32(a.r8))
+        21u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_en_complete_step(mut st, en_id, ktm_read_opt_clock(a.rdx), false))
+        }
+        22u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_superior_phase(mut st, en_id, ktm_read_opt_clock(a.rdx), 0u32))
+        }
+        23u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_en_complete_step(mut st, en_id, ktm_read_opt_clock(a.rdx), true))
+        }
+        24u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_superior_phase(mut st, en_id, ktm_read_opt_clock(a.rdx), 1u32))
+        }
+        25u64 => ktm_priv_create_transaction(
+            mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64),
+        )
+        26u64 => ktm_priv_is_log_writable_tm(st, a.rcx)
+        27u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_readonly_enlistment(mut st, en_id, ktm_read_opt_clock(a.rdx)))
+        }
+        28u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_recover_enlistment(mut st, en_id, a.rdx))
+        }
+        29u64 => {
+            let .Some(rm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_RM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_rm_recover(mut st, rm_id)
+            1u64
+        }
+        30u64 => {
+            let .Some(tm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_tm_recover(mut st, tm_id)
+            1u64
+        }
+        31u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return ktm_finish(ERROR_INVALID_PARAMETER) }
+            let name = read_wide_z_opt(a.rcx, KTM_MAX_STR) ?? ""
+            let .Some(gid) = read_guid(a.rdx) else { return ktm_finish(ERROR_NOACCESS) }
+            ktm_finish(ktm_rename_tm(mut st, name, gid))
+        }
+        32u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_rollback_complete(mut st, en_id, ktm_read_opt_clock(a.rdx)))
+        }
+        33u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_rollback_enlistment(mut st, en_id, ktm_read_opt_clock(a.rdx)))
+        }
+        34u64 => ktm_rollback_tx(mut st, a.rcx, true)
+        35u64 => ktm_rollback_tx(mut st, a.rcx, false)
+        36u64 => {
+            let .Some(tm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_tm_rollforward(mut st, tm_id, ktm_read_opt_clock(a.rdx)))
+        }
+        37u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_set_recovery_info(mut st, en_id, low_u32(a.rdx), a.r8))
+        }
+        38u64 => {
+            let .Some(rm_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_RM) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            if !DevStor2Host.is_valid_iocp(a.rdx) { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_rm_set_iocp(mut st, rm_id, a.rdx, a.r8))
+        }
+        39u64 => ktm_set_tx_info(mut st, a)
+        40u64 => {
+            let .Some(en_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_EN) else { return ktm_finish(ERROR_INVALID_HANDLE) }
+            ktm_finish(ktm_single_phase_reject(mut st, en_id, ktm_read_opt_clock(a.rdx)))
+        }
+        _ => ktm_finish(ERROR_NOT_SUPPORTED)
+    }
+}

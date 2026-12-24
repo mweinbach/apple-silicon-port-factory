@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winusb.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/winusb/main.c:
+// Copyright (C) 2022 Mohamad Al-Jaf
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `winusb.dll`: Windows USB (WinUSB) user-mode driver interface (22 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv fn pipe_policy_key(pipe_id: u8, policy_type: u32) -> u64 {
+    (pipe_id.to_u64() << 32u64) | policy_type.to_u64()
+}
+
+priv fn desc_key(desc_type: u8, index: u8) -> u32 {
+    (desc_type.to_u32() << 8u32) | index.to_u32()
+}
+
+/// Register a host-supplied `WinUsbInterface` and return its dense `u32` handle.
+pub fn winusb_register_interface(
+    mut st: DevStor2State,
+    move iface: WinUsbInterface,
+) -> Option<u64> {
+    let .Some(h) = alloc_usb_handle(mut st) else { return .None }
+    st.usb_handles.insert(h, move iface)
+    .Some(h)
+}
+
+priv fn write_iface_desc(addr: u64, d: UsbInterfaceDesc) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 9] = [
+        d.b_length,
+        d.b_descriptor_type,
+        d.b_interface_number,
+        d.b_alternate_setting,
+        d.b_num_endpoints,
+        d.b_interface_class,
+        d.b_interface_sub_class,
+        d.b_interface_protocol,
+        d.i_interface,
+    ]
+    guest_write_slice(addr, raw)
+}
+
+priv fn write_pipe_info(addr: u64, p: WinUsbPipeInfo) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, p.pipe_type)
+    raw[4] = p.pipe_id
+    std.bytes.store_u16_le_slice(mut raw, 6u64, p.maximum_packet_size)
+    raw[8] = p.interval
+    guest_write_slice(addr, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor parsing (pure guest-memory TLV walker)
+// ---------------------------------------------------------------------------
+
+priv fn winusb_parse_descriptors(
+    desc_buf: u64,
+    total_length: u32,
+    start_pos: u64,
+    descriptor_type: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if desc_buf == 0u64 || start_pos == 0u64 || total_length < 2u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(end) = checked_add_u64(desc_buf, total_length.to_u64()) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cur = start_pos
+    if cur < desc_buf || cur >= end || !host_accessible(cur, end - cur, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    while end - cur >= 2u64 {
+        let .Some(blen) = guest_rd_u8(cur) else { break }
+        let .Some(btype) = guest_rd_u8(cur + 1u64) else { break }
+        if blen < 2u8 { break }
+        let .Some(next) = checked_add_u64(cur, blen.to_u64()) else { break }
+        if next > end { break }
+        if btype.to_u32().cast_signed() == descriptor_type {
+            return cur
+        }
+        cur = next
+    }
+    0u64
+}
+
+priv fn winusb_parse_config_descriptor(
+    cfg_desc: u64,
+    start_pos: u64,
+    iface_num: i32,
+    alt_setting: i32,
+    iface_class: i32,
+    iface_sub_class: i32,
+    iface_proto: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if cfg_desc == 0u64 || start_pos == 0u64 || !host_accessible(cfg_desc, USB_CONFIG_DESC_SIZE, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(cfg_len) = guest_rd_u8(cfg_desc) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(cfg_type) = guest_rd_u8(cfg_desc + 1u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(total_u16) = guest_rd_u16(cfg_desc + 2u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let total_len = total_u16.to_u32()
+    if cfg_type != USB_CONFIGURATION_DESCRIPTOR_TYPE
+        || cfg_len.to_u64() < USB_CONFIG_DESC_SIZE
+        || cfg_len.to_u32() > total_len
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(end) = checked_add_u64(cfg_desc, total_len.to_u64()) else { return 0u64 }
+    let cur = start_pos
+    while true {
+        let found = winusb_parse_descriptors(
+            cfg_desc,
+            total_len,
+            cur,
+            USB_INTERFACE_DESCRIPTOR_TYPE.to_u32().cast_signed(),
+        )
+        if found == 0u64 { return 0u64 }
+        let .Some(f_len) = guest_rd_u8(found) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        if end - found < USB_INTERFACE_DESC_SIZE || f_len.to_u64() < USB_INTERFACE_DESC_SIZE {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let .Some(b_num) = guest_rd_u8(found + 2u64) else { return 0u64 }
+        let .Some(b_alt) = guest_rd_u8(found + 3u64) else { return 0u64 }
+        let .Some(b_cls) = guest_rd_u8(found + 5u64) else { return 0u64 }
+        let .Some(b_sub) = guest_rd_u8(found + 6u64) else { return 0u64 }
+        let .Some(b_pro) = guest_rd_u8(found + 7u64) else { return 0u64 }
+        let matches = (iface_num == -1i32 || b_num.to_u32().cast_signed() == iface_num)
+            && (alt_setting == -1i32 || b_alt.to_u32().cast_signed() == alt_setting)
+            && (iface_class == -1i32 || b_cls.to_u32().cast_signed() == iface_class)
+            && (iface_sub_class == -1i32 || b_sub.to_u32().cast_signed() == iface_sub_class)
+            && (iface_proto == -1i32 || b_pro.to_u32().cast_signed() == iface_proto)
+        if matches { return found }
+        let .Some(next) = checked_add_u64(found, f_len.to_u64()) else { return 0u64 }
+        if next >= end { return 0u64 }
+        cur = next
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Handle lifecycle, queries & policies
+// ---------------------------------------------------------------------------
+
+priv fn winusb_initialize(
+    mut st: DevStor2State,
+    dev_handle: u64,
+    iface_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if iface_out == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let _ = guest_wr_u64(iface_out, 0u64)
+    if is_invalid_handle(dev_handle) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if DevStor2Host.winusb_open_device(dev_handle) is .Some(iface) {
+        let .Some(h) = winusb_register_interface(mut st, move iface) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let _ = guest_wr_u64(iface_out, h)
+        return 1u64
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}
+
+priv fn winusb_free(mut st: DevStor2State, h: u64) -> u64 {
+    if h != 0u64 {
+        let _ = st.usb_handles.remove(h)
+    }
+    1u64
+}
+
+priv fn winusb_get_associated(
+    st: DevStor2State,
+    h: u64,
+    idx: u8,
+    out_h: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_h == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let _ = guest_wr_u64(out_h, 0u64)
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if idx.to_u64() >= iface.associated.len() {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return 0u64
+    }
+    let _ = guest_wr_u64(out_h, iface.associated[idx.to_u64()])
+    1u64
+}
+
+priv fn winusb_query_device_info(
+    st: DevStor2State,
+    h: u64,
+    info_type: u32,
+    buf_len_va: u64,
+    buf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf_len_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if info_type != WINUSB_DEVICE_SPEED {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(avail) = guest_rd_u32(buf_len_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    let _ = guest_wr_u32(buf_len_va, 1u32)
+    if buf_va == 0u64 || avail < 1u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    let _ = guest_wr_u8(buf_va, iface.device_speed)
+    1u64
+}
+
+priv fn winusb_query_iface_settings(
+    st: DevStor2State,
+    h: u64,
+    alt_num: u8,
+    out_desc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_desc == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    for i in 0u64..iface.alt_settings.len() {
+        let d = iface.alt_settings[i].desc
+        if d.b_alternate_setting == alt_num {
+            let _ = write_iface_desc(out_desc, d)
+            return 1u64
+        }
+    }
+    set_last_error(ERROR_NO_MORE_ITEMS)
+    0u64
+}
+
+priv fn winusb_query_pipe(
+    st: DevStor2State,
+    h: u64,
+    alt_num: u8,
+    pipe_idx: u8,
+    out_pipe: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_pipe == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    for i in 0u64..iface.alt_settings.len() {
+        if iface.alt_settings[i].desc.b_alternate_setting == alt_num {
+            if pipe_idx.to_u64() < iface.alt_settings[i].pipes.len() {
+                let p = iface.alt_settings[i].pipes[pipe_idx.to_u64()]
+                let _ = write_pipe_info(out_pipe, p)
+                return 1u64
+            }
+            set_last_error(ERROR_NO_MORE_ITEMS)
+            return 0u64
+        }
+    }
+    set_last_error(ERROR_NO_MORE_ITEMS)
+    0u64
+}
+
+priv fn winusb_get_alt(
+    st: DevStor2State,
+    h: u64,
+    out_num: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_num == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let _ = guest_wr_u8(out_num, iface.current_alt_setting)
+    1u64
+}
+
+priv fn winusb_set_alt(
+    mut st: DevStor2State,
+    h: u64,
+    num: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(iface) = st.usb_handles.remove(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let found = for i in 0u64..iface.alt_settings.len() {
+        if iface.alt_settings[i].desc.b_alternate_setting == num {
+            break true
+        }
+    } else {
+        false
+    }
+    let ret = if found {
+        iface.current_alt_setting = num
+        1u64
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        0u64
+    }
+    st.usb_handles.insert(h, move iface)
+    ret
+}
+
+priv fn winusb_get_descriptor(
+    st: DevStor2State,
+    h: u64,
+    dtype: u8,
+    idx: u8,
+    buf: u64,
+    buf_len: u32,
+    transferred: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if transferred == 0u64 || (buf == 0u64 && buf_len > 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let _ = guest_wr_u32(transferred, 0u32)
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(desc) = iface.descriptors.get_view(desc_key(dtype, idx)) else {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return 0u64
+    }
+    let copy_len = min_u64(desc.len(), buf_len.to_u64())
+    if copy_len > 0u64 {
+        let sub = desc.slice(0u64, copy_len)
+        let _ = guest_write_slice(buf, sub.view_of())
+    }
+    let _ = guest_wr_u32(transferred, copy_len.to_u32())
+    1u64
+}
+
+priv fn winusb_set_pipe_policy(
+    mut st: DevStor2State,
+    h: u64,
+    pipe_id: u8,
+    policy_type: u32,
+    val_len: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if val_va == 0u64 || val_len == 0u32 || val_len.to_u64() > MAX_WINUSB_POLICY_BYTES {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.remove(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let ret = match guest_read_vec(val_va, val_len.to_u64()) {
+        .Some(data) => {
+            iface.pipe_policies.insert(pipe_policy_key(pipe_id, policy_type), move data)
+            1u64
+        }
+        .None => {
+            set_last_error(ERROR_NOACCESS)
+            0u64
+        }
+    }
+    st.usb_handles.insert(h, move iface)
+    ret
+}
+
+priv fn winusb_write_policy_out(
+    stored: Option<view Vec<u8>>,
+    val_len_va: u64,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(avail) = guest_rd_u32(val_len_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    let def: [u8; 4] = [0u8; 4]
+    let needed = match stored {
+        .Some(v) => v.len().to_u32()
+        .None => 4u32
+    }
+    let _ = guest_wr_u32(val_len_va, needed)
+    if val_va == 0u64 || avail < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    let ok = match stored {
+        .Some(v) => guest_write_slice(val_va, v.view_of())
+        .None => guest_write_slice(val_va, def)
+    }
+    if !ok {
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    1u64
+}
+
+priv fn winusb_get_pipe_policy(
+    st: DevStor2State,
+    h: u64,
+    pipe_id: u8,
+    policy_type: u32,
+    val_len_va: u64,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if val_len_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let stored = iface.pipe_policies.get_view(pipe_policy_key(pipe_id, policy_type))
+    winusb_write_policy_out(stored, val_len_va, val_va)
+}
+
+priv fn winusb_set_power_policy(
+    mut st: DevStor2State,
+    h: u64,
+    policy_type: u32,
+    val_len: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if val_va == 0u64 || val_len == 0u32 || val_len.to_u64() > MAX_WINUSB_POLICY_BYTES {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.remove(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let ret = match guest_read_vec(val_va, val_len.to_u64()) {
+        .Some(data) => {
+            iface.power_policies.insert(policy_type, move data)
+            1u64
+        }
+        .None => {
+            set_last_error(ERROR_NOACCESS)
+            0u64
+        }
+    }
+    st.usb_handles.insert(h, move iface)
+    ret
+}
+
+priv fn winusb_get_power_policy(
+    st: DevStor2State,
+    h: u64,
+    policy_type: u32,
+    val_len_va: u64,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if val_len_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(iface) = st.usb_handles.get_view(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let stored = iface.power_policies.get_view(policy_type)
+    winusb_write_policy_out(stored, val_len_va, val_va)
+}
+
+priv fn winusb_pipe_noop(st: DevStor2State, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !st.usb_handles.contains(h) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    1u64
+}
+
+priv fn winusb_xfer_unsupported(
+    st: DevStor2State,
+    h: u64,
+    transferred: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if transferred != 0u64 {
+        let _ = guest_wr_u32(transferred, 0u32)
+    }
+    if !st.usb_handles.contains(h) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}
+
+priv fn winusb_get_overlapped(
+    st: DevStor2State,
+    h: u64,
+    ov: u64,
+    transferred: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ov == 0u64 || transferred == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let _ = guest_wr_u32(transferred, 0u32)
+    if !st.usb_handles.contains(h) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}
+
+pub fn dispatch_winusb(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    match local_id {
+        0u64 | 2u64 | 17u64 => winusb_pipe_noop(st, a.rcx)
+        1u64 | 16u64 | 21u64 => winusb_xfer_unsupported(st, a.rcx, a.arg(4u64))
+        3u64 => winusb_free(mut st, a.rcx)
+        4u64 => winusb_get_associated(st, a.rcx, a.u8_arg(1u64), a.r8)
+        5u64 => winusb_get_alt(st, a.rcx, a.rdx)
+        6u64 => winusb_get_descriptor(
+            st, a.rcx, a.u8_arg(1u64), a.u8_arg(2u64), a.arg(4u64), a.u32_arg(5u64), a.arg(6u64),
+        )
+        7u64 => winusb_get_overlapped(st, a.rcx, a.rdx, a.r8)
+        8u64 => winusb_get_pipe_policy(st, a.rcx, a.u8_arg(1u64), low_u32(a.r8), a.r9, a.arg(4u64))
+        9u64 => winusb_get_power_policy(st, a.rcx, low_u32(a.rdx), a.r8, a.r9)
+        10u64 => winusb_initialize(mut st, a.rcx, a.rdx)
+        11u64 => winusb_parse_config_descriptor(
+            a.rcx, a.rdx, low_u32(a.r8).cast_signed(), low_u32(a.r9).cast_signed(),
+            a.i32_arg(4u64), a.i32_arg(5u64), a.i32_arg(6u64),
+        )
+        12u64 => winusb_parse_descriptors(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9).cast_signed())
+        13u64 => winusb_query_device_info(st, a.rcx, low_u32(a.rdx), a.r8, a.r9)
+        14u64 => winusb_query_iface_settings(st, a.rcx, a.u8_arg(1u64), a.r8)
+        15u64 => winusb_query_pipe(st, a.rcx, a.u8_arg(1u64), a.u8_arg(2u64), a.r9)
+        18u64 => winusb_set_alt(mut st, a.rcx, a.u8_arg(1u64))
+        19u64 => winusb_set_pipe_policy(mut st, a.rcx, a.u8_arg(1u64), low_u32(a.r8), low_u32(a.r9), a.arg(4u64))
+        20u64 => winusb_set_power_policy(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            0u64
+        }
+    }
+}

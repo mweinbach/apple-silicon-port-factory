@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for `ktmw32.dll` (41 exports, 2PC, single-phase,
+// async OVERLAPPED/IOCP, cancel, refcounts, retail private exports) and
+// `powrprof.dll` (31 exports, battery/capabilities, legacy journaling policy,
+// GUID scheme store, `cm_*`, notifications, effective power mode).
+
+namespace win32_t3_dev_stor_2
+
+priv fn call_kp(
+    mut st: DevStor2State,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(id) = export_id_by_name(name) else { assert(false); return 0u64 }
+    let .Some(va) = export_va(id) else { assert(false); return 0u64 }
+    let .Some(ret) = dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) else {
+        assert(false)
+        return 0u64
+    }
+    ret
+}
+
+priv fn kp_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(s)
+    let va = heap_alloc_copy(mut st, bytes.view_of())
+    assert(va != 0u64)
+    va
+}
+
+priv struct MockRegKey {
+    path_str: str
+}
+
+priv struct KpMockData {
+    // Registry keyed by lowercase "<root>\\<subkey>" -> Map<lowercase_val_name, HostRegValue>
+    reg_keys: Set<str>
+    reg_vals: Map<str, Map<str, HostRegValue>>
+    open_keys: Map<u64, MockRegKey>
+    next_hkey: u64
+    fail_set_value_name: Option<str>
+    fail_set_countdown: u32
+
+    // KTM
+    valid_iocps: Set<u64>
+    iocp_posts: u32
+    last_iocp_status: u64
+    events_set: u32
+    events_reset: u32
+
+    // Power / callbacks
+    has_shutdown_priv: bool
+    sleep_enabled: bool
+    lid_present: bool
+    battery: Option<HostBatteryInput>
+    timeouts: PowerTimeouts
+    display_on: Option<bool>
+    low_power: Option<bool>
+    observer_ok: bool
+    cb_calls: u32
+    cb_last_a0: u64
+    cb_last_a1: u64
+    cb_ret: u64
+    win_broadcasts: u32
+}
+
+priv fn kp_norm_root(root: u64, open_keys: Map<u64, MockRegKey>, subkey: str) -> Option<str> {
+    let base = if root == HKEY_CURRENT_USER {
+        "hkcu"
+    } else if root == HKEY_LOCAL_MACHINE {
+        "hklm"
+    } else {
+        match open_keys.get_view(root) {
+            .Some(k) => k.path_str.clone()
+            .None => return .None
+        }
+    }
+    let out = move base
+    if !subkey.is_empty() {
+        out.push("\\")
+        out.push(to_ascii_lower(subkey))
+    }
+    .Some(move out)
+}
+
+priv fn release_kp_mock(move s: std.sync.Shared<std.sync.Mutex<KpMockData>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>): DevStor2Host {
+    defer release_kp_mock(move shared)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn current_thread_id() -> u32 { 42u32 }
+    fn random_guid() -> Option<port_bytes.Guid> { .None }
+    fn call_guest7(_f: u64, a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> {
+        let r = std.sync.Shared.with_mutex(shared) { mut g =>
+            g.cb_calls += 1u32
+            g.cb_last_a0 = a0
+            g.cb_last_a1 = a1
+            let r = g.cb_ret
+            r
+        }
+        .Some(r)
+    }
+
+    fn ktm_alloc_handle(_k: u32, _o: u32, _i: bool) -> Option<u64> { .None }
+    fn ktm_ensure_cancel_hook() {}
+    fn ktm_notify_waiters() {}
+    fn ktm_wait_object(_k: u32, _o: u32, _t: u32) -> u32 { WAIT_TIMEOUT }
+    fn reset_event(_h: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            g.events_reset += 1u32
+        }
+        true
+    }
+    fn set_event(_h: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            g.events_set += 1u32
+        }
+        true
+    }
+    fn is_valid_iocp(h: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let ok = g.valid_iocps.contains(h)
+            ok
+        }
+    }
+    fn post_iocp(_p: u64, _b: u32, _k: u64, _o: u64, s: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            g.iocp_posts += 1u32
+            g.last_iocp_status = s
+        }
+        true
+    }
+    fn nt_commit_transaction(_h: u64, _w: bool) -> i32 { STATUS_INVALID_HANDLE }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<u64, u32> = match kp_norm_root(root, g.open_keys, subkey) {
+                .None => .Err(ERROR_INVALID_HANDLE)
+                .Some(full) => {
+                    if g.reg_keys.contains(full) {
+                        let h = g.next_hkey
+                        g.next_hkey += 1u64
+                        g.open_keys.insert(h, MockRegKey { path_str: move full })
+                        .Ok(h)
+                    } else {
+                        .Err(ERROR_FILE_NOT_FOUND)
+                    }
+                }
+            }
+            res
+        }
+    }
+    fn reg_create_key(root: u64, subkey: str) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<u64, u32> = match kp_norm_root(root, g.open_keys, subkey) {
+                .None => .Err(ERROR_INVALID_HANDLE)
+                .Some(full) => {
+                    // Ensure every parent prefix exists too.
+                    let parts = full.split("\\")
+                    let acc: str = ""
+                    for i in 0u64..parts.len() {
+                        if i > 0u64 { acc.push("\\") }
+                        acc.push(parts[i])
+                        let _ = g.reg_keys.insert(acc.clone())
+                    }
+                    let h = g.next_hkey
+                    g.next_hkey += 1u64
+                    g.open_keys.insert(h, MockRegKey { path_str: move full })
+                    .Ok(h)
+                }
+            }
+            res
+        }
+    }
+    fn reg_close_key(hkey: u64) {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let _ = g.open_keys.remove(hkey)
+        }
+    }
+    fn reg_query_value(hkey: u64, name: str) -> Result<HostRegValue, u32> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<HostRegValue, u32> = match g.open_keys.get_view(hkey) {
+                .None => .Err(ERROR_INVALID_HANDLE)
+                .Some(k) => {
+                    let vn = to_ascii_lower(name)
+                    match g.reg_vals.get_view(k.path_str) {
+                        .None => .Err(ERROR_FILE_NOT_FOUND)
+                        .Some(m) => match m.get_view(vn) {
+                            .None => .Err(ERROR_FILE_NOT_FOUND)
+                            .Some(v) => .Ok(HostRegValue { reg_type: v.reg_type, data: clone_bytes(v.data.view_of()) })
+                        }
+                    }
+                }
+            }
+            res
+        }
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let vn = to_ascii_lower(name)
+            let should_fail = match g.fail_set_value_name {
+                .Some(fnm) => fnm == vn && g.fail_set_countdown == 0u32
+                .None => false
+            }
+            if g.fail_set_value_name.is_some() && g.fail_set_countdown > 0u32 {
+                g.fail_set_countdown -= 1u32
+            }
+            if should_fail {
+                g.fail_set_value_name = .None
+                return ERROR_ACCESS_DENIED
+            }
+            let path_opt: Option<str> = match g.open_keys.get_view(hkey) {
+                .Some(k) => .Some(k.path_str.clone())
+                .None => .None
+            }
+            let rc = match path_opt {
+                .None => ERROR_INVALID_HANDLE
+                .Some(p) => {
+                    let m = match g.reg_vals.remove(p) { .Some(mm) => move mm, .None => Map.new() }
+                    m.insert(move vn, HostRegValue { reg_type, data: clone_bytes(data) })
+                    g.reg_vals.insert(move p, move m)
+                    ERROR_SUCCESS
+                }
+            }
+            rc
+        }
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let path_opt: Option<str> = match g.open_keys.get_view(hkey) {
+                .Some(k) => .Some(k.path_str.clone())
+                .None => .None
+            }
+            let rc = match path_opt {
+                .None => ERROR_INVALID_HANDLE
+                .Some(p) => {
+                    if g.reg_vals.remove(p) is .Some(m) {
+                        let _ = m.remove(to_ascii_lower(name))
+                        g.reg_vals.insert(move p, move m)
+                    }
+                    ERROR_SUCCESS
+                }
+            }
+            rc
+        }
+    }
+    fn reg_delete_key(root: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let rc = match kp_norm_root(root, g.open_keys, subkey) {
+                .None => ERROR_INVALID_HANDLE
+                .Some(full) => {
+                    if g.reg_keys.remove(full) {
+                        let _ = g.reg_vals.remove(full)
+                        ERROR_SUCCESS
+                    } else {
+                        ERROR_FILE_NOT_FOUND
+                    }
+                }
+            }
+            rc
+        }
+    }
+    fn reg_delete_tree(root: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let rc = match kp_norm_root(root, g.open_keys, subkey) {
+                .None => ERROR_INVALID_HANDLE
+                .Some(full) => {
+                    if !g.reg_keys.contains(full) {
+                        ERROR_FILE_NOT_FOUND
+                    } else {
+                        let prefix = full.clone()
+                        prefix.push("\\")
+                        let drop_list: Vec<str> = []
+                        for k in g.reg_keys.items_view() {
+                            if k == full || k.starts_with(prefix) { drop_list.push(k.clone()) }
+                        }
+                        for k in move drop_list {
+                            let _ = g.reg_keys.remove(k)
+                            let _ = g.reg_vals.remove(k)
+                        }
+                        ERROR_SUCCESS
+                    }
+                }
+            }
+            rc
+        }
+    }
+    fn reg_enum_key_names(hkey: u64) -> Result<Vec<str>, u32> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<Vec<str>, u32> = match g.open_keys.get_view(hkey) {
+                .None => .Err(ERROR_INVALID_HANDLE)
+                .Some(k) => {
+                    let prefix = k.path_str.clone()
+                    prefix.push("\\")
+                    let out: Vec<str> = []
+                    for item in g.reg_keys.items_view() {
+                        if item.starts_with(prefix) {
+                            let tail = item[prefix.len()..item.len()]
+                            if !tail.contains("\\") { out.push(tail.clone()) }
+                        }
+                    }
+                    .Ok(move out)
+                }
+            }
+            res
+        }
+    }
+    fn reg_query_info_counts(hkey: u64) -> Result<(u32, u32), u32> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<(u32, u32), u32> = match g.open_keys.get_view(hkey) {
+                .None => .Err(ERROR_INVALID_HANDLE)
+                .Some(k) => {
+                    let prefix = k.path_str.clone()
+                    prefix.push("\\")
+                    let subs = 0u32
+                    for item in g.reg_keys.items_view() {
+                        if item.starts_with(prefix) && !item[prefix.len()..item.len()].contains("\\") {
+                            subs += 1u32
+                        }
+                    }
+                    let vals = match g.reg_vals.get_view(k.path_str) {
+                        .Some(m) => m.len().to_u32()
+                        .None => 0u32
+                    }
+                    .Ok((subs, vals))
+                }
+            }
+            res
+        }
+    }
+
+    fn require_privilege(_l: u32) -> u32 {
+        let ok = std.sync.Shared.with_mutex(shared) { mut g =>
+            let ok = g.has_shutdown_priv
+            ok
+        }
+        if ok { ERROR_SUCCESS } else { ERROR_PRIVILEGE_NOT_HELD }
+    }
+    fn power_sleep_enabled() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.sleep_enabled; v }
+    }
+    fn power_lid_present() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.lid_present; v }
+    }
+    fn query_battery_samples() -> Option<HostBatteryInput> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let out: Option<HostBatteryInput> = match g.battery {
+                .None => .None
+                .Some(b) => {
+                    let vs: Vec<BatterySample> = []
+                    for i in 0u64..b.samples.len() { vs.push(b.samples[i]) }
+                    .Some(HostBatteryInput { supply: b.supply, samples: move vs })
+                }
+            }
+            out
+        }
+    }
+    fn query_power_timeouts() -> PowerTimeouts {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.timeouts; v }
+    }
+    fn query_display_power_on() -> Option<bool> {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.display_on; v }
+    }
+    fn query_low_power_mode() -> Option<bool> {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.low_power; v }
+    }
+    fn ensure_low_power_observer() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g => let v = g.observer_ok; v }
+    }
+    fn ensure_power_monitor_started() {}
+    fn resolve_service_power_handler(_h: u64) -> Result<(u64, u64), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn send_window_powerbroadcast(_h: u64, _w: u32, _l: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g => g.win_broadcasts += 1u32; true }
+    }
+
+    fn setup_get_class_devs_all() -> Option<u64> { .None }
+    fn setup_enum_device_hwids(_d: u64, _i: u32) -> Option<Vec<u8>> { .None }
+    fn setup_build_compat_driver_for_inf(_d: u64, _i: u32, _p: str) -> bool { false }
+    fn setup_destroy_device_info_list(_d: u64) {}
+    fn vfs_file_size(_p: str) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn vfs_read_at(_p: str, _o: u64, _l: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn vfs_create_new_write(_p: str, _d: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn winusb_open_device(_h: u64) -> Option<WinUsbInterface> { .None }
+}
+
+priv fn new_kp_mock() -> std.sync.Shared<std.sync.Mutex<KpMockData>> {
+    let iocps: Set<u64> = Set.new()
+    let _ = iocps.insert(0x7777u64)
+    let keys: Set<str> = Set.new()
+    let _ = keys.insert("hkcu")
+    let _ = keys.insert("hklm")
+    let samples: Vec<BatterySample> = [
+        BatterySample {
+            ups: false, charging: false, discharging: true,
+            maximum: .Some(100i32), remaining: .Some(75i32),
+            current_ma: .Some(-1000i32), voltage_mv: .Some(12000i32), minutes: .Some(90i32),
+        },
+    ]
+    std.sync.Shared.new_mutex(KpMockData {
+        reg_keys: move keys
+        reg_vals: Map.new()
+        open_keys: Map.new()
+        next_hkey: 0x1000u64
+        fail_set_value_name: .None
+        fail_set_countdown: 0u32
+        valid_iocps: move iocps
+        iocp_posts: 0u32
+        last_iocp_status: 0u64
+        events_set: 0u32
+        events_reset: 0u32
+        has_shutdown_priv: false
+        sleep_enabled: true
+        lid_present: true
+        battery: .Some(HostBatteryInput { supply: .Battery, samples: move samples })
+        timeouts: PowerTimeouts { source: .Some(.Dc), dim_seconds: .Some(120u32), disk_seconds: .None, sleep_seconds: .Some(600u32) }
+        display_on: .Some(true)
+        low_power: .Some(false)
+        observer_ok: true
+        cb_calls: 0u32
+        cb_last_a0: 0u64
+        cb_last_a1: 0u64
+        cb_ret: 1u64
+        win_broadcasts: 0u32
+    })
+}
+
+test "ktmw32 2pc single phase reject async iocp cancel and durable tm" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mock = new_kp_mock()
+        let mc = mock.share()
+        provide { KpMockHost(move mock) } {
+            let st = new()
+            let sp = heap_alloc(mut st, 0x80u64)
+            let guid_va = heap_alloc(mut st, 16u64)
+            let out_u32 = heap_alloc(mut st, 16u64)
+            let notif_va = heap_alloc(mut st, 128u64)
+            let ov_va = heap_alloc(mut st, 64u64)
+
+            // Durable TM + PrivIsLogWritableTransactionManager + close/reopen
+            let log_w = kp_wstr(mut st, "C:\\tm\\log1")
+            let tm_h = call_kp(mut st, "CreateTransactionManager", 0u64, log_w, 0u64, 0u64, 0u64)
+            assert(tm_h != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "PrivIsLogWritableTransactionManager", tm_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetTransactionManagerId", tm_h, guid_va, 0u64, 0u64, 0u64) == 1u64)
+            let .Some(tm_guid) = read_guid(guid_va) else { assert(false); return }
+            assert(call_kp(mut st, "RollforwardTransactionManager", tm_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(ktm_close_handle(mut st, tm_h))
+            let tm_h2 = call_kp(mut st, "OpenTransactionManager", log_w, 0u64, 0u64, 0u64, 0u64)
+            assert(tm_h2 != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "GetTransactionManagerId", tm_h2, guid_va, 0u64, 0u64, 0u64) == 1u64)
+            assert(read_guid(guid_va) == .Some(tm_guid))
+            let clk_va = heap_alloc(mut st, 8u64)
+            assert(call_kp(mut st, "GetCurrentClockTransactionManager", tm_h2, clk_va, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_i64(clk_va) == .Some(2i64))
+            let log2_w = kp_wstr(mut st, "C:\\tm\\log2")
+            assert(call_kp(mut st, "RenameTransactionManager", log2_w, guid_va, 0u64, 0u64, 0u64) == 1u64)
+
+            // Volatile TM rejects PrivIsLogWritableTransactionManager with ERROR_TM_VOLATILE
+            let vtm = call_kp(mut st, "CreateTransactionManager", 0u64, 0u64, TRANSACTION_MANAGER_VOLATILE.to_u64(), 0u64, 0u64)
+            assert(vtm != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "PrivIsLogWritableTransactionManager", vtm, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_TM_VOLATILE)
+
+            // Create RM + IOCP + async pending notification
+            assert(write_guid(guid_va, GUID_VIDEO_SUBGROUP))
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            let rm_h = call_kp(mut st, "CreateResourceManager", 0u64, guid_va, 0u64, tm_h2, sp)
+            assert(rm_h != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "SetResourceManagerCompletionPort", rm_h, 0x9999u64, 5u64, 0u64, 0u64) == 0u64)
+            assert(call_kp(mut st, "SetResourceManagerCompletionPort", rm_h, 0x7777u64, 5u64, 0u64, 0u64) == 1u64)
+            assert(guest_wr_u64(ov_va + 0x18u64, 0x200u64)) // hEvent
+            assert(guest_wr_u64(sp + 0x20u64, ov_va))
+            assert(call_kp(mut st, "GetNotificationResourceManagerAsync", rm_h, notif_va, 64u64, out_u32, sp) == 0u64)
+            assert(get_last_error() == ERROR_IO_PENDING)
+            assert(guest_rd_u64(ov_va) == .Some(STATUS_PENDING_U64))
+
+            // Create TX with custom UOW via PrivCreateTransaction; CreateTransaction rejects non-NULL UOW
+            let uow_va = heap_alloc(mut st, 16u64)
+            assert(write_guid(uow_va, GUID_DISK_SUBGROUP))
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            assert(guest_wr_u64(sp + 0x28u64, 0u64))
+            assert(guest_wr_u64(sp + 0x30u64, 0u64))
+            assert(call_kp(mut st, "CreateTransaction", 0u64, uow_va, 0u64, 0u64, sp) == INVALID_HANDLE_VALUE)
+            let tx_h = call_kp(mut st, "PrivCreateTransaction", 0u64, uow_va, 0u64, 0u64, sp)
+            assert(tx_h != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "PrivCreateTransaction", 0u64, uow_va, 0u64, 0u64, sp) == INVALID_HANDLE_VALUE)
+            assert(get_last_error() == ERROR_ALREADY_EXISTS)
+            let tx_dup = call_kp(mut st, "OpenTransaction", 0u64, uow_va, 0u64, 0u64, 0u64)
+            assert(tx_dup != INVALID_HANDLE_VALUE && tx_dup != tx_h)
+            assert(ktm_is_signaled(st, tx_h) == .Some(false))
+
+            // Enlistment w/ SINGLE_PHASE + PREPARE + COMMIT; commit triggers pending async!
+            let mask = TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT | TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            assert(guest_wr_u64(sp + 0x28u64, 0xCAFEu64))
+            let en_h = call_kp(mut st, "CreateEnlistment", 0u64, rm_h, tx_h, mask.to_u64(), sp)
+            assert(en_h != INVALID_HANDLE_VALUE)
+
+            // Recovery info round-trip
+            let rbuf = heap_alloc_copy(mut st, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+            assert(call_kp(mut st, "SetEnlistmentRecoveryInformation", en_h, 4u64, rbuf, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetEnlistmentRecoveryInformation", en_h, 2u64, notif_va, out_u32, 0u64) == 0u64)
+            assert(guest_rd_u32(out_u32) == .Some(4u32))
+
+            assert(call_kp(mut st, "CommitTransactionAsync", tx_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u64(ov_va) == .Some(0u64))
+            assert(guest_rd_u64(notif_va) == .Some(0xCAFEu64))
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT))
+
+            // Reject single-phase -> PREPARE -> PrepareComplete -> COMMIT -> CommitComplete
+            assert(call_kp(mut st, "SinglePhaseReject", en_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_wr_u64(sp + 0x20u64, out_u32))
+            assert(call_kp(mut st, "GetNotificationResourceManager", rm_h, notif_va, 64u64, 0u64, sp) == 1u64)
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_PREPARE))
+            assert(call_kp(mut st, "PrepareComplete", en_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetNotificationResourceManager", rm_h, notif_va, 64u64, 0u64, sp) == 1u64)
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_COMMIT))
+            assert(call_kp(mut st, "CommitComplete", en_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(ktm_is_signaled(st, tx_h) == .Some(true))
+            assert(call_kp(mut st, "GetTransactionInformation", tx_h, out_u32, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(out_u32) == .Some(TRANSACTION_OUTCOME_COMMITTED))
+
+            // Pending async cancelled via ktm_cancel_io
+            assert(guest_wr_u64(sp + 0x20u64, ov_va))
+            assert(call_kp(mut st, "GetNotificationResourceManagerAsync", rm_h, notif_va, 64u64, out_u32, sp) == 0u64)
+            assert(ktm_cancel_io(mut st, rm_h, ov_va, true) == .Some(true))
+            assert(guest_rd_u64(ov_va) == .Some(STATUS_CANCELLED_U64))
+
+            std.sync.Shared.with_mutex(mc) { mut g =>
+                assert(g.events_reset >= 2u32 && g.events_set >= 2u32 && g.iocp_posts >= 2u32)
+                assert(g.last_iocp_status == STATUS_CANCELLED_U64)
+            }
+
+            // Closing one tx handle keeps UOW alive until second handle + enlistment close
+            assert(ktm_close_handle(mut st, tx_h))
+            assert(st.ktm_txs.len() == 1u64)
+            assert(ktm_close_handle(mut st, tx_dup))
+            assert(st.ktm_txs.len() == 1u64)
+            assert(ktm_close_handle(mut st, en_h))
+            assert(st.ktm_txs.len() == 0u64)
+
+            // Superior enlistment + ReadOnly + Rollback + Recover
+            let tx2 = call_kp(mut st, "CreateTransaction", 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert(tx2 != INVALID_HANDLE_VALUE)
+            let sup_mask = TRANSACTION_NOTIFY_COMMIT_REQUEST | TRANSACTION_NOTIFY_PREPARE_COMPLETE | TRANSACTION_NOTIFY_COMMIT_COMPLETE
+            assert(guest_wr_u64(sp + 0x20u64, ENLISTMENT_SUPERIOR.to_u64()))
+            assert(guest_wr_u64(sp + 0x28u64, 0x111u64))
+            let sup_h = call_kp(mut st, "CreateEnlistment", 0u64, rm_h, tx2, sup_mask.to_u64(), sp)
+            assert(sup_h != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "CreateEnlistment", 0u64, rm_h, tx2, sup_mask.to_u64(), sp) == INVALID_HANDLE_VALUE)
+            assert(get_last_error() == ERROR_TRANSACTION_SUPERIOR_EXISTS)
+            let sub_mask = TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            assert(guest_wr_u64(sp + 0x28u64, 0x222u64))
+            let sub_h = call_kp(mut st, "CreateEnlistment", 0u64, rm_h, tx2, sub_mask.to_u64(), sp)
+            assert(sub_h != INVALID_HANDLE_VALUE)
+            assert(call_kp(mut st, "PrepareEnlistment", sub_h, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_ENLISTMENT_NOT_SUPERIOR)
+            assert(call_kp(mut st, "CommitTransactionAsync", tx2, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetNotificationResourceManager", rm_h, notif_va, 64u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_COMMIT_REQUEST))
+            assert(call_kp(mut st, "PrepareEnlistment", sup_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetNotificationResourceManager", rm_h, notif_va, 64u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_PREPARE))
+            assert(call_kp(mut st, "ReadOnlyEnlistment", sub_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "GetNotificationResourceManager", rm_h, notif_va, 64u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(notif_va + 8u64) == .Some(TRANSACTION_NOTIFY_PREPARE_COMPLETE))
+            assert(call_kp(mut st, "CommitEnlistment", sup_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(ktm_is_signaled(st, tx2) == .Some(true))
+            assert(call_kp(mut st, "RecoverResourceManager", rm_h, 0u64, 0u64, 0u64, 0u64) == 1u64)
+
+            st.destroy_with_host()
+        }
+        release_kp_mock(move mc)
+    }
+}
+
+test "powrprof capabilities legacy journaling schemes and notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mock = new_kp_mock()
+        let mc = mock.share()
+        provide { KpMockHost(move mock) } {
+            let st = new()
+            let sp = heap_alloc(mut st, 0x80u64)
+
+            // Capabilities & IsPwr*
+            let caps = heap_alloc(mut st, 80u64)
+            assert(call_kp(mut st, "GetPwrCapabilities", caps, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u8(caps + 2u64) == .Some(1u8))  // LidPresent
+            assert(guest_rd_u8(caps + 5u64) == .Some(1u8))  // SystemS3
+            assert(guest_rd_u8(caps + 30u64) == .Some(1u8)) // SystemBatteriesPresent
+            assert(call_kp(mut st, "IsPwrSuspendAllowed", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(call_kp(mut st, "IsPwrHibernateAllowed", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_kp(mut st, "IsPwrShutdownAllowed", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            // SetSuspendState privilege vs not supported; IsAdminOverrideActive preserves LastError
+            assert(call_kp(mut st, "SetSuspendState", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_PRIVILEGE_NOT_HELD)
+            assert(call_kp(mut st, "IsAdminOverrideActive", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_PRIVILEGE_NOT_HELD)
+            std.sync.Shared.with_mutex(mc) { mut g0 =>
+                g0.has_shutdown_priv = true
+            }
+            assert(call_kp(mut st, "SetSuspendState", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_NOT_SUPPORTED)
+
+            // Disk spindown defaults
+            let mx = heap_alloc(mut st, 8u64)
+            let mn = heap_alloc(mut st, 8u64)
+            assert(call_kp(mut st, "GetPwrDiskSpindownRange", mx, mn, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(mx) == .Some(3600u32) && guest_rd_u32(mn) == .Some(3u32))
+
+            // Legacy policy write/read/activate/enum/delete + rollback on failure
+            let gpol = heap_alloc(mut st, GLOBAL_POLICY_BYTES)
+            assert(guest_wr_u32(gpol, 0x1234_5678u32))
+            assert(call_kp(mut st, "WriteGlobalPwrPolicy", gpol, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            let gpol_out = heap_alloc(mut st, GLOBAL_POLICY_BYTES)
+            assert(call_kp(mut st, "ReadGlobalPwrPolicy", gpol_out, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(gpol_out) == .Some(0x1234_5678u32))
+
+            let id_va = heap_alloc(mut st, 8u64)
+            assert(guest_wr_u32(id_va, 3u32))
+            let nm_w = kp_wstr(mut st, "Custom")
+            let ds_w = kp_wstr(mut st, "Desc")
+            let spol = heap_alloc(mut st, SCHEME_POLICY_BYTES)
+            assert(guest_wr_u32(spol, 0xABCDu32))
+            assert(call_kp(mut st, "WritePwrScheme", id_va, nm_w, ds_w, spol, 0u64) == 1u64)
+
+            // Inject failure on 2nd write ("policies" for user) during WritePwrScheme and confirm rollback
+            std.sync.Shared.with_mutex(mc) { mut g1 =>
+                g1.fail_set_value_name = .Some("description")
+                g1.fail_set_countdown = 0u32
+            }
+            let spol2 = heap_alloc(mut st, SCHEME_POLICY_BYTES)
+            assert(guest_wr_u32(spol2, 0x9999u32))
+            assert(call_kp(mut st, "WritePwrScheme", id_va, nm_w, ds_w, spol2, 0u64) == 0u64)
+            let spol_out = heap_alloc(mut st, SCHEME_POLICY_BYTES)
+            assert(call_kp(mut st, "ReadPwrScheme", 3u64, spol_out, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(spol_out) == .Some(0xABCDu32)) // rolled back!
+
+            assert(call_kp(mut st, "SetActivePwrScheme", 3u64, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            let act_va = heap_alloc(mut st, 8u64)
+            assert(call_kp(mut st, "GetActivePwrScheme", act_va, 0u64, 0u64, 0u64, 0u64) == 1u64)
+            assert(guest_rd_u32(act_va) == .Some(3u32))
+            assert(call_kp(mut st, "DeletePwrScheme", 3u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_ACCESS_DENIED)
+            assert(call_kp(mut st, "EnumPwrSchemes", 0x5000u64, 0xBEEFu64, 0u64, 0u64, 0u64) == 1u64)
+
+            // GUID schemes: enumerate, read DC host timer, write AC, friendly name, cm_duplicate/delete
+            let sz_va = heap_alloc(mut st, 8u64)
+            let buf_va = heap_alloc(mut st, 128u64)
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            assert(guest_wr_u64(sp + 0x28u64, 0u64))
+            assert(guest_wr_u64(sp + 0x30u64, sz_va))
+            assert(call_kp(mut st, "PowerEnumerate", 0u64, 0u64, 0u64, POWER_ACCESS_SCHEME.to_u64(), sp) == ERROR_MORE_DATA.to_u64())
+            assert(guest_rd_u32(sz_va) == .Some(16u32))
+
+            let bal_va = heap_alloc(mut st, 16u64)
+            let sub_va = heap_alloc(mut st, 16u64)
+            let set_va = heap_alloc(mut st, 16u64)
+            assert(write_guid(bal_va, GUID_TYPICAL_POWER_SAVINGS))
+            assert(write_guid(sub_va, GUID_VIDEO_SUBGROUP))
+            assert(write_guid(set_va, GUID_VIDEO_DIM_TIMEOUT))
+            assert(guest_wr_u64(sp + 0x20u64, act_va))
+            assert(call_kp(mut st, "PowerReadDCValueIndex", 0u64, bal_va, sub_va, set_va, sp) == 0u64)
+            assert(guest_rd_u32(act_va) == .Some(120u32))
+            assert(guest_wr_u64(sp + 0x20u64, 300u64))
+            assert(call_kp(mut st, "PowerWriteACValueIndex", 0u64, bal_va, sub_va, set_va, sp) == 0u64)
+            assert(guest_wr_u32(sz_va, 16u32))
+            assert(guest_wr_u64(sp + 0x20u64, mx))
+            assert(guest_wr_u64(sp + 0x28u64, buf_va))
+            assert(guest_wr_u64(sp + 0x30u64, sz_va))
+            assert(call_kp(mut st, "PowerReadACValue", 0u64, bal_va, sub_va, set_va, sp) == 0u64)
+            assert(guest_rd_u32(mx) == .Some(REG_DWORD) && guest_rd_u32(buf_va) == .Some(300u32))
+
+            assert(guest_wr_u32(sz_va, 128u32))
+            assert(guest_wr_u64(sp + 0x20u64, buf_va))
+            assert(guest_wr_u64(sp + 0x28u64, sz_va))
+            assert(call_kp(mut st, "PowerReadFriendlyName", 0u64, bal_va, 0u64, 0u64, sp) == 0u64)
+            assert(read_wide_z_opt(buf_va, 64u64) == .Some("Balanced"))
+
+            let dup_res = cm_duplicate(mut st, GUID_TYPICAL_POWER_SAVINGS.to_le_bytes(), false, [0u8; 16])
+            let .Ok(dup_bytes) = dup_res else { assert(false); return }
+            assert(cm_set_active(st, dup_bytes) == 0u32)
+            assert(cm_delete(mut st, dup_bytes) == ERROR_ACCESS_DENIED)
+            assert(cm_restore_all(mut st) == 0u32)
+
+            // Policy OVERRIDE blocks PowerWriteACValueIndex with ERROR_ACCESS_DISABLED_BY_POLICY
+            let ov_path = join_reg_path("SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings", SET_VIDEODIM_KEY)
+            assert(hive_set_machine_dword(ov_path, "ACSettingIndex", 45u32) == 0u32)
+            assert(guest_wr_u64(sp + 0x20u64, 999u64))
+            assert(call_kp(mut st, "PowerWriteACValueIndex", 0u64, bal_va, sub_va, set_va, sp) == ERROR_ACCESS_DISABLED_BY_POLICY.to_u64())
+
+            // Notifications & effective power mode
+            let sg_va = heap_alloc(mut st, 16u64)
+            let nh_va = heap_alloc(mut st, 8u64)
+            assert(write_guid(sg_va, GUID_CONSOLE_DISPLAY_STATE))
+            assert(call_kp(mut st, "PowerSettingRegisterNotification", sg_va, DEVICE_NOTIFY_WINDOW_HANDLE.to_u64(), 0x8000u64, nh_va, 0u64) == 0u64)
+            let nh = guest_rd_u64(nh_va) ?? 0u64
+            dispatch_display_power_state(mut st, false)
+            assert(call_kp(mut st, "PowerSettingUnregisterNotification", nh, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            let eh_va = heap_alloc(mut st, 8u64)
+            assert(call_kp(mut st, "PowerRegisterForEffectivePowerModeNotifications", 2u64, 0x6000u64, 0x123u64, eh_va, 0u64) == 0u64)
+            let eh = guest_rd_u64(eh_va) ?? 0u64
+            dispatch_low_power_mode(mut st, true)
+            assert(call_kp(mut st, "PowerUnregisterFromEffectivePowerModeNotifications", eh, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            std.sync.Shared.with_mutex(mc) { mut g2 =>
+                assert(g2.win_broadcasts == 2u32) // initial true + transition false
+                assert(g2.cb_calls >= 3u32)       // EnumPwrSchemes + initial Balanced + transition BatterySaver
+                assert(g2.cb_last_a0 == EFFECTIVE_POWER_MODE_BATTERY_SAVER.to_u64())
+            }
+
+            st.destroy_with_host()
+        }
+        release_kp_mock(move mc)
+    }
+}

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/newdev.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/newdev/main.c:
+// Copyright 2003 Ulrich Czekalla
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `newdev.dll`: Windows New Device & Plug-and-Play Driver Installation API (18 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv const NEWDEV_MAX_STR: u64 = 4096u64
+priv const NEWDEV_MAX_DEVICES: u32 = 65_536u32
+
+priv fn record_installed_inf(mut st: DevStor2State, inf: str) {
+    let key = to_ascii_lower(inf.trim())
+    if !key.is_empty() {
+        let _ = st.installed_infs.insert(move key)
+    }
+}
+
+priv fn valid_devinfo_data(
+    dev_set: u64,
+    dev_data: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if is_invalid_handle(dev_set) || dev_data == 0u64 { return false }
+    (guest_rd_u32(dev_data) ?? 0u32) == SP_DEVINFO_DATA_SIZE
+}
+
+priv fn multi_sz_hardware_id_matches(target_id: str, buf: [u8]) -> bool {
+    let i = 0u64
+    while i + 2u64 <= buf.len() {
+        let entry = std.bytes.Bytes.new()
+        while i + 2u64 <= buf.len() {
+            let u = get_u16_le(buf, i)
+            i += 2u64
+            if u == 0u16 { break }
+            entry.push_u16_le(u)
+        }
+        if entry.is_empty() { break }
+        if (try win32_rt_base.utf16le_to_utf8_lossy(entry.view_of())).ok() is .Some(s) {
+            if std.text.eq_ignore_ascii_case(s, target_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn newdev_zero_reboot(p_reboot: u64) needs { port_guest_mem.GuestMemSys } {
+    if p_reboot != 0u64 {
+        let _ = guest_wr_u32(p_reboot, 0u32)
+    }
+}
+
+priv fn newdev_install_simple(p_reboot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    newdev_zero_reboot(p_reboot)
+    set_last_error(ERROR_SUCCESS)
+    1u64
+}
+
+priv fn newdev_update_pnp_str(
+    mut st: DevStor2State,
+    hw_id: str,
+    inf: str,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if (flags & (INSTALLFLAG_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    if hw_id.is_empty() || inf.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(dev_set) = DevStor2Host.setup_get_class_devs_all() else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if is_invalid_handle(dev_set) {
+        return 0u64
+    }
+    for idx in 0u32..NEWDEV_MAX_DEVICES {
+        let .Some(prop_buf) = DevStor2Host.setup_enum_device_hwids(dev_set, idx) else {
+            break
+        }
+        if multi_sz_hardware_id_matches(hw_id, prop_buf.view_of()) {
+            let _ = DevStor2Host.setup_build_compat_driver_for_inf(dev_set, idx, inf)
+        }
+    }
+    DevStor2Host.setup_destroy_device_info_list(dev_set)
+    record_installed_inf(mut st, inf)
+    set_last_error(ERROR_SUCCESS)
+    1u64
+}
+
+priv fn newdev_update_pnp_w(
+    mut st: DevStor2State,
+    hardware_id: u64,
+    inf_path: u64,
+    flags: u32,
+    reboot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    newdev_zero_reboot(reboot)
+    if (flags & (INSTALLFLAG_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    let .Some(hw_id) = read_wide_z_opt(hardware_id, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(inf) = read_wide_z_opt(inf_path, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    newdev_update_pnp_str(mut st, hw_id, inf, flags)
+}
+
+priv fn newdev_update_pnp_a(
+    mut st: DevStor2State,
+    hardware_id: u64,
+    inf_path: u64,
+    flags: u32,
+    reboot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    newdev_zero_reboot(reboot)
+    let .Some(hw_id) = read_ansi_z_opt(hardware_id, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(inf) = read_ansi_z_opt(inf_path, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    newdev_update_pnp_str(mut st, hw_id, inf, flags)
+}
+
+priv fn newdev_install_driver_str(
+    mut st: DevStor2State,
+    inf: str,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (DIIRFLAG_SYSTEM_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    if inf.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    record_installed_inf(mut st, inf)
+    set_last_error(ERROR_SUCCESS)
+    1u64
+}
+
+priv fn newdev_install_driver_w(
+    mut st: DevStor2State,
+    inf_path: u64,
+    flags: u32,
+    reboot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    newdev_zero_reboot(reboot)
+    if (flags & (DIIRFLAG_SYSTEM_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    let .Some(inf) = read_wide_z_opt(inf_path, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    newdev_install_driver_str(mut st, inf, flags)
+}
+
+priv fn newdev_install_driver_a(
+    mut st: DevStor2State,
+    inf_path: u64,
+    flags: u32,
+    reboot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    newdev_zero_reboot(reboot)
+    let .Some(inf) = read_ansi_z_opt(inf_path, NEWDEV_MAX_STR) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    newdev_install_driver_str(mut st, inf, flags)
+}
+
+priv fn newdev_device_op(
+    dev_set: u64,
+    dev_data: u64,
+    need_reboot: u64,
+    ok_ret: u64,
+    ok_err: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    newdev_zero_reboot(need_reboot)
+    if !valid_devinfo_data(dev_set, dev_data) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    set_last_error(ok_err)
+    ok_ret
+}
+
+pub fn dispatch_newdev(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    match local_id {
+        // 1: DiInstallDevice(hwnd, set, data, drv, flags, reboot)
+        1u64 => newdev_device_op(a.rdx, a.r8, a.arg(5u64), 1u64, ERROR_SUCCESS)
+        // 2: DiInstallDriverA(parent, inf, flags, reboot)
+        2u64 => newdev_install_driver_a(mut st, a.rdx, low_u32(a.r8), a.r9)
+        // 3: DiInstallDriverW(parent, inf, flags, reboot)
+        3u64 => newdev_install_driver_w(mut st, a.rdx, low_u32(a.r8), a.r9)
+        // 4: DiRollbackDriver(set, data, hwnd, flags, reboot)
+        4u64 => newdev_device_op(a.rcx, a.rdx, a.arg(4u64), 0u64, ERROR_NO_MORE_ITEMS)
+        // 5: DiShowUpdateDevice(hwnd, set, data, flags, reboot)
+        5u64 => newdev_device_op(a.rdx, a.r8, a.arg(4u64), 0u64, ERROR_CANCELLED)
+        // 6: DiUninstallDevice(hwnd, set, data, flags, reboot)
+        6u64 => newdev_device_op(a.rdx, a.r8, a.arg(4u64), 1u64, ERROR_SUCCESS)
+        // 7: InstallNewDevice(hwnd, class_guid, p_reboot)
+        7u64 => newdev_install_simple(a.r8)
+        // 8: InstallSelectedDriver(hwnd, set, reserved, backup, p_reboot)
+        8u64 => newdev_install_simple(a.arg(4u64))
+        // 11: UpdateDriverForPlugAndPlayDevicesA(parent, hw, inf, flags, reboot)
+        11u64 => newdev_update_pnp_a(mut st, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
+        // 12: UpdateDriverForPlugAndPlayDevicesW(parent, hw, inf, flags, reboot)
+        12u64 => newdev_update_pnp_w(mut st, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
+        // 0: DeviceInternetSettingUiW, 9: InstallWindowsUpdateDriver,
+        // 10: SetInternetPolicies, 13..=17: pDi*
+        0u64 | 9u64 | 10u64 | 13u64 | 14u64 | 15u64 | 16u64 | 17u64 => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            0u64
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            0u64
+        }
+    }
+}

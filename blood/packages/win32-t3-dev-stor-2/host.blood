@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room fail-closed host service contract (`DevStor2Host`) and shared
+// snapshot DTOs for `win32_t3_dev_stor_2` (slot `0xB4`).
+
+namespace win32_t3_dev_stor_2
+
+// ---------------------------------------------------------------------------
+// Host bridge DTOs
+// ---------------------------------------------------------------------------
+
+/// Registry value returned by `DevStor2Host.reg_query_value`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Active power supply class (`SYSTEM_POWER_CONDITION`: `0=Ac`, `1=Battery`, `2=Ups`).
+@derive(Copy, Eq, Show)
+pub enum PowerSupply {
+    Ac
+    Battery
+    Ups
+}
+
+pub fn PowerSupply.to_u32(s: PowerSupply) -> u32 {
+    match s {
+        .Ac => 0u32
+        .Battery => 1u32
+        .Ups => 2u32
+    }
+}
+
+/// Single connected internal battery or UPS sample (missing readings are `.None`).
+@derive(Copy, Default, Eq, Show)
+pub struct BatterySample {
+    pub ups: bool = false
+    pub charging: bool = false
+    pub discharging: bool = false
+    pub maximum: Option<i32> = .None
+    pub remaining: Option<i32> = .None
+    pub current_ma: Option<i32> = .None
+    pub voltage_mv: Option<i32> = .None
+    pub minutes: Option<i32> = .None
+}
+
+/// Power source domain for AC/DC timer settings (`powrprof/scheme.rs`).
+@derive(Copy, Eq, Show)
+pub enum PowerSource {
+    Ac
+    Dc
+}
+
+pub fn PowerSource.reg_value_name(s: PowerSource) -> str {
+    match s {
+        .Ac => "ACSettingIndex"
+        .Dc => "DCSettingIndex"
+    }
+}
+
+/// Host battery-source snapshot delivered by `DevStor2Host.query_battery_samples`.
+@derive(Eq, Show)
+pub struct HostBatteryInput {
+    pub supply: PowerSupply
+    pub samples: Vec<BatterySample>
+}
+
+/// Host power-timeout snapshot for the 3 standard timers (`[dim, disk, sleep]`, seconds).
+@derive(Copy, Default, Eq, Show)
+pub struct PowerTimeouts {
+    pub source: Option<PowerSource> = .None
+    pub dim_seconds: Option<u32> = .None
+    pub disk_seconds: Option<u32> = .None
+    pub sleep_seconds: Option<u32> = .None
+}
+
+/// One imported power scheme setting row (matches `win32-sechost-cfgmgr-ext`).
+@derive(Copy, Eq, Show)
+pub struct PowSettingEntry {
+    pub subgroup: [u8; 16]
+    pub setting: [u8; 16]
+    pub has_ac: bool
+    pub ac_value: u32
+    pub has_dc: bool
+    pub dc_value: u32
+}
+
+/// `USB_INTERFACE_DESCRIPTOR` (9 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct UsbInterfaceDesc {
+    pub b_length: u8 = 9u8
+    pub b_descriptor_type: u8 = 0x04u8
+    pub b_interface_number: u8 = 0u8
+    pub b_alternate_setting: u8 = 0u8
+    pub b_num_endpoints: u8 = 0u8
+    pub b_interface_class: u8 = 0u8
+    pub b_interface_sub_class: u8 = 0u8
+    pub b_interface_protocol: u8 = 0u8
+    pub i_interface: u8 = 0u8
+}
+
+/// `WINUSB_PIPE_INFORMATION` (12 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct WinUsbPipeInfo {
+    pub pipe_type: u32 = 0u32
+    pub pipe_id: u8 = 0u8
+    pub maximum_packet_size: u16 = 0u16
+    pub interval: u8 = 0u8
+}
+
+/// One alternate setting descriptor and its endpoint pipes.
+@derive(Eq, Show)
+pub struct WinUsbAltSetting {
+    pub desc: UsbInterfaceDesc
+    pub pipes: Vec<WinUsbPipeInfo>
+}
+
+/// Tracked `WINUSB_INTERFACE_HANDLE` descriptor and policy snapshot.
+pub struct WinUsbInterface {
+    pub device_speed: u8
+    pub current_alt_setting: u8
+    pub alt_settings: Vec<WinUsbAltSetting>
+    pub associated: Vec<u64>
+    /// Keyed by `(pipe_id << 32) | policy_type`.
+    pub pipe_policies: Map<u64, Vec<u8>>
+    /// Keyed by `policy_type`.
+    pub power_policies: Map<u32, Vec<u8>>
+    /// Keyed by `(descriptor_type << 8) | index`.
+    pub descriptors: Map<u32, Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`DevStor2Host`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_t3_dev_stor_2` to `port-runner`.
+///
+/// The default `DevStor2Host.Unavailable` layer fails closed without invoking
+/// guest callbacks, mutating host/registry/VFS state, granting privileges,
+/// accepting foreign IOCP/service handles, or fabricating USB/power hardware.
+pub service DevStor2Host default DevStor2Host.Unavailable {
+    // --- Memory, identity & guest callbacks ---
+    /// Return `true` iff guest span `[addr, addr + len)` is accessible.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Current Win32 thread ID (`GetCurrentThreadId`, used by KTM `CancelIo`).
+    fn current_thread_id() -> u32
+    /// Optional deterministic/host GUID generator (`.None` falls back to `port_guest_mem.random_u64`).
+    fn random_guid() -> Option<port_bytes.Guid>
+    /// Invoke a Win64 guest function pointer with up to 7 integer/pointer arguments.
+    fn call_guest7(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> Option<u64>
+
+    // --- KTM kernel handle / sync / IOCP bridges ---
+    /// Allocate an external kernel handle for `(kind, obj_id, inherit)`.
+    /// `.None` requests a package-local dense `u32` handle.
+    fn ktm_alloc_handle(kind: u32, obj_id: u32, inherit: bool) -> Option<u64>
+    /// Register the process-wide `CancelIo`/`CancelIoEx` hook if needed.
+    fn ktm_ensure_cancel_hook()
+    /// Wake any host waiters waiting on a KTM transaction or resource manager.
+    fn ktm_notify_waiters()
+    /// Wait for a KTM object (`kind`, `obj_id`) up to `timeout_ms` (`INFINITE` = forever).
+    /// Returns `0` when signaled/recheck, `WAIT_TIMEOUT`, or a Win32 error code.
+    fn ktm_wait_object(kind: u32, obj_id: u32, timeout_ms: u32) -> u32
+    /// Reset a Win32 event handle referenced by `OVERLAPPED.hEvent`.
+    fn reset_event(h_event: u64) -> bool
+    /// Signal a Win32 event handle referenced by `OVERLAPPED.hEvent`.
+    fn set_event(h_event: u64) -> bool
+    /// Return `true` iff `h_port` is a valid `IoCompletionPort` handle.
+    fn is_valid_iocp(h_port: u64) -> bool
+    /// Post a completion packet to an `IoCompletionPort`.
+    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, status: u64) -> bool
+    /// Delegate `CommitTransaction{,Async}` for non-KTM-table kernel handles (`NtCommitTransaction`).
+    fn nt_commit_transaction(handle: u64, wait: bool) -> i32
+
+    // --- Process-local Win32 registry bridge (`powrprof`) ---
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, subkey: str) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value(hkey: u64, name: str) -> Result<HostRegValue, u32>
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_key(root: u64, subkey: str) -> u32
+    fn reg_delete_tree(root: u64, subkey: str) -> u32
+    fn reg_enum_key_names(hkey: u64) -> Result<Vec<str>, u32>
+    fn reg_query_info_counts(hkey: u64) -> Result<(u32, u32), u32>
+
+    // --- Power / privilege / SCM / window delivery bridges (`powrprof`) ---
+    /// Verify the caller token holds `luid_low` (e.g. `SE_SHUTDOWN_PRIVILEGE = 19`).
+    /// Returns `0` if held, else `ERROR_PRIVILEGE_NOT_HELD` / Win32 error.
+    fn require_privilege(luid_low: u32) -> u32
+    /// Return `true` iff the host reports full sleep (`IOPMSleepEnabled`).
+    fn power_sleep_enabled() -> bool
+    /// Return `true` iff the host exposes a physical lid (`AppleClamshellState`).
+    fn power_lid_present() -> bool
+    /// Snapshot active power supply and connected battery/UPS samples.
+    fn query_battery_samples() -> Option<HostBatteryInput>
+    /// Snapshot host power timeouts for the active power source.
+    fn query_power_timeouts() -> PowerTimeouts
+    /// Query current display power state (`true` = awake, `false` = asleep).
+    fn query_display_power_on() -> Option<bool>
+    /// Query current OS low-power mode state.
+    fn query_low_power_mode() -> Option<bool>
+    /// Ensure the host low-power-mode observer is installed.
+    fn ensure_low_power_observer() -> bool
+    /// Ensure the host power/display/source monitor loop is running.
+    fn ensure_power_monitor_started()
+    /// Resolve a `SERVICE_STATUS_HANDLE` into `(handler_ex_va, context)`.
+    fn resolve_service_power_handler(service_handle: u64) -> Result<(u64, u64), u32>
+    /// Synchronously send `WM_POWERBROADCAST` (`wparam`, `lparam_va`) to `hwnd`.
+    fn send_window_powerbroadcast(hwnd: u64, wparam: u32, lparam_va: u64) -> bool
+
+    // --- SetupAPI bridge (`newdev`) ---
+    /// Open `SetupDiGetClassDevsW(DIGCF_ALLCLASSES)`; `.None` when unavailable.
+    fn setup_get_class_devs_all() -> Option<u64>
+    /// Read raw `SPDRP_HARDWAREID` (`REG_MULTI_SZ` UTF-16LE bytes) for device `index`.
+    /// Returns `.None` when no more devices exist, `.Some(vec)` (possibly empty) otherwise.
+    fn setup_enum_device_hwids(dev_set: u64, index: u32) -> Option<Vec<u8>>
+    /// Apply `DI_ENUMSINGLEINF` + `inf_path` and build compatible driver list for `index`.
+    fn setup_build_compat_driver_for_inf(dev_set: u64, index: u32, inf_path: str) -> bool
+    /// Destroy a device info set returned by `setup_get_class_devs_all`.
+    fn setup_destroy_device_info_list(dev_set: u64)
+
+    // --- VFS bridge (`virtdisk`) ---
+    /// Return regular-file byte length for `win_path`, or Win32 error (`ERROR_FILE_NOT_FOUND`).
+    fn vfs_file_size(win_path: str) -> Result<u64, u32>
+    /// Read `len` bytes at `offset` from `win_path`.
+    fn vfs_read_at(win_path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32>
+    /// Create a brand-new file exclusively and write `data` (`0`, `ERROR_FILE_EXISTS`, `ERROR_ACCESS_DENIED`, `ERROR_GEN_FAILURE`).
+    fn vfs_create_new_write(win_path: str, data: [u8]) -> u32
+
+    // --- Optional USB bridge (`winusb`) ---
+    /// Open a host-backed WinUSB interface for `device_handle` (`.None` when unsupported).
+    fn winusb_open_device(device_handle: u64) -> Option<WinUsbInterface>
+}
+
+/// Default fail-closed `DevStor2Host` layer.
+pub layer DevStor2Host.Unavailable: DevStor2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn random_guid() -> Option<port_bytes.Guid> { .None }
+    fn call_guest7(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64,
+        _a3: u64, _a4: u64, _a5: u64, _a6: u64,
+    ) -> Option<u64> { .None }
+
+    fn ktm_alloc_handle(_kind: u32, _obj_id: u32, _inherit: bool) -> Option<u64> { .None }
+    fn ktm_ensure_cancel_hook() {}
+    fn ktm_notify_waiters() {}
+    fn ktm_wait_object(_kind: u32, _obj_id: u32, _timeout_ms: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reset_event(_h_event: u64) -> bool { false }
+    fn set_event(_h_event: u64) -> bool { false }
+    fn is_valid_iocp(_h_port: u64) -> bool { false }
+    fn post_iocp(_h_port: u64, _bytes: u32, _key: u64, _overlapped: u64, _status: u64) -> bool { false }
+    fn nt_commit_transaction(_handle: u64, _wait: bool) -> i32 { STATUS_INVALID_HANDLE }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_key(_root: u64, _subkey: str) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> Result<HostRegValue, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key(_root: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_root: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_names(_hkey: u64) -> Result<Vec<str>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_query_info_counts(_hkey: u64) -> Result<(u32, u32), u32> { .Err(ERROR_NOT_SUPPORTED) }
+
+    fn require_privilege(_luid_low: u32) -> u32 { ERROR_PRIVILEGE_NOT_HELD }
+    fn power_sleep_enabled() -> bool { false }
+    fn power_lid_present() -> bool { false }
+    fn query_battery_samples() -> Option<HostBatteryInput> { .None }
+    fn query_power_timeouts() -> PowerTimeouts { PowerTimeouts.default() }
+    fn query_display_power_on() -> Option<bool> { .None }
+    fn query_low_power_mode() -> Option<bool> { .None }
+    fn ensure_low_power_observer() -> bool { false }
+    fn ensure_power_monitor_started() {}
+    fn resolve_service_power_handler(_service_handle: u64) -> Result<(u64, u64), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn send_window_powerbroadcast(_hwnd: u64, _wparam: u32, _lparam_va: u64) -> bool { false }
+
+    fn setup_get_class_devs_all() -> Option<u64> { .None }
+    fn setup_enum_device_hwids(_dev_set: u64, _index: u32) -> Option<Vec<u8>> { .None }
+    fn setup_build_compat_driver_for_inf(_dev_set: u64, _index: u32, _inf_path: str) -> bool { false }
+    fn setup_destroy_device_info_list(_dev_set: u64) {}
+
+    fn vfs_file_size(_win_path: str) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn vfs_read_at(_win_path: str, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn vfs_create_new_write(_win_path: str, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn winusb_open_device(_device_handle: u64) -> Option<WinUsbInterface> { .None }
+}

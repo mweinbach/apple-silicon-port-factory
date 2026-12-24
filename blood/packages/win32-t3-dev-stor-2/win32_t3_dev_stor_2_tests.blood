@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for `win32_t3_dev_stor_2` (slot `0xB4`): export table,
+// `DllRegistry` preservation/upgrade, `fltlib`, `msports`, `newdev`, `virtdisk`,
+// `winusb`, and `wofutil`.
+
+namespace win32_t3_dev_stor_2
+
+priv const DBGHELP_IMM_POWRPROF_EXPORTS: [str; 7] = [
+    "CallNtPowerInformation",
+    "PowerDeterminePlatformRole",
+    "PowerDeterminePlatformRoleEx",
+    "PowerGetActiveScheme",
+    "PowerReadACValueIndex",
+    "PowerRegisterSuspendResumeNotification",
+    "PowerUnregisterSuspendResumeNotification",
+]
+
+priv const EXCLUDED_KTM_STUBS: [str; 3] = [
+    "PrivPropagationComplete",
+    "PrivPropagationFailed",
+    "PrivRegisterProtocolAddressInformation",
+]
+
+priv fn call_sym(
+    mut st: DevStor2State,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(id) = export_id_by_name(name) else { assert(false); return 0u64 }
+    let .Some(va) = export_va(id) else { assert(false); return 0u64 }
+    let .Some(ret) = dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) else {
+        assert(false)
+        return 0u64
+    }
+    ret
+}
+
+priv fn alloc_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(s)
+    let va = heap_alloc_copy(mut st, bytes.view_of())
+    assert(va != 0u64)
+    va
+}
+
+priv fn alloc_cstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let va = heap_alloc_copy(mut st, v.view_of())
+    assert(va != 0u64)
+    va
+}
+
+priv struct DevMockData {
+    vfs: Map<str, Vec<u8>>
+    setup_hwids: Vec<Vec<u8>>
+    setup_built_count: u32
+    setup_destroyed: bool
+    usb_open_ok: bool
+}
+
+priv fn release_dev_mock(move s: std.sync.Shared<std.sync.Mutex<DevMockData>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer DevMockHost(move shared: std.sync.Shared<std.sync.Mutex<DevMockData>>): DevStor2Host {
+    defer release_dev_mock(move shared)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn current_thread_id() -> u32 { 7u32 }
+    fn random_guid() -> Option<port_bytes.Guid> { .None }
+    fn call_guest7(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> Option<u64> { .None }
+    fn ktm_alloc_handle(_k: u32, _o: u32, _i: bool) -> Option<u64> { .None }
+    fn ktm_ensure_cancel_hook() {}
+    fn ktm_notify_waiters() {}
+    fn ktm_wait_object(_k: u32, _o: u32, _t: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reset_event(_h: u64) -> bool { false }
+    fn set_event(_h: u64) -> bool { false }
+    fn is_valid_iocp(_h: u64) -> bool { false }
+    fn post_iocp(_p: u64, _b: u32, _k: u64, _o: u64, _s: u64) -> bool { false }
+    fn nt_commit_transaction(_h: u64, _w: bool) -> i32 { STATUS_INVALID_HANDLE }
+    fn reg_open_key(_r: u64, _s: str, _a: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_create_key(_r: u64, _s: str) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_close_key(_h: u64) {}
+    fn reg_query_value(_h: u64, _n: str) -> Result<HostRegValue, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_set_value(_h: u64, _n: str, _t: u32, _d: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_h: u64, _n: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key(_r: u64, _s: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_r: u64, _s: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_names(_h: u64) -> Result<Vec<str>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_query_info_counts(_h: u64) -> Result<(u32, u32), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn require_privilege(_l: u32) -> u32 { ERROR_PRIVILEGE_NOT_HELD }
+    fn power_sleep_enabled() -> bool { false }
+    fn power_lid_present() -> bool { false }
+    fn query_battery_samples() -> Option<HostBatteryInput> { .None }
+    fn query_power_timeouts() -> PowerTimeouts { PowerTimeouts.default() }
+    fn query_display_power_on() -> Option<bool> { .None }
+    fn query_low_power_mode() -> Option<bool> { .None }
+    fn ensure_low_power_observer() -> bool { false }
+    fn ensure_power_monitor_started() {}
+    fn resolve_service_power_handler(_h: u64) -> Result<(u64, u64), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn send_window_powerbroadcast(_h: u64, _w: u32, _l: u64) -> bool { false }
+
+    fn setup_get_class_devs_all() -> Option<u64> { .Some(0x100u64) }
+    fn setup_enum_device_hwids(_dev_set: u64, index: u32) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let out: Option<Vec<u8>> = if index.to_u64() < g.setup_hwids.len() {
+                .Some(clone_bytes(g.setup_hwids[index.to_u64()].view_of()))
+            } else {
+                .None
+            }
+            out
+        }
+    }
+    fn setup_build_compat_driver_for_inf(_dev_set: u64, _index: u32, _inf_path: str) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            g.setup_built_count += 1u32
+        }
+        true
+    }
+    fn setup_destroy_device_info_list(_dev_set: u64) {
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            g.setup_destroyed = true
+        }
+    }
+
+    fn vfs_file_size(win_path: str) -> Result<u64, u32> {
+        let k = to_ascii_lower(win_path)
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<u64, u32> = match g.vfs.get_view(k) {
+                .Some(data) => .Ok(data.len())
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+            res
+        }
+    }
+    fn vfs_read_at(win_path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
+        let k = to_ascii_lower(win_path)
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let res: Result<Vec<u8>, u32> = match g.vfs.get_view(k) {
+                .Some(data) => {
+                    if offset + len <= data.len() {
+                        .Ok(clone_bytes(data.view_of()[offset..(offset + len)]))
+                    } else {
+                        .Err(ERROR_GEN_FAILURE)
+                    }
+                }
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+            res
+        }
+    }
+    fn vfs_create_new_write(win_path: str, data: [u8]) -> u32 {
+        let k = to_ascii_lower(win_path)
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            let rc = if g.vfs.contains(k) {
+                ERROR_FILE_EXISTS
+            } else {
+                g.vfs.insert(move k, clone_bytes(data))
+                ERROR_SUCCESS
+            }
+            rc
+        }
+    }
+
+    fn winusb_open_device(_device_handle: u64) -> Option<WinUsbInterface> {
+        let ok = std.sync.Shared.with_mutex(shared) { mut g =>
+            let ok = g.usb_open_ok
+            ok
+        }
+        if !ok { return .None }
+        let pipes: Vec<WinUsbPipeInfo> = [
+            WinUsbPipeInfo { pipe_type: 2u32, pipe_id: 0x81u8, maximum_packet_size: 512u16, interval: 0u8 },
+        ]
+        let alts: Vec<WinUsbAltSetting> = [
+            WinUsbAltSetting {
+                desc: UsbInterfaceDesc {
+                    b_length: 9u8, b_descriptor_type: 0x04u8, b_interface_number: 0u8,
+                    b_alternate_setting: 0u8, b_num_endpoints: 1u8, b_interface_class: 0xFFu8,
+                    b_interface_sub_class: 0x01u8, b_interface_protocol: 0x02u8, i_interface: 0u8,
+                }
+                pipes: move pipes
+            },
+        ]
+        let descs: Map<u32, Vec<u8>> = Map.new()
+        descs.insert((0x01u32 << 8u32) | 0u32, [18u8, 1u8, 0u8, 2u8])
+        .Some(WinUsbInterface {
+            device_speed: WINUSB_HIGH_SPEED
+            current_alt_setting: 0u8
+            alt_settings: move alts
+            associated: [0x0055_9999u64]
+            pipe_policies: Map.new()
+            power_policies: Map.new()
+            descriptors: move descs
+        })
+    }
+}
+
+test "export table integrity registration preservation and destroy" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_B400_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 184u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 184u64 * 16u64)
+    assert(DISPATCH_END < DISPATCH_BAND_END)
+    assert(NEW_BUILTIN_DLL_NAMES.len() == 7u64)
+    for d in NEW_BUILTIN_DLL_NAMES {
+        assert(d != "powrprof.dll")
+    }
+
+    let seen: Set<str> = Set.new()
+    let c_flt = 0u64
+    let c_ktm = 0u64
+    let c_msp = 0u64
+    let c_nd = 0u64
+    let c_pow = 0u64
+    let c_vd = 0u64
+    let c_usb = 0u64
+    let c_wof = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert(false); continue }
+        let .Some(dll) = export_dll_by_id(i) else { assert(false); continue }
+        assert(ordinal_for_id(i).is_none())
+        assert(seen.insert(name.clone()))
+        for skip in DBGHELP_IMM_POWRPROF_EXPORTS { assert(name != skip) }
+        for stub in EXCLUDED_KTM_STUBS { assert(name != stub) }
+        if dll == DLL_FLTLIB { c_flt += 1u64 }
+        else if dll == DLL_KTMW32 { c_ktm += 1u64 }
+        else if dll == DLL_MSPORTS { c_msp += 1u64 }
+        else if dll == DLL_NEWDEV { c_nd += 1u64 }
+        else if dll == DLL_POWRPROF { c_pow += 1u64 }
+        else if dll == DLL_VIRTDISK { c_vd += 1u64 }
+        else if dll == DLL_WINUSB { c_usb += 1u64 }
+        else if dll == DLL_WOFUTIL { c_wof += 1u64 }
+        else { assert(false) }
+        let .Some(va) = export_va(i) else { assert(false); continue }
+        assert(export_id_from_va(va) == .Some(i))
+        assert(is_dispatch_va(va))
+    }
+    assert(c_flt == 29u64 && c_ktm == 41u64 && c_msp == 11u64 && c_nd == 18u64)
+    assert(c_pow == 31u64 && c_vd == 21u64 && c_usb == 22u64 && c_wof == 11u64)
+    assert(export_name_by_id(184u64).is_none())
+    assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+    assert(!is_dispatch_va(DISPATCH_END))
+
+    // Atomic validation of register_exports_at
+    let reg_bad = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg_bad, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg_bad, DISPATCH_BASE, 0u64)).is_err())
+    assert((try register_exports_at(mut reg_bad, std.u64.MAX - 8u64, 16u64)).is_err())
+
+    // Preserve direct concrete FnPtr/DataPtr; upgrade WineStub and Forward
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("fltlib.dll", .Name("FilterLoad"), .FnPtr(0x1111_2222u64))
+    reg.register_export("msports.dll", .Name("ComDBOpen"), .DataPtr(0x3333_4444u64))
+    reg.register_export("wofutil.dll", .Name("WofIsExternalFile"), .WineStub { module: "wofutil.dll", key: .Name("WofIsExternalFile"), syscall: false })
+    reg.register_export("newdev.dll", .Name("InstallNewDevice"), .Forward { dll: "other.dll", key: .Name("X") })
+    let stats = register_exports(mut reg)
+    assert(stats.skipped_existing == 2u64)
+    assert(stats.fn_added == 182u64)
+    assert(stats.ord_added == 0u64 && stats.fwd_added == 0u64)
+    assert((try reg.resolve_name("fltlib.dll", "FilterLoad")).ok() == .Some(.FnPtr(0x1111_2222u64)))
+    assert((try reg.resolve_name("msports.dll", "ComDBOpen")).ok() == .Some(.DataPtr(0x3333_4444u64)))
+    let .Some(wof_id) = export_id_by_name("WofIsExternalFile") else { assert(false); return }
+    assert((try reg.resolve_name("wofutil.dll", "WofIsExternalFile")).ok() == .Some(.FnPtr(DISPATCH_BASE + wof_id * 16u64)))
+    let .Some(nd_id) = export_id_by_name("InstallNewDevice") else { assert(false); return }
+    assert((try reg.resolve_name("newdev.dll", "InstallNewDevice")).ok() == .Some(.FnPtr(DISPATCH_BASE + nd_id * 16u64)))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(data_exports(st).is_empty())
+        assert(abi_version() == 1u32)
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy() // idempotent
+        assert(dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none())
+    }
+}
+
+test "fltlib communication port enumeration and dos name" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { DevStor2Host.Unavailable } {
+            let st = new()
+            let sp = heap_alloc(mut st, 0x80u64)
+            let out_h = heap_alloc(mut st, 16u64)
+            let out_b = heap_alloc(mut st, 16u64)
+            let port_w = alloc_wstr(mut st, "\\MyPort")
+            assert(guest_wr_u64(sp + 0x28u64, out_h))
+            let hr = call_sym(mut st, "FilterConnectCommunicationPort", port_w, 0u64, 0u64, 0u64, sp)
+            assert(hr == hr_to_rax(hresult_from_win32(ERROR_FILE_NOT_FOUND)))
+            assert(guest_rd_u64(out_h) == .Some(INVALID_HANDLE_VALUE))
+
+            assert(guest_wr_u32(out_b, 99u32))
+            assert(guest_wr_u64(sp + 0x28u64, out_b))
+            let hr2 = call_sym(mut st, "FilterSendMessage", INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64, sp)
+            assert(hr2 == hr_to_rax(hresult_from_win32(ERROR_INVALID_HANDLE)))
+            assert(guest_rd_u32(out_b) == .Some(0u32))
+
+            assert(call_sym(mut st, "FilterLoad", 0u64, 0u64, 0u64, 0u64, 0u64) == hr_to_rax(hresult_from_win32(ERROR_INVALID_PARAMETER)))
+            assert(call_sym(mut st, "FilterLoad", port_w, 0u64, 0u64, 0u64, 0u64) == hr_to_rax(hresult_from_win32(ERROR_NOT_SUPPORTED)))
+            assert(call_sym(mut st, "FilterUnload", port_w, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            assert(guest_wr_u64(sp + 0x20u64, out_h))
+            assert(call_sym(mut st, "FilterFindFirst", 0u64, 0u64, 0u64, out_b, sp) == hr_to_rax(hresult_from_win32(ERROR_NO_MORE_ITEMS)))
+            assert(call_sym(mut st, "FilterFindClose", INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64, 0u64) == 0u64)
+
+            let vol1 = alloc_wstr(mut st, "\\Device\\HarddiskVolume1")
+            let dos_buf = heap_alloc(mut st, 128u64)
+            assert(call_sym(mut st, "FilterGetDosName", vol1, dos_buf, 2u64, 0u64, 0u64) == hr_to_rax(hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)))
+            assert(call_sym(mut st, "FilterGetDosName", vol1, dos_buf, 64u64, 0u64, 0u64) == 0u64)
+            assert(read_wide_z_opt(dos_buf, 64u64) == .Some("C:"))
+
+            let vol2 = alloc_wstr(mut st, "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume2\\")
+            assert(call_sym(mut st, "FilterGetDosName", vol2, dos_buf, 64u64, 0u64, 0u64) == 0u64)
+            assert(read_wide_z_opt(dos_buf, 64u64) == .Some("Z:"))
+
+            let unc = alloc_wstr(mut st, "\\Device\\Mup\\srv\\share\\")
+            assert(call_sym(mut st, "FilterGetDosName", unc, dos_buf, 64u64, 0u64, 0u64) == 0u64)
+            assert(read_wide_z_opt(dos_buf, 64u64) == .Some("\\\\srv\\share"))
+
+            st.destroy()
+        }
+    }
+}
+
+test "msports comdb lifecycle and installer entries" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { DevStor2Host.Unavailable } {
+            let st = new()
+            let sp = heap_alloc(mut st, 0x80u64)
+            let db_va = heap_alloc(mut st, 16u64)
+            let u32_va = heap_alloc(mut st, 16u64)
+            let forced_va = heap_alloc(mut st, 16u64)
+            assert(call_sym(mut st, "ComDBOpen", 0u64, 0u64, 0u64, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64())
+            assert(call_sym(mut st, "ComDBOpen", db_va, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            let db = guest_rd_u64(db_va) ?? 0u64
+            assert(db != 0u64 && (db >> 56u64) == 0u64)
+
+            assert(guest_wr_u64(sp + 0x20u64, u32_va))
+            assert(call_sym(mut st, "ComDBGetCurrentPortUsage", db, 0u64, 0u64, CDB_REPORT_BITS.to_u64(), sp) == 0u64)
+            assert(guest_rd_u32(u32_va) == .Some(256u32))
+
+            assert(call_sym(mut st, "ComDBClaimNextFreePort", db, u32_va, 0u64, 0u64, 0u64) == 0u64)
+            assert(guest_rd_u32(u32_va) == .Some(1u32))
+            assert(call_sym(mut st, "ComDBClaimPort", db, 10u64, 0u64, forced_va, 0u64) == 0u64)
+            assert(call_sym(mut st, "ComDBClaimPort", db, 10u64, 0u64, forced_va, 0u64) == ERROR_SHARING_VIOLATION.to_u64())
+            assert(call_sym(mut st, "ComDBClaimPort", db, 10u64, 1u64, forced_va, 0u64) == 0u64)
+            assert(guest_rd_i32(forced_va) == .Some(1i32))
+
+            let bits = heap_alloc(mut st, 32u64)
+            assert(call_sym(mut st, "ComDBGetCurrentPortUsage", db, bits, 32u64, CDB_REPORT_BITS.to_u64(), sp) == 0u64)
+            assert(guest_rd_u8(bits) == .Some(0x01u8))
+            assert(guest_rd_u8(bits + 1u64) == .Some(0x02u8))
+
+            assert(call_sym(mut st, "ComDBReleasePort", db, 1u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_sym(mut st, "ComDBClaimNextFreePort", db, u32_va, 0u64, 0u64, 0u64) == 0u64)
+            assert(guest_rd_u32(u32_va) == .Some(1u32))
+
+            assert(call_sym(mut st, "ComDBResizeDatabase", db, 512u64, 0u64, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64())
+            assert(call_sym(mut st, "ComDBResizeDatabase", db, 1024u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_sym(mut st, "ComDBResizeDatabase", db, 1024u64, 0u64, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64())
+
+            assert(call_sym(mut st, "ComDBClose", db, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_sym(mut st, "ComDBClose", db, 0u64, 0u64, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64())
+            assert(call_sym(mut st, "PortsClassInstaller", 0u64, 0u64, 0u64, 0u64, 0u64) == ERROR_DI_DO_DEFAULT.to_u64())
+            assert(call_sym(mut st, "SerialDisplayAdvancedSettings", 0u64, 0u64, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64())
+            st.destroy()
+        }
+    }
+}
+
+test "newdev virtdisk winusb and wofutil" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let sp = heap_alloc(mut st, 0x80u64)
+        let reboot = heap_alloc(mut st, 8u64)
+        let hw_w = alloc_wstr(mut st, "PCI\\VEN_106B&DEV_0001")
+        let inf_w = alloc_wstr(mut st, "C:\\drv\\x.inf")
+        let inf_a = alloc_cstr(mut st, "C:\\drv\\a.inf")
+
+        // Fail-closed under Unavailable
+        provide { DevStor2Host.Unavailable } {
+            assert(guest_wr_u64(sp + 0x20u64, reboot))
+            assert(call_sym(mut st, "UpdateDriverForPlugAndPlayDevicesW", 0u64, hw_w, inf_w, INSTALLFLAG_FORCE.to_u64(), sp) == 0u64)
+            assert(get_last_error() == ERROR_NOT_SUPPORTED)
+
+            assert(call_sym(mut st, "DiInstallDriverW", 0u64, inf_w, 0x1000u64, reboot, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_INVALID_FLAGS)
+            assert(call_sym(mut st, "DiInstallDriverA", 0u64, inf_a, 0u64, reboot, 0u64) == 1u64)
+
+            let dev_data = heap_alloc(mut st, 32u64)
+            assert(guest_wr_u64(sp + 0x28u64, reboot))
+            assert(call_sym(mut st, "DiInstallDevice", 0u64, 0x1000u64, dev_data, 0u64, sp) == 0u64)
+            assert(guest_wr_u32(dev_data, 32u32))
+            assert(call_sym(mut st, "DiInstallDevice", 0u64, 0x1000u64, dev_data, 0u64, sp) == 1u64)
+            assert(guest_wr_u64(sp + 0x20u64, reboot))
+            assert(call_sym(mut st, "DiRollbackDriver", 0x1000u64, dev_data, 0u64, 0u64, sp) == 0u64)
+            assert(get_last_error() == ERROR_NO_MORE_ITEMS)
+            assert(call_sym(mut st, "DiShowUpdateDevice", 0u64, 0x1000u64, dev_data, 0u64, sp) == 0u64)
+            assert(get_last_error() == ERROR_CANCELLED)
+            assert(call_sym(mut st, "SetInternetPolicies", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_NOT_SUPPORTED)
+
+            // wofutil with unaligned outputs
+            let unal = heap_alloc(mut st, 32u64)
+            assert(guest_wr_u64(sp + 0x20u64, unal + 13u64))
+            assert(call_sym(mut st, "WofIsExternalFile", inf_w, unal + 1u64, unal + 7u64, 0u64, sp) == 0u64)
+            assert(guest_rd_i32(unal + 1u64) == .Some(0i32))
+            assert(guest_rd_u32(unal + 7u64) == .Some(0u32))
+            assert(guest_rd_u32(unal + 13u64) == .Some(0u32))
+            assert(call_sym(mut st, "WofShouldCompressBinaries", 0u64, unal, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_INVALID_PARAMETER)
+            assert(call_sym(mut st, "WofShouldCompressBinaries", inf_w, unal, 0u64, 0u64, 0u64) == 0u64)
+            assert(get_last_error() == ERROR_SUCCESS)
+            assert(call_sym(mut st, "WofGetDriverVersion", 0x100u64, WOF_PROVIDER_FILE.to_u64(), unal, 0u64, 0u64) == hr_to_rax(hresult_from_win32(ERROR_NOT_SUPPORTED)))
+            assert(call_sym(mut st, "WofWimEnumFiles", inf_w, 1u64, 0x1000u64, 0u64, 0u64) == hr_to_rax(hresult_from_win32(ERROR_NOT_FOUND)))
+        }
+
+        // Mock host: SetupAPI, virtdisk VHD round-trip, WinUSB descriptor + handle APIs
+        let msz = std.bytes.Bytes.new()
+        let e1 = win32_rt_base.utf8_to_utf16le_z("pci\\ven_106b&dev_0001")
+        msz.push_bytes(e1.view_of())
+        msz.push_u16_le(0u16)
+        let hw_list: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move msz)]
+        let mock = std.sync.Shared.new_mutex(DevMockData {
+            vfs: Map.new()
+            setup_hwids: move hw_list
+            setup_built_count: 0u32
+            setup_destroyed: false
+            usb_open_ok: true
+        })
+        let mock_check = mock.share()
+        provide { DevMockHost(move mock) } {
+            assert(guest_wr_u64(sp + 0x20u64, reboot))
+            assert(call_sym(mut st, "UpdateDriverForPlugAndPlayDevicesW", 0u64, hw_w, inf_w, 0u64, sp) == 1u64)
+            std.sync.Shared.with_mutex(mock_check) { mut g =>
+                assert(g.setup_built_count == 1u32 && g.setup_destroyed)
+            }
+
+            // virtdisk create/open/attach/info/metadata/detach
+            let vst = heap_alloc(mut st, 24u64)
+            let vparams = heap_alloc(mut st, 64u64)
+            let vh_out = heap_alloc(mut st, 16u64)
+            let vpath = alloc_wstr(mut st, "C:\\disk.vhd")
+            assert(guest_wr_u32(vparams, 1u32))
+            assert(guest_wr_u64(vparams + 24u64, 1024u64 * 1024u64))
+            assert(guest_wr_u64(sp + 0x30u64, vparams))
+            assert(guest_wr_u64(sp + 0x40u64, vh_out))
+            assert(call_sym(mut st, "CreateVirtualDisk", vst, vpath, 0u64, 0u64, sp) == 0u64)
+            let vh = guest_rd_u64(vh_out) ?? 0u64
+            assert(vh != 0u64 && vh != INVALID_HANDLE_VALUE)
+            assert(call_sym(mut st, "CreateVirtualDisk", vst, vpath, 0u64, 0u64, sp) == ERROR_FILE_EXISTS.to_u64())
+            assert(call_sym(mut st, "AttachVirtualDisk", vh, 0u64, 0u64, 0u64, sp) == 0u64)
+            let info_sz = heap_alloc(mut st, 8u64)
+            let info_buf = heap_alloc(mut st, 64u64)
+            assert(guest_wr_u32(info_sz, 64u32))
+            assert(guest_wr_u32(info_buf, GET_VIRTUAL_DISK_INFO_SIZE))
+            assert(call_sym(mut st, "GetVirtualDiskInformation", vh, info_sz, info_buf, 0u64, 0u64) == 0u64)
+            assert(guest_rd_u64(info_buf + 8u64) == .Some(1024u64 * 1024u64))
+            assert(guest_rd_u64(info_buf + 16u64) == .Some(512u64))
+            assert(call_sym(mut st, "DetachVirtualDisk", vh, 0u64, 0u64, 0u64, 0u64) == 0u64)
+            assert(call_sym(mut st, "DetachVirtualDisk", vh, 0u64, 0u64, 0u64, 0u64) == ERROR_DEV_NOT_EXIST.to_u64())
+            assert(vdisk_close_handle(mut st, vh))
+            assert(guest_wr_u64(sp + 0x20u64, 0u64))
+            assert(guest_wr_u64(sp + 0x28u64, vh_out))
+            assert(call_sym(mut st, "OpenVirtualDisk", vst, vpath, 0u64, 0u64, sp) == 0u64)
+            let vh2 = guest_rd_u64(vh_out) ?? 0u64
+            let mguid = heap_alloc(mut st, 16u64)
+            assert(write_guid(mguid, GUID_VIDEO_SUBGROUP))
+            let mval = heap_alloc_copy(mut st, [1u8, 2u8, 3u8])
+            assert(call_sym(mut st, "SetVirtualDiskMetadata", vh2, mguid, 3u64, mval, 0u64) == 0u64)
+            assert(guest_wr_u32(info_sz, 16u32))
+            assert(call_sym(mut st, "GetVirtualDiskMetadata", vh2, mguid, info_sz, info_buf, 0u64) == 0u64)
+            assert(guest_rd_u32(info_sz) == .Some(3u32))
+            assert(call_sym(mut st, "DeleteVirtualDiskMetadata", vh2, mguid, 0u64, 0u64, 0u64) == 0u64)
+
+            // winusb parse & interface queries
+            let cfg_raw: [u8; 27] = [
+                9u8, 2u8, 27u8, 0u8, 1u8, 1u8, 0u8, 0x80u8, 50u8,
+                9u8, 4u8, 0u8, 0u8, 1u8, 0x03u8, 0x01u8, 0x02u8, 0u8,
+                9u8, 5u8, 0x81u8, 2u8, 64u8, 0u8, 1u8, 0u8, 0u8,
+            ]
+            let cfg_va = heap_alloc_copy(mut st, cfg_raw)
+            let neg1 = 0xFFFF_FFFFu64
+            assert(guest_wr_u64(sp + 0x20u64, 3u64))
+            assert(guest_wr_u64(sp + 0x28u64, neg1))
+            assert(guest_wr_u64(sp + 0x30u64, neg1))
+            assert(call_sym(mut st, "WinUsb_ParseConfigurationDescriptor", cfg_va, cfg_va, neg1, neg1, sp) == cfg_va + 9u64)
+
+            let uh_out = heap_alloc(mut st, 8u64)
+            assert(call_sym(mut st, "WinUsb_Initialize", 0x100u64, uh_out, 0u64, 0u64, 0u64) == 1u64)
+            let uh = guest_rd_u64(uh_out) ?? 0u64
+            assert(call_sym(mut st, "WinUsb_QueryPipe", uh, 0u64, 0u64, info_buf + 1u64, 0u64) == 1u64)
+            assert(guest_rd_u32(info_buf + 1u64) == .Some(2u32))
+            assert(guest_rd_u8(info_buf + 5u64) == .Some(0x81u8))
+            assert(guest_rd_u16(info_buf + 7u64) == .Some(512u16))
+            assert(call_sym(mut st, "WinUsb_Free", uh, 0u64, 0u64, 0u64, 0u64) == 1u64)
+        }
+        release_dev_mock(move mock_check)
+        st.destroy()
+    }
+}

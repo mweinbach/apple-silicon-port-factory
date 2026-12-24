@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wofutil.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/wofutil/main.c:
+// Copyright 2022 Hans Leidekker for CodeWeavers
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `wofutil.dll`: Windows Overlay Filter (WOF) WIMBoot / CompactOS utility APIs (11 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv fn wof_valid_provider(provider: u32) -> bool {
+    provider == WOF_PROVIDER_WIM || provider == WOF_PROVIDER_FILE
+}
+
+priv fn wof_is_external_file(
+    file_path: u64,
+    is_external: u64,
+    provider: u64,
+    buf_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if file_path == 0u64 { return E_INVALIDARG }
+    if is_external != 0u64 { let _ = guest_wr_i32(is_external, WIN32_FALSE) }
+    if provider != 0u64 { let _ = guest_wr_u32(provider, 0u32) }
+    if buf_len != 0u64 { let _ = guest_wr_u32(buf_len, 0u32) }
+    S_OK
+}
+
+priv fn wof_should_compress_binaries(
+    volume: u64,
+    algorithm: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if volume == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if algorithm != 0u64 {
+        let _ = guest_wr_u32(algorithm, FILE_PROVIDER_COMPRESSION_XPRESS4K)
+    }
+    set_last_error(ERROR_SUCCESS)
+    0u64
+}
+
+priv fn wof_get_driver_version(
+    handle: u64,
+    provider: u32,
+    wof_version: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if is_invalid_handle(handle) { return hresult_from_win32(ERROR_INVALID_HANDLE) }
+    if !wof_valid_provider(provider) || wof_version == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u32(wof_version, 0u32)
+    hresult_from_win32(ERROR_NOT_SUPPORTED)
+}
+
+priv fn wof_set_file_data_location(
+    handle: u64,
+    provider: u32,
+    ext_info: u64,
+    length: u32,
+) -> i32 {
+    if is_invalid_handle(handle) { return hresult_from_win32(ERROR_INVALID_HANDLE) }
+    if !wof_valid_provider(provider) || ext_info == 0u64 || length == 0u32 { return E_INVALIDARG }
+    hresult_from_win32(ERROR_NOT_SUPPORTED)
+}
+
+priv fn wof_wim_add_entry(
+    volume: u64,
+    wim_path: u64,
+    ds_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if volume == 0u64 || wim_path == 0u64 || ds_id == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_i64(ds_id, 0i64)
+    hresult_from_win32(ERROR_NOT_SUPPORTED)
+}
+
+pub fn dispatch_wofutil(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match local_id {
+        // 0: WofEnumEntries(vol, provider, enum_proc, user_data)
+        0u64 => hr_to_rax(
+            if a.rcx == 0u64 || a.r8 == 0u64 || !wof_valid_provider(low_u32(a.rdx)) {
+                E_INVALIDARG
+            } else {
+                S_OK
+            }
+        )
+        // 1: WofFileEnumFiles(vol, enum_proc, user_data)
+        1u64 => hr_to_rax(if a.rcx == 0u64 || a.rdx == 0u64 { E_INVALIDARG } else { S_OK })
+        // 2: WofGetDriverVersion(handle, provider, version)
+        2u64 => hr_to_rax(wof_get_driver_version(a.rcx, low_u32(a.rdx), a.r8))
+        // 3: WofIsExternalFile(path, is_ext, provider, info, buf_len)
+        3u64 => hr_to_rax(wof_is_external_file(a.rcx, a.rdx, a.r8, a.arg(4u64)))
+        // 4: WofSetFileDataLocation(handle, provider, info, len)
+        4u64 => hr_to_rax(wof_set_file_data_location(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        // 5: WofShouldCompressBinaries(vol, algorithm) -> BOOL
+        5u64 => wof_should_compress_binaries(a.rcx, a.rdx)
+        // 6: WofWimAddEntry(vol, wim_path, type, idx, ds_id)
+        6u64 => hr_to_rax(wof_wim_add_entry(a.rcx, a.rdx, a.arg(4u64)))
+        // 7: WofWimEnumFiles(vol, ds_id, enum_proc, user_data)
+        7u64 => hr_to_rax(
+            if a.rcx == 0u64 || a.r8 == 0u64 { E_INVALIDARG }
+            else { hresult_from_win32(ERROR_NOT_FOUND) }
+        )
+        // 8: WofWimRemoveEntry, 9: WofWimSuspendEntry
+        8u64 | 9u64 => hr_to_rax(
+            if a.rcx == 0u64 { E_INVALIDARG }
+            else { hresult_from_win32(ERROR_NOT_SUPPORTED) }
+        )
+        // 10: WofWimUpdateEntry(vol, ds_id, new_wim_path)
+        10u64 => hr_to_rax(
+            if a.rcx == 0u64 || a.r8 == 0u64 { E_INVALIDARG }
+            else { hresult_from_win32(ERROR_NOT_SUPPORTED) }
+        )
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

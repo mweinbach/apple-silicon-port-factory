@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/powrprof/{battery,policy}.rs and
+// crates/win32-rt/src/misc/powrprof/policy/{store,store/select}.rs.
+// Registry lookup, access masks and spindown defaults adapted from Wine
+// 12.0-rc2 dlls/powrprof/powrprof.c:
+// Copyright (C) 2005 Benjamin Cutler
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Battery snapshot projection, `SYSTEM_POWER_CAPABILITIES`, and guest
+/// registry access to legacy NT 5.x `PowerCfg` policy trees with transactional
+/// journaling/rollback.
+namespace win32_t3_dev_stor_2
+
+priv const UNKNOWN_CAPACITY: u32 = 0xFFFF_FFFFu32
+priv const UNKNOWN_RATE: i32 = 0x8000_0000u32.cast_signed()
+priv const UNKNOWN_TIME: u32 = 0xFFFF_FFFFu32
+
+priv const MACHINE_POWER_CFG: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Controls Folder\\PowerCfg"
+priv const USER_POWER_CFG: str = "Control Panel\\PowerCfg"
+priv const SUBKEY_GLOBAL: str = "GlobalPowerPolicy"
+priv const SUBKEY_SCHEMES: str = "PowerPolicies"
+priv const SUBKEY_PROCESSORS: str = "ProcessorPolicies"
+priv const POLICY_MAX_GUEST_STR: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// Battery snapshot projection (`powrprof/battery.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Batteries {
+    pub internal: bool = false
+    pub ups: bool = false
+}
+
+pub fn Batteries.any(b: Batteries) -> bool {
+    b.internal || b.ups
+}
+
+@derive(Copy, Eq, Show)
+pub struct BatterySnapshot {
+    pub supply: PowerSupply
+    pub batteries: Batteries
+    pub sample: BatterySample
+}
+
+priv fn sample_capacity(s: BatterySample) -> Option<(u32, u32)> {
+    let .Some(max_i) = s.maximum else { return .None }
+    let .Some(now_i) = s.remaining else { return .None }
+    if max_i <= 0i32 || now_i < 0i32 || now_i > max_i { return .None }
+    .Some((max_i.cast_unsigned(), now_i.cast_unsigned()))
+}
+
+priv fn sample_rate_mw(s: BatterySample) -> Option<i32> {
+    let .Some(cur_i) = s.current_ma else { return .None }
+    let cur_i64 = cur_i.to_i64()
+    let abs_cur = if cur_i64 < 0i64 { -cur_i64 } else { cur_i64 }
+    if abs_cur == 0i64 { return .Some(0i32) }
+    let .Some(volt_i) = s.voltage_mv else { return .None }
+    if volt_i <= 0i32 { return .None }
+    let mw_i64 = (abs_cur * volt_i.to_i64()) / 1000i64
+    if mw_i64 > std.i32.MAX.to_i64() { return .None }
+    let mw = mw_i64.to_i32()
+    if s.charging && !s.discharging { return .Some(mw) }
+    if !s.charging && s.discharging { return .Some(-mw) }
+    .None
+}
+
+pub fn battery_snapshot_from_samples(
+    supply: PowerSupply,
+    samples: [BatterySample],
+) -> Option<BatterySnapshot> {
+    let has_internal = false
+    let has_ups = false
+    for i in 0u64..samples.len() {
+        if samples[i].ups { has_ups = true } else { has_internal = true }
+    }
+    if (supply == .Battery && !has_internal) || (supply == .Ups && !has_ups) {
+        return .None
+    }
+    let use_ups = supply == .Ups || !has_internal
+    let saw_any = false
+    let sample = BatterySample.default()
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.ups != use_ups { continue }
+        if !saw_any {
+            sample = s
+            saw_any = true
+        } else {
+            sample = BatterySample {
+                ups: use_ups
+                charging: sample.charging || s.charging
+                discharging: sample.discharging || s.discharging
+                maximum: .None
+                remaining: .None
+                current_ma: .None
+                voltage_mv: .None
+                minutes: .None
+            }
+        }
+    }
+    if sample.charging && sample.discharging { return .None }
+    .Some(BatterySnapshot {
+        supply
+        batteries: Batteries { internal: has_internal, ups: has_ups }
+        sample
+    })
+}
+
+pub fn battery_snapshot_percentage(snap: BatterySnapshot) -> Option<u32> {
+    let .Some(pair) = sample_capacity(snap.sample) else { return .None }
+    let pct = (pair.1.to_u64() * 100u64) / pair.0.to_u64()
+    .Some(pct.to_u32())
+}
+
+pub fn battery_snapshot_bytes(snap: BatterySnapshot) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[0] = if snap.supply == .Ac { 1u8 } else { 0u8 }
+    out[1] = if snap.batteries.any() { 1u8 } else { 0u8 }
+    if !snap.batteries.any() { return out }
+    let s = snap.sample
+    out[2] = if s.charging { 1u8 } else { 0u8 }
+    out[3] = if s.discharging { 1u8 } else { 0u8 }
+    let (max_c, rem_c) = sample_capacity(s) ?? (UNKNOWN_CAPACITY, UNKNOWN_CAPACITY)
+    std.bytes.store_u32_le_slice(mut out, 8u64, max_c)
+    std.bytes.store_u32_le_slice(mut out, 12u64, rem_c)
+    std.bytes.store_u32_le_slice(mut out, 16u64, (sample_rate_mw(s) ?? UNKNOWN_RATE).cast_unsigned())
+    let secs = UNKNOWN_TIME
+    if s.discharging {
+        if s.minutes is .Some(m) {
+            if m >= 0i32 {
+                secs = checked_mul_u32(m.cast_unsigned(), 60u32) ?? UNKNOWN_TIME
+            }
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, 20u64, secs)
+    std.bytes.store_u32_le_slice(mut out, 24u64, UNKNOWN_CAPACITY)
+    std.bytes.store_u32_le_slice(mut out, 28u64, UNKNOWN_CAPACITY)
+    out
+}
+
+pub fn query_battery_snapshot() -> Option<BatterySnapshot> needs { DevStor2Host } {
+    let .Some(input) = DevStor2Host.query_battery_samples() else { return .None }
+    battery_snapshot_from_samples(input.supply, input.samples.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Power capabilities projection
+// ---------------------------------------------------------------------------
+
+priv fn build_power_capabilities(standby: bool, lid: bool, batteries: Batteries) -> [u8; 76] {
+    let caps: [u8; 76] = [0u8; 76]
+    caps[2] = if lid { 1u8 } else { 0u8 }
+    caps[5] = if standby { 1u8 } else { 0u8 }
+    caps[12] = if batteries.ups { 1u8 } else { 0u8 }
+    caps[30] = if batteries.any() { 1u8 } else { 0u8 }
+    caps[31] = if batteries.ups && !batteries.internal { 1u8 } else { 0u8 }
+    caps
+}
+
+pub fn power_get_capabilities_status(
+    out_buf: u64,
+    out_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_buf == 0u64 || out_len.to_u64() < POWER_CAPABILITIES_SIZE {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !host_accessible(out_buf, POWER_CAPABILITIES_SIZE, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(snap) = query_battery_snapshot() else {
+        return STATUS_NOT_IMPLEMENTED
+    }
+    let caps = build_power_capabilities(
+        DevStor2Host.power_sleep_enabled(),
+        DevStor2Host.power_lid_present(),
+        snap.batteries,
+    )
+    if !guest_write_slice(out_buf, caps) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// String & decimal parsing helpers
+// ---------------------------------------------------------------------------
+
+pub fn join_reg_path(base: str, sub: str) -> str {
+    let out = base.clone()
+    out.push("\\")
+    out.push(sub)
+    out
+}
+
+pub fn join_reg_path_u32(base: str, sub: str, id: u32) -> str {
+    let out = base.clone()
+    out.push("\\")
+    out.push(sub)
+    out.push("\\")
+    std.text.push_u64(mut out, id.to_u64())
+    out
+}
+
+pub fn u32_to_utf16le_z(v: u32) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    win32_rt_base.utf8_to_utf16le_z(s)
+}
+
+priv fn decimal_id_utf16le_body(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0u64 || (bytes.len() % 2u64) != 0u64 { return .None }
+    let acc = 0u32
+    let i = 0u64
+    while i < bytes.len() {
+        let u = get_u16_le(bytes, i)
+        if u < 0x30u16 || u > 0x39u16 { return .None }
+        let d = (u - 0x30u16).to_u32()
+        let .Some(m) = checked_mul_u32(acc, 10u32) else { return .None }
+        let .Some(a) = checked_add_u32(m, d) else { return .None }
+        acc = a
+        i += 2u64
+    }
+    .Some(acc)
+}
+
+priv fn decimal_id_ascii(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u32()
+        let .Some(m) = checked_mul_u32(acc, 10u32) else { return .None }
+        let .Some(a) = checked_add_u32(m, d) else { return .None }
+        acc = a
+    }
+    .Some(acc)
+}
+
+priv fn wcstol_base10_u32(bytes: [u8]) -> u32 {
+    let i = 0u64
+    while i + 2u64 <= bytes.len() {
+        let u = get_u16_le(bytes, i)
+        if u == 0x20u16 || (u >= 0x09u16 && u <= 0x0Du16) {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    let neg = false
+    if i + 2u64 <= bytes.len() {
+        let u = get_u16_le(bytes, i)
+        if u == 0x2Du16 {
+            neg = true
+            i += 2u64
+        } else if u == 0x2Bu16 {
+            i += 2u64
+        }
+    }
+    let acc = 0u64
+    let overflow = false
+    let limit = if neg { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    while i + 2u64 <= bytes.len() {
+        let u = get_u16_le(bytes, i)
+        if u < 0x30u16 || u > 0x39u16 { break }
+        let d = (u - 0x30u16).to_u64()
+        if !overflow {
+            match checked_mul_u64(acc, 10u64) {
+                .Some(m) => match checked_add_u64(m, d) {
+                    .Some(a) => {
+                        if a > limit { overflow = true } else { acc = a }
+                    }
+                    .None => overflow = true
+                }
+                .None => overflow = true
+            }
+        }
+        i += 2u64
+    }
+    let signed: i64 = if overflow {
+        if neg { std.i64.MIN } else { std.i64.MAX }
+    } else if neg {
+        if acc == 0x8000_0000_0000_0000u64 { std.i64.MIN } else { -(acc.cast_signed()) }
+    } else {
+        acc.cast_signed()
+    }
+    low_u32(signed.cast_unsigned())
+}
+
+// ---------------------------------------------------------------------------
+// Host registry helpers (shared with `powrprof_scheme.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn reg_read_fixed(
+    hkey: u64,
+    name: str,
+    expected_type: u32,
+    expected_len: u64,
+) -> Result<Vec<u8>, u32> needs { DevStor2Host } {
+    let val = match DevStor2Host.reg_query_value(hkey, name) {
+        .Ok(v) => move v
+        .Err(rc) => {
+            if rc == ERROR_MORE_DATA { return .Err(ERROR_INVALID_DATA) }
+            return .Err(rc)
+        }
+    }
+    if val.reg_type != expected_type || val.data.len() != expected_len {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok(move val.data)
+}
+
+priv fn reg_read_text_z(hkey: u64, name: str) -> Result<Vec<u8>, u32> needs { DevStor2Host } {
+    let val = match DevStor2Host.reg_query_value(hkey, name) {
+        .Ok(v) => move v
+        .Err(rc) => return .Err(rc)
+    }
+    if val.reg_type != REG_SZ { return .Err(ERROR_UNSUPPORTED_TYPE) }
+    if (val.data.len() % 2u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let data = move val.data
+    let n = data.len()
+    let has_nul = n >= 2u64 && data[n - 2u64] == 0u8 && data[n - 1u64] == 0u8
+    if !has_nul {
+        data.push(0u8)
+        data.push(0u8)
+    }
+    .Ok(move data)
+}
+
+priv fn reg_read_active_id(user_hkey: u64) -> Result<u32, u32> needs { DevStor2Host } {
+    let data = match reg_read_text_z(user_hkey, "CurrentPowerPolicy") {
+        .Ok(d) => move d
+        .Err(rc) => return .Err(rc)
+    }
+    let body = data.view_of()[0u64..(data.len() - 2u64)]
+    match decimal_id_utf16le_body(body) {
+        .Some(id) => .Ok(id)
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+priv fn reg_read_decimal_ids(root_hkey: u64) -> Result<Vec<u32>, u32> needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_open_key(root_hkey, SUBKEY_SCHEMES, KEY_READ) {
+        .Ok(k) => k
+        .Err(rc) => return .Err(rc)
+    }
+    let names_res = DevStor2Host.reg_enum_key_names(h)
+    DevStor2Host.reg_close_key(h)
+    let names = match names_res {
+        .Ok(ns) => move ns
+        .Err(rc) => return .Err(rc)
+    }
+    let out: Vec<u32> = []
+    for name in move names {
+        if decimal_id_ascii(name) is .Some(id) {
+            if name.len() == 1u64 || name.byte(0u64) != '0' {
+                out.push(id)
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv struct RegWriteField {
+    hkey: u64
+    name: str
+    reg_type: u32
+    data: Vec<u8>
+}
+
+/// Journal previous values before writing; on late failure, restore prior
+/// type/bytes or delete newly created values in reverse order.
+priv fn reg_save_journaled(fields: [RegWriteField]) -> u32 needs { DevStor2Host } {
+    let prev: Vec<Option<HostRegValue>> = []
+    for i in 0u64..fields.len() {
+        match DevStor2Host.reg_query_value(fields[i].hkey, fields[i].name) {
+            .Ok(v) => prev.push(.Some(move v))
+            .Err(rc) => {
+                if rc == ERROR_FILE_NOT_FOUND {
+                    prev.push(.None)
+                } else {
+                    return rc
+                }
+            }
+        }
+    }
+    for i in 0u64..fields.len() {
+        let rc = DevStor2Host.reg_set_value(
+            fields[i].hkey, fields[i].name, fields[i].reg_type, fields[i].data.view_of(),
+        )
+        if rc != ERROR_SUCCESS {
+            let j = i
+            while j > 0u64 {
+                j -= 1u64
+                if prev[j] is .Some(orig) {
+                    let _ = DevStor2Host.reg_set_value(
+                        fields[j].hkey, fields[j].name, orig.reg_type, orig.data.view_of(),
+                    )
+                } else {
+                    let _ = DevStor2Host.reg_delete_value(fields[j].hkey, fields[j].name)
+                }
+            }
+            return rc
+        }
+    }
+    ERROR_SUCCESS
+}
+
+// Shared machine-hive helpers for `powrprof_scheme.blood`
+
+pub fn hive_machine_dword(subkey: str, name: str) -> Result<Option<u32>, u32> needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(rc) => return if rc == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(rc) }
+    }
+    let res = reg_read_fixed(h, name, REG_DWORD, 4u64)
+    DevStor2Host.reg_close_key(h)
+    match res {
+        .Ok(b) => .Ok(.Some(get_u32_le(b.view_of(), 0u64)))
+        .Err(rc) => if rc == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(rc) }
+    }
+}
+
+pub fn hive_set_machine_dword(subkey: str, name: str, value: u32) -> u32 needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey) {
+        .Ok(k) => k
+        .Err(rc) => return rc
+    }
+    let bytes = u32_to_le_vec(value)
+    let rc = DevStor2Host.reg_set_value(h, name, REG_DWORD, bytes.view_of())
+    DevStor2Host.reg_close_key(h)
+    rc
+}
+
+pub fn hive_machine_key_exists(subkey: str) -> Result<bool, u32> needs { DevStor2Host } {
+    match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) {
+        .Ok(k) => {
+            DevStor2Host.reg_close_key(k)
+            .Ok(true)
+        }
+        .Err(rc) => if rc == ERROR_FILE_NOT_FOUND { .Ok(false) } else { .Err(rc) }
+    }
+}
+
+pub fn hive_create_machine_key(subkey: str) -> u32 needs { DevStor2Host } {
+    match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey) {
+        .Ok(k) => {
+            DevStor2Host.reg_close_key(k)
+            ERROR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+pub fn hive_machine_text(subkey: str, name: str) -> Result<Option<Vec<u8>>, u32> needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(rc) => return if rc == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(rc) }
+    }
+    let res = reg_read_text_z(h, name)
+    DevStor2Host.reg_close_key(h)
+    match res {
+        .Ok(b) => .Ok(.Some(move b))
+        .Err(rc) => if rc == ERROR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(rc) }
+    }
+}
+
+pub fn hive_set_machine_text(subkey: str, name: str, wide_z: [u8]) -> u32 needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey) {
+        .Ok(k) => k
+        .Err(rc) => return rc
+    }
+    let rc = DevStor2Host.reg_set_value(h, name, REG_SZ, wide_z)
+    DevStor2Host.reg_close_key(h)
+    rc
+}
+
+pub fn hive_machine_subkeys(subkey: str) -> Result<Vec<str>, u32> needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) {
+        .Ok(k) => k
+        .Err(rc) => return if rc == ERROR_FILE_NOT_FOUND { .Ok([]) } else { .Err(rc) }
+    }
+    let res = DevStor2Host.reg_enum_key_names(h)
+    DevStor2Host.reg_close_key(h)
+    res
+}
+
+pub fn hive_delete_machine_tree(subkey: str) -> u32 needs { DevStor2Host } {
+    DevStor2Host.reg_delete_tree(HKEY_LOCAL_MACHINE, subkey)
+}
+
+pub fn hive_write_active_scheme(root: str, guid_str: str) -> u32 needs { DevStor2Host } {
+    let h = match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, root) {
+        .Ok(k) => k
+        .Err(rc) => return rc
+    }
+    let val = win32_rt_base.utf8_to_utf16le_z(guid_str)
+    let fields: Vec<RegWriteField> = [
+        RegWriteField { hkey: h, name: "ActivePowerScheme", reg_type: REG_SZ, data: move val },
+    ]
+    let rc = reg_save_journaled(fields.view_of())
+    DevStor2Host.reg_close_key(h)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `PowerCfg` policy exports
+// ---------------------------------------------------------------------------
+
+priv fn pow_complete(rc: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(rc)
+    if rc == ERROR_SUCCESS { 1u64 } else { 0u64 }
+}
+
+priv fn read_spindown_opt(hkey: u64, name: str) -> Option<u32> needs { DevStor2Host } {
+    let val = match DevStor2Host.reg_query_value(hkey, name) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    if val.reg_type != REG_SZ || val.data.len() > 40u64 || (val.data.len() % 2u64) != 0u64 {
+        return .None
+    }
+    .Some(wcstol_base10_u32(val.data.view_of()))
+}
+
+pub fn pow_can_write() -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let rc = match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, MACHINE_POWER_CFG, KEY_READ | KEY_WRITE) {
+        .Ok(k) => { DevStor2Host.reg_close_key(k); ERROR_SUCCESS }
+        .Err(e) => e
+    }
+    pow_complete(rc)
+}
+
+pub fn pow_disk_spindown_range(
+    max_va: u64,
+    min_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if max_va == 0u64 || min_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(max_va, 4u64, true) || !host_accessible(min_va, 4u64, true) {
+        return pow_complete(ERROR_NOACCESS)
+    }
+    let high = 3600u32
+    let low = 3u32
+    if DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, MACHINE_POWER_CFG, KEY_READ) is .Ok(k) {
+        high = read_spindown_opt(k, "DiskSpindownMax") ?? 3600u32
+        low = read_spindown_opt(k, "DiskSpindownMin") ?? 3u32
+        DevStor2Host.reg_close_key(k)
+    }
+    let _ = guest_wr_u32(max_va, high)
+    let _ = guest_wr_u32(min_va, low)
+    pow_complete(ERROR_SUCCESS)
+}
+
+pub fn pow_active(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(out_va, 4u64, true) { return pow_complete(ERROR_NOACCESS) }
+    let u = match DevStor2Host.reg_open_key(HKEY_CURRENT_USER, USER_POWER_CFG, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return pow_complete(e)
+    }
+    let res = reg_read_active_id(u)
+    DevStor2Host.reg_close_key(u)
+    match res {
+        .Ok(id) => { let _ = guest_wr_u32(out_va, id); pow_complete(ERROR_SUCCESS) }
+        .Err(e) => pow_complete(e)
+    }
+}
+
+priv fn load_global_pair(user_root: u64, mach_root: u64) -> Result<Vec<u8>, u32> needs { DevStor2Host } {
+    let uk = match DevStor2Host.reg_open_key(user_root, SUBKEY_GLOBAL, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let ub_res = reg_read_fixed(uk, "Policies", REG_BINARY, GLOBAL_USER_BYTES)
+    DevStor2Host.reg_close_key(uk)
+    let ub = match ub_res { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let mk = match DevStor2Host.reg_open_key(mach_root, SUBKEY_GLOBAL, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let mb_res = reg_read_fixed(mk, "Policies", REG_BINARY, GLOBAL_MACHINE_BYTES)
+    DevStor2Host.reg_close_key(mk)
+    let mb = match mb_res { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let out = std.bytes.Bytes.with_capacity(GLOBAL_POLICY_BYTES)
+    out.push_bytes(ub.view_of())
+    out.push_bytes(mb.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn load_scheme_pair(user_root: u64, mach_root: u64, id: u32) -> Result<Vec<u8>, u32> needs { DevStor2Host } {
+    let sub: str = SUBKEY_SCHEMES.clone()
+    sub.push("\\")
+    std.text.push_u64(mut sub, id.to_u64())
+    let uk = match DevStor2Host.reg_open_key(user_root, sub, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let ub_res = reg_read_fixed(uk, "Policies", REG_BINARY, SCHEME_USER_BYTES)
+    DevStor2Host.reg_close_key(uk)
+    let ub = match ub_res { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let mk = match DevStor2Host.reg_open_key(mach_root, sub, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let mb_res = reg_read_fixed(mk, "Policies", REG_BINARY, SCHEME_MACHINE_BYTES)
+    DevStor2Host.reg_close_key(mk)
+    let mb = match mb_res { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let out = std.bytes.Bytes.with_capacity(SCHEME_POLICY_BYTES)
+    out.push_bytes(ub.view_of())
+    out.push_bytes(mb.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn open_roots_read() -> Result<(u64, u64), u32> needs { DevStor2Host } {
+    let u = match DevStor2Host.reg_open_key(HKEY_CURRENT_USER, USER_POWER_CFG, KEY_READ) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, MACHINE_POWER_CFG, KEY_READ) {
+        .Ok(m) => .Ok((u, m))
+        .Err(e) => { DevStor2Host.reg_close_key(u); .Err(e) }
+    }
+}
+
+priv fn open_roots_write() -> Result<(u64, u64), u32> needs { DevStor2Host } {
+    let m = match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, MACHINE_POWER_CFG) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    match DevStor2Host.reg_create_key(HKEY_CURRENT_USER, USER_POWER_CFG) {
+        .Ok(u) => .Ok((u, m))
+        .Err(e) => { DevStor2Host.reg_close_key(m); .Err(e) }
+    }
+}
+
+pub fn pow_read_global(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(out_va, GLOBAL_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
+    let pair = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let res = load_global_pair(pair.0, pair.1)
+    DevStor2Host.reg_close_key(pair.0)
+    DevStor2Host.reg_close_key(pair.1)
+    match res {
+        .Ok(b) => { let _ = guest_write_slice(out_va, b.view_of()); pow_complete(ERROR_SUCCESS) }
+        .Err(e) => pow_complete(e)
+    }
+}
+
+pub fn pow_read_scheme(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(out_va, SCHEME_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
+    let pair = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let res = load_scheme_pair(pair.0, pair.1, id)
+    DevStor2Host.reg_close_key(pair.0)
+    DevStor2Host.reg_close_key(pair.1)
+    match res {
+        .Ok(b) => { let _ = guest_write_slice(out_va, b.view_of()); pow_complete(ERROR_SUCCESS) }
+        .Err(e) => pow_complete(e)
+    }
+}
+
+pub fn pow_read_processor(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(out_va, PROCESSOR_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
+    let path_str = join_reg_path_u32(MACHINE_POWER_CFG, SUBKEY_PROCESSORS, id)
+    let k = match DevStor2Host.reg_open_key(HKEY_LOCAL_MACHINE, path_str, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return pow_complete(e)
+    }
+    let res = reg_read_fixed(k, "Policies", REG_BINARY, PROCESSOR_POLICY_BYTES)
+    DevStor2Host.reg_close_key(k)
+    match res {
+        .Ok(b) => { let _ = guest_write_slice(out_va, b.view_of()); pow_complete(ERROR_SUCCESS) }
+        .Err(e) => pow_complete(e)
+    }
+}
+
+pub fn pow_get_current(
+    global_va: u64,
+    policy_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if global_va == 0u64 && policy_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if (global_va != 0u64 && !host_accessible(global_va, GLOBAL_POLICY_BYTES, true))
+        || (policy_va != 0u64 && !host_accessible(policy_va, SCHEME_POLICY_BYTES, true))
+    {
+        return pow_complete(ERROR_NOACCESS)
+    }
+    let pair = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let g_data: Option<Vec<u8>> = .None
+    let p_data: Option<Vec<u8>> = .None
+    let err = ERROR_SUCCESS
+    if global_va != 0u64 {
+        match load_global_pair(pair.0, pair.1) {
+            .Ok(b) => g_data = .Some(move b)
+            .Err(e) => err = e
+        }
+    }
+    if err == ERROR_SUCCESS && policy_va != 0u64 {
+        match reg_read_active_id(pair.0) {
+            .Ok(id) => match load_scheme_pair(pair.0, pair.1, id) {
+                .Ok(b) => p_data = .Some(move b)
+                .Err(e) => err = e
+            }
+            .Err(e) => err = e
+        }
+    }
+    DevStor2Host.reg_close_key(pair.0)
+    DevStor2Host.reg_close_key(pair.1)
+    if err != ERROR_SUCCESS { return pow_complete(err) }
+    if g_data is .Some(gb) { let _ = guest_write_slice(global_va, gb.view_of()) }
+    if p_data is .Some(pb) { let _ = guest_write_slice(policy_va, pb.view_of()) }
+    pow_complete(ERROR_SUCCESS)
+}
+
+pub fn pow_write_global(data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if data_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(data_va, GLOBAL_POLICY_BYTES, false) { return pow_complete(ERROR_NOACCESS) }
+    let .Some(raw) = guest_read_vec(data_va, GLOBAL_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
+    let pair = match open_roots_write() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let mk_res = DevStor2Host.reg_create_key(pair.1, SUBKEY_GLOBAL)
+    let uk_res: Result<u64, u32> = match mk_res {
+        .Ok(_) => DevStor2Host.reg_create_key(pair.0, SUBKEY_GLOBAL)
+        .Err(e) => .Err(e)
+    }
+    let rc = match (mk_res, uk_res) {
+        (.Ok(mk), .Ok(uk)) => {
+            let fields: Vec<RegWriteField> = [
+                RegWriteField { hkey: mk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(raw.view_of()[GLOBAL_USER_BYTES..GLOBAL_POLICY_BYTES]) },
+                RegWriteField { hkey: uk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(raw.view_of()[0u64..GLOBAL_USER_BYTES]) },
+            ]
+            let r = reg_save_journaled(fields.view_of())
+            DevStor2Host.reg_close_key(uk)
+            DevStor2Host.reg_close_key(mk)
+            r
+        }
+        (.Ok(mk), .Err(e)) => { DevStor2Host.reg_close_key(mk); e }
+        (.Err(e), _) => e
+    }
+    DevStor2Host.reg_close_key(pair.0)
+    DevStor2Host.reg_close_key(pair.1)
+    pow_complete(rc)
+}
+
+pub fn pow_write_processor(id: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if data_va == 0u64 || id == NEWSCHEME { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(data_va, PROCESSOR_POLICY_BYTES, false) { return pow_complete(ERROR_NOACCESS) }
+    let .Some(raw) = guest_read_vec(data_va, PROCESSOR_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
+    let path_str = join_reg_path_u32(MACHINE_POWER_CFG, SUBKEY_PROCESSORS, id)
+    let k = match DevStor2Host.reg_create_key(HKEY_LOCAL_MACHINE, path_str) {
+        .Ok(h) => h
+        .Err(e) => return pow_complete(e)
+    }
+    let rc = DevStor2Host.reg_set_value(k, "Policies", REG_BINARY, raw.view_of())
+    DevStor2Host.reg_close_key(k)
+    pow_complete(rc)
+}
+
+priv fn stage_guest_text_z(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if va == 0u64 { return .Ok([0u8, 0u8]) }
+    match read_wide_z_raw_checked(va, POLICY_MAX_GUEST_STR) {
+        .Ok(b) => .Ok(move b)
+        .Err(e) => .Err(if e == ERROR_INSUFFICIENT_BUFFER { ERROR_BAD_LENGTH } else { e })
+    }
+}
+
+pub fn pow_write_scheme(
+    id_va: u64,
+    name_va: u64,
+    desc_va: u64,
+    data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if id_va == 0u64 || name_va == 0u64 || data_va == 0u64 {
+        return pow_complete(ERROR_INVALID_PARAMETER)
+    }
+    if !host_accessible(id_va, 4u64, false) { return pow_complete(ERROR_NOACCESS) }
+    let .Some(id) = guest_rd_u32(id_va) else { return pow_complete(ERROR_NOACCESS) }
+    if id == NEWSCHEME { return pow_complete(ERROR_NOT_SUPPORTED) }
+    if !host_accessible(data_va, SCHEME_POLICY_BYTES, false) { return pow_complete(ERROR_NOACCESS) }
+    let .Some(raw) = guest_read_vec(data_va, SCHEME_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
+    let name_b = match stage_guest_text_z(name_va) { .Ok(b) => move b, .Err(e) => return pow_complete(e) }
+    let desc_b = match stage_guest_text_z(desc_va) { .Ok(b) => move b, .Err(e) => return pow_complete(e) }
+
+    let pair = match open_roots_write() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let new_last: Option<u32> = .None
+    let err = ERROR_SUCCESS
+    match reg_read_text_z(pair.1, "LastID") {
+        .Ok(v) => {
+            match decimal_id_utf16le_body(v.view_of()[0u64..(v.len() - 2u64)]) {
+                .Some(last) => { if id > last { new_last = .Some(id) } }
+                .None => err = ERROR_INVALID_DATA
+            }
+        }
+        .Err(rc) => {
+            if rc == ERROR_FILE_NOT_FOUND {
+                let highest = id
+                match reg_read_decimal_ids(pair.0) {
+                    .Ok(ids) => { for x in ids { if x > highest { highest = x } } }
+                    .Err(e2) => { if e2 != ERROR_FILE_NOT_FOUND { err = e2 } }
+                }
+                if err == ERROR_SUCCESS {
+                    match reg_read_decimal_ids(pair.1) {
+                        .Ok(ids) => { for x in ids { if x > highest { highest = x } } }
+                        .Err(e2) => { if e2 != ERROR_FILE_NOT_FOUND { err = e2 } }
+                    }
+                }
+                new_last = .Some(highest)
+            } else {
+                err = rc
+            }
+        }
+    }
+    if err != ERROR_SUCCESS {
+        DevStor2Host.reg_close_key(pair.0)
+        DevStor2Host.reg_close_key(pair.1)
+        return pow_complete(err)
+    }
+    let sub: str = SUBKEY_SCHEMES.clone()
+    sub.push("\\")
+    std.text.push_u64(mut sub, id.to_u64())
+    let mk_res = DevStor2Host.reg_create_key(pair.1, sub)
+    let uk_res: Result<u64, u32> = match mk_res {
+        .Ok(_) => DevStor2Host.reg_create_key(pair.0, sub)
+        .Err(e) => .Err(e)
+    }
+    let rc = match (mk_res, uk_res) {
+        (.Ok(mk), .Ok(uk)) => {
+            let fields: Vec<RegWriteField> = [
+                RegWriteField { hkey: mk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(raw.view_of()[SCHEME_USER_BYTES..SCHEME_POLICY_BYTES]) },
+                RegWriteField { hkey: uk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(raw.view_of()[0u64..SCHEME_USER_BYTES]) },
+                RegWriteField { hkey: uk, name: "Name", reg_type: REG_SZ, data: move name_b },
+                RegWriteField { hkey: uk, name: "Description", reg_type: REG_SZ, data: move desc_b },
+            ]
+            if new_last is .Some(lid) {
+                fields.push(RegWriteField { hkey: pair.1, name: "LastID", reg_type: REG_SZ, data: u32_to_utf16le_z(lid) })
+            }
+            let r = reg_save_journaled(fields.view_of())
+            DevStor2Host.reg_close_key(uk)
+            DevStor2Host.reg_close_key(mk)
+            r
+        }
+        (.Ok(mk), .Err(e)) => { DevStor2Host.reg_close_key(mk); e }
+        (.Err(e), _) => e
+    }
+    DevStor2Host.reg_close_key(pair.0)
+    DevStor2Host.reg_close_key(pair.1)
+    pow_complete(rc)
+}
+
+pub fn pow_set_active_scheme(
+    id: u32,
+    global_va: u64,
+    local_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if id == NEWSCHEME { return pow_complete(ERROR_INVALID_PARAMETER) }
+    if (global_va != 0u64 && !host_accessible(global_va, GLOBAL_POLICY_BYTES, false))
+        || (local_va != 0u64 && !host_accessible(local_va, SCHEME_POLICY_BYTES, false))
+    {
+        return pow_complete(ERROR_NOACCESS)
+    }
+    let g_raw: Option<Vec<u8>> = if global_va != 0u64 {
+        let .Some(b) = guest_read_vec(global_va, GLOBAL_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
+        .Some(move b)
+    } else {
+        .None
+    }
+    let l_raw: Option<Vec<u8>> = if local_va != 0u64 {
+        let .Some(b) = guest_read_vec(local_va, SCHEME_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
+        .Some(move b)
+    } else {
+        .None
+    }
+    // Scheme must already exist.
+    let rp = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let exists_err = match load_scheme_pair(rp.0, rp.1, id) { .Ok(_) => ERROR_SUCCESS, .Err(e) => e }
+    DevStor2Host.reg_close_key(rp.0)
+    DevStor2Host.reg_close_key(rp.1)
+    if exists_err != ERROR_SUCCESS { return pow_complete(exists_err) }
+
+    let wp = match open_roots_write() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let opened: Vec<u64> = []
+    let fields: Vec<RegWriteField> = []
+    let err = ERROR_SUCCESS
+    if g_raw is .Some(gb) {
+        match DevStor2Host.reg_create_key(wp.1, SUBKEY_GLOBAL) {
+            .Ok(mk) => {
+                opened.push(mk)
+                match DevStor2Host.reg_create_key(wp.0, SUBKEY_GLOBAL) {
+                    .Ok(uk) => {
+                        opened.push(uk)
+                        fields.push(RegWriteField { hkey: mk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(gb.view_of()[GLOBAL_USER_BYTES..GLOBAL_POLICY_BYTES]) })
+                        fields.push(RegWriteField { hkey: uk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(gb.view_of()[0u64..GLOBAL_USER_BYTES]) })
+                    }
+                    .Err(e) => err = e
+                }
+            }
+            .Err(e) => err = e
+        }
+    }
+    if err == ERROR_SUCCESS {
+        if l_raw is .Some(lb) {
+            let sub: str = SUBKEY_SCHEMES.clone()
+            sub.push("\\")
+            std.text.push_u64(mut sub, id.to_u64())
+            match DevStor2Host.reg_create_key(wp.1, sub) {
+                .Ok(mk) => {
+                    opened.push(mk)
+                    match DevStor2Host.reg_create_key(wp.0, sub) {
+                        .Ok(uk) => {
+                            opened.push(uk)
+                            fields.push(RegWriteField { hkey: mk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(lb.view_of()[SCHEME_USER_BYTES..SCHEME_POLICY_BYTES]) })
+                            fields.push(RegWriteField { hkey: uk, name: "Policies", reg_type: REG_BINARY, data: clone_bytes(lb.view_of()[0u64..SCHEME_USER_BYTES]) })
+                        }
+                        .Err(e) => err = e
+                    }
+                }
+                .Err(e) => err = e
+            }
+        }
+    }
+    let rc = if err == ERROR_SUCCESS {
+        fields.push(RegWriteField { hkey: wp.0, name: "CurrentPowerPolicy", reg_type: REG_SZ, data: u32_to_utf16le_z(id) })
+        reg_save_journaled(fields.view_of())
+    } else {
+        err
+    }
+    for h in opened { DevStor2Host.reg_close_key(h) }
+    DevStor2Host.reg_close_key(wp.0)
+    DevStor2Host.reg_close_key(wp.1)
+    pow_complete(rc)
+}
+
+priv struct CapturedRegVal {
+    name: str
+    reg_type: u32
+    data: Vec<u8>
+}
+
+priv struct CapturedRegKey {
+    root: u64
+    subkey: str
+    vals: Vec<CapturedRegVal>
+}
+
+priv fn capture_reg_key(root: u64, subkey: str, allowed: [str]) -> Result<CapturedRegKey, u32> needs { DevStor2Host } {
+    let k = match DevStor2Host.reg_open_key(root, subkey, KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let counts_res = DevStor2Host.reg_query_info_counts(k)
+    let counts = match counts_res {
+        .Ok(c) => c
+        .Err(e) => { DevStor2Host.reg_close_key(k); return .Err(e) }
+    }
+    if counts.0 != 0u32 {
+        DevStor2Host.reg_close_key(k)
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let vals: Vec<CapturedRegVal> = []
+    for i in 0u64..allowed.len() {
+        let nm = allowed[i]
+        match DevStor2Host.reg_query_value(k, nm) {
+            .Ok(v) => vals.push(CapturedRegVal { name: nm.clone(), reg_type: v.reg_type, data: move v.data })
+            .Err(rc) => {
+                if rc != ERROR_FILE_NOT_FOUND {
+                    DevStor2Host.reg_close_key(k)
+                    return .Err(rc)
+                }
+            }
+        }
+    }
+    DevStor2Host.reg_close_key(k)
+    if counts.1.to_u64() != vals.len() {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    .Ok(CapturedRegKey { root, subkey: subkey.clone(), vals: move vals })
+}
+
+priv fn restore_reg_key(rec: CapturedRegKey) needs { DevStor2Host } {
+    if DevStor2Host.reg_create_key(rec.root, rec.subkey) is .Ok(k) {
+        for i in 0u64..rec.vals.len() {
+            let _ = DevStor2Host.reg_set_value(
+                k, rec.vals[i].name, rec.vals[i].reg_type, rec.vals[i].data.view_of(),
+            )
+        }
+        DevStor2Host.reg_close_key(k)
+    }
+}
+
+pub fn pow_delete_scheme(id: u32) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if id == NEWSCHEME { return pow_complete(ERROR_INVALID_PARAMETER) }
+    let rp = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let err = ERROR_SUCCESS
+    match reg_read_active_id(rp.0) {
+        .Ok(cur) => { if cur == id { err = ERROR_ACCESS_DENIED } }
+        .Err(e) => { if e != ERROR_FILE_NOT_FOUND { err = e } }
+    }
+    if err == ERROR_SUCCESS {
+        if load_scheme_pair(rp.0, rp.1, id) is .Err(e) { err = e }
+    }
+    DevStor2Host.reg_close_key(rp.0)
+    DevStor2Host.reg_close_key(rp.1)
+    if err != ERROR_SUCCESS { return pow_complete(err) }
+
+    let wp = match open_roots_write() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let sub: str = SUBKEY_SCHEMES.clone()
+    sub.push("\\")
+    std.text.push_u64(mut sub, id.to_u64())
+    let cpu_sub: str = SUBKEY_PROCESSORS.clone()
+    cpu_sub.push("\\")
+    std.text.push_u64(mut cpu_sub, id.to_u64())
+    let user_allowed: [str; 3] = ["Name", "Description", "Policies"]
+    let pol_allowed: [str; 1] = ["Policies"]
+    let records: Vec<CapturedRegKey> = []
+    match capture_reg_key(wp.0, sub, user_allowed) {
+        .Ok(r) => records.push(move r)
+        .Err(e) => err = e
+    }
+    if err == ERROR_SUCCESS {
+        match capture_reg_key(wp.1, sub, pol_allowed) {
+            .Ok(r) => records.push(move r)
+            .Err(e) => err = e
+        }
+    }
+    if err == ERROR_SUCCESS {
+        match capture_reg_key(wp.1, cpu_sub, pol_allowed) {
+            .Ok(r) => records.push(move r)
+            .Err(e) => { if e != ERROR_FILE_NOT_FOUND { err = e } }
+        }
+    }
+    if err == ERROR_SUCCESS {
+        for i in 0u64..records.len() {
+            let rc = DevStor2Host.reg_delete_key(records[i].root, records[i].subkey)
+            if rc != ERROR_SUCCESS {
+                let j = i
+                while j > 0u64 {
+                    j -= 1u64
+                    restore_reg_key(records[j])
+                }
+                err = rc
+                break
+            }
+        }
+    }
+    DevStor2Host.reg_close_key(wp.0)
+    DevStor2Host.reg_close_key(wp.1)
+    pow_complete(err)
+}
+
+pub fn pow_enum_schemes(
+    mut st: DevStor2State,
+    callback: u64,
+    context: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if callback == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
+    let rp = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
+    let ids_res = reg_read_decimal_ids(rp.0)
+    DevStor2Host.reg_close_key(rp.0)
+    DevStor2Host.reg_close_key(rp.1)
+    let ids = match ids_res { .Ok(v) => move v, .Err(e) => return pow_complete(e) }
+
+    for id in ids {
+        let p = match open_roots_read() { .Ok(x) => x, .Err(e) => return pow_complete(e) }
+        let sub: str = SUBKEY_SCHEMES.clone()
+        sub.push("\\")
+        std.text.push_u64(mut sub, id.to_u64())
+        let uk_res = DevStor2Host.reg_open_key(p.0, sub, KEY_READ)
+        let name_res: Result<Vec<u8>, u32> = .Err(ERROR_FILE_NOT_FOUND)
+        let desc_res: Result<Vec<u8>, u32> = .Err(ERROR_FILE_NOT_FOUND)
+        let pol_res: Result<Vec<u8>, u32> = .Err(ERROR_FILE_NOT_FOUND)
+        match uk_res {
+            .Ok(uk) => {
+                name_res = reg_read_text_z(uk, "Name")
+                if name_res.is_ok() { desc_res = reg_read_text_z(uk, "Description") }
+                DevStor2Host.reg_close_key(uk)
+                if desc_res.is_ok() { pol_res = load_scheme_pair(p.0, p.1, id) }
+            }
+            .Err(e) => { name_res = .Err(e) }
+        }
+        DevStor2Host.reg_close_key(p.0)
+        DevStor2Host.reg_close_key(p.1)
+        let name_b = match name_res { .Ok(b) => move b, .Err(e) => return pow_complete(e) }
+        let desc_b = match desc_res { .Ok(b) => move b, .Err(e) => return pow_complete(e) }
+        let pol_b = match pol_res { .Ok(b) => move b, .Err(e) => return pow_complete(e) }
+
+        let name_va = heap_alloc_copy(mut st, name_b.view_of())
+        let desc_va = heap_alloc_copy(mut st, desc_b.view_of())
+        let pol_va = heap_alloc_copy(mut st, pol_b.view_of())
+        if name_va == 0u64 || desc_va == 0u64 || pol_va == 0u64 {
+            heap_free(mut st, name_va)
+            heap_free(mut st, desc_va)
+            heap_free(mut st, pol_va)
+            return pow_complete(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let cb_res = DevStor2Host.call_guest7(
+            callback,
+            id.to_u64(),
+            name_b.len(),
+            name_va,
+            desc_b.len(),
+            desc_va,
+            pol_va,
+            context,
+        )
+        heap_free(mut st, name_va)
+        heap_free(mut st, desc_va)
+        heap_free(mut st, pol_va)
+        match cb_res {
+            .None => return pow_complete(ERROR_NOT_SUPPORTED)
+            .Some(ret) => {
+                if (ret & 0xFFu64) == 0u64 { break }
+            }
+        }
+    }
+    pow_complete(ERROR_SUCCESS)
+}

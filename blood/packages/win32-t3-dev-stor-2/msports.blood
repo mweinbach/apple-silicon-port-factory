@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msports.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/msports/msports.c:
+// Copyright 2025 Stefan Brüns
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msports.dll`: Windows COM Port Database (`ComDB*`) & Port Class Installer API (11 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv fn comdb_valid(st: DevStor2State, h: u64) -> bool {
+    !is_invalid_handle(h) && st.comdb_handles.contains(h)
+}
+
+priv fn comdb_is_claimed(st: DevStor2State, port_1based: u32) -> bool {
+    let idx = (port_1based - 1u32).to_u64()
+    let byte_idx = idx / 8u64
+    let bit = (idx % 8u64).to_u8()
+    if byte_idx >= st.comdb_bitmap.len() { return false }
+    (st.comdb_bitmap[byte_idx] & (1u8 << bit)) != 0u8
+}
+
+priv fn comdb_set_claimed(mut st: DevStor2State, port_1based: u32, claimed: bool) {
+    let idx = (port_1based - 1u32).to_u64()
+    let byte_idx = idx / 8u64
+    let bit = (idx % 8u64).to_u8()
+    if byte_idx >= st.comdb_bitmap.len() { return }
+    let mask = 1u8 << bit
+    let cur = st.comdb_bitmap[byte_idx]
+    st.comdb_bitmap[byte_idx] = if claimed { cur | mask } else { cur & (mask ^ 0xFFu8) }
+}
+
+priv fn comdb_grow_to_fit(mut st: DevStor2State, port_1based: u32) -> bool {
+    if port_1based == 0u32 || port_1based > COMDB_MAX_PORTS_ARBITRATED { return false }
+    if port_1based > st.comdb_num_ports {
+        let blocks = (port_1based + COMDB_MIN_PORTS_ARBITRATED - 1u32) / COMDB_MIN_PORTS_ARBITRATED
+        let rounded = blocks * COMDB_MIN_PORTS_ARBITRATED
+        st.comdb_num_ports = min_u32(rounded, COMDB_MAX_PORTS_ARBITRATED)
+    }
+    true
+}
+
+priv fn comdb_open(mut st: DevStor2State, ph_com_db: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ph_com_db == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(h) = alloc_comdb_handle(mut st) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = st.comdb_handles.insert(h)
+    let _ = guest_wr_u64(ph_com_db, h)
+    ERROR_SUCCESS
+}
+
+priv fn comdb_close(mut st: DevStor2State, h_com_db: u64) -> u32 {
+    if is_invalid_handle(h_com_db) { return ERROR_INVALID_PARAMETER }
+    if st.comdb_handles.remove(h_com_db) { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+}
+
+priv fn comdb_get_current_port_usage(
+    st: DevStor2State,
+    h_com_db: u64,
+    buffer: u64,
+    buffer_size: u32,
+    report_type: u32,
+    max_ports_reported: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if report_type != CDB_REPORT_BITS && report_type != CDB_REPORT_BYTES {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !comdb_valid(st, h_com_db) { return ERROR_INVALID_PARAMETER }
+    if buffer == 0u64 {
+        if max_ports_reported == 0u64 { return ERROR_INVALID_PARAMETER }
+        let _ = guest_wr_u32(max_ports_reported, st.comdb_num_ports)
+        return ERROR_SUCCESS
+    }
+    if report_type == CDB_REPORT_BITS {
+        let cap_ports = checked_mul_u32(buffer_size, 8u32) ?? std.u32.MAX
+        let ports = min_u32(st.comdb_num_ports, cap_ports)
+        let byte_count = ((ports + 7u32) / 8u32).to_u64()
+        if byte_count > 0u64 {
+            let .Some(slice) = copy_prefix_bytes(st.comdb_bitmap.view_of(), byte_count) else {
+                return ERROR_INVALID_PARAMETER
+            }
+            if !guest_write_slice(buffer, slice.view_of()) {
+                return ERROR_NOACCESS
+            }
+        }
+        if max_ports_reported != 0u64 {
+            let _ = guest_wr_u32(max_ports_reported, ports)
+        }
+        return ERROR_SUCCESS
+    }
+    let ports = min_u32(st.comdb_num_ports, buffer_size)
+    let out: Vec<u8> = Vec.with_capacity(ports.to_u64())
+    for i in 0u32..ports {
+        out.push(if comdb_is_claimed(st, i + 1u32) { 1u8 } else { 0u8 })
+    }
+    if ports > 0u32 && !guest_write_slice(buffer, out.view_of()) {
+        return ERROR_NOACCESS
+    }
+    if max_ports_reported != 0u64 {
+        let _ = guest_wr_u32(max_ports_reported, ports)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn copy_prefix_bytes(src: [u8], count: u64) -> Option<Vec<u8>> {
+    if count > src.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(src[i])
+    }
+    .Some(move out)
+}
+
+priv fn comdb_claim_next_free_port(
+    mut st: DevStor2State,
+    h_com_db: u64,
+    com_number: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if com_number == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !comdb_valid(st, h_com_db) {
+        let _ = guest_wr_u32(com_number, 0u32)
+        return ERROR_INVALID_PARAMETER
+    }
+    for port in 1u32..=st.comdb_num_ports {
+        if !comdb_is_claimed(st, port) {
+            comdb_set_claimed(mut st, port, true)
+            let _ = guest_wr_u32(com_number, port)
+            return ERROR_SUCCESS
+        }
+    }
+    if st.comdb_num_ports < COMDB_MAX_PORTS_ARBITRATED {
+        let next_port = st.comdb_num_ports + 1u32
+        let _ = comdb_grow_to_fit(mut st, next_port)
+        comdb_set_claimed(mut st, next_port, true)
+        let _ = guest_wr_u32(com_number, next_port)
+        return ERROR_SUCCESS
+    }
+    let _ = guest_wr_u32(com_number, 0u32)
+    ERROR_NO_MORE_ITEMS
+}
+
+priv fn comdb_claim_port(
+    mut st: DevStor2State,
+    h_com_db: u64,
+    com_number: u32,
+    force_claim: i32,
+    forced: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if forced != 0u64 {
+        let _ = guest_wr_i32(forced, WIN32_FALSE)
+    }
+    if !comdb_valid(st, h_com_db) { return ERROR_INVALID_PARAMETER }
+    if com_number == 0u32 || com_number > COMDB_MAX_PORTS_ARBITRATED {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !comdb_grow_to_fit(mut st, com_number) { return ERROR_INVALID_PARAMETER }
+    if comdb_is_claimed(st, com_number) {
+        if force_claim != 0i32 {
+            if forced != 0u64 {
+                let _ = guest_wr_i32(forced, WIN32_TRUE)
+            }
+            ERROR_SUCCESS
+        } else {
+            ERROR_SHARING_VIOLATION
+        }
+    } else {
+        comdb_set_claimed(mut st, com_number, true)
+        ERROR_SUCCESS
+    }
+}
+
+priv fn comdb_release_port(mut st: DevStor2State, h_com_db: u64, com_number: u32) -> u32 {
+    if !comdb_valid(st, h_com_db) { return ERROR_INVALID_PARAMETER }
+    if com_number == 0u32 || com_number > st.comdb_num_ports { return ERROR_INVALID_PARAMETER }
+    comdb_set_claimed(mut st, com_number, false)
+    ERROR_SUCCESS
+}
+
+priv fn comdb_resize_database(mut st: DevStor2State, h_com_db: u64, new_size: u32) -> u32 {
+    if !comdb_valid(st, h_com_db) { return ERROR_INVALID_PARAMETER }
+    if new_size == 0u32
+        || new_size > COMDB_MAX_PORTS_ARBITRATED
+        || (new_size % 1024u32) != 0u32
+        || new_size <= st.comdb_num_ports
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    st.comdb_num_ports = new_size
+    ERROR_SUCCESS
+}
+
+pub fn dispatch_msports(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match local_id {
+        0u64 => comdb_claim_next_free_port(mut st, a.rcx, a.rdx).to_u64()
+        1u64 => comdb_claim_port(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), a.r9).to_u64()
+        2u64 => comdb_close(mut st, a.rcx).to_u64()
+        3u64 => comdb_get_current_port_usage(
+            st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64),
+        ).to_u64()
+        4u64 => comdb_open(mut st, a.rcx).to_u64()
+        5u64 => comdb_release_port(mut st, a.rcx, low_u32(a.rdx)).to_u64()
+        6u64 => comdb_resize_database(mut st, a.rcx, low_u32(a.rdx)).to_u64()
+        7u64 | 10u64 => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            0u64
+        }
+        8u64 => ERROR_DI_DO_DEFAULT.to_u64()
+        9u64 => ERROR_NOT_SUPPORTED.to_u64()
+        _ => ERROR_NOT_SUPPORTED.to_u64()
+    }
+}

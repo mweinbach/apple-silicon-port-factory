@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/powrprof/scheme.rs (clean-room GUID
+// power-scheme store and timer settings; Windows SDK winnt.h / powrprof.h /
+// powersetting.h).
+
+/// GUID-based power scheme store, 3 standard timer settings (`VIDEODIM`,
+/// `DISKIDLE`, `STANDBYIDLE`), policy overrides, and `cm_*` cross-slice helpers
+/// for `win32-sechost-cfgmgr-ext`.
+namespace win32_t3_dev_stor_2
+
+priv const SCHEME_REG_ROOT: str = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes"
+priv const OVERRIDE_REG_ROOT: str = "SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings"
+priv const TIMER_COUNT: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+pub struct AppliedPowerSnapshot {
+    pub scheme: port_bytes.Guid
+    pub ac_0: Option<u32>
+    pub dc_0: Option<u32>
+    pub ac_1: Option<u32>
+    pub dc_1: Option<u32>
+    pub ac_2: Option<u32>
+    pub dc_2: Option<u32>
+}
+
+priv struct TimerSpec {
+    subgroup: port_bytes.Guid
+    subgroup_name: str
+    subgroup_key: str
+    setting: port_bytes.Guid
+    setting_name: str
+    setting_key: str
+}
+
+priv fn timer_spec(idx: u64) -> TimerSpec {
+    match idx {
+        0u64 => TimerSpec {
+            subgroup: GUID_VIDEO_SUBGROUP
+            subgroup_name: "Display"
+            subgroup_key: SUB_VIDEO_KEY
+            setting: GUID_VIDEO_DIM_TIMEOUT
+            setting_name: "Dim display after"
+            setting_key: SET_VIDEODIM_KEY
+        }
+        1u64 => TimerSpec {
+            subgroup: GUID_DISK_SUBGROUP
+            subgroup_name: "Hard disk"
+            subgroup_key: SUB_DISK_KEY
+            setting: GUID_DISK_POWERDOWN_TIMEOUT
+            setting_name: "Turn off hard disk after"
+            setting_key: SET_DISKIDLE_KEY
+        }
+        _ => TimerSpec {
+            subgroup: GUID_SLEEP_SUBGROUP
+            subgroup_name: "Sleep"
+            subgroup_key: SUB_SLEEP_KEY
+            setting: GUID_STANDBY_TIMEOUT
+            setting_name: "Sleep after"
+            setting_key: SET_STANDBYIDLE_KEY
+        }
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Strictly parse bare hyphenated `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (36 chars).
+pub fn parse_guid_bare(text: str) -> Option<port_bytes.Guid> {
+    if text.len() != 36u64 { return .None }
+    for i in 0u64..36u64 {
+        let b = text.byte(i)
+        let is_dash = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if is_dash {
+            if b != '-' { return .None }
+        } else if !is_ascii_hex(b) {
+            return .None
+        }
+    }
+    (try port_bytes.Guid.parse(text)).ok()
+}
+
+pub fn format_guid_bare(g: port_bytes.Guid) -> str {
+    g.to_string()
+}
+
+priv fn timer_reg_path(scheme_key: str, t: TimerSpec) -> str {
+    let out = SCHEME_REG_ROOT.clone()
+    out.push("\\")
+    out.push(scheme_key)
+    out.push("\\")
+    out.push(t.subgroup_key)
+    out.push("\\")
+    out.push(t.setting_key)
+    out
+}
+
+priv fn timer_enforced(t: TimerSpec, src: PowerSource) -> Result<Option<u32>, u32> needs { DevStor2Host } {
+    hive_machine_dword(join_reg_path(OVERRIDE_REG_ROOT, t.setting_key), src.reg_value_name())
+}
+
+priv fn timer_stored_for(
+    t: TimerSpec,
+    scheme_key: str,
+    src: PowerSource,
+) -> Result<Option<u32>, u32> needs { DevStor2Host } {
+    match timer_enforced(t, src) {
+        .Ok(.Some(v)) => return .Ok(.Some(v))
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    hive_machine_dword(timer_reg_path(scheme_key, t), src.reg_value_name())
+}
+
+priv fn timeouts_for_idx(to: PowerTimeouts, idx: u64) -> Option<u32> {
+    match idx {
+        0u64 => to.dim_seconds
+        1u64 => to.disk_seconds
+        _ => to.sleep_seconds
+    }
+}
+
+priv fn timeouts_value(to: PowerTimeouts, src: PowerSource, idx: u64) -> Result<u32, u32> {
+    if to.source != .Some(src) { return .Err(ERROR_FILE_NOT_FOUND) }
+    match timeouts_for_idx(to, idx) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+priv fn timer_read_for(
+    idx: u64,
+    scheme_id: port_bytes.Guid,
+    src: PowerSource,
+) -> Result<u32, u32> needs { DevStor2Host } {
+    let t = timer_spec(idx)
+    let key = format_guid_bare(scheme_id)
+    match timer_stored_for(t, key, src) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => {
+            if scheme_id == GUID_TYPICAL_POWER_SAVINGS {
+                timeouts_value(DevStor2Host.query_power_timeouts(), src, idx)
+            } else {
+                .Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn scheme_exists(st: DevStor2State, id: port_bytes.Guid) -> Result<bool, u32> needs { DevStor2Host } {
+    if id == GUID_TYPICAL_POWER_SAVINGS { return .Ok(!st.pow_balanced_deleted) }
+    hive_machine_key_exists(join_reg_path(SCHEME_REG_ROOT, format_guid_bare(id)))
+}
+
+priv fn check_scheme_opt(
+    st: DevStor2State,
+    scheme: Option<port_bytes.Guid>,
+) -> Result<port_bytes.Guid, u32> needs { DevStor2Host } {
+    let .Some(id) = scheme else { return .Err(ERROR_INVALID_PARAMETER) }
+    match scheme_exists(st, id) {
+        .Ok(true) => .Ok(id)
+        .Ok(false) => .Err(ERROR_FILE_NOT_FOUND)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+priv fn list_schemes(st: DevStor2State) -> Result<Vec<port_bytes.Guid>, u32> needs { DevStor2Host } {
+    let out: Vec<port_bytes.Guid> = []
+    if !st.pow_balanced_deleted {
+        out.push(GUID_TYPICAL_POWER_SAVINGS)
+    }
+    let names = match hive_machine_subkeys(SCHEME_REG_ROOT) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let custom_keys: Vec<str> = []
+    let seen: Set<port_bytes.Guid> = Set.new()
+    for name in move names {
+        if parse_guid_bare(name) is .Some(id) {
+            if id != GUID_TYPICAL_POWER_SAVINGS && !seen.contains(id) {
+                let _ = seen.insert(id)
+                custom_keys.push(format_guid_bare(id))
+            }
+        }
+    }
+    // Insertion sort ascending by canonical lowercase GUID string.
+    for i in 1u64..custom_keys.len() {
+        let j = i
+        while j > 0u64 && str_less(custom_keys[j], custom_keys[j - 1u64]) {
+            let tmp = custom_keys[j].clone()
+            custom_keys[j] = custom_keys[j - 1u64].clone()
+            custom_keys[j - 1u64] = move tmp
+            j -= 1u64
+        }
+    }
+    for k in move custom_keys {
+        if parse_guid_bare(k) is .Some(id) { out.push(id) }
+    }
+    .Ok(move out)
+}
+
+pub fn scheme_active_id(st: DevStor2State) -> Result<port_bytes.Guid, u32> needs { DevStor2Host } {
+    match hive_machine_text(SCHEME_REG_ROOT, "ActivePowerScheme") {
+        .Ok(.None) => {
+            if !st.pow_balanced_deleted { .Ok(GUID_TYPICAL_POWER_SAVINGS) }
+            else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        .Ok(.Some(bytes)) => {
+            let body_len = if bytes.len() >= 2u64 { bytes.len() - 2u64 } else { bytes.len() }
+            let .Ok(text) = (try win32_rt_base.utf16le_to_utf8(bytes.view_of()[0u64..body_len])) else {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let .Some(id) = parse_guid_bare(text) else { return .Err(ERROR_INVALID_DATA) }
+            match scheme_exists(st, id) {
+                .Ok(true) => .Ok(id)
+                .Ok(false) => .Err(ERROR_FILE_NOT_FOUND)
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(rc) => {
+            if rc == ERROR_UNSUPPORTED_TYPE || rc == ERROR_INVALID_DATA {
+                .Err(ERROR_INVALID_DATA)
+            } else {
+                .Err(rc)
+            }
+        }
+    }
+}
+
+priv fn available_timer_indices(
+    scheme_id: port_bytes.Guid,
+    host: PowerTimeouts,
+) -> Vec<u64> needs { DevStor2Host } {
+    let key = format_guid_bare(scheme_id)
+    let balanced = scheme_id == GUID_TYPICAL_POWER_SAVINGS
+    let out: Vec<u64> = []
+    for i in 0u64..TIMER_COUNT {
+        let t = timer_spec(i)
+        let host_sec = timeouts_for_idx(host, i)
+        let vis_ac = match timer_stored_for(t, key, .Ac) {
+            .Ok(.Some(_)) => true
+            .Ok(.None) => balanced && host.source == .Some(.Ac) && host_sec.is_some()
+            .Err(_) => false
+        }
+        let vis_dc = if vis_ac {
+            true
+        } else {
+            match timer_stored_for(t, key, .Dc) {
+                .Ok(.Some(_)) => true
+                .Ok(.None) => balanced && host.source == .Some(.Dc) && host_sec.is_some()
+                .Err(_) => false
+            }
+        }
+        if vis_ac || vis_dc { out.push(i) }
+    }
+    out
+}
+
+priv fn find_timer_idx(subgroup: port_bytes.Guid, setting: port_bytes.Guid) -> Option<u64> {
+    for i in 0u64..TIMER_COUNT {
+        let t = timer_spec(i)
+        if t.subgroup == subgroup && t.setting == setting { return .Some(i) }
+    }
+    .None
+}
+
+priv fn readable_opt_guid(va: u64) -> bool needs { DevStor2Host } {
+    va == 0u64 || host_accessible(va, GUID_SIZE, false)
+}
+
+priv fn scheme_write_bytes(
+    data: [u8],
+    buf: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !host_accessible(size_va, 4u64, true) { return ERROR_NOACCESS }
+    let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_NOACCESS }
+    let short = buf != 0u64 && cap.to_u64() < data.len()
+    if !short && buf != 0u64 && !host_accessible(buf, data.len(), true) {
+        return ERROR_NOACCESS
+    }
+    let _ = guest_wr_u32(size_va, data.len().to_u32())
+    if short { return ERROR_MORE_DATA }
+    if buf != 0u64 && !guest_write_slice(buf, data) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Exported `Power*` scheme handlers
+// ---------------------------------------------------------------------------
+
+pub fn scheme_activate_guid(
+    st: DevStor2State,
+    root: u64,
+    scheme_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || scheme_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable_opt_guid(scheme_va) { return ERROR_NOACCESS }
+    let .Some(id) = read_guid(scheme_va) else { return ERROR_NOACCESS }
+    cm_set_active(st, id.to_le_bytes())
+}
+
+pub fn scheme_write_index(
+    st: DevStor2State,
+    src: PowerSource,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    setting_va: u64,
+    value: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || setting_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !readable_opt_guid(scheme_va) || !readable_opt_guid(subgroup_va) || !readable_opt_guid(setting_va) {
+        return ERROR_NOACCESS
+    }
+    let .Some(scheme_id) = read_guid(scheme_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(group_id) = read_guid(subgroup_va) else { return ERROR_FILE_NOT_FOUND }
+    let .Some(setting_id) = read_guid(setting_va) else { return ERROR_NOACCESS }
+    cm_write_index(st, src == .Dc, scheme_id.to_le_bytes(), group_id.to_le_bytes(), setting_id.to_le_bytes(), value)
+}
+
+pub fn scheme_enumerate(
+    st: DevStor2State,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    accessor: u32,
+    index: u32,
+    buf: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let needs_scheme = accessor == POWER_ACCESS_SUBGROUP || accessor == POWER_ACCESS_INDIVIDUAL_SETTING
+    let needs_group = accessor == POWER_ACCESS_INDIVIDUAL_SETTING
+    if !host_accessible(size_va, 4u64, true)
+        || (needs_scheme && !readable_opt_guid(scheme_va))
+        || (needs_group && !readable_opt_guid(subgroup_va))
+    {
+        return ERROR_NOACCESS
+    }
+    let selected: Result<port_bytes.Guid, u32> = match accessor {
+        POWER_ACCESS_SCHEME => match list_schemes(st) {
+            .Ok(list) => {
+                if index.to_u64() < list.len() { .Ok(list[index.to_u64()]) }
+                else { .Err(ERROR_NO_MORE_ITEMS) }
+            }
+            .Err(e) => .Err(e)
+        }
+        POWER_ACCESS_SUBGROUP | POWER_ACCESS_INDIVIDUAL_SETTING => {
+            let s_opt: Option<port_bytes.Guid> = if scheme_va != 0u64 { read_guid(scheme_va) } else { .None }
+            let g_opt: Option<port_bytes.Guid> = if needs_group && subgroup_va != 0u64 { read_guid(subgroup_va) } else { .None }
+            match check_scheme_opt(st, s_opt) {
+                .Ok(sid) => {
+                    let timers = available_timer_indices(sid, DevStor2Host.query_power_timeouts())
+                    let seen = 0u32
+                    let found: Option<port_bytes.Guid> = .None
+                    for ti in timers {
+                        let t = timer_spec(ti)
+                        let cand: Option<port_bytes.Guid> = if accessor == POWER_ACCESS_SUBGROUP {
+                            .Some(t.subgroup)
+                        } else if g_opt == .Some(t.subgroup) {
+                            .Some(t.setting)
+                        } else {
+                            .None
+                        }
+                        if cand is .Some(g) {
+                            if seen == index { found = .Some(g); break }
+                            seen += 1u32
+                        }
+                    }
+                    match found { .Some(g) => .Ok(g), .None => .Err(ERROR_NO_MORE_ITEMS) }
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+    match selected {
+        .Ok(id) => {
+            if buf == 0u64 {
+                let _ = guest_wr_u32(size_va, GUID_SIZE.to_u32())
+                ERROR_MORE_DATA
+            } else {
+                let raw = id.to_le_bytes()
+                scheme_write_bytes(raw, buf, size_va)
+            }
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn scheme_friendly_name(
+    st: DevStor2State,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    setting_va: u64,
+    buf: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !host_accessible(size_va, 4u64, true)
+        || !readable_opt_guid(scheme_va)
+        || !readable_opt_guid(subgroup_va)
+        || !readable_opt_guid(setting_va)
+    {
+        return ERROR_NOACCESS
+    }
+    let scheme_id: Option<port_bytes.Guid> = if scheme_va != 0u64 || (subgroup_va == 0u64 && setting_va == 0u64) {
+        let s_opt: Option<port_bytes.Guid> = if scheme_va != 0u64 { read_guid(scheme_va) } else { .None }
+        match check_scheme_opt(st, s_opt) {
+            .Ok(id) => .Some(id)
+            .Err(e) => return e
+        }
+    } else {
+        .None
+    }
+    if subgroup_va == 0u64 && setting_va == 0u64 {
+        let sid = scheme_id ?? GUID_TYPICAL_POWER_SAVINGS
+        let path_str = join_reg_path(SCHEME_REG_ROOT, format_guid_bare(sid))
+        match hive_machine_text(path_str, "FriendlyName") {
+            .Ok(.Some(bytes)) => return scheme_write_bytes(bytes.view_of(), buf, size_va)
+            .Ok(.None) => {
+                if sid == GUID_TYPICAL_POWER_SAVINGS {
+                    let b = win32_rt_base.utf8_to_utf16le_z("Balanced")
+                    return scheme_write_bytes(b.view_of(), buf, size_va)
+                }
+                return ERROR_FILE_NOT_FOUND
+            }
+            .Err(e) => return e
+        }
+    }
+    let g_opt: Option<port_bytes.Guid> = if subgroup_va != 0u64 { read_guid(subgroup_va) } else { .None }
+    let s_opt: Option<port_bytes.Guid> = if setting_va != 0u64 { read_guid(setting_va) } else { .None }
+    let sid = scheme_id ?? GUID_TYPICAL_POWER_SAVINGS
+    let timers = available_timer_indices(sid, DevStor2Host.query_power_timeouts())
+    for ti in timers {
+        let t = timer_spec(ti)
+        if g_opt == .Some(t.subgroup) {
+            if s_opt.is_none() {
+                let b = win32_rt_base.utf8_to_utf16le_z(t.subgroup_name)
+                return scheme_write_bytes(b.view_of(), buf, size_va)
+            }
+            if s_opt == .Some(t.setting) {
+                let b = win32_rt_base.utf8_to_utf16le_z(t.setting_name)
+                return scheme_write_bytes(b.view_of(), buf, size_va)
+            }
+        }
+    }
+    ERROR_FILE_NOT_FOUND
+}
+
+pub fn scheme_index_internal(
+    st: DevStor2State,
+    src: PowerSource,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    setting_va: u64,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || setting_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !readable_opt_guid(scheme_va) || !readable_opt_guid(subgroup_va) || !readable_opt_guid(setting_va) {
+        return .Err(ERROR_NOACCESS)
+    }
+    let s_opt: Option<port_bytes.Guid> = if scheme_va != 0u64 { read_guid(scheme_va) } else { .None }
+    let scheme_id = match check_scheme_opt(st, s_opt) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let .Some(g_id) = read_guid(subgroup_va) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let .Some(set_id) = read_guid(setting_va) else { return .Err(ERROR_NOACCESS) }
+    let .Some(ti) = find_timer_idx(g_id, set_id) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    timer_read_for(ti, scheme_id, src)
+}
+
+pub fn scheme_index(
+    st: DevStor2State,
+    src: PowerSource,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    setting_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !host_accessible(out_va, 4u64, true) { return ERROR_NOACCESS }
+    match scheme_index_internal(st, src, root, scheme_va, subgroup_va, setting_va) {
+        .Ok(v) => { let _ = guest_wr_u32(out_va, v); ERROR_SUCCESS }
+        .Err(e) => e
+    }
+}
+
+pub fn scheme_value(
+    st: DevStor2State,
+    src: PowerSource,
+    root: u64,
+    scheme_va: u64,
+    subgroup_va: u64,
+    setting_va: u64,
+    ty_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let val = match scheme_index_internal(st, src, root, scheme_va, subgroup_va, setting_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if ty_va != 0u64 && !host_accessible(ty_va, 4u64, true) { return ERROR_NOACCESS }
+    let raw = u32_to_le_vec(val)
+    let rc = scheme_write_bytes(raw.view_of(), buf_va, size_va)
+    if ty_va != 0u64 && (rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA) {
+        let _ = guest_wr_u32(ty_va, REG_DWORD)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice `cm_*` helpers (matching `win32-sechost-cfgmgr-ext` `SechostCfgmgrHost`)
+// ---------------------------------------------------------------------------
+
+pub fn cm_set_active(st: DevStor2State, scheme_bytes: [u8; 16]) -> u32 needs { DevStor2Host } {
+    let id = port_bytes.Guid.from_le_bytes(scheme_bytes)
+    match scheme_exists(st, id) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_FILE_NOT_FOUND
+        .Err(e) => return e
+    }
+    hive_write_active_scheme(SCHEME_REG_ROOT, format_guid_bare(id))
+}
+
+pub fn cm_write_index(
+    st: DevStor2State,
+    is_dc: bool,
+    scheme_bytes: [u8; 16],
+    subgroup_bytes: [u8; 16],
+    setting_bytes: [u8; 16],
+    value: u32,
+) -> u32 needs { DevStor2Host } {
+    let scheme_id = port_bytes.Guid.from_le_bytes(scheme_bytes)
+    match scheme_exists(st, scheme_id) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_FILE_NOT_FOUND
+        .Err(e) => return e
+    }
+    let sg = port_bytes.Guid.from_le_bytes(subgroup_bytes)
+    let sg_set = port_bytes.Guid.from_le_bytes(setting_bytes)
+    let .Some(ti) = find_timer_idx(sg, sg_set) else { return ERROR_FILE_NOT_FOUND }
+    let t = timer_spec(ti)
+    let src: PowerSource = if is_dc { .Dc } else { .Ac }
+    match timer_enforced(t, src) {
+        .Ok(.None) => hive_set_machine_dword(timer_reg_path(format_guid_bare(scheme_id), t), src.reg_value_name(), value)
+        .Ok(.Some(_)) => ERROR_ACCESS_DISABLED_BY_POLICY
+        .Err(e) => e
+    }
+}
+
+pub fn cm_write_text(
+    st: DevStor2State,
+    scheme_bytes: [u8; 16],
+    value_name: str,
+    utf16le_z: [u8],
+) -> u32 needs { DevStor2Host } {
+    let id = port_bytes.Guid.from_le_bytes(scheme_bytes)
+    match scheme_exists(st, id) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_FILE_NOT_FOUND
+        .Err(e) => return e
+    }
+    hive_set_machine_text(join_reg_path(SCHEME_REG_ROOT, format_guid_bare(id)), value_name, utf16le_z)
+}
+
+priv fn alloc_unique_scheme_guid(
+    st: DevStor2State,
+) -> Result<port_bytes.Guid, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    for _ in 0u32..64u32 {
+        let cand = generate_guid()
+        if cand != GUID_TYPICAL_POWER_SAVINGS {
+            match scheme_exists(st, cand) {
+                .Ok(false) => return .Ok(cand)
+                .Ok(true) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    .Err(ERROR_GEN_FAILURE)
+}
+
+pub fn cm_duplicate(
+    mut st: DevStor2State,
+    src_bytes: [u8; 16],
+    has_dst: bool,
+    dst_bytes: [u8; 16],
+) -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let src = port_bytes.Guid.from_le_bytes(src_bytes)
+    match scheme_exists(st, src) {
+        .Ok(true) => {}
+        .Ok(false) => return .Err(ERROR_FILE_NOT_FOUND)
+        .Err(e) => return .Err(e)
+    }
+    let dest = if has_dst {
+        let req = port_bytes.Guid.from_le_bytes(dst_bytes)
+        match scheme_exists(st, req) {
+            .Ok(true) => return .Err(ERROR_ALREADY_EXISTS)
+            .Ok(false) => req
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match alloc_unique_scheme_guid(st) { .Ok(g) => g, .Err(e) => return .Err(e) }
+    }
+    let src_key = format_guid_bare(src)
+    let dst_key = format_guid_bare(dest)
+    let src_root = join_reg_path(SCHEME_REG_ROOT, src_key)
+    let dst_root = join_reg_path(SCHEME_REG_ROOT, dst_key)
+    let crc = hive_create_machine_key(dst_root)
+    if crc != ERROR_SUCCESS { return .Err(crc) }
+    let err = cm_duplicate_body(src, src_root, dst_key, dst_root)
+    if err != ERROR_SUCCESS {
+        let _ = hive_delete_machine_tree(dst_root)
+        return .Err(err)
+    }
+    if dest == GUID_TYPICAL_POWER_SAVINGS {
+        st.pow_balanced_deleted = false
+    }
+    .Ok(dest.to_le_bytes())
+}
+
+priv fn cm_duplicate_body(
+    src: port_bytes.Guid,
+    src_root: str,
+    dst_key: str,
+    dst_root: str,
+) -> u32 needs { DevStor2Host } {
+    match hive_machine_text(src_root, "FriendlyName") {
+        .Ok(.Some(b)) => {
+            let rc = hive_set_machine_text(dst_root, "FriendlyName", b.view_of())
+            if rc != ERROR_SUCCESS { return rc }
+        }
+        .Ok(.None) => {
+            if src == GUID_TYPICAL_POWER_SAVINGS {
+                let b = win32_rt_base.utf8_to_utf16le_z("Balanced")
+                let rc = hive_set_machine_text(dst_root, "FriendlyName", b.view_of())
+                if rc != ERROR_SUCCESS { return rc }
+            }
+        }
+        .Err(e) => return e
+    }
+    match hive_machine_text(src_root, "Description") {
+        .Ok(.Some(b)) => {
+            let rc = hive_set_machine_text(dst_root, "Description", b.view_of())
+            if rc != ERROR_SUCCESS { return rc }
+        }
+        .Ok(.None) => {}
+        .Err(e) => return e
+    }
+    let subs = match hive_machine_subkeys(src_root) { .Ok(v) => move v, .Err(e) => return e }
+    for sub_name in move subs {
+        let .Some(sub_id) = parse_guid_bare(sub_name) else { continue }
+        let sub_key = format_guid_bare(sub_id)
+        let src_sub = join_reg_path(src_root, sub_name)
+        let sets = match hive_machine_subkeys(src_sub) { .Ok(v) => move v, .Err(e) => return e }
+        for set_name in move sets {
+            let .Some(set_id) = parse_guid_bare(set_name) else { continue }
+            let set_key = format_guid_bare(set_id)
+            let src_set = join_reg_path(src_sub, set_name)
+            let dst_set = join_reg_path(join_reg_path(dst_root, sub_key), set_key)
+            for si in 0u32..2u32 {
+                let s_name = if si == 0u32 { "ACSettingIndex" } else { "DCSettingIndex" }
+                match hive_machine_dword(src_set, s_name) {
+                    .Ok(.Some(v)) => {
+                        let rc = hive_set_machine_dword(dst_set, s_name, v)
+                        if rc != ERROR_SUCCESS { return rc }
+                    }
+                    .Ok(.None) => {}
+                    .Err(e) => return e
+                }
+            }
+        }
+    }
+    if src == GUID_TYPICAL_POWER_SAVINGS {
+        let to = DevStor2Host.query_power_timeouts()
+        if to.source is .Some(active_src) {
+            let vn = active_src.reg_value_name()
+            for i in 0u64..TIMER_COUNT {
+                let t = timer_spec(i)
+                let dst_path = timer_reg_path(dst_key, t)
+                match hive_machine_dword(dst_path, vn) {
+                    .Ok(.None) => {
+                        if timeouts_value(to, active_src, i) is .Ok(v) {
+                            let rc = hive_set_machine_dword(dst_path, vn, v)
+                            if rc != ERROR_SUCCESS { return rc }
+                        }
+                    }
+                    .Ok(.Some(_)) => {}
+                    .Err(e) => return e
+                }
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn cm_delete(mut st: DevStor2State, scheme_bytes: [u8; 16]) -> u32 needs { DevStor2Host } {
+    let id = port_bytes.Guid.from_le_bytes(scheme_bytes)
+    if scheme_active_id(st) == .Ok(id) { return ERROR_ACCESS_DENIED }
+    match scheme_exists(st, id) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_FILE_NOT_FOUND
+        .Err(e) => return e
+    }
+    let path_str = join_reg_path(SCHEME_REG_ROOT, format_guid_bare(id))
+    let rc = hive_delete_machine_tree(path_str)
+    if id == GUID_TYPICAL_POWER_SAVINGS {
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND { return rc }
+        st.pow_balanced_deleted = true
+        return ERROR_SUCCESS
+    }
+    rc
+}
+
+pub fn cm_restore_default(mut st: DevStor2State, scheme_bytes: [u8; 16]) -> u32 needs { DevStor2Host } {
+    let id = port_bytes.Guid.from_le_bytes(scheme_bytes)
+    if id != GUID_TYPICAL_POWER_SAVINGS { return ERROR_FILE_NOT_FOUND }
+    let rc = hive_delete_machine_tree(join_reg_path(SCHEME_REG_ROOT, BALANCED_SCHEME_KEY))
+    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND { return rc }
+    st.pow_balanced_deleted = false
+    ERROR_SUCCESS
+}
+
+pub fn cm_restore_all(mut st: DevStor2State) -> u32 needs { DevStor2Host } {
+    let subs = match hive_machine_subkeys(SCHEME_REG_ROOT) { .Ok(v) => move v, .Err(e) => return e }
+    for name in move subs {
+        if parse_guid_bare(name).is_some() {
+            let rc = hive_delete_machine_tree(join_reg_path(SCHEME_REG_ROOT, name))
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND { return rc }
+        }
+    }
+    st.pow_balanced_deleted = false
+    st.pow_applied = .None
+    hive_write_active_scheme(SCHEME_REG_ROOT, BALANCED_SCHEME_KEY)
+}
+
+pub fn cm_import(
+    mut st: DevStor2State,
+    has_dst: bool,
+    dst_bytes: [u8; 16],
+    friendly_name: Option<Vec<u8>>,
+    description: Option<Vec<u8>>,
+    settings: [PowSettingEntry],
+) -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let dest = if has_dst {
+        let req = port_bytes.Guid.from_le_bytes(dst_bytes)
+        match scheme_exists(st, req) {
+            .Ok(true) => return .Err(ERROR_ALREADY_EXISTS)
+            .Ok(false) => req
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match alloc_unique_scheme_guid(st) { .Ok(g) => g, .Err(e) => return .Err(e) }
+    }
+    let dst_root = join_reg_path(SCHEME_REG_ROOT, format_guid_bare(dest))
+    let crc = hive_create_machine_key(dst_root)
+    if crc != ERROR_SUCCESS { return .Err(crc) }
+    let err = ERROR_SUCCESS
+    if friendly_name is .Some(fn_b) {
+        err = hive_set_machine_text(dst_root, "FriendlyName", fn_b.view_of())
+    }
+    if err == ERROR_SUCCESS {
+        if description is .Some(d_b) {
+            err = hive_set_machine_text(dst_root, "Description", d_b.view_of())
+        }
+    }
+    for i in 0u64..settings.len() {
+        if err != ERROR_SUCCESS { break }
+        let e = settings[i]
+        let sg = port_bytes.Guid.from_le_bytes(e.subgroup)
+        let sp = port_bytes.Guid.from_le_bytes(e.setting)
+        let set_path = join_reg_path(join_reg_path(dst_root, format_guid_bare(sg)), format_guid_bare(sp))
+        if e.has_ac { err = hive_set_machine_dword(set_path, "ACSettingIndex", e.ac_value) }
+        if err == ERROR_SUCCESS && e.has_dc {
+            err = hive_set_machine_dword(set_path, "DCSettingIndex", e.dc_value)
+        }
+    }
+    if err != ERROR_SUCCESS {
+        let _ = hive_delete_machine_tree(dst_root)
+        return .Err(err)
+    }
+    if dest == GUID_TYPICAL_POWER_SAVINGS { st.pow_balanced_deleted = false }
+    .Ok(dest.to_le_bytes())
+}
+
+priv fn read_applied_one(
+    active: port_bytes.Guid,
+    active_key: str,
+    to: PowerTimeouts,
+    idx: u64,
+    src: PowerSource,
+) -> Option<u32> needs { DevStor2Host } {
+    match timer_stored_for(timer_spec(idx), active_key, src) {
+        .Ok(.Some(v)) => .Some(v)
+        .Ok(.None) => {
+            if active == GUID_TYPICAL_POWER_SAVINGS {
+                timeouts_value(to, src, idx).ok()
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn snap_val(s: AppliedPowerSnapshot, idx: u64, is_dc: bool) -> Option<u32> {
+    match idx {
+        0u64 => if is_dc { s.dc_0 } else { s.ac_0 }
+        1u64 => if is_dc { s.dc_1 } else { s.ac_1 }
+        _ => if is_dc { s.dc_2 } else { s.ac_2 }
+    }
+}
+
+pub fn cm_apply(mut st: DevStor2State) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let active = match scheme_active_id(st) { .Ok(id) => id, .Err(e) => return e }
+    let to = DevStor2Host.query_power_timeouts()
+    let active_src = to.source ?? .Ac
+    let is_dc = active_src == .Dc
+    let ak = format_guid_bare(active)
+    let snap = AppliedPowerSnapshot {
+        scheme: active
+        ac_0: read_applied_one(active, ak, to, 0u64, .Ac)
+        dc_0: read_applied_one(active, ak, to, 0u64, .Dc)
+        ac_1: read_applied_one(active, ak, to, 1u64, .Ac)
+        dc_1: read_applied_one(active, ak, to, 1u64, .Dc)
+        ac_2: read_applied_one(active, ak, to, 2u64, .Ac)
+        dc_2: read_applied_one(active, ak, to, 2u64, .Dc)
+    }
+    let prev = st.pow_applied
+    st.pow_applied = .Some(snap)
+    let events: Vec<(port_bytes.Guid, Vec<u8>)> = []
+    for i in 0u64..TIMER_COUNT {
+        let nv = snap_val(snap, i, is_dc)
+        let ov: Option<u32> = match prev { .Some(p) => snap_val(p, i, is_dc), .None => .None }
+        if nv is .Some(v) {
+            if ov != .Some(v) {
+                events.push((timer_spec(i).setting, u32_to_le_vec(v)))
+            }
+        }
+    }
+    if prev is .Some(p) {
+        if p.scheme != active {
+            events.push((GUID_POWERSCHEME_PERSONALITY, clone_guid_bytes(GUID_TYPICAL_POWER_SAVINGS)))
+        }
+    }
+    for ev in move events {
+        dispatch_power_setting_change(mut st, ev.0, ev.1.view_of())
+    }
+    ERROR_SUCCESS
+}

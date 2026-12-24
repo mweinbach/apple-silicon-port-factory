@@ -1,0 +1,1017 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ktmw32/engine.rs and
+// crates/win32-rt/src/misc/ktmw32/retail.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/ktmw32/ktmw32_main.c:
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// KTM Enlistment (`TmEn`), two-phase commit (2PC) state machine, single-phase
+/// optimization/reject, recovery info blobs, and `PrivCreateTransaction` /
+/// `PrivIsLogWritableTransactionManager`.
+namespace win32_t3_dev_stor_2
+
+// ---------------------------------------------------------------------------
+// 2PC helper transitions
+// ---------------------------------------------------------------------------
+
+priv fn prune_dead_enlistments(st: DevStor2State, move list: Vec<TxEnlistmentEntry>) -> Vec<TxEnlistmentEntry> {
+    let out: Vec<TxEnlistmentEntry> = []
+    for e in move list {
+        if st.ktm_ens.contains(e.en_obj_id) && st.ktm_rms.contains(e.rm_obj_id) {
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn push_notif(
+    st: DevStor2State,
+    mut out: Vec<KtmDispatchItem>,
+    entry: TxEnlistmentEntry,
+    kind: u32,
+    clock: i64,
+) {
+    if (entry.mask & kind) == 0u32 { return }
+    if !st.ktm_rms.contains(entry.rm_obj_id) { return }
+    out.push(KtmDispatchItem {
+        rm_obj_id: entry.rm_obj_id
+        notif: KtmNotification { key: entry.key, kind, clock, argument: [] }
+    })
+}
+
+priv fn has_live_superior(entries: [TxEnlistmentEntry]) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].superior { return true }
+    }
+    false
+}
+
+priv fn any_vote(entries: [TxEnlistmentEntry], target: EnlistmentVote) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].vote == target { return true }
+    }
+    false
+}
+
+priv fn find_en_index(entries: [TxEnlistmentEntry], id: port_bytes.Guid) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn notify_superior(
+    st: DevStor2State,
+    entries: [TxEnlistmentEntry],
+    kind: u32,
+    clock: i64,
+    mut out: Vec<KtmDispatchItem>,
+) {
+    for i in 0u64..entries.len() {
+        if entries[i].superior {
+            push_notif(st, mut out, entries[i], kind, clock)
+            return
+        }
+    }
+}
+
+priv fn first_en_tm_id(st: DevStor2State, entries: [TxEnlistmentEntry]) -> Option<u32> {
+    for i in 0u64..entries.len() {
+        if st.ktm_rms.get_view(entries[i].rm_obj_id) is .Some(rm) {
+            return .Some(rm.tm_obj_id)
+        }
+    }
+    .None
+}
+
+priv fn check_outcome_undetermined(outcome: u32) -> u32 {
+    if outcome == TRANSACTION_OUTCOME_COMMITTED { return ERROR_TRANSACTION_ALREADY_COMMITTED }
+    if outcome == TRANSACTION_OUTCOME_ABORTED { return ERROR_TRANSACTION_ALREADY_ABORTED }
+    if outcome == TRANSACTION_OUTCOME_UNDETERMINED { return ERROR_SUCCESS }
+    ERROR_TRANSACTION_NOT_ACTIVE
+}
+
+priv fn start_commit_phase(
+    st: DevStor2State,
+    mut tx: KtmTx,
+    clock: i64,
+    mut out: Vec<KtmDispatchItem>,
+) -> bool {
+    tx.outcome = TRANSACTION_OUTCOME_COMMITTED
+    let sent = 0u64
+    for i in 0u64..tx.enlistments.len() {
+        let e = tx.enlistments[i]
+        if e.superior || e.vote == .ReadOnly { continue }
+        if (e.mask & TRANSACTION_NOTIFY_COMMIT) != 0u32 {
+            e.vote = .CommitSent
+            tx.enlistments[i] = e
+            push_notif(st, mut out, e, TRANSACTION_NOTIFY_COMMIT, clock)
+            sent += 1u64
+        } else {
+            e.vote = .Committed
+            tx.enlistments[i] = e
+        }
+    }
+    if sent > 0u64 {
+        tx.phase = .Committing
+        false
+    } else {
+        tx.phase = .Committed
+        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_COMMIT_COMPLETE, clock, mut out)
+        true
+    }
+}
+
+priv fn start_prepare_phase(
+    st: DevStor2State,
+    mut tx: KtmTx,
+    clock: i64,
+    mut out: Vec<KtmDispatchItem>,
+) -> bool {
+    let sent = 0u64
+    for i in 0u64..tx.enlistments.len() {
+        let e = tx.enlistments[i]
+        if e.superior || e.vote == .ReadOnly { continue }
+        if (e.mask & TRANSACTION_NOTIFY_PREPARE) != 0u32 {
+            e.vote = .PrepareSent
+            tx.enlistments[i] = e
+            push_notif(st, mut out, e, TRANSACTION_NOTIFY_PREPARE, clock)
+            sent += 1u64
+        }
+    }
+    if sent > 0u64 {
+        tx.phase = .Preparing
+        return false
+    }
+    if has_live_superior(tx.enlistments.view_of()) {
+        tx.phase = .Prepared
+        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_PREPARE_COMPLETE, clock, mut out)
+        false
+    } else {
+        start_commit_phase(st, mut tx, clock, mut out)
+    }
+}
+
+priv fn start_preprepare_phase(
+    st: DevStor2State,
+    mut tx: KtmTx,
+    clock: i64,
+    mut out: Vec<KtmDispatchItem>,
+) -> bool {
+    let sent = 0u64
+    for i in 0u64..tx.enlistments.len() {
+        let e = tx.enlistments[i]
+        if e.superior || e.vote == .ReadOnly { continue }
+        if (e.mask & TRANSACTION_NOTIFY_PREPREPARE) != 0u32 {
+            e.vote = .PrePrepareSent
+            tx.enlistments[i] = e
+            push_notif(st, mut out, e, TRANSACTION_NOTIFY_PREPREPARE, clock)
+            sent += 1u64
+        }
+    }
+    if sent > 0u64 {
+        tx.phase = .PrePreparing
+        return false
+    }
+    if has_live_superior(tx.enlistments.view_of()) {
+        tx.phase = .PrePrepared
+        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_PREPREPARE_COMPLETE, clock, mut out)
+        false
+    } else {
+        start_prepare_phase(st, mut tx, clock, mut out)
+    }
+}
+
+priv fn start_rollback_phase(
+    st: DevStor2State,
+    mut tx: KtmTx,
+    skip_id: Option<port_bytes.Guid>,
+    clock: i64,
+    mut out: Vec<KtmDispatchItem>,
+) -> bool {
+    tx.outcome = TRANSACTION_OUTCOME_ABORTED
+    let sent = 0u64
+    for i in 0u64..tx.enlistments.len() {
+        let e = tx.enlistments[i]
+        let skipped = skip_id == .Some(e.id)
+        if e.superior || e.vote == .ReadOnly || e.vote == .RolledBack || skipped {
+            continue
+        }
+        if (e.mask & TRANSACTION_NOTIFY_ROLLBACK) != 0u32 {
+            e.vote = .RollbackSent
+            tx.enlistments[i] = e
+            push_notif(st, mut out, e, TRANSACTION_NOTIFY_ROLLBACK, clock)
+            sent += 1u64
+        } else {
+            e.vote = .RolledBack
+            tx.enlistments[i] = e
+        }
+    }
+    if sent > 0u64 {
+        tx.phase = .RollingBack
+        false
+    } else {
+        tx.phase = .RolledBack
+        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_ROLLBACK_COMPLETE, clock, mut out)
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enlistment release / create / open
+// ---------------------------------------------------------------------------
+
+pub fn ktm_release_en(
+    mut st: DevStor2State,
+    en_id: u32,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(en) = st.ktm_ens.remove(en_id) else { return }
+    if en.strong_refs > 1u32 {
+        en.strong_refs -= 1u32
+        st.ktm_ens.insert(en_id, move en)
+        return
+    }
+    let tm_id = 0u32
+    if st.ktm_rms.remove(en.rm_obj_id) is .Some(rm) {
+        tm_id = rm.tm_obj_id
+        if rm.enlistments.lookup(en.id) == .Some(en_id) {
+            let _ = rm.enlistments.remove(en.id)
+        }
+        st.ktm_rms.insert(en.rm_obj_id, move rm)
+    }
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    let clock = if tm_id != 0u32 { ktm_tm_advance_clock(mut st, tm_id, .None) } else { 1i64 }
+    if st.ktm_txs.remove(en.tx_obj_id) is .Some(tx) {
+        let removed_vote: Option<EnlistmentVote> = .None
+        let kept: Vec<TxEnlistmentEntry> = []
+        for e in move tx.enlistments {
+            if removed_vote.is_none() && e.id == en.id {
+                removed_vote = .Some(e.vote)
+            } else {
+                kept.push(e)
+            }
+        }
+        tx.enlistments = move kept
+        match removed_vote {
+            .Some(v) => {
+                if v == .RollbackSent && tx.phase == .RollingBack {
+                    if !any_vote(tx.enlistments.view_of(), .RollbackSent) {
+                        tx.phase = .RolledBack
+                        signal_tx = true
+                        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_ROLLBACK_COMPLETE, clock, mut dispatch)
+                    }
+                } else if v == .CommitSent && tx.phase == .Committing {
+                    if !any_vote(tx.enlistments.view_of(), .CommitSent) {
+                        tx.phase = .Committed
+                        signal_tx = true
+                        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_COMMIT_COMPLETE, clock, mut dispatch)
+                    }
+                } else if v is .PrePrepareSent | .PrepareSent | .SinglePhaseSent {
+                    if tx.outcome == TRANSACTION_OUTCOME_UNDETERMINED {
+                        signal_tx = start_rollback_phase(st, mut tx, .None, clock, mut dispatch)
+                    }
+                } else if en.superior && tx.phase == .CommitRequested && tx.outcome == TRANSACTION_OUTCOME_UNDETERMINED {
+                    signal_tx = start_rollback_phase(st, mut tx, .None, clock, mut dispatch)
+                }
+            }
+            .None => {
+                if tx.phase == .RollingBack && !any_vote(tx.enlistments.view_of(), .RollbackSent) {
+                    tx.phase = .RolledBack
+                    signal_tx = true
+                    notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_ROLLBACK_COMPLETE, clock, mut dispatch)
+                } else if tx.phase == .Committing && !any_vote(tx.enlistments.view_of(), .CommitSent) {
+                    tx.phase = .Committed
+                    signal_tx = true
+                    notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_COMMIT_COMPLETE, clock, mut dispatch)
+                }
+            }
+        }
+        st.ktm_txs.insert(en.tx_obj_id, move tx)
+    }
+    if dispatch.len() > 0u64 || signal_tx {
+        ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    }
+    ktm_release_rm(mut st, en.rm_obj_id)
+    ktm_release_tx(mut st, en.tx_obj_id)
+}
+
+pub fn ktm_create_enlistment(
+    mut st: DevStor2State,
+    rm_id: u32,
+    tx_id: u32,
+    notification_mask: u32,
+    create_options: u32,
+    enlistment_key: u64,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if (create_options & (ENLISTMENT_MAXIMUM_OPTION ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if notification_mask == 0u32
+        || (notification_mask & (TRANSACTION_NOTIFY_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let superior = (create_options & ENLISTMENT_SUPERIOR) != 0u32
+    let .Some(rm_view) = st.ktm_rms.get_view(rm_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    let tm_obj_id = rm_view.tm_obj_id
+    let .Some(tm_view) = st.ktm_tms.get_view(tm_obj_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    let rm_tm_guid = tm_view.id
+    let .Some(en_obj_id) = alloc_ktm_obj_id(mut st) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let en_guid = generate_guid()
+
+    let .Some(tx) = st.ktm_txs.remove(tx_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = ERROR_SUCCESS
+    if tx.tm_id is .Some(bound_tm) {
+        if bound_tm != rm_tm_guid { err = ERROR_INVALID_PARAMETER }
+    }
+    if err == ERROR_SUCCESS {
+        err = check_outcome_undetermined(tx.outcome)
+    }
+    if err == ERROR_SUCCESS && !(tx.phase is .Active | .PrePreparing | .PrePrepared) {
+        err = ERROR_TRANSACTION_NOT_ACTIVE
+    }
+    if err == ERROR_SUCCESS && superior && has_live_superior(tx.enlistments.view_of()) {
+        err = ERROR_TRANSACTION_SUPERIOR_EXISTS
+    }
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(tx_id, move tx)
+        return .Err(err)
+    }
+    if tx.tm_id.is_none() {
+        tx.tm_id = .Some(rm_tm_guid)
+    }
+    tx.strong_refs += 1u32
+    tx.enlistments.push(TxEnlistmentEntry {
+        id: en_guid
+        rm_obj_id: rm_id
+        en_obj_id
+        mask: notification_mask
+        superior
+        key: enlistment_key
+        vote: .Active
+    })
+    st.ktm_txs.insert(tx_id, move tx)
+
+    st.ktm_ens.insert(
+        en_obj_id,
+        KtmEn {
+            id: en_guid
+            rm_obj_id: rm_id
+            tx_obj_id: tx_id
+            superior
+            strong_refs: 1u32
+            recovery_info: []
+        },
+    )
+    if st.ktm_rms.remove(rm_id) is .Some(rm) {
+        rm.strong_refs += 1u32
+        rm.enlistments.insert(en_guid, en_obj_id)
+        st.ktm_rms.insert(rm_id, move rm)
+    }
+    .Ok(en_obj_id)
+}
+
+pub fn ktm_open_enlistment(mut st: DevStor2State, rm_id: u32, en_guid: port_bytes.Guid) -> Option<u32> {
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return .None }
+    let found: Option<u32> = .None
+    if rm.enlistments.lookup(en_guid) is .Some(eid) {
+        if st.ktm_ens.contains(eid) {
+            found = .Some(eid)
+        } else {
+            let _ = rm.enlistments.remove(en_guid)
+        }
+    }
+    st.ktm_rms.insert(rm_id, move rm)
+    if found is .Some(eid) {
+        ktm_retain_en(mut st, eid)
+        return .Some(eid)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Commit / Rollback / 2PC protocol operations
+// ---------------------------------------------------------------------------
+
+priv fn ktm_wait_tx_terminal(
+    st: DevStor2State,
+    tx_id: u32,
+    want_committed: bool,
+) -> u32 needs { DevStor2Host } {
+    let waited = false
+    while true {
+        let .Some(tx) = st.ktm_txs.get_view(tx_id) else { return ERROR_INVALID_HANDLE }
+        if tx.phase is .Committed | .RolledBack {
+            if want_committed {
+                if tx.outcome == TRANSACTION_OUTCOME_COMMITTED { return ERROR_SUCCESS }
+                if tx.outcome == TRANSACTION_OUTCOME_ABORTED { return ERROR_TRANSACTION_ALREADY_ABORTED }
+                return ERROR_TRANSACTION_NOT_ACTIVE
+            } else {
+                if tx.outcome == TRANSACTION_OUTCOME_ABORTED { return ERROR_SUCCESS }
+                if tx.outcome == TRANSACTION_OUTCOME_COMMITTED { return ERROR_TRANSACTION_ALREADY_COMMITTED }
+                return ERROR_TRANSACTION_NOT_ACTIVE
+            }
+        }
+        if waited { return WAIT_TIMEOUT }
+        let wrc = DevStor2Host.ktm_wait_object(KTM_KIND_TX, tx_id, INFINITE)
+        if wrc != ERROR_SUCCESS { return wrc }
+        waited = true
+    }
+    ERROR_TRANSACTION_NOT_ACTIVE
+}
+
+pub fn ktm_initiate_commit(
+    mut st: DevStor2State,
+    tx_id: u32,
+    synchronous: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(tx) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = check_outcome_undetermined(tx.outcome)
+    if err == ERROR_SUCCESS && tx.phase != .Active {
+        err = ERROR_TRANSACTION_REQUEST_NOT_VALID
+    }
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(tx_id, move tx)
+        return err
+    }
+    let tm_opt = first_en_tm_id(st, tx.enlistments.view_of())
+    st.ktm_txs.insert(tx_id, move tx)
+    let clock = match tm_opt {
+        .Some(tmid) => ktm_tm_advance_clock(mut st, tmid, .None)
+        .None => 1i64
+    }
+    let .Some(tx2) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    if tx2.enlistments.is_empty() {
+        tx2.outcome = TRANSACTION_OUTCOME_COMMITTED
+        tx2.phase = .Committed
+        signal_tx = true
+    } else if has_live_superior(tx2.enlistments.view_of()) {
+        tx2.phase = .CommitRequested
+        notify_superior(st, tx2.enlistments.view_of(), TRANSACTION_NOTIFY_COMMIT_REQUEST, clock, mut dispatch)
+    } else {
+        let active_count = 0u64
+        let sole_idx = 0u64
+        for i in 0u64..tx2.enlistments.len() {
+            let e = tx2.enlistments[i]
+            if !e.superior && e.vote != .ReadOnly {
+                active_count += 1u64
+                sole_idx = i
+            }
+        }
+        let use_sp = false
+        if active_count == 1u64 {
+            let m = tx2.enlistments[sole_idx].mask
+            use_sp = (m & TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT) != 0u32
+                && (m & TRANSACTION_NOTIFY_PREPREPARE) == 0u32
+        }
+        if use_sp {
+            tx2.phase = .SinglePhaseCommitting
+            let e = tx2.enlistments[sole_idx]
+            e.vote = .SinglePhaseSent
+            tx2.enlistments[sole_idx] = e
+            push_notif(st, mut dispatch, e, TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT, clock)
+        } else {
+            signal_tx = start_preprepare_phase(st, mut tx2, clock, mut dispatch)
+        }
+    }
+    st.ktm_txs.insert(tx_id, move tx2)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    if synchronous { ktm_wait_tx_terminal(st, tx_id, true) } else { ERROR_SUCCESS }
+}
+
+pub fn ktm_initiate_rollback(
+    mut st: DevStor2State,
+    tx_id: u32,
+    synchronous: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(tx) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = check_outcome_undetermined(tx.outcome)
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(tx_id, move tx)
+        return err
+    }
+    let tm_opt = first_en_tm_id(st, tx.enlistments.view_of())
+    st.ktm_txs.insert(tx_id, move tx)
+    let clock = match tm_opt {
+        .Some(tmid) => ktm_tm_advance_clock(mut st, tmid, .None)
+        .None => 1i64
+    }
+    let .Some(tx2) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = start_rollback_phase(st, mut tx2, .None, clock, mut dispatch)
+    st.ktm_txs.insert(tx_id, move tx2)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    if synchronous { ktm_wait_tx_terminal(st, tx_id, false) } else { ERROR_SUCCESS }
+}
+
+@derive(Copy)
+priv struct EnCtx {
+    en_guid: port_bytes.Guid
+    rm_id: u32
+    tx_id: u32
+    tm_id: u32
+    superior: bool
+}
+
+priv fn ktm_en_ctx(st: DevStor2State, en_id: u32) -> Option<EnCtx> {
+    let .Some(en) = st.ktm_ens.get_view(en_id) else { return .None }
+    let .Some(rm) = st.ktm_rms.get_view(en.rm_obj_id) else { return .None }
+    .Some(EnCtx {
+        en_guid: en.id
+        rm_id: en.rm_obj_id
+        tx_id: en.tx_obj_id
+        tm_id: rm.tm_obj_id
+        superior: en.superior
+    })
+}
+
+pub fn ktm_superior_phase(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+    phase_kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    if !ctx.superior { return ERROR_ENLISTMENT_NOT_SUPERIOR }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = check_outcome_undetermined(tx.outcome)
+    if err == ERROR_SUCCESS {
+        let valid_phase = match phase_kind {
+            0u32 => tx.phase is .Active | .CommitRequested
+            1u32 => tx.phase is .Active | .CommitRequested | .PrePrepared
+            _ => tx.phase is .Active | .CommitRequested | .PrePrepared | .Prepared
+        }
+        if !valid_phase { err = ERROR_TRANSACTION_REQUEST_NOT_VALID }
+    }
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return err
+    }
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = match phase_kind {
+        0u32 => start_preprepare_phase(st, mut tx, clock, mut dispatch)
+        1u32 => start_prepare_phase(st, mut tx, clock, mut dispatch)
+        _ => start_commit_phase(st, mut tx, clock, mut dispatch)
+    }
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_en_complete_step(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+    is_prepare: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    if tx.outcome == TRANSACTION_OUTCOME_ABORTED {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_ALREADY_ABORTED
+    }
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let sent_vote: EnlistmentVote = if is_prepare { .PrepareSent } else { .PrePrepareSent }
+    let done_vote: EnlistmentVote = if is_prepare { .Prepared } else { .PrePrepared }
+    let e = tx.enlistments[idx]
+    if e.vote != sent_vote {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_NOT_REQUESTED
+    }
+    e.vote = done_vote
+    tx.enlistments[idx] = e
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    if !any_vote(tx.enlistments.view_of(), sent_vote) {
+        if has_live_superior(tx.enlistments.view_of()) {
+            tx.phase = if is_prepare { .Prepared } else { .PrePrepared }
+            let nk = if is_prepare { TRANSACTION_NOTIFY_PREPARE_COMPLETE } else { TRANSACTION_NOTIFY_PREPREPARE_COMPLETE }
+            notify_superior(st, tx.enlistments.view_of(), nk, clock, mut dispatch)
+        } else if is_prepare {
+            signal_tx = start_commit_phase(st, mut tx, clock, mut dispatch)
+        } else {
+            signal_tx = start_prepare_phase(st, mut tx, clock, mut dispatch)
+        }
+    }
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_commit_complete(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    if tx.outcome == TRANSACTION_OUTCOME_ABORTED {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_ALREADY_ABORTED
+    }
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    if e.vote == .SinglePhaseSent {
+        e.vote = .Committed
+        tx.enlistments[idx] = e
+        tx.outcome = TRANSACTION_OUTCOME_COMMITTED
+        tx.phase = .Committed
+        signal_tx = true
+    } else if e.vote == .CommitSent {
+        e.vote = .Committed
+        tx.enlistments[idx] = e
+        if !any_vote(tx.enlistments.view_of(), .CommitSent) {
+            tx.phase = .Committed
+            signal_tx = true
+            notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_COMMIT_COMPLETE, clock, mut dispatch)
+        }
+    } else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_NOT_REQUESTED
+    }
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_rollback_enlistment(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    if !ctx.superior && (e.vote is .Prepared | .ReadOnly | .CommitSent | .Committed | .RollbackSent | .RolledBack) {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_REQUEST_NOT_VALID
+    }
+    let err = check_outcome_undetermined(tx.outcome)
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return err
+    }
+    if !ctx.superior {
+        e.vote = .RolledBack
+        tx.enlistments[idx] = e
+    }
+    let skip: Option<port_bytes.Guid> = if ctx.superior { .None } else { .Some(ctx.en_guid) }
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = start_rollback_phase(st, mut tx, skip, clock, mut dispatch)
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_rollback_complete(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    if tx.outcome == TRANSACTION_OUTCOME_COMMITTED {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_ALREADY_COMMITTED
+    }
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    if e.vote != .RollbackSent {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_NOT_REQUESTED
+    }
+    e.vote = .RolledBack
+    tx.enlistments[idx] = e
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    if !any_vote(tx.enlistments.view_of(), .RollbackSent) {
+        tx.phase = .RolledBack
+        signal_tx = true
+        notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_ROLLBACK_COMPLETE, clock, mut dispatch)
+    }
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_readonly_enlistment(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    if ctx.superior { return ERROR_TRANSACTION_REQUEST_NOT_VALID }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = check_outcome_undetermined(tx.outcome)
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return err
+    }
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    let prev = e.vote
+    if !(prev is .Active | .SinglePhaseSent | .PrePrepareSent | .PrePrepared | .PrepareSent) {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_REQUEST_NOT_VALID
+    }
+    e.vote = .ReadOnly
+    tx.enlistments[idx] = e
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = false
+    if prev == .SinglePhaseSent {
+        tx.outcome = TRANSACTION_OUTCOME_COMMITTED
+        tx.phase = .Committed
+        signal_tx = true
+    } else if prev == .PrePrepareSent && !any_vote(tx.enlistments.view_of(), .PrePrepareSent) {
+        if has_live_superior(tx.enlistments.view_of()) {
+            tx.phase = .PrePrepared
+            notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_PREPREPARE_COMPLETE, clock, mut dispatch)
+        } else {
+            signal_tx = start_prepare_phase(st, mut tx, clock, mut dispatch)
+        }
+    } else if prev == .PrepareSent && !any_vote(tx.enlistments.view_of(), .PrepareSent) {
+        if has_live_superior(tx.enlistments.view_of()) {
+            tx.phase = .Prepared
+            notify_superior(st, tx.enlistments.view_of(), TRANSACTION_NOTIFY_PREPARE_COMPLETE, clock, mut dispatch)
+        } else {
+            signal_tx = start_commit_phase(st, mut tx, clock, mut dispatch)
+        }
+    }
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_single_phase_reject(
+    mut st: DevStor2State,
+    en_id: u32,
+    supplied_clock: Option<i64>,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let err = check_outcome_undetermined(tx.outcome)
+    if err != ERROR_SUCCESS {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return err
+    }
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    if e.vote != .SinglePhaseSent {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_NOT_REQUESTED
+    }
+    e.vote = .Active
+    tx.enlistments[idx] = e
+    let dispatch: Vec<KtmDispatchItem> = []
+    let signal_tx = start_preprepare_phase(st, mut tx, clock, mut dispatch)
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_dispatch_all(mut st, move dispatch, signal_tx)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_recover_enlistment(
+    mut st: DevStor2State,
+    en_id: u32,
+    new_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
+    let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, .None)
+    let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
+    tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
+    let .Some(idx) = find_en_index(tx.enlistments.view_of(), ctx.en_guid) else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_ENLISTMENT_NOT_FOUND
+    }
+    let e = tx.enlistments[idx]
+    if e.vote == .ReadOnly {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_REQUEST_NOT_VALID
+    }
+    let notif_kind = if tx.outcome == TRANSACTION_OUTCOME_COMMITTED {
+        TRANSACTION_NOTIFY_COMMIT
+    } else if tx.outcome == TRANSACTION_OUTCOME_ABORTED {
+        TRANSACTION_NOTIFY_ROLLBACK
+    } else if tx.outcome == TRANSACTION_OUTCOME_UNDETERMINED {
+        let in_doubt = e.vote == .Prepared || (ctx.superior && tx.phase == .Prepared)
+        if !in_doubt {
+            st.ktm_txs.insert(ctx.tx_id, move tx)
+            return ERROR_TRANSACTION_REQUEST_NOT_VALID
+        }
+        TRANSACTION_NOTIFY_INDOUBT
+    } else {
+        st.ktm_txs.insert(ctx.tx_id, move tx)
+        return ERROR_TRANSACTION_NOT_ACTIVE
+    }
+    e.key = new_key
+    tx.enlistments[idx] = e
+    st.ktm_txs.insert(ctx.tx_id, move tx)
+    ktm_rm_enqueue_notification(
+        mut st,
+        ctx.rm_id,
+        KtmNotification { key: new_key, kind: notif_kind, clock, argument: [] },
+    )
+    ERROR_SUCCESS
+}
+
+pub fn ktm_set_recovery_info(
+    mut st: DevStor2State,
+    en_id: u32,
+    buf_size: u32,
+    buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let len = buf_size.to_u64()
+    if len > MAX_RECOVERY_INFO_BYTES || (len > 0u64 && buf == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(data) = guest_read_vec(buf, len) else { return ERROR_NOACCESS }
+    let .Some(en) = st.ktm_ens.remove(en_id) else { return ERROR_INVALID_HANDLE }
+    en.recovery_info = move data
+    st.ktm_ens.insert(en_id, move en)
+    ERROR_SUCCESS
+}
+
+pub fn ktm_get_recovery_info(
+    st: DevStor2State,
+    en_id: u32,
+    buf_size: u32,
+    buf: u64,
+    buf_used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(en) = st.ktm_ens.get_view(en_id) else { return ERROR_INVALID_HANDLE }
+    let needed = en.recovery_info.len().to_u32()
+    if buf_used != 0u64 {
+        let _ = guest_wr_u32(buf_used, needed)
+    }
+    if buf_size < needed { return ERROR_INSUFFICIENT_BUFFER }
+    if en.recovery_info.len() > 0u64 {
+        if buf == 0u64 { return ERROR_INVALID_PARAMETER }
+        if !guest_write_slice(buf, en.recovery_info.view_of()) { return ERROR_NOACCESS }
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `PrivCreateTransaction` & `PrivIsLogWritableTransactionManager`
+// ---------------------------------------------------------------------------
+
+pub fn ktm_priv_create_transaction(
+    mut st: DevStor2State,
+    sa_va: u64,
+    uow_va: u64,
+    create_options: u32,
+    isolation_level: u32,
+    isolation_flags: u32,
+    timeout: u32,
+    desc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if (create_options & (TRANSACTION_MAXIMUM_OPTION ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let inherit = false
+    if sa_va != 0u64 {
+        if !host_accessible(sa_va, SECURITY_ATTRIBUTES_SIZE, false) {
+            set_last_error(ERROR_NOACCESS)
+            return INVALID_HANDLE_VALUE
+        }
+        let .Some(sd) = guest_rd_u64(sa_va + 8u64) else {
+            set_last_error(ERROR_NOACCESS)
+            return INVALID_HANDLE_VALUE
+        }
+        if sd != 0u64 {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return INVALID_HANDLE_VALUE
+        }
+        let .Some(inh) = guest_rd_i32(sa_va + 16u64) else {
+            set_last_error(ERROR_NOACCESS)
+            return INVALID_HANDLE_VALUE
+        }
+        inherit = inh != 0i32
+    }
+    let caller_uow: Option<port_bytes.Guid> = .None
+    if uow_va != 0u64 {
+        if !host_accessible(uow_va, GUID_SIZE, false) {
+            set_last_error(ERROR_NOACCESS)
+            return INVALID_HANDLE_VALUE
+        }
+        let .Some(g) = read_guid(uow_va) else {
+            set_last_error(ERROR_NOACCESS)
+            return INVALID_HANDLE_VALUE
+        }
+        if g != port_bytes.Guid.nil() {
+            caller_uow = .Some(g)
+        }
+    }
+    let desc: str = ""
+    if desc_va != 0u64 {
+        match read_wide_z_raw_checked(desc_va, MAX_UNICODE_STRING_UNITS) {
+            .Ok(raw) => {
+                let body_len = if raw.len() >= 2u64 { raw.len() - 2u64 } else { 0u64 }
+                let s = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of()[0u64..body_len])).ok() ?? ""
+                desc = take_chars(s, MAX_TRANSACTION_DESCRIPTION_LENGTH)
+            }
+            .Err(err) => {
+                set_last_error(if err == ERROR_NOACCESS { ERROR_NOACCESS } else { ERROR_FILENAME_EXCED_RANGE })
+                return INVALID_HANDLE_VALUE
+            }
+        }
+    }
+    let uow = match caller_uow {
+        .Some(g) => g
+        .None => generate_guid()
+    }
+    if st.ktm_uow_registry.lookup(uow) is .Some(existing_id) {
+        if st.ktm_txs.contains(existing_id) {
+            set_last_error(ERROR_ALREADY_EXISTS)
+            return INVALID_HANDLE_VALUE
+        }
+        let _ = st.ktm_uow_registry.remove(uow)
+    }
+    let .Some(tx_id) = alloc_ktm_obj_id(mut st) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    let eff_timeout = if timeout == 0u32 { INFINITE } else { timeout }
+    st.ktm_txs.insert(
+        tx_id,
+        KtmTx {
+            uow
+            create_options
+            outcome: TRANSACTION_OUTCOME_UNDETERMINED
+            isolation_level
+            isolation_flags
+            timeout_ms: eff_timeout
+            description: move desc
+            phase: .Active
+            tm_id: .None
+            strong_refs: 1u32
+            enlistments: []
+        },
+    )
+    let .Some(h) = ktm_insert_handle(mut st, KTM_KIND_TX, tx_id, inherit) else {
+        let _ = st.ktm_txs.remove(tx_id)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    st.ktm_uow_registry.insert(uow, tx_id)
+    set_last_error(ERROR_SUCCESS)
+    h
+}
+
+pub fn ktm_priv_is_log_writable_tm(
+    st: DevStor2State,
+    tm_handle: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(tm_id) = ktm_lookup_handle(st, tm_handle, KTM_KIND_TM) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let rc = ktm_tm_probe_log(st, tm_id)
+    if rc != ERROR_SUCCESS {
+        set_last_error(rc)
+        return 0u64
+    }
+    1u64
+}

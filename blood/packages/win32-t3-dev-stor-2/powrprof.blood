@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/powrprof.rs and
+// crates/win32-rt/src/misc/powrprof/effective.rs.
+// Upstream Wine 12.0-rc2 dlls/powrprof/powrprof.c:
+// Copyright (C) 2005 Benjamin Cutler
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `powrprof.dll`: 31 remaining `real` exports (skipping the 7 already owned by
+/// `win32-dbghelp-imm`), plus power-setting and `EFFECTIVE_POWER_MODE`
+/// notification delivery and cross-slice helpers for `win32-user32-b`.
+namespace win32_t3_dev_stor_2
+
+// ---------------------------------------------------------------------------
+// Notification registrations
+// ---------------------------------------------------------------------------
+
+pub struct EffectiveModeQueue {
+    pub last: Option<bool>
+    pub delivering: bool
+    pub pending: Vec<bool>
+}
+
+pub enum PowerNotifyKind {
+    Setting(port_bytes.Guid)
+    EffectiveMode(EffectiveModeQueue)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PowerNotifyTarget {
+    Window(u64)
+    Service(u64)
+    Callback { func: u64, context: u64 }
+}
+
+pub struct PowerNotification {
+    pub kind: PowerNotifyKind
+    pub target: PowerNotifyTarget
+}
+
+priv fn build_powerbroadcast_setting(guid: port_bytes.Guid, data: [u8]) -> Vec<u8> {
+    let cap = 20u64 + (if data.len() == 0u64 { 1u64 } else { data.len() })
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let gb = guid.to_le_bytes()
+    out.push_bytes(gb)
+    out.push_u32_le(data.len().to_u32())
+    if data.len() > 0u64 {
+        out.push_bytes(data)
+    } else {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_notify_target(
+    flags: u32,
+    recipient: u64,
+) -> Result<PowerNotifyTarget, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if recipient == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    match flags {
+        DEVICE_NOTIFY_WINDOW_HANDLE => .Ok(.Window(recipient))
+        DEVICE_NOTIFY_SERVICE_HANDLE => {
+            match DevStor2Host.resolve_service_power_handler(recipient) {
+                .Ok(_) => .Ok(.Service(recipient))
+                .Err(e) => .Err(e)
+            }
+        }
+        DEVICE_NOTIFY_CALLBACK => {
+            if !host_accessible(recipient, 16u64, false) { return .Err(ERROR_NOACCESS) }
+            let .Some(func) = guest_rd_u64(recipient) else { return .Err(ERROR_NOACCESS) }
+            let .Some(context) = guest_rd_u64(recipient + 8u64) else { return .Err(ERROR_NOACCESS) }
+            if func == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+            .Ok(.Callback { func, context })
+        }
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn deliver_setting_target(
+    mut st: DevStor2State,
+    target: PowerNotifyTarget,
+    pkt: [u8],
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let pkt_va = heap_alloc_copy(mut st, pkt)
+    if pkt_va == 0u64 { return }
+    match target {
+        .Callback { func, context } => {
+            let _ = DevStor2Host.call_guest7(
+                func, context, PBT_POWERSETTINGCHANGE.to_u64(), pkt_va, 0u64, 0u64, 0u64, 0u64,
+            )
+        }
+        .Window(hwnd) => {
+            let _ = DevStor2Host.send_window_powerbroadcast(hwnd, PBT_POWERSETTINGCHANGE, pkt_va)
+        }
+        .Service(svc_h) => {
+            if DevStor2Host.resolve_service_power_handler(svc_h) is .Ok(pair) {
+                let _ = DevStor2Host.call_guest7(
+                    pair.0, SERVICE_CONTROL_POWEREVENT, PBT_POWERSETTINGCHANGE.to_u64(), pkt_va,
+                    pair.1, 0u64, 0u64, 0u64,
+                )
+            }
+        }
+    }
+    heap_free(mut st, pkt_va)
+}
+
+priv fn current_power_setting_value(
+    mut st: DevStor2State,
+    guid: port_bytes.Guid,
+) -> Option<Vec<u8>> needs { DevStor2Host } {
+    if guid == GUID_ACDC_POWER_SOURCE {
+        let .Some(snap) = query_battery_snapshot() else { return .None }
+        return .Some(u32_to_le_vec(snap.supply.to_u32()))
+    }
+    if guid == GUID_BATTERY_PERCENTAGE_REMAINING {
+        let .Some(snap) = query_battery_snapshot() else { return .None }
+        let .Some(pct) = battery_snapshot_percentage(snap) else { return .None }
+        return .Some(u32_to_le_vec(pct))
+    }
+    if guid == GUID_POWERSCHEME_PERSONALITY {
+        return .Some(clone_guid_bytes(GUID_TYPICAL_POWER_SAVINGS))
+    }
+    if guid == GUID_CONSOLE_DISPLAY_STATE || guid == GUID_MONITOR_POWER_ON {
+        let .Some(on) = DevStor2Host.query_display_power_on() else { return .None }
+        if st.pow_last_display_state == 2u8 {
+            st.pow_last_display_state = if on { 1u8 } else { 0u8 }
+        }
+        return .Some(u32_to_le_vec(if on { 1u32 } else { 0u32 }))
+    }
+    if guid == GUID_POWER_SAVING_STATUS {
+        let .Some(saving) = DevStor2Host.query_low_power_mode() else { return .None }
+        if st.pow_last_low_power_mode == 2u8 {
+            st.pow_last_low_power_mode = if saving { 1u8 } else { 0u8 }
+        }
+        return .Some(u32_to_le_vec(if saving { 1u32 } else { 0u32 }))
+    }
+    .None
+}
+
+/// Deliver a `PBT_POWERSETTINGCHANGE` event to all matching registrations.
+pub fn dispatch_power_setting_change(
+    mut st: DevStor2State,
+    guid: port_bytes.Guid,
+    data: [u8],
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if st.destroyed { return }
+    let targets: Vec<(u64, PowerNotifyTarget)> = []
+    for h in st.pow_notifies.keys_view() {
+        if st.pow_notifies.get_view(h) is .Some(n) {
+            if n.kind is .Setting(g) {
+                if g == guid { targets.push((h, n.target)) }
+            }
+        }
+    }
+    if targets.is_empty() { return }
+    let pkt = build_powerbroadcast_setting(guid, data)
+    for pair in targets {
+        if st.pow_notifies.contains(pair.0) {
+            deliver_setting_target(mut st, pair.1, pkt.view_of())
+        }
+    }
+}
+
+/// Deliver a display sleep/wake transition to `GUID_CONSOLE_DISPLAY_STATE` and `GUID_MONITOR_POWER_ON`.
+pub fn dispatch_display_power_state(
+    mut st: DevStor2State,
+    on: bool,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let val = if on { 1u8 } else { 0u8 }
+    if st.pow_last_display_state == val { return }
+    st.pow_last_display_state = val
+    let payload = u32_to_le_vec(val.to_u32())
+    dispatch_power_setting_change(mut st, GUID_CONSOLE_DISPLAY_STATE, payload.view_of())
+    dispatch_power_setting_change(mut st, GUID_MONITOR_POWER_ON, payload.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `EFFECTIVE_POWER_MODE` notifications
+// ---------------------------------------------------------------------------
+
+priv fn pop_front_bool(move list: Vec<bool>) -> (Option<bool>, Vec<bool>) {
+    let first: Option<bool> = .None
+    let rest: Vec<bool> = []
+    for v in move list {
+        if first.is_none() { first = .Some(v) } else { rest.push(v) }
+    }
+    (first, move rest)
+}
+
+priv fn eff_enqueue(mut st: DevStor2State, handle: u64, saving: bool, initial: bool) -> bool {
+    let .Some(entry) = st.pow_notifies.remove(handle) else { return false }
+    let should_drain = false
+    let updated_kind: PowerNotifyKind = match move entry.kind {
+        .Setting(g) => .Setting(g)
+        .EffectiveMode(q) => {
+            if (initial && q.last.is_some()) || q.last == .Some(saving) {
+                .EffectiveMode(move q)
+            } else {
+                q.last = .Some(saving)
+                q.pending.push(saving)
+                if !q.delivering {
+                    q.delivering = true
+                    should_drain = true
+                }
+                .EffectiveMode(move q)
+            }
+        }
+    }
+    entry.kind = move updated_kind
+    st.pow_notifies.insert(handle, move entry)
+    should_drain
+}
+
+priv fn eff_drain(
+    mut st: DevStor2State,
+    handle: u64,
+) needs { DevStor2Host } {
+    while true {
+        let .Some(entry) = st.pow_notifies.remove(handle) else { return }
+        let target = entry.target
+        let next_mode: Option<bool> = .None
+        let updated_kind: PowerNotifyKind = match move entry.kind {
+            .Setting(g) => .Setting(g)
+            .EffectiveMode(q) => {
+                let (popped, rest) = pop_front_bool(move q.pending)
+                q.pending = move rest
+                match popped {
+                    .Some(s) => next_mode = .Some(s)
+                    .None => q.delivering = false
+                }
+                .EffectiveMode(move q)
+            }
+        }
+        entry.kind = move updated_kind
+        st.pow_notifies.insert(handle, move entry)
+        let .Some(saving) = next_mode else { return }
+        if target is .Callback { func, context } {
+            let mode = if saving {
+                EFFECTIVE_POWER_MODE_BATTERY_SAVER
+            } else {
+                EFFECTIVE_POWER_MODE_BALANCED
+            }
+            let _ = DevStor2Host.call_guest7(
+                func, mode.to_u64(), context, 0u64, 0u64, 0u64, 0u64, 0u64,
+            )
+        }
+    }
+}
+
+/// Deliver a host Low Power Mode transition to both `EFFECTIVE_POWER_MODE` and
+/// `GUID_POWER_SAVING_STATUS` listeners (preserving ordering across reentrancy).
+pub fn dispatch_low_power_mode(
+    mut st: DevStor2State,
+    saving: bool,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if st.destroyed { return }
+    let push_it = st.pow_lpm_queue.is_empty()
+        || st.pow_lpm_queue[st.pow_lpm_queue.len() - 1u64] != saving
+    if push_it { st.pow_lpm_queue.push(saving) }
+    if st.pow_lpm_delivering { return }
+    st.pow_lpm_delivering = true
+    while !st.destroyed {
+        let cur = std.mem.replace(mut st.pow_lpm_queue, [])
+        let (popped, rest) = pop_front_bool(move cur)
+        st.pow_lpm_queue = move rest
+        let .Some(s) = popped else { break }
+        let ids: Vec<u64> = []
+        for h in st.pow_notifies.keys_view() {
+            ids.push(h)
+        }
+        let to_drain: Vec<u64> = []
+        for h in ids {
+            if eff_enqueue(mut st, h, s, false) { to_drain.push(h) }
+        }
+        for h in to_drain {
+            eff_drain(mut st, h)
+        }
+        let val = if s { 1u8 } else { 0u8 }
+        if st.pow_last_low_power_mode != val {
+            st.pow_last_low_power_mode = val
+            let payload = u32_to_le_vec(val.to_u32())
+            dispatch_power_setting_change(mut st, GUID_POWER_SAVING_STATUS, payload.view_of())
+        }
+    }
+    st.pow_lpm_delivering = false
+}
+
+// ---------------------------------------------------------------------------
+// Exported notification & power-state functions
+// ---------------------------------------------------------------------------
+
+/// `PowerSettingRegisterNotification` (also exported for `win32-user32-b` wiring).
+pub fn power_setting_register_notification(
+    mut st: DevStor2State,
+    setting_guid_va: u64,
+    flags: u32,
+    recipient: u64,
+    reg_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if setting_guid_va == 0u64 || reg_handle_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !host_accessible(setting_guid_va, GUID_SIZE, false) || !host_accessible(reg_handle_va, 8u64, true) {
+        return ERROR_NOACCESS
+    }
+    let target = match parse_notify_target(flags, recipient) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let .Some(guid) = read_guid(setting_guid_va) else { return ERROR_NOACCESS }
+    if guid == GUID_POWER_SAVING_STATUS && !DevStor2Host.ensure_low_power_observer() {
+        return ERROR_NOT_SUPPORTED
+    }
+    let .Some(handle) = alloc_pow_handle(mut st) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_wr_u64(reg_handle_va, handle)
+    st.pow_notifies.insert(handle, PowerNotification { kind: .Setting(guid), target })
+    DevStor2Host.ensure_power_monitor_started()
+    if current_power_setting_value(mut st, guid) is .Some(val) {
+        if st.pow_notifies.contains(handle) {
+            let pkt = build_powerbroadcast_setting(guid, val.view_of())
+            deliver_setting_target(mut st, target, pkt.view_of())
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// `PowerSettingUnregisterNotification` (also exported for `win32-user32-b` wiring).
+pub fn power_setting_unregister_notification(mut st: DevStor2State, handle: u64) -> u32 {
+    if handle == 0u64 { return ERROR_INVALID_PARAMETER }
+    let is_setting = match st.pow_notifies.get_view(handle) {
+        .Some(n) => n.kind is .Setting(_)
+        .None => false
+    }
+    if !is_setting { return ERROR_INVALID_HANDLE }
+    let _ = st.pow_notifies.remove(handle)
+    ERROR_SUCCESS
+}
+
+priv fn power_register_effective_mode(
+    mut st: DevStor2State,
+    version: u32,
+    callback: u64,
+    context: u64,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if (version != 1u32 && version != 2u32) || callback == 0u64 || !host_accessible(handle_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    if !DevStor2Host.ensure_low_power_observer() {
+        return E_NOTIMPL
+    }
+    let .Some(initial_saving) = DevStor2Host.query_low_power_mode() else {
+        return E_NOTIMPL
+    }
+    let .Some(handle) = alloc_pow_handle(mut st) else { return hresult_from_win32(ERROR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_wr_u64(handle_va, handle)
+    st.pow_notifies.insert(
+        handle,
+        PowerNotification {
+            kind: .EffectiveMode(EffectiveModeQueue { last: .None, delivering: false, pending: [] })
+            target: .Callback { func: callback, context }
+        },
+    )
+    if eff_enqueue(mut st, handle, initial_saving, true) {
+        eff_drain(mut st, handle)
+    }
+    S_OK
+}
+
+priv fn power_unregister_effective_mode(mut st: DevStor2State, handle: u64) -> i32 {
+    if handle == 0u64 { return E_INVALIDARG }
+    let is_eff = match st.pow_notifies.get_view(handle) {
+        .Some(n) => n.kind is .EffectiveMode(_)
+        .None => false
+    }
+    if !is_eff { return E_INVALIDARG }
+    let _ = st.pow_notifies.remove(handle)
+    S_OK
+}
+
+priv fn power_get_capabilities(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let status = power_get_capabilities_status(out_va, POWER_CAPABILITIES_SIZE.to_u32())
+    set_last_error(ntstatus_to_win32(status))
+    if status == STATUS_SUCCESS { 1u64 } else { 0u64 }
+}
+
+/// `SetSuspendState`: requires `SeShutdownPrivilege` (LUID 19), then returns
+/// `ERROR_NOT_SUPPORTED` (virtual platform never changes host power).
+pub fn power_set_suspend_state() -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let priv_rc = DevStor2Host.require_privilege(SE_SHUTDOWN_PRIVILEGE)
+    set_last_error(if priv_rc != ERROR_SUCCESS { priv_rc } else { ERROR_NOT_SUPPORTED })
+    0u64
+}
+
+pub fn dispatch_powrprof(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    match local_id {
+        0u64 => pow_can_write()
+        1u64 => pow_delete_scheme(low_u32(a.rcx))
+        2u64 => pow_enum_schemes(mut st, a.rcx, a.rdx)
+        3u64 => pow_active(a.rcx)
+        4u64 => pow_get_current(a.rcx, a.rdx)
+        5u64 => power_get_capabilities(a.rcx)
+        6u64 => pow_disk_spindown_range(a.rcx, a.rdx)
+        7u64 => 0u64 // IsAdminOverrideActive: unimplemented; touches neither policy nor LastError
+        8u64 | 9u64 => 0u64 // IsPwrHibernateAllowed / IsPwrShutdownAllowed
+        10u64 => if DevStor2Host.power_sleep_enabled() { 1u64 } else { 0u64 } // IsPwrSuspendAllowed
+        11u64 => scheme_enumerate(
+            st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32_arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64()
+        12u64 => scheme_value(
+            st, .Ac, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64()
+        13u64 => scheme_value(
+            st, .Dc, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64()
+        14u64 => scheme_index(st, .Dc, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64()
+        15u64 => scheme_friendly_name(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)).to_u64()
+        16u64 => hr_to_rax(power_register_effective_mode(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        17u64 => scheme_activate_guid(st, a.rcx, a.rdx).to_u64()
+        18u64 => power_setting_register_notification(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64()
+        19u64 => power_setting_unregister_notification(mut st, a.rcx).to_u64()
+        20u64 => hr_to_rax(power_unregister_effective_mode(mut st, a.rcx))
+        21u64 => scheme_write_index(st, .Ac, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        22u64 => scheme_write_index(st, .Dc, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        23u64 => pow_read_global(a.rcx)
+        24u64 => pow_read_processor(low_u32(a.rcx), a.rdx)
+        25u64 => pow_read_scheme(low_u32(a.rcx), a.rdx)
+        26u64 => pow_set_active_scheme(low_u32(a.rcx), a.rdx, a.r8)
+        27u64 => power_set_suspend_state()
+        28u64 => pow_write_global(a.rcx)
+        29u64 => pow_write_processor(low_u32(a.rcx), a.rdx)
+        30u64 => pow_write_scheme(a.rcx, a.rdx, a.r8, a.r9)
+        _ => ERROR_NOT_SUPPORTED.to_u64()
+    }
+}

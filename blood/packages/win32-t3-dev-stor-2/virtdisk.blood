@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/virtdisk.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/virtdisk/virtdisk_main.c:
+// Copyright 2017 Louis Lenders
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `virtdisk.dll`: Windows Virtual Disk (VHD / VHDX / ISO) API (21 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv const VDISK_MAX_PATH: u64 = 4096u64
+priv const DEFAULT_BLOCK_SIZE: u32 = 2u32 * 1024u32 * 1024u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct VirtualStorageType {
+    pub device_id: u32 = 0u32
+    pub vendor_id: port_bytes.Guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+}
+
+pub struct VirtualDiskEntry {
+    pub storage_type: VirtualStorageType
+    pub identifier: port_bytes.Guid
+    pub virtual_size: u64
+    pub physical_size: u64
+    pub block_size: u32
+    pub sector_size: u32
+    pub provider_subtype: u32
+    pub attached_drive: Option<str>
+    pub metadata: Map<port_bytes.Guid, Vec<u8>>
+}
+
+/// Close a `virtdisk.dll` handle when `kernel32!CloseHandle` targets it.
+pub fn vdisk_close_handle(mut st: DevStor2State, handle: u64) -> bool {
+    if is_invalid_handle(handle) || st.destroyed { return false }
+    st.vdisks.remove(handle).is_some()
+}
+
+priv fn read_storage_type(addr: u64) -> Option<VirtualStorageType> needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev) = guest_rd_u32(addr) else { return .None }
+    let .Some(vendor) = read_guid(addr + 4u64) else { return .None }
+    .Some(VirtualStorageType { device_id: dev, vendor_id: vendor })
+}
+
+priv fn write_storage_type(addr: u64, st: VirtualStorageType) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, st.device_id) && write_guid(addr + 4u64, st.vendor_id)
+}
+
+priv fn detect_device_id(path_str: str, requested: u32) -> u32 {
+    if requested != VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN { return requested }
+    let low = to_ascii_lower(path_str)
+    if low.ends_with(".vhdx") { return VIRTUAL_STORAGE_TYPE_DEVICE_VHDX }
+    if low.ends_with(".vhd") { return VIRTUAL_STORAGE_TYPE_DEVICE_VHD }
+    if low.ends_with(".iso") { return VIRTUAL_STORAGE_TYPE_DEVICE_ISO }
+    if low.ends_with(".vhds") { return VIRTUAL_STORAGE_TYPE_DEVICE_VHDSET }
+    VIRTUAL_STORAGE_TYPE_DEVICE_VHD
+}
+
+priv fn bytes_eq_ascii(data: [u8], off: u64, tag: str) -> bool {
+    if off + tag.len() > data.len() { return false }
+    for i in 0u64..tag.len() {
+        if data[off + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+priv fn put_be_u32_arr(mut f: [u8; 512], off: u64, v: u32) {
+    f[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    f[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    f[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    f[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn put_be_u64_arr(mut f: [u8; 512], off: u64, v: u64) {
+    put_be_u32_arr(mut f, off, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    put_be_u32_arr(mut f, off + 4u64, (v & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn put_ascii_arr(mut f: [u8; 512], off: u64, tag: str) {
+    for i in 0u64..tag.len() {
+        f[off + i] = tag.byte(i)
+    }
+}
+
+pub fn build_fixed_vhd_footer(virtual_size: u64, unique_id: port_bytes.Guid) -> [u8; 512] {
+    let f: [u8; 512] = [0u8; 512]
+    put_ascii_arr(mut f, 0u64, "conectix")
+    put_be_u32_arr(mut f, 8u64, 2u32)
+    put_be_u32_arr(mut f, 12u64, 0x0001_0000u32)
+    put_be_u64_arr(mut f, 16u64, std.u64.MAX)
+    put_ascii_arr(mut f, 28u64, "win ")
+    put_be_u32_arr(mut f, 32u64, 0x0006_0001u32)
+    put_ascii_arr(mut f, 36u64, "Wi2k")
+    put_be_u64_arr(mut f, 40u64, virtual_size)
+    put_be_u64_arr(mut f, 48u64, virtual_size)
+    put_be_u32_arr(mut f, 60u64, 2u32)
+    let gb = unique_id.to_le_bytes()
+    for i in 0u64..16u64 {
+        f[68u64 + i] = gb[i]
+    }
+    let sum = 0u32
+    for i in 0u64..512u64 {
+        sum += f[i].to_u32()
+    }
+    put_be_u32_arr(mut f, 64u64, sum ^ 0xFFFF_FFFFu32)
+    f
+}
+
+@derive(Copy)
+priv struct ParsedVdisk {
+    vsize: u64
+    psize: u64
+    subtype: u32
+    sector_sz: u32
+    id: port_bytes.Guid
+}
+
+priv fn parse_vhd_or_vhdx_host(
+    win_path: str,
+    phys_size: u64,
+    dev_id: u32,
+) -> ParsedVdisk needs { DevStor2Host } {
+    if dev_id == VIRTUAL_STORAGE_TYPE_DEVICE_VHD && phys_size >= 512u64 {
+        if DevStor2Host.vfs_read_at(win_path, phys_size - 512u64, 512u64) is .Ok(footer) {
+            if footer.len() == 512u64 && bytes_eq_ascii(footer.view_of(), 0u64, "conectix") {
+                let cur_size = get_u64_be(footer.view_of(), 48u64)
+                let disk_type = get_u32_be(footer.view_of(), 60u64)
+                let gb: [u8; 16] = [0u8; 16]
+                for i in 0u64..16u64 {
+                    gb[i] = footer[68u64 + i]
+                }
+                return ParsedVdisk {
+                    vsize: cur_size
+                    psize: phys_size
+                    subtype: disk_type
+                    sector_sz: 512u32
+                    id: port_bytes.Guid.from_le_bytes(gb)
+                }
+            }
+        }
+    } else if dev_id == VIRTUAL_STORAGE_TYPE_DEVICE_VHDX && phys_size >= 8u64 {
+        if DevStor2Host.vfs_read_at(win_path, 0u64, 8u64) is .Ok(sig) {
+            if sig.len() == 8u64 && bytes_eq_ascii(sig.view_of(), 0u64, "vhdxfile") {
+                return ParsedVdisk {
+                    vsize: phys_size
+                    psize: phys_size
+                    subtype: 3u32
+                    sector_sz: 4096u32
+                    id: port_bytes.Guid.nil()
+                }
+            }
+        }
+    }
+    ParsedVdisk {
+        vsize: phys_size
+        psize: phys_size
+        subtype: 2u32
+        sector_sz: 512u32
+        id: port_bytes.Guid.nil()
+    }
+}
+
+priv fn vdisk_get_storage_dependency_info(
+    size: u32,
+    info: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if used != 0u64 {
+        let _ = guest_wr_u32(used, STORAGE_DEPENDENCY_INFO_SIZE)
+    }
+    if info == 0u64 || size == 0u32 { return ERROR_INVALID_PARAMETER }
+    if size < STORAGE_DEPENDENCY_INFO_SIZE { return ERROR_INSUFFICIENT_BUFFER }
+    if !guest_wr_u32(info + 4u64, 0u32) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_open(
+    mut st: DevStor2State,
+    storage_type_va: u64,
+    path_va: u64,
+    access_mask: u32,
+    flags: u32,
+    parameters_va: u64,
+    handle_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if handle_out != 0u64 {
+        let _ = guest_wr_u64(handle_out, INVALID_HANDLE_VALUE)
+    }
+    if storage_type_va == 0u64
+        || path_va == 0u64
+        || handle_out == 0u64
+        || (access_mask & (VIRTUAL_DISK_ACCESS_ALL ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags & (OPEN_VIRTUAL_DISK_FLAG_VALID_MASK ^ 0xFFFF_FFFFu32)) != 0u32
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if parameters_va != 0u64 {
+        let .Some(ver) = guest_rd_u32(parameters_va) else { return ERROR_NOACCESS }
+        if ver != OPEN_VIRTUAL_DISK_VERSION_1
+            && ver != OPEN_VIRTUAL_DISK_VERSION_2
+            && ver != OPEN_VIRTUAL_DISK_VERSION_3
+        {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let .Some(win_path) = read_wide_z_opt(path_va, VDISK_MAX_PATH) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if win_path.is_empty() { return ERROR_INVALID_PARAMETER }
+    let phys_size = match DevStor2Host.vfs_file_size(win_path) {
+        .Ok(sz) => sz
+        .Err(err) => return err
+    }
+    let .Some(vst) = read_storage_type(storage_type_va) else { return ERROR_NOACCESS }
+    vst.device_id = detect_device_id(win_path, vst.device_id)
+    if vst.vendor_id == port_bytes.Guid.nil() {
+        vst.vendor_id = VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
+    }
+    let parsed = parse_vhd_or_vhdx_host(win_path, phys_size, vst.device_id)
+    let ident = if parsed.id == port_bytes.Guid.nil() { generate_guid() } else { parsed.id }
+    let .Some(h) = alloc_vdisk_handle(mut st) else { return ERROR_NOT_ENOUGH_MEMORY }
+    st.vdisks.insert(
+        h,
+        VirtualDiskEntry {
+            storage_type: vst
+            identifier: ident
+            virtual_size: parsed.vsize
+            physical_size: parsed.psize
+            block_size: DEFAULT_BLOCK_SIZE
+            sector_size: parsed.sector_sz
+            provider_subtype: parsed.subtype
+            attached_drive: .None
+            metadata: Map.new()
+        },
+    )
+    let _ = guest_wr_u64(handle_out, h)
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_create(
+    mut st: DevStor2State,
+    storage_type_va: u64,
+    path_va: u64,
+    access_mask: u32,
+    parameters_va: u64,
+    handle_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if handle_out != 0u64 {
+        let _ = guest_wr_u64(handle_out, INVALID_HANDLE_VALUE)
+    }
+    if storage_type_va == 0u64
+        || path_va == 0u64
+        || parameters_va == 0u64
+        || handle_out == 0u64
+        || (access_mask & (VIRTUAL_DISK_ACCESS_ALL ^ 0xFFFF_FFFFu32)) != 0u32
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(ver) = guest_rd_u32(parameters_va) else { return ERROR_NOACCESS }
+    if ver != CREATE_VIRTUAL_DISK_VERSION_1 && ver != CREATE_VIRTUAL_DISK_VERSION_2 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(win_path) = read_wide_z_opt(path_va, VDISK_MAX_PATH) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if win_path.is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Some(raw_uid) = read_guid(parameters_va + 8u64) else { return ERROR_NOACCESS }
+    let unique_id = if raw_uid == port_bytes.Guid.nil() { generate_guid() } else { raw_uid }
+    let .Some(max_size) = guest_rd_u64(parameters_va + 24u64) else { return ERROR_NOACCESS }
+    let .Some(block_sz) = guest_rd_u32(parameters_va + 32u64) else { return ERROR_NOACCESS }
+    let .Some(sector_sz) = guest_rd_u32(parameters_va + 36u64) else { return ERROR_NOACCESS }
+    let eff_sector = if sector_sz == 0u32 { 512u32 } else { sector_sz }
+    let eff_block = if block_sz == 0u32 { DEFAULT_BLOCK_SIZE } else { block_sz }
+
+    let .Some(vst) = read_storage_type(storage_type_va) else { return ERROR_NOACCESS }
+    vst.device_id = detect_device_id(win_path, vst.device_id)
+    if vst.vendor_id == port_bytes.Guid.nil() {
+        vst.vendor_id = VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT
+    }
+
+    let phys_size = if vst.device_id == VIRTUAL_STORAGE_TYPE_DEVICE_VHDX {
+        let hdr: Vec<u8> = Vec.with_capacity(4096u64)
+        hdr.resize_u8(4096u64, 0u8)
+        let sig = "vhdxfile"
+        for i in 0u64..8u64 {
+            hdr[i] = sig.byte(i)
+        }
+        let rc = DevStor2Host.vfs_create_new_write(win_path, hdr.view_of())
+        if rc != ERROR_SUCCESS { return rc }
+        4096u64
+    } else {
+        let footer = build_fixed_vhd_footer(max_size, unique_id)
+        let rc = DevStor2Host.vfs_create_new_write(win_path, footer)
+        if rc != ERROR_SUCCESS { return rc }
+        512u64
+    }
+
+    let .Some(h) = alloc_vdisk_handle(mut st) else { return ERROR_NOT_ENOUGH_MEMORY }
+    st.vdisks.insert(
+        h,
+        VirtualDiskEntry {
+            storage_type: vst
+            identifier: unique_id
+            virtual_size: max_size
+            physical_size: phys_size
+            block_size: eff_block
+            sector_size: eff_sector
+            provider_subtype: 2u32
+            attached_drive: .None
+            metadata: Map.new()
+        },
+    )
+    let _ = guest_wr_u64(handle_out, h)
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_attach(mut st: DevStor2State, handle: u64) -> u32 {
+    if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
+    let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_HANDLE }
+    if entry.attached_drive.is_none() {
+        let n = st.next_drive_index
+        st.next_drive_index = if n < std.u32.MAX { n + 1u32 } else { n }
+        let d: str = "\\\\.\\PhysicalDrive"
+        std.text.push_u64(mut d, n.to_u64())
+        entry.attached_drive = .Some(move d)
+    }
+    st.vdisks.insert(handle, move entry)
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_detach(mut st: DevStor2State, handle: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
+    let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_PARAMETER }
+    let had = std.mem.replace(mut entry.attached_drive, .None).is_some()
+    st.vdisks.insert(handle, move entry)
+    if had { ERROR_SUCCESS } else { ERROR_DEV_NOT_EXIST }
+}
+
+priv fn vdisk_get_physical_path(
+    st: DevStor2State,
+    handle: u64,
+    path_size_bytes: u64,
+    disk_path: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if path_size_bytes == 0u64 { return ERROR_INVALID_PARAMETER }
+    if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
+    let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(drive) = entry.attached_drive else { return ERROR_DEV_NOT_EXIST }
+    let needed_u64 = (win32_rt_base.utf16_code_unit_len(drive) + 1u64) * 2u64
+    let needed = needed_u64.to_u32()
+    let .Some(cap) = guest_rd_u32(path_size_bytes) else { return ERROR_NOACCESS }
+    let _ = guest_wr_u32(path_size_bytes, needed)
+    if disk_path == 0u64 || cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+    write_wide_z(disk_path, (cap / 2u32).to_u64(), drive)
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_get_all_attached_paths(
+    st: DevStor2State,
+    buf_size_bytes: u64,
+    buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_size_bytes == 0u64 { return ERROR_INVALID_PARAMETER }
+    let out = std.bytes.Bytes.new()
+    for k in st.vdisks.keys_view() {
+        if st.vdisks.get_view(k) is .Some(entry) {
+            if entry.attached_drive is .Some(d) {
+                let encoded = win32_rt_base.utf8_to_utf16le_z(d)
+                out.push_bytes(encoded.view_of())
+            }
+        }
+    }
+    out.push_u16_le(0u16)
+    let needed = out.len().to_u32()
+    let .Some(cap) = guest_rd_u32(buf_size_bytes) else { return ERROR_NOACCESS }
+    let _ = guest_wr_u32(buf_size_bytes, needed)
+    if buf == 0u64 || cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+    if !guest_write_slice(buf, out.view_of()) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_write_size_used(size_used: u64, needed: u32) needs { port_guest_mem.GuestMemSys } {
+    if size_used != 0u64 {
+        let _ = guest_wr_u32(size_used, needed)
+    }
+}
+
+priv fn vdisk_get_info(
+    st: DevStor2State,
+    handle: u64,
+    info_size: u64,
+    info: u64,
+    size_used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if info_size == 0u64 || info == 0u64 { return ERROR_INVALID_PARAMETER }
+    if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
+    let .Some(cap) = guest_rd_u32(info_size) else { return ERROR_NOACCESS }
+    if cap < 8u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(version) = guest_rd_u32(info) else { return ERROR_NOACCESS }
+    let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
+
+    match version {
+        GET_VIRTUAL_DISK_INFO_SIZE => {
+            let needed = 32u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u64(info + 8u64, entry.virtual_size)
+            let _ = guest_wr_u64(info + 16u64, entry.physical_size)
+            let _ = guest_wr_u32(info + 24u64, entry.block_size)
+            let _ = guest_wr_u32(info + 28u64, entry.sector_size)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_IDENTIFIER => {
+            let needed = 24u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = write_guid(info + 8u64, entry.identifier)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE => {
+            let needed = 12u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u32(info + 8u64, entry.provider_subtype)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE => {
+            let needed = 28u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = write_storage_type(info + 8u64, entry.storage_type)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_IS_4K_ALIGNED | GET_VIRTUAL_DISK_INFO_IS_LOADED => {
+            let needed = 12u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let val = if version == GET_VIRTUAL_DISK_INFO_IS_LOADED {
+                if entry.attached_drive.is_some() { 1i32 } else { 0i32 }
+            } else {
+                WIN32_TRUE
+            }
+            let _ = guest_wr_i32(info + 8u64, val)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE => {
+            let needed = 12u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u32(info + 8u64, entry.sector_size)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_SMALLEST_SAFE_VIRTUAL_SIZE => {
+            let needed = 16u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u64(info + 8u64, entry.virtual_size)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        GET_VIRTUAL_DISK_INFO_FRAGMENTATION => {
+            let needed = 12u32
+            let _ = guest_wr_u32(info_size, needed)
+            if cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u32(info + 8u64, 0u32)
+            vdisk_write_size_used(size_used, needed)
+            ERROR_SUCCESS
+        }
+        _ => ERROR_NOT_SUPPORTED
+    }
+}
+
+priv fn vdisk_get_progress(
+    handle: u64,
+    progress: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if progress == 0u64 { return ERROR_INVALID_PARAMETER }
+    if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
+    let _ = guest_wr_u32(progress, ERROR_SUCCESS)
+    let _ = guest_wr_u32(progress + 4u64, 0u32)
+    let _ = guest_wr_u64(progress + 8u64, 100u64)
+    let _ = guest_wr_u64(progress + 16u64, 100u64)
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_set_metadata(
+    mut st: DevStor2State,
+    handle: u64,
+    item_va: u64,
+    meta_size: u32,
+    meta_buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
+    if meta_size.to_u64() > MAX_VDISK_METADATA_BYTES { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_HANDLE }
+    let rc = ERROR_SUCCESS
+    if meta_buffer == 0u64 || meta_size == 0u32 {
+        entry.metadata.insert(id, [])
+    } else {
+        match guest_read_vec(meta_buffer, meta_size.to_u64()) {
+            .Some(bytes) => entry.metadata.insert(id, move bytes)
+            .None => rc = ERROR_NOACCESS
+        }
+    }
+    st.vdisks.insert(handle, move entry)
+    rc
+}
+
+priv fn vdisk_get_metadata(
+    st: DevStor2State,
+    handle: u64,
+    item_va: u64,
+    meta_size: u64,
+    meta_buffer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
+    if meta_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(data) = entry.metadata.get_view(id) else { return ERROR_NOT_FOUND }
+    let .Some(cap_u32) = guest_rd_u32(meta_size) else { return ERROR_NOACCESS }
+    let _ = guest_wr_u32(meta_size, data.len().to_u32())
+    if meta_buffer == 0u64 || cap_u32.to_u64() < data.len() {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if data.len() > 0u64 && !guest_write_slice(meta_buffer, data.view_of()) {
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+priv fn vdisk_delete_metadata(
+    mut st: DevStor2State,
+    handle: u64,
+    item_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_HANDLE }
+    let removed = entry.metadata.remove(id).is_some()
+    st.vdisks.insert(handle, move entry)
+    if removed { ERROR_SUCCESS } else { ERROR_NOT_FOUND }
+}
+
+priv fn vdisk_enum_metadata(
+    st: DevStor2State,
+    handle: u64,
+    number_of_items: u64,
+    items: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if number_of_items == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
+    let keys = entry.metadata.keys_view()
+    let count = keys.len()
+    let .Some(cap_u32) = guest_rd_u32(number_of_items) else { return ERROR_NOACCESS }
+    let _ = guest_wr_u32(number_of_items, count.to_u32())
+    if items == 0u64 || cap_u32.to_u64() < count {
+        return if count == 0u64 { ERROR_SUCCESS } else { ERROR_MORE_DATA }
+    }
+    for i in 0u64..count {
+        let _ = write_guid(items + i * GUID_SIZE, keys[i])
+    }
+    ERROR_SUCCESS
+}
+
+pub fn dispatch_virtdisk(
+    mut st: DevStor2State,
+    local_id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let code: u32 = match local_id {
+        // 0: AddVirtualDiskParent, 2: BreakMirror, 3: Compact, 8: Expand,
+        // 15: Merge, 16: Mirror, 18: Resize, 19: SetVirtualDiskInformation
+        0u64 | 2u64 | 3u64 | 8u64 | 15u64 | 16u64 | 18u64 | 19u64 => ERROR_NOT_SUPPORTED
+        // 1: AttachVirtualDisk
+        1u64 => vdisk_attach(mut st, a.rcx)
+        // 4: CreateVirtualDisk(st, path, access, sd, flags, pflags, params, ov, handle)
+        4u64 => vdisk_create(mut st, a.rcx, a.rdx, low_u32(a.r8), a.arg(6u64), a.arg(8u64))
+        // 5: DeleteVirtualDiskMetadata(h, item)
+        5u64 => vdisk_delete_metadata(mut st, a.rcx, a.rdx)
+        // 6: DetachVirtualDisk(h, flags, specific_flags)
+        6u64 => vdisk_detach(mut st, a.rcx, low_u32(a.rdx))
+        // 7: EnumerateVirtualDiskMetadata(h, num, items)
+        7u64 => vdisk_enum_metadata(st, a.rcx, a.rdx, a.r8)
+        // 9: GetAllAttachedVirtualDiskPhysicalPaths(sz, buf)
+        9u64 => vdisk_get_all_attached_paths(st, a.rcx, a.rdx)
+        // 10: GetStorageDependencyInformation(obj, flags, sz, info, used)
+        10u64 => vdisk_get_storage_dependency_info(low_u32(a.r8), a.r9, a.arg(4u64))
+        // 11: GetVirtualDiskInformation(h, sz, info, used)
+        11u64 => vdisk_get_info(st, a.rcx, a.rdx, a.r8, a.r9)
+        // 12: GetVirtualDiskMetadata(h, item, sz, buf)
+        12u64 => vdisk_get_metadata(st, a.rcx, a.rdx, a.r8, a.r9)
+        // 13: GetVirtualDiskOperationProgress(h, ov, progress)
+        13u64 => vdisk_get_progress(a.rcx, a.r8)
+        // 14: GetVirtualDiskPhysicalPath(h, sz, path)
+        14u64 => vdisk_get_physical_path(st, a.rcx, a.rdx, a.r8)
+        // 17: OpenVirtualDisk(st, path, access, flags, params, handle)
+        17u64 => vdisk_open(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64))
+        // 20: SetVirtualDiskMetadata(h, item, sz, buf)
+        20u64 => vdisk_set_metadata(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)
+        _ => ERROR_NOT_SUPPORTED
+    }
+    code.to_u64()
+}

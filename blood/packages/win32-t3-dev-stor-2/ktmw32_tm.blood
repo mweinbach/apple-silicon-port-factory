@@ -1,0 +1,1099 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/ktmw32/engine.rs (clean-room local
+// in-process KTM engine; Windows SDK ktmw32.h / ktmtypes.h / winerror.h).
+
+/// KTM object types, handle refcounting, Transaction Manager (`TmTm`),
+/// Resource Manager (`TmRm`), and synchronous/asynchronous notification queues.
+namespace win32_t3_dev_stor_2
+
+// ---------------------------------------------------------------------------
+// Data structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct KtmHandleEntry {
+    pub kind: u32
+    pub obj_id: u32
+    pub inherit: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum TxPhase {
+    Active
+    CommitRequested
+    SinglePhaseCommitting
+    PrePreparing
+    PrePrepared
+    Preparing
+    Prepared
+    Committing
+    Committed
+    RollingBack
+    RolledBack
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnlistmentVote {
+    Active
+    SinglePhaseSent
+    PrePrepareSent
+    PrePrepared
+    PrepareSent
+    Prepared
+    CommitSent
+    Committed
+    RollbackSent
+    RolledBack
+    ReadOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct TxEnlistmentEntry {
+    pub id: port_bytes.Guid
+    pub rm_obj_id: u32
+    pub en_obj_id: u32
+    pub mask: u32
+    pub superior: bool
+    pub key: u64
+    pub vote: EnlistmentVote
+}
+
+pub struct KtmNotification {
+    pub key: u64
+    pub kind: u32
+    pub clock: i64
+    pub argument: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingAsyncNotification {
+    pub handle: u64
+    pub tid: u32
+    pub notif_buf: u64
+    pub buf_len: u32
+    pub return_len: u64
+    pub overlapped: u64
+}
+
+pub struct KtmDispatchItem {
+    pub rm_obj_id: u32
+    pub notif: KtmNotification
+}
+
+pub struct ClosedDurableTm {
+    pub id: port_bytes.Guid
+    pub log_file_name: str
+    pub create_options: u32
+    pub commit_strength: u32
+    pub virtual_clock: i64
+}
+
+pub struct KtmTm {
+    pub id: port_bytes.Guid
+    pub create_options: u32
+    pub commit_strength: u32
+    pub log_file_name: Option<str>
+    pub virtual_clock: i64
+    pub recovered: bool
+    pub strong_refs: u32
+    pub rms: Map<port_bytes.Guid, u32>
+}
+
+pub struct KtmRm {
+    pub id: port_bytes.Guid
+    pub create_options: u32
+    pub tm_obj_id: u32
+    pub recovered: bool
+    pub description: str
+    pub strong_refs: u32
+    pub open_handles: u32
+    pub notifications: Vec<KtmNotification>
+    pub pending_async: Vec<PendingAsyncNotification>
+    pub iocp_port: u64
+    pub iocp_key: u64
+    pub has_iocp: bool
+    pub enlistments: Map<port_bytes.Guid, u32>
+}
+
+pub struct KtmTx {
+    pub uow: port_bytes.Guid
+    pub create_options: u32
+    pub outcome: u32
+    pub isolation_level: u32
+    pub isolation_flags: u32
+    pub timeout_ms: u32
+    pub description: str
+    pub phase: TxPhase
+    pub tm_id: Option<port_bytes.Guid>
+    pub strong_refs: u32
+    pub enlistments: Vec<TxEnlistmentEntry>
+}
+
+pub struct KtmEn {
+    pub id: port_bytes.Guid
+    pub rm_obj_id: u32
+    pub tx_obj_id: u32
+    pub superior: bool
+    pub strong_refs: u32
+    pub recovery_info: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Queue & serialization helpers
+// ---------------------------------------------------------------------------
+
+pub fn ktm_canonical_log_key(path_str: str) -> str {
+    to_ascii_lower(path_str.replace("/", "\\"))
+}
+
+priv fn ktm_ensure_cancel_hook(mut st: DevStor2State) needs { DevStor2Host } {
+    if !st.ktm_cancel_hook_registered {
+        st.ktm_cancel_hook_registered = true
+        DevStor2Host.ktm_ensure_cancel_hook()
+    }
+}
+
+priv fn pop_front_notif(move list: Vec<KtmNotification>) -> (Option<KtmNotification>, Vec<KtmNotification>) {
+    let first: Option<KtmNotification> = .None
+    let rest: Vec<KtmNotification> = []
+    for item in move list {
+        if first.is_none() {
+            first = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+    }
+    (move first, move rest)
+}
+
+priv fn push_front_notif(move head: KtmNotification, move list: Vec<KtmNotification>) -> Vec<KtmNotification> {
+    let out: Vec<KtmNotification> = Vec.with_capacity(list.len() + 1u64)
+    out.push(move head)
+    for item in move list {
+        out.push(move item)
+    }
+    out
+}
+
+priv fn pop_front_pending(
+    move list: Vec<PendingAsyncNotification>,
+) -> (Option<PendingAsyncNotification>, Vec<PendingAsyncNotification>) {
+    let first: Option<PendingAsyncNotification> = .None
+    let rest: Vec<PendingAsyncNotification> = []
+    for item in move list {
+        if first.is_none() {
+            first = .Some(item)
+        } else {
+            rest.push(item)
+        }
+    }
+    (first, move rest)
+}
+
+priv fn write_notification_unaligned(
+    dst: u64,
+    notif: KtmNotification,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(dst + 0u64, notif.key)
+    let _ = guest_wr_u32(dst + 8u64, notif.kind)
+    let _ = guest_wr_u32(dst + 12u64, 0u32)
+    let _ = guest_wr_i64(dst + 16u64, notif.clock)
+    let _ = guest_wr_u32(dst + 24u64, notif.argument.len().to_u32())
+    let _ = guest_wr_u32(dst + 28u64, 0u32)
+    if notif.argument.len() > 0u64 {
+        let _ = guest_write_slice(dst + TRANSACTION_NOTIFICATION_SIZE, notif.argument.view_of())
+    }
+    TRANSACTION_NOTIFICATION_SIZE + notif.argument.len()
+}
+
+pub fn ktm_publish_overlapped(
+    ov_addr: u64,
+    status: u64,
+    bytes: u64,
+    has_iocp: bool,
+    iocp_port: u64,
+    iocp_key: u64,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if ov_addr == 0u64 || !host_accessible(ov_addr, OVERLAPPED_SIZE, true) { return }
+    let raw_ev = guest_rd_u64(ov_addr + 0x18u64) ?? 0u64
+    let suppress_iocp = (raw_ev & 1u64) != 0u64
+    let ev_handle = raw_ev & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let _ = guest_wr_u64(ov_addr + 0x08u64, bytes)
+    port_guest_mem.fence(.Release)
+    let _ = guest_wr_u64(ov_addr + 0x00u64, status)
+    if !is_invalid_handle(ev_handle) {
+        let _ = DevStor2Host.set_event(ev_handle)
+    }
+    if !suppress_iocp && has_iocp {
+        let _ = DevStor2Host.post_iocp(iocp_port, bytes.to_u32(), iocp_key, ov_addr, status)
+    }
+}
+
+priv fn complete_async_error(
+    req: PendingAsyncNotification,
+    status: u64,
+    bytes: u64,
+    has_iocp: bool,
+    iocp_port: u64,
+    iocp_key: u64,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if bytes != 0u64 && req.return_len != 0u64 && host_accessible(req.return_len, 4u64, true) {
+        let _ = guest_wr_u32(req.return_len, bytes.to_u32())
+    }
+    ktm_publish_overlapped(req.overlapped, status, bytes, has_iocp, iocp_port, iocp_key)
+}
+
+priv fn complete_async_request(
+    req: PendingAsyncNotification,
+    notif: KtmNotification,
+    has_iocp: bool,
+    iocp_port: u64,
+    iocp_key: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let needed = TRANSACTION_NOTIFICATION_SIZE + notif.argument.len()
+    if req.notif_buf == 0u64 || !host_accessible(req.notif_buf, needed, true) {
+        ktm_publish_overlapped(
+            req.overlapped, STATUS_ACCESS_VIOLATION_U64, 0u64, has_iocp, iocp_port, iocp_key,
+        )
+        return false
+    }
+    let written = write_notification_unaligned(req.notif_buf, notif)
+    if req.return_len != 0u64 && host_accessible(req.return_len, 4u64, true) {
+        let _ = guest_wr_u32(req.return_len, written.to_u32())
+    }
+    ktm_publish_overlapped(req.overlapped, 0u64, written, has_iocp, iocp_port, iocp_key)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Handle table & strong-reference lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn ktm_insert_handle(
+    mut st: DevStor2State,
+    kind: u32,
+    obj_id: u32,
+    inherit: bool,
+) -> Option<u64> needs { DevStor2Host } {
+    let h = match DevStor2Host.ktm_alloc_handle(kind, obj_id, inherit) {
+        .Some(ext) => {
+            if is_invalid_handle(ext) { return .None }
+            ext
+        }
+        .None => {
+            let .Some(loc) = alloc_ktm_local_handle(mut st) else { return .None }
+            loc
+        }
+    }
+    st.ktm_handles.insert(h, KtmHandleEntry { kind, obj_id, inherit })
+    if kind == KTM_KIND_RM {
+        if st.ktm_rms.remove(obj_id) is .Some(rm) {
+            rm.open_handles += 1u32
+            st.ktm_rms.insert(obj_id, move rm)
+        }
+    }
+    .Some(h)
+}
+
+pub fn ktm_lookup_handle(st: DevStor2State, handle: u64, expected_kind: u32) -> Option<u32> {
+    if is_invalid_handle(handle) || st.destroyed { return .None }
+    let .Some(e) = st.ktm_handles.lookup(handle) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e.obj_id)
+}
+
+pub fn ktm_retain_tm(mut st: DevStor2State, tm_id: u32) {
+    if st.ktm_tms.remove(tm_id) is .Some(tm) {
+        tm.strong_refs += 1u32
+        st.ktm_tms.insert(tm_id, move tm)
+    }
+}
+
+pub fn ktm_retain_rm(mut st: DevStor2State, rm_id: u32) {
+    if st.ktm_rms.remove(rm_id) is .Some(rm) {
+        rm.strong_refs += 1u32
+        st.ktm_rms.insert(rm_id, move rm)
+    }
+}
+
+pub fn ktm_retain_tx(mut st: DevStor2State, tx_id: u32) {
+    if st.ktm_txs.remove(tx_id) is .Some(tx) {
+        tx.strong_refs += 1u32
+        st.ktm_txs.insert(tx_id, move tx)
+    }
+}
+
+pub fn ktm_retain_en(mut st: DevStor2State, en_id: u32) {
+    if st.ktm_ens.remove(en_id) is .Some(en) {
+        en.strong_refs += 1u32
+        st.ktm_ens.insert(en_id, move en)
+    }
+}
+
+pub fn ktm_release_tm(mut st: DevStor2State, tm_id: u32) {
+    let .Some(tm) = st.ktm_tms.remove(tm_id) else { return }
+    if tm.strong_refs > 1u32 {
+        tm.strong_refs -= 1u32
+        st.ktm_tms.insert(tm_id, move tm)
+        return
+    }
+    if st.ktm_tm_by_id.lookup(tm.id) == .Some(tm_id) {
+        let _ = st.ktm_tm_by_id.remove(tm.id)
+    }
+    let is_vol = (tm.create_options & TRANSACTION_MANAGER_VOLATILE) != 0u32
+    if tm.log_file_name is .Some(name) {
+        let key = ktm_canonical_log_key(name)
+        if st.ktm_tm_by_log.lookup(key) == .Some(tm.id) {
+            let _ = st.ktm_tm_by_log.remove(key)
+        }
+        if !is_vol {
+            st.ktm_tm_closed_durable.insert(
+                key,
+                ClosedDurableTm {
+                    id: tm.id
+                    log_file_name: name.clone()
+                    create_options: tm.create_options
+                    commit_strength: tm.commit_strength
+                    virtual_clock: tm.virtual_clock
+                },
+            )
+        }
+    }
+}
+
+pub fn ktm_release_rm(
+    mut st: DevStor2State,
+    rm_id: u32,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return }
+    if rm.strong_refs > 1u32 {
+        rm.strong_refs -= 1u32
+        st.ktm_rms.insert(rm_id, move rm)
+        return
+    }
+    for req in move rm.pending_async {
+        complete_async_error(
+            req, STATUS_CANCELLED_U64, 0u64, rm.has_iocp, rm.iocp_port, rm.iocp_key,
+        )
+    }
+    if st.ktm_tms.remove(rm.tm_obj_id) is .Some(tm) {
+        if tm.rms.lookup(rm.id) == .Some(rm_id) {
+            let _ = tm.rms.remove(rm.id)
+        }
+        st.ktm_tms.insert(rm.tm_obj_id, move tm)
+    }
+    ktm_release_tm(mut st, rm.tm_obj_id)
+}
+
+pub fn ktm_release_tx(mut st: DevStor2State, tx_id: u32) {
+    let .Some(tx) = st.ktm_txs.remove(tx_id) else { return }
+    if tx.strong_refs > 1u32 {
+        tx.strong_refs -= 1u32
+        st.ktm_txs.insert(tx_id, move tx)
+        return
+    }
+    if st.ktm_uow_registry.lookup(tx.uow) == .Some(tx_id) {
+        let _ = st.ktm_uow_registry.remove(tx.uow)
+    }
+}
+
+/// Cancel pending async notifications across all RMs during `.destroy_with_host()`.
+pub fn ktm_cancel_all_pending_on_destroy(
+    mut st: DevStor2State,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let ids: Vec<u32> = []
+    for k in st.ktm_rms.keys_view() {
+        ids.push(k)
+    }
+    for rm_id in ids {
+        if st.ktm_rms.remove(rm_id) is .Some(rm) {
+            let pending = std.mem.replace(mut rm.pending_async, [])
+            let has_iocp = rm.has_iocp
+            let port = rm.iocp_port
+            let key = rm.iocp_key
+            st.ktm_rms.insert(rm_id, move rm)
+            for req in move pending {
+                complete_async_error(req, STATUS_CANCELLED_U64, 0u64, has_iocp, port, key)
+            }
+        }
+    }
+}
+
+/// Host bridge for `kernel32!CloseHandle` on a KTM handle. Returns `true` if owned.
+pub fn ktm_close_handle(
+    mut st: DevStor2State,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if is_invalid_handle(handle) || st.destroyed { return false }
+    let .Some(entry) = st.ktm_handles.remove(handle) else { return false }
+    match entry.kind {
+        KTM_KIND_TM => ktm_release_tm(mut st, entry.obj_id)
+        KTM_KIND_RM => {
+            if st.ktm_rms.remove(entry.obj_id) is .Some(rm) {
+                let prev = rm.open_handles
+                if rm.open_handles > 0u32 { rm.open_handles -= 1u32 }
+                let all_closed = prev <= 1u32
+                let kept: Vec<PendingAsyncNotification> = []
+                let cancelled: Vec<PendingAsyncNotification> = []
+                for req in move rm.pending_async {
+                    let drop_req = all_closed || req.handle == handle
+                        || ktm_lookup_handle(st, req.handle, KTM_KIND_RM) != .Some(entry.obj_id)
+                    if drop_req { cancelled.push(req) } else { kept.push(req) }
+                }
+                rm.pending_async = move kept
+                let has_iocp = rm.has_iocp
+                let port = rm.iocp_port
+                let key = rm.iocp_key
+                st.ktm_rms.insert(entry.obj_id, move rm)
+                for req in move cancelled {
+                    complete_async_error(req, STATUS_CANCELLED_U64, 0u64, has_iocp, port, key)
+                }
+            }
+            ktm_release_rm(mut st, entry.obj_id)
+        }
+        KTM_KIND_TX => ktm_release_tx(mut st, entry.obj_id)
+        KTM_KIND_EN => ktm_release_en(mut st, entry.obj_id)
+        _ => {}
+    }
+    true
+}
+
+/// Host bridge for `kernel32!DuplicateHandle` on a KTM handle.
+pub fn ktm_duplicate_handle(
+    mut st: DevStor2State,
+    handle: u64,
+    inherit: bool,
+) -> Option<u64> needs { DevStor2Host } {
+    if is_invalid_handle(handle) || st.destroyed { return .None }
+    let .Some(entry) = st.ktm_handles.lookup(handle) else { return .None }
+    match entry.kind {
+        KTM_KIND_TM => ktm_retain_tm(mut st, entry.obj_id)
+        KTM_KIND_RM => ktm_retain_rm(mut st, entry.obj_id)
+        KTM_KIND_TX => ktm_retain_tx(mut st, entry.obj_id)
+        KTM_KIND_EN => ktm_retain_en(mut st, entry.obj_id)
+        _ => return .None
+    }
+    ktm_insert_handle(mut st, entry.kind, entry.obj_id, inherit)
+}
+
+/// Host bridge for `WaitForSingleObject` / `WaitForMultipleObjects` readiness.
+pub fn ktm_is_signaled(st: DevStor2State, handle: u64) -> Option<bool> {
+    if is_invalid_handle(handle) || st.destroyed { return .None }
+    let .Some(entry) = st.ktm_handles.lookup(handle) else { return .None }
+    if entry.kind == KTM_KIND_TX {
+        let .Some(tx) = st.ktm_txs.get_view(entry.obj_id) else { return .None }
+        return .Some(tx.phase is .Committed | .RolledBack)
+    }
+    if entry.kind == KTM_KIND_RM {
+        let .Some(rm) = st.ktm_rms.get_view(entry.obj_id) else { return .None }
+        return .Some(rm.notifications.len() > 0u64)
+    }
+    .Some(false)
+}
+
+/// Host bridge for `CancelIo` (`is_ex = false`) / `CancelIoEx` (`is_ex = true`).
+/// Returns `.None` if `handle` is not an owned KTM resource manager handle.
+pub fn ktm_cancel_io(
+    mut st: DevStor2State,
+    handle: u64,
+    overlapped: u64,
+    is_ex: bool,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(rm_id) = ktm_lookup_handle(st, handle, KTM_KIND_RM) else { return .None }
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return .None }
+    let tid = DevStor2Host.current_thread_id()
+    let kept: Vec<PendingAsyncNotification> = []
+    let cancelled: Vec<PendingAsyncNotification> = []
+    for req in move rm.pending_async {
+        let matches = req.handle == handle
+            && (is_ex || req.tid == tid)
+            && (!is_ex || overlapped == 0u64 || req.overlapped == overlapped)
+        if matches { cancelled.push(req) } else { kept.push(req) }
+    }
+    rm.pending_async = move kept
+    let has_iocp = rm.has_iocp
+    let port = rm.iocp_port
+    let key = rm.iocp_key
+    st.ktm_rms.insert(rm_id, move rm)
+    let any = cancelled.len() > 0u64
+    for req in move cancelled {
+        complete_async_error(req, STATUS_CANCELLED_U64, 0u64, has_iocp, port, key)
+    }
+    .Some(if is_ex { any } else { true })
+}
+
+// ---------------------------------------------------------------------------
+// Transaction Manager (`TmTm`) engine operations
+// ---------------------------------------------------------------------------
+
+pub fn ktm_tm_advance_clock(mut st: DevStor2State, tm_id: u32, supplied: Option<i64>) -> i64 {
+    let .Some(tm) = st.ktm_tms.remove(tm_id) else { return 1i64 }
+    match supplied {
+        .Some(v) => { if v > tm.virtual_clock { tm.virtual_clock = v } }
+        .None => tm.virtual_clock = sat_add_i64(tm.virtual_clock, 1i64)
+    }
+    let clk = tm.virtual_clock
+    st.ktm_tms.insert(tm_id, move tm)
+    clk
+}
+
+pub fn ktm_tm_current_clock(st: DevStor2State, tm_id: u32) -> i64 {
+    let .Some(tm) = st.ktm_tms.get_view(tm_id) else { return 0i64 }
+    tm.virtual_clock
+}
+
+pub fn ktm_tm_recover(mut st: DevStor2State, tm_id: u32) {
+    let .Some(tm) = st.ktm_tms.remove(tm_id) else { return }
+    if !tm.recovered {
+        tm.recovered = true
+        if tm.virtual_clock < 1i64 { tm.virtual_clock = 1i64 }
+    }
+    st.ktm_tms.insert(tm_id, move tm)
+}
+
+pub fn ktm_tm_rollforward(mut st: DevStor2State, tm_id: u32, target: Option<i64>) -> u32 {
+    let .Some(tm) = st.ktm_tms.remove(tm_id) else { return ERROR_INVALID_HANDLE }
+    let rc = if (tm.create_options & TRANSACTION_MANAGER_VOLATILE) != 0u32 {
+        ERROR_TM_VOLATILE
+    } else {
+        match target {
+            .Some(v) => {
+                if v < tm.virtual_clock {
+                    ERROR_INVALID_PARAMETER
+                } else {
+                    tm.virtual_clock = v
+                    tm.recovered = true
+                    ERROR_SUCCESS
+                }
+            }
+            .None => {
+                tm.virtual_clock = sat_add_i64(tm.virtual_clock, 1i64)
+                tm.recovered = true
+                ERROR_SUCCESS
+            }
+        }
+    }
+    st.ktm_tms.insert(tm_id, move tm)
+    rc
+}
+
+pub fn ktm_tm_probe_log(st: DevStor2State, tm_id: u32) -> u32 {
+    let .Some(tm) = st.ktm_tms.get_view(tm_id) else { return ERROR_INVALID_HANDLE }
+    let tm_guid = tm.id
+    let owned_name: Option<str> = match tm.log_file_name {
+        .Some(name) => .Some(name.clone())
+        .None => .None
+    }
+    let .Some(raw_name) = owned_name else { return ERROR_TM_VOLATILE }
+    let key = ktm_canonical_log_key(raw_name)
+    if st.ktm_tm_by_log.lookup(key) != .Some(tm_guid) {
+        return ERROR_TRANSACTIONMANAGER_NOT_FOUND
+    }
+    ERROR_SUCCESS
+}
+
+pub fn ktm_create_tm(
+    mut st: DevStor2State,
+    move log_name: Option<str>,
+    create_options: u32,
+    commit_strength: u32,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if commit_strength != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if (create_options & (TRANSACTION_MANAGER_MAXIMUM_OPTION ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let is_volatile = (create_options & TRANSACTION_MANAGER_VOLATILE) != 0u32
+    let log_key: Option<str> = .None
+    if is_volatile {
+        if create_options != TRANSACTION_MANAGER_VOLATILE || log_name.is_some() {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    } else {
+        if (create_options & (TRANSACTION_MANAGER_CORRUPT_FOR_RECOVERY | TRANSACTION_MANAGER_CORRUPT_FOR_PROGRESS)) != 0u32 {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if (create_options & (TRANSACTION_MANAGER_COMMIT_SYSTEM_VOLUME | TRANSACTION_MANAGER_COMMIT_SYSTEM_HIVES | TRANSACTION_MANAGER_COMMIT_LOWEST)) != 0u32 {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        if log_name is .Some(ref_name) {
+            if ref_name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+            let k = ktm_canonical_log_key(ref_name)
+            if st.ktm_tm_closed_durable.contains(k) { return .Err(ERROR_ALREADY_EXISTS) }
+            if st.ktm_tm_by_log.lookup(k) is .Some(existing_guid) {
+                if st.ktm_tm_by_id.lookup(existing_guid) is .Some(existing_id) {
+                    if st.ktm_tms.contains(existing_id) { return .Err(ERROR_ALREADY_EXISTS) }
+                    let _ = st.ktm_tm_by_id.remove(existing_guid)
+                }
+                let _ = st.ktm_tm_by_log.remove(k)
+            }
+            log_key = .Some(move k)
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let .Some(obj_id) = alloc_ktm_obj_id(mut st) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let gid = generate_guid()
+    st.ktm_tms.insert(
+        obj_id,
+        KtmTm {
+            id: gid
+            create_options
+            commit_strength
+            log_file_name: move log_name
+            virtual_clock: 1i64
+            recovered: false
+            strong_refs: 1u32
+            rms: Map.new()
+        },
+    )
+    st.ktm_tm_by_id.insert(gid, obj_id)
+    if log_key is .Some(k) {
+        st.ktm_tm_by_log.insert(k.clone(), gid)
+    }
+    .Ok(obj_id)
+}
+
+pub fn ktm_open_tm_by_log(
+    mut st: DevStor2State,
+    log_name: str,
+    open_options: u32,
+) -> Result<u32, u32> {
+    if open_options != 0u32 || log_name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let key = ktm_canonical_log_key(log_name)
+    if st.ktm_tm_by_log.lookup(key) is .Some(gid) {
+        if st.ktm_tm_by_id.lookup(gid) is .Some(obj_id) {
+            if st.ktm_tms.contains(obj_id) {
+                ktm_retain_tm(mut st, obj_id)
+                return .Ok(obj_id)
+            }
+            let _ = st.ktm_tm_by_id.remove(gid)
+        }
+        let _ = st.ktm_tm_by_log.remove(key)
+    }
+    if st.ktm_tm_closed_durable.remove(key) is .Some(saved) {
+        let .Some(obj_id) = alloc_ktm_obj_id(mut st) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let gid = saved.id
+        st.ktm_tms.insert(
+            obj_id,
+            KtmTm {
+                id: gid
+                create_options: saved.create_options
+                commit_strength: saved.commit_strength
+                log_file_name: .Some(move saved.log_file_name)
+                virtual_clock: saved.virtual_clock
+                recovered: false
+                strong_refs: 1u32
+                rms: Map.new()
+            },
+        )
+        st.ktm_tm_by_id.insert(gid, obj_id)
+        st.ktm_tm_by_log.insert(move key, gid)
+        return .Ok(obj_id)
+    }
+    .Err(ERROR_TRANSACTIONMANAGER_NOT_FOUND)
+}
+
+pub fn ktm_open_tm_by_id(
+    mut st: DevStor2State,
+    gid: port_bytes.Guid,
+    open_options: u32,
+) -> Result<u32, u32> {
+    if open_options != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if st.ktm_tm_by_id.lookup(gid) is .Some(obj_id) {
+        if st.ktm_tms.contains(obj_id) {
+            ktm_retain_tm(mut st, obj_id)
+            return .Ok(obj_id)
+        }
+        let _ = st.ktm_tm_by_id.remove(gid)
+    }
+    .Err(ERROR_TRANSACTIONMANAGER_NOT_FOUND)
+}
+
+pub fn ktm_rename_tm(
+    mut st: DevStor2State,
+    new_log_name: str,
+    existing_id: port_bytes.Guid,
+) -> u32 {
+    if new_log_name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let new_key = ktm_canonical_log_key(new_log_name)
+    if st.ktm_tm_by_log.lookup(new_key) is .Some(other_guid) {
+        if other_guid != existing_id {
+            if st.ktm_tm_by_id.lookup(other_guid) is .Some(oid) {
+                if st.ktm_tms.contains(oid) {
+                    return ERROR_TRANSACTIONMANAGER_RECOVERY_NAME_COLLISION
+                }
+                let _ = st.ktm_tm_by_id.remove(other_guid)
+            }
+            let _ = st.ktm_tm_by_log.remove(new_key)
+        }
+    }
+    if st.ktm_tm_closed_durable.get_view(new_key) is .Some(closed) {
+        if closed.id != existing_id {
+            return ERROR_TRANSACTIONMANAGER_RECOVERY_NAME_COLLISION
+        }
+    }
+    if st.ktm_tm_by_id.lookup(existing_id) is .Some(obj_id) {
+        if st.ktm_tms.remove(obj_id) is .Some(tm) {
+            if (tm.create_options & TRANSACTION_MANAGER_VOLATILE) != 0u32 {
+                st.ktm_tms.insert(obj_id, move tm)
+                return ERROR_TM_VOLATILE
+            }
+            if tm.log_file_name is .Some(old_name) {
+                let old_key = ktm_canonical_log_key(old_name)
+                if st.ktm_tm_by_log.lookup(old_key) == .Some(existing_id) {
+                    let _ = st.ktm_tm_by_log.remove(old_key)
+                }
+            }
+            tm.log_file_name = .Some(new_log_name.clone())
+            st.ktm_tms.insert(obj_id, move tm)
+            st.ktm_tm_by_log.insert(move new_key, existing_id)
+            return ERROR_SUCCESS
+        }
+        let _ = st.ktm_tm_by_id.remove(existing_id)
+    }
+    let found_old: Option<str> = .None
+    for k in st.ktm_tm_closed_durable.keys_view() {
+        if st.ktm_tm_closed_durable.get_view(k) is .Some(v) {
+            if v.id == existing_id {
+                found_old = .Some(k.clone())
+                break
+            }
+        }
+    }
+    if found_old is .Some(ok) {
+        if st.ktm_tm_closed_durable.remove(ok) is .Some(entry) {
+            entry.log_file_name = new_log_name.clone()
+            st.ktm_tm_closed_durable.insert(move new_key, move entry)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_TRANSACTIONMANAGER_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// Resource Manager (`TmRm`) engine operations
+// ---------------------------------------------------------------------------
+
+pub fn ktm_create_rm(
+    mut st: DevStor2State,
+    tm_id: u32,
+    rm_guid: port_bytes.Guid,
+    create_options: u32,
+    move description: str,
+) -> Result<u32, u32> needs { DevStor2Host } {
+    if (create_options & (RESOURCE_MANAGER_MAXIMUM_OPTION ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if (create_options & RESOURCE_MANAGER_COMMUNICATION) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if rm_guid == port_bytes.Guid.nil() { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(tm) = st.ktm_tms.get_view(tm_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    if (tm.create_options & TRANSACTION_MANAGER_VOLATILE) != 0u32
+        && (create_options & RESOURCE_MANAGER_VOLATILE) == 0u32
+    {
+        return .Err(ERROR_TM_VOLATILE)
+    }
+    if tm.rms.lookup(rm_guid) is .Some(existing_rm) {
+        if st.ktm_rms.contains(existing_rm) { return .Err(ERROR_ALREADY_EXISTS) }
+    }
+    ktm_ensure_cancel_hook(mut st)
+    let .Some(rm_id) = alloc_ktm_obj_id(mut st) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    st.ktm_rms.insert(
+        rm_id,
+        KtmRm {
+            id: rm_guid
+            create_options
+            tm_obj_id: tm_id
+            recovered: false
+            description: move description
+            strong_refs: 1u32
+            open_handles: 0u32
+            notifications: []
+            pending_async: []
+            iocp_port: 0u64
+            iocp_key: 0u64
+            has_iocp: false
+            enlistments: Map.new()
+        },
+    )
+    if st.ktm_tms.remove(tm_id) is .Some(tm_mut) {
+        tm_mut.strong_refs += 1u32
+        tm_mut.rms.insert(rm_guid, rm_id)
+        st.ktm_tms.insert(tm_id, move tm_mut)
+    }
+    .Ok(rm_id)
+}
+
+pub fn ktm_open_rm(mut st: DevStor2State, tm_id: u32, rm_guid: port_bytes.Guid) -> Option<u32> {
+    let .Some(tm) = st.ktm_tms.remove(tm_id) else { return .None }
+    let found: Option<u32> = .None
+    if tm.rms.lookup(rm_guid) is .Some(rm_id) {
+        if st.ktm_rms.contains(rm_id) {
+            found = .Some(rm_id)
+        } else {
+            let _ = tm.rms.remove(rm_guid)
+        }
+    }
+    st.ktm_tms.insert(tm_id, move tm)
+    if found is .Some(rm_id) {
+        ktm_retain_rm(mut st, rm_id)
+        return .Some(rm_id)
+    }
+    .None
+}
+
+pub fn ktm_rm_set_iocp(mut st: DevStor2State, rm_id: u32, port: u64, key: u64) -> u32 {
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return ERROR_INVALID_HANDLE }
+    let rc = if rm.has_iocp {
+        ERROR_INVALID_PARAMETER
+    } else {
+        rm.has_iocp = true
+        rm.iocp_port = port
+        rm.iocp_key = key
+        ERROR_SUCCESS
+    }
+    st.ktm_rms.insert(rm_id, move rm)
+    rc
+}
+
+pub fn ktm_rm_enqueue_notification(
+    mut st: DevStor2State,
+    rm_id: u32,
+    move notif: KtmNotification,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let needed = TRANSACTION_NOTIFICATION_SIZE + notif.argument.len()
+    let pending_notif = move notif
+    while true {
+        let .Some(rm) = st.ktm_rms.remove(rm_id) else { return }
+        let bad: Vec<PendingAsyncNotification> = []
+        let good: Option<PendingAsyncNotification> = .None
+        let cur_pending = std.mem.replace(mut rm.pending_async, [])
+        while true {
+            let (popped, rest) = pop_front_pending(move cur_pending)
+            cur_pending = move rest
+            match popped {
+                .None => break
+                .Some(req) => {
+                    if req.buf_len.to_u64() < needed {
+                        bad.push(req)
+                    } else {
+                        good = .Some(req)
+                        break
+                    }
+                }
+            }
+        }
+        rm.pending_async = move cur_pending
+        let has_iocp = rm.has_iocp
+        let port = rm.iocp_port
+        let key = rm.iocp_key
+        match good {
+            .None => {
+                rm.notifications.push(move pending_notif)
+                st.ktm_rms.insert(rm_id, move rm)
+                for req in move bad {
+                    complete_async_error(req, STATUS_BUFFER_TOO_SMALL_U64, needed, has_iocp, port, key)
+                }
+                DevStor2Host.ktm_notify_waiters()
+                return
+            }
+            .Some(cand) => {
+                st.ktm_rms.insert(rm_id, move rm)
+                for req in move bad {
+                    complete_async_error(req, STATUS_BUFFER_TOO_SMALL_U64, needed, has_iocp, port, key)
+                }
+                if complete_async_request(cand, pending_notif, has_iocp, port, key) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+pub fn ktm_dispatch_all(
+    mut st: DevStor2State,
+    move list: Vec<KtmDispatchItem>,
+    signal_tx: bool,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if signal_tx {
+        DevStor2Host.ktm_notify_waiters()
+    }
+    for item in move list {
+        ktm_rm_enqueue_notification(mut st, item.rm_obj_id, move item.notif)
+    }
+}
+
+pub fn ktm_rm_get_notification_sync(
+    mut st: DevStor2State,
+    rm_id: u32,
+    notif_buf: u64,
+    notif_len: u32,
+    timeout_ms: u32,
+    return_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let waited = false
+    while true {
+        let .Some(rm) = st.ktm_rms.remove(rm_id) else { return ERROR_INVALID_HANDLE }
+        if rm.notifications.len() > 0u64 {
+            let needed = TRANSACTION_NOTIFICATION_SIZE + rm.notifications[0u64].argument.len()
+            if notif_len.to_u64() < needed {
+                st.ktm_rms.insert(rm_id, move rm)
+                if return_len != 0u64 {
+                    let _ = guest_wr_u32(return_len, needed.to_u32())
+                }
+                return ERROR_INSUFFICIENT_BUFFER
+            }
+            let (popped, rest) = pop_front_notif(move rm.notifications)
+            rm.notifications = move rest
+            st.ktm_rms.insert(rm_id, move rm)
+            if popped is .Some(item) {
+                let written = write_notification_unaligned(notif_buf, item)
+                if return_len != 0u64 {
+                    let _ = guest_wr_u32(return_len, written.to_u32())
+                }
+            }
+            return ERROR_SUCCESS
+        }
+        st.ktm_rms.insert(rm_id, move rm)
+        if timeout_ms == 0u32 || waited {
+            return WAIT_TIMEOUT
+        }
+        let wrc = DevStor2Host.ktm_wait_object(KTM_KIND_RM, rm_id, timeout_ms)
+        if wrc != ERROR_SUCCESS { return wrc }
+        waited = true
+    }
+    WAIT_TIMEOUT
+}
+
+pub fn ktm_rm_get_notification_async(
+    mut st: DevStor2State,
+    rm_handle: u64,
+    rm_id: u32,
+    notif_buf: u64,
+    buf_len: u32,
+    return_len: u64,
+    overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    ktm_ensure_cancel_hook(mut st)
+    let min_hdr = TRANSACTION_NOTIFICATION_SIZE.to_u32()
+    if buf_len < min_hdr {
+        if return_len != 0u64 && host_accessible(return_len, 4u64, true) {
+            let _ = guest_wr_u32(return_len, min_hdr)
+        }
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !host_accessible(notif_buf, buf_len.to_u64(), true)
+        || !host_accessible(overlapped, OVERLAPPED_SIZE, true)
+        || (return_len != 0u64 && !host_accessible(return_len, 4u64, true))
+    {
+        return ERROR_NOACCESS
+    }
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return ERROR_INVALID_HANDLE }
+    let tid = DevStor2Host.current_thread_id()
+    let has_iocp = rm.has_iocp
+    let port = rm.iocp_port
+    let key = rm.iocp_key
+    if rm.notifications.len() > 0u64 {
+        let needed = TRANSACTION_NOTIFICATION_SIZE + rm.notifications[0u64].argument.len()
+        if buf_len.to_u64() < needed {
+            st.ktm_rms.insert(rm_id, move rm)
+            if return_len != 0u64 {
+                let _ = guest_wr_u32(return_len, needed.to_u32())
+            }
+            return ERROR_INSUFFICIENT_BUFFER
+        }
+        let (popped, rest) = pop_front_notif(move rm.notifications)
+        rm.notifications = move rest
+        st.ktm_rms.insert(rm_id, move rm)
+        let .Some(item) = popped else { return ERROR_IO_PENDING }
+        let req = PendingAsyncNotification {
+            handle: rm_handle, tid, notif_buf, buf_len, return_len, overlapped,
+        }
+        if complete_async_request(req, item, has_iocp, port, key) {
+            return ERROR_SUCCESS
+        }
+        if st.ktm_rms.remove(rm_id) is .Some(rm2) {
+            rm2.notifications = push_front_notif(move item, move rm2.notifications)
+            st.ktm_rms.insert(rm_id, move rm2)
+        }
+        return ERROR_NOACCESS
+    }
+    let _ = guest_wr_u64(overlapped + 0x08u64, 0u64)
+    port_guest_mem.fence(.Release)
+    let _ = guest_wr_u64(overlapped + 0x00u64, STATUS_PENDING_U64)
+    let raw_ev = guest_rd_u64(overlapped + 0x18u64) ?? 0u64
+    let ev_handle = raw_ev & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    if !is_invalid_handle(ev_handle) {
+        let _ = DevStor2Host.reset_event(ev_handle)
+    }
+    rm.pending_async.push(PendingAsyncNotification {
+        handle: rm_handle, tid, notif_buf, buf_len, return_len, overlapped,
+    })
+    st.ktm_rms.insert(rm_id, move rm)
+    ERROR_IO_PENDING
+}
+
+pub fn ktm_rm_recover(
+    mut st: DevStor2State,
+    rm_id: u32,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let .Some(rm) = st.ktm_rms.remove(rm_id) else { return }
+    rm.recovered = true
+    let tm_id = rm.tm_obj_id
+    let live_ens: Vec<u32> = []
+    let dead_guids: Vec<port_bytes.Guid> = []
+    for g in rm.enlistments.keys_view() {
+        if rm.enlistments.lookup(g) is .Some(eid) {
+            if st.ktm_ens.contains(eid) { live_ens.push(eid) } else { dead_guids.push(g) }
+        }
+    }
+    for g in dead_guids {
+        let _ = rm.enlistments.remove(g)
+    }
+    st.ktm_rms.insert(rm_id, move rm)
+
+    let to_recover: Vec<(port_bytes.Guid, port_bytes.Guid)> = []
+    for eid in live_ens {
+        if st.ktm_ens.get_view(eid) is .Some(en) {
+            if st.ktm_txs.get_view(en.tx_obj_id) is .Some(tx) {
+                for i in 0u64..tx.enlistments.len() {
+                    let e = tx.enlistments[i]
+                    if e.id == en.id && (e.vote is .Prepared | .CommitSent | .RollbackSent) {
+                        to_recover.push((en.id, tx.uow))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for pair in to_recover {
+        let clk = ktm_tm_advance_clock(mut st, tm_id, .None)
+        let arg = std.bytes.Bytes.with_capacity(32u64)
+        let b0 = pair.0.to_le_bytes()
+        let b1 = pair.1.to_le_bytes()
+        arg.push_bytes(b0)
+        arg.push_bytes(b1)
+        ktm_rm_enqueue_notification(
+            mut st,
+            rm_id,
+            KtmNotification {
+                key: 0u64
+                kind: TRANSACTION_NOTIFY_RECOVER
+                clock: clk
+                argument: std.bytes.Bytes.into_vec(move arg)
+            },
+        )
+    }
+    let last_clk = ktm_tm_advance_clock(mut st, tm_id, .None)
+    ktm_rm_enqueue_notification(
+        mut st,
+        rm_id,
+        KtmNotification {
+            key: 0u64
+            kind: TRANSACTION_NOTIFY_LAST_RECOVER
+            clock: last_clk
+            argument: []
+        },
+    )
+}

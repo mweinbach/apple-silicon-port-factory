@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/fltlib.rs and NT device path helpers
+// in crates/win32-rt/src/path.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/fltlib/fltlib.c and dlls/ntdll/path.c:
+// Copyright 2002-2004 Alexandre Julliard, 2003 Eric Pouech
+// Copyright 2009 Detlef Riekenberg
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `fltlib.dll`: Windows File System Filter Manager user-mode library (29 `real` exports).
+namespace win32_t3_dev_stor_2
+
+priv const FLTLIB_MAX_STR: u64 = 1024u64
+
+// ---------------------------------------------------------------------------
+// NT device path -> Win32 drive path helper (from crates/win32-rt/src/path.rs)
+// ---------------------------------------------------------------------------
+
+priv fn drive_for_volume(vol: u32) -> Option<u8> {
+    if vol == 1u32 { return .Some('C') }
+    if vol == 2u32 { return .Some('Z') }
+    if vol >= 3u32 && vol <= 28u32 {
+        return .Some((0x41u32 + (vol - 3u32)).to_u8())
+    }
+    .None
+}
+
+priv fn starts_with_icase(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    std.text.eq_ignore_ascii_case(s[0u64..prefix.len()], prefix)
+}
+
+priv fn strip_prefix_icase(s: str, prefix: str) -> Option<str> {
+    if !starts_with_icase(s, prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn dos_namespace_body(name: str) -> Option<str> {
+    if !name.starts_with("\\") { return .None }
+    if strip_prefix_icase(name, "\\DosDevices\\") is .Some(rest) {
+        return .Some(move rest)
+    }
+    if name.starts_with("\\\\?\\") || name.starts_with("\\\\.\\") || name.starts_with("\\??\\") {
+        return .Some(name[4u64..name.len()].clone())
+    }
+    .None
+}
+
+priv fn volume_guid_body(name: str) -> Option<str> {
+    let .Some(body) = dos_namespace_body(name) else { return .None }
+    if starts_with_icase(body, "Volume{") {
+        .Some(move body)
+    } else {
+        .None
+    }
+}
+
+priv fn match_unc_prefix(s: str, prefix: str) -> Option<str> {
+    let .Some(tail) = strip_prefix_icase(s, prefix) else { return .None }
+    if tail.is_empty() { return .Some("") }
+    if tail.starts_with("\\") {
+        return .Some(tail[1u64..tail.len()].clone())
+    }
+    .None
+}
+
+priv fn unc_body(name: str) -> Option<str> {
+    if !name.starts_with("\\") { return .None }
+    if name.starts_with("\\\\") {
+        let body = name[2u64..name.len()]
+        let sep = (try body.find("\\")).ok() ?? body.len()
+        let first = body[0u64..sep]
+        if first != "." && first != "?" {
+            return .Some(body.clone())
+        }
+    }
+    if dos_namespace_body(name) is .Some(body) {
+        if match_unc_prefix(body, "UNC") is .Some(r) { return .Some(move r) }
+        if match_unc_prefix(body, "GLOBALROOT\\Device\\Mup") is .Some(r) { return .Some(move r) }
+        return match_unc_prefix(body, "GLOBALROOT\\Device\\LanmanRedirector")
+    }
+    if match_unc_prefix(name, "\\Device\\Mup") is .Some(r) { return .Some(move r) }
+    match_unc_prefix(name, "\\Device\\LanmanRedirector")
+}
+
+priv fn bad_unc_comp(comp: str) -> bool {
+    comp.is_empty() || comp == "." || comp == ".." || comp == "?" || comp.contains(":")
+}
+
+priv fn format_unc_body(body: str) -> Option<str> {
+    let .Some(sep) = (try body.find("\\")).ok() else { return .None }
+    let server = body[0u64..sep]
+    let pos = sep + 1u64
+    while pos < body.len() && body.byte(pos) == '\\' {
+        pos += 1u64
+    }
+    let rest = body[pos..body.len()]
+    let share_end = (try rest.find("\\")).ok() ?? rest.len()
+    let share = rest[0u64..share_end]
+    let tail = rest[share_end..rest.len()]
+    if bad_unc_comp(server) || bad_unc_comp(share) { return .None }
+    let out: str = "\\\\"
+    out.push(server)
+    out.push("\\")
+    out.push(share)
+    out.push(tail)
+    .Some(move out)
+}
+
+pub fn nt_device_path_to_win32(nt: str) -> Option<str> {
+    let s = nt.replace("/", "\\")
+    if volume_guid_body(s) is .Some(vol) {
+        let out: str = "\\\\?\\"
+        out.push(vol)
+        return .Some(move out)
+    }
+    if unc_body(s) is .Some(body) {
+        return match format_unc_body(body) {
+            .Some(u) => .Some(move u)
+            .None => .Some(move s)
+        }
+    }
+    let body = if starts_with_icase(s, "\\\\?\\GLOBALROOT\\")
+        || starts_with_icase(s, "\\\\.\\GLOBALROOT\\")
+        || starts_with_icase(s, "\\??\\GLOBALROOT\\")
+    {
+        s[14u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let .Some(after) = strip_prefix_icase(body, "\\Device\\HarddiskVolume") else {
+        return .None
+    }
+    let dlen = 0u64
+    while dlen < after.len() && is_ascii_digit(after.byte(dlen)) {
+        dlen += 1u64
+    }
+    if dlen == 0u64 { return .None }
+    let .Some(vol_u64) = (try std.num.parse_u64(after[0u64..dlen])).ok() else { return .None }
+    if vol_u64 > std.u32.MAX.to_u64() { return .None }
+    let .Some(drive_b) = drive_for_volume(vol_u64.to_u32()) else { return .None }
+    let rest = after[dlen..after.len()]
+    let buf = std.bytes.Bytes.with_capacity(rest.len() + 3u64)
+    buf.push_byte(drive_b)
+    buf.push_byte(':')
+    if rest.is_empty() {
+        buf.push_byte('\\')
+    } else if rest.starts_with("\\") {
+        buf.push_str(rest)
+    } else {
+        return .None
+    }
+    (try buf.to_str()).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Exported `fltlib.dll` handlers (29)
+// ---------------------------------------------------------------------------
+
+priv fn filter_connect_communication_port(
+    lp_port_name: u64,
+    h_port: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_port == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u64(h_port, INVALID_HANDLE_VALUE)
+    let .Some(name) = read_wide_z_opt(lp_port_name, FLTLIB_MAX_STR) else { return E_INVALIDARG }
+    if name.is_empty() { return E_INVALIDARG }
+    hresult_from_win32(ERROR_FILE_NOT_FOUND)
+}
+
+priv fn filter_invalid_handle_with_bytes(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bytes_ret != 0u64 {
+        let _ = guest_wr_u32(bytes_ret, 0u32)
+    }
+    hresult_from_win32(ERROR_INVALID_HANDLE)
+}
+
+priv fn filter_find_first_empty(
+    bytes_ret: u64,
+    find_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bytes_ret != 0u64 {
+        let _ = guest_wr_u32(bytes_ret, 0u32)
+    }
+    if find_handle != 0u64 {
+        let _ = guest_wr_u64(find_handle, INVALID_HANDLE_VALUE)
+    }
+    hresult_from_win32(ERROR_NO_MORE_ITEMS)
+}
+
+priv fn filter_find_next_empty(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bytes_ret != 0u64 {
+        let _ = guest_wr_u32(bytes_ret, 0u32)
+    }
+    hresult_from_win32(ERROR_NO_MORE_ITEMS)
+}
+
+priv fn filter_get_dos_name(
+    volume_name: u64,
+    dos_name: u64,
+    dos_name_buffer_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(vol) = read_wide_z_opt(volume_name, FLTLIB_MAX_STR) else { return E_INVALIDARG }
+    if dos_name == 0u64 || dos_name_buffer_size == 0u32 { return E_INVALIDARG }
+    let resolved = match nt_device_path_to_win32(vol) {
+        .Some(r) => move r
+        .None => {
+            if vol.len() >= 2u64 && is_ascii_alpha(vol.byte(0u64)) && vol.byte(1u64) == ':' {
+                vol[0u64..2u64].clone()
+            } else {
+                "C:"
+            }
+        }
+    }
+    let end = resolved.len()
+    while end > 0u64 && resolved.byte(end - 1u64) == '\\' {
+        end -= 1u64
+    }
+    let trimmed = resolved[0u64..end]
+    let needed = win32_rt_base.utf16_code_unit_len(trimmed) + 1u64
+    if dos_name_buffer_size.to_u64() < needed {
+        return hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    write_wide_z(dos_name, dos_name_buffer_size.to_u64(), trimmed)
+    S_OK
+}
+
+priv fn filter_create(filter_name: u64, h_filter: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_filter != 0u64 {
+        let _ = guest_wr_u64(h_filter, INVALID_HANDLE_VALUE)
+    }
+    if filter_name == 0u64 || h_filter == 0u64 { return E_INVALIDARG }
+    hresult_from_win32(ERROR_FILE_NOT_FOUND)
+}
+
+priv fn filter_instance_create(h_instance: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_instance != 0u64 {
+        let _ = guest_wr_u64(h_instance, INVALID_HANDLE_VALUE)
+    }
+    hresult_from_win32(ERROR_FILE_NOT_FOUND)
+}
+
+pub fn dispatch_fltlib(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let hr: i32 = match local_id {
+        // 0: FilterAttach, 1: FilterAttachAtAltitude, 5: FilterDetach
+        0u64 | 1u64 | 5u64 => hresult_from_win32(ERROR_NOT_SUPPORTED)
+        // 2: FilterClose, 6: FilterFindClose, 12: FilterInstanceClose,
+        // 14: FilterInstanceFindClose, 22: FilterVolumeClose,
+        // 23: FilterVolumeFindClose, 26: FilterVolumeInstanceFindClose
+        2u64 | 6u64 | 12u64 | 14u64 | 22u64 | 23u64 | 26u64 => S_OK
+        // 3: FilterConnectCommunicationPort(name, opts, ctx, ctx_sz, sa, h_port)
+        3u64 => filter_connect_communication_port(a.rcx, a.arg(5u64))
+        // 4: FilterCreate(name, h_filter)
+        4u64 => filter_create(a.rcx, a.rdx)
+        // 7: FilterFindFirst(cls, buf, sz, bytes_ret, find_handle)
+        7u64 => filter_find_first_empty(a.r9, a.arg(4u64))
+        // 8: FilterFindNext, 16: FilterInstanceFindNext,
+        // 25: FilterVolumeFindNext, 28: FilterVolumeInstanceFindNext
+        8u64 | 16u64 | 25u64 | 28u64 => filter_find_next_empty(a.arg(4u64))
+        // 9: FilterGetDosName(vol, dos, dos_sz)
+        9u64 => filter_get_dos_name(a.rcx, a.rdx, low_u32(a.r8))
+        // 10: FilterGetInformation, 17: FilterInstanceGetInformation
+        10u64 | 17u64 => filter_invalid_handle_with_bytes(a.arg(4u64))
+        // 11: FilterGetMessage, 19: FilterReplyMessage
+        11u64 | 19u64 => hresult_from_win32(ERROR_INVALID_HANDLE)
+        // 13: FilterInstanceCreate(filter, vol, inst, h_instance)
+        13u64 => filter_instance_create(a.r9)
+        // 15: FilterInstanceFindFirst, 27: FilterVolumeInstanceFindFirst
+        15u64 | 27u64 => filter_find_first_empty(a.arg(4u64), a.arg(5u64))
+        // 18: FilterLoad(name)
+        18u64 => {
+            if a.rcx == 0u64 { hresult_from_win32(ERROR_INVALID_PARAMETER) }
+            else { hresult_from_win32(ERROR_NOT_SUPPORTED) }
+        }
+        // 20: FilterSendMessage(port, in, in_sz, out, out_sz, bytes_ret)
+        20u64 => filter_invalid_handle_with_bytes(a.arg(5u64))
+        // 21: FilterUnload(name)
+        21u64 => {
+            if a.rcx == 0u64 { hresult_from_win32(ERROR_INVALID_PARAMETER) }
+            else { S_OK }
+        }
+        // 24: FilterVolumeFindFirst(cls, buf, sz, bytes_ret, find_handle)
+        24u64 => filter_find_first_empty(a.r9, a.arg(4u64))
+        _ => E_NOTIMPL
+    }
+    hr_to_rax(hr)
+}
