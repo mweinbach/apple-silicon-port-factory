@@ -2071,3 +2071,325 @@ test "live metal4 v4 mesh pipeline compute/graphics create_v4 and m41 metalfx of
         assert (try metal_core.m41.set_temporal_scaler_offsets(port_metal4.TemporalScaler.null(), z)) is .Err(.InvalidArgument { .. })
     }
 }
+
+priv struct StageWarmBypassState {
+    dev: port_metal4.Device
+    cache: metal_core.pipeline.PipelineCache
+    done: std.sync.Semaphore
+    cs_ok: Atomic<u64>
+    cs_arc: Atomic<u64>
+    cs_stage_miss: Atomic<u64>
+    gfx_ok: Atomic<u64>
+    gfx_arc: Atomic<u64>
+    gfx_stage_miss: Atomic<u64>
+}
+
+priv fn stage_warm_bypass_worker(
+    move st: std.sync.Shared<StageWarmBypassState>,
+    move sc: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let (dev, cache) = std.sync.Shared.with(st) { s => (s.dev, s.cache) }
+    let cs_desc = ComputePipelineDesc {
+        shader: .Msl {
+            source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void swb_cs(device uint *o [[buffer(0)]]) { o[0] = 42u; }\n"
+            entry: "swb_cs"
+        }
+        threadgroup_size: .Some([32u32, 1u32, 1u32])
+        pin_threadgroup_size: true
+        label: "swb-cs"
+    }
+    if (try ComputePipeline.create_with_disk_cache(dev, cache, sc, cs_desc)) is .Ok((p, bs)) {
+        p.close()
+        std.sync.Shared.with(st) { s =>
+            s.cs_ok.store(1u64, .Release)
+            if bs.archive_hit { s.cs_arc.store(1u64, .Release) }
+            s.cs_stage_miss.store(bs.stage_misses.to_u64(), .Release)
+        }
+    }
+    let gfx_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 swb_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 swb_fs() { return float4(0, 1, 0, 1); }\n"
+    let gfx_desc = GraphicsPipelineDesc {
+        vs: .Msl { source: gfx_msl.clone(), entry: "swb_vs" }
+        ps: .Some(.Msl { source: gfx_msl, entry: "swb_fs" })
+        rtv_formats: [28u32]
+        label: "swb-gfx"
+    }
+    if (try GraphicsPipeline.create_with_disk_cache(dev, cache, sc, .None, gfx_desc)) is .Ok((p, bs)) {
+        p.close()
+        std.sync.Shared.with(st) { s =>
+            s.gfx_ok.store(1u64, .Release)
+            if bs.archive_hit { s.gfx_arc.store(1u64, .Release) }
+            s.gfx_stage_miss.store(bs.stage_misses.to_u64(), .Release)
+        }
+    }
+    std.sync.Shared.with(st) { s => s.done.release(1) }
+    std.sync.Shared.release_mutex(move sc)
+    std.sync.Shared.release(move st)
+}
+
+priv struct LowerWaitState {
+    dev: port_metal4.Device
+    compiler: port_metal4.Compiler
+    is_gfx: bool
+    started: std.sync.Semaphore
+    ok: Atomic<u64>
+    hits: Atomic<u64>
+    lower_ns: Atomic<u64>
+    wall_ns: Atomic<u64>
+}
+
+priv fn lower_wait_follower_worker(
+    move st: std.sync.Shared<LowerWaitState>,
+    move sc: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) needs { port_metal4.Metal4Ffi } {
+    let (dev, compiler, is_gfx) = std.sync.Shared.with(st) { s => (s.dev, s.compiler, s.is_gfx) }
+    let t0 = std.sync.wait_clock_ns()
+    std.sync.Shared.with(st) { s => s.started.release(1) }
+    if !is_gfx {
+        let desc = ComputePipelineDesc {
+            shader: .Msl {
+                source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void lwf_cs(device uint *o [[buffer(0)]]) { o[0] = 9u; }\n"
+                entry: "lwf_cs"
+            }
+            label: "lwf-cs"
+        }
+        if (try ComputePipeline.create_v2_cached(
+            dev, compiler, [], port_metal4.PipelineSerializer.null(), sc, desc,
+        )) is .Ok((p, bs)) {
+            let wall = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+            p.close()
+            std.sync.Shared.with(st) { s =>
+                s.ok.store(1u64, .Release)
+                s.hits.store(bs.stage_hits.to_u64(), .Release)
+                s.lower_ns.store(bs.lower_ns, .Release)
+                s.wall_ns.store(wall, .Release)
+            }
+        }
+    } else {
+        let desc = GraphicsPipelineDesc {
+            vs: .Msl {
+                source: "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 lwf_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
+                entry: "lwf_vs"
+            }
+            ps: .None
+            rtv_formats: []
+            dsv_format: 40u32
+            label: "lwf-gfx"
+        }
+        if (try GraphicsPipeline.create_v2_cached(
+            dev, compiler, [], port_metal4.PipelineSerializer.null(), sc, desc,
+        )) is .Ok((p, bs)) {
+            let wall = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+            p.close()
+            std.sync.Shared.with(st) { s =>
+                s.ok.store(1u64, .Release)
+                s.hits.store(bs.stage_hits.to_u64(), .Release)
+                s.lower_ns.store(bs.lower_ns, .Release)
+                s.wall_ns.store(wall, .Release)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move sc)
+    std.sync.Shared.release(move st)
+}
+
+test "warm archive PSO bypasses saturated StageCache CompileLimiter, lower_ns excludes wait, and StageCacheStats" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        // StageCacheStats initialization tracking.
+        set_stage_cache_dirs(.None, .None)
+        assert !stage_cache_is_configured()
+        let sc_stat = StageCache.new()
+        assert !sc_stat.is_initialized()
+        assert !sc_stat.stats().initialized
+        sc_stat.set_stage_cache_dirs(.Some("/tmp/sc-init"), .None)
+        assert sc_stat.is_initialized()
+        assert sc_stat.stats().initialized
+        set_stage_cache_dirs(.Some("/tmp/sc-global"), .None)
+        assert stage_cache_is_configured()
+        let sc_from_global = StageCache.new()
+        apply_global_stage_cache_config(mut sc_from_global)
+        assert sc_from_global.stats().initialized
+        set_stage_cache_dirs(.None, .None)
+        assert !stage_cache_is_configured()
+
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_warm_bypass_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(std.path.join(tmp.path(), "pso"))
+            max_archives: 16u64
+            flush_on_drop: false
+        }
+        let c1 = try { metal_core.pipeline.PipelineCache.open_with_options(dev, cfg, .None, 4u64, 0u64)? } catch {
+            e => fail err_from_core(e)
+        }
+        let sc1 = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc1)
+
+        let cs_desc = ComputePipelineDesc {
+            shader: .Msl {
+                source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void swb_cs(device uint *o [[buffer(0)]]) { o[0] = 42u; }\n"
+                entry: "swb_cs"
+            }
+            threadgroup_size: .Some([32u32, 1u32, 1u32])
+            pin_threadgroup_size: true
+            label: "swb-cs"
+        }
+        let (p1, _) = ComputePipeline.create_with_disk_cache(dev, c1, sc1, cs_desc)?
+        p1.close()
+        let gfx_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 swb_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 swb_fs() { return float4(0, 1, 0, 1); }\n"
+        let gfx_desc = GraphicsPipelineDesc {
+            vs: .Msl { source: gfx_msl.clone(), entry: "swb_vs" }
+            ps: .Some(.Msl { source: gfx_msl, entry: "swb_fs" })
+            rtv_formats: [28u32]
+            label: "swb-gfx"
+        }
+        let (g1, _) = GraphicsPipeline.create_with_disk_cache(dev, c1, sc1, .None, gfx_desc)?
+        g1.close()
+        let _ = try { c1.flush()? } catch { e => fail err_from_core(e) }
+        c1.close()
+
+        // Reopen into `c2` with a brand-new empty `StageCache` (`sc2`, concurrency = 1).
+        // Saturate `sc2`'s sole `CompileLimiter` permit and verify warm compute + graphics
+        // PSOs compile their MSL libraries and hit the archive without queueing behind it.
+        let c2 = try { metal_core.pipeline.PipelineCache.open_with_options(dev, cfg, .None, 4u64, 0u64)? } catch {
+            e => fail err_from_core(e)
+        }
+        let sc2_init = StageCache.new()
+        sc2_init.set_compile_concurrency(1u64)
+        let sc2 = std.sync.Shared.new_mutex(move sc2_init)
+        defer close_stage_cache_box(move sc2)
+        let .Some(coord) = get_stage_coord(sc2) else {
+            assert false
+            c2.close()
+            return
+        }
+        let took = std.sync.Shared.with(coord) { sc => sc.limiter.try_acquire() }
+        assert took
+        assert !std.sync.Shared.with(coord) { sc => sc.limiter.try_acquire() }
+
+        let wb = std.sync.Shared.new(StageWarmBypassState {
+            dev
+            cache: c2
+            done: std.sync.Semaphore.new(0)
+            cs_ok: Atomic.new(0u64)
+            cs_arc: Atomic.new(0u64)
+            cs_stage_miss: Atomic.new(0u64)
+            gfx_ok: Atomic.new(0u64)
+            gfx_arc: Atomic.new(0u64)
+            gfx_stage_miss: Atomic.new(0u64)
+        })
+        let finished = false
+        scope {
+            let w = fork {
+                let s = wb.share()
+                let sc_ref = sc2.share()
+                stage_warm_bypass_worker(move s, move sc_ref)
+            }
+            finished = std.sync.Shared.with(wb) { s =>
+                s.done.acquire_timeout(1, std.time.nanos(5_000_000_000u64))
+            }
+            std.sync.Shared.with(coord) { sc => sc.limiter.release() }
+            w.join_ok()
+        }
+        std.sync.Shared.release(move coord)
+        let (cs_ok, cs_arc, cs_sm, gfx_ok, gfx_arc, gfx_sm) = std.sync.Shared.with(wb) { s =>
+            (
+                s.cs_ok.load(.Acquire),
+                s.cs_arc.load(.Acquire),
+                s.cs_stage_miss.load(.Acquire),
+                s.gfx_ok.load(.Acquire),
+                s.gfx_arc.load(.Acquire),
+                s.gfx_stage_miss.load(.Acquire),
+            )
+        }
+        std.sync.Shared.release(move wb)
+        assert finished
+        assert cs_ok == 1u64 && cs_arc == 1u64 && cs_sm == 1u64
+        assert gfx_ok == 1u64 && gfx_arc == 1u64 && gfx_sm == 2u64
+        c2.close()
+
+        // Follower waiting on `begin_stage_claim` (`InFlightTable.wait`) must NOT attribute
+        // that wait duration to `PsoBuildStats.lower_ns` (both compute and graphics).
+        let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(compiler.handle())
+        let sc3 = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc3)
+        let zero_h = shader_types.Hash128.zero()
+        let copts = ShaderCompileOptions {}
+
+        let cs_src: ShaderSource = .Msl {
+            source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void lwf_cs(device uint *o [[buffer(0)]]) { o[0] = 9u; }\n"
+            entry: "lwf_cs"
+        }
+        let cs_lopts = shader_types.CompileOptions.default()
+        let cs_key = compute_stage_key(cs_src, .Compute, .Absent, zero_h, cs_lopts, copts)
+        let cs_claim = begin_stage_claim(sc3, cs_key)
+        assert cs_claim is .Leader
+        let cs_lib = compile_msl_library(compiler, "lwf-cs", "#include <metal_stdlib>\nusing namespace metal;\nkernel void lwf_cs(device uint *o [[buffer(0)]]) { o[0] = 9u; }\n", copts.lang_version, copts.math_mode, copts.round_to_zero)?
+        let cs_stage = CompiledStage { lib: cs_lib, entry: "lwf_cs", reflection: .None, dxbc_translation: .None, dxbc_decl_threadgroup: .None }
+
+        let lwf_cs = std.sync.Shared.new(LowerWaitState {
+            dev, compiler, is_gfx: false, started: std.sync.Semaphore.new(0)
+            ok: Atomic.new(0u64), hits: Atomic.new(0u64), lower_ns: Atomic.new(0u64), wall_ns: Atomic.new(0u64)
+        })
+        scope {
+            let w = fork {
+                let s = lwf_cs.share()
+                let sc_ref = sc3.share()
+                lower_wait_follower_worker(move s, move sc_ref)
+            }
+            std.sync.Shared.with(lwf_cs) { s => s.started.acquire(1) }
+            let nap = std.sync.Semaphore.new(0)
+            let _ = nap.acquire_timeout(1, std.time.nanos(120_000_000u64))
+            insert_stage_cache(sc3, cs_key, cs_stage)
+            port_metal4.release(cs_stage.lib.handle())
+            release_stage_claim(sc3, .Some(cs_key))
+            w.join_ok()
+        }
+        let (fcs_ok, fcs_hits, fcs_lo, fcs_wall) = std.sync.Shared.with(lwf_cs) { s =>
+            (s.ok.load(.Acquire), s.hits.load(.Acquire), s.lower_ns.load(.Acquire), s.wall_ns.load(.Acquire))
+        }
+        std.sync.Shared.release(move lwf_cs)
+        assert fcs_ok == 1u64 && fcs_hits == 1u64
+        assert fcs_wall >= 80_000_000u64
+        assert fcs_lo == 0u64
+
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 lwf_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
+        let vs_src: ShaderSource = .Msl { source: vs_msl.clone(), entry: "lwf_vs" }
+        let g_desc_tmp = GraphicsPipelineDesc { vs: vs_src.clone(), ps: .None, rtv_formats: [], dsv_format: 40u32 }
+        let vs_lopts = make_vs_lower_opts(g_desc_tmp)
+        let vs_key = compute_stage_key(vs_src, .Vertex, .Absent, zero_h, vs_lopts, copts)
+        let vs_claim = begin_stage_claim(sc3, vs_key)
+        assert vs_claim is .Leader
+        let vs_lib = compile_msl_library(compiler, "lwf-vs", vs_msl, copts.lang_version, copts.math_mode, copts.round_to_zero)?
+        let vs_stage = CompiledStage { lib: vs_lib, entry: "lwf_vs", reflection: .None, dxbc_translation: .None, dxbc_decl_threadgroup: .None }
+
+        let lwf_gfx = std.sync.Shared.new(LowerWaitState {
+            dev, compiler, is_gfx: true, started: std.sync.Semaphore.new(0)
+            ok: Atomic.new(0u64), hits: Atomic.new(0u64), lower_ns: Atomic.new(0u64), wall_ns: Atomic.new(0u64)
+        })
+        scope {
+            let w = fork {
+                let s = lwf_gfx.share()
+                let sc_ref = sc3.share()
+                lower_wait_follower_worker(move s, move sc_ref)
+            }
+            std.sync.Shared.with(lwf_gfx) { s => s.started.acquire(1) }
+            let nap = std.sync.Semaphore.new(0)
+            let _ = nap.acquire_timeout(1, std.time.nanos(120_000_000u64))
+            insert_stage_cache(sc3, vs_key, vs_stage)
+            port_metal4.release(vs_stage.lib.handle())
+            release_stage_claim(sc3, .Some(vs_key))
+            w.join_ok()
+        }
+        let (fg_ok, fg_hits, fg_lo, fg_wall) = std.sync.Shared.with(lwf_gfx) { s =>
+            (s.ok.load(.Acquire), s.hits.load(.Acquire), s.lower_ns.load(.Acquire), s.wall_ns.load(.Acquire))
+        }
+        std.sync.Shared.release(move lwf_gfx)
+        assert fg_ok == 1u64 && fg_hits == 1u64
+        assert fg_wall >= 80_000_000u64
+        assert fg_lo == 0u64
+    }
+}

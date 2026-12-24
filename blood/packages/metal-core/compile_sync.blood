@@ -116,6 +116,24 @@ pub fn CompileLimiter.peak_active(l: CompileLimiter) -> u64 {
     l.peak_val.load(.Acquire)
 }
 
+/// Attempt to acquire one compile permit without blocking.
+/// Returns `true` when acquired (caller must pair with `release`), `false` when saturated.
+pub fn CompileLimiter.try_acquire(l: CompileLimiter) -> bool {
+    l.gate.acquire(1)
+    let lim = l.limit_val.load(.Acquire)
+    let cur = l.active_val.load(.Acquire)
+    if lim == 0u64 || cur < lim {
+        let next = cur + 1u64
+        l.active_val.store(next, .Release)
+        let _ = metal_core.atomic_fetch_max_u64(l.peak_val, next)
+        l.gate.release(1)
+        true
+    } else {
+        l.gate.release(1)
+        false
+    }
+}
+
 /// Block until a compile permit is available, then acquire it.
 pub fn CompileLimiter.acquire(l: CompileLimiter) {
     loop {

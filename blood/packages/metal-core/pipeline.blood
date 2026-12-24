@@ -127,7 +127,7 @@ pub fn CompactionStats.triggered(s: CompactionStats) -> bool {
 pub enum FlushStepOutcome {
     /// No dirty compiles, queued compiler-reset serializers, or pending staged flush.
     Idle
-    /// Another worker currently holds the cache flush lock.
+    /// Another worker currently holds the cache flush lock or compile lock.
     Busy
     /// Deferred because the cache is in compacting mode (final `flush()` publishes and compacts).
     DeferredCompacting
@@ -723,6 +723,22 @@ priv fn core_has_indexed_key(core: PipelineCacheCore, needle: pso_manifest.Expec
     Shared.with_mutex(core.meta) { mut m => m.key_to_archive.contains(needle) }
 }
 
+priv fn core_has_memory_key(core: PipelineCacheCore, key: shader_types.Hash128, is_compute: bool) -> bool {
+    Shared.with_mutex(core.meta) { mut m =>
+        if is_compute { m.compute_mem.contains(key) } else { m.render_mem.contains(key) }
+    }
+}
+
+priv fn core_is_warm_key(core: PipelineCacheCore, key: shader_types.Hash128, is_compute: bool) -> bool {
+    Shared.with_mutex(core.meta) { mut m =>
+        if is_compute {
+            m.compute_mem.contains(key) || m.key_to_archive.contains(.Compute { key: key })
+        } else {
+            m.render_mem.contains(key) || m.key_to_archive.contains(.Render { key: key })
+        }
+    }
+}
+
 priv fn core_is_prewarmed(core: PipelineCacheCore, digest: shader_types.Hash128) -> bool {
     Shared.with_mutex(core.meta) { mut m => m.prewarmed.contains(digest) }
 }
@@ -1171,6 +1187,13 @@ pub fn PipelineCache.compile_concurrency(c: PipelineCache) -> u64 {
     Shared.with(s) { core => core.compile_limiter.limit() }
 }
 
+/// Number of cold `CompileLimiter` permits currently held on `c`.
+pub fn PipelineCache.compile_limiter_active(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core.compile_limiter.active() }
+}
+
 /// Set the periodic/mid-frame flush compile-count threshold (`0` = disabled).
 pub fn PipelineCache.set_flush_threshold(c: PipelineCache, threshold: u64) {
     let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return }
@@ -1425,6 +1448,38 @@ pub fn PipelineCache.has_indexed_render_key(c: PipelineCache, key: shader_types.
     has_indexed_key(c, .Render { key: key })
 }
 
+/// True when `key` is already resident in `c`'s in-memory compute PSO cache.
+pub fn PipelineCache.has_memory_compute_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core_has_memory_key(core, key, true) }
+}
+
+/// True when `key` is already resident in `c`'s in-memory render PSO cache.
+pub fn PipelineCache.has_memory_render_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core_has_memory_key(core, key, false) }
+}
+
+/// True when `key` is already in `c`'s in-memory compute cache or indexed in a loaded
+/// `M4IX` `MTL4Archive` (so callers can bypass cold `CompileLimiter` throttling).
+/// Does not match unindexed legacy archives so cold misses remain bounded.
+pub fn PipelineCache.is_warm_compute_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core_is_warm_key(core, key, true) }
+}
+
+/// True when `key` is already in `c`'s in-memory render cache or indexed in a loaded
+/// `M4IX` `MTL4Archive` (so callers can bypass cold `CompileLimiter` throttling).
+/// Does not match unindexed legacy archives so cold misses remain bounded.
+pub fn PipelineCache.is_warm_render_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core_is_warm_key(core, key, false) }
+}
+
 pub fn PipelineCache.is_manifest_prewarmed(c: PipelineCache, digest: shader_types.Hash128) -> bool {
     if digest.is_zero() { return false }
     let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else { return false }
@@ -1480,9 +1535,16 @@ priv fn try_compile_library_once(
     math_mode: i32,
     rtz: bool,
 ) -> Result<port_metal4.Library, metal_core.CoreError> needs { port_metal4.Metal4Ffi } {
-    core.compile_lock.read_lock()
-    defer core.compile_lock.read_unlock()
-    let compiler = Shared.with_mutex(core.meta) { mut m => m.compiler.retain() }
+    // Retain `m.compiler` under `core.meta` without holding `compile_lock.read_lock()`:
+    // `library_from_source` does not write to `m.serializer` or `m.serializer_keys`,
+    // and concurrent flushes/resets release the swapped compiler outside `core.meta`.
+    // This prevents slow cold MSL compiles from blocking `flush` / `background_flush_step`.
+    let compiler = Shared.with_mutex(core.meta) { mut m =>
+        if m.compiler.is_null() { port_metal4.Compiler.null() } else { m.compiler.retain() }
+    }
+    if compiler.is_null() {
+        return .Err(.Unavailable { message: "PipelineCache is closed" })
+    }
     defer port_metal4.release(compiler.handle())
     match (try compiler.library_from_source(name, source, lang, math_mode, rtz)) {
         .Ok(lib) => .Ok(lib)
@@ -1670,7 +1732,7 @@ pub fn PipelineCache.library_from_source_with_compile_opts(
     opts: SourceCompileOptions,
 ) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { metal_core.CoreError } {
     let s = lock_cache(c)?
-    defer drop_cache_core(move s)
+    defer drop_cache_core_ffi(move s)
     let lang = metal_core.m41.preferred_runtime_language_version()
     let math_mode = if opts.fast_math { port_metal4.MATH_MODE_FAST } else { port_metal4.MATH_MODE_SAFE }
     let rtz = opts.rtz_fp_conversion && port_metal4.supports_rtz_fp_conversion()
@@ -2493,15 +2555,22 @@ priv struct FlushSnapshot {
     has_unkeyed: bool
 }
 
+priv enum FlushSnapOutcome {
+    Taken(FlushSnapshot)
+    Clean
+    Busy
+}
+
 priv fn flush_incremental_locked(
     core: PipelineCacheCore,
     ddir: str,
     allow_compaction: bool,
     force_reset_compiler: bool,
-) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    nonblocking_compile_lock: bool,
+) -> (Option<str>, bool) needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
     let is_compacting = core.compacting.load(.Acquire) != 0u64
     if is_compacting && !allow_compaction {
-        return .None
+        return (.None, false)
     }
     let export_dir = Shared.with_mutex(core.meta) { mut m => m.export_dir.clone() }
     let last_written: Option<str> = .None
@@ -2554,45 +2623,68 @@ priv fn flush_incremental_locked(
         if force_reset_compiler && !is_compacting {
             let _ = reset_compiler_only_core(core, 0u64)
         }
-        return last_written
+        return (last_written, false)
+    }
+    if nonblocking_compile_lock {
+        if !core.compile_lock.try_write_lock() {
+            return (last_written, true)
+        }
+        core.compile_lock.write_unlock()
     }
     let pool = port_metal4.pool_push()
     defer port_metal4.pool_pop(pool)
     let (new_comp, new_ser) = make_compiler_pair(core.dev, true)?
-    let snap_opt: Option<FlushSnapshot> = {
-        core.compile_lock.write_lock()
-        defer core.compile_lock.write_unlock()
-        Shared.with_mutex(core.meta) { mut m =>
-            if !m.dirty || m.serializer.is_null() {
-                .None
-            } else {
-                let kv = m.serializer_keys.items_view()
-                let keys: Vec<pso_manifest.ExpectedCacheKey> = Vec.with_capacity(kv.len())
-                for i in 0u64..kv.len() {
-                    keys.push(kv[i])
+    let snap_res: FlushSnapOutcome = {
+        let locked = if nonblocking_compile_lock {
+            core.compile_lock.try_write_lock()
+        } else {
+            core.compile_lock.write_lock()
+            true
+        }
+        if !locked {
+            .Busy
+        } else {
+            defer core.compile_lock.write_unlock()
+            Shared.with_mutex(core.meta) { mut m =>
+                if !m.dirty || m.serializer.is_null() {
+                    .Clean
+                } else {
+                    let kv = m.serializer_keys.items_view()
+                    let keys: Vec<pso_manifest.ExpectedCacheKey> = Vec.with_capacity(kv.len())
+                    for i in 0u64..kv.len() {
+                        keys.push(kv[i])
+                    }
+                    let has_unkeyed = m.serializer_has_unkeyed
+                    let old_comp = m.compiler
+                    let old_ser = m.serializer
+                    m.compiler = new_comp
+                    m.serializer = new_ser
+                    let empty_keys: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+                    m.serializer_keys = empty_keys
+                    m.serializer_has_unkeyed = false
+                    m.dirty = false
+                    m.compiles_since_flush = 0
+                    m.compiles_since_reset = 0
+                    .Taken(FlushSnapshot { old_comp, old_ser, keys, has_unkeyed })
                 }
-                let has_unkeyed = m.serializer_has_unkeyed
-                let old_comp = m.compiler
-                let old_ser = m.serializer
-                m.compiler = new_comp
-                m.serializer = new_ser
-                let empty_keys: Set<pso_manifest.ExpectedCacheKey> = Set.new()
-                m.serializer_keys = empty_keys
-                m.serializer_has_unkeyed = false
-                m.dirty = false
-                m.compiles_since_flush = 0
-                m.compiles_since_reset = 0
-                .Some(FlushSnapshot { old_comp, old_ser, keys, has_unkeyed })
             }
         }
     }
-    let .Some(snap) = snap_opt else {
-        port_metal4.release(new_comp.handle())
-        port_metal4.release(new_ser.handle())
-        if force_reset_compiler && !is_compacting {
-            let _ = reset_compiler_only_core(core, 0u64)
+    let snap = match move snap_res {
+        .Taken(s) => move s
+        .Clean => {
+            port_metal4.release(new_comp.handle())
+            port_metal4.release(new_ser.handle())
+            if force_reset_compiler && !is_compacting {
+                let _ = reset_compiler_only_core(core, 0u64)
+            }
+            return (last_written, false)
         }
-        return last_written
+        .Busy => {
+            port_metal4.release(new_comp.handle())
+            port_metal4.release(new_ser.handle())
+            return (last_written, true)
+        }
     }
     defer port_metal4.release(snap.old_comp.handle())
     defer port_metal4.release(snap.old_ser.handle())
@@ -2604,7 +2696,7 @@ priv fn flush_incremental_locked(
         let written = publish_and_record(core, ddir, move pf, export_dir)?
         last_written = .Some(written)
     }
-    last_written
+    (last_written, false)
 }
 
 priv fn flush_incremental_core(
@@ -2620,7 +2712,8 @@ priv fn flush_incremental_core(
     }
     core.flush_lock.acquire(1)
     defer core.flush_lock.release(1)
-    flush_incremental_locked(core, ddir, allow_compaction, force_reset_compiler)?
+    let (written, _) = flush_incremental_locked(core, ddir, allow_compaction, force_reset_compiler, false)?
+    written
 }
 
 /// Flush newly compiled pipelines to a new verified `.mtl4a` archive plus `M4IX` v2 `.idx`
@@ -2670,15 +2763,22 @@ priv fn background_flush_step_core(
         return BackgroundFlushResult { outcome: .Busy, written_path: .None }
     }
     defer core.flush_lock.release(1)
-    match flush_incremental_locked(core, ddir, false, false)? {
+    let (written, compile_busy) = flush_incremental_locked(core, ddir, false, false, true)?
+    match written {
         .Some(p) => BackgroundFlushResult { outcome: .Flushed, written_path: .Some(p) }
-        .None => BackgroundFlushResult { outcome: .Idle, written_path: .None }
+        .None => if compile_busy {
+            BackgroundFlushResult { outcome: .Busy, written_path: .None }
+        } else {
+            BackgroundFlushResult { outcome: .Idle, written_path: .None }
+        }
     }
 }
 
 /// Execute one non-blocking incremental flush step suitable for a background worker
-/// thread (never holds `meta` across serialization or disk I/O, and returns `.Busy`
-/// immediately if another flush is already in flight).
+/// thread or timeout shutdown (never holds `meta` across serialization or disk I/O;
+/// still publishes staged `pending_flush` and queued `deferred_serializers` without
+/// waiting on `compile_lock`; returns `.Busy` immediately if `flush_lock` or
+/// `compile_lock` is held and nothing was published).
 pub fn PipelineCache.background_flush_step(
     c: PipelineCache,
 ) -> BackgroundFlushResult needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
@@ -2688,6 +2788,16 @@ pub fn PipelineCache.background_flush_step(
         try background_flush_step_core(core)
     }
     res?
+}
+
+/// Non-blocking incremental flush suitable for timeout/shutdown paths.
+/// Equivalent to `background_flush_step`: publishes any ready staged or deferred
+/// archives and swaps the active dirty serializer only when both `flush_lock` and
+/// `compile_lock` can be acquired without blocking (otherwise returns `.Busy`).
+pub fn PipelineCache.try_flush_nonblocking(
+    c: PipelineCache,
+) -> BackgroundFlushResult needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    c.background_flush_step()?
 }
 
 /// Flush newly compiled pipelines only when at least `min_compiles` cold compiles
@@ -2945,7 +3055,7 @@ priv fn finish_reharvest_core(
     }
     core.flush_lock.acquire(1)
     defer core.flush_lock.release(1)
-    if (try flush_incremental_locked(core, ddir, true, false)) is .Err(e) {
+    if (try flush_incremental_locked(core, ddir, true, false, false)) is .Err(e) {
         core.compacting.store(prev, .Release)
         fail e
     }
@@ -2990,7 +3100,7 @@ priv fn flush_final_core(
     core.flush_lock.acquire(1)
     defer core.flush_lock.release(1)
     let was_compacting = core.compacting.load(.Acquire) != 0u64
-    let written = flush_incremental_locked(core, ddir, true, false)?
+    let (written, _) = flush_incremental_locked(core, ddir, true, false, false)?
     let max_arch = core.max_archives.load(.Acquire)
     let primary_count: u64 = Shared.with_mutex(core.meta) { mut m =>
         let n: u64 = 0u64

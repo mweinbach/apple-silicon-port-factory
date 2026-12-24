@@ -497,6 +497,7 @@ priv fn build_prepared_graphics(
     desc: GraphicsPipelineDesc,
     move vs_stage: CompiledStage,
     move ps_stage: Option<CompiledStage>,
+    pso_key: shader_types.Hash128,
 ) -> PreparedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let blend = vg.blend
     let colors = vg.colors
@@ -612,7 +613,7 @@ priv fn build_prepared_graphics(
         dsv_mtl_format: dsv_mtl
         slot_plan
         rs_hash
-        key: desc.cache_key()
+        key: pso_key
         v1_compatible
     }
 }
@@ -676,7 +677,7 @@ priv fn prepare_graphics(
         }
         .None => .None
     }
-    build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
+    build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage, desc.cache_key())?
 }
 
 priv fn prepare_graphics_with_stage_cache(
@@ -684,12 +685,14 @@ priv fn prepare_graphics_with_stage_cache(
     compiler: port_metal4.Compiler,
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     desc: GraphicsPipelineDesc,
+    pso_key: shader_types.Hash128,
+    bypass_limiter: bool,
     mut stats: PsoBuildStats,
 ) -> (PreparedGraphics, u64) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let vg = validate_graphics_desc(dev, compiler, desc)?
     let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
 
-    let t0 = std.sync.wait_clock_ns()
+    let lower_ns: u64 = 0u64
     let vs_opts = make_vs_lower_opts(desc)
     let vs_key = compute_stage_key(desc.vs, .Vertex, rs_pres, vg.rs_hash, vs_opts, desc.compile_opts)
     let vs_claimed: Option<shader_types.Hash128> = .None
@@ -702,7 +705,10 @@ priv fn prepare_graphics_with_stage_cache(
         .Leader => {
             vs_claimed = .Some(vs_key)
             stats.stage_misses += 1u32
-            lower_shader_stage(vs_key, desc.vs, .Vertex, desc.root_signature, vs_opts, desc.compile_opts)?
+            let tl0 = std.sync.wait_clock_ns()
+            let l = lower_shader_stage(vs_key, desc.vs, .Vertex, desc.root_signature, vs_opts, desc.compile_opts)?
+            lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0))
+            move l
         }
     }
     let ps_claimed: Option<shader_types.Hash128> = .None
@@ -719,8 +725,12 @@ priv fn prepare_graphics_with_stage_cache(
                 .Leader => {
                     ps_claimed = .Some(ps_key)
                     stats.stage_misses += 1u32
+                    let tl0 = std.sync.wait_clock_ns()
                     match (try lower_shader_stage(ps_key, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts)) {
-                        .Ok(l) => .Some(move l)
+                        .Ok(l) => {
+                            lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0))
+                            .Some(move l)
+                        }
                         .Err(e) => {
                             release_lowered_stage(move vs_lowered)
                             fail e
@@ -736,17 +746,19 @@ priv fn prepare_graphics_with_stage_cache(
         .None => .None
     }
     if lowered_stage_dxbc(vs_lowered) is .Some(vs_t) && ps_dxbc is .Some(ps_t) {
+        let tv0 = std.sync.wait_clock_ns()
         if (try native_dxbc.validate_pair(vs_t, ps_t)) is .Err(e) {
             release_lowered_stage(move vs_lowered)
             if move ps_lowered is .Some(ps_o) { release_lowered_stage(move ps_o) }
             fail err_from_native_dxbc(e)
         }
+        lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tv0))
     }
+    stats.lower_ns = lower_ns
     let t1 = std.sync.wait_clock_ns()
-    stats.lower_ns = std.u64.saturating_sub(t1, t0)
 
     let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
-    let (vs_stage, vs_store) = match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move vs_lowered, desc.compile_opts, vs_lbl)) {
+    let (vs_stage, vs_store) = match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move vs_lowered, desc.compile_opts, vs_lbl, bypass_limiter)) {
         .Ok(pair) => move pair
         .Err(e) => {
             if move ps_lowered is .Some(ps_l) { release_lowered_stage(move ps_l) }
@@ -761,7 +773,7 @@ priv fn prepare_graphics_with_stage_cache(
     let ps_stage: Option<CompiledStage> = match move ps_lowered {
         .Some(ps_l) => {
             let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
-            match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move ps_l, desc.compile_opts, ps_lbl)) {
+            match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move ps_l, desc.compile_opts, ps_lbl, bypass_limiter)) {
                 .Ok((st, ps_store)) => {
                     if ps_store is .Some(k) {
                         insert_stage_cache(stage_cache, k, st)
@@ -780,7 +792,7 @@ priv fn prepare_graphics_with_stage_cache(
     }
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
-    let prep = build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
+    let prep = build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage, pso_key)?
     (move prep, t2)
 }
 
@@ -798,7 +810,7 @@ pub fn GraphicsPipeline.create_v2_cached(
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let stats = PsoBuildStats.zero()
-    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, mut stats)?
+    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, desc.cache_key(), false, mut stats)?
     let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
         .Some(ps) => (ps.lib, ps.entry.clone())
         .None => (port_metal4.Library.null(), "")
@@ -1050,7 +1062,9 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
     let stats = PsoBuildStats.zero()
-    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, mut stats)?
+    let pso_key = desc.cache_key()
+    let warm_pso = cache.is_warm_render_key(pso_key)
+    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats)?
     let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
         .Some(ps) => (ps.lib, ps.entry.clone())
         .None => (port_metal4.Library.null(), "")

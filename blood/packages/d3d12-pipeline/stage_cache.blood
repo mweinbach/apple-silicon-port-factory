@@ -91,6 +91,34 @@ pub fn StageCache.set_stage_cache_dirs(
     c.fallback_dir = normalize_opt_dir(fallback_dir)
 }
 
+/// Snapshot of Tier-1 `StageCache` initialization state and counters (48 B, `Copy`).
+@derive(Copy, Eq, Show, Default)
+pub struct StageCacheStats {
+    pub initialized: bool = false
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub disk_hits: u64 = 0u64
+    pub disk_misses: u64 = 0u64
+    pub in_flight_waits: u64 = 0u64
+}
+
+/// True when `c` has at least one configured Tier-1 `.metallib` directory.
+pub fn StageCache.is_initialized(c: StageCache) -> bool {
+    c.rw_dir.is_some() || c.fallback_dir.is_some()
+}
+
+/// Snapshot of `c`'s initialization state and hit/miss/wait counters.
+pub fn StageCache.stats(c: StageCache) -> StageCacheStats {
+    StageCacheStats {
+        initialized: c.rw_dir.is_some() || c.fallback_dir.is_some() || c.hits > 0u64 || c.misses > 0u64
+        hits: c.hits
+        misses: c.misses
+        disk_hits: c.disk_hits
+        disk_misses: c.disk_misses
+        in_flight_waits: c.in_flight_waits
+    }
+}
+
 /// Return the currently configured `(rw_dir, fallback_dir)` on `c`.
 pub fn StageCache.stage_cache_dirs(c: StageCache) -> (Option<str>, Option<str>) {
     (c.rw_dir.clone(), c.fallback_dir.clone())
@@ -396,6 +424,12 @@ pub fn stage_cache_dirs() -> (Option<str>, Option<str>) needs { port_guest_mem.G
     metal_core.pipeline.global_stage_cache_dirs()
 }
 
+/// True when a process-wide Tier-1 stage-cache `rw_dir` or `fallback_dir` is configured.
+pub fn stage_cache_is_configured() -> bool needs { port_guest_mem.GuestMemSys } {
+    let (rw, fb) = metal_core.pipeline.global_stage_cache_dirs()
+    rw.is_some() || fb.is_some()
+}
+
 /// Configure process-wide default compile concurrency (`0` = unlimited) and update
 /// the initialized singleton `PipelineCache` if present.
 pub fn set_compile_concurrency(n: u64) needs { port_guest_mem.GuestMemSys } {
@@ -455,8 +489,13 @@ priv fn sync_stage_cache_from_pipeline_cache(
 ) needs { port_guest_mem.GuestMemSys } {
     let pso_dir = cache.dir()
     let pso_fb = cache.fallback_dir()
+    let has_cache = !cache.is_null()
+    let cache_conc = if has_cache { cache.compile_concurrency() } else { 0u64 }
     std.sync.Shared.with_mutex(stage_cache) { mut c =>
         apply_global_stage_cache_config(mut c)
+        if has_cache && c.configured_concurrency.is_none() {
+            c.set_compile_concurrency(cache_conc)
+        }
         if c.rw_dir.is_none() && c.fallback_dir.is_none() {
             let rw = pso_dir.clone().map { move d => default_stage_cache_dir_from_pso_dir(d) }
             let fb = pso_fb.clone().map { move d => default_stage_cache_dir_from_pso_dir(d) }
@@ -756,10 +795,12 @@ priv fn finish_lowered_stage(
     }
 }
 
-/// Run a cold Metal compile through `stage_cache`'s bounded `CompileLimiter`
-/// and transient `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
-priv fn with_stage_compile_gate<R>(
+/// Run a Metal compile through `stage_cache`'s bounded `CompileLimiter` (unless
+/// `bypass_limiter` is `true` for a warm PSO memory/archive hit) and transient
+/// `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
+priv fn with_stage_compile_gate_ex<R>(
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    bypass_limiter: bool,
     f: () -> Result<R, PipelineError> from { f },
 ) -> R needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let coord_opt = get_stage_coord(stage_cache)
@@ -768,11 +809,24 @@ priv fn with_stage_compile_gate<R>(
     }
     defer std.sync.Shared.release(move coord)
     let res: Result<R, PipelineError> = std.sync.Shared.with(coord) { sc =>
-        sc.limiter.acquire()
-        defer sc.limiter.release()
-        metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+        if bypass_limiter {
+            metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+        } else {
+            sc.limiter.acquire()
+            defer sc.limiter.release()
+            metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+        }
     }
     res?
+}
+
+/// Run a cold Metal compile through `stage_cache`'s bounded `CompileLimiter`
+/// and transient `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
+priv fn with_stage_compile_gate<R>(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    f: () -> Result<R, PipelineError> from { f },
+) -> R needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    with_stage_compile_gate_ex(stage_cache, false, f)?
 }
 
 priv fn finish_lowered_stage_cached(
@@ -782,6 +836,7 @@ priv fn finish_lowered_stage_cached(
     move lowered: LoweredStage,
     compile_opts: ShaderCompileOptions,
     label: str,
+    bypass_limiter: bool,
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None)
@@ -813,7 +868,7 @@ priv fn finish_lowered_stage_cached(
             }
             let lib = match lib_opt {
                 .Some(l) => l
-                .None => with_stage_compile_gate(stage_cache) {
+                .None => with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
                     try compile_msl_library(
                         compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
                     )

@@ -765,3 +765,261 @@ test "concurrent retain_compiler and library_from_source across flush_incrementa
         cache.close()
     }
 }
+
+priv struct WarmBypassState {
+    cache: PipelineCache
+    cs_lib: port_metal4.Library
+    gfx_lib: port_metal4.Library
+    cs_key: shader_types.Hash128
+    gfx_key: shader_types.Hash128
+    done: std.sync.Semaphore
+    cs_arc_ok: Atomic<u64>
+    gfx_arc_ok: Atomic<u64>
+    cs_mem_ok: Atomic<u64>
+    gfx_mem_ok: Atomic<u64>
+}
+
+priv fn warm_bypass_worker(
+    move st: Shared<WarmBypassState>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    defer Shared.release(move st)
+    let (cache, cs_lib, gfx_lib, cs_key, gfx_key) = Shared.with(st) { s =>
+        (s.cache, s.cs_lib, s.gfx_lib, s.cs_key, s.gfx_key)
+    }
+    let cs_desc = ComputePipelineDesc { compute: function_descriptor(cs_lib, "wb_cs"), label: "wb_cs" }
+    let gfx_desc = RenderPipelineDesc {
+        vs: function_descriptor(gfx_lib, "wb_vs")
+        fs: .Some(function_descriptor(gfx_lib, "wb_fs"))
+        colors: [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)]
+        label: "wb_gfx"
+    }
+    if (try cache.compute_pipeline_with_meta(.Some(cs_key), cs_desc)) is .Ok((p, m)) {
+        port_metal4.release(p.handle())
+        if m.outcome == .ArchiveHit {
+            Shared.with(st) { s => s.cs_arc_ok.store(1u64, .Release) }
+        }
+    }
+    if (try cache.render_pipeline_with_meta(.Some(gfx_key), gfx_desc)) is .Ok((p, m)) {
+        port_metal4.release(p.handle())
+        if m.outcome == .ArchiveHit {
+            Shared.with(st) { s => s.gfx_arc_ok.store(1u64, .Release) }
+        }
+    }
+    if (try cache.compute_pipeline_with_meta(.Some(cs_key), cs_desc)) is .Ok((p, m)) {
+        port_metal4.release(p.handle())
+        if m.outcome == .MemoryHit {
+            Shared.with(st) { s => s.cs_mem_ok.store(1u64, .Release) }
+        }
+    }
+    if (try cache.render_pipeline_with_meta(.Some(gfx_key), gfx_desc)) is .Ok((p, m)) {
+        port_metal4.release(p.handle())
+        if m.outcome == .MemoryHit {
+            Shared.with(st) { s => s.gfx_mem_ok.store(1u64, .Release) }
+        }
+    }
+    Shared.with(st) { s => s.done.release(1) }
+}
+
+priv struct NonblockingFlushCheckState {
+    cache: PipelineCache
+    done: std.sync.Semaphore
+    outcome_code: Atomic<u64>
+}
+
+priv fn nonblocking_flush_probe_worker(
+    move st: Shared<NonblockingFlushCheckState>,
+) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
+    defer Shared.release(move st)
+    let cache = Shared.with(st) { s => s.cache }
+    let code: u64 = match (try cache.try_flush_nonblocking()) {
+        .Ok(r) => match r.outcome {
+            .Idle => 1u64
+            .Busy => 2u64
+            .DeferredCompacting => 3u64
+            .Flushed => 4u64
+        }
+        .Err(_) => 99u64
+    }
+    Shared.with(st) { s =>
+        s.outcome_code.store(code, .Release)
+        s.done.release(1)
+    }
+}
+
+test "warm hits bypass saturated CompileLimiter and try_flush_nonblocking skips busy locks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_warm_bypass_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = ptest_device()?
+
+        let lim = CompileLimiter.new(1u64)
+        assert lim.try_acquire()
+        assert !lim.try_acquire()
+        assert lim.active() == 1u64
+        lim.release()
+        assert lim.active() == 0u64
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(std.path.join(tmp.path(), "pso"))
+            max_archives: 16u64
+            flush_on_drop: false
+        }
+        let cs_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void wb_cs(device uint *o [[buffer(0)]]) { o[0] = 7u; }\n"
+        let gfx_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 wb_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 wb_fs() { return float4(1, 0, 0, 1); }\n"
+        let cs_key = shader_types.Hash128.from_parts(0xA11Cu64, 1u64)
+        let gfx_key = shader_types.Hash128.from_parts(0xA11Cu64, 2u64)
+        let cold_key = shader_types.Hash128.from_parts(0xA11Cu64, 99u64)
+
+        let c1 = PipelineCache.open_with_options(dev.dev, cfg, .None, 1u64, 0u64)?
+        assert !c1.is_warm_compute_key(cs_key)
+        assert !c1.is_warm_render_key(gfx_key)
+        let cs_lib = c1.library_from_source("wb_cs", cs_msl)?
+        defer port_metal4.release(cs_lib.handle())
+        let gfx_lib = c1.library_from_source("wb_gfx", gfx_msl)?
+        defer port_metal4.release(gfx_lib.handle())
+        let (p_cs, m_cs) = c1.compute_pipeline_with_meta(.Some(cs_key), ComputePipelineDesc {
+            compute: function_descriptor(cs_lib, "wb_cs")
+            label: "wb_cs"
+        })?
+        port_metal4.release(p_cs.handle())
+        assert m_cs.outcome == .Compiled
+        assert c1.has_memory_compute_key(cs_key)
+        assert c1.is_warm_compute_key(cs_key)
+        assert !c1.is_warm_compute_key(cold_key)
+
+        // While holding `compile_lock.read_lock()`, `try_flush_nonblocking` returns `.Busy` immediately
+        // instead of blocking on a dirty active serializer, and `library_from_source` is unaffected.
+        {
+            let s1 = lock_cache(c1)?
+            defer drop_cache_core_ffi(move s1)
+            // `library_from_source` retains `m.compiler` without `compile_lock`, so a flush
+            // holding `compile_lock.write_lock()` cannot deadlock with it (and vice versa).
+            Shared.with(s1) { core => core.compile_lock.write_lock() }
+            let lib_under_wlock = try c1.library_from_source("wb_cs_wlock", cs_msl)
+            Shared.with(s1) { core => core.compile_lock.write_unlock() }
+            let lib_wl = lib_under_wlock?
+            port_metal4.release(lib_wl.handle())
+            Shared.with(s1) { core => core.compile_lock.read_lock() }
+            let busy_compile_st = Shared.new(NonblockingFlushCheckState {
+                cache: c1
+                done: std.sync.Semaphore.new(0)
+                outcome_code: Atomic.new(0u64)
+            })
+            let got_busy_compile = false
+            scope {
+                let w = fork { let s = busy_compile_st.share(); nonblocking_flush_probe_worker(move s) }
+                got_busy_compile = Shared.with(busy_compile_st) { s =>
+                    s.done.acquire_timeout(1, std.time.nanos(5_000_000_000u64))
+                }
+                Shared.with(s1) { core => core.compile_lock.read_unlock() }
+                w.join_ok()
+            }
+            let compile_code = Shared.with(busy_compile_st) { s => s.outcome_code.load(.Acquire) }
+            Shared.release(move busy_compile_st)
+            assert got_busy_compile && compile_code == 2u64
+
+            // While holding `flush_lock`, `try_flush_nonblocking` returns `.Busy` immediately.
+            Shared.with(s1) { core => core.flush_lock.acquire(1) }
+            let busy_flush_st = Shared.new(NonblockingFlushCheckState {
+                cache: c1
+                done: std.sync.Semaphore.new(0)
+                outcome_code: Atomic.new(0u64)
+            })
+            let got_busy_flush = false
+            scope {
+                let w = fork { let s = busy_flush_st.share(); nonblocking_flush_probe_worker(move s) }
+                got_busy_flush = Shared.with(busy_flush_st) { s =>
+                    s.done.acquire_timeout(1, std.time.nanos(5_000_000_000u64))
+                }
+                Shared.with(s1) { core => core.flush_lock.release(1) }
+                w.join_ok()
+            }
+            let flush_code = Shared.with(busy_flush_st) { s => s.outcome_code.load(.Acquire) }
+            Shared.release(move busy_flush_st)
+            assert got_busy_flush && flush_code == 2u64
+
+            // With `compile_lock` unlocked, `try_flush_nonblocking` flushes the dirty compute PSO.
+            let fl1 = c1.try_flush_nonblocking()?
+            assert fl1.outcome == .Flushed
+
+            // Compile render PSO with `pso_reset_batch = 1` so it lands in `deferred_serializers`,
+            // then verify `try_flush_nonblocking` still publishes it while `compile_lock.read_lock()` is held.
+            c1.set_pso_reset_batch(1u64)
+            let (p_gfx, m_gfx) = c1.render_pipeline_with_meta(.Some(gfx_key), RenderPipelineDesc {
+                vs: function_descriptor(gfx_lib, "wb_vs")
+                fs: .Some(function_descriptor(gfx_lib, "wb_fs"))
+                colors: [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)]
+                label: "wb_gfx"
+            })?
+            port_metal4.release(p_gfx.handle())
+            assert m_gfx.outcome == .Compiled
+            Shared.with(s1) { core => core.compile_lock.read_lock() }
+            let def_st = Shared.new(NonblockingFlushCheckState {
+                cache: c1
+                done: std.sync.Semaphore.new(0)
+                outcome_code: Atomic.new(0u64)
+            })
+            let got_def = false
+            scope {
+                let w = fork { let s = def_st.share(); nonblocking_flush_probe_worker(move s) }
+                got_def = Shared.with(def_st) { s =>
+                    s.done.acquire_timeout(1, std.time.nanos(5_000_000_000u64))
+                }
+                Shared.with(s1) { core => core.compile_lock.read_unlock() }
+                w.join_ok()
+            }
+            let def_code = Shared.with(def_st) { s => s.outcome_code.load(.Acquire) }
+            Shared.release(move def_st)
+            assert got_def && def_code == 4u64
+        }
+        c1.close()
+
+        // Reopen with concurrency = 1, saturate the sole `CompileLimiter` permit, and verify
+        // both archive hits and memory hits complete promptly without acquiring a permit.
+        let c2 = PipelineCache.open_with_options(dev.dev, cfg, .None, 1u64, 0u64)?
+        assert !c2.has_memory_compute_key(cs_key)
+        assert c2.is_warm_compute_key(cs_key)
+        assert c2.is_warm_render_key(gfx_key)
+        assert !c2.is_warm_compute_key(cold_key)
+        let s2 = lock_cache(c2)?
+        let acquired = Shared.with(s2) { core => core.compile_limiter.try_acquire() }
+        assert acquired
+        assert c2.compile_limiter_active() == 1u64
+
+        let wb = Shared.new(WarmBypassState {
+            cache: c2
+            cs_lib
+            gfx_lib
+            cs_key
+            gfx_key
+            done: std.sync.Semaphore.new(0)
+            cs_arc_ok: Atomic.new(0u64)
+            gfx_arc_ok: Atomic.new(0u64)
+            cs_mem_ok: Atomic.new(0u64)
+            gfx_mem_ok: Atomic.new(0u64)
+        })
+        let finished = false
+        scope {
+            let w = fork { let s = wb.share(); warm_bypass_worker(move s) }
+            finished = Shared.with(wb) { s =>
+                s.done.acquire_timeout(1, std.time.nanos(5_000_000_000u64))
+            }
+            Shared.with(s2) { core => core.compile_limiter.release() }
+            w.join_ok()
+        }
+        drop_cache_core_ffi(move s2)
+        let (ca, ga, cm, gm) = Shared.with(wb) { s =>
+            (
+                s.cs_arc_ok.load(.Acquire),
+                s.gfx_arc_ok.load(.Acquire),
+                s.cs_mem_ok.load(.Acquire),
+                s.gfx_mem_ok.load(.Acquire),
+            )
+        }
+        Shared.release(move wb)
+        assert finished
+        assert ca == 1u64 && ga == 1u64 && cm == 1u64 && gm == 1u64
+        assert c2.compile_limiter_active() == 0u64
+        c2.close()
+    }
+}

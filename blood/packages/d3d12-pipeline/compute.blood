@@ -162,6 +162,7 @@ priv fn build_prepared_compute(
     rs_hash: shader_types.Hash128,
     desc: ComputePipelineDesc,
     move stage: CompiledStage,
+    pso_key: shader_types.Hash128,
 ) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
 
     let reflected_tg: Option<[u32; 3]> = match stage.reflection {
@@ -243,7 +244,7 @@ priv fn build_prepared_compute(
         rs_hash
         tg
         opts
-        key: desc.cache_key()
+        key: pso_key
         v1_compatible
     }
 }
@@ -259,7 +260,7 @@ priv fn prepare_compute(
         dev, compiler, desc.shader, .Compute, desc.root_signature,
         shader_types.CompileOptions.default(), desc.compile_opts, lbl,
     )?
-    build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+    build_prepared_compute(move slot_plan, rs_hash, desc, move stage, desc.cache_key())?
 }
 
 /// Compile a `ComputePipeline` reusing `stage_cache`, probing `archives` before
@@ -278,7 +279,6 @@ pub fn ComputePipeline.create_v2_cached(
     let lower_opts = shader_types.CompileOptions.default()
     let lbl = non_empty_label(desc.label, "d3d12-cs")
 
-    let t0 = std.sync.wait_clock_ns()
     let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
     let claimed_key: Option<shader_types.Hash128> = .None
     defer release_stage_claim(stage_cache, claimed_key)
@@ -290,13 +290,15 @@ pub fn ComputePipeline.create_v2_cached(
         .Leader => {
             claimed_key = .Some(key)
             stats.stage_misses += 1u32
-            lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+            let tl0 = std.sync.wait_clock_ns()
+            let l = lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+            stats.lower_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0)
+            move l
         }
     }
     let t1 = std.sync.wait_clock_ns()
-    stats.lower_ns = std.u64.saturating_sub(t1, t0)
 
-    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl)?
+    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, false)?
     if store_key is .Some(k) {
         insert_stage_cache(stage_cache, k, stage)
     }
@@ -305,7 +307,7 @@ pub fn ComputePipeline.create_v2_cached(
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
 
-    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, desc.cache_key())?
     let pso_opt: Option<port_metal4.ComputePipeline> = .None
     let ai = archives.len()
     while ai > 0u64 {
@@ -462,11 +464,12 @@ pub fn ComputePipeline.create_with_disk_cache(
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
     let stats = PsoBuildStats.zero()
     let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
+    let pso_key = desc.cache_key()
+    let warm_pso = cache.is_warm_compute_key(pso_key)
     let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
     let lower_opts = shader_types.CompileOptions.default()
     let lbl = non_empty_label(desc.label, "d3d12-cs")
 
-    let t0 = std.sync.wait_clock_ns()
     let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
     let claimed_key: Option<shader_types.Hash128> = .None
     defer release_stage_claim(stage_cache, claimed_key)
@@ -478,13 +481,15 @@ pub fn ComputePipeline.create_with_disk_cache(
         .Leader => {
             claimed_key = .Some(key)
             stats.stage_misses += 1u32
-            lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+            let tl0 = std.sync.wait_clock_ns()
+            let l = lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+            stats.lower_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0)
+            move l
         }
     }
     let t1 = std.sync.wait_clock_ns()
-    stats.lower_ns = std.u64.saturating_sub(t1, t0)
 
-    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl)?
+    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, warm_pso)?
     if store_key is .Some(k) {
         insert_stage_cache(stage_cache, k, stage)
     }
@@ -493,7 +498,7 @@ pub fn ComputePipeline.create_with_disk_cache(
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
 
-    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
     let (pso, meta) = match (try cache.probe_or_compile_compute_v2(
         .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
     )) {
