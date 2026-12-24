@@ -5,6 +5,11 @@ namespace shader_hub
 /// Monotonic schema version mixed into sealed `shader_hub` cache keys.
 pub const HUB_API_VERSION: u32 = 1u32
 
+/// Environment variable specifying the shader compiler/source build fingerprint
+/// mixed into `shader_hub` namespaces and sealed cache keys (mirrors `dxil-metal`'s
+/// `PORT_SHADER_BUILD`).
+pub const ENV_SHADER_BUILD: str = shader_cache.ENV_SHADER_BUILD
+
 /// Domain separator for non-SM1-3 sealed `shader_hub` cache keys.
 priv const HUB_CACHE_KEY_DOMAIN: str = "port-factory/shader-hub/v1"
 
@@ -268,8 +273,12 @@ pub fn Producer.expected_format(p: Producer) -> ShaderInputFormat {
 }
 
 /// Map `p` onto the persisted `shader_types.ShaderProducer` wire enum.
-/// `SpirvMsl` maps to `.Msl` (paired with `SPIRV_MSL_REFLECTION_TAG`) so it is
-/// never mislabeled as a foreign SPIR-V frontend.
+///
+/// Neither Rust `crates/dxil-metal/src/producer.rs` nor `shader_types.ShaderProducer`
+/// currently defines a dedicated `SpirvMsl` wire tag (tags `0..=7` end at `NativeSm13 = 7`).
+/// `SpirvMsl` therefore persists as `.Msl` (`5`) paired with `SPIRV_MSL_REFLECTION_TAG`
+/// (recovered by `producer_of_compiled`) rather than falsely claiming `.Naga` (`4`) or
+/// emitting an undecodable tag byte.
 pub fn Producer.to_shader_producer(p: Producer) -> shader_types.ShaderProducer {
     match p {
         .NativeSm13 => .NativeSm13
@@ -409,6 +418,9 @@ pub struct ShaderRequest {
     pub extra_warnings: bool = false
     /// Optional parent directory for scoped temporary compiler files (excluded from cache keys).
     pub temp_dir: Option<str> = .None
+    /// Optional explicit build fingerprint overriding `PORT_SHADER_BUILD` in cache keys.
+    /// Empty means inherit `PORT_SHADER_BUILD` when called through env-aware entrypoints.
+    pub build_id: str = ""
 }
 
 /// Construct a `ShaderRequest` by copying `bytes` into an owned buffer with strict defaults.
@@ -972,14 +984,74 @@ priv struct Sm13Identity {
     stage: shader_types.ShaderStage
 }
 
-priv fn sm13_identity_for(
+/// Resolve the effective `PORT_SHADER_BUILD` fingerprint: `req.build_id` if non-empty,
+/// otherwise trimmed `PORT_SHADER_BUILD` from `std.sys.Env`, or `""` when unset.
+pub fn resolve_shader_build(req: ShaderRequest) -> str needs { std.sys.Env } {
+    let trimmed = req.build_id.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    shader_cache.shader_build_from_env() ?? ""
+}
+
+/// Compute the canonical Rust-compatible `pf2-native-<32 hex>` namespace for
+/// `(build_id, toolchain_fingerprint, profile)` via `shader_types.recorded_native_namespace_for`.
+pub fn native_namespace_for(
+    build_id: str,
+    toolchain_fingerprint: str,
+    profile: shader_types.Profile,
+) -> str {
+    let fp_bytes: [u8] = toolchain_fingerprint
+    let tools_hash = shader_types.hash128(fp_bytes)
+    shader_types.recorded_native_namespace_for(build_id, tools_hash, profile)
+}
+
+priv fn hash_root_sig_opt(req: ShaderRequest) -> shader_types.Hash128 fails { HubError } {
+    match req.root_signature {
+        .None => shader_types.Hash128.zero()
+        .Some(rs) => {
+            let rts0 = try { rs.to_rts0()? } catch {
+                e => fail .InvalidInput { message: "invalid root signature: ${e.message()}" }
+            }
+            shader_types.hash128(rts0)
+        }
+    }
+}
+
+/// Compute the canonical Rust-compatible `CompileRequest::cache_key_with_dxil_hash`
+/// key for `req` inside `pf2-native-*` namespace `namespace_id` (matching
+/// `shader_types.compile_cache_key` and `crates/dxil-metal`).
+pub fn canonical_compile_cache_key(
+    req: ShaderRequest,
+    namespace_id: str,
+) -> shader_types.Hash128 fails { HubError } {
+    let input_hash = shader_types.hash128(req.bytes)
+    let rs_hash = hash_root_sig_opt(req)?
+    let canonical_entry = match req.entry_point {
+        .Some(ep) => ep.clone()
+        .None => ""
+    }
+    shader_types.compile_cache_key(
+        input_hash,
+        rs_hash,
+        shader_types.Hash128.zero(),
+        canonical_entry,
+        req.compile_options,
+        false,
+        namespace_id,
+    )
+}
+
+priv fn sm13_identity_for_build(
     req: ShaderRequest,
     toolchain_fingerprint: str,
+    build_id: str,
 ) -> Sm13Identity fails { HubError } {
     let (min_os, major, minor) = resolve_min_os(req)?
     let opt_hasher = shader_types.KeyHasher.new("port-factory/shader-hub-sm13-opts/v1")
     hash_request_options_into(req, .NativeSm13, min_os, mut opt_hasher)?
     opt_hasher.str(toolchain_fingerprint)
+    opt_hasher.str(build_id)
     let opt_hex = opt_hasher.finish().to_hex()
     let compiler = "shader-hub/sm13/v$HUB_API_VERSION/$opt_hex"
 
@@ -1000,29 +1072,49 @@ priv fn sm13_identity_for(
     Sm13Identity { compiler, toolchain, ns, stage }
 }
 
+/// Compute the 128-bit sealed cache key for `req` with an explicit `producer`,
+/// `toolchain_fingerprint`, and `build_id` (`PORT_SHADER_BUILD`).
+/// Anchors non-SM1-3 keys on the canonical `pf2-native-*` namespace and
+/// `shader_types.compile_cache_key` while keeping all 6 producers and hub options
+/// strictly isolated. `req.label` and `req.temp_dir` are intentionally excluded.
+pub fn cache_key_for_producer_with_build(
+    req: ShaderRequest,
+    producer: Producer,
+    toolchain_fingerprint: str,
+    build_id: str,
+) -> shader_types.Hash128 fails { HubError } {
+    if shader_tools.has_nul_byte(toolchain_fingerprint) {
+        fail .InvalidInput { message: "toolchain_fingerprint must not contain NUL bytes" }
+    }
+    if shader_tools.has_nul_byte(build_id) {
+        fail .InvalidInput { message: "build_id must not contain NUL bytes" }
+    }
+    let input_hash = shader_types.hash128(req.bytes)
+    if producer == .NativeSm13 {
+        let ident = sm13_identity_for_build(req, toolchain_fingerprint, build_id)?
+        return shader_types.sm13_request_key(ident.ns, input_hash, ident.stage, req.optimize)
+    }
+    let (min_os, _, _) = resolve_min_os(req)?
+    let ns = native_namespace_for(build_id, toolchain_fingerprint, req.profile)
+    let canonical = canonical_compile_cache_key(req, ns)?
+    let k = shader_types.KeyHasher.new(HUB_CACHE_KEY_DOMAIN)
+    k.str(ns)
+    k.str(build_id)
+    k.hash128(canonical)
+    k.hash128(input_hash)
+    k.str(toolchain_fingerprint)
+    hash_request_options_into(req, producer, min_os, mut k)?
+    k.finish()
+}
+
 /// Compute the 128-bit sealed cache key for `req` with an explicit `producer`
-/// and `toolchain_fingerprint`. Distinct inputs, producers, MSL targets, options,
-/// or toolchain fingerprints yield distinct keys. `req.label` and `req.temp_dir`
-/// are intentionally excluded.
+/// and `toolchain_fingerprint` (uses `req.build_id` directly).
 pub fn cache_key_for_producer(
     req: ShaderRequest,
     producer: Producer,
     toolchain_fingerprint: str,
 ) -> shader_types.Hash128 fails { HubError } {
-    if shader_tools.has_nul_byte(toolchain_fingerprint) {
-        fail .InvalidInput { message: "toolchain_fingerprint must not contain NUL bytes" }
-    }
-    let input_hash = shader_types.hash128(req.bytes)
-    if producer == .NativeSm13 {
-        let ident = sm13_identity_for(req, toolchain_fingerprint)?
-        return shader_types.sm13_request_key(ident.ns, input_hash, ident.stage, req.optimize)
-    }
-    let (min_os, _, _) = resolve_min_os(req)?
-    let k = shader_types.KeyHasher.new(HUB_CACHE_KEY_DOMAIN)
-    k.hash128(input_hash)
-    k.str(toolchain_fingerprint)
-    hash_request_options_into(req, producer, min_os, mut k)?
-    k.finish()
+    cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, req.build_id.trim())?
 }
 
 /// Resolve `req`'s producer and compute its 128-bit sealed cache key.
@@ -1032,6 +1124,17 @@ pub fn compute_cache_key(
 ) -> shader_types.Hash128 fails { HubError } {
     let (_, producer) = resolve_format_and_producer(req)?
     cache_key_for_producer(req, producer, toolchain_fingerprint)?
+}
+
+/// Resolve `req`'s producer and `PORT_SHADER_BUILD` from `std.sys.Env`, then compute
+/// its 128-bit sealed cache key.
+pub fn compute_cache_key_from_env(
+    req: ShaderRequest,
+    toolchain_fingerprint: str,
+) -> shader_types.Hash128 needs { std.sys.Env } fails { HubError } {
+    let (_, producer) = resolve_format_and_producer(req)?
+    let build_id = resolve_shader_build(req)
+    cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?
 }
 
 // ---------------------------------------------------------------------------

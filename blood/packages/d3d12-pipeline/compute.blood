@@ -280,12 +280,15 @@ pub fn ComputePipeline.create_v2_cached(
 
     let t0 = std.sync.wait_clock_ns()
     let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
-    let lowered: LoweredStage = match lookup_stage_cache(stage_cache, key) {
-        .Some(cs) => {
+    let claimed_key: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, claimed_key)
+    let lowered: LoweredStage = match begin_stage_claim(stage_cache, key) {
+        .Hit(cs) => {
             stats.stage_hits += 1u32
             .Cached(move cs)
         }
-        .None => {
+        .Leader => {
+            claimed_key = .Some(key)
             stats.stage_misses += 1u32
             lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
         }
@@ -293,17 +296,21 @@ pub fn ComputePipeline.create_v2_cached(
     let t1 = std.sync.wait_clock_ns()
     stats.lower_ns = std.u64.saturating_sub(t1, t0)
 
-    let (stage, store_key) = finish_lowered_stage(dev, compiler, move lowered, desc.compile_opts, lbl)?
+    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl)?
     if store_key is .Some(k) {
         insert_stage_cache(stage_cache, k, stage)
     }
+    release_stage_claim(stage_cache, claimed_key)
+    claimed_key = .None
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
     let pso_opt: Option<port_metal4.ComputePipeline> = .None
-    for i in 0u64..archives.len() {
-        let arc = archives[i]
+    let ai = archives.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let arc = archives[ai]
         if arc.is_null() { continue }
         if (try port_metal4.ComputePipeline.new_v2(
             port_metal4.Compiler.null(),
@@ -321,19 +328,24 @@ pub fn ComputePipeline.create_v2_cached(
     }
     let pso = match pso_opt {
         .Some(hit) => hit
-        .None => match (try port_metal4.ComputePipeline.new_v2(
-            compiler,
-            port_metal4.Archive.null(),
-            serializer,
-            prep.stage.lib,
-            prep.stage.entry,
-            prep.opts,
-            lbl,
-        )) {
+        .None => match (try with_stage_compile_gate(stage_cache) {
+            match (try port_metal4.ComputePipeline.new_v2(
+                compiler,
+                port_metal4.Archive.null(),
+                serializer,
+                prep.stage.lib,
+                prep.stage.entry,
+                prep.opts,
+                lbl,
+            )) {
+                .Ok(p) => .Ok(p)
+                .Err(e) => .Err(err_from_metal(e))
+            }
+        }) {
             .Ok(p) => p
             .Err(e) => {
                 port_metal4.release(prep.stage.lib.handle())
-                fail err_from_metal(e)
+                fail e
             }
         }
     }
@@ -394,9 +406,9 @@ pub fn ComputePipeline.create_on_device(
 }
 
 /// Compile a `ComputePipeline` backed by `metal_core.pipeline.PipelineCache`.
-/// Uses `PipelineCache.compute_pipeline_with_meta` (for in-memory dedup,
-/// archive hits, and serializer tracking) when no v2-only fields are active,
-/// and falls back to `ComputePipeline.new_v2` on `cache.compiler()` otherwise.
+/// Routes both v1-compatible and v2 pipelines (including `pin_threadgroup_size == true`)
+/// through `PipelineCache` so in-memory dedup, single-flight coalescing, indexed
+/// archive lookup, `CompileLimiter`, XPC retry, and serializer capture always apply.
 pub fn ComputePipeline.create_with_cache(
     dev: port_metal4.Device,
     cache: metal_core.pipeline.PipelineCache,
@@ -407,11 +419,12 @@ pub fn ComputePipeline.create_with_cache(
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     let prep = prepare_compute(dev, compiler, desc)?
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
     if prep.v1_compatible {
         let mc_desc = metal_core.pipeline.ComputePipelineDesc {
             compute: metal_core.pipeline.function_descriptor(prep.stage.lib, prep.stage.entry)
             scheduling: desc.scheduling
-            label: non_empty_label(desc.label, "d3d12-cs")
+            label: lbl
         }
         let built = try cache.compute_pipeline_with_meta(.Some(prep.key), mc_desc)
         match built {
@@ -422,23 +435,80 @@ pub fn ComputePipeline.create_with_cache(
             }
         }
     }
-    let pso_res = try port_metal4.ComputePipeline.new_v2(
-        compiler,
-        port_metal4.Archive.null(),
-        port_metal4.PipelineSerializer.null(),
-        prep.stage.lib,
-        prep.stage.entry,
-        prep.opts,
-        non_empty_label(desc.label, "d3d12-cs"),
-    )
-    let pso = match pso_res {
-        .Ok(p) => p
+    match (try cache.probe_or_compile_compute_v2(.Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl)) {
+        .Ok((pso, meta)) => (finalize_compute(prep, pso), meta.outcome)
         .Err(e) => {
             port_metal4.release(prep.stage.lib.handle())
-            fail err_from_metal(e)
+            fail err_from_core(e)
         }
     }
-    (finalize_compute(prep, pso), .Compiled)
+}
+
+/// Compile a `ComputePipeline` backed by both `stage_cache` (Tier-1 `.metallib`
+/// disk probe + single-flight) and `cache` (Tier-2 indexed `MTL4Archive` +
+/// `CompileLimiter` + periodic `flush_if_threshold`).
+pub fn ComputePipeline.create_with_disk_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: ComputePipelineDesc,
+) -> (ComputePipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let compiler = cache.compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let stats = PsoBuildStats.zero()
+    let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+    let lower_opts = shader_types.CompileOptions.default()
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+
+    let t0 = std.sync.wait_clock_ns()
+    let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
+    let claimed_key: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, claimed_key)
+    let lowered: LoweredStage = match begin_stage_claim(stage_cache, key) {
+        .Hit(cs) => {
+            stats.stage_hits += 1u32
+            .Cached(move cs)
+        }
+        .Leader => {
+            claimed_key = .Some(key)
+            stats.stage_misses += 1u32
+            lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+        }
+    }
+    let t1 = std.sync.wait_clock_ns()
+    stats.lower_ns = std.u64.saturating_sub(t1, t0)
+
+    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl)?
+    if store_key is .Some(k) {
+        insert_stage_cache(stage_cache, k, stage)
+    }
+    release_stage_claim(stage_cache, claimed_key)
+    claimed_key = .None
+    let t2 = std.sync.wait_clock_ns()
+    stats.lib_ns = std.u64.saturating_sub(t2, t1)
+
+    let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage)?
+    let (pso, meta) = match (try cache.probe_or_compile_compute_v2(
+        .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
+    )) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            port_metal4.release(prep.stage.lib.handle())
+            fail err_from_core(e)
+        }
+    }
+    stats.archive_hit = meta.outcome == .ArchiveHit
+    if meta.outcome == .Compiled {
+        if (try cache.flush_if_threshold()) is .Err(fe) {
+            let _ = fe.message()
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    (finalize_compute(prep, pso), stats)
 }
 
 /// Clone `p`, retaining its `MTLComputePipelineState` and `MTLLibrary`.

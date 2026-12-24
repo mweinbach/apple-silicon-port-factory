@@ -679,45 +679,45 @@ priv fn prepare_graphics(
     build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
 }
 
-/// Compile a `GraphicsPipeline` reusing `stage_cache` for shared VS/PS
-/// `MTLLibrary` builds, lowering both stages before invoking `MTL4Compiler`,
-/// probing `archives` before compiling, and recording misses into `serializer`
-/// (which must match `compiler.pipelineDataSetSerializer`).
-pub fn GraphicsPipeline.create_v2_cached(
+priv fn prepare_graphics_with_stage_cache(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
-    archives: [port_metal4.Archive],
-    serializer: port_metal4.PipelineSerializer,
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     desc: GraphicsPipelineDesc,
-) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    let stats = PsoBuildStats.zero()
+    mut stats: PsoBuildStats,
+) -> (PreparedGraphics, u64) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let vg = validate_graphics_desc(dev, compiler, desc)?
     let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
 
     let t0 = std.sync.wait_clock_ns()
     let vs_opts = make_vs_lower_opts(desc)
     let vs_key = compute_stage_key(desc.vs, .Vertex, rs_pres, vg.rs_hash, vs_opts, desc.compile_opts)
-    let vs_lowered: LoweredStage = match lookup_stage_cache(stage_cache, vs_key) {
-        .Some(cs) => {
+    let vs_claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, vs_claimed)
+    let vs_lowered: LoweredStage = match begin_stage_claim(stage_cache, vs_key) {
+        .Hit(cs) => {
             stats.stage_hits += 1u32
             .Cached(move cs)
         }
-        .None => {
+        .Leader => {
+            vs_claimed = .Some(vs_key)
             stats.stage_misses += 1u32
             lower_shader_stage(vs_key, desc.vs, .Vertex, desc.root_signature, vs_opts, desc.compile_opts)?
         }
     }
+    let ps_claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, ps_claimed)
     let ps_lowered: Option<LoweredStage> = match desc.ps {
         .Some(ps_src) => {
             let ps_opts = make_ps_lower_opts(desc, vg.blend, vg.samples)
             let ps_key = compute_stage_key(ps_src, .Fragment, rs_pres, vg.rs_hash, ps_opts, desc.compile_opts)
-            match lookup_stage_cache(stage_cache, ps_key) {
-                .Some(cs) => {
+            match begin_stage_claim(stage_cache, ps_key) {
+                .Hit(cs) => {
                     stats.stage_hits += 1u32
                     .Some(.Cached(move cs))
                 }
-                .None => {
+                .Leader => {
+                    ps_claimed = .Some(ps_key)
                     stats.stage_misses += 1u32
                     match (try lower_shader_stage(ps_key, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts)) {
                         .Ok(l) => .Some(move l)
@@ -746,7 +746,7 @@ pub fn GraphicsPipeline.create_v2_cached(
     stats.lower_ns = std.u64.saturating_sub(t1, t0)
 
     let vs_lbl = if desc.label.is_empty() { "d3d12-vs" } else { "${desc.label}-vs" }
-    let (vs_stage, vs_store) = match (try finish_lowered_stage(dev, compiler, move vs_lowered, desc.compile_opts, vs_lbl)) {
+    let (vs_stage, vs_store) = match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move vs_lowered, desc.compile_opts, vs_lbl)) {
         .Ok(pair) => move pair
         .Err(e) => {
             if move ps_lowered is .Some(ps_l) { release_lowered_stage(move ps_l) }
@@ -756,14 +756,18 @@ pub fn GraphicsPipeline.create_v2_cached(
     if vs_store is .Some(k) {
         insert_stage_cache(stage_cache, k, vs_stage)
     }
+    release_stage_claim(stage_cache, vs_claimed)
+    vs_claimed = .None
     let ps_stage: Option<CompiledStage> = match move ps_lowered {
         .Some(ps_l) => {
             let ps_lbl = if desc.label.is_empty() { "d3d12-ps" } else { "${desc.label}-ps" }
-            match (try finish_lowered_stage(dev, compiler, move ps_l, desc.compile_opts, ps_lbl)) {
+            match (try finish_lowered_stage_cached(dev, compiler, stage_cache, move ps_l, desc.compile_opts, ps_lbl)) {
                 .Ok((st, ps_store)) => {
                     if ps_store is .Some(k) {
                         insert_stage_cache(stage_cache, k, st)
                     }
+                    release_stage_claim(stage_cache, ps_claimed)
+                    ps_claimed = .None
                     .Some(move st)
                 }
                 .Err(e) => {
@@ -776,16 +780,35 @@ pub fn GraphicsPipeline.create_v2_cached(
     }
     let t2 = std.sync.wait_clock_ns()
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
-
     let prep = build_prepared_graphics(move vg, desc, move vs_stage, move ps_stage)?
+    (move prep, t2)
+}
+
+/// Compile a `GraphicsPipeline` reusing `stage_cache` for shared VS/PS
+/// `MTLLibrary` builds (with single-flight dedup and Tier-1 `.metallib` probe),
+/// lowering both stages before invoking `MTL4Compiler`, probing `archives`
+/// newest-first before compiling, and recording misses into `serializer`
+/// (which must match `compiler.pipelineDataSetSerializer`).
+pub fn GraphicsPipeline.create_v2_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let stats = PsoBuildStats.zero()
+    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, mut stats)?
     let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
         .Some(ps) => (ps.lib, ps.entry.clone())
         .None => (port_metal4.Library.null(), "")
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let pso_opt: Option<port_metal4.RenderPipeline> = .None
-    for i in 0u64..archives.len() {
-        let arc = archives[i]
+    let ai = archives.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let arc = archives[ai]
         if arc.is_null() { continue }
         if (try port_metal4.RenderPipeline.new_v2(
             port_metal4.Compiler.null(),
@@ -806,22 +829,27 @@ pub fn GraphicsPipeline.create_v2_cached(
     }
     let pso = match pso_opt {
         .Some(hit) => hit
-        .None => match (try port_metal4.RenderPipeline.new_v2(
-            compiler,
-            port_metal4.Archive.null(),
-            serializer,
-            prep.vs_stage.lib, prep.vs_stage.entry,
-            fs_lib, fs_name,
-            prep.input_layout.attributes.view_of(),
-            prep.input_layout.layouts.view_of(),
-            prep.colors.view_of(),
-            prep.opts,
-            lbl,
-        )) {
+        .None => match (try with_stage_compile_gate(stage_cache) {
+            match (try port_metal4.RenderPipeline.new_v2(
+                compiler,
+                port_metal4.Archive.null(),
+                serializer,
+                prep.vs_stage.lib, prep.vs_stage.entry,
+                fs_lib, fs_name,
+                prep.input_layout.attributes.view_of(),
+                prep.input_layout.layouts.view_of(),
+                prep.colors.view_of(),
+                prep.opts,
+                lbl,
+            )) {
+                .Ok(p) => .Ok(p)
+                .Err(e) => .Err(err_from_metal(e))
+            }
+        }) {
             .Ok(p) => p
             .Err(e) => {
                 release_prepared_graphics_libs(prep)
-                fail err_from_metal(e)
+                fail e
             }
         }
     }
@@ -984,10 +1012,8 @@ pub fn GraphicsPipeline.create_with_cache(
         .Some(ps) => (ps.lib, ps.entry.clone())
         .None => (port_metal4.Library.null(), "")
     }
-    let pso_res = try port_metal4.RenderPipeline.new_v2(
-        compiler,
-        port_metal4.Archive.null(),
-        port_metal4.PipelineSerializer.null(),
+    let (pso, meta) = match (try cache.probe_or_compile_render_v2(
+        .Some(prep.key),
         prep.vs_stage.lib, prep.vs_stage.entry,
         fs_lib, fs_name,
         prep.input_layout.attributes.view_of(),
@@ -995,16 +1021,64 @@ pub fn GraphicsPipeline.create_with_cache(
         prep.colors.view_of(),
         prep.opts,
         non_empty_label(desc.label, "d3d12-gfx"),
-    )
-    let pso = match pso_res {
-        .Ok(p) => p
+    )) {
+        .Ok(pair) => pair
         .Err(e) => {
             release_prepared_graphics_libs(prep)
-            fail err_from_metal(e)
+            fail err_from_core(e)
         }
     }
     let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
-    (built, .Compiled)
+    (built, meta.outcome)
+}
+
+/// Compile a `GraphicsPipeline` backed by both `stage_cache` (Tier-1 `.metallib`
+/// disk probe + single-flight) and `cache` (Tier-2 indexed `MTL4Archive` +
+/// `CompileLimiter` + periodic `flush_if_threshold`).
+pub fn GraphicsPipeline.create_with_disk_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let compiler = cache.compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let stats = PsoBuildStats.zero()
+    let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, mut stats)?
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
+        .Some(ps) => (ps.lib, ps.entry.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    let lbl = non_empty_label(desc.label, "d3d12-gfx")
+    let (pso, meta) = match (try cache.probe_or_compile_render_v2(
+        .Some(prep.key),
+        prep.vs_stage.lib, prep.vs_stage.entry,
+        fs_lib, fs_name,
+        prep.input_layout.attributes.view_of(),
+        prep.input_layout.layouts.view_of(),
+        prep.colors.view_of(),
+        prep.opts,
+        lbl,
+    )) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            release_prepared_graphics_libs(prep)
+            fail err_from_core(e)
+        }
+    }
+    stats.archive_hit = meta.outcome == .ArchiveHit
+    if meta.outcome == .Compiled {
+        if (try cache.flush_if_threshold()) is .Err(fe) {
+            let _ = fe.message()
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
+    (move built, stats)
 }
 
 /// Clone `p`, retaining all owned Metal handles.

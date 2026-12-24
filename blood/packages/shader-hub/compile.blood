@@ -805,6 +805,7 @@ priv fn build_compiled_miss(
     input_hash: shader_types.Hash128,
     toolchain: Option<shader_tools.MetalToolchain>,
     fingerprint: str,
+    build_id: str,
 ) -> (shader_types.CompiledShader, CompiledArtifact) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
     if producer == .PassthroughMtlb {
         let info = try { shader_tools.parse_metallib(req.bytes)? } catch {
@@ -854,7 +855,7 @@ priv fn build_compiled_miss(
 
     if producer == .NativeSm13 {
         let (target, _, _) = validate_sm13_compile_profile(req)?
-        let ident = sm13_identity_for(req, fingerprint)?
+        let ident = sm13_identity_for_build(req, fingerprint, build_id)?
         let spec = native_sm13.ToolchainSpec {
             compiler: ident.compiler.clone()
             toolchain: ident.toolchain.clone()
@@ -1002,7 +1003,8 @@ pub fn compile_to_metallib_with_fingerprint(
 ) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
     let (fmt, producer) = resolve_format_and_producer(req)?
     let input_hash = shader_types.hash128(req.bytes)
-    let key = cache_key_for_producer(req, producer, toolchain_fingerprint)?
+    let build_id = resolve_shader_build(req)
+    let key = cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?
 
     let cached_opt = try { cache.load(key)? } catch {
         e => fail map_cache_err(e)
@@ -1033,6 +1035,7 @@ pub fn compile_to_metallib_with_fingerprint(
         input_hash,
         toolchain,
         toolchain_fingerprint,
+        build_id,
     )?
     try { cache.store(move compiled)? } catch {
         e => fail map_cache_err(e)
@@ -1069,7 +1072,8 @@ pub fn compile_to_metallib_uncached_with_fingerprint(
 ) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
     let (fmt, producer) = resolve_format_and_producer(req)?
     let input_hash = shader_types.hash128(req.bytes)
-    let key = cache_key_for_producer(req, producer, toolchain_fingerprint)?
+    let build_id = resolve_shader_build(req)
+    let key = cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?
     let (_, artifact) = build_compiled_miss(
         req,
         fmt,
@@ -1078,6 +1082,7 @@ pub fn compile_to_metallib_uncached_with_fingerprint(
         input_hash,
         toolchain,
         toolchain_fingerprint,
+        build_id,
     )?
     artifact
 }

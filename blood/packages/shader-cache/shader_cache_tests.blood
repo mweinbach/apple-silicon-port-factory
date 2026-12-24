@@ -696,3 +696,67 @@ test "shader cache and precompile index round trip on real TempDir" {
         assert cache.clear()? == 1
     }
 }
+
+test "v4 read_only fallback sealed fallback and PORT_SHADER_BUILD helpers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.unset(ENV_SHADER_BUILD)
+        std.sys.Env.Test.unset(pso_manifest.ENV_SHADER_CACHE_FALLBACK)
+        assert shader_build_from_env().is_none()
+        assert fallback_dir_from_env().is_none()
+        assert native_namespace_from_env("metal-4.1", .Strict).is_none()
+
+        std.sys.Env.Test.set(ENV_SHADER_BUILD, "  build-abc123  ")
+        std.sys.Env.Test.set(pso_manifest.ENV_SHADER_CACHE_FALLBACK, "  /bundle/Shaders  ")
+        assert shader_build_from_env() == .Some("build-abc123")
+        assert fallback_dir_from_env() == .Some("/bundle/Shaders")
+        let ns_opt = native_namespace_from_env("metal-4.1", .Strict)
+        assert ns_opt.is_some()
+        let fp_bytes: [u8] = "metal-4.1"
+        let expected_ns = shader_types.recorded_native_namespace_for("build-abc123", shader_types.hash128(fp_bytes), .Strict)
+        assert ns_opt == .Some(expected_ns.clone())
+        std.sys.Env.Test.set(pso_manifest.ENV_SHADER_CACHE_FALLBACK, "off")
+        assert fallback_dir_from_env().is_none()
+
+        // Seed a read-only bundle namespace dir with one .aw2s entry.
+        let ns = expected_ns.clone()
+        let key = shader_types.Hash128.from_parts(0x9001u64, 0x9002u64)
+        let sh = make_test_shader(key, .NativeDxil, .MacOS, 26u16, 0u16, "fb_kernel", false)
+        let raw = encode_aw2s(sh)
+        let fb_ns_dir = "/bundle/$ns"
+        let fb_file = "$fb_ns_dir/${sharded_rel_path(key, AW2S_EXT)}"
+        write_atomic(fb_file, raw)?
+
+        // `open_read_only_fallback`: hits fallback, never writes, forbids enabling copy-on-hit.
+        let ro = ShaderCache.open_read_only_fallback(ns, fb_ns_dir, 16u64 << 20)?
+        assert !ro.copy_on_fallback_hit()
+        assert (try ro.set_copy_on_fallback_hit(true)) is .Err(.Sealed { .. })
+        assert ro.fallback_entry_path(key) == .Some(fb_file.clone())
+        assert ro.fallback_metallib_path(key).is_some()
+        assert ro.load(key)?.is_some()
+        assert !std.sys.Fs.exists("/primary")?
+        // Verify fallback file stayed byte-identical.
+        assert std.sys.Fs.read(fb_file)? == raw
+
+        // `open_sealed_with_fallback`: serves fallback without writing to primary.
+        let prim_cfg = shader_types.CacheConfig {
+            disk_dir: .Some("/primary")
+            memory_limit_bytes: 16u64 << 20
+        }
+        let sealed = ShaderCache.open_sealed_with_fallback(prim_cfg, ns, .Native, .Some(fb_ns_dir.clone()), .Some(ns.clone()))?
+        assert sealed.load(key)?.is_some()
+        assert !std.sys.Fs.exists("/primary/$ns/${sharded_rel_path(key, AW2S_EXT)}")?
+
+        // `with_fallback_root` with `copy_on_hit = false` resolves `<root>/<ns>` without copying into primary.
+        let rw_no_copy = ShaderCache.with_fallback_root(prim_cfg, ns, .Some("/bundle"), false)?
+        assert !rw_no_copy.copy_on_fallback_hit()
+        assert rw_no_copy.load(key)?.is_some()
+        assert !std.sys.Fs.exists("/primary/$ns/${sharded_rel_path(key, AW2S_EXT)}")?
+        rw_no_copy.set_fallback_dir(.None, .None)?
+        assert rw_no_copy.fallback_entry_path(key).is_none()
+
+        // `with_fallback_root` when namespace is absent leaves fallback unset cleanly.
+        let missing_fb = ShaderCache.with_fallback_root(prim_cfg, ns, .Some("/no-such-bundle"), false)?
+        assert missing_fb.fallback_entry_path(key).is_none()
+        assert missing_fb.load(key)?.is_none()
+    }
+}

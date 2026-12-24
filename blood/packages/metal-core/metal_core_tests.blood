@@ -860,3 +860,341 @@ test "global_writer does not deadlock when manifest env vars are unset" {
         assert metal_core.recipes.global_writer().is_none()
     }
 }
+
+priv struct InFlightTestState {
+    table: metal_core.pipeline.InFlightTable
+    key: shader_types.Hash128
+    start: std.sync.Barrier
+    leaders: Atomic<u64>
+    waiters: Atomic<u64>
+    ready: Atomic<u64>
+}
+
+priv fn in_flight_worker(move st: Shared<InFlightTestState>) {
+    Shared.with(st) { s =>
+        let _ = s.start.wait()
+        loop {
+            if s.ready.load(.Acquire) != 0u64 {
+                break
+            }
+            match s.table.try_begin(s.key) {
+                .Leader => {
+                    if s.ready.load(.Acquire) != 0u64 {
+                        s.table.finish(s.key)
+                        break
+                    }
+                    let _ = s.leaders.fetch_add(1u64, .AcqRel)
+                    let sem = std.sync.Semaphore.new(0)
+                    let _ = sem.acquire_timeout(1, std.time.nanos(25_000_000u64))
+                    s.ready.store(1u64, .Release)
+                    s.table.finish(s.key)
+                    break
+                }
+                .Waiter { epoch } => {
+                    let _ = s.waiters.fetch_add(1u64, .Relaxed)
+                    s.table.wait(s.key, epoch)
+                }
+            }
+        }
+    }
+    Shared.release(move st)
+}
+
+test "in_flight_table coalesces concurrent callers to one leader" {
+    provide { std.tasks.PoolTasks } {
+        let workers: u64 = 8u64
+        let table = metal_core.pipeline.InFlightTable.new()
+        defer table.close()
+        let st = Shared.new(InFlightTestState {
+            table
+            key: shader_types.Hash128.from_parts(0x4242u64, 0x7777u64)
+            start: std.sync.Barrier.new(workers)
+            leaders: Atomic.new(0u64)
+            waiters: Atomic.new(0u64)
+            ready: Atomic.new(0u64)
+        })
+        defer Shared.release(move st)
+        scope {
+            let t0 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t1 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t2 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t3 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t4 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t5 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t6 = fork { let s = st.share(); in_flight_worker(move s) }
+            let t7 = fork { let s = st.share(); in_flight_worker(move s) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+            t4.join_ok()
+            t5.join_ok()
+            t6.join_ok()
+            t7.join_ok()
+        }
+        let (leaders, ready, waiters) = Shared.with(st) { s =>
+            (s.leaders.load(.Acquire), s.ready.load(.Acquire), s.waiters.load(.Relaxed))
+        }
+        assert leaders == 1u64
+        assert ready == 1u64
+        assert waiters >= workers - 1u64
+        assert table.wait_count() >= workers - 1u64
+    }
+}
+
+priv struct LimiterTestState {
+    limiter: metal_core.pipeline.CompileLimiter
+    start: std.sync.Barrier
+    in_flight: Atomic<u64>
+    observed_peak: Atomic<u64>
+    completed: Atomic<u64>
+}
+
+priv fn limiter_worker(move st: Shared<LimiterTestState>) {
+    Shared.with(st) { s =>
+        let _ = s.start.wait()
+        s.limiter.acquire()
+        let cur = s.in_flight.fetch_add(1u64, .AcqRel) + 1u64
+        let _ = metal_core.atomic_fetch_max_u64(s.observed_peak, cur)
+        let sem = std.sync.Semaphore.new(0)
+        let _ = sem.acquire_timeout(1, std.time.nanos(20_000_000u64))
+        let _ = s.in_flight.fetch_sub(1u64, .AcqRel)
+        let _ = s.completed.fetch_add(1u64, .Relaxed)
+        s.limiter.release()
+    }
+    Shared.release(move st)
+}
+
+test "compile_limiter bounds max concurrency and default formula" {
+    assert metal_core.pipeline.default_compile_concurrency(1u32) == 1u64
+    assert metal_core.pipeline.default_compile_concurrency(4u32) == 1u64
+    assert metal_core.pipeline.default_compile_concurrency(16u32) == 4u64
+    assert metal_core.pipeline.default_compile_concurrency(32u32) == 6u64
+    assert metal_core.pipeline.default_compile_concurrency(128u32) == 6u64
+
+    provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Env.Test.unset(metal_core.pipeline.ENV_MAX_PSO_COMPILES)
+        assert metal_core.pipeline.compile_concurrency_from_env_with_default(4u64) == 4u64
+        std.sys.Env.Test.set(metal_core.pipeline.ENV_MAX_PSO_COMPILES, "3")
+        assert metal_core.pipeline.compile_concurrency_from_env_with_default(4u64) == 3u64
+        std.sys.Env.Test.set(metal_core.pipeline.ENV_MAX_PSO_COMPILES, "0")
+        assert metal_core.pipeline.compile_concurrency_from_env_with_default(4u64) == 0u64
+
+        let st = Shared.new(LimiterTestState {
+            limiter: metal_core.pipeline.CompileLimiter.new(2u64)
+            start: std.sync.Barrier.new(6u64)
+            in_flight: Atomic.new(0u64)
+            observed_peak: Atomic.new(0u64)
+            completed: Atomic.new(0u64)
+        })
+        defer Shared.release(move st)
+        scope {
+            let t0 = fork { let s = st.share(); limiter_worker(move s) }
+            let t1 = fork { let s = st.share(); limiter_worker(move s) }
+            let t2 = fork { let s = st.share(); limiter_worker(move s) }
+            let t3 = fork { let s = st.share(); limiter_worker(move s) }
+            let t4 = fork { let s = st.share(); limiter_worker(move s) }
+            let t5 = fork { let s = st.share(); limiter_worker(move s) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+            t4.join_ok()
+            t5.join_ok()
+        }
+        Shared.with(st) { s =>
+            assert s.completed.load(.Relaxed) == 6u64
+            assert s.limiter.active() == 0u64
+            assert s.limiter.peak_active() == 2u64
+            assert s.observed_peak.load(.Acquire) <= 2u64
+            assert s.observed_peak.load(.Acquire) == 2u64
+            s.limiter.set_limit(5u64)
+            assert s.limiter.limit() == 5u64
+        }
+    }
+}
+
+test "xpc retry gate retries transient disconnects up to twice and skips objc exceptions" {
+    assert metal_core.pipeline.is_transient_xpc_error("XPC_ERROR_CONNECTION_INTERRUPTED")
+    assert metal_core.pipeline.is_transient_xpc_error("Compiler failed: interrupted connection to service")
+    assert !metal_core.pipeline.is_transient_xpc_error("Objective-C exception: XPC_ERROR_CONNECTION_INTERRUPTED")
+    assert !metal_core.pipeline.is_transient_xpc_error("syntax error in MSL")
+
+    let gate = metal_core.RwLock.new()
+    // Succeeds on 3rd attempt after 2 transient XPC disconnects.
+    let calls1 = Atomic.new(0u64)
+    let r1 = metal_core.pipeline.retry_on_xpc_with_backoffs<u64, str>(
+        gate,
+        0u64,
+        0u64,
+        { =>
+            let n = calls1.fetch_add(1u64, .Relaxed) + 1u64
+            if n < 3u64 { .Err("XPC_ERROR_CONNECTION_INTERRUPTED") } else { .Ok(99u64) }
+        },
+        { e => e.clone() },
+    )
+    assert r1 == .Ok(99u64)
+    assert calls1.load(.Relaxed) == 3u64
+
+    // Stops after 3 total attempts when all fail with XPC disconnect.
+    let calls2 = Atomic.new(0u64)
+    let r2 = metal_core.pipeline.retry_on_xpc_with_backoffs<u64, str>(
+        gate,
+        0u64,
+        0u64,
+        { =>
+            let _ = calls2.fetch_add(1u64, .Relaxed)
+            .Err("interrupted connection")
+        },
+        { e => e.clone() },
+    )
+    assert r2 == .Err("interrupted connection")
+    assert calls2.load(.Relaxed) == 3u64
+
+    // Does not retry non-XPC or Objective-C exception errors.
+    let calls3 = Atomic.new(0u64)
+    let r3 = metal_core.pipeline.retry_on_xpc_with_backoffs<u64, str>(
+        gate,
+        0u64,
+        0u64,
+        { =>
+            let _ = calls3.fetch_add(1u64, .Relaxed)
+            .Err("Objective-C exception: XPC_ERROR_CONNECTION_INTERRUPTED")
+        },
+        { e => e.clone() },
+    )
+    assert r3 is .Err(_)
+    assert calls3.load(.Relaxed) == 1u64
+}
+
+test "shader validation archive isolation M4IX sidecar roundtrip flush threshold and compiler pool" {
+    let normal = metal_core.pipeline.archive_dir_name_for("Apple M3 Ultra", "27.3.0", false)
+    let isolated = metal_core.pipeline.archive_dir_name_for("Apple M3 Ultra", "27.3.0", true)
+    assert isolated == "$normal-sv"
+    assert isolated != normal
+
+    // Pure `M4IX` sidecar encode/decode round-trip.
+    let k1 = shader_types.Hash128.from_parts(0xA1u64, 0xB1u64)
+    let k2 = shader_types.Hash128.from_parts(0xA2u64, 0xB2u64)
+    let keys: [pso_manifest.ExpectedCacheKey; 2] = [.Compute { key: k1 }, .Render { key: k2 }]
+    let encoded = pso_manifest.encode_archive_index(4096u64, keys, false)
+    let decoded = pso_manifest.decode_archive_index(encoded.view_of(), 4096u64)?
+    assert decoded.keys.len() == 2u64
+    assert decoded.has_unkeyed == .Some(false)
+    // Mismatched archive length must fail decoding cleanly.
+    assert (try pso_manifest.decode_archive_index(encoded.view_of(), 8192u64)).is_err()
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_v4_pso_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = require_device()?
+
+        // Bounded `CompilerPool` caps materialized compilers and reuses them round-robin.
+        let ser = port_metal4.PipelineSerializer.new(dev.dev, port_metal4.SERIALIZER_CAPTURE_BINARIES)?
+        defer port_metal4.release(ser.handle())
+        let cpool = metal_core.pipeline.CompilerPool.new(dev.dev, ser, 2u64, "test-pool")
+        assert cpool.capacity() == 2u64
+        let c0 = cpool.acquire_retained()?
+        let c1 = cpool.acquire_retained()?
+        let c2 = cpool.acquire_retained()?
+        assert cpool.len() == 2u64
+        assert c2.handle().raw == c0.handle().raw
+        port_metal4.release(c0.handle())
+        port_metal4.release(c1.handle())
+        port_metal4.release(c2.handle())
+        cpool.close()
+
+        // Two flushed archives (a1 has k1, a2 has k2): reopen and verify O(1) indexed probe (1 probe!).
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 8
+            flush_on_drop: false
+        }
+        let cache = metal_core.pipeline.PipelineCache.open_with_options(dev.dev, cfg, .None, 2u64, 2u64)?
+        assert cache.compile_concurrency() == 2u64
+        assert !cache.needs_flush()
+
+        let msl1 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void m4ix_a(device uint *o [[buffer(0)]]) { o[0] = 1u; }\n"
+        let msl2 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void m4ix_b(device uint *o [[buffer(0)]]) { o[0] = 2u; }\n"
+        let l1 = cache.library_from_source("m4ix_a", msl1)?
+        let l2 = cache.library_from_source("m4ix_b", msl2)?
+        defer port_metal4.release(l1.handle())
+        defer port_metal4.release(l2.handle())
+        let d1 = metal_core.pipeline.ComputePipelineDesc { compute: metal_core.pipeline.function_descriptor(l1, "m4ix_a"), label: "m4ix_a" }
+        let d2 = metal_core.pipeline.ComputePipelineDesc { compute: metal_core.pipeline.function_descriptor(l2, "m4ix_b"), label: "m4ix_b" }
+
+        let (p1, _) = cache.compute_pipeline_with_meta(.Some(k1), d1)?
+        port_metal4.release(p1.handle())
+        assert !cache.needs_flush()
+        assert cache.flush_if_threshold()?.is_none()
+        let f1 = cache.flush()?
+        match f1 {
+            .Some(f1_path) => assert std.sys.Fs.exists(pso_manifest.idx_path(f1_path))?
+            .None => assert false
+        }
+
+        cache.set_flush_threshold(1u64)
+        let (p2, _) = cache.compute_pipeline_with_meta(.Some(k2), d2)?
+        port_metal4.release(p2.handle())
+        assert cache.needs_flush()
+        assert cache.flush_if_threshold()?.is_some()
+        assert !cache.needs_flush()
+        cache.close()
+
+        let cache2 = metal_core.pipeline.PipelineCache.open(dev.dev, cfg)?
+        assert cache2.loaded_archive_count() == 2u64
+        assert cache2.indexed_key_count() == 2u64
+        assert cache2.unindexed_archive_count() == 0u64
+        let probes_before = cache2.archive_probes()
+        let hit_res = metal_core.pipeline.run_archive_only() {
+            try cache2.compute_pipeline_with_meta(.Some(k1), d1)
+        }
+        let (p_hit, meta) = hit_res?
+        port_metal4.release(p_hit.handle())
+        assert meta.outcome == .ArchiveHit
+        assert cache2.archive_probes() - probes_before == 1u64
+        cache2.close()
+    }
+}
+
+test "run_sync_resident releases residency read lock before waiting on GPU" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        let ran = Atomic.new(0u64)
+        dev.run_sync_resident("v4-sync-smoke") { _ =>
+            let _ = ran.fetch_add(1u64, .Relaxed)
+        }?
+        assert ran.load(.Relaxed) == 1u64
+        // Residency write lock must be immediately acquirable after and during uncommitted GPU wait.
+        let got_write = dev.with_residency_write_lock() { true }
+        assert got_write == .Some(true)
+        let q = port_metal4.CommandQueue.new(dev.dev)?
+        defer port_metal4.release(q.handle())
+        dev.attach_residency(q)
+        let ev = port_metal4.SharedEvent.new(dev.dev)?
+        defer port_metal4.release(ev.handle())
+        q.wait_event(ev, 1u64)
+        let alloc = port_metal4.CommandAllocator.new(dev.dev)?
+        let cb = port_metal4.CommandBuffer.new(dev.dev)?
+        let sem = port_metal4.Semaphore.create(0)?
+        let fb = port_metal4.CommitFeedback.new()?
+        defer port_metal4.release(alloc.handle())
+        defer port_metal4.release(cb.handle())
+        defer sem.release()
+        defer port_metal4.release(fb.handle())
+        cb.begin(alloc)
+        cb.end()
+        let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+        let cr = dev.with_committed_residency() {
+            try q.commit_with_feedback(cbs, port_metal4.AtomicSlot.null(), sem, fb)
+        }
+        cr?
+        // GPU is still stalled waiting on `ev == 1`, yet write lock succeeds immediately.
+        assert fb.read()?.is_none()
+        assert dev.with_residency_write_lock() { 7u32 } == .Some(7u32)
+        ev.set_signaled_value(1u64)
+        assert sem.wait_ns(5_000_000_000u64)? == .Signaled
+        let info_opt = fb.read()?
+        assert info_opt is .Some(info) && !info.has_error
+    }
+}

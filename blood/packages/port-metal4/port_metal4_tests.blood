@@ -2110,3 +2110,155 @@ test "misaligned optional handles rejected by resolve_counter_heap and bridge en
         assert (try FrameInterpolator.new(dev, compiler, fd)) is .Err(.InvalidArgument { .. })
     }
 }
+
+test "v4 abi sizes activity token qos caps commit feedback and selectors" {
+    assert std.mem.size_of<CommitFeedbackRaw>() == 24 && std.mem.align_of<CommitFeedbackRaw>() == 8
+    assert std.mem.size_of<TemporalScalerOffsets>() == 40 && std.mem.align_of<TemporalScalerOffsets>() == 4
+    assert std.mem.size_of<SparseTextureUpdateOp>() == 48 && std.mem.align_of<SparseTextureUpdateOp>() == 8
+    assert std.mem.size_of<SparseTextureCopyOp>() == 56 && std.mem.align_of<SparseTextureCopyOp>() == 4
+    assert std.mem.size_of<SparseBufferUpdateOp>() == 32 && std.mem.align_of<SparseBufferUpdateOp>() == 8
+    assert std.mem.size_of<SparseBufferCopyOp>() == 24 && std.mem.align_of<SparseBufferCopyOp>() == 8
+
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        // Latency-critical process activity + Darwin thread QoS + logical CPU count.
+        assert logical_cpu_count() >= 1u32
+        assert set_thread_qos(QOS_CLASS_USER_INITIATED, 0i32)
+        let tok = begin_latency_critical_activity()
+        assert !tok.is_null()
+        end_activity(tok)
+        end_activity(ActivityToken.null())
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        if !dev.supports_metal4() {
+            return
+        }
+
+        // Device caps & calibrated CPU/GPU timestamps.
+        assert dev.argument_buffers_support() >= ARG_BUFFERS_TIER_2
+        assert dev.read_write_texture_support() >= RW_TEXTURE_TIER_1
+        assert dev.max_arg_buffer_sampler_count() >= 16u64
+        let (cpu_ts, gpu_ts) = dev.sample_timestamps()?
+        assert cpu_ts > 0u64 && gpu_ts > 0u64
+
+        // `Library.from_path` rejects missing files cleanly.
+        assert (try Library.from_path(dev, "/nonexistent/aspf_missing_v4.metallib")).is_err()
+
+        // `CommitFeedback` + `commit_with_feedback` + empty-slice rejection.
+        let q = CommandQueue.new(dev)?
+        let alloc = CommandAllocator.new(dev)?
+        let cb = CommandBuffer.new(dev)?
+        let sem = Semaphore.create(0)?
+        let fb = CommitFeedback.new()?
+        defer release(q.handle())
+        defer release(alloc.handle())
+        defer release(cb.handle())
+        defer sem.release()
+        defer release(fb.handle())
+        assert fb.read()?.is_none()
+        assert (try q.commit_with_feedback([], AtomicSlot.null(), sem, fb)) is .Err(.InvalidArgument { .. })
+        cb.begin(alloc)
+        cb.end()
+        q.commit_with_feedback([cb], AtomicSlot.null(), sem, fb)?
+        assert sem.wait_ns(5_000_000_000u64)? == .Signaled
+        let fb_info = fb.read()?
+        assert fb_info is .Some(info) && !info.has_error && info.gpu_end_time >= info.gpu_start_time
+
+        // Function constants, specialized function descriptor, static linking, and `ComputePipeline.new_v4`.
+        let ser_desc = PipelineSerializer.new(dev, SERIALIZER_CAPTURE_DESCRIPTORS)?
+        defer release(ser_desc.handle())
+        let comp = Compiler.new_with_serializer(dev, ser_desc, "v4-test-comp")?
+        defer release(comp.handle())
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint kScale [[function_constant(0)]];\n[[visible]] uint helper_add(uint x) { return x + kScale; }\nkernel void spec_cs(device uint *out [[buffer(0)]], visible_function_table<uint(uint)> tbl [[buffer(1)]]) { out[0] = tbl[0](2u); }\n"
+        let lib = comp.library_from_source("v4-spec", msl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(lib.handle())
+
+        let fc = FunctionConstants.new()?
+        defer release(fc.handle())
+        fc.set_u32(0u32, 40u32)?
+        let spec_fn = FunctionDescriptor.specialized(lib, "spec_cs", "spec_cs_40", fc)?
+        let vis_fn = FunctionDescriptor.specialized(lib, "helper_add", "helper_add_40", fc)?
+        defer release(spec_fn.handle())
+        defer release(vis_fn.handle())
+        let link = StaticLinkingDescriptor.new([vis_fn], [])?
+        defer release(link.handle())
+
+        let pso = ComputePipeline.new_v4(
+            comp, [], ser_desc, spec_fn, link, ComputePipelineOpts.defaults(), "v4-spec-pso",
+        )?
+        defer release(pso.handle())
+
+        // Function handle lookup + VFT/IFT population.
+        let fh = pso.function_handle_by_name("helper_add_40")?
+        defer release(fh.handle())
+        assert fh.name() == "helper_add_40"
+        let vft = VisibleFunctionTable.new(pso, 1u32, "v4-vft")?
+        defer release(vft.handle())
+        vft.set_function(fh, 0u32)?
+        let ift = IntersectionFunctionTable.new(pso, 1u32, "v4-ift")?
+        defer release(ift.handle())
+        ift.set_visible_function_table(vft, 0u32)?
+        let arg_buf = Buffer.new(dev, 256u64, RESOURCE_STORAGE_SHARED, "v4-ift-buf")?
+        defer release(arg_buf.handle())
+        ift.set_buffer(arg_buf, 0u64, 0u32)?
+        ift.set_opaque_curve(0u32, 0u32)?
+
+        // `serializeAsPipelinesScriptWithError:` produces non-empty bytes from `CAPTURE_DESCRIPTORS`.
+        let script = ser_desc.serialize_script()?
+        assert !script.is_empty()
+
+        // `set_object_threadgroup_memory_length` rejects null encoder / unaligned length (must be 16B aligned).
+        assert (try RenderEncoder.null().set_object_threadgroup_memory_length(16u32, 0u32)).is_err()
+        let tex = mk_priv_tex(dev, PIXEL_FORMAT_RGBA8_UNORM, 4u32, 4u32, TEXTURE_USAGE_RENDER_TARGET, "v4-rt")?
+        defer release(tex.handle())
+        alloc.reset()
+        cb.begin(alloc)
+        let re = cb.render_encoder([RenderPassColorDesc.clear_store(tex, 0.0, 0.0, 0.0, 1.0)])?
+        assert (try re.set_object_threadgroup_memory_length(7u32, 0u32)).is_err()
+        re.set_object_threadgroup_memory_length(16u32, 0u32)?
+        re.end()
+        release(re.handle())
+        cb.end()
+
+        // `dispatch_threads_indirect` & `execute_commands_indirect` reject null encoders/ICBs cleanly.
+        assert (try ComputeEncoder.null().dispatch_threads_indirect(arg_buf.gpu_address())).is_err()
+        assert (try ComputeEncoder.null().execute_commands_indirect(IndirectCommandBuffer.null(), arg_buf.gpu_address())).is_err()
+        assert (try RenderEncoder.null().execute_commands_indirect(IndirectCommandBuffer.null(), arg_buf.gpu_address())).is_err()
+
+        // MetalFX temporal scaler min/max scale & offsets validation.
+        let min_s = temporal_scaler_min_scale(dev)
+        let max_s = temporal_scaler_max_scale(dev)
+        assert min_s >= 0.0 && max_s >= min_s
+        assert (try TemporalScaler.null().set_offsets(TemporalScalerOffsets.zero())).is_err()
+
+        // Placement sparse texture/buffer creation & empty-ops / invalid-page-size validation.
+        let std_desc = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 256u32, 256u32, TEXTURE_USAGE_SHADER_READ)
+        assert (try Texture.new_sparse(dev, std_desc, RESOURCE_STORAGE_PRIVATE, 999u32, "bad-sparse-tex")).is_err()
+        assert (try Buffer.new_sparse(dev, 65536u64, RESOURCE_STORAGE_PRIVATE, 999u32, "bad-sparse-buf")).is_err()
+        let stex = Texture.new_sparse(dev, std_desc, RESOURCE_STORAGE_PRIVATE, SPARSE_PAGE_SIZE_64, "v4-sparse-tex")?
+        let sbuf = Buffer.new_sparse(dev, 65536u64, RESOURCE_STORAGE_PRIVATE, SPARSE_PAGE_SIZE_64, "v4-sparse-buf")?
+        defer release(stex.handle())
+        defer release(sbuf.handle())
+        // Empty sparse-mapping ops are clean no-ops; null queue/resource is rejected.
+        q.update_texture_mappings(stex, Heap.null(), [])?
+        q.copy_texture_mappings(stex, stex, [])?
+        q.update_buffer_mappings(sbuf, Heap.null(), [])?
+        q.copy_buffer_mappings(sbuf, sbuf, [])?
+        assert (try CommandQueue.null().update_texture_mappings(stex, Heap.null(), [])).is_err()
+        assert (try q.update_buffer_mappings(Buffer.null(), Heap.null(), [])).is_err()
+
+        // `fc.reset()` resets cleanly; `FunctionDescriptor.library` creates a valid handle.
+        fc.reset()
+        let lib_fn = FunctionDescriptor.library(lib, "spec_cs")?
+        release(lib_fn.handle())
+
+        // `ComputePipeline.new_v4` rejects null `fn_desc`.
+        assert (try ComputePipeline.new_v4(
+            comp, [], PipelineSerializer.null(), FunctionDescriptor.null(),
+            StaticLinkingDescriptor.null(), ComputePipelineOpts.defaults(), "bad-v4",
+        )).is_err()
+    }
+}

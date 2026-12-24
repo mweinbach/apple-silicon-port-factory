@@ -1681,3 +1681,232 @@ test "versioned memory root signature decode and live root buffer upload" {
         assert std.bytes.load_u32_le(back, 4) == 0xCAFE_BABEu32
     }
 }
+
+priv fn make_fake_mtlb(tag_byte: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_byte(0x4Du8)
+    b.push_byte(0x54u8)
+    b.push_byte(0x4Cu8)
+    b.push_byte(0x42u8)
+    for _ in 4u64..96u64 {
+        b.push_byte(tag_byte)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "stage_cache disk hit miss fallback atomic write and key sensitivity" {
+    let base_src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {}\n"
+    let k0 = stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false, "msl", "27.3.0")
+    assert k0 != stage_disk_key("$base_src ", "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false, "msl", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k2", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false, "msl", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_1, port_metal4.MATH_MODE_SAFE, false, "msl", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_FAST, false, "msl", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, true, "msl", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false, "native-dxil", "27.3.0")
+    assert k0 != stage_disk_key(base_src, "k", port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false, "msl", "27.4.0")
+    assert default_stage_cache_dir_from_pso_dir("/tmp/pso") == "/tmp/pso/stage-metallib"
+    assert stage_disk_rel_path(k0).ends_with(".metallib")
+
+    provide { std.sys.MemFs } {
+        let fb_payload = make_fake_mtlb(0xAAu8)
+        let rw_payload = make_fake_mtlb(0xBBu8)
+        let k_fb = shader_types.Hash128.from_parts(0x101u64, 0x202u64)
+        let k_rw = shader_types.Hash128.from_parts(0x303u64, 0x404u64)
+        let k_bad = shader_types.Hash128.from_parts(0x505u64, 0x606u64)
+
+        // Seed read-only fallback dir.
+        write_stage_metallib_atomic("/bundle/ShaderCache", k_fb, fb_payload.view_of())?
+        let fb_path = std.path.join("/bundle/ShaderCache", stage_disk_rel_path(k_fb))
+
+        // Invalid/truncated payload is rejected by writer.
+        let bad_payload: [u8; 4] = [0x4Du8, 0x54u8, 0x4Cu8, 0x42u8]
+        assert (try write_stage_metallib_atomic("/rw", k_bad, bad_payload)) is .Err(.InvalidArgument { .. })
+        // Corrupt file on disk is treated as a miss.
+        let bad_path = std.path.join("/rw", stage_disk_rel_path(k_bad))
+        if (try std.path.parent(bad_path)) is .Ok(p) {
+            std.sys.Fs.make_dir_all(p)?
+        }
+        std.sys.Fs.write(bad_path, [0x00u8, 0x01u8, 0x02u8, 0x03u8])?
+
+        let sc = StageCache.new()
+        sc.set_stage_cache_dirs(.Some("/rw"), .Some("/bundle/ShaderCache"))
+        sc.set_compiler_version_tag("sdk-27.3")
+        assert sc.compiler_version_tag() == "sdk-27.3"
+        assert sc.stage_cache_dirs() == (.Some("/rw"), .Some("/bundle/ShaderCache"))
+
+        // Corrupt entry misses.
+        assert sc.lookup_disk_metallib(k_bad).is_none()
+        assert sc.disk_misses == 1u64
+
+        // Fallback entry hits without mutating fallback or copying into rw.
+        let compiles = Atomic.new(0u64)
+        let (got_fb, hit_fb) = sc.get_or_compile_metallib(k_fb) {
+            let _ = compiles.fetch_add(1u64, .Relaxed)
+            .Ok(make_fake_mtlb(0xCCu8))
+        }?
+        assert hit_fb
+        assert got_fb == fb_payload
+        assert compiles.load(.Relaxed) == 0u64
+        assert sc.disk_hits == 1u64
+        assert std.sys.Fs.read(fb_path)? == fb_payload
+        assert !std.sys.Fs.exists(std.path.join("/rw", stage_disk_rel_path(k_fb)))?
+
+        // Miss invokes hook once and atomically persists into rw; second lookup hits disk.
+        let (got_rw1, hit_rw1) = sc.get_or_compile_metallib(k_rw) {
+            let _ = compiles.fetch_add(1u64, .Relaxed)
+            .Ok(rw_payload.clone())
+        }?
+        assert !hit_rw1
+        assert got_rw1 == rw_payload
+        assert compiles.load(.Relaxed) == 1u64
+
+        let (got_rw2, hit_rw2) = sc.get_or_compile_metallib(k_rw) {
+            let _ = compiles.fetch_add(1u64, .Relaxed)
+            .Ok(make_fake_mtlb(0xDDu8))
+        }?
+        assert hit_rw2
+        assert got_rw2 == rw_payload
+        assert compiles.load(.Relaxed) == 1u64
+        assert sc.disk_hits == 2u64
+
+        // `rw_dir` overrides `fallback_dir` for the same key.
+        sc.store_disk_metallib(k_fb, rw_payload.view_of())?
+        assert sc.lookup_disk_metallib(k_fb) == .Some(rw_payload.clone())
+
+        // `from_pso_cache_dir` derives `<pso_dir>/stage-metallib`.
+        let derived = StageCache.from_pso_cache_dir("/var/pso", .Some("/bundle/stage"))
+        assert derived.stage_cache_dirs() == (.Some("/var/pso/stage-metallib"), .Some("/bundle/stage"))
+    }
+}
+
+priv fn concurrent_stage_pso_worker(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    move stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    move start: std.sync.Shared<std.sync.Barrier>,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    let _ = std.sync.Shared.with(start) { b => b.wait() }
+    let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void sc_dedup_cs(device uint *o [[buffer(0)]], uint id [[thread_position_in_grid]]) { o[id] = id; }\n"
+    let desc = ComputePipelineDesc {
+        shader: .Msl { source: msl, entry: "sc_dedup_cs" }
+        threadgroup_size: .Some([32u32, 1u32, 1u32])
+        pin_threadgroup_size: true
+        label: "sc-dedup"
+    }
+    let ok = match (try ComputePipeline.create_v2_cached(
+        dev, compiler, [], port_metal4.PipelineSerializer.null(), stage_cache, desc,
+    )) {
+        .Ok((pso, _)) => {
+            pso.close()
+            true
+        }
+        .Err(_) => false
+    }
+    std.sync.Shared.release(move start)
+    std.sync.Shared.release_mutex(move stage_cache)
+    ok
+}
+
+priv fn close_stage_cache_box(
+    move b: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) needs { port_metal4.Metal4Ffi } {
+    std.sync.Shared.with_mutex(b) { mut c => c.close() }
+    std.sync.Shared.release_mutex(move b)
+}
+
+test "stage_cache single_flight dedup and create_with_cache pins threadgroup size with archive hit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_pipe_v4_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+
+        // Global wiring helpers round-trip and `pso_archive_device_dir` matches validation flag.
+        set_stage_cache_dirs(.Some("/tmp/rw-stage"), .Some("/tmp/fb-stage"))
+        set_compile_concurrency(3u64)
+        assert stage_cache_dirs() == (.Some("/tmp/rw-stage"), .Some("/tmp/fb-stage"))
+        let sc_cfg = StageCache.new()
+        apply_global_stage_cache_config(mut sc_cfg)
+        assert sc_cfg.stage_cache_dirs() == (.Some("/tmp/rw-stage"), .Some("/tmp/fb-stage"))
+        assert sc_cfg.compile_concurrency() == .Some(3u64)
+        set_stage_cache_dirs(.None, .None)
+        let pso_dir = pso_archive_device_dir(dev, tmp.path())
+        assert pso_dir.starts_with(tmp.path())
+        if dev.is_shader_validation_active() {
+            assert pso_dir.ends_with("-sv")
+        }
+
+        // Single-flight dedup across 4 concurrent threads compiling the exact same compute stage.
+        let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(compiler.handle())
+        let sc_box = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc_box)
+        let start = std.sync.Shared.new(std.sync.Barrier.new(4u64))
+        defer std.sync.Shared.release(move start)
+        scope {
+            let w0 = fork { let s = sc_box.share(); let b = start.share(); concurrent_stage_pso_worker(dev, compiler, move s, move b) }
+            let w1 = fork { let s = sc_box.share(); let b = start.share(); concurrent_stage_pso_worker(dev, compiler, move s, move b) }
+            let w2 = fork { let s = sc_box.share(); let b = start.share(); concurrent_stage_pso_worker(dev, compiler, move s, move b) }
+            let w3 = fork { let s = sc_box.share(); let b = start.share(); concurrent_stage_pso_worker(dev, compiler, move s, move b) }
+            let r0 = w0.join_ok()
+            let r1 = w1.join_ok()
+            let r2 = w2.join_ok()
+            let r3 = w3.join_ok()
+            assert r0 && r1 && r2 && r3
+        }
+        let (misses, hits, len) = std.sync.Shared.with_mutex(sc_box) { mut c => (c.misses, c.hits, c.len()) }
+        assert len == 1u64
+        assert misses == 1u64
+        assert hits == 3u64
+
+        // `create_with_cache` with `pin_threadgroup_size == true` must hit the flushed `.mtl4a` archive.
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 8
+            flush_on_drop: false
+        }
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void pinned_cs(device uint *o [[buffer(0)]]) { o[0] = 11u; }\n"
+        let desc = ComputePipelineDesc {
+            shader: .Msl { source: msl, entry: "pinned_cs" }
+            threadgroup_size: .Some([64u32, 1u32, 1u32])
+            pin_threadgroup_size: true
+            label: "pinned-cs"
+        }
+        let c1 = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch { e => fail err_from_core(e) }
+        let (p1, out1) = ComputePipeline.create_with_cache(dev, c1, desc)?
+        assert out1 == .Compiled
+        assert p1.threadgroup_size == [64u32, 1u32, 1u32]
+        p1.close()
+        let flushed = try { c1.flush()? } catch { e => fail err_from_core(e) }
+        assert flushed.is_some()
+        c1.close()
+
+        let c2 = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch { e => fail err_from_core(e) }
+        let (p2, out2) = ComputePipeline.create_with_cache(dev, c2, desc)?
+        assert out2 == .ArchiveHit
+        p2.close()
+        c2.close()
+
+        // `create_with_disk_cache` + periodic flush threshold = 1 auto-flushes on compile and sets stage dirs.
+        let c3 = try { metal_core.pipeline.PipelineCache.open_with_options(dev, cfg, .None, 2u64, 1u64)? } catch {
+            e => fail err_from_core(e)
+        }
+        let sc3 = std.sync.Shared.new_mutex(StageCache.new())
+        defer close_stage_cache_box(move sc3)
+        let desc2 = ComputePipelineDesc {
+            shader: .Msl { source: "#include <metal_stdlib>\nusing namespace metal;\nkernel void pinned_cs2(device uint *o [[buffer(0)]]) { o[0] = 12u; }\n", entry: "pinned_cs2" }
+            threadgroup_size: .Some([32u32, 1u32, 1u32])
+            pin_threadgroup_size: true
+            label: "pinned-cs2"
+        }
+        let (p3, _) = ComputePipeline.create_with_disk_cache(dev, c3, sc3, desc2)?
+        p3.close()
+        assert !c3.needs_flush()
+        assert c3.stats().archives_written == 1u64
+        std.sync.Shared.with_mutex(sc3) { mut c =>
+            let (rw, _) = c.stage_cache_dirs()
+            assert rw.is_some()
+        }
+        c3.close()
+    }
+}

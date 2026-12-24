@@ -1140,3 +1140,63 @@ test "live xcrun metal compiles validates and caches all four backends" {
         }?
     }
 }
+
+test "v4 PORT_SHADER_BUILD canonical keys and SpirvMsl tag isolation" {
+    provide { std.sys.Env.Test } {
+        let fp = "xcrun-metal-4.1-test"
+        std.sys.Env.Test.unset(ENV_SHADER_BUILD)
+
+        let req_a = ShaderRequest.new(sample_spirv_compute())
+        let req_dxbc = ShaderRequest.new(sample_dxbc_cs5()?)
+        let req_sm13 = ShaderRequest.new(sample_sm13_vs1())
+        req_sm13.expected_stage = .Some(.Vertex)
+
+        assert resolve_shader_build(req_a) == ""
+        let k_unset = compute_cache_key_from_env(req_dxbc, fp)?
+        let k_sm13_unset = compute_cache_key_from_env(req_sm13, fp)?
+
+        std.sys.Env.Test.set(ENV_SHADER_BUILD, "  rev-100  ")
+        assert resolve_shader_build(req_dxbc) == "rev-100"
+        let k_100 = compute_cache_key_from_env(req_dxbc, fp)?
+        let k_sm13_100 = compute_cache_key_from_env(req_sm13, fp)?
+        assert k_100 != k_unset
+        assert k_sm13_100 != k_sm13_unset
+
+        // Explicit `req.build_id` overrides `PORT_SHADER_BUILD`.
+        let req_override = req_dxbc.clone()
+        req_override.build_id = "rev-200"
+        assert resolve_shader_build(req_override) == "rev-200"
+        let k_200 = compute_cache_key_from_env(req_override, fp)?
+        assert k_200 != k_100
+        assert k_200 == cache_key_for_producer_with_build(req_dxbc, .NativeDxbc, fp, "rev-200")?
+        // NUL byte in `build_id` is rejected.
+        assert (try cache_key_for_producer_with_build(req_dxbc, .NativeDxbc, fp, "bad\0id")) is .Err(.InvalidInput { .. })
+
+        // `native_namespace_for` and `canonical_compile_cache_key` match `shader_types`.
+        let ns = native_namespace_for("rev-100", fp, .Strict)
+        let fp_bytes: [u8] = fp
+        let expected_ns = shader_types.recorded_native_namespace_for("rev-100", shader_types.hash128(fp_bytes), .Strict)
+        assert ns == expected_ns
+        let canon = canonical_compile_cache_key(req_dxbc, ns)?
+        let expected_canon = shader_types.compile_cache_key(
+            shader_types.hash128(req_dxbc.bytes),
+            shader_types.Hash128.zero(),
+            shader_types.Hash128.zero(),
+            "",
+            req_dxbc.compile_options,
+            false,
+            ns,
+        )
+        assert canon == expected_canon
+
+        // `Producer.SpirvMsl` stays strictly isolated from `.PassthroughMsl` and
+        // persists as `.Msl` (until `shader_types.ShaderProducer` adds a dedicated tag)
+        // paired with `SPIRV_MSL_REFLECTION_TAG` so it is never tagged as `.Naga`.
+        let k_spv = cache_key_for_producer_with_build(req_a, .SpirvMsl, fp, "rev-100")?
+        let k_msl = cache_key_for_producer_with_build(req_a, .PassthroughMsl, fp, "rev-100")?
+        assert k_spv != k_msl
+        assert Producer.SpirvMsl.to_shader_producer() == .Msl
+        assert Producer.SpirvMsl.to_shader_producer() != .Naga
+        assert SPIRV_MSL_REFLECTION_TAG != PASSTHROUGH_MSL_REFLECTION_TAG
+    }
+}

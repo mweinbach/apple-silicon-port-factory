@@ -1,19 +1,52 @@
 /// Thread-friendly in-memory compiled-stage (`MTLLibrary` + reflection) cache,
-/// two-phase shader lowering (so VS+PS both lower before `MTL4Compiler` runs),
-/// and Tier-2 `MTL4Archive` directory resolution for `d3d12_pipeline`.
+/// persistent Tier-1 `.metallib` disk-cache hooks (with read-only fallback dir
+/// for bundled `.app/Contents/Resources/ShaderCache`), per-key single-flight
+/// deduplication (`InFlightTable`), bounded `CompileLimiter`, transient XPC
+/// disconnect retry, two-phase shader lowering (so VS+PS both lower before
+/// `MTL4Compiler` runs), and Tier-2 `MTL4Archive` directory resolution.
 namespace d3d12_pipeline
 
 /// Maximum number of retained compiled shader stages kept in a `StageCache`.
 pub const MAX_STAGE_CACHE_ENTRIES: u64 = 4096u64
 
-/// Content-addressed in-memory cache of compiled `MTLLibrary` stages.
+priv const MAX_STAGE_METALLIB_BYTES: u64 = 256u64 << 20
+priv const MIN_METALLIB_BYTES: u64 = 88u64
+
+priv struct StageCoord {
+    in_flight: metal_core.pipeline.InFlightTable
+    limiter: metal_core.pipeline.CompileLimiter
+    xpc_gate: metal_core.RwLock
+}
+
+/// Content-addressed in-memory cache of compiled `MTLLibrary` stages with
+/// optional Tier-1 `.metallib` disk backing and single-flight/concurrency
+/// coordination (stored behind a `std.hot` shared handle so `StageCache`
+/// stays non-linear and `Portable` inside `Shared<Mutex<StageCache>>`).
 /// Call `StageCache.close` before dropping to release retained Metal handles.
 pub struct StageCache {
     priv entries: Map<shader_types.Hash128, CompiledStage>
     priv order: Vec<shader_types.Hash128>
     priv order_head: u64
+    priv coord_box: u64
+    priv rw_dir: Option<str>
+    priv fallback_dir: Option<str>
+    priv compiler_version_tag: str
+    priv configured_concurrency: Option<u64>
     pub hits: u64
     pub misses: u64
+    pub disk_hits: u64
+    pub disk_misses: u64
+    pub in_flight_waits: u64
+}
+
+priv fn normalize_opt_dir(dir: Option<str>) -> Option<str> {
+    match dir {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() || t == "0" || t == "off" { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
 }
 
 /// Construct an empty `StageCache`.
@@ -22,9 +55,72 @@ pub fn StageCache.new() -> StageCache {
         entries: Map.new()
         order: []
         order_head: 0u64
+        coord_box: 0u64
+        rw_dir: .None
+        fallback_dir: .None
+        compiler_version_tag: ""
+        configured_concurrency: .None
         hits: 0u64
         misses: 0u64
+        disk_hits: 0u64
+        disk_misses: 0u64
+        in_flight_waits: 0u64
     }
+}
+
+/// Construct a `StageCache` configured with Tier-1 `.metallib` storage derived
+/// from `pso_cache_dir` (`<pso_cache_dir>/stage-metallib`) and an optional
+/// read-only fallback directory (e.g. `.app/Contents/Resources/ShaderCache`).
+pub fn StageCache.from_pso_cache_dir(
+    pso_cache_dir: str,
+    fallback_dir: Option<str>,
+) -> StageCache {
+    let c = StageCache.new()
+    let rw = normalize_opt_dir(.Some(pso_cache_dir.clone())).map { move d => default_stage_cache_dir_from_pso_dir(d) }
+    c.set_stage_cache_dirs(rw, fallback_dir)
+    c
+}
+
+/// Configure the read-write and read-only fallback Tier-1 `.metallib` directories.
+pub fn StageCache.set_stage_cache_dirs(
+    mut c: StageCache,
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+) {
+    c.rw_dir = normalize_opt_dir(rw_dir)
+    c.fallback_dir = normalize_opt_dir(fallback_dir)
+}
+
+/// Return the currently configured `(rw_dir, fallback_dir)` on `c`.
+pub fn StageCache.stage_cache_dirs(c: StageCache) -> (Option<str>, Option<str>) {
+    (c.rw_dir.clone(), c.fallback_dir.clone())
+}
+
+/// Configure the maximum concurrent cold compiles allowed through `c` (`0` = unlimited).
+pub fn StageCache.set_compile_concurrency(mut c: StageCache, n: u64) {
+    c.configured_concurrency = .Some(n)
+    if c.coord_box != 0u64 {
+        if metal_core.clone_shared_box<StageCoord>(c.coord_box) is .Some(s) {
+            std.sync.Shared.with(s) { sc => sc.limiter.set_limit(n) }
+            std.sync.Shared.release(move s)
+        }
+    }
+}
+
+/// Return the explicit compile concurrency override configured on `c`, if any.
+pub fn StageCache.compile_concurrency(c: StageCache) -> Option<u64> {
+    c.configured_concurrency
+}
+
+/// Override the compiler/SDK version tag mixed into Tier-1 `.metallib` disk keys.
+/// When empty (default), the host OS version string is used.
+pub fn StageCache.set_compiler_version_tag(mut c: StageCache, tag: str) {
+    c.compiler_version_tag = tag.clone()
+}
+
+/// Return the explicit compiler/SDK version tag configured on `c`.
+pub fn StageCache.compiler_version_tag(c: StageCache) -> str {
+    c.compiler_version_tag.clone()
 }
 
 /// Number of currently cached compiled stages.
@@ -32,7 +128,7 @@ pub fn StageCache.len(c: StageCache) -> u64 {
     c.entries.len()
 }
 
-/// Release every retained `MTLLibrary` held by `c` (idempotent).
+/// Release every retained `MTLLibrary` and coordination handle held by `c` (idempotent).
 pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
     let keys = c.entries.keys_view()
     let owned: Vec<shader_types.Hash128> = Vec.with_capacity(keys.len())
@@ -46,6 +142,329 @@ pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
     }
     c.order.clear()
     c.order_head = 0u64
+    if c.coord_box != 0u64 {
+        let raw = c.coord_box
+        c.coord_box = 0u64
+        if std.hot.try_box_into_inner<std.sync.Shared<StageCoord>>(raw) is .Some(s) {
+            std.sync.Shared.release_with(move s) { move sc => sc.in_flight.close() }
+        }
+    }
+}
+
+priv fn ensure_stage_coord(
+    mut c: StageCache,
+    default_limit: u64,
+) -> Option<std.sync.Shared<StageCoord>> {
+    if c.coord_box == 0u64 {
+        let lim = c.configured_concurrency ?? default_limit
+        let coord = StageCoord {
+            in_flight: metal_core.pipeline.InFlightTable.new()
+            limiter: metal_core.pipeline.CompileLimiter.new(lim)
+            xpc_gate: metal_core.RwLock.new()
+        }
+        match std.hot.try_box_new_shared<std.sync.Shared<StageCoord>>(std.sync.Shared.new(move coord)) {
+            .Ok(h) => c.coord_box = h
+            .Err(unconsumed) => {
+                std.sync.Shared.release_with(move unconsumed) { move sc => sc.in_flight.close() }
+                return .None
+            }
+        }
+    }
+    metal_core.clone_shared_box<StageCoord>(c.coord_box)
+}
+
+priv fn get_stage_coord(
+    cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> Option<std.sync.Shared<StageCoord>> needs { port_metal4.Metal4Ffi } {
+    let default_lim = metal_core.pipeline.default_compile_concurrency(port_metal4.logical_cpu_count())
+    std.sync.Shared.with_mutex(cache) { mut c => ensure_stage_coord(mut c, default_lim) }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1 `.metallib` disk cache helpers (read-write + read-only fallback)
+// ---------------------------------------------------------------------------
+
+/// Default Tier-1 `.metallib` stage-cache subdirectory inside a PSO cache directory.
+pub fn default_stage_cache_dir_from_pso_dir(pso_cache_dir: str) -> str {
+    std.path.join(pso_cache_dir, "stage-metallib")
+}
+
+/// True when `bytes` begins with the 4-byte `MTLB` magic and meets the minimum header size.
+pub fn is_valid_metallib_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= MIN_METALLIB_BYTES
+        && bytes[0] == 0x4Du8
+        && bytes[1] == 0x54u8
+        && bytes[2] == 0x4Cu8
+        && bytes[3] == 0x42u8
+}
+
+/// Compute the 128-bit Tier-1 `.metallib` disk-cache key from MSL source,
+/// entry name, resolved language version, math mode, RTZ flag, producer tag,
+/// and compiler/SDK version string.
+pub fn stage_disk_key(
+    msl_source: str,
+    entry: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    producer_tag: str,
+    compiler_sdk_version: str,
+) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/stage-metallib/v1")
+    k.str(producer_tag)
+    k.str(compiler_sdk_version)
+    k.u32(lang_version)
+    k.u32(math_mode.to_u32())
+    k.u32(if round_to_zero { 1u32 } else { 0u32 })
+    k.str(entry)
+    k.str(msl_source)
+    k.finish()
+}
+
+/// Relative two-hex-char sharded path `<xx>/<32-hex>.metallib` for `key`.
+pub fn stage_disk_rel_path(key: shader_types.Hash128) -> str {
+    let hex = key.to_hex()
+    "${hex[0..2]}/$hex.metallib"
+}
+
+priv fn read_valid_metallib_in_dir(
+    dir: str,
+    rel: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fpath = std.path.join(dir, rel)
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(fpath, MAX_STAGE_METALLIB_BYTES)) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let ok = is_valid_metallib_bytes(raw.view_of())
+    if ok { .Some(std.bytes.Bytes.into_vec(move raw)) } else { .None }
+}
+
+/// Read precompiled `.metallib` bytes for `key`, checking `rw_dir` first and
+/// then read-only `fallback_dir`. Corrupt/truncated files return `.None`.
+pub fn read_stage_metallib_from_dirs(
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+    key: shader_types.Hash128,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rel = stage_disk_rel_path(key)
+    if normalize_opt_dir(rw_dir) is .Some(rw) {
+        if read_valid_metallib_in_dir(rw, rel) is .Some(b) {
+            return .Some(move b)
+        }
+    }
+    if normalize_opt_dir(fallback_dir) is .Some(fb) {
+        if read_valid_metallib_in_dir(fb, rel) is .Some(b) {
+            return .Some(move b)
+        }
+    }
+    .None
+}
+
+/// Atomically persist precompiled `MTLB` `.metallib` bytes for `key` into
+/// `rw_dir` (write-tmp + rename). Never writes to `fallback_dir`.
+pub fn write_stage_metallib_atomic(
+    rw_dir: str,
+    key: shader_types.Hash128,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { PipelineError } {
+    let .Some(rw) = normalize_opt_dir(.Some(rw_dir.clone())) else {
+        fail .InvalidArgument { message: "stage cache rw_dir is empty or disabled" }
+    }
+    if !is_valid_metallib_bytes(bytes) {
+        fail .InvalidArgument { message: "stage cache payload is not a valid MTLB metallib" }
+    }
+    let dst = std.path.join(rw, stage_disk_rel_path(key))
+    if (try std.path.parent(dst)) is .Ok(parent) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail .Metal { message: "stage cache mkdir $parent failed: ${std.text.show(e)}" }
+        }
+    }
+    try { std.sys.Fs.write_atomic(dst, bytes)? } catch {
+        e => fail .Metal { message: "stage cache atomic write $dst failed: ${std.text.show(e)}" }
+    }
+}
+
+/// Load a precompiled `MTLLibrary` directly from `rw_dir` then read-only
+/// `fallback_dir` via `MTLDevice.newLibraryWithURL:`.
+pub fn load_stage_library_from_disk(
+    dev: port_metal4.Device,
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+    key: shader_types.Hash128,
+) -> Option<port_metal4.Library> needs { port_metal4.Metal4Ffi } {
+    if dev.is_null() { return .None }
+    let rel = stage_disk_rel_path(key)
+    if normalize_opt_dir(rw_dir) is .Some(rw) {
+        let fpath = std.path.join(rw, rel)
+        if (try port_metal4.Library.from_path(dev, fpath)) is .Ok(lib) {
+            return .Some(lib)
+        }
+    }
+    if normalize_opt_dir(fallback_dir) is .Some(fb) {
+        let fpath = std.path.join(fb, rel)
+        if (try port_metal4.Library.from_path(dev, fpath)) is .Ok(lib) {
+            return .Some(lib)
+        }
+    }
+    .None
+}
+
+/// Load a precompiled `MTLLibrary` via bounded nofollow read + `newLibraryWithData:`.
+pub fn load_stage_library_from_disk_bytes(
+    dev: port_metal4.Device,
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+    key: shader_types.Hash128,
+) -> Option<port_metal4.Library> needs { port_metal4.Metal4Ffi, std.sys.Fs } {
+    if dev.is_null() { return .None }
+    let .Some(bytes) = read_stage_metallib_from_dirs(rw_dir, fallback_dir, key) else {
+        return .None
+    }
+    (try port_metal4.Library.from_data(dev, bytes.view_of())).ok()
+}
+
+/// Look up precompiled `.metallib` bytes for `key` in `c`'s configured `rw_dir`
+/// then `fallback_dir`, updating `disk_hits` / `disk_misses`.
+pub fn StageCache.lookup_disk_metallib(
+    mut c: StageCache,
+    key: shader_types.Hash128,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if c.rw_dir.is_none() && c.fallback_dir.is_none() {
+        return .None
+    }
+    match read_stage_metallib_from_dirs(c.rw_dir, c.fallback_dir, key) {
+        .Some(b) => {
+            c.disk_hits += 1u64
+            .Some(move b)
+        }
+        .None => {
+            c.disk_misses += 1u64
+            .None
+        }
+    }
+}
+
+/// Atomically persist precompiled `MTLB` bytes for `key` into `c.rw_dir` (no-op if unset).
+pub fn StageCache.store_disk_metallib(
+    c: StageCache,
+    key: shader_types.Hash128,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { PipelineError } {
+    if c.rw_dir is .Some(rw) {
+        write_stage_metallib_atomic(rw, key, bytes)?
+    }
+}
+
+/// Look up precompiled `.metallib` bytes in `c`'s `rw_dir` then `fallback_dir`;
+/// on miss, invoke `compile_fn` (e.g. an external `metal` + `metallib` tool or
+/// `shader-tools` hook) and atomically store the resulting `MTLB` bytes into
+/// `rw_dir` when configured. Returns `(bytes, was_disk_hit)`.
+///
+/// Note: Metal 4 exposes no API to export `.metallib` / AIR bytes out of an
+/// `MTLLibrary` or `MTL4BinaryFunction`, so callers that want Tier-1 writes
+/// supply a `.metallib`-producing closure here (or pass `ShaderSource.Metallib`).
+pub fn StageCache.get_or_compile_metallib(
+    mut c: StageCache,
+    key: shader_types.Hash128,
+    compile_fn: () -> Result<Vec<u8>, PipelineError> from { compile_fn },
+) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { PipelineError } {
+    if c.lookup_disk_metallib(key) is .Some(hit) {
+        return (move hit, true)
+    }
+    let compiled = compile_fn()?
+    if c.rw_dir is .Some(rw) {
+        write_stage_metallib_atomic(rw, key, compiled.view_of())?
+    }
+    (move compiled, false)
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide additive wiring helpers (for `port-runner` / `ensure_pso_disk_cache`)
+// ---------------------------------------------------------------------------
+
+/// Configure process-wide default Tier-1 stage-cache `(rw_dir, fallback_dir)`.
+pub fn set_stage_cache_dirs(
+    rw_dir: Option<str>,
+    fallback_dir: Option<str>,
+) needs { port_guest_mem.GuestMemSys } {
+    metal_core.pipeline.set_global_stage_cache_dirs(normalize_opt_dir(rw_dir), normalize_opt_dir(fallback_dir))
+}
+
+/// Read process-wide default Tier-1 stage-cache `(rw_dir, fallback_dir)`.
+pub fn stage_cache_dirs() -> (Option<str>, Option<str>) needs { port_guest_mem.GuestMemSys } {
+    metal_core.pipeline.global_stage_cache_dirs()
+}
+
+/// Configure process-wide default compile concurrency (`0` = unlimited) and update
+/// the initialized singleton `PipelineCache` if present.
+pub fn set_compile_concurrency(n: u64) needs { port_guest_mem.GuestMemSys } {
+    metal_core.pipeline.set_global_compile_concurrency(n)
+}
+
+/// Flush the initialized singleton Tier-2 PSO archive cache, if any.
+pub fn flush_pso_archive() -> Option<str> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    try { metal_core.pipeline.flush_pso_cache_if_initialized()? } catch {
+        e => fail err_from_core(e)
+    }
+}
+
+/// Race-free startup initializer for the singleton Tier-2 `PipelineCache`.
+/// Automatically activates process-wide Tier-1 `stage-metallib` cache directories
+/// when a `pso_cache_dir` or `fallback_root` is active and none were explicitly set.
+pub fn ensure_pso_disk_cache(
+    dev: port_metal4.Device,
+    root_dir: Option<str>,
+    fallback_root: Option<str>,
+) -> metal_core.pipeline.PipelineCache needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { PipelineError } {
+    let cache = try { metal_core.pipeline.ensure_pso_disk_cache(dev, root_dir, fallback_root)? } catch {
+        e => fail err_from_core(e)
+    }
+    let (cur_rw, cur_fb) = metal_core.pipeline.global_stage_cache_dirs()
+    if cur_rw.is_none() && cur_fb.is_none() {
+        let rw_stage = cache.dir().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+        let fb_stage = cache.fallback_dir().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+        if rw_stage.is_some() || fb_stage.is_some() {
+            metal_core.pipeline.set_global_stage_cache_dirs(rw_stage, fb_stage)
+        }
+    }
+    cache
+}
+
+/// Apply any process-wide stage-cache dirs and compile concurrency defaults to `c`
+/// without overwriting explicit per-instance values already set on `c`.
+pub fn apply_global_stage_cache_config(
+    mut c: StageCache,
+) needs { port_guest_mem.GuestMemSys } {
+    if c.rw_dir.is_none() && c.fallback_dir.is_none() {
+        let (rw, fb) = metal_core.pipeline.global_stage_cache_dirs()
+        if rw.is_some() || fb.is_some() {
+            c.set_stage_cache_dirs(rw, fb)
+        }
+    }
+    if c.configured_concurrency.is_none() {
+        if metal_core.pipeline.global_compile_concurrency() is .Some(n) {
+            c.set_compile_concurrency(n)
+        }
+    }
+}
+
+priv fn sync_stage_cache_from_pipeline_cache(
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) needs { port_guest_mem.GuestMemSys } {
+    let pso_dir = cache.dir()
+    let pso_fb = cache.fallback_dir()
+    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+        apply_global_stage_cache_config(mut c)
+        if c.rw_dir.is_none() && c.fallback_dir.is_none() {
+            let rw = pso_dir.clone().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+            let fb = pso_fb.clone().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+            if rw.is_some() || fb.is_some() {
+                c.set_stage_cache_dirs(rw, fb)
+            }
+        }
+    }
 }
 
 /// Per-PSO build breakdown returned by `create_v2_cached`.
@@ -76,12 +495,13 @@ pub fn default_pso_cache_root() -> Option<str> needs { std.sys.Env } {
     metal_core.pipeline.config_from_env().dir
 }
 
-/// Return the device-and-OS-scoped subdirectory under `root` for `dev`.
+/// Return the device-and-OS-scoped subdirectory under `root` for `dev`,
+/// appending `-sv` when `MTL_SHADER_VALIDATION` is active.
 pub fn pso_archive_device_dir(
     dev: port_metal4.Device,
     root: str,
 ) -> str needs { port_metal4.Metal4Ffi } {
-    std.path.join(root, metal_core.pipeline.device_dir_name(dev))
+    std.path.join(root, metal_core.pipeline.device_dir_name_with_validation(dev, dev.is_shader_validation_active()))
 }
 
 priv fn clone_compiled_stage_retained(s: CompiledStage) -> CompiledStage needs { port_metal4.Metal4Ffi } {
@@ -100,6 +520,7 @@ priv enum LoweredStage {
         key: shader_types.Hash128
         source: str
         entry: str
+        producer_tag: str
         reflection: Option<shader_types.ShaderReflection>
         dxbc_translation: Option<native_dxbc.Translation>
         dxbc_decl_threadgroup: Option<[u32; 3]>
@@ -178,6 +599,7 @@ priv fn lower_shader_stage(
                 key
                 source: source.clone()
                 entry: entry.clone()
+                producer_tag: "msl"
                 reflection: .None
                 dxbc_translation: .None
                 dxbc_decl_threadgroup: .None
@@ -248,6 +670,7 @@ priv fn lower_shader_stage(
                     key
                     source: move msl
                     entry: move entry
+                    producer_tag: "native-dxbc"
                     reflection: .Some(move refl)
                     dxbc_translation: .Some(move translation)
                     dxbc_decl_threadgroup: decl_tg
@@ -287,6 +710,7 @@ priv fn lower_dxil_to_ready(
         key
         source: translation.msl.clone()
         entry: move entry
+        producer_tag: "native-dxil"
         reflection: .Some(translation.reflection.clone())
         dxbc_translation: .None
         dxbc_decl_threadgroup: .None
@@ -303,10 +727,98 @@ priv fn finish_lowered_stage(
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None)
-        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode } => {
+        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode, .. } => {
             let lib = compile_msl_library(
                 compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
             )?
+            let cs = CompiledStage {
+                lib
+                entry: move entry
+                reflection: move reflection
+                dxbc_translation: move dxbc_translation
+                dxbc_decl_threadgroup
+            }
+            (move cs, .Some(key))
+        }
+        .ReadyMetallib { key, bytes, entry } => {
+            let lib = try { port_metal4.Library.from_data(dev, bytes.view_of())? } catch {
+                e => fail err_from_metal(e)
+            }
+            let cs = CompiledStage {
+                lib
+                entry: move entry
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+            }
+            (move cs, .Some(key))
+        }
+    }
+}
+
+/// Run a cold Metal compile through `stage_cache`'s bounded `CompileLimiter`
+/// and transient `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
+priv fn with_stage_compile_gate<R>(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    f: () -> Result<R, PipelineError> from { f },
+) -> R needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let coord_opt = get_stage_coord(stage_cache)
+    let .Some(coord) = coord_opt else {
+        return f()?
+    }
+    defer std.sync.Shared.release(move coord)
+    let res: Result<R, PipelineError> = std.sync.Shared.with(coord) { sc =>
+        sc.limiter.acquire()
+        defer sc.limiter.release()
+        metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
+    }
+    res?
+}
+
+priv fn finish_lowered_stage_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    move lowered: LoweredStage,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match move lowered {
+        .Cached(cs) => (move cs, .None)
+        .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode } => {
+            let (rw_dir, fb_dir, ver_tag) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
+                (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone())
+            }
+            let lib_opt: Option<port_metal4.Library> = if rw_dir.is_some() || fb_dir.is_some() {
+                let sdk = if ver_tag.is_empty() {
+                    metal_core.pipeline.device_os_version_string()
+                } else {
+                    ver_tag
+                }
+                let lang = resolve_lang_version(compile_opts.lang_version)
+                let rtz = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+                let dkey = stage_disk_key(source, entry, lang, math_mode, rtz, producer_tag, sdk)
+                match load_stage_library_from_disk(dev, rw_dir, fb_dir, dkey) {
+                    .Some(hit) => {
+                        std.sync.Shared.with_mutex(stage_cache) { mut c => c.disk_hits += 1u64 }
+                        .Some(hit)
+                    }
+                    .None => {
+                        std.sync.Shared.with_mutex(stage_cache) { mut c => c.disk_misses += 1u64 }
+                        .None
+                    }
+                }
+            } else {
+                .None
+            }
+            let lib = match lib_opt {
+                .Some(l) => l
+                .None => with_stage_compile_gate(stage_cache) {
+                    try compile_msl_library(
+                        compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+                    )
+                }?
+            }
             let cs = CompiledStage {
                 lib
                 entry: move entry
@@ -350,18 +862,80 @@ priv fn validate_compiler_args(
     }
 }
 
-priv fn lookup_stage_cache(
+priv enum StageClaim {
+    Hit(CompiledStage)
+    Leader
+}
+
+/// Look up `key` in `cache` with per-key single-flight deduplication across
+/// concurrent worker threads. Waiters park outside the `StageCache` mutex on
+/// `InFlightTable` until the leader inserts its compiled stage and calls
+/// `release_stage_claim`.
+priv fn begin_stage_claim(
     cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     key: shader_types.Hash128,
-) -> Option<CompiledStage> needs { port_metal4.Metal4Ffi } {
-    std.sync.Shared.with_mutex(cache) { mut c =>
-        if c.entries.get_view(key) is .Some(cs) {
-            c.hits += 1u64
-            .Some(clone_compiled_stage_retained(cs))
-        } else {
-            c.misses += 1u64
-            .None
+) -> StageClaim needs { port_metal4.Metal4Ffi } {
+    let default_lim = metal_core.pipeline.default_compile_concurrency(port_metal4.logical_cpu_count())
+    loop {
+        let (hit, coord_opt): (Option<CompiledStage>, Option<std.sync.Shared<StageCoord>>) =
+            std.sync.Shared.with_mutex(cache) { mut c =>
+                if c.entries.get_view(key) is .Some(cs) {
+                    c.hits += 1u64
+                    (.Some(clone_compiled_stage_retained(cs)), .None)
+                } else {
+                    (.None, ensure_stage_coord(mut c, default_lim))
+                }
+            }
+        if move hit is .Some(cs) {
+            if move coord_opt is .Some(sc) { std.sync.Shared.release(move sc) }
+            return .Hit(move cs)
         }
+        let .Some(coord) = coord_opt else {
+            std.sync.Shared.with_mutex(cache) { mut c => c.misses += 1u64 }
+            return .Leader
+        }
+        let ticket = std.sync.Shared.with(coord) { sc => sc.in_flight.try_begin(key) }
+        match ticket {
+            .Leader => {
+                // Re-check once after claiming leadership so a racing inserter is not missed.
+                let re_hit: Option<CompiledStage> = std.sync.Shared.with_mutex(cache) { mut c =>
+                    if c.entries.get_view(key) is .Some(cs) {
+                        c.hits += 1u64
+                        .Some(clone_compiled_stage_retained(cs))
+                    } else {
+                        c.misses += 1u64
+                        .None
+                    }
+                }
+                if move re_hit is .Some(cs) {
+                    std.sync.Shared.with(coord) { sc => sc.in_flight.finish(key) }
+                    std.sync.Shared.release(move coord)
+                    return .Hit(move cs)
+                }
+                std.sync.Shared.release(move coord)
+                return .Leader
+            }
+            .Waiter { epoch } => {
+                std.sync.Shared.with(coord) { sc => sc.in_flight.wait(key, epoch) }
+                std.sync.Shared.release(move coord)
+                std.sync.Shared.with_mutex(cache) { mut c => c.in_flight_waits += 1u64 }
+                continue
+            }
+        }
+    }
+}
+
+priv fn release_stage_claim(
+    cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    key_opt: Option<shader_types.Hash128>,
+) needs { port_metal4.Metal4Ffi } {
+    let .Some(key) = key_opt else { return }
+    let coord_opt: Option<std.sync.Shared<StageCoord>> = std.sync.Shared.with_mutex(cache) { mut c =>
+        if c.coord_box != 0u64 { metal_core.clone_shared_box<StageCoord>(c.coord_box) } else { .None }
+    }
+    if move coord_opt is .Some(coord) {
+        std.sync.Shared.with(coord) { sc => sc.in_flight.finish(key) }
+        std.sync.Shared.release(move coord)
     }
 }
 
@@ -370,11 +944,9 @@ priv fn insert_stage_cache(
     key: shader_types.Hash128,
     stage: CompiledStage,
 ) needs { port_metal4.Metal4Ffi } {
-    let retained = clone_compiled_stage_retained(stage)
-    let box_val = std.sync.Shared.new_mutex(Option<CompiledStage>.Some(move retained))
+    let pending: Option<CompiledStage> = .Some(clone_compiled_stage_retained(stage))
     let dropped: Option<port_metal4.Library> = std.sync.Shared.with_mutex(cache) { mut c =>
-        let taken = std.sync.Shared.with_mutex(box_val) { mut b => std.mem.take(mut b) }
-        match move taken {
+        match std.mem.take(mut pending) {
             .None => .None
             .Some(st) => {
                 if c.entries.contains(key) {
@@ -409,7 +981,6 @@ priv fn insert_stage_cache(
             }
         }
     }
-    std.sync.Shared.release_mutex(move box_val)
     if dropped is .Some(lib) {
         port_metal4.release(lib.handle())
     }

@@ -1330,6 +1330,215 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
     char *err, uint32_t err_cap
 );
 
+// ---------------------------------------------------------------------------
+// v4 Additive Surface — Activity/QoS, W8 Metal 4 Selectors, Feedback & Sparse
+// ---------------------------------------------------------------------------
+
+// 24 B, align 8 — snapshot of MTL4CommitFeedback published by GCD callback.
+typedef struct {
+    uint32_t done;
+    uint32_t has_error;
+    double   gpu_start_time;
+    double   gpu_end_time;
+} aspf_mtl4_commit_feedback_t;
+
+// 40 B, align 4 — MetalFX temporal scaler subrect content/output offsets (macOS/iOS 27.0+).
+typedef struct {
+    uint32_t color_x;
+    uint32_t color_y;
+    uint32_t depth_x;
+    uint32_t depth_y;
+    uint32_t motion_x;
+    uint32_t motion_y;
+    uint32_t reactive_x;
+    uint32_t reactive_y;
+    uint32_t output_x;
+    uint32_t output_y;
+} aspf_mtl4fx_temporal_offsets_t;
+
+// 48 B, align 8 — mirrors MTL4UpdateSparseTextureMappingOperation.
+// mode: 0 = Map, 1 = Unmap (MTLSparseTextureMappingMode).
+typedef struct {
+    uint32_t mode;
+    uint32_t level;
+    uint32_t slice;
+    uint32_t x;
+    uint32_t y;
+    uint32_t z;
+    uint32_t w;
+    uint32_t h;
+    uint32_t d;
+    uint32_t _pad;
+    uint64_t heap_offset;
+} aspf_mtl4_sparse_tex_update_t;
+
+// 56 B, align 4 — mirrors MTL4CopySparseTextureMappingOperation.
+typedef struct {
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_z;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t src_d;
+    uint32_t src_level;
+    uint32_t src_slice;
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t dst_z;
+    uint32_t dst_level;
+    uint32_t dst_slice;
+    uint32_t _pad;
+} aspf_mtl4_sparse_tex_copy_t;
+
+// 32 B, align 8 — mirrors MTL4UpdateSparseBufferMappingOperation.
+// mode: 0 = Map, 1 = Unmap (MTLSparseTextureMappingMode).
+typedef struct {
+    uint32_t mode;
+    uint32_t _pad;
+    uint64_t range_loc;
+    uint64_t range_len;
+    uint64_t heap_offset;
+} aspf_mtl4_sparse_buf_update_t;
+
+// 24 B, align 8 — mirrors MTL4CopySparseBufferMappingOperation.
+typedef struct {
+    uint64_t src_loc;
+    uint64_t src_len;
+    uint64_t dst_offset;
+} aspf_mtl4_sparse_buf_copy_t;
+
+// --- Process activity & thread QoS / CPU count ---
+// Acquires NSProcessInfo activity (NSActivityUserInitiated | NSActivityLatencyCritical)
+// and sets current thread QoS to QOS_CLASS_USER_INITIATED. End once via aspf_mtl4_end_activity.
+aspf_mtl_t aspf_mtl4_begin_latency_critical_activity(void);
+void       aspf_mtl4_end_activity(aspf_mtl_t token);
+// qos_class: 0=UserInteractive, 1=UserInitiated, 2=Default, 3=Utility, 4=Background.
+// Returns 0 on success, -1 on invalid qos_class or pthread failure.
+int32_t    aspf_darwin_set_thread_qos(uint32_t qos_class, int32_t rel_priority);
+uint32_t   aspf_darwin_logical_cpu_count(void);
+
+// --- MTLDevice capability & timestamp calibration queries ---
+int32_t    aspf_mtl_device_sample_timestamps(aspf_mtl_t dev, uint64_t *out_cpu, uint64_t *out_gpu);
+uint32_t   aspf_mtl_device_argument_buffers_support(aspf_mtl_t dev);
+uint32_t   aspf_mtl_device_read_write_texture_support(aspf_mtl_t dev);
+uint64_t   aspf_mtl_device_max_arg_buffer_sampler_count(aspf_mtl_t dev);
+
+// --- File-backed MTLLibrary (newLibraryWithURL:) & serializer script NSData ---
+aspf_mtl_t aspf_mtl_library_from_path(aspf_mtl_t dev, const char *path, char *err, uint32_t err_cap);
+aspf_mtl_t aspf_mtl4_serializer_script_data(aspf_mtl_t ser, char *err, uint32_t err_cap);
+uint64_t   aspf_mtl_data_length(aspf_mtl_t data);
+int32_t    aspf_mtl_data_copy(aspf_mtl_t data, uint8_t *dst, uint64_t len);
+
+// --- Async MTL4CommitFeedback (GPUStartTime, GPUEndTime, async error) ---
+aspf_mtl_t aspf_mtl4_commit_feedback_new(void);
+int32_t    aspf_mtl4_queue_commit_with_feedback(
+    aspf_mtl_t q, const aspf_mtl_t *cbs, uint32_t count,
+    uint64_t optional_inflight_atomic_addr,
+    uint64_t optional_signal_sem,
+    aspf_mtl_t optional_feedback
+);
+int32_t    aspf_mtl4_commit_feedback_read(
+    aspf_mtl_t fb, aspf_mtl4_commit_feedback_t *out, char *err, uint32_t err_cap
+);
+
+// --- Function constants, specialized function descriptors & static linking ---
+aspf_mtl_t aspf_mtl_fn_constants_new(void);
+int32_t    aspf_mtl_fn_constants_set_index(
+    aspf_mtl_t fc, const uint8_t *bytes, uint64_t len, uint32_t data_type, uint32_t index
+);
+int32_t    aspf_mtl_fn_constants_set_name(
+    aspf_mtl_t fc, const uint8_t *bytes, uint64_t len, uint32_t data_type, const char *name
+);
+void       aspf_mtl_fn_constants_reset(aspf_mtl_t fc);
+aspf_mtl_t aspf_mtl4_lib_fn_desc_new(aspf_mtl_t lib, const char *fn_name, char *err, uint32_t err_cap);
+aspf_mtl_t aspf_mtl4_specialized_fn_desc_new(
+    aspf_mtl_t lib, const char *fn_name, const char *specialized_name_opt,
+    aspf_mtl_t fn_constants_opt, char *err, uint32_t err_cap
+);
+aspf_mtl_t aspf_mtl4_static_linking_new(
+    const aspf_mtl_t *fn_descs, uint32_t fn_count,
+    const aspf_mtl_t *private_fn_descs, uint32_t private_count,
+    char *err, uint32_t err_cap
+);
+
+// --- v4 PSO creation (MTL4FunctionDescriptor + MTL4StaticLinkingDescriptor + multi-archive) ---
+aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
+    aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
+    aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc, aspf_mtl_t static_linking_opt,
+    const aspf_mtl4_compute_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
+);
+aspf_mtl_t aspf_mtl4_render_pso_new_v4(
+    aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
+    aspf_mtl_t serializer_opt, aspf_mtl_t vs_fn_desc, aspf_mtl_t fs_fn_desc_opt,
+    aspf_mtl_t vs_static_linking_opt, aspf_mtl_t fs_static_linking_opt,
+    const aspf_mtl_vtx_attr_t *attrs, uint32_t attr_count,
+    const aspf_mtl_vtx_layout_v3_t *layouts, uint32_t layout_count,
+    const aspf_mtl4_color_att_t *colors, uint32_t color_count,
+    const aspf_mtl4_render_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
+);
+int32_t    aspf_mtl4_mesh_pso_new_v4(
+    aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
+    aspf_mtl_t serializer_opt, aspf_mtl_t obj_fn_desc_opt, aspf_mtl_t mesh_fn_desc,
+    aspf_mtl_t fs_fn_desc_opt, aspf_mtl_t obj_static_linking_opt,
+    aspf_mtl_t mesh_static_linking_opt, aspf_mtl_t fs_static_linking_opt,
+    const aspf_mtl4_color_att_t *colors, uint32_t color_count,
+    const aspf_mtl4_mesh_pso_opts_t *opts, const char *label,
+    aspf_mtl_t *out_pso, char *err, uint32_t err_cap
+);
+
+// --- Function handles & VFT / IFT population ---
+aspf_mtl_t aspf_mtl_compute_pso_fn_handle_name(aspf_mtl_t pso, const char *name);
+aspf_mtl_t aspf_mtl_compute_pso_fn_handle_binary(aspf_mtl_t pso, aspf_mtl_t bfn);
+aspf_mtl_t aspf_mtl_render_pso_fn_handle_name(aspf_mtl_t pso, const char *name, uint32_t stage);
+aspf_mtl_t aspf_mtl_render_pso_fn_handle_binary(aspf_mtl_t pso, aspf_mtl_t bfn, uint32_t stage);
+uint32_t   aspf_mtl_fn_handle_type(aspf_mtl_t fh);
+uint32_t   aspf_mtl_fn_handle_name(aspf_mtl_t fh, char *buf, uint32_t cap);
+int32_t    aspf_mtl_vft_set_function(aspf_mtl_t vft, aspf_mtl_t fn_handle_opt, uint32_t index);
+int32_t    aspf_mtl_ift_set_function(aspf_mtl_t ift, aspf_mtl_t fn_handle_opt, uint32_t index);
+int32_t    aspf_mtl_ift_set_buffer(aspf_mtl_t ift, aspf_mtl_t buf_opt, uint64_t offset, uint32_t index);
+int32_t    aspf_mtl_ift_set_visible_function_table(aspf_mtl_t ift, aspf_mtl_t vft_opt, uint32_t buffer_index);
+int32_t    aspf_mtl_ift_set_opaque_curve(aspf_mtl_t ift, uint32_t signature, uint32_t index);
+
+// --- Encoder indirect / object threadgroup memory ---
+int32_t    aspf_mtl4_render_enc_set_object_tg_mem(aspf_mtl_t enc, uint32_t length, uint32_t index);
+int32_t    aspf_mtl4_render_enc_exec_icb_indirect(aspf_mtl_t enc, aspf_mtl_t icb, uint64_t indirect_range_gpu_addr);
+int32_t    aspf_mtl4_compute_enc_exec_icb_indirect(aspf_mtl_t enc, aspf_mtl_t icb, uint64_t indirect_range_gpu_addr);
+int32_t    aspf_mtl4_compute_enc_dispatch_threads_indirect(aspf_mtl_t enc, uint64_t indirect_gpu_addr);
+
+// --- MetalFX temporal scaler offsets & scale bounds ---
+float      aspf_mtl4fx_temporal_min_scale(aspf_mtl_t dev);
+float      aspf_mtl4fx_temporal_max_scale(aspf_mtl_t dev);
+int32_t    aspf_mtl4fx_temporal_set_offsets(
+    aspf_mtl_t scaler, const aspf_mtl4fx_temporal_offsets_t *offsets, char *err, uint32_t err_cap
+);
+
+// --- Placement sparse resources & queue mapping ops ---
+aspf_mtl_t aspf_mtl_texture_new_sparse(
+    aspf_mtl_t dev, const aspf_mtl_tex_desc_t *desc,
+    uint32_t resource_options, uint32_t placement_sparse_page_size,
+    const char *label, char *err, uint32_t err_cap
+);
+aspf_mtl_t aspf_mtl_buffer_new_sparse(
+    aspf_mtl_t dev, uint64_t len, uint32_t resource_options,
+    uint32_t placement_sparse_page_size, const char *label, char *err, uint32_t err_cap
+);
+int32_t    aspf_mtl4_queue_update_texture_mappings(
+    aspf_mtl_t q, aspf_mtl_t tex, aspf_mtl_t heap_opt,
+    const aspf_mtl4_sparse_tex_update_t *ops, uint32_t count
+);
+int32_t    aspf_mtl4_queue_copy_texture_mappings(
+    aspf_mtl_t q, aspf_mtl_t src_tex, aspf_mtl_t dst_tex,
+    const aspf_mtl4_sparse_tex_copy_t *ops, uint32_t count
+);
+int32_t    aspf_mtl4_queue_update_buffer_mappings(
+    aspf_mtl_t q, aspf_mtl_t buf, aspf_mtl_t heap_opt,
+    const aspf_mtl4_sparse_buf_update_t *ops, uint32_t count
+);
+int32_t    aspf_mtl4_queue_copy_buffer_mappings(
+    aspf_mtl_t q, aspf_mtl_t src_buf, aspf_mtl_t dst_buf,
+    const aspf_mtl4_sparse_buf_copy_t *ops, uint32_t count
+);
+
 #ifdef __cplusplus
 }
 #endif

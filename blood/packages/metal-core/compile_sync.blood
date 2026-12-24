@@ -1,0 +1,489 @@
+/// Concurrency control primitives shared by `metal_core.pipeline.PipelineCache`
+/// and `d3d12_pipeline.StageCache`:
+/// - `CompileLimiter`: bounded concurrency gate with dynamic limit updates.
+/// - `InFlightTable`: per-key single-flight deduplication across worker threads.
+/// - `XpcRetryGate` / `retry_on_xpc_interrupt`: read-shared / write-isolated retry
+///   for transient `XPC_ERROR_CONNECTION_INTERRUPTED` `MTLCompilerService` restarts.
+/// - `CompilerPool`: bounded pool of `MTL4Compiler` instances sharing one serializer.
+/// - `MTL_SHADER_VALIDATION` archive directory isolation helpers.
+namespace metal_core.pipeline
+
+/// Environment variable overriding the default concurrent `MTL4Compiler` job limit.
+/// `0` disables throttling.
+pub const ENV_MAX_PSO_COMPILES: str = "PORT_MAX_PSO_COMPILES"
+
+/// Default maximum concurrent cold `MTL4Compiler` jobs cap on desktop hosts.
+pub const DEFAULT_MAX_COMPILE_CONCURRENCY: u64 = 6u64
+
+/// First and second backoff delays (ms) after `XPC_ERROR_CONNECTION_INTERRUPTED`.
+pub const XPC_RETRY_BACKOFF_MS_1: u64 = 50u64
+pub const XPC_RETRY_BACKOFF_MS_2: u64 = 150u64
+
+/// Compute the default compile concurrency bound `clamp(cpus / 4, 1, 6)`.
+pub fn default_compile_concurrency(cpu_count: u32) -> u64 {
+    let quarter = (cpu_count / 4u32).to_u64()
+    if quarter < 1u64 {
+        1u64
+    } else if quarter > DEFAULT_MAX_COMPILE_CONCURRENCY {
+        DEFAULT_MAX_COMPILE_CONCURRENCY
+    } else {
+        quarter
+    }
+}
+
+/// Resolve compile concurrency from `PORT_MAX_PSO_COMPILES`, falling back to `default_limit`.
+pub fn compile_concurrency_from_env_with_default(default_limit: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_MAX_PSO_COMPILES) is .Some(raw) {
+        if metal_core.parse_u64_opt(raw) is .Some(v) {
+            return v
+        }
+    }
+    default_limit
+}
+
+/// Resolve host default compile concurrency (`PORT_MAX_PSO_COMPILES` or `clamp(cpus / 4, 1, 6)`).
+pub fn default_host_compile_concurrency() -> u64 needs { port_metal4.Metal4Ffi, std.sys.Env } {
+    let fallback = default_compile_concurrency(port_metal4.logical_cpu_count())
+    compile_concurrency_from_env_with_default(fallback)
+}
+
+// ---------------------------------------------------------------------------
+// `MTL_SHADER_VALIDATION` archive isolation
+// ---------------------------------------------------------------------------
+
+/// Compute the device-and-OS-scoped PSO archive directory name, appending `-sv`
+/// when `shader_validation` is enabled so instrumented archives stay strictly
+/// isolated from production archives.
+pub fn archive_dir_name_for(dev_name: str, os_ver: str, shader_validation: bool) -> str {
+    let base = pso_manifest.device_dir_name(dev_name, os_ver)
+    if shader_validation { "$base-sv" } else { base }
+}
+
+/// Compute the device-and-OS-scoped PSO archive directory name for `dev`,
+/// isolating with `-sv` when `shader_validation` is `true`.
+pub fn device_dir_name_with_validation(
+    dev: port_metal4.Device,
+    shader_validation: bool,
+) -> str needs { port_metal4.Metal4Ffi } {
+    archive_dir_name_for(dev.name(), device_os_version_string(), shader_validation)
+}
+
+// ---------------------------------------------------------------------------
+// `CompileLimiter`
+// ---------------------------------------------------------------------------
+
+/// Bounded concurrency gate for cold `MTL4Compiler` jobs (non-linear, `Portable + Shareable`).
+/// `limit == 0` disables throttling. Always pair `acquire` with `release` (or use `with_permit`).
+pub struct CompileLimiter {
+    priv gate: std.sync.Semaphore
+    priv limit_val: Atomic<u64>
+    priv active_val: Atomic<u64>
+    priv peak_val: Atomic<u64>
+    priv cv: metal_core.NotifyEpoch
+}
+
+/// Create a `CompileLimiter` with initial concurrency cap `limit` (`0` = unlimited).
+pub fn CompileLimiter.new(limit: u64) -> CompileLimiter {
+    CompileLimiter {
+        gate: std.sync.Semaphore.new(1)
+        limit_val: Atomic.new(limit)
+        active_val: Atomic.new(0u64)
+        peak_val: Atomic.new(0u64)
+        cv: metal_core.NotifyEpoch.new()
+    }
+}
+
+/// Current configured concurrency cap (`0` = unlimited).
+pub fn CompileLimiter.limit(l: CompileLimiter) -> u64 {
+    l.limit_val.load(.Acquire)
+}
+
+/// Update the concurrency cap dynamically and wake any waiting callers.
+pub fn CompileLimiter.set_limit(l: CompileLimiter, new_limit: u64) {
+    l.gate.acquire(1)
+    l.limit_val.store(new_limit, .Release)
+    l.gate.release(1)
+    l.cv.notify_all()
+}
+
+/// Number of permits currently held.
+pub fn CompileLimiter.active(l: CompileLimiter) -> u64 {
+    l.active_val.load(.Acquire)
+}
+
+/// High-water mark of concurrently held permits observed on `l`.
+pub fn CompileLimiter.peak_active(l: CompileLimiter) -> u64 {
+    l.peak_val.load(.Acquire)
+}
+
+/// Block until a compile permit is available, then acquire it.
+pub fn CompileLimiter.acquire(l: CompileLimiter) {
+    loop {
+        let gen = l.cv.snapshot()
+        l.gate.acquire(1)
+        let lim = l.limit_val.load(.Acquire)
+        let cur = l.active_val.load(.Acquire)
+        if lim == 0u64 || cur < lim {
+            let next = cur + 1u64
+            l.active_val.store(next, .Release)
+            let _ = metal_core.atomic_fetch_max_u64(l.peak_val, next)
+            l.gate.release(1)
+            return
+        }
+        l.gate.release(1)
+        l.cv.wait(gen)
+    }
+}
+
+/// Release one previously acquired permit and wake waiting callers.
+pub fn CompileLimiter.release(l: CompileLimiter) {
+    l.gate.acquire(1)
+    let cur = l.active_val.load(.Acquire)
+    if cur > 0u64 {
+        l.active_val.store(cur - 1u64, .Release)
+    }
+    l.gate.release(1)
+    l.cv.notify_all()
+}
+
+/// Execute `f` while holding one permit on `l`, releasing on normal or error exit.
+pub fn CompileLimiter.with_permit<R>(
+    l: CompileLimiter,
+    f: () -> R from { f } fails E,
+) -> R fails E {
+    l.acquire()
+    defer l.release()
+    f()?
+}
+
+// ---------------------------------------------------------------------------
+// `InFlightTable` (per-key single-flight deduplication)
+// ---------------------------------------------------------------------------
+
+priv const IN_FLIGHT_STRIPES: u64 = 32u64
+
+struct InFlightInner {
+    active: Shared<Mutex<Set<shader_types.Hash128>>>
+    stripes: Vec<metal_core.NotifyEpoch>
+    waits: Atomic<u64>
+}
+
+priv fn stripe_index(key: shader_types.Hash128) -> u64 {
+    key.lo & (IN_FLIGHT_STRIPES - 1u64)
+}
+
+/// Outcome of `InFlightTable.try_begin`.
+@derive(Copy, Eq, Show)
+pub enum InFlightTicket {
+    /// Caller owns compilation for `key` and MUST call `finish(key)` once complete.
+    Leader
+    /// Another worker is currently compiling `key`; wait on `epoch` then re-check the cache.
+    Waiter { epoch: u64 }
+}
+
+/// Copyable handle to a single-flight deduplication table keyed by `Hash128`.
+/// Uses 32 striped `NotifyEpoch` waiters so unrelated keys never wake each other
+/// and waiting requires zero per-key heap allocations.
+/// Call `InFlightTable.close` once on the owning handle when shutting down.
+@derive(Copy, Eq)
+pub struct InFlightTable {
+    priv box_id: u64
+}
+
+/// Return a null/uninitialized `InFlightTable` handle (all callers act as `.Leader`).
+pub fn InFlightTable.null() -> InFlightTable {
+    InFlightTable { box_id: 0u64 }
+}
+
+pub fn InFlightTable.is_null(t: InFlightTable) -> bool {
+    t.box_id == 0u64
+}
+
+/// Allocate a new `InFlightTable`.
+pub fn InFlightTable.new() -> InFlightTable {
+    let stripes: Vec<metal_core.NotifyEpoch> = Vec.with_capacity(IN_FLIGHT_STRIPES)
+    for _ in 0u64..IN_FLIGHT_STRIPES {
+        stripes.push(metal_core.NotifyEpoch.new())
+    }
+    let inner = InFlightInner {
+        active: Shared.new_mutex(Set.new())
+        stripes
+        waits: Atomic.new(0u64)
+    }
+    match std.hot.try_box_new_shared<Shared<InFlightInner>>(Shared.new(move inner)) {
+        .Ok(h) => InFlightTable { box_id: h }
+        .Err(unconsumed) => {
+            Shared.release_with(move unconsumed) { move inn =>
+                let InFlightInner { active, .. } = inn
+                Shared.release_mutex(move active)
+            }
+            InFlightTable.null()
+        }
+    }
+}
+
+priv fn drop_in_flight(move cell: Shared<InFlightInner>) {
+    Shared.release_with(move cell) { move inn =>
+        let InFlightInner { active, .. } = inn
+        Shared.release_mutex(move active)
+    }
+}
+
+/// Destroy an owned `InFlightTable` (idempotent).
+pub fn InFlightTable.close(t: InFlightTable) {
+    if t.box_id != 0u64 {
+        if std.hot.try_box_into_inner<Shared<InFlightInner>>(t.box_id) is .Some(s) {
+            drop_in_flight(move s)
+        }
+    }
+}
+
+priv fn in_flight_try_begin_inner(inn: InFlightInner, key: shader_types.Hash128) -> InFlightTicket {
+    let idx = stripe_index(key)
+    Shared.with_mutex(inn.active) { mut set =>
+        if set.contains(key) {
+            let epoch = inn.stripes[idx].snapshot()
+            .Waiter { epoch }
+        } else {
+            let _ = set.insert(key)
+            .Leader
+        }
+    }
+}
+
+priv fn in_flight_finish_inner(inn: InFlightInner, key: shader_types.Hash128) {
+    let _ = Shared.with_mutex(inn.active) { mut set => set.remove(key) }
+    let idx = stripe_index(key)
+    inn.stripes[idx].notify_all()
+}
+
+/// Claim single-flight leadership for `key`, or return `.Waiter { epoch }` when
+/// another worker is already compiling `key`.
+pub fn InFlightTable.try_begin(t: InFlightTable, key: shader_types.Hash128) -> InFlightTicket {
+    let .Some(cell) = metal_core.clone_shared_box<InFlightInner>(t.box_id) else {
+        return .Leader
+    }
+    defer drop_in_flight(move cell)
+    Shared.with(cell) { inn => in_flight_try_begin_inner(inn, key) }
+}
+
+/// Wait until the leader for `key` publishes completion past `epoch`.
+pub fn InFlightTable.wait(t: InFlightTable, key: shader_types.Hash128, epoch: u64) {
+    let .Some(cell) = metal_core.clone_shared_box<InFlightInner>(t.box_id) else {
+        return
+    }
+    defer drop_in_flight(move cell)
+    Shared.with(cell) { inn =>
+        let _ = inn.waits.fetch_add(1u64, .Relaxed)
+        let idx = stripe_index(key)
+        inn.stripes[idx].wait(epoch)
+    }
+}
+
+/// Wait up to `timeout_ns` until the leader for `key` publishes completion past `epoch`.
+pub fn InFlightTable.wait_timeout(
+    t: InFlightTable,
+    key: shader_types.Hash128,
+    epoch: u64,
+    timeout_ns: u64,
+) -> bool {
+    let .Some(cell) = metal_core.clone_shared_box<InFlightInner>(t.box_id) else {
+        return true
+    }
+    defer drop_in_flight(move cell)
+    Shared.with(cell) { inn =>
+        let _ = inn.waits.fetch_add(1u64, .Relaxed)
+        let idx = stripe_index(key)
+        inn.stripes[idx].wait_timeout(epoch, timeout_ns)
+    }
+}
+
+/// Release single-flight leadership for `key` and wake all waiters on its stripe.
+/// Callers must insert any compiled result into their cache BEFORE calling `finish`.
+pub fn InFlightTable.finish(t: InFlightTable, key: shader_types.Hash128) {
+    let .Some(cell) = metal_core.clone_shared_box<InFlightInner>(t.box_id) else {
+        return
+    }
+    defer drop_in_flight(move cell)
+    Shared.with(cell) { inn => in_flight_finish_inner(inn, key) }
+}
+
+/// Total number of coalesced waiter waits recorded on `t`.
+pub fn InFlightTable.wait_count(t: InFlightTable) -> u64 {
+    let .Some(cell) = metal_core.clone_shared_box<InFlightInner>(t.box_id) else {
+        return 0u64
+    }
+    defer drop_in_flight(move cell)
+    Shared.with(cell) { inn => inn.waits.load(.Relaxed) }
+}
+
+// ---------------------------------------------------------------------------
+// Transient `MTLCompilerService` XPC disconnect retry gate
+// ---------------------------------------------------------------------------
+
+/// True when a Metal error message indicates a transient `MTLCompilerService`
+/// XPC helper restart (matches `pso_cache.rs:1068-1074`).
+pub fn is_transient_xpc_error(msg: str) -> bool {
+    !msg.contains("Objective-C exception")
+        && (msg.contains("XPC_ERROR_CONNECTION_INTERRUPTED")
+            || msg.contains("interrupted connection"))
+}
+
+priv fn sleep_millis(ms: u64) {
+    if ms == 0u64 { return }
+    let sem = std.sync.Semaphore.new(0)
+    let _ = sem.acquire_timeout(1, std.time.nanos(ms * 1_000_000u64))
+}
+
+/// Retry `f` up to 2 times (3 total attempts) when `f` returns an error whose
+/// message satisfies `is_transient_xpc_error`. Initial attempt acquires `gate`
+/// shared (`read_lock`) for full concurrency; retries acquire `gate` exclusively
+/// (`write_lock`) with `backoff1_ms` / `backoff2_ms` backoff so a single crashing
+/// shader cannot kill sibling retries in lockstep.
+pub fn retry_on_xpc_with_backoffs<R, Err>(
+    gate: metal_core.RwLock,
+    backoff1_ms: u64,
+    backoff2_ms: u64,
+    f: () -> Result<R, Err> from { f },
+    err_message: (Err) -> str from { err_message },
+) -> Result<R, Err> {
+    let attempt: u32 = 0u32
+    loop {
+        let res: Result<R, Err> = if attempt == 0u32 {
+            gate.read_lock()
+            let r = f()
+            gate.read_unlock()
+            move r
+        } else {
+            let wait_ms = if attempt == 1u32 { backoff1_ms } else { backoff2_ms }
+            gate.write_lock()
+            sleep_millis(wait_ms)
+            let r = f()
+            gate.write_unlock()
+            move r
+        }
+        match move res {
+            .Ok(v) => return .Ok(move v)
+            .Err(e) => {
+                if attempt < 2u32 && is_transient_xpc_error(err_message(e)) {
+                    attempt += 1u32
+                    continue
+                }
+                return .Err(move e)
+            }
+        }
+    }
+}
+
+/// Convenience wrapper over `retry_on_xpc_with_backoffs` using the default 50 ms / 150 ms delays.
+pub fn retry_on_xpc_interrupt<R, Err>(
+    gate: metal_core.RwLock,
+    f: () -> Result<R, Err> from { f },
+    err_message: (Err) -> str from { err_message },
+) -> Result<R, Err> {
+    retry_on_xpc_with_backoffs(gate, XPC_RETRY_BACKOFF_MS_1, XPC_RETRY_BACKOFF_MS_2, f, err_message)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded shared `MTL4Compiler` pool
+// ---------------------------------------------------------------------------
+
+/// Bounded round-robin pool of retained `MTL4Compiler` instances sharing one
+/// `MTL4PipelineDataSetSerializer`. Prevents spawning 16+ unthrottled compilers
+/// fighting over a single serializer.
+pub struct CompilerPool {
+    priv dev: port_metal4.Device
+    priv serializer: port_metal4.PipelineSerializer
+    priv max_compilers: u64
+    priv label: str
+    priv compilers: Vec<port_metal4.Compiler>
+    priv next_idx: u64
+}
+
+/// Create a bounded `CompilerPool` (retains `dev` and optional `serializer`).
+/// `max_compilers == 0` clamps to `1`.
+pub fn CompilerPool.new(
+    dev: port_metal4.Device,
+    serializer: port_metal4.PipelineSerializer,
+    max_compilers: u64,
+    label: str,
+) -> CompilerPool needs { port_metal4.Metal4Ffi } {
+    let cap = if max_compilers == 0u64 { 1u64 } else { max_compilers }
+    CompilerPool {
+        dev: dev.retain()
+        serializer: if serializer.is_null() { port_metal4.PipelineSerializer.null() } else { serializer.retain() }
+        max_compilers: cap
+        label: label.clone()
+        compilers: Vec.with_capacity(cap)
+        next_idx: 0u64
+    }
+}
+
+/// Configured upper bound on `MTL4Compiler` instances in `p`.
+pub fn CompilerPool.capacity(p: CompilerPool) -> u64 {
+    p.max_compilers
+}
+
+/// Number of `MTL4Compiler` instances currently materialized in `p`.
+pub fn CompilerPool.len(p: CompilerPool) -> u64 {
+    p.compilers.len()
+}
+
+/// Return a retained `MTL4Compiler` from `p` (creating lazily up to `capacity`).
+/// Caller must release the returned handle via `port_metal4.release`.
+pub fn CompilerPool.acquire_retained(mut p: CompilerPool) -> port_metal4.Compiler needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if p.dev.is_null() {
+        fail .Unavailable { message: "CompilerPool device is null" }
+    }
+    if p.compilers.len() < p.max_compilers {
+        let created = if p.serializer.is_null() {
+            try { port_metal4.Compiler.new(p.dev)? } catch { e => fail metal_core.err_from_metal(e) }
+        } else {
+            try { port_metal4.Compiler.new_with_serializer(p.dev, p.serializer, p.label)? } catch {
+                e => fail metal_core.err_from_metal(e)
+            }
+        }
+        p.compilers.push(created)
+        return created.retain()
+    }
+    let idx = p.next_idx % p.compilers.len()
+    p.next_idx = idx + 1u64
+    p.compilers[idx].retain()
+}
+
+/// Replace the pool's serializer and discard previously materialized compilers
+/// (in-flight callers holding retained handles remain valid until released).
+pub fn CompilerPool.reset_serializer(
+    mut p: CompilerPool,
+    new_serializer: port_metal4.PipelineSerializer,
+) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..p.compilers.len() {
+        port_metal4.release(p.compilers[i].handle())
+    }
+    p.compilers.clear()
+    p.next_idx = 0u64
+    if !p.serializer.is_null() {
+        port_metal4.release(p.serializer.handle())
+    }
+    p.serializer = if new_serializer.is_null() {
+        port_metal4.PipelineSerializer.null()
+    } else {
+        new_serializer.retain()
+    }
+}
+
+/// Release all retained handles held by `p`.
+pub fn CompilerPool.close(mut p: CompilerPool) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..p.compilers.len() {
+        port_metal4.release(p.compilers[i].handle())
+    }
+    p.compilers.clear()
+    if !p.serializer.is_null() {
+        port_metal4.release(p.serializer.handle())
+        p.serializer = port_metal4.PipelineSerializer.null()
+    }
+    if !p.dev.is_null() {
+        port_metal4.release(p.dev.handle())
+        p.dev = port_metal4.Device.null()
+    }
+}

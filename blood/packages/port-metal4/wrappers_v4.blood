@@ -1,0 +1,475 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v4 idiomatic Blood wrappers (strictly additive)
+// ---------------------------------------------------------------------------
+
+// --- Process activity, thread QoS & logical CPU count ---
+
+/// Begin a latency-critical `NSProcessInfo` activity (`NSActivityUserInitiated |
+/// NSActivityLatencyCritical`) and elevate the calling thread to `QOS_CLASS_USER_INITIATED`
+/// so headless `.app` shader compilation is not App-Nap-throttled.
+/// End once via `ActivityToken.end` (or `end_activity`).
+pub fn begin_latency_critical_activity() -> ActivityToken needs { Metal4Ffi } {
+    ActivityToken { raw: Metal4Ffi.begin_latency_critical_activity() }
+}
+
+/// End and release an `ActivityToken` returned by `begin_latency_critical_activity`.
+pub fn end_activity(token: ActivityToken) needs { Metal4Ffi } {
+    Metal4Ffi.end_activity(token.raw)
+}
+
+/// End and release `token` (no-op when null).
+pub fn ActivityToken.end(token: ActivityToken) needs { Metal4Ffi } {
+    Metal4Ffi.end_activity(token.raw)
+}
+
+/// Set the calling thread's Darwin QoS class (`QOS_CLASS_*`) and relative priority (`<= 0`).
+pub fn set_thread_qos(qos_class: u32, relative_priority: i32) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.set_thread_qos(qos_class, relative_priority) == 0i32
+}
+
+/// Return the host's logical CPU count (`>= 1`).
+pub fn logical_cpu_count() -> u32 needs { Metal4Ffi } {
+    let n = Metal4Ffi.logical_cpu_count()
+    if n == 0u32 { 1u32 } else { n }
+}
+
+// --- Device capability & timestamp calibration queries ---
+
+/// Sample correlated `(cpu_timestamp, gpu_timestamp)` counters on `dev`.
+pub fn Device.sample_timestamps(dev: Device) -> (u64, u64) needs { Metal4Ffi } fails { MetalError } {
+    let cpu: [u64; 1] = [0u64]
+    let gpu: [u64; 1] = [0u64]
+    check_v3_rc(Metal4Ffi.device_sample_timestamps(dev.raw, mut cpu, mut gpu), "sampleTimestamps failed")?
+    (cpu[0], gpu[0])
+}
+
+/// Return `dev.argumentBuffersSupport` (`ARG_BUFFERS_TIER_1` or `ARG_BUFFERS_TIER_2`).
+pub fn Device.argument_buffers_support(dev: Device) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.device_argument_buffers_support(dev.raw)
+}
+
+/// Return `dev.readWriteTextureSupport` (`RW_TEXTURE_TIER_*`).
+pub fn Device.read_write_texture_support(dev: Device) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.device_read_write_texture_support(dev.raw)
+}
+
+/// Return `dev.maxArgumentBufferSamplerCount`.
+pub fn Device.max_arg_buffer_sampler_count(dev: Device) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.device_max_arg_buffer_sampler_count(dev.raw)
+}
+
+// --- File-backed MTLLibrary (`newLibraryWithURL:`) & serializer script ---
+
+/// Load a precompiled `.metallib` file from `file_path` via `-[MTLDevice newLibraryWithURL:error:]`.
+pub fn Library.from_path(dev: Device, file_path: str) -> Library needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let p = to_cstr(file_path)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.library_from_path(dev.raw, p, mut err, ERR_BUF_CAP)
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "newLibraryWithURL failed") }
+        }
+        Library { raw: raw }
+    }
+}
+
+/// Serialize captured pipeline descriptors via `-[MTL4PipelineDataSetSerializer serializeAsPipelinesScriptWithError:]`.
+pub fn PipelineSerializer.serialize_script(ser: PipelineSerializer) -> Vec<u8> needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0u8; 1024]
+    let data = Metal4Ffi.serializer_script_data(ser.raw, mut err, ERR_BUF_CAP)
+    if data == 0u64 {
+        fail .Failed { message: cbuf_to_str(err, "serializeAsPipelinesScriptWithError failed") }
+    }
+    defer Metal4Ffi.release(data)
+    let len = Metal4Ffi.data_length(data)
+    if len == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    check_v3_rc(Metal4Ffi.data_copy(data, mut out, len), "NSData copy failed")?
+    out
+}
+
+// --- Async MTL4CommitFeedback ---
+
+/// Allocate an ARC-managed `CommitFeedback` box to receive `GPUStartTime`,
+/// `GPUEndTime`, and any async error from `CommandQueue.commit_with_feedback`.
+/// Release once via `release(fb.handle())`.
+pub fn CommitFeedback.new() -> CommitFeedback needs { Metal4Ffi } fails { MetalError } {
+    let raw = Metal4Ffi.commit_feedback_new()
+    if raw == 0u64 {
+        fail .Failed { message: "CommitFeedback allocation failed" }
+    }
+    CommitFeedback { raw: raw }
+}
+
+/// Read completed feedback snapshot from `fb`, returning `.None` while still pending.
+pub fn CommitFeedback.read(fb: CommitFeedback) -> Option<CommitFeedbackInfo> needs { Metal4Ffi } fails { MetalError } {
+    let raw = CommitFeedbackRaw.zero()
+    let err: [u8; 1024] = [0u8; 1024]
+    check_v3_rc(Metal4Ffi.commit_feedback_read(fb.raw, mut raw, mut err, ERR_BUF_CAP), "CommitFeedback.read failed")?
+    if raw.done == 0u32 {
+        return .None
+    }
+    let has_err = raw.has_error != 0u32
+    let msg = if has_err { cbuf_to_str(err, "MTL4 command buffer execution failed") } else { "" }
+    .Some(CommitFeedbackInfo {
+        has_error: has_err
+        gpu_start_time: raw.gpu_start_time
+        gpu_end_time: raw.gpu_end_time
+        error: msg
+    })
+}
+
+/// Commit command buffers asynchronously and populate `feedback` (if non-null)
+/// before decrementing `inflight_atomic` and signaling `signal_sem`.
+pub fn CommandQueue.commit_with_feedback(
+    q: CommandQueue,
+    cbs: [CommandBuffer],
+    inflight_atomic: AtomicSlot,
+    signal_sem: Semaphore,
+    feedback: CommitFeedback,
+) needs { Metal4Ffi } fails { MetalError } {
+    if cbs.is_empty() {
+        fail .InvalidArgument { message: "command buffer slice must be non-empty" }
+    }
+    let count = checked_u32_len(cbs.len())?
+    let rc = Metal4Ffi.queue_commit_with_feedback(
+        q.raw, cbs, count, inflight_atomic.addr(), signal_sem.bits(), feedback.raw
+    )
+    if rc != 0i32 {
+        fail .Failed { message: "MTL4 commit_with_feedback failed" }
+    }
+}
+
+// --- Function constants, specialized functions & static linking ---
+
+/// Create an empty `MTLFunctionConstantValues`. Release via `release(fc.handle())`.
+pub fn FunctionConstants.new() -> FunctionConstants needs { Metal4Ffi } fails { MetalError } {
+    let raw = Metal4Ffi.fn_constants_new()
+    if raw == 0u64 {
+        fail .Failed { message: "MTLFunctionConstantValues allocation failed" }
+    }
+    FunctionConstants { raw: raw }
+}
+
+/// Set a function constant at `index` from raw bytes with `DATA_TYPE_*`.
+pub fn FunctionConstants.set_at_index(
+    fc: FunctionConstants, bytes: [u8], data_type: u32, index: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.fn_constants_set_index(fc.raw, bytes, bytes.len(), data_type, index), "setConstantValue:atIndex: failed")?
+}
+
+/// Set a function constant named `name` from raw bytes with `DATA_TYPE_*`.
+pub fn FunctionConstants.set_named(
+    fc: FunctionConstants, bytes: [u8], data_type: u32, name: str
+) needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        check_v3_rc(Metal4Ffi.fn_constants_set_name(fc.raw, bytes, bytes.len(), data_type, cname), "setConstantValue:withName: failed")?
+    }
+}
+
+/// Clear all function constants recorded in `fc`.
+pub fn FunctionConstants.reset(fc: FunctionConstants) needs { Metal4Ffi } {
+    Metal4Ffi.fn_constants_reset(fc.raw)
+}
+
+/// Convenience helper setting a `u32` function constant at `index`.
+pub fn FunctionConstants.set_u32(fc: FunctionConstants, index: u32, value: u32) needs { Metal4Ffi } fails { MetalError } {
+    let buf: [u8; 4] = [
+        (value & 0xFFu32).to_u8(),
+        ((value >> 8u32) & 0xFFu32).to_u8(),
+        ((value >> 16u32) & 0xFFu32).to_u8(),
+        ((value >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    fc.set_at_index(buf, DATA_TYPE_UINT, index)?
+}
+
+/// Convenience helper setting a `bool` function constant at `index`.
+pub fn FunctionConstants.set_bool(fc: FunctionConstants, index: u32, value: bool) needs { Metal4Ffi } fails { MetalError } {
+    let buf: [u8; 1] = [if value { 1u8 } else { 0u8 }]
+    fc.set_at_index(buf, DATA_TYPE_BOOL, index)?
+}
+
+/// Create an `MTL4LibraryFunctionDescriptor`. Release via `release(fd.handle())`.
+pub fn FunctionDescriptor.library(lib: Library, fn_name: str) -> FunctionDescriptor needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cname = to_cstr(fn_name)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.lib_fn_desc_new(lib.raw, cname, mut err, ERR_BUF_CAP)
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "MTL4LibraryFunctionDescriptor creation failed") }
+        }
+        FunctionDescriptor { raw: raw }
+    }
+}
+
+/// Create an `MTL4SpecializedFunctionDescriptor` wrapping `(lib, fn_name)` with
+/// optional `specialized_name` and optional `FunctionConstants`.
+pub fn FunctionDescriptor.specialized(
+    lib: Library, fn_name: str, specialized_name: str, constants: FunctionConstants
+) -> FunctionDescriptor needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cname = to_cstr(fn_name)?
+        let sname = to_cstr(specialized_name)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.specialized_fn_desc_new(lib.raw, cname, sname, constants.raw, mut err, ERR_BUF_CAP)
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "MTL4SpecializedFunctionDescriptor creation failed") }
+        }
+        FunctionDescriptor { raw: raw }
+    }
+}
+
+/// Create an `MTL4StaticLinkingDescriptor` from exported and private `FunctionDescriptor`s.
+pub fn StaticLinkingDescriptor.new(
+    functions: [FunctionDescriptor], private_functions: [FunctionDescriptor]
+) -> StaticLinkingDescriptor needs { Metal4Ffi } fails { MetalError } {
+    let fn_n = checked_u32_len(functions.len())?
+    let priv_n = checked_u32_len(private_functions.len())?
+    let err: [u8; 1024] = [0u8; 1024]
+    let raw = Metal4Ffi.static_linking_new(opt_slice(functions), fn_n, opt_slice(private_functions), priv_n, mut err, ERR_BUF_CAP)
+    if raw == 0u64 {
+        fail .Failed { message: cbuf_to_str(err, "MTL4StaticLinkingDescriptor creation failed") }
+    }
+    StaticLinkingDescriptor { raw: raw }
+}
+
+// --- v4 PSO creation (MTL4FunctionDescriptor + static linking + multi-archive) ---
+
+/// Create a compute pipeline from an `MTL4FunctionDescriptor`, optional
+/// `MTL4StaticLinkingDescriptor`, and an array of lookup archives.
+pub fn ComputePipeline.new_v4(
+    compiler: Compiler, archives: [Archive], serializer: PipelineSerializer,
+    fn_desc: FunctionDescriptor, static_linking: StaticLinkingDescriptor,
+    opts: ComputePipelineOpts, label: str
+) -> ComputePipeline needs { Metal4Ffi } fails { MetalError } {
+    let arc_n = checked_u32_len(archives.len())?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.compute_pso_new_v4(
+            compiler.raw, opt_slice(archives), arc_n, serializer.raw,
+            fn_desc.raw, static_linking.raw, opts, lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "newComputePipelineState (v4) failed") }
+        }
+        ComputePipeline { raw: raw }
+    }
+}
+
+/// Create a render pipeline from `MTL4FunctionDescriptor`s, optional per-stage
+/// static linking descriptors, and an array of lookup archives.
+pub fn RenderPipeline.new_v4(
+    compiler: Compiler, archives: [Archive], serializer: PipelineSerializer,
+    vs_fn_desc: FunctionDescriptor, fs_fn_desc: FunctionDescriptor,
+    linking: StageLinkingV4,
+    attrs: [VertexAttrDesc], layouts: [VertexLayoutDescV3], colors: [ColorAttachmentDesc],
+    opts: RenderPipelineOpts, label: str
+) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let arc_n = checked_u32_len(archives.len())?
+    let attr_n = checked_u32_len(attrs.len())?
+    let layout_n = checked_u32_len(layouts.len())?
+    let color_n = checked_u32_len(colors.len())?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.render_pso_new_v4(
+            compiler.raw, opt_slice(archives), arc_n, serializer.raw,
+            vs_fn_desc.raw, fs_fn_desc.raw, linking.vertex.raw, linking.fragment.raw,
+            opt_slice(attrs), attr_n, opt_slice(layouts), layout_n,
+            opt_slice(colors), color_n, opts, lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "newRenderPipelineState (v4) failed") }
+        }
+        RenderPipeline { raw: raw }
+    }
+}
+
+/// Create a mesh render pipeline from `MTL4FunctionDescriptor`s, optional per-stage
+/// static linking descriptors, and an array of lookup archives.
+pub fn MeshRenderPipeline.new_v4(
+    compiler: Compiler, archives: [Archive], serializer: PipelineSerializer,
+    obj_fn_desc: FunctionDescriptor, mesh_fn_desc: FunctionDescriptor, fs_fn_desc: FunctionDescriptor,
+    linking: MeshLinkingV4,
+    colors: [ColorAttachmentDesc], opts: MeshRenderPipelineOpts, label: str
+) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let arc_n = checked_u32_len(archives.len())?
+    let color_n = checked_u32_len(colors.len())?
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let out: [u64; 1] = [0u64]
+        let err: [u8; 1024] = [0u8; 1024]
+        let rc = Metal4Ffi.mesh_pso_new_v4(
+            compiler.raw, opt_slice(archives), arc_n, serializer.raw,
+            obj_fn_desc.raw, mesh_fn_desc.raw, fs_fn_desc.raw,
+            linking.object.raw, linking.mesh.raw, linking.fragment.raw,
+            opt_slice(colors), color_n, opts, lbl, mut out, mut err, ERR_BUF_CAP
+        )
+        check_v3_rc_buf(rc, err, "newRenderPipelineState (mesh v4) failed")?
+        RenderPipeline { raw: out[0] }
+    }
+}
+
+// --- Function handles & VFT / IFT population ---
+
+pub fn ComputePipeline.function_handle_by_name(pso: ComputePipeline, name: str) -> FunctionHandle needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        let raw = Metal4Ffi.compute_pso_fn_handle_name(pso.raw, cname)
+        if raw == 0u64 { fail .Failed { message: "compute functionHandleWithName failed for '$name'" } }
+        FunctionHandle { raw: raw }
+    }
+}
+
+pub fn ComputePipeline.function_handle_by_binary(pso: ComputePipeline, bfn: BinaryFunction) -> FunctionHandle needs { Metal4Ffi } fails { MetalError } {
+    let raw = Metal4Ffi.compute_pso_fn_handle_binary(pso.raw, bfn.raw)
+    if raw == 0u64 { fail .Failed { message: "compute functionHandleWithBinaryFunction failed" } }
+    FunctionHandle { raw: raw }
+}
+
+pub fn RenderPipeline.function_handle_by_name(pso: RenderPipeline, name: str, stage: u32) -> FunctionHandle needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        let raw = Metal4Ffi.render_pso_fn_handle_name(pso.raw, cname, stage)
+        if raw == 0u64 { fail .Failed { message: "render functionHandleWithName:stage: failed for '$name'" } }
+        FunctionHandle { raw: raw }
+    }
+}
+
+pub fn RenderPipeline.function_handle_by_binary(pso: RenderPipeline, bfn: BinaryFunction, stage: u32) -> FunctionHandle needs { Metal4Ffi } fails { MetalError } {
+    let raw = Metal4Ffi.render_pso_fn_handle_binary(pso.raw, bfn.raw, stage)
+    if raw == 0u64 { fail .Failed { message: "render functionHandleWithBinaryFunction:stage: failed" } }
+    FunctionHandle { raw: raw }
+}
+
+pub fn FunctionHandle.function_type(fh: FunctionHandle) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.fn_handle_type(fh.raw)
+}
+
+pub fn FunctionHandle.name(fh: FunctionHandle) -> str needs { Metal4Ffi } {
+    let buf: [u8; 256] = [0u8; 256]
+    let total = Metal4Ffi.fn_handle_name(fh.raw, mut buf, 256u32)
+    if total == 0u32 { return "" }
+    cbuf_to_str(buf, "")
+}
+
+pub fn VisibleFunctionTable.set_function(vft: VisibleFunctionTable, fh: FunctionHandle, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.vft_set_function(vft.raw, fh.raw, index), "VFT setFunction:atIndex: failed")?
+}
+
+pub fn IntersectionFunctionTable.set_function(ift: IntersectionFunctionTable, fh: FunctionHandle, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ift_set_function(ift.raw, fh.raw, index), "IFT setFunction:atIndex: failed")?
+}
+
+pub fn IntersectionFunctionTable.set_buffer(ift: IntersectionFunctionTable, buf: Buffer, offset: u64, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ift_set_buffer(ift.raw, buf.raw, offset, index), "IFT setBuffer:offset:atIndex: failed")?
+}
+
+pub fn IntersectionFunctionTable.set_visible_function_table(ift: IntersectionFunctionTable, vft: VisibleFunctionTable, buffer_index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ift_set_visible_function_table(ift.raw, vft.raw, buffer_index), "IFT setVisibleFunctionTable:atBufferIndex: failed")?
+}
+
+pub fn IntersectionFunctionTable.set_opaque_curve(ift: IntersectionFunctionTable, signature: u32, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.ift_set_opaque_curve(ift.raw, signature, index), "IFT setOpaqueCurveIntersectionFunction failed")?
+}
+
+// --- Encoder indirect & object threadgroup memory ---
+
+pub fn RenderEncoder.set_object_threadgroup_memory_length(enc: RenderEncoder, length: u32, index: u32) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.render_enc_set_object_tg_mem(enc.raw, length, index), "setObjectThreadgroupMemoryLength:atIndex: failed")?
+}
+
+pub fn RenderEncoder.execute_commands_indirect(enc: RenderEncoder, icb: IndirectCommandBuffer, indirect_range_gpu_addr: u64) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.render_enc_exec_icb_indirect(enc.raw, icb.raw, indirect_range_gpu_addr), "render executeCommandsInBuffer:indirectBuffer: failed")?
+}
+
+pub fn ComputeEncoder.execute_commands_indirect(enc: ComputeEncoder, icb: IndirectCommandBuffer, indirect_range_gpu_addr: u64) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_exec_icb_indirect(enc.raw, icb.raw, indirect_range_gpu_addr), "compute executeCommandsInBuffer:indirectBuffer: failed")?
+}
+
+pub fn ComputeEncoder.dispatch_threads_indirect(enc: ComputeEncoder, indirect_gpu_addr: u64) needs { Metal4Ffi } fails { MetalError } {
+    check_v3_rc(Metal4Ffi.compute_enc_dispatch_threads_indirect(enc.raw, indirect_gpu_addr), "dispatchThreadsWithIndirectBuffer: failed")?
+}
+
+// --- MetalFX temporal scaler offsets & scale bounds ---
+
+pub fn temporal_scaler_min_scale(dev: Device) -> f32 needs { Metal4Ffi } {
+    Metal4Ffi.fx_temporal_min_scale(dev.raw)
+}
+
+pub fn temporal_scaler_max_scale(dev: Device) -> f32 needs { Metal4Ffi } {
+    Metal4Ffi.fx_temporal_max_scale(dev.raw)
+}
+
+pub fn TemporalScaler.set_offsets(scaler: TemporalScaler, offsets: TemporalScalerOffsets) needs { Metal4Ffi } fails { MetalError } {
+    let err: [u8; 1024] = [0u8; 1024]
+    let rc = Metal4Ffi.fx_temporal_set_offsets(scaler.raw, offsets, mut err, ERR_BUF_CAP)
+    check_v3_rc_buf(rc, err, "TemporalScaler.set_offsets failed")?
+}
+
+// --- Placement sparse resources & queue mapping ops ---
+
+pub fn Texture.new_sparse(
+    dev: Device, desc: TextureDesc, resource_options: u32, placement_sparse_page_size: u32, label: str
+) -> Texture needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.texture_new_sparse(dev.raw, desc, resource_options, placement_sparse_page_size, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "newTextureWithDescriptor (sparse) failed") }
+        }
+        Texture { raw: raw }
+    }
+}
+
+pub fn Buffer.new_sparse(
+    dev: Device, len: u64, resource_options: u32, placement_sparse_page_size: u32, label: str
+) -> Buffer needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0u8; 1024]
+        let raw = Metal4Ffi.buffer_new_sparse(dev.raw, len, resource_options, placement_sparse_page_size, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0u64 {
+            fail .Failed { message: cbuf_to_str(err, "newBufferWithLength (sparse) failed") }
+        }
+        Buffer { raw: raw }
+    }
+}
+
+pub fn CommandQueue.update_texture_mappings(
+    q: CommandQueue, tex: Texture, heap: Heap, ops: [SparseTextureUpdateOp]
+) needs { Metal4Ffi } fails { MetalError } {
+    let n = checked_u32_len(ops.len())?
+    check_v3_rc(Metal4Ffi.queue_update_texture_mappings(q.raw, tex.raw, heap.raw, opt_slice(ops), n), "updateTextureMappings failed")?
+}
+
+pub fn CommandQueue.copy_texture_mappings(
+    q: CommandQueue, src_tex: Texture, dst_tex: Texture, ops: [SparseTextureCopyOp]
+) needs { Metal4Ffi } fails { MetalError } {
+    let n = checked_u32_len(ops.len())?
+    check_v3_rc(Metal4Ffi.queue_copy_texture_mappings(q.raw, src_tex.raw, dst_tex.raw, opt_slice(ops), n), "copyTextureMappings failed")?
+}
+
+pub fn CommandQueue.update_buffer_mappings(
+    q: CommandQueue, buf: Buffer, heap: Heap, ops: [SparseBufferUpdateOp]
+) needs { Metal4Ffi } fails { MetalError } {
+    let n = checked_u32_len(ops.len())?
+    check_v3_rc(Metal4Ffi.queue_update_buffer_mappings(q.raw, buf.raw, heap.raw, opt_slice(ops), n), "updateBufferMappings failed")?
+}
+
+pub fn CommandQueue.copy_buffer_mappings(
+    q: CommandQueue, src_buf: Buffer, dst_buf: Buffer, ops: [SparseBufferCopyOp]
+) needs { Metal4Ffi } fails { MetalError } {
+    let n = checked_u32_len(ops.len())?
+    check_v3_rc(Metal4Ffi.queue_copy_buffer_mappings(q.raw, src_buf.raw, dst_buf.raw, opt_slice(ops), n), "copyBufferMappings failed")?
+}

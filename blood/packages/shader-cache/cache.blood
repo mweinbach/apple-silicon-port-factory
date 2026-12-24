@@ -64,6 +64,44 @@ pub fn is_deterministic_error(err: shader_types.ShaderError) -> bool {
     err is .Convert { .. } | .InvalidInput { .. } | .Unsupported { .. } | .StageMismatch { .. }
 }
 
+/// Environment variable carrying the build/source fingerprint mixed into native
+/// Tier-1 shader namespaces and keys (mirrors `dxil-metal`'s `PORT_SHADER_BUILD`).
+pub const ENV_SHADER_BUILD: str = "PORT_SHADER_BUILD"
+
+/// Read `PORT_SHADER_BUILD` from `std.sys.Env`, returning `.None` when unset or blank.
+pub fn shader_build_from_env() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_SHADER_BUILD) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Read `PORT_SHADER_CACHE_FALLBACK` from `std.sys.Env`, returning `.None` when unset or blank.
+pub fn fallback_dir_from_env() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(pso_manifest.ENV_SHADER_CACHE_FALLBACK) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && trimmed != "0" && trimmed != "off" {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Compute the canonical `pf2-native-<32 hex>` namespace when `PORT_SHADER_BUILD`
+/// is set, matching `shader_types.recorded_native_namespace_for`.
+pub fn native_namespace_from_env(
+    tools_fingerprint: str,
+    profile: shader_types.Profile,
+) -> Option<str> needs { std.sys.Env } {
+    let .Some(build) = shader_build_from_env() else { return .None }
+    let fp_bytes: [u8] = tools_fingerprint
+    let tools_hash = shader_types.hash128(fp_bytes)
+    .Some(shader_types.recorded_native_namespace_for(build, tools_hash, profile))
+}
+
 /// Resolve `shader_types.CacheConfig` from the injected `std.sys.Env` effect.
 pub fn cache_config_from_env(is_ios: bool) -> shader_types.CacheConfig needs { std.sys.Env } {
     shader_types.CacheConfig.resolve_env(
@@ -227,6 +265,108 @@ pub fn ShaderCache.open_sealed(
         failed: Map.new()
         counters: shader_types.ShaderPipelineStats.zero()
     }
+}
+
+/// Open a strictly read-only, sealed Tier-1 `ShaderCache` with an optional read-only
+/// fallback directory (e.g. a bundled `.app/Contents/Resources/ShaderCache/<ns>`).
+/// Never writes to either directory and never copies or deletes on fallback hits.
+pub fn ShaderCache.open_sealed_with_fallback(
+    config: shader_types.CacheConfig,
+    ns: str,
+    policy: shader_types.CompilerPolicy,
+    fallback_dir: Option<str>,
+    fallback_ns: Option<str>,
+) -> ShaderCache fails { CacheError } {
+    if fallback_ns is .Some(fns) {
+        validate_namespace(fns)?
+    }
+    let cache = ShaderCache.open_sealed(config, ns, policy)?
+    cache.fallback_dir = fallback_dir.clone()
+    cache.fallback_ns = fallback_ns.clone()
+    cache
+}
+
+/// Open a read-only Tier-1 `ShaderCache` backed purely by a fallback directory
+/// (no primary disk writes, no copying on hit, no policy filter).
+pub fn ShaderCache.open_read_only_fallback(
+    ns: str,
+    fallback_dir: str,
+    memory_limit_bytes: u64,
+) -> ShaderCache fails { CacheError } {
+    validate_namespace(ns)?
+    ShaderCache {
+        config: shader_types.CacheConfig {
+            disk_dir: .None
+            memory_limit_bytes
+        }
+        ns: ns.clone()
+        fallback_dir: .Some(fallback_dir.clone())
+        fallback_ns: .Some(ns.clone())
+        expected_policy: .None
+        sealed: true
+        preserve_producer: true
+        remove_corrupt: false
+        copy_on_fallback_hit: false
+        memory: Map.new()
+        memory_bytes: 0
+        failed: Map.new()
+        counters: shader_types.ShaderPipelineStats.zero()
+    }
+}
+
+/// Open a writable Tier-1 `ShaderCache` resolving `fallback_dir` from `fallback_root`
+/// via `resolve_namespace_dir`, leaving fallback unset if the namespace is absent.
+pub fn ShaderCache.with_fallback_root(
+    config: shader_types.CacheConfig,
+    ns: str,
+    fallback_root: Option<str>,
+    copy_on_hit: bool,
+) -> ShaderCache needs { std.sys.Fs } fails { CacheError } {
+    let resolved: Option<str> = match fallback_root {
+        .Some(root) => resolve_namespace_dir(root, ns)?
+        .None => .None
+    }
+    let fb_ns: Option<str> = if resolved.is_some() { .Some(ns.clone()) } else { .None }
+    let cache = ShaderCache.with_fallback(config, ns, resolved, fb_ns)?
+    cache.copy_on_fallback_hit = copy_on_hit
+    cache
+}
+
+/// Control whether fallback hits are copied verbatim into the primary disk directory
+/// (always `false` on sealed/read-only caches).
+pub fn ShaderCache.set_copy_on_fallback_hit(mut c: ShaderCache, enabled: bool) fails { CacheError } {
+    if c.sealed && enabled {
+        fail .Sealed { message: "cannot enable copy-on-fallback-hit on a sealed shader cache" }
+    }
+    c.copy_on_fallback_hit = enabled
+}
+
+/// True when fallback hits are copied verbatim into the primary disk directory.
+pub fn ShaderCache.copy_on_fallback_hit(c: ShaderCache) -> bool {
+    c.copy_on_fallback_hit
+}
+
+/// Attach or replace the read-only fallback namespace directory.
+pub fn ShaderCache.set_fallback_dir(
+    mut c: ShaderCache,
+    fallback_dir: Option<str>,
+    fallback_ns: Option<str>,
+) fails { CacheError } {
+    if fallback_ns is .Some(fns) {
+        validate_namespace(fns)?
+    }
+    c.fallback_dir = fallback_dir.clone()
+    c.fallback_ns = fallback_ns.clone()
+}
+
+/// Fallback disk path for `key`'s `.aw2s` shader entry, if configured.
+pub fn ShaderCache.fallback_entry_path(c: ShaderCache, key: shader_types.Hash128) -> Option<str> {
+    fallback_artifact_path(c, key, AW2S_EXT)
+}
+
+/// Fallback disk path for `key`'s `.metallib` entry, if configured.
+pub fn ShaderCache.fallback_metallib_path(c: ShaderCache, key: shader_types.Hash128) -> Option<str> {
+    fallback_artifact_path(c, key, METALLIB_EXT)
 }
 
 pub fn ShaderCache.config(c: ShaderCache) -> shader_types.CacheConfig {

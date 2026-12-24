@@ -1193,13 +1193,50 @@ priv fn run_sync_inner(
     }
     encode_command_buffer(cb, encode)?
     let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    let done_sem = try { port_metal4.Semaphore.create(0)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    defer done_sem.release()
+    let fb = try { port_metal4.CommitFeedback.new()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    defer port_metal4.release(fb.handle())
     let commit_res: Result<(), port_metal4.MetalError> = if residency.is_some() {
-        try { runner.queue.commit_sync(cbs)? }
+        try {
+            runner.queue.commit_with_feedback(
+                cbs, port_metal4.AtomicSlot.null(), done_sem, fb,
+            )?
+        }
     } else {
-        d.with_committed_residency() { try { runner.queue.commit_sync(cbs)? } }
+        // Hold the shared residency read lock only across submission, then drop
+        // it before awaiting GPU completion so concurrent `commit_residency()`
+        // writers never stall behind the GPU fence (matches `device.rs:881-894`).
+        d.with_committed_residency() {
+            try {
+                runner.queue.commit_with_feedback(
+                    cbs, port_metal4.AtomicSlot.null(), done_sem, fb,
+                )?
+            }
+        }
     }
     if commit_res is .Err(e) {
         let msg = metal_core.err_from_metal(e).message()
+        fail .Metal { message: "$label GPU execution failed: $msg" }
+    }
+    match (try done_sem.wait_ns(std.u64.MAX)) {
+        .Ok(.Signaled) => ()
+        .Ok(.TimedOut) => fail .Metal { message: "$label GPU execution timed out waiting for commit feedback" }
+        .Err(e) => {
+            let msg = metal_core.err_from_metal(e).message()
+            fail .Metal { message: "$label GPU wait failed: $msg" }
+        }
+    }
+    if (try fb.read()) is .Ok(.Some(info)) && info.has_error {
+        let msg = if info.error.is_empty() {
+            "MTL4 command buffer execution failed"
+        } else {
+            info.error.clone()
+        }
         fail .Metal { message: "$label GPU execution failed: $msg" }
     }
 }
