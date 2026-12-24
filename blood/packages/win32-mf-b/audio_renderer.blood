@@ -1,0 +1,1313 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/audio_renderer.rs and
+// audio_renderer/{client,engine}.rs. Contracts adapted from Wine 12.0-rc2
+// dlls/mf/sar.c (Copyright 2019 Nikolay Sivov for CodeWeavers) and
+// dlls/mf/tests/mf.c (Copyright 2017 Nikolay Sivov).
+
+/// Streaming audio renderer (`MFCreateAudioRenderer`, plus unexported-to-DLL
+/// `create_audio_renderer_activate` helper) with fixed single `IMFStreamSink`,
+/// WASAPI endpoint/client bridge via `MfBHost`, linear-interpolating sample
+/// queue, and deterministic `pump_audio_renderer_step`.
+namespace win32_mf_b
+
+priv const SAR_KIND_SINK: u64 = 0u64
+priv const SAR_KIND_EVENT: u64 = 1u64
+priv const SAR_KIND_PREROLL: u64 = 2u64
+priv const SAR_KIND_CLOCK_SINK: u64 = 3u64
+priv const SAR_KIND_SOURCE: u64 = 4u64
+priv const SAR_KIND_SERVICE: u64 = 5u64
+priv const SAR_KIND_RATE: u64 = 6u64
+priv const SAR_KIND_VOLUME: u64 = 7u64
+priv const SAR_KIND_CHANNELS: u64 = 8u64
+priv const SAR_KIND_POLICY: u64 = 9u64
+priv const SAR_KIND_STREAM: u64 = 10u64
+priv const SAR_KIND_HANDLER: u64 = 11u64
+priv const SAR_KIND_STREAM_SERVICE: u64 = 12u64
+priv const SAR_VIEW_COUNT: u64 = 13u64
+
+priv const AUDCLNT_STREAMFLAGS_CROSSPROCESS: u32 = 0x0001_0000u32
+priv const AUDCLNT_STREAMFLAGS_NOPERSIST: u32 = 0x0008_0000u32
+
+priv struct SarSamples {
+    pts: i64
+    data: Vec<f32>
+    channels: u64
+    cursor: f64
+}
+
+priv enum SarPacket {
+    Data(SarSamples)
+    Marker(u64) // guest-heap 24-byte PROPVARIANT copy
+}
+
+@derive(Copy, Default)
+priv struct SarAnchor {
+    time: i64 = 0i64
+    position: u64 = 0u64
+    has_minimum: bool = false
+    minimum: i64 = 0i64
+}
+
+priv struct SarEntry {
+    alive: bool
+    owner_id: u64
+    base_va: u64
+    refs: u32
+    endpoint_id: str
+    channels: u16
+    sample_rate: u32
+    bits_per_sample: u16
+    block_align: u16
+    extensible_wf_bytes: Vec<u8>
+    stream_flags: u32
+    has_category: bool
+    category: u32
+    has_session: bool
+    session_id: port_bytes.Guid
+    preferred_mt: u64
+    sink_queue: u64
+    stream_queue: u64
+    shutdown: bool
+    current_mt: u64
+    has_client: bool
+    client: AudioClientInfo
+    status: u32
+    rate: f32
+    clock_va: u64
+    clock_attached: bool
+    setting_clock: bool
+    negotiating: bool
+    generation: u64
+    packets: Vec<SarPacket>
+    packet_head: u64
+    queued_frames: u64
+    outstanding: u32
+    prerolled: bool
+    has_seek: bool
+    seek: i64
+    anchor: SarAnchor
+    pin_count: u32
+}
+
+@derive(Copy)
+priv struct SarActivateEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    attr_idx: u64
+    sink_va: u64
+    pin_count: u32
+}
+
+priv fn sar_is_stream_kind(kind: u64) -> bool {
+    kind == SAR_KIND_STREAM || kind == SAR_KIND_HANDLER || kind == SAR_KIND_STREAM_SERVICE
+}
+
+priv fn sar_view_va(state: MfBState, idx: u64, kind: u64) -> u64 {
+    state.sars[idx].base_va + kind * 8u64
+}
+
+priv fn sar_lookup(state: MfBState, this: u64) -> Option<(u64, u64)> {
+    let .Some(packed) = state.sar_by_va.lookup(this) else { return .None }
+    let idx = packed / 16u64
+    let kind = packed % 16u64
+    if idx >= state.sars.len() || !state.sars[idx].alive { return .None }
+    .Some((idx, kind))
+}
+
+priv fn sar_unavailable(state: MfBState, idx: u64, stream: bool) -> Option<i32> {
+    if state.sars[idx].shutdown {
+        .Some(if stream { MF_E_STREAMSINK_REMOVED } else { MF_E_SHUTDOWN })
+    } else {
+        .None
+    }
+}
+
+priv fn sar_samples_frames(s: SarSamples) -> u64 {
+    if s.channels == 0u64 { 0u64 } else { s.data.len() / s.channels }
+}
+
+priv fn sar_samples_remaining(s: SarSamples) -> u64 {
+    let cur = if s.cursor <= 0.0 { 0u64 } else { s.cursor.to_u64() }
+    sat_sub64(sar_samples_frames(s), cur)
+}
+
+priv fn sar_anchor_at(a: SarAnchor, freq: u64, rate: f32, pos: u64) -> i64 {
+    if freq == 0u64 { return a.time }
+    let pos_diff_f = if pos >= a.position {
+        (pos - a.position).to_f64()
+    } else {
+        0.0 - (a.position - pos).to_f64()
+    }
+    let ticks_f = pos_diff_f * 10_000_000.0 * rate.to_f64() / freq.to_f64()
+    let ticks = if ticks_f >= 9_223_372_036_854_775_807.0 {
+        std.i64.MAX
+    } else if ticks_f <= -9_223_372_036_854_775_808.0 {
+        std.i64.MIN
+    } else {
+        ticks_f.to_i64()
+    }
+    let t = sat_add_i64(a.time, ticks)
+    if a.has_minimum && t < a.minimum { a.minimum } else { t }
+}
+
+priv fn sar_packet_count(state: MfBState, idx: u64) -> u64 {
+    sat_sub64(state.sars[idx].packets.len(), state.sars[idx].packet_head)
+}
+
+priv fn sar_take_pending(mut state: MfBState, idx: u64) -> Vec<u64> {
+    state.sars[idx].generation = wrap_add64(state.sars[idx].generation, 1u64)
+    state.sars[idx].queued_frames = 0u64
+    state.sars[idx].prerolled = false
+    state.sars[idx].outstanding = 0u32
+    let markers: Vec<u64> = []
+    let head = state.sars[idx].packet_head
+    let n = state.sars[idx].packets.len()
+    for i in head..n {
+        if state.sars[idx].packets[i] is .Marker(pv) {
+            markers.push(pv)
+        }
+    }
+    state.sars[idx].packets.clear()
+    state.sars[idx].packet_head = 0u64
+    markers
+}
+
+priv fn sar_send_event(mut state: MfBState, stream_queue: u64, kind: u32, hr: i32, pv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let g = priv_alloc_zero(mut state, 16u64)
+    if g == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(g, GUID_ZERO)
+    let args: [u64; 4] = [kind.to_u64(), g, hr.cast_unsigned().to_u64(), pv]
+    let res = com_call_hr(mut state, stream_queue, 7u64, args, E_FAIL)
+    priv_free(mut state, g)
+    res
+}
+
+priv fn sar_discard_markers(mut state: MfBState, stream_queue: u64, markers: Vec<u64>) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    for pv in markers {
+        if stream_queue != 0u64 {
+            let _ = sar_send_event(mut state, stream_queue, ME_STREAM_SINK_MARKER, E_ABORT, pv)
+        }
+        let _ = prop_variant_clear(mut state, pv)
+        priv_free(mut state, pv)
+    }
+}
+
+priv fn sar_request_count(mut state: MfBState, idx: u64, initial: bool) -> u32 {
+    if state.sars[idx].shutdown || !state.sars[idx].has_client { return 0u32 }
+    if state.sars[idx].status != MFCLOCK_STATE_RUNNING && !state.sars[idx].prerolled { return 0u32 }
+    let want: u32 = if initial {
+        2u32
+    } else if state.sars[idx].queued_frames < state.sars[idx].client.capacity_frames.to_u64() {
+        1u32
+    } else {
+        0u32
+    }
+    let count = sat_sub32(want, state.sars[idx].outstanding)
+    state.sars[idx].outstanding = sat_add32(state.sars[idx].outstanding, count)
+    count
+}
+
+priv fn sar_issue_requests(mut state: MfBState, idx: u64, count: u32) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    for _ in 0u64..count.to_u64() {
+        if !state.sars[idx].alive { return }
+        let sq = state.sars[idx].stream_queue
+        if sar_send_event(mut state, sq, ME_STREAM_SINK_REQUEST_SAMPLE, S_OK, 0u64) < 0i32 {
+            state.sars[idx].outstanding = sat_sub32(state.sars[idx].outstanding, 1u32)
+        }
+    }
+}
+
+priv fn sar_close_client(mut state: MfBState, c: AudioClientInfo) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if c.volume_va != 0u64 { com_call_release(mut state, c.volume_va) }
+    if c.channels_va != 0u64 { com_call_release(mut state, c.channels_va) }
+    if c.policy_va != 0u64 { com_call_release(mut state, c.policy_va) }
+    if c.handle != 0u64 { MfBHost.audio_client_close(c.handle) }
+}
+
+priv fn sar_do_shutdown(mut state: MfBState, idx: u64, detach_clock: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_SHUTDOWN }
+    state.sars[idx].shutdown = true
+    let markers = sar_take_pending(mut state, idx)
+    let had_client = state.sars[idx].has_client
+    let client = state.sars[idx].client
+    state.sars[idx].has_client = false
+    state.sars[idx].client = AudioClientInfo.default()
+    let cur = state.sars[idx].current_mt
+    state.sars[idx].current_mt = 0u64
+    let old_clock = state.sars[idx].clock_va
+    let old_attached = state.sars[idx].clock_attached
+    state.sars[idx].clock_va = 0u64
+    state.sars[idx].clock_attached = false
+    let sq = state.sars[idx].stream_queue
+    let kq = state.sars[idx].sink_queue
+    let clock_sink_va = sar_view_va(state, idx, SAR_KIND_CLOCK_SINK)
+
+    if had_client && client.handle != 0u64 {
+        let _ = MfBHost.audio_client_stop(client.handle, true)
+    }
+    if had_client { sar_close_client(mut state, client) }
+    sar_discard_markers(mut state, sq, markers)
+    if cur != 0u64 { com_call_release(mut state, cur) }
+    if sq != 0u64 { let _ = com_call0(mut state, sq, 9u64) }
+    if kq != 0u64 { let _ = com_call0(mut state, kq, 9u64) }
+    if detach_clock && old_clock != 0u64 {
+        if old_attached {
+            let _ = com_call1(mut state, old_clock, 12u64, clock_sink_va)
+        }
+        com_call_release(mut state, old_clock)
+    } else if old_clock != 0u64 {
+        com_call_release(mut state, old_clock)
+    }
+    S_OK
+}
+
+priv fn sar_finalize_if_dead(mut state: MfBState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if idx >= state.sars.len() || !state.sars[idx].alive { return }
+    if state.sars[idx].refs != 0u32 || state.sars[idx].pin_count != 0u32 { return }
+    state.sars[idx].alive = false
+    let base = state.sars[idx].base_va
+    for k in 0u64..SAR_VIEW_COUNT {
+        let _ = state.sar_by_va.remove(base + k * 8u64)
+    }
+    if !state.sars[idx].shutdown {
+        let _ = sar_do_shutdown(mut state, idx, false)
+    }
+    let pref = state.sars[idx].preferred_mt
+    let sq = state.sars[idx].stream_queue
+    let kq = state.sars[idx].sink_queue
+    state.sars[idx].preferred_mt = 0u64
+    state.sars[idx].stream_queue = 0u64
+    state.sars[idx].sink_queue = 0u64
+    if pref != 0u64 { com_call_release(mut state, pref) }
+    if sq != 0u64 { com_call_release(mut state, sq) }
+    if kq != 0u64 { com_call_release(mut state, kq) }
+    free_com_header(mut state, base)
+}
+
+priv fn sar_publish(mut state: MfBState, idx: u64, kind: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let va = sar_view_va(state, idx, kind)
+    if write_guest_u64(state, out_va, va) < 0i32 { return E_POINTER }
+    state.sars[idx].refs = sat_add32(state.sars[idx].refs, 1u32)
+    S_OK
+}
+
+priv fn sar_qi(mut state: MfBState, this: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !write_null_out(state, out_va) { return E_POINTER }
+    let .Ok(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    let .Some((idx, kind)) = sar_lookup(state, this) else { return E_INVALIDARG }
+    let requested: u64 = if kind == SAR_KIND_VOLUME || kind == SAR_KIND_CHANNELS || kind == SAR_KIND_POLICY {
+        if iid == IID_IUNKNOWN
+            || (kind == SAR_KIND_VOLUME && iid == IID_IMFSIMPLE_AUDIO_VOLUME)
+            || (kind == SAR_KIND_CHANNELS && iid == IID_IMFAUDIO_STREAM_VOLUME)
+            || (kind == SAR_KIND_POLICY && iid == IID_IMFAUDIO_POLICY)
+        {
+            kind
+        } else {
+            return E_NOINTERFACE
+        }
+    } else if sar_is_stream_kind(kind) {
+        if iid == IID_IUNKNOWN || iid == IID_IMFSTREAM_SINK || iid == IID_IMFMEDIA_EVENT_GENERATOR {
+            SAR_KIND_STREAM
+        } else if iid == IID_IMFMEDIA_TYPE_HANDLER {
+            SAR_KIND_HANDLER
+        } else if iid == IID_IMFGET_SERVICE {
+            SAR_KIND_STREAM_SERVICE
+        } else {
+            return E_NOINTERFACE
+        }
+    } else {
+        if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_SINK {
+            SAR_KIND_SINK
+        } else if iid == IID_IMFMEDIA_EVENT_GENERATOR {
+            SAR_KIND_EVENT
+        } else if iid == IID_IMFMEDIA_SINK_PREROLL {
+            SAR_KIND_PREROLL
+        } else if iid == IID_IMFCLOCK_STATE_SINK {
+            SAR_KIND_CLOCK_SINK
+        } else if iid == IID_IMFPRESENTATION_TIME_SOURCE {
+            SAR_KIND_SOURCE
+        } else if iid == IID_IMFGET_SERVICE {
+            SAR_KIND_SERVICE
+        } else if iid == IID_IMFRATE_SUPPORT {
+            SAR_KIND_RATE
+        } else {
+            return E_NOINTERFACE
+        }
+    }
+    sar_publish(mut state, idx, requested, out_va)
+}
+
+priv fn sar_add_ref(mut state: MfBState, this: u64) -> u64 {
+    let .Some((idx, _)) = sar_lookup(state, this) else { return 0u64 }
+    let r = sat_add32(state.sars[idx].refs, 1u32)
+    state.sars[idx].refs = r
+    r.to_u64()
+}
+
+priv fn sar_release(mut state: MfBState, this: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some((idx, _)) = sar_lookup(state, this) else { return 0u64 }
+    let r = sat_sub32(state.sars[idx].refs, 1u32)
+    state.sars[idx].refs = r
+    if r == 0u32 { sar_finalize_if_dead(mut state, idx) }
+    r.to_u64()
+}
+
+priv fn sar_supports_mt(mut state: MfBState, idx: u64, media_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if media_va == 0u64 { return E_POINTER }
+    let ch = state.sars[idx].channels.to_u32()
+    let sr = state.sars[idx].sample_rate
+    let bits = state.sars[idx].bits_per_sample.to_u32()
+    let ba = state.sars[idx].block_align.to_u32()
+    let avg = sr * ba
+    let .Ok(maj) = com_attr_get_guid(mut state, media_va, MF_MT_MAJOR_TYPE) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(sub) = com_attr_get_guid(mut state, media_va, MF_MT_SUBTYPE) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    if maj != MF_MEDIA_TYPE_AUDIO || sub != MF_AUDIO_FORMAT_FLOAT {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(g_ch) = com_attr_get_u32(mut state, media_va, MF_MT_AUDIO_NUM_CHANNELS) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(g_sr) = com_attr_get_u32(mut state, media_va, MF_MT_AUDIO_SAMPLES_PER_SECOND) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(g_bits) = com_attr_get_u32(mut state, media_va, MF_MT_AUDIO_BITS_PER_SAMPLE) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(g_ba) = com_attr_get_u32(mut state, media_va, MF_MT_AUDIO_BLOCK_ALIGNMENT) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Ok(g_avg) = com_attr_get_u32(mut state, media_va, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) else {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    if g_ch != ch || g_sr != sr || g_bits != bits || g_ba != ba || g_avg != avg {
+        return MF_E_INVALIDMEDIATYPE
+    }
+    S_OK
+}
+
+priv fn sar_set_type(mut state: MfBState, idx: u64, media_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_STREAMSINK_REMOVED }
+    let shr = sar_supports_mt(mut state, idx, media_va)
+    if shr < 0i32 { return shr }
+    if com_call_add_ref(mut state, media_va).is_none() { return E_POINTER }
+    if state.sars[idx].shutdown {
+        com_call_release(mut state, media_va)
+        return MF_E_STREAMSINK_REMOVED
+    }
+    if state.sars[idx].negotiating {
+        com_call_release(mut state, media_va)
+        return MF_E_INVALIDREQUEST
+    }
+    if state.sars[idx].has_client {
+        let old = state.sars[idx].current_mt
+        state.sars[idx].current_mt = media_va
+        if old != 0u64 { com_call_release(mut state, old) }
+        return S_OK
+    }
+    state.sars[idx].negotiating = true
+    let ep_id = state.sars[idx].endpoint_id.clone()
+    let raw_flags = state.sars[idx].stream_flags
+    let wf_bytes = state.sars[idx].extensible_wf_bytes.clone()
+    let has_cat = state.sars[idx].has_category
+    let cat = state.sars[idx].category
+    let has_sess = state.sars[idx].has_session
+    let sess = state.sars[idx].session_id
+    let sf: u32 = 0u32
+    if (raw_flags & 1u32) != 0u32 { sf = sf | AUDCLNT_STREAMFLAGS_CROSSPROCESS }
+    if (raw_flags & 2u32) != 0u32 { sf = sf | AUDCLNT_STREAMFLAGS_NOPERSIST }
+    let res = MfBHost.audio_client_open(ep_id, sf, has_cat, cat, has_sess, sess, wf_bytes.view_of())
+    state.sars[idx].negotiating = false
+    if state.sars[idx].shutdown {
+        if res is .Ok(c) { sar_close_client(mut state, c) }
+        com_call_release(mut state, media_va)
+        return MF_E_STREAMSINK_REMOVED
+    }
+    let client = match res {
+        .Ok(c) => c
+        .Err(hr) => {
+            com_call_release(mut state, media_va)
+            return hr
+        }
+    }
+    if client.handle == 0u64 || client.capacity_frames == 0u32 || client.clock_frequency == 0u64 {
+        sar_close_client(mut state, client)
+        com_call_release(mut state, media_va)
+        return E_FAIL
+    }
+    state.sars[idx].has_client = true
+    state.sars[idx].client = client
+    state.sars[idx].current_mt = media_va
+    S_OK
+}
+
+priv fn sar_set_clock(mut state: MfBState, idx: u64, clock_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_SHUTDOWN }
+    if state.sars[idx].setting_clock { return MF_E_INVALIDREQUEST }
+    if state.sars[idx].clock_va == clock_va && clock_va != 0u64 { return S_OK }
+    state.sars[idx].setting_clock = true
+    let new_attached = false
+    let new_clock = clock_va
+    let err_hr = S_OK
+    if clock_va != 0u64 {
+        if com_call_add_ref(mut state, clock_va).is_none() {
+            err_hr = E_POINTER
+        } else {
+            let ts_res = com_read_u64_slot(mut state, clock_va, 9u64)
+            match ts_res {
+                .Err(hr) => err_hr = hr
+                .Ok(ts) => {
+                    if ts == 0u64 {
+                        err_hr = MF_E_CLOCK_NO_TIME_SOURCE
+                    } else {
+                        let own_src = sar_view_va(state, idx, SAR_KIND_SOURCE)
+                        let attach = ts != own_src
+                        com_call_release(mut state, ts)
+                        if attach {
+                            let sink_va = sar_view_va(state, idx, SAR_KIND_CLOCK_SINK)
+                            let ahr = com_call1(mut state, clock_va, 11u64, sink_va)
+                            if ahr < 0i32 { err_hr = ahr } else { new_attached = true }
+                        }
+                    }
+                }
+            }
+            if err_hr < 0i32 {
+                com_call_release(mut state, clock_va)
+                new_clock = 0u64
+            }
+        }
+    }
+    state.sars[idx].setting_clock = false
+    if err_hr < 0i32 { return err_hr }
+    let old_clock: u64 = 0u64
+    let old_attached = false
+    let out_hr = S_OK
+    if state.sars[idx].shutdown {
+        old_clock = new_clock
+        old_attached = new_attached
+        out_hr = MF_E_SHUTDOWN
+    } else {
+        old_clock = state.sars[idx].clock_va
+        old_attached = state.sars[idx].clock_attached
+        state.sars[idx].clock_va = new_clock
+        state.sars[idx].clock_attached = new_attached
+    }
+    if old_clock != 0u64 {
+        if old_attached {
+            let sink_va = sar_view_va(state, idx, SAR_KIND_CLOCK_SINK)
+            let _ = com_call1(mut state, old_clock, 12u64, sink_va)
+        }
+        com_call_release(mut state, old_clock)
+    }
+    out_hr
+}
+
+priv fn sar_preroll(mut state: MfBState, idx: u64, start_pos: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_SHUTDOWN }
+    if !state.sars[idx].has_client { return MF_E_NOT_INITIALIZED }
+    state.sars[idx].has_seek = true
+    state.sars[idx].seek = start_pos
+    state.sars[idx].prerolled = true
+    let req = sar_request_count(mut state, idx, true)
+    sar_issue_requests(mut state, idx, req)
+    let sq = state.sars[idx].stream_queue
+    sar_send_event(mut state, sq, ME_STREAM_SINK_PREROLLED, S_OK, 0u64)
+}
+
+priv fn sar_start(mut state: MfBState, idx: u64, position: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_SHUTDOWN }
+    let res_hr = S_OK
+    if !state.sars[idx].has_client {
+        res_hr = MF_E_NOT_INITIALIZED
+    } else {
+        let h = state.sars[idx].client.handle
+        if state.sars[idx].status != MFCLOCK_STATE_RUNNING {
+            res_hr = MfBHost.audio_client_start(h)
+        }
+        if res_hr >= 0i32 && position != PRESENTATION_CURRENT_POSITION {
+            match MfBHost.audio_client_position(h) {
+                .Ok((pos, _)) => {
+                    state.sars[idx].has_seek = true
+                    state.sars[idx].seek = position
+                    state.sars[idx].anchor = SarAnchor {
+                        time: position
+                        position: pos
+                        has_minimum: true
+                        minimum: position
+                    }
+                }
+                .Err(hr) => res_hr = hr
+            }
+        }
+        if res_hr >= 0i32 {
+            state.sars[idx].status = MFCLOCK_STATE_RUNNING
+            state.sars[idx].prerolled = false
+        }
+    }
+    let req = if res_hr >= 0i32 { sar_request_count(mut state, idx, true) } else { 0u32 }
+    let sq = state.sars[idx].stream_queue
+    let oid = state.sars[idx].owner_id
+    let _ = sar_send_event(mut state, sq, ME_STREAM_SINK_STARTED, res_hr, 0u64)
+    sar_issue_requests(mut state, idx, req)
+    MfBHost.notify_work_ready(.AudioRenderer, oid)
+    res_hr
+}
+
+priv fn sar_stop(mut state: MfBState, idx: u64, pause: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_SHUTDOWN }
+    if pause && state.sars[idx].status != MFCLOCK_STATE_RUNNING {
+        return MF_E_INVALID_STATE_TRANSITION
+    }
+    let markers: Vec<u64> = []
+    let res_hr = S_OK
+    if !state.sars[idx].has_client {
+        res_hr = MF_E_NOT_INITIALIZED
+    } else {
+        let h = state.sars[idx].client.handle
+        if state.sars[idx].status == MFCLOCK_STATE_RUNNING || !pause {
+            res_hr = MfBHost.audio_client_stop(h, !pause)
+        }
+        if res_hr >= 0i32 {
+            if pause {
+                state.sars[idx].status = MFCLOCK_STATE_PAUSED
+            } else {
+                state.sars[idx].status = MFCLOCK_STATE_STOPPED
+                state.sars[idx].anchor = SarAnchor.default()
+                state.sars[idx].has_seek = false
+                markers = sar_take_pending(mut state, idx)
+            }
+        }
+    }
+    let sq = state.sars[idx].stream_queue
+    sar_discard_markers(mut state, sq, markers)
+    let ev = if pause { ME_STREAM_SINK_PAUSED } else { ME_STREAM_SINK_STOPPED }
+    let _ = sar_send_event(mut state, sq, ev, res_hr, 0u64)
+    res_hr
+}
+
+priv fn sar_read_sample(mut state: MfBState, sample_va: u64, channels: u64) -> Result<SarSamples, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let cnt = match com_read_u32_slot(mut state, sample_va, 39u64) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    if cnt == 0u32 { return .Err(E_INVALIDARG) }
+    let pts_u = match com_read_u64_slot(mut state, sample_va, 35u64) {
+        .Ok(v) => v
+        .Err(_) => return .Err(MF_E_INVALID_TIMESTAMP)
+    }
+    let pts = pts_u.cast_signed()
+    let buf_va = match com_read_ptr_slot(mut state, sample_va, 41u64) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(if hr == E_UNEXPECTED { E_FAIL } else { hr })
+    }
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 {
+        com_call_release(mut state, buf_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let lhr = com_call3(mut state, buf_va, 3u64, sc, sc + 8u64, sc + 12u64)
+    if lhr < 0i32 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, buf_va)
+        return .Err(lhr)
+    }
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let cap = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+    let sz = port_guest_mem.GuestMemSys.rd_u32(sc + 12u64)
+    priv_free(mut state, sc)
+    let sz64 = sz.to_u64()
+    let frame_bytes = channels * 4u64
+    let out: Result<SarSamples, i32> = if ptr == 0u64 || sz > cap || sz64 == 0u64
+        || frame_bytes == 0u64 || (sz64 % frame_bytes) != 0u64 || !readable_range(ptr, sz64)
+    {
+        .Err(E_INVALIDARG)
+    } else {
+        let n_floats = sz64 / 4u64
+        let data: Vec<f32> = Vec.with_capacity(n_floats)
+        for i in 0u64..n_floats {
+            let bits = port_guest_mem.GuestMemSys.rd_u32(ptr + i * 4u64)
+            data.push(f32_from_bits_safe(bits))
+        }
+        .Ok(SarSamples { pts, data: move data, channels, cursor: 0.0 })
+    }
+    let uhr = com_call0(mut state, buf_va, 4u64)
+    com_call_release(mut state, buf_va)
+    if uhr < 0i32 { return .Err(uhr) }
+    out
+}
+
+priv fn sar_submit(mut state: MfBState, idx: u64, sample_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if sample_va == 0u64 { return E_POINTER }
+    if state.sars[idx].shutdown { return MF_E_STREAMSINK_REMOVED }
+    if !state.sars[idx].has_client { return MF_E_NOT_INITIALIZED }
+    if state.sars[idx].queued_frames >= state.sars[idx].client.capacity_frames.to_u64() * 4u64 {
+        return MF_E_NOTACCEPTING
+    }
+    let gen = state.sars[idx].generation
+    let ch = state.sars[idx].channels.to_u64()
+    let sr = state.sars[idx].sample_rate.to_u64()
+    let samples = match sar_read_sample(mut state, sample_va, ch) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if state.sars[idx].shutdown { return MF_E_STREAMSINK_REMOVED }
+    if state.sars[idx].generation != gen { return MF_E_INVALIDREQUEST }
+    state.sars[idx].outstanding = sat_sub32(state.sars[idx].outstanding, 1u32)
+    if state.sars[idx].has_seek && state.sars[idx].seek > samples.pts {
+        let delta = sat_sub_i64(state.sars[idx].seek, samples.pts).to_f64()
+        let frames = sar_samples_frames(samples).to_f64()
+        let skip = (delta * sr.to_f64() / 10_000_000.0).floor()
+        let clamped = if skip > frames { frames } else { skip }
+        if clamped > samples.cursor { samples.cursor = clamped }
+    }
+    let rem = sar_samples_remaining(samples)
+    if rem != 0u64 {
+        state.sars[idx].has_seek = false
+        let .Some(next_q) = checked_add64(state.sars[idx].queued_frames, rem) else {
+            return E_OUTOFMEMORY
+        }
+        state.sars[idx].queued_frames = next_q
+        state.sars[idx].packets.push(.Data(move samples))
+    }
+    let req = sar_request_count(mut state, idx, false)
+    let oid = state.sars[idx].owner_id
+    sar_issue_requests(mut state, idx, req)
+    MfBHost.notify_work_ready(.AudioRenderer, oid)
+    S_OK
+}
+
+priv fn sar_place_marker(mut state: MfBState, idx: u64, context_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let pv = priv_alloc_zero(mut state, 24u64)
+    if pv == 0u64 { return E_OUTOFMEMORY }
+    if context_va != 0u64 {
+        let chr = prop_variant_copy(mut state, pv, context_va)
+        if chr < 0i32 {
+            priv_free(mut state, pv)
+            return chr
+        }
+    }
+    if state.sars[idx].shutdown {
+        let _ = prop_variant_clear(mut state, pv)
+        priv_free(mut state, pv)
+        return MF_E_STREAMSINK_REMOVED
+    }
+    if sar_packet_count(state, idx) == 0u64 {
+        let sq = state.sars[idx].stream_queue
+        let hr = sar_send_event(mut state, sq, ME_STREAM_SINK_MARKER, S_OK, pv)
+        let _ = prop_variant_clear(mut state, pv)
+        priv_free(mut state, pv)
+        return hr
+    }
+    state.sars[idx].packets.push(.Marker(pv))
+    let oid = state.sars[idx].owner_id
+    MfBHost.notify_work_ready(.AudioRenderer, oid)
+    S_OK
+}
+
+priv fn sar_flush(mut state: MfBState, idx: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sars[idx].shutdown { return MF_E_STREAMSINK_REMOVED }
+    let res_hr = S_OK
+    if state.sars[idx].has_client {
+        let h = state.sars[idx].client.handle
+        res_hr = MfBHost.audio_client_stop(h, true)
+        if res_hr >= 0i32 && state.sars[idx].status == MFCLOCK_STATE_RUNNING {
+            res_hr = MfBHost.audio_client_start(h)
+        }
+    }
+    state.sars[idx].anchor = SarAnchor.default()
+    state.sars[idx].has_seek = false
+    let keep_out = state.sars[idx].outstanding
+    let markers = sar_take_pending(mut state, idx)
+    state.sars[idx].outstanding = keep_out
+    let sq = state.sars[idx].stream_queue
+    sar_discard_markers(mut state, sq, markers)
+    res_hr
+}
+
+/// Advance the deterministic streaming audio renderer queue for `sink_va` by
+/// draining queued markers and pushing interpolated f32 frames until WASAPI
+/// padding is full or the queue empties. Returns `true` if more work remains.
+pub fn pump_audio_renderer_step(mut state: MfBState, sink_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some((idx, _)) = sar_lookup(state, sink_va) else { return false }
+    state.sars[idx].pin_count = sat_add32(state.sars[idx].pin_count, 1u32)
+    let more = false
+    let iters: u64 = 0u64
+    while iters < 256u64 {
+        iters += 1u64
+        if !state.sars[idx].alive || state.sars[idx].shutdown
+            || state.sars[idx].status != MFCLOCK_STATE_RUNNING || !state.sars[idx].has_client
+        {
+            break
+        }
+        let head = state.sars[idx].packet_head
+        if head >= state.sars[idx].packets.len() { break }
+        if state.sars[idx].packets[head] is .Marker(pv) {
+            state.sars[idx].packet_head = head + 1u64
+            let sq = state.sars[idx].stream_queue
+            let _ = sar_send_event(mut state, sq, ME_STREAM_SINK_MARKER, S_OK, pv)
+            let _ = prop_variant_clear(mut state, pv)
+            priv_free(mut state, pv)
+            continue
+        }
+        let client = state.sars[idx].client
+        let sr = state.sars[idx].sample_rate.to_u64()
+        let rate = state.sars[idx].rate
+        let pad_res = MfBHost.audio_client_padding(client.handle)
+        let pos_res = MfBHost.audio_client_position(client.handle)
+        let err_hr = S_OK
+        let space: u32 = 0u32
+        let tail: u64 = 0u64
+        match (pad_res, pos_res) {
+            (.Ok(pad), .Ok((pos, _))) => {
+                space = sat_sub32(client.capacity_frames, pad)
+                tail = sat_add64(pos, pad.to_u64() * client.clock_frequency / sr)
+            }
+            (.Err(hr), _) => err_hr = hr
+            (_, .Err(hr)) => err_hr = hr
+        }
+        if err_hr >= 0i32 && space == 0u32 {
+            more = true
+            break
+        }
+        if err_hr >= 0i32 {
+            let bytes = std.bytes.Bytes.new()
+            let cur_before: f64 = 0.0
+            let next_cur: f64 = 0.0
+            let rem_before: u64 = 0u64
+            let s_pts: i64 = 0i64
+            if state.sars[idx].packets[head] is .Data(s) {
+                let total = sar_samples_frames(s)
+                cur_before = s.cursor
+                rem_before = sar_samples_remaining(s)
+                s_pts = s.pts
+                let need_f = ((total.to_f64() - cur_before) / rate.to_f64()).ceil()
+                let need = if need_f <= 0.0 { 0u64 } else { need_f.to_u64() }
+                let count = if space.to_u64() < need { space.to_u64() } else { need }
+                let at = cur_before
+                let ch = s.channels
+                for _ in 0u64..count {
+                    let frame = at.to_u64()
+                    if frame >= total { break }
+                    let nxt = if frame + 1u64 < total { frame + 1u64 } else { total - 1u64 }
+                    let frac = (at - frame.to_f64()).to_f32()
+                    for c in 0u64..ch {
+                        let a_v = s.data[frame * ch + c]
+                        let b_v = s.data[nxt * ch + c]
+                        let v = if frac == 0.0f32 { a_v } else { a_v + (b_v - a_v) * frac }
+                        bytes.push_u32_le(f32_to_bits_safe(v))
+                    }
+                    at = at + rate.to_f64()
+                }
+                next_cur = if at > total.to_f64() { total.to_f64() } else { at }
+            }
+            if !bytes.is_empty() {
+                err_hr = MfBHost.audio_client_submit_f32(client.handle, bytes.view_of())
+            }
+            if err_hr >= 0i32 {
+                let frame_time = (cur_before * 10_000_000.0 / sr.to_f64()).to_i64()
+                state.sars[idx].anchor = SarAnchor {
+                    time: sat_add_i64(s_pts, frame_time)
+                    position: tail
+                    has_minimum: state.sars[idx].anchor.has_minimum
+                    minimum: state.sars[idx].anchor.minimum
+                }
+                let rem_after: u64 = 0u64
+                if state.sars[idx].packets[head] is .Data(s2) {
+                    let total2 = sar_samples_frames(s2)
+                    rem_after = sat_sub64(total2, next_cur.to_u64())
+                }
+                state.sars[idx].queued_frames = sat_sub64(
+                    state.sars[idx].queued_frames,
+                    sat_sub64(rem_before, rem_after),
+                )
+                if rem_after == 0u64 {
+                    state.sars[idx].packet_head = head + 1u64
+                } else {
+                    sar_update_packet_cursor(mut state, idx, head, next_cur)
+                }
+                let req = sar_request_count(mut state, idx, false)
+                sar_issue_requests(mut state, idx, req)
+                continue
+            }
+        }
+        // Render error: stop and emit ME_ERROR
+        state.sars[idx].status = MFCLOCK_STATE_STOPPED
+        let markers = sar_take_pending(mut state, idx)
+        let _ = MfBHost.audio_client_stop(client.handle, true)
+        let sq = state.sars[idx].stream_queue
+        sar_discard_markers(mut state, sq, markers)
+        let _ = sar_send_event(mut state, sq, ME_ERROR, err_hr, 0u64)
+        break
+    }
+    if state.sars[idx].packet_head > 32u64
+        && state.sars[idx].packet_head == state.sars[idx].packets.len()
+    {
+        state.sars[idx].packets.clear()
+        state.sars[idx].packet_head = 0u64
+    }
+    state.sars[idx].pin_count = sat_sub32(state.sars[idx].pin_count, 1u32)
+    sar_finalize_if_dead(mut state, idx)
+    more
+}
+
+priv fn sar_update_packet_cursor(mut state: MfBState, idx: u64, head: u64, next_cur: f64) {
+    let dummy = SarPacket.Marker(0u64)
+    let pkt = std.mem.replace(mut state.sars[idx].packets[head], move dummy)
+    match move pkt {
+        .Data(s) => {
+            s.cursor = next_cur
+            state.sars[idx].packets[head] = .Data(move s)
+        }
+        .Marker(pv) => state.sars[idx].packets[head] = .Marker(pv)
+    }
+}
+
+priv fn sar_dispatch_event(mut state: MfBState, this: u64, slot: u64, args: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some((idx, kind)) = sar_lookup(state, this) else { return E_INVALIDARG }
+    let stream = sar_is_stream_kind(kind)
+    if sar_unavailable(state, idx, stream) is .Some(hr) { return hr }
+    let q = if stream { state.sars[idx].stream_queue } else { state.sars[idx].sink_queue }
+    com_call_hr(mut state, q, slot, args, E_FAIL)
+}
+
+priv fn dispatch_sar_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => sar_add_ref(mut state, a.rcx)
+        2u64 => sar_release(mut state, a.rcx)
+        3u64 => { // GetCharacteristics
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, false) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, MEDIASINK_FIXED_STREAMS | MEDIASINK_CAN_PREROLL))
+        }
+        4u64 | 5u64 => { // AddStreamSink / RemoveStreamSink
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_unavailable(state, idx, false) ?? MF_E_STREAMSINKS_FIXED)
+        }
+        6u64 => { // GetStreamSinkCount
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, false) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, 1u32))
+        }
+        7u64 | 8u64 => { // GetStreamSinkByIndex / GetStreamSinkById
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, false) is .Some(hr) { return hresult_to_rax(hr) }
+            if low_u32(a.rdx) != 0u32 {
+                return hresult_to_rax(if slot == 7u64 { MF_E_INVALIDINDEX } else { MF_E_INVALIDSTREAMNUMBER })
+            }
+            hresult_to_rax(sar_publish(mut state, idx, SAR_KIND_STREAM, a.r8))
+        }
+        9u64 => { // SetPresentationClock
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.sars[idx].pin_count = sat_add32(state.sars[idx].pin_count, 1u32)
+            let hr = sar_set_clock(mut state, idx, a.rdx)
+            state.sars[idx].pin_count = sat_sub32(state.sars[idx].pin_count, 1u32)
+            sar_finalize_if_dead(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        10u64 => { // GetPresentationClock
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sars[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let clk = state.sars[idx].clock_va
+            if clk == 0u64 { return hresult_to_rax(MF_E_NO_CLOCK) }
+            let _ = com_call_add_ref(mut state, clk)
+            if write_guest_u64(state, a.rdx, clk) < 0i32 {
+                com_call_release(mut state, clk)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        11u64 => { // Shutdown
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.sars[idx].pin_count = sat_add32(state.sars[idx].pin_count, 1u32)
+            let hr = sar_do_shutdown(mut state, idx, true)
+            state.sars[idx].pin_count = sat_sub32(state.sars[idx].pin_count, 1u32)
+            sar_finalize_if_dead(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sar_event(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => sar_add_ref(mut state, a.rcx)
+        2u64 => sar_release(mut state, a.rcx)
+        3u64 => {
+            let args: [u64; 2] = [low_u32(a.rdx).to_u64(), a.r8]
+            hresult_to_rax(sar_dispatch_event(mut state, a.rcx, 3u64, args))
+        }
+        4u64 => {
+            let args: [u64; 2] = [a.rdx, a.r8]
+            hresult_to_rax(sar_dispatch_event(mut state, a.rcx, 4u64, args))
+        }
+        5u64 => {
+            let args: [u64; 2] = [a.rdx, a.r8]
+            hresult_to_rax(sar_dispatch_event(mut state, a.rcx, 5u64, args))
+        }
+        6u64 => {
+            let args: [u64; 4] = [low_u32(a.rdx).to_u64(), a.r8, low_u32(a.r9).to_u64(), a.arg(4u64)]
+            hresult_to_rax(sar_dispatch_event(mut state, a.rcx, 7u64, args))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sar_preroll(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => sar_add_ref(mut state, a.rcx)
+        2u64 => sar_release(mut state, a.rcx)
+        3u64 => {
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_preroll(mut state, idx, a.rdx.cast_signed()))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sar_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if slot <= 6u64 { return dispatch_sar_event(mut state, slot, a) }
+    match slot {
+        7u64 => { // GetMediaSink
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(sar_publish(mut state, idx, SAR_KIND_SINK, a.rdx))
+        }
+        8u64 => { // GetIdentifier
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, 0u32))
+        }
+        9u64 => { // GetMediaTypeHandler
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(sar_publish(mut state, idx, SAR_KIND_HANDLER, a.rdx))
+        }
+        10u64 => { // ProcessSample
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_submit(mut state, idx, a.rdx))
+        }
+        11u64 => { // PlaceMarker
+            if low_u32(a.rdx) > 3u32 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_place_marker(mut state, idx, a.r9))
+        }
+        12u64 => { // Flush
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_flush(mut state, idx))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_sar_handler(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(sar_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => sar_add_ref(mut state, a.rcx)
+        2u64 => sar_release(mut state, a.rcx)
+        3u64 => { // IsMediaTypeSupported
+            if a.r8 != 0u64 { let _ = write_null_out(state, a.r8) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(sar_supports_mt(mut state, idx, a.rdx))
+        }
+        4u64 => { // GetMediaTypeCount
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, 1u32))
+        }
+        5u64 => { // GetMediaTypeByIndex
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_NO_MORE_TYPES) }
+            let pref = state.sars[idx].preferred_mt
+            let _ = com_call_add_ref(mut state, pref)
+            if write_guest_u64(state, a.r8, pref) < 0i32 {
+                com_call_release(mut state, pref)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        6u64 => { // SetCurrentMediaType
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(sar_set_type(mut state, idx, a.rdx))
+        }
+        7u64 => { // GetCurrentMediaType
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            let cur = state.sars[idx].current_mt
+            if cur == 0u64 { return hresult_to_rax(MF_E_NOT_INITIALIZED) }
+            let _ = com_call_add_ref(mut state, cur)
+            if write_guest_u64(state, a.rdx, cur) < 0i32 {
+                com_call_release(mut state, cur)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // GetMajorType
+            let .Some((idx, _)) = sar_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if sar_unavailable(state, idx, true) is .Some(hr) { return hresult_to_rax(hr) }
+            match write_guest_guid(state, a.rdx, MF_MEDIA_TYPE_AUDIO) {
+                .Ok(()) => hresult_to_rax(S_OK)
+                .Err(hr) => hresult_to_rax(hr)
+            }
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn sar_read_endpoint_id(mut state: MfBState, attrs_va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if attrs_va == 0u64 { return .Ok(.None) }
+    let sc = priv_alloc_zero(mut state, 28u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID)
+    let hr = com_call3(mut state, attrs_va, 13u64, sc, sc + 16u64, sc + 24u64)
+    let p = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    priv_free(mut state, sc)
+    if hr == MF_E_ATTRIBUTENOTFOUND { return .Ok(.None) }
+    if hr < 0i32 { return .Err(hr) }
+    if p == 0u64 { return .Err(E_POINTER) }
+    let s = read_guest_wide(p, MAX_PATH_CHARS)
+    task_free(mut state, p)
+    match s {
+        .Ok(v) => .Ok(.Some(move v))
+        .Err(eh) => .Err(eh)
+    }
+}
+
+priv fn sar_opt_u32(mut state: MfBState, attrs: u64, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if attrs == 0u64 { return .Ok(.None) }
+    match com_attr_get_u32(mut state, attrs, key) {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(hr) => if hr == MF_E_ATTRIBUTENOTFOUND { .Ok(.None) } else { .Err(hr) }
+    }
+}
+
+priv fn sar_opt_guid(mut state: MfBState, attrs: u64, key: port_bytes.Guid) -> Result<Option<port_bytes.Guid>, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if attrs == 0u64 { return .Ok(.None) }
+    match com_attr_get_guid(mut state, attrs, key) {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(hr) => if hr == MF_E_ATTRIBUTENOTFOUND { .Ok(.None) } else { .Err(hr) }
+    }
+}
+
+priv fn sar_create_internal(mut state: MfBState, attrs_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let ep_req = match sar_read_endpoint_id(mut state, attrs_va) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let role = match sar_opt_u32(mut state, attrs_va, MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if (ep_req.is_some() && role.is_some()) || (role is .Some(r) && r > 2u32) {
+        return .Err(E_INVALIDARG)
+    }
+    let flags = match sar_opt_u32(mut state, attrs_va, MF_AUDIO_RENDERER_ATTRIBUTE_STREAM_FLAGS) {
+        .Ok(v) => v ?? 0u32
+        .Err(hr) => return .Err(hr)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 { return .Err(E_INVALIDARG) }
+    let cat_opt = match sar_opt_u32(mut state, attrs_va, MF_AUDIO_RENDERER_ATTRIBUTE_STREAM_CATEGORY) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let sess_opt = match sar_opt_guid(mut state, attrs_va, MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let ep = match MfBHost.audio_select_endpoint(ep_req) {
+        .Ok(e) => move e
+        .Err(hr) => return .Err(hr)
+    }
+    if ep.channels == 0u16 || ep.sample_rate == 0u32 || ep.block_align == 0u16 {
+        return .Err(MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    let (mhr, pref) = MfBHost.mf_create_media_type()
+    if mhr < 0i32 || pref == 0u64 { return .Err(if mhr < 0i32 { mhr } else { E_FAIL }) }
+    let ihr = MfBHost.mf_init_media_type_from_wave_format_ex(pref, ep.extensible_wf_bytes.view_of())
+    if ihr < 0i32 {
+        com_call_release(mut state, pref)
+        return .Err(ihr)
+    }
+    let (q1hr, kq) = MfBHost.mf_create_event_queue()
+    if q1hr < 0i32 || kq == 0u64 {
+        com_call_release(mut state, pref)
+        return .Err(if q1hr < 0i32 { q1hr } else { E_FAIL })
+    }
+    let (q2hr, sq) = MfBHost.mf_create_event_queue()
+    if q2hr < 0i32 || sq == 0u64 {
+        com_call_release(mut state, kq)
+        com_call_release(mut state, pref)
+        return .Err(if q2hr < 0i32 { q2hr } else { E_FAIL })
+    }
+    if !ensure_vtables(mut state) {
+        com_call_release(mut state, sq)
+        com_call_release(mut state, kq)
+        com_call_release(mut state, pref)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vts: [u64; 13] = [
+        state.vtables.sar_sink
+        state.vtables.sar_event
+        state.vtables.sar_preroll
+        state.vtables.sar_clock_sink
+        state.vtables.sar_time_src
+        state.vtables.sar_service
+        state.vtables.sar_rate
+        state.vtables.sar_volume
+        state.vtables.sar_channels
+        state.vtables.sar_policy
+        state.vtables.sar_stream
+        state.vtables.sar_handler
+        state.vtables.sar_service
+    ]
+    let base = alloc_com_header(mut state, vts)
+    if base == 0u64 {
+        com_call_release(mut state, sq)
+        com_call_release(mut state, kq)
+        com_call_release(mut state, pref)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let oid = next_id(mut state)
+    let idx = state.sars.len()
+    state.sars.push(SarEntry {
+        alive: true
+        owner_id: oid
+        base_va: base
+        refs: 1u32
+        endpoint_id: ep.endpoint_id
+        channels: ep.channels
+        sample_rate: ep.sample_rate
+        bits_per_sample: ep.bits_per_sample
+        block_align: ep.block_align
+        extensible_wf_bytes: ep.extensible_wf_bytes
+        stream_flags: flags
+        has_category: cat_opt.is_some()
+        category: cat_opt ?? 0u32
+        has_session: sess_opt.is_some()
+        session_id: sess_opt ?? GUID_ZERO
+        preferred_mt: pref
+        sink_queue: kq
+        stream_queue: sq
+        shutdown: false
+        current_mt: 0u64
+        has_client: false
+        client: AudioClientInfo.default()
+        status: 0u32
+        rate: 1.0f32
+        clock_va: 0u64
+        clock_attached: false
+        setting_clock: false
+        negotiating: false
+        generation: 0u64
+        packets: []
+        packet_head: 0u64
+        queued_frames: 0u64
+        outstanding: 0u32
+        prerolled: false
+        has_seek: false
+        seek: 0i64
+        anchor: SarAnchor.default()
+        pin_count: 0u32
+    })
+    for k in 0u64..SAR_VIEW_COUNT {
+        state.sar_by_va.insert(base + k * 8u64, idx * 16u64 + k)
+    }
+    .Ok(base)
+}
+
+/// `mf.dll!MFCreateAudioRenderer(pAudioAttributes, ppSink)`.
+pub fn mf_create_audio_renderer(
+    mut state: MfBState,
+    p_audio_attributes: u64,
+    pp_sink: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if !write_null_out(state, pp_sink) { return E_POINTER }
+    match sar_create_internal(mut state, p_audio_attributes) {
+        .Ok(va) => {
+            if write_guest_u64(state, pp_sink, va) < 0i32 {
+                com_call_release(mut state, va)
+                return E_POINTER
+            }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+

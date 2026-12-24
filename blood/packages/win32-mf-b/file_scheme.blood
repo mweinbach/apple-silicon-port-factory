@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/plugin124.rs (local guest-VFS
+// MFCreateFileSchemePlugin; Windows SDK mfidl.h and Wine 12.0-rc2
+// dlls/mf/scheme_handler.c).
+// Copyright (C) 1993-2026 the Wine project authors; Nikolay Sivov (2022, for
+// CodeWeavers).
+
+/// Local guest-VFS `MFCreateFileSchemePlugin` (`IMFSchemeHandler`) plus shared
+/// block-map entry types, span-generation checks, and tamper-checked pinning.
+namespace win32_mf_b
+
+priv const MAP_LIFE_OPEN: u8 = 0u8
+priv const MAP_LIFE_CLOSING: u8 = 1u8
+priv const MAP_LIFE_CLOSED: u8 = 2u8
+
+@derive(Copy)
+priv struct FileSchemeEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    owner_id: u64
+    pin_count: u32
+}
+
+@derive(Copy)
+priv struct BlockDataEntry {
+    alive: bool
+    data_va: u64
+    len: u32
+    refs: u32
+}
+
+@derive(Copy)
+priv struct BlockSlot {
+    data_idx: u64
+    active_buffers: u64
+    loaded: bool
+    dirty_gen: u64
+    flushed_gen: u64
+}
+
+priv struct BlockMapEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    owner_id: u64
+    cache_claimed: bool
+    block_size: u32
+    can_read: bool
+    can_write: bool
+    lifecycle: u8
+    block_count: u32
+    physical_size: u64
+    file_handle: u64
+    blocks: Map<u32, BlockSlot>
+    mapped_bytes: u64
+    pin_count: u32
+}
+
+@derive(Copy)
+priv struct FileBufferEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    map_idx: u64
+    map_owner_id: u64
+    index: u32
+    data_idx: u64
+    registered: bool
+    pin_count: u32
+}
+
+@derive(Copy)
+priv struct GetBlockJobEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    pin_count: u32
+    map_idx: u64
+    map_owner_id: u64
+    index: u32
+    load_contents: bool
+    callback_va: u64
+    state_va: u64
+    has_permit: bool
+}
+
+@derive(Copy)
+priv struct FlushJobEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    pin_count: u32
+    map_idx: u64
+    map_owner_id: u64
+    callback_va: u64
+    state_va: u64
+    has_permit: bool
+}
+
+@derive(Copy)
+priv struct GetBlockCompletion {
+    owner_id: u64
+    hr: i32
+    buf_va: u64
+}
+
+@derive(Copy)
+priv struct FlushCompletion {
+    owner_id: u64
+    hr: i32
+}
+
+// ---------------------------------------------------------------------------
+// Output-span generation checks & `BlockDataEntry` refcounting
+// ---------------------------------------------------------------------------
+
+priv fn capture_span_gen(state: MfBState, addr: u64, len: u64) -> Option<u64> needs { MfBHost } {
+    if !writable_guest(state, addr, len) { return .None }
+    .Some(MfBHost.span_generation(addr, len))
+}
+
+priv fn span_still_valid(state: MfBState, addr: u64, len: u64, gen0: u64) -> bool needs { MfBHost } {
+    writable_guest(state, addr, len) && MfBHost.span_generation(addr, len) == gen0
+}
+
+priv fn block_data_alloc(mut state: MfBState, len: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = priv_alloc_zero(mut state, len.to_u64())
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let idx = state.block_datas.len()
+    state.block_datas.push(BlockDataEntry { alive: true, data_va: p, len, refs: 1u32 })
+    .Ok(idx)
+}
+
+priv fn block_data_add_ref(mut state: MfBState, idx: u64) {
+    if idx < state.block_datas.len() && state.block_datas[idx].alive {
+        state.block_datas[idx].refs = sat_add32(state.block_datas[idx].refs, 1u32)
+    }
+}
+
+priv fn block_data_release(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    if idx >= state.block_datas.len() || !state.block_datas[idx].alive { return }
+    let r = sat_sub32(state.block_datas[idx].refs, 1u32)
+    state.block_datas[idx].refs = r
+    if r == 0u32 {
+        let p = state.block_datas[idx].data_va
+        state.block_datas[idx].alive = false
+        state.block_datas[idx].data_va = 0u64
+        priv_free(mut state, p)
+    }
+}
+
+priv fn block_data_load_from(state: MfBState, idx: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let dst = state.block_datas[idx].data_va
+    let cap = state.block_datas[idx].len.to_u64()
+    let n = if src.len() < cap { src.len() } else { cap }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u8(dst + i, src[i])
+    }
+    if cap > n { let _ = guest_zero(dst + n, cap - n) }
+}
+
+priv fn block_data_snapshot(state: MfBState, idx: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let src = state.block_datas[idx].data_va
+    let len = state.block_datas[idx].len.to_u64()
+    let .Some(v) = guest_read_bytes(src, len) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(move v)
+}
+
+// ---------------------------------------------------------------------------
+// Tamper-checked pinning helpers
+// ---------------------------------------------------------------------------
+
+priv fn pin_file_scheme(state: MfBState, this: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.file_scheme_by_va.lookup(this) else { return .None }
+    if !state.file_schemes[idx].alive || state.file_schemes[idx].refs == 0u32 { return .None }
+    if !header_vtbl_intact(this, state.vtables.file_scheme) { return .None }
+    .Some(idx)
+}
+
+priv fn drop_file_scheme_if_dead(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys } {
+    if !state.file_schemes[idx].alive { return }
+    if state.file_schemes[idx].refs != 0u32 || state.file_schemes[idx].pin_count != 0u32 { return }
+    let va = state.file_schemes[idx].va
+    state.file_schemes[idx].alive = false
+    let _ = state.file_scheme_by_va.remove(va)
+    free_com_header(mut state, va)
+}
+
+priv fn pin_block_map(state: MfBState, this: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.block_map_by_va.lookup(this) else { return .None }
+    if !state.block_maps[idx].alive || state.block_maps[idx].refs == 0u32 { return .None }
+    if !header_vtbl_intact(this, state.vtables.block_map) { return .None }
+    .Some(idx)
+}
+
+priv fn pin_file_buffer(state: MfBState, this: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.file_buf_by_va.lookup(this) else { return .None }
+    if !state.file_buffers[idx].alive || state.file_buffers[idx].refs == 0u32 { return .None }
+    if !header_vtbl_intact(this, state.vtables.file_buffer) { return .None }
+    .Some(idx)
+}
+
+priv fn pin_get_block_job(state: MfBState, this: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.get_block_job_by_va.lookup(this) else { return .None }
+    if !state.get_block_jobs[idx].alive || state.get_block_jobs[idx].refs == 0u32 { return .None }
+    if !header_vtbl_intact(this, state.vtables.get_block_job) { return .None }
+    .Some(idx)
+}
+
+priv fn pin_flush_job(state: MfBState, this: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if this == 0u64 { return .None }
+    let .Some(idx) = state.flush_job_by_va.lookup(this) else { return .None }
+    if !state.flush_jobs[idx].alive || state.flush_jobs[idx].refs == 0u32 { return .None }
+    if !header_vtbl_intact(this, state.vtables.flush_job) { return .None }
+    .Some(idx)
+}
+
+// ---------------------------------------------------------------------------
+// Part 1: `MFCreateFileSchemePlugin` (`IMFSchemeHandler`, 6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_file_scheme(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            let matched = match urlmon_qi_common(state, a.rcx, a.rdx, a.r8, IID_IMFSCHEME_HANDLER, E_INVALIDARG) {
+                .Ok(b) => b
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = pin_file_scheme(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !matched { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(next) = checked_add32(state.file_schemes[idx].refs, 1u32) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            state.file_schemes[idx].refs = next
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(idx) = pin_file_scheme(state, a.rcx) else { return 0u64 }
+            let r = sat_add32(state.file_schemes[idx].refs, 1u32)
+            state.file_schemes[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = pin_file_scheme(state, a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.file_schemes[idx].refs, 1u32)
+            state.file_schemes[idx].refs = r
+            if r == 0u32 { drop_file_scheme_if_dead(mut state, idx) }
+            r.to_u64()
+        }
+        3u64 => hresult_to_rax(file_scheme_begin_create_object(mut state, a))
+        4u64 => { // EndCreateObject(pResult, pObjectType, ppObject)
+            if pin_file_scheme(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let p_res = a.rdx
+            let p_ty = a.r8
+            let pp_obj = a.r9
+            if p_ty == 0u64 || pp_obj == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(g_ty) = capture_span_gen(state, p_ty, 4u64) else { return hresult_to_rax(E_POINTER) }
+            let .Some(g_obj) = capture_span_gen(state, pp_obj, 8u64) else { return hresult_to_rax(E_POINTER) }
+            if spans_overlap(p_ty, 4u64, pp_obj, 8u64)
+                || (p_res != 0u64 && (spans_overlap(p_ty, 4u64, p_res, 8u64)
+                    || spans_overlap(pp_obj, 8u64, p_res, 8u64)))
+            {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(pp_obj, 0u64)
+            if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
+                return hresult_to_rax(MF_E_UNEXPECTED)
+            }
+            if com_call_add_ref(mut state, p_res).is_none() { return hresult_to_rax(MF_E_UNEXPECTED) }
+            if !MfBHost.mf_is_live_native_async_result(p_res) {
+                com_call_release(mut state, p_res)
+                return hresult_to_rax(MF_E_UNEXPECTED)
+            }
+            let (hr, obj) = MfBHost.mf_end_create_file(p_res)
+            com_call_release(mut state, p_res)
+            if hr < 0i32 { return hresult_to_rax(hr) }
+            if !span_still_valid(state, p_ty, 4u64, g_ty) || !span_still_valid(state, pp_obj, 8u64, g_obj) {
+                urlmon_safe_release_guest(mut state, obj)
+                return hresult_to_rax(E_POINTER)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(p_ty, MF_OBJECT_BYTESTREAM)
+            port_guest_mem.GuestMemSys.wr_u64(pp_obj, obj)
+            hresult_to_rax(S_OK)
+        }
+        5u64 => { // CancelObjectCreation(pCancelCookie)
+            if pin_file_scheme(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !MfBHost.mf_is_live_native_async_result(a.rdx) { return hresult_to_rax(MF_E_UNEXPECTED) }
+            if com_call_add_ref(mut state, a.rdx).is_none() { return hresult_to_rax(MF_E_UNEXPECTED) }
+            let hr = if MfBHost.mf_is_live_native_async_result(a.rdx) {
+                MfBHost.mf_cancel_create_file(a.rdx)
+            } else {
+                MF_E_UNEXPECTED
+            }
+            com_call_release(mut state, a.rdx)
+            hresult_to_rax(hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn file_scheme_begin_create_object(mut state: MfBState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_file_scheme(state, a.rcx) else { return E_INVALIDARG }
+    let owner_id = state.file_schemes[idx].owner_id
+    let url_va = a.rdx
+    let flags = low_u32(a.r8)
+    let props_va = a.r9
+    let pp_cookie = a.arg(4u64)
+    let cb_va = a.arg(5u64)
+    let st_va = a.arg(6u64)
+    let has_cookie = pp_cookie != 0u64
+    let g_cookie: u64 = 0u64
+    if has_cookie {
+        let .Some(g) = capture_span_gen(state, pp_cookie, 8u64) else { return E_POINTER }
+        g_cookie = g
+        if (cb_va != 0u64 && spans_overlap(pp_cookie, 8u64, cb_va, 8u64))
+            || (st_va != 0u64 && spans_overlap(pp_cookie, 8u64, st_va, 8u64))
+            || (props_va != 0u64 && spans_overlap(pp_cookie, 8u64, props_va, 8u64))
+        {
+            return E_INVALIDARG
+        }
+    }
+    if url_va == 0u64 || cb_va == 0u64 {
+        if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+            port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+        }
+        return E_POINTER
+    }
+    if validate_async_callback(state, cb_va, E_POINTER) is .Err(hr) { return hr }
+    if validate_optional_unknown(st_va) is .Err(hr) { return hr }
+    if validate_optional_unknown(props_va) is .Err(hr) { return hr }
+    let url_units = match read_guest_wide_units(url_va, MAX_URL_CHARS) {
+        .Ok(u) => move u
+        .Err(hr) => {
+            if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+            }
+            return hr
+        }
+    }
+    let url_bytes = sat_add64(url_units.len(), 1u64) * 2u64
+    if has_cookie && spans_overlap(pp_cookie, 8u64, url_va, url_bytes) {
+        return E_INVALIDARG
+    }
+    let url_str = match decode_utf16_strict(url_units.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+            }
+            return hr
+        }
+    }
+    if has_cookie {
+        if !span_still_valid(state, pp_cookie, 8u64, g_cookie) { return E_POINTER }
+        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+    }
+    let resolved = match validate_and_decode_file_url(url_str) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    state.file_schemes[idx].pin_count = sat_add32(state.file_schemes[idx].pin_count, 1u32)
+    let ret_cb = match urlmon_retain_callback(mut state, cb_va, E_POINTER) {
+        .Ok(p) => p
+        .Err(hr) => {
+            state.file_schemes[idx].pin_count = sat_sub32(state.file_schemes[idx].pin_count, 1u32)
+            drop_file_scheme_if_dead(mut state, idx)
+            return hr
+        }
+    }
+    let ret_st: u64 = 0u64
+    if st_va != 0u64 {
+        match urlmon_retain_unknown(mut state, st_va) {
+            .Ok(p) => ret_st = p
+            .Err(hr) => {
+                urlmon_safe_release_guest(mut state, ret_cb)
+                state.file_schemes[idx].pin_count = sat_sub32(state.file_schemes[idx].pin_count, 1u32)
+                drop_file_scheme_if_dead(mut state, idx)
+                return hr
+            }
+        }
+        if validate_async_callback(state, ret_cb, E_POINTER) is .Err(hr) {
+            urlmon_safe_release_guest(mut state, ret_st)
+            urlmon_safe_release_guest(mut state, ret_cb)
+            state.file_schemes[idx].pin_count = sat_sub32(state.file_schemes[idx].pin_count, 1u32)
+            drop_file_scheme_if_dead(mut state, idx)
+            return hr
+        }
+    }
+    let still_live = state.file_schemes[idx].alive && state.file_schemes[idx].owner_id == owner_id
+        && header_vtbl_intact(a.rcx, state.vtables.file_scheme)
+    state.file_schemes[idx].pin_count = sat_sub32(state.file_schemes[idx].pin_count, 1u32)
+    drop_file_scheme_if_dead(mut state, idx)
+    if !still_live {
+        if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+        urlmon_safe_release_guest(mut state, ret_cb)
+        return E_INVALIDARG
+    }
+    let access_mode = if (flags & MF_RESOLUTION_WRITE) != 0u32 {
+        MF_ACCESSMODE_READWRITE
+    } else {
+        MF_ACCESSMODE_READ
+    }
+    let (hr, cookie) = MfBHost.mf_begin_create_file(
+        access_mode,
+        MF_OPENMODE_FAIL_IF_NOT_EXIST,
+        MF_FILEFLAGS_ALLOW_WRITE_SHARING,
+        resolved,
+        ret_cb,
+        ret_st,
+        has_cookie,
+    )
+    if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+    urlmon_safe_release_guest(mut state, ret_cb)
+    if hr < 0i32 {
+        if cookie != 0u64 {
+            let _ = MfBHost.mf_cancel_create_file(cookie)
+            urlmon_safe_release_guest(mut state, cookie)
+        }
+        return hr
+    }
+    if has_cookie && !span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+        if cookie != 0u64 {
+            let _ = MfBHost.mf_cancel_create_file(cookie)
+            urlmon_safe_release_guest(mut state, cookie)
+        }
+        return E_POINTER
+    }
+    if has_cookie {
+        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, cookie)
+    }
+    S_OK
+}
+
+/// `mf.dll!MFCreateFileSchemePlugin(riid, ppvHandler)`.
+pub fn mf_create_file_scheme_plugin(
+    mut state: MfBState,
+    riid: u64,
+    ppv_handler: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if ppv_handler == 0u64 { return E_INVALIDARG }
+    let .Some(g_out) = capture_span_gen(state, ppv_handler, 8u64) else { return E_POINTER }
+    let iid = match read_guest_guid(riid) {
+        .Ok(g) => g
+        .Err(hr) => {
+            if span_still_valid(state, ppv_handler, 8u64, g_out) {
+                port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+            }
+            return hr
+        }
+    }
+    if !span_still_valid(state, ppv_handler, 8u64, g_out) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, 0u64)
+    if iid != IID_IUNKNOWN && iid != IID_IMFSCHEME_HANDLER { return E_NOINTERFACE }
+    if state.file_scheme_by_va.len() >= MAX_LIVE_SCHEME_PLUGINS { return E_OUTOFMEMORY }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let vts: [u64; 1] = [state.vtables.file_scheme]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let oid = next_id(mut state)
+    let idx = state.file_schemes.len()
+    state.file_schemes.push(FileSchemeEntry { alive: true, va, refs: 1u32, owner_id: oid, pin_count: 0u32 })
+    state.file_scheme_by_va.insert(va, idx)
+    if !span_still_valid(state, ppv_handler, 8u64, g_out) {
+        state.file_schemes[idx].alive = false
+        let _ = state.file_scheme_by_va.remove(va)
+        free_com_header(mut state, va)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_handler, va)
+    S_OK
+}
+

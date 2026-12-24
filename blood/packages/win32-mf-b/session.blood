@@ -1,0 +1,1286 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/session.rs (`IMFMediaSession`,
+// `IMFGetService`, `IMFGetMultipleServiceProviders`), based on Wine 11.23
+// dlls/mf/session.c.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `IMFMediaSession` (17 COM vtable slots) plus `IMFGetService` /
+/// `IMFGetMultipleServiceProviders` tear-off (5 slots at offset `+8`).
+/// Exported as Rust/Blood bridge helpers `create_media_session` and
+/// `create_media_session_with_pmp` (backing `MFCreatePMPMediaSession`;
+/// `MFCreateMediaSession` remains registered by `win32_mf` per `#750`).
+namespace win32_mf_b
+
+priv struct SessionEntry {
+    alive: bool
+    owner_id: u64
+    base_va: u64
+    refs: u32
+    pin_count: u32
+    shutdown: bool
+    run_state: u8
+    op_gen: u64
+    event_queue_va: u64
+    clock_va: u64
+    pmp_server_va: u64
+    has_current: bool
+    current_topo: LoadedTopology
+    queued_topos: Vec<LoadedTopology>
+    queued_head: u64
+    in_pump: bool
+    pump: SessionPump
+    deferred: Vec<DeferredSessionAction>
+}
+
+priv fn empty_loaded_topology() -> LoadedTopology {
+    LoadedTopology {
+        topology_va: 0u64
+        sources: []
+        routes: []
+        sinks: []
+        providers: []
+        started: false
+        ended: false
+    }
+}
+
+priv fn session_collect_live_sinks(state: MfBState, s_idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if state.sessions[s_idx].has_current {
+        for s in state.sessions[s_idx].current_topo.sinks { out.push(s) }
+    }
+    let qh = state.sessions[s_idx].queued_head
+    let qn = state.sessions[s_idx].queued_topos.len()
+    for i in qh..qn {
+        for s in state.sessions[s_idx].queued_topos[i].sinks { out.push(s) }
+    }
+    out
+}
+
+priv fn session_pop_queued(mut state: MfBState, s_idx: u64) -> Option<LoadedTopology> {
+    let qh = state.sessions[s_idx].queued_head
+    if qh >= state.sessions[s_idx].queued_topos.len() { return .None }
+    let t = std.mem.replace(mut state.sessions[s_idx].queued_topos[qh], empty_loaded_topology())
+    state.sessions[s_idx].queued_head = qh + 1u64
+    if state.sessions[s_idx].queued_head == state.sessions[s_idx].queued_topos.len() {
+        state.sessions[s_idx].queued_topos.clear()
+        state.sessions[s_idx].queued_head = 0u64
+    }
+    .Some(move t)
+}
+
+priv fn session_append_queued_into(mut state: MfBState, s_idx: u64, mut dst: Vec<LoadedTopology>) {
+    while session_pop_queued(mut state, s_idx) is .Some(q) {
+        dst.push(move q)
+    }
+}
+
+priv fn session_drain_queued(mut state: MfBState, s_idx: u64) -> Vec<LoadedTopology> {
+    let out: Vec<LoadedTopology> = []
+    let qh = state.sessions[s_idx].queued_head
+    let qn = state.sessions[s_idx].queued_topos.len()
+    for i in qh..qn {
+        let t = std.mem.replace(mut state.sessions[s_idx].queued_topos[i], empty_loaded_topology())
+        out.push(move t)
+    }
+    state.sessions[s_idx].queued_topos.clear()
+    state.sessions[s_idx].queued_head = 0u64
+    out
+}
+
+priv fn session_retain_current_sources(mut state: MfBState, s_idx: u64) -> Vec<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let out: Vec<(u64, u64)> = []
+    if !state.sessions[s_idx].has_current { return out }
+    let raw = state.sessions[s_idx].current_topo.sources.clone()
+    for rs in raw {
+        let _ = com_call_add_ref(mut state, rs.source_va)
+        let _ = com_call_add_ref(mut state, rs.pd_va)
+        out.push((rs.source_va, rs.pd_va))
+    }
+    out
+}
+
+priv fn session_retain_current_routes(mut state: MfBState, s_idx: u64) -> Vec<(u64, u32, u64)> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let out: Vec<(u64, u32, u64)> = []
+    if !state.sessions[s_idx].has_current { return out }
+    let n = state.sessions[s_idx].current_topo.routes.len()
+    for i in 0u64..n {
+        let src = state.sessions[s_idx].current_topo.routes[i].source_va
+        let sid = state.sessions[s_idx].current_topo.routes[i].stream_id
+        let ss = state.sessions[s_idx].current_topo.routes[i].stream_sink_va
+        let _ = com_call_add_ref(mut state, ss)
+        out.push((src, sid, ss))
+    }
+    out
+}
+
+priv fn session_finalize_if_dead(mut state: MfBState, s_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if s_idx >= state.sessions.len() || !state.sessions[s_idx].alive { return }
+    if state.sessions[s_idx].refs != 0u32 || state.sessions[s_idx].pin_count != 0u32
+        || state.sessions[s_idx].in_pump { return }
+    state.sessions[s_idx].alive = false
+    state.sessions[s_idx].shutdown = true
+    state.sessions[s_idx].run_state = SESSION_RUN_CLOSED
+    let base = state.sessions[s_idx].base_va
+    let _ = state.session_by_va.remove(base)
+    session_release_pump(mut state, s_idx, false)
+    let empty: [u64; 0] = []
+    if state.sessions[s_idx].has_current {
+        state.sessions[s_idx].has_current = false
+        let cur = std.mem.replace(mut state.sessions[s_idx].current_topo, empty_loaded_topology())
+        release_loaded_topology(mut state, cur, true, empty)
+    }
+    let qs = session_drain_queued(mut state, s_idx)
+    for q in qs { release_loaded_topology(mut state, q, true, empty) }
+    let defs = std.mem.take(mut state.sessions[s_idx].deferred)
+    for _ in defs {}
+    let pmp = state.sessions[s_idx].pmp_server_va
+    let clk = state.sessions[s_idx].clock_va
+    let eq = state.sessions[s_idx].event_queue_va
+    state.sessions[s_idx].pmp_server_va = 0u64
+    state.sessions[s_idx].clock_va = 0u64
+    state.sessions[s_idx].event_queue_va = 0u64
+    if pmp != 0u64 { com_call_release(mut state, pmp) }
+    if clk != 0u64 { com_call_release(mut state, clk) }
+    if eq != 0u64 { com_call_release(mut state, eq) }
+    free_com_header(mut state, base)
+}
+
+priv fn session_finish_or_promote(mut state: MfBState, s_idx: u64, cur_topo_va: u64, eq_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.sessions[s_idx].shutdown || state.sessions[s_idx].run_state != SESSION_RUN_STARTED
+        || !state.sessions[s_idx].has_current
+        || state.sessions[s_idx].current_topo.topology_va != cur_topo_va
+    {
+        return
+    }
+    match session_pop_queued(mut state, s_idx) {
+        .None => {
+            state.sessions[s_idx].current_topo.ended = true
+            emit_session_event(mut state, eq_va, ME_SESSION_ENDED, S_OK, 0u64, false, 0u32)
+        }
+        .Some(next_t) => {
+            next_t.started = true
+            next_t.ended = false
+            let next_va = next_t.topology_va
+            let _ = com_call_add_ref(mut state, next_va)
+            let prev = std.mem.replace(mut state.sessions[s_idx].current_topo, move next_t)
+            let keep = session_collect_live_sinks(state, s_idx)
+            stop_and_shutdown_topology_except(mut state, prev, keep.view_of())
+            let attach_sinks = state.sessions[s_idx].current_topo.sinks.clone()
+            let clk = state.sessions[s_idx].clock_va
+            let ahr = attach_clock_to_sinks(mut state, attach_sinks.view_of(), clk)
+            if ahr < 0i32 {
+                if !state.sessions[s_idx].shutdown {
+                    state.sessions[s_idx].run_state = SESSION_RUN_STOPPED
+                    if state.sessions[s_idx].has_current
+                        && state.sessions[s_idx].current_topo.topology_va == next_va
+                    {
+                        state.sessions[s_idx].has_current = false
+                        let f = std.mem.replace(mut state.sessions[s_idx].current_topo, empty_loaded_topology())
+                        let empty: [u64; 0] = []
+                        release_loaded_topology(mut state, f, false, empty)
+                    }
+                    let _ = com_call0(mut state, clk, 14u64)
+                }
+                emit_session_event(mut state, eq_va, ME_ERROR, ahr, 0u64, false, 0u32)
+                com_call_release(mut state, next_va)
+                return
+            }
+            emit_session_event(mut state, eq_va, ME_SESSION_TOPOLOGY_STATUS, S_OK, next_va, true, MF_TOPOSTATUS_READY)
+            let sources_pd = session_retain_current_sources(mut state, s_idx)
+            let routes = session_retain_current_routes(mut state, s_idx)
+            let sc = priv_alloc_zero(mut state, 40u64)
+            let started_srcs: Vec<u64> = []
+            let start_err = S_OK
+            if sc == 0u64 {
+                start_err = E_OUTOFMEMORY
+            } else {
+                for (src, pd) in sources_pd {
+                    let shr = com_call3(mut state, src, 9u64, pd, sc, sc + 16u64)
+                    if shr < 0i32 {
+                        start_err = shr
+                        break
+                    }
+                    started_srcs.push(src)
+                }
+                priv_free(mut state, sc)
+            }
+            if start_err < 0i32 {
+                for s in started_srcs { let _ = com_call0(mut state, s, 10u64) }
+                for (s, p) in sources_pd {
+                    com_call_release(mut state, p)
+                    com_call_release(mut state, s)
+                }
+                for (_, _, ss) in routes { com_call_release(mut state, ss) }
+                if !state.sessions[s_idx].shutdown {
+                    state.sessions[s_idx].run_state = SESSION_RUN_STOPPED
+                    if state.sessions[s_idx].has_current { state.sessions[s_idx].current_topo.ended = true }
+                    let _ = com_call0(mut state, clk, 14u64)
+                }
+                emit_session_event(mut state, eq_va, ME_ERROR, start_err, 0u64, false, 0u32)
+                com_call_release(mut state, next_va)
+                return
+            }
+            let pump_srcs: Vec<u64> = []
+            for (s, p) in sources_pd {
+                com_call_release(mut state, p)
+                pump_srcs.push(s)
+            }
+            let clk_hr = com_call1(mut state, clk, 13u64, 0u64)
+            if clk_hr < 0i32 {
+                for s in pump_srcs {
+                    let _ = com_call0(mut state, s, 10u64)
+                    com_call_release(mut state, s)
+                }
+                for (_, _, ss) in routes { com_call_release(mut state, ss) }
+                if !state.sessions[s_idx].shutdown {
+                    state.sessions[s_idx].run_state = SESSION_RUN_STOPPED
+                    if state.sessions[s_idx].has_current { state.sessions[s_idx].current_topo.ended = true }
+                    let _ = com_call0(mut state, clk, 14u64)
+                }
+                emit_session_event(mut state, eq_va, ME_ERROR, clk_hr, 0u64, false, 0u32)
+                com_call_release(mut state, next_va)
+                return
+            }
+            emit_session_event(mut state, eq_va, ME_SESSION_TOPOLOGY_STATUS, S_OK, next_va, true, MF_TOPOSTATUS_STARTED_SOURCE)
+            let empty_res: Vec<RouteResumeState> = []
+            let pump = session_build_pump(mut state, eq_va, next_va, move pump_srcs, routes, move empty_res)
+            pump.gate_open = true
+            state.sessions[s_idx].pump = move pump
+            com_call_release(mut state, next_va)
+            let oid = state.sessions[s_idx].owner_id
+            MfBHost.notify_work_ready(.SessionPump, oid)
+        }
+    }
+}
+
+priv fn session_drain_deferred(mut state: MfBState, s_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    while !state.sessions[s_idx].deferred.is_empty() {
+        let batch = std.mem.take(mut state.sessions[s_idx].deferred)
+        for elem in mut batch {
+            let act = std.mem.replace(mut elem, .CompletePause { eq: 0u64 })
+            session_exec_deferred(mut state, s_idx, move act)
+        }
+    }
+}
+
+priv fn session_exec_deferred(mut state: MfBState, s_idx: u64, move act: DeferredSessionAction) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let empty: [u64; 0] = []
+    match move act {
+        .Stop { eq, clk, sources } => {
+            let stop_hr = S_OK
+            for s in sources {
+                let hr = com_call0(mut state, s, 10u64)
+                if hr < 0i32 && stop_hr >= 0i32 { stop_hr = hr }
+                com_call_release(mut state, s)
+            }
+            let chr = com_call0(mut state, clk, 14u64)
+            if chr < 0i32 && stop_hr >= 0i32 { stop_hr = chr }
+            com_call_release(mut state, clk)
+            emit_session_event(mut state, eq, ME_SESSION_STOPPED, stop_hr, 0u64, false, 0u32)
+            com_call_release(mut state, eq)
+        }
+        .CompletePause { eq } => {
+            emit_session_event(mut state, eq, ME_SESSION_PAUSED, S_OK, 0u64, false, 0u32)
+            com_call_release(mut state, eq)
+        }
+        .Close { eq, clk, topos } => {
+            let _ = com_call0(mut state, clk, 14u64)
+            com_call_release(mut state, clk)
+            for t in topos { stop_and_shutdown_topology_except(mut state, t, empty) }
+            emit_session_event(mut state, eq, ME_SESSION_CLOSED, S_OK, 0u64, false, 0u32)
+            com_call_release(mut state, eq)
+        }
+        .Shutdown { eq, clk, topos } => {
+            if clk != 0u64 {
+                let _ = com_call0(mut state, clk, 14u64)
+                com_call_release(mut state, clk)
+            }
+            for t in topos { stop_and_shutdown_topology_except(mut state, t, empty) }
+            if eq != 0u64 {
+                let _ = com_call0(mut state, eq, 9u64)
+                com_call_release(mut state, eq)
+            }
+        }
+        .ApplyTopology {
+            apply_gen, eq, clk, topo_qi, ended_prev_topo, stop_clock,
+            attach_sinks, dropped, keep_sinks, has_restart, restart_gen
+        } => {
+            let _ = session_apply_topology_io(
+                mut state, s_idx, apply_gen, eq, clk, topo_qi, ended_prev_topo,
+                stop_clock, attach_sinks, dropped, keep_sinks,
+                has_restart, restart_gen, true,
+            )
+        }
+        .Start { expected_gen, tf_guid, vt, start_offset } => {
+            let hr = start_current_topology_sync(mut state, s_idx, tf_guid, vt, start_offset, true, expected_gen)
+            if hr < 0i32 && !state.sessions[s_idx].shutdown {
+                let eq = state.sessions[s_idx].event_queue_va
+                emit_session_event(mut state, eq, ME_ERROR, hr, 0u64, false, 0u32)
+            }
+        }
+    }
+}
+
+priv fn session_apply_topology_io(
+    mut state: MfBState,
+    s_idx: u64,
+    apply_gen: u64,
+    eq: u64,
+    clk: u64,
+    topo_qi: u64,
+    ended_prev_topo: u64,
+    stop_clock: bool,
+    attach_sinks: Vec<u64>,
+    dropped: Vec<LoadedTopology>,
+    keep_sinks: Vec<u64>,
+    has_restart: bool,
+    restart_gen: u64,
+    emit_err_on_attach_fail: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if stop_clock { let _ = com_call0(mut state, clk, 14u64) }
+    for t in dropped { stop_and_shutdown_topology_except(mut state, t, keep_sinks.view_of()) }
+    if ended_prev_topo != 0u64 {
+        emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_STATUS, S_OK, ended_prev_topo, true, MF_TOPOSTATUS_ENDED)
+        com_call_release(mut state, ended_prev_topo)
+    }
+    if topo_qi == 0u64 {
+        for s in attach_sinks { com_call_release(mut state, s) }
+        com_call_release(mut state, clk)
+        emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_SET, S_OK, 0u64, false, 0u32)
+        com_call_release(mut state, eq)
+        return S_OK
+    }
+    let ahr = if attach_sinks.is_empty() { S_OK } else {
+        attach_clock_to_sinks(mut state, attach_sinks.view_of(), clk)
+    }
+    for s in attach_sinks { com_call_release(mut state, s) }
+    if ahr < 0i32 {
+        let was_started = false
+        if !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == apply_gen {
+            was_started = state.sessions[s_idx].run_state == SESSION_RUN_STARTED
+            if was_started { state.sessions[s_idx].run_state = SESSION_RUN_STOPPED }
+            if state.sessions[s_idx].has_current {
+                state.sessions[s_idx].has_current = false
+                let f = std.mem.replace(mut state.sessions[s_idx].current_topo, empty_loaded_topology())
+                let empty: [u64; 0] = []
+                release_loaded_topology(mut state, f, false, empty)
+            }
+        }
+        if was_started { let _ = com_call0(mut state, clk, 14u64) }
+        com_call_release(mut state, clk)
+        emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_SET, ahr, topo_qi, false, 0u32)
+        if emit_err_on_attach_fail {
+            emit_session_event(mut state, eq, ME_ERROR, ahr, 0u64, false, 0u32)
+        }
+        com_call_release(mut state, topo_qi)
+        com_call_release(mut state, eq)
+        return ahr
+    }
+    com_call_release(mut state, clk)
+    emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_SET, S_OK, topo_qi, false, 0u32)
+    emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_STATUS, S_OK, topo_qi, true, MF_TOPOSTATUS_READY)
+    com_call_release(mut state, topo_qi)
+    let final_hr = S_OK
+    if has_restart {
+        let shr = start_current_topology_sync(mut state, s_idx, GUID_ZERO, VT_EMPTY, 0i64, true, restart_gen)
+        if shr < 0i32 {
+            if !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == restart_gen {
+                state.sessions[s_idx].run_state = SESSION_RUN_STOPPED
+            }
+            emit_session_event(mut state, eq, ME_ERROR, shr, 0u64, false, 0u32)
+            final_hr = shr
+        }
+    }
+    com_call_release(mut state, eq)
+    final_hr
+}
+
+priv fn start_current_topology_sync(
+    mut state: MfBState,
+    s_idx: u64,
+    tf_guid: port_bytes.Guid,
+    vt: u16,
+    start_offset: i64,
+    check_gen: bool,
+    expected_gen: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if state.sessions[s_idx].shutdown { return MF_E_SHUTDOWN }
+    if check_gen {
+        if state.sessions[s_idx].op_gen != expected_gen { return S_OK }
+    } else {
+        state.sessions[s_idx].op_gen = wrap_add64(state.sessions[s_idx].op_gen, 1u64)
+    }
+    let start_gen = state.sessions[s_idx].op_gen
+    let prev_run = state.sessions[s_idx].run_state
+    if !state.sessions[s_idx].has_current { return MF_E_INVALIDREQUEST }
+    if state.sessions[s_idx].current_topo.sources.is_empty()
+        || state.sessions[s_idx].current_topo.routes.is_empty()
+    {
+        return MF_E_TOPO_UNSUPPORTED
+    }
+    let prev_started = state.sessions[s_idx].current_topo.started
+    let prev_ended = state.sessions[s_idx].current_topo.ended
+    let first_start = !prev_started
+    state.sessions[s_idx].current_topo.ended = false
+    let topo_va = state.sessions[s_idx].current_topo.topology_va
+    let eq = state.sessions[s_idx].event_queue_va
+    let clk = state.sessions[s_idx].clock_va
+    let _ = com_call_add_ref(mut state, topo_va)
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let sources_pd = session_retain_current_sources(mut state, s_idx)
+    let routes = session_retain_current_routes(mut state, s_idx)
+    let is_cur_resume = (prev_run == SESSION_RUN_PAUSED || prev_run == SESSION_RUN_STARTED)
+        && start_offset == PRESENTATION_CURRENT_POSITION
+    session_release_pump(mut state, s_idx, is_cur_resume)
+    if !is_cur_resume {
+        let disc = session_take_resume_states(mut state, s_idx)
+        for d in disc { clear_resume(mut state, d) }
+    }
+    let flushed_sinks = !first_start && start_offset != PRESENTATION_CURRENT_POSITION
+    if flushed_sinks {
+        for (_, _, ss) in routes {
+            if ss != 0u64 { let _ = com_call0(mut state, ss, 12u64) }
+        }
+    }
+    let sc = priv_alloc_zero(mut state, 40u64)
+    if sc == 0u64 {
+        for (s, p) in sources_pd {
+            com_call_release(mut state, p)
+            com_call_release(mut state, s)
+        }
+        for (_, _, ss) in routes { com_call_release(mut state, ss) }
+        com_call_release(mut state, topo_va)
+        com_call_release(mut state, clk)
+        com_call_release(mut state, eq)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(sc, tf_guid)
+    if vt == VT_I8 {
+        port_guest_mem.GuestMemSys.wr_u16(sc + 16u64, VT_I8)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, start_offset.cast_unsigned())
+    }
+    let started_srcs: Vec<u64> = []
+    let start_err = S_OK
+    for (src, pd) in sources_pd {
+        let shr = com_call3(mut state, src, 9u64, pd, sc, sc + 16u64)
+        if shr < 0i32 {
+            start_err = shr
+            break
+        }
+        let _ = com_call_add_ref(mut state, src)
+        started_srcs.push(src)
+    }
+    priv_free(mut state, sc)
+    if start_err < 0i32 {
+        let keep_paused = prev_run == SESSION_RUN_PAUSED && is_cur_resume
+            && started_srcs.is_empty() && !flushed_sinks
+        if !keep_paused {
+            if prev_run == SESSION_RUN_STARTED || prev_run == SESSION_RUN_PAUSED {
+                for (s, _) in sources_pd { let _ = com_call0(mut state, s, 10u64) }
+                let _ = com_call0(mut state, clk, 14u64)
+            } else {
+                for s in started_srcs { let _ = com_call0(mut state, s, 10u64) }
+            }
+            if !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == start_gen {
+                state.sessions[s_idx].run_state = if prev_run == SESSION_RUN_CLOSED {
+                    SESSION_RUN_CLOSED
+                } else {
+                    SESSION_RUN_STOPPED
+                }
+                let disc = session_take_resume_states(mut state, s_idx)
+                for d in disc { clear_resume(mut state, d) }
+            }
+        }
+        if !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == start_gen
+            && state.sessions[s_idx].has_current
+            && state.sessions[s_idx].current_topo.topology_va == topo_va
+        {
+            state.sessions[s_idx].current_topo.started = prev_started
+            state.sessions[s_idx].current_topo.ended = prev_ended
+        }
+        for s in started_srcs { com_call_release(mut state, s) }
+        for (s, p) in sources_pd {
+            com_call_release(mut state, p)
+            com_call_release(mut state, s)
+        }
+        for (_, _, ss) in routes { com_call_release(mut state, ss) }
+        com_call_release(mut state, topo_va)
+        com_call_release(mut state, clk)
+        com_call_release(mut state, eq)
+        return start_err
+    }
+    let pump_srcs: Vec<u64> = []
+    for (s, p) in sources_pd {
+        com_call_release(mut state, p)
+        pump_srcs.push(s)
+    }
+    let init_res: Vec<RouteResumeState> = if is_cur_resume { session_take_resume_states(mut state, s_idx) } else { [] }
+    let pump = session_build_pump(mut state, eq, topo_va, move pump_srcs, routes, move init_res)
+    if state.sessions[s_idx].shutdown || state.sessions[s_idx].op_gen != start_gen
+        || state.sessions[s_idx].run_state == SESSION_RUN_CLOSED
+        || !state.sessions[s_idx].has_current
+        || state.sessions[s_idx].current_topo.topology_va != topo_va
+    {
+        state.sessions[s_idx].pump = move pump
+        session_release_pump(mut state, s_idx, false)
+        for s in started_srcs {
+            let _ = com_call0(mut state, s, 10u64)
+            com_call_release(mut state, s)
+        }
+        com_call_release(mut state, topo_va)
+        com_call_release(mut state, clk)
+        com_call_release(mut state, eq)
+        return if state.sessions[s_idx].shutdown { MF_E_SHUTDOWN } else { MF_E_INVALID_STATE_TRANSITION }
+    }
+    state.sessions[s_idx].run_state = SESSION_RUN_STARTED
+    state.sessions[s_idx].current_topo.started = true
+    state.sessions[s_idx].current_topo.ended = false
+    state.sessions[s_idx].pump = move pump
+
+    let clk_hr = com_call1(mut state, clk, 13u64, start_offset.cast_unsigned())
+    let final_hr = S_OK
+    if clk_hr < 0i32 {
+        session_release_pump(mut state, s_idx, false)
+        let same = !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == start_gen
+        if same {
+            state.sessions[s_idx].run_state = if prev_run == SESSION_RUN_CLOSED {
+                SESSION_RUN_CLOSED
+            } else {
+                SESSION_RUN_STOPPED
+            }
+            if state.sessions[s_idx].has_current && state.sessions[s_idx].current_topo.topology_va == topo_va {
+                state.sessions[s_idx].current_topo.started = prev_started
+                state.sessions[s_idx].current_topo.ended = prev_ended
+            }
+        }
+        for s in started_srcs {
+            if same { let _ = com_call0(mut state, s, 10u64) }
+            com_call_release(mut state, s)
+        }
+        if same && (prev_run == SESSION_RUN_STARTED || prev_run == SESSION_RUN_PAUSED) {
+            let _ = com_call0(mut state, clk, 14u64)
+        }
+        final_hr = clk_hr
+    } else {
+        for s in started_srcs { com_call_release(mut state, s) }
+        if !state.sessions[s_idx].shutdown && state.sessions[s_idx].op_gen == start_gen
+            && state.sessions[s_idx].run_state == SESSION_RUN_STARTED
+            && state.sessions[s_idx].pump.active && !state.sessions[s_idx].pump.stop_requested
+        {
+            if first_start {
+                emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_STATUS, S_OK, topo_va, true, MF_TOPOSTATUS_STARTED_SOURCE)
+            }
+            emit_session_event(mut state, eq, ME_SESSION_STARTED, S_OK, 0u64, false, 0u32)
+            state.sessions[s_idx].pump.gate_open = true
+            let oid = state.sessions[s_idx].owner_id
+            MfBHost.notify_work_ready(.SessionPump, oid)
+        }
+    }
+    com_call_release(mut state, clk)
+    com_call_release(mut state, topo_va)
+    com_call_release(mut state, eq)
+    final_hr
+}
+
+priv fn session_qi_inner(mut state: MfBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !write_null_out(state, out_va) { return E_POINTER }
+    let .Some(idx) = state.session_by_va.lookup(base) else { return E_INVALIDARG }
+    if !state.sessions[idx].alive { return E_INVALIDARG }
+    let .Ok(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_SESSION {
+        state.sessions[idx].refs = sat_add32(state.sessions[idx].refs, 1u32)
+        write_guest_u64(state, out_va, base)
+    } else if iid == IID_IMFGET_SERVICE || iid == IID_IMFGET_MULTIPLE_SERVICE_PROVIDERS {
+        state.sessions[idx].refs = sat_add32(state.sessions[idx].refs, 1u32)
+        write_guest_u64(state, out_va, base + 8u64)
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn session_clear_current(mut state: MfBState, s_idx: u64, also_queued: bool, p_topo: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let match_qi: u64 = 0u64
+    if p_topo != 0u64 {
+        let (qhr, tq) = com_call_qi(mut state, p_topo, IID_IMFTOPOLOGY)
+        if qhr < 0i32 || tq == 0u64 { return if qhr < 0i32 { qhr } else { E_NOINTERFACE } }
+        match_qi = tq
+    }
+    if state.sessions[s_idx].shutdown {
+        if match_qi != 0u64 { com_call_release(mut state, match_qi) }
+        return MF_E_SHUTDOWN
+    }
+    let eq = state.sessions[s_idx].event_queue_va
+    let clk = state.sessions[s_idx].clock_va
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let matches = state.sessions[s_idx].has_current
+        && (match_qi == 0u64 || state.sessions[s_idx].current_topo.topology_va == match_qi)
+    if match_qi != 0u64 { com_call_release(mut state, match_qi) }
+    if !matches {
+        com_call_release(mut state, clk)
+        emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_SET, S_OK, 0u64, false, 0u32)
+        com_call_release(mut state, eq)
+        return S_OK
+    }
+    state.sessions[s_idx].op_gen = wrap_add64(state.sessions[s_idx].op_gen, 1u64)
+    let apply_gen = state.sessions[s_idx].op_gen
+    state.sessions[s_idx].has_current = false
+    let prev = std.mem.replace(mut state.sessions[s_idx].current_topo, empty_loaded_topology())
+    let prev_ended = prev.ended
+    let ended_prev: u64 = if prev.started && !prev.ended {
+        let _ = com_call_add_ref(mut state, prev.topology_va)
+        prev.topology_va
+    } else { 0u64 }
+    let old: Vec<LoadedTopology> = [move prev]
+    let next_qi: u64 = 0u64
+    let attach: Vec<u64> = []
+    let has_restart = false
+    let stop_clock = false
+    let next_opt: Option<LoadedTopology> = if also_queued {
+        session_append_queued_into(mut state, s_idx, mut old)
+        .None
+    } else {
+        session_pop_queued(mut state, s_idx)
+    }
+    match move next_opt {
+        .Some(nt) => {
+            next_qi = nt.topology_va
+            let _ = com_call_add_ref(mut state, next_qi)
+            for s in nt.sinks {
+                let _ = com_call_add_ref(mut state, s)
+                attach.push(s)
+            }
+            has_restart = state.sessions[s_idx].run_state == SESSION_RUN_STARTED && !prev_ended
+            stop_clock = !has_restart && (state.sessions[s_idx].run_state == SESSION_RUN_STARTED
+                || state.sessions[s_idx].run_state == SESSION_RUN_PAUSED)
+            if stop_clock { state.sessions[s_idx].run_state = SESSION_RUN_STOPPED }
+            state.sessions[s_idx].current_topo = move nt
+            state.sessions[s_idx].has_current = true
+        }
+        .None => {
+            stop_clock = state.sessions[s_idx].run_state == SESSION_RUN_STARTED
+                || state.sessions[s_idx].run_state == SESSION_RUN_PAUSED
+            if stop_clock { state.sessions[s_idx].run_state = SESSION_RUN_STOPPED }
+        }
+    }
+    let keep = session_collect_live_sinks(state, s_idx)
+    if state.sessions[s_idx].in_pump {
+        state.sessions[s_idx].pump.stop_requested = true
+        state.sessions[s_idx].deferred.push(.ApplyTopology {
+            apply_gen, eq, clk, topo_qi: next_qi, ended_prev_topo: ended_prev,
+            stop_clock, attach_sinks: move attach, dropped: move old,
+            keep_sinks: move keep, has_restart, restart_gen: apply_gen
+        })
+        return S_OK
+    }
+    session_release_pump(mut state, s_idx, false)
+    session_apply_topology_io(
+        mut state, s_idx, apply_gen, eq, clk, next_qi, ended_prev,
+        stop_clock, attach, old, keep, has_restart, apply_gen, false,
+    )
+}
+
+priv fn session_set_topology(mut state: MfBState, s_idx: u64, flags: u32, p_topo: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let valid = MFSESSION_SETTOPOLOGY_IMMEDIATE | MFSESSION_SETTOPOLOGY_NORESOLUTION | MFSESSION_SETTOPOLOGY_CLEAR_CURRENT
+    if (flags & (0xFFFF_FFFFu32 ^ valid)) != 0u32 { return E_INVALIDARG }
+    if (flags & MFSESSION_SETTOPOLOGY_CLEAR_CURRENT) != 0u32 {
+        return session_clear_current(mut state, s_idx, (flags & MFSESSION_SETTOPOLOGY_IMMEDIATE) != 0u32, p_topo)
+    }
+    if p_topo == 0u64 { return E_POINTER }
+    let (qhr, topo_qi) = com_call_qi(mut state, p_topo, IID_IMFTOPOLOGY)
+    if qhr < 0i32 || topo_qi == 0u64 { return if qhr < 0i32 { qhr } else { E_NOINTERFACE } }
+    if state.sessions[s_idx].shutdown {
+        com_call_release(mut state, topo_qi)
+        return MF_E_SHUTDOWN
+    }
+    let eq = state.sessions[s_idx].event_queue_va
+    let clk = state.sessions[s_idx].clock_va
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let resolved = match resolve_topology_pipeline(mut state, topo_qi) {
+        .Ok(r) => move r
+        .Err(hr) => {
+            com_call_release(mut state, topo_qi)
+            com_call_release(mut state, clk)
+            com_call_release(mut state, eq)
+            return hr
+        }
+    }
+    let immediate = (flags & MFSESSION_SETTOPOLOGY_IMMEDIATE) != 0u32
+    let prev_ended = state.sessions[s_idx].has_current && state.sessions[s_idx].current_topo.ended
+    let promote = immediate || !state.sessions[s_idx].has_current || prev_ended
+    if !promote {
+        state.sessions[s_idx].queued_topos.push(move resolved)
+        com_call_release(mut state, clk)
+        emit_session_event(mut state, eq, ME_SESSION_TOPOLOGY_SET, S_OK, topo_qi, false, 0u32)
+        com_call_release(mut state, topo_qi)
+        com_call_release(mut state, eq)
+        return S_OK
+    }
+    state.sessions[s_idx].op_gen = wrap_add64(state.sessions[s_idx].op_gen, 1u64)
+    let apply_gen = state.sessions[s_idx].op_gen
+    let has_restart = immediate && state.sessions[s_idx].run_state == SESSION_RUN_STARTED && !prev_ended
+    if prev_ended && !has_restart && state.sessions[s_idx].run_state == SESSION_RUN_STARTED {
+        state.sessions[s_idx].run_state = SESSION_RUN_STOPPED
+    }
+    let attach: Vec<u64> = []
+    for s in resolved.sinks {
+        let _ = com_call_add_ref(mut state, s)
+        attach.push(s)
+    }
+    let old: Vec<LoadedTopology> = []
+    if state.sessions[s_idx].has_current {
+        let prev = std.mem.replace(mut state.sessions[s_idx].current_topo, move resolved)
+        old.push(move prev)
+    } else {
+        state.sessions[s_idx].current_topo = move resolved
+        state.sessions[s_idx].has_current = true
+    }
+    if immediate {
+        session_append_queued_into(mut state, s_idx, mut old)
+    }
+    let keep = session_collect_live_sinks(state, s_idx)
+    if state.sessions[s_idx].in_pump {
+        state.sessions[s_idx].pump.stop_requested = true
+        state.sessions[s_idx].deferred.push(.ApplyTopology {
+            apply_gen, eq, clk, topo_qi, ended_prev_topo: 0u64, stop_clock: false,
+            attach_sinks: move attach, dropped: move old, keep_sinks: move keep,
+            has_restart, restart_gen: apply_gen
+        })
+        return S_OK
+    }
+    session_release_pump(mut state, s_idx, false)
+    session_apply_topology_io(
+        mut state, s_idx, apply_gen, eq, clk, topo_qi, 0u64, false,
+        attach, old, keep, has_restart, apply_gen, false,
+    )
+}
+
+priv fn dispatch_session(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => hresult_to_rax(session_qi_inner(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return 0u64 }
+            let r = sat_add32(state.sessions[idx].refs, 1u32)
+            state.sessions[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.sessions[idx].refs, 1u32)
+            state.sessions[idx].refs = r
+            if r == 0u32 {
+                if state.sessions[idx].in_pump {
+                    state.sessions[idx].shutdown = true
+                    state.sessions[idx].run_state = SESSION_RUN_CLOSED
+                    state.sessions[idx].pump.stop_requested = true
+                } else {
+                    session_finalize_if_dead(mut state, idx)
+                }
+            }
+            r.to_u64()
+        }
+        3u64 | 4u64 | 5u64 | 6u64 => { // Event generator
+            if (slot == 3u64 || slot == 5u64) && !write_null_out(state, a.r8) {
+                return hresult_to_rax(E_POINTER)
+            }
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown || state.sessions[idx].event_queue_va == 0u64 {
+                return hresult_to_rax(MF_E_SHUTDOWN)
+            }
+            let eq = state.sessions[idx].event_queue_va
+            let _ = com_call_add_ref(mut state, eq)
+            let hr = if slot == 6u64 {
+                let args: [u64; 4] = [low_u32(a.rdx).to_u64(), a.r8, low_u32(a.r9).to_u64(), a.arg(4u64)]
+                com_call_hr(mut state, eq, 7u64, args, E_INVALIDARG)
+            } else {
+                com_call2(mut state, eq, slot, a.rdx, a.r8)
+            }
+            com_call_release(mut state, eq)
+            hresult_to_rax(hr)
+        }
+        7u64 => { // SetTopology
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.sessions[idx].pin_count = sat_add32(state.sessions[idx].pin_count, 1u32)
+            let hr = session_set_topology(mut state, idx, low_u32(a.rdx), a.r8)
+            state.sessions[idx].pin_count = sat_sub32(state.sessions[idx].pin_count, 1u32)
+            session_finalize_if_dead(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        8u64 => { // ClearTopologies
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let eq = state.sessions[idx].event_queue_va
+            let _ = com_call_add_ref(mut state, eq)
+            let qs = session_drain_queued(mut state, idx)
+            let keep = session_collect_live_sinks(state, idx)
+            for q in qs { release_loaded_topology(mut state, q, true, keep.view_of()) }
+            emit_session_event(mut state, eq, ME_SESSION_TOPOLOGIES_CLEARED, S_OK, 0u64, false, 0u32)
+            com_call_release(mut state, eq)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => hresult_to_rax(session_start(mut state, a.rcx, a.rdx, a.r8))
+        10u64 => hresult_to_rax(session_pause(mut state, a.rcx))
+        11u64 => hresult_to_rax(session_stop(mut state, a.rcx))
+        12u64 => hresult_to_rax(session_close(mut state, a.rcx))
+        13u64 => hresult_to_rax(session_shutdown(mut state, a.rcx))
+        14u64 => { // GetClock
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown || state.sessions[idx].clock_va == 0u64 {
+                return hresult_to_rax(MF_E_SHUTDOWN)
+            }
+            let clk = state.sessions[idx].clock_va
+            let _ = com_call_add_ref(mut state, clk)
+            if write_guest_u64(state, a.rdx, clk) < 0i32 {
+                com_call_release(mut state, clk)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        15u64 => { // GetSessionCapabilities
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let caps = if state.sessions[idx].has_current { MFSESSIONCAP_START | MFSESSIONCAP_PAUSE } else { 0u32 }
+            hresult_to_rax(write_guest_u32(state, a.rdx, caps))
+        }
+        16u64 => { // GetFullTopology
+            if !write_null_out(state, a.r9) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.session_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            if (low_u32(a.rdx) & MFSESSION_GETFULLTOPOLOGY_CURRENT) != 0u32 {
+                if !state.sessions[idx].has_current { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+                let t = state.sessions[idx].current_topo.topology_va
+                let _ = com_call_add_ref(mut state, t)
+                if write_guest_u64(state, a.r9, t) < 0i32 {
+                    com_call_release(mut state, t)
+                    return hresult_to_rax(E_POINTER)
+                }
+                return hresult_to_rax(S_OK)
+            }
+            let snap: Vec<u64> = []
+            if state.sessions[idx].has_current { snap.push(state.sessions[idx].current_topo.topology_va) }
+            for i in state.sessions[idx].queued_head..state.sessions[idx].queued_topos.len() {
+                snap.push(state.sessions[idx].queued_topos[i].topology_va)
+            }
+            for t in snap { let _ = com_call_add_ref(mut state, t) }
+            let found: u64 = 0u64
+            for t in snap {
+                if found == 0u64 {
+                    if com_read_u64_slot(mut state, t, 33u64) is .Ok(tid) && tid == a.r8 {
+                        found = t
+                        continue
+                    }
+                }
+                com_call_release(mut state, t)
+            }
+            if found == 0u64 { return hresult_to_rax(MF_E_NOT_FOUND) }
+            hresult_to_rax(write_guest_u64(state, a.r9, found))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn session_start(mut state: MfBState, this: u64, tf_va: u64, pv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if pv_va == 0u64 { return E_POINTER }
+    let .Some(idx) = state.session_by_va.lookup(this) else { return E_INVALIDARG }
+    let tf = if tf_va != 0u64 {
+        let .Ok(g) = read_guest_guid(tf_va) else { return E_POINTER }
+        if g != GUID_ZERO { return MF_E_UNSUPPORTED_TIME_FORMAT }
+        g
+    } else { GUID_ZERO }
+    if !readable_range(pv_va, 24u64) { return E_POINTER }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let start_offset = if vt == VT_EMPTY {
+        PRESENTATION_CURRENT_POSITION
+    } else if vt == VT_I8 {
+        port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64).cast_signed()
+    } else {
+        return E_INVALIDARG
+    }
+    if state.sessions[idx].in_pump {
+        if state.sessions[idx].shutdown { return MF_E_SHUTDOWN }
+        if !state.sessions[idx].has_current { return MF_E_INVALIDREQUEST }
+        if state.sessions[idx].current_topo.sources.is_empty()
+            || state.sessions[idx].current_topo.routes.is_empty() { return MF_E_TOPO_UNSUPPORTED }
+        state.sessions[idx].op_gen = wrap_add64(state.sessions[idx].op_gen, 1u64)
+        state.sessions[idx].pump.stop_requested = true
+        let g = state.sessions[idx].op_gen
+        state.sessions[idx].deferred.push(.Start { expected_gen: g, tf_guid: tf, vt, start_offset })
+        return S_OK
+    }
+    state.sessions[idx].pin_count = sat_add32(state.sessions[idx].pin_count, 1u32)
+    let hr = start_current_topology_sync(mut state, idx, tf, vt, start_offset, false, 0u64)
+    state.sessions[idx].pin_count = sat_sub32(state.sessions[idx].pin_count, 1u32)
+    session_finalize_if_dead(mut state, idx)
+    hr
+}
+
+priv fn session_pause(mut state: MfBState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.session_by_va.lookup(this) else { return E_INVALIDARG }
+    if state.sessions[idx].shutdown { return MF_E_SHUTDOWN }
+    if state.sessions[idx].run_state != SESSION_RUN_STARTED { return MF_E_INVALID_STATE_TRANSITION }
+    state.sessions[idx].pin_count = sat_add32(state.sessions[idx].pin_count, 1u32)
+    state.sessions[idx].op_gen = wrap_add64(state.sessions[idx].op_gen, 1u64)
+    let p_gen = state.sessions[idx].op_gen
+    let eq = state.sessions[idx].event_queue_va
+    let clk = state.sessions[idx].clock_va
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let sources_pd = session_retain_current_sources(mut state, idx)
+    let paused: Vec<(u64, u64)> = []
+    let fail_hr = S_OK
+    for (src, pd) in sources_pd {
+        let hr = com_call0(mut state, src, 11u64)
+        if hr < 0i32 {
+            fail_hr = hr
+            break
+        }
+        paused.push((src, pd))
+    }
+    if fail_hr >= 0i32 {
+        let chr = com_call0(mut state, clk, 15u64)
+        if chr < 0i32 { fail_hr = chr }
+    }
+    if fail_hr < 0i32 {
+        let sc = priv_alloc_zero(mut state, 40u64)
+        if sc != 0u64 {
+            for (s, p) in paused { let _ = com_call3(mut state, s, 9u64, p, sc, sc + 16u64) }
+            priv_free(mut state, sc)
+        }
+        for (s, p) in sources_pd {
+            com_call_release(mut state, p)
+            com_call_release(mut state, s)
+        }
+        com_call_release(mut state, clk)
+        com_call_release(mut state, eq)
+        state.sessions[idx].pin_count = sat_sub32(state.sessions[idx].pin_count, 1u32)
+        session_finalize_if_dead(mut state, idx)
+        return fail_hr
+    }
+    for (s, p) in sources_pd {
+        com_call_release(mut state, p)
+        com_call_release(mut state, s)
+    }
+    com_call_release(mut state, clk)
+    let out_hr = if state.sessions[idx].shutdown {
+        com_call_release(mut state, eq)
+        MF_E_SHUTDOWN
+    } else if state.sessions[idx].op_gen != p_gen || state.sessions[idx].run_state != SESSION_RUN_STARTED {
+        com_call_release(mut state, eq)
+        MF_E_INVALID_STATE_TRANSITION
+    } else {
+        state.sessions[idx].run_state = SESSION_RUN_PAUSED
+        if state.sessions[idx].in_pump {
+            state.sessions[idx].pump.stop_requested = true
+            state.sessions[idx].deferred.push(.CompletePause { eq })
+        } else {
+            session_release_pump(mut state, idx, true)
+            emit_session_event(mut state, eq, ME_SESSION_PAUSED, S_OK, 0u64, false, 0u32)
+            com_call_release(mut state, eq)
+        }
+        S_OK
+    }
+    state.sessions[idx].pin_count = sat_sub32(state.sessions[idx].pin_count, 1u32)
+    session_finalize_if_dead(mut state, idx)
+    out_hr
+}
+
+priv fn session_stop(mut state: MfBState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.session_by_va.lookup(this) else { return E_INVALIDARG }
+    if state.sessions[idx].shutdown { return MF_E_SHUTDOWN }
+    if state.sessions[idx].run_state == SESSION_RUN_CLOSED { return MF_E_INVALID_STATE_TRANSITION }
+    state.sessions[idx].run_state = SESSION_RUN_STOPPED
+    state.sessions[idx].op_gen = wrap_add64(state.sessions[idx].op_gen, 1u64)
+    let disc = session_take_resume_states(mut state, idx)
+    let eq = state.sessions[idx].event_queue_va
+    let clk = state.sessions[idx].clock_va
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let srcs: Vec<u64> = []
+    if state.sessions[idx].has_current {
+        for rs in state.sessions[idx].current_topo.sources.clone() {
+            let _ = com_call_add_ref(mut state, rs.source_va)
+            srcs.push(rs.source_va)
+        }
+    }
+    for d in disc { clear_resume(mut state, d) }
+    if state.sessions[idx].in_pump {
+        state.sessions[idx].pump.stop_requested = true
+        state.sessions[idx].deferred.push(.Stop { eq, clk, sources: move srcs })
+        return S_OK
+    }
+    session_release_pump(mut state, idx, false)
+    let stop_hr = S_OK
+    for s in srcs {
+        let hr = com_call0(mut state, s, 10u64)
+        if hr < 0i32 && stop_hr >= 0i32 { stop_hr = hr }
+        com_call_release(mut state, s)
+    }
+    let chr = com_call0(mut state, clk, 14u64)
+    if chr < 0i32 && stop_hr >= 0i32 { stop_hr = chr }
+    com_call_release(mut state, clk)
+    emit_session_event(mut state, eq, ME_SESSION_STOPPED, stop_hr, 0u64, false, 0u32)
+    com_call_release(mut state, eq)
+    stop_hr
+}
+
+priv fn session_close(mut state: MfBState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.session_by_va.lookup(this) else { return E_INVALIDARG }
+    if state.sessions[idx].shutdown { return MF_E_SHUTDOWN }
+    state.sessions[idx].run_state = SESSION_RUN_CLOSED
+    state.sessions[idx].op_gen = wrap_add64(state.sessions[idx].op_gen, 1u64)
+    let eq = state.sessions[idx].event_queue_va
+    let clk = state.sessions[idx].clock_va
+    let _ = com_call_add_ref(mut state, eq)
+    let _ = com_call_add_ref(mut state, clk)
+    let topos: Vec<LoadedTopology> = []
+    if state.sessions[idx].has_current {
+        state.sessions[idx].has_current = false
+        let c = std.mem.replace(mut state.sessions[idx].current_topo, empty_loaded_topology())
+        topos.push(move c)
+    }
+    session_append_queued_into(mut state, idx, mut topos)
+    if state.sessions[idx].in_pump {
+        state.sessions[idx].pump.stop_requested = true
+        state.sessions[idx].deferred.push(.Close { eq, clk, topos: move topos })
+        return S_OK
+    }
+    session_release_pump(mut state, idx, false)
+    let _ = com_call0(mut state, clk, 14u64)
+    com_call_release(mut state, clk)
+    let empty: [u64; 0] = []
+    for t in topos { stop_and_shutdown_topology_except(mut state, t, empty) }
+    emit_session_event(mut state, eq, ME_SESSION_CLOSED, S_OK, 0u64, false, 0u32)
+    com_call_release(mut state, eq)
+    S_OK
+}
+
+priv fn session_shutdown(mut state: MfBState, this: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.session_by_va.lookup(this) else { return E_INVALIDARG }
+    if state.sessions[idx].shutdown { return S_OK }
+    state.sessions[idx].shutdown = true
+    state.sessions[idx].run_state = SESSION_RUN_CLOSED
+    state.sessions[idx].op_gen = wrap_add64(state.sessions[idx].op_gen, 1u64)
+    let pmp = state.sessions[idx].pmp_server_va
+    state.sessions[idx].pmp_server_va = 0u64
+    let eq = state.sessions[idx].event_queue_va
+    let clk = state.sessions[idx].clock_va
+    if eq != 0u64 { let _ = com_call_add_ref(mut state, eq) }
+    if clk != 0u64 { let _ = com_call_add_ref(mut state, clk) }
+    let topos: Vec<LoadedTopology> = []
+    if state.sessions[idx].has_current {
+        state.sessions[idx].has_current = false
+        let c = std.mem.replace(mut state.sessions[idx].current_topo, empty_loaded_topology())
+        topos.push(move c)
+    }
+    session_append_queued_into(mut state, idx, mut topos)
+    if pmp != 0u64 { com_call_release(mut state, pmp) }
+    if state.sessions[idx].in_pump {
+        state.sessions[idx].pump.stop_requested = true
+        state.sessions[idx].deferred.push(.Shutdown { eq, clk, topos: move topos })
+        return S_OK
+    }
+    session_release_pump(mut state, idx, false)
+    if clk != 0u64 {
+        let _ = com_call0(mut state, clk, 14u64)
+        com_call_release(mut state, clk)
+    }
+    let empty: [u64; 0] = []
+    for t in topos { stop_and_shutdown_topology_except(mut state, t, empty) }
+    if eq != 0u64 {
+        let _ = com_call0(mut state, eq, 9u64)
+        com_call_release(mut state, eq)
+    }
+    S_OK
+}
+
+priv fn dispatch_session_svc(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if a.rcx < 8u64 {
+        if slot == 0u64 { let _ = write_null_out(state, a.r8) }
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => hresult_to_rax(session_qi_inner(mut state, base, a.rdx, a.r8))
+        1u64 => dispatch_session(mut state, 1u64, Win64Args.from_regs(base, 0u64, 0u64, 0u64, 0u64))
+        2u64 => dispatch_session(mut state, 2u64, Win64Args.from_regs(base, 0u64, 0u64, 0u64, 0u64))
+        3u64 => { // GetService
+            if !write_null_out(state, a.r9) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.session_by_va.lookup(base) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Ok(svc) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Ok(iid) = read_guest_guid(a.r8) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            if svc == MF_PMP_SERVER_CONTEXT {
+                let srv = state.sessions[idx].pmp_server_va
+                if srv == 0u64 { return hresult_to_rax(MF_E_UNSUPPORTED_SERVICE) }
+                let (qhr, out) = com_call_qi(mut state, srv, iid)
+                if qhr < 0i32 { return hresult_to_rax(qhr) }
+                if write_guest_u64(state, a.r9, out) < 0i32 {
+                    com_call_release(mut state, out)
+                    return hresult_to_rax(E_POINTER)
+                }
+                return hresult_to_rax(qhr)
+            }
+            let is_vid = svc == MR_VIDEO_RENDER_SERVICE
+                || svc == MR_VIDEO_MIXER_SERVICE
+                || svc == MR_VIDEO_ACCELERATION_SERVICE
+            if !is_vid || !state.sessions[idx].has_current {
+                return hresult_to_rax(MF_E_UNSUPPORTED_SERVICE)
+            }
+            let sinks = state.sessions[idx].current_topo.sinks.clone()
+            for s in sinks { if s != 0u64 { let _ = com_call_add_ref(mut state, s) } }
+            let sc = priv_alloc_zero(mut state, 32u64)
+            let hr = MF_E_UNSUPPORTED_SERVICE
+            if sc != 0u64 {
+                guest_write_guid_raw(sc, svc)
+                guest_write_guid_raw(sc + 16u64, iid)
+                for pass in 0u64..2u64 {
+                    let prefer_vr = pass == 0u64
+                    for s in sinks {
+                        if s == 0u64 { continue }
+                        if prefer_vr {
+                            let (vhr, vr) = com_call_qi(mut state, s, IID_IMFVIDEO_RENDERER)
+                            if vhr < 0i32 || vr == 0u64 { continue }
+                            com_call_release(mut state, vr)
+                        }
+                        let (ghr0, gs) = com_call_qi(mut state, s, IID_IMFGET_SERVICE)
+                        if ghr0 >= 0i32 && gs != 0u64 {
+                            let ghr = com_call3(mut state, gs, 3u64, sc, sc + 16u64, a.r9)
+                            com_call_release(mut state, gs)
+                            if ghr >= 0i32 {
+                                hr = ghr
+                                break
+                            } else if hr == MF_E_UNSUPPORTED_SERVICE {
+                                hr = ghr
+                            }
+                        }
+                    }
+                    if hr >= 0i32 { break }
+                }
+                priv_free(mut state, sc)
+            }
+            for s in sinks { if s != 0u64 { com_call_release(mut state, s) } }
+            hresult_to_rax(hr)
+        }
+        4u64 => { // GetMultipleServiceProviders
+            let .Some(idx) = state.session_by_va.lookup(base) else { return hresult_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 || !writable_guest(state, a.r9, 8u64) { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            if spans_overlap(a.r9, 8u64, a.rdx, 16u64) || spans_overlap(a.r9, 8u64, a.r8, 16u64) {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let .Ok(svc) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.r8) else { return hresult_to_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.r9, 0u64)
+            if state.sessions[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let srv = state.sessions[idx].pmp_server_va
+            let provs = if state.sessions[idx].has_current {
+                state.sessions[idx].current_topo.providers.clone()
+            } else { [] }
+            hresult_to_rax(MfBHost.collect_session_service_providers(srv, provs.view_of(), svc, iid, a.r9))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Bridge helper backing `MFCreateMediaSession(pConfiguration, ppMediaSession)`
+/// (not registered in `EXPORT_NAMES` because `win32_mf` owns the slot per `#750`).
+pub fn create_media_session(
+    mut state: MfBState,
+    p_configuration: u64,
+    pp_media_session: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    create_media_session_with_pmp(mut state, p_configuration, 0u64, pp_media_session)
+}
+
+/// Bridge helper backing `MFCreatePMPMediaSession` (and `MFCreateMediaSession`).
+/// Takes ownership of `pmp_server` on `S_OK`; caller retains it on error.
+pub fn create_media_session_with_pmp(
+    mut state: MfBState,
+    _p_configuration: u64,
+    pmp_server: u64,
+    pp_media_session: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if !write_null_out(state, pp_media_session) { return E_POINTER }
+    let (ehr, eq) = MfBHost.mf_create_event_queue()
+    if ehr < 0i32 { return ehr }
+    if eq == 0u64 { return E_UNEXPECTED }
+    let clk = create_presentation_clock_internal(mut state)
+    if clk == 0u64 {
+        com_call_release(mut state, eq)
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 2] = [state.vtables.session, state.vtables.session_svc]
+    let base = alloc_com_header(mut state, vts)
+    if base == 0u64 {
+        com_call_release(mut state, clk)
+        com_call_release(mut state, eq)
+        return E_OUTOFMEMORY
+    }
+    let oid = next_id(mut state)
+    let idx = state.sessions.len()
+    state.sessions.push(SessionEntry {
+        alive: true
+        owner_id: oid
+        base_va: base
+        refs: 1u32
+        pin_count: 0u32
+        shutdown: false
+        run_state: SESSION_RUN_STOPPED
+        op_gen: 0u64
+        event_queue_va: eq
+        clock_va: clk
+        pmp_server_va: pmp_server
+        has_current: false
+        current_topo: empty_loaded_topology()
+        queued_topos: []
+        queued_head: 0u64
+        in_pump: false
+        pump: empty_pump()
+        deferred: []
+    })
+    state.session_by_va.insert(base, idx)
+    if write_guest_u64(state, pp_media_session, base) < 0i32 {
+        state.sessions[idx].pmp_server_va = 0u64
+        state.sessions[idx].refs = 0u32
+        session_finalize_if_dead(mut state, idx)
+        return E_POINTER
+    }
+    S_OK
+}

@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/plugin124.rs (`MFCreateFileBlockMap`
+// I/O engine, `CFileBuffer`, and async get-block/flush jobs).
+// Copyright (C) 1993-2026 the Wine project authors; Nikolay Sivov (2022, for
+// CodeWeavers).
+
+/// Backing file I/O, `CFileBuffer` (`IMFMediaBuffer`, 8 slots), block loading,
+/// and async `GetBlockJob` / `FlushJob` helpers for `MFCreateFileBlockMap`.
+namespace win32_mf_b
+
+// ---------------------------------------------------------------------------
+// Part 2: `MFCreateFileBlockMap` (`IMFBlockMap` 14 slots + `CFileBuffer` 8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn bmap_checked_range(block_size: u32, index: u32) -> Result<(u64, u64), i32> {
+    let .Some(off) = checked_mul64(index.to_u64(), block_size.to_u64()) else { return .Err(E_UNEXPECTED) }
+    let .Some(end) = checked_add64(off, block_size.to_u64()) else { return .Err(E_UNEXPECTED) }
+    if end > MAX_FILE_BYTES { return .Err(E_UNEXPECTED) }
+    .Ok((off, end))
+}
+
+priv fn bmap_write_block(state: MfBState, m_idx: u64, b_idx: u32, data_idx: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !state.block_maps[m_idx].can_write { return .Err(hresult_from_win32(ERROR_ACCESS_DENIED)) }
+    let fh = state.block_maps[m_idx].file_handle
+    if fh == 0u64 { return .Err(MF_E_SHUTDOWN) }
+    let (off, end) = match bmap_checked_range(state.block_maps[m_idx].block_size, b_idx) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let snap = match block_data_snapshot(state, data_idx) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let hr = MfBHost.block_file_write_at(fh, off, snap.view_of())
+    if hr < 0i32 { .Err(hr) } else { .Ok(end) }
+}
+
+priv fn bmap_flush_internal(mut state: MfBState, m_idx: u64, allow_closing: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let life = state.block_maps[m_idx].lifecycle
+    if life == MAP_LIFE_CLOSED || (!allow_closing && life == MAP_LIFE_CLOSING) {
+        return MF_E_SHUTDOWN
+    }
+    let fh = state.block_maps[m_idx].file_handle
+    if fh == 0u64 { return MF_E_SHUTDOWN }
+    let dirty_keys: Vec<u32> = []
+    let bc = state.block_maps[m_idx].block_count
+    for k in state.block_maps[m_idx].blocks.keys_view() {
+        if k < bc {
+            if state.block_maps[m_idx].blocks.lookup(k) is .Some(sl) {
+                if sl.dirty_gen > sl.flushed_gen { dirty_keys.push(k) }
+            }
+        }
+    }
+    if !state.block_maps[m_idx].can_write {
+        if allow_closing && dirty_keys.is_empty() { return S_OK }
+        return hresult_from_win32(ERROR_ACCESS_DENIED)
+    }
+    for k in dirty_keys {
+        let .Some(sl) = state.block_maps[m_idx].blocks.lookup(k) else { continue }
+        if sl.dirty_gen <= sl.flushed_gen { continue }
+        let target_gen = sl.dirty_gen
+        let end = match bmap_write_block(state, m_idx, k, sl.data_idx) {
+            .Ok(e) => e
+            .Err(hr) => return hr
+        }
+        if state.block_maps[m_idx].blocks.lookup(k) is .Some(cur) {
+            if cur.data_idx == sl.data_idx && target_gen > cur.flushed_gen {
+                state.block_maps[m_idx].blocks.insert(k, BlockSlot {
+                    data_idx: cur.data_idx
+                    active_buffers: cur.active_buffers
+                    loaded: cur.loaded
+                    dirty_gen: cur.dirty_gen
+                    flushed_gen: target_gen
+                })
+            }
+        }
+        if end > state.block_maps[m_idx].physical_size {
+            state.block_maps[m_idx].physical_size = end
+        }
+    }
+    let .Some(target_bytes) = checked_mul64(
+        state.block_maps[m_idx].block_count.to_u64(),
+        state.block_maps[m_idx].block_size.to_u64(),
+    ) else { return E_UNEXPECTED }
+    if target_bytes > MAX_FILE_BYTES { return E_UNEXPECTED }
+    if state.block_maps[m_idx].physical_size < target_bytes {
+        let shr = MfBHost.block_file_set_len(fh, target_bytes)
+        if shr < 0i32 { return shr }
+        state.block_maps[m_idx].physical_size = target_bytes
+    }
+    MfBHost.block_file_flush(fh)
+}
+
+priv fn bmap_close_now(mut state: MfBState, m_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.block_maps[m_idx].lifecycle != MAP_LIFE_OPEN { return }
+    state.block_maps[m_idx].lifecycle = MAP_LIFE_CLOSING
+    let _ = bmap_flush_internal(mut state, m_idx, true)
+    state.block_maps[m_idx].lifecycle = MAP_LIFE_CLOSED
+    let bs = state.block_maps[m_idx].block_size.to_u64()
+    let drop_keys: Vec<u32> = []
+    for k in state.block_maps[m_idx].blocks.keys_view() {
+        if state.block_maps[m_idx].blocks.lookup(k) is .Some(sl) {
+            if sl.active_buffers == 0u64 { drop_keys.push(k) }
+        }
+    }
+    for k in drop_keys {
+        if state.block_maps[m_idx].blocks.remove(k) is .Some(sl) {
+            state.block_maps[m_idx].mapped_bytes = sat_sub64(state.block_maps[m_idx].mapped_bytes, bs)
+            block_data_release(mut state, sl.data_idx)
+        }
+    }
+    let fh = state.block_maps[m_idx].file_handle
+    state.block_maps[m_idx].file_handle = 0u64
+    if fh != 0u64 { MfBHost.block_file_close(fh) }
+}
+
+priv fn drop_block_map_if_dead(mut state: MfBState, m_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if m_idx >= state.block_maps.len() || !state.block_maps[m_idx].alive { return }
+    if state.block_maps[m_idx].refs != 0u32 || state.block_maps[m_idx].pin_count != 0u32 { return }
+    let va = state.block_maps[m_idx].va
+    state.block_maps[m_idx].alive = false
+    let _ = state.block_map_by_va.remove(va)
+    bmap_close_now(mut state, m_idx)
+    free_com_header(mut state, va)
+}
+
+priv fn bmap_on_buffer_released(mut state: MfBState, m_idx: u64, b_idx: u32, data_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if m_idx >= state.block_maps.len() { return }
+    let .Some(sl) = state.block_maps[m_idx].blocks.lookup(b_idx) else { return }
+    if sl.data_idx != data_idx { return }
+    let next_act = sat_sub64(sl.active_buffers, 1u64)
+    if next_act > 0u64 {
+        state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+            data_idx: sl.data_idx
+            active_buffers: next_act
+            loaded: sl.loaded
+            dirty_gen: sl.dirty_gen
+            flushed_gen: sl.flushed_gen
+        })
+        return
+    }
+    let writable = state.block_maps[m_idx].can_write
+        && state.block_maps[m_idx].lifecycle != MAP_LIFE_CLOSED
+        && b_idx < state.block_maps[m_idx].block_count
+    let flushed_gen = sl.flushed_gen
+    if writable && sl.dirty_gen > sl.flushed_gen {
+        if bmap_write_block(state, m_idx, b_idx, data_idx) is .Ok(end) {
+            flushed_gen = sl.dirty_gen
+            if end > state.block_maps[m_idx].physical_size {
+                state.block_maps[m_idx].physical_size = end
+            }
+        }
+    }
+    let bs = state.block_maps[m_idx].block_size.to_u64()
+    if sl.dirty_gen <= flushed_gen || state.block_maps[m_idx].lifecycle == MAP_LIFE_CLOSED || !writable {
+        let _ = state.block_maps[m_idx].blocks.remove(b_idx)
+        state.block_maps[m_idx].mapped_bytes = sat_sub64(state.block_maps[m_idx].mapped_bytes, bs)
+        block_data_release(mut state, data_idx)
+    } else {
+        state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+            data_idx: sl.data_idx
+            active_buffers: 0u64
+            loaded: sl.loaded
+            dirty_gen: sl.dirty_gen
+            flushed_gen
+        })
+    }
+}
+
+priv fn alloc_file_buffer(mut state: MfBState, m_idx: u64, b_idx: u32, data_idx: u64, registered: bool) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.file_buf_by_va.len() >= MAX_LIVE_FILE_BUFFERS { return .Err(E_OUTOFMEMORY) }
+    let vts: [u64; 1] = [state.vtables.file_buffer]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    block_data_add_ref(mut state, data_idx)
+    state.block_maps[m_idx].pin_count = sat_add32(state.block_maps[m_idx].pin_count, 1u32)
+    let f_idx = state.file_buffers.len()
+    state.file_buffers.push(FileBufferEntry {
+        alive: true
+        va
+        refs: 1u32
+        map_idx: m_idx
+        map_owner_id: state.block_maps[m_idx].owner_id
+        index: b_idx
+        data_idx
+        registered
+        pin_count: 0u32
+    })
+    state.file_buf_by_va.insert(va, f_idx)
+    .Ok(va)
+}
+
+priv fn release_file_buffer_raw(mut state: MfBState, f_idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !state.file_buffers[f_idx].alive { return }
+    let va = state.file_buffers[f_idx].va
+    let m_idx = state.file_buffers[f_idx].map_idx
+    let b_idx = state.file_buffers[f_idx].index
+    let d_idx = state.file_buffers[f_idx].data_idx
+    let reg = state.file_buffers[f_idx].registered
+    state.file_buffers[f_idx].alive = false
+    let _ = state.file_buf_by_va.remove(va)
+    free_com_header(mut state, va)
+    if reg { bmap_on_buffer_released(mut state, m_idx, b_idx, d_idx) }
+    block_data_release(mut state, d_idx)
+    state.block_maps[m_idx].pin_count = sat_sub32(state.block_maps[m_idx].pin_count, 1u32)
+    drop_block_map_if_dead(mut state, m_idx)
+}
+
+priv fn dispatch_file_buffer(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            let matched = match urlmon_qi_common(state, a.rcx, a.rdx, a.r8, IID_IMFMEDIA_BUFFER, E_POINTER) {
+                .Ok(b) => b
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = pin_file_buffer(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !matched { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(next) = checked_add32(state.file_buffers[idx].refs, 1u32) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            state.file_buffers[idx].refs = next
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(idx) = pin_file_buffer(state, a.rcx) else { return 0u64 }
+            let r = sat_add32(state.file_buffers[idx].refs, 1u32)
+            state.file_buffers[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = pin_file_buffer(state, a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.file_buffers[idx].refs, 1u32)
+            state.file_buffers[idx].refs = r
+            if r == 0u32 && state.file_buffers[idx].pin_count == 0u32 {
+                release_file_buffer_raw(mut state, idx)
+            }
+            r.to_u64()
+        }
+        3u64 => { // Lock(ppbBuffer, pcbMaxLength, pcbCurrentLength)
+            let .Some(idx) = pin_file_buffer(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let ppb = a.rdx
+            let pmax = a.r8
+            let pcur = a.r9
+            if ppb == 0u64 || !writable_guest(state, ppb, 8u64) { return hresult_to_rax(E_POINTER) }
+            if pmax != 0u64 && !writable_guest(state, pmax, 4u64) { return hresult_to_rax(E_POINTER) }
+            if pcur != 0u64 && !writable_guest(state, pcur, 4u64) { return hresult_to_rax(E_POINTER) }
+            if (pmax != 0u64 && spans_overlap(ppb, 8u64, pmax, 4u64))
+                || (pcur != 0u64 && spans_overlap(ppb, 8u64, pcur, 4u64))
+                || (pmax != 0u64 && pcur != 0u64 && spans_overlap(pmax, 4u64, pcur, 4u64))
+            {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let d_idx = state.file_buffers[idx].data_idx
+            let len = state.block_datas[d_idx].len
+            let ptr = state.block_datas[d_idx].data_va
+            if pmax != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pmax, len) }
+            if pcur != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcur, len) }
+            port_guest_mem.GuestMemSys.wr_u64(ppb, ptr)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // Unlock
+            if pin_file_buffer(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(S_OK)
+        }
+        5u64 | 7u64 => { // GetCurrentLength / GetMaxLength
+            let .Some(idx) = pin_file_buffer(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let d_idx = state.file_buffers[idx].data_idx
+            hresult_to_rax(write_guest_u32(state, a.rdx, state.block_datas[d_idx].len))
+        }
+        6u64 => { // SetCurrentLength
+            if pin_file_buffer(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn bmap_load_block_for_async(mut state: MfBState, m_idx: u64, b_idx: u32, load_contents: bool) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.block_maps[m_idx].lifecycle != MAP_LIFE_OPEN { return .Err(MF_E_INVALIDREQUEST) }
+    if b_idx >= state.block_maps[m_idx].block_count { return .Err(MF_E_INVALIDINDEX) }
+    let bs = state.block_maps[m_idx].block_size
+    let bs64 = bs.to_u64()
+    if state.block_maps[m_idx].blocks.lookup(b_idx) is .Some(sl) {
+        if sl.loaded || !load_contents {
+            let va = match alloc_file_buffer(mut state, m_idx, b_idx, sl.data_idx, true) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+                data_idx: sl.data_idx
+                active_buffers: sl.active_buffers + 1u64
+                loaded: sl.loaded
+                dirty_gen: sl.dirty_gen
+                flushed_gen: sl.flushed_gen
+            })
+            return .Ok(va)
+        }
+    } else if !load_contents {
+        let (off, _) = match bmap_checked_range(bs, b_idx) {
+            .Ok(r) => r
+            .Err(hr) => return .Err(hr)
+        }
+        if state.block_maps[m_idx].blocks.len() >= MAX_MAPPED_BLOCKS
+            || sat_add64(state.block_maps[m_idx].mapped_bytes, bs64) > MAX_TOTAL_MAPPED_BYTES
+        {
+            return .Err(E_OUTOFMEMORY)
+        }
+        let d_idx = match block_data_alloc(mut state, bs) {
+            .Ok(d) => d
+            .Err(hr) => return .Err(hr)
+        }
+        let va = match alloc_file_buffer(mut state, m_idx, b_idx, d_idx, true) {
+            .Ok(p) => p
+            .Err(hr) => {
+                block_data_release(mut state, d_idx)
+                return .Err(hr)
+            }
+        }
+        let loaded = off >= state.block_maps[m_idx].physical_size
+        state.block_maps[m_idx].mapped_bytes += bs64
+        state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+            data_idx: d_idx
+            active_buffers: 1u64
+            loaded
+            dirty_gen: 0u64
+            flushed_gen: 0u64
+        })
+        return .Ok(va)
+    }
+
+    // Slow path: `load_contents == true` and not yet loaded
+    let (off, _) = match bmap_checked_range(bs, b_idx) {
+        .Ok(r) => r
+        .Err(hr) => return .Err(hr)
+    }
+    let need_read = off < state.block_maps[m_idx].physical_size
+    let has_disk = false
+    let disk_bytes: Vec<u8> = []
+    if need_read {
+        if !state.block_maps[m_idx].can_read { return .Err(hresult_from_win32(ERROR_ACCESS_DENIED)) }
+        let fh = state.block_maps[m_idx].file_handle
+        if fh == 0u64 { return .Err(MF_E_SHUTDOWN) }
+        match MfBHost.block_file_read_at(fh, off, bs64) {
+            .Ok(v) => {
+                disk_bytes = move v
+                has_disk = true
+            }
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if state.block_maps[m_idx].lifecycle != MAP_LIFE_OPEN { return .Err(MF_E_INVALIDREQUEST) }
+    if b_idx >= state.block_maps[m_idx].block_count { return .Err(MF_E_INVALIDINDEX) }
+    if state.block_maps[m_idx].blocks.lookup(b_idx) is .Some(sl) {
+        let va = match alloc_file_buffer(mut state, m_idx, b_idx, sl.data_idx, true) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        if !sl.loaded && has_disk {
+            block_data_load_from(state, sl.data_idx, disk_bytes.view_of())
+        }
+        state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+            data_idx: sl.data_idx
+            active_buffers: sl.active_buffers + 1u64
+            loaded: true
+            dirty_gen: sl.dirty_gen
+            flushed_gen: sl.flushed_gen
+        })
+        return .Ok(va)
+    }
+    if state.block_maps[m_idx].blocks.len() >= MAX_MAPPED_BLOCKS
+        || sat_add64(state.block_maps[m_idx].mapped_bytes, bs64) > MAX_TOTAL_MAPPED_BYTES
+    {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let d_idx = match block_data_alloc(mut state, bs) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    if has_disk { block_data_load_from(state, d_idx, disk_bytes.view_of()) }
+    let va = match alloc_file_buffer(mut state, m_idx, b_idx, d_idx, true) {
+        .Ok(p) => p
+        .Err(hr) => {
+            block_data_release(mut state, d_idx)
+            return .Err(hr)
+        }
+    }
+    state.block_maps[m_idx].mapped_bytes += bs64
+    state.block_maps[m_idx].blocks.insert(b_idx, BlockSlot {
+        data_idx: d_idx
+        active_buffers: 1u64
+        loaded: true
+        dirty_gen: 0u64
+        flushed_gen: 0u64
+    })
+    .Ok(va)
+}
+
+priv fn dispatch_get_block_job(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            let matched = match urlmon_qi_common(state, a.rcx, a.rdx, a.r8, IID_IMFASYNC_CALLBACK, E_POINTER) {
+                .Ok(b) => b
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = pin_get_block_job(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !matched { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(next) = checked_add32(state.get_block_jobs[idx].refs, 1u32) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            state.get_block_jobs[idx].refs = next
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(idx) = pin_get_block_job(state, a.rcx) else { return 0u64 }
+            let r = sat_add32(state.get_block_jobs[idx].refs, 1u32)
+            state.get_block_jobs[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = pin_get_block_job(state, a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.get_block_jobs[idx].refs, 1u32)
+            state.get_block_jobs[idx].refs = r
+            if r == 0u32 && state.get_block_jobs[idx].pin_count == 0u32 {
+                let va = state.get_block_jobs[idx].va
+                let m_idx = state.get_block_jobs[idx].map_idx
+                let cb = state.get_block_jobs[idx].callback_va
+                let st = state.get_block_jobs[idx].state_va
+                let had_p = state.get_block_jobs[idx].has_permit
+                state.get_block_jobs[idx].alive = false
+                let _ = state.get_block_job_by_va.remove(va)
+                free_com_header(mut state, va)
+                if had_p { state.pending_async_ops = sat_sub64(state.pending_async_ops, 1u64) }
+                if st != 0u64 { urlmon_safe_release_guest(mut state, st) }
+                if cb != 0u64 { urlmon_safe_release_guest(mut state, cb) }
+                state.block_maps[m_idx].pin_count = sat_sub32(state.block_maps[m_idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, m_idx)
+            }
+            r.to_u64()
+        }
+        3u64 => {
+            if pin_get_block_job(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        4u64 => {
+            let .Some(idx) = pin_get_block_job(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.get_block_jobs[idx].pin_count = sat_add32(state.get_block_jobs[idx].pin_count, 1u32)
+            let cb = state.get_block_jobs[idx].callback_va
+            let st = state.get_block_jobs[idx].state_va
+            let m_idx = state.get_block_jobs[idx].map_idx
+            let owner_id = state.get_block_jobs[idx].map_owner_id
+            let b_idx = state.get_block_jobs[idx].index
+            let load = state.get_block_jobs[idx].load_contents
+            let ret_hr = if validate_async_callback(state, cb, E_POINTER).is_err()
+                || (st != 0u64 && validate_unknown_slots(st).is_err())
+            {
+                E_POINTER
+            } else {
+                let (hr_val, buf_va) = match bmap_load_block_for_async(mut state, m_idx, b_idx, load) {
+                    .Ok(p) => (S_OK, p)
+                    .Err(hr) => (hr, 0u64)
+                }
+                let (ahr, ar) = MfBHost.mf_create_async_result(buf_va, cb, st)
+                if ahr < 0i32 || ar == 0u64 {
+                    if buf_va != 0u64 { com_call_release(mut state, buf_va) }
+                    if ahr < 0i32 { ahr } else { E_UNEXPECTED }
+                } else {
+                    let _ = com_call1(mut state, ar, 5u64, hr_val.cast_unsigned().to_u64())
+                    state.get_block_completions.insert(ar, GetBlockCompletion { owner_id, hr: hr_val, buf_va })
+                    let r = MfBHost.mf_invoke_callback(ar)
+                    com_call_release(mut state, ar)
+                    r
+                }
+            }
+            state.get_block_jobs[idx].pin_count = sat_sub32(state.get_block_jobs[idx].pin_count, 1u32)
+            if state.get_block_jobs[idx].refs == 0u32 && state.get_block_jobs[idx].pin_count == 0u32 {
+                let va = state.get_block_jobs[idx].va
+                let had_p = state.get_block_jobs[idx].has_permit
+                state.get_block_jobs[idx].alive = false
+                let _ = state.get_block_job_by_va.remove(va)
+                free_com_header(mut state, va)
+                if had_p { state.pending_async_ops = sat_sub64(state.pending_async_ops, 1u64) }
+                if st != 0u64 { urlmon_safe_release_guest(mut state, st) }
+                if cb != 0u64 { urlmon_safe_release_guest(mut state, cb) }
+                state.block_maps[m_idx].pin_count = sat_sub32(state.block_maps[m_idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, m_idx)
+            }
+            hresult_to_rax(ret_hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_flush_job(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            let matched = match urlmon_qi_common(state, a.rcx, a.rdx, a.r8, IID_IMFASYNC_CALLBACK, E_POINTER) {
+                .Ok(b) => b
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = pin_flush_job(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !matched { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(next) = checked_add32(state.flush_jobs[idx].refs, 1u32) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            state.flush_jobs[idx].refs = next
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(idx) = pin_flush_job(state, a.rcx) else { return 0u64 }
+            let r = sat_add32(state.flush_jobs[idx].refs, 1u32)
+            state.flush_jobs[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = pin_flush_job(state, a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.flush_jobs[idx].refs, 1u32)
+            state.flush_jobs[idx].refs = r
+            if r == 0u32 && state.flush_jobs[idx].pin_count == 0u32 {
+                let va = state.flush_jobs[idx].va
+                let m_idx = state.flush_jobs[idx].map_idx
+                let cb = state.flush_jobs[idx].callback_va
+                let st = state.flush_jobs[idx].state_va
+                let had_p = state.flush_jobs[idx].has_permit
+                state.flush_jobs[idx].alive = false
+                let _ = state.flush_job_by_va.remove(va)
+                free_com_header(mut state, va)
+                if had_p { state.pending_async_ops = sat_sub64(state.pending_async_ops, 1u64) }
+                if st != 0u64 { urlmon_safe_release_guest(mut state, st) }
+                if cb != 0u64 { urlmon_safe_release_guest(mut state, cb) }
+                state.block_maps[m_idx].pin_count = sat_sub32(state.block_maps[m_idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, m_idx)
+            }
+            r.to_u64()
+        }
+        3u64 => {
+            if pin_flush_job(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        4u64 => {
+            let .Some(idx) = pin_flush_job(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            state.flush_jobs[idx].pin_count = sat_add32(state.flush_jobs[idx].pin_count, 1u32)
+            let cb = state.flush_jobs[idx].callback_va
+            let st = state.flush_jobs[idx].state_va
+            let m_idx = state.flush_jobs[idx].map_idx
+            let owner_id = state.flush_jobs[idx].map_owner_id
+            let ret_hr = if validate_async_callback(state, cb, E_POINTER).is_err()
+                || (st != 0u64 && validate_unknown_slots(st).is_err())
+            {
+                E_POINTER
+            } else {
+                let fhr = bmap_flush_internal(mut state, m_idx, false)
+                let (ahr, ar) = MfBHost.mf_create_async_result(0u64, cb, st)
+                if ahr < 0i32 || ar == 0u64 {
+                    if ahr < 0i32 { ahr } else { E_UNEXPECTED }
+                } else {
+                    let _ = com_call1(mut state, ar, 5u64, fhr.cast_unsigned().to_u64())
+                    state.flush_completions.insert(ar, FlushCompletion { owner_id, hr: fhr })
+                    let r = MfBHost.mf_invoke_callback(ar)
+                    com_call_release(mut state, ar)
+                    r
+                }
+            }
+            state.flush_jobs[idx].pin_count = sat_sub32(state.flush_jobs[idx].pin_count, 1u32)
+            if state.flush_jobs[idx].refs == 0u32 && state.flush_jobs[idx].pin_count == 0u32 {
+                let va = state.flush_jobs[idx].va
+                let had_p = state.flush_jobs[idx].has_permit
+                state.flush_jobs[idx].alive = false
+                let _ = state.flush_job_by_va.remove(va)
+                free_com_header(mut state, va)
+                if had_p { state.pending_async_ops = sat_sub64(state.pending_async_ops, 1u64) }
+                if st != 0u64 { urlmon_safe_release_guest(mut state, st) }
+                if cb != 0u64 { urlmon_safe_release_guest(mut state, cb) }
+                state.block_maps[m_idx].pin_count = sat_sub32(state.block_maps[m_idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, m_idx)
+            }
+            hresult_to_rax(ret_hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+

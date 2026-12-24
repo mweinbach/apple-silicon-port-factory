@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/sample_copier.rs.
+// Synchronous, single-sample IMFTransform adapted from Wine 12.0-rc2
+// dlls/mf/copier.c. Copyright 2020 Nikolay Sivov for CodeWeavers.
+
+/// Synchronous, single-sample `IMFTransform` (`MFCreateSampleCopierMFT`).
+namespace win32_mf_b
+
+@derive(Copy, Eq)
+priv struct CopierFormat {
+    valid: bool
+    media_type_va: u64
+    subtype: port_bytes.Guid
+    frame_size: u64
+    size: u32
+}
+
+priv fn copier_format_none() -> CopierFormat {
+    CopierFormat { valid: false, media_type_va: 0u64, subtype: GUID_ZERO, frame_size: 0u64, size: 0u32 }
+}
+
+priv struct CopierEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    pin_count: u32
+    attrs_va: u64
+    input: CopierFormat
+    output: CopierFormat
+    sample_va: u64
+}
+
+priv fn copier_finalize_if_dead(mut state: MfBState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !state.copiers[idx].alive { return }
+    if state.copiers[idx].refs > 0u32 || state.copiers[idx].pin_count > 0u32 { return }
+    let va = state.copiers[idx].va
+    let attrs = state.copiers[idx].attrs_va
+    let in_mt = if state.copiers[idx].input.valid { state.copiers[idx].input.media_type_va } else { 0u64 }
+    let out_mt = if state.copiers[idx].output.valid { state.copiers[idx].output.media_type_va } else { 0u64 }
+    let samp = state.copiers[idx].sample_va
+    state.copiers[idx].alive = false
+    state.copiers[idx].attrs_va = 0u64
+    state.copiers[idx].input = copier_format_none()
+    state.copiers[idx].output = copier_format_none()
+    state.copiers[idx].sample_va = 0u64
+    let _ = state.copier_by_va.remove(va)
+    free_com_header(mut state, va)
+    com_call_release(mut state, samp)
+    com_call_release(mut state, out_mt)
+    com_call_release(mut state, in_mt)
+    com_call_release(mut state, attrs)
+}
+
+priv fn copier_return_type(
+    mut state: MfBState,
+    fmt: CopierFormat,
+    out_va: u64,
+    missing_hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if out_va == 0u64 || !writable_guest(state, out_va, 8u64) { return E_POINTER }
+    if !fmt.valid { return missing_hr }
+    let mt = match clone_media_type(mut state, fmt.media_type_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if write_guest_u64(state, out_va, mt) < 0i32 {
+        com_call_release(mut state, mt)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn copier_video_format(mut state: MfBState, mt_in: u64) -> Result<CopierFormat, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let mt = match clone_media_type(mut state, mt_in) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let major = match com_read_guid_slot(mut state, mt, 33u64) {
+        .Ok(g) => g
+        .Err(hr) => {
+            com_call_release(mut state, mt)
+            return .Err(hr)
+        }
+    }
+    if major == MF_MEDIA_TYPE_AUDIO {
+        com_call_release(mut state, mt)
+        return .Err(E_NOTIMPL)
+    }
+    if major != MF_MEDIA_TYPE_VIDEO {
+        com_call_release(mut state, mt)
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let subtype = match com_attr_get_guid(mut state, mt, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(hr) => {
+            com_call_release(mut state, mt)
+            return .Err(hr)
+        }
+    }
+    let frame_size = match com_attr_get_u64(mut state, mt, MF_MT_FRAME_SIZE) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_call_release(mut state, mt)
+            return .Err(hr)
+        }
+    }
+    let w = (frame_size >> 32u64).to_u32()
+    let h = low_u32(frame_size)
+    let (shr, size) = MfBHost.mf_calculate_image_size(subtype, w, h)
+    if shr < 0i32 {
+        com_call_release(mut state, mt)
+        return .Err(shr)
+    }
+    if size == 0u32 {
+        com_call_release(mut state, mt)
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    .Ok(CopierFormat { valid: true, media_type_va: mt, subtype, frame_size, size })
+}
+
+priv fn copier_set_type(
+    mut state: MfBState,
+    idx: u64,
+    is_input: bool,
+    id: u32,
+    mt_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if (flags & (0xFFFF_FFFFu32 ^ MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return E_INVALIDARG }
+    state.copiers[idx].pin_count += 1u32
+    let next = if mt_va == 0u64 {
+        copier_format_none()
+    } else {
+        match copier_video_format(mut state, mt_va) {
+            .Ok(f) => f
+            .Err(hr) => {
+                state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+                copier_finalize_if_dead(mut state, idx)
+                return hr
+            }
+        }
+    }
+    if !is_input && state.copiers[idx].input.valid && next.valid {
+        let src = state.copiers[idx].input
+        if src.subtype != next.subtype || src.frame_size != next.frame_size {
+            if next.valid { com_call_release(mut state, next.media_type_va) }
+            state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+            copier_finalize_if_dead(mut state, idx)
+            return MF_E_INVALIDMEDIATYPE
+        }
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0u32 {
+        if next.valid { com_call_release(mut state, next.media_type_va) }
+        state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+        copier_finalize_if_dead(mut state, idx)
+        return S_OK
+    }
+    if state.copiers[idx].sample_va != 0u64 && (is_input || state.copiers[idx].output.valid) {
+        if next.valid { com_call_release(mut state, next.media_type_va) }
+        state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+        copier_finalize_if_dead(mut state, idx)
+        return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING
+    }
+    let old_in: u64 = 0u64
+    let old_out: u64 = 0u64
+    if is_input {
+        if state.copiers[idx].input.valid { old_in = state.copiers[idx].input.media_type_va }
+        if state.copiers[idx].output.valid { old_out = state.copiers[idx].output.media_type_va }
+        state.copiers[idx].input = next
+        state.copiers[idx].output = copier_format_none()
+    } else {
+        if state.copiers[idx].output.valid { old_out = state.copiers[idx].output.media_type_va }
+        state.copiers[idx].output = next
+    }
+    com_call_release(mut state, old_in)
+    com_call_release(mut state, old_out)
+    state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+    copier_finalize_if_dead(mut state, idx)
+    S_OK
+}
+
+priv fn copier_copy_sample(mut state: MfBState, src: u64, dst: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let source_buf = match com_read_ptr_slot(mut state, src, 41u64) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 {
+        com_call_release(mut state, source_buf)
+        return E_OUTOFMEMORY
+    }
+    let ghr = com_call2(mut state, dst, 40u64, 0u64, sc)
+    let target_buf = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if ghr < 0i32 || target_buf == 0u64 {
+        com_call_release(mut state, source_buf)
+        return if ghr < 0i32 { ghr } else { E_UNEXPECTED }
+    }
+    if source_buf != target_buf {
+        if com_call1(mut state, src, 46u64, target_buf) < 0i32 {
+            com_call_release(mut state, target_buf)
+            com_call_release(mut state, source_buf)
+            return MF_E_UNEXPECTED
+        }
+    }
+    com_call_release(mut state, target_buf)
+    com_call_release(mut state, source_buf)
+    if src == dst { return S_OK }
+    let chr = com_call1(mut state, src, 32u64, dst)
+    if chr < 0i32 { return chr }
+
+    // Copy sample time (35/36)
+    match com_read_u64_slot(mut state, src, 35u64) {
+        .Ok(ts) => {
+            let shr = com_call1(mut state, dst, 36u64, ts)
+            if shr < 0i32 { return shr }
+        }
+        .Err(hr) => if hr != MF_E_NO_SAMPLE_TIMESTAMP { return hr }
+    }
+    // Copy sample duration (37/38)
+    match com_read_u64_slot(mut state, src, 37u64) {
+        .Ok(dur) => {
+            let shr = com_call1(mut state, dst, 38u64, dur)
+            if shr < 0i32 { return shr }
+        }
+        .Err(hr) => if hr != MF_E_NO_SAMPLE_DURATION { return hr }
+    }
+    // Copy sample flags (33/34)
+    let flags = match com_read_u32_slot(mut state, src, 33u64) {
+        .Ok(f) => f
+        .Err(hr) => return hr
+    }
+    com_call1(mut state, dst, 34u64, flags.to_u64())
+}
+
+priv fn dispatch_copier(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.copier_by_va.lookup(a.rcx) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.copiers[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => {
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFTRANSFORM {
+                state.copiers[idx].refs = sat_add32(state.copiers[idx].refs, 1u32)
+                return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+            }
+            hresult_to_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let r = sat_add32(state.copiers[idx].refs, 1u32)
+            state.copiers[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.copiers[idx].refs, 1u32)
+            state.copiers[idx].refs = r
+            copier_finalize_if_dead(mut state, idx)
+            r.to_u64()
+        }
+        3u64 => { // GetStreamLimits
+            let p0 = a.rdx
+            let p1 = a.r8
+            let p2 = a.r9
+            let p3 = a.arg(4u64)
+            if p0 == 0u64 || p1 == 0u64 || p2 == 0u64 || p3 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if write_guest_u32(state, p0, 1u32) < 0i32
+                || write_guest_u32(state, p1, 1u32) < 0i32
+                || write_guest_u32(state, p2, 1u32) < 0i32
+                || write_guest_u32(state, p3, 1u32) < 0i32
+            {
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // GetStreamCount
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if write_guest_u32(state, a.rdx, 1u32) < 0i32 || write_guest_u32(state, a.r8, 1u32) < 0i32 {
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        5u64 | 9u64 | 10u64 | 11u64 | 12u64 | 21u64 | 22u64 => hresult_to_rax(E_NOTIMPL)
+        6u64 => { // GetInputStreamInfo (24 bytes)
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable_guest(state, a.r8, 24u64) { return hresult_to_rax(E_POINTER) }
+            let sz = if state.copiers[idx].input.valid { state.copiers[idx].input.size } else { 0u32 }
+            let _ = guest_zero(a.r8, 24u64)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 12u64, sz)
+            hresult_to_rax(S_OK)
+        }
+        7u64 => { // GetOutputStreamInfo (12 bytes)
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable_guest(state, a.r8, 12u64) { return hresult_to_rax(E_POINTER) }
+            let sz = if state.copiers[idx].output.valid {
+                state.copiers[idx].output.size
+            } else if state.copiers[idx].input.valid {
+                state.copiers[idx].input.size
+            } else {
+                0u32
+            }
+            port_guest_mem.GuestMemSys.wr_u32(a.r8, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 4u64, sz)
+            port_guest_mem.GuestMemSys.wr_u32(a.r8 + 8u64, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // GetAttributes
+            if a.rdx == 0u64 || !writable_guest(state, a.rdx, 8u64) { return hresult_to_rax(E_POINTER) }
+            let attrs = state.copiers[idx].attrs_va
+            let _ = com_call_add_ref(mut state, attrs)
+            if write_guest_u64(state, a.rdx, attrs) < 0i32 {
+                com_call_release(mut state, attrs)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        13u64 => { // GetInputAvailableType
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let type_idx = low_u32(a.r8)
+            let major = if type_idx == 0u32 {
+                MF_MEDIA_TYPE_VIDEO
+            } else if type_idx == 1u32 {
+                MF_MEDIA_TYPE_AUDIO
+            } else {
+                return hresult_to_rax(MF_E_NO_MORE_TYPES)
+            }
+            if a.r9 == 0u64 || !writable_guest(state, a.r9, 8u64) { return hresult_to_rax(E_POINTER) }
+            let (mhr, mt) = MfBHost.mf_create_media_type()
+            if mhr < 0i32 { return hresult_to_rax(mhr) }
+            if mt == 0u64 { return hresult_to_rax(E_UNEXPECTED) }
+            let shr = com_attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, major)
+            if shr < 0i32 {
+                com_call_release(mut state, mt)
+                return hresult_to_rax(shr)
+            }
+            if write_guest_u64(state, a.r9, mt) < 0i32 {
+                com_call_release(mut state, mt)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        14u64 => { // GetOutputAvailableType
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if low_u32(a.r8) != 0u32 { return hresult_to_rax(MF_E_NO_MORE_TYPES) }
+            let fmt = if state.copiers[idx].input.valid { state.copiers[idx].input } else { state.copiers[idx].output }
+            hresult_to_rax(copier_return_type(mut state, fmt, a.r9, MF_E_NO_MORE_TYPES))
+        }
+        15u64 => hresult_to_rax(copier_set_type(mut state, idx, true, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        16u64 => hresult_to_rax(copier_set_type(mut state, idx, false, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        17u64 => { // GetInputCurrentType
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            hresult_to_rax(copier_return_type(mut state, state.copiers[idx].input, a.r8, MF_E_TRANSFORM_TYPE_NOT_SET))
+        }
+        18u64 => { // GetOutputCurrentType
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            hresult_to_rax(copier_return_type(mut state, state.copiers[idx].output, a.r8, MF_E_TRANSFORM_TYPE_NOT_SET))
+        }
+        19u64 => { // GetInputStatus
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !state.copiers[idx].input.valid { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let fl = if state.copiers[idx].sample_va == 0u64 { 1u32 } else { 0u32 }
+            hresult_to_rax(write_guest_u32(state, a.r8, fl))
+        }
+        20u64 => { // GetOutputStatus
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !state.copiers[idx].output.valid { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let fl = if state.copiers[idx].sample_va != 0u64 { 1u32 } else { 0u32 }
+            hresult_to_rax(write_guest_u32(state, a.rdx, fl))
+        }
+        23u64 => { // ProcessMessage
+            let msg = low_u32(a.rdx)
+            if msg == MFT_MESSAGE_COMMAND_FLUSH {
+                let pending = state.copiers[idx].sample_va
+                state.copiers[idx].sample_va = 0u64
+                state.copiers[idx].pin_count += 1u32
+                com_call_release(mut state, pending)
+                state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+                copier_finalize_if_dead(mut state, idx)
+                hresult_to_rax(S_OK)
+            } else if msg == MFT_MESSAGE_COMMAND_DRAIN
+                || (msg >= 0x1000_0000u32 && msg <= 0x1000_0005u32)
+            {
+                hresult_to_rax(S_OK)
+            } else {
+                hresult_to_rax(E_NOTIMPL)
+            }
+        }
+        24u64 => { // ProcessInput(dwInputStreamID, pSample, dwFlags)
+            if low_u32(a.rdx) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if low_u32(a.r9) != 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !state.copiers[idx].input.valid { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if state.copiers[idx].sample_va != 0u64 { return hresult_to_rax(MF_E_NOTACCEPTING) }
+            let _ = com_call_add_ref(mut state, a.r8)
+            state.copiers[idx].sample_va = a.r8
+            hresult_to_rax(S_OK)
+        }
+        25u64 => { // ProcessOutput(dwFlags, cOutputBufferCount, pOutputSamples, pdwStatus)
+            let flags = low_u32(a.rdx)
+            let count = low_u32(a.r8)
+            let bufs_va = a.r9
+            let status_va = a.arg(4u64)
+            if count != 1u32 || flags != 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            if bufs_va == 0u64 || status_va == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !writable_guest(state, bufs_va, 32u64) || !writable_guest(state, status_va, 4u64) {
+                return hresult_to_rax(E_POINTER)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(status_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(bufs_va + 16u64, 0u32) // dwStatus
+            port_guest_mem.GuestMemSys.wr_u64(bufs_va + 24u64, 0u64) // pEvents
+            let dest = port_guest_mem.GuestMemSys.rd_u64(bufs_va + 8u64) // pSample
+            if !state.copiers[idx].output.valid { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let samp = state.copiers[idx].sample_va
+            if dest == 0u64 && samp != 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            state.copiers[idx].sample_va = 0u64
+            if samp == 0u64 { return hresult_to_rax(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            state.copiers[idx].pin_count += 1u32
+            let chr = copier_copy_sample(mut state, samp, dest)
+            com_call_release(mut state, samp)
+            state.copiers[idx].pin_count = sat_sub32(state.copiers[idx].pin_count, 1u32)
+            copier_finalize_if_dead(mut state, idx)
+            hresult_to_rax(if chr < 0i32 { chr } else { S_OK })
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreateSampleCopierMFT(ppCopierMFT)`.
+pub fn mf_create_sample_copier_mft(
+    mut state: MfBState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    if !write_null_out(state, out_va) { return E_POINTER }
+    let (ahr, attrs) = MfBHost.mf_create_attributes(1u32)
+    if ahr < 0i32 { return ahr }
+    if attrs == 0u64 { return E_UNEXPECTED }
+    let shr = com_attr_set_u32(mut state, attrs, MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE, 1u32)
+    if shr < 0i32 {
+        com_call_release(mut state, attrs)
+        return shr
+    }
+    if !ensure_vtables(mut state) {
+        com_call_release(mut state, attrs)
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 1] = [state.vtables.copier]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 {
+        com_call_release(mut state, attrs)
+        return E_OUTOFMEMORY
+    }
+    let idx = state.copiers.len()
+    state.copiers.push(CopierEntry {
+        alive: true
+        va
+        refs: 1u32
+        pin_count: 0u32
+        attrs_va: attrs
+        input: copier_format_none()
+        output: copier_format_none()
+        sample_va: 0u64
+    })
+    state.copier_by_va.insert(va, idx)
+    if write_guest_u64(state, out_va, va) < 0i32 {
+        com_call_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}

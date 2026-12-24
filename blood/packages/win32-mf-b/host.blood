@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{aggregate,audio_renderer,plugin124,
+// pmp,proxy,quality,sample_copier,sample_grabber,session,url196}.rs.
+// Copyright (C) 1993-2026 the Wine project authors; Nikolay Sivov (2017, 2019,
+// 2020, 2022, for CodeWeavers).
+
+/// Decoupled fail-closed host service contract (`MfBHost`, default
+/// `MfBHost.Unavailable`) bridging `win32_mf_b` to `port-runner`, `win32_mf`
+/// (`mfplat`), sibling `mf` slices (`mf182`, `source_resolver`), `ole32`,
+/// `urlmon`, WASAPI (`mmdevapi`/`audioclient`), `kernel32` guest VFS file I/O,
+/// and guest Win64 callback invocation.
+namespace win32_mf_b
+
+/// Distinguishes a host-handled pointer allocation (`0` = OOM) from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Handled(i32)
+    Unavailable
+}
+
+/// Audio render endpoint mix format selected by `MfBHost.audio_select_endpoint`.
+@derive(Eq, Show)
+pub struct AudioEndpointInfo {
+    pub endpoint_id: str
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub block_align: u16
+    pub extensible_wf_bytes: Vec<u8>
+}
+
+/// Open shared-mode WASAPI render client returned by `MfBHost.audio_client_open`.
+/// `volume_va`, `channels_va`, and `policy_va` are guest COM interface pointers
+/// for `ISimpleAudioVolume`, `IAudioStreamVolume`, and `IAudioSessionControl`.
+@derive(Copy, Default, Eq, Show)
+pub struct AudioClientInfo {
+    pub handle: u64 = 0u64
+    pub capacity_frames: u32 = 0u32
+    pub clock_frequency: u64 = 0u64
+    pub volume_va: u64 = 0u64
+    pub channels_va: u64 = 0u64
+    pub policy_va: u64 = 0u64
+}
+
+/// Open local disk backing file returned by `MfBHost.block_file_open`.
+@derive(Eq, Show)
+pub struct BlockFileInfo {
+    pub handle: u64
+    pub win_path: str
+    pub file_size: u64
+    pub bytes_per_sector: u32
+    pub granted_access: u32
+}
+
+/// Work-ready notification tag emitted when an owned state machine has queued work.
+@derive(Copy, Eq, Show)
+pub enum WorkKind {
+    SessionPump
+    SampleGrabber
+    AudioRenderer
+}
+
+/// Host hook service for `win32_mf_b`. Defaults to `MfBHost.Unavailable`.
+pub service MfBHost default MfBHost.Unavailable {
+    // Memory probing, heap & guest Win64 callback dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm1_lo: u64, xmm2_lo: u64) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn span_generation(addr: u64, len: u64) -> u64
+
+    // Monotonic system time (100ns ticks); `.None` falls back to `cntvct`/`cntfrq`.
+    fn system_time_100ns() -> Option<i64>
+    fn notify_work_ready(kind: WorkKind, owner_id: u64)
+
+    // `ole32` COM & PROPVARIANT interop
+    fn co_create_instance(clsid: port_bytes.Guid, clsctx: u32, riid: port_bytes.Guid) -> (i32, u64)
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> HostHrResult
+    fn prop_variant_clear(pv_va: u64) -> HostHrResult
+
+    // `mfplat` / `win32_mf` object factories & async work queues
+    fn mf_create_event_queue() -> (i32, u64)
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64)
+    fn mf_create_media_type() -> (i32, u64)
+    fn mf_create_media_event(met: u32, ext: port_bytes.Guid, hr_status: i32, pv_va: u64) -> (i32, u64)
+    fn mf_create_presentation_descriptor(sd_vas: [u64]) -> (i32, u64)
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64)
+    fn mf_is_live_native_async_result(ptr_va: u64) -> bool
+    fn mf_invoke_callback(ar_va: u64) -> i32
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32)
+    fn mf_init_media_type_from_wave_format_ex(mt_va: u64, wf_bytes: [u8]) -> i32
+    fn mf_create_path_from_url(url: str) -> Result<str, i32>
+    fn mf_begin_create_file(
+        access_mode: u32,
+        open_mode: u32,
+        flags: u32,
+        path: str,
+        cb_va: u64,
+        state_va: u64,
+        want_cookie: bool,
+    ) -> (i32, u64)
+    fn mf_end_create_file(result_va: u64) -> (i32, u64)
+    fn mf_cancel_create_file(cookie_va: u64) -> i32
+    fn mf_create_byte_stream_on_stream(istream_va: u64) -> (i32, u64)
+    fn mf_create_source_resolver() -> (i32, u64)
+
+    // Sibling `mf182` session multiple-service-provider collection
+    fn collect_session_service_providers(
+        pmp_server_va: u64,
+        providers: [u64],
+        service: port_bytes.Guid,
+        iid: port_bytes.Guid,
+        out_va: u64,
+    ) -> i32
+
+    // `urlmon` blocking local stream open
+    fn url_open_blocking_stream(canonical_url: str) -> (i32, u64)
+
+    // `kernel32` guest VFS path resolution & block-map backing file I/O
+    fn get_full_path_name(raw_name: str) -> Result<str, u32>
+    fn resolve_guest_local_vfs(candidate: str) -> Result<str, u32>
+    fn is_dos_device_name(normalized_path: str) -> bool
+    fn block_file_open(
+        resolved_path: str,
+        desired_access: u32,
+        share_mode: u32,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+    ) -> Result<BlockFileInfo, i32>
+    fn block_file_read_at(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, i32>
+    fn block_file_write_at(handle: u64, offset: u64, data: [u8]) -> i32
+    fn block_file_size(handle: u64) -> Result<u64, i32>
+    fn block_file_set_len(handle: u64, new_len: u64) -> i32
+    fn block_file_flush(handle: u64) -> i32
+    fn block_file_close(handle: u64)
+
+    // WASAPI render endpoint & client bridge (`mmdevapi` / `audioclient`)
+    fn audio_select_endpoint(requested_id: Option<str>) -> Result<AudioEndpointInfo, i32>
+    fn audio_client_open(
+        endpoint_id: str,
+        stream_flags: u32,
+        has_category: bool,
+        category: u32,
+        has_session: bool,
+        session_id: port_bytes.Guid,
+        extensible_wf_bytes: [u8],
+    ) -> Result<AudioClientInfo, i32>
+    fn audio_client_start(handle: u64) -> i32
+    fn audio_client_stop(handle: u64, reset: bool) -> i32
+    fn audio_client_position(handle: u64) -> Result<(u64, i64), i32>
+    fn audio_client_padding(handle: u64) -> Result<u32, i32>
+    fn audio_client_submit_f32(handle: u64, data: [u8]) -> i32
+    fn audio_client_close(handle: u64)
+}
+
+/// Fail-closed default `MfBHost` layer when no external host is wired.
+pub layer MfBHost.Unavailable: MfBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest_xmm(_fn_va: u64, _args: [u64], _xmm1_lo: u64, _xmm2_lo: u64) -> Option<u64> {
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+
+    fn system_time_100ns() -> Option<i64> { .None }
+    fn notify_work_ready(_kind: WorkKind, _owner_id: u64) {}
+
+    fn co_create_instance(_clsid: port_bytes.Guid, _clsctx: u32, _riid: port_bytes.Guid) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> HostHrResult { .Unavailable }
+    fn prop_variant_clear(_pv_va: u64) -> HostHrResult { .Unavailable }
+
+    fn mf_create_event_queue() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_attributes(_initial_size: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_type() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_event(_met: u32, _ext: port_bytes.Guid, _hr_status: i32, _pv_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_create_presentation_descriptor(_sd_vas: [u64]) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_is_live_native_async_result(_ptr_va: u64) -> bool { false }
+    fn mf_invoke_callback(_ar_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_put_work_item(_queue_id: u32, _cb_va: u64, _state_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_calculate_image_size(_subtype: port_bytes.Guid, _width: u32, _height: u32) -> (i32, u32) {
+        (E_NOTIMPL, 0u32)
+    }
+    fn mf_init_media_type_from_wave_format_ex(_mt_va: u64, _wf_bytes: [u8]) -> i32 { E_NOTIMPL }
+    fn mf_create_path_from_url(_url: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn mf_begin_create_file(
+        _access_mode: u32,
+        _open_mode: u32,
+        _flags: u32,
+        _path: str,
+        _cb_va: u64,
+        _state_va: u64,
+        _want_cookie: bool,
+    ) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_end_create_file(_result_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_cancel_create_file(_cookie_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_byte_stream_on_stream(_istream_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_source_resolver() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn collect_session_service_providers(
+        _pmp_server_va: u64,
+        _providers: [u64],
+        _service: port_bytes.Guid,
+        _iid: port_bytes.Guid,
+        _out_va: u64,
+    ) -> i32 {
+        E_NOTIMPL
+    }
+
+    fn url_open_blocking_stream(_canonical_url: str) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn get_full_path_name(_raw_name: str) -> Result<str, u32> { .Err(ERROR_PATH_NOT_FOUND) }
+    fn resolve_guest_local_vfs(_candidate: str) -> Result<str, u32> { .Err(ERROR_PATH_NOT_FOUND) }
+    fn is_dos_device_name(_normalized_path: str) -> bool { false }
+    fn block_file_open(
+        _resolved_path: str,
+        _desired_access: u32,
+        _share_mode: u32,
+        _creation_disposition: u32,
+        _flags_and_attributes: u32,
+    ) -> Result<BlockFileInfo, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn block_file_read_at(_handle: u64, _offset: u64, _len: u64) -> Result<Vec<u8>, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn block_file_write_at(_handle: u64, _offset: u64, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn block_file_size(_handle: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn block_file_set_len(_handle: u64, _new_len: u64) -> i32 { E_NOTIMPL }
+    fn block_file_flush(_handle: u64) -> i32 { E_NOTIMPL }
+    fn block_file_close(_handle: u64) {}
+
+    fn audio_select_endpoint(_requested_id: Option<str>) -> Result<AudioEndpointInfo, i32> {
+        .Err(MF_E_NO_AUDIO_PLAYBACK_DEVICE)
+    }
+    fn audio_client_open(
+        _endpoint_id: str,
+        _stream_flags: u32,
+        _has_category: bool,
+        _category: u32,
+        _has_session: bool,
+        _session_id: port_bytes.Guid,
+        _extensible_wf_bytes: [u8],
+    ) -> Result<AudioClientInfo, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn audio_client_start(_handle: u64) -> i32 { E_NOTIMPL }
+    fn audio_client_stop(_handle: u64, _reset: bool) -> i32 { E_NOTIMPL }
+    fn audio_client_position(_handle: u64) -> Result<(u64, i64), i32> { .Err(E_NOTIMPL) }
+    fn audio_client_padding(_handle: u64) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+    fn audio_client_submit_f32(_handle: u64, _data: [u8]) -> i32 { E_NOTIMPL }
+    fn audio_client_close(_handle: u64) {}
+}

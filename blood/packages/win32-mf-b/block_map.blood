@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/plugin124.rs (`IMFBlockMap`,
+// `MFCreateFileBlockMap`, and internal `cache440` bridge helpers).
+// Copyright (C) 1993-2026 the Wine project authors; Nikolay Sivov (2022, for
+// CodeWeavers).
+
+/// `IMFBlockMap` (14 COM vtable slots), `MFCreateFileBlockMap`, and internal
+/// bridge helpers (`local_block_map_id`, `block_map_*`) for sibling `cache440`.
+namespace win32_mf_b
+
+priv fn dispatch_block_map(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            let matched = match urlmon_qi_common(state, a.rcx, a.rdx, a.r8, IID_IMFBLOCK_MAP, E_POINTER) {
+                .Ok(b) => b
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !matched { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(next) = checked_add32(state.block_maps[idx].refs, 1u32) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if !writable_guest(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            state.block_maps[idx].refs = next
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return 0u64 }
+            let r = sat_add32(state.block_maps[idx].refs, 1u32)
+            state.block_maps[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return 0u64 }
+            let r = sat_sub32(state.block_maps[idx].refs, 1u32)
+            state.block_maps[idx].refs = r
+            if r == 0u32 { drop_block_map_if_dead(mut state, idx) }
+            r.to_u64()
+        }
+        3u64 => { // GetBlockCount
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, state.block_maps[idx].block_count))
+        }
+        4u64 => { // GetBlockSize
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(write_guest_u32(state, a.rdx, state.block_maps[idx].block_size))
+        }
+        5u64 => { // CreateBlock(pdwBlockIndex, ppBuffer)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let p_idx = a.rdx
+            let pp_buf = a.r8
+            let want_buf = pp_buf != 0u64
+            if want_buf && !writable_guest(state, pp_buf, 8u64) { return hresult_to_rax(E_POINTER) }
+            if p_idx == 0u64 || !writable_guest(state, p_idx, 4u64) {
+                if want_buf { port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64) }
+                return hresult_to_rax(E_POINTER)
+            }
+            if want_buf && spans_overlap(p_idx, 4u64, pp_buf, 8u64) { return hresult_to_rax(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u32(p_idx, 0u32)
+            if want_buf { port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if !state.block_maps[idx].can_write {
+                return hresult_to_rax(hresult_from_win32(ERROR_ACCESS_DENIED))
+            }
+            let next_i = state.block_maps[idx].block_count
+            let .Some(new_cnt) = checked_add32(next_i, 1u32) else { return hresult_to_rax(E_OUTOFMEMORY) }
+            let bs = state.block_maps[idx].block_size
+            let bs64 = bs.to_u64()
+            let .Some(new_bytes) = checked_mul64(new_cnt.to_u64(), bs64) else {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            if new_bytes > MAX_FILE_BYTES { return hresult_to_rax(E_OUTOFMEMORY) }
+            if want_buf {
+                if state.block_maps[idx].blocks.len() >= MAX_MAPPED_BLOCKS
+                    || sat_add64(state.block_maps[idx].mapped_bytes, bs64) > MAX_TOTAL_MAPPED_BYTES
+                {
+                    return hresult_to_rax(E_OUTOFMEMORY)
+                }
+                let d_idx = match block_data_alloc(mut state, bs) {
+                    .Ok(d) => d
+                    .Err(hr) => return hresult_to_rax(hr)
+                }
+                let bva = match alloc_file_buffer(mut state, idx, next_i, d_idx, true) {
+                    .Ok(p) => p
+                    .Err(hr) => {
+                        block_data_release(mut state, d_idx)
+                        return hresult_to_rax(hr)
+                    }
+                }
+                state.block_maps[idx].mapped_bytes += bs64
+                state.block_maps[idx].blocks.insert(next_i, BlockSlot {
+                    data_idx: d_idx
+                    active_buffers: 1u64
+                    loaded: true
+                    dirty_gen: 0u64
+                    flushed_gen: 0u64
+                })
+                state.block_maps[idx].block_count = new_cnt
+                port_guest_mem.GuestMemSys.wr_u32(p_idx, next_i)
+                port_guest_mem.GuestMemSys.wr_u64(pp_buf, bva)
+            } else {
+                state.block_maps[idx].block_count = new_cnt
+                port_guest_mem.GuestMemSys.wr_u32(p_idx, next_i)
+            }
+            hresult_to_rax(S_OK)
+        }
+        6u64 => { // TrimEndingBlocks(cBlocksToTrim)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if !state.block_maps[idx].can_write {
+                return hresult_to_rax(hresult_from_win32(ERROR_ACCESS_DENIED))
+            }
+            let trim = low_u32(a.rdx)
+            if trim > state.block_maps[idx].block_count { return hresult_to_rax(MF_E_INVALIDINDEX) }
+            if trim == 0u32 { return hresult_to_rax(S_OK) }
+            let target = state.block_maps[idx].block_count - trim
+            for k in state.block_maps[idx].blocks.keys_view() {
+                if k >= target {
+                    if state.block_maps[idx].blocks.lookup(k) is .Some(sl) {
+                        if sl.active_buffers > 0u64 { return hresult_to_rax(E_UNEXPECTED) }
+                    }
+                }
+            }
+            let bs64 = state.block_maps[idx].block_size.to_u64()
+            let .Some(new_bytes) = checked_mul64(target.to_u64(), bs64) else {
+                return hresult_to_rax(E_UNEXPECTED)
+            }
+            let fh = state.block_maps[idx].file_handle
+            if fh == 0u64 { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let cur_len = match MfBHost.block_file_size(fh) {
+                .Ok(l) => l
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            if cur_len > new_bytes {
+                let shr = MfBHost.block_file_set_len(fh, new_bytes)
+                if shr < 0i32 { return hresult_to_rax(shr) }
+            }
+            let drop_k: Vec<u32> = []
+            for k in state.block_maps[idx].blocks.keys_view() {
+                if k >= target { drop_k.push(k) }
+            }
+            for k in drop_k {
+                if state.block_maps[idx].blocks.remove(k) is .Some(sl) {
+                    state.block_maps[idx].mapped_bytes = sat_sub64(state.block_maps[idx].mapped_bytes, bs64)
+                    block_data_release(mut state, sl.data_idx)
+                }
+            }
+            state.block_maps[idx].block_count = target
+            if new_bytes < state.block_maps[idx].physical_size {
+                state.block_maps[idx].physical_size = new_bytes
+            }
+            hresult_to_rax(S_OK)
+        }
+        7u64 => { // CommitBlock(pBuffer)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if !state.block_maps[idx].can_write {
+                return hresult_to_rax(hresult_from_win32(ERROR_ACCESS_DENIED))
+            }
+            let .Some(f_idx) = pin_file_buffer(state, a.rdx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.file_buffers[f_idx].map_owner_id != state.block_maps[idx].owner_id {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let b_idx = state.file_buffers[f_idx].index
+            if b_idx >= state.block_maps[idx].block_count { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.block_maps[idx].blocks.lookup(b_idx) else {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if sl.data_idx != state.file_buffers[f_idx].data_idx { return hresult_to_rax(E_INVALIDARG) }
+            state.block_maps[idx].blocks.insert(b_idx, BlockSlot {
+                data_idx: sl.data_idx
+                active_buffers: sl.active_buffers
+                loaded: true
+                dirty_gen: sat_add64(sl.dirty_gen, 1u64)
+                flushed_gen: sl.flushed_gen
+            })
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // GetBlock(dwBlockIndex, dwFlags, ppBuffer)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !write_null_out(state, a.r9) { return hresult_to_rax(E_POINTER) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let b_idx = low_u32(a.rdx)
+            let cache_only = (low_u32(a.r8) & 1u32) != 0u32
+            if b_idx >= state.block_maps[idx].block_count { return hresult_to_rax(MF_E_INVALIDINDEX) }
+            if cache_only {
+                let .Some(sl) = state.block_maps[idx].blocks.lookup(b_idx) else {
+                    return hresult_to_rax(MF_E_INVALIDREQUEST)
+                }
+                if !sl.loaded { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            }
+            match bmap_load_block_for_async(mut state, idx, b_idx, false) {
+                .Ok(bva) => {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r9, bva)
+                    hresult_to_rax(S_OK)
+                }
+                .Err(hr) => hresult_to_rax(hr)
+            }
+        }
+        9u64 => { // BeginGetBlock(dwBlockIndex, dwFlags, pCallback, punkState)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let b_idx = low_u32(a.rdx)
+            let load = (low_u32(a.r8) & 1u32) != 0u32
+            let cb_va = a.r9
+            let st_va = a.arg(4u64)
+            if validate_async_callback(state, cb_va, E_INVALIDARG) is .Err(hr) { return hresult_to_rax(hr) }
+            if validate_optional_unknown(st_va) is .Err(hr) { return hresult_to_rax(hr) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if b_idx >= state.block_maps[idx].block_count { return hresult_to_rax(MF_E_INVALIDINDEX) }
+            if state.pending_async_ops >= MAX_PENDING_ASYNC_OPS
+                || state.get_block_job_by_va.len() >= MAX_LIVE_BLOCK_JOBS
+            {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            let owner_id = state.block_maps[idx].owner_id
+            state.block_maps[idx].pin_count = sat_add32(state.block_maps[idx].pin_count, 1u32)
+            let ret_cb = match urlmon_retain_callback(mut state, cb_va, E_INVALIDARG) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                    drop_block_map_if_dead(mut state, idx)
+                    return hresult_to_rax(hr)
+                }
+            }
+            let ret_st: u64 = 0u64
+            if st_va != 0u64 {
+                match urlmon_retain_unknown(mut state, st_va) {
+                    .Ok(p) => ret_st = p
+                    .Err(hr) => {
+                        urlmon_safe_release_guest(mut state, ret_cb)
+                        state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                        drop_block_map_if_dead(mut state, idx)
+                        return hresult_to_rax(hr)
+                    }
+                }
+            }
+            let ok_live = state.block_maps[idx].alive && state.block_maps[idx].owner_id == owner_id
+                && header_vtbl_intact(a.rcx, state.vtables.block_map)
+            if !ok_live || state.block_maps[idx].lifecycle != MAP_LIFE_OPEN
+                || b_idx >= state.block_maps[idx].block_count
+            {
+                if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+                urlmon_safe_release_guest(mut state, ret_cb)
+                state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, idx)
+                let hr = if !ok_live { E_INVALIDARG } else if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { MF_E_INVALIDREQUEST } else { MF_E_INVALIDINDEX }
+                return hresult_to_rax(hr)
+            }
+            let jv: [u64; 1] = [state.vtables.get_block_job]
+            let jva = alloc_com_header(mut state, jv)
+            if jva == 0u64 {
+                if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+                urlmon_safe_release_guest(mut state, ret_cb)
+                state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, idx)
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            state.pending_async_ops += 1u64
+            let j_idx = state.get_block_jobs.len()
+            state.get_block_jobs.push(GetBlockJobEntry {
+                alive: true
+                va: jva
+                refs: 1u32
+                pin_count: 0u32
+                map_idx: idx
+                map_owner_id: owner_id
+                index: b_idx
+                load_contents: load
+                callback_va: ret_cb
+                state_va: ret_st
+                has_permit: true
+            })
+            state.get_block_job_by_va.insert(jva, j_idx)
+            let hr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, jva, 0u64)
+            let _ = dispatch_get_block_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            hresult_to_rax(hr)
+        }
+        10u64 => { // EndGetBlock(pResult, ppBuffer)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let owner_id = state.block_maps[idx].owner_id
+            let p_res = a.rdx
+            let pp_buf = a.r8
+            if pp_buf == 0u64 || !writable_guest(state, pp_buf, 8u64) { return hresult_to_rax(E_POINTER) }
+            if p_res != 0u64 && spans_overlap(pp_buf, 8u64, p_res, 8u64) { return hresult_to_rax(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u64(pp_buf, 0u64)
+            if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let .Some(done) = state.get_block_completions.remove(p_res) else {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if done.owner_id != owner_id {
+                state.get_block_completions.insert(p_res, done)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if done.hr < 0i32 { return hresult_to_rax(done.hr) }
+            port_guest_mem.GuestMemSys.wr_u64(pp_buf, done.buf_va)
+            hresult_to_rax(S_OK)
+        }
+        11u64 => { // BeginFlush(pCallback, punkState)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let cb_va = a.rdx
+            let st_va = a.r8
+            if validate_async_callback(state, cb_va, E_INVALIDARG) is .Err(hr) { return hresult_to_rax(hr) }
+            if validate_optional_unknown(st_va) is .Err(hr) { return hresult_to_rax(hr) }
+            if state.block_maps[idx].lifecycle != MAP_LIFE_OPEN { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if !state.block_maps[idx].can_write {
+                return hresult_to_rax(hresult_from_win32(ERROR_ACCESS_DENIED))
+            }
+            if state.pending_async_ops >= MAX_PENDING_ASYNC_OPS
+                || state.flush_job_by_va.len() >= MAX_LIVE_BLOCK_JOBS
+            {
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            let owner_id = state.block_maps[idx].owner_id
+            state.block_maps[idx].pin_count = sat_add32(state.block_maps[idx].pin_count, 1u32)
+            let ret_cb = match urlmon_retain_callback(mut state, cb_va, E_INVALIDARG) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                    drop_block_map_if_dead(mut state, idx)
+                    return hresult_to_rax(hr)
+                }
+            }
+            let ret_st: u64 = 0u64
+            if st_va != 0u64 {
+                match urlmon_retain_unknown(mut state, st_va) {
+                    .Ok(p) => ret_st = p
+                    .Err(hr) => {
+                        urlmon_safe_release_guest(mut state, ret_cb)
+                        state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                        drop_block_map_if_dead(mut state, idx)
+                        return hresult_to_rax(hr)
+                    }
+                }
+            }
+            let ok_live = state.block_maps[idx].alive && state.block_maps[idx].owner_id == owner_id
+                && header_vtbl_intact(a.rcx, state.vtables.block_map)
+            if !ok_live || state.block_maps[idx].lifecycle != MAP_LIFE_OPEN {
+                if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+                urlmon_safe_release_guest(mut state, ret_cb)
+                state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, idx)
+                return hresult_to_rax(if !ok_live { E_INVALIDARG } else { MF_E_INVALIDREQUEST })
+            }
+            let jv: [u64; 1] = [state.vtables.flush_job]
+            let jva = alloc_com_header(mut state, jv)
+            if jva == 0u64 {
+                if ret_st != 0u64 { urlmon_safe_release_guest(mut state, ret_st) }
+                urlmon_safe_release_guest(mut state, ret_cb)
+                state.block_maps[idx].pin_count = sat_sub32(state.block_maps[idx].pin_count, 1u32)
+                drop_block_map_if_dead(mut state, idx)
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            state.pending_async_ops += 1u64
+            let j_idx = state.flush_jobs.len()
+            state.flush_jobs.push(FlushJobEntry {
+                alive: true
+                va: jva
+                refs: 1u32
+                pin_count: 0u32
+                map_idx: idx
+                map_owner_id: owner_id
+                callback_va: ret_cb
+                state_va: ret_st
+                has_permit: true
+            })
+            state.flush_job_by_va.insert(jva, j_idx)
+            let hr = MfBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_IO, jva, 0u64)
+            let _ = dispatch_flush_job(mut state, 2u64, Win64Args.from_regs(jva, 0u64, 0u64, 0u64, 0u64))
+            hresult_to_rax(hr)
+        }
+        12u64 => { // EndFlush(pResult)
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let owner_id = state.block_maps[idx].owner_id
+            let p_res = a.rdx
+            if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let .Some(done) = state.flush_completions.remove(p_res) else {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if done.owner_id != owner_id {
+                state.flush_completions.insert(p_res, done)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            hresult_to_rax(done.hr)
+        }
+        13u64 => { // Close
+            let .Some(idx) = pin_block_map(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            bmap_close_now(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreateFileBlockMap(cbBlockSize, lpFileName, dwDesiredAccess,
+/// dwShareMode, lpSecurityAttributes, dwCreationDisposition,
+/// dwFlagsAndAttributes, ppBlockMap)`.
+pub fn mf_create_file_block_map(
+    mut state: MfBState,
+    cb_block_size: u32,
+    lp_file_name: u64,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes: u64,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    pp_block_map: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if pp_block_map == 0u64 { return E_POINTER }
+    let .Some(g_out) = capture_span_gen(state, pp_block_map, 8u64) else { return E_POINTER }
+    if lp_security_attributes != 0u64
+        && spans_overlap(pp_block_map, 8u64, lp_security_attributes, SECURITY_ATTRIBUTES_WIN64_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    if cb_block_size == 0u32 || cb_block_size > MAX_BLOCK_SIZE
+        || lp_file_name == 0u64 || (dw_share_mode & FILE_SHARE_WRITE) != 0u32
+    {
+        if span_still_valid(state, pp_block_map, 8u64, g_out) {
+            port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+        }
+        return E_INVALIDARG
+    }
+    if lp_security_attributes != 0u64
+        && !readable_range(lp_security_attributes, SECURITY_ATTRIBUTES_WIN64_SIZE)
+    {
+        if span_still_valid(state, pp_block_map, 8u64, g_out) {
+            port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+        }
+        return E_POINTER
+    }
+    let name_units = match read_guest_wide_units(lp_file_name, MAX_PATH_CHARS) {
+        .Ok(u) => move u
+        .Err(hr) => {
+            if span_still_valid(state, pp_block_map, 8u64, g_out) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+            }
+            return hr
+        }
+    }
+    let name_bytes = sat_add64(name_units.len(), 1u64) * 2u64
+    if spans_overlap(pp_block_map, 8u64, lp_file_name, name_bytes) {
+        return E_INVALIDARG
+    }
+    let raw_name = match decode_utf16_strict(name_units.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            if span_still_valid(state, pp_block_map, 8u64, g_out) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+            }
+            return hr
+        }
+    }
+    if !span_still_valid(state, pp_block_map, 8u64, g_out) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(pp_block_map, 0u64)
+    if raw_name.is_empty() || is_remote_or_device_path(raw_name) { return E_INVALIDARG }
+    let full_name = match MfBHost.get_full_path_name(raw_name) {
+        .Ok(f) => move f
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let resolved = match enforce_guest_local_vfs_path(full_name, true, E_INVALIDARG) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let strip = FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS
+    let open_flags = dw_flags_and_attributes & (0xFFFF_FFFFu32 ^ strip)
+    let info = match MfBHost.block_file_open(
+        resolved,
+        dw_desired_access,
+        dw_share_mode,
+        dw_creation_disposition,
+        open_flags,
+    ) {
+        .Ok(i) => move i
+        .Err(hr) => return hr
+    }
+    if info.handle == 0u64 { return E_UNEXPECTED }
+    if info.win_path.is_empty() || is_remote_or_device_path(info.win_path) {
+        MfBHost.block_file_close(info.handle)
+        return E_INVALIDARG
+    }
+    if info.bytes_per_sector == 0u32 || info.bytes_per_sector > MAX_BLOCK_SIZE {
+        MfBHost.block_file_close(info.handle)
+        return E_UNEXPECTED
+    }
+    let sector = info.bytes_per_sector.to_u64()
+    let .Some(plus) = checked_add64(cb_block_size.to_u64(), sector - 1u64) else {
+        MfBHost.block_file_close(info.handle)
+        return E_INVALIDARG
+    }
+    let .Some(aligned) = checked_mul64(plus / sector, sector) else {
+        MfBHost.block_file_close(info.handle)
+        return E_INVALIDARG
+    }
+    if aligned == 0u64 || aligned > MAX_BLOCK_SIZE.to_u64() {
+        MfBHost.block_file_close(info.handle)
+        return E_INVALIDARG
+    }
+    let block_size = aligned.to_u32()
+    if info.file_size > MAX_FILE_BYTES || (info.file_size % aligned) != 0u64 {
+        MfBHost.block_file_close(info.handle)
+        return E_UNEXPECTED
+    }
+    let block_count = (info.file_size / aligned).to_u32()
+    let r_mask = GENERIC_READ_ACCESS | GENERIC_ALL_ACCESS | FILE_READ_DATA_ACCESS
+    let w_mask = GENERIC_WRITE_ACCESS | GENERIC_ALL_ACCESS | FILE_WRITE_DATA_ACCESS
+    let can_read = (info.granted_access & r_mask) != 0u32
+    let can_write = (info.granted_access & w_mask) != 0u32
+    if state.block_map_by_va.len() >= MAX_LIVE_BLOCK_MAPS || !ensure_vtables(mut state) {
+        MfBHost.block_file_close(info.handle)
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 1] = [state.vtables.block_map]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 {
+        MfBHost.block_file_close(info.handle)
+        return E_OUTOFMEMORY
+    }
+    let oid = next_id(mut state)
+    let idx = state.block_maps.len()
+    state.block_maps.push(BlockMapEntry {
+        alive: true
+        va
+        refs: 1u32
+        owner_id: oid
+        cache_claimed: false
+        block_size
+        can_read
+        can_write
+        lifecycle: MAP_LIFE_OPEN
+        block_count
+        physical_size: info.file_size
+        file_handle: info.handle
+        blocks: Map.new()
+        mapped_bytes: 0u64
+        pin_count: 0u32
+    })
+    state.block_map_by_va.insert(va, idx)
+    if !span_still_valid(state, pp_block_map, 8u64, g_out) {
+        state.block_maps[idx].refs = 0u32
+        drop_block_map_if_dead(mut state, idx)
+        return E_POINTER
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_block_map, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Bridge helpers for sibling `cache440` (`0x35`)
+// ---------------------------------------------------------------------------
+
+/// Return the unique non-reusable owner ID of a live, untampered local block map.
+pub fn local_block_map_id(state: MfBState, ptr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return .None }
+    .Some(state.block_maps[idx].owner_id)
+}
+
+/// Exclusively claim a local block map for a byte-cache allocator and add a ref.
+pub fn block_map_claim_cache(mut state: MfBState, ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return E_INVALIDARG }
+    if state.block_maps[idx].cache_claimed { return MF_E_INVALIDREQUEST }
+    state.block_maps[idx].cache_claimed = true
+    state.block_maps[idx].refs = sat_add32(state.block_maps[idx].refs, 1u32)
+    S_OK
+}
+
+/// Release an exclusive byte-cache claim on a local block map and drop its ref.
+pub fn block_map_release_cache(mut state: MfBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if pin_block_map(state, ptr) is .Some(idx) {
+        state.block_maps[idx].cache_claimed = false
+        let _ = dispatch_block_map(mut state, 2u64, Win64Args.from_regs(ptr, 0u64, 0u64, 0u64, 0u64))
+    }
+}
+
+/// True iff `ptr` names a live local block map currently in the open state.
+pub fn block_map_is_open(state: MfBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return false }
+    state.block_maps[idx].lifecycle == MAP_LIFE_OPEN
+}
+
+/// True iff `ptr` names a live local block map opened with write permission.
+pub fn block_map_can_write(state: MfBState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return false }
+    state.block_maps[idx].can_write
+}
+
+/// Synchronously load `index` from a live local block map into an `IMFMediaBuffer`.
+pub fn block_map_load_sync(mut state: MfBState, ptr: u64, index: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return .Err(E_INVALIDARG) }
+    bmap_load_block_for_async(mut state, idx, index, true)
+}
+
+/// Synchronously flush all dirty blocks on a live local block map.
+pub fn block_map_flush_sync(mut state: MfBState, ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = pin_block_map(state, ptr) else { return E_INVALIDARG }
+    bmap_flush_internal(mut state, idx, false)
+}
+
+/// Synchronously flush and close a live local block map.
+pub fn block_map_close_sync(mut state: MfBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if pin_block_map(state, ptr) is .Some(idx) {
+        bmap_close_now(mut state, idx)
+    }
+}

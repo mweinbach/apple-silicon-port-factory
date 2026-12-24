@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/pmp.rs, following Microsoft Media
+// Foundation SDK mfidl.h and Wine 12.0-rc2 include/mfidl.idl.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// In-process Protected Media Path (PMP) server and session factories
+/// (`MFCreatePMPServer`, `MFCreatePMPMediaSession`, `IMFPMPServer`).
+namespace win32_mf_b
+
+@derive(Copy)
+priv struct PmpServerEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    locks: u32
+}
+
+priv fn create_local_pmp_server(mut state: MfBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let vts: [u64; 1] = [state.vtables.pmp_server]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 { return 0u64 }
+    let idx = state.pmp_servers.len()
+    state.pmp_servers.push(PmpServerEntry { alive: true, va, refs: 1u32, locks: 0u32 })
+    state.pmp_by_va.insert(va, idx)
+    va
+}
+
+priv fn dispatch_pmp_server(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    match slot {
+        0u64 => {
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.pmp_servers[idx].alive { return hresult_to_rax(E_INVALIDARG) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFPMP_SERVER {
+                state.pmp_servers[idx].refs = sat_add32(state.pmp_servers[idx].refs, 1u32)
+                return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+            }
+            hresult_to_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return 0u64 }
+            if !state.pmp_servers[idx].alive { return 0u64 }
+            let r = sat_add32(state.pmp_servers[idx].refs, 1u32)
+            state.pmp_servers[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return 0u64 }
+            if !state.pmp_servers[idx].alive { return 0u64 }
+            let r = sat_sub32(state.pmp_servers[idx].refs, 1u32)
+            state.pmp_servers[idx].refs = r
+            if r == 0u32 {
+                let va = state.pmp_servers[idx].va
+                state.pmp_servers[idx].alive = false
+                let _ = state.pmp_by_va.remove(va)
+                free_com_header(mut state, va)
+            }
+            r.to_u64()
+        }
+        3u64 => { // LockProcess
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.pmp_servers[idx].alive { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(next) = checked_add32(state.pmp_servers[idx].locks, 1u32) else {
+                return hresult_to_rax(E_UNEXPECTED)
+            }
+            state.pmp_servers[idx].locks = next
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // UnlockProcess
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.pmp_servers[idx].alive { return hresult_to_rax(E_INVALIDARG) }
+            if state.pmp_servers[idx].locks == 0u32 { return hresult_to_rax(E_UNEXPECTED) }
+            state.pmp_servers[idx].locks -= 1u32
+            hresult_to_rax(S_OK)
+        }
+        5u64 => { // CreateObjectByCLSID(clsid, riid, ppvObject)
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if !write_null_out(state, a.r9) { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = state.pmp_by_va.lookup(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.pmp_servers[idx].alive { return hresult_to_rax(E_INVALIDARG) }
+            let .Ok(clsid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Ok(riid) = read_guest_guid(a.r8) else { return hresult_to_rax(E_INVALIDARG) }
+            let (hr, obj) = MfBHost.co_create_instance(clsid, CLSCTX_INPROC_SERVER, riid)
+            if hr < 0i32 { return hresult_to_rax(hr) }
+            if write_guest_u64(state, a.r9, obj) < 0i32 {
+                com_call_release(mut state, obj)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreatePMPServer(dwCreationFlags, ppPMPServer)`.
+pub fn mf_create_pmp_server(
+    mut state: MfBState,
+    dw_creation_flags: u32,
+    pp_pmp_server: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if pp_pmp_server == 0u64 { return E_POINTER }
+    if !write_null_out(state, pp_pmp_server) { return E_POINTER }
+    if (dw_creation_flags & (0xFFFF_FFFFu32 ^ MFPMPSESSION_VALID_FLAGS)) != 0u32 {
+        return E_INVALIDARG
+    }
+    if (dw_creation_flags & MFPMPSESSION_IN_PROCESS) == 0u32 {
+        return E_NOTIMPL
+    }
+    let srv = create_local_pmp_server(mut state)
+    if srv == 0u64 { return E_OUTOFMEMORY }
+    if write_guest_u64(state, pp_pmp_server, srv) < 0i32 {
+        com_call_release(mut state, srv)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mf.dll!MFCreatePMPMediaSession(dwCreationFlags, pConfiguration, ppMediaSession, ppEnablerActivate)`.
+pub fn mf_create_pmp_media_session(
+    mut state: MfBState,
+    dw_creation_flags: u32,
+    p_configuration: u64,
+    pp_media_session: u64,
+    pp_enabler_activate: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if pp_enabler_activate != 0u64 {
+        let _ = write_null_out(state, pp_enabler_activate)
+    }
+    if pp_media_session == 0u64 { return E_POINTER }
+    if !write_null_out(state, pp_media_session) { return E_POINTER }
+    if (dw_creation_flags & (0xFFFF_FFFFu32 ^ MFPMPSESSION_VALID_FLAGS)) != 0u32 {
+        return E_INVALIDARG
+    }
+    if (dw_creation_flags & MFPMPSESSION_IN_PROCESS) == 0u32 {
+        return E_NOTIMPL
+    }
+
+    let pmp_server = if p_configuration != 0u64 {
+        let (qhr, attrs) = com_call_qi(mut state, p_configuration, IID_IMFATTRIBUTES)
+        if qhr < 0i32 { return E_INVALIDARG }
+        if attrs == 0u64 { return E_UNEXPECTED }
+        let res = com_attr_get_unknown(mut state, attrs, MF_SESSION_SERVER_CONTEXT, IID_IMFPMP_SERVER)
+        com_call_release(mut state, attrs)
+        match res {
+            .Ok(srv) => srv
+            .Err(hr) => {
+                if hr == MF_E_ATTRIBUTENOTFOUND {
+                    let s = create_local_pmp_server(mut state)
+                    if s == 0u64 { return E_OUTOFMEMORY }
+                    s
+                } else {
+                    return hr
+                }
+            }
+        }
+    } else {
+        let s = create_local_pmp_server(mut state)
+        if s == 0u64 { return E_OUTOFMEMORY }
+        s
+    }
+
+    let hr = create_media_session_with_pmp(mut state, p_configuration, pmp_server, pp_media_session)
+    if hr < 0i32 {
+        com_call_release(mut state, pmp_server)
+    }
+    hr
+}

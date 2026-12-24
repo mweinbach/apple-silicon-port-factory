@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/quality.rs and quality/feedback.rs.
+// Clock and topology lifetimes follow Wine 12.0-rc2 dlls/mf/quality.c
+// (Copyright 2022 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later).
+// Quality feedback follows mfidl.h and MEQualityNotify.
+
+/// Standard `IMFQualityManager` + `IMFClockStateSink` tear-off
+/// (`MFCreateStandardQualityManager`).
+namespace win32_mf_b
+
+priv const QUALITY_CANNOT_KEEP_UP: u32 = 1u32
+
+@derive(Copy, Default, Eq)
+priv struct QualityTiming {
+    has_pending: bool = false
+    pending_idx: i32 = 0i32
+    pending_ts: i64 = 0i64
+    pending_recv: i64 = 0i64
+    has_elapsed: bool = false
+    elapsed: i64 = 0i64
+    has_reported: bool = false
+    reported: i64 = 0i64
+}
+
+@derive(Copy, Eq)
+priv struct QualityNode {
+    node_va: u64
+    kind: u32
+}
+
+priv struct QualityGraph {
+    topology_va: u64
+    nodes: Map<u64, QualityNode>
+}
+
+priv struct QualityMgrEntry {
+    alive: bool
+    base_va: u64 // [0] = IMFQualityManager, [8] = IMFClockStateSink
+    refs: u32
+    pin_count: u32
+    shutdown: bool
+    registering: bool
+    clock_va: u64
+    has_graph: bool
+    graph: QualityGraph
+    running: bool
+    rate: f32
+    timing: Map<u64, QualityTiming>
+    blocked: Vec<(u64, u64)>
+    gen: u64
+}
+
+priv fn quality_reset(mut state: MfBState, idx: u64) {
+    state.quality_mgrs[idx].timing.clear()
+    state.quality_mgrs[idx].blocked.clear()
+    state.quality_mgrs[idx].gen = wrap_add64(state.quality_mgrs[idx].gen, 1u64)
+}
+
+priv fn quality_release_graph(mut state: MfBState, g: QualityGraph) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let keys = g.nodes.keys_view()
+    for k in keys {
+        if g.nodes.lookup(k) is .Some(qn) {
+            com_call_release(mut state, qn.node_va)
+        }
+    }
+    com_call_release(mut state, g.topology_va)
+}
+
+priv fn quality_finalize_if_dead(mut state: MfBState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !state.quality_mgrs[idx].alive { return }
+    if state.quality_mgrs[idx].refs > 0u32 || state.quality_mgrs[idx].pin_count > 0u32 { return }
+    let base = state.quality_mgrs[idx].base_va
+    let clk = state.quality_mgrs[idx].clock_va
+    let has_g = state.quality_mgrs[idx].has_graph
+    let topo = state.quality_mgrs[idx].graph.topology_va
+    let node_vas: Vec<u64> = []
+    if has_g {
+        let keys = state.quality_mgrs[idx].graph.nodes.keys_view()
+        for k in keys {
+            if state.quality_mgrs[idx].graph.nodes.lookup(k) is .Some(qn) {
+                node_vas.push(qn.node_va)
+            }
+        }
+    }
+    state.quality_mgrs[idx].clock_va = 0u64
+    state.quality_mgrs[idx].has_graph = false
+    state.quality_mgrs[idx].graph.topology_va = 0u64
+    state.quality_mgrs[idx].graph.nodes.clear()
+    state.quality_mgrs[idx].timing.clear()
+    state.quality_mgrs[idx].blocked.clear()
+    state.quality_mgrs[idx].alive = false
+    let _ = state.quality_by_va.remove(base)
+    free_com_header(mut state, base)
+    com_call_release(mut state, clk)
+    for nv in node_vas { com_call_release(mut state, nv) }
+    if has_g { com_call_release(mut state, topo) }
+}
+
+priv fn quality_blocked_contains(list: [(u64, u64)], sender: u64, dec: u64) -> bool {
+    for (s, d) in list {
+        if s == sender && d == dec { return true }
+    }
+    false
+}
+
+priv fn quality_blocked_has_sender(list: [(u64, u64)], sender: u64) -> bool {
+    for (s, _) in list {
+        if s == sender { return true }
+    }
+    false
+}
+
+priv fn quality_blocked_remove_sender(mut state: MfBState, idx: u64, sender: u64) {
+    let kept: Vec<(u64, u64)> = []
+    for pair in state.quality_mgrs[idx].blocked {
+        if pair.0 != sender { kept.push(pair) }
+    }
+    state.quality_mgrs[idx].blocked = move kept
+}
+
+priv fn quality_build_graph(mut state: MfBState, topo_va: u64) -> Result<QualityGraph, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if topo_va == 0u64 { return .Err(E_POINTER) }
+    let _ = com_call_add_ref(mut state, topo_va)
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 {
+        com_call_release(mut state, topo_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let chr = com_call1(mut state, topo_va, 36u64, sc)
+    if chr < 0i32 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, topo_va)
+        return .Err(chr)
+    }
+    let count = port_guest_mem.GuestMemSys.rd_u16(sc).to_u64()
+    let nodes: Map<u64, QualityNode> = Map.new()
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let ghr = com_call2(mut state, topo_va, 37u64, i, sc)
+        let node = port_guest_mem.GuestMemSys.rd_u64(sc)
+        if ghr < 0i32 || node == 0u64 {
+            priv_free(mut state, sc)
+            quality_release_graph(mut state, QualityGraph { topology_va: topo_va, nodes: move nodes })
+            return .Err(if ghr < 0i32 { ghr } else { E_UNEXPECTED })
+        }
+        let kind_res = com_read_u32_slot(mut state, node, 35u64)
+        let kind = match kind_res {
+            .Ok(k) => k
+            .Err(hr) => {
+                com_call_release(mut state, node)
+                priv_free(mut state, sc)
+                quality_release_graph(mut state, QualityGraph { topology_va: topo_va, nodes: move nodes })
+                return .Err(hr)
+            }
+        }
+        if nodes.remove(node) is .Some(prev) {
+            com_call_release(mut state, prev.node_va)
+        }
+        nodes.insert(node, QualityNode { node_va: node, kind })
+    }
+    priv_free(mut state, sc)
+    .Ok(QualityGraph { topology_va: topo_va, nodes: move nodes })
+}
+
+priv fn quality_read_event(mut state: MfBState, ev_va: u64) -> Result<(port_bytes.Guid, i64), i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let kind = match com_read_u32_slot(mut state, ev_va, 33u64) {
+        .Ok(k) => k
+        .Err(hr) => return .Err(hr)
+    }
+    if kind != ME_QUALITY_NOTIFY { return .Err(E_INVALIDARG) }
+    let status = match com_read_u32_slot(mut state, ev_va, 35u64) {
+        .Ok(s) => s.cast_signed()
+        .Err(hr) => return .Err(hr)
+    }
+    if status < 0i32 { return .Err(status) }
+    let ext = match com_read_guid_slot(mut state, ev_va, 34u64) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let pv = priv_alloc_zero(mut state, 24u64)
+    if pv == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let vhr = com_call1(mut state, ev_va, 36u64, pv)
+    if vhr < 0i32 {
+        priv_free(mut state, pv)
+        return .Err(vhr)
+    }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv)
+    let ticks = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64).cast_signed()
+    let _ = prop_variant_clear(mut state, pv)
+    priv_free(mut state, pv)
+    if vt != VT_I8
+        || (ext != MF_QUALITY_NOTIFY_SAMPLE_LAG && ext != MF_QUALITY_NOTIFY_PROCESSING_LATENCY)
+        || (ext == MF_QUALITY_NOTIFY_PROCESSING_LATENCY && ticks < 0i64)
+    {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok((ext, ticks))
+}
+
+priv fn quality_is_video_sink(mut state: MfBState, obj_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let (qhr, sink) = com_call_qi(mut state, obj_va, IID_IMFSTREAM_SINK)
+    if qhr < 0i32 || sink == 0u64 { return false }
+    let hres = com_read_ptr_slot(mut state, sink, 9u64)
+    com_call_release(mut state, sink)
+    let .Ok(handler) = hres else { return false }
+    let mres = com_read_guid_slot(mut state, handler, 8u64)
+    com_call_release(mut state, handler)
+    match mres {
+        .Ok(major) => major == MF_MEDIA_TYPE_VIDEO
+        .Err(_) => false
+    }
+}
+
+priv fn quality_qi(mut state: MfBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !write_null_out(state, out_va) { return E_POINTER }
+    let .Some(idx) = state.quality_by_va.lookup(base) else { return E_INVALIDARG }
+    if !state.quality_mgrs[idx].alive { return E_INVALIDARG }
+    let .Ok(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IMFQUALITY_MANAGER {
+        base
+    } else if iid == IID_IMFCLOCK_STATE_SINK {
+        base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    state.quality_mgrs[idx].refs = sat_add32(state.quality_mgrs[idx].refs, 1u32)
+    write_guest_u64(state, out_va, target)
+}
+
+priv fn quality_notify_sample(
+    mut state: MfBState,
+    idx: u64,
+    is_input: bool,
+    node_va: u64,
+    stream_idx: i32,
+    sample_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if state.quality_mgrs[idx].shutdown { return MF_E_SHUTDOWN }
+    if node_va == 0u64 || sample_va == 0u64 { return E_POINTER }
+    if stream_idx < 0i32 { return E_INVALIDARG }
+    if !state.quality_mgrs[idx].has_graph { return MF_E_INVALIDREQUEST }
+    let .Some(qn) = state.quality_mgrs[idx].graph.nodes.lookup(node_va) else {
+        return MF_E_INVALIDREQUEST
+    }
+    let gen = state.quality_mgrs[idx].gen
+    let rate = state.quality_mgrs[idx].rate
+    let recovering = is_input
+        && qn.kind == MF_TOPOLOGY_OUTPUT_NODE
+        && state.quality_mgrs[idx].running
+        && rate != 0.0f32
+        && quality_blocked_has_sender(state.quality_mgrs[idx].blocked.view_of(), node_va)
+    let clk = if recovering { state.quality_mgrs[idx].clock_va } else { 0u64 }
+    if clk != 0u64 { let _ = com_call_add_ref(mut state, clk) }
+    state.quality_mgrs[idx].pin_count += 1u32
+
+    let now = system_time_100ns(mut state)
+    let ts_res = com_read_u64_slot(mut state, sample_va, 35u64)
+    let (has_time, timestamp) = match ts_res {
+        .Ok(v) => (true, v.cast_signed())
+        .Err(_) => (false, 0i64)
+    }
+    let timely = false
+    if has_time && clk != 0u64 {
+        if com_read_u64_slot(mut state, clk, 10u64) is .Ok(cur_u) {
+            let cur = cur_u.cast_signed()
+            timely = if rate > 0.0f32 { timestamp >= cur } else { timestamp <= cur }
+        }
+    }
+    com_call_release(mut state, clk)
+    state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+
+    let hr = if state.quality_mgrs[idx].shutdown {
+        MF_E_SHUTDOWN
+    } else if state.quality_mgrs[idx].gen != gen {
+        MF_E_INVALIDREQUEST
+    } else {
+        if timely {
+            quality_blocked_remove_sender(mut state, idx, node_va)
+        }
+        let info = state.quality_mgrs[idx].timing.lookup(node_va) ?? QualityTiming {}
+        if is_input {
+            info.has_pending = has_time
+            info.pending_idx = stream_idx
+            info.pending_ts = timestamp
+            info.pending_recv = now
+        } else if info.has_pending {
+            info.has_pending = false
+            if has_time && info.pending_idx == stream_idx && info.pending_ts == timestamp {
+                let d = sat_sub_i64(now, info.pending_recv)
+                info.has_elapsed = true
+                info.elapsed = if d < 0i64 { 0i64 } else { d }
+            }
+        }
+        state.quality_mgrs[idx].timing.insert(node_va, info)
+        S_OK
+    }
+    quality_finalize_if_dead(mut state, idx)
+    hr
+}
+
+priv fn quality_notify_quality_event(
+    mut state: MfBState,
+    idx: u64,
+    obj_va: u64,
+    ev_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if state.quality_mgrs[idx].shutdown { return MF_E_SHUTDOWN }
+    if obj_va == 0u64 || ev_va == 0u64 { return E_POINTER }
+    if !state.quality_mgrs[idx].has_graph { return MF_E_INVALIDREQUEST }
+    let gen = state.quality_mgrs[idx].gen
+    let snap_nodes: Map<u64, QualityNode> = Map.new()
+    let add_vas: Vec<u64> = []
+    for k in state.quality_mgrs[idx].graph.nodes.keys_view() {
+        if state.quality_mgrs[idx].graph.nodes.lookup(k) is .Some(qn) {
+            add_vas.push(qn.node_va)
+            snap_nodes.insert(k, qn)
+        }
+    }
+    for va in add_vas {
+        let _ = com_call_add_ref(mut state, va)
+    }
+    state.quality_mgrs[idx].pin_count += 1u32
+    let hr = quality_handle_feedback(mut state, idx, gen, obj_va, ev_va, snap_nodes)
+    let sk = snap_nodes.keys_view()
+    for k in sk {
+        if snap_nodes.lookup(k) is .Some(qn) {
+            com_call_release(mut state, qn.node_va)
+        }
+    }
+    state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+    quality_finalize_if_dead(mut state, idx)
+    hr
+}
+
+priv fn quality_check_gen(state: MfBState, idx: u64, gen: u64) -> i32 {
+    if state.quality_mgrs[idx].shutdown { return MF_E_SHUTDOWN }
+    if state.quality_mgrs[idx].gen != gen { return MF_E_INVALIDREQUEST }
+    S_OK
+}
+
+priv fn quality_handle_feedback(
+    mut state: MfBState,
+    idx: u64,
+    gen: u64,
+    obj_va: u64,
+    ev_va: u64,
+    nodes: Map<u64, QualityNode>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    let (ext, ticks) = match quality_read_event(mut state, ev_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let (iqhr, identity) = com_call_qi(mut state, obj_va, IID_IUNKNOWN)
+    if iqhr < 0i32 || identity == 0u64 { return if iqhr < 0i32 { iqhr } else { E_UNEXPECTED } }
+    let sender: u64 = 0u64
+    let target: u64 = 0u64
+    let nkeys = nodes.keys_view()
+    for k in nkeys {
+        if nodes.lookup(k) is .Some(qn) {
+            if com_read_ptr_slot(mut state, qn.node_va, 34u64) is .Ok(cand) {
+                let (cq, cid) = com_call_qi(mut state, cand, IID_IUNKNOWN)
+                let matched = cq >= 0i32 && cid == identity
+                com_call_release(mut state, cid)
+                if matched {
+                    sender = k
+                    target = cand
+                    break
+                }
+                com_call_release(mut state, cand)
+            }
+        }
+    }
+    com_call_release(mut state, identity)
+    if target == 0u64 { return E_INVALIDARG }
+
+    let ghr = quality_check_gen(state, idx, gen)
+    if ghr < 0i32 {
+        com_call_release(mut state, target)
+        return ghr
+    }
+    if ext == MF_QUALITY_NOTIFY_PROCESSING_LATENCY {
+        let info = state.quality_mgrs[idx].timing.lookup(sender) ?? QualityTiming {}
+        info.has_reported = true
+        info.reported = ticks
+        state.quality_mgrs[idx].timing.insert(sender, info)
+        com_call_release(mut state, target)
+        return S_OK
+    }
+    if ticks <= 0i64 {
+        quality_blocked_remove_sender(mut state, idx, sender)
+    }
+
+    let queue: Vec<u64> = [sender]
+    let qhead: u64 = 0u64
+    let visited: Set<u64> = Set.new()
+    let advised = false
+    let decoder_busy = false
+    let legacy: Vec<(u64, i64)> = [] // (advice_va, latency or -1)
+    let err_hr = S_OK
+
+    while qhead < queue.len() {
+        let key = queue[qhead]
+        qhead += 1u64
+        if !visited.insert(key) { continue }
+        let .Some(qn) = nodes.lookup(key) else { continue }
+        if key != sender && qn.kind == MF_TOPOLOGY_TRANSFORM_NODE {
+            if com_read_ptr_slot(mut state, qn.node_va, 34u64) is .Ok(decoder) {
+                let (q2, adv2) = com_call_qi(mut state, decoder, IID_IMFQUALITY_ADVISE2)
+                if q2 >= 0i32 && adv2 != 0u64 {
+                    com_call_release(mut state, decoder)
+                    let cgh = quality_check_gen(state, idx, gen)
+                    if cgh < 0i32 {
+                        com_call_release(mut state, adv2)
+                        err_hr = cgh
+                        break
+                    }
+                    if quality_blocked_contains(state.quality_mgrs[idx].blocked.view_of(), sender, key) {
+                        com_call_release(mut state, adv2)
+                        decoder_busy = true
+                        continue
+                    }
+                    let fsc = priv_alloc_zero(mut state, 8u64)
+                    if fsc == 0u64 {
+                        com_call_release(mut state, adv2)
+                        err_hr = E_OUTOFMEMORY
+                        break
+                    }
+                    let nqhr = com_call2(mut state, adv2, 8u64, ev_va, fsc)
+                    let flags = port_guest_mem.GuestMemSys.rd_u32(fsc)
+                    priv_free(mut state, fsc)
+                    com_call_release(mut state, adv2)
+                    if nqhr < 0i32 {
+                        err_hr = nqhr
+                        break
+                    }
+                    advised = true
+                    if ticks > 0i64 && (flags & QUALITY_CANNOT_KEEP_UP) != 0u32 {
+                        let cgh2 = quality_check_gen(state, idx, gen)
+                        if cgh2 < 0i32 {
+                            err_hr = cgh2
+                            break
+                        }
+                        if !quality_blocked_contains(state.quality_mgrs[idx].blocked.view_of(), sender, key) {
+                            state.quality_mgrs[idx].blocked.push((sender, key))
+                        }
+                        decoder_busy = true
+                    }
+                    continue
+                }
+                let (q1, adv1) = com_call_qi(mut state, decoder, IID_IMFQUALITY_ADVISE)
+                com_call_release(mut state, decoder)
+                if q1 >= 0i32 && adv1 != 0u64 {
+                    let cgh = quality_check_gen(state, idx, gen)
+                    if cgh < 0i32 {
+                        com_call_release(mut state, adv1)
+                        err_hr = cgh
+                        break
+                    }
+                    let lat: i64 = -1i64
+                    if state.quality_mgrs[idx].timing.lookup(key) is .Some(t) {
+                        if t.has_reported { lat = t.reported }
+                        else if t.has_elapsed { lat = t.elapsed }
+                    }
+                    legacy.push((adv1, lat))
+                    continue
+                }
+            }
+        }
+        let in_cnt = match com_read_u32_slot(mut state, qn.node_va, 38u64) {
+            .Ok(c) => c
+            .Err(hr) => {
+                err_hr = hr
+                break
+            }
+        }
+        if in_cnt > 0xFFFFu32 {
+            err_hr = E_INVALIDARG
+            break
+        }
+        let isc = priv_alloc_zero(mut state, 16u64)
+        if isc == 0u64 {
+            err_hr = E_OUTOFMEMORY
+            break
+        }
+        for ii in 0u64..in_cnt.to_u64() {
+            port_guest_mem.GuestMemSys.wr_u64(isc, 0u64)
+            let gihr = com_call3(mut state, qn.node_va, 42u64, ii, isc, isc + 8u64)
+            let up = port_guest_mem.GuestMemSys.rd_u64(isc)
+            if gihr >= 0i32 && up != 0u64 {
+                queue.push(up)
+                com_call_release(mut state, up)
+            }
+        }
+        priv_free(mut state, isc)
+    }
+
+    if err_hr >= 0i32 && ticks > 0i64 && (decoder_busy || !legacy.is_empty() || !advised)
+        && quality_is_video_sink(mut state, target)
+    {
+        for (adv1, lat) in legacy {
+            let dur = if lat > 0i64 && lat < ticks { lat } else { ticks }
+            if com_call1(mut state, adv1, 7u64, dur.cast_unsigned()) >= 0i32 {
+                advised = true
+            }
+        }
+        if decoder_busy || !advised {
+            let (rq, radv) = com_call_qi(mut state, target, IID_IMFQUALITY_ADVISE)
+            if rq >= 0i32 && radv != 0u64 {
+                let dhr = com_call1(mut state, radv, 7u64, ticks.cast_unsigned())
+                com_call_release(mut state, radv)
+                if dhr < 0i32 {
+                    err_hr = dhr
+                } else {
+                    advised = true
+                }
+            }
+        }
+    }
+    for (adv1, _) in legacy { com_call_release(mut state, adv1) }
+    com_call_release(mut state, target)
+    if err_hr < 0i32 { err_hr } else if advised { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_quality_mgr(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let base = a.rcx
+    let .Some(idx) = state.quality_by_va.lookup(base) else {
+        if slot == 0u64 { let _ = write_null_out(state, a.r8) }
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.quality_mgrs[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => hresult_to_rax(quality_qi(mut state, base, a.rdx, a.r8))
+        1u64 => {
+            let r = sat_add32(state.quality_mgrs[idx].refs, 1u32)
+            state.quality_mgrs[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.quality_mgrs[idx].refs, 1u32)
+            state.quality_mgrs[idx].refs = r
+            quality_finalize_if_dead(mut state, idx)
+            r.to_u64()
+        }
+        3u64 => { // NotifyTopology(pTopology)
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            state.quality_mgrs[idx].pin_count += 1u32
+            let next_has = a.rdx != 0u64
+            let next_g = QualityGraph { topology_va: 0u64, nodes: Map.new() }
+            if next_has {
+                match quality_build_graph(mut state, a.rdx) {
+                    .Ok(g) => next_g = move g
+                    .Err(hr) => {
+                        state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+                        quality_finalize_if_dead(mut state, idx)
+                        return hresult_to_rax(hr)
+                    }
+                }
+            }
+            if state.quality_mgrs[idx].shutdown {
+                if next_has { quality_release_graph(mut state, next_g) }
+                state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+                quality_finalize_if_dead(mut state, idx)
+                return hresult_to_rax(MF_E_SHUTDOWN)
+            }
+            let old_has = state.quality_mgrs[idx].has_graph
+            let old_g = QualityGraph {
+                topology_va: state.quality_mgrs[idx].graph.topology_va
+                nodes: Map.new()
+            }
+            if old_has {
+                let ok = state.quality_mgrs[idx].graph.nodes.keys_view()
+                for k in ok {
+                    if state.quality_mgrs[idx].graph.nodes.lookup(k) is .Some(qn) {
+                        old_g.nodes.insert(k, qn)
+                    }
+                }
+            }
+            quality_reset(mut state, idx)
+            state.quality_mgrs[idx].has_graph = next_has
+            state.quality_mgrs[idx].graph = move next_g
+            if old_has { quality_release_graph(mut state, old_g) }
+            state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+            quality_finalize_if_dead(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // NotifyPresentationClock(pClock)
+            let clk = a.rdx
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            if clk == 0u64 { return hresult_to_rax(E_POINTER) }
+            if state.quality_mgrs[idx].registering { return hresult_to_rax(MF_E_INVALIDREQUEST) }
+            if state.quality_mgrs[idx].clock_va == clk { return hresult_to_rax(S_OK) }
+            state.quality_mgrs[idx].registering = true
+            state.quality_mgrs[idx].pin_count += 1u32
+            let _ = com_call_add_ref(mut state, clk)
+            let sink_va = base + 8u64
+            let ahr = com_call1(mut state, clk, 11u64, sink_va)
+            let res_hr = if ahr < 0i32 {
+                state.quality_mgrs[idx].registering = false
+                com_call_release(mut state, clk)
+                ahr
+            } else if state.quality_mgrs[idx].shutdown {
+                state.quality_mgrs[idx].registering = false
+                let _ = com_call1(mut state, clk, 12u64, sink_va)
+                com_call_release(mut state, clk)
+                MF_E_SHUTDOWN
+            } else {
+                quality_reset(mut state, idx)
+                let old_clk = state.quality_mgrs[idx].clock_va
+                state.quality_mgrs[idx].clock_va = clk
+                let rhr = if old_clk != 0u64 {
+                    let r = com_call1(mut state, old_clk, 12u64, sink_va)
+                    com_call_release(mut state, old_clk)
+                    r
+                } else {
+                    S_OK
+                }
+                state.quality_mgrs[idx].registering = false
+                rhr
+            }
+            state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+            quality_finalize_if_dead(mut state, idx)
+            hresult_to_rax(res_hr)
+        }
+        5u64 => hresult_to_rax(quality_notify_sample(mut state, idx, true, a.rdx, low_u32(a.r8).cast_signed(), a.r9))
+        6u64 => hresult_to_rax(quality_notify_sample(mut state, idx, false, a.rdx, low_u32(a.r8).cast_signed(), a.r9))
+        7u64 => hresult_to_rax(quality_notify_quality_event(mut state, idx, a.rdx, a.r8))
+        8u64 => { // Shutdown
+            state.quality_mgrs[idx].pin_count += 1u32
+            state.quality_mgrs[idx].shutdown = true
+            quality_reset(mut state, idx)
+            let old_clk = state.quality_mgrs[idx].clock_va
+            state.quality_mgrs[idx].clock_va = 0u64
+            let old_has = state.quality_mgrs[idx].has_graph
+            let old_topo = state.quality_mgrs[idx].graph.topology_va
+            let old_nodes: Vec<u64> = []
+            if old_has {
+                let ok = state.quality_mgrs[idx].graph.nodes.keys_view()
+                for k in ok {
+                    if state.quality_mgrs[idx].graph.nodes.lookup(k) is .Some(qn) {
+                        old_nodes.push(qn.node_va)
+                    }
+                }
+            }
+            state.quality_mgrs[idx].has_graph = false
+            state.quality_mgrs[idx].graph.topology_va = 0u64
+            state.quality_mgrs[idx].graph.nodes.clear()
+            if old_clk != 0u64 {
+                let _ = com_call1(mut state, old_clk, 12u64, base + 8u64)
+                com_call_release(mut state, old_clk)
+            }
+            for nv in old_nodes { com_call_release(mut state, nv) }
+            if old_has { com_call_release(mut state, old_topo) }
+            state.quality_mgrs[idx].pin_count = sat_sub32(state.quality_mgrs[idx].pin_count, 1u32)
+            quality_finalize_if_dead(mut state, idx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_quality_sink(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if a.rcx < 8u64 {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    let base = a.rcx - 8u64
+    let .Some(idx) = state.quality_by_va.lookup(base) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.quality_mgrs[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => hresult_to_rax(quality_qi(mut state, base, a.rdx, a.r8))
+        1u64 => {
+            let r = sat_add32(state.quality_mgrs[idx].refs, 1u32)
+            state.quality_mgrs[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.quality_mgrs[idx].refs, 1u32)
+            state.quality_mgrs[idx].refs = r
+            quality_finalize_if_dead(mut state, idx)
+            r.to_u64()
+        }
+        3u64 => { // OnClockStart
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            quality_reset(mut state, idx)
+            state.quality_mgrs[idx].running = true
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // OnClockStop
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            quality_reset(mut state, idx)
+            state.quality_mgrs[idx].running = false
+            hresult_to_rax(S_OK)
+        }
+        5u64 => { // OnClockPause
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            state.quality_mgrs[idx].running = false
+            hresult_to_rax(S_OK)
+        }
+        6u64 => { // OnClockRestart
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            state.quality_mgrs[idx].running = true
+            hresult_to_rax(S_OK)
+        }
+        7u64 => { // OnClockSetRate(hnsSystemTime, flRate in xmm2)
+            if state.quality_mgrs[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let bits = low_u32(a.xmm2)
+            if !is_finite_f32_bits(bits) { return hresult_to_rax(E_INVALIDARG) }
+            let rate = f32_from_bits_safe(bits)
+            if rate != state.quality_mgrs[idx].rate {
+                quality_reset(mut state, idx)
+                state.quality_mgrs[idx].rate = rate
+            }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreateStandardQualityManager(ppQualityManager)`.
+pub fn mf_create_standard_quality_manager(
+    mut state: MfBState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    if !write_null_out(state, out_va) { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let vts: [u64; 2] = [state.vtables.quality_mgr, state.vtables.quality_sink]
+    let base = alloc_com_header(mut state, vts)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let idx = state.quality_mgrs.len()
+    state.quality_mgrs.push(QualityMgrEntry {
+        alive: true
+        base_va: base
+        refs: 1u32
+        pin_count: 0u32
+        shutdown: false
+        registering: false
+        clock_va: 0u64
+        has_graph: false
+        graph: QualityGraph { topology_va: 0u64, nodes: Map.new() }
+        running: false
+        rate: 1.0f32
+        timing: Map.new()
+        blocked: []
+        gen: 0u64
+    })
+    state.quality_by_va.insert(base, idx)
+    if write_guest_u64(state, out_va, base) < 0i32 {
+        com_call_release(mut state, base)
+        return E_POINTER
+    }
+    S_OK
+}

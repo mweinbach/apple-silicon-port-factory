@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for win32_mf_b (slot 0x34), covering export
+// registration, fail-closed MfBHost.Unavailable behavior, unaligned guest
+// pointers, tamper-checked headers, XMM float ABI, and mock-host lifecycles.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+namespace win32_mf_b
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn test_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try h.alloc(0u32, bytes)).ok() ?? 0u64
+}
+
+priv fn test_write_wide(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+priv fn test_read_wide(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    decode_utf16_strict(units.view_of()).ok() ?? ""
+}
+
+priv fn test_call_com(mut s: MfBState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEADu64
+}
+
+priv fn test_call_com_xmm(
+    mut s: MfBState,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    xmm1: u64,
+    xmm2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let a = Win64Args { rcx: obj, rdx, r8, r9, stack_args_va: 0u64, xmm0: 0u64, xmm1, xmm2, xmm3: 0u64 }
+    dispatch_va_with_host(mut s, fn_va, a) ?? 0xDEADu64
+}
+
+priv fn test_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Export catalog, band layout, registration & WineStub upgrade
+// ---------------------------------------------------------------------------
+
+test "exports table sorted, disjoint band, zero ordinals and data" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(MF_DLL, "mf.dll")
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_3400_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(EXPORT_COUNT, 12u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 12u64 * 16u64)
+    t_eq(DATA_EXPORT_COUNT, 0u64)
+    t_eq(FORWARD_COUNT, 0u64)
+    t_eq(FIXED_ORDINAL_COUNT, 0u64)
+    assert(COM_VTABLE_BASE >= DISPATCH_END)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+    t_eq(COM_VTABLE_COUNT, 425u64)
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert(false)
+            return
+        }
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id((i - 1u64).to_u32()) else {
+            assert(false)
+            return
+        }
+            assert(prev < name)
+        }
+        t_eq(export_id_by_name(name), .Some(i.to_u32()))
+        t_eq(ordinal_for_id(i.to_u32()), .None)
+        let .Some(va) = export_va(name) else {
+            assert(false)
+            return
+        }
+        t_eq(va, DISPATCH_BASE + i * DISPATCH_STRIDE)
+        assert(is_dispatch_va(va))
+        assert(!is_dispatch_va(va + 1u64))
+        t_eq(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va), .Some(i.to_u32()))
+    }
+    t_eq(export_name_by_id(12u32), .None)
+    t_eq(export_id_by_name("MFCreateMediaSession"), .None)
+    t_eq(export_id_by_name("MFCreateAudioRendererActivate"), .None)
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(!is_dispatch_va(COM_VTABLE_BASE + 8u64))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        assert(!s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+    }
+}
+
+test "register_exports respects existing concrete direct and upgrades WineStub" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("mf.dll", .Name("MFCreatePresentationClock"), .FnPtr(0x1111_2222u64))
+    reg.register_export("mf.dll", .Name("MFCreatePMPServer"), .WineStub { module: "mf.dll", key: .Name("MFCreatePMPServer"), syscall: false })
+
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err())
+
+    let added = register_exports(mut reg)
+    t_eq(added, 11u64)
+
+    let .Ok(r_clk) = (try reg.resolve_detailed("mf.dll", .Name("MFCreatePresentationClock"))) else {
+        assert(false)
+        return
+    }
+    assert(r_clk.target is .FnPtr(0x1111_2222u64))
+
+    let .Ok(r_pmp) = (try reg.resolve_detailed("mf.dll", .Name("MFCreatePMPServer"))) else {
+        assert(false)
+        return
+    }
+    let expected_pmp = export_va("MFCreatePMPServer") ?? 0u64
+    assert(r_pmp.target is .FnPtr(v) && v == expected_pmp)
+
+    // Re-registering is a no-op once all 12 are concrete.
+    t_eq(register_exports(mut reg), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed `MfBHost.Unavailable` & post-destroy dispatch
+// ---------------------------------------------------------------------------
+
+test "fail-closed Unavailable and post-destroy returns None" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let out = test_alloc(mut h, 64u64)
+        let guid_buf = test_alloc(mut h, 32u64)
+        guest_write_guid_raw(guid_buf, IID_IMFSCHEME_HANDLER)
+        let zero_a = Win64Args.default()
+
+        // Null pointer validation across exports
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreatePresentationClock", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreatePMPServer", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreatePMPMediaSession", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateAudioRenderer", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateSampleCopierMFT", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateStandardQualityManager", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateAggregateSource", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateSampleGrabberSinkActivate", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateProxyLocator", zero_a) ?? 0u64), E_POINTER)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateFileBlockMap", zero_a) ?? 0u64), E_POINTER)
+        // Retail CoCreateInstance parity: null ppv -> E_INVALIDARG
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateUrlmonSchemePlugin", zero_a) ?? 0u64), E_INVALIDARG)
+        t_eq(test_hr(dispatch_by_name(mut s, "MFCreateFileSchemePlugin", zero_a) ?? 0u64), E_INVALIDARG)
+
+        // AudioRenderer fails closed with MF_E_NO_AUDIO_PLAYBACK_DEVICE
+        t_eq(
+            test_hr(dispatch_by_name(mut s, "MFCreateAudioRenderer", Win64Args.from_regs(0u64, out, 0u64, 0u64, 0u64)) ?? 0u64),
+            MF_E_NO_AUDIO_PLAYBACK_DEVICE,
+        )
+        // PMPMediaSession without IN_PROCESS fails E_NOTIMPL; with IN_PROCESS fails E_NOTIMPL (no event queue)
+        t_eq(
+            test_hr(dispatch_by_name(mut s, "MFCreatePMPMediaSession", Win64Args.from_regs(0u64, 0u64, out, 0u64, 0u64)) ?? 0u64),
+            E_NOTIMPL,
+        )
+        t_eq(
+            test_hr(dispatch_by_name(mut s, "MFCreatePMPMediaSession", Win64Args.from_regs(MFPMPSESSION_IN_PROCESS.to_u64(), 0u64, out, 0u64, 0u64)) ?? 0u64),
+            E_NOTIMPL,
+        )
+        // Urlmon / File scheme plugins construct with Unavailable host (no external call needed),
+        // then reject unsupported IID and fail closed on BeginCreateObject.
+        guest_write_guid_raw(guid_buf, IID_IMFSAMPLE)
+        t_eq(
+            test_hr(dispatch_by_name(mut s, "MFCreateUrlmonSchemePlugin", Win64Args.from_regs(guid_buf, out, 0u64, 0u64, 0u64)) ?? 0u64),
+            E_NOINTERFACE,
+        )
+        t_eq(
+            test_hr(dispatch_by_name(mut s, "MFCreateFileSchemePlugin", Win64Args.from_regs(guid_buf, out, 0u64, 0u64, 0u64)) ?? 0u64),
+            E_NOINTERFACE,
+        )
+
+        // Unknown VA returns None
+        t_eq(dispatch_va(mut s, 0x1234u64, zero_a), .None)
+        t_eq(dispatch_by_id(mut s, 99u32, zero_a), .None)
+
+        s.destroy()
+        t_eq(dispatch_va(mut s, DISPATCH_BASE, zero_a), .None)
+        t_eq(dispatch_va(mut s, COM_VTABLE_BASE, zero_a), .None)
+        t_eq(dispatch_by_id(mut s, 0u32, zero_a), .None)
+        t_eq(dispatch_by_name(mut s, "MFCreatePMPServer", zero_a), .None)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unaligned pointers, PMP server, PresentationClock, ProxyLocator, Quality, Copier
+// ---------------------------------------------------------------------------
+
+test "PMPServer lock/unlock/underflow, QI and unaligned output" {
+    provide { port_guest_mem.GuestMemSys, MfBHost.Unavailable } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let buf = test_alloc(mut h, 32u64)
+        for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(buf + i, 0xCCu8) }
+        let unaligned_out = buf + 1u64
+
+        // Invalid flag rejected
+        t_eq(mf_create_pmp_server(mut s, 0x80u32, unaligned_out), E_INVALIDARG)
+        t_eq(mf_create_pmp_server(mut s, MFPMPSESSION_UNPROTECTED_PROCESS, unaligned_out), E_NOTIMPL)
+        t_eq(mf_create_pmp_server(mut s, MFPMPSESSION_IN_PROCESS, unaligned_out), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(buf), 0xCCu8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(buf + 9u64), 0xCCu8)
+        let srv = port_guest_mem.GuestMemSys.rd_u64(unaligned_out)
+        assert(srv != 0u64)
+
+        // Unlock underflow, lock/unlock
+        t_eq(test_hr(test_call_com(mut s, srv, 4u64, 0u64, 0u64, 0u64)), E_UNEXPECTED)
+        t_eq(test_hr(test_call_com(mut s, srv, 3u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, srv, 4u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, srv, 4u64, 0u64, 0u64, 0u64)), E_UNEXPECTED)
+
+        // CreateObjectByCLSID fails closed on Unavailable host
+        let g = test_alloc(mut h, 32u64)
+        guest_write_guid_raw(g, IID_IUNKNOWN)
+        t_eq(test_hr(test_call_com(mut s, srv, 5u64, g, g, buf + 16u64)), E_NOTIMPL)
+        // Output overlapping own COM header is rejected with E_POINTER
+        t_eq(test_hr(test_call_com(mut s, srv, 0u64, g, srv, 0u64)), E_POINTER)
+        // QI to IMFPMPServer succeeds
+        guest_write_guid_raw(g, IID_IMFPMP_SERVER)
+        t_eq(test_hr(test_call_com(mut s, srv, 0u64, g, buf + 16u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(buf + 16u64), srv)
+        t_eq(test_call_com(mut s, srv, 2u64, 0u64, 0u64, 0u64), 1u64)
+        t_eq(test_call_com(mut s, srv, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        s.destroy()
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+priv fn fake_com_init(obj_va: u64, vtbl_va: u64, fn_base: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(obj_va, vtbl_va)
+    for i in 0u64..48u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vtbl_va + i * 8u64, fn_base + i * 16u64)
+    }
+}
+
+priv layer MockClockHost(fake_obj: u64, fn_base: u64): MfBHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= fn_base && fn_va < fn_base + 48u64 * 16u64 && ((fn_va - fn_base) % 16u64) == 0u64
+    }
+    fn call_guest_xmm(fn_va: u64, _args: [u64], _xmm1_lo: u64, _xmm2_lo: u64) -> Option<u64> {
+        if fn_va < fn_base || fn_va >= fn_base + 48u64 * 16u64 { return .None }
+        let slot = (fn_va - fn_base) / 16u64
+        match slot {
+            0u64 => .Some(hresult_to_rax(E_NOINTERFACE))
+            1u64 => .Some(2u64)
+            2u64 => .Some(1u64)
+            3u64 => .Some(hresult_to_rax(MF_E_NO_EVENTS_AVAILABLE))
+            _ => .Some(hresult_to_rax(S_OK))
+        }
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 1u64 }
+    fn system_time_100ns() -> Option<i64> { .Some(50_000_000i64) }
+    fn notify_work_ready(_kind: WorkKind, _owner_id: u64) {}
+    fn co_create_instance(_clsid: port_bytes.Guid, _clsctx: u32, _riid: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> HostHrResult { .Unavailable }
+    fn prop_variant_clear(_pv_va: u64) -> HostHrResult { .Unavailable }
+    fn mf_create_event_queue() -> (i32, u64) { if fake_obj != 0u64 { (S_OK, fake_obj) } else { (E_NOTIMPL, 0u64) } }
+    fn mf_create_attributes(_initial_size: u32) -> (i32, u64) { if fake_obj != 0u64 { (S_OK, fake_obj) } else { (E_NOTIMPL, 0u64) } }
+    fn mf_create_media_type() -> (i32, u64) { if fake_obj != 0u64 { (S_OK, fake_obj) } else { (E_NOTIMPL, 0u64) } }
+    fn mf_create_media_event(_met: u32, _ext: port_bytes.Guid, _hr_status: i32, _pv_va: u64) -> (i32, u64) { (S_OK, fake_obj) }
+    fn mf_create_presentation_descriptor(_sd_vas: [u64]) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> (i32, u64) { (S_OK, fake_obj) }
+    fn mf_is_live_native_async_result(ptr_va: u64) -> bool { fake_obj != 0u64 && ptr_va == fake_obj }
+    fn mf_invoke_callback(_ar_va: u64) -> i32 { S_OK }
+    fn mf_put_work_item(_queue_id: u32, _cb_va: u64, _state_va: u64) -> i32 { S_OK }
+    fn mf_calculate_image_size(_subtype: port_bytes.Guid, _width: u32, _height: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn mf_init_media_type_from_wave_format_ex(_mt_va: u64, _wf_bytes: [u8]) -> i32 { S_OK }
+    fn mf_create_path_from_url(url: str) -> Result<str, i32> {
+        if url.starts_with("file:///C:/") {
+            let sub = url[8u64..url.len()].clone()
+            .Ok(sub.replace("/", "\\"))
+        } else if url.starts_with("file://localhost/C:/") {
+            let sub = url[17u64..url.len()].clone()
+            .Ok(sub.replace("/", "\\"))
+        } else {
+            .Err(E_INVALIDARG)
+        }
+    }
+    fn mf_begin_create_file(_a: u32, _o: u32, _f: u32, _p: str, _c: u64, _s: u64, _w: bool) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_end_create_file(_r: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_cancel_create_file(_c: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_byte_stream_on_stream(_i: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_source_resolver() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn collect_session_service_providers(_p: u64, _v: [u64], _s: port_bytes.Guid, _i: port_bytes.Guid, _o: u64) -> i32 { E_NOTIMPL }
+    fn url_open_blocking_stream(_u: str) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn get_full_path_name(raw_name: str) -> Result<str, u32> { .Ok(raw_name.replace("/", "\\")) }
+    fn resolve_guest_local_vfs(candidate: str) -> Result<str, u32> { .Ok(candidate.replace("/", "\\")) }
+    fn is_dos_device_name(p: str) -> bool { ascii_lower_str(p).ends_with("\\nul") }
+    fn block_file_open(_p: str, acc: u32, _sh: u32, _disp: u32, _fl: u32) -> Result<BlockFileInfo, i32> {
+        .Ok(BlockFileInfo {
+            handle: 77u64
+            win_path: "C:\\data\\cache.bin"
+            file_size: 4096u64
+            bytes_per_sector: 512u32
+            granted_access: acc
+        })
+    }
+    fn block_file_read_at(_h: u64, _off: u64, len: u64) -> Result<Vec<u8>, i32> {
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len { out.push(((i + 0x5Au64) & 0xFFu64).to_u8()) }
+        .Ok(move out)
+    }
+    fn block_file_write_at(_h: u64, _off: u64, _data: [u8]) -> i32 { S_OK }
+    fn block_file_size(_h: u64) -> Result<u64, i32> { .Ok(4096u64) }
+    fn block_file_set_len(_h: u64, _n: u64) -> i32 { S_OK }
+    fn block_file_flush(_h: u64) -> i32 { S_OK }
+    fn block_file_close(_h: u64) {}
+    fn audio_select_endpoint(_id: Option<str>) -> Result<AudioEndpointInfo, i32> {
+        let wf: Vec<u8> = Vec.with_capacity(40u64)
+        for _ in 0u64..40u64 { wf.push(0u8) }
+        .Ok(AudioEndpointInfo {
+            endpoint_id: "default-render"
+            channels: 2u16
+            sample_rate: 48_000u32
+            bits_per_sample: 32u16
+            block_align: 8u16
+            extensible_wf_bytes: move wf
+        })
+    }
+    fn audio_client_open(_id: str, _sf: u32, _hc: bool, _c: u32, _hs: bool, _sid: port_bytes.Guid, _wf: [u8]) -> Result<AudioClientInfo, i32> {
+        .Ok(AudioClientInfo {
+            handle: 99u64
+            capacity_frames: 480u32
+            clock_frequency: 48_000u64
+            volume_va: 0u64
+            channels_va: 0u64
+            policy_va: 0u64
+        })
+    }
+    fn audio_client_start(_h: u64) -> i32 { S_OK }
+    fn audio_client_stop(_h: u64, _r: bool) -> i32 { S_OK }
+    fn audio_client_position(_h: u64) -> Result<(u64, i64), i32> { .Ok((0u64, 50_000_000i64)) }
+    fn audio_client_padding(_h: u64) -> Result<u32, i32> { .Ok(0u32) }
+    fn audio_client_submit_f32(_h: u64, _d: [u8]) -> i32 { S_OK }
+    fn audio_client_close(_h: u64) {}
+}
+
+test "PresentationClock start/pause/stop/properties and unaligned GetProperties" {
+    provide { port_guest_mem.GuestMemSys, MockClockHost(0u64, 0xFFFF_4000_34FF_0000u64) } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let sc = test_alloc(mut h, 128u64)
+        t_eq(mf_create_presentation_clock(mut s, sc), S_OK)
+        let clk = port_guest_mem.GuestMemSys.rd_u64(sc)
+
+        // Characteristics = 10MHz
+        t_eq(test_hr(test_call_com(mut s, clk, 3u64, sc + 8u64, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64), MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ)
+        // Initial state stopped, no time source
+        t_eq(test_hr(test_call_com(mut s, clk, 6u64, 0u64, sc + 8u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64), MFCLOCK_STATE_STOPPED)
+        t_eq(test_hr(test_call_com(mut s, clk, 9u64, sc + 16u64, 0u64, 0u64)), MF_E_CLOCK_NO_TIME_SOURCE)
+
+        // Start at 1234, pause, check time, stop
+        t_eq(test_hr(test_call_com(mut s, clk, 13u64, 1234u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, clk, 6u64, 0u64, sc + 8u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64), MFCLOCK_STATE_RUNNING)
+        t_eq(test_hr(test_call_com(mut s, clk, 10u64, sc + 16u64, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(sc + 16u64), 1234u64)
+        t_eq(test_hr(test_call_com(mut s, clk, 15u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, clk, 6u64, 0u64, sc + 8u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64), MFCLOCK_STATE_PAUSED)
+        t_eq(test_hr(test_call_com(mut s, clk, 14u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, clk, 10u64, sc + 16u64, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(sc + 16u64), 0u64)
+
+        // Unaligned 48-byte GetProperties
+        for i in 0u64..52u64 { port_guest_mem.GuestMemSys.wr_u8(sc + 32u64 + i, 0xABu8) }
+        let prop = sc + 33u64
+        t_eq(test_hr(test_call_com(mut s, clk, 7u64, prop, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(sc + 32u64), 0xABu8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(prop + 48u64), 0xABu8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(prop + 32u64), MF_TICKS_PER_SECOND)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(prop + 40u64), 50_000u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(prop + 44u64), 1u32)
+
+        t_eq(test_call_com(mut s, clk, 2u64, 0u64, 0u64, 0u64), 0u64)
+        s.destroy_with_host()
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+test "ProxyLocator direct mode, IPv6 canonicalization, Clone and QualityManager clock sink" {
+    provide { port_guest_mem.GuestMemSys, MockClockHost(0u64, 0xFFFF_4000_34FF_0000u64) } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let sc = test_alloc(mut h, 512u64)
+        test_write_wide(sc, "http")
+        // Null/auto proxy config fails closed with MF_E_NET_UNSUPPORTED_CONFIGURATION
+        t_eq(mf_create_proxy_locator(mut s, sc, 0u64, sc + 64u64), MF_E_NET_UNSUPPORTED_CONFIGURATION)
+        // Unsupported scheme rejected
+        test_write_wide(sc + 32u64, "ftp")
+        t_eq(mf_create_proxy_locator(mut s, sc + 32u64, 0u64, sc + 64u64), MF_E_UNSUPPORTED_SCHEME)
+        // Construct a direct-mode locator via shared config and test full lifecycle
+        let cfg_idx = s.proxy_configs.len()
+        s.proxy_configs.push(ProxyConfigEntry {
+            alive: true
+            refs: 0u32
+            protocol: "http"
+            has_manual: false
+            manual: ProxyManual { endpoint: [], bypass_local: false, exceptions: [] }
+            last_proxy_result: S_OK
+        })
+        let loc = alloc_proxy_locator(mut s, cfg_idx, .Idle)
+        assert(loc != 0u64)
+
+        // Clone shares config
+        t_eq(test_hr(test_call_com(mut s, loc, 7u64, sc + 72u64, 0u64, 0u64)), S_OK)
+        let cloned = port_guest_mem.GuestMemSys.rd_u64(sc + 72u64)
+        assert(cloned != 0u64 && cloned != loc)
+
+        // FindFirstProxy(host, url, 0) for example.com (direct = empty string)
+        test_write_wide(sc + 128u64, "example.com")
+        test_write_wide(sc + 256u64, "http://example.com/stream")
+        t_eq(test_hr(test_call_com(mut s, loc, 3u64, sc + 128u64, sc + 256u64, 0u64)), S_OK)
+        // Scheme mismatch rejected
+        test_write_wide(sc + 256u64, "https://example.com/stream")
+        t_eq(test_hr(test_call_com(mut s, loc, 3u64, sc + 128u64, sc + 256u64, 0u64)), MF_E_UNSUPPORTED_SCHEME)
+        // IPv6 canonicalization matches
+        test_write_wide(sc + 128u64, "[2001:0db8:0000:0000::1]")
+        test_write_wide(sc + 256u64, "http://[2001:db8::1]:8080/a")
+        t_eq(test_hr(test_call_com(mut s, loc, 3u64, sc + 128u64, sc + 256u64, 0u64)), S_OK)
+        // Slot 6 = GetCurrentProxy(buf, pcch)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 80u64, 16u32)
+        t_eq(test_hr(test_call_com(mut s, loc, 6u64, sc + 88u64, sc + 80u64, 0u64)), S_OK)
+        t_eq(test_read_wide(sc + 88u64), "")
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 80u64), 1u32)
+        // Slot 5 = RegisterProxyResult(S_OK) while at Direct
+        t_eq(test_hr(test_call_com(mut s, loc, 5u64, 0u64, 0u64, 0u64)), S_OK)
+        // FindNextProxy returns S_FALSE after single entry
+        t_eq(test_hr(test_call_com(mut s, loc, 4u64, 0u64, 0u64, 0u64)), S_FALSE)
+        t_eq(test_call_com(mut s, cloned, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(test_call_com(mut s, loc, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // QualityManager creation, QI to IMFClockStateSink, OnClockSetRate via xmm2, Shutdown
+        t_eq(mf_create_standard_quality_manager(mut s, sc + 64u64), S_OK)
+        let qm = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+        guest_write_guid_raw(sc, IID_IMFCLOCK_STATE_SINK)
+        t_eq(test_hr(test_call_com(mut s, qm, 0u64, sc, sc + 72u64, 0u64)), S_OK)
+        let qs = port_guest_mem.GuestMemSys.rd_u64(sc + 72u64)
+        t_eq(qs, qm + 8u64)
+        // OnClockSetRate with 2.0f32 in xmm2
+        t_eq(test_hr(test_call_com_xmm(mut s, qs, 7u64, 0u64, 0u64, 0u64, 0u64, 0x4000_0000u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, qm, 8u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_call_com(mut s, qs, 2u64, 0u64, 0u64, 0u64), 1u64)
+        t_eq(test_call_com(mut s, qm, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        s.destroy_with_host()
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+test "SampleCopierMFT stream limits and type-not-set checks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let fn_base = 0xFFFF_4000_34FF_0000u64
+        let fake_obj = test_alloc(mut h, 16u64)
+        let fake_vtbl = test_alloc(mut h, 48u64 * 8u64)
+        fake_com_init(fake_obj, fake_vtbl, fn_base)
+        provide { MockClockHost(fake_obj, fn_base) } {
+            let s = new()
+            let sc = test_alloc(mut h, 512u64)
+            t_eq(mf_create_sample_copier_mft(mut s, sc), S_OK)
+            let mft = port_guest_mem.GuestMemSys.rd_u64(sc)
+            assert(mft != 0u64)
+
+            // GetStreamLimits(pInMin, pInMax, pOutMin, pOutMax)
+            port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, sc + 20u64)
+            t_eq(
+                test_hr(dispatch_va_with_host(
+                    mut s,
+                    port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(mft) + 3u64 * 8u64),
+                    Win64Args.from_regs(mft, sc + 8u64, sc + 12u64, sc + 16u64, sc + 24u64),
+                ) ?? 0u64),
+                S_OK,
+            )
+            // GetStreamCount -> 1, 1
+            t_eq(test_hr(test_call_com(mut s, mft, 4u64, sc + 8u64, sc + 12u64, 0u64)), S_OK)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64), 1u32)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 12u64), 1u32)
+            // GetStreamIDs -> E_NOTIMPL
+            t_eq(test_hr(test_call_com(mut s, mft, 5u64, 1u64, sc + 8u64, 1u64)), E_NOTIMPL)
+            // Invalid stream ID
+            t_eq(test_hr(test_call_com(mut s, mft, 13u64, 1u64, 0u64, sc + 16u64)), MF_E_INVALIDSTREAMNUMBER)
+            // GetInputAvailableType: 0=VIDEO, 1=AUDIO, 2=MF_E_NO_MORE_TYPES
+            t_eq(test_hr(test_call_com(mut s, mft, 13u64, 0u64, 0u64, sc + 16u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, mft, 13u64, 0u64, 1u64, sc + 16u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, mft, 13u64, 0u64, 2u64, sc + 16u64)), MF_E_NO_MORE_TYPES)
+            // GetOutputAvailableType before Set -> MF_E_NO_MORE_TYPES
+            t_eq(test_hr(test_call_com(mut s, mft, 14u64, 0u64, 0u64, sc + 16u64)), MF_E_NO_MORE_TYPES)
+            // GetInputCurrentType before Set -> MF_E_TRANSFORM_TYPE_NOT_SET
+            t_eq(test_hr(test_call_com(mut s, mft, 17u64, 0u64, sc + 16u64, 0u64)), MF_E_TRANSFORM_TYPE_NOT_SET)
+            // ProcessMessage FLUSH/DRAIN succeed
+            t_eq(test_hr(test_call_com(mut s, mft, 23u64, MFT_MESSAGE_COMMAND_FLUSH.to_u64(), 0u64, 0u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, mft, 23u64, MFT_MESSAGE_COMMAND_DRAIN.to_u64(), 0u64, 0u64)), S_OK)
+            // ProcessOutput with null pdwStatus -> E_POINTER
+            let _ = guest_zero(sc + 32u64, 32u64)
+            t_eq(test_hr(test_call_com(mut s, mft, 25u64, 0u64, 1u64, sc + 32u64)), E_POINTER)
+            t_eq(test_call_com(mut s, mft, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+            // PMPMediaSession + GetService(MF_PMP_SERVER_CONTEXT) + GetClock + Shutdown
+            t_eq(mf_create_pmp_media_session(mut s, MFPMPSESSION_IN_PROCESS, 0u64, sc + 64u64, sc + 72u64), S_OK)
+            let sess = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            assert(sess != 0u64)
+            t_eq(port_guest_mem.GuestMemSys.rd_u64(sc + 72u64), 0u64)
+            guest_write_guid_raw(sc, IID_IMFGET_SERVICE)
+            t_eq(test_hr(test_call_com(mut s, sess, 0u64, sc, sc + 80u64, 0u64)), S_OK)
+            let svc = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+            t_eq(svc, sess + 8u64)
+            guest_write_guid_raw(sc, MF_PMP_SERVER_CONTEXT)
+            guest_write_guid_raw(sc + 16u64, IID_IMFPMP_SERVER)
+            t_eq(test_hr(test_call_com(mut s, svc, 3u64, sc, sc + 16u64, sc + 88u64)), S_OK)
+            let pmp_srv = port_guest_mem.GuestMemSys.rd_u64(sc + 88u64)
+            assert(pmp_srv != 0u64)
+            t_eq(test_call_com(mut s, pmp_srv, 2u64, 0u64, 0u64, 0u64), 1u64)
+            t_eq(test_hr(test_call_com(mut s, sess, 14u64, sc + 96u64, 0u64, 0u64)), S_OK)
+            let sclk = port_guest_mem.GuestMemSys.rd_u64(sc + 96u64)
+            assert(sclk != 0u64)
+            t_eq(test_call_com(mut s, sclk, 2u64, 0u64, 0u64, 0u64), 1u64)
+            t_eq(test_hr(test_call_com(mut s, sess, 15u64, sc + 104u64, 0u64, 0u64)), S_OK)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 104u64), 0u32)
+            let _ = guest_zero(sc + 32u64, 24u64)
+            t_eq(test_hr(test_call_com(mut s, sess, 9u64, 0u64, sc + 32u64, 0u64)), MF_E_INVALIDREQUEST)
+            t_eq(test_hr(test_call_com(mut s, sess, 12u64, 0u64, 0u64, 0u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, sess, 13u64, 0u64, 0u64, 0u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, sess, 15u64, sc + 104u64, 0u64, 0u64)), MF_E_SHUTDOWN)
+            t_eq(test_call_com(mut s, svc, 2u64, 0u64, 0u64, 0u64), 1u64)
+            t_eq(test_call_com(mut s, sess, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+            // AudioRenderer creation, characteristics, stream sink, handler major type, shutdown
+            t_eq(mf_create_audio_renderer(mut s, 0u64, sc + 64u64), S_OK)
+            let sar = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            assert(sar != 0u64)
+            t_eq(test_hr(test_call_com(mut s, sar, 3u64, sc + 72u64, 0u64, 0u64)), S_OK)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 72u64), MEDIASINK_FIXED_STREAMS | MEDIASINK_CAN_PREROLL)
+            t_eq(test_hr(test_call_com(mut s, sar, 6u64, sc + 72u64, 0u64, 0u64)), S_OK)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 72u64), 1u32)
+            t_eq(test_hr(test_call_com(mut s, sar, 7u64, 1u64, sc + 80u64, 0u64)), MF_E_INVALIDINDEX)
+            t_eq(test_hr(test_call_com(mut s, sar, 7u64, 0u64, sc + 80u64, 0u64)), S_OK)
+            let strm = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+            t_eq(test_hr(test_call_com(mut s, strm, 9u64, sc + 88u64, 0u64, 0u64)), S_OK)
+            let hdl = port_guest_mem.GuestMemSys.rd_u64(sc + 88u64)
+            t_eq(test_hr(test_call_com(mut s, hdl, 8u64, sc + 96u64, 0u64, 0u64)), S_OK)
+            assert(guest_read_guid_raw(sc + 96u64) == MF_MEDIA_TYPE_AUDIO)
+            t_eq(test_hr(test_call_com(mut s, hdl, 5u64, 1u64, sc + 112u64, 0u64)), MF_E_NO_MORE_TYPES)
+            t_eq(test_hr(test_call_com(mut s, hdl, 7u64, sc + 112u64, 0u64, 0u64)), MF_E_NOT_INITIALIZED)
+            t_eq(test_hr(test_call_com(mut s, sar, 11u64, 0u64, 0u64, 0u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, sar, 11u64, 0u64, 0u64, 0u64)), MF_E_SHUTDOWN)
+            t_eq(test_hr(test_call_com(mut s, hdl, 4u64, sc + 72u64, 0u64, 0u64)), MF_E_STREAMSINK_REMOVED)
+            t_eq(test_call_com(mut s, hdl, 2u64, 0u64, 0u64, 0u64), 2u64)
+            t_eq(test_call_com(mut s, strm, 2u64, 0u64, 0u64, 0u64), 1u64)
+            t_eq(test_call_com(mut s, sar, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+            // SampleGrabberSinkActivate: null args -> E_INVALIDARG; valid args -> S_OK, ActivateObject, ShutdownObject, DetachObject
+            t_eq(mf_create_sample_grabber_sink_activate(mut s, 0u64, fake_obj, sc + 64u64), E_INVALIDARG)
+            t_eq(mf_create_sample_grabber_sink_activate(mut s, fake_obj, 0u64, sc + 64u64), E_INVALIDARG)
+            t_eq(mf_create_sample_grabber_sink_activate(mut s, fake_obj, fake_obj, sc + 64u64), S_OK)
+            let gact = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            assert(gact != 0u64)
+            guest_write_guid_raw(sc, IID_IMFMEDIA_SINK)
+            t_eq(test_hr(test_call_com(mut s, gact, 33u64, sc, sc + 72u64, 0u64)), S_OK)
+            let gsink = port_guest_mem.GuestMemSys.rd_u64(sc + 72u64)
+            assert(gsink != 0u64)
+            t_eq(test_hr(test_call_com(mut s, gsink, 6u64, sc + 80u64, 0u64, 0u64)), S_OK)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 80u64), 1u32)
+            t_eq(test_hr(test_call_com(mut s, gact, 34u64, 0u64, 0u64, 0u64)), S_OK)
+            t_eq(test_hr(test_call_com(mut s, gact, 35u64, 0u64, 0u64, 0u64)), S_OK)
+            t_eq(test_call_com(mut s, gsink, 2u64, 0u64, 0u64, 0u64), 0u64)
+            t_eq(test_call_com(mut s, gact, 2u64, 0u64, 0u64, 0u64), 0u64)
+            // AggregateSource with fake_obj (GetElementCount returns MF_E_NO_EVENTS_AVAILABLE)
+            assert(mf_create_aggregate_source(mut s, fake_obj, sc + 64u64) < 0i32)
+
+            // UrlmonSchemePlugin rejects mutually exclusive flags and MF_RESOLUTION_WRITE
+            guest_write_guid_raw(sc, IID_IMFSCHEME_HANDLER)
+            t_eq(mf_create_urlmon_scheme_plugin(mut s, sc, sc + 64u64), S_OK)
+            let up = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            test_write_wide(sc + 128u64, "file:///C:/a.bin")
+            let stk = test_alloc(mut h, 32u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, fake_obj)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 0u64)
+            let begin_va = port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(up) + 3u64 * 8u64)
+            let excl = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM).to_u64()
+            t_eq(
+                test_hr(dispatch_va_with_host(mut s, begin_va, Win64Args.from_regs(up, sc + 128u64, excl, 0u64, stk)) ?? 0u64),
+                MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS,
+            )
+            t_eq(
+                test_hr(dispatch_va_with_host(mut s, begin_va, Win64Args.from_regs(up, sc + 128u64, MF_RESOLUTION_WRITE.to_u64(), 0u64, stk)) ?? 0u64),
+                E_INVALIDARG,
+            )
+            t_eq(test_call_com(mut s, up, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+            // FileBlockMap via 8-arg dispatch_va_with_host
+            let bm_va = export_va("MFCreateFileBlockMap") ?? 0u64
+            test_write_wide(sc + 128u64, "C:\\data\\cache.bin")
+            port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, 3u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 24u64, sc + 64u64)
+            t_eq(
+                test_hr(dispatch_va_with_host(mut s, bm_va, Win64Args.from_regs(1024u64, sc + 128u64, GENERIC_READ_ACCESS.to_u64(), 0u64, stk)) ?? 0u64),
+                S_OK,
+            )
+            let bm = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            assert(bm != 0u64)
+            t_eq(test_call_com(mut s, bm, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+            s.destroy_with_host()
+        }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+test "FileBlockMap sector align, CRUD, Trim, Commit, GetBlock, cache440 bridge & URL guards" {
+    provide { port_guest_mem.GuestMemSys, MockClockHost(0u64, 0xFFFF_4000_34FF_0000u64) } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let s = new()
+        let sc = test_alloc(mut h, 256u64)
+        let name_va = sc
+        let out_va = sc + 128u64
+        test_write_wide(name_va, "C:\\data\\cache.bin")
+
+        // Reject 0 block size, > MAX_BLOCK_SIZE, FILE_SHARE_WRITE, overlap
+        t_eq(mf_create_file_block_map(mut s, 0u32, name_va, GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS, 0u32, 0u64, 3u32, 0u32, out_va), E_INVALIDARG)
+        t_eq(mf_create_file_block_map(mut s, MAX_BLOCK_SIZE + 1u32, name_va, GENERIC_READ_ACCESS, 0u32, 0u64, 3u32, 0u32, out_va), E_INVALIDARG)
+        t_eq(mf_create_file_block_map(mut s, 512u32, name_va, GENERIC_READ_ACCESS, FILE_SHARE_WRITE, 0u64, 3u32, 0u32, out_va), E_INVALIDARG)
+        t_eq(mf_create_file_block_map(mut s, 512u32, name_va, GENERIC_READ_ACCESS, 0u32, 0u64, 3u32, 0u32, name_va + 2u64), E_INVALIDARG)
+        // Reject UNC & DOS device
+        test_write_wide(sc + 64u64, "\\\\server\\share\\x.bin")
+        t_eq(mf_create_file_block_map(mut s, 512u32, sc + 64u64, GENERIC_READ_ACCESS, 0u32, 0u64, 3u32, 0u32, out_va), E_INVALIDARG)
+        test_write_wide(sc + 64u64, "C:\\data\\NUL")
+        t_eq(mf_create_file_block_map(mut s, 512u32, sc + 64u64, GENERIC_READ_ACCESS, 0u32, 0u64, 3u32, 0u32, out_va), E_INVALIDARG)
+
+        // Request 700 bytes -> rounds up to 1024 (2 sectors); file_size 4096 -> 4 blocks
+        t_eq(mf_create_file_block_map(mut s, 700u32, name_va, GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS, 0u32, 0u64, 3u32, 0u32, out_va), S_OK)
+        let bm = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert(bm != 0u64)
+        assert(local_block_map_id(s, bm).is_some())
+        assert(block_map_is_open(s, bm))
+        assert(block_map_can_write(s, bm))
+
+        t_eq(test_hr(test_call_com(mut s, bm, 3u64, sc + 136u64, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 136u64), 4u32)
+        t_eq(test_hr(test_call_com(mut s, bm, 4u64, sc + 136u64, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 136u64), 1024u32)
+
+        // Exclusive cache440 claim
+        t_eq(block_map_claim_cache(mut s, bm), S_OK)
+        t_eq(block_map_claim_cache(mut s, bm), MF_E_INVALIDREQUEST)
+        block_map_release_cache(mut s, bm)
+
+        // Cache-only GetBlock on unloaded disk block -> MF_E_INVALIDREQUEST
+        t_eq(test_hr(test_call_com(mut s, bm, 8u64, 0u64, 1u64, sc + 144u64)), MF_E_INVALIDREQUEST)
+        // Load synchronously via bridge helper -> fills with 0x5A + i
+        let .Ok(buf0) = block_map_load_sync(mut s, bm, 0u32) else {
+            assert(false)
+            return
+        }
+        t_eq(test_hr(test_call_com(mut s, buf0, 3u64, sc + 152u64, sc + 160u64, sc + 164u64)), S_OK)
+        let data_ptr = port_guest_mem.GuestMemSys.rd_u64(sc + 152u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 160u64), 1024u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(data_ptr), 0x5Au8)
+        t_eq(test_hr(test_call_com(mut s, buf0, 6u64, 128u64, 0u64, 0u64)), E_NOTIMPL)
+        t_eq(test_hr(test_call_com(mut s, buf0, 4u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(test_hr(test_call_com(mut s, bm, 7u64, buf0, 0u64, 0u64)), S_OK)
+        t_eq(block_map_flush_sync(mut s, bm), S_OK)
+        t_eq(test_call_com(mut s, buf0, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // CreateBlock + TrimEndingBlocks refuses while buffer live, succeeds after release
+        t_eq(test_hr(test_call_com(mut s, bm, 5u64, sc + 136u64, sc + 144u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sc + 136u64), 4u32)
+        let buf4 = port_guest_mem.GuestMemSys.rd_u64(sc + 144u64)
+        t_eq(test_hr(test_call_com(mut s, bm, 6u64, 1u64, 0u64, 0u64)), E_UNEXPECTED)
+        t_eq(test_call_com(mut s, buf4, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(test_hr(test_call_com(mut s, bm, 6u64, 1u64, 0u64, 0u64)), S_OK)
+
+        // Tampered COM header rejected
+        let saved_vt = port_guest_mem.GuestMemSys.rd_u64(bm)
+        port_guest_mem.GuestMemSys.wr_u64(bm, saved_vt ^ 0x10u64)
+        t_eq(local_block_map_id(s, bm), .None)
+        port_guest_mem.GuestMemSys.wr_u64(bm, saved_vt)
+
+        // Close -> GetBlock returns MF_E_SHUTDOWN
+        t_eq(test_hr(test_call_com(mut s, bm, 13u64, 0u64, 0u64, 0u64)), S_OK)
+        assert(!block_map_is_open(s, bm))
+        t_eq(test_hr(test_call_com(mut s, bm, 8u64, 0u64, 0u64, sc + 144u64)), MF_E_SHUTDOWN)
+        t_eq(test_call_com(mut s, bm, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // URL local guest-VFS guards
+        assert(validate_and_decode_file_url("file:///C:/media/clip.mp4").is_ok())
+        assert(validate_and_decode_file_url("file://localhost/C:/media/clip.mp4").is_ok())
+        t_eq(validate_and_decode_file_url("https://example.com/a.mp4").err(), .Some(MF_E_UNSUPPORTED_SCHEME))
+        t_eq(validate_and_decode_file_url("file://remote/share/a.mp4").err(), .Some(MF_E_UNSUPPORTED_SCHEME))
+        t_eq(validate_and_decode_file_url("file:///C:/a%00b.mp4").err(), .Some(MF_E_UNSUPPORTED_SCHEME))
+        t_eq(validate_and_decode_file_url("not-a-url").err(), .Some(E_INVALIDARG))
+        t_eq(validate_and_decode_file_url("").err(), .Some(E_INVALIDARG))
+
+        // UrlmonSchemePlugin + FileSchemePlugin dispatch via 8-arg / 2-arg export tokens
+        guest_write_guid_raw(sc, IID_IMFSCHEME_HANDLER)
+        t_eq(mf_create_urlmon_scheme_plugin(mut s, sc, out_va), S_OK)
+        let up = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        t_eq(test_call_com(mut s, up, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(mf_create_file_scheme_plugin(mut s, sc, out_va), S_OK)
+        let fp = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        t_eq(test_call_com(mut s, fp, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // Unexported-to-DLL SAR activate bridge: DetachObject returns E_NOTIMPL
+        t_eq(create_audio_renderer_activate(mut s, out_va), S_OK)
+        let act = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        t_eq(test_hr(test_call_com(mut s, act, 35u64, 0u64, 0u64, 0u64)), E_NOTIMPL)
+        // Setting both ENDPOINT_ID and ENDPOINT_ROLE -> E_INVALIDARG on ActivateObject
+        guest_write_guid_raw(sc, MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID)
+        test_write_wide(sc + 32u64, "default-render")
+        t_eq(test_hr(test_call_com(mut s, act, 25u64, sc, sc + 32u64, 0u64)), S_OK)
+        guest_write_guid_raw(sc, MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE)
+        t_eq(test_hr(test_call_com(mut s, act, 21u64, sc, 0u64, 0u64)), S_OK)
+        guest_write_guid_raw(sc, IID_IMFMEDIA_SINK)
+        t_eq(test_hr(test_call_com(mut s, act, 33u64, sc, out_va + 8u64, 0u64)), E_INVALIDARG)
+        t_eq(test_call_com(mut s, act, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        assert(!pump_pending_step(mut s))
+        s.destroy_with_host()
+        let _ = (try h.destroy()).is_ok()
+    }
+}

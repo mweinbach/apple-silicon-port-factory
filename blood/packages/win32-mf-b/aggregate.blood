@@ -1,0 +1,1326 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/aggregate.rs and
+// aggregate/{control,descriptors,events}.rs (mfidl.h; Wine 12.0-rc2 dlls/mf/mf.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Aggregate fixed-presentation media sources behind one `IMFMediaSource`
+/// (`MFCreateAggregateSource`, plus `expose_stream_descriptor` bridge).
+namespace win32_mf_b
+
+@derive(Copy, Eq)
+priv enum AggPhase {
+    Stopped
+    Playing
+    Paused
+}
+
+@derive(Copy, Eq)
+priv enum AggExpected {
+    None
+    Start
+    Stop
+    Pause
+}
+
+@derive(Copy, Eq)
+priv struct AggBinding {
+    public_va: u64
+    is_default: bool
+}
+
+priv struct AggMember {
+    source_va: u64
+    original_pd_va: u64
+    stream_start: u64
+    stream_end: u64
+    by_id: Map<u32, u64>
+}
+
+@derive(Copy)
+priv struct AggNotice {
+    kind_tag: u8 // 0=Event, 1=Stream, 2=Signal
+    met: u32
+    hr_status: i32
+    obj_va: u64
+    has_time: bool
+    time_val: i64
+}
+
+priv struct AggPending {
+    active: bool
+    waiting: Vec<AggExpected>
+    kind: u32
+    has_time: bool
+    time_val: i64
+    status: i32
+    phase: AggPhase
+}
+
+@derive(Copy)
+priv struct AggDescEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    attr_idx: u64
+    stream_id: u32
+    original_va: u64
+}
+
+@derive(Copy)
+priv struct AggStreamEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    parent_idx: u64
+    parent_gen: u64
+    stream_index: u64
+    child_va: u64
+}
+
+@derive(Copy)
+priv struct AggListenerEntry {
+    alive: bool
+    va: u64
+    refs: u32
+    owner_idx: u64
+    owner_gen: u64
+    member_idx: u64
+    calling: bool
+    again: bool
+}
+
+priv struct AggSourceEntry {
+    alive: bool
+    gen: u64
+    va: u64
+    refs: u32
+    pin_count: u32
+    members: Vec<AggMember>
+    streams: Vec<AggBinding>
+    master_pd_va: u64
+    queue_va: u64
+    shutdown: bool
+    issuing: bool
+    draining: bool
+    notices: Vec<AggNotice>
+    subscribed: Vec<bool>
+    active: Vec<bool>
+    stream_vas: Vec<u64> // weak ref to AggStreamEntry VA (0 if none)
+    announced: Vec<bool>
+    ended: Vec<bool>
+    sent_end: bool
+    phase: AggPhase
+    pending: AggPending
+}
+
+priv fn agg_pending_empty() -> AggPending {
+    AggPending {
+        active: false
+        waiting: []
+        kind: 0u32
+        has_time: false
+        time_val: 0i64
+        status: S_OK
+        phase: .Stopped
+    }
+}
+
+priv fn agg_release_notices(mut state: MfBState, list: Vec<AggNotice>) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    for n in list {
+        if n.kind_tag == 0u8 || n.kind_tag == 1u8 {
+            com_call_release(mut state, n.obj_va)
+        }
+    }
+}
+
+priv fn agg_source_finalize_if_dead(mut state: MfBState, idx: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if !state.agg_sources[idx].alive { return }
+    if state.agg_sources[idx].refs > 0u32 || state.agg_sources[idx].pin_count > 0u32 { return }
+    let va = state.agg_sources[idx].va
+    let queue = state.agg_sources[idx].queue_va
+    let master = state.agg_sources[idx].master_pd_va
+    let rels: Vec<u64> = []
+    for m in state.agg_sources[idx].members {
+        rels.push(m.source_va)
+        rels.push(m.original_pd_va)
+    }
+    for b in state.agg_sources[idx].streams {
+        rels.push(b.public_va)
+    }
+    let notices = state.agg_sources[idx].notices.clone()
+    state.agg_sources[idx].notices.clear()
+    state.agg_sources[idx].members.clear()
+    state.agg_sources[idx].streams.clear()
+    state.agg_sources[idx].queue_va = 0u64
+    state.agg_sources[idx].master_pd_va = 0u64
+    state.agg_sources[idx].alive = false
+    let _ = state.agg_source_by_va.remove(va)
+    free_com_header(mut state, va)
+    agg_release_notices(mut state, notices)
+    com_call_release(mut state, queue)
+    com_call_release(mut state, master)
+    for p in rels { com_call_release(mut state, p) }
+}
+
+/// Expose `original_sd_va` under a remapped `stream_id` while sharing its media type handler.
+/// Transfers ownership of `original_sd_va` on success; caller retains on error.
+pub fn expose_stream_descriptor(
+    mut state: MfBState,
+    original_sd_va: u64,
+    stream_id: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if original_sd_va == 0u64 { return .Err(E_POINTER) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let vts: [u64; 1] = [state.vtables.agg_desc]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let attr_idx = attr_store_new(mut state)
+    let idx = state.agg_descs.len()
+    state.agg_descs.push(AggDescEntry {
+        alive: true
+        va
+        refs: 1u32
+        attr_idx
+        stream_id
+        original_va: original_sd_va
+    })
+    state.agg_desc_by_va.insert(va, idx)
+    let chr = com_call1(mut state, original_sd_va, 32u64, va)
+    if chr < 0i32 {
+        // Detach without releasing caller's original_sd_va
+        state.agg_descs[idx].original_va = 0u64
+        com_call_release(mut state, va)
+        return .Err(chr)
+    }
+    .Ok(va)
+}
+
+priv fn dispatch_agg_desc(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.agg_desc_by_va.lookup(a.rcx) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.agg_descs[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if slot == 0u64 {
+        if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+        let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IMFATTRIBUTES || iid == IID_IMFSTREAM_DESCRIPTOR {
+            state.agg_descs[idx].refs = sat_add32(state.agg_descs[idx].refs, 1u32)
+            return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+        }
+        return hresult_to_rax(E_NOINTERFACE)
+    }
+    if slot == 1u64 {
+        let r = sat_add32(state.agg_descs[idx].refs, 1u32)
+        state.agg_descs[idx].refs = r
+        return r.to_u64()
+    }
+    if slot == 2u64 {
+        let r = sat_sub32(state.agg_descs[idx].refs, 1u32)
+        state.agg_descs[idx].refs = r
+        if r == 0u32 {
+            let va = state.agg_descs[idx].va
+            let aidx = state.agg_descs[idx].attr_idx
+            let orig = state.agg_descs[idx].original_va
+            state.agg_descs[idx].alive = false
+            state.agg_descs[idx].original_va = 0u64
+            let _ = state.agg_desc_by_va.remove(va)
+            free_com_header(mut state, va)
+            attr_store_destroy(mut state, aidx, true)
+            com_call_release(mut state, orig)
+        }
+        return r.to_u64()
+    }
+    if slot < 33u64 {
+        return hresult_to_rax(attr_dispatch_slot(mut state, state.agg_descs[idx].attr_idx, slot, a))
+    }
+    if slot == 33u64 {
+        return hresult_to_rax(write_guest_u32(state, a.rdx, state.agg_descs[idx].stream_id))
+    }
+    if slot == 34u64 {
+        if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+        return hresult_to_rax(com_call1(mut state, state.agg_descs[idx].original_va, 34u64, a.rdx))
+    }
+    hresult_to_rax(E_NOTIMPL)
+}
+
+priv fn agg_descriptor_at(mut state: MfBState, pd_va: u64, i: u64) -> Result<(bool, u64), i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call3(mut state, pd_va, 34u64, i, sc, sc + 8u64)
+    let sel = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed() != 0i32
+    let item = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if item == 0u64 { .Err(E_UNEXPECTED) } else { .Ok((sel, item)) }
+}
+
+priv fn agg_member_flags(mut state: MfBState, src_va: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let flags = match com_read_u32_slot(mut state, src_va, 7u64) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    if (flags & 0x10u32) != 0u32 { return .Err(MF_E_UNSUPPORTED_REPRESENTATION) }
+    .Ok(flags)
+}
+
+priv fn agg_finish(mut state: MfBState, idx: u64) {
+    if state.agg_sources[idx].issuing || state.agg_sources[idx].shutdown { return }
+    if state.agg_sources[idx].pending.active {
+        for w in state.agg_sources[idx].pending.waiting {
+            if w != .None { return }
+        }
+        let kind = state.agg_sources[idx].pending.kind
+        let st = state.agg_sources[idx].pending.status
+        let has_t = state.agg_sources[idx].pending.has_time
+        let tv = state.agg_sources[idx].pending.time_val
+        state.agg_sources[idx].phase = state.agg_sources[idx].pending.phase
+        state.agg_sources[idx].pending = agg_pending_empty()
+        if kind != 0u32 {
+            state.agg_sources[idx].notices.push(AggNotice {
+                kind_tag: 2u8, met: kind, hr_status: st, obj_va: 0u64, has_time: has_t, time_val: tv
+            })
+        }
+    }
+    if state.agg_sources[idx].phase == .Playing && !state.agg_sources[idx].sent_end {
+        let all_done = for i in 0u64..state.agg_sources[idx].active.len() {
+            if state.agg_sources[idx].active[i] && !state.agg_sources[idx].ended[i] {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_done {
+            state.agg_sources[idx].sent_end = true
+            state.agg_sources[idx].notices.push(AggNotice {
+                kind_tag: 2u8, met: ME_END_OF_PRESENTATION, hr_status: S_OK, obj_va: 0u64, has_time: false, time_val: 0i64
+            })
+        }
+    }
+}
+
+priv fn agg_complete(mut state: MfBState, idx: u64, m_idx: u64, kind: u32, status: i32) {
+    if state.agg_sources[idx].pending.active && m_idx < state.agg_sources[idx].pending.waiting.len() {
+        let w = state.agg_sources[idx].pending.waiting[m_idx]
+        let matches = match w {
+            .None => false
+            .Start => kind == ME_SOURCE_STARTED || kind == ME_SOURCE_SEEKED
+            .Stop => kind == ME_SOURCE_STOPPED
+            .Pause => kind == ME_SOURCE_PAUSED
+        }
+        if matches || (kind == ME_ERROR && w != .None) {
+            state.agg_sources[idx].pending.waiting[m_idx] = .None
+            if state.agg_sources[idx].pending.status >= 0i32 && status < 0i32 {
+                state.agg_sources[idx].pending.status = status
+            }
+        }
+    }
+    agg_finish(mut state, idx)
+}
+
+priv fn agg_drain(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if state.agg_sources[idx].draining || state.agg_sources[idx].issuing || state.agg_sources[idx].shutdown {
+        return
+    }
+    state.agg_sources[idx].draining = true
+    let ext_sc = priv_alloc_zero(mut state, 40u64) // [0..16]=GUID_ZERO, [16..40]=PROPVARIANT
+    if ext_sc == 0u64 {
+        state.agg_sources[idx].draining = false
+        return
+    }
+    loop {
+        if state.agg_sources[idx].shutdown || state.agg_sources[idx].issuing
+            || state.agg_sources[idx].notices.is_empty()
+        {
+            state.agg_sources[idx].draining = false
+            break
+        }
+        let notice = state.agg_sources[idx].notices[0u64]
+        let rest: Vec<AggNotice> = []
+        for i in 1u64..state.agg_sources[idx].notices.len() {
+            rest.push(state.agg_sources[idx].notices[i])
+        }
+        state.agg_sources[idx].notices = move rest
+        let q = state.agg_sources[idx].queue_va
+        if notice.kind_tag == 0u8 {
+            let _ = com_call1(mut state, q, 6u64, notice.obj_va)
+            com_call_release(mut state, notice.obj_va)
+        } else if notice.kind_tag == 1u8 {
+            let args: [u64; 4] = [notice.met.to_u64(), ext_sc, 0u64, notice.obj_va]
+            let _ = com_call_raw(mut state, q, 8u64, args)
+            com_call_release(mut state, notice.obj_va)
+        } else {
+            let pv_ptr = if notice.has_time {
+                let _ = guest_zero(ext_sc + 16u64, 24u64)
+                port_guest_mem.GuestMemSys.wr_u16(ext_sc + 16u64, VT_I8)
+                port_guest_mem.GuestMemSys.wr_u64(ext_sc + 24u64, notice.time_val.cast_unsigned())
+                ext_sc + 16u64
+            } else {
+                0u64
+            }
+            let args: [u64; 4] = [notice.met.to_u64(), ext_sc, notice.hr_status.cast_unsigned().to_u64(), pv_ptr]
+            let _ = com_call_raw(mut state, q, 7u64, args)
+        }
+    }
+    priv_free(mut state, ext_sc)
+}
+
+priv fn agg_arm_listener(mut state: MfBState, l_idx: u64, o_idx: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.agg_listeners[l_idx].calling {
+        state.agg_listeners[l_idx].again = true
+        return S_OK
+    }
+    state.agg_listeners[l_idx].calling = true
+    let l_va = state.agg_listeners[l_idx].va
+    let m_idx = state.agg_listeners[l_idx].member_idx
+    let member_src = state.agg_sources[o_idx].members[m_idx].source_va
+    loop {
+        let hr = if state.agg_sources[o_idx].shutdown {
+            MF_E_SHUTDOWN
+        } else {
+            com_call2(mut state, member_src, 4u64, l_va, 0u64)
+        }
+        if !state.agg_listeners[l_idx].alive || hr < 0i32 || !state.agg_listeners[l_idx].again {
+            if state.agg_listeners[l_idx].alive {
+                state.agg_listeners[l_idx].calling = false
+                state.agg_listeners[l_idx].again = false
+            }
+            return hr
+        }
+        state.agg_listeners[l_idx].again = false
+    }
+}
+
+priv fn agg_listen(mut state: MfBState, o_idx: u64, m_idx: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.agg_sources[o_idx].shutdown { return MF_E_SHUTDOWN }
+    if state.agg_sources[o_idx].subscribed[m_idx] { return S_OK }
+    state.agg_sources[o_idx].subscribed[m_idx] = true
+    if !ensure_vtables(mut state) {
+        state.agg_sources[o_idx].subscribed[m_idx] = false
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 1] = [state.vtables.agg_listener]
+    let l_va = alloc_com_header(mut state, vts)
+    if l_va == 0u64 {
+        state.agg_sources[o_idx].subscribed[m_idx] = false
+        return E_OUTOFMEMORY
+    }
+    let l_idx = state.agg_listeners.len()
+    state.agg_listeners.push(AggListenerEntry {
+        alive: true
+        va: l_va
+        refs: 1u32
+        owner_idx: o_idx
+        owner_gen: state.agg_sources[o_idx].gen
+        member_idx: m_idx
+        calling: false
+        again: false
+    })
+    state.agg_listener_by_va.insert(l_va, l_idx)
+    let hr = agg_arm_listener(mut state, l_idx, o_idx)
+    com_call_release(mut state, l_va)
+    if hr < 0i32 && state.agg_sources[o_idx].alive {
+        state.agg_sources[o_idx].subscribed[m_idx] = false
+    }
+    hr
+}
+
+priv fn agg_failed(mut state: MfBState, o_idx: u64, m_idx: u64, hr: i32, disconnected: bool) {
+    if state.agg_sources[o_idx].shutdown { return }
+    if disconnected { state.agg_sources[o_idx].subscribed[m_idx] = false }
+    agg_complete(mut state, o_idx, m_idx, ME_ERROR, hr)
+    state.agg_sources[o_idx].notices.push(AggNotice {
+        kind_tag: 2u8, met: ME_ERROR, hr_status: hr, obj_va: 0u64, has_time: false, time_val: 0i64
+    })
+}
+
+priv fn agg_announce(mut state: MfBState, o_idx: u64, m_idx: u64, ev_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let child = match extract_event_unknown(mut state, ev_va, IID_IMFMEDIA_STREAM) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let sd = match com_read_ptr_slot(mut state, child, 8u64) {
+        .Ok(s) => s
+        .Err(hr) => {
+            com_call_release(mut state, child)
+            return hr
+        }
+    }
+    let sid_res = com_read_u32_slot(mut state, sd, 33u64)
+    com_call_release(mut state, sd)
+    let sid = match sid_res {
+        .Ok(id) => id
+        .Err(hr) => {
+            com_call_release(mut state, child)
+            return hr
+        }
+    }
+    let .Some(s_idx) = state.agg_sources[o_idx].members[m_idx].by_id.lookup(sid) else {
+        com_call_release(mut state, child)
+        return MF_E_INVALIDSTREAMNUMBER
+    }
+    if state.agg_sources[o_idx].shutdown || !state.agg_sources[o_idx].active[m_idx] {
+        com_call_release(mut state, child)
+        return S_OK
+    }
+    let prev_va = state.agg_sources[o_idx].stream_vas[s_idx]
+    let cur_va: u64 = 0u64
+    if prev_va != 0u64 {
+        if state.agg_stream_by_va.lookup(prev_va) is .Some(ps_idx) {
+            if state.agg_streams[ps_idx].alive && state.agg_streams[ps_idx].child_va == child {
+                state.agg_streams[ps_idx].refs = sat_add32(state.agg_streams[ps_idx].refs, 1u32)
+                com_call_release(mut state, child)
+                cur_va = prev_va
+            }
+        }
+    }
+    if cur_va == 0u64 {
+        let vts: [u64; 1] = [state.vtables.agg_stream]
+        let sv = alloc_com_header(mut state, vts)
+        if sv == 0u64 {
+            com_call_release(mut state, child)
+            return E_OUTOFMEMORY
+        }
+        state.agg_sources[o_idx].refs = sat_add32(state.agg_sources[o_idx].refs, 1u32)
+        let entry_idx = state.agg_streams.len()
+        state.agg_streams.push(AggStreamEntry {
+            alive: true
+            va: sv
+            refs: 1u32
+            parent_idx: o_idx
+            parent_gen: state.agg_sources[o_idx].gen
+            stream_index: s_idx
+            child_va: child
+        })
+        state.agg_stream_by_va.insert(sv, entry_idx)
+        cur_va = sv
+    }
+    state.agg_sources[o_idx].stream_vas[s_idx] = cur_va
+    let met = if state.agg_sources[o_idx].announced[s_idx] { ME_UPDATED_STREAM } else { ME_NEW_STREAM }
+    state.agg_sources[o_idx].announced[s_idx] = true
+    state.agg_sources[o_idx].notices.push(AggNotice {
+        kind_tag: 1u8, met, hr_status: S_OK, obj_va: cur_va, has_time: false, time_val: 0i64
+    })
+    S_OK
+}
+
+priv fn dispatch_agg_listener(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(l_idx) = state.agg_listener_by_va.lookup(a.rcx) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.agg_listeners[l_idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => {
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFASYNC_CALLBACK {
+                state.agg_listeners[l_idx].refs = sat_add32(state.agg_listeners[l_idx].refs, 1u32)
+                return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+            }
+            hresult_to_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let r = sat_add32(state.agg_listeners[l_idx].refs, 1u32)
+            state.agg_listeners[l_idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.agg_listeners[l_idx].refs, 1u32)
+            state.agg_listeners[l_idx].refs = r
+            if r == 0u32 {
+                let va = state.agg_listeners[l_idx].va
+                state.agg_listeners[l_idx].alive = false
+                let _ = state.agg_listener_by_va.remove(va)
+                free_com_header(mut state, va)
+            }
+            r.to_u64()
+        }
+        3u64 => hresult_to_rax(E_NOTIMPL)
+        4u64 => { // Invoke(pAsyncResult)
+            let o_idx = state.agg_listeners[l_idx].owner_idx
+            let o_gen = state.agg_listeners[l_idx].owner_gen
+            let m_idx = state.agg_listeners[l_idx].member_idx
+            if o_idx >= state.agg_sources.len() || !state.agg_sources[o_idx].alive
+                || state.agg_sources[o_idx].gen != o_gen
+            {
+                return hresult_to_rax(S_OK)
+            }
+            state.agg_sources[o_idx].pin_count += 1u32
+            let member_src = state.agg_sources[o_idx].members[m_idx].source_va
+            let sc = priv_alloc_zero(mut state, 8u64)
+            let ehr = if sc == 0u64 { E_OUTOFMEMORY } else { com_call2(mut state, member_src, 5u64, a.rdx, sc) }
+            let ev_va = if sc == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(sc) }
+            priv_free(mut state, sc)
+            if ehr < 0i32 || ev_va == 0u64 {
+                agg_failed(mut state, o_idx, m_idx, if ehr < 0i32 { ehr } else { E_UNEXPECTED }, true)
+            } else {
+                let kind_r = com_read_u32_slot(mut state, ev_va, 33u64)
+                let st_r = com_read_u32_slot(mut state, ev_va, 35u64)
+                let acc_hr = match (kind_r, st_r) {
+                    (.Ok(kind), .Ok(st_u)) => {
+                        let st_hr = st_u.cast_signed()
+                        if kind == ME_NEW_STREAM || kind == ME_UPDATED_STREAM {
+                            let r = if st_hr < 0i32 { st_hr } else { agg_announce(mut state, o_idx, m_idx, ev_va) }
+                            com_call_release(mut state, ev_va)
+                            r
+                        } else if state.agg_sources[o_idx].shutdown {
+                            com_call_release(mut state, ev_va)
+                            S_OK
+                        } else if kind == ME_SOURCE_STARTED || kind == ME_SOURCE_SEEKED
+                            || kind == ME_SOURCE_PAUSED || kind == ME_SOURCE_STOPPED
+                        {
+                            agg_complete(mut state, o_idx, m_idx, kind, st_hr)
+                            com_call_release(mut state, ev_va)
+                            S_OK
+                        } else if kind == ME_END_OF_PRESENTATION && st_hr >= 0i32 {
+                            if state.agg_sources[o_idx].active[m_idx] {
+                                state.agg_sources[o_idx].ended[m_idx] = true
+                                agg_finish(mut state, o_idx)
+                            }
+                            com_call_release(mut state, ev_va)
+                            S_OK
+                        } else {
+                            if kind == ME_ERROR || st_hr < 0i32 {
+                                agg_complete(mut state, o_idx, m_idx, ME_ERROR, if st_hr < 0i32 { st_hr } else { E_UNEXPECTED })
+                            }
+                            state.agg_sources[o_idx].notices.push(AggNotice {
+                                kind_tag: 0u8, met: kind, hr_status: st_hr, obj_va: ev_va, has_time: false, time_val: 0i64
+                            })
+                            S_OK
+                        }
+                    }
+                    (.Err(hr), _) => {
+                        com_call_release(mut state, ev_va)
+                        hr
+                    }
+                    (_, .Err(hr)) => {
+                        com_call_release(mut state, ev_va)
+                        hr
+                    }
+                }
+                if acc_hr < 0i32 { agg_failed(mut state, o_idx, m_idx, acc_hr, false) }
+                if state.agg_listeners[l_idx].alive {
+                    let ahr = agg_arm_listener(mut state, l_idx, o_idx)
+                    if ahr < 0i32 { agg_failed(mut state, o_idx, m_idx, ahr, true) }
+                }
+            }
+            agg_drain(mut state, o_idx)
+            state.agg_sources[o_idx].pin_count = sat_sub32(state.agg_sources[o_idx].pin_count, 1u32)
+            agg_source_finalize_if_dead(mut state, o_idx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_agg_stream(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.agg_stream_by_va.lookup(a.rcx) else {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.agg_streams[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    let p_idx = state.agg_streams[idx].parent_idx
+    match slot {
+        0u64 => {
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_STREAM {
+                state.agg_streams[idx].refs = sat_add32(state.agg_streams[idx].refs, 1u32)
+                return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+            }
+            hresult_to_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let r = sat_add32(state.agg_streams[idx].refs, 1u32)
+            state.agg_streams[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.agg_streams[idx].refs, 1u32)
+            state.agg_streams[idx].refs = r
+            if r == 0u32 {
+                let va = state.agg_streams[idx].va
+                let child = state.agg_streams[idx].child_va
+                let s_idx = state.agg_streams[idx].stream_index
+                if p_idx < state.agg_sources.len() && state.agg_sources[p_idx].alive
+                    && state.agg_sources[p_idx].gen == state.agg_streams[idx].parent_gen
+                    && s_idx < state.agg_sources[p_idx].stream_vas.len()
+                    && state.agg_sources[p_idx].stream_vas[s_idx] == va
+                {
+                    state.agg_sources[p_idx].stream_vas[s_idx] = 0u64
+                }
+                state.agg_streams[idx].alive = false
+                let _ = state.agg_stream_by_va.remove(va)
+                free_com_header(mut state, va)
+                com_call_release(mut state, child)
+                if p_idx < state.agg_sources.len() && state.agg_sources[p_idx].alive {
+                    state.agg_sources[p_idx].refs = sat_sub32(state.agg_sources[p_idx].refs, 1u32)
+                    agg_source_finalize_if_dead(mut state, p_idx)
+                }
+            }
+            r.to_u64()
+        }
+        3u64 => {
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call2(mut state, state.agg_streams[idx].child_va, 3u64, low_u32(a.rdx).to_u64(), a.r8))
+        }
+        4u64 | 5u64 => {
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call2(mut state, state.agg_streams[idx].child_va, slot, a.rdx, a.r8))
+        }
+        6u64 => {
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let args: [u64; 4] = [low_u32(a.rdx).to_u64(), a.r8, low_u32(a.r9).to_u64(), a.arg(4u64)]
+            hresult_to_rax(com_call_hr(mut state, state.agg_streams[idx].child_va, 6u64, args, E_UNEXPECTED))
+        }
+        7u64 => { // GetMediaSource
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            state.agg_sources[p_idx].refs = sat_add32(state.agg_sources[p_idx].refs, 1u32)
+            hresult_to_rax(write_guest_u64(state, a.rdx, state.agg_sources[p_idx].va))
+        }
+        8u64 => { // GetStreamDescriptor
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let pub_sd = state.agg_sources[p_idx].streams[state.agg_streams[idx].stream_index].public_va
+            let _ = com_call_add_ref(mut state, pub_sd)
+            hresult_to_rax(write_guest_u64(state, a.rdx, pub_sd))
+        }
+        9u64 => { // RequestSample
+            if state.agg_sources[p_idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call1(mut state, state.agg_streams[idx].child_va, 9u64, a.rdx))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn agg_rollback(mut state: MfBState, idx: u64, running: [bool], move prev_announced: Vec<bool>) needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    if state.agg_sources[idx].shutdown { return }
+    state.agg_sources[idx].announced = move prev_announced
+    for i in 0u64..state.agg_sources[idx].active.len() {
+        state.agg_sources[idx].active[i] = false
+    }
+    let waiting: Vec<AggExpected> = []
+    for on in running { waiting.push(if on { .Stop } else { .None }) }
+    state.agg_sources[idx].pending = AggPending {
+        active: true, waiting: move waiting, kind: 0u32, has_time: false, time_val: 0i64, status: S_OK, phase: .Stopped
+    }
+    let discarded = state.agg_sources[idx].notices.clone()
+    state.agg_sources[idx].notices.clear()
+    agg_release_notices(mut state, discarded)
+    for i in 0u64..running.len() {
+        if running[i] {
+            let member = state.agg_sources[idx].members[i].source_va
+            let hr = com_call0(mut state, member, 10u64)
+            if hr < 0i32 {
+                agg_complete(mut state, idx, i, ME_SOURCE_STOPPED, hr)
+                if !state.agg_sources[idx].shutdown {
+                    state.agg_sources[idx].notices.push(AggNotice {
+                        kind_tag: 2u8, met: ME_ERROR, hr_status: hr, obj_va: 0u64, has_time: false, time_val: 0i64
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn agg_apply(
+    mut state: MfBState,
+    idx: u64,
+    next: AggPhase,
+    plans: [u64],
+    format_va: u64,
+    pos_va: u64,
+    has_target: bool,
+    target_val: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    let prior = state.agg_sources[idx].phase
+    let running = state.agg_sources[idx].active.clone()
+    let announced = state.agg_sources[idx].announced.clone()
+    let n = running.len()
+    let actions: Vec<AggExpected> = []
+    let active = running.clone()
+    for i in 0u64..n {
+        if next == .Playing && i < plans.len() && plans[i] != 0u64 {
+            let lhr = agg_listen(mut state, idx, i)
+            if lhr < 0i32 { return lhr }
+            active[i] = true
+            actions.push(.Start)
+        } else if !running[i] {
+            actions.push(.None)
+        } else if next == .Paused {
+            actions.push(.Pause)
+        } else {
+            active[i] = false
+            actions.push(.Stop)
+        }
+    }
+    let kind = match next {
+        .Playing => if prior != .Stopped && has_target { ME_SOURCE_SEEKED } else { ME_SOURCE_STARTED }
+        .Paused => ME_SOURCE_PAUSED
+        .Stopped => ME_SOURCE_STOPPED
+    }
+    if state.agg_sources[idx].shutdown { return MF_E_SHUTDOWN }
+    state.agg_sources[idx].active = move active
+    if next == .Playing && (prior == .Stopped || has_target) {
+        for i in 0u64..state.agg_sources[idx].ended.len() { state.agg_sources[idx].ended[i] = false }
+        state.agg_sources[idx].sent_end = false
+    }
+    state.agg_sources[idx].pending = AggPending {
+        active: true, waiting: actions.clone(), kind, has_time: has_target, time_val: target_val, status: S_OK, phase: next
+    }
+    for i in 0u64..n {
+        if state.agg_sources[idx].shutdown { return MF_E_SHUTDOWN }
+        let member = state.agg_sources[idx].members[i].source_va
+        let hr = match actions[i] {
+            .None => continue
+            .Start => com_call3(mut state, member, 9u64, plans[i], format_va, pos_va)
+            .Stop => com_call0(mut state, member, 10u64)
+            .Pause => com_call0(mut state, member, 11u64)
+        }
+        if hr < 0i32 {
+            agg_rollback(mut state, idx, running.view_of(), move announced)
+            return hr
+        }
+        running[i] = actions[i] != .Stop
+    }
+    if state.agg_sources[idx].shutdown { MF_E_SHUTDOWN } else { S_OK }
+}
+
+priv fn agg_plan(mut state: MfBState, idx: u64, pd_va: u64) -> Result<Vec<u64>, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let scount = match com_read_u32_slot(mut state, pd_va, 33u64) {
+        .Ok(c) => c.to_u64()
+        .Err(hr) => return .Err(hr)
+    }
+    let total = state.agg_sources[idx].streams.len()
+    if scount != total { return .Err(E_INVALIDARG) }
+    let selected: Vec<bool> = []
+    let any_sel = false
+    for i in 0u64..total {
+        let (en, sd) = match agg_descriptor_at(mut state, pd_va, i) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let (qhr, id_va) = com_call_qi(mut state, sd, IID_IUNKNOWN)
+        com_call_release(mut state, sd)
+        if qhr < 0i32 || id_va == 0u64 { return .Err(if qhr < 0i32 { qhr } else { E_UNEXPECTED }) }
+        let matched = id_va == state.agg_sources[idx].streams[i].public_va
+        com_call_release(mut state, id_va)
+        if !matched { return .Err(MF_E_INVALIDSTREAMNUMBER) }
+        if en { any_sel = true }
+        selected.push(en)
+    }
+    if !any_sel { return .Err(MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED) }
+    let plans: Vec<u64> = []
+    let mcount = state.agg_sources[idx].members.len()
+    for m in 0u64..mcount {
+        let s0 = state.agg_sources[idx].members[m].stream_start
+        let s1 = state.agg_sources[idx].members[m].stream_end
+        let orig = state.agg_sources[idx].members[m].original_pd_va
+        let m_any = for k in s0..s1 {
+            if selected[k] { break true }
+        } else {
+            false
+        }
+        if !m_any {
+            plans.push(0u64)
+            continue
+        }
+        let local = match com_read_ptr_slot(mut state, orig, 37u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                for p in plans { com_call_release(mut state, p) }
+                return .Err(hr)
+            }
+        }
+        for k in s0..s1 {
+            let slot = if selected[k] { 35u64 } else { 36u64 }
+            let hr = com_call1(mut state, local, slot, k - s0)
+            if hr < 0i32 {
+                com_call_release(mut state, local)
+                for p in plans { com_call_release(mut state, p) }
+                return .Err(hr)
+            }
+        }
+        plans.push(local)
+    }
+    .Ok(move plans)
+}
+
+priv fn agg_begin_issue(mut state: MfBState, idx: u64, next: AggPhase) -> i32 {
+    if state.agg_sources[idx].shutdown { return MF_E_SHUTDOWN }
+    if state.agg_sources[idx].issuing || state.agg_sources[idx].pending.active { return MF_E_NOTACCEPTING }
+    if next == .Paused && state.agg_sources[idx].phase != .Playing { return MF_E_INVALID_STATE_TRANSITION }
+    state.agg_sources[idx].issuing = true
+    S_OK
+}
+
+priv fn agg_end_issue(mut state: MfBState, idx: u64) needs { port_guest_mem.GuestMemSys, MfBHost } {
+    state.agg_sources[idx].issuing = false
+    agg_finish(mut state, idx)
+    agg_drain(mut state, idx)
+}
+
+priv fn dispatch_agg_source(mut state: MfBState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfBHost
+} {
+    let .Some(idx) = state.agg_source_by_va.lookup(a.rcx) else {
+        if slot == 0u64 { let _ = write_null_out(state, a.r8) }
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    if !state.agg_sources[idx].alive {
+        return if slot == 1u64 || slot == 2u64 { 0u64 } else { hresult_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u64 => {
+            if !write_null_out(state, a.r8) { return hresult_to_rax(E_POINTER) }
+            let .Ok(iid) = read_guest_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFMEDIA_EVENT_GENERATOR || iid == IID_IMFMEDIA_SOURCE {
+                state.agg_sources[idx].refs = sat_add32(state.agg_sources[idx].refs, 1u32)
+                return hresult_to_rax(write_guest_u64(state, a.r8, a.rcx))
+            }
+            hresult_to_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let r = sat_add32(state.agg_sources[idx].refs, 1u32)
+            state.agg_sources[idx].refs = r
+            r.to_u64()
+        }
+        2u64 => {
+            let r = sat_sub32(state.agg_sources[idx].refs, 1u32)
+            state.agg_sources[idx].refs = r
+            agg_source_finalize_if_dead(mut state, idx)
+            r.to_u64()
+        }
+        3u64 => {
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call2(mut state, state.agg_sources[idx].queue_va, 3u64, low_u32(a.rdx).to_u64(), a.r8))
+        }
+        4u64 | 5u64 => {
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call2(mut state, state.agg_sources[idx].queue_va, slot, a.rdx, a.r8))
+        }
+        6u64 => {
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let args: [u64; 4] = [low_u32(a.rdx).to_u64(), a.r8, low_u32(a.r9).to_u64(), a.arg(4u64)]
+            hresult_to_rax(com_call_hr(mut state, state.agg_sources[idx].queue_va, 7u64, args, E_UNEXPECTED))
+        }
+        7u64 => { // GetCharacteristics
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            let caps: u32 = 0xE6u32
+            let rest: u32 = 0u32
+            for i in 0u64..state.agg_sources[idx].members.len() {
+                let src = state.agg_sources[idx].members[i].source_va
+                let fl = match agg_member_flags(mut state, src) {
+                    .Ok(f) => f
+                    .Err(hr) => return hresult_to_rax(hr)
+                }
+                caps = caps & fl
+                rest = rest | (fl & 9u32)
+            }
+            hresult_to_rax(write_guest_u32(state, a.rdx, caps | rest))
+        }
+        8u64 => { // CreatePresentationDescriptor
+            if !write_null_out(state, a.rdx) { return hresult_to_rax(E_POINTER) }
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            hresult_to_rax(com_call1(mut state, state.agg_sources[idx].master_pd_va, 37u64, a.rdx))
+        }
+        9u64 => { // Start(pd, format, position)
+            if a.rdx == 0u64 || a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            state.agg_sources[idx].pin_count += 1u32
+            let ihr = agg_begin_issue(mut state, idx, .Playing)
+            if ihr < 0i32 {
+                state.agg_sources[idx].pin_count = sat_sub32(state.agg_sources[idx].pin_count, 1u32)
+                agg_source_finalize_if_dead(mut state, idx)
+                return hresult_to_rax(ihr)
+            }
+            let hr = S_OK
+            if a.r8 != 0u64 {
+                if read_guest_guid(a.r8) is .Ok(tf) && tf != GUID_ZERO {
+                    hr = MF_E_UNSUPPORTED_TIME_FORMAT
+                }
+            }
+            let has_t = false
+            let tv: i64 = 0i64
+            if hr >= 0i32 {
+                if !readable_range(a.r9, 16u64) {
+                    hr = E_POINTER
+                } else {
+                    let vt = port_guest_mem.GuestMemSys.rd_u16(a.r9)
+                    if vt == VT_EMPTY {
+                        has_t = false
+                    } else if vt == VT_I8 {
+                        has_t = true
+                        tv = port_guest_mem.GuestMemSys.rd_u64(a.r9 + 8u64).cast_signed()
+                    } else {
+                        hr = MF_E_INVALID_POSITION
+                    }
+                }
+            }
+            if hr >= 0i32 {
+                match agg_plan(mut state, idx, a.rdx) {
+                    .Ok(plans) => {
+                        hr = agg_apply(mut state, idx, .Playing, plans.view_of(), a.r8, a.r9, has_t, tv)
+                        for p in plans { com_call_release(mut state, p) }
+                    }
+                    .Err(e) => hr = e
+                }
+            }
+            agg_end_issue(mut state, idx)
+            state.agg_sources[idx].pin_count = sat_sub32(state.agg_sources[idx].pin_count, 1u32)
+            agg_source_finalize_if_dead(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        10u64 | 11u64 => { // Stop / Pause
+            let next: AggPhase = if slot == 10u64 { .Stopped } else { .Paused }
+            state.agg_sources[idx].pin_count += 1u32
+            let ihr = agg_begin_issue(mut state, idx, next)
+            if ihr < 0i32 {
+                state.agg_sources[idx].pin_count = sat_sub32(state.agg_sources[idx].pin_count, 1u32)
+                agg_source_finalize_if_dead(mut state, idx)
+                return hresult_to_rax(ihr)
+            }
+            let empty_plans: [u64; 0] = []
+            let hr = agg_apply(mut state, idx, next, empty_plans, 0u64, 0u64, false, 0i64)
+            agg_end_issue(mut state, idx)
+            state.agg_sources[idx].pin_count = sat_sub32(state.agg_sources[idx].pin_count, 1u32)
+            agg_source_finalize_if_dead(mut state, idx)
+            hresult_to_rax(hr)
+        }
+        12u64 => { // Shutdown
+            if state.agg_sources[idx].shutdown { return hresult_to_rax(MF_E_SHUTDOWN) }
+            state.agg_sources[idx].pin_count += 1u32
+            state.agg_sources[idx].shutdown = true
+            state.agg_sources[idx].pending = agg_pending_empty()
+            let discarded = state.agg_sources[idx].notices.clone()
+            state.agg_sources[idx].notices.clear()
+            agg_release_notices(mut state, discarded)
+            let res = com_call0(mut state, state.agg_sources[idx].queue_va, 9u64)
+            let mcount = state.agg_sources[idx].members.len()
+            for i in 0u64..mcount {
+                let src = state.agg_sources[idx].members[i].source_va
+                let hr = com_call0(mut state, src, 12u64)
+                if res >= 0i32 && hr < 0i32 && hr != MF_E_SHUTDOWN { res = hr }
+            }
+            state.agg_sources[idx].pin_count = sat_sub32(state.agg_sources[idx].pin_count, 1u32)
+            agg_source_finalize_if_dead(mut state, idx)
+            hresult_to_rax(res)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn agg_cleanup_partial(
+    mut state: MfBState,
+    members: Vec<AggMember>,
+    streams: Vec<AggBinding>,
+    master: u64,
+    queue: u64,
+) needs { port_guest_mem.GuestMemSys, MfBHost } {
+    for m in members {
+        com_call_release(mut state, m.source_va)
+        com_call_release(mut state, m.original_pd_va)
+    }
+    for b in streams { com_call_release(mut state, b.public_va) }
+    com_call_release(mut state, master)
+    com_call_release(mut state, queue)
+}
+
+/// `mf.dll!MFCreateAggregateSource(pSourceCollection, ppAggSource)`.
+pub fn mf_create_aggregate_source(
+    mut state: MfBState,
+    collection_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    if !write_null_out(state, out_va) { return E_POINTER }
+    if collection_va == 0u64 { return E_POINTER }
+    let count = match com_read_u32_slot(mut state, collection_va, 3u64) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    if count == 0u32 { return E_INVALIDARG }
+
+    let members: Vec<AggMember> = []
+    let streams: Vec<AggBinding> = []
+    let seen: Set<u64> = Set.new()
+    let has_dur = true
+    let dur_val: u64 = 0u64
+    let has_bytes = true
+    let bytes_val: u64 = 0u64
+
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+
+    for m in 0u64..count.to_u64() {
+        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        let ehr = com_call2(mut state, collection_va, 4u64, m, sc)
+        let val = port_guest_mem.GuestMemSys.rd_u64(sc)
+        if ehr < 0i32 || val == 0u64 {
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return if ehr < 0i32 { ehr } else { E_UNEXPECTED }
+        }
+        let (sq, source) = com_call_qi(mut state, val, IID_IMFMEDIA_SOURCE)
+        com_call_release(mut state, val)
+        if sq < 0i32 || source == 0u64 {
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return if sq < 0i32 { sq } else { E_NOINTERFACE }
+        }
+        let (iq, identity) = com_call_qi(mut state, source, IID_IUNKNOWN)
+        if iq < 0i32 || identity == 0u64 {
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return if iq < 0i32 { iq } else { E_UNEXPECTED }
+        }
+        let fresh = seen.insert(identity)
+        com_call_release(mut state, identity)
+        if !fresh {
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return E_INVALIDARG
+        }
+        if agg_member_flags(mut state, source) is .Err(fhr) {
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return fhr
+        }
+        let orig_pd = match com_read_ptr_slot(mut state, source, 8u64) {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_call_release(mut state, source)
+                priv_free(mut state, sc)
+                agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+                return hr
+            }
+        }
+        let n_res = com_read_u32_slot(mut state, orig_pd, 33u64)
+        let n = match n_res {
+            .Ok(c) => c
+            .Err(hr) => {
+                com_call_release(mut state, orig_pd)
+                com_call_release(mut state, source)
+                priv_free(mut state, sc)
+                agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+                return hr
+            }
+        }
+        if n == 0u32 {
+            com_call_release(mut state, orig_pd)
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return E_INVALIDARG
+        }
+        let s_start = streams.len()
+        let .Some(s_end) = checked_add64(s_start, n.to_u64()) else {
+            com_call_release(mut state, orig_pd)
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return E_OUTOFMEMORY
+        }
+        if s_end > std.u32.MAX.to_u64() {
+            com_call_release(mut state, orig_pd)
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return E_OUTOFMEMORY
+        }
+        let by_id: Map<u32, u64> = Map.new()
+        let sd_err = S_OK
+        for i in 0u64..n.to_u64() {
+            let (def, sd) = match agg_descriptor_at(mut state, orig_pd, i) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    sd_err = hr
+                    break
+                }
+            }
+            let orig_id = match com_read_u32_slot(mut state, sd, 33u64) {
+                .Ok(id) => id
+                .Err(hr) => {
+                    com_call_release(mut state, sd)
+                    sd_err = hr
+                    break
+                }
+            }
+            if by_id.contains(orig_id) {
+                com_call_release(mut state, sd)
+                sd_err = MF_E_INVALIDSTREAMNUMBER
+                break
+            }
+            let new_id = (streams.len() + 1u64).to_u32()
+            let pub_sd = match expose_stream_descriptor(mut state, sd, new_id) {
+                .Ok(p) => p
+                .Err(hr) => {
+                    com_call_release(mut state, sd)
+                    sd_err = hr
+                    break
+                }
+            }
+            by_id.insert(orig_id, streams.len())
+            streams.push(AggBinding { public_va: pub_sd, is_default: def })
+        }
+        if sd_err < 0i32 {
+            com_call_release(mut state, orig_pd)
+            com_call_release(mut state, source)
+            priv_free(mut state, sc)
+            agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+            return sd_err
+        }
+        if has_dur {
+            match com_attr_get_u64(mut state, orig_pd, MF_PD_DURATION) {
+                .Ok(d) => if d > dur_val { dur_val = d }
+                .Err(_) => has_dur = false
+            }
+        }
+        if has_bytes {
+            match com_attr_get_u64(mut state, orig_pd, MF_PD_TOTAL_FILE_SIZE) {
+                .Ok(sz) => match checked_add64(bytes_val, sz) {
+                    .Some(t) => bytes_val = t
+                    .None => has_bytes = false
+                }
+                .Err(_) => has_bytes = false
+            }
+        }
+        members.push(AggMember {
+            source_va: source, original_pd_va: orig_pd, stream_start: s_start, stream_end: s_end, by_id: move by_id
+        })
+    }
+    priv_free(mut state, sc)
+
+    let pub_vas: Vec<u64> = []
+    for b in streams { pub_vas.push(b.public_va) }
+    let (phr, master) = MfBHost.mf_create_presentation_descriptor(pub_vas.view_of())
+    if phr < 0i32 || master == 0u64 {
+        agg_cleanup_partial(mut state, members, streams, 0u64, 0u64)
+        return if phr < 0i32 { phr } else { E_UNEXPECTED }
+    }
+    for i in 0u64..streams.len() {
+        if streams[i].is_default {
+            let shr = com_call1(mut state, master, 35u64, i)
+            if shr < 0i32 {
+                agg_cleanup_partial(mut state, members, streams, master, 0u64)
+                return shr
+            }
+        }
+    }
+    if members.len() == 1u64 {
+        let chr = com_call1(mut state, members[0u64].original_pd_va, 32u64, master)
+        if chr < 0i32 {
+            agg_cleanup_partial(mut state, members, streams, master, 0u64)
+            return chr
+        }
+    } else {
+        if has_dur {
+            let hr = com_attr_set_u64(mut state, master, MF_PD_DURATION, dur_val)
+            if hr < 0i32 {
+                agg_cleanup_partial(mut state, members, streams, master, 0u64)
+                return hr
+            }
+        }
+        if has_bytes {
+            let hr = com_attr_set_u64(mut state, master, MF_PD_TOTAL_FILE_SIZE, bytes_val)
+            if hr < 0i32 {
+                agg_cleanup_partial(mut state, members, streams, master, 0u64)
+                return hr
+            }
+        }
+    }
+    let (qhr, queue) = MfBHost.mf_create_event_queue()
+    if qhr < 0i32 || queue == 0u64 {
+        agg_cleanup_partial(mut state, members, streams, master, 0u64)
+        return if qhr < 0i32 { qhr } else { E_UNEXPECTED }
+    }
+    if !ensure_vtables(mut state) {
+        agg_cleanup_partial(mut state, members, streams, master, queue)
+        return E_OUTOFMEMORY
+    }
+    let vts: [u64; 1] = [state.vtables.agg_source]
+    let va = alloc_com_header(mut state, vts)
+    if va == 0u64 {
+        agg_cleanup_partial(mut state, members, streams, master, queue)
+        return E_OUTOFMEMORY
+    }
+    let mc = members.len()
+    let scnt = streams.len()
+    let subscribed: Vec<bool> = []
+    let active: Vec<bool> = []
+    let ended: Vec<bool> = []
+    for _ in 0u64..mc {
+        subscribed.push(false)
+        active.push(false)
+        ended.push(false)
+    }
+    let stream_vas: Vec<u64> = []
+    let announced: Vec<bool> = []
+    for _ in 0u64..scnt {
+        stream_vas.push(0u64)
+        announced.push(false)
+    }
+    let gen = next_id(mut state)
+    let idx = state.agg_sources.len()
+    state.agg_sources.push(AggSourceEntry {
+        alive: true
+        gen
+        va
+        refs: 1u32
+        pin_count: 0u32
+        members: move members
+        streams: move streams
+        master_pd_va: master
+        queue_va: queue
+        shutdown: false
+        issuing: false
+        draining: false
+        notices: []
+        subscribed: move subscribed
+        active: move active
+        stream_vas: move stream_vas
+        announced: move announced
+        ended: move ended
+        sent_end: false
+        phase: .Stopped
+        pending: agg_pending_empty()
+    })
+    state.agg_source_by_va.insert(va, idx)
+    if write_guest_u64(state, out_va, va) < 0i32 {
+        com_call_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
