@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32.rs and submodules (adapted from
+// Wine 12.0-rc2 dlls/imm32/{imm.c,ime.c,imm32.spec}, dlls/win32u/imm.c, and
+// include/{imm.h,immdev.h,ime.h,ntuser.h,winnls32.h}).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2008 Michael Jung, 2022 Jacek Caban for CodeWeavers,
+// 2023 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// Core state (`Imm32ExtState`), dispatch band constants (slot `0x69`,
+/// `0xFFFF_4000_6900_0000`, stride `16`), `Imm32ExtHost` fail-closed host
+/// service (default `.Unavailable`), `Win64Args`, Win32/IMM32 constants, and
+/// uniform lifecycle entry points (`new()`, `Imm32ExtState.destroy()`).
+namespace win32_imm32_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const IMM32_DLL: str = "imm32.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6900_0000, 0xFFFF_4000_6A00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x69` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6A00_0000u64
+/// Number of primary `imm32.dll` local `.FnPtr` exports (`0..109`).
+pub const EXPORT_COUNT: u64 = 109u64
+/// Number of same-DLL `.Forward` aliases (`ImmDisableIme`, `ImmGetCompositionString`).
+pub const FORWARD_COUNT: u64 = 2u64
+/// Total `imm32.dll` entries registered by this package (`109 + 2 = 111`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of fixed ordinal exports (`imm32.spec` has none).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports (`imm32.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic WndProc token for `SoftKbdT1` / `SoftKbdC1` popup windows.
+pub const SOFT_KBD_WNDPROC_VA: u64 = DISPATCH_BASE + 0x0001_0000u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Default `en-US` keyboard layout handle (`0x04090409`).
+pub const DEFAULT_LAYOUT: u64 = 0x0409_0409u64
+/// Canonical Windows System32 directory used for pre-staged IME validation.
+pub const SYSTEM_DIR: str = r"C:\Windows\System32"
+
+// Dense 0x00-top-byte local handle bases (zero top-byte tag constants).
+priv const NEXT_HIMC_INIT: u32 = 0x001E_0004u32
+priv const NEXT_IMCC_INIT: u32 = 0x002E_0004u32
+priv const NEXT_LOCAL_INIT: u32 = 0x003E_0004u32
+priv const LOCAL_HANDLE_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / IMM32 / Window constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERROR_INVALID_THREAD_ID: u32 = 1444u32
+
+pub const GMEM_MOVEABLE_ZEROINIT: u32 = 0x0042u32
+pub const GMEM_LOCKCOUNT: u32 = 0x00FFu32
+
+pub const GCS_COMPREADSTR: u32 = 0x0001u32
+pub const GCS_COMPREADATTR: u32 = 0x0002u32
+pub const GCS_COMPREADCLAUSE: u32 = 0x0004u32
+pub const GCS_COMPSTR: u32 = 0x0008u32
+pub const GCS_COMPATTR: u32 = 0x0010u32
+pub const GCS_COMPCLAUSE: u32 = 0x0020u32
+pub const GCS_CURSORPOS: u32 = 0x0080u32
+pub const GCS_DELTASTART: u32 = 0x0100u32
+pub const GCS_RESULTREADSTR: u32 = 0x0200u32
+pub const GCS_RESULTREADCLAUSE: u32 = 0x0400u32
+pub const GCS_RESULTSTR: u32 = 0x0800u32
+pub const GCS_RESULTCLAUSE: u32 = 0x1000u32
+
+pub const SCS_SETSTR: u32 = GCS_COMPREADSTR | GCS_COMPSTR
+pub const SCS_CHANGEATTR: u32 = GCS_COMPREADATTR | GCS_COMPATTR
+pub const SCS_CHANGECLAUSE: u32 = GCS_COMPREADCLAUSE | GCS_COMPCLAUSE
+
+pub const NI_CONTEXTUPDATED: u32 = 0x0003u32
+pub const NI_COMPOSITIONSTR: u32 = 0x0015u32
+pub const CPS_COMPLETE: u32 = 0x0001u32
+pub const CPS_CANCEL: u32 = 0x0004u32
+
+pub const IACE_CHILDREN: u32 = 0x0001u32
+pub const IACE_DEFAULT: u32 = 0x0010u32
+pub const IACE_IGNORENOCONTEXT: u32 = 0x0020u32
+
+pub const IMM_ERROR_GENERAL: i32 = -2i32
+
+pub const INIT_STATUSWNDPOS: u32 = 0x0001u32
+pub const INIT_LOGFONT: u32 = 0x0008u32
+pub const INIT_COMPFORM: u32 = 0x0010u32
+
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_MOUSEACTIVATE: u32 = 0x0021u32
+pub const WM_SETFONT: u32 = 0x0030u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_KEYUP: u32 = 0x0101u32
+pub const WM_IME_STARTCOMPOSITION: u32 = 0x010Du32
+pub const WM_IME_ENDCOMPOSITION: u32 = 0x010Eu32
+pub const WM_IME_COMPOSITION: u32 = 0x010Fu32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_IME_SETCONTEXT: u32 = 0x0281u32
+pub const WM_IME_NOTIFY: u32 = 0x0282u32
+pub const WM_IME_CONTROL: u32 = 0x0283u32
+pub const WM_IME_COMPOSITIONFULL: u32 = 0x0284u32
+pub const WM_IME_SELECT: u32 = 0x0285u32
+pub const WM_IME_CHAR: u32 = 0x0286u32
+pub const WM_IME_SYSTEM: u32 = 0x0287u32
+pub const WM_IME_REQUEST: u32 = 0x0288u32
+pub const WM_IME_KEYDOWN: u32 = 0x0290u32
+pub const WM_IME_KEYUP: u32 = 0x0291u32
+pub const WM_USER_LANGBAND: u32 = 0x0505u32
+
+pub const VK_PROCESSKEY: u32 = 0x00E5u32
+pub const IME_PROP_END_UNLOAD: u32 = 0x0000_0001u32
+pub const IME_PROP_KBD_CHAR_FIRST: u32 = 0x0000_0002u32
+pub const IME_PROP_UNICODE: u32 = 0x0008_0000u32
+pub const IMEVER_0400: u32 = 0x0004_0000u32
+
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_CREATED_NEW_KEY: u32 = 1u32
+pub const REG_OPENED_EXISTING_KEY: u32 = 2u32
+
+pub const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001Fu32
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800u32
+pub const MAX_OUTPUT: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_UNITS: u64 = 32_768u64
+pub const MAX_STAGED_PE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// Win64 INPUTCONTEXT (352 B) & INPUTCONTEXTDX (400 B) layout offsets.
+pub const INPUTCONTEXT_SIZE: u64 = 352u64
+pub const INPUTCONTEXTDX_SIZE: u64 = 0x190u64
+pub const IC_OFF_HWND: u64 = 0u64
+pub const IC_OFF_OPEN: u64 = 8u64
+pub const IC_OFF_STATUS_POS: u64 = 12u64
+pub const IC_OFF_CONVERSION: u64 = 28u64
+pub const IC_OFF_SENTENCE: u64 = 32u64
+pub const IC_OFF_FONT: u64 = 36u64
+pub const IC_OFF_COMP_FORM: u64 = 128u64
+pub const IC_OFF_CANDIDATES: u64 = 156u64
+pub const IC_OFF_COMP_STR: u64 = 288u64
+pub const IC_OFF_CAND_INFO: u64 = 296u64
+pub const IC_OFF_GUIDELINE: u64 = 304u64
+pub const IC_OFF_PRIVATE: u64 = 312u64
+pub const IC_OFF_MESSAGE_COUNT: u64 = 320u64
+pub const IC_OFF_MESSAGES: u64 = 328u64
+pub const IC_OFF_INIT: u64 = 336u64
+
+pub const LOGFONTA_SIZE: u64 = 60u64
+pub const LOGFONTW_SIZE: u64 = 92u64
+pub const COMP_FORM_SIZE: u64 = 28u64
+pub const CAND_FORM_SIZE: u64 = 32u64
+pub const COMP_HEADER_SIZE: u64 = 100u64
+pub const CANDIDATE_INFO_SIZE: u64 = 144u64
+pub const GUIDELINE_SIZE: u64 = 28u64
+pub const TRANSMSG_SIZE: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// GUID, errors, ABI args, registration stats, and data exports
+// ---------------------------------------------------------------------------
+
+/// Standard Win32/COM 128-bit `GUID` (`Data1`/`Data2`/`Data3` LE, `Data4` raw).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+/// Initialization error for `Imm32ExtState.new()`.
+@derive(Copy, Eq, Show)
+pub enum Imm32ExtError {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for a global `DataPtr` export (none in `win32_imm32_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from register values and stack-argument pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Host service types & contract (`Imm32ExtHost`, default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+/// Result returned by host operations producing a pointer/handle or `.Unavailable`.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result returned by host operations producing a `bool` or `.Unavailable`.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+/// Result returned by host operations producing an `i32` (`HRESULT`) or `.Unavailable`.
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+/// Result returned by host operations producing a `u32` or `.Unavailable`.
+@derive(Copy, Eq, Show)
+pub enum HostU32Result {
+    Handled(u32)
+    Unavailable
+}
+
+/// Result returned by host operations producing a `u64` or `.Unavailable`.
+@derive(Copy, Eq, Show)
+pub enum HostU64Result {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result returned by host `local_view_new` for pinned `HLOCAL` `INPUTCONTEXTDX` backing.
+@derive(Copy, Eq, Show)
+pub enum HostLocalViewResult {
+    Handled { pub handle: u64, pub data: u64 }
+    Failed
+    Unavailable
+}
+
+/// Result returned by host `reg_open_key`.
+@derive(Copy, Eq, Show)
+pub enum HostRegKeyResult {
+    Ok(u64)
+    Err(u32)
+    Unavailable
+}
+
+/// Result returned by host `reg_create_key`.
+@derive(Copy, Eq, Show)
+pub enum HostRegCreateResult {
+    Ok { pub handle: u64, pub disposition: u32 }
+    Err(u32)
+    Unavailable
+}
+
+/// Result returned by host `reg_query_value`.
+@derive(Eq, Show)
+pub enum HostRegValResult {
+    Ok { pub reg_type: u32, pub data: Vec<u8> }
+    Err(u32)
+    Unavailable
+}
+
+/// Result returned by host `read_staged_system_file`.
+@derive(Eq, Show)
+pub enum HostFileResult {
+    Ok(Vec<u8>)
+    NotFound
+    Invalid
+    Unavailable
+}
+
+/// Basic metadata for a live guest `HWND`.
+@derive(Eq, Show)
+pub struct WindowInfo {
+    pub hwnd: u64
+    pub tid: u32
+    pub class_name: str
+}
+
+/// Active enabled keyboard TIP profile descriptor from `msctf`.
+@derive(Copy, Eq, Show)
+pub struct ActiveKeyboardTip {
+    pub clsid: Guid
+    pub profile: Guid
+    pub substitute: u64
+}
+
+/// Legacy Win3.1/95 `IMEPRO{A,W}` profile record (`winnls32`).
+@derive(Eq, Show)
+pub struct StoredImeProfile {
+    pub hwnd: u64
+    pub inst_date: [u16; 6]
+    pub version: u32
+    pub description: str
+    pub name: str
+    pub options: str
+}
+
+/// Result returned by host `imp_get_ime` / `imp_query_ime`.
+@derive(Eq, Show)
+pub enum HostImpProfileResult {
+    Found(StoredImeProfile)
+    Empty
+    Unavailable
+}
+
+/// Decoupled fail-closed host service for `win32_imm32_ext`.
+///
+/// The default `Imm32ExtHost.Unavailable` layer returns `.Unavailable` / `0` /
+/// `false` for cross-DLL OS services (loader, registry, windows, file mappings,
+/// `msctf`, guest calls), `DEFAULT_LAYOUT` for keyboard layout, `true` for
+/// `is_imm_enabled` (matching `win32u` `SRVIF_IME` default in session 1), and
+/// `is_valid_guest_span` for `is_accessible`.
+pub service Imm32ExtHost default Imm32ExtHost.Unavailable {
+    // Memory, accessibility, and HGLOBAL / HLOCAL allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn global_alloc(flags: u32, bytes: u64) -> HostPtrResult
+    fn global_free(hmem: u64) -> HostPtrResult
+    fn global_lock(hmem: u64) -> HostPtrResult
+    fn global_unlock(hmem: u64) -> HostBoolResult
+    fn global_realloc(hmem: u64, bytes: u64, flags: u32) -> HostPtrResult
+    fn global_flags(hmem: u64) -> HostU32Result
+    fn global_size(hmem: u64) -> HostU64Result
+    fn local_view_new(bytes: u64) -> HostLocalViewResult
+    fn local_view_drop(handle: u64)
+
+    // Thread, locale, and process state
+    fn current_thread_id() -> Option<u32>
+    fn thread_exists(tid: u32) -> bool
+    fn get_locale_ansi_cp(lang: u16) -> HostU32Result
+    fn current_exe_leaf() -> Option<str>
+    fn is_winlogon_thread() -> bool
+    fn is_local_system() -> bool
+    fn is_process_immersive() -> bool
+    fn is_extension_point_disabled() -> bool
+    fn is_explicit_mta_apartment() -> bool
+    fn co_uninitialize()
+
+    // Registry (accepts arbitrary caller-supplied HKEY including HKCU/HKLM)
+    fn reg_open_key(hkey: u64, subkey: str, access: u32) -> HostRegKeyResult
+    fn reg_create_key(hkey: u64, subkey: str, access: u32) -> HostRegCreateResult
+    fn reg_close_key(hkey: u64)
+    fn reg_delete_key(hkey: u64, subkey: str) -> u32
+    fn reg_query_value(hkey: u64, value_name: str) -> HostRegValResult
+    fn reg_set_value(hkey: u64, value_name: str, reg_type: u32, data: [u8]) -> u32
+
+    // Named file mappings & bounded staged System32 PE read
+    fn open_file_mapping_w(access: u32, name: str) -> u64
+    fn map_view_of_file(mapping: u64, access: u32) -> u64
+    fn unmap_view_of_file(view: u64)
+    fn close_handle(handle: u64)
+    fn read_staged_system_file(win_path: str, max_bytes: u64) -> HostFileResult
+
+    // Guest PE loader & callback invocation
+    fn can_invoke_guest_hooks() -> bool
+    fn load_library_ex(win_path: str, flags: u32) -> u64
+    fn free_library(module: u64) -> bool
+    fn is_module_live(module: u64) -> bool
+    fn is_builtin_module(module: u64) -> bool
+    fn module_path(module: u64) -> Option<str>
+    fn get_proc_address(module: u64, name: str) -> Option<u64>
+    fn module_from_address(addr: u64) -> Option<u64>
+    fn is_guest_pe_code(addr: u64) -> bool
+    fn is_validated_guest_wndproc(addr: u64) -> bool
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Windowing, messages, keyboard input, and GDI
+    fn window_info(hwnd: u64) -> Option<WindowInfo>
+    fn is_window(hwnd: u64) -> bool
+    fn is_child_of(child: u64, parent: u64) -> bool
+    fn window_children(hwnd: u64) -> Vec<u64>
+    fn get_focus() -> u64
+    fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn def_window_proc_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn register_window_message_w(name: str) -> u32
+    fn get_keyboard_layout() -> u64
+    fn get_keyboard_layout_name() -> Option<str>
+    fn activate_keyboard_layout(hkl: u64, flags: u32) -> u64
+    fn layout_in_use(hkl: u64) -> bool
+    fn get_keyboard_state() -> Option<Vec<u8>>
+    fn map_virtual_key_w(code: u32, map_type: u32) -> u32
+    fn to_unicode_ex(vk: u32, scan: u32, kbd: [u8], hkl: u64) -> Option<u16>
+    fn to_ascii(vk: u32, scan: u32, kbd: [u8]) -> Option<u16>
+    fn soft_key_blocked() -> bool
+    fn post_input_key(hwnd: u64, msg: u32, wp: u64, lp: i64)
+    fn screen_to_client(hwnd: u64, x: i32, y: i32) -> Option<(i32, i32)>
+    fn get_window_rect(hwnd: u64) -> Option<(i32, i32, i32, i32)>
+    fn set_window_pos(hwnd: u64, x: i32, y: i32, flags: u32) -> bool
+    fn show_window(hwnd: u64, cmd: i32) -> bool
+    fn destroy_window(hwnd: u64) -> bool
+    fn set_window_text_w(hwnd: u64, text: str)
+    fn enable_window(hwnd: u64, enable: bool)
+    fn get_dpi_for_system() -> u32
+    fn ensure_soft_kbd_class(name: str, wndproc: u64) -> u16
+    fn create_window_ex_w(
+        ex_style: u32, class_name: str, class_atom: u16, style: u32,
+        x: i32, y: i32, w: i32, h: i32, parent: u64, menu_or_id: u64,
+    ) -> u64
+    fn get_stock_logfont_w(stock_id: i32) -> Option<Vec<u8>>
+    fn create_font_indirect_w(logfont_w: [u8]) -> u64
+    fn delete_gdi_object(obj: u64)
+
+    // win32u / msctf / winnls32 integration
+    fn is_imm_enabled() -> bool
+    fn notify_ime_status(hwnd: u64, status: u32)
+    fn get_ime_info_ex(search_type: u32, hkl: u64, file_name: str) -> Option<Vec<u8>>
+    fn has_msctf() -> bool
+    fn msctf_text_services_started() -> bool
+    fn msctf_activate_text_services(flags: u32) -> HostI32Result
+    fn msctf_deactivate_text_services()
+    fn msctf_hide_language_bar() -> u32
+    fn msctf_restore_language_bar(flags: u32)
+    fn msctf_active_keyboard_tip(langid: u16) -> Option<ActiveKeyboardTip>
+    fn msctf_apply_tsf_focus_event(hwnd: u64, gained: bool)
+    fn get_thread_tsf_event_state(tid: u32) -> u32
+    fn imp_get_ime(hwnd: u64, wide: bool) -> HostImpProfileResult
+    fn imp_query_ime(wanted_name: str) -> HostImpProfileResult
+    fn imp_set_ime(profile: Option<StoredImeProfile>) -> HostBoolResult
+}
+
+/// Default fail-closed `Imm32ExtHost` implementation.
+pub layer Imm32ExtHost.Unavailable: Imm32ExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_lock(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_hmem: u64) -> HostBoolResult { .Unavailable }
+    fn global_realloc(_hmem: u64, _bytes: u64, _flags: u32) -> HostPtrResult { .Unavailable }
+    fn global_flags(_hmem: u64) -> HostU32Result { .Unavailable }
+    fn global_size(_hmem: u64) -> HostU64Result { .Unavailable }
+    fn local_view_new(_bytes: u64) -> HostLocalViewResult { .Unavailable }
+    fn local_view_drop(_handle: u64) {}
+
+    fn current_thread_id() -> Option<u32> { .None }
+    fn thread_exists(_tid: u32) -> bool { false }
+    fn get_locale_ansi_cp(_lang: u16) -> HostU32Result { .Unavailable }
+    fn current_exe_leaf() -> Option<str> { .None }
+    fn is_winlogon_thread() -> bool { false }
+    fn is_local_system() -> bool { false }
+    fn is_process_immersive() -> bool { false }
+    fn is_extension_point_disabled() -> bool { false }
+    fn is_explicit_mta_apartment() -> bool { false }
+    fn co_uninitialize() {}
+
+    fn reg_open_key(_hkey: u64, _subkey: str, _access: u32) -> HostRegKeyResult { .Unavailable }
+    fn reg_create_key(_hkey: u64, _subkey: str, _access: u32) -> HostRegCreateResult { .Unavailable }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_delete_key(_hkey: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_value(_hkey: u64, _value_name: str) -> HostRegValResult { .Unavailable }
+    fn reg_set_value(_hkey: u64, _value_name: str, _reg_type: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn open_file_mapping_w(_access: u32, _name: str) -> u64 { 0u64 }
+    fn map_view_of_file(_mapping: u64, _access: u32) -> u64 { 0u64 }
+    fn unmap_view_of_file(_view: u64) {}
+    fn close_handle(_handle: u64) {}
+    fn read_staged_system_file(_win_path: str, _max_bytes: u64) -> HostFileResult { .Unavailable }
+
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn load_library_ex(_win_path: str, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_module: u64) -> bool { false }
+    fn is_module_live(_module: u64) -> bool { false }
+    fn is_builtin_module(_module: u64) -> bool { false }
+    fn module_path(_module: u64) -> Option<str> { .None }
+    fn get_proc_address(_module: u64, _name: str) -> Option<u64> { .None }
+    fn module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn is_guest_pe_code(_addr: u64) -> bool { false }
+    fn is_validated_guest_wndproc(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _entry: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn window_info(_hwnd: u64) -> Option<WindowInfo> { .None }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_child_of(_child: u64, _parent: u64) -> bool { false }
+    fn window_children(_hwnd: u64) -> Vec<u64> { Vec.new() }
+    fn get_focus() -> u64 { 0u64 }
+    fn send_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn get_keyboard_layout() -> u64 { DEFAULT_LAYOUT }
+    fn get_keyboard_layout_name() -> Option<str> { .None }
+    fn activate_keyboard_layout(_hkl: u64, _flags: u32) -> u64 { 0u64 }
+    fn layout_in_use(_hkl: u64) -> bool { false }
+    fn get_keyboard_state() -> Option<Vec<u8>> { .None }
+    fn map_virtual_key_w(_code: u32, _map_type: u32) -> u32 { 0u32 }
+    fn to_unicode_ex(_vk: u32, _scan: u32, _kbd: [u8], _hkl: u64) -> Option<u16> { .None }
+    fn to_ascii(_vk: u32, _scan: u32, _kbd: [u8]) -> Option<u16> { .None }
+    fn soft_key_blocked() -> bool { false }
+    fn post_input_key(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {}
+    fn screen_to_client(_hwnd: u64, _x: i32, _y: i32) -> Option<(i32, i32)> { .None }
+    fn get_window_rect(_hwnd: u64) -> Option<(i32, i32, i32, i32)> { .None }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn set_window_text_w(_hwnd: u64, _text: str) {}
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn ensure_soft_kbd_class(_name: str, _wndproc: u64) -> u16 { 0u16 }
+    fn create_window_ex_w(
+        _ex_style: u32, _class_name: str, _class_atom: u16, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _parent: u64, _menu_or_id: u64,
+    ) -> u64 { 0u64 }
+    fn get_stock_logfont_w(_stock_id: i32) -> Option<Vec<u8>> { .None }
+    fn create_font_indirect_w(_logfont_w: [u8]) -> u64 { 0u64 }
+    fn delete_gdi_object(_obj: u64) {}
+
+    fn is_imm_enabled() -> bool { true }
+    fn notify_ime_status(_hwnd: u64, _status: u32) {}
+    fn get_ime_info_ex(_search_type: u32, _hkl: u64, _file_name: str) -> Option<Vec<u8>> { .None }
+    fn has_msctf() -> bool { false }
+    fn msctf_text_services_started() -> bool { false }
+    fn msctf_activate_text_services(_flags: u32) -> HostI32Result { .Unavailable }
+    fn msctf_deactivate_text_services() {}
+    fn msctf_hide_language_bar() -> u32 { 0u32 }
+    fn msctf_restore_language_bar(_flags: u32) {}
+    fn msctf_active_keyboard_tip(_langid: u16) -> Option<ActiveKeyboardTip> { .None }
+    fn msctf_apply_tsf_focus_event(_hwnd: u64, _gained: bool) {}
+    fn get_thread_tsf_event_state(_tid: u32) -> u32 { 0u32 }
+    fn imp_get_ime(_hwnd: u64, _wide: bool) -> HostImpProfileResult { .Unavailable }
+    fn imp_query_ime(_wanted_name: str) -> HostImpProfileResult { .Unavailable }
+    fn imp_set_ime(_profile: Option<StoredImeProfile>) -> HostBoolResult { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-thread state and owned `Imm32ExtState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct ThreadImmState {
+    top_level_created: bool = false
+    legacy_disabled: bool = false
+    text_service_disabled: bool = false
+    cicero_override_set: bool = false
+    cicero_override_val: bool = false
+    tim_comless: bool = false
+    tim_active: bool = false
+    tim_depth: u32 = 0u32
+    tim_exiting: bool = false
+    co_init_skip_depth: u32 = 0u32
+    ctf_co_init_count: u32 = 0u32
+    notify_depth: u32 = 0u32
+    send_ime_dispatching: bool = false
+}
+
+/// Owned, global-free runtime state for `win32_imm32_ext` (one guest process).
+pub struct Imm32ExtState {
+    /// Owned 16-byte-aligned guest heap backing `CLIENTIMC`, `IMEDPI`,
+    /// fallback `HIMCC`/`HLOCAL` blocks, and guest-call staging buffers.
+    pub heap: win32_rt_base.GuestHeap
+    priv next_himc: u32
+    priv next_imcc: u32
+    priv next_local: u32
+    priv local_imcc: Map<u64, ImccBlock>
+    priv local_views: Map<u64, LocalBackingBlock>
+    priv contexts: Map<u64, ImeContextRecord>
+    priv window_himc: Map<u64, u64>
+    priv window_himc_tid: Map<u64, u32>
+    priv default_himc: Map<u32, u64>
+    priv disabled_tids: Set<u32>
+    priv disabled_all: bool
+    priv paused_windows: Map<u64, u32>
+    priv all_tfs_disabled: bool
+    priv app_compat_flags: u32
+    priv threads: Map<u32, ThreadImmState>
+    priv ime_windows: Vec<ImeWindowEntry>
+    priv msime_msgs_init: bool
+    priv msime_msgs: [u32; 7]
+    priv hotkeys: Vec<HotkeyBinding>
+    priv soft_keyboards: Map<u64, SoftKeyboard>
+    priv providers: Map<u64, ImeProvider>
+    priv providers_changing: Set<u64>
+    priv next_provider_id: u64
+    priv client_imc_by_himc: Map<u64, u64>
+    priv client_imc_by_ptr: Map<u64, ClientImcSlot>
+    priv ime_dpi_by_hkl: Map<u64, u64>
+    priv ime_dpi_by_ptr: Map<u64, ImeDpiSlot>
+    priv ime_dpi_order: Vec<u64>
+    priv imp_profile: Option<StoredImeProfile>
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `Imm32ExtState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn Imm32ExtState.new() -> Imm32ExtState needs { port_guest_mem.GuestMemSys } fails { Imm32ExtError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    Imm32ExtState {
+        heap: move heap
+        next_himc: NEXT_HIMC_INIT
+        next_imcc: NEXT_IMCC_INIT
+        next_local: NEXT_LOCAL_INIT
+        local_imcc: Map.new()
+        local_views: Map.new()
+        contexts: Map.new()
+        window_himc: Map.new()
+        window_himc_tid: Map.new()
+        default_himc: Map.new()
+        disabled_tids: Set.new()
+        disabled_all: false
+        paused_windows: Map.new()
+        all_tfs_disabled: false
+        app_compat_flags: 0u32
+        threads: Map.new()
+        ime_windows: Vec.new()
+        msime_msgs_init: false
+        msime_msgs: [0u32; 7]
+        hotkeys: Vec.new()
+        soft_keyboards: Map.new()
+        providers: Map.new()
+        providers_changing: Set.new()
+        next_provider_id: 1u64
+        client_imc_by_himc: Map.new()
+        client_imc_by_ptr: Map.new()
+        ime_dpi_by_hkl: Map.new()
+        ime_dpi_by_ptr: Map.new()
+        ime_dpi_order: Vec.new()
+        imp_profile: .None
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> Imm32ExtState needs { port_guest_mem.GuestMemSys } fails { Imm32ExtError } {
+    Imm32ExtState.new()?
+}
+
+/// Return `true` after `Imm32ExtState.destroy()` has run.
+pub fn Imm32ExtState.is_destroyed(st: Imm32ExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of live `HIMC` contexts tracked by `st`.
+pub fn Imm32ExtState.context_count(st: Imm32ExtState) -> u64 {
+    st.contexts.len()
+}
+
+/// Return the stored `CtfImmSetAppCompatFlags` bitmask (`0x0F00_0000` bits).
+pub fn Imm32ExtState.app_compat_flags(st: Imm32ExtState) -> u32 {
+    st.app_compat_flags
+}
+
+/// Delete live `CritSec` headers, clear all tables, and unmap the owned
+/// `GuestHeap`. Idempotent.
+pub fn Imm32ExtState.destroy(mut st: Imm32ExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let ci_ptrs = st.client_imc_by_ptr.keys()
+    for ptr in move ci_ptrs {
+        if (try win32_rt_base.CritSec.from_addr(ptr + CLIENTIMC_OFF_CS)) is .Ok(cs) {
+            let _ = (try cs.delete()).is_ok()
+        }
+    }
+    st.client_imc_by_himc.clear()
+    st.client_imc_by_ptr.clear()
+    st.ime_dpi_by_hkl.clear()
+    st.ime_dpi_by_ptr.clear()
+    st.ime_dpi_order.clear()
+    st.contexts.clear()
+    st.window_himc.clear()
+    st.window_himc_tid.clear()
+    st.default_himc.clear()
+    st.disabled_tids.clear()
+    st.disabled_all = false
+    st.paused_windows.clear()
+    st.all_tfs_disabled = false
+    st.app_compat_flags = 0u32
+    st.threads.clear()
+    st.ime_windows.clear()
+    st.msime_msgs_init = false
+    st.msime_msgs = [0u32; 7]
+    st.hotkeys.clear()
+    st.soft_keyboards.clear()
+    st.providers.clear()
+    st.providers_changing.clear()
+    st.local_imcc.clear()
+    st.local_views.clear()
+    st.imp_profile = .None
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (`imm32.dll` has none in this slice).
+pub fn data_exports(_st: Imm32ExtState) -> Vec<DataExport> {
+    Vec.new()
+}

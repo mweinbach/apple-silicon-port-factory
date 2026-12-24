@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32.rs (`Imm*IMCC`) and
+// crates/win32-rt/src/misc/imm32/client115.rs (`InputStorage` / `LocalView`).
+// Adapted from Wine 12.0-rc2 dlls/imm32/imm.c.
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Movable `HIMCC` block helpers (`ImmCreateIMCC`, `ImmDestroyIMCC`,
+/// `ImmLockIMCC`, `ImmUnlockIMCC`, `ImmGetIMCCLockCount`, `ImmReSizeIMCC`,
+/// `ImmGetIMCCSize`), pinned `HLOCAL` `INPUTCONTEXTDX` (400 B) backing blocks,
+/// and short-lived `GuestHeap` staging allocations for guest IME callbacks.
+namespace win32_imm32_ext
+
+@derive(Copy, Eq, Show)
+priv struct ImccBlock {
+    ptr: u64
+    size: u64
+    locks: u8
+    flags: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct LocalBackingBlock {
+    data: u64
+    size: u64
+    locks: u8
+    pinned_refs: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct InputBackingHandle {
+    local_handle: u64
+    data: u64
+    from_host: bool
+}
+
+priv fn alloc_local_imcc_handle(mut st: Imm32ExtState) -> u64 {
+    let h = st.next_imcc
+    let next = wrap_add32(h, LOCAL_HANDLE_STRIDE)
+    st.next_imcc = if next == 0u32 || (next & 0xFF00_0000u32) != 0u32 { NEXT_IMCC_INIT } else { next }
+    h.to_u64()
+}
+
+priv fn alloc_local_view_handle(mut st: Imm32ExtState) -> u64 {
+    let h = st.next_local
+    let next = wrap_add32(h, LOCAL_HANDLE_STRIDE)
+    st.next_local = if next == 0u32 || (next & 0xFF00_0000u32) != 0u32 { NEXT_LOCAL_INIT } else { next }
+    h.to_u64()
+}
+
+priv fn heap_alloc_zero(mut st: Imm32ExtState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let alloc_len = if bytes == 0u64 { 1u64 } else { bytes }
+    (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, alloc_len)).ok()
+}
+
+priv fn heap_free_raw(mut st: Imm32ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+/// Allocate a zeroed guest staging buffer for marshaling arguments to a guest PE.
+priv fn stage_alloc_bytes(mut st: Imm32ExtState, data: [u8]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = heap_alloc_zero(mut st, data.len()) else { return .None }
+    if !data.is_empty() && !guest_write_slice(ptr, data) {
+        heap_free_raw(mut st, ptr)
+        return .None
+    }
+    .Some(ptr)
+}
+
+/// Allocate a NUL-terminated UTF-16LE or ANSI string into `st.heap`.
+priv fn stage_alloc_text(mut st: Imm32ExtState, text: str, wide: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le_z(text)
+        return stage_alloc_bytes(mut st, enc.view_of())
+    }
+    let raw = std.bytes.of_str(text)
+    raw.push(0u8)
+    stage_alloc_bytes(mut st, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `Imm*IMCC` (delegates to host `Global*` when wired, else owned `GuestHeap`)
+// ---------------------------------------------------------------------------
+
+/// `ImmCreateIMCC(dwSize)`.
+pub fn imm_create_imcc(
+    mut st: Imm32ExtState,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.destroyed { return 0u64 }
+    let sz = size.to_u64()
+    if Imm32ExtHost.global_alloc(GMEM_MOVEABLE_ZEROINIT, sz) is .Handled(h) {
+        return h
+    }
+    let ptr: u64 = if sz == 0u64 {
+        0u64
+    } else {
+        let .Some(p) = heap_alloc_zero(mut st, sz) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        p
+    }
+    let h = alloc_local_imcc_handle(mut st)
+    st.local_imcc.insert(h, ImccBlock { ptr, size: sz, locks: 0u8, flags: GMEM_MOVEABLE_ZEROINIT })
+    h
+}
+
+/// `ImmDestroyIMCC(hIMCC)`: returns `0` on success, `block` on failure.
+pub fn imm_destroy_imcc(
+    mut st: Imm32ExtState,
+    block: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if block == 0u64 { return 0u64 }
+    if st.local_imcc.remove(block) is .Some(entry) {
+        if entry.ptr != 0u64 {
+            heap_free_raw(mut st, entry.ptr)
+        }
+        return 0u64
+    }
+    if Imm32ExtHost.global_free(block) is .Handled(res) {
+        return res
+    }
+    set_last_error(ERROR_INVALID_HANDLE)
+    block
+}
+
+/// `ImmLockIMCC(hIMCC)`.
+pub fn imm_lock_imcc(
+    mut st: Imm32ExtState,
+    block: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if block == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if st.local_imcc.remove(block) is .Some(entry) {
+        if entry.size == 0u64 || entry.ptr == 0u64 {
+            st.local_imcc.insert(block, entry)
+            set_last_error(ERROR_DISCARDED)
+            return 0u64
+        }
+        let next_locks: u8 = if entry.locks == 255u8 { 255u8 } else { entry.locks + 1u8 }
+        let updated = ImccBlock { ptr: entry.ptr, size: entry.size, locks: next_locks, flags: entry.flags }
+        let ptr = updated.ptr
+        st.local_imcc.insert(block, updated)
+        return ptr
+    }
+    if Imm32ExtHost.global_lock(block) is .Handled(ptr) {
+        return ptr
+    }
+    set_last_error(ERROR_INVALID_HANDLE)
+    0u64
+}
+
+priv const ERROR_DISCARDED: u32 = 157u32
+
+/// `ImmUnlockIMCC(hIMCC)`.
+pub fn imm_unlock_imcc(
+    mut st: Imm32ExtState,
+    block: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if block == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if st.local_imcc.remove(block) is .Some(entry) {
+        if entry.locks == 0u8 {
+            st.local_imcc.insert(block, entry)
+            set_last_error(ERROR_NOT_LOCKED)
+            return WIN32_FALSE
+        }
+        let next_locks = entry.locks - 1u8
+        let updated = ImccBlock { ptr: entry.ptr, size: entry.size, locks: next_locks, flags: entry.flags }
+        st.local_imcc.insert(block, updated)
+        if next_locks == 0u8 {
+            set_last_error(ERROR_SUCCESS)
+            return WIN32_FALSE
+        }
+        return WIN32_TRUE
+    }
+    if Imm32ExtHost.global_unlock(block) is .Handled(ok) {
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    set_last_error(ERROR_INVALID_HANDLE)
+    WIN32_FALSE
+}
+
+priv const ERROR_NOT_LOCKED: u32 = 158u32
+
+/// `ImmGetIMCCLockCount(hIMCC)`.
+pub fn imm_get_imcc_lock_count(
+    st: Imm32ExtState,
+    block: u64,
+) -> u32 needs { Imm32ExtHost } {
+    if block == 0u64 { return 0u32 }
+    if st.local_imcc.get_cloned(block) is .Some(entry) {
+        return entry.locks.to_u32() & GMEM_LOCKCOUNT
+    }
+    if Imm32ExtHost.global_flags(block) is .Handled(flags) {
+        return flags & GMEM_LOCKCOUNT
+    }
+    0u32
+}
+
+/// `ImmReSizeIMCC(hIMCC, dwSize)`.
+pub fn imm_resize_imcc(
+    mut st: Imm32ExtState,
+    block: u64,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if block == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let new_sz = size.to_u64()
+    if st.local_imcc.remove(block) is .Some(entry) {
+        if new_sz == entry.size {
+            st.local_imcc.insert(block, entry)
+            return block
+        }
+        if new_sz == 0u64 {
+            if entry.ptr != 0u64 {
+                heap_free_raw(mut st, entry.ptr)
+            }
+            st.local_imcc.insert(block, ImccBlock { ptr: 0u64, size: 0u64, locks: entry.locks, flags: entry.flags })
+            return block
+        }
+        let .Some(new_ptr) = heap_alloc_zero(mut st, new_sz) else {
+            st.local_imcc.insert(block, entry)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let keep = std.num.min(entry.size, new_sz)
+        if keep > 0u64 && entry.ptr != 0u64 {
+            let _ = guest_move(new_ptr, entry.ptr, keep)
+        }
+        if entry.ptr != 0u64 {
+            heap_free_raw(mut st, entry.ptr)
+        }
+        st.local_imcc.insert(block, ImccBlock { ptr: new_ptr, size: new_sz, locks: entry.locks, flags: entry.flags })
+        return block
+    }
+    if Imm32ExtHost.global_realloc(block, new_sz, GMEM_MOVEABLE_ZEROINIT) is .Handled(h) {
+        return h
+    }
+    set_last_error(ERROR_INVALID_HANDLE)
+    0u64
+}
+
+/// `ImmGetIMCCSize(hIMCC)`.
+pub fn imm_get_imcc_size(
+    st: Imm32ExtState,
+    block: u64,
+) -> u32 needs { Imm32ExtHost } {
+    if block == 0u64 { return 0u32 }
+    if st.local_imcc.get_cloned(block) is .Some(entry) {
+        return low_u32(entry.size)
+    }
+    if Imm32ExtHost.global_size(block) is .Handled(sz) {
+        return low_u32(sz)
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Pinned `HLOCAL` backing for `INPUTCONTEXTDX` (400 B)
+// ---------------------------------------------------------------------------
+
+priv fn input_backing_new(
+    mut st: Imm32ExtState,
+) -> Option<InputBackingHandle> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.destroyed { return .None }
+    match Imm32ExtHost.local_view_new(INPUTCONTEXTDX_SIZE) {
+        .Handled { handle, data } => {
+            if handle == 0u64 || data == 0u64 { return .None }
+            let _ = guest_zero(data, INPUTCONTEXTDX_SIZE)
+            return .Some(InputBackingHandle { local_handle: handle, data, from_host: true })
+        }
+        .Failed => return .None
+        .Unavailable => {}
+    }
+    let .Some(data) = heap_alloc_zero(mut st, INPUTCONTEXTDX_SIZE) else { return .None }
+    let h = alloc_local_view_handle(mut st)
+    st.local_views.insert(h, LocalBackingBlock { data, size: INPUTCONTEXTDX_SIZE, locks: 0u8, pinned_refs: 1u32 })
+    .Some(InputBackingHandle { local_handle: h, data, from_host: false })
+}
+
+priv fn input_backing_retain(mut st: Imm32ExtState, b: InputBackingHandle) {
+    if b.from_host { return }
+    if st.local_views.remove(b.local_handle) is .Some(entry) {
+        let next = if entry.pinned_refs == std.u32.MAX { std.u32.MAX } else { entry.pinned_refs + 1u32 }
+        st.local_views.insert(b.local_handle, LocalBackingBlock {
+            data: entry.data, size: entry.size, locks: entry.locks, pinned_refs: next
+        })
+    }
+}
+
+priv fn input_backing_release(
+    mut st: Imm32ExtState,
+    b: InputBackingHandle,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if b.from_host {
+        Imm32ExtHost.local_view_drop(b.local_handle)
+        return
+    }
+    if st.local_views.remove(b.local_handle) is .Some(entry) {
+        let next = if entry.pinned_refs == 0u32 { 0u32 } else { entry.pinned_refs - 1u32 }
+        if next == 0u32 && entry.locks == 0u8 {
+            heap_free_raw(mut st, entry.data)
+        } else {
+            st.local_views.insert(b.local_handle, LocalBackingBlock {
+                data: entry.data, size: entry.size, locks: entry.locks, pinned_refs: next
+            })
+        }
+    }
+}
+
+/// Lock a fallback `HLOCAL` `hInputContext` owned by `st` (wiring helper for `LocalLock`).
+pub fn Imm32ExtState.local_lock_input(mut st: Imm32ExtState, hlocal: u64) -> Option<u64> {
+    if st.local_views.remove(hlocal) is .Some(entry) {
+        let next: u8 = if entry.locks == 255u8 { 255u8 } else { entry.locks + 1u8 }
+        let ptr = entry.data
+        st.local_views.insert(hlocal, LocalBackingBlock {
+            data: entry.data, size: entry.size, locks: next, pinned_refs: entry.pinned_refs
+        })
+        return .Some(ptr)
+    }
+    .None
+}
+
+/// Unlock a fallback `HLOCAL` `hInputContext` owned by `st` (wiring helper for `LocalUnlock`).
+pub fn Imm32ExtState.local_unlock_input(
+    mut st: Imm32ExtState,
+    hlocal: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if st.local_views.remove(hlocal) is .Some(entry) {
+        if entry.locks == 0u8 {
+            st.local_views.insert(hlocal, entry)
+            set_last_error(ERROR_NOT_LOCKED)
+            return .Some(WIN32_FALSE)
+        }
+        let next = entry.locks - 1u8
+        if next == 0u8 && entry.pinned_refs == 0u32 {
+            heap_free_raw(mut st, entry.data)
+        } else {
+            st.local_views.insert(hlocal, LocalBackingBlock {
+                data: entry.data, size: entry.size, locks: next, pinned_refs: entry.pinned_refs
+            })
+        }
+        if next == 0u8 {
+            set_last_error(ERROR_SUCCESS)
+            return .Some(WIN32_FALSE)
+        }
+        return .Some(WIN32_TRUE)
+    }
+    .None
+}
+
+/// Query byte size of a fallback `HLOCAL` `hInputContext` owned by `st` (wiring helper for `LocalSize`).
+pub fn Imm32ExtState.local_size_input(st: Imm32ExtState, hlocal: u64) -> Option<u64> {
+    if st.local_views.get_cloned(hlocal) is .Some(entry) {
+        return .Some(entry.size)
+    }
+    .None
+}
+
+/// Reject `LocalFree` while pinned by `ImeContext` or a `CLIENTIMC` lock.
+pub fn Imm32ExtState.local_free_input(st: Imm32ExtState, hlocal: u64) -> Option<u64> {
+    if st.local_views.contains(hlocal) {
+        return .Some(hlocal)
+    }
+    .None
+}

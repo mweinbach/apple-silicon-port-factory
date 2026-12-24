@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/{legacy,ctf,flags273}.rs and
+// crates/win32-rt/src/misc/win32u/tsf295.rs (`CtfImmNotify`). Adapted from
+// Wine 12.0-rc2 dlls/imm32/imm.c and include/ntuser.h.
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2022 Jacek Caban for CodeWeavers, 2023 Rémi Bernon for CodeWeavers, and the
+// Wine project authors.
+
+/// Cicero / TSF IMM32 bridge controls (`CtfImm*`), `ImmDisableLegacyIME`,
+/// `GetKeyboardLayoutCP`, `CtfImmGetTMAEFlags`, `CtfImmNotify`, and
+/// `__wine_ime_wnd_proc`.
+namespace win32_imm32_ext
+
+priv const CTF_COMPAT_INVALID_MASK: u32 = 0xF0FF_FFFFu32
+priv const TF_TMAE_SECUREMODE: u32 = 0x0000_0002u32
+priv const TF_TMAE_COMLESS: u32 = 0x0000_0008u32
+priv const TF_TMF_IMMERSIVEMODE: u32 = 0x4000_0000u32
+priv const TF_APPCOMPAT_COMLESS: u32 = 0x0000_0004u32
+
+priv const TSF_RANGE_GLOBAL_0: u32 = 0x0001u32
+priv const TSF_RANGE_GLOBAL_1: u32 = 0x0002u32
+priv const TSF_RANGE_LOCAL_0: u32 = 0x0100u32
+priv const TSF_RANGE_LOCAL_FOCUS: u32 = 0x0200u32
+priv const TSF_RANGE_LOCAL_2: u32 = 0x0400u32
+priv const TSF_RANGE_LOCAL_MODAL: u32 = 0x1000u32
+priv const TSF_VALID_MASK: u32 = 0x1703u32
+priv const TSF_INVALID_MASK: u32 = 0xFFFF_E8FCu32
+priv const EVENT_TSF_FOCUS_RECEIVED: u32 = 0x8000_0002u32
+priv const EVENT_TSF_FOCUS_LOST: u32 = 0x8000_0003u32
+priv const TSF_NOTIFY_MIN_LEN: u64 = 0x24u64
+priv const MAX_TSF_NOTIFY_DEPTH: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+priv struct ImeWindowEntry {
+    tid: u32
+    hwnd: u64
+}
+
+priv fn is_legacy_disabled(st: Imm32ExtState) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    get_thread_state(st, current_tid_u32()).legacy_disabled
+}
+
+priv fn cicero_started_in_thread(st: Imm32ExtState) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let ts = get_thread_state(st, current_tid_u32())
+    if ts.cicero_override_set { ts.cicero_override_val } else { Imm32ExtHost.msctf_text_services_started() }
+}
+
+priv fn release_tim(mut st: Imm32ExtState, tid: u32) needs { Imm32ExtHost } {
+    let ts = get_thread_state(st, tid)
+    let was_active = ts.tim_active
+    ts.tim_depth = 0u32
+    ts.tim_comless = false
+    ts.tim_active = false
+    ts.cicero_override_set = false
+    ts.cicero_override_val = false
+    put_thread_state(mut st, tid, ts)
+    if was_active {
+        Imm32ExtHost.msctf_deactivate_text_services()
+    }
+}
+
+/// Detach the CTF TIM activation lease when the calling thread exits.
+pub fn clear_thread_state(mut st: Imm32ExtState) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    ts.tim_exiting = true
+    let has_depth = ts.tim_depth != 0u32
+    put_thread_state(mut st, tid, ts)
+    if has_depth {
+        release_tim(mut st, tid)
+    }
+}
+
+/// `ImmDisableLegacyIME()`.
+pub fn imm_disable_legacy_ime(
+    mut st: Imm32ExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    if ts.legacy_disabled { return WIN32_TRUE }
+    if ts.top_level_created { return WIN32_FALSE }
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT
+        && Imm32ExtHost.activate_keyboard_layout(DEFAULT_LAYOUT, 0u32) == 0u64
+    {
+        return WIN32_FALSE
+    }
+    ts.legacy_disabled = true
+    put_thread_state(mut st, tid, ts)
+    WIN32_TRUE
+}
+
+/// `CtfImmIsTextFrameServiceDisabled()`.
+pub fn ctf_imm_is_text_frame_service_disabled(
+    st: Imm32ExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.all_tfs_disabled || get_thread_state(st, current_tid_u32()).text_service_disabled {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `CtfImmIsCiceroEnabled()`.
+pub fn ctf_imm_is_cicero_enabled(
+    st: Imm32ExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if ctf_imm_is_text_frame_service_disabled(st) == WIN32_FALSE && Imm32ExtHost.has_msctf() {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `CtfImmIsCiceroStartedInThread()`.
+pub fn ctf_imm_is_cicero_started_in_thread(
+    st: Imm32ExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if ctf_imm_is_cicero_enabled(st) != WIN32_FALSE && cicero_started_in_thread(st) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// `CtfImmSetCiceroStartInThread(bStarted)`.
+pub fn ctf_imm_set_cicero_start_in_thread(
+    mut st: Imm32ExtState, b_started: i32,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    ts.cicero_override_set = true
+    ts.cicero_override_val = b_started != WIN32_FALSE
+    put_thread_state(mut st, tid, ts)
+}
+
+/// `CtfImmSetAppCompatFlags(dwFlags)` (only bits `24..=27` are valid).
+pub fn ctf_imm_set_app_compat_flags(mut st: Imm32ExtState, dw_flags: u32) {
+    if (dw_flags & CTF_COMPAT_INVALID_MASK) == 0u32 {
+        st.app_compat_flags = dw_flags
+    }
+}
+
+/// `CtfImmHideToolbarWnd()`.
+pub fn ctf_imm_hide_toolbar_wnd() -> u32 needs { Imm32ExtHost } {
+    Imm32ExtHost.msctf_hide_language_bar()
+}
+
+/// `CtfImmRestoreToolbarWnd(dwShowFlags)`.
+pub fn ctf_imm_restore_toolbar_wnd(flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if (flags & 0xFFFF_FFF0u32) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    Imm32ExtHost.msctf_restore_language_bar(flags)
+    0u32
+}
+
+/// `CtfImmGenerateMessage(hIMC, fSend)`.
+pub fn ctf_imm_generate_message(
+    mut st: Imm32ExtState, himc: u64, b_send: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if himc == 0u64 { return WIN32_FALSE }
+    loop {
+        let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+        if ic_rd_u32(ic.view_of(), IC_OFF_MESSAGE_COUNT) == 0u32 { return WIN32_TRUE }
+        let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+        if hwnd == 0u64 { return WIN32_FALSE }
+        let .Some(msg) = pop_message(mut st, mut ic) else { return WIN32_FALSE }
+        if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+        if b_send != WIN32_FALSE {
+            let _ = Imm32ExtHost.send_message_w(hwnd, msg.message, msg.wp, msg.lp)
+        } else {
+            let _ = Imm32ExtHost.post_message_w(hwnd, msg.message, msg.wp, msg.lp)
+        }
+    }
+}
+
+/// `CtfImmDispatchDefImeMessage(hWnd, uMsg, wParam, lParam)`.
+pub fn ctf_imm_dispatch_def_ime_message(
+    mut st: Imm32ExtState, hwnd: u64, msg: u32, wp: u64, lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if ctf_imm_is_cicero_enabled(st) == WIN32_FALSE || hwnd == 0u64 || !Imm32ExtHost.is_window(hwnd) {
+        return 0i64
+    }
+    wine_ime_wnd_proc(mut st, hwnd, msg, wp, lp, WIN32_FALSE)
+}
+
+/// `CtfImmTIMActivate(hKL)`.
+pub fn ctf_imm_tim_activate(
+    mut st: Imm32ExtState, _hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    if ts.tim_exiting || ctf_imm_is_cicero_enabled(st) == WIN32_FALSE {
+        return S_OK
+    }
+    let .Some(depth) = checked_add32(ts.tim_depth, 1u32) else { return E_OUTOFMEMORY }
+    if depth == 1u32 {
+        ts.tim_comless = Imm32ExtHost.is_explicit_mta_apartment()
+        put_thread_state(mut st, tid, ts)
+        let flags = ctf_imm_get_tmae_flags(st)
+        match Imm32ExtHost.msctf_activate_text_services(flags) {
+            .Handled(hr) => {
+                if hr < 0i32 {
+                    let ts2 = get_thread_state(st, tid)
+                    ts2.tim_comless = false
+                    put_thread_state(mut st, tid, ts2)
+                    return hr
+                }
+                let ts2 = get_thread_state(st, tid)
+                ts2.tim_active = true
+                put_thread_state(mut st, tid, ts2)
+            }
+            .Unavailable => {
+                let ts2 = get_thread_state(st, tid)
+                ts2.tim_comless = false
+                put_thread_state(mut st, tid, ts2)
+                return E_FAIL
+            }
+        }
+    }
+    let ts3 = get_thread_state(st, tid)
+    ts3.tim_depth = depth
+    ts3.cicero_override_set = true
+    ts3.cicero_override_val = true
+    put_thread_state(mut st, tid, ts3)
+    S_OK
+}
+
+/// `CtfImmLastEnabledWndDestroy(fCreate)`.
+pub fn ctf_imm_last_enabled_wnd_destroy(
+    mut st: Imm32ExtState, b_create: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if b_create != WIN32_FALSE {
+        return ctf_imm_tim_activate(mut st, 0u64)
+    }
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    if ts.tim_depth == 0u32 { return S_OK }
+    if ts.tim_depth == 1u32 {
+        release_tim(mut st, tid)
+    } else {
+        ts.tim_depth -= 1u32
+        put_thread_state(mut st, tid, ts)
+    }
+    S_OK
+}
+
+/// `CtfImmEnterCoInitCountSkipMode()`.
+pub fn ctf_imm_enter_co_init_count_skip_mode(
+    mut st: Imm32ExtState,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    ts.co_init_skip_depth = if ts.co_init_skip_depth == std.u32.MAX { std.u32.MAX } else { ts.co_init_skip_depth + 1u32 }
+    put_thread_state(mut st, tid, ts)
+}
+
+/// `CtfImmLeaveCoInitCountSkipMode()`.
+pub fn ctf_imm_leave_co_init_count_skip_mode(
+    mut st: Imm32ExtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    if ts.co_init_skip_depth == 0u32 { return WIN32_FALSE }
+    ts.co_init_skip_depth -= 1u32
+    put_thread_state(mut st, tid, ts)
+    WIN32_TRUE
+}
+
+/// `CtfImmCoUninitialize()`.
+pub fn ctf_imm_co_uninitialize(
+    mut st: Imm32ExtState,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    if ts.co_init_skip_depth != 0u32 { return }
+    if ts.ctf_co_init_count != 0u32 {
+        ts.ctf_co_init_count -= 1u32
+        put_thread_state(mut st, tid, ts)
+        Imm32ExtHost.co_uninitialize()
+    }
+}
+
+/// `CtfImmIsGuidMapEnable(hIMC)`.
+pub fn ctf_imm_is_guid_map_enable(
+    st: Imm32ExtState, himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if himc == 0u64 || ctf_imm_is_cicero_enabled(st) == WIN32_FALSE { return WIN32_FALSE }
+    let _ = lookup_ctx_backing(st, himc, false)
+    WIN32_FALSE
+}
+
+/// `CtfImmGetGuidAtom(hIMC, bAttr, pdwGuidAtom)`.
+pub fn ctf_imm_get_guid_atom(
+    st: Imm32ExtState, himc: u64, _attr: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(out_va, 4u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, 0u32)
+    if himc == 0u64 || lookup_ctx_backing(st, himc, false).is_none() { return E_INVALIDARG }
+    if ctf_imm_is_cicero_enabled(st) == WIN32_FALSE { return E_FAIL }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CtfImmGetTMAEFlags` (`flags273.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_com_less_mode(st: Imm32ExtState) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.current_exe_leaf() is .Some(leaf) {
+        if !leaf.is_empty() {
+            let subkey = "SOFTWARE\\Microsoft\\CTF\\Compatibility\\${leaf}"
+            if reg_hklm_dword(subkey, "Compatibility") is .Some(val) {
+                if (val & TF_APPCOMPAT_COMLESS) != 0u32 { return true }
+            }
+        }
+    }
+    get_thread_state(st, current_tid_u32()).tim_comless
+}
+
+priv fn is_legacy_ime_disabled_for_tmae(st: Imm32ExtState) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if is_legacy_disabled(st) { return true }
+    if cicero_started_in_thread(st) { return false }
+    Imm32ExtHost.is_process_immersive() || Imm32ExtHost.is_extension_point_disabled()
+}
+
+/// `CtfImmGetTMAEFlags()`.
+pub fn ctf_imm_get_tmae_flags(
+    st: Imm32ExtState,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let saved = get_last_error()
+    let flags = 0u32
+    if is_com_less_mode(st) { flags = flags | TF_TMAE_COMLESS }
+    if Imm32ExtHost.is_winlogon_thread() || Imm32ExtHost.is_local_system() {
+        flags = flags | TF_TMAE_SECUREMODE
+    }
+    if is_legacy_ime_disabled_for_tmae(st) { flags = flags | TF_TMF_IMMERSIVEMODE }
+    set_last_error(saved)
+    flags
+}
+
+// ---------------------------------------------------------------------------
+// `CtfImmNotify` (`win32u/tsf295.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn tsf_range_from_event(event: u32, global: bool) -> u32 {
+    if !global {
+        if event == 0x7FFF_FF00u32 || event == 0x7FFF_FF01u32 { return TSF_RANGE_LOCAL_2 }
+        if event == 0x8000_0000u32 || event == 0x8000_0001u32 { return TSF_RANGE_LOCAL_0 }
+        if event == 0x8000_0002u32 || event == 0x8000_0003u32 { return TSF_RANGE_LOCAL_FOCUS }
+        if event == 0x8000_0004u32 || event == 0x8000_0005u32 { return TSF_RANGE_LOCAL_MODAL }
+        return 0u32
+    }
+    if event == 0x7FFF_FF10u32 { return TSF_RANGE_GLOBAL_0 }
+    if event == 0x7FFF_FF11u32 || event == 0x7FFF_FF12u32 { return TSF_RANGE_GLOBAL_1 }
+    0u32
+}
+
+priv fn is_thread_tsf_event_aware(tid: u32, event: u32) -> bool needs { Imm32ExtHost } {
+    let ev_state = Imm32ExtHost.get_thread_tsf_event_state(tid)
+    if ev_state == 0u32 || (ev_state & TSF_INVALID_MASK) != 0u32 { return false }
+    let range = tsf_range_from_event(event, false) | tsf_range_from_event(event, true)
+    (ev_state & range & TSF_VALID_MASK) != 0u32
+}
+
+/// `CtfImmNotify(msg, wParam, lParam)` -> `BOOL` (always returns `FALSE`).
+pub fn ctf_imm_notify(
+    mut st: Imm32ExtState, msg: u32, _wp: u64, lp: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let hi = msg >> 16u32
+    if hi == 2u32 || hi == 3u32 || hi == 5u32 || hi == 7u32 || hi == 0x000Fu32 {
+        return WIN32_FALSE
+    }
+    let tid = current_tid_u32()
+    if !is_thread_tsf_event_aware(tid, msg) { return WIN32_FALSE }
+    let addr = lp.cast_unsigned()
+    if !is_accessible_nonnull(addr, TSF_NOTIFY_MIN_LEN, false) { return WIN32_FALSE }
+    let .Some(hwnd) = guest_rd_u64(addr) else { return WIN32_FALSE }
+    let .Some(id_thread) = guest_rd_u32(addr + 0x08u64) else { return WIN32_FALSE }
+    let _ = guest_rd_u64(addr + 0x10u64)
+    let _ = guest_rd_u64(addr + 0x18u64)
+    let _ = guest_rd_u32(addr + 0x20u64)
+    if id_thread != 0u32 && id_thread != tid { return WIN32_FALSE }
+
+    let ts = get_thread_state(st, tid)
+    if ts.notify_depth >= MAX_TSF_NOTIFY_DEPTH { return WIN32_FALSE }
+    ts.notify_depth += 1u32
+    put_thread_state(mut st, tid, ts)
+
+    if msg == EVENT_TSF_FOCUS_RECEIVED {
+        if hwnd != 0u64 {
+            if Imm32ExtHost.window_info(hwnd) is .Some(wi) {
+                if wi.tid == tid && is_thread_tsf_event_aware(tid, msg) {
+                    Imm32ExtHost.msctf_apply_tsf_focus_event(hwnd, true)
+                }
+            }
+        }
+    } else if msg == EVENT_TSF_FOCUS_LOST {
+        let foreign = if hwnd != 0u64 {
+            if Imm32ExtHost.window_info(hwnd) is .Some(wi) { wi.tid != tid } else { false }
+        } else {
+            false
+        }
+        if !foreign && is_thread_tsf_event_aware(tid, msg) {
+            Imm32ExtHost.msctf_apply_tsf_focus_event(hwnd, false)
+        }
+    }
+
+    let ts2 = get_thread_state(st, tid)
+    ts2.notify_depth = if ts2.notify_depth == 0u32 { 0u32 } else { ts2.notify_depth - 1u32 }
+    put_thread_state(mut st, tid, ts2)
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// `GetKeyboardLayoutCP` & `__wine_ime_wnd_proc` (`legacy.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn fallback_lang_ansi_cp(lang: u16) -> u32 {
+    if lang == 0u16 { return 0u32 }
+    if lang == 0x007Fu16 { return 1252u32 }
+    let primary = lang & 0x03FFu16
+    let sub = (lang >> 10u16) & 0x3Fu16
+    match primary {
+        0x0001u16 => 1256u32 // Arabic
+        0x0002u16 | 0x0019u16 | 0x0022u16 | 0x0023u16 => 1251u32 // bg, ru, uk, be
+        0x0003u16 | 0x0006u16 | 0x0007u16 | 0x0009u16 | 0x000Au16 | 0x000Bu16
+            | 0x000Cu16 | 0x0010u16 | 0x0013u16 | 0x0014u16 | 0x0016u16 | 0x001Du16 => 1252u32
+        0x0004u16 => if sub == 0x02u16 || sub == 0x04u16 { 936u32 } else { 950u32 } // zh
+        0x0005u16 | 0x000Eu16 | 0x0015u16 | 0x0018u16 | 0x001Bu16 | 0x0024u16 => 1250u32
+        0x0008u16 => 1253u32 // Greek
+        0x000Du16 => 1255u32 // Hebrew
+        0x0011u16 => 932u32  // Japanese
+        0x0012u16 => 949u32  // Korean
+        0x001Eu16 => 874u32  // Thai
+        0x001Fu16 => 1254u32 // Turkish
+        0x0025u16 | 0x0026u16 | 0x0027u16 => 1257u32 // et, lv, lt
+        0x002Au16 => 1258u32 // Vietnamese
+        _ => 0u32
+    }
+}
+
+/// `GetKeyboardLayoutCP(wLangId)`.
+pub fn get_keyboard_layout_cp(lang: u16) -> u32 needs { Imm32ExtHost } {
+    if lang == 0u16 { return 0u32 }
+    if Imm32ExtHost.get_locale_ansi_cp(lang) is .Handled(cp) {
+        return cp
+    }
+    fallback_lang_ansi_cp(lang)
+}
+
+/// Return the default `"IME"` class window for `hwnd`'s thread (unregistered core helper).
+pub fn default_ime_window_core(
+    mut st: Imm32ExtState, hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid: u32 = if hwnd == 0u64 {
+        current_tid_u32()
+    } else if Imm32ExtHost.window_info(hwnd) is .Some(wi) {
+        wi.tid
+    } else {
+        return 0u64
+    }
+    let kept: Vec<ImeWindowEntry> = Vec.new()
+    let found = 0u64
+    for e in st.ime_windows.view_of() {
+        if Imm32ExtHost.is_window(e.hwnd) {
+            kept.push(e)
+            if found == 0u64 && e.tid == tid {
+                found = e.hwnd
+            }
+        }
+    }
+    st.ime_windows = move kept
+    found
+}
+
+priv fn ensure_msime_messages(mut st: Imm32ExtState) needs { Imm32ExtHost } {
+    if st.msime_msgs_init { return }
+    let names: [str; 7] = [
+        "MSIMEService"
+        "MSIMEReconvertOptions"
+        "MSIMEMouseOperation"
+        "MSIMEReconvertRequest"
+        "MSIMEReconvert"
+        "MSIMEQueryPosition"
+        "MSIMEDocumentFeed"
+    ]
+    for i in 0u64..7u64 {
+        st.msime_msgs[i] = Imm32ExtHost.register_window_message_w(names[i])
+    }
+    st.msime_msgs_init = true
+}
+
+priv fn is_msime_message(st: Imm32ExtState, msg: u32) -> bool {
+    if msg < 0xC000u32 { return false }
+    for i in 0u64..7u64 {
+        if st.msime_msgs[i] == msg { return true }
+    }
+    false
+}
+
+/// `__wine_ime_wnd_proc(hwnd, msg, wParam, lParam, ansi)`.
+pub fn wine_ime_wnd_proc(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    ansi: i32,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if msg == WM_CREATE {
+        ensure_msime_messages(mut st)
+        if Imm32ExtHost.window_info(hwnd) is .Some(wi) {
+            if eq_ascii_ci(wi.class_name, "IME") && wi.tid == current_tid_u32() {
+                let exists = for e in st.ime_windows.view_of() {
+                    if e.tid == wi.tid && e.hwnd == wi.hwnd {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    st.ime_windows.push(ImeWindowEntry { tid: wi.tid, hwnd: wi.hwnd })
+                }
+            }
+        }
+        return 1i64
+    }
+    if msg == WM_DESTROY {
+        let kept: Vec<ImeWindowEntry> = Vec.new()
+        for e in st.ime_windows.view_of() {
+            if e.hwnd != hwnd { kept.push(e) }
+        }
+        st.ime_windows = move kept
+        return 1i64
+    }
+    if msg == WM_IME_SYSTEM {
+        if wp == 0x17u64 || wp == 0x18u64 {
+            let target = lp.cast_unsigned()
+            let himc = window_input_context(mut st, target)
+            if himc != 0u64 {
+                let _ = imm_set_active_context(mut st, target, himc, if wp == 0x17u64 { WIN32_TRUE } else { WIN32_FALSE })
+            }
+        } else if wp == 0x19u64 || wp == 0x20u64 {
+            let handles = context_handles(mut st, current_tid_u32())
+            for himc in move handles {
+                if wp == 0x19u64 {
+                    let _ = driver_ensure(mut st, himc)
+                } else {
+                    let _ = driver_unselect(mut st, himc)
+                }
+            }
+        }
+        return 0i64
+    }
+    if (msg >= WM_IME_STARTCOMPOSITION && msg <= WM_IME_COMPOSITION)
+        || (msg >= WM_IME_SETCONTEXT && msg <= WM_IME_CHAR)
+        || msg == WM_IME_REQUEST || msg == WM_IME_KEYDOWN || msg == WM_IME_KEYUP
+    {
+        return 0i64
+    }
+    if msg >= 0xC000u32 {
+        ensure_msime_messages(mut st)
+        if is_msime_message(st, msg) { return 0i64 }
+    }
+    if ansi != WIN32_FALSE {
+        Imm32ExtHost.def_window_proc_a(hwnd, msg, wp, lp)
+    } else {
+        Imm32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+}

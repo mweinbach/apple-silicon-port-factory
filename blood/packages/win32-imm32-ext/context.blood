@@ -1,0 +1,1288 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32.rs and
+// crates/win32-rt/src/misc/imm32/layout.rs (adapted from Wine 12.0-rc2
+// dlls/imm32/{imm.c,ime.c,imm32.spec}, dlls/win32u/imm.c, and
+// include/{imm.h,immdev.h}).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2022 Jacek Caban for CodeWeavers, 2023 Rémi Bernon for CodeWeavers, and the
+// Wine project authors.
+
+/// `INPUTCONTEXT` (352 B inside 400 B `INPUTCONTEXTDX`) storage, `HIMC`
+/// allocation/locking/enumeration, font/status/candidate accessors, layout
+/// registry queries, `ImmIsUIMessage{A,W}`, `ImmSetActiveContext`,
+/// `ImmRequestMessage{A,W}`, `ImmGenerateMessage`, `ImmWINNLS*`, and core
+/// helper entry points (`*_core`) for the 22 overlapping symbols registered in
+/// `win32_dbghelp_imm` (NOT registered by `win32_imm32_ext.register_exports`).
+namespace win32_imm32_ext
+
+priv struct SelectionState {
+    layout: u64
+    ime_hkl: Option<u64>
+    ime_provider_id: u64
+    saved: Map<u64, Vec<u8>>
+    switching: bool
+    key: u32
+    key_window: u64
+    key_revision: u64
+}
+
+priv fn SelectionState.new() -> SelectionState {
+    SelectionState {
+        layout: DEFAULT_LAYOUT
+        ime_hkl: .None
+        ime_provider_id: 0u64
+        saved: Map.new()
+        switching: false
+        key: VK_PROCESSKEY
+        key_window: 0u64
+        key_revision: 0u64
+    }
+}
+
+priv fn selection_begin_key(mut sel: SelectionState, window: u64) -> u64 {
+    sel.key = VK_PROCESSKEY
+    sel.key_window = window
+    sel.key_revision = wrap_add64(sel.key_revision, 1u64)
+    sel.key_revision
+}
+
+priv fn SelectionState.cancel_key(mut sel: SelectionState, window: u64) {
+    if sel.key_window == window {
+        let _ = selection_begin_key(mut sel, 0u64)
+    }
+}
+
+priv struct ImeContextRecord {
+    selection: SelectionState
+    active_window: u64
+    backing: InputBackingHandle
+    client_ptr: u64
+    owner: u32
+    locks: u8
+    ref_count: u32
+}
+
+priv fn ic_rd_u32(ic: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(ic, off)
+}
+
+priv fn ic_rd_i32(ic: [u8], off: u64) -> i32 {
+    std.bytes.load_u32_le(ic, off).cast_signed()
+}
+
+priv fn ic_rd_u64(ic: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(ic, off)
+}
+
+priv fn ic_wr_u32(mut ic: Vec<u8>, off: u64, v: u32) {
+    vec_put_u32(mut ic, off, v)
+}
+
+priv fn ic_wr_i32(mut ic: Vec<u8>, off: u64, v: i32) {
+    vec_put_u32(mut ic, off, v.cast_unsigned())
+}
+
+priv fn ic_wr_u64(mut ic: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        ic[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn init_blank_input_context() -> Vec<u8> {
+    let ic = vec_zeros(INPUTCONTEXT_SIZE)
+    for i in 0u64..4u64 {
+        vec_put_u32(mut ic, IC_OFF_CANDIDATES + i * CAND_FORM_SIZE, std.u32.MAX)
+    }
+    move ic
+}
+
+priv fn alloc_himc_handle(mut st: Imm32ExtState) -> u64 {
+    let h = st.next_himc
+    let next = wrap_add32(h, LOCAL_HANDLE_STRIDE)
+    st.next_himc = if next == 0u32 || (next & 0xFF00_0000u32) != 0u32 { NEXT_HIMC_INIT } else { next }
+    h.to_u64()
+}
+
+priv fn lookup_ctx_backing(
+    st: Imm32ExtState,
+    himc: u64,
+    owner_only: bool,
+) -> Option<InputBackingHandle> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.contexts.get_view(himc) is .Some(ctx) {
+        if owner_only && ctx.owner != current_tid_u32() {
+            return .None
+        }
+        return .Some(ctx.backing)
+    }
+    if himc != 0u64 || owner_only {
+        set_last_error(ERROR_INVALID_HANDLE)
+    }
+    .None
+}
+
+priv fn read_input_snapshot(
+    st: Imm32ExtState,
+    himc: u64,
+    owner_only: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(b) = lookup_ctx_backing(st, himc, owner_only) else { return .None }
+    guest_read_vec(b.data, INPUTCONTEXT_SIZE)
+}
+
+priv fn write_input_snapshot(
+    st: Imm32ExtState,
+    himc: u64,
+    owner_only: bool,
+    ic: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if ic.len() != INPUTCONTEXT_SIZE { return false }
+    let .Some(b) = lookup_ctx_backing(st, himc, owner_only) else { return false }
+    guest_write_slice(b.data, ic)
+}
+
+priv fn retire_closed_windows(mut st: Imm32ExtState) needs { Imm32ExtHost } {
+    let pkeys = st.paused_windows.keys()
+    for hwnd in move pkeys {
+        if !Imm32ExtHost.is_window(hwnd) {
+            let _ = st.paused_windows.remove(hwnd)
+        }
+    }
+    let wkeys = st.window_himc.keys()
+    for hwnd in move wkeys {
+        if !Imm32ExtHost.is_window(hwnd) {
+            let _ = st.window_himc.remove(hwnd)
+            let _ = st.window_himc_tid.remove(hwnd)
+        }
+    }
+}
+
+priv fn allocate_context(
+    mut st: Imm32ExtState,
+    owner: u32,
+    client_ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.destroyed { return .None }
+    let .Some(backing) = input_backing_new(mut st) else { return .None }
+    let ic = init_blank_input_context()
+    let .Some(comp_str) = imcc_create(mut st, COMP_HEADER_SIZE, true) else {
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    let .Some(cand_info) = imcc_create(mut st, CANDIDATE_INFO_SIZE, true) else {
+        let _ = imm_destroy_imcc(mut st, comp_str)
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    let .Some(guideline) = imcc_create(mut st, GUIDELINE_SIZE, true) else {
+        let _ = imm_destroy_imcc(mut st, cand_info)
+        let _ = imm_destroy_imcc(mut st, comp_str)
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    let .Some(messages) = imcc_create(mut st, 0u64, false) else {
+        let _ = imm_destroy_imcc(mut st, guideline)
+        let _ = imm_destroy_imcc(mut st, cand_info)
+        let _ = imm_destroy_imcc(mut st, comp_str)
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    let .Some(priv_blk) = imcc_create(mut st, 16u64, false) else {
+        let _ = imm_destroy_imcc(mut st, messages)
+        let _ = imm_destroy_imcc(mut st, guideline)
+        let _ = imm_destroy_imcc(mut st, cand_info)
+        let _ = imm_destroy_imcc(mut st, comp_str)
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    ic_wr_u64(mut ic, IC_OFF_COMP_STR, comp_str)
+    ic_wr_u64(mut ic, IC_OFF_CAND_INFO, cand_info)
+    ic_wr_u64(mut ic, IC_OFF_GUIDELINE, guideline)
+    ic_wr_u64(mut ic, IC_OFF_MESSAGES, messages)
+    ic_wr_u64(mut ic, IC_OFF_PRIVATE, priv_blk)
+    if !guest_write_slice(backing.data, ic.view_of()) {
+        let _ = imm_destroy_imcc(mut st, priv_blk)
+        let _ = imm_destroy_imcc(mut st, messages)
+        let _ = imm_destroy_imcc(mut st, guideline)
+        let _ = imm_destroy_imcc(mut st, cand_info)
+        let _ = imm_destroy_imcc(mut st, comp_str)
+        input_backing_release(mut st, backing)
+        return .None
+    }
+    let h = alloc_himc_handle(mut st)
+    st.contexts.insert(h, ImeContextRecord {
+        selection: SelectionState.new()
+        active_window: 0u64
+        backing
+        client_ptr
+        owner
+        locks: 0u8
+        ref_count: 0u32
+    })
+    .Some(h)
+}
+
+priv fn default_for_thread(
+    mut st: Imm32ExtState,
+    owner: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.default_himc.get_cloned(owner) is .Some(existing) {
+        return .Some(existing)
+    }
+    let .Some(def_h) = allocate_context(mut st, owner, 0u64) else { return .None }
+    st.default_himc.insert(owner, def_h)
+    .Some(def_h)
+}
+
+priv fn current_for_window(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    wtid: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.window_himc.get_cloned(hwnd) is .Some(explicit) {
+        return .Some(explicit)
+    }
+    default_for_thread(mut st, wtid)
+}
+
+priv fn discard_context_record(
+    mut st: Imm32ExtState,
+    himc: u64,
+    move ctx: ImeContextRecord,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    on_context_destroy(mut st, himc, ctx.backing)
+    let seen: Set<u64> = Set.new()
+    let skeys = ctx.selection.saved.keys()
+    for sk in move skeys {
+        if ctx.selection.saved.remove(sk) is .Some(saved_ic) {
+            let p = ic_rd_u64(saved_ic.view_of(), IC_OFF_PRIVATE)
+            if p != 0u64 && seen.insert(p) {
+                let _ = imm_destroy_imcc(mut st, p)
+            }
+        }
+    }
+    if guest_read_vec(ctx.backing.data, INPUTCONTEXT_SIZE) is .Some(active) {
+        let handles: [u64; 5] = [
+            ic_rd_u64(active.view_of(), IC_OFF_COMP_STR)
+            ic_rd_u64(active.view_of(), IC_OFF_CAND_INFO)
+            ic_rd_u64(active.view_of(), IC_OFF_GUIDELINE)
+            ic_rd_u64(active.view_of(), IC_OFF_MESSAGES)
+            ic_rd_u64(active.view_of(), IC_OFF_PRIVATE)
+        ]
+        for i in 0u64..5u64 {
+            let h = handles[i]
+            if h != 0u64 && seen.insert(h) {
+                let _ = imm_destroy_imcc(mut st, h)
+            }
+        }
+    }
+    input_backing_release(mut st, ctx.backing)
+}
+
+/// Reclaim all IMM32 contexts, defaults, and window associations owned by exiting `tid`.
+pub fn retire_thread(
+    mut st: Imm32ExtState,
+    tid: u32,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.destroyed { return }
+    let _ = st.disabled_tids.remove(tid)
+    let _ = st.default_himc.remove(tid)
+    let pkeys = st.paused_windows.keys()
+    for hwnd in move pkeys {
+        if (st.paused_windows.get_cloned(hwnd) ?? 0u32) == tid {
+            let _ = st.paused_windows.remove(hwnd)
+        }
+    }
+    let wkeys = st.window_himc_tid.keys()
+    for hwnd in move wkeys {
+        if (st.window_himc_tid.get_cloned(hwnd) ?? 0u32) == tid {
+            let _ = st.window_himc.remove(hwnd)
+            let _ = st.window_himc_tid.remove(hwnd)
+        }
+    }
+    let ckeys = st.contexts.keys()
+    for h in move ckeys {
+        let owned = if st.contexts.get_view(h) is .Some(c) { c.owner == tid } else { false }
+        if owned {
+            if st.contexts.remove(h) is .Some(ctx) {
+                discard_context_record(mut st, h, move ctx)
+            }
+        }
+    }
+    let _ = st.threads.remove(tid)
+}
+
+/// Prepare the current thread's default `HIMC` before `WM_CREATE` and mark
+/// `top_level_created` so subsequent `ImmDisableLegacyIME()` returns `FALSE`.
+pub fn initialize_window_context(
+    mut st: Imm32ExtState,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    ts.top_level_created = true
+    put_thread_state(mut st, tid, ts)
+    let saved_err = get_last_error()
+    if !st.disabled_all && !st.disabled_tids.contains(tid) {
+        let _ = default_for_thread(mut st, tid)
+    }
+    set_last_error(saved_err)
+}
+
+/// Return sorted snapshot of `HIMC` handles owned by `tid` (or all if `u32.MAX`).
+pub fn context_handles(
+    mut st: Imm32ExtState,
+    tid: u32,
+) -> Vec<u64> needs { Imm32ExtHost } {
+    retire_closed_windows(mut st)
+    let out: Vec<u64> = Vec.new()
+    let keys = st.contexts.keys()
+    for h in move keys {
+        if st.contexts.get_view(h) is .Some(ctx) {
+            if tid == std.u32.MAX || ctx.owner == tid {
+                out.push(h)
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Return the owning thread ID of `himc`, if live.
+pub fn context_owner(st: Imm32ExtState, himc: u64) -> Option<u32> {
+    if st.contexts.get_view(himc) is .Some(ctx) {
+        .Some(ctx.owner)
+    } else {
+        .None
+    }
+}
+
+/// Replace the opaque `win32u` client cookie associated with `himc`.
+pub fn replace_context_client(
+    mut st: Imm32ExtState,
+    himc: u64,
+    client: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let owner = current_tid_u32()
+    let .Some(ctx) = st.contexts.remove(himc) else { return .Err(ERROR_INVALID_HANDLE) }
+    if ctx.owner != owner {
+        st.contexts.insert(himc, move ctx)
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let prev = ctx.client_ptr
+    ctx.client_ptr = client
+    st.contexts.insert(himc, move ctx)
+    .Ok(prev)
+}
+
+/// Return (or lazily create) the current thread's default `HIMC` without altering `LastError`.
+pub fn default_input_context(
+    mut st: Imm32ExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    if st.disabled_all || st.disabled_tids.contains(tid) { return 0u64 }
+    let last = get_last_error()
+    let h = default_for_thread(mut st, tid) ?? 0u64
+    set_last_error(last)
+    h
+}
+
+/// Query the active `HIMC` of `hwnd` without incrementing `ref_count`.
+pub fn window_input_context(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(wi) = Imm32ExtHost.window_info(hwnd) else { return 0u64 }
+    if st.disabled_all || st.disabled_tids.contains(wi.tid) { return 0u64 }
+    current_for_window(mut st, wi.hwnd, wi.tid) ?? 0u64
+}
+
+priv fn require_imm() -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.is_imm_enabled() { return true }
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    false
+}
+
+priv fn is_default_himc(st: Imm32ExtState, himc: u64) -> bool {
+    for v in st.default_himc.values_view() {
+        if v == himc { return true }
+    }
+    false
+}
+
+priv fn can_destroy_ctx(
+    st: Imm32ExtState,
+    himc: u64,
+    protect_locked: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lookup_ctx_backing(st, himc, true).is_none() { return false }
+    if st.contexts.get_view(himc) is .Some(ctx) {
+        if ctx.selection.switching { return false }
+        if protect_locked && ctx.locks != 0u8 { return false }
+        return !is_default_himc(st, himc)
+    }
+    false
+}
+
+/// Create an input context with an explicit `win32u` client cookie.
+pub fn create_input_context(
+    mut st: Imm32ExtState,
+    client_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let owner = current_tid_u32()
+    retire_closed_windows(mut st)
+    allocate_context(mut st, owner, client_ptr) ?? 0u64
+}
+
+/// Destroy an input context, optionally refusing locked contexts.
+pub fn destroy_input_context(
+    mut st: Imm32ExtState,
+    himc: u64,
+    protect_locked: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !can_destroy_ctx(st, himc, protect_locked) { return WIN32_FALSE }
+    let has_ext = if st.contexts.get_view(himc) is .Some(c) { c.selection.ime_hkl.is_some() } else { false }
+    if has_ext {
+        if !driver_unselect(mut st, himc) { return WIN32_FALSE }
+        if !can_destroy_ctx(st, himc, protect_locked) { return WIN32_FALSE }
+    }
+    if st.contexts.remove(himc) is .Some(ctx) {
+        discard_context_record(mut st, himc, move ctx)
+    }
+    let wkeys = st.window_himc.keys()
+    for hwnd in move wkeys {
+        if (st.window_himc.get_cloned(hwnd) ?? 0u64) == himc {
+            let _ = st.window_himc.remove(hwnd)
+            let _ = st.window_himc_tid.remove(hwnd)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn context_updated(
+    mut st: Imm32ExtState,
+    himc: u64,
+    old: u32,
+    command: u32,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+        let _ = driver_notify_selected(mut st, himc, NI_CONTEXTUPDATED, old, command)
+    }
+}
+
+priv fn send_ime_notify(hwnd: u64, command: u64, param: i64) needs { Imm32ExtHost } {
+    if hwnd != 0u64 {
+        let _ = Imm32ExtHost.send_message_w(hwnd, WM_IME_NOTIFY, command, param)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported `imm32.dll` context, lock, font, window, and message functions
+// ---------------------------------------------------------------------------
+
+/// `ImmLockIMC(hIMC)`.
+pub fn imm_lock_imc(
+    mut st: Imm32ExtState,
+    himc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT
+        && context_owner(st, himc) == .Some(tid)
+        && !driver_ensure(mut st, himc)
+    {
+        return 0u64
+    }
+    if lookup_ctx_backing(st, himc, false).is_none() { return 0u64 }
+    let .Some(ctx) = st.contexts.remove(himc) else { return 0u64 }
+    let next: u8 = if ctx.locks == 255u8 { 255u8 } else { ctx.locks + 1u8 }
+    ctx.locks = next
+    let ptr = ctx.backing.data
+    st.contexts.insert(himc, move ctx)
+    ptr
+}
+
+/// `ImmUnlockIMC(hIMC)`.
+pub fn imm_unlock_imc(
+    mut st: Imm32ExtState,
+    himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lookup_ctx_backing(st, himc, false).is_none() { return WIN32_FALSE }
+    let .Some(ctx) = st.contexts.remove(himc) else { return WIN32_FALSE }
+    ctx.locks = if ctx.locks == 0u8 { 0u8 } else { ctx.locks - 1u8 }
+    st.contexts.insert(himc, move ctx)
+    WIN32_TRUE
+}
+
+/// `ImmGetIMCLockCount(hIMC)`.
+pub fn imm_get_imc_lock_count(
+    st: Imm32ExtState,
+    himc: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lookup_ctx_backing(st, himc, false).is_none() { return 0u32 }
+    if st.contexts.get_view(himc) is .Some(ctx) { ctx.locks.to_u32() } else { 0u32 }
+}
+
+/// `ImmEnumInputContext(idThread, lpfn, lParam)`.
+pub fn imm_enum_input_context(
+    mut st: Imm32ExtState,
+    thread: u32,
+    callback: u64,
+    param: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if callback == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cur_tid = current_tid_u32()
+    let tid = if thread == 0u32 { cur_tid } else { thread }
+    let handles = context_handles(mut st, tid)
+    if handles.is_empty() && tid != std.u32.MAX && tid != cur_tid && !Imm32ExtHost.thread_exists(tid) {
+        set_last_error(ERROR_INVALID_THREAD_ID)
+        return WIN32_FALSE
+    }
+    for himc in move handles {
+        let ret = Imm32ExtHost.call_guest8(callback, himc, param.cast_unsigned(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        if low_u32(ret).cast_signed() == WIN32_FALSE {
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `ImmGetCandidateWindow(hIMC, dwIndex, lpCandidate)`.
+pub fn imm_get_candidate_window(
+    st: Imm32ExtState,
+    himc: u64,
+    idx: u32,
+    form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if idx >= 4u32 || !is_accessible_nonnull(form_va, CAND_FORM_SIZE, true) { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    let off = IC_OFF_CANDIDATES + idx.to_u64() * CAND_FORM_SIZE
+    if ic_rd_u32(ic.view_of(), off) == std.u32.MAX { return WIN32_FALSE }
+    let cand = vec_copy_slice(ic.view_of(), off, CAND_FORM_SIZE)
+    if guest_write_slice(form_va, cand.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmSetStatusWindowPos(hIMC, lpptPos)`.
+pub fn imm_set_status_window_pos(
+    mut st: Imm32ExtState,
+    himc: u64,
+    pos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(pos_va, 8u64, false) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(px) = guest_rd_u32(pos_va) else { return WIN32_FALSE }
+    let .Some(py) = guest_rd_u32(pos_va + 4u64) else { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    ic_wr_u32(mut ic, IC_OFF_STATUS_POS, px)
+    ic_wr_u32(mut ic, IC_OFF_STATUS_POS + 4u64, py)
+    ic_wr_u32(mut ic, IC_OFF_INIT, ic_rd_u32(ic.view_of(), IC_OFF_INIT) | INIT_STATUSWNDPOS)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    context_updated(mut st, himc, 0u32, 0x10u32)
+    send_ime_notify(hwnd, 0x0Cu64, 0i64)
+    WIN32_TRUE
+}
+
+/// `ImmGetStatusWindowPos(hIMC, lpptPos)`.
+pub fn imm_get_status_window_pos(
+    st: Imm32ExtState,
+    himc: u64,
+    pos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(pos_va, 8u64, true) { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    if (ic_rd_u32(ic.view_of(), IC_OFF_INIT) & INIT_STATUSWNDPOS) == 0u32 { return WIN32_FALSE }
+    let _ = guest_wr_u32(pos_va, ic_rd_u32(ic.view_of(), IC_OFF_STATUS_POS))
+    let _ = guest_wr_u32(pos_va + 4u64, ic_rd_u32(ic.view_of(), IC_OFF_STATUS_POS + 4u64))
+    WIN32_TRUE
+}
+
+/// Convert `LOGFONTA` (60 B) to `LOGFONTW` (92 B).
+priv fn font_to_wide(ansi: [u8]) -> Vec<u8> {
+    let wide = vec_zeros(LOGFONTW_SIZE)
+    for i in 0u64..28u64 { wide[i] = ansi[i] }
+    let text = decode_fixed_lossy(ansi, 28u64, 32u64, false)
+    let _ = encode_fixed_vec(mut wide, 28u64, 64u64, true, text)
+    move wide
+}
+
+/// Convert `LOGFONTW` (92 B) to `LOGFONTA` (60 B) without splitting UTF-8 scalars.
+priv fn font_to_ansi(wide: [u8], start: u64) -> Vec<u8> {
+    let ansi = vec_zeros(LOGFONTA_SIZE)
+    for i in 0u64..28u64 { ansi[i] = wide[start + i] }
+    let text = decode_fixed_lossy(wide, start + 28u64, 64u64, true)
+    let _ = encode_fixed_vec(mut ansi, 28u64, 32u64, false, text)
+    move ansi
+}
+
+priv fn set_font_impl(
+    mut st: Imm32ExtState,
+    himc: u64,
+    font_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let need = if wide { LOGFONTW_SIZE } else { LOGFONTA_SIZE }
+    if !is_accessible_nonnull(font_va, need, false) { return WIN32_FALSE }
+    let .Some(raw) = guest_read_vec(font_va, need) else { return WIN32_FALSE }
+    let wfont = if wide { move raw } else { font_to_wide(raw.view_of()) }
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    for i in 0u64..LOGFONTW_SIZE {
+        ic[IC_OFF_FONT + i] = wfont[i]
+    }
+    ic_wr_u32(mut ic, IC_OFF_INIT, ic_rd_u32(ic.view_of(), IC_OFF_INIT) | INIT_LOGFONT)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    context_updated(mut st, himc, 0u32, 0x0Au32)
+    send_ime_notify(hwnd, 0x0Au64, 0i64)
+    WIN32_TRUE
+}
+
+/// `ImmSetCompositionFontA(hIMC, lplf)`.
+pub fn imm_set_composition_font_a(
+    mut st: Imm32ExtState, himc: u64, lf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    set_font_impl(mut st, himc, lf_va, false)
+}
+
+/// `ImmSetCompositionFontW(hIMC, lplf)`.
+pub fn imm_set_composition_font_w(
+    mut st: Imm32ExtState, himc: u64, lf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    set_font_impl(mut st, himc, lf_va, true)
+}
+
+priv fn get_font_impl(
+    st: Imm32ExtState,
+    himc: u64,
+    font_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let need = if wide { LOGFONTW_SIZE } else { LOGFONTA_SIZE }
+    if !is_accessible_nonnull(font_va, need, true) { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    if (ic_rd_u32(ic.view_of(), IC_OFF_INIT) & INIT_LOGFONT) == 0u32 { return WIN32_FALSE }
+    let out = if wide {
+        vec_copy_slice(ic.view_of(), IC_OFF_FONT, LOGFONTW_SIZE)
+    } else {
+        font_to_ansi(ic.view_of(), IC_OFF_FONT)
+    }
+    if guest_write_slice(font_va, out.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmGetCompositionFontA(hIMC, lplf)`.
+pub fn imm_get_composition_font_a(
+    st: Imm32ExtState, himc: u64, lf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    get_font_impl(st, himc, lf_va, false)
+}
+
+/// `ImmGetCompositionFontW(hIMC, lplf)`.
+pub fn imm_get_composition_font_w(
+    st: Imm32ExtState, himc: u64, lf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    get_font_impl(st, himc, lf_va, true)
+}
+
+// ---------------------------------------------------------------------------
+// Layout registry lookup (`layout.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn reg_query_sz_handle(hk: u64, value_name: str, allow_expand: bool) -> Option<str> needs { Imm32ExtHost } {
+    match Imm32ExtHost.reg_query_value(hk, value_name) {
+        .Ok { reg_type, data } => {
+            if reg_type != REG_SZ && !(allow_expand && reg_type == REG_EXPAND_SZ) { return .None }
+            if (data.len() & 1u64) != 0u64 { return .None }
+            .Some(decode_fixed_lossy(data.view_of(), 0u64, data.len(), true))
+        }
+        _ => .None
+    }
+}
+
+priv fn reg_hklm_string(subkey: str, value_name: str) -> Option<str> needs { Imm32ExtHost } {
+    let .Ok(hk) = Imm32ExtHost.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) else { return .None }
+    if hk == 0u64 { return .None }
+    let res = reg_query_sz_handle(hk, value_name, false)
+    Imm32ExtHost.reg_close_key(hk)
+    move res
+}
+
+priv fn reg_hklm_dword(subkey: str, value_name: str) -> Option<u32> needs { Imm32ExtHost } {
+    let .Ok(hk) = Imm32ExtHost.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ) else { return .None }
+    if hk == 0u64 { return .None }
+    let res: Option<u32> = match Imm32ExtHost.reg_query_value(hk, value_name) {
+        .Ok { reg_type, data } => {
+            if reg_type == REG_DWORD && data.len() == 4u64 {
+                .Some(std.bytes.load_u32_le(data.view_of(), 0u64))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    Imm32ExtHost.reg_close_key(hk)
+    res
+}
+
+priv fn layout_id(hkl: u64) -> Option<u32> needs { Imm32ExtHost } {
+    if hkl == 0u64 { return .None }
+    if hkl == Imm32ExtHost.get_keyboard_layout() {
+        let .Some(name) = Imm32ExtHost.get_keyboard_layout_name() else { return .None }
+        if name.len() < 8u64 { return .None }
+        return parse_hex_u32_ascii_exact(name[0u64..8u64].clone())
+    }
+    .Some(low_u32(hkl))
+}
+
+priv fn layout_value(hkl: u64, field_name: str) -> Option<str> needs { Imm32ExtHost } {
+    let .Some(id) = layout_id(hkl) else { return .None }
+    let hex = format_hex_lower_32(id)
+    let subkey = "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\${hex}"
+    reg_hklm_string(subkey, field_name)
+}
+
+priv fn layout_query(
+    hkl: u64,
+    field_name: str,
+    buf_va: u64,
+    capacity: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(text) = layout_value(hkl, field_name) else { return 0u32 }
+    if capacity == 0u32 || buf_va == 0u64 {
+        return if wide { win32_rt_base.utf16_code_unit_len(text).to_u32() } else { text.len().to_u32() }
+    }
+    if wide {
+        let total = win32_rt_base.utf16_code_unit_len(text)
+        let count = std.num.min(total + 1u64, capacity.to_u64())
+        let .Some(need) = checked_mul64(count, 2u64) else { return 0u32 }
+        if !is_accessible(buf_va, need, true) { return 0u32 }
+        return match try win32_rt_base.write_wstr_u16_trunc(buf_va, count, text) {
+            .Ok(w) => w.written.to_u32()
+            .Err(_) => 0u32
+        }
+    }
+    let max_pay = capacity.to_u64() - 1u64
+    let cut = if text.len() <= max_pay { text.len() } else { text.floor_char_boundary(max_pay) }
+    if !is_accessible(buf_va, cut + 1u64, true) { return 0u32 }
+    match try win32_rt_base.write_cstr_u8_trunc(buf_va, capacity.to_u64(), text) {
+        .Ok(w) => w.written.to_u32()
+        .Err(_) => 0u32
+    }
+}
+
+/// `ImmGetIMEFileNameA(hKL, lpszFileName, uBufLen)`.
+pub fn imm_get_ime_file_name_a(
+    hkl: u64, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if protected_code_ime_file_name(hkl, buf_va, len, false) is .Some(w) { return w }
+    layout_query(hkl, "Ime File", buf_va, len, false)
+}
+
+/// `ImmGetIMEFileNameW(hKL, lpszFileName, uBufLen)`.
+pub fn imm_get_ime_file_name_w(
+    hkl: u64, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if protected_code_ime_file_name(hkl, buf_va, len, true) is .Some(w) { return w }
+    layout_query(hkl, "Ime File", buf_va, len, true)
+}
+
+/// `ImmGetProperty(hKL, fdwIndex)`.
+pub fn imm_get_property(
+    mut st: Imm32ExtState, hkl: u64, index: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if driver_property(mut st, hkl, index) is .Some(v) { return v }
+    if hkl != DEFAULT_LAYOUT { return 0u32 }
+    match index {
+        0xFFFF_FFFCu32 => IMEVER_0400
+        0x04u32 => 0x0009_0000u32
+        0x08u32 => 0x0009u32
+        0x0Cu32 => 0x0004u32
+        0x18u32 => 1u32
+        _ => 0u32
+    }
+}
+
+priv fn legacy_paused(st: Imm32ExtState, hwnd: u64) -> bool needs { Imm32ExtHost } {
+    st.paused_windows.contains(hwnd) && Imm32ExtHost.is_window(hwnd)
+}
+
+priv fn legacy_enabled(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    has_req: bool,
+    req_val: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(wi) = Imm32ExtHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if has_req && wi.tid != current_tid_u32() {
+        set_last_error(ERROR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    if st.disabled_all || st.disabled_tids.contains(wi.tid) { return WIN32_FALSE }
+    retire_closed_windows(mut st)
+    let .Some(himc) = current_for_window(mut st, wi.hwnd, wi.tid) else { return WIN32_FALSE }
+    let .Some(active) = (if st.contexts.get_view(himc) is .Some(c) { .Some(c.active_window == wi.hwnd) } else { .None }) else {
+        return WIN32_FALSE
+    }
+    let old = !st.paused_windows.contains(wi.hwnd)
+    if !has_req || req_val == old {
+        return if old { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if req_val {
+        let _ = st.paused_windows.remove(wi.hwnd)
+    } else {
+        if st.contexts.remove(himc) is .Some(ctx) {
+            ctx.selection.cancel_key(wi.hwnd)
+            st.contexts.insert(himc, move ctx)
+        }
+        st.paused_windows.insert(wi.hwnd, wi.tid)
+    }
+    if active && Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+        let _ = driver_active(mut st, himc, if !old { WIN32_TRUE } else { WIN32_FALSE })
+    }
+    if old { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmWINNLSEnableIME(hWnd, bFlag)`.
+pub fn imm_winnls_enable_ime(
+    mut st: Imm32ExtState, hwnd: u64, enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    legacy_enabled(mut st, hwnd, true, enable != WIN32_FALSE)
+}
+
+/// `ImmWINNLSGetEnableStatus(hWnd)`.
+pub fn imm_winnls_get_enable_status(
+    mut st: Imm32ExtState, hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    legacy_enabled(mut st, hwnd, false, false)
+}
+
+/// `ImmWINNLSGetIMEHotkey(hWnd)`: Win32 always returns `0`.
+pub fn imm_winnls_get_ime_hotkey(_hwnd: u64) -> u32 { 0u32 }
+
+/// `ImmGetVirtualKey(hWnd)`.
+pub fn imm_get_virtual_key(
+    mut st: Imm32ExtState, hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    driver_virtual_key(mut st, hwnd)
+}
+
+priv fn ui_message_impl(
+    hwnd: u64, msg: u32, wp: u64, lp: i64, wide: bool,
+) -> i32 needs { Imm32ExtHost } {
+    let is_ui = (msg >= WM_IME_STARTCOMPOSITION && msg <= WM_IME_COMPOSITION)
+        || msg == WM_IME_SETCONTEXT || msg == WM_IME_NOTIFY
+        || msg == WM_IME_COMPOSITIONFULL || msg == WM_IME_SELECT || msg == WM_IME_SYSTEM
+    if !is_ui { return WIN32_FALSE }
+    if hwnd != 0u64 {
+        if wide {
+            let _ = Imm32ExtHost.send_message_w(hwnd, msg, wp, lp)
+        } else {
+            let _ = Imm32ExtHost.send_message_a(hwnd, msg, wp, lp)
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `ImmIsUIMessageA(hWndIME, msg, wParam, lParam)`.
+pub fn imm_is_ui_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 needs { Imm32ExtHost } {
+    ui_message_impl(hwnd, msg, wp, lp, false)
+}
+
+/// `ImmIsUIMessageW(hWndIME, msg, wParam, lParam)`.
+pub fn imm_is_ui_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 needs { Imm32ExtHost } {
+    ui_message_impl(hwnd, msg, wp, lp, true)
+}
+
+/// `ImmSetActiveContext(hWnd, hIMC, fFlag)`.
+pub fn imm_set_active_context(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    himc: u64,
+    activate: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let paused = legacy_paused(st, hwnd)
+    let external = Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT
+    if himc != 0u64 {
+        if external && !driver_ensure(mut st, himc) { return WIN32_FALSE }
+        let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+        let cancel = if activate != WIN32_FALSE {
+            ic_wr_u64(mut ic, IC_OFF_HWND, hwnd)
+            false
+        } else {
+            !external && comp_active(mut st, ic.view_of())
+        }
+        if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+        if external {
+            if !paused && driver_active(mut st, himc, activate) == WIN32_FALSE {
+                return WIN32_FALSE
+            }
+        } else if cancel && comp_complete(mut st, himc, true) == WIN32_FALSE {
+            return WIN32_FALSE
+        }
+        if lookup_ctx_backing(st, himc, true).is_none() { return WIN32_FALSE }
+        if st.contexts.remove(himc) is .Some(ctx) {
+            if activate != WIN32_FALSE {
+                ctx.active_window = hwnd
+            } else if ctx.active_window == hwnd {
+                ctx.active_window = 0u64
+            }
+            st.contexts.insert(himc, move ctx)
+        }
+    }
+    if Imm32ExtHost.is_window(hwnd) {
+        let ui: i64 = if paused { 0i64 } else { 0xC000_000Fi64 }
+        let _ = Imm32ExtHost.send_message_w(hwnd, WM_IME_SETCONTEXT, activate.cast_unsigned().to_u64(), ui)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn request_message_impl(
+    st: Imm32ExtState, himc: u64, wp: u64, lp: i64, wide: bool,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if wp < 1u64 || wp > 7u64 { return 0i64 }
+    let .Some(b) = lookup_ctx_backing(st, himc, true) else { return 0i64 }
+    let hwnd = guest_rd_u64(b.data + IC_OFF_HWND) ?? 0u64
+    if hwnd == 0u64 { return 0i64 }
+    if wide {
+        Imm32ExtHost.send_message_w(hwnd, WM_IME_REQUEST, wp, lp)
+    } else {
+        Imm32ExtHost.send_message_a(hwnd, WM_IME_REQUEST, wp, lp)
+    }
+}
+
+/// `ImmRequestMessageA(hIMC, wParam, lParam)`.
+pub fn imm_request_message_a(
+    st: Imm32ExtState, himc: u64, wp: u64, lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    request_message_impl(st, himc, wp, lp, false)
+}
+
+/// `ImmRequestMessageW(hIMC, wParam, lParam)`.
+pub fn imm_request_message_w(
+    st: Imm32ExtState, himc: u64, wp: u64, lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    request_message_impl(st, himc, wp, lp, true)
+}
+
+/// `ImmGenerateMessage(hIMC)`.
+pub fn imm_generate_message(
+    mut st: Imm32ExtState, himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    loop {
+        let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+        if ic_rd_u32(ic.view_of(), IC_OFF_MESSAGE_COUNT) == 0u32 { return WIN32_TRUE }
+        let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+        if hwnd == 0u64 { return WIN32_FALSE }
+        let .Some(msg) = pop_message(mut st, mut ic) else { return WIN32_FALSE }
+        if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+        let _ = Imm32ExtHost.send_message_w(hwnd, msg.message, msg.wp, msg.lp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core helpers for the 22 symbols owned by `win32_dbghelp_imm` (unregistered)
+// ---------------------------------------------------------------------------
+
+/// `INPUTCONTEXTDX`-backed `ImmCreateContext` helper (not registered here).
+pub fn imm_create_context_core(
+    mut st: Imm32ExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !Imm32ExtHost.is_imm_enabled() { return 0u64 }
+    let himc = create_input_context(mut st, 0u64)
+    if himc != 0u64 && Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT && !driver_ensure(mut st, himc) {
+        let _ = destroy_input_context(mut st, himc, false)
+        return 0u64
+    }
+    himc
+}
+
+/// `INPUTCONTEXTDX`-backed `ImmDestroyContext` helper (not registered here).
+pub fn imm_destroy_context_core(
+    mut st: Imm32ExtState, himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !Imm32ExtHost.is_imm_enabled() { return WIN32_FALSE }
+    destroy_input_context(mut st, himc, false)
+}
+
+/// `INPUTCONTEXTDX`-backed `ImmGetContext` helper (not registered here).
+pub fn imm_get_context_core(
+    mut st: Imm32ExtState, hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !Imm32ExtHost.is_imm_enabled() { return 0u64 }
+    let .Some(wi) = Imm32ExtHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if st.disabled_all || st.disabled_tids.contains(wi.tid) { return 0u64 }
+    let .Some(himc) = current_for_window(mut st, wi.hwnd, wi.tid) else { return 0u64 }
+    let .Some(ctx) = st.contexts.remove(himc) else { return 0u64 }
+    ctx.ref_count = if ctx.ref_count == std.u32.MAX { std.u32.MAX } else { ctx.ref_count + 1u32 }
+    st.contexts.insert(himc, move ctx)
+    if wi.tid == current_tid_u32()
+        && Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT
+        && (!driver_ensure(mut st, himc) || window_input_context(mut st, hwnd) != himc)
+    {
+        let _ = imm_release_context_core(mut st, hwnd, himc)
+        return 0u64
+    }
+    himc
+}
+
+/// `INPUTCONTEXTDX`-backed `ImmReleaseContext` helper (not registered here).
+pub fn imm_release_context_core(mut st: Imm32ExtState, _hwnd: u64, himc: u64) -> i32 {
+    if st.contexts.remove(himc) is .Some(ctx) {
+        ctx.ref_count = if ctx.ref_count == 0u32 { 0u32 } else { ctx.ref_count - 1u32 }
+        st.contexts.insert(himc, move ctx)
+        return WIN32_TRUE
+    }
+    WIN32_FALSE
+}
+
+/// Low-level `NtUserAssociateInputContext` helper returning `(previous, next)`.
+pub fn associate_context_core(
+    mut st: Imm32ExtState, hwnd: u64, himc: u64, flags: u32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if flags != 0u32 && flags != IACE_DEFAULT && flags != IACE_IGNORENOCONTEXT { return .None }
+    let .Some(wi) = Imm32ExtHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return .None
+    }
+    if !require_imm() { return .None }
+    let tid = current_tid_u32()
+    if (himc != 0u64 || flags == IACE_DEFAULT) && wi.tid != tid { return .None }
+    if flags != IACE_DEFAULT && himc != 0u64 && lookup_ctx_backing(st, himc, true).is_none() {
+        return .None
+    }
+    retire_closed_windows(mut st)
+    let .Some(prev) = current_for_window(mut st, wi.hwnd, wi.tid) else { return .None }
+    if flags == IACE_IGNORENOCONTEXT && prev == 0u64 { return .Some((0u64, 0u64)) }
+    let next: u64 = if flags == IACE_DEFAULT {
+        let .Some(def_h) = default_for_thread(mut st, wi.tid) else { return .None }
+        let _ = st.window_himc.remove(wi.hwnd)
+        let _ = st.window_himc_tid.remove(wi.hwnd)
+        def_h
+    } else {
+        st.window_himc.insert(wi.hwnd, himc)
+        st.window_himc_tid.insert(wi.hwnd, wi.tid)
+        himc
+    }
+    if prev != next {
+        if st.contexts.remove(prev) is .Some(ctx) {
+            ctx.selection.cancel_key(wi.hwnd)
+            st.contexts.insert(prev, move ctx)
+        }
+    }
+    .Some((prev, next))
+}
+
+/// `ImmAssociateContext` helper (not registered here).
+pub fn imm_associate_context_core(
+    mut st: Imm32ExtState, hwnd: u64, himc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some((prev, next)) = associate_context_core(mut st, hwnd, himc, 0u32) else { return 0u64 }
+    if prev != next && Imm32ExtHost.get_focus() == hwnd {
+        let _ = imm_set_active_context(mut st, hwnd, prev, WIN32_FALSE)
+        let _ = imm_set_active_context(mut st, hwnd, next, WIN32_TRUE)
+    }
+    prev
+}
+
+/// `ImmAssociateContextEx` helper (not registered here).
+pub fn imm_associate_context_ex_core(
+    mut st: Imm32ExtState, hwnd: u64, himc: u64, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if flags != IACE_CHILDREN {
+        let .Some((prev, next)) = associate_context_core(mut st, hwnd, himc, flags) else { return WIN32_FALSE }
+        if prev != next && Imm32ExtHost.get_focus() == hwnd {
+            let _ = imm_set_active_context(mut st, hwnd, prev, WIN32_FALSE)
+            let _ = imm_set_active_context(mut st, hwnd, next, WIN32_TRUE)
+        }
+        return WIN32_TRUE
+    }
+    let .Some(parent) = Imm32ExtHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if himc != 0u64 && (parent.tid != current_tid_u32() || lookup_ctx_backing(st, himc, true).is_none()) {
+        return WIN32_FALSE
+    }
+    let children: Vec<u64> = Vec.new()
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(parent.hwnd)
+    let pending: Vec<u64> = [parent.hwnd]
+    while (try pending.pop()) is .Ok(cur) {
+        let kids = Imm32ExtHost.window_children(cur)
+        for child in move kids {
+            if visited.insert(child) {
+                pending.push(child)
+                if Imm32ExtHost.window_info(child) is .Some(cw) {
+                    if cw.tid == parent.tid { children.push(child) }
+                }
+            }
+        }
+    }
+    for child in move children {
+        if Imm32ExtHost.is_window(child) {
+            if associate_context_core(mut st, child, himc, 0u32) is .Some((prev, next)) {
+                if prev != next && Imm32ExtHost.get_focus() == child {
+                    let _ = imm_set_active_context(mut st, child, prev, WIN32_FALSE)
+                    let _ = imm_set_active_context(mut st, child, next, WIN32_TRUE)
+                }
+            } else {
+                return WIN32_FALSE
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `ImmGetOpenStatus` helper (not registered here).
+pub fn imm_get_open_status_core(
+    st: Imm32ExtState, himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return WIN32_FALSE }
+    ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
+}
+
+/// `ImmSetOpenStatus` helper (not registered here).
+pub fn imm_set_open_status_core(
+    mut st: Imm32ExtState, himc: u64, open: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let old = ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    ic_wr_i32(mut ic, IC_OFF_OPEN, open)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    if old != open {
+        if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+            context_updated(mut st, himc, 0u32, 0x06u32)
+        } else if open == WIN32_FALSE {
+            let _ = comp_complete(mut st, himc, false)
+        }
+        send_ime_notify(hwnd, 0x08u64, 0i64)
+    }
+    WIN32_TRUE
+}
+
+/// `ImmSetConversionStatus` helper (not registered here).
+pub fn imm_set_conversion_status_core(
+    mut st: Imm32ExtState, himc: u64, conv: u32, sent: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic1) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let old_conv = ic_rd_u32(ic1.view_of(), IC_OFF_CONVERSION)
+    let hwnd1 = ic_rd_u64(ic1.view_of(), IC_OFF_HWND)
+    ic_wr_u32(mut ic1, IC_OFF_CONVERSION, conv)
+    if !write_input_snapshot(st, himc, true, ic1.view_of()) { return WIN32_FALSE }
+    if old_conv != conv {
+        context_updated(mut st, himc, old_conv, 0x02u32)
+        send_ime_notify(hwnd1, 0x06u64, 0i64)
+    }
+    let .Some(ic2) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let old_sent = ic_rd_u32(ic2.view_of(), IC_OFF_SENTENCE)
+    let hwnd2 = ic_rd_u64(ic2.view_of(), IC_OFF_HWND)
+    ic_wr_u32(mut ic2, IC_OFF_SENTENCE, sent)
+    if !write_input_snapshot(st, himc, true, ic2.view_of()) { return WIN32_FALSE }
+    if old_sent != sent {
+        context_updated(mut st, himc, old_sent, 0x04u32)
+        send_ime_notify(hwnd2, 0x07u64, 0i64)
+    }
+    WIN32_TRUE
+}
+
+/// `ImmSetCompositionWindow` helper (not registered here).
+pub fn imm_set_composition_window_core(
+    mut st: Imm32ExtState, himc: u64, form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    if !is_accessible_nonnull(form_va, COMP_FORM_SIZE, false) { return WIN32_FALSE }
+    let .Some(form) = guest_read_vec(form_va, COMP_FORM_SIZE) else { return WIN32_FALSE }
+    for i in 0u64..COMP_FORM_SIZE { ic[IC_OFF_COMP_FORM + i] = form[i] }
+    ic_wr_u32(mut ic, IC_OFF_INIT, ic_rd_u32(ic.view_of(), IC_OFF_INIT) | INIT_COMPFORM)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    context_updated(mut st, himc, 0u32, 0x0Cu32)
+    send_ime_notify(hwnd, 0x0Bu64, 0i64)
+    WIN32_TRUE
+}
+
+/// `ImmSetCandidateWindow` helper (not registered here).
+pub fn imm_set_candidate_window_core(
+    mut st: Imm32ExtState, himc: u64, form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(form_va, CAND_FORM_SIZE, false) { return WIN32_FALSE }
+    let .Some(idx) = guest_rd_u32(form_va) else { return WIN32_FALSE }
+    if idx >= 4u32 { return WIN32_FALSE }
+    let .Some(form) = guest_read_vec(form_va, CAND_FORM_SIZE) else { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let off = IC_OFF_CANDIDATES + idx.to_u64() * CAND_FORM_SIZE
+    for i in 0u64..CAND_FORM_SIZE { ic[off + i] = form[i] }
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    context_updated(mut st, himc, 0u32, 0x08u32)
+    send_ime_notify(hwnd, 0x09u64, (1u64 << idx.to_u64()).cast_signed())
+    WIN32_TRUE
+}
+
+/// `ImmNotifyIME` helper (not registered here).
+pub fn imm_notify_ime_core(
+    mut st: Imm32ExtState, himc: u64, action: u32, index: u32, value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+        return driver_notify_selected(mut st, himc, action, index, value)
+    }
+    if action == NI_COMPOSITIONSTR && index == CPS_COMPLETE {
+        return comp_complete(mut st, himc, false)
+    }
+    if action == NI_COMPOSITIONSTR && index == CPS_CANCEL {
+        return comp_complete(mut st, himc, true)
+    }
+    WIN32_FALSE
+}
+
+/// `ImmDisableIME` helper (not registered here; `ImmDisableIme` forwards to it).
+pub fn imm_disable_ime_core(
+    mut st: Imm32ExtState, tid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !require_imm() { return WIN32_FALSE }
+    let cur = current_tid_u32()
+    if tid == std.u32.MAX {
+        st.disabled_all = true
+    } else if tid == 0u32 || tid == cur {
+        let _ = st.disabled_tids.insert(cur)
+    } else {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `ImmDisableTextFrameService` helper (not registered here).
+pub fn imm_disable_text_frame_service_core(
+    mut st: Imm32ExtState, tid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let cur = current_tid_u32()
+    if tid == std.u32.MAX {
+        st.all_tfs_disabled = true
+        return WIN32_TRUE
+    }
+    if tid == 0u32 || tid == cur {
+        let ts = get_thread_state(st, cur)
+        ts.text_service_disabled = true
+        put_thread_state(mut st, cur, ts)
+        return WIN32_TRUE
+    }
+    WIN32_FALSE
+}
+
+/// `ImmIsIME` helper including the `TEB + 0x800` protected-code fallback (not registered here).
+pub fn imm_is_ime_core(hkl: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if layout_value(hkl, "Ime File") is .Some(name) {
+        if !name.is_empty() { return WIN32_TRUE }
+    }
+    if protected_code_is_ime(hkl) { WIN32_TRUE } else { WIN32_FALSE }
+}

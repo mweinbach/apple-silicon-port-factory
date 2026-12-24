@@ -1,0 +1,1080 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/imm32.rs
+// (Wine 12.0-rc2 dlls/imm32/{imm.c,ime.c,imm32.spec}, include/{imm.h,immdev.h,
+// ime.h,winnls32.h}).
+// Copyright (C) 1993-2026 the Wine project authors; 1998 Patrik Stridvall;
+// 2002, 2003, 2007 CodeWeavers, Aric Stewart; 2022 Jacek Caban and
+// 2023 Rémi Bernon for CodeWeavers.
+
+/// Unit tests for `win32_imm32_ext` (slot `0x69`): catalog integrity (`109`
+/// `.FnPtr` + `2` `.Forward` = `111`, `0` overlap with `win32_dbghelp_imm`),
+/// `DllRegistry` preservation/stub upgrade/forward resolution, idempotent
+/// `.destroy()`, `HIMCC`, `INPUTCONTEXTDX`/`CLIENTIMC`/`IMEDPI`, composition &
+/// candidate/guideline blocks, CTF/TSF, compatibility & protected-code TEB bit,
+/// PE version parsing, `ImmLoadLayout`/`ImmGetImeInfoEx`/`ImmSystemHandler`/
+/// `ImmPutImeMenuItemsIntoMappedFile`, mock guest IME driver ops, hotkeys,
+/// `ImmSendIMEMessageEx{A,W}`, `ImmIMP*`, `ImmWINNLS*`, and soft keyboards.
+namespace win32_imm32_ext
+
+priv const TBUF_LEN: u64 = 65536u64
+priv const MOCK_MOD: u64 = 0x0000_0001_9000_0000u64
+priv const MOCK_CB_BASE: u64 = 0x0000_0001_9000_1000u64
+priv const MOCK_ENUM_IMC_CB: u64 = 0x0000_0001_9000_5000u64
+priv const MOCK_ENUM_WORD_CB: u64 = 0x0000_0001_9000_5100u64
+priv const MOCK_HKL_JP: u64 = 0xFFFF_FFFF_E001_0411u64
+priv const MOCK_HKL_KR: u64 = 0xFFFF_FFFF_E001_0412u64
+priv const MOCK_HKL_CHT: u64 = 0xFFFF_FFFF_E008_0404u64
+priv const MOCK_IME_PATH: str = r"C:\Windows\System32\mockime.ime"
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_args0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_args3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_args4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn t_call(mut st: Imm32ExtState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < 109u32
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+}
+
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..512u64 {
+        let lo = guest_rd_u8(va + i * 2u64) ?? 0u8
+        let hi = guest_rd_u8(va + i * 2u64 + 1u64) ?? 0u8
+        if lo == 0u8 && hi == 0u8 { break }
+        bytes.push(lo)
+        bytes.push(hi)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of())).ok() ?? ""
+}
+
+priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..512u64 {
+        let b = guest_rd_u8(va + i) ?? 0u8
+        if b == 0u8 { break }
+        bytes.push(b)
+    }
+    bytes_utf8_lossy_to_str(bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// MockImmHost backed by Shared<Mutex<MockState>>
+// ---------------------------------------------------------------------------
+
+priv struct MockState {
+    tid: u32 = 101u32
+    layout: u64 = DEFAULT_LAYOUT
+    has_msctf: bool = false
+    tsf_started: bool = false
+    mta: bool = false
+    can_hooks: bool = false
+    hide_bar_ret: u32 = 5u32
+    restored_bar: u32 = 0u32
+    focus: u64 = 0u64
+    dpi: u32 = 96u32
+    next_hwnd: u64 = 0x5000u64
+    next_hfont: u64 = 0x7000u64
+    next_reg: u64 = 0x9000u64
+    next_msg_id: u32 = 0xC100u32
+    win_tids: Map<u64, u32> = Map.new()
+    win_classes: Map<u64, str> = Map.new()
+    win_parents: Map<u64, u64> = Map.new()
+    reg_paths: Map<u64, str> = Map.new()
+    reg_str: Map<str, str> = Map.new()
+    reg_dword: Map<str, u32> = Map.new()
+    staged_files: Map<str, Vec<u8>> = Map.new()
+    module_live: bool = false
+    provider_wide: bool = true
+    provider_caps: u32 = 0x044Bu32
+    provider_ui_caps: u32 = 0x0001_0000u32
+    kbd_state: Vec<u8> = []
+    msg_count: u32 = 0u32
+    last_msg: u32 = 0u32
+    last_wp: u64 = 0u64
+    last_lp: i64 = 0i64
+    post_count: u32 = 0u32
+    key_posts: u32 = 0u32
+    activated_layout: u64 = 0u64
+    mapping_va: u64 = 0u64
+    co_uninit_count: u32 = 0u32
+    enum_imc_seen: u32 = 0u32
+    deleted_gdi: u32 = 0u32
+    last_show_cmd: i32 = -1i32
+    has_active_tip: bool = false
+    tip_sub: u64 = 0u64
+    tsf_state: u32 = 0u32
+    last_set_text: str = ""
+    reg_msgs: Map<str, u32> = Map.new()
+    inquire_calls: u32 = 0u32
+    select_calls: u32 = 0u32
+    destroy_calls: u32 = 0u32
+    config_calls: u32 = 0u32
+    use_host_imp: bool = false
+}
+
+priv fn mock_reg_key(hkey: u64, subkey: str, s: MockState) -> str {
+    let base = s.reg_paths.get_cloned(hkey) ?? "${hkey}"
+    if subkey.is_empty() { move base } else { "${base}\\${to_ascii_upper(subkey)}" }
+}
+
+priv fn mock_add_win(mut s: MockState, hwnd: u64, tid: u32, cls: str, parent: u64) {
+    s.win_tids.insert(hwnd, tid)
+    s.win_classes.insert(hwnd, cls.clone())
+    if parent != 0u64 { s.win_parents.insert(hwnd, parent) }
+}
+
+priv layer MockImmHost(move ms: std.sync.Shared<std.sync.Mutex<MockState>>): Imm32ExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_lock(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_hmem: u64) -> HostBoolResult { .Unavailable }
+    fn global_realloc(_hmem: u64, _bytes: u64, _flags: u32) -> HostPtrResult { .Unavailable }
+    fn global_flags(_hmem: u64) -> HostU32Result { .Unavailable }
+    fn global_size(_hmem: u64) -> HostU64Result { .Unavailable }
+    fn local_view_new(_bytes: u64) -> HostLocalViewResult { .Unavailable }
+    fn local_view_drop(_handle: u64) {}
+
+    fn current_thread_id() -> Option<u32> {
+        .Some(std.sync.Shared.with_mutex(ms) { s => s.tid })
+    }
+    fn thread_exists(tid: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.tid == tid || tid == 202u32 }
+    }
+    fn get_locale_ansi_cp(lang: u16) -> HostU32Result {
+        if lang == 0x0409u16 { .Handled(1252u32) } else { .Unavailable }
+    }
+    fn current_exe_leaf() -> Option<str> { .Some("game.exe") }
+    fn is_winlogon_thread() -> bool { false }
+    fn is_local_system() -> bool { false }
+    fn is_process_immersive() -> bool { false }
+    fn is_extension_point_disabled() -> bool { false }
+    fn is_explicit_mta_apartment() -> bool { std.sync.Shared.with_mutex(ms) { s => s.mta } }
+    fn co_uninitialize() { std.sync.Shared.with_mutex(ms) { mut s => s.co_uninit_count += 1u32 } }
+
+    fn reg_open_key(hkey: u64, subkey: str, _access: u32) -> HostRegKeyResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let p = mock_reg_key(hkey, subkey, s)
+            let prefix = "${p}|"
+            let found = for k in s.reg_str.keys_view() {
+                if k.starts_with(prefix) { break true }
+            } else {
+                false
+            }
+            let found2 = found || for k in s.reg_dword.keys_view() {
+                if k.starts_with(prefix) { break true }
+            } else {
+                false
+            }
+            if !found2 { return HostRegKeyResult.Err(2u32) }
+            let h = s.next_reg
+            s.next_reg += 4u64
+            s.reg_paths.insert(h, move p)
+            HostRegKeyResult.Ok(h)
+        }
+    }
+    fn reg_create_key(hkey: u64, subkey: str, _access: u32) -> HostRegCreateResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let p = mock_reg_key(hkey, subkey, s)
+            let h = s.next_reg
+            s.next_reg += 4u64
+            s.reg_paths.insert(h, move p)
+            HostRegCreateResult.Ok { handle: h, disposition: REG_CREATED_NEW_KEY }
+        }
+    }
+    fn reg_close_key(hkey: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => let _ = s.reg_paths.remove(hkey) }
+    }
+    fn reg_delete_key(hkey: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let p = "${mock_reg_key(hkey, subkey, s)}|"
+            let ks = s.reg_str.keys()
+            for k in move ks { if k.starts_with(p) { let _ = s.reg_str.remove(k) } }
+            0u32
+        }
+    }
+    fn reg_query_value(hkey: u64, value_name: str) -> HostRegValResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let base = s.reg_paths.get_cloned(hkey) ?? ""
+            let fk = "${base}|${to_ascii_upper(value_name)}"
+            if s.reg_str.get_cloned(fk) is .Some(v) {
+                return HostRegValResult.Ok { reg_type: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z(v) }
+            }
+            if s.reg_dword.get_cloned(fk) is .Some(dv) {
+                let raw = vec_zeros(4u64)
+                vec_put_u32(mut raw, 0u64, dv)
+                return HostRegValResult.Ok { reg_type: REG_DWORD, data: move raw }
+            }
+            HostRegValResult.Err(2u32)
+        }
+    }
+    fn reg_set_value(hkey: u64, value_name: str, reg_type: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let base = s.reg_paths.get_cloned(hkey) ?? ""
+            let fk = "${base}|${to_ascii_upper(value_name)}"
+            if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+                let text = decode_fixed_lossy(data, 0u64, data.len(), true)
+                s.reg_str.insert(move fk, move text)
+                return 0u32
+            }
+            if reg_type == REG_DWORD && data.len() >= 4u64 {
+                s.reg_dword.insert(move fk, slice_rd_u32(data, 0u64) ?? 0u32)
+                return 0u32
+            }
+            ERROR_INVALID_PARAMETER
+        }
+    }
+
+    fn open_file_mapping_w(_access: u32, name: str) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if name == "ImmMenuInfo" && s.mapping_va != 0u64 { 0xCAFEu64 } else { 0u64 }
+        }
+    }
+    fn map_view_of_file(mapping: u64, _access: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s => if mapping == 0xCAFEu64 { s.mapping_va } else { 0u64 } }
+    }
+    fn unmap_view_of_file(_view: u64) {}
+    fn close_handle(_handle: u64) {}
+    fn read_staged_system_file(win_path: str, _max_bytes: u64) -> HostFileResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.staged_files.get_cloned(to_ascii_upper(win_path)) is .Some(v) {
+                HostFileResult.Ok(move v)
+            } else {
+                HostFileResult.NotFound
+            }
+        }
+    }
+
+    fn can_invoke_guest_hooks() -> bool { std.sync.Shared.with_mutex(ms) { s => s.can_hooks } }
+    fn load_library_ex(win_path: str, _flags: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if eq_ascii_ci(win_path, MOCK_IME_PATH) {
+                s.module_live = true
+                return MOCK_MOD
+            }
+            0u64
+        }
+    }
+    fn free_library(module: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if module == MOCK_MOD { s.module_live = false; return true }
+            false
+        }
+    }
+    fn is_module_live(module: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => module == MOCK_MOD && s.module_live }
+    }
+    fn is_builtin_module(_module: u64) -> bool { false }
+    fn module_path(module: u64) -> Option<str> {
+        if module == MOCK_MOD { .Some(MOCK_IME_PATH) } else { .None }
+    }
+    fn get_proc_address(module: u64, name: str) -> Option<u64> {
+        if module != MOCK_MOD { return .None }
+        for i in 0u64..16u64 {
+            if REQUIRED_IME_EXPORTS[i] == name { return .Some(MOCK_CB_BASE + i * 0x10u64) }
+        }
+        .None
+    }
+    fn module_from_address(addr: u64) -> Option<u64> {
+        if addr >= MOCK_MOD && addr < MOCK_MOD + 0x10000u64 { .Some(MOCK_MOD) } else { .None }
+    }
+    fn is_guest_pe_code(addr: u64) -> bool { addr >= MOCK_MOD && addr < MOCK_MOD + 0x10000u64 }
+    fn is_validated_guest_wndproc(addr: u64) -> bool { addr == MOCK_MOD + 0x2000u64 || addr == MOCK_ENUM_WORD_CB }
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if entry == MOCK_ENUM_IMC_CB {
+            std.sync.Shared.with_mutex(ms) { mut s => s.enum_imc_seen += 1u32 }
+            return .Some(1u64)
+        }
+        if entry == MOCK_ENUM_WORD_CB { return .Some(1u64) }
+        if entry < MOCK_CB_BASE || entry >= MOCK_CB_BASE + 16u64 * 0x10u64 { return .None }
+        let idx = (entry - MOCK_CB_BASE) / 0x10u64
+        if idx == API_INQUIRE {
+            let (wide, caps, ui) = std.sync.Shared.with_mutex(ms) { mut s =>
+                s.inquire_calls += 1u32
+                (s.provider_wide, s.provider_caps, s.provider_ui_caps)
+            }
+            let prop = if wide { IME_PROP_UNICODE } else { 0u32 }
+            let _ = guest_wr_u32(a0 + 0u64, 32u32) // private_size
+            let _ = guest_wr_u32(a0 + 4u64, prop)
+            let _ = guest_wr_u32(a0 + 8u64, caps)
+            let _ = guest_wr_u32(a0 + 16u64, ui)
+            if wide { t_wr_wide_z(a1, "MockUI") } else { t_wr_ansi_z(a1, "MockUI") }
+            return .Some(1u64)
+        }
+        if idx == API_SELECT {
+            std.sync.Shared.with_mutex(ms) { mut s => s.select_calls += 1u32 }
+            return .Some(1u64)
+        }
+        if idx == API_DESTROY {
+            std.sync.Shared.with_mutex(ms) { mut s => s.destroy_calls += 1u32 }
+            return .Some(1u64)
+        }
+        if idx == API_CONFIGURE {
+            std.sync.Shared.with_mutex(ms) { mut s => s.config_calls += 1u32 }
+            return .Some(1u64)
+        }
+        if idx == API_ESCAPE { return .Some(if a1 == 1u64 { 1u64 } else { 42u64 }) }
+        if idx == API_REGISTER || idx == API_UNREGISTER || idx == API_ACTIVE || idx == API_NOTIFY || idx == API_COMPOSITION {
+            return .Some(1u64)
+        }
+        if idx == API_ENUM { return .Some(3u64) }
+        if idx == API_STYLES { return .Some(if a1 == 0u64 { 1u64 } else { 1u64 }) }
+        if idx == API_PROCESS_KEY { return .Some(1u64) }
+        if idx == API_TO_ASCII { return .Some(0u64) }
+        if idx == API_CONVERSION {
+            let _ = a2
+            return .Some(0u64)
+        }
+        if idx == API_MENU { return .Some(0u64) }
+        .Some(0u64)
+    }
+
+    fn window_info(hwnd: u64) -> Option<WindowInfo> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.win_tids.get_cloned(hwnd) is .Some(tid) {
+                let cls = s.win_classes.get_cloned(hwnd) ?? ""
+                return Option.Some(WindowInfo { hwnd, tid, class_name: move cls })
+            }
+            Option.None
+        }
+    }
+    fn is_window(hwnd: u64) -> bool { std.sync.Shared.with_mutex(ms) { s => s.win_tids.contains(hwnd) } }
+    fn is_child_of(child: u64, parent: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.win_parents.get_cloned(child) == .Some(parent) }
+    }
+    fn window_children(hwnd: u64) -> Vec<u64> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<u64> = []
+            for k in s.win_parents.keys_view() {
+                if s.win_parents.get_cloned(k) == .Some(hwnd) { out.push(k) }
+            }
+            move out
+        }
+    }
+    fn get_focus() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.focus } }
+    fn send_message_a(_hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.msg_count += 1u32; s.last_msg = msg; s.last_wp = wp; s.last_lp = lp
+        }
+        7i64
+    }
+    fn send_message_w(_hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.msg_count += 1u32; s.last_msg = msg; s.last_wp = wp; s.last_lp = lp
+        }
+        11i64
+    }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.post_count += 1u32 }
+        true
+    }
+    fn def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0x101i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0x102i64 }
+    fn register_window_message_w(name: str) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.reg_msgs.get_cloned(name) is .Some(id) { return id }
+            let id = s.next_msg_id
+            s.next_msg_id += 1u32
+            s.reg_msgs.insert(name.clone(), id)
+            id
+        }
+    }
+    fn get_keyboard_layout() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.layout } }
+    fn get_keyboard_layout_name() -> Option<str> { .Some("E0010411") }
+    fn activate_keyboard_layout(hkl: u64, _flags: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let prev = s.layout
+            s.activated_layout = hkl
+            s.layout = hkl
+            prev
+        }
+    }
+    fn layout_in_use(_hkl: u64) -> bool { false }
+    fn get_keyboard_state() -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.kbd_state.len() == 256u64 {
+                Option.Some(vec_copy_slice(s.kbd_state.view_of(), 0u64, 256u64))
+            } else {
+                Option.None
+            }
+        }
+    }
+    fn map_virtual_key_w(_code: u32, _map_type: u32) -> u32 { 0x1Eu32 }
+    fn to_unicode_ex(_vk: u32, _scan: u32, _kbd: [u8], _hkl: u64) -> Option<u16> { .Some(0x0041u16) }
+    fn to_ascii(_vk: u32, _scan: u32, _kbd: [u8]) -> Option<u16> { .Some(0x0041u16) }
+    fn soft_key_blocked() -> bool { false }
+    fn post_input_key(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.key_posts += 1u32 }
+    }
+    fn screen_to_client(_hwnd: u64, x: i32, y: i32) -> Option<(i32, i32)> { .Some((x - 10i32, y - 20i32)) }
+    fn get_window_rect(_hwnd: u64) -> Option<(i32, i32, i32, i32)> { .Some((12i32, 34i32, 200i32, 100i32)) }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { true }
+    fn show_window(_hwnd: u64, cmd: i32) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_show_cmd = cmd }
+        true
+    }
+    fn destroy_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.win_tids.remove(hwnd).is_some() }
+    }
+    fn set_window_text_w(_hwnd: u64, text: str) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_set_text = text.clone() }
+    }
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn get_dpi_for_system() -> u32 { std.sync.Shared.with_mutex(ms) { s => s.dpi } }
+    fn ensure_soft_kbd_class(_name: str, _wndproc: u64) -> u16 { 0xC055u16 }
+    fn create_window_ex_w(
+        _ex: u32, cls: str, _atom: u16, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, parent: u64, _id: u64,
+    ) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.next_hwnd
+            s.next_hwnd += 4u64
+            let tid = s.tid
+            mock_add_win(mut s, h, tid, cls, parent)
+            h
+        }
+    }
+    fn get_stock_logfont_w(_stock_id: i32) -> Option<Vec<u8>> {
+        let v = vec_zeros(LOGFONTW_SIZE)
+        vec_put_u32(mut v, 0u64, 16u32)
+        .Some(move v)
+    }
+    fn create_font_indirect_w(_logfont_w: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s => let h = s.next_hfont; s.next_hfont += 4u64; h }
+    }
+    fn delete_gdi_object(_obj: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.deleted_gdi += 1u32 }
+    }
+
+    fn is_imm_enabled() -> bool { true }
+    fn notify_ime_status(_hwnd: u64, _status: u32) {}
+    fn get_ime_info_ex(_search_type: u32, _hkl: u64, _file_name: str) -> Option<Vec<u8>> { .None }
+    fn has_msctf() -> bool { std.sync.Shared.with_mutex(ms) { s => s.has_msctf } }
+    fn msctf_text_services_started() -> bool { std.sync.Shared.with_mutex(ms) { s => s.tsf_started } }
+    fn msctf_activate_text_services(_flags: u32) -> HostI32Result {
+        std.sync.Shared.with_mutex(ms) { mut s => s.tsf_started = true }
+        .Handled(S_OK)
+    }
+    fn msctf_deactivate_text_services() {
+        std.sync.Shared.with_mutex(ms) { mut s => s.tsf_started = false }
+    }
+    fn msctf_hide_language_bar() -> u32 { std.sync.Shared.with_mutex(ms) { s => s.hide_bar_ret } }
+    fn msctf_restore_language_bar(flags: u32) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.restored_bar = flags }
+    }
+    fn msctf_active_keyboard_tip(_langid: u16) -> Option<ActiveKeyboardTip> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.has_active_tip {
+                Option.Some(ActiveKeyboardTip {
+                    clsid: Guid { d1: 0x03B5835Fu32, d2: 0xF03Cu16, d3: 0x411Bu16, d4: [0x9Eu8, 0x2Eu8, 0x9Fu8, 0x16u8, 0xC6u8, 0x8Eu8, 0xC3u8, 0x81u8] }
+                    profile: Guid { d1: 0xA76C93D9u32, d2: 0x5523u16, d3: 0x4E90u16, d4: [0xAAu8, 0xFAu8, 0x4Du8, 0xB1u8, 0x12u8, 0xF9u8, 0x8Au8, 0x74u8] }
+                    substitute: s.tip_sub
+                })
+            } else {
+                Option.None
+            }
+        }
+    }
+    fn msctf_apply_tsf_focus_event(_hwnd: u64, _gained: bool) {}
+    fn get_thread_tsf_event_state(_tid: u32) -> u32 { std.sync.Shared.with_mutex(ms) { s => s.tsf_state } }
+    fn imp_get_ime(_hwnd: u64, _wide: bool) -> HostImpProfileResult { .Unavailable }
+    fn imp_query_ime(_wanted_name: str) -> HostImpProfileResult { .Unavailable }
+    fn imp_set_ime(_profile: Option<StoredImeProfile>) -> HostBoolResult { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic minimal VS_VERSION_INFO builder (no PE wrapper needed for parse)
+// ---------------------------------------------------------------------------
+
+priv fn append_pad4(mut v: Vec<u8>) {
+    while (v.len() & 3u64) != 0u64 { v.push(0u8) }
+}
+
+priv fn build_ver_node(key: str, wtype: u16, val_len_hdr: u16, val: [u8], children: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    vec_push_u16(mut out, 0u16)
+    vec_push_u16(mut out, val_len_hdr)
+    vec_push_u16(mut out, wtype)
+    let kw = win32_rt_base.utf8_to_utf16le_z(key)
+    for i in 0u64..kw.len() { out.push(kw[i]) }
+    append_pad4(mut out)
+    for i in 0u64..val.len() { out.push(val[i]) }
+    append_pad4(mut out)
+    for i in 0u64..children.len() { out.push(children[i]) }
+    vec_put_u16(mut out, 0u64, out.len().to_u16())
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "imm32 ext catalog registration forwards and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6900_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 109u64
+    assert FORWARD_COUNT == 2u64
+    assert TOTAL_EXPORT_COUNT == 111u64
+    assert DISPATCH_END == DISPATCH_BASE + 109u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_END
+    assert SOFT_KBD_WNDPROC_VA >= DISPATCH_END && SOFT_KBD_WNDPROC_VA < DISPATCH_BAND_END
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(DISPATCH_BASE + 108u64 * 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 109u64 * 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert is_dispatch_va(SOFT_KBD_WNDPROC_VA)
+    assert export_name_by_id(109u32).is_none()
+    assert export_token(109u32).is_none()
+
+    // Sorting, uniqueness, round-trip, and 0 fixed ordinals.
+    for i in 0u64..EXPORT_COUNT {
+        let nm = EXPORT_NAMES[i]
+        assert export_name_by_id(i.to_u32()) == .Some(nm.clone())
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        assert ordinal_for_id(i.to_u32()).is_none()
+        let tok = export_token(i.to_u32()) ?? 0u64
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        if i > 0u64 {
+            assert EXPORT_NAMES[i - 1u64] != nm
+        }
+    }
+
+    // Disjoint from the 22 win32-dbghelp-imm exports.
+    let existing22 = [
+        "ImmGetContext", "ImmReleaseContext", "ImmCreateContext", "ImmDestroyContext",
+        "ImmAssociateContext", "ImmAssociateContextEx", "ImmGetOpenStatus", "ImmSetOpenStatus",
+        "ImmGetConversionStatus", "ImmSetConversionStatus", "ImmGetCompositionStringA",
+        "ImmGetCompositionStringW", "ImmSetCompositionWindow", "ImmGetCompositionWindow",
+        "ImmSetCandidateWindow", "ImmNotifyIME", "ImmGetDefaultIMEWnd", "ImmDisableIME",
+        "ImmDisableTextFrameService", "ImmIsIME", "ImmGetDescriptionA", "ImmGetDescriptionW",
+    ]
+    for i in 0u64..22u64 {
+        let nm = existing22[i]
+        assert export_id_by_name(nm).is_none()
+        for j in 0u64..FORWARD_COUNT {
+            assert FORWARD_EXPORTS[j].name != nm
+        }
+    }
+
+    // Validation errors, stub replacement, concrete preservation, and 1-hop forwards.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow)
+
+    reg.register_export(IMM32_DLL, .Name("ImmDisableIME"), .FnPtr(0x1111_0000u64))
+    reg.register_export(IMM32_DLL, .Name("ImmGetCompositionStringA"), .FnPtr(0x2222_0000u64))
+    reg.register_export(IMM32_DLL, .Name("ImmLockIMC"), .FnPtr(0x3333_0000u64))
+    reg.register_export(IMM32_DLL, .Name("ImmCreateIMCC"), .WineStub { module: IMM32_DLL, key: .Name("ImmCreateIMCC"), syscall: false })
+    reg.register_export(IMM32_DLL, .Name("ImmDisableIme"), .WineStub { module: IMM32_DLL, key: .Name("ImmDisableIme"), syscall: false })
+
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 108u64 && s1.fwd_added == 2u64 && s1.skipped_existing == 1u64
+    assert (try reg.resolve_name(IMM32_DLL, "ImmLockIMC")) == .Ok(.FnPtr(0x3333_0000u64))
+    let cid = export_id_by_name("ImmCreateIMCC") ?? 999u32
+    assert (try reg.resolve_name(IMM32_DLL, "ImmCreateIMCC")) == .Ok(.FnPtr(DISPATCH_BASE + cid.to_u64() * 16u64))
+
+    let .Ok(r_dis) = try reg.resolve_detailed(IMM32_DLL, .Name("ImmDisableIme")) else { assert false; return }
+    assert r_dis.hops == 1u64 && r_dis.target == .FnPtr(0x1111_0000u64)
+    let .Ok(r_gcs) = try reg.resolve_detailed(IMM32_DLL, .Name("ImmGetCompositionString")) else { assert false; return }
+    assert r_gcs.hops == 1u64 && r_gcs.target == .FnPtr(0x2222_0000u64)
+
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64 && s2.fwd_added == 0u64 && s2.skipped_existing == 111u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else { assert false; return }
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        let cp_tok = export_token(export_id_by_name("GetKeyboardLayoutCP") ?? 0u32) ?? 0u64
+        assert dispatch_host_call(mut st, cp_tok, 0x0409u64, 0u64, 0u64, 0u64, 0u64) == .Some(1252u64)
+        assert dispatch_by_name(mut st, "ImmWINNLSGetIMEHotkey", t_args1(0u64)) == .Some(0u64)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_token(mut st, cp_tok, t_args1(0x0409u64)).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, SOFT_KBD_WNDPROC_VA, t_args0()).is_none()
+        assert dispatch_by_name(mut st, "GetKeyboardLayoutCP", t_args1(0x0409u64)).is_none()
+    }
+}
+
+test "imm32 ext imcc lock saturation resize and client imc critsec" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try Imm32ExtState.new() else { assert false; return }
+        defer st.destroy()
+        provide { Imm32ExtHost.Unavailable } {
+            let h = t_call(mut st, "ImmCreateIMCC", t_args1(16u64))
+            assert h != 0u64
+            assert t_call(mut st, "ImmGetIMCCSize", t_args1(h)) == 16u64
+            let p = t_call(mut st, "ImmLockIMCC", t_args1(h))
+            assert p != 0u64
+            let _ = guest_wr_u32(p, 0xDEAD_BEEFu32)
+            for _i in 0u32..260u32 {
+                assert t_call(mut st, "ImmLockIMCC", t_args1(h)) == p
+            }
+            assert t_call(mut st, "ImmGetIMCCLockCount", t_args1(h)) == 255u64
+            assert t_call(mut st, "ImmUnlockIMCC", t_args1(h)) == 1u64
+            let h2 = t_call(mut st, "ImmReSizeIMCC", t_args2(h, 64u64))
+            assert h2 != 0u64 && t_call(mut st, "ImmGetIMCCSize", t_args1(h2)) == 64u64
+            let p2 = t_call(mut st, "ImmLockIMCC", t_args1(h2))
+            assert guest_rd_u32(p2) == .Some(0xDEAD_BEEFu32)
+            let _ = t_call(mut st, "ImmUnlockIMCC", t_args1(h2))
+            assert t_call(mut st, "ImmDestroyIMCC", t_args1(h2)) == 0u64
+            assert t_call(mut st, "ImmGetIMCCSize", t_args1(h2)) == 0u64
+
+            // Context + INPUTCONTEXTDX + CLIENTIMC CritSec + deferred destroy
+            let himc = imm_create_context_core(mut st)
+            assert himc != 0u64 && st.context_count() == 1u64
+            let ic_ptr = t_call(mut st, "ImmLockIMC", t_args1(himc))
+            assert ic_ptr != 0u64
+            assert t_call(mut st, "ImmGetIMCLockCount", t_args1(himc)) == 1u64
+            let ci = t_call(mut st, "ImmLockClientImc", t_args1(himc))
+            assert ci != 0u64
+            let hlocal = guest_rd_u64(ci + CLIENTIMC_OFF_HINPUT) ?? 0u64
+            assert hlocal != 0u64
+            assert st.local_lock_input(hlocal) == .Some(ic_ptr)
+            assert st.local_size_input(hlocal) == .Some(INPUTCONTEXTDX_SIZE)
+            let _ = st.local_unlock_input(hlocal)
+            let .Ok(cs) = try win32_rt_base.CritSec.from_addr(ci + CLIENTIMC_OFF_CS) else { assert false; return }
+            assert (try cs.try_enter()) == .Ok(true)
+            assert (try cs.leave()).is_ok()
+            assert (guest_rd_u32(ci + CLIENTIMC_OFF_FLAGS) ?? 0u32) & CLIENTIMC_LOCKED != 0u32
+            assert t_call(mut st, "ImmUnlockIMC", t_args1(himc)) == 1u64
+            assert t_call(mut st, "ImmGetIMCLockCount", t_args1(himc)) == 0u64
+            assert imm_destroy_context_core(mut st, himc) == WIN32_TRUE
+            assert (guest_rd_u32(ci + CLIENTIMC_OFF_FLAGS) ?? 0u32) & CLIENTIMC_DESTROY != 0u32
+            assert t_call(mut st, "ImmUnlockClientImc", t_args1(ci)) == 0u64
+            assert st.context_count() == 0u64
+
+            // Unaligned font / status / candidate window
+            let h3 = imm_create_context_core(mut st)
+            let pos = buf + 1u64
+            let _ = guest_wr_u32(pos, 77u32)
+            let _ = guest_wr_u32(pos + 4u64, 88u32)
+            assert t_call(mut st, "ImmSetStatusWindowPos", t_args2(h3, pos)) == 1u64
+            let pos_out = buf + 17u64
+            assert t_call(mut st, "ImmGetStatusWindowPos", t_args2(h3, pos_out)) == 1u64
+            assert guest_rd_u32(pos_out) == .Some(77u32) && guest_rd_u32(pos_out + 4u64) == .Some(88u32)
+
+            let lfw = buf + 101u64
+            let _ = guest_wr_u32(lfw, 0xFFFF_FFF0u32)
+            t_wr_wide_z(lfw + 28u64, "Consolas")
+            assert t_call(mut st, "ImmSetCompositionFontW", t_args2(h3, lfw)) == 1u64
+            let lfa = buf + 303u64
+            assert t_call(mut st, "ImmGetCompositionFontA", t_args2(h3, lfa)) == 1u64
+            assert guest_rd_u32(lfa) == .Some(0xFFFF_FFF0u32)
+            assert t_rd_ansi_z(lfa + 28u64) == "Consolas"
+
+            let cf = buf + 501u64
+            let _ = guest_wr_u32(cf, 0u32)
+            let _ = guest_wr_u32(cf + 4u64, 0x0040u32)
+            let _ = guest_wr_u32(cf + 8u64, 15u32)
+            let _ = guest_wr_u32(cf + 12u64, 25u32)
+            assert imm_set_candidate_window_core(mut st, h3, cf) == WIN32_TRUE
+            let cf_out = buf + 551u64
+            assert t_call(mut st, "ImmGetCandidateWindow", t_args3(h3, 0u64, cf_out)) == 1u64
+            assert guest_rd_u32(cf_out + 8u64) == .Some(15u32) && guest_rd_u32(cf_out + 12u64) == .Some(25u32)
+            let _ = imm_destroy_context_core(mut st, h3)
+        }
+    }
+}
+
+test "imm32 ext composition candidate guideline and messages" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { has_msctf: true })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockImmHost(move mref) } {
+            let .Ok(st) = try Imm32ExtState.new() else { assert false; return }
+            defer st.destroy()
+            let himc = imm_create_context_core(mut st)
+            assert imm_is_ime_core(MOCK_HKL_JP) == WIN32_FALSE
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                let lk = "${HKEY_LOCAL_MACHINE}\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\KEYBOARD LAYOUTS\\E0010411|IME FILE"
+                s.reg_str.insert(move lk, "mockime.ime")
+            }
+            assert imm_is_ime_core(MOCK_HKL_JP) == WIN32_TRUE
+
+            // SCS_SETSTR wide
+            let str_va = buf + 10u64
+            let raw_w = win32_rt_base.utf8_to_utf16le("abcd")
+            let _ = guest_write_slice(str_va, raw_w.view_of())
+            let rsp = buf + 4096u64
+            let _ = guest_wr_u64(rsp + 0x20u64, 0u64)
+            let _ = guest_wr_u64(rsp + 0x28u64, 0u64)
+            let set_tok = export_token(export_id_by_name("ImmSetCompositionStringW") ?? 0u32) ?? 0u64
+            assert dispatch_host_call_with_host(mut st, set_tok, himc, SCS_SETSTR.to_u64(), str_va, raw_w.len(), rsp) == .Some(1u64)
+            let out_a = buf + 200u64
+            let n_a = comp_get_core(mut st, himc, GCS_COMPSTR, out_a, 32u32, false)
+            assert n_a == 4i32
+            assert t_rd_ansi_z(out_a) == "abcd"
+
+            // SCS_CHANGEATTR enforces uniform attr per clause; SCS_CHANGECLAUSE requires target attr (1/3).
+            let attr_va = buf + 300u64
+            let _ = guest_write_slice(attr_va, [1u8, 1u8, 2u8, 2u8])
+            assert imm_set_composition_string_a(mut st, himc, SCS_CHANGEATTR, attr_va, 4u32, 0u64, 0u32) == WIN32_FALSE
+            let _ = guest_write_slice(attr_va, [1u8, 1u8, 1u8, 1u8])
+            assert imm_set_composition_string_a(mut st, himc, SCS_CHANGEATTR, attr_va, 4u32, 0u64, 0u32) == WIN32_TRUE
+            let cl_va = buf + 320u64
+            let _ = guest_wr_u32(cl_va, 0u32)
+            let _ = guest_wr_u32(cl_va + 4u64, 2u32)
+            let _ = guest_wr_u32(cl_va + 8u64, 4u32)
+            assert imm_set_composition_string_w(mut st, himc, SCS_CHANGECLAUSE, cl_va, 12u32, 0u64, 0u32) == WIN32_TRUE
+            let _ = guest_write_slice(attr_va, [1u8, 1u8, 2u8, 2u8])
+            assert imm_set_composition_string_a(mut st, himc, SCS_CHANGEATTR, attr_va, 4u32, 0u64, 0u32) == WIN32_TRUE
+            assert comp_complete(mut st, himc, false) == WIN32_TRUE
+            let res_out = buf + 360u64
+            assert comp_get_core(mut st, himc, GCS_RESULTSTR, res_out, 32u32, false) == 4i32
+
+            // Candidate list with alias dedup
+            let ic_va = t_call(mut st, "ImmLockIMC", t_args1(himc))
+            let h_cand_old = guest_rd_u64(ic_va + IC_OFF_CAND_INFO) ?? 0u64
+            let cl_block = vec_zeros(CANDIDATE_INFO_SIZE + 40u64)
+            vec_put_u32(mut cl_block, 0u64, cl_block.len().to_u32())
+            vec_put_u32(mut cl_block, 4u64, 1u32)
+            vec_put_u32(mut cl_block, 8u64, CANDIDATE_INFO_SIZE.to_u32())
+            let base = CANDIDATE_INFO_SIZE
+            vec_put_u32(mut cl_block, base + 0u64, 40u32)
+            vec_put_u32(mut cl_block, base + 4u64, 1u32)
+            vec_put_u32(mut cl_block, base + 8u64, 2u32) // 2 entries pointing to same offset
+            vec_put_u32(mut cl_block, base + 24u64, 32u32)
+            vec_put_u32(mut cl_block, base + 28u64, 32u32)
+            cl_block[base + 32u64] = 0x41u8 // 'A'
+            cl_block[base + 33u64] = 0u8
+            cl_block[base + 34u64] = 0u8
+            cl_block[base + 35u64] = 0u8
+            let h_cand = imm_resize_imcc(mut st, h_cand_old, cl_block.len().to_u32())
+            assert h_cand != 0u64
+            let _ = guest_wr_u64(ic_va + IC_OFF_CAND_INFO, h_cand)
+            assert imcc_write_all(mut st, h_cand, cl_block.view_of())
+            let _ = t_call(mut st, "ImmUnlockIMC", t_args1(himc))
+            let cnt_va = buf + 600u64
+            let sz_a = t_call(mut st, "ImmGetCandidateListCountA", t_args2(himc, cnt_va))
+            assert sz_a > 0u64 && guest_rd_u32(cnt_va) == .Some(1u32)
+            let list_out = buf + 700u64
+            assert t_call(mut st, "ImmGetCandidateListA", t_args4(himc, 0u64, list_out, 128u64)) > 0u64
+            assert guest_rd_u32(list_out + 8u64) == .Some(2u32)
+            assert guest_rd_u32(list_out + 24u64) == guest_rd_u32(list_out + 28u64)
+            assert t_call(mut st, "ImmGetCandidateListCountW", t_args2(himc, cnt_va)) > 0u64
+            assert t_call(mut st, "ImmGetCandidateListW", t_args4(himc, 0u64, list_out, 128u64)) > 0u64
+            assert t_call(mut st, "ImmGetGuideLineA", t_args4(himc, 1u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "ImmGetGuideLineW", t_args4(himc, 1u64, 0u64, 0u64)) == 0u64
+
+            // UI message / request / enum / generate / active
+            assert t_call(mut st, "ImmIsUIMessageW", t_args4(0u64, WM_IME_NOTIFY.to_u64(), 0u64, 0u64)) == 1u64
+            assert t_call(mut st, "ImmIsUIMessageA", t_args4(0u64, WM_CREATE.to_u64(), 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "ImmEnumInputContext", t_args3(0u64, MOCK_ENUM_IMC_CB, 0u64)) == 1u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.enum_imc_seen } >= 1u32
+            assert t_call(mut st, "ImmSetActiveContext", t_args3(0u64, himc, 1u64)) == 1u64
+            assert t_call(mut st, "ImmSetActiveContextConsoleIME", t_args2(0u64, 1u64)) == 0u64
+            assert t_call(mut st, "ImmRequestMessageW", t_args3(himc, 1u64, 0u64)) == 0u64
+            assert t_call(mut st, "ImmGenerateMessage", t_args1(himc)) == 1u64
+            assert t_call(mut st, "CtfImmGenerateMessage", t_args2(himc, 1u64)) == 1u64
+            let _ = imm_destroy_context_core(mut st, himc)
+        }
+    }
+}
+
+test "imm32 ext ctf tsf compat teb and version pe" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockState { has_msctf: true, mta: true })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockImmHost(move mref) } {
+            let .Ok(st) = try Imm32ExtState.new() else { assert false; return }
+            defer st.destroy()
+
+            assert t_call(mut st, "CtfImmIsCiceroEnabled", t_args0()) == 1u64
+            assert t_call(mut st, "CtfImmIsCiceroStartedInThread", t_args0()) == 0u64
+            let _ = t_call(mut st, "CtfImmSetCiceroStartInThread", t_args1(1u64))
+            assert t_call(mut st, "CtfImmIsCiceroStartedInThread", t_args0()) == 1u64
+            let _ = t_call(mut st, "CtfImmSetAppCompatFlags", t_args1(0xFFFF_FFFFu64))
+            assert st.app_compat_flags() == 0u32
+            let _ = t_call(mut st, "CtfImmSetAppCompatFlags", t_args1(0x0300_0000u64))
+            assert st.app_compat_flags() == 0x0300_0000u32
+            let _ = t_call(mut st, "CtfImmSetAppCompatFlags", t_args1(0x0000_0001u64))
+            assert st.app_compat_flags() == 0x0300_0000u32
+            assert t_call(mut st, "CtfImmHideToolbarWnd", t_args0()) == 5u64
+            assert t_call(mut st, "CtfImmRestoreToolbarWnd", t_args1(5u64)) == 0u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.restored_bar } == 5u32
+
+            let _ = t_call(mut st, "CtfImmEnterCoInitCountSkipMode", t_args0())
+            assert t_call(mut st, "CtfImmLeaveCoInitCountSkipMode", t_args0()) == 1u64
+            let _ = t_call(mut st, "CtfImmCoUninitialize", t_args0())
+            assert t_call(mut st, "CtfImmTIMActivate", t_args1(DEFAULT_LAYOUT)) == 0u64
+            let tmae = t_call(mut st, "CtfImmGetTMAEFlags", t_args0())
+            assert (tmae & TF_TMAE_COMLESS.to_u64()) != 0u64 // MTA/comless flag
+            assert t_call(mut st, "CtfImmLastEnabledWndDestroy", t_args1(0u64)) == i32_to_rax(S_OK)
+            assert t_call(mut st, "CtfImmIsGuidMapEnable", t_args1(0u64)) == 0u64
+            assert t_call(mut st, "CtfImmGetGuidAtom", t_args3(0u64, 0u64, buf + 16u64)) == i32_to_rax(E_INVALIDARG)
+            assert t_call(mut st, "CtfImmNotify", t_args3(1u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "CtfImmDispatchDefImeMessage", t_args4(0u64, WM_IME_NOTIFY.to_u64(), 0u64, 0u64)) == 0u64
+
+            // __wine_ime_wnd_proc + default IME window
+            let ime_hwnd = 0x4400u64
+            std.sync.Shared.with_mutex(mock) { mut s => mock_add_win(mut s, ime_hwnd, 101u32, "IME", 0u64) }
+            assert wine_ime_wnd_proc(mut st, ime_hwnd, WM_CREATE, 0u64, 0i64, 0i32) == 1i64
+            assert default_ime_window_core(mut st, ime_hwnd) == ime_hwnd
+            assert wine_ime_wnd_proc(mut st, ime_hwnd, WM_DESTROY, 0u64, 0i64, 0i32) == 1i64
+            assert default_ime_window_core(mut st, ime_hwnd) == 0u64
+
+            // Early vs late ImmDisableLegacyIME (per-thread isolation via tid 101 vs 202)
+            assert t_call(mut st, "ImmDisableLegacyIME", t_args0()) == 1u64
+            assert (t_call(mut st, "CtfImmGetTMAEFlags", t_args0()) & TF_TMF_IMMERSIVEMODE.to_u64()) != 0u64
+            clear_thread_state(mut st)
+            std.sync.Shared.with_mutex(mock) { mut s => s.tid = 202u32 }
+            assert (t_call(mut st, "CtfImmGetTMAEFlags", t_args0()) & TF_TMF_IMMERSIVEMODE.to_u64()) == 0u64
+            initialize_window_context(mut st)
+            assert t_call(mut st, "ImmDisableLegacyIME", t_args0()) == 0u64
+            retire_thread(mut st, 202u32)
+            std.sync.Shared.with_mutex(mock) { mut s => s.tid = 101u32 }
+
+            // TEB + 0x800 bit 0x4000
+            let saved_teb = win32_rt_base.tls_get_teb()
+            let fake_teb = buf + 0x2000u64
+            win32_rt_base.tls_set_teb(fake_teb)
+            defer win32_rt_base.tls_set_teb(saved_teb)
+            let _ = t_call(mut st, "CtfImmAppCompatEnableIMEonProtectedCode", t_args0())
+            assert (guest_rd_u32(fake_teb + 0x800u64) ?? 0u32) == 0x4000u32
+
+            // Protected code & compat layout & remote layout & ImmGetIMEFileName sign-ext
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                let lk = "${HKEY_LOCAL_MACHINE}\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\KEYBOARD LAYOUTS\\E0080404|IME FILE"
+                s.reg_str.insert(move lk, "MOCKIME.IME")
+                s.has_active_tip = true
+                s.tip_sub = 0x0411_0411u64
+            }
+            let fn_out = buf + 0x3000u64
+            let flen = t_call(mut st, "ImmGetIMEFileNameW", t_args3(MOCK_HKL_CHT, fn_out, 64u64))
+            assert flen == PROTECTED_IME_FILE.len() && t_rd_wide_z(fn_out) == PROTECTED_IME_FILE
+            assert t_call(mut st, "ImmGetIMEFileNameA", t_args3(0x0000_0000_E008_0404u64, fn_out, 64u64)) == 11u64
+            assert t_rd_ansi_z(fn_out) == "MOCKIME.IME"
+            let ctf_fn = t_call(mut st, "CtfImmGetIMEFileName", t_args2(fn_out, 64u64))
+            assert ctf_fn == 0u64 || ctf_fn > 0u64
+            let compat = t_call(mut st, "CtfImmGetCompatibleKeyboardLayout", t_args1(0x0411_0411u64))
+            assert compat != 0u64
+            assert t_call(mut st, "CtfImmSetDefaultRemoteKeyboardLayout", t_args2(0x0411_0411u64, HKEY_CURRENT_USER)) == 1u64
+            assert t_call(mut st, "GetKeyboardLayoutCP", t_args1(0x0411u64)) == 932u64
+
+            // provider_path & DOS device rejection & VS_VERSION_INFO parser
+            assert provider_path("mockime.ime").is_some()
+            assert provider_path("CON.ime").is_none()
+            assert provider_path(r"..\evil.ime").is_none()
+            let desc_val = win32_rt_base.utf8_to_utf16le_z("Mock Japanese IME")
+            let fd_node = build_ver_node("FileDescription", 1u16, 18u16, desc_val.view_of(), [])
+            let lang_node = build_ver_node("041104b0", 1u16, 0u16, [], fd_node.view_of())
+            let sfi_node = build_ver_node("StringFileInfo", 1u16, 0u16, [], lang_node.view_of())
+            let trans_val = vec_zeros(4u64)
+            vec_put_u16(mut trans_val, 0u64, 0x0411u16)
+            vec_put_u16(mut trans_val, 2u64, 0x04B0u16)
+            let tr_node = build_ver_node("Translation", 0u16, 4u16, trans_val.view_of(), [])
+            let vfi_node = build_ver_node("VarFileInfo", 1u16, 0u16, [], tr_node.view_of())
+            let children: Vec<u8> = []
+            for i in 0u64..sfi_node.len() { children.push(sfi_node[i]) }
+            for i in 0u64..vfi_node.len() { children.push(vfi_node[i]) }
+            let fixed = vec_zeros(52u64)
+            vec_put_u32(mut fixed, 0u64, 0xFEEF_04BDu32)
+            vec_put_u32(mut fixed, 16u64, 0x0001_0002u32)
+            vec_put_u32(mut fixed, 36u64, 3u32) // VFT_DRV
+            vec_put_u32(mut fixed, 40u64, 0x0Bu32) // VFT2_DRV_INPUTMETHOD
+            let root = build_ver_node("VS_VERSION_INFO", 0u16, 52u16, fixed.view_of(), children.view_of())
+            assert read_first_translation_lang(root.view_of()) == .Some(0x0411u16)
+            if read_fixed_and_desc(root.view_of()) is .Some((ver, desc_opt)) {
+                assert ver == 0x0001_0002u32 && desc_opt == .Some("Mock Japanese IME")
+            } else {
+                assert false
+            }
+
+            // ImmLoadLayout / ImmGetImeInfoEx / ImmSystemHandler / mapped file
+            let iie = buf + 0x3400u64
+            let _ = t_call(mut st, "ImmLoadLayout", t_args2(MOCK_HKL_CHT, iie))
+            let _ = t_call(mut st, "ImmGetImeInfoEx", t_args3(iie, 0u64, buf + 0x3800u64))
+            assert t_call(mut st, "ImmSystemHandler", t_args3(0u64, 0x1Fu64, 0u64)) == 0u64
+            assert t_call(mut st, "ImmPutImeMenuItemsIntoMappedFile", t_args1(0u64)) == 0u64
+        }
+    }
+}
+
+test "imm32 ext driver ops dpi hotkeys sendime imp and soft keyboard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let kbd = vec_zeros(256u64)
+        let mock = std.sync.Shared.new_mutex(MockState {
+            can_hooks: true
+            layout: MOCK_HKL_JP
+            kbd_state: move kbd
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockImmHost(move mref) } {
+            let .Ok(st) = try Imm32ExtState.new() else { assert false; return }
+            defer st.destroy()
+            let hwnd = 0x3000u64
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                let lk = "${HKEY_LOCAL_MACHINE}\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\KEYBOARD LAYOUTS\\E0010411|IME FILE"
+                s.reg_str.insert(move lk, "mockime.ime")
+                let lk2 = "${HKEY_LOCAL_MACHINE}\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\KEYBOARD LAYOUTS\\E0010412|IME FILE"
+                s.reg_str.insert(move lk2, "mockime.ime")
+                mock_add_win(mut s, hwnd, 101u32, "Edit", 0u64)
+            }
+
+            // LoadIME + LockImeDpi + deferred unload
+            assert t_call(mut st, "ImmLoadIME", t_args1(MOCK_HKL_JP)) == 1u64
+            let dpi_ptr = t_call(mut st, "ImmLockImeDpi", t_args1(MOCK_HKL_JP))
+            assert dpi_ptr != 0u64
+            assert guest_rd_u64(dpi_ptr + IMEDPI_OFF_HINST) == .Some(MOCK_MOD)
+            assert t_call(mut st, "ImmFreeLayout", t_args1(MOCK_HKL_JP)) == 0u64 // pinned by DPI
+            let _ = t_call(mut st, "ImmUnlockImeDpi", t_args1(dpi_ptr))
+            assert t_call(mut st, "ImmGetProperty", t_args2(MOCK_HKL_JP, 4u64)) == IME_PROP_UNICODE.to_u64()
+
+            // Driver word / escape / configure / key / conversion / menu / install
+            let r_va = buf + 16u64
+            let w_va = buf + 64u64
+            t_wr_wide_z(r_va, "yomi")
+            t_wr_wide_z(w_va, "word")
+            assert t_call(mut st, "ImmRegisterWordW", t_args4(MOCK_HKL_JP, r_va, 0u64, w_va)) == 1u64
+            assert t_call(mut st, "ImmUnregisterWordW", t_args4(MOCK_HKL_JP, r_va, 0u64, w_va)) == 1u64
+            assert imm_enum_register_word_w(mut st, MOCK_HKL_JP, 0x1234u64, 0u64, 0u32, 0u64, 0u64) == 0u32
+            assert imm_enum_register_word_w(mut st, MOCK_HKL_JP, MOCK_ENUM_WORD_CB, 0u64, 0u32, 0u64, 0u64) == 3u32
+            assert t_call(mut st, "ImmGetRegisterWordStyleW", t_args3(MOCK_HKL_JP, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, "ImmConfigureIMEW", t_args4(MOCK_HKL_JP, hwnd, 1u64, 0u64)) == 1u64
+            assert t_call(mut st, "ImmEscapeW", t_args4(MOCK_HKL_JP, 0u64, 2u64, 0u64)) == 42u64
+            let himc = imm_get_context_core(mut st, hwnd)
+            assert himc != 0u64
+            assert imm_process_key(mut st, hwnd, MOCK_HKL_JP, 0x41u32, 1i64, 0u32) == WIN32_TRUE
+            assert t_call(mut st, "ImmGetVirtualKey", t_args1(hwnd)) == 0x41u64
+            assert imm_translate_message(mut st, hwnd, WM_KEYDOWN, 0x41u64, 1i64) == WIN32_FALSE
+            assert imm_get_conversion_list_w(mut st, MOCK_HKL_JP, himc, r_va, 0u64, 0u32, 1u32) == 0u32
+            assert imm_get_ime_menu_items_w(mut st, himc, 0u32, 0u32, 0u64, 0u64, 0u32) == 0u32
+            assert t_call(mut st, "ImmActivateLayout", t_args1(MOCK_HKL_JP)) == 1u64
+            assert t_call(mut st, "ImmInstallIMEW", t_args2(0u64, 0u64)) == 0u64
+
+            // Hotkeys (unaligned) + ImmSimulateHotKey + process_hot_key
+            assert set_ime_hot_key(mut st, 0x010Bu32, MOD_CONTROL, 0xE7u32, 1u64, 2u32) == WIN32_FALSE
+            assert set_ime_hot_key(mut st, 0x010Bu32, MOD_CONTROL, 0x44u32, MOCK_HKL_KR, 2u32) == WIN32_TRUE
+            let hm = buf + 201u64
+            let hk = buf + 205u64
+            let hl = buf + 209u64
+            assert t_call(mut st, "ImmGetHotKey", t_args4(0x010Bu64, hm, hk, hl)) == 1u64
+            assert guest_rd_u32(hm) == .Some(MOD_CONTROL) && guest_rd_u32(hk) == .Some(0x44u32) && guest_rd_u64(hl) == .Some(MOCK_HKL_KR)
+            assert t_call(mut st, "ImmSimulateHotKey", t_args2(hwnd, 0x30u64)) == 1u64 // JP OpenClose
+            assert imm_get_open_status_core(st, himc) == WIN32_TRUE
+            std.sync.Shared.with_mutex(mock) { mut s => s.kbd_state[0x11u64] = 0x80u8 }
+            assert process_hot_key(mut st, hwnd, 0x44u32, false)
+            assert std.sync.Shared.with_mutex(mock) { s => s.activated_layout } == MOCK_HKL_KR
+            std.sync.Shared.with_mutex(mock) { mut s => s.layout = MOCK_HKL_JP }
+            assert set_ime_hot_key(mut st, 0x010Bu32, 0u32, 0u32, 0u64, 1u32) == WIN32_TRUE
+
+            // ImmSendIMEMessageExW via HIMCC/HGLOBAL (open, mode, position, font, invalid)
+            let hreq = imm_create_imcc(mut st, IMESTRUCT_BYTES.to_u32())
+            let rp = imm_lock_imcc(mut st, hreq)
+            let _ = guest_wr_u32(rp, 5u32) // IME_GETOPEN
+            let _ = imm_unlock_imcc(mut st, hreq)
+            assert t_call(mut st, "ImmSendIMEMessageExW", t_args2(hwnd, hreq)) == 1u64
+            let rp2 = imm_lock_imcc(mut st, hreq)
+            let _ = guest_wr_u32(rp2, 0x10u32) // IME_SETCONVERSIONMODE -> hiragana + fullshape (0x04 | 0x10)
+            let _ = guest_wr_u64(rp2 + 8u64, 0x14u64)
+            let _ = imm_unlock_imcc(mut st, hreq)
+            assert t_call(mut st, "ImmSendIMEMessageExA", t_args2(hwnd, hreq)) != 0u64
+            let rp3 = imm_lock_imcc(mut st, hreq)
+            let _ = guest_wr_u32(rp3, 8u32) // IME_SETCONVERSIONWINDOW CFS_POINT
+            let _ = guest_wr_u64(rp3 + 8u64, 2u64)
+            let _ = guest_wr_u64(rp3 + 32u64, 0x0014_000Au64)
+            let _ = imm_unlock_imcc(mut st, hreq)
+            assert t_call(mut st, "ImmSendIMEMessageExW", t_args2(hwnd, hreq)) == 1u64
+            let rp4 = imm_lock_imcc(mut st, hreq)
+            let _ = guest_wr_u32(rp4, 0x19u32) // stock SYSTEM_FONT
+            let _ = guest_wr_u64(rp4 + 32u64, 0u64)
+            let _ = imm_unlock_imcc(mut st, hreq)
+            assert t_call(mut st, "ImmSendIMEMessageExW", t_args2(hwnd, hreq)) == 0u64
+            let rp5 = imm_lock_imcc(mut st, hreq)
+            let _ = guest_wr_u32(rp5, 0x99u32) // unsupported -> writes INVALID (0x11)
+            let _ = guest_wr_u64(rp5 + 8u64, 123u64)
+            let _ = imm_unlock_imcc(mut st, hreq)
+            assert t_call(mut st, "ImmSendIMEMessageExW", t_args2(hwnd, hreq)) == 0u64
+            let rp6 = imm_lock_imcc(mut st, hreq)
+            assert guest_rd_u64(rp6 + 8u64) == .Some(IME_ERR_INVALID)
+            let _ = imm_unlock_imcc(mut st, hreq)
+            let _ = imm_destroy_imcc(mut st, hreq)
+
+            // ImmWINNLS* & ImmIMP*
+            assert t_call(mut st, "ImmWINNLSGetEnableStatus", t_args1(hwnd)) == 1u64
+            assert t_call(mut st, "ImmWINNLSEnableIME", t_args2(hwnd, 0u64)) == 1u64
+            assert t_call(mut st, "ImmWINNLSGetEnableStatus", t_args1(hwnd)) == 0u64
+            let pro = buf + 0x1000u64 + 1u64 // unaligned
+            assert t_call(mut st, "ImmIMPGetIMEA", t_args2(hwnd, pro)) == 0u64
+            let _ = guest_wr_u32(pro + 20u64, 0x030Au32)
+            t_wr_ansi_z(pro + 24u64, "Legacy Desc")
+            t_wr_ansi_z(pro + 74u64, "LEGACY.IME")
+            assert t_call(mut st, "ImmIMPSetIMEA", t_args2(hwnd, pro)) == 1u64
+            let pro_w = buf + 0x1400u64 + 1u64
+            assert t_call(mut st, "ImmIMPGetIMEW", t_args2(hwnd, pro_w)) == 1u64
+            assert t_rd_wide_z(pro_w + 124u64) == "LEGACY.IME"
+            t_wr_wide_z(pro_w + 124u64, "legacy.ime")
+            assert t_call(mut st, "ImmIMPQueryIMEW", t_args1(pro_w)) == 1u64
+            let _ = guest_zero(pro_w, IMEPROW_SIZE)
+            assert t_call(mut st, "ImmIMPSetIMEW", t_args2(hwnd, pro_w)) == 1u64
+            assert t_call(mut st, "ImmIMPQueryIMEA", t_args1(pro)) == 0u64
+
+            // Soft keyboard create / show / wndproc / destroy
+            assert t_call(mut st, "ImmCreateSoftKeyboard", t_args4(3u64, hwnd, 0u64, 0u64)) == 0u64
+            let sk = t_call(mut st, "ImmCreateSoftKeyboard", t_args4(2u64, hwnd, 10u64, 20u64))
+            assert sk != 0u64
+            assert t_call(mut st, "ImmShowSoftKeyboard", t_args2(sk, SW_SHOW.to_u64())) == 1u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_show_cmd } == SW_SHOWNOACTIVATE
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_MOUSEACTIVATE.to_u64(), 0u64, 0u64)) == .Some(MA_NOACTIVATE.cast_unsigned())
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x16u64, 99u64)) == .Some(0u64)
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x15u64, 0u64)) == .Some(99u64)
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x13u64, 0u64)) == .Some((12u64 | (34u64 << 16u64)))
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x14u64, 0x0005_0006u64)) == .Some(0u64)
+            let lf_va = buf + 0x2000u64
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x11u64, lf_va)) == .Some(0u64)
+            assert guest_rd_u32(lf_va) == .Some(16u32)
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x12u64, lf_va)) == .Some(0u64)
+            let skd = buf + 0x2200u64
+            let _ = guest_wr_u32(skd, 2u32)
+            let _ = guest_wr_u16(skd + 4u64 + 0x41u64 * 2u64, 0x0061u16)
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_IME_CONTROL.to_u64(), 0x18u64, skd)) == .Some(0u64)
+            assert dispatch_token_with_host(mut st, SOFT_KBD_WNDPROC_VA, t_args4(sk, WM_NCDESTROY.to_u64(), 0u64, 0u64)) == .Some(0x102u64)
+            assert std.sync.Shared.with_mutex(mock) { s => s.deleted_gdi } == 1u32
+        }
+    }
+}

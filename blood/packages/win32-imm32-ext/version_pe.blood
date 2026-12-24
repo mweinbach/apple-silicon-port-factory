@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/version.rs, version/pe.rs,
+// imm32/driver.rs (`provider_path`), imm32/driver/install.rs, and
+// imm32/system.rs (`probe_staged_ime`). Adapted from Wine 12.0-rc2
+// dlls/kernelbase/version.c and dlls/imm32/imm.c.
+// Copyright 1996, 1997 Marcus Meissner, 1997 David Cuthbert,
+// 1998 Patrik Stridvall, 1999 Ulrich Weigand, 2002, 2003, 2007 CodeWeavers,
+// Aric Stewart, 2004 Stefan Leichter, 2005 Paul Vriens, 2008 Michael Jung,
+// 2017 Akihiro Sagawa, and the Wine project authors.
+
+/// Pure-Blood System32 IME path validation, PE32+ `RT_VERSION` (`VS_VERSIONINFO`)
+/// extractor, and `VS_VERSIONINFO` tree query helpers for `ImmLoadLayout` and
+/// `ImmInstallIME{A,W}`.
+namespace win32_imm32_ext
+
+priv const PE_RT_VERSION: u32 = 16u32
+priv const VFT_DRV: u32 = 3u32
+priv const VFT2_DRV_INPUTMETHOD: u32 = 0x0Bu32
+
+priv struct VerNode {
+    key: str
+    value_off: u64
+    value_len_raw: u64
+    is_string: bool
+    children_off: u64
+    end_off: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct VerQueryHit {
+    off: u64
+    len_raw: u64
+    is_string: bool
+}
+
+@derive(Eq, Show)
+priv enum StagedProbe {
+    Absent
+    Valid { prod_ver_ms: u32, desc: Option<str> }
+    Invalid
+}
+
+priv fn align4_u64(v: u64) -> Option<u64> {
+    let .Some(s) = checked_add64(v, 3u64) else { return .None }
+    .Some(s & (std.u64.MAX ^ 3u64))
+}
+
+priv fn parse_ver_node(block: [u8], off: u64, limit: u64) -> Option<VerNode> {
+    let cap = std.num.min(limit, block.len())
+    let .Some(hdr_end) = checked_add64(off, 6u64) else { return .None }
+    if hdr_end > cap { return .None }
+    let w_length = std.bytes.load_u16_le(block, off).to_u64()
+    if w_length < 6u64 { return .None }
+    let w_value_len = std.bytes.load_u16_le(block, off + 2u64).to_u64()
+    let w_type = std.bytes.load_u16_le(block, off + 4u64)
+    let .Some(end_off) = checked_add64(off, w_length) else { return .None }
+    if end_off > cap || w_type > 1u16 { return .None }
+
+    let pos = off + 6u64
+    let key_bytes: Vec<u8> = Vec.new()
+    let found_nul = false
+    while pos + 2u64 <= end_off {
+        let ch = std.bytes.load_u16_le(block, pos)
+        pos += 2u64
+        if ch == 0u16 {
+            found_nul = true
+            break
+        }
+        vec_push_u16(mut key_bytes, ch)
+    }
+    if !found_nul { return .None }
+    let key = (try win32_rt_base.utf16le_to_utf8_lossy(key_bytes.view_of())).ok() ?? ""
+    let .Some(voff_aligned) = align4_u64(pos) else { return .None }
+    let is_string = w_type == 1u16
+    let value_bytes = if is_string { w_value_len * 2u64 } else { w_value_len }
+    let .Some(vend) = checked_add64(voff_aligned, value_bytes) else { return .None }
+    if value_bytes != 0u64 && vend > end_off { return .None }
+    let children_off = match align4_u64(vend) {
+        .Some(c) => std.num.min(c, end_off)
+        .None => end_off
+    }
+    let value_off = if voff_aligned >= end_off { pos - 2u64 } else { voff_aligned }
+    .Some(VerNode {
+        key: move key
+        value_off
+        value_len_raw: w_value_len
+        is_string
+        children_off
+        end_off
+    })
+}
+
+/// Find a value in a UTF-16 `VS_VERSIONINFO` block (`"\\"`,
+/// `"\\VarFileInfo\\Translation"`, `"\\StringFileInfo\\040904B0\\FileDescription"`).
+priv fn query_ver_node(block: [u8], sub: str) -> Option<VerQueryHit> {
+    let .Some(root) = parse_ver_node(block, 0u64, block.len()) else { return .None }
+    let start_idx = 0u64
+    while start_idx < sub.len() && sub.byte(start_idx) == 92u8 {
+        start_idx += 1u64
+    }
+    if start_idx == sub.len() {
+        let .Some(vend) = checked_add64(root.value_off, root.value_len_raw) else { return .None }
+        if root.value_len_raw == 0u64 || vend > root.end_off { return .None }
+        return .Some(VerQueryHit { off: root.value_off, len_raw: root.value_len_raw, is_string: false })
+    }
+    let parts: Vec<str> = Vec.new()
+    let sub_tail = sub[start_idx..sub.len()].clone()
+    let raw_parts = sub_tail.split("\\")
+    for p in move raw_parts {
+        if !p.is_empty() {
+            parts.push(move p)
+        }
+    }
+    if parts.is_empty() { return .None }
+    let cur_start = root.children_off
+    let cur_end = root.end_off
+    for depth in 0u64..parts.len() {
+        let want = parts[depth]
+        let .Some(p0) = align4_u64(cur_start) else { return .None }
+        let p = p0
+        let found: Option<VerNode> = .None
+        while p + 6u64 <= cur_end {
+            let .Some(node) = parse_ver_node(block, p, cur_end) else { break }
+            if eq_ascii_ci(node.key, want) {
+                found = .Some(move node)
+                break
+            }
+            let .Some(next) = align4_u64(node.end_off) else { break }
+            if next <= p { break }
+            p = next
+        }
+        let .Some(node) = move found else { return .None }
+        if depth + 1u64 == parts.len() {
+            return .Some(VerQueryHit { off: node.value_off, len_raw: node.value_len_raw, is_string: node.is_string })
+        }
+        cur_start = node.children_off
+        cur_end = node.end_off
+    }
+    .None
+}
+
+priv fn pe_rva_to_offset(image: [u8], sec_off: u64, sec_count: u64, rva: u32, len: u32) -> Option<u64> {
+    let rva_u64 = rva.to_u64()
+    let len_u64 = len.to_u64()
+    let img_len = image.len()
+    for i in 0u64..sec_count {
+        let s = sec_off + i * 40u64
+        let .Some(vaddr) = slice_rd_u32(image, s + 12u64) else { return .None }
+        let .Some(raw_sz) = slice_rd_u32(image, s + 16u64) else { return .None }
+        let .Some(raw_ptr) = slice_rd_u32(image, s + 20u64) else { return .None }
+        if rva_u64 < vaddr.to_u64() { continue }
+        let delta = rva_u64 - vaddr.to_u64()
+        let .Some(d_end) = checked_add64(delta, len_u64) else { continue }
+        if d_end > raw_sz.to_u64() { continue }
+        let .Some(pos) = checked_add64(raw_ptr.to_u64(), delta) else { continue }
+        let .Some(p_end) = checked_add64(pos, len_u64) else { continue }
+        if p_end <= img_len { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn rsrc_pick_entry(
+    image: [u8],
+    rsrc_root: u64,
+    rsrc_size: u64,
+    dir: u32,
+    ids: [u32],
+    fallback: bool,
+    want_subdir: bool,
+) -> Option<u32> {
+    let .Some(dir_end) = checked_add64(dir.to_u64(), 16u64) else { return .None }
+    if dir_end > rsrc_size { return .None }
+    let .Some(head_off) = checked_add64(rsrc_root, dir.to_u64()) else { return .None }
+    let .Some(n_named) = slice_rd_u16(image, head_off + 12u64) else { return .None }
+    let .Some(n_id) = slice_rd_u16(image, head_off + 14u64) else { return .None }
+    let count = n_named.to_u64() + n_id.to_u64()
+    let .Some(tbl_bytes) = checked_mul64(count, 8u64) else { return .None }
+    let .Some(tbl_end) = checked_add64(dir_end, tbl_bytes) else { return .None }
+    if tbl_end > rsrc_size { return .None }
+    let .Some(tbl_off) = checked_add64(rsrc_root, dir_end) else { return .None }
+
+    let has_res = false
+    let best_val = 0u32
+    let best_rank = ids.len() + (if fallback { 1u64 } else { 0u64 })
+    for i in 0u64..count {
+        let e = tbl_off + i * 8u64
+        let .Some(key) = slice_rd_u32(image, e) else { return .None }
+        let .Some(val) = slice_rd_u32(image, e + 4u64) else { return .None }
+        let prio = ids.len()
+        for j in 0u64..ids.len() {
+            if ids[j] == key {
+                prio = j
+                break
+            }
+        }
+        if prio < best_rank {
+            best_rank = prio
+            best_val = val
+            has_res = true
+        }
+    }
+    if !has_res { return .None }
+    let is_subdir = (best_val & 0x8000_0000u32) != 0u32
+    if is_subdir != want_subdir { return .None }
+    .Some(best_val & 0x7FFF_FFFFu32)
+}
+
+/// Validate a PE32+ x86-64 DLL header and extract its `RT_VERSION` block (`[0x0409, 0]`).
+pub fn extract_ime_version_resource(image: [u8]) -> Option<Vec<u8>> {
+    if image.len() < 64u64 { return .None }
+    if image[0u64] != 77u8 || image[1u64] != 90u8 { return .None } // "MZ"
+    let .Some(pe32) = slice_rd_u32(image, 60u64) else { return .None }
+    let pe = pe32.to_u64()
+    if pe < 64u64 { return .None }
+    let .Some(coff_end) = checked_add64(pe, 26u64) else { return .None }
+    if coff_end > image.len() { return .None }
+    // "PE\0\0" + AMD64 (0x8664)
+    if image[pe] != 80u8 || image[pe + 1u64] != 69u8 || image[pe + 2u64] != 0u8 || image[pe + 3u64] != 0u8 {
+        return .None
+    }
+    if image[pe + 4u64] != 0x64u8 || image[pe + 5u64] != 0x86u8 { return .None }
+    let .Some(sec_count_u16) = slice_rd_u16(image, pe + 6u64) else { return .None }
+    let sec_count = sec_count_u16.to_u64()
+    if sec_count == 0u64 || sec_count > 96u64 { return .None }
+    let .Some(opt_sz_u16) = slice_rd_u16(image, pe + 20u64) else { return .None }
+    let opt_sz = opt_sz_u16.to_u64()
+    let .Some(chars) = slice_rd_u16(image, pe + 22u64) else { return .None }
+    if (chars & 0x2000u16) == 0u16 { return .None } // IMAGE_FILE_DLL
+    let .Some(magic) = slice_rd_u16(image, pe + 24u64) else { return .None }
+    if magic != 0x020Bu16 { return .None } // PE32+
+    if opt_sz < 136u64 { return .None }
+    let opt_off = pe + 24u64
+    let .Some(nrva) = slice_rd_u32(image, opt_off + 108u64) else { return .None }
+    if nrva <= 2u32 { return .None }
+    let .Some(root_rva) = slice_rd_u32(image, opt_off + 128u64) else { return .None }
+    let .Some(extent) = slice_rd_u32(image, opt_off + 132u64) else { return .None }
+    if root_rva == 0u32 || checked_add32(root_rva, extent).is_none() { return .None }
+    let .Some(sec_off) = checked_add64(opt_off, opt_sz) else { return .None }
+    let .Some(sec_bytes) = checked_mul64(sec_count, 40u64) else { return .None }
+    let .Some(sec_end) = checked_add64(sec_off, sec_bytes) else { return .None }
+    if sec_end > image.len() { return .None }
+
+    let .Some(rsrc_root) = pe_rva_to_offset(image, sec_off, sec_count, root_rva, extent) else { return .None }
+    let rsrc_size = extent.to_u64()
+    let type_ids: [u32; 1] = [PE_RT_VERSION]
+    let name_ids: [u32; 1] = [1u32]
+    let lang_ids: [u32; 2] = [0x0409u32, 0u32]
+    let .Some(names_dir) = rsrc_pick_entry(image, rsrc_root, rsrc_size, 0u32, type_ids, false, true) else { return .None }
+    let .Some(langs_dir) = rsrc_pick_entry(image, rsrc_root, rsrc_size, names_dir, name_ids, true, true) else { return .None }
+    let .Some(data_dir) = rsrc_pick_entry(image, rsrc_root, rsrc_size, langs_dir, lang_ids, true, false) else { return .None }
+    let .Some(de_end) = checked_add64(data_dir.to_u64(), 16u64) else { return .None }
+    if de_end > rsrc_size { return .None }
+    let .Some(de_off) = checked_add64(rsrc_root, data_dir.to_u64()) else { return .None }
+    let .Some(d_rva) = slice_rd_u32(image, de_off) else { return .None }
+    let .Some(d_len) = slice_rd_u32(image, de_off + 4u64) else { return .None }
+    if d_len < 6u32 || checked_add32(d_rva, d_len).is_none() { return .None }
+    let .Some(d_off) = pe_rva_to_offset(image, sec_off, sec_count, d_rva, d_len) else { return .None }
+    let .Some(w_len) = slice_rd_u16(image, d_off) else { return .None }
+    let .Some(w_type) = slice_rd_u16(image, d_off + 4u64) else { return .None }
+    if w_len < 38u16 || w_len.to_u32() > d_len || w_type != 0u16 { return .None }
+    let block = vec_copy_slice(image, d_off, w_len.to_u64())
+    let expected_key = win32_rt_base.utf8_to_utf16le_z("VS_VERSION_INFO")
+    if block.len() < 6u64 + expected_key.len() { return .None }
+    for i in 0u64..expected_key.len() {
+        if block[6u64 + i] != expected_key[i] { return .None }
+    }
+    .Some(move block)
+}
+
+/// Read `dwProductVersionMS` and optional `FileDescription` from an IME driver's
+/// `VS_VERSIONINFO` block (`VFT_DRV` / `VFT2_DRV_INPUTMETHOD`).
+priv fn read_fixed_and_desc(block: [u8]) -> Option<(u32, Option<str>)> {
+    let .Some(hit) = query_ver_node(block, "\\") else { return .None }
+    if hit.is_string || hit.len_raw < 52u64 { return .None }
+    let .Some(fend) = checked_add64(hit.off, 52u64) else { return .None }
+    if fend > block.len() { return .None }
+    let file_type = std.bytes.load_u32_le(block, hit.off + 36u64)
+    let file_subtype = std.bytes.load_u32_le(block, hit.off + 40u64)
+    if file_type != VFT_DRV || file_subtype != VFT2_DRV_INPUTMETHOD { return .None }
+    let prod_ver_ms = std.bytes.load_u32_le(block, hit.off + 16u64)
+    let desc: Option<str> = .None
+    if query_ver_node(block, r"\VarFileInfo\Translation") is .Some(thit) {
+        if !thit.is_string && thit.len_raw >= 4u64 && (thit.len_raw % 4u64) == 0u64 {
+            if checked_add64(thit.off, thit.len_raw) is .Some(tend) {
+                if tend <= block.len() {
+                    let lang = std.bytes.load_u16_le(block, thit.off)
+                    let cp = std.bytes.load_u16_le(block, thit.off + 2u64)
+                    let lhex = format_hex_upper_16(lang)
+                    let chex = format_hex_upper_16(cp)
+                    let subs: [str; 3] = [
+                        "\\StringFileInfo\\${lhex}${chex}\\FileDescription"
+                        "\\StringFileInfo\\${lhex}04B0\\FileDescription"
+                        r"\StringFileInfo\040904B0\FileDescription"
+                    ]
+                    for si in 0u64..3u64 {
+                        if query_ver_node(block, subs[si]) is .Some(dhit) {
+                            if dhit.is_string && dhit.len_raw > 0u64 {
+                                if checked_mul64(dhit.len_raw, 2u64) is .Some(dblen) {
+                                    if checked_add64(dhit.off, dblen) is .Some(dend) {
+                                        if dend <= block.len() {
+                                            desc = .Some(decode_fixed_lossy(block, dhit.off, dblen, true))
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some((prod_ver_ms, move desc))
+}
+
+/// Extract the first non-zero `LANGID` from `\VarFileInfo\Translation`.
+priv fn read_first_translation_lang(block: [u8]) -> Option<u16> {
+    let .Some(hit) = query_ver_node(block, r"\VarFileInfo\Translation") else { return .None }
+    if hit.is_string || hit.len_raw < 4u64 || (hit.len_raw % 4u64) != 0u64 { return .None }
+    let .Some(end) = checked_add64(hit.off, hit.len_raw) else { return .None }
+    if end > block.len() { return .None }
+    let lang = std.bytes.load_u16_le(block, hit.off)
+    if lang == 0u16 { .None } else { .Some(lang) }
+}
+
+/// Probe a pre-staged System32 IME PE through `Imm32ExtHost.read_staged_system_file`.
+priv fn probe_staged_ime(sys_path: str) -> StagedProbe needs { Imm32ExtHost } {
+    match Imm32ExtHost.read_staged_system_file(sys_path, MAX_STAGED_PE_BYTES) {
+        .NotFound | .Unavailable => .Absent
+        .Invalid => .Invalid
+        .Ok(bytes) => {
+            let .Some(block) = extract_ime_version_resource(bytes.view_of()) else { return .Invalid }
+            match read_fixed_and_desc(block.view_of()) {
+                .Some((prod_ver_ms, desc)) => .Valid { prod_ver_ms, desc: move desc }
+                .None => .Invalid
+            }
+        }
+    }
+}
+
+/// Restrict an IME filename or path to a direct `.ime`/`.dll` child of `SYSTEM_DIR`.
+pub fn provider_path(value: str) -> Option<(str, str)> {
+    let norm = replace_slashes_to_back(value)
+    let last_slash = 0u64
+    let has_slash = false
+    for i in 0u64..norm.len() {
+        if norm.byte(i) == 92u8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let name: str = if has_slash {
+        let parent = norm[0u64..last_slash].clone()
+        if !eq_ascii_ci(parent, SYSTEM_DIR) { return .None }
+        norm[last_slash + 1u64..norm.len()].clone()
+    } else {
+        norm.clone()
+    }
+    if name.is_empty() { return .None }
+    let last_dot = 0u64
+    let has_dot = false
+    for i in 0u64..name.len() {
+        if name.byte(i) == 46u8 {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || last_dot == 0u64 { return .None }
+    let base_end = last_dot
+    let first_b = name.byte(0u64)
+    let base_last_b = name.byte(base_end - 1u64)
+    if first_b == 32u8 || first_b == 46u8 || base_last_b == 32u8 || base_last_b == 46u8 {
+        return .None
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 58u8 || b == 42u8 || b == 63u8
+            || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8
+        {
+            return .None
+        }
+    }
+    let ext = name[last_dot + 1u64..name.len()].clone()
+    if !eq_ascii_ci(ext, "ime") && !eq_ascii_ci(ext, "dll") {
+        return .None
+    }
+    if is_dos_device_leaf(name) { return .None }
+    let full = "${SYSTEM_DIR}\\${name}"
+    if win32_rt_base.utf16_code_unit_len(full) + 1u64 > 260u64 { return .None }
+    .Some((move full, move name))
+}

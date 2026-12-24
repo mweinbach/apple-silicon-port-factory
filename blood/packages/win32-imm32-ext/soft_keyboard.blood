@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/soft_keyboard.rs (adapted from
+// Wine 12.0-rc2 dlls/imm32/{imm.c,imm32.spec} and include/{imm.h,immdev.h}).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2022 Jacek Caban for CodeWeavers, 2023 Rémi Bernon for CodeWeavers, and the
+// Wine project authors.
+
+/// IME soft keyboard popup windows (`ImmCreateSoftKeyboard`,
+/// `ImmShowSoftKeyboard`, `ImmDestroySoftKeyboard`) and the synthetic
+/// `SOFT_KBD_WNDPROC_VA` window procedure (`SoftKbdT1` / `SoftKbdC1`).
+namespace win32_imm32_ext
+
+priv const SOFT_SHIFT: u8 = 0x10u8
+priv const DEFAULT_GUI_FONT: i32 = 17i32
+priv const UI_CAP_SOFTKBD: u32 = 0x0001_0000u32
+priv const IGP_UI: u32 = 16u32
+
+priv const WS_EX_TOPMOST: u32 = 0x0000_0008u32
+priv const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+priv const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+priv const WS_POPUP: u32 = 0x8000_0000u32
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_BORDER: u32 = 0x0080_0000u32
+
+priv const SW_SHOWNOACTIVATE: i32 = 4i32
+priv const SW_SHOW: i32 = 5i32
+priv const SWP_NOSIZE: u32 = 0x0001u32
+priv const SWP_NOZORDER: u32 = 0x0004u32
+priv const SWP_NOACTIVATE: u32 = 0x0010u32
+priv const MA_NOACTIVATE: i64 = 3i64
+
+@derive(Eq, Show)
+priv struct SoftKeyboard {
+    owner: u64
+    pages: u64
+    page: u64
+    subtype: i64
+    font: Vec<u8>
+    hfont: u64
+    labels: Vec<u16>
+    buttons: Vec<(u64, u8)>
+}
+
+priv fn soft_row_keys(row: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    match row {
+        0u64 => {
+            let arr = [0xC0u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 48u8, 0xBDu8, 0xBBu8, 8u8]
+            for i in 0u64..14u64 { out.push(arr[i]) }
+        }
+        1u64 => {
+            let arr = [9u8, 81u8, 87u8, 69u8, 82u8, 84u8, 89u8, 85u8, 73u8, 79u8, 80u8, 0xDBu8, 0xDDu8, 0xDCu8]
+            for i in 0u64..14u64 { out.push(arr[i]) }
+        }
+        2u64 => {
+            let arr = [65u8, 83u8, 68u8, 70u8, 71u8, 72u8, 74u8, 75u8, 76u8, 0xBAu8, 0xDEu8, 13u8]
+            for i in 0u64..12u64 { out.push(arr[i]) }
+        }
+        _ => {
+            let arr = [SOFT_SHIFT, 90u8, 88u8, 67u8, 86u8, 66u8, 78u8, 77u8, 0xBCu8, 0xBEu8, 0xBFu8, 0x20u8]
+            for i in 0u64..12u64 { out.push(arr[i]) }
+        }
+    }
+    move out
+}
+
+priv fn clone_buttons(src: [(u64, u8)]) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = Vec.new()
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn default_soft_logfont() -> Vec<u8> needs { Imm32ExtHost } {
+    if Imm32ExtHost.get_stock_logfont_w(DEFAULT_GUI_FONT) is .Some(font) {
+        if font.len() == LOGFONTW_SIZE { return move font }
+    }
+    vec_zeros(LOGFONTW_SIZE)
+}
+
+priv fn label_scalar_text(code: u16) -> str {
+    let cp = code.to_u32()
+    if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.new()
+    push_scalar_utf8(mut buf, cp)
+    (try std.text.from_utf8(buf)).ok() ?? ""
+}
+
+priv fn refresh_soft_keyboard(
+    buttons: [(u64, u8)],
+    labels: [u16],
+    pages: u64,
+    page: u64,
+) needs { Imm32ExtHost } {
+    let base = page * 256u64
+    for i in 0u64..buttons.len() {
+        let (child, key) = buttons[i]
+        let text = match key {
+            8u8 => "⌫"
+            9u8 => "Tab"
+            13u8 => "↵"
+            SOFT_SHIFT => if page == 1u64 { "⇧" } else { "Shift" }
+            32u8 => "Space"
+            _ => {
+                let idx = base + key.to_u64()
+                let unit = if idx < labels.len() { labels[idx] } else { 0u16 }
+                label_scalar_text(unit)
+            }
+        }
+        let enabled = !text.is_empty() && (key != SOFT_SHIFT || pages == 2u64)
+        Imm32ExtHost.set_window_text_w(child, text)
+        Imm32ExtHost.enable_window(child, enabled)
+    }
+}
+
+priv fn soft_kbd_control(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    cmd: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    match cmd {
+        0x11u64 => {
+            let addr = lp.cast_unsigned()
+            if !is_accessible(addr, LOGFONTW_SIZE, true) { return 1i64 }
+            let font_opt: Option<Vec<u8>> = if st.soft_keyboards.get_view(hwnd) is .Some(b) {
+                .Some(vec_copy_slice(b.font.view_of(), 0u64, LOGFONTW_SIZE))
+            } else {
+                .None
+            }
+            let .Some(font) = font_opt else { return 1i64 }
+            if guest_write_slice(addr, font.view_of()) { 0i64 } else { 1i64 }
+        }
+        0x12u64 => {
+            let addr = lp.cast_unsigned()
+            if !is_accessible(addr, LOGFONTW_SIZE, false) { return 1i64 }
+            let .Some(font) = guest_read_vec(addr, LOGFONTW_SIZE) else { return 1i64 }
+            let new_hfont = Imm32ExtHost.create_font_indirect_w(font.view_of())
+            if new_hfont == 0u64 { return 1i64 }
+            let .Some(board) = st.soft_keyboards.remove(hwnd) else {
+                Imm32ExtHost.delete_gdi_object(new_hfont)
+                return 1i64
+            }
+            let old_hfont = board.hfont
+            let buttons = clone_buttons(board.buttons.view_of())
+            board.font = move font
+            board.hfont = new_hfont
+            st.soft_keyboards.insert(hwnd, move board)
+            for i in 0u64..buttons.len() {
+                let (child, _k) = buttons[i]
+                let _ = Imm32ExtHost.send_message_w(child, WM_SETFONT, new_hfont, 1i64)
+            }
+            if old_hfont != 0u64 {
+                Imm32ExtHost.delete_gdi_object(old_hfont)
+            }
+            0i64
+        }
+        0x13u64 => {
+            let .Some((left, top, _right, _bottom)) = Imm32ExtHost.get_window_rect(hwnd) else {
+                return -1i64
+            }
+            let packed = (left.cast_unsigned() & 0xFFFFu32) | ((top.cast_unsigned() & 0xFFFFu32) << 16u32)
+            packed.to_u64().cast_signed()
+        }
+        0x14u64 => {
+            let x = i16_from_low(lp)
+            let y = i16_from_low(lp >> 16i64)
+            let ok = Imm32ExtHost.set_window_pos(hwnd, x, y, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)
+            if ok { 0i64 } else { 1i64 }
+        }
+        0x15u64 | 0x16u64 => {
+            let .Some(board) = st.soft_keyboards.remove(hwnd) else { return -1i64 }
+            let old = board.subtype
+            if cmd == 0x16u64 { board.subtype = lp }
+            st.soft_keyboards.insert(hwnd, move board)
+            old
+        }
+        0x18u64 => {
+            let addr = lp.cast_unsigned()
+            if !is_accessible(addr, 4u64, false) { return 1i64 }
+            let .Some(n32) = guest_rd_u32(addr) else { return 1i64 }
+            let n = n32.to_u64()
+            if n < 1u64 || n > 2u64 { return 1i64 }
+            let total = 4u64 + 512u64 * n
+            if !is_accessible(addr, total, false) { return 1i64 }
+            let .Some(raw) = guest_read_vec(addr, total) else { return 1i64 }
+            let .Some(board) = st.soft_keyboards.remove(hwnd) else { return 1i64 }
+            if n != board.pages {
+                st.soft_keyboards.insert(hwnd, move board)
+                return 1i64
+            }
+            for i in 0u64..(256u64 * n) {
+                board.labels[i] = slice_rd_u16(raw.view_of(), 4u64 + i * 2u64) ?? 0u16
+            }
+            board.page = 0u64
+            let buttons = clone_buttons(board.buttons.view_of())
+            let labels = clone_u16_vec(board.labels.view_of())
+            let pages = board.pages
+            st.soft_keyboards.insert(hwnd, move board)
+            refresh_soft_keyboard(buttons.view_of(), labels.view_of(), pages, 0u64)
+            0i64
+        }
+        _ => Imm32ExtHost.def_window_proc_w(hwnd, WM_IME_CONTROL, cmd, lp)
+    }
+}
+
+priv fn soft_kbd_command(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    wp: u64,
+    lp: i64,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if wp > 255u64 || lp == 0i64 { return }
+    let key = wp.to_u8()
+    let child_hwnd = lp.cast_unsigned()
+    let .Some(board) = st.soft_keyboards.remove(hwnd) else { return }
+    let has_btn = for i in 0u64..board.buttons.len() {
+        let (bh, bk) = board.buttons[i]
+        if bh == child_hwnd && bk == key {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_btn {
+        st.soft_keyboards.insert(hwnd, move board)
+        return
+    }
+    if key == SOFT_SHIFT && board.pages == 2u64 {
+        board.page = board.page ^ 1u64
+    }
+    let owner = board.owner
+    let pages = board.pages
+    let page = board.page
+    let unit = board.labels[page * 256u64 + key.to_u64()]
+    if key == SOFT_SHIFT {
+        let buttons = clone_buttons(board.buttons.view_of())
+        let labels = clone_u16_vec(board.labels.view_of())
+        st.soft_keyboards.insert(hwnd, move board)
+        refresh_soft_keyboard(buttons.view_of(), labels.view_of(), pages, page)
+        return
+    }
+    st.soft_keyboards.insert(hwnd, move board)
+    let is_special = key == 8u8 || key == 9u8 || key == 13u8 || key == 32u8
+    if !is_special && unit == 0u16 { return }
+    let focus = Imm32ExtHost.get_focus()
+    let target = if focus != 0u64 && focus != hwnd && !Imm32ExtHost.is_child_of(focus, hwnd) {
+        focus
+    } else {
+        owner
+    }
+    let cur_tid = current_tid_u32()
+    let valid_target = if Imm32ExtHost.window_info(target) is .Some(info) {
+        info.tid == cur_tid
+    } else {
+        false
+    }
+    if !valid_target { return }
+    if Imm32ExtHost.soft_key_blocked() { return }
+    let scan = Imm32ExtHost.map_virtual_key_w(wp.to_u32(), 0u32)
+    let bits = 1i64 | ((scan & 255u32).to_u64() << 16u64).cast_signed()
+    if page == 1u64 {
+        Imm32ExtHost.post_input_key(target, WM_KEYDOWN, SOFT_SHIFT.to_u64(), 0x002A_0001i64)
+    }
+    Imm32ExtHost.post_input_key(target, WM_KEYDOWN, wp, bits)
+    Imm32ExtHost.post_input_key(target, WM_KEYUP, wp, bits | 0xC000_0000i64)
+    if page == 1u64 {
+        Imm32ExtHost.post_input_key(target, WM_KEYUP, SOFT_SHIFT.to_u64(), 0xC02A_0001i64)
+    }
+}
+
+/// Synthetic `WndProc` dispatched at `SOFT_KBD_WNDPROC_VA`.
+pub fn soft_keyboard_wndproc(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE
+        WM_IME_CONTROL => soft_kbd_control(mut st, hwnd, wp, lp)
+        WM_COMMAND => {
+            soft_kbd_command(mut st, hwnd, wp, lp)
+            0i64
+        }
+        WM_NCDESTROY => {
+            if st.soft_keyboards.remove(hwnd) is .Some(board) {
+                if board.hfont != 0u64 {
+                    Imm32ExtHost.delete_gdi_object(board.hfont)
+                }
+                if Imm32ExtHost.is_window(board.owner) {
+                    let _ = Imm32ExtHost.send_message_w(board.owner, WM_IME_NOTIFY, 0x11u64, 0i64)
+                }
+            }
+            Imm32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        _ => Imm32ExtHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+}
+
+priv fn soft_kbd_valid(st: Imm32ExtState, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let cur_tid = current_tid_u32()
+    let owned = if Imm32ExtHost.window_info(hwnd) is .Some(info) {
+        info.tid == cur_tid
+    } else {
+        false
+    }
+    if owned && st.soft_keyboards.contains(hwnd) {
+        return true
+    }
+    set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+    false
+}
+
+/// `ImmCreateSoftKeyboard`: create a `SoftKbdT1` (`1`) or `SoftKbdC1` (`2`) window.
+pub fn imm_create_soft_keyboard(
+    mut st: Imm32ExtState,
+    kind: u32,
+    owner: u64,
+    x: i32,
+    y: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if kind != 1u32 && kind != 2u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cur_tid = current_tid_u32()
+    if owner != 0u64 {
+        let ok_owner = if Imm32ExtHost.window_info(owner) is .Some(info) {
+            info.tid == cur_tid
+        } else {
+            false
+        }
+        if !ok_owner {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return 0u64
+        }
+    }
+    let layout = Imm32ExtHost.get_keyboard_layout()
+    if (imm_get_property(mut st, layout, IGP_UI) & UI_CAP_SOFTKBD) == 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let pages = kind.to_u64()
+    let class_name = if pages == 1u64 { "SoftKbdT1" } else { "SoftKbdC1" }
+    let atom = Imm32ExtHost.ensure_soft_kbd_class(class_name, SOFT_KBD_WNDPROC_VA)
+    if atom == 0u16 { return 0u64 }
+    let dpi = std.num.clamp(Imm32ExtHost.get_dpi_for_system(), 72u32, 480u32).cast_signed()
+    let unit = dpi / 3i32
+    let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+    let style = WS_POPUP | WS_BORDER
+    let hwnd = Imm32ExtHost.create_window_ex_w(
+        ex_style,
+        class_name,
+        atom,
+        style,
+        x,
+        y,
+        14i32 * unit + 8i32,
+        4i32 * unit + 8i32,
+        owner,
+        0u64,
+    )
+    if hwnd == 0u64 { return 0u64 }
+    let font = default_soft_logfont()
+    let labels: Vec<u16> = Vec.with_capacity(512u64)
+    for _i in 0u64..512u64 { labels.push(0u16) }
+    let buttons: Vec<(u64, u8)> = Vec.new()
+    for row in 0u64..4u64 {
+        let keys = soft_row_keys(row)
+        let width = (14i32 * unit) / keys.len().to_i32()
+        for col in 0u64..keys.len() {
+            let key = keys[col]
+            let child = Imm32ExtHost.create_window_ex_w(
+                0u32,
+                "Button",
+                0u16,
+                WS_CHILD | WS_VISIBLE,
+                3i32 + col.to_i32() * width,
+                3i32 + row.to_i32() * unit,
+                width - 1i32,
+                unit - 1i32,
+                hwnd,
+                key.to_u64(),
+            )
+            if child == 0u64 {
+                let _ = Imm32ExtHost.destroy_window(hwnd)
+                return 0u64
+            }
+            buttons.push((child, key))
+        }
+    }
+    let btn_copy = clone_buttons(buttons.view_of())
+    let lbl_copy = clone_u16_vec(labels.view_of())
+    st.soft_keyboards.insert(hwnd, SoftKeyboard {
+        owner
+        pages
+        page: 0u64
+        subtype: 0i64
+        font: move font
+        hfont: 0u64
+        labels: move labels
+        buttons: move buttons
+    })
+    refresh_soft_keyboard(btn_copy.view_of(), lbl_copy.view_of(), pages, 0u64)
+    hwnd
+}
+
+/// `ImmShowSoftKeyboard`: show/hide a soft keyboard (mapping `SW_SHOW` -> `SW_SHOWNOACTIVATE`).
+pub fn imm_show_soft_keyboard(
+    st: Imm32ExtState,
+    hwnd: u64,
+    show: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !soft_kbd_valid(st, hwnd) { return WIN32_FALSE }
+    let how = if show == SW_SHOW { SW_SHOWNOACTIVATE } else { show }
+    if Imm32ExtHost.show_window(hwnd, how) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmDestroySoftKeyboard`: destroy a tracked soft keyboard owned by this thread.
+pub fn imm_destroy_soft_keyboard(
+    st: Imm32ExtState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !soft_kbd_valid(st, hwnd) { return WIN32_FALSE }
+    if Imm32ExtHost.destroy_window(hwnd) { WIN32_TRUE } else { WIN32_FALSE }
+}

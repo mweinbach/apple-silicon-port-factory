@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/client115.rs (retail Win10 x64
+// imm32.dll CLIENTIMC/IMEDPI ABI contracts; Wine 12.0-rc2 dlls/imm32/imm32.spec).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Win64 `CLIENTIMC` (`0x58` bytes) and `IMEDPI` (`0xE0` bytes) cache and
+/// lock/unlock exports (`ImmLockClientImc`, `ImmUnlockClientImc`,
+/// `ImmLockImeDpi`, `ImmUnlockImeDpi`) with deferred teardown while locked.
+namespace win32_imm32_ext
+
+// Retail Win64 CLIENTIMC layout (88 bytes = 0x58).
+pub const CLIENTIMC_SIZE: u64 = 0x58u64
+pub const CLIENTIMC_OFF_HINPUT: u64 = 0x00u64
+pub const CLIENTIMC_OFF_CLOCKOBJ: u64 = 0x08u64
+pub const CLIENTIMC_OFF_FLAGS: u64 = 0x0Cu64
+pub const CLIENTIMC_OFF_COMPAT: u64 = 0x10u64
+pub const CLIENTIMC_OFF_CS: u64 = 0x18u64
+pub const CLIENTIMC_OFF_CODEPAGE: u64 = 0x40u64
+pub const CLIENTIMC_OFF_HKL: u64 = 0x48u64
+pub const CLIENTIMC_OFF_FCTFIME: u64 = 0x50u64
+
+pub const CLIENTIMC_WIDE: u32 = 0x0001u32
+pub const CLIENTIMC_DESTROY: u32 = 0x0040u32
+pub const CLIENTIMC_LOCKED: u32 = 0x0100u32
+
+// Retail Win64 IMEDPI layout (224 bytes = 0xE0).
+pub const IMEDPI_SIZE: u64 = 0xE0u64
+pub const IMEDPI_OFF_PNEXT: u64 = 0x00u64
+pub const IMEDPI_OFF_HINST: u64 = 0x08u64
+pub const IMEDPI_OFF_HKL: u64 = 0x10u64
+pub const IMEDPI_OFF_IMEINFO: u64 = 0x18u64
+pub const IMEDPI_OFF_CODEPAGE: u64 = 0x34u64
+pub const IMEDPI_OFF_UICLASS: u64 = 0x38u64
+pub const IMEDPI_OFF_CLOCKOBJ: u64 = 0x58u64
+pub const IMEDPI_OFF_FLAGS: u64 = 0x5Cu64
+pub const IMEDPI_OFF_ENTRIES: u64 = 0x60u64
+
+pub const IMEDPI_FLAG_UNLOADED: u32 = 0x0001u32
+pub const IMEDPI_FLAG_LOCKED: u32 = 0x0002u32
+
+@derive(Copy, Eq, Show)
+priv struct ClientImcSlot {
+    ptr: u64
+    caller_locks: u32
+    base_owned: bool
+    deferred_backing: Option<InputBackingHandle>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ImeDpiSlot {
+    ptr: u64
+    hkl: u64
+    module: u64
+    provider_id: u64
+    lock_count: u32
+    unloaded: bool
+    flags: u32
+    end_unload: bool
+}
+
+priv fn free_client_imc(
+    mut st: Imm32ExtState,
+    ptr: u64,
+    deferred: Option<InputBackingHandle>,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let saved = get_last_error()
+    if (try win32_rt_base.CritSec.from_addr(ptr + CLIENTIMC_OFF_CS)) is .Ok(cs) {
+        let _ = (try cs.delete()).is_ok()
+    }
+    heap_free_raw(mut st, ptr)
+    if deferred is .Some(b) {
+        input_backing_release(mut st, b)
+    }
+    set_last_error(saved)
+}
+
+/// Synchronize `CLIENTIMC` lifecycle when `himc` is destroyed.
+priv fn on_context_destroy(
+    mut st: Imm32ExtState,
+    himc: u64,
+    backing: InputBackingHandle,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ptr) = st.client_imc_by_himc.remove(himc) else { return }
+    let .Some(slot) = st.client_imc_by_ptr.remove(ptr) else { return }
+    slot.base_owned = false
+    let cur_flags = guest_rd_u32(ptr + CLIENTIMC_OFF_FLAGS) ?? 0u32
+    let _ = guest_wr_u32(ptr + CLIENTIMC_OFF_FLAGS, cur_flags | CLIENTIMC_DESTROY)
+    if slot.caller_locks > 0u32 {
+        input_backing_retain(mut st, backing)
+        slot.deferred_backing = .Some(backing)
+        let _ = (try port_guest_mem.atomic_store_u32(ptr + CLIENTIMC_OFF_CLOCKOBJ, slot.caller_locks, .Release)).is_ok()
+        st.client_imc_by_ptr.insert(ptr, slot)
+    } else {
+        let _ = (try port_guest_mem.atomic_store_u32(ptr + CLIENTIMC_OFF_CLOCKOBJ, 0u32, .Release)).is_ok()
+        free_client_imc(mut st, ptr, .None)
+    }
+}
+
+priv fn ctx_selection_is_wide(st: Imm32ExtState, hkl_opt: Option<u64>) -> bool {
+    let .Some(phkl) = hkl_opt else { return true }
+    if st.providers.get_view(phkl) is .Some(prov) {
+        return (prov.info[1u64] & IME_PROP_UNICODE) != 0u32
+    }
+    true
+}
+
+/// `ImmLockClientImc(hIMC)`.
+pub fn imm_lock_client_imc(
+    mut st: Imm32ExtState,
+    himc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.destroyed || himc == 0u64 { return 0u64 }
+    let .Some(b1) = lookup_ctx_backing(st, himc, false) else { return 0u64 }
+    let h_input = b1.local_handle
+    let (hkl1, owner1) = if st.contexts.get_view(himc) is .Some(c) {
+        (c.selection.layout, c.owner)
+    } else {
+        return 0u64
+    }
+
+    let saved = get_last_error()
+    let code_page = get_keyboard_layout_cp(low_u16(hkl1))
+    let cur_tid = current_tid_u32()
+    let ctf_started: i32 = if owner1 == cur_tid && ctf_imm_is_cicero_started_in_thread(st) != WIN32_FALSE {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+    set_last_error(saved)
+
+    let .Some(b2) = lookup_ctx_backing(st, himc, false) else { return 0u64 }
+    let live_input = b2.local_handle
+    if live_input == 0u64 || live_input != h_input { return 0u64 }
+    let (live_hkl, ime_hkl_opt) = if st.contexts.get_view(himc) is .Some(c) {
+        (c.selection.layout, c.selection.ime_hkl)
+    } else {
+        return 0u64
+    }
+    let live_wide = ctx_selection_is_wide(st, ime_hkl_opt)
+
+    if st.client_imc_by_himc.get_cloned(himc) is .Some(existing_ptr) {
+        let .Some(slot) = st.client_imc_by_ptr.remove(existing_ptr) else { return 0u64 }
+        if !slot.base_owned {
+            st.client_imc_by_ptr.insert(existing_ptr, slot)
+            return 0u64
+        }
+        let .Some(next_locks) = checked_add32(slot.caller_locks, 1u32) else {
+            st.client_imc_by_ptr.insert(existing_ptr, slot)
+            return 0u64
+        }
+        let cur_flags = guest_rd_u32(existing_ptr + CLIENTIMC_OFF_FLAGS) ?? 0u32
+        if (cur_flags & CLIENTIMC_DESTROY) != 0u32 {
+            st.client_imc_by_ptr.insert(existing_ptr, slot)
+            return 0u64
+        }
+        slot.caller_locks = next_locks
+        let _ = guest_wr_u64(existing_ptr + CLIENTIMC_OFF_HINPUT, live_input)
+        let _ = guest_wr_u64(existing_ptr + CLIENTIMC_OFF_HKL, live_hkl)
+        if live_wide {
+            let _ = guest_wr_u32(existing_ptr + CLIENTIMC_OFF_FLAGS, cur_flags | CLIENTIMC_WIDE)
+            let _ = guest_wr_u32(existing_ptr + CLIENTIMC_OFF_CODEPAGE, 0u32)
+        } else {
+            let _ = guest_wr_u32(existing_ptr + CLIENTIMC_OFF_FLAGS, cur_flags & (std.u32.MAX ^ CLIENTIMC_WIDE))
+            let _ = guest_wr_u32(existing_ptr + CLIENTIMC_OFF_CODEPAGE, code_page)
+        }
+        if owner1 == cur_tid {
+            let _ = guest_wr_i32(existing_ptr + CLIENTIMC_OFF_FCTFIME, ctf_started)
+        }
+        let count_i32: u32 = if next_locks >= std.i32.MAX.cast_unsigned() {
+            std.i32.MAX.cast_unsigned()
+        } else {
+            1u32 + next_locks
+        }
+        let _ = (try port_guest_mem.atomic_store_u32(existing_ptr + CLIENTIMC_OFF_CLOCKOBJ, count_i32, .Release)).is_ok()
+        st.client_imc_by_ptr.insert(existing_ptr, slot)
+        return existing_ptr
+    }
+
+    let err_before = get_last_error()
+    let .Some(ptr) = heap_alloc_zero(mut st, CLIENTIMC_SIZE) else {
+        set_last_error(err_before)
+        return 0u64
+    }
+    let _ = (try win32_rt_base.CritSec.init(ptr + CLIENTIMC_OFF_CS, 0u32)).is_ok()
+    let _ = guest_wr_u64(ptr + CLIENTIMC_OFF_HINPUT, live_input)
+    let _ = (try port_guest_mem.atomic_store_u32(ptr + CLIENTIMC_OFF_CLOCKOBJ, 2u32, .Release)).is_ok()
+    let flags = CLIENTIMC_LOCKED | (if live_wide { CLIENTIMC_WIDE } else { 0u32 })
+    let _ = guest_wr_u32(ptr + CLIENTIMC_OFF_FLAGS, flags)
+    let _ = guest_wr_u32(ptr + CLIENTIMC_OFF_COMPAT, 0u32)
+    let _ = guest_wr_u32(ptr + CLIENTIMC_OFF_CODEPAGE, if live_wide { 0u32 } else { code_page })
+    let _ = guest_wr_u64(ptr + CLIENTIMC_OFF_HKL, live_hkl)
+    let _ = guest_wr_i32(ptr + CLIENTIMC_OFF_FCTFIME, ctf_started)
+    set_last_error(err_before)
+
+    st.client_imc_by_himc.insert(himc, ptr)
+    st.client_imc_by_ptr.insert(ptr, ClientImcSlot {
+        ptr
+        caller_locks: 1u32
+        base_owned: true
+        deferred_backing: .None
+    })
+    ptr
+}
+
+/// `ImmUnlockClientImc(pClientImc)`.
+pub fn imm_unlock_client_imc(
+    mut st: Imm32ExtState,
+    client_imc: u64,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if client_imc == 0u64 { return }
+    let .Some(slot) = st.client_imc_by_ptr.remove(client_imc) else { return }
+    if slot.caller_locks == 0u32 {
+        st.client_imc_by_ptr.insert(client_imc, slot)
+        return
+    }
+    slot.caller_locks -= 1u32
+    let base_ref: u32 = if slot.base_owned { 1u32 } else { 0u32 }
+    let new_count = base_ref + slot.caller_locks
+    let _ = (try port_guest_mem.atomic_store_u32(slot.ptr + CLIENTIMC_OFF_CLOCKOBJ, new_count, .Release)).is_ok()
+    if new_count == 0u32 && !slot.base_owned {
+        free_client_imc(mut st, slot.ptr, slot.deferred_backing)
+    } else {
+        st.client_imc_by_ptr.insert(client_imc, slot)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IMEDPI` (`ImmLockImeDpi` / `ImmUnlockImeDpi`)
+// ---------------------------------------------------------------------------
+
+priv fn relink_ime_dpi_chain(st: Imm32ExtState) needs { port_guest_mem.GuestMemSys } {
+    let n = st.ime_dpi_order.len()
+    for i in 0u64..n {
+        let node = st.ime_dpi_order[i]
+        let next = if i + 1u64 < n { st.ime_dpi_order[i + 1u64] } else { 0u64 }
+        let _ = guest_wr_u64(node + IMEDPI_OFF_PNEXT, next)
+    }
+}
+
+priv fn unlink_ime_dpi(
+    mut st: Imm32ExtState,
+    addr: u64,
+) -> Option<ImeDpiSlot> needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = st.ime_dpi_by_ptr.remove(addr) else { return .None }
+    if st.ime_dpi_by_hkl.get_cloned(slot.hkl) == .Some(addr) {
+        let _ = st.ime_dpi_by_hkl.remove(slot.hkl)
+    }
+    let next_order: Vec<u64> = Vec.new()
+    for a in st.ime_dpi_order.view_of() {
+        if a != addr { next_order.push(a) }
+    }
+    st.ime_dpi_order = move next_order
+    let _ = guest_wr_u64(addr + IMEDPI_OFF_PNEXT, 0u64)
+    relink_ime_dpi_chain(st)
+    .Some(slot)
+}
+
+priv fn free_ime_dpi(mut st: Imm32ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    let saved = get_last_error()
+    heap_free_raw(mut st, ptr)
+    set_last_error(saved)
+}
+
+priv fn is_provider_pinned_by_dpi(st: Imm32ExtState, provider_id: u64) -> bool {
+    for slot in st.ime_dpi_by_ptr.values_view() {
+        if slot.provider_id == provider_id && slot.lock_count > 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Lock or allocate the `IMEDPI` (`0xE0` B) node for a loaded `ImeProvider`.
+priv fn lock_dpi_for_provider(
+    mut st: Imm32ExtState,
+    hkl: u64,
+    prov: ImeProvider,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let saved = get_last_error()
+    let code_page = get_keyboard_layout_cp(low_u16(hkl))
+    set_last_error(saved)
+    let end_unload = (prov.info[1u64] & IME_PROP_END_UNLOAD) != 0u32
+    let replaced = 0u64
+
+    if st.ime_dpi_by_hkl.get_cloned(hkl) is .Some(existing) {
+        let same_mod = if st.ime_dpi_by_ptr.get_cloned(existing) is .Some(s) {
+            s.module == prov.module
+        } else {
+            false
+        }
+        if same_mod {
+            let .Some(slot) = st.ime_dpi_by_ptr.remove(existing) else { return 0u64 }
+            let live_flags = guest_rd_u32(existing + IMEDPI_OFF_FLAGS) ?? 0u32
+            if slot.unloaded || (live_flags & IMEDPI_FLAG_UNLOADED) != 0u32 {
+                st.ime_dpi_by_ptr.insert(existing, slot)
+                return 0u64
+            }
+            let .Some(next) = checked_add32(slot.lock_count, 1u32) else {
+                st.ime_dpi_by_ptr.insert(existing, slot)
+                return 0u64
+            }
+            slot.lock_count = next
+            slot.provider_id = prov.id
+            let _ = guest_wr_u32(existing + IMEDPI_OFF_CLOCKOBJ, next)
+            st.ime_dpi_by_ptr.insert(existing, slot)
+            return existing
+        }
+        let can_replace = if st.ime_dpi_by_ptr.get_cloned(existing) is .Some(s) {
+            s.lock_count == 0u32
+        } else {
+            false
+        }
+        if !can_replace { return 0u64 }
+        if unlink_ime_dpi(mut st, existing) is .Some(old) {
+            replaced = old.ptr
+        }
+    }
+
+    let .Some(ptr) = heap_alloc_zero(mut st, IMEDPI_SIZE) else {
+        if replaced != 0u64 { free_ime_dpi(mut st, replaced) }
+        return 0u64
+    }
+    let _ = guest_wr_u64(ptr + IMEDPI_OFF_PNEXT, 0u64)
+    let _ = guest_wr_u64(ptr + IMEDPI_OFF_HINST, prov.module)
+    let _ = guest_wr_u64(ptr + IMEDPI_OFF_HKL, hkl)
+    for i in 0u64..7u64 {
+        let _ = guest_wr_u32(ptr + IMEDPI_OFF_IMEINFO + i * 4u64, prov.info[i])
+    }
+    let _ = guest_wr_u32(ptr + IMEDPI_OFF_CODEPAGE, code_page)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u16(ptr + IMEDPI_OFF_UICLASS + i * 2u64, prov.ui_class[i])
+    }
+    let _ = guest_wr_u32(ptr + IMEDPI_OFF_CLOCKOBJ, 1u32)
+    let _ = guest_wr_u32(ptr + IMEDPI_OFF_FLAGS, 0u32)
+    let dpi_order = provider_dpi_entries(prov)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u64(ptr + IMEDPI_OFF_ENTRIES + i * 8u64, dpi_order[i])
+    }
+    st.ime_dpi_by_hkl.insert(hkl, ptr)
+    st.ime_dpi_by_ptr.insert(ptr, ImeDpiSlot {
+        ptr
+        hkl
+        module: prov.module
+        provider_id: prov.id
+        lock_count: 1u32
+        unloaded: false
+        flags: 0u32
+        end_unload
+    })
+    let new_order: Vec<u64> = [ptr]
+    for a in st.ime_dpi_order.view_of() {
+        new_order.push(a)
+    }
+    st.ime_dpi_order = move new_order
+    relink_ime_dpi_chain(st)
+    if replaced != 0u64 { free_ime_dpi(mut st, replaced) }
+    ptr
+}
+
+/// Retire the `IMEDPI` descriptor when `ImmFreeLayout` unloads `hkl`.
+priv fn on_layout_unloaded(
+    mut st: Imm32ExtState,
+    hkl: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = st.ime_dpi_by_hkl.get_cloned(hkl) else { return }
+    let locked = if st.ime_dpi_by_ptr.get_cloned(addr) is .Some(s) { s.lock_count > 0u32 } else { false }
+    if locked {
+        if st.ime_dpi_by_ptr.remove(addr) is .Some(slot) {
+            let s = slot
+            s.unloaded = true
+            s.flags = s.flags | IMEDPI_FLAG_UNLOADED
+            let cur = guest_rd_u32(addr + IMEDPI_OFF_FLAGS) ?? 0u32
+            let _ = guest_wr_u32(addr + IMEDPI_OFF_FLAGS, cur | IMEDPI_FLAG_UNLOADED)
+            st.ime_dpi_by_ptr.insert(addr, s)
+        }
+        let _ = st.ime_dpi_by_hkl.remove(hkl)
+    } else if unlink_ime_dpi(mut st, addr) is .Some(old) {
+        free_ime_dpi(mut st, old.ptr)
+    }
+}
+
+/// `ImmLockImeDpi(hKL)`.
+pub fn imm_lock_ime_dpi(
+    mut st: Imm32ExtState,
+    hkl: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if hkl == 0u64 || is_legacy_disabled(st) { return 0u64 }
+    let .Some((norm, prov)) = loaded_provider(st, hkl) else { return 0u64 }
+    lock_dpi_for_provider(mut st, norm, prov)
+}
+
+/// `ImmUnlockImeDpi(pImeDpi)`.
+pub fn imm_unlock_ime_dpi(
+    mut st: Imm32ExtState,
+    ime_dpi: u64,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if ime_dpi == 0u64 { return }
+    let .Some(slot) = st.ime_dpi_by_ptr.remove(ime_dpi) else { return }
+    if slot.lock_count == 0u32 {
+        st.ime_dpi_by_ptr.insert(ime_dpi, slot)
+        return
+    }
+    slot.lock_count -= 1u32
+    let _ = guest_wr_u32(slot.ptr + IMEDPI_OFF_CLOCKOBJ, slot.lock_count)
+    if slot.lock_count == 0u32 {
+        let raw_flags = guest_rd_u32(slot.ptr + IMEDPI_OFF_FLAGS) ?? 0u32
+        let live_flags = slot.flags | raw_flags
+        let should_unload = slot.unloaded
+            || (live_flags & IMEDPI_FLAG_UNLOADED) != 0u32
+            || ((live_flags & IMEDPI_FLAG_LOCKED) != 0u32 && slot.end_unload)
+        if should_unload {
+            let hkl = slot.hkl
+            let already = slot.unloaded
+            st.ime_dpi_by_ptr.insert(ime_dpi, slot)
+            let _ = unlink_ime_dpi(mut st, ime_dpi)
+            if !already {
+                let saved = get_last_error()
+                let _ = imm_free_layout(mut st, hkl)
+                set_last_error(saved)
+            }
+            free_ime_dpi(mut st, ime_dpi)
+            return
+        }
+    }
+    st.ime_dpi_by_ptr.insert(ime_dpi, slot)
+}

@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/{compat314,client469,retail}.rs
+// (retail Windows x64 imm32.dll / msctf.dll ABI contracts; Wine 12.0-rc2
+// dlls/imm32/imm32.spec).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// `CtfImmAppCompatEnableIMEonProtectedCode`, `CtfImmGetCompatibleKeyboardLayout`,
+/// `CtfImmSetDefaultRemoteKeyboardLayout`, `CtfImmGetIMEFileName`, and the
+/// 10-entry retail inbox CJK TIP compatibility table.
+namespace win32_imm32_ext
+
+priv const TEB_WIN32_CLIENT_INFO_OFF: u64 = win32_abi_core.TEB_WIN32_CLIENT_INFO
+priv const CI_APPCOMPAT_PROTECTED_IME: u64 = 0x4000u64 // 1 << 0x0e
+priv const PROTECTED_IME_FILE: str = "CHxReadingStringIME.dll"
+
+priv const PRELOAD_SUBKEY: str = r"Keyboard Layout\Preload"
+priv const SUBSTITUTES_SUBKEY: str = r"Keyboard Layout\Substitutes"
+priv const REMOTE_SESSION_SUBKEY: str = r"Software\Microsoft\CTF\RemoteSession"
+priv const PRELOAD_QUERY_CCH: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+priv struct CompatTipEntry {
+    clsid: Guid
+    guid_profile: Guid
+    hkl32: u32
+}
+
+priv const COMPAT_TIP_TABLE: [CompatTipEntry; 10] = [
+    CompatTipEntry {
+        clsid: Guid { d1: 0xB115_690Au32, d2: 0xEA02u16, d3: 0x48D5u16, d4: [0xA2u8, 0x31u8, 0xE3u8, 0x57u8, 0x8Du8, 0x2Fu8, 0xDFu8, 0x80u8] }
+        guid_profile: Guid { d1: 0xB2F9_C502u32, d2: 0x1742u16, d3: 0x11D4u16, d4: [0x97u8, 0x90u8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE008_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x531F_DEBFu32, d2: 0x9B4Cu16, d3: 0x4A43u16, d4: [0xA2u8, 0xAAu8, 0x96u8, 0x0Eu8, 0x8Fu8, 0xCDu8, 0xC7u8, 0x32u8] }
+        guid_profile: Guid { d1: 0x7613_09DEu32, d2: 0x317Au16, d3: 0x11D4u16, d4: [0x9Bu8, 0x5Du8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE001_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x531F_DEBFu32, d2: 0x9B4Cu16, d3: 0x4A43u16, d4: [0xA2u8, 0xAAu8, 0x96u8, 0x0Eu8, 0x8Fu8, 0xCDu8, 0xC7u8, 0x32u8] }
+        guid_profile: Guid { d1: 0xF3BA_907Au32, d2: 0x6C7Eu16, d3: 0x11D4u16, d4: [0x97u8, 0xFAu8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE009_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x531F_DEBFu32, d2: 0x9B4Cu16, d3: 0x4A43u16, d4: [0xA2u8, 0xAAu8, 0x96u8, 0x0Eu8, 0x8Fu8, 0xCDu8, 0xC7u8, 0x32u8] }
+        guid_profile: Guid { d1: 0x4BDF_9F03u32, d2: 0xC7D3u16, d3: 0x11D4u16, d4: [0xB2u8, 0xABu8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE002_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x531F_DEBFu32, d2: 0x9B4Cu16, d3: 0x4A43u16, d4: [0xA2u8, 0xAAu8, 0x96u8, 0x0Eu8, 0x8Fu8, 0xCDu8, 0xC7u8, 0x32u8] }
+        guid_profile: Guid { d1: 0x6024_B45Fu32, d2: 0x5C54u16, d3: 0x11D4u16, d4: [0xB9u8, 0x21u8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE003_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x81D4_E9C9u32, d2: 0x1D3Bu16, d3: 0x41BCu16, d4: [0x9Eu8, 0x6Cu8, 0x4Bu8, 0x40u8, 0xBFu8, 0x79u8, 0xE3u8, 0x5Eu8] }
+        guid_profile: Guid { d1: 0xF3BA_9077u32, d2: 0x6C7Eu16, d3: 0x11D4u16, d4: [0x97u8, 0xFAu8, 0x00u8, 0x80u8, 0xC8u8, 0x82u8, 0x68u8, 0x7Eu8] }
+        hkl32: 0xE00E_0804u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0xE429_B25Au32, d2: 0xE5D3u16, d3: 0x4D1Fu16, d4: [0x9Bu8, 0xE3u8, 0x0Cu8, 0x60u8, 0x84u8, 0x77u8, 0xE3u8, 0xA1u8] }
+        guid_profile: Guid { d1: 0x037B_2C25u32, d2: 0x480Cu16, d3: 0x4D7Fu16, d4: [0xB0u8, 0x27u8, 0xD6u8, 0xCAu8, 0x6Bu8, 0x69u8, 0x78u8, 0x8Au8] }
+        hkl32: 0xE006_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0xE429_B25Au32, d2: 0xE5D3u16, d3: 0x4D1Fu16, d4: [0x9Bu8, 0xE3u8, 0x0Cu8, 0x60u8, 0x84u8, 0x77u8, 0xE3u8, 0xA1u8] }
+        guid_profile: Guid { d1: 0xD38E_FF65u32, d2: 0xAA46u16, d3: 0x4FD5u16, d4: [0x91u8, 0xA7u8, 0x67u8, 0x84u8, 0x5Fu8, 0xB0u8, 0x2Fu8, 0x5Bu8] }
+        hkl32: 0xE005_0404u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0x03B5_835Fu32, d2: 0xF03Cu16, d3: 0x411Bu16, d4: [0x9Cu8, 0xE2u8, 0xAAu8, 0x23u8, 0xE1u8, 0x17u8, 0x1Eu8, 0x36u8] }
+        guid_profile: Guid { d1: 0xA76C_93D9u32, d2: 0x5523u16, d3: 0x4E90u16, d4: [0xAAu8, 0xFAu8, 0x4Du8, 0xB1u8, 0x12u8, 0xF9u8, 0xACu8, 0x76u8] }
+        hkl32: 0xE001_0411u32
+    }
+    CompatTipEntry {
+        clsid: Guid { d1: 0xA028_AE76u32, d2: 0x01B1u16, d3: 0x46C2u16, d4: [0x99u8, 0xC4u8, 0xACu8, 0xD9u8, 0x85u8, 0x8Au8, 0xE0u8, 0x2Fu8] }
+        guid_profile: Guid { d1: 0xB5FE_1F02u32, d2: 0xD5F2u16, d3: 0x4445u16, d4: [0x9Cu8, 0x03u8, 0xC5u8, 0x68u8, 0xF2u8, 0x3Cu8, 0x99u8, 0xA1u8] }
+        hkl32: 0xE001_0412u32
+    }
+]
+
+priv fn protected_code_ime_enabled() -> bool needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return false }
+    let .Some(va) = checked_add64(teb, TEB_WIN32_CLIENT_INFO_OFF) else { return false }
+    let flags = guest_rd_u64(va) ?? 0u64
+    (flags & CI_APPCOMPAT_PROTECTED_IME) != 0u64
+}
+
+/// `CtfImmAppCompatEnableIMEonProtectedCode()`: sets per-thread bit 14 (`0x4000`)
+/// in `TEB + 0x800` (`Win32ClientInfo[0]`).
+pub fn ctf_imm_app_compat_enable_ime_on_protected_code() needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return }
+    let .Some(va) = checked_add64(teb, TEB_WIN32_CLIENT_INFO_OFF) else { return }
+    let flags = guest_rd_u64(va) ?? 0u64
+    let _ = guest_wr_u64(va, flags | CI_APPCOMPAT_PROTECTED_IME)
+}
+
+priv fn is_protected_filename_hkl(hkl: u64) -> bool {
+    hkl == 0xFFFF_FFFF_E008_0404u64
+        || hkl == 0xFFFF_FFFF_E009_0404u64
+        || hkl == 0xFFFF_FFFF_E00E_0804u64
+}
+
+priv fn protected_code_ime_file_name(
+    hkl: u64,
+    buf_va: u64,
+    len: u32,
+    wide: bool,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !protected_code_ime_enabled() || !is_protected_filename_hkl(hkl) {
+        return .None
+    }
+    .Some(write_strsafe_ascii_z(buf_va, len, PROTECTED_IME_FILE, wide))
+}
+
+priv fn protected_code_is_ime(hkl: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !protected_code_ime_enabled() { return false }
+    let h32 = low_u32(hkl)
+    for i in 0u64..10u64 {
+        if COMPAT_TIP_TABLE[i].hkl32 == h32 { return true }
+    }
+    false
+}
+
+priv fn parse_substitute_layout(text: str) -> Option<u64> {
+    if text.len() < 3u64 { return .None }
+    let b0 = text.byte(0u64)
+    let b1 = text.byte(1u64)
+    if b0 != 48u8 || (b1 != 88u8 && b1 != 120u8) { return .None }
+    let acc = 0u32
+    let digits = 0u64
+    let overflow = false
+    for i in 2u64..text.len() {
+        let .Some(d) = hex_digit_u16(text.byte(i).to_u16()) else { break }
+        digits += 1u64
+        if !overflow {
+            let .Some(mul) = checked_mul32(acc, 16u32) else {
+                acc = std.u32.MAX
+                overflow = true
+                continue
+            }
+            let .Some(next) = checked_add32(mul, d) else {
+                acc = std.u32.MAX
+                overflow = true
+                continue
+            }
+            acc = next
+        }
+    }
+    if digits == 0u64 || acc == 0u32 { return .None }
+    .Some(sign_extend_hkl(acc))
+}
+
+priv fn query_registry_substitute_layout(
+    clsid: Guid,
+    langid: u16,
+    profile: Guid,
+) -> Option<u64> needs { Imm32ExtHost } {
+    let cs = format_guid_braced(clsid)
+    let lh = format_hex_lower_32(langid.to_u32())
+    let ps = format_guid_braced(profile)
+    let subkey = "SOFTWARE\\Microsoft\\CTF\\TIP\\${cs}\\LanguageProfile\\0x${lh}\\${ps}"
+    let .Some(text) = reg_hklm_string(subkey, "SubstituteLayout") else { return .None }
+    parse_substitute_layout(text)
+}
+
+/// `CtfImmGetCompatibleKeyboardLayout(hkl)`.
+pub fn ctf_imm_get_compatible_keyboard_layout(
+    hkl: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let saved = get_last_error()
+    let res = resolve_compatible_keyboard_layout(hkl)
+    set_last_error(saved)
+    res
+}
+
+priv fn resolve_compatible_keyboard_layout(hkl: u64) -> u64 needs { Imm32ExtHost } {
+    let langid = low_u16(hkl)
+    let .Some(tip) = Imm32ExtHost.msctf_active_keyboard_tip(langid) else { return 0u64 }
+    let subst32 = low_u32(tip.substitute)
+    if subst32 != 0u32 { return sign_extend_hkl(subst32) }
+    if query_registry_substitute_layout(tip.clsid, langid, tip.profile) is .Some(reg_hkl) {
+        return reg_hkl
+    }
+    for i in 0u64..10u64 {
+        let e = COMPAT_TIP_TABLE[i]
+        if e.clsid == tip.clsid && e.guid_profile == tip.profile {
+            return sign_extend_hkl(e.hkl32)
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// `CtfImmSetDefaultRemoteKeyboardLayout` (`client469.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn query_reg_cch16_units(hk: u64, value_name: str) -> Option<(Vec<u16>, str)> needs { Imm32ExtHost } {
+    match Imm32ExtHost.reg_query_value(hk, value_name) {
+        .Ok { reg_type, data } => {
+            if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ { return .None }
+            if data.len() > PRELOAD_QUERY_CCH * 2u64 { return .None }
+            let count = std.num.min(data.len() / 2u64, PRELOAD_QUERY_CCH - 1u64)
+            let units: Vec<u16> = Vec.with_capacity(count + 1u64)
+            let raw: Vec<u8> = Vec.with_capacity(count * 2u64)
+            for i in 0u64..count {
+                let u = std.bytes.load_u16_le(data.view_of(), i * 2u64)
+                units.push(u)
+                if u == 0u16 { break }
+                vec_push_u16(mut raw, u)
+            }
+            if units.is_empty() || units[units.len() - 1u64] != 0u16 {
+                units.push(0u16)
+            }
+            let text = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+            .Some((move units, move text))
+        }
+        _ => .None
+    }
+}
+
+priv fn primary_preload_layout() -> u32 needs { Imm32ExtHost } {
+    let .Ok(h_pre) = Imm32ExtHost.reg_open_key(HKEY_CURRENT_USER, PRELOAD_SUBKEY, KEY_READ) else {
+        return 0u32
+    }
+    if h_pre == 0u64 { return 0u32 }
+    let primary_opt = query_reg_cch16_units(h_pre, "1")
+    Imm32ExtHost.reg_close_key(h_pre)
+    let .Some((primary_units, primary_text)) = move primary_opt else { return 0u32 }
+    let preload_id = parse_hex_u32_units(primary_units.view_of())
+
+    let subst_id = 0u32
+    if Imm32ExtHost.reg_open_key(HKEY_CURRENT_USER, SUBSTITUTES_SUBKEY, KEY_READ) is .Ok(h_sub) {
+        if h_sub != 0u64 {
+            if query_reg_cch16_units(h_sub, primary_text) is .Some((sub_units, _)) {
+                subst_id = parse_hex_u32_units(sub_units.view_of())
+            }
+            Imm32ExtHost.reg_close_key(h_sub)
+        }
+    }
+    if subst_id != 0u32 { subst_id } else { preload_id }
+}
+
+priv fn set_reg_sz_text(hk: u64, value_name: str, text: str) -> bool needs { Imm32ExtHost } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    Imm32ExtHost.reg_set_value(hk, value_name, REG_SZ, enc.view_of()) == ERROR_SUCCESS
+}
+
+/// `CtfImmSetDefaultRemoteKeyboardLayout(dwHkl, hKey)`.
+pub fn ctf_imm_set_default_remote_keyboard_layout(
+    dw_hkl: u32,
+    hkey: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let saved = get_last_error()
+    let mapped_clsid: str = ""
+    let mapped_profile: str = ""
+    let mapped_kb = 0u32
+
+    if dw_hkl != 0u32 {
+        if (dw_hkl & 0x00FF_0000u32) < 0x0020_0000u32 {
+            let eff = primary_preload_layout()
+            if (dw_hkl & 0xFFFFu32) == (eff & 0xFFFFu32) {
+                set_last_error(saved)
+                return WIN32_FALSE
+            }
+        }
+        for i in 0u64..10u64 {
+            let e = COMPAT_TIP_TABLE[i]
+            if e.hkl32 == dw_hkl {
+                mapped_clsid = format_guid_braced(e.clsid)
+                mapped_profile = format_guid_braced(e.guid_profile)
+                let lang = dw_hkl & 0xFFFFu32
+                mapped_kb = (lang << 16u32) | lang
+                break
+            }
+        }
+    }
+
+    let .Ok { handle: subkey, disposition: _ } = Imm32ExtHost.reg_create_key(hkey, REMOTE_SESSION_SUBKEY, KEY_READ_WRITE) else {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    if subkey == 0u64 {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    let kb_bytes: [u8; 4] = [
+        (mapped_kb & 0xFFu32).to_u8()
+        ((mapped_kb >> 8u32) & 0xFFu32).to_u8()
+        ((mapped_kb >> 16u32) & 0xFFu32).to_u8()
+        ((mapped_kb >> 24u32) & 0xFFu32).to_u8()
+    ]
+    let ok = set_reg_sz_text(subkey, "CLSID", mapped_clsid)
+        && set_reg_sz_text(subkey, "Profile", mapped_profile)
+        && Imm32ExtHost.reg_set_value(subkey, "KeyboardLayout", REG_DWORD, kb_bytes) == ERROR_SUCCESS
+    Imm32ExtHost.reg_close_key(subkey)
+    set_last_error(saved)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// `CtfImmGetIMEFileName` (`retail.rs`)
+// ---------------------------------------------------------------------------
+
+/// `CtfImmGetIMEFileName(lpszFileName, cch)`.
+pub fn ctf_imm_get_ime_file_name(
+    st: Imm32ExtState,
+    buf_va: u64,
+    cch: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_ime_hkl(DEFAULT_LAYOUT) && ctf_imm_is_cicero_enabled(st) == WIN32_FALSE {
+        return 0u32
+    }
+    let .Some(info) = Imm32ExtHost.get_ime_info_ex(IME_INFO_EX_KEYBOARD_LAYOUT, DEFAULT_LAYOUT, "") else {
+        return 0u32
+    }
+    if info.len() < IMEINFOEX_SIZE { return 0u32 }
+    let units: Vec<u16> = Vec.with_capacity(IMEINFOEX_FILE_CHARS)
+    for i in 0u64..IMEINFOEX_FILE_CHARS {
+        let u = std.bytes.load_u16_le(info.view_of(), IMEINFOEX_FILE_OFF + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    write_strsafe_units_z(buf_va, cch, units.view_of())
+}

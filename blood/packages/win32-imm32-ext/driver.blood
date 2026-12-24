@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/driver.rs and
+// crates/win32-rt/src/misc/imm32/driver/{selection,composition,conversion}.rs.
+// Adapted from Wine 12.0-rc2 dlls/imm32/imm.c and include/immdev.h.
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2022 Jacek Caban for CodeWeavers, 2023 Rémi Bernon for CodeWeavers, and the
+// Wine project authors.
+
+/// Guest IME PE provider loader/cache (`ImmLoadIME`, `ImmFreeLayout`), per-`HIMC`
+/// layout selection and keystroke translation (`ImmActivateLayout`,
+/// `ImmProcessKey`, `ImmTranslateMessage`), driver composition forwarding, and
+/// `ImmGetConversionList{A,W}`.
+namespace win32_imm32_ext
+
+// Provider entry-point indices (matching `driver.rs` `Api` enum).
+priv const API_INQUIRE: u64 = 0u64
+priv const API_DESTROY: u64 = 1u64
+priv const API_SELECT: u64 = 2u64
+priv const API_CONFIGURE: u64 = 3u64
+priv const API_ESCAPE: u64 = 4u64
+priv const API_ACTIVE: u64 = 5u64
+priv const API_TO_ASCII: u64 = 6u64
+priv const API_NOTIFY: u64 = 7u64
+priv const API_REGISTER: u64 = 8u64
+priv const API_UNREGISTER: u64 = 9u64
+priv const API_ENUM: u64 = 10u64
+priv const API_COMPOSITION: u64 = 11u64
+priv const API_CONVERSION: u64 = 12u64
+priv const API_PROCESS_KEY: u64 = 13u64
+priv const API_STYLES: u64 = 14u64
+priv const API_MENU: u64 = 15u64
+
+priv const REQUIRED_IME_EXPORTS: [str; 16] = [
+    "ImeInquire"
+    "ImeDestroy"
+    "ImeSelect"
+    "ImeConfigure"
+    "ImeEscape"
+    "ImeSetActiveContext"
+    "ImeToAsciiEx"
+    "NotifyIME"
+    "ImeRegisterWord"
+    "ImeUnregisterWord"
+    "ImeEnumRegisterWord"
+    "ImeSetCompositionString"
+    "ImeConversionList"
+    "ImeProcessKey"
+    "ImeGetRegisterWordStyle"
+    "ImeGetImeMenuItems"
+]
+
+priv const TRANSLIST_CAP: u64 = 10u64
+priv const TRANSLIST_SIZE: u64 = 248u64 // 8 + 10 * 24
+
+@derive(Eq, Show)
+priv struct ImeProvider {
+    id: u64
+    module: u64
+    entry: [u64; 16]
+    info: [u32; 7]
+    ui_class: [u16; 16]
+    active_calls: u32
+}
+
+priv fn clone_provider(p: ImeProvider) -> ImeProvider {
+    ImeProvider {
+        id: p.id
+        module: p.module
+        entry: p.entry
+        info: p.info
+        ui_class: p.ui_class
+        active_calls: p.active_calls
+    }
+}
+
+priv fn get_provider(st: Imm32ExtState, k: u64) -> Option<ImeProvider> {
+    if st.providers.get_view(k) is .Some(p) { .Some(clone_provider(p)) } else { .None }
+}
+
+priv fn provider_is_wide(p: ImeProvider) -> bool {
+    (p.info[1u64] & IME_PROP_UNICODE) != 0u32
+}
+
+priv fn provider_dpi_entries(p: ImeProvider) -> [u64; 16] {
+    [
+        p.entry[API_INQUIRE]
+        p.entry[API_CONVERSION]
+        p.entry[API_REGISTER]
+        p.entry[API_UNREGISTER]
+        p.entry[API_STYLES]
+        p.entry[API_ENUM]
+        p.entry[API_CONFIGURE]
+        p.entry[API_DESTROY]
+        p.entry[API_ESCAPE]
+        p.entry[API_PROCESS_KEY]
+        p.entry[API_SELECT]
+        p.entry[API_ACTIVE]
+        p.entry[API_TO_ASCII]
+        p.entry[API_NOTIFY]
+        p.entry[API_COMPOSITION]
+        p.entry[API_MENU]
+    ]
+}
+
+priv fn provider_property(p: ImeProvider, index: u32) -> u32 {
+    if index == 0xFFFF_FFFCu32 { return IMEVER_0400 }
+    if index == 4u32 || index == 8u32 || index == 12u32
+        || index == 16u32 || index == 20u32 || index == 24u32
+    {
+        return p.info[(index / 4u32).to_u64()]
+    }
+    0u32
+}
+
+priv fn hkl_key(hkl: u64) -> Option<u64> {
+    let val = low_u32(hkl)
+    if val == 0u32 { return .None }
+    if hkl != val.to_u64() && hkl != sign_extend_hkl(val) { return .None }
+    .Some(val.to_u64())
+}
+
+priv fn provider_call(
+    p: ImeProvider,
+    api: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 needs { Imm32ExtHost } {
+    let entry = p.entry[api]
+    if !Imm32ExtHost.can_invoke_guest_hooks()
+        || !Imm32ExtHost.is_module_live(p.module)
+        || Imm32ExtHost.module_from_address(entry) != .Some(p.module)
+        || !Imm32ExtHost.is_guest_pe_code(entry)
+    {
+        return 0u64
+    }
+    Imm32ExtHost.call_guest8(entry, a0, a1, a2, a3, a4, a5, 0u64, 0u64) ?? 0u64
+}
+
+priv fn inspect_provider(
+    mut st: Imm32ExtState,
+    module: u64,
+    expected_path: str,
+) -> Option<ImeProvider> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.is_builtin_module(module) || !Imm32ExtHost.is_module_live(module) {
+        return .None
+    }
+    let .Some(mpath) = Imm32ExtHost.module_path(module) else { return .None }
+    if !eq_ascii_ci(replace_slashes_to_back(mpath), expected_path) { return .None }
+    let entries: [u64; 16] = [0u64; 16]
+    for i in 0u64..16u64 {
+        let .Some(addr) = Imm32ExtHost.get_proc_address(module, REQUIRED_IME_EXPORTS[i]) else {
+            return .None
+        }
+        if Imm32ExtHost.module_from_address(addr) != .Some(module) || !Imm32ExtHost.is_guest_pe_code(addr) {
+            return .None
+        }
+        entries[i] = addr
+    }
+    let pid = st.next_provider_id
+    st.next_provider_id = wrap_add64(pid, 1u64)
+    let prov = ImeProvider {
+        id: pid
+        module
+        entry: entries
+        info: [0u32; 7]
+        ui_class: [0u16; 16]
+        active_calls: 0u32
+    }
+    let .Some(info_va) = heap_alloc_zero(mut st, 28u64) else { return .None }
+    let .Some(cls_va) = heap_alloc_zero(mut st, 520u64) else {
+        heap_free_raw(mut st, info_va)
+        return .None
+    }
+    let ok_ret = provider_call(prov, API_INQUIRE, info_va, cls_va, 0u64, 0u64, 0u64, 0u64)
+    if low_u32(ok_ret).cast_signed() == WIN32_FALSE {
+        heap_free_raw(mut st, cls_va)
+        heap_free_raw(mut st, info_va)
+        return .None
+    }
+    for i in 0u64..7u64 {
+        prov.info[i] = guest_rd_u32(info_va + i * 4u64) ?? 0u32
+    }
+    let cls_raw_opt = guest_read_vec(cls_va, 520u64)
+    heap_free_raw(mut st, cls_va)
+    heap_free_raw(mut st, info_va)
+    let .Some(cls_raw) = move cls_raw_opt else { return .None }
+    if prov.info[0u64].to_u64() > MAX_OUTPUT {
+        let _ = provider_call(prov, API_DESTROY, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .None
+    }
+    if provider_is_wide(prov) {
+        for i in 0u64..16u64 {
+            prov.ui_class[i] = std.bytes.load_u16_le(cls_raw.view_of(), i * 2u64)
+        }
+    } else {
+        let .Some(text) = decode_fixed_strict(cls_raw.view_of(), 0u64, cls_raw.len(), false) else {
+            let _ = provider_call(prov, API_DESTROY, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            return .None
+        }
+        let units = win32_rt_base.utf8_to_utf16_units(text)
+        let take = std.num.min(units.len(), 15u64)
+        for i in 0u64..take { prov.ui_class[i] = units[i] }
+    }
+    prov.ui_class[15u64] = 0u16
+    .Some(prov)
+}
+
+priv fn loaded_provider(st: Imm32ExtState, hkl: u64) -> Option<(u64, ImeProvider)> needs { Imm32ExtHost } {
+    let .Some(k) = hkl_key(hkl) else { return .None }
+    let .Some(prov) = get_provider(st, k) else { return .None }
+    if Imm32ExtHost.is_module_live(prov.module) { .Some((k, move prov)) } else { .None }
+}
+
+priv fn bump_provider_calls(mut st: Imm32ExtState, k: u64, delta: i32) {
+    if st.providers.remove(k) is .Some(prov) {
+        let p = clone_provider(prov)
+        if delta > 0i32 {
+            p.active_calls = if p.active_calls == std.u32.MAX { std.u32.MAX } else { p.active_calls + 1u32 }
+        } else {
+            p.active_calls = if p.active_calls == 0u32 { 0u32 } else { p.active_calls - 1u32 }
+        }
+        st.providers.insert(k, move p)
+    }
+}
+
+priv fn is_provider_in_use(st: Imm32ExtState, prov: ImeProvider) -> bool {
+    if prov.active_calls > 0u32 { return true }
+    if is_provider_pinned_by_dpi(st, prov.id) { return true }
+    for ctx in st.contexts.values_view() {
+        if ctx.selection.ime_provider_id == prov.id { return true }
+    }
+    false
+}
+
+priv fn acquire_provider(
+    mut st: Imm32ExtState,
+    hkl: u64,
+) -> Option<(u64, ImeProvider)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if is_legacy_disabled(st) { return .None }
+    let .Some(k) = hkl_key(hkl) else { return .None }
+    if !Imm32ExtHost.can_invoke_guest_hooks() { return .None }
+    if get_provider(st, k) is .Some(existing) {
+        return .Some((k, move existing))
+    }
+    if !st.providers_changing.insert(k) {
+        set_last_error(ERROR_BUSY)
+        return .None
+    }
+    let result: Option<ImeProvider> = if layout_value(k, "Ime File") is .Some(val) {
+        if provider_path(val) is .Some((sys_path, _)) {
+            let module = Imm32ExtHost.load_library_ex(sys_path, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            if module != 0u64 {
+                if inspect_provider(mut st, module, sys_path) is .Some(p) {
+                    .Some(move p)
+                } else {
+                    let _ = Imm32ExtHost.free_library(module)
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let _ = st.providers_changing.remove(k)
+    if result is .Some(p) {
+        st.providers.insert(k, clone_provider(p))
+        return .Some((k, move p))
+    }
+    .None
+}
+
+priv fn finish_with_ime(
+    mut st: Imm32ExtState,
+    k: u64,
+    prov: ImeProvider,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    bump_provider_calls(mut st, k, -1i32)
+    if (prov.info[1u64] & IME_PROP_END_UNLOAD) != 0u32 {
+        let saved = get_last_error()
+        let _ = imm_free_layout(mut st, k)
+        set_last_error(saved)
+    }
+}
+
+priv fn driver_property(
+    mut st: Imm32ExtState,
+    hkl: u64,
+    index: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(k) = hkl_key(hkl) else { return .None }
+    if k == DEFAULT_LAYOUT && layout_value(k, "Ime File").is_none() { return .None }
+    let .Some((pk, prov)) = acquire_provider(mut st, k) else { return .Some(0u32) }
+    bump_provider_calls(mut st, pk, 1i32)
+    let val = provider_property(prov, index)
+    finish_with_ime(mut st, pk, prov)
+    .Some(val)
+}
+
+/// `ImmLoadIME(hKL)`.
+pub fn imm_load_ime(
+    mut st: Imm32ExtState, hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if acquire_provider(mut st, hkl).is_some() { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn selection_forget_layout(
+    mut st: Imm32ExtState, hkl: u64,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let to_destroy: Vec<u64> = Vec.new()
+    let ckeys = st.contexts.keys()
+    for ch in move ckeys {
+        if st.contexts.remove(ch) is .Some(ctx) {
+            if ctx.selection.saved.remove(hkl) is .Some(saved_ic) {
+                let p = ic_rd_u64(saved_ic.view_of(), IC_OFF_PRIVATE)
+                let still_used = p == 0u64
+                if !still_used {
+                    if guest_read_vec(ctx.backing.data, INPUTCONTEXT_SIZE) is .Some(active) {
+                        if p == ic_rd_u64(active.view_of(), IC_OFF_PRIVATE)
+                            || p == ic_rd_u64(active.view_of(), IC_OFF_COMP_STR)
+                            || p == ic_rd_u64(active.view_of(), IC_OFF_CAND_INFO)
+                            || p == ic_rd_u64(active.view_of(), IC_OFF_GUIDELINE)
+                            || p == ic_rd_u64(active.view_of(), IC_OFF_MESSAGES)
+                        {
+                            still_used = true
+                        }
+                    }
+                }
+                if !still_used {
+                    for sv in ctx.selection.saved.values_view() {
+                        if ic_rd_u64(sv.view_of(), IC_OFF_PRIVATE) == p {
+                            still_used = true
+                            break
+                        }
+                    }
+                }
+                if !still_used { to_destroy.push(p) }
+            }
+            st.contexts.insert(ch, move ctx)
+        }
+    }
+    for h in move to_destroy {
+        let _ = imm_destroy_imcc(mut st, h)
+    }
+}
+
+/// `ImmFreeLayout(hKL)`.
+pub fn imm_free_layout(
+    mut st: Imm32ExtState, hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(k) = hkl_key(hkl) else { return WIN32_FALSE }
+    if k != DEFAULT_LAYOUT && Imm32ExtHost.layout_in_use(k) {
+        set_last_error(ERROR_BUSY)
+        return WIN32_FALSE
+    }
+    if st.providers_changing.contains(k) {
+        set_last_error(ERROR_BUSY)
+        return WIN32_FALSE
+    }
+    let .Some(prov) = get_provider(st, k) else { return WIN32_TRUE }
+    if is_provider_in_use(st, prov) || !Imm32ExtHost.can_invoke_guest_hooks() {
+        set_last_error(ERROR_BUSY)
+        return WIN32_FALSE
+    }
+    let _ = st.providers_changing.insert(k)
+    let _ = st.providers.remove(k)
+    let destroyed = low_u32(provider_call(prov, API_DESTROY, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).cast_signed()
+    on_layout_unloaded(mut st, k)
+    selection_forget_layout(mut st, k)
+    let released = Imm32ExtHost.free_library(prov.module)
+    let _ = st.providers_changing.remove(k)
+    if destroyed != WIN32_FALSE && released { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// Per-`HIMC` selection & layout switching (`driver/selection.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn selection_install(
+    mut st: Imm32ExtState,
+    himc: u64,
+    next_hkl: u64,
+    prov_hkl: Option<u64>,
+    prov_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let .Some(ctx) = st.contexts.remove(himc) else { return false }
+    if ctx.owner != tid {
+        st.contexts.insert(himc, move ctx)
+        return false
+    }
+    let .Some(restore) = ctx.selection.saved.remove(next_hkl) else {
+        st.contexts.insert(himc, move ctx)
+        return false
+    }
+    let .Some(cur) = guest_read_vec(ctx.backing.data, INPUTCONTEXT_SIZE) else {
+        ctx.selection.saved.insert(next_hkl, move restore)
+        st.contexts.insert(himc, move ctx)
+        return false
+    }
+    ic_wr_u64(mut restore, IC_OFF_HWND, ic_rd_u64(cur.view_of(), IC_OFF_HWND))
+    ic_wr_u64(mut restore, IC_OFF_COMP_STR, ic_rd_u64(cur.view_of(), IC_OFF_COMP_STR))
+    ic_wr_u64(mut restore, IC_OFF_CAND_INFO, ic_rd_u64(cur.view_of(), IC_OFF_CAND_INFO))
+    ic_wr_u64(mut restore, IC_OFF_GUIDELINE, ic_rd_u64(cur.view_of(), IC_OFF_GUIDELINE))
+    ic_wr_u64(mut restore, IC_OFF_MESSAGES, ic_rd_u64(cur.view_of(), IC_OFF_MESSAGES))
+    ic_wr_u32(mut restore, IC_OFF_MESSAGE_COUNT, ic_rd_u32(cur.view_of(), IC_OFF_MESSAGE_COUNT))
+    let _ = guest_write_slice(ctx.backing.data, restore.view_of())
+    ctx.selection.saved.insert(ctx.selection.layout, move cur)
+    ctx.selection.layout = next_hkl
+    ctx.selection.ime_hkl = prov_hkl
+    ctx.selection.ime_provider_id = prov_id
+    let _ = selection_begin_key(mut ctx.selection, 0u64)
+    st.contexts.insert(himc, move ctx)
+    true
+}
+
+priv fn selection_change(
+    mut st: Imm32ExtState,
+    himc: u64,
+    target: u64,
+    prov_opt: Option<(u64, ImeProvider)>,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let tid = current_tid_u32()
+    let new_priv_sz: u64 = match prov_opt {
+        .Some((_, p)) => p.info[0u64].to_u64()
+        .None => 16u64
+    }
+    let need_alloc = false
+    let prev_layout = DEFAULT_LAYOUT
+    let old_hkl: Option<u64> = .None
+    let old_id = 0u64
+    if st.contexts.get_view(himc) is .Some(c) {
+        if c.owner != tid { return false }
+        if c.selection.layout == target { return true }
+        if c.selection.switching || c.locks != 0u8 { return false }
+        need_alloc = !c.selection.saved.contains(target)
+        prev_layout = c.selection.layout
+        old_hkl = c.selection.ime_hkl
+        old_id = c.selection.ime_provider_id
+    } else {
+        return false
+    }
+    let fresh_blk = 0u64
+    if need_alloc {
+        let .Some(b) = imcc_create(mut st, new_priv_sz, false) else { return false }
+        fresh_blk = b
+    }
+    let .Some(ctx) = st.contexts.remove(himc) else {
+        if fresh_blk != 0u64 { let _ = imm_destroy_imcc(mut st, fresh_blk) }
+        return false
+    }
+    if fresh_blk != 0u64 {
+        if !ctx.selection.saved.contains(target) {
+            let fresh = init_blank_input_context()
+            ic_wr_u64(mut fresh, IC_OFF_PRIVATE, fresh_blk)
+            ctx.selection.saved.insert(target, move fresh)
+        } else {
+            let _ = imm_destroy_imcc(mut st, fresh_blk)
+        }
+    }
+    ctx.selection.switching = true
+    st.contexts.insert(himc, move ctx)
+
+    let old_prov: Option<(u64, ImeProvider)> = match old_hkl {
+        .Some(ok) => match get_provider(st, ok) {
+            .Some(op) => .Some((ok, move op))
+            .None => .None
+        }
+        .None => .None
+    }
+    if old_prov is .Some((_, op)) {
+        if low_u32(provider_call(op, API_SELECT, himc, 0u64, 0u64, 0u64, 0u64, 0u64)).cast_signed() == WIN32_FALSE {
+            if st.contexts.remove(himc) is .Some(c2) {
+                c2.selection.switching = false
+                st.contexts.insert(himc, move c2)
+            }
+            return false
+        }
+    }
+    let (next_phkl, next_pid): (Option<u64>, u64) = match prov_opt {
+        .Some((pk, pp)) => (.Some(pk), pp.id)
+        .None => (.None, 0u64)
+    }
+    let installed = selection_install(mut st, himc, target, next_phkl, next_pid)
+    let ok = installed && match prov_opt {
+        .Some((_, pp)) => low_u32(provider_call(pp, API_SELECT, himc, 1u64, 0u64, 0u64, 0u64, 0u64)).cast_signed() != WIN32_FALSE
+        .None => true
+    }
+    if !ok {
+        if installed {
+            let _ = selection_install(mut st, himc, prev_layout, old_hkl, old_id)
+        }
+        if old_prov is .Some((_, op)) {
+            let _ = provider_call(op, API_SELECT, himc, 1u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    if st.contexts.remove(himc) is .Some(c3) {
+        c3.selection.switching = false
+        st.contexts.insert(himc, move c3)
+    }
+    ok
+}
+
+priv fn driver_unselect(
+    mut st: Imm32ExtState, himc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    selection_change(mut st, himc, DEFAULT_LAYOUT, .None)
+}
+
+priv fn driver_ensure(
+    mut st: Imm32ExtState, himc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let target = Imm32ExtHost.get_keyboard_layout()
+    let tid = current_tid_u32()
+    let (cur, busy) = if st.contexts.get_view(himc) is .Some(c) {
+        if c.owner != tid { return false }
+        (c.selection.layout, c.selection.switching)
+    } else {
+        return false
+    }
+    if target == cur || busy { return true }
+    if target == DEFAULT_LAYOUT { return driver_unselect(mut st, himc) }
+    let .Some(prov) = acquire_provider(mut st, target) else { return false }
+    selection_change(mut st, himc, target, .Some(prov))
+}
+
+/// Switch all `HIMC` contexts on the calling thread from `previous` to `next`.
+pub fn switch_layout(
+    mut st: Imm32ExtState, previous: u64, next: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let prov: Option<(u64, ImeProvider)> = if next == DEFAULT_LAYOUT {
+        .None
+    } else {
+        let .Some(p) = acquire_provider(mut st, next) else { return false }
+        .Some(p)
+    }
+    let old: Option<(u64, ImeProvider)> = if previous == DEFAULT_LAYOUT {
+        .None
+    } else {
+        let .Some(p) = acquire_provider(mut st, previous) else { return false }
+        .Some(p)
+    }
+    let handles = context_handles(mut st, current_tid_u32())
+    for i in 0u64..handles.len() {
+        if !selection_change(mut st, handles[i], next, prov) {
+            let j = i
+            while j > 0u64 {
+                j -= 1u64
+                let _ = selection_change(mut st, handles[j], previous, old)
+            }
+            return false
+        }
+    }
+    true
+}
+
+priv fn driver_selected(
+    mut st: Imm32ExtState, himc: u64,
+) -> Option<(u64, ImeProvider)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !driver_ensure(mut st, himc) { return .None }
+    let tid = current_tid_u32()
+    let phkl_opt: Option<u64> = if st.contexts.get_view(himc) is .Some(c) {
+        if c.owner != tid || c.selection.switching { return .None }
+        c.selection.ime_hkl
+    } else {
+        return .None
+    }
+    let .Some(pk) = phkl_opt else { return .None }
+    let .Some(prov) = get_provider(st, pk) else { return .None }
+    .Some((pk, move prov))
+}
+
+/// `ImmActivateLayout(hKL)`.
+pub fn imm_activate_layout(hkl: u64) -> i32 needs { Imm32ExtHost } {
+    if hkl == 0u64 { return WIN32_FALSE }
+    let cur = hkl_key(Imm32ExtHost.get_keyboard_layout())
+    if (cur.is_some() && hkl_key(hkl) == cur)
+        || Imm32ExtHost.activate_keyboard_layout(hkl, 0u32) != 0u64
+    {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn driver_active(
+    mut st: Imm32ExtState, himc: u64, activate: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some((pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    bump_provider_calls(mut st, pk, 1i32)
+    let r = low_u32(provider_call(prov, API_ACTIVE, himc, activate.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)).cast_signed()
+    bump_provider_calls(mut st, pk, -1i32)
+    r
+}
+
+priv fn driver_notify_selected(
+    mut st: Imm32ExtState, himc: u64, action: u32, index: u32, value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some((pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    bump_provider_calls(mut st, pk, 1i32)
+    let r = low_u32(provider_call(prov, API_NOTIFY, himc, action.to_u64(), index.to_u64(), value.to_u64(), 0u64, 0u64)).cast_signed()
+    bump_provider_calls(mut st, pk, -1i32)
+    r
+}
+
+priv fn driver_virtual_key(
+    mut st: Imm32ExtState, hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if hwnd == 0u64 || Imm32ExtHost.get_keyboard_layout() == DEFAULT_LAYOUT || legacy_paused(st, hwnd) {
+        return VK_PROCESSKEY
+    }
+    let himc = window_input_context(mut st, hwnd)
+    let tid = current_tid_u32()
+    if st.contexts.get_view(himc) is .Some(c) {
+        if c.owner == tid { return c.selection.key }
+    }
+    VK_PROCESSKEY
+}
+
+/// `ImmProcessKey(hWnd, hKL, uVKey, lParam, dwReserved)`.
+pub fn imm_process_key(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    hkl: u64,
+    vkey: u32,
+    lparam: i64,
+    _reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let cur_hkl = hkl_key(Imm32ExtHost.get_keyboard_layout())
+    if hkl == DEFAULT_LAYOUT
+        || cur_hkl.is_none()
+        || hkl_key(hkl) != cur_hkl
+        || vkey > 255u32 || vkey == VK_PROCESSKEY || legacy_paused(st, hwnd)
+    {
+        return WIN32_FALSE
+    }
+    let himc = window_input_context(mut st, hwnd)
+    let .Some((pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    let .Some(kbd) = Imm32ExtHost.get_keyboard_state() else { return WIN32_FALSE }
+    if kbd.len() < 256u64 || legacy_paused(st, hwnd) || window_input_context(mut st, hwnd) != himc {
+        return WIN32_FALSE
+    }
+    let tid = current_tid_u32()
+    let revision = 0u64
+    if st.contexts.remove(himc) is .Some(ctx) {
+        if ctx.owner != tid {
+            st.contexts.insert(himc, move ctx)
+            return WIN32_FALSE
+        }
+        revision = selection_begin_key(mut ctx.selection, hwnd)
+        st.contexts.insert(himc, move ctx)
+    } else {
+        return WIN32_FALSE
+    }
+    let .Some(kbd_va) = stage_alloc_bytes(mut st, kbd.view_range(0u64, 256u64)) else { return WIN32_FALSE }
+    bump_provider_calls(mut st, pk, 1i32)
+    let acc_ret = provider_call(prov, API_PROCESS_KEY, himc, vkey.to_u64(), lparam.cast_unsigned(), kbd_va, 0u64, 0u64)
+    bump_provider_calls(mut st, pk, -1i32)
+    heap_free_raw(mut st, kbd_va)
+    let accepted = low_u32(acc_ret).cast_signed() != WIN32_FALSE
+    if window_input_context(mut st, hwnd) != himc || legacy_paused(st, hwnd) { return WIN32_FALSE }
+    if st.contexts.remove(himc) is .Some(ctx) {
+        let valid = ctx.owner == tid && ctx.selection.key_revision == revision
+            && ctx.selection.ime_provider_id == prov.id
+        if valid {
+            ctx.selection.key = if accepted { vkey } else { VK_PROCESSKEY }
+        }
+        st.contexts.insert(himc, move ctx)
+        if valid && accepted { return WIN32_TRUE }
+    }
+    WIN32_FALSE
+}
+
+/// `ImmTranslateMessage(hWnd, message, wParam, lParam)`.
+pub fn imm_translate_message(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    msg: u32,
+    _wp: u64,
+    lp: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if (msg != WM_KEYDOWN && msg != WM_KEYUP)
+        || Imm32ExtHost.get_keyboard_layout() == DEFAULT_LAYOUT
+        || legacy_paused(st, hwnd)
+    {
+        return WIN32_FALSE
+    }
+    let himc = window_input_context(mut st, hwnd)
+    let .Some((pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    let tid = current_tid_u32()
+    let vk = VK_PROCESSKEY
+    let revision = 0u64
+    if st.contexts.remove(himc) is .Some(ctx) {
+        if ctx.owner != tid {
+            st.contexts.insert(himc, move ctx)
+            return WIN32_FALSE
+        }
+        vk = ctx.selection.key
+        ctx.selection.key = VK_PROCESSKEY
+        revision = ctx.selection.key_revision
+        st.contexts.insert(himc, move ctx)
+    } else {
+        return WIN32_FALSE
+    }
+    if vk == VK_PROCESSKEY { return WIN32_FALSE }
+    let .Some(kbd) = Imm32ExtHost.get_keyboard_state() else { return WIN32_FALSE }
+    if kbd.len() < 256u64 { return WIN32_FALSE }
+    let scan = (low_u32(lp.cast_unsigned()) >> 16u32) & 0xFFFFu32
+    if (prov.info[1u64] & IME_PROP_KBD_CHAR_FIRST) != 0u32 {
+        let ch: u16 = if provider_is_wide(prov) {
+            Imm32ExtHost.to_unicode_ex(vk, scan, kbd.view_range(0u64, 256u64), Imm32ExtHost.get_keyboard_layout()) ?? 0u16
+        } else {
+            Imm32ExtHost.to_ascii(vk, scan, kbd.view_range(0u64, 256u64)) ?? 0u16
+        }
+        vk = vk | (ch.to_u32() << 16u32)
+    }
+    let .Some(kbd_va) = stage_alloc_bytes(mut st, kbd.view_range(0u64, 256u64)) else { return WIN32_FALSE }
+    let .Some(list_va) = heap_alloc_zero(mut st, TRANSLIST_SIZE) else {
+        heap_free_raw(mut st, kbd_va)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(list_va, TRANSLIST_CAP.to_u32())
+    bump_provider_calls(mut st, pk, 1i32)
+    let count_u64 = provider_call(prov, API_TO_ASCII, vk.to_u64(), scan.to_u64(), kbd_va, list_va, 0u64, himc)
+    bump_provider_calls(mut st, pk, -1i32)
+    heap_free_raw(mut st, kbd_va)
+    let count = low_u32(count_u64).to_u64()
+    let raw_list_opt = guest_read_vec(list_va, TRANSLIST_SIZE)
+    heap_free_raw(mut st, list_va)
+    let .Some(raw_list) = move raw_list_opt else { return WIN32_FALSE }
+    let cur_rev: Option<u64> = if st.contexts.get_view(himc) is .Some(c) {
+        if c.owner == tid { .Some(c.selection.key_revision) } else { .None }
+    } else {
+        .None
+    }
+    if count == 0u64 || count >= TRANSLIST_CAP || window_input_context(mut st, hwnd) != himc
+        || legacy_paused(st, hwnd) || cur_rev != .Some(revision)
+    {
+        return WIN32_FALSE
+    }
+    for i in 0u64..count {
+        let base = 8u64 + i * TRANSMSG_SIZE
+        let m = std.bytes.load_u32_le(raw_list.view_of(), base)
+        let w = std.bytes.load_u64_le(raw_list.view_of(), base + 8u64)
+        let l = std.bytes.load_u64_le(raw_list.view_of(), base + 16u64).cast_signed()
+        if !Imm32ExtHost.post_message_w(hwnd, m, w, l) { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Driver composition & conversion (`driver/{composition,conversion}.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn stage_comp_input(
+    mut st: Imm32ExtState,
+    ptr_va: u64,
+    bytes: u32,
+    from_wide: bool,
+    to_wide: bool,
+) -> Option<(u64, u64, bool)> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if bytes == 0u32 {
+        return .Some((if ptr_va == 0u64 { 0u64 } else { ptr_va }, 0u64, false))
+    }
+    let count = bytes.to_u64()
+    if count > MAX_OUTPUT || !is_accessible_nonnull(ptr_va, count, false) { return .None }
+    let .Some(src) = guest_read_vec(ptr_va, count) else { return .None }
+    let out: Vec<u8> = if from_wide == to_wide {
+        move src
+    } else if from_wide {
+        if (count & 1u64) != 0u64 { return .None }
+        let .Some(text) = utf16le_to_str_strict(src.view_of()) else { return .None }
+        std.bytes.of_str(text)
+    } else {
+        let .Some(text) = utf8_to_str_strict(src.view_of()) else { return .None }
+        win32_rt_base.utf8_to_utf16le(text)
+    }
+    let n = out.len()
+    let .Some(va) = stage_alloc_bytes(mut st, out.view_of()) else { return .None }
+    .Some((va, n, true))
+}
+
+priv fn driver_set_composition(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    comp_va: u64,
+    comp_len: u32,
+    read_va: u64,
+    read_len: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some((pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    if index == SCS_SETSTR && wide && ((comp_len | read_len) & 1u32) != 0u32 { return WIN32_FALSE }
+    let pw = provider_is_wide(prov)
+    if pw != wide && index != SCS_SETSTR {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let .Some((c_va, c_len, c_owned)) = stage_comp_input(mut st, comp_va, comp_len, wide, pw) else {
+        return WIN32_FALSE
+    }
+    let .Some((r_va, r_len, r_owned)) = stage_comp_input(mut st, read_va, read_len, wide, pw) else {
+        if c_owned { heap_free_raw(mut st, c_va) }
+        return WIN32_FALSE
+    }
+    bump_provider_calls(mut st, pk, 1i32)
+    let ret = provider_call(prov, API_COMPOSITION, himc, index.to_u64(), c_va, c_len, r_va, r_len)
+    bump_provider_calls(mut st, pk, -1i32)
+    if c_owned { heap_free_raw(mut st, c_va) }
+    if r_owned { heap_free_raw(mut st, r_va) }
+    low_u32(ret).cast_signed()
+}
+
+priv fn conversion_list_impl(
+    mut st: Imm32ExtState,
+    hkl: u64,
+    himc: u64,
+    src_va: u64,
+    out_va: u64,
+    len: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if src_va == 0u64 || flags < 1u32 || flags > 3u32
+        || (himc != 0u64 && read_input_snapshot(st, himc, false).is_none())
+        || (len != 0u32 && out_va == 0u64)
+    {
+        return 0u32
+    }
+    let .Some((pk, prov)) = acquire_provider(mut st, hkl) else { return 0u32 }
+    bump_provider_calls(mut st, pk, 1i32)
+    let pw = provider_is_wide(prov)
+    let res = 0u32
+    if read_guest_text_checked(src_va, !wide, MAX_UNITS) is .Some(text) {
+        if stage_alloc_text(mut st, text, pw) is .Some(txt_va) {
+            let req = low_u32(provider_call(prov, API_CONVERSION, himc, txt_va, 0u64, 0u64, flags.to_u64(), 0u64)).to_u64()
+            if req > 0u64 && req <= MAX_OUTPUT {
+                if flags == 3u32 {
+                    if pw != wide {
+                        set_last_error(ERROR_NOT_SUPPORTED)
+                    } else {
+                        res = req.to_u32()
+                    }
+                } else if req >= 28u64 {
+                    if len == 0u32 && pw == wide {
+                        res = req.to_u32()
+                    } else if heap_alloc_zero(mut st, req) is .Some(buf_va) {
+                        let used = low_u32(provider_call(prov, API_CONVERSION, himc, txt_va, buf_va, req, flags.to_u64(), 0u64)).to_u64()
+                        if used >= 28u64 && used <= req {
+                            if guest_read_vec(buf_va, used) is .Some(raw) {
+                                if (slice_rd_u32(raw.view_of(), 0u64) ?? 0u32).to_u64() == used {
+                                    if convert_provider_list(raw.view_of(), 0u64, pw, wide, len) is .Some((sz, conv)) {
+                                        if len == 0u32 {
+                                            res = sz
+                                        } else if is_accessible(out_va, conv.len(), true) && guest_write_slice(out_va, conv.view_of()) {
+                                            res = sz
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        heap_free_raw(mut st, buf_va)
+                    }
+                }
+            }
+            heap_free_raw(mut st, txt_va)
+        }
+    }
+    finish_with_ime(mut st, pk, prov)
+    res
+}
+
+/// `ImmGetConversionListA(hKL, hIMC, lpSrc, lpDst, dwBufLen, uFlag)`.
+pub fn imm_get_conversion_list_a(
+    mut st: Imm32ExtState, hkl: u64, himc: u64, src_va: u64, out_va: u64, len: u32, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    conversion_list_impl(mut st, hkl, himc, src_va, out_va, len, flags, false)
+}
+
+/// `ImmGetConversionListW(hKL, hIMC, lpSrc, lpDst, dwBufLen, uFlag)`.
+pub fn imm_get_conversion_list_w(
+    mut st: Imm32ExtState, hkl: u64, himc: u64, src_va: u64, out_va: u64, len: u32, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    conversion_list_impl(mut st, hkl, himc, src_va, out_va, len, flags, true)
+}

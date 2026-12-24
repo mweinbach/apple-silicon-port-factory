@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/system.rs (adapted from
+// Wine 12.0-rc2 dlls/imm32/imm.c, include/immdev.h, and ReactOS
+// sdk/include/reactos/imm32_undoc.h).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// `IMEINFOEX` (352 B) layout/info queries (`ImmGetImeInfoEx`, `ImmLoadLayout`),
+/// console activation (`ImmSetActiveContextConsoleIME`), `WM_IME_SYSTEM`
+/// dispatch (`ImmSystemHandler`), and `IMEMENUINFO` v1 mapped-file serialization
+/// (`ImmPutImeMenuItemsIntoMappedFile`).
+namespace win32_imm32_ext
+
+pub const IMEINFOEX_SIZE: u64 = 352u64
+pub const IMEINFOEX_LOAD_FLAG_OFF: u64 = 0x04Cu64
+pub const IMEINFOEX_PROD_VER_OFF: u64 = 0x050u64
+pub const IMEINFOEX_WIN_VER_OFF: u64 = 0x054u64
+pub const IMEINFOEX_DESC_OFF: u64 = 0x058u64
+pub const IMEINFOEX_DESC_CHARS: u64 = 50u64
+pub const IMEINFOEX_FILE_OFF: u64 = 0x0BCu64
+pub const IMEINFOEX_FILE_CHARS: u64 = 80u64
+
+pub const IME_INFO_EX_KEYBOARD_LAYOUT: u32 = 0u32
+pub const IME_INFO_EX_KEYBOARD_LAYOUT_TFS: u32 = 1u32
+pub const IME_INFO_EX_IME_FILE_NAME: u32 = 3u32
+
+priv const IMS_SENDNOTIFICATION: u64 = 0x1Fu64
+priv const IMS_COMPLETECOMPSTR: u64 = 0x20u64
+priv const IMS_SETLANGBAND: u64 = 0x23u64
+priv const IMS_UNSETLANGBAND: u64 = 0x24u64
+
+priv const IMEMENUINFO_MAPPING_NAME: str = "ImmMenuInfo"
+priv const IMEMENUINFO_HEADER_SIZE: u64 = 56u64
+priv const IMEMENUITEMINFOW_SIZE: u64 = 208u64
+priv const MAX_MENU_MAPPING_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn is_ime_hkl(hkl: u64) -> bool {
+    (hkl & 0xF000_0000u64) == 0xE000_0000u64
+}
+
+/// `ImmGetImeInfoEx(pImeInfoEx, SearchType, pvSearchKey)`.
+pub fn imm_get_ime_info_ex(
+    st: Imm32ExtState,
+    out_va: u64,
+    search_type: u32,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if out_va == 0u64 || key_va == 0u64 || !is_accessible(out_va, IMEINFOEX_SIZE, true) {
+        return WIN32_FALSE
+    }
+    if search_type == IME_INFO_EX_KEYBOARD_LAYOUT || search_type == IME_INFO_EX_KEYBOARD_LAYOUT_TFS {
+        if !is_accessible(key_va, 8u64, false) { return WIN32_FALSE }
+        let .Some(hkl) = guest_rd_u64(key_va) else { return WIN32_FALSE }
+        let tfs_disabled = search_type == IME_INFO_EX_KEYBOARD_LAYOUT_TFS
+            && ctf_imm_is_text_frame_service_disabled(st) != WIN32_FALSE
+        if !is_ime_hkl(hkl) && (ctf_imm_is_cicero_enabled(st) == WIN32_FALSE || tfs_disabled) {
+            return WIN32_FALSE
+        }
+        let .Some(rec) = Imm32ExtHost.get_ime_info_ex(IME_INFO_EX_KEYBOARD_LAYOUT, hkl, "") else {
+            return WIN32_FALSE
+        }
+        if rec.len() < IMEINFOEX_SIZE { return WIN32_FALSE }
+        let slice = vec_copy_slice(rec.view_of(), 0u64, IMEINFOEX_SIZE)
+        return if guest_write_slice(out_va, slice.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if search_type == IME_INFO_EX_IME_FILE_NAME {
+        let .Some(name) = read_guest_text_checked(key_va, false, IMEINFOEX_FILE_CHARS) else {
+            return WIN32_FALSE
+        }
+        if name.is_empty() { return WIN32_FALSE }
+        let .Some(rec) = Imm32ExtHost.get_ime_info_ex(IME_INFO_EX_IME_FILE_NAME, 0u64, name) else {
+            return WIN32_FALSE
+        }
+        if rec.len() < IMEINFOEX_SIZE { return WIN32_FALSE }
+        let slice = vec_copy_slice(rec.view_of(), 0u64, IMEINFOEX_SIZE)
+        return if guest_write_slice(out_va, slice.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    WIN32_FALSE
+}
+
+/// `ImmLoadLayout(hKL, pImeInfoEx)`.
+pub fn imm_load_layout(
+    st: Imm32ExtState,
+    hkl: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if hkl == 0u64 || !is_accessible_nonnull(out_va, IMEINFOEX_SIZE, true) {
+        return WIN32_FALSE
+    }
+    let use_layout_key = is_ime_hkl(hkl) || ctf_imm_is_cicero_enabled(st) == WIN32_FALSE
+    let ime_file: str = ""
+    let reg_desc: Option<str> = .None
+    if use_layout_key {
+        let hex = format_hex_lower_32(low_u32(hkl))
+        let subkey = "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\${hex}"
+        let .Some(f) = reg_hklm_string(subkey, "Ime File") else { return WIN32_FALSE }
+        ime_file = move f
+        reg_desc = reg_hklm_string(subkey, "Layout Text")
+    } else {
+        let .Some(f) = reg_hklm_string(r"Software\Microsoft\Windows NT\CurrentVersion\IMM", "IME File") else {
+            return WIN32_FALSE
+        }
+        ime_file = move f
+    }
+    if ime_file.is_empty() { return WIN32_FALSE }
+    let .Some((sys_path, file_name)) = provider_path(ime_file) else { return WIN32_FALSE }
+    let prod_ver_ms = 0u32
+    let desc: Option<str> = .None
+    match probe_staged_ime(sys_path) {
+        .Valid { prod_ver_ms: pv, desc: pd } => {
+            prod_ver_ms = pv
+            desc = if pd.is_some() { move pd } else { move reg_desc }
+        }
+        .Absent => {
+            desc = move reg_desc
+        }
+        .Invalid => return WIN32_FALSE
+    }
+    let info = vec_zeros(IMEINFOEX_SIZE)
+    ic_wr_u64(mut info, 0u64, hkl)
+    vec_put_u32(mut info, IMEINFOEX_LOAD_FLAG_OFF, 0u32)
+    vec_put_u32(mut info, IMEINFOEX_PROD_VER_OFF, prod_ver_ms)
+    vec_put_u32(mut info, IMEINFOEX_WIN_VER_OFF, IMEVER_0400)
+    if desc is .Some(d) {
+        let _ = encode_fixed_vec(mut info, IMEINFOEX_DESC_OFF, IMEINFOEX_DESC_CHARS * 2u64, true, d)
+    }
+    let _ = encode_fixed_vec(mut info, IMEINFOEX_FILE_OFF, IMEINFOEX_FILE_CHARS * 2u64, true, file_name)
+    if guest_write_slice(out_va, info.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmSetActiveContextConsoleIME(hWnd, fFlag)`.
+pub fn imm_set_active_context_console_ime(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    flag: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let himc = imm_get_context_core(mut st, hwnd)
+    if himc == 0u64 { return WIN32_FALSE }
+    let ok = imm_set_active_context(mut st, hwnd, himc, flag)
+    let _ = imm_release_context_core(mut st, hwnd, himc)
+    ok
+}
+
+/// `ImmSystemHandler(hIMC, wParam, lParam)`.
+pub fn imm_system_handler(
+    mut st: Imm32ExtState,
+    himc: u64,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if wp == IMS_SENDNOTIFICATION {
+        let tid = if lp != 0i64 { std.u32.MAX } else { current_tid_u32() }
+        let handles = context_handles(mut st, tid)
+        for h in move handles {
+            if read_input_snapshot(st, h, false) is .Some(ic) {
+                let open = ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
+                let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+                if open == WIN32_FALSE && hwnd != 0u64 && Imm32ExtHost.is_window(hwnd) {
+                    Imm32ExtHost.notify_ime_status(hwnd, 0u32)
+                }
+            }
+        }
+        return 0i64
+    }
+    if wp == IMS_COMPLETECOMPSTR {
+        if himc != 0u64 {
+            let _ = imm_notify_ime_core(mut st, himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0u32)
+        }
+        return 0i64
+    }
+    if wp == IMS_SETLANGBAND || wp == IMS_UNSETLANGBAND {
+        let hwnd = lp.cast_unsigned()
+        if hwnd == 0u64 || !Imm32ExtHost.is_window(hwnd) { return 0i64 }
+        let enable: i64 = if wp == IMS_SETLANGBAND { 1i64 } else { 0i64 }
+        return Imm32ExtHost.send_message_w(hwnd, WM_USER_LANGBAND, 0u64, enable)
+    }
+    0i64
+}
+
+priv fn serialize_ime_menu_into_view(
+    mut st: Imm32ExtState,
+    himc: u64,
+    base: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(base, IMEMENUINFO_HEADER_SIZE, true) { return false }
+    let .Some(dw_version) = guest_rd_u32(base) else { return false }
+    let .Some(dw_buf_size) = guest_rd_u32(base + 4u64) else { return false }
+    let .Some(dw_flags) = guest_rd_u32(base + 8u64) else { return false }
+    let .Some(dw_type) = guest_rd_u32(base + 12u64) else { return false }
+    let .Some(dw_parent_off) = guest_rd_u64(base + 16u64) else { return false }
+    let .Some(dw_items_off) = guest_rd_u64(base + 24u64) else { return false }
+    let .Some(dw_count) = guest_rd_u32(base + 32u64) else { return false }
+    if dw_version != 1u32 { return false }
+    let buf_size = dw_buf_size.to_u64()
+    if buf_size < IMEMENUINFO_HEADER_SIZE || buf_size > MAX_MENU_MAPPING_BYTES
+        || !is_accessible(base, buf_size, true)
+    {
+        return false
+    }
+    let parent_va = 0u64
+    if dw_parent_off != 0u64 {
+        let .Some(pend) = checked_add64(dw_parent_off, IMEMENUITEMINFOW_SIZE) else { return false }
+        if dw_parent_off < IMEMENUINFO_HEADER_SIZE || pend > buf_size { return false }
+        parent_va = base + dw_parent_off
+    }
+    if dw_items_off != 0u64 && (dw_items_off < IMEMENUINFO_HEADER_SIZE || dw_items_off > buf_size) {
+        return false
+    }
+    let req_bytes = 0u64
+    let temp_va = 0u64
+    if dw_count > 0u32 {
+        if dw_items_off == 0u64 { return false }
+        let .Some(rb) = checked_mul64(dw_count.to_u64(), IMEMENUITEMINFOW_SIZE) else { return false }
+        let .Some(iend) = checked_add64(dw_items_off, rb) else { return false }
+        if iend > buf_size { return false }
+        let .Some(tp) = heap_alloc_zero(mut st, rb) else { return false }
+        req_bytes = rb
+        temp_va = tp
+    }
+    let count = imm_get_ime_menu_items_w(mut st, himc, dw_flags, dw_type, parent_va, temp_va, req_bytes.to_u32())
+    let end_off: u64 = if count > 0u32 && temp_va != 0u64 {
+        let .Some(copied) = checked_mul64(count.to_u64(), IMEMENUITEMINFOW_SIZE) else {
+            heap_free_raw(mut st, temp_va)
+            return false
+        }
+        let .Some(eo) = checked_add64(dw_items_off, copied) else {
+            heap_free_raw(mut st, temp_va)
+            return false
+        }
+        if eo > buf_size || !guest_move(base + dw_items_off, temp_va, copied) {
+            heap_free_raw(mut st, temp_va)
+            return false
+        }
+        eo
+    } else if dw_items_off != 0u64 {
+        dw_items_off
+    } else {
+        IMEMENUINFO_HEADER_SIZE
+    }
+    if temp_va != 0u64 { heap_free_raw(mut st, temp_va) }
+    let _ = guest_wr_u32(base + 32u64, count)
+    let _ = guest_wr_u64(base + 40u64, 0u64)
+    let _ = guest_wr_u64(base + 48u64, end_off)
+    true
+}
+
+/// `ImmPutImeMenuItemsIntoMappedFile(hIMC)`.
+pub fn imm_put_ime_menu_items_into_mapped_file(
+    mut st: Imm32ExtState,
+    himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if himc == 0u64 || context_owner(st, himc) != .Some(current_tid_u32()) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let mapping = Imm32ExtHost.open_file_mapping_w(FILE_MAP_ALL_ACCESS, IMEMENUINFO_MAPPING_NAME)
+    if mapping == 0u64 { return WIN32_FALSE }
+    let view = Imm32ExtHost.map_view_of_file(mapping, FILE_MAP_ALL_ACCESS)
+    if view == 0u64 {
+        Imm32ExtHost.close_handle(mapping)
+        return WIN32_FALSE
+    }
+    let ok = serialize_ime_menu_into_view(mut st, himc, view)
+    Imm32ExtHost.unmap_view_of_file(view)
+    Imm32ExtHost.close_handle(mapping)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}

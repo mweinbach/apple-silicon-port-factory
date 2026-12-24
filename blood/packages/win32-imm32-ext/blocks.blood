@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/blocks.rs (adapted from
+// Wine 12.0-rc2 dlls/imm32/imm.c and include/immdev.h).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// `HIMCC` block creation, bounded `CANDIDATEINFO` / `CANDIDATELIST` /
+/// `GUIDELINE` readers, cross-encoding `CANDIDATELIST` conversion with offset
+/// alias preservation, and `TRANSMSG` FIFO queue popping.
+namespace win32_imm32_ext
+
+priv const LIST_HEADER: u64 = 24u64
+priv const CANDIDATELIST_MIN_SIZE: u32 = 28u32
+priv const MAX_CANDIDATE_LISTS: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+priv struct TransMsg {
+    message: u32
+    wp: u64
+    lp: i64
+}
+
+/// Read the entire byte contents of `himcc` via a short-lived lock/unlock.
+priv fn imcc_read_all(
+    mut st: Imm32ExtState,
+    handle: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 { return .None }
+    let ptr = imm_lock_imcc(mut st, handle)
+    if ptr == 0u64 { return .None }
+    let sz = imm_get_imcc_size(st, handle).to_u64()
+    let data: Option<Vec<u8>> = if sz == 0u64 {
+        .Some(Vec.new())
+    } else if !is_accessible(ptr, sz, false) {
+        .None
+    } else {
+        guest_read_vec(ptr, sz)
+    }
+    let _ = imm_unlock_imcc(mut st, handle)
+    move data
+}
+
+/// Write `bytes` into `himcc` (must already fit) via a short-lived lock/unlock.
+priv fn imcc_write_all(
+    mut st: Imm32ExtState,
+    handle: u64,
+    bytes: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 { return false }
+    let ptr = imm_lock_imcc(mut st, handle)
+    if ptr == 0u64 { return false }
+    let sz = imm_get_imcc_size(st, handle).to_u64()
+    let ok = bytes.len() <= sz && is_accessible(ptr, bytes.len(), true) && guest_write_slice(ptr, bytes)
+    let _ = imm_unlock_imcc(mut st, handle)
+    ok
+}
+
+/// Allocate an `HIMCC` of `size` bytes, optionally storing `dwSize` at offset `0`.
+priv fn imcc_create(
+    mut st: Imm32ExtState,
+    size: u64,
+    has_size_field: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if size > std.u32.MAX.to_u64() { return .None }
+    let h = imm_create_imcc(mut st, size.to_u32())
+    if h == 0u64 { return .None }
+    if has_size_field {
+        let hdr: [u8; 4] = [
+            (size & 0xFFu64).to_u8()
+            ((size >> 8u64) & 0xFFu64).to_u8()
+            ((size >> 16u64) & 0xFFu64).to_u8()
+            ((size >> 24u64) & 0xFFu64).to_u8()
+        ]
+        if !imcc_write_all(mut st, h, hdr) {
+            let _ = imm_destroy_imcc(mut st, h)
+            return .None
+        }
+    }
+    .Some(h)
+}
+
+/// Return the validated `dwSize` prefix length (`>= header` and `<= data.len()`).
+priv fn sized_len(data: [u8], start: u64, header: u64) -> Option<u64> {
+    if start > data.len() { return .None }
+    let avail = data.len() - start
+    if avail < 4u64 { return .None }
+    let sz = std.bytes.load_u32_le(data, start).to_u64()
+    if sz < header || sz > avail { return .None }
+    .Some(sz)
+}
+
+/// Read a `(count, offset)` pair at `at` within `data[0..limit]`.
+/// Returns `(byte_start, byte_len)`.
+priv fn block_field(data: [u8], limit: u64, header: u64, at: u64, unit: u64) -> Option<(u64, u64)> {
+    let .Some(pair_end) = checked_add64(at, 8u64) else { return .None }
+    if pair_end > limit || limit > data.len() { return .None }
+    let raw_count = std.bytes.load_u32_le(data, at).to_u64()
+    let .Some(len) = checked_mul64(raw_count, unit) else { return .None }
+    if len == 0u64 { return .Some((0u64, 0u64)) }
+    let start = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+    if start < header { return .None }
+    let .Some(end) = checked_add64(start, len) else { return .None }
+    if end > limit { return .None }
+    .Some((start, len))
+}
+
+/// Convert a `CANDIDATELIST` starting at `source[base..]` between UTF-8 and UTF-16LE.
+/// Keeps repeated string offsets aliased and bounds distinct string scanning by
+/// `remaining` so overlapping offsets cannot cause quadratic work.
+priv fn convert_provider_list(
+    source: [u8],
+    base: u64,
+    from_wide: bool,
+    wide: bool,
+    capacity: u32,
+) -> Option<(u32, Vec<u8>)> {
+    let .Some(list_len) = sized_len(source, base, LIST_HEADER) else { return .None }
+    let .Some(count_u32) = slice_rd_u32(source, base + 8u64) else { return .None }
+    let count = count_u32.to_u64()
+    let .Some(off_bytes) = checked_mul64(count, 4u64) else { return .None }
+    let .Some(prefix) = checked_add64(LIST_HEADER, off_bytes) else { return .None }
+    if count == 0u64 || prefix > list_len { return .None }
+
+    let emit = capacity != 0u32
+    let convert = from_wide != wide
+    let size: u64 = if convert { prefix } else { list_len }
+    if emit && size > capacity.to_u64() { return .None }
+
+    let output: Vec<u8> = if emit && convert {
+        vec_copy_slice(source, base, prefix)
+    } else {
+        Vec.new()
+    }
+    let offsets: Map<u64, u32> = Map.new()
+    let remaining = list_len - prefix
+
+    for i in 0u64..count {
+        let slot = LIST_HEADER + i * 4u64
+        let .Some(off_u32) = slice_rd_u32(source, base + slot) else { return .None }
+        let offset = off_u32.to_u64()
+        if offset < prefix || offset >= list_len { return .None }
+        let dest: u32 = if offsets.get_cloned(offset) is .Some(existing) {
+            existing
+        } else {
+            let avail = list_len - offset
+            let text_len = 0u64
+            let term = 0u64
+            if from_wide {
+                let max_units = std.num.min(avail, remaining) / 2u64
+                let found = false
+                let u_idx = 0u64
+                while u_idx < max_units {
+                    if std.bytes.load_u16_le(source, base + offset + u_idx * 2u64) == 0u16 {
+                        found = true
+                        break
+                    }
+                    u_idx += 1u64
+                }
+                if !found { return .None }
+                text_len = u_idx * 2u64
+                term = 2u64
+            } else {
+                let max_bytes = std.num.min(avail, remaining)
+                let found = false
+                let b_idx = 0u64
+                while b_idx < max_bytes {
+                    if source[base + offset + b_idx] == 0u8 {
+                        found = true
+                        break
+                    }
+                    b_idx += 1u64
+                }
+                if !found { return .None }
+                text_len = b_idx
+                term = 1u64
+            }
+            if text_len + term > remaining { return .None }
+            remaining -= text_len + term
+            if size > std.u32.MAX.to_u64() { return .None }
+            let d = size.to_u32()
+            if convert {
+                if wide {
+                    let raw = vec_copy_slice(source, base + offset, text_len)
+                    let .Some(narrow) = utf8_to_str_strict(raw.view_of()) else { return .None }
+                    let enc = win32_rt_base.utf8_to_utf16le_z(narrow)
+                    let .Some(next_sz) = checked_add64(size, enc.len()) else { return .None }
+                    if next_sz > std.u32.MAX.to_u64() || (emit && next_sz > capacity.to_u64()) {
+                        return .None
+                    }
+                    size = next_sz
+                    if emit {
+                        vec_append_slice(mut output, enc.view_of(), 0u64, enc.len())
+                    }
+                } else {
+                    let .Some(alen) = ansi_size_utf16(source, base + offset, text_len) else { return .None }
+                    let .Some(need) = checked_add64(alen, 1u64) else { return .None }
+                    let .Some(next_sz) = checked_add64(size, need) else { return .None }
+                    if next_sz > std.u32.MAX.to_u64() || (emit && next_sz > capacity.to_u64()) {
+                        return .None
+                    }
+                    size = next_sz
+                    if emit {
+                        let (enc, _) = ansi_prefix_utf16(source, base + offset, text_len, alen)
+                        vec_append_slice(mut output, enc.view_of(), 0u64, enc.len())
+                        output.push(0u8)
+                    }
+                }
+            }
+            offsets.insert(offset, d)
+            d
+        }
+        if emit && convert {
+            vec_put_u32(mut output, slot, dest)
+        }
+    }
+
+    if size > std.u32.MAX.to_u64() { return .None }
+    let out_sz = size.to_u32()
+    if emit {
+        if convert {
+            vec_put_u32(mut output, 0u64, out_sz)
+        } else {
+            output = vec_copy_slice(source, base, size)
+        }
+    }
+    .Some((out_sz, move output))
+}
+
+priv fn convert_list(source: [u8], base: u64, wide: bool, capacity: u32) -> Option<(u32, Vec<u8>)> {
+    convert_provider_list(source, base, true, wide, capacity)
+}
+
+priv fn candidate_info_count(data: [u8]) -> Option<u32> {
+    if sized_len(data, 0u64, CANDIDATE_INFO_SIZE).is_none() { return .None }
+    let .Some(count) = slice_rd_u32(data, 4u64) else { return .None }
+    if count <= MAX_CANDIDATE_LISTS { .Some(count) } else { .None }
+}
+
+priv fn list_offset_at(data: [u8], index: u32) -> Option<u64> {
+    let .Some(off_u32) = slice_rd_u32(data, 8u64 + 4u64 * index.to_u64()) else { return .None }
+    let off = off_u32.to_u64()
+    if off < CANDIDATE_INFO_SIZE || off > data.len() { return .None }
+    .Some(off)
+}
+
+priv fn copy_exact_guest(
+    buf_va: u64,
+    len: u32,
+    bytes: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if bytes.len() > std.u32.MAX.to_u64() { return 0u32 }
+    let sz = bytes.len().to_u32()
+    if len == 0u32 { return sz }
+    if len < sz || !is_accessible(buf_va, bytes.len(), true) { return 0u32 }
+    if !bytes.is_empty() && !guest_write_slice(buf_va, bytes) { return 0u32 }
+    sz
+}
+
+priv fn candidate_list_impl(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    len: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
+    let h_cand = ic_rd_u64(ic.view_of(), IC_OFF_CAND_INFO)
+    let .Some(data) = imcc_read_all(mut st, h_cand) else { return 0u32 }
+    let .Some(count) = candidate_info_count(data.view_of()) else { return 0u32 }
+    if index >= count { return 0u32 }
+    let .Some(off) = list_offset_at(data.view_of(), index) else { return 0u32 }
+    let .Some((sz, bytes)) = convert_list(data.view_of(), off, wide, len) else { return 0u32 }
+    if len == 0u32 { sz } else { copy_exact_guest(buf_va, len, bytes.view_of()) }
+}
+
+/// `ImmGetCandidateListA(hIMC, deIndex, lpCandList, dwBufLen)`.
+pub fn imm_get_candidate_list_a(
+    mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    candidate_list_impl(mut st, himc, index, buf_va, len, false)
+}
+
+/// `ImmGetCandidateListW(hIMC, deIndex, lpCandList, dwBufLen)`.
+pub fn imm_get_candidate_list_w(
+    mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    candidate_list_impl(mut st, himc, index, buf_va, len, true)
+}
+
+priv fn candidate_count_impl(
+    mut st: Imm32ExtState,
+    himc: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !is_accessible_nonnull(out_va, 4u64, true) { return 0u32 }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
+    let h_cand = ic_rd_u64(ic.view_of(), IC_OFF_CAND_INFO)
+    let .Some(data) = imcc_read_all(mut st, h_cand) else { return 0u32 }
+    let .Some(count) = candidate_info_count(data.view_of()) else { return 0u32 }
+    let .Some(hdr_sz) = slice_rd_u32(data.view_of(), 0u64) else { return 0u32 }
+    let bytes = hdr_sz
+    if !wide {
+        bytes = CANDIDATE_INFO_SIZE.to_u32()
+        for i in 0u32..count {
+            let .Some(raw_off) = slice_rd_u32(data.view_of(), 8u64 + 4u64 * i.to_u64()) else { return 0u32 }
+            let slot_sz: u32 = if raw_off == 0u32 {
+                CANDIDATELIST_MIN_SIZE
+            } else {
+                let .Some(off) = list_offset_at(data.view_of(), i) else { return 0u32 }
+                let .Some((csz, _)) = convert_list(data.view_of(), off, false, 0u32) else { return 0u32 }
+                csz
+            }
+            let .Some(next) = checked_add32(bytes, slot_sz) else { return 0u32 }
+            bytes = next
+        }
+    }
+    let _ = guest_wr_u32(out_va, count)
+    bytes
+}
+
+/// `ImmGetCandidateListCountA(hIMC, lpdwListCount)`.
+pub fn imm_get_candidate_list_count_a(
+    mut st: Imm32ExtState, himc: u64, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    candidate_count_impl(mut st, himc, out_va, false)
+}
+
+/// `ImmGetCandidateListCountW(hIMC, lpdwListCount)`.
+pub fn imm_get_candidate_list_count_w(
+    mut st: Imm32ExtState, himc: u64, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    candidate_count_impl(mut st, himc, out_va, true)
+}
+
+priv fn guideline_impl(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    len: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return 0u32 }
+    let h_gl = ic_rd_u64(ic.view_of(), IC_OFF_GUIDELINE)
+    let .Some(data) = imcc_read_all(mut st, h_gl) else { return 0u32 }
+    let .Some(limit) = sized_len(data.view_of(), 0u64, GUIDELINE_SIZE) else { return 0u32 }
+    if index == 1u32 || index == 2u32 {
+        return slice_rd_u32(data.view_of(), index.to_u64() * 4u64) ?? 0u32
+    }
+    let f_start = 0u64
+    let f_len = 0u64
+    if index == 3u32 {
+        let .Some((s, l)) = block_field(data.view_of(), limit, GUIDELINE_SIZE, 12u64, 2u64) else { return 0u32 }
+        f_start = s
+        f_len = l
+    } else if index == 4u32 {
+        let .Some((s, l)) = block_field(data.view_of(), limit, GUIDELINE_SIZE, 20u64, 1u64) else { return 0u32 }
+        let gl_id = slice_rd_u32(data.view_of(), 8u64) ?? 0u32
+        if !wide && gl_id == 0x29u32 {
+            let sub = vec_copy_slice(data.view_of(), s, l)
+            let .Some((sz, bytes)) = convert_list(sub.view_of(), 0u64, false, len) else { return 0u32 }
+            if len == 0u32 || bytes.is_empty() { return sz }
+            return copy_exact_guest(buf_va, len, bytes.view_of())
+        }
+        f_start = s
+        f_len = l
+    } else {
+        return 0u32
+    }
+    let ansi = index == 3u32 && !wide
+    let sz_u64: u64 = if ansi {
+        let .Some(a) = ansi_size_utf16(data.view_of(), f_start, f_len) else { return 0u32 }
+        a
+    } else {
+        f_len
+    }
+    if sz_u64 > std.u32.MAX.to_u64() { return 0u32 }
+    let sz = sz_u64.to_u32()
+    if len == 0u32 { return sz }
+    if sz > len || !is_accessible(buf_va, sz_u64, true) { return 0u32 }
+    let bytes: Vec<u8> = if ansi {
+        let (enc, _) = ansi_prefix_utf16(data.view_of(), f_start, f_len, sz_u64)
+        move enc
+    } else {
+        vec_copy_slice(data.view_of(), f_start, f_len)
+    }
+    if bytes.is_empty() { sz } else { copy_exact_guest(buf_va, len, bytes.view_of()) }
+}
+
+/// `ImmGetGuideLineA(hIMC, dwIndex, lpBuf, dwBufLen)`.
+pub fn imm_get_guideline_a(
+    mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    guideline_impl(mut st, himc, index, buf_va, len, false)
+}
+
+/// `ImmGetGuideLineW(hIMC, dwIndex, lpBuf, dwBufLen)`.
+pub fn imm_get_guideline_w(
+    mut st: Imm32ExtState, himc: u64, index: u32, buf_va: u64, len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    guideline_impl(mut st, himc, index, buf_va, len, true)
+}
+
+/// Pop the head 24-byte Win64 `TRANSMSG` from `ic.hMsgBuf` and decrement `dwNumMsgBuf`.
+priv fn pop_message(
+    mut st: Imm32ExtState,
+    mut ic: Vec<u8>,
+) -> Option<TransMsg> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let count = ic_rd_u32(ic.view_of(), IC_OFF_MESSAGE_COUNT)
+    if count == 0u32 { return .None }
+    let h_msg = ic_rd_u64(ic.view_of(), IC_OFF_MESSAGES)
+    let .Some(total) = checked_mul64(count.to_u64(), TRANSMSG_SIZE) else { return .None }
+    let ptr = imm_lock_imcc(mut st, h_msg)
+    if ptr == 0u64 { return .None }
+    let blk_sz = imm_get_imcc_size(st, h_msg).to_u64()
+    if total > blk_sz || !is_accessible(ptr, total, true) {
+        let _ = imm_unlock_imcc(mut st, h_msg)
+        return .None
+    }
+    let .Some(msg_id) = guest_rd_u32(ptr) else {
+        let _ = imm_unlock_imcc(mut st, h_msg)
+        return .None
+    }
+    let .Some(wp) = guest_rd_u64(ptr + 8u64) else {
+        let _ = imm_unlock_imcc(mut st, h_msg)
+        return .None
+    }
+    let .Some(lp_raw) = guest_rd_u64(ptr + 16u64) else {
+        let _ = imm_unlock_imcc(mut st, h_msg)
+        return .None
+    }
+    if total > TRANSMSG_SIZE {
+        let _ = guest_move(ptr, ptr + TRANSMSG_SIZE, total - TRANSMSG_SIZE)
+    }
+    let _ = imm_unlock_imcc(mut st, h_msg)
+    ic_wr_u32(mut ic, IC_OFF_MESSAGE_COUNT, count - 1u32)
+    .Some(TransMsg { message: msg_id, wp, lp: lp_raw.cast_signed() })
+}

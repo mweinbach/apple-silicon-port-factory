@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/composition.rs (adapted from
+// Wine 12.0-rc2 dlls/imm32/{imm.c,ime.c} and include/immdev.h).
+// Copyright 1998 Patrik Stridvall, 2002, 2003, 2007 CodeWeavers, Aric Stewart,
+// 2023 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// `COMPOSITIONSTRING` (100 B header) reader/writer, clause & attribute
+/// validation and A/W boundary mapping, `ImmSetCompositionString{A,W}`,
+/// composition completion/cancellation, and `comp_get_core`.
+namespace win32_imm32_ext
+
+priv const PART_READING: u64 = 0u64
+priv const PART_COMPOSING: u64 = 1u64
+priv const PART_RESULT_READING: u64 = 2u64
+priv const PART_RESULT: u64 = 3u64
+
+priv struct CompText {
+    utf16: Vec<u8>
+    clauses: Vec<u8>
+    attrs: Vec<u8>
+}
+
+priv fn CompText.empty() -> CompText {
+    CompText { utf16: Vec.new(), clauses: Vec.new(), attrs: Vec.new() }
+}
+
+priv fn CompText.units(t: CompText) -> u64 {
+    t.utf16.len() / 2u64
+}
+
+priv struct CompDoc {
+    reading: CompText
+    composing: CompText
+    result_reading: CompText
+    result: CompText
+    cursor: u32
+    delta: u32
+    private_bytes: Vec<u8>
+}
+
+priv struct CompQuery {
+    value: i32
+    bytes: Vec<u8>
+    insufficient: bool
+}
+
+priv fn part_str_off(part: u64) -> u64 {
+    match part {
+        0u64 => 20u64
+        1u64 => 44u64
+        2u64 => 68u64
+        _ => 84u64
+    }
+}
+
+priv fn part_clause_off(part: u64) -> u64 {
+    match part {
+        0u64 => 12u64
+        1u64 => 36u64
+        2u64 => 60u64
+        _ => 76u64
+    }
+}
+
+priv fn part_attr_off(part: u64) -> Option<u64> {
+    match part {
+        0u64 => .Some(4u64)
+        1u64 => .Some(28u64)
+        _ => .None
+    }
+}
+
+priv fn comp_append(mut data: Vec<u8>, at: u64, src: [u8], width: u64) -> bool {
+    if src.is_empty() { return true }
+    if data.len() > std.u32.MAX.to_u64() || src.len() > std.u32.MAX.to_u64() { return false }
+    let offset = data.len().to_u32()
+    if checked_add32(offset, src.len().to_u32()).is_none() { return false }
+    vec_put_u32(mut data, at, (src.len() / width).to_u32())
+    vec_put_u32(mut data, at + 4u64, offset)
+    vec_append_slice(mut data, src, 0u64, src.len())
+    true
+}
+
+priv fn comp_read_part(data: [u8], limit: u64, part: u64) -> Option<CompText> {
+    let .Some((ss, sl)) = block_field(data, limit, COMP_HEADER_SIZE, part_str_off(part), 2u64) else { return .None }
+    let .Some((cs, cl)) = block_field(data, limit, COMP_HEADER_SIZE, part_clause_off(part), 1u64) else { return .None }
+    let attrs: Vec<u8> = match part_attr_off(part) {
+        .Some(ao) => {
+            let .Some((as_, al)) = block_field(data, limit, COMP_HEADER_SIZE, ao, 1u64) else { return .None }
+            vec_copy_slice(data, as_, al)
+        }
+        .None => Vec.new()
+    }
+    .Some(CompText {
+        utf16: vec_copy_slice(data, ss, sl)
+        clauses: vec_copy_slice(data, cs, cl)
+        attrs: move attrs
+    })
+}
+
+priv fn comp_read(
+    mut st: Imm32ExtState,
+    ic: [u8],
+) -> Option<CompDoc> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let h_comp = ic_rd_u64(ic, IC_OFF_COMP_STR)
+    let .Some(data) = imcc_read_all(mut st, h_comp) else { return .None }
+    let .Some(limit) = sized_len(data.view_of(), 0u64, COMP_HEADER_SIZE) else { return .None }
+    let .Some(cursor) = slice_rd_u32(data.view_of(), 52u64) else { return .None }
+    let .Some(delta) = slice_rd_u32(data.view_of(), 56u64) else { return .None }
+    let .Some((ps, pl)) = block_field(data.view_of(), limit, COMP_HEADER_SIZE, 92u64, 1u64) else { return .None }
+    let .Some(reading) = comp_read_part(data.view_of(), limit, PART_READING) else { return .None }
+    let .Some(composing) = comp_read_part(data.view_of(), limit, PART_COMPOSING) else { return .None }
+    let .Some(result_reading) = comp_read_part(data.view_of(), limit, PART_RESULT_READING) else { return .None }
+    let .Some(result) = comp_read_part(data.view_of(), limit, PART_RESULT) else { return .None }
+    .Some(CompDoc {
+        reading: move reading
+        composing: move composing
+        result_reading: move result_reading
+        result: move result
+        cursor
+        delta
+        private_bytes: vec_copy_slice(data.view_of(), ps, pl)
+    })
+}
+
+priv fn comp_write_part(mut bytes: Vec<u8>, t: CompText, part: u64) -> bool {
+    if !comp_append(mut bytes, part_str_off(part), t.utf16.view_of(), 2u64) { return false }
+    if !comp_append(mut bytes, part_clause_off(part), t.clauses.view_of(), 1u64) { return false }
+    if part_attr_off(part) is .Some(ao) {
+        if !comp_append(mut bytes, ao, t.attrs.view_of(), 1u64) { return false }
+    }
+    true
+}
+
+priv fn comp_write(
+    mut st: Imm32ExtState,
+    doc: CompDoc,
+    mut ic: Vec<u8>,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let bytes = vec_zeros(COMP_HEADER_SIZE)
+    vec_put_u32(mut bytes, 52u64, doc.cursor)
+    vec_put_u32(mut bytes, 56u64, doc.delta)
+    if !comp_write_part(mut bytes, doc.reading, PART_READING) { return false }
+    if !comp_write_part(mut bytes, doc.composing, PART_COMPOSING) { return false }
+    if !comp_write_part(mut bytes, doc.result_reading, PART_RESULT_READING) { return false }
+    if !comp_write_part(mut bytes, doc.result, PART_RESULT) { return false }
+    if !comp_append(mut bytes, 92u64, doc.private_bytes.view_of(), 1u64) { return false }
+    if bytes.len() > std.u32.MAX.to_u64() { return false }
+    let sz = bytes.len().to_u32()
+    vec_put_u32(mut bytes, 0u64, sz)
+    let old_h = ic_rd_u64(ic.view_of(), IC_OFF_COMP_STR)
+    let new_h = imm_resize_imcc(mut st, old_h, sz)
+    if new_h == 0u64 { return false }
+    ic_wr_u64(mut ic, IC_OFF_COMP_STR, new_h)
+    imcc_write_all(mut st, new_h, bytes.view_of())
+}
+
+priv fn scalar_widths(cp: u32, to_ansi: bool) -> (u64, u64) {
+    if to_ansi {
+        (scalar_utf16_len(cp), scalar_utf8_len(cp))
+    } else {
+        (scalar_utf8_len(cp), scalar_utf16_len(cp))
+    }
+}
+
+priv fn map_offsets(
+    utf16: [u8],
+    u_start: u64,
+    u_len: u64,
+    offsets: [u8],
+    o_start: u64,
+    o_len: u64,
+    to_ansi: bool,
+) -> Option<Vec<u8>> {
+    if (o_len % 4u64) != 0u64 || (o_len / 4u64) > (u_len / 2u64) + 1u64 {
+        return .None
+    }
+    let u_end = u_start + (u_len & (std.u64.MAX ^ 1u64))
+    let u_pos = u_start
+    let source = 0u64
+    let dest = 0u64
+    let result: Vec<u8> = Vec.with_capacity(o_len)
+    let at = 0u64
+    while at < o_len {
+        let position = std.bytes.load_u32_le(offsets, o_start + at).to_u64()
+        while source < position {
+            if u_pos + 2u64 > u_end { return .None }
+            let (cp, step) = next_utf16_scalar_bounded(utf16, u_pos, u_end)
+            u_pos += step
+            let (from_w, to_w) = scalar_widths(cp, to_ansi)
+            source += from_w
+            dest += to_w
+        }
+        if source != position { return .None }
+        if dest > std.u32.MAX.to_u64() { return .None }
+        vec_push_u32(mut result, dest.to_u32())
+        at += 4u64
+    }
+    .Some(move result)
+}
+
+priv fn map_attributes(
+    utf16: [u8],
+    u_start: u64,
+    u_len: u64,
+    attrs: [u8],
+    a_start: u64,
+    a_len: u64,
+    to_ansi: bool,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    if a_len == 0u64 { return .Some(Vec.new()) }
+    if to_ansi && a_len != u_len / 2u64 { return .None }
+    let u_end = u_start + (u_len & (std.u64.MAX ^ 1u64))
+    let u_pos = u_start
+    let source = 0u64
+    let result: Vec<u8> = Vec.new()
+    while u_pos + 2u64 <= u_end {
+        let (cp, step) = next_utf16_scalar_bounded(utf16, u_pos, u_end)
+        u_pos += step
+        let (from_w, to_w) = scalar_widths(cp, to_ansi)
+        let .Some(s_end) = checked_add64(source, from_w) else { return .None }
+        if s_end > a_len { return .None }
+        let first_a = attrs[a_start + source]
+        if !to_ansi {
+            for k in 1u64..from_w {
+                if attrs[a_start + source + k] != first_a { return .None }
+            }
+        }
+        let n = std.num.min(to_w, limit - result.len())
+        for _ in 0u64..n {
+            result.push(first_a)
+        }
+        if to_ansi && result.len() == limit {
+            return .Some(move result)
+        }
+        source = s_end
+    }
+    if source == a_len { .Some(move result) } else { .None }
+}
+
+priv fn query_scalar(val: u64) -> Option<CompQuery> {
+    if val > std.i32.MAX.to_u64() { return .None }
+    .Some(CompQuery { value: val.to_i32(), bytes: Vec.new(), insufficient: false })
+}
+
+priv fn query_wide_slice(src: [u8], start: u64, len: u64, limit: u64, is_str: bool) -> Option<CompQuery> {
+    let n = std.num.min(len, limit)
+    let value = if is_str && limit != 0u64 { n } else { len }
+    if value > std.i32.MAX.to_u64() { return .None }
+    .Some(CompQuery { value: value.to_i32(), bytes: vec_copy_slice(src, start, n), insufficient: false })
+}
+
+priv fn comp_query_data(data: [u8], index: u32, wide: bool, limit: u64) -> Option<CompQuery> {
+    let .Some(limit_sz) = sized_len(data, 0u64, COMP_HEADER_SIZE) else { return .None }
+    let part: u64 = match index {
+        GCS_COMPREADSTR | GCS_COMPREADATTR | GCS_COMPREADCLAUSE => PART_READING
+        GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS | GCS_DELTASTART => PART_COMPOSING
+        GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE => PART_RESULT_READING
+        GCS_RESULTSTR | GCS_RESULTCLAUSE => PART_RESULT
+        _ => return query_scalar(0u64)
+    }
+    let .Some((ts, tl)) = block_field(data, limit_sz, COMP_HEADER_SIZE, part_str_off(part), 2u64) else { return .None }
+    if index == GCS_CURSORPOS || index == GCS_DELTASTART {
+        let at: u64 = if index == GCS_CURSORPOS { 52u64 } else { 56u64 }
+        let .Some(off_u32) = slice_rd_u32(data, at) else { return .None }
+        let off = off_u32.to_u64()
+        if wide { return query_scalar(off) }
+        let .Some(pbytes) = checked_mul64(off, 2u64) else { return .None }
+        if pbytes > tl { return .None }
+        let .Some(alen) = ansi_size_utf16(data, ts, pbytes) else { return .None }
+        return query_scalar(alen)
+    }
+    if index == GCS_COMPREADATTR || index == GCS_COMPATTR {
+        let .Some(ao) = part_attr_off(part) else { return .None }
+        let .Some((as_, al)) = block_field(data, limit_sz, COMP_HEADER_SIZE, ao, 1u64) else { return .None }
+        if wide || al == 0u64 { return query_wide_slice(data, as_, al, limit, false) }
+        if al != tl / 2u64 { return .None }
+        if limit == 0u64 {
+            let .Some(alen) = ansi_size_utf16(data, ts, tl) else { return .None }
+            return query_scalar(alen)
+        }
+        let .Some(mapped) = map_attributes(data, ts, tl, data, as_, al, true, limit) else { return .None }
+        if mapped.len() > std.i32.MAX.to_u64() { return .None }
+        let v = mapped.len().to_i32()
+        return .Some(CompQuery { value: v, bytes: move mapped, insufficient: false })
+    }
+    if index == GCS_COMPREADCLAUSE || index == GCS_COMPCLAUSE
+        || index == GCS_RESULTREADCLAUSE || index == GCS_RESULTCLAUSE
+    {
+        let .Some((cs, cl)) = block_field(data, limit_sz, COMP_HEADER_SIZE, part_clause_off(part), 1u64) else { return .None }
+        if wide || limit == 0u64 { return query_wide_slice(data, cs, cl, limit, false) }
+        if (cl % 4u64) != 0u64 { return .None }
+        let n = std.num.min(cl, limit) & (std.u64.MAX ^ 3u64)
+        let .Some(mapped) = map_offsets(data, ts, tl, data, cs, n, true) else { return .None }
+        if mapped.len() > std.i32.MAX.to_u64() { return .None }
+        let v = mapped.len().to_i32()
+        return .Some(CompQuery { value: v, bytes: move mapped, insufficient: false })
+    }
+    if wide { return query_wide_slice(data, ts, tl, limit, true) }
+    if limit == 0u64 {
+        let .Some(alen) = ansi_size_utf16(data, ts, tl) else { return .None }
+        return query_scalar(alen)
+    }
+    let (bytes, insufficient) = ansi_prefix_utf16(data, ts, tl, limit)
+    if bytes.len() > std.i32.MAX.to_u64() { return .None }
+    let v = bytes.len().to_i32()
+    .Some(CompQuery { value: v, bytes: move bytes, insufficient })
+}
+
+/// Core `ImmGetCompositionString{A,W}` reader backed by `INPUTCONTEXT.hCompStr`.
+pub fn comp_get_core(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    len: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let limit: u64 = if buf_va == 0u64 { 0u64 } else { len.to_u64() }
+    let .Some(ic) = read_input_snapshot(st, himc, false) else { return IMM_ERROR_GENERAL }
+    let h_comp = ic_rd_u64(ic.view_of(), IC_OFF_COMP_STR)
+    let .Some(data) = imcc_read_all(mut st, h_comp) else { return IMM_ERROR_GENERAL }
+    let .Some(res) = comp_query_data(data.view_of(), index, wide, limit) else { return IMM_ERROR_GENERAL }
+    if !res.bytes.is_empty() {
+        if !is_accessible(buf_va, res.bytes.len(), true) || !guest_write_slice(buf_va, res.bytes.view_of()) {
+            return IMM_ERROR_GENERAL
+        }
+    }
+    if res.insufficient {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        0i32
+    } else {
+        res.value
+    }
+}
+
+priv fn CompText.set_string(mut t: CompText, src: [u8], wide: bool) -> bool {
+    if wide && (src.len() & 1u64) != 0u64 { return false }
+    let w: Vec<u8> = if wide {
+        vec_copy_slice(src, 0u64, src.len())
+    } else {
+        bytes_utf8_lossy_to_utf16le(src)
+    }
+    let trim_len = w.len()
+    while trim_len >= 2u64 && w[trim_len - 2u64] == 0u8 && w[trim_len - 1u64] == 0u8 {
+        trim_len -= 2u64
+    }
+    t.utf16 = if trim_len == w.len() { move w } else { vec_copy_slice(w.view_of(), 0u64, trim_len) }
+    let units = t.units()
+    if units > std.u32.MAX.to_u64() { return false }
+    t.attrs = vec_zeros(units)
+    let clauses: Vec<u8> = Vec.new()
+    if units != 0u64 {
+        vec_push_u32(mut clauses, 0u32)
+        vec_push_u32(mut clauses, units.to_u32())
+    }
+    t.clauses = move clauses
+    true
+}
+
+priv fn CompText.clause_offsets(t: CompText, src: [u8]) -> Option<Vec<u64>> {
+    let units = t.units()
+    let count = src.len() / 4u64
+    if count < 2u64 || (src.len() % 4u64) != 0u64 || count > units + 1u64 {
+        return .None
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(count)
+    let at = 0u64
+    let has_prev = false
+    let prev = 0u64
+    while at < src.len() {
+        let end = std.bytes.load_u32_le(src, at).to_u64()
+        if end > units || (has_prev && end <= prev) { return .None }
+        if end != 0u64 && end < units {
+            let hi = std.bytes.load_u16_le(t.utf16.view_of(), (end - 1u64) * 2u64)
+            let lo = std.bytes.load_u16_le(t.utf16.view_of(), end * 2u64)
+            if hi >= 0xD800u16 && hi <= 0xDBFFu16 && lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                return .None
+            }
+        }
+        offsets.push(end)
+        prev = end
+        has_prev = true
+        at += 4u64
+    }
+    if offsets[0u64] == 0u64 && offsets[count - 1u64] == units {
+        .Some(move offsets)
+    } else {
+        .None
+    }
+}
+
+priv fn CompText.change_attributes(mut t: CompText, src: [u8], wide: bool) -> bool {
+    let units = t.units()
+    let attrs: Vec<u8> = if wide {
+        if src.len() != units { return false }
+        vec_copy_slice(src, 0u64, src.len())
+    } else {
+        let .Some(m) = map_attributes(t.utf16.view_of(), 0u64, t.utf16.len(), src, 0u64, src.len(), false, units) else {
+            return false
+        }
+        move m
+    }
+    if attrs.is_empty() { return false }
+    for i in 0u64..attrs.len() {
+        if attrs[i] > 5u8 { return false }
+    }
+    let .Some(offs) = t.clause_offsets(t.clauses.view_of()) else { return false }
+    for i in 0u64..(offs.len() - 1u64) {
+        let s = offs[i]
+        let e = offs[i + 1u64]
+        if s + 1u64 < e {
+            let a0 = attrs[s]
+            for j in (s + 1u64)..e {
+                if attrs[j] != a0 { return false }
+            }
+        }
+    }
+    t.attrs = move attrs
+    true
+}
+
+priv fn is_target_attr(a: u8) -> bool {
+    a == 1u8 || a == 3u8
+}
+
+priv fn slices_u64_eq(a: [u64], a_start: u64, b: [u64], b_start: u64) -> bool {
+    let al = a.len() - a_start
+    let bl = b.len() - b_start
+    if al != bl { return false }
+    for i in 0u64..al {
+        if a[a_start + i] != b[b_start + i] { return false }
+    }
+    true
+}
+
+priv fn CompText.change_clauses(mut t: CompText, src: [u8], wide: bool) -> bool {
+    let units = t.units()
+    if t.attrs.len() != units || (src.len() / 4u64) > units + 1u64 { return false }
+    let clauses: Vec<u8> = if wide {
+        vec_copy_slice(src, 0u64, src.len())
+    } else {
+        let .Some(m) = map_offsets(t.utf16.view_of(), 0u64, t.utf16.len(), src, 0u64, src.len(), false) else {
+            return false
+        }
+        move m
+    }
+    let .Some(old) = t.clause_offsets(t.clauses.view_of()) else { return false }
+    let .Some(new_o) = t.clause_offsets(clauses.view_of()) else { return false }
+    let min_len = std.num.min(old.len(), new_o.len())
+    let diff_i = min_len
+    for k in 0u64..min_len {
+        if old[k] != new_o[k] {
+            diff_i = k
+            break
+        }
+    }
+    if diff_i == min_len {
+        return old.len() == new_o.len()
+    }
+    if diff_i == 0u64 { return false }
+    let start = old[diff_i - 1u64]
+    let left = t.attrs[start]
+    if new_o.len() == old.len() + 1u64 {
+        if !is_target_attr(left) || !slices_u64_eq(old.view_of(), diff_i, new_o.view_of(), diff_i + 1u64) {
+            return false
+        }
+    } else {
+        if diff_i + 1u64 >= old.len() { return false }
+        let end = old[diff_i + 1u64]
+        let right = t.attrs[old[diff_i]]
+        if !is_target_attr(left) && !is_target_attr(right) { return false }
+        if new_o.len() == old.len() && slices_u64_eq(old.view_of(), diff_i + 1u64, new_o.view_of(), diff_i + 1u64) {
+            let mid = new_o[diff_i]
+            for j in start..mid { t.attrs[j] = left }
+            for j in mid..end { t.attrs[j] = right }
+        } else if old.len() == new_o.len() + 1u64 && slices_u64_eq(old.view_of(), diff_i + 1u64, new_o.view_of(), diff_i) {
+            let fill = if is_target_attr(left) { left } else { right }
+            for j in start..end { t.attrs[j] = fill }
+        } else {
+            return false
+        }
+    }
+    t.clauses = move clauses
+    true
+}
+
+priv fn CompText.update_from_guest(
+    mut t: CompText,
+    index: u32,
+    src_va: u64,
+    len: u32,
+    wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if src_va == 0u64 { return len == 0u32 }
+    let n = len.to_u64()
+    if !is_accessible(src_va, n, false) { return false }
+    let .Some(data) = guest_read_vec(src_va, n) else { return false }
+    match index {
+        x if x == SCS_SETSTR => t.set_string(data.view_of(), wide)
+        x if x == SCS_CHANGEATTR => t.change_attributes(data.view_of(), wide)
+        x if x == SCS_CHANGECLAUSE => t.change_clauses(data.view_of(), wide)
+        _ => false
+    }
+}
+
+priv fn comp_active(
+    mut st: Imm32ExtState,
+    ic: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let h_priv = ic_rd_u64(ic, IC_OFF_PRIVATE)
+    let .Some(data) = imcc_read_all(mut st, h_priv) else { return false }
+    let status = slice_rd_u32(data.view_of(), 0u64) ?? 0u32
+    status != 0u32
+}
+
+priv fn comp_set_composing(
+    mut st: Imm32ExtState,
+    ic: [u8],
+    active: bool,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let h_priv = ic_rd_u64(ic, IC_OFF_PRIVATE)
+    if h_priv == 0u64 { return }
+    let ptr = imm_lock_imcc(mut st, h_priv)
+    if ptr == 0u64 { return }
+    let sz = imm_get_imcc_size(st, h_priv).to_u64()
+    if sz >= 4u64 && is_accessible(ptr, 4u64, true) {
+        let _ = guest_wr_i32(ptr, if active { WIN32_TRUE } else { WIN32_FALSE })
+    }
+    let _ = imm_unlock_imcc(mut st, h_priv)
+}
+
+priv fn comp_send_msg(hwnd: u64, msg: u32, first: u16, flags: u32) needs { Imm32ExtHost } {
+    if hwnd != 0u64 {
+        let _ = Imm32ExtHost.send_message_w(hwnd, msg, first.to_u64(), flags.to_u64().cast_signed())
+    }
+}
+
+priv fn comp_set_fallback(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    comp_va: u64,
+    comp_len: u32,
+    read_va: u64,
+    read_len: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if !(index == SCS_SETSTR || index == SCS_CHANGEATTR || index == SCS_CHANGECLAUSE) {
+        return WIN32_FALSE
+    }
+    if comp_va == 0u64 && read_va == 0u64 { return WIN32_FALSE }
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let .Some(doc) = comp_read(mut st, ic.view_of()) else { return WIN32_FALSE }
+    let was_active = doc.composing.units() != 0u64
+    if !doc.composing.update_from_guest(index, comp_va, comp_len, wide) { return WIN32_FALSE }
+    if !doc.reading.update_from_guest(index, read_va, read_len, wide) { return WIN32_FALSE }
+    let active = doc.composing.units() != 0u64
+    let flags = 0u32
+    if comp_va != 0u64 {
+        if index == SCS_SETSTR {
+            doc.cursor = doc.composing.units().to_u32()
+            doc.delta = 0u32
+            flags = flags | GCS_COMPSTR | GCS_COMPCLAUSE | GCS_COMPATTR | GCS_CURSORPOS | GCS_DELTASTART
+        } else if index == SCS_CHANGEATTR {
+            flags = flags | GCS_COMPATTR
+        } else {
+            flags = flags | GCS_COMPCLAUSE
+        }
+    }
+    if read_va != 0u64 {
+        if index == SCS_SETSTR {
+            flags = flags | GCS_COMPREADSTR | GCS_COMPREADCLAUSE | GCS_COMPREADATTR
+        } else if index == SCS_CHANGEATTR {
+            flags = flags | GCS_COMPREADATTR
+        } else {
+            flags = flags | GCS_COMPREADCLAUSE
+        }
+    }
+    let first = slice_rd_u16(doc.composing.utf16.view_of(), 0u64) ?? 0u16
+    if !comp_write(mut st, doc, mut ic) { return WIN32_FALSE }
+    comp_set_composing(mut st, ic.view_of(), active)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    if was_active != active {
+        comp_send_msg(hwnd, if active { WM_IME_STARTCOMPOSITION } else { WM_IME_ENDCOMPOSITION }, 0u16, 0u32)
+    }
+    comp_send_msg(hwnd, WM_IME_COMPOSITION, first, flags)
+    WIN32_TRUE
+}
+
+/// Complete or cancel the active composition in `himc`.
+pub fn comp_complete(
+    mut st: Imm32ExtState,
+    himc: u64,
+    cancel: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let .Some(doc) = comp_read(mut st, ic.view_of()) else { return WIN32_FALSE }
+    let comp = std.mem.replace(mut doc.composing, CompText.empty())
+    let reading = std.mem.replace(mut doc.reading, CompText.empty())
+    let active = comp.units() != 0u64
+    let first = slice_rd_u16(comp.utf16.view_of(), 0u64) ?? 0u16
+    let flags = 0u32
+    if !cancel && (active || reading.units() != 0u64) {
+        if active { flags = flags | GCS_RESULTSTR }
+        if !comp.clauses.is_empty() { flags = flags | GCS_RESULTCLAUSE }
+        if reading.units() != 0u64 { flags = flags | GCS_RESULTREADSTR }
+        if !reading.clauses.is_empty() { flags = flags | GCS_RESULTREADCLAUSE }
+        doc.result = move comp
+        doc.result_reading = move reading
+    }
+    doc.cursor = 0u32
+    doc.delta = 0u32
+    if !comp_write(mut st, doc, mut ic) { return WIN32_FALSE }
+    comp_set_composing(mut st, ic.view_of(), false)
+    let hwnd = ic_rd_u64(ic.view_of(), IC_OFF_HWND)
+    if !write_input_snapshot(st, himc, true, ic.view_of()) { return WIN32_FALSE }
+    if flags != 0u32 {
+        comp_send_msg(hwnd, WM_IME_COMPOSITION, first, flags)
+    }
+    if active {
+        comp_send_msg(hwnd, WM_IME_ENDCOMPOSITION, 0u16, 0u32)
+    }
+    WIN32_TRUE
+}
+
+/// `ImmSetCompositionStringA(hIMC, dwIndex, lpComp, dwCompLen, lpRead, dwReadLen)`.
+pub fn imm_set_composition_string_a(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    comp_va: u64,
+    comp_len: u32,
+    read_va: u64,
+    read_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+        return driver_set_composition(mut st, himc, index, comp_va, comp_len, read_va, read_len, false)
+    }
+    comp_set_fallback(mut st, himc, index, comp_va, comp_len, read_va, read_len, false)
+}
+
+/// `ImmSetCompositionStringW(hIMC, dwIndex, lpComp, dwCompLen, lpRead, dwReadLen)`.
+pub fn imm_set_composition_string_w(
+    mut st: Imm32ExtState,
+    himc: u64,
+    index: u32,
+    comp_va: u64,
+    comp_len: u32,
+    read_va: u64,
+    read_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if Imm32ExtHost.get_keyboard_layout() != DEFAULT_LAYOUT {
+        return driver_set_composition(mut st, himc, index, comp_va, comp_len, read_va, read_len, true)
+    }
+    comp_set_fallback(mut st, himc, index, comp_va, comp_len, read_va, read_len, true)
+}

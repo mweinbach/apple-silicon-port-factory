@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imm32/{hotkeys.rs,driver/hotkey.rs,
+// driver/request.rs} and crates/win32-rt/src/misc/winnls32.rs (adapted from
+// Wine 11.23 / 12.0-rc2 dlls/imm32/imm32.spec, dlls/user32/user32.spec,
+// dlls/winnls32/, include/imm.h, include/ime.h, and include/winnls32.h).
+// Copyright (C) 1993-2026 the Wine project authors; 1998 Patrik Stridvall;
+// 2002, 2003, 2007 CodeWeavers, Aric Stewart; 2022 Jacek Caban and
+// 2023 Rémi Bernon for CodeWeavers.
+
+/// IME hotkey bindings (`ImmGetHotKey`, `set_ime_hot_key`, `process_hot_key`),
+/// mode transitions (`ImmSimulateHotKey`), legacy `IMESTRUCT` requests
+/// (`ImmSendIMEMessageEx{A,W}`), and legacy `IMEPRO{A,W}` profile queries
+/// (`ImmIMP{Get,Query,Set}IME{A,W}`).
+namespace win32_imm32_ext
+
+// ---------------------------------------------------------------------------
+// IME hotkey bindings
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct HotkeyBinding {
+    id: u32
+    modifiers: u32
+    key: u32
+    layout: u64
+}
+
+priv const CMODE_NATIVE: u32 = 0x0001u32
+priv const CMODE_FULLSHAPE: u32 = 0x0008u32
+priv const CMODE_HANJA: u32 = 0x0040u32
+priv const CMODE_SYMBOL: u32 = 0x0400u32
+
+priv const MOD_ALT: u32 = 1u32
+priv const MOD_CONTROL: u32 = 2u32
+priv const MOD_SHIFT: u32 = 4u32
+priv const MOD_WIN: u32 = 8u32
+priv const MOD_IGNORE_ALL_MODIFIER: u32 = 0x0400u32
+priv const MOD_ON_KEYUP: u32 = 0x0800u32
+priv const MOD_RIGHT: u32 = 0x4000u32
+priv const MOD_LEFT: u32 = 0x8000u32
+
+priv fn hotkey_language_group(id: u32) -> u16 {
+    if id >= 0x10u32 && id <= 0x2Fu32 { return 0x0804u16 }
+    if id >= 0x30u32 && id <= 0x4Fu32 { return 0x0411u16 }
+    if id >= 0x50u32 && id <= 0x6Fu32 { return 0x0412u16 }
+    if id >= 0x70u32 && id <= 0x8Fu32 { return 0x0404u16 }
+    0u16
+}
+
+/// Cross-DLL `NtUserSetImeHotKey` backend (`1` remove, `2` add/replace, `3` clear).
+pub fn set_ime_hot_key(
+    mut st: Imm32ExtState,
+    id: u32,
+    modifiers: u32,
+    key: u32,
+    layout: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match action {
+        1u32 => {
+            let kept: Vec<HotkeyBinding> = Vec.new()
+            let found = false
+            for i in 0u64..st.hotkeys.len() {
+                let b = st.hotkeys[i]
+                if !found && b.id == id {
+                    found = true
+                } else {
+                    kept.push(b)
+                }
+            }
+            if !found { return WIN32_FALSE }
+            st.hotkeys = move kept
+            WIN32_TRUE
+        }
+        2u32 => {
+            if key == 0u32 || key > 255u32 || key == 0xE7u32 || hotkey_language_group(id) == 0x0412u16 {
+                return WIN32_FALSE
+            }
+            let group = hotkey_language_group(id)
+            let kept: Vec<HotkeyBinding> = Vec.new()
+            for i in 0u64..st.hotkeys.len() {
+                let entry = st.hotkeys[i]
+                let dup = entry.id == id || (
+                    entry.key == key && entry.modifiers == modifiers && hotkey_language_group(entry.id) == group
+                )
+                if !dup {
+                    kept.push(entry)
+                }
+            }
+            kept.push(HotkeyBinding { id, modifiers, key, layout })
+            st.hotkeys = move kept
+            WIN32_TRUE
+        }
+        3u32 => {
+            st.hotkeys.clear()
+            WIN32_TRUE
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `ImmGetHotKey`: copy registered hotkey modifiers, virtual key, and optional HKL.
+pub fn imm_get_hot_key(
+    st: Imm32ExtState,
+    id: u32,
+    mods_va: u64,
+    key_va: u64,
+    layout_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if mods_va == 0u64 || key_va == 0u64 { return WIN32_FALSE }
+    let found: Option<HotkeyBinding> = .None
+    for i in 0u64..st.hotkeys.len() {
+        if st.hotkeys[i].id == id {
+            found = .Some(st.hotkeys[i])
+            break
+        }
+    }
+    let .Some(value) = found else { return WIN32_FALSE }
+    if !is_accessible(mods_va, 4u64, true)
+        || !is_accessible(key_va, 4u64, true)
+        || (layout_va != 0u64 && !is_accessible(layout_va, 8u64, true))
+    {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if !guest_wr_u32(mods_va, value.modifiers) || !guest_wr_u32(key_va, value.key) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if layout_va != 0u64 && !guest_wr_u64(layout_va, value.layout) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn kbd_down(state: [u8], idx: u64) -> bool {
+    idx < state.len() && (state[idx] & 0x80u8) != 0u8
+}
+
+priv fn binding_matches(b: HotkeyBinding, state: [u8], up: bool) -> bool {
+    if ((b.modifiers & MOD_ON_KEYUP) != 0u32) != up { return false }
+    if (b.modifiers & MOD_IGNORE_ALL_MODIFIER) != 0u32 { return true }
+    let mods = [
+        (MOD_ALT, 0x12u64, 0xA4u64, 0xA5u64)
+        (MOD_CONTROL, 0x11u64, 0xA2u64, 0xA3u64)
+        (MOD_SHIFT, 0x10u64, 0xA0u64, 0xA1u64)
+        (MOD_WIN, 0x5Bu64, 0x5Bu64, 0x5Cu64)
+    ]
+    let side = b.modifiers & (MOD_LEFT | MOD_RIGHT)
+    for i in 0u64..4u64 {
+        let (bit, vk, lvk, rvk) = mods[i]
+        let pressed = kbd_down(state, vk) || kbd_down(state, lvk) || kbd_down(state, rvk)
+        if ((b.modifiers & bit) != 0u32) != pressed { return false }
+        if pressed {
+            if side == MOD_LEFT && !kbd_down(state, lvk) { return false }
+            if side == MOD_RIGHT && !kbd_down(state, rvk) { return false }
+        }
+    }
+    true
+}
+
+/// Cross-DLL input-path hotkey matcher called from `user32` key dispatch.
+pub fn process_hot_key(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    key: u32,
+    up: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if st.hotkeys.is_empty() || legacy_paused(st, hwnd) { return false }
+    let .Some(state) = Imm32ExtHost.get_keyboard_state() else { return false }
+    if state.len() < 256u64 { return false }
+    let layout = Imm32ExtHost.get_keyboard_layout()
+    let layout_lang = low_u16(layout)
+    let selected: Option<HotkeyBinding> = .None
+    for i in 0u64..st.hotkeys.len() {
+        let entry = st.hotkeys[i]
+        let lang = hotkey_language_group(entry.id)
+        if entry.key == key && (lang == 0u16 || lang == layout_lang) && binding_matches(entry, state.view_of(), up) {
+            selected = .Some(entry)
+            break
+        }
+    }
+    let .Some(binding) = selected else { return false }
+    if binding.id >= 0x0100u32 && binding.id <= 0x011Fu32 {
+        return binding.layout != 0u64 && Imm32ExtHost.activate_keyboard_layout(binding.layout, 0u32) != 0u64
+    }
+    imm_simulate_hot_key(mut st, hwnd, binding.id) != WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// ImmSimulateHotKey
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum HotkeyCommand {
+    OpenClose
+    Toggle(u32)
+    Hanja
+    English
+}
+
+priv fn decode_hotkey_command(lang: u16, id: u32) -> Option<HotkeyCommand> {
+    if lang == 0x0411u16 && id == 0x30u32 { return .Some(.OpenClose) }
+    if lang == 0x0412u16 {
+        if id == 0x50u32 { return .Some(.Toggle(CMODE_FULLSHAPE)) }
+        if id == 0x51u32 { return .Some(.Hanja) }
+        if id == 0x52u32 { return .Some(.English) }
+    }
+    let is_chs = lang == 0x0804u16 || lang == 0x1004u16
+    let is_cht = lang == 0x0404u16 || lang == 0x0C04u16 || lang == 0x1404u16
+    if (is_chs && id == 0x11u32) || (is_cht && id == 0x71u32) {
+        return .Some(.Toggle(CMODE_FULLSHAPE))
+    }
+    if (is_chs && id == 0x12u32) || (is_cht && id == 0x72u32) {
+        return .Some(.Toggle(CMODE_SYMBOL))
+    }
+    .None
+}
+
+priv fn apply_hotkey_command(
+    mut st: Imm32ExtState,
+    cmd: HotkeyCommand,
+    himc: u64,
+    caps: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let .Some(ic) = read_input_snapshot(st, himc, true) else { return WIN32_FALSE }
+    let open = ic_rd_i32(ic.view_of(), IC_OFF_OPEN)
+    let conv = ic_rd_u32(ic.view_of(), IC_OFF_CONVERSION)
+    let sent = ic_rd_u32(ic.view_of(), IC_OFF_SENTENCE)
+    let next = match cmd {
+        .OpenClose => {
+            let toggle = if open == WIN32_FALSE { WIN32_TRUE } else { WIN32_FALSE }
+            return imm_set_open_status_core(mut st, himc, toggle)
+        }
+        .Toggle(bit) => {
+            if (caps & bit) == 0u32 { return WIN32_FALSE }
+            conv ^ bit
+        }
+        .English => {
+            if (caps & CMODE_NATIVE) == 0u32 { return WIN32_FALSE }
+            conv & (std.u32.MAX ^ (CMODE_NATIVE | CMODE_HANJA))
+        }
+        .Hanja => {
+            let mask = CMODE_NATIVE | CMODE_HANJA
+            if (caps & mask) != mask { return WIN32_FALSE }
+            conv | mask
+        }
+    }
+    imm_set_conversion_status_core(mut st, himc, next, sent)
+}
+
+/// `ImmSimulateHotKey`: execute a language-specific IME mode hotkey on `hwnd`.
+pub fn imm_simulate_hot_key(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let layout = Imm32ExtHost.get_keyboard_layout()
+    let .Some(cmd) = decode_hotkey_command(low_u16(layout), id) else { return WIN32_FALSE }
+    let himc = window_input_context(mut st, hwnd)
+    let .Some((_pk, prov)) = driver_selected(mut st, himc) else { return WIN32_FALSE }
+    if Imm32ExtHost.get_keyboard_layout() != layout || window_input_context(mut st, hwnd) != himc {
+        return WIN32_FALSE
+    }
+    apply_hotkey_command(mut st, cmd, himc, prov.info[2])
+}
+
+// ---------------------------------------------------------------------------
+// ImmSendIMEMessageExA / ImmSendIMEMessageExW (Win64 IMESTRUCT = 56 bytes)
+// ---------------------------------------------------------------------------
+
+priv const IME_ERR_ERROR: u64 = 1u64
+priv const IME_ERR_NO_IME: u64 = 2u64
+priv const IME_ERR_INVALID: u64 = 0x11u64
+priv const IME_ERR_NESTED: u64 = 0x12u64
+priv const IMESTRUCT_BYTES: u64 = 56u64
+
+@derive(Copy, Eq, Show)
+priv struct ImeRequest {
+    function: u32
+    param: u64
+    arg0: u64
+    arg1: u64
+    arg2: u64
+}
+
+priv fn global_block_size(st: Imm32ExtState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 { return 0u64 }
+    match Imm32ExtHost.global_size(handle) {
+        .Handled(sz) => sz
+        .Unavailable => imm_get_imcc_size(st, handle).to_u64()
+    }
+}
+
+priv fn read_global_bytes(
+    mut st: Imm32ExtState,
+    handle: u64,
+    bytes: u64,
+    need_write: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 || bytes == 0u64 || global_block_size(st, handle) < bytes {
+        return .None
+    }
+    let ptr = imm_lock_imcc(mut st, handle)
+    if ptr == 0u64 { return .None }
+    let out: Option<Vec<u8>> = if is_accessible(ptr, bytes, need_write) {
+        guest_read_vec(ptr, bytes)
+    } else {
+        .None
+    }
+    let _ = imm_unlock_imcc(mut st, handle)
+    move out
+}
+
+priv fn parse_ime_request(buf: [u8]) -> Option<ImeRequest> {
+    let .Some(function) = slice_rd_u32(buf, 0u64) else { return .None }
+    let .Some(param) = slice_rd_u64(buf, 8u64) else { return .None }
+    let .Some(arg0) = slice_rd_u64(buf, 32u64) else { return .None }
+    let .Some(arg1) = slice_rd_u64(buf, 40u64) else { return .None }
+    let .Some(arg2) = slice_rd_u64(buf, 48u64) else { return .None }
+    .Some(ImeRequest { function, param, arg0, arg1, arg2 })
+}
+
+priv fn write_request_failure(
+    mut st: Imm32ExtState,
+    handle: u64,
+    expected: ImeRequest,
+    code: u64,
+) needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 || global_block_size(st, handle) < IMESTRUCT_BYTES { return }
+    let ptr = imm_lock_imcc(mut st, handle)
+    if ptr == 0u64 { return }
+    if is_accessible(ptr, IMESTRUCT_BYTES, true) {
+        if guest_read_vec(ptr, IMESTRUCT_BYTES) is .Some(raw) {
+            if parse_ime_request(raw.view_of()) is .Some(cur) && cur == expected {
+                let _ = guest_wr_u64(ptr + 8u64, code)
+            }
+        }
+    }
+    let _ = imm_unlock_imcc(mut st, handle)
+}
+
+priv fn legacy_mode(mode: u32) -> i64 {
+    let lang: i64 = match mode & 3u32 {
+        1u32 => 0x04i64
+        3u32 => 0x02i64
+        _ => 0x01i64
+    }
+    let shape = if (mode & 0x08u32) != 0u32 { 0x10i64 } else { 0x08i64 }
+    let roman = if (mode & 0x10u32) != 0u32 { 0x20i64 } else { 0x40i64 }
+    let charc = if (mode & 0x20u32) != 0u32 { 0x80i64 } else { 0x0100i64 }
+    lang | shape | roman | charc
+}
+
+priv fn convert_mode(current: u32, request: u64, caps: u32) -> Result<u32, u64> {
+    if (request & (std.u64.MAX ^ 0x01FFu64)) != 0u64 || request == 0u64 {
+        return .Err(IME_ERR_INVALID)
+    }
+    let mode = current
+    match request & 7u64 {
+        0u64 => {}
+        1u64 => { mode = mode & (std.u32.MAX ^ 3u32) }
+        2u64 => { mode = mode | 3u32 }
+        4u64 => { mode = (mode & (std.u32.MAX ^ 3u32)) | 1u32 }
+        _ => return .Err(IME_ERR_INVALID)
+    }
+    let pairs = [
+        (0x10u64, 0x08u64, 0x08u32)
+        (0x20u64, 0x40u64, 0x10u32)
+        (0x80u64, 0x0100u64, 0x20u32)
+    ]
+    for i in 0u64..3u64 {
+        let (on_mask, off_mask, bit) = pairs[i]
+        let on = (request & on_mask) != 0u64
+        let off = (request & off_mask) != 0u64
+        if on && off { return .Err(IME_ERR_INVALID) }
+        if on { mode = mode | bit }
+        if off { mode = mode & (std.u32.MAX ^ bit) }
+    }
+    if ((current ^ mode) & (std.u32.MAX ^ caps)) != 0u32 {
+        return .Err(IME_ERR_INVALID)
+    }
+    .Ok(mode)
+}
+
+priv fn read_word_block(
+    mut st: Imm32ExtState,
+    handle: u64,
+    wide: bool,
+) -> Result<Option<Vec<u8>>, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 { return .Ok(.None) }
+    let width = if wide { 2u64 } else { 1u64 }
+    let bytes = std.num.min(global_block_size(st, handle), MAX_UNITS * width)
+    let .Some(body) = read_global_bytes(mut st, handle, bytes, false) else {
+        return .Err(IME_ERR_ERROR)
+    }
+    let chunks = body.len() / width
+    for c in 0u64..chunks {
+        let all_zero = if wide {
+            body[c * 2u64] == 0u8 && body[c * 2u64 + 1u64] == 0u8
+        } else {
+            body[c] == 0u8
+        }
+        if all_zero {
+            return .Ok(.Some(vec_copy_slice(body.view_of(), 0u64, (c + 1u64) * width)))
+        }
+    }
+    .Err(IME_ERR_ERROR)
+}
+
+priv fn send_ime_set_font(
+    mut st: Imm32ExtState,
+    himc: u64,
+    handle: u64,
+    wide: bool,
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if handle == 0u64 {
+        let .Some(font) = Imm32ExtHost.get_stock_logfont_w(13i32) else {
+            return .Err(IME_ERR_ERROR)
+        }
+        if font.len() != LOGFONTW_SIZE { return .Err(IME_ERR_ERROR) }
+        let .Some(va) = stage_alloc_bytes(mut st, font.view_of()) else {
+            return .Err(IME_ERR_ERROR)
+        }
+        let ok = imm_set_composition_font_w(mut st, himc, va)
+        heap_free_raw(mut st, va)
+        return if ok != WIN32_FALSE { .Ok(0i64) } else { .Err(IME_ERR_ERROR) }
+    }
+    let size = if wide { LOGFONTW_SIZE } else { LOGFONTA_SIZE }
+    let .Some(font) = read_global_bytes(mut st, handle, size, false) else {
+        return .Err(IME_ERR_ERROR)
+    }
+    let .Some(va) = stage_alloc_bytes(mut st, font.view_of()) else {
+        return .Err(IME_ERR_ERROR)
+    }
+    let ok = if wide {
+        imm_set_composition_font_w(mut st, himc, va)
+    } else {
+        imm_set_composition_font_a(mut st, himc, va)
+    }
+    heap_free_raw(mut st, va)
+    if ok != WIN32_FALSE { .Ok(0i64) } else { .Err(IME_ERR_ERROR) }
+}
+
+priv fn decode_req_point(hwnd: u64, word: u64, screen: bool) -> Result<(i32, i32), u64> needs { Imm32ExtHost } {
+    let signed = word.cast_signed()
+    let px = i16_from_low(signed)
+    let py = i16_from_low(signed >> 16i64)
+    if screen {
+        let .Some(pt) = Imm32ExtHost.screen_to_client(hwnd, px, py) else {
+            return .Err(IME_ERR_ERROR)
+        }
+        return .Ok(pt)
+    }
+    .Ok((px, py))
+}
+
+priv fn send_ime_position(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    himc: u64,
+    req: ImeRequest,
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let screen = req.param == 4u64 || req.param == 5u64
+    let vals = [0i32; 7]
+    if req.param == 0u64 {
+        // MCW_DEFAULT -> CFS_DEFAULT
+    } else if req.param >= 2u64 && req.param <= 5u64 {
+        let .Ok((sx, sy)) = decode_req_point(hwnd, req.arg0, screen) else {
+            return .Err(IME_ERR_ERROR)
+        }
+        if (req.param & 1u64) == 0u64 {
+            vals[0] = 2i32 // CFS_POINT
+            vals[1] = sx
+            vals[2] = sy
+        } else {
+            let .Ok((tx, ty)) = decode_req_point(hwnd, req.arg1, screen) else {
+                return .Err(IME_ERR_ERROR)
+            }
+            let .Ok((bx, by)) = decode_req_point(hwnd, req.arg2, screen) else {
+                return .Err(IME_ERR_ERROR)
+            }
+            if tx >= bx || ty >= by { return .Err(IME_ERR_INVALID) }
+            vals[0] = 1i32 // CFS_RECT
+            vals[1] = sx
+            vals[2] = sy
+            vals[3] = tx
+            vals[4] = ty
+            vals[5] = bx
+            vals[6] = by
+        }
+    } else {
+        return .Err(IME_ERR_INVALID)
+    }
+    let buf = vec_zeros(COMP_FORM_SIZE)
+    for i in 0u64..7u64 {
+        vec_put_u32(mut buf, i * 4u64, vals[i].cast_unsigned())
+    }
+    let .Some(va) = stage_alloc_bytes(mut st, buf.view_of()) else {
+        return .Err(IME_ERR_ERROR)
+    }
+    let ok = imm_set_composition_window_core(mut st, himc, va)
+    heap_free_raw(mut st, va)
+    if ok != WIN32_FALSE { .Ok(1i64) } else { .Err(IME_ERR_ERROR) }
+}
+
+priv fn apply_ime_request(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    req: ImeRequest,
+    wide: bool,
+) -> Result<i64, u64> needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let layout = Imm32ExtHost.get_keyboard_layout()
+    let himc = window_input_context(mut st, hwnd)
+    let .Some((_pk, prov)) = driver_selected(mut st, himc) else {
+        return .Err(IME_ERR_NO_IME)
+    }
+    if Imm32ExtHost.get_keyboard_layout() != layout || window_input_context(mut st, hwnd) != himc {
+        return .Err(IME_ERR_NO_IME)
+    }
+    match req.function {
+        4u32 => {
+            let old = imm_get_open_status_core(st, himc)
+            let next = if req.param != 0u64 { WIN32_TRUE } else { WIN32_FALSE }
+            if imm_set_open_status_core(mut st, himc, next) != WIN32_FALSE {
+                .Ok(old.to_i64())
+            } else {
+                .Err(IME_ERR_ERROR)
+            }
+        }
+        5u32 => .Ok(imm_get_open_status_core(st, himc).to_i64())
+        8u32 => send_ime_position(mut st, hwnd, himc, req)
+        0x10u32 | 0x11u32 if low_u16(layout) == 0x0411u16 => {
+            let .Some(ic) = read_input_snapshot(st, himc, true) else {
+                return .Err(IME_ERR_NO_IME)
+            }
+            let mode = ic_rd_u32(ic.view_of(), IC_OFF_CONVERSION)
+            let sent = ic_rd_u32(ic.view_of(), IC_OFF_SENTENCE)
+            if req.function == 0x10u32 {
+                let next = match convert_mode(mode, req.param, prov.info[2]) {
+                    .Ok(m) => m
+                    .Err(code) => return .Err(code)
+                }
+                if imm_set_conversion_status_core(mut st, himc, next, sent) == WIN32_FALSE {
+                    return .Err(IME_ERR_ERROR)
+                }
+            }
+            .Ok(legacy_mode(mode))
+        }
+        0x18u32 if req.arg2 == 0u64 => {
+            let word = match read_word_block(mut st, req.arg0, wide) {
+                .Ok(v) => move v
+                .Err(code) => return .Err(code)
+            }
+            let reading = match read_word_block(mut st, req.arg1, wide) {
+                .Ok(v) => move v
+                .Err(code) => return .Err(code)
+            }
+            let reading_va = if reading is .Some(rv) {
+                let .Some(va) = stage_alloc_bytes(mut st, rv.view_of()) else {
+                    return .Err(IME_ERR_ERROR)
+                }
+                va
+            } else {
+                0u64
+            }
+            let word_va = if word is .Some(wv) {
+                let .Some(va) = stage_alloc_bytes(mut st, wv.view_of()) else {
+                    if reading_va != 0u64 { heap_free_raw(mut st, reading_va) }
+                    return .Err(IME_ERR_ERROR)
+                }
+                va
+            } else {
+                0u64
+            }
+            let pair = vec_zeros(16u64)
+            ic_wr_u64(mut pair, 0u64, reading_va)
+            ic_wr_u64(mut pair, 8u64, word_va)
+            let pair_va = match stage_alloc_bytes(mut st, pair.view_of()) {
+                .Some(va) => va
+                .None => {
+                    if reading_va != 0u64 { heap_free_raw(mut st, reading_va) }
+                    if word_va != 0u64 { heap_free_raw(mut st, word_va) }
+                    return .Err(IME_ERR_ERROR)
+                }
+            }
+            let ok = if wide {
+                imm_configure_ime_w(mut st, layout, hwnd, 2u32, pair_va)
+            } else {
+                imm_configure_ime_a(mut st, layout, hwnd, 2u32, pair_va)
+            }
+            heap_free_raw(mut st, pair_va)
+            if word_va != 0u64 { heap_free_raw(mut st, word_va) }
+            if reading_va != 0u64 { heap_free_raw(mut st, reading_va) }
+            if ok != WIN32_FALSE { .Ok(1i64) } else { .Err(IME_ERR_ERROR) }
+        }
+        0x19u32 => send_ime_set_font(mut st, himc, req.arg0, wide)
+        _ => .Err(IME_ERR_INVALID)
+    }
+}
+
+priv fn send_ime_request_impl(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    param: i64,
+    wide: bool,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    let handle = param.cast_unsigned()
+    let .Some(raw) = read_global_bytes(mut st, handle, IMESTRUCT_BYTES, true) else {
+        return 0i64
+    }
+    let .Some(req) = parse_ime_request(raw.view_of()) else { return 0i64 }
+    let tid = current_tid_u32()
+    let ts = get_thread_state(st, tid)
+    let resp: Result<i64, u64> = if ts.send_ime_dispatching {
+        .Err(IME_ERR_NESTED)
+    } else {
+        ts.send_ime_dispatching = true
+        put_thread_state(mut st, tid, ts)
+        let r = apply_ime_request(mut st, hwnd, req, wide)
+        let ts_after = get_thread_state(st, tid)
+        ts_after.send_ime_dispatching = false
+        put_thread_state(mut st, tid, ts_after)
+        r
+    }
+    match resp {
+        .Ok(val) => val
+        .Err(code) => {
+            write_request_failure(mut st, handle, req, code)
+            0i64
+        }
+    }
+}
+
+/// `ImmSendIMEMessageExA`: dispatch a legacy ANSI `IMESTRUCT` `HGLOBAL`.
+pub fn imm_send_ime_message_ex_a(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    param: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    send_ime_request_impl(mut st, hwnd, param, false)
+}
+
+/// `ImmSendIMEMessageExW`: dispatch a legacy Unicode `IMESTRUCT` `HGLOBAL`.
+pub fn imm_send_ime_message_ex_w(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    param: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    send_ime_request_impl(mut st, hwnd, param, true)
+}
+
+// ---------------------------------------------------------------------------
+// ImmIMP{Get,Query,Set}IME{A,W} (IMEPROA = 184 B, IMEPROW = 344 B)
+// ---------------------------------------------------------------------------
+
+priv const IMEPROA_SIZE: u64 = 184u64
+priv const IMEPROW_SIZE: u64 = 344u64
+
+priv fn write_ime_profile(dst_va: u64, prof: StoredImeProfile, wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    let size = if wide { IMEPROW_SIZE } else { IMEPROA_SIZE }
+    let out = vec_zeros(size)
+    ic_wr_u64(mut out, 0u64, prof.hwnd)
+    for i in 0u64..6u64 {
+        vec_put_u16(mut out, 8u64 + i * 2u64, prof.inst_date[i])
+    }
+    vec_put_u32(mut out, 20u64, prof.version)
+    if wide {
+        let _ = encode_fixed_vec(mut out, 24u64, 100u64, true, prof.description)
+        let _ = encode_fixed_vec(mut out, 124u64, 160u64, true, prof.name)
+        let _ = encode_fixed_vec(mut out, 284u64, 60u64, true, prof.options)
+    } else {
+        let _ = encode_fixed_vec(mut out, 24u64, 50u64, false, prof.description)
+        let _ = encode_fixed_vec(mut out, 74u64, 80u64, false, prof.name)
+        let _ = encode_fixed_vec(mut out, 154u64, 30u64, false, prof.options)
+    }
+    guest_write_slice(dst_va, out.view_of())
+}
+
+priv fn imp_get_impl(
+    st: Imm32ExtState,
+    hwnd: u64,
+    lp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lp_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let size = if wide { IMEPROW_SIZE } else { IMEPROA_SIZE }
+    if !is_accessible(lp_va, size, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    match Imm32ExtHost.imp_get_ime(hwnd, wide) {
+        .Found(prof) => return if write_ime_profile(lp_va, prof, wide) { WIN32_TRUE } else { WIN32_FALSE }
+        .Empty => {
+            let _ = guest_zero(lp_va, size)
+            return WIN32_FALSE
+        }
+        .Unavailable => {}
+    }
+    if st.imp_profile is .Some(prof) {
+        let copy = StoredImeProfile {
+            hwnd: prof.hwnd
+            inst_date: prof.inst_date
+            version: prof.version
+            description: prof.description.clone()
+            name: prof.name.clone()
+            options: prof.options.clone()
+        }
+        return if write_ime_profile(lp_va, copy, wide) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let _ = guest_zero(lp_va, size)
+    WIN32_FALSE
+}
+
+priv fn imp_query_impl(
+    st: Imm32ExtState,
+    lp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lp_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let size = if wide { IMEPROW_SIZE } else { IMEPROA_SIZE }
+    if !is_accessible(lp_va, size, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = guest_read_vec(lp_va, size) else { return WIN32_FALSE }
+    let wanted = if wide {
+        decode_fixed_lossy(raw.view_of(), 124u64, 160u64, true)
+    } else {
+        decode_fixed_lossy(raw.view_of(), 74u64, 80u64, false)
+    }
+    match Imm32ExtHost.imp_query_ime(wanted) {
+        .Found(prof) => return if write_ime_profile(lp_va, prof, wide) { WIN32_TRUE } else { WIN32_FALSE }
+        .Empty => return WIN32_FALSE
+        .Unavailable => {}
+    }
+    if st.imp_profile is .Some(prof) {
+        if wanted.is_empty() || eq_ascii_ci(prof.name, wanted) {
+            let copy = StoredImeProfile {
+                hwnd: prof.hwnd
+                inst_date: prof.inst_date
+                version: prof.version
+                description: prof.description.clone()
+                name: prof.name.clone()
+                options: prof.options.clone()
+            }
+            return if write_ime_profile(lp_va, copy, wide) { WIN32_TRUE } else { WIN32_FALSE }
+        }
+    }
+    WIN32_FALSE
+}
+
+priv fn imp_set_impl(
+    mut st: Imm32ExtState,
+    hwnd: u64,
+    lp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    if lp_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let size = if wide { IMEPROW_SIZE } else { IMEPROA_SIZE }
+    if !is_accessible(lp_va, size, false) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = guest_read_vec(lp_va, size) else { return WIN32_FALSE }
+    let raw_hwnd = slice_rd_u64(raw.view_of(), 0u64) ?? 0u64
+    let inst_date = [0u16; 6]
+    for i in 0u64..6u64 {
+        inst_date[i] = slice_rd_u16(raw.view_of(), 8u64 + i * 2u64) ?? 0u16
+    }
+    let version = slice_rd_u32(raw.view_of(), 20u64) ?? 0u32
+    let description = if wide {
+        decode_fixed_lossy(raw.view_of(), 24u64, 100u64, true)
+    } else {
+        decode_fixed_lossy(raw.view_of(), 24u64, 50u64, false)
+    }
+    let name = if wide {
+        decode_fixed_lossy(raw.view_of(), 124u64, 160u64, true)
+    } else {
+        decode_fixed_lossy(raw.view_of(), 74u64, 80u64, false)
+    }
+    let options = if wide {
+        decode_fixed_lossy(raw.view_of(), 284u64, 60u64, true)
+    } else {
+        decode_fixed_lossy(raw.view_of(), 154u64, 30u64, false)
+    }
+    let clear = name.is_empty() && description.is_empty()
+    let host_arg: Option<StoredImeProfile> = if clear {
+        .None
+    } else {
+        .Some(StoredImeProfile {
+            hwnd: if raw_hwnd == 0u64 { hwnd } else { raw_hwnd }
+            inst_date
+            version
+            description: description.clone()
+            name: name.clone()
+            options: options.clone()
+        })
+    }
+    match Imm32ExtHost.imp_set_ime(host_arg) {
+        .Handled(ok) => return if ok { WIN32_TRUE } else { WIN32_FALSE }
+        .Unavailable => {}
+    }
+    if clear {
+        st.imp_profile = .None
+    } else {
+        st.imp_profile = .Some(StoredImeProfile {
+            hwnd: if raw_hwnd == 0u64 { hwnd } else { raw_hwnd }
+            inst_date
+            version
+            description: move description
+            name: move name
+            options: move options
+        })
+    }
+    WIN32_TRUE
+}
+
+/// `ImmIMPGetIMEA`: read active legacy ANSI `IMEPROA`.
+pub fn imm_imp_get_ime_a(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_get_impl(st, hwnd, lp_va, false)
+}
+
+/// `ImmIMPGetIMEW`: read active legacy Unicode `IMEPROW`.
+pub fn imm_imp_get_ime_w(st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_get_impl(st, hwnd, lp_va, true)
+}
+
+/// `ImmIMPQueryIMEA`: query active legacy ANSI `IMEPROA` by optional name.
+pub fn imm_imp_query_ime_a(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_query_impl(st, lp_va, false)
+}
+
+/// `ImmIMPQueryIMEW`: query active legacy Unicode `IMEPROW` by optional name.
+pub fn imm_imp_query_ime_w(st: Imm32ExtState, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_query_impl(st, lp_va, true)
+}
+
+/// `ImmIMPSetIMEA`: set or clear active legacy ANSI `IMEPROA`.
+pub fn imm_imp_set_ime_a(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_set_impl(mut st, hwnd, lp_va, false)
+}
+
+/// `ImmIMPSetIMEW`: set or clear active legacy Unicode `IMEPROW`.
+pub fn imm_imp_set_ime_w(mut st: Imm32ExtState, hwnd: u64, lp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Imm32ExtHost } {
+    imp_set_impl(mut st, hwnd, lp_va, true)
+}
