@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/cache132.rs (Port Factory retail
+// ABI port; see cache132.rs doc comments and THIRD_PARTY_NOTICES.md).
+// Copyright Port Factory contributors.
+
+/// AppCompat cache lifecycle, Windows XP SP3 `0xDEADBEEF` persistence,
+/// temp-directory bypass, custom-SDB exclusion, and console last-event latch
+/// (`5` exports): `BaseInitAppcompatCacheSupport`,
+/// `BaseCleanupAppcompatCacheSupport`, `BaseInitAppcompatCache`,
+/// `BaseCleanupAppcompatCache`, `SetLastConsoleEventActive`.
+namespace win32_kernel32_d
+
+priv const APPCOMPAT_CACHE_SUBKEY: str = "System\\CurrentControlSet\\Control\\Session Manager\\AppCompatibility"
+priv const APPCOMPAT_CACHE_VALUE: str = "AppCompatCache"
+priv const CUSTOM_SDB_SUBKEY_PREFIX: str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Custom"
+
+priv const SHIM_CACHE_XP_MAGIC: u32 = 0xDEAD_BEEFu32
+priv const SHIM_CACHE_XP_MAX_ENTRIES: u64 = 96u64
+priv const SHIM_CACHE_XP_HEADER_BYTES: u64 = 16u64
+priv const SHIM_CACHE_XP_PATH_WCHARS: u64 = 264u64
+priv const SHIM_CACHE_XP_PATH_BYTES: u64 = 528u64 // 264 * 2
+priv const SHIM_CACHE_XP_ENTRY_BYTES: u64 = 0x228u64 // 552
+priv const SHIM_CACHE_XP_STRIDE_BYTES: u64 = 0x22Cu64 // 556
+priv const SHIM_CACHE_XP_MAX_BLOB_BYTES: u64 = 0xD090u64 // 16 + 96 * 556
+priv const CACHE132_MAX_DIR_WCHARS: u64 = 260u64
+
+priv fn cache_normalize_dos_path(raw: str) -> Option<str> {
+    let trimmed = trim_end_byte(raw, 0u8)
+    if trimmed.len() == 0u64 { return .None }
+    let replaced = replace_slash_to_backslash(trimmed)
+    let stripped = if replaced.len() >= 6u64
+        && replaced.byte(0u64) == 92u8
+        && replaced.byte(1u64) == 63u8
+        && replaced.byte(2u64) == 63u8
+        && replaced.byte(3u64) == 92u8
+        && is_ascii_alpha(replaced.byte(4u64))
+        && replaced.byte(5u64) == 58u8
+    {
+        replaced[4u64..replaced.len()].clone()
+    } else {
+        replaced
+    }
+    let clean = trim_end_byte(stripped, 92u8)
+    if clean.len() == 0u64 { return .None }
+    .Some(ascii_upper_str(clean))
+}
+
+priv fn cache_build_temp_prefix(base: str) -> Option<str> {
+    let .Some(norm) = cache_normalize_dos_path(base) else { return .None }
+    .Some("$norm\\TEMP")
+}
+
+priv fn cache_path_matches_prefix(candidate_upper: str, prefix_upper: str) -> bool {
+    if candidate_upper.len() < prefix_upper.len() { return false }
+    if !candidate_upper.starts_with(prefix_upper) { return false }
+    candidate_upper.len() == prefix_upper.len() || candidate_upper.byte(prefix_upper.len()) == 92u8
+}
+
+priv fn capture_temp_dir_prefixes() -> (Option<str>, Option<str>) needs { Kernel32DHost } {
+    let win_temp: Option<str> = match Kernel32DHost.windows_directory() {
+        .Some(dir) => {
+            if dir.len() > 0u64 && win32_rt_base.utf16_code_unit_len(dir) < CACHE132_MAX_DIR_WCHARS {
+                cache_build_temp_prefix(dir)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let sysdrive_temp: Option<str> = match Kernel32DHost.env_get("SystemDrive") {
+        .Some(drv) => {
+            if drv.len() > 0u64 && win32_rt_base.utf16_code_unit_len(drv) < CACHE132_MAX_DIR_WCHARS {
+                cache_build_temp_prefix(drv)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    (win_temp, sysdrive_temp)
+}
+
+priv fn format_nt_cache_path(display_path: str) -> str {
+    let replaced = replace_slash_to_backslash(display_path)
+    if replaced.len() >= 2u64 && is_ascii_alpha(replaced.byte(0u64)) && replaced.byte(1u64) == 58u8 {
+        return "\\??\\$replaced"
+    }
+    replaced
+}
+
+priv fn encode_xp_shim_cache(entries: [AppcompatEntry], update_ft: u64) -> Vec<u8> {
+    let blob = Vec.zeroed_u8(SHIM_CACHE_XP_MAX_BLOB_BYTES)
+    let entries_base = SHIM_CACHE_XP_HEADER_BYTES + SHIM_CACHE_XP_MAX_ENTRIES * 4u64
+    let packed_units: Vec<Vec<u16>> = []
+    let packed_mtime: Vec<u64> = []
+    let packed_size: Vec<u64> = []
+    let idx = entries.len()
+    while idx > 0u64 && packed_units.len() < SHIM_CACHE_XP_MAX_ENTRIES {
+        idx -= 1u64
+        let e = entries[idx]
+        let nt_path = format_nt_cache_path(e.path)
+        let units = win32_rt_base.utf8_to_utf16_units(nt_path)
+        if units.len() > 0u64 && units.len() < SHIM_CACHE_XP_PATH_WCHARS {
+            packed_units.push(move units)
+            packed_mtime.push(if e.has_stamp { e.mtime } else { 0u64 })
+            packed_size.push(if e.has_stamp { e.size } else { 0u64 })
+        }
+    }
+    let num_entries = packed_units.len()
+    write_u32_le_at(mut blob, 0u64, SHIM_CACHE_XP_MAGIC)
+    write_u32_le_at(mut blob, 4u64, SHIM_CACHE_XP_MAX_ENTRIES.to_u32())
+    write_u32_le_at(mut blob, 8u64, num_entries.to_u32())
+    write_u32_le_at(mut blob, 12u64, 0u32)
+    for slot in 0u64..SHIM_CACHE_XP_MAX_ENTRIES {
+        let lru_off = SHIM_CACHE_XP_HEADER_BYTES + slot * 4u64
+        let lru_u = if slot < num_entries { slot.to_u32() } else { 0xFFFF_FFFFu32 }
+        write_u32_le_at(mut blob, lru_off, lru_u)
+    }
+    for slot in 0u64..num_entries {
+        let off = entries_base + slot * SHIM_CACHE_XP_ENTRY_BYTES
+        let units = packed_units[slot]
+        for i in 0u64..units.len() {
+            write_u16_le_at(mut blob, off + i * 2u64, units[i])
+        }
+        write_u64_le_at(mut blob, off + SHIM_CACHE_XP_PATH_BYTES, packed_mtime[slot])
+        write_u64_le_at(mut blob, off + SHIM_CACHE_XP_PATH_BYTES + 8u64, packed_size[slot])
+        write_u64_le_at(mut blob, off + SHIM_CACHE_XP_PATH_BYTES + 16u64, update_ft)
+    }
+    blob
+}
+
+priv fn decode_xp_shim_cache(blob: [u8]) -> Option<Vec<AppcompatEntry>> {
+    if blob.len() < SHIM_CACHE_XP_HEADER_BYTES || blob.len() > SHIM_CACHE_XP_MAX_BLOB_BYTES {
+        return .None
+    }
+    if slice_rd_u32(blob, 0u64) != SHIM_CACHE_XP_MAGIC { return .None }
+    let max_entries = slice_rd_u32(blob, 4u64).to_u64()
+    let num_entries = slice_rd_u32(blob, 8u64).to_u64()
+    if max_entries == 0u64 || max_entries > SHIM_CACHE_XP_MAX_ENTRIES || num_entries > max_entries {
+        return .None
+    }
+    let required = SHIM_CACHE_XP_HEADER_BYTES + max_entries * SHIM_CACHE_XP_STRIDE_BYTES
+    if blob.len() < required { return .None }
+    let seen = Vec.zeroed_u8(SHIM_CACHE_XP_MAX_ENTRIES)
+    let lru_order: Vec<u64> = Vec.with_capacity(num_entries)
+    for slot in 0u64..max_entries {
+        let raw_idx = slice_rd_u32(blob, SHIM_CACHE_XP_HEADER_BYTES + slot * 4u64).cast_signed()
+        if slot < num_entries {
+            if raw_idx < 0i32 || raw_idx.cast_unsigned().to_u64() >= max_entries {
+                return .None
+            }
+            let uidx = raw_idx.cast_unsigned().to_u64()
+            if seen[uidx] != 0u8 { return .None }
+            seen[uidx] = 1u8
+            lru_order.push(uidx)
+        } else if raw_idx >= 0i32 {
+            return .None
+        }
+    }
+    let entries_base = SHIM_CACHE_XP_HEADER_BYTES + max_entries * 4u64
+    let decoded: Vec<AppcompatEntry> = Vec.with_capacity(num_entries)
+    let pos = lru_order.len()
+    while pos > 0u64 {
+        pos -= 1u64
+        let off = entries_base + lru_order[pos] * SHIM_CACHE_XP_ENTRY_BYTES
+        let units: Vec<u16> = []
+        for i in 0u64..SHIM_CACHE_XP_PATH_WCHARS {
+            let u = slice_rd_u16(blob, off + i * 2u64)
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        if units.len() > 0u64 {
+            let path = u16_units_to_str_lossy(units.view_of())
+            let mtime = slice_rd_u64(blob, off + SHIM_CACHE_XP_PATH_BYTES)
+            let size = slice_rd_u64(blob, off + SHIM_CACHE_XP_PATH_BYTES + 8u64)
+            let has_stamp = mtime != 0u64 || size != 0u64
+            decoded.push(AppcompatEntry { path: move path, has_stamp, mtime, size })
+        }
+    }
+    .Some(move decoded)
+}
+
+/// True when `dos_path` sits inside an active AppCompat temp-dir bypass prefix.
+pub fn is_temp_dir_bypass(st: Kernel32DState, dos_path: str) -> bool {
+    let .Some(candidate) = cache_normalize_dos_path(dos_path) else { return false }
+    if st.appcompat_win_temp is .Some(p) {
+        if cache_path_matches_prefix(candidate, p) { return true }
+    }
+    if st.appcompat_sysdrive_temp is .Some(p) {
+        if cache_path_matches_prefix(candidate, p) { return true }
+    }
+    false
+}
+
+/// True when `HKLM\...\AppCompatFlags\Custom\<basename>` has at least one value.
+pub fn has_custom_sdb_exclusion(dos_path: str) -> bool needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let saved = get_last_err()
+    let trimmed = replace_slash_to_backslash(trim_end_byte(dos_path, 0u8))
+    let parts = trimmed.split("\\")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { trimmed }
+    if base.len() == 0u64 || base == "." || base == ".." || base.len() > CACHE132_MAX_DIR_WCHARS {
+        return false
+    }
+    let excluded = Kernel32DHost.reg_hklm_has_any_value("$CUSTOM_SDB_SUBKEY_PREFIX\\$base")
+    set_last_err(saved)
+    excluded
+}
+
+/// True once `SetLastConsoleEventActive` has been called.
+pub fn is_last_console_event_active(st: Kernel32DState) -> bool {
+    st.last_console_event_active
+}
+
+priv fn op_base_init_appcompat_cache_support(
+    mut st: Kernel32DState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let saved = get_last_err()
+    let dirs = capture_temp_dir_prefixes()
+    let persisted: Option<Vec<AppcompatEntry>> = match Kernel32DHost.reg_get_hklm_binary(
+        APPCOMPAT_CACHE_SUBKEY,
+        APPCOMPAT_CACHE_VALUE,
+        SHIM_CACHE_XP_MAX_BLOB_BYTES,
+    ) {
+        .Some(blob) => decode_xp_shim_cache(blob.view_of())
+        .None => .None
+    }
+    st.appcompat_active = true
+    st.appcompat_win_temp = move dirs.0
+    st.appcompat_sysdrive_temp = move dirs.1
+    if persisted is .Some(entries) {
+        if entries.len() > 0u64 {
+            Kernel32DHost.appcompat_restore(entries)
+        }
+    }
+    set_last_err(saved)
+    win32_abi_core.TRUE
+}
+
+priv fn op_base_cleanup_appcompat_cache_support(
+    mut st: Kernel32DState,
+    p_save: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let saved = get_last_err()
+    let saved_ok = if p_save == 0u64 {
+        true
+    } else {
+        let entries = Kernel32DHost.appcompat_snapshot()
+        let blob = encode_xp_shim_cache(entries.view_of(), Kernel32DHost.now_filetime())
+        Kernel32DHost.reg_set_hklm_binary(APPCOMPAT_CACHE_SUBKEY, APPCOMPAT_CACHE_VALUE, blob.view_of())
+    }
+    st.appcompat_win_temp = .None
+    st.appcompat_sysdrive_temp = .None
+    st.appcompat_active = false
+    set_last_err(saved)
+    if saved_ok { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+}
+
+priv fn op_base_init_appcompat_cache(
+    mut st: Kernel32DState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let saved = get_last_err()
+    if !st.appcompat_active {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    let dirs = capture_temp_dir_prefixes()
+    if !st.appcompat_active {
+        set_last_err(saved)
+        return win32_abi_core.FALSE
+    }
+    st.appcompat_win_temp = move dirs.0
+    st.appcompat_sysdrive_temp = move dirs.1
+    set_last_err(saved)
+    win32_abi_core.TRUE
+}
+
+priv fn op_base_cleanup_appcompat_cache(
+    mut st: Kernel32DState,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let saved = get_last_err()
+    st.appcompat_win_temp = .None
+    st.appcompat_sysdrive_temp = .None
+    set_last_err(saved)
+    win32_abi_core.STATUS_SUCCESS
+}
+
+priv fn op_set_last_console_event_active(mut st: Kernel32DState) {
+    st.last_console_event_active = true
+}

@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{psapi,psapi/system,psapi/watch}.rs.
+// Based on Wine 12.0-rc2 dlls/kernelbase/debug.c (Copyright 1999 Alexandre Julliard),
+// dlls/ntdll/unix/virtual.c (Copyright 1997, 2002, 2020 Alexandre Julliard),
+// include/psapi.h (Copyright 1998 Patrik Stridvall), dlls/psapi/tests/psapi_main.c
+// (Copyright 2005 Felix Nawothnig, 2012 Dmitry Timoshkov), and
+// dlls/kernel32/tests/process.c (Copyright 2002 Eric Pouech, 2006 Dmitry Timoshkov,
+// 2014 Michael Mueller). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// PSAPI (`K32*`) exports (`16` total) plus shared process-image and
+/// working-set limit helpers consumed by `process_core` / `process_aux`.
+namespace win32_kernel32_d
+
+priv const PROCESS_NAME_NATIVE: u32 = 1u32
+priv const WS_SOFT_FLAGS: u32 = 2u32 | 8u32 // HARDWS_MIN_DISABLE | HARDWS_MAX_DISABLE
+
+priv fn op_k32_enum_processes(
+    ids_va: u64,
+    bytes: u32,
+    used_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(used_va, 4u64, true) || used_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let count = 0u32
+    if bytes >= 4u32 {
+        let procs = match Kernel32DHost.guest_process_ids() {
+            .Some(v) => move v
+            .None => {
+                let one: Vec<u32> = [Kernel32DHost.current_pid()]
+                move one
+            }
+        }
+        let n = min64(procs.len(), (bytes / 4u32).to_u64())
+        let out = std.bytes.Bytes.with_capacity(n * 4u64)
+        for i in 0u64..n {
+            out.push_u32_le(procs[i])
+        }
+        let raw = std.bytes.Bytes.into_vec(move out)
+        if raw.len() > 0u64 {
+            if ids_va == 0u64 || guest_write_slice(ids_va, raw.view_of()) is .Err(_) {
+                return fail_bool(win32_abi_core.ERROR_NOACCESS)
+            }
+        }
+        count = raw.len().to_u32()
+    }
+    if guest_wr_u32(used_va, count) is .Err(_) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn psapi_process_image(handle: u64, flags: u32) -> Result<str, u32> needs { Kernel32DHost } {
+    if (flags & (PROCESS_NAME_NATIVE ^ std.u32.MAX)) != 0u32 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let path = if Kernel32DHost.is_self_process(handle) {
+        match Kernel32DHost.process_exe_path() {
+            .Some(p) => move p
+            .None => return .Err(win32_abi_core.ERROR_MOD_NOT_FOUND)
+        }
+    } else {
+        match Kernel32DHost.child_process_image(handle) {
+            .Some(p) => move p
+            .None => return .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+        }
+    }
+    if (flags & PROCESS_NAME_NATIVE) != 0u32 {
+        return .Ok(win32_to_nt_device_path(path))
+    }
+    .Ok(move path)
+}
+
+priv fn psapi_write_image_w(
+    text: str,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if size_va == 0u64 || !guest_accessible(size_va, 4u64, false) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let cap = match guest_rd_u32(size_va) {
+        .Ok(v) => v.to_u64()
+        .Err(_) => return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let encoded_z = win32_rt_base.utf8_to_utf16le_z(text)
+    let text_units = (encoded_z.len() / 2u64) - 1u64
+    if cap <= text_units {
+        return fail_bool(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if out_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(size_va, 4u64, true) || !guest_accessible(out_va, encoded_z.len(), true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    if guest_write_slice(out_va, encoded_z.view_of()) is .Err(_)
+        || guest_wr_u32(size_va, text_units.to_u32()) is .Err(_)
+    {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn psapi_query_process_image_w(
+    handle: u64,
+    flags: u32,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if size_va == 0u64 { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    match psapi_process_image(handle, flags) {
+        .Ok(path) => psapi_write_image_w(path, out_va, size_va)
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn psapi_process_image_name_w(
+    handle: u64,
+    out_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let path = match psapi_process_image(handle, PROCESS_NAME_NATIVE) {
+        .Ok(p) => move p
+        .Err(e) => return fail_u32(e)
+    }
+    let encoded_z = win32_rt_base.utf8_to_utf16le_z(path)
+    let text_units = (encoded_z.len() / 2u64) - 1u64
+    if cap.to_u64() <= text_units {
+        return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if out_va == 0u64 {
+        return fail_u32(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if guest_write_slice(out_va, encoded_z.view_of()) is .Err(_) {
+        return fail_u32(win32_abi_core.ERROR_NOACCESS)
+    }
+    text_units.to_u32()
+}
+
+priv fn op_k32_get_process_image_file_name_a(
+    handle: u64,
+    out_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let path = match psapi_process_image(handle, PROCESS_NAME_NATIVE) {
+        .Ok(p) => move p
+        .Err(e) => return fail_u32(e)
+    }
+    let raw = std.bytes.of_str(path)
+    let n = raw.len()
+    if cap.to_u64() <= n {
+        return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if out_va == 0u64 {
+        return fail_u32(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    raw.push(0u8)
+    if guest_write_slice(out_va, raw.view_of()) is .Err(_) {
+        return fail_u32(win32_abi_core.ERROR_NOACCESS)
+    }
+    n.to_u32()
+}
+
+priv fn encode_working_set_block(page: u64, attributes: u64) -> Option<u64> {
+    if (attributes & 1u64) == 0u64 { return .None }
+    let prot = ((attributes >> 4u64) & 0x7FFu64).to_u32()
+    let index = match (prot & 0xFFu32) {
+        0x02u32 => 1u64 // PAGE_READONLY
+        0x10u32 => 2u64 // PAGE_EXECUTE
+        0x20u32 => 3u64 // PAGE_EXECUTE_READ
+        0x04u32 => 4u64 // PAGE_READWRITE
+        0x08u32 => 5u64 // PAGE_WRITECOPY
+        0x40u32 => 6u64 // PAGE_EXECUTE_READWRITE
+        0x80u32 => 7u64 // PAGE_EXECUTE_WRITECOPY
+        _ => return .None
+    }
+    let noncache = if (prot & 0x200u32) != 0u32 { 1u64 << 3u64 } else { 0u64 }
+    let guard = if (prot & 0x100u32) != 0u32 { 1u64 << 4u64 } else { 0u64 }
+    let count = ((attributes >> 1u64) & 7u64) << 5u64
+    let shared = ((attributes >> 15u64) & 1u64) << 8u64
+    .Some((page & (0xFFFu64 ^ std.u64.MAX)) | shared | count | guard | noncache | index)
+}
+
+priv fn query_working_set_local(
+    process: u64,
+    info_va: u64,
+    len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !Kernel32DHost.is_self_process(process) {
+        if Kernel32DHost.is_child_process(process) {
+            return STATUS_NOT_SUPPORTED
+        }
+        return win32_abi_core.STATUS_INVALID_HANDLE
+    }
+    if len >= 8u64 && (info_va == 0u64 || !guest_accessible(info_va, 8u64, true)) {
+        return win32_abi_core.STATUS_ACCESS_VIOLATION
+    }
+    let pages = match Kernel32DHost.visit_working_set() {
+        .Ok(v) => move v
+        .Err(st) => return st
+    }
+    let blocks: Vec<u64> = []
+    for i in 0u64..pages.len() {
+        let p = pages[i]
+        if encode_working_set_block(p.page_va, p.attributes) is .Some(blk) {
+            blocks.push(blk)
+        }
+    }
+    let count = blocks.len()
+    let required = (count + 1u64) * 8u64
+    if required <= len {
+        if !guest_accessible(info_va, required, true) {
+            return win32_abi_core.STATUS_ACCESS_VIOLATION
+        }
+        let out = std.bytes.Bytes.with_capacity(count * 8u64)
+        for i in 0u64..count { out.push_u64_le(blocks[i]) }
+        let raw = std.bytes.Bytes.into_vec(move out)
+        if raw.len() > 0u64 && guest_write_slice(info_va + 8u64, raw.view_of()) is .Err(_) {
+            return win32_abi_core.STATUS_ACCESS_VIOLATION
+        }
+    }
+    if len >= 8u64 && guest_wr_u64(info_va, count) is .Err(_) {
+        return win32_abi_core.STATUS_ACCESS_VIOLATION
+    }
+    if required > len { win32_abi_core.STATUS_INFO_LENGTH_MISMATCH } else { win32_abi_core.STATUS_SUCCESS }
+}
+
+priv fn op_k32_query_working_set(
+    process: u64,
+    info_va: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let status = Kernel32DHost.nt_query_virtual_memory(process, 1u32, info_va, bytes.to_u64())
+    let final_st = if status == win32_abi_core.STATUS_NOT_IMPLEMENTED {
+        query_working_set_local(process, info_va, bytes.to_u64())
+    } else {
+        status
+    }
+    if final_st != win32_abi_core.STATUS_SUCCESS {
+        return fail_bool(ntstatus_to_win32_teb(final_st))
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_k32_query_working_set_ex(
+    process: u64,
+    info_va: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let status = Kernel32DHost.nt_query_virtual_memory(process, 4u32, info_va, bytes.to_u64())
+    let final_st = if status == win32_abi_core.STATUS_NOT_IMPLEMENTED {
+        if process != win32_abi_core.CURRENT_PROCESS_HANDLE {
+            win32_abi_core.STATUS_INVALID_INFO_CLASS
+        } else if bytes.to_u64() < 16u64 {
+            win32_abi_core.STATUS_INFO_LENGTH_MISMATCH
+        } else {
+            let used = bytes.to_u64() - (bytes.to_u64() % 16u64)
+            if info_va == 0u64 || !guest_accessible(info_va, used, false) || !guest_accessible(info_va, used, true) {
+                win32_abi_core.STATUS_ACCESS_VIOLATION
+            } else {
+                win32_abi_core.STATUS_NOT_IMPLEMENTED
+            }
+        }
+    } else {
+        status
+    }
+    if final_st != win32_abi_core.STATUS_SUCCESS {
+        return fail_bool(ntstatus_to_win32_teb(final_st))
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn query_system_info_buf(class: u32, initial: u32) -> Result<(Vec<u8>, u64), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let res = Kernel32DHost.nt_query_system_info(class, initial)
+    if res.status != win32_abi_core.STATUS_SUCCESS {
+        return .Err(ntstatus_to_win32_teb(res.status))
+    }
+    let used = res.returned_len.to_u64()
+    if used > res.data.len() {
+        return .Err(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    if used == res.data.len() {
+        return .Ok((move res.data, res.base_va))
+    }
+    let out = Vec.zeroed_u8(used)
+    copy_into_vec(mut out, 0u64, res.data.view_of(), 0u64, used)
+    .Ok((move out, res.base_va))
+}
+
+priv fn build_performance_info(basic: [u8], perf: [u8], processes: [u8]) -> Result<Vec<u8>, u32> {
+    if basic.len() < 16u64 || perf.len() < 120u64 {
+        return .Err(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    let result = Vec.zeroed_u8(104u64)
+    write_u32_le_at(mut result, 0u64, 104u32)
+    let paged = slice_rd_u32(perf, 112u64).to_u64()
+    let nonpaged = slice_rd_u32(perf, 116u64).to_u64()
+    write_u64_le_at(mut result, 8u64, slice_rd_u32(perf, 48u64).to_u64())
+    write_u64_le_at(mut result, 16u64, slice_rd_u32(perf, 52u64).to_u64())
+    write_u64_le_at(mut result, 24u64, slice_rd_u32(perf, 56u64).to_u64())
+    write_u64_le_at(mut result, 32u64, slice_rd_u32(basic, 12u64).to_u64())
+    write_u64_le_at(mut result, 40u64, slice_rd_u32(perf, 44u64).to_u64())
+    write_u64_le_at(mut result, 48u64, 0u64)
+    write_u64_le_at(mut result, 56u64, paged + nonpaged)
+    write_u64_le_at(mut result, 64u64, paged)
+    write_u64_le_at(mut result, 72u64, nonpaged)
+    write_u64_le_at(mut result, 80u64, slice_rd_u32(basic, 8u64).to_u64())
+    let handles = 0u32
+    let count = 0u32
+    let threads = 0u32
+    let off = 0u64
+    loop {
+        if sat_sub64(processes.len(), off) < 100u64 {
+            return .Err(win32_abi_core.ERROR_BAD_LENGTH)
+        }
+        let h_add = slice_rd_u32(processes, off + 96u64).to_u64()
+        let t_add = slice_rd_u32(processes, off + 4u64).to_u64()
+        let h_sum = handles.to_u64() + h_add
+        handles = if h_sum > std.u32.MAX.to_u64() { std.u32.MAX } else { h_sum.to_u32() }
+        let t_sum = threads.to_u64() + t_add
+        threads = if t_sum > std.u32.MAX.to_u64() { std.u32.MAX } else { t_sum.to_u32() }
+        count += 1u32
+        let next = slice_rd_u32(processes, off).to_u64()
+        if next == 0u64 { break }
+        if next < 100u64 || next > sat_sub64(processes.len(), off) {
+            return .Err(win32_abi_core.ERROR_BAD_LENGTH)
+        }
+        off += next
+    }
+    write_u32_le_at(mut result, 88u64, handles)
+    write_u32_le_at(mut result, 92u64, count)
+    write_u32_le_at(mut result, 96u64, threads)
+    .Ok(move result)
+}
+
+priv fn op_k32_get_performance_info(
+    info_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if size < 104u32 { return fail_bool(win32_abi_core.ERROR_BAD_LENGTH) }
+    if info_va == 0u64 || !guest_accessible(info_va, 104u64, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let basic = match query_system_info_buf(0u32, 64u32) {
+        .Ok(p) => move p.0
+        .Err(e) => return fail_bool(e)
+    }
+    let perf = match query_system_info_buf(2u32, 312u32) {
+        .Ok(p) => move p.0
+        .Err(e) => return fail_bool(e)
+    }
+    let procs = match query_system_info_buf(5u32, 256u32) {
+        .Ok(p) => move p.0
+        .Err(e) => return fail_bool(e)
+    }
+    let rec = match build_performance_info(basic.view_of(), perf.view_of(), procs.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return fail_bool(e)
+    }
+    if guest_write_slice(info_va, rec.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_k32_enum_device_drivers(
+    bases_va: u64,
+    capacity: u32,
+    needed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if needed_va == 0u64 || !guest_accessible(needed_va, 4u64, true) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    let data = match query_system_info_buf(11u32, 304u32) {
+        .Ok(p) => move p.0
+        .Err(e) => return fail_bool(e)
+    }
+    let slice = data.view_of()
+    if slice.len() < 8u64 { return fail_bool(win32_abi_core.ERROR_BAD_LENGTH) }
+    let mod_count = slice_rd_u32(slice, 0u64).to_u64()
+    let .Some(rows_bytes) = checked_mul64(mod_count, 296u64) else {
+        return fail_bool(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    let .Some(total) = checked_add64(8u64, rows_bytes) else {
+        return fail_bool(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    if slice.len() < total { return fail_bool(win32_abi_core.ERROR_BAD_LENGTH) }
+    let entries = std.bytes.Bytes.new()
+    let required = 0u32
+    for i in 0u64..mod_count {
+        let base = slice_rd_u64(slice, 8u64 + i * 296u64 + 16u64)
+        required = wrap_add_u32(required, 8u32)
+        if required <= capacity {
+            entries.push_u64_le(base)
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move entries)
+    if raw.len() > 0u64 && (bases_va == 0u64 || guest_write_slice(bases_va, raw.view_of()) is .Err(_)) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    if guest_wr_u32(needed_va, required) is .Err(_) {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_k32_get_device_driver_name(
+    base: u64,
+    out_va: u64,
+    capacity: u32,
+    full_path: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let data = match query_system_info_buf(11u32, 304u32) {
+        .Ok(p) => move p.0
+        .Err(e) => return fail_u32(e)
+    }
+    if capacity == 0u32 { return fail_u32(win32_abi_core.ERROR_INSUFFICIENT_BUFFER) }
+    let slice = data.view_of()
+    if slice.len() < 8u64 { return fail_u32(win32_abi_core.ERROR_BAD_LENGTH) }
+    let mod_count = slice_rd_u32(slice, 0u64).to_u64()
+    let .Some(rows_bytes) = checked_mul64(mod_count, 296u64) else {
+        return fail_u32(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    let .Some(total) = checked_add64(8u64, rows_bytes) else {
+        return fail_u32(win32_abi_core.ERROR_BAD_LENGTH)
+    }
+    if slice.len() < total { return fail_u32(win32_abi_core.ERROR_BAD_LENGTH) }
+    let found = false
+    let file_bytes: Vec<u8> = []
+    if base != 0u64 {
+        for i in 0u64..mod_count {
+            let row_off = 8u64 + i * 296u64
+            let row_base = slice_rd_u64(slice, row_off + 16u64)
+            if row_base == base {
+                let p_start = row_off + 40u64
+                let p_len = 0u64
+                while p_len < 256u64 && slice[p_start + p_len] != 0u8 {
+                    file_bytes.push(slice[p_start + p_len])
+                    p_len += 1u64
+                }
+                found = true
+                break
+            }
+        }
+    }
+    if !found { return fail_u32(win32_abi_core.ERROR_INVALID_ADDRESS) }
+    let name_start = 0u64
+    if !full_path {
+        let j = file_bytes.len()
+        while j > 0u64 {
+            j -= 1u64
+            if file_bytes[j] == 92u8 {
+                name_start = j + 1u64
+                break
+            }
+        }
+    }
+    let name_bytes: Vec<u8> = []
+    for i in name_start..file_bytes.len() { name_bytes.push(file_bytes[i]) }
+    if name_bytes.len() == 0u64 { return fail_u32(win32_abi_core.ERROR_INVALID_DATA) }
+    let cap64 = capacity.to_u64()
+    if wide {
+        let s = std.text.from_utf8_lossy(name_bytes.view_of())
+        let units = win32_rt_base.utf8_to_utf16_units(s)
+        let n = min64(units.len(), cap64)
+        let write_n = min64(n + 1u64, cap64)
+        let buf = Vec.zeroed_u8(write_n * 2u64)
+        for i in 0u64..n {
+            write_u16_le_at(mut buf, i * 2u64, units[i])
+        }
+        if guest_write_slice(out_va, buf.view_of()) is .Err(e) { return fail_u32(e) }
+        return n.to_u32()
+    }
+    let n = min64(name_bytes.len(), cap64)
+    let write_n = min64(n + 1u64, cap64)
+    let buf = Vec.zeroed_u8(write_n)
+    copy_into_vec(mut buf, 0u64, name_bytes.view_of(), 0u64, n)
+    if guest_write_slice(out_va, buf.view_of()) is .Err(e) { return fail_u32(e) }
+    n.to_u32()
+}
+
+priv fn op_k32_enum_page_files(
+    mut st: Kernel32DState,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !valid_guest_callback(callback) {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let pair = match query_system_info_buf(18u32, 1024u32) {
+        .Ok(p) => move p
+        .Err(e) => return fail_bool(e)
+    }
+    let data = pair.0.view_of()
+    let base_va = pair.1
+    let off = 0u64
+    let stale = false
+    while off < data.len() {
+        let rem = data.len() - off
+        if rem < 32u64 { return fail_bool(win32_abi_core.ERROR_BAD_LENGTH) }
+        let next = slice_rd_u32(data, off).to_u64()
+        if next != 0u64 && (next < 32u64 || next >= rem) {
+            return fail_bool(win32_abi_core.ERROR_BAD_LENGTH)
+        }
+        let total_sz = slice_rd_u32(data, off + 4u64).to_u64()
+        let in_use = slice_rd_u32(data, off + 8u64).to_u64()
+        let peak = slice_rd_u32(data, off + 12u64).to_u64()
+        let u_len = slice_rd_u16(data, off + 16u64).to_u64()
+        let u_max = slice_rd_u16(data, off + 18u64).to_u64()
+        if u_len > u_max || (u_len % 2u64) != 0u64 || u_len == 0u64 {
+            return fail_bool(win32_abi_core.ERROR_INVALID_DATA)
+        }
+        let buf_ptr = slice_rd_u64(data, off + 24u64)
+        if buf_ptr < base_va { return fail_bool(win32_abi_core.ERROR_INVALID_DATA) }
+        let rel = buf_ptr - base_va
+        let .Some(rel_end) = checked_add64(rel, u_len) else {
+            return fail_bool(win32_abi_core.ERROR_INVALID_DATA)
+        }
+        if rel_end > data.len() { return fail_bool(win32_abi_core.ERROR_INVALID_DATA) }
+        let units: Vec<u16> = Vec.with_capacity((u_len / 2u64) + 1u64)
+        for i in 0u64..(u_len / 2u64) {
+            let u = slice_rd_u16(data, rel + i * 2u64)
+            if u == 0u16 { return fail_bool(win32_abi_core.ERROR_INVALID_DATA) }
+            units.push(u)
+        }
+        units.push(0u16)
+        if !valid_guest_callback(callback) {
+            stale = true
+            break
+        }
+        let name_bytes = if wide {
+            u16_units_to_le_bytes(units.view_of())
+        } else {
+            match Kernel32DHost.wide_to_ansi_cp(units.view_of()) {
+                .Some(b) => move b
+                .None => {
+                    let s = u16_units_to_str_lossy(units.view_of())
+                    let raw = std.bytes.of_str(s)
+                    if raw.len() == 0u64 || raw[raw.len() - 1u64] != 0u8 { raw.push(0u8) }
+                    move raw
+                }
+            }
+        }
+        let scratch = alloc_scratch(mut st, 32u64 + name_bytes.len())
+        if scratch == 0u64 { return fail_bool(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+        let info_buf = Vec.zeroed_u8(32u64)
+        write_u64_le_at(mut info_buf, 0u64, 32u64)
+        write_u64_le_at(mut info_buf, 8u64, total_sz)
+        write_u64_le_at(mut info_buf, 16u64, in_use)
+        write_u64_le_at(mut info_buf, 24u64, peak)
+        let _ = (try port_guest_mem.write_from(scratch, info_buf.view_of())).ok()
+        let _ = (try port_guest_mem.write_from(scratch + 32u64, name_bytes.view_of())).ok()
+        let cb_res = Kernel32DHost.call_guest3(callback, context, scratch, scratch + 32u64)
+        free_scratch(mut st, scratch)
+        let keep = match cb_res {
+            .Some(v) => low_u32(v) != 0u32
+            .None => return fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+        }
+        if !keep || next == 0u64 { break }
+        off += next
+    }
+    if stale { return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    win32_abi_core.TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Working-set limits & watch (psapi/watch.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ws_get_limits(
+    st: Kernel32DState,
+    handle: u64,
+    min_va: u64,
+    max_va: u64,
+    flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !local_process_query(handle) { return win32_abi_core.FALSE }
+    if min_va == 0u64 || max_va == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(min_va, 8u64, true)
+        || !guest_accessible(max_va, 8u64, true)
+        || (flags_va != 0u64 && !guest_accessible(flags_va, 4u64, true))
+    {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    if guest_wr_u64(min_va, st.ws_min) is .Err(_)
+        || guest_wr_u64(max_va, st.ws_max) is .Err(_)
+        || (flags_va != 0u64 && guest_wr_u32(flags_va, WS_SOFT_FLAGS) is .Err(_))
+    {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn ws_set_limits(
+    mut st: Kernel32DState,
+    handle: u64,
+    min_val: u64,
+    max_val: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !local_process_query(handle) { return win32_abi_core.FALSE }
+    if (flags & (15u32 ^ std.u32.MAX)) != 0u32 || (flags & 3u32) == 3u32 || (flags & 12u32) == 12u32 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if (flags & (WS_SOFT_FLAGS ^ std.u32.MAX)) != 0u32 {
+        return fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    if min_val == std.u64.MAX && max_val == std.u64.MAX {
+        return match Kernel32DHost.trim_guest_private_pages(0u64) {
+            .Ok(_) => win32_abi_core.TRUE
+            .Err(e) => fail_bool(e)
+        }
+    }
+    let phys = Kernel32DHost.physical_memory_bytes()
+    let limit = sat_sub64(phys, 512u64 * PAGE_SIZE_4K)
+    if min_val == 0u64 || min_val > max_val || max_val < 13u64 * PAGE_SIZE_4K || max_val >= limit {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let .Some(lower) = align_up_u64(max64(min_val, 20u64 * PAGE_SIZE_4K), PAGE_SIZE_4K) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let .Some(upper) = align_up_u64(max_val, PAGE_SIZE_4K) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if lower > upper {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if Kernel32DHost.trim_guest_private_pages(upper) is .Err(e) {
+        return fail_bool(e)
+    }
+    st.ws_min = lower
+    st.ws_max = upper
+    win32_abi_core.TRUE
+}
+
+priv fn op_k32_empty_working_set(
+    mut st: Kernel32DState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    ws_set_limits(mut st, handle, std.u64.MAX, std.u64.MAX, 0u32)
+}
+
+priv fn ws_sample_resident() -> Result<Vec<ResidentRange>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let pages = match Kernel32DHost.visit_working_set() {
+        .Ok(v) => move v
+        .Err(status) => return .Err(ntstatus_to_win32_teb(status))
+    }
+    let current: Vec<ResidentRange> = []
+    for i in 0u64..pages.len() {
+        let p = pages[i].page_va
+        if current.len() > 0u64 && current[current.len() - 1u64].right == p {
+            let last = current[current.len() - 1u64]
+            current[current.len() - 1u64] = ResidentRange { left: last.left, right: last.right + PAGE_SIZE_4K }
+        } else {
+            current.push(ResidentRange { left: p, right: p + PAGE_SIZE_4K })
+        }
+    }
+    .Ok(move current)
+}
+
+priv fn ws_count_added(now: [ResidentRange], before: [ResidentRange]) -> u64 {
+    let index = 0u64
+    let fresh = 0u64
+    for i in 0u64..now.len() {
+        let left = now[i].left
+        let right = now[i].right
+        fresh += right - left
+        while index < before.len() && before[index].right <= left {
+            index += 1u64
+        }
+        let j = index
+        while j < before.len() {
+            let lo = before[j].left
+            let hi = before[j].right
+            if lo >= right { break }
+            fresh -= min64(right, hi) - max64(left, lo)
+            j += 1u64
+        }
+    }
+    fresh / PAGE_SIZE_4K
+}
+
+priv fn op_k32_initialize_process_for_ws_watch(
+    mut st: Kernel32DState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !local_process_query(handle) { return win32_abi_core.FALSE }
+    if st.ws_querying { return fail_bool(win32_abi_core.ERROR_NO_MORE_ITEMS) }
+    st.ws_querying = true
+    let res = ws_sample_resident()
+    st.ws_querying = false
+    match res {
+        .Ok(cur) => {
+            st.ws_baseline = .Some(move cur)
+            win32_abi_core.TRUE
+        }
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn ws_changes(
+    mut st: Kernel32DState,
+    handle: u64,
+    info_va: u64,
+    size: u32,
+    size_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !local_process_query(handle) { return win32_abi_core.FALSE }
+    if st.ws_querying { return fail_bool(win32_abi_core.ERROR_NO_MORE_ITEMS) }
+    if st.ws_baseline.is_none() { return fail_bool(win32_abi_core.ERROR_INVALID_FUNCTION) }
+    let required = if size_ptr == 0u64 { 16u32 } else { 32u32 }
+    if size < required {
+        if size_ptr != 0u64 && guest_wr_u32(size_ptr, required) is .Err(_) {
+            return fail_bool(win32_abi_core.ERROR_NOACCESS)
+        }
+        return fail_bool(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if info_va == 0u64
+        || !guest_accessible(info_va, required.to_u64(), true)
+        || (size_ptr != 0u64 && !guest_accessible(size_ptr, 4u64, true))
+    {
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    st.ws_querying = true
+    let sample_res = ws_sample_resident()
+    st.ws_querying = false
+    let now = match sample_res {
+        .Ok(v) => move v
+        .Err(e) => return fail_bool(e)
+    }
+    let .Some(before) = std.mem.take(mut st.ws_baseline) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_FUNCTION)
+    }
+    let count = ws_count_added(now.view_of(), before.view_of())
+    let rec = Vec.zeroed_u8(required.to_u64())
+    write_u64_le_at(mut rec, 8u64, count)
+    if guest_write_slice(info_va, rec.view_of()) is .Err(_)
+        || (size_ptr != 0u64 && guest_wr_u32(size_ptr, required) is .Err(_))
+    {
+        st.ws_baseline = .Some(move before)
+        return fail_bool(win32_abi_core.ERROR_NOACCESS)
+    }
+    st.ws_baseline = .Some(move now)
+    win32_abi_core.TRUE
+}
+
+priv fn op_k32_get_ws_changes(
+    mut st: Kernel32DState,
+    handle: u64,
+    info_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    ws_changes(mut st, handle, info_va, size, 0u64)
+}
+
+priv fn op_k32_get_ws_changes_ex(
+    mut st: Kernel32DState,
+    handle: u64,
+    info_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match guest_rd_u32(size_va) {
+        .Ok(sz) => ws_changes(mut st, handle, info_va, sz, size_va)
+        .Err(e) => fail_bool(e)
+    }
+}

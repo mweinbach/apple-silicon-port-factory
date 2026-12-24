@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{cache132,extra_local,guest,
+// process,psapi,threads}.rs, process/*.rs, psapi/*.rs, threads/*.rs, and
+// file/{dos,identity,names}.rs (Wine 12.0-rc2 dlls/kernel32 and dlls/kernelbase,
+// Copyright 1993-2019 Alexandre Julliard and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host-integration service (`Kernel32DHost`) and its fail-closed
+/// default layer (`Kernel32DHost.Unavailable`) for `win32_kernel32_d`.
+namespace win32_kernel32_d
+
+/// Terminating exit request recorded by non-returning Win32 exports.
+@derive(Copy, Eq, Show)
+pub enum ProcessExit {
+    ExitProcess(u32)
+    FailFast(u32)
+    ExitThread(u32)
+}
+
+/// Rich dispatch outcome distinguishing normal `RAX` returns from process/thread exits.
+@derive(Copy, Eq, Show)
+pub enum DispatchOutcome {
+    Return64(u64)
+    Exit(ProcessExit)
+}
+
+/// Classification of an open handle for power-state queries.
+@derive(Copy, Eq, Show)
+pub enum HandleDeviceKind {
+    Invalid
+    RegularFile
+    DeviceOrConsole
+}
+
+/// Handle-ownership classification for `GetProcessId` / process queries.
+@derive(Copy, Eq, Show)
+pub enum ProcessHandleKind {
+    Invalid
+    SelfProcess
+    ChildProcess(u32)
+    AccessDenied
+}
+
+/// Kind of opaque local object registered with `Kernel32DHost.alloc_opaque_handle`.
+pub const OPAQUE_POWER_REQUEST: u32 = 1u32
+pub const OPAQUE_LINK_SEARCH: u32 = 2u32
+pub const OPAQUE_STREAM_SEARCH: u32 = 3u32
+pub const OPAQUE_MOUNT_SEARCH: u32 = 4u32
+
+/// Single guest resident-page observation returned by `visit_working_set`.
+@derive(Copy, Eq, Show)
+pub struct WorkingSetPage {
+    pub page_va: u64
+    pub attributes: u64
+}
+
+/// Mapped main executable header bounds returned by `main_image_info`.
+@derive(Copy, Eq, Show)
+pub struct MainImageInfo {
+    pub base_va: u64
+    pub image_size: u32
+}
+
+/// Result of waiting on a single kernel event handle.
+@derive(Copy, Eq, Show)
+pub enum WaitOutcome {
+    Signaled
+    Timeout
+    Failed(u32)
+}
+
+/// Snapshot of a single AppCompat cache entry (`(display_path, has_stamp, mtime, size)`).
+@derive(Eq, Show)
+pub struct AppcompatEntry {
+    pub path: str
+    pub has_stamp: bool
+    pub mtime: u64
+    pub size: u64
+}
+
+/// Per-CPU 100 ns counters matching `kernel32::time::ProcessorTimes`.
+@derive(Copy, Eq, Show)
+pub struct ProcessorTimes {
+    pub idle: u64
+    pub kernel: u64
+    pub user: u64
+}
+
+/// File metadata exposed for `GetCompressedFileSize` and `FindFirstStreamW`.
+@derive(Copy, Eq, Show)
+pub struct GuestFileMeta {
+    pub is_file: bool
+    pub is_dir: bool
+    pub size: u64
+}
+
+/// Result of `OpenFileById` resolved by the host VFS.
+@derive(Copy, Eq, Show)
+pub enum OpenFileResult {
+    Ok(u64)
+    Err(u32)
+}
+
+/// Result of `CreateProcess` / `CreateThread` / named-object open or create.
+@derive(Copy, Eq, Show)
+pub enum HandleResult {
+    Ok(u64)
+    Err(u32)
+}
+
+/// Result of `DbgUiWaitStateChange` returned by the host NT layer.
+@derive(Eq, Show)
+pub struct DebugWaitResult {
+    pub status: i32
+    /// Up to 184 raw bytes of `DBGUI_WAIT_STATE_CHANGE` when `status == 0`.
+    pub state_bytes: Vec<u8>
+}
+
+/// Result of `NtQuerySystemInformation` or `NtQueryInformationProcess`.
+@derive(Eq, Show)
+pub struct NtQueryResult {
+    pub status: i32
+    pub data: Vec<u8>
+    pub returned_len: u32
+    /// Base VA of `data[0]` when embedded pointers (e.g. class 18) are populated (`0` for relative offsets).
+    pub base_va: u64 = 0u64
+}
+
+/// Result of `CreateThread` / `CreateRemoteThreadEx`.
+@derive(Copy, Eq, Show)
+pub struct SpawnThreadResult {
+    pub handle: u64
+    pub tid: u32
+    pub error: u32
+}
+
+/// Result of `OpenFileById` / `FindFirstFileNameW` directory-tree lookup.
+@derive(Eq, Show)
+pub enum LinkListResult {
+    Ok(Vec<str>)
+    Err(u32)
+}
+
+/// Result of `Heap32First` / `Heap32Next` live block walk.
+@derive(Copy, Eq, Show)
+pub struct HeapBlockStep {
+    pub status: i32
+    pub address: u64
+    pub size: u64
+}
+
+/// Result of probing a guest file for `GetBinaryType{,A,W}`.
+@derive(Eq, Show)
+pub enum BinaryReadResult {
+    Ok { pub file_size: u64, pub bytes: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of validating a candidate mount-point directory in the guest VFS.
+@derive(Copy, Eq, Show)
+pub enum MountDirStatus {
+    OkEmptyDir
+    Err(u32)
+}
+
+/// Environment key-value pair for `SetEnvironmentStrings{A,W}`.
+@derive(Eq, Show)
+pub struct EnvPair {
+    pub name: str
+    pub value: str
+}
+
+/// Decoupled host-integration service for `win32_kernel32_d`.
+/// Defaults to fail-closed `Kernel32DHost.Unavailable`.
+pub service Kernel32DHost default Kernel32DHost.Unavailable {
+    // Memory probing, guest heap, crypto (Apple CommonCrypto, never std.crypto), and clocks
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn read_process_memory(process: u64, base_va: u64, buf_va: u64, size: u64, read_va: u64) -> i32
+    fn read_current_image_slice(base_va: u64, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn process_heap_alloc(size: u64, zero: bool) -> u64
+    fn process_heap_free(ptr: u64)
+    fn sha256(data: [u8]) -> Option<Vec<u8>>
+    fn now_filetime() -> u64
+    fn monotonic_ns() -> u64
+    fn physical_memory_bytes() -> u64
+
+    // Guest callback validation & invocation
+    fn valid_callback(addr: u64) -> Option<bool>
+    fn call_guest3(fp: u64, a0: u64, a1: u64, a2: u64) -> Option<u64>
+    fn guest_caller_rip() -> Option<u64>
+
+    // Process / thread identity, handles, lifecycle, and scheduling
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn num_cpus() -> u32
+    fn is_self_process(handle: u64) -> bool
+    fn is_child_process(handle: u64) -> bool
+    fn classify_process_handle(handle: u64) -> ProcessHandleKind
+    fn child_process_image(handle: u64) -> Option<str>
+    fn find_child_pid_exists(pid: u32) -> bool
+    fn guest_process_ids() -> Option<Vec<u32>>
+    fn live_thread_ids() -> Option<Vec<u32>>
+    fn live_handle_count() -> Option<u32>
+    fn process_exe_path() -> Option<str>
+    fn main_image_info() -> Option<MainImageInfo>
+    fn process_priority_class() -> u32
+    fn process_affinity_mask() -> u64
+    fn open_process(access: u32, inherit: bool, pid: u32) -> HandleResult
+    fn close_host_handle(handle: u64) -> bool
+    fn alloc_opaque_handle(kind: u32) -> Option<u64>
+    fn handle_device_kind(handle: u64) -> HandleDeviceKind
+    fn are_file_apis_ansi() -> bool
+    fn get_error_mode() -> u32
+    fn encode_pointer(ptr: u64) -> Option<u64>
+    fn decode_pointer(ptr: u64) -> Option<u64>
+    fn exit_process(code: u32)
+    fn fail_fast_exit(code: u32)
+    fn exit_thread(code: u32)
+
+    // Environment
+    fn env_get(name: str) -> Option<str>
+    fn set_current_env(vars: Vec<EnvPair>) -> Result<(), u32>
+    fn expand_env_w(src_va: u64, src_units: u64, dst_va: u64, dst_units: u64) -> Option<Result<u32, u32>>
+
+    // NT queries & debug objects
+    fn nt_query_info_process(process: u64, class: u32, expected_len: u32) -> NtQueryResult
+    fn nt_query_system_info(class: u32, initial_size: u32) -> NtQueryResult
+    fn nt_query_info_thread(thread: u64, class: u32, in_data: [u8], out_len: u32) -> NtQueryResult
+    fn nt_query_virtual_memory(process: u64, class: u32, info_va: u64, len: u64) -> i32
+    fn nt_get_thread_error_mode() -> u32
+    fn nt_set_debug_kill_on_exit(kill: u32) -> i32
+    fn nt_dbg_issue_remote_breakin(process: u64) -> i32
+    fn nt_dbg_continue(pid: u32, tid: u32, status: i32) -> i32
+    fn nt_dbg_wait_state_change(timeout_ms: u32, infinite: bool) -> DebugWaitResult
+    fn nt_dbg_convert_state_change(state_bytes: [u8], event_va: u64) -> i32
+
+    // Thread, TLS/FLS, WOW64, and sync objects
+    fn resolve_thread_tid(handle: u64) -> Result<u32, u32>
+    fn is_thread_handle(handle: u64) -> bool
+    fn get_thread_description(handle: u64) -> Result<str, u32>
+    fn nt_set_context_thread(handle: u64, ctx_va: u64) -> i32
+    fn rtl_wow64_get_thread_context(handle: u64, ctx_va: u64) -> i32
+    fn rtl_wow64_set_thread_context(handle: u64, ctx_va: u64) -> i32
+    fn rtl_wow64_enable_fs_redirection(enable: u8) -> i32
+    fn rtl_wow64_enable_fs_redirection_ex(disable: u32, prev_va: u64) -> i32
+    fn rtl_wow64_get_process_machines(handle: u64) -> Result<(u16, u16), i32>
+    fn get_machine_type_attributes(machine: u16) -> Result<u32, i32>
+    fn on_thread_ideal_processor(tid: u32, processor: u8)
+    fn spawn_thread(sec_inherit: bool, stack: u64, start_va: u64, param_va: u64, flags: u32) -> SpawnThreadResult
+    fn queue_user_apc(fn_va: u64, thread: u64, data: u64) -> Result<(), u32>
+    fn tls_alloc() -> Option<u32>
+    fn tls_free(idx: u32) -> Result<(), u32>
+    fn fls_get_value2(idx: u32) -> u64
+    fn create_mutex_ex(inherit: bool, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32>
+    fn create_semaphore_ex(inherit: bool, initial: i32, max_count: i32, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32>
+    fn create_waitable_timer_ex(inherit: bool, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32>
+    fn open_sync_object(kind: u32, access: u32, inherit: bool, name: str) -> HandleResult
+    fn set_waitable_timer(handle: u64, due_time: i64, period: i32, routine_va: u64, arg_va: u64) -> Result<(), u32>
+    fn create_manual_event() -> HandleResult
+    fn is_event_live(handle: u64) -> bool
+    fn reset_event(handle: u64)
+    fn wait_single_event(handle: u64, timeout_ms: u32) -> WaitOutcome
+
+    // Job objects
+    fn open_job_object(access: u32, inherit: bool, name: str) -> HandleResult
+    fn is_process_in_job(pid: u32, job: u64) -> Result<bool, u32>
+    fn terminate_job_object(job: u64, exit_code: u32) -> Result<bool, u32>
+
+    // Toolhelp / heap walks / working set / PSS
+    fn toolhelp_next_heap(snapshot: u64, first: bool) -> Result<u64, u32>
+    fn is_shadow_heap_on() -> bool
+    fn process_heap_handle() -> u64
+    fn heap_walk_checked(heap: u64, previous: u64) -> HeapBlockStep
+    fn visit_working_set() -> Result<Vec<WorkingSetPage>, i32>
+    fn trim_guest_private_pages(target_bytes: u64) -> Result<(), u32>
+    fn snapshot_guest_region_count() -> Option<u32>
+
+    // Tokens, privileges, and WER override
+    fn get_token_dword(token: u64, class: u32) -> Result<u32, u32>
+    fn has_privilege(luid: u32) -> Result<bool, u32>
+    fn wer_get_flags(process: u64) -> Option<Result<u32, i32>>
+    fn wer_set_flags(flags: u32) -> Option<i32>
+    fn wer_register_file(path: str, kind: u32, flags: u32) -> Option<i32>
+    fn wer_unregister_file(path: str) -> Option<i32>
+    fn wer_register_memory_block(addr: u64, size: u32) -> Option<i32>
+    fn wer_unregister_memory_block(addr: u64) -> Option<i32>
+    fn wer_register_exception_module(dll: str, ctx: u64) -> Option<i32>
+    fn wer_unregister_exception_module(dll: str, ctx: u64) -> Option<i32>
+
+    // Process launch, resources, audio, system times
+    fn create_process_w(app_va: u64, cmd_va: u64, pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, cwd_va: u64, si_va: u64, pi_va: u64) -> i32
+    fn create_process_a(app_va: u64, cmd_va: u64, pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, cwd_va: u64, si_va: u64, pi_va: u64) -> i32
+    fn search_path_a(name: str, ext: Option<str>) -> Result<str, u32>
+    fn module_exists(hmodule: u64) -> bool
+    fn load_string_w(hmodule: u64, id: u32) -> Option<str>
+    fn play_beep(hz: u32, ms: u32) -> Result<(), u32>
+    fn processor_times_100ns() -> Option<Vec<ProcessorTimes>>
+    fn on_search_path_mode_changed(safe_mode: bool)
+
+    // Registry & AppCompat cache
+    fn windows_directory() -> Option<str>
+    fn reg_get_hklm_binary(subkey: str, value_name: str, max_bytes: u64) -> Option<Vec<u8>>
+    fn reg_set_hklm_binary(subkey: str, value_name: str, data: [u8]) -> bool
+    fn reg_hklm_has_any_value(subkey: str) -> bool
+    fn appcompat_snapshot() -> Vec<AppcompatEntry>
+    fn appcompat_restore(entries: Vec<AppcompatEntry>)
+
+    // VFS, DOS devices, mount points, binary type, file identity & names
+    fn configured_drives_mask() -> u32
+    fn is_protected_alias_target(dos_path: str) -> Result<bool, u32>
+    fn has_configured_mount_under(upper_prefix: str) -> bool
+    fn check_mount_dir_empty(dos_path: str) -> MountDirStatus
+    fn nt_device_to_win32(nt_path: str) -> Option<str>
+    fn notify_folder_mount(dir: str, volume: str, adding: bool)
+    fn read_binary_header_prefix(win_path: str, max_bytes: u64) -> BinaryReadResult
+    fn read_binary_slice_at(win_path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32>
+    fn copy_file_ex_w(src_units: [u16], dst_units: [u16], progress_va: u64, data_va: u64, cancel_va: u64, flags: u32) -> Result<(), u32>
+    fn create_hard_link(new_path: str, existing_path: str, sec_va: u64) -> Result<(), u32>
+    fn create_symbolic_link(link_path: str, target_path: str, flags: u32) -> Result<(), u32>
+    fn stat_guest_file(win_path: str) -> Result<GuestFileMeta, u32>
+    fn open_file_by_id(hint: u64, file_id: u64, access: u32, share: u32, inherit: bool, flags: u32) -> OpenFileResult
+    fn find_file_link_names(win_path: str) -> LinkListResult
+    fn upcase_wide_to_oem(units: [u16]) -> Option<Vec<u8>>
+    fn wide_to_ansi_cp(units: [u16]) -> Option<Vec<u8>>
+    fn ansi_to_wide_cp(bytes: [u8]) -> Option<Vec<u16>>
+}
+
+/// Sync-object kind discriminator passed to `Kernel32DHost.open_sync_object`.
+pub const SYNC_KIND_EVENT: u32 = 1u32
+pub const SYNC_KIND_MUTEX: u32 = 2u32
+pub const SYNC_KIND_SEMAPHORE: u32 = 3u32
+pub const SYNC_KIND_TIMER: u32 = 4u32
+
+/// Fail-closed default `Kernel32DHost`.
+pub layer Kernel32DHost.Unavailable: Kernel32DHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn read_process_memory(_process: u64, _base_va: u64, _buf_va: u64, _size: u64, _read_va: u64) -> i32 {
+        win32_abi_core.FALSE
+    }
+    fn read_current_image_slice(_base_va: u64, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn process_heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn process_heap_free(_ptr: u64) {}
+    fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn monotonic_ns() -> u64 { 0u64 }
+    fn physical_memory_bytes() -> u64 { 0u64 }
+
+    fn valid_callback(_addr: u64) -> Option<bool> { .None }
+    fn call_guest3(_fp: u64, _a0: u64, _a1: u64, _a2: u64) -> Option<u64> { .None }
+    fn guest_caller_rip() -> Option<u64> { .None }
+
+    fn current_pid() -> u32 { 1u32 }
+    fn current_tid() -> u32 { 1u32 }
+    fn num_cpus() -> u32 { 1u32 }
+    fn is_self_process(handle: u64) -> bool { handle == win32_abi_core.CURRENT_PROCESS_HANDLE }
+    fn is_child_process(_handle: u64) -> bool { false }
+    fn classify_process_handle(handle: u64) -> ProcessHandleKind {
+        if handle == win32_abi_core.CURRENT_PROCESS_HANDLE { .SelfProcess } else { .Invalid }
+    }
+    fn child_process_image(_handle: u64) -> Option<str> { .None }
+    fn find_child_pid_exists(_pid: u32) -> bool { false }
+    fn guest_process_ids() -> Option<Vec<u32>> { .None }
+    fn live_thread_ids() -> Option<Vec<u32>> { .None }
+    fn live_handle_count() -> Option<u32> { .None }
+    fn process_exe_path() -> Option<str> { .None }
+    fn main_image_info() -> Option<MainImageInfo> { .None }
+    fn process_priority_class() -> u32 { 0x20u32 }
+    fn process_affinity_mask() -> u64 { 1u64 }
+    fn open_process(_access: u32, _inherit: bool, _pid: u32) -> HandleResult {
+        .Err(win32_abi_core.ERROR_ACCESS_DENIED)
+    }
+    fn close_host_handle(_handle: u64) -> bool { false }
+    fn alloc_opaque_handle(_kind: u32) -> Option<u64> { .None }
+    fn handle_device_kind(_handle: u64) -> HandleDeviceKind { .Invalid }
+    fn are_file_apis_ansi() -> bool { true }
+    fn get_error_mode() -> u32 { 0u32 }
+    fn encode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn decode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn exit_process(_code: u32) {}
+    fn fail_fast_exit(_code: u32) {}
+    fn exit_thread(_code: u32) {}
+
+    fn env_get(_name: str) -> Option<str> { .None }
+    fn set_current_env(_vars: Vec<EnvPair>) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn expand_env_w(_src_va: u64, _src_units: u64, _dst_va: u64, _dst_units: u64) -> Option<Result<u32, u32>> {
+        .None
+    }
+
+    fn nt_query_info_process(_process: u64, _class: u32, _expected_len: u32) -> NtQueryResult {
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_system_info(_class: u32, _initial_size: u32) -> NtQueryResult {
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_info_thread(_thread: u64, _class: u32, _in_data: [u8], _out_len: u32) -> NtQueryResult {
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_virtual_memory(_process: u64, _class: u32, _info_va: u64, _len: u64) -> i32 {
+        win32_abi_core.STATUS_NOT_IMPLEMENTED
+    }
+    fn nt_get_thread_error_mode() -> u32 { 0u32 }
+    fn nt_set_debug_kill_on_exit(_kill: u32) -> i32 { win32_abi_core.STATUS_INVALID_HANDLE }
+    fn nt_dbg_issue_remote_breakin(_process: u64) -> i32 { win32_abi_core.STATUS_INVALID_HANDLE }
+    fn nt_dbg_continue(_pid: u32, _tid: u32, _status: i32) -> i32 { win32_abi_core.STATUS_INVALID_HANDLE }
+    fn nt_dbg_wait_state_change(_timeout_ms: u32, _infinite: bool) -> DebugWaitResult {
+        DebugWaitResult { status: win32_abi_core.STATUS_INVALID_HANDLE, state_bytes: [] }
+    }
+    fn nt_dbg_convert_state_change(_state_bytes: [u8], _event_va: u64) -> i32 {
+        win32_abi_core.STATUS_NOT_IMPLEMENTED
+    }
+
+    fn resolve_thread_tid(handle: u64) -> Result<u32, u32> {
+        if handle == win32_abi_core.CURRENT_THREAD_HANDLE { .Ok(1u32) } else { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    }
+    fn is_thread_handle(handle: u64) -> bool { handle == win32_abi_core.CURRENT_THREAD_HANDLE }
+    fn get_thread_description(_handle: u64) -> Result<str, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn nt_set_context_thread(_handle: u64, _ctx_va: u64) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn rtl_wow64_get_thread_context(_handle: u64, _ctx_va: u64) -> i32 { win32_abi_core.STATUS_INVALID_PARAMETER }
+    fn rtl_wow64_set_thread_context(_handle: u64, _ctx_va: u64) -> i32 { win32_abi_core.STATUS_INVALID_PARAMETER }
+    fn rtl_wow64_enable_fs_redirection(_enable: u8) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn rtl_wow64_enable_fs_redirection_ex(_disable: u32, _prev_va: u64) -> i32 { win32_abi_core.STATUS_NOT_IMPLEMENTED }
+    fn rtl_wow64_get_process_machines(_handle: u64) -> Result<(u16, u16), i32> { .Err(win32_abi_core.STATUS_NOT_IMPLEMENTED) }
+    fn get_machine_type_attributes(_machine: u16) -> Result<u32, i32> { .Err(win32_abi_core.E_NOTIMPL) }
+    fn on_thread_ideal_processor(_tid: u32, _processor: u8) {}
+    fn spawn_thread(_sec_inherit: bool, _stack: u64, _start_va: u64, _param_va: u64, _flags: u32) -> SpawnThreadResult {
+        SpawnThreadResult { handle: 0u64, tid: 0u32, error: win32_abi_core.ERROR_NOT_SUPPORTED }
+    }
+    fn queue_user_apc(_fn_va: u64, _thread: u64, _data: u64) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn tls_alloc() -> Option<u32> { .None }
+    fn tls_free(_idx: u32) -> Result<(), u32> { .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED) }
+    fn fls_get_value2(_idx: u32) -> u64 { 0u64 }
+    fn create_mutex_ex(_inherit: bool, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn create_semaphore_ex(_inherit: bool, _initial: i32, _max_count: i32, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn create_waitable_timer_ex(_inherit: bool, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn open_sync_object(_kind: u32, _access: u32, _inherit: bool, _name: str) -> HandleResult {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn set_waitable_timer(_handle: u64, _due_time: i64, _period: i32, _routine_va: u64, _arg_va: u64) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn create_manual_event() -> HandleResult { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn is_event_live(_handle: u64) -> bool { false }
+    fn reset_event(_handle: u64) {}
+    fn wait_single_event(_handle: u64, _timeout_ms: u32) -> WaitOutcome { .Timeout }
+
+    fn open_job_object(_access: u32, _inherit: bool, _name: str) -> HandleResult {
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn is_process_in_job(_pid: u32, _job: u64) -> Result<bool, u32> {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    fn terminate_job_object(_job: u64, _exit_code: u32) -> Result<bool, u32> {
+        .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+
+    fn toolhelp_next_heap(_snapshot: u64, _first: bool) -> Result<u64, u32> {
+        .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn is_shadow_heap_on() -> bool { false }
+    fn process_heap_handle() -> u64 { 0u64 }
+    fn heap_walk_checked(_heap: u64, _previous: u64) -> HeapBlockStep {
+        HeapBlockStep { status: win32_abi_core.STATUS_INVALID_HANDLE, address: 0u64, size: 0u64 }
+    }
+    fn visit_working_set() -> Result<Vec<WorkingSetPage>, i32> { .Err(win32_abi_core.STATUS_NOT_IMPLEMENTED) }
+    fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn snapshot_guest_region_count() -> Option<u32> { .None }
+
+    fn get_token_dword(_token: u64, _class: u32) -> Result<u32, u32> { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    fn has_privilege(_luid: u32) -> Result<bool, u32> { .Err(win32_abi_core.ERROR_PRIVILEGE_NOT_HELD) }
+    fn wer_get_flags(_process: u64) -> Option<Result<u32, i32>> { .None }
+    fn wer_set_flags(_flags: u32) -> Option<i32> { .None }
+    fn wer_register_file(_path: str, _kind: u32, _flags: u32) -> Option<i32> { .None }
+    fn wer_unregister_file(_path: str) -> Option<i32> { .None }
+    fn wer_register_memory_block(_addr: u64, _size: u32) -> Option<i32> { .None }
+    fn wer_unregister_memory_block(_addr: u64) -> Option<i32> { .None }
+    fn wer_register_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+    fn wer_unregister_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+
+    fn create_process_w(_app_va: u64, _cmd_va: u64, _pa: u64, _ta: u64, _inherit: i32, _flags: u32, _env: u64, _cwd_va: u64, _si_va: u64, _pi_va: u64) -> i32 {
+        win32_abi_core.FALSE
+    }
+    fn create_process_a(_app_va: u64, _cmd_va: u64, _pa: u64, _ta: u64, _inherit: i32, _flags: u32, _env: u64, _cwd_va: u64, _si_va: u64, _pi_va: u64) -> i32 {
+        win32_abi_core.FALSE
+    }
+    fn search_path_a(_name: str, _ext: Option<str>) -> Result<str, u32> { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    fn module_exists(_hmodule: u64) -> bool { false }
+    fn load_string_w(_hmodule: u64, _id: u32) -> Option<str> { .None }
+    fn play_beep(_hz: u32, _ms: u32) -> Result<(), u32> { .Err(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    fn processor_times_100ns() -> Option<Vec<ProcessorTimes>> { .None }
+    fn on_search_path_mode_changed(_safe_mode: bool) {}
+
+    fn windows_directory() -> Option<str> { .None }
+    fn reg_get_hklm_binary(_subkey: str, _value_name: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn reg_set_hklm_binary(_subkey: str, _value_name: str, _data: [u8]) -> bool { false }
+    fn reg_hklm_has_any_value(_subkey: str) -> bool { false }
+    fn appcompat_snapshot() -> Vec<AppcompatEntry> { [] }
+    fn appcompat_restore(_entries: Vec<AppcompatEntry>) {}
+
+    fn configured_drives_mask() -> u32 { 0u32 }
+    fn is_protected_alias_target(_dos_path: str) -> Result<bool, u32> { .Err(win32_abi_core.ERROR_PATH_NOT_FOUND) }
+    fn has_configured_mount_under(_upper_prefix: str) -> bool { false }
+    fn check_mount_dir_empty(_dos_path: str) -> MountDirStatus { .Err(win32_abi_core.ERROR_PATH_NOT_FOUND) }
+    fn nt_device_to_win32(_nt_path: str) -> Option<str> { .None }
+    fn notify_folder_mount(_dir: str, _volume: str, _adding: bool) {}
+    fn read_binary_header_prefix(_win_path: str, _max_bytes: u64) -> BinaryReadResult {
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn read_binary_slice_at(_win_path: str, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> {
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn copy_file_ex_w(_src_units: [u16], _dst_units: [u16], _progress_va: u64, _data_va: u64, _cancel_va: u64, _flags: u32) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn create_hard_link(_new_path: str, _existing_path: str, _sec_va: u64) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn create_symbolic_link(_link_path: str, _target_path: str, _flags: u32) -> Result<(), u32> {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn stat_guest_file(_win_path: str) -> Result<GuestFileMeta, u32> {
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn open_file_by_id(_hint: u64, _file_id: u64, _access: u32, _share: u32, _inherit: bool, _flags: u32) -> OpenFileResult {
+        .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn find_file_link_names(_win_path: str) -> LinkListResult {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn upcase_wide_to_oem(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn wide_to_ansi_cp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn ansi_to_wide_cp(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+}

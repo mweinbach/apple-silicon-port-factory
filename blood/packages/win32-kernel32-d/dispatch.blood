@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{cache132,extra_local,process,
+// psapi,threads}.rs, process/*.rs, psapi/*.rs, threads/*.rs, and
+// file/{dos,identity,names}.rs (Wine 12.0-rc2 dlls/kernel32/kernel32.spec,
+// Copyright 1993-2019 Alexandre Julliard and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Export catalog (`223` `.FnPtr`, `0` `.DataPtr`, `0` `.Forward`, `0` ordinals),
+/// `DllRegistry` registration on `kernel32.dll` only, VA/token helpers, and
+/// range-split Win64 ABI dispatch (`<= 56` arms per `match`) for slot `0x23`.
+namespace win32_kernel32_d
+
+/// Number of locally dispatched `FnPtr` exports (`0..223`).
+pub const EXPORT_COUNT: u64 = 223u64
+/// Exclusive upper bound of the default synthetic dispatch band (`DISPATCH_BASE + 0xDF0`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact sorted names of the 223 `kernel32.dll` exports owned by slice `0x23`.
+pub const LOCAL_EXPORT_NAMES: [str; 223] = [
+    "AddAtomA"
+    "AddAtomW"
+    "AppPolicyGetMediaFoundationCodecLoading"
+    "AppPolicyGetProcessTerminationMethod"
+    "AppPolicyGetShowDeveloperDiagnostic"
+    "AppPolicyGetThreadInitializationType"
+    "AppPolicyGetWindowingModel"
+    "ApplicationRecoveryFinished"
+    "ApplicationRecoveryInProgress"
+    "BaseCleanupAppcompatCache"
+    "BaseCleanupAppcompatCacheSupport"
+    "BaseInitAppcompatCache"
+    "BaseInitAppcompatCacheSupport"
+    "BaseThreadInitThunk"
+    "Beep"
+    "CancelDeviceWakeupRequest"
+    "CheckNameLegalDOS8Dot3A"
+    "CheckNameLegalDOS8Dot3W"
+    "CheckRemoteDebuggerPresent"
+    "ContinueDebugEvent"
+    "CorExitProcess"
+    "CreateHardLinkA"
+    "CreateMutexExA"
+    "CreateProcessAsUserA"
+    "CreateProcessAsUserW"
+    "CreateProcessInternalA"
+    "CreateProcessInternalW"
+    "CreateRemoteThread"
+    "CreateRemoteThreadEx"
+    "CreateSemaphoreExA"
+    "CreateSymbolicLinkA"
+    "CreateUmsCompletionList"
+    "CreateUmsThreadContext"
+    "CreateWaitableTimerA"
+    "CreateWaitableTimerExA"
+    "DebugActiveProcess"
+    "DebugActiveProcessStop"
+    "DebugBreakProcess"
+    "DebugSetProcessKillOnExit"
+    "DecodeSystemPointer"
+    "DefineDosDeviceA"
+    "DefineDosDeviceW"
+    "DeleteAtom"
+    "DeleteProcThreadAttributeList"
+    "DeleteUmsCompletionList"
+    "DeleteUmsThreadContext"
+    "DeleteVolumeMountPointA"
+    "DeleteVolumeMountPointW"
+    "DequeueUmsCompletionListItems"
+    "EncodeSystemPointer"
+    "EnterUmsSchedulingMode"
+    "ExecuteUmsThread"
+    "ExpandEnvironmentStringsW"
+    "FatalAppExitA"
+    "FatalAppExitW"
+    "FatalExit"
+    "FindAtomA"
+    "FindAtomW"
+    "FindFirstFileNameW"
+    "FindFirstStreamW"
+    "FindFirstVolumeMountPointA"
+    "FindFirstVolumeMountPointW"
+    "FindNextFileNameW"
+    "FindNextStreamW"
+    "FindNextVolumeMountPointA"
+    "FindNextVolumeMountPointW"
+    "FindVolumeMountPointClose"
+    "FlsGetValue2"
+    "GetApplicationRestartSettings"
+    "GetAtomNameA"
+    "GetAtomNameW"
+    "GetBinaryType"
+    "GetBinaryTypeA"
+    "GetBinaryTypeW"
+    "GetCompressedFileSizeA"
+    "GetCompressedFileSizeW"
+    "GetCurrentApplicationUserModelId"
+    "GetCurrentPackageFamilyName"
+    "GetCurrentPackageFullName"
+    "GetCurrentPackageId"
+    "GetCurrentPackageInfo"
+    "GetCurrentPackagePath"
+    "GetCurrentThreadStackLimits"
+    "GetCurrentUmsThread"
+    "GetDevicePowerState"
+    "GetErrorMode"
+    "GetNextUmsListItem"
+    "GetPackageFamilyName"
+    "GetPackageFullName"
+    "GetPackagePathByFullName"
+    "GetPackagesByPackageFamily"
+    "GetProcessFlags"
+    "GetProcessHandleCount"
+    "GetProcessId"
+    "GetProcessIdOfThread"
+    "GetProcessInformation"
+    "GetProcessIoCounters"
+    "GetProcessPriorityBoost"
+    "GetProcessShutdownParameters"
+    "GetProcessVersion"
+    "GetProcessWorkingSetSize"
+    "GetProcessWorkingSetSizeEx"
+    "GetSystemTimes"
+    "GetThreadDescription"
+    "GetThreadErrorMode"
+    "GetThreadIOPendingFlag"
+    "GetThreadIdealProcessorEx"
+    "GetThreadInformation"
+    "GetThreadPriorityBoost"
+    "GetThreadSelectorEntry"
+    "GetUmsCompletionListEvent"
+    "GlobalAddAtomA"
+    "GlobalAddAtomW"
+    "GlobalDeleteAtom"
+    "GlobalFindAtomA"
+    "GlobalFindAtomW"
+    "GlobalGetAtomNameA"
+    "GlobalGetAtomNameW"
+    "Heap32First"
+    "Heap32ListFirst"
+    "Heap32ListNext"
+    "Heap32Next"
+    "InitAtomTable"
+    "InitializeProcThreadAttributeList"
+    "IsProcessInJob"
+    "IsSystemResumeAutomatic"
+    "IsWow64Process"
+    "K32EmptyWorkingSet"
+    "K32EnumDeviceDrivers"
+    "K32EnumPageFilesA"
+    "K32EnumPageFilesW"
+    "K32EnumProcesses"
+    "K32GetDeviceDriverBaseNameA"
+    "K32GetDeviceDriverBaseNameW"
+    "K32GetDeviceDriverFileNameA"
+    "K32GetDeviceDriverFileNameW"
+    "K32GetPerformanceInfo"
+    "K32GetProcessImageFileNameA"
+    "K32GetProcessImageFileNameW"
+    "K32GetWsChanges"
+    "K32GetWsChangesEx"
+    "K32InitializeProcessForWsWatch"
+    "K32QueryWorkingSet"
+    "K32QueryWorkingSetEx"
+    "LoadModule"
+    "OpenEventA"
+    "OpenFileById"
+    "OpenJobObjectA"
+    "OpenJobObjectW"
+    "OpenMutexA"
+    "OpenMutexW"
+    "OpenSemaphoreA"
+    "OpenWaitableTimerA"
+    "OpenWaitableTimerW"
+    "PackageFullNameFromId"
+    "PackageIdFromFullName"
+    "PowerClearRequest"
+    "PowerCreateRequest"
+    "PowerSetRequest"
+    "PrivCopyFileExW"
+    "PssCaptureSnapshot"
+    "PssFreeSnapshot"
+    "PssQuerySnapshot"
+    "QueryFullProcessImageNameW"
+    "QueryUmsThreadInformation"
+    "QueueUserAPC2"
+    "RaiseFailFastException"
+    "RegisterApplicationRecoveryCallback"
+    "RegisterApplicationRestart"
+    "RegisterWaitForInputIdle"
+    "RequestDeviceWakeup"
+    "RequestWakeupLatency"
+    "RestoreLastError"
+    "SetEnvironmentStringsA"
+    "SetEnvironmentStringsW"
+    "SetLastConsoleEventActive"
+    "SetLastErrorEx"
+    "SetProcessAffinityUpdateMode"
+    "SetProcessDEPPolicy"
+    "SetProcessInformation"
+    "SetProcessMitigationPolicy"
+    "SetProcessPriorityBoost"
+    "SetProcessShutdownParameters"
+    "SetProcessWorkingSetSize"
+    "SetProcessWorkingSetSizeEx"
+    "SetSearchPathMode"
+    "SetSystemPowerState"
+    "SetThreadContext"
+    "SetThreadExecutionState"
+    "SetThreadIdealProcessor"
+    "SetThreadIdealProcessorEx"
+    "SetThreadInformation"
+    "SetThreadPriorityBoost"
+    "SetThreadStackGuarantee"
+    "SetUmsThreadInformation"
+    "SetVolumeMountPointA"
+    "SetVolumeMountPointW"
+    "SetWaitableTimerEx"
+    "TerminateJobObject"
+    "TlsAllocInternal"
+    "TlsFreeInternal"
+    "Toolhelp32ReadProcessMemory"
+    "UmsThreadYield"
+    "UnregisterApplicationRestart"
+    "UpdateProcThreadAttribute"
+    "WTSGetActiveConsoleSessionId"
+    "WaitForDebugEvent"
+    "WaitForDebugEventEx"
+    "WerGetFlags"
+    "WerRegisterFile"
+    "WerRegisterMemoryBlock"
+    "WerRegisterRuntimeExceptionModule"
+    "WerSetFlags"
+    "WerUnregisterFile"
+    "WerUnregisterMemoryBlock"
+    "WerUnregisterRuntimeExceptionModule"
+    "WinExec"
+    "Wow64DisableWow64FsRedirection"
+    "Wow64EnableWow64FsRedirection"
+    "Wow64GetThreadContext"
+    "Wow64GetThreadSelectorEntry"
+    "Wow64RevertWow64FsRedirection"
+    "Wow64SetThreadContext"
+]
+
+/// Return the exact symbol name for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(LOCAL_EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the local slot `id` (`0..EXPORT_COUNT`) for a symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let cur = LOCAL_EXPORT_NAMES[mid]
+        if cur == name {
+            return .Some(mid.to_u32())
+        }
+        if cur < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its local slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid aligned default dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff `(KERNEL32_DLL, name)` already has a direct concrete `.FnPtr`/`.DataPtr`.
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(KERNEL32_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(KERNEL32_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Register all 223 `.FnPtr` exports on `kernel32.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// preserving any already-registered direct concrete `.FnPtr`/`.DataPtr` entry
+/// while upgrading `.WineStub` entries. Never touches `kernelbase.dll`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Validate `(base, stride)` and register all 223 `.FnPtr` exports on `kernel32.dll`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = LOCAL_EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(KERNEL32_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Range-split dispatch (`<= 56` arms per `match`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_0_55(
+    mut st: Kernel32DState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match id {
+        0u32 => .Some(op_atom_arg(mut st, a.rcx, false, true, false).to_u64()) // AddAtomA
+        1u32 => .Some(op_atom_arg(mut st, a.rcx, true, true, false).to_u64()) // AddAtomW
+        2u32 => .Some(i32_to_rax(op_desktop_policy(a.rcx, a.rdx, 0u32))) // AppPolicyGetMediaFoundationCodecLoading
+        3u32 => .Some(i32_to_rax(op_desktop_policy(a.rcx, a.rdx, 0u32))) // AppPolicyGetProcessTerminationMethod
+        4u32 => .Some(i32_to_rax(op_desktop_policy(a.rcx, a.rdx, 1u32))) // AppPolicyGetShowDeveloperDiagnostic
+        5u32 => .Some(i32_to_rax(op_desktop_policy(a.rcx, a.rdx, 0u32))) // AppPolicyGetThreadInitializationType
+        6u32 => .Some(i32_to_rax(op_desktop_policy(a.rcx, a.rdx, 2u32))) // AppPolicyGetWindowingModel
+        7u32 => {
+            op_application_recovery_finished(mut st, low_i32(a.rcx))
+            .Some(0u64)
+        } // ApplicationRecoveryFinished
+        8u32 => .Some(i32_to_rax(op_application_recovery_in_progress(mut st, a.rcx))) // ApplicationRecoveryInProgress
+        9u32 => .Some(i32_to_rax(op_base_cleanup_appcompat_cache(mut st))) // BaseCleanupAppcompatCache
+        10u32 => .Some(i32_to_rax(op_base_cleanup_appcompat_cache_support(mut st, a.rcx))) // BaseCleanupAppcompatCacheSupport
+        11u32 => .Some(i32_to_rax(op_base_init_appcompat_cache(mut st))) // BaseInitAppcompatCache
+        12u32 => .Some(i32_to_rax(op_base_init_appcompat_cache_support(mut st))) // BaseInitAppcompatCacheSupport
+        13u32 => .Some(op_base_thread_init_thunk(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64()) // BaseThreadInitThunk
+        14u32 => .Some(i32_to_rax(op_beep(low_u32(a.rcx), low_u32(a.rdx)))) // Beep
+        15u32 => .Some(i32_to_rax(op_request_or_cancel_device_wakeup(a.rcx))) // CancelDeviceWakeupRequest
+        16u32 => .Some(i32_to_rax(op_check_name_legal_dos83_a(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)))) // CheckNameLegalDOS8Dot3A
+        17u32 => .Some(i32_to_rax(op_check_name_legal_dos83_w(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)))) // CheckNameLegalDOS8Dot3W
+        18u32 => .Some(i32_to_rax(op_check_remote_debugger_present(a.rdx))) // CheckRemoteDebuggerPresent
+        19u32 => .Some(i32_to_rax(check_nt_bool(Kernel32DHost.nt_dbg_continue(low_u32(a.rcx), low_u32(a.rdx), low_i32(a.r8))))) // ContinueDebugEvent
+        20u32 => {
+            record_exit(mut st, .ExitProcess(low_u32(a.rcx)))
+            .Some(0u64)
+        } // CorExitProcess
+        21u32 => .Some(i32_to_rax(op_create_hard_link_a(a.rcx, a.rdx, a.r8))) // CreateHardLinkA
+        22u32 => .Some(op_create_mutex_ex_a(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))) // CreateMutexExA
+        23u32 => .Some(i32_to_rax(op_create_process_internal(a, false, false))) // CreateProcessAsUserA
+        24u32 => .Some(i32_to_rax(op_create_process_internal(a, true, false))) // CreateProcessAsUserW
+        25u32 => .Some(i32_to_rax(op_create_process_internal(a, false, true))) // CreateProcessInternalA
+        26u32 => .Some(i32_to_rax(op_create_process_internal(a, true, true))) // CreateProcessInternalW
+        27u32 => .Some(op_create_remote_thread(a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64))) // CreateRemoteThread
+        28u32 => .Some(op_create_remote_thread_ex(a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), win64_arg(a, 7u64))) // CreateRemoteThreadEx
+        29u32 => .Some(op_create_semaphore_ex_a(a.rcx, low_i32(a.rdx), low_i32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))) // CreateSemaphoreExA
+        30u32 => .Some(op_create_symbolic_link_a(a.rcx, a.rdx, low_u32(a.r8))) // CreateSymbolicLinkA
+        31u32 => .Some(i32_to_rax(op_create_ums_completion_list(mut st, a.rcx))) // CreateUmsCompletionList
+        32u32 => .Some(i32_to_rax(op_create_ums_thread_context(mut st, a.rcx))) // CreateUmsThreadContext
+        33u32 => .Some(op_create_waitable_timer_a(a.rcx, low_i32(a.rdx), a.r8)) // CreateWaitableTimerA
+        34u32 => .Some(op_create_waitable_timer_ex_a(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))) // CreateWaitableTimerExA
+        35u32 => .Some(i32_to_rax(fail_bool(win32_abi_core.ERROR_ACCESS_DENIED))) // DebugActiveProcess
+        36u32 => .Some(i32_to_rax(win32_abi_core.TRUE)) // DebugActiveProcessStop
+        37u32 => .Some(i32_to_rax(check_nt_bool(Kernel32DHost.nt_dbg_issue_remote_breakin(a.rcx)))) // DebugBreakProcess
+        38u32 => .Some(i32_to_rax(check_nt_bool(Kernel32DHost.nt_set_debug_kill_on_exit(if low_i32(a.rcx) != 0i32 { 1u32 } else { 0u32 })))) // DebugSetProcessKillOnExit
+        39u32 => .Some(op_decode_system_pointer(mut st, a.rcx)) // DecodeSystemPointer
+        40u32 => .Some(i32_to_rax(op_define_dos_device(mut st, low_u32(a.rcx), a.rdx, a.r8, false))) // DefineDosDeviceA
+        41u32 => .Some(i32_to_rax(op_define_dos_device(mut st, low_u32(a.rcx), a.rdx, a.r8, true))) // DefineDosDeviceW
+        42u32 => .Some(op_delete_atom(mut st, low_u16(a.rcx), false).to_u64()) // DeleteAtom
+        43u32 => {
+            op_delete_proc_thread_attribute_list(a.rcx)
+            .Some(0u64)
+        } // DeleteProcThreadAttributeList
+        44u32 => .Some(i32_to_rax(op_delete_ums_completion_list(mut st, a.rcx))) // DeleteUmsCompletionList
+        45u32 => .Some(i32_to_rax(op_delete_ums_thread_context(mut st, a.rcx))) // DeleteUmsThreadContext
+        46u32 => .Some(i32_to_rax(op_delete_volume_mount_point(mut st, a.rcx, false))) // DeleteVolumeMountPointA
+        47u32 => .Some(i32_to_rax(op_delete_volume_mount_point(mut st, a.rcx, true))) // DeleteVolumeMountPointW
+        48u32 => .Some(i32_to_rax(op_dequeue_ums_completion_list_items(st, a.rcx, low_u32(a.rdx), a.r8))) // DequeueUmsCompletionListItems
+        49u32 => .Some(op_encode_system_pointer(mut st, a.rcx)) // EncodeSystemPointer
+        50u32 => .Some(i32_to_rax(op_enter_ums_scheduling_mode(mut st, a.rcx))) // EnterUmsSchedulingMode
+        51u32 => .Some(i32_to_rax(op_execute_ums_thread(st, a.rcx))) // ExecuteUmsThread
+        52u32 => .Some(op_expand_environment_strings_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64()) // ExpandEnvironmentStringsW
+        53u32 => {
+            op_fatal_app_exit(mut st)
+            .Some(0u64)
+        } // FatalAppExitA
+        54u32 => {
+            op_fatal_app_exit(mut st)
+            .Some(0u64)
+        } // FatalAppExitW
+        55u32 => {
+            op_fatal_exit(mut st, low_i32(a.rcx))
+            .Some(0u64)
+        } // FatalExit
+        _ => .None
+    }
+}
+
+priv fn dispatch_56_111(
+    mut st: Kernel32DState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match id {
+        56u32 => .Some(op_atom_arg(mut st, a.rcx, false, false, false).to_u64()) // FindAtomA
+        57u32 => .Some(op_atom_arg(mut st, a.rcx, true, false, false).to_u64()) // FindAtomW
+        58u32 => .Some(op_find_first_file_name_w(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // FindFirstFileNameW
+        59u32 => .Some(op_find_first_stream_w(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))) // FindFirstStreamW
+        60u32 => .Some(op_find_first_volume_mount_point(mut st, a.rcx, a.rdx, low_u32(a.r8), false)) // FindFirstVolumeMountPointA
+        61u32 => .Some(op_find_first_volume_mount_point(mut st, a.rcx, a.rdx, low_u32(a.r8), true)) // FindFirstVolumeMountPointW
+        62u32 => .Some(i32_to_rax(op_find_next_file_name_w(mut st, a.rcx, a.rdx, a.r8))) // FindNextFileNameW
+        63u32 => .Some(i32_to_rax(op_find_next_stream_w(st, a.rcx, a.rdx))) // FindNextStreamW
+        64u32 => .Some(i32_to_rax(op_find_next_volume_mount_point(mut st, a.rcx, a.rdx, low_u32(a.r8), false))) // FindNextVolumeMountPointA
+        65u32 => .Some(i32_to_rax(op_find_next_volume_mount_point(mut st, a.rcx, a.rdx, low_u32(a.r8), true))) // FindNextVolumeMountPointW
+        66u32 => .Some(i32_to_rax(op_find_volume_mount_point_close(mut st, a.rcx))) // FindVolumeMountPointClose
+        67u32 => .Some(op_fls_get_value2(low_u32(a.rcx))) // FlsGetValue2
+        68u32 => .Some(i32_to_rax(op_get_application_restart_settings(st, a.rcx, a.rdx, a.r8, a.r9))) // GetApplicationRestartSettings
+        69u32 => .Some(op_atom_name(st, low_u16(a.rcx), a.rdx, low_i32(a.r8), false, false).to_u64()) // GetAtomNameA
+        70u32 => .Some(op_atom_name(st, low_u16(a.rcx), a.rdx, low_i32(a.r8), true, false).to_u64()) // GetAtomNameW
+        71u32 => .Some(i32_to_rax(op_get_binary_type_a(a.rcx, a.rdx))) // GetBinaryType
+        72u32 => .Some(i32_to_rax(op_get_binary_type_a(a.rcx, a.rdx))) // GetBinaryTypeA
+        73u32 => .Some(i32_to_rax(op_get_binary_type_w(a.rcx, a.rdx))) // GetBinaryTypeW
+        74u32 => .Some(op_get_compressed_file_size(a.rcx, a.rdx, false).to_u64()) // GetCompressedFileSizeA
+        75u32 => .Some(op_get_compressed_file_size(a.rcx, a.rdx, true).to_u64()) // GetCompressedFileSizeW
+        76u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_APPLICATION)) // GetCurrentApplicationUserModelId
+        77u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_PACKAGE)) // GetCurrentPackageFamilyName
+        78u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_PACKAGE)) // GetCurrentPackageFullName
+        79u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_PACKAGE)) // GetCurrentPackageId
+        80u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_PACKAGE)) // GetCurrentPackageInfo
+        81u32 => .Some(i32_to_rax(APPMODEL_ERROR_NO_PACKAGE)) // GetCurrentPackagePath
+        82u32 => {
+            op_get_current_thread_stack_limits(a.rcx, a.rdx)
+            .Some(0u64)
+        } // GetCurrentThreadStackLimits
+        83u32 => .Some(op_get_current_ums_thread(st)) // GetCurrentUmsThread
+        84u32 => .Some(i32_to_rax(op_get_device_power_state(a.rcx, a.rdx))) // GetDevicePowerState
+        85u32 => .Some(Kernel32DHost.get_error_mode().to_u64()) // GetErrorMode
+        86u32 => .Some(op_get_next_ums_list_item(st, a.rcx)) // GetNextUmsListItem
+        87u32 => .Some(i32_to_rax(op_process_package_status(a.rcx))) // GetPackageFamilyName
+        88u32 => .Some(i32_to_rax(op_process_package_status(a.rcx))) // GetPackageFullName
+        89u32 => .Some(i32_to_rax(op_get_package_path_by_full_name(a.rcx, a.rdx))) // GetPackagePathByFullName
+        90u32 => .Some(i32_to_rax(op_get_packages_by_package_family(a.rcx, a.rdx, a.r9))) // GetPackagesByPackageFamily
+        91u32 => .Some(op_get_process_flags(low_u32(a.rcx)).to_u64()) // GetProcessFlags
+        92u32 => .Some(i32_to_rax(op_get_process_handle_count(a.rcx, a.rdx))) // GetProcessHandleCount
+        93u32 => .Some(op_get_process_id(a.rcx).to_u64()) // GetProcessId
+        94u32 => .Some(op_get_process_id_of_thread(a.rcx).to_u64()) // GetProcessIdOfThread
+        95u32 => .Some(i32_to_rax(op_get_process_information(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))) // GetProcessInformation
+        96u32 => .Some(i32_to_rax(op_get_process_io_counters(a.rdx))) // GetProcessIoCounters
+        97u32 => .Some(i32_to_rax(op_get_process_priority_boost(st, a.rcx, a.rdx))) // GetProcessPriorityBoost
+        98u32 => .Some(i32_to_rax(op_get_process_shutdown_parameters(st, a.rcx, a.rdx))) // GetProcessShutdownParameters
+        99u32 => .Some(op_get_process_version(low_u32(a.rcx)).to_u64()) // GetProcessVersion
+        100u32 => .Some(i32_to_rax(ws_get_limits(st, a.rcx, a.rdx, a.r8, 0u64))) // GetProcessWorkingSetSize
+        101u32 => .Some(i32_to_rax(op_get_process_working_set_size_ex(st, a.rcx, a.rdx, a.r8, a.r9))) // GetProcessWorkingSetSizeEx
+        102u32 => .Some(i32_to_rax(op_get_system_times(a.rcx, a.rdx, a.r8))) // GetSystemTimes
+        103u32 => .Some(i32_to_rax(op_get_thread_description(a.rcx, a.rdx))) // GetThreadDescription
+        104u32 => .Some(op_get_thread_error_mode().to_u64()) // GetThreadErrorMode
+        105u32 => .Some(i32_to_rax(op_get_thread_io_pending_flag(a.rcx, a.rdx))) // GetThreadIOPendingFlag
+        106u32 => .Some(i32_to_rax(op_get_thread_ideal_processor_ex(st, a.rcx, a.rdx))) // GetThreadIdealProcessorEx
+        107u32 => .Some(i32_to_rax(op_get_thread_information(low_u32(a.rdx), a.r8, low_u32(a.r9)))) // GetThreadInformation
+        108u32 => .Some(i32_to_rax(op_get_thread_priority_boost(st, a.rcx, a.rdx))) // GetThreadPriorityBoost
+        109u32 => .Some(i32_to_rax(op_get_thread_selector_entry(a.rcx, low_u32(a.rdx), a.r8))) // GetThreadSelectorEntry
+        110u32 => .Some(i32_to_rax(op_get_ums_completion_list_event(st, a.rcx, a.rdx))) // GetUmsCompletionListEvent
+        111u32 => .Some(op_atom_arg(mut st, a.rcx, false, true, true).to_u64()) // GlobalAddAtomA
+        _ => .None
+    }
+}
+
+priv fn dispatch_112_167(
+    mut st: Kernel32DState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match id {
+        112u32 => .Some(op_atom_arg(mut st, a.rcx, true, true, true).to_u64()) // GlobalAddAtomW
+        113u32 => .Some(op_delete_atom(mut st, low_u16(a.rcx), true).to_u64()) // GlobalDeleteAtom
+        114u32 => .Some(op_atom_arg(mut st, a.rcx, false, false, true).to_u64()) // GlobalFindAtomA
+        115u32 => .Some(op_atom_arg(mut st, a.rcx, true, false, true).to_u64()) // GlobalFindAtomW
+        116u32 => .Some(op_atom_name(st, low_u16(a.rcx), a.rdx, low_i32(a.r8), false, true).to_u64()) // GlobalGetAtomNameA
+        117u32 => .Some(op_atom_name(st, low_u16(a.rcx), a.rdx, low_i32(a.r8), true, true).to_u64()) // GlobalGetAtomNameW
+        118u32 => .Some(i32_to_rax(op_heap32_entry(a.rcx, true, low_u32(a.rdx), a.r8))) // Heap32First
+        119u32 => .Some(i32_to_rax(op_heap32_list(a.rcx, a.rdx, true))) // Heap32ListFirst
+        120u32 => .Some(i32_to_rax(op_heap32_list(a.rcx, a.rdx, false))) // Heap32ListNext
+        121u32 => .Some(i32_to_rax(op_heap32_entry(a.rcx, false, 0u32, 0u64))) // Heap32Next
+        122u32 => .Some(i32_to_rax(op_init_atom_table(mut st, low_u32(a.rcx)))) // InitAtomTable
+        123u32 => .Some(i32_to_rax(op_initialize_proc_thread_attribute_list(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9))) // InitializeProcThreadAttributeList
+        124u32 => .Some(i32_to_rax(op_is_process_in_job(a.rcx, a.rdx, a.r8))) // IsProcessInJob
+        125u32 => .Some(0u64) // IsSystemResumeAutomatic
+        126u32 => .Some(i32_to_rax(op_is_wow64_process(a.rcx, a.rdx))) // IsWow64Process
+        127u32 => .Some(i32_to_rax(op_k32_empty_working_set(mut st, a.rcx))) // K32EmptyWorkingSet
+        128u32 => .Some(i32_to_rax(op_k32_enum_device_drivers(a.rcx, low_u32(a.rdx), a.r8))) // K32EnumDeviceDrivers
+        129u32 => .Some(i32_to_rax(op_k32_enum_page_files(mut st, a.rcx, a.rdx, false))) // K32EnumPageFilesA
+        130u32 => .Some(i32_to_rax(op_k32_enum_page_files(mut st, a.rcx, a.rdx, true))) // K32EnumPageFilesW
+        131u32 => .Some(i32_to_rax(op_k32_enum_processes(a.rcx, low_u32(a.rdx), a.r8))) // K32EnumProcesses
+        132u32 => .Some(op_k32_get_device_driver_name(a.rcx, a.rdx, low_u32(a.r8), false, false).to_u64()) // K32GetDeviceDriverBaseNameA
+        133u32 => .Some(op_k32_get_device_driver_name(a.rcx, a.rdx, low_u32(a.r8), false, true).to_u64()) // K32GetDeviceDriverBaseNameW
+        134u32 => .Some(op_k32_get_device_driver_name(a.rcx, a.rdx, low_u32(a.r8), true, false).to_u64()) // K32GetDeviceDriverFileNameA
+        135u32 => .Some(op_k32_get_device_driver_name(a.rcx, a.rdx, low_u32(a.r8), true, true).to_u64()) // K32GetDeviceDriverFileNameW
+        136u32 => .Some(i32_to_rax(op_k32_get_performance_info(a.rcx, low_u32(a.rdx)))) // K32GetPerformanceInfo
+        137u32 => .Some(op_k32_get_process_image_file_name_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64()) // K32GetProcessImageFileNameA
+        138u32 => .Some(psapi_process_image_name_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64()) // K32GetProcessImageFileNameW
+        139u32 => .Some(i32_to_rax(op_k32_get_ws_changes(mut st, a.rcx, a.rdx, low_u32(a.r8)))) // K32GetWsChanges
+        140u32 => .Some(i32_to_rax(op_k32_get_ws_changes_ex(mut st, a.rcx, a.rdx, a.r8))) // K32GetWsChangesEx
+        141u32 => .Some(i32_to_rax(op_k32_initialize_process_for_ws_watch(mut st, a.rcx))) // K32InitializeProcessForWsWatch
+        142u32 => .Some(i32_to_rax(op_k32_query_working_set(a.rcx, a.rdx, low_u32(a.r8)))) // K32QueryWorkingSet
+        143u32 => .Some(i32_to_rax(op_k32_query_working_set_ex(a.rcx, a.rdx, low_u32(a.r8)))) // K32QueryWorkingSetEx
+        144u32 => .Some(op_load_module(mut st, a.rcx, a.rdx).to_u64()) // LoadModule
+        145u32 => .Some(op_open_sync(SYNC_KIND_EVENT, low_u32(a.rcx), low_i32(a.rdx), a.r8, false)) // OpenEventA
+        146u32 => .Some(op_open_file_by_id(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))) // OpenFileById
+        147u32 => .Some(op_open_job_object(low_u32(a.rcx), low_i32(a.rdx), a.r8, false)) // OpenJobObjectA
+        148u32 => .Some(op_open_job_object(low_u32(a.rcx), low_i32(a.rdx), a.r8, true)) // OpenJobObjectW
+        149u32 => .Some(op_open_sync(SYNC_KIND_MUTEX, low_u32(a.rcx), low_i32(a.rdx), a.r8, false)) // OpenMutexA
+        150u32 => .Some(op_open_sync(SYNC_KIND_MUTEX, low_u32(a.rcx), low_i32(a.rdx), a.r8, true)) // OpenMutexW
+        151u32 => .Some(op_open_sync(SYNC_KIND_SEMAPHORE, low_u32(a.rcx), low_i32(a.rdx), a.r8, false)) // OpenSemaphoreA
+        152u32 => .Some(op_open_sync(SYNC_KIND_TIMER, low_u32(a.rcx), low_i32(a.rdx), a.r8, false)) // OpenWaitableTimerA
+        153u32 => .Some(op_open_sync(SYNC_KIND_TIMER, low_u32(a.rcx), low_i32(a.rdx), a.r8, true)) // OpenWaitableTimerW
+        154u32 => .Some(i32_to_rax(op_package_full_name_from_id(a.rcx, a.rdx, a.r8))) // PackageFullNameFromId
+        155u32 => .Some(i32_to_rax(op_package_id_from_full_name(a.rcx, low_u32(a.rdx), a.r8, a.r9))) // PackageIdFromFullName
+        156u32 => .Some(i32_to_rax(op_power_change_request(mut st, a.rcx, low_u32(a.rdx), false))) // PowerClearRequest
+        157u32 => .Some(op_power_create_request(mut st, a.rcx)) // PowerCreateRequest
+        158u32 => .Some(i32_to_rax(op_power_change_request(mut st, a.rcx, low_u32(a.rdx), true))) // PowerSetRequest
+        159u32 => .Some(i32_to_rax(op_priv_copy_file_ex_w(a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64))))) // PrivCopyFileExW
+        160u32 => .Some(op_pss_capture_snapshot(mut st, a.rcx, low_u32(a.rdx), a.r9).to_u64()) // PssCaptureSnapshot
+        161u32 => .Some(op_pss_free_snapshot(mut st, a.rcx, a.rdx).to_u64()) // PssFreeSnapshot
+        162u32 => .Some(op_pss_query_snapshot(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64()) // PssQuerySnapshot
+        163u32 => .Some(i32_to_rax(psapi_query_process_image_w(a.rcx, low_u32(a.rdx), a.r8, a.r9))) // QueryFullProcessImageNameW
+        164u32 => .Some(i32_to_rax(op_query_ums_thread_information(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64)))) // QueryUmsThreadInformation
+        165u32 => .Some(op_queue_user_apc2(a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64()) // QueueUserAPC2
+        166u32 => {
+            op_raise_fail_fast_exception(mut st, a.rcx, a.rdx, low_u32(a.r8))
+            .Some(0u64)
+        } // RaiseFailFastException
+        167u32 => .Some(i32_to_rax(op_register_application_recovery_callback(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))) // RegisterApplicationRecoveryCallback
+        _ => .None
+    }
+}
+
+priv fn dispatch_168_222(
+    mut st: Kernel32DState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match id {
+        168u32 => .Some(i32_to_rax(op_register_application_restart(mut st, a.rcx, low_u32(a.rdx)))) // RegisterApplicationRestart
+        169u32 => {
+            op_register_wait_for_input_idle(mut st, a.rcx)
+            .Some(0u64)
+        } // RegisterWaitForInputIdle
+        170u32 => .Some(i32_to_rax(op_request_or_cancel_device_wakeup(a.rcx))) // RequestDeviceWakeup
+        171u32 => .Some(i32_to_rax(op_request_wakeup_latency(low_u32(a.rcx)))) // RequestWakeupLatency
+        172u32 => {
+            set_last_err(low_u32(a.rcx))
+            .Some(0u64)
+        } // RestoreLastError
+        173u32 => .Some(i32_to_rax(op_set_environment_strings(a.rcx, false))) // SetEnvironmentStringsA
+        174u32 => .Some(i32_to_rax(op_set_environment_strings(a.rcx, true))) // SetEnvironmentStringsW
+        175u32 => {
+            op_set_last_console_event_active(mut st)
+            .Some(0u64)
+        } // SetLastConsoleEventActive
+        176u32 => {
+            set_last_err(low_u32(a.rcx))
+            .Some(0u64)
+        } // SetLastErrorEx
+        177u32 => .Some(i32_to_rax(op_set_process_affinity_update_mode(mut st, a.rcx, low_u32(a.rdx)))) // SetProcessAffinityUpdateMode
+        178u32 => .Some(i32_to_rax(win32_abi_core.TRUE)) // SetProcessDEPPolicy
+        179u32 => .Some(i32_to_rax(win32_abi_core.TRUE)) // SetProcessInformation
+        180u32 => .Some(i32_to_rax(win32_abi_core.TRUE)) // SetProcessMitigationPolicy
+        181u32 => .Some(i32_to_rax(op_set_process_priority_boost(mut st, a.rcx, low_i32(a.rdx)))) // SetProcessPriorityBoost
+        182u32 => .Some(i32_to_rax(op_set_process_shutdown_parameters(mut st, low_u32(a.rcx), low_u32(a.rdx)))) // SetProcessShutdownParameters
+        183u32 => .Some(i32_to_rax(ws_set_limits(mut st, a.rcx, a.rdx, a.r8, 0u32))) // SetProcessWorkingSetSize
+        184u32 => .Some(i32_to_rax(ws_set_limits(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)))) // SetProcessWorkingSetSizeEx
+        185u32 => .Some(i32_to_rax(op_set_search_path_mode(mut st, low_u32(a.rcx)))) // SetSearchPathMode
+        186u32 => .Some(i32_to_rax(op_set_system_power_state(low_i32(a.rcx), low_i32(a.rdx)))) // SetSystemPowerState
+        187u32 => .Some(i32_to_rax(op_set_thread_context(a.rcx, a.rdx))) // SetThreadContext
+        188u32 => .Some(op_set_thread_execution_state(mut st, low_u32(a.rcx)).to_u64()) // SetThreadExecutionState
+        189u32 => .Some(op_set_thread_ideal_processor(mut st, a.rcx, low_u32(a.rdx)).to_u64()) // SetThreadIdealProcessor
+        190u32 => .Some(i32_to_rax(op_set_thread_ideal_processor_ex(mut st, a.rcx, a.rdx, a.r8))) // SetThreadIdealProcessorEx
+        191u32 => .Some(i32_to_rax(win32_abi_core.TRUE)) // SetThreadInformation
+        192u32 => .Some(i32_to_rax(op_set_thread_priority_boost(mut st, a.rcx, low_i32(a.rdx)))) // SetThreadPriorityBoost
+        193u32 => .Some(i32_to_rax(op_set_thread_stack_guarantee(a.rcx))) // SetThreadStackGuarantee
+        194u32 => .Some(i32_to_rax(op_set_ums_thread_information(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))) // SetUmsThreadInformation
+        195u32 => .Some(i32_to_rax(op_set_volume_mount_point(mut st, a.rcx, a.rdx, false))) // SetVolumeMountPointA
+        196u32 => .Some(i32_to_rax(op_set_volume_mount_point(mut st, a.rcx, a.rdx, true))) // SetVolumeMountPointW
+        197u32 => .Some(i32_to_rax(op_set_waitable_timer_ex(a.rcx, a.rdx, low_i32(a.r8), a.r9, win64_arg(a, 4u64)))) // SetWaitableTimerEx
+        198u32 => .Some(i32_to_rax(op_terminate_job_object(mut st, a.rcx, low_u32(a.rdx)))) // TerminateJobObject
+        199u32 => .Some(op_tls_alloc_internal().to_u64()) // TlsAllocInternal
+        200u32 => .Some(i32_to_rax(op_tls_free_internal(low_u32(a.rcx)))) // TlsFreeInternal
+        201u32 => .Some(i32_to_rax(op_toolhelp32_read_process_memory(low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64)))) // Toolhelp32ReadProcessMemory
+        202u32 => .Some(i32_to_rax(op_ums_thread_yield(st, a.rcx))) // UmsThreadYield
+        203u32 => .Some(i32_to_rax(op_unregister_application_restart(mut st))) // UnregisterApplicationRestart
+        204u32 => .Some(i32_to_rax(op_update_proc_thread_attribute(a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64)))) // UpdateProcThreadAttribute
+        205u32 => .Some(1u64) // WTSGetActiveConsoleSessionId
+        206u32 => .Some(i32_to_rax(op_wait_for_debug_event(a.rcx, low_u32(a.rdx), false))) // WaitForDebugEvent
+        207u32 => .Some(i32_to_rax(op_wait_for_debug_event(a.rcx, low_u32(a.rdx), true))) // WaitForDebugEventEx
+        208u32 => .Some(i32_to_rax(op_wer_get_flags(st, a.rcx, a.rdx))) // WerGetFlags
+        209u32 => .Some(i32_to_rax(op_wer_register_file(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)))) // WerRegisterFile
+        210u32 => .Some(i32_to_rax(op_wer_register_memory_block(mut st, a.rcx, low_u32(a.rdx)))) // WerRegisterMemoryBlock
+        211u32 => .Some(i32_to_rax(op_wer_register_exception_module(mut st, a.rcx, a.rdx))) // WerRegisterRuntimeExceptionModule
+        212u32 => .Some(i32_to_rax(op_wer_set_flags(mut st, low_u32(a.rcx)))) // WerSetFlags
+        213u32 => .Some(i32_to_rax(op_wer_unregister_file(mut st, a.rcx))) // WerUnregisterFile
+        214u32 => .Some(i32_to_rax(op_wer_unregister_memory_block(mut st, a.rcx))) // WerUnregisterMemoryBlock
+        215u32 => .Some(i32_to_rax(op_wer_unregister_exception_module(mut st, a.rcx, a.rdx))) // WerUnregisterRuntimeExceptionModule
+        216u32 => .Some(op_win_exec(mut st, a.rcx, low_u32(a.rdx)).to_u64()) // WinExec
+        217u32 => .Some(i32_to_rax(op_wow64_disable_fs_redirection(a.rcx))) // Wow64DisableWow64FsRedirection
+        218u32 => .Some(i32_to_rax(op_wow64_enable_fs_redirection(low_u8(a.rcx)))) // Wow64EnableWow64FsRedirection
+        219u32 => .Some(i32_to_rax(op_wow64_get_thread_context(a.rcx, a.rdx))) // Wow64GetThreadContext
+        220u32 => .Some(i32_to_rax(op_wow64_get_thread_selector_entry(a.rcx, low_u32(a.rdx), a.r8))) // Wow64GetThreadSelectorEntry
+        221u32 => .Some(i32_to_rax(op_wow64_revert_fs_redirection(a.rcx))) // Wow64RevertWow64FsRedirection
+        222u32 => .Some(i32_to_rax(op_wow64_set_thread_context(a.rcx, a.rdx))) // Wow64SetThreadContext
+        _ => .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `Kernel32DHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: Kernel32DState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if st.destroyed { return .None }
+    if id < 56u32 {
+        dispatch_0_55(mut st, id, a)
+    } else if id < 112u32 {
+        dispatch_56_111(mut st, id, a)
+    } else if id < 168u32 {
+        dispatch_112_167(mut st, id, a)
+    } else if id < 223u32 {
+        dispatch_168_222(mut st, id, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active `Kernel32DHost`.
+pub fn dispatch_va_with_host(
+    mut st: Kernel32DState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` and distinguish normal
+/// `RAX` returns from recorded `ProcessExit` requests (`CorExitProcess`,
+/// `FatalAppExit{A,W}`, `FatalExit`, `RaiseFailFastException`, `BaseThreadInitThunk`,
+/// `TerminateJobObject` on current process).
+pub fn dispatch_va_outcome_with_host(
+    mut st: Kernel32DState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let _ = st.take_pending_exit()
+    let .Some(v) = dispatch_va_with_host(mut st, base, stride, va, a) else { return .None }
+    if st.take_pending_exit() is .Some(ev) {
+        return .Some(.Exit(ev))
+    }
+    .Some(.Return64(v))
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Kernel32DHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: Kernel32DState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Kernel32DHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active `Kernel32DHost`.
+pub fn dispatch_token_with_host(
+    mut st: Kernel32DState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `Kernel32DHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: Kernel32DState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name using `Kernel32DHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Kernel32DState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    provide { Kernel32DHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}

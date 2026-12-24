@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/process.rs (lines 4640-4872),
+// Wine 12.0-rc2 dlls/kernelbase/ and dlls/kernel32/atom.c,
+// Copyright 1996, 1998 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local and guest-global Win32 atom tables (15 exports):
+/// `InitAtomTable`, `AddAtom{A,W}`, `FindAtom{A,W}`, `DeleteAtom`,
+/// `GetAtomName{A,W}`, `GlobalAddAtom{A,W}`, `GlobalFindAtom{A,W}`,
+/// `GlobalDeleteAtom`, `GlobalGetAtomName{A,W}`.
+namespace win32_kernel32_d
+
+priv const FIRST_STRING_ATOM: u16 = 0xC000u16
+priv const MAX_ATOM_LEN: u64 = 255u64
+priv const ATOM_SPACE_COUNT: u64 = 0x4000u64 // 0xC000..=0xFFFF
+
+/// Lossless uppercase hex encoding of UTF-16 code units so unpaired surrogates
+/// retain exact identity as `Map<str, u16>` keys.
+priv fn atom_units_key(units: [u16]) -> str {
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(units.len() * 4u64)
+    for i in 0u64..units.len() {
+        let u = upcase_bmp_unit(units[i])
+        out.push_byte(digits[((u >> 12u16) & 0xFu16).to_u64()])
+        out.push_byte(digits[((u >> 8u16) & 0xFu16).to_u64()])
+        out.push_byte(digits[((u >> 4u16) & 0xFu16).to_u64()])
+        out.push_byte(digits[(u & 0xFu16).to_u64()])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn atom_table_lookup(mut table: AtomTable, units: [u16], add: bool) -> Result<u16, u32> {
+    if units.len() == 0u64 || units.len() > MAX_ATOM_LEN {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    // Parse integer atom syntax `#<digits>` (1..=49151).
+    if units[0u64] == 35u16 && units.len() > 1u64 {
+        let all_digits = for i in 1u64..units.len() {
+            if units[i] < 48u16 || units[i] > 57u16 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_digits {
+            let num = 0u32
+            for i in 1u64..units.len() {
+                num = num * 10u32 + (units[i] - 48u16).to_u32()
+                if num >= FIRST_STRING_ATOM.to_u32() {
+                    return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+                }
+            }
+            if num == 0u32 {
+                return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+            }
+            return .Ok(num.to_u16())
+        }
+    }
+    let key = atom_units_key(units)
+    if table.by_name.lookup(key.clone()) is .Some(existing) {
+        if add {
+            if table.by_atom.remove(existing) is .Some(ent) {
+                if ent.refs == std.u32.MAX {
+                    table.by_atom.insert(existing, move ent)
+                    return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                }
+                ent.refs += 1u32
+                table.by_atom.insert(existing, move ent)
+            }
+        }
+        return .Ok(existing)
+    }
+    if !add {
+        return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    for _step in 0u64..ATOM_SPACE_COUNT {
+        let atom = table.next_atom
+        table.next_atom = if atom == 0xFFFFu16 { FIRST_STRING_ATOM } else { atom + 1u16 }
+        if !table.by_atom.contains(atom) {
+            let copy: Vec<u16> = Vec.with_capacity(units.len())
+            for i in 0u64..units.len() {
+                copy.push(units[i])
+            }
+            table.by_name.insert(move key, atom)
+            table.by_atom.insert(atom, AtomEntry { units: move copy, refs: 1u32 })
+            return .Ok(atom)
+        }
+    }
+    .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+}
+
+priv fn atom_table_delete(mut table: AtomTable, atom: u16) -> Result<(), u32> {
+    if atom < FIRST_STRING_ATOM { return .Ok(()) }
+    let .Some(ent) = table.by_atom.remove(atom) else {
+        return .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    if ent.refs > 1u32 {
+        ent.refs -= 1u32
+        table.by_atom.insert(atom, move ent)
+    } else {
+        let key = atom_units_key(ent.units.view_of())
+        let _ = table.by_name.remove(key)
+    }
+    .Ok(())
+}
+
+/// Share the global atom table with native `ntdll` atom callers without touching `LastError`.
+pub fn global_lookup_atom(mut st: Kernel32DState, units: [u16], add: bool) -> Result<u16, u32> {
+    atom_table_lookup(mut st.global_atoms, units, add)
+}
+
+/// Return `(original_units, refcount)` for a live global string atom.
+pub fn global_atom_info(st: Kernel32DState, atom: u16) -> Option<(Vec<u16>, u32)> {
+    let .Some(ent) = atom_table_get_info(st.global_atoms, atom) else { return .None }
+    .Some(ent)
+}
+
+priv fn atom_table_get_info(table: AtomTable, atom: u16) -> Option<(Vec<u16>, u32)> {
+    let .Some(ent) = table.by_atom.get_view(atom) else { return .None }
+    let out: Vec<u16> = Vec.with_capacity(ent.units.len())
+    for i in 0u64..ent.units.len() {
+        out.push(ent.units[i])
+    }
+    .Some((move out, ent.refs))
+}
+
+priv fn op_init_atom_table(mut st: Kernel32DState, _entries: u32) -> i32 {
+    st.local_atoms.initialized = true
+    win32_abi_core.TRUE
+}
+
+priv fn op_atom_arg(
+    mut st: Kernel32DState,
+    input: u64,
+    wide: bool,
+    add: bool,
+    global: bool,
+) -> u16 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if input <= 0xFFFFu64 {
+        if input >= FIRST_STRING_ATOM.to_u64() {
+            set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return 0u16
+        }
+        return input.to_u16()
+    }
+    let units = if wide {
+        match read_wide_units_capped(input, MAX_ATOM_LEN + 1u64) {
+            .Ok(u) => move u
+            .Err(e) => {
+                set_last_err(e)
+                return 0u16
+            }
+        }
+    } else {
+        let raw = match read_ansi_bytes_capped(input, 3u64 * MAX_ATOM_LEN + 1u64) {
+            .Ok(b) => move b
+            .Err(e) => {
+                set_last_err(e)
+                return 0u16
+            }
+        }
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        win32_rt_base.utf8_to_utf16_units(s)
+    }
+    let res = if global {
+        atom_table_lookup(mut st.global_atoms, units.view_of(), add)
+    } else {
+        atom_table_lookup(mut st.local_atoms, units.view_of(), add)
+    }
+    match res {
+        .Ok(a) => a
+        .Err(e) => {
+            set_last_err(e)
+            0u16
+        }
+    }
+}
+
+priv fn op_delete_atom(mut st: Kernel32DState, atom: u16, global: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let res = if global {
+        atom_table_delete(mut st.global_atoms, atom)
+    } else {
+        atom_table_delete(mut st.local_atoms, atom)
+    }
+    match res {
+        .Ok(_) => 0u16
+        .Err(e) => {
+            set_last_err(e)
+            atom
+        }
+    }
+}
+
+priv fn op_atom_name(
+    st: Kernel32DState,
+    atom: u16,
+    buf_va: u64,
+    count_i: i32,
+    wide: bool,
+    global: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if count_i <= 0i32 {
+        return fail_u32(win32_abi_core.ERROR_MORE_DATA)
+    }
+    if atom == 0u16 || buf_va == 0u64 {
+        return fail_u32(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let units = if atom < FIRST_STRING_ATOM {
+        win32_rt_base.utf8_to_utf16_units("#$atom")
+    } else {
+        let found = if global {
+            atom_table_get_info(st.global_atoms, atom)
+        } else {
+            atom_table_get_info(st.local_atoms, atom)
+        }
+        let .Some(pair) = found else {
+            return fail_u32(win32_abi_core.ERROR_INVALID_HANDLE)
+        }
+        move pair.0
+    }
+    let count = count_i.cast_unsigned().to_u64()
+    if !wide {
+        let text = u16_units_to_str_lossy(units.view_of())
+        let max_payload = count - 1u64
+        let cut = if text.len() <= max_payload { text.len() } else { text.floor_char_boundary(max_payload) }
+        let truncated = cut < text.len()
+        let out = std.bytes.Bytes.with_capacity(cut + 1u64)
+        if cut > 0u64 {
+            out.push_str(text[0u64..cut])
+        }
+        out.push_byte(0u8)
+        let raw = std.bytes.Bytes.into_vec(move out)
+        if guest_write_slice(buf_va, raw.view_of()) is .Err(e) {
+            return fail_u32(e)
+        }
+        if truncated {
+            set_last_err(win32_abi_core.ERROR_MORE_DATA)
+            if global { return 0u32 }
+        }
+        return cut.to_u32()
+    }
+    // GlobalGetAtomNameW omits NUL on exact fit; local GetAtomNameW reserves 1 unit for NUL.
+    let limit = if global { count } else { count - 1u64 }
+    let n = min64(units.len(), limit)
+    let out_bytes = std.bytes.Bytes.with_capacity((if n < count { n + 1u64 } else { n }) * 2u64)
+    for i in 0u64..n {
+        out_bytes.push_u16_le(units[i])
+    }
+    if n < count {
+        out_bytes.push_u16_le(0u16)
+    }
+    let raw = std.bytes.Bytes.into_vec(move out_bytes)
+    if guest_write_slice(buf_va, raw.view_of()) is .Err(e) {
+        return fail_u32(e)
+    }
+    if global && n < units.len() {
+        set_last_err(win32_abi_core.ERROR_MORE_DATA)
+    } else if !global && n == 0u64 {
+        set_last_err(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    n.to_u32()
+}

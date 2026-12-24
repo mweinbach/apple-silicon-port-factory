@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/dos.rs.
+// Win32 ABI and conversion rules from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/volume.c,
+// Copyright 1993 Erik Bos, 1996, 2004 Alexandre Julliard, 1999 Petr Tomasek,
+// 2000 Andreas Mohr, 2003 Eric Pouech and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest DOS drive stacks and volume mount points (`11` exports):
+/// `DefineDosDevice{A,W}`, `SetVolumeMountPoint{A,W}`,
+/// `DeleteVolumeMountPoint{A,W}`, `FindFirstVolumeMountPoint{A,W}`,
+/// `FindNextVolumeMountPoint{A,W}`, `FindVolumeMountPointClose`.
+namespace win32_kernel32_d
+
+priv const DDD_RAW_TARGET_PATH: u32 = 1u32
+priv const DDD_REMOVE_DEFINITION: u32 = 2u32
+priv const DDD_EXACT_MATCH_ON_REMOVE: u32 = 4u32
+priv const DDD_NO_BROADCAST_SYSTEM: u32 = 8u32
+
+priv fn dos_drive_bit(s: str) -> Option<u32> {
+    if s.len() < 2u64 || s.byte(1u64) != 58u8 || !is_ascii_alpha(s.byte(0u64)) {
+        return .None
+    }
+    let idx = (ascii_upper_byte(s.byte(0u64)) - 65u8).to_u32()
+    .Some(1u32 << idx)
+}
+
+priv fn dos_path_contains(parent: str, child: str) -> bool {
+    if child.len() < parent.len() { return false }
+    if !starts_with_ci(child, parent) { return false }
+    parent.len() == child.len() || child.byte(parent.len()) == 92u8
+}
+
+priv fn dos_find_matching(st: Kernel32DState, full: str) -> Option<DosLinkSnapshot> {
+    for i in 0u64..st.dos_keys.len() {
+        let key = st.dos_keys[i]
+        if dos_path_contains(key, full) {
+            if st.dos_links.get_view(key) is .Some(list) {
+                if list.len() > 0u64 {
+                    let top = list[list.len() - 1u64]
+                    return .Some(DosLinkSnapshot {
+                        name: top.name.clone()
+                        nt: top.nt.clone()
+                        volume: top.volume
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn dos_find_matching_target(st: Kernel32DState, full: str) -> Option<(str, str)> {
+    for i in 0u64..st.dos_keys.len() {
+        let key = st.dos_keys[i]
+        if dos_path_contains(key, full) {
+            if st.dos_links.get_view(key) is .Some(list) {
+                if list.len() > 0u64 {
+                    let top = list[list.len() - 1u64]
+                    return .Some((top.name.clone(), top.target.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Apply one dynamic DOS alias substitution to `full` (matching `file::dos::guest_dos_target`).
+pub fn guest_dos_target(st: Kernel32DState, full: str) -> str needs { Kernel32DHost } {
+    if st.dos_keys.len() == 0u64 { return full.clone() }
+    let .Some(bit) = dos_drive_bit(full) else { return full.clone() }
+    let .Some(pair) = dos_find_matching_target(st, full) else { return full.clone() }
+    let start = pair.0.len()
+    if start == 2u64 && (Kernel32DHost.configured_drives_mask() & bit) != 0u32 {
+        return full.clone()
+    }
+    let rest = trim_start_byte(full[start..full.len()].clone(), 92u8)
+    if rest.len() == 0u64 { return move pair.1 }
+    let base = trim_end_byte(pair.1, 92u8)
+    "$base\\$rest"
+}
+
+/// Bitmask of dynamically defined DOS drive letters.
+pub fn dos_drive_mask(st: Kernel32DState) -> u32 {
+    let mask = 0u32
+    for i in 0u64..st.dos_keys.len() {
+        let k = st.dos_keys[i]
+        if k.len() == 2u64 {
+            if dos_drive_bit(k) is .Some(bit) {
+                mask = mask | bit
+            }
+        }
+    }
+    mask
+}
+
+/// Return `Some(is_volume_mount)` for `name` if it has a live dynamic definition.
+pub fn dos_mount_status(st: Kernel32DState, name: str) -> Option<bool> {
+    let key = ascii_upper_str(trim_end_byte(name, 92u8))
+    if st.dos_links.get_view(key) is .Some(list) {
+        if list.len() > 0u64 {
+            return .Some(list[list.len() - 1u64].volume)
+        }
+    }
+    .None
+}
+
+/// Return the enclosing mounted folder root (`X:\...\`) for `full`, if any.
+pub fn dos_folder_root(st: Kernel32DState, full: str) -> Option<str> {
+    let .Some(link) = dos_find_matching(st, full) else { return .None }
+    if link.volume && link.name.len() > 2u64 {
+        let n = link.name
+        return .Some("$n\\")
+    }
+    .None
+}
+
+/// Return sorted list of mounted guest folder roots (`X:\...\`).
+pub fn dos_folders(st: Kernel32DState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..st.dos_keys.len() {
+        let key = st.dos_keys[i]
+        if st.dos_links.get_view(key) is .Some(list) {
+            if list.len() > 0u64 {
+                let top = list[list.len() - 1u64]
+                if top.volume && top.name.len() > 2u64 {
+                    let n = top.name.clone()
+                    out.push("$n\\")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Snapshot of all top-of-stack dynamic DOS links and mount points.
+pub fn dos_snapshot_links(st: Kernel32DState) -> Vec<DosLinkSnapshot> {
+    let out: Vec<DosLinkSnapshot> = []
+    for i in 0u64..st.dos_keys.len() {
+        let key = st.dos_keys[i]
+        if st.dos_links.get_view(key) is .Some(list) {
+            if list.len() > 0u64 {
+                let top = list[list.len() - 1u64]
+                out.push(DosLinkSnapshot {
+                    name: top.name.clone()
+                    nt: top.nt.clone()
+                    volume: top.volume
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Reject removing/renaming a directory containing an active dynamic mount.
+pub fn dos_protect_root(st: Kernel32DState, abs_win_path: str) -> Result<(), u32> {
+    if st.dos_keys.len() == 0u64 { return .Ok(()) }
+    let key = trim_end_byte(abs_win_path, 92u8)
+    for i in 0u64..st.dos_keys.len() {
+        if dos_path_contains(key, st.dos_keys[i]) {
+            return .Err(win32_abi_core.ERROR_ACCESS_DENIED)
+        }
+    }
+    .Ok(())
+}
+
+/// Return the top-to-bottom NT targets registered for a 2-char drive name (`"X:"`).
+pub fn dos_drive_targets(st: Kernel32DState, drive_upper: str) -> Option<Vec<str>> {
+    let .Some(list) = st.dos_links.get_view(drive_upper) else { return .None }
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    let i = list.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(list[i].nt.clone())
+    }
+    .Some(move out)
+}
+
+priv fn dos_is_local_path(value: str) -> bool {
+    if dos_drive_bit(value).is_none() { return false }
+    if value.len() < 3u64 || value.byte(2u64) != 92u8 { return false }
+    for i in 2u64..value.len() {
+        let b = value.byte(i)
+        if b == 58u8 || b == 42u8 || b == 63u8 || b == 37u8
+            || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dos_parse_target(text: str, raw: bool) -> Result<(str, str), u32> needs { Kernel32DHost } {
+    let value = if raw {
+        if text.starts_with("\\??\\") {
+            text[4u64..text.len()].clone()
+        } else if starts_with_ci(text, "\\Device\\HarddiskVolume") {
+            match Kernel32DHost.nt_device_to_win32(text) {
+                .Some(w) => move w
+                .None => match nt_volume_to_win32(text) {
+                    .Some(w) => move w
+                    .None => return .Err(win32_abi_core.ERROR_INVALID_NAME)
+                }
+            }
+        } else {
+            return .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+        }
+    } else {
+        replace_slash_to_backslash(text)
+    }
+    if !dos_is_local_path(value) {
+        return .Err(win32_abi_core.ERROR_INVALID_NAME)
+    }
+    let dos = normalize_win_path(value)
+    let nt = if raw {
+        text.clone()
+    } else if value.len() > 0u64 && value.byte(value.len() - 1u64) == 92u8
+        && !(dos.len() > 0u64 && dos.byte(dos.len() - 1u64) == 92u8)
+    {
+        "\\??\\$dos\\"
+    } else {
+        "\\??\\$dos"
+    }
+    .Ok((move dos, move nt))
+}
+
+priv fn dos_permitted(dos: str) -> Result<(), u32> needs { Kernel32DHost } {
+    if !dos_is_local_path(dos) {
+        return .Err(win32_abi_core.ERROR_PATH_NOT_FOUND)
+    }
+    let .Some(bit) = dos_drive_bit(dos) else {
+        return .Err(win32_abi_core.ERROR_PATH_NOT_FOUND)
+    }
+    if (bit & Kernel32DHost.configured_drives_mask()) == 0u32 {
+        return .Err(win32_abi_core.ERROR_PATH_NOT_FOUND)
+    }
+    match Kernel32DHost.is_protected_alias_target(dos) {
+        .Ok(prot) => if prot { .Err(win32_abi_core.ERROR_ACCESS_DENIED) } else { .Ok(()) }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn dos_insert_key_sorted(mut keys: Vec<str>, key: str) {
+    let out: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+    let inserted = false
+    for i in 0u64..keys.len() {
+        let cur = keys[i]
+        if cur == key { return }
+        if !inserted && key < cur {
+            out.push(key.clone())
+            inserted = true
+        }
+        out.push(cur.clone())
+    }
+    if !inserted { out.push(key.clone()) }
+    keys = move out
+}
+
+priv fn dos_insert_link(mut st: Kernel32DState, move link: DosLink) -> Result<(), u32> needs { Kernel32DHost } {
+    if dos_permitted(link.target) is .Err(e) { return .Err(e) }
+    let key = ascii_upper_str(link.name)
+    if key.len() == 2u64 {
+        if dos_drive_bit(key) is .Some(bit) {
+            if (bit & Kernel32DHost.configured_drives_mask()) != 0u32 {
+                return .Err(win32_abi_core.ERROR_ACCESS_DENIED)
+            }
+        }
+    }
+    let conflict = dos_find_matching(st, link.target).is_some()
+    if !conflict {
+        for i in 0u64..st.dos_keys.len() {
+            let other = st.dos_keys[i]
+            if st.dos_links.get_view(other) is .Some(list) {
+                if other == key {
+                    let top_vol = list.len() > 0u64 && list[list.len() - 1u64].volume
+                    if link.volume || top_vol {
+                        conflict = true
+                        break
+                    }
+                } else if dos_path_contains(other, key) || dos_path_contains(key, other) {
+                    conflict = true
+                    break
+                } else {
+                    for j in 0u64..list.len() {
+                        if dos_path_contains(key, list[j].target) {
+                            conflict = true
+                            break
+                        }
+                    }
+                    if conflict { break }
+                }
+            }
+        }
+    }
+    if conflict {
+        if key.len() > 2u64 {
+            return .Err(win32_abi_core.ERROR_DIR_NOT_EMPTY)
+        }
+        return .Err(win32_abi_core.ERROR_ALREADY_EXISTS)
+    }
+    let list = match st.dos_links.remove(key.clone()) {
+        .Some(existing) => move existing
+        .None => {
+            dos_insert_key_sorted(mut st.dos_keys, key)
+            []
+        }
+    }
+    list.push(move link)
+    st.dos_links.insert(move key, move list)
+    .Ok(())
+}
+
+priv fn dos_remove_link(
+    mut st: Kernel32DState,
+    name: str,
+    volume: bool,
+    nt: str,
+    exact: bool,
+) -> Result<(), u32> needs { Kernel32DHost } {
+    let key = ascii_upper_str(name)
+    if key.len() == 2u64 {
+        if dos_drive_bit(key) is .Some(bit) {
+            if (bit & Kernel32DHost.configured_drives_mask()) != 0u32 {
+                return .Err(win32_abi_core.ERROR_ACCESS_DENIED)
+            }
+        }
+    }
+    let absent = if volume { ERROR_NOT_A_REPARSE_POINT } else { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let .Some(list) = st.dos_links.remove(key.clone()) else { return .Err(absent) }
+    let found = false
+    let found_idx = 0u64
+    let i = list.len()
+    while i > 0u64 {
+        i -= 1u64
+        let item = list[i]
+        let ok_nt = if nt.len() == 0u64 {
+            true
+        } else if exact {
+            eq_ascii_ci(item.nt, nt)
+        } else {
+            starts_with_ci(item.nt, nt)
+        }
+        if item.volume == volume && ok_nt {
+            found = true
+            found_idx = i
+            break
+        }
+    }
+    if !found {
+        st.dos_links.insert(move key, move list)
+        return .Err(absent)
+    }
+    let kept: Vec<DosLink> = []
+    let idx = 0u64
+    // Rebuild without `found_idx` while preserving order.
+    let total = list.len()
+    while idx < total {
+        if idx != found_idx {
+            let item = list[idx]
+            kept.push(DosLink {
+                name: item.name.clone()
+                target: item.target.clone()
+                nt: item.nt.clone()
+                volume: item.volume
+            })
+        }
+        idx += 1u64
+    }
+    if kept.len() > 0u64 {
+        st.dos_links.insert(move key, move kept)
+    } else {
+        let new_keys: Vec<str> = []
+        for k in 0u64..st.dos_keys.len() {
+            if st.dos_keys[k] != key {
+                new_keys.push(st.dos_keys[k].clone())
+            }
+        }
+        st.dos_keys = move new_keys
+    }
+    .Ok(())
+}
+
+priv fn dos_transfer(
+    s: str,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    units.push(0u16)
+    let data = if wide {
+        u16_units_to_le_bytes(units.view_of())
+    } else {
+        match Kernel32DHost.wide_to_ansi_cp(units.view_of()) {
+            .Some(b) => move b
+            .None => {
+                let raw = std.bytes.of_str(s)
+                raw.push(0u8)
+                move raw
+            }
+        }
+    }
+    let width = if wide { 2u64 } else { 1u64 }
+    let n = (data.len() / width).to_u32()
+    if cap < n || out_va == 0u64 {
+        return .Err(win32_abi_core.ERROR_INSUFFICIENT_BUFFER)
+    }
+    if guest_write_slice(out_va, data.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(n)
+}
+
+priv fn op_define_dos_device(
+    mut st: Kernel32DState,
+    flags: u32,
+    device_va: u64,
+    dest_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let valid = DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM
+    if (flags & (valid ^ std.u32.MAX)) != 0u32
+        || ((flags & DDD_EXACT_MATCH_ON_REMOVE) != 0u32 && (flags & DDD_REMOVE_DEFINITION) == 0u32)
+    {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let name_raw = match read_guest_text_strict(device_va, wide, 32768u64) {
+        .Ok(s) => move s
+        .Err(e) => return fail_bool(e)
+    }
+    let name = ascii_upper_str(name_raw)
+    if name.len() != 2u64 || dos_drive_bit(name).is_none() {
+        return fail_bool(win32_abi_core.ERROR_INVALID_NAME)
+    }
+    let value = if dest_va == 0u64 {
+        ""
+    } else {
+        match read_guest_text_strict(dest_va, wide, 32768u64) {
+            .Ok(s) => move s
+            .Err(e) => return fail_bool(e)
+        }
+    }
+    let is_raw = (flags & DDD_RAW_TARGET_PATH) != 0u32
+    if (flags & DDD_REMOVE_DEFINITION) != 0u32 {
+        let nt = if value.len() == 0u64 {
+            ""
+        } else {
+            match dos_parse_target(value, is_raw) {
+                .Ok(pair) => move pair.1
+                .Err(e) => return fail_bool(e)
+            }
+        }
+        return match dos_remove_link(mut st, name, false, nt, (flags & DDD_EXACT_MATCH_ON_REMOVE) != 0u32) {
+            .Ok(_) => win32_abi_core.TRUE
+            .Err(e) => fail_bool(e)
+        }
+    }
+    if value.len() == 0u64 {
+        return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let pair = match dos_parse_target(value, is_raw) {
+        .Ok(p) => move p
+        .Err(e) => return fail_bool(e)
+    }
+    let link = DosLink { name: move name, target: move pair.0, nt: move pair.1, volume: false }
+    match dos_insert_link(mut st, move link) {
+        .Ok(_) => win32_abi_core.TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn dos_read_mount_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let raw = match read_guest_text_strict(va, wide, 32768u64) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let value = if raw.starts_with("\\\\?\\") { raw[4u64..raw.len()].clone() } else { raw }
+    if !dos_is_local_path(value)
+        || !(value.len() > 0u64 && value.byte(value.len() - 1u64) == 92u8)
+        || value.contains("/")
+    {
+        return .Err(win32_abi_core.ERROR_INVALID_NAME)
+    }
+    let parts = value.split("\\")
+    for i in 0u64..parts.len() {
+        if parts[i] == "." || parts[i] == ".." {
+            return .Err(win32_abi_core.ERROR_INVALID_NAME)
+        }
+    }
+    .Ok(trim_end_byte(normalize_win_path(value), 92u8))
+}
+
+priv fn op_set_volume_mount_point(
+    mut st: Kernel32DState,
+    name_va: u64,
+    vol_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let name = match dos_read_mount_path(name_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_bool(e)
+    }
+    let vol = match read_guest_text_strict(vol_va, wide, 32768u64) {
+        .Ok(s) => move s
+        .Err(e) => return fail_bool(e)
+    }
+    if !eq_ascii_ci(vol, VOLUME_ROOT) {
+        return fail_bool(win32_abi_core.ERROR_INVALID_NAME)
+    }
+    let is_folder = name.len() > 2u64
+    if is_folder {
+        if dos_mount_status(st, name).is_some() {
+            return fail_bool(win32_abi_core.ERROR_DIR_NOT_EMPTY)
+        }
+        if Kernel32DHost.has_configured_mount_under(ascii_upper_str(name)) {
+            return fail_bool(win32_abi_core.ERROR_ACCESS_DENIED)
+        }
+        if dos_permitted(name) is .Err(e) {
+            return fail_bool(e)
+        }
+        if Kernel32DHost.check_mount_dir_empty(name) is .Err(e) {
+            return fail_bool(e)
+        }
+    }
+    let dir_notify = if is_folder { "$name\\" } else { "" }
+    let link = DosLink {
+        name: move name
+        target: "C:\\"
+        nt: dos_device_target_for_letter(67u8)
+        volume: true
+    }
+    if dos_insert_link(mut st, move link) is .Err(e) {
+        return fail_bool(e)
+    }
+    if is_folder {
+        Kernel32DHost.notify_folder_mount(dir_notify, VOLUME_ROOT, true)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn op_delete_volume_mount_point(
+    mut st: Kernel32DState,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let name = match dos_read_mount_path(name_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_bool(e)
+    }
+    let is_folder = name.len() > 2u64
+    let dir_notify = if is_folder { "$name\\" } else { "" }
+    if dos_remove_link(mut st, name, true, "", false) is .Err(e) {
+        return fail_bool(e)
+    }
+    if is_folder {
+        Kernel32DHost.notify_folder_mount(dir_notify, VOLUME_ROOT, false)
+    }
+    win32_abi_core.TRUE
+}
+
+priv fn alloc_mount_handle(mut st: Kernel32DState) -> u64 needs { Kernel32DHost } {
+    if Kernel32DHost.alloc_opaque_handle(OPAQUE_MOUNT_SEARCH) is .Some(h) {
+        if h != 0u64 && h != win32_abi_core.INVALID_HANDLE_VALUE { return h }
+    }
+    let h = st.next_mount_handle
+    if h < HANDLE_ID_LIMIT {
+        st.next_mount_handle = h + SEED_HANDLE_STRIDE
+    }
+    h
+}
+
+priv fn close_mount_search_handle(mut st: Kernel32DState, h: u64) -> bool {
+    let .Some(obj_id) = st.mount_handles.remove(h) else { return false }
+    if st.mount_objs.remove(obj_id) is .Some(obj) {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            st.mount_objs.insert(obj_id, move obj)
+        }
+    }
+    true
+}
+
+priv fn dup_mount_search_handle(mut st: Kernel32DState, src: u64, dst: u64) -> bool {
+    let .Some(obj_id) = st.mount_handles.lookup(src) else { return false }
+    if st.mount_objs.remove(obj_id) is .Some(obj) {
+        obj.refcount += 1u32
+        st.mount_objs.insert(obj_id, move obj)
+        st.mount_handles.insert(dst, obj_id)
+        return true
+    }
+    false
+}
+
+priv fn advance_mount_search(
+    mut obj: StringSearch,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if obj.pos >= obj.items.len() {
+        return .Err(win32_abi_core.ERROR_NO_MORE_FILES)
+    }
+    let item = obj.items[obj.pos].clone()
+    if dos_transfer(item, out_va, cap, wide) is .Err(e) {
+        return .Err(e)
+    }
+    obj.pos += 1u64
+    .Ok(())
+}
+
+priv fn op_find_first_volume_mount_point(
+    mut st: Kernel32DState,
+    vol_va: u64,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let vol = match read_guest_text_strict(vol_va, wide, 32768u64) {
+        .Ok(s) => move s
+        .Err(e) => return fail_invalid_handle(e)
+    }
+    if !eq_ascii_ci(vol, VOLUME_ROOT) {
+        return fail_invalid_handle(win32_abi_core.ERROR_INVALID_NAME)
+    }
+    let full = dos_folders(st)
+    let rel: Vec<str> = Vec.with_capacity(full.len())
+    for i in 0u64..full.len() {
+        let f = full[i]
+        if f.len() > 3u64 {
+            rel.push(f[3u64..f.len()].clone())
+        }
+    }
+    let search = StringSearch { refcount: 1u32, items: move rel, pos: 0u64 }
+    if advance_mount_search(mut search, out_va, cap, wide) is .Err(e) {
+        return fail_invalid_handle(e)
+    }
+    let obj_id = st.next_mount_obj_id
+    st.next_mount_obj_id = wrap_add_u32(obj_id, 1u32)
+    let h = alloc_mount_handle(mut st)
+    st.mount_objs.insert(obj_id, move search)
+    st.mount_handles.insert(h, obj_id)
+    h
+}
+
+priv fn op_find_next_volume_mount_point(
+    mut st: Kernel32DState,
+    h: u64,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let .Some(obj_id) = st.mount_handles.lookup(h) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let .Some(obj) = st.mount_objs.remove(obj_id) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let res = advance_mount_search(mut obj, out_va, cap, wide)
+    st.mount_objs.insert(obj_id, move obj)
+    match res {
+        .Ok(_) => win32_abi_core.TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn op_find_volume_mount_point_close(
+    mut st: Kernel32DState,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !st.mount_handles.contains(h) {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let _ = close_mount_search_handle(mut st, h)
+    let _ = Kernel32DHost.close_host_handle(h)
+    win32_abi_core.TRUE
+}

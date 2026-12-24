@@ -1,0 +1,1208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{cache132,extra_local,guest,
+// process,psapi,threads}.rs, process/*.rs, psapi/*.rs, threads/*.rs, and
+// file/{dos,identity,names}.rs (Wine 12.0-rc2 dlls/kernel32 and dlls/kernelbase,
+// Copyright 1993-2019 Alexandre Julliard and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core types, constants, owned `Kernel32DState` (with idempotent `.destroy()`),
+/// and unaligned-safe guest-memory, string, status, and path helpers for
+/// `win32_kernel32_d` (`kernel32.dll`, slot `0x23`).
+namespace win32_kernel32_d
+
+/// Package ABI version for `win32_kernel32_d`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_2300_0000, 0xFFFF_4000_2400_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2300_0000u64
+/// Byte stride between adjacent synthetic dispatch VAs.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of exported `.DataPtr` globals (`kernel32.dll` part D has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+/// Canonical synthetic volume GUID root (matching `kernel32/file/volume.rs`).
+pub const VOLUME_ROOT: str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\"
+pub const VOLUME_ROOT_NO_SLASH: str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}"
+
+// Additional Win32 / NTSTATUS constants not defined in `win32_abi_core`.
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_SYSTEM_SHUTDOWN: u32 = 641u32
+pub const ERROR_BAD_TOKEN_TYPE: u32 = 1349u32
+pub const ERROR_NOT_A_REPARSE_POINT: u32 = 4390u32
+pub const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700i32
+pub const APPMODEL_ERROR_NO_APPLICATION: i32 = 15703i32
+
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+pub const STATUS_SYSTEM_SHUTDOWN: i32 = -0x3FFF_FD15 // 0xC000_02EB
+
+pub const TEB_GUARANTEED_STACK_BYTES: u64 = 0x1748u64
+pub const PAGE_SIZE_4K: u64 = 4096u64
+
+// Monotonic handle seeds (strictly 0x00 top byte; no top-byte tag constants).
+priv const SEED_POWER_HANDLE: u64 = 0x0000_0000_5000_0004u64
+priv const SEED_LINK_HANDLE: u64 = 0x0000_0000_5100_0004u64
+priv const SEED_STREAM_HANDLE: u64 = 0x0000_0000_5200_0004u64
+priv const SEED_PSS_HANDLE: u64 = 0x0000_0000_5300_0001u64
+priv const SEED_UMS_HANDLE: u64 = 0x0000_0000_5500_0010u64
+priv const SEED_MOUNT_HANDLE: u64 = 0x0000_0000_5600_0004u64
+priv const SEED_HANDLE_STRIDE: u64 = 4u64
+priv const SEED_UMS_STRIDE: u64 = 16u64
+priv const HANDLE_ID_LIMIT: u64 = 0x00FF_FFFF_FFFF_FFF0u64
+
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported data symbol descriptor (empty for `win32_kernel32_d`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: Kernel32DState) -> Vec<DataExport> {
+    []
+}
+
+/// Win64 integer/pointer arguments passed from `x86_interp.InterpStop.HostCall`.
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records owned by `Kernel32DState`
+// ---------------------------------------------------------------------------
+
+priv struct AtomEntry {
+    units: Vec<u16>
+    refs: u32
+}
+
+priv struct AtomTable {
+    by_name: Map<str, u16>
+    by_atom: Map<u16, AtomEntry>
+    next_atom: u16
+    initialized: bool
+}
+
+priv fn AtomTable.new() -> AtomTable {
+    AtomTable {
+        by_name: Map.new()
+        by_atom: Map.new()
+        next_atom: 0xC000u16
+        initialized: false
+    }
+}
+
+@derive(Copy)
+priv struct PowerRequestObj {
+    refcount: u32
+    c0: u32
+    c1: u32
+    c2: u32
+    c3: u32
+}
+
+@derive(Copy, Default)
+priv struct PowerTotals {
+    t0: u64 = 0u64
+    t1: u64 = 0u64
+    t2: u64 = 0u64
+    t3: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct RecoveryReg {
+    callback: u64
+    parameter: u64
+    interval_ns: u64
+}
+
+@derive(Copy)
+priv struct RecoveryProgress {
+    interval_ns: u64
+    deadline_ns: u64
+    exception: Option<u32>
+    finished: bool
+    result: bool
+}
+
+priv struct PssSnapshot {
+    process: Vec<u8>
+    thread_count: Option<u32>
+    region_count: Option<u32>
+}
+
+priv struct WerExceptionModule {
+    dll: str
+    dll_lower: str
+    ctx: u64
+}
+
+@derive(Copy)
+priv struct WerFileReg {
+    kind: u32
+    flags: u32
+}
+
+priv struct RestartReg {
+    command: Vec<u16>
+    flags: u32
+}
+
+@derive(Copy, Default)
+priv struct ResidentRange {
+    left: u64 = 0u64
+    right: u64 = 0u64
+}
+
+@derive(Copy, Default)
+priv struct UmsContext {
+    user: u64 = 0u64
+    teb: u64 = 0u64
+    scheduler: bool = false
+}
+
+@derive(Copy)
+priv struct UmsCompletion {
+    event_handle: u64
+    active_schedulers: u32
+}
+
+priv struct DosLink {
+    name: str
+    target: str
+    nt: str
+    volume: bool
+}
+
+/// Public snapshot of a dynamic DOS device or folder mount link.
+@derive(Eq, Show)
+pub struct DosLinkSnapshot {
+    pub name: str
+    pub nt: str
+    pub volume: bool
+}
+
+priv struct StringSearch {
+    refcount: u32
+    items: Vec<str>
+    pos: u64
+}
+
+@derive(Copy)
+priv struct StreamSearch {
+    refcount: u32
+}
+
+/// Owned per-process state for all `223` `kernel32.dll` part-D exports.
+/// Zero new `port_guest_mem` TLS or process-global slots. Call idempotent
+/// `.destroy()` (or `.destroy_with_host()`) before dropping.
+pub struct Kernel32DState {
+    pub destroyed: bool
+    pub pending_exit: Option<ProcessExit>
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv pointer_cookie: u64
+
+    // Atoms (local and process-global)
+    priv local_atoms: AtomTable
+    priv global_atoms: AtomTable
+
+    // AppCompat cache lifecycle & console last event (cache132)
+    priv appcompat_active: bool
+    priv appcompat_win_temp: Option<str>
+    priv appcompat_sysdrive_temp: Option<str>
+    priv last_console_event_active: bool
+
+    // Process / thread policy fields
+    priv affinity_update_mode_raw: u32
+    priv search_path_mode: u8
+    priv shutdown_params: u64
+    priv boost_policy_rev: u64
+    priv thread_boost: Map<u32, u64>
+    priv thread_ideal_proc: Map<u32, u8>
+    priv exec_states: Map<u32, u32>
+    priv wait_input_idle_cb: u64
+
+    // Power requests
+    priv next_power_obj_id: u32
+    priv next_power_handle: u64
+    priv power_objs: Map<u32, PowerRequestObj>
+    priv power_handles: Map<u64, u32>
+    priv power_totals: PowerTotals
+
+    // Application recovery & restart
+    priv recovery_reg: Option<RecoveryReg>
+    priv recovery_active: bool
+    priv recovery_progress: Map<u32, RecoveryProgress>
+    priv restart_reg: Option<RestartReg>
+
+    // PSS snapshots
+    priv next_pss_handle: u64
+    priv pss_snapshots: Map<u64, PssSnapshot>
+
+    // Local WER registry (used when host does not override `wer_*`)
+    priv wer_flags: u32
+    priv wer_files: Map<str, WerFileReg>
+    priv wer_mem_blocks: Map<u64, u32>
+    priv wer_exc_modules: Vec<WerExceptionModule>
+
+    // Working-set soft limits & watch baseline (psapi/watch)
+    priv ws_min: u64
+    priv ws_max: u64
+    priv ws_baseline: Option<Vec<ResidentRange>>
+    priv ws_querying: bool
+
+    // UMS contexts & completion lists (threads/ums)
+    priv next_ums_handle: u64
+    priv ums_contexts: Map<u64, UmsContext>
+    priv ums_lists: Map<u64, UmsCompletion>
+    priv ums_current: Map<u32, u64>
+
+    // Dynamic DOS drive stacks & folder mount points (file/dos)
+    priv dos_links: Map<str, Vec<DosLink>>
+    priv dos_keys: Vec<str>
+    priv next_mount_obj_id: u32
+    priv next_mount_handle: u64
+    priv mount_objs: Map<u32, StringSearch>
+    priv mount_handles: Map<u64, u32>
+
+    // File name & stream search handles (file/identity, file/names)
+    priv next_link_obj_id: u32
+    priv next_link_handle: u64
+    priv link_objs: Map<u32, StringSearch>
+    priv link_handles: Map<u64, u32>
+    priv next_stream_obj_id: u32
+    priv next_stream_handle: u64
+    priv stream_objs: Map<u32, StreamSearch>
+    priv stream_handles: Map<u64, u32>
+}
+
+/// Construct a fresh `Kernel32DState` with documented Windows defaults.
+pub fn Kernel32DState.new() -> Kernel32DState {
+    Kernel32DState {
+        destroyed: false
+        pending_exit: .None
+        heap: .None
+        pointer_cookie: 0u64
+        local_atoms: AtomTable.new()
+        global_atoms: AtomTable.new()
+        appcompat_active: false
+        appcompat_win_temp: .None
+        appcompat_sysdrive_temp: .None
+        last_console_event_active: false
+        affinity_update_mode_raw: 0u32
+        search_path_mode: 0u8
+        shutdown_params: 0x0280u64
+        boost_policy_rev: 2u64
+        thread_boost: Map.new()
+        thread_ideal_proc: Map.new()
+        exec_states: Map.new()
+        wait_input_idle_cb: 0u64
+        next_power_obj_id: 1u32
+        next_power_handle: SEED_POWER_HANDLE
+        power_objs: Map.new()
+        power_handles: Map.new()
+        power_totals: PowerTotals {}
+        recovery_reg: .None
+        recovery_active: false
+        recovery_progress: Map.new()
+        restart_reg: .None
+        next_pss_handle: SEED_PSS_HANDLE
+        pss_snapshots: Map.new()
+        wer_flags: 0u32
+        wer_files: Map.new()
+        wer_mem_blocks: Map.new()
+        wer_exc_modules: []
+        ws_min: 50u64 * PAGE_SIZE_4K
+        ws_max: 345u64 * PAGE_SIZE_4K
+        ws_baseline: .None
+        ws_querying: false
+        next_ums_handle: SEED_UMS_HANDLE
+        ums_contexts: Map.new()
+        ums_lists: Map.new()
+        ums_current: Map.new()
+        dos_links: Map.new()
+        dos_keys: []
+        next_mount_obj_id: 1u32
+        next_mount_handle: SEED_MOUNT_HANDLE
+        mount_objs: Map.new()
+        mount_handles: Map.new()
+        next_link_obj_id: 1u32
+        next_link_handle: SEED_LINK_HANDLE
+        link_objs: Map.new()
+        link_handles: Map.new()
+        next_stream_obj_id: 1u32
+        next_stream_handle: SEED_STREAM_HANDLE
+        stream_objs: Map.new()
+        stream_handles: Map.new()
+    }
+}
+
+/// Idempotently release all owned guest heap memory and clear state.
+/// Any subsequent dispatch returns `.None`.
+pub fn Kernel32DState.destroy(mut st: Kernel32DState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.pending_exit = .None
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.pointer_cookie = 0u64
+    st.local_atoms = AtomTable.new()
+    st.global_atoms = AtomTable.new()
+    st.appcompat_active = false
+    st.appcompat_win_temp = .None
+    st.appcompat_sysdrive_temp = .None
+    st.last_console_event_active = false
+    st.affinity_update_mode_raw = 0u32
+    st.search_path_mode = 0u8
+    st.shutdown_params = 0x0280u64
+    st.boost_policy_rev = 2u64
+    st.thread_boost = Map.new()
+    st.thread_ideal_proc = Map.new()
+    st.exec_states = Map.new()
+    st.wait_input_idle_cb = 0u64
+    st.power_objs = Map.new()
+    st.power_handles = Map.new()
+    st.power_totals = PowerTotals {}
+    st.recovery_reg = .None
+    st.recovery_active = false
+    st.recovery_progress = Map.new()
+    st.restart_reg = .None
+    st.pss_snapshots = Map.new()
+    st.wer_flags = 0u32
+    st.wer_files = Map.new()
+    st.wer_mem_blocks = Map.new()
+    st.wer_exc_modules = []
+    st.ws_min = 50u64 * PAGE_SIZE_4K
+    st.ws_max = 345u64 * PAGE_SIZE_4K
+    st.ws_baseline = .None
+    st.ws_querying = false
+    st.ums_contexts = Map.new()
+    st.ums_lists = Map.new()
+    st.ums_current = Map.new()
+    st.dos_links = Map.new()
+    st.dos_keys = []
+    st.mount_objs = Map.new()
+    st.mount_handles = Map.new()
+    st.link_objs = Map.new()
+    st.link_handles = Map.new()
+    st.stream_objs = Map.new()
+    st.stream_handles = Map.new()
+}
+
+/// Idempotently destroy `st`, first closing any host-owned UMS completion-list events.
+pub fn Kernel32DState.destroy_with_host(mut st: Kernel32DState) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if st.destroyed { return }
+    let keys = st.ums_lists.keys_view()
+    let ids: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        ids.push(keys[i])
+    }
+    for i in 0u64..ids.len() {
+        if st.ums_lists.remove(ids[i]) is .Some(comp) {
+            if Kernel32DHost.is_event_live(comp.event_handle) {
+                let _ = Kernel32DHost.close_host_handle(comp.event_handle)
+            }
+        }
+    }
+    st.destroy()
+}
+
+/// Take and clear any pending non-returning exit recorded during dispatch.
+pub fn Kernel32DState.take_pending_exit(mut st: Kernel32DState) -> Option<ProcessExit> {
+    std.mem.take(mut st.pending_exit)
+}
+
+/// Clear per-thread tracking entries when a guest thread exits.
+pub fn on_thread_exit(mut st: Kernel32DState, tid: u32) {
+    let _ = st.exec_states.remove(tid)
+    let _ = st.thread_boost.remove(tid)
+    let _ = st.thread_ideal_proc.remove(tid)
+    let _ = st.recovery_progress.remove(tid)
+    let _ = st.ums_current.remove(tid)
+}
+
+/// Notify `Kernel32DState` when `CloseHandle` or `FindClose` closes a handle.
+/// Returns `true` iff `handle` belonged to `win32_kernel32_d`.
+pub fn close_handle(mut st: Kernel32DState, handle: u64) -> bool {
+    if close_power_handle(mut st, handle) { return true }
+    if close_mount_search_handle(mut st, handle) { return true }
+    if close_link_search_handle(mut st, handle) { return true }
+    if close_stream_search_handle(mut st, handle) { return true }
+    false
+}
+
+/// Notify `Kernel32DState` when `DuplicateHandle` duplicates `src` to `dst`.
+/// Returns `true` iff `src` belonged to `win32_kernel32_d`.
+pub fn duplicate_handle(mut st: Kernel32DState, src: u64, dst: u64) -> bool {
+    if dup_power_handle(mut st, src, dst) { return true }
+    if dup_mount_search_handle(mut st, src, dst) { return true }
+    if dup_link_search_handle(mut st, src, dst) { return true }
+    if dup_stream_search_handle(mut st, src, dst) { return true }
+    false
+}
+
+/// Read the raw `PROCESS_AFFINITY_UPDATE_MODE` flags (`1` enabled, `2` permanent opt-out).
+/// Wire `win32_kernelbase_ext`'s `process_affinity_update_mode` hook here.
+pub fn affinity_update_mode(st: Kernel32DState) -> u32 {
+    st.affinity_update_mode_raw
+}
+
+/// True when `SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE)` is active.
+pub fn search_path_safe_mode(st: Kernel32DState) -> bool {
+    st.search_path_mode != 0u8
+}
+
+/// Read packed `(flags << 32) | level` process shutdown parameters.
+pub fn shutdown_parameters_raw(st: Kernel32DState) -> u64 {
+    st.shutdown_params
+}
+
+/// Validate `(level, flags)` matching `BaseSrvSetProcessShutdownParam`.
+pub fn validate_shutdown_parameters(level: u32, flags: u32) -> Result<u64, i32> {
+    if (flags & (1u32 ^ std.u32.MAX)) != 0u32 {
+        return .Err(STATUS_SYSTEM_SHUTDOWN)
+    }
+    .Ok((flags.to_u64() << 32u64) | level.to_u64())
+}
+
+/// Overwrite packed shutdown parameters (for cross-module `ntdll` sharing).
+pub fn store_shutdown_parameters(mut st: Kernel32DState, packed: u64) {
+    st.shutdown_params = packed
+}
+
+/// Aggregate active `ES_*_REQUIRED` bits across all threads and power requests.
+pub fn current_system_execution_state(st: Kernel32DState) -> u32 {
+    let acc = power_execution_state(st)
+    let keys = st.exec_states.keys_view()
+    for i in 0u64..keys.len() {
+        if st.exec_states.get_view(keys[i]) is .Some(v) {
+            acc = acc | (v & 0x43u32)
+        }
+    }
+    acc
+}
+
+/// Return current process-wide priority-boost disable flag (`true` = disabled).
+pub fn process_priority_boost_disabled(st: Kernel32DState) -> bool {
+    (st.boost_policy_rev & 1u64) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal numeric, status, TLS, handle, heap, and guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn min64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn min32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn rotr64(v: u64, n: u64) -> u64 {
+    let s = n & 63u64
+    if s == 0u64 { return v }
+    (v >> s) | (v << (64u64 - s))
+}
+
+@overflow(wrap)
+priv fn rotl64(v: u64, n: u64) -> u64 {
+    let s = n & 63u64
+    if s == 0u64 { return v }
+    (v << s) | (v >> (64u64 - s))
+}
+
+priv fn is_pow2_u64(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+priv fn align_up_u64(v: u64, align: u64) -> Option<u64> {
+    let .Some(s) = checked_add64(v, align - 1u64) else { return .None }
+    .Some(s & ((align - 1u64) ^ std.u64.MAX))
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn get_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn set_last_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn set_last_status(status: i32) needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(teb_va + win32_abi_core.TEB_LAST_STATUS, status.cast_unsigned())
+    }
+}
+
+priv fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_err(code)
+    win32_abi_core.FALSE
+}
+
+priv fn fail_u32(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_err(code)
+    0u32
+}
+
+priv fn fail_null(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_err(code)
+    0u64
+}
+
+priv fn fail_invalid_handle(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_err(code)
+    win32_abi_core.INVALID_HANDLE_VALUE
+}
+
+priv fn ntstatus_to_win32(status: i32) -> u32 {
+    if status == win32_abi_core.STATUS_SUCCESS { return win32_abi_core.ERROR_SUCCESS }
+    if status == win32_abi_core.STATUS_TIMEOUT { return ERROR_SEM_TIMEOUT }
+    if status == win32_abi_core.STATUS_NOT_IMPLEMENTED { return win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED }
+    if status == STATUS_NOT_SUPPORTED { return win32_abi_core.ERROR_NOT_SUPPORTED }
+    if status == win32_abi_core.STATUS_INVALID_INFO_CLASS { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if status == win32_abi_core.STATUS_INFO_LENGTH_MISMATCH { return win32_abi_core.ERROR_BAD_LENGTH }
+    if status == win32_abi_core.STATUS_INVALID_HANDLE { return win32_abi_core.ERROR_INVALID_HANDLE }
+    if status == win32_abi_core.STATUS_INVALID_CID { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if status == win32_abi_core.STATUS_INVALID_PARAMETER { return win32_abi_core.ERROR_INVALID_PARAMETER }
+    if status == win32_abi_core.STATUS_ACCESS_VIOLATION { return win32_abi_core.ERROR_NOACCESS }
+    if status == win32_abi_core.STATUS_ACCESS_DENIED { return win32_abi_core.ERROR_ACCESS_DENIED }
+    if status == win32_abi_core.STATUS_NO_MEMORY { return win32_abi_core.ERROR_NOT_ENOUGH_MEMORY }
+    if status == win32_abi_core.STATUS_BUFFER_TOO_SMALL { return win32_abi_core.ERROR_INSUFFICIENT_BUFFER }
+    if status == win32_abi_core.STATUS_OBJECT_TYPE_MISMATCH { return win32_abi_core.ERROR_INVALID_HANDLE }
+    if status == win32_abi_core.STATUS_OBJECT_NAME_INVALID { return win32_abi_core.ERROR_INVALID_NAME }
+    if status == win32_abi_core.STATUS_OBJECT_NAME_NOT_FOUND { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if status == win32_abi_core.STATUS_OBJECT_PATH_NOT_FOUND { return win32_abi_core.ERROR_PATH_NOT_FOUND }
+    if status == win32_abi_core.STATUS_NO_SUCH_FILE { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    if status == win32_abi_core.STATUS_INVALID_DEVICE_REQUEST { return win32_abi_core.ERROR_INVALID_FUNCTION }
+    if status == win32_abi_core.STATUS_END_OF_FILE { return win32_abi_core.ERROR_HANDLE_EOF }
+    if status == win32_abi_core.STATUS_NO_MORE_ENTRIES { return win32_abi_core.ERROR_NO_MORE_ITEMS }
+    if status == win32_abi_core.STATUS_NO_MORE_FILES { return win32_abi_core.ERROR_NO_MORE_FILES }
+    if status == win32_abi_core.STATUS_PRIVILEGE_NOT_HELD { return win32_abi_core.ERROR_PRIVILEGE_NOT_HELD }
+    if status == STATUS_SYSTEM_SHUTDOWN { return ERROR_SYSTEM_SHUTDOWN }
+    if status == win32_abi_core.STATUS_UNSUCCESSFUL { return win32_abi_core.ERROR_GEN_FAILURE }
+    win32_abi_core.ERROR_MR_MID_NOT_FOUND
+}
+
+priv fn ntstatus_to_win32_teb(status: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_status(status)
+    ntstatus_to_win32(status)
+}
+
+priv fn span_plausible(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr == 0u64 || (addr >= GUEST_ADDR_MIN && addr < GUEST_ADDR_MAX) }
+    if addr < GUEST_ADDR_MIN || addr >= GUEST_ADDR_MAX { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    end <= GUEST_ADDR_MAX
+}
+
+priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32DHost } {
+    if len > 0u64 && !span_plausible(addr, len) { return false }
+    if Kernel32DHost.check_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if len == 0u64 { return .Ok([]) }
+    if !guest_accessible(addr, len, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    .Ok(move buf)
+}
+
+priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if !guest_accessible(addr, data.len(), true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    if (try port_guest_mem.write_from(addr, data)).is_err() {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    .Ok(())
+}
+
+priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 1u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 2u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 4u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 8u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 1u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 2u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 4u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    .Ok(())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if !guest_accessible(addr, 8u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    .Ok(())
+}
+
+priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(off) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, slot_off) else { return 0u64 }
+            let .Some(addr) = checked_add64(a.rsp, off) else { return 0u64 }
+            match guest_rd_u64(addr) {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+        }
+    }
+}
+
+priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let u = match guest_rd_u16(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+}
+
+/// Like `strings::read_wide_units_z`: reads up to `limit` code units (returns `[]` on NULL,
+/// stops at NUL or `limit` without failing on reaching `limit`).
+priv fn read_wide_units_capped(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if addr == 0u64 { return .Ok([]) }
+    let out: Vec<u16> = []
+    for i in 0u64..limit {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let u = match guest_rd_u16(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Ok(move out)
+}
+
+priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let out: Vec<u8> = []
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let b = match guest_rd_u8(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+    }
+    .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+}
+
+priv fn read_ansi_bytes_capped(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if addr == 0u64 { return .Ok([]) }
+    let out: Vec<u8> = []
+    for i in 0u64..limit {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(win32_abi_core.ERROR_NOACCESS) }
+        let b = match guest_rd_u8(cur) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    .Ok(move out)
+}
+
+priv fn u16_units_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        out.push_u16_le(units[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u16_units_to_str_strict(units: [u16]) -> Result<str, u32> {
+    let raw = u16_units_to_le_bytes(units)
+    match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(win32_abi_core.ERROR_NO_UNICODE_TRANSLATION)
+    }
+}
+
+priv fn u16_units_to_str_lossy(units: [u16]) -> str {
+    let raw = u16_units_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn read_guest_text_strict(addr: u64, wide: bool, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if wide {
+        let units = match read_guest_wide_units(addr, limit) {
+            .Ok(u) => move u
+            .Err(e) => return .Err(e)
+        }
+        return u16_units_to_str_strict(units.view_of())
+    }
+    let bytes = match read_guest_ansi_bytes(addr, limit) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    if Kernel32DHost.ansi_to_wide_cp(bytes.view_of()) is .Some(units) {
+        return u16_units_to_str_strict(units.view_of())
+    }
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn read_guest_ansi_lossy(addr: u64, limit: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let bytes = match read_guest_ansi_bytes(addr, limit) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn sec_attr_inherit(sec_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if sec_va == 0u64 { return .Ok(false) }
+    match guest_rd_u32(sec_va + 16u64) {
+        .Ok(v) => .Ok(v != 0u32)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn valid_guest_callback(addr: u64) -> bool needs { Kernel32DHost } {
+    if addr == 0u64 { return false }
+    if Kernel32DHost.valid_callback(addr) is .Some(ok) {
+        return ok
+    }
+    span_plausible(addr, 1u64)
+}
+
+priv fn local_process_query(h: u64) -> bool needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if Kernel32DHost.is_self_process(h) { return true }
+    let code = if Kernel32DHost.is_child_process(h) {
+        win32_abi_core.ERROR_NOT_SUPPORTED
+    } else {
+        win32_abi_core.ERROR_INVALID_HANDLE
+    }
+    set_last_err(code)
+    false
+}
+
+priv fn record_exit(mut st: Kernel32DState, ev: ProcessExit) needs { Kernel32DHost } {
+    st.pending_exit = .Some(ev)
+    match ev {
+        .ExitProcess(code) => Kernel32DHost.exit_process(code)
+        .FailFast(code) => Kernel32DHost.fail_fast_exit(code)
+        .ExitThread(code) => Kernel32DHost.exit_thread(code)
+    }
+}
+
+priv fn alloc_scratch(mut st: Kernel32DState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let heap = match std.mem.take(mut st.heap) {
+        .Some(h) => move h
+        .None => match (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) {
+            .Ok(h) => move h
+            .Err(_) => return 0u64
+        }
+    }
+    let ptr = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)).ok() ?? 0u64
+    st.heap = .Some(move heap)
+    ptr
+}
+
+priv fn free_scratch(mut st: Kernel32DState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    if std.mem.take(mut st.heap) is .Some(heap) {
+        let _ = (try heap.free(ptr)).is_ok()
+        st.heap = .Some(move heap)
+    }
+}
+
+priv fn slice_rd_u16(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+priv fn slice_rd_u32(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn slice_rd_u64(b: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(b, off)
+}
+
+priv fn write_u16_le_at(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn write_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le_at(mut buf: Vec<u8>, off: u64, v: u64) {
+    write_u32_le_at(mut buf, off, low_u32(v))
+    write_u32_le_at(mut buf, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn copy_into_vec(mut dst: Vec<u8>, dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, low_u32(v))
+    push_u32_le(mut out, low_u32(v >> 32u64))
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    if !starts_with_ci(s, prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn replace_slash_to_backslash(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == 47u8 { 92u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn trim_end_byte(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == ch {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_start_byte(s: str, ch: u8) -> str {
+    let start = 0u64
+    while start < s.len() && s.byte(start) == ch {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+/// Canonical NT device name for a drive letter (matching `path::dos_device_target`).
+priv fn dos_device_target_for_letter(ch: u8) -> str {
+    let up = ascii_upper_byte(ch)
+    let vol = if up == 67u8 {
+        1u32
+    } else if up == 90u8 {
+        2u32
+    } else if up >= 65u8 && up <= 90u8 {
+        3u32 + (up - 65u8).to_u32()
+    } else {
+        1u32
+    }
+    "\\Device\\HarddiskVolume$vol"
+}
+
+/// Convert `\Device\HarddiskVolumeN\...` to `X:\...` (matching `path::nt_device_path_to_win32`).
+priv fn nt_volume_to_win32(nt: str) -> Option<str> {
+    let s = replace_slash_to_backslash(nt)
+    let body = strip_prefix_ci(s, "\\\\?\\GLOBALROOT\\")
+        ?? (strip_prefix_ci(s, "\\\\.\\GLOBALROOT\\")
+        ?? (strip_prefix_ci(s, "\\??\\GLOBALROOT\\") ?? s.clone()))
+    let .Some(rest) = strip_prefix_ci(body, "\\Device\\HarddiskVolume") else { return .None }
+    let i = 0u64
+    let vol = 0u32
+    while i < rest.len() && is_ascii_digit(rest.byte(i)) {
+        if vol > 100u32 { return .None }
+        vol = vol * 10u32 + (rest.byte(i) - 48u8).to_u32()
+        i += 1u64
+    }
+    if i == 0u64 { return .None }
+    if i < rest.len() && rest.byte(i) != 92u8 { return .None }
+    let letter_byte = if vol == 1u32 {
+        67u8
+    } else if vol == 2u32 {
+        90u8
+    } else if vol >= 3u32 && vol <= 28u32 {
+        (65u32 + (vol - 3u32)).to_u8()
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(letter_byte)
+    out.push_byte(58u8)
+    let tail = rest[i..rest.len()]
+    if tail.len() == 0u64 {
+        out.push_byte(92u8)
+    } else {
+        out.push_str(tail)
+    }
+    (try out.to_str()).ok()
+}
+
+/// Lexical normalization of a Win32 drive path (`X:\...`), collapsing `.`, `..`, and `\\`.
+priv fn normalize_win_path(raw: str) -> str {
+    let s = replace_slash_to_backslash(raw)
+    if s.len() < 2u64 || s.byte(1u64) != 58u8 {
+        return s
+    }
+    let drv = ascii_upper_byte(s.byte(0u64))
+    let rest = trim_start_byte(s[2u64..s.len()].clone(), 92u8)
+    let parts = rest.split("\\")
+    let stack: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.len() == 0u64 || p == "." {
+            // skip
+        } else if p == ".." {
+            if stack.len() > 0u64 {
+                let _ = (try stack.pop()).ok()
+            }
+        } else {
+            stack.push(p.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(drv)
+    out.push_byte(58u8)
+    out.push_byte(92u8)
+    for i in 0u64..stack.len() {
+        if i > 0u64 { out.push_byte(92u8) }
+        out.push_str(stack[i])
+    }
+    (try out.to_str()).ok() ?? s
+}
+
+/// Convert a Win32 path to its NT device path (matching `path::win32_to_nt_device_path`).
+priv fn win32_to_nt_device_path(win: str) -> str {
+    let s = replace_slash_to_backslash(win)
+    if starts_with_ci(s, "\\\\?\\Volume{") || starts_with_ci(s, "\\\\?\\UNC\\") {
+        if strip_prefix_ci(s, "\\\\?\\Volume{") is .Some(vol) {
+            return "\\??\\Volume{$vol"
+        }
+        if strip_prefix_ci(s, "\\\\?\\UNC\\") is .Some(unc) {
+            return "\\Device\\Mup\\$unc"
+        }
+    }
+    if s.starts_with("\\\\") && !s.starts_with("\\\\?\\") && !s.starts_with("\\\\.\\") {
+        let body = s[2u64..s.len()]
+        return "\\Device\\Mup\\$body"
+    }
+    let norm = normalize_win_path(s)
+    if norm.len() >= 2u64 && norm.byte(1u64) == 58u8 {
+        let dev = dos_device_target_for_letter(norm.byte(0u64))
+        let rest = norm[2u64..norm.len()]
+        if rest.len() == 0u64 { return dev }
+        if rest.byte(0u64) == 92u8 { return "$dev$rest" }
+        return "$dev\\$rest"
+    }
+    if norm.starts_with("\\") {
+        return "\\Device\\HarddiskVolume1$norm"
+    }
+    "\\Device\\HarddiskVolume1\\$norm"
+}
+
+priv fn is_volume_guid_path(s: str) -> bool {
+    let n = replace_slash_to_backslash(s)
+    starts_with_ci(n, "\\\\?\\Volume{") || starts_with_ci(n, "\\??\\Volume{")
+}
+
+priv fn is_unc_path(s: str) -> bool {
+    let n = replace_slash_to_backslash(s)
+    starts_with_ci(n, "\\\\?\\UNC\\")
+        || (n.starts_with("\\\\") && !n.starts_with("\\\\?\\") && !n.starts_with("\\\\.\\"))
+}
+
+priv fn is_well_known_device_name(win: str) -> bool {
+    if is_unc_path(win) || is_volume_guid_path(win) { return false }
+    let n = replace_slash_to_backslash(win)
+    let parts = n.split("\\")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { n }
+    let dot_parts = base.split(".")
+    let stem = ascii_upper_str(if dot_parts.len() > 0u64 { dot_parts[0u64].clone() } else { base })
+    stem == "NUL" || stem == "CONOUT$" || stem == "CONIN$" || stem == "CON"
+}
+
+priv fn upcase_bmp_unit(u: u16) -> u16 {
+    if u >= 0x0061u16 && u <= 0x007Au16 { return u - 0x0020u16 }
+    if u >= 0x00E0u16 && u <= 0x00F6u16 { return u - 0x0020u16 }
+    if u >= 0x00F8u16 && u <= 0x00FEu16 { return u - 0x0020u16 }
+    if u == 0x00FFu16 { return 0x0178u16 }
+    if u >= 0x03B1u16 && u <= 0x03C1u16 { return u - 0x0020u16 }
+    if u >= 0x03C3u16 && u <= 0x03CBu16 { return u - 0x0020u16 }
+    if u >= 0x0430u16 && u <= 0x044Fu16 { return u - 0x0020u16 }
+    if u >= 0xFF41u16 && u <= 0xFF5Au16 { return u - 0x0020u16 }
+    u
+}

@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/process/{recovery,power,debug,fail_fast,start}.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernel32/{debugger,powermgnt,process,toolhelp}.c and
+// dlls/kernelbase/{debug,sync,process}.c, Copyright 1996, 1998, 1999 Alexandre Julliard,
+// 1996 Marcus Meissner, 2005 Eric Pouech, Thomas Sandford, Dimitrie O. Paun and
+// the Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process submodule exports (`27` total):
+/// - recovery (`3`): `RegisterApplicationRecoveryCallback`, `ApplicationRecoveryInProgress`, `ApplicationRecoveryFinished`
+/// - power (`9`): `PowerCreateRequest`, `PowerSetRequest`, `PowerClearRequest`, `GetDevicePowerState`, `RequestDeviceWakeup`, `CancelDeviceWakeupRequest`, `RequestWakeupLatency`, `IsSystemResumeAutomatic`, `SetSystemPowerState`
+/// - debug (`5`): `ContinueDebugEvent`, `DebugBreakProcess`, `DebugSetProcessKillOnExit`, `WaitForDebugEvent`, `WaitForDebugEventEx`
+/// - fail_fast (`1`): `RaiseFailFastException`
+/// - start (`9`): `CreateProcessInternal{A,W}`, `CreateProcessAsUser{A,W}`, `FatalExit`, `RegisterWaitForInputIdle`, `WinExec`, `LoadModule`, `Toolhelp32ReadProcessMemory`
+namespace win32_kernel32_d
+
+priv const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001u32
+priv const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002u32
+priv const ES_AWAYMODE_REQUIRED: u32 = 0x0000_0040u32
+
+priv const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0602u32
+priv const FAIL_FAST_GENERATE_ADDRESS: u32 = 1u32
+priv const FAIL_FAST_NO_DIALOG: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Recovery (process/recovery.rs)
+// ---------------------------------------------------------------------------
+
+priv fn op_register_application_recovery_callback(
+    mut st: Kernel32DState,
+    callback: u64,
+    parameter: u64,
+    interval_ms: u32,
+    flags: u32,
+) -> i32 needs { Kernel32DHost } {
+    if interval_ms > 300_000u32 || flags != 0u32 || !valid_guest_callback(callback) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let ms = if interval_ms == 0u32 { 5000u32 } else { interval_ms }
+    st.recovery_reg = .Some(RecoveryReg {
+        callback
+        parameter
+        interval_ns: ms.to_u64() * 1_000_000u64
+    })
+    win32_abi_core.S_OK
+}
+
+priv fn op_application_recovery_in_progress(
+    mut st: Kernel32DState,
+    cancelled_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if cancelled_va == 0u64 || !guest_accessible(cancelled_va, 4u64, true) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let tid = Kernel32DHost.current_tid()
+    let .Some(prog) = st.recovery_progress.lookup(tid) else {
+        return win32_abi_core.E_FAIL
+    }
+    let now = Kernel32DHost.monotonic_ns()
+    if prog.finished || now >= prog.deadline_ns {
+        return win32_abi_core.E_FAIL
+    }
+    if guest_wr_u32(cancelled_va, 0u32) is .Err(_) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let next_deadline = checked_add64(now, prog.interval_ns) ?? std.u64.MAX
+    st.recovery_progress.insert(tid, RecoveryProgress {
+        interval_ns: prog.interval_ns
+        deadline_ns: next_deadline
+        exception: prog.exception
+        finished: false
+        result: false
+    })
+    win32_abi_core.S_OK
+}
+
+priv fn op_application_recovery_finished(
+    mut st: Kernel32DState,
+    success: i32,
+) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let tid = Kernel32DHost.current_tid()
+    let .Some(prog) = st.recovery_progress.lookup(tid) else {
+        set_last_err(win32_abi_core.ERROR_INVALID_FUNCTION)
+        return
+    }
+    if prog.finished { return }
+    let now = Kernel32DHost.monotonic_ns()
+    let ok = success != win32_abi_core.FALSE && now < prog.deadline_ns
+    st.recovery_progress.insert(tid, RecoveryProgress {
+        interval_ns: prog.interval_ns
+        deadline_ns: prog.deadline_ns
+        exception: prog.exception
+        finished: true
+        result: ok
+    })
+    if prog.exception is .Some(status) {
+        record_exit(mut st, .ExitProcess(status))
+    }
+}
+
+/// Dispatch the registered recovery callback for an explicitly submitted WER report.
+pub fn recover_submitted_application(
+    mut st: Kernel32DState,
+    exception: Option<u32>,
+) -> Option<bool> needs { Kernel32DHost } {
+    let .Some(reg) = st.recovery_reg else { return .None }
+    if !valid_guest_callback(reg.callback) || st.recovery_active { return .None }
+    let tid = Kernel32DHost.current_tid()
+    let now = Kernel32DHost.monotonic_ns()
+    let deadline = checked_add64(now, reg.interval_ns) ?? std.u64.MAX
+    st.recovery_active = true
+    st.recovery_progress.insert(tid, RecoveryProgress {
+        interval_ns: reg.interval_ns
+        deadline_ns: deadline
+        exception
+        finished: false
+        result: false
+    })
+    let _ = Kernel32DHost.call_guest3(reg.callback, reg.parameter, 0u64, 0u64)
+    st.recovery_active = false
+    let final_prog = st.recovery_progress.remove(tid)
+    if final_prog is .Some(p) {
+        if p.finished { return .Some(p.result) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Power requests & states (process/power.rs)
+// ---------------------------------------------------------------------------
+
+priv fn power_execution_state(st: Kernel32DState) -> u32 {
+    let mask = 0u32
+    if st.power_totals.t0 != 0u64 { mask = mask | ES_DISPLAY_REQUIRED }
+    if st.power_totals.t1 != 0u64 || st.power_totals.t3 != 0u64 { mask = mask | ES_SYSTEM_REQUIRED }
+    if st.power_totals.t2 != 0u64 { mask = mask | ES_AWAYMODE_REQUIRED }
+    mask
+}
+
+priv fn alloc_power_handle(mut st: Kernel32DState) -> u64 needs { Kernel32DHost } {
+    if Kernel32DHost.alloc_opaque_handle(OPAQUE_POWER_REQUEST) is .Some(h) {
+        if h != 0u64 && h != win32_abi_core.INVALID_HANDLE_VALUE { return h }
+    }
+    let h = st.next_power_handle
+    if h < HANDLE_ID_LIMIT { st.next_power_handle = h + SEED_HANDLE_STRIDE }
+    h
+}
+
+priv fn close_power_handle(mut st: Kernel32DState, h: u64) -> bool {
+    let .Some(obj_id) = st.power_handles.remove(h) else { return false }
+    if st.power_objs.remove(obj_id) is .Some(obj) {
+        if obj.refcount > 1u32 {
+            let updated = obj
+            updated.refcount -= 1u32
+            st.power_objs.insert(obj_id, updated)
+        } else {
+            st.power_totals.t0 = sat_sub64(st.power_totals.t0, obj.c0.to_u64())
+            st.power_totals.t1 = sat_sub64(st.power_totals.t1, obj.c1.to_u64())
+            st.power_totals.t2 = sat_sub64(st.power_totals.t2, obj.c2.to_u64())
+            st.power_totals.t3 = sat_sub64(st.power_totals.t3, obj.c3.to_u64())
+        }
+    }
+    true
+}
+
+priv fn dup_power_handle(mut st: Kernel32DState, src: u64, dst: u64) -> bool {
+    let .Some(obj_id) = st.power_handles.lookup(src) else { return false }
+    if st.power_objs.remove(obj_id) is .Some(obj) {
+        let updated = obj
+        updated.refcount += 1u32
+        st.power_objs.insert(obj_id, updated)
+        st.power_handles.insert(dst, obj_id)
+        return true
+    }
+    false
+}
+
+priv fn validate_power_reason(p_va: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if p_va == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    let hdr = match guest_read_vec(p_va, 16u64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let version = slice_rd_u32(hdr.view_of(), 0u64)
+    let flags = slice_rd_u32(hdr.view_of(), 4u64)
+    let value = slice_rd_u64(hdr.view_of(), 8u64)
+    if version != 0u32 || value == 0u64 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if flags == 1u32 {
+        match read_guest_wide_units(value, 32768u64) {
+            .Ok(_) => return .Ok(())
+            .Err(e) => return .Err(e)
+        }
+    }
+    if flags == 2u32 {
+        let tail = match guest_read_vec(p_va + 16u64, 16u64) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let res_id = slice_rd_u32(tail.view_of(), 0u64)
+        let count = slice_rd_u32(tail.view_of(), 4u64).to_u64()
+        let strings_va = slice_rd_u64(tail.view_of(), 8u64)
+        if count > 99u64 || (count != 0u64 && strings_va == 0u64) {
+            return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        if !Kernel32DHost.module_exists(value) {
+            return .Err(win32_abi_core.ERROR_MOD_NOT_FOUND)
+        }
+        let .Some(text) = Kernel32DHost.load_string_w(value, res_id) else {
+            return .Err(win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND)
+        }
+        if text.len() == 0u64 {
+            return .Err(win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND)
+        }
+        for i in 0u64..count {
+            let item_va = match guest_rd_u64(strings_va + i * 8u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if read_guest_wide_units(item_va, 32768u64) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+}
+
+priv fn op_power_create_request(
+    mut st: Kernel32DState,
+    ctx_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if validate_power_reason(ctx_va) is .Err(e) {
+        return fail_invalid_handle(e)
+    }
+    let obj_id = st.next_power_obj_id
+    st.next_power_obj_id = wrap_add_u32(obj_id, 1u32)
+    let h = alloc_power_handle(mut st)
+    st.power_objs.insert(obj_id, PowerRequestObj {
+        refcount: 1u32
+        c0: 0u32
+        c1: 0u32
+        c2: 0u32
+        c3: 0u32
+    })
+    st.power_handles.insert(h, obj_id)
+    h
+}
+
+priv fn op_power_change_request(
+    mut st: Kernel32DState,
+    h: u64,
+    kind: u32,
+    is_set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj_id) = st.power_handles.lookup(h) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let .Some(obj) = st.power_objs.remove(obj_id) else {
+        return fail_bool(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    let cur = match kind {
+        0u32 => obj.c0
+        1u32 => obj.c1
+        2u32 => obj.c2
+        3u32 => obj.c3
+        _ => {
+            st.power_objs.insert(obj_id, move obj)
+            return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+    }
+    let next = if is_set {
+        if cur == std.u32.MAX {
+            st.power_objs.insert(obj_id, move obj)
+            return fail_bool(ERROR_ARITHMETIC_OVERFLOW)
+        }
+        cur + 1u32
+    } else {
+        if cur == 0u32 {
+            st.power_objs.insert(obj_id, move obj)
+            return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        cur - 1u32
+    }
+    match kind {
+        0u32 => {
+            obj.c0 = next
+            st.power_totals.t0 = if is_set { st.power_totals.t0 + 1u64 } else { st.power_totals.t0 - 1u64 }
+        }
+        1u32 => {
+            obj.c1 = next
+            st.power_totals.t1 = if is_set { st.power_totals.t1 + 1u64 } else { st.power_totals.t1 - 1u64 }
+        }
+        2u32 => {
+            obj.c2 = next
+            st.power_totals.t2 = if is_set { st.power_totals.t2 + 1u64 } else { st.power_totals.t2 - 1u64 }
+        }
+        _ => {
+            obj.c3 = next
+            st.power_totals.t3 = if is_set { st.power_totals.t3 + 1u64 } else { st.power_totals.t3 - 1u64 }
+        }
+    }
+    st.power_objs.insert(obj_id, move obj)
+    win32_abi_core.TRUE
+}
+
+priv fn check_power_device(h: u64) -> Result<(), u32> needs { Kernel32DHost } {
+    match Kernel32DHost.handle_device_kind(h) {
+        .DeviceOrConsole => .Ok(())
+        .RegularFile => .Err(win32_abi_core.ERROR_INVALID_FUNCTION)
+        .Invalid => .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn op_get_device_power_state(
+    h: u64,
+    on_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if check_power_device(h) is .Err(e) { return fail_bool(e) }
+    match guest_wr_u32(on_va, 1u32) {
+        .Ok(_) => win32_abi_core.TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn op_request_or_cancel_device_wakeup(
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    match check_power_device(h) {
+        .Ok(_) => fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn op_request_wakeup_latency(latency: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if latency > 1u32 {
+        fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
+    } else {
+        fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn op_set_system_power_state(
+    _suspend: i32,
+    _force: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    // Matches `powrprof::SetSuspendState`: requires SeShutdownPrivilege (LUID 19), then ERROR_NOT_SUPPORTED.
+    match Kernel32DHost.has_privilege(19u32) {
+        .Ok(true) => fail_bool(win32_abi_core.ERROR_NOT_SUPPORTED)
+        .Ok(false) => fail_bool(win32_abi_core.ERROR_PRIVILEGE_NOT_HELD)
+        .Err(e) => fail_bool(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Debug object adapters (process/debug.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_wide_debug_message(state: [u8]) -> bool {
+    if state.len() < 52u64 { return false }
+    slice_rd_u32(state, 0u64) == 6u32
+        && slice_rd_u32(state, 24u64) == 0x4001_000Au32
+        && slice_rd_u32(state, 48u64) >= 2u32
+}
+
+priv fn op_wait_for_debug_event(
+    event_va: u64,
+    ms: u32,
+    unicode: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let infinite = ms == std.u32.MAX
+    for _iter in 0u64..1024u64 {
+        let res = Kernel32DHost.nt_dbg_wait_state_change(ms, infinite)
+        if res.status == win32_abi_core.STATUS_SUCCESS {
+            if !unicode && is_wide_debug_message(res.state_bytes.view_of()) {
+                let pid = if res.state_bytes.len() >= 16u64 { low_u32(slice_rd_u64(res.state_bytes.view_of(), 8u64)) } else { 0u32 }
+                let tid = if res.state_bytes.len() >= 24u64 { low_u32(slice_rd_u64(res.state_bytes.view_of(), 16u64)) } else { 0u32 }
+                let cont_st = Kernel32DHost.nt_dbg_continue(pid, tid, 0x8001_0001u32.cast_signed())
+                if cont_st < 0i32 { return check_nt_bool(cont_st) }
+            } else {
+                return check_nt_bool(Kernel32DHost.nt_dbg_convert_state_change(res.state_bytes.view_of(), event_va))
+            }
+        } else if res.status == win32_abi_core.STATUS_USER_APC {
+            // retry
+        } else if res.status == win32_abi_core.STATUS_TIMEOUT {
+            return fail_bool(ERROR_SEM_TIMEOUT)
+        } else {
+            return check_nt_bool(res.status)
+        }
+    }
+    fail_bool(ERROR_SEM_TIMEOUT)
+}
+
+// ---------------------------------------------------------------------------
+// Fail-fast termination (process/fail_fast.rs)
+// ---------------------------------------------------------------------------
+
+priv fn op_raise_fail_fast_exception(
+    mut st: Kernel32DState,
+    record_va: u64,
+    context_va: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let rip = 0u64
+    if (flags & FAIL_FAST_NO_DIALOG) == 0u32 {
+        if Kernel32DHost.guest_caller_rip() is .Some(caller_rip) {
+            rip = caller_rip
+        } else if context_va != 0u64 {
+            if checked_add64(context_va, win32_abi_core.CTX_OFF_RIP) is .Some(rip_va) {
+                rip = match guest_rd_u64(rip_va) {
+                    .Ok(v) => v
+                    .Err(_) => 0u64
+                }
+            }
+        }
+    }
+    let code = STATUS_FAIL_FAST_EXCEPTION
+    if (flags & FAIL_FAST_NO_DIALOG) == 0u32 && record_va != 0u64 {
+        if guest_rd_u32(record_va) is .Ok(c) {
+            code = c
+            if (flags & FAIL_FAST_GENERATE_ADDRESS) != 0u32 && rip != 0u64 {
+                if checked_add64(record_va, win32_abi_core.EXREC_OFF_ADDRESS) is .Some(addr_va) {
+                    let _ = guest_wr_u64(addr_va, rip)
+                }
+            }
+        }
+    }
+    record_exit(mut st, .FailFast(code))
+}
+
+// ---------------------------------------------------------------------------
+// Process creation adapters & Toolhelp memory read (process/start.rs)
+// ---------------------------------------------------------------------------
+
+priv fn check_process_creation(
+    token: u64,
+    new_token_va: u64,
+    startup_va: u64,
+    info_va: u64,
+    flags: u32,
+) -> Result<(), u32> needs { Kernel32DHost } {
+    if startup_va == 0u64 || info_va == 0u64 {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    if token != 0u64 {
+        let kind = match Kernel32DHost.get_token_dword(token, 8u32) {
+            .Ok(k) => k
+            .Err(e) => return .Err(e)
+        }
+        if kind != 1u32 {
+            return .Err(ERROR_BAD_TOKEN_TYPE)
+        }
+        return .Err(win32_abi_core.ERROR_PRIVILEGE_NOT_HELD)
+    }
+    if new_token_va != 0u64 {
+        return .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    let required = if (flags & 0x80000u32) == 0u32 { 104u64 } else { 112u64 }
+    if !guest_accessible(startup_va, required, false) || !guest_accessible(info_va, 24u64, true) {
+        return .Err(win32_abi_core.ERROR_NOACCESS)
+    }
+    .Ok(())
+}
+
+priv fn op_create_process_internal(
+    a: Win64Args,
+    unicode: bool,
+    has_new_token: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let token = a.rcx
+    let app = a.rdx
+    let cmd = a.r8
+    let pa = a.r9
+    let ta = win64_arg(a, 4u64)
+    let inherit = low_i32(win64_arg(a, 5u64))
+    let flags = low_u32(win64_arg(a, 6u64))
+    let env = win64_arg(a, 7u64)
+    let cwd = win64_arg(a, 8u64)
+    let startup = win64_arg(a, 9u64)
+    let info = win64_arg(a, 10u64)
+    let new_token = if has_new_token { win64_arg(a, 11u64) } else { 0u64 }
+    if check_process_creation(token, new_token, startup, info, flags) is .Err(e) {
+        return fail_bool(e)
+    }
+    if unicode {
+        Kernel32DHost.create_process_w(app, cmd, pa, ta, inherit, flags, env, cwd, startup, info)
+    } else {
+        Kernel32DHost.create_process_a(app, cmd, pa, ta, inherit, flags, env, cwd, startup, info)
+    }
+}
+
+priv fn op_fatal_exit(mut st: Kernel32DState, code: i32) needs { Kernel32DHost } {
+    record_exit(mut st, .ExitProcess(code.cast_unsigned()))
+}
+
+priv fn op_register_wait_for_input_idle(
+    mut st: Kernel32DState,
+    callback: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if callback == 0u64 || valid_guest_callback(callback) {
+        st.wait_input_idle_cb = callback
+    } else {
+        set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn legacy_start_process(
+    mut st: Kernel32DState,
+    app_bytes: Option<Vec<u8>>,
+    cmd_bytes: Vec<u8>,
+    env: u64,
+    show: Option<u16>,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let app_len = match app_bytes {
+        .Some(v) => v.len() + 1u64
+        .None => 0u64
+    }
+    let cmd_len = cmd_bytes.len() + 1u64
+    // Scratch layout: startup[104] + info[24] + app_z + cmd_z
+    let scratch = alloc_scratch(mut st, 128u64 + app_len + cmd_len)
+    if scratch == 0u64 { return 11u32 }
+    let si_va = scratch
+    let pi_va = scratch + 104u64
+    let startup = Vec.zeroed_u8(104u64)
+    write_u32_le_at(mut startup, 0u64, 104u32)
+    if show is .Some(mode) {
+        write_u32_le_at(mut startup, 60u64, 1u32)
+        write_u16_le_at(mut startup, 64u64, mode)
+    }
+    let _ = (try port_guest_mem.write_from(si_va, startup.view_of())).ok()
+    let app_va = 0u64
+    if app_bytes is .Some(ab) {
+        app_va = scratch + 128u64
+        if ab.len() > 0u64 {
+            let _ = (try port_guest_mem.write_from(app_va, ab.view_of())).ok()
+        }
+    }
+    let cmd_va = scratch + 128u64 + app_len
+    if cmd_bytes.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(cmd_va, cmd_bytes.view_of())).ok()
+    }
+    set_last_err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    let ok = Kernel32DHost.create_process_a(app_va, cmd_va, 0u64, 0u64, 0i32, 0u32, env, 0u64, si_va, pi_va)
+    if ok == win32_abi_core.FALSE {
+        free_scratch(mut st, scratch)
+        let error = get_last_err()
+        return if error >= 32u32 { 11u32 } else { error }
+    }
+    let child = port_guest_mem.GuestMemSys.rd_u64(pi_va)
+    let thread = port_guest_mem.GuestMemSys.rd_u64(pi_va + 8u64)
+    free_scratch(mut st, scratch)
+    let cb = st.wait_input_idle_cb
+    if valid_guest_callback(cb) {
+        let _ = Kernel32DHost.call_guest3(cb, child, 30_000u64, 0u64)
+    }
+    let _ = Kernel32DHost.close_host_handle(thread)
+    let _ = Kernel32DHost.close_host_handle(child)
+    33u32
+}
+
+priv fn op_win_exec(
+    mut st: Kernel32DState,
+    cmd_va: u64,
+    show: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let cmd = match read_guest_ansi_bytes(cmd_va, 32768u64) {
+        .Ok(b) => move b
+        .Err(_) => return 11u32
+    }
+    if cmd.len() == 0u64 { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    legacy_start_process(mut st, .None, cmd, 0u64, .Some(low_u16(show.to_u64())))
+}
+
+priv fn op_load_module(
+    mut st: Kernel32DState,
+    name_va: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if name_va == 0u64 { return win32_abi_core.ERROR_FILE_NOT_FOUND }
+    let name = match read_guest_ansi_lossy(name_va, 32768u64) {
+        .Ok(s) => move s
+        .Err(_) => return 11u32
+    }
+    let resolved = match Kernel32DHost.search_path_a(name, .Some(".exe")) {
+        .Ok(p) => move p
+        .Err(_) => match Kernel32DHost.search_path_a(name, .None) {
+            .Ok(p) => move p
+            .Err(e) => return e
+        }
+    }
+    if resolved.len() >= 260u64 { return 11u32 }
+    if params_va == 0u64 { return 11u32 }
+    let .Ok(block) = guest_read_vec(params_va, 28u64) else { return 11u32 }
+    let sl = block.view_of()
+    if slice_rd_u32(sl, 24u64) != 0u32 { return 11u32 }
+    let env = slice_rd_u64(sl, 0u64)
+    let args_va = slice_rd_u64(sl, 8u64)
+    let show_va = slice_rd_u64(sl, 16u64)
+    let mode: Option<u16> = if show_va == 0u64 {
+        .None
+    } else {
+        let .Ok(raw_show) = guest_read_vec(show_va, 4u64) else { return 11u32 }
+        .Some(slice_rd_u16(raw_show.view_of(), 2u64))
+    }
+    if args_va == 0u64 { return 11u32 }
+    let .Ok(arg_len) = guest_rd_u8(args_va) else { return 11u32 }
+    let tail = match guest_read_vec(args_va + 1u64, arg_len.to_u64()) {
+        .Ok(b) => move b
+        .Err(_) => return 11u32
+    }
+    let app_raw = std.bytes.of_str(resolved)
+    let cmd: Vec<u8> = Vec.with_capacity(app_raw.len() + 1u64 + tail.len())
+    for i in 0u64..app_raw.len() { cmd.push(app_raw[i]) }
+    cmd.push(32u8)
+    for i in 0u64..tail.len() { cmd.push(tail[i]) }
+    legacy_start_process(mut st, .Some(move app_raw), cmd, env, mode)
+}
+
+priv fn op_toolhelp32_read_process_memory(
+    pid: u32,
+    base_va: u64,
+    buf_va: u64,
+    size: u64,
+    bytes_read_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let process = if pid == 0u32 {
+        win32_abi_core.CURRENT_PROCESS_HANDLE
+    } else {
+        match Kernel32DHost.open_process(0x10u32, false, pid) {
+            .Ok(h) => h
+            .Err(e) => return fail_bool(e)
+        }
+    }
+    if process == 0u64 { return win32_abi_core.FALSE }
+    let result = if (bytes_read_va != 0u64 && !guest_accessible(bytes_read_va, 8u64, true))
+        || (size != 0u64 && !guest_accessible(buf_va, size, true))
+    {
+        fail_bool(win32_abi_core.ERROR_NOACCESS)
+    } else {
+        set_last_err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+        Kernel32DHost.read_process_memory(process, base_va, buf_va, size, bytes_read_va)
+    }
+    if pid != 0u32 {
+        let last = get_last_err()
+        let _ = Kernel32DHost.close_host_handle(process)
+        set_last_err(last)
+    }
+    result
+}

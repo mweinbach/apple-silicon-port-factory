@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{cache132,extra_local,process,
+// psapi,threads}.rs, process/*.rs, psapi/*.rs, threads/*.rs, and
+// file/{dos,identity,names}.rs (Wine 12.0-rc2 dlls/kernel32 and dlls/kernelbase,
+// Copyright 1993-2019 Alexandre Julliard and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests (part 1/2) and shared `MockK32DHost` for `win32_kernel32_d`:
+/// catalog integrity (`223` `.FnPtr`, `0` `.DataPtr`, `0` `.Forward`, `0`
+/// ordinals), `DllRegistry` preservation & stub upgrade, idempotent `.destroy()`,
+/// fail-closed `.Unavailable`, unaligned (`+1`) guest memory access, atoms,
+/// AppModel/AppPolicy, AppCompat `cache132`, DOS devices/mount points, and
+/// `files_misc`.
+namespace win32_kernel32_d
+
+priv const T_BUF_LEN: u64 = 65536u64
+priv const T_SELF_PROC: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+priv const T_SELF_THR: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+priv const T_CHILD_PROC: u64 = 0x220u64
+priv const T_TOKEN_DESKTOP: u64 = 0x300u64
+priv const T_TOKEN_APPCONTAINER: u64 = 0x304u64
+priv const T_CB_PAGEFILE: u64 = 0x0000_0001_0002_0000u64
+priv const T_CB_UMS: u64 = 0x0000_0001_0002_0100u64
+priv const T_CB_RECOVERY: u64 = 0x0000_0001_0002_0200u64
+priv const T_CB_THREAD: u64 = 0x0000_0001_0002_0300u64
+priv const T_CB_APC: u64 = 0x0000_0001_0002_0400u64
+priv const T_DRV_BASE: u64 = 0x0000_0001_4000_0000u64
+priv const T_HEAP_HAND: u64 = 0x0000_0000_00A0_0000u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, T_BUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, T_BUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, T_BUF_LEN)).is_ok()
+}
+
+priv fn t_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+}
+
+priv fn t_astr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_rwstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    for i in 0u64..1024u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    u16_units_to_str_lossy(units.view_of())
+}
+
+priv fn t_rastr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..1024u64 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        out.push_byte(b)
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    (try std.text.from_utf8(v)).ok() ?? ""
+}
+
+priv fn ta0() -> Win64Args { Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn ta1(a0: u64) -> Win64Args { Win64Args.from_host_call(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn ta2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, 0u64, 0u64, 0u64) }
+priv fn ta3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, 0u64, 0u64) }
+priv fn ta4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_host_call(a0, a1, a2, a3, 0u64) }
+
+priv fn tas(rsp: u64, a0: u64, a1: u64, a2: u64, a3: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(a0, a1, a2, a3, rsp)
+}
+
+priv fn tc_unavail(mut st: Kernel32DState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut st, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn tc(mut st: Kernel32DState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_token_with_host(mut st, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn tc_out(mut st: Kernel32DState, name: str, a: Win64Args) -> DispatchOutcome needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return .Return64(0u64)
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return .Return64(0u64)
+    }
+    let .Some(o) = dispatch_va_outcome_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, tok, a) else {
+        assert false
+        return .Return64(0u64)
+    }
+    o
+}
+
+priv fn t_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn t_make_pe(machine: u16, chars: u16, magic: u16, size_of_image: u32, is_dll: bool) -> Vec<u8> {
+    let b = Vec.zeroed_u8(512u64)
+    b[0u64] = 0x4Du8
+    b[1u64] = 0x5Au8
+    write_u32_le_at(mut b, 0x3Cu64, 0x80u32)
+    b[0x80u64] = 0x50u8
+    b[0x81u64] = 0x45u8
+    write_u16_le_at(mut b, 0x84u64, machine)
+    write_u16_le_at(mut b, 0x86u64, 1u16)
+    write_u16_le_at(mut b, 0x94u64, 0xF0u16)
+    let c = if is_dll { chars | 0x2000u16 } else { chars }
+    write_u16_le_at(mut b, 0x96u64, c)
+    write_u16_le_at(mut b, 0x98u64, magic)
+    write_u32_le_at(mut b, 0xB8u64, 0x1000u32) // SectionAlignment
+    write_u32_le_at(mut b, 0xD0u64, size_of_image)
+    move b
+}
+
+@derive(Default)
+priv struct MockK32State {
+    buf_va: u64 = 0u64
+    bump_ptr: u64 = 0u64
+    bump_end: u64 = 0u64
+    heap_frees: u32 = 0u32
+    sha_enabled: bool = true
+    error_mode: u32 = 0u32
+    thread_error_mode: u32 = 0x30u32
+    copy_calls: u32 = 0u32
+    hard_links: u32 = 0u32
+    sym_links: u32 = 0u32
+    env_set_count: u32 = 0u32
+    env_foo: str = "BAR"
+    search_safe_seen: bool = false
+    beep_calls: u32 = 0u32
+    apc_calls: u32 = 0u32
+    spawn_calls: u32 = 0u32
+    last_spawn_flags: u32 = 0u32
+    create_proc_w_calls: u32 = 0u32
+    create_proc_a_calls: u32 = 0u32
+    pagefile_cb_calls: u32 = 0u32
+    ums_cb_calls: u32 = 0u32
+    rec_cb_calls: u32 = 0u32
+    ideal_proc_hooks: u32 = 0u32
+    fs_redir_enabled: bool = true
+    ws_extra_page: bool = false
+    pagefile_name_va: u64 = 0u64
+    next_tls: u32 = 5u32
+    next_event: u64 = 0x900u64
+    shim_blob: Vec<u8> = []
+    shim_entries_count: u32 = 0u32
+    sdb_excluded: bool = false
+    reg_writes: u32 = 0u32
+    mount_events: u32 = 0u32
+    has_priv: bool = false
+    file_size: u64 = 0x0000_0001_0000_002Au64
+    dbg_calls: u32 = 0u32
+    dbg_wide_once: bool = false
+    dbg_event_written: u32 = 0u32
+    wer_override_flags: bool = false
+    exit_code: u32 = 0u32
+    exit_kind: u32 = 0u32
+    sync_opens: u32 = 0u32
+    timer_sets: u32 = 0u32
+    closed_handles: u32 = 0u32
+    cookie_key: u64 = 0x1122_3344_5566_7788u64
+}
+
+priv fn t_rel_mock(move m: std.sync.Shared<std.sync.Mutex<MockK32State>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockK32DHost(move ms: std.sync.Shared<std.sync.Mutex<MockK32State>>): Kernel32DHost needs { port_guest_mem.GuestMemSys } {
+    defer t_rel_mock(move ms)
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        .Some(span_plausible(addr, len))
+    }
+    fn read_process_memory(process: u64, base_va: u64, buf_va: u64, size: u64, read_va: u64) -> i32 {
+        if process != 0x700u64 { return win32_abi_core.FALSE }
+        for i in 0u64..size {
+            let b = port_guest_mem.GuestMemSys.rd_u8(base_va + i)
+            port_guest_mem.GuestMemSys.wr_u8(buf_va + i, b)
+        }
+        if read_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(read_va, size) }
+        win32_abi_core.TRUE
+    }
+    fn read_current_image_slice(_base_va: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if offset == 0u64 && len == 64u64 {
+            let b = Vec.zeroed_u8(64u64)
+            b[0u64] = 0x4Du8
+            b[1u64] = 0x5Au8
+            write_u32_le_at(mut b, 0x3Cu64, 0x80u32)
+            return .Some(move b)
+        }
+        if offset == 0x80u64 {
+            let b = Vec.zeroed_u8(len)
+            b[0u64] = 0x50u8
+            b[1u64] = 0x45u8
+            write_u16_le_at(mut b, 4u64, 0x8664u16)
+            write_u16_le_at(mut b, 0x14u64, 0xF0u16)
+            write_u16_le_at(mut b, 0x18u64, 0x20Bu16)
+            write_u16_le_at(mut b, 0x18u64 + 48u64, 10u16) // MajorSubsystemVersion
+            write_u16_le_at(mut b, 0x18u64 + 50u64, 0u16)  // MinorSubsystemVersion
+            return .Some(move b)
+        }
+        .None
+    }
+    fn process_heap_alloc(size: u64, zero: bool) -> u64 {
+        let p = std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.bump_ptr == 0u64 || s.bump_ptr + size > s.bump_end { return 0u64 }
+            let out = s.bump_ptr
+            s.bump_ptr += (size + 7u64) & (7u64 ^ std.u64.MAX)
+            out
+        }
+        if p != 0u64 && zero { port_guest_mem.GuestMemSys.zero(p, size) }
+        p
+    }
+    fn process_heap_free(_ptr: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.heap_frees += 1u32 }
+    }
+    fn sha256(data: [u8]) -> Option<Vec<u8>> {
+        let on = std.sync.Shared.with_mutex(ms) { mut s => s.sha_enabled }
+        if !on { return .None }
+        let out = Vec.zeroed_u8(32u64)
+        // UTF-16LE("publisher") -> 052692dfe5e44492
+        if data.len() == 18u64 && data[0u64] == 112u8 && data[2u64] == 117u8 {
+            out[0u64] = 0x05u8
+            out[1u64] = 0x26u8
+            out[2u64] = 0x92u8
+            out[3u64] = 0xDFu8
+            out[4u64] = 0xE5u8
+            out[5u64] = 0xE4u8
+            out[6u64] = 0x44u8
+            out[7u64] = 0x92u8
+            return .Some(move out)
+        }
+        // UTF-16LE("CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US") -> 471d3f2c6d42d7c7
+        if data.len() == 160u64 && data[0u64] == 67u8 && data[2u64] == 78u8 {
+            out[0u64] = 0x47u8
+            out[1u64] = 0x1Du8
+            out[2u64] = 0x3Fu8
+            out[3u64] = 0x2Cu8
+            out[4u64] = 0x6Du8
+            out[5u64] = 0x42u8
+            out[6u64] = 0xD7u8
+            out[7u64] = 0xC7u8
+            return .Some(move out)
+        }
+        .Some(move out)
+    }
+    fn now_filetime() -> u64 { 0x01DB_0000_0000_0000u64 }
+    fn monotonic_ns() -> u64 { 1_000_000u64 }
+    fn physical_memory_bytes() -> u64 { 16u64 * 1024u64 * 1024u64 * 1024u64 }
+    fn valid_callback(addr: u64) -> Option<bool> {
+        .Some(addr == T_CB_PAGEFILE || addr == T_CB_UMS || addr == T_CB_RECOVERY || addr == T_CB_THREAD || addr == T_CB_APC)
+    }
+    fn call_guest3(fp: u64, _a0: u64, _a1: u64, _a2: u64) -> Option<u64> {
+        if fp == T_CB_PAGEFILE {
+            std.sync.Shared.with_mutex(ms) { mut s => s.pagefile_cb_calls += 1u32 }
+            return .Some(1u64)
+        }
+        if fp == T_CB_UMS {
+            std.sync.Shared.with_mutex(ms) { mut s => s.ums_cb_calls += 1u32 }
+            return .Some(0u64)
+        }
+        if fp == T_CB_RECOVERY {
+            std.sync.Shared.with_mutex(ms) { mut s => s.rec_cb_calls += 1u32 }
+            return .Some(0u64)
+        }
+        if fp == T_CB_THREAD { return .Some(77u64) }
+        .None
+    }
+    fn guest_caller_rip() -> Option<u64> { .Some(0x0000_0001_4000_1234u64) }
+    fn current_pid() -> u32 { 4242u32 }
+    fn current_tid() -> u32 { 101u32 }
+    fn num_cpus() -> u32 { 8u32 }
+    fn is_self_process(handle: u64) -> bool { handle == T_SELF_PROC }
+    fn is_child_process(handle: u64) -> bool { handle == T_CHILD_PROC }
+    fn classify_process_handle(handle: u64) -> ProcessHandleKind {
+        if handle == T_SELF_PROC { return .SelfProcess }
+        if handle == T_CHILD_PROC { return .ChildProcess(5151u32) }
+        .Invalid
+    }
+    fn child_process_image(handle: u64) -> Option<str> {
+        if handle == T_CHILD_PROC { .Some("C:\\Child\\worker.exe") } else { .None }
+    }
+    fn find_child_pid_exists(pid: u32) -> bool { pid == 5151u32 }
+    fn guest_process_ids() -> Option<Vec<u32>> {
+        let v: Vec<u32> = [4242u32, 5151u32]
+        .Some(move v)
+    }
+    fn live_thread_ids() -> Option<Vec<u32>> {
+        let v: Vec<u32> = [101u32, 102u32]
+        .Some(move v)
+    }
+    fn live_handle_count() -> Option<u32> { .Some(17u32) }
+    fn process_exe_path() -> Option<str> { .Some("C:\\App\\game.exe") }
+    fn main_image_info() -> Option<MainImageInfo> {
+        .Some(MainImageInfo { base_va: T_DRV_BASE, image_size: 0x20000u32 })
+    }
+    fn process_priority_class() -> u32 { 0x20u32 }
+    fn process_affinity_mask() -> u64 { 0xFFu64 }
+    fn open_process(_access: u32, _inherit: bool, pid: u32) -> HandleResult {
+        if pid == 4242u32 { .Ok(0x700u64) } else { .Err(win32_abi_core.ERROR_ACCESS_DENIED) }
+    }
+    fn close_host_handle(_handle: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.closed_handles += 1u32 }
+        true
+    }
+    fn alloc_opaque_handle(_kind: u32) -> Option<u64> { .None }
+    fn handle_device_kind(handle: u64) -> HandleDeviceKind {
+        if handle == 0x400u64 { return .DeviceOrConsole }
+        if handle == 0x404u64 { return .RegularFile }
+        .Invalid
+    }
+    fn are_file_apis_ansi() -> bool { true }
+    fn get_error_mode() -> u32 { std.sync.Shared.with_mutex(ms) { mut s => s.error_mode } }
+    fn encode_pointer(ptr: u64) -> Option<u64> {
+        let k = std.sync.Shared.with_mutex(ms) { mut s => s.cookie_key }
+        .Some(ptr ^ k)
+    }
+    fn decode_pointer(ptr: u64) -> Option<u64> {
+        let k = std.sync.Shared.with_mutex(ms) { mut s => s.cookie_key }
+        .Some(ptr ^ k)
+    }
+    fn exit_process(code: u32) { std.sync.Shared.with_mutex(ms) { mut s => { s.exit_kind = 1u32; s.exit_code = code } } }
+    fn fail_fast_exit(code: u32) { std.sync.Shared.with_mutex(ms) { mut s => { s.exit_kind = 2u32; s.exit_code = code } } }
+    fn exit_thread(code: u32) { std.sync.Shared.with_mutex(ms) { mut s => { s.exit_kind = 3u32; s.exit_code = code } } }
+    fn env_get(name: str) -> Option<str> {
+        if eq_ascii_ci(name, "FOO") { return .Some(std.sync.Shared.with_mutex(ms) { mut s => s.env_foo.clone() }) }
+        if eq_ascii_ci(name, "SystemDrive") { return .Some("C:") }
+        .None
+    }
+    fn set_current_env(vars: Vec<EnvPair>) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.env_set_count = vars.len().to_u32() }
+        .Ok(())
+    }
+    fn expand_env_w(_src_va: u64, _src_units: u64, _dst_va: u64, _dst_units: u64) -> Option<Result<u32, u32>> { .None }
+    fn nt_query_info_process(_process: u64, class: u32, _expected_len: u32) -> NtQueryResult {
+        if class == 4u32 { return NtQueryResult { status: 0i32, data: Vec.zeroed_u8(32u64), returned_len: 32u32 } }
+        if class == 3u32 { return NtQueryResult { status: 0i32, data: Vec.zeroed_u8(96u64), returned_len: 96u32 } }
+        if class == 0x22u32 { return NtQueryResult { status: 0i32, data: Vec.zeroed_u8(4u64), returned_len: 4u32 } }
+        if class == 0x1Au32 { return NtQueryResult { status: 0i32, data: Vec.zeroed_u8(8u64), returned_len: 8u32 } }
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_system_info(class: u32, _initial_size: u32) -> NtQueryResult {
+        if class == 0u32 {
+            let b = Vec.zeroed_u8(64u64)
+            write_u32_le_at(mut b, 8u64, 4096u32)
+            write_u32_le_at(mut b, 12u64, 1000u32)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 64u32 }
+        }
+        if class == 2u32 {
+            let b = Vec.zeroed_u8(312u64)
+            write_u32_le_at(mut b, 44u64, 250u32)
+            write_u32_le_at(mut b, 48u64, 300u32)
+            write_u32_le_at(mut b, 52u64, 800u32)
+            write_u32_le_at(mut b, 56u64, 400u32)
+            write_u32_le_at(mut b, 112u64, 10u32)
+            write_u32_le_at(mut b, 116u64, 5u32)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 312u32 }
+        }
+        if class == 5u32 {
+            let b = Vec.zeroed_u8(128u64)
+            write_u32_le_at(mut b, 4u64, 3u32)
+            write_u32_le_at(mut b, 96u64, 17u32)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 128u32 }
+        }
+        if class == 11u32 {
+            let b = Vec.zeroed_u8(8u64 + 296u64)
+            write_u32_le_at(mut b, 0u64, 1u32)
+            write_u64_le_at(mut b, 8u64 + 16u64, T_DRV_BASE)
+            let p = std.bytes.of_str("\\SystemRoot\\system32\\ntoskrnl.exe")
+            write_u16_le_at(mut b, 8u64 + 38u64, 21u16)
+            for i in 0u64..p.len() { b[8u64 + 40u64 + i] = p[i] }
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 304u32 }
+        }
+        if class == 18u32 {
+            let nva = std.sync.Shared.with_mutex(ms) { mut s => s.pagefile_name_va }
+            if nva == 0u64 { return NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 } }
+            let raw = win32_rt_base.utf8_to_utf16le_z("C:\\pgfile.sys")
+            let b = Vec.zeroed_u8(32u64 + raw.len())
+            write_u32_le_at(mut b, 4u64, 200u32)
+            write_u32_le_at(mut b, 8u64, 50u32)
+            write_u32_le_at(mut b, 12u64, 80u32)
+            write_u16_le_at(mut b, 16u64, (raw.len() - 2u64).to_u16())
+            write_u16_le_at(mut b, 18u64, raw.len().to_u16())
+            write_u64_le_at(mut b, 24u64, 32u64)
+            copy_into_vec(mut b, 32u64, raw.view_of(), 0u64, raw.len())
+            let rlen = b.len().to_u32()
+            return NtQueryResult { status: 0i32, data: move b, returned_len: rlen, base_va: 0u64 }
+        }
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_info_thread(thread: u64, class: u32, _in_data: [u8], _out_len: u32) -> NtQueryResult {
+        if thread != T_SELF_THR { return NtQueryResult { status: win32_abi_core.STATUS_INVALID_HANDLE, data: [], returned_len: 0u32 } }
+        if class == 16u32 {
+            let b = Vec.zeroed_u8(4u64)
+            write_u32_le_at(mut b, 0u64, 1u32)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 4u32 }
+        }
+        if class == 0u32 {
+            let b = Vec.zeroed_u8(48u64)
+            write_u64_le_at(mut b, 16u64, 4242u64)
+            write_u64_le_at(mut b, 24u64, 101u64)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 48u32 }
+        }
+        if class == 6u32 {
+            let b = Vec.zeroed_u8(12u64)
+            write_u16_le_at(mut b, 4u64, 0xFFFFu16)
+            return NtQueryResult { status: 0i32, data: move b, returned_len: 12u32 }
+        }
+        NtQueryResult { status: win32_abi_core.STATUS_NOT_IMPLEMENTED, data: [], returned_len: 0u32 }
+    }
+    fn nt_query_virtual_memory(_process: u64, class: u32, _info_va: u64, _len: u64) -> i32 {
+        if class == 1u32 { win32_abi_core.STATUS_NOT_IMPLEMENTED } else { 0i32 }
+    }
+    fn nt_get_thread_error_mode() -> u32 { std.sync.Shared.with_mutex(ms) { mut s => s.thread_error_mode } }
+    fn nt_set_debug_kill_on_exit(_kill: u32) -> i32 { 0i32 }
+    fn nt_dbg_issue_remote_breakin(_process: u64) -> i32 { 0i32 }
+    fn nt_dbg_continue(_pid: u32, _tid: u32, _status: i32) -> i32 { 0i32 }
+    fn nt_dbg_wait_state_change(_timeout_ms: u32, _infinite: bool) -> DebugWaitResult {
+        let wide = std.sync.Shared.with_mutex(ms) { mut s =>
+            s.dbg_calls += 1u32
+            let w = s.dbg_wide_once
+            s.dbg_wide_once = false
+            w
+        }
+        let b = Vec.zeroed_u8(184u64)
+        if wide {
+            write_u32_le_at(mut b, 0u64, 6u32)
+            write_u32_le_at(mut b, 24u64, 0x4001_000Au32) // DBG_PRINTEXCEPTION_WIDE_C
+            write_u32_le_at(mut b, 48u64, 2u32)
+        } else {
+            write_u32_le_at(mut b, 0u64, 6u32)
+        }
+        DebugWaitResult { status: 0i32, state_bytes: move b }
+    }
+    fn nt_dbg_convert_state_change(_state_bytes: [u8], event_va: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u32(event_va, 1u32)
+        std.sync.Shared.with_mutex(ms) { mut s => s.dbg_event_written += 1u32 }
+        0i32
+    }
+    fn resolve_thread_tid(handle: u64) -> Result<u32, u32> {
+        if handle == T_SELF_THR { .Ok(101u32) } else { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    }
+    fn is_thread_handle(handle: u64) -> bool { handle == T_SELF_THR }
+    fn get_thread_description(handle: u64) -> Result<str, u32> {
+        if handle == T_SELF_THR { .Ok("worker") } else { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    }
+    fn nt_set_context_thread(handle: u64, _ctx_va: u64) -> i32 {
+        if handle == T_SELF_THR { 0i32 } else { win32_abi_core.STATUS_INVALID_HANDLE }
+    }
+    fn rtl_wow64_get_thread_context(_handle: u64, _ctx_va: u64) -> i32 { 0i32 }
+    fn rtl_wow64_set_thread_context(_handle: u64, _ctx_va: u64) -> i32 { 0i32 }
+    fn rtl_wow64_enable_fs_redirection(enable: u8) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.fs_redir_enabled = enable != 0u8 }
+        0i32
+    }
+    fn rtl_wow64_enable_fs_redirection_ex(_disable: u32, prev_va: u64) -> i32 {
+        if prev_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(prev_va, 0x1234u64) }
+        0i32
+    }
+    fn rtl_wow64_get_process_machines(handle: u64) -> Result<(u16, u16), i32> {
+        if handle == T_SELF_PROC { .Ok((0u16, 0x8664u16)) } else { .Err(win32_abi_core.STATUS_INVALID_HANDLE) }
+    }
+    fn get_machine_type_attributes(_machine: u16) -> Result<u32, i32> { .Ok(1u32) }
+    fn on_thread_ideal_processor(_tid: u32, _processor: u8) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.ideal_proc_hooks += 1u32 }
+    }
+    fn spawn_thread(_sec_inherit: bool, _stack: u64, _start_va: u64, _param_va: u64, flags: u32) -> SpawnThreadResult {
+        std.sync.Shared.with_mutex(ms) { mut s => { s.spawn_calls += 1u32; s.last_spawn_flags = flags } }
+        SpawnThreadResult { handle: 0x800u64, tid: 202u32, error: 0u32 }
+    }
+    fn queue_user_apc(_fn_va: u64, thread: u64, _data: u64) -> Result<(), u32> {
+        if thread != T_SELF_THR { return .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(ms) { mut s => s.apc_calls += 1u32 }
+        .Ok(())
+    }
+    fn tls_alloc() -> Option<u32> {
+        .Some(std.sync.Shared.with_mutex(ms) { mut s =>
+            let i = s.next_tls
+            s.next_tls += 1u32
+            i
+        })
+    }
+    fn tls_free(idx: u32) -> Result<(), u32> {
+        if idx < 64u32 { .Ok(()) } else { .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+    }
+    fn fls_get_value2(idx: u32) -> u64 { 0xCAFE_0000u64 + idx.to_u64() }
+    fn create_mutex_ex(_inherit: bool, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> { .Ok((0x810u64, 0u32)) }
+    fn create_semaphore_ex(_inherit: bool, _initial: i32, _max_count: i32, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> { .Ok((0x814u64, 0u32)) }
+    fn create_waitable_timer_ex(_inherit: bool, _name: Option<str>, _flags: u32, _access: u32) -> Result<(u64, u32), u32> { .Ok((0x818u64, 0u32)) }
+    fn open_sync_object(_kind: u32, _access: u32, _inherit: bool, _name: str) -> HandleResult {
+        std.sync.Shared.with_mutex(ms) { mut s => s.sync_opens += 1u32 }
+        .Ok(0x820u64)
+    }
+    fn set_waitable_timer(_handle: u64, _due_time: i64, _period: i32, _routine_va: u64, _arg_va: u64) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.timer_sets += 1u32 }
+        .Ok(())
+    }
+    fn create_manual_event() -> HandleResult {
+        let h = std.sync.Shared.with_mutex(ms) { mut s =>
+            let e = s.next_event
+            s.next_event += 4u64
+            e
+        }
+        .Ok(h)
+    }
+    fn is_event_live(handle: u64) -> bool { handle >= 0x900u64 }
+    fn reset_event(_handle: u64) {}
+    fn wait_single_event(_handle: u64, _timeout_ms: u32) -> WaitOutcome { .Timeout }
+    fn open_job_object(_access: u32, _inherit: bool, name: str) -> HandleResult {
+        if eq_ascii_ci(name, "MyJob") { .Ok(0x830u64) } else { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    }
+    fn is_process_in_job(_pid: u32, job: u64) -> Result<bool, u32> {
+        if job == 0x830u64 { .Ok(true) } else { .Ok(false) }
+    }
+    fn terminate_job_object(job: u64, _exit_code: u32) -> Result<bool, u32> {
+        if job == 0x830u64 { .Ok(true) } else { .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+    }
+    fn toolhelp_next_heap(snapshot: u64, first: bool) -> Result<u64, u32> {
+        if snapshot != 0x840u64 { return .Err(win32_abi_core.ERROR_INVALID_HANDLE) }
+        if first { .Ok(T_HEAP_HAND) } else { .Err(win32_abi_core.ERROR_NO_MORE_FILES) }
+    }
+    fn is_shadow_heap_on() -> bool { false }
+    fn process_heap_handle() -> u64 { T_HEAP_HAND }
+    fn heap_walk_checked(heap: u64, previous: u64) -> HeapBlockStep {
+        if heap != T_HEAP_HAND { return HeapBlockStep { status: win32_abi_core.STATUS_INVALID_HANDLE, address: 0u64, size: 0u64 } }
+        if previous == 0u64 { return HeapBlockStep { status: 0i32, address: 0x10000u64, size: 64u64 } }
+        HeapBlockStep { status: win32_abi_core.STATUS_NO_MORE_ENTRIES, address: 0u64, size: 0u64 }
+    }
+    fn visit_working_set() -> Result<Vec<WorkingSetPage>, i32> {
+        let extra = std.sync.Shared.with_mutex(ms) { mut s => s.ws_extra_page }
+        let out: Vec<WorkingSetPage> = [WorkingSetPage { page_va: 0x20000u64, attributes: 0x41u64 }]
+        if extra { out.push(WorkingSetPage { page_va: 0x21000u64, attributes: 0x41u64 }) }
+        .Ok(move out)
+    }
+    fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { .Ok(()) }
+    fn snapshot_guest_region_count() -> Option<u32> { .Some(9u32) }
+    fn get_token_dword(token: u64, _class: u32) -> Result<u32, u32> {
+        if token == T_TOKEN_DESKTOP { return .Ok(0u32) }
+        if token == T_TOKEN_APPCONTAINER { return .Ok(1u32) }
+        .Err(win32_abi_core.ERROR_INVALID_HANDLE)
+    }
+    fn has_privilege(_luid: u32) -> Result<bool, u32> { .Ok(std.sync.Shared.with_mutex(ms) { mut s => s.has_priv }) }
+    fn wer_get_flags(_process: u64) -> Option<Result<u32, i32>> {
+        let on = std.sync.Shared.with_mutex(ms) { mut s => s.wer_override_flags }
+        if on { .Some(.Ok(0x55u32)) } else { .None }
+    }
+    fn wer_set_flags(_flags: u32) -> Option<i32> { .None }
+    fn wer_register_file(_path: str, _kind: u32, _flags: u32) -> Option<i32> { .None }
+    fn wer_unregister_file(_path: str) -> Option<i32> { .None }
+    fn wer_register_memory_block(_addr: u64, _size: u32) -> Option<i32> { .None }
+    fn wer_unregister_memory_block(_addr: u64) -> Option<i32> { .None }
+    fn wer_register_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+    fn wer_unregister_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+    fn create_process_w(_app_va: u64, _cmd_va: u64, _pa: u64, _ta: u64, _inherit: i32, _flags: u32, _env: u64, _cwd_va: u64, _si_va: u64, _pi_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.create_proc_w_calls += 1u32 }
+        win32_abi_core.TRUE
+    }
+    fn create_process_a(_app_va: u64, _cmd_va: u64, _pa: u64, _ta: u64, _inherit: i32, _flags: u32, _env: u64, _cwd_va: u64, _si_va: u64, pi_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.create_proc_a_calls += 1u32 }
+        if pi_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(pi_va, 0x850u64)
+            port_guest_mem.GuestMemSys.wr_u64(pi_va + 8u64, 0x854u64)
+        }
+        win32_abi_core.TRUE
+    }
+    fn search_path_a(name: str, _ext: Option<str>) -> Result<str, u32> {
+        if eq_ascii_ci(name, "tool") { .Ok("C:\\Bin\\tool.exe") } else { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    }
+    fn module_exists(_hmodule: u64) -> bool { false }
+    fn load_string_w(_hmodule: u64, _id: u32) -> Option<str> { .None }
+    fn play_beep(_hz: u32, _ms: u32) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.beep_calls += 1u32 }
+        .Ok(())
+    }
+    fn processor_times_100ns() -> Option<Vec<ProcessorTimes>> {
+        let v: Vec<ProcessorTimes> = [
+            ProcessorTimes { idle: 10u64, kernel: 20u64, user: 30u64 }
+            ProcessorTimes { idle: 5u64, kernel: 15u64, user: 25u64 }
+        ]
+        .Some(move v)
+    }
+    fn on_search_path_mode_changed(safe_mode: bool) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.search_safe_seen = safe_mode }
+    }
+    fn windows_directory() -> Option<str> { .Some("C:\\Windows") }
+    fn reg_get_hklm_binary(_subkey: str, _value_name: str, _max_bytes: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.shim_blob.len() == 0u64 { return .None }
+            .Some(s.shim_blob.clone())
+        }
+    }
+    fn reg_set_hklm_binary(_subkey: str, _value_name: str, data: [u8]) -> bool {
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() { copy.push(data[i]) }
+        std.sync.Shared.with_mutex(ms) { mut s => { s.shim_blob = move copy; s.reg_writes += 1u32 } }
+        true
+    }
+    fn reg_hklm_has_any_value(_subkey: str) -> bool { std.sync.Shared.with_mutex(ms) { mut s => s.sdb_excluded } }
+    fn appcompat_snapshot() -> Vec<AppcompatEntry> {
+        [AppcompatEntry { path: "C:\\App\\game.exe", has_stamp: true, mtime: 0x01DA_1234_5678_9ABCu64, size: 4096u64 }]
+    }
+    fn appcompat_restore(entries: Vec<AppcompatEntry>) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.shim_entries_count = entries.len().to_u32() }
+    }
+    fn configured_drives_mask() -> u32 { 0x4u32 }
+    fn is_protected_alias_target(_dos_path: str) -> Result<bool, u32> { .Ok(false) }
+    fn has_configured_mount_under(_upper_prefix: str) -> bool { false }
+    fn check_mount_dir_empty(_dos_path: str) -> MountDirStatus { .OkEmptyDir }
+    fn nt_device_to_win32(_nt_path: str) -> Option<str> { .None }
+    fn notify_folder_mount(_dir: str, _volume: str, _adding: bool) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.mount_events += 1u32 }
+    }
+    fn read_binary_header_prefix(win_path: str, _max_bytes: u64) -> BinaryReadResult {
+        if eq_ascii_ci(win_path, "C:\\pe64.exe") {
+            return .Ok { file_size: 4096u64, bytes: t_make_pe(0x8664u16, 2u16, 0x20Bu16, 0x2000u32, false) }
+        }
+        if eq_ascii_ci(win_path, "C:\\pe32.exe") {
+            return .Ok { file_size: 4096u64, bytes: t_make_pe(0x014Cu16, 2u16, 0x10Bu16, 0x2000u32, false) }
+        }
+        if eq_ascii_ci(win_path, "C:\\lib.dll") {
+            return .Ok { file_size: 4096u64, bytes: t_make_pe(0x8664u16, 2u16, 0x20Bu16, 0x2000u32, true) }
+        }
+        if eq_ascii_ci(win_path, "C:\\old.com") {
+            return .Ok { file_size: 64u64, bytes: Vec.zeroed_u8(64u64) }
+        }
+        if eq_ascii_ci(win_path, "C:\\old.pif") {
+            return .Ok { file_size: 64u64, bytes: Vec.zeroed_u8(64u64) }
+        }
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn read_binary_slice_at(_win_path: str, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> {
+        .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    fn copy_file_ex_w(_src_units: [u16], _dst_units: [u16], _progress_va: u64, _data_va: u64, _cancel_va: u64, _flags: u32) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.copy_calls += 1u32 }
+        .Ok(())
+    }
+    fn create_hard_link(_new_path: str, _existing_path: str, _sec_va: u64) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.hard_links += 1u32 }
+        .Ok(())
+    }
+    fn create_symbolic_link(_link_path: str, _target_path: str, _flags: u32) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(ms) { mut s => s.sym_links += 1u32 }
+        .Ok(())
+    }
+    fn stat_guest_file(_win_path: str) -> Result<GuestFileMeta, u32> {
+        let sz = std.sync.Shared.with_mutex(ms) { mut s => s.file_size }
+        .Ok(GuestFileMeta { is_file: true, is_dir: false, size: sz })
+    }
+    fn open_file_by_id(_hint: u64, file_id: u64, _access: u32, _share: u32, _inherit: bool, _flags: u32) -> OpenFileResult {
+        if file_id == 0x1234u64 { .Ok(0x860u64) } else { .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    }
+    fn find_file_link_names(_win_path: str) -> LinkListResult {
+        .Ok(["\\a.txt", "\\b.txt"])
+    }
+    fn upcase_wide_to_oem(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn wide_to_ansi_cp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn ansi_to_wide_cp(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+}
+
+test "kernel32 d catalog counts sorting uniqueness and dispatch bounds" {
+    assert EXPORT_COUNT == 223u64
+    assert DISPATCH_BASE == 0xFFFF_4000_2300_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 0xDF0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ABI_VERSION == 1u32
+
+    let st = Kernel32DState.new()
+    assert data_exports(st).len() == 0u64
+    assert export_name_by_id(223u32).is_none()
+    assert export_token(223u32).is_none()
+    assert export_id_by_name("DoesNotExist").is_none()
+    assert export_id_from_va(0u64, 16u64, DISPATCH_BASE).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_BASE - 16u64).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_BASE + 1u64).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 16u64, DISPATCH_END).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(DISPATCH_END - 16u64)
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else {
+            assert false
+            break
+        }
+        assert name.len() > 0u64
+        if i > 0u64 {
+            assert LOCAL_EXPORT_NAMES[i - 1u64] < name
+        }
+        assert export_id_by_name(name) == .Some(id)
+        let .Some(tok) = export_token(id) else {
+            assert false
+            break
+        }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+    }
+    provide { port_guest_mem.GuestMemSys } {
+        st.destroy()
+    }
+}
+
+test "kernel32 d registration preserves concrete upgrades stubs and destroys idempotently" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("kernel32.dll", .Name("AddAtomA"), .FnPtr(0x1111u64))
+    reg.register_export("kernel32.dll", .Name("Beep"), .DataPtr(0x2222u64))
+    reg.register_export("kernel32.dll", .Name("WinExec"), .WineStub { module: "kernel32.dll", key: .Name("WinExec"), syscall: false })
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 221u64
+    assert stats.skipped_existing == 2u64
+
+    let r_fn = (try reg.resolve("kernel32.dll", .Name("AddAtomA"))).ok()
+    assert r_fn == .Some(.FnPtr(0x1111u64))
+    let r_data = (try reg.resolve("kernel32.dll", .Name("Beep"))).ok()
+    assert r_data == .Some(.DataPtr(0x2222u64))
+    let .Some(we_id) = export_id_by_name("WinExec") else { assert false; return }
+    let .Some(we_tok) = export_token(we_id) else { assert false; return }
+    assert (try reg.resolve("kernel32.dll", .Name("WinExec"))).ok() == .Some(.FnPtr(we_tok))
+    assert !reg.contains_direct("kernelbase.dll", .Name("AddAtomW"))
+
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Kernel32DState.new()
+        assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 1u64, ta0()).is_none()
+        st.destroy()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, we_tok, ta0()).is_none()
+        provide { Kernel32DHost.Unavailable } {
+            st.destroy_with_host()
+            assert dispatch_va_outcome_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, we_tok, ta0()).is_none()
+        }
+    }
+}
+
+test "kernel32 d unavailable defaults exits atoms and unaligned guest io" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(buf + 0xE000u64)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            t_free(buf)
+        }
+
+        assert tc_unavail(mut st, "WTSGetActiveConsoleSessionId", ta0()) == 1u64
+        assert tc_unavail(mut st, "IsSystemResumeAutomatic", ta0()) == 0u64
+        assert tc_unavail(mut st, "SetProcessDEPPolicy", ta1(1u64)) == 1u64
+        assert tc_unavail(mut st, "SetProcessInformation", ta4(T_SELF_PROC, 0u64, 0u64, 0u64)) == 1u64
+        assert tc_unavail(mut st, "SetThreadInformation", ta4(T_SELF_THR, 0u64, 0u64, 0u64)) == 1u64
+        assert tc_unavail(mut st, "SetProcessMitigationPolicy", ta3(0u64, 0u64, 0u64)) == 1u64
+        assert tc_unavail(mut st, "DebugActiveProcess", ta1(99u64)) == 0u64
+        assert t_last_err() == win32_abi_core.ERROR_ACCESS_DENIED
+        assert tc_unavail(mut st, "DebugActiveProcessStop", ta1(99u64)) == 1u64
+        let _ = tc_unavail(mut st, "SetLastErrorEx", ta2(0x123u64, 0u64))
+        assert t_last_err() == 0x123u32
+        let _ = tc_unavail(mut st, "RestoreLastError", ta1(0x456u64))
+        assert t_last_err() == 0x456u32
+        assert tc_unavail(mut st, "GetCurrentApplicationUserModelId", ta2(0u64, 0u64)) == 15703u64
+        assert tc_unavail(mut st, "GetCurrentPackageFamilyName", ta2(0u64, 0u64)) == 15700u64
+        assert tc_unavail(mut st, "GetCurrentPackageFullName", ta2(0u64, 0u64)) == 15700u64
+        assert tc_unavail(mut st, "GetCurrentPackageId", ta2(0u64, 0u64)) == 15700u64
+        assert tc_unavail(mut st, "GetCurrentPackageInfo", ta4(0u64, 0u64, 0u64, 0u64)) == 15700u64
+        assert tc_unavail(mut st, "GetCurrentPackagePath", ta2(0u64, 0u64)) == 15700u64
+        assert tc_unavail(mut st, "GetProcessIdOfThread", ta1(T_SELF_THR)) == 0u64
+
+        provide { Kernel32DHost.Unavailable } {
+            assert tc_out(mut st, "CorExitProcess", ta1(7u64)) == .Exit(.ExitProcess(7u32))
+            assert tc_out(mut st, "FatalExit", ta1(9u64)) == .Exit(.ExitProcess(9u32))
+            assert tc_out(mut st, "FatalAppExitA", ta2(0u64, 0u64)) == .Exit(.ExitProcess(255u32))
+            assert tc_out(mut st, "FatalAppExitW", ta2(0u64, 0u64)) == .Exit(.ExitProcess(255u32))
+            assert tc_out(mut st, "RaiseFailFastException", ta3(0u64, 0u64, 0u64)) == .Exit(.FailFast(STATUS_FAIL_FAST_EXCEPTION))
+        }
+
+        // Atoms (unaligned +1 offsets)
+        assert tc_unavail(mut st, "InitAtomTable", ta1(37u64)) == 1u64
+        assert tc_unavail(mut st, "AddAtomW", ta1(42u64)) == 42u64
+        let s1 = buf + 1u64
+        let s2 = buf + 65u64
+        let out_va = buf + 129u64
+        t_wstr(s1, "AbC")
+        t_wstr(s2, "abc")
+        let a1 = tc_unavail(mut st, "AddAtomW", ta1(s1))
+        assert a1 >= 0xC000u64
+        assert tc_unavail(mut st, "AddAtomW", ta1(s2)) == a1
+        assert tc_unavail(mut st, "FindAtomW", ta1(s2)) == a1
+        t_astr(s1, "AbC")
+        assert tc_unavail(mut st, "FindAtomA", ta1(s1)) == a1
+        assert tc_unavail(mut st, "AddAtomA", ta1(s1)) == a1
+        // GetAtomNameW reserves NUL (size 3 -> 2 chars + NUL)
+        assert tc_unavail(mut st, "GetAtomNameW", ta3(a1, out_va, 3u64)) == 2u64
+        assert t_rwstr(out_va) == "Ab"
+        assert tc_unavail(mut st, "GetAtomNameA", ta3(a1, out_va, 4u64)) == 3u64
+        assert t_rastr(out_va) == "AbC"
+        assert tc_unavail(mut st, "DeleteAtom", ta1(a1)) == 0u64
+        assert tc_unavail(mut st, "DeleteAtom", ta1(a1)) == 0u64
+        assert tc_unavail(mut st, "DeleteAtom", ta1(a1)) == 0u64
+        assert tc_unavail(mut st, "FindAtomW", ta1(s2)) == 0u64
+
+        // GlobalGetAtomNameW exact-fit omits NUL
+        t_wstr(s1, "XYZ")
+        let g1 = tc_unavail(mut st, "GlobalAddAtomW", ta1(s1))
+        assert g1 >= 0xC000u64
+        assert tc_unavail(mut st, "GlobalGetAtomNameW", ta3(g1, out_va, 3u64)) == 3u64
+        assert tc_unavail(mut st, "GlobalFindAtomW", ta1(s1)) == g1
+        t_astr(s1, "xyz")
+        assert tc_unavail(mut st, "GlobalFindAtomA", ta1(s1)) == g1
+        assert tc_unavail(mut st, "GlobalAddAtomA", ta1(s1)) == g1
+        assert tc_unavail(mut st, "GlobalGetAtomNameA", ta3(g1, out_va, 4u64)) == 3u64
+        let units = win32_rt_base.utf8_to_utf16_units("XYZ")
+        assert global_lookup_atom(mut st, units.view_of(), false) == .Ok(g1.to_u16())
+        assert global_atom_info(st, g1.to_u16()).is_some()
+        assert tc_unavail(mut st, "GlobalDeleteAtom", ta1(g1)) == 0u64
+        assert tc_unavail(mut st, "GlobalDeleteAtom", ta1(g1)) == 0u64
+    }
+}
+
+test "kernel32 d appmodel identity crockford sha256 and desktop policy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(buf + 0xE000u64)
+        let mock = std.sync.Shared.new_mutex(MockK32State {})
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            let fn_va = buf + 0x10u64
+            let len_va = buf + 0x200u64
+            let id_va = buf + 0x210u64
+            let out_va = buf + 0x400u64
+            t_wstr(fn_va, "MyApp_1.2.3.4_x64_res_0mk95qz5wh294")
+            port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+            assert tc(mut st, "PackageIdFromFullName", ta4(fn_va, 0u64, len_va, 0u64)) == win32_abi_core.ERROR_INSUFFICIENT_BUFFER.to_u64()
+            let need = port_guest_mem.GuestMemSys.rd_u32(len_va)
+            assert need > 48u32
+            assert tc(mut st, "PackageIdFromFullName", ta4(fn_va, 0u64, len_va, id_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(id_va + 4u64) == 9u32 // x64
+            // Clear publisherId so PackageFullNameFromId derives it from publisher via SHA-256
+            let pub_va = buf + 0x600u64
+            port_guest_mem.GuestMemSys.wr_u64(id_va + 40u64, 0u64)
+            t_wstr(pub_va, "publisher")
+            port_guest_mem.GuestMemSys.wr_u64(id_va + 24u64, pub_va)
+            port_guest_mem.GuestMemSys.wr_u32(len_va, 128u32)
+            assert tc(mut st, "PackageFullNameFromId", ta3(id_va, len_va, out_va)) == 0u64
+            assert t_rwstr(out_va) == "MyApp_1.2.3.4_x64_res_0mk95qz5wh294"
+            // Microsoft CN -> "8wekyb3d8bbwe"
+            t_wstr(pub_va, "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US")
+            port_guest_mem.GuestMemSys.wr_u32(len_va, 128u32)
+            assert tc(mut st, "PackageFullNameFromId", ta3(id_va, len_va, out_va)) == 0u64
+            assert t_rwstr(out_va) == "MyApp_1.2.3.4_x64_res_8wekyb3d8bbwe"
+
+            // AppPolicy (5 exports)
+            let p_va = buf + 0x700u64
+            assert tc(mut st, "AppPolicyGetMediaFoundationCodecLoading", ta2(T_TOKEN_DESKTOP, p_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(p_va) == 0u32
+            assert tc(mut st, "AppPolicyGetProcessTerminationMethod", ta2(T_TOKEN_DESKTOP, p_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(p_va) == 0u32
+            assert tc(mut st, "AppPolicyGetShowDeveloperDiagnostic", ta2(T_TOKEN_DESKTOP, p_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(p_va) == 1u32
+            assert tc(mut st, "AppPolicyGetThreadInitializationType", ta2(T_TOKEN_DESKTOP, p_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(p_va) == 0u32
+            assert tc(mut st, "AppPolicyGetWindowingModel", ta2(T_TOKEN_DESKTOP, p_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(p_va) == 2u32
+            assert tc(mut st, "AppPolicyGetWindowingModel", ta2(T_TOKEN_APPCONTAINER, p_va)) == win32_abi_core.ERROR_NOT_SUPPORTED.to_u64()
+            assert tc(mut st, "GetPackageFamilyName", ta3(T_SELF_PROC, 0u64, 0u64)) == 15700u64
+            assert tc(mut st, "GetPackageFullName", ta3(T_CHILD_PROC, 0u64, 0u64)) == 15700u64
+            assert tc(mut st, "GetPackageFullName", ta3(0x999u64, 0u64, 0u64)) == win32_abi_core.ERROR_INVALID_HANDLE.to_u64()
+            assert tc(mut st, "GetPackagePathByFullName", ta3(fn_va, len_va, 0u64)) == APPMODEL_ERROR_NO_PACKAGE.to_u64()
+            let fam_va = buf + 0x720u64
+            t_wstr(fam_va, "MyApp_8wekyb3d8bbwe")
+            let cnt_va = buf + 0x760u64
+            port_guest_mem.GuestMemSys.wr_u32(cnt_va, 4u32)
+            port_guest_mem.GuestMemSys.wr_u32(len_va, 10u32)
+            assert tc(mut st, "GetPackagesByPackageFamily", ta4(fam_va, cnt_va, 0u64, len_va)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32
+        }
+    }
+}
+
+test "kernel32 d appcompat cache132 xp shim blob and dos mount points" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(buf + 0xE000u64)
+        let mock = std.sync.Shared.new_mutex(MockK32State {})
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            assert tc(mut st, "BaseInitAppcompatCacheSupport", ta0()) == 1u64
+            assert is_temp_dir_bypass(st, "C:\\Windows\\Temp\\foo.exe")
+            assert !is_temp_dir_bypass(st, "C:\\App\\foo.exe")
+            assert !has_custom_sdb_exclusion("C:\\App\\foo.exe")
+            let _ = tc(mut st, "SetLastConsoleEventActive", ta0())
+            assert is_last_console_event_active(st)
+            assert tc(mut st, "BaseCleanupAppcompatCacheSupport", ta1(1u64)) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.reg_writes == 1u32 && s.shim_blob.len() == 0xD090u64 }
+            assert tc(mut st, "BaseInitAppcompatCache", ta0()) == 0u64
+            assert tc(mut st, "BaseInitAppcompatCacheSupport", ta0()) == 1u64
+            assert tc(mut st, "BaseInitAppcompatCache", ta0()) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.shim_entries_count == 1u32 }
+            assert tc(mut st, "BaseCleanupAppcompatCache", ta0()) == 0u64
+            assert tc(mut st, "BaseCleanupAppcompatCacheSupport", ta1(0u64)) == 1u64
+
+            // Corrupt LRU bitmap must be rejected cleanly on reload
+            std.sync.Shared.with_mutex(mock_h) { mut s =>
+                s.shim_entries_count = 0u32
+                s.shim_blob[8u64] = 0xFFu8
+            }
+            assert tc(mut st, "BaseInitAppcompatCacheSupport", ta0()) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.shim_entries_count == 0u32 }
+
+            // DOS devices & volume mount points
+            let dev_va = buf + 0x10u64
+            let dst_va = buf + 0x80u64
+            let mnt_va = buf + 0x100u64
+            let vol_va = buf + 0x180u64
+            let out_va = buf + 0x200u64
+            t_wstr(dev_va, "Z:")
+            t_wstr(dst_va, "C:\\Data")
+            assert tc(mut st, "DefineDosDeviceW", ta3(0u64, dev_va, dst_va)) == 1u64
+            assert (dos_drive_mask(st) & (1u32 << 25u32)) != 0u32
+            assert guest_dos_target(st, "Z:\\x.txt") == "C:\\Data\\x.txt"
+            assert dos_protect_root(st, "Z:\\").is_err()
+            assert dos_drive_targets(st, "Z:").is_some()
+            assert tc(mut st, "DefineDosDeviceW", ta3(2u64, dev_va, 0u64)) == 1u64
+            assert (dos_drive_mask(st) & (1u32 << 25u32)) == 0u32
+            t_astr(dev_va, "Y:")
+            t_astr(dst_va, "C:\\Alt")
+            assert tc(mut st, "DefineDosDeviceA", ta3(0u64, dev_va, dst_va)) == 1u64
+            assert tc(mut st, "DefineDosDeviceA", ta3(2u64, dev_va, 0u64)) == 1u64
+
+            t_wstr(mnt_va, "C:\\Mnt\\")
+            t_wstr(vol_va, VOLUME_ROOT)
+            assert tc(mut st, "SetVolumeMountPointW", ta2(mnt_va, vol_va)) == 1u64
+            assert dos_folder_root(st, "C:\\Mnt\\sub").is_some()
+            assert dos_folders(st).len() == 1u64
+            assert dos_snapshot_links(st).len() == 1u64
+            assert dos_mount_status(st, "C:\\Mnt\\").is_some()
+            let fh = tc(mut st, "FindFirstVolumeMountPointW", ta3(vol_va, out_va, 64u64))
+            assert fh != win32_abi_core.INVALID_HANDLE_VALUE
+            assert tc(mut st, "FindNextVolumeMountPointW", ta3(fh, out_va, 64u64)) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_NO_MORE_FILES
+            assert tc(mut st, "FindVolumeMountPointClose", ta1(fh)) == 1u64
+            t_astr(vol_va, VOLUME_ROOT)
+            let fha = tc(mut st, "FindFirstVolumeMountPointA", ta3(vol_va, out_va, 64u64))
+            assert fha != win32_abi_core.INVALID_HANDLE_VALUE
+            assert duplicate_handle(mut st, fha, 0x7777u64)
+            assert tc(mut st, "FindNextVolumeMountPointA", ta3(0x7777u64, out_va, 64u64)) == 0u64
+            assert close_handle(mut st, 0x7777u64)
+            assert tc(mut st, "FindVolumeMountPointClose", ta1(fha)) == 1u64
+            assert tc(mut st, "DeleteVolumeMountPointW", ta1(mnt_va)) == 1u64
+            t_astr(mnt_va, "C:\\MntA\\")
+            assert tc(mut st, "SetVolumeMountPointA", ta2(mnt_va, vol_va)) == 1u64
+            assert tc(mut st, "DeleteVolumeMountPointA", ta1(mnt_va)) == 1u64
+        }
+    }
+}
+
+test "kernel32 d files misc copy dos83 links streams and file id" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(buf + 0xE000u64)
+        let mock = std.sync.Shared.new_mutex(MockK32State {})
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            let rsp = buf + 0xD000u64
+            let s1 = buf + 0x10u64
+            let s2 = buf + 0x80u64
+            t_wstr(s1, "C:\\src.bin")
+            t_wstr(s2, "C:\\dst.bin")
+            assert tc(mut st, "PrivCopyFileExW", tas(rsp, s1, s2, 0u64, 0u64, [0u64, 1u64])) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.copy_calls == 1u32 }
+
+            // DOS 8.3
+            let oem = buf + 0x100u64
+            let sp = buf + 0x120u64
+            let ok = buf + 0x124u64
+            t_wstr(s1, "TEST.TXT")
+            assert tc(mut st, "CheckNameLegalDOS8Dot3W", tas(rsp, s1, oem, 16u64, sp, [ok])) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ok) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(sp) == 0u32
+            t_astr(s1, "toolongfilename.txt")
+            assert tc(mut st, "CheckNameLegalDOS8Dot3A", tas(rsp, s1, oem, 32u64, sp, [ok])) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ok) == 0u32
+
+            t_astr(s1, "C:\\link")
+            t_astr(s2, "C:\\orig")
+            assert tc(mut st, "CreateHardLinkA", ta3(s1, s2, 0u64)) == 1u64
+            assert tc(mut st, "CreateSymbolicLinkA", ta3(s1, s2, 0u64)) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.hard_links == 1u32 && s.sym_links == 1u32 }
+
+            let hi = buf + 0x140u64
+            assert tc(mut st, "GetCompressedFileSizeA", ta2(s1, hi)) == 0x2Au64
+            assert port_guest_mem.GuestMemSys.rd_u32(hi) == 1u32
+            t_wstr(s1, "C:\\orig")
+            assert tc(mut st, "GetCompressedFileSizeW", ta2(s1, hi)) == 0x2Au64
+
+            let sd = buf + 0x160u64
+            let sh = tc(mut st, "FindFirstStreamW", ta4(s1, 0u64, sd, 0u64))
+            assert sh != win32_abi_core.INVALID_HANDLE_VALUE
+            assert tc(mut st, "FindNextStreamW", ta2(sh, sd)) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_HANDLE_EOF
+            assert close_handle(mut st, sh)
+
+            let desc = buf + 0x200u64
+            port_guest_mem.GuestMemSys.wr_u32(desc, 24u32)
+            port_guest_mem.GuestMemSys.wr_u32(desc + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(desc + 8u64, 0x1234u64)
+            assert tc(mut st, "OpenFileById", tas(rsp, 0x404u64, desc, 0u64, 0u64, [0u64, 0u64])) == 0x860u64
+
+            let nlen = buf + 0x240u64
+            let nout = buf + 0x250u64
+            port_guest_mem.GuestMemSys.wr_u32(nlen, 32u32)
+            let lh = tc(mut st, "FindFirstFileNameW", ta4(s1, 0u64, nlen, nout))
+            assert lh != win32_abi_core.INVALID_HANDLE_VALUE
+            assert t_rwstr(nout) == "\\a.txt"
+            port_guest_mem.GuestMemSys.wr_u32(nlen, 32u32)
+            assert tc(mut st, "FindNextFileNameW", ta3(lh, nlen, nout)) == 1u64
+            assert t_rwstr(nout) == "\\b.txt"
+            assert tc(mut st, "FindNextFileNameW", ta3(lh, nlen, nout)) == 0u64
+            assert close_handle(mut st, lh)
+        }
+    }
+}

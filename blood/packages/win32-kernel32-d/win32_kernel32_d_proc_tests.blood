@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{process,psapi,threads}.rs,
+// process/*.rs, psapi/*.rs, and threads/*.rs (Wine 12.0-rc2 dlls/kernel32 and
+// dlls/kernelbase, Copyright 1993-2019 Alexandre Julliard and the Wine project
+// authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests (part 2/2) for `win32_kernel32_d`: PSAPI, threads & UMS,
+/// process core/aux/sub (environment, affinity update, boost, PTAL, jobs,
+/// binary type, PSS, Heap32, WER, restart, execution state, power requests,
+/// recovery, debug events, and process start).
+namespace win32_kernel32_d
+
+test "kernel32 d psapi enumeration working set perf drivers pagefiles and watch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(buf + 0xE000u64)
+        let pf_name_va = buf + 0x8100u64
+        t_wstr(pf_name_va, "C:\\pgfile.sys")
+        let mock = std.sync.Shared.new_mutex(MockK32State { pagefile_name_va: pf_name_va })
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            let ids = buf + 0x10u64
+            let used = buf + 0x40u64
+            assert tc(mut st, "K32EnumProcesses", ta3(ids, 16u64, used)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(used) == 8u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ids) == 4242u32
+
+            let out = buf + 0x100u64
+            let sz = buf + 0x400u64
+            port_guest_mem.GuestMemSys.wr_u32(sz, 128u32)
+            assert tc(mut st, "QueryFullProcessImageNameW", ta4(T_SELF_PROC, 0u64, out, sz)) == 1u64
+            assert t_rwstr(out) == "C:\\App\\game.exe"
+            assert tc(mut st, "K32GetProcessImageFileNameW", ta3(T_SELF_PROC, out, 128u64)) > 0u64
+            assert tc(mut st, "K32GetProcessImageFileNameA", ta3(T_SELF_PROC, out, 128u64)) > 0u64
+
+            let ws = buf + 0x500u64
+            assert tc(mut st, "K32QueryWorkingSet", ta3(T_SELF_PROC, ws, 64u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ws) == 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ws, 0x20000u64)
+            assert tc(mut st, "K32QueryWorkingSetEx", ta3(T_SELF_PROC, ws, 16u64)) == 1u64
+
+            let pi = buf + 0x600u64
+            assert tc(mut st, "K32GetPerformanceInfo", ta2(pi, 104u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pi) == 104u32
+            assert port_guest_mem.GuestMemSys.rd_u32(pi + 88u64) == 17u32
+            assert port_guest_mem.GuestMemSys.rd_u32(pi + 92u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(pi + 96u64) == 3u32
+
+            let drvs = buf + 0x700u64
+            assert tc(mut st, "K32EnumDeviceDrivers", ta3(drvs, 16u64, used)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(drvs) == T_DRV_BASE
+            assert tc(mut st, "K32GetDeviceDriverBaseNameA", ta3(T_DRV_BASE, out, 64u64)) > 0u64
+            assert t_rastr(out) == "ntoskrnl.exe"
+            assert tc(mut st, "K32GetDeviceDriverBaseNameW", ta3(T_DRV_BASE, out, 64u64)) > 0u64
+            assert t_rwstr(out) == "ntoskrnl.exe"
+            assert tc(mut st, "K32GetDeviceDriverFileNameA", ta3(T_DRV_BASE, out, 64u64)) > 0u64
+            assert tc(mut st, "K32GetDeviceDriverFileNameW", ta3(T_DRV_BASE, out, 64u64)) > 0u64
+
+            assert tc(mut st, "K32EnumPageFilesW", ta2(T_CB_PAGEFILE, 0u64)) == 1u64
+            assert tc(mut st, "K32EnumPageFilesA", ta2(T_CB_PAGEFILE, 0u64)) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.pagefile_cb_calls == 2u32 }
+
+            // Working set soft limits & watch
+            let mn = buf + 0x800u64
+            let mx = buf + 0x808u64
+            let fl = buf + 0x810u64
+            assert tc(mut st, "SetProcessWorkingSetSize", ta3(T_SELF_PROC, 0x40000u64, 0x80000u64)) == 1u64
+            assert tc(mut st, "SetProcessWorkingSetSizeEx", ta4(T_SELF_PROC, 0x40000u64, 0x80000u64, 2u64)) == 1u64
+            assert tc(mut st, "GetProcessWorkingSetSize", ta3(T_SELF_PROC, mn, mx)) == 1u64
+            assert tc(mut st, "GetProcessWorkingSetSizeEx", ta4(T_SELF_PROC, mn, mx, fl)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fl) == WS_SOFT_FLAGS
+            assert tc(mut st, "K32EmptyWorkingSet", ta1(T_SELF_PROC)) == 1u64
+
+            assert tc(mut st, "K32InitializeProcessForWsWatch", ta1(T_SELF_PROC)) == 1u64
+            std.sync.Shared.with_mutex(mock_h) { mut s => s.ws_extra_page = true }
+            let wc = buf + 0x900u64
+            assert tc(mut st, "K32GetWsChanges", ta3(T_SELF_PROC, wc, 128u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(wc + 8u64) == 1u64
+            port_guest_mem.GuestMemSys.wr_u32(sz, 128u32)
+            assert tc(mut st, "K32GetWsChangesEx", ta3(T_SELF_PROC, wc, sz)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(sz) == 32u32
+            assert port_guest_mem.GuestMemSys.rd_u64(wc + 8u64) == 0u64
+        }
+    }
+}
+
+test "kernel32 d threads sync timers wow64 and ums" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let teb = buf + 0xE000u64
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(teb)
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_DEALLOCATION_STACK, 0x10000u64)
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_STACK_BASE, 0x200000u64)
+        let mock = std.sync.Shared.new_mutex(MockK32State { bump_ptr: buf + 0x4000u64, bump_end: buf + 0x6000u64 })
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            let rsp = buf + 0xD000u64
+            let tid_va = buf + 0x10u64
+            assert tc(mut st, "CreateRemoteThread", tas(rsp, T_SELF_PROC, 0u64, 0u64, T_CB_THREAD, [0u64, 4u64, tid_va])) == 0x800u64
+            assert port_guest_mem.GuestMemSys.rd_u32(tid_va) == 202u32
+            assert tc(mut st, "CreateRemoteThreadEx", tas(rsp, T_SELF_PROC, 0u64, 0u64, T_CB_THREAD, [0u64, 0u64, 0u64, tid_va])) == 0x800u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.spawn_calls == 2u32 }
+
+            let pend = buf + 0x20u64
+            assert tc(mut st, "GetThreadIOPendingFlag", ta2(T_SELF_THR, pend)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pend) == 1u32
+            assert tc(mut st, "GetProcessIdOfThread", ta1(T_SELF_THR)) == 4242u64
+            let ctx = buf + 0x100u64
+            assert tc(mut st, "SetThreadContext", ta2(T_SELF_THR, ctx)) == 1u64
+            assert tc(mut st, "Wow64GetThreadContext", ta2(T_SELF_THR, ctx)) == 1u64
+            assert tc(mut st, "Wow64SetThreadContext", ta2(T_SELF_THR, ctx)) == 1u64
+            let old_va = buf + 0x30u64
+            assert tc(mut st, "Wow64DisableWow64FsRedirection", ta1(old_va)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(old_va) == 0x1234u64
+            assert tc(mut st, "Wow64EnableWow64FsRedirection", ta1(0u64)) == 1u64
+            assert tc(mut st, "Wow64RevertWow64FsRedirection", ta1(0u64)) == 1u64
+
+            // Thread & process priority boost policy revision
+            let dis = buf + 0x40u64
+            assert tc(mut st, "SetThreadPriorityBoost", ta2(T_SELF_THR, 1u64)) == 1u64
+            assert tc(mut st, "GetThreadPriorityBoost", ta2(T_SELF_THR, dis)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(dis) == 1u32
+            assert tc(mut st, "SetProcessPriorityBoost", ta2(T_SELF_PROC, 0u64)) == 1u64
+            assert !process_priority_boost_disabled(st)
+            assert tc(mut st, "GetThreadPriorityBoost", ta2(T_SELF_THR, dis)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(dis) == 0u32
+
+            assert tc(mut st, "SetThreadIdealProcessor", ta2(T_SELF_THR, 2u64)) == 0u64
+            let pn = buf + 0x50u64
+            let prev = buf + 0x54u64
+            port_guest_mem.GuestMemSys.wr_u16(pn, 0u16)
+            port_guest_mem.GuestMemSys.wr_u8(pn + 2u64, 3u8)
+            port_guest_mem.GuestMemSys.wr_u8(pn + 3u64, 0u8)
+            assert tc(mut st, "SetThreadIdealProcessorEx", ta3(T_SELF_THR, pn, prev)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u8(prev + 2u64) == 2u8
+            assert tc(mut st, "GetThreadIdealProcessorEx", ta2(T_SELF_THR, prev)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u8(prev + 2u64) == 3u8
+
+            let lo = buf + 0x60u64
+            let hi = buf + 0x68u64
+            let _ = tc(mut st, "GetCurrentThreadStackLimits", ta2(lo, hi))
+            assert port_guest_mem.GuestMemSys.rd_u64(lo) == 0x10000u64
+            assert port_guest_mem.GuestMemSys.rd_u64(hi) == 0x200000u64
+            let gsz = buf + 0x70u64
+            port_guest_mem.GuestMemSys.wr_u32(gsz, 1000u32)
+            assert tc(mut st, "SetThreadStackGuarantee", ta1(gsz)) == 1u64
+            port_guest_mem.GuestMemSys.wr_u32(gsz, 0u32)
+            assert tc(mut st, "SetThreadStackGuarantee", ta1(gsz)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(gsz) == 8192u32
+
+            let desc_out = buf + 0x78u64
+            assert tc(mut st, "GetThreadDescription", ta2(T_SELF_THR, desc_out)) == 0u64
+            assert t_rwstr(port_guest_mem.GuestMemSys.rd_u64(desc_out)) == "worker"
+            assert tc(mut st, "QueueUserAPC2", ta4(T_CB_APC, T_SELF_THR, 0u64, 0u64)) == 1u64
+            let ldt = buf + 0x80u64
+            assert tc(mut st, "GetThreadSelectorEntry", ta3(T_SELF_THR, 0x33u64, ldt)) == 1u64
+            assert tc(mut st, "Wow64GetThreadSelectorEntry", ta3(T_SELF_THR, 0x23u64, ldt)) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_NOT_SUPPORTED
+            assert tc_out(mut st, "BaseThreadInitThunk", ta3(0u64, T_CB_THREAD, 0u64)) == .Exit(.ExitThread(77u32))
+
+            let tls_i = tc(mut st, "TlsAllocInternal", ta0())
+            assert tls_i == 5u64
+            assert tc(mut st, "TlsFreeInternal", ta1(tls_i)) == 1u64
+            let _ = tc(mut st, "SetLastErrorEx", ta2(0x777u64, 0u64))
+            assert tc(mut st, "FlsGetValue2", ta1(3u64)) == 0xCAFE_0003u64
+            assert t_last_err() == 0x777u32
+
+            // Sync & timers
+            let sname = buf + 0x200u64
+            let wname = buf + 0x240u64
+            t_astr(sname, "Obj1")
+            t_wstr(wname, "Obj1")
+            assert tc(mut st, "CreateMutexExA", ta4(0u64, sname, 0u64, 0x1F0001u64)) == 0x810u64
+            assert tc(mut st, "CreateSemaphoreExA", tas(rsp, 0u64, 1u64, 2u64, sname, [0u64, 0x1F0003u64])) == 0x814u64
+            assert tc(mut st, "CreateWaitableTimerExA", ta4(0u64, sname, 0u64, 0x1F0003u64)) == 0x818u64
+            assert tc(mut st, "CreateWaitableTimerA", ta3(0u64, 1u64, sname)) == 0x818u64
+            assert tc(mut st, "OpenEventA", ta3(0x1F0003u64, 0u64, sname)) == 0x820u64
+            assert tc(mut st, "OpenMutexA", ta3(0x1F0001u64, 0u64, sname)) == 0x820u64
+            assert tc(mut st, "OpenMutexW", ta3(0x1F0001u64, 0u64, wname)) == 0x820u64
+            assert tc(mut st, "OpenSemaphoreA", ta3(0x1F0003u64, 0u64, sname)) == 0x820u64
+            assert tc(mut st, "OpenWaitableTimerA", ta3(0x1F0003u64, 0u64, sname)) == 0x820u64
+            assert tc(mut st, "OpenWaitableTimerW", ta3(0x1F0003u64, 0u64, wname)) == 0x820u64
+            let due = buf + 0x280u64
+            port_guest_mem.GuestMemSys.wr_u64(due, 0xFFFF_FFFF_FFFF_FC18u64)
+            assert tc(mut st, "SetWaitableTimerEx", tas(rsp, 0x818u64, due, 0u64, 0u64, [0u64, 0u64, 0u64])) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.sync_opens == 6u32 && s.timer_sets == 1u32 }
+
+            // UMS (13 exports)
+            let uctx_out = buf + 0x300u64
+            let ulist_out = buf + 0x308u64
+            let uev_out = buf + 0x310u64
+            let uval = buf + 0x318u64
+            let uret = buf + 0x320u64
+            assert tc(mut st, "CreateUmsThreadContext", ta1(uctx_out)) == 1u64
+            let uctx = port_guest_mem.GuestMemSys.rd_u64(uctx_out)
+            port_guest_mem.GuestMemSys.wr_u64(uval, 0xDEAD_BEEFu64)
+            assert tc(mut st, "SetUmsThreadInformation", ta4(uctx, 1u64, uval, 8u64)) == 1u64
+            port_guest_mem.GuestMemSys.wr_u64(uval, 0u64)
+            assert tc(mut st, "QueryUmsThreadInformation", tas(rsp, uctx, 1u64, uval, 8u64, [uret])) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(uval) == 0xDEAD_BEEFu64
+            assert tc(mut st, "CreateUmsCompletionList", ta1(ulist_out)) == 1u64
+            let ulist = port_guest_mem.GuestMemSys.rd_u64(ulist_out)
+            assert tc(mut st, "GetUmsCompletionListEvent", ta2(ulist, uev_out)) == 1u64
+            let item_out = buf + 0x328u64
+            assert tc(mut st, "DequeueUmsCompletionListItems", ta3(ulist, 0u64, item_out)) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_TIMEOUT
+            assert tc(mut st, "GetNextUmsListItem", ta1(uctx)) == 0u64
+            assert tc(mut st, "GetCurrentUmsThread", ta0()) == 0u64
+            assert tc(mut st, "ExecuteUmsThread", ta1(uctx)) == 0u64
+            assert tc(mut st, "UmsThreadYield", ta1(0u64)) == 0u64
+            let sinfo = buf + 0x340u64
+            port_guest_mem.GuestMemSys.wr_u32(sinfo, UMS_VERSION)
+            port_guest_mem.GuestMemSys.wr_u64(sinfo + 8u64, ulist)
+            port_guest_mem.GuestMemSys.wr_u64(sinfo + 16u64, T_CB_UMS)
+            port_guest_mem.GuestMemSys.wr_u64(sinfo + 24u64, 0x55u64)
+            assert tc(mut st, "EnterUmsSchedulingMode", ta1(sinfo)) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.ums_cb_calls == 1u32 }
+            assert tc(mut st, "DeleteUmsCompletionList", ta1(ulist)) == 1u64
+            assert tc(mut st, "DeleteUmsThreadContext", ta1(uctx)) == 1u64
+        }
+    }
+}
+
+test "kernel32 d process core aux sub recovery power debug and start" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        let st = Kernel32DState.new()
+        let teb = buf + 0xE000u64
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(teb)
+        let mock = std.sync.Shared.new_mutex(MockK32State { error_mode: 0x03u32 })
+        let mock_h = mock.share()
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            st.destroy()
+            std.sync.Shared.release_mutex(move mock_h)
+            t_free(buf)
+        }
+        provide { MockK32DHost(move mock) } {
+            let rsp = buf + 0xD000u64
+            let env = buf + 0x10u64
+            t_astr(env, "A=1")
+            port_guest_mem.GuestMemSys.wr_u8(env + 4u64, 0u8)
+            assert tc(mut st, "SetEnvironmentStringsA", ta1(env)) == 1u64
+            t_wstr(env, "B=2")
+            port_guest_mem.GuestMemSys.wr_u16(env + 8u64, 0u16)
+            assert tc(mut st, "SetEnvironmentStringsW", ta1(env)) == 1u64
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.env_set_count == 1u32 }
+
+            let src = buf + 0x40u64
+            let dst = buf + 0x80u64
+            t_wstr(src, "x=%FOO%")
+            assert tc(mut st, "ExpandEnvironmentStringsW", ta3(src, dst, 32u64)) == 6u64
+            assert t_rwstr(dst) == "x=BAR"
+
+            assert tc(mut st, "GetProcessId", ta1(T_SELF_PROC)) == 4242u64
+            assert tc(mut st, "GetProcessFlags", ta1(4242u32.to_u64())) == 0u64
+            assert tc(mut st, "GetProcessVersion", ta1(0u64)) == 0x000A_0000u64
+            let u32_out = buf + 0x100u64
+            assert tc(mut st, "GetProcessHandleCount", ta2(T_SELF_PROC, u32_out)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 17u32
+            assert tc(mut st, "IsWow64Process", ta2(T_SELF_PROC, u32_out)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 0u32
+            assert tc(mut st, "GetProcessPriorityBoost", ta2(T_SELF_PROC, u32_out)) == 1u64
+
+            assert tc(mut st, "SetProcessAffinityUpdateMode", ta2(T_SELF_PROC, 0u64)) == 1u64
+            assert affinity_update_mode(st) == 2u32
+            assert tc(mut st, "SetProcessAffinityUpdateMode", ta2(T_SELF_PROC, 1u64)) == 0u64
+            assert tc(mut st, "SetSearchPathMode", ta1(0x8001u64)) == 1u64
+            assert search_path_safe_mode(st)
+            assert tc(mut st, "SetSearchPathMode", ta1(1u64)) == 0u64
+
+            let pi_buf = buf + 0x120u64
+            assert tc(mut st, "GetProcessInformation", ta4(T_SELF_PROC, 0u64, pi_buf, 4u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pi_buf) == 5u32
+            assert tc(mut st, "GetProcessInformation", ta4(T_SELF_PROC, 9u64, pi_buf, 8u64)) == 1u64
+            assert tc(mut st, "GetThreadInformation", ta4(T_SELF_THR, 0u64, pi_buf, 4u64)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pi_buf) == 5u32
+            assert tc(mut st, "GetProcessIoCounters", ta2(T_SELF_PROC, pi_buf)) == 1u64
+
+            // PTAL
+            let p_sz = buf + 0x160u64
+            let p_list = buf + 0x180u64
+            let p_val = buf + 0x170u64
+            port_guest_mem.GuestMemSys.wr_u64(p_sz, 0u64)
+            assert tc(mut st, "InitializeProcThreadAttributeList", ta4(0u64, 1u64, 0u64, p_sz)) == 0u64
+            let need = port_guest_mem.GuestMemSys.rd_u64(p_sz)
+            assert need == 40u64
+            assert tc(mut st, "InitializeProcThreadAttributeList", ta4(p_list, 1u64, 0u64, p_sz)) == 1u64
+            port_guest_mem.GuestMemSys.wr_u64(p_val, 0x123u64)
+            assert tc(mut st, "UpdateProcThreadAttribute", tas(rsp, p_list, 0u64, 0x0002_0007u64, p_val, [8u64, 0u64, 0u64])) == 1u64
+            let _ = tc(mut st, "DeleteProcThreadAttributeList", ta1(p_list))
+
+            // Jobs
+            let jn = buf + 0x200u64
+            t_astr(jn, "MyJob")
+            let jh = tc(mut st, "OpenJobObjectA", ta3(0x1F001Fu64, 0u64, jn))
+            assert jh == 0x830u64
+            t_wstr(jn, "MyJob")
+            assert tc(mut st, "OpenJobObjectW", ta3(0x1F001Fu64, 0u64, jn)) == 0x830u64
+            assert tc(mut st, "IsProcessInJob", ta3(T_SELF_PROC, jh, u32_out)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 1u32
+            assert tc_out(mut st, "TerminateJobObject", ta2(jh, 13u64)) == .Exit(.ExitProcess(13u32))
+
+            let enc = tc(mut st, "EncodeSystemPointer", ta1(0x1234_5678u64))
+            assert tc(mut st, "DecodeSystemPointer", ta1(enc)) == 0x1234_5678u64
+            assert tc(mut st, "CheckRemoteDebuggerPresent", ta2(T_SELF_PROC, u32_out)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 0u32
+            assert tc(mut st, "GetErrorMode", ta0()) == 0x03u64
+            assert tc(mut st, "GetThreadErrorMode", ta0()) == 0x03u64
+            assert tc(mut st, "Beep", ta2(440u64, 10u64)) == 1u64
+            let t0 = buf + 0x240u64
+            let t1 = buf + 0x248u64
+            let t2 = buf + 0x250u64
+            assert tc(mut st, "GetSystemTimes", ta3(t0, t1, t2)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(t0) == 15u64
+            assert port_guest_mem.GuestMemSys.rd_u64(t1) == 35u64
+            assert port_guest_mem.GuestMemSys.rd_u64(t2) == 55u64
+
+            // Binary types
+            let bt = buf + 0x260u64
+            let bp = buf + 0x280u64
+            t_astr(bp, "C:\\pe64.exe")
+            assert tc(mut st, "GetBinaryType", ta2(bp, bt)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(bt) == 6u32
+            assert tc(mut st, "GetBinaryTypeA", ta2(bp, bt)) == 1u64
+            t_wstr(bp, "C:\\pe32.exe")
+            assert tc(mut st, "GetBinaryTypeW", ta2(bp, bt)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(bt) == 0u32
+            t_wstr(bp, "C:\\lib.dll")
+            assert tc(mut st, "GetBinaryTypeW", ta2(bp, bt)) == 0u64
+            t_wstr(bp, "C:\\old.com")
+            assert tc(mut st, "GetBinaryTypeW", ta2(bp, bt)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(bt) == 1u32
+            t_wstr(bp, "C:\\old.pif")
+            assert tc(mut st, "GetBinaryTypeW", ta2(bp, bt)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(bt) == 3u32
+
+            // Shutdown params
+            assert tc(mut st, "SetProcessShutdownParameters", ta2(0x100u64, 1u64)) == 1u64
+            let lv = buf + 0x2E0u64
+            let sf = buf + 0x2E4u64
+            assert tc(mut st, "GetProcessShutdownParameters", ta2(lv, sf)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lv) == 0x100u32
+            assert port_guest_mem.GuestMemSys.rd_u32(sf) == 1u32
+            assert shutdown_parameters_raw(st) != 0u64
+            let .Ok(packed) = validate_shutdown_parameters(0x280u32, 0u32) else { assert false; return }
+            store_shutdown_parameters(mut st, packed)
+
+            // PSS
+            let pss_h = buf + 0x300u64
+            assert tc(mut st, "PssCaptureSnapshot", ta4(T_SELF_PROC, 0x880u64, 0u64, pss_h)) == 0u64
+            let sh = port_guest_mem.GuestMemSys.rd_u64(pss_h)
+            let pss_out = buf + 0x310u64
+            assert tc(mut st, "PssQuerySnapshot", ta4(sh, 3u64, pss_out, 4u64)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pss_out) == 9u32
+            assert tc(mut st, "PssQuerySnapshot", ta4(sh, 5u64, pss_out, 8u64)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(pss_out) == 2u32
+            assert tc(mut st, "PssFreeSnapshot", ta2(T_SELF_PROC, sh)) == 0u64
+
+            // Heap32
+            let hl = buf + 0x400u64
+            port_guest_mem.GuestMemSys.wr_u64(hl, 32u64)
+            assert tc(mut st, "Heap32ListFirst", ta2(0x840u64, hl)) == 1u64
+            assert tc(mut st, "Heap32ListNext", ta2(0x840u64, hl)) == 0u64
+            let he = buf + 0x440u64
+            port_guest_mem.GuestMemSys.wr_u64(he, 72u64)
+            assert tc(mut st, "Heap32First", ta3(he, 4242u64, T_HEAP_HAND)) == 1u64
+            assert tc(mut st, "Heap32Next", ta1(he)) == 0u64
+
+            // WER (8 exports)
+            assert tc(mut st, "WerSetFlags", ta1(0x12u64)) == 0u64
+            assert tc(mut st, "WerGetFlags", ta2(T_SELF_PROC, u32_out)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 0x12u32
+            let wf = buf + 0x4C0u64
+            t_wstr(wf, "C:\\dump.txt")
+            assert tc(mut st, "WerRegisterFile", ta3(wf, 2u64, 0u64)) == 0u64
+            assert tc(mut st, "WerUnregisterFile", ta1(wf)) == 0u64
+            assert tc(mut st, "WerRegisterMemoryBlock", ta2(buf, 64u64)) == 0u64
+            assert tc(mut st, "WerUnregisterMemoryBlock", ta1(buf)) == 0u64
+            assert tc(mut st, "WerRegisterRuntimeExceptionModule", ta2(wf, 1u64)) == 0u64
+            assert tc(mut st, "WerUnregisterRuntimeExceptionModule", ta2(wf, 1u64)) == 0u64
+
+            // Restart & execution state
+            t_wstr(wf, "--resume")
+            assert tc(mut st, "RegisterApplicationRestart", ta2(wf, 0u64)) == 0u64
+            let rsz = buf + 0x520u64
+            let rfl = buf + 0x524u64
+            port_guest_mem.GuestMemSys.wr_u32(rsz, 32u32)
+            assert tc(mut st, "GetApplicationRestartSettings", ta4(T_SELF_PROC, dst, rsz, rfl)) == 0u64
+            assert t_rwstr(dst) == "--resume"
+            assert tc(mut st, "UnregisterApplicationRestart", ta0()) == 0u64
+            assert tc(mut st, "SetThreadExecutionState", ta1(0x8000_0001u64)) == 0x8000_0000u64
+            assert (current_system_execution_state(st) & 1u32) != 0u32
+
+            // Power requests (9 exports)
+            let rc = buf + 0x560u64
+            t_wstr(wf, "playback")
+            port_guest_mem.GuestMemSys.wr_u32(rc, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(rc + 4u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(rc + 8u64, wf)
+            let ph = tc(mut st, "PowerCreateRequest", ta1(rc))
+            assert ph != win32_abi_core.INVALID_HANDLE_VALUE
+            assert tc(mut st, "PowerSetRequest", ta2(ph, 0u64)) == 1u64 // Display
+            assert (current_system_execution_state(st) & 2u32) != 0u32
+            assert duplicate_handle(mut st, ph, 0x7800u64)
+            assert tc(mut st, "PowerClearRequest", ta2(0x7800u64, 0u64)) == 1u64
+            assert close_handle(mut st, 0x7800u64)
+            assert close_handle(mut st, ph)
+            assert tc(mut st, "GetDevicePowerState", ta2(0x400u64, u32_out)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(u32_out) == 1u32
+            assert tc(mut st, "GetDevicePowerState", ta2(0x404u64, u32_out)) == 0u64
+            assert tc(mut st, "RequestDeviceWakeup", ta1(0x400u64)) == 0u64
+            assert tc(mut st, "CancelDeviceWakeupRequest", ta1(0x400u64)) == 0u64
+            assert tc(mut st, "RequestWakeupLatency", ta1(0u64)) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_NOT_SUPPORTED
+            assert tc(mut st, "SetSystemPowerState", ta2(1u64, 0u64)) == 0u64
+
+            // Recovery (3 exports)
+            assert tc(mut st, "RegisterApplicationRecoveryCallback", ta4(T_CB_RECOVERY, 0x99u64, 5000u64, 0u64)) == 0u64
+            assert tc(mut st, "ApplicationRecoveryInProgress", ta1(u32_out)) == win32_abi_core.E_FAIL.to_u32().to_u64()
+            let _ = tc(mut st, "ApplicationRecoveryFinished", ta1(1u64))
+            assert recover_submitted_application(mut st, .None).is_none()
+            assert std.sync.Shared.with_mutex(mock_h) { mut s => s.rec_cb_calls == 1u32 }
+
+            // Debug (5 exports)
+            assert tc(mut st, "DebugSetProcessKillOnExit", ta1(1u64)) == 1u64
+            assert tc(mut st, "DebugBreakProcess", ta1(T_CHILD_PROC)) == 1u64
+            assert tc(mut st, "ContinueDebugEvent", ta3(5151u64, 1u64, 0x0001_0002u64)) == 1u64
+            std.sync.Shared.with_mutex(mock_h) { mut s => s.dbg_wide_once = true }
+            let ev = buf + 0x600u64
+            assert tc(mut st, "WaitForDebugEvent", ta2(ev, 10u64)) == 1u64
+            assert tc(mut st, "WaitForDebugEventEx", ta2(ev, 10u64)) == 1u64
+
+            // Start (9 exports)
+            let si = buf + 0x700u64
+            let pinf = buf + 0x780u64
+            port_guest_mem.GuestMemSys.wr_u32(si, 104u32)
+            assert tc(mut st, "CreateProcessAsUserA", tas(rsp, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf])) == 1u64
+            assert tc(mut st, "CreateProcessAsUserW", tas(rsp, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf])) == 1u64
+            assert tc(mut st, "CreateProcessAsUserW", tas(rsp, T_TOKEN_DESKTOP, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf])) == 0u64
+            assert t_last_err() == ERROR_BAD_TOKEN_TYPE
+            let nt = buf + 0x7E0u64
+            assert tc(mut st, "CreateProcessInternalA", tas(rsp, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf, 0u64])) == 1u64
+            assert tc(mut st, "CreateProcessInternalW", tas(rsp, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf, 0u64])) == 1u64
+            assert tc(mut st, "CreateProcessInternalW", tas(rsp, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, si, pinf, nt])) == 0u64
+            assert t_last_err() == win32_abi_core.ERROR_NOT_SUPPORTED
+            let _ = tc(mut st, "RegisterWaitForInputIdle", ta1(T_CB_THREAD))
+            let cmd = buf + 0x800u64
+            t_astr(cmd, "tool --help")
+            assert tc(mut st, "WinExec", ta2(cmd, 1u64)) > 31u64
+            let lm_name = buf + 0x840u64
+            let lm_args = buf + 0x860u64
+            let lm_pb = buf + 0x880u64
+            t_astr(lm_name, "tool")
+            port_guest_mem.GuestMemSys.wr_u8(lm_args, 2u8)
+            port_guest_mem.GuestMemSys.wr_u8(lm_args + 1u64, 45u8)
+            port_guest_mem.GuestMemSys.wr_u8(lm_args + 2u64, 118u8)
+            port_guest_mem.GuestMemSys.wr_u64(lm_pb + 8u64, lm_args)
+            assert tc(mut st, "LoadModule", ta2(lm_name, lm_pb)) > 31u64
+
+            let rsrc = buf + 0x900u64
+            let rdst = buf + 0x910u64
+            let rcnt = buf + 0x920u64
+            port_guest_mem.GuestMemSys.wr_u64(rsrc, 0x0102_0304_0506_0708u64)
+            assert tc(mut st, "Toolhelp32ReadProcessMemory", tas(rsp, 4242u64, rsrc, rdst, 8u64, [rcnt])) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(rdst) == 0x0102_0304_0506_0708u64
+            assert port_guest_mem.GuestMemSys.rd_u64(rcnt) == 8u64
+            on_thread_exit(mut st, 101u32)
+        }
+    }
+}
