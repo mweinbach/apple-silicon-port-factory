@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{preview.rs,preview/model.rs,
+// preview/render.rs} (adapted from Wine 12.0-rc2 dlls/msi/dialog.c and
+// include/msiquery.h).
+// Copyright 2005 Mike McCormack and Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MSI authoring UI preview (`MsiEnableUIPreview`, `MsiPreviewDialogA/W`,
+/// `MsiPreviewBillboardA/W`). Owner-thread bound, inactive modeless dialogs
+/// emitted exclusively with standard USER32 atoms (`0x80` Button, `0x82` Static).
+namespace win32_msi_core
+
+priv const PV_MAX_CONTROLS: u64 = 256u64
+priv const PV_MAX_TEXT: u64 = 4096u64
+priv const PV_VISIBLE: u32 = 1u32
+priv const PV_ENABLED: u32 = 2u32
+priv const PV_NO_PREFIX: u32 = 0x20000u32
+priv const PV_NO_WRAP: u32 = 0x40000u32
+priv const PV_FACE: str = "MS Sans Serif"
+
+@derive(Copy, Eq)
+priv enum PreviewKind {
+    Text
+    Button
+    Billboard
+}
+
+priv struct PreviewItem {
+    pub name: str
+    pub kind: PreviewKind
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub caption: str
+    pub style: u32
+    pub id: u16
+    pub next: str
+}
+
+priv struct PreviewModel {
+    pub title: str
+    pub hcenter: i32
+    pub vcenter: i32
+    pub width: i32
+    pub height: i32
+    pub minimize: bool
+    pub items: Vec<PreviewItem>
+}
+
+priv fn pv_text(tbl: MsiTable, row: [FieldVal], col: str) -> Option<str> {
+    let .Some(ci) = tbl.col_index(col) else { return .None }
+    if ci >= row.len() { return .None }
+    match row[ci] {
+        .Str(s) if s.len() <= PV_MAX_TEXT && !str_contains_byte(s, 0u8) => .Some(s.clone())
+        .Null => .Some("")
+        _ => .None
+    }
+}
+
+priv fn pv_number(tbl: MsiTable, row: [FieldVal], col: str, max_v: i32) -> Option<i32> {
+    let .Some(ci) = tbl.col_index(col) else { return .None }
+    if ci >= row.len() { return .None }
+    match row[ci] {
+        .Int(n) if n >= 0i32 && n <= max_v => .Some(n)
+        .Null if col == "Attributes" => .Some(0i32)
+        _ => .None
+    }
+}
+
+priv fn pv_id(tbl: MsiTable, row: [FieldVal], col: str) -> Option<str> {
+    let .Some(s) = pv_text(tbl, row, col) else { return .None }
+    if valid_msi_id(s) { .Some(move s) } else { .None }
+}
+
+priv fn pv_single_row(db: MsiDatabase, table_name: str, key: str) -> Option<(MsiTable, u64)> {
+    let .Some(tbl) = db.tables.get_view(table_name) else { return .None }
+    let found = std.u64.MAX
+    for r in 0u64..tbl.rows.len() {
+        if pv_id(tbl, tbl.rows[r].view_of(), table_name) is .Some(id) {
+            if id == key {
+                if found != std.u64.MAX { return .None }
+                found = r
+            }
+        }
+    }
+    if found == std.u64.MAX { .None } else { .Some((tbl.clone_table(), found)) }
+}
+
+priv fn pv_controls(db: MsiDatabase, name: str, board: bool) -> Option<Vec<PreviewItem>> {
+    let table_name = if board { "BBControl" } else { "Control" }
+    let parent_col = if board { "Billboard_" } else { "Dialog_" }
+    let .Some(tbl) = db.tables.get_view(table_name) else { return .None }
+    let items: Vec<PreviewItem> = []
+    let unique: Set<str> = Set.new()
+    for r in 0u64..tbl.rows.len() {
+        let row = tbl.rows[r].view_of()
+        let .Some(pid) = pv_id(tbl, row, parent_col) else { continue }
+        if pid != name { continue }
+        let .Some(key) = pv_id(tbl, row, table_name) else { return .None }
+        if items.len() >= PV_MAX_CONTROLS || !unique.insert(key.clone()) { return .None }
+        let .Some(attrs_i) = pv_number(tbl, row, "Attributes", std.i32.MAX) else { return .None }
+        let attrs = attrs_i.cast_unsigned()
+        let .Some(ty) = pv_text(tbl, row, "Type") else { return .None }
+        let kind: PreviewKind = if ty == "Text" {
+            .Text
+        } else if ty == "PushButton" && !board {
+            .Button
+        } else if ty == "Billboard" && !board {
+            .Billboard
+        } else {
+            return .None
+        }
+        let allowed: u32 = match kind {
+            .Text => PV_VISIBLE | PV_ENABLED | PV_NO_PREFIX | PV_NO_WRAP
+            _ => PV_VISIBLE | PV_ENABLED
+        }
+        if (attrs & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 { return .None }
+        let style: u32 = 0x4000_0000u32 // WS_CHILD
+        if (attrs & PV_VISIBLE) != 0u32 { style = style | 0x1000_0000u32 }
+        if !(kind is .Billboard) && (attrs & PV_ENABLED) == 0u32 { style = style | 0x0800_0000u32 }
+        if (attrs & PV_NO_PREFIX) != 0u32 { style = style | 0x80u32 }
+        if (attrs & PV_NO_WRAP) != 0u32 { style = style | 0x0Cu32 }
+        let .Some(text) = pv_text(tbl, row, "Text") else { return .None }
+        if (kind is .Billboard) && !text.is_empty() { return .None }
+        if !board {
+            let .Some(prop) = pv_text(tbl, row, "Property") else { return .None }
+            let .Some(help) = pv_text(tbl, row, "Help") else { return .None }
+            if !prop.is_empty() || !help.is_empty() { return .None }
+        }
+        let next = if board { "" } else { pv_text(tbl, row, "Control_Next") ?? return .None }
+        let .Some(x) = pv_number(tbl, row, "X", 32767i32) else { return .None }
+        let .Some(y) = pv_number(tbl, row, "Y", 32767i32) else { return .None }
+        let .Some(w) = pv_number(tbl, row, "Width", 32767i32) else { return .None }
+        let .Some(h) = pv_number(tbl, row, "Height", 32767i32) else { return .None }
+        let cid = (100u64 + items.len()).to_u16()
+        items.push(PreviewItem {
+            name: move key, kind, x, y, w, h, caption: move text, style, id: cid, next: move next
+        })
+    }
+    if items.is_empty() { .None } else { .Some(move items) }
+}
+
+priv fn read_preview_model(db: MsiDatabase, name: str, board: bool) -> Option<PreviewModel> {
+    if board {
+        let _ = pv_single_row(db, "Billboard", name) ?? return .None
+        let .Some(items) = pv_controls(db, name, true) else { return .None }
+        return .Some(PreviewModel {
+            title: "", hcenter: 0i32, vcenter: 0i32, width: 0i32, height: 0i32, minimize: false, items: move items
+        })
+    }
+    let .Some((dtbl, ridx)) = pv_single_row(db, "Dialog", name) else { return .None }
+    let drow = dtbl.rows[ridx].view_of()
+    let .Some(flags) = pv_number(dtbl, drow, "Attributes", std.i32.MAX) else { return .None }
+    if (flags & (0i32 ^ (1i32 | 2i32 | 4i32 | 16i32) ^ -1i32)) != 0i32 { return .None }
+    if db.tables.get_view("ControlCondition") is .Some(cc) {
+        for r in 0u64..cc.rows.len() {
+            match pv_id(cc, cc.rows[r].view_of(), "Dialog_") {
+                .None => return .None
+                .Some(d) if d == name => return .None
+                _ => {}
+            }
+        }
+    }
+    if db.get_property("DefaultUIFont") is .Some(font) {
+        if !font.is_empty() { return .None }
+    }
+    let .Some(items) = pv_controls(db, name, false) else { return .None }
+    let .Some(first) = pv_id(dtbl, drow, "Control_First") else { return .None }
+    let next = first.clone()
+    let ordered: Vec<PreviewItem> = Vec.with_capacity(items.len())
+    while !next.is_empty() {
+        let at = std.u64.MAX
+        for i in 0u64..items.len() {
+            if items[i].name == next {
+                at = i
+                break
+            }
+        }
+        if at == std.u64.MAX { return .None }
+        let .Ok(item) = try items.remove(at) else { return .None }
+        next = item.next.clone()
+        item.next = ""
+        if item.kind is .Button { item.style = item.style | 0x0001_0000u32 }
+        ordered.push(move item)
+        if next == first { break }
+    }
+    for i in 0u64..items.len() {
+        if !items[i].next.is_empty() { return .None }
+    }
+    let rest: Vec<PreviewItem> = []
+    while (try items.pop()) is .Ok(item) { rest.push(move item) }
+    while (try rest.pop()) is .Ok(item) { ordered.push(move item) }
+    let .Some(def_btn) = pv_text(dtbl, drow, "Control_Default") else { return .None }
+    let .Some(can_btn) = pv_text(dtbl, drow, "Control_Cancel") else { return .None }
+    if !def_btn.is_empty() {
+        let found = for i in 0u64..ordered.len() {
+            if ordered[i].name == def_btn && (ordered[i].kind is .Button) {
+                ordered[i].style = ordered[i].style | 1u32
+                ordered[i].id = 1u16
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .None }
+    }
+    if !can_btn.is_empty() {
+        let found = for i in 0u64..ordered.len() {
+            if ordered[i].name == can_btn && (ordered[i].kind is .Button) {
+                if can_btn != def_btn { ordered[i].id = 2u16 }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .None }
+    }
+    let .Some(title) = pv_text(dtbl, drow, "Title") else { return .None }
+    let .Some(hc) = pv_number(dtbl, drow, "HCentering", 100i32) else { return .None }
+    let .Some(vc) = pv_number(dtbl, drow, "VCentering", 100i32) else { return .None }
+    let .Some(w) = pv_number(dtbl, drow, "Width", 32767i32) else { return .None }
+    let .Some(h) = pv_number(dtbl, drow, "Height", 32767i32) else { return .None }
+    .Some(PreviewModel {
+        title: move title, hcenter: hc, vcenter: vc, width: w, height: h, minimize: (flags & 4i32) != 0i32, items: move ordered
+    })
+}
+
+priv fn push_utf16_z(mut bytes: Vec<u8>, text: str) {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    for i in 0u64..units.len() { push_u16_le(mut bytes, units[i]) }
+    push_u16_le(mut bytes, 0u16)
+}
+
+priv fn scaled_i32(value: i32, num: i32, den: i32) -> Option<i32> {
+    if den <= 0i32 { return .None }
+    let prod = value.to_i64() * num.to_i64()
+    let sign: i64 = if prod < 0i64 { -1i64 } else if prod > 0i64 { 1i64 } else { 0i64 }
+    let adj = sign * (den / 2i32).to_i64()
+    let q = (prod + adj) / den.to_i64()
+    if q < std.i32.MIN.to_i64() || q > std.i32.MAX.to_i64() { .None } else { .Some(q.to_i32()) }
+}
+
+priv fn to_i16_checked(v: i32) -> Option<i16> {
+    if v < -32768i32 || v > 32767i32 { .None } else { .Some(v.to_i16()) }
+}
+
+priv fn build_dlg_template(model: PreviewModel, parent: u64) -> Option<Vec<u8>> needs { MsiCoreHost } {
+    let fm = MsiCoreHost.preview_font_metrics()
+    if !fm.ok || fm.width <= 0i32 || fm.height <= 0i32 { return .None }
+    let fw = fm.width
+    let fh = fm.height
+    let style: u32 = 0u32
+    let bx: i16 = 0i16
+    let by: i16 = 0i16
+    let bw: i16 = 0i16
+    let bh: i16 = 0i16
+    if parent == 0u64 {
+        style = 0x00C8_0040u32 | if model.minimize { 0x0002_0000u32 } else { 0u32 }
+        let .Some(cx) = scaled_i32(model.width, fh, 12i32) else { return .None }
+        let .Some(cy) = scaled_i32(model.height, fh, 12i32) else { return .None }
+        let .Some(mx) = scaled_i32(MsiCoreHost.get_system_metrics(0i32), model.hcenter, 100i32) else { return .None }
+        let .Some(my) = scaled_i32(MsiCoreHost.get_system_metrics(1i32), model.vcenter, 100i32) else { return .None }
+        let left = mx - (cx / 2i32)
+        let top = my - (cy / 2i32)
+        bx = to_i16_checked(scaled_i32(left, 4i32, fw) ?? return .None) ?? return .None
+        by = to_i16_checked(scaled_i32(top, 8i32, fh) ?? return .None) ?? return .None
+        bw = to_i16_checked(scaled_i32(cx, 4i32, fw) ?? return .None) ?? return .None
+        bh = to_i16_checked(scaled_i32(cy, 8i32, fh) ?? return .None) ?? return .None
+    } else {
+        let rc = MsiCoreHost.preview_get_client_rect(parent)
+        if !rc.ok { return .None }
+        style = 0x4000_0440u32
+        bw = to_i16_checked(scaled_i32(rc.right - rc.left, 4i32, fw) ?? return .None) ?? return .None
+        bh = to_i16_checked(scaled_i32(rc.bottom - rc.top, 8i32, fh) ?? return .None) ?? return .None
+    }
+    let bytes: Vec<u8> = []
+    push_u32_le(mut bytes, style)
+    push_u32_le(mut bytes, 0u32)
+    push_u16_le(mut bytes, model.items.len().to_u16())
+    push_u16_le(mut bytes, i16_to_u16(bx))
+    push_u16_le(mut bytes, i16_to_u16(by))
+    push_u16_le(mut bytes, i16_to_u16(bw))
+    push_u16_le(mut bytes, i16_to_u16(bh))
+    push_u32_le(mut bytes, 0u32)
+    push_utf16_z(mut bytes, model.title)
+    push_u16_le(mut bytes, 10u16)
+    push_utf16_z(mut bytes, PV_FACE)
+    for i in 0u64..model.items.len() {
+        while (bytes.len() & 3u64) != 0u64 { bytes.push(0u8) }
+        let it = model.items[i]
+        push_u32_le(mut bytes, it.style)
+        push_u32_le(mut bytes, 0u32)
+        let px = scaled_i32(it.x, fh, 12i32) ?? return .None
+        let py = scaled_i32(it.y, fh, 12i32) ?? return .None
+        let pw = scaled_i32(it.w, fh, 12i32) ?? return .None
+        let ph = scaled_i32(it.h, fh, 12i32) ?? return .None
+        let dx = to_i16_checked(scaled_i32(px, 4i32, fw) ?? return .None) ?? return .None
+        let dy = to_i16_checked(scaled_i32(py, 8i32, fh) ?? return .None) ?? return .None
+        let dw = to_i16_checked(scaled_i32(pw, 4i32, fw) ?? return .None) ?? return .None
+        let dh = to_i16_checked(scaled_i32(ph, 8i32, fh) ?? return .None) ?? return .None
+        push_u16_le(mut bytes, i16_to_u16(dx))
+        push_u16_le(mut bytes, i16_to_u16(dy))
+        push_u16_le(mut bytes, i16_to_u16(dw))
+        push_u16_le(mut bytes, i16_to_u16(dh))
+        push_u16_le(mut bytes, it.id)
+        push_u16_le(mut bytes, 0xFFFFu16)
+        let atom: u16 = if it.kind is .Button { 0x80u16 } else { 0x82u16 }
+        push_u16_le(mut bytes, atom)
+        push_utf16_z(mut bytes, it.caption)
+        push_u16_le(mut bytes, 0u16)
+    }
+    .Some(move bytes)
+}
+
+priv fn format_preview_label(
+    st: MsiCoreState,
+    db_id: u32,
+    props: Map<str, str>,
+    plan: FeaturePlan,
+    label: str,
+) -> Option<str> needs { MsiCoreHost } {
+    let fields: Vec<Option<str>> = [.Some(label.clone())]
+    let .Ok((text, _)) = render_with_props(st, label, props, plan, db_id, fields.view_of(), FMT_MAX_WORK) else {
+        return .None
+    }
+    if text.len() > PV_MAX_TEXT
+        || str_contains_byte(text, 0u8)
+        || text.starts_with("{\\")
+        || text.starts_with("{&")
+        || text.starts_with("\u{FFFF}")
+    {
+        return .None
+    }
+    .Some(move text)
+}
+
+priv fn load_and_format_model(st: MsiCoreState, db_id: u32, name: str, board: bool) -> Option<PreviewModel> needs { MsiCoreHost } {
+    let .Some(db) = st.db_pool.get_view(db_id) else { return .None }
+    let .Some(model) = read_preview_model(db, name, board) else { return .None }
+    let props = build_initial_properties(db)
+    populate_standard_folders(mut props)
+    let plan = FeaturePlan.empty()
+    let .Some(ftitle) = format_preview_label(st, db_id, props, plan, model.title) else { return .None }
+    model.title = move ftitle
+    for i in 0u64..model.items.len() {
+        let .Some(fc) = format_preview_label(st, db_id, props, plan, model.items[i].caption) else {
+            return .None
+        }
+        model.items[i].caption = move fc
+    }
+    .Some(move model)
+}
+
+priv fn create_owned_dialog(model: PreviewModel, parent: u64) -> Option<u64> needs { MsiCoreHost } {
+    let .Some(tpl) = build_dlg_template(model, parent) else { return .None }
+    let hwnd = MsiCoreHost.preview_create_dialog(tpl.view_of(), parent)
+    if hwnd == 0u64 { return .None }
+    for i in 0u64..model.items.len() {
+        if MsiCoreHost.preview_get_dlg_item(hwnd, model.items[i].id.to_i32()) == 0u64 {
+            MsiCoreHost.preview_destroy_window(hwnd)
+            return .None
+        }
+    }
+    .Some(hwnd)
+}
+
+priv fn open_active_preview(model: PreviewModel) -> Option<ActivePreview> needs { MsiCoreHost } {
+    let .Some(hwnd) = create_owned_dialog(model, 0u64) else { return .None }
+    let boards: Map<str, PreviewBoard> = Map.new()
+    for i in 0u64..model.items.len() {
+        if model.items[i].kind is .Billboard {
+            let hid = model.items[i].id.to_i32()
+            let hhost = MsiCoreHost.preview_get_dlg_item(hwnd, hid)
+            if hhost == 0u64 {
+                MsiCoreHost.preview_destroy_window(hwnd)
+                return .None
+            }
+            boards.insert(model.items[i].name.clone(), PreviewBoard {
+                host_id: hid, host_hwnd: hhost, panel_hwnd: 0u64
+            })
+        }
+    }
+    if !MsiCoreHost.preview_show_dialog(hwnd) || !MsiCoreHost.preview_is_window(hwnd) {
+        MsiCoreHost.preview_destroy_window(hwnd)
+        return .None
+    }
+    .Some(ActivePreview { dialog_hwnd: hwnd, boards: move boards })
+}
+
+pub fn msi_enable_ui_preview(
+    mut st: MsiCoreState,
+    h_database: u32,
+    out_preview_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if out_preview_va == 0u64 || MsiCoreHost.is_inaccessible(out_preview_va, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let db_id = match st.databases.values.lookup(h_database) {
+        .Some(id) => {
+            retain_db(mut st, id)
+            id
+        }
+        .None => return ERROR_INVALID_HANDLE
+    }
+    let tid = MsiCoreHost.current_thread_id()
+    let h = st.previews.insert(PreviewSession {
+        db_id, owner_tid: tid, active: .None, updating: false
+    })
+    if h == 0u32 {
+        release_db(mut st, db_id)
+        return ERROR_OUTOFMEMORY
+    }
+    let _ = wr_u32(out_preview_va, h)
+    ERROR_SUCCESS
+}
+
+priv fn update_preview(
+    mut st: MsiCoreState,
+    handle: u32,
+    control: Option<str>,
+    name: Option<str>,
+) -> u32 needs { MsiCoreHost } {
+    let tid = MsiCoreHost.current_thread_id()
+    let .Some(sess) = st.previews.values.remove(handle) else { return ERROR_INVALID_HANDLE }
+    if sess.owner_tid != tid {
+        st.previews.values.insert(handle, move sess)
+        return ERROR_INVALID_HANDLE
+    }
+    if sess.updating {
+        st.previews.values.insert(handle, move sess)
+        return ERROR_FUNCTION_FAILED
+    }
+    let db_id = sess.db_id
+    retain_db(mut st, db_id)
+    let active = std.mem.replace(mut sess.active, .None)
+    sess.updating = true
+    st.previews.values.insert(handle, move sess)
+
+    let success = false
+    match control {
+        .Some(ctrl_name) => {
+            let board_model: Option<PreviewModel> = match name {
+                .Some(bname) => load_and_format_model(st, db_id, bname, true)
+                .None => .None
+            }
+            let have_model = name.is_none() || board_model.is_some()
+            if have_model {
+                if std.mem.replace(mut active, .None) is .Some(act0) {
+                    let act = act0.clone()
+                    if act.boards.remove(ctrl_name) is .Some(board0) {
+                        let board = board0
+                        let valid_host = act.dialog_hwnd != 0u64
+                            && MsiCoreHost.preview_get_dlg_item(act.dialog_hwnd, board.host_id) == board.host_hwnd
+                        if valid_host {
+                            let new_panel: u64 = 0u64
+                            let ok_new = true
+                            if board_model is .Some(bm) {
+                                match create_owned_dialog(bm, board.host_hwnd) {
+                                    .Some(nh) => { new_panel = nh }
+                                    .None => { ok_new = false }
+                                }
+                            }
+                            if ok_new {
+                                if board.panel_hwnd != 0u64 {
+                                    MsiCoreHost.preview_destroy_window(board.panel_hwnd)
+                                    board.panel_hwnd = 0u64
+                                }
+                                if new_panel != 0u64 {
+                                    if MsiCoreHost.preview_show_dialog(new_panel)
+                                        && MsiCoreHost.preview_is_window(new_panel)
+                                    {
+                                        board.panel_hwnd = new_panel
+                                        success = true
+                                    } else {
+                                        MsiCoreHost.preview_destroy_window(new_panel)
+                                    }
+                                } else {
+                                    success = true
+                                }
+                            }
+                        }
+                        act.boards.insert(ctrl_name.clone(), move board)
+                    }
+                    active = .Some(move act)
+                }
+            }
+        }
+        .None => {
+            if std.mem.replace(mut active, .None) is .Some(old) {
+                destroy_active_preview(old)
+            }
+            match name {
+                .None => { success = true }
+                .Some(dname) => {
+                    if load_and_format_model(st, db_id, dname, false) is .Some(dm) {
+                        if open_active_preview(dm) is .Some(opened) {
+                            active = .Some(move opened)
+                            success = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release_db(mut st, db_id)
+    let .Some(sess2) = st.previews.values.remove(handle) else {
+        if active is .Some(dangling) { destroy_active_preview(dangling) }
+        return ERROR_INVALID_HANDLE
+    }
+    sess2.updating = false
+    sess2.active = move active
+    st.previews.values.insert(handle, move sess2)
+    if success { ERROR_SUCCESS } else { ERROR_FUNCTION_FAILED }
+}
+
+priv fn preview_name_arg(va: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .Ok(.None) }
+    match read_strict_text(va, wide, 73u64) {
+        .Some(s) => .Ok(.Some(move s))
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn msi_preview_dialog(mut st: MsiCoreState, h: u32, dlg_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    let val = match preview_name_arg(dlg_va, wide) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    update_preview(mut st, h, .None, val)
+}
+
+pub fn msi_preview_billboard(mut st: MsiCoreState, h: u32, ctrl_va: u64, board_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if ctrl_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ctrl = match preview_name_arg(ctrl_va, wide) {
+        .Ok(.Some(s)) if !s.is_empty() => move s
+        _ => return ERROR_INVALID_PARAMETER
+    }
+    let val = match preview_name_arg(board_va, wide) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    update_preview(mut st, h, .Some(move ctrl), val)
+}
+
+/// Host callback when USER32 destroys a preview dialog or billboard window.
+pub fn MsiCoreState.notify_preview_window_destroyed(mut st: MsiCoreState, hwnd: u64) {
+    if hwnd == 0u64 || st.destroyed { return }
+    let keys = st.previews.keys_vec()
+    for h in keys {
+        let .Some(sess) = st.previews.values.remove(h) else { continue }
+        if std.mem.replace(mut sess.active, .None) is .Some(act0) {
+            let act = act0.clone()
+            if act.dialog_hwnd == hwnd { act.dialog_hwnd = 0u64 }
+            let bk: Vec<str> = []
+            let bkv = act.boards.keys_view()
+            for i in 0u64..bkv.len() { bk.push(bkv[i].clone()) }
+            for bn in bk {
+                if act.boards.remove(bn) is .Some(b0) {
+                    let b = b0
+                    if b.panel_hwnd == hwnd { b.panel_hwnd = 0u64 }
+                    act.boards.insert(bn.clone(), move b)
+                }
+            }
+            sess.active = .Some(move act)
+        }
+        st.previews.values.insert(h, move sess)
+    }
+}

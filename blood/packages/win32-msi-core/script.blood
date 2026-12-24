@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/feature/script.rs ([MS-GPSI]
+// sections 2.2.4, 2.2.4.1, 2.2.4.2; Wine 12.0-rc2 dlls/msi/msi.spec ordinals
+// 68 and 69, Copyright 2002-2005 Mike McCormack for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MsiGetProductInfoFromScriptA/W`: read-only `[MS-GPSI]` application advertise
+/// script (`.aas`) parser. No record is executed and no embedded source is opened.
+namespace win32_msi_core
+
+priv const SCRIPT_SIGNATURE: u32 = 1_397_708_873u32
+
+priv enum ScriptArg {
+    Null
+    Integer(u32)
+    Ascii(str)
+    Wide(str)
+}
+
+priv fn ScriptArg.text(a: ScriptArg) -> Option<str> {
+    match a {
+        .Ascii(s) => .Some(s.clone())
+        .Wide(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn ScriptArg.is_int(a: ScriptArg) -> bool { a is .Integer(_) }
+
+priv struct ScriptInfo {
+    pub product: str
+    pub name: str
+    pub package: str
+    pub version: u32
+    pub language: u16
+}
+
+priv fn read_script_arg(data: [u8], pos_in: u64) -> Option<(ScriptArg, u64)> {
+    let pos = pos_in
+    let word = u16_le(data, pos) ?? return .None
+    pos += 2u64
+    if word == 0u16 || word == 0x8000u16 { return .Some((.Null, pos)) }
+    if word == 0x4000u16 {
+        let v = u32_le(data, pos) ?? return .None
+        return .Some((.Integer(v), pos + 4u64))
+    }
+    let kind: u32 = 0u32
+    let len: u64 = 0u64
+    if word == 0xC000u16 {
+        let tag = u32_le(data, pos) ?? return .None
+        pos += 4u64
+        len = (tag & 0x3FFF_FFFFu32).to_u64()
+        if len <= 0x3FFFu64 { return .None }
+        kind = tag >> 30u32
+    } else {
+        kind = (word >> 14u16).to_u32()
+        len = (word & 0x3FFFu16).to_u64()
+    }
+    if kind == 0u32 {
+        let padded = if (len & 1u64) != 0u64 { len + 1u64 } else { len }
+        let .Some(end_pad) = checked_add64(pos, padded) else { return .None }
+        if end_pad > data.len() { return .None }
+        let raw = data[pos..pos + len]
+        for i in 0u64..raw.len() {
+            if raw[i] >= 128u8 || raw[i] == 0u8 { return .None }
+        }
+        let .Ok(s) = try std.text.from_utf8_slice(raw) else { return .None }
+        .Some((.Ascii(move s), end_pad))
+    } else if kind == 3u32 {
+        let .Some(blen) = checked_mul64(len, 2u64) else { return .None }
+        let .Some(end) = checked_add64(pos, blen) else { return .None }
+        if end > data.len() { return .None }
+        let raw = data[pos..end]
+        let .Ok(s) = try win32_rt_base.utf16le_to_utf8(raw) else { return .None }
+        if str_contains_byte(s, 0u8) { return .None }
+        .Some((.Wide(move s), end))
+    } else {
+        .None
+    }
+}
+
+priv fn read_script_record(data: [u8], pos_in: u64, opcode: u8) -> Option<(Vec<ScriptArg>, u64)> {
+    if pos_in + 2u64 > data.len() { return .None }
+    if data[pos_in] != opcode { return .None }
+    let count = data[pos_in + 1u64].to_u64()
+    let pos = pos_in + 2u64
+    let args: Vec<ScriptArg> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let .Some((arg, next)) = read_script_arg(data, pos) else { return .None }
+        args.push(move arg)
+        pos = next
+    }
+    .Some((move args, pos))
+}
+
+priv fn arg_u32(a: ScriptArg) -> Option<u32> {
+    match a {
+        .Integer(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn arg_ascii(a: ScriptArg) -> Option<str> {
+    match a {
+        .Ascii(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn read_publish_rec(data: [u8], pos: u64, code: str) -> Option<u64> {
+    let .Some((args, next)) = read_script_record(data, pos, 16u8) else { return .None }
+    if args.len() != 1u64 { return .None }
+    let .Some(pkg) = arg_ascii(args[0u64]) else { return .None }
+    if eq_ascii_icase(pkg, code) { .Some(next) } else { .None }
+}
+
+priv fn read_sources_rec(data: [u8], pos: u64) -> Option<u64> {
+    let .Some((args, next)) = read_script_record(data, pos, 9u8) else { return .None }
+    if args.len() < 6u64 { return .None }
+    if !(args[0u64] is .Null) || !(args[1u64] is .Null) { return .None }
+    if args[2u64].is_int() || args[3u64].is_int() { return .None }
+    let .Some(count) = arg_u32(args[4u64]) else { return .None }
+    let .Some(media_len) = checked_mul64(count.to_u64(), 3u64) else { return .None }
+    let .Some(expected_len) = checked_add64(6u64, media_len) else { return .None }
+    if args.len() != expected_len { return .None }
+    if args[args.len() - 1u64].text().is_none() { return .None }
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let base = 5u64 + i * 3u64
+        let .Some(disk_id) = arg_u32(args[base]) else { return .None }
+        if disk_id < 1u32 || disk_id > 0x7FFFu32 { return .None }
+        if args[base + 1u64].is_int() || args[base + 2u64].is_int() { return .None }
+        i += 1u64
+    }
+    .Some(next)
+}
+
+pub fn parse_advertise_script(data: [u8]) -> Option<ScriptInfo> {
+    let .Some((hdr, p1)) = read_script_record(data, 0u64, 2u8) else { return .None }
+    if hdr.len() != 9u64 { return .None }
+    if (arg_u32(hdr[0u64]) ?? 0u32) != SCRIPT_SIGNATURE { return .None }
+    let _ = arg_u32(hdr[1u64]) ?? return .None
+    let date = arg_u32(hdr[2u64]) ?? return .None
+    let language = arg_u32(hdr[3u64]) ?? return .None
+    let platform = arg_u32(hdr[4u64]) ?? return .None
+    if (arg_u32(hdr[5u64]) ?? 0u32) != 3u32 { return .None }
+    let major = arg_u32(hdr[6u64]) ?? return .None
+    let minor = arg_u32(hdr[7u64]) ?? return .None
+    if (arg_u32(hdr[8u64]) ?? 1u32) != 0u32 { return .None }
+    if platform != 0u32 && platform != 0x60000u32 && platform != 0x90000u32 { return .None }
+    if major != 21u32 || minor != 4u32 { return .None }
+    let _ = dos_timestamp(date) ?? return .None
+
+    let .Some((args, p2)) = read_script_record(data, p1, 4u8) else { return .None }
+    if args.len() != 16u64 { return .None }
+    let .Some(product) = arg_ascii(args[0u64]) else { return .None }
+    let .Some(name) = args[1u64].text() else { return .None }
+    let .Some(package) = args[2u64].text() else { return .None }
+    let lcid = arg_u32(args[3u64]) ?? return .None
+    let version = arg_u32(args[4u64]) ?? return .None
+    let s5 = arg_u32(args[5u64]) ?? return .None
+    let s6 = arg_u32(args[6u64]) ?? return .None
+    if s5 > 1u32 || s6 != 0u32 { return .None }
+    if !(args[7u64] is .Null) && !(args[7u64] is .Ascii(_)) { return .None }
+    if args[8u64].is_int() { return .None }
+    let .Some(pkg_code) = arg_ascii(args[9u64]) else { return .None }
+    if !(args[10u64] is .Null) || !(args[11u64] is .Null) { return .None }
+    let f12 = arg_u32(args[12u64]) ?? return .None
+    let f13 = arg_u32(args[13u64]) ?? return .None
+    let f14 = arg_u32(args[14u64]) ?? return .None
+    let f15 = arg_u32(args[15u64]) ?? return .None
+    if f12 > 1u32 || f13 > 1u32 || f14 != 0u32 || f15 > 6u32 { return .None }
+    if language != lcid || !is_valid_guid_braced(product) || !is_valid_guid_braced(pkg_code) {
+        return .None
+    }
+    for i in 0u64..product.len() {
+        if is_ascii_lower(product.byte(i)) { return .None }
+    }
+    let p3: u64 = 0u64
+    let p4: u64 = 0u64
+    if p2 < data.len() && data[p2] == 16u8 {
+        p3 = read_publish_rec(data, p2, pkg_code) ?? return .None
+        p4 = read_sources_rec(data, p3) ?? return .None
+    } else {
+        p3 = read_sources_rec(data, p2) ?? return .None
+        p4 = read_publish_rec(data, p3, pkg_code) ?? return .None
+    }
+    let .Some((end_args, p5)) = read_script_record(data, p4, 3u8) else { return .None }
+    if end_args.len() != 3u64 || p5 != data.len() { return .None }
+    if (arg_u32(end_args[0u64]) ?? 1u32) != 0u32
+        || (arg_u32(end_args[1u64]) ?? 1u32) != 0u32
+        || (arg_u32(end_args[2u64]) ?? 1u32) != 0u32
+    {
+        return .None
+    }
+    .Some(ScriptInfo {
+        product: move product
+        name: move name
+        package: move package
+        version
+        language: (language & 0xFFFFu32).to_u16()
+    })
+}
+
+priv fn valid_script_path(path: str) -> bool {
+    if drive_letter(path).is_none() || str_contains_byte(path, 37u8) { return false }
+    let norm = path.replace("/", "\\")
+    let rest = norm[3u64..norm.len()].clone()
+    let parts = rest.split("\\")
+    for p in parts {
+        if !valid_leaf(p) { return false }
+    }
+    true
+}
+
+pub fn msi_get_product_info_from_script(
+    path_va: u64,
+    product_va: u64,
+    language_va: u64,
+    version_va: u64,
+    name_va: u64,
+    name_len_va: u64,
+    package_va: u64,
+    package_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
+    if path.is_empty()
+        || (name_va != 0u64 && name_len_va == 0u64)
+        || (package_va != 0u64 && package_len_va == 0u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !valid_script_path(path) { return ERROR_INSTALL_FAILURE }
+    let rd = MsiCoreHost.read_file_bytes(path, MAX_SCRIPT_BYTES)
+    if !rd.ok || rd.data.len() > MAX_SCRIPT_BYTES { return ERROR_INSTALL_FAILURE }
+    let .Some(info) = parse_advertise_script(rd.data.view_of()) else { return ERROR_INSTALL_FAILURE }
+    if product_va != 0u64 { write_msi_guid(info.product, product_va, wide) }
+    if language_va != 0u64 { let _ = wr_u16(language_va, info.language) }
+    if version_va != 0u64 { let _ = wr_u32(version_va, info.version) }
+    let r1 = if wide {
+        write_msi_string_w(info.name, name_va, name_len_va)
+    } else {
+        write_msi_string_a(info.name, name_va, name_len_va)
+    }
+    let r2 = if wide {
+        write_msi_string_w(info.package, package_va, package_len_va)
+    } else {
+        write_msi_string_a(info.package, package_va, package_len_va)
+    }
+    if r1 != ERROR_SUCCESS { r1 } else { r2 }
+}

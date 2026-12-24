@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/logging.rs (adapted from Wine 12.0-rc2
+// dlls/msi/{msi,package}.c and include/msi.h, copyright Mike McCormack and CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-requested MSI logging (`MsiEnableLogA/W`). Sessions retain their original
+/// destination after `MsiEnableLog` changes the default. Preserves the strict
+/// privacy boundary: never logs property values, command lines, custom action
+/// targets, or formatted dialog text.
+namespace win32_msi_core
+
+priv const LOG_APPEND: u32 = 1u32
+priv const LOG_FLUSH: u32 = 2u32
+priv const LOG_OUTOFMEMORY: u32 = 1u32
+priv const LOG_ERROR: u32 = 1u32 << 1u32
+priv const LOG_INFO: u32 = 1u32 << 4u32
+priv const LOG_SOURCE: u32 = 1u32 << 6u32
+priv const LOG_DISK: u32 = 1u32 << 7u32
+priv const LOG_START: u32 = 1u32 << 8u32
+priv const LOG_DATA: u32 = 1u32 << 9u32
+priv const LOG_PROPERTIES: u32 = 1u32 << 10u32
+priv const LOG_COMMON: u32 = 1u32 << 11u32
+priv const LOG_VERBOSE: u32 = 1u32 << 12u32
+priv const LOG_DEBUG: u32 = 1u32 << 13u32
+priv const LOG_ON_ERROR: u32 = 1u32 << 14u32
+
+priv fn valid_log_path(filename: str) -> Option<str> {
+    let path = filename.replace("/", "\\")
+    if path.len() < 4u64 { return .None }
+    if !is_ascii_alpha(path.byte(0u64)) || path.byte(1u64) != 58u8 || path.byte(2u64) != 92u8 {
+        return .None
+    }
+    let rest = path[3u64..path.len()].clone()
+    let parts = rest.split("\\")
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return .None }
+    }
+    let .Some((_, leaf)) = rsplit_sep(path) else { return .None }
+    if !valid_leaf(leaf) { return .None }
+    .Some(move path)
+}
+
+pub fn enable_log_impl(
+    mut st: MsiCoreState,
+    mode: u32,
+    file: Option<str>,
+    attributes: u32,
+) -> u32 needs { MsiCoreHost } {
+    let next_id: u32 = 0u32
+    if file is .Some(name) {
+        if name.is_empty()
+            || win32_rt_base.utf16_code_unit_len(name) >= 32768u64
+            || mode == 0u32
+            || (mode & 0xFFFF_8000u32) != 0u32
+            || (attributes & (0xFFFF_FFFFu32 ^ (LOG_APPEND | LOG_FLUSH))) != 0u32
+        {
+            return ERROR_INVALID_PARAMETER
+        }
+        if (mode & (LOG_PROPERTIES | LOG_ON_ERROR)) != 0u32 {
+            return ERROR_INVALID_PARAMETER
+        }
+        let .Some(norm) = valid_log_path(name) else { return ERROR_INSTALL_LOG_FAILURE }
+        let sink_id = MsiCoreHost.log_open(norm, (attributes & LOG_APPEND) != 0u32)
+        if sink_id == 0u64 { return ERROR_INSTALL_LOG_FAILURE }
+        let id = st.next_log_id
+        st.next_log_id += 1u32
+        st.log_pool.insert(id, MsiLog {
+            refcount: 1u32
+            mode
+            flush: (attributes & LOG_FLUSH) != 0u32
+            sink_id
+            pending: 0u8
+            failed: false
+        })
+        next_id = id
+    }
+    let old = st.active_log_id
+    st.active_log_id = next_id
+    release_log(mut st, old)
+    ERROR_SUCCESS
+}
+
+/// Automation helper matching `Installer.EnableLog(mode, filename)` (`win32-msi-b`).
+pub fn automation_enable_log(mut st: MsiCoreState, mode: str, filename: str) -> u32 needs { MsiCoreHost } {
+    if filename.is_empty() {
+        return enable_log_impl(mut st, 0u32, .None, 0u32)
+    }
+    let mask: u32 = 0u32
+    let attrs: u32 = 0u32
+    for i in 0u64..mode.len() {
+        let ch = to_ascii_lower(mode.byte(i))
+        match ch {
+            105u8 => { mask = mask | LOG_INFO } // 'i'
+            119u8 => { mask = mask | (1u32 << 2u32) } // 'w'
+            101u8 => { mask = mask | LOG_ERROR } // 'e'
+            102u8 => { mask = mask | (1u32 << 5u32) } // 'f'
+            97u8 => { mask = mask | LOG_START } // 'a'
+            114u8 => { mask = mask | LOG_DATA } // 'r'
+            117u8 => { mask = mask | (1u32 << 3u32) } // 'u'
+            99u8 => { mask = mask | LOG_COMMON } // 'c'
+            109u8 => { mask = mask | LOG_OUTOFMEMORY } // 'm'
+            118u8 => { mask = mask | LOG_VERBOSE } // 'v'
+            112u8 => { mask = mask | LOG_PROPERTIES } // 'p'
+            120u8 => { mask = mask | LOG_DEBUG } // 'x'
+            111u8 => { mask = mask | LOG_DISK } // 'o'
+            43u8 => { attrs = attrs | LOG_APPEND } // '+'
+            33u8 => { attrs = attrs | LOG_FLUSH } // '!'
+            _ => return ERROR_INVALID_PARAMETER
+        }
+    }
+    enable_log_impl(mut st, mask, .Some(filename.clone()), attrs)
+}
+
+pub fn log_emit_line(mut st: MsiCoreState, log_id: u32, mask: u32, text: str) needs { MsiCoreHost } {
+    if log_id == 0u32 { return }
+    let .Some(log) = st.log_pool.remove(log_id) else { return }
+    if ((log.mode & mask) != 0u32 || (mask != LOG_DEBUG && (log.mode & LOG_VERBOSE) != 0u32)) && !log.failed {
+        let line = text.clone()
+        line.push("\r\n")
+        log.pending += 1u8
+        let flush = log.flush || log.pending >= 20u8
+        if !MsiCoreHost.log_write(log.sink_id, line, flush) {
+            log.failed = true
+        }
+        if flush { log.pending = 0u8 }
+    }
+    st.log_pool.insert(log_id, move log)
+}
+
+pub fn log_opened(mut st: MsiCoreState, log_id: u32, h: u32, ui_level: u32) needs { MsiCoreHost } {
+    if log_id == 0u32 { return }
+    log_emit_line(mut st, log_id, LOG_INFO, "MSI (c): Session opened.")
+    let lvl = "MSI (c): UI level "
+    lvl.push(u64_to_str((ui_level & 7u32).to_u64()))
+    lvl.push(".")
+    log_emit_line(mut st, log_id, LOG_COMMON, lvl)
+    let hs = "MSI (c): Created session handle "
+    hs.push(u64_to_str(h.to_u64()))
+    hs.push(".")
+    log_emit_line(mut st, log_id, LOG_DEBUG, hs)
+}
+
+pub fn log_action_start(mut st: MsiCoreState, h_install: u32, name: str) -> u32 needs { MsiCoreHost } {
+    let log_id: u32 = match st.installs.values.get_view(h_install) {
+        .Some(inst) => inst.log_id
+        .None => return 0u32
+    }
+    if log_id == 0u32 { return 0u32 }
+    retain_log(mut st, log_id)
+    let mask = if name == "ResolveSource" { LOG_START | LOG_SOURCE } else { LOG_START }
+    let safe = !name.is_empty() && name.len() <= 72u64
+    if safe {
+        for i in 0u64..name.len() {
+            let b = name.byte(i)
+            if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8) { safe = false }
+        }
+    }
+    let line = "Action start: "
+    if safe { line.push(name) } else { line.push("<invalid identifier>") }
+    line.push(".")
+    log_emit_line(mut st, log_id, mask, line)
+    log_id
+}
+
+pub fn log_action_completed(mut st: MsiCoreState, log_id: u32, status: u32) needs { MsiCoreHost } {
+    if log_id == 0u32 { return }
+    if status != ERROR_SUCCESS {
+        let cat: u32 = if status == ERROR_DISK_FULL {
+            LOG_DISK
+        } else if status == ERROR_OUTOFMEMORY {
+            LOG_OUTOFMEMORY
+        } else {
+            0u32
+        }
+        let line = "MSI (c): Action failed with error "
+        line.push(u64_to_str(status.to_u64()))
+        line.push(".")
+        log_emit_line(mut st, log_id, LOG_ERROR | cat, line)
+    }
+    let ret = "MSI (c): Action returned "
+    ret.push(u64_to_str(status.to_u64()))
+    ret.push(".")
+    log_emit_line(mut st, log_id, LOG_DATA, ret)
+    release_log(mut st, log_id)
+}
+
+/// Record a message kind (bits 31:24) without emitting guest property values or text.
+pub fn log_message_kind(mut st: MsiCoreState, log_id: u32, kind: u32) needs { MsiCoreHost } {
+    if log_id == 0u32 { return }
+    let shift = kind >> 24u32
+    if shift >= 32u32 || shift == 10u32 { return }
+    let mask = 1u32 << shift
+    let line = "MSI (c): Installer message 0x"
+    let i: u32 = 8u32
+    while i > 0u32 {
+        i -= 1u32
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(hex_nibble_upper(((kind >> (i * 4u32)) & 0xFu32).to_u8()))
+        if (try b.to_str()) is .Ok(ch) { line.push(ch) }
+    }
+    line.push(".")
+    log_emit_line(mut st, log_id, mask, line)
+}
+
+pub fn msi_enable_log_a(mut st: MsiCoreState, mode: u32, file_va: u64, attrs: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if file_va == 0u64 { return enable_log_impl(mut st, mode, .None, attrs) }
+    let name = read_ansi_z(file_va, 32768u64) ?? ""
+    enable_log_impl(mut st, mode, .Some(move name), attrs)
+}
+
+pub fn msi_enable_log_w(mut st: MsiCoreState, mode: u32, file_va: u64, attrs: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if file_va == 0u64 { return enable_log_impl(mut st, mode, .None, attrs) }
+    let name = read_wide_z(file_va, 32768u64) ?? ""
+    enable_log_impl(mut st, mode, .Some(move name), attrs)
+}

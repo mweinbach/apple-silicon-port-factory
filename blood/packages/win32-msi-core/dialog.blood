@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/dialog.rs (adapted from Wine 12.0-rc2
+// dlls/msi/{msi.c,msi.spec}, include/msi.h and programs/msiexec/msiexec.c).
+// Copyright 2002-2005 Mike McCormack for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MsiMessageBoxA/W` and `MsiMessageBoxExA/W`. Rejects nonzero undocumented
+/// `extra` / `flags` parameters with `ERROR_NOT_SUPPORTED` and delegates valid
+/// calls to `USER32!MessageBoxExA/W` via `MsiCoreHost`.
+namespace win32_msi_core
+
+priv fn accept_msgbox_extensions(extra: u32, flags: u32) -> bool needs { MsiCoreHost } {
+    if extra == 0u32 && flags == 0u32 { return true }
+    MsiCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+    false
+}
+
+pub fn msi_message_box_ex(
+    owner: u64,
+    text_va: u64,
+    caption_va: u64,
+    style: u32,
+    extra: u32,
+    language: u16,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { MsiCoreHost } {
+    if !accept_msgbox_extensions(extra, flags) { return 0u32 }
+    let res = MsiCoreHost.message_box_ex(owner, text_va, caption_va, style, language, wide)
+    if res.handled {
+        res.button
+    } else {
+        MsiCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+        0u32
+    }
+}

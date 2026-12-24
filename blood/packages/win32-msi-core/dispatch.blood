@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs (adapted from Wine 12.0-rc2
+// dlls/msi/msi.spec).
+// Copyright 2002-2005 Mike McCormack for CodeWeavers and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 `HostCall` dispatch entry points for `win32_msi_core` (slot `0x58`,
+/// `85` `FnPtr` exports plus `5` internal `MsiClassFactory` COM vtable slots).
+/// Single `match` of `86` arms (`<= 128`).
+namespace win32_msi_core
+
+pub fn dispatch_by_id_with_host(
+    mut st: MsiCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    match id {
+        0u32 => .Some(i32_to_u64(msi_dll_can_unload_now(st))) // DllCanUnloadNow
+        1u32 => .Some(i32_to_u64(msi_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        2u32 => .Some(i32_to_u64(msi_dll_get_version(a.rcx))) // DllGetVersion
+        3u32 => .Some(i32_to_u64(S_OK)) // DllRegisterServer
+        4u32 => .Some(i32_to_u64(S_OK)) // DllUnregisterServer
+        5u32 => .Some(msi_configure_or_reinstall_product(a.rcx, false).to_u64()) // MsiConfigureProductA
+        6u32 => .Some(msi_configure_or_reinstall_product(a.rcx, false).to_u64()) // MsiConfigureProductExA
+        7u32 => .Some(msi_configure_or_reinstall_product(a.rcx, true).to_u64()) // MsiConfigureProductExW
+        8u32 => .Some(msi_configure_or_reinstall_product(a.rcx, true).to_u64()) // MsiConfigureProductW
+        9u32 => .Some(msi_database_commit(mut st, a.arg_u32(0u64)).to_u64()) // MsiDatabaseCommit
+        10u32 => .Some(msi_database_get_primary_keys(mut st, a.arg_u32(0u64), a.rdx, a.r8, false).to_u64()) // MsiDatabaseGetPrimaryKeysA
+        11u32 => .Some(msi_database_get_primary_keys(mut st, a.arg_u32(0u64), a.rdx, a.r8, true).to_u64()) // MsiDatabaseGetPrimaryKeysW
+        12u32 => .Some(i32_to_u64(msi_database_is_table_persistent(st, a.arg_u32(0u64), a.rdx, false))) // MsiDatabaseIsTablePersistentA
+        13u32 => .Some(i32_to_u64(msi_database_is_table_persistent(st, a.arg_u32(0u64), a.rdx, true))) // MsiDatabaseIsTablePersistentW
+        14u32 => .Some(msi_do_action(mut st, a.arg_u32(0u64), a.rdx, false).to_u64()) // MsiDoActionA
+        15u32 => .Some(msi_do_action(mut st, a.arg_u32(0u64), a.rdx, true).to_u64()) // MsiDoActionW
+        16u32 => .Some(msi_enable_log_a(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64)).to_u64()) // MsiEnableLogA
+        17u32 => .Some(msi_enable_log_w(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64)).to_u64()) // MsiEnableLogW
+        18u32 => .Some(msi_enable_ui_preview(mut st, a.arg_u32(0u64), a.rdx).to_u64()) // MsiEnableUIPreview
+        19u32 => .Some(msi_enum_component_costs(st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), a.arg_i32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false).to_u64()) // MsiEnumComponentCostsA
+        20u32 => .Some(msi_enum_component_costs(st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), a.arg_i32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), true).to_u64()) // MsiEnumComponentCostsW
+        21u32 => .Some(msi_get_active_database(mut st, a.arg_u32(0u64)).to_u64()) // MsiGetActiveDatabase
+        22u32 => .Some(msi_get_state(mut st, a.arg_u32(0u64), a.rdx, false, a.r8, a.r9, false).to_u64()) // MsiGetComponentStateA
+        23u32 => .Some(msi_get_state(mut st, a.arg_u32(0u64), a.rdx, false, a.r8, a.r9, true).to_u64()) // MsiGetComponentStateW
+        24u32 => .Some(msi_get_feature_cost(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), a.arg_i32(3u64), a.arg(4u64), false).to_u64()) // MsiGetFeatureCostA
+        25u32 => .Some(msi_get_feature_cost(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), a.arg_i32(3u64), a.arg(4u64), true).to_u64()) // MsiGetFeatureCostW
+        26u32 => .Some(msi_get_feature_info(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false).to_u64()) // MsiGetFeatureInfoA
+        27u32 => .Some(msi_get_feature_info(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true).to_u64()) // MsiGetFeatureInfoW
+        28u32 => .Some(msi_get_state(mut st, a.arg_u32(0u64), a.rdx, true, a.r8, a.r9, false).to_u64()) // MsiGetFeatureStateA
+        29u32 => .Some(msi_get_state(mut st, a.arg_u32(0u64), a.rdx, true, a.r8, a.r9, true).to_u64()) // MsiGetFeatureStateW
+        30u32 => .Some(msi_get_feature_valid_states(mut st, a.arg_u32(0u64), a.rdx, a.r8, false).to_u64()) // MsiGetFeatureValidStatesA
+        31u32 => .Some(msi_get_feature_valid_states(mut st, a.arg_u32(0u64), a.rdx, a.r8, true).to_u64()) // MsiGetFeatureValidStatesW
+        32u32 => .Some(msi_get_file_hash(a.rcx, a.arg_u32(1u64), a.r8, false).to_u64()) // MsiGetFileHashA
+        33u32 => .Some(msi_get_file_hash(a.rcx, a.arg_u32(1u64), a.r8, true).to_u64()) // MsiGetFileHashW
+        34u32 => .Some(i32_to_u64(msi_get_file_signature_info(a.rcx, a.arg_u32(1u64), a.r8, a.r9, a.arg(4u64), false))) // MsiGetFileSignatureInformationA
+        35u32 => .Some(i32_to_u64(msi_get_file_signature_info(a.rcx, a.arg_u32(1u64), a.r8, a.r9, a.arg(4u64), true))) // MsiGetFileSignatureInformationW
+        36u32 => .Some(msi_get_language(st, a.arg_u32(0u64)).to_u64()) // MsiGetLanguage
+        37u32 => .Some(msi_get_last_error_record(mut st).to_u64()) // MsiGetLastErrorRecord
+        38u32 => .Some(i32_to_u64(msi_get_mode(st, a.arg_u32(0u64), a.arg_i32(1u64)))) // MsiGetMode
+        39u32 => .Some(msi_get_product_info_from_script(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false).to_u64()) // MsiGetProductInfoFromScriptA
+        40u32 => .Some(msi_get_product_info_from_script(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), true).to_u64()) // MsiGetProductInfoFromScriptW
+        41u32 => .Some(msi_get_product_property(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, false).to_u64()) // MsiGetProductPropertyA
+        42u32 => .Some(msi_get_product_property(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, true).to_u64()) // MsiGetProductPropertyW
+        43u32 => .Some(msi_get_property(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, false).to_u64()) // MsiGetPropertyA
+        44u32 => .Some(msi_get_property(st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, true).to_u64()) // MsiGetPropertyW
+        45u32 => .Some(msi_get_dir_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, true, false).to_u64()) // MsiGetSourcePathA
+        46u32 => .Some(msi_get_dir_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, true, true).to_u64()) // MsiGetSourcePathW
+        47u32 => .Some(msi_get_dir_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, false, false).to_u64()) // MsiGetTargetPathA
+        48u32 => .Some(msi_get_dir_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, a.r9, false, true).to_u64()) // MsiGetTargetPathW
+        49u32 => .Some(msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), 0u32, a.arg_u16(4u64), a.arg_u32(5u64), false).to_u64()) // MsiMessageBoxA
+        50u32 => .Some(msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), a.arg_u32(4u64), a.arg_u16(5u64), a.arg_u32(6u64), false).to_u64()) // MsiMessageBoxExA
+        51u32 => .Some(msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), a.arg_u32(4u64), a.arg_u16(5u64), a.arg_u32(6u64), true).to_u64()) // MsiMessageBoxExW
+        52u32 => .Some(msi_message_box_ex(a.rcx, a.rdx, a.r8, a.arg_u32(3u64), 0u32, a.arg_u16(4u64), a.arg_u32(5u64), true).to_u64()) // MsiMessageBoxW
+        53u32 => .Some(msi_open_package_ex(mut st, a.rcx, 0u32, a.rdx, false).to_u64()) // MsiOpenPackageA
+        54u32 => .Some(msi_open_package_ex(mut st, a.rcx, a.arg_u32(1u64), a.r8, false).to_u64()) // MsiOpenPackageExA
+        55u32 => .Some(msi_open_package_ex(mut st, a.rcx, a.arg_u32(1u64), a.r8, true).to_u64()) // MsiOpenPackageExW
+        56u32 => .Some(msi_open_package_ex(mut st, a.rcx, 0u32, a.rdx, true).to_u64()) // MsiOpenPackageW
+        57u32 => .Some(msi_open_product(mut st, a.rcx, a.rdx, false).to_u64()) // MsiOpenProductA
+        58u32 => .Some(msi_open_product(mut st, a.rcx, a.rdx, true).to_u64()) // MsiOpenProductW
+        59u32 => .Some(msi_preview_billboard(mut st, a.arg_u32(0u64), a.rdx, a.r8, false).to_u64()) // MsiPreviewBillboardA
+        60u32 => .Some(msi_preview_billboard(mut st, a.arg_u32(0u64), a.rdx, a.r8, true).to_u64()) // MsiPreviewBillboardW
+        61u32 => .Some(msi_preview_dialog(mut st, a.arg_u32(0u64), a.rdx, false).to_u64()) // MsiPreviewDialogA
+        62u32 => .Some(msi_preview_dialog(mut st, a.arg_u32(0u64), a.rdx, true).to_u64()) // MsiPreviewDialogW
+        63u32 => .Some(msi_record_set_stream(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, false).to_u64()) // MsiRecordSetStreamA
+        64u32 => .Some(msi_record_set_stream(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.r8, true).to_u64()) // MsiRecordSetStreamW
+        65u32 => .Some(msi_configure_or_reinstall_product(a.rcx, false).to_u64()) // MsiReinstallProductA
+        66u32 => .Some(msi_configure_or_reinstall_product(a.rcx, true).to_u64()) // MsiReinstallProductW
+        67u32 => .Some(msi_set_component_state(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), false).to_u64()) // MsiSetComponentStateA
+        68u32 => .Some(msi_set_component_state(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), true).to_u64()) // MsiSetComponentStateW
+        69u32 => .Some(msi_set_feature_attributes(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), false).to_u64()) // MsiSetFeatureAttributesA
+        70u32 => .Some(msi_set_feature_attributes(mut st, a.arg_u32(0u64), a.rdx, a.arg_u32(2u64), true).to_u64()) // MsiSetFeatureAttributesW
+        71u32 => .Some(msi_set_feature_state(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), false).to_u64()) // MsiSetFeatureStateA
+        72u32 => .Some(msi_set_feature_state(mut st, a.arg_u32(0u64), a.rdx, a.arg_i32(2u64), true).to_u64()) // MsiSetFeatureStateW
+        73u32 => .Some(msi_set_install_level(mut st, a.arg_u32(0u64), a.arg_i32(1u64)).to_u64()) // MsiSetInstallLevel
+        74u32 => .Some(msi_set_mode(mut st, a.arg_u32(0u64), a.arg_i32(1u64), a.arg_i32(2u64)).to_u64()) // MsiSetMode
+        75u32 => .Some(msi_set_property(mut st, a.arg_u32(0u64), a.rdx, a.r8, false).to_u64()) // MsiSetPropertyA
+        76u32 => .Some(msi_set_property(mut st, a.arg_u32(0u64), a.rdx, a.r8, true).to_u64()) // MsiSetPropertyW
+        77u32 => .Some(msi_set_target_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, false).to_u64()) // MsiSetTargetPathA
+        78u32 => .Some(msi_set_target_path(mut st, a.arg_u32(0u64), a.rdx, a.r8, true).to_u64()) // MsiSetTargetPathW
+        79u32 => .Some(msi_summary_info_persist(mut st, a.arg_u32(0u64)).to_u64()) // MsiSummaryInfoPersist
+        80u32 => .Some(msi_summary_info_set_property(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.arg_u32(2u64), a.arg_i32(3u64), a.arg(4u64), a.arg(5u64), false).to_u64()) // MsiSummaryInfoSetPropertyA
+        81u32 => .Some(msi_summary_info_set_property(mut st, a.arg_u32(0u64), a.arg_u32(1u64), a.arg_u32(2u64), a.arg_i32(3u64), a.arg(4u64), a.arg(5u64), true).to_u64()) // MsiSummaryInfoSetPropertyW
+        82u32 => .Some(msi_verify_disk_space(mut st, a.arg_u32(0u64)).to_u64()) // MsiVerifyDiskSpace
+        83u32 => .Some(msi_verify_package(a.rcx, false).to_u64()) // MsiVerifyPackageA
+        84u32 => .Some(msi_verify_package(a.rcx, true).to_u64()) // MsiVerifyPackageW
+        _ => .None
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: MsiCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, args)
+    }
+    if com_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_cf_slot(mut st, slot, args.rcx, args.rdx, args.r8, args.r9)
+    }
+    .None
+}
+
+pub fn dispatch_va_with_host(
+    mut st: MsiCoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+pub fn dispatch_va(
+    mut st: MsiCoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MsiCoreHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, args)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: MsiCoreState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, args)
+}
+
+pub fn dispatch_by_name(
+    mut st: MsiCoreState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MsiCoreHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, args)
+    }
+}

@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and owned slice 0x58 submodules
+// (adapted from Wine 12.0-rc2 dlls/msi/tests/).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, 2005 Juan Lang for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_msi_core` (slot `0x58`).
+namespace win32_msi_core
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = match try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    assert va != 0u64
+    let _ = zero_mem(va, bytes)
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok() }
+}
+
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { let _ = wr_u8(va + i, s.byte(i)) }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() { let _ = wr_u16(va + i * 2u64, u[i]) }
+    let _ = wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let b = g.to_le_bytes()
+    for i in 0u64..16u64 { let _ = wr_u8(va + i, b[i]) }
+}
+
+priv fn t_call(mut st: MsiCoreState, name: str, a0: u64, a1: u64, a2: u64, a3: u64, rsp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va_by_id(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(ret) = dispatch_va_with_host(mut st, va, Win64Args.from_host_call(a0, a1, a2, a3, rsp)) else {
+        assert false
+        return 0u64
+    }
+    ret
+}
+
+priv fn t_make_table(name: str, cols: [(str, str, bool)], move rows: Vec<Vec<FieldVal>>, persistent: bool) -> MsiTable {
+    let cs: Vec<MsiColumn> = Vec.with_capacity(cols.len())
+    for i in 0u64..cols.len() {
+        cs.push(MsiColumn { name: cols[i].0.clone(), col_type: cols[i].1.clone(), is_key: cols[i].2 })
+    }
+    MsiTable { name: name.clone(), columns: move cs, rows: move rows, persistent }
+}
+
+/// Guest-memory-backed mock host state.
+/// Page layout at `page` (8192 bytes):
+/// - `0x000`: last_error (u32), `0x004`: msgbox_calls (u32), `0x008`: log_opens (u32),
+/// - `0x00C`: log_writes (u32), `0x010`: log_closes (u32), `0x014`: commit_writes (u32),
+/// - `0x018`: commit_len (u32), `0x01C`: last_log_len (u32), `0x020`: tid (u64),
+/// - `0x028`: free_c (u64), `0x030`: free_q (u64), `0x038`: ui_errors (u32),
+/// - `0x03C`: pv_creates (u32), `0x040`: pv_destroys (u32), `0x044`: offline_pins (u32),
+/// - `0x048`: trust_hr (i32), `0x04C`: cert_creates (u32), `0x050`: auto_busy (u32),
+/// - `0x054`: has_file_a (u32), `0x058`: file_a_len (u32), `0x05C`: reg_found (u32),
+/// - `0x100..0x300`: last log line text
+/// - `0x400..0x1800`: file_a bytes (for `C:\test.bin` / `Y:\data.aas` / `C:\pkg.msi`)
+priv fn inc32(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = rd_u32(va) ?? 0u32
+    let _ = wr_u32(va, cur + 1u32)
+}
+
+priv layer MockHostLayer(page: u64): MsiCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_inaccessible(va: u64, bytes: u64, _write: bool) -> bool {
+        if bytes == 0u64 { return false }
+        va < 0x1000u64 || checked_add64(va, bytes).is_none()
+    }
+    fn set_last_error(code: u32) {
+        let _ = wr_u32(page + 0x000u64, code)
+    }
+    fn current_thread_id() -> u64 {
+        let t = rd_u64(page + 0x020u64) ?? 1u64
+        if t == 0u64 { 1u64 } else { t }
+    }
+    fn get_env(name: str) -> Option<str> {
+        if name == "TMP" { .Some("C:\\Temp") } else if name == "MYVAR" { .Some("hello") } else { .None }
+    }
+    fn expand_env(text: str) -> str { text.replace("%TEMP%", "C:\\Temp") }
+    fn get_folder_path(csidl: i32) -> Option<str> {
+        if csidl == 0x24i32 { .Some("C:\\Windows") }
+        else if csidl == 0x2Ai32 { .Some("C:\\Program Files (x86)") }
+        else if csidl == 0x26i32 { .Some("C:\\Program Files") }
+        else if csidl == 0x1Ci32 { .Some("C:\\Users\\user\\AppData\\Local") }
+        else { .None }
+    }
+    fn get_current_dir() -> Option<str> { .Some("C:\\Work") }
+
+    fn list_mounts() -> Vec<HostMount> {
+        [
+            HostMount { prefix: "C:", is_host_root: false }
+            HostMount { prefix: "Q:", is_host_root: false }
+            HostMount { prefix: "Y:", is_host_root: false }
+        ]
+    }
+    fn path_to_win(path: str) -> Option<str> { .Some(path.clone()) }
+    fn read_file_bytes(guest_path: str, max_bytes: u64) -> HostFileRead {
+        if eq_ascii_icase(guest_path, "C:\\empty.bin") {
+            return HostFileRead { ok: true, not_found: false, win32_error: 0u32, data: [] }
+        }
+        if eq_ascii_icase(guest_path, "C:\\abc.bin") {
+            return HostFileRead { ok: true, not_found: false, win32_error: 0u32, data: [97u8, 98u8, 99u8] }
+        }
+        if eq_ascii_icase(guest_path, "C:\\signed.exe") {
+            return HostFileRead { ok: true, not_found: false, win32_error: 0u32, data: [77u8, 90u8, 0u8, 0u8] }
+        }
+        if eq_ascii_icase(guest_path, "C:\\test.bin") || eq_ascii_icase(guest_path, "Y:\\data.aas")
+            || eq_ascii_icase(guest_path, "C:\\pkg.msi")
+        {
+            let present = (rd_u32(page + 0x054u64) ?? 0u32) != 0u32
+            let len = (rd_u32(page + 0x058u64) ?? 0u32).to_u64()
+            if !present {
+                return HostFileRead { ok: false, not_found: true, win32_error: ERROR_FILE_NOT_FOUND, data: [] }
+            } else if len > max_bytes {
+                return HostFileRead { ok: false, not_found: false, win32_error: ERROR_OUTOFMEMORY, data: [] }
+            } else {
+                let data = rd_bytes(page + 0x400u64, len) ?? []
+                return HostFileRead { ok: true, not_found: false, win32_error: 0u32, data: move data }
+            }
+        }
+        HostFileRead { ok: false, not_found: true, win32_error: ERROR_FILE_NOT_FOUND, data: [] }
+    }
+    fn read_file_stat(guest_path: str) -> HostFileStat {
+        let p = normalize_win_path(guest_path)
+        if eq_ascii_icase(p, "C:\\") || eq_ascii_icase(p, "C:\\Src") || eq_ascii_icase(p, "C:\\Src\\")
+            || eq_ascii_icase(p, "Q:\\") || eq_ascii_icase(p, "Q:\\New") || eq_ascii_icase(p, "Q:\\New\\")
+        {
+            return HostFileStat { exists: true, is_dir: true, is_file: false }
+        }
+        if eq_ascii_icase(p, "C:\\Src\\setup.msi") || eq_ascii_icase(p, "C:\\abc.bin") {
+            return HostFileStat { exists: true, is_dir: false, is_file: true, size: 3u64 }
+        }
+        if eq_ascii_icase(p, "C:\\readonly.txt") {
+            return HostFileStat { exists: true, is_dir: false, is_file: true, readonly: true, size: 1u64 }
+        }
+        HostFileStat {}
+    }
+    fn write_file_atomic(_guest_path: str, data: [u8]) -> bool {
+        inc32(page + 0x014u64)
+        let _ = wr_u32(page + 0x018u64, data.len().to_u32())
+        true
+    }
+    fn list_dir(_guest_path: str) -> Vec<HostDirEntry> { [] }
+    fn disk_free_space(drive_root: str) -> Option<u64> {
+        if eq_ascii_icase(drive_root, "C:\\") {
+            let v = rd_u64(page + 0x028u64) ?? 0u64
+            if v == 0u64 { .None } else { .Some(v) }
+        } else if eq_ascii_icase(drive_root, "Q:\\") {
+            let v = rd_u64(page + 0x030u64) ?? 0u64
+            if v == 0u64 { .None } else { .Some(v) }
+        } else {
+            .None
+        }
+    }
+    fn drive_is_writable_fixed(drive_root: str) -> bool {
+        eq_ascii_icase(drive_root, "C:\\") || eq_ascii_icase(drive_root, "Q:\\")
+    }
+    fn read_ini_string(_guest_path: str, _section: str, _key: str) -> Option<str> { .None }
+
+    fn log_open(_guest_path: str, _append: bool) -> u64 {
+        inc32(page + 0x008u64)
+        (rd_u32(page + 0x008u64) ?? 1u32).to_u64()
+    }
+    fn log_write(_sink_id: u64, line: str, _flush: bool) -> bool {
+        inc32(page + 0x00Cu64)
+        let n = std.num.min(line.len(), 500u64)
+        for i in 0u64..n { let _ = wr_u8(page + 0x100u64 + i, line.byte(i)) }
+        let _ = wr_u32(page + 0x01Cu64, n.to_u32())
+        true
+    }
+    fn log_close(_sink_id: u64) {
+        inc32(page + 0x010u64)
+    }
+
+    fn host_open_database_ro(_guest_path: str) -> u32 { 0u32 }
+    fn host_get_database_bytes(_h_db: u32) -> Option<Vec<u8>> { .None }
+    fn host_get_database_path(_h_db: u32) -> Option<str> { .None }
+    fn host_commit_database(_h_db: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_get_database_primary_keys(_h_db: u32, _table: str) -> HostPrimaryKeys { HostPrimaryKeys {} }
+    fn host_is_table_persistent(_h_db: u32, _table: str) -> i32 { MSICONDITION_ERROR }
+    fn host_get_db_property(_h_db: u32, _name: str) -> HostStringResult { HostStringResult {} }
+    fn host_set_db_property(_h_db: u32, _name: str, _value: Option<str>) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_reset_stream(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_check_stream_field(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_set_stream(_h_rec: u32, _field: u32, _data: [u8]) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_summary_set_property(_h_si: u32, _prop_id: u32, _vt: u32, _val: HostSummaryVal) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_summary_persist(_h_si: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_alloc_record(_fields: [str]) -> u32 { 0u32 }
+    fn host_close_handle(_h: u32) -> u32 { ERROR_INVALID_HANDLE }
+
+    fn automation_busy() -> bool {
+        (rd_u32(page + 0x050u64) ?? 0u32) != 0u32
+    }
+    fn automation_create_installer(riid_le: [u8; 16]) -> HostComCreate {
+        if (try port_bytes.Guid.from_le_slice(riid_le)) is .Ok(g) {
+            if g == IID_IUNKNOWN {
+                return HostComCreate { hr: S_OK, iface_va: 0x1234_0000u64 }
+            }
+        }
+        HostComCreate { hr: E_NOINTERFACE, iface_va: 0u64 }
+    }
+    fn offline_context_acquire(_mutating: bool) -> u32 {
+        inc32(page + 0x044u64)
+        ERROR_SUCCESS
+    }
+    fn offline_context_release() {
+        let cur = rd_u32(page + 0x044u64) ?? 0u32
+        if cur > 0u32 { let _ = wr_u32(page + 0x044u64, cur - 1u32) }
+    }
+    fn offline_is_active() -> bool { false }
+    fn offline_remap_path(_path: str) -> Option<str> { .None }
+    fn reg_open_product(product_code: str) -> HostProductOpen {
+        if eq_ascii_icase(product_code, "{11111111-1111-1111-1111-111111111111}") {
+            HostProductOpen { ok: true, win32_error: 0u32, local_package: "C:\\pkg.msi" }
+        } else {
+            HostProductOpen {}
+        }
+    }
+    fn reg_valid_cache_path(path: str) -> bool { drive_letter(path).is_some() && !str_contains_byte(path, 37u8) }
+    fn reg_product_state(_product_code: str) -> i32 { INSTALLSTATE_UNKNOWN }
+    fn reg_product_property(product_code: str, prop_name: str) -> Option<str> {
+        if eq_ascii_icase(product_code, "{22222222-2222-2222-2222-222222222222}") {
+            if prop_name == "Version" { return .Some("16777216") } // 1.0.0
+            if prop_name == "Language" { return .Some("1033") }
+        }
+        .None
+    }
+    fn reg_related_products(upgrade_code: str) -> Option<Vec<str>> {
+        if eq_ascii_icase(upgrade_code, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}") {
+            .Some(["{22222222-2222-2222-2222-222222222222}"])
+        } else {
+            .Some([])
+        }
+    }
+    fn reg_feature_state(product_code: str, feature: str) -> i32 {
+        if eq_ascii_icase(product_code, "{22222222-2222-2222-2222-222222222222}") && feature == "Extra" {
+            INSTALLSTATE_LOCAL
+        } else {
+            INSTALLSTATE_UNKNOWN
+        }
+    }
+    fn reg_component_state(_product_code: str, _context: u32, _comp_guid: str) -> i32 { INSTALLSTATE_UNKNOWN }
+    fn reg_component_registration(_product_code: str, _comp_guid: str, _context: u32) -> HostCompReg { HostCompReg {} }
+    fn reg_component_product(_comp_guid: str) -> Option<str> { .None }
+    fn reg_get_value(_root: i32, _key: str, _name: str, _view64: bool) -> HostRegValue {
+        if (rd_u32(page + 0x05Cu64) ?? 0u32) != 0u32 {
+            let d: Vec<u8> = [0x2Au8, 0u8, 0u8, 0u8]
+            HostRegValue { found: true, win32_error: 0u32, reg_type: 4u32, data: move d }
+        } else {
+            HostRegValue {}
+        }
+    }
+    fn eval_condition(_h_install: u32, expr: str) -> i32 {
+        if expr == "OK" { MSICONDITION_TRUE }
+        else if expr == "NO" { MSICONDITION_FALSE }
+        else { MSICONDITION_ERROR }
+    }
+    fn run_custom_action(_h_install: u32, _action: str) -> u32 { ERROR_FUNCTION_NOT_CALLED }
+    fn ui_level() -> u32 { 3u32 }
+    fn ui_show_error(_text: str) {
+        inc32(page + 0x038u64)
+    }
+
+    fn hash_bytes(_alg: HashAlg, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn verify_trust_blob(_blob: [u8]) -> HostTrustResult {
+        let hr = (rd_u32(page + 0x048u64) ?? 0u32).cast_signed()
+        HostTrustResult {
+            hr
+            has_signer_state: true
+            cert_encoding: 1u32
+            cert_der: [0x30u8, 0x03u8, 0x01u8, 0x01u8, 0x00u8]
+            encrypted_hash: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        }
+    }
+    fn cert_create_context(_encoding: u32, _der: [u8]) -> u64 {
+        inc32(page + 0x04Cu64)
+        0xCAFE_0000u64 + (rd_u32(page + 0x04Cu64) ?? 1u32).to_u64()
+    }
+    fn pe_version_resource(_guest_path: str) -> Option<Vec<u8>> { .None }
+    fn pe_file_checksums(_guest_path: str) -> HostChecksums { HostChecksums {} }
+    fn decode_codepage(_codepage: u32, _data: [u8]) -> Option<str> { .None }
+    fn encode_codepage(_codepage: u32, _text: str) -> Option<Vec<u8>> { .None }
+    fn is_valid_codepage(codepage: u32) -> bool { codepage == 0u32 || codepage == 1252u32 || codepage == 65001u32 }
+
+    fn message_box_ex(_owner: u64, _text_va: u64, _caption_va: u64, _style: u32, _lang: u16, _wide: bool) -> HostMsgBox {
+        inc32(page + 0x004u64)
+        HostMsgBox { handled: true, button: 6u32 }
+    }
+    fn preview_create_dialog(_template: [u8], _parent: u64) -> u64 {
+        inc32(page + 0x03Cu64)
+        0x5000u64 + (rd_u32(page + 0x03Cu64) ?? 1u32).to_u64()
+    }
+    fn preview_show_dialog(_hwnd: u64) -> bool { true }
+    fn preview_destroy_window(_hwnd: u64) {
+        inc32(page + 0x040u64)
+    }
+    fn preview_get_dlg_item(hwnd: u64, id: i32) -> u64 { hwnd * 0x100u64 + id.cast_unsigned().to_u64() }
+    fn preview_is_window(_hwnd: u64) -> bool { true }
+    fn preview_get_client_rect(_hwnd: u64) -> HostRect {
+        HostRect { ok: true, left: 0i32, top: 0i32, right: 200i32, bottom: 100i32 }
+    }
+    fn preview_font_metrics() -> HostFontMetrics { HostFontMetrics { ok: true, width: 6i32, height: 13i32 } }
+    fn get_system_metrics(index: i32) -> i32 { if index == 0i32 { 1920i32 } else { 1080i32 } }
+}
+
+test "msi core registration ordinals sort no-clobber and stub upgrade" {
+    assert EXPORT_COUNT == 85u64
+    assert ORDINAL_COUNT == 81u64
+    assert DISPATCH_BASE == 0xFFFF_4000_5800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == DISPATCH_BASE + 85u64 * 16u64
+    assert DISPATCH_END < COM_VTABLE_BASE
+    assert COM_VTABLE_END < DISPATCH_LIMIT
+
+    for i in 1u64..EXPORT_COUNT {
+        assert EXPORT_NAMES[i - 1u64] < EXPORT_NAMES[i]
+    }
+    let ord_set: Set<u16> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let nm = EXPORT_NAMES[i]
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        assert export_name_by_id(i.to_u32()) == .Some(nm.clone())
+        let .Some(va) = export_va_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        let o = EXPORT_ORDINALS[i]
+        if o != 0u16 {
+            assert ord_set.insert(o)
+            assert ordinal_for_id(i.to_u32()) == .Some(o)
+            assert export_id_by_ordinal(o) == .Some(i.to_u32())
+        } else {
+            assert ordinal_for_id(i.to_u32()).is_none()
+        }
+    }
+    assert ord_set.len() == 81u64
+    assert ordinal_exports().len() == 81u64
+    assert ordinal_for_id(2u32) == .Some(182u16) // DllGetVersion
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-seed one concrete FnPtr (must be preserved) and one WineStub (must be upgraded).
+    reg.register_export(MSI_DLL, .Name("DllRegisterServer"), .FnPtr(0x1111u64))
+    reg.register_export(MSI_DLL, .Name("DllUnregisterServer"), .WineStub {
+        module: MSI_DLL, key: .Name("DllUnregisterServer"), syscall: false
+    })
+    let written = match try register_exports(mut reg) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+    assert written == 165u64 // 166 - 1 preserved concrete
+    match try reg.resolve_name(MSI_DLL, "DllRegisterServer") {
+        .Ok(.FnPtr(va)) => assert va == 0x1111u64
+        _ => assert false
+    }
+    match try reg.resolve_name(MSI_DLL, "DllUnregisterServer") {
+        .Ok(.FnPtr(va)) => assert va == DISPATCH_BASE + 4u64 * 16u64
+        _ => assert false
+    }
+    match try reg.resolve_ordinal(MSI_DLL, 182u16) {
+        .Ok(.FnPtr(va)) => assert va == DISPATCH_BASE + 2u64 * 16u64
+        _ => assert false
+    }
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, 16u64, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)).is_err()
+    let st = MsiCoreState.new()
+    assert data_exports(st).is_empty()
+}
+
+test "msi core dll entry points class factory md5 file hash and msgbox" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(8192u64)
+        let buf = t_alloc(4096u64)
+        let rsp = t_alloc(256u64)
+        defer {
+            t_free(page, 8192u64)
+            t_free(buf, 4096u64)
+            t_free(rsp, 256u64)
+        }
+        provide { MockHostLayer(page) } {
+            let st = MsiCoreState.new()
+            // DllGetVersion (unaligned offset +1)
+            let dvi = buf + 1u64
+            let _ = wr_u32(dvi, 16u32)
+            assert t_call(mut st, "DllGetVersion", dvi, 0u64, 0u64, 0u64, rsp) == i32_to_u64(E_INVALIDARG)
+            let _ = wr_u32(dvi, 20u32)
+            assert t_call(mut st, "DllGetVersion", dvi, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(dvi + 4u64) == .Some(5u32)
+            assert rd_u32(dvi + 8u64) == .Some(0u32)
+            assert rd_u32(dvi + 12u64) == .Some(19041u32)
+            assert rd_u32(dvi + 16u64) == .Some(2u32)
+
+            assert t_call(mut st, "DllRegisterServer", 0u64, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert t_call(mut st, "DllUnregisterServer", 0u64, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert t_call(mut st, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, rsp) == i32_to_u64(S_OK)
+
+            // DllGetClassObject + IClassFactory vtable
+            let clsid_va = buf + 64u64
+            let iid_va = buf + 80u64
+            let ppv_va = buf + 96u64
+            t_wr_guid(clsid_va, CLSID_MSI_INSTALLER)
+            t_wr_guid(iid_va, IID_ICLASSFACTORY)
+            assert t_call(mut st, "DllGetClassObject", clsid_va, iid_va, ppv_va, 0u64, rsp) == 0u64
+            let cf = rd_u64(ppv_va) ?? 0u64
+            assert cf != 0u64
+            assert t_call(mut st, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, rsp) == i32_to_u64(S_FALSE)
+            let vtbl = rd_u64(cf) ?? 0u64
+            let lock_va = rd_u64(vtbl + 32u64) ?? 0u64
+            let create_va = rd_u64(vtbl + 24u64) ?? 0u64
+            let rel_va = rd_u64(vtbl + 16u64) ?? 0u64
+            assert is_com_va(lock_va)
+            assert dispatch_va_with_host(mut st, lock_va, Win64Args.from_host_call(cf, 1u64, 0u64, 0u64, rsp)) == .Some(0u64)
+            // CreateInstance with non-null outer -> CLASS_E_NOAGGREGATION
+            let out_obj = buf + 112u64
+            assert dispatch_va_with_host(mut st, create_va, Win64Args.from_host_call(cf, 1u64, iid_va, out_obj, rsp)) == .Some(i32_to_u64(CLASS_E_NOAGGREGATION))
+            t_wr_guid(iid_va, IID_IUNKNOWN)
+            assert dispatch_va_with_host(mut st, create_va, Win64Args.from_host_call(cf, 0u64, iid_va, out_obj, rsp)) == .Some(0u64)
+            assert rd_u64(out_obj) == .Some(0x1234_0000u64)
+            assert dispatch_va_with_host(mut st, rel_va, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, rsp)) == .Some(0u64)
+            assert t_call(mut st, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, rsp) == i32_to_u64(S_FALSE) // still locked
+            assert dispatch_va_with_host(mut st, lock_va, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, rsp)) == .Some(0u64)
+            assert t_call(mut st, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, rsp) == i32_to_u64(S_OK)
+
+            // MD5 RFC 1321 & MsiGetFileHash
+            let empty_md5 = md5_words(std.bytes.of_str("").view_of())
+            assert empty_md5[0u64] == 0xD98C1DD4u32
+            let abc_md5 = md5_words(std.bytes.of_str("abc").view_of())
+            assert abc_md5[0u64] == 0x98500190u32
+            assert abc_md5[1u64] == 0xB04FD23Cu32
+            assert abc_md5[2u64] == 0x7D3F96D6u32
+            assert abc_md5[3u64] == 0x727FE128u32
+            t_wr_a(buf + 200u64, "C:\\empty.bin")
+            let hinfo = buf + 256u64
+            let _ = wr_u32(hinfo, 20u32)
+            assert t_call(mut st, "MsiGetFileHashA", buf + 200u64, 0u64, hinfo, 0u64, rsp) == 0u64
+            assert rd_u32(hinfo + 4u64) == .Some(0u32)
+            t_wr_w(buf + 200u64, "C:\\abc.bin")
+            assert t_call(mut st, "MsiGetFileHashW", buf + 200u64, 0u64, hinfo, 0u64, rsp) == 0u64
+            assert rd_u32(hinfo + 4u64) == .Some(0x98500190u32)
+            assert rd_u32(hinfo + 16u64) == .Some(0x727FE128u32)
+
+            // Configure / Reinstall product
+            t_wr_a(buf + 300u64, "bad")
+            assert t_call(mut st, "MsiConfigureProductA", buf + 300u64, 1u64, 3u64, 0u64, rsp) == ERROR_INVALID_PARAMETER.to_u64()
+            t_wr_w(buf + 300u64, "{11111111-1111-1111-1111-111111111111}")
+            assert t_call(mut st, "MsiReinstallProductW", buf + 300u64, 1u64, 0u64, 0u64, rsp) == ERROR_UNKNOWN_PRODUCT.to_u64()
+
+            // MsiMessageBoxEx
+            let _ = wr_u64(rsp + 0x20u64, 1u64) // extra = 1
+            let _ = wr_u64(rsp + 0x28u64, 0u64) // lang
+            let _ = wr_u64(rsp + 0x30u64, 0u64) // flags
+            assert t_call(mut st, "MsiMessageBoxExA", 0u64, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x000u64) == .Some(ERROR_NOT_SUPPORTED)
+            let _ = wr_u64(rsp + 0x20u64, 0u64)
+            assert t_call(mut st, "MsiMessageBoxExW", 0u64, 0u64, 0u64, 0u64, rsp) == 6u64
+            assert rd_u32(page + 0x004u64) == .Some(1u32)
+
+            // Idempotent destroy & post-destroy .None
+            st.destroy_with_host()
+            st.destroy_with_host()
+            assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        }
+    }
+}
+
+test "msi core compound codec cfb pfmsi logging summary and session" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(8192u64)
+        let buf = t_alloc(4096u64)
+        let rsp = t_alloc(256u64)
+        defer {
+            t_free(page, 8192u64)
+            t_free(buf, 4096u64)
+            t_free(rsp, 256u64)
+        }
+        provide { MockHostLayer(page) } {
+            // Stream-name codec round-trip & alias rejection
+            let .Some(enc) = encode_cfb_name("Property", true) else {
+                assert false
+                return
+            }
+            let .Some((is_t, dec)) = decode_cfb_name(enc) else {
+                assert false
+                return
+            }
+            assert is_t && dec == "Property"
+            assert encode_cfb_name("", false).is_none()
+            assert encode_cfb_name("A\u{3800}", false).is_none()
+            assert encode_cfb_name("\u{4840}X", false).is_none()
+
+            // DOS timestamp 1980-01-01 00:00:00 -> 119600064000000000
+            let dos_1980: u32 = ((0u32 << 9u32) | (1u32 << 5u32) | 1u32) << 16u32
+            assert dos_timestamp(dos_1980) == .Some(119_600_064_000_000_000u64)
+            assert dos_timestamp(0u32).is_none()
+
+            // Build CFB package and round-trip
+            let db = MsiDatabase.new(.Some("C:\\pkg.msi"), false)
+            db.image = .Some(CfbImage.empty_new())
+            db.codepage = 1252u32
+            let _ = db.set_property("ProductCode", .Some("{11111111-1111-1111-1111-111111111111}"))
+            let _ = db.set_property("ProductLanguage", .Some("1033"))
+            let _ = db.set_property("TARGETDIR", .Some("Q:\\Target"))
+            let _ = db.set_property("SourceDir", .Some("R:\\Source"))
+            db.summary.insert(1u32, .Int(1252i32))
+            db.summary.insert(2u32, .Str("Demo Installer"))
+            db.tables.insert("Feature", t_make_table(
+                "Feature",
+                [("Feature", "s72", true), ("Title", "S64", false), ("Description", "S255", false), ("Attributes", "i2", false)],
+                [[.Str("Core"), .Str("Main"), .Str("Core pkg"), .Int(0x21i32)]],
+                true,
+            ))
+            db.tables.insert("Directory", t_make_table(
+                "Directory",
+                [("Directory", "s72", true), ("Directory_Parent", "S72", false), ("DefaultDir", "s255", false)],
+                [
+                    [.Str("TARGETDIR"), .Null, .Str("SourceDir")]
+                    [.Str("App"), .Str("TARGETDIR"), .Str("APPS~1|Application:APP~1|Media")]
+                    [.Str("Tools"), .Str("App"), .Str("Tools:.")]
+                    [.Str("A"), .Str("B"), .Str("a")]
+                    [.Str("B"), .Str("A"), .Str("b")]
+                ],
+                true,
+            ))
+            let .Some(cfb_bytes) = build_cfb_package(db) else {
+                assert false
+                return
+            }
+            let .Some(reloaded) = load_cfb_database(cfb_bytes.view_of(), .Some("C:\\pkg.msi"), CLSID_MSI_DATABASE) else {
+                assert false
+                return
+            }
+            assert reloaded.get_property("ProductLanguage") == .Some("1033")
+            assert reloaded.summary.get_view(2u32).is_some()
+
+            // PFMSIDB1 round-trip
+            let pf = serialize_pfmsi(db, true)
+            let .Some(pf_back) = deserialize_pfmsi(pf.view_of(), .None, false) else {
+                assert false
+                return
+            }
+            assert pf_back.codepage == 1252u32
+            assert pf_back.get_property("ProductCode") == .Some("{11111111-1111-1111-1111-111111111111}")
+
+            let st = MsiCoreState.new()
+            let h_db = st.insert_database(move db)
+            assert st.owns_handle(h_db)
+
+            // Primary keys & persistence
+            t_wr_a(buf, "Property")
+            let h_pk_va = buf + 64u64
+            assert t_call(mut st, "MsiDatabaseGetPrimaryKeysA", h_db.to_u64(), buf, h_pk_va, 0u64, rsp) == 0u64
+            let h_pk = rd_u32(h_pk_va) ?? 0u32
+            assert h_pk != 0u32
+            let .Some(pk_rec) = st.get_record_clone(h_pk) else {
+                assert false
+                return
+            }
+            assert pk_rec.as_string(0u64) == "Property"
+            assert pk_rec.as_string(1u64) == "Property"
+            assert t_call(mut st, "MsiDatabaseIsTablePersistentA", h_db.to_u64(), buf, 0u64, 0u64, rsp) == MSICONDITION_TRUE.to_u64()
+            t_wr_a(buf, "_Tables")
+            assert t_call(mut st, "MsiDatabaseIsTablePersistentA", h_db.to_u64(), buf, 0u64, 0u64, rsp) == MSICONDITION_NONE.to_u64()
+
+            // Summary info set + persist (flushes atomic commit)
+            let h_si = st.insert_summary(h_db, .ReadWriteSave, 1u32)
+            t_wr_a(buf, "AuthorName")
+            let _ = wr_u64(rsp + 0x20u64, 0u64)
+            let _ = wr_u64(rsp + 0x28u64, buf)
+            assert t_call(mut st, "MsiSummaryInfoSetPropertyA", h_si.to_u64(), 4u64, 30u64, 0u64, rsp) == 0u64
+            // Remaining update count now 0 -> adding new PID fails
+            assert t_call(mut st, "MsiSummaryInfoSetPropertyA", h_si.to_u64(), 5u64, 30u64, 0u64, rsp) == ERROR_FUNCTION_FAILED.to_u64()
+            assert t_call(mut st, "MsiSummaryInfoPersist", h_si.to_u64(), 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x014u64) == .Some(1u32)
+
+            // Record stream set & reset
+            let h_rec = st.insert_record(MsiRecord.new(1u32))
+            assert t_call(mut st, "MsiRecordSetStreamA", h_rec.to_u64(), 1u64, 0u64, 0u64, rsp) == ERROR_INVALID_FIELD.to_u64()
+            t_wr_a(buf, "C:\\abc.bin")
+            assert t_call(mut st, "MsiRecordSetStreamA", h_rec.to_u64(), 1u64, buf, 0u64, rsp) == 0u64
+            assert t_call(mut st, "MsiRecordSetStreamW", h_rec.to_u64(), 1u64, 0u64, 0u64, rsp) == 0u64
+
+            // Logging (rejects PROPERTIES flag, opens valid, retains across disable)
+            t_wr_a(buf, "C:\\install.log")
+            assert t_call(mut st, "MsiEnableLogA", 1u64 << 10u64, buf, 0u64, 0u64, rsp) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "MsiEnableLogA", (1u64 << 4u64) | (1u64 << 8u64), buf, 2u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x008u64) == .Some(1u32)
+
+            // Open package via #<handle>
+            let hstr = "#"
+            hstr.push(u64_to_str(h_db.to_u64()))
+            t_wr_w(buf, hstr)
+            let h_inst_va = buf + 128u64
+            assert t_call(mut st, "MsiOpenPackageW", buf, h_inst_va, 0u64, 0u64, rsp) == 0u64
+            let h_inst = rd_u32(h_inst_va) ?? 0u32
+            assert h_inst != 0u32
+            assert t_call(mut st, "MsiGetLanguage", h_inst.to_u64(), 0u64, 0u64, 0u64, rsp) == 1033u64
+            assert t_call(mut st, "MsiGetMode", h_inst.to_u64(), 4u64, 0u64, 0u64, rsp) == 1u64
+            assert t_call(mut st, "MsiSetMode", h_inst.to_u64(), 6u64, 1u64, 0u64, rsp) == 0u64
+            assert t_call(mut st, "MsiGetMode", h_inst.to_u64(), 6u64, 0u64, 0u64, rsp) == 1u64
+            assert t_call(mut st, "MsiSetMode", h_inst.to_u64(), 2u64, 1u64, 0u64, rsp) == ERROR_ACCESS_DENIED.to_u64()
+
+            // Directory target & source paths (unaligned output at buf + 501)
+            t_wr_w(buf, "Tools")
+            let out_va = buf + 501u64
+            let len_va = buf + 200u64
+            let _ = wr_u32(len_va, 64u32)
+            assert t_call(mut st, "MsiGetTargetPathW", h_inst.to_u64(), buf, out_va, len_va, rsp) == 0u64
+            assert read_wide_z(out_va, 64u64) == .Some("Q:\\Target\\Application\\Tools\\")
+            let _ = wr_u32(len_va, 64u32)
+            t_wr_a(buf, "Tools")
+            assert t_call(mut st, "MsiGetSourcePathA", h_inst.to_u64(), buf, out_va, len_va, rsp) == 0u64
+            assert read_ansi_z(out_va, 64u64) == .Some("R:\\Source\\Media\\")
+            t_wr_a(buf, "A")
+            assert t_call(mut st, "MsiGetTargetPathA", h_inst.to_u64(), buf, out_va, len_va, rsp) == ERROR_DIRECTORY.to_u64()
+
+            // Feature info & attributes
+            t_wr_a(buf, "Core")
+            let attrs_va = buf + 220u64
+            let tbuf = buf + 240u64
+            let tlen = buf + 260u64
+            let _ = wr_u8(tbuf, 0xCCu8)
+            let _ = wr_u32(tlen, 4u32) // needs 5 (4 + NUL) -> ERROR_MORE_DATA, buffer untouched
+            let _ = wr_u64(rsp + 0x20u64, tlen)
+            let _ = wr_u64(rsp + 0x28u64, 0u64)
+            let _ = wr_u64(rsp + 0x30u64, 0u64)
+            assert t_call(mut st, "MsiGetFeatureInfoA", h_inst.to_u64(), buf, attrs_va, tbuf, rsp) == ERROR_MORE_DATA.to_u64()
+            assert rd_u32(attrs_va) == .Some(0x22u32)
+            assert rd_u32(tlen) == .Some(4u32)
+            assert rd_u8(tbuf) == .Some(0xCCu8)
+            assert t_call(mut st, "MsiSetFeatureAttributesA", h_inst.to_u64(), buf, 4u64, 0u64, rsp) == ERROR_FUNCTION_FAILED.to_u64()
+            assert st.set_session_property(h_inst, "CostingComplete", .Some("0")) == 0u32
+            assert t_call(mut st, "MsiSetFeatureAttributesA", h_inst.to_u64(), buf, 4u64, 0u64, rsp) == 0u64
+
+            // Disable global log; session still holds ref so log_close is 0 until destroy.
+            assert t_call(mut st, "MsiEnableLogA", 0u64, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x010u64) == .Some(0u32)
+            st.destroy_with_host()
+            assert rd_u32(page + 0x010u64) == .Some(1u32)
+        }
+    }
+}
+
+test "msi core feature costing upgrade search script preview and signature" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(8192u64)
+        let buf = t_alloc(4096u64)
+        let rsp = t_alloc(256u64)
+        defer {
+            t_free(page, 8192u64)
+            t_free(buf, 4096u64)
+            t_free(rsp, 256u64)
+        }
+        let _ = wr_u64(page + 0x028u64, 1024u64 * 1024u64) // C: 1 MiB
+        let _ = wr_u64(page + 0x030u64, 4u64 * 1024u64 * 1024u64) // Q: 4 MiB
+        provide { MockHostLayer(page) } {
+            let db = MsiDatabase.new(.Some("C:\\Src\\setup.msi"), false)
+            let _ = db.set_property("ProductCode", .Some("{11111111-1111-1111-1111-111111111111}"))
+            let _ = db.set_property("INSTALLLEVEL", .Some("1"))
+            let _ = db.set_property("PRIMARYFOLDER", .Some("AppDir"))
+            db.read_only = true
+            db.tables.insert("Directory", t_make_table(
+                "Directory",
+                [("Directory", "s72", true), ("Directory_Parent", "S72", false), ("DefaultDir", "s255", false)],
+                [
+                    [.Str("TARGETDIR"), .Null, .Str("SourceDir")]
+                    [.Str("AppDir"), .Str("TARGETDIR"), .Str("App")]
+                ],
+                true,
+            ))
+            db.tables.insert("Feature", t_make_table(
+                "Feature",
+                [("Feature", "s72", true), ("Feature_Parent", "S72", false), ("Level", "i2", false), ("Attributes", "i2", false)],
+                [
+                    [.Str("Core"), .Null, .Int(1i32), .Int(0i32)]
+                    [.Str("Extra"), .Str("Core"), .Int(5i32), .Int(8i32)]
+                ],
+                true,
+            ))
+            db.tables.insert("Component", t_make_table(
+                "Component",
+                [("Component", "s72", true), ("ComponentId", "S38", false), ("Directory_", "s72", false), ("Attributes", "i2", false)],
+                [
+                    [.Str("C1"), .Str("{33333333-3333-3333-3333-333333333333}"), .Str("AppDir"), .Int(0i32)]
+                    [.Str("C2"), .Str("{44444444-4444-4444-4444-444444444444}"), .Str("AppDir"), .Int(0i32)]
+                ],
+                true,
+            ))
+            db.tables.insert("FeatureComponents", t_make_table(
+                "FeatureComponents",
+                [("Feature_", "s72", true), ("Component_", "s72", true)],
+                [
+                    [.Str("Core"), .Str("C1")]
+                    [.Str("Extra"), .Str("C2")]
+                ],
+                true,
+            ))
+            db.tables.insert("File", t_make_table(
+                "File",
+                [("File", "s72", true), ("Component_", "s72", false), ("FileName", "s255", false), ("FileSize", "i4", false), ("Attributes", "I2", false)],
+                [
+                    [.Str("F1"), .Str("C1"), .Str("a.bin"), .Int(5000i32), .Int(0i32)] // 8 KiB = 16 units
+                    [.Str("F2"), .Str("C2"), .Str("b.bin"), .Int(100i32), .Int(0i32)] // 4 KiB = 8 units
+                ],
+                true,
+            ))
+            db.tables.insert("Upgrade", t_make_table(
+                "Upgrade",
+                [("UpgradeCode", "s38", true), ("VersionMin", "S20", false), ("VersionMax", "S20", false), ("Attributes", "i4", false), ("ActionProperty", "s72", false)],
+                [[.Str("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), .Str("1.0.0"), .Str("2.0.0"), .Int(0x101i32), .Str("OLDPROD")]],
+                true,
+            ))
+            db.tables.insert("AppSearch", t_make_table(
+                "AppSearch",
+                [("Property", "s72", true), ("Signature_", "s72", true)],
+                [[.Str("FOUNDREG"), .Str("SigR")]],
+                true,
+            ))
+            db.tables.insert("RegLocator", t_make_table(
+                "RegLocator",
+                [("Signature_", "s72", true), ("Root", "i2", false), ("Key", "s255", false), ("Name", "S255", false), ("Type", "I2", false)],
+                [[.Str("SigR"), .Int(2i32), .Str("Software\\Demo"), .Str("Val"), .Int(2i32)]],
+                true,
+            ))
+            db.tables.insert("Dialog", t_make_table(
+                "Dialog",
+                [("Dialog", "s72", true), ("HCentering", "i2", false), ("VCentering", "i2", false), ("Width", "i2", false), ("Height", "i2", false), ("Attributes", "i4", false), ("Title", "S128", false), ("Control_First", "s50", false), ("Control_Default", "S50", false), ("Control_Cancel", "S50", false)],
+                [[.Str("Welcome"), .Int(50i32), .Int(50i32), .Int(200i32), .Int(100i32), .Int(1i32), .Str("Hi [MYP]"), .Str("OkBtn"), .Str("OkBtn"), .Str("OkBtn")]],
+                true,
+            ))
+            db.tables.insert("Control", t_make_table(
+                "Control",
+                [("Dialog_", "s72", true), ("Control", "s50", true), ("Type", "s20", false), ("X", "i2", false), ("Y", "i2", false), ("Width", "i2", false), ("Height", "i2", false), ("Attributes", "i4", false), ("Property", "S50", false), ("Text", "S255", false), ("Control_Next", "S50", false), ("Help", "S50", false)],
+                [[.Str("Welcome"), .Str("OkBtn"), .Str("PushButton"), .Int(10i32), .Int(10i32), .Int(40i32), .Int(15i32), .Int(3i32), .Null, .Str("OK"), .Str("OkBtn"), .Null]],
+                true,
+            ))
+
+            let st = MsiCoreState.new()
+            let h_db = st.insert_database(move db)
+            let hs = "#"
+            hs.push(u64_to_str(h_db.to_u64()))
+            t_wr_a(buf, hs)
+            let h_inst_va = buf + 64u64
+            assert t_call(mut st, "MsiOpenPackageA", buf, h_inst_va, 0u64, 0u64, rsp) == 0u64
+            let h_inst = rd_u32(h_inst_va) ?? 0u32
+
+            // CostInitialize -> picks Q:\ (4 MiB > 1 MiB)
+            t_wr_a(buf, "CostInitialize")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            assert st.get_session_property(h_inst, "ROOTDRIVE") == .Some("Q:\\")
+            assert t_call(mut st, "MsiVerifyDiskSpace", h_inst.to_u64(), 0u64, 0u64, 0u64, rsp) == ERROR_INVALID_HANDLE_STATE.to_u64()
+
+            // ResolveSource
+            t_wr_a(buf, "ResolveSource")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+
+            // FindRelatedProducts + CostFinalize + MigrateFeatureStates
+            t_wr_a(buf, "FindRelatedProducts")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            assert st.get_session_property(h_inst, "OLDPROD") == .Some("{22222222-2222-2222-2222-222222222222}")
+
+            t_wr_a(buf, "CostFinalize")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            assert st.get_session_property(h_inst, "CostingComplete") == .Some("1")
+            assert t_call(mut st, "MsiVerifyDiskSpace", h_inst.to_u64(), 0u64, 0u64, 0u64, rsp) == 0u64
+            assert st.get_session_property(h_inst, "PrimaryVolumePath") == .Some("Q:")
+            assert st.get_session_property(h_inst, "OutOfDiskSpace") == .Some("0")
+
+            // Feature state & cost
+            t_wr_a(buf, "Core")
+            let si_va = buf + 100u64
+            let sa_va = buf + 104u64
+            assert t_call(mut st, "MsiGetFeatureStateA", h_inst.to_u64(), buf, si_va, sa_va, rsp) == 0u64
+            assert rd_u32(sa_va) == .Some(INSTALLSTATE_LOCAL.cast_unsigned())
+            let cost_va = buf + 108u64
+            let _ = wr_u64(rsp + 0x20u64, cost_va)
+            assert t_call(mut st, "MsiGetFeatureCostA", h_inst.to_u64(), buf, 0u64, INSTALLSTATE_LOCAL.cast_unsigned().to_u64(), rsp) == 0u64
+            assert rd_u32(cost_va) == .Some(16u32)
+
+            // MigrateFeatureStates elevates Extra -> LOCAL
+            t_wr_a(buf, "MigrateFeatureStates")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            t_wr_a(buf, "Extra")
+            assert t_call(mut st, "MsiGetFeatureStateA", h_inst.to_u64(), buf, si_va, sa_va, rsp) == 0u64
+            assert rd_u32(sa_va) == .Some(INSTALLSTATE_LOCAL.cast_unsigned())
+
+            // AppSearch RegLocator raw DWORD -> "#42"
+            let _ = wr_u32(page + 0x05Cu64, 1u32)
+            t_wr_a(buf, "AppSearch")
+            assert t_call(mut st, "MsiDoActionA", h_inst.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            assert st.get_session_property(h_inst, "FOUNDREG") == .Some("#42")
+
+            // EnumComponentCosts
+            t_wr_a(buf, "C1")
+            let drv_va = buf + 120u64
+            let dlen_va = buf + 128u64
+            let cc_va = buf + 132u64
+            let tc_va = buf + 136u64
+            let _ = wr_u32(dlen_va, 4u32)
+            let _ = wr_u64(rsp + 0x20u64, drv_va)
+            let _ = wr_u64(rsp + 0x28u64, dlen_va)
+            let _ = wr_u64(rsp + 0x30u64, cc_va)
+            let _ = wr_u64(rsp + 0x38u64, tc_va)
+            assert t_call(mut st, "MsiEnumComponentCostsA", h_inst.to_u64(), buf, 0u64, INSTALLSTATE_DEFAULT.cast_unsigned().to_u64(), rsp) == 0u64
+            assert read_ansi_z(drv_va, 4u64) == .Some("Q:")
+            assert rd_u32(cc_va) == .Some(16u32)
+
+            // Preview
+            let h_pv_va = buf + 160u64
+            assert t_call(mut st, "MsiEnableUIPreview", h_db.to_u64(), h_pv_va, 0u64, 0u64, rsp) == 0u64
+            let h_pv = rd_u32(h_pv_va) ?? 0u32
+            t_wr_a(buf, "Welcome")
+            assert t_call(mut st, "MsiPreviewDialogA", h_pv.to_u64(), buf, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x03Cu64) == .Some(1u32)
+            // Wrong thread rejected
+            let _ = wr_u64(page + 0x020u64, 99u64)
+            assert t_call(mut st, "MsiPreviewDialogA", h_pv.to_u64(), 0u64, 0u64, 0u64, rsp) == ERROR_INVALID_HANDLE.to_u64()
+            let _ = wr_u64(page + 0x020u64, 1u64)
+            assert t_call(mut st, "MsiPreviewDialogW", h_pv.to_u64(), 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_u32(page + 0x040u64) == .Some(1u32)
+
+            // Signature info (MZ + mock WinVerifyTrustEx)
+            t_wr_a(buf, "C:\\signed.exe")
+            let cert_va = buf + 200u64
+            let hash_va = buf + 216u64
+            let hsz_va = buf + 232u64
+            let _ = wr_u32(hsz_va, 2u32)
+            let _ = wr_u64(rsp + 0x20u64, hsz_va)
+            assert t_call(mut st, "MsiGetFileSignatureInformationA", buf, 0u64, cert_va, hash_va, rsp) == i32_to_u64(HR_MORE_DATA)
+            assert rd_u32(hsz_va) == .Some(4u32)
+            assert t_call(mut st, "MsiGetFileSignatureInformationA", buf, 0u64, cert_va, hash_va, rsp) == 0u64
+            assert rd_u64(cert_va) == .Some(0xCAFE_0001u64)
+            assert rd_u8(hash_va) == .Some(0xAAu8)
+
+            // SFNT font version helper
+            assert font_version_numbers("Version 4.032; edition") == .Some([4u16, 32u16, 0u16, 0u16])
+            assert font_version_numbers("Version 1.2.3").is_none()
+
+            // MsiGetProductInfoFromScript ([MS-GPSI] binary record)
+            let sc: Vec<u8> = []
+            // Header opcode 2, 9 args
+            sc.push(2u8)
+            sc.push(9u8)
+            let dos_1980: u32 = ((0u32 << 9u32) | (1u32 << 5u32) | 1u32) << 16u32
+            let hvals: [u32; 9] = [1_397_708_873u32, 0u32, dos_1980, 1033u32, 0u32, 3u32, 21u32, 4u32, 0u32]
+            for i in 0u64..9u64 {
+                sc.push(0u8)
+                sc.push(0x40u8)
+                push_u32_le(mut sc, hvals[i])
+            }
+            // ProductInfo opcode 4, 16 args
+            sc.push(4u8)
+            sc.push(16u8)
+            let pcode = "{C62A3D47-177E-4DA1-B4AD-A9CF88CB34D5}"
+            push_u16_le(mut sc, pcode.len().to_u16())
+            push_slice(mut sc, std.bytes.of_str(pcode).view_of())
+            let pname = "Demo"
+            push_u16_le(mut sc, pname.len().to_u16())
+            push_slice(mut sc, std.bytes.of_str(pname).view_of())
+            let pkg = "app.msi"
+            push_u16_le(mut sc, pkg.len().to_u16())
+            push_slice(mut sc, std.bytes.of_str(pkg).view_of())
+            sc.push(0u8) // pad odd length
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 1033u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0x01020003u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            push_u16_le(mut sc, 0u16)
+            push_u16_le(mut sc, 0u16)
+            let pkgcode = "{9E41372B-CF51-4050-A431-C55FD644BB7D}"
+            push_u16_le(mut sc, pkgcode.len().to_u16())
+            push_slice(mut sc, std.bytes.of_str(pkgcode).view_of())
+            push_u16_le(mut sc, 0u16)
+            push_u16_le(mut sc, 0u16)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 1u32)
+            // ProductPublish opcode 16, 1 arg
+            sc.push(16u8)
+            sc.push(1u8)
+            push_u16_le(mut sc, pkgcode.len().to_u16())
+            push_slice(mut sc, std.bytes.of_str(pkgcode).view_of())
+            // Sources opcode 9, 6 args
+            sc.push(9u8)
+            sc.push(6u8)
+            push_u16_le(mut sc, 0u16)
+            push_u16_le(mut sc, 0u16)
+            push_u16_le(mut sc, 0u16)
+            push_u16_le(mut sc, 0u16)
+            sc.push(0u8)
+            sc.push(0x40u8)
+            push_u32_le(mut sc, 0u32)
+            push_u16_le(mut sc, 2u16)
+            sc.push(111u8)
+            sc.push(107u8) // "ok"
+            // End opcode 3, 3 args
+            sc.push(3u8)
+            sc.push(3u8)
+            for _ in 0u64..3u64 {
+                sc.push(0u8)
+                sc.push(0x40u8)
+                push_u32_le(mut sc, 0u32)
+            }
+            let _ = wr_bytes(page + 0x400u64, sc.view_of())
+            let _ = wr_u32(page + 0x058u64, sc.len().to_u32())
+            let _ = wr_u32(page + 0x054u64, 1u32)
+
+            t_wr_a(buf, "Y:\\data.aas")
+            let sp_va = buf + 300u64
+            let sl_va = buf + 360u64
+            let sv_va = buf + 364u64
+            let sn_va = buf + 380u64
+            let snl_va = buf + 420u64
+            let sk_va = buf + 440u64
+            let skl_va = buf + 480u64
+            let _ = wr_u32(snl_va, 32u32)
+            let _ = wr_u32(skl_va, 32u32)
+            let _ = wr_u64(rsp + 0x20u64, sn_va)
+            let _ = wr_u64(rsp + 0x28u64, snl_va)
+            let _ = wr_u64(rsp + 0x30u64, sk_va)
+            let _ = wr_u64(rsp + 0x38u64, skl_va)
+            assert t_call(mut st, "MsiGetProductInfoFromScriptA", buf, sp_va, sl_va, sv_va, rsp) == 0u64
+            assert read_ansi_z(sp_va, 40u64) == .Some(pcode.clone())
+            assert rd_u16(sl_va) == .Some(1033u16)
+            assert rd_u32(sv_va) == .Some(0x01020003u32)
+            assert read_ansi_z(sn_va, 32u64) == .Some("Demo")
+            assert read_ansi_z(sk_va, 32u64) == .Some("app.msi")
+
+            st.destroy_with_host()
+        }
+    }
+}

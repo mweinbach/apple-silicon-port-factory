@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs and owned slice 0x58 submodules
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/msi/, LGPL-2.1-or-later).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart, 2005 Juan Lang for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service (`MsiCoreHost`) bridging `win32_msi_core` to guest
+/// memory probing, VFS/storage, logging sinks, `win32-msi` handles, sibling
+/// slices `win32-msi-b` / `win32-msi-c`, `kernel32`, `advapi32`, `shell32`,
+/// `user32`, `gdi32`, `version`, `imagehlp`, `bcrypt`, `crypt32`, and `wintrust`.
+///
+/// The default `MsiCoreHost.Unavailable` layer is strictly fail-closed.
+namespace win32_msi_core
+
+/// Digest algorithm identifier for `MsiCoreHost.hash_bytes`.
+@derive(Copy, Eq, Show)
+pub enum HashAlg {
+    Md5
+    Sha256
+    Sha384
+    Sha512
+}
+
+pub fn HashAlg.digest_len(alg: HashAlg) -> u64 {
+    match alg {
+        .Md5 => 16u64
+        .Sha256 => 32u64
+        .Sha384 => 48u64
+        .Sha512 => 64u64
+    }
+}
+
+/// Mount-scoped file metadata snapshot (timestamps in Windows FILETIME ticks).
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileStat {
+    pub exists: bool = false
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub readonly: bool = false
+    pub size: u64 = 0u64
+    pub created_ft: u64 = 0u64
+    pub modified_ft: u64 = 0u64
+    pub has_created: bool = false
+    pub has_modified: bool = false
+    pub win32_error: u32 = 0u32
+}
+
+/// Result of a mount-confined, single-link, bounded guest file read.
+@derive(Eq, Show)
+pub struct HostFileRead {
+    pub ok: bool = false
+    pub not_found: bool = false
+    pub win32_error: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// One guest VFS mount prefix (e.g. `"C:"`, `"C:\\Program Files"`).
+@derive(Eq, Show)
+pub struct HostMount {
+    pub prefix: str = ""
+    pub is_host_root: bool = false
+}
+
+/// One directory entry returned by `MsiCoreHost.list_dir`.
+@derive(Eq, Show)
+pub struct HostDirEntry {
+    pub name: str = ""
+    pub is_dir: bool = false
+    pub is_file: bool = false
+}
+
+/// Result of querying a guest registry value (`RegGetValueW`).
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub found: bool = false
+    pub win32_error: u32 = 0u32
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Result of querying a registered product's property map (`registration::product::open_product`).
+@derive(Eq, Show)
+pub struct HostProductOpen {
+    pub ok: bool = false
+    pub win32_error: u32 = ERROR_UNKNOWN_PRODUCT
+    pub local_package: str = ""
+}
+
+/// Result of querying a registered component location (`registration::state::component_registration`).
+@derive(Eq, Show)
+pub struct HostCompReg {
+    pub ok: bool = false
+    pub installed: bool = false
+    pub path: str = ""
+}
+
+/// Result of `WinVerifyTrustEx` + signer extraction on a verified Authenticode blob.
+@derive(Eq, Show)
+pub struct HostTrustResult {
+    pub hr: i32 = TRUST_E_PROVIDER_UNKNOWN
+    pub has_signer_state: bool = false
+    pub cert_encoding: u32 = 0u32
+    pub cert_der: Vec<u8> = []
+    pub encrypted_hash: Vec<u8> = []
+}
+
+/// Result of `MsiCoreHost.host_get_database_primary_keys`.
+@derive(Eq, Show)
+pub struct HostPrimaryKeys {
+    pub status: u32 = ERROR_INVALID_HANDLE
+    pub keys: Vec<str> = []
+}
+
+/// Result of `MsiCoreHost.host_get_db_property`.
+@derive(Eq, Show)
+pub struct HostStringResult {
+    pub status: u32 = ERROR_INVALID_HANDLE
+    pub value: str = ""
+}
+
+/// Result of `MsiCoreHost.pe_file_checksums`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostChecksums {
+    pub ok: bool = false
+    pub header_sum: u32 = 0u32
+    pub computed_sum: u32 = 0u32
+}
+
+/// Win32 `RECT` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HostRect {
+    pub ok: bool = false
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Dialog font metrics `(avg_width, height)` for `MS Sans Serif` 10pt.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFontMetrics {
+    pub ok: bool = false
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+/// Result of creating an `IMsiInstaller` COM object via `win32-msi-b`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostComCreate {
+    pub hr: i32 = CLASS_E_CLASSNOTAVAILABLE
+    pub iface_va: u64 = 0u64
+}
+
+/// Result of `MsiCoreHost.message_box_ex`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostMsgBox {
+    pub handled: bool = false
+    pub button: u32 = 0u32
+}
+
+/// Summary property value passed across `MsiCoreHost` for `win32-msi` handles.
+@derive(Eq, Show)
+pub enum HostSummaryVal {
+    Int(i32)
+    Str(str)
+    FileTime(u64)
+}
+
+pub service MsiCoreHost default MsiCoreHost.Unavailable {
+    // Memory, TEB, thread, environment, shell folders
+    fn is_inaccessible(va: u64, bytes: u64, write: bool) -> bool
+    fn set_last_error(code: u32)
+    fn current_thread_id() -> u64
+    fn get_env(name: str) -> Option<str>
+    fn expand_env(text: str) -> str
+    fn get_folder_path(csidl: i32) -> Option<str>
+    fn get_current_dir() -> Option<str>
+
+    // Mount-scoped VFS & storage (never walks host root or symlinks outside mount)
+    fn list_mounts() -> Vec<HostMount>
+    fn path_to_win(path: str) -> Option<str> from {}
+    fn read_file_bytes(guest_path: str, max_bytes: u64) -> HostFileRead from {}
+    fn read_file_stat(guest_path: str) -> HostFileStat
+    fn write_file_atomic(guest_path: str, data: [u8]) -> bool
+    fn list_dir(guest_path: str) -> Vec<HostDirEntry>
+    fn disk_free_space(drive_root: str) -> Option<u64>
+    fn drive_is_writable_fixed(drive_root: str) -> bool
+    fn read_ini_string(guest_path: str, section: str, key: str) -> Option<str>
+
+    // Guest log sink (opened with O_NOFOLLOW/O_APPEND/single-link checks on host)
+    fn log_open(guest_path: str, append: bool) -> u64
+    fn log_write(sink_id: u64, line: str, flush: bool) -> bool
+    fn log_close(sink_id: u64)
+
+    // External `win32-msi` handle bridge (for handles with kind tags 1..=5)
+    fn host_open_database_ro(guest_path: str) -> u32
+    fn host_get_database_bytes(h_db: u32) -> Option<Vec<u8>>
+    fn host_get_database_path(h_db: u32) -> Option<str>
+    fn host_commit_database(h_db: u32) -> u32
+    fn host_get_database_primary_keys(h_db: u32, table: str) -> HostPrimaryKeys
+    fn host_is_table_persistent(h_db: u32, table: str) -> i32
+    fn host_get_db_property(h_db: u32, name: str) -> HostStringResult
+    fn host_set_db_property(h_db: u32, name: str, value: Option<str>) -> u32
+    fn host_record_reset_stream(h_rec: u32, field: u32) -> u32
+    fn host_record_check_stream_field(h_rec: u32, field: u32) -> u32
+    fn host_record_set_stream(h_rec: u32, field: u32, data: [u8]) -> u32
+    fn host_summary_set_property(h_si: u32, prop_id: u32, vt: u32, val: HostSummaryVal) -> u32
+    fn host_summary_persist(h_si: u32) -> u32
+    fn host_alloc_record(fields: [str]) -> u32
+    fn host_close_handle(h: u32) -> u32
+
+    // Cross-slice `win32-msi-b` (0x59) and `win32-msi-c` (0x5A) hooks
+    fn automation_busy() -> bool
+    fn automation_create_installer(riid_le: [u8; 16]) -> HostComCreate
+    fn offline_context_acquire(mutating: bool) -> u32
+    fn offline_context_release()
+    fn offline_is_active() -> bool
+    fn offline_remap_path(path: str) -> Option<str> from {}
+    fn reg_open_product(product_code: str) -> HostProductOpen from {}
+    fn reg_valid_cache_path(path: str) -> bool
+    fn reg_product_state(product_code: str) -> i32
+    fn reg_product_property(product_code: str, prop_name: str) -> Option<str> from {}
+    fn reg_related_products(upgrade_code: str) -> Option<Vec<str>>
+    fn reg_feature_state(product_code: str, feature: str) -> i32
+    fn reg_component_state(product_code: str, context: u32, comp_guid: str) -> i32
+    fn reg_component_registration(product_code: str, comp_guid: str, context: u32) -> HostCompReg
+    fn reg_component_product(comp_guid: str) -> Option<str>
+    fn reg_get_value(root: i32, key: str, name: str, view64: bool) -> HostRegValue
+    fn eval_condition(h_install: u32, expr: str) -> i32
+    fn run_custom_action(h_install: u32, action: str) -> u32
+    fn ui_level() -> u32
+    fn ui_show_error(text: str)
+
+    // Crypto, trust, PE version/checksum, and codepage conversion
+    fn hash_bytes(alg: HashAlg, data: [u8]) -> Option<Vec<u8>>
+    fn verify_trust_blob(blob: [u8]) -> HostTrustResult
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64
+    fn pe_version_resource(guest_path: str) -> Option<Vec<u8>> from {}
+    fn pe_file_checksums(guest_path: str) -> HostChecksums
+    fn decode_codepage(codepage: u32, data: [u8]) -> Option<str>
+    fn encode_codepage(codepage: u32, text: str) -> Option<Vec<u8>>
+    fn is_valid_codepage(codepage: u32) -> bool
+
+    // USER32 / GDI32 UI preview and message box
+    fn message_box_ex(owner: u64, text_va: u64, caption_va: u64, style: u32, lang: u16, wide: bool) -> HostMsgBox
+    fn preview_create_dialog(template: [u8], parent: u64) -> u64
+    fn preview_show_dialog(hwnd: u64) -> bool
+    fn preview_destroy_window(hwnd: u64)
+    fn preview_get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn preview_is_window(hwnd: u64) -> bool
+    fn preview_get_client_rect(hwnd: u64) -> HostRect
+    fn preview_font_metrics() -> HostFontMetrics
+    fn get_system_metrics(index: i32) -> i32
+}
+
+/// Strictly fail-closed default host layer when no runtime bridge is provided.
+pub layer MsiCoreHost.Unavailable: MsiCoreHost {
+    fn is_inaccessible(va: u64, bytes: u64, _write: bool) -> bool {
+        if bytes == 0u64 { return false }
+        va == 0u64 || va < 0x1000u64 || checked_add64(va, bytes).is_none()
+    }
+    fn set_last_error(_code: u32) {}
+    fn current_thread_id() -> u64 { 1u64 }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env(text: str) -> str { text.clone() }
+    fn get_folder_path(_csidl: i32) -> Option<str> { .None }
+    fn get_current_dir() -> Option<str> { .None }
+
+    fn list_mounts() -> Vec<HostMount> { [] }
+    fn path_to_win(path: str) -> Option<str> {
+        if drive_letter(path).is_some() { .Some(path.clone()) } else { .None }
+    }
+    fn read_file_bytes(_guest_path: str, _max_bytes: u64) -> HostFileRead {
+        HostFileRead { ok: false, not_found: true, win32_error: ERROR_FILE_NOT_FOUND, data: [] }
+    }
+    fn read_file_stat(_guest_path: str) -> HostFileStat { HostFileStat {} }
+    fn write_file_atomic(_guest_path: str, _data: [u8]) -> bool { false }
+    fn list_dir(_guest_path: str) -> Vec<HostDirEntry> { [] }
+    fn disk_free_space(_drive_root: str) -> Option<u64> { .None }
+    fn drive_is_writable_fixed(_drive_root: str) -> bool { false }
+    fn read_ini_string(_guest_path: str, _section: str, _key: str) -> Option<str> { .None }
+
+    fn log_open(_guest_path: str, _append: bool) -> u64 { 0u64 }
+    fn log_write(_sink_id: u64, _line: str, _flush: bool) -> bool { false }
+    fn log_close(_sink_id: u64) {}
+
+    fn host_open_database_ro(_guest_path: str) -> u32 { 0u32 }
+    fn host_get_database_bytes(_h_db: u32) -> Option<Vec<u8>> { .None }
+    fn host_get_database_path(_h_db: u32) -> Option<str> { .None }
+    fn host_commit_database(_h_db: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_get_database_primary_keys(_h_db: u32, _table: str) -> HostPrimaryKeys {
+        HostPrimaryKeys {}
+    }
+    fn host_is_table_persistent(_h_db: u32, _table: str) -> i32 { MSICONDITION_ERROR }
+    fn host_get_db_property(_h_db: u32, _name: str) -> HostStringResult { HostStringResult {} }
+    fn host_set_db_property(_h_db: u32, _name: str, _value: Option<str>) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_reset_stream(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_check_stream_field(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_record_set_stream(_h_rec: u32, _field: u32, _data: [u8]) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_summary_set_property(_h_si: u32, _prop_id: u32, _vt: u32, _val: HostSummaryVal) -> u32 {
+        ERROR_INVALID_HANDLE
+    }
+    fn host_summary_persist(_h_si: u32) -> u32 { ERROR_INVALID_HANDLE }
+    fn host_alloc_record(_fields: [str]) -> u32 { 0u32 }
+    fn host_close_handle(_h: u32) -> u32 { ERROR_INVALID_HANDLE }
+
+    fn automation_busy() -> bool { false }
+    fn automation_create_installer(_riid_le: [u8; 16]) -> HostComCreate { HostComCreate {} }
+    fn offline_context_acquire(_mutating: bool) -> u32 { ERROR_SUCCESS }
+    fn offline_context_release() {}
+    fn offline_is_active() -> bool { false }
+    fn offline_remap_path(_path: str) -> Option<str> { .None }
+    fn reg_open_product(_product_code: str) -> HostProductOpen { HostProductOpen {} }
+    fn reg_valid_cache_path(path: str) -> bool {
+        drive_letter(path).is_some() && !str_contains_byte(path, 37u8)
+    }
+    fn reg_product_state(_product_code: str) -> i32 { INSTALLSTATE_UNKNOWN }
+    fn reg_product_property(_product_code: str, _prop_name: str) -> Option<str> { .None }
+    fn reg_related_products(_upgrade_code: str) -> Option<Vec<str>> { .None }
+    fn reg_feature_state(_product_code: str, _feature: str) -> i32 { INSTALLSTATE_UNKNOWN }
+    fn reg_component_state(_product_code: str, _context: u32, _comp_guid: str) -> i32 {
+        INSTALLSTATE_UNKNOWN
+    }
+    fn reg_component_registration(_product_code: str, _comp_guid: str, _context: u32) -> HostCompReg {
+        HostCompReg {}
+    }
+    fn reg_component_product(_comp_guid: str) -> Option<str> { .None }
+    fn reg_get_value(_root: i32, _key: str, _name: str, _view64: bool) -> HostRegValue {
+        HostRegValue {}
+    }
+    fn eval_condition(_h_install: u32, expr: str) -> i32 {
+        if expr.trim().is_empty() { MSICONDITION_NONE } else { MSICONDITION_ERROR }
+    }
+    fn run_custom_action(_h_install: u32, _action: str) -> u32 { ERROR_FUNCTION_NOT_CALLED }
+    fn ui_level() -> u32 { 1u32 } // INSTALLUILEVEL_DEFAULT
+    fn ui_show_error(_text: str) {}
+
+    fn hash_bytes(_alg: HashAlg, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn verify_trust_blob(_blob: [u8]) -> HostTrustResult { HostTrustResult {} }
+    fn cert_create_context(_encoding: u32, _der: [u8]) -> u64 { 0u64 }
+    fn pe_version_resource(_guest_path: str) -> Option<Vec<u8>> { .None }
+    fn pe_file_checksums(_guest_path: str) -> HostChecksums { HostChecksums {} }
+    fn decode_codepage(_codepage: u32, _data: [u8]) -> Option<str> { .None }
+    fn encode_codepage(_codepage: u32, _text: str) -> Option<Vec<u8>> { .None }
+    fn is_valid_codepage(codepage: u32) -> bool {
+        codepage == 0u32 || codepage == 65001u32 || codepage == 1252u32
+    }
+
+    fn message_box_ex(_owner: u64, _text_va: u64, _caption_va: u64, _style: u32, _lang: u16, _wide: bool) -> HostMsgBox {
+        HostMsgBox {}
+    }
+    fn preview_create_dialog(_template: [u8], _parent: u64) -> u64 { 0u64 }
+    fn preview_show_dialog(_hwnd: u64) -> bool { false }
+    fn preview_destroy_window(_hwnd: u64) {}
+    fn preview_get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn preview_is_window(_hwnd: u64) -> bool { false }
+    fn preview_get_client_rect(_hwnd: u64) -> HostRect { HostRect {} }
+    fn preview_font_metrics() -> HostFontMetrics { HostFontMetrics {} }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+}
+
+pub fn absolute_win_path(raw: str) -> str needs { MsiCoreHost } {
+    if drive_letter(raw).is_some() {
+        return normalize_win_path(raw)
+    }
+    if MsiCoreHost.get_current_dir() is .Some(cwd) {
+        if !cwd.is_empty() {
+            let combined = slash_dir(cwd)
+            combined.push(raw)
+            return normalize_win_path(combined)
+        }
+    }
+    normalize_win_path(raw)
+}

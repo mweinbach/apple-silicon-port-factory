@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/msi/{msi.c,package.c,database.c,msiquery.c,record.c,suminfo.c,
+// handle.c}).
+// Copyright 2002-2005 Mike McCormack, 2004 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core `msi.dll` entry points owned by slice `0x58` (`Dll*` + `MsiClassFactory`,
+/// package/product open/verify/configure/reinstall, database commit/primary-keys/
+/// persistence, record stream set/reset, summary info set/persist, properties,
+/// modes, language, active database, last error record, and `MsiGetFileHash`).
+namespace win32_msi_core
+
+priv const MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE: u32 = 1u32
+priv const DLLVERSIONINFO_SIZE: u32 = 20u32
+priv const DLLVER_PLATFORM_WINDOWS: u32 = 2u32
+priv const MSIFILEHASHINFO_SIZE: u32 = 20u32
+
+// ---------------------------------------------------------------------------
+// COM DLL entry points & `MsiClassFactory` (`IClassFactory`, 5 vtable slots)
+// ---------------------------------------------------------------------------
+
+pub fn msi_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdvi == 0u64 { return E_INVALIDARG }
+    let .Some(cb_size) = rd_u32(pdvi) else { return E_INVALIDARG }
+    if cb_size < DLLVERSIONINFO_SIZE { return E_INVALIDARG }
+    let _ = wr_u32(pdvi + 4u64, 5u32)
+    let _ = wr_u32(pdvi + 8u64, 0u32)
+    let _ = wr_u32(pdvi + 12u64, 19041u32)
+    let _ = wr_u32(pdvi + 16u64, DLLVER_PLATFORM_WINDOWS)
+    S_OK
+}
+
+pub fn msi_dll_can_unload_now(st: MsiCoreState) -> i32 needs { MsiCoreHost } {
+    if st.dll_locks == 0u32 && st.factories.is_empty() && !MsiCoreHost.automation_busy() {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+pub fn msi_dll_get_class_object(
+    mut st: MsiCoreState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = rd_guid(rclsid_va) else { return E_POINTER }
+    let .Some(riid) = rd_guid(riid_va) else { return E_POINTER }
+    if clsid != CLSID_MSI_INSTALLER { return CLASS_E_CLASSNOTAVAILABLE }
+    if riid != IID_IUNKNOWN && riid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let vtbl = ensure_cf_vtbl(mut st)
+    if vtbl == 0u64 { return E_OUTOFMEMORY }
+    let obj = alloc_com_bytes(mut st, 16u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(obj, vtbl)
+    let _ = wr_u32(obj + 8u64, 1u32)
+    st.factories.insert(obj, 1u32)
+    let _ = wr_u64(ppv_va, obj)
+    S_OK
+}
+
+pub fn dispatch_cf_slot(
+    mut st: MsiCoreState,
+    slot: u32,
+    this_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    match slot {
+        VT_CF_QI => {
+            if a1 == 0u64 { return .Some(i32_to_u64(E_POINTER)) }
+            let _ = wr_u64(a1, 0u64)
+            let .Some(rc) = st.factories.lookup(this_va) else { return .Some(i32_to_u64(E_INVALIDARG)) }
+            let .Some(riid) = rd_guid(a0) else { return .Some(i32_to_u64(E_POINTER)) }
+            if riid == IID_IUNKNOWN || riid == IID_ICLASSFACTORY {
+                let next = rc + 1u32
+                st.factories.insert(this_va, next)
+                let _ = wr_u32(this_va + 8u64, next)
+                let _ = wr_u64(a1, this_va)
+                .Some(i32_to_u64(S_OK))
+            } else {
+                .Some(i32_to_u64(E_NOINTERFACE))
+            }
+        }
+        VT_CF_ADDREF => {
+            let .Some(rc) = st.factories.lookup(this_va) else { return .Some(0u64) }
+            let next = rc + 1u32
+            st.factories.insert(this_va, next)
+            let _ = wr_u32(this_va + 8u64, next)
+            .Some(next.to_u64())
+        }
+        VT_CF_RELEASE => {
+            let .Some(rc) = st.factories.lookup(this_va) else { return .Some(0u64) }
+            if rc <= 1u32 {
+                let _ = st.factories.remove(this_va)
+                free_com_bytes(mut st, this_va)
+                .Some(0u64)
+            } else {
+                let next = rc - 1u32
+                st.factories.insert(this_va, next)
+                let _ = wr_u32(this_va + 8u64, next)
+                .Some(next.to_u64())
+            }
+        }
+        VT_CF_CREATE_INSTANCE => {
+            if a2 == 0u64 { return .Some(i32_to_u64(E_POINTER)) }
+            let _ = wr_u64(a2, 0u64)
+            if a0 != 0u64 { return .Some(i32_to_u64(CLASS_E_NOAGGREGATION)) }
+            let .Some(riid) = rd_guid(a1) else { return .Some(i32_to_u64(E_POINTER)) }
+            let res = MsiCoreHost.automation_create_installer(riid.to_le_bytes())
+            if res.hr == S_OK && res.iface_va != 0u64 {
+                let _ = wr_u64(a2, res.iface_va)
+            }
+            .Some(i32_to_u64(res.hr))
+        }
+        VT_CF_LOCK_SERVER => {
+            if low_u32(a0) != 0u32 {
+                if st.dll_locks < std.u32.MAX { st.dll_locks += 1u32 }
+            } else if st.dll_locks > 0u32 {
+                st.dll_locks -= 1u32
+            }
+            .Some(i32_to_u64(S_OK))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initial properties & install session creation
+// ---------------------------------------------------------------------------
+
+pub fn build_initial_properties(db: MsiDatabase) -> Map<str, str> needs { MsiCoreHost } {
+    let props: Map<str, str> = Map.new()
+    props.insert("VersionMsi", "5.00")
+    props.insert("VersionNT", "1000")
+    props.insert("VersionNT64", "1000")
+    if db.tables.get_view("Property") is .Some(tbl) {
+        for r in 0u64..tbl.rows.len() {
+            if tbl.rows[r].len() >= 2u64 {
+                if tbl.rows[r][0u64] is .Str(k) {
+                    if tbl.rows[r][1u64] is .Str(v) {
+                        props.insert(k.clone(), v.clone())
+                    }
+                }
+            }
+        }
+    }
+    if db.path is .Some(p) {
+        if MsiCoreHost.path_to_win(p) is .Some(wp) {
+            props.insert("OriginalDatabase", wp.clone())
+            props.insert("Database", move wp)
+        }
+    }
+    let _ = props.remove("Installed")
+    move props
+}
+
+priv fn create_install_session(
+    mut st: MsiCoreState,
+    db_id: u32,
+    expected_product: Option<str>,
+    check_registration: bool,
+    ph_product_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    let .Some(db) = st.db_pool.get_view(db_id) else {
+        release_db(mut st, db_id)
+        return ERROR_INVALID_HANDLE
+    }
+    let props = build_initial_properties(db)
+    let prod_code: Option<str> = match props.get_view("ProductCode") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    if expected_product is .Some(exp) {
+        let matched = match prod_code {
+            .Some(c) => eq_ascii_icase(c, exp)
+            .None => false
+        }
+        if !matched {
+            release_db(mut st, db_id)
+            return ERROR_BAD_CONFIGURATION
+        }
+    }
+    if check_registration {
+        if prod_code is .Some(c) {
+            if MsiCoreHost.reg_product_state(c) == INSTALLSTATE_DEFAULT {
+                props.insert("Installed", "1")
+            }
+        }
+    }
+    populate_standard_folders(mut props)
+    let ui_level = MsiCoreHost.ui_level()
+    props.insert("UILevel", u64_to_str((ui_level & 7u32).to_u64()))
+    let log_id = st.active_log_id
+    retain_log(mut st, log_id)
+    let inst = MsiInstall {
+        log_id
+        ui_level
+        db_id
+        properties: move props
+        modes: Map.new()
+        feature_attrs: Map.new()
+        plan: FeaturePlan.empty()
+    }
+    let h = st.installs.insert(move inst)
+    if h == 0u32 {
+        release_db(mut st, db_id)
+        release_log(mut st, log_id)
+        return ERROR_OUTOFMEMORY
+    }
+    log_opened(mut st, log_id, h, ui_level)
+    let _ = wr_u32(ph_product_va, h)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Package / product open, verify, configure, reinstall
+// ---------------------------------------------------------------------------
+
+pub fn msi_open_package_ex(
+    mut st: MsiCoreState,
+    path_va: u64,
+    options: u32,
+    ph_product_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if path_va == 0u64 || ph_product_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = wr_u32(ph_product_va, 0u32)
+    if (options & (0xFFFF_FFFFu32 ^ MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE)) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let path_str = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
+    let db_id: u32 = if path_str.starts_with("#") {
+        let .Some(db_h) = parse_u32_dec(path_str[1u64..path_str.len()].clone()) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        match st.databases.values.lookup(db_h) {
+            .Some(id) => {
+                retain_db(mut st, id)
+                id
+            }
+            .None => {
+                // Bridge `#<handle>` owned by `win32-msi` when available.
+                let .Some(raw) = MsiCoreHost.host_get_database_bytes(db_h) else {
+                    return ERROR_INVALID_HANDLE
+                }
+                let hpath = MsiCoreHost.host_get_database_path(db_h)
+                let db = match storage_open_bytes(raw.view_of(), move hpath, true, false, false, false) {
+                    .Ok(d) => move d
+                    .Err(_) => return ERROR_INVALID_HANDLE
+                }
+                alloc_db_in_pool(mut st, move db)
+            }
+        }
+    } else {
+        let db = match storage_open_ro(path_str) {
+            .Ok(d) => move d
+            .Err(e) => return e
+        }
+        alloc_db_in_pool(mut st, move db)
+    }
+    create_install_session(mut st, db_id, .None, options == 0u32, ph_product_va)
+}
+
+pub fn msi_open_product(
+    mut st: MsiCoreState,
+    product_va: u64,
+    ph_product_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if product_va == 0u64 || ph_product_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = wr_u32(ph_product_va, 0u32)
+    let prod = (if wide { read_wide_z(product_va, 128u64) } else { read_ansi_z(product_va, 128u64) }) ?? ""
+    if !is_valid_guid_braced(prod) { return ERROR_INVALID_PARAMETER }
+    let pin_rc = MsiCoreHost.offline_context_acquire(false)
+    if pin_rc != ERROR_SUCCESS { return pin_rc }
+    defer { MsiCoreHost.offline_context_release() }
+    let po = MsiCoreHost.reg_open_product(prod)
+    if !po.ok { return po.win32_error }
+    if po.local_package.is_empty() { return ERROR_UNKNOWN_PRODUCT }
+    if !MsiCoreHost.reg_valid_cache_path(po.local_package) {
+        return ERROR_INSTALL_PACKAGE_OPEN_FAILED
+    }
+    let cached = if MsiCoreHost.offline_is_active() {
+        MsiCoreHost.offline_remap_path(po.local_package) ?? return ERROR_INSTALL_PACKAGE_OPEN_FAILED
+    } else {
+        po.local_package
+    }
+    let db_res = storage_open_ro(cached)
+    if db_res is .Err(e) {
+        return if e == ERROR_OPEN_FAILED { ERROR_UNKNOWN_PRODUCT } else { e }
+    }
+    let .Ok(db) = db_res else { return ERROR_OPEN_FAILED }
+    let db_id = alloc_db_in_pool(mut st, move db)
+    create_install_session(mut st, db_id, .Some(move prod), true, ph_product_va)
+}
+
+pub fn msi_verify_package(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
+    let h = MsiCoreHost.host_open_database_ro(path)
+    if h != 0u32 {
+        let _ = MsiCoreHost.host_close_handle(h)
+        return ERROR_SUCCESS
+    }
+    match storage_open_ro(path) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+pub fn msi_configure_or_reinstall_product(product_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if product_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let prod = (if wide { read_wide_z(product_va, 128u64) } else { read_ansi_z(product_va, 128u64) }) ?? ""
+    if !is_valid_guid_braced(prod) { return ERROR_INVALID_PARAMETER }
+    ERROR_UNKNOWN_PRODUCT
+}
+
+// ---------------------------------------------------------------------------
+// Database commit, primary keys, table persistence
+// ---------------------------------------------------------------------------
+
+pub fn msi_database_commit(mut st: MsiCoreState, h_db: u32) -> u32 needs { MsiCoreHost } {
+    clear_error_record(mut st)
+    if st.databases.values.lookup(h_db) is .Some(db_id) {
+        let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
+        return storage_commit(db)
+    }
+    MsiCoreHost.host_commit_database(h_db)
+}
+
+pub fn msi_database_get_primary_keys(
+    mut st: MsiCoreState,
+    h_db: u32,
+    table_va: u64,
+    ph_rec_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if table_va == 0u64 || ph_rec_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = wr_u32(ph_rec_va, 0u32)
+    let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
+    let keys: Vec<str> = []
+    if st.databases.values.lookup(h_db) is .Some(db_id) {
+        let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
+        if eq_ascii_icase(name, "_Tables") {
+            keys.push("Name")
+        } else if eq_ascii_icase(name, "_Columns") {
+            keys.push("Table")
+            keys.push("Number")
+        } else if eq_ascii_icase(name, "_Streams") || eq_ascii_icase(name, "_Storages") {
+            keys.push("Name")
+        } else {
+            let .Some(tk) = db.find_table_key(name) else { return ERROR_INVALID_TABLE }
+            let .Some(tbl) = db.tables.get_view(tk) else { return ERROR_INVALID_TABLE }
+            for c in 0u64..tbl.columns.len() {
+                if tbl.columns[c].is_key { keys.push(tbl.columns[c].name.clone()) }
+            }
+        }
+    } else {
+        let res = MsiCoreHost.host_get_database_primary_keys(h_db, name)
+        if res.status != ERROR_SUCCESS { return res.status }
+        keys = move res.keys
+    }
+    let all_fields: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+    all_fields.push(name.clone())
+    for k in keys { all_fields.push(k.clone()) }
+    let host_rec = MsiCoreHost.host_alloc_record(all_fields.view_of())
+    if host_rec != 0u32 {
+        let _ = wr_u32(ph_rec_va, host_rec)
+        return ERROR_SUCCESS
+    }
+    let rec = MsiRecord.new((all_fields.len() - 1u64).to_u32())
+    for i in 0u64..all_fields.len() { rec.fields[i] = .Str(all_fields[i].clone()) }
+    let h = st.records.insert(move rec)
+    if h == 0u32 { return ERROR_OUTOFMEMORY }
+    let _ = wr_u32(ph_rec_va, h)
+    ERROR_SUCCESS
+}
+
+pub fn msi_database_is_table_persistent(
+    st: MsiCoreState,
+    h_db: u32,
+    table_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if table_va == 0u64 { return MSICONDITION_ERROR }
+    let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
+    if st.databases.values.lookup(h_db) is .Some(db_id) {
+        let .Some(db) = st.db_pool.get_view(db_id) else { return MSICONDITION_ERROR }
+        if is_virtual_table(name) { return MSICONDITION_NONE }
+        let .Some(tk) = db.find_table_key(name) else { return MSICONDITION_NONE }
+        return match db.tables.get_view(tk) {
+            .Some(t) => if t.persistent { MSICONDITION_TRUE } else { MSICONDITION_FALSE }
+            .None => MSICONDITION_NONE
+        }
+    }
+    MsiCoreHost.host_is_table_persistent(h_db, name)
+}
+
+// ---------------------------------------------------------------------------
+// Record stream, summary info, file hash, properties, mode, language, error
+// ---------------------------------------------------------------------------
+
+pub fn msi_record_set_stream(
+    mut st: MsiCoreState,
+    h_rec: u32,
+    field: u32,
+    file_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    clear_error_record(mut st)
+    if st.records.contains(h_rec) {
+        let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+        if field == 0u32 || field > rec.field_count() {
+            st.records.values.insert(h_rec, move rec)
+            return ERROR_INVALID_PARAMETER
+        }
+        if file_va == 0u64 {
+            let ok = match rec.fields[field.to_u64()] {
+                .Stream { .. } => true
+                _ => false
+            }
+            if !ok {
+                st.records.values.insert(h_rec, move rec)
+                return ERROR_INVALID_FIELD
+            }
+            if std.mem.replace(mut rec.fields[field.to_u64()], .Null) is .Stream { data, .. } {
+                rec.fields[field.to_u64()] = .Stream { data: move data, pos: 0u64 }
+            }
+            st.records.values.insert(h_rec, move rec)
+            return ERROR_SUCCESS
+        }
+        st.records.values.insert(h_rec, move rec)
+        let name = (if wide { read_wide_z(file_va, 32768u64) } else { read_ansi_z(file_va, 32768u64) }) ?? ""
+        if name.is_empty() || name.ends_with("\\") || name.ends_with("/") { return ERROR_PATH_NOT_FOUND }
+        let abs = absolute_win_path(name)
+        let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+        if !rd.ok {
+            if rd.win32_error == ERROR_OUTOFMEMORY { return ERROR_OUTOFMEMORY }
+            if rd.not_found { return ERROR_FILE_NOT_FOUND }
+            return ERROR_ACCESS_DENIED
+        }
+        let .Some(rec2) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
+        if field.to_u64() >= rec2.fields.len() {
+            st.records.values.insert(h_rec, move rec2)
+            return ERROR_INVALID_PARAMETER
+        }
+        rec2.fields[field.to_u64()] = .Stream { data: move rd.data, pos: 0u64 }
+        st.records.values.insert(h_rec, move rec2)
+        return ERROR_SUCCESS
+    }
+    if file_va == 0u64 {
+        return MsiCoreHost.host_record_reset_stream(h_rec, field)
+    }
+    let chk = MsiCoreHost.host_record_check_stream_field(h_rec, field)
+    if chk != ERROR_SUCCESS { return chk }
+    let name = (if wide { read_wide_z(file_va, 32768u64) } else { read_ansi_z(file_va, 32768u64) }) ?? ""
+    if name.is_empty() || name.ends_with("\\") || name.ends_with("/") { return ERROR_PATH_NOT_FOUND }
+    let abs = absolute_win_path(name)
+    let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+    if !rd.ok {
+        if rd.win32_error == ERROR_OUTOFMEMORY { return ERROR_OUTOFMEMORY }
+        if rd.not_found { return ERROR_FILE_NOT_FOUND }
+        return ERROR_ACCESS_DENIED
+    }
+    MsiCoreHost.host_record_set_stream(h_rec, field, rd.data.view_of())
+}
+
+pub fn msi_summary_info_set_property(
+    mut st: MsiCoreState,
+    h_si: u32,
+    prop_id: u32,
+    data_type: u32,
+    i_value: i32,
+    pft_va: u64,
+    sz_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if !st.summaries.contains(h_si) {
+        let hval: HostSummaryVal = if prop_id == 1u32 && data_type == 2u32 {
+            .Int(u16_to_i16((i_value.cast_unsigned() & 0xFFFFu32).to_u16()).to_i32())
+        } else if ((prop_id >= 14u32 && prop_id <= 16u32) || prop_id == 19u32) && data_type == 3u32 {
+            .Int(i_value)
+        } else if ((prop_id >= 2u32 && prop_id <= 9u32) || prop_id == 18u32) && data_type == 30u32 {
+            if sz_va == 0u64 { return ERROR_INVALID_PARAMETER }
+            let s = (if wide { read_wide_z(sz_va, 65536u64) } else { read_ansi_z(sz_va, 65536u64) }) ?? ""
+            .Str(move s)
+        } else if prop_id >= 10u32 && prop_id <= 13u32 && data_type == 64u32 {
+            if pft_va == 0u64 { return ERROR_INVALID_PARAMETER }
+            .FileTime(rd_u64(pft_va) ?? 0u64)
+        } else {
+            return MsiCoreHost.host_summary_set_property(h_si, prop_id, data_type, .Int(0i32))
+        }
+        return MsiCoreHost.host_summary_set_property(h_si, prop_id, data_type, hval)
+    }
+    let .Some(si) = st.summaries.values.remove(h_si) else { return ERROR_INVALID_HANDLE }
+    let prop: SummaryProp = if prop_id == 1u32 && data_type == 2u32 {
+        .Int(u16_to_i16((i_value.cast_unsigned() & 0xFFFFu32).to_u16()).to_i32())
+    } else if ((prop_id >= 14u32 && prop_id <= 16u32) || prop_id == 19u32) && data_type == 3u32 {
+        .Int(i_value)
+    } else if ((prop_id >= 2u32 && prop_id <= 9u32) || prop_id == 18u32) && data_type == 30u32 {
+        if sz_va == 0u64 {
+            st.summaries.values.insert(h_si, move si)
+            return ERROR_INVALID_PARAMETER
+        }
+        let s = (if wide { read_wide_z(sz_va, 65536u64) } else { read_ansi_z(sz_va, 65536u64) }) ?? ""
+        .Str(move s)
+    } else if prop_id >= 10u32 && prop_id <= 13u32 && data_type == 64u32 {
+        if pft_va == 0u64 {
+            st.summaries.values.insert(h_si, move si)
+            return ERROR_INVALID_PARAMETER
+        }
+        .FileTime(rd_u64(pft_va) ?? 0u64)
+    } else {
+        st.summaries.values.insert(h_si, move si)
+        return ERROR_DATATYPE_MISMATCH
+    }
+    if !si.writable {
+        st.summaries.values.insert(h_si, move si)
+        return ERROR_FUNCTION_FAILED
+    }
+    if !si.props.contains(prop_id) {
+        if si.remaining == 0u32 {
+            st.summaries.values.insert(h_si, move si)
+            return ERROR_FUNCTION_FAILED
+        }
+        si.remaining -= 1u32
+    }
+    si.props.insert(prop_id, move prop)
+    st.summaries.values.insert(h_si, move si)
+    ERROR_SUCCESS
+}
+
+pub fn msi_summary_info_persist(mut st: MsiCoreState, h_si: u32) -> u32 needs { MsiCoreHost } {
+    if !st.summaries.contains(h_si) {
+        return MsiCoreHost.host_summary_persist(h_si)
+    }
+    let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
+    if !si.writable { return ERROR_FUNCTION_FAILED }
+    let db_id = si.db_id
+    let flush = si.save_on_persist
+    let next_props = clone_summary_map(si.props)
+    let .Some(db) = st.db_pool.remove(db_id) else { return ERROR_INVALID_HANDLE }
+    let old = std.mem.replace(mut db.summary, move next_props)
+    if flush {
+        let rc = storage_commit(db)
+        if rc != ERROR_SUCCESS {
+            db.summary = move old
+            st.db_pool.insert(db_id, move db)
+            return rc
+        }
+    }
+    st.db_pool.insert(db_id, move db)
+    ERROR_SUCCESS
+}
+
+pub fn msi_get_file_hash(path_va: u64, options: u32, hash_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if path_va == 0u64 || options != 0u32 || hash_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
+    if path.is_empty() { return ERROR_PATH_NOT_FOUND }
+    let .Some(size) = rd_u32(hash_va) else { return ERROR_INVALID_PARAMETER }
+    if size < MSIFILEHASHINFO_SIZE { return ERROR_INVALID_PARAMETER }
+    if path.ends_with("\\") || path.ends_with("/") { return ERROR_FILE_NOT_FOUND }
+    let abs = absolute_win_path(path)
+    let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+    if !rd.ok { return ERROR_FILE_NOT_FOUND }
+    let words = installer_file_hash_bytes(rd.data.view_of())
+    let _ = wr_u32(hash_va, size)
+    for i in 0u64..4u64 { let _ = wr_u32(hash_va + 4u64 + i * 4u64, words[i]) }
+    ERROR_SUCCESS
+}
+
+pub fn msi_get_active_database(mut st: MsiCoreState, h_install: u32) -> u32 {
+    let db_id: u32 = match st.installs.values.get_view(h_install) {
+        .Some(inst) => inst.db_id
+        .None => return 0u32
+    }
+    retain_db(mut st, db_id)
+    let h = st.databases.insert(db_id)
+    if h == 0u32 { release_db(mut st, db_id) }
+    h
+}
+
+pub fn msi_get_last_error_record(mut st: MsiCoreState) -> u32 {
+    let .Some(rec) = std.mem.replace(mut st.last_error_record, .None) else { return 0u32 }
+    st.records.insert(move rec)
+}
+
+pub fn msi_get_product_property(
+    st: MsiCoreState,
+    h_product: u32,
+    prop_va: u64,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if prop_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = (if wide { read_wide_z(prop_va, 4096u64) } else { read_ansi_z(prop_va, 4096u64) }) ?? ""
+    let .Some(inst) = st.installs.values.get_view(h_product) else { return ERROR_INVALID_HANDLE }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INVALID_HANDLE }
+    let val = db.get_property(name) ?? ""
+    if wide { write_msi_string_w(val, buf_va, pcch_va) } else { write_msi_string_a(val, buf_va, pcch_va) }
+}
+
+pub fn msi_get_property(
+    st: MsiCoreState,
+    h_install: u32,
+    name_va: u64,
+    buf_va: u64,
+    pcch_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
+    let val: str = if st.installs.values.get_view(h_install) is .Some(inst) {
+        match inst.properties.get_view(name) {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+    } else if st.databases.values.lookup(h_install) is .Some(db_id) {
+        match st.db_pool.get_view(db_id) {
+            .Some(db) => db.get_property(name) ?? ""
+            .None => return ERROR_INVALID_HANDLE
+        }
+    } else {
+        let res = MsiCoreHost.host_get_db_property(h_install, name)
+        if res.status != ERROR_SUCCESS { return res.status }
+        move res.value
+    }
+    if wide { write_msi_string_w(val, buf_va, pcch_va) } else { write_msi_string_a(val, buf_va, pcch_va) }
+}
+
+pub fn msi_set_property(
+    mut st: MsiCoreState,
+    h_install: u32,
+    name_va: u64,
+    val_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
+    if name.is_empty() { return ERROR_INVALID_PARAMETER }
+    let value: Option<str> = if val_va == 0u64 {
+        .None
+    } else {
+        let s = (if wide { read_wide_z(val_va, 1024u64 * 1024u64) } else { read_ansi_z(val_va, 1024u64 * 1024u64) }) ?? ""
+        if s.is_empty() { .None } else { .Some(move s) }
+    }
+    if st.installs.contains(h_install) {
+        return st.set_session_property(h_install, name, value)
+    }
+    if st.databases.values.lookup(h_install) is .Some(db_id) {
+        let .Some(db) = st.db_pool.remove(db_id) else { return ERROR_INVALID_HANDLE }
+        let rc = db.set_property(name, value)
+        st.db_pool.insert(db_id, move db)
+        return rc
+    }
+    MsiCoreHost.host_set_db_property(h_install, name, value)
+}
+
+pub fn msi_get_language(st: MsiCoreState, h_install: u32) -> u16 {
+    let .Some(inst) = st.installs.values.get_view(h_install) else { return ERROR_INVALID_HANDLE.to_u16() }
+    match inst.properties.get_view("ProductLanguage") {
+        .Some(v) => parse_u16_dec(v.clone()) ?? 0u16
+        .None => 0u16
+    }
+}
+
+pub fn msi_get_mode(st: MsiCoreState, h_install: u32, run_mode: i32) -> i32 {
+    let .Some(inst) = st.installs.values.get_view(h_install) else { return 0i32 }
+    let active: bool = if run_mode == 2i32 {
+        prop_number(inst.properties, "Installed", 0i32) != 0i32
+    } else if run_mode == 4i32 {
+        inst.log_id != 0u32
+    } else if run_mode == 6i32 || run_mode == 7i32 {
+        inst.modes.lookup(run_mode) ?? false
+    } else {
+        false
+    }
+    if active { 1i32 } else { 0i32 }
+}
+
+pub fn msi_set_mode(mut st: MsiCoreState, h_install: u32, run_mode: i32, f_state: i32) -> u32 {
+    let .Some(inst) = st.installs.values.remove(h_install) else { return ERROR_INVALID_HANDLE }
+    if run_mode != 6i32 && run_mode != 7i32 {
+        st.installs.values.insert(h_install, move inst)
+        return ERROR_ACCESS_DENIED
+    }
+    inst.modes.insert(run_mode, f_state != 0i32)
+    st.installs.values.insert(h_install, move inst)
+    ERROR_SUCCESS
+}

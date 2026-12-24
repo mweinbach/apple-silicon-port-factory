@@ -1,0 +1,1222 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{feature.rs,feature/targets.rs,
+// feature/selection.rs,feature/files.rs} (adapted from Wine 12.0-rc2
+// dlls/msi/{action.c,format.c,install.c,msi.c,package.c,msipriv.h}).
+// Copyright 2004-2005 Aric Stewart and 2002-2005 Mike McCormack for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Feature/component planning, iterative DAG loading, state selection,
+/// `Directory` target resolution (`Targets`), `ResolveSource`, standard shell
+/// folder defaults, and `CostFinalize` condition/override selection.
+namespace win32_msi_core
+
+pub const FAVOR_SOURCE: u32 = 1u32
+pub const FOLLOW_PARENT: u32 = 2u32
+pub const FAVOR_ADVERTISE: u32 = 4u32
+pub const DISALLOW_ADVERTISE: u32 = 8u32
+pub const COMP_SOURCE_ONLY: u32 = 1u32
+pub const COMP_OPTIONAL: u32 = 2u32
+pub const COMP_REGISTRY_KEY: u32 = 4u32
+pub const COMP_ODBC_KEY: u32 = 0x20u32
+pub const COMP_TRANSITIVE: u32 = 0x40u32
+pub const COMP_NEVER_OVERWRITE: u32 = 0x80u32
+pub const COMP_64_BIT: u32 = 0x100u32
+
+priv const OVERRIDE_PROPS: [str; 12] = [
+    "ADDLOCAL"
+    "REMOVE"
+    "ADDSOURCE"
+    "ADDDEFAULT"
+    "REINSTALL"
+    "ADVERTISE"
+    "COMPADDLOCAL"
+    "COMPADDSOURCE"
+    "COMPADDDEFAULT"
+    "FILEADDLOCAL"
+    "FILEADDSOURCE"
+    "FILEADDDEFAULT"
+]
+
+pub fn tbl_text(tbl: MsiTable, r: u64, key: str) -> Option<str> {
+    let .Some(ci) = tbl.col_index(key) else { return .None }
+    if r >= tbl.rows.len() || ci >= tbl.rows[r].len() { return .None }
+    match tbl.rows[r][ci] {
+        .Str(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn tbl_number(tbl: MsiTable, r: u64, key: str) -> Option<i32> {
+    let .Some(ci) = tbl.col_index(key) else { return .None }
+    if r >= tbl.rows.len() || ci >= tbl.rows[r].len() { return .None }
+    match tbl.rows[r][ci] {
+        .Int(n) => .Some(n)
+        .Str(s) => parse_i32_dec(s)
+        _ => .None
+    }
+}
+
+pub fn tbl_is_null(tbl: MsiTable, r: u64, key: str) -> bool {
+    let .Some(ci) = tbl.col_index(key) else { return true }
+    if r >= tbl.rows.len() || ci >= tbl.rows[r].len() { return true }
+    tbl.rows[r][ci] is .Null
+}
+
+pub fn prop_number(props: Map<str, str>, key: str, default_val: i32) -> i32 {
+    match props.get_view(key) {
+        .Some(v) => parse_i32_dec(v.clone()) ?? default_val
+        .None => default_val
+    }
+}
+
+pub fn feat_can_advertise(f: PlanFeature) -> bool {
+    (f.attrs & (DISALLOW_ADVERTISE | 0x20u32)) == 0u32
+}
+
+pub fn feat_placement(f: PlanFeature) -> i32 {
+    if (f.attrs & FAVOR_SOURCE) != 0u32 { INSTALLSTATE_SOURCE } else { INSTALLSTATE_LOCAL }
+}
+
+pub fn feat_default_action(f: PlanFeature) -> i32 {
+    if (f.attrs & FAVOR_ADVERTISE) != 0u32 && feat_can_advertise(f) {
+        INSTALLSTATE_ADVERTISED
+    } else {
+        feat_placement(f)
+    }
+}
+
+pub fn comp_install_action(c: PlanComponent, requested: i32) -> i32 {
+    if requested != INSTALLSTATE_LOCAL && requested != INSTALLSTATE_SOURCE {
+        requested
+    } else if c.compressed {
+        INSTALLSTATE_LOCAL
+    } else if (c.attrs & COMP_OPTIONAL) != 0u32 {
+        requested
+    } else if (c.attrs & COMP_SOURCE_ONLY) != 0u32 {
+        INSTALLSTATE_SOURCE
+    } else {
+        INSTALLSTATE_LOCAL
+    }
+}
+
+pub fn plan_effective_action(plan: FeaturePlan, fid: u64, requested: i32) -> i32 {
+    if requested == INSTALLSTATE_SOURCE {
+        let f = plan.features[fid]
+        for i in 0u64..f.components.len() {
+            let c = plan.components[f.components[i]]
+            if c.enabled && c.compressed { return INSTALLSTATE_LOCAL }
+        }
+    }
+    requested
+}
+
+priv fn load_file_rule(tbl: MsiTable, r: u64) -> Result<FileRule, u32> {
+    let .Some(value) = tbl_text(tbl, r, "Version") else { return .Ok(.Plain(.None)) }
+    let .Some(ver) = version_tuple(value) else { return .Ok(.Companion(move value)) }
+    let langs: Vec<u16> = []
+    if tbl_text(tbl, r, "Language") is .Some(list) {
+        let parts = list.split(",")
+        for item in parts {
+            let .Some(v) = parse_u16_dec(item.trim().clone()) else {
+                return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+            }
+            langs.push(v)
+        }
+        langs.sort()
+        let dedup: Vec<u16> = []
+        for i in 0u64..langs.len() {
+            if i == 0u64 || langs[i] != langs[i - 1u64] { dedup.push(langs[i]) }
+        }
+        langs = move dedup
+    }
+    .Ok(.Version { numbers: ver, languages: move langs })
+}
+
+pub fn load_feature_plan(db: MsiDatabase) -> Result<FeaturePlan, u32> {
+    let plan = FeaturePlan.empty()
+    let parents: Vec<Option<str>> = []
+    if db.find_table_key("Feature") is .Some(fk) {
+        if db.tables.get_view(fk) is .Some(ft) {
+            for r in 0u64..ft.rows.len() {
+                let .Some(name) = tbl_text(ft, r, "Feature") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                if plan.feature_ids.contains(name) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                plan.feature_ids.insert(name.clone(), plan.features.len())
+                parents.push(tbl_text(ft, r, "Feature_Parent"))
+                let level = tbl_number(ft, r, "Level") ?? 0i32
+                let attrs = (tbl_number(ft, r, "Attributes") ?? 0i32).cast_unsigned()
+                plan.features.push(PlanFeature {
+                    name: move name
+                    parent: .None
+                    children: []
+                    components: []
+                    attrs
+                    base_level: level
+                    level
+                    request: .None
+                    property_request: .None
+                    state: StatePair {}
+                })
+            }
+        }
+    }
+    for child in 0u64..parents.len() {
+        match parents[child] {
+            .Some(pname) => {
+                let .Some(p) = plan.feature_ids.lookup(pname) else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                plan.features[p].children.push(child)
+                plan.features[child].parent = .Some(p)
+            }
+            .None => plan.order.push(child)
+        }
+    }
+    let oi: u64 = 0u64
+    while oi < plan.order.len() {
+        let cur = plan.order[oi]
+        let kids = plan.features[cur].children
+        for k in 0u64..kids.len() { plan.order.push(kids[k]) }
+        oi += 1u64
+    }
+    if plan.order.len() != plan.features.len() { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+
+    if db.find_table_key("Component") is .Some(ck) {
+        if db.tables.get_view(ck) is .Some(ct) {
+            for r in 0u64..ct.rows.len() {
+                let .Some(id) = tbl_text(ct, r, "Component") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                if plan.component_ids.contains(id) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                plan.component_ids.insert(move id, plan.components.len())
+                plan.components.push(PlanComponent {
+                    guid: tbl_text(ct, r, "ComponentId")
+                    directory: tbl_text(ct, r, "Directory_") ?? ""
+                    attrs: (tbl_number(ct, r, "Attributes") ?? 0i32).cast_unsigned()
+                    condition: tbl_text(ct, r, "Condition") ?? ""
+                    key: tbl_text(ct, r, "KeyPath")
+                    enabled: false
+                    transitive_removal: false
+                    assembly: false
+                    compressed: false
+                    features: []
+                    files: []
+                    state: StatePair {}
+                    cost: 0i32
+                    rollback: 0i64
+                    reserves: Map.new()
+                    drive: .None
+                })
+            }
+        }
+    }
+
+    let links: Set<u64> = Set.new()
+    if db.find_table_key("FeatureComponents") is .Some(fck) {
+        if db.tables.get_view(fck) is .Some(fct) {
+            for r in 0u64..fct.rows.len() {
+                let .Some(fnm) = tbl_text(fct, r, "Feature_") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(cnm) = tbl_text(fct, r, "Component_") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(fi) = plan.feature_ids.lookup(fnm) else { continue }
+                let .Some(ci) = plan.component_ids.lookup(cnm) else { continue }
+                let pair = (fi << 32u64) | (ci & 0xFFFF_FFFFu64)
+                if links.insert(pair) {
+                    plan.features[fi].components.push(ci)
+                    plan.components[ci].features.push(fi)
+                    plan.components[ci].enabled = true
+                }
+            }
+        }
+    }
+
+    if db.find_table_key("MsiAssembly") is .Some(ak) {
+        if db.tables.get_view(ak) is .Some(at) {
+            for r in 0u64..at.rows.len() {
+                if tbl_text(at, r, "Component_") is .Some(cnm) {
+                    if plan.component_ids.lookup(cnm) is .Some(ci) {
+                        plan.components[ci].assembly = tbl_text(at, r, "File_Application").is_none()
+                    }
+                }
+            }
+        }
+    }
+
+    let source = db.summary_word_count()
+    let patched: Set<str> = Set.new()
+    if db.find_table_key("Patch") is .Some(pk) {
+        if db.tables.get_view(pk) is .Some(pt) {
+            for r in 0u64..pt.rows.len() {
+                if tbl_text(pt, r, "File_") is .Some(pf) { let _ = patched.insert(move pf) }
+            }
+        }
+    }
+
+    if db.find_table_key("File") is .Some(fik) {
+        if db.tables.get_view(fik) is .Some(fit) {
+            for r in 0u64..fit.rows.len() {
+                let .Some(cnm) = tbl_text(fit, r, "Component_") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(ci) = plan.component_ids.lookup(cnm) else { continue }
+                let .Some(fid) = tbl_text(fit, r, "File") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(fname_field) = tbl_text(fit, r, "FileName") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let (short, name) = split_once_byte(fname_field, 124u8) ?? (fname_field.clone(), fname_field.clone())
+                let media_name: Option<str> = if (source & 1i32) != 0i32 && !short.is_empty() && short != name {
+                    .Some(move short)
+                } else {
+                    .None
+                }
+                if !valid_leaf(name) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                if media_name is .Some(mn) {
+                    if !valid_leaf(mn) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                }
+                let .Some(fsize) = tbl_number(fit, r, "FileSize") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                if fsize < 0i32 { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                let fattrs = tbl_number(fit, r, "Attributes") ?? 0i32
+                let is_comp = patched.contains(fid) || if (source & 4i32) != 0i32 {
+                    (source & 2i32) != 0i32
+                } else {
+                    (fattrs & 0x5000i32) != 0i32 || ((fattrs & 0x2000i32) == 0i32 && (source & 2i32) != 0i32)
+                }
+                if plan.file_ids.contains(fid) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                let rule = match load_file_rule(fit, r) {
+                    .Ok(rv) => move rv
+                    .Err(e) => return .Err(e)
+                }
+                let fidx = plan.components[ci].files.len()
+                plan.file_ids.insert(fid.clone(), FileRef { comp_idx: ci, file_idx: fidx })
+                plan.components[ci].compressed = plan.components[ci].compressed || is_comp
+                plan.components[ci].files.push(PackageFile {
+                    id: move fid
+                    name: move name
+                    media_name: move media_name
+                    size: fsize
+                    rule: move rule
+                    checksum: (fattrs & 0x400i32) != 0i32
+                })
+            }
+        }
+    }
+
+    // Link companion files and `MsiFileHash`.
+    for ci in 0u64..plan.components.len() {
+        let is_reg_or_odbc = (plan.components[ci].attrs & (COMP_REGISTRY_KEY | COMP_ODBC_KEY)) != 0u32
+        for fi in 0u64..plan.components[ci].files.len() {
+            let parent_name: Option<str> = match plan.components[ci].files[fi].rule {
+                .Companion(nm) => .Some(nm.clone())
+                _ => .None
+            }
+            if parent_name is .Some(pnm) {
+                let .Some(pref) = plan.file_ids.get_view(pnm) else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let is_ver = plan.components[pref.comp_idx].files[pref.file_idx].rule is .Version { .. }
+                let is_key = match plan.components[ci].key {
+                    .Some(k) => k == plan.components[ci].files[fi].id
+                    .None => false
+                }
+                if !is_ver || (is_key && !is_reg_or_odbc) {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+            }
+        }
+    }
+    if db.find_table_key("MsiFileHash") is .Some(hk) {
+        if db.tables.get_view(hk) is .Some(ht) {
+            for r in 0u64..ht.rows.len() {
+                let .Some(fnm) = tbl_text(ht, r, "File_") else {
+                    return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                }
+                let .Some(fref) = plan.file_ids.get_view(fnm) else { continue }
+                let opts = tbl_number(ht, r, "Options") ?? -1i32
+                let ci = fref.comp_idx
+                let fi = fref.file_idx
+                let is_plain_none = match plan.components[ci].files[fi].rule {
+                    .Plain(.None) => true
+                    _ => false
+                }
+                if opts != 0i32 || !is_plain_none { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                let h0 = (tbl_number(ht, r, "HashPart1") ?? return .Err(ERROR_INSTALL_PACKAGE_INVALID)).cast_unsigned()
+                let h1 = (tbl_number(ht, r, "HashPart2") ?? return .Err(ERROR_INSTALL_PACKAGE_INVALID)).cast_unsigned()
+                let h2 = (tbl_number(ht, r, "HashPart3") ?? return .Err(ERROR_INSTALL_PACKAGE_INVALID)).cast_unsigned()
+                let h3 = (tbl_number(ht, r, "HashPart4") ?? return .Err(ERROR_INSTALL_PACKAGE_INVALID)).cast_unsigned()
+                plan.components[ci].files[fi].rule = .Plain(.Some([h0, h1, h2, h3]))
+            }
+        }
+    }
+    plan.initialized = true
+    .Ok(move plan)
+}
+
+pub fn apply_feature_attributes(mut inst: MsiInstall) {
+    let kv = inst.feature_attrs.keys_view()
+    for i in 0u64..kv.len() {
+        let nm = kv[i]
+        if inst.feature_attrs.lookup(nm) is .Some(attrs) {
+            if inst.plan.feature_ids.lookup(nm) is .Some(fid) {
+                inst.plan.features[fid].attrs = ((attrs & 0x1Eu32) >> 1u32) | (attrs & 0x20u32)
+            }
+        }
+    }
+}
+
+pub fn plan_valid_states(plan: FeaturePlan, fid_in: u64) -> u32 {
+    let fid = fid_in
+    let steps: u64 = 0u64
+    while (plan.features[fid].attrs & FOLLOW_PARENT) != 0u32 && steps <= plan.features.len() {
+        steps += 1u64
+        let .Some(pid) = plan.features[fid].parent else { break }
+        fid = pid
+        let pf = plan.features[fid]
+        if pf.state.action >= INSTALLSTATE_ADVERTISED && pf.state.action <= INSTALLSTATE_DEFAULT {
+            return 1u32 << pf.state.action.cast_unsigned()
+        }
+        if pf.state.installed >= INSTALLSTATE_ADVERTISED && pf.state.installed <= INSTALLSTATE_DEFAULT {
+            return 1u32 << pf.state.installed.cast_unsigned()
+        }
+    }
+    let f = plan.features[fid]
+    let mask: u32 = 0u32
+    if feat_can_advertise(f) { mask = mask | (1u32 << INSTALLSTATE_ADVERTISED.cast_unsigned()) }
+    if (f.attrs & 0x10u32) == 0u32 { mask = mask | (1u32 << INSTALLSTATE_ABSENT.cast_unsigned()) }
+    let local = f.components.is_empty()
+    let source = local
+    let compressed = false
+    for i in 0u64..f.components.len() {
+        let c = plan.components[f.components[i]]
+        if (c.attrs & COMP_SOURCE_ONLY) == 0u32 || (c.attrs & COMP_OPTIONAL) != 0u32 { local = true }
+        if (c.attrs & (COMP_SOURCE_ONLY | COMP_OPTIONAL)) != 0u32 { source = true }
+        if c.compressed { compressed = true }
+    }
+    if local { mask = mask | (1u32 << INSTALLSTATE_LOCAL.cast_unsigned()) }
+    if source && !compressed { mask = mask | (1u32 << INSTALLSTATE_SOURCE.cast_unsigned()) }
+    mask
+}
+
+pub fn plan_update_component(mut plan: FeaturePlan, cid: u64) {
+    if !plan.components[cid].enabled { return }
+    if plan.components[cid].transitive_removal {
+        plan.components[cid].state.action = INSTALLSTATE_ABSENT
+        return
+    }
+    let local = false
+    let source = false
+    let advertised = false
+    let absent = false
+    for i in 0u64..plan.components[cid].features.len() {
+        let fi = plan.components[cid].features[i]
+        let act = plan.features[fi].state.action
+        if act == INSTALLSTATE_UNKNOWN && plan.features[fi].state.installed != INSTALLSTATE_ABSENT {
+            act = plan.features[fi].state.installed
+        }
+        if act == INSTALLSTATE_LOCAL { local = true }
+        else if act == INSTALLSTATE_SOURCE { source = true }
+        else if act == INSTALLSTATE_ADVERTISED { advertised = true }
+        else if act == INSTALLSTATE_ABSENT { absent = true }
+    }
+    let next_act: i32 = if local || source {
+        comp_install_action(plan.components[cid], if local { INSTALLSTATE_LOCAL } else { INSTALLSTATE_SOURCE })
+    } else if advertised {
+        INSTALLSTATE_ADVERTISED
+    } else if absent && plan.components[cid].guid.is_some() {
+        INSTALLSTATE_ABSENT
+    } else {
+        INSTALLSTATE_UNKNOWN
+    }
+    if next_act == INSTALLSTATE_SOURCE && plan.components[cid].state.installed == INSTALLSTATE_SOURCE && source {
+        next_act = INSTALLSTATE_UNKNOWN
+    }
+    plan.components[cid].state.action = next_act
+}
+
+pub fn plan_set_feature(mut plan: FeaturePlan, name: str, req_state: i32) -> u32 {
+    let .Some(root) = plan.feature_ids.lookup(name) else { return ERROR_UNKNOWN_FEATURE }
+    if req_state < INSTALLSTATE_ADVERTISED || req_state > INSTALLSTATE_SOURCE {
+        return ERROR_INVALID_PARAMETER
+    }
+    let pending: Vec<(u64, i32)> = [(root, req_state)]
+    let changed: Set<u64> = Set.new()
+    while (try pending.pop()) is .Ok(pair) {
+        let fid = pair.0
+        let act = pair.1
+        if act == INSTALLSTATE_ADVERTISED && !feat_can_advertise(plan.features[fid]) {
+            act = INSTALLSTATE_ABSENT
+        }
+        plan.features[fid].property_request = .None
+        plan.features[fid].request = .Some(act)
+        plan.features[fid].state.action = act
+        for i in 0u64..plan.features[fid].components.len() {
+            let _ = changed.insert(plan.features[fid].components[i])
+        }
+        for i in 0u64..plan.features[fid].children.len() {
+            pending.push((plan.features[fid].children[i], act))
+        }
+    }
+    let cv = changed.items_view()
+    for i in 0u64..cv.len() { plan_update_component(mut plan, cv[i]) }
+    ERROR_SUCCESS
+}
+
+pub fn select_features(mut inst: MsiInstall) {
+    apply_feature_attributes(mut inst)
+    let level = prop_number(inst.properties, "INSTALLLEVEL", 1i32)
+    let preselected = prop_number(inst.properties, "Preselected", 0i32) != 0i32
+    let installed = prop_number(inst.properties, "Installed", 0i32) != 0i32
+    let n = inst.plan.features.len()
+    let selected: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { selected.push(false) }
+    for oi in 0u64..inst.plan.order.len() {
+        let id = inst.plan.order[oi]
+        let f = inst.plan.features[id]
+        let has_parent = f.parent.is_some()
+        let parent_act: i32 = match f.parent {
+            .Some(p) => inst.plan.features[p].state.action
+            .None => INSTALLSTATE_UNKNOWN
+        }
+        let disabled_parent: bool = match f.parent {
+            .Some(p) => !selected[p]
+            .None => false
+        }
+        let explicit: bool = match f.property_request {
+            .Some(r) => r == INSTALLSTATE_LOCAL || r == INSTALLSTATE_SOURCE || r == INSTALLSTATE_ADVERTISED
+            .None => false
+        }
+        selected[id] = !disabled_parent && f.level > 0i32 && (f.level <= level || explicit)
+        let action: i32 = if f.level <= 0i32 {
+            INSTALLSTATE_UNKNOWN
+        } else if has_parent && (f.attrs & FOLLOW_PARENT) != 0u32 {
+            parent_act
+        } else if disabled_parent {
+            INSTALLSTATE_UNKNOWN
+        } else if f.property_request is .Some(pr) {
+            pr
+        } else if f.request is .Some(rq) {
+            rq
+        } else if !selected[id] || (installed && !preselected) {
+            INSTALLSTATE_UNKNOWN
+        } else if preselected {
+            if f.state.installed == INSTALLSTATE_ABSENT { INSTALLSTATE_UNKNOWN } else { f.state.installed }
+        } else {
+            feat_default_action(f)
+        }
+        inst.plan.features[id].state.action = plan_effective_action(inst.plan, id, action)
+    }
+    for cid in 0u64..inst.plan.components.len() {
+        plan_update_component(mut inst.plan, cid)
+    }
+}
+
+pub fn load_installed_states(mut inst: MsiInstall) needs { MsiCoreHost } {
+    let code_opt: Option<str> = match inst.properties.get_view("ProductCode") {
+        .Some(v) => {
+            let s = v.to_owned()
+            if is_valid_guid_braced(s) { .Some(move s) } else { .None }
+        }
+        .None => .None
+    }
+    let installed_dirs: Map<str, str> = Map.new()
+    for cid in 0u64..inst.plan.components.len() {
+        let guid_opt: Option<str> = match inst.plan.components[cid].guid {
+            .Some(g) => .Some(g.clone())
+            .None => .None
+        }
+        let .Some(guid) = guid_opt else { continue }
+        inst.plan.components[cid].state.installed = INSTALLSTATE_ABSENT
+        if code_opt is .Some(code) {
+            let ctxs: [u32; 3] = [1u32, 2u32, 4u32]
+            for k in 0u64..3u64 {
+                let st_val = MsiCoreHost.reg_component_state(code, ctxs[k], guid)
+                if st_val != INSTALLSTATE_UNKNOWN && st_val != INSTALLSTATE_INVALIDARG {
+                    inst.plan.components[cid].state.installed = st_val
+                    let cdir = inst.plan.components[cid].directory.clone()
+                    let is_ro = (inst.plan.components[cid].attrs & (COMP_REGISTRY_KEY | COMP_ODBC_KEY)) != 0u32
+                    if st_val == INSTALLSTATE_LOCAL && !is_ro && !cdir.is_empty() && !installed_dirs.contains(cdir) {
+                        let reg = MsiCoreHost.reg_component_registration(code, guid, ctxs[k])
+                        if reg.ok && reg.installed && drive_letter(reg.path).is_some() {
+                            let norm = normalize_win_path(reg.path)
+                            if inst.plan.components[cid].key.is_none() {
+                                installed_dirs.insert(move cdir, move norm)
+                            } else if rsplit_sep(norm) is .Some((folder, leaf)) {
+                                if valid_leaf(leaf) {
+                                    installed_dirs.insert(move cdir, slash_dir(folder))
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    inst.plan.installed_paths = move installed_dirs
+    for feat in mut inst.plan.features {
+        let fstate = match code_opt {
+            .Some(code) => MsiCoreHost.reg_feature_state(code, feat.name)
+            .None => INSTALLSTATE_UNKNOWN
+        }
+        feat.state.installed = if fstate == INSTALLSTATE_UNKNOWN || fstate == INSTALLSTATE_INVALIDARG {
+            INSTALLSTATE_ABSENT
+        } else {
+            fstate
+        }
+    }
+}
+
+pub fn clear_preselection(mut inst: MsiInstall) {
+    if inst.plan.set_preselected && prop_number(inst.properties, "Preselected", 0i32) == 1i32 {
+        let _ = inst.properties.remove("Preselected")
+    }
+    inst.plan.set_preselected = false
+}
+
+pub fn selection_conditions(
+    st: MsiCoreState,
+    h_install: u32,
+    mut inst: MsiInstall,
+) -> u32 needs { MsiCoreHost } {
+    clear_preselection(mut inst)
+    for feat in mut inst.plan.features {
+        feat.level = feat.base_level
+        feat.property_request = .None
+    }
+    let relist = match inst.properties.get_view("REINSTALL") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let all_re = eq_ascii_icase(relist, "ALL")
+    let re_set: Set<str> = Set.new()
+    for p in relist.split(",") { let _ = re_set.insert(p.clone()) }
+    for cid in 0u64..inst.plan.components.len() {
+        let c_inst = inst.plan.components[cid].state.installed
+        let is_inst = c_inst == INSTALLSTATE_LOCAL || c_inst == INSTALLSTATE_SOURCE
+        let recheck = false
+        if (inst.plan.components[cid].attrs & COMP_TRANSITIVE) != 0u32 {
+            if all_re {
+                recheck = true
+            } else {
+                for i in 0u64..inst.plan.components[cid].features.len() {
+                    let fi = inst.plan.components[cid].features[i]
+                    if re_set.contains(inst.plan.features[fi].name) { recheck = true }
+                }
+            }
+        }
+        let enabled = if is_inst && !recheck {
+            true
+        } else {
+            let cond = inst.plan.components[cid].condition.clone()
+            if cond.trim().is_empty() {
+                true
+            } else {
+                let ev = eval_condition_expr(h_install, inst.properties, cond)
+                if ev == MSICONDITION_FALSE { false }
+                else if ev == MSICONDITION_ERROR { return ERROR_FUNCTION_FAILED }
+                else { true }
+            }
+        }
+        inst.plan.components[cid].transitive_removal = is_inst && !enabled
+        inst.plan.components[cid].enabled = enabled || is_inst
+        if !inst.plan.components[cid].enabled {
+            inst.plan.components[cid].state.action = INSTALLSTATE_UNKNOWN
+        }
+    }
+    for i in 0u64..12u64 {
+        if inst.properties.get_view(OVERRIDE_PROPS[i]) is .Some(v) {
+            if !v.is_empty() {
+                inst.plan.set_preselected = prop_number(inst.properties, "Preselected", 0i32) != 1i32
+                inst.properties.insert("Preselected", "1")
+                return ERROR_SUCCESS
+            }
+        }
+    }
+    let cond_rows: Vec<(u64, i32, str)> = []
+    if st.db_pool.get_view(inst.db_id) is .Some(db) {
+        if db.find_table_key("Condition") is .Some(ck) {
+            if db.tables.get_view(ck) is .Some(ct) {
+                for r in 0u64..ct.rows.len() {
+                    let .Some(fnm) = tbl_text(ct, r, "Feature_") else { return ERROR_INSTALL_PACKAGE_INVALID }
+                    let .Some(fid) = inst.plan.feature_ids.lookup(fnm) else { continue }
+                    let .Some(lvl) = tbl_number(ct, r, "Level") else { return ERROR_INSTALL_PACKAGE_INVALID }
+                    let expr = tbl_text(ct, r, "Condition") ?? ""
+                    cond_rows.push((fid, lvl, move expr))
+                }
+            }
+        }
+    }
+    for i in 0u64..cond_rows.len() {
+        let ev = eval_condition_expr(h_install, inst.properties, cond_rows[i].2)
+        if ev == MSICONDITION_TRUE {
+            inst.plan.features[cond_rows[i].0].level = cond_rows[i].1
+        } else if ev == MSICONDITION_ERROR {
+            return ERROR_FUNCTION_FAILED
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// Evaluate an MSI condition expression via `MsiCoreHost.eval_condition`, with
+/// minimal built-in handling for empty strings and numeric/property truthiness
+/// when the host layer is `.Unavailable`.
+pub fn eval_condition_expr(h_install: u32, props: Map<str, str>, expr: str) -> i32 needs { MsiCoreHost } {
+    let trimmed = expr.trim().clone()
+    if trimmed.is_empty() { return MSICONDITION_NONE }
+    let r = MsiCoreHost.eval_condition(h_install, trimmed)
+    if r != MSICONDITION_ERROR { return r }
+    if trimmed == "1" { return MSICONDITION_TRUE }
+    if trimmed == "0" { return MSICONDITION_FALSE }
+    if valid_msi_id(trimmed) {
+        return match props.get_view(trimmed) {
+            .Some(v) if !v.is_empty() => MSICONDITION_TRUE
+            _ => MSICONDITION_FALSE
+        }
+    }
+    MSICONDITION_ERROR
+}
+
+pub fn comp_required_units(c: PlanComponent, action: i32) -> Result<i32, u32> {
+    if !c.enabled { return .Ok(0i32) }
+    let total: i32 = if action == INSTALLSTATE_LOCAL { c.cost } else { 0i32 }
+    let kv = c.reserves.keys_view()
+    for i in 0u64..kv.len() {
+        if c.reserves.lookup(kv[i]) is .Some(res) {
+            total = checked_add_i32(total, res.units(action)) ?? return .Err(ERROR_FUNCTION_FAILED)
+        }
+    }
+    .Ok(total)
+}
+
+pub fn plan_projected_cost(plan: FeaturePlan, fid: u64, requested: i32) -> Result<i64, u32> {
+    let action = plan_effective_action(plan, fid, requested)
+    let cost: i64 = 0i64
+    let f = plan.features[fid]
+    for i in 0u64..f.components.len() {
+        let c = plan.components[f.components[i]]
+        let units = match comp_required_units(c, comp_install_action(c, action)) {
+            .Ok(u) => u
+            .Err(e) => return .Err(e)
+        }
+        cost = checked_add_i64(cost, units.to_i64()) ?? return .Err(ERROR_FUNCTION_FAILED)
+    }
+    .Ok(cost)
+}
+
+pub fn selection_overrides(mut inst: MsiInstall) -> u32 {
+    for oi in 0u64..12u64 {
+        let key = OVERRIDE_PROPS[oi]
+        let list = match inst.properties.get_view(key) {
+            .Some(v) if !v.is_empty() => v.to_owned()
+            _ => continue
+        }
+        let names: Set<str> = Set.new()
+        for p in list.split(",") { let _ = names.insert(p.clone()) }
+        if key.starts_with("COMP") || key.starts_with("FILE") {
+            let by_file = key.starts_with("FILE")
+            let ranked: Map<u64, i64> = Map.new()
+            for cid in 0u64..inst.plan.components.len() {
+                if !inst.plan.components[cid].enabled { continue }
+                let matched = false
+                if by_file {
+                    for fi in 0u64..inst.plan.components[cid].files.len() {
+                        if names.contains(inst.plan.components[cid].files[fi].id) { matched = true }
+                    }
+                } else if inst.plan.components[cid].guid is .Some(g) {
+                    matched = names.contains(g)
+                }
+                if !matched { continue }
+                let have_best = false
+                let best_cost: i64 = 0i64
+                let best_id: u64 = 0u64
+                let best_req: i32 = INSTALLSTATE_UNKNOWN
+                for i in 0u64..inst.plan.components[cid].features.len() {
+                    let fid = inst.plan.components[cid].features[i]
+                    let f = inst.plan.features[fid]
+                    if f.level <= 0i32 { continue }
+                    let req = if key == "COMPADDLOCAL" || key == "FILEADDLOCAL" {
+                        INSTALLSTATE_LOCAL
+                    } else if key == "COMPADDSOURCE" || key == "FILEADDSOURCE" {
+                        INSTALLSTATE_SOURCE
+                    } else {
+                        feat_placement(f)
+                    }
+                    let cost: i64 = match ranked.lookup(fid) {
+                        .Some(cv) => cv
+                        .None => {
+                            let cv = match plan_projected_cost(inst.plan, fid, req) {
+                                .Ok(v) => v
+                                .Err(e) => return e
+                            }
+                            ranked.insert(fid, cv)
+                            cv
+                        }
+                    }
+                    if !have_best || cost < best_cost || (cost == best_cost && fid < best_id) {
+                        have_best = true
+                        best_cost = cost
+                        best_id = fid
+                        best_req = req
+                    }
+                }
+                if have_best {
+                    inst.plan.features[best_id].property_request = .Some(best_req)
+                }
+            }
+            continue
+        }
+        let all = eq_ascii_icase(list, "ALL")
+        if key == "ADVERTISE" {
+            let n = inst.plan.features.len()
+            let inherited: Vec<bool> = Vec.with_capacity(n)
+            for _ in 0u64..n { inherited.push(false) }
+            for i in 0u64..inst.plan.order.len() {
+                let fid = inst.plan.order[i]
+                let f = inst.plan.features[fid]
+                let par_inh = match f.parent {
+                    .Some(p) => inherited[p]
+                    .None => false
+                }
+                if f.level <= 0i32 || !(par_inh || all || names.contains(f.name)) { continue }
+                let can = feat_can_advertise(f)
+                inherited[fid] = can
+                inst.plan.features[fid].property_request = .Some(if can {
+                    INSTALLSTATE_ADVERTISED
+                } else if par_inh {
+                    INSTALLSTATE_ABSENT
+                } else {
+                    feat_placement(f)
+                })
+            }
+            continue
+        }
+        for fid in 0u64..inst.plan.features.len() {
+            let f = inst.plan.features[fid]
+            if f.level <= 0i32 || (!all && !names.contains(f.name)) { continue }
+            let req = if key == "ADDLOCAL" {
+                INSTALLSTATE_LOCAL
+            } else if key == "ADDSOURCE" {
+                INSTALLSTATE_SOURCE
+            } else if key == "ADDDEFAULT" {
+                feat_placement(f)
+            } else if key == "REMOVE" && f.state.installed != INSTALLSTATE_ABSENT {
+                INSTALLSTATE_ABSENT
+            } else if key == "REINSTALL" && f.state.installed != INSTALLSTATE_ABSENT {
+                f.state.installed
+            } else {
+                INSTALLSTATE_UNKNOWN
+            }
+            inst.plan.features[fid].property_request = .Some(req)
+        }
+    }
+    // Select ancestors in reverse topological order.
+    let ri = inst.plan.order.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let fid = inst.plan.order[ri]
+        let .Some(pid) = inst.plan.features[fid].parent else { continue }
+        let .Some(act) = inst.plan.features[fid].property_request else { continue }
+        if act != INSTALLSTATE_LOCAL && act != INSTALLSTATE_SOURCE && act != INSTALLSTATE_ADVERTISED {
+            continue
+        }
+        if inst.plan.features[pid].level > 0i32 && inst.plan.features[pid].property_request.is_none() {
+            let pcan = feat_can_advertise(inst.plan.features[pid])
+            let pplace = feat_placement(inst.plan.features[pid])
+            inst.plan.features[pid].property_request = .Some(
+                if act == INSTALLSTATE_ADVERTISED && pcan { INSTALLSTATE_ADVERTISED } else { pplace }
+            )
+        }
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Targets, standard folders, ResolveSource, and format_path/condition_state
+// ---------------------------------------------------------------------------
+
+pub struct TargetPaths {
+    pub paths: Map<str, str>
+    pub explicit: Set<str>
+}
+
+priv fn checked_folder(val: str) -> Result<str, u32> {
+    let p = slash_dir(val)
+    if win32_rt_base.utf16_code_unit_len(p) >= 32768u64 { return .Err(ERROR_DIRECTORY) }
+    .Ok(move p)
+}
+
+pub fn resolve_targets(
+    db: MsiDatabase,
+    inst: MsiInstall,
+    change_name: Option<str>,
+    change_path: Option<str>,
+) -> Result<TargetPaths, u32> {
+    let entries: Map<str, u64> = Map.new()
+    let keys: Vec<str> = []
+    if db.find_table_key("Directory") is .Some(dk) {
+        if db.tables.get_view(dk) is .Some(dt) {
+            for r in 0u64..dt.rows.len() {
+                let .Some(k) = tbl_text(dt, r, "Directory") else { return .Err(ERROR_DIRECTORY) }
+                if entries.contains(k) { return .Err(ERROR_DIRECTORY) }
+                entries.insert(k.clone(), r)
+                keys.push(move k)
+            }
+        }
+    }
+    if change_name is .Some(cn) {
+        if !entries.contains(cn) { return .Err(ERROR_DIRECTORY) }
+    }
+    let paths: Map<str, str> = Map.new()
+    let explicit: Set<str> = Set.new()
+    let dk_opt = db.find_table_key("Directory")
+    let .Some(dk) = dk_opt else { return .Ok(TargetPaths { paths: move paths, explicit: move explicit }) }
+    let .Some(dt) = db.tables.get_view(dk) else { return .Ok(TargetPaths { paths: move paths, explicit: move explicit }) }
+    for ki in 0u64..keys.len() {
+        let id = keys[ki]
+        if paths.contains(id) { continue }
+        let chain: Vec<(str, str)> = []
+        let seen: Set<str> = Set.new()
+        let key = id.clone()
+        let base: str = ""
+        while true {
+            if paths.get_view(key) is .Some(resolved) {
+                base = resolved.to_owned()
+                break
+            }
+            if !seen.insert(key.clone()) { return .Err(ERROR_DIRECTORY) }
+            let .Some(ridx) = entries.lookup(key) else { return .Err(ERROR_DIRECTORY) }
+            let override_val: Option<str> = match change_name {
+                .Some(cn) if cn == key => match change_path {
+                    .Some(cp) => .Some(cp.clone())
+                    .None => .None
+                }
+                _ => match inst.properties.get_view(key) {
+                    .Some(v) if !v.is_empty() => match inst.plan.derived_paths.get_view(key) {
+                        .Some(dv) if dv == v => .None
+                        _ => .Some(v.to_owned())
+                    }
+                    _ => .None
+                }
+            }
+            if override_val is .Some(ov) {
+                let f = match checked_folder(ov) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                let _ = explicit.insert(key.clone())
+                paths.insert(key.clone(), f.clone())
+                base = move f
+                break
+            }
+            if inst.plan.installed_paths.get_view(key) is .Some(iv) {
+                let f = match checked_folder(iv.to_owned()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                paths.insert(key.clone(), f.clone())
+                base = move f
+                break
+            }
+            if key == "TARGETDIR" {
+                let root = match inst.properties.get_view("ROOTDRIVE") {
+                    .Some(r) if !r.is_empty() => r.to_owned()
+                    _ => SYSTEM_DRIVE_ROOT
+                }
+                let f = match checked_folder(root) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                paths.insert(key.clone(), f.clone())
+                base = move f
+                break
+            }
+            let .Some(def_s) = tbl_text(dt, ridx, "DefaultDir") else { return .Err(ERROR_DIRECTORY) }
+            let part = dir_component(def_s, false, false)
+            if !part.is_empty() && !valid_leaf(part) { return .Err(ERROR_DIRECTORY) }
+            chain.push((key.clone(), move part))
+            match tbl_text(dt, ridx, "Directory_Parent") {
+                .Some(par) if par != key => { key = move par }
+                _ => {
+                    base = ""
+                    break
+                }
+            }
+        }
+        let units = win32_rt_base.utf16_code_unit_len(base)
+        let ci = chain.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let cid = chain[ci].0
+            let cpart = chain[ci].1
+            if !cpart.is_empty() {
+                units += win32_rt_base.utf16_code_unit_len(cpart) + 1u64
+                if units >= 32768u64 { return .Err(ERROR_DIRECTORY) }
+                base.push(cpart)
+                base.push("\\")
+            }
+            if !base.is_empty() {
+                paths.insert(cid.clone(), base.clone())
+            }
+        }
+    }
+    .Ok(TargetPaths { paths: move paths, explicit: move explicit })
+}
+
+pub fn clear_derived_targets(mut inst: MsiInstall) {
+    let kv = inst.plan.derived_paths.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(kv.len())
+    for i in 0u64..kv.len() { keys.push(kv[i].clone()) }
+    for k in keys {
+        if inst.plan.derived_paths.remove(k) is .Some(prior) {
+            if inst.properties.get_view(k) is .Some(cur) {
+                if cur == prior { let _ = inst.properties.remove(k) }
+            }
+        }
+    }
+}
+
+pub fn publish_targets(targets: TargetPaths, mut inst: MsiInstall) {
+    clear_derived_targets(mut inst)
+    inst.plan.primary = match inst.properties.get_view("PRIMARYFOLDER") {
+        .Some(pf) => match targets.paths.get_view(pf.clone()) {
+            .Some(p) => drive_letter(p.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let kv = targets.paths.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if targets.paths.get_view(k) is .Some(v) {
+            inst.properties.insert(k.clone(), v.to_owned())
+            if !targets.explicit.contains(k) {
+                inst.plan.derived_paths.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+}
+
+pub fn is_per_machine(props: Map<str, str>) -> bool {
+    match props.get_view("ALLUSERS") {
+        .Some(v) if v == "1" => true
+        .Some(v) if v == "2" => match props.get_view("MSIINSTALLPERUSER") {
+            .Some(u) => u != "1"
+            .None => true
+        }
+        _ => false
+    }
+}
+
+pub fn populate_standard_folders(mut props: Map<str, str>) needs { MsiCoreHost } {
+    let machine = is_per_machine(props)
+    let dual_user = !machine && match props.get_view("ALLUSERS") {
+        .Some(v) => v == "2"
+        .None => false
+    }
+    let defs: [(str, i32); 23] = [
+        ("WindowsFolder", 0x24i32)
+        ("SystemFolder", 0x29i32)
+        ("System64Folder", 0x25i32)
+        ("ProgramFilesFolder", 0x2Ai32)
+        ("ProgramFiles64Folder", 0x26i32)
+        ("CommonFilesFolder", 0x2Ci32)
+        ("CommonFiles64Folder", 0x2Bi32)
+        ("CommonAppDataFolder", 0x23i32)
+        ("AppDataFolder", 0x1Ai32)
+        ("LocalAppDataFolder", 0x1Ci32)
+        ("PersonalFolder", 0x05i32)
+        ("MyPicturesFolder", 0x27i32)
+        ("FavoritesFolder", 0x06i32)
+        ("FontsFolder", 0x14i32)
+        ("SendToFolder", 0x09i32)
+        ("RecentFolder", 0x08i32)
+        ("DesktopFolder", if machine { 0x19i32 } else { 0x10i32 })
+        ("StartMenuFolder", if machine { 0x16i32 } else { 0x0Bi32 })
+        ("ProgramMenuFolder", if machine { 0x17i32 } else { 0x02i32 })
+        ("StartupFolder", if machine { 0x18i32 } else { 0x07i32 })
+        ("TemplateFolder", if machine { 0x2Di32 } else { 0x15i32 })
+        ("AdminToolsFolder", if machine { 0x2Fi32 } else { 0x30i32 })
+        ("WindowsFolder", 0x24i32)
+    ]
+    for i in 0u64..22u64 {
+        let pname = defs[i].0
+        let csidl = defs[i].1
+        if props.contains(pname) { continue }
+        if dual_user && (csidl == 0x26i32 || (csidl >= 0x2Ai32 && csidl <= 0x2Ci32)) { continue }
+        if MsiCoreHost.get_folder_path(csidl) is .Some(raw) {
+            if !raw.is_empty() {
+                if checked_folder(raw) is .Ok(f) {
+                    props.insert(pname.clone(), move f)
+                }
+            }
+        }
+    }
+    if dual_user {
+        let local_opt = props.lookup("LocalAppDataFolder")
+        if local_opt is .Some(local_raw) {
+            if !local_raw.is_empty() {
+                if checked_folder(local_raw) is .Ok(local) {
+                    let redirs: [(str, str); 4] = [
+                        ("ProgramFilesFolder", "Programs")
+                        ("ProgramFiles64Folder", "Programs")
+                        ("CommonFilesFolder", "Programs\\Common")
+                        ("CommonFiles64Folder", "Programs\\Common")
+                    ]
+                    for i in 0u64..4u64 {
+                        if !props.contains(redirs[i].0) {
+                            let p = local.clone()
+                            p.push(redirs[i].1)
+                            if checked_folder(p) is .Ok(f) {
+                                props.insert(redirs[i].0.clone(), move f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !props.contains("WindowsVolume") {
+        if props.get_view("WindowsFolder") is .Some(wf) {
+            if drive_letter(wf.clone()) is .Some(vol) {
+                props.insert("WindowsVolume", drive_prefix_str(vol, true))
+            }
+        }
+    }
+    if !props.contains("TempFolder") {
+        let tmp = MsiCoreHost.get_env("TMP")
+            ?? MsiCoreHost.get_env("TEMP")
+            ?? "C:\\Windows\\Temp"
+        if checked_folder(absolute_win_path(tmp)) is .Ok(f) {
+            props.insert("TempFolder", move f)
+        }
+    }
+}
+
+pub fn action_resolve_source(st: MsiCoreState, mut inst: MsiInstall) -> u32 needs { MsiCoreHost } {
+    if !inst.plan.initialized { return ERROR_FUNCTION_NOT_CALLED }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INSTALL_SOURCE_ABSENT }
+    let .Some(raw_p) = db.path else { return ERROR_INSTALL_SOURCE_ABSENT }
+    let raw_owned = raw_p.clone()
+    let .Some(win_p) = MsiCoreHost.path_to_win(raw_owned) else { return ERROR_INSTALL_SOURCE_ABSENT }
+    let original = normalize_win_path(win_p)
+    let src_opt: Option<str> = match inst.properties.get_view("SourceDir") {
+        .Some(v) if !v.is_empty() => .Some(v.to_owned())
+        _ => match inst.properties.get_view("SOURCEDIR") {
+            .Some(v) if !v.is_empty() => .Some(v.to_owned())
+            _ => .None
+        }
+    }
+    let dir: str = ""
+    let name: str = ""
+    let matched_cache = false
+    if inst.properties.get_view("ProductCode") is .Some(code_v) {
+        let code = code_v.to_owned()
+        if is_valid_guid_braced(code) {
+            if MsiCoreHost.reg_product_property(code, "LocalPackage") is .Some(cached) {
+                if eq_ascii_icase(normalize_win_path(cached), original) {
+                    let d_opt: Option<str> = match src_opt {
+                        .Some(sv) => .Some(sv.clone())
+                        .None => MsiCoreHost.reg_product_property(code, "InstallSource")
+                    }
+                    let .Some(d) = d_opt else {
+                        return ERROR_INSTALL_SOURCE_ABSENT
+                    }
+                    let .Some(n) = MsiCoreHost.reg_product_property(code, "PackageName") else {
+                        return ERROR_INSTALL_SOURCE_ABSENT
+                    }
+                    dir = move d
+                    name = move n
+                    matched_cache = true
+                }
+            }
+        }
+    }
+    if !matched_cache {
+        let .Some((base, leaf)) = rsplit_sep(original) else { return ERROR_INSTALL_SOURCE_ABSENT }
+        dir = src_opt ?? base
+        name = move leaf
+    }
+    let fdir = match checked_folder(dir) { .Ok(v) => move v, .Err(e) => return e }
+    let norm = normalize_win_path(fdir)
+    if !valid_leaf(name) || drive_letter(norm).is_none() { return ERROR_INSTALL_SOURCE_ABSENT }
+    let final_dir = match checked_folder(norm) { .Ok(v) => move v, .Err(e) => return e }
+    let full = final_dir.clone()
+    full.push(name)
+    let stat = MsiCoreHost.read_file_stat(full)
+    if !stat.exists || !stat.is_file { return ERROR_INSTALL_SOURCE_ABSENT }
+    inst.properties.insert("SourceDir", final_dir.clone())
+    inst.properties.insert("SOURCEDIR", move final_dir)
+    ERROR_SUCCESS
+}
+
+pub fn feature_format_path_parts(
+    st: MsiCoreState,
+    db_id: u32,
+    props: Map<str, str>,
+    plan: FeaturePlan,
+    prefix: u8,
+    token: str,
+) -> Option<str> needs { MsiCoreHost } {
+    if !plan.finalized { return .None }
+    let cid: u64 = 0u64
+    let file_idx = std.u64.MAX
+    if prefix == 36u8 { // '$'
+        cid = plan.component_ids.lookup(token) ?? return .None
+    } else if prefix == 35u8 || prefix == 33u8 { // '#' | '!'
+        let .Some(fr) = plan.file_ids.get_view(token) else { return .None }
+        cid = fr.comp_idx
+        file_idx = fr.file_idx
+    } else {
+        return .None
+    }
+    if cid >= plan.components.len() || !plan.components[cid].enabled { return .None }
+    let act = plan.components[cid].state.action
+    if act != INSTALLSTATE_LOCAL && act != INSTALLSTATE_SOURCE { return .None }
+    let is_src = act == INSTALLSTATE_SOURCE
+    let path: str = if is_src {
+        let .Some(db) = st.db_pool.get_view(db_id) else { return .None }
+        match resolve_directory_parts(db, props, plan.components[cid].directory, true) {
+            .Ok(p) => move p
+            .Err(_) => return .None
+        }
+    } else {
+        match props.get_view(plan.components[cid].directory) {
+            .Some(p) => p.to_owned()
+            .None => return .None
+        }
+    }
+    if path.is_empty() { return .None }
+    if !path.ends_with("\\") { path.push("\\") }
+    if file_idx != std.u64.MAX && file_idx < plan.components[cid].files.len() {
+        let pf = plan.components[cid].files[file_idx]
+        if is_src {
+            match pf.media_name {
+                .Some(mn) => path.push(mn)
+                .None => path.push(pf.name)
+            }
+        } else {
+            path.push(pf.name)
+        }
+    }
+    .Some(move path)
+}
+
+/// Integration helper for `win32-msi-c` condition evaluation (`&`, `!`, `$`, `?`).
+pub fn MsiCoreState.session_condition_state(st: MsiCoreState, h_install: u32, prefix: u8, name: str) -> Option<i32> {
+    let .Some(inst) = st.installs.values.get_view(h_install) else { return .None }
+    let is_feat = prefix == 38u8 || prefix == 33u8 // '&' | '!'
+    let sp: StatePair = if is_feat {
+        let .Some(fid) = inst.plan.feature_ids.lookup(name) else { return .None }
+        inst.plan.features[fid].state
+    } else {
+        let .Some(cid) = inst.plan.component_ids.lookup(name) else { return .None }
+        if inst.plan.components[cid].enabled { inst.plan.components[cid].state } else { StatePair {} }
+    }
+    if prefix == 38u8 || prefix == 36u8 { .Some(sp.action) }
+    else if prefix == 33u8 || prefix == 63u8 { .Some(sp.installed) }
+    else { .None }
+}
+
+/// Integration helper for `win32-msi-b` `MsiFormatRecord` (`#`, `!`, `$` tokens).
+pub fn MsiCoreState.session_format_path(st: MsiCoreState, h_install: u32, prefix: u8, token: str) -> Option<str> needs { MsiCoreHost } {
+    let .Some(inst) = st.installs.values.get_view(h_install) else { return .None }
+    feature_format_path_parts(st, inst.db_id, inst.properties, inst.plan, prefix, token)
+}

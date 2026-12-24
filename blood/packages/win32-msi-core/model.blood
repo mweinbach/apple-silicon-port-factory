@@ -1,0 +1,907 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi.rs, msi/preview.rs, msi/logging.rs,
+// and msi/feature.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/msi/handle.c,
+// msi.c, package.c, dialog.c, action.c).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core MSI data model, generational 32-bit `MSIHANDLE` slabs (disjoint from
+/// `win32-msi` kinds `1..=5`), owned `MsiCoreState`, lazy `GuestHeap` / vtable
+/// backing for `MsiClassFactory`, idempotent `.destroy()` / `.destroy_with_host()`,
+/// and cross-slice integration accessors.
+namespace win32_msi_core
+
+// ---------------------------------------------------------------------------
+// Handle kind discriminants (bits 19:16 of `MSIHANDLE`, disjoint from
+// `win32_msi`'s `1..=5` and using 0x00 top byte with zero `*_TAG: u64` consts).
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_KIND_INSTALL: u32 = 6u32
+pub const HANDLE_KIND_PREVIEW: u32 = 7u32
+pub const HANDLE_KIND_DATABASE: u32 = 8u32
+pub const HANDLE_KIND_RECORD: u32 = 9u32
+pub const HANDLE_KIND_SUMMARY: u32 = 10u32
+
+priv const HANDLE_SLOT_MASK: u32 = 0xFFFFu32
+priv const HANDLE_KIND_SHIFT: u32 = 16u32
+priv const HANDLE_KIND_MASK: u32 = 0xFu32
+priv const HANDLE_GEN_SHIFT: u32 = 20u32
+priv const HANDLE_GEN_MASK: u32 = 0xFFFu32
+priv const MAX_HANDLE_SLOTS: u64 = 65_535u64
+priv const RETIRED_GEN: u16 = 0xFFFFu16
+
+pub const VT_CF_QI: u32 = 0u32
+pub const VT_CF_ADDREF: u32 = 1u32
+pub const VT_CF_RELEASE: u32 = 2u32
+pub const VT_CF_CREATE_INSTANCE: u32 = 3u32
+pub const VT_CF_LOCK_SERVER: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// MSI table / database / record / summary types
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum FieldVal {
+    Null
+    Int(i32)
+    Str(str)
+    Stream { pub data: Vec<u8>, pub pos: u64 }
+}
+
+pub fn FieldVal.clone_val(v: FieldVal) -> FieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream { data, pos } => {
+            let copy: Vec<u8> = []
+            push_slice(mut copy, data.view_of())
+            .Stream { data: move copy, pos }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct MsiColumn {
+    pub name: str
+    pub col_type: str
+    pub is_key: bool
+}
+
+pub fn MsiColumn.clone_col(c: MsiColumn) -> MsiColumn {
+    MsiColumn { name: c.name.clone(), col_type: c.col_type.clone(), is_key: c.is_key }
+}
+
+pub struct MsiTable {
+    pub name: str
+    pub columns: Vec<MsiColumn>
+    pub rows: Vec<Vec<FieldVal>>
+    pub persistent: bool
+}
+
+pub fn MsiTable.col_index(t: MsiTable, col_name: str) -> Option<u64> {
+    for i in 0u64..t.columns.len() {
+        if eq_ascii_icase(t.columns[i].name, col_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn MsiTable.clone_table(t: MsiTable) -> MsiTable {
+    let cols: Vec<MsiColumn> = Vec.with_capacity(t.columns.len())
+    for i in 0u64..t.columns.len() { cols.push(t.columns[i].clone_col()) }
+    let rows: Vec<Vec<FieldVal>> = Vec.with_capacity(t.rows.len())
+    for r in 0u64..t.rows.len() {
+        let rv: Vec<FieldVal> = Vec.with_capacity(t.rows[r].len())
+        for c in 0u64..t.rows[r].len() { rv.push(t.rows[r][c].clone_val()) }
+        rows.push(move rv)
+    }
+    MsiTable { name: t.name.clone(), columns: move cols, rows: move rows, persistent: t.persistent }
+}
+
+@derive(Eq, Show)
+pub enum SummaryProp {
+    Int(i32)
+    Str(str)
+    FileTime(u64)
+}
+
+pub fn SummaryProp.clone_prop(p: SummaryProp) -> SummaryProp {
+    match p {
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .FileTime(ft) => .FileTime(ft)
+    }
+}
+
+/// Immutable CFB baseline for an opened MSI database (`compound::write::Image`).
+pub struct CfbImage {
+    pub has_baseline: bool
+    pub data: Vec<u8>
+    pub writable: bool
+    pub replace: Vec<str>
+}
+
+pub fn CfbImage.empty_new() -> CfbImage {
+    CfbImage { has_baseline: false, data: [], writable: true, replace: [] }
+}
+
+pub fn CfbImage.read_only(move data: Vec<u8>) -> CfbImage {
+    CfbImage { has_baseline: true, data: move data, writable: false, replace: [] }
+}
+
+pub fn CfbImage.clone_img(img: CfbImage) -> CfbImage {
+    let d: Vec<u8> = []
+    push_slice(mut d, img.data.view_of())
+    let rep: Vec<str> = Vec.with_capacity(img.replace.len())
+    for i in 0u64..img.replace.len() { rep.push(img.replace[i].clone()) }
+    CfbImage { has_baseline: img.has_baseline, data: move d, writable: img.writable, replace: move rep }
+}
+
+pub struct MsiDatabase {
+    pub refcount: u32
+    pub path: Option<str>
+    pub read_only: bool
+    pub image: Option<CfbImage>
+    pub output_copy: bool
+    pub codepage: u32
+    pub tables: Map<str, MsiTable>
+    pub summary: Map<u32, SummaryProp>
+}
+
+pub fn MsiDatabase.new(move path: Option<str>, read_only: bool) -> MsiDatabase {
+    MsiDatabase {
+        refcount: 1u32
+        path: move path
+        read_only
+        image: .None
+        output_copy: false
+        codepage: 0u32
+        tables: Map.new()
+        summary: Map.new()
+    }
+}
+
+pub fn MsiDatabase.find_table_key(db: MsiDatabase, name: str) -> Option<str> {
+    if db.tables.contains(name) { return .Some(name.clone()) }
+    let kv = db.tables.keys_view()
+    for i in 0u64..kv.len() {
+        if eq_ascii_icase(kv[i], name) { return .Some(kv[i].clone()) }
+    }
+    .None
+}
+
+pub fn MsiDatabase.get_property(db: MsiDatabase, name: str) -> Option<str> {
+    let .Some(key) = db.find_table_key("Property") else { return .None }
+    let .Some(tbl) = db.tables.get_view(key) else { return .None }
+    for r in 0u64..tbl.rows.len() {
+        if tbl.rows[r].len() >= 2u64 {
+            if tbl.rows[r][0u64] is .Str(k) {
+                if k == name {
+                    if tbl.rows[r][1u64] is .Str(v) { return .Some(v.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn MsiDatabase.set_property(mut db: MsiDatabase, name: str, value: Option<str>) -> u32 {
+    if db.read_only { return ERROR_ACCESS_DENIED }
+    let key = db.find_table_key("Property") ?? "Property"
+    let tbl = match db.tables.remove(key) {
+        .Some(existing) => move existing
+        .None => {
+            if value.is_none() { return ERROR_SUCCESS }
+            MsiTable {
+                name: "Property"
+                columns: [
+                    MsiColumn { name: "Property", col_type: "s72", is_key: true }
+                    MsiColumn { name: "Value", col_type: "l0", is_key: false }
+                ]
+                rows: []
+                persistent: true
+            }
+        }
+    }
+    let found = std.u64.MAX
+    for r in 0u64..tbl.rows.len() {
+        if tbl.rows[r].len() >= 1u64 {
+            if tbl.rows[r][0u64] is .Str(k) {
+                if k == name {
+                    found = r
+                    break
+                }
+            }
+        }
+    }
+    match value {
+        .Some(v) => {
+            if found != std.u64.MAX {
+                if tbl.rows[found].len() >= 2u64 {
+                    tbl.rows[found][1u64] = .Str(v.clone())
+                }
+            } else {
+                tbl.rows.push([.Str(name.clone()), .Str(v.clone())])
+            }
+        }
+        .None => {
+            if found != std.u64.MAX {
+                let _ = (try tbl.rows.remove(found)).is_ok()
+            }
+        }
+    }
+    db.tables.insert(tbl.name.clone(), move tbl)
+    ERROR_SUCCESS
+}
+
+pub fn MsiDatabase.summary_word_count(db: MsiDatabase) -> i32 {
+    match db.summary.get_view(PID_WORDCOUNT) {
+        .Some(p) => match p {
+            .Int(n) => n
+            _ => 0i32
+        }
+        .None => 0i32
+    }
+}
+
+pub struct MsiRecord {
+    pub fields: Vec<FieldVal>
+}
+
+pub fn MsiRecord.new(count: u32) -> MsiRecord {
+    let fields: Vec<FieldVal> = Vec.with_capacity(count.to_u64() + 1u64)
+    for _ in 0u64..(count.to_u64() + 1u64) { fields.push(.Null) }
+    MsiRecord { fields: move fields }
+}
+
+pub fn MsiRecord.field_count(rec: MsiRecord) -> u32 {
+    if rec.fields.is_empty() { 0u32 } else { (rec.fields.len() - 1u64).to_u32() }
+}
+
+pub fn MsiRecord.as_string(rec: MsiRecord, idx: u64) -> str {
+    if idx >= rec.fields.len() { return "" }
+    match rec.fields[idx] {
+        .Str(s) => s.clone()
+        .Int(n) => i64_to_str(n.to_i64())
+        _ => ""
+    }
+}
+
+pub fn MsiRecord.clone_rec(rec: MsiRecord) -> MsiRecord {
+    let out: Vec<FieldVal> = Vec.with_capacity(rec.fields.len())
+    for i in 0u64..rec.fields.len() { out.push(rec.fields[i].clone_val()) }
+    MsiRecord { fields: move out }
+}
+
+pub struct MsiSummaryInfo {
+    pub db_id: u32
+    pub writable: bool
+    pub save_on_persist: bool
+    pub remaining: u32
+    pub props: Map<u32, SummaryProp>
+}
+
+pub fn clone_summary_map(m: Map<u32, SummaryProp>) -> Map<u32, SummaryProp> {
+    let out: Map<u32, SummaryProp> = Map.new()
+    let kv = m.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k, v.clone_prop())
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Feature plan, logging, preview, and session records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct StatePair {
+    pub installed: i32 = INSTALLSTATE_UNKNOWN
+    pub action: i32 = INSTALLSTATE_UNKNOWN
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Reservation {
+    pub local: i32 = 0i32
+    pub source: i32 = 0i32
+}
+
+pub fn Reservation.units(r: Reservation, action: i32) -> i32 {
+    if action == INSTALLSTATE_LOCAL { r.local }
+    else if action == INSTALLSTATE_SOURCE { r.source }
+    else { 0i32 }
+}
+
+pub enum FileRule {
+    Plain(Option<[u32; 4]>)
+    Version { pub numbers: [u16; 4], pub languages: Vec<u16> }
+    Companion(str)
+}
+
+pub struct PackageFile {
+    pub id: str
+    pub name: str
+    pub media_name: Option<str>
+    pub size: i32
+    pub rule: FileRule
+    pub checksum: bool
+}
+
+pub struct PlanFeature {
+    pub name: str
+    pub parent: Option<u64>
+    pub children: Vec<u64>
+    pub components: Vec<u64>
+    pub attrs: u32
+    pub base_level: i32
+    pub level: i32
+    pub request: Option<i32>
+    pub property_request: Option<i32>
+    pub state: StatePair
+}
+
+pub struct PlanComponent {
+    pub guid: Option<str>
+    pub directory: str
+    pub attrs: u32
+    pub condition: str
+    pub key: Option<str>
+    pub enabled: bool
+    pub transitive_removal: bool
+    pub assembly: bool
+    pub compressed: bool
+    pub features: Vec<u64>
+    pub files: Vec<PackageFile>
+    pub state: StatePair
+    pub cost: i32
+    pub rollback: i64
+    pub reserves: Map<u8, Reservation>
+    pub drive: Option<u8>
+}
+
+@derive(Copy)
+pub struct FileRef {
+    pub comp_idx: u64
+    pub file_idx: u64
+}
+
+pub struct FeaturePlan {
+    pub derived_paths: Map<str, str>
+    pub installed_paths: Map<str, str>
+    pub primary: Option<u8>
+    pub found_related: bool
+    pub migrated: bool
+    pub set_preselected: bool
+    pub initialized: bool
+    pub finalized: bool
+    pub features: Vec<PlanFeature>
+    pub components: Vec<PlanComponent>
+    pub feature_ids: Map<str, u64>
+    pub component_ids: Map<str, u64>
+    pub file_ids: Map<str, FileRef>
+    pub order: Vec<u64>
+}
+
+pub fn FeaturePlan.empty() -> FeaturePlan {
+    FeaturePlan {
+        derived_paths: Map.new()
+        installed_paths: Map.new()
+        primary: .None
+        found_related: false
+        migrated: false
+        set_preselected: false
+        initialized: false
+        finalized: false
+        features: []
+        components: []
+        feature_ids: Map.new()
+        component_ids: Map.new()
+        file_ids: Map.new()
+        order: []
+    }
+}
+
+@derive(Copy)
+pub struct MsiLog {
+    pub refcount: u32
+    pub mode: u32
+    pub flush: bool
+    pub sink_id: u64
+    pub pending: u8
+    pub failed: bool
+}
+
+@derive(Copy)
+pub struct PreviewBoard {
+    pub host_id: i32
+    pub host_hwnd: u64
+    pub panel_hwnd: u64
+}
+
+pub struct ActivePreview {
+    pub dialog_hwnd: u64
+    pub boards: Map<str, PreviewBoard>
+}
+
+pub struct PreviewSession {
+    pub db_id: u32
+    pub owner_tid: u64
+    pub active: Option<ActivePreview>
+    pub updating: bool
+}
+
+pub struct MsiInstall {
+    pub log_id: u32
+    pub ui_level: u32
+    pub db_id: u32
+    pub properties: Map<str, str>
+    pub modes: Map<i32, bool>
+    pub feature_attrs: Map<str, u32>
+    pub plan: FeaturePlan
+}
+
+// ---------------------------------------------------------------------------
+// Generational `u32` handle table
+// ---------------------------------------------------------------------------
+
+pub struct HandleSlab<T> {
+    pub kind: u32
+    pub gens: Vec<u16>
+    pub free: Vec<u32>
+    pub values: Map<u32, T>
+}
+
+pub fn HandleSlab.new<T>(kind: u32) -> HandleSlab<T> {
+    HandleSlab { kind, gens: [], free: [], values: Map.new() }
+}
+
+pub fn encode_handle(kind: u32, gen: u16, slot1: u32) -> u32 {
+    ((gen.to_u32() & HANDLE_GEN_MASK) << HANDLE_GEN_SHIFT)
+        | ((kind & HANDLE_KIND_MASK) << HANDLE_KIND_SHIFT)
+        | (slot1 & HANDLE_SLOT_MASK)
+}
+
+pub fn handle_kind(h: u32) -> u32 {
+    (h >> HANDLE_KIND_SHIFT) & HANDLE_KIND_MASK
+}
+
+pub fn HandleSlab.insert<T>(mut slab: HandleSlab<T>, move val: T) -> u32 {
+    let slot0: u32 = 0u32
+    if (try slab.free.pop()) is .Ok(recycled) {
+        slot0 = recycled
+    } else {
+        if slab.gens.len() >= MAX_HANDLE_SLOTS { return 0u32 }
+        slot0 = slab.gens.len().to_u32()
+        slab.gens.push(1u16)
+    }
+    let gen = slab.gens[slot0.to_u64()]
+    let h = encode_handle(slab.kind, gen, slot0 + 1u32)
+    slab.values.insert(h, move val)
+    h
+}
+
+pub fn HandleSlab.remove<T>(mut slab: HandleSlab<T>, h: u32) -> Option<T> {
+    if handle_kind(h) != slab.kind { return .None }
+    let .Some(val) = slab.values.remove(h) else { return .None }
+    let slot1 = h & HANDLE_SLOT_MASK
+    if slot1 >= 1u32 && slot1.to_u64() <= slab.gens.len() {
+        let idx = (slot1 - 1u32).to_u64()
+        let cur = slab.gens[idx]
+        if cur >= 4095u16 {
+            slab.gens[idx] = RETIRED_GEN
+        } else {
+            slab.gens[idx] = cur + 1u16
+            slab.free.push(slot1 - 1u32)
+        }
+    }
+    .Some(move val)
+}
+
+pub fn HandleSlab.contains<T>(slab: HandleSlab<T>, h: u32) -> bool {
+    handle_kind(h) == slab.kind && slab.values.contains(h)
+}
+
+pub fn HandleSlab.keys_vec<T>(slab: HandleSlab<T>) -> Vec<u32> {
+    let kv = slab.values.keys_view()
+    let out: Vec<u32> = Vec.with_capacity(kv.len())
+    for i in 0u64..kv.len() { out.push(kv[i]) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Owned `MsiCoreState`
+// ---------------------------------------------------------------------------
+
+pub struct MsiCoreState {
+    pub destroyed: bool
+    pub com_base: u64
+    pub com_stride: u64
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub vtbl_page_va: u64
+    pub cf_vtbl_va: u64
+    pub factories: Map<u64, u32>
+    pub dll_locks: u32
+    pub next_db_id: u32
+    pub next_log_id: u32
+    pub active_log_id: u32
+    pub db_pool: Map<u32, MsiDatabase>
+    pub log_pool: Map<u32, MsiLog>
+    pub installs: HandleSlab<MsiInstall>
+    pub previews: HandleSlab<PreviewSession>
+    pub databases: HandleSlab<u32>
+    pub records: HandleSlab<MsiRecord>
+    pub summaries: HandleSlab<MsiSummaryInfo>
+    pub last_error_record: Option<MsiRecord>
+}
+
+/// Construct a fresh, empty `MsiCoreState` bound to the default slot `0x58` band.
+/// Infallible and zero-mmap until the first `DllGetClassObject` allocation.
+pub fn MsiCoreState.new() -> MsiCoreState {
+    MsiCoreState.with_band(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a `MsiCoreState` bound to a custom dispatch `(base, stride)` band.
+pub fn MsiCoreState.with_band(base: u64, stride: u64) -> MsiCoreState {
+    MsiCoreState {
+        destroyed: false
+        com_base: base + COM_VTABLE_OFFSET
+        com_stride: if stride == 0u64 { DISPATCH_STRIDE } else { stride }
+        heap: .None
+        vtbl_page_va: 0u64
+        cf_vtbl_va: 0u64
+        factories: Map.new()
+        dll_locks: 0u32
+        next_db_id: 1u32
+        next_log_id: 1u32
+        active_log_id: 0u32
+        db_pool: Map.new()
+        log_pool: Map.new()
+        installs: HandleSlab.new(HANDLE_KIND_INSTALL)
+        previews: HandleSlab.new(HANDLE_KIND_PREVIEW)
+        databases: HandleSlab.new(HANDLE_KIND_DATABASE)
+        records: HandleSlab.new(HANDLE_KIND_RECORD)
+        summaries: HandleSlab.new(HANDLE_KIND_SUMMARY)
+        last_error_record: .None
+    }
+}
+
+pub fn alloc_db_in_pool(mut st: MsiCoreState, move db: MsiDatabase) -> u32 {
+    let id = st.next_db_id
+    st.next_db_id += 1u32
+    db.refcount = 1u32
+    st.db_pool.insert(id, move db)
+    id
+}
+
+pub fn retain_db(mut st: MsiCoreState, db_id: u32) {
+    if db_id == 0u32 { return }
+    if st.db_pool.remove(db_id) is .Some(db) {
+        db.refcount += 1u32
+        st.db_pool.insert(db_id, move db)
+    }
+}
+
+pub fn release_db(mut st: MsiCoreState, db_id: u32) {
+    if db_id == 0u32 { return }
+    if st.db_pool.remove(db_id) is .Some(db) {
+        if db.refcount > 1u32 {
+            db.refcount -= 1u32
+            st.db_pool.insert(db_id, move db)
+        }
+    }
+}
+
+pub fn retain_log(mut st: MsiCoreState, log_id: u32) {
+    if log_id == 0u32 { return }
+    if st.log_pool.remove(log_id) is .Some(log0) {
+        let log = log0
+        log.refcount += 1u32
+        st.log_pool.insert(log_id, log)
+    }
+}
+
+pub fn release_log(mut st: MsiCoreState, log_id: u32) needs { MsiCoreHost } {
+    if log_id == 0u32 { return }
+    if st.log_pool.remove(log_id) is .Some(log0) {
+        let log = log0
+        if log.refcount > 1u32 {
+            log.refcount -= 1u32
+            st.log_pool.insert(log_id, log)
+        } else if log.sink_id != 0u64 {
+            MsiCoreHost.log_close(log.sink_id)
+        }
+    }
+}
+
+pub fn destroy_active_preview(active: ActivePreview) needs { MsiCoreHost } {
+    let kv = active.boards.keys_view()
+    for i in 0u64..kv.len() {
+        if active.boards.get_view(kv[i]) is .Some(b) {
+            if b.panel_hwnd != 0u64 {
+                MsiCoreHost.preview_destroy_window(b.panel_hwnd)
+            }
+        }
+    }
+    if active.dialog_hwnd != 0u64 {
+        MsiCoreHost.preview_destroy_window(active.dialog_hwnd)
+    }
+}
+
+/// Return whether `h` belongs to `win32_msi_core`'s disjoint handle range (`6..=10`).
+pub fn MsiCoreState.owns_handle(st: MsiCoreState, h: u32) -> bool {
+    match handle_kind(h) {
+        HANDLE_KIND_INSTALL => st.installs.contains(h)
+        HANDLE_KIND_PREVIEW => st.previews.contains(h)
+        HANDLE_KIND_DATABASE => st.databases.contains(h)
+        HANDLE_KIND_RECORD => st.records.contains(h)
+        HANDLE_KIND_SUMMARY => st.summaries.contains(h)
+        _ => false
+    }
+}
+
+/// Close one handle owned by `win32_msi_core`, returning `ERROR_SUCCESS` or `ERROR_INVALID_HANDLE`.
+pub fn MsiCoreState.close_handle_with_host(mut st: MsiCoreState, h: u32) -> u32 needs { MsiCoreHost } {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    match handle_kind(h) {
+        HANDLE_KIND_INSTALL => {
+            let .Some(inst) = st.installs.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, inst.db_id)
+            release_log(mut st, inst.log_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_PREVIEW => {
+            let .Some(sess) = st.previews.remove(h) else { return ERROR_INVALID_HANDLE }
+            if sess.active is .Some(act) { destroy_active_preview(act) }
+            release_db(mut st, sess.db_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_DATABASE => {
+            let .Some(db_id) = st.databases.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, db_id)
+            ERROR_SUCCESS
+        }
+        HANDLE_KIND_RECORD => {
+            if st.records.remove(h).is_some() { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+        }
+        HANDLE_KIND_SUMMARY => {
+            let .Some(si) = st.summaries.remove(h) else { return ERROR_INVALID_HANDLE }
+            release_db(mut st, si.db_id)
+            ERROR_SUCCESS
+        }
+        _ => ERROR_INVALID_HANDLE
+    }
+}
+
+pub fn MsiCoreState.close_handle(mut st: MsiCoreState, h: u32) -> u32 {
+    provide { MsiCoreHost.Unavailable } {
+        st.close_handle_with_host(h)
+    }
+}
+
+/// Close all open handles owned by `win32_msi_core` and return the number closed.
+pub fn MsiCoreState.close_all_handles_with_host(mut st: MsiCoreState) -> u32 needs { MsiCoreHost } {
+    let closed: u32 = 0u32
+    let pk = st.previews.keys_vec()
+    for h in pk {
+        if st.close_handle_with_host(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let ik = st.installs.keys_vec()
+    for h in ik {
+        if st.close_handle_with_host(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let sk = st.summaries.keys_vec()
+    for h in sk {
+        if st.close_handle_with_host(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let dk = st.databases.keys_vec()
+    for h in dk {
+        if st.close_handle_with_host(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    let rk = st.records.keys_vec()
+    for h in rk {
+        if st.close_handle_with_host(h) == ERROR_SUCCESS { closed += 1u32 }
+    }
+    closed
+}
+
+pub fn MsiCoreState.close_all_handles(mut st: MsiCoreState) -> u32 {
+    provide { MsiCoreHost.Unavailable } {
+        st.close_all_handles_with_host()
+    }
+}
+
+/// Strictly idempotent teardown releasing all handles, preview windows, log
+/// sinks, COM vtable page, and lazy `GuestHeap`.
+pub fn MsiCoreState.destroy_with_host(mut st: MsiCoreState) needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if st.destroyed { return }
+    let _ = st.close_all_handles_with_host()
+    if st.active_log_id != 0u32 {
+        let lid = st.active_log_id
+        st.active_log_id = 0u32
+        release_log(mut st, lid)
+    }
+    let lk = st.log_pool.keys_view()
+    let lks: Vec<u32> = Vec.with_capacity(lk.len())
+    for i in 0u64..lk.len() { lks.push(lk[i]) }
+    for id in lks {
+        if st.log_pool.remove(id) is .Some(log) {
+            if log.sink_id != 0u64 { MsiCoreHost.log_close(log.sink_id) }
+        }
+    }
+    st.db_pool = Map.new()
+    st.factories = Map.new()
+    st.dll_locks = 0u32
+    st.last_error_record = .None
+    if st.vtbl_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, 4096u64)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.cf_vtbl_va = 0u64
+    }
+    let old_heap = std.mem.replace(mut st.heap, .None)
+    if old_heap is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.destroyed = true
+}
+
+pub fn MsiCoreState.destroy(mut st: MsiCoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { MsiCoreHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` and `MsiClassFactory` vtable allocation
+// ---------------------------------------------------------------------------
+
+pub fn alloc_com_bytes(mut st: MsiCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let cur = std.mem.replace(mut st.heap, .None)
+    let h = match cur {
+        .Some(existing) => move existing
+        .None => match try win32_rt_base.GuestHeap.create(win32_rt_base.HEAP_ZERO_MEMORY, 0u64, 0u64) {
+            .Ok(fresh) => move fresh
+            .Err(_) => return 0u64
+        }
+    }
+    let ptr = match try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, bytes) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move h)
+    ptr
+}
+
+pub fn free_com_bytes(mut st: MsiCoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return }
+    let cur = std.mem.replace(mut st.heap, .None)
+    if cur is .Some(h) {
+        let _ = (try h.free(va)).is_ok()
+        st.heap = .Some(move h)
+    }
+}
+
+pub fn ensure_cf_vtbl(mut st: MsiCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.cf_vtbl_va != 0u64 { return st.cf_vtbl_va }
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false) else {
+        return 0u64
+    }
+    if page == 0u64 { return 0u64 }
+    let _ = zero_mem(page, 4096u64)
+    for i in 0u64..COM_VTABLE_SLOT_COUNT {
+        let tok = st.com_base + i * st.com_stride
+        let _ = wr_u64(page + i * 8u64, tok)
+    }
+    st.vtbl_page_va = page
+    st.cf_vtbl_va = page
+    page
+}
+
+// ---------------------------------------------------------------------------
+// Integration helpers for `w4-wire` and sibling slices (`0x59` / `0x5A`)
+// ---------------------------------------------------------------------------
+
+pub fn MsiCoreState.insert_database(mut st: MsiCoreState, move db: MsiDatabase) -> u32 {
+    if st.destroyed { return 0u32 }
+    let db_id = alloc_db_in_pool(mut st, move db)
+    let h = st.databases.insert(db_id)
+    if h == 0u32 { release_db(mut st, db_id) }
+    h
+}
+
+pub fn MsiCoreState.insert_record(mut st: MsiCoreState, move rec: MsiRecord) -> u32 {
+    if st.destroyed { return 0u32 }
+    st.records.insert(move rec)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SummaryAccess {
+    ReadOnly
+    ReadWrite
+    ReadWriteSave
+}
+
+pub fn MsiCoreState.insert_summary(
+    mut st: MsiCoreState,
+    h_db: u32,
+    access: SummaryAccess,
+    update_count: u32,
+) -> u32 {
+    if st.destroyed { return 0u32 }
+    let .Some(db_id) = st.databases.values.lookup(h_db) else { return 0u32 }
+    let props = match st.db_pool.get_view(db_id) {
+        .Some(db) => clone_summary_map(db.summary)
+        .None => return 0u32
+    }
+    retain_db(mut st, db_id)
+    let writable = !(access is .ReadOnly)
+    let save_on_persist = access is .ReadWriteSave
+    let si = MsiSummaryInfo {
+        db_id
+        writable
+        save_on_persist
+        remaining: update_count
+        props: move props
+    }
+    let h = st.summaries.insert(move si)
+    if h == 0u32 { release_db(mut st, db_id) }
+    h
+}
+
+pub fn MsiCoreState.get_database_state(st: MsiCoreState, h_db: u32) -> i32 {
+    if st.destroyed { return MSIDBSTATE_ERROR }
+    let .Some(db_id) = st.databases.values.lookup(h_db) else { return MSIDBSTATE_ERROR }
+    match st.db_pool.get_view(db_id) {
+        .Some(db) => if db.read_only { MSIDBSTATE_READ } else { MSIDBSTATE_WRITE }
+        .None => MSIDBSTATE_ERROR
+    }
+}
+
+pub fn MsiCoreState.get_record_clone(st: MsiCoreState, h_rec: u32) -> Option<MsiRecord> {
+    if st.destroyed { return .None }
+    match st.records.values.get_view(h_rec) {
+        .Some(r) => .Some(r.clone_rec())
+        .None => .None
+    }
+}
+
+pub fn MsiCoreState.get_summary_clone(st: MsiCoreState, h_si: u32) -> Option<Map<u32, SummaryProp>> {
+    if st.destroyed { return .None }
+    match st.summaries.values.get_view(h_si) {
+        .Some(si) => .Some(clone_summary_map(si.props))
+        .None => .None
+    }
+}
+
+pub fn MsiCoreState.get_session_property(st: MsiCoreState, h_install: u32, name: str) -> Option<str> {
+    if st.destroyed { return .None }
+    let .Some(inst) = st.installs.values.get_view(h_install) else { return .None }
+    match inst.properties.get_view(name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn MsiCoreState.set_session_property(mut st: MsiCoreState, h_install: u32, name: str, value: Option<str>) -> u32 {
+    if st.destroyed { return ERROR_INVALID_HANDLE }
+    let .Some(inst) = st.installs.values.remove(h_install) else { return ERROR_INVALID_HANDLE }
+    match value {
+        .Some(v) => { inst.properties.insert(name.clone(), v.clone()) }
+        .None => { let _ = inst.properties.remove(name) }
+    }
+    st.installs.values.insert(h_install, move inst)
+    ERROR_SUCCESS
+}
+
+pub fn MsiCoreState.set_last_error_record(mut st: MsiCoreState, move rec: Option<MsiRecord>) {
+    st.last_error_record = move rec
+}
+
+pub fn clear_error_record(mut st: MsiCoreState) {
+    st.last_error_record = .None
+}

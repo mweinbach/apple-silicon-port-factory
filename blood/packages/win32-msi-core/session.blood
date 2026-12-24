@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/session.rs (adapted from Wine 12.0-rc2
+// dlls/msi/install.c and dlls/msi/action.c).
+// Copyright 2004, 2005 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Session feature metadata (`MsiGetFeatureInfoA/W`, `MsiSetFeatureAttributesA/W`)
+/// and `Directory` table resolution (`MsiGetSourcePathA/W`, `MsiGetTargetPathA/W`,
+/// `MsiSetTargetPathA/W`).
+namespace win32_msi_core
+
+priv struct FeatureInfoData {
+    pub attrs: u32
+    pub title: str
+    pub help: str
+}
+
+priv fn row_str_any(row: [FieldVal], col: u64) -> Option<str> {
+    if col >= row.len() { return .None }
+    match row[col] {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn read_feature_info(db: MsiDatabase, feature_attrs: Map<str, u32>, name: str) -> Result<FeatureInfoData, u32> {
+    let .Some(tk) = db.find_table_key("Feature") else { return .Err(ERROR_UNKNOWN_FEATURE) }
+    let .Some(tbl) = db.tables.get_view(tk) else { return .Err(ERROR_UNKNOWN_FEATURE) }
+    let .Some(ci) = tbl.col_index("Feature") else { return .Err(ERROR_UNKNOWN_FEATURE) }
+    let found = std.u64.MAX
+    for r in 0u64..tbl.rows.len() {
+        if row_str_any(tbl.rows[r].view_of(), ci) is .Some(v) {
+            if v == name {
+                found = r
+                break
+            }
+        }
+    }
+    if found == std.u64.MAX { return .Err(ERROR_UNKNOWN_FEATURE) }
+    let row = tbl.rows[found].view_of()
+    let title: str = match tbl.col_index("Title") {
+        .Some(i) => row_str_any(row, i) ?? ""
+        .None => ""
+    }
+    let help: str = match tbl.col_index("Description") {
+        .Some(i) => row_str_any(row, i) ?? ""
+        .None => ""
+    }
+    let raw: u32 = match tbl.col_index("Attributes") {
+        .Some(i) if i < row.len() => match row[i] {
+            .Int(n) => n.cast_unsigned()
+            .Str(s) => parse_u32_dec(s) ?? 0u32
+            _ => 0u32
+        }
+        _ => 0u32
+    }
+    let mapped = if raw == 0u32 { 1u32 } else { ((raw & 0xFu32) << 1u32) | (raw & 0x20u32) }
+    let attrs = feature_attrs.lookup(name) ?? mapped
+    .Ok(FeatureInfoData { attrs, title: move title, help: move help })
+}
+
+priv fn write_feature_info_buf(
+    value: str,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size_va == 0u64 { return ERROR_SUCCESS }
+    let .Some(cap32) = rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    let cap = cap32.to_u64()
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(value)
+        let _ = wr_u32(size_va, units.len().to_u32())
+        if out_va == 0u64 { return ERROR_SUCCESS }
+        if cap < units.len() + 1u64 { return ERROR_MORE_DATA }
+        for i in 0u64..units.len() { let _ = wr_u16(out_va + i * 2u64, units[i]) }
+        let _ = wr_u16(out_va + units.len() * 2u64, 0u16)
+    } else {
+        let raw = std.bytes.of_str(value)
+        let _ = wr_u32(size_va, raw.len().to_u32())
+        if out_va == 0u64 { return ERROR_SUCCESS }
+        if cap < raw.len() + 1u64 { return ERROR_MORE_DATA }
+        if !raw.is_empty() { let _ = wr_bytes(out_va, raw.view_of()) }
+        let _ = wr_u8(out_va + raw.len(), 0u8)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn msi_get_feature_info(
+    st: MsiCoreState,
+    h: u32,
+    name_va: u64,
+    attrs_va: u64,
+    title_va: u64,
+    title_len_va: u64,
+    help_va: u64,
+    help_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
+    let .Some(name) = name_opt else { return ERROR_INVALID_PARAMETER }
+    let .Some(inst) = st.installs.values.get_view(h) else { return ERROR_INVALID_HANDLE }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INVALID_HANDLE }
+    let item = match read_feature_info(db, inst.feature_attrs, name) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if attrs_va != 0u64 { let _ = wr_u32(attrs_va, item.attrs) }
+    let r1 = write_feature_info_buf(item.title, title_va, title_len_va, wide)
+    let r2 = write_feature_info_buf(item.help, help_va, help_len_va, wide)
+    if r1 != ERROR_SUCCESS { r1 } else { r2 }
+}
+
+pub fn msi_set_feature_attributes(
+    mut st: MsiCoreState,
+    h: u32,
+    name_va: u64,
+    attrs: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
+    let .Some(name) = name_opt else { return ERROR_UNKNOWN_FEATURE }
+    if name.is_empty() { return ERROR_UNKNOWN_FEATURE }
+    let .Some(inst) = st.installs.values.remove(h) else { return ERROR_INVALID_HANDLE }
+    let costing_ok = match inst.properties.get_view("CostingComplete") {
+        .Some(v) => v != "1"
+        .None => false
+    }
+    if !costing_ok {
+        st.installs.values.insert(h, move inst)
+        return ERROR_FUNCTION_FAILED
+    }
+    let check_rc: u32 = match st.db_pool.get_view(inst.db_id) {
+        .Some(db) => match read_feature_info(db, inst.feature_attrs, name) {
+            .Ok(_) => ERROR_SUCCESS
+            .Err(e) => e
+        }
+        .None => ERROR_INVALID_HANDLE
+    }
+    if check_rc != ERROR_SUCCESS {
+        st.installs.values.insert(h, move inst)
+        return check_rc
+    }
+    let val = attrs & 0x3Eu32
+    inst.feature_attrs.insert(name.clone(), if val == 0u32 { 1u32 } else { val })
+    st.installs.values.insert(h, move inst)
+    ERROR_SUCCESS
+}
+
+priv fn dir_component(default_dir: str, source: bool, short: bool) -> str {
+    let part = match split_once_byte(default_dir, 58u8) { // ':'
+        .Some((target, media)) => if source { media } else { target }
+        .None => default_dir.clone()
+    }
+    let name = match split_once_byte(part, 124u8) { // '|'
+        .Some((s, l)) => if source && short { s } else { l }
+        .None => part
+    }
+    if name == "." { "" } else { move name }
+}
+
+priv fn source_root(db: MsiDatabase, props: Map<str, str>) -> Result<str, u32> needs { MsiCoreHost } {
+    if props.get_view("SourceDir") is .Some(v) {
+        if !v.is_empty() { return .Ok(slash_dir(v.to_owned())) }
+    }
+    if props.get_view("SOURCEDIR") is .Some(v) {
+        if !v.is_empty() { return .Ok(slash_dir(v.to_owned())) }
+    }
+    let .Some(p) = db.path else { return .Err(ERROR_DIRECTORY) }
+    let .Some(win) = MsiCoreHost.path_to_win(p) else { return .Err(ERROR_DIRECTORY) }
+    let .Some((parent, _)) = rsplit_sep(win) else { return .Err(ERROR_DIRECTORY) }
+    .Ok(slash_dir(parent))
+}
+
+pub fn resolve_directory_parts(
+    db: MsiDatabase,
+    props: Map<str, str>,
+    name: str,
+    source: bool,
+) -> Result<str, u32> needs { MsiCoreHost } {
+    let .Some(tk) = db.find_table_key("Directory") else { return .Err(ERROR_DIRECTORY) }
+    let .Some(dirs) = db.tables.get_view(tk) else { return .Err(ERROR_DIRECTORY) }
+    let .Some(id_c) = dirs.col_index("Directory") else { return .Err(ERROR_DIRECTORY) }
+    let .Some(par_c) = dirs.col_index("Directory_Parent") else { return .Err(ERROR_DIRECTORY) }
+    let .Some(def_c) = dirs.col_index("DefaultDir") else { return .Err(ERROR_DIRECTORY) }
+    let map: Map<str, u64> = Map.new()
+    for r in 0u64..dirs.rows.len() {
+        if row_str_any(dirs.rows[r].view_of(), id_c) is .Some(k) {
+            map.insert(move k, r)
+        }
+    }
+    let wc = db.summary_word_count()
+    let short = (wc & 1i32) != 0i32
+    let compressed = (wc & 2i32) != 0i32
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    let key = if source && name == "SourceDir" { "TARGETDIR" } else { name.clone() }
+    let result: str = ""
+    while true {
+        if !seen.insert(key.clone()) { return .Err(ERROR_DIRECTORY) }
+        let .Some(ridx) = map.lookup(key) else { return .Err(ERROR_DIRECTORY) }
+        let row = dirs.rows[ridx].view_of()
+        if source {
+            if compressed || key == "TARGETDIR" {
+                result = match source_root(db, props) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                break
+            }
+        } else {
+            if props.get_view(key) is .Some(val) {
+                if !val.is_empty() {
+                    result = slash_dir(val.to_owned())
+                    break
+                }
+            }
+            if key == "TARGETDIR" {
+                let root = match props.get_view("ROOTDRIVE") {
+                    .Some(r) => r.to_owned()
+                    .None => SYSTEM_DRIVE_ROOT
+                }
+                result = slash_dir(root)
+                break
+            }
+        }
+        let .Some(def_s) = row_str_any(row, def_c) else { return .Err(ERROR_DIRECTORY) }
+        let part = dir_component(def_s, source, short)
+        if !part.is_empty() { names.push(move part) }
+        let next_opt = row_str_any(row, par_c)
+        match next_opt {
+            .Some(next) if !next.is_empty() && next != key => { key = move next }
+            _ => {
+                if source { return .Err(ERROR_DIRECTORY) }
+                result = ""
+                break
+            }
+        }
+    }
+    let idx = names.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        result.push(slash_dir(names[idx]))
+        if result.len() > 4u64 * 32768u64 { return .Err(ERROR_DIRECTORY) }
+    }
+    if result.is_empty() { return .Err(ERROR_DIRECTORY) }
+    .Ok(move result)
+}
+
+priv fn msi_get_dir_path(
+    mut st: MsiCoreState,
+    h: u32,
+    name_va: u64,
+    out_va: u64,
+    len_va: u64,
+    source: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    clear_error_record(mut st)
+    let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
+    let .Some(name) = name_opt else { return ERROR_INVALID_PARAMETER }
+    let .Some(inst) = st.installs.values.get_view(h) else { return ERROR_INVALID_HANDLE }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INVALID_HANDLE }
+    let path = match resolve_directory_parts(db, inst.properties, name, source) {
+        .Ok(p) => move p
+        .Err(e) => return e
+    }
+    if wide { write_msi_string_w(path, out_va, len_va) } else { write_msi_string_a(path, out_va, len_va) }
+}
+
+pub fn msi_set_target_path(
+    mut st: MsiCoreState,
+    h: u32,
+    name_va: u64,
+    path_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    clear_error_record(mut st)
+    let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
+    let path_opt = if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }
+    let .Some(name) = name_opt else { return ERROR_INVALID_PARAMETER }
+    let .Some(raw_path) = path_opt else { return ERROR_INVALID_PARAMETER }
+    if raw_path.is_empty() { return ERROR_DIRECTORY }
+    let .Some(inst) = st.installs.values.remove(h) else { return ERROR_INVALID_HANDLE }
+    let check_rc: u32 = match st.db_pool.get_view(inst.db_id) {
+        .Some(db) => match resolve_directory_parts(db, inst.properties, name, false) {
+            .Ok(_) => ERROR_SUCCESS
+            .Err(e) => e
+        }
+        .None => ERROR_INVALID_HANDLE
+    }
+    if check_rc != ERROR_SUCCESS {
+        st.installs.values.insert(h, move inst)
+        return check_rc
+    }
+    let abs = absolute_win_path(raw_path)
+    let stat = MsiCoreHost.read_file_stat(abs)
+    if stat.exists && (!stat.is_dir || stat.readonly) {
+        st.installs.values.insert(h, move inst)
+        return ERROR_FUNCTION_FAILED
+    }
+    let slashed = slash_dir(abs)
+    let rc = feature_set_target_path(st, mut inst, name, slashed)
+    st.installs.values.insert(h, move inst)
+    rc
+}

@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{feature/cost.rs,feature/files.rs,
+// feature/font.rs,feature/drive.rs,feature/upgrade.rs} (adapted from Wine 12.0-rc2
+// dlls/msi/{action.c,font.c,install.c,msi.c,upgrade.c,msipriv.h}).
+// Copyright 2002-2005 Mike McCormack, 2004-2005 Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Disk-space costing (`FileCost`, `ReserveCost`, `InstallValidate`,
+/// `MsiVerifyDiskSpace`, `MsiGetFeatureCost`, `MsiEnumComponentCosts`), SFNT
+/// font and PE `VS_FIXEDFILEINFO` version decoding, `REINSTALLMODE` overwrite
+/// policy, and `FindRelatedProducts` / `MigrateFeatureStates`.
+namespace win32_msi_core
+
+priv const UPG_MIGRATE: i32 = 1i32
+priv const UPG_INCLUDE_MIN: i32 = 0x100i32
+priv const UPG_INCLUDE_MAX: i32 = 0x200i32
+priv const UPG_EXCLUDE_LANG: i32 = 0x400i32
+
+/// Round `bytes` up to a 4 KiB allocation unit and return 512-byte MSI cost units.
+pub fn cost_units(bytes: i64) -> Result<i32, u32> {
+    let .Some(sum) = checked_add_i64(bytes, 4095i64) else { return .Err(ERROR_FUNCTION_FAILED) }
+    let rounded = (sum.cast_unsigned() & 0xFFFF_FFFF_FFFF_F000u64).cast_signed()
+    let q = rounded / 512i64
+    if q < std.i32.MIN.to_i64() || q > std.i32.MAX.to_i64() { .Err(ERROR_FUNCTION_FAILED) } else { .Ok(q.to_i32()) }
+}
+
+// ---------------------------------------------------------------------------
+// File version decoding (SFNT TrueType/OpenType + PE VS_FIXEDFILEINFO)
+// ---------------------------------------------------------------------------
+
+pub struct FileVersion {
+    pub numbers: [u16; 4]
+    pub languages: Vec<u16>
+}
+
+pub fn font_version_numbers(value: str) -> Option<[u16; 4]> {
+    let first = match split_once_byte(value, 59u8) { // ';'
+        .Some((head, _)) => head
+        .None => value.clone()
+    }
+    let text = first.trim().clone()
+    let start = std.u64.MAX
+    for i in 0u64..text.len() {
+        if is_ascii_digit(text.byte(i)) {
+            start = i
+            break
+        }
+    }
+    if start == std.u64.MAX { return .None }
+    let .Some((maj_s, rest)) = split_once_byte(text[start..text.len()].clone(), 46u8) else { return .None }
+    let min_end: u64 = 0u64
+    while min_end < rest.len() {
+        let b = rest.byte(min_end)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 { break }
+        if !is_ascii_digit(b) { return .None }
+        min_end += 1u64
+    }
+    let min_s = rest[0u64..min_end].clone()
+    let .Some(maj) = parse_u16_dec(maj_s) else { return .None }
+    let .Some(min) = parse_u16_dec(min_s) else { return .None }
+    .Some([maj, min, 0u16, 0u16])
+}
+
+/// Parse a TrueType/CFF OpenType `name` table ID 5 version string.
+pub fn parse_sfnt_version(data: [u8]) -> Result<FileVersion, u32> {
+    if data.len() < 12u64 { return .Err(ERROR_FILE_INVALID) }
+    let count = (u16_be(data, 4u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let dir_end = 12u64 + count * 16u64
+    if dir_end > data.len() { return .Err(ERROR_FILE_INVALID) }
+    let found = std.u64.MAX
+    for i in 0u64..count {
+        let off = 12u64 + i * 16u64
+        if data[off] == 110u8 && data[off + 1u64] == 97u8 && data[off + 2u64] == 109u8 && data[off + 3u64] == 101u8 {
+            found = off
+            break
+        }
+    }
+    if found == std.u64.MAX { return .Err(ERROR_FILE_INVALID) }
+    let base = (u32_be(data, found + 8u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let extent = (u32_be(data, found + 12u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let .Some(tbl_end) = checked_add64(base, extent) else { return .Err(ERROR_FILE_INVALID) }
+    if base < dir_end || extent < 6u64 || tbl_end > data.len() { return .Err(ERROR_FILE_INVALID) }
+    let fmt = u16_be(data, base) ?? return .Err(ERROR_FILE_INVALID)
+    let ncount = (u16_be(data, base + 2u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let str_off = (u16_be(data, base + 4u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    if fmt > 1u16 || 6u64 + ncount * 12u64 > str_off || str_off > extent {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let best_rank: u32 = 99u32
+    let best_off = std.u64.MAX
+    for i in 0u64..ncount {
+        let roff = base + 6u64 + i * 12u64
+        let plat = u16_be(data, roff) ?? return .Err(ERROR_FILE_INVALID)
+        let enc = u16_be(data, roff + 2u64) ?? return .Err(ERROR_FILE_INVALID)
+        let nid = u16_be(data, roff + 6u64) ?? return .Err(ERROR_FILE_INVALID)
+        if nid != 5u16 { continue }
+        let rank: u32 = if plat == 3u16 && (enc == 0u16 || enc == 1u16 || enc == 10u16) {
+            0u32
+        } else if plat == 0u16 && enc <= 6u16 {
+            1u32
+        } else {
+            99u32
+        }
+        if rank < best_rank {
+            best_rank = rank
+            best_off = roff
+        }
+    }
+    if best_off == std.u64.MAX { return .Err(ERROR_FILE_INVALID) }
+    let size = (u16_be(data, best_off + 8u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let rel = (u16_be(data, best_off + 10u64) ?? return .Err(ERROR_FILE_INVALID)).to_u64()
+    let off = str_off + rel
+    if size == 0u64 || (size & 1u64) != 0u64 || off + size > extent { return .Err(ERROR_FILE_INVALID) }
+    let le: Vec<u8> = Vec.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        le.push(data[base + off + i + 1u64])
+        le.push(data[base + off + i])
+        i += 2u64
+    }
+    let .Ok(text) = try win32_rt_base.utf16le_to_utf8(le.view_of()) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let trim_len = text.len()
+    while trim_len > 0u64 && text.byte(trim_len - 1u64) == 0u8 { trim_len -= 1u64 }
+    let .Some(nums) = font_version_numbers(text[0u64..trim_len].clone()) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    .Ok(FileVersion { numbers: nums, languages: [] })
+}
+
+priv fn parse_ver_node_header(data: [u8], off: u64, limit: u64) -> Option<(u64, u64, u16, str, u64)> {
+    if off + 6u64 > limit { return .None }
+    let wlen = (u16_le(data, off) ?? return .None).to_u64()
+    let vlen = (u16_le(data, off + 2u64) ?? return .None).to_u64()
+    let vtype = u16_le(data, off + 4u64) ?? return .None
+    if wlen < 6u64 { return .None }
+    let .Some(node_end) = checked_add64(off, wlen) else { return .None }
+    if node_end > limit { return .None }
+    let p = off + 6u64
+    let key_bytes: Vec<u8> = []
+    let found_nul = false
+    while p + 2u64 <= node_end {
+        let u = u16_le(data, p) ?? return .None
+        p += 2u64
+        if u == 0u16 {
+            found_nul = true
+            break
+        }
+        push_u16_le(mut key_bytes, u)
+    }
+    if !found_nul { return .None }
+    let val_off = (p + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let .Some(val_end) = checked_add64(val_off, if vtype == 1u16 { vlen * 2u64 } else { vlen }) else {
+        return .None
+    }
+    if val_end > node_end { return .None }
+    let .Ok(key) = try win32_rt_base.utf16le_to_utf8(key_bytes.view_of()) else { return .None }
+    .Some((node_end, val_off, vtype, move key, vlen))
+}
+
+/// Decode `VS_VERSIONINFO` root (`VS_FIXEDFILEINFO` + `\VarFileInfo\Translation`).
+pub fn decode_version_resource(data: [u8]) -> Option<FileVersion> {
+    let .Some((root_end, fixed_off, fixed_type, _, fixed_len)) = parse_ver_node_header(data, 0u64, data.len()) else {
+        return .None
+    }
+    if fixed_type != 0u16 || fixed_len < 52u64 || fixed_off + 52u64 > root_end { return .None }
+    if (u32_le(data, fixed_off) ?? 0u32) != 0xFEEF_04BDu32 { return .None }
+    let nums: [u16; 4] = [
+        u16_le(data, fixed_off + 10u64) ?? 0u16
+        u16_le(data, fixed_off + 8u64) ?? 0u16
+        u16_le(data, fixed_off + 14u64) ?? 0u16
+        u16_le(data, fixed_off + 12u64) ?? 0u16
+    ]
+    let langs: Vec<u16> = []
+    let child_off = (fixed_off + fixed_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    while child_off + 6u64 <= root_end {
+        let .Some((ce, cvo, _, ckey, _)) = parse_ver_node_header(data, child_off, root_end) else { break }
+        if eq_ascii_icase(ckey, "VarFileInfo") {
+            let sub = cvo
+            while sub + 6u64 <= ce {
+                let .Some((se, svo, svt, skey, svl)) = parse_ver_node_header(data, sub, ce) else { break }
+                if eq_ascii_icase(skey, "Translation") && svt == 0u16 && (svl & 3u64) == 0u64 {
+                    let i: u64 = 0u64
+                    while i < svl {
+                        if u16_le(data, svo + i) is .Some(lang) { langs.push(lang) }
+                        i += 4u64
+                    }
+                }
+                sub = (se + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+            }
+        }
+        child_off = (ce + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+    .Some(FileVersion { numbers: nums, languages: move langs })
+}
+
+pub fn query_file_version_at(guest_path: str) -> Result<FileVersion, u32> needs { MsiCoreHost } {
+    let rd = MsiCoreHost.read_file_bytes(guest_path, MAX_MSI_FILE_BYTES)
+    if !rd.ok {
+        return .Err(if rd.not_found { ERROR_FILE_NOT_FOUND } else { ERROR_FILE_INVALID })
+    }
+    let data = rd.data.view_of()
+    if data.len() < 4u64 { return .Err(ERROR_FILE_INVALID) }
+    let is_otto = data[0u64] == 79u8 && data[1u64] == 84u8 && data[2u64] == 84u8 && data[3u64] == 79u8
+    let is_ttf = data[0u64] == 0u8 && data[1u64] == 1u8 && data[2u64] == 0u8 && data[3u64] == 0u8
+    if is_otto || is_ttf {
+        return parse_sfnt_version(data)
+    }
+    if data[0u64] != 77u8 || data[1u64] != 90u8 { return .Err(ERROR_FILE_INVALID) }
+    let .Some(vres) = MsiCoreHost.pe_version_resource(guest_path) else { return .Err(ERROR_FILE_INVALID) }
+    match decode_version_resource(vres.view_of()) {
+        .Some(fv) => .Ok(move fv)
+        .None => .Err(ERROR_FILE_INVALID)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileCost & ReserveCost calculation
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CompCharge {
+    pub cost: i32
+    pub rollback: i64
+    pub drive: Option<u8>
+}
+
+priv fn add_charge(mut ch: CompCharge, pkg_size: i32, existing_size: u64) -> u32 {
+    if existing_size > std.i64.MAX.cast_unsigned() { return ERROR_FUNCTION_FAILED }
+    let ex = existing_size.cast_signed()
+    let delta = match cost_units(pkg_size.to_i64() - ex) { .Ok(v) => v, .Err(e) => return e }
+    let rb = match cost_units(ex) { .Ok(v) => v, .Err(e) => return e }
+    ch.cost = checked_add_i32(ch.cost, delta) ?? return ERROR_FUNCTION_FAILED
+    ch.rollback = checked_add_i64(ch.rollback, rb.to_i64()) ?? return ERROR_FUNCTION_FAILED
+    ERROR_SUCCESS
+}
+
+@derive(Copy, Eq)
+priv enum FileDecision {
+    Copy
+    Equal
+    Keep
+}
+
+priv fn vec_contains_u16(xs: [u16], v: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn prefer_languages(prod_lang: Option<u16>, source: [u16], target: [u16]) -> bool {
+    if prod_lang is .Some(lang) {
+        let has_new = vec_contains_u16(source, lang)
+        let has_old = vec_contains_u16(target, lang)
+        if has_new != has_old { return has_new }
+    }
+    for i in 0u64..target.len() {
+        if !vec_contains_u16(source, target[i]) { return false }
+    }
+    for i in 0u64..source.len() {
+        if !vec_contains_u16(target, source[i]) { return true }
+    }
+    false
+}
+
+priv fn compute_reservations(
+    db: MsiDatabase,
+    inst: MsiInstall,
+    targets: TargetPaths,
+) -> Result<Vec<Map<u8, Reservation>>, u32> {
+    let n = inst.plan.components.len()
+    let out: Vec<Map<u8, Reservation>> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(Map.new()) }
+    if (prop_number(inst.properties, "MSIFASTINSTALL", 0i32) & 2i32) != 0i32 {
+        return .Ok(move out)
+    }
+    let .Some(rk) = db.find_table_key("ReserveCost") else { return .Ok(move out) }
+    let .Some(rt) = db.tables.get_view(rk) else { return .Ok(move out) }
+    for r in 0u64..rt.rows.len() {
+        let .Some(cnm) = tbl_text(rt, r, "Component_") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        let .Some(cid) = inst.plan.component_ids.lookup(cnm) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        if !inst.plan.components[cid].enabled { continue }
+        let rl_raw = tbl_number(rt, r, "ReserveLocal") ?? -1i32
+        let rs_raw = tbl_number(rt, r, "ReserveSource") ?? -1i32
+        if rl_raw < 0i32 || rs_raw < 0i32 { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        let local = ((rl_raw.cast_unsigned().to_u64() + 511u64) / 512u64).to_i32()
+        let source = ((rs_raw.cast_unsigned().to_u64() + 511u64) / 512u64).to_i32()
+        if local == 0i32 && source == 0i32 { continue }
+        let folder = tbl_text(rt, r, "ReserveFolder") ?? inst.plan.components[cid].directory.clone()
+        let fpath: Option<str> = match targets.paths.get_view(folder) {
+            .Some(v) => .Some(v.to_owned())
+            .None => match inst.properties.get_view(folder) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+        let .Some(fp) = fpath else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        let .Some(drv) = drive_letter(fp) else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+        let cur = out[cid].lookup(drv) ?? Reservation {}
+        let nl = checked_add_i32(cur.local, local) ?? return .Err(ERROR_FUNCTION_FAILED)
+        let ns = checked_add_i32(cur.source, source) ?? return .Err(ERROR_FUNCTION_FAILED)
+        out[cid].insert(drv, Reservation { local: nl, source: ns })
+    }
+    .Ok(move out)
+}
+
+priv struct RegKeyRef {
+    pub root: i32
+    pub key: str
+    pub name: str
+}
+
+priv struct CompanionTask {
+    pub cid: u64
+    pub dir: str
+    pub file_idx: u64
+    pub parent_id: str
+}
+
+pub fn calculate_costs(
+    st: MsiCoreState,
+    mut inst: MsiInstall,
+    targets: TargetPaths,
+) -> u32 needs { MsiCoreHost } {
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INVALID_HANDLE }
+    let reserved = match compute_reservations(db, inst, targets) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let reg_wanted: Map<str, u64> = Map.new()
+    let reg_found: Map<u64, RegKeyRef> = Map.new()
+    let bits = COMP_NEVER_OVERWRITE | COMP_REGISTRY_KEY
+    for cid in 0u64..inst.plan.components.len() {
+        let c = inst.plan.components[cid]
+        if c.enabled && !c.files.is_empty() && (c.attrs & bits) == bits {
+            let .Some(k) = c.key else { return ERROR_INSTALL_PACKAGE_INVALID }
+            if reg_wanted.contains(k) { return ERROR_INSTALL_PACKAGE_INVALID }
+            reg_wanted.insert(k.clone(), cid)
+        }
+    }
+    if !reg_wanted.is_empty() {
+        if db.find_table_key("Registry") is .Some(rk) {
+            if db.tables.get_view(rk) is .Some(rt) {
+                for r in 0u64..rt.rows.len() {
+                    let .Some(rid) = tbl_text(rt, r, "Registry") else { continue }
+                    let .Some(cid) = reg_wanted.lookup(rid) else { continue }
+                    let .Some(cnm) = tbl_text(rt, r, "Component_") else { return ERROR_INSTALL_PACKAGE_INVALID }
+                    let vname = tbl_text(rt, r, "Name") ?? ""
+                    let is_sentinel = tbl_text(rt, r, "Value").is_none()
+                        && (vname == "+" || vname == "-" || vname == "*")
+                    if inst.plan.component_ids.lookup(cnm) != .Some(cid) || reg_found.contains(cid) || is_sentinel {
+                        return ERROR_INSTALL_PACKAGE_INVALID
+                    }
+                    let root = tbl_number(rt, r, "Root") ?? return ERROR_INSTALL_PACKAGE_INVALID
+                    let key = tbl_text(rt, r, "Key") ?? return ERROR_INSTALL_PACKAGE_INVALID
+                    reg_found.insert(cid, RegKeyRef { root, key: move key, name: move vname })
+                }
+            }
+        }
+        if reg_found.len() != reg_wanted.len() { return ERROR_INSTALL_PACKAGE_INVALID }
+    }
+
+    let rmode = ascii_lower_str(match inst.properties.get_view("REINSTALLMODE") {
+        .Some(v) => v.to_owned()
+        .None => "omus"
+    })
+    let pol_force = rmode.contains("a")
+    let pol_equal = rmode.contains("e")
+    let pol_older = rmode.contains("o") || pol_equal
+    let pol_diff = rmode.contains("d")
+    let pol_verify = rmode.contains("c")
+    let prod_lang: Option<u16> = match inst.properties.get_view("ProductLanguage") {
+        .Some(v) => parse_u16_dec(v.to_owned())
+        .None => .None
+    }
+
+    let n = inst.plan.components.len()
+    let charges: Vec<CompCharge> = Vec.with_capacity(n)
+    let decisions: Map<str, FileDecision> = Map.new()
+    let companions: Vec<CompanionTask> = []
+
+    for cid in 0u64..n {
+        let total = CompCharge { cost: 0i32, rollback: 0i64, drive: .None }
+        let c = inst.plan.components[cid]
+        if c.enabled && !c.files.is_empty() {
+            let .Some(dir) = targets.paths.get_view(c.directory) else { return ERROR_DIRECTORY }
+            let dir_s = dir.to_owned()
+            let .Some(drv) = drive_letter(dir_s) else { return ERROR_FUNCTION_FAILED }
+            total.drive = .Some(drv)
+            let skip_comp = false
+            if reg_found.get_view(cid) is .Some(rkref) {
+                let kexp = match format_install_text(st, inst, rkref.key) { .Ok(v) => move v, .Err(e) => return e }
+                let nexp = match format_install_text(st, inst, rkref.name) { .Ok(v) => move v, .Err(e) => return e }
+                let hroot: i32 = if rkref.root == -1i32 || rkref.root == 0i32 {
+                    if rkref.root == 0i32 {
+                        let prefixed = "Software\\Classes\\"
+                        prefixed.push(kexp)
+                        kexp = move prefixed
+                    }
+                    if is_per_machine(inst.properties) { 2i32 } else { 1i32 }
+                } else if rkref.root >= 1i32 && rkref.root <= 3i32 {
+                    rkref.root
+                } else {
+                    return ERROR_INSTALL_PACKAGE_INVALID
+                }
+                if str_contains_byte(kexp, 0u8) || str_contains_byte(nexp, 0u8) {
+                    return ERROR_INSTALL_PACKAGE_INVALID
+                }
+                let rv = MsiCoreHost.reg_get_value(hroot, kexp, nexp, (c.attrs & COMP_64_BIT) != 0u32)
+                if rv.found { skip_comp = true }
+            } else if (c.attrs & COMP_NEVER_OVERWRITE) != 0u32
+                && (c.attrs & (COMP_REGISTRY_KEY | COMP_ODBC_KEY)) == 0u32
+            {
+                if c.key is .Some(kp) {
+                    for fi in 0u64..c.files.len() {
+                        if c.files[fi].id == kp {
+                            let gp = dir_s.clone()
+                            gp.push(c.files[fi].name)
+                            if MsiCoreHost.read_file_stat(gp).exists { skip_comp = true }
+                            break
+                        }
+                    }
+                }
+            }
+            if !skip_comp {
+                for fi in 0u64..c.files.len() {
+                    let pf = c.files[fi]
+                    if pf.rule is .Companion(parent_id) {
+                        companions.push(CompanionTask { cid, dir: dir_s.clone(), file_idx: fi, parent_id: parent_id.clone() })
+                        continue
+                    }
+                    let gp = dir_s.clone()
+                    gp.push(pf.name)
+                    let stat = MsiCoreHost.read_file_stat(gp)
+                    let choice: FileDecision = if !stat.exists || !stat.is_file {
+                        .Copy
+                    } else if pol_force {
+                        .Copy
+                    } else if pol_verify && pf.checksum && !({
+                        let cs = MsiCoreHost.pe_file_checksums(gp)
+                        cs.ok && cs.header_sum != 0u32 && cs.header_sum == cs.computed_sum
+                    }) {
+                        .Copy
+                    } else if !pol_older && !pol_diff {
+                        .Equal
+                    } else {
+                        let fv_res = query_file_version_at(gp)
+                        let existing: Option<FileVersion> = match fv_res {
+                            .Ok(v) => .Some(v.clone())
+                            .Err(ERROR_FILE_INVALID) => .None
+                            .Err(e) => return e
+                        }
+                        match pf.rule {
+                            .Version { numbers, languages } => match existing {
+                                .None => .Copy
+                                .Some(cur) => {
+                                    let cmp = cmp_version(numbers, cur.numbers)
+                                    if cmp == 0i32 {
+                                        if pol_equal || (pol_older && prefer_languages(prod_lang, languages.view_of(), cur.languages.view_of())) {
+                                            .Copy
+                                        } else {
+                                            .Equal
+                                        }
+                                    } else if pol_diff || cmp > 0i32 {
+                                        .Copy
+                                    } else {
+                                        .Keep
+                                    }
+                                }
+                            }
+                            .Plain(exp_hash) => {
+                                if existing.is_some() {
+                                    if pol_diff { .Copy } else { .Keep }
+                                } else if stat.has_created && stat.has_modified && stat.modified_ft > stat.created_ft {
+                                    .Keep
+                                } else if exp_hash is .Some(eh) {
+                                    if stat.size == pf.size.to_u64() {
+                                        let rd = MsiCoreHost.read_file_bytes(gp, MAX_MSI_FILE_BYTES)
+                                        if rd.ok {
+                                            let ah = installer_file_hash_bytes(rd.data.view_of())
+                                            if ah[0u64] == eh[0u64] && ah[1u64] == eh[1u64] && ah[2u64] == eh[2u64] && ah[3u64] == eh[3u64] {
+                                                .Keep
+                                            } else {
+                                                .Copy
+                                            }
+                                        } else {
+                                            .Copy
+                                        }
+                                    } else {
+                                        .Copy
+                                    }
+                                } else {
+                                    .Copy
+                                }
+                            }
+                            .Companion(_) => .Copy
+                        }
+                    }
+                    if pf.rule is .Version { .. } { decisions.insert(pf.id.clone(), choice) }
+                    if choice is .Copy {
+                        let ex_sz = if stat.exists && stat.is_file { stat.size } else { 0u64 }
+                        let rc = add_charge(mut total, pf.size, ex_sz)
+                        if rc != ERROR_SUCCESS { return rc }
+                    }
+                }
+            }
+        }
+        charges.push(move total)
+    }
+    for i in 0u64..companions.len() {
+        let task = companions[i]
+        let .Some(choice) = decisions.lookup(task.parent_id) else { continue }
+        if choice is .Keep { continue }
+        let pf = inst.plan.components[task.cid].files[task.file_idx]
+        let gp = task.dir.clone()
+        gp.push(pf.name)
+        let stat = MsiCoreHost.read_file_stat(gp)
+        if (choice is .Copy) || pol_older || !stat.exists || !stat.is_file {
+            let ex_sz = if stat.exists && stat.is_file { stat.size } else { 0u64 }
+            let rc = add_charge(mut charges[task.cid], pf.size, ex_sz)
+            if rc != ERROR_SUCCESS { return rc }
+        }
+    }
+    for cid in 0u64..n {
+        inst.plan.components[cid].cost = charges[cid].cost
+        inst.plan.components[cid].rollback = charges[cid].rollback
+        inst.plan.components[cid].drive = charges[cid].drive
+        let empty_res: Map<u8, Reservation> = Map.new()
+        let rmap = std.mem.replace(mut reserved[cid], move empty_res)
+        inst.plan.components[cid].reserves = move rmap
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Volume space validation & enumeration
+// ---------------------------------------------------------------------------
+
+pub fn clear_space_props(mut inst: MsiInstall) {
+    let names: [str; 6] = [
+        "OutOfDiskSpace"
+        "OutOfNoRbDiskSpace"
+        "PrimaryVolumePath"
+        "PrimaryVolumeSpaceAvailable"
+        "PrimaryVolumeSpaceRequired"
+        "PrimaryVolumeSpaceRemaining"
+    ]
+    for i in 0u64..6u64 { let _ = inst.properties.remove(names[i]) }
+}
+
+pub fn default_root_drive() -> str needs { MsiCoreHost } {
+    let mounts = MsiCoreHost.list_mounts()
+    let have = false
+    let best_space: u64 = 0u64
+    let best_letter: u8 = SYSTEM_DRIVE_BYTE
+    for i in 0u64..mounts.len() {
+        let p = mounts[i].prefix
+        if mounts[i].is_host_root || p.len() != 2u64 || !is_ascii_alpha(p.byte(0u64)) || p.byte(1u64) != 58u8 {
+            continue
+        }
+        let letter = to_ascii_upper(p.byte(0u64))
+        let root = drive_prefix_str(letter, true)
+        if !MsiCoreHost.drive_is_writable_fixed(root) { continue }
+        let .Some(space) = MsiCoreHost.disk_free_space(root) else { continue }
+        let better = if !have {
+            true
+        } else if space != best_space {
+            space > best_space
+        } else if (letter == SYSTEM_DRIVE_BYTE) != (best_letter == SYSTEM_DRIVE_BYTE) {
+            letter == SYSTEM_DRIVE_BYTE
+        } else {
+            letter < best_letter
+        }
+        if better {
+            have = true
+            best_space = space
+            best_letter = letter
+        }
+    }
+    drive_prefix_str(best_letter, true)
+}
+
+pub fn validate_disk_space(mut inst: MsiInstall) -> u32 needs { MsiCoreHost } {
+    if !inst.plan.finalized { return ERROR_FUNCTION_NOT_CALLED }
+    clear_space_props(mut inst)
+    let primary = inst.plan.primary
+    let rollback = prop_number(inst.properties, "RollbackDisabled", 0i32) == 0i32
+    let req_map: Map<u8, i64> = Map.new()
+    let rb_map: Map<u8, i64> = Map.new()
+    for cid in 0u64..inst.plan.components.len() {
+        let c = inst.plan.components[cid]
+        if !c.enabled { continue }
+        let kv = c.reserves.keys_view()
+        for i in 0u64..kv.len() {
+            let drv = kv[i]
+            if c.reserves.lookup(drv) is .Some(res) {
+                let amt = res.units(c.state.action).to_i64()
+                if amt != 0i64 {
+                    let cur = req_map.lookup(drv) ?? 0i64
+                    req_map.insert(drv, cur + amt)
+                }
+            }
+        }
+        if c.state.action == INSTALLSTATE_LOCAL {
+            if c.drive is .Some(drv) {
+                req_map.insert(drv, (req_map.lookup(drv) ?? 0i64) + c.cost.to_i64())
+                rb_map.insert(drv, (rb_map.lookup(drv) ?? 0i64) + c.rollback)
+            }
+        }
+    }
+    if primary is .Some(pl) {
+        if !req_map.contains(pl) { req_map.insert(pl, 0i64) }
+    }
+    let missing = false
+    let short = false
+    let short_no_rb = false
+    let dkv = req_map.keys_view()
+    let drives: Vec<u8> = Vec.with_capacity(dkv.len())
+    for i in 0u64..dkv.len() { drives.push(dkv[i]) }
+    drives.sort()
+    for drv in drives {
+        let need = req_map.lookup(drv) ?? 0i64
+        let backup = rb_map.lookup(drv) ?? 0i64
+        let free_opt: Option<i64> = match MsiCoreHost.disk_free_space(drive_prefix_str(drv, true)) {
+            .Some(b) => .Some((b / 512u64).cast_signed())
+            .None => .None
+        }
+        if primary == .Some(drv) {
+            inst.properties.insert("PrimaryVolumePath", drive_prefix_str(drv, false))
+            inst.properties.insert("PrimaryVolumeSpaceRequired", i64_to_str(need))
+            if free_opt is .Some(free) {
+                inst.properties.insert("PrimaryVolumeSpaceAvailable", i64_to_str(free))
+                inst.properties.insert("PrimaryVolumeSpaceRemaining", i64_to_str(free - need))
+            }
+        }
+        match free_opt {
+            .None => {
+                if need > 0i64 || (rollback && backup > 0i64) { missing = true }
+            }
+            .Some(free) => {
+                if need > free { short_no_rb = true }
+                let total_need = if rollback { need + backup } else { need }
+                if total_need > free { short = true }
+            }
+        }
+    }
+    if short || !missing { inst.properties.insert("OutOfDiskSpace", if short { "1" } else { "0" }) }
+    if short_no_rb || !missing {
+        inst.properties.insert("OutOfNoRbDiskSpace", if short_no_rb { "1" } else { "0" })
+    }
+    if short { ERROR_INSTALL_FAILURE } else if missing { ERROR_FUNCTION_FAILED } else { ERROR_SUCCESS }
+}
+
+pub fn refresh_disk_space(mut inst: MsiInstall) needs { MsiCoreHost } {
+    if inst.plan.finalized {
+        let _ = validate_disk_space(mut inst)
+    }
+}
+
+pub fn feature_set_target_path(
+    st: MsiCoreState,
+    mut inst: MsiInstall,
+    name: str,
+    path: str,
+) -> u32 needs { MsiCoreHost } {
+    if !inst.plan.finalized {
+        inst.properties.insert(name.clone(), path.clone())
+        return ERROR_SUCCESS
+    }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return ERROR_INVALID_HANDLE }
+    let targets = match resolve_targets(db, inst, .Some(name.clone()), .Some(path.clone())) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let rc = calculate_costs(st, mut inst, targets)
+    if rc != ERROR_SUCCESS { return rc }
+    publish_targets(targets, mut inst)
+    refresh_disk_space(mut inst)
+    ERROR_SUCCESS
+}
+
+pub fn compute_feature_cost(plan: FeaturePlan, name: str, tree: i32, req_state: i32) -> Result<i32, u32> {
+    let .Some(root) = plan.feature_ids.lookup(name) else { return .Err(ERROR_UNKNOWN_FEATURE) }
+    if !plan.finalized { return .Err(ERROR_FUNCTION_NOT_CALLED) }
+    if tree < 0i32 || tree > 2i32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if req_state != INSTALLSTATE_UNKNOWN && req_state != INSTALLSTATE_ABSENT
+        && req_state != INSTALLSTATE_LOCAL && req_state != INSTALLSTATE_SOURCE
+        && req_state != INSTALLSTATE_DEFAULT
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let pending: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    let cost: i32 = 0i32
+    while (try pending.pop()) is .Ok(fid) {
+        let f = plan.features[fid]
+        if tree == 1i32 {
+            for i in 0u64..f.children.len() { pending.push(f.children[i]) }
+        } else if tree == 2i32 {
+            if f.parent is .Some(p) { pending.push(p) }
+        }
+        let target = if req_state == INSTALLSTATE_DEFAULT { feat_default_action(f) } else { req_state }
+        if f.state.action != target { continue }
+        for i in 0u64..f.components.len() {
+            let cid = f.components[i]
+            if seen.insert(cid) {
+                let c = plan.components[cid]
+                let u = match comp_required_units(c, c.state.action) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                cost = checked_add_i32(cost, u) ?? return .Err(ERROR_FUNCTION_FAILED)
+            }
+        }
+    }
+    .Ok(cost)
+}
+
+pub fn compute_component_cost(c: PlanComponent, req_state: i32, index: u32) -> Result<(u8, i32, i32), u32> {
+    let action = if req_state == INSTALLSTATE_UNKNOWN || req_state == INSTALLSTATE_DEFAULT {
+        c.state.action
+    } else if req_state == INSTALLSTATE_ADVERTISED || req_state == INSTALLSTATE_ABSENT
+        || req_state == INSTALLSTATE_LOCAL || req_state == INSTALLSTATE_SOURCE
+    {
+        req_state
+    } else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let cost_map: Map<u8, i32> = Map.new()
+    let tmp_map: Map<u8, i32> = Map.new()
+    if c.enabled {
+        if !c.files.is_empty() {
+            let .Some(drv) = c.drive else { return .Err(ERROR_NO_MORE_ITEMS) }
+            let cv = if action == INSTALLSTATE_LOCAL { c.cost } else { 0i32 }
+            let tv = if c.assembly && cv > 0i32 { cv } else { 0i32 }
+            cost_map.insert(drv, cv)
+            tmp_map.insert(drv, tv)
+        }
+        let kv = c.reserves.keys_view()
+        for i in 0u64..kv.len() {
+            let drv = kv[i]
+            if c.reserves.lookup(drv) is .Some(res) {
+                let amt = res.units(action)
+                if amt > 0i32 {
+                    let cur = cost_map.lookup(drv) ?? 0i32
+                    let next = checked_add_i32(cur, amt) ?? return .Err(ERROR_FUNCTION_FAILED)
+                    cost_map.insert(drv, next)
+                    if !tmp_map.contains(drv) { tmp_map.insert(drv, 0i32) }
+                }
+            }
+        }
+    }
+    if cost_map.is_empty() && (!c.enabled || c.key.is_none()) {
+        cost_map.insert(SYSTEM_DRIVE_BYTE, 0i32)
+        tmp_map.insert(SYSTEM_DRIVE_BYTE, 0i32)
+    }
+    let kv = cost_map.keys_view()
+    let keys: Vec<u8> = Vec.with_capacity(kv.len())
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    if index.to_u64() >= keys.len() { return .Err(ERROR_NO_MORE_ITEMS) }
+    let letter = keys[index.to_u64()]
+    .Ok((letter, cost_map.lookup(letter) ?? 0i32, tmp_map.lookup(letter) ?? 0i32))
+}
+
+priv fn database_byte_size(db: MsiDatabase) -> Result<u64, u32> needs { MsiCoreHost } {
+    if db.image is .Some(img) {
+        if img.has_baseline { return .Ok(img.data.len()) }
+    }
+    if db.path is .Some(path) {
+        if !str_contains_byte(path, 37u8) {
+            let stat = MsiCoreHost.read_file_stat(path)
+            if stat.exists && stat.is_file { return .Ok(stat.size) }
+            return .Err(ERROR_FUNCTION_FAILED)
+        }
+    }
+    let rem = MAX_MSI_FILE_BYTES
+    let kv = db.tables.keys_view()
+    for i in 0u64..kv.len() {
+        let .Some(t) = db.tables.get_view(kv[i]) else { continue }
+        if !t.persistent { continue }
+        for r in 0u64..t.rows.len() {
+            for c in 0u64..t.rows[r].len() {
+                let sz: u64 = match t.rows[r][c] {
+                    .Str(s) => s.len()
+                    .Stream { data, .. } => data.len()
+                    _ => 0u64
+                }
+                if 4u64 > rem || sz > rem - 4u64 { return .Err(ERROR_OUTOFMEMORY) }
+                rem -= 4u64 + sz
+            }
+        }
+    }
+    let bytes = if db.image.is_some() {
+        build_cfb_package(db) ?? return .Err(ERROR_FUNCTION_FAILED)
+    } else {
+        serialize_pfmsi(db, true)
+    }
+    .Ok(bytes.len())
+}
+
+pub fn enumerate_component_costs(
+    st: MsiCoreState,
+    h: u32,
+    name: Option<str>,
+    req_state: i32,
+    index: u32,
+    capacity: u32,
+) -> Result<(u8, i32, i32), u32> needs { MsiCoreHost } {
+    let .Some(inst) = st.installs.values.get_view(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    if !inst.plan.initialized { return .Err(ERROR_INVALID_HANDLE_STATE) }
+    if !inst.plan.finalized || prop_number(inst.properties, "CostingComplete", 0i32) == 0i32 {
+        return .Err(ERROR_FUNCTION_NOT_CALLED)
+    }
+    let comp_name: Option<str> = match name {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+    let cid_opt: Option<u64> = match comp_name {
+        .Some(nm) => match inst.plan.component_ids.lookup(nm) {
+            .Some(id) => .Some(id)
+            .None => return .Err(ERROR_UNKNOWN_COMPONENT)
+        }
+        .None => .None
+    }
+    if capacity < 3u32 { return .Err(ERROR_MORE_DATA) }
+    if cid_opt is .Some(cid) {
+        return compute_component_cost(inst.plan.components[cid], req_state, index)
+    }
+    if index != 0u32 { return .Err(ERROR_NO_MORE_ITEMS) }
+    let .Some(db) = st.db_pool.get_view(inst.db_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    let sz = match database_byte_size(db) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if sz > MAX_MSI_FILE_BYTES { return .Err(ERROR_OUTOFMEMORY) }
+    let units = match cost_units(sz.cast_signed()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok((SYSTEM_DRIVE_BYTE, 0i32, units))
+}
+
+// ---------------------------------------------------------------------------
+// `FindRelatedProducts` & `MigrateFeatureStates`
+// ---------------------------------------------------------------------------
+
+priv struct UpgradeRule {
+    pub code: str
+    pub min: Option<u32>
+    pub max: Option<u32>
+    pub languages: Vec<u16>
+    pub flags: i32
+    pub property: str
+}
+
+priv struct RegProduct {
+    pub code: str
+    pub version: u32
+    pub language: u16
+}
+
+priv fn parse_product_version(value: str) -> Option<u32> {
+    if value.is_empty() { return .Some(0u32) }
+    let parts = value.split(".")
+    if parts.len() > 4u64 { return .None }
+    let maj = parse_u8_dec(parts[0u64]) ?? return .None
+    let min = if parts.len() >= 2u64 { parse_u8_dec(parts[1u64]) ?? return .None } else { 0u8 }
+    let bld = if parts.len() >= 3u64 { parse_u16_dec(parts[2u64]) ?? return .None } else { 0u16 }
+    .Some((maj.to_u32() << 24u32) | (min.to_u32() << 16u32) | bld.to_u32())
+}
+
+priv fn read_upgrade_bound(tbl: MsiTable, r: u64, key: str) -> Result<Option<u32>, u32> {
+    let .Some(ci) = tbl.col_index(key) else { return .Ok(.None) }
+    if r >= tbl.rows.len() || ci >= tbl.rows[r].len() { return .Ok(.None) }
+    match tbl.rows[r][ci] {
+        .Null => .Ok(.None)
+        .Str(s) => match parse_product_version(s) {
+            .Some(v) => .Ok(.Some(v))
+            .None => .Err(ERROR_INSTALL_PACKAGE_INVALID)
+        }
+        _ => .Err(ERROR_INSTALL_PACKAGE_INVALID)
+    }
+}
+
+priv fn list_contains_code(codes: str, product: str) -> bool {
+    for part in codes.split(";") {
+        if eq_ascii_icase(part.trim().clone(), product) { return true }
+    }
+    false
+}
+
+priv fn collect_related(st: MsiCoreState, inst: MsiInstall, migrate: bool) -> Result<Vec<(str, str)>, u32> needs { MsiCoreHost } {
+    let rules: Vec<UpgradeRule> = []
+    if st.db_pool.get_view(inst.db_id) is .Some(db) {
+        if db.find_table_key("Upgrade") is .Some(uk) {
+            if db.tables.get_view(uk) is .Some(ut) {
+                for r in 0u64..ut.rows.len() {
+                    let .Some(code) = tbl_text(ut, r, "UpgradeCode") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                    if !is_valid_guid_braced(code) { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                    let min_v = match read_upgrade_bound(ut, r, "VersionMin") { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    let max_v = match read_upgrade_bound(ut, r, "VersionMax") { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    if min_v.is_none() && max_v.is_none() { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                    let langs: Vec<u16> = []
+                    if tbl_text(ut, r, "Language") is .Some(ls) {
+                        for tok in ls.split(",") {
+                            let .Some(l) = parse_u16_dec(tok.trim().clone()) else {
+                                return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                            }
+                            langs.push(l)
+                        }
+                    }
+                    let flags = tbl_number(ut, r, "Attributes") ?? return .Err(ERROR_INSTALL_PACKAGE_INVALID)
+                    let .Some(prop) = tbl_text(ut, r, "ActionProperty") else { return .Err(ERROR_INSTALL_PACKAGE_INVALID) }
+                    rules.push(UpgradeRule {
+                        code: ascii_upper_str(code), min: min_v, max: max_v, languages: move langs, flags, property: move prop
+                    })
+                }
+            }
+        }
+    }
+    let cache: Map<str, Vec<RegProduct>> = Map.new()
+    let out: Vec<(str, str)> = []
+    for i in 0u64..rules.len() {
+        let rule = rules[i]
+        if migrate && (rule.flags & UPG_MIGRATE) == 0i32 { continue }
+        let listed_opt: Option<str> = match inst.properties.get_view(rule.property) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        if migrate && listed_opt.is_none() { continue }
+        if !cache.contains(rule.code) {
+            let .Some(codes) = MsiCoreHost.reg_related_products(rule.code) else {
+                return .Err(ERROR_FUNCTION_FAILED)
+            }
+            let prods: Vec<RegProduct> = []
+            for pcode in codes {
+                let .Some(vs) = MsiCoreHost.reg_product_property(pcode, "Version") else { continue }
+                let .Some(ver) = parse_u32_dec(vs) else { continue }
+                let .Some(ls) = MsiCoreHost.reg_product_property(pcode, "Language") else { continue }
+                let .Some(lang) = parse_u16_dec(ls) else { continue }
+                prods.push(RegProduct { code: pcode.clone(), version: ver, language: lang })
+            }
+            cache.insert(rule.code.clone(), move prods)
+        }
+        let .Some(prods) = cache.get_view(rule.code) else { continue }
+        for j in 0u64..prods.len() {
+            let prod = prods[j]
+            let ok = true
+            if rule.min is .Some(mn) {
+                if prod.version < mn || (prod.version == mn && (rule.flags & UPG_INCLUDE_MIN) == 0i32) { ok = false }
+            }
+            if rule.max is .Some(mx) {
+                if prod.version > mx || (prod.version == mx && (rule.flags & UPG_INCLUDE_MAX) == 0i32) { ok = false }
+            }
+            if ok && !rule.languages.is_empty() {
+                let in_list = vec_contains_u16(rule.languages.view_of(), prod.language)
+                let excl = (rule.flags & UPG_EXCLUDE_LANG) != 0i32
+                if in_list == excl { ok = false }
+            }
+            if !ok { continue }
+            if migrate {
+                match listed_opt {
+                    .Some(lv) if list_contains_code(lv, prod.code) => {}
+                    _ => continue
+                }
+            }
+            out.push((rule.property.clone(), prod.code.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn action_find_related(st: MsiCoreState, mut inst: MsiInstall) -> u32 needs { MsiCoreHost } {
+    if prop_number(inst.properties, "Installed", 0i32) != 0i32 || inst.plan.found_related {
+        return ERROR_SUCCESS
+    }
+    let pairs = match collect_related(st, inst, false) { .Ok(v) => move v, .Err(e) => return e }
+    for i in 0u64..pairs.len() {
+        let prop = pairs[i].0
+        let prod = pairs[i].1
+        let cur = match inst.properties.get_view(prop) {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+        if list_contains_code(cur, prod) { continue }
+        if !cur.is_empty() && !cur.ends_with(";") { cur.push(";") }
+        cur.push(prod)
+        inst.properties.insert(prop.clone(), move cur)
+    }
+    inst.plan.found_related = true
+    ERROR_SUCCESS
+}
+
+priv fn install_state_rank(s: i32) -> i32 {
+    if s == INSTALLSTATE_LOCAL { 4i32 }
+    else if s == INSTALLSTATE_SOURCE { 3i32 }
+    else if s == INSTALLSTATE_ADVERTISED { 2i32 }
+    else if s == INSTALLSTATE_ABSENT { 1i32 }
+    else { 0i32 }
+}
+
+pub fn action_migrate_states(st: MsiCoreState, mut inst: MsiInstall) -> u32 needs { MsiCoreHost } {
+    if prop_number(inst.properties, "Installed", 0i32) != 0i32
+        || prop_number(inst.properties, "Preselected", 0i32) != 0i32
+        || inst.plan.migrated
+    {
+        return ERROR_SUCCESS
+    }
+    if !inst.plan.finalized { return ERROR_FUNCTION_NOT_CALLED }
+    let pairs = match collect_related(st, inst, true) { .Ok(v) => move v, .Err(e) => return e }
+    let prod_set: Set<str> = Set.new()
+    for i in 0u64..pairs.len() { let _ = prod_set.insert(pairs[i].1.clone()) }
+    let pv = prod_set.items_view()
+    let changed = false
+    for fid in 0u64..inst.plan.features.len() {
+        if inst.plan.features[fid].level <= 0i32 { continue }
+        let fname = inst.plan.features[fid].name.clone()
+        let best = INSTALLSTATE_UNKNOWN
+        for i in 0u64..pv.len() {
+            let cand = MsiCoreHost.reg_feature_state(pv[i], fname)
+            if install_state_rank(cand) > install_state_rank(best) { best = cand }
+            if best == INSTALLSTATE_LOCAL { break }
+        }
+        if best != INSTALLSTATE_UNKNOWN {
+            if best == INSTALLSTATE_ADVERTISED && (inst.plan.features[fid].attrs & DISALLOW_ADVERTISE) != 0u32 {
+                best = INSTALLSTATE_ABSENT
+            }
+            inst.plan.features[fid].request = .Some(best)
+            changed = true
+        }
+    }
+    if changed {
+        select_features(mut inst)
+        refresh_disk_space(mut inst)
+    }
+    inst.plan.migrated = true
+    ERROR_SUCCESS
+}

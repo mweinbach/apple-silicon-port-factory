@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/format.rs (adapted from Wine 12.0-rc2
+// dlls/msi/{format.c,tests/format.c}).
+// Copyright 2005 Mike McCormack and Aric Stewart for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Internal Windows Installer `Formatted` template renderer used by preview
+/// labels, `LaunchConditions`, `AppSearch`, and `Registry` key-path costing.
+/// Does not register `MsiFormatRecordA/W` (owned by sibling `win32-msi-b`).
+namespace win32_msi_core
+
+pub const FMT_MAX_WORK: u64 = 64u64 * 1024u64 * 1024u64
+priv const FMT_MAX_NESTING: u64 = 64u64
+priv const FMT_MAX_RESULT: u64 = 16u64 * 1024u64 * 1024u64
+
+priv struct FmtFrame {
+    pub opener: u8
+    pub value: str
+    pub substituted: bool
+    pub missing: bool
+    pub literal: bool
+    pub nonnumeric: bool
+}
+
+priv fn FmtFrame.empty(opener: u8) -> FmtFrame {
+    FmtFrame { opener, value: "", substituted: false, missing: false, literal: false, nonnumeric: false }
+}
+
+priv fn frame_append(mut f: FmtFrame, text: str, budget: u64) -> Result<u64, u32> {
+    if text.len() > budget { return .Err(ERROR_OUTOFMEMORY) }
+    if text.len() > FMT_MAX_RESULT - f.value.len() { return .Err(ERROR_OUTOFMEMORY) }
+    f.value.push(text)
+    .Ok(budget - text.len())
+}
+
+priv fn frame_literal_marker(mut f: FmtFrame, token: str, budget: u64) -> Result<u64, u32> {
+    f.literal = true
+    f.nonnumeric = true
+    let b1 = match frame_append(mut f, "[", budget) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let b2 = match frame_append(mut f, token, b1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    frame_append(mut f, "]", b2)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn frame_group(mut f: FmtFrame, body: FmtFrame, nested: bool, budget: u64) -> Result<u64, u32> {
+    f.nonnumeric = true
+    if body.value.is_empty() || (body.missing && !body.literal) { return .Ok(budget) }
+    if body.value.starts_with("{") && body.value.ends_with("}") && body.literal {
+        return .Ok(budget)
+    }
+    if !nested && body.substituted && !body.literal {
+        frame_append(mut f, body.value, budget)
+    } else {
+        f.literal = true
+        let b1 = match frame_append(mut f, "{", budget) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b2 = match frame_append(mut f, body.value, b1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        frame_append(mut f, "}", b2)
+    }
+}
+
+priv fn find_special_byte(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 { return i }
+        i += 1u64
+    }
+    s.len()
+}
+
+pub fn render_with_props(
+    st: MsiCoreState,
+    source: str,
+    props: Map<str, str>,
+    plan: FeaturePlan,
+    db_id: u32,
+    fields: [Option<str>],
+    budget_in: u64,
+) -> Result<(str, u64), u32> needs { MsiCoreHost } {
+    let stack: Vec<FmtFrame> = []
+    let current = FmtFrame.empty(0u8)
+    let pos: u64 = 0u64
+    let groups: u64 = 0u64
+    let budget = budget_in
+    while pos < source.len() {
+        let next = find_special_byte(source, pos)
+        if next > pos {
+            budget = match frame_append(mut current, source[pos..next].clone(), budget) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            pos = next
+            continue
+        }
+        if pos + 2u64 < source.len() && source.byte(pos) == 91u8 && source.byte(pos + 1u64) == 92u8 {
+            let dec = std.text.decode_char(source, pos + 2u64)
+            let ch_end = pos + 2u64 + dec.len
+            if ch_end < source.len() {
+                let close = std.u64.MAX
+                for k in ch_end..source.len() {
+                    if source.byte(k) == 93u8 {
+                        close = k
+                        break
+                    }
+                }
+                if close != std.u64.MAX {
+                    current.nonnumeric = true
+                    budget = match frame_append(mut current, source[pos + 2u64..ch_end].clone(), budget) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    pos = close + 1u64
+                    continue
+                }
+            }
+        }
+        let ch = source.byte(pos)
+        if ch == 91u8 || ch == 123u8 {
+            if stack.len() >= FMT_MAX_NESTING { return .Err(ERROR_OUTOFMEMORY) }
+            if ch == 123u8 { groups += 1u64 }
+            stack.push(move current)
+            current = FmtFrame.empty(ch)
+        } else if ch == 93u8 && current.opener == 91u8 {
+            let .Ok(parent) = try stack.pop() else { return .Err(ERROR_FUNCTION_FAILED) }
+            let token = current.value
+            let numeric = is_all_digits(token)
+            if token.is_empty() || (numeric && current.nonnumeric) {
+                budget = match frame_literal_marker(mut parent, token, budget) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            } else if numeric && !fields.is_empty() {
+                let parsed_idx: Option<u64> = try std.num.parse_u64(token)
+                let val: Option<str> = match parsed_idx {
+                    .Some(idx) if idx < fields.len() => match fields[idx] {
+                        .Some(s) => .Some(s.clone())
+                        .None => .None
+                    }
+                    _ => .None
+                }
+                match val {
+                    .Some(s) => {
+                        parent.substituted = true
+                        budget = match frame_append(mut parent, s, budget) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    .None => { parent.missing = true }
+                }
+            } else {
+                parent.nonnumeric = true
+                let b0 = token.byte(0u64)
+                let resolved: Option<str> = if b0 == 37u8 {
+                    MsiCoreHost.get_env(token[1u64..token.len()].clone())
+                } else if b0 == 35u8 || b0 == 33u8 || b0 == 36u8 {
+                    feature_format_path_parts(st, db_id, props, plan, b0, token[1u64..token.len()].clone())
+                } else if token == "~" {
+                    .Some("\u{0000}")
+                } else {
+                    match props.get_view(token) {
+                        .Some(v) => .Some(v.to_owned())
+                        .None => .None
+                    }
+                }
+                match resolved {
+                    .Some(v) => {
+                        parent.substituted = true
+                        budget = match frame_append(mut parent, v, budget) {
+                            .Ok(v2) => v2
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    .None => { parent.missing = true }
+                }
+            }
+            current = move parent
+        } else if ch == 125u8 && current.opener == 123u8 {
+            if groups > 0u64 { groups -= 1u64 }
+            let .Ok(parent) = try stack.pop() else { return .Err(ERROR_FUNCTION_FAILED) }
+            budget = match frame_group(mut parent, current, groups != 0u64, budget) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            current = move parent
+        } else {
+            budget = match frame_append(mut current, source[pos..pos + 1u64].clone(), budget) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        pos += 1u64
+    }
+    while (try stack.pop()) is .Ok(parent) {
+        if current.opener == 91u8 {
+            if source.len() > FMT_MAX_RESULT || source.len() > budget {
+                return .Err(ERROR_OUTOFMEMORY)
+            }
+            return .Ok((source.clone(), budget - source.len()))
+        }
+        budget = match frame_append(mut parent, "{", budget) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        budget = match frame_append(mut parent, current.value, budget) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        current = move parent
+    }
+    .Ok((move current.value, budget))
+}
+
+/// Format a single MSI `Formatted` string template against an install session.
+pub fn format_install_text(
+    st: MsiCoreState,
+    inst: MsiInstall,
+    template: str,
+) -> Result<str, u32> needs { MsiCoreHost } {
+    let fields: Vec<Option<str>> = [.Some(template.clone())]
+    match render_with_props(st, template, inst.properties, inst.plan, inst.db_id, fields.view_of(), FMT_MAX_WORK) {
+        .Ok((text, _)) => .Ok(move text)
+        .Err(e) => .Err(e)
+    }
+}

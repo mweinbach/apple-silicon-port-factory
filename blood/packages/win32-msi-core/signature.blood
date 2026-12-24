@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msi/{signature.rs,signature/content.rs,
+// signature/content/document.rs} (adapted from Wine 12.0-rc2 dlls/msi/msi.c).
+// Copyright 2002-2005 Mike McCormack for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `MsiGetFileSignatureInformationA/W`: fixed-depth DER reader, Authenticode
+/// `SignedData` / `SpcIndirectDataContent` binding for standalone CAB (`MSCF`)
+/// and MS-CFB MSI/MSP/MST images (including `\x05MsiDigitalSignatureEx` prehash),
+/// with trust verification and certificate context materialization via `MsiCoreHost`.
+namespace win32_msi_core
+
+priv const OID_SIGNED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 1u8, 7u8, 2u8]
+priv const OID_INDIRECT: [u8; 10] = [0x2Bu8, 6u8, 1u8, 4u8, 1u8, 0x82u8, 0x37u8, 2u8, 1u8, 4u8]
+priv const OID_CABINET: [u8; 10] = [0x2Bu8, 6u8, 1u8, 4u8, 1u8, 0x82u8, 0x37u8, 2u8, 1u8, 25u8]
+priv const OID_SIP_INFO: [u8; 10] = [0x2Bu8, 6u8, 1u8, 4u8, 1u8, 0x82u8, 0x37u8, 2u8, 1u8, 30u8]
+priv const OID_SHA256: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 1u8, 0x65u8, 3u8, 4u8, 2u8, 1u8]
+priv const OID_SHA384: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 1u8, 0x65u8, 3u8, 4u8, 2u8, 2u8]
+priv const OID_SHA512: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 1u8, 0x65u8, 3u8, 4u8, 2u8, 3u8]
+
+priv fn der_field(data: [u8], pos: u64, end: u64, tag: u8) -> Result<(u64, u64, u64), i32> {
+    if pos + 2u64 > end { return .Err(TRUST_E_BAD_DIGEST) }
+    if data[pos] != tag { return .Err(TRUST_E_BAD_DIGEST) }
+    let first = data[pos + 1u64]
+    let len: u64 = 0u64
+    let vstart: u64 = 0u64
+    if first <= 127u8 {
+        len = first.to_u64()
+        vstart = pos + 2u64
+    } else if first >= 0x81u8 && first <= 0x84u8 {
+        let width = (first & 127u8).to_u64()
+        if pos + 2u64 + width > end { return .Err(TRUST_E_BAD_DIGEST) }
+        if data[pos + 2u64] == 0u8 { return .Err(TRUST_E_BAD_DIGEST) }
+        for i in 0u64..width { len = len * 256u64 + data[pos + 2u64 + i].to_u64() }
+        if len < 128u64 { return .Err(TRUST_E_BAD_DIGEST) }
+        vstart = pos + 2u64 + width
+    } else {
+        return .Err(TRUST_E_BAD_DIGEST)
+    }
+    let .Some(vend) = checked_add64(vstart, len) else { return .Err(TRUST_E_BAD_DIGEST) }
+    if vend > end { return .Err(TRUST_E_BAD_DIGEST) }
+    .Ok((vstart, vend, vend))
+}
+
+priv fn der_single(data: [u8], pos: u64, end: u64, tag: u8) -> Result<(u64, u64), i32> {
+    let (vs, ve, next) = match der_field(data, pos, end, tag) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if next != end { return .Err(TRUST_E_BAD_DIGEST) }
+    .Ok((vs, ve))
+}
+
+priv fn der_expect(data: [u8], pos: u64, end: u64, tag: u8, expected: [u8]) -> Result<u64, i32> {
+    let (vs, ve, next) = match der_field(data, pos, end, tag) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !bytes_eq(data[vs..ve], expected) { return .Err(TRUST_E_BAD_DIGEST) }
+    .Ok(next)
+}
+
+priv fn check_subject(data: [u8], pos_in: u64, end_in: u64, is_msi: bool) -> Result<(), i32> {
+    let pos = pos_in
+    let end = end_in
+    if is_msi {
+        let oid: Vec<u8> = []
+        for i in 0u64..10u64 { oid.push(OID_SIP_INFO[i]) }
+        pos = match der_expect(data, pos, end, 6u8, oid.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let (sp, se) = match der_single(data, pos, end, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let one: [u8; 1] = [1u8]
+        let zero: [u8; 1] = [0u8]
+        let p = match der_expect(data, sp, se, 2u8, one) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        p = match der_expect(data, p, se, 4u8, CLSID_MSI_SIP_INSTALLER) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        for _ in 0u64..5u64 {
+            p = match der_expect(data, p, se, 2u8, zero) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        return if p == se { .Ok(()) } else { .Err(TRUST_E_BAD_DIGEST) }
+    }
+    let coid: Vec<u8> = []
+    for i in 0u64..10u64 { coid.push(OID_CABINET[i]) }
+    pos = match der_expect(data, pos, end, 6u8, coid.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if pos == end { return .Ok(()) }
+    if data[pos] == 0x30u8 {
+        let (s1, e1) = match der_single(data, pos, end, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        pos = s1
+        end = e1
+        if pos < end && data[pos] == 3u8 {
+            let zero: [u8; 1] = [0u8]
+            pos = match der_expect(data, pos, end, 3u8, zero) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        if pos == end { return .Ok(()) }
+        let (s2, e2) = match der_single(data, pos, end, 0xA0u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        pos = s2
+        end = e2
+    }
+    if pos >= end { return .Err(TRUST_E_PROVIDER_UNKNOWN) }
+    let tag = data[pos]
+    if tag == 0x80u8 {
+        let _ = match der_single(data, pos, end, 0x80u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        .Ok(())
+    } else if tag == 0xA2u8 {
+        let (fs, fe) = match der_single(data, pos, end, 0xA2u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if fs >= fe { return .Err(TRUST_E_BAD_DIGEST) }
+        if data[fs] == 0x80u8 {
+            let _ = match der_single(data, fs, fe, 0x80u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(())
+        } else if data[fs] == 0x81u8 {
+            let _ = match der_single(data, fs, fe, 0x81u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(())
+        } else {
+            .Err(TRUST_E_BAD_DIGEST)
+        }
+    } else {
+        .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+}
+
+priv fn parse_indirect_digest(sig: [u8], is_msi: bool) -> Result<(HashAlg, u64, u64), i32> {
+    let (es, ee) = match der_single(sig, 0u64, sig.len(), 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let p = match der_expect(sig, es, ee, 6u8, OID_SIGNED_DATA) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (s0, e0) = match der_single(sig, p, ee, 0xA0u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (ss, se) = match der_single(sig, s0, e0, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (_, _, p1) = match der_field(sig, ss, se, 2u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (_, _, p2) = match der_field(sig, p1, se, 0x31u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (cs, ce, p3) = match der_field(sig, p2, se, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cp = match der_expect(sig, cs, ce, 6u8, OID_INDIRECT) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (vs, ve) = match der_single(sig, cp, ce, 0xA0u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vs < ve && sig[vs] == 4u8 {
+        let (v2, e2) = match der_single(sig, vs, ve, 4u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        vs = v2
+        ve = e2
+    }
+    let (ds, de) = match der_single(sig, vs, ve, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (subs, sube, dp) = match der_field(sig, ds, de, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let _ = match check_subject(sig, subs, sube, is_msi) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (is0, ie0) = match der_single(sig, dp, de, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (as0, ae0, ip) = match der_field(sig, is0, ie0, 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (os, oe, ap) = match der_field(sig, as0, ae0, 6u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let alg: HashAlg = if bytes_eq(sig[os..oe], OID_SHA256) {
+        .Sha256
+    } else if bytes_eq(sig[os..oe], OID_SHA384) {
+        .Sha384
+    } else if bytes_eq(sig[os..oe], OID_SHA512) {
+        .Sha512
+    } else {
+        return .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+    if ap < ae0 {
+        let empty: Vec<u8> = []
+        let ap2 = match der_expect(sig, ap, ae0, 5u8, empty.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ap2 != ae0 { return .Err(TRUST_E_BAD_DIGEST) }
+    }
+    let (hs, he) = match der_single(sig, ip, ie0, 4u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if (he - hs) != alg.digest_len() || p3 >= se { return .Err(TRUST_E_BAD_DIGEST) }
+    .Ok((alg, hs, he))
+}
+
+priv fn extract_cabinet_sig(data: [u8]) -> Result<Vec<u8>, i32> needs { MsiCoreHost } {
+    if data.len() < 36u64 || data[0u64] != 77u8 || data[1u64] != 83u8 || data[2u64] != 67u8 || data[3u64] != 70u8 {
+        return .Err(HR_FUNCTION_FAILED)
+    }
+    if (data[30u64] & 4u8) == 0u8 { return .Err(TRUST_E_NOSIGNATURE) }
+    if data.len() < 60u64
+        || data[24u64] != 3u8 || data[25u64] != 1u8
+        || data[30u64] != 4u8 || data[31u64] != 0u8
+        || (u32_le(data, 36u64) ?? 0u32) != 20u32
+        || data[40u64] != 0u8 || data[41u64] != 0u8 || data[42u64] != 16u8 || data[43u64] != 0u8
+    {
+        return .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+    let offset = (u32_le(data, 44u64) ?? 0u32).to_u64()
+    let size = (u32_le(data, 48u64) ?? 0u32).to_u64()
+    let cb_cab = (u32_le(data, 8u64) ?? 0u32).to_u64()
+    let coff_files = (u32_le(data, 16u64) ?? 0u32).to_u64()
+    let folders = (u16_le(data, 26u64) ?? 0u16).to_u64()
+    let end = checked_add64(offset, size) ?? return .Err(TRUST_E_BAD_DIGEST)
+    if offset != cb_cab || coff_files < 60u64 + 8u64 * folders || coff_files > offset
+        || size > MAX_SIGNATURE_BYTES || end != data.len()
+    {
+        return .Err(TRUST_E_BAD_DIGEST)
+    }
+    for i in 52u64..60u64 {
+        if data[i] != 0u8 { return .Err(TRUST_E_BAD_DIGEST) }
+    }
+    let tail = data[offset..data.len()]
+    let (_, _, next) = match der_field(tail, 0u64, tail.len(), 0x30u8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pad = tail.len() - next
+    if pad > 7u64 { return .Err(TRUST_E_BAD_DIGEST) }
+    for i in next..tail.len() {
+        if tail[i] != 0u8 { return .Err(TRUST_E_BAD_DIGEST) }
+    }
+    let sig = tail[0u64..next]
+    let (alg, hs, he) = match parse_indirect_digest(sig, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let buf: Vec<u8> = []
+    push_slice(mut buf, data[0u64..4u64])
+    push_slice(mut buf, data[8u64..36u64])
+    push_slice(mut buf, data[40u64..42u64])
+    push_slice(mut buf, data[60u64..offset])
+    let .Some(actual) = compute_digest(alg, buf.view_of()) else { return .Err(TRUST_E_PROVIDER_UNKNOWN) }
+    if !bytes_eq(actual.view_of(), sig[hs..he]) { return .Err(TRUST_E_BAD_DIGEST) }
+    let out: Vec<u8> = []
+    push_slice(mut out, sig)
+    .Ok(move out)
+}
+
+priv fn append_cfb_metadata(mut buf: Vec<u8>, entry: ms_cfb.Entry, name_le: [u8]) -> Result<(), i32> {
+    if !entry.is_root() { push_slice(mut buf, name_le) }
+    if entry.is_stream() {
+        if entry.len() > std.u32.MAX.to_u64() { return .Err(TRUST_E_BAD_DIGEST) }
+        push_u32_le(mut buf, entry.len().to_u32())
+    } else {
+        push_slice(mut buf, entry.clsid().to_bytes_le())
+    }
+    push_u32_le(mut buf, entry.state_bits())
+    if !entry.is_root() {
+        push_u64_le(mut buf, entry.created())
+        push_u64_le(mut buf, entry.modified())
+    }
+    .Ok(())
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv struct NamedEntry {
+    pub enc: Vec<u8>
+    pub entry: ms_cfb.Entry
+}
+
+priv fn visit_cfb_sig(
+    cf: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    parent: ms_cfb.Entry,
+    depth: u64,
+    entries_left_in: u64,
+    bytes_left_in: u64,
+    mut buf: Vec<u8>,
+    prehash: bool,
+) -> Result<(u64, u64), i32> {
+    if depth >= 32u64 { return .Err(TRUST_E_PROVIDER_UNKNOWN) }
+    let entries_left = entries_left_in
+    let bytes_left = bytes_left_in
+    let .Ok(children) = try cf.read_storage(parent.path().clone()) else {
+        return .Err(TRUST_E_BAD_DIGEST)
+    }
+    let items: Vec<NamedEntry> = []
+    for i in 0u64..children.len() {
+        if entries_left == 0u64 { return .Err(TRUST_E_PROVIDER_UNKNOWN) }
+        entries_left -= 1u64
+        let nm = children[i].name().clone()
+        if depth == 0u64 && (nm == DIGITAL_SIG_STREAM || nm == DIGITAL_SIG_EX_STREAM) {
+            if !children[i].is_stream() { return .Err(TRUST_E_BAD_DIGEST) }
+            continue
+        }
+        let enc = win32_rt_base.utf8_to_utf16le(nm)
+        items.push(NamedEntry { enc: move enc, entry: children[i].clone() })
+    }
+    items.sort_by { a, b => cmp_bytes_lex(a.enc.view_of(), b.enc.view_of()) }
+    for i in 1u64..items.len() {
+        if bytes_eq(items[i - 1u64].enc.view_of(), items[i].enc.view_of()) {
+            return .Err(TRUST_E_BAD_DIGEST)
+        }
+    }
+    for i in 0u64..items.len() {
+        if prehash {
+            let _ = match append_cfb_metadata(mut buf, items[i].entry, items[i].enc.view_of()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        if items[i].entry.is_stream() {
+            let slen = items[i].entry.len()
+            if slen > bytes_left { return .Err(TRUST_E_BAD_DIGEST) }
+            bytes_left -= slen
+            if !prehash {
+                let .Ok(s) = try cf.open_stream(items[i].entry.path().clone()) else {
+                    return .Err(TRUST_E_BAD_DIGEST)
+                }
+                if (try s.read_to_end(mut buf)) is .Err(_) { return .Err(TRUST_E_BAD_DIGEST) }
+            }
+        } else {
+            let (el, bl) = match visit_cfb_sig(cf, items[i].entry, depth + 1u64, entries_left, bytes_left, mut buf, prehash) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            entries_left = el
+            bytes_left = bl
+        }
+    }
+    if !prehash {
+        push_slice(mut buf, parent.clsid().to_bytes_le())
+    }
+    .Ok((entries_left, bytes_left))
+}
+
+priv fn cfb_fingerprint(
+    cf: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    size: u64,
+    alg: HashAlg,
+    prehash: bool,
+    prefix: [u8],
+) -> Result<Vec<u8>, i32> needs { MsiCoreHost } {
+    let root = cf.root_entry()
+    let buf: Vec<u8> = []
+    if prehash {
+        let empty: Vec<u8> = []
+        let _ = match append_cfb_metadata(mut buf, root, empty.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        push_slice(mut buf, prefix)
+    }
+    let _ = match visit_cfb_sig(cf, root, 0u64, 65_536u64, size, mut buf, prehash) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match compute_digest(alg, buf.view_of()) {
+        .Some(d) => .Ok(move d)
+        .None => .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+}
+
+priv fn extract_cfb_sig(data: [u8]) -> Result<Vec<u8>, i32> needs { MsiCoreHost } {
+    let copy: Vec<u8> = []
+    push_slice(mut copy, data)
+    let .Ok(cf) = try ms_cfb.CompoundFile.open_strict(ms_cfb.Buffer.from_vec(move copy)) else {
+        return .Err(HR_FUNCTION_FAILED)
+    }
+    let sig_len: u64 = 0u64
+    let has_sig = false
+    let has_ext = false
+    let ext_len: u64 = 0u64
+    let root_items = cf.read_root_storage()
+    for i in 0u64..root_items.len() {
+        let nm = root_items[i].name().clone()
+        if nm == DIGITAL_SIG_STREAM {
+            has_sig = true
+            sig_len = root_items[i].len()
+        } else if nm == DIGITAL_SIG_EX_STREAM {
+            has_ext = true
+            ext_len = root_items[i].len()
+        }
+    }
+    if !has_sig { return .Err(TRUST_E_NOSIGNATURE) }
+    if sig_len == 0u64 || sig_len > std.num.min(data.len(), MAX_SIGNATURE_BYTES) {
+        return .Err(TRUST_E_BAD_DIGEST)
+    }
+    let rclsid = cf.root_entry().clsid().to_bytes_le()
+    if !bytes_eq16(rclsid, CLSID_MSI_DATABASE)
+        && !bytes_eq16(rclsid, CLSID_MSI_PATCH)
+        && !bytes_eq16(rclsid, CLSID_MSI_TRANSFORM)
+    {
+        return .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+    let .Ok(ss) = try cf.open_stream(DIGITAL_SIG_STREAM) else { return .Err(TRUST_E_BAD_DIGEST) }
+    let sig: Vec<u8> = []
+    if (try ss.read_to_end(mut sig)) is .Err(_) { return .Err(TRUST_E_BAD_DIGEST) }
+    if sig.len() != sig_len { return .Err(TRUST_E_BAD_DIGEST) }
+    let (alg, hs, he) = match parse_indirect_digest(sig.view_of(), true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let metadata: Vec<u8> = []
+    if has_ext {
+        if ext_len != alg.digest_len() { return .Err(TRUST_E_BAD_DIGEST) }
+        let actual_meta = match cfb_fingerprint(cf, data.len(), alg, true, metadata.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let .Ok(es) = try cf.open_stream(DIGITAL_SIG_EX_STREAM) else { return .Err(TRUST_E_BAD_DIGEST) }
+        let expected_meta: Vec<u8> = []
+        if (try es.read_to_end(mut expected_meta)) is .Err(_) { return .Err(TRUST_E_BAD_DIGEST) }
+        if !bytes_eq(actual_meta.view_of(), expected_meta.view_of()) { return .Err(TRUST_E_BAD_DIGEST) }
+        metadata = move actual_meta
+    }
+    let actual = match cfb_fingerprint(cf, data.len(), alg, false, metadata.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if !bytes_eq(actual.view_of(), sig.view_of()[hs..he]) { return .Err(TRUST_E_BAD_DIGEST) }
+    .Ok(move sig)
+}
+
+pub fn msi_get_file_signature_info(
+    name_va: u64,
+    flags: u32,
+    cert_va: u64,
+    hash_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    if (flags & 0xFFFF_FFFEu32) != 0u32
+        || cert_va == 0u64
+        || MsiCoreHost.is_inaccessible(cert_va, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    if hash_va != 0u64 {
+        if size_va == 0u64
+            || MsiCoreHost.is_inaccessible(size_va, 4u64, true)
+            || MsiCoreHost.is_inaccessible(size_va, 4u64, false)
+        {
+            return E_INVALIDARG
+        }
+    }
+    let .Some(path) = read_strict_text(name_va, wide, 32768u64) else { return E_INVALIDARG }
+    let _ = wr_u64(cert_va, 0u64)
+    if path.is_empty() || path.ends_with("\\") || path.ends_with("/") { return CRYPT_E_FILE_ERROR }
+    let abs = absolute_win_path(path)
+    let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
+    if !rd.ok {
+        return if rd.win32_error == ERROR_OUTOFMEMORY { E_OUTOFMEMORY } else { CRYPT_E_FILE_ERROR }
+    }
+    let data = rd.data.view_of()
+    let message: Vec<u8> = if data.len() >= 8u64 && bytes_eq(data[0u64..8u64], OLE_CF_MAGIC) {
+        match extract_cfb_sig(data) {
+            .Ok(m) => move m
+            .Err(hr) => return hr
+        }
+    } else if data.len() >= 4u64 && data[0u64] == 77u8 && data[1u64] == 83u8 && data[2u64] == 67u8 && data[3u64] == 70u8 {
+        match extract_cabinet_sig(data) {
+            .Ok(m) => move m
+            .Err(hr) => return hr
+        }
+    } else if (data.len() >= 2u64 && data[0u64] == 77u8 && data[1u64] == 90u8)
+        || (data.len() >= 1u64 && data[0u64] == 0x30u8)
+    {
+        let copy: Vec<u8> = []
+        push_slice(mut copy, data)
+        move copy
+    } else {
+        return HR_FUNCTION_FAILED
+    }
+    if message.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let tr = MsiCoreHost.verify_trust_blob(message.view_of())
+    let allow_bad_digest = tr.hr == TRUST_E_BAD_DIGEST && hash_va == 0u64 && flags == 0u32 && tr.has_signer_state
+    if tr.hr != S_OK && !allow_bad_digest { return tr.hr }
+    if !tr.has_signer_state { return TRUST_E_NOSIGNATURE }
+    if tr.cert_der.is_empty() { return TRUST_E_PROVIDER_UNKNOWN }
+    if hash_va != 0u64 {
+        let count = tr.encrypted_hash.len()
+        if count == 0u64 || count > std.u32.MAX.to_u64() { return TRUST_E_NOSIGNATURE }
+        let .Some(cap) = rd_u32(size_va) else { return E_INVALIDARG }
+        if cap.to_u64() < count {
+            let _ = wr_u32(size_va, count.to_u32())
+            return HR_MORE_DATA
+        }
+        if MsiCoreHost.is_inaccessible(hash_va, count, true) { return E_INVALIDARG }
+    }
+    let owned = MsiCoreHost.cert_create_context(tr.cert_encoding, tr.cert_der.view_of())
+    if owned == 0u64 { return HR_FUNCTION_FAILED }
+    if hash_va != 0u64 {
+        let _ = wr_bytes(hash_va, tr.encrypted_hash.view_of())
+        let _ = wr_u32(size_va, tr.encrypted_hash.len().to_u32())
+    }
+    let _ = wr_u64(cert_va, owned)
+    S_OK
+}
